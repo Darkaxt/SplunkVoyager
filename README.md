@@ -140,6 +140,14 @@ and connections by direction (source -> destination, failures, lockouts, success
 for each system named, the failures it sent and those it received. `python auth_samples.py <case>` picks a few raw events
 per sourcetype to look at a dump's formats.
 
+**Memory during the analysis.** Before Payload Analyzer starts, Voyager plans its memory: a budget of 25% of
+the machine's RAM (`VOYAGER_ANALYSIS_MEMORY_GB` to change it). With every parameter it needs about 60 times the
+size of `requests.jsonl`, with matched parameters only about 15 times. Full mode runs only when the whole file
+fits the budget; otherwise matched parameters only, in as many slices by site and path as the budget needs,
+analysed one after the other and merged (a unit or a series never spans two slices, so the result is the same
+as one run; line numbers point at the whole file). A stage whose memory passes twice the budget (at most 60% of
+RAM) is stopped, since Windows pages to disk rather than raising an out-of-memory error.
+
 **Large exports.** The merge of the time windows keeps its memory bounded however big the export is: above
 300,000 rows it spreads the rows over compressed buckets beside the output (about 40 bytes per row) and
 aggregates one bucket at a time, in up to 4 processes, logging progress and the time left. The merged

@@ -64,6 +64,17 @@ class NetworkFeedTest(unittest.TestCase):
         self.assertEqual(x["et"], "2026-10-21 00:00:00")
         self.assertEqual(x["lt"], "2026-10-22 00:01:40")
 
+    def test_memory_guard_stops_a_stage(self):
+        """Windows pages instead of raising MemoryError: a stage past the limit is stopped and reported."""
+        t = time.time()
+        rc, oom = network_feed._run_tee([sys.executable, "-c", "x = bytearray(400 * 2**20); import time; time.sleep(30)"],
+                                        limit=150 * 2**20)
+        self.assertTrue(oom)
+        self.assertNotEqual(rc, 0)
+        self.assertLess(time.time() - t, 20)
+        rc, oom = network_feed._run_tee([sys.executable, "-c", "print('[Write] ok')"], limit=150 * 2**20)
+        self.assertEqual((rc, oom), (0, False))
+
     def test_progress_lines_condensed_with_total_and_time_left(self):
         import io
         out, t = io.StringIO(), [0.0]
@@ -493,6 +504,25 @@ class EndToEndTest(unittest.TestCase):
         self.assertEqual(lv[("192.0.2.200", "shop.example")], "probing")        # the scanner
         self.assertEqual(lv[("198.51.100.23", "app.example")], "extraction")    # 2 payloads: too few for "in order"
         self.assertIn("sustained", (d / "attack_map.html").read_text(encoding="utf-8"))
+        # a large export is analysed in slices by site + path within the memory budget: the same result
+        size = (d / "requests.jsonl").stat().st_size
+        with unittest.mock.patch.dict(os.environ, {"VOYAGER_ANALYSIS_MEMORY_GB": str(size * 15 / 3.5 / 2**30)}):
+            network_feed.analyse(d / "requests.jsonl", d / "sliced.json")
+            single = d / "single.json"
+            with unittest.mock.patch.object(network_feed, "MATCHED_FACTOR", 0.001):
+                network_feed.analyse(d / "requests.jsonl", single, low_memory=True)
+        self.assertEqual(json.loads((d / "sliced.mode.json").read_text())["slices"], 4)
+        self.assertNotIn("slices", json.loads((d / "single.mode.json").read_text()))
+        a, b = (json.loads((d / f).read_text(encoding="utf-8")) for f in ("single.json", "sliced.json"))
+        units = lambda r: {u["unit_id"]: (u["effective_category"], sorted(o["source_jsonl_line"] for o in u["occurrences"]))
+                           for u in r["units"]}
+        self.assertEqual(units(a), units(b))
+        self.assertEqual({x["series_id"]: x for x in a["series"]}, {x["series_id"]: x for x in b["series"]})
+        for k in ("category_counts", "units_total", "units_emitted", "source", "source_sha256"):
+            self.assertEqual(a["meta"][k], b["meta"][k], k)
+        self.assertEqual(units(json.loads((d / "single.determined.json").read_text(encoding="utf-8"))),
+                         units(json.loads((d / "sliced.determined.json").read_text(encoding="utf-8"))))
+        self.assertFalse(list(d.glob(".slices-*")))
         # credentials in URLs: full values in credentials.jsonl; in the report and findings never as plain text
         creds = [json.loads(l) for l in (d / "credentials.jsonl").read_text(encoding="utf-8").splitlines()]
         got = {(c["kind"], c["site"], c["user"], c["secret"]) for c in creds}

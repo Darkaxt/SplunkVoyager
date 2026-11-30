@@ -17,6 +17,8 @@ import ipaddress
 import json
 import os
 import re
+import time
+import shutil
 import sys
 from collections import defaultdict
 from datetime import datetime, timezone
@@ -398,71 +400,296 @@ class _Progress:
             self.out.flush()
 
 
-def _run_tee(argv, progress=None):
-    """Run a stage, passing its output through (progress counters condensed), and tell whether it ran out of
-    memory."""
+# Payload Analyzer's peak memory per byte of requests.jsonl (measured on a 37 MB file: 2.1 GB with every
+# parameter, 458 MB with matched parameters only), with a margin
+FULL_FACTOR, MATCHED_FACTOR = 60, 15
+
+
+def memory_plan():
+    """(budget, limit) in bytes: the analysis is planned to fit the budget (25% of RAM, or
+    VOYAGER_ANALYSIS_MEMORY_GB); a run that grows past the limit (twice the budget, at most 60% of RAM) is
+    stopped before the machine starts paging itself to a standstill (Windows rarely raises MemoryError)."""
+    total = None
+    try:
+        import psutil
+        total = psutil.virtual_memory().total
+    except Exception:
+        pass
+    env = os.environ.get("VOYAGER_ANALYSIS_MEMORY_GB")
+    budget = int(float(env) * 2**30) if env else int((total or 16 * 2**30) * 0.25)
+    limit = min(budget * 2, int((total or budget * 4) * 0.6)) if total else budget * 2
+    return budget, max(limit, budget, 2**30)        # never below 1 GB: a Python process alone takes some
+
+
+def _run_tee(argv, progress=None, limit=None):
+    """Run a stage, passing its output through (progress counters condensed). Returns (exit code, out of
+    memory): a MemoryError in its output, or its memory (with its children) past `limit` bytes, which stops it."""
     import subprocess
+    import threading
     progress = progress or _Progress()
     p = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8",
                          errors="replace")
+    state = {"killed": False, "peak": 0}
+
+    def guard():
+        try:
+            import psutil
+            proc = psutil.Process(p.pid)
+        except Exception:
+            return
+        while p.poll() is None:
+            try:
+                rss = sum(x.memory_info().rss for x in [proc] + proc.children(recursive=True))
+            except Exception:
+                rss = 0
+            state["peak"] = max(state["peak"], rss)
+            if limit and rss > limit:
+                state["killed"] = True
+                try:
+                    for x in proc.children(recursive=True) + [proc]:
+                        x.kill()
+                except Exception:
+                    pass
+                return
+            time.sleep(1)
+
+    if limit:
+        threading.Thread(target=guard, daemon=True).start()
     oom = False
     for line in p.stdout:
         progress.line(line)
         oom = oom or "MemoryError" in line
     progress.flush()
-    return p.wait(), oom
+    rc = p.wait()
+    if state["killed"]:
+        print(f"\n[{datetime.now():%H:%M:%S}] Stopped: it was using {state['peak'] / 2**30:,.1f} GB, past the limit of "
+              f"{limit / 2**30:,.1f} GB for this machine.", file=sys.stderr, flush=True)
+        return rc or 1, True
+    return rc, oom
 
 
-def analyse(requests_path, out, low_memory=False):
-    """
-    payload_assessor -> resolutions.jsonl.pax -> payload_analyzer, then the source fields point at the input.
-
-    Full mode includes unremarkable parameters, so series cover all traffic. Payload Analyzer keeps every
-    distinct parameter value in memory for that; on a large log it can run out. Then (or with low_memory) the
-    analysis runs on matched parameters only: the same attack findings, but series only over those parameters.
-    The mode used is written to <output>.mode.json.
-    """
+def _sha256(path):
     import hashlib
-    pa = Path(__file__).resolve().parent / "payload_analyzer"
-    src, out = Path(requests_path).resolve(), Path(out).resolve()
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _analyse_once(pa, src, out, mode, limit):
+    """Assessor + analyzer on one requests file; the source fields then point at it. (rc, out of memory)"""
+    import hashlib
     res = out.with_name(".resolutions-" + out.stem + ".jsonl.pax")      # keyed container, like the pipeline's own
-    mode_file = out.with_name(out.stem + ".mode.json")
-    modes = ["matched-only"] if low_memory else ["full", "matched-only"]
     try:
-        for mode in modes:
-            assess = [sys.executable, "-I", str(pa / "payload_assessor.py"), str(src), "-o", str(res), "--format", "jsonl"]
-            if mode == "full":
-                assess.append("--include-unmatched")
-            progress = _Progress()
-            rc, oom = _run_tee(assess, progress)
-            if rc == 0:
-                rc, oom = _run_tee([sys.executable, "-I", str(pa / "payload_analyzer.py"), str(res), "-o", str(out)],
-                                   _Progress(progress.totals))
-            if rc == 0:
-                break
-            if oom and mode == "full":
-                print("\nOut of memory with every parameter included: running again on matched parameters only "
-                      "(same attack findings; series only over those parameters).\n", file=sys.stderr, flush=True)
-                continue
-            raise SystemExit(rc)
-        mode_file.write_text(json.dumps({"mode": mode, "reason": "low-memory option" if low_memory else
-                                         ("out of memory in full mode" if mode != "full" else "")}), encoding="utf-8")
-        h = hashlib.sha256()
-        with open(src, "rb") as fh:
-            for chunk in iter(lambda: fh.read(1 << 20), b""):
-                h.update(chunk)
-        old_sha = hashlib.sha256()
+        assess = [sys.executable, "-I", str(pa / "payload_assessor.py"), str(src), "-o", str(res), "--format", "jsonl"]
+        if mode == "full":
+            assess.append("--include-unmatched")
+        progress = _Progress()
+        rc, oom = _run_tee(assess, progress, limit)
+        if rc == 0:
+            rc, oom = _run_tee([sys.executable, "-I", str(pa / "payload_analyzer.py"), str(res), "-o", str(out)],
+                               _Progress(progress.totals), limit)
+        if rc != 0:
+            return rc, oom
         # the analyzer hashes the decoded intermediate; recompute it the same way to find it in the output
-        sys.path.insert(0, str(pa))
+        old_sha = hashlib.sha256()
+        if str(pa) not in sys.path:
+            sys.path.insert(0, str(pa))
         import paxio
         with paxio.open_binary_in(res) as fh:
             for chunk in iter(lambda: fh.read(1 << 20), b""):
                 old_sha.update(chunk)
-        repl = [(json.dumps(str(res)), json.dumps(str(src))), (json.dumps(old_sha.hexdigest()), json.dumps(h.hexdigest()))]
+        repl = [(json.dumps(str(res)), json.dumps(str(src))), (json.dumps(old_sha.hexdigest()), json.dumps(_sha256(src)))]
         for f in [out] + sorted(out.parent.glob(out.name.split(".")[0] + ".determined*")):
             _replace_all(f, repl)
+        return 0, False
     finally:
         res.unlink(missing_ok=True)
+
+
+def _determined_path(out):
+    stem = out.name.split(".")[0]
+    return out.with_name(stem + ".determined" + out.name[len(stem):])
+
+
+def _remap_lines(obj, lines):
+    """source_jsonl_line of a slice -> the line of the whole requests file."""
+    if isinstance(obj, dict):
+        n = obj.get("source_jsonl_line")
+        if isinstance(n, int) and 0 < n <= len(lines):
+            obj["source_jsonl_line"] = lines[n - 1]
+        for v in obj.values():
+            if isinstance(v, (dict, list)):
+                _remap_lines(v, lines)
+    elif isinstance(obj, list):
+        for v in obj:
+            if isinstance(v, (dict, list)):
+                _remap_lines(v, lines)
+
+
+SUM_META = ("units_total", "units_emitted", "errors_total", "excluded_units", "excluded_requests")
+
+
+def _merge_slices(parts, dest, src, src_sha, slices):
+    """Analyses of slices (each a whole set of sites + paths) -> one analysis, written without holding it all:
+    units and series are copied slice by slice; counts are added; line numbers point at the whole file."""
+    from array import array
+    meta, unmatched = None, []
+    tmp_u, tmp_s = Path(str(dest) + ".units.tmp"), Path(str(dest) + ".series.tmp")
+    n_u = n_s = 0
+    with open(tmp_u, "w", encoding="utf-8") as fu, open(tmp_s, "w", encoding="utf-8") as fs:
+        for part, map_file in parts:
+            r = json.loads(Path(part).read_text(encoding="utf-8"))
+            lines = array("I")
+            lines.frombytes(Path(map_file).read_bytes())
+            for key, fh in (("units", fu), ("series", fs)):
+                for item in r.get(key) or []:
+                    _remap_lines(item, lines)
+                    if key == "units":
+                        fh.write(("," if n_u else "") + json.dumps(item, ensure_ascii=False))
+                        n_u += 1
+                    else:
+                        fh.write(("," if n_s else "") + json.dumps(item, ensure_ascii=False))
+                        n_s += 1
+            unmatched += r.get("unmatched") or []
+            m = r.get("meta") or {}
+            if meta is None:
+                meta = dict(m)
+                for k in ("category_counts", "effective_category_counts"):
+                    meta[k] = dict(m.get(k) or {})
+                meta["error_unit_ids"] = list(m.get("error_unit_ids") or [])
+            else:
+                for k in SUM_META:
+                    if k in m:
+                        meta[k] = (meta.get(k) or 0) + (m.get(k) or 0)
+                for k in ("category_counts", "effective_category_counts"):
+                    for c, v in (m.get(k) or {}).items():
+                        meta[k][c] = meta[k].get(c, 0) + v
+                meta["error_unit_ids"] += m.get("error_unit_ids") or []
+            del r
+    meta = meta or {}
+    meta.update(source=str(src), source_sha256=src_sha, source_container_sha256=None, slices=slices)
+    tmp = Path(str(dest) + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write('{"meta": ' + json.dumps(meta, ensure_ascii=False) + ', "series": [')
+        with open(tmp_s, encoding="utf-8") as f:
+            shutil.copyfileobj(f, fh, 1 << 20)
+        fh.write('], "units": [')
+        with open(tmp_u, encoding="utf-8") as f:
+            shutil.copyfileobj(f, fh, 1 << 20)
+        fh.write('], "unmatched": ' + json.dumps(unmatched) + "}")
+    os.replace(tmp, dest)
+    tmp_u.unlink()
+    tmp_s.unlink()
+
+
+def _split_requests(src, sdir, k, log):
+    """requests.jsonl -> k slices by site + path (a unit and a series never span two), each with the line
+    numbers of its rows in the whole file (.map, uint32)."""
+    import zlib
+    from array import array
+    outs = [open(sdir / f"s{i:04d}.jsonl", "w", encoding="utf-8", newline="\n") for i in range(k)]
+    maps = [array("I") for _ in range(k)]
+    sizes = [0] * k
+    t0 = last = time.time()
+    try:
+        with open(src, encoding="utf-8") as fh:
+            for n, line in enumerate(fh, 1):
+                try:
+                    r = json.loads(line)
+                    key = f"{r.get('site', '')}\t{r.get('uri_path', '')}"
+                except ValueError:
+                    key = ""
+                i = zlib.crc32(key.encode("utf-8", "surrogatepass")) % k
+                outs[i].write(line)
+                maps[i].append(n)
+                sizes[i] += len(line)
+                if time.time() - last > 30:
+                    last = time.time()
+                    log(f"[{datetime.now():%H:%M:%S}] Splitting: {n:,} requests ({n / (last - t0):,.0f}/s)")
+    finally:
+        for o in outs:
+            o.close()
+    for i, m in enumerate(maps):
+        (sdir / f"s{i:04d}.map").write_bytes(m.tobytes())
+    return [len(m) for m in maps], sizes
+
+
+def analyse(requests_path, out, low_memory=False):
+    """
+    payload_assessor -> payload_analyzer, then the source fields point at the input.
+
+    Memory is planned before starting (see memory_plan): with every parameter ("full") when the whole file
+    fits the budget; otherwise on matched parameters only (the same attack findings, series only over those
+    parameters), in as many slices by site + path as the budget needs, analysed one after the other and
+    merged (a unit or a series never spans two slices; line numbers point at the whole file). A run that
+    grows past the limit is stopped: full mode then continues with matched parameters only.
+    The mode used is written to <output>.mode.json.
+    """
+    import math
+    log = lambda m: print(m, file=sys.stderr, flush=True)
+    pa = Path(__file__).resolve().parent / "payload_analyzer"
+    src, out = Path(requests_path).resolve(), Path(out).resolve()
+    mode_file = out.with_name(out.stem + ".mode.json")
+    size = src.stat().st_size
+    budget, limit = memory_plan()
+    gb = lambda b: f"{b / 2**30:,.1f} GB"
+    full_fits = size * FULL_FACTOR <= budget
+    log(f"Memory plan: {size / 2**20:,.0f} MB of requests; budget {gb(budget)}, stop at {gb(limit)}"
+        + ("" if low_memory or full_fits else f"; with every parameter it would need about {gb(size * FULL_FACTOR)}: "
+           "matched parameters only"))
+    reason = "low-memory option" if low_memory else "" if full_fits else "too large for memory with every parameter"
+    if not low_memory and full_fits:
+        rc, oom = _analyse_once(pa, src, out, "full", limit)
+        if rc == 0:
+            mode_file.write_text(json.dumps({"mode": "full", "reason": ""}), encoding="utf-8")
+            return
+        if not oom:
+            raise SystemExit(rc)
+        log("\nOut of memory with every parameter included: running again on matched parameters only "
+            "(same attack findings; series only over those parameters).\n")
+        reason = "out of memory in full mode"
+    k = max(1, math.ceil(size * MATCHED_FACTOR / budget))
+    if k == 1:
+        rc, oom = _analyse_once(pa, src, out, "matched-only", limit)
+        if rc != 0:
+            if oom:
+                log("Out of memory with matched parameters only too. Set VOYAGER_ANALYSIS_MEMORY_GB lower to analyse "
+                    "in more, smaller slices.")
+            raise SystemExit(rc)
+        mode_file.write_text(json.dumps({"mode": "matched-only", "reason": reason}), encoding="utf-8")
+        return
+    sdir = out.with_name(".slices-" + out.stem)
+    shutil.rmtree(sdir, ignore_errors=True)
+    sdir.mkdir()
+    try:
+        log(f"Splitting the requests into {k} slices by site and path (about {gb(size / k * MATCHED_FACTOR)} of memory each)")
+        counts, sizes = _split_requests(src, sdir, k, log)
+        parts, dparts = [], []
+        for i in range(k):
+            if not counts[i]:
+                (sdir / f"s{i:04d}.jsonl").unlink()
+                continue
+            log(f"\n[{datetime.now():%H:%M:%S}] == Slice {i + 1}/{k}: {counts[i]:,} requests ({sizes[i] / 2**20:,.0f} MB)")
+            sout = sdir / f"s{i:04d}.analysis.json"
+            rc, oom = _analyse_once(pa, sdir / f"s{i:04d}.jsonl", sout, "matched-only", limit)
+            if rc != 0:
+                if oom:
+                    log(f"Slice {i + 1} ran out of memory: its sites and paths need more than {gb(limit)}. "
+                        f"Set VOYAGER_ANALYSIS_MEMORY_GB lower for more, smaller slices (one site and path can't be split).")
+                raise SystemExit(rc)
+            (sdir / f"s{i:04d}.jsonl").unlink()
+            parts.append((sout, sdir / f"s{i:04d}.map"))
+            dparts.append((_determined_path(sout), sdir / f"s{i:04d}.map"))
+        log(f"\n[{datetime.now():%H:%M:%S}] Merging the {len(parts)} slice analyses")
+        src_sha = _sha256(src)
+        _merge_slices(parts, out, src, src_sha, k)
+        if all(Path(p).is_file() for p, _ in dparts):
+            _merge_slices(dparts, _determined_path(out), src, src_sha, k)
+        mode_file.write_text(json.dumps({"mode": "matched-only", "reason": reason, "slices": k}), encoding="utf-8")
+    finally:
+        shutil.rmtree(sdir, ignore_errors=True)
 
 
 def _replace_all(path, repl, chunk=1 << 20):
