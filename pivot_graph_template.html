@@ -218,6 +218,9 @@ tl.addEventListener('mousedown',e=>{tlPick(e);const mv=ev=>tlPick(ev);window.add
 function spl(q,t0,t1){const s=D.splunk;let u=`${s.base}/${s.locale}/app/${s.app}/search?q=${encodeURIComponent('search '+q)}`;
  if(t0!=null)u+=`&earliest=${Math.floor(t0)}&latest=${Math.ceil(t1)}`;return u}
 const q_=v=>'"'+String(v).replace(/\\/g,'\\\\').replace(/"/g,'\\"')+'"';
+// a seed in a Splunk search: every form it was searched in (as given, URL-decoded / -encoded...), not only the original
+const SEEDQ=new Map(D.seeds.map(s=>[s.value,(s.terms||[]).map(t=>t[1])]));
+const sq=v=>{const t=SEEDQ.get(v)||[];return t.length>1?'('+t.map(q_).join(' OR ')+')':q_(v)};
 function dstr(t){return new Date(t*1000).toISOString().slice(0,10)}
 function spark(n){const vals=new Array(T.length).fill(0);adj.get(n.id).forEach(e=>addVals(vals,e));
  const mx=Math.max(1,...vals),W=340,H=40;let d='';vals.forEach((v,i)=>{const x=i*W/Math.max(1,T.length-1),y=H-(H-2)*Math.log10(v+1)/Math.log10(mx+1);d+=(i?'L':'M')+x.toFixed(1)+','+y.toFixed(1)});
@@ -250,8 +253,8 @@ function renderSide(){const n=selected;if(!n){$('#side').innerHTML=sideHelp();re
   if(ss.length){h+=`<h3>Sample events</h3>`+ss.slice(0,6).map(s=>`<div class="mono" style="color:#667085">${esc(ft(s.t))} · ${esc(short(s.src))}</div><pre class="raw">${esc(s.raw)}</pre>`).join('')}}
  // pivots
  if(!D.sanitized){const t0=(f??T0)-86400,t1=(n.last??T1)+86400;h+=`<h3>Pivots</h3>`;
-  if(n.type==='source'){(n.seeds||[]).forEach(s=>{h+=`<div><a target="_blank" rel="noopener" href="${esc(spl(`${srcSpl(n)} ${q_(s)}`,t0,t1))}">events of ${esc(short(s))} in this source</a></div>`})}
-  else{h+=`<div><a target="_blank" rel="noopener" href="${esc(spl(`index=* ${q_(n.label)}`,t0,t1))}">${esc(short(n.label))} anywhere (±1 day)</a></div>`;
+  if(n.type==='source'){(n.seeds||[]).forEach(s=>{h+=`<div><a target="_blank" rel="noopener" href="${esc(spl(`${srcSpl(n)} ${sq(s)}`,t0,t1))}">events of ${esc(short(s))} in this source${(SEEDQ.get(s)||[]).length>1?` (${SEEDQ.get(s).length} forms)`:''}</a></div>`})}
+  else{h+=`<div><a target="_blank" rel="noopener" href="${esc(spl(`index=* ${n.seed?sq(n.label):q_(n.label)}`,t0,t1))}">${esc(short(n.label))} anywhere (±1 day)${n.seed&&(SEEDQ.get(n.label)||[]).length>1?` (${SEEDQ.get(n.label).length} forms)`:''}</a></div>`;
    if(!n.seed&&D.api){h+=`<h3>Expand this node</h3><button data-map="${esc(n.label)}">Search it in Voyager</button>
     <div class="mono" style="color:#667085;margin-top:4px">Runs in this investigation's entity mapper; the graph is rebuilt when it finishes (reload this page).</div>`}
    else if(!n.seed){const cmd=`python pivot_graph.py seed ${(D.cases||[D.case])[0]} ${q_(n.label)} --earliest ${dstr(t0)} --latest ${dstr(t1+86400)}`;
@@ -265,7 +268,7 @@ document.addEventListener('click',async e=>{const m=e.target.closest('[data-map]
   const j=await r.json();m.textContent=r.ok?'queued in Voyager':('failed: '+(j.message||r.status))}catch(err){m.textContent='Voyager not reachable'}});
 document.addEventListener('click',e=>{const b=e.target.closest('[data-copy]');if(b){navigator.clipboard.writeText(b.dataset.copy);b.textContent='copied';setTimeout(()=>b.textContent='copy command',1200)}});
 function sideHelp(){const ents=VN.filter(n=>!n.seed&&n.type!=='source');const byT={};ents.forEach(n=>byT[n.type]=(byT[n.type]||0)+1);
- return `<h2>Overview</h2><dl><dt>Seeds</dt><dd>${D.seeds.map(s=>`${esc(s.value)}<div style="color:#667085;font-size:11.5px">searched: ${esc((s.variants||[]).join(', '))}</div>${s.earliest?`<div style="color:#667085;font-size:11.5px">range: <span class="mono">${esc(s.earliest)} → ${esc(s.latest||'now')}</span></div>`:''}`).join('')}</dd>${VE.some(e=>e.kind==='cooccur')?`<dt>Seed links</dt><dd>${VE.filter(e=>e.kind==='cooccur').map(e=>`${esc(short(N.get(e.s).label))} ⇄ ${esc(short(N.get(e.t).label))}: ${e.count.toLocaleString()}`).join('<br>')}</dd>`:''}<dt>Sources</dt><dd>${VN.filter(n=>n.type==='source').length}</dd>
+ return `<h2>Overview</h2><dl><dt>Seeds</dt><dd>${D.seeds.map(s=>`${esc(s.value)}<div style="color:#667085;font-size:11.5px">searched: ${(s.terms&&s.terms.length)?s.terms.map(([l,v])=>`${esc(l)} <span class="mono">${esc(v)}</span>`).join('<br>'):esc((s.variants||[]).join(', '))}</div>${s.earliest?`<div style="color:#667085;font-size:11.5px">range: <span class="mono">${esc(s.earliest)} → ${esc(s.latest||'now')}</span></div>`:''}`).join('')}</dd>${VE.some(e=>e.kind==='cooccur')?`<dt>Seed links</dt><dd>${VE.filter(e=>e.kind==='cooccur').map(e=>`${esc(short(N.get(e.s).label))} ⇄ ${esc(short(N.get(e.t).label))}: ${e.count.toLocaleString()}`).join('<br>')}</dd>`:''}<dt>Sources</dt><dd>${VN.filter(n=>n.type==='source').length}</dd>
  <dt>Entities</dt><dd>${Object.entries(byT).map(([t,c])=>`${c} ${t}`).join(', ')||'—'}</dd><dt>Period</dt><dd class="mono">${esc(ft(T0))} → ${esc(ft(T1))}</dd></dl>
  <p style="color:#667085">Press <b>Play</b> to replay how the relations appeared. Edge colour = first seen (blue early → orange late), width = events (log scale); new edges flash red. Dashed nodes are infrastructure (present in most events of a source), hidden by default.</p>
  ${D.sanitized?'<p class="tag infra">Sanitised build: identifiers replaced, samples and pivots removed.</p>':''}`}

@@ -782,7 +782,10 @@ def cmd_build(args):
     samp = {} if args.sanitize else {f"{a}|{b}": v for (a, b), v in samples.items()}
     seeds_out = [{"value": mapping.get(s["value"], s["value"]) if args.sanitize else s["value"],
                   "key": seed_keys[s["value"].lower()], "earliest": s["earliest"], "latest": s["latest"],
-                  "variants": s.get("variants", ["as given"])}
+                  "variants": s.get("variants", ["as given"]),
+                  # the strings searched (as given, decoded, encoded...), for the report's Splunk links
+                  "terms": [] if args.sanitize else [[l, v] for l, v in seed_terms[s["value"]]
+                                                     if l in s.get("variants", ["as given"])]}
                  for s in case["seeds"]]
     case_label, splunk_cfg = " + ".join(str(Path(c)) for c in args.case), {"base": (args.splunk_base or SETTINGS["splunk_base"]).rstrip("/"),
                                                                                     "locale": args.locale or SETTINGS["splunk_locale"],

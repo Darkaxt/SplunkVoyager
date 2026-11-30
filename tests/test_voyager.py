@@ -686,6 +686,21 @@ class EndToEndTest(unittest.TestCase):
         self.assertIn('"kind":"cooccur"', html)       # the two seeds appear in the same web request
         self.assertTrue((case / "graph_entities.csv").is_file())
 
+    def test_entity_mapper_report_uses_every_searched_form(self):
+        """A seed typed decoded ('../etc/passwd') is found in the logs only URL-encoded ('..%2Fetc%2Fpasswd'):
+        the report's Splunk links must search every form, not only the one typed."""
+        case = Path(self.tmp.name, "case_enc")
+        self.run_py("pivot_graph.py", "seed", case, "../etc/passwd", "--earliest", "1792454400", "--latest", "1792713600",
+                    "--poll", "1")
+        self.run_py("pivot_graph.py", "build", case, "-o", case / "graph.html", "--bin", "1")
+        html = (case / "graph.html").read_text(encoding="utf-8")
+        self.assertIn('"terms":', html)
+        self.assertIn('["url-encoded","..%2Fetc%2Fpasswd"]', html.replace(", ", ","))
+        self.assertIn('["as given","../etc/passwd"]', html.replace(", ", ","))
+        self.assertIn("const sq=v=>", html)
+        self.assertIn("${srcSpl(n)} ${sq(s)}", html)        # source pivots use every form
+        self.assertIn('"url-encoded":', html)                # the events were found through the encoded form
+
 
 if __name__ == "__main__":
     unittest.main()
