@@ -147,7 +147,10 @@ fits the budget; otherwise matched parameters only, in as many slices by site an
 analysed one after the other and merged (a unit or a series never spans two slices, so the result is the same
 as one run; line numbers point at the whole file). A stage whose memory passes twice the budget (at most 60% of
 RAM) is stopped, since Windows pages to disk rather than raising an out-of-memory error.
-Each finished slice is compressed at once (about a tenth of the size), and a stopped or interrupted run
+Slices run in parallel as far as memory allows: a slice starts only if the running ones stay within twice the
+budget and the machine has the memory free (estimated at first, then from the peaks measured on finished
+slices), up to `VOYAGER_ANALYSIS_WORKERS` (default half the cores, at most 6); if free memory falls under 10%,
+the slice started last is stopped and queued again. Each finished slice is compressed at once (about a tenth of the size), and a stopped or interrupted run
 continues with the slices already analysed. The merge reads the slices element by element and keeps attack
 units whole; units of other categories are counted by category (`meta.compacted`) rather than kept, except
 what the report's "related crawling" uses (requests from attacking addresses per hour, and the count of the

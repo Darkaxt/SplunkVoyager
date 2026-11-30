@@ -348,9 +348,10 @@ class _Progress:
     "buckets=x/y"): one line every `every` seconds, with the time, the share of the total, the rate and the time
     left. The total of "records" is the parameter count the assessor reported. Other lines pass unchanged."""
 
-    def __init__(self, totals=None, every=30, out=None, clock=None):
+    def __init__(self, totals=None, every=30, out=None, clock=None, prefix=""):
         import time
         self.totals, self.every, self.out = dict(totals or {}), every, out or sys.stderr
+        self.prefix, self.proc, self.peak = prefix, None, 0
         self.clock = clock or time.time
         self.state, self.held = {}, None
 
@@ -366,7 +367,7 @@ class _Progress:
             if d:
                 self.totals["records"] = int(d.group(1).replace(",", ""))
             self.flush()
-            self.out.write(raw)
+            self.out.write(self.prefix + raw if self.prefix and raw.strip() else raw)
             return
         stage, field, n, total, rest = m.groups()
         if self.held and self.held[0] != (stage, field):
@@ -383,7 +384,7 @@ class _Progress:
             extra.append(f"{rate:,.0f}/s")
             if total and total > n:
                 extra.append(f"about {self._fmt((total - n) / rate)} left")
-        text = (f"[{datetime.now():%H:%M:%S}] [{stage}] {field}={n:,}" + (f"/{total:,}" if total and not m.group(4) else
+        text = (f"{self.prefix}[{datetime.now():%H:%M:%S}] [{stage}] {field}={n:,}" + (f"/{total:,}" if total and not m.group(4) else
                 (f"/{total:,}" if m.group(4) else "")) + rest + (f"  ({', '.join(extra)})" if extra else "") + "\n")
         if st["last"] is None or now - st["last"] >= self.every:
             st["last"] = now
@@ -429,6 +430,7 @@ def _run_tee(argv, progress=None, limit=None):
     progress = progress or _Progress()
     p = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8",
                          errors="replace")
+    progress.proc = p                       # for a caller that has to stop it (memory of parallel slices)
     state = {"killed": False, "peak": 0}
 
     def guard():
@@ -443,6 +445,7 @@ def _run_tee(argv, progress=None, limit=None):
             except Exception:
                 rss = 0
             state["peak"] = max(state["peak"], rss)
+            progress.peak = max(progress.peak, rss)
             if limit and rss > limit:
                 state["killed"] = True
                 try:
@@ -460,9 +463,10 @@ def _run_tee(argv, progress=None, limit=None):
         progress.line(line)
         oom = oom or "MemoryError" in line
     progress.flush()
+    p.stdout.close()
     rc = p.wait()
     if state["killed"]:
-        print(f"\n[{datetime.now():%H:%M:%S}] Stopped: it was using {state['peak'] / 2**30:,.1f} GB, past the limit of "
+        print(f"\n{progress.prefix}[{datetime.now():%H:%M:%S}] Stopped: it was using {state['peak'] / 2**30:,.1f} GB, past the limit of "
               f"{limit / 2**30:,.1f} GB for this machine.", file=sys.stderr, flush=True)
         return rc or 1, True
     return rc, oom
@@ -477,19 +481,27 @@ def _sha256(path):
     return h.hexdigest()
 
 
-def _analyse_once(pa, src, out, mode, limit):
-    """Assessor + analyzer on one requests file; the source fields then point at it. (rc, out of memory)"""
+def _analyse_once(pa, src, out, mode, limit, prefix="", stats=None):
+    """Assessor + analyzer on one requests file; the source fields then point at it. (rc, out of memory)
+    stats (a dict), when given, gets the running stage's progress object ("progress": its process) and the
+    peak memory ("peak")."""
+    stats = stats if stats is not None else {}
     import hashlib
     res = out.with_name(".resolutions-" + out.stem + ".jsonl.pax")      # keyed container, like the pipeline's own
     try:
         assess = [sys.executable, "-I", str(pa / "payload_assessor.py"), str(src), "-o", str(res), "--format", "jsonl"]
         if mode == "full":
             assess.append("--include-unmatched")
-        progress = _Progress()
+        progress = _Progress(prefix=prefix)
+        stats["progress"] = progress
         rc, oom = _run_tee(assess, progress, limit)
-        if rc == 0:
+        stats["peak"] = max(stats.get("peak", 0), progress.peak)
+        if rc == 0 and not stats.get("cancel"):
+            p2 = _Progress(progress.totals, prefix=prefix)
+            stats["progress"] = p2
             rc, oom = _run_tee([sys.executable, "-I", str(pa / "payload_analyzer.py"), str(res), "-o", str(out)],
-                               _Progress(progress.totals), limit)
+                               p2, limit)
+            stats["peak"] = max(stats.get("peak", 0), p2.peak)
         if rc != 0:
             return rc, oom
         # the analyzer hashes the decoded intermediate; recompute it the same way to find it in the output
@@ -595,7 +607,7 @@ def _attack_cats(pa):
     return set(report_builder.ATTACK)
 
 
-def _finish_slice(pa, sdir, i, log):
+def _finish_slice(pa, sdir, i, log, peak=None):
     """A slice's analysis done: the IP addresses that sent attack payloads (for the merge), then both outputs
     compressed (.gz, about a tenth of the size)."""
     import gzip
@@ -617,7 +629,9 @@ def _finish_slice(pa, sdir, i, log):
         after += tmp.stat().st_size
         os.replace(tmp, str(f) + ".gz")
         f.unlink()
-    (sdir / f"s{i:04d}.summary.json").write_text(json.dumps({"attack_ips": sorted(ips)}), encoding="utf-8")
+    (sdir / f"s{i:04d}.summary.json").write_text(json.dumps({"attack_ips": sorted(ips), "peak": peak,
+                                                             "size": (sdir / f"s{i:04d}.map").stat().st_size}),
+                                                 encoding="utf-8")
     log(f"[{datetime.now():%H:%M:%S}] Slice {i + 1} compressed: {before / 2**30:,.2f} GB -> {after / 2**30:,.2f} GB")
 
 
@@ -758,6 +772,121 @@ def _split_requests(src, sdir, k, log):
     return [len(m) for m in maps], sizes
 
 
+def _mem():
+    """(total, available) bytes of RAM, or None."""
+    try:
+        import psutil
+        v = psutil.virtual_memory()
+        return v.total, v.available
+    except Exception:
+        return None
+
+
+def _run_slices(pa, sdir, todo, k, budget, limit, log):
+    """Analyse slices in parallel, as many as memory allows.
+
+    A slice is assumed to need its planned estimate (MATCHED_FACTOR x its size) until slices have finished:
+    then the largest measured peak per byte (x1.25). A slice starts only if the slices running stay within
+    twice the budget (50% of RAM by default), the machine has that much free, and fewer than the maximum run
+    (VOYAGER_ANALYSIS_WORKERS, default half the cores, at most 6). If free memory falls under 10%, the slice
+    started last is stopped and queued again, and one fewer runs from then on."""
+    import threading
+    gb = lambda b: f"{b / 2**30:,.1f} GB"
+    BASE = 120 * 2**20
+    cores = os.cpu_count() or 2
+    wmax = int(os.environ.get("VOYAGER_ANALYSIS_WORKERS") or max(1, min(6, cores // 2)))
+    combined = budget * 2
+    sizes = {i: (sdir / f"s{i:04d}.jsonl").stat().st_size for i in todo}
+    rate = []                                       # measured peak bytes per byte of requests
+
+    for f in sdir.glob("s*.summary.json"):
+        sm = json.loads(f.read_text(encoding="utf-8"))
+        if sm.get("peak") and sm.get("jsonl_size"):
+            rate.append(max(0, sm["peak"] - BASE) / sm["jsonl_size"])
+
+    def est(i):                                     # a process's own memory, plus so much per byte of requests
+        return int(BASE + sizes[i] * (max(rate) * 1.25 if rate else MATCHED_FACTOR))
+
+    queue, running, failed = list(todo), {}, []
+    lock = threading.Lock()
+
+    def work(i, st):
+        jl, sout = sdir / f"s{i:04d}.jsonl", sdir / f"s{i:04d}.analysis.json"
+        try:
+            rc, oom = _analyse_once(pa, jl, sout, "matched-only", limit, prefix=f"[slice {i + 1}] ", stats=st)
+            if st.get("cancel"):
+                return
+            if rc != 0:
+                with lock:
+                    failed.append((i, oom, rc))
+                return
+            _finish_slice(pa, sdir, i, log, st.get("peak"))
+            sm = json.loads((sdir / f"s{i:04d}.summary.json").read_text(encoding="utf-8"))
+            sm["jsonl_size"] = sizes[i]
+            (sdir / f"s{i:04d}.summary.json").write_text(json.dumps(sm), encoding="utf-8")
+            if st.get("peak"):
+                with lock:
+                    rate.append(max(0, st["peak"] - BASE) / max(sizes[i], 1))
+            jl.unlink(missing_ok=True)
+        except Exception as e:                           # recorded; the other slices finish first
+            with lock:
+                failed.append((i, False, repr(e)))
+
+    log(f"\n[{datetime.now():%H:%M:%S}] {len(todo)} slice(s) to analyse, up to {wmax} at once within {gb(combined)}")
+    last_note = 0
+    while queue or running:
+        # start what memory allows
+        while queue and len(running) < wmax and not failed:
+            i = queue[0]
+            need = est(i)
+            used = sum(r["est"] for r in running.values())
+            m = _mem()
+            if running and (used + need > combined or (m and m[1] < need * 1.2)):
+                break
+            queue.pop(0)
+            st = {}
+            t = threading.Thread(target=work, args=(i, st), daemon=True, name=f"slice-{i + 1}")
+            running[i] = {"thread": t, "est": need, "stats": st, "started": time.time()}
+            log(f"\n[{datetime.now():%H:%M:%S}] == Slice {i + 1}/{k}: {(sdir / f's{i:04d}.map').stat().st_size // 4:,} "
+                f"requests ({sizes[i] / 2**20:,.0f} MB), about {gb(need)} of memory; {len(running)} running")
+            t.start()
+        time.sleep(2)
+        # free memory too low: stop the slice started last, queue it again, run one fewer
+        m = _mem()
+        if m and m[1] < m[0] * 0.10 and len(running) > 1:
+            i = max(running, key=lambda j: running[j]["started"])
+            r = running[i]
+            r["stats"]["cancel"] = True
+            pr = r["stats"].get("progress")
+            try:
+                import psutil
+                if pr and pr.proc:
+                    proc = psutil.Process(pr.proc.pid)
+                    for x in proc.children(recursive=True) + [proc]:
+                        x.kill()
+            except Exception:
+                pass
+            r["thread"].join()
+            del running[i]
+            queue.insert(0, i)
+            wmax = max(1, len(running))
+            log(f"[{datetime.now():%H:%M:%S}] Free memory under 10%: slice {i + 1} stopped and queued again; "
+                f"at most {wmax} at once from now on")
+            continue
+        for i in [j for j, r in running.items() if not r["thread"].is_alive()]:
+            del running[i]
+        if time.time() - last_note > 600 and running:
+            last_note = time.time()
+            log(f"[{datetime.now():%H:%M:%S}] Slices running: {', '.join(str(j + 1) for j in sorted(running))}; "
+                f"{len(queue)} waiting")
+    if failed:
+        i, oom, rc = failed[0]
+        if oom:
+            log(f"Slice {i + 1} ran out of memory: its sites and paths need more than {gb(limit)}. "
+                f"Set VOYAGER_ANALYSIS_MEMORY_GB lower for more, smaller slices (one site and path can't be split).")
+        raise SystemExit(f"Slice {i + 1} failed ({rc}); the slices finished so far are kept: Resume continues from them")
+
+
 def analyse(requests_path, out, low_memory=False):
     """
     payload_assessor -> payload_analyzer, then the source fields point at the input.
@@ -823,30 +952,25 @@ def analyse(requests_path, out, low_memory=False):
             if not counts[i]:
                 (sdir / f"s{i:04d}.jsonl").unlink()
         (sdir / "plan.json").write_text(json.dumps(plan), encoding="utf-8")
-    parts, dparts = [], []
+    parts, dparts, todo = [], [], []
     for i in range(k):
         jl, sout, mp = sdir / f"s{i:04d}.jsonl", sdir / f"s{i:04d}.analysis.json", sdir / f"s{i:04d}.map"
         if mp.stat().st_size == 0:
             continue                                            # no request fell in this slice
         if not (sdir / f"s{i:04d}.summary.json").is_file():
             if jl.is_file():
-                rows = mp.stat().st_size // 4
-                log(f"\n[{datetime.now():%H:%M:%S}] == Slice {i + 1}/{k}: {rows:,} requests ({jl.stat().st_size / 2**20:,.0f} MB)")
-                rc, oom = _analyse_once(pa, jl, sout, "matched-only", limit)
-                if rc != 0:
-                    if oom:
-                        log(f"Slice {i + 1} ran out of memory: its sites and paths need more than {gb(limit)}. "
-                            f"Set VOYAGER_ANALYSIS_MEMORY_GB lower for more, smaller slices (one site and path can't be split).")
-                    raise SystemExit(rc)
-            elif not sout.is_file():
+                todo.append(i)
+            elif sout.is_file():
+                _finish_slice(pa, sdir, i, log)                 # analysed by an earlier run, not yet compressed
+            else:
                 raise SystemExit(f"Slice {i + 1} has neither its requests nor its analysis in {sdir}: "
                                  f"delete that folder to start the slices again")
-            _finish_slice(pa, sdir, i, log)
-            jl.unlink(missing_ok=True)
         else:
             log(f"Slice {i + 1}/{k}: analysed earlier")
         parts.append((Path(str(sout) + ".gz"), mp))
         dparts.append((Path(str(_determined_path(sout)) + ".gz"), mp))
+    if todo:
+        _run_slices(pa, sdir, todo, k, budget, limit, log)
     attackers = set()
     for f in sdir.glob("s*.summary.json"):
         attackers.update(json.loads(f.read_text(encoding="utf-8"))["attack_ips"])
