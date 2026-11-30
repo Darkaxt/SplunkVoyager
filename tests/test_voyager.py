@@ -514,15 +514,52 @@ class EndToEndTest(unittest.TestCase):
         self.assertEqual(json.loads((d / "sliced.mode.json").read_text())["slices"], 4)
         self.assertNotIn("slices", json.loads((d / "single.mode.json").read_text()))
         a, b = (json.loads((d / f).read_text(encoding="utf-8")) for f in ("single.json", "sliced.json"))
+        sys.path.insert(0, str(ROOT / "payload_analyzer"))
+        from report_builder import ATTACK
         units = lambda r: {u["unit_id"]: (u["effective_category"], sorted(o["source_jsonl_line"] for o in u["occurrences"]))
-                           for u in r["units"]}
-        self.assertEqual(units(a), units(b))
-        self.assertEqual({x["series_id"]: x for x in a["series"]}, {x["series_id"]: x for x in b["series"]})
+                           for u in r["units"] if u["effective_category"] in ATTACK and not u.get("voyager_summary")}
+        self.assertEqual(units(a), units(b))                 # attack units whole, with their lines in requests.jsonl
+        kept = {x["series_id"] for x in b["series"]}
+        self.assertEqual({k: x for k, x in ((x["series_id"], x) for x in a["series"]) if k in kept},
+                         {x["series_id"]: x for x in b["series"]})
+        self.assertEqual(len(a["series"]) - len(kept), b["meta"]["compacted"]["series_dropped"])
         for k in ("category_counts", "units_total", "units_emitted", "source", "source_sha256"):
             self.assertEqual(a["meta"][k], b["meta"][k], k)
         self.assertEqual(units(json.loads((d / "single.determined.json").read_text(encoding="utf-8"))),
                          units(json.loads((d / "sliced.determined.json").read_text(encoding="utf-8"))))
         self.assertFalse(list(d.glob(".slices-*")))
+        self.assertTrue(json.loads((d / "sliced.mode.json").read_text())["compacted"])
+        # compaction: a full analysis dealt into 3 compressed slices merges into a far smaller one whose report
+        # model is identical (unrelated count restored, related crawling kept exactly)
+        import gzip
+        from array import array
+        sys.path.insert(0, str(ROOT / "payload_analyzer"))
+        import report_builder as rb
+        full = json.loads((d / "analysis.json").read_text(encoding="utf-8"))
+        self.assertGreater(sum(u["effective_category"] not in rb.ATTACK for u in full["units"]), 50)
+        n = sum(1 for _ in open(d / "requests.jsonl", encoding="utf-8"))
+        home = {u["unit_id"]: j % 3 for j, u in enumerate(full["units"])}
+        parts = []
+        for i in range(3):
+            pmeta = dict(full["meta"]) if i == 0 else {"units_total": 0}
+            body = {"series": [x for x in full["series"] if home.get(x["members"][0]["unit_id"]) == i], "meta": pmeta,
+                    "units": [u for u in full["units"] if home[u["unit_id"]] == i], "unmatched": []}
+            with gzip.open(d / f"p{i}.json.gz", "wt", encoding="utf-8") as fh:
+                json.dump(body, fh, indent=2)
+            (d / f"p{i}.map").write_bytes(array("I", range(1, n + 1)).tobytes())
+            parts.append((d / f"p{i}.json.gz", d / f"p{i}.map"))
+        self.assertEqual([v for _, v in network_feed.iter_analysis(parts[0][0]) if _ == "units"],
+                         [u for u in full["units"] if home[u["unit_id"]] == 0])
+        attackers = {ip for u in full["units"] if u["effective_category"] in rb.ATTACK
+                     for o in u["occurrences"] for ip in (o.get("activity") or {}).get("source_ips") or []}
+        network_feed._merge_slices(ROOT / "payload_analyzer", parts, d / "compact.json", d / "requests.jsonl", "x", 3, attackers)
+        comp = json.loads((d / "compact.json").read_text(encoding="utf-8"))
+        self.assertLess((d / "compact.json").stat().st_size * 3, (d / "analysis.json").stat().st_size)
+        ma, mb = rb.build_model(full), rb.build_model(comp)
+        mb["scope"]["unrelated"] = comp["meta"]["compacted"]["unrelated_units"]
+        ma["meta"] = mb["meta"] = {}
+        self.assertEqual(ma, mb)
+        self.assertGreater(ma["crawl"]["other_requests"], 0)
         # credentials in URLs: full values in credentials.jsonl; in the report and findings never as plain text
         creds = [json.loads(l) for l in (d / "credentials.jsonl").read_text(encoding="utf-8").splitlines()]
         got = {(c["kind"], c["site"], c["user"], c["secret"]) for c in creds}

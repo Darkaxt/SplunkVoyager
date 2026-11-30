@@ -528,48 +528,190 @@ def _remap_lines(obj, lines):
                 _remap_lines(v, lines)
 
 
+def _open_text(path):
+    import gzip
+    return gzip.open(path, "rt", encoding="utf-8") if str(path).endswith(".gz") else open(path, encoding="utf-8")
+
+
+def iter_analysis(path):
+    """An analysis file, one top-level element at a time, without loading it whole: yields (key, element) for
+    each item of the top-level arrays (series, units, unmatched) and (key, value) for the others (meta).
+    Payload Analyzer writes with indent=2 (text values never hold a raw line break), so each item of a
+    top-level array starts and ends at four spaces of indent. Plain or .gz. Other layouts are read whole."""
+    with _open_text(path) as fh:
+        first = fh.readline()
+        if first.rstrip("\r\n") != "{":
+            fh.seek(0)
+            for k, v in json.load(fh).items():
+                if isinstance(v, list):
+                    for x in v:
+                        yield k, x
+                else:
+                    yield k, v
+            return
+        key, in_array, buf = None, False, None
+        for line in fh:
+            if buf is not None:                              # inside an element / the object value
+                buf.append(line)
+                ind = len(line) - len(line.lstrip(" "))
+                closing = line.lstrip(" ")[:1] in ("}", "]")
+                if closing and ind == (4 if in_array else 2):
+                    text = "".join(buf).rstrip().rstrip(",")
+                    buf = None
+                    yield key, json.loads(text)
+                    if not in_array:
+                        key = None
+                continue
+            stripped = line.strip()
+            if not stripped or stripped == "}":
+                continue
+            ind = len(line) - len(line.lstrip(" "))
+            if ind == 2 and stripped.startswith('"'):        # a top-level key
+                k, rest = stripped[1:].split('"', 1)
+                rest = rest.split(":", 1)[1].strip()
+                if rest == "[":
+                    key, in_array = k, True
+                elif rest in ("[]", "[],"):
+                    continue
+                elif rest in ("{",):
+                    key, in_array, buf = k, False, [line.split(":", 1)[1]]
+                else:
+                    yield k, json.loads(rest.rstrip(","))
+                continue
+            if in_array and ind == 2 and stripped.startswith("]"):
+                key, in_array = None, False
+                continue
+            if in_array and ind == 4:
+                if stripped in ("{", "["):
+                    buf = [line]
+                else:
+                    yield key, json.loads(stripped.rstrip(","))
+
+
+def _attack_cats(pa):
+    if str(pa) not in sys.path:
+        sys.path.insert(0, str(pa))
+    import report_builder
+    return set(report_builder.ATTACK)
+
+
+def _finish_slice(pa, sdir, i, log):
+    """A slice's analysis done: the IP addresses that sent attack payloads (for the merge), then both outputs
+    compressed (.gz, about a tenth of the size)."""
+    import gzip
+    attack = _attack_cats(pa)
+    out = sdir / f"s{i:04d}.analysis.json"
+    ips = set()
+    for key, u in iter_analysis(out):
+        if key == "units" and u.get("effective_category") in attack:
+            for o in u.get("occurrences") or []:
+                ips.update((o.get("activity") or {}).get("source_ips") or [])
+    before = after = 0
+    for f in (out, _determined_path(out)):
+        if not f.is_file():
+            continue
+        tmp = Path(str(f) + ".gz.tmp")
+        with open(f, "rb") as src, gzip.open(tmp, "wb", compresslevel=3) as dst:
+            shutil.copyfileobj(src, dst, 1 << 20)
+        before += f.stat().st_size
+        after += tmp.stat().st_size
+        os.replace(tmp, str(f) + ".gz")
+        f.unlink()
+    (sdir / f"s{i:04d}.summary.json").write_text(json.dumps({"attack_ips": sorted(ips)}), encoding="utf-8")
+    log(f"[{datetime.now():%H:%M:%S}] Slice {i + 1} compressed: {before / 2**30:,.2f} GB -> {after / 2**30:,.2f} GB")
+
+
 SUM_META = ("units_total", "units_emitted", "errors_total", "excluded_units", "excluded_requests")
 
 
-def _merge_slices(parts, dest, src, src_sha, slices):
-    """Analyses of slices (each a whole set of sites + paths) -> one analysis, written without holding it all:
-    units and series are copied slice by slice; counts are added; line numbers point at the whole file."""
+def _merge_slices(pa, parts, dest, src, src_sha, slices, attackers):
+    """Analyses of slices (each a whole set of sites + paths) -> one analysis, streamed slice by slice.
+
+    Attack units and the series that hold one are kept whole (line numbers pointing at the whole file).
+    Units of other categories are only counted, by category (meta.compacted; the report's "unrelated actions"
+    gets that count back afterwards), except what the report's "related crawling" uses: their requests from
+    addresses that also sent attack payloads, per hour and set of addresses, and the number of all the others.
+    That keeps the merged analysis about the size of the attack findings, however large the traffic."""
     from array import array
+    from collections import Counter, defaultdict
+    attack = _attack_cats(pa)
     meta, unmatched = None, []
+    unrelated, crawl, other = Counter(), defaultdict(int), {"n": 0, "t": None}
+    series_kept = series_dropped = 0
     tmp_u, tmp_s = Path(str(dest) + ".units.tmp"), Path(str(dest) + ".series.tmp")
-    n_u = n_s = 0
+    n_u = 0
     with open(tmp_u, "w", encoding="utf-8") as fu, open(tmp_s, "w", encoding="utf-8") as fs:
         for part, map_file in parts:
-            r = json.loads(Path(part).read_text(encoding="utf-8"))
             lines = array("I")
             lines.frombytes(Path(map_file).read_bytes())
-            for key, fh in (("units", fu), ("series", fs)):
-                for item in r.get(key) or []:
-                    _remap_lines(item, lines)
-                    if key == "units":
-                        fh.write(("," if n_u else "") + json.dumps(item, ensure_ascii=False))
-                        n_u += 1
+            sbuf = Path(str(dest) + ".slice-series.tmp")
+            attack_ids = set()
+            with open(sbuf, "w", encoding="utf-8") as fb:
+                for key, el in iter_analysis(part):
+                    if key == "series":
+                        _remap_lines(el, lines)
+                        fb.write(json.dumps(el, ensure_ascii=False) + "\n")
+                    elif key == "units":
+                        cat = el.get("effective_category")
+                        if cat in attack:
+                            _remap_lines(el, lines)
+                            fu.write(("," if n_u else "") + json.dumps(el, ensure_ascii=False))
+                            n_u += 1
+                            attack_ids.add(el.get("unit_id"))
+                            continue
+                        unrelated[str(cat)] += 1
+                        for o in el.get("occurrences") or []:
+                            act = o.get("activity") or {}
+                            ips = tuple(sorted(act.get("source_ips") or ()))
+                            ts = act.get("first_seen") or el.get("first_seen")
+                            n = int(act.get("request_count") or 1)
+                            if attackers.intersection(ips) and ts:
+                                crawl[(str(cat), ts[:13] + ":00:00", ips)] += n
+                            elif ts:
+                                other["n"] += n
+                                other["t"] = other["t"] or ts
+                    elif key == "unmatched":
+                        unmatched.append(el)
+                    elif key == "meta":
+                        m = el or {}
+                        if meta is None:
+                            meta = dict(m)
+                            for k in ("category_counts", "effective_category_counts"):
+                                meta[k] = dict(m.get(k) or {})
+                            meta["error_unit_ids"] = list(m.get("error_unit_ids") or [])
+                        else:
+                            for k in SUM_META:
+                                if k in m:
+                                    meta[k] = (meta.get(k) or 0) + (m.get(k) or 0)
+                            for k in ("category_counts", "effective_category_counts"):
+                                for c, v in (m.get(k) or {}).items():
+                                    meta[k][c] = meta[k].get(c, 0) + v
+                            meta["error_unit_ids"] += m.get("error_unit_ids") or []
+            with open(sbuf, encoding="utf-8") as fb:
+                for line in fb:                                # series of this slice that hold an attack unit
+                    sr = json.loads(line)
+                    if any(mb.get("unit_id") in attack_ids for mb in sr.get("members") or []):
+                        fs.write(("," if series_kept else "") + line.rstrip("\n"))
+                        series_kept += 1
                     else:
-                        fh.write(("," if n_s else "") + json.dumps(item, ensure_ascii=False))
-                        n_s += 1
-            unmatched += r.get("unmatched") or []
-            m = r.get("meta") or {}
-            if meta is None:
-                meta = dict(m)
-                for k in ("category_counts", "effective_category_counts"):
-                    meta[k] = dict(m.get(k) or {})
-                meta["error_unit_ids"] = list(m.get("error_unit_ids") or [])
-            else:
-                for k in SUM_META:
-                    if k in m:
-                        meta[k] = (meta.get(k) or 0) + (m.get(k) or 0)
-                for k in ("category_counts", "effective_category_counts"):
-                    for c, v in (m.get(k) or {}).items():
-                        meta[k][c] = meta[k].get(c, 0) + v
-                meta["error_unit_ids"] += m.get("error_unit_ids") or []
-            del r
+                        series_dropped += 1
+            sbuf.unlink()
+        # what the report's "related crawling" reads from the units that were only counted
+        stubs = defaultdict(list)
+        for (cat, hour, ips), n in sorted(crawl.items()):
+            stubs[cat].append({"activity": {"first_seen": hour, "request_count": n, "source_ips": list(ips)}})
+        if other["n"]:
+            stubs["not_attack"].append({"activity": {"first_seen": other["t"], "request_count": other["n"], "source_ips": []}})
+        for cat, occs in sorted(stubs.items()):
+            fu.write(("," if n_u else "") + json.dumps({"unit_id": f"voyager_summary_{cat}", "effective_category": cat,
+                                                         "occurrences": occs, "voyager_summary": True}))
+            n_u += 1
     meta = meta or {}
-    meta.update(source=str(src), source_sha256=src_sha, source_container_sha256=None, slices=slices)
+    meta.update(source=str(src), source_sha256=src_sha, source_container_sha256=None, slices=slices,
+                compacted={"unrelated_units": sum(unrelated.values()), "by_category": dict(unrelated),
+                           "series_dropped": series_dropped,
+                           "note": "Units of non-attack categories are counted here, not kept; their requests "
+                                   "from attacking addresses are summarised per hour (voyager_summary units)."})
     tmp = Path(str(dest) + ".tmp")
     with open(tmp, "w", encoding="utf-8") as fh:
         fh.write('{"meta": ' + json.dumps(meta, ensure_ascii=False) + ', "series": [')
@@ -661,35 +803,62 @@ def analyse(requests_path, out, low_memory=False):
         mode_file.write_text(json.dumps({"mode": "matched-only", "reason": reason}), encoding="utf-8")
         return
     sdir = out.with_name(".slices-" + out.stem)
-    shutil.rmtree(sdir, ignore_errors=True)
-    sdir.mkdir()
+    st = src.stat()
+    plan = {"source_size": st.st_size, "source_mtime": int(st.st_mtime), "slices": k, "mode": "matched-only"}
+    maps = sorted(sdir.glob("s*.map")) if sdir.is_dir() else []
     try:
+        old_plan = json.loads((sdir / "plan.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        old_plan = None
+    # a run stopped or interrupted part-way: the slices already analysed are kept
+    reuse = sdir.is_dir() and len(maps) == k and (old_plan == plan or old_plan is None)
+    if reuse:
+        log(f"Continuing the {k} slices of an earlier run in {sdir}")
+    else:
+        shutil.rmtree(sdir, ignore_errors=True)
+        sdir.mkdir()
         log(f"Splitting the requests into {k} slices by site and path (about {gb(size / k * MATCHED_FACTOR)} of memory each)")
         counts, sizes = _split_requests(src, sdir, k, log)
-        parts, dparts = [], []
         for i in range(k):
             if not counts[i]:
                 (sdir / f"s{i:04d}.jsonl").unlink()
-                continue
-            log(f"\n[{datetime.now():%H:%M:%S}] == Slice {i + 1}/{k}: {counts[i]:,} requests ({sizes[i] / 2**20:,.0f} MB)")
-            sout = sdir / f"s{i:04d}.analysis.json"
-            rc, oom = _analyse_once(pa, sdir / f"s{i:04d}.jsonl", sout, "matched-only", limit)
-            if rc != 0:
-                if oom:
-                    log(f"Slice {i + 1} ran out of memory: its sites and paths need more than {gb(limit)}. "
-                        f"Set VOYAGER_ANALYSIS_MEMORY_GB lower for more, smaller slices (one site and path can't be split).")
-                raise SystemExit(rc)
-            (sdir / f"s{i:04d}.jsonl").unlink()
-            parts.append((sout, sdir / f"s{i:04d}.map"))
-            dparts.append((_determined_path(sout), sdir / f"s{i:04d}.map"))
-        log(f"\n[{datetime.now():%H:%M:%S}] Merging the {len(parts)} slice analyses")
-        src_sha = _sha256(src)
-        _merge_slices(parts, out, src, src_sha, k)
-        if all(Path(p).is_file() for p, _ in dparts):
-            _merge_slices(dparts, _determined_path(out), src, src_sha, k)
-        mode_file.write_text(json.dumps({"mode": "matched-only", "reason": reason, "slices": k}), encoding="utf-8")
-    finally:
-        shutil.rmtree(sdir, ignore_errors=True)
+        (sdir / "plan.json").write_text(json.dumps(plan), encoding="utf-8")
+    parts, dparts = [], []
+    for i in range(k):
+        jl, sout, mp = sdir / f"s{i:04d}.jsonl", sdir / f"s{i:04d}.analysis.json", sdir / f"s{i:04d}.map"
+        if mp.stat().st_size == 0:
+            continue                                            # no request fell in this slice
+        if not (sdir / f"s{i:04d}.summary.json").is_file():
+            if jl.is_file():
+                rows = mp.stat().st_size // 4
+                log(f"\n[{datetime.now():%H:%M:%S}] == Slice {i + 1}/{k}: {rows:,} requests ({jl.stat().st_size / 2**20:,.0f} MB)")
+                rc, oom = _analyse_once(pa, jl, sout, "matched-only", limit)
+                if rc != 0:
+                    if oom:
+                        log(f"Slice {i + 1} ran out of memory: its sites and paths need more than {gb(limit)}. "
+                            f"Set VOYAGER_ANALYSIS_MEMORY_GB lower for more, smaller slices (one site and path can't be split).")
+                    raise SystemExit(rc)
+            elif not sout.is_file():
+                raise SystemExit(f"Slice {i + 1} has neither its requests nor its analysis in {sdir}: "
+                                 f"delete that folder to start the slices again")
+            _finish_slice(pa, sdir, i, log)
+            jl.unlink(missing_ok=True)
+        else:
+            log(f"Slice {i + 1}/{k}: analysed earlier")
+        parts.append((Path(str(sout) + ".gz"), mp))
+        dparts.append((Path(str(_determined_path(sout)) + ".gz"), mp))
+    attackers = set()
+    for f in sdir.glob("s*.summary.json"):
+        attackers.update(json.loads(f.read_text(encoding="utf-8"))["attack_ips"])
+    log(f"\n[{datetime.now():%H:%M:%S}] Merging the {len(parts)} slice analyses ({len(attackers):,} attacking addresses)")
+    src_sha = _sha256(src)
+    _merge_slices(pa, parts, out, src, src_sha, k, attackers)
+    if all(p.is_file() for p, _ in dparts):
+        _merge_slices(pa, dparts, _determined_path(out), src, src_sha, k, attackers)
+    mode_file.write_text(json.dumps({"mode": "matched-only", "reason": reason, "slices": k, "compacted": True}),
+                         encoding="utf-8")
+    log(f"[{datetime.now():%H:%M:%S}] Merged analysis: {out.stat().st_size / 2**30:,.2f} GB")
+    shutil.rmtree(sdir, ignore_errors=True)
 
 
 def _replace_all(path, repl, chunk=1 << 20):
@@ -782,6 +951,10 @@ def iocs(analysis_path, out):
         if report.is_file():
             credentials.inject_report(report, creds, src.keys())
             print(f"Credentials section added to {report}", file=sys.stderr)
+    comp = (d.get("meta") or {}).get("compacted")
+    report = Path(analysis_path).with_name("report.html")
+    if comp and report.is_file():
+        _report_unrelated(report, comp["unrelated_units"])
     Path(out).write_text(json.dumps(res, indent=1), encoding="utf-8")
     print(f"{len(res['sources'])} attack sources, {len(res['callbacks'])} callback artifacts, "
           f"{len(res['targets'])} targeted sites"
@@ -795,6 +968,28 @@ def _masked_display(value):
     out = credentials.USERINFO.sub(lambda m: m.group(0)[:m.start(3) - m.start(0)]
                                    + credentials.mask(credentials.decode(m.group(3), plus=False)) + "@" + m.group(4), value)
     return {"display": out} if out != value else {}
+
+
+def _report_unrelated(report, n):
+    """A merged (compacted) analysis keeps non-attack units only as counts: give the report its true number of
+    'unrelated actions' (the figure the report would show from the full analysis)."""
+    pa = Path(__file__).resolve().parent / "payload_analyzer"
+    if str(pa) not in sys.path:
+        sys.path.insert(0, str(pa))
+    import report_builder as rb
+    h = Path(report).read_text(encoding="utf-8")
+    m = re.search(r'(<script type="application/octet-stream" id="d">)([A-Za-z0-9+/=\s]+)(<)', h)
+    if not m:
+        return
+    model = json.loads(rb.decode_html(h))
+    if (model.get("scope") or {}).get("unrelated") == n:
+        return
+    model["scope"]["unrelated"] = n
+    h = h[:m.start(2)] + rb.encode(model) + h[m.end(2):]
+    tmp = Path(str(report) + ".tmp")
+    tmp.write_text(h, encoding="utf-8")
+    os.replace(tmp, report)
+    print(f"Report: {n:,} unrelated actions (counted during the merge)", file=sys.stderr)
 
 
 def _requests_for(analysis_path, report):

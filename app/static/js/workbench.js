@@ -242,7 +242,7 @@ const WB = (() => {
         const kS = n.job + ':src', kC = n.job + ':cb', allS = f.sources || [], allC = f.callbacks || [];
         const src = showAll.has(kS) ? allS : allS.slice(0, TOP), cb = showAll.has(kC) ? allC : allC.slice(0, TOP);
         return `<div class="nrun" style="margin-bottom:18px">
-          ${n.mode && n.mode.mode === 'matched-only' ? `<div class="note warn" style="margin:0 0 8px">Analysed on matched parameters only (${esc(n.mode.reason)})${n.mode.slices ? `, in ${n.mode.slices} slices by site and path to stay within memory` : ''}: attack findings are complete; series cover only those parameters.</div>` : ''}
+          ${n.mode && n.mode.mode === 'matched-only' ? `<div class="note warn" style="margin:0 0 8px">Analysed on matched parameters only (${esc(n.mode.reason)})${n.mode.slices ? `, in ${n.mode.slices} slices by site and path to stay within memory` : ''}: attack findings are complete; series cover only those parameters.${n.mode.compacted ? ' Non-attack parameters are counted, not kept, in the analysis file (the report shows the same figures).' : ''}</div>` : ''}
           <div class="toolbar"><div><b>${esc(n.title)}</b> ${badge(n.status)}
             ${cats.map(([k, v]) => `<span class="badge cat">${esc(k)} ${v}</span>`).join('')}</div>
             <div>${n.report ? `<a class="b" target="_blank" href="/inv/${slug}/files/${esc(n.report)}">Open report</a>` : ''}
