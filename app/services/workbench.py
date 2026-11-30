@@ -297,6 +297,8 @@ def stop_job(slug, jid):
     jd = inv_dir(slug) / "jobs" / jid
     job = _read(jd / "job.json", {})
     pid = job.get("pid")
+    if pid and not _alive(pid, jid):
+        pid = None          # the runner is gone; that number may now belong to an unrelated process: leave it
     if pid:
         try:
             import psutil
@@ -354,16 +356,10 @@ def delete_job(slug, jid):
         shutil.rmtree(d / "network" / jid, ignore_errors=True)
 
 
-def _alive(pid):
-    if not pid:
-        return False
-    try:
-        import psutil
-        if not psutil.pid_exists(int(pid)):
-            return False
-        return any("jobrun.py" in c for c in psutil.Process(int(pid)).cmdline())
-    except Exception:
-        return False
+def _alive(pid, jid=None):
+    """pid is a running job runner (of job jid when given): process numbers are reused after a restart."""
+    import jobrun
+    return jobrun.job_process(pid, jid)
 
 
 def _progress(job):
@@ -385,7 +381,7 @@ def _progress(job):
 def job_status(d, jid, tail=40):
     jd = Path(d) / "jobs" / jid
     job = _read(jd / "job.json", {}) or {"id": jid, "kind": "?", "title": jid, "status": "missing", "steps": []}
-    if job.get("status") in ("running", "waiting") and not _alive(job.get("pid")):
+    if job.get("status") in ("running", "waiting") and not _alive(job.get("pid"), jid):
         job["status"] = "interrupted"     # the runner died (reboot, killed): Resume continues at this step
     steps = job.get("steps", [])
     out = {k: job.get(k) for k in ("id", "kind", "title", "created", "started", "ended", "status", "rc", "error", "meta")}

@@ -43,6 +43,21 @@ def write(path, data):
     tmp.unlink(missing_ok=True)
 
 
+def job_process(pid, jid=None):
+    """Whether pid is a running Voyager job runner (for job jid, when given). A bare "does the pid exist" is
+    not enough: after a restart Windows gives old process numbers to unrelated processes."""
+    if not pid:
+        return False
+    try:
+        import psutil
+        cmd = " ".join(psutil.Process(int(pid)).cmdline())
+    except ImportError:
+        return pid_alive(pid)
+    except Exception:          # gone, or not ours to inspect
+        return False
+    return "jobrun.py" in cmd and (not jid or jid in cmd)
+
+
 def pid_alive(pid):
     if not pid:
         return False
@@ -81,31 +96,41 @@ class Job:
     def acquire(self, lock):
         """One job at a time per lock name in an investigation (e.g. jobs writing the same pivot case)."""
         self.lock_path = self.dir.parent.parent / f".{lock}.lock"
-        told = False
+        told = 0
         while True:
             try:
                 fd = os.open(self.lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-                os.write(fd, str(os.getpid()).encode())
+                os.write(fd, f"{os.getpid()} {self.dir.name}".encode())
                 os.close(fd)
                 return
             except FileExistsError:
                 try:
-                    holder = int(self.lock_path.read_text() or 0)
-                except (OSError, ValueError):
-                    holder = 0
-                if not pid_alive(holder):
-                    self.lock_path.unlink(missing_ok=True)   # left by a job that died
+                    parts = (self.lock_path.read_text() or "0").split()
+                    holder, holder_job = int(parts[0]), (parts[1] if len(parts) > 1 else None)
+                except (OSError, ValueError, IndexError):
+                    holder, holder_job = 0, None
+                if not job_process(holder, holder_job):
+                    self.say(f"Lock left by a job that is no longer running ({holder_job or 'process ' + str(holder)}); "
+                             f"taking it.")
+                    self.lock_path.unlink(missing_ok=True)
                     continue
-                if not told:
-                    self.say(f"Waiting for another {lock} job of this investigation to finish...")
-                    self.update(status="waiting")
-                    told = True
+                if not told or time.time() - told > 600:
+                    who = holder_job or f"process {holder}"
+                    try:
+                        hj = json.loads((self.dir.parent / holder_job / "job.json").read_text(encoding="utf-8")) if holder_job else {}
+                    except (OSError, ValueError):
+                        hj = {}
+                    self.say(f"Waiting for the {lock} job {who}" + (f" ({hj.get('title')}, {hj.get('status')})" if hj else "")
+                             + " of this investigation to finish; stop it to go ahead")
+                    if not told:
+                        self.update(status="waiting")
+                    told = time.time()
                 time.sleep(5)
 
     def release(self):
         if self.lock_path:
             try:
-                if self.lock_path.read_text() == str(os.getpid()):
+                if self.lock_path.read_text().split()[0] == str(os.getpid()):
                     self.lock_path.unlink()
             except OSError:
                 pass
