@@ -64,6 +64,23 @@ class NetworkFeedTest(unittest.TestCase):
         self.assertEqual(x["et"], "2026-10-21 00:00:00")
         self.assertEqual(x["lt"], "2026-10-22 00:01:40")
 
+    def test_progress_lines_condensed_with_total_and_time_left(self):
+        import io
+        out, t = io.StringIO(), [0.0]
+        p = network_feed._Progress(out=out, every=30, clock=lambda: t[0])
+        p.line("[Done] 100.0% (1.0/1.0 MiB) lines=2 parameters=100,000 nodes=9 elapsed=6.0s format=jsonl\n")
+        for i in range(1, 91):                                   # one line per 1,000 records, one per second
+            t[0] += 1
+            p.line(f"[Analyze] records={i * 1000:,} units={i * 500:,}\n")
+        p.line("[Analyze] analysed=2000/45000\n")
+        p.flush()
+        lines = out.getvalue().splitlines()
+        rec = [l for l in lines if "records=" in l]
+        self.assertEqual(len(rec), 4)                           # t=1, 31, 61 and the last before the next stage
+        self.assertIn("records=31,000/100,000 units=15,500  (31.0% of 100,000, 1,000/s, about 1m09s left)", rec[1])
+        self.assertIn("records=90,000/100,000", rec[-1])
+        self.assertIn("analysed=2,000/45,000", lines[-1])
+
     def test_large_merge_in_buckets_matches(self):
         """Exports too big for memory are merged through on-disk buckets in several processes: same rows."""
         import random, zipfile

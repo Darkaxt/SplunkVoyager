@@ -337,15 +337,79 @@ def merge(export_dir, out, log=None, bucket_rows=MERGE_BUCKET_ROWS, workers=None
         f"({out.stat().st_size / 1e9:,.2f} GB, {(time.time() - t0) / 60:,.1f} min)")
 
 
-def _run_tee(argv):
-    """Run a stage, passing its output through, and tell whether it ran out of memory."""
+PROGRESS = re.compile(r"^\[(\w+)\] (records|analysed|buckets)=([\d,]+)(?:/([\d,]+))?(.*)$")
+DONE_PARAMS = re.compile(r"^\[Done\] .*?parameters=([\d,]+)")
+
+
+class _Progress:
+    """Payload Analyzer's counters ("[Analyze] records=N units=M" every 1,000 records, "analysed=x/y",
+    "buckets=x/y"): one line every `every` seconds, with the time, the share of the total, the rate and the time
+    left. The total of "records" is the parameter count the assessor reported. Other lines pass unchanged."""
+
+    def __init__(self, totals=None, every=30, out=None, clock=None):
+        import time
+        self.totals, self.every, self.out = dict(totals or {}), every, out or sys.stderr
+        self.clock = clock or time.time
+        self.state, self.held = {}, None
+
+    def _fmt(self, n):
+        n = int(n)
+        return f"{n // 3600}h{n % 3600 // 60:02d}m" if n >= 3600 else f"{n // 60}m{n % 60:02d}s" if n >= 60 else f"{n}s"
+
+    def line(self, raw):
+        from datetime import datetime
+        m = PROGRESS.match(raw.rstrip("\n"))
+        if not m:
+            d = DONE_PARAMS.match(raw)
+            if d:
+                self.totals["records"] = int(d.group(1).replace(",", ""))
+            self.flush()
+            self.out.write(raw)
+            return
+        stage, field, n, total, rest = m.groups()
+        if self.held and self.held[0] != (stage, field):
+            self.flush()                          # the previous counter's last value before a new counter starts
+        n = int(n.replace(",", ""))
+        total = int(total.replace(",", "")) if total else self.totals.get(field)
+        key, now = (stage, field), self.clock()
+        st = self.state.setdefault(key, {"t0": now, "n0": n, "last": None})
+        rate = (n - st["n0"]) / (now - st["t0"]) if now > st["t0"] and n > st["n0"] else 0
+        extra = []
+        if total:
+            extra.append(f"{n / total * 100:.1f}% of {total:,}")
+        if rate:
+            extra.append(f"{rate:,.0f}/s")
+            if total and total > n:
+                extra.append(f"about {self._fmt((total - n) / rate)} left")
+        text = (f"[{datetime.now():%H:%M:%S}] [{stage}] {field}={n:,}" + (f"/{total:,}" if total and not m.group(4) else
+                (f"/{total:,}" if m.group(4) else "")) + rest + (f"  ({', '.join(extra)})" if extra else "") + "\n")
+        if st["last"] is None or now - st["last"] >= self.every:
+            st["last"] = now
+            self.held = None
+            self.out.write(text)
+            self.out.flush()
+        else:
+            self.held = ((stage, field), text)     # written when the stage moves on, so its last count shows
+
+    def flush(self):
+        if self.held:
+            self.out.write(self.held[1])
+            self.held = None
+            self.out.flush()
+
+
+def _run_tee(argv, progress=None):
+    """Run a stage, passing its output through (progress counters condensed), and tell whether it ran out of
+    memory."""
     import subprocess
+    progress = progress or _Progress()
     p = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8",
                          errors="replace")
     oom = False
     for line in p.stdout:
-        sys.stderr.write(line)
+        progress.line(line)
         oom = oom or "MemoryError" in line
+    progress.flush()
     return p.wait(), oom
 
 
@@ -369,9 +433,11 @@ def analyse(requests_path, out, low_memory=False):
             assess = [sys.executable, "-I", str(pa / "payload_assessor.py"), str(src), "-o", str(res), "--format", "jsonl"]
             if mode == "full":
                 assess.append("--include-unmatched")
-            rc, oom = _run_tee(assess)
+            progress = _Progress()
+            rc, oom = _run_tee(assess, progress)
             if rc == 0:
-                rc, oom = _run_tee([sys.executable, "-I", str(pa / "payload_analyzer.py"), str(res), "-o", str(out)])
+                rc, oom = _run_tee([sys.executable, "-I", str(pa / "payload_analyzer.py"), str(res), "-o", str(out)],
+                                   _Progress(progress.totals))
             if rc == 0:
                 break
             if oom and mode == "full":
