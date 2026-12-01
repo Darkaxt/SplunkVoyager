@@ -208,6 +208,48 @@ class WebAppTest(unittest.TestCase):
         log.write_text("".join(f"line {i}\n" for i in range(100000)))
         self.assertEqual(wb._tail(log, 3), "line 99997\nline 99998\nline 99999\n")
 
+    def test_remove_mapped_values(self):
+        from app.services import workbench as wb
+        root = Path(self.tmp.name, "invs_rm")
+        d = root / "rm-case"
+        ed = d / "entities"
+        for sub in ("seeds/01_a/raw/x", "groups/g01_x/raw/y", "groups/g01_x/stage1"):
+            (ed / sub).mkdir(parents=True)
+            (ed / sub / "part-0001.jsonl").write_text("{}\n" * 10)
+        (d / "jobs").mkdir()
+        (d / "investigation.json").write_text(json.dumps({"slug": "rm-case", "name": "rm"}))
+        seeds = [{"value": "a", "slug": "01_a"}, {"value": "b", "slug": "02_b", "group": "g01_x", "gi": 0},
+                 {"value": "c", "slug": "03_c", "group": "g01_x", "gi": 1}]
+        (ed / "case.json").write_text(json.dumps({"seeds": seeds, "groups": {"g01_x": {"values": ["b", "c"]}}}))
+        (ed / "graph.html").write_text("x")
+        with unittest.mock.patch.object(wb, "INV_ROOT", root), unittest.mock.patch.object(wb, "_spawn") as spawn:
+            imp = wb.impact("rm-case", "delete_entities", values=["b"])
+            self.assertEqual(imp["token"], "delete")
+            self.assertIn("shared with values that stay", " ".join(imp["lines"]))
+            r = self.c.delete("/api/inv/rm-case/entities", json={"values": ["b"]})
+            self.assertEqual(r.status_code, 409)                       # the double check first
+            self.assertTrue((ed / "groups" / "g01_x").is_dir())
+            r = self.c.delete("/api/inv/rm-case/entities", json={"values": ["b"], "confirm": "delete"})
+            self.assertEqual(r.status_code, 200, r.get_json())
+            self.assertTrue((ed / "groups" / "g01_x").is_dir())        # still used by c
+            self.assertFalse((ed / "graph.html").exists())
+            self.assertLessEqual(spawn.call_count, 1)                  # graph rebuilt from a and c (with an instance)
+            self.assertEqual([s_["value"] for s_ in json.loads((ed / "case.json").read_text())["seeds"]], ["a", "c"])
+            busy = wb._entities_busy(d)
+            if busy:                                                    # the rebuild job (not started: _spawn mocked)
+                with self.assertRaises(RuntimeError):
+                    wb.delete_entities("rm-case", ["c"])
+                shutil.rmtree(d / "jobs")
+                (d / "jobs").mkdir()
+            wb.delete_entities("rm-case", ["c", "a"])
+            self.assertFalse((ed / "groups" / "g01_x").exists())
+            self.assertFalse((ed / "seeds" / "01_a").exists())
+            self.assertEqual(json.loads((ed / "case.json").read_text()), {"seeds": [], "groups": {}})
+            (ed / "case.json").write_text(json.dumps({"seeds": seeds[:1]}))
+            self.assertIn("All 1 mapped value(s)", wb.impact("rm-case", "delete_entities")["lines"][0])
+            wb.delete_entities("rm-case")
+            self.assertFalse(ed.exists())
+
     def test_several_instances(self):
         self.vs.SETTINGS_PATH.write_text(json.dumps({"splunk_base": "https://old.example.com", "splunk_locale": "en-GB"}))
         s = self.vs.load()                                   # single-URL settings convert to one instance

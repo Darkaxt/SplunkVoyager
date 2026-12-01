@@ -210,6 +210,18 @@ const WB = (() => {
       try { await api(`${base}/entities/auth`, {}); refresh(); } catch (err) { alert(err.message); }
       $('#em-auth').disabled = false;
     };
+    async function unmap(values, btn) {
+      $('#em-err').textContent = '';
+      if (btn) btn.disabled = true;
+      try { if (await apiC(`${base}/entities`, values ? {values} : {}, 'DELETE')) { force = true; refresh(); } }
+      catch (err) { $('#em-err').textContent = err.message; }
+      if (btn) btn.disabled = false;
+    }
+    $('#em-clear').onclick = () => unmap(null, $('#em-clear'));
+    $('#em-state').addEventListener('click', e => {
+      const b = e.target.closest('[data-unmap]');
+      if (b) unmap([b.dataset.unmap], b);
+    });
     $('#em-rebuild').onclick = async () => {
       $('#em-err').textContent = '';
       try { await api(`${base}/entities/build`, {bin: $('#em-bin').value, group: $('#em-group').value}); refresh(); }
@@ -321,13 +333,15 @@ const WB = (() => {
     function entityHtml(inv) {
       const e = inv.entities;
       let h = e.seeds.length ? e.seeds.map(s => `<span class="pill mono" title="searched ${esc(s.earliest)} → ${esc(s.latest || 'now')}">${esc(s.value)}
-        <span class="muted">${esc(s.earliest)} → ${esc(s.latest || 'now')}</span></span>`).join('') : '<div class="empty">Nothing yet.</div>';
+        <span class="muted">${esc(s.earliest)} → ${esc(s.latest || 'now')}</span>
+        <button class="x" data-unmap="${esc(s.value)}" title="Remove this value and its Splunk results">×</button></span>`).join('') : '<div class="empty">Nothing yet.</div>';
       if (e.graph || e.auth) h += `<div class="actions" style="margin-top:6px">${e.graph ? `<a class="b" target="_blank" href="/inv/${slug}/files/${esc(e.graph)}">Open graph</a>` : ''}
         ${e.csv ? `<a class="b" href="/inv/${slug}/files/${esc(e.csv)}">All entities (CSV)</a>` : ''}
         ${e.auth ? `<a class="b" target="_blank" href="/inv/${slug}/files/${esc(e.auth)}">Open auth report</a>` : ''}
         ${e.auth_csv ? `<a class="b" href="/inv/${slug}/files/${esc(e.auth_csv)}">Auth events (CSV)</a>` : ''}</div>`;
       $('#em-rebuild').disabled = !e.seeds.length;
       $('#em-auth').disabled = !e.seeds.length;
+      $('#em-clear').disabled = !e.seeds.length;
       return h;
     }
 

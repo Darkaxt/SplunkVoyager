@@ -73,3 +73,5 @@
 .wb .listfoot { margin-top:8px; display:flex; flex-wrap:wrap; gap:6px; align-items:flex-start; }
 .wb .listfoot table.hiddenlist { flex-basis:100%; margin-top:4px; opacity:.8; }
 .wb textarea.mono { font-family:Consolas, monospace; font-size:12.5px; }
+.wb .pill button.x { border:0; background:none; padding:0 0 0 6px; margin:0; color:var(--muted); cursor:pointer; font-size:13px; line-height:1; }
+.wb .pill button.x:hover { color:var(--bad); }

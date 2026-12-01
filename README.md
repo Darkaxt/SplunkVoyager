@@ -88,6 +88,9 @@ Raw pulls use the stage-1 hourly counts to plan their windows: hours with hits a
 them included) until a window holds at least 1,000 events, and a window stops growing at 50,000
 (`--min-window-events`, `--max-window-events`), so a value with scattered activity gets a few full searches
 instead of one per burst. Pulls started before keep their windows when resumed.
+*Mapped so far*: × on a value removes it with its Splunk results (a search folder shared with values that stay
+is kept); *Remove all* removes every value, the graph and the auth report. Both ask for confirmation. Removing
+a job only removes its log.
 
 **Attack map.** *Open attack map* on a network run shows its source addresses and the sites they attacked:
 arcs coloured by the furthest phase reached (or by attack type), an hourly view of attack types, playback with a

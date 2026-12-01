@@ -9,6 +9,7 @@ Layout under data/investigations/<slug>/:
 Jobs run in jobrun.py, detached from the web app.
 """
 import glob
+import shutil
 import json
 import os
 import re
@@ -302,6 +303,28 @@ def impact(slug, action, jid=None, values=None, earliest=None, latest=None):
                         "Getting them back means exporting from Splunk again. This cannot be undone."]}
         return {"title": f"Remove the job “{title}”?", "token": f"delete:{jid}", "label": "Remove job",
                 "lines": ["Its log is removed. Mapped values, their search results and the graph stay."]}
+    if action == "delete_entities":
+        ed = d / "entities"
+        case, gone, stay, dirs, kept = _entities_plan(d, None if values is None else set(values))
+        if not gone and values is not None:
+            return None
+        if values is None:
+            size, files = _du(ed)
+            what = f"All {len(gone)} mapped value(s)"
+        else:
+            size = sum(_du(p)[0] for p in dirs)
+            files = sum(_du(p)[1] for p in dirs)
+            what = ", ".join(s["value"] for s in gone[:10]) + (f" and {len(gone) - 10} more" if len(gone) > 10 else "")
+        lines = [f"{what}: {_human(size)} in {files:,} files of Splunk results are removed"
+                 + (", with the graph and the auth report." if values is None else
+                    ". The graph and the auth report are removed and the graph is rebuilt from the values that stay."
+                    if stay else ", with the graph and the auth report.")]
+        if kept:
+            lines.append(f"{len(kept)} search folder(s) are shared with values that stay: they are kept, and the "
+                         "removed values' events in them are no longer used.")
+        lines.append("Getting them back means searching Splunk again. This cannot be undone.")
+        return {"title": f"Remove {len(gone)} mapped value(s) and their results?", "type": "delete", "token": "delete",
+                "label": "Remove", "lines": lines}
     if action == "reset_range":
         earliest, latest = earliest or inv.get("earliest"), latest or inv.get("latest") or "now"
         ed = d / "entities"
@@ -655,6 +678,62 @@ def start_auth(slug):
     jid = _new_job(d, "entities", "Authentication analysis", [step], lock="entities")
     _spawn(d / "jobs" / jid)
     return jid
+
+
+ENTITY_OUTPUTS = ("graph.html", "graph_entities.csv", "auth_report.html", "auth_events.csv")
+
+
+def _entities_plan(d, values=None):
+    """What removing mapped values takes away: (values removed, folders removed, folders kept because values that
+    stay share them, everything when values is None)."""
+    ed = d / "entities"
+    case = _read(ed / "case.json", {"seeds": []})
+    seeds = case.get("seeds", [])
+    gone = [s for s in seeds if values is None or s["value"] in values]
+    stay = [s for s in seeds if s not in gone]
+    dirs, kept = [], []
+    for s in gone:
+        if s.get("group"):
+            g = ed / "groups" / s["group"]
+            if any(o.get("group") == s["group"] for o in stay):
+                kept.append(g)
+            elif g not in dirs:
+                dirs.append(g)
+        else:
+            dirs.append(ed / "seeds" / s.get("slug", "-"))
+    return case, gone, stay, dirs, kept
+
+
+def _entities_busy(d):
+    return [j for j in (d / "jobs").glob("entities-*")
+            if j.is_dir() and job_status(d, j.name, tail=0)["status"] in ("running", "waiting", "queued")]
+
+
+def delete_entities(slug, values=None):
+    """Remove mapped values with their search results (all of them when values is None). The graph and the auth
+    report are removed too (they describe the values that were there); the graph is rebuilt when values remain."""
+    d = inv_dir(slug)
+    if _entities_busy(d):
+        raise RuntimeError("An entity job is running: stop it first.")
+    ed = d / "entities"
+    if values is None:
+        shutil.rmtree(ed, ignore_errors=True)
+        return None
+    case, gone, stay, dirs, _ = _entities_plan(d, set(values))
+    for p in dirs:
+        shutil.rmtree(p, ignore_errors=True)
+    case["seeds"] = stay
+    used = {s.get("group") for s in stay}
+    case["groups"] = {g: v for g, v in (case.get("groups") or {}).items() if g in used}
+    _write(ed / "case.json", case)
+    for f in ENTITY_OUTPUTS:
+        (ed / f).unlink(missing_ok=True)
+    if not stay:
+        return None
+    try:
+        return rebuild_graph(slug)
+    except ValueError:              # no Splunk instance configured (the graph's links need one): rebuild later
+        return None
 
 
 def rebuild_graph(slug, bin_min=5, group="sourcetype"):

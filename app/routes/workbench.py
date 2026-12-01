@@ -235,6 +235,22 @@ def api_entities(slug):
         return _err(e)
 
 
+@workbench_bp.route("/api/inv/<slug>/entities", methods=["DELETE"])
+def api_entities_delete(slug):
+    body = request.get_json(silent=True) or {}
+    values = body.get("values")
+    values = None if values is None else [str(v) for v in values]
+    try:
+        need = _confirm(body, wb.impact(slug, "delete_entities", values=values))
+        if need:
+            return need
+        return jsonify({"status": "deleted", "job": wb.delete_entities(slug, values)})
+    except (ValueError, FileNotFoundError) as e:
+        return _err(e)
+    except RuntimeError as e:
+        return _err(e, 409)
+
+
 @workbench_bp.route("/api/inv/<slug>/entities/build", methods=["POST"])
 def api_rebuild(slug):
     d = _json()
