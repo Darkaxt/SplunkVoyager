@@ -551,16 +551,13 @@ def iter_analysis(path):
     Payload Analyzer writes with indent=2 (text values never hold a raw line break), so each item of a
     top-level array starts and ends at four spaces of indent. Plain or .gz. Other layouts are read whole."""
     with _open_text(path) as fh:
-        first = fh.readline()
-        if first.rstrip("\r\n") != "{":
-            fh.seek(0)
-            for k, v in json.load(fh).items():
-                if isinstance(v, list):
-                    for x in v:
-                        yield k, x
-                else:
-                    yield k, v
+        first = fh.read(1)
+        second = fh.read(1)
+        fh.seek(0)
+        if not (first == "{" and second in ("\n", "\r")):
+            yield from _iter_compact(fh)                  # one-line JSON (merged analyses before 2026-12-01)
             return
+        fh.readline()
         key, in_array, buf = None, False, None
         for line in fh:
             if buf is not None:                              # inside an element / the object value
@@ -588,7 +585,12 @@ def iter_analysis(path):
                 elif rest in ("{",):
                     key, in_array, buf = k, False, [line.split(":", 1)[1]]
                 else:
-                    yield k, json.loads(rest.rstrip(","))
+                    v = json.loads(rest.rstrip(","))
+                    if isinstance(v, list):                  # a whole array on the key's line
+                        for x in v:
+                            yield k, x
+                    else:
+                        yield k, v
                 continue
             if in_array and ind == 2 and stripped.startswith("]"):
                 key, in_array = None, False
@@ -598,6 +600,71 @@ def iter_analysis(path):
                     buf = [line]
                 else:
                     yield key, json.loads(stripped.rstrip(","))
+
+
+def _iter_compact(fh, chunk=1 << 24):
+    """iter_analysis for a JSON object written without line breaks: decoded piece by piece with raw_decode,
+    reading more text whenever an element runs past what has been read."""
+    dec = json.JSONDecoder()
+    buf, pos, eof = "", 0, False
+
+    def need(n=1):
+        nonlocal buf, pos, eof
+        while len(buf) - pos < n and not eof:
+            more = fh.read(chunk)
+            if not more:
+                eof = True
+                break
+            buf = buf[pos:] + more
+            pos = 0
+
+    def skip():
+        nonlocal pos
+        while True:
+            need()
+            while pos < len(buf) and buf[pos] in " \t\r\n,:":
+                pos += 1
+            if pos < len(buf) or eof:
+                return
+
+    def value():
+        nonlocal buf, pos, eof
+        while True:
+            try:
+                v, end = dec.raw_decode(buf, pos)
+                if end == len(buf) and not eof:          # a number may go on in the next chunk
+                    raise ValueError
+                pos = end
+                return v
+            except ValueError:
+                if eof:
+                    raise
+                more = fh.read(chunk)
+                if not more:
+                    eof = True
+                buf = buf[pos:] + more
+                pos = 0
+
+    skip()
+    if buf[pos:pos + 1] != "{":
+        raise ValueError("not a JSON object")
+    pos += 1
+    while True:
+        skip()
+        if buf[pos:pos + 1] == "}" or pos >= len(buf):
+            return
+        key = value()
+        skip()
+        if buf[pos:pos + 1] == "[":
+            pos += 1
+            while True:
+                skip()
+                if buf[pos:pos + 1] == "]":
+                    pos += 1
+                    break
+                yield key, value()
+        else:
+            yield key, value()
 
 
 def _attack_cats(pa):
@@ -669,7 +736,7 @@ def _merge_slices(pa, parts, dest, src, src_sha, slices, attackers):
                         cat = el.get("effective_category")
                         if cat in attack:
                             _remap_lines(el, lines)
-                            fu.write(("," if n_u else "") + json.dumps(el, ensure_ascii=False))
+                            fu.write((",\n" if n_u else "") + "    " + json.dumps(el, ensure_ascii=False))
                             n_u += 1
                             attack_ids.add(el.get("unit_id"))
                             continue
@@ -705,7 +772,7 @@ def _merge_slices(pa, parts, dest, src, src_sha, slices, attackers):
                 for line in fb:                                # series of this slice that hold an attack unit
                     sr = json.loads(line)
                     if any(mb.get("unit_id") in attack_ids for mb in sr.get("members") or []):
-                        fs.write(("," if series_kept else "") + line.rstrip("\n"))
+                        fs.write((",\n" if series_kept else "") + "    " + line.rstrip("\n"))
                         series_kept += 1
                     else:
                         series_dropped += 1
@@ -717,7 +784,7 @@ def _merge_slices(pa, parts, dest, src, src_sha, slices, attackers):
         if other["n"]:
             stubs["not_attack"].append({"activity": {"first_seen": other["t"], "request_count": other["n"], "source_ips": []}})
         for cat, occs in sorted(stubs.items()):
-            fu.write(("," if n_u else "") + json.dumps({"unit_id": f"voyager_summary_{cat}", "effective_category": cat,
+            fu.write((",\n" if n_u else "") + "    " + json.dumps({"unit_id": f"voyager_summary_{cat}", "effective_category": cat,
                                                          "occurrences": occs, "voyager_summary": True}))
             n_u += 1
     meta = meta or {}
@@ -728,13 +795,14 @@ def _merge_slices(pa, parts, dest, src, src_sha, slices, attackers):
                                    "from attacking addresses are summarised per hour (voyager_summary units)."})
     tmp = Path(str(dest) + ".tmp")
     with open(tmp, "w", encoding="utf-8") as fh:
-        fh.write('{"meta": ' + json.dumps(meta, ensure_ascii=False) + ', "series": [')
+        # one element per line: iter_analysis streams this without holding more than one element
+        fh.write('{\n  "meta": ' + json.dumps(meta, ensure_ascii=False) + ',\n  "series": [\n')
         with open(tmp_s, encoding="utf-8") as f:
             shutil.copyfileobj(f, fh, 1 << 20)
-        fh.write('], "units": [')
+        fh.write('\n  ],\n  "units": [\n')
         with open(tmp_u, encoding="utf-8") as f:
             shutil.copyfileobj(f, fh, 1 << 20)
-        fh.write('], "unmatched": ' + json.dumps(unmatched) + "}")
+        fh.write('\n  ],\n  "unmatched": ' + json.dumps(unmatched) + "\n}\n")
     os.replace(tmp, dest)
     tmp_u.unlink()
     tmp_s.unlink()
