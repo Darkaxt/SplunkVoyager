@@ -863,6 +863,21 @@ class EndToEndTest(unittest.TestCase):
         import auth_analysis
         self.assertTrue(auth_analysis.read_dump(both, log=lambda *x: None))
 
+    def test_raw_windows_hold_a_minimum_of_events(self):
+        import pivot_graph as pg
+        H = 3600
+        bins = {0: 5, 10 * H: 300, 50 * H: 400, 51 * H: 600, 52 * H: 10, 200 * H: 70000, 300 * H: 20, 301 * H: 5}
+        w, n = pg.pack_windows(bins, 1000, 50000, 2)
+        self.assertEqual(w, [(0, 53 * H), (200 * H, 201 * H), (300 * H, 302 * H)])
+        self.assertEqual(sum(n), sum(bins.values()))                 # every hour with hits is in a window
+        self.assertEqual(n[0], 1315)       # 0h..51h merged up to 1,000 events, then 52h (within 2 h of it)
+        self.assertIn(70000, n)                                       # an hour over the maximum stays alone
+        self.assertTrue(all(b > a for a, b in w) and all(w[i][1] <= w[i + 1][0] for i in range(len(w) - 1)))
+        covered = lambda h: any(a <= h < b for a, b in w)
+        self.assertTrue(all(covered(h) for h in bins))
+        self.assertEqual(len(pg.pack_windows({h * H: 1 for h in range(0, 5000, 5)}, 1000, 50000, 2)[0]), 1)
+        self.assertEqual(pg.pack_windows({}, 1000, 50000, 2), ([], []))
+
     def test_entity_mapper_report_uses_every_searched_form(self):
         """A seed typed decoded ('../etc/passwd') is found in the logs only URL-encoded ('..%2Fetc%2Fpasswd'):
         the report's Splunk links must search every form, not only the one typed."""

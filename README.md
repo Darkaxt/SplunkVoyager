@@ -84,6 +84,10 @@ counted with `searchmatch()`), then one raw pull per index/sourcetype for the va
 there, each event tagged in Splunk with the values it matches (`voyager_seeds`) and stored once (up to 40
 values per search; values with different time ranges are searched separately). Values searched alone by an
 earlier version keep their folders and resume alone; a value already searched is not searched again.
+Raw pulls use the stage-1 hourly counts to plan their windows: hours with hits are merged (empty hours between
+them included) until a window holds at least 1,000 events, and a window stops growing at 50,000
+(`--min-window-events`, `--max-window-events`), so a value with scattered activity gets a few full searches
+instead of one per burst. Pulls started before keep their windows when resumed.
 
 **Attack map.** *Open attack map* on a network run shows its source addresses and the sites they attacked:
 arcs coloured by the furthest phase reached (or by attack type), an hourly view of attack types, playback with a

@@ -170,6 +170,28 @@ def run_export(args, query, out_dir, earliest, latest, chunk, fmt, masks=(), win
         return 1
 
 
+def pack_windows(bins, min_events=1000, max_events=50000, gap_hours=2):
+    """Raw-pull windows from the stage-1 hourly counts ({hour epoch: events}): hours with hits are merged, empty
+    hours between them included, until a window holds at least min_events; past that it still takes the next
+    hit hour if it is within gap_hours and the window stays within max_events. An hour over max_events is a
+    window of its own; a last window under min_events joins the one before if that stays within max_events.
+    Fewer, fuller searches instead of one per burst of activity (an empty stretch costs Splunk little)."""
+    hours = sorted((b, c) for b, c in bins.items() if c > 0)
+    wins = []                                   # [start, end, events]
+    for h, c in hours:
+        if wins:
+            w = wins[-1]
+            fits = w[2] + c <= max_events
+            if (w[2] < min_events and fits) or (fits and h - w[1] <= gap_hours * BIN):
+                w[1], w[2] = h + BIN, w[2] + c
+                continue
+        wins.append([h, h + BIN, c])
+    if len(wins) > 1 and wins[-1][2] < min_events and wins[-2][2] + wins[-1][2] <= max_events:
+        last = wins.pop()
+        wins[-1][1], wins[-1][2] = last[1], wins[-1][2] + last[2]
+    return [(a, b) for a, b, _ in wins], [n for _, _, n in wins]
+
+
 def active_ranges(bins, gap_hours=1):
     """Merge the hours that had hits into [start, end) ranges; gaps up to gap_hours are bridged."""
     hours = sorted(b for b, c in bins.items() if c > 0)
@@ -296,14 +318,13 @@ def cmd_seed(args):
     for idx, st, n, take, bins in plan:
         if not take:
             continue
-        rngs = active_ranges(bins, args.gap_hours)
-        hours = sum((b - a) // BIN for a, b in rngs)
-        print(f"    {idx}/{st}: {len(rngs)} active range(s), {hours} hour(s) "
-              f"of {len(bins) and (max(bins) - min(bins)) // BIN + 1} between first and last hit")
+        rngs, sizes = pack_windows(bins, args.min_window_events, args.max_window_events, args.gap_hours)
+        print(f"    {idx}/{st}: {len(rngs)} window(s) for about {sum(sizes):,} events "
+              f"({len(active_ranges(bins, args.gap_hours))} burst(s) of activity)")
         q2 = (f"index={spl_quote(idx)} sourcetype={spl_quote(st)} {terms} "
               f"| fields _time _raw index sourcetype host | fields - _bkt _cd _si _serial _indextime _sourcetype _subsecond")
         out = seed_dir / "raw" / slug(f"{idx}__{st}", 90)
-        rc = run_export(args, q2, out, sd["earliest"], sd["latest"], args.chunk_raw, "jsonl", masks, windows=rngs)
+        rc = run_export(args, q2, out, sd["earliest"], sd["latest"], None, "jsonl", masks, windows=rngs)
         if rc != 0:
             failed += 1
             print(f"  !! raw pull for {idx}/{st} did not finish (exit {rc}); rerun to resume")
@@ -483,7 +504,9 @@ def run_group(args, gid):
         for i in take:
             for b, c in per[i][(idx, st)]["bins"].items():
                 bins[b] += c
-        rngs = active_ranges(bins, args.gap_hours)
+        rngs, sizes = pack_windows(bins, args.min_window_events, args.max_window_events, args.gap_hours)
+        print(f"         {len(rngs)} window(s) for about {sum(sizes):,} events "
+              f"({len(active_ranges(bins, args.gap_hours))} burst(s) of activity)")
         tag = "mvappend(" + ", ".join(f'if(searchmatch({eval_str(terms[i])}),"{i}",null())' for i in take) + ")"
         q2 = (f"index={spl_quote(idx)} sourcetype={spl_quote(st)} "
               + ("(" + " OR ".join(terms[i] for i in take) + ")")
@@ -491,7 +514,7 @@ def run_group(args, gid):
               + " | fields _time _raw index sourcetype host voyager_seeds"
               + " | fields - _bkt _cd _si _serial _indextime _sourcetype _subsecond")
         out = gdir / "raw" / slug(f"{idx}__{st}", 90)
-        rc = run_export(args, q2, out, g["earliest"], g["latest"], args.chunk_raw, "jsonl", windows=rngs)
+        rc = run_export(args, q2, out, g["earliest"], g["latest"], None, "jsonl", windows=rngs)
         if rc != 0:
             failed += 1
             print(f"  !! raw pull for {idx}/{st} did not finish (exit {rc}); rerun to resume")
@@ -1072,9 +1095,13 @@ def _seed_options(s):
     s.add_argument("--stage1-only", action="store_true")
     s.add_argument("--base-search", help='replace "index=*" (e.g. "index=a OR index=b")')
     s.add_argument("--chunk-stage1", default="1d")
-    s.add_argument("--chunk-raw", default="6h", help="max window size inside an active range")
+    s.add_argument("--chunk-raw", default="6h", help=argparse.SUPPRESS)   # unused: windows follow the stage-1 counts
+    s.add_argument("--min-window-events", type=int, default=1000,
+                   help="raw pulls: hours with hits are merged into windows of at least this many events (default 1000)")
+    s.add_argument("--max-window-events", type=int, default=50000,
+                   help="raw pulls: windows stop growing at this many events (default 50000)")
     s.add_argument("--gap-hours", type=int, default=2,
-                   help="raw pulls cover only hours with stage-1 hits; gaps up to this many hours are bridged")
+                   help="raw pulls: once a window has --min-window-events, it still takes hits up to this many hours later")
     s.add_argument("--max-jobs", type=int, default=2)
     s.add_argument("--app", default=None, help="app context (default: Voyager settings, else your default app)")
     s.add_argument("--exporter", default=str(EXPORTER))
