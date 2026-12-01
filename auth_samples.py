@@ -66,8 +66,11 @@ def main():
     ap.add_argument("-o", "--output")
     a = ap.parse_args()
     root = Path(a.case)
-    seeds = root / "entities" / "seeds" if (root / "entities").is_dir() else root / "seeds" if (root / "seeds").is_dir() else root
+    ed = root / "entities" if (root / "entities").is_dir() else root
+    seeds = ed / "seeds" if ((ed / "seeds").is_dir() or (ed / "groups").is_dir()) else root
     dirs = sorted(p for p in seeds.glob("*/raw/*") if p.is_dir())
+    if seeds == ed / "seeds":
+        dirs += sorted(p for p in (ed / "groups").glob("*/raw/*") if p.is_dir())   # values searched together
     if not dirs:
         sys.exit(f"No raw folders under {seeds}")
     mask = masker() if a.mask_ips else (lambda s: s)

@@ -311,6 +311,11 @@ def impact(slug, action, jid=None, values=None, earliest=None, latest=None):
             return None
         lines = []
         for s_ in hit[:20]:
+            if s_.get("group"):
+                lines.append(f"{s_['value']}: {s_.get('earliest')} → {s_.get('latest')} becomes {earliest} → {latest}; "
+                             "it is searched again (its earlier results are shared with the values searched with it "
+                             "and stay on disk, no longer counted for it).")
+                continue
             size, _ = _du(ed / "seeds" / s_.get("slug", "-"))
             lines.append(f"{s_['value']}: {s_.get('earliest')} → {s_.get('latest')} becomes {earliest} → {latest}; "
                          f"its earlier results ({_human(size)}) are removed and searched again.")
@@ -618,17 +623,18 @@ def start_entities(slug, values, earliest=None, latest=None, include="", max_eve
     ed = d / "entities"
     ed.mkdir(parents=True, exist_ok=True)
     common = _common_export_args(d)
-    steps = []
-    for v in values:
-        argv = [PY, str(ROOT / "pivot_graph.py"), "seed", str(ed), v, "--earliest", earliest, "--latest", latest,
-                "--max-events", str(int(max_events))] + common
-        if include.strip():
-            argv += ["--include", include.strip()]
-        if reset_range:
-            argv.append("--reset-range")   # a value already mapped with another range is searched again
-        steps.append({"name": f"Search {v[:60]}", "argv": argv,
-                      "progress": [str(ed / "seeds" / "*" / "stage1" / "manifest.json"),
-                                   str(ed / "seeds" / "*" / "raw" / "*" / "manifest.json")]})
+    # all the values in one search (and one raw pull per index/sourcetype), each event tagged in Splunk with
+    # the values it matches and stored once
+    argv = [PY, str(ROOT / "pivot_graph.py"), "seeds", str(ed), *values, "--earliest", earliest, "--latest", latest,
+            "--max-events", str(int(max_events))] + common
+    if include.strip():
+        argv += ["--include", include.strip()]
+    if reset_range:
+        argv.append("--reset-range")   # a value already mapped with another range is searched again
+    name = f"Search {values[0][:60]}" if len(values) == 1 else f"Search {len(values)} values together"
+    steps = [{"name": name, "argv": argv,
+              "progress": [str(ed / sub / "*" / "stage1" / "manifest.json") for sub in ("seeds", "groups")]
+                          + [str(ed / sub / "*" / "raw" / "*" / "manifest.json") for sub in ("seeds", "groups")]}]
     steps.append(_build_step(d, slug, bin_min, group))
     title = title.strip() or ("Map " + ", ".join(values))[:100]
     jid = _new_job(d, "entities", title, steps, lock="entities",
@@ -641,7 +647,7 @@ def start_auth(slug):
     """Authentication analysis of the entity mapper's dump (failed / locked / successful logons)."""
     d = inv_dir(slug)
     ed = d / "entities"
-    if not (ed / "seeds").is_dir():
+    if not (ed / "seeds").is_dir() and not (ed / "groups").is_dir():
         raise ValueError("no entity searches yet")
     title = _read(d / "investigation.json", {}).get("name", "") or slug
     step = {"name": "Authentication analysis", "argv": [PY, str(ROOT / "auth_analysis.py"), str(d),

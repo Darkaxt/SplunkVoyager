@@ -19,6 +19,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tests"))
 
 import network_feed  # noqa: E402
+import exportfiles  # noqa: E402
 
 
 class NetworkFeedTest(unittest.TestCase):
@@ -839,6 +840,28 @@ class EndToEndTest(unittest.TestCase):
         self.assertIn("linux_secure", html)
         self.assertIn('"kind":"cooccur"', html)       # the two seeds appear in the same web request
         self.assertTrue((case / "graph_entities.csv").is_file())
+        # the same two values searched together: one search, shared events stored once, the same graph
+        both = Path(self.tmp.name, "case_both")
+        r = self.run_py("pivot_graph.py", "seeds", both, "198.51.100.23", "cb.attacker.example", "--earliest", "1792454400",
+                        "--latest", "1792713600", "--poll", "1")
+        exports = re.findall(r">>> export -> (\S+)", r.stdout)
+        self.assertEqual(sum(e.endswith("stage1") for e in exports), 1)              # one stage-1 search for both
+        self.assertFalse((both / "seeds").exists())
+        rows = lambda c: sum(1 for d in c.rglob("node.json") for part in exportfiles.parts(d.parent, "jsonl")
+                             for line in part.open() if line.strip())
+        self.assertLess(rows(both), rows(case))                     # the shared web request is stored once
+        cj = json.loads((both / "case.json").read_text())
+        self.assertTrue(all(s_["done"] and s_["group"] for s_ in cj["seeds"]))
+        self.run_py("pivot_graph.py", "build", both, "-o", both / "graph.html", "--bin", "1")
+        norm = lambda h: re.sub(r'"(generated|case|slug)":"[^"]*"|"cases":\[[^\]]*\]', "", h)
+        self.assertEqual(norm(html), norm((both / "graph.html").read_text(encoding="utf-8")))
+        st = self.run_py("pivot_graph.py", "status", both).stdout
+        self.assertIn("raw", st)
+        again = self.run_py("pivot_graph.py", "seeds", both, "198.51.100.23", "--earliest", "1792454400",
+                            "--latest", "1792713600", "--poll", "1").stdout
+        self.assertIn("already searched", again)
+        import auth_analysis
+        self.assertTrue(auth_analysis.read_dump(both, log=lambda *x: None))
 
     def test_entity_mapper_report_uses_every_searched_form(self):
         """A seed typed decoded ('../etc/passwd') is found in the logs only URL-encoded ('..%2Fetc%2Fpasswd'):

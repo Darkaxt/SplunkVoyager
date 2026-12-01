@@ -208,17 +208,18 @@ def read_parts_ref(folder):
                     yield p.key, i, json.loads(line)
 
 
-def stage1_nodes(stage_dir):
-    """{(index, sourcetype): {'count': n, 'bins': {bin_epoch: n}}} from the stage-1 run."""
+def stage1_nodes(stage_dir, col="count"):
+    """{(index, sourcetype): {'count': n, 'bins': {bin_epoch: n}}} from the stage-1 run (col: the count column,
+    s<i> for one value of a search of several)."""
     nodes = {}
     for row in read_parts(stage_dir, "csv"):
         idx, st = row.get("index", ""), row.get("sourcetype", "")
         t = to_epoch(row.get("_time"))
         try:
-            n = int(float(row.get("count") or 0))
+            n = int(float(row.get(col) or 0))
         except ValueError:
             continue
-        if t is None:
+        if t is None or n <= 0:
             continue
         b = int(t // BIN * BIN)
         d = nodes.setdefault((idx, st), {"count": 0, "bins": defaultdict(int)})
@@ -313,6 +314,197 @@ def cmd_seed(args):
           f"  python pivot_graph.py build {args.case}")
     if failed:
         sys.exit(1)
+    if not args.dry_run:
+        case = case_load(args.case)
+        for s_ in case["seeds"]:
+            if s_["value"] == ioc:
+                s_["done"] = True
+        case_save(args.case, case)
+
+
+# =========================================================================== several values in one search
+GROUP_MAX = 40          # values searched together at most (one OR of all their forms, one searchmatch() each)
+
+
+def eval_str(s):
+    """A string literal for eval (searchmatch takes the search as a string)."""
+    return '"' + str(s).replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def seed_terms(var):
+    return spl_quote(var[0][1]) if len(var) == 1 else "(" + " OR ".join(spl_quote(v) for _, v in var) + ")"
+
+
+def seed_stage1(cdir, sd):
+    """Stage-1 nodes of one seed, searched alone (seeds/<slug>/stage1) or with others (groups/<g>/stage1)."""
+    if sd.get("group"):
+        d = Path(cdir) / "groups" / sd["group"] / "stage1"
+        return stage1_nodes(d, f"s{sd['gi']}") if d.is_dir() else {}
+    d = Path(cdir) / "seeds" / sd["slug"] / "stage1"
+    return stage1_nodes(d) if d.is_dir() else {}
+
+
+def seed_raw(cdir, sd):
+    """[(node.json path, tag)] of one seed's raw pulls. tag None: every event is the seed's (searched alone);
+    otherwise the event's voyager_seeds field must hold it (a pull shared by the values searched together)."""
+    if sd.get("group"):
+        out = []
+        for meta in sorted(glob.glob(str(Path(cdir) / "groups" / sd["group"] / "raw" / "*" / "node.json"))):
+            m = json.loads(Path(meta).read_text(encoding="utf-8"))
+            if str(sd["gi"]) in [str(x) for x in m.get("seeds", [])]:
+                out.append((meta, str(sd["gi"])))
+        return out
+    return [(m, None) for m in sorted(glob.glob(str(Path(cdir) / "seeds" / sd["slug"] / "raw" / "*" / "node.json")))]
+
+
+def ev_tags(ev):
+    v = ev.get("voyager_seeds")
+    if v is None:
+        return ()
+    return [str(x) for x in v] if isinstance(v, list) else [str(v)]
+
+
+def cmd_seeds(args):
+    """Several values: one stage-1 search and one raw pull per index/sourcetype for all of them, each event
+    tagged in Splunk (searchmatch) with the values it matches, and stored once."""
+    case = case_load(args.case)
+    vals = list(dict.fromkeys(v.strip() for v in args.iocs if v and v.strip()))
+    by_val = {s["value"]: s for s in case["seeds"]}
+    legacy, resume, new = [], set(), []
+    for v in vals:
+        sd = by_val.get(v)
+        if sd and (args.earliest, args.latest) != (sd["earliest"], sd["latest"]):
+            if args.reset_range:
+                if sd.get("group"):
+                    print(f"Range of {v!r} reset to {args.earliest} -> {args.latest}; it is searched again "
+                          f"(its earlier results stay in the shared folder of the values searched with it).",
+                          file=sys.stderr)
+                else:
+                    shutil.rmtree(Path(args.case) / "seeds" / sd["slug"], ignore_errors=True)
+                    print(f"Range of {v!r} reset to {args.earliest} -> {args.latest}; its earlier results were removed.",
+                          file=sys.stderr)
+                for k in ("group", "gi", "done", "variants"):
+                    sd.pop(k, None)
+                sd.update(earliest=args.earliest, latest=args.latest)
+            else:
+                print(f"\n*** {v!r} is already in this case with the range {sd['earliest']} -> {sd['latest']}.\n"
+                      f"*** Continuing with THAT range, not {args.earliest} -> {args.latest}.\n"
+                      f"*** To search the new range, add --reset-range.\n", file=sys.stderr)
+        if sd and sd.get("done"):
+            print(f"{v!r}: already searched ({sd['earliest']} -> {sd['latest']}).")
+            continue
+        if sd and sd.get("group"):
+            resume.add(sd["group"])                    # searched with others, unfinished: resume that search
+        elif sd and (Path(args.case) / "seeds" / sd["slug"] / "stage1").is_dir():
+            legacy.append(v)                           # started alone by an earlier version: resume it alone
+        else:
+            if not sd:
+                sd = {"value": v, "slug": f"{len(case['seeds']) + 1:02d}_{slug(v, 40)}",
+                      "earliest": args.earliest, "latest": args.latest,
+                      "added": datetime.now().isoformat(timespec="seconds")}
+                case["seeds"].append(sd)
+                by_val[v] = sd
+            new.append(sd)
+    groups = case.setdefault("groups", {})
+    by_range = defaultdict(list)
+    for sd in new:
+        by_range[(sd["earliest"], sd["latest"])].append(sd)
+    for (e, l), sds in by_range.items():
+        for k in range(0, len(sds), GROUP_MAX):
+            part = sds[k:k + GROUP_MAX]
+            gid = f"g{len(groups) + 1:02d}_" + hashlib.sha1("\n".join(s["value"] for s in part).encode()).hexdigest()[:8]
+            groups[gid] = {"values": [s["value"] for s in part], "earliest": e, "latest": l,
+                           "added": datetime.now().isoformat(timespec="seconds")}
+            for i, sd in enumerate(part):
+                sd["group"], sd["gi"] = gid, i
+            resume.add(gid)
+    case_save(args.case, case)
+    failed = 0
+    for v in legacy:
+        print(f"\n=== {v} (started alone by an earlier version: resumed alone)")
+        ns = argparse.Namespace(**{**vars(args), "ioc": v, "reset_range": False})
+        try:
+            cmd_seed(ns)
+        except SystemExit as e:
+            if e.code:
+                print(f"  !! {e.code}")
+                failed += 1
+    for gid in sorted(resume):
+        failed += run_group(args, gid)
+    print(f"\nDone{' with ' + str(failed) + ' unfinished search(es)' if failed else ''}. Build the graph with:\n"
+          f"  python pivot_graph.py build {args.case}")
+    if failed:
+        sys.exit(1)
+
+
+def run_group(args, gid):
+    case = case_load(args.case)
+    g = case["groups"][gid]
+    members = sorted((s for s in case["seeds"] if s.get("group") == gid), key=lambda s: s["gi"])
+    gdir = Path(args.case) / "groups" / gid
+    var = {}
+    for sd in members:
+        var[sd["gi"]] = [("as given", sd["value"])] if args.no_variants else list(variants(sd["value"]))
+        sd["variants"] = [lbl for lbl, _ in var[sd["gi"]]]
+    case_save(args.case, case)
+    terms = {i: seed_terms(v) for i, v in var.items()}
+    print(f"\n=== Searching {len(members)} value(s) together ({g['earliest']} -> {g['latest']}): "
+          + ", ".join(f"{sd['value']} ({len(var[sd['gi']])} form(s))" for sd in members))
+    if any("*" in v for vs in var.values() for _, v in vs):
+        print("  NOTE: '*' is a wildcard in Splunk searches, even in quotes; results may include extra matches.")
+    any_terms = "(" + " OR ".join(terms[i] for i in sorted(terms)) + ")"
+    marks = ", ".join(f"s{i}=if(searchmatch({eval_str(terms[i])}),1,0)" for i in sorted(terms))
+    sums = " ".join(f"sum(s{i}) as s{i}" for i in sorted(terms))
+    base = args.base_search or "index=*"
+    q1 = f"{base} {any_terms} | eval {marks} | bin _time span=1h | stats count {sums} by index sourcetype _time"
+    rc = run_export(args, q1, gdir / "stage1", g["earliest"], g["latest"], args.chunk_stage1, "csv")
+    if rc != 0:
+        print(f"  !! stage 1 did not finish (exit {rc}). Rerun the same command to resume.")
+        return 1
+    if args.dry_run:
+        return 0
+    per = {i: stage1_nodes(gdir / "stage1", f"s{i}") for i in terms}
+    keys = sorted({k for n in per.values() for k in n})
+    for sd in members:
+        n = per[sd["gi"]]
+        print(f"  {sd['value']}: {sum(d['count'] for d in n.values()):,} events in {len(n)} index/sourcetype node(s)")
+    if not keys:
+        print("\nStage 1 found no events for these values in the range.")
+    failed = 0
+    for idx, st in sorted(keys, key=lambda k: sum(per[i].get(k, {}).get("count", 0) for i in per)):
+        forced = any(f.lower() in f"{idx}/{st}".lower() for f in args.include)
+        take = [i for i in sorted(per) if (idx, st) in per[i] and not args.stage1_only
+                and (per[i][(idx, st)]["count"] <= args.max_events or forced)]
+        counts = ", ".join(f"{members[i]['value'][:30]} {per[i][(idx, st)]['count']:,}" for i in sorted(per) if (idx, st) in per[i])
+        print(f"  {'PULL ' if take else 'skip '} {idx} / {st}: {counts}")
+        if not take:
+            continue
+        bins = defaultdict(int)
+        for i in take:
+            for b, c in per[i][(idx, st)]["bins"].items():
+                bins[b] += c
+        rngs = active_ranges(bins, args.gap_hours)
+        tag = "mvappend(" + ", ".join(f'if(searchmatch({eval_str(terms[i])}),"{i}",null())' for i in take) + ")"
+        q2 = (f"index={spl_quote(idx)} sourcetype={spl_quote(st)} "
+              + ("(" + " OR ".join(terms[i] for i in take) + ")")
+              + f" | eval voyager_seeds={tag}"
+              + " | fields _time _raw index sourcetype host voyager_seeds"
+              + " | fields - _bkt _cd _si _serial _indextime _sourcetype _subsecond")
+        out = gdir / "raw" / slug(f"{idx}__{st}", 90)
+        rc = run_export(args, q2, out, g["earliest"], g["latest"], args.chunk_raw, "jsonl", windows=rngs)
+        if rc != 0:
+            failed += 1
+            print(f"  !! raw pull for {idx}/{st} did not finish (exit {rc}); rerun to resume")
+        else:
+            (out / "node.json").write_text(json.dumps({"index": idx, "sourcetype": st, "seeds": [str(i) for i in take]}),
+                                           encoding="utf-8")
+    if not failed:
+        case = case_load(args.case)
+        for sd in case["seeds"]:
+            if sd.get("group") == gid:
+                sd["done"] = True
+        case_save(args.case, case)
+    return 1 if failed else 0
 
 
 # =========================================================================== extraction
@@ -455,7 +647,7 @@ def cmd_build(args):
     pulls = defaultdict(set)
     raw_metas = []
     for cdir, sd in seed_list:
-        for meta in glob.glob(str(Path(cdir) / "seeds" / sd["slug"] / "raw" / "*" / "node.json")):
+        for meta, _ in seed_raw(cdir, sd):
             m = json.loads(Path(meta).read_text(encoding="utf-8"))
             pulls[src_id(m["index"], m["sourcetype"])[0]].add(sd["value"])
             raw_metas.append(meta)
@@ -500,11 +692,10 @@ def cmd_build(args):
             seed_keys[var.lower()] = k
         seed_keys[v.lower()] = k
     for cdir, sd in seed_list:
-        seed_dir = Path(cdir) / "seeds" / sd["slug"]
         sk = seed_keys[sd["value"].lower()]
         sn = node(sk, type=sk.split(":", 1)[0], label=sd["value"], seed=True)
         sn["seed"] = True
-        st_nodes = stage1_nodes(seed_dir / "stage1")
+        st_nodes = seed_stage1(cdir, sd)
         print(f"seed {sd['value']!r}: {len(st_nodes)} index/sourcetype pair(s) -> "
               f"{len({src_id(i, t)[0] for i, t in st_nodes})} source node(s) (--group {group})", file=sys.stderr)
         for (idx, st), d in st_nodes.items():
@@ -520,7 +711,7 @@ def cmd_build(args):
         raw_span = {}       # (index, sourcetype) -> [exact first, exact last] event time
         lterms = [(lbl, var.lower()) for lbl, var in seed_terms[sd["value"]]]
         others = [(ov, [v.lower() for _, v in ot]) for ov, ot in seed_terms.items() if ov != sd["value"]]
-        for meta in sorted(glob.glob(str(seed_dir / "raw" / "*" / "node.json"))):
+        for meta, tag in seed_raw(cdir, sd):
             m = json.loads(Path(meta).read_text(encoding="utf-8"))
             nid, lbl = src_id(m["index"], m["sourcetype"])
             src_i += 1
@@ -543,6 +734,8 @@ def cmd_build(args):
                     last_tick = time.time()
                     print(f"      {nread:,} events, {len(per_ent):,} entities, "
                           f"{nread / (last_tick - t_src):,.0f} ev/s", file=sys.stderr, flush=True)
+                if tag is not None and tag not in ev_tags(ev):
+                    continue                     # pulled with other values; not one of this value's events
                 t = to_epoch(ev.get("_time"))
                 raw = ev.get("_raw")
                 if t is None or not raw:
@@ -849,10 +1042,9 @@ def cmd_status(args):
         print("No seeds yet.")
         return
     for sd in case["seeds"]:
-        seed_dir = Path(args.case) / "seeds" / sd["slug"]
-        nodes = stage1_nodes(seed_dir / "stage1") if (seed_dir / "stage1").is_dir() else {}
+        nodes = seed_stage1(args.case, sd)
         pulled = {(json.loads(Path(p).read_text())["index"], json.loads(Path(p).read_text())["sourcetype"])
-                  for p in glob.glob(str(seed_dir / "raw" / "*" / "node.json"))}
+                  for p, _ in seed_raw(args.case, sd)}
         found = ""
         bins = [b for d in nodes.values() for b in d["bins"]]
         if bins:
@@ -868,13 +1060,7 @@ TEMPLATE = open(HERE / "pivot_graph_template.html", encoding="utf-8").read() \
     if (HERE / "pivot_graph_template.html").is_file() else "__EMBEDDED__"
 
 
-def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    sub = ap.add_subparsers(dest="cmd", required=True)
-
-    s = sub.add_parser("seed", help="stage-1 counts + raw pulls for an IOC (resumable)")
-    s.add_argument("case", help="case folder (created if missing)")
-    s.add_argument("ioc", help="IOC to search for (IP, domain, URL, email, account, password, file name...)")
+def _seed_options(s):
     s.add_argument("--reset-range", action="store_true",
                    help="the value is already in the case with another time range: drop its results and search again")
     s.add_argument("--no-variants", action="store_true",
@@ -898,6 +1084,21 @@ def main():
     s.add_argument("--cookies")
     s.add_argument("--poll")
     s.add_argument("--dry-run", action="store_true")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    s = sub.add_parser("seed", help="stage-1 counts + raw pulls for an IOC (resumable)")
+    s.add_argument("case", help="case folder (created if missing)")
+    s.add_argument("ioc", help="IOC to search for (IP, domain, URL, email, account, password, file name...)")
+    ss = sub.add_parser("seeds", help="several IOCs searched together: one search for all, each event stored once "
+                                      "and tagged in Splunk with the values it matches (resumable)")
+    ss.add_argument("case", help="case folder (created if missing)")
+    ss.add_argument("iocs", nargs="+", help="IOCs to search for")
+    for p_ in (s, ss):
+        _seed_options(p_)
 
     b = sub.add_parser("build", help="extract entities locally and write the HTML graph")
     b.add_argument("case", nargs="+", help="one or more case folders; several are combined into one graph")
@@ -927,7 +1128,7 @@ def main():
     t.add_argument("case")
 
     a = ap.parse_args()
-    {"seed": cmd_seed, "build": cmd_build, "status": cmd_status}[a.cmd](a)
+    {"seed": cmd_seed, "seeds": cmd_seeds, "build": cmd_build, "status": cmd_status}[a.cmd](a)
 
 
 if __name__ == "__main__":

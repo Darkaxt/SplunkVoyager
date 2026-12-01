@@ -134,6 +134,38 @@ def run(search, e, l):
         return rows, ["site", "uri_path", "uri_query", "count", "et", "lt", "src", "status", "action",
                       "req_bytes", "req_n", "resp_bytes", "resp_n", "resp_max"]
     qs = quoted(search)
+    # values searched together: s<i>=if(searchmatch("<terms>"),1,0) / if(searchmatch("<terms>"),"<i>",null())
+    marks = [(i, [q.lower() for q in quoted(re.sub(r"\\(.)", r"\1", t))]) for i, t in
+             re.findall(r'(?:s(\d+)=)?if\(searchmatch\("((?:[^"\\]|\\.)*)"\)', search)]
+    if marks and "stats count" in search:                       # entity mapper, stage 1 of several values
+        cols = [f"s{i}" for i, _ in marks]
+        agg = {}
+        for ev in EV:
+            low = ev["raw"].lower()
+            hit = [any(t in low for t in ts) for _, ts in marks]
+            if e <= ev["t"] < l and any(hit):
+                k = (ev["index"], ev["sourcetype"], int(ev["t"] // 3600 * 3600))
+                r = agg.setdefault(k, [0] * (len(marks) + 1))
+                r[0] += 1
+                for j, h in enumerate(hit):
+                    r[j + 1] += int(h)
+        rows = [{"index": i, "sourcetype": s_, "_time": iso(t), "count": str(r[0]), **{c: str(v) for c, v in zip(cols, r[1:])}}
+                for (i, s_, t), r in sorted(agg.items(), key=lambda x: x[0][2])]
+        return rows, ["index", "sourcetype", "_time", "count", *cols]
+    if marks:                                                   # raw pull of several values, tagged
+        tags = [re.search(r'"(\d+)",null', m.group(0)).group(1) for m in
+                re.finditer(r'if\(searchmatch\("(?:[^"\\]|\\.)*"\),"\d+",null\(\)\)', search)]
+        idx, st = qs[0], qs[1]
+        rows = []
+        for ev in sorted(EV, key=lambda x: x["t"]):
+            if ev["index"] != idx or ev["sourcetype"] != st or not e <= ev["t"] < l:
+                continue
+            low = ev["raw"].lower()
+            got = [tag for tag, (_, ts) in zip(tags, marks) if any(t in low for t in ts)]
+            if got:
+                rows.append({"_time": iso(ev["t"]), "_raw": ev["raw"], "index": ev["index"], "sourcetype": ev["sourcetype"],
+                             "host": ev["host"], "voyager_seeds": got if len(got) > 1 else got[0]})
+        return rows, ["_time", "_raw", "index", "sourcetype", "host", "voyager_seeds"]
     if "stats count by index sourcetype _time" in search:    # entity mapper, stage 1
         iocs = [q.lower() for q in qs]
         agg = {}

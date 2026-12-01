@@ -275,9 +275,9 @@ def read_dump(case, log=print):
     """All parsed events from every raw folder under the case (seeds/*/raw/*), each event once."""
     root = Path(case)
     ed = root / "entities" if (root / "entities").is_dir() else root
-    dirs = sorted(p for p in (ed / "seeds").glob("*/raw/*") if p.is_dir())
+    dirs = sorted(p for sub in ("seeds", "groups") for p in (ed / sub).glob("*/raw/*") if p.is_dir())
     if not dirs:
-        raise SystemExit(f"No raw folders under {ed / 'seeds'}")
+        raise SystemExit(f"No raw folders under {ed / 'seeds'} or {ed / 'groups'}")
     events, seen, stats = [], set(), Counter()
     coverage = defaultdict(lambda: [0, 0])          # sourcetype -> [events analysed, events not analysed]
     t0, last = time.time(), time.time()

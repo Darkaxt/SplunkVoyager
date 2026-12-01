@@ -79,6 +79,11 @@ Times are converted to UTC locally, so the Splunk user time zone doesn't matter.
 and double-encoded forms. Sources with more events than the pull limit are only counted; *Always pull sources
 containing* forces a pull. In the graph, *Search it in Voyager* on any node adds that value to the same
 investigation. When two searched values appear in the same event, they get a direct (dashed) link.
+The values of one *Map* are searched together: one count search over `index=*` for all of them (each value
+counted with `searchmatch()`), then one raw pull per index/sourcetype for the values under the pull limit
+there, each event tagged in Splunk with the values it matches (`voyager_seeds`) and stored once (up to 40
+values per search; values with different time ranges are searched separately). Values searched alone by an
+earlier version keep their folders and resume alone; a value already searched is not searched again.
 
 **Attack map.** *Open attack map* on a network run shows its source addresses and the sites they attacked:
 arcs coloured by the furthest phase reached (or by attack type), an hourly view of attack types, playback with a
@@ -187,6 +192,7 @@ python network_feed.py view analysis.json                                   # an
 python -I payload_analyzer\report_builder.py analysis.view.json -o report.html
 python network_feed.py iocs analysis.json -o findings.json                  # all payloads; totals into the report
 python pivot_graph.py seed cases\acct "admin@example.com" --earliest 2026-10-01 --latest 2026-11-01
+python pivot_graph.py seeds cases\acct "admin@example.com" 198.51.100.23 --earliest 2026-10-01 --latest 2026-11-01
 python pivot_graph.py status cases\acct                                     # range searched and range found
 python pivot_graph.py build cases\acct cases\other -o combined.html          # several cases in one graph
 ```
