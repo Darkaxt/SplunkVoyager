@@ -1124,6 +1124,66 @@ def _requests_for(analysis_path, report):
     return None
 
 
+def stats(analysis, top=15, log=None):
+    """What an analysis is made of, read element by element (any size): units by category with their bytes,
+    occurrences and requests, how occurrences spread over units, and where the attack units are."""
+    from collections import Counter
+    log = log or (lambda m: print(m, flush=True))
+    pa = Path(__file__).resolve().parent / "payload_analyzer"
+    attack = _attack_cats(pa)
+    size = Path(analysis).stat().st_size
+    cat_n, cat_b, cat_occ, cat_req = Counter(), Counter(), Counter(), Counter()
+    occ_hist, site, route, ips, payload_len = Counter(), Counter(), Counter(), Counter(), Counter()
+    series_n = series_b = units = 0
+    t0 = last = time.time()
+    read = 0
+    for key, el in iter_analysis(analysis):
+        if key == "series":
+            series_n += 1
+            series_b += len(json.dumps(el))
+            continue
+        if key != "units":
+            continue
+        units += 1
+        b = len(json.dumps(el))
+        read += b
+        cat = el.get("effective_category")
+        occ = el.get("occurrences") or []
+        cat_n[cat] += 1
+        cat_b[cat] += b
+        cat_occ[cat] += len(occ)
+        req = sum(int((o.get("activity") or {}).get("request_count") or 1) for o in occ)
+        cat_req[cat] += req
+        if cat in attack:
+            n = len(occ)
+            occ_hist["1" if n <= 1 else "2-10" if n <= 10 else "11-100" if n <= 100 else "101-1000" if n <= 1000 else ">1000"] += 1
+            t = (occ[0].get("target") or {}) if occ else {}
+            site[t.get("site", "?")] += 1
+            route[f"{t.get('site', '?')}{t.get('uri_path', '')}  [{el.get('parameter_name', '')}]"] += 1
+            for o in occ:
+                for ip in (o.get("activity") or {}).get("source_ips") or []:
+                    ips[ip] += int((o.get("activity") or {}).get("request_count") or 1)
+            v = str(el.get("final_decoded_value") or el.get("url_decoded_value") or "")
+            payload_len["<20" if len(v) < 20 else "20-99" if len(v) < 100 else "100-999" if len(v) < 1000 else ">=1000"] += 1
+        if time.time() - last > 30:
+            last = time.time()
+            log(f"[{datetime.now():%H:%M:%S}] read {units:,} units, about {read / max(size, 1) * 100:.0f}% of the file")
+    gb = lambda b: f"{b / 2**30:,.2f} GB"
+    log(f"\n{analysis}: {gb(size)}, {units:,} units, {series_n:,} series ({gb(series_b)}), read in {(time.time() - t0) / 60:,.1f} min\n")
+    log(f"{'CATEGORY':<16}{'UNITS':>14}{'SIZE':>12}{'OCCURRENCES':>15}{'REQUESTS':>16}")
+    for c, n in cat_n.most_common():
+        log(f"{str(c):<16}{n:>14,}{gb(cat_b[c]):>12}{cat_occ[c]:>15,}{cat_req[c]:>16,}{'   attack' if c in attack else ''}")
+    na = sum(n for c, n in cat_n.items() if c in attack)
+    log(f"\nAttack units by occurrences (request groups holding the payload): "
+        + ", ".join(f"{k}: {occ_hist[k]:,}" for k in ("1", "2-10", "11-100", "101-1000", ">1000") if occ_hist[k]))
+    log("Attack payload length: " + ", ".join(f"{k}: {payload_len[k]:,}" for k in ("<20", "20-99", "100-999", ">=1000") if payload_len[k]))
+    for title, c in (("sites", site), ("site + path [parameter]", route), ("source addresses (attack requests)", ips)):
+        log(f"\nTop {top} {title} of the {na:,} attack units:" if title != "source addresses (attack requests)"
+            else f"\nTop {top} {title}, of {len(ips):,}:")
+        for k, n in c.most_common(top):
+            log(f"  {n:>12,}  {k}")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -1138,6 +1198,9 @@ def main():
     i = sub.add_parser("iocs")
     i.add_argument("analysis")
     i.add_argument("-o", "--output", required=True)
+    st = sub.add_parser("stats", help="what an analysis is made of (reads it element by element, any size)")
+    st.add_argument("analysis")
+    st.add_argument("--top", type=int, default=15)
     q = sub.add_parser("query", help="print the SPL for a base search")
     q.add_argument("base")
     q.add_argument("--extract", default="")
@@ -1153,6 +1216,8 @@ def main():
         analyse(a.requests, a.output, a.low_memory)
     elif a.cmd == "iocs":
         iocs(a.analysis, a.output)
+    elif a.cmd == "stats":
+        stats(a.analysis, a.top)
     else:
         print(build_query(a.base, a.extract, {f: getattr(a, f) for f in (*FIELDS, *SIZE_FIELDS)}))
 
