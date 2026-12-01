@@ -156,7 +156,9 @@ def scan_requests(requests_path, log=None):
     """Aggregated credentials over the merged requests (streamed; lines without a hint are skipped unparsed)."""
     log = log or (lambda m: print(m, file=sys.stderr, flush=True))
     agg, rows, looked = {}, 0, 0
-    with open(requests_path, encoding="utf-8") as fh:
+    import gzip
+    with (gzip.open(requests_path, "rt", encoding="utf-8") if str(requests_path).endswith(".gz")
+          else open(requests_path, encoding="utf-8")) as fh:
         for line in fh:
             rows += 1
             low = line.lower()

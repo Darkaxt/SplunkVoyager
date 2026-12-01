@@ -2,7 +2,7 @@
 
 Layout under data/investigations/<slug>/:
   investigation.json
-  network/<job id>/   export/ (Splunk windows), requests.jsonl, analysis.json(.gz), analysis.view.json,
+  network/<job id>/   export/ (Splunk windows), requests.jsonl.gz, analysis.json(.gz), analysis.view.json,
                       report.html, findings.json
   entities/           one pivot case shared by all entity jobs: case.json, seeds/, graph.html
   jobs/<job id>/      job.json (steps, status), log.txt
@@ -217,7 +217,7 @@ def get_investigation(slug):
         busy = any(x["kind"] == "reanalysis" and (x.get("meta") or {}).get("target") == j["id"]
                    and x["status"] in ("running", "waiting", "queued") for x in jobs)
         net.append({"job": j["id"], "title": j["title"], "status": "reanalysing" if busy else j["status"],
-                    "can_reanalyse": (nd / "requests.jsonl").is_file() and not busy
+                    "can_reanalyse": _requests_path(nd).is_file() and not busy
                                      and j["status"] not in ("running", "waiting", "queued"),
                     "report": (nd / "report.html").is_file() and f"network/{j['id']}/report.html",
                     "map": (nd / "attack_map.html").is_file() and f"network/{j['id']}/attack_map.html",
@@ -603,7 +603,7 @@ def start_network(slug, base, extract="", fields=None, earliest=None, latest=Non
                                            "--out-dir", str(nd / "export"), "-f", "jsonl"] + common[4:],
          "progress": [str(nd / "export" / "manifest.json")]},
         {"name": "Merge time windows", "argv": [PY, str(ROOT / "network_feed.py"), "merge", str(nd / "export"),
-                                                "-o", str(nd / "requests.jsonl")]},
+                                                "-o", str(nd / "requests.jsonl.gz")]},
     ] + _analysis_steps(nd, f"Attack map · {title}", low_memory)
     job = _read(d / "jobs" / jid / "job.json")
     job["steps"] = steps
@@ -612,12 +612,18 @@ def start_network(slug, base, extract="", fields=None, earliest=None, latest=Non
     return jid
 
 
+def _requests_path(nd):
+    """The run's merged requests: compressed (since 2026-12-01), or plain from an earlier merge."""
+    return nd / "requests.jsonl" if (nd / "requests.jsonl").is_file() and not (nd / "requests.jsonl.gz").is_file() \
+        else nd / "requests.jsonl.gz"
+
+
 def _analysis_steps(nd, title="Attack map", low_memory=False):
     pa = ROOT / "payload_analyzer"
     return [
         # two stages streamed through a JSON Lines intermediate (pipeline loads it whole: MemoryError on big logs)
         {"name": "Payload analysis", "argv": [PY, str(ROOT / "network_feed.py"), "analyse",
-                                              str(nd / "requests.jsonl"), "-o", str(nd / "analysis.json")]
+                                              str(_requests_path(nd)), "-o", str(nd / "analysis.json")]
                                              + (["--low-memory"] if low_memory else [])},
         # the report and the map load their input whole: they get a view that fits in memory (all of a small
         # analysis); the full analysis is compressed to analysis.json.gz and the findings read all of it
@@ -635,7 +641,7 @@ def reanalyze_network(slug, jid):
     """Run Payload Analyzer again on a finished export (e.g. after updating it); Splunk isn't queried."""
     d = inv_dir(slug)
     nd = d / "network" / jid
-    if not (nd / "requests.jsonl").is_file():
+    if not _requests_path(nd).is_file():
         raise ValueError("this run has no merged export yet: let it finish (or Resume it) first")
     for j in (d / "jobs").glob("*"):
         st = job_status(d, j.name, tail=0)

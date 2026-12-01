@@ -102,11 +102,14 @@ def _sha256(path):
 def find_requests(analysis_path, report, requests=None):
     """requests.jsonl the analysis was made from: given, beside the analysis, or the recorded source (sha checked)."""
     meta = report.get("meta") or {}
-    cands = [Path(requests)] if requests else [Path(analysis_path).with_name("requests.jsonl"), Path(meta.get("source") or "")]
+    ap = Path(analysis_path)
+    cands = [Path(requests)] if requests else [ap.with_name("requests.jsonl.gz"), ap.with_name("requests.jsonl"),
+                                               Path(meta.get("source") or "")]
     want = meta.get("source_sha256")
+    import network_feed
     for c in cands:
-        if c.name and c.is_file() and c.suffix == ".jsonl":
-            if want and _sha256(c) != want:
+        if c.name and c.is_file() and (c.name.endswith(".jsonl") or c.name.endswith(".jsonl.gz")):
+            if want and network_feed.requests_info(c)["sha256"] != want:
                 print(f"{c}: not the file this analysis was made from (sha256 differs); sizes left out", file=sys.stderr)
                 continue
             return c
@@ -124,7 +127,9 @@ def load_sizes(report, requests_path):
             if o.get("source_jsonl_line"):
                 want[int(o["source_jsonl_line"])].add(rb.short(u.get("unit_id")))
     rows, base, have = {}, defaultdict(list), {"req": False, "resp": False}
-    with open(requests_path, encoding="utf-8") as fh:
+    import gzip
+    with (gzip.open(requests_path, "rt", encoding="utf-8") if str(requests_path).endswith(".gz")
+          else open(requests_path, encoding="utf-8")) as fh:
         for i, line in enumerate(fh, 1):
             if '_bytes"' not in line:
                 continue

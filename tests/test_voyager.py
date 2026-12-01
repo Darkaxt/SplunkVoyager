@@ -697,6 +697,17 @@ class EndToEndTest(unittest.TestCase):
         s = json.dumps(network_map.build(d / "analysis.json", sanitize=True))
         for leak in ("203.0.113", "198.51.100", "shop.example", "/search", "information_schema"):
             self.assertNotIn(leak, s)
+        # merged requests compressed: same lines, same identity, same sliced analysis
+        network_feed.merge(d / "export", d / "requests.jsonl.gz", log=lambda m: None)
+        import gzip
+        self.assertEqual(gzip.open(d / "requests.jsonl.gz", "rb").read(), (d / "requests.jsonl").read_bytes())
+        self.assertEqual(network_feed.requests_info(d / "requests.jsonl.gz")["sha256"], network_feed._sha256(d / "requests.jsonl"))
+        size = (d / "requests.jsonl").stat().st_size
+        with unittest.mock.patch.dict(os.environ, {"VOYAGER_ANALYSIS_MEMORY_GB": str(size * 15 / 3.5 / 2**30)}):
+            network_feed.analyse(d / "requests.jsonl.gz", d / "slicedgz.json")
+        units_of = lambda f: sorted(json.dumps(u, sort_keys=True) for k, u in network_feed.iter_analysis(f) if k == "units")
+        self.assertEqual(units_of(d / "slicedgz.json"), units_of(d / "sliced.json"))
+
         # report view: a small analysis whole; a large one a selection with the totals of all of it
         import report_builder as rb
         full = json.loads((d / "analysis.json").read_text(encoding="utf-8"))
@@ -785,6 +796,11 @@ class EndToEndTest(unittest.TestCase):
             self.assertEqual({s["value"] for s in got["network"][0]["findings"]["sources"]},
                              {"203.0.113.7", "198.51.100.23", "192.0.2.200"})
             self.assertTrue(got["network"][0]["map"])
+            nd = wb.inv_dir(inv["slug"]) / "network" / jn
+            self.assertEqual(sorted(f.name for f in nd.iterdir() if f.is_file() and "requests" in f.name),
+                             ["requests.jsonl.gz", "requests.jsonl.gz.info.json"])    # no plain copy left behind
+            self.assertFalse(list(nd.glob(".requests-*")))
+            self.assertIn('"bi":', (nd / "attack_map.html").read_text(encoding="utf-8"))   # sizes read from the .gz
             self.assertEqual([s["value"] for s in got["entities"]["seeds"]], ["203.0.113.7"])
             self.assertTrue(got["entities"]["graph"])
             # re-analyse the finished export (as after updating Payload Analyzer): no Splunk step

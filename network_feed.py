@@ -246,6 +246,95 @@ def _aggregate_bucket(bdir, b):
     return len(groups)
 
 
+class _RequestsOut:
+    """Writer for the merged requests: gzip when the name ends in .gz; the sha256 and size of the uncompressed
+    text are kept (requests_info) so nothing has to read the file again to identify it."""
+
+    def __init__(self, path):
+        import gzip
+        import hashlib
+        self.path = Path(path)
+        self.fh = gzip.open(self.path, "wb", compresslevel=3) if str(path).endswith(".gz.tmp") or str(path).endswith(".gz") \
+            else open(self.path, "wb")
+        self.sha, self.bytes = hashlib.sha256(), 0
+
+    def write(self, data):
+        b = data.encode("utf-8") if isinstance(data, str) else data
+        self.sha.update(b)
+        self.bytes += len(b)
+        self.fh.write(b)
+
+    def close(self):
+        self.fh.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+
+def _info_path(path):
+    return Path(str(path) + ".info.json")
+
+
+def requests_info(path):
+    """{"sha256", "bytes"} of the uncompressed merged requests (plain or .gz), from the note written beside it,
+    computed (and noted) when missing or out of date."""
+    import hashlib
+    path = Path(path)
+    st = path.stat()
+    try:
+        info = json.loads(_info_path(path).read_text(encoding="utf-8"))
+        if info.get("file_size") == st.st_size and info.get("sha256"):
+            return info
+    except (OSError, ValueError):
+        pass
+    h, n = hashlib.sha256(), 0
+    import gzip
+    with (gzip.open(path, "rb") if path.name.endswith(".gz") else open(path, "rb")) as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+            n += len(chunk)
+    info = {"sha256": h.hexdigest(), "bytes": n, "file_size": st.st_size}
+    try:
+        _info_path(path).write_text(json.dumps(info), encoding="utf-8")
+    except OSError:
+        pass
+    return info
+
+
+def find_requests_file(folder):
+    """The merged requests in a run folder: requests.jsonl.gz, or requests.jsonl from before (None if neither)."""
+    for n in ("requests.jsonl.gz", "requests.jsonl"):
+        if (Path(folder) / n).is_file():
+            return Path(folder) / n
+    return None
+
+
+def compress_requests(path, log=None):
+    """requests.jsonl -> requests.jsonl.gz (same lines; the uncompressed sha256 and size noted beside it)."""
+    log = log or (lambda m: print(m, file=sys.stderr, flush=True))
+    path = Path(path)
+    gz = Path(str(path) + ".gz")
+    tmp = Path(str(gz) + ".tmp")
+    size, t0, last = path.stat().st_size, time.time(), time.time()
+    log(f"[{datetime.now():%H:%M:%S}] Compressing {path.name} ({size / 2**30:,.2f} GB)")
+    with open(path, "rb") as fi, _RequestsOut(tmp) as fo:
+        for chunk in iter(lambda: fi.read(1 << 24), b""):
+            fo.write(chunk)
+            if time.time() - last > 30:
+                last = time.time()
+                log(f"[{datetime.now():%H:%M:%S}] Compressing {path.name}: {fo.bytes / max(size, 1) * 100:.0f}%")
+    os.replace(tmp, gz)
+    _info_path(gz).write_text(json.dumps({"sha256": fo.sha.hexdigest(), "bytes": fo.bytes,
+                                          "file_size": gz.stat().st_size}), encoding="utf-8")
+    path.unlink()
+    _info_path(path).unlink(missing_ok=True)
+    log(f"[{datetime.now():%H:%M:%S}] {gz.name}: {gz.stat().st_size / 2**30:,.2f} GB ({(time.time() - t0) / 60:,.1f} min)")
+    return gz
+
+
 def merge(export_dir, out, log=None, bucket_rows=MERGE_BUCKET_ROWS, workers=None):
     """
     One row per site + path + query string over all export windows.
@@ -287,7 +376,7 @@ def merge(export_dir, out, log=None, bucket_rows=MERGE_BUCKET_ROWS, workers=None
             if time.time() - last >= 30 or i == len(files):
                 last = time.time()
                 log(f"Merge: part {i}/{len(files)}, {rows:,} rows{eta(i, len(files), t0)}")
-        with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
+        with _RequestsOut(tmp) as fh:
             _write_groups(fh, groups)
         n_groups = len(groups)
     else:
@@ -328,7 +417,7 @@ def merge(export_dir, out, log=None, bucket_rows=MERGE_BUCKET_ROWS, workers=None
                 size = sum(p.stat().st_size for p in bdir.rglob("*.gz"))
                 log(f"Merge pass 1 done: {rows:,} rows, {size / 1e9:,.1f} GB of buckets. Pass 2 of 2: aggregating")
                 n_groups, t1, last = 0, time.time(), time.time()
-                with open(tmp, "wb") as fh:
+                with _RequestsOut(tmp) as fh:
                     for b, n in enumerate(ex.map(_aggregate_bucket, [str(bdir)] * nb, range(nb)), 1):
                         part = bdir / f"out-{b - 1:04d}.jsonl"
                         with open(part, "rb") as src:
@@ -341,8 +430,11 @@ def merge(export_dir, out, log=None, bucket_rows=MERGE_BUCKET_ROWS, workers=None
         finally:
             shutil.rmtree(bdir, ignore_errors=True)
     os.replace(tmp, out)
+    _info_path(out).write_text(json.dumps({"sha256": fh.sha.hexdigest(), "bytes": fh.bytes,
+                                           "file_size": out.stat().st_size}), encoding="utf-8")
     log(f"{rows:,} rows from the export windows -> {n_groups:,} request groups in {out} "
-        f"({out.stat().st_size / 1e9:,.2f} GB, {(time.time() - t0) / 60:,.1f} min)")
+        f"({out.stat().st_size / 1e9:,.2f} GB" + (f", {fh.bytes / 1e9:,.2f} GB uncompressed" if out.name.endswith(".gz") else "")
+        + f", {(time.time() - t0) / 60:,.1f} min)")
 
 
 PROGRESS = re.compile(r"^\[(\w+)\] (records|analysed|buckets)=([\d,]+)(?:/([\d,]+))?(.*)$")
@@ -487,7 +579,7 @@ def _sha256(path):
     return h.hexdigest()
 
 
-def _analyse_once(pa, src, out, mode, limit, prefix="", stats=None):
+def _analyse_once(pa, src, out, mode, limit, prefix="", stats=None, as_src=None):
     """Assessor + analyzer on one requests file; the source fields then point at it. (rc, out of memory)
     stats (a dict), when given, gets the running stage's progress object ("progress": its process) and the
     peak memory ("peak")."""
@@ -518,7 +610,8 @@ def _analyse_once(pa, src, out, mode, limit, prefix="", stats=None):
         with paxio.open_binary_in(res) as fh:
             for chunk in iter(lambda: fh.read(1 << 20), b""):
                 old_sha.update(chunk)
-        repl = [(json.dumps(str(res)), json.dumps(str(src))), (json.dumps(old_sha.hexdigest()), json.dumps(_sha256(src)))]
+        tgt, tgt_sha = as_src or (src, _sha256(src))     # as_src: (the .gz it was decompressed from, its sha256)
+        repl = [(json.dumps(str(res)), json.dumps(str(tgt))), (json.dumps(old_sha.hexdigest()), json.dumps(tgt_sha))]
         for f in [out] + sorted(out.parent.glob(out.name.split(".")[0] + ".determined*")):
             _replace_all(f, repl)
         return 0, False
@@ -824,7 +917,7 @@ def _split_requests(src, sdir, k, log):
     sizes = [0] * k
     t0 = last = time.time()
     try:
-        with open(src, encoding="utf-8") as fh:
+        with _open_text(src) as fh:
             for n, line in enumerate(fh, 1):
                 try:
                     r = json.loads(line)
@@ -976,13 +1069,30 @@ def analyse(requests_path, out, low_memory=False):
     log = lambda m: print(m, file=sys.stderr, flush=True)
     pa = Path(__file__).resolve().parent / "payload_analyzer"
     src, out = Path(requests_path).resolve(), Path(out).resolve()
+    if not src.is_file():                                       # merged before / after requests were compressed
+        alt = Path(str(src)[:-3]) if src.name.endswith(".gz") else Path(str(src) + ".gz")
+        src = alt if alt.is_file() else src
     mode_file = out.with_name(out.stem + ".mode.json")
     for f in out.parent.glob(".resolutions-" + out.stem + "*.pax"):
         f.unlink(missing_ok=True)                               # intermediate of an earlier run that was killed
     for f in (Path(str(out) + ".gz"), _view_name(out)):
         f.unlink(missing_ok=True)                               # results of an earlier analysis
-    size = src.stat().st_size
+    info = requests_info(src)
+    size = info["bytes"]                                        # uncompressed: what Payload Analyzer reads
     budget, limit = memory_plan()
+
+    def once(mode):
+        """Whole-file analysis; a .gz is decompressed beside the output for it and removed afterwards."""
+        if not src.name.endswith(".gz"):
+            return _analyse_once(pa, src, out, mode, limit)
+        plain = out.with_name(".requests-" + out.stem + ".jsonl")
+        try:
+            import gzip
+            with gzip.open(src, "rb") as fi, open(plain, "wb") as fo:
+                shutil.copyfileobj(fi, fo, 1 << 20)
+            return _analyse_once(pa, plain, out, mode, limit, as_src=(src, info["sha256"]))
+        finally:
+            plain.unlink(missing_ok=True)
     gb = lambda b: f"{b / 2**30:,.1f} GB"
     full_fits = size * FULL_FACTOR <= budget
     log(f"Memory plan: {size / 2**20:,.0f} MB of requests; budget {gb(budget)}, stop at {gb(limit)}"
@@ -990,7 +1100,7 @@ def analyse(requests_path, out, low_memory=False):
            "matched parameters only"))
     reason = "low-memory option" if low_memory else "" if full_fits else "too large for memory with every parameter"
     if not low_memory and full_fits:
-        rc, oom = _analyse_once(pa, src, out, "full", limit)
+        rc, oom = once("full")
         if rc == 0:
             mode_file.write_text(json.dumps({"mode": "full", "reason": ""}), encoding="utf-8")
             return
@@ -1001,7 +1111,7 @@ def analyse(requests_path, out, low_memory=False):
         reason = "out of memory in full mode"
     k = max(1, math.ceil(size * MATCHED_FACTOR / budget))
     if k == 1:
-        rc, oom = _analyse_once(pa, src, out, "matched-only", limit)
+        rc, oom = once("matched-only")
         if rc != 0:
             if oom:
                 log("Out of memory with matched parameters only too. Set VOYAGER_ANALYSIS_MEMORY_GB lower to analyse "
@@ -1053,7 +1163,7 @@ def analyse(requests_path, out, low_memory=False):
     for f in sdir.glob("s*.summary.json"):
         attackers.update(json.loads(f.read_text(encoding="utf-8"))["attack_ips"])
     log(f"\n[{datetime.now():%H:%M:%S}] Merging the {len(parts)} slice analyses ({len(attackers):,} attacking addresses)")
-    src_sha = _sha256(src)
+    src_sha = info["sha256"]
     _merge_slices(pa, parts, out, src, src_sha, k, attackers)
     # Payload Analyzer's ".determined" copy is not merged: nothing here reads it, and once the non-attack
     # units are compacted it holds the same units as the analysis (27 GB twice on a large run)
@@ -1246,8 +1356,9 @@ def _report_scope(report, unrelated=None, vmeta=None):
 
 def _requests_for(analysis_path, report):
     """The merged requests an analysis was made from: beside it, or its recorded source."""
-    for c in (Path(analysis_path).with_name("requests.jsonl"), Path((report.get("meta") or {}).get("source") or "")):
-        if c.name and c.suffix == ".jsonl" and c.is_file():
+    for c in (Path(analysis_path).with_name("requests.jsonl.gz"), Path(analysis_path).with_name("requests.jsonl"),
+              Path((report.get("meta") or {}).get("source") or "")):
+        if c.name and (c.name.endswith(".jsonl") or c.name.endswith(".jsonl.gz")) and c.is_file():
             return c
     return None
 
@@ -1482,6 +1593,9 @@ def view(analysis, out=None, budget=None, compress=True, log=None, workers=None)
         os.replace(tmpz, gz)
         src.unlink()
         log(f"[{datetime.now():%H:%M:%S}] {gz.name}: {gz.stat().st_size / 2**30:,.2f} GB")
+    plain = src.parent / "requests.jsonl"
+    if compress and plain.is_file() and not (src.parent / "requests.jsonl.gz").exists():
+        compress_requests(plain, log)                           # a run merged before requests were compressed
     log(f"Report view done in {(time.time() - t0) / 60:,.1f} min")
     return out
 
@@ -1597,6 +1711,8 @@ def main():
     v.add_argument("-o", "--output")
     v.add_argument("--budget", type=int, help=f"attack payloads kept (default VOYAGER_REPORT_UNITS or {REPORT_UNITS:,})")
     v.add_argument("--keep-plain", action="store_true", help="do not compress the full analysis afterwards")
+    cz = sub.add_parser("compress", help="requests.jsonl -> requests.jsonl.gz (what every step reads since 2026-12-01)")
+    cz.add_argument("requests")
     st = sub.add_parser("stats", help="what an analysis is made of (reads it element by element, any size)")
     st.add_argument("analysis")
     st.add_argument("--top", type=int, default=15)
@@ -1617,6 +1733,8 @@ def main():
         iocs(a.analysis, a.output)
     elif a.cmd == "stats":
         stats(a.analysis, a.top)
+    elif a.cmd == "compress":
+        compress_requests(a.requests)
     elif a.cmd == "view":
         view(a.analysis, a.output, a.budget, not a.keep_plain)
     else:
