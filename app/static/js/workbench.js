@@ -218,16 +218,23 @@ const WB = (() => {
 
     // findings
     const TOP = 50, showAll = new Set(), showHidden = new Set();
+    // the page gets the first rows of each list and the totals; a whole list is fetched when asked for
+    const fullLists = new Map();   // "<job>:<list>" -> rows
+    const listOf = (job, which, rows, total) => {
+      const k = job + ':' + which, full = fullLists.get(k);
+      if (full && full.length !== total) { fullLists.delete(k); return rows; }   // findings or blocklist changed
+      return full || rows;
+    };
     const hideBtn = v => `<button class="ghost" data-block="${esc(v)}" title="Hide from the findings of every investigation (adds it to the blocklist in Settings)">Hide</button>`;
-    function listFoot(key, total, hidden) {
+    function listFoot(key, total, hidden, hiddenTotal) {
       let h = '';
       if (total > TOP) h += `<button class="ghost" data-more="${esc(key)}">${showAll.has(key) ? `Show the top ${TOP}` : `Show all ${total.toLocaleString()}`}</button> `;
-      if (hidden.length) h += `<button class="ghost" data-hid="${esc(key)}">${showHidden.has(key) ? 'Hide the' : 'Show the'} ${hidden.length.toLocaleString()} hidden by the blocklist</button>`;
+      if (hiddenTotal) h += `<button class="ghost" data-hid="${esc(key)}">${showHidden.has(key) ? 'Hide the' : 'Show the'} ${hiddenTotal.toLocaleString()} hidden by the blocklist</button>`;
       if (showHidden.has(key) && hidden.length)
         h += `<table class="t hiddenlist"><tr><th>Value</th><th>Hidden by</th></tr>${hidden.map(x => `<tr><td class="mono ellip" title="${esc(x.value)}">${esc(x.value)}</td><td class="mono muted">${esc(x.rule)}</td></tr>`).join('')}</table>`;
       return h ? `<div class="listfoot">${h}</div>` : '';
     }
-    const cnt = (all, hid, key) => `${all.length.toLocaleString()}${all.length > TOP && !showAll.has(key) ? `, top ${TOP} shown` : ''}${hid.length ? ` · ${hid.length.toLocaleString()} hidden` : ''}`;
+    const cnt = (total, hidTotal, key) => `${total.toLocaleString()}${total > TOP && !showAll.has(key) ? `, top ${TOP} shown` : ''}${hidTotal ? ` · ${hidTotal.toLocaleString()} hidden` : ''}`;
     function findingsHtml(inv) {
       const mapped = new Set((inv.entities.seeds || []).map(s => s.value.toLowerCase()));
       const runs = inv.network.filter(n => n.findings || n.report);
@@ -238,8 +245,12 @@ const WB = (() => {
         const mapBtn = v => mapped.has(String(v).toLowerCase()) ? '<span class="muted">mapped</span>' :
           `<button data-map="${esc(v)}">Map</button>`;
         const chk = v => mapped.has(String(v).toLowerCase()) ? '' : `<input type="checkbox" class="sel" value="${esc(v)}">`;
-        const H = f.hidden || {}, hs = H.sources || [], hc = H.callbacks || [];
-        const kS = n.job + ':src', kC = n.job + ':cb', allS = f.sources || [], allC = f.callbacks || [];
+        const H = f.hidden || {}, HT = f.hidden_total || {};
+        const tS = f.sources_total ?? (f.sources || []).length, tC = f.callbacks_total ?? (f.callbacks || []).length;
+        const hsT = HT.sources ?? (H.sources || []).length, hcT = HT.callbacks ?? (H.callbacks || []).length;
+        const hs = listOf(n.job, 'hidden-sources', H.sources || [], hsT), hc = listOf(n.job, 'hidden-callbacks', H.callbacks || [], hcT);
+        const kS = n.job + ':src', kC = n.job + ':cb';
+        const allS = listOf(n.job, 'sources', f.sources || [], tS), allC = listOf(n.job, 'callbacks', f.callbacks || [], tC);
         const src = showAll.has(kS) ? allS : allS.slice(0, TOP), cb = showAll.has(kC) ? allC : allC.slice(0, TOP);
         return `<div class="nrun" style="margin-bottom:18px">
           ${n.mode && n.mode.mode === 'matched-only' ? `<div class="note warn" style="margin:0 0 8px">Analysed on matched parameters only (${esc(n.mode.reason)})${n.mode.slices ? `, in ${n.mode.slices} slices by site and path to stay within memory` : ''}: attack findings are complete; series cover only those parameters.${n.mode.compacted ? ' Non-attack parameters are counted, not kept, in the analysis file (the report shows the same figures).' : ''}</div>` : ''}
@@ -249,30 +260,38 @@ const WB = (() => {
               ${n.map ? `<a class="b" target="_blank" href="/inv/${slug}/files/${esc(n.map)}">Open attack map</a>` : ''}
               ${n.can_reanalyse ? `<button data-reanalyse="${esc(n.job)}" title="Run Payload Analyzer again on this export (after updating it). Splunk isn't queried.">Re-analyse</button>` : ''}
               <button class="map-sel">Map selected</button></div></div>
-          ${f.credentials && f.credentials.length ? `<div class="note warn" style="margin:6px 0">${f.credentials.length.toLocaleString()} credential(s) seen in request URLs
-            (${[...new Set(f.credentials.map(c => c.site))].slice(0, 5).map(esc).join(', ')}${new Set(f.credentials.map(c => c.site)).size > 5 ? ', …' : ''}).
+          ${f.credentials_total ? `<div class="note warn" style="margin:6px 0">${f.credentials_total.toLocaleString()} credential(s) seen in request URLs
+            (${(f.credential_sites || []).slice(0, 5).map(esc).join(', ')}${(f.credential_sites || []).length > 5 ? ', …' : ''}).
             ${n.report ? `See <a target="_blank" href="/inv/${slug}/files/${esc(n.report)}#s-cred">Credentials in URLs</a> in the report: masked, click a value to decode it.` : ''}
             Full values: credentials.jsonl in this run's folder.</div>` : ''}
           <div class="grid2" style="margin-top:6px">
-            <div><h3>Attack sources (${cnt(allS, hs, kS)})</h3>
+            <div><h3>Attack sources (${cnt(tS, hsT, kS)})</h3>
               ${src.length ? `<table class="t"><tr><th></th><th>Address</th><th class="right">Requests</th><th>Categories</th><th>Active</th><th></th></tr>
               ${src.map(s => `<tr><td>${chk(s.value)}</td><td class="mono">${esc(s.value)}</td><td class="right">${s.requests.toLocaleString()}</td>
                 <td>${s.categories.map(c => `<span class="badge cat">${esc(c)}</span>`).join('')}</td>
                 <td class="mono nowrap muted">${esc(s.first || '')}${s.last && s.last !== s.first ? '<br>' + esc(s.last) : ''}</td><td class="nowrap">${mapBtn(s.value)} ${hideBtn(s.value)}</td></tr>`).join('')}</table>` : '<div class="empty">None.</div>'}
-              ${listFoot(kS, allS.length, hs)}</div>
-            <div><h3>Callbacks and embedded hosts (${cnt(allC, hc, kC)})</h3>
+              ${listFoot(kS, tS, hs, hsT)}</div>
+            <div><h3>Callbacks and embedded hosts (${cnt(tC, hcT, kC)})</h3>
               ${cb.length ? `<table class="t"><tr><th></th><th>Value</th><th>Kind</th><th>Categories</th><th></th></tr>
               ${cb.map(c => `<tr><td>${chk(c.value)}</td><td class="mono ellip" title="${esc(c.display || c.value)}">${esc(c.display || c.value)}</td>
                 <td class="muted">${esc(c.kind)}${c.internal ? ' · internal' : ''}</td>
                 <td>${c.categories.map(x => `<span class="badge cat">${esc(x)}</span>`).join('')}</td><td class="nowrap">${mapBtn(c.value)} ${hideBtn(c.value)}</td></tr>`).join('')}</table>` : '<div class="empty">None.</div>'}
-              ${listFoot(kC, allC.length, hc)}</div>
+              ${listFoot(kC, tC, hc, hcT)}</div>
           </div></div>`;
       }).join('');
     }
     $('#nf').addEventListener('click', async e => {
       const mo = e.target.closest('[data-more]'), hi = e.target.closest('[data-hid]'), bk = e.target.closest('[data-block]');
-      if (mo || hi) { const set = mo ? showAll : showHidden, k = (mo || hi).dataset[mo ? 'more' : 'hid'];
-        set.has(k) ? set.delete(k) : set.add(k); force = true; render(last); return; }
+      if (mo || hi) {
+        const set = mo ? showAll : showHidden, k = (mo || hi).dataset[mo ? 'more' : 'hid'];
+        const [job, kind] = k.split(':'), which = (hi ? 'hidden-' : '') + (kind === 'src' ? 'sources' : 'callbacks');
+        if (!set.has(k) && !fullLists.has(job + ':' + which)) {        // fetch the whole list once
+          const btn = mo || hi; btn.disabled = true;
+          try { fullLists.set(job + ':' + which, await api(`${base}/network/${job}/findings/${which}`)); }
+          catch (err) { alert(err.message); btn.disabled = false; return; }
+        }
+        set.has(k) ? set.delete(k) : set.add(k); force = true; render(last); return;
+      }
       if (bk) {
         const {entry} = await api('/api/blocklist/suggest', {value: bk.dataset.block});
         const v = prompt(`Hide from the findings of every investigation.\n\nBlocklist entry (edit it if needed):\n` +

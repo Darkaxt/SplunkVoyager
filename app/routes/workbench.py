@@ -245,6 +245,16 @@ def api_rebuild(slug):
         return _err(e)
 
 
+@workbench_bp.route("/api/inv/<slug>/network/<jid>/findings/<which>")
+def api_findings_list(slug, jid, which):
+    try:
+        return jsonify(wb.findings_list(slug, jid, which))
+    except FileNotFoundError:
+        return jsonify({"error": "not found"}), 404
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+
+
 @workbench_bp.route("/api/inv/<slug>/entities/auth", methods=["POST"])
 def api_auth(slug):
     _json()

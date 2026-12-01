@@ -72,6 +72,78 @@ def inv_dir(slug):
     return d
 
 
+# ------------------------------------------------------------------ findings
+FINDINGS_PAGE = 500                  # rows per list sent with the investigation page (polled every 3 s)
+_findings_cache = {}
+
+
+def _findings_filtered(nd, bl):
+    """findings.json with the blocklist applied, cached until the file or the blocklist changes (a large run's
+    findings are tens of MB: read once, not on every poll)."""
+    import blocklist
+    f = nd / "findings.json"
+    try:
+        st = f.stat()
+    except OSError:
+        return None
+    key = (str(f), st.st_mtime_ns, st.st_size, bl.single_label, tuple(r[2] for r in bl.rules))
+    hit = _findings_cache.get(str(f))
+    if hit and hit[0] == key:
+        return hit[1]
+    val = blocklist.filter_findings(_read(f), bl)
+    _findings_cache[str(f)] = (key, val)
+    return val
+
+
+def findings_page(nd, bl):
+    """What the investigation page shows of a run's findings: the first rows of each list and the totals."""
+    f = _findings_filtered(nd, bl)
+    if not f:
+        return f
+    n = FINDINGS_PAGE
+    hid = f.get("hidden") or {}
+    creds = f.get("credentials") or []
+    return {
+        "categories": f.get("categories"),
+        "sources": (f.get("sources") or [])[:n], "sources_total": len(f.get("sources") or []),
+        "callbacks": (f.get("callbacks") or [])[:n], "callbacks_total": len(f.get("callbacks") or []),
+        "hidden": {k: (hid.get(k) or [])[:n] for k in ("sources", "callbacks")},
+        "hidden_total": {k: len(hid.get(k) or []) for k in ("sources", "callbacks")},
+        "credentials_total": len(creds),
+        "credential_sites": list(dict.fromkeys(c.get("site") for c in creds))[:6],
+    }
+
+
+def findings_list(slug, jid, which):
+    """One whole list of a run's findings (sources, callbacks, hidden-sources, hidden-callbacks)."""
+    import blocklist
+    if not re.fullmatch(r"[\w.-]+", jid or ""):
+        raise ValueError("bad job id")
+    f = _findings_filtered(inv_dir(slug) / "network" / jid, blocklist.from_settings()) or {}
+    if which in ("sources", "callbacks"):
+        return f.get(which) or []
+    if which in ("hidden-sources", "hidden-callbacks"):
+        return (f.get("hidden") or {}).get(which.split("-", 1)[1]) or []
+    raise ValueError("unknown list")
+
+
+def _tail(path, n):
+    """The last n lines of a file, reading only its end."""
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(0, 2)
+            end = fh.tell()
+            size, data = 0, b""
+            while end > 0 and data.count(b"\n") <= n:
+                size = min(end, max(65536, size * 2))
+                fh.seek(end - size)
+                data = fh.read(size) + data
+                end -= size
+        return "".join(data.decode("utf-8", errors="replace").splitlines(keepends=True)[-n:])
+    except OSError:
+        return ""
+
+
 # ------------------------------------------------------------------ investigations
 def list_investigations():
     out = []
@@ -123,7 +195,7 @@ def get_investigation(slug):
                     "report": (nd / "report.html").is_file() and f"network/{j['id']}/report.html",
                     "map": (nd / "attack_map.html").is_file() and f"network/{j['id']}/attack_map.html",
                     "mode": _read(nd / "analysis.mode.json"),
-                    "findings": blocklist.filter_findings(_read(nd / "findings.json"), bl)})
+                    "findings": findings_page(nd, bl)})
     inv["network"] = net
     ed = d / "entities"
     case = _read(ed / "case.json", {"seeds": []})
@@ -424,21 +496,12 @@ def job_status(d, jid, tail=40):
     out["steps"] = [s["name"] for s in steps]
     out["progress"] = _progress(job) if job.get("status") in ("running", "interrupted", "stopped") else None
     if tail:
-        try:
-            with open(jd / "log.txt", encoding="utf-8", errors="replace") as fh:
-                out["log"] = "".join(fh.readlines()[-tail:])
-        except OSError:
-            out["log"] = ""
+        out["log"] = _tail(jd / "log.txt", tail)
     return out
 
 
 def read_log(slug, jid, tail=400):
-    p = inv_dir(slug) / "jobs" / jid / "log.txt"
-    try:
-        with open(p, encoding="utf-8", errors="replace") as fh:
-            return "".join(fh.readlines()[-tail:])
-    except OSError:
-        return ""
+    return _tail(inv_dir(slug) / "jobs" / jid / "log.txt", tail)
 
 
 def _instance(d):

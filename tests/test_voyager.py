@@ -178,6 +178,35 @@ class WebAppTest(unittest.TestCase):
         self.assertEqual([c["value"] for c in f["callbacks"]], ["cb.attacker.example"])
         self.assertEqual(f["hidden"]["callbacks"][0]["rule"], "evil.example")
 
+    def test_large_findings_sent_in_part(self):
+        import blocklist
+        from app.services import workbench as wb
+        root = Path(self.tmp.name, "invs")
+        nd = root / "big-case" / "network" / "network-1"
+        nd.mkdir(parents=True)
+        (root / "big-case" / "investigation.json").write_text(json.dumps({"slug": "big-case", "name": "big"}))
+        f = {"categories": {"sqli": 3}, "sources": [{"value": f"198.51.100.{i % 250}", "n": i} for i in range(1200)],
+             "callbacks": [{"value": f"http://cb{i}.example/x"} for i in range(900)] + [{"value": "www.w3.org"}],
+             "targets": [{"site": "x"}] * 5000,
+             "credentials": [{"site": f"s{i}.example"} for i in range(10)]}
+        (nd / "findings.json").write_text(json.dumps(f))
+        bl = blocklist.from_settings()
+        page = wb.findings_page(nd, bl)
+        self.assertEqual((len(page["sources"]), page["sources_total"]), (wb.FINDINGS_PAGE, 1200))
+        self.assertEqual((page["callbacks_total"], page["hidden_total"]["callbacks"]), (900, 1))
+        self.assertEqual((page["credentials_total"], len(page["credential_sites"])), (10, 6))
+        self.assertNotIn("targets", page)
+        self.assertIs(wb._findings_filtered(nd, bl), wb._findings_filtered(nd, bl))      # read once
+        with unittest.mock.patch.object(wb, "INV_ROOT", root):
+            r = self.c.get("/api/inv/big-case/network/network-1/findings/sources")
+            self.assertEqual(len(r.get_json()), 1200)
+            r = self.c.get("/api/inv/big-case/network/network-1/findings/hidden-callbacks")
+            self.assertEqual([x["value"] for x in r.get_json()], ["www.w3.org"])
+            self.assertEqual(self.c.get("/api/inv/big-case/network/network-1/findings/nope").status_code, 400)
+        log = nd / "log.txt"
+        log.write_text("".join(f"line {i}\n" for i in range(100000)))
+        self.assertEqual(wb._tail(log, 3), "line 99997\nline 99998\nline 99999\n")
+
     def test_several_instances(self):
         self.vs.SETTINGS_PATH.write_text(json.dumps({"splunk_base": "https://old.example.com", "splunk_locale": "en-GB"}))
         s = self.vs.load()                                   # single-URL settings convert to one instance
