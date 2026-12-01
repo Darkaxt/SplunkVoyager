@@ -253,6 +253,10 @@ const WB = (() => {
       if (!runs.length) return `<div class="empty">${inv.network.length ? 'Waiting for the network analysis to finish.' : 'Run a network analysis to see attack sources and callbacks here.'}</div>`;
       return runs.map(n => {
         const f = n.findings || {};
+        if (f.loading || f.error) return `<div class="nrun" style="margin-bottom:18px"><b>${esc(n.title)}</b> ${badge(n.status)}
+          <div class="${f.error ? 'err' : 'muted'}" style="margin-top:6px">${f.error ? esc(f.error) : `Reading the findings (${(f.size / 2**20).toLocaleString(undefined, {maximumFractionDigits: 0})} MB)…`}</div>
+          <div class="actions" style="margin-top:6px">${n.report ? `<a class="b" target="_blank" href="/inv/${slug}/files/${esc(n.report)}">Open report</a>` : ''}
+          ${n.map ? `<a class="b" target="_blank" href="/inv/${slug}/files/${esc(n.map)}">Open attack map</a>` : ''}</div></div>`;
         const cats = Object.entries(f.categories || {}).filter(([k, v]) => v && !['not_attack', 'undetermined'].includes(k));
         const mapBtn = v => mapped.has(String(v).toLowerCase()) ? '<span class="muted">mapped</span>' :
           `<button data-map="${esc(v)}">Map</button>`;

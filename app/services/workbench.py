@@ -96,8 +96,34 @@ def _findings_filtered(nd, bl):
     return val
 
 
+_findings_loading, _findings_failed = {}, {}
+FINDINGS_SYNC_BYTES = 20 * 2**20      # larger findings files are read in the background: the page opens at once
+
+
 def findings_page(nd, bl):
-    """What the investigation page shows of a run's findings: the first rows of each list and the totals."""
+    """What the investigation page shows of a run's findings: the first rows of each list and the totals.
+    A large findings.json is read in a background thread; meanwhile {"loading": True, "size": bytes}."""
+    import threading
+    fp = nd / "findings.json"
+    try:
+        st = fp.stat()
+    except OSError:
+        return None
+    key = (str(fp), st.st_mtime_ns, st.st_size, bl.single_label, tuple(r[2] for r in bl.rules))
+    hit = _findings_cache.get(str(fp))
+    if not (hit and hit[0] == key) and st.st_size > FINDINGS_SYNC_BYTES:
+        if key in _findings_failed:
+            return {"loading": False, "error": f"could not read findings.json: {_findings_failed[key]}", "size": st.st_size}
+        th = _findings_loading.get(key)
+        if th is None:
+            def load():
+                try:
+                    _findings_filtered(nd, bl)
+                except Exception as e:            # MemoryError on a huge file, a half-written file...
+                    _findings_failed[key] = f"{type(e).__name__}: {e}"[:300]
+            th = _findings_loading[key] = threading.Thread(target=load, daemon=True, name="findings-load")
+            th.start()
+        return {"loading": True, "size": st.st_size}
     f = _findings_filtered(nd, bl)
     if not f:
         return f
