@@ -525,8 +525,7 @@ class EndToEndTest(unittest.TestCase):
         self.assertEqual(len(a["series"]) - len(kept), b["meta"]["compacted"]["series_dropped"])
         for k in ("category_counts", "units_total", "units_emitted", "source", "source_sha256"):
             self.assertEqual(a["meta"][k], b["meta"][k], k)
-        self.assertEqual(units(json.loads((d / "single.determined.json").read_text(encoding="utf-8"))),
-                         units(json.loads((d / "sliced.determined.json").read_text(encoding="utf-8"))))
+        self.assertFalse((d / "sliced.determined.json").exists())   # not merged: nothing reads it
         self.assertFalse(list(d.glob(".slices-*")))
         self.assertTrue(json.loads((d / "sliced.mode.json").read_text())["compacted"])
         # slices in parallel, one stopped and queued again when free memory runs low: the same analysis

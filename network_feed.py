@@ -971,6 +971,8 @@ def analyse(requests_path, out, low_memory=False):
     pa = Path(__file__).resolve().parent / "payload_analyzer"
     src, out = Path(requests_path).resolve(), Path(out).resolve()
     mode_file = out.with_name(out.stem + ".mode.json")
+    for f in out.parent.glob(".resolutions-" + out.stem + "*.pax"):
+        f.unlink(missing_ok=True)                               # intermediate of an earlier run that was killed
     size = src.stat().st_size
     budget, limit = memory_plan()
     gb = lambda b: f"{b / 2**30:,.1f} GB"
@@ -1045,8 +1047,9 @@ def analyse(requests_path, out, low_memory=False):
     log(f"\n[{datetime.now():%H:%M:%S}] Merging the {len(parts)} slice analyses ({len(attackers):,} attacking addresses)")
     src_sha = _sha256(src)
     _merge_slices(pa, parts, out, src, src_sha, k, attackers)
-    if all(p.is_file() for p, _ in dparts):
-        _merge_slices(pa, dparts, _determined_path(out), src, src_sha, k, attackers)
+    # Payload Analyzer's ".determined" copy is not merged: nothing here reads it, and once the non-attack
+    # units are compacted it holds the same units as the analysis (27 GB twice on a large run)
+    _determined_path(out).unlink(missing_ok=True)
     mode_file.write_text(json.dumps({"mode": "matched-only", "reason": reason, "slices": k, "compacted": True}),
                          encoding="utf-8")
     log(f"[{datetime.now():%H:%M:%S}] Merged analysis: {out.stat().st_size / 2**30:,.2f} GB")
@@ -1192,6 +1195,14 @@ def _requests_for(analysis_path, report):
     return None
 
 
+def _net(ip):
+    try:
+        a = ipaddress.ip_address(ip)
+    except ValueError:
+        return ip
+    return str(ipaddress.ip_network(f"{a}/{24 if a.version == 4 else 48}", strict=False))
+
+
 def stats(analysis, top=15, log=None):
     """What an analysis is made of, read element by element (any size): units by category with their bytes,
     occurrences and requests, how occurrences spread over units, and where the attack units are."""
@@ -1202,6 +1213,7 @@ def stats(analysis, top=15, log=None):
     size = Path(analysis).stat().st_size
     cat_n, cat_b, cat_occ, cat_req = Counter(), Counter(), Counter(), Counter()
     occ_hist, site, route, ips, payload_len = Counter(), Counter(), Counter(), Counter(), Counter()
+    ip_units, net_units, ips_per_occ, na_req = Counter(), Counter(), Counter(), 0
     series_n = series_b = units = 0
     t0 = last = time.time()
     read = 0
@@ -1228,9 +1240,21 @@ def stats(analysis, top=15, log=None):
             t = (occ[0].get("target") or {}) if occ else {}
             site[t.get("site", "?")] += 1
             route[f"{t.get('site', '?')}{t.get('uri_path', '')}  [{el.get('parameter_name', '')}]"] += 1
+            seen, nets = set(), set()
             for o in occ:
-                for ip in (o.get("activity") or {}).get("source_ips") or []:
-                    ips[ip] += int((o.get("activity") or {}).get("request_count") or 1)
+                act = o.get("activity") or {}
+                src_ips = act.get("source_ips") or []
+                n_req = int(act.get("request_count") or 1)
+                na_req += n_req
+                ips_per_occ["1" if len(src_ips) <= 1 else "2-5" if len(src_ips) <= 5 else "6-20" if len(src_ips) <= 20 else ">20"] += 1
+                for ip in src_ips:
+                    ips[ip] += n_req / len(src_ips)          # a group's requests shared among its addresses
+                    seen.add(ip)
+                    nets.add(_net(ip))
+            for ip in seen:
+                ip_units[ip] += 1
+            for nt in nets:
+                net_units[nt] += 1
             v = str(el.get("final_decoded_value") or el.get("url_decoded_value") or "")
             payload_len["<20" if len(v) < 20 else "20-99" if len(v) < 100 else "100-999" if len(v) < 1000 else ">=1000"] += 1
         if time.time() - last > 30:
@@ -1245,11 +1269,20 @@ def stats(analysis, top=15, log=None):
     log(f"\nAttack units by occurrences (request groups holding the payload): "
         + ", ".join(f"{k}: {occ_hist[k]:,}" for k in ("1", "2-10", "11-100", "101-1000", ">1000") if occ_hist[k]))
     log("Attack payload length: " + ", ".join(f"{k}: {payload_len[k]:,}" for k in ("<20", "20-99", "100-999", ">=1000") if payload_len[k]))
-    for title, c in (("sites", site), ("site + path [parameter]", route), ("source addresses (attack requests)", ips)):
-        log(f"\nTop {top} {title} of the {na:,} attack units:" if title != "source addresses (attack requests)"
-            else f"\nTop {top} {title}, of {len(ips):,}:")
+    log("Addresses per request group (attack): " + ", ".join(f"{k}: {ips_per_occ[k]:,}" for k in ("1", "2-5", "6-20", ">20") if ips_per_occ[k])
+        + "  (Splunk groups requests by site + path + query; a group lists every address that sent it)")
+    for title, c in (("sites", site), ("site + path [parameter]", route)):
+        log(f"\nTop {top} {title} of the {na:,} attack units:")
         for k, n in c.most_common(top):
             log(f"  {n:>12,}  {k}")
+    log(f"\nTop {top} source networks (/24, /48 for IPv6) by attack units, of {len(net_units):,} networks:")
+    for k, n in net_units.most_common(top):
+        log(f"  {n:>12,}  {n / max(na, 1) * 100:5.1f}%  {k}")
+    log(f"\nTop {top} source addresses, of {len(ips):,}  (attack units holding the address; requests = each group's "
+        f"{na_req:,} attack requests shared equally among its addresses):")
+    log(f"  {'UNITS':>12}  {'REQUESTS':>12}  ADDRESS")
+    for k, n in ip_units.most_common(top):
+        log(f"  {n:>12,}  {round(ips[k]):>12,}  {k}")
 
 
 def main():
