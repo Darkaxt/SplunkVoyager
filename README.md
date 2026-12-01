@@ -156,6 +156,19 @@ units whole; units of other categories are counted by category (`meta.compacted`
 what the report's "related crawling" uses (requests from attacking addresses per hour, and the count of the
 rest), so the merged analysis is about the size of the attack findings. The report's "unrelated actions" is
 then set to the counted figure: the report shows what it would from the full analysis.
+Payload Analyzer's `.determined` copy of the analysis is not merged (nothing in Voyager reads it).
+
+**Report view.** The HTML report and the attack map load their input whole, so they are built from
+`analysis.view.json`. Up to 20,000 attack payloads (`VOYAGER_REPORT_UNITS`) the view is the whole analysis.
+Above that it keeps, for each site + path + parameter + category, payloads spread evenly over the group plus its
+longest one; payloads past probing (enumeration, extraction, exploitation, as the report classifies them) get up
+to 60% of the budget first. With more groups than the budget, one group in N keeps one payload (chosen by a hash
+of the group). Payload and request counts per category, source addresses, sites, endpoints, parameters and the
+time range are counted over the whole analysis; the findings step writes them into the report, with a note
+saying how many payloads the tables, timeline, campaigns and graph describe. The full analysis is then
+compressed to `analysis.json.gz`, and the findings (sources, callbacks, targets, credentials) read all of it.
+A run resumed after an update gets the current analysis steps. `python network_feed.py stats analysis.json`
+shows what an analysis is made of (by category, site, parameter, source address and /24 network).
 
 **Large exports.** The merge of the time windows keeps its memory bounded however big the export is: above
 300,000 rows it spreads the rows over compressed buckets beside the output (about 40 bytes per row) and
@@ -170,7 +183,9 @@ python splunk_export.py run "@query.spl" --earliest 2026-11-01 --latest 2026-11-
 python network_feed.py query "index=web" --site host --src clientip        # print the network-analysis SPL
 python network_feed.py merge exports\x -o requests.jsonl
 python -I payload_analyzer\payload_analyzer.py pipeline requests.jsonl -o analysis.json
-python -I payload_analyzer\report_builder.py analysis.json -o report.html
+python network_feed.py view analysis.json                                   # analysis.view.json, then .gz
+python -I payload_analyzer\report_builder.py analysis.view.json -o report.html
+python network_feed.py iocs analysis.json -o findings.json                  # all payloads; totals into the report
 python pivot_graph.py seed cases\acct "admin@example.com" --earliest 2026-10-01 --latest 2026-11-01
 python pivot_graph.py status cases\acct                                     # range searched and range found
 python pivot_graph.py build cases\acct cases\other -o combined.html          # several cases in one graph

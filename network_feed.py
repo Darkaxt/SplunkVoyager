@@ -8,13 +8,19 @@
         Payload Analyzer in two stages (decode to a JSON Lines intermediate, then analyse it as a stream):
         the same result as its `pipeline` command, which loads its whole intermediate into memory at once
         and runs out of memory on large web logs
+  python network_feed.py view analysis.json
+        analysis.view.json: what the HTML report and the attack map are built from (all of a small analysis; a
+        selection of a large one, with the totals of all of it), then analysis.json is compressed to .gz
   python network_feed.py iocs analysis.json -o findings.json
         attack sources, callback hosts/URLs and targets from Payload Analyzer's output, ranked by requests
+  python network_feed.py stats analysis.json
+        what an analysis is made of, by category, site, parameter and source
 """
 import argparse
 import glob
 import ipaddress
 import json
+import math
 import os
 import re
 import time
@@ -973,6 +979,8 @@ def analyse(requests_path, out, low_memory=False):
     mode_file = out.with_name(out.stem + ".mode.json")
     for f in out.parent.glob(".resolutions-" + out.stem + "*.pax"):
         f.unlink(missing_ok=True)                               # intermediate of an earlier run that was killed
+    for f in (Path(str(out) + ".gz"), _view_name(out)):
+        f.unlink(missing_ok=True)                               # results of an earlier analysis
     size = src.stat().st_size
     budget, limit = memory_plan()
     gb = lambda b: f"{b / 2**30:,.1f} GB"
@@ -1085,11 +1093,24 @@ def _kind(v):
 
 
 def iocs(analysis_path, out):
-    d = json.loads(Path(analysis_path).read_text(encoding="utf-8"))
+    """Findings over the whole analysis, read element by element (plain or .gz, any size). When a report view
+    (<analysis>.view.json) is beside it, the HTML report built from that view gets the whole analysis's totals."""
+    analysis_path = Path(analysis_path)
+    if not analysis_path.is_file() and Path(str(analysis_path) + ".gz").is_file():
+        analysis_path = Path(str(analysis_path) + ".gz")
+    meta = {}
+
+    def units():
+        nonlocal meta
+        for key, el in iter_analysis(analysis_path):
+            if key == "units":
+                yield el
+            elif key == "meta":
+                meta = el or {}
     src = defaultdict(lambda: {"requests": 0, "categories": set(), "first": None, "last": None, "targets": set()})
     cb = defaultdict(lambda: {"units": 0, "categories": set(), "kind": "", "internal": False})
     tg = defaultdict(lambda: {"requests": 0, "categories": set(), "paths": set()})
-    for u in d.get("units", []):
+    for u in units():
         cat = u.get("effective_category") or (u.get("analysis") or {}).get("category")
         if cat in NOT_ATTACK:
             continue
@@ -1132,11 +1153,11 @@ def iocs(analysis_path, out):
         "targets": sorted(({"site": k, "requests": v["requests"], "paths": len(v["paths"]),
                             "categories": sorted(v["categories"])} for k, v in tg.items()),
                           key=lambda x: (-x["requests"], x["site"])),
-        "categories": (d.get("meta") or {}).get("effective_category_counts") or (d.get("meta") or {}).get("category_counts"),
+        "categories": meta.get("effective_category_counts") or meta.get("category_counts"),
     }
     # credentials in the request URLs: full values in credentials.jsonl, masked in findings.json, masked and
     # encoded (decoded on click) in the HTML report
-    reqs = _requests_for(analysis_path, d)
+    reqs = _requests_for(analysis_path, {"meta": meta})
     if reqs:
         import credentials
         creds = credentials.scan_requests(reqs)
@@ -1146,10 +1167,16 @@ def iocs(analysis_path, out):
         if report.is_file():
             credentials.inject_report(report, creds, src.keys())
             print(f"Credentials section added to {report}", file=sys.stderr)
-    comp = (d.get("meta") or {}).get("compacted")
+    comp = meta.get("compacted")
     report = Path(analysis_path).with_name("report.html")
-    if comp and report.is_file():
-        _report_unrelated(report, comp["unrelated_units"])
+    vfile = _view_name(analysis_path)
+    vmeta = {}
+    if vfile.is_file():
+        for key, el in iter_analysis(vfile):
+            if key == "meta":
+                vmeta = (el or {}).get("voyager_view") or {}
+    if report.is_file() and (comp or vmeta):
+        _report_scope(report, comp["unrelated_units"] if comp else None, vmeta)
     Path(out).write_text(json.dumps(res, indent=1), encoding="utf-8")
     print(f"{len(res['sources'])} attack sources, {len(res['callbacks'])} callback artifacts, "
           f"{len(res['targets'])} targeted sites"
@@ -1165,26 +1192,56 @@ def _masked_display(value):
     return {"display": out} if out != value else {}
 
 
-def _report_unrelated(report, n):
-    """A merged (compacted) analysis keeps non-attack units only as counts: give the report its true number of
-    'unrelated actions' (the figure the report would show from the full analysis)."""
-    pa = Path(__file__).resolve().parent / "payload_analyzer"
-    if str(pa) not in sys.path:
-        sys.path.insert(0, str(pa))
-    import report_builder as rb
+VIEW_START, VIEW_END = "<!--voyager-view-->", "<!--/voyager-view-->"
+
+
+def _report_scope(report, unrelated=None, vmeta=None):
+    """Totals the report could not count itself: the number of 'unrelated actions' of a compacted (merged)
+    analysis, and, for a report built from a report view, the whole analysis's payloads, requests, sources,
+    sites and time range, with a note on what the tables, timeline and graph cover."""
+    import html as _html
+    rb = _rb()
     h = Path(report).read_text(encoding="utf-8")
+    h = re.sub(re.escape(VIEW_START) + r".*?" + re.escape(VIEW_END), "", h, flags=re.S)
     m = re.search(r'(<script type="application/octet-stream" id="d">)([A-Za-z0-9+/=\s]+)(<)', h)
     if not m:
         return
     model = json.loads(rb.decode_html(h))
-    if (model.get("scope") or {}).get("unrelated") == n:
-        return
-    model["scope"]["unrelated"] = n
+    sc = model.setdefault("scope", {})
+    if unrelated is not None:
+        sc["unrelated"] = unrelated
+    note = ""
+    if vmeta and not vmeta.get("complete"):
+        sc["units"] = {c: vmeta["units"].get(c, 0) for c in rb.ATTACK}
+        sc["requests"] = {c: vmeta["requests"].get(c, 0) for c in rb.ATTACK}
+        sc["source_ips"] = vmeta["source_ips"]
+        sc["source_ip_total"] = len(vmeta["source_ips"])
+        sc["sites"] = vmeta["sites"]
+        sc["endpoints"], sc["params"] = vmeta["endpoints"], vmeta["params"]
+        if vmeta.get("first"):
+            sc["first"] = vmeta["first"]
+        if vmeta.get("last"):
+            sc["last"] = vmeta["last"]
+        per = ", ".join(f"{rb.LABELS.get(c, c)} {vmeta['shown_units'].get(c, 0):,} of {n:,}"
+                        for c, n in sorted(vmeta["units"].items(), key=lambda x: -x[1]))
+        note = (VIEW_START + '<p style="border-left:3px solid #b58900;padding:.4em .8em;margin:.6em 0">'
+                f'<b>Payloads described: {vmeta["shown"]:,} of {vmeta["attack_units"]:,}</b> ({_html.escape(per)}). '
+                "Payload counts, request counts, source addresses, sites, endpoints, parameters and the time range in "
+                "this summary cover all of them. The payload tables, timeline, phases, campaigns and graph cover the "
+                "payloads described: for each site, path, parameter and category, payloads spread evenly over the "
+                "group plus its longest one, with payloads past probing (enumeration, extraction, exploitation) "
+                f"selected first ({vmeta['groups']:,} groups). Every payload is in "
+                f"{_html.escape(vmeta.get('full') or 'the full analysis')}.</p>" + VIEW_END)
     h = h[:m.start(2)] + rb.encode(model) + h[m.end(2):]
+    if note:
+        h = h.replace('<div id="exec"></div>', '<div id="exec"></div>' + note, 1)
     tmp = Path(str(report) + ".tmp")
     tmp.write_text(h, encoding="utf-8")
     os.replace(tmp, report)
-    print(f"Report: {n:,} unrelated actions (counted during the merge)", file=sys.stderr)
+    print("Report: " + (f"{unrelated:,} unrelated actions (counted during the merge)" if unrelated is not None else "")
+          + ("; " if unrelated is not None and note else "")
+          + (f"totals of all {vmeta['attack_units']:,} attack payloads, {vmeta['shown']:,} described" if note else ""),
+          file=sys.stderr)
 
 
 def _requests_for(analysis_path, report):
@@ -1193,6 +1250,240 @@ def _requests_for(analysis_path, report):
         if c.name and c.suffix == ".jsonl" and c.is_file():
             return c
     return None
+
+
+REPORT_UNITS = 20000                 # attack payloads the HTML report and the map describe (VOYAGER_REPORT_UNITS)
+
+
+def _rb():
+    pa = Path(__file__).resolve().parent / "payload_analyzer"
+    if str(pa) not in sys.path:
+        sys.path.insert(0, str(pa))
+    import report_builder
+    return report_builder
+
+
+def _phase_class(item):
+    """1 when the report would place the payload past probing (enumeration, extraction, exploitation), else 0."""
+    cat, rules, analysis, value = item
+    rb = _rb()
+    try:
+        calls = rb.extract_error_channel(value, expressions=True, include_constants=True) if cat == "sqli" else []
+        return 0 if rb.phase_of(cat, rb.lane_of(cat, rules), rules, analysis, value, calls) == "probing" else 1
+    except Exception:
+        return 1
+
+
+def _water(ns, budget):
+    """Per-group quota q so that sum(min(n, q)) fits the budget; below 1 = the share of groups that keep one."""
+    if sum(ns) <= budget:
+        return math.inf
+    if not ns or budget <= 0:
+        return 0.0
+    if len(ns) >= budget:
+        return budget / len(ns)
+    lo, hi = 1, max(ns)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if sum(min(n, mid) for n in ns) <= budget:
+            lo = mid
+        else:
+            hi = mid - 1
+    return float(lo)
+
+
+def _view_name(analysis):
+    p = Path(analysis)
+    name = p.name[:-3] if p.name.endswith(".gz") else p.name
+    stem = name[:-5] if name.endswith(".json") else name
+    return p.with_name(stem + ".view.json")
+
+
+def _full_name(view_path):
+    """The full analysis a report view was made from (analysis.json, or analysis.json.gz once compressed)."""
+    p = Path(view_path)
+    base = p.with_name(p.name.replace(".view.json", ".json"))
+    return base if base.is_file() else Path(str(base) + ".gz")
+
+
+def view(analysis, out=None, budget=None, compress=True, log=None, workers=None):
+    """
+    The part of an analysis the HTML report and the attack map are built from, so that they fit in memory.
+
+    Analyses up to the budget (VOYAGER_REPORT_UNITS, default 20,000 attack payloads) are kept whole. Larger ones
+    keep, for each site + path + parameter + category, payloads spread evenly over the group plus its longest
+    one, payloads past probing (enumeration, extraction, exploitation) first: those get up to 60% of the budget.
+    When there are more groups than the budget allows, one group in N keeps one payload (chosen by a hash of the
+    group). Totals (payloads and requests per category, sources, sites, endpoints, parameters, first/last) are
+    counted over the whole analysis and written in the view's meta ("voyager_view"); the findings step puts them
+    in the report. The whole analysis is then compressed to <analysis>.gz (compress=False keeps it).
+    """
+    from array import array
+    from collections import Counter
+    import gzip
+    import zlib
+    from concurrent.futures import ProcessPoolExecutor
+    log = log or (lambda m: print(m, file=sys.stderr, flush=True))
+    src = Path(analysis)
+    if not src.is_file() and Path(str(src) + ".gz").is_file():
+        src = Path(str(src) + ".gz")
+    out = Path(out) if out else _view_name(src)
+    budget = int(budget or os.environ.get("VOYAGER_REPORT_UNITS") or REPORT_UNITS)
+    attack = set(_rb().ATTACK)
+    size = src.stat().st_size
+    t0 = time.time()
+
+    # pass 1: totals, groups, and the phase of each attack payload (in worker processes)
+    gid_of, gcount, glong, glen, gclass, gkeys = {}, array("I"), array("I"), array("I"), array("b"), []
+    unit_gid = array("I")
+    cat_units, cat_req, ip_req = Counter(), Counter(), Counter()
+    sites, endpoints, params = set(), set(), set()
+    first = last = None
+    meta = {}
+    n_other = 0
+    batch, info = [], []
+    workers = workers or max(1, min(4, (os.cpu_count() or 2) // 2))
+    last_log = time.time()
+
+    def take(classes, info):
+        for cls, (key, ln) in zip(classes, info):
+            k = key + (cls,)
+            g = gid_of.get(k)
+            if g is None:
+                g = gid_of[k] = len(gkeys)
+                gkeys.append(k)
+                gcount.append(0)
+                glong.append(len(unit_gid))
+                glen.append(ln)
+                gclass.append(cls)
+            if ln > glen[g]:
+                glen[g], glong[g] = ln, len(unit_gid)
+            gcount[g] += 1
+            unit_gid.append(g)
+
+    with ProcessPoolExecutor(workers) as pool:
+        pending = None
+        for key, el in iter_analysis(src):
+            if key == "meta":
+                meta = el or {}
+                continue
+            if key != "units":
+                continue
+            cat = el.get("effective_category")
+            if cat not in attack:
+                n_other += 1
+                continue
+            an = el.get("analysis") or {}
+            rules = sorted(an.get("rule_ids") or [])
+            value = str(el.get("final_decoded_value") or el.get("url_decoded_value") or "")
+            occ = el.get("occurrences") or []
+            t = (occ[0].get("target") or {}) if occ else {}
+            site, path, param = str(t.get("site") or ""), str(t.get("uri_path") or ""), str(el.get("parameter_name") or "")
+            reqs, ips = 0, set()
+            for o in occ:
+                act = o.get("activity") or {}
+                reqs += int(act.get("request_count") or 1)
+                ips.update(str(i) for i in act.get("source_ips") or [])
+                tg = o.get("target") or {}
+                sites.add(str(tg.get("site") or ""))
+                endpoints.add((str(tg.get("site") or ""), str(tg.get("uri_path") or "")))
+                params.add((str(tg.get("site") or ""), str(tg.get("uri_path") or ""), param))
+            for ip in ips:
+                ip_req[ip] += reqs
+            cat_units[cat] += 1
+            cat_req[cat] += reqs
+            f, l = el.get("first_seen"), el.get("last_seen")
+            if f:
+                first = f if first is None else min(first, f)
+            if l:
+                last = l if last is None else max(last, l)
+            batch.append((cat, rules, {"artifacts": an.get("artifacts") or {},
+                                       "shell_segments": an.get("shell_segments") or []}, value))
+            info.append(((site, path, param, cat), len(value)))
+            if len(batch) >= 20000:
+                if pending:
+                    take(list(pending[0]), pending[1])
+                pending = (pool.map(_phase_class, batch, chunksize=500), info)
+                batch, info = [], []
+            if time.time() - last_log > 30:
+                last_log = time.time()
+                log(f"[{datetime.now():%H:%M:%S}] Report view, pass 1/2: {len(unit_gid) + len(batch):,} attack payloads read")
+        if pending:
+            take(list(pending[0]), pending[1])
+        if batch:
+            take(list(pool.map(_phase_class, batch, chunksize=500)), info)
+    total = len(unit_gid)
+    ns = {c: [gcount[g] for g in range(len(gkeys)) if gclass[g] == c] for c in (0, 1)}
+    q1 = _water(ns[1], int(budget * 0.6))
+    used1 = sum(min(n, q1) for n in ns[1]) if q1 >= 1 else q1 * len(ns[1])
+    q0 = _water(ns[0], budget - int(used1))
+    quota = {0: q0, 1: q1}
+    log(f"[{datetime.now():%H:%M:%S}] Report view: {total:,} attack payloads in {len(gkeys):,} groups "
+        f"({len(ns[1]):,} past probing); keeping up to {budget:,}")
+
+    # pass 2: write the payloads kept
+    seen = array("I", bytes(4 * len(gkeys)))
+    pick = lambda g: zlib.crc32("\t".join(map(str, gkeys[g])).encode("utf-8")) / 2**32
+    kept = Counter()
+    tmp = Path(str(out) + ".tmp")
+    i = 0
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write("{\n  \"units\": [\n")
+        n_w = 0
+        for key, el in iter_analysis(src):
+            if key != "units":
+                continue
+            if el.get("effective_category") in attack:
+                g = unit_gid[i]
+                j, n, q = seen[g], gcount[g], quota[gclass[g]]
+                seen[g] += 1
+                longest = glong[g] == i
+                i += 1
+                if q >= n:
+                    keep = True
+                elif q >= 1:
+                    keep = longest or (j + 1) * q // n > j * q // n
+                else:
+                    keep = longest and pick(g) < q
+                if not keep:
+                    continue
+                kept[el["effective_category"]] += 1
+            fh.write((",\n" if n_w else "") + "    " + json.dumps(el, ensure_ascii=False))
+            n_w += 1
+            if time.time() - last_log > 30:
+                last_log = time.time()
+                log(f"[{datetime.now():%H:%M:%S}] Report view, pass 2/2: {i:,} of {total:,} attack payloads, "
+                    f"{sum(kept.values()):,} kept")
+        vmeta = dict(meta)
+        vmeta["voyager_view"] = {
+            "full": src.name + ("" if src.name.endswith(".gz") or not compress else ".gz"),
+            "budget": budget, "attack_units": total, "shown": sum(kept.values()), "groups": len(gkeys),
+            "units": dict(cat_units), "requests": dict(cat_req), "shown_units": dict(kept),
+            "source_ips": sorted(([ip, n] for ip, n in ip_req.items()), key=lambda x: (-x[1], x[0])),
+            "sites": sorted(sites), "endpoints": len(endpoints), "params": len(params),
+            "first": first or "", "last": last or "", "complete": sum(kept.values()) == total,
+        }
+        fh.write("\n  ],\n  \"series\": [],\n  \"unmatched\": [],\n  \"meta\": " + json.dumps(vmeta, ensure_ascii=False) + "\n}\n")
+    os.replace(tmp, out)
+    log(f"[{datetime.now():%H:%M:%S}] Report view: {sum(kept.values()):,} of {total:,} attack payloads"
+        + (" (all)" if sum(kept.values()) == total else "") + f", {n_other:,} other units -> {out}")
+    if compress and not src.name.endswith(".gz"):
+        gz = Path(str(src) + ".gz")
+        tmpz = Path(str(gz) + ".tmp")
+        log(f"[{datetime.now():%H:%M:%S}] Compressing the full analysis ({size / 2**30:,.2f} GB) to {gz.name}")
+        with open(src, "rb") as fi, gzip.open(tmpz, "wb", compresslevel=1) as fo:
+            done = 0
+            for chunk in iter(lambda: fi.read(1 << 24), b""):
+                fo.write(chunk)
+                done += len(chunk)
+                if time.time() - last_log > 30:
+                    last_log = time.time()
+                    log(f"[{datetime.now():%H:%M:%S}] Compressing: {done / max(size, 1) * 100:.0f}%")
+        os.replace(tmpz, gz)
+        src.unlink()
+        log(f"[{datetime.now():%H:%M:%S}] {gz.name}: {gz.stat().st_size / 2**30:,.2f} GB")
+    log(f"Report view done in {(time.time() - t0) / 60:,.1f} min")
+    return out
 
 
 def _net(ip):
@@ -1210,6 +1501,8 @@ def stats(analysis, top=15, log=None):
     log = log or (lambda m: print(m, flush=True))
     pa = Path(__file__).resolve().parent / "payload_analyzer"
     attack = _attack_cats(pa)
+    if not Path(analysis).is_file() and Path(str(analysis) + ".gz").is_file():
+        analysis = str(analysis) + ".gz"
     size = Path(analysis).stat().st_size
     cat_n, cat_b, cat_occ, cat_req = Counter(), Counter(), Counter(), Counter()
     occ_hist, site, route, ips, payload_len = Counter(), Counter(), Counter(), Counter(), Counter()
@@ -1299,6 +1592,11 @@ def main():
     i = sub.add_parser("iocs")
     i.add_argument("analysis")
     i.add_argument("-o", "--output", required=True)
+    v = sub.add_parser("view", help="the part of an analysis the HTML report and the attack map are built from")
+    v.add_argument("analysis")
+    v.add_argument("-o", "--output")
+    v.add_argument("--budget", type=int, help=f"attack payloads kept (default VOYAGER_REPORT_UNITS or {REPORT_UNITS:,})")
+    v.add_argument("--keep-plain", action="store_true", help="do not compress the full analysis afterwards")
     st = sub.add_parser("stats", help="what an analysis is made of (reads it element by element, any size)")
     st.add_argument("analysis")
     st.add_argument("--top", type=int, default=15)
@@ -1319,6 +1617,8 @@ def main():
         iocs(a.analysis, a.output)
     elif a.cmd == "stats":
         stats(a.analysis, a.top)
+    elif a.cmd == "view":
+        view(a.analysis, a.output, a.budget, not a.keep_plain)
     else:
         print(build_query(a.base, a.extract, {f: getattr(a, f) for f in (*FIELDS, *SIZE_FIELDS)}))
 

@@ -10,6 +10,7 @@ import threading
 import time
 import unittest
 import unittest.mock
+from collections import Counter
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
@@ -624,6 +625,67 @@ class EndToEndTest(unittest.TestCase):
         s = json.dumps(network_map.build(d / "analysis.json", sanitize=True))
         for leak in ("203.0.113", "198.51.100", "shop.example", "/search", "information_schema"):
             self.assertNotIn(leak, s)
+        # report view: a small analysis whole; a large one a selection with the totals of all of it
+        import report_builder as rb
+        full = json.loads((d / "analysis.json").read_text(encoding="utf-8"))
+        att = [u for u in full["units"] if u["effective_category"] in rb.ATTACK]
+        v = network_feed.view(d / "analysis.json", d / "all.view.json", compress=False, log=lambda m: None)
+        vd = json.loads(v.read_text(encoding="utf-8"))
+        self.assertTrue(vd["meta"]["voyager_view"]["complete"])
+        self.assertEqual(sorted(u["unit_id"] for u in vd["units"] if u["effective_category"] in rb.ATTACK),
+                         sorted(u["unit_id"] for u in att))
+        self.assertTrue((d / "analysis.json").is_file())
+        vdir = d / "viewed"
+        vdir.mkdir()
+        shutil.copy(d / "analysis.json", vdir / "analysis.json")
+        shutil.copy(d / "requests.jsonl", vdir / "requests.jsonl")
+        v = network_feed.view(vdir / "analysis.json", budget=4, log=lambda m: None)
+        self.assertEqual(v, vdir / "analysis.view.json")
+        self.assertFalse((vdir / "analysis.json").exists())                   # compressed once the view is made
+        self.assertEqual(list(network_feed.iter_analysis(vdir / "analysis.json.gz")), list(network_feed.iter_analysis(d / "analysis.json")))
+        vd = json.loads(v.read_text(encoding="utf-8"))
+        vm = vd["meta"]["voyager_view"]
+        shown = [u for u in vd["units"] if u["effective_category"] in rb.ATTACK]
+        self.assertFalse(vm["complete"])
+        self.assertEqual((vm["attack_units"], vm["shown"]), (len(att), len(shown)))
+        self.assertLess(len(shown), len(att))
+        self.assertLessEqual({u["unit_id"] for u in shown}, {u["unit_id"] for u in att})
+        cnt = Counter(u["effective_category"] for u in att)
+        self.assertEqual(vm["units"], dict(cnt))
+        self.assertEqual(sum(vm["requests"].values()),
+                         sum(int(o["activity"].get("request_count") or 1) for u in att for o in u["occurrences"]))
+        self.run_py(ROOT / "payload_analyzer" / "report_builder.py", v, "-o", vdir / "report.html", isolated=True)
+        network_feed.iocs(vdir / "analysis.json", vdir / "findings.json")     # finds the .gz
+        self.assertEqual(json.loads((vdir / "findings.json").read_text())["sources"],
+                         json.loads((d / "findings.json").read_text())["sources"])
+        h = (vdir / "report.html").read_text(encoding="utf-8")
+        model = json.loads(rb.decode_html(h))
+        self.assertEqual({c: n for c, n in model["scope"]["units"].items() if n}, dict(cnt))
+        self.assertEqual(len(model["units"]), len(shown))
+        self.assertIn(f"Payloads described: {len(shown):,} of {len(att):,}", h)
+        network_feed.iocs(vdir / "analysis.json", vdir / "findings.json")     # again: one note, not two
+        self.assertEqual((vdir / "report.html").read_text(encoding="utf-8").count("Payloads described"), 1)
+        self.assertTrue(network_map.build(v)["units"])
+
+    def test_resume_gets_current_analysis_steps(self):
+        from app.services import workbench as wb
+        d = Path(self.tmp.name, "resume")
+        nd = d / "network" / "network-1"
+        nd.mkdir(parents=True)
+        old = [{"name": n, "argv": []} for n in ("Splunk export", "Merge time windows", "Payload analysis",
+                                                   "HTML report", "Findings and credentials", "Attack map")]
+        job = {"id": "network-1", "title": "t", "steps": old, "step": 3, "meta": {}}
+        wb._refresh_analysis_steps(d, job)
+        names = [s["name"] for s in job["steps"]]
+        self.assertEqual(names[2:], ["Payload analysis", "Report view", "HTML report", "Findings and credentials", "Attack map"])
+        self.assertEqual(names[job["step"]], "Report view")                   # its view does not exist yet
+        (nd / "analysis.view.json").write_text("{}")
+        job["step"] = names.index("Attack map")
+        wb._refresh_analysis_steps(d, job)
+        self.assertEqual(job["steps"][job["step"]]["name"], "Attack map")
+        job["step"] = len(job["steps"])
+        wb._refresh_analysis_steps(d, job)
+        self.assertEqual(job["step"], len(job["steps"]))
 
     def test_gui_jobs(self):
         """The jobs the GUI starts (job runner + generated command lines), both modules at once."""

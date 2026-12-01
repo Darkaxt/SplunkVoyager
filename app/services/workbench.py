@@ -2,7 +2,8 @@
 
 Layout under data/investigations/<slug>/:
   investigation.json
-  network/<job id>/   export/ (Splunk windows), requests.jsonl, analysis.json, report.html, findings.json
+  network/<job id>/   export/ (Splunk windows), requests.jsonl, analysis.json(.gz), analysis.view.json,
+                      report.html, findings.json
   entities/           one pivot case shared by all entity jobs: case.json, seeds/, graph.html
   jobs/<job id>/      job.json (steps, status), log.txt
 Jobs run in jobrun.py, detached from the web app.
@@ -211,7 +212,8 @@ def impact(slug, action, jid=None, values=None, earliest=None, latest=None):
                 "Finished windows and results are kept: Resume continues from where it stopped."]}
         if action == "reanalyze":
             nd = d / "network" / jid
-            out = [f for f in ("analysis.json", "report.html", "findings.json", "attack_map.html") if (nd / f).is_file()]
+            out = [f for f in ("analysis.json", "analysis.json.gz", "analysis.view.json", "report.html", "findings.json",
+                               "attack_map.html") if (nd / f).is_file()]
             return {"title": f"Re-analyse “{title}”?", "token": f"reanalyze:{jid}", "label": "Re-analyse",
                     "lines": [f"Replaced with the new results: {', '.join(out) or 'nothing yet'}.",
                               "The export is kept and Splunk isn't queried. The current report can't be restored."]}
@@ -287,10 +289,43 @@ def start_job(slug, jid):
     if st["status"] in ("running", "waiting"):
         raise RuntimeError("job is already running")
     job = _read(jd / "job.json")
+    _refresh_analysis_steps(inv_dir(slug), job)
     job.update(status="queued", error=None)
     _write(jd / "job.json", job)
     _spawn(jd)
     return jid
+
+
+def _refresh_analysis_steps(d, job):
+    """A network run or re-analysis resumed after an update gets the current analysis steps (from Payload
+    analysis on), continuing at the step it stopped in, or at Report view when that step's input is missing."""
+    steps = job.get("steps") or []
+    names = [s.get("name") for s in steps]
+    if "Payload analysis" not in names:
+        return
+    at = names.index("Payload analysis")
+    jid = job.get("id") or ""
+    target = (job.get("meta") or {}).get("target") or jid
+    nd = d / "network" / target
+    title = job.get("title", target).replace("Re-analyse: ", "")
+    meta = job.get("meta") or {}
+    low = meta.get("low_memory")
+    if low is None and target != jid:
+        low = (_read(d / "jobs" / target / "job.json", {}).get("meta") or {}).get("low_memory")
+    new = _analysis_steps(nd, f"Attack map · {title}", low)
+    new_names = [s["name"] for s in new]
+    cur = names[min(job.get("step", 0), len(names) - 1)] if names else None
+    step = job.get("step", 0)
+    if step >= len(names):
+        step = at + len(new)                                   # finished: stays finished
+    elif step >= at:
+        k = new_names.index(cur) if cur in new_names else 0
+        view_at = new_names.index("Report view")
+        if k > view_at and not (nd / "analysis.view.json").is_file():
+            k = view_at
+        step = at + k
+    job["steps"] = steps[:at] + new
+    job["step"] = step
 
 
 def stop_job(slug, jid):
@@ -467,11 +502,14 @@ def _analysis_steps(nd, title="Attack map", low_memory=False):
         {"name": "Payload analysis", "argv": [PY, str(ROOT / "network_feed.py"), "analyse",
                                               str(nd / "requests.jsonl"), "-o", str(nd / "analysis.json")]
                                              + (["--low-memory"] if low_memory else [])},
-        {"name": "HTML report", "argv": [PY, "-I", str(pa / "report_builder.py"), str(nd / "analysis.json"),
+        # the report and the map load their input whole: they get a view that fits in memory (all of a small
+        # analysis); the full analysis is compressed to analysis.json.gz and the findings read all of it
+        {"name": "Report view", "argv": [PY, str(ROOT / "network_feed.py"), "view", str(nd / "analysis.json")]},
+        {"name": "HTML report", "argv": [PY, "-I", str(pa / "report_builder.py"), str(nd / "analysis.view.json"),
                                          "-o", str(nd / "report.html")]},
         {"name": "Findings and credentials", "argv": [PY, str(ROOT / "network_feed.py"), "iocs",
                                                              str(nd / "analysis.json"), "-o", str(nd / "findings.json")]},
-        {"name": "Attack map", "argv": [PY, str(ROOT / "network_map.py"), str(nd / "analysis.json"),
+        {"name": "Attack map", "argv": [PY, str(ROOT / "network_map.py"), str(nd / "analysis.view.json"),
                                         "-o", str(nd / "attack_map.html"), "--title", title]},
     ]
 
