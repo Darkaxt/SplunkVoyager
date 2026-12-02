@@ -229,6 +229,8 @@ def build(analysis, out=None, requests=None, log=None, workers=None, batch=20000
     log(f"[{datetime.now():%H:%M:%S}] Store: indexing")
     db.executescript(INDEXES)
     _payload_sizes(db)
+    db.execute("ANALYZE")                  # the planner needs the statistics for the aggregate queries
+    aggregates(db, log)
     info = {"version": VERSION, "built": datetime.now().isoformat(timespec="seconds"), "analysis": src.name,
             "payloads": n_pay, "groups": n_grp, "targets": len(targets), "srcsets": len(srcsets)}
     db.executemany("INSERT INTO meta VALUES (?,?)", [("analysis_meta", json.dumps(meta, ensure_ascii=False)),
@@ -310,6 +312,316 @@ def _payload_sizes(db):
         db.execute("""UPDATE payload SET resp_ratio = round(resp_avg / m.resp_median, 2) FROM target_median m
                       WHERE m.target = payload.target AND payload.resp_avg IS NOT NULL AND m.resp_median > 0""")
     db.commit()
+
+
+# ------------------------------------------------------------------ map aggregates
+AGG_SCHEMA = """
+CREATE TABLE pair(ip TEXT, site TEXT, payloads INTEGER, requests INTEGER, first REAL, last REAL, cats TEXT,
+  phases TEXT, statuses TEXT, level INTEGER, reasons TEXT, bi REAL, bo REAL, PRIMARY KEY (ip, site));
+CREATE TABLE pair_path(ip TEXT, site TEXT, path TEXT, payloads INTEGER, requests INTEGER, first REAL, last REAL,
+  cats TEXT, phases TEXT, statuses TEXT, level INTEGER, reasons TEXT, bi REAL, bo REAL);
+CREATE TABLE point(site TEXT, path TEXT, param TEXT, payloads INTEGER, requests INTEGER, sources INTEGER,
+  phases TEXT, trend REAL, in_order INTEGER, level INTEGER, reasons TEXT);
+CREATE TABLE src(ip TEXT PRIMARY KEY, payloads INTEGER, requests INTEGER, first REAL, last REAL, level INTEGER, links INTEGER,
+  shown INTEGER);
+CREATE TABLE act_site(s TEXT, site TEXT, bucket INTEGER, cat TEXT, phase TEXT, requests INTEGER, groups INTEGER,
+  bi REAL, bo REAL, t_end REAL);
+CREATE TABLE site(site TEXT PRIMARY KEY, payloads INTEGER, requests INTEGER, first REAL, last REAL, level INTEGER, links INTEGER,
+  paths INTEGER);
+CREATE TABLE act(srcset INTEGER, target INTEGER, bucket INTEGER, cat TEXT, phase TEXT, requests INTEGER, groups INTEGER,
+  bi REAL, bo REAL, t_end REAL);
+CREATE TABLE tl(bucket INTEGER, cat TEXT, phase TEXT, new_payloads INTEGER, requests INTEGER, groups INTEGER);
+CREATE TABLE tl_src(bucket INTEGER PRIMARY KEY, new_sources INTEGER, active_sources INTEGER);
+"""
+AGG_INDEXES = """
+CREATE INDEX pair_path_site ON pair_path(site, path);
+CREATE INDEX pair_path_ip ON pair_path(ip);
+CREATE INDEX point_site ON point(site, path);
+CREATE INDEX act_bucket ON act(bucket);
+CREATE INDEX act_target ON act(target);
+"""
+
+
+TOP_SOURCES = 80          # sources drawn one by one on the map; the others are drawn together
+
+
+def bucket_size(db):
+    t0, t1 = db.execute("SELECT min(g.t), max(g.t) FROM grp g JOIN payload p ON p.id = g.payload WHERE p.attack = 1").fetchone()
+    return 300 if t0 is not None and t1 - t0 <= 3 * 86400 else 3600
+
+
+def aggregates(db, log=None):
+    """What the attack map shows, computed once over every attack payload: per source + site pair and per
+    source + site + path (payloads, requests, sizes, categories, phases, level and why), per injection point,
+    per source and per site, the drawing activity per address set + target + time bucket, and the global
+    timeline. Distinct payloads are counted exactly: pass 1 walks the request groups payload by payload,
+    pass 2 walks them injection point by injection point (site, path, parameter, time)."""
+    import network_map as nm
+    log = log or (lambda m: print(m, file=sys.stderr, flush=True))
+    for t in ("pair", "pair_path", "point", "src", "site", "act", "act_site", "tl", "tl_src"):
+        db.execute(f"DROP TABLE IF EXISTS {t}")
+    db.executescript(AGG_SCHEMA)
+    B = bucket_size(db)
+    ipn = {i: a for i, a in db.execute("SELECT id, ip FROM ip")}
+    sets = defaultdict(list)
+    for sid_, ipid in db.execute("SELECT srcset, ip FROM srcset_ip"):
+        sets[sid_].append(ipn[ipid])
+    tg = {i: (s_, p_) for i, s_, p_ in db.execute("SELECT id, site, path FROM target")}
+    R = nm.PHASE_RANK
+    cols = ("SELECT g.payload, g.target, g.t, g.requests, g.srcset, g.statuses, p.cat, p.phase, p.cx, "
+            "coalesce(p.req_avg, 0), coalesce(p.resp_avg, 0), p.param FROM grp g JOIN payload p ON p.id = g.payload "
+            "WHERE p.attack = 1 AND g.t IS NOT NULL")
+
+    def acc():
+        return {"payloads": 0, "requests": 0, "first": None, "last": None, "cats": defaultdict(int), "phases": {},
+                "statuses": set(), "bi": 0.0, "bo": 0.0}
+
+    def add(a, t, n, cat, phase, sts, ra, oa):
+        a["requests"] += n
+        a["bi"] += ra * n
+        a["bo"] += oa * n
+        a["first"] = t if a["first"] is None else min(a["first"], t)
+        a["last"] = t if a["last"] is None else max(a["last"], t)
+        a["cats"][cat] += 1
+        a["phases"][phase] = min(a["phases"].get(phase, t), t)
+        if sts:
+            a["statuses"].update(sts.split(","))
+
+    # Work is done per distinct address set and expanded to its addresses afterwards (groups share their sets);
+    # sums, minima and maxima expand exactly. Distinct payloads: a payload whose request groups carry different
+    # sets could be counted twice for an address in two of them, so those addresses get the union of the sets'
+    # payloads instead of the sum.
+
+    # pass 1: per address set and site (pairs, sources), per site
+    pair, srcs, sites = defaultdict(acc), defaultdict(acc), defaultdict(acc)
+    links_s, links_t, site_paths = defaultdict(set), defaultdict(set), defaultdict(set)
+    per = {}                                       # (srcset, site) -> acc with "pay" (payload ids) when needed
+    multi = {pid for (pid,) in db.execute("SELECT id FROM payload WHERE attack = 1 AND groups > 1")}
+    t0, last, n = time.time(), time.time(), 0
+    for pid, tid_, t, req, sid_, sts, cat, phase, cx, ra, oa, param in db.execute(cols):
+        n += 1
+        site_, path_ = tg[tid_]
+        site_paths[site_].add(path_)
+        a = per.get((sid_, site_))
+        if a is None:
+            a = per[(sid_, site_)] = acc()
+            a["pay"], a["multi"] = set(), set()
+        add(a, t, req, cat, phase, sts, ra, oa)
+        if pid in multi:
+            a["multi"].add(pid)
+        else:
+            a["payloads"] += 1
+        sa = sites[site_]
+        add(sa, t, req, cat, phase, sts, ra, oa)            # the site's own requests: not once per address
+        sa.setdefault("pay", set())
+        if pid in multi:
+            sa["pay"].add(pid)
+        else:
+            sa["payloads"] += 1
+        if time.time() - last > 30:
+            last = time.time()
+            log(f"[{datetime.now():%H:%M:%S}] Map aggregates, pass 1/2: {n:,} request groups")
+    for s_, a in sites.items():
+        a["payloads"] += len(a.pop("pay", ()))
+
+    def merge(dst, a):
+        dst["requests"] += a["requests"]
+        dst["bi"] += a["bi"]
+        dst["bo"] += a["bo"]
+        dst["first"] = a["first"] if dst["first"] is None else min(dst["first"], a["first"])
+        dst["last"] = a["last"] if dst["last"] is None else max(dst["last"], a["last"])
+        for k, v in a["cats"].items():
+            dst["cats"][k] += v
+        for k, v in a["phases"].items():
+            dst["phases"][k] = min(dst["phases"].get(k, v), v)
+        dst["statuses"] |= a["statuses"]
+        dst["payloads"] += a["payloads"]
+        dst.setdefault("multi", set()).update(a["multi"])
+
+    src_sites = defaultdict(set)
+    for (sid_, site_), a in per.items():
+        for ip in sets.get(sid_) or ["unknown"]:
+            merge(pair[(ip, site_)], a)
+            src_sites[ip].add(site_)
+            links_s[ip].add(site_), links_t[site_].add(ip)
+    for (ip, site_), a in pair.items():
+        a["payloads"] += len(a.pop("multi", ()))
+        sa = srcs[ip]
+        merge(sa, {**a, "multi": set()})
+    # a source's payloads: distinct over its sites (a payload on two sites is one payload)
+    src_multi = defaultdict(set)
+    for (sid_, site_), a in per.items():
+        if a["multi"]:
+            for ip in sets.get(sid_) or ["unknown"]:
+                src_multi[ip].update(a["multi"])
+    srcs_pay = defaultdict(int)
+    for (sid_, site_), a in per.items():
+        for ip in sets.get(sid_) or ["unknown"]:
+            srcs_pay[ip] += a["payloads"]
+    for ip, sa in srcs.items():
+        sa["payloads"] = srcs_pay[ip] + len(src_multi.get(ip, ()))
+    per = None
+
+    # pass 2: injection point by injection point (progression; path pairs), per address set then per address
+    reasons_pair = defaultdict(list)
+    pp_rows, pt_rows = [], []
+    n = 0
+
+    def flush_rows(final=False):
+        if final or len(pp_rows) > 50000:
+            db.executemany("INSERT INTO pair_path VALUES (" + ",".join("?" * 14) + ")", pp_rows)
+            pp_rows.clear()
+        if final or len(pt_rows) > 50000:
+            db.executemany("INSERT INTO point VALUES (" + ",".join("?" * 11) + ")", pt_rows)
+            pt_rows.clear()
+
+    def progression(items):
+        seen, cx, ph = set(), [], {}
+        for t, c, uid, phase in sorted(items):
+            if uid not in seen:
+                seen.add(uid)
+                cx.append((t, c))
+            ph[phase] = min(ph.get(phase, t), t)
+        return {"payloads": len(seen), "trend": nm._trend(cx), "in_order": nm._in_order(ph)}
+
+    def do_path(site_, path_, rows):
+        # rows: (param, t, pid, cx, phase, srcset, req, cat, ra, oa, sts), ordered by param, t
+        pp_set = {}                                 # srcset -> acc with pay set
+        by_param = defaultdict(list)
+        for r in rows:
+            by_param[r[0]].append(r)
+        path_reasons = defaultdict(list)            # ip -> reasons on this path
+        for param, prow in by_param.items():
+            key = f"{site_}{path_} ? {param or '-'}"
+            pay, srcs_, phases, cxs, req_ = set(), set(), {}, [], 0
+            own_set = defaultdict(list)             # srcset -> [(t, cx, pid, phase)]
+            for _, t, pid, cx, phase, sid_, req, cat, ra, oa, sts in prow:
+                if pid not in pay:
+                    cxs.append((t, cx))
+                pay.add(pid)
+                req_ += req
+                phases[phase] = min(phases.get(phase, t), t)
+                own_set[sid_].append((t, cx, pid, phase))
+            ip_sets = defaultdict(list)
+            for sid_ in own_set:
+                for ip in sets.get(sid_) or ["unknown"]:
+                    ip_sets[ip].append(sid_)
+            info = {"payloads": len(pay), "trend": nm._trend(cxs), "in_order": nm._in_order(phases)}
+            lvl, why = nm.level_of(phases, {key: info})
+            pt_rows.append((site_, path_, param, len(pay), req_, len(ip_sets), json.dumps(phases), info["trend"],
+                            int(info["in_order"]), lvl, json.dumps(why)))
+            cache = {}
+            for ip, sids in ip_sets.items():
+                k = tuple(sorted(sids))
+                if k not in cache:
+                    o = progression([x for sid_ in k for x in own_set[sid_]])
+                    cache[k] = nm.level_of({"extraction": 0}, {key: o})[1]
+                if cache[k]:
+                    reasons_pair[(ip, site_)].extend(cache[k])
+                    path_reasons[ip].extend(cache[k])
+        for _, t, pid, cx, phase, sid_, req, cat, ra, oa, sts in rows:
+            a = pp_set.get(sid_)
+            if a is None:
+                a = pp_set[sid_] = acc()
+                a["pay"] = set()
+            add(a, t, req, cat, phase, sts, ra, oa)
+            a["pay"].add(pid)
+        ip_sets = defaultdict(list)
+        for sid_ in pp_set:
+            for ip in sets.get(sid_) or ["unknown"]:
+                ip_sets[ip].append(sid_)
+        for ip, sids in ip_sets.items():
+            a = acc()
+            pays = set()
+            for sid_ in sids:
+                b = pp_set[sid_]
+                merge(a, {**b, "multi": set()})
+                pays |= b["pay"]
+            top = max((R.get(ph, 0) for ph in a["phases"]), default=0)
+            why = path_reasons.get(ip, [])
+            pp_rows.append((ip, site_, path_, len(pays), a["requests"], a["first"], a["last"], json.dumps(dict(a["cats"])),
+                            json.dumps(a["phases"]), json.dumps(sorted(a["statuses"])), 3 if top == 2 and why else top,
+                            json.dumps(why), a["bi"], a["bo"]))
+        flush_rows()
+
+    blk, rows = None, []
+    q2 = ("SELECT tt.site, tt.path, p.param, g.t, g.payload, p.cx, p.phase, g.srcset, g.requests, p.cat, "
+          "coalesce(p.req_avg, 0), coalesce(p.resp_avg, 0), g.statuses FROM grp g JOIN payload p ON p.id = g.payload "
+          "JOIN target tt ON tt.id = g.target WHERE p.attack = 1 AND g.t IS NOT NULL ORDER BY tt.site, tt.path, p.param, g.t")
+    for site_, path_, param, t, pid, cx, phase, sid_, req, cat, ra, oa, sts in db.execute(q2):
+        if (site_, path_) != blk:
+            if blk:
+                do_path(*blk, rows)
+            blk, rows = (site_, path_), []
+        rows.append((param, t, pid, cx, phase, sid_, req, cat, ra, oa, sts))
+        n += 1
+        if time.time() - last > 30:
+            last = time.time()
+            log(f"[{datetime.now():%H:%M:%S}] Map aggregates, pass 2/2: {n:,} request groups")
+    if blk:
+        do_path(*blk, rows)
+    flush_rows(True)
+
+    lv_src, lv_site = defaultdict(int), defaultdict(int)
+    rows = []
+    for (ip, site_), a in pair.items():
+        top = max((R.get(ph, 0) for ph in a["phases"]), default=0)
+        why = reasons_pair.get((ip, site_), [])
+        lvl = 3 if top == 2 and why else top
+        lv_src[ip], lv_site[site_] = max(lv_src[ip], lvl), max(lv_site[site_], lvl)
+        rows.append((ip, site_, a["payloads"], a["requests"], a["first"], a["last"], json.dumps(dict(a["cats"])),
+                     json.dumps(a["phases"]), json.dumps(sorted(a["statuses"])), lvl, json.dumps(why), a["bi"], a["bo"]))
+    db.executemany("INSERT INTO pair VALUES (" + ",".join("?" * 13) + ")", rows)
+    ranked = sorted(srcs, key=lambda ip: (-lv_src[ip], -srcs[ip]["payloads"], srcs[ip]["first"] or 0, ip))
+    shown = set(ranked[:TOP_SOURCES])
+    db.executemany("INSERT INTO src VALUES (?,?,?,?,?,?,?,?)",
+                   [(ip, a["payloads"], a["requests"], a["first"], a["last"], lv_src[ip], len(links_s[ip]), int(ip in shown))
+                    for ip, a in srcs.items()])
+    db.executemany("INSERT INTO site VALUES (?,?,?,?,?,?,?,?)",
+                   [(s_, a["payloads"], a["requests"], a["first"], a["last"], lv_site[s_], len(links_t[s_]), len(site_paths[s_]))
+                    for s_, a in sites.items()])
+    # drawing activity and the global timeline
+    db.execute(f"""INSERT INTO act SELECT g.srcset, g.target, CAST(g.t / {B} AS INTEGER) * {B}, p.cat, p.phase,
+                   sum(g.requests), count(*), sum(coalesce(p.req_avg, 0) * g.requests),
+                   sum(coalesce(p.resp_avg, 0) * g.requests), max(max(coalesce(g.t_last, g.t), coalesce(p.last, g.t)))
+                   FROM grp g JOIN payload p ON p.id = g.payload WHERE p.attack = 1 AND g.t IS NOT NULL
+                   GROUP BY 1, 2, 3, 4, 5""")
+    db.execute(f"""INSERT INTO tl SELECT b, cat, phase, sum(rn = 1), sum(req), count(*) FROM (
+                     SELECT CAST(g.t / {B} AS INTEGER) * {B} b, p.cat, p.phase, g.requests req,
+                       row_number() OVER (PARTITION BY g.payload ORDER BY g.t, g.id) rn
+                     FROM grp g JOIN payload p ON p.id = g.payload WHERE p.attack = 1 AND g.t IS NOT NULL)
+                   GROUP BY 1, 2, 3""")
+    # drawing activity per site for the sources drawn one by one; the others together as "" (the map's other sources)
+    agg = {}
+    for sid_, site_, b, cat, phase, req, grps, bi, bo, te in db.execute(
+            "SELECT a.srcset, t.site, a.bucket, a.cat, a.phase, a.requests, a.groups, a.bi, a.bo, a.t_end "
+            "FROM act a JOIN target t ON t.id = a.target"):
+        for ip in sets.get(sid_) or ["unknown"]:
+            k = (ip if ip in shown else "", site_, b, cat, phase)
+            x = agg.get(k)
+            if x is None:
+                agg[k] = [req, grps, bi, bo, te]
+            else:
+                x[0] += req; x[1] += grps; x[2] += bi; x[3] += bo; x[4] = max(x[4], te)
+    db.executemany("INSERT INTO act_site VALUES (?,?,?,?,?,?,?,?,?,?)", [(*k, *v) for k, v in agg.items()])
+    agg = None
+    first_src, active = {}, defaultdict(set)
+    for b, sid_, tmin in db.execute(f"""SELECT CAST(g.t / {B} AS INTEGER) * {B}, g.srcset, min(g.t) FROM grp g
+                                         JOIN payload p ON p.id = g.payload WHERE p.attack = 1 AND g.t IS NOT NULL
+                                         GROUP BY 1, 2"""):
+        for ip in sets.get(sid_) or ["unknown"]:
+            active[b].add(ip)
+            if ip not in first_src or tmin < first_src[ip]:
+                first_src[ip] = tmin
+    newb = defaultdict(int)
+    for ip, t in first_src.items():
+        newb[int(t // B * B)] += 1
+    db.executemany("INSERT INTO tl_src VALUES (?,?,?)", [(b, newb.get(b, 0), len(v)) for b, v in sorted(active.items())])
+    db.executescript(AGG_INDEXES)
+    db.execute("INSERT OR REPLACE INTO meta VALUES ('map', ?)", (json.dumps({"bucket": B, "version": VERSION}),))
+    db.commit()
+    log(f"[{datetime.now():%H:%M:%S}] Map aggregates: {len(pair):,} source + site pairs, {len(srcs):,} sources, "
+        f"{len(sites):,} sites (time buckets of {B // 60} min)")
 
 
 # ------------------------------------------------------------------ reading

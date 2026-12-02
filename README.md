@@ -92,18 +92,17 @@ instead of one per burst. Pulls started before keep their windows when resumed.
 is kept); *Remove all* removes every value, the graph and the auth report. Both ask for confirmation. Removing
 a job only removes its log.
 
-**Attack map.** *Open attack map* on a network run shows its source addresses and the sites they attacked:
-arcs coloured by the furthest phase reached (or by attack type), an hourly view of attack types, playback with a
-live feed, and per source / site / path / arc the payloads in order. Sites expand into their paths (click the +
-or the *paths* switch). Levels (probing, enumeration, extraction, sustained) are rule-based, with the rules shown
-in the page; they describe what the payloads show, not whether an attack succeeded.
-When the export has sizes, arrow width follows the request bytes of the payloads in progress, and the packets
-flowing back follow the response bytes of the extraction payloads in progress. The details show each payload's
-average request and response size and its response against the median response of the same site + path. Sizes
-come from the exact request groups of each payload; per-event bytes are its requests x its average size. Runs
-exported before this change have no sizes: run the analysis again from Splunk to get them (*Re-analyse* reuses
-the old export).
-`python network_map.py analysis.json -o attack_map.html [--sanitize] [--requests requests.jsonl]` builds it by hand.
+**Attack map.** *Open attack map* on a network run opens the map served by Voyager from the run's store, over
+every payload of the run: source addresses and the sites they attacked, arcs coloured by the furthest phase
+reached (or by attack type), an hourly view of attack types, playback with a live feed, and per source / site /
+path / arc the exact figures and the payloads in order (300 at a time). Sites expand into their paths (click the +
+or the *paths* switch). Levels (probing, enumeration, extraction, sustained) are rule-based, computed when the
+store is built over every payload, with the rules shown in the page; they describe what the payloads show, not
+whether an attack succeeded. The first 80 sources (by level, then payloads) are drawn one by one, the others
+together. Counters, attack types, phases and the timeline are the run's exact figures up to the cursor; arcs are
+drawn from activity per 5-minute bucket (1 hour when the run spans more than 3 days). *SQL* opens a read-only
+query box on the store (tables, views and examples listed; results as a table and CSV). A run analysed before the
+store existed offers to build it when the map opens.
 
 **Credentials in URLs.** The findings step also looks through every merged request (path and query string,
 decoded as many times as needed) for `scheme://user:password@host`, `Basic <base64>` values, and password,

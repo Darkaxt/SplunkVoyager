@@ -61,6 +61,60 @@ def settings_page():
     return render_template("settings.html", current_user=g.user, settings=voyager_settings.load())
 
 
+# ------------------------------------------------------------------ attack map (served from the run's store)
+def _run_dir(slug, jid):
+    import re as _re
+    if not _re.fullmatch(r"[\w.-]+", jid or ""):
+        abort(404)
+    try:
+        nd = wb.inv_dir(slug) / "network" / jid
+    except (FileNotFoundError, ValueError):
+        abort(404)
+    if not nd.is_dir():
+        abort(404)
+    return nd
+
+
+@workbench_bp.route("/inv/<slug>/network/<jid>/map")
+def attack_map_page(slug, jid):
+    from markupsafe import escape
+    _run_dir(slug, jid)
+    html = (ROOT_DIR / "attack_map_app.html").read_text(encoding="utf-8")
+    return Response(html.replace("__API__", str(escape(f"/api/inv/{slug}/network/{jid}/map")), 1), mimetype="text/html")
+
+
+@workbench_bp.route("/api/inv/<slug>/network/<jid>/map/<what>", methods=["GET", "POST"])
+def attack_map_api(slug, jid, what):
+    from app.services import attack_map as am
+    nd = _run_dir(slug, jid)
+    a = request.args
+    try:
+        if what == "store" and request.method == "POST":
+            return jsonify({"status": "started", "job": wb.start_store(slug, jid)})
+        if what == "summary":
+            inv = wb.get_investigation_meta(slug)
+            return jsonify(am.summary(nd, f"{inv.get('name') or slug} · {wb.job_title(slug, jid)}"))
+        if what == "act":
+            return jsonify(am.activity(nd, [x for x in (a.get("expanded") or "").split("\n") if x]))
+        if what == "paths":
+            return jsonify(am.paths(nd, a.get("site", "")))
+        if what == "detail":
+            sel = {k: a.get(k) for k in ("src", "site", "path") if a.get(k) is not None}
+            return jsonify(am.detail(nd, sel, _int(a.get("offset"), 0)))
+        if what == "feed":
+            return jsonify(am.feed(nd, float(a.get("t0", 0)), float(a.get("t1", 0)), min(1000, _int(a.get("limit"), 120))))
+        if what == "schema":
+            return jsonify(am.schema(nd))
+        if what == "sql" and request.method == "POST":
+            q = str((request.get_json(silent=True) or {}).get("sql") or "")
+            return jsonify(am.sql(nd, q))
+    except FileNotFoundError as e:
+        return _err(e, 404)
+    except Exception as e:                          # a bad query, a time limit: the message is the answer
+        return _err(e, 400)
+    abort(404)
+
+
 @workbench_bp.route("/inv/<slug>/files/<path:p>")
 def inv_file(slug, p):
     """Reports, graphs and CSVs of an investigation (nothing outside its folder)."""

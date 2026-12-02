@@ -782,12 +782,12 @@ class EndToEndTest(unittest.TestCase):
         job = {"id": "network-1", "title": "t", "steps": old, "step": 3, "meta": {}}
         wb._refresh_analysis_steps(d, job)
         names = [s["name"] for s in job["steps"]]
-        self.assertEqual(names[2:], ["Payload analysis", "Attack store", "Report view", "HTML report", "Findings and credentials", "Attack map"])
+        self.assertEqual(names[2:], ["Payload analysis", "Attack store", "Report view", "HTML report", "Findings and credentials"])
         self.assertEqual(names[job["step"]], "Report view")                   # its view does not exist yet
         (nd / "analysis.view.json").write_text("{}")
-        job["step"] = names.index("Attack map")
+        job["steps"], job["step"] = old, 5                               # stopped in the static map, which is gone
         wb._refresh_analysis_steps(d, job)
-        self.assertEqual(job["steps"][job["step"]]["name"], "Attack map")
+        self.assertEqual(job["step"], len(job["steps"]))                   # nothing left to run
         job["step"] = len(job["steps"])
         wb._refresh_analysis_steps(d, job)
         self.assertEqual(job["step"], len(job["steps"]))
@@ -817,12 +817,34 @@ class EndToEndTest(unittest.TestCase):
             got = wb.get_investigation(inv["slug"])
             self.assertEqual({s["value"] for s in got["network"][0]["findings"]["sources"]},
                              {"203.0.113.7", "198.51.100.23", "192.0.2.200"})
-            self.assertTrue(got["network"][0]["map"])
+            self.assertTrue(got["network"][0]["map_url"])
             nd = wb.inv_dir(inv["slug"]) / "network" / jn
             self.assertEqual(sorted(f.name for f in nd.iterdir() if f.is_file() and "requests" in f.name),
                              ["requests.jsonl.gz", "requests.jsonl.gz.info.json"])    # no plain copy left behind
             self.assertFalse(list(nd.glob(".requests-*")))
-            self.assertIn('"bi":', (nd / "attack_map.html").read_text(encoding="utf-8"))   # sizes read from the .gz
+            from app.services import attack_map as am                           # the served map, from the store
+            self.assertTrue(am.summary(nd)["sizes"]["req"])                     # sizes read from the .gz
+            self.assertTrue(am.activity(nd))
+            from app import create_app
+            c = create_app().test_client()
+            page = c.get(f"/inv/{inv['slug']}/network/{jn}/map")
+            self.assertEqual(page.status_code, 200)
+            self.assertIn(f'data-api="/api/inv/{inv["slug"]}/network/{jn}/map"', page.get_data(as_text=True))
+            api = f"/api/inv/{inv['slug']}/network/{jn}/map"
+            summ = c.get(api + "/summary").get_json()
+            self.assertEqual({s_["id"] for s_ in summ["sources"]}, {"203.0.113.7", "198.51.100.23", "192.0.2.200"})
+            self.assertEqual(summ["totals"]["payloads"], sum(r[3] for r in summ["tl"]))      # every payload once
+            lv = {(p_["src"], p_["site"]): summ["levels"][p_["level"]]["name"] for p_ in summ["pairs"]}
+            self.assertEqual(lv[("203.0.113.7", "shop.example")], "sustained")
+            det = c.get(api + "/detail", query_string={"src": "203.0.113.7", "site": "shop.example"}).get_json()
+            self.assertEqual((det["payloads"], det["level"]), (9, 3))
+            self.assertEqual([x["t"] for x in det["list"]], sorted(x["t"] for x in det["list"]))
+            self.assertTrue(c.get(api + "/act", query_string={"expanded": "shop.example"}).get_json())
+            self.assertTrue(c.get(api + "/feed", query_string={"t0": 0, "t1": 2e9}).get_json())
+            r = c.post(api + "/sql", json={"sql": "SELECT count(*) FROM payload WHERE attack = 1"}).get_json()
+            self.assertEqual(r["rows"], [[summ["totals"]["payloads"]]])
+            self.assertEqual(c.post(api + "/sql", json={"sql": "DROP TABLE payload"}).status_code, 400)
+            self.assertEqual(c.get(f"/api/inv/{inv['slug']}/network/nope/map/summary").status_code, 404)
             self.assertEqual([s["value"] for s in got["entities"]["seeds"]], ["203.0.113.7"])
             self.assertTrue(got["entities"]["graph"])
             # re-analyse the finished export (as after updating Payload Analyzer): no Splunk step
@@ -836,7 +858,7 @@ class EndToEndTest(unittest.TestCase):
                 time.sleep(1)
             self.assertEqual(st[jr]["status"], "done", wb.read_log(inv["slug"], jr))
             self.assertNotIn("Splunk export", st[jr]["steps"])
-            self.assertIn("Attack map", st[jr]["steps"])
+            self.assertIn("Attack store", st[jr]["steps"])
             self.assertTrue(rep.is_file())
             with self.assertRaises(RuntimeError):            # belongs to its run
                 wb.delete_job(inv["slug"], jr)

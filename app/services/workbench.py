@@ -221,6 +221,8 @@ def get_investigation(slug):
                                      and j["status"] not in ("running", "waiting", "queued"),
                     "report": (nd / "report.html").is_file() and f"network/{j['id']}/report.html",
                     "map": (nd / "attack_map.html").is_file() and f"network/{j['id']}/attack_map.html",
+                    "map_url": ((nd / "attack.db").is_file() or (nd / "analysis.json").is_file()
+                                or (nd / "analysis.json.gz").is_file()) and f"/inv/{slug}/network/{j['id']}/map",
                     "mode": _read(nd / "analysis.mode.json"),
                     "findings": findings_page(nd, bl)})
     inv["network"] = net
@@ -445,7 +447,9 @@ def _refresh_analysis_steps(d, job):
     if step >= len(names):
         step = at + len(new)                                   # finished: stays finished
     elif step >= at:
-        k = new_names.index(cur) if cur in new_names else 0
+        # the step it stopped in; a step that no longer exists: the next one that does (none left: finished)
+        later = [n for n in names[step:] if n in new_names]
+        k = new_names.index(later[0]) if later else len(new)
         view_at = new_names.index("Report view")
         if k > view_at and not (nd / "analysis.view.json").is_file():
             k = view_at
@@ -634,9 +638,34 @@ def _analysis_steps(nd, title="Attack map", low_memory=False):
                                          "-o", str(nd / "report.html")]},
         {"name": "Findings and credentials", "argv": [PY, str(ROOT / "network_feed.py"), "iocs",
                                                              str(nd / "analysis.json"), "-o", str(nd / "findings.json")]},
-        {"name": "Attack map", "argv": [PY, str(ROOT / "network_map.py"), str(nd / "analysis.view.json"),
-                                        "-o", str(nd / "attack_map.html"), "--title", title]},
     ]
+
+
+def get_investigation_meta(slug):
+    return _read(inv_dir(slug) / "investigation.json", {})
+
+
+def job_title(slug, jid):
+    return (_read(inv_dir(slug) / "jobs" / jid / "job.json", {}) or {}).get("title") or jid
+
+
+def start_store(slug, jid):
+    """Build a run's attack store (runs analysed before the store existed)."""
+    d = inv_dir(slug)
+    nd = d / "network" / jid
+    src = nd / "analysis.json" if (nd / "analysis.json").is_file() else nd / "analysis.json.gz"
+    if not src.is_file():
+        raise ValueError("this run has no analysis yet")
+    for j in (d / "jobs").glob("*"):
+        jj = _read(j / "job.json", {}) or {}
+        if (jj.get("meta") or {}).get("store") == jid and job_status(d, j.name, tail=0)["status"] in ("running", "waiting", "queued"):
+            return j.name
+    title = job_title(slug, jid)
+    jid2 = _new_job(d, "reanalysis", f"Attack store: {title}",
+                    [{"name": "Attack store", "argv": [PY, str(ROOT / "attack_store.py"), "build", str(src)]}],
+                    meta={"store": jid, "target": jid})
+    _spawn(d / "jobs" / jid2)
+    return jid2
 
 
 def reanalyze_network(slug, jid):
