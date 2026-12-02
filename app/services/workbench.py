@@ -649,6 +649,32 @@ def job_title(slug, jid):
     return (_read(inv_dir(slug) / "jobs" / jid / "job.json", {}) or {}).get("title") or jid
 
 
+def map_export_running(slug, jid):
+    d = inv_dir(slug)
+    for j in (d / "jobs").glob("*"):
+        jj = _read(j / "job.json", {}) or {}
+        if (jj.get("meta") or {}).get("map_export") == jid and job_status(d, j.name, tail=0)["status"] in ("running", "waiting", "queued"):
+            return j.name
+    return None
+
+
+def start_map_export(slug, jid, title):
+    """The attack map as a copy that opens without Voyager (attack_map_export.zip in the run's folder)."""
+    d = inv_dir(slug)
+    nd = d / "network" / jid
+    if not (nd / "attack.db").is_file():
+        raise ValueError("this run has no attack store yet")
+    running = map_export_running(slug, jid)
+    if running:
+        return running
+    jid2 = _new_job(d, "reanalysis", f"Export attack map: {job_title(slug, jid)}",
+                    [{"name": "Export attack map", "argv": [PY, "-m", "app.services.attack_map", "export", str(nd),
+                                                            "--title", title], "cwd": str(ROOT)}],
+                    meta={"map_export": jid, "target": jid})
+    _spawn(d / "jobs" / jid2)
+    return jid2
+
+
 def start_store(slug, jid):
     """Build a run's attack store (runs analysed before the store existed)."""
     d = inv_dir(slug)

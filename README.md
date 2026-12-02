@@ -102,7 +102,11 @@ whether an attack succeeded. The first 80 sources (by level, then payloads) are 
 together. Counters, attack types, phases and the timeline are the run's exact figures up to the cursor; arcs are
 drawn from activity per 5-minute bucket (1 hour when the run spans more than 3 days). *SQL* opens a read-only
 query box on the store (tables, views and examples listed; results as a table and CSV). A run analysed before the
-store existed offers to build it when the map opens.
+store existed offers to build it when the map opens. *Export* builds, as a job, a copy that opens without Voyager:
+`attack_map_export.zip` with `attack_map.html` and `attack_map.data.js` (the data, compressed, as a script: pages
+opened from disk may load scripts beside them but not fetch files). Unzip and open the HTML; keep both files
+together. The copy has every figure of the run; details for sources, sites and the 3,000 highest source → site
+pairs with their first 100 payloads; the live feed when the run has up to 50,000 request groups. No SQL in the copy.
 
 **Credentials in URLs.** The findings step also looks through every merged request (path and query string,
 decoded as many times as needed) for `scheme://user:password@host`, `Basic <base64>` values, and password,

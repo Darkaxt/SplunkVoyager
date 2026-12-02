@@ -103,6 +103,20 @@ def attack_map_api(slug, jid, what):
             return jsonify(am.detail(nd, sel, _int(a.get("offset"), 0)))
         if what == "feed":
             return jsonify(am.feed(nd, float(a.get("t0", 0)), float(a.get("t1", 0)), min(1000, _int(a.get("limit"), 120))))
+        if what == "export":
+            z = nd / "attack_map_export.zip"
+            if request.method == "POST":
+                inv = wb.get_investigation_meta(slug)
+                return jsonify({"status": "started", "job": wb.start_map_export(
+                    slug, jid, f"{inv.get('name') or slug} · {wb.job_title(slug, jid)}")})
+            st = nd / "attack.db"
+            ready = z.is_file() and (not st.is_file() or z.stat().st_mtime >= st.stat().st_mtime)
+            if a.get("status"):
+                return jsonify({"ready": ready, "running": wb.map_export_running(slug, jid)})
+            if not ready:
+                return _err("not exported yet", 404)
+            return send_from_directory(str(nd), z.name, as_attachment=True,
+                                       download_name=f"{slug}_{jid}_attack_map.zip")
         if what == "schema":
             return jsonify(am.schema(nd))
         if what == "sql" and request.method == "POST":

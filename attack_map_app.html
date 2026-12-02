@@ -75,6 +75,7 @@ table.p .v { font-family:Consolas, monospace; word-break:break-all; color:#e9f0f
   <div class="ctl">level ≥ <select id="minlv"><option value="0">all</option><option value="1">enumeration</option><option value="2">extraction</option><option value="3">sustained</option></select></div>
   <div class="ctl"><input id="q" placeholder="filter address / site / path" style="width:170px"></div>
   <button id="recb" class="rec" title="Plays from the start and records the map to a video file">● Record video</button>
+  <button id="expb" style="display:none" title="A copy that opens without Voyager: attack_map.html + attack_map.data.js, zipped">Export</button>
   <button id="sqlb" style="display:none" title="Read-only SQL on every payload and request group of the run">SQL</button>
   <button id="aboutb">Levels?</button>
 </div>
@@ -102,7 +103,12 @@ const $ = s => document.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const fmt = t => new Date(t * 1000).toISOString().slice(0, 16).replace('T', ' ') + 'Z';
 // Data source: Voyager's API, or the data embedded in an exported copy (attack_map.data.js beside the page)
-const SRC = window.ATTACK_MAP_DATA ? embedded(window.ATTACK_MAP_DATA) : server(document.body.dataset.api);
+const SRC = window.ATTACK_MAP_DATA_Z ? embedded(unpack(window.ATTACK_MAP_DATA_Z)) : server(document.body.dataset.api);
+async function unpack(b64) {          // gzip + base64 in attack_map.data.js (a script file: pages opened from disk can load it)
+  const bin = Uint8Array.from(atob(b64), c => c.charCodeAt(0));
+  const txt = await new Response(new Blob([bin]).stream().pipeThrough(new DecompressionStream('gzip'))).text();
+  return JSON.parse(txt);
+}
 function server(base) {
   const get = async (p, q = {}) => { const u = new URL(base + p, location.href); Object.entries(q).forEach(([k, v]) => u.searchParams.set(k, v));
     const r = await fetch(u); const d = await r.json().catch(() => ({})); if (!r.ok) { const e = new Error(d.message || `HTTP ${r.status}`); e.status = r.status; throw e; } return d; };
@@ -113,13 +119,13 @@ function server(base) {
             const d = await r.json(); if (!r.ok) throw new Error(d.message || `HTTP ${r.status}`); return d; },
           schema: () => get('/schema')};
 }
-function embedded(X) {
+function embedded(P) {
   const key = sel => JSON.stringify([sel.src ?? null, sel.site || '', sel.path || '']);
-  return {live: false, summary: async () => X.summary,
-    act: async ex => X.act.filter(r => !r[2] || ex.includes(r[1])).filter(r => r[2] || !ex.includes(r[1]) || !X.paths[r[1]]),
-    paths: async site => X.paths[site] || {paths: [], path_pairs: []},
-    detail: async sel => X.details[key(sel)] || null,
-    feed: async (t0, t1) => X.feed.filter(e => e.t > t0 && e.t <= t1)};
+  return {live: false, summary: async () => (await P).summary,
+    act: async ex => (await P).act.filter(r => r[2] ? ex.includes(r[1]) : !ex.includes(r[1])),
+    paths: async site => (await P).paths[site] || {paths: [], path_pairs: []},
+    detail: async sel => (await P).details[key(sel)] || null,
+    feed: async (t0, t1) => ((await P).feed || []).filter(e => e.t > t0 && e.t <= t1)};
 }
 let D = null, PH, PHCOL = ['#3d9bff', '#f5b942', '#ff3b5c'], LVCOL = ['#3d9bff', '#f5b942', '#ff3b5c', '#ff2e88'], LVN = [];
 const LEAK = '#ff3b5c';
@@ -144,7 +150,7 @@ function visible(e) {
   const q = $('#q').value.trim().toLowerCase();
   return !q || e.src.toLowerCase().includes(q) || e.site.toLowerCase().includes(q) || (e.path || '').toLowerCase().includes(q);
 }
-let ARCS = new Map(), VEV = [];
+let ARCS = new Map(), VEV = [], LIGHT = false;     // LIGHT: many arcs, no glow (keeps the frame rate)
 function buildArcs() {
   VEV = EV.filter(visible);
   const linger = Math.max(STEP * 1.5, 600);
@@ -165,7 +171,7 @@ function buildArcs() {
     pts.sort((x, y) => x[0] - y[0]); let bi = 0, bo = 0; return pts.map(([t, i, o]) => [t, bi += i, bo += o]); };
   m.forEach(a => { a.iv = merge(a.iv); a.leak = merge(a.leak); a.bytes = steps(a.sz || []); delete a.sz;
     a.anim = {on: false, grow: 1, fade: 0, leakOn: false, leakFade: 0}; });
-  ARCS = m;
+  ARCS = m; LIGHT = m.size > 300;
 }
 
 const inIv = (ivs, t) => ivs.some(([a, b]) => t >= a && t <= b);
@@ -302,12 +308,12 @@ function frame(now) {
       const reach = an.on ? an.grow : 1, alpha = an.on ? 1 : an.fade;
       const st = ST.A.get(a.k), [bin] = bytesAt(a, cur);
       const w = SZ.req && a.bytes.length ? bw(bin, 1.4, 1.75, 7.6) : 1.6 + Math.min(5, Math.log2(1 + (st ? st.g : 1)) * 1.1);
-      ctx.globalAlpha = alpha * .3; ctx.strokeStyle = col; ctx.lineWidth = w * 3.4; ctx.shadowColor = col; ctx.shadowBlur = 18; strokeArc(g, 0, reach);
-      ctx.shadowBlur = 8; ctx.globalAlpha = alpha; ctx.lineWidth = w; strokeArc(g, 0, reach);
+      if (!LIGHT) { ctx.globalAlpha = alpha * .3; ctx.strokeStyle = col; ctx.lineWidth = w * 3.4; ctx.shadowColor = col; ctx.shadowBlur = 18; strokeArc(g, 0, reach); }
+      ctx.shadowBlur = LIGHT ? 0 : 8; ctx.globalAlpha = alpha; ctx.lineWidth = w; strokeArc(g, 0, reach);
       ctx.setLineDash([3, 14]); ctx.lineDashOffset = -now / 28; ctx.strokeStyle = '#ffffff'; ctx.lineWidth = Math.max(1.2, w * .45);
       ctx.globalAlpha = alpha * .8; strokeArc(g, 0, reach); ctx.setLineDash([]);
       const [hx, hy] = qpt(g, reach), [tx, ty] = qtan(g, reach), ang = Math.atan2(ty, tx), s = 6 + w;
-      ctx.globalAlpha = alpha; ctx.fillStyle = col; ctx.shadowBlur = 14;
+      ctx.globalAlpha = alpha; ctx.fillStyle = col; ctx.shadowBlur = LIGHT ? 0 : 14;
       ctx.beginPath(); ctx.moveTo(hx + Math.cos(ang) * s * .6, hy + Math.sin(ang) * s * .6);
       ctx.lineTo(hx + Math.cos(ang + 2.5) * s, hy + Math.sin(ang + 2.5) * s); ctx.lineTo(hx + Math.cos(ang - 2.5) * s, hy + Math.sin(ang - 2.5) * s); ctx.fill();
       if (an.on && an.grow >= 1) { const ph = (now / 1100 + a.k.length * .37) % 1; ctx.strokeStyle = col; ctx.lineWidth = 1.5;
@@ -326,12 +332,12 @@ function frame(now) {
       if (bout != null && (bout > 0 || leakOn)) an.bo = bout;
       const pk = bout == null ? 2.2 : 1 + Math.min(6.5, Math.log10(1 + (an.bo || 0) / 1000) ** 1.6 * 1.3),  // 1 KB ~ 1.2, 10 KB ~ 2.5, 250 KB ~ 6, 1 MB+ ~ 7.5
       off = 7 + pk * 1.2, npk = bout == null ? 10 : Math.round(8 + pk * 1.5);
-      ctx.globalAlpha = la * .3; ctx.strokeStyle = LEAK; ctx.lineWidth = 3 + pk * 2; ctx.shadowColor = LEAK; ctx.shadowBlur = 16; strokeArc(g, 0, 1, off); ctx.shadowBlur = 0;
+      ctx.globalAlpha = la * .3; ctx.strokeStyle = LEAK; ctx.lineWidth = 3 + pk * 2; ctx.shadowColor = LEAK; ctx.shadowBlur = LIGHT ? 0 : 16; strokeArc(g, 0, 1, off); ctx.shadowBlur = 0;
       for (let i = 0; i < npk; i++) {
         const k = 1 - (((now / 1600) + i / npk) % 1);
         let [px, py] = qpt(g, k); const [dx, dy] = qtan(g, k), n = Math.hypot(dx, dy) || 1; px += -dy / n * off; py += dx / n * off;
         const sz = pk + (bout == null ? 1.6 : pk * .45) * Math.sin((k + i) * 7) ** 2;
-        ctx.globalAlpha = la * (.55 + .45 * Math.sin(k * Math.PI)); ctx.fillStyle = LEAK; ctx.shadowColor = LEAK; ctx.shadowBlur = 10;
+        ctx.globalAlpha = la * (.55 + .45 * Math.sin(k * Math.PI)); ctx.fillStyle = LEAK; ctx.shadowColor = LEAK; ctx.shadowBlur = LIGHT ? 0 : 10;
         ctx.fillRect(px - sz, py - sz, sz * 2, sz * 2); ctx.shadowBlur = 0;
       }
     }
@@ -344,7 +350,7 @@ function frame(now) {
       const [x, y] = qpt(g, k), [tx, ty] = qpt(g, Math.max(0, k - .12));
       const gr = ctx.createLinearGradient(tx, ty, x, y); gr.addColorStop(0, 'rgba(0,0,0,0)'); gr.addColorStop(1, s.c);
       ctx.strokeStyle = gr; ctx.lineWidth = 3; strokeArc(g, Math.max(0, k - .12), k);
-      ctx.fillStyle = '#fff'; ctx.shadowColor = s.c; ctx.shadowBlur = 14; ctx.beginPath(); ctx.arc(x, y, 2.6, 0, 7); ctx.fill(); ctx.shadowBlur = 0;
+      ctx.fillStyle = '#fff'; ctx.shadowColor = s.c; ctx.shadowBlur = LIGHT ? 0 : 14; ctx.beginPath(); ctx.arc(x, y, 2.6, 0, 7); ctx.fill(); ctx.shadowBlur = 0;
     } else { const r = (k - 1) * 50; ctx.strokeStyle = s.c; ctx.globalAlpha = Math.max(0, 1 - (k - 1) / .5); ctx.lineWidth = 2;
       ctx.beginPath(); ctx.arc(g.x2, g.y2, r, 0, 7); ctx.stroke(); ctx.globalAlpha = 1; }
   }
@@ -384,7 +390,7 @@ function frame(now) {
   requestAnimationFrame(frame);
 }
 function node(x, y, r, col, on, now) {
-  ctx.fillStyle = col; ctx.shadowColor = col; ctx.shadowBlur = on ? 18 : 8;
+  ctx.fillStyle = col; ctx.shadowColor = col; ctx.shadowBlur = LIGHT ? 0 : (on ? 18 : 8);
   ctx.beginPath(); ctx.arc(x, y, r, 0, 7); ctx.fill(); ctx.shadowBlur = 0;
   if (on) { const p = (now / 900) % 1; ctx.strokeStyle = col; ctx.globalAlpha = (1 - p) * .8; ctx.lineWidth = 1.5;
     ctx.beginPath(); ctx.arc(x, y, r + 3 + p * 10, 0, 7); ctx.stroke(); ctx.globalAlpha = 1; }
@@ -567,10 +573,10 @@ async function select(s, more) {
   let h = `<h2>${esc(title)}</h2><div class="muted">${kind}</div>
     <dl><dt>Level</dt><dd><span class="lv lv${lvl}">${esc(LVN[lvl])}</span></dd>
     ${d.reasons && d.reasons.length ? `<dt>Why</dt><dd>${d.reasons.map(esc).join('<br>')}</dd>` : ''}
-    <dt>Payloads</dt><dd>${d.payloads.toLocaleString()} distinct, ${d.requests.toLocaleString()} requests in ${d.groups.toLocaleString()} request groups</dd>
+    <dt>Payloads</dt><dd>${d.payloads.toLocaleString()} distinct, ${d.requests.toLocaleString()} requests${d.groups != null ? ` in ${d.groups.toLocaleString()} request groups` : ''}</dd>
     ${SZ.req || SZ.resp ? `<dt>Bytes</dt><dd>${SZ.req ? 'requests ' + fmtB(d.bi) : ''}${SZ.req && SZ.resp ? ' · ' : ''}${SZ.resp ? 'responses ' + fmtB(d.bo) : ''}<br><span class="muted">each payload's requests × its average size</span></dd>` : ''}
     <dt>Active</dt><dd>${d.first != null ? fmt(d.first) + ' → ' + fmt(d.last) : '-'}</dd>
-    ${s.type !== 'src' && s.type !== 'arc' ? `<dt>Sources</dt><dd>${d.sources.toLocaleString()}</dd>` : ''}${s.type === 'src' ? `<dt>Targets</dt><dd>${d.targets.toLocaleString()}</dd>` : ''}
+    ${s.type !== 'src' && s.type !== 'arc' ? `<dt>Sources</dt><dd>${d.sources.toLocaleString()}</dd>` : ''}${s.type === 'src' && d.targets != null ? `<dt>Targets</dt><dd>${d.targets.toLocaleString()}</dd>` : ''}
     <dt>Phases first seen</dt><dd>${Object.entries(d.phases).sort((a, b) => a[1] - b[1]).map(([p, t]) => `<span class="ph" style="background:${PHCOL[PH[p] ?? 0]}"></span>${esc(p)} ${fmt(t).slice(5)}`).join('<br>') || '-'}</dd>
     <dt>Statuses</dt><dd>${d.statuses.join(', ') || '-'}</dd>
     <dt>Attack types</dt><dd>${d.cats.map(([c, n]) => `<span style="color:${catCol(c)}">■</span> ${esc(catLbl(c))} <span class="muted">${n.toLocaleString()} groups</span>`).join('<br>')}</dd></dl>`;
@@ -622,6 +628,20 @@ function sqlPanel() {
   $('#sqlx').onclick = () => { $('#sqlp').style.display = 'none'; };
 }
 
+// ------------------------------------------------------------------ export: a copy that opens without Voyager (built by a job)
+async function exportMap() {
+  const api = document.body.dataset.api, b = $('#expb');
+  const status = async () => (await fetch(api + '/export?status=1')).json();
+  let st = await status();
+  if (st.ready && !confirm('An export of this map is ready. Download it?\n\n(Cancel to export it again.)')) st.ready = false;
+  else if (st.ready) { location.href = api + '/export'; return; }
+  if (!st.running) { const r = await fetch(api + '/export', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}'});
+    if (!r.ok) { alert((await r.json()).message || 'Could not start the export.'); return; } }
+  b.disabled = true; b.textContent = 'Exporting…';
+  const poll = setInterval(async () => { st = await status().catch(() => ({}));
+    if (st.ready && !st.running) { clearInterval(poll); b.disabled = false; b.textContent = 'Export'; location.href = api + '/export'; } }, 4000);
+}
+
 // ------------------------------------------------------------------ start
 (async () => {
   try { D = await SRC.summary(); }
@@ -648,6 +668,8 @@ function sqlPanel() {
   EV = toEvents(await SRC.act([]));
   if (!EV.length) document.body.insertAdjacentHTML('beforeend', '<div style="position:absolute;top:45%;width:100%;text-align:center;color:#7f8db0">No attack payloads in this run.</div>');
   sqlPanel();
+  if (SRC.live) { $('#expb').style.display = ''; $('#expb').onclick = exportMap; }
+  else if (D.export_note) document.body.insertAdjacentHTML('beforeend', `<div class="muted" style="position:absolute;right:14px;bottom:122px;z-index:4;font-size:11px">${esc(D.export_note)}</div>`);
   buildArcs(); layout(); drawTimeline();
   requestAnimationFrame(frame);
 })();

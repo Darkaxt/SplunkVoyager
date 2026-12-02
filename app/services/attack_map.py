@@ -261,3 +261,125 @@ def schema(nd):
         return out
     finally:
         db.close()
+
+
+EXPORT_FEED_MAX = 50000          # request groups listed in an exported copy's live feed (more: no live feed)
+EXPORT_PAIRS_MAX = 3000          # source -> site details included (highest levels first)
+EXPORT_LIST = 100                # payloads per detail in an exported copy
+
+
+def export(nd, title=""):
+    """A copy of the map that opens without Voyager: (html, data.js) for attack_map.html + attack_map.data.js."""
+    import base64
+    import gzip
+    root = Path(attack_store.__file__).resolve().parent
+    summ = dict(summary(nd, title))
+    sites = [s_["id"] for s_ in summ["sites"]]
+    act = activity(nd, []) + [r for r in activity(nd, sites) if r[2]]
+    paths_ = {s_: paths(nd, s_) for s_ in sites}
+    details = {}
+
+    def put(sel):
+        d = detail(nd, sel)
+        d["list"] = d["list"][:EXPORT_LIST]
+        details[json.dumps([sel.get("src"), sel.get("site") or "", sel.get("path") or ""], separators=(",", ":"),
+                           ensure_ascii=False)] = d
+    for s_ in summ["sources"]:
+        if s_["shown"]:
+            put({"src": s_["id"]})
+    if summ["hidden_sources"]:
+        put({"src": ""})
+    for s_ in sites:
+        put({"site": s_})
+    pairs = sorted((p_ for p_ in summ["pairs"] if any(x["id"] == p_["src"] and x["shown"] for x in summ["sources"])),
+                   key=lambda p_: (-p_["level"], -p_["payloads"]))[:EXPORT_PAIRS_MAX]
+    _pair_details(nd, pairs, details)
+    db = _db(store(nd))
+    try:
+        n_groups = db.execute("SELECT count(*) FROM grp g JOIN payload p ON p.id = g.payload WHERE p.attack = 1").fetchone()[0]
+    finally:
+        db.close()
+    fd = feed(nd, -1e18, 1e18, EXPORT_FEED_MAX) if n_groups <= EXPORT_FEED_MAX else []
+    notes = []
+    if n_groups > EXPORT_FEED_MAX:
+        notes.append(f"live feed left out ({n_groups:,} request groups)")
+    notes.append(f"details: sources, sites and {len(pairs):,} of {len(summ['pairs']):,} source → site pairs, "
+                 f"first {EXPORT_LIST} payloads each")
+    summ["export_note"] = "Exported copy · " + "; ".join(notes) + " · every figure covers the whole run"
+    blob = json.dumps({"summary": summ, "act": act, "paths": paths_, "details": details, "feed": fd},
+                      ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    data_js = "window.ATTACK_MAP_DATA_Z = \"" + base64.b64encode(gzip.compress(blob, 6)).decode("ascii") + "\";\n"
+    html = (root / "attack_map_app.html").read_text(encoding="utf-8")
+    html = html.replace('<body data-api="__API__">', '<body data-api="">\n<script src="attack_map.data.js"></script>', 1)
+    return html, data_js
+
+
+def _pair_details(nd, pairs, details):
+    """Details of source -> site pairs for an export, in one pass: figures from the store's pair table, the first
+    payloads of each pair from the request groups in time order."""
+    want = {(p_["src"], p_["site"]) for p_ in pairs}
+    db = _db(store(nd))
+    try:
+        sets = defaultdict(list)
+        ips = {ip for ip, _ in want}
+        for sid, ip in db.execute("SELECT x.srcset, a.ip FROM srcset_ip x JOIN ip a ON a.id = x.ip"):
+            if ip in ips:
+                sets[sid].append(ip)
+        lists, full = defaultdict(list), set()
+        seen = defaultdict(set)
+        for pid, t, req, sid, site, path, phase, cat, value, param, sts, ra, oa, om, rr in db.execute(
+                "SELECT p.id, g.t, g.requests, g.srcset, t.site, t.path, p.phase, p.cat, p.value, p.param, g.statuses, "
+                "p.req_avg, p.resp_avg, p.resp_max, p.resp_ratio FROM grp g JOIN payload p ON p.id = g.payload "
+                "JOIN target t ON t.id = g.target WHERE p.attack = 1 ORDER BY g.t"):
+            for ip in sets.get(sid, ()):
+                k = (ip, site)
+                if k not in want or k in full or pid in seen[k]:
+                    continue
+                seen[k].add(pid)
+                lists[k].append({"id": pid, "t": t, "n": req, "phase": phase, "cat": cat, "value": value, "param": param,
+                                 "target": site + path, "statuses": sorted(set((sts or "").split(",")) - {""}),
+                                 "req_avg": ra, "resp_avg": oa, "resp_max": om, "resp_ratio": rr, "srcs": [ip], "nsrcs": 1})
+                if len(lists[k]) >= EXPORT_LIST:
+                    full.add(k)
+            if len(full) == len(want):
+                break
+        for ip, site, pay, req, t0, t1, cats, phases, sts, lvl, why, bi, bo in db.execute(
+                "SELECT ip, site, payloads, requests, first, last, cats, phases, statuses, level, reasons, bi, bo FROM pair"):
+            if (ip, site) not in want:
+                continue
+            details[json.dumps([ip, site, ""], separators=(",", ":"), ensure_ascii=False)] = {
+                "payloads": pay, "requests": req, "groups": None, "first": t0, "last": t1, "bi": bi, "bo": bo,
+                "phases": json.loads(phases), "cats": sorted(json.loads(cats).items(), key=lambda x: -x[1]),
+                "statuses": json.loads(sts), "sources": 1, "targets": None, "points": [], "list": lists.get((ip, site), []),
+                "offset": 0, "page": EXPORT_LIST, "level": lvl, "reasons": json.loads(why)}
+    finally:
+        db.close()
+
+
+def export_zip(nd, title="", log=None):
+    """Write <run>/attack_map_export.zip (attack_map/attack_map.html + attack_map.data.js)."""
+    import zipfile
+    log = log or (lambda m: print(m, flush=True))
+    nd = Path(nd)
+    t = time.time()
+    log(f"Exporting the attack map of {nd.name}")
+    html, data_js = export(nd, title)
+    out = nd / "attack_map_export.zip"
+    tmp = Path(str(out) + ".tmp")
+    with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("attack_map/attack_map.html", html)
+        z.writestr("attack_map/attack_map.data.js", data_js)
+    tmp.replace(out)
+    log(f"{out} ({out.stat().st_size / 2**20:,.1f} MB, {(time.time() - t) / 60:,.1f} min)")
+    return out
+
+
+if __name__ == "__main__":
+    import argparse
+    import sys
+    ap = argparse.ArgumentParser(description="Export a run's attack map (opens without Voyager)")
+    ap.add_argument("cmd", choices=["export"])
+    ap.add_argument("run_dir")
+    ap.add_argument("--title", default="")
+    a = ap.parse_args()
+    export_zip(a.run_dir, a.title)

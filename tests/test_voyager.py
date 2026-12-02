@@ -845,6 +845,19 @@ class EndToEndTest(unittest.TestCase):
             self.assertEqual(r["rows"], [[summ["totals"]["payloads"]]])
             self.assertEqual(c.post(api + "/sql", json={"sql": "DROP TABLE payload"}).status_code, 400)
             self.assertEqual(c.get(f"/api/inv/{inv['slug']}/network/nope/map/summary").status_code, 404)
+            # the copy that opens without Voyager: page + data script, every figure of the whole run
+            import zipfile, base64, gzip as _gz
+            z = am.export_zip(nd, "t", log=lambda m: None)
+            with zipfile.ZipFile(z) as zz:
+                self.assertEqual(sorted(zz.namelist()), ["attack_map/attack_map.data.js", "attack_map/attack_map.html"])
+                html = zz.read("attack_map/attack_map.html").decode()
+                js = zz.read("attack_map/attack_map.data.js").decode()
+            self.assertIn('<script src="attack_map.data.js"></script>', html)
+            data = json.loads(_gz.decompress(base64.b64decode(js.split('"')[1])))
+            self.assertEqual(data["summary"]["totals"], summ["totals"])
+            self.assertIn('["203.0.113.7","shop.example",""]', data["details"])
+            self.assertEqual(c.get(api + "/export", query_string={"status": 1}).get_json()["ready"], True)
+            self.assertEqual(c.get(api + "/export").status_code, 200)
             self.assertEqual([s["value"] for s in got["entities"]["seeds"]], ["203.0.113.7"])
             self.assertTrue(got["entities"]["graph"])
             # re-analyse the finished export (as after updating Payload Analyzer): no Splunk step
