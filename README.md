@@ -170,6 +170,13 @@ rest), so the merged analysis is about the size of the attack findings. The repo
 then set to the counted figure: the report shows what it would from the full analysis.
 Payload Analyzer's `.determined` copy of the analysis is not merged (nothing in Voyager reads it).
 
+**Attack store.** After the analysis, `attack.db` (SQLite) holds every payload and every request group of the
+run: category, phase and technique lane as the report computes them, target, parameter, decoded and raw value,
+first/last seen, requests, source addresses (each distinct set stored once), statuses, request/response bytes and
+the response against the median of its site + path, plus Payload Analyzer's analysis of each payload. Views
+`payloads`, `events` and `event_ips` join them for queries; `python attack_store.py query attack.db "SELECT ..."`
+runs one read-only. `python attack_store.py build analysis.json.gz` builds it for an earlier run.
+
 **Report view.** The HTML report and the attack map load their input whole, so they are built from
 `analysis.view.json`. Up to 20,000 attack payloads (`VOYAGER_REPORT_UNITS`) the view is the whole analysis.
 Above that it keeps, for each site + path + parameter + category, payloads spread evenly over the group plus its
@@ -234,6 +241,7 @@ with the new range. Each script has `--help`. The command-line tools use the def
 | `credentials.py` | credentials in request URLs: scan, credentials.jsonl, report section |
 | `blocklist.py` | global blocklist for the findings lists |
 | `exportfiles.py` | export folders: part files, per-window zips or `export.zip`; `pack` command |
+| `attack_store.py` | network run store (SQLite): every payload and request group |
 | `pivot_graph.py`, `pivot_graph_template.html` | entity mapper |
 | `payload_analyzer/` | Payload Analyzer, unchanged copy (commit in `UPSTREAM_COMMIT`), standard library only |
 | `data/` | your local state: session cookies, settings, investigations. Never commit it |

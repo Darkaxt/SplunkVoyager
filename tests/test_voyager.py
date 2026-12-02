@@ -697,6 +697,28 @@ class EndToEndTest(unittest.TestCase):
         s = json.dumps(network_map.build(d / "analysis.json", sanitize=True))
         for leak in ("203.0.113", "198.51.100", "shop.example", "/search", "information_schema"):
             self.assertNotIn(leak, s)
+        # attack store: every payload and request group, phases as the report computes them, sizes by line
+        import attack_store, sqlite3
+        st = attack_store.build(d / "analysis.json", log=lambda m: None)
+        model = rb_model = __import__("report_builder").build_model(json.loads((d / "analysis.json").read_text(encoding="utf-8")))
+        db = sqlite3.connect(st)
+        got = {r[0]: (r[1], r[2], r[3]) for r in db.execute("SELECT uid, phase, lane, requests FROM payload WHERE attack = 1")}
+        self.assertEqual(got, {u["id"]: (u["phase"], u["lane"], u["count"]) for u in model["units"]})
+        full_units = [u for k, u in network_feed.iter_analysis(d / "analysis.json") if k == "units"]
+        self.assertEqual(db.execute("SELECT count(*) FROM payload").fetchone()[0], len(full_units))
+        self.assertEqual(db.execute("SELECT count(*) FROM grp").fetchone()[0], sum(len(u["occurrences"]) for u in full_units))
+        self.assertTrue(db.execute("SELECT count(*) FROM grp WHERE resp_bytes > 0").fetchone()[0])
+        ext = db.execute("SELECT max(resp_ratio) FROM payloads WHERE phase = 'extraction' AND site = 'shop.example'").fetchone()[0]
+        self.assertGreater(ext, 20)                                    # big responses against the path's median
+        cols, rows, more = attack_store.query(st, "SELECT ip, count(*) FROM event_ips WHERE cat = 'sqli' GROUP BY ip")
+        self.assertIn("203.0.113.7", {r[0] for r in rows})
+        with self.assertRaises(sqlite3.Error):                          # the console can't change the store
+            attack_store.query(st, "DELETE FROM payload")
+        with self.assertRaises(sqlite3.Error):                          # nor run forever
+            attack_store.query(st, "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) SELECT count(*) FROM c",
+                               timeout_s=1)
+        db.close()
+
         # merged requests compressed: same lines, same identity, same sliced analysis
         network_feed.merge(d / "export", d / "requests.jsonl.gz", log=lambda m: None)
         import gzip
@@ -760,7 +782,7 @@ class EndToEndTest(unittest.TestCase):
         job = {"id": "network-1", "title": "t", "steps": old, "step": 3, "meta": {}}
         wb._refresh_analysis_steps(d, job)
         names = [s["name"] for s in job["steps"]]
-        self.assertEqual(names[2:], ["Payload analysis", "Report view", "HTML report", "Findings and credentials", "Attack map"])
+        self.assertEqual(names[2:], ["Payload analysis", "Attack store", "Report view", "HTML report", "Findings and credentials", "Attack map"])
         self.assertEqual(names[job["step"]], "Report view")                   # its view does not exist yet
         (nd / "analysis.view.json").write_text("{}")
         job["step"] = names.index("Attack map")

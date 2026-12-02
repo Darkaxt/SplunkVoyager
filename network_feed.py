@@ -1075,7 +1075,7 @@ def analyse(requests_path, out, low_memory=False):
     mode_file = out.with_name(out.stem + ".mode.json")
     for f in out.parent.glob(".resolutions-" + out.stem + "*.pax"):
         f.unlink(missing_ok=True)                               # intermediate of an earlier run that was killed
-    for f in (Path(str(out) + ".gz"), _view_name(out)):
+    for f in (Path(str(out) + ".gz"), _view_name(out), out.with_name("attack.db")):
         f.unlink(missing_ok=True)                               # results of an earlier analysis
     info = requests_info(src)
     size = info["bytes"]                                        # uncompressed: what Payload Analyzer reads

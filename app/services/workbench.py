@@ -311,7 +311,7 @@ def impact(slug, action, jid=None, values=None, earliest=None, latest=None):
                 "Finished windows and results are kept: Resume continues from where it stopped."]}
         if action == "reanalyze":
             nd = d / "network" / jid
-            out = [f for f in ("analysis.json", "analysis.json.gz", "analysis.view.json", "report.html", "findings.json",
+            out = [f for f in ("analysis.json", "analysis.json.gz", "analysis.view.json", "attack.db", "report.html", "findings.json",
                                "attack_map.html") if (nd / f).is_file()]
             return {"title": f"Re-analyse “{title}”?", "token": f"reanalyze:{jid}", "label": "Re-analyse",
                     "lines": [f"Replaced with the new results: {', '.join(out) or 'nothing yet'}.",
@@ -625,6 +625,8 @@ def _analysis_steps(nd, title="Attack map", low_memory=False):
         {"name": "Payload analysis", "argv": [PY, str(ROOT / "network_feed.py"), "analyse",
                                               str(_requests_path(nd)), "-o", str(nd / "analysis.json")]
                                              + (["--low-memory"] if low_memory else [])},
+        # every payload and request group in a SQLite store: what the attack map and SQL queries read
+        {"name": "Attack store", "argv": [PY, str(ROOT / "attack_store.py"), "build", str(nd / "analysis.json")]},
         # the report and the map load their input whole: they get a view that fits in memory (all of a small
         # analysis); the full analysis is compressed to analysis.json.gz and the findings read all of it
         {"name": "Report view", "argv": [PY, str(ROOT / "network_feed.py"), "view", str(nd / "analysis.json")]},

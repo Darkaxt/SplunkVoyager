@@ -1,0 +1,362 @@
+"""Attack store: one SQLite file per network run with every payload and every request group of its analysis.
+
+  python attack_store.py build analysis.json.gz [-o attack.db]
+  python attack_store.py query attack.db "SELECT cat, count(*) FROM payload GROUP BY cat"
+
+Built once from Payload Analyzer's full output (plain or .gz, read element by element) and the merged requests
+(sizes, statuses), so the map, the report and SQL queries work on all of it instead of a sample.
+
+Tables
+  payload   one row per distinct payload (Payload Analyzer unit): category, phase, technique lane, rules,
+            site/path/parameter (first target), decoded and raw value, first/last seen, requests, request groups,
+            complexity, average request/response size, response vs the median of its site + path
+  grp       one row per request group (a site + path + query string over the whole range, from the merge):
+            the payload it carries, target, first/last seen, requests, source address set, line in
+            requests.jsonl(.gz), request/response bytes, statuses, actions
+  srcset    each distinct set of source addresses once (groups share them: a dozen or more addresses per group
+            would otherwise mean a row per group and address)
+  srcset_ip one row per set and address
+  target    site + path
+  detail    per payload, Payload Analyzer's analysis (steps, techniques, artifacts, decoding chain): zlib JSON
+  meta      the analysis meta and how the store was built
+Views for queries: payloads (payload + target), events (group + payload + target + addresses as text),
+event_ips (one row per group and address).
+"""
+import argparse
+import json
+import math
+import os
+import random
+import sqlite3
+import sys
+import time
+import zlib
+from collections import defaultdict
+from datetime import datetime
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+VERSION = 1
+SCHEMA = """
+CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE target(id INTEGER PRIMARY KEY, site TEXT, path TEXT);
+CREATE TABLE ip(id INTEGER PRIMARY KEY, ip TEXT);
+CREATE TABLE srcset(id INTEGER PRIMARY KEY, n INTEGER);
+CREATE TABLE srcset_ip(srcset INTEGER, ip INTEGER, PRIMARY KEY (srcset, ip)) WITHOUT ROWID;
+CREATE TABLE payload(id INTEGER PRIMARY KEY, uid TEXT, cat TEXT, attack INTEGER, phase TEXT, lane TEXT, rule TEXT,
+  rules TEXT, target INTEGER, param TEXT, value TEXT, raw TEXT, first REAL, last REAL,
+  requests INTEGER, groups INTEGER, targets INTEGER, cx REAL, req_avg REAL, resp_avg REAL, resp_max INTEGER,
+  resp_ratio REAL, series TEXT);
+CREATE TABLE grp(id INTEGER PRIMARY KEY, payload INTEGER, target INTEGER, t REAL, t_last REAL, requests INTEGER,
+  srcset INTEGER, line INTEGER, req_bytes INTEGER, req_n INTEGER, resp_bytes INTEGER, resp_n INTEGER,
+  resp_max INTEGER, statuses TEXT, actions TEXT);
+CREATE TABLE detail(payload INTEGER PRIMARY KEY, z BLOB);
+"""
+INDEXES = """
+CREATE INDEX grp_payload ON grp(payload);
+CREATE INDEX grp_target ON grp(target);
+CREATE INDEX grp_srcset ON grp(srcset);
+CREATE INDEX grp_t ON grp(t);
+CREATE INDEX grp_line ON grp(line);
+CREATE INDEX srcset_ip_ip ON srcset_ip(ip, srcset);
+CREATE UNIQUE INDEX ip_ip ON ip(ip);
+CREATE INDEX payload_cat ON payload(cat, phase);
+CREATE INDEX payload_target ON payload(target, param);
+CREATE INDEX target_site ON target(site, path);
+CREATE VIEW payloads AS SELECT p.*, t.site, t.path FROM payload p JOIN target t ON t.id = p.target;
+CREATE VIEW srcsets AS SELECT s.id, s.n, (SELECT group_concat(a.ip, ', ') FROM srcset_ip x JOIN ip a ON a.id = x.ip
+  WHERE x.srcset = s.id) AS ips FROM srcset s;
+CREATE VIEW events AS SELECT g.id, g.t, g.t_last, g.requests, g.req_bytes, g.resp_bytes, g.statuses, g.actions,
+  g.line, t.site, t.path, p.id AS payload, p.cat, p.phase, p.param, p.value, g.srcset,
+  (SELECT group_concat(a.ip, ', ') FROM srcset_ip x JOIN ip a ON a.id = x.ip WHERE x.srcset = g.srcset) AS ips
+  FROM grp g JOIN target t ON t.id = g.target JOIN payload p ON p.id = g.payload;
+CREATE VIEW event_ips AS SELECT g.id, g.t, g.requests, a.ip, t.site, t.path, p.id AS payload, p.cat, p.phase
+  FROM grp g JOIN srcset_ip x ON x.srcset = g.srcset JOIN ip a ON a.id = x.ip JOIN target t ON t.id = g.target
+  JOIN payload p ON p.id = g.payload;
+"""
+
+
+def _rb():
+    pa = str(HERE / "payload_analyzer")
+    if pa not in sys.path:
+        sys.path.insert(0, pa)
+    import report_builder
+    return report_builder
+
+
+def _phase(item):
+    """(phase, lane, primary rule) as the report computes them; None phase outside the attack categories."""
+    cat, rules, analysis, value = item
+    rb = _rb()
+    if cat not in rb.ATTACK:
+        return None, None, rules[0] if rules else None
+    try:
+        calls = rb.extract_error_channel(value, expressions=True, include_constants=True) if cat == "sqli" else []
+        lane = rb.lane_of(cat, rules)
+        phase = rb.phase_of(cat, lane, rules, analysis, value, calls)
+        if cat == "sqli" and phase in ("enumeration", "extraction"):
+            lane = rb.LANES["sqli"][2 if phase == "enumeration" else 3]
+        return phase, lane, rules[0] if rules else None
+    except Exception:
+        return "probing", None, rules[0] if rules else None
+
+
+def _ts(rb, v):
+    t = rb.parse_ts(v) if v else None
+    return float(t) if t is not None else None
+
+
+def store_path(analysis):
+    return Path(analysis).with_name("attack.db")
+
+
+def build(analysis, out=None, requests=None, log=None, workers=None, batch=20000):
+    """Build the store beside the analysis (attack.db). Returns its path."""
+    import network_feed as nf
+    from concurrent.futures import ProcessPoolExecutor
+    log = log or (lambda m: print(m, file=sys.stderr, flush=True))
+    rb = _rb()
+    src = Path(analysis)
+    if not src.is_file() and Path(str(src) + ".gz").is_file():
+        src = Path(str(src) + ".gz")
+    out = Path(out) if out else store_path(src if not src.name.endswith(".gz") else Path(str(src)[:-3]))
+    tmp = Path(str(out) + ".tmp")
+    tmp.unlink(missing_ok=True)
+    db = sqlite3.connect(tmp)
+    db.executescript("PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF; PRAGMA cache_size=-262144; PRAGMA temp_store=FILE;")
+    db.executescript(SCHEMA)
+    t0 = last = time.time()
+    targets, srcsets, ips_ = {}, {}, {}
+    meta = {}
+    n_pay = n_grp = 0
+    pay_rows, grp_rows, det_rows, items = [], [], [], []
+    workers = workers or max(1, min(4, (os.cpu_count() or 2) // 2))
+
+    def tid(site, path):
+        k = (site, path)
+        i = targets.get(k)
+        if i is None:
+            i = targets[k] = len(targets) + 1
+            db.execute("INSERT INTO target VALUES (?,?,?)", (i, site, path))
+        return i
+
+    def sid(ips):
+        key = ",".join(ips)
+        i = srcsets.get(key)
+        if i is None:
+            i = srcsets[key] = len(srcsets) + 1
+            db.execute("INSERT INTO srcset VALUES (?,?)", (i, len(ips)))
+            ids = []
+            for a in ips:
+                j = ips_.get(a)
+                if j is None:
+                    j = ips_[a] = len(ips_) + 1
+                    db.execute("INSERT INTO ip VALUES (?,?)", (j, a))
+                ids.append(j)
+            db.executemany("INSERT INTO srcset_ip VALUES (?,?)", [(i, j) for j in set(ids)])
+        return i
+
+    def write(batch_):
+        it, (prow, grow, drow) = batch_
+        for row, (phase, lane, rule) in zip(prow, it):
+            row[4], row[5], row[6] = phase, lane, rule
+        db.executemany("INSERT INTO payload VALUES (" + ",".join("?" * 23) + ")", prow)
+        db.executemany("INSERT INTO grp VALUES (" + ",".join("?" * 15) + ")", grow)
+        db.executemany("INSERT INTO detail VALUES (?,?)", drow)
+
+    with ProcessPoolExecutor(workers) as pool:
+        pending = None              # the batch whose phases are being computed while the next one is read
+        for key, u in nf.iter_analysis(src):
+            if key == "meta":
+                meta = u or {}
+                continue
+            if key != "units":
+                continue
+            n_pay += 1
+            an = u.get("analysis") or {}
+            cat = u.get("effective_category") or an.get("category") or ""
+            rules = list(an.get("rule_ids") or [])
+            value = str(u.get("final_decoded_value") or u.get("url_decoded_value") or "")
+            occ = u.get("occurrences") or []
+            reqs, tgts = 0, set()
+            raw = None
+            for o in occ:
+                tg = o.get("target") or {}
+                act = o.get("activity") or {}
+                t = tid(str(tg.get("site") or ""), str(tg.get("uri_path") or ""))
+                tgts.add(t)
+                n = int(act.get("request_count") or 1)
+                reqs += n
+                raw = raw if raw is not None else o.get("raw_value")
+                n_grp += 1
+                grp_rows.append((n_grp, n_pay, t, _ts(rb, act.get("first_seen")), _ts(rb, act.get("last_seen")), n,
+                                 sid(sorted(str(i) for i in act.get("source_ips") or [])), o.get("source_jsonl_line"),
+                                 None, None, None, None, None, ",".join(map(str, act.get("statuses") or [])) or None,
+                                 ",".join(map(str, act.get("actions") or [])) or None))
+            first_t = None
+            if occ:
+                tg = occ[0].get("target") or {}
+                first_t = tid(str(tg.get("site") or ""), str(tg.get("uri_path") or ""))
+            pay_rows.append([n_pay, rb.short(u.get("unit_id")), cat, int(cat in rb.ATTACK), None, None, None,
+                             json.dumps(rules), first_t, str(u.get("parameter_name") or ""), value,
+                             None if raw is None else str(raw),
+                             _ts(rb, u.get("first_seen")), _ts(rb, u.get("last_seen")), reqs, len(occ), len(tgts),
+                             round(len(rules) + math.log10(1 + len(value)), 3), None, None, None, None,
+                             u.get("series_id")])
+            det_rows.append((n_pay, zlib.compress(json.dumps(
+                {"analysis": an, "decoding_chain": u.get("decoding_chain"), "url_decoded_value": u.get("url_decoded_value"),
+                 "series_role": u.get("series_role")}, ensure_ascii=False).encode("utf-8"), 6)))
+            items.append((cat, rules, {"artifacts": an.get("artifacts") or {}, "shell_segments": an.get("shell_segments") or []},
+                          value))
+            if len(items) >= batch:
+                nxt = (pool.map(_phase, items, chunksize=500), (pay_rows, grp_rows, det_rows))
+                pay_rows, grp_rows, det_rows, items = [], [], [], []
+                if pending:
+                    write(pending)
+                pending = nxt
+            if time.time() - last > 30:
+                last = time.time()
+                log(f"[{datetime.now():%H:%M:%S}] Store: {n_pay:,} payloads, {n_grp:,} request groups read "
+                    f"({n_pay / (last - t0):,.0f}/s)")
+        if pending:
+            write(pending)
+        if items:
+            write((pool.map(_phase, items, chunksize=500), (pay_rows, grp_rows, det_rows)))
+    db.commit()
+    log(f"[{datetime.now():%H:%M:%S}] Store: {n_pay:,} payloads, {n_grp:,} request groups, {len(targets):,} targets, "
+        f"{len(srcsets):,} distinct address sets")
+    _sizes(db, src, meta, requests, log)
+    log(f"[{datetime.now():%H:%M:%S}] Store: indexing")
+    db.executescript(INDEXES)
+    _payload_sizes(db)
+    info = {"version": VERSION, "built": datetime.now().isoformat(timespec="seconds"), "analysis": src.name,
+            "payloads": n_pay, "groups": n_grp, "targets": len(targets), "srcsets": len(srcsets)}
+    db.executemany("INSERT INTO meta VALUES (?,?)", [("analysis_meta", json.dumps(meta, ensure_ascii=False)),
+                                                    ("store", json.dumps(info))])
+    db.execute("ANALYZE")
+    db.commit()
+    db.close()
+    os.replace(tmp, out)
+    log(f"[{datetime.now():%H:%M:%S}] Store: {out} ({out.stat().st_size / 2**30:,.2f} GB, "
+        f"{(time.time() - t0) / 60:,.1f} min)")
+    return out
+
+
+def _sizes(db, src, meta, requests, log):
+    """Request/response sizes, from the merged requests line each group came from; per site + path, a sample
+    of response sizes over all its requests (for the median a payload's response is compared with)."""
+    import network_feed as nf
+    rq = Path(requests) if requests else nf._requests_for(src, {"meta": meta})
+    if not rq or not rq.is_file():
+        log("Store: no merged requests beside the analysis: sizes left out")
+        return
+    want = meta.get("source_sha256")
+    if want and nf.requests_info(rq)["sha256"] != want:
+        log(f"Store: {rq} is not the file the analysis was made from (sha256 differs): sizes left out")
+        return
+    mx = db.execute("SELECT max(line) FROM grp").fetchone()[0] or 0
+    if not mx:
+        return
+    bits = bytearray(mx // 8 + 1)
+    for (ln,) in db.execute("SELECT line FROM grp WHERE line IS NOT NULL"):
+        bits[ln >> 3] |= 1 << (ln & 7)
+    tgt = {(s, p): i for i, s, p in db.execute("SELECT id, site, path FROM target")}
+    samples, seen = defaultdict(list), defaultdict(int)
+    rnd = random.Random(7)
+    upd, t0, last = [], time.time(), time.time()
+    db.execute("CREATE TEMP TABLE sz(line INTEGER PRIMARY KEY, rb INTEGER, rn INTEGER, ob INTEGER, onn INTEGER, om INTEGER)")
+    with nf._open_text(rq) as fh:
+        for i, line in enumerate(fh, 1):
+            if '_bytes"' not in line:
+                continue
+            hit = i <= mx and bits[i >> 3] >> (i & 7) & 1
+            r = json.loads(line)
+            k = tgt.get((r.get("site") or "", r.get("uri_path") or ""))
+            if k is not None and r.get("resp_n"):
+                v = r["resp_bytes"] / r["resp_n"]
+                seen[k] += 1
+                s = samples[k]
+                if len(s) < 501:
+                    s.append(v)
+                else:
+                    j = rnd.randrange(seen[k])
+                    if j < 501:
+                        s[j] = v
+            if hit:
+                upd.append((i, r.get("req_bytes"), r.get("req_n"), r.get("resp_bytes"), r.get("resp_n"), r.get("resp_max")))
+                if len(upd) >= 50000:
+                    db.executemany("INSERT OR REPLACE INTO sz VALUES (?,?,?,?,?,?)", upd)
+                    upd.clear()
+            if time.time() - last > 30:
+                last = time.time()
+                log(f"[{datetime.now():%H:%M:%S}] Store: sizes, {i:,} request lines read")
+    if upd:
+        db.executemany("INSERT OR REPLACE INTO sz VALUES (?,?,?,?,?,?)", upd)
+    db.execute("UPDATE grp SET req_bytes = sz.rb, req_n = sz.rn, resp_bytes = sz.ob, resp_n = sz.onn, resp_max = sz.om "
+               "FROM sz WHERE sz.line = grp.line")
+    import statistics
+    db.execute("CREATE TABLE target_median(target INTEGER PRIMARY KEY, resp_median REAL, requests_seen INTEGER)")
+    db.executemany("INSERT INTO target_median VALUES (?,?,?)",
+                   [(k, statistics.median(v), seen[k]) for k, v in samples.items() if v])
+    db.commit()
+
+
+def _payload_sizes(db):
+    db.execute("""UPDATE payload SET req_avg = s.rb * 1.0 / s.rn, resp_avg = s.ob * 1.0 / s.onn, resp_max = s.om
+                  FROM (SELECT payload, sum(req_bytes) rb, sum(req_n) rn, sum(resp_bytes) ob, sum(resp_n) onn,
+                        max(resp_max) om FROM grp GROUP BY payload) s
+                  WHERE s.payload = payload.id AND (s.rn > 0 OR s.onn > 0)""")
+    if db.execute("SELECT name FROM sqlite_master WHERE name='target_median'").fetchone():
+        db.execute("""UPDATE payload SET resp_ratio = round(resp_avg / m.resp_median, 2) FROM target_median m
+                      WHERE m.target = payload.target AND payload.resp_avg IS NOT NULL AND m.resp_median > 0""")
+    db.commit()
+
+
+# ------------------------------------------------------------------ reading
+def connect_ro(path, timeout_s=None):
+    """Read-only connection (the SQL console and the pages): the file can't be changed through it."""
+    db = sqlite3.connect(f"file:{Path(path).resolve().as_posix()}?mode=ro", uri=True, check_same_thread=False)
+    db.execute("PRAGMA query_only = ON")
+    if timeout_s:
+        deadline = time.time() + timeout_s
+        db.set_progress_handler(lambda: 1 if time.time() > deadline else 0, 10000)
+    return db
+
+
+def query(path, sql, params=(), limit=1000, timeout_s=30):
+    """(columns, rows, truncated) of one read-only statement."""
+    db = connect_ro(path, timeout_s)
+    try:
+        cur = db.execute(sql, params)
+        cols = [d[0] for d in cur.description or []]
+        rows = cur.fetchmany(limit + 1)
+        return cols, [list(r) for r in rows[:limit]], len(rows) > limit
+    finally:
+        db.close()
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    b = sub.add_parser("build")
+    b.add_argument("analysis")
+    b.add_argument("-o", "--output")
+    b.add_argument("--requests")
+    q = sub.add_parser("query")
+    q.add_argument("store")
+    q.add_argument("sql")
+    q.add_argument("--limit", type=int, default=50)
+    a = ap.parse_args()
+    if a.cmd == "build":
+        build(a.analysis, a.output, a.requests)
+    else:
+        cols, rows, more = query(a.store, a.sql, limit=a.limit)
+        print("\t".join(cols))
+        for r in rows:
+            print("\t".join("" if v is None else str(v) for v in r))
+        if more:
+            print(f"... (first {a.limit} rows)")
+
+
+if __name__ == "__main__":
+    main()
