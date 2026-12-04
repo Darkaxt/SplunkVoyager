@@ -75,83 +75,79 @@ def inv_dir(slug):
 
 # ------------------------------------------------------------------ findings
 FINDINGS_PAGE = 500                  # rows per list sent with the investigation page (polled every 3 s)
-_findings_cache = {}
+FINDINGS_SYNC_BYTES = 20 * 2**20      # larger findings files are read in a separate process, never in the server
+_findings_cache, _findings_jobs, _findings_failed = {}, {}, {}
+_findings_pool = None
 
 
-def _findings_filtered(nd, bl):
-    """findings.json with the blocklist applied, cached until the file or the blocklist changes (a large run's
-    findings are tens of MB: read once, not on every poll)."""
-    import blocklist
-    f = nd / "findings.json"
-    try:
-        st = f.stat()
-    except OSError:
-        return None
-    key = (str(f), st.st_mtime_ns, st.st_size, bl.single_label, tuple(r[2] for r in bl.rules))
-    hit = _findings_cache.get(str(f))
-    if hit and hit[0] == key:
-        return hit[1]
-    val = blocklist.filter_findings(_read(f), bl)
-    _findings_cache[str(f)] = (key, val)
-    return val
+def _pool():
+    """One low-priority worker process at a time; it is replaced after each file (its memory goes back)."""
+    global _findings_pool
+    if _findings_pool is None:
+        import multiprocessing
+        import findings_worker
+        _findings_pool = multiprocessing.get_context("spawn").Pool(1, initializer=findings_worker.low_priority,
+                                                                   maxtasksperchild=1)
+        import atexit
+        atexit.register(_findings_pool.terminate)
+    return _findings_pool
 
 
-_findings_loading, _findings_failed = {}, {}
-FINDINGS_SYNC_BYTES = 20 * 2**20      # larger findings files are read in the background: the page opens at once
+def _fkey(fp, bl):
+    st = fp.stat()
+    return (str(fp), st.st_mtime_ns, st.st_size, bl.single_label, tuple(r[2] for r in bl.rules)), st.st_size
 
 
 def findings_page(nd, bl):
-    """What the investigation page shows of a run's findings: the first rows of each list and the totals.
-    A large findings.json is read in a background thread; meanwhile {"loading": True, "size": bytes}."""
-    import threading
+    """What the investigation page shows of a run's findings: the first rows of each list and the totals. Only
+    this is kept in the server. A large findings.json is read by the worker process; meanwhile
+    {"loading": True, "size": bytes}."""
+    import findings_worker
     fp = nd / "findings.json"
     try:
-        st = fp.stat()
+        key, size = _fkey(fp, bl)
     except OSError:
         return None
-    key = (str(fp), st.st_mtime_ns, st.st_size, bl.single_label, tuple(r[2] for r in bl.rules))
     hit = _findings_cache.get(str(fp))
-    if not (hit and hit[0] == key) and st.st_size > FINDINGS_SYNC_BYTES:
-        if key in _findings_failed:
-            return {"loading": False, "error": f"could not read findings.json: {_findings_failed[key]}", "size": st.st_size}
-        th = _findings_loading.get(key)
-        if th is None:
-            def load():
-                try:
-                    _findings_filtered(nd, bl)
-                except Exception as e:            # MemoryError on a huge file, a half-written file...
-                    _findings_failed[key] = f"{type(e).__name__}: {e}"[:300]
-            th = _findings_loading[key] = threading.Thread(target=load, daemon=True, name="findings-load")
-            th.start()
-        return {"loading": True, "size": st.st_size}
-    f = _findings_filtered(nd, bl)
-    if not f:
-        return f
-    n = FINDINGS_PAGE
-    hid = f.get("hidden") or {}
-    creds = f.get("credentials") or []
-    return {
-        "categories": f.get("categories"),
-        "sources": (f.get("sources") or [])[:n], "sources_total": len(f.get("sources") or []),
-        "callbacks": (f.get("callbacks") or [])[:n], "callbacks_total": len(f.get("callbacks") or []),
-        "hidden": {k: (hid.get(k) or [])[:n] for k in ("sources", "callbacks")},
-        "hidden_total": {k: len(hid.get(k) or []) for k in ("sources", "callbacks")},
-        "credentials_total": len(creds),
-        "credential_sites": list(dict.fromkeys(c.get("site") for c in creds))[:6],
-    }
+    if hit and hit[0] == key:
+        return hit[1]
+    if size <= FINDINGS_SYNC_BYTES:
+        val = findings_worker.page(fp, bl, FINDINGS_PAGE)
+        _findings_cache[str(fp)] = (key, val)
+        return val
+    if key in _findings_failed:
+        return {"loading": False, "error": f"could not read findings.json: {_findings_failed[key]}", "size": size}
+    job = _findings_jobs.get(key)
+    if job is None:
+        _findings_jobs[key] = _pool().apply_async(findings_worker.page, (fp, bl, FINDINGS_PAGE))
+        return {"loading": True, "size": size}
+    if not job.ready():
+        return {"loading": True, "size": size}
+    _findings_jobs.pop(key, None)
+    try:
+        val = job.get()
+    except Exception as e:                    # MemoryError on a huge file, a half-written file...
+        _findings_failed[key] = f"{type(e).__name__}: {e}"[:300]
+        return {"loading": False, "error": f"could not read findings.json: {_findings_failed[key]}", "size": size}
+    _findings_cache[str(fp)] = (key, val)
+    return val
 
 
 def findings_list(slug, jid, which):
     """One whole list of a run's findings (sources, callbacks, hidden-sources, hidden-callbacks)."""
     import blocklist
+    import findings_worker
     if not re.fullmatch(r"[\w.-]+", jid or ""):
         raise ValueError("bad job id")
-    f = _findings_filtered(inv_dir(slug) / "network" / jid, blocklist.from_settings()) or {}
-    if which in ("sources", "callbacks"):
-        return f.get(which) or []
-    if which in ("hidden-sources", "hidden-callbacks"):
-        return (f.get("hidden") or {}).get(which.split("-", 1)[1]) or []
-    raise ValueError("unknown list")
+    if which not in ("sources", "callbacks", "hidden-sources", "hidden-callbacks"):
+        raise ValueError("unknown list")
+    fp = inv_dir(slug) / "network" / jid / "findings.json"
+    if not fp.is_file():
+        return []
+    bl = blocklist.from_settings()
+    if fp.stat().st_size <= FINDINGS_SYNC_BYTES:
+        return findings_worker.one_list(fp, bl, which)
+    return _pool().apply_async(findings_worker.one_list, (fp, bl, which)).get(timeout=1800)
 
 
 def _tail(path, n):
@@ -405,9 +401,11 @@ def _spawn(jd):
           "close_fds": True}
     if os.name == "nt":
         # own process group (Ctrl+C in the run.py console doesn't reach it) and a hidden console for the steps
-        kw["creationflags"] = 0x00000200 | 0x08000000   # CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
+        # + BELOW_NORMAL_PRIORITY_CLASS: jobs (and the processes they start) yield the CPU to what you are doing
+        kw["creationflags"] = 0x00000200 | 0x08000000 | 0x00004000
     else:
         kw["start_new_session"] = True
+        kw["preexec_fn"] = lambda: os.nice(10)
     subprocess.Popen([sys.executable, str(ROOT / "jobrun.py"), str(jd)], **kw)
 
 

@@ -197,7 +197,19 @@ class WebAppTest(unittest.TestCase):
         self.assertEqual((page["callbacks_total"], page["hidden_total"]["callbacks"]), (900, 1))
         self.assertEqual((page["credentials_total"], len(page["credential_sites"])), (10, 6))
         self.assertNotIn("targets", page)
-        self.assertIs(wb._findings_filtered(nd, bl), wb._findings_filtered(nd, bl))      # read once
+        self.assertIs(wb.findings_page(nd, bl), wb.findings_page(nd, bl))                # read once
+        with unittest.mock.patch.object(wb, "FINDINGS_SYNC_BYTES", 10):                  # large: in the worker process
+            wb._findings_cache.clear()
+            first = wb.findings_page(nd, bl)
+            self.assertTrue(first["loading"])
+            for _ in range(100):
+                page2 = wb.findings_page(nd, bl)
+                if not page2.get("loading"):
+                    break
+                time.sleep(0.2)
+            self.assertEqual(page2["sources_total"], 1200)
+            with unittest.mock.patch.object(wb, "INV_ROOT", root):
+                self.assertEqual(len(wb.findings_list("big-case", "network-1", "sources")), 1200)
         with unittest.mock.patch.object(wb, "INV_ROOT", root):
             r = self.c.get("/api/inv/big-case/network/network-1/findings/sources")
             self.assertEqual(len(r.get_json()), 1200)

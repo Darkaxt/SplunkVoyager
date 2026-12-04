@@ -241,7 +241,7 @@ def start_application(open_browser=True):
                     exportfiles.sweep(INV_ROOT, logger.info, job_log)
             except Exception as e:
                 logger.error(f"Compressing finished export windows: {e}")
-            _t.sleep(120)
+            _t.sleep(600)            # every 10 min: walking every investigation folder is not free
     threading.Thread(target=compress_finished_windows, daemon=True, name="packer").start()
     try:
         import updater
