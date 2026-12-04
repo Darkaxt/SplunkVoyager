@@ -156,6 +156,29 @@ def userscript():
 
 
 # ------------------------------------------------------------------ API
+@workbench_bp.route("/api/debug/stacks")
+def api_debug_stacks():
+    """What every thread of the web server is doing right now, plus its CPU time per thread where the platform
+    tells it: to find what keeps the server busy. Open it twice a few seconds apart and compare."""
+    import sys as _sys
+    import threading
+    import traceback
+    names = {t.ident: t.name for t in threading.enumerate()}
+    cpu = {}
+    try:
+        import psutil
+        cpu = {t.id: t.user_time + t.system_time for t in psutil.Process().threads()}
+        native = {t.ident: t.native_id for t in threading.enumerate()}
+    except Exception:
+        native = {}
+    out = []
+    for ident, frame in _sys._current_frames().items():
+        c = cpu.get(native.get(ident))
+        out.append(f"--- thread {names.get(ident, ident)}" + (f"  cpu {c:.1f}s" if c is not None else ""))
+        out.append("".join(traceback.format_stack(frame)[-14:]))
+    return Response("\n".join(out), mimetype="text/plain")
+
+
 @workbench_bp.route("/api/settings", methods=["GET", "POST"])
 def api_settings():
     if request.method == "GET":
