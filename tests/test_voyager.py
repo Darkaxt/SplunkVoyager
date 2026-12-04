@@ -965,6 +965,10 @@ class EndToEndTest(unittest.TestCase):
         rows = lambda c: sum(1 for d in c.rglob("node.json") for part in exportfiles.parts(d.parent, "jsonl")
                              for line in part.open() if line.strip())
         self.assertLess(rows(both), rows(case))                     # the shared web request is stored once
+        for man in both.glob("groups/*/raw/*/manifest.json"):          # Splunk refuses mvappend() of one argument
+            q = json.loads(man.read_text())["query"]
+            self.assertTrue("mvappend(" not in q or q.count("searchmatch(") >= 2, q)
+        self.assertTrue(any("mvappend(" not in json.loads(m.read_text())["query"] for m in both.glob("groups/*/raw/*/manifest.json")))
         cj = json.loads((both / "case.json").read_text())
         self.assertTrue(all(s_["done"] and s_["group"] for s_ in cj["seeds"]))
         self.run_py("pivot_graph.py", "build", both, "-o", both / "graph.html", "--bin", "1")

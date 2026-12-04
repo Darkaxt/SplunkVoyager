@@ -154,9 +154,19 @@ def run_export(args, query, out_dir, earliest, latest, chunk, fmt, masks=(), win
     if args.dry_run:
         return 0
     se, sp = exporter(args)
+    man = Path(out_dir) / "manifest.json"
+    if man.is_file() and not (Path(out_dir) / "node.json").is_file():
+        try:
+            old = json.loads(man.read_text(encoding="utf-8")).get("query", "")
+        except (OSError, ValueError):
+            old = ""
+        if old.strip() != mask_all(query, masks).strip() if masks else old.strip() != query.strip():
+            # an unfinished pull made with a query this version no longer writes: start it again
+            print(f"    (the unfinished pull in this folder used another query: starting it again)", flush=True)
+            shutil.rmtree(out_dir, ignore_errors=True)
     ns = argparse.Namespace(query=query, out_dir=str(out_dir), earliest=earliest, latest=latest, chunk=chunk,
                             format=fmt, app=args.app, max_jobs=args.max_jobs, max_attempts=4,
-                            accept_incomplete=False, retry_failed=False, keep_jobs=False, merge=False,
+                            accept_incomplete=False, retry_failed=True, keep_jobs=False, merge=False,
                             page_size=se.PAGE_SIZE, poll=int(args.poll or 15), job_ttl=3 * 86400,
                             search_level="fast", mask=[v for sec in masks for _, v in variants(sec)],
                             windows=windows)
@@ -507,7 +517,9 @@ def run_group(args, gid):
         rngs, sizes = pack_windows(bins, args.min_window_events, args.max_window_events, args.gap_hours)
         print(f"         {len(rngs)} window(s) for about {sum(sizes):,} events "
               f"({len(active_ranges(bins, args.gap_hours))} burst(s) of activity)")
-        tag = "mvappend(" + ", ".join(f'if(searchmatch({eval_str(terms[i])}),"{i}",null())' for i in take) + ")"
+        marks_ = [f'if(searchmatch({eval_str(terms[i])}),"{i}",null())' for i in take]
+        # mvappend() refuses a single argument: one value is tagged with its if() alone
+        tag = marks_[0] if len(marks_) == 1 else "mvappend(" + ", ".join(marks_) + ")"
         q2 = (f"index={spl_quote(idx)} sourcetype={spl_quote(st)} "
               + ("(" + " OR ".join(terms[i] for i in take) + ")")
               + f" | eval voyager_seeds={tag}"
