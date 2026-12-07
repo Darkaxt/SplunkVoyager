@@ -101,6 +101,302 @@ def _phase(item):
         return "probing", None, rules[0] if rules else None
 
 
+# ------------------------------------------------------------------ resources the payloads reach for
+RES_KINDS = ("db_object", "dbms", "file", "internal_host", "internal_url", "command", "callback_host", "callback_url")
+
+
+def _host_of(v):
+    from urllib.parse import urlsplit
+    v = str(v).strip()
+    try:
+        h = urlsplit(v if "://" in v else "//" + v).hostname or ""
+    except ValueError:
+        h = ""
+    return h.lower().strip(".")
+
+
+def _internal(host, own):
+    """Loopback, private, link-local addresses, single-label names, and names under one of the run's own domains
+    (own: registered parents of the attacked sites) are internal; any other host is outside."""
+    import ipaddress
+    if not host:
+        return False
+    try:
+        a = ipaddress.ip_address(host)
+        return a.is_private or a.is_loopback or a.is_link_local or a.is_reserved or a.is_unspecified
+    except ValueError:
+        pass
+    if host == "localhost" or "." not in host:
+        return True
+    return any(host == d or host.endswith("." + d) for d in own)
+
+
+def resources_of(an, own):
+    """[(kind, value)] of one payload's analysis: database objects and type, files, internal hosts and URLs,
+    commands, and external hosts and URLs it calls back to."""
+    a = an.get("artifacts") or {}
+    out = []
+    for v in a.get("db_objects") or []:
+        out.append(("db_object", str(v)))
+    if an.get("dbms_hint"):
+        out.append(("dbms", str(an["dbms_hint"])))
+    for v in a.get("file_paths") or []:
+        v = str(v)
+        if v.strip("./\\"):                          # a path, not just the traversal
+            out.append(("file", v))
+    cmds = [str(v) for v in a.get("commands") or []]
+    for v in cmds:
+        if " " in v.strip() or not any(v in c and c != v for c in cmds):     # 'curl' alone: part of 'curl http://…'
+            out.append(("command", v[:300]))
+    urls = [str(v) for v in a.get("urls") or []]
+    for v in urls:
+        out.append(("internal_url" if _internal(_host_of(v), own) else "callback_url", v[:500]))
+    url_hosts = {_host_of(v) for v in urls}
+    for v in a.get("hosts") or []:
+        h = _host_of(v)
+        if h and h not in url_hosts:
+            out.append(("internal_host" if _internal(h, own) else "callback_host", h))
+    return list(dict.fromkeys(out))
+
+
+def _own_domains(sites):
+    """Registered parents of the attacked sites (last two labels; three under a two-letter second level such as
+    co.uk): hosts under them count as internal."""
+    import ipaddress
+    out = set()
+    for s_ in sites:
+        try:
+            ipaddress.ip_address(s_)
+            continue
+        except ValueError:
+            pass
+        lab = s_.lower().strip(".").split(".")
+        if len(lab) >= 2:
+            k = 3 if len(lab) >= 3 and len(lab[-2]) <= 3 and len(lab[-1]) == 2 and lab[-2] in ("co", "com", "ac", "gov", "org", "net", "edu") else 2
+            out.add(".".join(lab[-k:]))
+    return out
+
+
+def resources(db, log=None):
+    """res (kind, value) and res_pay (resource, payload) from every payload's stored analysis."""
+    log = log or (lambda m: None)
+    db.executescript("""DROP TABLE IF EXISTS res; DROP TABLE IF EXISTS res_pay;
+        CREATE TABLE res(id INTEGER PRIMARY KEY, kind TEXT, value TEXT);
+        CREATE TABLE res_pay(res INTEGER, payload INTEGER);""")
+    own = _own_domains(s_ for (s_,) in db.execute("SELECT DISTINCT site FROM target"))
+    ids, rows, n, t0 = {}, [], 0, time.time()
+    for pid, z in db.execute("SELECT d.payload, d.z FROM detail d JOIN payload p ON p.id = d.payload WHERE p.attack = 1"):
+        n += 1
+        an = (json.loads(zlib.decompress(z)) or {}).get("analysis") or {}
+        for k in resources_of(an, own):
+            i = ids.get(k)
+            if i is None:
+                i = ids[k] = len(ids) + 1
+            rows.append((i, pid))
+        if len(rows) > 100000:
+            db.executemany("INSERT INTO res_pay VALUES (?,?)", rows)
+            rows.clear()
+        if n % 500000 == 0:
+            log(f"[{datetime.now():%H:%M:%S}] Resources: {n:,} payloads read ({n / (time.time() - t0):,.0f}/s)")
+    db.executemany("INSERT INTO res_pay VALUES (?,?)", rows)
+    db.executemany("INSERT INTO res VALUES (?,?,?)", [(i, k, v) for (k, v), i in ids.items()])
+    db.executescript("CREATE INDEX res_pay_res ON res_pay(res); CREATE INDEX res_pay_payload ON res_pay(payload);")
+    log(f"[{datetime.now():%H:%M:%S}] Resources: {len(ids):,} distinct ("
+        + ", ".join(f"{k} {c:,}" for k, c in db.execute("SELECT kind, count(*) FROM res GROUP BY kind")) + ")")
+
+
+# ------------------------------------------------------------------ groupings (the map opens them as space allows)
+CLUSTER_SHARE = 0.5     # two addresses are one campaign when they share this share of the smaller one's request groups
+
+
+def groupings(db, log=None):
+    """src_node / site_node: the hierarchy each ring of the map opens.
+    Sources: campaign (addresses that keep appearing in the same request groups) > network (/24, /48) > address.
+    Sites: the domain tree (a parent with a single child is skipped) > site; bare-address sites under their /24."""
+    import ipaddress
+    log = log or (lambda m: None)
+    db.executescript("""DROP TABLE IF EXISTS src_node; DROP TABLE IF EXISTS site_node;
+        CREATE TABLE src_node(id TEXT PRIMARY KEY, parent TEXT, kind TEXT, label TEXT, ip TEXT);
+        CREATE TABLE site_node(id TEXT PRIMARY KEY, parent TEXT, kind TEXT, label TEXT, site TEXT);""")
+    # campaigns: union of addresses that co-occur in most of their request groups
+    groups_of, co = defaultdict(int), defaultdict(int)
+    for sid_, n, ips in db.execute(
+            "SELECT g.srcset, count(*), (SELECT group_concat(a.ip, ',') FROM srcset_ip x JOIN ip a ON a.id = x.ip "
+            "WHERE x.srcset = g.srcset) FROM grp g JOIN payload p ON p.id = g.payload WHERE p.attack = 1 GROUP BY g.srcset"):
+        lst = sorted(set((ips or "").split(",")) - {""})
+        for ip in lst:
+            groups_of[ip] += n
+        if 1 < len(lst) <= 64:
+            for i, a in enumerate(lst):
+                for b in lst[i + 1:]:
+                    co[(a, b)] += n
+    parent = {ip: ip for ip in groups_of}
+
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+    for (a, b), n in co.items():
+        if n >= CLUSTER_SHARE * min(groups_of[a], groups_of[b]):
+            ra, rb = find(a), find(b)
+            if ra != rb:
+                parent[rb] = ra
+    clusters = defaultdict(list)
+    for ip in groups_of:
+        clusters[find(ip)].append(ip)
+
+    def net(ip):
+        try:
+            a = ipaddress.ip_address(ip)
+            return str(ipaddress.ip_network(f"{a}/{24 if a.version == 4 else 48}", strict=False))
+        except ValueError:
+            return "other"
+    rows = []
+    for k, (root, ips) in enumerate(sorted(clusters.items(), key=lambda x: -len(x[1]))):
+        top = None
+        if len(ips) > 1:
+            top = f"c{k + 1}"
+            nets = {net(i) for i in ips}
+            rows.append((top, None, "campaign", f"campaign {k + 1}: {len(ips)} addresses"
+                         + (f" in {nets.pop()}" if len(nets) == 1 else f", {len(nets)} networks"), None))
+        by_net = defaultdict(list)
+        for ip in ips:
+            by_net[net(ip)].append(ip)
+        for nw, members in by_net.items():
+            nid = (top + "/" if top else "") + "n:" + nw
+            par = top
+            if len(members) > 1 or (top and len(by_net) > 1):
+                rows.append((nid, top, "network", nw, None))
+                par = nid
+            for ip in members:
+                rows.append((ip, par, "address", ip, ip))
+    db.executemany("INSERT INTO src_node VALUES (?,?,?,?,?)", rows)
+    # sites: domain tree
+    sites = [s_ for (s_,) in db.execute("SELECT site FROM site")]
+    tree, kind = {}, {}
+    for s_ in sites:
+        try:
+            a = ipaddress.ip_address(s_)
+            chain = ["addresses", "a:" + str(ipaddress.ip_network(f"{a}/{24 if a.version == 4 else 48}", strict=False))]
+        except ValueError:
+            lab = s_.lower().split(".")
+            reg = 3 if len(lab) >= 3 and len(lab[-2]) <= 3 and len(lab[-1]) == 2 else 2
+            chain = [".".join(lab[-k:]) for k in range(reg, len(lab))]
+            chain = ["d:" + c for c in chain]
+        prev = None
+        for c in chain:
+            tree.setdefault(c, set())
+            if prev:
+                tree[prev].add(c)
+            prev = c
+        tree.setdefault("s:" + s_, set())
+        if prev:
+            tree[prev].add("s:" + s_)
+    par = {c: p for p, kids in tree.items() for c in kids}
+
+    def up(n):                                     # skip parents with a single child
+        p = par.get(n)
+        while p is not None and len(tree[p]) == 1:
+            p = par.get(p)
+        return p
+    rows = []
+    for n in tree:
+        if n.startswith("s:"):
+            rows.append((n, up(n), "site", n[2:], n[2:]))
+        elif len(tree[n]) > 1:
+            rows.append((n, up(n), "addresses" if n == "addresses" else "network" if n.startswith("a:") else "domain",
+                         "bare addresses" if n == "addresses" else n[2:], None))
+    db.executemany("INSERT INTO site_node VALUES (?,?,?,?,?)", rows)
+    db.executescript("CREATE INDEX src_node_parent ON src_node(parent); CREATE INDEX site_node_parent ON site_node(parent);")
+    log(f"[{datetime.now():%H:%M:%S}] Groupings: {sum(1 for c in clusters.values() if len(c) > 1):,} campaigns, "
+        f"{db.execute('SELECT count(*) FROM site_node WHERE kind != ' + chr(39) + 'site' + chr(39)).fetchone()[0]:,} site groups")
+
+
+def ring(db, log=None):
+    """What the ring map needs beyond the pair tables: figures of every group (exact distinct payloads over the
+    group's members), drawing activity per address and site, and which sites each resource was asked for on."""
+    log = log or (lambda m: None)
+    import network_map as nm
+    db.executescript("""DROP TABLE IF EXISTS node_fig; DROP TABLE IF EXISTS act_ip_site; DROP TABLE IF EXISTS res_site;
+        CREATE TABLE node_fig(side TEXT, id TEXT, payloads INTEGER, requests INTEGER, first REAL, last REAL,
+          level INTEGER, members INTEGER, PRIMARY KEY (side, id));
+        CREATE TABLE act_ip_site(ip TEXT, site TEXT, bucket INTEGER, cat TEXT, phase TEXT, requests INTEGER,
+          groups INTEGER, bi REAL, bo REAL, t_end REAL);
+        CREATE TABLE res_site(res INTEGER, site TEXT, payloads INTEGER, requests INTEGER, first REAL, last REAL,
+          phase_rank INTEGER);""")
+    rank = "CASE p.phase " + " ".join(f"WHEN '{k}' THEN {v}" for k, v in nm.PHASE_RANK.items()) + " ELSE 0 END"
+    db.execute("""INSERT INTO act_ip_site SELECT i.ip, t.site, a.bucket, a.cat, a.phase, sum(a.requests), sum(a.groups),
+                  sum(a.bi), sum(a.bo), max(a.t_end) FROM act a JOIN srcset_ip x ON x.srcset = a.srcset
+                  JOIN ip i ON i.id = x.ip JOIN target t ON t.id = a.target GROUP BY 1, 2, 3, 4, 5""")
+    db.execute("CREATE INDEX act_ip_site_ip ON act_ip_site(ip)")
+    db.execute(f"""INSERT INTO res_site SELECT r.res, t.site, count(DISTINCT g.payload), sum(g.requests), min(g.t),
+                   max(g.t), max({rank}) FROM res_pay r JOIN grp g ON g.payload = r.payload
+                   JOIN payload p ON p.id = g.payload JOIN target t ON t.id = g.target GROUP BY 1, 2""")
+    # groups: members, then exact figures
+    kids = defaultdict(list)
+    for nid, par in db.execute("SELECT id, parent FROM src_node"):
+        kids[par].append(nid)
+    leaf_ip = dict(db.execute("SELECT id, ip FROM src_node WHERE kind = 'address'"))
+
+    def leaves(n, kd, leaf):
+        if n in leaf:
+            return [leaf[n]]
+        return [x for c in kd.get(n, ()) for x in leaves(c, kd, leaf)]
+    lv_ip = dict(db.execute("SELECT ip, level FROM src"))
+    rows = []
+    for nid, kind in db.execute("SELECT id, kind FROM src_node WHERE kind != 'address'").fetchall():
+        ips = leaves(nid, kids, leaf_ip)
+        sets = [r[0] for r in db.execute(f"SELECT DISTINCT x.srcset FROM srcset_ip x JOIN ip i ON i.id = x.ip "
+                                         f"WHERE i.ip IN (SELECT value FROM json_each(?))", (json.dumps(ips),))]
+        f = db.execute("SELECT count(DISTINCT g.payload), sum(g.requests), min(g.t), max(g.t) FROM grp g "
+                       "JOIN payload p ON p.id = g.payload WHERE p.attack = 1 AND g.srcset IN (SELECT value FROM json_each(?))",
+                       (json.dumps(sets),)).fetchone()
+        rows.append(("src", nid, f[0], f[1], f[2], f[3], max((lv_ip.get(i, 0) for i in ips), default=0), len(ips)))
+    kids = defaultdict(list)
+    for nid, par in db.execute("SELECT id, parent FROM site_node"):
+        kids[par].append(nid)
+    leaf_site = dict(db.execute("SELECT id, site FROM site_node WHERE kind = 'site'"))
+    lv_site = dict(db.execute("SELECT site, level FROM site"))
+    for nid, kind in db.execute("SELECT id, kind FROM site_node WHERE kind != 'site'").fetchall():
+        sites = leaves(nid, kids, leaf_site)
+        f = db.execute("SELECT count(DISTINCT g.payload), sum(g.requests), min(g.t), max(g.t) FROM grp g "
+                       "JOIN payload p ON p.id = g.payload JOIN target t ON t.id = g.target "
+                       "WHERE p.attack = 1 AND t.site IN (SELECT value FROM json_each(?))", (json.dumps(sites),)).fetchone()
+        rows.append(("site", nid, f[0], f[1], f[2], f[3], max((lv_site.get(x, 0) for x in sites), default=0), len(sites)))
+    db.executemany("INSERT INTO node_fig VALUES (?,?,?,?,?,?,?,?)", rows)
+    db.commit()
+    log(f"[{datetime.now():%H:%M:%S}] Ring map: {len(rows):,} groups, "
+        f"{db.execute('SELECT count(*) FROM act_ip_site').fetchone()[0]:,} activity rows, "
+        f"{db.execute('SELECT count(*) FROM res_site').fetchone()[0]:,} resource links")
+
+
+RING_TABLES = ("res", "res_pay", "src_node", "site_node", "node_fig", "act_ip_site", "res_site")
+
+
+def update(path, log=None):
+    """Add what a newer Voyager needs to an existing store (no rebuild): resources, groupings, ring figures."""
+    log = log or (lambda m: print(m, file=sys.stderr, flush=True))
+    db = sqlite3.connect(path)
+    db.executescript("PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF; PRAGMA cache_size=-262144;")
+    t0 = time.time()
+    resources(db, log)
+    groupings(db, log)
+    ring(db, log)
+    db.execute("INSERT OR REPLACE INTO meta VALUES ('ring', ?)", (json.dumps({"version": VERSION}),))
+    db.commit()
+    db.close()
+    log(f"Store updated in {(time.time() - t0) / 60:,.1f} min")
+
+
+def has_ring(path):
+    db = sqlite3.connect(f"file:{Path(path).resolve().as_posix()}?mode=ro", uri=True)
+    try:
+        return db.execute("SELECT 1 FROM meta WHERE key = 'ring'").fetchone() is not None
+    finally:
+        db.close()
+
+
 def _ts(rb, v):
     t = rb.parse_ts(v) if v else None
     return float(t) if t is not None else None
@@ -231,6 +527,10 @@ def build(analysis, out=None, requests=None, log=None, workers=None, batch=20000
     _payload_sizes(db)
     db.execute("ANALYZE")                  # the planner needs the statistics for the aggregate queries
     aggregates(db, log)
+    resources(db, log)
+    groupings(db, log)
+    ring(db, log)
+    db.execute("INSERT OR REPLACE INTO meta VALUES ('ring', ?)", (json.dumps({"version": VERSION}),))
     info = {"version": VERSION, "built": datetime.now().isoformat(timespec="seconds"), "analysis": src.name,
             "payloads": n_pay, "groups": n_grp, "targets": len(targets), "srcsets": len(srcsets)}
     db.executemany("INSERT INTO meta VALUES (?,?)", [("analysis_meta", json.dumps(meta, ensure_ascii=False)),
@@ -654,6 +954,8 @@ def main():
     b.add_argument("analysis")
     b.add_argument("-o", "--output")
     b.add_argument("--requests")
+    u = sub.add_parser("update", help="add what a newer Voyager needs to an existing store")
+    u.add_argument("store")
     q = sub.add_parser("query")
     q.add_argument("store")
     q.add_argument("sql")
@@ -661,6 +963,8 @@ def main():
     a = ap.parse_args()
     if a.cmd == "build":
         build(a.analysis, a.output, a.requests)
+    elif a.cmd == "update":
+        update(a.store)
     else:
         cols, rows, more = query(a.store, a.sql, limit=a.limit)
         print("\t".join(cols))

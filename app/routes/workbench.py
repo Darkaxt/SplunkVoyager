@@ -1,4 +1,5 @@
 """Investigations GUI: pages and JSON API for the network analysis and entity mapper modules."""
+import json
 import os
 from urllib.parse import urlsplit
 
@@ -94,6 +95,23 @@ def attack_map_api(slug, jid, what):
         if what == "summary":
             inv = wb.get_investigation_meta(slug)
             return jsonify(am.summary(nd, f"{inv.get('name') or slug} · {wb.job_title(slug, jid)}"))
+        if what == "summary2":
+            inv = wb.get_investigation_meta(slug)
+            try:
+                return jsonify(am.summary2(nd, f"{inv.get('name') or slug} · {wb.job_title(slug, jid)}"))
+            except LookupError as e:
+                return _err(e, 409)
+        if what == "act2" and request.method == "POST":
+            b = request.get_json(silent=True) or {}
+            return jsonify(am.act2(nd, b.get("src") or {}, b.get("site") or {}, b.get("paths") or []))
+        if what == "detail2" and request.method == "POST":
+            b = request.get_json(silent=True) or {}
+            return jsonify(am.detail2(nd, b.get("sel") or {}, _int(b.get("offset"), 0)))
+        if what == "db":
+            srcs = a.get("srcs")
+            return jsonify(am.db_detail(nd, a.get("host", ""), json.loads(srcs) if srcs else None))
+        if what == "update" and request.method == "POST":
+            return jsonify({"status": "started", "job": wb.start_store(slug, jid, update=True)})
         if what == "act":
             return jsonify(am.activity(nd, [x for x in (a.get("expanded") or "").split("\n") if x]))
         if what == "paths":

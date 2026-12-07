@@ -857,6 +857,22 @@ class EndToEndTest(unittest.TestCase):
             self.assertEqual(r["rows"], [[summ["totals"]["payloads"]]])
             self.assertEqual(c.post(api + "/sql", json={"sql": "DROP TABLE payload"}).status_code, 400)
             self.assertEqual(c.get(f"/api/inv/{inv['slug']}/network/nope/map/summary").status_code, 404)
+            # ring map: groups, what the payloads reached for, callback hosts
+            ring = c.get(api + "/summary2").get_json()
+            self.assertEqual({n["label"] for n in ring["nodes_src"] if n["kind"] == "address"}, {"203.0.113.7", "198.51.100.23", "192.0.2.200"})
+            kinds = {r["kind"] for r in ring["res"]}
+            self.assertTrue({"db_object", "file"} <= kinds, kinds)
+            self.assertIn("cb.attacker.example", {c_["host"] for c_ in ring["callbacks"]})
+            self.assertFalse(any("W1nter" in r["label"] for r in ring["res"]))          # passwords masked on the map
+            act2 = c.post(api + "/act2", json={"src": {"203.0.113.7": "A", "198.51.100.23": "B", "192.0.2.200": "B"},
+                                               "site": {"shop.example": "S", "app.example": "S", "files.example": "S"}}).get_json()
+            self.assertEqual({r[0] for r in act2}, {"A", "B"})
+            self.assertEqual(sum(r[6] for r in act2 if r[0] == "A"),
+                             c.post(api + "/detail2", json={"sel": {"srcs": ["203.0.113.7"]}}).get_json()["groups"])
+            users = next(r for r in ring["res"] if r["label"] == "users")
+            d2 = c.post(api + "/detail2", json={"sel": {"res": [int(users["id"][2:])]}}).get_json()
+            self.assertEqual(d2["payloads"], users["payloads"])
+
             # the copy that opens without Voyager: page + data script, every figure of the whole run
             import zipfile, base64, gzip as _gz
             z = am.export_zip(nd, "t", log=lambda m: None)
@@ -867,7 +883,9 @@ class EndToEndTest(unittest.TestCase):
             self.assertIn('<script src="attack_map.data.js"></script>', html)
             data = json.loads(_gz.decompress(base64.b64decode(js.split('"')[1])))
             self.assertEqual(data["summary"]["totals"], summ["totals"])
-            self.assertIn('["203.0.113.7","shop.example",""]', data["details"])
+            self.assertTrue(data["summary"]["nodes_src"])
+            self.assertIn("node:203.0.113.7", data["details"])
+            self.assertEqual(len(data["act"]), sum(1 for _ in __import__("sqlite3").connect(nd / "attack.db").execute("SELECT 1 FROM act_ip_site")))
             self.assertEqual(c.get(api + "/export", query_string={"status": 1}).get_json()["ready"], True)
             self.assertEqual(c.get(api + "/export").status_code, 200)
             self.assertEqual([s["value"] for s in got["entities"]["seeds"]], ["203.0.113.7"])

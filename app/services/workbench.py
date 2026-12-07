@@ -673,20 +673,25 @@ def start_map_export(slug, jid, title):
     return jid2
 
 
-def start_store(slug, jid):
-    """Build a run's attack store (runs analysed before the store existed)."""
+def start_store(slug, jid, update=False):
+    """Build a run's attack store (runs analysed before the store existed), or update one built by an earlier
+    version (update=True: resources, groupings and ring figures added, no rebuild)."""
     d = inv_dir(slug)
     nd = d / "network" / jid
     src = nd / "analysis.json" if (nd / "analysis.json").is_file() else nd / "analysis.json.gz"
-    if not src.is_file():
+    if update and (nd / "attack.db").is_file():
+        src = None
+    elif not src.is_file():
         raise ValueError("this run has no analysis yet")
     for j in (d / "jobs").glob("*"):
         jj = _read(j / "job.json", {}) or {}
         if (jj.get("meta") or {}).get("store") == jid and job_status(d, j.name, tail=0)["status"] in ("running", "waiting", "queued"):
             return j.name
     title = job_title(slug, jid)
+    argv = [PY, str(ROOT / "attack_store.py"), "update", str(nd / "attack.db")] if src is None \
+        else [PY, str(ROOT / "attack_store.py"), "build", str(src)]
     jid2 = _new_job(d, "reanalysis", f"Attack store: {title}",
-                    [{"name": "Attack store", "argv": [PY, str(ROOT / "attack_store.py"), "build", str(src)]}],
+                    [{"name": "Attack store" + (" update" if src is None else ""), "argv": argv}],
                     meta={"store": jid, "target": jid})
     _spawn(d / "jobs" / jid2)
     return jid2

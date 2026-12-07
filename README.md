@@ -92,21 +92,25 @@ instead of one per burst. Pulls started before keep their windows when resumed.
 is kept); *Remove all* removes every value, the graph and the auth report. Both ask for confirmation. Removing
 a job only removes its log.
 
-**Attack map.** *Open attack map* on a network run opens the map served by Voyager from the run's store, over
-every payload of the run: source addresses and the sites they attacked, arcs coloured by the furthest phase
-reached (or by attack type), an hourly view of attack types, playback with a live feed, and per source / site /
-path / arc the exact figures and the payloads in order (300 at a time). Sites expand into their paths (click the +
-or the *paths* switch). Levels (probing, enumeration, extraction, sustained) are rule-based, computed when the
-store is built over every payload, with the rules shown in the page; they describe what the payloads show, not
-whether an attack succeeded. The first 80 sources (by level, then payloads) are drawn one by one, the others
-together. Counters, attack types, phases and the timeline are the run's exact figures up to the cursor; arcs are
-drawn from activity per 5-minute bucket (1 hour when the run spans more than 3 days). *SQL* opens a read-only
-query box on the store (tables, views and examples listed; results as a table and CSV). A run analysed before the
-store existed offers to build it when the map opens. *Export* builds, as a job, a copy that opens without Voyager:
-`attack_map_export.zip` with `attack_map.html` and `attack_map.data.js` (the data, compressed, as a script: pages
-opened from disk may load scripts beside them but not fetch files). Unzip and open the HTML; keep both files
-together. The copy has every figure of the run; details for sources, sites and the 3,000 highest source → site
-pairs with their first 100 payloads; the live feed when the run has up to 50,000 request groups. No SQL in the copy.
+**Attack map.** *Open attack map* on a network run opens a ring map served by Voyager from the run's store,
+over every payload of the run:
+- outer ring: the addresses that sent attack payloads, and the hosts payloads called back to (arrows from the
+  site going out);
+- middle ring: your sites (and their paths);
+- inner ring: what the payloads reached for, from Payload Analyzer's analysis of each payload (database objects
+  and types, files, internal hosts and URLs, OS commands), and the database servers of the investigation's
+  authentication events when the entity mapper has them (arrows from attacking addresses that authenticated).
+
+Each ring opens its groups as space allows, the most serious first: addresses seen together in the same requests
+form a campaign, then networks (/24, /48), then addresses; sites follow the domain tree, then paths; the inner
+ring groups by kind; the least active of a level are drawn together as "N more". Double-click a group to open or
+close it, *fit* goes back to the automatic layout, *collapse* closes everything, Enter in the search box opens
+whatever matches. Nodes sit near the sites they touch, so arrows run inwards. Playback, the live feed, the
+timeline, levels (rule-based, computed over every payload), exact figures and payloads on click, the read-only
+*SQL* console and *Export* (a copy that opens without Voyager: `attack_map.html` + `attack_map.data.js`) work as
+before; passwords in URLs are masked on the map. The inner ring shows what payloads asked for, not that it was
+reached. A store built by an earlier version is updated in place (*Update the store* on the map, or
+`python attack_store.py update attack.db`).
 
 **Credentials in URLs.** The findings step also looks through every merged request (path and query string,
 decoded as many times as needed) for `scheme://user:password@host`, `Basic <base64>` values, and password,
