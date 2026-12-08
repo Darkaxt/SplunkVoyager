@@ -179,9 +179,17 @@ The owner chose 1, with SQLite wherever possible.
   token limited to its issues at the start of stage 4.
 - **Transport** (proven on the work laptop by the owner's XSoar pipeline, which posts the same way under
   AppLocker): plain `requests` to the GitHub REST API (`X-GitHub-Api-Version` header, `Authorization: Bearer`).
-  `api.github.com` is reachable only through the corporate proxy, which needs authentication. The proxy URL is
-  a setting (never in the repo); its user and password are asked once and kept DPAPI-encrypted under `data/`
-  (as the cookies are), dropped on a 407 and on request. The token is never in a URL or a log line.
+  `api.github.com` is reachable only through the corporate proxy, which needs authentication. The token is never
+  in a URL or a log line.
+- **Settings → Source reporting** (a new section of the existing Settings page) is where the owner configures it:
+  - target repo (`owner/name`);
+  - GitHub API token: paste-only; stored DPAPI-encrypted under `data/`; the page shows only "set" with
+    Replace and Clear, never the value;
+  - proxy URL, proxy user and proxy password (the password stored like the token, the user can stay empty to
+    use the Windows user); a 407 marks the proxy credentials as rejected on the page;
+  - "Test connection": one authenticated read of the repo through the proxy, showing the result;
+  - posting on/off (off until the owner turns it on) and the outbox with its "not posted" entries.
+  Nothing from this section is sent anywhere but the proxy and `api.github.com`, and none of it is in the repo.
 - **Dedup:** each issue carries a hidden marker with the sourcetype's pseudonym. Before posting, Voyager looks the
   marker up; an existing issue gets a comment (shape changed) or nothing (unchanged), never a duplicate.
 - **Rate limits:** a pause between creations, and 403/429 handled with `Retry-After`.
