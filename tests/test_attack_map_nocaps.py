@@ -1,0 +1,76 @@
+"""N3: the attack map reaches every injection point, resource, address and authentication event."""
+import csv
+import sqlite3
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+import attack_store  # noqa: E402
+from app.services import attack_map as am  # noqa: E402
+
+
+def make_store(nd, points=201, resources=61, ips=7):
+    """A small attack.db: one payload per path of s.example, all from one srcset of `ips` addresses."""
+    nd.mkdir(parents=True)
+    db = sqlite3.connect(nd / "attack.db")
+    db.executescript(attack_store.SCHEMA + attack_store.AGG_SCHEMA
+                     + "CREATE TABLE res(id INTEGER PRIMARY KEY, kind TEXT, value TEXT);"
+                       "CREATE TABLE res_pay(res INTEGER, payload INTEGER);")
+    db.executemany("INSERT INTO ip VALUES (?, ?)", [(i, f"10.0.0.{i}") for i in range(1, ips + 1)])
+    db.execute("INSERT INTO srcset VALUES (1, ?)", (ips,))
+    db.executemany("INSERT INTO srcset_ip VALUES (1, ?)", [(i,) for i in range(1, ips + 1)])
+    for i in range(1, points + 1):
+        db.execute("INSERT INTO target VALUES (?, 's.example', ?)", (i, f"/p{i}"))
+        db.execute("INSERT INTO payload (id, uid, cat, attack, phase, target, param, value, requests) "
+                   "VALUES (?, ?, 'sqli', 1, 'probing', ?, 'q', ?, 1)", (i, f"u{i}", i, f"' or {i}=1"))
+        db.execute("INSERT INTO grp (payload, target, t, requests, srcset, statuses) VALUES (?, ?, ?, 1, 1, '200')",
+                   (i, i, 1000 + i))
+    for i in range(1, resources + 1):
+        db.execute("INSERT INTO res VALUES (?, 'file', ?)", (i, f"/etc/f{i}"))
+        db.execute("INSERT INTO res_pay VALUES (?, ?)", (i, i))
+    db.commit()
+    db.close()
+
+
+class AttackMapNoCapsTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.nd = Path(self.tmp.name) / "inv" / "network" / "j1"
+        make_store(self.nd)
+
+    def test_every_point_and_resource(self):
+        d = am.detail2(self.nd, {"sites": ["s.example"]})
+        self.assertEqual(len(d["points"]), 201)
+        self.assertEqual(len(d["resources"]), 61)
+        self.assertEqual(len(am.detail(self.nd, {"site": "s.example"})["points"]), 201)
+
+    def test_every_address_of_a_payload(self):
+        row = am.detail2(self.nd, {"sites": ["s.example"]})["list"][0]
+        rest = am.srcset(self.nd, row["srcset"], len(row["srcs"]))
+        self.assertEqual(rest["total"], 7)
+        self.assertEqual(row["srcs"] + rest["ips"], [f"10.0.0.{i}" for i in range(1, 8)])
+
+    def test_every_auth_event_of_a_database(self):
+        ed = self.nd.parent.parent / "entities"
+        ed.mkdir()
+        with open(ed / "auth_events.csv", "w", encoding="utf-8-sig", newline="") as fh:
+            w = csv.writer(fh)
+            w.writerow(["time_utc", "kind", "result", "meaning", "account", "target_host", "src_ip", "src_host",
+                        "program", "sourcetype"])
+            for i in range(301):
+                w.writerow([f"2026-11-26 00:{i // 60:02d}:{i % 60:02d}", "logon", "invalid credentials", "bad",
+                            f"U{i % 31}", "dbh", f"10.1.0.{i % 31}", "", "", "oracle:audit:db"])
+        d = am.db_detail(self.nd, "dbh")
+        self.assertEqual(d["events"], 301)
+        self.assertEqual(len(d["accounts"]), 31)
+        self.assertEqual(len(d["sources"]), 31)
+        self.assertEqual(sum(e["count"] for e in d["list"]), 301)
+
+
+if __name__ == "__main__":
+    unittest.main()

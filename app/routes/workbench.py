@@ -147,6 +147,8 @@ def attack_map_api(slug, jid, what):
         if what == "detail":
             sel = {k: a.get(k) for k in ("src", "site", "path") if a.get(k) is not None}
             return jsonify(am.detail(nd, sel, _int(a.get("offset"), 0)))
+        if what == "srcset":
+            return jsonify(am.srcset(nd, _int(a.get("id"), 0), _int(a.get("offset"), 0)))
         if what == "feed":
             return jsonify(am.feed(nd, float(a.get("t0", 0)), float(a.get("t1", 0)), min(1000, _int(a.get("limit"), 120))))
         if what == "export":

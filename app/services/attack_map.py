@@ -183,7 +183,7 @@ def detail(nd, sel, offset=0):
         targets = db.execute("SELECT count(DISTINCT g.target) " + base, a).fetchone()[0]
         points = []
         for site_, path_, param, n_ in db.execute("SELECT t.site, t.path, p.param, count(DISTINCT g.payload) n " + base
-                                                 + " GROUP BY t.site, t.path, p.param ORDER BY n DESC LIMIT 200", a).fetchall():
+                                                 + " GROUP BY t.site, t.path, p.param ORDER BY n DESC", a).fetchall():
             pt = db.execute("SELECT in_order, trend FROM point WHERE site = ? AND path = ? AND param = ?",
                             (site_, path_, param)).fetchone()
             points.append({"key": f"{site_}{path_} ? {param or '-'}", "payloads": n_,
@@ -199,7 +199,7 @@ def detail(nd, sel, offset=0):
             pays.append({"id": r[0], "t": r[1], "n": r[2], "phase": r[3], "cat": r[4], "value": r[5], "param": r[6],
                          "target": r[7], "statuses": sorted({x for v in (r[8] or "").split(",") if v for x in [v]}),
                          "req_avg": r[9], "resp_avg": r[10], "resp_max": r[11], "resp_ratio": r[12],
-                         "srcs": ips, "nsrcs": nips})
+                         "srcs": ips, "nsrcs": nips, "srcset": r[13]})
         level, reasons = 0, []
         if sel.get("src") and sel.get("site"):
             row = (db.execute("SELECT level, reasons FROM pair_path WHERE ip = ? AND site = ? AND path = ?",
@@ -218,6 +218,18 @@ def detail(nd, sel, offset=0):
                 "bi": bi or 0, "bo": bo or 0, "phases": phases, "cats": cats, "statuses": statuses, "sources": srcs,
                 "targets": targets, "points": points, "list": pays, "offset": int(offset), "page": PAGE,
                 "level": level, "reasons": reasons}
+    finally:
+        db.close()
+
+
+def srcset(nd, sid, offset=0):
+    """The addresses of one source set, a page at a time (a payload row shows the first six and their number)."""
+    db = _db(store(nd))
+    try:
+        ips = [ip for (ip,) in db.execute("SELECT a.ip FROM srcset_ip x JOIN ip a ON a.id = x.ip WHERE x.srcset = ? "
+                                          f"ORDER BY a.ip LIMIT {PAGE} OFFSET ?", (int(sid), int(offset)))]
+        n = (db.execute("SELECT n FROM srcset WHERE id = ?", (int(sid),)).fetchone() or [0])[0]
+        return {"ips": ips, "total": n, "offset": int(offset), "page": PAGE}
     finally:
         db.close()
 
@@ -539,7 +551,7 @@ def detail2(nd, sel, offset=0):
         targets = db.execute("SELECT count(DISTINCT g.target) " + base, args).fetchone()[0]
         points = []
         for site_, path_, param, n_ in db.execute("SELECT t.site, t.path, p.param, count(DISTINCT g.payload) n " + base
-                                                 + " GROUP BY t.site, t.path, p.param ORDER BY n DESC LIMIT 100", args).fetchall():
+                                                 + " GROUP BY t.site, t.path, p.param ORDER BY n DESC", args).fetchall():
             pt = db.execute("SELECT in_order, trend FROM point WHERE site = ? AND path = ? AND param = ?",
                             (site_, path_, param)).fetchone()
             points.append({"key": f"{site_}{path_} ? {param or '-'}", "payloads": n_,
@@ -547,7 +559,7 @@ def detail2(nd, sel, offset=0):
         resources_ = [{"kind": k, "label": mask_secret(v), "payloads": n} for k, v, n in db.execute(
             "SELECT r.kind, r.value, count(DISTINCT g.payload) n FROM res_pay rp JOIN res r ON r.id = rp.res "
             "JOIN grp g ON g.payload = rp.payload JOIN payload p ON p.id = g.payload JOIN target t ON t.id = g.target "
-            "WHERE " + w + " GROUP BY r.id ORDER BY n DESC LIMIT 60", args)] if sel.get("res") is None else []
+            "WHERE " + w + " GROUP BY r.id ORDER BY n DESC", args)] if sel.get("res") is None else []
         pays = []
         for r in db.execute(
                 "SELECT p.id, min(g.t) ft, sum(g.requests), p.phase, p.cat, p.value, p.param, t.site || t.path, "
@@ -558,7 +570,8 @@ def detail2(nd, sel, offset=0):
             nips = db.execute("SELECT n FROM srcset WHERE id = ?", (r[13],)).fetchone()[0]
             pays.append({"id": r[0], "t": r[1], "n": r[2], "phase": r[3], "cat": r[4], "value": mask_secret(r[5]),
                          "param": r[6], "target": r[7], "statuses": sorted({x for v in (r[8] or "").split(",") if v for x in [v]}),
-                         "req_avg": r[9], "resp_avg": r[10], "resp_max": r[11], "resp_ratio": r[12], "srcs": ips, "nsrcs": nips})
+                         "req_avg": r[9], "resp_avg": r[10], "resp_max": r[11], "resp_ratio": r[12], "srcs": ips, "nsrcs": nips,
+                         "srcset": r[13]})
         return {"payloads": n_pay or 0, "requests": req or 0, "groups": groups or 0, "first": t0, "last": t1,
                 "bi": bi or 0, "bo": bo or 0, "phases": phases, "cats": cats, "statuses": statuses, "sources": srcs,
                 "targets": targets, "points": points, "resources": resources_, "list": pays, "offset": int(offset),
@@ -568,7 +581,8 @@ def detail2(nd, sel, offset=0):
 
 
 def db_detail(nd, host, srcs=None):
-    """A database server's authentication events from the entity mapper: per result, account and source."""
+    """A database server's authentication events from the entity mapper: per result, account and source, and every
+    event, identical ones (the time aside) on one row with their count, first and last time."""
     from collections import Counter
     ev = [e for e in _auth_events(nd) if (e.get("target_host") or e.get("host") or "").strip() == host
           and (srcs is None or (e.get("src_ip") or "") in srcs)]
@@ -578,10 +592,23 @@ def db_detail(nd, host, srcs=None):
         acc[e.get("account") or "-"] += 1
         src[(e.get("src_ip") or "-") + (" (" + e["src_host"] + ")" if e.get("src_host") else "")] += 1
     ts = sorted(e.get("time_utc") or "" for e in ev if e.get("time_utc"))
-    return {"events": len(ev), "results": res_.most_common(), "accounts": acc.most_common(30),
-            "sources": src.most_common(30), "first": ts[0] if ts else None, "last": ts[-1] if ts else None,
-            "list": [{k: e.get(k) for k in ("time_utc", "kind", "result", "meaning", "account", "src_ip", "src_host",
-                                            "program", "sourcetype")} for e in ev[:300]]}
+    rows = {}
+    for e in ev:
+        k = tuple(e.get(f) or "" for f in DB_EVENT_KEY)
+        r = rows.get(k)
+        if r is None:
+            r = rows[k] = dict(zip(DB_EVENT_KEY, k), count=0, first=None, last=None)
+        r["count"] += 1
+        t = e.get("time_utc") or None
+        if t:
+            r["first"] = t if r["first"] is None else min(r["first"], t)
+            r["last"] = t if r["last"] is None else max(r["last"], t)
+    return {"events": len(ev), "results": res_.most_common(), "accounts": acc.most_common(),
+            "sources": src.most_common(), "first": ts[0] if ts else None, "last": ts[-1] if ts else None,
+            "list": sorted(rows.values(), key=lambda r: (r["first"] or "", r["account"]))}
+
+
+DB_EVENT_KEY = ("kind", "result", "meaning", "account", "src_ip", "src_host", "program", "sourcetype")
 
 
 if __name__ == "__main__":

@@ -117,6 +117,7 @@ function server(base) {
   return {live: true, summary: () => get('/summary2'), act: cut => post('/act2', cut),
           paths: site => get('/paths', {site}), detail: (sel, offset) => post('/detail2', {sel, offset}),
           db: (host, srcs) => get('/db', srcs ? {host, srcs: JSON.stringify(srcs)} : {host}),
+          srcset: (id, offset) => get('/srcset', {id, offset}),
           feed: (t0, t1) => get('/feed', {t0, t1, limit: 400}), sql: q => post('/sql', {sql: q}), schema: () => get('/schema')};
 }
 // exported copy: activity per address and site embedded, aggregated here to whatever is open
@@ -131,6 +132,7 @@ function embedded(P) {
     paths: async () => ({paths: [], path_pairs: []}),
     detail: async (sel, offset, s) => (await P).details[s && s.type === 'node' ? 'node:' + s.id : 'arc:' + (s ? s.s + '\n' + s.t : '')] || null,
     db: async host => ((await P).dbs || {})[host] || null,
+    srcset: async (id, offset) => { const ips = ((await P).srcsets || {})[id] || []; return {ips: ips.slice(offset), total: ips.length, offset}; },
     feed: async (t0, t1) => ((await P).feed || []).filter(e => e.t > t0 && e.t <= t1)};
 }
 let D = null, PH, PHCOL = ['#3d9bff', '#f5b942', '#ff3b5c'], LVCOL = ['#3d9bff', '#f5b942', '#ff3b5c', '#ff2e88'], LVN = [];
@@ -697,7 +699,7 @@ async function select(s, more) {
       <dt>Results</dt><dd>${d.results.map(([k, v]) => `${esc(k)} ${v.toLocaleString()}`).join('<br>')}</dd>
       <dt>Accounts</dt><dd>${d.accounts.map(([k, v]) => `${esc(k)} ${v.toLocaleString()}`).join('<br>')}</dd>
       <dt>Sources</dt><dd>${d.sources.map(([k, v]) => `${esc(k)} ${v.toLocaleString()}`).join('<br>')}</dd></dl>
-      <table class="p"><tr><th>Time</th><th>Result</th><th>Account · source</th></tr>${d.list.map(e => `<tr><td class="muted">${esc(e.time_utc)}</td><td>${esc(e.result)}<br><span class="muted">${esc(e.meaning || '')}</span></td><td>${esc(e.account)}<br><span class="muted">${esc(e.src_ip)} ${esc(e.src_host || '')} ${esc(e.program || '')}</span></td></tr>`).join('')}</table>`;
+      <table class="p"><tr><th>Time</th><th>Result</th><th>Account · source</th></tr>${d.list.map(e => `<tr><td class="muted">${esc(e.first || '')}${e.count > 1 ? '<br>→ ' + esc(e.last || '') + '<br>' + e.count.toLocaleString() + ' events' : ''}</td><td>${esc(e.result)}<br><span class="muted">${esc(e.meaning || '')}</span></td><td>${esc(e.account)}<br><span class="muted">${esc(e.src_ip)} ${esc(e.src_host || '')} ${esc(e.program || '')}</span></td></tr>`).join('')}</table>`;
     $('#detc').innerHTML = h; wire(); return;
   }
   let d;
@@ -722,12 +724,19 @@ async function select(s, more) {
   h += `<h3>Payloads, in order</h3><table class="p"><tr><th>First seen</th><th>Phase</th><th>Payload</th></tr>` +
     selList.map(x => `<tr><td class="muted" style="white-space:nowrap">${fmt(x.t).slice(5)}<br>${x.n} req · ${esc((x.statuses || []).join(','))}${sizeTxt(x)}</td>
       <td><span class="ph" style="background:${PHCOL[PH[x.phase] ?? 0]}"></span>${esc(x.phase)}<br><span style="color:${catCol(x.cat)}">${esc(catLbl(x.cat))}</span></td>
-      <td><div class="v">${esc(x.value)}</div><div class="muted">${esc(x.target)}${x.param ? ' ? ' + esc(x.param) : ''} · ${esc(x.srcs.join(', '))}${x.nsrcs > x.srcs.length ? ` +${x.nsrcs - x.srcs.length}` : ''}</div></td></tr>`).join('') + '</table>';
+      <td><div class="v">${esc(x.value)}</div><div class="muted">${esc(x.target)}${x.param ? ' ? ' + esc(x.param) : ''} · <span class="ips">${esc(x.srcs.join(', '))}</span>${x.nsrcs > x.srcs.length ? ` <a href="#" class="moreips" data-i="${selList.indexOf(x)}">+${(x.nsrcs - x.srcs.length).toLocaleString()}</a>` : ''}</div></td></tr>`).join('') + '</table>';
   if (selList.length < d.payloads) h += `<div class="muted">${selList.length.toLocaleString()} of ${d.payloads.toLocaleString()} shown ${SRC.live ? '<button id="more">Next ' + d.page + '</button>' : ''}</div>`;
   h += `<div class="muted" style="margin-top:10px">Levels and the inner ring describe what the payloads show and ask for; they don't establish that an attack succeeded.</div>`;
   $('#detc').innerHTML = h; wire();
   const mb = $('#more'); if (mb) mb.onclick = () => { mb.disabled = true; select(s, true); };
 }
+// a payload row's other addresses, a page at a time
+$('#detc').addEventListener('click', async e => { const a = e.target.closest('.moreips'); if (!a) return; e.preventDefault();
+  const x = selList[+a.dataset.i]; if (!x || a.dataset.busy) return; a.dataset.busy = 1;
+  try { const r = await SRC.srcset(x.srcset, x.srcs.length); x.srcs = x.srcs.concat(r.ips);
+    a.previousElementSibling.textContent = x.srcs.join(', ');
+    if (x.srcs.length < x.nsrcs && r.ips.length) { a.textContent = '+' + (x.nsrcs - x.srcs.length).toLocaleString(); delete a.dataset.busy; } else a.remove(); }
+  catch (err) { a.textContent = 'could not load: ' + err.message; } });
 $('#detx').onclick = () => { sel = null; $('#det').style.display = 'none'; $('#feedbox').style.visibility = ''; layout(); };
 $('#aboutb').onclick = () => { const a = $('#about'); a.style.display = a.style.display === 'block' ? 'none' : 'block'; };
 // search: Enter opens the groups holding what matches
