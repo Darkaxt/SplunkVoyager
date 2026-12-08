@@ -52,6 +52,13 @@ class AccessTokenTest(unittest.TestCase):
         self.assertIn("Reinstall the userscript", r.get_json()["message"])
         self.assertEqual(c.get("/api/settings", headers={"X-Voyager-Token": self.token}).status_code, 200)
 
+    def test_account_switch_is_not_a_get(self):
+        """A cross-site link must not switch the account: the switch is a POST, which needs the token."""
+        c = self.app.test_client()
+        self.assertEqual(c.get("/set_active_session/1").status_code, 405)
+        self.assertEqual(c.post("/set_active_session/1").status_code, 403)
+        self.assertEqual(c.post("/set_active_session/1", headers={"X-Voyager-Token": self.token}).status_code, 302)
+
     def test_page_flow(self):
         c = self.app.test_client()
         page = c.get("/settings")
