@@ -25,6 +25,7 @@ DEFAULTS = {
     "max_jobs": 2,              # Splunk searches per module running at once
     "auto_update": "apply",     # apply: install new versions from GitHub and restart | check: only show them | off
     "update_interval": 30,      # minutes between checks
+    "update_require_signed": False,  # only install a new version whose commit `git verify-commit` accepts
     "blocklist": None,          # text, see blocklist.py (None = its default list)
     "blocklist_single_label": True,
 }

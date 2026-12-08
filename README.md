@@ -50,6 +50,11 @@ shows a terminal dashboard (`python run.py --help` for options). Then:
 fast-forward `git pull` and restarts itself; running jobs are not interrupted. Settings → Updates switches this
 to "only tell me" or off. Only a clean clone is updated (local edits to the app's files block it), and a version
 that fails to start is rolled back and skipped. `--no-supervisor` runs the server without restarts.
+When a new version changes `requirements.lock`, the updater installs its dependencies with
+`pip install --require-hashes -r requirements.lock`: only the exact files whose sha256 the lock lists. To accept
+only versions whose commit carries a signature that `git verify-commit` accepts (a key you trust in your GnuPG
+or SSH allowed-signers setup), set `"update_require_signed": true` in `data/settings.json` (off by default); an
+unsigned or untrusted version is then not installed, and the log and Settings → Updates say why.
 
 For long runs, open one Splunk tab with `#voyager` at the end of its URL: it becomes the keep-alive tab and
 reloads itself when Splunk ends the session, so the exports continue on their own. While an export runs, Voyager
@@ -239,6 +244,7 @@ with the new range. Each script has `--help`. The command-line tools use the def
 | `run.py`, `app/`, `monitors/` | web app and terminal dashboard |
 | `jobrun.py` | runs one job's steps, detached from the web app |
 | `updater.py` | update check, fast-forward and rollback used by `run.py` |
+| `requirements.lock`, `tools/lock_requirements.py` | hash-pinned dependencies the updater installs, and its generator |
 | `cookie_crypt.py` | session cookies at rest: DPAPI on Windows, owner-only files elsewhere |
 | `splunk_export.py` | resumable, windowed Splunk export |
 | `network_feed.py` | query builder, window merge and findings between the export and Payload Analyzer |
@@ -264,6 +270,10 @@ with the new range. Each script has `--help`. The command-line tools use the def
   are stored in plaintext in files only your user can read (mode 600): anyone with your account or root can use
   them. Cookies stored by an earlier version are encrypted on the next start, and its dated cookie copies in
   `data/cookies/` are deleted (the log says how many).
+- Updates install dependencies only from `requirements.lock` (every package, transitively, pinned with the
+  sha256 of each of its files on PyPI). After changing `requirements.txt`, install it in the venv and regenerate
+  the lock with `venv\Scripts\python tools\lock_requirements.py` (it reads the installed versions and PyPI's
+  JSON API, and installs nothing); commit both files. `update_require_signed` is described under Updates.
 - Investigation folders contain raw log data and decoded payloads. Keep them where your organisation's data rules
   allow; `pivot_graph.py build --sanitize` and `payload_analyzer.py sanitize` produce shareable versions.
 - Reports describe what the logs contain; they don't establish that an attack succeeded.
