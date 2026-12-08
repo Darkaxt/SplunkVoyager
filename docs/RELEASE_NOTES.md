@@ -1,5 +1,40 @@
 # Release notes
 
+## Release 3 (2026-12-08): source reporting
+
+Maturation stage 4 complete (`docs/MATURATION.md`, requirements Q1-Q7 and U1).
+**Nothing is sent until you turn posting on** in Settings.
+
+### Do this after updating
+
+Nothing is required. No stored data is migrated: investigations, jobs, settings and `data/sources/sources.db`
+keep their format, and new settings take their defaults. To post source reports, in **Settings, Source
+reporting**:
+1. Set the repository (`owner/name`, the private shapes repository) and paste the GitHub token (Issues read and
+   write on that repository only). It is stored encrypted for your Windows user and never shown again.
+2. If GitHub is reached through a proxy: its address (`http://host:port`), its user and, pasted, its password
+   (the proxy's own account, Basic authentication).
+3. **Test connection**, then turn **Post reports** on.
+
+### New
+
+- **Splunk profiler** (Sources page, and on its own once a week while you are signed in to Splunk): lists the
+  sourcetypes of the last 24 hours and samples 1,000 events of each one not profiled in the last 7 days (a
+  setting), unparsed ones first. One search at a time, within the search-disk margin of Settings; each
+  search's results are deleted as soon as they are read.
+- **Posting**: when on, the profiler and "Analyse log structure" post their pending reports when they finish,
+  and **Post pending now** on the Sources page does it at once. One issue per source, found again by a hidden
+  marker; a changed shape becomes a comment, an unchanged one sends nothing. Long reports are split across
+  comments, never cut. GitHub's rate limits are respected (a pause between new issues; waits up to 15
+  minutes when asked, longer leaves the rest for the next run). A failed post leaves the report pending, with
+  the reason, and never fails the job. An issue deleted on GitHub is made again. The token and the proxy
+  password never appear in addresses, logs or job details.
+- **Coverage page**: how many of the events the transforms read a real parser understood, per run and over
+  the last 20 runs (weighted by events), against the target of Settings (70% by default), and the sourcetypes
+  with the most unparsed events. The shared graph waits for that target.
+- Settings, Source reporting: repository, token, proxy, posting switch, coverage target, re-profile days and
+  extra generic key words for the anonymiser.
+
 ## Release 2.1 (2026-12-08): log structure of an investigation
 
 First part of maturation stage 4, source reporting (`docs/MATURATION.md`, requirements Q2, Q3, Q7 and U1).

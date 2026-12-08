@@ -254,7 +254,7 @@ of the active stage is in `docs/plans/`.
 | 1 | COMPLETE (2026-12-08) | R1-R9 | 0 | 0 | See "Stage 1 evidence" below |
 | 2 | COMPLETE (2026-12-08) | S1-S5 | 0 | 0 | See "Stage 2 evidence" below |
 | 3 | COMPLETE (2026-12-08) | G1-G8, U1 (Stage 3 scope) | 0 | 1 (U1 versions of investigation and job JSON, Stage 5) | See "Stage 3 evidence" below |
-| 4 | ACTIVE (2026-12-08) | Q2, Q3, Q7 (Release 2.1) | 0 | 0 | Plan: `docs/plans/2026-12-08-stage4-source-reporting.md`; see "Stage 4 evidence" below |
+| 4 | COMPLETE (2026-12-08) | Q1-Q7, U1 (Stage 4 scope) | 0 | 1 (U1 versions of investigation and job JSON, Stage 5, carried from Stage 3) | **Release 2.1**, **Release 3**; see "Stage 4 evidence" below |
 | 5 | planned | | | | |
 | 6 | planned | | | | |
 | 7 | planned | | | | |
@@ -442,3 +442,35 @@ leak, the CRLF log tail, cached manifest counts, polling only while visible, and
   locally; Discard worked.
 - Whole-branch review: 3 Important findings fixed by test (Windows XML false blocks, unbounded keys, value table
   on C:), 6 minors deferred in the plan ledger. Q1, Q4-Q6 and the rest of U1 remain for Release 3.
+
+### Stage 4 evidence (Release 3 part, 2026-12-08)
+
+- Q1 profiler: `tests/test_sources_profiler.py` against mock Splunk (inventory, unparsed first, refresh skip,
+  quota margin passed to the exporter, results deleted, app job and weekly tick, route needs the token).
+- Q5 settings and secrets: `tests/test_sources_settings.py` (DPAPI store, secrets never returned by a route or
+  page, proxy URL without credentials, Test connection through an authenticated proxy).
+- Q4 posting: `tests/test_sources_github.py` against a mock GitHub with a Basic-auth forward proxy: new issue
+  then comment, marker dedup, a 170,000-character body split and joined back exactly, Retry-After within and
+  over the 900 s cap, the pause between creations, 407, an unreachable proxy, a reply echoing the token (no
+  secret in the outbox, reasons or logs), the jobs posting only with `--post`, a failed post leaving the job
+  done; after the review, a deleted issue, a half-done post and a shape refreshed during a post.
+- Q6 coverage: `tests/test_sources_coverage.py` (event weighting, last runs, ranking with and without
+  per-sourcetype parsed counts, empty install, unreadable databases) and the `/coverage` route.
+- U1: no stored format changed. `secrets.json` is versioned and refuses a newer version; new settings have
+  defaults; window summaries gain an optional `parsed_sourcetypes` that older readers ignore and the coverage
+  page does without. The deferral of investigation and job JSON versions to Stage 5 stands.
+- Full suite (pipeline gate): 309 passed, 1221 subtests. Real `data/` unchanged before and after.
+- G8 (pipeline ticket 009ed581): 200,000 events in 65.1 s; server 55.8 MiB at start, 78.4 MiB idle; job peak
+  218.9 MiB; total peak 275.1 MiB (target met, as at Stage 3). A first run read 247 MiB at start because the
+  tool counted its own process, which holds the mock's events, as the server when given `--scratch`; fixed.
+- Browser check on the isolated copy: Settings' Source reporting section (Release 3 Task 5), the Sources page
+  with the outbox and "Post pending now" disabled while posting is off, and the Coverage page empty state.
+  "Profile sources now" and "Test connection" were not clicked: they would contact the configured hosts.
+- Whole-branch review (one agent over ca65ac5..b8d9f5e): 0 Critical. Fixed by test: a deleted issue stopping
+  every later post, a half-done post making a duplicate issue, a shape refreshed during a post marked posted
+  unsent, and the "Post reviewed reports" label (there is no review step). Deferred minors in the plan ledger:
+  403 secondary limits without headers read as a permission error, `/api/sources/test` 500 on a newer
+  `secrets.json`, `tstats` for the inventory, a failed post un-blocking a refreshed entry until the next run.
+- Refactoring assessment: `github.py` replaced the Task 5 urllib client instead of keeping two; the profiler
+  and the structure job share the shape, anonymiser and posting code. Job-state helpers remain for A2 (Stage
+  5). No consolidation stage is needed.
