@@ -915,7 +915,7 @@ def start_profiler():
         raise ValueError("no Splunk instance in Settings")
     argv = [PY, str(ROOT / "voyager" / "sources" / "profiler.py"), "--data-dir", str(sources_data_dir()),
             "--inv-root", str(INV_ROOT), "--quota-mb", str(int(s.get("splunk_quota_mb") or 0)),
-            "--refresh-days", str(PROFILE_REFRESH_DAYS), f"--key-words={s.get('shape_key_words') or ''}",
+            "--refresh-days", str(s.get("profile_refresh_days") or PROFILE_REFRESH_DAYS), f"--key-words={s.get('shape_key_words') or ''}",
             "--base", inst["base"], "--locale", inst.get("locale") or "en-US"]
     if inst.get("app"):
         argv += ["--app", inst["app"]]
@@ -934,7 +934,8 @@ def profiler_tick(active=None):
     if active is None:
         from app.models.database import Session
         active = bool(Session.get_all_active())
-    if not active or time.time() - last_inventory(sources_data_dir()) < PROFILE_REFRESH_DAYS * 86400:
+    days = voyager_settings.load().get("profile_refresh_days") or PROFILE_REFRESH_DAYS
+    if not active or time.time() - last_inventory(sources_data_dir()) < days * 86400:
         return None
     try:
         return start_profiler()
