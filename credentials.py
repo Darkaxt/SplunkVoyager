@@ -33,7 +33,6 @@ NOT_SECRET = re.compile(r"csrf|xsrf|authenticity|captcha|nonce|^state$|page|next
 USER_NAME = re.compile(r"^(user(name|_?id)?|login|email|e-mail|mail|uid|usr|account|acct|u)$", re.I)
 PLACEHOLDER = re.compile(r"^(|null|none|nil|undefined|true|false|0|-|[*•x.]+|\{\{?.*\}\}?|\$\{.*\}|\$\w+|%s|<.*>|\[.*\])$", re.I)
 KIND_ORDER = {"url-credentials": 0, "basic-auth": 1, "password": 2, "token": 3}
-MAX_IN_REPORT = 5000
 
 
 def decode(s, plus=True):
@@ -213,7 +212,7 @@ def summary(creds, attack_sources=()):
              "masked": mask(a["secret"]), "length": len(a["secret"]),
              "fingerprint": hashlib.sha256(a["secret"].encode("utf-8", "surrogatepass")).hexdigest()[:12],
              "requests": a["requests"], "status": a["status"], "sources": len(a["src"]),
-             "attack_sources": sorted(att & set(a["src"]))[:20], "first": a["first"], "last": a["last"],
+             "attack_sources": sorted(att & set(a["src"])), "first": a["first"], "last": a["last"],
              "same_secret": a["same_secret"]} for a in creds]
 
 
@@ -254,20 +253,21 @@ const mask=s=>s.length<=3?'•'.repeat(Math.max(s.length,3)):s[0]+'•'.repeat(M
 const sec=b=>{const v=dec(b);return `<span class="sec mono" data-b="${b}" title="Click to decode (${v.length} characters); click again to mask">${esc(mask(v))}</span>`;};
 const KIND={'url-credentials':'URL credentials','basic-auth':'Basic auth','password':'password parameter','token':'token / key parameter'};
 const host=document.getElementById('cred'), A=new Set(D.attack_sources);
-let all=false;
+let all=false; const openSrc=new Set();
 function draw(){
   const rows=all?D.items:D.items.slice(0,200);
   host.innerHTML=`<table><tr><th>Kind</th><th>Site and path</th><th>Parameter</th><th>User</th><th>Secret</th><th>Requests</th><th>Status</th><th>Sources</th><th>First seen</th><th>Last seen</th></tr>
   ${rows.map(a=>`<tr><td><span class="kind">${esc(KIND[a.kind]||a.kind)}</span>${a.same_secret?`<br><span class="ev">same secret in ${a.same_secret} other row(s)</span>`:''}</td>
    <td class="mono">${esc(a.site)}${esc(a.path)}</td><td class="mono">${esc(a.param)}</td><td class="mono">${esc(a.user)}</td><td>${sec(a.s)}</td>
    <td class="n">${a.requests.toLocaleString()}</td><td class="mono">${esc(a.status.join(', '))}</td>
-   <td class="mono">${a.src.slice(0,5).map(s=>esc(s)+(A.has(s)?' <span class="att" title="also an attack source in this report">attack source</span>':'')).join('<br>')}${a.src.length>5?`<br><span class="ev">+${a.src.length-5} more</span>`:''}</td>
+   <td class="mono">${(openSrc.has(a)?a.src:a.src.slice(0,5)).map(s=>esc(s)+(A.has(s)?' <span class="att" title="also an attack source in this report">attack source</span>':'')).join('<br>')}${a.src.length>5&&!openSrc.has(a)?`<br><span class="ev cr-src" data-i="${D.items.indexOf(a)}" style="cursor:pointer">+${a.src.length-5} more</span>`:''}</td>
    <td class="mono">${esc(a.first||'')}</td><td class="mono">${esc(a.last||'')}</td></tr>
    <tr><td></td><td colspan="9" class="mono ev">Evidence: ${a.ev.map(p=>typeof p==='string'?esc(p):sec(p.h)).join('')}</td></tr>`).join('')}</table>
   ${D.items.length>200?`<div class="cr-more"><button id="cred-all">${all?'Show the first 200':'Show all '+D.items.length.toLocaleString()}</button></div>`:''}`;
 }
 document.addEventListener('click',e=>{
   if(e.target.id==='cred-all'){all=!all;draw();return;}
+  if(e.target.classList&&e.target.classList.contains('cr-src')){openSrc.add(D.items[+e.target.dataset.i]);draw();return;}
   const s=e.target.closest('.sec'); if(!s) return;
   e.preventDefault(); e.stopPropagation();
   const v=dec(s.dataset.b); s.classList.toggle('open'); s.textContent=s.classList.contains('open')?v:mask(v);
@@ -306,9 +306,9 @@ if(F.length){
 def report_section(creds, attack_sources=(), total_rows=None):
     """HTML pieces for the report: nav link, section (with the data, base64-encoded JSON), style and script."""
     items = [{"kind": a["kind"], "site": a["site"], "path": a["path"], "param": a["param"], "user": a["user"],
-              "s": _b64(a["secret"]), "requests": a["requests"], "status": a["status"], "src": a["src"][:50],
+              "s": _b64(a["secret"]), "requests": a["requests"], "status": a["status"], "src": a["src"],
               "first": a["first"], "last": a["last"], "same_secret": a["same_secret"], "ev": a["evidence"]}
-             for a in creds[:MAX_IN_REPORT]]
+             for a in creds]
     # every form a secret can take in the rest of the report (Payload Analyzer's sections show the payloads as
     # sent or decoded): the page masks them wherever they are displayed; shorter than 4 characters are left
     forms = set()
@@ -328,8 +328,6 @@ def report_section(creds, attack_sources=(), total_rows=None):
     note = (f"{len(creds):,} credential(s) seen in request URLs (path or query string){': ' + by if by else ''}. "
             "Values are masked and stored encoded in this page: click a value to decode it, click again to mask it. "
             "Requests, status codes and sources are those of the request groups the value appears in.")
-    if len(creds) > MAX_IN_REPORT:
-        note += f" The {MAX_IN_REPORT:,} first are listed here; all are in credentials.jsonl."
     if not creds:
         note = "No credentials seen in the request URLs (path or query string)."
     section = (f'<section id="s-cred"><h2>Credentials in URLs</h2><p class="cr-note">{html.escape(note)}</p>'
