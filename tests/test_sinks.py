@@ -220,5 +220,36 @@ class RouteTest(unittest.TestCase):
         self.assertTrue(all(c.data_type != "f" for row in ws.iter_rows() for c in row))
 
 
+class PayloadReportTest(unittest.TestCase):
+    """The vendored Payload Analyzer report: its data travels base64-encoded in an octet-stream block and is
+    rendered with textContent, so hostile values in any field stay data."""
+
+    def test_hostile_values_stay_inside_the_data_block(self):
+        sys.path.insert(0, str(ROOT / "payload_analyzer"))
+        import report_builder
+        units = []
+        for i, h in enumerate(HOSTILE):
+            units.append({
+                "unit_id": f"unit_h{i}", "parameter_name": h, "effective_category": "xss",
+                "first_seen": "2026-01-01 10:00:00 UTC", "last_seen": "2026-01-01 10:00:00 UTC",
+                "final_decoded_value": h,
+                "occurrences": [{"target": {"site": h, "uri_path": "/" + h}, "source_jsonl_line": 1,
+                                 "activity": {"source_ips": ["192.0.2.7"], "first_seen": "2026-01-01 10:00:00 UTC",
+                                              "request_count": 1, "statuses": [h]}}],
+                "analysis": {"category": "xss", "rule_ids": ["xss.synthetic"], "summary": h, "techniques": [],
+                             "artifacts": {"urls": [], "hosts": [], "file_paths": [], "db_objects": [],
+                                           "functions": [], "commands": []},
+                             "shell_segments": [], "dbms_hint": None}})
+        rep = {"meta": {"generated_at": "2026-01-01T00:00:00+00:00", "units_total": len(units)},
+               "units": units, "series": []}
+        page = report_builder.render(report_builder.build_model(rep))
+        self.assertEqual(len(re.findall(r"</script", page, re.I)), 2)      # only the data block and the code
+        self.assertEqual(len(re.findall(r"<script", page, re.I)), 2)
+        for h in HOSTILE:
+            if len(h) > 6:
+                self.assertNotIn(h, page)
+        self.assertIn("Content-Security-Policy", page)
+
+
 if __name__ == "__main__":
     unittest.main()
