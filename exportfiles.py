@@ -33,10 +33,11 @@ class Part:
                 return open(self._path, encoding=encoding, newline=newline)
             self._zip = self._path + ".zip"      # compressed since it was listed
         z = zipfile.ZipFile(self._zip)
-        raw = z.open(self.name)
-        stream = io.TextIOWrapper(raw, encoding=encoding, newline=newline)
-        stream._voyager_zip = z          # keep the archive open as long as the stream
-        return stream
+        try:
+            raw = z.open(self.name)
+        finally:
+            z.close()     # the member keeps the file open until the stream closes; then the handle goes too
+        return io.TextIOWrapper(raw, encoding=encoding, newline=newline)
 
 
 def _part_zips(folder, ext):

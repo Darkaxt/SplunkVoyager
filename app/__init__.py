@@ -4,7 +4,7 @@ import voyager_settings
 import threading
 import json
 
-from app.config import SECRET_KEY, logger
+from app.config import SECRET_KEY, HOST, logger
 from app.models.database import init_db, QueryDefinition, QueryExecution, Session, Cookie
 from app.services.session import restore_active_sessions
 from app.routes.api import api_bp
@@ -203,6 +203,9 @@ def trigger_auto_rerun(definition):
         # Mark as failed as we cannot recover or rerun
         QueryDefinition.update_status(query_id, 'failed', {"error": "Recovery failed: SID invalid/missing and no active user session found for auto-rerun"})
 
+LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
+
+
 def _origin_of(url):
     p = urlsplit(url or "")
     return f"{p.scheme}://{p.netloc}".lower() if p.scheme and p.netloc else ""
@@ -217,8 +220,14 @@ def install_origin_guard(app):
     """
     COOKIE_PATHS = ("/api/receive_cookies",)
 
+    loopback = HOST in LOOPBACK_HOSTS
+
     @app.before_request
     def _guard():
+        # DNS rebinding: a page on evil.example that re-resolves its name to 127.0.0.1 is "same-origin" with this
+        # app as far as the browser knows. On a local-only bind, accept only requests addressed to a loopback name.
+        if loopback and (urlsplit("//" + (request.host or "")).hostname or "").lower() not in LOOPBACK_HOSTS:
+            return jsonify({"status": "error", "message": "unexpected Host header refused"}), 403
         origin = (request.headers.get("Origin") or "").lower()
         if not origin:
             return None     # same-origin GETs, the exporter, curl: no Origin header

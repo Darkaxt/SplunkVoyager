@@ -162,7 +162,8 @@ def _tail(path, n):
                 fh.seek(end - size)
                 data = fh.read(size) + data
                 end -= size
-        return "".join(data.decode("utf-8", errors="replace").splitlines(keepends=True)[-n:])
+        text = data.decode("utf-8", errors="replace").replace("\r\n", "\n")   # logs written in text mode on Windows
+        return "".join(text.splitlines(keepends=True)[-n:])
     except OSError:
         return ""
 

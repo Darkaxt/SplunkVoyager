@@ -22,6 +22,14 @@ import network_feed  # noqa: E402
 import exportfiles  # noqa: E402
 
 
+
+def _count_rows(db_path, table):
+    """Rows of a table, with the connection closed at once (an open one keeps the file locked on Windows)."""
+    import contextlib, sqlite3
+    with contextlib.closing(sqlite3.connect(db_path)) as db:
+        return db.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
+
+
 class NetworkFeedTest(unittest.TestCase):
     def test_query_maps_fields_and_keeps_extraction(self):
         spl = network_feed.build_query("index=web", '| rex field=uri "(?<uri_path>[^?]*)"', {"site": "host", "src": "clientip"})
@@ -299,6 +307,13 @@ class WebAppTest(unittest.TestCase):
                                                               "Access-Control-Request-Method": "POST"})
         self.assertEqual(pre.headers.get("Access-Control-Allow-Origin"), "https://splunk.example.com")
         self.assertIsNone(self.c.options("/api/receive_cookies", headers=evil).headers.get("Access-Control-Allow-Origin"))
+        # DNS rebinding: evil.example resolved to 127.0.0.1 is same-origin to the browser; its Host header gives it away
+        for host in ("evil.example:8080", "evil.example"):
+            rebound = {"Host": host, "Origin": f"http://{host}"}
+            self.assertEqual(self.c.get("/api/sessions/active", headers=rebound).status_code, 403)
+            self.assertEqual(self.c.post("/api/inv", json={"name": "x", "earliest": "-1d"}, headers=rebound).status_code, 403)
+        for host in ("localhost:8080", "127.0.0.1:8080", "[::1]:8080"):
+            self.assertNotEqual(self.c.get("/api/sessions/active", headers={"Host": host}).status_code, 403)
 
     def test_files_stay_inside_investigation(self):
         from app.services import workbench as wb
@@ -367,6 +382,33 @@ class ExportFilesTest(unittest.TestCase):
             self.assertEqual(sorted(ps), ["part-0001.jsonl", "part-0002.jsonl", "part-0003.jsonl", "part-0004.jsonl"])
             with ps["part-0001.jsonl"].open() as fh:
                 self.assertEqual(json.loads(fh.readline())["n"], 1)
+            (d / "part-0001.jsonl.zip").unlink()               # closing the stream released the archive (Windows)
+
+    def test_short_download_is_noted(self):
+        """A page that comes back empty before the job's count is reached leaves a note, not a silent gap."""
+        import splunk_export
+
+        class Page:
+            def __init__(self, rows):
+                self.rows = rows
+                self.content = b""
+
+            def json(self):
+                return {"results": self.rows}
+
+        class Sp:
+            def results_page(self, sid, app, offset, count, fmt, endpoint):
+                return Page([{"n": i} for i in range(offset, min(offset + count, 5))])   # 5 of the 10 announced
+
+        with tempfile.TemporaryDirectory() as d:
+            notes = []
+            with unittest.mock.patch.object(splunk_export, "log", lambda m: None):
+                got = splunk_export.download_job(Sp(), "sid1", "search", {"resultCount": 10, "reportSearch": "x"},
+                                                 Path(d, "part.jsonl"), "jsonl", 3, quiet=True, notes=notes)
+            self.assertEqual(got, 5)
+            self.assertEqual(len(Path(d, "part.jsonl").read_text().splitlines()), 5)
+            self.assertEqual(len(notes), 1)
+            self.assertIn("5 of 10", notes[0])
 
     def test_only_finished_windows_and_one_packer_at_a_time(self):
         import exportfiles
@@ -494,6 +536,9 @@ class JobLockTest(unittest.TestCase):
                 self.assertEqual(json.loads((jd / "job.json").read_text())["status"], "stopped")
             finally:
                 other.kill()
+                other.wait()
+                if "j" in locals():
+                    j.log.close()       # the runner's log stays open for its whole life; close it before cleanup
 
 
 class UpdaterTest(unittest.TestCase):
@@ -885,7 +930,7 @@ class EndToEndTest(unittest.TestCase):
             self.assertEqual(data["summary"]["totals"], summ["totals"])
             self.assertTrue(data["summary"]["nodes_src"])
             self.assertIn("node:203.0.113.7", data["details"])
-            self.assertEqual(len(data["act"]), sum(1 for _ in __import__("sqlite3").connect(nd / "attack.db").execute("SELECT 1 FROM act_ip_site")))
+            self.assertEqual(len(data["act"]), _count_rows(nd / "attack.db", "act_ip_site"))
             self.assertEqual(c.get(api + "/export", query_string={"status": 1}).get_json()["ready"], True)
             self.assertEqual(c.get(api + "/export").status_code, 200)
             self.assertEqual([s["value"] for s in got["entities"]["seeds"]], ["203.0.113.7"])

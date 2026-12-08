@@ -154,10 +154,9 @@ def session_status():
                   session['is_active'] = False
 
 
-    # Add cookies if session exists
-    if session:
-        session['cookies'] = Cookie.get_for_session(session['id'])
-    else: # Should be covered by 404 above, but defensively:
+    # The session's cookies stay on the server: no page needs them, and anything that can read this
+    # response (a rebinding page, a local process) could take over the Splunk session with them.
+    if not session:  # Should be covered by 404 above, but defensively:
          return jsonify({'status': 'error', 'message': f'Session logic error for {domain}'}), 500
 
 
@@ -899,8 +898,15 @@ def refresh_query_status(definition_id):
         if is_done:
             # Job is complete, get the results
             logger.info(f"Refresh: Job {sid} is complete, fetching results")
-            success, results, error = get_all_job_results(cookies, sid)
-            
+            success, sid_valid, results, error = get_all_job_results(cookies, sid)
+
+            if not sid_valid:
+                QueryDefinition.update_status(definition_id, 'failed', {'error': error or 'Splunk job expired'})
+                return jsonify({
+                    'status': 'error',
+                    'message': f'The Splunk job expired before its results were read; run the query again. ({error})',
+                    'query_status': 'failed'
+                }), 410
             if success:
                 # Update the definition with results
                 QueryDefinition.update_status(definition_id, 'completed', results)

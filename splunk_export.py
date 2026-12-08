@@ -439,9 +439,10 @@ def page_has_rows(resp, fmt):
         return False
 
 
-def download_job(sp, sid, app, content, out, fmt, page_size, start_offset=0, quiet=False):
+def download_job(sp, sid, app, content, out, fmt, page_size, start_offset=0, quiet=False, notes=None):
     """Page through a finished job until an empty page. Returns records written in total.
-    Job counts are only a hint: they can be 0 on odd jobs while data still exists."""
+    Job counts are only a hint: they can be 0 on odd jobs while data still exists. Fewer records than the
+    job announced is reported (log and notes) rather than passed off silently as a complete window."""
     out = Path(out)
     counts = {"results": int(content.get("resultCount", 0)), "events": int(content.get("eventCount", 0))}
     order = ["results", "events"] if content.get("reportSearch") or counts["results"] else ["events", "results"]
@@ -478,6 +479,11 @@ def download_job(sp, sid, app, content, out, fmt, page_size, start_offset=0, qui
             if not quiet or total is None or total > page_size:
                 rate = (offset - start_offset) / max(time.time() - t0, 1e-6)
                 log(f"    {offset:,}/{f'{total:,}' if total else '?'} records ({rate:,.0f}/s)")
+    if total is not None and offset < total:
+        short = f"short download: {offset:,} of {total:,} {endpoint} (Splunk returned an empty page early)"
+        log(f"WARNING {sid}: {short}")
+        if notes is not None:
+            notes.append(short)
     return offset
 
 
@@ -769,7 +775,7 @@ def _run(args, sp):
                 man.save()
                 log(f"Window {w['n']}: done ({int(c.get('resultCount', 0)):,} results), downloading...")
                 w["records"] = download_job(sp, w["sid"], app, c, man.dir / w["file"], fmt, args.page_size,
-                                            quiet=True)
+                                            quiet=True, notes=w["notes"])
                 w["state"] = "done"
                 w["finished"] = datetime.now().isoformat(timespec="seconds")
                 man.save()

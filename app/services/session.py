@@ -355,11 +355,6 @@ def save_cookies_to_file(domain, cookies, is_valid, username):
         username (str): The username associated with the session
     """
     try:
-        # Generate filename based on timestamp
-        timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
-        filename = f"{COOKIE_DIR}/{domain}_{timestamp}.json"
-        
-        # Save to file
         data = {
             'domain': domain,
             'cookies': cookies,
@@ -367,15 +362,14 @@ def save_cookies_to_file(domain, cookies, is_valid, username):
             'username': username,
             'timestamp': datetime.now().isoformat()
         }
-        
-        with open(filename, 'w') as f:
+        # Only the latest copy (read by splunk_export as a fallback). The userscript sends every 30 seconds:
+        # a dated copy each time piled up thousands of files a day, each holding a live Splunk session.
+        filename = f"{COOKIE_DIR}/{domain}_latest.json"
+        tmp = filename + ".tmp"
+        with open(tmp, 'w') as f:
             json.dump(data, f, indent=2)
-        
-        # Save as latest.json for easy access
-        with open(f"{COOKIE_DIR}/{domain}_latest.json", 'w') as f:
-            json.dump(data, f, indent=2)
-            
-        logger.info(f"Saved cookies to file: {filename}")
+        os.replace(tmp, filename)
+        logger.debug(f"Saved cookies to file: {filename}")
         
     except Exception as e:
         logger.error(f"Error saving cookies to file: {str(e)}")
