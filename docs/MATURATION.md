@@ -18,6 +18,22 @@ CPU/RAM) and the owner's decisions of the same day.
   upstream, then re-vendored. Reports have no caps (no truncated values, no top-N lists), so performance fixes
   there must not truncate.
 
+## Direction after the core: knowledge, not logs (owner, 2026-12-08)
+
+This is not a requirement of this program; it is the goal the core has to make possible. Splunk logs should
+turn into reliable knowledge of the company:
+- which systems exist;
+- what each normally talks to;
+- its network ranges and roles.
+That knowledge is kept as a dynamic graph small enough to hold the key facts of a very large company. Logs are
+then processed and only the intelligence is stored, not the logs.
+
+The design choices in this program should lead there and not away from it:
+- Plugins (P) emit structured facts (entities, relations with time ranges and counts), not only reports.
+- The hot/cold split (H) is a step toward processing logs into facts, with raw data kept only as evidence.
+- The store schemas (attack store, entity-mapper case) keep entities and relations explicit and
+  time-bounded, so a later knowledge graph can merge them.
+
 ## Requirements and acceptance criteria
 
 ### R: reliability and data integrity
@@ -75,6 +91,8 @@ CPU/RAM) and the owner's decisions of the same day.
 ### P: analyzer plugin layer (D1)
 - **P1** An analyzer interface: a name, the event selector it needs (sourcetypes and/or patterns), a streaming
   `analyze(events, out_dir, options)` and the outputs it declares (HTML report, CSV, facts JSON, CLI summary).
+  The facts output has one documented shape for all plugins: entities (kind, id, attributes) and relations
+  (source, target, kind, first/last seen, count, evidence reference). It is the future knowledge graph's input.
   Plugins are discovered from `voyager/analyzers/` and an optional settings path for in-house plugins.
 - **P2** Authentication analysis becomes the `auth` plugin. Oracle (audit db, audit text, listener, alert),
   Windows Security and Linux auth are separate parser modules registered with it. `bf_check` and
