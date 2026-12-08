@@ -99,23 +99,20 @@ def make_export_store(nd, addresses=401, heavy=301):
 
 class AttackMapExportNoCapsTest(unittest.TestCase):
     def test_export_holds_every_address_and_payload(self):
-        import base64
-        import gzip
-        import json
+        from export_data import read_export
         with tempfile.TemporaryDirectory() as t:
             nd = Path(t) / "inv" / "network" / "j1"
             make_export_store(nd)
             _html, data_js = am.export(nd)
-        blob = json.loads(gzip.decompress(base64.b64decode(data_js.split('"')[1])))
+        blob = read_export(data_js)
         det, pays = blob["details"], blob["pays"]
         self.assertIn("node:10.0.1.145", det)                       # the 401st address
         heavy = det["node:10.0.0.1"]
         self.assertEqual(len(heavy["list"]), 301)
-        self.assertEqual(len(set(heavy["list"])), 301)
-        self.assertTrue(all(str(i) in pays for i in heavy["list"]))
+        self.assertEqual(len({r[0] for r in heavy["list"]}), 301)
+        self.assertTrue(all(str(r[0]) in pays for r in heavy["list"]))
         self.assertEqual(len(pays), 301 + 400)                      # each payload stored once
-        row = pays[str(heavy["list"][0])]
-        self.assertEqual(blob["srcsets"][str(row["srcset"])], ["10.0.0.1"])
+        self.assertEqual(blob["srcsets"][str(heavy["list"][0][4][0])], ["10.0.0.1"])
         note = blob["summary"]["export_note"]
         self.assertNotIn("most active", note)
         self.assertNotIn("payloads each", note)

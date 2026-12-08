@@ -1019,7 +1019,8 @@ class EndToEndTest(unittest.TestCase):
                 html = zz.read("attack_map/attack_map.html").decode()
                 js = zz.read("attack_map/attack_map.data.js").decode()
             self.assertIn('<script src="attack_map.data.js"></script>', html)
-            data = json.loads(_gz.decompress(base64.b64decode(js.split('"')[1])))
+            from export_data import read_export
+            data = read_export(js)
             self.assertEqual(data["summary"]["totals"], summ["totals"])
             self.assertTrue(data["summary"]["nodes_src"])
             self.assertIn("node:203.0.113.7", data["details"])
