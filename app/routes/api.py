@@ -825,6 +825,12 @@ def export_execution_results_xlsx(execution_id):
             if processed_row: # Avoid appending empty rows if processing fails completely
                  sheet.append(processed_row)
 
+        # openpyxl stores a string starting with "=" as a formula: a logged value such as =HYPERLINK(...) would run
+        # in Excel. Every value from the results stays text, exactly as found.
+        for sheet_row in sheet.iter_rows():
+            for c in sheet_row:
+                if c.data_type == "f":
+                    c.data_type = "s"
 
         # 6. Save to In-Memory Stream
         file_stream = BytesIO()

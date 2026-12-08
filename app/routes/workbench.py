@@ -14,6 +14,16 @@ workbench_bp = Blueprint("workbench", __name__)
 workbench_bp.before_request(load_preferred_user)
 
 
+@workbench_bp.url_value_preprocessor
+def _check_ids(endpoint, values):
+    """Every <jid> in a URL is a single folder name (see wb.check_job_id): anything else is not found."""
+    if values and "jid" in values:
+        try:
+            wb.check_job_id(values["jid"])
+        except ValueError:
+            abort(404)
+
+
 def _err(e, code=400):
     return jsonify({"status": "error", "message": str(e)}), code
 
@@ -64,10 +74,8 @@ def settings_page():
 
 # ------------------------------------------------------------------ attack map (served from the run's store)
 def _run_dir(slug, jid):
-    import re as _re
-    if not _re.fullmatch(r"[\w.-]+", jid or ""):
-        abort(404)
     try:
+        wb.check_job_id(jid)
         nd = wb.inv_dir(slug) / "network" / jid
     except (FileNotFoundError, ValueError):
         abort(404)

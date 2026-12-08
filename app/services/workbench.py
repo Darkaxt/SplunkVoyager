@@ -84,6 +84,14 @@ def inv_dir(slug):
     return d
 
 
+def check_job_id(jid):
+    """A job or run id from a request names one folder: no path separators (a backslash too, on Windows) and never
+    "." or "..", which would reach the investigation's folder or beyond."""
+    if not re.fullmatch(r"[\w-][\w.-]*", jid or ""):
+        raise ValueError("bad job id")
+    return jid
+
+
 # ------------------------------------------------------------------ findings
 FINDINGS_PAGE = 500                  # rows per list sent with the investigation page (polled every 3 s)
 FINDINGS_SYNC_BYTES = 20 * 2**20      # larger findings files are read in a separate process, never in the server
@@ -148,8 +156,7 @@ def findings_list(slug, jid, which):
     """One whole list of a run's findings (sources, callbacks, hidden-sources, hidden-callbacks)."""
     import blocklist
     import findings_worker
-    if not re.fullmatch(r"[\w.-]+", jid or ""):
-        raise ValueError("bad job id")
+    check_job_id(jid)
     if which not in ("sources", "callbacks", "hidden-sources", "hidden-callbacks"):
         raise ValueError("unknown list")
     fp = inv_dir(slug) / "network" / jid / "findings.json"
