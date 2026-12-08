@@ -202,8 +202,9 @@ The owner chose 1, with SQLite wherever possible.
 
 ### Canvas (phase a)
 
-- A Flask page with one vendored pure-JS graph library (candidate: Cytoscape.js, MIT, no build step) served
-  from `/static/`.
+- A Flask page drawing with the pivot graph's own canvas renderer (`pivot_graph_template.html`), moved into a
+  static script and made incremental. It needs no download or new library; a library stays an option if the
+  renderer can't hold 5,000 elements in Firefox.
 - The page polls "changes since N" while a transform runs (a cheap 304 when nothing changed, as in C5) and adds
   nodes and edges incrementally without re-laying out the whole graph.
 - Large expansions arrive as **clusters** ("312 ip in 10.20.0.0/16", "1,204 url on host X"), expandable and
@@ -258,10 +259,15 @@ after stage 7 (Release 4), after stage 8 (Release 5). Each still merges `maturat
   The first release is therefore today's pivot graph made live, newest first and expandable in place; that is
   already the owner's daily tool, so it is useful without waiting for parsers.
 - **Payload analysis per window.** The vendored `payload_analyzer/` is standard-library only (AppLocker-safe).
-  Today it runs as a subprocess over a whole export file. In stage 3 transforms run it per window, imported
-  in-process from the vendored copy, on web-request events only; its memory per window is measured and, if it
-  can't stay inside the budget, it keeps running as a per-window subprocess. Any upstream change goes through
-  Darkaxt/payload-analyzer as before.
+  Today it runs as a subprocess over a whole export file. Per-window payload analysis comes with the streaming
+  engine in stage 7 (H6): picking the web-request events out of a transform's results needs the role-aware
+  parsers of stage 6, so stage 3 transforms don't run it. In stage 7 it runs per window, imported in-process
+  from the vendored copy, or as a per-window subprocess if its memory per window doesn't fit the budget. Any
+  upstream change goes through Darkaxt/payload-analyzer as before.
+- **Auto-update safety** (owner, 2026-12-08): installed copies update themselves from `main`, so stored
+  investigations must survive every release: versioned formats, forward-only migrations on a copy with a
+  backup, no deletion of existing investigation data, and jobs started before an update finish or resume
+  cleanly (`docs/MATURATION.md` U1).
 - **Memory budget** is a target, not a release gate: each release note reports the measured peak and idle
   figures for a reference transform, and a regression against the previous release is a blocker.
 - **Dropping raw.** A window's raw data is deleted only after its facts are committed. Re-analysis after a
@@ -279,6 +285,6 @@ after stage 7 (Release 4), after stage 8 (Release 5). Each still merges `maturat
 
 - The exact schema columns and indexes, the window-growth rule, the change-feed format.
 - Canonicalisation details per entity kind, beyond the rules above.
-- The graph library, if Cytoscape.js turns out too heavy at 5,000 elements in Firefox.
+- A graph library, only if the existing renderer turns out too slow at 5,000 elements in Firefox.
 - The shape-token vocabulary and the key-name test, provided the anonymiser rules above hold.
 - How the existing pivot graph cases are converted or read (a one-time conversion offered, as in H5).
