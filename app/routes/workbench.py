@@ -627,8 +627,12 @@ def sources_page():
     finally:
         st.close()
     jobs = wb.profiler_jobs(tail=12)
+    posts = wb.profiler_jobs(tail=12, kind="poster")
+    s = voyager_settings.load()
     return render_template("sources.html", current_user=g.user, entries=entries, names=names,
-                           inventory=inventory, profiler=jobs[0] if jobs else None)
+                           inventory=inventory, profiler=jobs[0] if jobs else None,
+                           poster=posts[0] if posts else None,
+                           posting=bool(s.get("posting_enabled") and s.get("source_repo")))
 
 
 @workbench_bp.route("/api/sources/profile", methods=["POST"])
@@ -639,6 +643,14 @@ def api_profile_sources():
         return _err(e, 409)
     except ValueError as e:
         return _err(e)
+
+
+@workbench_bp.route("/api/sources/post", methods=["POST"])
+def api_post_sources():
+    try:
+        return jsonify({"status": "started", "job": wb.start_poster()})
+    except RuntimeError as e:
+        return _err(e, 409)
 
 
 @workbench_bp.route("/api/sources/outbox")

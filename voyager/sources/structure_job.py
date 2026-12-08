@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from voyager.sources import saved  # noqa: E402
+from voyager.sources import github, saved  # noqa: E402
 from voyager.sources.anonymise import Blocked, ValueSet, anonymised_body  # noqa: E402
 from voyager.sources.shape import Profile  # noqa: E402
 from voyager.sources.store import open_sources, shape_hash  # noqa: E402
@@ -29,6 +29,7 @@ def main(argv=None, log=print):
     ap.add_argument("--inv", required=True)
     ap.add_argument("--data-dir", required=True)
     ap.add_argument("--key-words", default="", help="the owner's extra generic key words (shape_key_words)")
+    github.add_post_args(ap)
     a = ap.parse_args(argv)
     extra = set(a.key_words.lower().split())
 
@@ -75,7 +76,8 @@ def main(argv=None, log=print):
         finally:
             store.close()
         log(f"outbox: {counts['pending']} ready to review, {counts['blocked']} blocked, "
-            f"{counts['unchanged']} unchanged. Nothing was sent: see the Sources page.")
+            f"{counts['unchanged']} unchanged." + ("" if a.post else " Nothing was sent: see the Sources page."))
+        github.post_after_job(a, log)
         return 0
     finally:
         values.close()

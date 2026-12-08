@@ -10,6 +10,16 @@
       pmsg.textContent = `started (${j.job}); reload this page to follow it`;
     } catch (err) { pmsg.textContent = err.message; start.disabled = false; }
   });
+  const post = document.getElementById('ob-post'), omsg = document.getElementById('ob-msg');
+  if (post) post.addEventListener('click', async () => {
+    post.disabled = true;
+    try {
+      const r = await fetch('/api/sources/post', {method: 'POST'});
+      const j = await r.json();
+      if (!r.ok) throw new Error(j.message || `HTTP ${r.status}`);
+      omsg.textContent = `posting (${j.job}); reload this page to follow it`;
+    } catch (err) { omsg.textContent = err.message; post.disabled = false; }
+  });
   document.querySelectorAll('.ts[data-epoch]').forEach(el => {
     el.textContent = new Date(parseFloat(el.dataset.epoch) * 1000).toLocaleString();
   });

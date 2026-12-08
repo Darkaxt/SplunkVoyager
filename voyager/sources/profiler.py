@@ -25,6 +25,7 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from voyager.sources import github  # noqa: E402
 from voyager.sources.anonymise import Blocked, ValueSet, anonymised_body  # noqa: E402
 from voyager.sources.shape import Profile  # noqa: E402
 from voyager.sources.store import open_sources, shape_hash  # noqa: E402
@@ -53,6 +54,7 @@ def parse(argv=None):
     ap.add_argument("--quota-mb", type=int, default=0, help="Splunk search-disk margin, passed to the exporter")
     ap.add_argument("--refresh-days", type=float, default=7)
     ap.add_argument("--key-words", default="", help="the owner's extra generic key words (shape_key_words)")
+    github.add_post_args(ap)
     ap.add_argument("--base")
     ap.add_argument("--locale")
     ap.add_argument("--app")
@@ -205,10 +207,11 @@ def main(argv=None, log=print):
             r = profile_one(a, work, store, st, names, extra, log)
             counts[r] = counts.get(r, 0) + 1
         log("outbox: " + (", ".join(f"{n} {k}" for k, n in sorted(counts.items())) or "nothing new")
-            + ". Nothing was sent: see the Sources page.")
+            + ("." if a.post else ". Nothing was sent: see the Sources page."))
     finally:
         store.close()
         shutil.rmtree(work, ignore_errors=True)
+    github.post_after_job(a, log)
     return 0
 
 

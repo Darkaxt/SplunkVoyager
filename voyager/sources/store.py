@@ -124,6 +124,12 @@ class SourcesStore:
                         (status, reason, issue, status, time.time(), eid))
         self.db.commit()
 
+    def issue_of(self, pseudonym: str):
+        """The GitHub issue this source was last posted to, or None."""
+        r = self.db.execute("SELECT issue FROM outbox WHERE pseudonym=? AND status='posted' AND issue IS NOT NULL "
+                            "ORDER BY id DESC LIMIT 1", (pseudonym,)).fetchone()
+        return int(r[0]) if r else None
+
     def get_meta(self, key: str):
         row = self.db.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
         return row[0] if row else None

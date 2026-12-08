@@ -212,6 +212,39 @@ class ProfilerScheduleTest(unittest.TestCase):
         self.assertTrue(r.get_json()["job"].startswith("profiler-"))
         self.assertIn("Profile sources now", c.get("/sources").get_data(as_text=True))
 
+    def posting(self, on):
+        self.vs.save({"posting_enabled": on, "source_repo": "owner/shapes" if on else "",
+                      "proxy_url": "http://proxy.example:8080" if on else "", "proxy_user": "puser" if on else ""})
+        self.addCleanup(self.vs.save, {"posting_enabled": False, "source_repo": "", "proxy_url": "", "proxy_user": ""})
+
+    def test_post_args_only_when_posting(self):
+        argv = json.loads((Path(self.tmp.name) / "sources" / "jobs" / self.wb.start_profiler() / "job.json")
+                          .read_text())["steps"][0]["argv"]
+        self.assertNotIn("--post", argv)
+        self.setUp()
+        self.posting(True)
+        argv = json.loads((Path(self.tmp.name) / "sources" / "jobs" / self.wb.start_profiler() / "job.json")
+                          .read_text())["steps"][0]["argv"]
+        self.assertIn("--post", argv)
+        self.assertEqual(argv[argv.index("--repo") + 1], "owner/shapes")
+        self.assertEqual(argv[argv.index("--proxy-url") + 1], "http://proxy.example:8080")
+        self.assertEqual(argv[argv.index("--proxy-user") + 1], "puser")
+        self.assertFalse([a for a in argv if "token" in a.lower() or "password" in a.lower()])
+
+    def test_post_route(self):
+        c = self.app.test_client()
+        c.environ_base["HTTP_X_VOYAGER_TOKEN"] = self.token
+        self.assertEqual(c.post("/api/sources/post").status_code, 409)            # posting is off
+        self.posting(True)
+        r = c.post("/api/sources/post")
+        self.assertEqual(r.status_code, 200, r.get_data(as_text=True))
+        self.assertTrue(r.get_json()["job"].startswith("poster-"))
+        argv = json.loads((Path(self.tmp.name) / "sources" / "jobs" / r.get_json()["job"] / "job.json")
+                          .read_text())["steps"][0]["argv"]
+        self.assertTrue(argv[1].endswith("github.py"))
+        self.assertEqual(c.post("/api/sources/post").status_code, 409)            # one at a time
+        self.assertIn("Post pending now", c.get("/sources").get_data(as_text=True))
+
 
 if __name__ == "__main__":
     unittest.main()

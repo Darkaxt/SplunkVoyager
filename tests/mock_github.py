@@ -1,0 +1,91 @@
+"""Mock GitHub REST API for the source-reporting tests: issues, comments, issue search, rate limits, and a forward
+proxy with Basic authentication (requests whose path is an absolute URL came through the proxy).
+
+Run in-process: `srv = ThreadingHTTPServer(("127.0.0.1", 0), mock_github.H)`; reset with `mock_github.reset()`.
+"""
+import base64
+import json
+import re
+from http.server import BaseHTTPRequestHandler
+from urllib.parse import parse_qs, urlsplit
+
+TOKEN = "github_pat_TESTONLY0123456789abcdef"
+STATE = {}
+
+
+def reset(proxy_auth=None):
+    """proxy_auth: (user, password) the proxy demands, or None for no proxy check."""
+    STATE.clear()
+    STATE.update(issues={}, requests=[], proxy_auth=proxy_auth, rate_limit=[], fail=None, next=1)
+
+
+def add_issue(title, body):
+    n = STATE["next"]
+    STATE["next"] += 1
+    STATE["issues"][n] = {"number": n, "title": title, "body": body, "comments": []}
+    return n
+
+
+reset()
+
+
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+    def reply(self, code, obj, headers=None):
+        b = json.dumps(obj).encode()
+        self.send_response(code)
+        for k, v in (headers or {}).items():
+            self.send_header(k, v)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(b)))
+        self.end_headers()
+        self.wfile.write(b)
+
+    def handle_any(self, method):
+        n = int(self.headers.get("Content-Length") or 0)
+        body = json.loads(self.rfile.read(n) or b"null") if n else None
+        u = urlsplit(self.path)
+        STATE["requests"].append({"method": method, "path": u.path, "query": u.query, "body": body,
+                                  "auth": self.headers.get("Authorization"), "proxied": bool(u.scheme)})
+        if STATE["proxy_auth"] is not None:
+            user, pw = STATE["proxy_auth"]
+            want = "Basic " + base64.b64encode(f"{user}:{pw}".encode()).decode()
+            if not u.scheme or self.headers.get("Proxy-Authorization") != want:
+                return self.reply(407, {"message": "Proxy Authentication Required"})
+        if self.headers.get("Authorization") != f"Bearer {TOKEN}":
+            return self.reply(401, {"message": "Bad credentials"})
+        if STATE["rate_limit"]:
+            return self.reply(403, {"message": "secondary rate limit"},
+                              {"Retry-After": str(STATE["rate_limit"].pop(0))})
+        if STATE["fail"]:
+            return self.reply(STATE["fail"], {"message": f"failure echoing {TOKEN}"})
+        path = u.path
+        if method == "GET" and path == "/search/issues":
+            q = parse_qs(u.query)["q"][0]
+            marker = re.search(r'"([^"]+)"', q).group(1)
+            items = [{"number": i["number"], "body": i["body"]} for i in STATE["issues"].values()
+                     if marker in i["body"]]
+            return self.reply(200, {"total_count": len(items), "items": items})
+        m = re.fullmatch(r"/repos/[^/]+/[^/]+/issues", path)
+        if method == "POST" and m:
+            if len(body["body"]) > 65536:
+                return self.reply(422, {"message": "body is too long"})
+            n = add_issue(body["title"], body["body"])
+            return self.reply(201, {"number": n})
+        m = re.fullmatch(r"/repos/[^/]+/[^/]+/issues/(\d+)/comments", path)
+        if method == "POST" and m:
+            if len(body["body"]) > 65536:
+                return self.reply(422, {"message": "body is too long"})
+            STATE["issues"][int(m.group(1))]["comments"].append(body["body"])
+            return self.reply(201, {"id": len(STATE["issues"][int(m.group(1))]["comments"])})
+        if method == "GET" and re.fullmatch(r"/repos/[^/]+/[^/]+", path):
+            return self.reply(200, {"private": True, "has_issues": True})
+        return self.reply(404, {"message": "Not Found"})
+
+    def do_GET(self):
+        self.handle_any("GET")
+
+    def do_POST(self):
+        self.handle_any("POST")

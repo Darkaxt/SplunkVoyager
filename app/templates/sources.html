@@ -5,7 +5,7 @@
 <div class="wb">
   <h1>Sources</h1>
   <div class="sub">Shape-only reports of the log sources Voyager has seen, one per sourcetype. Every report waits here;
-    nothing is sent. Reports name sources by pseudonym; the table at the bottom, which only this page shows, says
+    {% if posting %}posting is on, so the jobs post pending reports to the repository of Settings when they finish{% else %}nothing is sent while posting is off (Settings, Source reporting){% endif %}. Reports name sources by pseudonym; the table at the bottom, which only this page shows, says
     which is which.</div>
 
   <div class="panel full" style="margin-top:10px">
@@ -20,7 +20,11 @@
   </div>
 
   <div class="panel full">
-    <div class="toolbar"><h2 style="margin:0">Outbox</h2><span class="sub" id="ob-msg"></span></div>
+    <div class="toolbar"><h2 style="margin:0">Outbox</h2>
+      <button id="ob-post" {% if not posting %}disabled title="Posting is off (Settings, Source reporting)"{% endif %}>Post pending now</button>
+      <span class="sub" id="ob-msg"></span></div>
+    {% if poster %}<div class="sub">Last posting: {{ poster.status }}</div>
+    <pre style="white-space:pre-wrap;max-height:8em;overflow:auto">{{ poster.log }}</pre>{% endif %}
     {% if entries %}
     <table class="t" id="ob-table">
       <tr><th>#</th><th>Source</th><th>Action</th><th>Status</th><th>Reason</th><th>Size</th><th></th></tr>

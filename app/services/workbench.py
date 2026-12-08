@@ -880,11 +880,14 @@ def start_structure(slug):
     if jd.is_dir() and any(job_status(d, p.name, tail=0)["status"] in ("queued", "waiting", "running")
                            for p in jd.glob("structure-*")):
         raise RuntimeError("a log structure analysis is already running in this investigation")
-    words = str(voyager_settings.load().get("shape_key_words") or "")
+    s = voyager_settings.load()
+    words = str(s.get("shape_key_words") or "")
+    post = post_args(s)
     steps = [{"name": "Analyse log structure",
               "argv": [PY, str(ROOT / "voyager" / "sources" / "structure_job.py"), "--inv", str(d),
-                       "--data-dir", str(sources_data_dir()), "--key-words", words]}]
-    jid = _new_job(d, "structure", "Analyse log structure (nothing is sent)", steps, lock="structure")
+                       "--data-dir", str(sources_data_dir()), f"--key-words={words}", *post]}]
+    jid = _new_job(d, "structure", "Analyse log structure" + ("" if post else " (nothing is sent)"), steps,
+                   lock="structure")
     _spawn(d / "jobs" / jid)
     return jid
 
@@ -892,17 +895,42 @@ def start_structure(slug):
 PROFILE_REFRESH_DAYS = 7
 
 
+def post_args(s):
+    """Q4: the posting arguments for a source job, or [] while posting is off. Secrets are never arguments: the
+    job reads the token and the proxy password from the DPAPI store itself."""
+    if not (s.get("posting_enabled") and s.get("source_repo")):
+        return []
+    return ["--post", "--repo", s["source_repo"], "--proxy-url", s.get("proxy_url") or "",
+            "--proxy-user", s.get("proxy_user") or ""]
+
+
 def _profiler_dir():
     return sources_data_dir() / "sources"
 
 
-def profiler_jobs(tail=0):
-    """The source profiler's jobs, newest first."""
+def profiler_jobs(tail=0, kind="profiler"):
+    """The source profiler's (or poster's) jobs, newest first."""
     jd = _profiler_dir() / "jobs"
     if not jd.is_dir():
         return []
     return [job_status(_profiler_dir(), p.name, tail=tail)
-            for p in sorted(jd.glob("profiler-*"), key=lambda p: p.name, reverse=True)]
+            for p in sorted(jd.glob(f"{kind}-*"), key=lambda p: p.name, reverse=True)]
+
+
+def start_poster():
+    """Q4: post the outbox's pending reports now (the jobs also post after they run)."""
+    post = post_args(voyager_settings.load())
+    if not post:
+        raise RuntimeError("posting is off, or no repository is set (Settings, Source reporting)")
+    if any(j["status"] in ("queued", "waiting", "running") for j in profiler_jobs(kind="poster")):
+        raise RuntimeError("pending reports are already being posted")
+    d = _profiler_dir()
+    d.mkdir(parents=True, exist_ok=True)
+    argv = [PY, str(ROOT / "voyager" / "sources" / "github.py"), "--data-dir", str(sources_data_dir()), *post]
+    jid = _new_job(d, "poster", "Post pending source reports", [{"name": "Post to GitHub", "argv": argv}],
+                   lock="poster")
+    _spawn(d / "jobs" / jid)
+    return jid
 
 
 def start_profiler():
@@ -916,12 +944,12 @@ def start_profiler():
     argv = [PY, str(ROOT / "voyager" / "sources" / "profiler.py"), "--data-dir", str(sources_data_dir()),
             "--inv-root", str(INV_ROOT), "--quota-mb", str(int(s.get("splunk_quota_mb") or 0)),
             "--refresh-days", str(s.get("profile_refresh_days") or PROFILE_REFRESH_DAYS), f"--key-words={s.get('shape_key_words') or ''}",
-            "--base", inst["base"], "--locale", inst.get("locale") or "en-US"]
+            "--base", inst["base"], "--locale", inst.get("locale") or "en-US", *post_args(s)]
     if inst.get("app"):
         argv += ["--app", inst["app"]]
     d = _profiler_dir()
     d.mkdir(parents=True, exist_ok=True)
-    jid = _new_job(d, "profiler", "Profile Splunk sources (nothing is sent)",
+    jid = _new_job(d, "profiler", "Profile Splunk sources" + ("" if "--post" in argv else " (nothing is sent)"),
                    [{"name": "Profile sources", "argv": argv}], lock="profiler")
     _spawn(d / "jobs" / jid)
     return jid
