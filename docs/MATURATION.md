@@ -254,7 +254,7 @@ of the active stage is in `docs/plans/`.
 | 1 | COMPLETE (2026-12-08) | R1-R9 | 0 | 0 | See "Stage 1 evidence" below |
 | 2 | COMPLETE (2026-12-08) | S1-S5 | 0 | 0 | See "Stage 2 evidence" below |
 | 3 | COMPLETE (2026-12-08) | G1-G8, U1 (Stage 3 scope) | 0 | 1 (U1 versions of investigation and job JSON, Stage 5) | See "Stage 3 evidence" below |
-| 4 | ACTIVE (2026-12-08) | | 0 | 0 | Plan: `docs/plans/2026-12-08-stage4-source-reporting.md` |
+| 4 | ACTIVE (2026-12-08) | Q2, Q3, Q7 (Release 2.1) | 0 | 0 | Plan: `docs/plans/2026-12-08-stage4-source-reporting.md`; see "Stage 4 evidence" below |
 | 5 | planned | | | | |
 | 6 | planned | | | | |
 | 7 | planned | | | | |
@@ -428,3 +428,17 @@ leak, the CRLF log tail, cached manifest counts, polling only while visible, and
 - Refactoring assessment: `extract.fold()` is shared by transform jobs and the import; `store.totals()` is the
   one aggregation behind the store, the export and the view. The duplicated JSON state helpers in `jobrun.py`
   and `app/services/workbench.py` stay with A2 (now Stage 5). No consolidation stage is needed.
+
+### Stage 4 evidence (Release 2.1 part, 2026-12-08)
+
+- Q2 shape tokens and profiles: `tests/test_sources_shape.py`. Q3 default-deny anonymiser and leak check:
+  `tests/test_sources_anonymise.py` over the hostile fixtures (secrets, company keys, value-shaped and data keys,
+  syslog, Windows XML including a realistic 4624, free text). Q7 saved-log analysis to the local outbox:
+  `tests/test_sources_saved.py` (200,000 events under a 64 MiB traced peak; case files unchanged; routes need
+  the token; outbox API carries no real names).
+- Full suite (pipeline gate): 273 passed, 1221 subtests. Real `data/` unchanged before and after.
+- Browser check on an isolated copy (127.0.0.1): the button ran the job to "done"; the Sources page listed three
+  pending reports; a body held shape tokens and generic keys only; the pseudonym table showed real names
+  locally; Discard worked.
+- Whole-branch review: 3 Important findings fixed by test (Windows XML false blocks, unbounded keys, value table
+  on C:), 6 minors deferred in the plan ledger. Q1, Q4-Q6 and the rest of U1 remain for Release 3.
