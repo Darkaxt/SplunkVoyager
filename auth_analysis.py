@@ -184,7 +184,7 @@ def p_alert(raw, ev):
         dest = [h for h in re.findall(r"\(HOST=([^)]*)\)", desc, re.I) if h.lower() != cid_host.lower()]
         out.append(dict(ev, kind="outbound failure", account=_cd(desc, "USER"), code=str(code), result="other failure",
                         meaning=TNS.get(code, f"TNS-{code:05d}"), target=_cd(desc, "SERVICE_NAME") or _cd(desc, "SID"),
-                        target_host=", ".join(dict.fromkeys(dest))[:200], src_ip="", src_port="", src_host=ev["host"],
+                        target_host=", ".join(dict.fromkeys(dest)), src_ip="", src_port="", src_host=ev["host"],
                         os_user=_cd(desc, "USER"), program=_cd(desc, "PROGRAM"), privilege="", auth="", via=""))
     return out
 
@@ -434,7 +434,8 @@ def analyse(events):
 
 # N1: an account's events, and the alert logons, are grouped by what they say (the source port and the time are not
 # part of it): every event is in one group, with its count, first and last time and the first event's whole raw.
-EVENT_KEY = ("result", "code", "meaning", "src_ip", "src_host", "os_user", "program", "privilege", "via", "sourcetype")
+EVENT_KEY = ("result", "code", "meaning", "src_ip", "src_host", "os_user", "program", "privilege", "auth", "via",
+             "sourcetype")
 ALERT_KEY = ("target", "target_host", "account", "result", "meaning", "src_host", "src_ip", "os_user", "program")
 
 
