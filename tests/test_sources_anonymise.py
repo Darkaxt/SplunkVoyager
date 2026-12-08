@@ -64,6 +64,22 @@ class AnonymiseTest(unittest.TestCase):
         self.assertIn("`Event.EventData.Data[TargetUserName]`", body)
         self.assertIn("<ipv4>", body)
 
+    def test_real_windows_logon_not_blocked(self):
+        """A 4624 with Channel Security and SubjectUserName SYSTEM: key words that equal a value are not leaks."""
+        body = body_of("winevent_4624.log")
+        self.assertIn("`Event.System.Channel`", body)
+        self.assertIn("`Event.EventData.Data[SubjectUserName]`", body)
+
+    def test_value_set_on_disk_under_directory(self):
+        from voyager.sources.anonymise import ValueSet
+        with tempfile.TemporaryDirectory() as d:
+            vs = ValueSet(d)
+            vs.add("someone")
+            self.assertIn("someone", vs)
+            self.assertEqual(len(list(Path(d).iterdir())), 1)
+            vs.close()
+            self.assertEqual(list(Path(d).iterdir()), [])
+
     def test_key_test(self):
         self.assertTrue(key_ok("src_ip", set(), set()))
         self.assertTrue(key_ok("destinationPort", set(), set()))

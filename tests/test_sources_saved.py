@@ -49,6 +49,7 @@ class SavedEventsTest(unittest.TestCase):
         rc = structure_job.main(["--inv", str(self.inv), "--data-dir", str(self.data)])
         self.assertEqual(rc, 0)
         self.assertEqual(snapshot(self.inv), before)                       # the case files unchanged
+        self.assertEqual([f.name for f in (self.data / "sources").glob("values-*")], [])   # temp value db removed
         st = open_sources(self.data)
         try:
             entries = st.outbox()
@@ -66,6 +67,20 @@ class SavedEventsTest(unittest.TestCase):
             self.assertEqual(len(st.outbox()), 3)
         finally:
             st.close()
+
+    def test_value_set_under_data_dir(self):
+        seen = []
+        orig = structure_job.ValueSet
+
+        def spy(*a, **k):
+            seen.append(a or tuple(k.values()))
+            return orig(*a, **k)
+        structure_job.ValueSet = spy
+        try:
+            structure_job.main(["--inv", str(self.inv), "--data-dir", str(self.data)])
+        finally:
+            structure_job.ValueSet = orig
+        self.assertEqual(seen, [(self.data / "sources",)])
 
     def test_saved_profile_bounded(self):
         """200,000 events of one sourcetype, half with a unique user name: memory stays bounded, one entry."""

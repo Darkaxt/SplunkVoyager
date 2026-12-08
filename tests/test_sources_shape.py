@@ -85,6 +85,16 @@ class ProfileTest(unittest.TestCase):
         self.assertEqual(d["timestamps"], {"<ts:iso8601>": 3})
         self.assertEqual(d["lines"], {"min": 1, "max": 1})
 
+    def test_keys_bounded(self):
+        """JSON whose keys are data (one per address) keeps at most MAX_KEYS keys and counts the rest."""
+        import json
+        p = Profile()
+        for i in range(2000):
+            p.add({"_raw": json.dumps({"hosts": {f"10.0.{i // 250}.{i % 250}": {"bytes": i}}}), "_time": ""})
+        d = p.to_dict()
+        self.assertEqual(len(d["keys"]), Profile.MAX_KEYS)
+        self.assertEqual(d["other_keys"], 2000 - Profile.MAX_KEYS)
+
 
 if __name__ == "__main__":
     unittest.main()

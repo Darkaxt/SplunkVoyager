@@ -8,8 +8,10 @@ name of the sample; `anonymised_body` refuses (raises `Blocked`) on any hit.
 from __future__ import annotations
 
 import json
+import os
 import re
 import sqlite3
+import tempfile
 from collections import Counter
 from functools import lru_cache
 from pathlib import Path
@@ -84,10 +86,20 @@ def _shapes(tokens: dict) -> str:
 class ValueSet:
     """Lowercased sample values for the key test and the leak check, in a temporary on-disk SQLite table so a
     month of logs costs disk pages, not RAM. Values under 3 characters, all digits, or over 200 characters are
-    never looked up (`leaks` skips them; a key is at most 40), so they are not kept."""
+    never looked up (`leaks` skips them; a key is at most 40), so they are not kept: a two-letter value such as
+    "ip" or "os" is therefore never caught by the leak check. `directory`: where the table's file goes (deleted on
+    `close`); without one SQLite picks its own temporary location."""
 
-    def __init__(self):
-        self.db = sqlite3.connect("")
+    def __init__(self, directory=None):
+        self.path = None
+        if directory is not None:
+            Path(directory).mkdir(parents=True, exist_ok=True)
+            fd, name = tempfile.mkstemp(prefix="values-", suffix=".db", dir=directory)
+            os.close(fd)
+            self.path = Path(name)
+        self.db = sqlite3.connect(str(self.path) if self.path else "")
+        self.db.execute("PRAGMA journal_mode=OFF")
+        self.db.execute("PRAGMA synchronous=OFF")
         self.db.execute("CREATE TABLE v (s TEXT PRIMARY KEY) WITHOUT ROWID")
         self._buf: list = []
 
@@ -113,6 +125,8 @@ class ValueSet:
 
     def close(self):
         self.db.close()
+        if self.path is not None:
+            self.path.unlink(missing_ok=True)
 
 
 class _Lookup:
@@ -149,6 +163,8 @@ def render(pseudonym: str, profile: dict, splunk_says: dict | None, values, name
            "| Key | Seen | Value shapes |", "| --- | --- | --- |"]
     for key, k in profile.get("keys", {}).items():
         out.append(f"| {name_of(key)} | {k['n']} | {_shapes(k['tokens'])} |")
+    if profile.get("other_keys"):
+        out += ["", f"Other keys: {profile['other_keys']} occurrences of keys past the first {len(profile['keys'])}, not profiled."]
     if splunk_says:
         out += ["", "### Splunk says (not trusted)", "", "| Field | Count | Distinct | Value shapes |",
                 "| --- | --- | --- | --- |"]
@@ -188,13 +204,20 @@ def _candidates(body: str):
     return out
 
 
+def _generic(s: str) -> bool:
+    """Made only of generic field words (and digits): the vocabulary every body may use. A key in a body has only
+    such segments, so a value that happens to equal one ("system", "security") cannot be told from the key."""
+    segs = segments(s)
+    return bool(segs) and all(seg in keywords() or seg.isdigit() for seg in segs)
+
+
 def _checked_names(names) -> set:
     """Real names to look for. A name made only of generic field words (an index called "web") says nothing
     about the source and would match the vocabulary every body uses, so it is not looked for."""
     out = set()
     for n in names:
         n = str(n).strip().lower()
-        if len(n) >= 3 and not all(seg in keywords() or seg.isdigit() for seg in segments(n)):
+        if len(n) >= 3 and not _generic(n):
             out.add(n)
     return out
 
@@ -204,7 +227,7 @@ def leaks(body: str, values, names: set) -> list[str]:
     nms = _checked_names(names)
     found = []
     cands = [c for c in _candidates(body) if not c.isdigit()]
-    if any(c in vals for c in cands if c not in TEMPLATE_WORDS):
+    if any(c in vals for c in cands if c not in TEMPLATE_WORDS and not _generic(c)):
         found.append("value")
     if any(c in nms for c in cands):
         found.append("name")

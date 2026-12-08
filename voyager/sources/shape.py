@@ -178,14 +178,16 @@ def fields(raw: str, fmt: str) -> list[tuple[str, str]]:
 
 
 class Profile:
-    """Running shape statistics for one sourcetype. Memory: one counter per key, a 10,000-length reservoir."""
+    """Running shape statistics for one sourcetype. Memory: at most MAX_KEYS key counters, a 10,000-length reservoir."""
 
     _RESERVOIR = 10_000
+    MAX_KEYS = 500                                    # keys that are data (one per address or user) stop here
 
     def __init__(self):
         self.events = 0
         self.formats: Counter = Counter()
         self.keys: dict[str, list] = {}               # key -> [n, Counter(tokens)]
+        self.other_keys = 0                           # occurrences of keys past MAX_KEYS (not kept)
         self.timestamps: Counter = Counter()
         self.len_min = self.len_max = None
         self.lines_min = self.lines_max = None
@@ -202,6 +204,9 @@ class Profile:
         for k, v in pairs:
             slot = self.keys.get(k)
             if slot is None:
+                if len(self.keys) >= self.MAX_KEYS:
+                    self.other_keys += 1
+                    continue
                 slot = self.keys[k] = [0, Counter()]
             slot[0] += 1
             slot[1][token(v)] += 1
@@ -227,6 +232,7 @@ class Profile:
             "events": self.events,
             "formats": dict(self.formats),
             "keys": {k: {"n": n, "tokens": dict(c)} for k, (n, c) in self.keys.items()},
+            "other_keys": self.other_keys,
             "length": {"min": self.len_min or 0, "p50": pct(0.5), "p95": pct(0.95), "max": self.len_max or 0},
             "timestamps": dict(self.timestamps),
             "lines": {"min": self.lines_min or 0, "max": self.lines_max or 0},

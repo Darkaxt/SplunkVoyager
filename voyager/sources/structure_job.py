@@ -34,7 +34,7 @@ def main(argv=None, log=print):
 
     for jid in saved.skipped_jobs(a.inv):
         log(f"skipped network job {jid}: it keeps aggregated rows, not raw events")
-    profiles, names, values, errors = {}, set(), ValueSet(), []
+    profiles, names, values, errors = {}, set(), ValueSet(Path(a.data_dir) / "sources"), []
     t0, n = time.time(), 0
     try:
         for ev in saved.saved_events(a.inv, errors):
