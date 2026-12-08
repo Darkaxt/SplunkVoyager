@@ -210,6 +210,12 @@ class Store:
              "LEFT JOIN windows w ON w.run=p.run AND w.n=p.n WHERE p.relation=? ORDER BY p.last DESC")
         return [dict(r) for r in self.db.execute(q, (int(rel_id),))]
 
+    def run_entities(self, run_id):
+        """Entities at either end of a relation that run `run_id` gave evidence for (a machine's next frontier)."""
+        q = ("SELECT DISTINCT e.kind, e.key FROM provenance p JOIN relations r ON r.id=p.relation "
+             "JOIN entities e ON e.id=r.src OR e.id=r.dst WHERE p.run=? ORDER BY e.kind, e.key")
+        return [(r[0], r[1]) for r in self.db.execute(q, (run_id,))]
+
     def runs(self):
         out = []
         for r in self.db.execute("SELECT id, created, meta FROM runs ORDER BY created"):
