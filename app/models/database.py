@@ -243,6 +243,16 @@ class Cookie:
         return True
 
     @staticmethod
+    def replace_for_session(session_id, cookies):
+        """The session's cookies replaced in one transaction: a failure keeps the old ones, never none."""
+        def replace(c):
+            c.execute("DELETE FROM cookies WHERE session_id = ?", (session_id,))
+            c.executemany("INSERT INTO cookies (session_id, cookie_name, cookie_value) VALUES (?, ?, ?)",
+                          [(session_id, n, v) for n, v in cookies.items()])
+        _write(replace, f"replace cookies for session {session_id}")
+        return True
+
+    @staticmethod
     def get_for_session(session_id):
         rows = _read("SELECT cookie_name, cookie_value FROM cookies WHERE session_id = ?", (session_id,))
         return {r['cookie_name']: r['cookie_value'] for r in rows}

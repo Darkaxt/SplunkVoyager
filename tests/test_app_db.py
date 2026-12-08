@@ -98,6 +98,15 @@ class AppDbTests(DbTestCase):
                 blocker.close()
         self.assertEqual(db.QueryDefinition.get_by_id(def_id)["status"], "pending")
 
+    def test_cookie_replace_is_atomic(self):
+        sid = db.Session.create("splunk.example", "alice", is_active=True)
+        db.Cookie.add_cookies(sid, {"a": "1", "b": "2"})
+        db.Cookie.replace_for_session(sid, {"c": "3"})
+        self.assertEqual(db.Cookie.get_for_session(sid), {"c": "3"})
+        with self.assertRaises(Exception):   # the insert fails after the DELETE ran
+            db.Cookie.replace_for_session(sid, {"d": object()})
+        self.assertEqual(db.Cookie.get_for_session(sid), {"c": "3"})
+
     def test_not_found_reads_are_empty(self):
         self.assertIsNone(db.QueryDefinition.get_by_id(999))
         self.assertEqual(db.Cookie.get_for_session(999), {})
