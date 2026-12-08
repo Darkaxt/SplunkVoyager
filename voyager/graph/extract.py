@@ -98,7 +98,11 @@ def fold(events, seeds, default_t=None, known=False):
     return facts, per_st
 
 
-def summarize(events_by_sourcetype, parsed):
-    """A window's summary: events per sourcetype and how many a real parser understood (generic doesn't count)."""
+def summarize(events_by_sourcetype, parsed, parsed_by_sourcetype=None):
+    """A window's summary: events per sourcetype and how many a real parser understood (generic doesn't count),
+    with the parsed events per sourcetype when known (the coverage page ranks unparsed sourcetypes by them)."""
     total = sum(events_by_sourcetype.values())
-    return {"events": total, "parsed": parsed, "unparsed": total - parsed, "sourcetypes": dict(events_by_sourcetype)}
+    s = {"events": total, "parsed": parsed, "unparsed": total - parsed, "sourcetypes": dict(events_by_sourcetype)}
+    if parsed_by_sourcetype:
+        s["parsed_sourcetypes"] = dict(parsed_by_sourcetype)
+    return s

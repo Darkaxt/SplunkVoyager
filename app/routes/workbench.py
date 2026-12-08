@@ -635,6 +635,20 @@ def sources_page():
                            posting=bool(s.get("posting_enabled") and s.get("source_repo")))
 
 
+@workbench_bp.route("/coverage")
+def coverage_page():
+    """Q6: parser coverage per transform run and rolling, and the sourcetypes left to parse."""
+    from voyager.sources.coverage import coverage
+    st = _sources()
+    try:
+        names = {n["name"]: n["pseudonym"] for n in st.names() if n["kind"] == "sourcetype"}
+    finally:
+        st.close()
+    target = int(voyager_settings.load().get("coverage_target") or 70)
+    return render_template("coverage.html", current_user=g.user,
+                           c=coverage(wb.INV_ROOT, target=target, pseudonyms=names))
+
+
 @workbench_bp.route("/api/sources/profile", methods=["POST"])
 def api_profile_sources():
     try:

@@ -245,6 +245,14 @@ class ProfilerScheduleTest(unittest.TestCase):
         self.assertEqual(c.post("/api/sources/post").status_code, 409)            # one at a time
         self.assertIn("Post pending now", c.get("/sources").get_data(as_text=True))
 
+    def test_coverage_page(self):
+        c = self.app.test_client()
+        c.environ_base["HTTP_X_VOYAGER_TOKEN"] = self.token
+        html = c.get("/coverage").get_data(as_text=True)
+        self.assertIn("Parser coverage", html)
+        self.assertIn("No transform has run yet", html)
+        self.assertIn("70%", html)                                                  # the default target
+
 
 if __name__ == "__main__":
     unittest.main()
