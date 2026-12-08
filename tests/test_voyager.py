@@ -522,8 +522,7 @@ class JobLockTest(unittest.TestCase):
                 self.assertLess(time.time() - t, 3)
                 self.assertEqual(Path(d, ".entities.lock").read_text(), f"{os.getpid()} entities-1")
                 j.release()
-                self.assertFalse(Path(d, ".entities.lock").exists())
-                self.assertIn("no longer running", (jd / "log.txt").read_text())
+                self.assertEqual(Path(d, ".entities.lock").read_text(), "")   # the file stays, unlocked
                 self.assertFalse(jobrun.job_process(other.pid))
                 self.assertFalse(wb._alive(other.pid, "entities-0"))
                 # a job record pointing at that process: shown as interrupted, and Stop leaves the process alone

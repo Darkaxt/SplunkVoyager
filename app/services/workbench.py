@@ -16,6 +16,7 @@ import re
 import subprocess
 import sys
 import time
+import threading
 from datetime import datetime
 from pathlib import Path
 
@@ -48,7 +49,7 @@ def _read(p, default=None):
 def _write(p, data):
     p = Path(p)
     p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_name(p.name + ".web.tmp")
+    tmp = p.with_name(f"{p.name}.{os.getpid()}-{threading.get_ident()}.web.tmp")   # one per writer
     tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
     for _ in range(40):
         try:
@@ -385,10 +386,12 @@ def impact(slug, action, jid=None, values=None, earliest=None, latest=None):
 
 
 def update_investigation(slug, **kv):
-    d = inv_dir(slug)
-    inv = _read(d / "investigation.json", {})
-    inv.update({k: v for k, v in kv.items() if k in ("name", "earliest", "latest", "notes", "instance")})
-    _write(d / "investigation.json", inv)
+    import jobrun
+    p = inv_dir(slug) / "investigation.json"
+    with jobrun.locked(p):          # two requests editing at once must not drop each other's change
+        inv = _read(p, {})
+        inv.update({k: v for k, v in kv.items() if k in ("name", "earliest", "latest", "notes", "instance")})
+        _write(p, inv)
     return inv
 
 
@@ -490,8 +493,7 @@ def stop_job(slug, jid):
         if job.get("status") in ("running", "waiting", "queued"):
             job.update(status="stopped", pid=None, ended=_now())
     job = _modify_job(jd, stopped) if (jd / "job.json").is_file() else {}
-    if pid:
-        _release_locks(jd.parent.parent, pid)
+    if pid:   # the runner's locks are operating-system locks: its exit released them
         try:
             with open(jd / "log.txt", "a", encoding="utf-8") as fh:
                 fh.write(f"[{datetime.now():%H:%M:%S}] Stopped.\n")
@@ -513,17 +515,6 @@ def stop_job(slug, jid):
         subprocess.Popen([sys.executable, str(ROOT / "splunk_export.py"), "delete", *sids, "--verify-minutes", "2"], **kw)
         logger.info(f"stop {jid}: cancelling {len(sids)} Splunk search(es)")
     return jid
-
-
-def _release_locks(d, pid):
-    """Investigation locks still held by a runner that was just terminated. On Windows terminate() is a hard
-    kill: the runner's own cleanup never runs, and its lock would wait for the stale-lock check of the next job."""
-    for lk in Path(d).glob(".*.lock"):
-        try:
-            if lk.read_text().split()[0] == str(pid):
-                lk.unlink()
-        except (OSError, IndexError):
-            pass
 
 
 def delete_job(slug, jid):
