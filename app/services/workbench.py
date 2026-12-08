@@ -865,6 +865,30 @@ def start_legacy_import(slug):
     return jid
 
 
+def sources_data_dir():
+    """Where data/sources lives: beside the investigations (tests move INV_ROOT, and the store with it)."""
+    return INV_ROOT.parent
+
+
+def start_structure(slug):
+    """Q7: profile the investigation's saved raw logs into anonymised structure reports (local outbox only)."""
+    from voyager.sources import saved
+    d = inv_dir(slug)
+    if not saved.raw_folders(d):
+        raise ValueError("this investigation has no saved raw logs (the entity mapper keeps them)")
+    jd = d / "jobs"
+    if jd.is_dir() and any(job_status(d, p.name, tail=0)["status"] in ("queued", "waiting", "running")
+                           for p in jd.glob("structure-*")):
+        raise RuntimeError("a log structure analysis is already running in this investigation")
+    words = str(voyager_settings.load().get("shape_key_words") or "")
+    steps = [{"name": "Analyse log structure",
+              "argv": [PY, str(ROOT / "voyager" / "sources" / "structure_job.py"), "--inv", str(d),
+                       "--data-dir", str(sources_data_dir()), "--key-words", words]}]
+    jid = _new_job(d, "structure", "Analyse log structure (nothing is sent)", steps, lock="structure")
+    _spawn(d / "jobs" / jid)
+    return jid
+
+
 def start_transform(slug, kind, key, transform, earliest=None, latest=None):
     return _graph_job(slug, kind, key, "transform", transform, earliest, latest)
 

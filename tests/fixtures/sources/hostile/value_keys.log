@@ -1,0 +1,2 @@
+user=admin role=operator admin=1 operator=yes
+user=guest role=admin admin=0 operator=no

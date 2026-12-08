@@ -1,5 +1,36 @@
 # Release notes
 
+## Release 2.1 (2026-12-08): log structure of an investigation
+
+First part of maturation stage 4, source reporting (`docs/MATURATION.md`, requirements Q2, Q3, Q7 and U1).
+**Nothing is sent anywhere**: posting to GitHub comes in Release 3 and will be off until you turn it on.
+
+### Do this after updating
+
+Nothing. No stored data is migrated or changed. The new `data/sources/sources.db` is made on first use.
+
+### New: "Analyse log structure"
+
+- On an investigation, under the entity mapper: **Analyse log structure** profiles the raw logs the
+  investigation already holds (its entity-mapper searches), one report per sourcetype. No Splunk search runs,
+  so it costs no search quota. The investigation's files are only read.
+- A report says what the logs look like, not what they say: formats (JSON, key=value, CSV, syslog, XML, text),
+  key names, each value as a shape token (`<ipv4>`, `<int:5>`, `<ts:iso8601>`, `<word>`, `<text:9-32>`...),
+  lengths, line counts and timestamp kinds.
+- Default-deny anonymiser: a key name appears only when every part of it is a generic field-name word and it
+  is not itself a value of the logs; other keys appear as `<key#N>`. Sources are named by pseudonyms
+  (`st-...`). Each finished report is checked against every value and real name in the logs and is blocked
+  on any match.
+- The new **Sources** page lists the reports (view, discard) and, on this computer only, which pseudonym is
+  which sourcetype.
+- Network analysis jobs keep only aggregated request rows, not raw events, so they are skipped (the job log
+  says so).
+- Memory stays bounded on large cases: one running profile per sourcetype; the values for the leak check go
+  to a temporary on-disk table under `data/sources` (deleted when the job ends). 200,000 events peak under
+  64 MB in the tests. A sourcetype whose JSON keys are themselves data (one key per address or user) keeps its
+  first 500 keys; the report counts the rest without naming them.
+- Windows event logs: key words that happen to equal a value (`System`, `Security`) no longer block a report.
+
 ## Release 2 (2026-12-08): Splunktego canvas
 
 Maturation stage 3 (`docs/MATURATION.md`, requirements G1-G8 and U1; design in `docs/SPLUNKTEGO_DESIGN.md`).

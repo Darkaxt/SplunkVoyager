@@ -163,6 +163,12 @@ The design choices in this program should lead there and not away from it:
   proxy URL/user/password (password like the token), "Test connection", posting on/off, the outbox.
 - **Q6** Coverage page: per transform and rolling over recent transforms (event-weighted), the unparsed
   sourcetypes ranked by events hit, and the owner's threshold (setting, 60-80%) for phase b.
+- **Q7** (owner, 2026-12-08) "Analyse log structure" on an investigation: profile the raw events the
+  investigation already holds (entity-mapper pulls and network exports), with no Splunk search, through the
+  same shape profile (Q2) and anonymiser (Q3) into the outbox (Q4), one entry per sourcetype. Ships early, as
+  Release 2.1, with posting not yet possible. Proxy authentication is Basic with the proxy's own user and
+  password (owner, 2026-12-08: not the Windows account); an empty user means none, and a 407 reports that the
+  proxy rejected or needs credentials.
 
 ### P: analyzer plugin layer (D1)
 - **P1** An analyzer interface: a name, the event selector it needs (sourcetypes and/or patterns), a streaming
@@ -230,7 +236,7 @@ One ACTIVE stage at a time. Full suite at each stage's closure, plus a review ag
 | 1 | Reliability and data integrity | R1-R9 | |
 | 2 | Security | S1-S5 | **Release 1** (stages 1-2), shipped |
 | 3 | Splunktego canvas | G1-G8, U1 | **Release 2** |
-| 4 | Source reporting | Q1-Q6, U1 | **Release 3** |
+| 4 | Source reporting | Q1-Q7, U1 | **Release 2.1** (Q2, Q3, Q7), **Release 3** |
 | 5 | Package structure and shared helpers | A1-A4, A6, A7, U1 | |
 | 6 | Parser and analyzer plugin layer | P1-P5, U1 | |
 | 7 | Streaming engine for everything | H3-H6, C1-C5, U1 | **Release 4** |
@@ -248,7 +254,7 @@ of the active stage is in `docs/plans/`.
 | 1 | COMPLETE (2026-12-08) | R1-R9 | 0 | 0 | See "Stage 1 evidence" below |
 | 2 | COMPLETE (2026-12-08) | S1-S5 | 0 | 0 | See "Stage 2 evidence" below |
 | 3 | COMPLETE (2026-12-08) | G1-G8, U1 (Stage 3 scope) | 0 | 1 (U1 versions of investigation and job JSON, Stage 5) | See "Stage 3 evidence" below |
-| 4 | planned | | | | |
+| 4 | ACTIVE (2026-12-08) | Q2, Q3, Q7 (Release 2.1) | 0 | 0 | Plan: `docs/plans/2026-12-08-stage4-source-reporting.md`; see "Stage 4 evidence" below |
 | 5 | planned | | | | |
 | 6 | planned | | | | |
 | 7 | planned | | | | |
@@ -422,3 +428,17 @@ leak, the CRLF log tail, cached manifest counts, polling only while visible, and
 - Refactoring assessment: `extract.fold()` is shared by transform jobs and the import; `store.totals()` is the
   one aggregation behind the store, the export and the view. The duplicated JSON state helpers in `jobrun.py`
   and `app/services/workbench.py` stay with A2 (now Stage 5). No consolidation stage is needed.
+
+### Stage 4 evidence (Release 2.1 part, 2026-12-08)
+
+- Q2 shape tokens and profiles: `tests/test_sources_shape.py`. Q3 default-deny anonymiser and leak check:
+  `tests/test_sources_anonymise.py` over the hostile fixtures (secrets, company keys, value-shaped and data keys,
+  syslog, Windows XML including a realistic 4624, free text). Q7 saved-log analysis to the local outbox:
+  `tests/test_sources_saved.py` (200,000 events under a 64 MiB traced peak; case files unchanged; routes need
+  the token; outbox API carries no real names).
+- Full suite (pipeline gate): 273 passed, 1221 subtests. Real `data/` unchanged before and after.
+- Browser check on an isolated copy (127.0.0.1): the button ran the job to "done"; the Sources page listed three
+  pending reports; a body held shape tokens and generic keys only; the pseudonym table showed real names
+  locally; Discard worked.
+- Whole-branch review: 3 Important findings fixed by test (Windows XML false blocks, unbounded keys, value table
+  on C:), 6 minors deferred in the plan ledger. Q1, Q4-Q6 and the rest of U1 remain for Release 3.

@@ -225,6 +225,12 @@ const WB = (() => {
     }
     $('#em-run').onclick = () => mapValues($('#em-values').value.split('\n').map(s => s.trim()).filter(Boolean), $('#em-run'))
       .then(ok => { $('#em-run').disabled = false; $('#em-run').textContent = 'Search and map'; if (ok) $('#em-values').value = ''; });
+    $('#em-structure').onclick = async () => {
+      $('#em-structure').disabled = true;
+      try { await api(`${base}/structure`, {}); notice('Log structure analysis started: the reports will wait on the Sources page, nothing is sent.'); refresh(); }
+      catch (err) { notice(err.message); }
+      $('#em-structure').disabled = false;
+    };
     $('#em-auth').onclick = async () => {
       $('#em-auth').disabled = true;
       try { await api(`${base}/entities/auth`, {}); refresh(); } catch (err) { notice(err.message); }
@@ -365,6 +371,7 @@ const WB = (() => {
         ${e.auth_csv ? `<a class="b" href="/inv/${slug}/files/${esc(e.auth_csv)}">Auth events (CSV)</a>` : ''}</div>`;
       $('#em-rebuild').disabled = !e.seeds.length;
       $('#em-auth').disabled = !e.seeds.length;
+      $('#em-structure').disabled = !e.seeds.length;
       $('#em-clear').disabled = !e.seeds.length;
       return h;
     }
