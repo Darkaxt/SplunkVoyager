@@ -551,12 +551,22 @@ def get_all_job_results(cookies, sid, app=None, username=None, max_results=50000
                 # Return 4 values: success=False, sid_valid=True, results=None, error_msg
                 return False, True, None, error_msg
 
-        # Construct the complete result set
+        # Construct the complete result set. A job with more rows than were fetched (row cap)
+        # is marked partial, with both counts, so the UI never shows a cut result as complete.
+        try:
+            expected = int(result_count or 0)
+        except (TypeError, ValueError):
+            expected = 0
+        partial = expected > len(all_rows)
+        if partial:
+            logger.warning(f"Job {sid} results truncated: fetched {len(all_rows)} of {expected} rows "
+                           f"(max_results={max_results})")
         all_results = {
             'fields': fields,
             'rows': all_rows,
             'total_count': len(all_rows),
-            'expected_count': result_count,
+            'expected_count': expected,
+            'partial': partial,
             'job_completed': job_completed,
             'query_sid': sid # Include the SID for reference
         }
@@ -622,9 +632,8 @@ def execute_query(cookies, query, earliest_time=None, latest_time=None, definiti
 
         # --- Store SID immediately ---
         logger.info(f"Job created (SID: {sid}). Storing SID for definition {definition_id}.")
-        stored_sid = QueryDefinition.set_running_with_sid(definition_id, sid)
-        if not stored_sid:
-            logger.warning(f"Failed to store SID {sid} in database for definition {definition_id}.")
+        # Raises if the write fails; the handler below then marks the definition failed.
+        QueryDefinition.set_running_with_sid(definition_id, sid)
 
 
         # --- Get all results (this waits) ---

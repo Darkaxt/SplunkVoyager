@@ -400,6 +400,8 @@ function displayQueryResults(response) {
 
         if (splunkResults && splunkResults.fields && splunkResults.rows && Array.isArray(splunkResults.fields) && Array.isArray(splunkResults.rows)) {
              if (splunkResults.rows.length > 0) {
+                 const partialNote = partialResultsNotice(splunkResults);
+                 if (partialNote) { resultStatus.textContent = 'Completed (partial)'; resultsData.appendChild(partialNote); }
                  const table = createEnhancedResultsTable(splunkResults.fields, splunkResults.rows);
                  resultsData.appendChild(table);
              } else {
@@ -1093,3 +1095,16 @@ function clearResults() {
     `;
     document.head.appendChild(style);
 })();
+
+// A result cut at the web app's row cap (results.partial) gets a visible notice with both counts.
+function partialResultsNotice(results) {
+    if (!results || !results.partial) return null;
+    const fetched = Number(results.total_count != null ? results.total_count : (results.rows || []).length);
+    const expected = Number(results.expected_count || 0);
+    const note = document.createElement('div');
+    note.className = 'partial-results-notice';
+    note.setAttribute('role', 'status');
+    note.style.cssText = 'margin:0 0 0.6rem;padding:0.5rem 0.75rem;border:1px solid #e0a800;background:#fff3cd;color:#664d03;border-radius:4px;font-weight:600;';
+    note.textContent = `Partial: ${fetched.toLocaleString()} of ${expected.toLocaleString()} rows (row cap reached; narrow the time range or query to see everything).`;
+    return note;
+}
