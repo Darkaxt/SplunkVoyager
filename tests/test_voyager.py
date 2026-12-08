@@ -1122,6 +1122,7 @@ class EndToEndTest(unittest.TestCase):
         self.assertIn("fw:traffic", html)
         self.assertIn("linux_secure", html)
         self.assertIn('"kind":"cooccur"', html)       # the two seeds appear in the same web request
+        self.assertRegex(html, "TCP_MISS/200[^\"]*(pad ){250}")   # N4: a 1,000-character sample event is kept whole
         self.assertTrue((case / "graph_entities.csv").is_file())
         # the same two values searched together: one search, shared events stored once, the same graph
         both = Path(self.tmp.name, "case_both")

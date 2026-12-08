@@ -804,7 +804,7 @@ def cmd_build(args):
                     e["last"] = max(e.get("last", t), t)
                     if len(samples[pair]) < 5:
                         rraw = rraw or (raw if args.no_redact else redact(raw))
-                        samples[pair].append({"t": t, "raw": rraw[:600], "src": n["label"]})
+                        samples[pair].append({"t": t, "raw": rraw, "src": n["label"]})
                 if dedup:               # same source pulled by another seed: count each event once
                     h = h or hashlib.sha1(f"{t}|{raw}".encode("utf-8", "replace")).digest()[:12]
                     if h in seen_ev[nid]:
@@ -973,7 +973,7 @@ def cmd_build(args):
                     if i in lines:
                         r = json.loads(line).get("_raw")
                         r = r if isinstance(r, str) else json.dumps(r)
-                        texts[(fpath, i)] = (r if args.no_redact else redact(r))[:600]
+                        texts[(fpath, i)] = r if args.no_redact else redact(r)
     for k in list(samples):
         samples[k] = [x if isinstance(x, dict) else {"t": x[2], "raw": texts.get((x[0], x[1]), "")}
                       for x in samples[k]]

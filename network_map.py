@@ -175,8 +175,8 @@ def build(analysis_path, title=None, top_sources=80, sanitize=False, requests=No
     for u in m.get("units") or []:
         units[u["id"]] = {
             "id": u["id"], "cat": u["cat"], "phase": u.get("phase") or "probing", "site": u.get("site") or "",
-            "path": u.get("path") or "", "param": u.get("param") or "", "value": (u.get("value") or "")[:600],
-            "summary": (u.get("summary") or "")[:400], "rules": u.get("rules") or [], "first": u.get("first"),
+            "path": u.get("path") or "", "param": u.get("param") or "", "value": u.get("value") or "",
+            "summary": u.get("summary") or "", "rules": u.get("rules") or [], "first": u.get("first"),
             "last": u.get("last"), "count": u.get("count") or 0, "statuses": u.get("statuses") or [],
             "ips": u.get("ips") or [], "cx": complexity(u),
         }

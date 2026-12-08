@@ -121,5 +121,31 @@ class AttackMapExportNoCapsTest(unittest.TestCase):
         self.assertNotIn("payloads each", note)
 
 
+class WholeValuesTest(unittest.TestCase):
+    """N4: values are kept whole (pages collapse long ones)."""
+
+    def test_resources_keep_whole_values(self):
+        cmd = "curl " + "a" * 695
+        url = "http://cb.example/" + "b" * 882
+        out = attack_store.resources_of({"artifacts": {"commands": [cmd], "urls": [url]}}, set())
+        self.assertIn(("command", cmd), out)
+        self.assertIn(("callback_url", url), out)
+
+    def test_network_map_unit_keeps_whole_value(self):
+        import json
+        import unittest.mock
+        import network_map
+        value, summary = "v" * 1000, "s" * 500
+        rb = type("RB", (), {"build_model": staticmethod(lambda report: {
+            "cats": [], "events": [], "units": [{"id": "u1", "cat": "sqli", "value": value, "summary": summary}]})})
+        with tempfile.TemporaryDirectory() as t:
+            a = Path(t) / "analysis.json"
+            a.write_text("{}", encoding="utf-8")
+            with unittest.mock.patch.object(network_map, "load_builder", lambda: rb):
+                s = json.dumps(network_map.build(a, requests=False))
+        self.assertIn(json.dumps(value), s)
+        self.assertIn(json.dumps(summary), s)
+
+
 if __name__ == "__main__":
     unittest.main()
