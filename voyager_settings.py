@@ -13,6 +13,7 @@ import contextvars
 import json
 import os
 from pathlib import Path
+import re
 from urllib.parse import urlsplit
 
 HERE = Path(__file__).resolve().parent
@@ -30,6 +31,14 @@ DEFAULTS = {
     "blocklist_single_label": True,
     "transforms_dir": "",       # in-house transforms and machines (*.json), added to or overriding the built-ins
     "splunk_quota_mb": 1500,    # hold new Splunk jobs while one run's jobs use this much search disk (0 = off)
+    # source reporting (stage 4); the GitHub token and the proxy password are in data/secrets.json (DPAPI)
+    "source_repo": "",          # owner/name of the private repository that gets shape-only issues
+    "proxy_url": "",            # http://host:port for GitHub, empty = direct (or the system's proxy variables)
+    "proxy_user": "",           # the proxy's own user (Basic authentication), empty = none
+    "posting_enabled": False,   # nothing is sent until this is on
+    "coverage_target": 70,      # percent of events a real parser should understand before the shared graph
+    "profile_refresh_days": 7,  # the profiler skips sourcetypes profiled more recently
+    "shape_key_words": "",      # the owner's extra generic key words for the anonymiser
 }
 INSTANCE_DEFAULTS = {"name": "", "base": "", "locale": "en-US", "app": ""}
 _current = contextvars.ContextVar("voyager_splunk_instance", default=None)
@@ -132,6 +141,27 @@ def save(values):
         s["transforms_dir"] = str(values["transforms_dir"] or "").strip()
     if "splunk_quota_mb" in values:
         s["splunk_quota_mb"] = max(0, min(100000, int(values["splunk_quota_mb"])))
+    if "source_repo" in values:
+        repo = str(values["source_repo"] or "").strip()
+        if repo and not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
+            raise ValueError("source repository must look like owner/name")
+        s["source_repo"] = repo
+    if "proxy_url" in values:
+        p = str(values["proxy_url"] or "").strip().rstrip("/")
+        u = urlsplit(p)
+        if p and (u.scheme not in ("http", "https") or not u.hostname or u.username or u.path):
+            raise ValueError("proxy must look like http://proxy.example:8080 (user and password go in their own fields)")
+        s["proxy_url"] = p
+    if "proxy_user" in values:
+        s["proxy_user"] = str(values["proxy_user"] or "").strip()
+    if "posting_enabled" in values:
+        s["posting_enabled"] = bool(values["posting_enabled"])
+    if "coverage_target" in values:
+        s["coverage_target"] = max(50, min(95, int(values["coverage_target"])))
+    if "profile_refresh_days" in values:
+        s["profile_refresh_days"] = max(1, min(90, int(values["profile_refresh_days"])))
+    if "shape_key_words" in values:
+        s["shape_key_words"] = " ".join(str(values["shape_key_words"] or "").lower().split())
     if "blocklist_single_label" in values:
         s["blocklist_single_label"] = bool(values["blocklist_single_label"])
     names = [i["name"] for i in s["instances"]]

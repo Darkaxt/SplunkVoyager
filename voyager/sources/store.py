@@ -124,6 +124,42 @@ class SourcesStore:
                         (status, reason, issue, status, time.time(), eid))
         self.db.commit()
 
+    def issue_of(self, pseudonym: str):
+        """The GitHub issue of this source, or None: the newest one recorded, posted or not (an issue made by a
+        post that failed halfway is still the source's issue; GitHub's search may not show it for hours)."""
+        r = self.db.execute("SELECT issue FROM outbox WHERE pseudonym=? AND issue IS NOT NULL "
+                            "ORDER BY id DESC LIMIT 1", (pseudonym,)).fetchone()
+        return int(r[0]) if r else None
+
+    def forget_issue(self, pseudonym: str, number: int):
+        """The issue is gone from GitHub (deleted or transferred): stop pointing at it."""
+        self.db.execute("UPDATE outbox SET issue=NULL WHERE pseudonym=? AND issue=?", (pseudonym, int(number)))
+        self.db.commit()
+
+    def set_issue(self, eid: int, number: int):
+        self.db.execute("UPDATE outbox SET issue=? WHERE id=?", (int(number), eid))
+        self.db.commit()
+
+    def mark_posted(self, eid: int, body: str, number: int) -> bool:
+        """Mark the entry posted only if its body is still the one that was sent; a job that refreshed it in the
+        meantime left a newer shape, which stays pending for the next run. Returns whether it was marked."""
+        cur = self.db.execute("UPDATE outbox SET status='posted', reason='', issue=?, posted_at=? "
+                              "WHERE id=? AND body=?", (int(number), time.time(), eid, body))
+        self.db.commit()
+        return cur.rowcount == 1
+
+    def get_meta(self, key: str):
+        row = self.db.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+        return row[0] if row else None
+
+    def set_meta(self, key: str, value: str):
+        self.db.execute("INSERT OR REPLACE INTO meta VALUES (?, ?)", (key, str(value)))
+        self.db.commit()
+
+    def profiled_since(self, since: float) -> set:
+        """Pseudonyms profiled (from any source) at or after `since`."""
+        return {r[0] for r in self.db.execute("SELECT pseudonym FROM profiles WHERE profiled_at >= ?", (since,))}
+
     def names(self) -> list:
         """The local-only pseudonym map, for the Sources page."""
         return [dict(zip(("pseudonym", "kind", "name"), r))

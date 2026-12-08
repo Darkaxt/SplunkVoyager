@@ -50,6 +50,34 @@
     <div class="actions"><button class="primary" id="b-save">Save</button><span class="sub" id="b-msg"></span></div>
   </div>
   <div class="panel full">
+    <h2>Source reporting</h2>
+    <div class="hint">Shape-only reports of your log sources (Sources page) can be posted as issues to a private
+      GitHub repository. Nothing is sent while posting is off. The token and the proxy password are stored
+      encrypted for your Windows user and are never shown again: paste a new one to replace it.</div>
+    <div class="row">
+      <div><label class="f">Repository (owner/name)</label><input type="text" id="sr-repo" value="{{ settings.source_repo }}" placeholder="owner/name"></div>
+      <div><label class="f">Post reports</label><label><input type="checkbox" id="sr-post" {% if settings.posting_enabled %}checked{% endif %}> on</label>
+        <div class="hint">When on, every pending report is posted when a job finishes, without asking. Check the
+          Sources page first; discard what you don't want sent.</div></div>
+      <div><label class="f">Parser coverage target (%)</label><input type="number" id="sr-cov" min="50" max="95" value="{{ settings.coverage_target }}"></div>
+      <div><label class="f">Re-profile a source after (days)</label><input type="number" id="sr-days" min="1" max="90" value="{{ settings.profile_refresh_days }}"></div>
+    </div>
+    <div><label class="f">Extra generic key words (space separated; keys made of them are shown by name)</label>
+      <input type="text" id="sr-words" style="width:100%" value="{{ settings.shape_key_words }}"></div>
+    <div class="row">
+      <div><label class="f">Proxy for GitHub (http://host:port, empty = direct)</label><input type="text" id="sr-proxy" value="{{ settings.proxy_url }}"></div>
+      <div><label class="f">Proxy user (empty = no authentication)</label><input type="text" id="sr-puser" value="{{ settings.proxy_user }}" autocomplete="off"></div>
+    </div>
+    <div class="actions"><button class="primary" id="sr-save">Save</button><button id="sr-test">Test connection</button><span class="sub" id="sr-msg"></span></div>
+    <div class="row">
+      {% for name, label in (("github_token", "GitHub token"), ("proxy_password", "Proxy password")) %}
+      <div><label class="f">{{ label }}: <span id="sr-has-{{ name }}">{{ "saved" if secrets[name] else "not set" }}</span></label>
+        <input type="password" id="sr-{{ name }}" autocomplete="new-password" placeholder="paste to replace">
+        <button data-secret="{{ name }}">Save</button><button data-clear="{{ name }}">Clear</button></div>
+      {% endfor %}
+    </div>
+  </div>
+  <div class="panel full">
     <div class="toolbar"><h2 style="margin:0">Updates</h2><span class="sub" id="u-state"></span></div>
     <div class="row">
       <div><label class="f">When a new version is on GitHub</label>

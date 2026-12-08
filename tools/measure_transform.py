@@ -91,7 +91,8 @@ def split(server, mark):
     """(server processes, job processes). The server is the --serve process and its descendants running this
     file (a venv python.exe is a launcher with the real interpreter as its child); the job is every other
     descendant plus any process whose command line names the scratch folder (a step whose parent jobrun.py
-    has exited is no longer the server's descendant)."""
+    has exited is no longer the server's descendant). A process outside the server's tree that names this file
+    (this measuring process with the mock's events, a launcher such as the pipeline gate) is neither."""
     found = {}
     try:
         for p in server.children(recursive=True):
@@ -99,7 +100,8 @@ def split(server, mark):
     except psutil.NoSuchProcess:
         pass
     for p in psutil.process_iter(["cmdline"]):
-        if p.pid not in found and p.pid != server.pid and mark in " ".join(p.info["cmdline"] or ()).replace("\\", "/").lower():
+        cmd = " ".join(p.info["cmdline"] or ()).replace("\\", "/").lower()
+        if p.pid not in found and p.pid != server.pid and mark in cmd and "measure_transform.py" not in cmd:
             found[p.pid] = p
     srv, job = [server], []
     for p in found.values():

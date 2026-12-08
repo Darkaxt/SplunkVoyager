@@ -1,0 +1,50 @@
+{% extends "base.html" %}
+{% block title %}Coverage · Voyager{% endblock %}
+{% block extra_css %}<link rel="stylesheet" href="{{ url_for('static', filename='css/workbench.css') }}">{% endblock %}
+{% macro pct(x) %}{% if x is none %}-{% else %}{{ "%.1f" | format(x * 100) }}%{% endif %}{% endmacro %}
+{% block content %}
+<div class="wb">
+  <h1>Parser coverage</h1>
+  <div class="sub">How many of the events Voyager's transforms read a real parser understood (the generic extractor
+    does not count), weighted by events over the last {{ c.runs | length }} transform runs. The shared graph waits
+    until coverage reaches the target of Settings: {{ c.target }}%.</div>
+
+  <div class="panel full" style="margin-top:10px">
+    <h2>Rolling coverage</h2>
+    {% if c.runs %}
+    {% set share = c.rolling.share or 0 %}
+    <div><b>{{ pct(c.rolling.share) }}</b> of {{ c.rolling.events }} events ({{ c.rolling.parsed }} parsed).
+      {% if share * 100 >= c.target %}The target of {{ c.target }}% is reached.
+      {% else %}{{ "%.1f" | format(c.target - share * 100) }} points below the target of {{ c.target }}%.{% endif %}</div>
+    {% else %}
+    <div class="empty">No transform has run yet. Target: {{ c.target }}%.</div>
+    {% endif %}
+  </div>
+
+  <div class="panel full">
+    <h2>Sourcetypes to parse next</h2>
+    {% if c.unparsed %}
+    <table class="t">
+      <tr><th>Sourcetype</th><th>Pseudonym</th><th>Unparsed events</th></tr>
+      {% for u in c.unparsed %}
+      <tr><td>{{ u.sourcetype }}</td><td>{% if u.pseudonym %}<code>{{ u.pseudonym }}</code>{% else %}-{% endif %}</td><td>{{ u.events }}</td></tr>
+      {% endfor %}
+    </table>
+    {% else %}
+    <div class="empty">No unparsed events in the recent runs.</div>
+    {% endif %}
+  </div>
+
+  {% if c.runs %}
+  <div class="panel full">
+    <h2>Recent transform runs</h2>
+    <table class="t">
+      <tr><th>Investigation</th><th>Run</th><th>Events</th><th>Parsed</th><th>Coverage</th></tr>
+      {% for r in c.runs %}
+      <tr><td>{{ r.inv }}</td><td><code>{{ r.run }}</code></td><td>{{ r.events }}</td><td>{{ r.parsed }}</td><td>{{ pct(r.share) }}</td></tr>
+      {% endfor %}
+    </table>
+  </div>
+  {% endif %}
+</div>
+{% endblock %}

@@ -81,9 +81,15 @@ def graph_page(slug):
     return render_template("graph.html", current_user=g.user, inv=inv, page_data=json_for_script(data))
 
 
+def _secrets_status():
+    from voyager import secret_store
+    return secret_store.status(wb.sources_data_dir())
+
+
 @workbench_bp.route("/settings")
 def settings_page():
-    return render_template("settings.html", current_user=g.user, settings=voyager_settings.load())
+    return render_template("settings.html", current_user=g.user, settings=voyager_settings.load(),
+                           secrets=_secrets_status())
 
 
 # ------------------------------------------------------------------ attack map (served from the run's store)
@@ -223,12 +229,39 @@ def api_debug_stacks():
 @workbench_bp.route("/api/settings", methods=["GET", "POST"])
 def api_settings():
     if request.method == "GET":
-        return jsonify(voyager_settings.load())
+        return jsonify({**voyager_settings.load(), "secrets": _secrets_status()})
     data = _json()
     try:
-        return jsonify(voyager_settings.save(data))
+        return jsonify({**voyager_settings.save(data), "secrets": _secrets_status()})
     except (ValueError, OSError) as e:
         return _err(e)
+
+
+@workbench_bp.route("/api/settings/secret", methods=["POST"])
+def api_settings_secret():
+    """Save (or, with an empty value, clear) a secret. The value is never sent back."""
+    from voyager import secret_store
+    data = _json()
+    try:
+        secret_store.set_secret(wb.sources_data_dir(), str(data.get("name") or ""), str(data.get("value") or ""))
+    except (ValueError, OSError) as e:
+        return _err(e)
+    return jsonify({"status": "ok", "secrets": _secrets_status()})
+
+
+@workbench_bp.route("/api/sources/test", methods=["POST"])
+def api_sources_test():
+    """One GET /repos/{repo} with the saved token, through the proxy when one is set."""
+    from voyager import secret_store
+    from voyager.sources import github
+    s, d = voyager_settings.load(), wb.sources_data_dir()
+    try:
+        token = secret_store.get_secret(d, "github_token") or ""
+        pw = secret_store.get_secret(d, "proxy_password") or ""
+    except OSError as e:
+        return jsonify({"ok": False, "status": 0, "message": f"the saved secrets cannot be read here: {e}"})
+    return jsonify(github.test_repo(s.get("source_repo") or "", token,
+                                    (s.get("proxy_url") or "", s.get("proxy_user") or "", pw)))
 
 
 @workbench_bp.route("/api/blocklist/add", methods=["POST"])
@@ -590,9 +623,48 @@ def sources_page():
     st = _sources()
     try:
         entries, names = st.outbox(), st.names()
+        inventory = float(st.get_meta("inventory_at") or 0)
     finally:
         st.close()
-    return render_template("sources.html", current_user=g.user, entries=entries, names=names)
+    jobs = wb.profiler_jobs(tail=12)
+    posts = wb.profiler_jobs(tail=12, kind="poster")
+    s = voyager_settings.load()
+    return render_template("sources.html", current_user=g.user, entries=entries, names=names,
+                           inventory=inventory, profiler=jobs[0] if jobs else None,
+                           poster=posts[0] if posts else None,
+                           posting=bool(s.get("posting_enabled") and s.get("source_repo")))
+
+
+@workbench_bp.route("/coverage")
+def coverage_page():
+    """Q6: parser coverage per transform run and rolling, and the sourcetypes left to parse."""
+    from voyager.sources.coverage import coverage
+    st = _sources()
+    try:
+        names = {n["name"]: n["pseudonym"] for n in st.names() if n["kind"] == "sourcetype"}
+    finally:
+        st.close()
+    target = int(voyager_settings.load().get("coverage_target") or 70)
+    return render_template("coverage.html", current_user=g.user,
+                           c=coverage(wb.INV_ROOT, target=target, pseudonyms=names))
+
+
+@workbench_bp.route("/api/sources/profile", methods=["POST"])
+def api_profile_sources():
+    try:
+        return jsonify({"status": "started", "job": wb.start_profiler()})
+    except RuntimeError as e:
+        return _err(e, 409)
+    except ValueError as e:
+        return _err(e)
+
+
+@workbench_bp.route("/api/sources/post", methods=["POST"])
+def api_post_sources():
+    try:
+        return jsonify({"status": "started", "job": wb.start_poster()})
+    except RuntimeError as e:
+        return _err(e, 409)
 
 
 @workbench_bp.route("/api/sources/outbox")

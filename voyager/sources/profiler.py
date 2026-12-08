@@ -1,0 +1,219 @@
+"""
+Q1: quota-aware source profiler. Inventories the sourcetypes Splunk saw in the last 24 hours, then samples each
+one into an anonymised structure report in the local outbox (nothing is sent).
+
+    python voyager/sources/profiler.py --data-dir DATA --inv-root INVESTIGATIONS --quota-mb N [--base URL ...]
+
+Searches run one at a time through `splunk_export.py run` (one window, `--quota-mb`), and each result is deleted
+as soon as it has been read:
+- `index=* | stats count by index, sourcetype` over the last 24 hours (the inventory);
+- per sourcetype, `index=* sourcetype=<quoted> | head 1000 | fields _time _raw index sourcetype source host` and
+  the same `| head 1000 | fieldsummary`.
+Order: sourcetypes the investigations' transforms returned unparsed (window summaries in each `graph.db`, most
+events first), then by inventory count. A sourcetype profiled less than `--refresh-days` ago is skipped.
+"""
+import argparse
+import json
+import shutil
+import sqlite3
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from voyager.sources import github  # noqa: E402
+from voyager.sources.anonymise import Blocked, ValueSet, anonymised_body  # noqa: E402
+from voyager.sources.shape import Profile  # noqa: E402
+from voyager.sources.store import open_sources, shape_hash  # noqa: E402
+
+EARLIEST = "-24h"
+INVENTORY_SPL = "index=* | stats count by index, sourcetype"
+NAME_FIELDS = ("index", "sourcetype", "source", "host")
+
+
+def spl_quote(s) -> str:
+    return '"' + str(s).replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def sample_spl(sourcetype) -> str:
+    return f"index=* sourcetype={spl_quote(sourcetype)} | head 1000 | fields _time _raw index sourcetype source host"
+
+
+def summary_spl(sourcetype) -> str:
+    return f"index=* sourcetype={spl_quote(sourcetype)} | head 1000 | fieldsummary"
+
+
+def parse(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__.strip().splitlines()[0])
+    ap.add_argument("--data-dir", required=True)
+    ap.add_argument("--inv-root", default="", help="investigations folder (unparsed sourcetypes go first)")
+    ap.add_argument("--quota-mb", type=int, default=0, help="Splunk search-disk margin, passed to the exporter")
+    ap.add_argument("--refresh-days", type=float, default=7)
+    ap.add_argument("--key-words", default="", help="the owner's extra generic key words (shape_key_words)")
+    github.add_post_args(ap)
+    ap.add_argument("--base")
+    ap.add_argument("--locale")
+    ap.add_argument("--app")
+    ap.add_argument("--poll", type=int, default=15)
+    return ap.parse_args(argv)
+
+
+def export_cmd(a, qfile: Path, out_dir: Path) -> list:
+    cmd = [sys.executable, str(ROOT / "splunk_export.py")]
+    if a.base:
+        cmd += ["--base", a.base]
+    if a.locale:
+        cmd += ["--locale", a.locale]
+    cmd += ["run", f"@{qfile}", "--out-dir", str(out_dir), f"--earliest={EARLIEST}", "--latest=now", "--no-pack",
+            "-f", "jsonl", "--quota-mb", str(a.quota_mb), "--max-jobs", "1", "--poll", str(a.poll)]
+    if a.app:
+        cmd += ["--app", a.app]
+    return cmd
+
+
+def _rows(out_dir: Path):
+    """Every row of the exporter's part files, unwrapped, read line by line."""
+    for part in sorted(out_dir.glob("part-*.jsonl")):
+        with open(part, encoding="utf-8") as fh:
+            for line in fh:
+                try:
+                    r = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(r, dict) and isinstance(r.get("result"), dict):
+                    r = r["result"]
+                if isinstance(r, dict):
+                    yield r
+
+
+def search(a, work: Path, spl: str, consume, log):
+    """Run one search; hand its rows to `consume`; delete the results. Returns True when it finished."""
+    out = work / f"s-{time.time_ns()}"
+    out.mkdir(parents=True)
+    try:
+        qfile = out / "query.spl"
+        qfile.write_text(spl, encoding="utf-8")
+        rc = subprocess.call(export_cmd(a, qfile, out / "export"), cwd=str(ROOT))
+        if rc != 0:
+            log(f"  the search failed (exporter exit {rc})")
+            return False
+        consume(_rows(out / "export"))
+        return True
+    finally:
+        shutil.rmtree(out, ignore_errors=True)
+
+
+def unparsed_sourcetypes(inv_root) -> dict:
+    """Events per sourcetype in transform windows that had unparsed events, over every investigation's graph.db."""
+    out: dict = {}
+    if not inv_root or not Path(inv_root).is_dir():
+        return out
+    for db in Path(inv_root).glob("*/graph.db"):
+        try:
+            con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+            try:
+                rows = con.execute("SELECT summary FROM windows").fetchall()
+            finally:
+                con.close()
+        except sqlite3.Error:
+            continue
+        for (summary,) in rows:
+            try:
+                s = json.loads(summary or "{}")
+            except ValueError:
+                continue
+            if int(s.get("unparsed") or 0) > 0:
+                for st, n in (s.get("sourcetypes") or {}).items():
+                    out[st] = out.get(st, 0) + int(n or 0)
+    return out
+
+
+def last_inventory(data_dir) -> float:
+    st = open_sources(data_dir)
+    try:
+        return float(st.get_meta("inventory_at") or 0)
+    finally:
+        st.close()
+
+
+def profile_one(a, work, store, sourcetype, names, extra, log):
+    prof, values, says = Profile(), ValueSet(Path(a.data_dir) / "sources"), {}
+    try:
+        def take_events(rows):
+            for ev in rows:
+                for _, v in prof.add(ev):
+                    values.add(v)
+                for f in NAME_FIELDS:
+                    if ev.get(f):
+                        names.add(str(ev[f]))
+
+        def take_summary(rows):
+            for r in rows:
+                if r.get("field"):
+                    says[str(r["field"])] = r
+
+        if not search(a, work, sample_spl(sourcetype), take_events, log):
+            return "failed"
+        if not search(a, work, summary_spl(sourcetype), take_summary, log):
+            return "failed"
+        ps = store.pseudonym("sourcetype", sourcetype)
+        d = prof.to_dict()
+        try:
+            body, status, reason = anonymised_body(ps, d, says, values, names, extra), "pending", ""
+        except Blocked as b:
+            body, status = "", "blocked"
+            reason = "the leak check found a sample " + " and a ".join(b.categories) + " in the report"
+        eid = store.queue(ps, "sourcetype", body, shape_hash(d), status, reason, d, "splunk")
+        log(f"{ps}: {d['events']} events, {len(d['keys'])} keys -> {'unchanged' if eid is None else status}")
+        return "unchanged" if eid is None else status
+    finally:
+        values.close()
+
+
+def main(argv=None, log=print):
+    a = parse(argv)
+    extra = set(a.key_words.lower().split())
+    work = Path(a.data_dir) / "sources" / "work"
+    inventory: dict = {}
+    names: set = set()
+
+    def take_inventory(rows):
+        for r in rows:
+            st = str(r.get("sourcetype") or "")
+            if st:
+                inventory[st] = inventory.get(st, 0) + int(float(r.get("count") or 0))
+                names.add(st)
+                if r.get("index"):
+                    names.add(str(r["index"]))
+
+    log("Inventory: sourcetypes of the last 24 hours")
+    if not search(a, work, INVENTORY_SPL, take_inventory, log):
+        return 1
+    store = open_sources(a.data_dir)
+    try:
+        store.set_meta("inventory_at", str(time.time()))
+        unparsed = unparsed_sourcetypes(a.inv_root)
+        order = sorted(inventory, key=lambda s: (s not in unparsed, -unparsed.get(s, 0), -inventory[s], s))
+        recent = store.profiled_since(time.time() - a.refresh_days * 86400)
+        todo = [s for s in order if store.pseudonym("sourcetype", s) not in recent]
+        log(f"{len(inventory)} sourcetypes, {len(inventory) - len(todo)} profiled recently, {len(todo)} to profile")
+        counts: dict = {}
+        for i, st in enumerate(todo, 1):
+            log(f"[{i}/{len(todo)}] {store.pseudonym('sourcetype', st)}")
+            r = profile_one(a, work, store, st, names, extra, log)
+            counts[r] = counts.get(r, 0) + 1
+        log("outbox: " + (", ".join(f"{n} {k}" for k, n in sorted(counts.items())) or "nothing new")
+            + ("." if a.post else ". Nothing was sent: see the Sources page."))
+    finally:
+        store.close()
+        shutil.rmtree(work, ignore_errors=True)
+    github.post_after_job(a, log)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

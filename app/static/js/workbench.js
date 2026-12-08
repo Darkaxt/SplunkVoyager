@@ -87,6 +87,34 @@ const WB = (() => {
       $('#u-log').textContent = (u.log || []).join('\n');
     };
     api('/api/update').then(show).catch(() => {});
+    if ($('#sr-save')) {
+      const srMsg = t => { $('#sr-msg').textContent = t; };
+      $('#sr-save').onclick = async () => {
+        try {
+          await api('/api/settings', {source_repo: $('#sr-repo').value, posting_enabled: $('#sr-post').checked,
+            coverage_target: $('#sr-cov').value, profile_refresh_days: $('#sr-days').value,
+            shape_key_words: $('#sr-words').value, proxy_url: $('#sr-proxy').value, proxy_user: $('#sr-puser').value});
+          srMsg('Saved.');
+        } catch (e) { srMsg(e.message); }
+      };
+      $('#sr-test').onclick = async () => {
+        srMsg('Testing...');
+        try { const r = await api('/api/sources/test', {}); srMsg((r.ok ? 'OK: ' : 'Failed: ') + r.message); }
+        catch (e) { srMsg(e.message); }
+      };
+      const setSecret = async (name, value) => {
+        try {
+          const r = await api('/api/settings/secret', {name, value});
+          $(`#sr-has-${name}`).textContent = r.secrets[name] ? 'saved' : 'not set';
+          $(`#sr-${name}`).value = '';
+          srMsg(value ? 'Saved.' : 'Cleared.');
+        } catch (e) { srMsg(e.message); }
+      };
+      document.querySelectorAll('[data-secret]').forEach(b => {
+        b.onclick = () => setSecret(b.dataset.secret, $(`#sr-${b.dataset.secret}`).value);
+      });
+      document.querySelectorAll('[data-clear]').forEach(b => { b.onclick = () => setSecret(b.dataset.clear, ''); });
+    }
     $('#u-save').onclick = async () => {
       try { await api('/api/settings', {auto_update: $('#u-mode').value, update_interval: $('#u-int').value}); $('#u-msg').textContent = 'Saved.'; }
       catch (e) { $('#u-msg').textContent = e.message; }

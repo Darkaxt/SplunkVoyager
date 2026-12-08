@@ -98,6 +98,7 @@ for k in range(5):
 
 JOBS, SEQ = {}, itertools.count(1)
 HOLD_BEFORE = None   # tests: jobs whose window starts before this epoch stay running until it is set back to None
+PROFILE_SUFFIX = ""  # tests: appended to the raw events the source profiler samples (a changed shape)
 
 
 def quoted(s):
@@ -108,7 +109,37 @@ def iso(t):
     return datetime.fromtimestamp(t, timezone.utc).isoformat(timespec="milliseconds")
 
 
+def profiler(search):
+    """The source profiler (stage 4): the inventory, and per sourcetype a 1,000-event sample and its fieldsummary.
+    The time range is ignored (this data is fixed in the past)."""
+    if "| stats count by index, sourcetype" in search:
+        agg = {}
+        for ev in EV:
+            agg[(ev["index"], ev["sourcetype"])] = agg.get((ev["index"], ev["sourcetype"]), 0) + 1
+        return [{"index": i, "sourcetype": s, "count": c} for (i, s), c in sorted(agg.items())], ["index", "sourcetype", "count"]
+    m = re.search(r'sourcetype="((?:[^"\\]|\\.)*)"', search)
+    if not m or "| head 1000" not in search:
+        return None
+    st = re.sub(r"\\(.)", r"\1", m.group(1))
+    evs = [ev for ev in EV if ev["sourcetype"] == st][:1000]
+    if "| fieldsummary" in search:
+        rows = []
+        for f in ("host", "index", "sourcetype"):
+            c = {}
+            for ev in evs:
+                c[ev[f]] = c.get(ev[f], 0) + 1
+            rows.append({"field": f, "count": len(evs), "distinct_count": len(c),
+                         "values": json.dumps([{"value": v, "count": k} for v, k in c.items()])})
+        return rows, ["field", "count", "distinct_count", "values"]
+    return ([{"_time": iso(ev["t"]), "_raw": ev["raw"] + PROFILE_SUFFIX, "index": ev["index"], "sourcetype": st,
+              "source": f"/var/log/{ev['index']}.log", "host": ev["host"]} for ev in evs],
+            ["_time", "_raw", "index", "sourcetype", "source", "host"])
+
+
 def run(search, e, l):
+    got = profiler(search)
+    if got is not None:
+        return got
     # Splunktego transforms: terms, or host="..." terms, never a pipe (the entity mapper's searches also start
     # with index=* but end in | stats or | eval)
     if re.match(r"\s*search\s+index=\*\s", search) and "|" not in search:

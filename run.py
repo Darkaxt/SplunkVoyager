@@ -259,6 +259,20 @@ def start_application(open_browser=True):
                 logger.error(f"Compressing finished export windows: {e}")
             _t.sleep(600)            # every 10 min: walking every investigation folder is not free
     threading.Thread(target=compress_finished_windows, daemon=True, name="packer").start()
+
+    def source_profiler():
+        """Q1: every hour, start the source profiler when its last inventory is a week old (and Splunk is signed in)."""
+        import time as _t
+        from app.services import workbench as _wb
+        while True:
+            _t.sleep(3600)
+            try:
+                jid = _wb.profiler_tick()
+                if jid:
+                    logger.info(f"Source profiler started: {jid}")
+            except Exception as e:
+                logger.error(f"Source profiler check: {e}")
+    threading.Thread(target=source_profiler, daemon=True, name="profiler").start()
     try:
         import updater
         import voyager_settings
