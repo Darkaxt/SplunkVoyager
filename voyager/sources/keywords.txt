@@ -1,0 +1,26 @@
+# Generic field-name words (Q3 key test). A key may leave only when every segment is listed here or in the
+# owner's shape_key_words setting. Keep this list to vocabulary any vendor would use; never data or names.
+access account accounts acct action actions activity addr address agent alert alerts algorithm allowed api app
+application applications arch args argument arguments attempt attempts attr attribute attributes audit auth
+authentication authorization avg base bcc bind blocked body bound browser bucket build bytes cache call caller
+category cause cc cert certificate change channel check checksum cipher city class classification cli client
+cmd code command comment community component computer config connection connections container content context
+cookie count country created creator criticality cs cs1 cs2 cs3 cs4 cs5 cs6 csrf ctx current data date day db
+debug default delay delta denied dept description dest destination detail details device dhcp direction dir
+disabled disk display dns domain download dst duration dvc elapsed email enabled encoding end endpoint engine
+entity env environment error errors event events exe exit expires ext extension external facility failed
+failure family field file filename files filter first flag flags flow format from fqdn group groups guid hash
+header headers health host hostname hosts http https icmp id ids image impact in inbound index info input
+instance interface internal ip ipv4 ipv6 is issuer item job kerberos key keys kind label lang language last
+latency layer length level line link list local location log logon logoff logons login logout lookup mac
+machine mail major malware match max md5 media member message method metric mime min minor mode model module
+msg name names nat net network new next node num number object old op operation org origin os out outbound
+outcome output owner package packets param params parent path payload peer pid pkts platform policy port ports
+ppid pre prev priority privilege proc process product profile program protocol proto provider proxy query
+queue rcpt reason received record ref referer referrer region registry remote reply report request requests
+resource response result results retries return risk role rule rules scheme score sec security seq sequence
+server service session severity sha1 sha256 share signature signer size sni source spt dpt src ssl ssh stage
+start state stats status subject subnet subtype success summary target task tcp technique tenant text thread
+threat time timestamp timezone title tls to token total trace transaction transport ttl tx rx type udp uid uri
+url usage user username users uuid value values vendor verb version via vlan volume web win zone
+system keywords opcode correlation execution sid password passwd secret

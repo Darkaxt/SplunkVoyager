@@ -1,0 +1,2 @@
+<134>Dec  8 10:00:00 fw-examplecorp-01 sshd[123]: user=jdoe src=198.51.100.7 action=accept
+<134>Dec  8 10:00:05 fw-examplecorp-01 sshd[124]: user=asmith src=198.51.100.8 action=reject

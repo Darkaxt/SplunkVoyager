@@ -1,0 +1,2 @@
+examplecorp_user_id=7 examplecorp_region=emea action=allow
+examplecorp_user_id=9 examplecorp_region=apac action=deny

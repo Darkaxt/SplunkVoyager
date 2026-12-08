@@ -1,0 +1,117 @@
+"""Q3: the default-deny anonymiser. Nothing from a sample but shape tokens and generic key names may reach a body."""
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from voyager.sources.anonymise import Blocked, anonymised_body, key_ok, leaks  # noqa: E402
+from voyager.sources.shape import Profile  # noqa: E402
+from voyager.sources.store import open_sources  # noqa: E402
+
+HOSTILE = ROOT / "tests" / "fixtures" / "sources" / "hostile"
+NAMES = {"examplecorp_sec", "examplecorp:fw", "/var/log/examplecorp/fw.log", "fw-examplecorp-01"}
+SENSITIVE = ["jdoe", "asmith", "Hunter2Secret", "203.0.113", "198.51.100", "examplecorp", "eyJhbGci", "AKIA",
+             "ws-jdoe", "emea", "apac", "operator", "guest", "corp.example", "4624"]
+
+
+def profile_of(name):
+    p, values = Profile(), set()
+    for line in (HOSTILE / name).read_text().splitlines():
+        for _, v in p.add({"_raw": line, "_time": "2026-12-08T10:00:00Z"}):
+            values.add(v)
+    return p.to_dict(), values
+
+
+def body_of(name, extra=frozenset(), splunk_says=None):
+    prof, values = profile_of(name)
+    return anonymised_body("st-0123456789", prof, splunk_says, values, NAMES, set(extra))
+
+
+class AnonymiseTest(unittest.TestCase):
+    def test_no_fixture_value_in_body(self):
+        for f in sorted(HOSTILE.glob("*.log")):
+            with self.subTest(fixture=f.name):
+                body = body_of(f.name).lower()
+                self.assertTrue(body.startswith("<!-- splunktego:st-0123456789 -->"))
+                for s in SENSITIVE:
+                    self.assertNotIn(s.lower(), body, f"{s} leaked from {f.name}")
+
+    def test_value_shaped_key_dropped(self):
+        body = body_of("value_keys.log")
+        self.assertIn("`user`", body)
+        self.assertIn("`role`", body)
+        self.assertNotIn("`admin`", body)
+        self.assertNotIn("`operator`", body)
+        self.assertIn("<key#1>", body)
+
+    def test_json_data_keys(self):
+        body = body_of("json_data_keys.log")
+        self.assertIn("`action`", body)
+        self.assertIn("<key#", body)
+        self.assertNotIn("logins`", body.replace("<key#", ""))   # the data key's child path is replaced whole
+
+    def test_company_key_replaced(self):
+        body = body_of("company_keys.log")
+        self.assertNotIn("examplecorp", body)
+        self.assertIn("`action`", body)
+        self.assertEqual(body.count("<key#"), 2)
+
+    def test_windows_event_keys(self):
+        body = body_of("winevent.log")
+        self.assertIn("`Event.EventData.Data[TargetUserName]`", body)
+        self.assertIn("<ipv4>", body)
+
+    def test_key_test(self):
+        self.assertTrue(key_ok("src_ip", set(), set()))
+        self.assertTrue(key_ok("destinationPort", set(), set()))
+        self.assertFalse(key_ok("jdoe_id", set(), set()))
+        self.assertTrue(key_ok("jdoe_id", set(), {"jdoe"}))
+        self.assertFalse(key_ok("user", {"user"}, set()))            # a key that is also a value
+        self.assertFalse(key_ok("10.0.0.1", set(), set()))
+        self.assertFalse(key_ok("port123", set(), set()))            # more than 2 digits
+        self.assertFalse(key_ok("x" * 41, set(), {"x" * 41}))
+
+    def test_splunk_says_only_tokens(self):
+        says = {"user": {"count": 3, "distinct_count": 2, "values": '[{"value":"jdoe","count":2}]',
+                         "min": "", "max": ""},
+                "examplecorp_dept": {"count": 3, "distinct_count": 1, "values": [{"value": "Finance", "count": 3}]}}
+        body = body_of("secrets.log", splunk_says=says)
+        self.assertIn("Splunk says", body)
+        self.assertNotIn("jdoe", body)
+        self.assertNotIn("Finance", body)
+        self.assertNotIn("examplecorp", body)
+
+    def test_leak_check_blocks(self):
+        self.assertEqual(leaks("a `jdoe` b", {"jdoe"}, set()), ["value"])
+        self.assertEqual(leaks("a examplecorp:fw b", set(), {"examplecorp:fw"}), ["name"])
+        self.assertEqual(leaks("<domain> 443 events json", {"main", "443", "events", "json"}, {"main"}), [])
+        # the owner lets a data word through the key test; the sample also has it as a value (a user name usually
+        # is): the final check still stops the body
+        prof, values = profile_of("json_data_keys.log")
+        with self.assertRaises(Blocked) as ctx:
+            anonymised_body("st-0123456789", prof, None, values | {"jdoe"}, NAMES, {"jdoe", "logins"})
+        self.assertEqual(ctx.exception.categories, ["value"])
+
+    def test_pseudonym_stable(self):
+        with tempfile.TemporaryDirectory() as a, tempfile.TemporaryDirectory() as b:
+            sa, sb = open_sources(Path(a)), open_sources(Path(b))
+            try:
+                p1 = sa.pseudonym("sourcetype", "examplecorp:fw")
+                self.assertRegex(p1, r"^st-[0-9a-f]{10}$")
+                self.assertEqual(p1, sa.pseudonym("sourcetype", "examplecorp:fw"))
+                self.assertRegex(sa.pseudonym("index", "examplecorp_sec"), r"^ix-[0-9a-f]{10}$")
+                self.assertNotEqual(p1, sb.pseudonym("sourcetype", "examplecorp:fw"))
+                self.assertEqual(sa.name_of(p1), ("sourcetype", "examplecorp:fw"))
+                sa.close()
+                sa = open_sources(Path(a))                            # the key survives a reopen
+                self.assertEqual(p1, sa.pseudonym("sourcetype", "examplecorp:fw"))
+            finally:
+                sa.close()
+                sb.close()
+
+
+if __name__ == "__main__":
+    unittest.main()
