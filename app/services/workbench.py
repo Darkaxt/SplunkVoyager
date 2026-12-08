@@ -533,13 +533,34 @@ def _progress(job):
     since = (job.get("step_started") or 0) - 2
     for g in st.get("progress", []):
         for m in glob.glob(g):
-            if os.path.getmtime(m) < since:
+            try:
+                s = os.stat(m)
+            except OSError:
+                continue
+            if s.st_mtime < since:
                 continue          # manifest of earlier work (another value of the same case)
-            man = _read(m, {})
-            ws = man.get("windows", [])
-            total += len(ws)
-            done += sum(w.get("state") == "done" for w in ws)
+            n_done, n_total = _manifest_counts(m, s)
+            total += n_total
+            done += n_done
     return {"done": done, "total": total} if total else None
+
+
+_manifest_cache = {}
+
+
+def _manifest_counts(path, st):
+    """(done, total) windows of an exporter manifest, parsed again only when the file changes: the page asks
+    every few seconds, and a long export's manifest holds thousands of windows."""
+    key = (path, st.st_mtime_ns, st.st_size)
+    got = _manifest_cache.get(key)
+    if got is None:
+        ws = _read(path, {}).get("windows", [])
+        got = (sum(w.get("state") == "done" for w in ws), len(ws))
+        if len(_manifest_cache) > 512:
+            _manifest_cache.clear()
+        if ws:                   # never remember a read that found nothing (a file being replaced)
+            _manifest_cache[key] = got
+    return got
 
 
 def job_status(d, jid, tail=40):

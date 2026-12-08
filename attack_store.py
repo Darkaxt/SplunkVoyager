@@ -23,6 +23,7 @@ Views for queries: payloads (payload + target), events (group + payload + target
 event_ips (one row per group and address).
 """
 import argparse
+from array import array
 import json
 import math
 import os
@@ -563,7 +564,7 @@ def _sizes(db, src, meta, requests, log):
     for (ln,) in db.execute("SELECT line FROM grp WHERE line IS NOT NULL"):
         bits[ln >> 3] |= 1 << (ln & 7)
     tgt = {(s, p): i for i, s, p in db.execute("SELECT id, site, path FROM target")}
-    samples, seen = defaultdict(list), defaultdict(int)
+    samples, seen = defaultdict(lambda: array("d")), defaultdict(int)     # 8 bytes a value, not a float object
     rnd = random.Random(7)
     upd, t0, last = [], time.time(), time.time()
     db.execute("CREATE TEMP TABLE sz(line INTEGER PRIMARY KEY, rb INTEGER, rn INTEGER, ob INTEGER, onn INTEGER, om INTEGER)")

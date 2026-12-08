@@ -453,8 +453,20 @@ const WB = (() => {
       } catch (e) { /* keep last view */ }
       finally { busy = false; }
     }
-    refresh();
-    setInterval(refresh, 3000);
+    // Every refresh reads each job's state on the server: often while something runs, rarely when nothing
+    // does, never while the tab is hidden (it catches up as soon as it is shown again).
+    const ACTIVE = new Set(['running', 'waiting', 'queued']);
+    let since = 0;
+    async function tick() {
+      const idle = last && !last.jobs.some(j => ACTIVE.has(j.status));
+      if (!document.hidden && (!idle || Date.now() - since >= 15000)) {
+        since = Date.now();
+        await refresh();
+      }
+      setTimeout(tick, 3000);
+    }
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) { since = Date.now(); refresh(); } });
+    tick();
   }
 
   return {listPage, invPage, settingsPage};
