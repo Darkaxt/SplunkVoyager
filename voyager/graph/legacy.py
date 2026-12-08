@@ -3,12 +3,17 @@ Release 1 entity-mapper cases on the graph page (U1).
 
     python voyager/graph/legacy.py --inv DIR
 
-The case's raw pulls (entities/seeds/*/raw, entities/groups/*/raw) are read where they are and ingested into the
-investigation's graph.db as one run, `legacy-<date>`, one window per pull. Nothing of the case is changed or
-deleted: its files stay until the owner removes them. Release 1 values carry no kind: a value is the kind the
-generic extractor reads in it, or an account when it reads none (a bare user name). A pull holds its values'
-own events, so each value counts as present in them even where the extractor doesn't see it. An event pulled
-by several values gives its structural facts (URL on host, e-mail in domain) once.
+The case's raw pulls (entities/seeds/*/raw/*, entities/groups/*/raw/*) are read where they are and ingested into
+the investigation's graph.db as one run, `legacy-<date>`, one window per pull folder. Nothing of the case is changed
+or deleted: its files stay until the owner removes them. Release 1 values carry no kind: a value is the kind the
+generic extractor reads in it, or an account when it reads none (a bare user name). A pull holds its values' own
+events, so each value counts as present in them even where the extractor doesn't see it.
+
+Each folder is read once: a pull shared by values searched together gives each event to the values it is tagged
+with. Values searched alone can pull the same event into folders of the same source; those events are recognised
+by a hash kept in a SQLite TEMP table (on disk past a few MB, never a Python set), so their structural facts and
+seed pairs count once. The run is complete only when its meta says so: an interrupted import stays importable and
+the next one continues the same run, skipping the folders graph.db already has.
 """
 import argparse
 import hashlib
@@ -47,13 +52,33 @@ def pulls(inv_dir):
     return [(sd, meta, tag) for sd in seeds for meta, tag in pivot_graph.seed_raw(cdir, sd)]
 
 
+def folders(inv_dir):
+    """[(node.json path, {tag: seed key})] in a fixed order (case.json's seeds, sorted globs); tag None: every
+    event of the folder is that one seed's."""
+    out = {}
+    for sd, meta, tag in pulls(inv_dir):
+        out.setdefault(meta, {})[tag] = seed_key(sd["value"])
+    return list(out.items())
+
+
+def _runs(st):
+    if st is None:
+        return []
+    out = []
+    for r in st.db.execute("SELECT id, meta FROM runs WHERE id LIKE ? ORDER BY created", (PREFIX + "%",)):
+        try:
+            out.append((r[0], json.loads(r[1] or "{}")))
+        except ValueError:
+            out.append((r[0], {}))
+    return out
+
+
 def imported(st):
-    return st is not None and st.db.execute("SELECT 1 FROM runs WHERE id LIKE ? LIMIT 1", (PREFIX + "%",)).fetchone() \
-        is not None
+    return any(m.get("complete") for _, m in _runs(st))
 
 
 def importable(inv_dir, st):
-    """The case has Release 1 pulls and they aren't in graph.db yet."""
+    """The case has Release 1 pulls and they aren't all in graph.db yet."""
     return not imported(st) and bool(pulls(inv_dir))
 
 
@@ -65,34 +90,55 @@ def seed_key(value):
     return "account", canonical("account", v)
 
 
+def _seen(db, src, ev, keys):
+    """Mark an event of a same-named source pulled by several values: the seeds that had it before (None: new)."""
+    h = hashlib.blake2b(f"{ev.get('_time')}\x00{ev.get('_raw')}".encode("utf-8", "replace"), digest_size=12).digest()
+    row = db.execute("SELECT seeds FROM temp.legacy_seen WHERE src=? AND h=?", (src, h)).fetchone()
+    if row is None:
+        db.execute("INSERT INTO temp.legacy_seen VALUES (?, ?, ?)", (src, h, json.dumps(sorted(keys))))
+        return None
+    prior = {tuple(k) for k in json.loads(row[0])}
+    db.execute("UPDATE temp.legacy_seen SET seeds=? WHERE src=? AND h=?",
+               (json.dumps(sorted(prior | {tuple(k) for k in keys})), src, h))
+    return prior
+
+
 def import_entity_case(inv_dir, st, log=print):
     """Ingest every raw pull of the case as run legacy-<date>. Returns {run, sources, events, facts}."""
-    todo = pulls(inv_dir)
+    todo = folders(inv_dir)
     if not todo:
         raise ValueError("this investigation has no entity-mapper searches to import")
     if imported(st):
         raise FileExistsError("the entity-mapper searches are already in the graph")
-    run = f"{PREFIX}{datetime.now():%Y%m%d-%H%M%S}"
-    values = sorted({sd["value"] for sd, _, _ in todo})
+    open_runs = _runs(st)
+    run = open_runs[0][0] if open_runs else f"{PREFIX}{datetime.now():%Y%m%d-%H%M%S}"
+    values = sorted({sd["value"] for sd, _, _ in pulls(inv_dir)})
     st.set_run_meta(run, {"run": run, "legacy": True, "values": values})
-    # sources pulled by more than one value: only there can an event repeat (hashes kept for those alone)
-    by_src = {}
-    for sd, meta, _ in todo:
-        by_src.setdefault(Path(meta).parent.name, set()).add(sd["value"])
-    seen = {}
-    events_all = facts_all = 0
-    for n, (sd, meta, tag) in enumerate(todo, 1):
+    names = {}
+    for meta, _ in todo:
+        names[Path(meta).parent.name] = names.get(Path(meta).parent.name, 0) + 1
+    db = st.db
+    db.execute("CREATE TEMP TABLE IF NOT EXISTS legacy_seen (src TEXT NOT NULL, h BLOB NOT NULL, seeds TEXT NOT NULL, "
+               "PRIMARY KEY (src, h)) WITHOUT ROWID")
+    db.execute("DELETE FROM temp.legacy_seen")
+
+    for n, (meta, tags) in enumerate(todo, 1):
         m = json.loads(Path(meta).read_text(encoding="utf-8"))
-        src = Path(meta).parent.name
-        shared = len(by_src[src]) > 1
+        folder = Path(meta).parent
+        src, shared = folder.name, names[folder.name] > 1
+        done = st.window_done(run, n)
+        if done and not shared:
+            continue                                      # in graph.db from the interrupted import
         span = [None, None]
 
         def events():
-            for _, _, ev in pivot_graph.read_parts_ref(Path(meta).parent):
+            for _, _, ev in pivot_graph.read_parts_ref(folder):
                 if isinstance(ev.get("result"), dict):
                     ev = ev["result"]                     # the exporter's json wrapping
-                if tag is not None and tag not in pivot_graph.ev_tags(ev):
-                    continue                              # pulled with other values; not this one's event
+                keys = [tags[None]] if None in tags else [tags[t] for t in pivot_graph.ev_tags(ev) if t in tags]
+                if not keys:
+                    continue                              # pulled for values of another group
+                ev["_voyager_seeds"] = keys
                 ev.setdefault("index", m.get("index") or "")
                 ev.setdefault("sourcetype", m.get("sourcetype") or "")
                 t = pivot_graph.to_epoch(ev.get("_time"))
@@ -100,21 +146,32 @@ def import_entity_case(inv_dir, st, log=print):
                     span[0] = t if span[0] is None else min(span[0], t)
                     span[1] = t if span[1] is None else max(span[1], t)
                 if shared:
-                    h = hashlib.blake2b(f"{ev.get('_time')}\x00{ev.get('_raw')}".encode("utf-8", "replace"),
-                                        digest_size=12).digest()
-                    s = seen.setdefault(src, set())
-                    ev["_voyager_seen"] = h in s
-                    s.add(h)
+                    prior = _seen(db, src, ev, keys)
+                    if prior is not None:
+                        ev["_voyager_seen"], ev["_voyager_prior"] = True, prior
                 yield ev
 
-        facts, per_st = fold(events(), [seed_key(sd["value"])], known=True)
+        if shared:
+            db.execute("BEGIN")                           # the hash inserts in one transaction
+        try:
+            if done:
+                for _ in events():                        # already ingested: only its hashes are needed again
+                    pass
+                continue
+            facts, per_st = fold(events(), lambda ev: ev["_voyager_seeds"], known=True)
+        finally:
+            if shared:
+                db.execute("COMMIT")
         st.ingest_window(run, {"n": n, "earliest": span[0], "latest": span[1]}, "", facts, summarize(per_st, 0))
         k = sum(per_st.values())
-        events_all += k
-        facts_all += len(facts)
-        log(f"  {sd['value']} / {m.get('index', '?')} / {m.get('sourcetype', '?')}: {k:,} events -> {len(facts):,} facts")
-    res = {"run": run, "sources": len(todo), "events": events_all, "facts": facts_all}
-    st.set_run_meta(run, {"run": run, "legacy": True, "values": values, **res})
+        log(f"  {', '.join(sorted(str(v[1]) for v in tags.values()))} / {m.get('index', '?')} / "
+            f"{m.get('sourcetype', '?')}: {k:,} events -> {len(facts):,} facts")
+    done_meta = st.runs()
+    w = next((r["windows"] for r in done_meta if r["id"] == run), [])
+    res = {"run": run, "sources": len(todo), "events": sum(x["summary"].get("events", 0) for x in w),
+           "facts": db.execute("SELECT COUNT(*) FROM provenance WHERE run=?", (run,)).fetchone()[0]}
+    st.set_run_meta(run, {"run": run, "legacy": True, "values": values, "complete": True, **res})
+    db.execute("DELETE FROM temp.legacy_seen")
     return res
 
 

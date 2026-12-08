@@ -57,6 +57,7 @@ def snapshot(d):
 class LegacyGraphTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)                            # last: after the stores tests close
         import voyager_settings
         self.vs = voyager_settings
         self._orig = voyager_settings.SETTINGS_PATH
@@ -85,7 +86,6 @@ class LegacyGraphTest(unittest.TestCase):
         _db.DB_PATH, _sess.COOKIE_DIR = self._paths
         self.vs.SETTINGS_PATH = self._orig
         self.wb.INV_ROOT = self._inv_root
-        self.tmp.cleanup()
 
     def api(self, tail=""):
         return f"/api/inv/{self.slug}/graph{tail}"
@@ -138,6 +138,76 @@ class LegacyGraphTest(unittest.TestCase):
         self.assertEqual(self.client.post(self.api("/import")).status_code, 409)
         g2 = self.client.get(self.api("?since=0")).get_json()
         self.assertEqual({(r["src"][1], r["dst"][1]): r["count"] for r in g2["relations"]}, rels)
+
+    def test_interrupted_import_resumes(self):
+        """A crash part-way leaves the case importable; importing again finishes it with the same counts as one
+        uninterrupted import."""
+        from voyager.graph import legacy, store
+        full_dir = self.wb.INV_ROOT / self.wb.create_investigation("Uninterrupted", "-7d", "now")["slug"]
+        release1_case(full_dir)
+        st_full = store.open_store(full_dir / "graph.db")
+        self.addCleanup(st_full.close)
+        legacy.import_entity_case(full_dir, st_full, log=lambda s: None)
+        st = store.open_store(self.dir / "graph.db")
+        self.addCleanup(st.close)
+        real, calls = st.ingest_window, []
+
+        def crash_on_second(*a, **k):
+            calls.append(1)
+            if len(calls) == 2:
+                raise KeyboardInterrupt("killed")
+            return real(*a, **k)
+        st.ingest_window = crash_on_second
+        with self.assertRaises(KeyboardInterrupt):
+            legacy.import_entity_case(self.dir, st, log=lambda s: None)
+        st.ingest_window = real
+        self.assertFalse(legacy.imported(st))
+        self.assertTrue(legacy.importable(self.dir, st))
+        res = legacy.import_entity_case(self.dir, st, log=lambda s: None)
+        self.assertTrue(legacy.imported(st))
+        self.assertEqual([r["id"] for r in st.runs()], [res["run"]])          # the same run, finished
+        counts = lambda s: sorted((tuple(r["src"]), tuple(r["dst"]), r["rel"], r["count"])
+                                  for r in s.changes_since(0)["relations"])
+        self.assertEqual(counts(st), counts(st_full))
+
+    def test_shared_pulls_count_once(self):
+        """Values searched together share one pull, and values searched alone can pull the same event: each
+        event's pair of seeds and its structural facts count once."""
+        from voyager.graph import legacy, store
+        d = self.wb.INV_ROOT / self.wb.create_investigation("Shared", "-7d", "now")["slug"]
+        e = d / "entities"
+        seeds = [{"value": IP, "slug": "198-51-100-23", "group": "g1", "gi": 0},
+                 {"value": "jdoe", "slug": "jdoe", "group": "g1", "gi": 1},
+                 {"value": "203.0.113.50", "slug": "203-0-113-50"}, {"value": "10.9.9.9", "slug": "10-9-9-9"}]
+        e.mkdir(parents=True)
+        (e / "case.json").write_text(json.dumps({"seeds": seeds}), encoding="utf-8")
+
+        def pull(folder, meta, rows):
+            folder.mkdir(parents=True)
+            (folder / "node.json").write_text(json.dumps(meta), encoding="utf-8")
+            (folder / "part-0001.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+        both = {**ev(2, f"src={IP} user=jdoe GET http://evil.example/a"), "voyager_seeds": ["0", "1"]}
+        only_ip = {**ev(3, f"src={IP} dst=10.0.0.5"), "voyager_seeds": ["0"]}
+        pull(e / "groups" / "g1" / "raw" / "net__fw", {"index": "net", "sourcetype": "fw:traffic", "seeds": [0, 1]},
+             [both, only_ip])
+        same = ev(4, "src=203.0.113.50 dst=10.9.9.9 GET http://evil.example/b")
+        pull(e / "seeds" / "203-0-113-50" / "raw" / "net__fw", {"index": "net", "sourcetype": "fw:traffic"}, [same])
+        pull(e / "seeds" / "10-9-9-9" / "raw" / "net__fw", {"index": "net", "sourcetype": "fw:traffic"},
+             [same, ev(5, "src=10.9.9.9 dst=10.0.0.7")])
+        st = store.open_store(d / "graph.db")
+        self.addCleanup(st.close)
+        legacy.import_entity_case(d, st, log=lambda s: None)
+        rels = {}
+        for r in st.changes_since(0)["relations"]:
+            k = (r["rel"], frozenset((r["src"][1], r["dst"][1])))
+            self.assertNotIn(k, rels, "one relation per pair")
+            rels[k] = r["count"]
+        self.assertEqual(rels[("seen-with", frozenset((IP, "jdoe")))], 1)
+        self.assertEqual(rels[("seen-with", frozenset((IP, "10.0.0.5")))], 1)
+        self.assertEqual(rels[("seen-with", frozenset(("203.0.113.50", "10.9.9.9")))], 1)
+        self.assertEqual(rels[("seen-with", frozenset(("10.9.9.9", "10.0.0.7")))], 1)
+        self.assertEqual(rels[("on-host", frozenset(("http://evil.example/a", "evil.example")))], 1)
+        self.assertEqual(rels[("on-host", frozenset(("http://evil.example/b", "evil.example")))], 1)
 
     def test_sanitized_export_has_no_excerpts(self):
         self.do_import()

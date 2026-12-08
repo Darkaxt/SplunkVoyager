@@ -46,23 +46,26 @@ def _structural(ents):
 def facts_from_event(event, seeds, known=False):
     """Facts of one event: `seen-with` from each seed present in it to every other entity, plus structural ones.
     known: the search matched the seeds in this event (a pull of their own), so they count as present even where
-    the generic extractor doesn't recognise them (a bare account name)."""
+    the generic extractor doesn't recognise them (a bare account name).
+    An event read before from another pull (Release 1 import) carries `_voyager_seen` (its structural facts are in)
+    and `_voyager_prior`, the seeds that pull was for: their own pairs are in, and so is a pair with a seed here
+    that the extractor reads in the event (the earlier pull saw it too)."""
     raw = event.get("_raw") or ""
     if not isinstance(raw, str):
         raw = json.dumps(raw)
     red = pivot_graph.redact(raw)
-    ents = _entities(red, event.get("host"))
-    if known:
-        ents |= set(seeds)
+    found = _entities(red, event.get("host"))
+    ents = found | set(seeds) if known else found
+    prior = event.get("_voyager_prior") or ()
     t = pivot_graph.to_epoch(event.get("_time"))
     common = dict(count=1, first=t, last=t, index=event.get("index") or "", sourcetype=event.get("sourcetype") or "",
                   parser=PARSER, parser_version=PARSER_VERSION, excerpt=red[:EXCERPT])
     facts, pairs = [], set()
     for s in seeds:
-        if s in ents:
+        if s in ents and s not in prior:
             for e in ents:
                 p = frozenset((s, e))
-                if e != s and p not in pairs:           # two seeds in one event: their pair once
+                if e != s and p not in pairs and not (e in prior and s in found):   # each pair once
                     pairs.add(p)
                     facts.append(Fact(src=s, dst=e, rel="seen-with", **common))
     for src, rel, dst in (() if event.get("_voyager_seen") else _structural(ents)):   # once per event
@@ -72,11 +75,12 @@ def facts_from_event(event, seeds, known=False):
 
 def fold(events, seeds, default_t=None, known=False):
     """Facts of many events folded to one per relation and source (memory: one row per relation, never per event),
-    and the event count per sourcetype. Each keeps its count, first/last time and the newest event's excerpt."""
+    and the event count per sourcetype. Each keeps its count, first/last time and the newest event's excerpt.
+    seeds: a list, or a function of the event giving its seeds (a pull shared by several values)."""
     agg, per_st = {}, Counter()
     for ev in events:
         per_st[str(ev.get("sourcetype") or "")] += 1
-        for f in facts_from_event(ev, seeds, known):
+        for f in facts_from_event(ev, seeds(ev) if callable(seeds) else seeds, known):
             t = f.first if f.first is not None else default_t
             k = (f.src, f.dst, f.rel, f.index, f.sourcetype, f.parser, f.parser_version)
             r = agg.get(k)
