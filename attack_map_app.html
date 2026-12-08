@@ -130,7 +130,9 @@ function embedded(P) {
         if (!x) m.set(k, x = [s, t, r[2], r[3], r[4], 0, 0, 0, 0, 0]); x[5] += r[5]; x[6] += r[6]; x[7] += r[7]; x[8] += r[8]; x[9] = Math.max(x[9], r[9]); }
       return [...m.values()]; },
     paths: async () => ({paths: [], path_pairs: []}),
-    detail: async (sel, offset, s) => (await P).details[s && s.type === 'node' ? 'node:' + s.id : 'arc:' + (s ? s.s + '\n' + s.t : '')] || null,
+    detail: async (sel, offset, s) => { const X = await P, d = X.details[s && s.type === 'node' ? 'node:' + s.id : 'arc:' + (s ? s.s + '\n' + s.t : '')];
+      if (!d) return null; const o = offset || 0, pg = d.page || 300;   // details list payload ids; rows are stored once
+      return Object.assign({}, d, {list: d.list.slice(o, o + pg).map(i => X.pays[i]), offset: o, page: pg}); },
     db: async host => ((await P).dbs || {})[host] || null,
     srcset: async (id, offset) => { const ips = ((await P).srcsets || {})[id] || []; return {ips: ips.slice(offset), total: ips.length, offset}; },
     feed: async (t0, t1) => ((await P).feed || []).filter(e => e.t > t0 && e.t <= t1)};
@@ -705,7 +707,7 @@ async function select(s, more) {
   let d;
   try { d = await SRC.detail(q, more ? selList.length : 0, s); } catch (e) { $('#detc').innerHTML = h + `<div class="err">${esc(e.message)}</div>`; wire(); return; }
   if (seq !== selSeq) return;
-  if (!d) { $('#detc').innerHTML = h + '<p class="muted">Not included in this exported copy.</p>'; wire(); return; }
+  if (!d) { $('#detc').innerHTML = h + '<p class="muted">This exported copy has no arrow details: every payload of this arrow is in the details of its address and of its site.</p>'; wire(); return; }
   selList = selList.concat(d.list);
   const lvl = n ? (n.level || 0) : (CUT.edgeLv.get(s.s + '\n' + s.t) || 0);
   h += `<dl>${n && n.kind !== 'callback' && TREES.inner.nodes.has(s.id) ? '' : `<dt>Level</dt><dd><span class="lv lv${lvl}">${esc(LVN[lvl])}</span></dd>`}
@@ -725,7 +727,7 @@ async function select(s, more) {
     selList.map(x => `<tr><td class="muted" style="white-space:nowrap">${fmt(x.t).slice(5)}<br>${x.n} req · ${esc((x.statuses || []).join(','))}${sizeTxt(x)}</td>
       <td><span class="ph" style="background:${PHCOL[PH[x.phase] ?? 0]}"></span>${esc(x.phase)}<br><span style="color:${catCol(x.cat)}">${esc(catLbl(x.cat))}</span></td>
       <td><div class="v">${esc(x.value)}</div><div class="muted">${esc(x.target)}${x.param ? ' ? ' + esc(x.param) : ''} · <span class="ips">${esc(x.srcs.join(', '))}</span>${x.nsrcs > x.srcs.length ? ` <a href="#" class="moreips" data-i="${selList.indexOf(x)}">+${(x.nsrcs - x.srcs.length).toLocaleString()}</a>` : ''}</div></td></tr>`).join('') + '</table>';
-  if (selList.length < d.payloads) h += `<div class="muted">${selList.length.toLocaleString()} of ${d.payloads.toLocaleString()} shown ${SRC.live ? '<button id="more">Next ' + d.page + '</button>' : ''}</div>`;
+  if (selList.length < d.payloads) h += `<div class="muted">${selList.length.toLocaleString()} of ${d.payloads.toLocaleString()} shown <button id="more">Next ${Math.min(d.page, d.payloads - selList.length).toLocaleString()}</button></div>`;
   h += `<div class="muted" style="margin-top:10px">Levels and the inner ring describe what the payloads show and ask for; they don't establish that an attack succeeded.</div>`;
   $('#detc').innerHTML = h; wire();
   const mb = $('#more'); if (mb) mb.onclick = () => { mb.disabled = true; select(s, true); };

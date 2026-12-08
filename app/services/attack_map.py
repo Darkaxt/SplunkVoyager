@@ -276,14 +276,13 @@ def schema(nd):
 
 
 EXPORT_FEED_MAX = 50000          # request groups listed in an exported copy's live feed (more: no live feed)
-EXPORT_NODES = 400               # addresses and sites with their details in an exported copy (most important first)
-EXPORT_LIST = 100                # payloads per detail in an exported copy
 
 
 def export(nd, title=""):
     """A copy of the ring map that opens without Voyager: (html, data.js). Every figure of the run; the activity
-    per address and site (the page groups it as you open and close); details of every group, of the most
-    important addresses and sites, of what the payloads reached for and of the callback hosts."""
+    per address and site (the page groups it as you open and close); details of every group, address and site, of
+    what the payloads reached for and of the callback hosts, each with every payload. A payload row is stored once
+    (pays) and the details list its id, so the copy grows with the payloads, not with payloads x nodes."""
     import base64
     import gzip
     root = Path(attack_store.__file__).resolve().parent
@@ -296,11 +295,19 @@ def export(nd, title=""):
         n_groups = db.execute("SELECT count(*) FROM grp g JOIN payload p ON p.id = g.payload WHERE p.attack = 1").fetchone()[0]
     finally:
         db.close()
-    details = {}
+    details, pays = {}, {}
 
     def put(nid, sel):
         d = detail2(nd, sel)
-        d["list"] = d["list"][:EXPORT_LIST]
+        ids, page = [], d["list"]
+        while True:
+            for r in page:
+                ids.append(r["id"])
+                pays.setdefault(r["id"], r)
+            if len(page) < d["page"]:
+                break
+            page = detail2(nd, sel, len(ids))["list"]
+        d["list"] = ids
         details["node:" + nid] = d
     kids = defaultdict(list)
     for n in summ["nodes_src"]:
@@ -319,22 +326,33 @@ def export(nd, title=""):
     rank = lambda n: (-(n["level"] or 0), -(n["payloads"] or 0))
     for side, nodes, key in (("src", summ["nodes_src"], "srcs"), ("site", summ["nodes_site"], "sites")):
         groups = [n for n in nodes if n["kind"] not in ("address", "site")]
-        leafs = sorted((n for n in nodes if n["kind"] in ("address", "site")), key=rank)[:EXPORT_NODES]
+        leafs = sorted((n for n in nodes if n["kind"] in ("address", "site")), key=rank)
         for n in groups + leafs:
             put(n["id"], {key: lv(n, side)})
     for r in summ["res"]:
         put(r["id"], {"res": [int(r["id"][2:])]})
     for c in summ["callbacks"]:
         put(c["id"], {"res": c["ids"]})
+    srcsets = defaultdict(list)                  # every address of the payloads' source sets (a row shows six)
+    db = _db(p)
+    try:
+        want = sorted({r["srcset"] for r in pays.values()})
+        for sid, ip in db.execute("SELECT x.srcset, a.ip FROM srcset_ip x JOIN ip a ON a.id = x.ip "
+                                  "WHERE x.srcset IN (SELECT value FROM json_each(?)) ORDER BY x.srcset, a.ip",
+                                  (json.dumps(want),)):
+            srcsets[sid].append(ip)
+    finally:
+        db.close()
     dbs = {d["label"]: db_detail(nd, d["label"]) for d in summ["dbs"]}
     fd = feed(nd, -1e18, 1e18, EXPORT_FEED_MAX) if n_groups <= EXPORT_FEED_MAX else []
     notes = []
     if n_groups > EXPORT_FEED_MAX:
         notes.append(f"live feed left out ({n_groups:,} request groups)")
-    notes.append(f"details: groups, the {EXPORT_NODES} most active addresses and sites, resources and callbacks "
-                 f"(first {EXPORT_LIST} payloads each); not arrows")
+    notes.append("details of every group, address, site, resource and callback with all their payloads; an arrow's "
+                 "payloads are in its address's details")
     summ["export_note"] = "Exported copy · " + "; ".join(notes) + " · every figure covers the whole run"
-    blob = json.dumps({"summary": summ, "act": act, "details": details, "dbs": dbs, "feed": fd},
+    blob = json.dumps({"summary": summ, "act": act, "details": details, "pays": pays, "srcsets": srcsets, "dbs": dbs,
+                       "feed": fd},
                       ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     data_js = "window.ATTACK_MAP_DATA_Z = \"" + base64.b64encode(gzip.compress(blob, 6)).decode("ascii") + "\";\n"
     html = (root / "attack_map_app.html").read_text(encoding="utf-8")

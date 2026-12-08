@@ -72,5 +72,54 @@ class AttackMapNoCapsTest(unittest.TestCase):
         self.assertEqual(sum(e["count"] for e in d["list"]), 301)
 
 
+def make_export_store(nd, addresses=401, heavy=301):
+    """A ring-ready attack.db: `addresses` addresses, each its own source set; the first sends `heavy` payloads, every
+    other address one."""
+    nd.mkdir(parents=True)
+    db = sqlite3.connect(nd / "attack.db")
+    db.executescript(attack_store.SCHEMA + attack_store.AGG_SCHEMA
+                     + "CREATE TABLE res(id INTEGER PRIMARY KEY, kind TEXT, value TEXT);"
+                       "CREATE TABLE res_pay(res INTEGER, payload INTEGER);")
+    for i in range(1, addresses + 1):
+        db.execute("INSERT INTO ip VALUES (?, ?)", (i, f"10.0.{i // 256}.{i % 256}"))
+        db.execute("INSERT INTO srcset VALUES (?, 1)", (i,))
+        db.execute("INSERT INTO srcset_ip VALUES (?, ?)", (i, i))
+    owners = [1] * heavy + list(range(2, addresses + 1))
+    for pid, sid in enumerate(owners, 1):
+        db.execute("INSERT INTO target VALUES (?, 's.example', ?)", (pid, f"/p{pid}"))
+        db.execute("INSERT INTO payload (id, uid, cat, attack, phase, target, param, value, requests) "
+                   "VALUES (?, ?, 'sqli', 1, 'probing', ?, 'q', ?, 1)", (pid, f"u{pid}", pid, f"' or {pid}=1"))
+        db.execute("INSERT INTO grp (payload, target, t, requests, srcset, statuses) VALUES (?, ?, ?, 1, ?, '200')",
+                   (pid, pid, 1000 + pid, sid))
+    attack_store.aggregates(db, log=lambda m: None)
+    db.commit()
+    db.close()
+    attack_store.update(nd / "attack.db", log=lambda m: None)
+
+
+class AttackMapExportNoCapsTest(unittest.TestCase):
+    def test_export_holds_every_address_and_payload(self):
+        import base64
+        import gzip
+        import json
+        with tempfile.TemporaryDirectory() as t:
+            nd = Path(t) / "inv" / "network" / "j1"
+            make_export_store(nd)
+            _html, data_js = am.export(nd)
+        blob = json.loads(gzip.decompress(base64.b64decode(data_js.split('"')[1])))
+        det, pays = blob["details"], blob["pays"]
+        self.assertIn("node:10.0.1.145", det)                       # the 401st address
+        heavy = det["node:10.0.0.1"]
+        self.assertEqual(len(heavy["list"]), 301)
+        self.assertEqual(len(set(heavy["list"])), 301)
+        self.assertTrue(all(str(i) in pays for i in heavy["list"]))
+        self.assertEqual(len(pays), 301 + 400)                      # each payload stored once
+        row = pays[str(heavy["list"][0])]
+        self.assertEqual(blob["srcsets"][str(row["srcset"])], ["10.0.0.1"])
+        note = blob["summary"]["export_note"]
+        self.assertNotIn("most active", note)
+        self.assertNotIn("payloads each", note)
+
+
 if __name__ == "__main__":
     unittest.main()
