@@ -1,5 +1,47 @@
 # Release notes
 
+## Release 2 (2026-12-08): Splunktego canvas
+
+Maturation stage 3 (`docs/MATURATION.md`, requirements G1-G8 and U1; design in `docs/SPLUNKTEGO_DESIGN.md`).
+
+### Do this after updating
+
+Nothing. No stored data is migrated or changed: investigations, jobs, settings and the app database keep their
+Release 1 formats. Jobs running during the update finish on the code they started with.
+
+### New: the Graph page
+
+- Each investigation has a **Graph** page (link on the investigation page): a Maltego-like canvas of what the
+  logs proved, stored per investigation in `graph.db` (entities, relations and where each was seen).
+- Type a value (IP, host, account, domain, URL, e-mail, hash...) and run a transform, or right-click an entity
+  on the canvas. Built in: "Search everywhere" (`index=* "value"`), "Everything logged by this host" and the
+  machine "Two hops". More can be added as JSON files in a folder named by `transforms_dir` in
+  `data/settings.json`.
+- Searches run **newest window first**: the latest facts appear within seconds and older ones keep arriving.
+  Each window's raw events are read once, turned into facts and deleted; the graph keeps what they proved and
+  where (index, sourcetype, window, count, first/last seen, one redacted excerpt, an "Open in Splunk" link
+  with the exact search and window).
+- Splunk search-disk quota: transform jobs hold new searches while their live jobs use more than 1,500 MB
+  (`splunk_quota_mb` in `data/settings.json`, 0 turns it off), one new search at a time, so the 2 GB account
+  quota isn't exceeded.
+- More than 50 values of one kind that link only to the same entity, or to the same few entities (a machine's
+  group of seeds, a two-hop's second step), arrive as one expandable, paged cluster; nothing is truncated.
+- A relation's count is the most events any one search found for it, so running a transform again, or over a
+  wider time range, doesn't double it; first and last seen span every search.
+- **Export** (full JSON with provenance) and **Export sanitised** (values replaced by `KIND_N`, no excerpts,
+  sources, runs or case name).
+
+### Release 1 investigations
+
+- Entity-mapper investigations open on the Graph page. **Import entity-mapper searches** reads their saved raw
+  pulls into the graph once. This is optional, and it changes or deletes none of the case's files: they stay
+  until you delete them. The entity mapper itself works as before.
+
+### Memory
+
+Reference transform (mock Splunk, 200,000 events, 71 s): the server peaks at 57 MiB and idles at 78 MiB;
+the transform job peaks at 215 MiB (272 MiB together). Details in "Stage 3 evidence", `docs/MATURATION.md`.
+
 ## Release 1 (2026-12-08): reliability and security
 
 Maturation stages 1 and 2 (`docs/MATURATION.md`, requirements R1-R9 and S1-S5).

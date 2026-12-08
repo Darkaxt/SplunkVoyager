@@ -36,15 +36,22 @@ LOG_FILE = os.path.join(LOG_DIR, 'splunkvoyager.log')
 LOG_LEVEL = logging.INFO
 LOG_FORMAT = '%(asctime)s - %(name)s - %(levelname)s - %(message)s'
 
-# Configure logging
-logging.basicConfig(
-    level=LOG_LEVEL,
-    format=LOG_FORMAT,
-    handlers=[
-        logging.FileHandler(LOG_FILE),
-        logging.StreamHandler()
-    ]
-)
+# Configure logging: the console here; the log file only when the app is started (run.py calls log_to_file), so
+# importing the app from tests or tools never writes into the real data/logs.
+logging.basicConfig(level=LOG_LEVEL, format=LOG_FORMAT, handlers=[logging.StreamHandler()])
+
+
+def log_to_file(path=LOG_FILE):
+    """Also write the log to `path` (data/logs/splunkvoyager.log). Calling it twice adds nothing."""
+    root = logging.getLogger()
+    target = os.path.abspath(path)
+    if any(isinstance(h, logging.FileHandler) and h.baseFilename == target for h in root.handlers):
+        return
+    handler = logging.FileHandler(target)
+    handler.setFormatter(logging.Formatter(LOG_FORMAT))
+    root.addHandler(handler)
+    if root.level > LOG_LEVEL or root.level == logging.NOTSET:
+        root.setLevel(LOG_LEVEL)
 
 # Create a logger
 logger = logging.getLogger('splunkvoyager')

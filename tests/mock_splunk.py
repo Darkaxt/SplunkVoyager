@@ -97,6 +97,7 @@ for k in range(5):
     other(T0 + 86400 + 1800 + k * 60, "net", "fw:traffic", "fw-01", f"action=blocked src={A1} dst=10.0.0.8 dport=22 proto=tcp")
 
 JOBS, SEQ = {}, itertools.count(1)
+HOLD_BEFORE = None   # tests: jobs whose window starts before this epoch stay running until it is set back to None
 
 
 def quoted(s):
@@ -108,6 +109,15 @@ def iso(t):
 
 
 def run(search, e, l):
+    # Splunktego transforms: terms, or host="..." terms, never a pipe (the entity mapper's searches also start
+    # with index=* but end in | stats or | eval)
+    if re.match(r"\s*search\s+index=\*\s", search) and "|" not in search:
+        hosts = [re.sub(r"\\(.)", r"\1", h).lower() for h in re.findall(r'host="((?:[^"\\]|\\.)*)"', search)]
+        terms = [q.lower() for q in quoted(search)]
+        hit = (lambda ev: ev["host"].lower() in hosts) if hosts else (lambda ev: any(t in ev["raw"].lower() for t in terms))
+        rows = [{"_time": iso(ev["t"]), "_raw": ev["raw"], "index": ev["index"], "sourcetype": ev["sourcetype"],
+                 "host": ev["host"]} for ev in sorted(EV, key=lambda x: -x["t"]) if e <= ev["t"] < l and hit(ev)]
+        return rows, ["_time", "_raw", "index", "sourcetype", "host"]
     if "by site uri_path uri_query" in search:      # network analysis aggregation
         g = {}
         for ev in EV:
@@ -219,8 +229,9 @@ class H(BaseHTTPRequestHandler):
             w.writerows(page)
             return self.send(200, s.getvalue(), "text/csv")
         n = len(j["rows"])
+        held = HOLD_BEFORE is not None and j["earliest"] < HOLD_BEFORE
         return self.send(200, json.dumps({"entry": [{"content": {
-            "isDone": True, "dispatchState": "DONE", "doneProgress": 1, "resultCount": n, "eventCount": n, "scanCount": n,
+            "isDone": not held, "dispatchState": "RUNNING" if held else "DONE", "doneProgress": 1, "resultCount": n, "eventCount": n, "scanCount": n,
             "runDuration": 1, "reportSearch": "stats" if "stats" in j["search"] else "", "messages": [], "ttl": 600}}]}))
 
     def do_POST(self):
@@ -233,7 +244,7 @@ class H(BaseHTTPRequestHandler):
         search = body["search"][0]
         rows, cols = run(search, int(float(body["earliest_time"][0])), int(float(body["latest_time"][0])))
         sid = f"job.{next(SEQ)}"
-        JOBS[sid] = {"rows": rows, "cols": cols, "search": search}
+        JOBS[sid] = {"rows": rows, "cols": cols, "search": search, "earliest": int(float(body["earliest_time"][0]))}
         return self.send(201, json.dumps({"sid": sid}))
 
     def do_DELETE(self):

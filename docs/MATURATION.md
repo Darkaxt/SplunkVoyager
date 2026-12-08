@@ -12,6 +12,13 @@ CPU/RAM) and the owner's decisions of the same day.
 - **D2 Hot/cold storage.** Logs are stored split: relevant events in a hot store that every view and analysis
   reads; noise in a separate high-ratio compressed cold file, plus aggregate counts. Nothing is lost. Cold data
   is read only for a full re-analysis or on explicit request.
+- **D4 Splunktego (2026-12-08, replaces D2).** Voyager becomes a graph-first, Maltego-style tool over Splunk:
+  transforms search newest first, results are analysed as they arrive and raw logs are dropped once their facts
+  are stored. Unparsed sources are reported as shape-only issues to a private repo. The approved design is
+  `docs/SPLUNKTEGO_DESIGN.md`; the owner put the canvas and the source reporting first. D2 was a maintenance
+  request and is superseded: raw data is not kept in a cold store.
+- **D5 Auto-update safety (owner, 2026-12-08).** Every merge to `main` reaches installed copies by itself, so
+  every stage must keep stored investigations working across the update (requirement U1).
 - **D3 Release.** Work happens on the `maturation` branch, one commit per finding, with the full suite per
   stage. It is merged to `main` (which auto-updates installs) at milestones, each with a release note.
 - Standing Payload Analyzer rules: `payload_analyzer/` is vendored from Darkaxt/payload-analyzer and is fixed
@@ -35,6 +42,16 @@ The design choices in this program should lead there and not away from it:
   time-bounded, so a later knowledge graph can merge them.
 
 ## Requirements and acceptance criteria
+
+### U: updates and stored data (D5, every stage)
+- **U1** Each stored format (investigation and job JSON, `graph.db`, attack store, app database, settings)
+  carries a version. Readers accept every earlier released version. Migrations are forward-only, run on a copy
+  that replaces the original atomically, and keep a one-time backup until the next release. An update never
+  deletes investigation data: the "discard raw" rule applies to jobs started by the new code only, and older
+  investigations keep their exported files until the owner deletes them. A job running during an update
+  finishes on the code it started with, or is shown as interrupted and resumable by the new code. Each release
+  note lists any migration. *Accept:* per stage, tests that open fixtures written by the previous release and
+  resume a job whose state the previous release wrote.
 
 ### R: reliability and data integrity
 - **R1** The app database (`app/models/database.py`) uses WAL and a busy timeout. A failed write is surfaced,
@@ -88,6 +105,65 @@ The design choices in this program should lead there and not away from it:
 - **A7** Front-end page scripts sit in a single `window.Voyager` namespace, and the root report templates move
   under `templates/reports/`.
 
+### G: Splunktego canvas (D4, stage 3)
+- **G1** Facts store: one SQLite `graph.db` per investigation holding entities (kind, canonical key, attributes),
+  relations (source, target, kind) and provenance rows (relation, run, window, index, sourcetype, parser id and
+  version, SPL hash, window range, count, first/last seen, one masked excerpt). Relation totals are computed
+  from provenance (count = sum within a search, the largest over searches, per the Stage 3 ruling C1; first = min,
+  last = max), so ingest is idempotent per window and independent of
+  order. A change counter supports "changes since N". *Accept:* the same windows ingested newest-first,
+  oldest-first and twice give identical graphs; readers see consistent data while a window commits.
+- **G2** Transforms: a registry of per-kind transforms (input kind, SPL template, parsers to run), shipped in
+  `voyager/` plus an optional in-house folder from settings. Values go through the shared SPL quoting.
+  *Accept:* hostile values stay one quoted term; unknown kinds are refused.
+- **G3** Newest-first, quota-aware export: the exporter can plan windows from `latest` backwards, growing from
+  a small first window, and before submitting a window it keeps its live jobs' reported disk use under a
+  margin (default 1,500 MB of the 2 GB quota, a setting), waiting otherwise. *Accept:* window-plan order test;
+  a mock where live jobs report high disk use holds the next submit until they are deleted.
+- **G4** Transform jobs: one job runs the exporter and ingests each window as soon as it is downloaded:
+  extract entities from `_raw` (the existing generic extractor), upsert facts, then delete the window's raw
+  file. Each window records events, events per sourcetype and how many a specific parser handled (none yet:
+  generic extraction counts as unparsed). *Accept:* mock-Splunk end-to-end: facts appear per window while
+  later windows are still running; no raw file remains; a killed and resumed job doesn't double-count.
+- **G5** Graph page: the investigation's live graph on a canvas (the pivot graph's renderer, no new library).
+  Right-click an entity: the transforms and machines for its kind. Side panel: attributes, relations with
+  counts and first/last seen, provenance with "open in Splunk" (exact SPL and window) and the excerpt. While a
+  job runs the page asks for changes since its last version (304 when unchanged) and adds them without a full
+  re-layout. More than 50 new neighbours of one kind from one node arrive as an expandable, paged cluster;
+  nothing is truncated. Existing entity-mapper cases open on this page too (read from their current files).
+  *Accept:* route tests (token, hostile labels escaped, since/304, cluster paging) and a real-browser check in
+  an isolated instance.
+- **G6** Machines: named chains of transforms with kind filters and a depth limit, shipped or from settings,
+  run as one job with each step's results appearing as they come. *Accept:* chain order, filters and depth
+  limit in tests.
+- **G7** The sanitised graph export leaves out excerpts and provenance and redacts values as the pivot graph's
+  `--sanitize` does. *Accept:* hostile-value test.
+- **G8** Memory: peak and idle of the server and job processes are measured for a reference transform (mock
+  Splunk, 200,000 events) and recorded in the ledger; later releases may not regress it. Target: under 1 GiB
+  while working, under 200 MiB idle.
+
+### Q: source reporting (D4, stage 4)
+- **Q1** Profiler: an inventory (`index=* | stats count by index, sourcetype`), then per sourcetype, largest
+  first and one search at a time, a `fieldsummary` and a sample of up to 1,000 recent `_raw` events (last 24
+  h), within the G3 quota margin. Sourcetypes that transforms returned unparsed are profiled first; profiles are
+  refreshed weekly. Splunk's fields are recorded as "Splunk says", never trusted.
+- **Q2** Shape profile per sourcetype: format (JSON, key=value, CSV, syslog, XML, free text), key names, a shape
+  token per value, length and timestamp statistics, counts.
+- **Q3** Anonymiser, default-deny: only shape tokens and key names passing a strict test are emitted; index,
+  sourcetype and source names become stable pseudonyms kept locally; a final check against every raw value and
+  name in the sample blocks the post on any match. *Accept:* hostile fixtures (secrets, IPs, user and host names,
+  company strings in key names, values shaped like keys, JSON with data in its keys): no fixture value or real
+  name in any output.
+- **Q4** Posting: every body goes to a local outbox; posting is off until the owner turns it on. Transport: the
+  GitHub REST API with `requests` through the configured authenticated proxy; one issue per sourcetype found by
+  a hidden marker (comment on change, nothing when unchanged); a pause between creations and `Retry-After` on
+  403/429; long bodies split across comments, never cut; a failed post never fails the job and is retried
+  next run; the token is never in a URL or log.
+- **Q5** Settings -> Source reporting: repo, token (paste-only, DPAPI, shown only as set with Replace/Clear),
+  proxy URL/user/password (password like the token), "Test connection", posting on/off, the outbox.
+- **Q6** Coverage page: per transform and rolling over recent transforms (event-weighted), the unparsed
+  sourcetypes ranked by events hit, and the owner's threshold (setting, 60-80%) for phase b.
+
 ### P: analyzer plugin layer (D1)
 - **P1** An analyzer interface: a name, the event selector it needs (sourcetypes and/or patterns), a streaming
   `analyze(events, out_dir, options)` and the outputs it declares (HTML report, CSV, facts JSON, CLI summary).
@@ -101,8 +177,11 @@ The design choices in this program should lead there and not away from it:
 - **P3** The entity mapper offers the installed analyzers instead of a hard-wired step, and the UI lists them.
   The core imports nothing Oracle-specific (grep-verified).
 - **P4** The plugin interface is documented with a minimal example plugin used by the tests.
+- **P5** Parsers work on `_raw`. Splunk's extracted fields are used only for sources on a settings allowlist.
+  Events that only the generic extractor handled count as unparsed for coverage (Q6).
 
-### H: hot/cold storage (D2)
+### H: storage (D2 superseded by D4)
+H1 and H2 are replaced by H6. H3-H5 stand.
 - **H1** Network runs: after the analysis, merged request lines are split into a hot file and a cold file.
   - Hot holds lines referenced by non-benign units, plus lines from attacking sources (the report's "related
     crawling").
@@ -112,6 +191,10 @@ The design choices in this program should lead there and not away from it:
   *Accept:* end-to-end test showing an identical analysis from hot + cold, and the store built from hot only.
 - **H2** Entity-mapper pulls: events consumed by a graph relation or an analyzer selector are hot; the rest are
   cold, with counts per index/sourcetype/hour. The graph and analyzers read hot; "include noise" reads both.
+- **H6** Network runs and entity-mapper pulls move onto the streaming engine: newest first, each window analysed
+  as it arrives (the Payload Analyzer per window on network runs), then its raw data deleted. Re-analysis
+  re-queries Splunk from provenance. *Accept:* the same findings as the batch path on the existing fixtures; no
+  raw files left after a run.
 - **H3** Findings are written as one record per line per list (sources, callbacks, hidden, credentials), plus
   a small summary file. The page and the full lists stream and page from these with offset/limit; the worker
   never loads a whole findings file. Old `findings.json` is still read (converted once).
@@ -145,15 +228,18 @@ One ACTIVE stage at a time. Full suite at each stage's closure, plus a review ag
 | Stage | Objective | Requirements | Milestone |
 | --- | --- | --- | --- |
 | 1 | Reliability and data integrity | R1-R9 | |
-| 2 | Security | S1-S5 | **Release 1** (stages 1-2) |
-| 3 | Package structure and shared helpers (prerequisite for 4-5) | A1-A4, A6, A7 | |
-| 4 | Analyzer plugin layer | P1-P4 | **Release 2** |
-| 5 | Hot/cold storage and the scaling it enables | H1-H5, C1-C3, C5 | |
-| 6 | Upstream analyzer performance | C4 | **Release 3** (stages 5-6) |
-| 7 | Tests, UX, docs | T1-T3, A5 | **Release 4** |
+| 2 | Security | S1-S5 | **Release 1** (stages 1-2), shipped |
+| 3 | Splunktego canvas | G1-G8, U1 | **Release 2** |
+| 4 | Source reporting | Q1-Q6, U1 | **Release 3** |
+| 5 | Package structure and shared helpers | A1-A4, A6, A7, U1 | |
+| 6 | Parser and analyzer plugin layer | P1-P5, U1 | |
+| 7 | Streaming engine for everything | H3-H6, C1-C5, U1 | **Release 4** |
+| 8 | Tests, UX, docs | T1-T3, A5, U1 | **Release 5** |
 
-Dependencies: 4 and 5 build on 3's package and helpers. H2 uses P1's selectors. A5's docs describe the final
-architecture, so they come last.
+Order (owner, 2026-12-08): the canvas and the source reporting come first. New code lives in `voyager/` from
+stage 3 on and imports the existing helpers where they are; stage 5 moves and consolidates those. Stage 6
+needs the facts model of stage 3. A5's docs describe the final architecture, so they come last. The task plan
+of the active stage is in `docs/plans/`.
 
 ## Reconciliation ledger
 
@@ -161,11 +247,12 @@ architecture, so they come last.
 | --- | --- | --- | --- | --- | --- |
 | 1 | COMPLETE (2026-12-08) | R1-R9 | 0 | 0 | See "Stage 1 evidence" below |
 | 2 | COMPLETE (2026-12-08) | S1-S5 | 0 | 0 | See "Stage 2 evidence" below |
-| 3 | planned | | | | |
+| 3 | COMPLETE (2026-12-08) | G1-G8, U1 (Stage 3 scope) | 0 | 1 (U1 versions of investigation and job JSON, Stage 5) | See "Stage 3 evidence" below |
 | 4 | planned | | | | |
 | 5 | planned | | | | |
 | 6 | planned | | | | |
 | 7 | planned | | | | |
+| 8 | planned | | | | |
 
 ### Stage 1 evidence (2026-12-08)
 
@@ -233,3 +320,105 @@ architecture, so they come last.
 Already shipped to main before this program (2026-12-08, 6a299e8 and a378b40): the Host check against DNS
 rebinding, no cookies in API answers, one cookie file, the refresh crash, short-download notes, the zip handle
 leak, the CRLF log tail, cached manifest counts, polling only while visible, and compact size samples.
+
+### Stage 3 evidence (2026-12-08)
+
+- Commits ef74e35..HEAD on `maturation`, one per finding (G1, G4, G3, G2/G6, G4/G6, G5 API, G5 page,
+  G5/G7/U1, the mock fix, G8, then the review fixes below). Task plan: `docs/plans/2026-12-08-stage3-splunktego-canvas.md`.
+- Tests: G1 in `tests/test_graph_store.py` (newest-first, oldest-first and twice give one graph; a reader during
+  a commit sees the old graph; a search repeated or widened counts once; newer schema refused). G2 and G6 in
+  `tests/test_transforms.py` (hostile values stay one quoted term, unknown kinds and placeholders refused, chain
+  order, filters, depth limit). G3 and G4 in `tests/test_transform_job.py` (window-plan order, the quota hold
+  released when live jobs are deleted, facts per window while later windows run, no raw file left, a killed and
+  resumed job doesn't double-count). G4 extraction in `tests/test_graph_extract.py`. G5 in
+  `tests/test_graph_routes.py` (token, escaped hostile labels, since/304, cluster paging, node details with
+  provenance) and `tests/test_graph_view.py` (clusters over shared hubs). G7 and U1 in
+  `tests/test_graph_legacy.py` (a Release 1 entity-mapper case opens, imports without any file changing,
+  resumes an interrupted import, a second import is refused; sanitised export with hostile values). Release 1
+  exports resume through the unchanged manifest (version 1) in `tests/test_export_reliability.py`.
+- G8 (`tools/measure_transform.py`, mock Splunk, 200,000 events, pipeline-gate): after the review fixes (ticket e67172fc): transform done in 70.8 s; server 56.4 MiB at start, 56.8 MiB peak, 78.1 MiB idle after the page's full read; job process peak 215.1 MiB; total peak 271.9 MiB. Target (under 1 GiB working, under 200 MiB idle) met. The page's full read now shows 301 entities, 300 relations and 303 clusters: each of the 300 domains' ~97 URLs link only to the seed and that domain, so I3 folds them (before I3: 29,374 entities, 58,446 relations, 3 clusters, 92.0 s, total peak 272.2 MiB, idle 79.3 MiB, ticket 3f6a3bc3). The stored graph is the same; only what the page draws changed.
+- Full suite: 250 passed, 1190 subtests (pipeline-gate ticket bf973aa3, 3:21), after the review fixes. The
+  real `data/` was listed before and after: unchanged. An earlier full run (ticket aa7f56ec, 239 passed, 2
+  failed) found that the mock Splunk's new transform branch also answered the entity mapper's searches; fixed
+  in da44915. The full suite was not run during Tasks 1-8, which let that regression through to the closure run.
+- Real browser (Claude in Chrome, isolated harness: scratch data, mock Splunk, 127.0.0.1:5077): facts arrive
+  newest window first during a transform; right-click transforms; side panel with provenance and "Open in
+  Splunk"; a 120-member cluster paged onto the canvas 50 at a time; a Release 1 case imported from its button;
+  Export and Export sanitised. After I3: a cluster shared by two hubs draws one edge to each, and its members
+  join the canvas linked to both (105 edges for 50 members, no console errors). Fixed during the check: the
+  empty-canvas overlay ignored `hidden`, label halos were unreadable under a dark-mode extension, and expanded
+  clusters settled into a lattice.
+- Review (one agent over ef74e35..8096a2e), re-graded by effect. Fixed, each with a test seen failing first:
+  - C1: counts were summed across searches, so running a transform again, or over a wider range, doubled them.
+    `test_repeat_run_counts_once`, `test_reverse_seen_with_is_one_relation`, `test_two_seeds_one_pair`.
+  - C2: an interrupted Release 1 import counted as done. `test_interrupted_import_resumes`.
+  - I4: the import held every event hash in a Python set and re-read each pull once per seed value.
+    `test_shared_pulls_count_once`; hashes now live in a temporary SQLite table.
+  - I3: only degree-1 leaves were clustered, so a machine's group or a two-hop's second step drew hundreds of
+    shared neighbours one by one. `test_shared_neighbours_cluster`, `test_incremental_feed_reports_whole_group`.
+  - I5: importing the app bound a log file handler to the real `data/logs` (pytest's logging plugin hid it;
+    plain unittest wrote there). `test_no_file_handler_into_real_data`, `test_log_to_file_once`.
+- Rulings (each with what it costs if wrong):
+  - Task 1: the windows table's change column is `version` (the plan said `done_version`): one name for the
+    change counter. Cost: a rename migration.
+  - Task 3: with a quota, at most one new search per poll, and only while this run's jobs use less than the
+    margin (a job's size is unknown before it runs; the overshoot is at most one job). Cost: a slower ramp-up.
+  - Task 4: SPL templates take values only through `{terms}` and `{field:NAME}`; anything else is refused.
+    Cost: in-house transforms needing other shapes wait for a new placeholder.
+  - Task 4: tests and code were written together, RED not observed; the tests were checked by reading that they
+    pin the quoting.
+  - Task 5: a machine's next frontier is read back from `graph.db`, so a resumed machine computes the same next
+    step; values are searched in groups of 40 (one exporter child per group), none dropped. Cost: one more
+    query per step.
+  - Task 6: clusters span all runs (the plan said per run). The degree-1-only rule of Task 6 is superseded by
+    the I3 fix. Cost: the feed is incremental, so a cluster changed by a later run shows its new size when the
+    page next reads it.
+  - Task 6: the `graph.db` opening helper is in `app/routes/workbench.py` (it only maps HTTP errors); every
+    response now has `X-Content-Type-Options: nosniff`.
+  - Task 7: the page route is in `workbench_bp` (the plan said `views.py`); the running indicator is the
+    `X-Graph-Running` header, also on 304. `test_graph_page_serves` was written after the route (RED not
+    observed). The first harness run appended about 59 KB of its own log lines to the real
+    `data/logs/splunkvoyager.log`; no secrets, truncated back to its prior 5,611 bytes; the cause is fixed by I5.
+  - Task 8: the Release 1 import runs as a transform-locked job, not inside the request (pulls can be GBs).
+    Cost: a slower first view of small cases.
+  - Task 8: untyped Release 1 seeds take the kind the extractor reads for the whole value, else `account`
+    (Release 1 stored no kind). Cost: an unusual seed is drawn as an account.
+  - Task 8: each seed counts as present in its own pull's events, even where the extractor can't see it.
+    Cost: a relation inferred from a search hit that the raw text doesn't show.
+  - Task 8: a second import returns 409; the case files are never modified (the transform lock file aside,
+    which is app state).
+  - Task 8: legacy windows span the observed event times with an empty SPL hash (Release 1 kept no SPL), so
+    imported provenance has no "Open in Splunk" link; after I4 there is one window per pull folder.
+  - Task 8: the Import button, Export links and the empty-canvas import hint were added (G5: Release 1 cases
+    open on the page).
+  - Final, C1: a relation's count is the largest over its searches (a search is one run and SPL hash; its count
+    is the sum over its windows); first and last span every search; `seen-with` is one relation for both
+    directions. This revises G1's "count = sum" to keep G1's own acceptance (ingest repeated gives one graph).
+    Cost: two different searches with disjoint evidence show the larger count, not the sum.
+  - Final, I3: a cluster is the values of one kind linked to exactly the same hubs (each with more than 50
+    links) and nothing else; a value linked to more than 8 hubs stays a node. Cost: a group spread over hub
+    sets that differ by one entity is not folded.
+  - Final, declined to judge by the reviewer: the sanitised export keeps first/last timestamps and relation
+    kinds (needed for timelines, no identifiers; cost: timing correlation with an outside timeline), stands.
+    Untyped seeds default to `account`, stands (above). Helper and route placement: structure only, stands.
+    G8 numbers were not rerun by the reviewer: rerun after the fixes (above). `spl_quote`, `variants` and
+    `redact` are older helpers outside the diff, covered by Stage 2's tests, stand. The layout `settle()`:
+    browser-checked, stands.
+- Deferred minors (from the review):
+  - The quota bookkeeping is empty on resume (the first poll may submit over the margin), and it isn't shared
+    across investigations (two transforms at 1,500 MB each pass 2 GB).
+  - A relation that drops to count 0 can leave an end node with no edges; hub degrees count empty relations.
+  - `view.feed` reads degrees outside the `changes_since` snapshot.
+  - `start_machine` ignores a requested earliest/latest.
+  - `legacy.importable()` lists the case folder on every 2 s poll.
+  - Entity attributes are never written (G1's attributes are always `{}`).
+  - A queued transform whose runner died stays queued, so the page keeps showing "running".
+- Tracked deferral: U1's "each stored format carries a version" holds for `graph.db` (`schema_version` 1, newer
+  refused) and the export manifest (version 1); the investigation and job JSON still have no version field.
+  Stage 3 changed neither format. Destination: Stage 5 (A2 consolidates those helpers): add the field, read a
+  missing one as Release 1. Verify: a test opening Release 1 fixtures through the new readers.
+- U1 for this release: no stored format changed, nothing is migrated; `graph.db` is new; settings gain
+  `transforms_dir` and `splunk_quota_mb` (default 1,500). The import is optional and deletes nothing.
+- Refactoring assessment: `extract.fold()` is shared by transform jobs and the import; `store.totals()` is the
+  one aggregation behind the store, the export and the view. The duplicated JSON state helpers in `jobrun.py`
+  and `app/services/workbench.py` stay with A2 (now Stage 5). No consolidation stage is needed.

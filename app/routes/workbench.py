@@ -67,6 +67,20 @@ def investigation_page(slug):
     return render_template("investigation.html", current_user=g.user, inv=inv, settings=voyager_settings.load())
 
 
+@workbench_bp.route("/investigations/<slug>/graph")
+def graph_page(slug):
+    from htmlsafe import json_for_script
+    from voyager.graph.entities import KINDS
+    try:
+        inv = wb.get_investigation(slug)
+        inst = voyager_settings.instance(inv.get("instance") or None)
+    except (FileNotFoundError, ValueError):
+        abort(404)
+    data = {"slug": inv["slug"], "name": inv.get("name") or inv["slug"], "kinds": list(KINDS),
+            "instance": {"base": inst.get("base") or "", "locale": inst.get("locale") or "", "app": inst.get("app") or ""}}
+    return render_template("graph.html", current_user=g.user, inv=inv, page_data=json_for_script(data))
+
+
 @workbench_bp.route("/settings")
 def settings_page():
     return render_template("settings.html", current_user=g.user, settings=voyager_settings.load())
@@ -425,3 +439,127 @@ def api_job_log(slug, jid):
         return Response(wb.read_log(slug, jid, _int(request.args.get("tail"), 400)), mimetype="text/plain")
     except (ValueError, FileNotFoundError):
         abort(404)
+
+
+# ------------------------------------------------------------------ Splunktego graph (G5)
+def _graph(slug, fn):
+    """Run fn(store) on the investigation's graph.db; an investigation without one answers as an empty graph
+    (Release 1 cases open too, U1) and nothing is created by reading."""
+    from voyager.graph import store as gstore
+    try:
+        d = wb.inv_dir(slug)
+    except (ValueError, FileNotFoundError):
+        abort(404)
+    p = d / "graph.db"
+    if not p.is_file():
+        return fn(None)
+    try:
+        st = gstore.open_store(p)
+    except gstore.StoreVersionError as e:
+        return _err(e, 409)
+    try:
+        return fn(st)
+    finally:
+        st.close()
+
+
+@workbench_bp.route("/api/inv/<slug>/graph")
+def api_graph(slug):
+    from voyager.graph import legacy, view
+    since = max(0, _int(request.args.get("since"), 0))
+
+    def go(st):
+        g = view.feed(st, since) if st else {"version": 0, "entities": [], "relations": [], "clusters": []}
+        g["importable"] = legacy.importable(wb.inv_dir(slug), st)     # a Release 1 case not imported yet (U1)
+        etag = f'"{g["version"]}"'
+        running = "1" if wb.transform_running(slug) else "0"     # the canvas polls every 2 s while a job runs
+        if request.headers.get("If-None-Match") == etag:
+            return Response(status=304, headers={"ETag": etag, "X-Graph-Running": running})
+        resp = jsonify(g)
+        resp.headers["ETag"] = etag
+        resp.headers["X-Graph-Running"] = running
+        return resp
+    return _graph(slug, go)
+
+
+@workbench_bp.route("/api/inv/<slug>/graph/import", methods=["POST"])
+def api_graph_import(slug):
+    from voyager.graph import legacy
+
+    def go(st):
+        if legacy.imported(st):
+            return _err("the entity-mapper searches are already in the graph", 409)
+        try:
+            return jsonify({"status": "started", "job": wb.start_legacy_import(slug)})
+        except RuntimeError as e:
+            return _err(e, 409)
+        except ValueError as e:
+            return _err(e)
+    return _graph(slug, go)
+
+
+@workbench_bp.route("/api/inv/<slug>/graph/export")
+def api_graph_export(slug):
+    from voyager.graph import export
+    sanitize = request.args.get("sanitize") in ("1", "true", "yes")
+
+    def go(st):
+        if st is None:
+            return _err("this investigation has no graph yet", 404)
+        name = "" if sanitize else (wb.get_investigation_meta(slug) or {}).get("name") or slug
+        resp = jsonify(export.export_graph(st, sanitize, name))
+        fname = "graph-sanitized.json" if sanitize else f"graph-{slug}.json"
+        resp.headers["Content-Disposition"] = f'attachment; filename="{fname}"'
+        return resp
+    return _graph(slug, go)
+
+
+@workbench_bp.route("/api/inv/<slug>/graph/cluster/<cid>")
+def api_graph_cluster(slug, cid):
+    from voyager.graph import view
+
+    def go(st):
+        page = view.cluster_members(st, cid, _int(request.args.get("offset"), 0), _int(request.args.get("limit"), 50)) \
+            if st else None
+        return jsonify(page) if page else _err("no such cluster", 404)
+    return _graph(slug, go)
+
+
+@workbench_bp.route("/api/inv/<slug>/graph/node")
+def api_graph_node(slug):
+    from voyager.graph import view
+
+    def go(st):
+        n = view.node_detail(st, request.args.get("kind", ""), request.args.get("key", ""),
+                             _int(request.args.get("offset"), 0), _int(request.args.get("limit"), 50)) if st else None
+        return jsonify(n) if n else _err("no such node", 404)
+    return _graph(slug, go)
+
+
+@workbench_bp.route("/api/transforms")
+def api_transforms():
+    from voyager import transforms
+    from voyager.graph.entities import KINDS
+    kind = request.args.get("kind", "")
+    if kind not in KINDS:
+        return _err(f"unknown entity kind: {kind}")
+    return jsonify(transforms.load().for_kind(kind))
+
+
+@workbench_bp.route("/api/inv/<slug>/transform", methods=["POST"])
+def api_transform(slug):
+    d = _json()
+    kind, key = str(d.get("kind") or ""), str(d.get("key") or "")
+    try:
+        if d.get("machine"):
+            jid = wb.start_machine(slug, kind, key, str(d["machine"]))
+        elif d.get("transform"):
+            jid = wb.start_transform(slug, kind, key, str(d["transform"]), d.get("earliest") or None,
+                                     d.get("latest") or None)
+        else:
+            raise ValueError("choose a transform or a machine")
+        return jsonify({"status": "started", "job": jid})
+    except FileNotFoundError:
+        abort(404)
+    except ValueError as e:
+        return _err(e)

@@ -808,6 +808,71 @@ def start_entities(slug, values, earliest=None, latest=None, include="", max_eve
     return jid
 
 
+# ------------------------------------------------------------------ Splunktego: transforms and machines
+def _graph_job(slug, kind, key, what, name, earliest, latest):
+    """A job running voyager/transform_job.py from one entity; facts go to <investigation>/graph.db."""
+    from voyager import transforms
+    from voyager.graph.entities import canonical
+    d = inv_dir(slug)
+    inv = _read(d / "investigation.json", {})
+    if canonical(kind, key) is None:                      # also refuses an unknown kind (ValueError)
+        raise ValueError(f"not a valid {kind}: {key!r}")
+    reg = transforms.load()
+    try:
+        if what == "machine":
+            label = reg.machine(name)["label"]
+        else:
+            reg.spl(name, kind, [key])
+            label = reg.transforms[name]["label"]
+    except KeyError:
+        raise ValueError(f"no {what} {name!r} for {kind}")
+    earliest, latest = earliest or inv["earliest"], latest or inv.get("latest") or "now"
+    run = f"{datetime.now():%Y%m%d-%H%M%S}-{os.urandom(3).hex()}"
+    argv = [PY, str(ROOT / "voyager" / "transform_job.py"), "--inv", str(d), "--run", run, "--kind", kind,
+            f"--earliest={earliest}", f"--latest={latest}", f"--{what}={name}"] + _common_export_args(d)
+    # the value comes from the logs: after "--" a value such as "--base-search=... | delete" stays a value
+    argv += ["--", key]
+    steps = [{"name": f"{label}: {key[:60]}", "argv": argv,
+              "progress": [str(d / "graph" / "runs" / run / "*" / "export" / "manifest.json")]}]
+    jid = _new_job(d, "transform", f"{label}: {key}"[:100], steps, lock="transform",
+                   meta={"kind": kind, "key": key, what: name, "run": run})
+    _spawn(d / "jobs" / jid)
+    return jid
+
+
+def transform_running(slug):
+    """A transform or machine job of this investigation is queued, waiting or running (the canvas polls faster)."""
+    jd = inv_dir(slug) / "jobs"
+    if not jd.is_dir():
+        return False
+    return any(job_status(jd.parent, p.name, tail=0)["status"] in ("queued", "waiting", "running")
+               for p in jd.glob("transform-*"))
+
+
+def start_legacy_import(slug):
+    """Import the Release 1 entity-mapper searches into graph.db as a job (U1: their files are only read)."""
+    from voyager.graph import legacy
+    d = inv_dir(slug)
+    if not legacy.pulls(d):
+        raise ValueError("this investigation has no entity-mapper searches to import")
+    if transform_running(slug):
+        raise RuntimeError("a graph job is already running in this investigation")
+    steps = [{"name": "Import entity-mapper searches",
+              "argv": [PY, str(ROOT / "voyager" / "graph" / "legacy.py"), "--inv", str(d)]}]
+    jid = _new_job(d, "transform", "Import entity-mapper searches into the graph", steps, lock="transform",
+                   meta={"legacy": True})
+    _spawn(d / "jobs" / jid)
+    return jid
+
+
+def start_transform(slug, kind, key, transform, earliest=None, latest=None):
+    return _graph_job(slug, kind, key, "transform", transform, earliest, latest)
+
+
+def start_machine(slug, kind, key, machine):
+    return _graph_job(slug, kind, key, "machine", machine, None, None)
+
+
 def start_auth(slug):
     """Authentication analysis of the entity mapper's dump (failed / locked / successful logons)."""
     d = inv_dir(slug)

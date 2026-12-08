@@ -1,0 +1,28 @@
+{
+  "transforms": [
+    {
+      "name": "anywhere",
+      "label": "Search everywhere",
+      "kinds": ["*"],
+      "spl": "index=* {terms}"
+    },
+    {
+      "name": "same-host",
+      "label": "Everything logged by this host",
+      "kinds": ["host"],
+      "spl": "index=* {field:host}"
+    }
+  ],
+  "machines": [
+    {
+      "name": "two-hops",
+      "label": "Two hops: everywhere, then the new IPs, hosts and accounts",
+      "kinds": ["*"],
+      "steps": [
+        {"transform": "anywhere", "kinds": ["*"]},
+        {"transform": "anywhere", "kinds": ["ip", "host", "account"]}
+      ],
+      "depth": 2
+    }
+  ]
+}

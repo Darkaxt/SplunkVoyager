@@ -10,7 +10,7 @@ import logging
 from pathlib import Path
 from waitress import serve
 from app import create_app, LOOPBACK_HOSTS
-from app.config import HOST, PORT, DEBUG, logger, DB_PATH
+from app.config import HOST, PORT, DEBUG, logger, DB_PATH, log_to_file
 
 def confirm_wipe(yes=False):
     """List what --wipe removes and ask to type 'wipe'. Without a terminal, only --yes proceeds."""
@@ -338,7 +338,8 @@ def main():
             if not confirm_wipe(args.yes):
                 sys.exit(1)
             wipe_folders()
-        
+        log_to_file()     # after a wipe, so the old log file isn't held open while it is removed
+
         # Set debug environment variable if --debug flag is passed
         if args.debug:
             os.environ['SPLUNKVOYAGER_DEBUG'] = 'true'
