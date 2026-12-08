@@ -640,15 +640,23 @@ def plan(args, sp):
         ranges = [(earliest, latest)]
     if latest <= earliest:
         sys.exit("--latest must be after --earliest")
-    windows, i = [], 1
-    for lo, hi in ranges:
+    # newest first: the latest window is submitted first, so the most recent facts arrive first; --grow
+    # starts with one --chunk and doubles each next window up to --max-chunk (few jobs for a long quiet past)
+    newest = getattr(args, "newest_first", False)
+    grow = getattr(args, "grow", False)
+    max_step = parse_chunk(getattr(args, "max_chunk", None) or "1d")
+    bounds = []
+    for lo, hi in (reversed(ranges) if newest else ranges):
         step = parse_chunk(args.chunk) if args.chunk else hi - lo
-        t = lo
-        while t < hi:
-            end = min(t + step, hi)
-            windows.append({"n": i, "earliest": t, "latest": end, "state": "pending", "sid": None,
-                            "attempts": 0, "records": 0, "file": None, "notes": []})
-            t, i = end, i + 1
+        t = hi if newest else lo
+        while (t > lo) if newest else (t < hi):
+            a, b = (max(t - step, lo), t) if newest else (t, min(t + step, hi))
+            bounds.append((a, b))
+            t = a if newest else b
+            if grow:
+                step = max(step, min(step * 2, max_step))
+    windows = [{"n": i, "earliest": a, "latest": b, "state": "pending", "sid": None, "attempts": 0, "records": 0,
+                "file": None, "notes": []} for i, (a, b) in enumerate(bounds, 1)]
     fmt = args.format or "jsonl"
     return {
         "version": 1,
@@ -737,6 +745,10 @@ def _run(args, sp):
     warned_trunc = set(n for w in man.windows for n in w.get("notes", []) if "subsearch" in n.lower())
     last_status = 0
     next_submit, refused_logged = 0, False
+    # search-disk margin: Splunk rate-limits the account for hours once its jobs pass the disk quota, so with
+    # --quota-mb new jobs wait while this run's jobs already use that much (read from the last poll)
+    quota_mb = getattr(args, "quota_mb", 0) or 0
+    disk, told_quota = {}, False
     while True:
         try:
             for w in man.windows:  # a download interrupted by auth/network errors is redone
@@ -750,7 +762,16 @@ def _run(args, sp):
             recover_submitting(man, sp)
 
             # 1) submit new jobs up to the concurrency limit
-            for w in (pending[: max(0, args.max_jobs - len(active))] if time.time() >= next_submit else []):
+            slots = max(0, args.max_jobs - len(active))
+            if quota_mb:            # one job at a time, and only while under the margin: its size is unknown
+                used = sum(disk.get(w["sid"], 0) for w in active) / 1e6
+                slots = min(slots, 1) if used < quota_mb else 0
+                if not slots and pending and not told_quota:
+                    log(f"Holding new jobs: this run's jobs use {used:,.0f} MB of search disk (margin {quota_mb:,} MB)")
+                    told_quota = True
+                elif slots:
+                    told_quota = False
+            for w in (pending[:slots] if time.time() >= next_submit else []):
                 # recorded before create, so a job created just before a crash can be found and cancelled
                 w["attempts"] += 1
                 w["state"], w["marker"] = "submitting", uuid.uuid4().hex
@@ -789,6 +810,7 @@ def _run(args, sp):
                     restart(w, sp, args, "job expired before download")
                     man.save()
                     continue
+                disk[w["sid"]] = float(c.get("diskUsage") or 0)
                 sp.control(w["sid"], "setttl", ttl=str(args.job_ttl))  # keep alive across laptop sleep
                 if c.get("isFailed") or c.get("dispatchState") == "FAILED":
                     msg = "; ".join(t for _, t in job_messages(c))[:300]
@@ -827,6 +849,7 @@ def _run(args, sp):
                     packer.submit(exportfiles.pack_part, man.dir / w["file"], log)
                 if not args.keep_jobs:
                     sp.control(w["sid"], "cancel")  # free disk quota on Splunk
+                    disk.pop(w["sid"], None)
 
             if time.time() - last_status > 60:
                 summarize(man, sp)
@@ -1071,6 +1094,12 @@ def main():
     p.add_argument("--latest", default=None)
     p.add_argument("--chunk", help="window size, e.g. 30m, 6h, 1d (default: whole range as one window)")
     p.add_argument("--max-jobs", type=int, default=2, help="windows running at once on Splunk (default 2)")
+    p.add_argument("--newest-first", action="store_true", help="plan and submit the latest window first")
+    p.add_argument("--grow", action="store_true",
+                   help="first window is --chunk long, each next one doubles up to --max-chunk")
+    p.add_argument("--max-chunk", default="1d", help="largest window with --grow (default 1d)")
+    p.add_argument("--quota-mb", type=int, default=0,
+                   help="hold new jobs while this run's jobs use this much Splunk search disk (default 0 = off)")
     p.add_argument("--max-attempts", type=int, default=4)
     p.add_argument("--accept-incomplete", action="store_true",
                    help="keep windows that finished with indexer-peer errors instead of rerunning them")

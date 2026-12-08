@@ -185,6 +185,55 @@ class ExportReliabilityTest(unittest.TestCase):
         ws = self.manifest()["windows"]
         self.assertEqual([(w["state"], w["sid"]) for w in ws], [("pending", None), ("pending", None)])
 
+    # ------------------------------------------------------------------ G3: newest first, growing, quota
+    def test_newest_first_plan(self):
+        hi = 1792454400 + 3 * 86400
+        a = args_for(self.tmp.name, earliest="1792454400", latest=str(hi), chunk="1h", newest_first=True,
+                     grow=True, max_chunk="1d")
+        ws = splunk_export.plan(a, FakeSplunk())["windows"]
+        self.assertEqual((ws[0]["latest"], ws[0]["latest"] - ws[0]["earliest"]), (hi, 3600))
+        sizes = [w["latest"] - w["earliest"] for w in ws]
+        for prev, cur in zip(sizes, sizes[1:-1]):      # the last one is cut by the start of the range
+            self.assertEqual(cur, min(prev * 2, 86400))
+        for newer, older in zip(ws, ws[1:]):            # newest first, tiling with no gap or overlap
+            self.assertEqual(older["latest"], newer["earliest"])
+        self.assertEqual(ws[-1]["earliest"], 1792454400)
+        self.assertEqual([w["n"] for w in ws], list(range(1, len(ws) + 1)))
+
+    def test_default_plan_unchanged(self):
+        ws = splunk_export.plan(args_for(self.tmp.name), FakeSplunk())["windows"]
+        self.assertEqual([(w["n"], w["earliest"], w["latest"]) for w in ws],
+                         [(1, 1792454400, 1792458000), (2, 1792458000, 1792461600)])
+
+    def test_quota_holds_submit(self):
+        class SlowSplunk(FakeSplunk):
+            """Jobs take three polls to finish and each holds 800 MB of search disk until it's deleted."""
+            def __init__(self):
+                super().__init__()
+                self.polls, self.most = {}, 0
+
+            def create(self, *a, **k):
+                sid = super().create(*a, **k)
+                self.most = max(self.most, len(self.jobs))
+                return sid
+
+            def job(self, sid):
+                if sid not in self.jobs:
+                    return None
+                self.polls[sid] = self.polls.get(sid, 0) + 1
+                return {"isDone": self.polls[sid] >= 3, "dispatchState": "RUNNING", "resultCount": 1,
+                        "messages": [], "diskUsage": 800 * 10 ** 6}
+
+        sp = SlowSplunk()
+        splunk_export.run(args_for(self.tmp.name, latest=str(1792454400 + 4 * 3600), max_jobs=3, keep_jobs=False,
+                                   quota_mb=1500), sp)
+        self.assertEqual([w["state"] for w in self.manifest()["windows"]], ["done"] * 4)
+        self.assertEqual(sp.most, 2)                    # a third job waited for one to be deleted
+        sp2 = SlowSplunk()                              # without a quota, max_jobs alone limits
+        splunk_export.run(args_for(self.tmp.name + "/b", latest=str(1792454400 + 4 * 3600), max_jobs=3,
+                                   keep_jobs=False), sp2)
+        self.assertEqual(sp2.most, 3)
+
 
 if __name__ == "__main__":
     unittest.main()
