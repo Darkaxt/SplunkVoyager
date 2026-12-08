@@ -30,6 +30,7 @@ const WB = (() => {
       box = document.createElement('div');
       box.id = 'wb-notice';
       box.className = 'wb-notice';
+      box.hidden = true;                          // created by the first clear too: an empty box stays out of sight
       box.addEventListener('click', () => { if (!box.dataset.key) box.hidden = true; });
       document.body.appendChild(box);
     }
