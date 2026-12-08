@@ -82,6 +82,19 @@ class AccessTokenTest(unittest.TestCase):
         self.assertEqual(r.status_code, 200)
         self.assertEqual(r.headers.get("Access-Control-Allow-Origin"), SPLUNK)
 
+    def test_cookies_filed_under_the_origin_instance(self):
+        c = self.app.test_client()
+        tok = {"X-Voyager-Token": self.token}
+        body = {"domain": "other-splunk.example.org", "cookies": {"splunkd_8000": {"value": "x"}}}
+        with unittest.mock.patch("app.routes.api.process_cookies", return_value=(None, False, None)) as pc:
+            r = c.post("/api/receive_cookies", json=body, headers={**tok, "Origin": SPLUNK})
+            self.assertEqual(r.status_code, 200)
+            self.assertEqual(pc.call_args[0][0], "splunk.example.com")          # not the body's domain
+            self.assertEqual(c.post("/api/receive_cookies", json=body, headers=tok).status_code, 403)   # no Origin
+            own = {**tok, "Origin": "http://localhost"}                         # same-origin, but not a Splunk instance
+            self.assertEqual(c.post("/api/receive_cookies", json=body, headers=own).status_code, 403)
+            self.assertEqual(pc.call_count, 1)
+
     def test_dns_rebinding_still_refused_with_token(self):
         c = self.app.test_client()
         r = c.get("/api/settings", headers={"Host": "evil.example:8080", "X-Voyager-Token": self.token})
