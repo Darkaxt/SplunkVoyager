@@ -1,0 +1,34 @@
+{% extends "base.html" %}
+{% block title %}{{ inv.name }} · Graph · Voyager{% endblock %}
+{% block extra_css %}<link rel="stylesheet" href="{{ url_for('static', filename='css/graph.css') }}">{% endblock %}
+{% block content %}
+<div class="gx">
+  <div class="gx-bar">
+    <span class="gx-crumb"><a href="{{ url_for('workbench.investigations_page') }}">Investigations</a> /
+      <a href="{{ url_for('workbench.investigation_page', slug=inv.slug) }}" id="gx-inv"></a> / Graph</span>
+    <span class="gx-sep"></span>
+    <select id="gx-kind" title="Kind of the value"></select>
+    <input type="search" id="gx-value" placeholder="IP, host, account, domain…" spellcheck="false">
+    <select id="gx-run" title="Transform or machine to run on it"></select>
+    <button id="gx-go" class="primary">Run</button>
+    <span class="gx-sep"></span>
+    <input type="search" id="gx-find" placeholder="highlight…">
+    <button id="gx-fit">Fit</button>
+    <span id="gx-status" class="gx-status"></span>
+  </div>
+  <div class="gx-main">
+    <div id="gx-stage">
+      <svg id="gx-svg"></svg>
+      <div class="gx-legend" id="gx-legend"></div>
+      <div class="gx-hint">Right-click an entity for transforms · drag to move · wheel to zoom</div>
+      <div class="gx-menu" id="gx-menu" hidden></div>
+      <div class="gx-empty" id="gx-empty" hidden></div>
+    </div>
+    <aside id="gx-side"></aside>
+  </div>
+</div>
+<script type="application/json" id="gx-data">{{ page_data|safe }}</script>
+{% endblock %}
+{% block extra_js %}
+<script src="{{ url_for('static', filename='js/graph.js') }}"></script>
+{% endblock %}

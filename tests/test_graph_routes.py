@@ -142,6 +142,28 @@ class GraphRoutesTest(unittest.TestCase):
             r = c.post(f"/api/inv/{self.inv}/transform", json={"kind": "ip", "key": HUB[1], "machine": "two-hops"})
             self.assertEqual(r.status_code, 200, r.get_json())
 
+    def test_graph_page_serves(self):
+        import re
+        c = self.c()
+        slug = self.wb.create_investigation(EVIL, "-7d", "now")["slug"]
+        r = c.get(f"/investigations/{slug}/graph")
+        self.assertEqual(r.status_code, 200)
+        html = r.get_data(as_text=True)
+        self.assertNotIn("<script>alert(1)", html)                  # the name is escaped in the title and the data
+        m = re.search(r'<script type="application/json" id="gx-data">(.*?)</script>', html, re.S)
+        data = json.loads(m.group(1))
+        self.assertEqual((data["slug"], data["name"], data["instance"]["base"]), (slug, EVIL, SPLUNK))
+        self.assertIn("ip", data["kinds"])
+        self.assertIn("js/graph.js", html)
+        self.assertEqual(c.get("/investigations/no-such-case/graph").status_code, 404)
+        self.assertIn(f"/investigations/{slug}/graph", c.get(f"/investigations/{slug}").get_data(as_text=True))
+        # the canvas polls fast only while a transform job of this case is queued or running
+        self.assertEqual(c.get(f"/api/inv/{slug}/graph").headers["X-Graph-Running"], "0")
+        with unittest.mock.patch.object(self.wb, "_spawn", lambda jd: None):
+            c.post(f"/api/inv/{slug}/transform", json={"kind": "ip", "key": HUB[1], "transform": "anywhere"})
+        r = c.get(f"/api/inv/{slug}/graph", headers={"If-None-Match": '"0"'})
+        self.assertEqual((r.status_code, r.headers["X-Graph-Running"]), (304, "1"))
+
     def test_unknown_transform_400(self):
         c = self.c()
         with unittest.mock.patch.object(self.wb, "_spawn", lambda jd: None):

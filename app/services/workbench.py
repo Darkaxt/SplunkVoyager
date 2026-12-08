@@ -840,6 +840,15 @@ def _graph_job(slug, kind, key, what, name, earliest, latest):
     return jid
 
 
+def transform_running(slug):
+    """A transform or machine job of this investigation is queued, waiting or running (the canvas polls faster)."""
+    jd = inv_dir(slug) / "jobs"
+    if not jd.is_dir():
+        return False
+    return any(job_status(jd.parent, p.name, tail=0)["status"] in ("queued", "waiting", "running")
+               for p in jd.glob("transform-*"))
+
+
 def start_transform(slug, kind, key, transform, earliest=None, latest=None):
     return _graph_job(slug, kind, key, "transform", transform, earliest, latest)
 

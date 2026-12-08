@@ -67,6 +67,20 @@ def investigation_page(slug):
     return render_template("investigation.html", current_user=g.user, inv=inv, settings=voyager_settings.load())
 
 
+@workbench_bp.route("/investigations/<slug>/graph")
+def graph_page(slug):
+    from htmlsafe import json_for_script
+    from voyager.graph.entities import KINDS
+    try:
+        inv = wb.get_investigation(slug)
+        inst = voyager_settings.instance(inv.get("instance") or None)
+    except (FileNotFoundError, ValueError):
+        abort(404)
+    data = {"slug": inv["slug"], "name": inv.get("name") or inv["slug"], "kinds": list(KINDS),
+            "instance": {"base": inst.get("base") or "", "locale": inst.get("locale") or "", "app": inst.get("app") or ""}}
+    return render_template("graph.html", current_user=g.user, inv=inv, page_data=json_for_script(data))
+
+
 @workbench_bp.route("/settings")
 def settings_page():
     return render_template("settings.html", current_user=g.user, settings=voyager_settings.load())
@@ -457,10 +471,12 @@ def api_graph(slug):
     def go(st):
         g = view.feed(st, since) if st else {"version": 0, "entities": [], "relations": [], "clusters": []}
         etag = f'"{g["version"]}"'
+        running = "1" if wb.transform_running(slug) else "0"     # the canvas polls every 2 s while a job runs
         if request.headers.get("If-None-Match") == etag:
-            return Response(status=304, headers={"ETag": etag})
+            return Response(status=304, headers={"ETag": etag, "X-Graph-Running": running})
         resp = jsonify(g)
         resp.headers["ETag"] = etag
+        resp.headers["X-Graph-Running"] = running
         return resp
     return _graph(slug, go)
 
