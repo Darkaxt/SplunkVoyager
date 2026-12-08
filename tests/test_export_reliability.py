@@ -77,6 +77,34 @@ class ExportReliabilityTest(unittest.TestCase):
     def manifest(self):
         return json.loads((Path(self.tmp.name) / "manifest.json").read_text(encoding="utf-8"))
 
+    def test_endless_expiry_ends_as_failed(self):
+        """Jobs that always expire count as attempts after MAX_RESTARTS, so the run can't loop forever."""
+        import splunk_export as se
+        with unittest.mock.patch.object(se, "MAX_RESTARTS", 3):
+            w = {"n": 1, "notes": [], "sid": "job.1", "state": "running", "attempts": 1}
+            sp = unittest.mock.Mock()
+            args = unittest.mock.Mock(max_attempts=2)
+            for _ in range(3):
+                se.restart(w, sp, args, "expired")
+                self.assertEqual((w["state"], w["attempts"]), ("pending", 0))
+                w.update(state="running", sid="job.x", attempts=1)
+            se.restart(w, sp, args, "expired")
+            self.assertEqual(w["state"], "pending")      # 1 of 2 attempts used
+            w.update(state="running", sid="job.y", attempts=2)
+            se.restart(w, sp, args, "expired")
+            self.assertEqual(w["state"], "failed")
+
+    def test_marker_found_in_any_response_shape(self):
+        import splunk_export as se
+        sp = se.Splunk.__new__(se.Splunk)
+        sp.root = "https://x"
+        entries = [{"content": {"sid": "a", "custom": {"voyager_marker": "m1"}}},
+                   {"content": {"sid": "b", "custom.voyager_marker": "m1"}},
+                   {"content": {"sid": "c", "custom": {"voyager_marker": "m2"}}}]
+        resp = unittest.mock.Mock(json=lambda: {"entry": entries})
+        sp._req = lambda *a, **k: resp
+        self.assertEqual(sp.find_jobs("m1"), ["a", "b"])
+
     def test_expiry_does_not_use_attempts(self):
         sp = FakeSplunk(expire_first=7)   # far more expiries than max_attempts=2
         splunk_export.run(args_for(self.tmp.name), sp)

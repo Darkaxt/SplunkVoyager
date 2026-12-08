@@ -67,6 +67,7 @@ class AuthError(Exception):
 
 
 MARKER_FIELD = "voyager_marker"
+MAX_RESTARTS = 50          # expiries/vanishings of one window given back before they count as attempts
 
 
 class JobGone(Exception):
@@ -256,8 +257,10 @@ class Splunk:
         r = self._req("GET", f"{self.root}/services/search/jobs",
                       params={"output_mode": "json", "count": "0"}, timeout=120)
         r.raise_for_status()
+        # Matched anywhere in the job's content: Splunk versions return custom fields nested ("custom":
+        # {...}) or flat ("custom.voyager_marker"), and a random 32-hex marker can't match by accident.
         return [e["content"]["sid"] for e in r.json().get("entry", [])
-                if (e["content"].get("custom") or {}).get(MARKER_FIELD) == marker]
+                if marker in json.dumps(e.get("content") or {})]
 
     def delete_job(self, sid, verify_minutes=10):
         """Remove a job, trying progressively blunter methods. Returns True once it is gone."""
@@ -773,7 +776,7 @@ def _run(args, sp):
                 c = sp.job(w["sid"])
                 if c is None:
                     log(f"Window {w['n']}: job {w['sid']} expired on Splunk; restarting it")
-                    restart(w, sp, "job expired before download")
+                    restart(w, sp, args, "job expired before download")
                     man.save()
                     continue
                 sp.control(w["sid"], "setttl", ttl=str(args.job_ttl))  # keep alive across laptop sleep
@@ -827,7 +830,7 @@ def _run(args, sp):
             for w in man.windows:
                 if w["sid"] == str(e) and w["state"] in ("running", "downloading"):
                     log(f"Window {w['n']}: job vanished during download; restarting it")
-                    restart(w, sp, "job vanished during download")
+                    restart(w, sp, args, "job vanished during download")
             man.save()
         except requests.exceptions.RequestException as e:
             man.save()
@@ -851,13 +854,18 @@ def _run(args, sp):
             f"Add --merge for a single file.")
 
 
-def restart(w, sp, why):
+def restart(w, sp, args, why):
     """Resubmit a window whose job expired or vanished (sleep, TTL). Not the query's fault, so it doesn't
-    use one of max_attempts; the job is cancelled in case Splunk still holds part of it."""
-    w["notes"].append(why)
+    use one of max_attempts; the job is cancelled in case Splunk still holds part of it. A window whose jobs
+    keep expiring (a job TTL shorter than its download, say) does count after MAX_RESTARTS, so it can't loop."""
     cancel_quietly(sp, w["sid"])
-    w["state"], w["sid"] = "pending", None
-    w["attempts"] = max(0, w["attempts"] - 1)
+    w["restarts"] = w.get("restarts", 0) + 1
+    if w["restarts"] <= MAX_RESTARTS:
+        w["notes"].append(why)
+        w["state"], w["sid"] = "pending", None
+        w["attempts"] = max(0, w["attempts"] - 1)
+    else:
+        retry_or_fail(w, args, f"{why} (more than {MAX_RESTARTS} times: counted as an attempt)")
 
 
 def cancel_quietly(sp, sid):
