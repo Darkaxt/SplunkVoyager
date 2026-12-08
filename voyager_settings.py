@@ -28,6 +28,8 @@ DEFAULTS = {
     "update_require_signed": False,  # only install a new version whose commit `git verify-commit` accepts
     "blocklist": None,          # text, see blocklist.py (None = its default list)
     "blocklist_single_label": True,
+    "transforms_dir": "",       # in-house transforms and machines (*.json), added to or overriding the built-ins
+    "splunk_quota_mb": 1500,    # hold new Splunk jobs while one run's jobs use this much search disk (0 = off)
 }
 INSTANCE_DEFAULTS = {"name": "", "base": "", "locale": "en-US", "app": ""}
 _current = contextvars.ContextVar("voyager_splunk_instance", default=None)
@@ -126,6 +128,10 @@ def save(values):
         if errs:
             raise ValueError("blocklist: " + "; ".join(errs[:5]))
         s["blocklist"] = text
+    if "transforms_dir" in values:
+        s["transforms_dir"] = str(values["transforms_dir"] or "").strip()
+    if "splunk_quota_mb" in values:
+        s["splunk_quota_mb"] = max(0, min(100000, int(values["splunk_quota_mb"])))
     if "blocklist_single_label" in values:
         s["blocklist_single_label"] = bool(values["blocklist_single_label"])
     names = [i["name"] for i in s["instances"]]
