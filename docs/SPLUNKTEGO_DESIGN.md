@@ -176,7 +176,18 @@ The owner chose 1, with SQLite wherever possible.
   on in settings.
 - One issue per sourcetype in a new private repo (proposed name `Darkaxt/SplunkVoyager-sources`), created over
   the GitHub REST API from Python with a DPAPI-stored token. The owner creates the repo and a fine-grained
-  token limited to its issues at the start of stage 4. When a shape changes (new keys, new format), a
+  token limited to its issues at the start of stage 4.
+- **Transport** (proven on the work laptop by the owner's XSoar pipeline, which posts the same way under
+  AppLocker): plain `requests` to the GitHub REST API (`X-GitHub-Api-Version` header, `Authorization: Bearer`).
+  `api.github.com` is reachable only through the corporate proxy, which needs authentication. The proxy URL is
+  a setting (never in the repo); its user and password are asked once and kept DPAPI-encrypted under `data/`
+  (as the cookies are), dropped on a 407 and on request. The token is never in a URL or a log line.
+- **Dedup:** each issue carries a hidden marker with the sourcetype's pseudonym. Before posting, Voyager looks the
+  marker up; an existing issue gets a comment (shape changed) or nothing (unchanged), never a duplicate.
+- **Rate limits:** a pause between creations, and 403/429 handled with `Retry-After`.
+- **Failure:** a failed post never fails the profiling job; it stays in the outbox marked "not posted" with the
+  reason, and is retried on the next run. Bodies stay under GitHub's 65,536-character limit (split into
+  comments if needed, never truncated). When a shape changes (new keys, new format), a
   comment is added instead of a new issue. Every post is also written to a local outbox log; a dry-run setting
   only writes the outbox.
 - Parsers written from these issues ship as normal Voyager updates.
