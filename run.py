@@ -9,7 +9,7 @@ import time
 import logging
 from pathlib import Path
 from waitress import serve
-from app import create_app
+from app import create_app, LOOPBACK_HOSTS
 from app.config import HOST, PORT, DEBUG, logger, DB_PATH
 
 def confirm_wipe(yes=False):
@@ -102,6 +102,16 @@ class TerminalLogHandler(logging.Handler):
         if len(self.logs) > self.max_logs:
             self.logs.pop(0)
 
+_TOKEN = {}    # the access token of the running app (set in start_application)
+
+
+def _probe(host):
+    """Raise unless the web interface answers an authenticated API request."""
+    import urllib.request
+    req = urllib.request.Request(f"http://{host}:{PORT}/api/settings", headers={"X-Voyager-Token": _TOKEN["value"]})
+    urllib.request.urlopen(req, timeout=2).read()
+
+
 def open_browser_when_ready():
     """Open the GUI once the server answers: Settings if no Splunk instance is configured yet."""
     import urllib.request
@@ -110,9 +120,11 @@ def open_browser_when_ready():
     host = "localhost" if HOST in ("0.0.0.0", "127.0.0.1", "::") else HOST
     page = "investigations" if voyager_settings.load()["instances"] else "settings"
     url = f"http://{host}:{PORT}/{page}"
+    if HOST not in LOOPBACK_HOSTS:
+        url += f"?token={_TOKEN['value']}"     # pages need the token off loopback; this sets its cookie
     for _ in range(60):
         try:
-            urllib.request.urlopen(f"http://{host}:{PORT}/api/settings", timeout=2).read()
+            _probe(host)
             webbrowser.open(url)
             logger.info(f"Opened {url}")
             return
@@ -139,7 +151,7 @@ def confirm_when_ready():
     host = "localhost" if HOST in ("0.0.0.0", "127.0.0.1", "::") else HOST
     for _ in range(120):
         try:
-            urllib.request.urlopen(f"http://{host}:{PORT}/api/settings", timeout=2).read()
+            _probe(host)
             updater.confirm_started()
             return
         except Exception:
@@ -197,6 +209,10 @@ def start_application(open_browser=True):
 
     # Start the web app using Waitress in a background thread
     app = create_app()
+    _TOKEN["value"] = app.config["VOYAGER_TOKEN"]
+    if HOST not in LOOPBACK_HOSTS:
+        logger.info(f"VOYAGER_HOST={HOST} is not loopback: every request needs the access token. Open "
+                    f"http://<this host>:{PORT}/?token={_TOKEN['value']} once per browser (token kept in data/access_token).")
     web_thread = threading.Thread(
         target=lambda: serve(
             app,

@@ -258,6 +258,10 @@ with the new range. Each script has `--help`. The command-line tools use the def
 - Voyager holds a working Splunk session. It listens on this computer only (`VOYAGER_HOST` changes that;
   don't expose it). It refuses state-changing requests from other web pages, and accepts cookies only from the
   Splunk URL in Settings.
+- Every API request carries a per-install access token, made on first start and kept in `data/access_token`.
+  Pages get it as a cookie and the userscript has it built in; if the token changes (after a wipe), reinstall the
+  userscript. With a non-loopback `VOYAGER_HOST`, pages need it too: open `http://<host>:<port>/?token=<token>`
+  once per browser (the start-up log prints that link).
 - Investigation folders contain raw log data and decoded payloads. Keep them where your organisation's data rules
   allow; `pivot_graph.py build --sanitize` and `payload_analyzer.py sanitize` produce shareable versions.
 - Reports describe what the logs contain; they don't establish that an attack succeeded.

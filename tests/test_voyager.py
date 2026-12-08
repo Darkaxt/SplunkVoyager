@@ -141,8 +141,9 @@ class WebAppTest(unittest.TestCase):
         for k in ("SPLUNK_BASE", "SPLUNK_LOCALE", "SPLUNK_APP", "VOYAGER_URL"):
             os.environ.pop(k, None)
         from app import create_app
-        cls.app = create_app()
+        cls.app = create_app(data_dir=cls.tmp.name)
         cls.c = cls.app.test_client()
+        cls.c.environ_base["HTTP_X_VOYAGER_TOKEN"] = cls.app.config["VOYAGER_TOKEN"]
 
     @classmethod
     def tearDownClass(cls):
@@ -882,7 +883,7 @@ class EndToEndTest(unittest.TestCase):
             self.assertTrue(am.summary(nd)["sizes"]["req"])                     # sizes read from the .gz
             self.assertTrue(am.activity(nd))
             from app import create_app
-            c = create_app().test_client()
+            c = create_app(data_dir=self.tmp.name).test_client()   # the page hands out the token cookie the API calls carry
             page = c.get(f"/inv/{inv['slug']}/network/{jn}/map")
             self.assertEqual(page.status_code, 200)
             self.assertIn(f'data-api="/api/inv/{inv["slug"]}/network/{jn}/map"', page.get_data(as_text=True))

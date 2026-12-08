@@ -1,4 +1,6 @@
 from voyager_settings import use_instance
+from urllib.parse import urlsplit
+import voyager_settings
 from flask import Blueprint, request, jsonify, Response, abort
 from io import BytesIO
 import json
@@ -71,9 +73,15 @@ def receive_cookies():
     Receive cookies from the userscript, validate them, and store them
     """
     try:
+        # File the cookies under the configured instance the request came from (its Origin, which the origin
+        # guard checked), never under a domain named in the body.
+        origin = (request.headers.get('Origin') or '').lower()
+        if origin not in voyager_settings.origins():
+            return jsonify({'status': 'error',
+                            'message': 'Cookies are accepted only from a Splunk instance configured in Settings.'}), 403
         data = request.json
         keepalive = bool(data.get('keepalive'))
-        domain = data.get('domain', 'unknown')
+        domain = urlsplit(origin).hostname
         cookies = data.get('cookies', {})
 
         if not cookies:

@@ -3,7 +3,7 @@ import json
 import os
 from urllib.parse import urlsplit
 
-from flask import Blueprint, render_template, jsonify, request, g, send_from_directory, abort, Response, url_for
+from flask import Blueprint, render_template, jsonify, request, g, send_from_directory, abort, Response, url_for, current_app
 
 import voyager_settings
 from app.config import logger, BASE_DIR as ROOT_DIR
@@ -170,6 +170,7 @@ def userscript():
     backend = f"{request.scheme}://{request.host}"
     match = "\n".join(f"// @match        {o}/*" for o in origins)
     js = js.replace("// @match        __MATCH__", match).replace("__BACKEND__", backend)
+    js = js.replace("__TOKEN__", current_app.config["VOYAGER_TOKEN"])
     return Response(js, mimetype="application/javascript")
 
 
