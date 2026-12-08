@@ -239,6 +239,7 @@ with the new range. Each script has `--help`. The command-line tools use the def
 | `run.py`, `app/`, `monitors/` | web app and terminal dashboard |
 | `jobrun.py` | runs one job's steps, detached from the web app |
 | `updater.py` | update check, fast-forward and rollback used by `run.py` |
+| `cookie_crypt.py` | session cookies at rest: DPAPI on Windows, owner-only files elsewhere |
 | `splunk_export.py` | resumable, windowed Splunk export |
 | `network_feed.py` | query builder, window merge and findings between the export and Payload Analyzer |
 | `network_map.py`, `network_map_template.html` | attack map of a network run |
@@ -258,6 +259,11 @@ with the new range. Each script has `--help`. The command-line tools use the def
 - Voyager holds a working Splunk session. It listens on this computer only (`VOYAGER_HOST` changes that;
   don't expose it). It refuses state-changing requests from other web pages, and accepts cookies only from the
   Splunk URL in Settings.
+- Session cookies are encrypted at rest on Windows with DPAPI (`cookie_crypt.py`): the database and
+  `data/cookies/<host>_latest.json` can only be read by your Windows account, on this computer. Elsewhere they
+  are stored in plaintext in files only your user can read (mode 600): anyone with your account or root can use
+  them. Cookies stored by an earlier version are encrypted on the next start, and its dated cookie copies in
+  `data/cookies/` are deleted (the log says how many).
 - Investigation folders contain raw log data and decoded payloads. Keep them where your organisation's data rules
   allow; `pivot_graph.py build --sanitize` and `payload_analyzer.py sanitize` produce shareable versions.
 - Reports describe what the logs contain; they don't establish that an attack succeeded.

@@ -94,7 +94,8 @@ def cookies_from_db(db_path, host, quiet=False):
         return None
     if not quiet:
         log(f"Using cookies of SplunkVoyager session {row[0]} ({row[1]}) from {db_path}")
-    return "; ".join(f"{k}={v}" for k, v in pairs)
+    from cookie_crypt import unprotect          # values are DPAPI-encrypted by the web app on Windows (S2)
+    return "; ".join(f"{k}={unprotect(v)}" for k, v in pairs)
 
 
 def find_cookies(path_or_none, db_or_none, host, quiet=False):
@@ -108,6 +109,9 @@ def find_cookies(path_or_none, db_or_none, host, quiet=False):
         if not p.is_file():
             sys.exit(f"Cookie file not found: {p}")
         text = p.read_text(encoding="utf-8").strip()
+        from cookie_crypt import PREFIX, unprotect
+        if text.startswith(PREFIX):               # <host>_latest.json written by the web app on Windows (S2)
+            text = unprotect(text).strip()
         if not text.startswith("{"):
             return text  # plain "a=b; c=d" header saved to a file
         data = json.loads(text)
