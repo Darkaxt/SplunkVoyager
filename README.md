@@ -248,6 +248,7 @@ with the new range. Each script has `--help`. The command-line tools use the def
 | `credentials.py` | credentials in request URLs: scan, credentials.jsonl, report section |
 | `blocklist.py` | global blocklist for the findings lists |
 | `exportfiles.py` | export folders: part files, per-window zips or `export.zip`; `pack` command |
+| `htmlsafe.py` | JSON for the `<script>` blocks of the generated reports (log values stay data) |
 | `attack_store.py` | network run store (SQLite): every payload and request group |
 | `pivot_graph.py`, `pivot_graph_template.html` | entity mapper |
 | `payload_analyzer/` | Payload Analyzer, unchanged copy (commit in `UPSTREAM_COMMIT`), standard library only |

@@ -712,7 +712,7 @@ async function select(s, more) {
     <dt>Active</dt><dd>${d.first != null ? fmt(d.first) + ' → ' + fmt(d.last) : '-'}</dd>
     <dt>Sources</dt><dd>${d.sources.toLocaleString()}</dd>${d.targets != null ? `<dt>Targets</dt><dd>${d.targets.toLocaleString()} site + path</dd>` : ''}
     <dt>Phases first seen</dt><dd>${Object.entries(d.phases).sort((a, b) => a[1] - b[1]).map(([p, t]) => `<span class="ph" style="background:${PHCOL[PH[p] ?? 0]}"></span>${esc(p)} ${fmt(t).slice(5)}`).join('<br>') || '-'}</dd>
-    <dt>Statuses</dt><dd>${d.statuses.join(', ') || '-'}</dd>
+    <dt>Statuses</dt><dd>${esc(d.statuses.join(', ')) || '-'}</dd>
     <dt>Attack types</dt><dd>${d.cats.map(([c, k]) => `<span style="color:${catCol(c)}">■</span> ${esc(catLbl(c))} <span class="muted">${k.toLocaleString()} groups</span>`).join('<br>')}</dd></dl>`;
   if (d.resources && d.resources.length)
     h += `<h3>What the payloads reached for</h3><table class="p">${d.resources.map(r => `<tr><td style="color:${(KIND[r.kind] || ['', CBCOL])[1]}">${esc((KIND[r.kind] || ['callback'])[0])}</td><td class="v">${esc(r.label)}</td><td>${r.payloads.toLocaleString()}</td></tr>`).join('')}</table>`;
