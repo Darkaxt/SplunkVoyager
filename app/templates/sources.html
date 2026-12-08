@@ -1,0 +1,45 @@
+{% extends "base.html" %}
+{% block title %}Sources · Voyager{% endblock %}
+{% block extra_css %}<link rel="stylesheet" href="{{ url_for('static', filename='css/workbench.css') }}">{% endblock %}
+{% block content %}
+<div class="wb">
+  <h1>Sources</h1>
+  <div class="sub">Shape-only reports of the log sources Voyager has seen, one per sourcetype. Every report waits here;
+    nothing is sent. Reports name sources by pseudonym; the table at the bottom, which only this page shows, says
+    which is which.</div>
+
+  <div class="panel full" style="margin-top:10px">
+    <div class="toolbar"><h2 style="margin:0">Outbox</h2><span class="sub" id="ob-msg"></span></div>
+    {% if entries %}
+    <table class="t" id="ob-table">
+      <tr><th>#</th><th>Source</th><th>Action</th><th>Status</th><th>Reason</th><th>Size</th><th></th></tr>
+      {% for e in entries %}
+      <tr data-id="{{ e.id }}">
+        <td>{{ e.id }}</td><td><code>{{ e.pseudonym }}</code></td><td>{{ e.action }}</td><td>{{ e.status }}</td>
+        <td>{{ e.reason }}</td><td>{{ e.size }}</td>
+        <td><button data-view="{{ e.id }}" {% if not e.size %}disabled{% endif %}>View</button>
+          {% if e.status in ("pending", "blocked", "failed") %}<button class="danger" data-discard="{{ e.id }}">Discard</button>{% endif %}</td>
+      </tr>
+      {% endfor %}
+    </table>
+    {% else %}
+    <div class="empty">Nothing yet. On an investigation, "Analyse log structure" profiles the logs it already holds.</div>
+    {% endif %}
+    <pre id="ob-body" style="display:none;white-space:pre-wrap;margin-top:10px"></pre>
+  </div>
+
+  <div class="panel full">
+    <h2>Pseudonyms (this computer only)</h2>
+    {% if names %}
+    <table class="t">
+      <tr><th>Pseudonym</th><th>Kind</th><th>Real name</th></tr>
+      {% for n in names %}<tr><td><code>{{ n.pseudonym }}</code></td><td>{{ n.kind }}</td><td>{{ n.name }}</td></tr>{% endfor %}
+    </table>
+    {% else %}<div class="empty">None yet.</div>{% endif %}
+  </div>
+</div>
+{% endblock %}
+{% block extra_js %}
+<script src="{{ url_for('static', filename='js/workbench.js') }}"></script>
+<script src="{{ url_for('static', filename='js/sources.js') }}"></script>
+{% endblock %}

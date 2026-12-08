@@ -101,6 +101,7 @@
         <button class="primary" id="em-run">Search and map</button>
         <button id="em-rebuild" {% if not inv.entities.seeds %}disabled{% endif %}>Rebuild graph</button>
         <button id="em-auth" {% if not inv.entities.seeds %}disabled{% endif %} title="Failed, locked and successful logons in the mapped values' raw events (Oracle audit, listener and alert logs, Windows Security, Linux auth)">Auth analysis</button>
+        <button id="em-structure" {% if not inv.entities.seeds %}disabled{% endif %} title="Profile the raw logs this investigation already holds into anonymised, shape-only reports per sourcetype. No Splunk search runs and nothing is sent: the reports wait on the Sources page">Analyse log structure</button>
         <button id="em-clear" class="danger" {% if not inv.entities.seeds %}disabled{% endif %} title="Remove every mapped value with its Splunk results, the graph and the auth report">Remove all</button>
         <span class="err" id="em-err"></span>
       </div>

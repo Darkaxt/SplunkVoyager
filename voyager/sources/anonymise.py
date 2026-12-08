@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import re
+import sqlite3
 from collections import Counter
 from functools import lru_cache
 from pathlib import Path
@@ -80,8 +81,54 @@ def _shapes(tokens: dict) -> str:
     return ", ".join(f"`{t}` {n}" for t, n in sorted(tokens.items(), key=lambda kv: (-kv[1], kv[0])))
 
 
-def render(pseudonym: str, profile: dict, splunk_says: dict | None, values: set, names: set, extra: set) -> str:
-    banned = {v.lower() for v in values} | {n.lower() for n in names}
+class ValueSet:
+    """Lowercased sample values for the key test and the leak check, in a temporary on-disk SQLite table so a
+    month of logs costs disk pages, not RAM. Values under 3 characters, all digits, or over 200 characters are
+    never looked up (`leaks` skips them; a key is at most 40), so they are not kept."""
+
+    def __init__(self):
+        self.db = sqlite3.connect("")
+        self.db.execute("CREATE TABLE v (s TEXT PRIMARY KEY) WITHOUT ROWID")
+        self._buf: list = []
+
+    def add(self, value: str):
+        s = str(value).strip().lower()
+        if 3 <= len(s) <= 200 and not s.isdigit():
+            self._buf.append((s,))
+            if len(self._buf) >= 20_000:
+                self._flush()
+
+    def update(self, values):
+        for v in values:
+            self.add(v)
+
+    def _flush(self):
+        if self._buf:
+            self.db.executemany("INSERT OR IGNORE INTO v VALUES (?)", self._buf)
+            self._buf = []
+
+    def __contains__(self, s) -> bool:
+        self._flush()
+        return self.db.execute("SELECT 1 FROM v WHERE s=?", (str(s).lower(),)).fetchone() is not None
+
+    def close(self):
+        self.db.close()
+
+
+class _Lookup:
+    """`in` over lowercased values (a ValueSet, or a plain set lowered here) and names."""
+
+    def __init__(self, values, names):
+        self.values = values if isinstance(values, ValueSet) else {str(v).strip().lower() for v in values}
+        self.names = {str(n).strip().lower() for n in names}
+
+    def __contains__(self, s) -> bool:
+        s = str(s).lower()
+        return s in self.names or s in self.values
+
+
+def render(pseudonym: str, profile: dict, splunk_says: dict | None, values, names: set, extra: set) -> str:
+    banned = _Lookup(values, names)
     name_segs = frozenset(seg for n in names for seg in segments(n) if len(seg) >= 3 and seg not in keywords())
     numbered: dict[str, str] = {}
 
@@ -124,27 +171,54 @@ def render(pseudonym: str, profile: dict, splunk_says: dict | None, values: set,
     return "\n".join(out) + "\n"
 
 
-def leaks(body: str, values: set, names: set) -> list[str]:
-    low = body.lower()
-    words = set(re.findall(r"\w+", low))
+def _candidates(body: str):
+    """Every run of whole word/punctuation pieces inside each whitespace, pipe or backtick separated chunk of the
+    body, lowercased: a value or name can only appear in a body as one of these."""
+    out = set()
+    for chunk in re.split(r"[\s|`]+", body.lower()):
+        pieces = re.findall(r"\w+|\W", chunk)
+        for i in range(len(pieces)):
+            run = ""
+            for j in range(i, len(pieces)):
+                run += pieces[j]
+                if len(run) > 200:
+                    break
+                if len(run) >= 3:
+                    out.add(run)
+    return out
 
-    def hit(s, template_ok):
-        s = s.strip().lower()
-        if len(s) < 3 or s.isdigit() or (template_ok and s in TEMPLATE_WORDS):
-            return False
-        return s in words if re.fullmatch(r"\w+", s) else s in low
 
+def _checked_names(names) -> set:
+    """Real names to look for. A name made only of generic field words (an index called "web") says nothing
+    about the source and would match the vocabulary every body uses, so it is not looked for."""
+    out = set()
+    for n in names:
+        n = str(n).strip().lower()
+        if len(n) >= 3 and not all(seg in keywords() or seg.isdigit() for seg in segments(n)):
+            out.add(n)
+    return out
+
+
+def leaks(body: str, values, names: set) -> list[str]:
+    vals = values if isinstance(values, ValueSet) else {str(v).strip().lower() for v in values}
+    nms = _checked_names(names)
     found = []
-    if any(hit(v, True) for v in values):
+    cands = [c for c in _candidates(body) if not c.isdigit()]
+    if any(c in vals for c in cands if c not in TEMPLATE_WORDS):
         found.append("value")
-    if any(hit(n, False) for n in names):
+    if any(c in nms for c in cands):
         found.append("name")
     return found
 
 
-def anonymised_body(pseudonym: str, profile: dict, splunk_says: dict | None, values: set, names: set,
+def anonymised_body(pseudonym: str, profile: dict, splunk_says: dict | None, values, names: set,
                     extra: set) -> str:
-    values = set(values) | _says_values(splunk_says)
+    """`values`: a set, or a ValueSet (which Splunk's own values are added to)."""
+    says = _says_values(splunk_says)
+    if isinstance(values, ValueSet):
+        values.update(says)
+    else:
+        values = set(values) | says
     body = render(pseudonym, profile, splunk_says, values, names, extra)
     found = leaks(body, values, names)
     if found:

@@ -563,3 +563,67 @@ def api_transform(slug):
         abort(404)
     except ValueError as e:
         return _err(e)
+
+
+# -- Source reporting (stage 4) ---------------------------------------------------------------------------------
+
+@workbench_bp.route("/api/inv/<slug>/structure", methods=["POST"])
+def api_structure(slug):
+    """Q7: analyse the investigation's saved raw logs into the local outbox (no Splunk search, nothing sent)."""
+    try:
+        return jsonify({"status": "started", "job": wb.start_structure(slug)})
+    except FileNotFoundError:
+        return _err("no such investigation", 404)
+    except RuntimeError as e:
+        return _err(e, 409)
+    except ValueError as e:
+        return _err(e)
+
+
+def _sources():
+    from voyager.sources.store import open_sources
+    return open_sources(wb.sources_data_dir())
+
+
+@workbench_bp.route("/sources")
+def sources_page():
+    st = _sources()
+    try:
+        entries, names = st.outbox(), st.names()
+    finally:
+        st.close()
+    return render_template("sources.html", current_user=g.user, entries=entries, names=names)
+
+
+@workbench_bp.route("/api/sources/outbox")
+def api_outbox():
+    st = _sources()
+    try:
+        return jsonify({"entries": st.outbox()})
+    finally:
+        st.close()
+
+
+@workbench_bp.route("/api/sources/outbox/<int:eid>")
+def api_outbox_entry(eid):
+    st = _sources()
+    try:
+        e = st.entry(eid)
+    finally:
+        st.close()
+    return jsonify(e) if e else _err("no such outbox entry", 404)
+
+
+@workbench_bp.route("/api/sources/outbox/<int:eid>/discard", methods=["POST"])
+def api_outbox_discard(eid):
+    st = _sources()
+    try:
+        e = st.entry(eid)
+        if not e:
+            return _err("no such outbox entry", 404)
+        if e["status"] not in st.OPEN:
+            return _err(f"this entry is {e['status']}", 409)
+        st.set_status(eid, "discarded")
+        return jsonify({"status": "ok"})
+    finally:
+        st.close()
