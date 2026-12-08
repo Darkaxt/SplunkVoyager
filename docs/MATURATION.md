@@ -166,8 +166,9 @@ The design choices in this program should lead there and not away from it:
 - **Q7** (owner, 2026-12-08) "Analyse log structure" on an investigation: profile the raw events the
   investigation already holds (entity-mapper pulls and network exports), with no Splunk search, through the
   same shape profile (Q2) and anonymiser (Q3) into the outbox (Q4), one entry per sourcetype. Ships early, as
-  Release 2.1, with posting not yet possible. An empty proxy user means no proxy authentication (Windows/NTLM
-  proxy auth would need a package outside the lockfile); a 407 reports that the proxy needs credentials.
+  Release 2.1, with posting not yet possible. Proxy authentication is Basic with the proxy's own user and
+  password (owner, 2026-12-08: not the Windows account); an empty user means none, and a 407 reports that the
+  proxy rejected or needs credentials.
 
 ### P: analyzer plugin layer (D1)
 - **P1** An analyzer interface: a name, the event selector it needs (sourcetypes and/or patterns), a streaming
