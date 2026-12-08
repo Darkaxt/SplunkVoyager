@@ -38,6 +38,7 @@ import os
 import re
 import sys
 import time
+import uuid
 from datetime import datetime, timedelta
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs, quote
@@ -63,6 +64,9 @@ def log(msg=""):
 
 class AuthError(Exception):
     pass
+
+
+MARKER_FIELD = "voyager_marker"
 
 
 class JobGone(Exception):
@@ -247,6 +251,14 @@ class Splunk:
                       data={"action": action, "output_mode": "json", **extra}, timeout=60)
         return r.status_code < 300, r.text[:300]
 
+    def find_jobs(self, marker):
+        """SIDs of this user's jobs created with run marker `marker` (see create)."""
+        r = self._req("GET", f"{self.root}/services/search/jobs",
+                      params={"output_mode": "json", "count": "0"}, timeout=120)
+        r.raise_for_status()
+        return [e["content"]["sid"] for e in r.json().get("entry", [])
+                if (e["content"].get("custom") or {}).get(MARKER_FIELD) == marker]
+
     def delete_job(self, sid, verify_minutes=10):
         """Remove a job, trying progressively blunter methods. Returns True once it is gone."""
         url = f"{self.root}/services/search/jobs/{quote(sid, safe='')}"
@@ -295,7 +307,7 @@ class Splunk:
             log(f"    still listed after {verify_minutes} min; trying the next method")
         return False
 
-    def create(self, app, query, earliest, latest, ttl, max_time=0, level="fast"):
+    def create(self, app, query, earliest, latest, ttl, max_time=0, level="fast", marker=None):
         q = query.strip()
         if not q.startswith("|") and not q.lower().startswith("search "):
             q = "search " + q
@@ -316,6 +328,9 @@ class Splunk:
             "ui_dispatch_app": app,
             "provenance": "UI:Search",
         }
+        if marker:
+            # a custom job field (custom.<name>) lets find_jobs locate a job whose SID never reached the manifest
+            params[f"custom.{MARKER_FIELD}"] = marker
         url = f"{self.root}/servicesNS/{quote(self.user, safe='')}/{quote(app, safe='')}/search/v2/jobs"
         r = self._req("POST", url, data=params, timeout=120)
         if r.status_code == 400:
@@ -582,7 +597,8 @@ class Manifest:
         return self.data["windows"]
 
 
-# window states: pending -> running -> downloading -> done   (or failed after max attempts)
+# window states: pending -> submitting -> running -> downloading -> done   (or failed after max attempts)
+# `submitting` is saved before create with a marker on the window; the job carries it (see recover_submitting)
 TERMINAL = ("done", "failed")
 
 
@@ -715,17 +731,30 @@ def _run(args, sp):
                     w["state"] = "running"
             active = [w for w in man.windows if w["state"] == "running"]
             pending = [w for w in man.windows if w["state"] == "pending"]
-            if not active and not pending:
+            if not active and not pending and not any(w["state"] == "submitting" for w in man.windows):
                 break
+            # 0) a window left `submitting` (crash or network error during create) may own a job we never saw
+            recover_submitting(man, sp)
 
             # 1) submit new jobs up to the concurrency limit
             for w in (pending[: max(0, args.max_jobs - len(active))] if time.time() >= next_submit else []):
+                # recorded before create, so a job created just before a crash can be found and cancelled
                 w["attempts"] += 1
+                w["state"], w["marker"] = "submitting", uuid.uuid4().hex
+                man.save()
                 try:
                     w["sid"] = sp.create(app, real_query, w["earliest"], w["latest"], args.job_ttl,
-                                         level=d.get("search_level", "fast"))
+                                         level=d.get("search_level", "fast"), marker=w["marker"])
                     refused_logged = False
+                except SystemExit:
+                    # Splunk rejected the query (HTTP 400): no job for this window, and the run ends,
+                    # so the jobs of the other windows would be orphaned
+                    w["state"], w["marker"] = "pending", None
+                    w["attempts"] -= 1
+                    cancel_active(man, sp)
+                    raise
                 except RuntimeError as e:
+                    w["state"], w["marker"] = "pending", None   # Splunk answered with an error: no job exists
                     w["attempts"] -= 1
                     if not refused_logged:
                         log(f"Splunk refused to start window {w['n']} ({str(e)[:200]}). Probably your concurrent "
@@ -744,7 +773,7 @@ def _run(args, sp):
                 c = sp.job(w["sid"])
                 if c is None:
                     log(f"Window {w['n']}: job {w['sid']} expired on Splunk; restarting it")
-                    retry_or_fail(w, args, "job expired before download")
+                    restart(w, sp, "job expired before download")
                     man.save()
                     continue
                 sp.control(w["sid"], "setttl", ttl=str(args.job_ttl))  # keep alive across laptop sleep
@@ -798,7 +827,7 @@ def _run(args, sp):
             for w in man.windows:
                 if w["sid"] == str(e) and w["state"] in ("running", "downloading"):
                     log(f"Window {w['n']}: job vanished during download; restarting it")
-                    retry_or_fail(w, args, "job vanished during download")
+                    restart(w, sp, "job vanished during download")
             man.save()
         except requests.exceptions.RequestException as e:
             man.save()
@@ -820,6 +849,49 @@ def _run(args, sp):
         z = (man.dir / (files[0] + ".zip")).exists()
         log(f"Results are in {man.dir} ({files[0]}{'.zip' if z else ''} = earliest window). "
             f"Add --merge for a single file.")
+
+
+def restart(w, sp, why):
+    """Resubmit a window whose job expired or vanished (sleep, TTL). Not the query's fault, so it doesn't
+    use one of max_attempts; the job is cancelled in case Splunk still holds part of it."""
+    w["notes"].append(why)
+    cancel_quietly(sp, w["sid"])
+    w["state"], w["sid"] = "pending", None
+    w["attempts"] = max(0, w["attempts"] - 1)
+
+
+def cancel_quietly(sp, sid):
+    """Best-effort cancel: the job may already be gone, and cleanup must never stop the run."""
+    if not sid:
+        return
+    try:
+        sp.control(sid, "cancel")
+    except Exception as e:
+        log(f"(could not cancel job {sid}: {type(e).__name__})")
+
+
+def cancel_active(man, sp):
+    """Before a fatal exit: cancel the jobs this run started, which nobody would collect otherwise."""
+    for w in man.windows:
+        if w["state"] in ("running", "downloading") and w["sid"]:
+            log(f"Window {w['n']}: cancelling job {w['sid']} before exiting")
+            cancel_quietly(sp, w["sid"])
+            w["state"], w["sid"] = "pending", None
+            w["attempts"] = max(0, w["attempts"] - 1)
+    man.save()
+
+
+def recover_submitting(man, sp):
+    """A `submitting` window crashed between create and saving its SID. Its job, if any, carries the
+    window's marker: cancel it (adopting would need the same checks as a fresh job for no real gain)
+    and submit the window again. The lost attempt was not the query's fault, so it is given back."""
+    for w in [w for w in man.windows if w["state"] == "submitting"]:
+        for sid in sp.find_jobs(w["marker"]) if w.get("marker") else []:
+            log(f"Window {w['n']}: cancelling job {sid} left over from an interrupted submit")
+            sp.control(sid, "cancel")
+        w["state"], w["marker"], w["sid"] = "pending", None, None
+        w["attempts"] = max(0, w["attempts"] - 1)
+        man.save()
 
 
 def retry_or_fail(w, args, why):
