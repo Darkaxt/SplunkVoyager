@@ -110,7 +110,7 @@ class ScriptEmbeddingTest(unittest.TestCase):
         """shq gives one PowerShell argument in which nothing expands: $(...), backticks, %VAR%, & and ; stay text."""
         src = (ROOT / "pivot_graph_template.html").read_text(encoding="utf-8")
         shq = re.search(r"^const shq=.*$", src, re.M).group(0)
-        values = ["plain.host-1", "-rf", "a'b", "$(calc)", "`whoami`", "%PATH%", "a & b; c | d", 'x"y', "é ü", "a’; calc"]
+        values = ["plain.host-1", "-rf", "a'b", "$(calc)", "`whoami`", "%PATH%", "a & b; c | d", 'x"y', "é ü", "a’; calc", "@admin", "a,b"]
         out = subprocess.run(["node", "-e", shq + "\nprocess.stdout.write(JSON.stringify(" + json.dumps(values) + ".map(shq)))"],
                              capture_output=True, text=True, encoding="utf-8", check=True).stdout
         got = dict(zip(values, json.loads(out)))

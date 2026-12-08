@@ -1,8 +1,8 @@
 import hmac
 import os
 import secrets
-from flask import Flask, request, jsonify
-from urllib.parse import urlsplit
+from flask import Flask, request, jsonify, redirect
+from urllib.parse import urlsplit, urlencode
 import voyager_settings
 import threading
 import json
@@ -305,7 +305,12 @@ def install_access_token(app, token, host=HOST):
             return None
         page = request.method in ("GET", "HEAD") and not request.path.startswith("/api/") \
             and request.path != "/voyager.user.js"
-        if page and (loopback or _ok(request.args.get("token"))):
+        if page and _ok(request.args.get("token")):
+            # set the cookie on a redirect to the same page without ?token=, so the token doesn't stay in the
+            # address bar, the history or links copied from it
+            rest = [(k, v) for k, v in request.args.items(multi=True) if k != "token"]
+            return redirect(request.path + ("?" + urlencode(rest) if rest else ""))
+        if page and loopback:
             return None
         if sent:
             msg = ("This request carries an old SplunkVoyager access token. Reinstall the userscript from "

@@ -120,7 +120,11 @@ class AccessTokenTest(unittest.TestCase):
         self.assertEqual(c.get("/settings").status_code, 403)
         self.assertEqual(c.get("/settings?token=wrong").status_code, 403)
         self.assertEqual(c.get("/api/settings").status_code, 403)
-        self.assertEqual(c.get(f"/settings?token={self.token}").status_code, 200)   # sets the cookie
+        r = c.get(f"/settings?token={self.token}&x=1")      # sets the cookie, then drops ?token= from the URL
+        self.assertEqual(r.status_code, 302)
+        self.assertEqual(r.headers["Location"], "/settings?x=1")
+        self.assertIn(f"voyager_token={self.token}", r.headers.get("Set-Cookie", ""))
+        self.assertEqual(c.get("/settings").status_code, 200)
         self.assertEqual(c.get("/investigations").status_code, 200)
         self.assertEqual(c.get("/api/settings").status_code, 200)
         self.assertEqual(c.get("/static/js/main.js").status_code, 200)

@@ -219,7 +219,7 @@ function spl(q,t0,t1){const s=D.splunk;let u=`${s.base}/${s.locale}/app/${s.app}
  if(t0!=null)u+=`&earliest=${Math.floor(t0)}&latest=${Math.ceil(t1)}`;return u}
 const q_=v=>'"'+String(v).replace(/\\/g,'\\\\').replace(/"/g,'\\"')+'"';
 // one shell argument for the copy command, PowerShell quoting (also POSIX sh unless the value has a '): nothing in '...' expands
-const shq=v=>{v=String(v);return /^[A-Za-z0-9._:@\/+=,][A-Za-z0-9._:@\/+=,-]*$/.test(v)?v:"'"+v.replace(/['‘’‚‛]/g,"$&$&")+"'"};
+const shq=v=>{v=String(v);return /^[A-Za-z0-9._:\/+=][A-Za-z0-9._:@\/+=-]*$/.test(v)?v:"'"+v.replace(/['‘’‚‛]/g,"$&$&")+"'"};
 // a seed in a Splunk search: every form it was searched in (as given, URL-decoded / -encoded...), not only the original
 const SEEDQ=new Map(D.seeds.map(s=>[s.value,(s.terms||[]).map(t=>t[1])]));
 const sq=v=>{const t=SEEDQ.get(v)||[];return t.length>1?'('+t.map(q_).join(' OR ')+')':q_(v)};

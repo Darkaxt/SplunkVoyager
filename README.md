@@ -52,7 +52,7 @@ to "only tell me" or off. Only a clean clone is updated (local edits to the app'
 that fails to start is rolled back and skipped. `--no-supervisor` runs the server without restarts.
 When a new version changes `requirements.lock`, the updater installs its dependencies with
 `pip install --require-hashes -r requirements.lock`: only the exact files whose sha256 the lock lists. To accept
-only versions whose commit carries a signature that `git verify-commit` accepts (a key you trust in your GnuPG
+only versions whose newest commit carries a signature that `git verify-commit` accepts (a key you trust in your GnuPG
 or SSH allowed-signers setup), set `"update_require_signed": true` in `data/settings.json` (off by default); an
 unsigned or untrusted version is then not installed, and the log and Settings → Updates say why.
 
@@ -269,7 +269,9 @@ with the new range. Each script has `--help`. The command-line tools use the def
 - Every API request carries a per-install access token, made on first start and kept in `data/access_token`.
   Pages get it as a cookie and the userscript has it built in; if the token changes (after a wipe), reinstall the
   userscript. With a non-loopback `VOYAGER_HOST`, pages need it too: open `http://<host>:<port>/?token=<token>`
-  once per browser (the start-up log prints that link).
+  once per browser (the start-up log prints that link; Voyager then drops `?token=` from the address).
+  The token stops other web pages, not other programs or users on this computer: on loopback anything local
+  can open a page and get it, as it can read `data/`.
 - Session cookies are encrypted at rest on Windows with DPAPI (`cookie_crypt.py`): the database and
   `data/cookies/<host>_latest.json` can only be read by your Windows account, on this computer. Elsewhere they
   are stored in plaintext in files only your user can read (mode 600): anyone with your account or root can use
