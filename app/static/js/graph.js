@@ -187,6 +187,10 @@
     version = g.version;
     if (firstDraw) fit();
     $('#gx-empty').hidden = N.size > 0;
+    $('#gx-import').hidden = !g.importable;
+    $('#gx-empty').textContent = g.importable
+      ? 'This case has entity-mapper searches from Release 1. Import them above to see them here (their files are kept).'
+      : 'No facts yet. Type a value above and run a transform.';
     find();
   }
   function reset() { [...N.values()].forEach(removeNode); version = 0; origin.seats = 0; }
@@ -334,8 +338,15 @@
   });
   $('#gx-find').addEventListener('input', find);
   $('#gx-fit').addEventListener('click', fit);
+  $('#gx-import').addEventListener('click', async () => {
+    try {
+      await api(`${base}/graph/import`, {});
+      $('#gx-import').hidden = true; status('importing the entity-mapper searches…'); running = true; poll();
+    } catch (e) { status(e.message); }
+  });
+  $('#gx-export').href = `${base}/graph/export`;
+  $('#gx-export-san').href = `${base}/graph/export?sanitize=1`;
   $('#gx-inv').textContent = D.name;
   $('#gx-legend').replaceChildren(...KINDS.map(k => h('span', {}, h('span', {class: 'gx-dot', style: `background:${COLORS[k]}`}), k)));
-  $('#gx-empty').textContent = 'No facts yet. Type a value above and run a transform.';
   center(); select(null); fillRun(); poll();
 })();

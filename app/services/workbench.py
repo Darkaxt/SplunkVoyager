@@ -849,6 +849,22 @@ def transform_running(slug):
                for p in jd.glob("transform-*"))
 
 
+def start_legacy_import(slug):
+    """Import the Release 1 entity-mapper searches into graph.db as a job (U1: their files are only read)."""
+    from voyager.graph import legacy
+    d = inv_dir(slug)
+    if not legacy.pulls(d):
+        raise ValueError("this investigation has no entity-mapper searches to import")
+    if transform_running(slug):
+        raise RuntimeError("a graph job is already running in this investigation")
+    steps = [{"name": "Import entity-mapper searches",
+              "argv": [PY, str(ROOT / "voyager" / "graph" / "legacy.py"), "--inv", str(d)]}]
+    jid = _new_job(d, "transform", "Import entity-mapper searches into the graph", steps, lock="transform",
+                   meta={"legacy": True})
+    _spawn(d / "jobs" / jid)
+    return jid
+
+
 def start_transform(slug, kind, key, transform, earliest=None, latest=None):
     return _graph_job(slug, kind, key, "transform", transform, earliest, latest)
 

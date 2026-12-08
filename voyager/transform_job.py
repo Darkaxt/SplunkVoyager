@@ -18,7 +18,6 @@ import json
 import subprocess
 import sys
 import time
-from collections import Counter
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -29,7 +28,7 @@ import pivot_graph  # noqa: E402
 from voyager import transforms  # noqa: E402
 from voyager.graph import store as gstore  # noqa: E402
 from voyager.graph.entities import canonical  # noqa: E402
-from voyager.graph.extract import facts_from_event, summarize  # noqa: E402
+from voyager.graph.extract import fold, summarize  # noqa: E402
 
 MANIFEST_POLL_S = 2
 
@@ -43,38 +42,25 @@ def _spl_hash(spl):
     return hashlib.sha256(spl.strip().encode("utf-8")).hexdigest()
 
 
+def _events(part):
+    """The events of one window's raw file, read once, line by line."""
+    if not part.is_file():
+        return
+    with open(part, encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                ev = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(ev, dict):
+                yield ev
+
+
 def _window_facts(part, seeds, window):
-    """Read one window's raw file once and fold its facts per relation and source (memory: one row per relation)."""
-    agg, per_st = {}, Counter()
-    if part.is_file():
-        with open(part, encoding="utf-8") as fh:
-            for line in fh:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    ev = json.loads(line)
-                except ValueError:
-                    continue
-                if not isinstance(ev, dict):
-                    continue
-                per_st[str(ev.get("sourcetype") or "")] += 1
-                for f in facts_from_event(ev, seeds):
-                    t = f.first if f.first is not None else window.get("earliest")
-                    k = (f.src, f.dst, f.rel, f.index, f.sourcetype, f.parser, f.parser_version)
-                    r = agg.get(k)
-                    if r is None:
-                        agg[k] = [1, t, t, f.excerpt]
-                    else:
-                        r[0] += 1
-                        if t is not None and (r[1] is None or t < r[1]):
-                            r[1] = t
-                        if t is not None and (r[2] is None or t > r[2]):
-                            r[2], r[3] = t, f.excerpt          # keep the newest event's excerpt
-    facts = [gstore.Fact(src=s, dst=d, rel=rel, count=c, first=a, last=b, index=i, sourcetype=st, parser=p,
-                         parser_version=pv, excerpt=x)
-             for (s, d, rel, i, st, p, pv), (c, a, b, x) in agg.items()]
-    return facts, per_st
+    return fold(_events(part), seeds, window.get("earliest"))
 
 
 def ingest_ready(st, sub, export_dir, seeds, spl_hash):

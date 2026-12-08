@@ -4,6 +4,8 @@ Facts from one raw event with the generic extractor (`pivot_graph.extract`).
 Splunk's own fields are not trusted (P5): only `_raw` is read, plus `host`, `index` and `sourcetype` to say where a
 fact came from. Generic extraction counts as unparsed for coverage: only stage 6 parsers make an event parsed.
 """
+import json
+from collections import Counter
 from urllib.parse import urlsplit
 
 import pivot_graph
@@ -41,11 +43,17 @@ def _structural(ents):
                 yield (kind, key), "in-domain", ("domain", d)
 
 
-def facts_from_event(event, seeds):
-    """Facts of one event: `seen-with` from each seed present in it to every other entity, plus structural ones."""
+def facts_from_event(event, seeds, known=False):
+    """Facts of one event: `seen-with` from each seed present in it to every other entity, plus structural ones.
+    known: the search matched the seeds in this event (a pull of their own), so they count as present even where
+    the generic extractor doesn't recognise them (a bare account name)."""
     raw = event.get("_raw") or ""
+    if not isinstance(raw, str):
+        raw = json.dumps(raw)
     red = pivot_graph.redact(raw)
     ents = _entities(red, event.get("host"))
+    if known:
+        ents |= set(seeds)
     t = pivot_graph.to_epoch(event.get("_time"))
     common = dict(count=1, first=t, last=t, index=event.get("index") or "", sourcetype=event.get("sourcetype") or "",
                   parser=PARSER, parser_version=PARSER_VERSION, excerpt=red[:EXCERPT])
@@ -53,9 +61,33 @@ def facts_from_event(event, seeds):
     for s in seeds:
         if s in ents:
             facts += [Fact(src=s, dst=e, rel="seen-with", **common) for e in ents if e != s]
-    for src, rel, dst in _structural(ents):
+    for src, rel, dst in (() if event.get("_voyager_seen") else _structural(ents)):   # once per event
         facts.append(Fact(src=src, dst=dst, rel=rel, **common))
     return facts
+
+
+def fold(events, seeds, default_t=None, known=False):
+    """Facts of many events folded to one per relation and source (memory: one row per relation, never per event),
+    and the event count per sourcetype. Each keeps its count, first/last time and the newest event's excerpt."""
+    agg, per_st = {}, Counter()
+    for ev in events:
+        per_st[str(ev.get("sourcetype") or "")] += 1
+        for f in facts_from_event(ev, seeds, known):
+            t = f.first if f.first is not None else default_t
+            k = (f.src, f.dst, f.rel, f.index, f.sourcetype, f.parser, f.parser_version)
+            r = agg.get(k)
+            if r is None:
+                agg[k] = [1, t, t, f.excerpt]
+            else:
+                r[0] += 1
+                if t is not None and (r[1] is None or t < r[1]):
+                    r[1] = t
+                if t is not None and (r[2] is None or t > r[2]):
+                    r[2], r[3] = t, f.excerpt
+    facts = [Fact(src=s, dst=d, rel=rel, count=c, first=a, last=b, index=i, sourcetype=st, parser=p,
+                  parser_version=pv, excerpt=x)
+             for (s, d, rel, i, st, p, pv), (c, a, b, x) in agg.items()]
+    return facts, per_st
 
 
 def summarize(events_by_sourcetype, parsed):

@@ -465,11 +465,12 @@ def _graph(slug, fn):
 
 @workbench_bp.route("/api/inv/<slug>/graph")
 def api_graph(slug):
-    from voyager.graph import view
+    from voyager.graph import legacy, view
     since = max(0, _int(request.args.get("since"), 0))
 
     def go(st):
         g = view.feed(st, since) if st else {"version": 0, "entities": [], "relations": [], "clusters": []}
+        g["importable"] = legacy.importable(wb.inv_dir(slug), st)     # a Release 1 case not imported yet (U1)
         etag = f'"{g["version"]}"'
         running = "1" if wb.transform_running(slug) else "0"     # the canvas polls every 2 s while a job runs
         if request.headers.get("If-None-Match") == etag:
@@ -477,6 +478,38 @@ def api_graph(slug):
         resp = jsonify(g)
         resp.headers["ETag"] = etag
         resp.headers["X-Graph-Running"] = running
+        return resp
+    return _graph(slug, go)
+
+
+@workbench_bp.route("/api/inv/<slug>/graph/import", methods=["POST"])
+def api_graph_import(slug):
+    from voyager.graph import legacy
+
+    def go(st):
+        if legacy.imported(st):
+            return _err("the entity-mapper searches are already in the graph", 409)
+        try:
+            return jsonify({"status": "started", "job": wb.start_legacy_import(slug)})
+        except RuntimeError as e:
+            return _err(e, 409)
+        except ValueError as e:
+            return _err(e)
+    return _graph(slug, go)
+
+
+@workbench_bp.route("/api/inv/<slug>/graph/export")
+def api_graph_export(slug):
+    from voyager.graph import export
+    sanitize = request.args.get("sanitize") in ("1", "true", "yes")
+
+    def go(st):
+        if st is None:
+            return _err("this investigation has no graph yet", 404)
+        name = "" if sanitize else (wb.get_investigation_meta(slug) or {}).get("name") or slug
+        resp = jsonify(export.export_graph(st, sanitize, name))
+        fname = "graph-sanitized.json" if sanitize else f"graph-{slug}.json"
+        resp.headers["Content-Disposition"] = f'attachment; filename="{fname}"'
         return resp
     return _graph(slug, go)
 
