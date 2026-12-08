@@ -68,6 +68,7 @@ class AuthError(Exception):
 
 MARKER_FIELD = "voyager_marker"
 MAX_RESTARTS = 50          # expiries/vanishings of one window given back before they count as attempts
+MAX_CANCEL_TRIES = 10      # refused cancels of a job left by an interrupted submit before it is left to its TTL
 
 
 class JobGone(Exception):
@@ -894,9 +895,22 @@ def recover_submitting(man, sp):
     window's marker: cancel it (adopting would need the same checks as a fresh job for no real gain)
     and submit the window again. The lost attempt was not the query's fault, so it is given back."""
     for w in [w for w in man.windows if w["state"] == "submitting"]:
+        refused = []
         for sid in sp.find_jobs(w["marker"]) if w.get("marker") else []:
             log(f"Window {w['n']}: cancelling job {sid} left over from an interrupted submit")
-            sp.control(sid, "cancel")
+            ok, text = sp.control(sid, "cancel")
+            if not ok:
+                refused.append((sid, text))
+        if refused:
+            # the marker is the only way to find that job again: keep it until the cancel goes through
+            w["cancel_tries"] = w.get("cancel_tries", 0) + 1
+            if w["cancel_tries"] < MAX_CANCEL_TRIES:
+                log(f"Window {w['n']}: Splunk refused the cancel ({refused[0][1][:160]}); retrying")
+                man.save()
+                continue
+            log(f"Window {w['n']}: Splunk refused to cancel job(s) {', '.join(s for s, _ in refused)} "
+                f"{w['cancel_tries']} times; leaving them to expire after their TTL and going on")
+        w.pop("cancel_tries", None)
         w["state"], w["marker"], w["sid"] = "pending", None, None
         w["attempts"] = max(0, w["attempts"] - 1)
         man.save()

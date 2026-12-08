@@ -129,6 +129,37 @@ class ExportReliabilityTest(unittest.TestCase):
         self.assertFalse(set(sp.jobs) - owned, "a job on Splunk no window owns")
         self.assertEqual(ws[0]["attempts"], 1)
 
+    def test_refused_cancel_keeps_the_marker_until_it_goes_through(self):
+        """A leftover job whose cancel Splunk refuses stays findable (marker kept) and is cancelled later."""
+        sp = FakeSplunk()
+        sp.jobs["job.9"] = {"marker": "m9"}
+        refusals = [2]
+
+        def control(sid, action, **extra):
+            if action == "cancel" and refusals[0]:
+                refusals[0] -= 1
+                return False, "503 busy"
+            return FakeSplunk.control(sp, sid, action, **extra)
+        sp.control = control
+        man = unittest.mock.Mock(windows=[{"n": 1, "state": "submitting", "marker": "m9", "sid": None, "attempts": 1}])
+        w = man.windows[0]
+        for _ in range(2):
+            splunk_export.recover_submitting(man, sp)
+            self.assertEqual((w["state"], w["marker"]), ("submitting", "m9"))
+        splunk_export.recover_submitting(man, sp)
+        self.assertEqual((w["state"], w["marker"], w["attempts"]), ("pending", None, 0))
+        self.assertEqual(sp.cancelled, ["job.9"])
+        self.assertNotIn("cancel_tries", w)
+
+    def test_cancel_refused_for_good_is_given_up_after_the_cap(self):
+        sp = FakeSplunk()
+        sp.jobs["job.9"] = {"marker": "m9"}
+        sp.control = lambda sid, action, **extra: (False, "403 forbidden")
+        man = unittest.mock.Mock(windows=[{"n": 1, "state": "submitting", "marker": "m9", "sid": None, "attempts": 1}])
+        for _ in range(splunk_export.MAX_CANCEL_TRIES):
+            splunk_export.recover_submitting(man, sp)
+        self.assertEqual(man.windows[0]["state"], "pending")
+
     def test_old_manifest_without_new_fields_resumes(self):
         sp = FakeSplunk()
         a = args_for(self.tmp.name)
