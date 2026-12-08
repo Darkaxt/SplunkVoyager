@@ -88,7 +88,7 @@
     let n = N.get(id);
     if (n) return n;
     n = {id, kind, key: k, edges: new Set(), x: NaN, y: NaN, fresh: true, seats: 0};
-    if (cluster) Object.assign(n, {cluster: cluster.cluster, size: cluster.size, of: cluster.of, shown: 0});
+    if (cluster) Object.assign(n, {cluster: cluster.cluster, size: cluster.size, of: cluster.of, hubs: cluster.hubs, shown: 0});
     const g = s('g', {class: 'gx-node new'});
     n.circle = s('circle', {fill: COLORS[cluster ? 'cluster' : kind] || '#999', stroke: '#fff', 'stroke-width': 1});
     n.lbl = s('text', {y: 4});
@@ -171,14 +171,17 @@
       addEdge(r.id, a, b, r.count);
     }
     for (const c of g.clusters) {
-      const hub = touch(addNode(c.of[0], c.of[1]));
+      const hubs = (c.hubs || [c.of]).map(x => touch(addNode(x[0], x[1])));
       const n = touch(addNode(c.kind, null, c));
       n.size = c.size; label(n);
-      addEdge('c:' + c.cluster, hub, n, c.size);
-      // leaves already drawn as nodes of their own now belong to the cluster
-      [...hub.edges].forEach(e => {
-        const m = e.a === hub ? e.b : e.a;
-        if (!m.cluster && m.kind === c.kind && m.edges.size === 1 && !m.member) { removeNode(m); }
+      hubs.forEach((hub, i) => addEdge('c:' + c.cluster + ':' + i, hub, n, c.size));
+      // values already drawn as nodes of their own, linked to exactly these hubs, now belong to the cluster
+      const ends = m => new Set([...m.edges].map(e => e.a === m ? e.b : e.a));
+      [...hubs[0].edges].forEach(e => {
+        const m = e.a === hubs[0] ? e.b : e.a;
+        if (m.cluster || m.member || m.kind !== c.kind) return;
+        const o = ends(m);
+        if (o.size === hubs.length && hubs.every(x => o.has(x))) removeNode(m);
       });
     }
     N.forEach(n => { if (!n.cluster) label(n); });
@@ -284,15 +287,23 @@
     more.addEventListener('click', page); side.append(more); page();
   }
   async function clusterPanel(n, side) {
-    side.append(h('div', {class: 'gx-prov', text: `Neighbours of ${n.of[0]} ${n.of[1]} that link to nothing else. Add them to the canvas 50 at a time, or read the list.`}));
+    const hubs = n.hubs || [n.of], named = hubs.map(x => `${x[0]} ${x[1]}`).join(', ');
+    side.append(h('div', {class: 'gx-prov', text: `Values linked to ${hubs.length > 1 ? 'all of ' : ''}${named} and to nothing else. Add them to the canvas 50 at a time, or read the list.`}));
     const list = h('div'); let off = 0;
     const add = h('button', {class: 'gx-more primary', text: 'Show next 50 on the canvas'});
     const more = h('button', {class: 'gx-more', text: 'More in the list'});
     async function page(draw) {
       const d = await api(`${base}/graph/cluster/${encodeURIComponent(n.cluster)}?offset=${draw ? n.shown : off}&limit=50`);
       if (draw) {
-        const hub = N.get(key(n.of[0], n.of[1])), fresh = [];
-        d.members.forEach(m => { const x = addNode(m.kind, m.key); x.member = true; addEdge(m.rel_id, hub, x, m.count); if (x.fresh) fresh.push(x); });
+        const fresh = [];
+        d.members.forEach(m => {
+          const x = addNode(m.kind, m.key); x.member = true;
+          (m.rels || [{rel_id: m.rel_id, hub: n.of, count: m.count}]).forEach(r => {
+            const hub = N.get(key(r.hub[0], r.hub[1]));
+            if (hub) addEdge(r.rel_id, hub, x, r.count);
+          });
+          if (x.fresh) fresh.push(x);
+        });
         n.shown += d.members.length; label(n); settle(fresh);
         add.hidden = n.shown >= d.size;
       } else {
