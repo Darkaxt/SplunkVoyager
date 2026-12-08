@@ -781,12 +781,14 @@ def start_entities(slug, values, earliest=None, latest=None, include="", max_eve
     common = _common_export_args(d)
     # all the values in one search (and one raw pull per index/sourcetype), each event tagged in Splunk with
     # the values it matches and stored once
-    argv = [PY, str(ROOT / "pivot_graph.py"), "seeds", str(ed), *values, "--earliest", earliest, "--latest", latest,
+    argv = [PY, str(ROOT / "pivot_graph.py"), "seeds", str(ed), "--earliest", earliest, "--latest", latest,
             "--max-events", str(int(max_events))] + common
     if include.strip():
         argv += ["--include", include.strip()]
     if reset_range:
         argv.append("--reset-range")   # a value already mapped with another range is searched again
+    # values come from the logs: after "--" a value such as "--base-search=... | delete" stays a value
+    argv += ["--", *values]
     name = f"Search {values[0][:60]}" if len(values) == 1 else f"Search {len(values)} values together"
     steps = [{"name": name, "argv": argv,
               "progress": [str(ed / sub / "*" / "stage1" / "manifest.json") for sub in ("seeds", "groups")]
