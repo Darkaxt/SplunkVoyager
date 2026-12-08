@@ -10,14 +10,15 @@ attributes and the case name are left out.
 import json
 from datetime import datetime, timezone
 
+from voyager.graph.store import totals
+
 FORMAT = "splunktego-graph"
 VERSION = 1
 
 
 def _relations(st):
-    q = ("SELECT r.id, se.id sid, de.id did, r.rel, COALESCE(SUM(p.count), 0) count, MIN(p.first) first, "
-         "MAX(p.last) last FROM relations r JOIN entities se ON se.id=r.src JOIN entities de ON de.id=r.dst "
-         "LEFT JOIN provenance p ON p.relation=r.id GROUP BY r.id HAVING count > 0 ORDER BY r.id")
+    q = ("SELECT * FROM (SELECT r.id, r.src sid, r.dst did, r.rel, " + totals() + " FROM relations r) "
+         "WHERE count > 0 ORDER BY id")
     return [dict(r) for r in st.db.execute(q)]
 
 

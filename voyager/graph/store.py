@@ -1,10 +1,14 @@
 """
 graph.db: one SQLite file per investigation (and, later, the shared knowledge graph), schema below.
 
-Relation totals are never stored: they are aggregated from provenance rows (count = sum, first = min,
-last = max). Each provenance row belongs to one (run, window), and ingesting a window replaces that window's
-rows, so ingest is idempotent per window and the result doesn't depend on the order windows arrive in
-(newest first or oldest first give the same graph).
+Relation totals are never stored: they are aggregated from provenance rows. A search is one (run, SPL hash):
+its windows don't overlap, so its count is the sum over its windows. Searches can overlap (the same transform run
+again, over a wider range, or a machine's next step finding the same events), so a relation's count is the most
+events any one search saw it in, never the sum across searches; first = min and last = max over all rows. Each
+provenance row belongs to one (run, window), and ingesting a window replaces that window's rows, so ingest is
+idempotent per window and the result doesn't depend on the order windows arrive in (newest first or oldest
+first give the same graph). `seen-with` is symmetric: found from the other side, it adds to the existing
+relation instead of drawing a second one.
 
 Every write bumps a change version; entities and relations remember the version that last touched them, so a
 page can ask for the changes since the version it has.
@@ -39,6 +43,14 @@ CREATE TABLE IF NOT EXISTS provenance (
 CREATE INDEX IF NOT EXISTS provenance_relation ON provenance (relation);
 CREATE INDEX IF NOT EXISTS provenance_window ON provenance (run, n);
 """
+
+
+def totals(rid="r.id"):
+    """The SELECT columns count, first, last of the relation whose id is the SQL expression `rid`."""
+    return (f"COALESCE((SELECT MAX(c) FROM (SELECT SUM(p.count) c FROM provenance p LEFT JOIN windows w "
+            f"ON w.run=p.run AND w.n=p.n WHERE p.relation={rid} GROUP BY p.run, w.spl_hash)), 0) count, "
+            f"(SELECT MIN(first) FROM provenance WHERE relation={rid}) first, "
+            f"(SELECT MAX(last) FROM provenance WHERE relation={rid}) last")
 
 
 class StoreVersionError(Exception):
@@ -126,6 +138,9 @@ class Store:
             db.execute("DELETE FROM provenance WHERE run=? AND n=?", (run_id, n))
             for (src, dst, rel, idx, st, parser, pv), (count, first, last, excerpt) in rows.items():
                 s, d = self._entity(src[0], src[1], v), self._entity(dst[0], dst[1], v)
+                if rel == "seen-with" and db.execute("SELECT 1 FROM relations WHERE src=? AND dst=? AND rel=?",
+                                                     (d, s, rel)).fetchone():
+                    s, d = d, s                         # symmetric: add to the relation found from the other side
                 rid = db.execute("INSERT INTO relations (src, dst, rel, version) VALUES (?, ?, ?, ?) "
                                  "ON CONFLICT (src, dst, rel) DO UPDATE SET version=excluded.version RETURNING id",
                                  (s, d, rel, v)).fetchone()[0]
@@ -156,9 +171,7 @@ class Store:
         return self.db.execute("SELECT 1 FROM windows WHERE run=? AND n=?", (run_id, int(n))).fetchone() is not None
 
     _REL = ("SELECT r.id, r.src sid, r.dst did, se.kind sk, se.key skey, de.kind dk, de.key dkey, r.rel, "
-            "COALESCE(SUM(p.count), 0) count, MIN(p.first) first, MAX(p.last) last "
-            "FROM relations r JOIN entities se ON se.id=r.src JOIN entities de ON de.id=r.dst "
-            "LEFT JOIN provenance p ON p.relation=r.id ")
+            + totals() + " FROM relations r JOIN entities se ON se.id=r.src JOIN entities de ON de.id=r.dst ")
 
     @staticmethod
     def _rel_row(r):
@@ -175,7 +188,7 @@ class Store:
             ents = [{"kind": r["kind"], "key": r["key"], "attrs": json.loads(r["attrs"])} for r in
                     db.execute("SELECT kind, key, attrs FROM entities WHERE version>? ORDER BY id", (since,))]
             rels = [self._rel_row(r) for r in
-                    db.execute(self._REL + "WHERE r.version>? GROUP BY r.id ORDER BY r.id", (since,))]
+                    db.execute(self._REL + "WHERE r.version>? ORDER BY r.id", (since,))]
         finally:
             db.execute("COMMIT")
         return {"version": v, "entities": ents, "relations": rels}
@@ -193,14 +206,13 @@ class Store:
         if me is None:
             return []
         q = ("SELECT r.id, r.rel, o.kind, o.key, CASE WHEN r.src=? THEN 'out' ELSE 'in' END dir, "
-             "COALESCE(SUM(p.count), 0) count, MIN(p.first) first, MAX(p.last) last "
-             "FROM relations r JOIN entities o ON o.id = CASE WHEN r.src=? THEN r.dst ELSE r.src END "
-             "LEFT JOIN provenance p ON p.relation=r.id WHERE (r.src=? OR r.dst=?)")
+             + totals() + " FROM relations r JOIN entities o ON o.id = CASE WHEN r.src=? THEN r.dst ELSE r.src END "
+             "WHERE (r.src=? OR r.dst=?)")
         args = [me[0]] * 4
         if nkind:
             q += " AND o.kind=?"
             args.append(nkind)
-        q += " GROUP BY r.id ORDER BY count DESC, o.kind, o.key LIMIT ? OFFSET ?"
+        q += " ORDER BY count DESC, o.kind, o.key LIMIT ? OFFSET ?"
         args += [int(limit), int(offset)]
         return [dict(r) for r in self.db.execute(q, args)]
 

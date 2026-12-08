@@ -30,6 +30,14 @@ class ExtractTest(unittest.TestCase):
         # no seed in the event: no seen-with facts
         self.assertFalse([f for f in facts_from_event(ev("src=203.0.113.9 user=jdoe"), [SEED]) if f.rel == "seen-with"])
 
+    def test_two_seeds_one_pair(self):
+        """Two seeds in one event (a machine's group of values) give their seen-with pair once, not both ways."""
+        other = ("ip", "203.0.113.9")
+        facts = facts_from_event(ev("deny src=198.51.100.23 dst=203.0.113.9"), [SEED, other])
+        pairs = [frozenset((f.src, f.dst)) for f in facts if f.rel == "seen-with"]
+        self.assertEqual(pairs.count(frozenset((SEED, other))), 1)
+        self.assertEqual(len(pairs), len(set(pairs)))
+
     def test_structural_url_and_email(self):
         facts = facts_from_event(ev("GET https://CB.Attacker.example/x?a=1 from alice@Example.com"), [])
         rels = {(f.src, f.rel, f.dst) for f in facts}

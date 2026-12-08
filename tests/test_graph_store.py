@@ -57,6 +57,7 @@ class StoreTest(unittest.TestCase):
 
     def test_ingest_twice_is_idempotent(self):
         st = store.open_store(self.dir / "g.db")
+        self.addCleanup(st.close)
         self.ingest(st, [1, 2, 3])
         once = content(st)
         self.ingest(st, [2, 1])
@@ -67,14 +68,46 @@ class StoreTest(unittest.TestCase):
 
     def test_totals_from_provenance(self):
         st = store.open_store(self.dir / "g.db")
+        self.addCleanup(st.close)
         self.ingest(st, [1, 2, 3])
         rel = [r for r in st.changes_since(0)["relations"] if tuple(r["dst"]) == DOM][0]
         self.assertEqual((rel["count"], rel["first"], rel["last"]), (10, 10, 290))
         self.assertEqual(len(st.provenance(rel["id"])), 3)
         st.close()
 
+    def test_repeat_run_counts_once(self):
+        """The same search run again, or over a wider range, finds the same events: counts don't add up across
+        searches (the most any one search saw), times still span all of them."""
+        from voyager.graph import export, view
+        st = store.open_store(self.dir / "g.db")
+        self.addCleanup(st.close)
+        self.ingest(st, [1, 2, 3], run="r1")                 # IP-DOM: 3 + 2 + 5 = 10
+        self.ingest(st, [1, 2, 3], run="r2")                 # the same transform again
+        st.ingest_window("r3", {"n": 1, "earliest": 0, "latest": 300}, "h",   # one wide window, 2 more events
+                         [fact(IP, DOM, 12, 5, 295)], {"events": 12})
+        rel = [r for r in st.changes_since(0)["relations"] if tuple(r["dst"]) == DOM and tuple(r["src"]) == IP][0]
+        self.assertEqual((rel["count"], rel["first"], rel["last"]), (12, 5, 295))
+        self.assertEqual({(n["key"], n["count"]) for n in st.neighbours(*IP) if n["kind"] == "domain"}, {(DOM[1], 12)})
+        self.assertEqual({r["count"] for r in export.export_graph(st)["relations"] if r["dst"] == list(DOM)}, {12})
+        self.assertEqual(view.feed(st, 0)["relations"], st.changes_since(0)["relations"])
+        st.close()
+
+    def test_reverse_seen_with_is_one_relation(self):
+        """A machine's second step finds the first step's seed from the other side: one relation, not two."""
+        st = store.open_store(self.dir / "g.db")
+        self.addCleanup(st.close)
+        st.ingest_window("r1", {"n": 1, "earliest": 0, "latest": 100}, "h1", [fact(IP, DOM, 4, 10, 90)], {})
+        st.ingest_window("r1", {"n": 2, "earliest": 0, "latest": 100}, "h2", [fact(DOM, IP, 4, 10, 95)], {})
+        rels = st.changes_since(0)["relations"]
+        self.assertEqual([(tuple(r["src"]), tuple(r["dst"]), r["count"], r["last"]) for r in rels], [(IP, DOM, 4, 95)])
+        st.ingest_window("r1", {"n": 3, "earliest": 0, "latest": 100}, "h3",
+                         [fact(DOM, IP, 1, 10, 95, rel="on-host")], {})      # other relation kinds keep direction
+        self.assertEqual(len(st.changes_since(0)["relations"]), 2)
+        st.close()
+
     def test_changes_since(self):
         st = store.open_store(self.dir / "g.db")
+        self.addCleanup(st.close)
         self.ingest(st, [1])
         v = st.version()
         self.assertEqual(st.changes_since(v), {"version": v, "entities": [], "relations": []})
@@ -87,6 +120,7 @@ class StoreTest(unittest.TestCase):
 
     def test_reader_during_commit(self):
         st = store.open_store(self.dir / "g.db")
+        self.addCleanup(st.close)
         self.ingest(st, [1])
         before = content(st)
         go, done = threading.Event(), threading.Event()
@@ -115,6 +149,7 @@ class StoreTest(unittest.TestCase):
 
     def test_neighbours_paged(self):
         st = store.open_store(self.dir / "g.db")
+        self.addCleanup(st.close)
         facts = [fact(IP, ("ip", f"10.0.0.{i}"), count=i + 1) for i in range(120)]
         st.ingest_window("r1", {"n": 1, "earliest": 0, "latest": 1}, "h", facts, {})
         seen = []
@@ -127,6 +162,7 @@ class StoreTest(unittest.TestCase):
 
     def test_newer_schema_refused(self):
         st = store.open_store(self.dir / "g.db")
+        self.addCleanup(st.close)
         st.close()
         db = sqlite3.connect(self.dir / "g.db")
         db.execute("UPDATE meta SET v=? WHERE k='schema_version'", (str(store.SCHEMA_VERSION + 1),))

@@ -57,10 +57,14 @@ def facts_from_event(event, seeds, known=False):
     t = pivot_graph.to_epoch(event.get("_time"))
     common = dict(count=1, first=t, last=t, index=event.get("index") or "", sourcetype=event.get("sourcetype") or "",
                   parser=PARSER, parser_version=PARSER_VERSION, excerpt=red[:EXCERPT])
-    facts = []
+    facts, pairs = [], set()
     for s in seeds:
         if s in ents:
-            facts += [Fact(src=s, dst=e, rel="seen-with", **common) for e in ents if e != s]
+            for e in ents:
+                p = frozenset((s, e))
+                if e != s and p not in pairs:           # two seeds in one event: their pair once
+                    pairs.add(p)
+                    facts.append(Fact(src=s, dst=e, rel="seen-with", **common))
     for src, rel, dst in (() if event.get("_voyager_seen") else _structural(ents)):   # once per event
         facts.append(Fact(src=src, dst=dst, rel=rel, **common))
     return facts

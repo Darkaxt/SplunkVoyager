@@ -7,6 +7,8 @@ tab; members are read in pages, never cut. A neighbour that also links elsewhere
 """
 import json
 
+from voyager.graph.store import totals
+
 CLUSTER_MIN = 50
 PAGE_MAX = 200
 
@@ -73,8 +75,8 @@ def cluster_members(st, cid, offset=0, limit=50):
     if h is None:
         return None
     limit = max(1, min(PAGE_MAX, int(limit)))
-    q = ("SELECT r.id rel_id, r.rel, o.kind, o.key, (SELECT COALESCE(SUM(count), 0) FROM provenance WHERE relation=r.id) "
-         "count " + _LEAVES + " ORDER BY count DESC, o.key LIMIT :lim OFFSET :off")
+    q = ("SELECT r.id rel_id, r.rel, o.kind, o.key, " + totals() + " " + _LEAVES
+         + " ORDER BY count DESC, o.key LIMIT :lim OFFSET :off")
     members = [dict(r) for r in db.execute(q, {"h": hub, "k": kind, "lim": limit, "off": max(0, int(offset))})]
     return {"cluster": cid, "of": [h[0], h[1]], "kind": kind, "size": _leaf_count(db, hub, kind),
             "offset": int(offset), "members": members}
