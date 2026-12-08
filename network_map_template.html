@@ -521,13 +521,16 @@ function select(s) {
     h += `<h3>Injection points</h3><table class="p"><tr><th>Point</th><th>Payloads</th><th>Phases in order</th><th>Complexity</th></tr>` +
       [...pts.entries()].sort((a, b) => b[1].length - a[1].length).map(([k, xs]) => { const P = D.points[k] || {};
         return `<tr><td class="v">${esc(k)}</td><td>${xs.length}</td><td>${P.in_order ? 'yes' : 'no'}</td><td>${P.trend == null ? (xs.length < D.series_min ? `< ${D.series_min} payloads` : '-') : (P.trend > 0 ? 'rising' : 'not rising') + ' (' + P.trend + ')'}</td></tr>`; }).join('') + '</table>';
-  h += `<h3>Payloads, in order</h3><table class="p"><tr><th>First seen</th><th>Phase</th><th>Payload</th></tr>` +
-    [...us.values()].sort((a, b) => a.t - b.t).slice(0, 300).map(x => `<tr><td class="muted" style="white-space:nowrap">${fmt(x.t).slice(5)}<br>${x.n} req · ${esc((x.u.statuses || []).join(','))}${sizeTxt(x.u)}</td>
+  const rows = [...us.values()].sort((a, b) => a.t - b.t), payRow = x => `<tr><td class="muted" style="white-space:nowrap">${fmt(x.t).slice(5)}<br>${x.n} req · ${esc((x.u.statuses || []).join(','))}${sizeTxt(x.u)}</td>
       <td><span class="ph" style="background:${PHCOL[PH[x.u.phase] ?? 0]}"></span>${esc(x.u.phase)}<br><span style="color:${catCol(x.u.cat)}">${esc(catLbl(x.u.cat))}</span></td>
-      <td>${D.sanitized ? '' : `<div class="v">${esc(x.u.value)}</div><div class="muted">${esc([...x.tg][0])}${x.u.param ? ' ? ' + esc(x.u.param) : ''} · ${esc([...x.srcs].join(', '))}</div>`}</td></tr>`).join('') + '</table>';
-  if (us.size > 300) h += `<div class="muted">first 300 of ${us.size} shown</div>`;
+      <td>${D.sanitized ? '' : `<div class="v">${esc(x.u.value)}</div><div class="muted">${esc([...x.tg][0])}${x.u.param ? ' ? ' + esc(x.u.param) : ''} · ${esc([...x.srcs].join(', '))}</div>`}</td></tr>`;
+  h += `<h3>Payloads, in order</h3><table class="p" id="nmpay"><tr><th>First seen</th><th>Phase</th><th>Payload</th></tr>` + rows.slice(0, 300).map(payRow).join('') + '</table>';
+  if (rows.length > 300) h += `<div class="muted"><span id="nmn">300</span> of ${rows.length.toLocaleString()} shown <button id="nmmore">Next 300</button></div>`;
   h += `<div class="muted" style="margin-top:10px">Levels describe what the payloads show; they don't establish that an attack succeeded.</div>`;
   $('#detc').innerHTML = h; $('#det').style.display = 'block'; $('#feedbox').style.visibility = 'hidden'; layout();
+  const mb = $('#nmmore'); let shown = 300;    // every payload, a page at a time (rows drawn through payRow, values escaped)
+  if (mb) mb.onclick = () => { $('#nmpay').insertAdjacentHTML('beforeend', rows.slice(shown, shown + 300).map(payRow).join(''));
+    shown = Math.min(shown + 300, rows.length); $('#nmn').textContent = shown.toLocaleString(); if (shown >= rows.length) mb.remove(); };
 }
 $('#detx').onclick = () => { sel = null; $('#det').style.display = 'none'; $('#feedbox').style.visibility = ''; layout(); };
 $('#aboutb').onclick = () => { const a = $('#about'); a.style.display = a.style.display === 'block' ? 'none' : 'block'; };

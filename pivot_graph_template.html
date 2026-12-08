@@ -252,8 +252,8 @@ function renderSide(){const n=selected;if(!n){$('#side').innerHTML=sideHelp();re
  if(!D.sanitized&&n.type!=='source'){const co=adj.get(n.id).filter(e=>e.kind==='cooccur');
   co.forEach(e=>{const o=N.get(e.s===n.id?e.t:e.s);const ss=D.samples[`${e.s}|${e.t}`]||[];
    h+=`<h3>Together with ${esc(short(o.label))} (${ss.length} sample${ss.length===1?'':'s'} of ${e.count.toLocaleString()} event${e.count>1?'s':''})</h3><div class="mono" style="color:#667085">${esc(ft(e.ft))} → ${esc(ft(e.last))}</div>`+ss.map(s=>`<div class="mono" style="color:#667085">${esc(ft(s.t))} · ${esc(short(s.src))}</div><pre class="raw">${esc(s.raw)}</pre>`).join('')});
-  const ss=[];let tot=0;adj.get(n.id).filter(e=>e.kind!=='cooccur').forEach(e=>{const k=`${e.s}|${e.t}`;const sm=D.samples[k]||[];if(sm.length)tot+=e.count;sm.forEach(s=>ss.push({src:N.get(e.s).label,...s}))});
-  if(ss.length){h+=`<h3>Sample events (${ss.length} sample${ss.length===1?'':'s'} of ${tot.toLocaleString()} event${tot===1?'':'s'})</h3>`+ss.map(s=>`<div class="mono" style="color:#667085">${esc(ft(s.t))} · ${esc(short(s.src))}</div><pre class="raw">${esc(s.raw)}</pre>`).join('')}}
+  const ss=[];let tot=0,nc=0,ws=0;adj.get(n.id).filter(e=>e.kind!=='cooccur').forEach(e=>{const k=`${e.s}|${e.t}`;const sm=D.samples[k]||[];tot+=e.count;nc++;if(sm.length)ws++;sm.forEach(s=>ss.push({src:N.get(e.s).label,...s}))});
+  if(ss.length){h+=`<h3>Sample events (${ss.length} sample${ss.length===1?'':'s'} from ${ws.toLocaleString()} of ${nc.toLocaleString()} connection${nc===1?'':'s'}, ${tot.toLocaleString()} event${tot===1?'':'s'} in all)</h3>`+ss.map(s=>`<div class="mono" style="color:#667085">${esc(ft(s.t))} · ${esc(short(s.src))}</div><pre class="raw">${esc(s.raw)}</pre>`).join('')}}
  // pivots
  if(!D.sanitized){const t0=(f??T0)-86400,t1=(n.last??T1)+86400;h+=`<h3>Pivots</h3>`;
   if(n.type==='source'){(n.seeds||[]).forEach(s=>{h+=`<div><a target="_blank" rel="noopener" href="${esc(spl(`${srcSpl(n)} ${sq(s)}`,t0,t1))}">events of ${esc(short(s))} in this source${(SEEDQ.get(s)||[]).length>1?` (${SEEDQ.get(s).length} forms)`:''}</a></div>`})}
