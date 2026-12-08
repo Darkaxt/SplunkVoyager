@@ -373,24 +373,20 @@ def restore_active_sessions():
     """
     try:
         active_sessions = Session.get_all_active()
-        
-        for session in active_sessions:
-            domain = session['domain']
-            session_id = session['id']
-            
-            # Validate the session again to make sure it's still active
+    except Exception as e:
+        logger.error(f"Error restoring active sessions: {str(e)}")
+        return
+    for session in active_sessions:
+        domain = session['domain']
+        session_id = session['id']
+        try:   # one session's failure (a locked database, a network error) doesn't skip the others
             cookies = Cookie.get_for_session(session_id)
             is_valid, username, _ = validate_session(cookies, domain)
-            
-            # Update the session status
             Session.update_status(session_id, is_valid)
-            
-            # Start beacon if still valid
             if is_valid:
                 start_beacon(domain, session_id)
                 logger.info(f"Restored active session for {domain} (ID: {session_id})")
             else:
                 logger.info(f"Session for {domain} (ID: {session_id}) is no longer valid")
-                
-    except Exception as e:
-        logger.error(f"Error restoring active sessions: {str(e)}")
+        except Exception as e:
+            logger.error(f"Error restoring session {session_id} for {domain}: {str(e)}")
