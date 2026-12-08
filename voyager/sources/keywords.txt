@@ -23,4 +23,4 @@ server service session severity sha1 sha256 share signature signer size sni sour
 start state stats status subject subnet subtype success summary target task tcp technique tenant text thread
 threat time timestamp timezone title tls to token total trace transaction transport ttl tx rx type udp uid uri
 url usage user username users uuid value values vendor verb version via vlan volume web win zone
-system keywords opcode correlation execution sid password passwd secret
+system keywords opcode correlation execution sid password passwd secret dport sport dstport srcport daddr saddr
