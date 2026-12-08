@@ -13,6 +13,7 @@ from app.config import (
     logger
 )
 from app.models.database import Session, Cookie, get_connection
+from cookie_crypt import PREFIX, ENCRYPTS, owner_only, protect
 
 # Dictionary to track active beacon threads
 active_beacons = {}
@@ -359,12 +360,44 @@ def save_cookies_to_file(domain, cookies, is_valid, username):
         filename = f"{COOKIE_DIR}/{domain}_latest.json"
         tmp = filename + ".tmp"
         with open(tmp, 'w') as f:
-            json.dump(data, f, indent=2)
+            owner_only(tmp)
+            f.write(protect(json.dumps(data, indent=2)))   # S2: DPAPI on Windows, read back by splunk_export
         os.replace(tmp, filename)
         logger.debug(f"Saved cookies to file: {filename}")
         
     except Exception as e:
         logger.error(f"Error saving cookies to file: {str(e)}")
+
+def secure_cookie_files():
+    """At start (S2): delete the dated plaintext cookie copies earlier versions wrote, and encrypt (Windows) or
+    chmod 600 (elsewhere) the <domain>_latest.json files."""
+    removed = 0
+    for name in os.listdir(COOKIE_DIR):
+        path = os.path.join(COOKIE_DIR, name)
+        if not os.path.isfile(path):
+            continue
+        if not name.endswith("_latest.json"):
+            try:
+                os.remove(path)
+                removed += 1
+            except OSError as e:
+                logger.error(f"Could not remove old cookie copy {path}: {e}")
+            continue
+        try:
+            with open(path, encoding="utf-8") as f:
+                text = f.read()
+            if ENCRYPTS and not text.startswith(PREFIX):
+                tmp = path + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as f:
+                    f.write(protect(text))
+                os.replace(tmp, path)
+            owner_only(path)
+        except OSError as e:
+            logger.error(f"Could not secure cookie file {path}: {e}")
+    if removed:
+        logger.info(f"Removed {removed} old plaintext cookie file(s) from {COOKIE_DIR}")
+    return removed
+
 
 def restore_active_sessions():
     """

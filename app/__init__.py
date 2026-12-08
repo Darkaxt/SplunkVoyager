@@ -9,7 +9,7 @@ import json
 
 from app.config import SECRET_KEY, HOST, DATA_DIR, logger
 from app.models.database import init_db, QueryDefinition, QueryExecution, Session, Cookie
-from app.services.session import restore_active_sessions
+from app.services.session import restore_active_sessions, secure_cookie_files
 from app.routes.api import api_bp
 from app.routes.views import views_bp
 from app.routes.workbench import workbench_bp
@@ -346,6 +346,7 @@ def create_app(data_dir=None, host=HOST):
 
     with app.app_context():
         try:
+            secure_cookie_files()
             logger.info("Restoring active sessions...")
             restore_active_sessions()
             logger.info("Recovering running queries...")

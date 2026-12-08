@@ -5,6 +5,7 @@ import datetime
 import hashlib
 from contextlib import contextmanager
 from app.config import DB_PATH, logger
+from cookie_crypt import ENCRYPTS, owner_only, protect, unprotect
 
 # Seconds SQLite waits on a locked database before raising (busy timeout).
 BUSY_TIMEOUT = 30
@@ -155,12 +156,26 @@ def init_db():
             CREATE INDEX IF NOT EXISTS idx_instance_user_mapping_last_updated ON instance_user_mapping(last_updated);
         ''')
         conn.commit()
+        _encrypt_plaintext_cookies(conn)
+        for suffix in ("", "-wal", "-shm"):
+            owner_only(DB_PATH + suffix)
         logger.info("Database schema initialized/verified.")
     except Exception as e:
         logger.error(f"Error initializing database: {str(e)}")
         raise
     finally:
         conn.close()
+
+
+def _encrypt_plaintext_cookies(conn):
+    """Cookies stored in plaintext by an earlier version are encrypted in place (S2)."""
+    if not ENCRYPTS:
+        return
+    rows = conn.execute("SELECT id, cookie_value FROM cookies WHERE cookie_value NOT LIKE 'dpapi:%'").fetchall()
+    if rows:
+        conn.executemany("UPDATE cookies SET cookie_value = ? WHERE id = ?", [(protect(v), i) for i, v in rows])
+        conn.commit()
+        logger.info(f"Encrypted {len(rows)} session cookie(s) stored in plaintext by an earlier version")
 
 
 def _lower(value):
@@ -239,7 +254,7 @@ class Cookie:
     def add_cookies(session_id, cookies):
         _write(lambda c: c.executemany(
             "INSERT INTO cookies (session_id, cookie_name, cookie_value) VALUES (?, ?, ?)",
-            [(session_id, n, v) for n, v in cookies.items()]), f"add cookies for session {session_id}")
+            [(session_id, n, protect(v)) for n, v in cookies.items()]), f"add cookies for session {session_id}")
         return True
 
     @staticmethod
@@ -248,14 +263,14 @@ class Cookie:
         def replace(c):
             c.execute("DELETE FROM cookies WHERE session_id = ?", (session_id,))
             c.executemany("INSERT INTO cookies (session_id, cookie_name, cookie_value) VALUES (?, ?, ?)",
-                          [(session_id, n, v) for n, v in cookies.items()])
+                          [(session_id, n, protect(v)) for n, v in cookies.items()])
         _write(replace, f"replace cookies for session {session_id}")
         return True
 
     @staticmethod
     def get_for_session(session_id):
         rows = _read("SELECT cookie_name, cookie_value FROM cookies WHERE session_id = ?", (session_id,))
-        return {r['cookie_name']: r['cookie_value'] for r in rows}
+        return {r['cookie_name']: unprotect(r['cookie_value']) for r in rows}
 
     @staticmethod
     def delete_for_session(session_id):
