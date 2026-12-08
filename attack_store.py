@@ -148,10 +148,10 @@ def resources_of(an, own):
     cmds = [str(v) for v in a.get("commands") or []]
     for v in cmds:
         if " " in v.strip() or not any(v in c and c != v for c in cmds):     # 'curl' alone: part of 'curl http://…'
-            out.append(("command", v[:300]))
+            out.append(("command", v))
     urls = [str(v) for v in a.get("urls") or []]
     for v in urls:
-        out.append(("internal_url" if _internal(_host_of(v), own) else "callback_url", v[:500]))
+        out.append(("internal_url" if _internal(_host_of(v), own) else "callback_url", v))
     url_hosts = {_host_of(v) for v in urls}
     for v in a.get("hosts") or []:
         h = _host_of(v)

@@ -48,6 +48,24 @@ class ScriptEmbeddingTest(unittest.TestCase):
         self.assertNotRegex(b, "[  ]")
         return b
 
+    def test_streamed_json_equals_helper(self):
+        """The auth report writes its JSON a piece at a time (N6, memory): the same text as json_for_script."""
+        from htmlsafe import json_for_script, write_json_for_script
+        data = {"v": HOSTILE, "n": [1, 2.5, None, True], "d": {h: h for h in HOSTILE}}
+        out = io.StringIO()
+        write_json_for_script(out, data, default=str)
+        self.assertEqual(out.getvalue(), json_for_script(data, default=str))
+
+    def test_auth_report_streams(self):
+        """auth_analysis writes the report file without building it whole first; it equals render()."""
+        import auth_analysis
+        facts = {"accounts": [{"account": v, "raw": v} for v in HOSTILE]}
+        with tempfile.TemporaryDirectory() as d:
+            out = Path(d) / "r.html"
+            with unittest.mock.patch.object(auth_analysis, "utc", lambda t: "T"):
+                auth_analysis.write_report(out, facts, {"events": 1}, HOSTILE[0])
+                self.assertEqual(out.read_text(encoding="utf-8"), auth_analysis.render(facts, {"events": 1}, HOSTILE[0]))
+
     def test_helper_round_trips(self):
         from htmlsafe import json_for_script
         data = {"v": HOSTILE, HOSTILE[0]: 1}

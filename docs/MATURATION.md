@@ -219,6 +219,29 @@ H1 and H2 are replaced by H6. H3-H5 stand.
 - **C5** Investigation polling returns "unchanged" when no job file changed since the client's last version
   (ETag/304).
 
+### N: no count caps in Voyager's reports (owner, 2026-12-08)
+Owner: "which type of security report can be trusted if the information is capped using numbers instead of
+severity criteria?" A report never drops findings or evidence because a count was reached. It may leave something
+out only by a stated criterion (dedup, severity, confidence), and then it says what was left out and how much.
+Display paging, collapsed values and "show all" are fine as long as every item stays reachable in the report.
+- **N1** Authentication report (`auth_analysis.py`, `auth_report_template.html`): every client OS user, path
+  (via), target and client host of an account or source; every connection, outbound failure and alert logon.
+  An account's events are grouped by what they say (result, code, source, client user, program, via), each group
+  with its count, first and last time and one whole raw event; every event is in a group. Raw events are kept whole.
+- **N2** Credentials (`credentials.py`): every credential in the report and in `findings.json`, every source and
+  attack source of each, all reachable on the page.
+- **N3** Attack map (`app/services/attack_map.py`, `attack_store.py`): every injection point, resource and source
+  address of a selection is listed or reachable by paging; the auth summary of a database lists every account,
+  source and event; an exported copy holds the details of every address and site with every payload; values of
+  resources (commands, callback URLs) are stored whole.
+- **N4** Network map and pivot graph: payload values, summaries and sample raw events are kept whole (shown
+  collapsed). Sample events of an edge say they are samples, and of how many events.
+- **N5** Console output and confirmations (`bf_check.py`, the workbench's remove/reset dialogs): every account,
+  code and value they concern is listed.
+- **N6** Memory stays bounded by aggregation, streaming and paging, never by dropping: the auth analysis of a
+  200,000-event synthetic dump peaks at most 10% above Release 3's on the same dump. *Accept (N1-N6):* for each cap, a test with more items
+  than the old cap shows the item past it in the report; full suite green.
+
 ### T: tests and UX
 - **T1** `tests/test_voyager.py` is split per module. New tests cover `findings_worker`, the attack-map
   routes and the SQL console, `splunk_export` time parsing and SPL building, and `payload_assessor`.
@@ -237,6 +260,7 @@ One ACTIVE stage at a time. Full suite at each stage's closure, plus a review ag
 | 2 | Security | S1-S5 | **Release 1** (stages 1-2), shipped |
 | 3 | Splunktego canvas | G1-G8, U1 | **Release 2** |
 | 4 | Source reporting | Q1-Q7, U1 | **Release 2.1** (Q2, Q3, Q7), **Release 3** |
+| 4.1 | No count caps in reports (owner, 2026-12-08) | N1-N6 | **Release 3.1** |
 | 5 | Package structure and shared helpers | A1-A4, A6, A7, U1 | |
 | 6 | Parser and analyzer plugin layer | P1-P5, U1 | |
 | 7 | Streaming engine for everything | H3-H6, C1-C5, U1 | **Release 4** |
@@ -255,6 +279,7 @@ of the active stage is in `docs/plans/`.
 | 2 | COMPLETE (2026-12-08) | S1-S5 | 0 | 0 | See "Stage 2 evidence" below |
 | 3 | COMPLETE (2026-12-08) | G1-G8, U1 (Stage 3 scope) | 0 | 1 (U1 versions of investigation and job JSON, Stage 5) | See "Stage 3 evidence" below |
 | 4 | COMPLETE (2026-12-08) | Q1-Q7, U1 (Stage 4 scope) | 0 | 1 (U1 versions of investigation and job JSON, Stage 5, carried from Stage 3) | **Release 2.1**, **Release 3**; see "Stage 4 evidence" below |
+| 4.1 | COMPLETE (2026-12-09) | N1-N6 | 0 | 1 (U1 versions of investigation and job JSON, Stage 5, carried) | **Release 3.1**; see "Stage 4.1 evidence" below |
 | 5 | planned | | | | |
 | 6 | planned | | | | |
 | 7 | planned | | | | |
@@ -474,3 +499,28 @@ leak, the CRLF log tail, cached manifest counts, polling only while visible, and
 - Refactoring assessment: `github.py` replaced the Task 5 urllib client instead of keeping two; the profiler
   and the structure job share the shape, anonymiser and posting code. Job-state helpers remain for A2 (Stage
   5). No consolidation stage is needed.
+
+### Stage 4.1 evidence (Release 3.1, 2026-12-09)
+
+- N1-N5: for each cap, a test with more items than the old cap finds the item past it: `tests/test_voyager.py`
+  (auth report groups, users, paths, targets, connections), `tests/test_credentials.py`, `tests/test_attack_map_nocaps.py`
+  (points, resources, addresses, DB accounts and events, exported copy), `tests/test_sinks.py` (values whole),
+  `tests/test_confirm_nocaps.py` and the bf_check tests (every row and account).
+- N6: 200,000-event synthetic `oracle:audit:db` dump, peak working set: Release 3 890 MB; after N1-N5 1,364 MB
+  (failed); with the report streamed to its file 520 MB (-42%), same report apart from its generated time.
+- Whole-branch review: three Gemini Neon (medium) threads (performance, usability, design). 13 findings re-graded
+  Critical/Important (two Critical: export scale and the offline map's single blob), all fixed by test
+  (`tests/test_qa41.py`, RED then GREEN): export in one pass per node and bounded parts, per-node figures, every
+  source set of a payload, missed caps in the network map and `target_host`, grouping keys, the auth report table
+  (first-column sort, paging, debounce, +N hosts), credentials (+N more keeps decoded secrets, one matcher), the
+  attack map page (paging, folding, offline wording), the pivot sample header, the confirmation dialog and
+  bf_check wrapping. Export of a 2,000-address map: 18.8 s / 84 MB before, 10.1 s / 69 MB after.
+- Browser check of synthetic pages (offline attack map, credentials, pivot, auth report): every page reached its
+  last item, no console errors. Not exercised in the browser: the Sources "+N" and the attack map's database
+  event paging (structural tests).
+- Full suite (pipeline gate): 340 passed, 1221 subtests. Real `data/` unchanged before and after.
+- Deferred minors (plan ledger): pivot samples re-rendered on "all connections", bf_check buffering its table,
+  `impact` sizing per seed, lone surrogates in `write_report`, an unused raw in alert logons, duplicated
+  grouping in `_groups`/`db_detail`, and keyboard/sticky/title polish on the report tables.
+- Refactoring assessment: the export no longer has its own paging path; `_groups` and `db_detail` share a grouping
+  idea in two places, to be merged with the Stage 5 job helpers (A2). No consolidation stage is needed.

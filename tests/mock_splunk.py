@@ -92,7 +92,7 @@ for k in range(8):
     other(T0 + 86400 + 3 * 3600 + k * 40, "os", "linux_secure", "app-01",
           f"sshd[2211]: Failed password for invalid user admin from {A2} port {40000 + k} ssh2")
 other(T0 + 86400 + 3 * 3600 + 10 * 60, "proxy", "squid", "proxy-01",
-      f"TCP_MISS/200 2048 GET http://{CB}/x.sh - DIRECT/{CB} text/x-sh client=10.0.0.5")
+      f"TCP_MISS/200 2048 GET http://{CB}/x.sh - DIRECT/{CB} text/x-sh client=10.0.0.5 note=" + "pad " * 250)
 for k in range(5):
     other(T0 + 86400 + 1800 + k * 60, "net", "fw:traffic", "fw-01", f"action=blocked src={A1} dst=10.0.0.8 dport=22 proto=tcp")
 

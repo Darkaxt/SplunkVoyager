@@ -183,7 +183,7 @@ def detail(nd, sel, offset=0):
         targets = db.execute("SELECT count(DISTINCT g.target) " + base, a).fetchone()[0]
         points = []
         for site_, path_, param, n_ in db.execute("SELECT t.site, t.path, p.param, count(DISTINCT g.payload) n " + base
-                                                 + " GROUP BY t.site, t.path, p.param ORDER BY n DESC LIMIT 200", a).fetchall():
+                                                 + " GROUP BY t.site, t.path, p.param ORDER BY n DESC", a).fetchall():
             pt = db.execute("SELECT in_order, trend FROM point WHERE site = ? AND path = ? AND param = ?",
                             (site_, path_, param)).fetchone()
             points.append({"key": f"{site_}{path_} ? {param or '-'}", "payloads": n_,
@@ -199,7 +199,7 @@ def detail(nd, sel, offset=0):
             pays.append({"id": r[0], "t": r[1], "n": r[2], "phase": r[3], "cat": r[4], "value": r[5], "param": r[6],
                          "target": r[7], "statuses": sorted({x for v in (r[8] or "").split(",") if v for x in [v]}),
                          "req_avg": r[9], "resp_avg": r[10], "resp_max": r[11], "resp_ratio": r[12],
-                         "srcs": ips, "nsrcs": nips})
+                         "srcs": ips, "nsrcs": nips, "srcset": r[13]})
         level, reasons = 0, []
         if sel.get("src") and sel.get("site"):
             row = (db.execute("SELECT level, reasons FROM pair_path WHERE ip = ? AND site = ? AND path = ?",
@@ -222,19 +222,37 @@ def detail(nd, sel, offset=0):
         db.close()
 
 
+def srcset(nd, sid, offset=0):
+    """The addresses of one or more source sets (sid "1" or "1,2"), a page at a time (a payload row shows the first
+    six and their number)."""
+    ids = json.dumps(_srcset_ids(sid))
+    db = _db(store(nd))
+    try:
+        ips = [ip for (ip,) in db.execute("SELECT DISTINCT a.ip FROM srcset_ip x JOIN ip a ON a.id = x.ip WHERE x.srcset "
+                                          f"IN (SELECT value FROM json_each(?)) ORDER BY a.ip LIMIT {PAGE} OFFSET ?",
+                                          (ids, int(offset)))]
+        n = db.execute("SELECT count(DISTINCT ip) FROM srcset_ip WHERE srcset IN (SELECT value FROM json_each(?))",
+                       (ids,)).fetchone()[0]
+        return {"ips": ips, "total": n, "offset": int(offset), "page": PAGE}
+    finally:
+        db.close()
+
+
 def feed(nd, t0, t1, limit=120):
     """Request groups first seen in (t0, t1], oldest first."""
     p = store(nd)
     db = _db(p)
     try:
-        out = []
+        out, names = [], {}                     # a source set's addresses, read once per call
         for t, cat, phase, site, path, param, value, sid in db.execute(
                 "SELECT g.t, p.cat, p.phase, t.site, t.path, p.param, p.value, g.srcset FROM grp g "
                 "JOIN payload p ON p.id = g.payload JOIN target t ON t.id = g.target "
                 "WHERE p.attack = 1 AND g.t > ? AND g.t <= ? ORDER BY g.t LIMIT ?", (float(t0), float(t1), int(limit))):
-            ips = [ip for (ip,) in db.execute("SELECT a.ip FROM srcset_ip x JOIN ip a ON a.id = x.ip WHERE x.srcset = ? "
-                                              "ORDER BY a.ip LIMIT 3", (sid,))]
-            n = db.execute("SELECT n FROM srcset WHERE id = ?", (sid,)).fetchone()[0]
+            if sid not in names:
+                names[sid] = ([ip for (ip,) in db.execute("SELECT a.ip FROM srcset_ip x JOIN ip a ON a.id = x.ip "
+                                                          "WHERE x.srcset = ? ORDER BY a.ip LIMIT 3", (sid,))],
+                              db.execute("SELECT n FROM srcset WHERE id = ?", (sid,)).fetchone()[0])
+            ips, n = names[sid]
             out.append({"t": t, "cat": cat, "phase": phase, "site": site, "path": path, "param": param,
                         "value": (value or "")[:300], "src": ", ".join(ips) + (f" +{n - len(ips)}" if n > len(ips) else "")})
         return out
@@ -264,67 +282,111 @@ def schema(nd):
 
 
 EXPORT_FEED_MAX = 50000          # request groups listed in an exported copy's live feed (more: no live feed)
-EXPORT_NODES = 400               # addresses and sites with their details in an exported copy (most important first)
-EXPORT_LIST = 100                # payloads per detail in an exported copy
+EXPORT_PART_BYTES = 16 * 2**20   # JSON per part of attack_map.data.js (each part is decoded on its own in the page)
+
+
+class _Parts:
+    """attack_map.data.js built a part at a time: each part a gzip + base64 JSON object of some keys; the page
+    merges them. No part, and no whole-copy string, grows past EXPORT_PART_BYTES of JSON."""
+
+    def __init__(self):
+        import base64
+        import gzip
+        self._enc = lambda txt: base64.b64encode(gzip.compress(txt.encode("utf-8"), 6)).decode("ascii")
+        self.parts, self.cur, self.size = [], {}, 0
+
+    def add(self, kind, key, val):
+        f = json.dumps(str(key)) + ":" + json.dumps(val, ensure_ascii=False, separators=(",", ":"))
+        self.cur.setdefault(kind, []).append(f)
+        self.size += len(f)
+        if self.size >= EXPORT_PART_BYTES:
+            self.flush()
+
+    def flush(self):
+        if self.cur:
+            self.parts.append(self._enc("{" + ",".join(json.dumps(k) + ":{" + ",".join(v) + "}"
+                                                       for k, v in self.cur.items()) + "}"))
+        self.cur, self.size = {}, 0
+
+    def whole(self, obj):
+        self.parts.insert(0, self._enc(json.dumps(obj, ensure_ascii=False, separators=(",", ":"))))
 
 
 def export(nd, title=""):
     """A copy of the ring map that opens without Voyager: (html, data.js). Every figure of the run; the activity
-    per address and site (the page groups it as you open and close); details of every group, of the most
-    important addresses and sites, of what the payloads reached for and of the callback hosts."""
-    import base64
-    import gzip
+    per address and site (the page groups it as you open and close); details of every group, address and site, of
+    what the payloads reached for and of the callback hosts, each with every payload. A payload's own fields are
+    stored once (pays); a detail lists [id, first time, requests, statuses, source sets] as that node saw it, so the
+    copy grows with the payloads, not with payloads x nodes. Each node takes one pass over its request groups."""
     root = Path(attack_store.__file__).resolve().parent
     summ = dict(summary2(nd, title))
+    out = _Parts()
+    seen, want = set(), set()
     p = store(nd)
     db = _db(p)
     try:
         act = [list(r) for r in db.execute(
             "SELECT ip, site, bucket, cat, phase, requests, groups, bi, bo, t_end FROM act_ip_site")]
         n_groups = db.execute("SELECT count(*) FROM grp g JOIN payload p ON p.id = g.payload WHERE p.attack = 1").fetchone()[0]
+
+        def put(nid, sel):
+            w, args = _where2(db, sel)
+            d = _figures2(db, sel, w, args)
+            ids = []
+            for r in _rows2(db, w, args, limit=None):
+                ids.append([r[0], r[1], r[2], r[3], r[4]])
+                want.update(r[4])
+                if r[0] not in seen:
+                    seen.add(r[0])
+                    out.add("pays", r[0], _pay(r))
+            d.update(list=ids, offset=0)
+            out.add("details", "node:" + nid, d)
+        kids, kids_s, leaves = defaultdict(list), defaultdict(list), {}
+        for n in summ["nodes_src"]:
+            kids[n["parent"]].append(n)
+        for n in summ["nodes_site"]:
+            kids_s[n["parent"]].append(n)
+
+        def lv(n, side):
+            k = (side, n["id"])
+            if k not in leaves:
+                ch = (kids_s if side == "site" else kids)[n["id"]]
+                leaves[k] = [x for c in ch for x in lv(c, side)] if ch else [n["label"] if side == "src" else n["site"]]
+            return leaves[k]
+        for side, nodes, key in (("src", summ["nodes_src"], "srcs"), ("site", summ["nodes_site"], "sites")):
+            for n in nodes:
+                put(n["id"], {key: lv(n, side)})
+        for r in summ["res"]:
+            put(r["id"], {"res": [int(r["id"][2:])]})
+        for c in summ["callbacks"]:
+            put(c["id"], {"res": c["ids"]})
+        cur, ips = None, []                      # every address of the payloads' source sets (a row shows six)
+        for sid, ip in db.execute("SELECT x.srcset, a.ip FROM srcset_ip x JOIN ip a ON a.id = x.ip "
+                                  "WHERE x.srcset IN (SELECT value FROM json_each(?)) ORDER BY x.srcset, a.ip",
+                                  (json.dumps(sorted(want)),)):
+            if sid != cur:
+                if cur is not None:
+                    out.add("srcsets", cur, ips)
+                cur, ips = sid, []
+            ips.append(ip)
+        if cur is not None:
+            out.add("srcsets", cur, ips)
     finally:
         db.close()
-    details = {}
-
-    def put(nid, sel):
-        d = detail2(nd, sel)
-        d["list"] = d["list"][:EXPORT_LIST]
-        details["node:" + nid] = d
-    kids = defaultdict(list)
-    for n in summ["nodes_src"]:
-        kids[n["parent"]].append(n)
-    leaves = {}
-
-    def lv(n, side):
-        k = (side, n["id"])
-        if k not in leaves:
-            ch = [c for c in (kids_s if side == "site" else kids)[n["id"]]]
-            leaves[k] = [x for c in ch for x in lv(c, side)] if ch else [n["label"] if side == "src" else n["site"]]
-        return leaves[k]
-    kids_s = defaultdict(list)
-    for n in summ["nodes_site"]:
-        kids_s[n["parent"]].append(n)
-    rank = lambda n: (-(n["level"] or 0), -(n["payloads"] or 0))
-    for side, nodes, key in (("src", summ["nodes_src"], "srcs"), ("site", summ["nodes_site"], "sites")):
-        groups = [n for n in nodes if n["kind"] not in ("address", "site")]
-        leafs = sorted((n for n in nodes if n["kind"] in ("address", "site")), key=rank)[:EXPORT_NODES]
-        for n in groups + leafs:
-            put(n["id"], {key: lv(n, side)})
-    for r in summ["res"]:
-        put(r["id"], {"res": [int(r["id"][2:])]})
-    for c in summ["callbacks"]:
-        put(c["id"], {"res": c["ids"]})
-    dbs = {d["label"]: db_detail(nd, d["label"]) for d in summ["dbs"]}
+    out.flush()
+    by_host = defaultdict(list)                  # the authentication events, read once
+    for e in _auth_events(nd):
+        by_host[(e.get("target_host") or e.get("host") or "").strip()].append(e)
+    dbs = {d["label"]: db_detail(nd, d["label"], events=by_host.get(d["label"], [])) for d in summ["dbs"]}
     fd = feed(nd, -1e18, 1e18, EXPORT_FEED_MAX) if n_groups <= EXPORT_FEED_MAX else []
     notes = []
     if n_groups > EXPORT_FEED_MAX:
         notes.append(f"live feed left out ({n_groups:,} request groups)")
-    notes.append(f"details: groups, the {EXPORT_NODES} most active addresses and sites, resources and callbacks "
-                 f"(first {EXPORT_LIST} payloads each); not arrows")
+    notes.append("details of every group, address, site, resource and callback with all their payloads; an arrow's "
+                 "payloads are in its address's details")
     summ["export_note"] = "Exported copy · " + "; ".join(notes) + " · every figure covers the whole run"
-    blob = json.dumps({"summary": summ, "act": act, "details": details, "dbs": dbs, "feed": fd},
-                      ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    data_js = "window.ATTACK_MAP_DATA_Z = \"" + base64.b64encode(gzip.compress(blob, 6)).decode("ascii") + "\";\n"
+    out.whole({"summary": summ, "act": act, "dbs": dbs, "feed": fd})
+    data_js = "window.ATTACK_MAP_DATA_Z = " + json.dumps(out.parts) + ";\n"
     html = (root / "attack_map_app.html").read_text(encoding="utf-8")
     html = html.replace('<body data-api="__API__">', '<body data-api="">\n<script src="attack_map.data.js"></script>', 1)
     return html, data_js
@@ -505,72 +567,111 @@ def act2(nd, src_map, site_map, path_sites=()):
     return _cached(p, key, build)
 
 
+def _where2(db, sel):
+    cond, args = ["p.attack = 1"], []
+    if sel.get("srcs") is not None:
+        ids = [r[0] for r in db.execute("SELECT DISTINCT x.srcset FROM srcset_ip x JOIN ip i ON i.id = x.ip "
+                                        "WHERE i.ip IN (SELECT value FROM json_each(?))", (json.dumps(sel["srcs"]),))]
+        cond.append("g.srcset IN (SELECT value FROM json_each(?))")
+        args.append(json.dumps(ids))
+    if sel.get("sites") is not None:
+        cond.append("t.site IN (SELECT value FROM json_each(?))")
+        args.append(json.dumps(sel["sites"]))
+    if sel.get("path"):
+        cond.append("t.path = ?")
+        args.append(sel["path"])
+    if sel.get("res") is not None:
+        cond.append("g.payload IN (SELECT payload FROM res_pay WHERE res IN (SELECT value FROM json_each(?)))")
+        args.append(json.dumps(sel["res"]))
+    return " AND ".join(cond), args
+
+
+def _figures2(db, sel, w, args):
+    """A selection's figures: totals, phases, categories, statuses, sources, targets, points and resources."""
+    base = "FROM grp g JOIN payload p ON p.id = g.payload JOIN target t ON t.id = g.target WHERE " + w
+    n_pay, req, t0, t1, bi, bo, groups = db.execute(
+        "SELECT count(DISTINCT g.payload), sum(g.requests), min(g.t), max(g.t), "
+        "sum(coalesce(p.req_avg, 0) * g.requests), sum(coalesce(p.resp_avg, 0) * g.requests), count(*) " + base, args).fetchone()
+    phases = dict(db.execute("SELECT p.phase, min(g.t) " + base + " GROUP BY p.phase", args).fetchall())
+    cats = db.execute("SELECT p.cat, count(*) n " + base + " GROUP BY p.cat ORDER BY n DESC", args).fetchall()
+    statuses = sorted({x for (v,) in db.execute("SELECT DISTINCT g.statuses " + base, args) if v for x in v.split(",")})
+    srcs = db.execute("SELECT count(DISTINCT x.ip) FROM srcset_ip x WHERE x.srcset IN (SELECT DISTINCT g.srcset "
+                      + base + ")", args).fetchone()[0]
+    targets = db.execute("SELECT count(DISTINCT g.target) " + base, args).fetchone()[0]
+    points = [{"key": f"{site_}{path_} ? {param or '-'}", "payloads": n_,
+               "in_order": bool(io_) if io_ is not None else None, "trend": tr}
+              for site_, path_, param, n_, io_, tr in db.execute(
+                  "SELECT x.site, x.path, x.param, x.n, pt.in_order, pt.trend FROM (SELECT t.site site, t.path path, "
+                  "p.param param, count(DISTINCT g.payload) n " + base + " GROUP BY t.site, t.path, p.param) x "
+                  "LEFT JOIN point pt ON pt.site = x.site AND pt.path = x.path AND pt.param = x.param "
+                  "ORDER BY x.n DESC", args)]
+    resources_ = [{"kind": k, "label": mask_secret(v), "payloads": n} for k, v, n in db.execute(
+        "SELECT r.kind, r.value, count(DISTINCT g.payload) n FROM res_pay rp JOIN res r ON r.id = rp.res "
+        "JOIN grp g ON g.payload = rp.payload JOIN payload p ON p.id = g.payload JOIN target t ON t.id = g.target "
+        "WHERE " + w + " GROUP BY r.id ORDER BY n DESC", args)] if sel.get("res") is None else []
+    return {"payloads": n_pay or 0, "requests": req or 0, "groups": groups or 0, "first": t0, "last": t1,
+            "bi": bi or 0, "bo": bo or 0, "phases": phases, "cats": cats, "statuses": statuses, "sources": srcs,
+            "targets": targets, "points": points, "resources": resources_, "page": PAGE}
+
+
+def _rows2(db, w, args, offset=0, limit=PAGE):
+    """A selection's payloads in order (all of them with limit None): (id, first time, requests, statuses, source set
+    ids, phase, cat, value, param, target, req_avg, resp_avg, resp_max, resp_ratio) with its figures in the selection."""
+    q = ("SELECT p.id, min(g.t) ft, sum(g.requests), group_concat(DISTINCT g.statuses), group_concat(DISTINCT g.srcset), "
+         "p.phase, p.cat, p.value, p.param, t.site || t.path, p.req_avg, p.resp_avg, p.resp_max, p.resp_ratio "
+         "FROM grp g JOIN payload p ON p.id = g.payload JOIN target t ON t.id = g.target WHERE " + w
+         + " GROUP BY p.id ORDER BY ft, p.id")
+    if limit is not None:
+        q += f" LIMIT {int(limit)} OFFSET {int(offset)}"
+    for r in db.execute(q, args):
+        yield (r[0], r[1], r[2], sorted({x for v in (r[3] or "").split(",") if v for x in [v]}),
+               sorted({int(x) for x in str(r[4] or "").split(",") if x}), *r[5:])
+
+
+def _pay(r):
+    """The payload's own fields (the same in every selection)."""
+    return {"id": r[0], "phase": r[5], "cat": r[6], "value": mask_secret(r[7]), "param": r[8], "target": r[9],
+            "req_avg": r[10], "resp_avg": r[11], "resp_max": r[12], "resp_ratio": r[13]}
+
+
+def _srcset_ids(sid):
+    try:
+        return sorted({int(x) for x in str(sid).split(",") if x.strip()})
+    except ValueError:
+        return []
+
+
 def detail2(nd, sel, offset=0):
     """Exact figures for any node or arrow of the ring map: sel has any of srcs (addresses), sites, path, res
-    (resource ids), and the payloads in order."""
+    (resource ids), and the payloads in order, a page at a time; a payload row names the first six addresses of all
+    the source sets that sent it in the selection, and their number."""
     p = store(nd)
     db = _db(p)
     try:
-        cond, args = ["p.attack = 1"], []
-        if sel.get("srcs") is not None:
-            ids = [r[0] for r in db.execute("SELECT DISTINCT x.srcset FROM srcset_ip x JOIN ip i ON i.id = x.ip "
-                                            "WHERE i.ip IN (SELECT value FROM json_each(?))", (json.dumps(sel["srcs"]),))]
-            cond.append("g.srcset IN (SELECT value FROM json_each(?))")
-            args.append(json.dumps(ids))
-        if sel.get("sites") is not None:
-            cond.append("t.site IN (SELECT value FROM json_each(?))")
-            args.append(json.dumps(sel["sites"]))
-        if sel.get("path"):
-            cond.append("t.path = ?")
-            args.append(sel["path"])
-        if sel.get("res") is not None:
-            cond.append("g.payload IN (SELECT payload FROM res_pay WHERE res IN (SELECT value FROM json_each(?)))")
-            args.append(json.dumps(sel["res"]))
-        w = " AND ".join(cond)
-        base = "FROM grp g JOIN payload p ON p.id = g.payload JOIN target t ON t.id = g.target WHERE " + w
-        n_pay, req, t0, t1, bi, bo, groups = db.execute(
-            "SELECT count(DISTINCT g.payload), sum(g.requests), min(g.t), max(g.t), "
-            "sum(coalesce(p.req_avg, 0) * g.requests), sum(coalesce(p.resp_avg, 0) * g.requests), count(*) " + base, args).fetchone()
-        phases = dict(db.execute("SELECT p.phase, min(g.t) " + base + " GROUP BY p.phase", args).fetchall())
-        cats = db.execute("SELECT p.cat, count(*) n " + base + " GROUP BY p.cat ORDER BY n DESC", args).fetchall()
-        statuses = sorted({x for (v,) in db.execute("SELECT DISTINCT g.statuses " + base, args) if v for x in v.split(",")})
-        srcs = db.execute("SELECT count(DISTINCT x.ip) FROM srcset_ip x WHERE x.srcset IN (SELECT DISTINCT g.srcset "
-                          + base + ")", args).fetchone()[0]
-        targets = db.execute("SELECT count(DISTINCT g.target) " + base, args).fetchone()[0]
-        points = []
-        for site_, path_, param, n_ in db.execute("SELECT t.site, t.path, p.param, count(DISTINCT g.payload) n " + base
-                                                 + " GROUP BY t.site, t.path, p.param ORDER BY n DESC LIMIT 100", args).fetchall():
-            pt = db.execute("SELECT in_order, trend FROM point WHERE site = ? AND path = ? AND param = ?",
-                            (site_, path_, param)).fetchone()
-            points.append({"key": f"{site_}{path_} ? {param or '-'}", "payloads": n_,
-                           "in_order": bool(pt[0]) if pt else None, "trend": pt[1] if pt else None})
-        resources_ = [{"kind": k, "label": mask_secret(v), "payloads": n} for k, v, n in db.execute(
-            "SELECT r.kind, r.value, count(DISTINCT g.payload) n FROM res_pay rp JOIN res r ON r.id = rp.res "
-            "JOIN grp g ON g.payload = rp.payload JOIN payload p ON p.id = g.payload JOIN target t ON t.id = g.target "
-            "WHERE " + w + " GROUP BY r.id ORDER BY n DESC LIMIT 60", args)] if sel.get("res") is None else []
+        w, args = _where2(db, sel)
+        d = _figures2(db, sel, w, args)
         pays = []
-        for r in db.execute(
-                "SELECT p.id, min(g.t) ft, sum(g.requests), p.phase, p.cat, p.value, p.param, t.site || t.path, "
-                "group_concat(DISTINCT g.statuses), p.req_avg, p.resp_avg, p.resp_max, p.resp_ratio, min(g.srcset) "
-                + base + f" GROUP BY p.id ORDER BY ft, p.id LIMIT {PAGE} OFFSET ?", args + [int(offset)]):
-            ips = [ip for (ip,) in db.execute("SELECT a.ip FROM srcset_ip x JOIN ip a ON a.id = x.ip WHERE x.srcset = ? "
-                                              "ORDER BY a.ip LIMIT 6", (r[13],))]
-            nips = db.execute("SELECT n FROM srcset WHERE id = ?", (r[13],)).fetchone()[0]
-            pays.append({"id": r[0], "t": r[1], "n": r[2], "phase": r[3], "cat": r[4], "value": mask_secret(r[5]),
-                         "param": r[6], "target": r[7], "statuses": sorted({x for v in (r[8] or "").split(",") if v for x in [v]}),
-                         "req_avg": r[9], "resp_avg": r[10], "resp_max": r[11], "resp_ratio": r[12], "srcs": ips, "nsrcs": nips})
-        return {"payloads": n_pay or 0, "requests": req or 0, "groups": groups or 0, "first": t0, "last": t1,
-                "bi": bi or 0, "bo": bo or 0, "phases": phases, "cats": cats, "statuses": statuses, "sources": srcs,
-                "targets": targets, "points": points, "resources": resources_, "list": pays, "offset": int(offset),
-                "page": PAGE}
+        for r in _rows2(db, w, args, offset):
+            ids = json.dumps(r[4])
+            ips = [ip for (ip,) in db.execute("SELECT DISTINCT a.ip FROM srcset_ip x JOIN ip a ON a.id = x.ip "
+                                              "WHERE x.srcset IN (SELECT value FROM json_each(?)) ORDER BY a.ip LIMIT 6",
+                                              (ids,))]
+            nips = (db.execute("SELECT n FROM srcset WHERE id = ?", (r[4][0],)).fetchone()[0] if len(r[4]) == 1 else
+                    db.execute("SELECT count(DISTINCT ip) FROM srcset_ip WHERE srcset IN (SELECT value FROM json_each(?))",
+                               (ids,)).fetchone()[0])
+            pays.append(dict(_pay(r), t=r[1], n=r[2], statuses=r[3], srcs=ips, nsrcs=nips,
+                             srcset=",".join(map(str, r[4]))))
+        d.update(list=pays, offset=int(offset))
+        return d
     finally:
         db.close()
 
 
-def db_detail(nd, host, srcs=None):
-    """A database server's authentication events from the entity mapper: per result, account and source."""
+def db_detail(nd, host, srcs=None, events=None):
+    """A database server's authentication events from the entity mapper: per result, account and source, and every
+    event, identical ones (the time aside) on one row with their count, first and last time."""
     from collections import Counter
-    ev = [e for e in _auth_events(nd) if (e.get("target_host") or e.get("host") or "").strip() == host
+    ev = [e for e in (_auth_events(nd) if events is None else events) if (e.get("target_host") or e.get("host") or "").strip() == host
           and (srcs is None or (e.get("src_ip") or "") in srcs)]
     res_, acc, src = Counter(), Counter(), Counter()
     for e in ev:
@@ -578,10 +679,24 @@ def db_detail(nd, host, srcs=None):
         acc[e.get("account") or "-"] += 1
         src[(e.get("src_ip") or "-") + (" (" + e["src_host"] + ")" if e.get("src_host") else "")] += 1
     ts = sorted(e.get("time_utc") or "" for e in ev if e.get("time_utc"))
-    return {"events": len(ev), "results": res_.most_common(), "accounts": acc.most_common(30),
-            "sources": src.most_common(30), "first": ts[0] if ts else None, "last": ts[-1] if ts else None,
-            "list": [{k: e.get(k) for k in ("time_utc", "kind", "result", "meaning", "account", "src_ip", "src_host",
-                                            "program", "sourcetype")} for e in ev[:300]]}
+    rows = {}
+    for e in ev:
+        k = tuple(e.get(f) or "" for f in DB_EVENT_KEY)
+        r = rows.get(k)
+        if r is None:
+            r = rows[k] = dict(zip(DB_EVENT_KEY, k), count=0, first=None, last=None)
+        r["count"] += 1
+        t = e.get("time_utc") or None
+        if t:
+            r["first"] = t if r["first"] is None else min(r["first"], t)
+            r["last"] = t if r["last"] is None else max(r["last"], t)
+    return {"events": len(ev), "results": res_.most_common(), "accounts": acc.most_common(),
+            "sources": src.most_common(), "first": ts[0] if ts else None, "last": ts[-1] if ts else None,
+            "list": sorted(rows.values(), key=lambda r: (r["first"] or "", r["account"]))}
+
+
+DB_EVENT_KEY = ("kind", "result", "meaning", "account", "target", "privilege", "auth", "src_ip", "src_host", "os_user",
+                "program", "via", "sourcetype")
 
 
 if __name__ == "__main__":

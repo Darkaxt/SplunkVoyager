@@ -33,15 +33,16 @@ svg text{fill:var(--muted);font-size:11px}
 <section id="s-sum"><h2>Summary</h2><p class="note" id="sum-note"></p><div class="cards" id="cards"></div><div class="note" id="sum-st"></div></section>
 <section id="s-time"><h2>Logon attempts per hour (UTC)</h2><div class="legend" id="legend"></div><div id="timeline"></div></section>
 <section id="s-acc"><h2>Accounts</h2><p class="note">One row per account and target. "Success after failure": the first successful logon at or after the first failure of that account on that target. Click a row for its events and the raw evidence.</p><div id="acc"></div></section>
-<section id="s-src"><h2>Sources</h2><p class="note">Source address (or client host when the address is not logged). "Peak in 10 min": most failures from that source within any 10 minutes. "Most failures on one account": the highest failure count of a single account from that source.</p><div id="src"></div></section>
+<section id="s-src"><h2>Sources</h2><p class="note">Source address (or client host when the address is not logged). "Peak in 10 min": most failures from that source within any 10 minutes. "Most failures on one account": the highest failure count of a single account from that source. Click a row for all its client hosts and targets.</p><div id="src"></div></section>
 <section id="s-conn"><h2>Listener connections</h2><p class="note">From the listener logs: connection requests, not authentications. The client user and program are those the client reported.</p><div id="conn"></div></section>
 <section id="s-out"><h2>Outbound connection failures</h2><p class="note">From the alert logs: connections the logging host failed to open to other databases ("Fatal NI connect error").</p><div id="out"></div></section>
-<section id="s-alert"><h2>Alert-log logons</h2><p class="note">"logon successful" blocks of the alert logs, listed as written (not counted with the audit logons above).</p><div id="alert"></div></section>
+<section id="s-alert"><h2>Alert-log logons</h2><p class="note">"logon successful" blocks of the alert logs, every one of them, with identical blocks (the time aside) on one row with their count (not counted with the audit logons above).</p><div id="alert"></div></section>
 <section id="s-codes"><h2>Codes and parsing</h2><div id="codes"></div></section>
 </main>
 <script id="data" type="application/json">__DATA__</script>
 <script>
 const D=JSON.parse(document.getElementById('data').textContent), F=D.facts;
+document.getElementById('data').textContent='';   // parsed: the page needn't keep the text as well
 const $=s=>document.querySelector(s), esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const pad=n=>String(n).padStart(2,'0'), ts=t=>{if(t==null)return'';const d=new Date(t*1000);return `${d.getUTCFullYear()}-${pad(d.getUTCMonth()+1)}-${pad(d.getUTCDate())} ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}:${pad(d.getUTCSeconds())}`};
 const n=v=>v?Number(v).toLocaleString():'<span class="muted">0</span>';
@@ -74,15 +75,15 @@ $('#sum-st').textContent='Logons by log: '+Object.entries(F.by_sourcetype).map((
 
 // generic sortable, filterable table with optional expandable rows
 function table(host,rows,cols,detail,limit=300){
-  let sort=null,dir=-1,q='',all=false; const el=document.getElementById(host);
+  let sort=null,dir=-1,q='',all=false,qt=0; const el=document.getElementById(host), idx=new Map(rows.map((r,i)=>[r,i]));
   function draw(){
     let rs=rows.filter(r=>!q||cols.some(c=>String(c.text?c.text(r):r[c.k]??'').toLowerCase().includes(q)));
-    if(sort){const c=cols[sort],v=r=>c.sort?c.sort(r):(c.text?c.text(r):r[c.k]);rs=[...rs].sort((a,b)=>{const x=v(a),y=v(b);return (x>y?1:x<y?-1:0)*dir;});}
+    if(sort!==null){const c=cols[sort],v=r=>c.sort?c.sort(r):(c.text?c.text(r):r[c.k]);rs=[...rs].sort((a,b)=>{const x=v(a),y=v(b);return (x>y?1:x<y?-1:0)*dir;});}
     const shown=all?rs:rs.slice(0,limit);
     el.innerHTML=`<div class="tools"><input placeholder="filter..." value="${esc(q)}"><span>${rs.length.toLocaleString()} rows${rs.length>shown.length?`, ${shown.length} shown`:''}</span>${rs.length>limit?`<button class="all">${all?'Show '+limit:'Show all'}</button>`:''}</div>
     <table><tr>${cols.map((c,i)=>`<th data-i="${i}" class="${sort===i?(dir>0?'s-asc':'s-desc'):''}">${esc(c.h)}</th>`).join('')}</tr>
-    ${shown.map((r,i)=>`<tr class="${detail?'row':''}" data-i="${rows.indexOf(r)}">${cols.map(c=>`<td class="${c.cls||''}">${c.f?c.f(r):esc(r[c.k])}</td>`).join('')}</tr>`).join('')}</table>`;
-    const inp=el.querySelector('input'); inp.oninput=()=>{q=inp.value.toLowerCase();draw();const i2=el.querySelector('input');i2.focus();i2.setSelectionRange(q.length,q.length);};
+    ${shown.map((r,i)=>`<tr class="${detail?'row':''}" data-i="${idx.get(r)}">${cols.map(c=>`<td class="${c.cls||''}">${c.f?c.f(r):esc(r[c.k])}</td>`).join('')}</tr>`).join('')}</table>`;
+    const inp=el.querySelector('input'); inp.oninput=()=>{clearTimeout(qt);qt=setTimeout(()=>{q=inp.value.toLowerCase();draw();const i2=el.querySelector('input');i2.focus();i2.setSelectionRange(q.length,q.length);},200);};
     const b=el.querySelector('.all'); if(b) b.onclick=()=>{all=!all;draw();};
     el.querySelectorAll('th').forEach(th=>th.onclick=()=>{const i=+th.dataset.i;dir=sort===i?-dir:-1;sort=i;draw();});
     if(detail) el.querySelectorAll('tr.row').forEach(tr=>tr.onclick=()=>{const nx=tr.nextElementSibling;
@@ -91,8 +92,13 @@ function table(host,rows,cols,detail,limit=300){
   }
   draw();
 }
-const evRow=e=>`<tr><td class="mono">${ts(e.t)}</td><td>${res(e.result)}</td><td class="mono">${esc(e.code)} ${esc(e.meaning)}</td><td class="mono">${esc(e.src_ip||'')}${e.src_port?':'+esc(e.src_port):''}${e.src_host?' ('+esc(e.src_host)+')':''}</td><td class="mono">${esc(e.os_user)}${e.program?' · '+esc(e.program):''}${e.privilege?' · '+esc(e.privilege):''}</td><td class="mono">${esc(e.via)}</td><td><details><summary>raw (${esc(e.sourcetype)})</summary><pre>${esc(e.raw)}</pre></details></td></tr>`;
-const evTable=evs=>`<table><tr><th>Time (UTC)</th><th>Result</th><th>Code</th><th>Source</th><th>Client user / program</th><th>Via</th><th>Evidence</th></tr>${evs.map(evRow).join('')}</table>`;
+const evRow=e=>`<tr><td class="n">${n(e.count)}</td><td class="mono">${ts(e.first)}</td><td class="mono">${e.count>1?ts(e.last):''}</td><td>${res(e.result)}</td><td class="mono">${esc(e.code)} ${esc(e.meaning)}</td><td class="mono">${esc(e.src_ip||'')}${e.src_host?' ('+esc(e.src_host)+')':''}</td><td class="mono">${esc(e.os_user)}${e.program?' · '+esc(e.program):''}${e.privilege?' · '+esc(e.privilege):''}${e.auth?' · '+esc(e.auth):''}</td><td class="mono">${esc(e.via)}</td><td><details><summary>raw (${esc(e.sourcetype)}${e.count>1?', the first of '+n(e.count):''})</summary><pre>${esc(e.raw)}</pre></details></td></tr>`;
+// an account's event groups, 200 at a time (every group one click away)
+const EVS=new Map();let EVN=0;
+const evTable=evs=>{const id='ev'+(++EVN);EVS.set(id,evs);return `<table id="${id}"><tr><th>Events</th><th>First (UTC)</th><th>Last (UTC)</th><th>Result</th><th>Code</th><th>Source</th><th>Client user / program</th><th>Via</th><th>Evidence</th></tr>${evs.slice(0,200).map(evRow).join('')}</table>${evs.length>200?`<button class="evmore" data-t="${id}" data-n="200">Next 200 (${n(evs.length-200)} more)</button>`:''}`};
+document.addEventListener('click',e=>{const b=e.target.closest('.evmore');if(!b)return;e.stopPropagation();const evs=EVS.get(b.dataset.t),k=+b.dataset.n;
+  document.getElementById(b.dataset.t).insertAdjacentHTML('beforeend',evs.slice(k,k+200).map(evRow).join(''));   // rows drawn by evRow, values escaped
+  b.dataset.n=k+200;if(k+200>=evs.length)b.remove();else b.textContent=`Next 200 (${(evs.length-k-200).toLocaleString()} more)`;},true);
 
 table('acc',F.accounts,[
  {h:'Account',k:'account',cls:'mono'},{h:'Target',k:'target',cls:'mono'},{h:'Target host',k:'target_host',cls:'mono'},
@@ -108,16 +114,16 @@ table('acc',F.accounts,[
    <dt>Sources</dt><dd class="mono">${a.sources.map(([s,k])=>`${esc(s)} <span class="muted">×${k}</span>`).join('<br>')}</dd>
    ${a.os_users.length?`<dt>Client OS users</dt><dd class="mono">${a.os_users.map(([s,k])=>`${esc(s)} ×${k}`).join(', ')}</dd>`:''}
    ${a.via.length?`<dt>Via</dt><dd class="mono">${a.via.map(([s,k])=>`${esc(s)} ×${k}`).join('<br>')}</dd>`:''}</dl>
-   <div class="muted" style="font-size:12px">Failures (first 30) and successes (first 5) of this account on this target:</div>${evTable(a.events)}`);
+   <div class="muted" style="font-size:12px">Every event of this account on this target, grouped by what it says (the source port and the time aside): ${n(a.attempts)} event(s) in ${n(a.groups.length)} group(s), failures first.</div>${evTable(a.groups)}`);
 
 table('src',F.sources,[
- {h:'Source',k:'source',cls:'mono'},{h:'Client hosts',text:r=>r.hosts.join(' '),cls:'mono',f:r=>esc(r.hosts.slice(0,3).join(', '))},
+ {h:'Source',k:'source',cls:'mono'},{h:'Client hosts',text:r=>r.hosts.join(' '),cls:'mono',f:r=>esc(r.hosts.slice(0,3).join(', '))+(r.hosts.length>3?` <span class="muted">+${r.hosts.length-3}</span>`:'')},
  {h:'Failures',k:'failures',cls:'n r-invalid',f:r=>n(r.failures)},{h:'Invalid credentials',k:'invalid credentials',cls:'n',f:r=>n(r['invalid credentials'])},
  {h:'Locked',k:'locked',cls:'n r-locked',f:r=>n(r.locked)},{h:'Success',k:'success',cls:'n r-success',f:r=>n(r.success)},
  {h:'Accounts tried',k:'accounts',cls:'n',f:r=>n(r.accounts)},{h:'Accounts with failures',k:'failed_accounts',cls:'n',f:r=>n(r.failed_accounts)},
  {h:'Most failures on one account',k:'max_per_account',cls:'n',f:r=>n(r.max_per_account)},{h:'Targets',k:'targets',cls:'n',f:r=>n(r.targets)},
  {h:'Peak in 10 min',k:'peak_10min',cls:'n',f:r=>n(r.peak_10min)},{h:'First',k:'first',cls:'mono',f:r=>ts(r.first)},{h:'Last',k:'last',cls:'mono',f:r=>ts(r.last)}],
- s=>`<dl class="kv"><dt>Targets</dt><dd class="mono">${s.target_list.map(esc).join('<br>')}</dd></dl>`);
+ s=>`<dl class="kv">${s.hosts.length?`<dt>Client hosts</dt><dd class="mono">${s.hosts.map(esc).join('<br>')}</dd>`:''}<dt>Targets</dt><dd class="mono">${s.target_list.map(esc).join('<br>')}</dd></dl>`);
 
 table('conn',F.connections,[
  {h:'Source address',k:'src_ip',cls:'mono'},{h:'Client host',k:'src_host',cls:'mono'},{h:'Client user',k:'user',cls:'mono'},{h:'Program',k:'program',cls:'mono'},
@@ -128,7 +134,7 @@ table('out',F.outbound,[
  {h:'From host',k:'from',cls:'mono'},{h:'To',k:'to',cls:'mono'},{h:'Service / SID',k:'service',cls:'mono'},{h:'Error',k:'error',cls:'mono'},
  {h:'Count',k:'count',cls:'n',f:r=>n(r.count)},{h:'First',k:'first',cls:'mono',f:r=>ts(r.first)},{h:'Last',k:'last',cls:'mono',f:r=>ts(r.last)}]);
 table('alert',F.alert_logons,[
- {h:'Time (UTC)',k:'t',cls:'mono',f:r=>ts(r.t)},{h:'Database',k:'target',cls:'mono'},{h:'Host',k:'target_host',cls:'mono'},{h:'DB user',k:'account',cls:'mono'},
+ {h:'First (UTC)',k:'first',cls:'mono',f:r=>ts(r.first)},{h:'Last (UTC)',k:'last',cls:'mono',f:r=>r.count>1?ts(r.last):''},{h:'Logons',k:'count',cls:'n',f:r=>n(r.count)},{h:'Database',k:'target',cls:'mono'},{h:'Host',k:'target_host',cls:'mono'},{h:'DB user',k:'account',cls:'mono'},
  {h:'Result',k:'meaning'},{h:'Remote machine',k:'src_host',cls:'mono'},{h:'Client IP',k:'src_ip',cls:'mono'},{h:'OS user',k:'os_user',cls:'mono'},{h:'Program',k:'program',cls:'mono'}]);
 
 $('#codes').innerHTML=`<dl class="kv">${Object.entries(D.ora).map(([c,m])=>`<dt class="mono">ORA-${c.padStart(5,'0')}</dt><dd>${esc(m)}</dd>`).join('')}</dl>

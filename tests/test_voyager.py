@@ -449,6 +449,62 @@ class ExportFilesTest(unittest.TestCase):
             self.assertTrue(Path(d, "case", "busy", "part-0001.csv").is_file())
 
 
+class AuthNoCapsTest(unittest.TestCase):
+    """N1: the authentication report keeps every event (grouped by what it says), user, path, target and row."""
+
+    @staticmethod
+    def ev(kind, t, **kw):
+        e = {"kind": kind, "t": t, "sourcetype": "oracle:audit:db", "host": "h", "account": "APP", "code": "1017",
+             "result": "invalid credentials", "meaning": "bad", "target": "DB1", "target_host": "dbh",
+             "src_ip": "10.0.0.1", "src_port": "", "src_host": "", "os_user": "", "program": "", "privilege": "",
+             "via": "", "raw": f"raw {t}"}
+        e.update(kw)
+        return e
+
+    def test_nothing_capped(self):
+        import auth_analysis
+        ev = self.ev
+        events = [ev("logon", 1000 + i, src_port=str(40000 + i), os_user=f"os{i % 6}", via=f"via{i % 6}")
+                  for i in range(40)]
+        events += [ev("logon", 2000 + i, code="0", result="success", meaning="ok") for i in range(7)]
+        events += [ev("logon", 3000 + i, account="SPRAY", src_ip="10.0.0.9", target=f"T{i:02d}") for i in range(60)]
+        events += [ev("connection", 4000 + i, src_ip=f"10.1.{i // 250}.{i % 250}", code="0", meaning="ok")
+                   for i in range(2001)]
+        events += [ev("outbound failure", 5000 + i, target_host=f"10.2.{i // 250}.{i % 250}") for i in range(2001)]
+        events += [ev("alert logon", 6000 + i, account=f"A{i}", result="success") for i in range(1999)]
+        events += [ev("alert logon", 9000 + i, account="TWICE", result="success") for i in range(2)]
+        long_raw = "x" * 3000
+        events.append(ev("logon", 9500, account="LONG", raw=long_raw))
+        events.sort(key=lambda e: e["t"])
+        f = auth_analysis.analyse(events)
+        acc = {(a["account"], a["target"]): a for a in f["accounts"]}
+        app = acc[("APP", "DB1")]
+        self.assertEqual(sum(g["count"] for g in app["groups"]), 47)
+        self.assertEqual(len(app["os_users"]), 6)
+        self.assertEqual(len(app["via"]), 6)
+        self.assertEqual(acc[("LONG", "DB1")]["groups"][0]["raw"], long_raw)
+        src = {s["source"]: s for s in f["sources"]}["10.0.0.9"]
+        self.assertEqual(len(src["target_list"]), 60)
+        self.assertEqual(len(f["connections"]), 2001)
+        self.assertEqual(len(f["outbound"]), 2001)
+        self.assertEqual(len(f["alert_logons"]), 2000)
+        twice = [a for a in f["alert_logons"] if a["account"] == "TWICE"]
+        self.assertEqual((twice[0]["count"], twice[0]["first"], twice[0]["last"]), (2, 9000, 9001))
+
+    def test_raw_kept_whole_from_the_dump(self):
+        import auth_analysis
+        raw = ("Nov 26 07:00:00 apphost1 sshd[1]: Failed password for invalid user admin from 10.9.8.7 port 4242 ssh2 "
+               + "y" * 3000)
+        with tempfile.TemporaryDirectory() as d:
+            sd = Path(d, "entities", "seeds", "s", "raw", "x__linux_secure")
+            sd.mkdir(parents=True)
+            (sd / "node.json").write_text(json.dumps({"sourcetype": "linux_secure"}))
+            (sd / "part-0001.jsonl").write_text(json.dumps({"result": {
+                "_time": "2026-11-26T06:00:00.000+00:00", "_raw": raw, "sourcetype": "linux_secure", "host": "a"}}) + chr(10))
+            events, _ = auth_analysis.read_dump(d, log=lambda m: None)
+        self.assertEqual(events[0]["raw"], raw)
+
+
 class AuthAnalysisTest(unittest.TestCase):
     def test_dump_to_facts_and_report(self):
         import auth_analysis
@@ -963,7 +1019,8 @@ class EndToEndTest(unittest.TestCase):
                 html = zz.read("attack_map/attack_map.html").decode()
                 js = zz.read("attack_map/attack_map.data.js").decode()
             self.assertIn('<script src="attack_map.data.js"></script>', html)
-            data = json.loads(_gz.decompress(base64.b64decode(js.split('"')[1])))
+            from export_data import read_export
+            data = read_export(js)
             self.assertEqual(data["summary"]["totals"], summ["totals"])
             self.assertTrue(data["summary"]["nodes_src"])
             self.assertIn("node:203.0.113.7", data["details"])
@@ -1066,6 +1123,7 @@ class EndToEndTest(unittest.TestCase):
         self.assertIn("fw:traffic", html)
         self.assertIn("linux_secure", html)
         self.assertIn('"kind":"cooccur"', html)       # the two seeds appear in the same web request
+        self.assertRegex(html, "TCP_MISS/200[^\"]*(pad ){250}")   # N4: a 1,000-character sample event is kept whole
         self.assertTrue((case / "graph_entities.csv").is_file())
         # the same two values searched together: one search, shared events stored once, the same graph
         both = Path(self.tmp.name, "case_both")

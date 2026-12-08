@@ -16,3 +16,16 @@ def json_for_script(obj, **kw):
     every character that HTML could read as markup written as a \\u escape."""
     kw.setdefault("ensure_ascii", False)
     return json.dumps(obj, **kw).translate(_SCRIPT_ESC)
+
+
+def write_json_for_script(fh, obj, **kw):
+    """json_for_script(obj) written to fh a piece at a time: a large report is never held whole in memory."""
+    kw.setdefault("ensure_ascii", False)
+    buf, n = [], 0
+    for chunk in json.JSONEncoder(**kw).iterencode(obj):
+        buf.append(chunk)
+        n += len(chunk)
+        if n >= 1 << 20:
+            fh.write("".join(buf).translate(_SCRIPT_ESC))
+            buf, n = [], 0
+    fh.write("".join(buf).translate(_SCRIPT_ESC))

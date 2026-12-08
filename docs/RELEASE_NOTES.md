@@ -1,5 +1,41 @@
 # Release notes
 
+## Release 3.1 (2026-12-09): no count caps in reports
+
+Maturation stage 4.1 complete (`docs/MATURATION.md`, requirements N1-N6). A report no longer leaves out a
+finding or its evidence because a count was reached. Long lists are paged or folded, and every item stays one
+click away.
+
+### Do this after updating
+
+Nothing is required. Stored investigations, jobs, settings and databases keep their format. Attack maps you
+exported before this release keep working: each copy carries its own page. A map exported from now on stores its
+data in a new form, which only the new page reads.
+
+### Changed
+
+- **Authentication report**: every event of an account is counted in a group of events that say the same thing
+  (result, code, source, client user, program, path, authentication method), each group with its first and last
+  time and one whole raw event. Every client user, path, target and client host is listed, and targets are no
+  longer cut at 200 characters. Long event lists are shown 200 at a time ("Next 200"). The first column sorts
+  again, the filter waits until you stop typing, and the Sources table shows "+N" when a source has more client
+  hosts than fit in its row. Click the row to see them all. Large dumps stay within Release 3's memory: 520 MB
+  instead of 890 MB on a 200,000-event test dump.
+- **Credentials**: every credential and every source of each is in the report and in `findings.json`. "+N more"
+  opens the rest of a row's sources and leaves secrets you decoded open.
+- **Attack map**: the details of a selection list every injection point, resource and source address. Long
+  tables fold, payloads come 300 at a time, and "+N" on a payload loads its other addresses, including those of
+  its other source sets. A database's details list every account, source and authentication event (300 at a
+  time), with target, privilege, authentication method, client user and path.
+- **Exported attack map**: holds the details of every address and site with every payload. Export is faster and
+  lighter (on a 2,000-address test map 10 s and 69 MB, against 19 s and 84 MB): one pass per node, and the data is
+  written in parts the page decodes one at a time, so a very large map no longer hits the browser's string limit.
+- **Network map**: a node's payloads are paged ("Next 300") instead of cut at 300. Values and sample events are
+  kept whole (shown folded). **Pivot graph**: the sample-events header says how many connections the samples come
+  from and how many events there are in all.
+- **Console and confirmations**: `bf_check` prints every row by default and every account, wrapped onto indented
+  lines. The workbench's remove and reset confirmations list every value they concern. The first line gives the
+  count, and the dialog scrolls when the list is long.
 ## Release 3 (2026-12-08): source reporting
 
 Maturation stage 4 complete (`docs/MATURATION.md`, requirements Q1-Q7 and U1).

@@ -47,7 +47,7 @@ h3 { margin:10px 0 5px; font-size:10.5px; color:var(--muted); text-transform:upp
 table.p { width:100%; border-collapse:collapse; font-size:11.5px; }
 table.p td, table.p th { border-bottom:1px solid #16213b; padding:4px; vertical-align:top; text-align:left; }
 table.p th { color:var(--muted); font-weight:500; }
-table.p .v { font-family:Consolas, monospace; word-break:break-all; color:#e9f0ff; }
+table.p .v { font-family:Consolas, monospace; word-break:break-all; color:#e9f0ff; max-height:9em; overflow:auto; }
 .muted { color:var(--muted); }
 #tl { position:absolute; left:0; right:0; bottom:0; height:116px; background:rgba(8,12,24,.96); border-top:1px solid var(--line); z-index:5; }
 #tl svg { width:100%; height:100%; cursor:crosshair; }
@@ -104,10 +104,20 @@ const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt
 const fmt = t => new Date(t * 1000).toISOString().slice(0, 16).replace('T', ' ') + 'Z';
 // Data source: Voyager's API, or the data embedded in an exported copy (attack_map.data.js beside the page)
 const SRC = window.ATTACK_MAP_DATA_Z ? embedded(unpack(window.ATTACK_MAP_DATA_Z)) : server(document.body.dataset.api);
-async function unpack(b64) {          // gzip + base64 in attack_map.data.js (a script file: pages opened from disk can load it)
-  const bin = Uint8Array.from(atob(b64), c => c.charCodeAt(0));
-  const txt = await new Response(new Blob([bin]).stream().pipeThrough(new DecompressionStream('gzip'))).text();
-  return JSON.parse(txt);
+// attack_map.data.js (a script file: pages opened from disk can load it): parts, each gzip + base64 JSON of some keys,
+// decoded one at a time and merged, so no single string holds the whole copy
+async function unpack(parts) {
+  delete window.ATTACK_MAP_DATA_Z;
+  parts = [].concat(parts);
+  const out = {};
+  for (let i = 0; i < parts.length; i++) {
+    const s = atob(parts[i]), bin = new Uint8Array(s.length); parts[i] = null;
+    for (let j = 0; j < s.length; j++) bin[j] = s.charCodeAt(j);
+    const x = JSON.parse(await new Response(new Blob([bin]).stream().pipeThrough(new DecompressionStream('gzip'))).text());
+    for (const [k, v] of Object.entries(x)) {
+      if (v && typeof v === 'object' && !Array.isArray(v) && out[k]) Object.assign(out[k], v); else out[k] = v; }
+  }
+  return out;
 }
 function server(base) {
   const get = async (p, q = {}) => { const u = new URL(base + p, location.href); Object.entries(q).forEach(([k, v]) => u.searchParams.set(k, v));
@@ -117,8 +127,13 @@ function server(base) {
   return {live: true, summary: () => get('/summary2'), act: cut => post('/act2', cut),
           paths: site => get('/paths', {site}), detail: (sel, offset) => post('/detail2', {sel, offset}),
           db: (host, srcs) => get('/db', srcs ? {host, srcs: JSON.stringify(srcs)} : {host}),
+          srcset: (id, offset) => get('/srcset', {id, offset}),
           feed: (t0, t1) => get('/feed', {t0, t1, limit: 400}), sql: q => post('/sql', {sql: q}), schema: () => get('/schema')};
 }
+const PG = 300;
+// the addresses of one or more source sets of an exported copy
+const setIps = (X, ids) => ids.length === 1 ? (X.srcsets || {})[ids[0]] || []
+  : [...new Set(ids.flatMap(i => (X.srcsets || {})[i] || []))].sort();
 // exported copy: activity per address and site embedded, aggregated here to whatever is open
 function embedded(P) {
   const key = sel => JSON.stringify(sel);
@@ -129,8 +144,16 @@ function embedded(P) {
         if (!x) m.set(k, x = [s, t, r[2], r[3], r[4], 0, 0, 0, 0, 0]); x[5] += r[5]; x[6] += r[6]; x[7] += r[7]; x[8] += r[8]; x[9] = Math.max(x[9], r[9]); }
       return [...m.values()]; },
     paths: async () => ({paths: [], path_pairs: []}),
-    detail: async (sel, offset, s) => (await P).details[s && s.type === 'node' ? 'node:' + s.id : 'arc:' + (s ? s.s + '\n' + s.t : '')] || null,
+    detail: async (sel, offset, s) => { const X = await P, d = X.details[s && s.type === 'node' ? 'node:' + s.id : 'arc:' + (s ? s.s + '\n' + s.t : '')];
+      if (!d) return null; const o = offset || 0, pg = d.page || PG;
+      // a detail lists [payload id, first time, requests, statuses, source sets] as this node saw it; the payload's own
+      // fields are stored once (pays)
+      return Object.assign({}, d, {list: d.list.slice(o, o + pg).map(([i, t, n, statuses, ss]) => { const ips = setIps(X, ss);
+        return Object.assign({}, X.pays[i], {id: i, t, n, statuses, srcset: ss.join(','), srcs: ips.slice(0, 6), nsrcs: ips.length}); }),
+        offset: o, page: pg}); },
     db: async host => ((await P).dbs || {})[host] || null,
+    srcset: async (id, offset) => { const ips = setIps(await P, String(id).split(',')), o = offset || 0;
+      return {ips: ips.slice(o, o + PG), total: ips.length, offset: o}; },
     feed: async (t0, t1) => ((await P).feed || []).filter(e => e.t > t0 && e.t <= t1)};
 }
 let D = null, PH, PHCOL = ['#3d9bff', '#f5b942', '#ff3b5c'], LVCOL = ['#3d9bff', '#f5b942', '#ff3b5c', '#ff2e88'], LVN = [];
@@ -632,7 +655,7 @@ cv.addEventListener('mousemove', e => {
   if (h) { const n = h.type === 'node' ? nodeOf(h.id) : null, st = h.type === 'arc' ? ST.A.get(h.k) : null;
     tip.style.display = 'block'; tip.style.left = (e.clientX + 14) + 'px'; tip.style.top = (e.clientY + 10) + 'px';
     tip.textContent = n ? `${n.label}${n.members > 1 ? ` (${n.members.toLocaleString()} inside: double-click to open)` : n.kind === 'site' && n.paths ? ` (${n.paths} paths: double-click to open)` : ''}`
-      : `${(nodeOf(h.s) || {}).label} → ${(nodeOf(h.t) || {}).label}${st ? `  ·  ${st.g.toLocaleString()} request groups so far` : ''} (click for exact figures)`; }
+      : `${(nodeOf(h.s) || {}).label} → ${(nodeOf(h.t) || {}).label}${st ? `  ·  ${st.g.toLocaleString()} request groups so far` : ''}${SRC.live ? ' (click for exact figures)' : ''}`; }
   else tip.style.display = 'none';
 });
 cv.addEventListener('mouseleave', () => { hover = null; $('#tip').style.display = 'none'; });
@@ -673,6 +696,10 @@ function selOf(id) {
   return {};
 }
 let selSeq = 0, selList = [];
+// a database authentication row: identical events (the time aside) with their count, first and last time
+const dbRow = e => `<tr><td class="muted">${esc(e.first || '')}${e.count > 1 ? '<br>→ ' + esc(e.last || '') + '<br>' + e.count.toLocaleString() + ' events' : ''}</td><td>${esc(e.result)}<br><span class="muted">${esc(e.meaning || '')}</span></td><td>${esc(e.account)}${e.target ? ' @ ' + esc(e.target) : ''}${e.privilege ? ' · ' + esc(e.privilege) : ''}${e.auth ? ' · ' + esc(e.auth) : ''}<br><span class="muted">${esc(e.src_ip)} ${esc(e.src_host || '')} ${esc(e.os_user || '')} ${esc(e.program || '')}${e.via ? ' via ' + esc(e.via) : ''}</span></td></tr>`;
+// a long table folds away (every row stays one click away), so the payloads aren't buried under it
+const fold = (title, n, body) => n > 20 ? `<details><summary><h3 style="display:inline">${title}</h3> <span class="muted">${n.toLocaleString()} rows</span></summary>${body}</details>` : `<h3>${title}</h3>${body}`;
 async function select(s, more) {
   sel = s;
   const seq = ++selSeq;
@@ -697,13 +724,19 @@ async function select(s, more) {
       <dt>Results</dt><dd>${d.results.map(([k, v]) => `${esc(k)} ${v.toLocaleString()}`).join('<br>')}</dd>
       <dt>Accounts</dt><dd>${d.accounts.map(([k, v]) => `${esc(k)} ${v.toLocaleString()}`).join('<br>')}</dd>
       <dt>Sources</dt><dd>${d.sources.map(([k, v]) => `${esc(k)} ${v.toLocaleString()}`).join('<br>')}</dd></dl>
-      <table class="p"><tr><th>Time</th><th>Result</th><th>Account · source</th></tr>${d.list.map(e => `<tr><td class="muted">${esc(e.time_utc)}</td><td>${esc(e.result)}<br><span class="muted">${esc(e.meaning || '')}</span></td><td>${esc(e.account)}<br><span class="muted">${esc(e.src_ip)} ${esc(e.src_host || '')} ${esc(e.program || '')}</span></td></tr>`).join('')}</table>`;
-    $('#detc').innerHTML = h; wire(); return;
+      <table class="p" id="dbev"><tr><th>Time</th><th>Result</th><th>Account · source</th></tr>${d.list.slice(0, PG).map(dbRow).join('')}</table>`;
+    if (d.list.length > PG) h += `<div class="muted"><span id="dbn">${PG.toLocaleString()}</span> of ${d.list.length.toLocaleString()} rows shown <button id="dbmore">Next ${PG.toLocaleString()}</button></div>`;
+    $('#detc').innerHTML = h; wire();
+    const dm = $('#dbmore'); let shown = PG;      // the next rows, drawn through dbRow (every value escaped)
+    if (dm) dm.onclick = () => { $('#dbev').insertAdjacentHTML('beforeend', d.list.slice(shown, shown + PG).map(dbRow).join(''));
+      shown = Math.min(shown + PG, d.list.length); $('#dbn').textContent = shown.toLocaleString(); if (shown >= d.list.length) dm.remove(); };
+    return;
   }
   let d;
   try { d = await SRC.detail(q, more ? selList.length : 0, s); } catch (e) { $('#detc').innerHTML = h + `<div class="err">${esc(e.message)}</div>`; wire(); return; }
   if (seq !== selSeq) return;
-  if (!d) { $('#detc').innerHTML = h + '<p class="muted">Not included in this exported copy.</p>'; wire(); return; }
+  if (!d) { $('#detc').innerHTML = h + (s.type === 'arc' ? '<p class="muted">This exported copy has no arrow details: every payload of this arrow is in the details of its address and of its site.</p>'
+    : '<p class="muted">This exported copy has no details for this grouping: open it to see its members, each with its details.</p>'); wire(); return; }
   selList = selList.concat(d.list);
   const lvl = n ? (n.level || 0) : (CUT.edgeLv.get(s.s + '\n' + s.t) || 0);
   h += `<dl>${n && n.kind !== 'callback' && TREES.inner.nodes.has(s.id) ? '' : `<dt>Level</dt><dd><span class="lv lv${lvl}">${esc(LVN[lvl])}</span></dd>`}
@@ -715,19 +748,26 @@ async function select(s, more) {
     <dt>Statuses</dt><dd>${esc(d.statuses.join(', ')) || '-'}</dd>
     <dt>Attack types</dt><dd>${d.cats.map(([c, k]) => `<span style="color:${catCol(c)}">■</span> ${esc(catLbl(c))} <span class="muted">${k.toLocaleString()} groups</span>`).join('<br>')}</dd></dl>`;
   if (d.resources && d.resources.length)
-    h += `<h3>What the payloads reached for</h3><table class="p">${d.resources.map(r => `<tr><td style="color:${(KIND[r.kind] || ['', CBCOL])[1]}">${esc((KIND[r.kind] || ['callback'])[0])}</td><td class="v">${esc(r.label)}</td><td>${r.payloads.toLocaleString()}</td></tr>`).join('')}</table>`;
+    h += fold('What the payloads reached for', d.resources.length, `<table class="p">${d.resources.map(r => `<tr><td style="color:${(KIND[r.kind] || ['', CBCOL])[1]}">${esc((KIND[r.kind] || ['callback'])[0])}</td><td class="v">${esc(r.label)}</td><td>${r.payloads.toLocaleString()}</td></tr>`).join('')}</table>`);
   if (d.points.length)
-    h += `<h3>Injection points</h3><table class="p"><tr><th>Point</th><th>Payloads</th><th>Phases in order</th><th>Complexity</th></tr>` +
-      d.points.map(P => `<tr><td class="v">${esc(P.key)}</td><td>${P.payloads.toLocaleString()}</td><td>${P.in_order ? 'yes' : 'no'}</td><td>${P.trend == null ? (P.payloads < D.series_min ? `< ${D.series_min} payloads` : '-') : (P.trend > 0 ? 'rising' : 'not rising') + ' (' + P.trend + ')'}</td></tr>`).join('') + '</table>';
+    h += fold('Injection points', d.points.length, `<table class="p"><tr><th>Point</th><th>Payloads</th><th>Phases in order</th><th>Complexity</th></tr>` +
+      d.points.map(P => `<tr><td class="v">${esc(P.key)}</td><td>${P.payloads.toLocaleString()}</td><td>${P.in_order ? 'yes' : 'no'}</td><td>${P.trend == null ? (P.payloads < D.series_min ? `< ${D.series_min} payloads` : '-') : (P.trend > 0 ? 'rising' : 'not rising') + ' (' + P.trend + ')'}</td></tr>`).join('') + '</table>');
   h += `<h3>Payloads, in order</h3><table class="p"><tr><th>First seen</th><th>Phase</th><th>Payload</th></tr>` +
-    selList.map(x => `<tr><td class="muted" style="white-space:nowrap">${fmt(x.t).slice(5)}<br>${x.n} req · ${esc((x.statuses || []).join(','))}${sizeTxt(x)}</td>
+    selList.map((x, i) => `<tr><td class="muted" style="white-space:nowrap">${fmt(x.t).slice(5)}<br>${x.n} req · ${esc((x.statuses || []).join(','))}${sizeTxt(x)}</td>
       <td><span class="ph" style="background:${PHCOL[PH[x.phase] ?? 0]}"></span>${esc(x.phase)}<br><span style="color:${catCol(x.cat)}">${esc(catLbl(x.cat))}</span></td>
-      <td><div class="v">${esc(x.value)}</div><div class="muted">${esc(x.target)}${x.param ? ' ? ' + esc(x.param) : ''} · ${esc(x.srcs.join(', '))}${x.nsrcs > x.srcs.length ? ` +${x.nsrcs - x.srcs.length}` : ''}</div></td></tr>`).join('') + '</table>';
-  if (selList.length < d.payloads) h += `<div class="muted">${selList.length.toLocaleString()} of ${d.payloads.toLocaleString()} shown ${SRC.live ? '<button id="more">Next ' + d.page + '</button>' : ''}</div>`;
+      <td><div class="v">${esc(x.value)}</div><div class="muted">${esc(x.target)}${x.param ? ' ? ' + esc(x.param) : ''} · <span class="ips">${esc(x.srcs.join(', '))}</span>${x.nsrcs > x.srcs.length ? ` <a href="#" class="moreips" data-i="${i}">+${(x.nsrcs - x.srcs.length).toLocaleString()}</a>` : ''}</div></td></tr>`).join('') + '</table>';
+  if (selList.length < d.payloads) h += `<div class="muted">${selList.length.toLocaleString()} of ${d.payloads.toLocaleString()} shown <button id="more">Next ${Math.min(d.page, d.payloads - selList.length).toLocaleString()}</button></div>`;
   h += `<div class="muted" style="margin-top:10px">Levels and the inner ring describe what the payloads show and ask for; they don't establish that an attack succeeded.</div>`;
   $('#detc').innerHTML = h; wire();
   const mb = $('#more'); if (mb) mb.onclick = () => { mb.disabled = true; select(s, true); };
 }
+// a payload row's other addresses, a page at a time
+$('#detc').addEventListener('click', async e => { const a = e.target.closest('.moreips'); if (!a) return; e.preventDefault();
+  const x = selList[+a.dataset.i]; if (!x || a.dataset.busy) return; a.dataset.busy = 1;
+  try { const r = await SRC.srcset(x.srcset, x.srcs.length); x.srcs = x.srcs.concat(r.ips);
+    a.previousElementSibling.textContent = x.srcs.join(', ');
+    if (x.srcs.length < x.nsrcs && r.ips.length) { a.textContent = '+' + (x.nsrcs - x.srcs.length).toLocaleString(); delete a.dataset.busy; } else a.remove(); }
+  catch (err) { a.textContent = 'could not load: ' + err.message; } });
 $('#detx').onclick = () => { sel = null; $('#det').style.display = 'none'; $('#feedbox').style.visibility = ''; layout(); };
 $('#aboutb').onclick = () => { const a = $('#about'); a.style.display = a.style.display === 'block' ? 'none' : 'block'; };
 // search: Enter opens the groups holding what matches
