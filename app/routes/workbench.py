@@ -590,9 +590,22 @@ def sources_page():
     st = _sources()
     try:
         entries, names = st.outbox(), st.names()
+        inventory = float(st.get_meta("inventory_at") or 0)
     finally:
         st.close()
-    return render_template("sources.html", current_user=g.user, entries=entries, names=names)
+    jobs = wb.profiler_jobs(tail=12)
+    return render_template("sources.html", current_user=g.user, entries=entries, names=names,
+                           inventory=inventory, profiler=jobs[0] if jobs else None)
+
+
+@workbench_bp.route("/api/sources/profile", methods=["POST"])
+def api_profile_sources():
+    try:
+        return jsonify({"status": "started", "job": wb.start_profiler()})
+    except RuntimeError as e:
+        return _err(e, 409)
+    except ValueError as e:
+        return _err(e)
 
 
 @workbench_bp.route("/api/sources/outbox")

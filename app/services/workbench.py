@@ -889,6 +889,59 @@ def start_structure(slug):
     return jid
 
 
+PROFILE_REFRESH_DAYS = 7
+
+
+def _profiler_dir():
+    return sources_data_dir() / "sources"
+
+
+def profiler_jobs(tail=0):
+    """The source profiler's jobs, newest first."""
+    jd = _profiler_dir() / "jobs"
+    if not jd.is_dir():
+        return []
+    return [job_status(_profiler_dir(), p.name, tail=tail)
+            for p in sorted(jd.glob("profiler-*"), key=lambda p: p.name, reverse=True)]
+
+
+def start_profiler():
+    """Q1: inventory Splunk's sourcetypes and profile them into the local outbox, within the search-disk margin."""
+    if any(j["status"] in ("queued", "waiting", "running") for j in profiler_jobs()):
+        raise RuntimeError("the source profiler is already running")
+    s = voyager_settings.load()
+    inst = voyager_settings.instance(None)
+    if not inst.get("base"):
+        raise ValueError("no Splunk instance in Settings")
+    argv = [PY, str(ROOT / "voyager" / "sources" / "profiler.py"), "--data-dir", str(sources_data_dir()),
+            "--inv-root", str(INV_ROOT), "--quota-mb", str(int(s.get("splunk_quota_mb") or 0)),
+            "--refresh-days", str(PROFILE_REFRESH_DAYS), f"--key-words={s.get('shape_key_words') or ''}",
+            "--base", inst["base"], "--locale", inst.get("locale") or "en-US"]
+    if inst.get("app"):
+        argv += ["--app", inst["app"]]
+    d = _profiler_dir()
+    d.mkdir(parents=True, exist_ok=True)
+    jid = _new_job(d, "profiler", "Profile Splunk sources (nothing is sent)",
+                   [{"name": "Profile sources", "argv": argv}], lock="profiler")
+    _spawn(d / "jobs" / jid)
+    return jid
+
+
+def profiler_tick(active=None):
+    """The app's hourly check: start the profiler when the last inventory is over PROFILE_REFRESH_DAYS old and a
+    Splunk session is active. Returns the job id it started, or None."""
+    from voyager.sources.profiler import last_inventory
+    if active is None:
+        from app.models.database import Session
+        active = bool(Session.get_all_active())
+    if not active or time.time() - last_inventory(sources_data_dir()) < PROFILE_REFRESH_DAYS * 86400:
+        return None
+    try:
+        return start_profiler()
+    except (RuntimeError, ValueError):
+        return None
+
+
 def start_transform(slug, kind, key, transform, earliest=None, latest=None):
     return _graph_job(slug, kind, key, "transform", transform, earliest, latest)
 

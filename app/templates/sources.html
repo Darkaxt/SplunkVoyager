@@ -9,6 +9,17 @@
     which is which.</div>
 
   <div class="panel full" style="margin-top:10px">
+    <div class="toolbar"><h2 style="margin:0">Splunk profiler</h2>
+      <button id="pf-start">Profile sources now</button><span class="sub" id="pf-msg"></span></div>
+    <div class="sub">Once a week, while you are signed in to Splunk, Voyager lists the sourcetypes of the last 24
+      hours and samples 1,000 events of each one not profiled in the last 7 days, one search at a time and within
+      the search-disk margin of Settings. Last inventory:
+      {% if inventory %}<span class="ts" data-epoch="{{ inventory }}">{{ inventory | int }}</span>{% else %}never{% endif %}.</div>
+    {% if profiler %}<div class="sub">Last run: {{ profiler.status }}</div>
+    <pre style="white-space:pre-wrap;max-height:12em;overflow:auto">{{ profiler.log }}</pre>{% endif %}
+  </div>
+
+  <div class="panel full">
     <div class="toolbar"><h2 style="margin:0">Outbox</h2><span class="sub" id="ob-msg"></span></div>
     {% if entries %}
     <table class="t" id="ob-table">

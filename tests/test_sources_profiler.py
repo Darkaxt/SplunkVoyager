@@ -1,0 +1,217 @@
+"""Q1: the quota-aware source profiler, against tests/mock_splunk.py (nothing is sent: entries stay in the outbox)."""
+import json
+import os
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import unittest.mock
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "tests"))
+
+import mock_splunk  # noqa: E402
+from voyager.graph import store as gstore  # noqa: E402
+from voyager.sources import profiler  # noqa: E402
+from voyager.sources.store import open_sources  # noqa: E402
+
+REAL = ["fw:traffic", "linux_secure", "squid", "access_combined", "fw-01", "app-01", "proxy-01", "web-01",
+        "/var/log/"]
+
+
+def sample_sourcetypes(searches):
+    """The sourcetypes of the sample searches, in the order they were sent."""
+    out = []
+    for s in searches:
+        if "| fields _time _raw" in s:
+            out.append(s.split('sourcetype="', 1)[1].split('"', 1)[0])
+    return out
+
+
+class ProfilerTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.srv = ThreadingHTTPServer(("127.0.0.1", 0), mock_splunk.H)
+        threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
+        cls.base = f"http://127.0.0.1:{cls.srv.server_address[1]}"
+        cls.env = {"SPLUNK_COOKIE": "splunkd_8000=test", "SPLUNK_BASE": cls.base, "SPLUNK_LOCALE": "en-US",
+                   "VOYAGER_URL": "http://127.0.0.1:9", "PYTHONIOENCODING": "utf-8"}
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.srv.shutdown()
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.data = Path(self.tmp.name)
+        self.inv_root = self.data / "investigations"
+        self.inv_root.mkdir()
+        p = unittest.mock.patch.dict(os.environ, self.env)
+        p.start()
+        self.addCleanup(p.stop)
+        self.addCleanup(setattr, mock_splunk, "PROFILE_SUFFIX", "")
+
+    def argv(self, *extra):
+        return ["--data-dir", str(self.data), "--inv-root", str(self.inv_root), "--quota-mb", "700",
+                "--base", self.base, "--locale", "en-US", "--poll", "1", *extra]
+
+    def run_profiler(self, *extra):
+        before = len(mock_splunk.JOBS)
+        rc = profiler.main(self.argv(*extra), log=lambda m: None)
+        self.assertEqual(rc, 0)
+        return [j["search"] for j in list(mock_splunk.JOBS.values())[before:]]
+
+    def counts(self):
+        c = {}
+        for ev in mock_splunk.EV:
+            c[ev["sourcetype"]] = c.get(ev["sourcetype"], 0) + 1
+        return c
+
+    def test_export_command_passes_quota(self):
+        a = profiler.parse(self.argv())
+        cmd = profiler.export_cmd(a, Path("q.spl"), Path("out"))
+        self.assertEqual(cmd[cmd.index("--quota-mb") + 1], "700")
+        self.assertEqual(cmd[cmd.index("--max-jobs") + 1], "1")
+        self.assertIn("--earliest=-24h", cmd)
+
+    def test_sample_search_quotes_sourcetype(self):
+        self.assertEqual(profiler.sample_spl('a"b\\c'),
+                         'index=* sourcetype="a\\"b\\\\c" | head 1000 | fields _time _raw index sourcetype source host')
+        self.assertEqual(profiler.summary_spl("fw:traffic"), 'index=* sourcetype="fw:traffic" | head 1000 | fieldsummary')
+
+    def test_queue_order_unparsed_first(self):
+        (self.inv_root / "case-1").mkdir()
+        g = gstore.open_store(self.inv_root / "case-1" / "graph.db")
+        g.set_run_meta("r1", {})
+        g.ingest_window("r1", {"n": 1, "earliest": 0, "latest": 1}, "", [],
+                        {"events": 1, "parsed": 0, "unparsed": 1, "sourcetypes": {"squid": 1}})
+        g.close()
+        searches = self.run_profiler()
+        self.assertIn("| stats count by index, sourcetype", searches[0])
+        by_count = sorted((st for st in self.counts() if st != "squid"), key=lambda s: -self.counts()[s])
+        self.assertEqual(sample_sourcetypes(searches), ["squid", *by_count])
+        self.assertEqual(sum("| fieldsummary" in s for s in searches), len(self.counts()))
+        st = open_sources(self.data)
+        try:
+            entries = st.outbox()
+            self.assertEqual(len(entries), len(self.counts()))
+            self.assertEqual({e["status"] for e in entries}, {"pending"})
+            self.assertEqual({e["action"] for e in entries}, {"issue"})
+            for e in entries:
+                body = st.entry(e["id"])["body"]
+                self.assertIn("### Splunk says (not trusted)", body)
+                for s in REAL:
+                    self.assertNotIn(s, body)
+        finally:
+            st.close()
+        self.assertFalse(any((self.data / "sources" / "work").glob("*")))      # results deleted
+        self.assertGreater(profiler.last_inventory(self.data), time.time() - 60)
+
+    def test_recently_profiled_skipped(self):
+        self.run_profiler()
+        again = self.run_profiler()
+        self.assertEqual(len(again), 1)                                        # the inventory only
+        self.assertEqual(sample_sourcetypes(again), [])
+
+    def test_changed_shape_gives_comment(self):
+        self.run_profiler()
+        st = open_sources(self.data)
+        try:
+            for e in st.outbox():
+                st.set_status(e["id"], "posted", issue=1)
+            fw = st.pseudonym("sourcetype", "fw:traffic")
+        finally:
+            st.close()
+        self.run_profiler("--refresh-days", "0")                               # unchanged: nothing new
+        mock_splunk.PROFILE_SUFFIX = " rule=r1"
+        self.run_profiler("--refresh-days", "0")
+        st = open_sources(self.data)
+        try:
+            new = [e for e in st.outbox() if e["status"] == "pending"]
+            self.assertIn(fw, {e["pseudonym"] for e in new})
+            self.assertEqual({e["action"] for e in new}, {"comment"})
+        finally:
+            st.close()
+
+
+class ProfilerScheduleTest(unittest.TestCase):
+    """The app starts the profiler when the last inventory is over a week old and a Splunk session is active."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        import voyager_settings
+        cls.vs, cls._orig = voyager_settings, voyager_settings.SETTINGS_PATH
+        voyager_settings.SETTINGS_PATH = Path(cls.tmp.name) / "settings.json"
+        for k in ("SPLUNK_BASE", "SPLUNK_LOCALE", "SPLUNK_APP", "VOYAGER_URL"):
+            os.environ.pop(k, None)
+        voyager_settings.save({"instances": [{"name": "prod", "base": "https://splunk.example.com"}],
+                               "splunk_quota_mb": 900})
+        from app.models import database as _db
+        from app.services import session as _sess
+        cls._paths = (_db.DB_PATH, _sess.COOKIE_DIR)
+        from app import create_app
+        from app.services import workbench as wb
+        cls.wb, cls._inv_root, cls._spawn = wb, wb.INV_ROOT, wb._spawn
+        wb.INV_ROOT = Path(cls.tmp.name) / "investigations"
+        cls.spawned = []
+        wb._spawn = cls.spawned.append
+        cls.app = create_app(data_dir=cls.tmp.name)
+        cls.token = cls.app.config["VOYAGER_TOKEN"]
+
+    @classmethod
+    def tearDownClass(cls):
+        from app.models import database as _db
+        from app.services import session as _sess
+        _db.DB_PATH, _sess.COOKIE_DIR = cls._paths
+        cls.vs.SETTINGS_PATH = cls._orig
+        cls.wb.INV_ROOT, cls.wb._spawn = cls._inv_root, cls._spawn
+        cls.tmp.cleanup()
+
+    def setUp(self):
+        self.spawned.clear()
+        jobs = Path(self.tmp.name) / "sources" / "jobs"
+        for jd in jobs.glob("*") if jobs.is_dir() else []:
+            (jd / "job.json").write_text(json.dumps({**json.loads((jd / "job.json").read_text()), "status": "done"}))
+
+    def test_start_profiler_job(self):
+        jid = self.wb.start_profiler()
+        job = json.loads((Path(self.tmp.name) / "sources" / "jobs" / jid / "job.json").read_text())
+        argv = job["steps"][0]["argv"]
+        self.assertTrue(argv[1].endswith("profiler.py"))
+        self.assertEqual(argv[argv.index("--quota-mb") + 1], "900")
+        self.assertEqual(argv[argv.index("--base") + 1], "https://splunk.example.com")
+        self.assertEqual(argv[argv.index("--inv-root") + 1], str(self.wb.INV_ROOT))
+        self.assertEqual(len(self.spawned), 1)
+        with self.assertRaises(RuntimeError):
+            self.wb.start_profiler()                                           # one at a time
+
+    def test_tick(self):
+        self.assertIsNone(self.wb.profiler_tick(active=False))                 # no Splunk session
+        jid = self.wb.profiler_tick(active=True)                               # never inventoried
+        self.assertTrue(jid)
+        self.setUp()
+        st = open_sources(Path(self.tmp.name))
+        try:
+            st.set_meta("inventory_at", str(time.time() - 3600))
+        finally:
+            st.close()
+        self.assertIsNone(self.wb.profiler_tick(active=True))                  # inventoried an hour ago
+
+    def test_route(self):
+        c = self.app.test_client()
+        self.assertEqual(c.post("/api/sources/profile").status_code, 403)
+        c.environ_base["HTTP_X_VOYAGER_TOKEN"] = self.token
+        r = c.post("/api/sources/profile")
+        self.assertEqual(r.status_code, 200, r.get_data(as_text=True))
+        self.assertTrue(r.get_json()["job"].startswith("profiler-"))
+        self.assertIn("Profile sources now", c.get("/sources").get_data(as_text=True))
+
+
+if __name__ == "__main__":
+    unittest.main()

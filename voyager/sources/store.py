@@ -124,6 +124,18 @@ class SourcesStore:
                         (status, reason, issue, status, time.time(), eid))
         self.db.commit()
 
+    def get_meta(self, key: str):
+        row = self.db.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+        return row[0] if row else None
+
+    def set_meta(self, key: str, value: str):
+        self.db.execute("INSERT OR REPLACE INTO meta VALUES (?, ?)", (key, str(value)))
+        self.db.commit()
+
+    def profiled_since(self, since: float) -> set:
+        """Pseudonyms profiled (from any source) at or after `since`."""
+        return {r[0] for r in self.db.execute("SELECT pseudonym FROM profiles WHERE profiled_at >= ?", (since,))}
+
     def names(self) -> list:
         """The local-only pseudonym map, for the Sources page."""
         return [dict(zip(("pseudonym", "kind", "name"), r))
