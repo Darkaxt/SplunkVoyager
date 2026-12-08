@@ -30,6 +30,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import exportfiles
+from htmlsafe import json_for_script
 
 ORA = {0: "success", 1017: "invalid username/password", 28000: "account locked", 28001: "password expired",
        28002: "success, password will expire", 1045: "user lacks CREATE SESSION privilege", 1005: "null password given",
@@ -450,7 +451,7 @@ def render(facts, stats, title):
     tpl = (Path(__file__).with_name("auth_report_template.html")).read_text(encoding="utf-8")
     data = {"title": title, "generated": utc(time.time()), "facts": facts,
             "stats": {k: v for k, v in stats.items()}, "ora": {str(k): v for k, v in ORA.items()}}
-    blob = json.dumps(data, ensure_ascii=False, default=str).replace("</", "<\\/")
+    blob = json_for_script(data, default=str)
     return tpl.replace("__TITLE__", html.escape(title)).replace("__DATA__", blob)
 
 

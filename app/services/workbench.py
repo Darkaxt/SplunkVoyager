@@ -84,6 +84,14 @@ def inv_dir(slug):
     return d
 
 
+def check_job_id(jid):
+    """A job or run id from a request names one folder: no path separators (a backslash too, on Windows) and never
+    "." or "..", which would reach the investigation's folder or beyond."""
+    if not re.fullmatch(r"[\w-][\w.-]*", jid or ""):
+        raise ValueError("bad job id")
+    return jid
+
+
 # ------------------------------------------------------------------ findings
 FINDINGS_PAGE = 500                  # rows per list sent with the investigation page (polled every 3 s)
 FINDINGS_SYNC_BYTES = 20 * 2**20      # larger findings files are read in a separate process, never in the server
@@ -148,8 +156,7 @@ def findings_list(slug, jid, which):
     """One whole list of a run's findings (sources, callbacks, hidden-sources, hidden-callbacks)."""
     import blocklist
     import findings_worker
-    if not re.fullmatch(r"[\w.-]+", jid or ""):
-        raise ValueError("bad job id")
+    check_job_id(jid)
     if which not in ("sources", "callbacks", "hidden-sources", "hidden-callbacks"):
         raise ValueError("unknown list")
     fp = inv_dir(slug) / "network" / jid / "findings.json"
@@ -781,12 +788,14 @@ def start_entities(slug, values, earliest=None, latest=None, include="", max_eve
     common = _common_export_args(d)
     # all the values in one search (and one raw pull per index/sourcetype), each event tagged in Splunk with
     # the values it matches and stored once
-    argv = [PY, str(ROOT / "pivot_graph.py"), "seeds", str(ed), *values, "--earliest", earliest, "--latest", latest,
+    argv = [PY, str(ROOT / "pivot_graph.py"), "seeds", str(ed), "--earliest", earliest, "--latest", latest,
             "--max-events", str(int(max_events))] + common
     if include.strip():
         argv += ["--include", include.strip()]
     if reset_range:
         argv.append("--reset-range")   # a value already mapped with another range is searched again
+    # values come from the logs: after "--" a value such as "--base-search=... | delete" stays a value
+    argv += ["--", *values]
     name = f"Search {values[0][:60]}" if len(values) == 1 else f"Search {len(values)} values together"
     steps = [{"name": name, "argv": argv,
               "progress": [str(ed / sub / "*" / "stage1" / "manifest.json") for sub in ("seeds", "groups")]

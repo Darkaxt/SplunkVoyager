@@ -31,7 +31,10 @@ import os
 import sys
 from collections import defaultdict
 from datetime import datetime, timezone
+from html import escape
 from pathlib import Path
+
+from htmlsafe import json_for_script
 
 HERE = Path(__file__).resolve().parent
 PHASE_RANK = {"probing": 0, "enumeration": 1, "extraction": 2, "exploitation": 2}
@@ -354,8 +357,8 @@ def _sanitize(d):
 
 def render(data, out):
     tpl = (HERE / "network_map_template.html").read_text(encoding="utf-8")
-    blob = json.dumps(data, ensure_ascii=False, separators=(",", ":")).replace("</", "<\\/")
-    html = tpl.replace("__TITLE__", (data["title"] or "Attack map").replace("<", "&lt;")).replace("__DATA__", blob)
+    blob = json_for_script(data, separators=(",", ":"))
+    html = tpl.replace("__TITLE__", escape(data["title"] or "Attack map")).replace("__DATA__", blob)
     tmp = Path(str(out) + ".tmp")
     tmp.write_text(html, encoding="utf-8")
     os.replace(tmp, out)
