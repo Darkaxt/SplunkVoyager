@@ -36,7 +36,7 @@ svg text{fill:var(--muted);font-size:11px}
 <section id="s-src"><h2>Sources</h2><p class="note">Source address (or client host when the address is not logged). "Peak in 10 min": most failures from that source within any 10 minutes. "Most failures on one account": the highest failure count of a single account from that source.</p><div id="src"></div></section>
 <section id="s-conn"><h2>Listener connections</h2><p class="note">From the listener logs: connection requests, not authentications. The client user and program are those the client reported.</p><div id="conn"></div></section>
 <section id="s-out"><h2>Outbound connection failures</h2><p class="note">From the alert logs: connections the logging host failed to open to other databases ("Fatal NI connect error").</p><div id="out"></div></section>
-<section id="s-alert"><h2>Alert-log logons</h2><p class="note">"logon successful" blocks of the alert logs, listed as written (not counted with the audit logons above).</p><div id="alert"></div></section>
+<section id="s-alert"><h2>Alert-log logons</h2><p class="note">"logon successful" blocks of the alert logs, every one of them, with identical blocks (the time aside) on one row with their count (not counted with the audit logons above).</p><div id="alert"></div></section>
 <section id="s-codes"><h2>Codes and parsing</h2><div id="codes"></div></section>
 </main>
 <script id="data" type="application/json">__DATA__</script>
@@ -91,8 +91,8 @@ function table(host,rows,cols,detail,limit=300){
   }
   draw();
 }
-const evRow=e=>`<tr><td class="mono">${ts(e.t)}</td><td>${res(e.result)}</td><td class="mono">${esc(e.code)} ${esc(e.meaning)}</td><td class="mono">${esc(e.src_ip||'')}${e.src_port?':'+esc(e.src_port):''}${e.src_host?' ('+esc(e.src_host)+')':''}</td><td class="mono">${esc(e.os_user)}${e.program?' · '+esc(e.program):''}${e.privilege?' · '+esc(e.privilege):''}</td><td class="mono">${esc(e.via)}</td><td><details><summary>raw (${esc(e.sourcetype)})</summary><pre>${esc(e.raw)}</pre></details></td></tr>`;
-const evTable=evs=>`<table><tr><th>Time (UTC)</th><th>Result</th><th>Code</th><th>Source</th><th>Client user / program</th><th>Via</th><th>Evidence</th></tr>${evs.map(evRow).join('')}</table>`;
+const evRow=e=>`<tr><td class="n">${n(e.count)}</td><td class="mono">${ts(e.first)}</td><td class="mono">${e.count>1?ts(e.last):''}</td><td>${res(e.result)}</td><td class="mono">${esc(e.code)} ${esc(e.meaning)}</td><td class="mono">${esc(e.src_ip||'')}${e.src_host?' ('+esc(e.src_host)+')':''}</td><td class="mono">${esc(e.os_user)}${e.program?' · '+esc(e.program):''}${e.privilege?' · '+esc(e.privilege):''}</td><td class="mono">${esc(e.via)}</td><td><details><summary>raw (${esc(e.sourcetype)}${e.count>1?', the first of '+n(e.count):''})</summary><pre>${esc(e.raw)}</pre></details></td></tr>`;
+const evTable=evs=>`<table><tr><th>Events</th><th>First (UTC)</th><th>Last (UTC)</th><th>Result</th><th>Code</th><th>Source</th><th>Client user / program</th><th>Via</th><th>Evidence</th></tr>${evs.map(evRow).join('')}</table>`;
 
 table('acc',F.accounts,[
  {h:'Account',k:'account',cls:'mono'},{h:'Target',k:'target',cls:'mono'},{h:'Target host',k:'target_host',cls:'mono'},
@@ -108,7 +108,7 @@ table('acc',F.accounts,[
    <dt>Sources</dt><dd class="mono">${a.sources.map(([s,k])=>`${esc(s)} <span class="muted">×${k}</span>`).join('<br>')}</dd>
    ${a.os_users.length?`<dt>Client OS users</dt><dd class="mono">${a.os_users.map(([s,k])=>`${esc(s)} ×${k}`).join(', ')}</dd>`:''}
    ${a.via.length?`<dt>Via</dt><dd class="mono">${a.via.map(([s,k])=>`${esc(s)} ×${k}`).join('<br>')}</dd>`:''}</dl>
-   <div class="muted" style="font-size:12px">Failures (first 30) and successes (first 5) of this account on this target:</div>${evTable(a.events)}`);
+   <div class="muted" style="font-size:12px">Every event of this account on this target, grouped by what it says (the source port and the time aside): ${n(a.attempts)} event(s) in ${n(a.groups.length)} group(s), failures first.</div>${evTable(a.groups)}`);
 
 table('src',F.sources,[
  {h:'Source',k:'source',cls:'mono'},{h:'Client hosts',text:r=>r.hosts.join(' '),cls:'mono',f:r=>esc(r.hosts.slice(0,3).join(', '))},
@@ -117,7 +117,7 @@ table('src',F.sources,[
  {h:'Accounts tried',k:'accounts',cls:'n',f:r=>n(r.accounts)},{h:'Accounts with failures',k:'failed_accounts',cls:'n',f:r=>n(r.failed_accounts)},
  {h:'Most failures on one account',k:'max_per_account',cls:'n',f:r=>n(r.max_per_account)},{h:'Targets',k:'targets',cls:'n',f:r=>n(r.targets)},
  {h:'Peak in 10 min',k:'peak_10min',cls:'n',f:r=>n(r.peak_10min)},{h:'First',k:'first',cls:'mono',f:r=>ts(r.first)},{h:'Last',k:'last',cls:'mono',f:r=>ts(r.last)}],
- s=>`<dl class="kv"><dt>Targets</dt><dd class="mono">${s.target_list.map(esc).join('<br>')}</dd></dl>`);
+ s=>`<dl class="kv">${s.hosts.length?`<dt>Client hosts</dt><dd class="mono">${s.hosts.map(esc).join('<br>')}</dd>`:''}<dt>Targets</dt><dd class="mono">${s.target_list.map(esc).join('<br>')}</dd></dl>`);
 
 table('conn',F.connections,[
  {h:'Source address',k:'src_ip',cls:'mono'},{h:'Client host',k:'src_host',cls:'mono'},{h:'Client user',k:'user',cls:'mono'},{h:'Program',k:'program',cls:'mono'},
@@ -128,7 +128,7 @@ table('out',F.outbound,[
  {h:'From host',k:'from',cls:'mono'},{h:'To',k:'to',cls:'mono'},{h:'Service / SID',k:'service',cls:'mono'},{h:'Error',k:'error',cls:'mono'},
  {h:'Count',k:'count',cls:'n',f:r=>n(r.count)},{h:'First',k:'first',cls:'mono',f:r=>ts(r.first)},{h:'Last',k:'last',cls:'mono',f:r=>ts(r.last)}]);
 table('alert',F.alert_logons,[
- {h:'Time (UTC)',k:'t',cls:'mono',f:r=>ts(r.t)},{h:'Database',k:'target',cls:'mono'},{h:'Host',k:'target_host',cls:'mono'},{h:'DB user',k:'account',cls:'mono'},
+ {h:'First (UTC)',k:'first',cls:'mono',f:r=>ts(r.first)},{h:'Last (UTC)',k:'last',cls:'mono',f:r=>r.count>1?ts(r.last):''},{h:'Logons',k:'count',cls:'n',f:r=>n(r.count)},{h:'Database',k:'target',cls:'mono'},{h:'Host',k:'target_host',cls:'mono'},{h:'DB user',k:'account',cls:'mono'},
  {h:'Result',k:'meaning'},{h:'Remote machine',k:'src_host',cls:'mono'},{h:'Client IP',k:'src_ip',cls:'mono'},{h:'OS user',k:'os_user',cls:'mono'},{h:'Program',k:'program',cls:'mono'}]);
 
 $('#codes').innerHTML=`<dl class="kv">${Object.entries(D.ora).map(([c,m])=>`<dt class="mono">ORA-${c.padStart(5,'0')}</dt><dd>${esc(m)}</dd>`).join('')}</dl>

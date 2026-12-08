@@ -311,7 +311,7 @@ def read_dump(case, log=print):
                     seen.add(key)
                     coverage[st][0] += 1
                     t = _epoch(r.get("_time"))
-                    base = {"t": t, "sourcetype": st, "host": r.get("host", ""), "raw": raw[:2500]}
+                    base = {"t": t, "sourcetype": st, "host": r.get("host", ""), "raw": raw}
                     try:
                         evs = p(raw, base)
                     except Exception as e:            # one odd event never stops the analysis
@@ -363,10 +363,10 @@ def analyse(events):
                          "success_after_failure": succ_after["t"] if succ_after else None,
                          "success_after_lock": next((x["t"] for x in a["seq"] if x["result"] == "success" and locked_t
                                                      and x["t"] > locked_t), None),
-                         "sources": a["src"].most_common(), "os_users": a["os_users"].most_common(5),
-                         "via": a["via"].most_common(5), "codes": a["codes"].most_common(),
-                         "events": [_slim(x) for x in a["seq"] if x["result"] != "success"][:30]
-                                   + [_slim(x) for x in a["seq"] if x["result"] == "success"][:5]})
+                         "sources": a["src"].most_common(), "os_users": a["os_users"].most_common(),
+                         "via": a["via"].most_common(), "codes": a["codes"].most_common(),
+                         "groups": sorted(_groups(a["seq"], EVENT_KEY),
+                                          key=lambda g: (g["result"] == "success", g["first"] is None, g["first"] or 0))})
     accounts.sort(key=lambda a: (-(a["invalid credentials"] + a["locked"] + a["expired"] + a["other failure"]), a["account"]))
 
     srcs = defaultdict(lambda: {"n": Counter(), "accounts": set(), "failed_accounts": Counter(), "targets": set(),
@@ -393,7 +393,7 @@ def analyse(events):
         fails = sum(v for r, v in s["n"].items() if r != "success")
         sources.append({"source": k, "hosts": sorted(s["hosts"]), **{r: s["n"][r] for r in RESULTS}, "failures": fails,
                         "accounts": len(s["accounts"]), "failed_accounts": len(s["failed_accounts"]),
-                        "targets": len(s["targets"]), "target_list": sorted(t for t in s["targets"] if t)[:50],
+                        "targets": len(s["targets"]), "target_list": sorted(t for t in s["targets"] if t),
                         "first": s["first"], "last": s["last"], "peak_10min": peak,
                         "max_per_account": max(s["failed_accounts"].values(), default=0)})
     sources.sort(key=lambda s: (-s["failures"], s["source"]))
@@ -422,9 +422,9 @@ def analyse(events):
             o["last"] = e["t"]
     outbound = sorted(({"from": k[0], "to": k[1], "service": k[2], "error": k[3], "count": v["n"], "first": v["first"],
                         "last": v["last"]} for k, v in out.items()), key=lambda o: -o["count"])
-    alerts = [_slim(e) for e in events if e["kind"] == "alert logon"][:2000]
+    alerts = _groups((e for e in events if e["kind"] == "alert logon"), ALERT_KEY)
     return {"accounts": accounts, "sources": sources, "hourly": sorted((h, dict(c)) for h, c in hourly.items()),
-            "connections": connections[:2000], "outbound": outbound[:2000], "alert_logons": alerts,
+            "connections": connections, "outbound": outbound, "alert_logons": alerts,
             "totals": dict(Counter(e["result"] for e in logons)), "logons": len(logons),
             "first": min((e["t"] for e in logons if e["t"] is not None), default=None),
             "last": max((e["t"] for e in logons if e["t"] is not None), default=None),
@@ -432,9 +432,25 @@ def analyse(events):
             "by_sourcetype": dict(Counter(e["sourcetype"] for e in logons))}
 
 
-def _slim(e):
-    return {k: e[k] for k in ("t", "sourcetype", "host", "account", "code", "result", "meaning", "target", "target_host",
-                              "src_ip", "src_port", "src_host", "os_user", "program", "privilege", "via", "raw")}
+# N1: an account's events, and the alert logons, are grouped by what they say (the source port and the time are not
+# part of it): every event is in one group, with its count, first and last time and the first event's whole raw.
+EVENT_KEY = ("result", "code", "meaning", "src_ip", "src_host", "os_user", "program", "privilege", "via", "sourcetype")
+ALERT_KEY = ("target", "target_host", "account", "result", "meaning", "src_host", "src_ip", "os_user", "program")
+
+
+def _groups(events, key):
+    out = {}
+    for e in events:
+        k = tuple(e.get(f) or "" for f in key)
+        g = out.get(k)
+        if g is None:
+            g = out[k] = dict(zip(key, k), count=0, first=None, last=None, raw=e.get("raw") or "")
+        g["count"] += 1
+        t = e.get("t")
+        if t is not None:
+            g["first"] = t if g["first"] is None else min(g["first"], t)
+            g["last"] = t if g["last"] is None else max(g["last"], t)
+    return list(out.values())
 
 
 def write_csv(events, path):
