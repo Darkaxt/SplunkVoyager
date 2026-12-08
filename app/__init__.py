@@ -253,6 +253,7 @@ def install_origin_guard(app, host=HOST):
             resp.headers["Access-Control-Allow-Methods"] = "POST, OPTIONS"
             resp.headers["Access-Control-Allow-Headers"] = "Content-Type, " + TOKEN_HEADER
             resp.headers["Vary"] = "Origin"
+        resp.headers.setdefault("X-Content-Type-Options", "nosniff")   # JSON with log text is never sniffed as HTML
         return resp
 
 

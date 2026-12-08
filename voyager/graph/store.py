@@ -155,14 +155,14 @@ class Store:
     def window_done(self, run_id, n):
         return self.db.execute("SELECT 1 FROM windows WHERE run=? AND n=?", (run_id, int(n))).fetchone() is not None
 
-    _REL = ("SELECT r.id, se.kind sk, se.key skey, de.kind dk, de.key dkey, r.rel, "
+    _REL = ("SELECT r.id, r.src sid, r.dst did, se.kind sk, se.key skey, de.kind dk, de.key dkey, r.rel, "
             "COALESCE(SUM(p.count), 0) count, MIN(p.first) first, MAX(p.last) last "
             "FROM relations r JOIN entities se ON se.id=r.src JOIN entities de ON de.id=r.dst "
             "LEFT JOIN provenance p ON p.relation=r.id ")
 
     @staticmethod
     def _rel_row(r):
-        return {"id": r["id"], "src": [r["sk"], r["skey"]], "dst": [r["dk"], r["dkey"]], "rel": r["rel"],
+        return {"id": r["id"], "sid": r["sid"], "did": r["did"], "src": [r["sk"], r["skey"]], "dst": [r["dk"], r["dkey"]], "rel": r["rel"],
                 "count": r["count"], "first": r["first"], "last": r["last"]}
 
     def changes_since(self, since):

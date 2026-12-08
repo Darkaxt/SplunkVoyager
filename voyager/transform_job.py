@@ -196,7 +196,7 @@ def main(argv=None):
                     seeds = [(kind, canonical(kind, v) or v) for v in group]
                     st.set_run_meta(sub, {"run": a.run, "step": i, "transform": step["transform"],
                                           "machine": a.machine or None, "kind": kind, "values": group,
-                                          "earliest": a.earliest, "latest": a.latest})
+                                          "earliest": a.earliest, "latest": a.latest, "spl": spl})
                     log(f"Step {i + 1}/{depth}: {t['label']} on {len(group)} {kind} value(s)")
                     rc = run_search(a, st, sub, inv / "graph" / "runs" / a.run / sub.split(".", 1)[1], spl, seeds)
                     if rc:
