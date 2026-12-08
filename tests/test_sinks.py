@@ -4,6 +4,7 @@ import io
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -101,7 +102,28 @@ class ScriptEmbeddingTest(unittest.TestCase):
         """The 'copy command' of a node: its label comes after "--", so a label can't be read as an option."""
         src = (ROOT / "pivot_graph_template.html").read_text(encoding="utf-8")
         cmd = re.search(r"const cmd=`([^`]*)`", src).group(1)
-        self.assertTrue(cmd.endswith("-- ${q_(n.label)}"), cmd)
+        self.assertTrue(cmd.endswith("-- ${shq(n.label)}"), cmd)
+        self.assertIn("seed ${shq(", cmd)
+
+    @unittest.skipUnless(shutil.which("node"), "needs node")
+    def test_pivot_copy_command_quoting(self):
+        """shq gives one PowerShell argument in which nothing expands: $(...), backticks, %VAR%, & and ; stay text."""
+        src = (ROOT / "pivot_graph_template.html").read_text(encoding="utf-8")
+        shq = re.search(r"^const shq=.*$", src, re.M).group(0)
+        values = ["plain.host-1", "-rf", "a'b", "$(calc)", "`whoami`", "%PATH%", "a & b; c | d", 'x"y', "é ü", "a’; calc"]
+        out = subprocess.run(["node", "-e", shq + "\nprocess.stdout.write(JSON.stringify(" + json.dumps(values) + ".map(shq)))"],
+                             capture_output=True, text=True, encoding="utf-8", check=True).stdout
+        got = dict(zip(values, json.loads(out)))
+        self.assertEqual(got["plain.host-1"], "plain.host-1")
+        for v in values[1:]:
+            q = got[v]
+            self.assertTrue(q.startswith("'") and q.endswith("'"), q)
+            body = q[1:-1]
+            for c in "'‘’‚‛":            # PowerShell reads all of these as a single quote
+                body = body.replace(c + c, "\0" + c)
+                self.assertNotIn(c, body.replace("\0" + c, ""), q)   # no lone quote can end the argument early
+                body = body.replace("\0" + c, c)
+            self.assertEqual(body, v)
 
 
 class SplQuotingTest(unittest.TestCase):

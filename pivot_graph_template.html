@@ -218,6 +218,8 @@ tl.addEventListener('mousedown',e=>{tlPick(e);const mv=ev=>tlPick(ev);window.add
 function spl(q,t0,t1){const s=D.splunk;let u=`${s.base}/${s.locale}/app/${s.app}/search?q=${encodeURIComponent('search '+q)}`;
  if(t0!=null)u+=`&earliest=${Math.floor(t0)}&latest=${Math.ceil(t1)}`;return u}
 const q_=v=>'"'+String(v).replace(/\\/g,'\\\\').replace(/"/g,'\\"')+'"';
+// one shell argument for the copy command, PowerShell quoting (also POSIX sh unless the value has a '): nothing in '...' expands
+const shq=v=>{v=String(v);return /^[A-Za-z0-9._:@\/+=,][A-Za-z0-9._:@\/+=,-]*$/.test(v)?v:"'"+v.replace(/['‘’‚‛]/g,"$&$&")+"'"};
 // a seed in a Splunk search: every form it was searched in (as given, URL-decoded / -encoded...), not only the original
 const SEEDQ=new Map(D.seeds.map(s=>[s.value,(s.terms||[]).map(t=>t[1])]));
 const sq=v=>{const t=SEEDQ.get(v)||[];return t.length>1?'('+t.map(q_).join(' OR ')+')':q_(v)};
@@ -257,9 +259,9 @@ function renderSide(){const n=selected;if(!n){$('#side').innerHTML=sideHelp();re
   else{h+=`<div><a target="_blank" rel="noopener" href="${esc(spl(`index=* ${n.seed?sq(n.label):q_(n.label)}`,t0,t1))}">${esc(short(n.label))} anywhere (±1 day)${n.seed&&(SEEDQ.get(n.label)||[]).length>1?` (${SEEDQ.get(n.label).length} forms)`:''}</a></div>`;
    if(!n.seed&&D.api){h+=`<h3>Expand this node</h3><button data-map="${esc(n.label)}">Search it in Voyager</button>
     <div class="mono" style="color:#667085;margin-top:4px">Runs in this investigation's entity mapper; the graph is rebuilt when it finishes (reload this page).</div>`}
-   else if(!n.seed){const cmd=`python pivot_graph.py seed ${(D.cases||[D.case])[0]} --earliest ${dstr(t0)} --latest ${dstr(t1+86400)} -- ${q_(n.label)}`;
+   else if(!n.seed){const cmd=`python pivot_graph.py seed ${shq((D.cases||[D.case])[0])} --earliest=${dstr(t0)} --latest=${dstr(t1+86400)} -- ${shq(n.label)}`;
     h+=`<h3>Expand this node</h3><div class="cmd">${esc(cmd)}</div><button data-copy="${esc(cmd)}" style="margin-top:5px">copy command</button>
-    <div class="mono" style="color:#667085;margin-top:4px">then: python pivot_graph.py build ${esc((D.cases||[D.case]).join(' '))}</div>`}}}
+    <div class="mono" style="color:#667085;margin-top:4px">then: python pivot_graph.py build ${esc((D.cases||[D.case]).map(shq).join(' '))} (PowerShell quoting)</div>`}}}
  $('#side').innerHTML=h;
  $('#side').querySelectorAll('[data-id]').forEach(d=>d.onclick=()=>{const o=N.get(d.dataset.id);if(o){if(o.hidden){o.hidden=false}select(o)}});
 }
