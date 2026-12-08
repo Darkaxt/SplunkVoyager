@@ -39,6 +39,7 @@ from urllib.parse import quote, quote_plus, unquote, unquote_plus, urlparse
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import exportfiles  # noqa: E402  (export folders: part files or export.zip)
+from htmlsafe import json_for_script  # noqa: E402
 try:  # shared with the Voyager web app (data/settings.json)
     import voyager_settings as _vs
     SETTINGS = _vs.load()
@@ -1037,7 +1038,7 @@ def cmd_build(args):
         "case": case_label, "cases": [] if args.sanitize else [str(Path(c)) for c in args.case],
         "splunk": splunk_cfg,
     }
-    blob = json.dumps(data, ensure_ascii=False, separators=(",", ":")).replace("</", "<\\/")
+    blob = json_for_script(data, separators=(",", ":"))
     Path(out).write_text(TEMPLATE.replace("__TITLE__", html.escape(args.title)).replace("__DATA__", blob),
                          encoding="utf-8")
     ents = all_ents

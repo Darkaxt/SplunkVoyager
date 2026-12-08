@@ -16,6 +16,7 @@ import re
 import subprocess
 import sys
 import time
+import threading
 from datetime import datetime
 from pathlib import Path
 
@@ -32,20 +33,23 @@ def _now():
 
 
 def _read(p, default=None):
-    for _ in range(10):
+    """A JSON state file, or default. Files are only ever replaced whole, so a failed read is a file being
+    replaced at that instant (Windows): one quick second try, no sleeping loop on the request path."""
+    for attempt in range(2):
         try:
             return json.loads(Path(p).read_text(encoding="utf-8"))
         except FileNotFoundError:
             return default
         except (OSError, ValueError):
-            time.sleep(0.1)
+            if attempt == 0:
+                time.sleep(0.05)
     return default
 
 
 def _write(p, data):
     p = Path(p)
     p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_name(p.name + ".web.tmp")
+    tmp = p.with_name(f"{p.name}.{os.getpid()}-{threading.get_ident()}.web.tmp")   # one per writer
     tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
     for _ in range(40):
         try:
@@ -53,7 +57,14 @@ def _write(p, data):
             return
         except PermissionError:
             time.sleep(0.25)
-    p.write_text(tmp.read_text(encoding="utf-8"), encoding="utf-8")
+    tmp.unlink(missing_ok=True)      # never write over the file in place (a reader would see it half written)
+    raise PermissionError(f"could not replace {p}: the file stayed in use")
+
+
+def _modify_job(jd, fn):
+    """Change a job's job.json under the lock the runner uses too."""
+    import jobrun
+    return jobrun.modify(Path(jd) / "job.json", fn)
 
 
 def slugify(name):
@@ -71,6 +82,14 @@ def inv_dir(slug):
     if not (d / "investigation.json").is_file():
         raise FileNotFoundError(slug)
     return d
+
+
+def check_job_id(jid):
+    """A job or run id from a request names one folder: no path separators (a backslash too, on Windows) and never
+    "." or "..", which would reach the investigation's folder or beyond."""
+    if not re.fullmatch(r"[\w-][\w.-]*", jid or ""):
+        raise ValueError("bad job id")
+    return jid
 
 
 # ------------------------------------------------------------------ findings
@@ -137,8 +156,7 @@ def findings_list(slug, jid, which):
     """One whole list of a run's findings (sources, callbacks, hidden-sources, hidden-callbacks)."""
     import blocklist
     import findings_worker
-    if not re.fullmatch(r"[\w.-]+", jid or ""):
-        raise ValueError("bad job id")
+    check_job_id(jid)
     if which not in ("sources", "callbacks", "hidden-sources", "hidden-callbacks"):
         raise ValueError("unknown list")
     fp = inv_dir(slug) / "network" / jid / "findings.json"
@@ -375,10 +393,12 @@ def impact(slug, action, jid=None, values=None, earliest=None, latest=None):
 
 
 def update_investigation(slug, **kv):
-    d = inv_dir(slug)
-    inv = _read(d / "investigation.json", {})
-    inv.update({k: v for k, v in kv.items() if k in ("name", "earliest", "latest", "notes", "instance")})
-    _write(d / "investigation.json", inv)
+    import jobrun
+    p = inv_dir(slug) / "investigation.json"
+    with jobrun.locked(p):          # two requests editing at once must not drop each other's change
+        inv = _read(p, {})
+        inv.update({k: v for k, v in kv.items() if k in ("name", "earliest", "latest", "notes", "instance")})
+        _write(p, inv)
     return inv
 
 
@@ -415,10 +435,12 @@ def start_job(slug, jid):
     st = job_status(inv_dir(slug), jid, tail=0)
     if st["status"] in ("running", "waiting"):
         raise RuntimeError("job is already running")
-    job = _read(jd / "job.json")
-    _refresh_analysis_steps(inv_dir(slug), job)
-    job.update(status="queued", error=None)
-    _write(jd / "job.json", job)
+    d = inv_dir(slug)
+
+    def queue(job):
+        _refresh_analysis_steps(d, job)
+        job.update(status="queued", error=None)
+    _modify_job(jd, queue)
     _spawn(jd)
     return jid
 
@@ -474,10 +496,16 @@ def stop_job(slug, jid):
             psutil.wait_procs(kids + [p], timeout=10)
         except Exception as e:  # already gone
             logger.info(f"stop {jid}: {e}")
-    job = _read(jd / "job.json", {})
-    if job.get("status") in ("running", "waiting", "queued"):
-        job.update(status="stopped", pid=None, ended=_now())
-        _write(jd / "job.json", job)
+    def stopped(job):
+        if job.get("status") in ("running", "waiting", "queued"):
+            job.update(status="stopped", pid=None, ended=_now())
+    job = _modify_job(jd, stopped) if (jd / "job.json").is_file() else {}
+    if pid:   # the runner's locks are operating-system locks: its exit released them
+        try:
+            with open(jd / "log.txt", "a", encoding="utf-8") as fh:
+                fh.write(f"[{datetime.now():%H:%M:%S}] Stopped.\n")
+        except OSError:
+            pass
     # cancel the Splunk searches the stopped export had running (they'd otherwise run on until they expire)
     sids = []
     st = (job.get("steps") or [{}])[min(job.get("step", 0), max(len(job.get("steps") or [1]) - 1, 0))]
@@ -623,15 +651,13 @@ def start_network(slug, base, extract="", fields=None, earliest=None, latest=Non
         # splunk_export.py: --base/--locale are global options (before "run"), the rest belong to "run"
         {"name": "Splunk export", "argv": [PY, str(ROOT / "splunk_export.py")] + common[:4] + [
                                            "run", "@" + str(nd / "query.spl"),
-                                           "--earliest", earliest, "--latest", latest, "--chunk", chunk,
+                                           f"--earliest={earliest}", f"--latest={latest}", "--chunk", chunk,
                                            "--out-dir", str(nd / "export"), "-f", "jsonl"] + common[4:],
          "progress": [str(nd / "export" / "manifest.json")]},
         {"name": "Merge time windows", "argv": [PY, str(ROOT / "network_feed.py"), "merge", str(nd / "export"),
                                                 "-o", str(nd / "requests.jsonl.gz")]},
     ] + _analysis_steps(nd, f"Attack map · {title}", low_memory)
-    job = _read(d / "jobs" / jid / "job.json")
-    job["steps"] = steps
-    _write(d / "jobs" / jid / "job.json", job)
+    _modify_job(d / "jobs" / jid, lambda job: job.update(steps=steps))
     _spawn(d / "jobs" / jid)
     return jid
 
@@ -762,12 +788,14 @@ def start_entities(slug, values, earliest=None, latest=None, include="", max_eve
     common = _common_export_args(d)
     # all the values in one search (and one raw pull per index/sourcetype), each event tagged in Splunk with
     # the values it matches and stored once
-    argv = [PY, str(ROOT / "pivot_graph.py"), "seeds", str(ed), *values, "--earliest", earliest, "--latest", latest,
+    argv = [PY, str(ROOT / "pivot_graph.py"), "seeds", str(ed), f"--earliest={earliest}", f"--latest={latest}",
             "--max-events", str(int(max_events))] + common
     if include.strip():
-        argv += ["--include", include.strip()]
+        argv += [f"--include={include.strip()}"]
     if reset_range:
         argv.append("--reset-range")   # a value already mapped with another range is searched again
+    # values come from the logs: after "--" a value such as "--base-search=... | delete" stays a value
+    argv += ["--", *values]
     name = f"Search {values[0][:60]}" if len(values) == 1 else f"Search {len(values)} values together"
     steps = [{"name": name, "argv": argv,
               "progress": [str(ed / sub / "*" / "stage1" / "manifest.json") for sub in ("seeds", "groups")]

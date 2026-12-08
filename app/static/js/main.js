@@ -389,8 +389,8 @@ async function updateUserDropdown() {
 
             if (currentUser) {
                 // Update username display
-                usernameSpan.textContent = escapeHTML(currentUser.username || 'Unknown'); // Use escapeHTML
-                 usernameSpan.title = `${escapeHTML(currentUser.username)}@${escapeHTML(currentUser.domain)}`;
+                usernameSpan.textContent = currentUser.username || 'Unknown';
+                 usernameSpan.title = `${currentUser.username}@${currentUser.domain}`;
 
                 // Update Session Details link href
                  sessionDetailsLink.href = `/session/${currentUser.id}`; // Assumes simple URL structure
@@ -401,10 +401,15 @@ async function updateUserDropdown() {
                 // Populate the "Switch Account" list
                 activeSessions.forEach(session => {
                     const link = document.createElement('a');
-                    link.href = `/set_active_session/${session.id}`; // Link to trigger preference change
+                    link.href = '#';
+                    link.addEventListener('click', async (ev) => {   // a POST: switching changes state
+                        ev.preventDefault();
+                        await fetch(`/set_active_session/${session.id}`, {method: 'POST'});
+                        location.reload();
+                    });
                     link.className = 'account-switch-item';
-                    link.textContent = `${escapeHTML(session.username)}@${escapeHTML(session.domain)}`;
-                    link.title = `Switch to ${escapeHTML(session.username)}@${escapeHTML(session.domain)}`;
+                    link.textContent = `${session.username}@${session.domain}`;   // textContent: no escaping needed
+                    link.title = `Switch to ${session.username}@${session.domain}`;
 
                     // Add 'active' class if this session matches the currently displayed user
                     if (currentUser && session.id === currentUser.id) {

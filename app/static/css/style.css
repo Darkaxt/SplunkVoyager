@@ -1068,3 +1068,10 @@ thead .row-number-cell {
     opacity: 0.65;           /* Standard disabled opacity */
     cursor: not-allowed;
 }
+/* Inline notice of the investigations pages (action errors, lost connection) */
+.wb-notice {
+  position: fixed; top: 12px; left: 50%; transform: translateX(-50%); z-index: 1000;
+  max-width: min(720px, 90vw); padding: 10px 16px; border-radius: 6px; cursor: pointer;
+  background: #7f1d1d; color: #fff; box-shadow: 0 4px 16px rgba(0, 0, 0, .3); white-space: pre-wrap;
+}
+.wb-notice[hidden] { display: none; }

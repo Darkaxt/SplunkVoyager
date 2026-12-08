@@ -163,7 +163,8 @@ class SessionMonitor:
                 ORDER BY cookie_name;
             """, (session_id,))
             
-            cookies = [dict(row) for row in cursor.fetchall()]
+            from cookie_crypt import unprotect      # DPAPI-encrypted on Windows (S2)
+            cookies = [dict(row, cookie_value=unprotect(row["cookie_value"])) for row in cursor.fetchall()]
             conn.close()
             return cookies
             

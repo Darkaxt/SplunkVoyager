@@ -140,12 +140,19 @@ class WebAppTest(unittest.TestCase):
         voyager_settings.SETTINGS_PATH = Path(cls.tmp.name) / "settings.json"
         for k in ("SPLUNK_BASE", "SPLUNK_LOCALE", "SPLUNK_APP", "VOYAGER_URL"):
             os.environ.pop(k, None)
+        from app.models import database as _db
+        from app.services import session as _sess
+        cls._paths = (_db.DB_PATH, _sess.COOKIE_DIR)   # create_app(data_dir) points them into the temp dir
         from app import create_app
-        cls.app = create_app()
+        cls.app = create_app(data_dir=cls.tmp.name)
         cls.c = cls.app.test_client()
+        cls.c.environ_base["HTTP_X_VOYAGER_TOKEN"] = cls.app.config["VOYAGER_TOKEN"]
 
     @classmethod
     def tearDownClass(cls):
+        from app.models import database as _db
+        from app.services import session as _sess
+        _db.DB_PATH, _sess.COOKIE_DIR = cls._paths
         cls.vs.SETTINGS_PATH = cls._orig
         cls.tmp.cleanup()
 
@@ -522,8 +529,7 @@ class JobLockTest(unittest.TestCase):
                 self.assertLess(time.time() - t, 3)
                 self.assertEqual(Path(d, ".entities.lock").read_text(), f"{os.getpid()} entities-1")
                 j.release()
-                self.assertFalse(Path(d, ".entities.lock").exists())
-                self.assertIn("no longer running", (jd / "log.txt").read_text())
+                self.assertEqual(Path(d, ".entities.lock").read_text(), "")   # the file stays, unlocked
                 self.assertFalse(jobrun.job_process(other.pid))
                 self.assertFalse(wb._alive(other.pid, "entities-0"))
                 # a job record pointing at that process: shown as interrupted, and Stop leaves the process alone
@@ -555,7 +561,7 @@ class UpdaterTest(unittest.TestCase):
             src = t / "src"
             src.mkdir()
             (src / "updater.py").write_text((ROOT / "updater.py").read_text())
-            (src / "requirements.txt").write_text("")
+            (src / "requirements.lock").write_text("")     # empty lock: no install
             self.git(src, "init", "-q", "-b", "main")
             self.git(src, "add", "-A")
             self.git(src, "commit", "-qm", "one")
@@ -581,6 +587,33 @@ class UpdaterTest(unittest.TestCase):
             self.assertFalse((t / "inst" / "f.txt").exists())
             up.check()
             self.assertIn("rolled back", up.status["blocked"])     # that version is not retried
+            # S3: a new version that changes the lock installs from it with --require-hashes ...
+            (t / "dev" / "requirements.lock").write_text("certifi==1 --hash=sha256:00\n")
+            (t / "dev" / "f3.txt").write_text("three")
+            self.git(t / "dev", "add", "-A"); self.git(t / "dev", "commit", "-qm", "three"); self.git(t / "dev", "push", "-q")
+            up.check()
+            self.assertIsNone(up.status["blocked"])
+            # ... unless update_require_signed is on and the commit is not signed
+            notes = []
+            self.assertFalse(up.apply(log=notes.append, require_signed=True))
+            self.assertIn("not signed", up.status["blocked"])
+            self.assertIn("refused", notes[-1])
+            self.assertFalse((t / "inst" / "f3.txt").exists())
+            real_run, pip_calls = subprocess.run, []
+
+            def fake_run(cmd, *a, **kw):
+                if cmd[:3] == [sys.executable, "-m", "pip"]:
+                    pip_calls.append(cmd)
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+                return real_run(cmd, *a, **kw)
+            up.check()
+            with unittest.mock.patch.object(up.subprocess, "run", fake_run):
+                self.assertTrue(up.apply(log=lambda m: None, require_signed=False))
+            self.assertTrue((t / "inst" / "f3.txt").exists())
+            self.assertEqual(len(pip_calls), 1)
+            self.assertIn("--require-hashes", pip_calls[0])
+            self.assertEqual(pip_calls[0][-1], str(up.LOCK))
+            self.assertNotIn("requirements.txt", " ".join(pip_calls[0]))
 
 
 class EndToEndTest(unittest.TestCase):
@@ -883,7 +916,11 @@ class EndToEndTest(unittest.TestCase):
             self.assertTrue(am.summary(nd)["sizes"]["req"])                     # sizes read from the .gz
             self.assertTrue(am.activity(nd))
             from app import create_app
-            c = create_app().test_client()
+            from app.models import database as _db
+            from app.services import session as _sess
+            _paths = (_db.DB_PATH, _sess.COOKIE_DIR)
+            c = create_app(data_dir=self.tmp.name).test_client()
+            _db.DB_PATH, _sess.COOKIE_DIR = _paths   # the page hands out the token cookie the API calls carry
             page = c.get(f"/inv/{inv['slug']}/network/{jn}/map")
             self.assertEqual(page.status_code, 200)
             self.assertIn(f'data-api="/api/inv/{inv["slug"]}/network/{jn}/map"', page.get_data(as_text=True))

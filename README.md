@@ -50,6 +50,11 @@ shows a terminal dashboard (`python run.py --help` for options). Then:
 fast-forward `git pull` and restarts itself; running jobs are not interrupted. Settings → Updates switches this
 to "only tell me" or off. Only a clean clone is updated (local edits to the app's files block it), and a version
 that fails to start is rolled back and skipped. `--no-supervisor` runs the server without restarts.
+When a new version changes `requirements.lock`, the updater installs its dependencies with
+`pip install --require-hashes -r requirements.lock`: only the exact files whose sha256 the lock lists. To accept
+only versions whose newest commit carries a signature that `git verify-commit` accepts (a key you trust in your GnuPG
+or SSH allowed-signers setup), set `"update_require_signed": true` in `data/settings.json` (off by default); an
+unsigned or untrusted version is then not installed, and the log and Settings → Updates say why.
 
 For long runs, open one Splunk tab with `#voyager` at the end of its URL: it becomes the keep-alive tab and
 reloads itself when Splunk ends the session, so the exports continue on their own. While an export runs, Voyager
@@ -239,6 +244,8 @@ with the new range. Each script has `--help`. The command-line tools use the def
 | `run.py`, `app/`, `monitors/` | web app and terminal dashboard |
 | `jobrun.py` | runs one job's steps, detached from the web app |
 | `updater.py` | update check, fast-forward and rollback used by `run.py` |
+| `requirements.lock`, `tools/lock_requirements.py` | hash-pinned dependencies the updater installs, and its generator |
+| `cookie_crypt.py` | session cookies at rest: DPAPI on Windows, owner-only files elsewhere |
 | `splunk_export.py` | resumable, windowed Splunk export |
 | `network_feed.py` | query builder, window merge and findings between the export and Payload Analyzer |
 | `network_map.py`, `network_map_template.html` | attack map of a network run |
@@ -248,6 +255,7 @@ with the new range. Each script has `--help`. The command-line tools use the def
 | `credentials.py` | credentials in request URLs: scan, credentials.jsonl, report section |
 | `blocklist.py` | global blocklist for the findings lists |
 | `exportfiles.py` | export folders: part files, per-window zips or `export.zip`; `pack` command |
+| `htmlsafe.py` | JSON for the `<script>` blocks of the generated reports (log values stay data) |
 | `attack_store.py` | network run store (SQLite): every payload and request group |
 | `pivot_graph.py`, `pivot_graph_template.html` | entity mapper |
 | `payload_analyzer/` | Payload Analyzer, unchanged copy (commit in `UPSTREAM_COMMIT`), standard library only |
@@ -258,6 +266,21 @@ with the new range. Each script has `--help`. The command-line tools use the def
 - Voyager holds a working Splunk session. It listens on this computer only (`VOYAGER_HOST` changes that;
   don't expose it). It refuses state-changing requests from other web pages, and accepts cookies only from the
   Splunk URL in Settings.
+- Every API request carries a per-install access token, made on first start and kept in `data/access_token`.
+  Pages get it as a cookie and the userscript has it built in; if the token changes (after a wipe), reinstall the
+  userscript. With a non-loopback `VOYAGER_HOST`, pages need it too: open `http://<host>:<port>/?token=<token>`
+  once per browser (the start-up log prints that link; Voyager then drops `?token=` from the address).
+  The token stops other web pages, not other programs or users on this computer: on loopback anything local
+  can open a page and get it, as it can read `data/`.
+- Session cookies are encrypted at rest on Windows with DPAPI (`cookie_crypt.py`): the database and
+  `data/cookies/<host>_latest.json` can only be read by your Windows account, on this computer. Elsewhere they
+  are stored in plaintext in files only your user can read (mode 600): anyone with your account or root can use
+  them. Cookies stored by an earlier version are encrypted on the next start, and its dated cookie copies in
+  `data/cookies/` are deleted (the log says how many).
+- Updates install dependencies only from `requirements.lock` (every package, transitively, pinned with the
+  sha256 of each of its files on PyPI). After changing `requirements.txt`, install it in the venv and regenerate
+  the lock with `venv\Scripts\python tools\lock_requirements.py` (it reads the installed versions and PyPI's
+  JSON API, and installs nothing); commit both files. `update_require_signed` is described under Updates.
 - Investigation folders contain raw log data and decoded payloads. Keep them where your organisation's data rules
   allow; `pivot_graph.py build --sanitize` and `payload_analyzer.py sanitize` produce shareable versions.
 - Reports describe what the logs contain; they don't establish that an attack succeeded.

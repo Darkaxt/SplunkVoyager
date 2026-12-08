@@ -3,7 +3,7 @@ import json
 import os
 from urllib.parse import urlsplit
 
-from flask import Blueprint, render_template, jsonify, request, g, send_from_directory, abort, Response, url_for
+from flask import Blueprint, render_template, jsonify, request, g, send_from_directory, abort, Response, url_for, current_app
 
 import voyager_settings
 from app.config import logger, BASE_DIR as ROOT_DIR
@@ -12,6 +12,16 @@ from app.services import workbench as wb
 
 workbench_bp = Blueprint("workbench", __name__)
 workbench_bp.before_request(load_preferred_user)
+
+
+@workbench_bp.url_value_preprocessor
+def _check_ids(endpoint, values):
+    """Every <jid> in a URL is a single folder name (see wb.check_job_id): anything else is not found."""
+    if values and "jid" in values:
+        try:
+            wb.check_job_id(values["jid"])
+        except ValueError:
+            abort(404)
 
 
 def _err(e, code=400):
@@ -64,10 +74,8 @@ def settings_page():
 
 # ------------------------------------------------------------------ attack map (served from the run's store)
 def _run_dir(slug, jid):
-    import re as _re
-    if not _re.fullmatch(r"[\w.-]+", jid or ""):
-        abort(404)
     try:
+        wb.check_job_id(jid)
         nd = wb.inv_dir(slug) / "network" / jid
     except (FileNotFoundError, ValueError):
         abort(404)
@@ -170,6 +178,7 @@ def userscript():
     backend = f"{request.scheme}://{request.host}"
     match = "\n".join(f"// @match        {o}/*" for o in origins)
     js = js.replace("// @match        __MATCH__", match).replace("__BACKEND__", backend)
+    js = js.replace("__TOKEN__", current_app.config["VOYAGER_TOKEN"])
     return Response(js, mimetype="application/javascript")
 
 

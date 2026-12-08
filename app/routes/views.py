@@ -272,7 +272,7 @@ def execution_detail(execution_id):
         execution=execution
     )
     
-@views_bp.route('/set_active_session/<int:session_id>')
+@views_bp.route('/set_active_session/<int:session_id>', methods=['POST'])   # changes state: never a GET
 def set_active_session(session_id):
     logger.info(f"--- Running set_active_session for ID: {session_id} ---") # Start marker
     session = Session.get_by_id(session_id)

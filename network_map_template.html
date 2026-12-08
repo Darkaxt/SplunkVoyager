@@ -515,7 +515,7 @@ function select(s) {
     <dt>Active</dt><dd>${evs.length ? fmt(evs[0].t) + ' → ' + fmt(evs[evs.length - 1].t) : '-'}</dd>
     ${s.type !== 'src' && s.type !== 'arc' ? `<dt>Sources</dt><dd>${srcs.size}</dd>` : ''}${s.type === 'src' ? `<dt>Targets</dt><dd>${tg.size}</dd>` : ''}
     <dt>Phases first seen</dt><dd>${Object.entries(ph).sort((a, b) => a[1] - b[1]).map(([p, t]) => `<span class="ph" style="background:${PHCOL[PH[p] ?? 0]}"></span>${esc(p)} ${fmt(t).slice(5)}`).join('<br>') || '-'}</dd>
-    <dt>Statuses</dt><dd>${[...st].sort().join(', ') || '-'}</dd>
+    <dt>Statuses</dt><dd>${esc([...st].sort().join(', ')) || '-'}</dd>
     <dt>Attack types</dt><dd>${[...cats.entries()].sort((a, b) => b[1] - a[1]).map(([c]) => `<span style="color:${catCol(c)}">■</span> ${esc(catLbl(c))}`).join('<br>')}</dd></dl>`;
   if (!D.sanitized && pts.size)
     h += `<h3>Injection points</h3><table class="p"><tr><th>Point</th><th>Payloads</th><th>Phases in order</th><th>Complexity</th></tr>` +

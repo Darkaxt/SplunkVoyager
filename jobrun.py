@@ -10,6 +10,7 @@ import signal
 import subprocess
 import sys
 import time
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
@@ -39,8 +40,71 @@ def write(path, data):
             return
         except PermissionError:
             time.sleep(0.25)
-    path.write_text(tmp.read_text(encoding="utf-8"), encoding="utf-8")
+    # never write over the file in place: a reader would see it half written, a crash would leave it so
     tmp.unlink(missing_ok=True)
+    raise PermissionError(f"could not replace {path}: the file stayed in use")
+
+
+LOCK_TIMEOUT_S = 30        # a job.json lock is held for milliseconds
+_LOCK_AT = 1 << 30          # the locked byte lies past any content, so the holder's note stays readable
+
+# Locks are operating-system locks on a lock file held open (a byte range on Windows, flock elsewhere): the
+# system releases them when the holder exits or is killed, so there is no stale lock to detect or break, and
+# no two processes can both take one over. Lock files are never deleted: on POSIX a waiter could be left
+# holding the lock of a deleted file while a newcomer locks a new one.
+
+
+def _try_lock(fd):
+    try:
+        if os.name == "nt":
+            import msvcrt
+            os.lseek(fd, _LOCK_AT, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except OSError:
+        return False
+
+
+def _unlock(fd):
+    if os.name == "nt":
+        import msvcrt
+        os.lseek(fd, _LOCK_AT, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+    else:
+        import fcntl
+        fcntl.flock(fd, fcntl.LOCK_UN)
+
+
+@contextmanager
+def locked(path, timeout=LOCK_TIMEOUT_S):
+    """Exclusive use of a job file for a read-modify-write: the runner and the web app both change job.json,
+    and without this one could write back a copy that misses the other's change."""
+    lock = Path(str(path) + ".lock")
+    fd = os.open(lock, os.O_CREAT | os.O_RDWR)
+    try:
+        deadline = time.time() + timeout
+        while not _try_lock(fd):
+            if time.time() > deadline:
+                raise TimeoutError(f"{lock} stayed locked")
+            time.sleep(0.02)
+        try:
+            yield
+        finally:
+            _unlock(fd)
+    finally:
+        os.close(fd)
+
+
+def modify(path, fn):
+    """Read a job file, let fn change the dict in place, write it back: all under the file's lock."""
+    with locked(path):
+        d = read(path)
+        fn(d)
+        write(path, d)
+        return d
 
 
 def job_process(pid, jid=None):
@@ -83,12 +147,10 @@ class Job:
         self.log = open(self.dir / "log.txt", "a", encoding="utf-8", buffering=1)
         self.child = None
         self.lock_path = None
+        self.lock_fd = None
 
     def update(self, **kv):
-        d = read(self.path)
-        d.update(kv)
-        write(self.path, d)
-        return d
+        return modify(self.path, lambda d: d.update(kv))
 
     def say(self, msg):
         self.log.write(f"[{datetime.now():%H:%M:%S}] {msg}\n")
@@ -96,44 +158,51 @@ class Job:
     def acquire(self, lock):
         """One job at a time per lock name in an investigation (e.g. jobs writing the same pivot case)."""
         self.lock_path = self.dir.parent.parent / f".{lock}.lock"
-        told = 0
-        while True:
-            try:
-                fd = os.open(self.lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-                os.write(fd, f"{os.getpid()} {self.dir.name}".encode())
-                os.close(fd)
-                return
-            except FileExistsError:
+        fd = os.open(self.lock_path, os.O_CREAT | os.O_RDWR)
+        try:
+            self._wait_for_lock(fd, lock)
+        except BaseException:
+            os.close(fd)
+            raise
+        # who holds it, for the waiting message of other jobs (the lock itself is the open file)
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.ftruncate(fd, 0)
+        os.write(fd, f"{os.getpid()} {self.dir.name}".encode())
+        self.lock_fd = fd
+
+    def _wait_for_lock(self, fd, lock):
+        # Windows frees a killed holder's lock shortly after the process ends, not at once: a short grace
+        # before telling that this job waits
+        first, told = time.time(), 0
+        while not _try_lock(fd):
+            if time.time() - first > 3 and (not told or time.time() - told > 600):
                 try:
                     parts = (self.lock_path.read_text() or "0").split()
                     holder, holder_job = int(parts[0]), (parts[1] if len(parts) > 1 else None)
                 except (OSError, ValueError, IndexError):
                     holder, holder_job = 0, None
-                if not job_process(holder, holder_job):
-                    self.say(f"Lock left by a job that is no longer running ({holder_job or 'process ' + str(holder)}); "
-                             f"taking it.")
-                    self.lock_path.unlink(missing_ok=True)
-                    continue
-                if not told or time.time() - told > 600:
-                    who = holder_job or f"process {holder}"
-                    try:
-                        hj = json.loads((self.dir.parent / holder_job / "job.json").read_text(encoding="utf-8")) if holder_job else {}
-                    except (OSError, ValueError):
-                        hj = {}
-                    self.say(f"Waiting for the {lock} job {who}" + (f" ({hj.get('title')}, {hj.get('status')})" if hj else "")
-                             + " of this investigation to finish; stop it to go ahead")
-                    if not told:
-                        self.update(status="waiting")
-                    told = time.time()
-                time.sleep(5)
+                who = holder_job or f"process {holder}"
+                try:
+                    hj = json.loads((self.dir.parent / holder_job / "job.json").read_text(encoding="utf-8")) if holder_job else {}
+                except (OSError, ValueError):
+                    hj = {}
+                self.say(f"Waiting for the {lock} job {who}" + (f" ({hj.get('title')}, {hj.get('status')})" if hj else "")
+                         + " of this investigation to finish; stop it to go ahead")
+                if not told:
+                    self.update(status="waiting")
+                told = time.time()
+            time.sleep(0.5)
 
     def release(self):
-        if self.lock_path:
+        fd, self.lock_fd = self.lock_fd, None
+        if fd is not None:
             try:
-                if self.lock_path.read_text().split()[0] == str(os.getpid()):
-                    self.lock_path.unlink()
+                os.ftruncate(fd, 0)
+                _unlock(fd)
             except OSError:
                 pass
+            finally:
+                os.close(fd)
 
     def stop(self, *_):
         if self.child and self.child.poll() is None:

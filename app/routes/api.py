@@ -1,4 +1,6 @@
 from voyager_settings import use_instance
+from urllib.parse import urlsplit
+import voyager_settings
 from flask import Blueprint, request, jsonify, Response, abort
 from io import BytesIO
 import json
@@ -52,6 +54,17 @@ def request_refresh():
     request_browser_refresh(data.get("reason", ""))
     return jsonify({'status': 'queued'})
 
+def _record_execution(definition_id, username, domain, session_id):
+    """Record the user's run in the history. The query's own status is already stored, so a failed
+    history write is logged as an error and the execution ID is None instead of failing the request."""
+    try:
+        return QueryExecution.record_or_update_user_execution(definition_id, username, domain, session_id)
+    except Exception as e:
+        logger.error(f"Failed to record execution history for definition {definition_id} "
+                     f"({username}@{domain}): {e}")
+        return None
+
+
 # --- Routes related to Sessions and Cookies (Unchanged) ---
 
 @api_bp.route('/receive_cookies', methods=['POST'])
@@ -60,9 +73,15 @@ def receive_cookies():
     Receive cookies from the userscript, validate them, and store them
     """
     try:
+        # File the cookies under the configured instance the request came from (its Origin, which the origin
+        # guard checked), never under a domain named in the body.
+        origin = (request.headers.get('Origin') or '').lower()
+        if origin not in voyager_settings.origins():
+            return jsonify({'status': 'error',
+                            'message': 'Cookies are accepted only from a Splunk instance configured in Settings.'}), 403
         data = request.json
         keepalive = bool(data.get('keepalive'))
-        domain = data.get('domain', 'unknown')
+        domain = urlsplit(origin).hostname
         cookies = data.get('cookies', {})
 
         if not cookies:
@@ -86,8 +105,10 @@ def receive_cookies():
             
         instance_id = socket.gethostname()
         # Call the static method from the class
-        if not InstanceUserMapping.update(instance_id, username, domain):
-            logger.warning(f"Instance mapping update failed for '{instance_id}' (logged in database.py).")
+        try:
+            InstanceUserMapping.update(instance_id, username, domain)
+        except Exception as e:  # the mapping is a convenience; the session itself was stored
+            logger.error(f"Instance mapping update failed for '{instance_id}': {e}")
 
         logger.info(f"Received cookies from {domain} with {len(cookies)} entries. Session ID: {session_id}, Valid: {is_valid}")
 
@@ -378,7 +399,7 @@ def api_execute_query():
             # Handle Existing Cases
             if existing_definition['status'] == 'completed':
                 logger.info("Existing definition is completed. Recording/updating execution and returning cached results.")
-                execution_id = QueryExecution.record_or_update_user_execution(definition_id, username, domain, session_id)
+                execution_id = _record_execution(definition_id, username, domain, session_id)
                 if not execution_id: logger.warning(f"Failed to record/update execution for cached hit: def {definition_id} user {username}")
                 # Return cached results
                 try:
@@ -390,7 +411,7 @@ def api_execute_query():
 
             elif existing_definition['status'] == 'failed':
                  logger.warning(f"Existing definition {definition_id} failed previously. Recording/updating execution.")
-                 execution_id = QueryExecution.record_or_update_user_execution(definition_id, username, domain, session_id)
+                 execution_id = _record_execution(definition_id, username, domain, session_id)
                  if not execution_id: logger.warning(f"Failed to record/update execution for failed hit: def {definition_id} user {username}")
                  # Return previous failure details
                  try:
@@ -402,7 +423,7 @@ def api_execute_query():
 
             elif existing_definition['status'] in ('pending', 'running'):
                  logger.warning(f"Query definition {definition_id} is already {existing_definition['status']}. Recording/updating execution and returning status.")
-                 execution_id = QueryExecution.record_or_update_user_execution(definition_id, username, domain, session_id)
+                 execution_id = _record_execution(definition_id, username, domain, session_id)
                  if not execution_id: logger.warning(f"Failed to record/update execution for pending/running hit: def {definition_id} user {username}")
                  # Return status indicating it's in progress elsewhere
                  return jsonify({ 'status': 'pending', 'message': f'Query is already {existing_definition["status"]}. Check back later.', 'query_definition_id': definition_id, 'execution_id': execution_id }), 202 # HTTP 202 Accepted
@@ -435,7 +456,7 @@ def api_execute_query():
 
         # 5. Record/Update Execution & Return Results
         # Status is already updated by execute_query. Just record user interaction.
-        execution_id = QueryExecution.record_or_update_user_execution(definition_id, username, domain, session_id)
+        execution_id = _record_execution(definition_id, username, domain, session_id)
         if not execution_id:
              logger.warning(f"Failed to record/update execution for {'successful' if success_exec else 'failed'} run: def {definition_id} user {username}")
 
@@ -645,7 +666,7 @@ def rerun_query_definition(definition_id):
 
 
         # 5. Record OR UPDATE this specific user execution that triggered the refresh
-        execution_id = QueryExecution.record_or_update_user_execution(definition_id, username, domain, session_id)
+        execution_id = _record_execution(definition_id, username, domain, session_id)
         if not execution_id:
             logger.warning(f"Failed to record or update user execution history for definition {definition_id} re-run by {username}@{domain}.")
 
@@ -812,6 +833,12 @@ def export_execution_results_xlsx(execution_id):
             if processed_row: # Avoid appending empty rows if processing fails completely
                  sheet.append(processed_row)
 
+        # openpyxl stores a string starting with "=" as a formula: a logged value such as =HYPERLINK(...) would run
+        # in Excel. Every value from the results stays text, exactly as found.
+        for sheet_row in sheet.iter_rows():
+            for c in sheet_row:
+                if c.data_type == "f":
+                    c.data_type = "s"
 
         # 6. Save to In-Memory Stream
         file_stream = BytesIO()

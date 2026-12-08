@@ -13,6 +13,7 @@ from app.config import (
     logger
 )
 from app.models.database import Session, Cookie, get_connection
+from cookie_crypt import PREFIX, ENCRYPTS, owner_only, protect
 
 # Dictionary to track active beacon threads
 active_beacons = {}
@@ -275,16 +276,9 @@ def process_cookies(domain, cookies):
             # Update status (reactivates, updates last_check, last_active)
             Session.update_status(session_id, True)
 
-            # Replace cookies: Delete old, Add new
+            # One transaction: a failed write raises (database layer) and leaves the old cookies in place
             logger.info(f"Replacing cookies for session {session_id}.")
-            if not Cookie.delete_for_session(session_id):
-                 logger.error(f"Failed to delete old cookies for session {session_id}. Aborting cookie update.")
-                 # Decide how critical this is - maybe still start beacon?
-            elif not Cookie.add_cookies(session_id, processed_cookies):
-                 logger.error(f"Failed to add new cookies for session {session_id} after deleting old ones.")
-                 # Cookies are now missing! Critical state. Maybe mark inactive?
-                 Session.update_status(session_id, False)
-                 return session_id, False, username # Return error state
+            Cookie.replace_for_session(session_id, processed_cookies)
 
             # Ensure beacon is running
             start_beacon(domain_lower, session_id)
@@ -310,15 +304,9 @@ def process_cookies(domain, cookies):
                 session_id = Session.create(domain_lower, username_lower, is_active=True)
                 logger.info(f"Created new session {session_id} for {username_lower}@{domain_lower}.")
 
-                # Add cookies for the new session
-                if not Cookie.add_cookies(session_id, processed_cookies):
-                     logger.error(f"Failed to add cookies for NEW session {session_id}. Marking inactive.")
-                     # Session exists but has no cookies, mark inactive immediately
-                     Session.update_status(session_id, False)
-                     return session_id, False, username # Return error state
-                else:
-                     # Start beacon ONLY if cookies were added successfully
-                     start_beacon(domain_lower, session_id)
+                # A failure raises into the handlers below (no session is returned for it)
+                Cookie.add_cookies(session_id, processed_cookies)
+                start_beacon(domain_lower, session_id)
 
             except sqlite3.IntegrityError as ie:
                  logger.error(f"DATABASE INTEGRITY ERROR creating session for {username_lower}@{domain_lower}. A duplicate might exist despite checks: {str(ie)}")
@@ -326,6 +314,11 @@ def process_cookies(domain, cookies):
                  return None, False, username # Cannot proceed reliably
             except Exception as e:
                  logger.error(f"Error creating new session or adding cookies for {username_lower}@{domain_lower}: {str(e)}")
+                 if session_id is not None:   # created, but without cookies: never leave it active
+                     try:
+                         Session.update_status(session_id, False)
+                     except Exception as e2:
+                         logger.error(f"Could not deactivate cookieless session {session_id}: {e2}")
                  return None, False, username
 
         else:
@@ -367,12 +360,44 @@ def save_cookies_to_file(domain, cookies, is_valid, username):
         filename = f"{COOKIE_DIR}/{domain}_latest.json"
         tmp = filename + ".tmp"
         with open(tmp, 'w') as f:
-            json.dump(data, f, indent=2)
+            owner_only(tmp)
+            f.write(protect(json.dumps(data, indent=2)))   # S2: DPAPI on Windows, read back by splunk_export
         os.replace(tmp, filename)
         logger.debug(f"Saved cookies to file: {filename}")
         
     except Exception as e:
         logger.error(f"Error saving cookies to file: {str(e)}")
+
+def secure_cookie_files():
+    """At start (S2): delete the dated plaintext cookie copies earlier versions wrote, and encrypt (Windows) or
+    chmod 600 (elsewhere) the <domain>_latest.json files."""
+    removed = 0
+    for name in os.listdir(COOKIE_DIR):
+        path = os.path.join(COOKIE_DIR, name)
+        if not os.path.isfile(path):
+            continue
+        if not name.endswith("_latest.json"):
+            try:
+                os.remove(path)
+                removed += 1
+            except OSError as e:
+                logger.error(f"Could not remove old cookie copy {path}: {e}")
+            continue
+        try:
+            with open(path, encoding="utf-8") as f:
+                text = f.read()
+            if ENCRYPTS and not text.startswith(PREFIX):
+                tmp = path + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as f:
+                    f.write(protect(text))
+                os.replace(tmp, path)
+            owner_only(path)
+        except OSError as e:
+            logger.error(f"Could not secure cookie file {path}: {e}")
+    if removed:
+        logger.info(f"Removed {removed} old plaintext cookie file(s) from {COOKIE_DIR}")
+    return removed
+
 
 def restore_active_sessions():
     """
@@ -381,24 +406,20 @@ def restore_active_sessions():
     """
     try:
         active_sessions = Session.get_all_active()
-        
-        for session in active_sessions:
-            domain = session['domain']
-            session_id = session['id']
-            
-            # Validate the session again to make sure it's still active
+    except Exception as e:
+        logger.error(f"Error restoring active sessions: {str(e)}")
+        return
+    for session in active_sessions:
+        domain = session['domain']
+        session_id = session['id']
+        try:   # one session's failure (a locked database, a network error) doesn't skip the others
             cookies = Cookie.get_for_session(session_id)
             is_valid, username, _ = validate_session(cookies, domain)
-            
-            # Update the session status
             Session.update_status(session_id, is_valid)
-            
-            # Start beacon if still valid
             if is_valid:
                 start_beacon(domain, session_id)
                 logger.info(f"Restored active session for {domain} (ID: {session_id})")
             else:
                 logger.info(f"Session for {domain} (ID: {session_id}) is no longer valid")
-                
-    except Exception as e:
-        logger.error(f"Error restoring active sessions: {str(e)}")
+        except Exception as e:
+            logger.error(f"Error restoring session {session_id} for {domain}: {str(e)}")
