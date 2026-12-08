@@ -160,7 +160,7 @@ architecture, so they come last.
 | Stage | Status | Satisfied | Blockers | Tracked deferrals | Evidence |
 | --- | --- | --- | --- | --- | --- |
 | 1 | COMPLETE (2026-12-08) | R1-R9 | 0 | 0 | See "Stage 1 evidence" below |
-| 2 | planned | | | | |
+| 2 | COMPLETE (2026-12-08) | S1-S5 | 0 | 0 | See "Stage 2 evidence" below |
 | 3 | planned | | | | |
 | 4 | planned | | | | |
 | 5 | planned | | | | |
@@ -198,6 +198,37 @@ architecture, so they come last.
     startup recovery.
 - Upgrade note for Release 1: runners started before the update still use the old lock files. Let running jobs
   finish, or restart them, after updating.
+
+### Stage 2 evidence (2026-12-08)
+
+- Tests: S1 and S4 in `tests/test_access.py` (no token gives 403 on API, settings, debug and userscript routes;
+  a wrong token says to reinstall the userscript; the page cookie is HttpOnly and SameSite=Strict; the
+  userscript flow with CORS preflight; cookies filed under the Origin's instance, not the body's domain; the
+  account switch is a POST; DNS rebinding still refused with a token; a non-loopback bind needs the token
+  everywhere and `?token=` redirects to the clean URL). S2 and S3 in `tests/test_secrets.py`. S5 in
+  `tests/test_sinks.py`: `</script>`, quotes and `..` through the report pages, the vendored Payload
+  Analyzer report (exactly its two script elements, CSP present), SPL quoting, values after `--`, relative times
+  (`-7d@d`) as `--opt=VALUE`, the pivot graph copy command run through node, job-id and path containment, XLSX
+  text cells.
+- Tests no longer touch the checkout's `data/`: `create_app(data_dir)` moves the database and cookie folder
+  too. The real `data/` was compared before and after the full runs: unchanged.
+- Full suite: 206 passed (pipeline-gate ticket 7dd33bd5, 2:47), and 206 passed after the review fixes below (ticket 0c4017ec, 2:50).
+- Found and fixed along the way: relative times starting with `-` were read as options, so the entity mapper
+  and network jobs failed with them.
+- Review (one agent over 0bd987d..HEAD): no critical or important defects. Fixed: the copy command left `@` and
+  `,` unquoted (PowerShell splat and array syntax); `?token=` stayed in the address bar and history; the README
+  now says the token stops web pages, not local programs, and that the signature check covers the newest
+  commit (`git verify-commit` on the tip, as the reviewer noted).
+- The Payload Analyzer report builder (vendored 1.9.6) was already safe; no upstream change.
+- Refactoring assessment: no consolidation needed. The cookie handling now has one owner per concern
+  (`cookie_crypt.py` at rest, `session.py` files, `database.py` rows) and the HTML embedding goes through
+  `htmlsafe.py`.
+- Open owner questions, outside S1-S5: CSV formula injection in the auth and pivot CSV exports (a value starting
+  with `=` runs in Excel; the usual fix prefixes `'`, which changes values), and whether the no-caps rule also
+  covers Voyager's own reports (network map 300 payloads, auth report 30/5 per account, pivot side panel 40/6).
+- Residuals, noted for later stages: the userscript still sends a `domain` the server ignores; `setup.py` still
+  reads `requirements.txt` (A4); non-text cookie values can't be DPAPI-encrypted; `monitors/session_monitor.py`
+  has CRLF line endings.
 
 Already shipped to main before this program (2026-12-08, 6a299e8 and a378b40): the Host check against DNS
 rebinding, no cookies in API answers, one cookie file, the refresh crash, short-download notes, the zip handle
