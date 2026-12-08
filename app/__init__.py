@@ -1,10 +1,13 @@
+import hmac
+import os
+import secrets
 from flask import Flask, request, jsonify
 from urllib.parse import urlsplit
 import voyager_settings
 import threading
 import json
 
-from app.config import SECRET_KEY, HOST, logger
+from app.config import SECRET_KEY, HOST, DATA_DIR, logger
 from app.models.database import init_db, QueryDefinition, QueryExecution, Session, Cookie
 from app.services.session import restore_active_sessions
 from app.routes.api import api_bp
@@ -213,7 +216,7 @@ def _origin_of(url):
     return f"{p.scheme}://{p.netloc}".lower() if p.scheme and p.netloc else ""
 
 
-def install_origin_guard(app):
+def install_origin_guard(app, host=HOST):
     """
     Cross-origin rules, read from the settings on every request:
     - the userscript on a configured Splunk instance may POST cookies (/api/receive_cookies);
@@ -222,7 +225,7 @@ def install_origin_guard(app):
     """
     COOKIE_PATHS = ("/api/receive_cookies",)
 
-    loopback = HOST in LOOPBACK_HOSTS
+    loopback = host in LOOPBACK_HOSTS
 
     @app.before_request
     def _guard():
@@ -248,12 +251,79 @@ def install_origin_guard(app):
         if request.path in COOKIE_PATHS and origin and origin in voyager_settings.origins():
             resp.headers["Access-Control-Allow-Origin"] = request.headers.get("Origin")
             resp.headers["Access-Control-Allow-Methods"] = "POST, OPTIONS"
-            resp.headers["Access-Control-Allow-Headers"] = "Content-Type"
+            resp.headers["Access-Control-Allow-Headers"] = "Content-Type, " + TOKEN_HEADER
             resp.headers["Vary"] = "Origin"
         return resp
 
 
-def create_app():
+TOKEN_FILE = "access_token"
+TOKEN_HEADER = "X-Voyager-Token"
+TOKEN_COOKIE = "voyager_token"
+
+
+def load_or_create_token(data_dir):
+    """The per-install access token: made once on first start and kept in data/access_token."""
+    path = os.path.join(data_dir, TOKEN_FILE)
+    try:
+        with open(path, encoding="utf-8") as fh:
+            token = fh.read().strip()
+        if token:
+            return token
+    except FileNotFoundError:
+        pass
+    os.makedirs(data_dir, exist_ok=True)
+    token = secrets.token_urlsafe(32)
+    with open(path, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(token)
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+    return token
+
+
+def install_access_token(app, token, host=HOST):
+    """
+    Every request except static files carries the per-install token: the userscript in the X-Voyager-Token
+    header (cross-origin, so no cookie), the pages through an HttpOnly SameSite=Strict cookie that page views set,
+    so their same-origin fetches carry it without any JS change and no other site can make the browser send it.
+    On a loopback bind, page views (GET outside /api/ and the userscript) are open and hand out the cookie: only
+    this machine reaches them, and the Host check above stops DNS rebinding. On any other bind every request needs
+    the token; open http://<host>:<port>/?token=<token> once to get the cookie.
+    """
+    loopback = host in LOOPBACK_HOSTS
+
+    def _ok(value):
+        return bool(value) and hmac.compare_digest(value.encode(), token.encode())
+
+    @app.before_request
+    def _check_token():
+        if request.method == "OPTIONS" or request.path.startswith("/static/"):
+            return None     # CORS preflight (answered by the origin guard) and static files carry no data
+        sent = request.headers.get(TOKEN_HEADER)
+        if _ok(sent) or _ok(request.cookies.get(TOKEN_COOKIE)):
+            return None
+        page = request.method in ("GET", "HEAD") and not request.path.startswith("/api/") \
+            and request.path != "/voyager.user.js"
+        if page and (loopback or _ok(request.args.get("token"))):
+            return None
+        if sent:
+            msg = ("This request carries an old SplunkVoyager access token. Reinstall the userscript from "
+                   "Voyager's Settings page (the token changed, e.g. after a wipe).")
+        else:
+            msg = ("SplunkVoyager access token missing. Open Voyager in the browser again to refresh it; for the "
+                   "Splunk userscript, reinstall it from Voyager's Settings page.")
+        return jsonify({"status": "error", "message": msg}), 403
+
+    @app.after_request
+    def _hand_out_cookie(resp):
+        if request.method == "GET" and not request.path.startswith(("/static/", "/api/")) \
+                and request.cookies.get(TOKEN_COOKIE) != token and resp.status_code < 400:
+            resp.set_cookie(TOKEN_COOKIE, token, httponly=True, samesite="Strict", path="/")
+        return resp
+
+
+def create_app(data_dir=None, host=HOST):
     """
     Create and configure the Flask application
     """
@@ -262,7 +332,12 @@ def create_app():
                 template_folder='templates')
 
     app.config['SECRET_KEY'] = SECRET_KEY
-    install_origin_guard(app)
+    install_origin_guard(app, host)
+    token = load_or_create_token(data_dir or DATA_DIR)
+    if host not in LOOPBACK_HOSTS and not token:
+        raise RuntimeError(f"VOYAGER_HOST={host} is not loopback and no access token is available; refusing to start")
+    app.config['VOYAGER_TOKEN'] = token
+    install_access_token(app, token, host)
 
     init_db()
     app.register_blueprint(api_bp)

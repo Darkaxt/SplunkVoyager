@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Voyager session bridge
 // @namespace    http://splunkvoyager.local/
-// @version      0.4
+// @version      0.5
 // @description  Extract Splunk cookies (including HTTP-only) and send to local backend; keep-alive tab reloads on request
 // @author       SplunkVoyager
 // @match        __MATCH__
@@ -17,6 +17,7 @@ console.log("SplunkVoyager: Script initialized");
 
     // Configuration
     const backendUrl = '__BACKEND__/api/receive_cookies';
+    const accessToken = '__TOKEN__';   // this Voyager install's access token; reinstall the script if it changes
 
     // Keep-alive tab: open any Splunk page with #voyager at the end of the URL once. The mark is kept in
     // sessionStorage, so it survives reloads and SSO redirects in that tab. Only that tab is ever reloaded.
@@ -124,11 +125,13 @@ console.log("SplunkVoyager: Script initialized");
                 method: 'POST',
                 headers: {
                     'Content-Type': 'application/json',
+                    'X-Voyager-Token': accessToken,
                 },
                 body: JSON.stringify(payload)
             });
 
             const data = await response.json();
+            if (response.status === 403) throw new Error(data.message || 'refused by SplunkVoyager');
             console.log(`SplunkVoyager: Data sent successfully:`, data);
             if (data && data.reload && isKeepalive()) {
                 console.log('SplunkVoyager: backend asked for a session refresh, reloading this keep-alive tab');
@@ -152,7 +155,7 @@ console.log("SplunkVoyager: Script initialized");
             const indicator = document.getElementById('splunk-voyager-indicator');
             if (indicator) {
                 indicator.style.backgroundColor = 'red';
-                indicator.title = 'SplunkVoyager Error - Check console';
+                indicator.title = 'SplunkVoyager Error - ' + (error && error.message || 'check console');
             }
         }
     }

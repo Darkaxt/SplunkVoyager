@@ -232,7 +232,12 @@ class Splunk:
         """Ask SplunkVoyager to reload the keep-alive Splunk tab (fresh SSO session -> fresh cookies in the DB)."""
         url = SETTINGS["voyager_url"].rstrip("/") + "/api/request_refresh"
         try:
-            requests.post(url, json={"reason": reason}, timeout=5, proxies={"http": None, "https": None})
+            try:    # SplunkVoyager's per-install access token, next to its DB
+                token = (Path(__file__).resolve().parent / "data" / "access_token").read_text(encoding="utf-8").strip()
+            except OSError:
+                token = ""
+            requests.post(url, json={"reason": reason}, timeout=5, proxies={"http": None, "https": None},
+                          headers={"X-Voyager-Token": token})
             if not getattr(self, "_told_refresh", False):
                 log("  -> asked SplunkVoyager to reload the keep-alive tab (a Splunk tab opened once with #voyager)")
                 self._told_refresh = True
