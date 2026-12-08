@@ -159,8 +159,10 @@ def resume_job_monitoring(cookies, sid, query_id, domain, username):
     except Exception as e:
         logger.error(f"Error in resume_job_monitoring for job {sid}: {str(e)}")
         # Mark as failed on unexpected error
-        try: QueryDefinition.update_status(query_id, 'failed', {"error": f"Exception during recovery: {str(e)}"})
-        except: pass
+        try:
+            QueryDefinition.update_status(query_id, 'failed', {"error": f"Exception during recovery: {str(e)}"})
+        except Exception as inner:
+            logger.error(f"Could not mark definition {query_id} failed after recovery error: {inner}")
 
 def trigger_auto_rerun(definition):
     """
