@@ -10,6 +10,7 @@ import signal
 import subprocess
 import sys
 import time
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
@@ -39,8 +40,47 @@ def write(path, data):
             return
         except PermissionError:
             time.sleep(0.25)
-    path.write_text(tmp.read_text(encoding="utf-8"), encoding="utf-8")
+    # never write over the file in place: a reader would see it half written, a crash would leave it so
     tmp.unlink(missing_ok=True)
+    raise PermissionError(f"could not replace {path}: the file stayed in use")
+
+
+LOCK_STALE_S = 30           # a job.json lock is held for milliseconds; older ones were left by a killed process
+
+
+@contextmanager
+def locked(path, timeout=LOCK_STALE_S):
+    """Exclusive use of a job file for a read-modify-write: the runner and the web app both change job.json,
+    and without this one could write back a copy that misses the other's change."""
+    lock = Path(str(path) + ".lock")
+    deadline = time.time() + timeout
+    while True:
+        try:
+            os.close(os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+            break
+        except FileExistsError:
+            try:
+                if time.time() - lock.stat().st_mtime > LOCK_STALE_S:
+                    lock.unlink(missing_ok=True)
+                    continue
+            except OSError:
+                continue            # released meanwhile
+            if time.time() > deadline:
+                raise TimeoutError(f"{lock} stayed locked")
+            time.sleep(0.02)
+    try:
+        yield
+    finally:
+        lock.unlink(missing_ok=True)
+
+
+def modify(path, fn):
+    """Read a job file, let fn change the dict in place, write it back: all under the file's lock."""
+    with locked(path):
+        d = read(path)
+        fn(d)
+        write(path, d)
+        return d
 
 
 def job_process(pid, jid=None):
@@ -85,10 +125,7 @@ class Job:
         self.lock_path = None
 
     def update(self, **kv):
-        d = read(self.path)
-        d.update(kv)
-        write(self.path, d)
-        return d
+        return modify(self.path, lambda d: d.update(kv))
 
     def say(self, msg):
         self.log.write(f"[{datetime.now():%H:%M:%S}] {msg}\n")

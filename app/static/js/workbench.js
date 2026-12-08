@@ -22,6 +22,25 @@ const WB = (() => {
       return api(url, {...body, confirm: c.type ? r : c.token}, method);
     }
   }
+  // One notice line at the top of the page instead of alert(): errors of actions, and the connection state.
+  // A sticky notice (key) stays until cleared with the same key; others fade after a while.
+  function notice(msg, key) {
+    let box = document.getElementById('wb-notice');
+    if (!box) {
+      box = document.createElement('div');
+      box.id = 'wb-notice';
+      box.className = 'wb-notice';
+      box.addEventListener('click', () => { if (!box.dataset.key) box.hidden = true; });
+      document.body.appendChild(box);
+    }
+    if (msg == null) { if (box.dataset.key === key) { box.hidden = true; delete box.dataset.key; } return; }
+    if (box.dataset.key && !key) return;            // a lost connection stays visible over action errors
+    box.textContent = msg;
+    box.hidden = false;
+    if (key) box.dataset.key = key; else delete box.dataset.key;
+    clearTimeout(box._t);
+    if (!key) box._t = setTimeout(() => { box.hidden = true; }, 12000);
+  }
   const fmt = t => t ? String(t).replace('T', ' ') : '';
   const badge = s => `<span class="badge ${esc(s)}">${esc(s)}</span>`;
 
@@ -154,7 +173,7 @@ const WB = (() => {
     $('#inv-delete').onclick = async () => {
       $('#inv-delete').disabled = true;
       try { if (await apiC(base, {}, 'DELETE')) location.href = '/investigations'; }
-      catch (e) { alert(e.message); }
+      catch (e) { notice(e.message); }
       $('#inv-delete').disabled = false;
     };
 
@@ -207,7 +226,7 @@ const WB = (() => {
       .then(ok => { $('#em-run').disabled = false; $('#em-run').textContent = 'Search and map'; if (ok) $('#em-values').value = ''; });
     $('#em-auth').onclick = async () => {
       $('#em-auth').disabled = true;
-      try { await api(`${base}/entities/auth`, {}); refresh(); } catch (err) { alert(err.message); }
+      try { await api(`${base}/entities/auth`, {}); refresh(); } catch (err) { notice(err.message); }
       $('#em-auth').disabled = false;
     };
     async function unmap(values, btn) {
@@ -304,7 +323,7 @@ const WB = (() => {
         if (!set.has(k) && !fullLists.has(job + ':' + which)) {        // fetch the whole list once
           const btn = mo || hi; btn.disabled = true;
           try { fullLists.set(job + ':' + which, await api(`${base}/network/${job}/findings/${which}`)); }
-          catch (err) { alert(err.message); btn.disabled = false; return; }
+          catch (err) { notice(err.message); btn.disabled = false; return; }
         }
         set.has(k) ? set.delete(k) : set.add(k); force = true; render(last); return;
       }
@@ -313,14 +332,14 @@ const WB = (() => {
         const v = prompt(`Hide from the findings of every investigation.\n\nBlocklist entry (edit it if needed):\n` +
           `  example.org = the domain and its subdomains · 1.2.3.0/24 = addresses · =value = this exact value`, entry);
         if (!v || !v.trim()) return;
-        try { await api('/api/blocklist/add', {entry: v.trim()}); force = true; refresh(); } catch (err) { alert(err.message); }
+        try { await api('/api/blocklist/add', {entry: v.trim()}); force = true; refresh(); } catch (err) { notice(err.message); }
         return;
       }
       const ra = e.target.closest('[data-reanalyse]');
       if (ra) {
         ra.disabled = true;
         try { await apiC(`${base}/network/${ra.dataset.reanalyse}/reanalyze`, {}); refresh(); }
-        catch (err) { alert(err.message); }
+        catch (err) { notice(err.message); }
         ra.disabled = false;
         return;
       }
@@ -378,7 +397,7 @@ const WB = (() => {
       const a = e.target.closest('[data-act]');
       if (!a) return;
       a.disabled = true;
-      try { await apiC(`${base}/jobs/${a.dataset.j}/${a.dataset.act}`, {}); } catch (err) { alert(err.message); }
+      try { await apiC(`${base}/jobs/${a.dataset.j}/${a.dataset.act}`, {}); } catch (err) { notice(err.message); }
       a.disabled = false; force = true; refresh();
     });
 
@@ -450,9 +469,17 @@ const WB = (() => {
         // full logs for the open ones
         await Promise.all(inv.jobs.filter(j => openLogs.has(j.id)).map(async j => { j.log = await api(`${base}/jobs/${j.id}/log?tail=400`); }));
         render(inv);
-      } catch (e) { /* keep last view */ }
+        lastOk = new Date();
+        notice(null, 'conn');
+      } catch (e) {
+        // keep the last view, but say it is no longer current
+        const when = lastOk ? ` (last update ${lastOk.toLocaleTimeString()})` : '';
+        notice(e.status ? `Voyager answered ${e.message}${when}; retrying.` :
+               `Voyager can't be reached${when}; is it still running? Retrying.`, 'conn');
+      }
       finally { busy = false; }
     }
+    let lastOk = null;
     // Every refresh reads each job's state on the server: often while something runs, rarely when nothing
     // does, never while the tab is hidden (it catches up as soon as it is shown again).
     const ACTIVE = new Set(['running', 'waiting', 'queued']);

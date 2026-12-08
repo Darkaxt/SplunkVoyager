@@ -32,13 +32,16 @@ def _now():
 
 
 def _read(p, default=None):
-    for _ in range(10):
+    """A JSON state file, or default. Files are only ever replaced whole, so a failed read is a file being
+    replaced at that instant (Windows): one quick second try, no sleeping loop on the request path."""
+    for attempt in range(2):
         try:
             return json.loads(Path(p).read_text(encoding="utf-8"))
         except FileNotFoundError:
             return default
         except (OSError, ValueError):
-            time.sleep(0.1)
+            if attempt == 0:
+                time.sleep(0.05)
     return default
 
 
@@ -53,7 +56,14 @@ def _write(p, data):
             return
         except PermissionError:
             time.sleep(0.25)
-    p.write_text(tmp.read_text(encoding="utf-8"), encoding="utf-8")
+    tmp.unlink(missing_ok=True)      # never write over the file in place (a reader would see it half written)
+    raise PermissionError(f"could not replace {p}: the file stayed in use")
+
+
+def _modify_job(jd, fn):
+    """Change a job's job.json under the lock the runner uses too."""
+    import jobrun
+    return jobrun.modify(Path(jd) / "job.json", fn)
 
 
 def slugify(name):
@@ -415,10 +425,12 @@ def start_job(slug, jid):
     st = job_status(inv_dir(slug), jid, tail=0)
     if st["status"] in ("running", "waiting"):
         raise RuntimeError("job is already running")
-    job = _read(jd / "job.json")
-    _refresh_analysis_steps(inv_dir(slug), job)
-    job.update(status="queued", error=None)
-    _write(jd / "job.json", job)
+    d = inv_dir(slug)
+
+    def queue(job):
+        _refresh_analysis_steps(d, job)
+        job.update(status="queued", error=None)
+    _modify_job(jd, queue)
     _spawn(jd)
     return jid
 
@@ -474,10 +486,17 @@ def stop_job(slug, jid):
             psutil.wait_procs(kids + [p], timeout=10)
         except Exception as e:  # already gone
             logger.info(f"stop {jid}: {e}")
-    job = _read(jd / "job.json", {})
-    if job.get("status") in ("running", "waiting", "queued"):
-        job.update(status="stopped", pid=None, ended=_now())
-        _write(jd / "job.json", job)
+    def stopped(job):
+        if job.get("status") in ("running", "waiting", "queued"):
+            job.update(status="stopped", pid=None, ended=_now())
+    job = _modify_job(jd, stopped) if (jd / "job.json").is_file() else {}
+    if pid:
+        _release_locks(jd.parent.parent, pid)
+        try:
+            with open(jd / "log.txt", "a", encoding="utf-8") as fh:
+                fh.write(f"[{datetime.now():%H:%M:%S}] Stopped.\n")
+        except OSError:
+            pass
     # cancel the Splunk searches the stopped export had running (they'd otherwise run on until they expire)
     sids = []
     st = (job.get("steps") or [{}])[min(job.get("step", 0), max(len(job.get("steps") or [1]) - 1, 0))]
@@ -494,6 +513,17 @@ def stop_job(slug, jid):
         subprocess.Popen([sys.executable, str(ROOT / "splunk_export.py"), "delete", *sids, "--verify-minutes", "2"], **kw)
         logger.info(f"stop {jid}: cancelling {len(sids)} Splunk search(es)")
     return jid
+
+
+def _release_locks(d, pid):
+    """Investigation locks still held by a runner that was just terminated. On Windows terminate() is a hard
+    kill: the runner's own cleanup never runs, and its lock would wait for the stale-lock check of the next job."""
+    for lk in Path(d).glob(".*.lock"):
+        try:
+            if lk.read_text().split()[0] == str(pid):
+                lk.unlink()
+        except (OSError, IndexError):
+            pass
 
 
 def delete_job(slug, jid):
@@ -629,9 +659,7 @@ def start_network(slug, base, extract="", fields=None, earliest=None, latest=Non
         {"name": "Merge time windows", "argv": [PY, str(ROOT / "network_feed.py"), "merge", str(nd / "export"),
                                                 "-o", str(nd / "requests.jsonl.gz")]},
     ] + _analysis_steps(nd, f"Attack map · {title}", low_memory)
-    job = _read(d / "jobs" / jid / "job.json")
-    job["steps"] = steps
-    _write(d / "jobs" / jid / "job.json", job)
+    _modify_job(d / "jobs" / jid, lambda job: job.update(steps=steps))
     _spawn(d / "jobs" / jid)
     return jid
 

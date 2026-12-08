@@ -377,16 +377,36 @@ RING_TABLES = ("res", "res_pay", "src_node", "site_node", "node_fig", "act_ip_si
 
 def update(path, log=None):
     """Add what a newer Voyager needs to an existing store (no rebuild): resources, groupings, ring figures."""
+    import shutil
     log = log or (lambda m: print(m, file=sys.stderr, flush=True))
-    db = sqlite3.connect(path)
-    db.executescript("PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF; PRAGMA cache_size=-262144;")
-    t0 = time.time()
-    resources(db, log)
-    groupings(db, log)
-    ring(db, log)
-    db.execute("INSERT OR REPLACE INTO meta VALUES ('ring', ?)", (json.dumps({"version": VERSION}),))
-    db.commit()
+    path = Path(path)
+    # Work on a copy, swapped in at the end: without a journal (fast), a crash or a kill in the middle would
+    # otherwise leave the only store half updated, and the map pages would read it while it changes.
+    tmp = Path(str(path) + ".update.tmp")
+    tmp.unlink(missing_ok=True)
+    shutil.copyfile(path, tmp)
+    db = sqlite3.connect(tmp)
+    try:
+        db.executescript("PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF; PRAGMA cache_size=-262144;")
+        t0 = time.time()
+        resources(db, log)
+        groupings(db, log)
+        ring(db, log)
+        db.execute("INSERT OR REPLACE INTO meta VALUES ('ring', ?)", (json.dumps({"version": VERSION}),))
+        db.commit()
+    except BaseException:
+        db.close()
+        tmp.unlink(missing_ok=True)      # the store is left as it was
+        raise
     db.close()
+    for _ in range(120):                 # Windows: a map page may have the store open for a moment
+        try:
+            os.replace(tmp, path)
+            break
+        except PermissionError:
+            time.sleep(0.5)
+    else:
+        raise PermissionError(f"could not replace {path}: it stayed open (updated copy kept as {tmp})")
     log(f"Store updated in {(time.time() - t0) / 60:,.1f} min")
 
 
