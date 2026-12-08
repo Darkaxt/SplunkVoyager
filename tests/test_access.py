@@ -24,6 +24,9 @@ class AccessTokenTest(unittest.TestCase):
         for k in ("SPLUNK_BASE", "SPLUNK_LOCALE", "SPLUNK_APP", "VOYAGER_URL"):
             os.environ.pop(k, None)
         voyager_settings.save({"instances": [{"name": "prod", "base": SPLUNK}]})
+        from app.models import database as _db
+        from app.services import session as _sess
+        cls._paths = (_db.DB_PATH, _sess.COOKIE_DIR)   # create_app(data_dir) points them into the temp dir
         from app import create_app
         cls.create_app = staticmethod(create_app)
         cls.app = create_app(data_dir=cls.tmp.name)
@@ -31,6 +34,9 @@ class AccessTokenTest(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
+        from app.models import database as _db
+        from app.services import session as _sess
+        _db.DB_PATH, _sess.COOKIE_DIR = cls._paths
         cls.vs.SETTINGS_PATH = cls._orig
         cls.tmp.cleanup()
 

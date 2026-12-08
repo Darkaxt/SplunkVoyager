@@ -332,6 +332,12 @@ def create_app(data_dir=None, host=HOST):
                 template_folder='templates')
 
     app.config['SECRET_KEY'] = SECRET_KEY
+    if data_dir:   # everything the app keeps (token, database, cookie files) goes under data_dir
+        from app.models import database
+        from app.services import session as session_service
+        database.DB_PATH = os.path.join(data_dir, os.path.basename(database.DB_PATH))
+        session_service.COOKIE_DIR = os.path.join(data_dir, "cookies")
+        os.makedirs(session_service.COOKIE_DIR, exist_ok=True)
     install_origin_guard(app, host)
     token = load_or_create_token(data_dir or DATA_DIR)
     if host not in LOOPBACK_HOSTS and not token:
