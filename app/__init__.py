@@ -262,6 +262,15 @@ TOKEN_HEADER = "X-Voyager-Token"
 TOKEN_COOKIE = "voyager_token"
 
 
+def _cookie_name():
+    """The token cookie's name for this server: browsers keep cookies per host, not per port, so two Voyager
+    instances on localhost (8080 and 8081, each with its own token) would overwrite one another's cookie under one
+    name, and every API call of the other instance would then be refused as 'access token missing'."""
+    host = request.host or ""
+    port = host.rsplit(":", 1)[1] if ":" in host and not host.endswith("]") else ""
+    return f"{TOKEN_COOKIE}_{port}" if port.isdigit() else TOKEN_COOKIE
+
+
 def load_or_create_token(data_dir):
     """The per-install access token: made once on first start and kept in data/access_token."""
     path = os.path.join(data_dir, TOKEN_FILE)
@@ -302,7 +311,7 @@ def install_access_token(app, token, host=HOST):
         if request.method == "OPTIONS" or request.path.startswith("/static/"):
             return None     # CORS preflight (answered by the origin guard) and static files carry no data
         sent = request.headers.get(TOKEN_HEADER)
-        if _ok(sent) or _ok(request.cookies.get(TOKEN_COOKIE)):
+        if _ok(sent) or _ok(request.cookies.get(_cookie_name())) or _ok(request.cookies.get(TOKEN_COOKIE)):
             return None
         page = request.method in ("GET", "HEAD") and not request.path.startswith("/api/") \
             and request.path != "/voyager.user.js"
@@ -324,8 +333,8 @@ def install_access_token(app, token, host=HOST):
     @app.after_request
     def _hand_out_cookie(resp):
         if request.method == "GET" and not request.path.startswith(("/static/", "/api/")) \
-                and request.cookies.get(TOKEN_COOKIE) != token and resp.status_code < 400:
-            resp.set_cookie(TOKEN_COOKIE, token, httponly=True, samesite="Strict", path="/")
+                and request.cookies.get(_cookie_name()) != token and resp.status_code < 400:
+            resp.set_cookie(_cookie_name(), token, httponly=True, samesite="Strict", path="/")
         return resp
 
 
