@@ -82,11 +82,11 @@ def table(rows, top):
     out.append(f"{'SOURCE':<{w_s}}  {'DESTINATION':<{w_d}}  {'BAD PWD':>7} {'LOCKED':>6} {'OTHER':>6} {'OK':>6}  "
                f"{'FIRST FAILURE (UTC)':<19}  {'LAST FAILURE (UTC)':<19}  ACCOUNTS (failures)")
     for (s, d), x in rows[:top]:
-        acc = ", ".join(f"{a} {n}" for a, n in x["accounts"].most_common(4)) + (f", +{len(x['accounts']) - 4} more" if len(x["accounts"]) > 4 else "")
-        out.append(f"{s[:w_s]:<{w_s}}  {d[:w_d]:<{w_d}}  {x['n']['invalid credentials']:>7,} {x['n']['locked']:>6,} "
+        acc = ", ".join(f"{a} {n}" for a, n in x["accounts"].most_common())
+        out.append(f"{s:<{w_s}}  {d:<{w_d}}  {x['n']['invalid credentials']:>7,} {x['n']['locked']:>6,} "
                    f"{x['n']['expired'] + x['n']['other failure']:>6,} {x['n']['success']:>6,}  "
                    f"{aa.utc(x['first']):<19}  {aa.utc(x['last']):<19}  {acc}")
-    if len(rows) > top:
+    if top is not None and len(rows) > top:
         out.append(f"... {len(rows) - top} more (use --top)")
     return "\n".join(out)
 
@@ -96,7 +96,7 @@ def main():
     ap.add_argument("case", help="investigation folder (or its entities folder)")
     ap.add_argument("systems", nargs="*", help="systems to place: name or address, or any part of it "
                                                "(default: the values the entity mapper searched)")
-    ap.add_argument("--top", type=int, default=25, help="rows per table (default 25)")
+    ap.add_argument("--top", type=int, default=None, help="rows per table, the most failures first (default: all)")
     ap.add_argument("--min", type=int, default=1, help="hide directions with fewer failures (default 1)")
     a = ap.parse_args()
     systems = a.systems
@@ -146,7 +146,7 @@ def main():
         for _, x in {k: x for k, x in sent + recv}.items():      # a pair from the system to itself once
             codes.update(x["codes"])
         if codes:
-            print("\n  Codes: " + " · ".join(f"{c} ×{n:,}" for c, n in codes.most_common(6)))
+            print("\n  Codes: " + " · ".join(f"{c} ×{n:,}" for c, n in codes.most_common()))
 
 
 if __name__ == "__main__":

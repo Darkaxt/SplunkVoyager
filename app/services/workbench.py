@@ -357,7 +357,7 @@ def impact(slug, action, jid=None, values=None, earliest=None, latest=None):
         else:
             size = sum(_du(p)[0] for p in dirs)
             files = sum(_du(p)[1] for p in dirs)
-            what = ", ".join(s["value"] for s in gone[:10]) + (f" and {len(gone) - 10} more" if len(gone) > 10 else "")
+            what = ", ".join(s["value"] for s in gone)
         lines = [f"{what}: {_human(size)} in {files:,} files of Splunk results are removed"
                  + (", with the graph and the auth report." if values is None else
                     ". The graph and the auth report are removed and the graph is rebuilt from the values that stay."
@@ -376,7 +376,7 @@ def impact(slug, action, jid=None, values=None, earliest=None, latest=None):
         if not hit:
             return None
         lines = []
-        for s_ in hit[:20]:
+        for s_ in hit:
             if s_.get("group"):
                 lines.append(f"{s_['value']}: {s_.get('earliest')} → {s_.get('latest')} becomes {earliest} → {latest}; "
                              "it is searched again (its earlier results are shared with the values searched with it "
@@ -385,8 +385,6 @@ def impact(slug, action, jid=None, values=None, earliest=None, latest=None):
             size, _ = _du(ed / "seeds" / s_.get("slug", "-"))
             lines.append(f"{s_['value']}: {s_.get('earliest')} → {s_.get('latest')} becomes {earliest} → {latest}; "
                          f"its earlier results ({_human(size)}) are removed and searched again.")
-        if len(hit) > 20:
-            lines.append(f"… and {len(hit) - 20} more.")
         return {"title": f"Replace the earlier search of {len(hit)} mapped value(s)?", "token": "reset:" + ",".join(sorted(s_["value"] for s_ in hit)),
                 "label": "Replace and search again", "lines": lines}
     raise ValueError(f"unknown action {action}")
