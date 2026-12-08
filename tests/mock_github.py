@@ -16,7 +16,7 @@ STATE = {}
 def reset(proxy_auth=None):
     """proxy_auth: (user, password) the proxy demands, or None for no proxy check."""
     STATE.clear()
-    STATE.update(issues={}, requests=[], proxy_auth=proxy_auth, rate_limit=[], fail=None, next=1)
+    STATE.update(issues={}, requests=[], proxy_auth=proxy_auth, rate_limit=[], fail=None, fail_comments=None, next=1)
 
 
 def add_issue(title, body):
@@ -78,6 +78,10 @@ class H(BaseHTTPRequestHandler):
         if method == "POST" and m:
             if len(body["body"]) > 65536:
                 return self.reply(422, {"message": "body is too long"})
+            if int(m.group(1)) not in STATE["issues"]:
+                return self.reply(404, {"message": "Not Found"})                    # a deleted issue
+            if STATE["fail_comments"]:
+                return self.reply(STATE["fail_comments"], {"message": "comment failed"})
             STATE["issues"][int(m.group(1))]["comments"].append(body["body"])
             return self.reply(201, {"id": len(STATE["issues"][int(m.group(1))]["comments"])})
         if method == "GET" and re.fullmatch(r"/repos/[^/]+/[^/]+", path):

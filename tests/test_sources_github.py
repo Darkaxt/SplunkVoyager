@@ -133,6 +133,49 @@ class PostTest(unittest.TestCase):
             self.assertNotIn(s, text)
         self.assertTrue(all("Bearer" not in r["path"] + r["query"] for r in mock_github.STATE["requests"]))
 
+    def test_deleted_issue_recreated_not_blocking(self):
+        ps, _ = self.queue("j")
+        github.post_pending(self.st, self.gh())
+        mock_github.STATE["issues"].clear()                                     # someone deleted the issue
+        _, eid = self.queue("j", "changed")
+        _, other = self.queue("k")
+        counts = github.post_pending(self.st, self.gh(), pause_s=0)
+        self.assertEqual(counts["posted"], 2)
+        self.assertEqual(self.st.entry(eid)["status"], "posted")
+        self.assertEqual(self.st.entry(other)["status"], "posted")
+        self.assertEqual(len(mock_github.STATE["issues"]), 2)
+        self.assertEqual(self.st.issue_of(ps), self.st.entry(eid)["issue"])
+
+    def test_partial_post_no_duplicate_issue(self):
+        long = chr(10).join(f"| `key{i}` | {i} |" for i in range(6000))
+        _, eid = self.queue("l", long)
+        mock_github.STATE["fail_comments"] = 500                                 # the issue is made, a comment fails
+        self.assertEqual(github.post_pending(self.st, self.gh())["posted"], 0)
+        self.assertEqual(self.st.entry(eid)["status"], "pending")
+        mock_github.STATE["fail_comments"] = None
+        mock_github.STATE["requests"].clear()
+        self.assertEqual(github.post_pending(self.st, self.gh())["posted"], 1)
+        self.assertEqual(len(mock_github.STATE["issues"]), 1)
+        self.assertFalse([r for r in mock_github.STATE["requests"] if r["path"] == "/search/issues"])
+
+    def test_newer_shape_during_post_stays_pending(self):
+        ps, eid = self.queue("m")
+        gh = self.gh()
+        real = gh.create_issue
+
+        def create_then_refresh(title, body):
+            n = real(title, body)
+            self.queue("m", "newer shape")                                     # a job refreshes the entry meanwhile
+            return n
+        gh.create_issue = create_then_refresh
+        github.post_pending(self.st, gh)
+        e = self.st.entry(eid)
+        self.assertEqual(e["status"], "pending")
+        self.assertIn("newer shape", e["body"])
+        github.post_pending(self.st, self.gh())                                 # the next run sends it as a comment
+        (issue,) = mock_github.STATE["issues"].values()
+        self.assertIn("newer shape", issue["comments"][-1])
+
 
 class JobPostTest(unittest.TestCase):
     """The structure job posts after writing the outbox only when asked to; a failed post leaves it done."""

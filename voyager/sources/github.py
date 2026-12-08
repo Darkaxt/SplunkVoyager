@@ -154,16 +154,29 @@ def post_pending(store, gh: GitHub, pause_s: float = 10, log=None) -> dict:
         try:
             number = store.issue_of(ps) or gh.find_issue(f"splunktego:{ps}")
             parts = split_body(body)
+            if number is not None:
+                try:
+                    gh.comment(number, parts[0])
+                    parts = parts[1:]
+                except PostError as x:
+                    if x.status not in (404, 410):
+                        raise
+                    store.forget_issue(ps, number)                 # deleted on GitHub: make a new one
+                    log(f"{ps}: issue #{number} is gone; making a new issue")
+                    number = None
             if number is None:
                 if created and pause_s:
                     gh.sleep(pause_s)
                 number = gh.create_issue(f"Source {ps}", parts[0])
+                store.set_issue(e["id"], number)                   # before the comments: a retry reuses it
                 created, parts = True, parts[1:]
             for p in parts:
                 gh.comment(number, p)
-            store.set_status(e["id"], "posted", issue=number)
-            counts["posted"] += 1
-            log(f"{ps}: posted to issue #{number}")
+            if store.mark_posted(e["id"], body, number):
+                counts["posted"] += 1
+                log(f"{ps}: posted to issue #{number}")
+            else:
+                log(f"{ps}: posted to issue #{number}; a newer shape arrived meanwhile and waits for the next run")
         except PostError as x:
             store.set_status(e["id"], "pending", x.category, issue=number)
             counts["failed"] += 1
