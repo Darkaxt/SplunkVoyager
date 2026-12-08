@@ -159,13 +159,45 @@ architecture, so they come last.
 
 | Stage | Status | Satisfied | Blockers | Tracked deferrals | Evidence |
 | --- | --- | --- | --- | --- | --- |
-| 1 | ACTIVE | | | | |
+| 1 | COMPLETE (2026-12-08) | R1-R9 | 0 | 0 | See "Stage 1 evidence" below |
 | 2 | planned | | | | |
 | 3 | planned | | | | |
 | 4 | planned | | | | |
 | 5 | planned | | | | |
 | 6 | planned | | | | |
 | 7 | planned | | | | |
+
+### Stage 1 evidence (2026-12-08)
+
+- Tests: R1 and R7 in `tests/test_app_db.py` (WAL, concurrent writers, forced and locked write failures,
+  atomic cookie replace, partial results). R2 and R3 in `tests/test_export_reliability.py` (expiry beyond
+  `max_attempts`, the expiry cap, a crash between create and save, a fatal 400, a refused cancel kept until it
+  goes through). R4-R6 and R8 in `tests/test_job_state.py` (concurrent job.json changes, a killed lock holder,
+  stop of a runner killed mid-change, no in-place write fallback, no sleep loop on a torn read, store update on
+  a copy).
+- Full suite: 179 passed (pipeline-gate ticket 15ae31a5, 2:51). One earlier full run failed once:
+  `test_gui_jobs` hit its 120 s wait while the host was at about 60% CPU from other work. The test passed alone
+  (77 s) and in the next two full runs.
+- R9 in the real UI: an isolated instance (scratch data paths, no Splunk) in Chrome. An empty base search
+  reports inline. With the server stopped, the banner reads "Voyager can't be reached (last update ...)". The
+  check found that the notice box showed empty while connected; fixed and rechecked.
+- Review (one agent over 7e7fe0f..HEAD). Fixed:
+  - The lock-file takeover could hand one lock to two owners. Locks are now operating-system locks on a held
+    file (msvcrt/flock), freed when the holder dies. This also removes the 30 s wait after Stop kills a runner
+    mid-change.
+  - A refused cancel of a leftover job lost its marker.
+  - One session's database error stopped the restore of the others at start.
+  - Web writes shared one temp file name, and `update_investigation` was not locked.
+- Refactoring assessment: the duplicated JSON state helpers in `jobrun.py` and `app/services/workbench.py`
+  belong to A2 (Stage 3). No other consolidation is needed.
+- Known residuals, accepted as rare:
+  - A SIGBREAK that arrives while the runner itself is inside a job.json change makes its stop handler wait for
+    its own lock and fail. The job then shows as interrupted, not stopped. On Windows, Stop is a hard kill, so
+    the handler doesn't run.
+  - If both the final status write and the mark-failed write of a query fail, the query stays "running" until
+    startup recovery.
+- Upgrade note for Release 1: runners started before the update still use the old lock files. Let running jobs
+  finish, or restart them, after updating.
 
 Already shipped to main before this program (2026-12-08, 6a299e8 and a378b40): the Host check against DNS
 rebinding, no cookies in API answers, one cookie file, the refresh crash, short-download notes, the zip handle
