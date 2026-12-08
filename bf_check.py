@@ -15,10 +15,13 @@ import argparse
 import json
 import re
 import sys
+import textwrap
 from pathlib import Path
 from collections import Counter, defaultdict
 
 import auth_analysis as aa
+
+ACC_WIDTH = 100                  # the accounts column wraps onto indented lines past this width
 
 FAIL = ("invalid credentials", "locked", "expired", "other failure")
 
@@ -82,10 +85,12 @@ def table(rows, top):
     out.append(f"{'SOURCE':<{w_s}}  {'DESTINATION':<{w_d}}  {'BAD PWD':>7} {'LOCKED':>6} {'OTHER':>6} {'OK':>6}  "
                f"{'FIRST FAILURE (UTC)':<19}  {'LAST FAILURE (UTC)':<19}  ACCOUNTS (failures)")
     for (s, d), x in rows[:top]:
-        acc = ", ".join(f"{a} {n}" for a, n in x["accounts"].most_common())
+        acc = textwrap.wrap(", ".join(f"{a} {n}" for a, n in x["accounts"].most_common()), ACC_WIDTH,
+                            break_long_words=False, break_on_hyphens=False) or [""]
         out.append(f"{s:<{w_s}}  {d:<{w_d}}  {x['n']['invalid credentials']:>7,} {x['n']['locked']:>6,} "
                    f"{x['n']['expired'] + x['n']['other failure']:>6,} {x['n']['success']:>6,}  "
-                   f"{aa.utc(x['first']):<19}  {aa.utc(x['last']):<19}  {acc}")
+                   f"{aa.utc(x['first']):<19}  {aa.utc(x['last']):<19}  {acc[0]}")
+        out.extend("    " + a for a in acc[1:])            # every account, on indented lines
     if top is not None and len(rows) > top:
         out.append(f"... {len(rows) - top} more (use --top)")
     return "\n".join(out)

@@ -71,8 +71,8 @@ class ConfirmationNoCapsTest(unittest.TestCase):
         with unittest.mock.patch.object(wb, "INV_ROOT", root):
             imp = wb.impact("c", "delete_entities", values=vals)
         for v in vals:
-            self.assertIn(v, imp["lines"][0])
-        self.assertNotIn("more", imp["lines"][0])
+            self.assertIn(v, imp["lines"][-1])
+        self.assertNotIn("more", imp["lines"][-1])
 
     def test_reset_range_line_per_value(self):
         root, vals = self.case(21, earliest="-7d", latest="now")

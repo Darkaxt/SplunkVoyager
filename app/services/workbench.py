@@ -357,7 +357,7 @@ def impact(slug, action, jid=None, values=None, earliest=None, latest=None):
         else:
             size = sum(_du(p)[0] for p in dirs)
             files = sum(_du(p)[1] for p in dirs)
-            what = ", ".join(s["value"] for s in gone)
+            what = f"{len(gone)} mapped value(s)"
         lines = [f"{what}: {_human(size)} in {files:,} files of Splunk results are removed"
                  + (", with the graph and the auth report." if values is None else
                     ". The graph and the auth report are removed and the graph is rebuilt from the values that stay."
@@ -366,6 +366,8 @@ def impact(slug, action, jid=None, values=None, earliest=None, latest=None):
             lines.append(f"{len(kept)} search folder(s) are shared with values that stay: they are kept, and the "
                          "removed values' events in them are no longer used.")
         lines.append("Getting them back means searching Splunk again. This cannot be undone.")
+        if values is not None:
+            lines.append("The values: " + ", ".join(s["value"] for s in gone))
         return {"title": f"Remove {len(gone)} mapped value(s) and their results?", "type": "delete", "token": "delete",
                 "label": "Remove", "lines": lines}
     if action == "reset_range":
