@@ -30,7 +30,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import exportfiles
-from htmlsafe import json_for_script
+from htmlsafe import write_json_for_script
 
 ORA = {0: "success", 1017: "invalid username/password", 28000: "account locked", 28001: "password expired",
        28002: "success, password will expire", 1045: "user lacks CREATE SESSION privilege", 1005: "null password given",
@@ -463,12 +463,30 @@ def write_csv(events, path):
             w.writerow([utc(e["t"])] + [e.get(c, "") for c in cols[1:]])
 
 
-def render(facts, stats, title):
-    tpl = (Path(__file__).with_name("auth_report_template.html")).read_text(encoding="utf-8")
+def _report(fh, facts, stats, title):
+    """The report into fh, its data streamed (N6: a report of every event is never held whole in memory)."""
+    head, tail = (Path(__file__).with_name("auth_report_template.html")).read_text(encoding="utf-8").split("__DATA__", 1)
     data = {"title": title, "generated": utc(time.time()), "facts": facts,
             "stats": {k: v for k, v in stats.items()}, "ora": {str(k): v for k, v in ORA.items()}}
-    blob = json_for_script(data, default=str)
-    return tpl.replace("__TITLE__", html.escape(title)).replace("__DATA__", blob)
+    t = html.escape(title)
+    fh.write(head.replace("__TITLE__", t))
+    write_json_for_script(fh, data, default=str)
+    fh.write(tail.replace("__TITLE__", t))
+
+
+def render(facts, stats, title):
+    import io
+    buf = io.StringIO()
+    _report(buf, facts, stats, title)
+    return buf.getvalue()
+
+
+def write_report(out, facts, stats, title):
+    out = Path(out)
+    tmp = out.with_name(out.name + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as fh:
+        _report(fh, facts, stats, title)
+    tmp.replace(out)
 
 
 def main():
@@ -484,9 +502,7 @@ def main():
     facts = analyse(events)
     out = Path(a.output) if a.output else ed / "auth_report.html"
     write_csv(events, out.with_name("auth_events.csv"))
-    tmp = out.with_name(out.name + ".tmp")
-    tmp.write_text(render(facts, stats, a.title), encoding="utf-8")
-    tmp.replace(out)
+    write_report(out, facts, stats, a.title)
     t = facts["totals"]
     log(f"{facts['logons']:,} logon attempts ({', '.join(f'{k} {v:,}' for k, v in sorted(t.items()))}), "
         f"{len(facts['accounts'])} account/target pairs, {len(facts['sources'])} sources, "
