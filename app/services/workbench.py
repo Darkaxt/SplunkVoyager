@@ -651,7 +651,7 @@ def start_network(slug, base, extract="", fields=None, earliest=None, latest=Non
         # splunk_export.py: --base/--locale are global options (before "run"), the rest belong to "run"
         {"name": "Splunk export", "argv": [PY, str(ROOT / "splunk_export.py")] + common[:4] + [
                                            "run", "@" + str(nd / "query.spl"),
-                                           "--earliest", earliest, "--latest", latest, "--chunk", chunk,
+                                           f"--earliest={earliest}", f"--latest={latest}", "--chunk", chunk,
                                            "--out-dir", str(nd / "export"), "-f", "jsonl"] + common[4:],
          "progress": [str(nd / "export" / "manifest.json")]},
         {"name": "Merge time windows", "argv": [PY, str(ROOT / "network_feed.py"), "merge", str(nd / "export"),
@@ -788,10 +788,10 @@ def start_entities(slug, values, earliest=None, latest=None, include="", max_eve
     common = _common_export_args(d)
     # all the values in one search (and one raw pull per index/sourcetype), each event tagged in Splunk with
     # the values it matches and stored once
-    argv = [PY, str(ROOT / "pivot_graph.py"), "seeds", str(ed), "--earliest", earliest, "--latest", latest,
+    argv = [PY, str(ROOT / "pivot_graph.py"), "seeds", str(ed), f"--earliest={earliest}", f"--latest={latest}",
             "--max-events", str(int(max_events))] + common
     if include.strip():
-        argv += ["--include", include.strip()]
+        argv += [f"--include={include.strip()}"]
     if reset_range:
         argv.append("--reset-range")   # a value already mapped with another range is searched again
     # values come from the logs: after "--" a value such as "--base-search=... | delete" stays a value

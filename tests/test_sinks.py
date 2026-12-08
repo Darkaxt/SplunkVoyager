@@ -136,6 +136,26 @@ class SplQuotingTest(unittest.TestCase):
         self.assertIsNone(seen["base_search"])
         self.assertEqual(seen["earliest"], "1792454400")
 
+    def test_relative_times_are_not_options(self):
+        """Splunk relative times start with "-" (-7d@d): passed as --earliest=VALUE they still parse as values."""
+        from app.services import workbench as wb
+        import pivot_graph as pg
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            inv = root / "case-1"
+            (inv / "jobs").mkdir(parents=True)
+            (inv / "investigation.json").write_text(json.dumps({"slug": "case-1"}))
+            with unittest.mock.patch.object(wb, "INV_ROOT", root), unittest.mock.patch.object(wb, "_spawn"), \
+                    unittest.mock.patch.object(wb, "_instance", return_value={"base": "https://s", "locale": "en-US"}):
+                jid = wb.start_entities("case-1", ["198.51.100.23"], earliest="-7d@d", latest="-1h", include="-x")
+            argv = json.loads((inv / "jobs" / jid / "job.json").read_text())["steps"][0]["argv"]
+        seen = {}
+        with unittest.mock.patch.object(pg, "cmd_seeds", lambda a: seen.update(vars(a))), \
+                unittest.mock.patch.object(sys, "argv", ["pivot_graph.py"] + argv[2:]):
+            pg.main()
+        self.assertEqual((seen["earliest"], seen["latest"], seen["include"]), ("-7d@d", "-1h", ["-x"]))
+        self.assertEqual(seen["iocs"], ["198.51.100.23"])
+
 
 class RouteTest(unittest.TestCase):
     @classmethod
