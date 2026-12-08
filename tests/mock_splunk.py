@@ -109,7 +109,9 @@ def iso(t):
 
 
 def run(search, e, l):
-    if re.match(r"\s*search\s+index=\*\s", search):        # Splunktego transforms: terms, or host="..." terms
+    # Splunktego transforms: terms, or host="..." terms, never a pipe (the entity mapper's searches also start
+    # with index=* but end in | stats or | eval)
+    if re.match(r"\s*search\s+index=\*\s", search) and "|" not in search:
         hosts = [re.sub(r"\\(.)", r"\1", h).lower() for h in re.findall(r'host="((?:[^"\\]|\\.)*)"', search)]
         terms = [q.lower() for q in quoted(search)]
         hit = (lambda ev: ev["host"].lower() in hosts) if hosts else (lambda ev: any(t in ev["raw"].lower() for t in terms))
