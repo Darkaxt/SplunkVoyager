@@ -47,6 +47,16 @@ class EnvelopeTest(unittest.TestCase):
                                  "hello world")
         self.assertEqual((payload, head["host"], head["program"]), ("hello world", "app01", "web"))
 
+    def test_relay_address_only_before_5424(self):
+        payload, head = envelope("192.0.2.20 1 2026-12-09T10:00:00.123Z app01 auditd - - - type=USER_LOGIN msg=x")
+        self.assertEqual((payload, head["host"], head["program"]), ("type=USER_LOGIN msg=x", "app01", "auditd"))
+
+    def test_5424_without_version_when_the_message_has_its_own_time(self):
+        payload, head = envelope("2026-12-09T10:00:00.123Z hv01 Hostd 2099 - 2026-12-09T10:00:00.120Z info x")
+        self.assertEqual((payload, head["host"], head["program"]), ("2026-12-09T10:00:00.120Z info x", "hv01",
+                                                                    "Hostd"))
+        self.assertIsNone(envelope("2026-12-09T10:00:00Z a b c d e f g 2026-12-09T10:00:00Z x")[1])
+
     def test_no_envelope(self):
         for raw in ("plain text line", events("http_combined.log")[0]["_raw"], events("win_kv.log")[0]["_raw"],
                     '{"a": 1}'):

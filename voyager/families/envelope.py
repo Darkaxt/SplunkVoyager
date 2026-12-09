@@ -9,9 +9,12 @@ from functools import lru_cache
 
 _PRI = re.compile(r"^<\d{1,3}>")
 _TS = r"(?:[A-Z][a-z]{2} +\d{1,2} \d\d:\d\d:\d\d(?:\.\d+)?|\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:?\d\d)?)"
-# A relay's time (or only its date) and its name and/or address before 5424.
-_RELAY = re.compile(rf"^(?:{_TS}|[A-Z][a-z]{{2}} +\d{{1,2}})(?: \S+){{1,2}} (?=1 \d{{4}}-)")
+# A relay's time (or only its date) and its name and/or address before 5424, or only its address.
+_RELAY = re.compile(rf"^(?:(?:{_TS}|[A-Z][a-z]{{2}} +\d{{1,2}})(?: \S+){{1,2}}|\d{{1,3}}(?:\.\d{{1,3}}){{3}}"
+                    rf"|[0-9a-fA-F]*:[0-9a-fA-F:.]+) (?=1 \d{{4}}-)")
 _5424 = re.compile(r"^1 (\S+) (\S+) (\S+) (\S+) (\S+) ")
+# 5424 without its version: an ISO time, host, app and one to three more header tokens, then the message's own time.
+_BARE = re.compile(r"^(\d{4}-\d\d-\d\dT\S+) (\S+) (\S+)((?: \S+){1,3}) (?=\d{4}-\d\d-\d\d[T ]\d\d:)")
 _3164 = re.compile(rf"^({_TS}) (\S+) ([^\s:\[\]]+)(?:\[(\d+)\])?: ?(.*)$", re.S)
 _LEVELS = frozenset("trace debug info notice warn warning error err severe fatal critical crit alert emerg".split())
 _CODE = re.compile(r"^[A-Z][a-z]\(\d{1,3}\)$")    # a level code with its priority (`In(166)`), not a host
@@ -66,6 +69,11 @@ def _once(s: str):
     if m and m.group(2).lower() not in _LEVELS and m.group(3).lower() not in _LEVELS and not _CODE.match(m.group(2)):
         t, host, prog, pid, msg = m.groups()
         return msg, {"time": t, "host": host, "program": prog, "pid": pid}
+    m = _BARE.match(s)
+    if m and m.group(2).lower() not in _LEVELS and m.group(3).lower() not in _LEVELS:
+        t, host, app, rest = m.groups()
+        pid = rest.split(None, 1)[0]
+        return s[m.end():], {"time": t, "host": host, "program": app, "pid": pid if pid.isdecimal() else None}
     return None
 
 
