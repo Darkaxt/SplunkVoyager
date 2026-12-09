@@ -11,6 +11,11 @@ from voyager.cookie_crypt import ENCRYPTS, owner_only, protect, unprotect
 BUSY_TIMEOUT = 30
 # Extra attempts for a write that still hits "database is locked" after the busy timeout.
 WRITE_ATTEMPTS = 3
+# The app database's format (PRAGMA user_version): 0 = Release 4, 1 = query rows in query_result_rows (H4).
+SCHEMA_VERSION = 1
+# Rows sent with a query's results (API answers, the execution page), and the largest page asked for.
+FIRST_PAGE = 1000
+ROWS_PAGE = 1000
 
 
 def generate_query_hash(query_text, earliest_time, latest_time):
@@ -96,6 +101,10 @@ def init_db():
         if str(mode).lower() != 'wal':
             logger.warning(f"Database journal_mode is {mode}, not WAL")
         conn.execute("PRAGMA foreign_keys = ON")
+        version = conn.execute("PRAGMA user_version").fetchone()[0]
+        if version > SCHEMA_VERSION:
+            raise RuntimeError(f"The app database was written by a newer Voyager (format {version}); "
+                               f"update Voyager to open it")
         conn.executescript('''
             CREATE TABLE IF NOT EXISTS sessions (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -154,7 +163,16 @@ def init_db():
             CREATE INDEX IF NOT EXISTS idx_query_executions_time ON query_executions(execution_time);
             CREATE INDEX IF NOT EXISTS idx_query_executions_session_id ON query_executions(session_id);
             CREATE INDEX IF NOT EXISTS idx_instance_user_mapping_last_updated ON instance_user_mapping(last_updated);
+            -- A completed query's rows, one JSON array per row in order (H4). Its results column keeps the rest,
+            -- with "rows_table": true and "row_count". Release 4 kept the rows inline in results (still read).
+            CREATE TABLE IF NOT EXISTS query_result_rows (
+                definition_id INTEGER NOT NULL,
+                seq INTEGER NOT NULL,
+                row TEXT NOT NULL,
+                PRIMARY KEY (definition_id, seq)
+            ) WITHOUT ROWID;
         ''')
+        conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         conn.commit()
         _encrypt_plaintext_cookies(conn)
         for suffix in ("", "-wal", "-shm"):
@@ -315,22 +333,106 @@ class QueryDefinition:
 
     @staticmethod
     def update_status(definition_id, status, results=None):
-        """Update status, results and completed_at. Raises if the write fails."""
+        """Update status, results and completed_at in one transaction. Raises if the write fails.
+
+        A results dict holding a "rows" list is stored as rows in query_result_rows (the definition's old rows
+        replaced); the results column keeps the rest with "row_count" and "rows_table": true. Any other write
+        removes the definition's rows."""
         now = datetime.datetime.now().isoformat()
+        rows = row_json = None
+        if isinstance(results, dict) and isinstance(results.get('rows'), list):
+            rows = results['rows']
+            results = {**{k: v for k, v in results.items() if k != 'rows'}, 'row_count': len(rows), 'rows_table': True}
         results_json = None
         if results:
             try:
                 results_json = json.dumps(results, default=str)
+                if rows is not None:
+                    row_json = [json.dumps(r, default=str) for r in rows]
             except Exception as json_err:
                 logger.error(f"Failed to serialize results JSON for definition {definition_id}: {json_err}")
                 results_json = json.dumps({"error": "Failed to serialize results", "details": str(json_err)})
-                status = 'failed'
+                status, row_json = 'failed', None
         completed_time = now if status in ('completed', 'failed') else None
-        _write(lambda c: c.execute(
-            "UPDATE query_definitions SET status = ?, results = ?, completed_at = ? WHERE id = ?",
-            (status, results_json, completed_time, definition_id)),
-            f"update definition {definition_id} status to {status}")
+
+        def write(c):
+            c.execute("DELETE FROM query_result_rows WHERE definition_id = ?", (definition_id,))
+            if row_json is not None:
+                c.executemany("INSERT INTO query_result_rows (definition_id, seq, row) VALUES (?, ?, ?)",
+                              ((definition_id, i, r) for i, r in enumerate(row_json)))
+            c.execute("UPDATE query_definitions SET status = ?, results = ?, completed_at = ? WHERE id = ?",
+                      (status, results_json, completed_time, definition_id))
+        _write(write, f"update definition {definition_id} status to {status}")
         logger.info(f"Updated definition {definition_id} status to {status}")
+        return True
+
+    @staticmethod
+    def _stored(definition_id):
+        """The decoded results column, or None."""
+        row = _read("SELECT results FROM query_definitions WHERE id = ?", (definition_id,), one=True)
+        return (_decode_results(row, f"definition {definition_id}") or {}).get('results')
+
+    @staticmethod
+    def row_count(definition_id, results=None):
+        res = results if results is not None else QueryDefinition._stored(definition_id)
+        if not isinstance(res, dict):
+            return 0
+        if res.get('rows_table'):
+            return _read("SELECT COUNT(*) AS n FROM query_result_rows WHERE definition_id = ?",
+                         (definition_id,), one=True)['n']
+        return len(res['rows']) if isinstance(res.get('rows'), list) else 0
+
+    @staticmethod
+    def rows(definition_id, offset, limit, results=None):
+        """Rows [offset, offset + limit) of a completed query, from the table or (Release 4) its inline rows."""
+        offset, limit = max(0, int(offset)), max(0, int(limit))
+        res = results if results is not None else QueryDefinition._stored(definition_id)
+        if not isinstance(res, dict):
+            return []
+        if res.get('rows_table'):
+            return [json.loads(r['row']) for r in _read(
+                """SELECT row FROM query_result_rows WHERE definition_id = ? AND seq >= ? AND seq < ?
+                   ORDER BY seq""", (definition_id, offset, offset + limit))]
+        inline = res.get('rows')
+        return list(inline[offset:offset + limit]) if isinstance(inline, list) else []
+
+    @staticmethod
+    def iter_rows(definition_id, results=None, chunk=1000):
+        """Every row in order, read chunk rows at a time."""
+        res = results if results is not None else QueryDefinition._stored(definition_id)
+        if not isinstance(res, dict):
+            return
+        if not res.get('rows_table'):
+            yield from (res['rows'] if isinstance(res.get('rows'), list) else [])
+            return
+        seq = 0
+        while True:
+            got = _read("""SELECT seq, row FROM query_result_rows WHERE definition_id = ? AND seq >= ?
+                           ORDER BY seq LIMIT ?""", (definition_id, seq, chunk))
+            if not got:
+                return
+            for r in got:
+                yield json.loads(r['row'])
+            seq = got[-1]['seq'] + 1
+
+    @staticmethod
+    def first_page(definition_id, results, n=FIRST_PAGE):
+        """What an answer or a page carries: the results without the whole rows, the first n rows and row_count."""
+        if not isinstance(results, dict) or not (results.get('rows_table') or isinstance(results.get('rows'), list)):
+            return results
+        meta = {k: v for k, v in results.items() if k != 'rows'}
+        meta['rows_table'] = bool(results.get('rows_table'))   # False: a Release 4 result, which Convert can move
+        return {**meta, 'rows': QueryDefinition.rows(definition_id, 0, n, results),
+                'row_count': QueryDefinition.row_count(definition_id, results)}
+
+    @staticmethod
+    def convert_results(definition_id):
+        """A Release 4 definition's inline rows moved to query_result_rows (H5). False if there is nothing to move."""
+        row = _read("SELECT status, results FROM query_definitions WHERE id = ?", (definition_id,), one=True)
+        res = (_decode_results(row, f"definition {definition_id}") or {}).get('results')
+        if not isinstance(res, dict) or res.get('rows_table') or not isinstance(res.get('rows'), list):
+            return False
+        QueryDefinition.update_status(definition_id, row['status'], res)
         return True
 
     @staticmethod
@@ -345,17 +447,20 @@ class QueryDefinition:
 
     @staticmethod
     def delete(definition_id):
-        _write(lambda c: c.execute("DELETE FROM query_definitions WHERE id = ?", (definition_id,)),
-               f"delete definition {definition_id}")
+        def delete(c):
+            c.execute("DELETE FROM query_result_rows WHERE definition_id = ?", (definition_id,))
+            c.execute("DELETE FROM query_definitions WHERE id = ?", (definition_id,))
+        _write(delete, f"delete definition {definition_id}")
         logger.info(f"Deleted query definition ID: {definition_id}")
         return True
 
     @staticmethod
     def set_running_with_sid(definition_id, sid):
-        _write(lambda c: c.execute(
-            """UPDATE query_definitions SET status = 'running', sid = ?, results = NULL, completed_at = NULL
-               WHERE id = ?""", (sid, definition_id)),
-            f"set definition {definition_id} running")
+        def running(c):
+            c.execute("DELETE FROM query_result_rows WHERE definition_id = ?", (definition_id,))
+            c.execute("""UPDATE query_definitions SET status = 'running', sid = ?, results = NULL, completed_at = NULL
+                         WHERE id = ?""", (sid, definition_id))
+        _write(running, f"set definition {definition_id} running")
         logger.info(f"Set definition {definition_id} to running with SID {sid}")
         return True
 

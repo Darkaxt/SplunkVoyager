@@ -174,7 +174,7 @@ def debug_execution(execution_id):
     """
     Debug endpoint for query execution results.
     """
-    execution = QueryExecution.get_by_id(execution_id) # Fetches joined data
+    execution = QueryExecution.get_execution_details(execution_id) # Fetches joined data
 
     if not execution:
         return jsonify({
@@ -182,7 +182,7 @@ def debug_execution(execution_id):
             'message': f'Query execution {execution_id} not found'
         }), 404
 
-    results = execution.get('results') # Already potentially parsed by get_by_id
+    results = QueryDefinition.first_page(execution['query_definition_id'], execution.get('results'))
 
     # Prepare debug info from the execution object
     debug_info = {
@@ -262,9 +262,9 @@ def execution_detail(execution_id):
         # Redirect somewhere sensible, maybe index or sessions page
         return redirect(url_for('views.index')) # Or views.sessions
 
-    # The get_execution_details method already joins definition data
-    # and attempts to parse the 'results' JSON field within the dictionary it returns.
-    # So, we just pass the 'execution' dictionary to the template.
+    # The get_execution_details method already joins definition data and parses the 'results' JSON field.
+    # The page embeds the first rows and row_count; it asks /api/query/definition/<id>/rows for the rest (H4).
+    execution['results'] = QueryDefinition.first_page(execution['query_definition_id'], execution.get('results'))
 
     return render_template(
         'execution_detail.html', 

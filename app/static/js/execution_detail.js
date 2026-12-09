@@ -1,5 +1,6 @@
 (() => {
 const {apiRequest, showError, showSuccess, escapeHTML, formatDate, formatJSON, copyToClipboard, vConfirm} = window.Voyager;
+const SERVER_PAGE = 1000;   // rows per server page (the API's largest page)
 
 // execution_detail.js
 
@@ -50,7 +51,7 @@ document.addEventListener('DOMContentLoaded', function() {
                     showSuccess(`Query Definition ${definitionId} refresh initiated. Results updated.`);
                     setTimeout(() => window.location.reload(), 1500);
                 } else if (response.status === 'pending') {
-                    showWarning(response.message || `Query Definition ${definitionId} refresh is already in progress.`);
+                    showError(response.message || `Query Definition ${definitionId} refresh is already in progress.`);
                 } else {
                     showError(response.message || `Failed to re-run query definition ${definitionId}.`);
                 }
@@ -111,10 +112,7 @@ document.addEventListener('DOMContentLoaded', function() {
                 } else {
                     if (results && results.fields && Array.isArray(results.fields) && results.rows && Array.isArray(results.rows)) {
                         if (results.rows.length > 0) {
-                            const partialNote = partialResultsNotice(results);
-                            if (partialNote) resultsContainer.appendChild(partialNote);
-                            const table = createEnhancedResultsTable(results.fields, results.rows);
-                            resultsContainer.appendChild(table);
+                            showServerPage(resultsContainer, results, 0, results.rows);
                         } else {
                             resultsContainer.innerHTML = '<p>Query completed successfully, but returned 0 rows.</p>';
                         }
@@ -140,6 +138,59 @@ document.addEventListener('DOMContentLoaded', function() {
 
 // --- Helper Functions ---
 
+// The table of one server page (rows offset .. offset + rows.length of results.row_count). A result larger than a
+// page gets "Rows a-b of N" with Previous/Next, which read the other rows from the server; a Release 4 result
+// (rows kept inline) gets a Convert button that moves its rows to the rows table.
+function showServerPage(container, results, offset, rows) {
+    const total = results.row_count != null ? results.row_count : rows.length;
+    container.replaceChildren();
+    const partialNote = partialResultsNotice(results);
+    if (partialNote) container.appendChild(partialNote);
+    const bar = document.createElement('div');
+    bar.className = 'server-pager';
+    bar.style.cssText = 'display:flex;gap:0.5rem;align-items:center;margin:0 0 0.5rem;flex-wrap:wrap;';
+    if (total > rows.length) {
+        const info = document.createElement('strong');
+        info.textContent = `Rows ${(offset + 1).toLocaleString()}-${(offset + rows.length).toLocaleString()} of ${total.toLocaleString()}`;
+        const go = (label, off, ok) => {
+            const b = document.createElement('button');
+            b.className = 'btn-sm';
+            b.textContent = label;
+            b.disabled = !ok;
+            b.addEventListener('click', async () => {
+                b.disabled = true;
+                try {
+                    const page = await apiRequest(`/api/query/definition/${encodeURIComponent(config.definitionId)}/rows?offset=${off}&limit=${SERVER_PAGE}`);
+                    showServerPage(container, {...results, row_count: page.total}, page.offset, page.rows);
+                } catch (e) { showError(e.message || 'Could not read the rows'); b.disabled = false; }
+            });
+            return b;
+        };
+        const note = document.createElement('span');
+        note.className = 'muted';
+        note.textContent = 'The table below shows, pages and counts the rows of this page.';
+        bar.append(info, go('Previous', Math.max(0, offset - SERVER_PAGE), offset > 0),
+                   go('Next', offset + SERVER_PAGE, offset + rows.length < total), note);
+    }
+    if (results.rows_table === false && config.definitionId) {
+        const cv = document.createElement('button');
+        cv.className = 'btn-sm';
+        cv.textContent = 'Convert results';
+        cv.title = 'Store these results as rows (the current layout), so they are read page by page instead of whole.';
+        cv.addEventListener('click', async () => {
+            cv.disabled = true;
+            try {
+                await apiRequest(`/api/query/definition/${encodeURIComponent(config.definitionId)}/convert`, {method: 'POST', body: '{}'});
+                showSuccess('Results converted');
+                window.location.reload();
+            } catch (e) { showError(e.message || 'Could not convert the results'); cv.disabled = false; }
+        });
+        bar.appendChild(cv);
+    }
+    if (bar.childNodes.length) container.appendChild(bar);
+    container.appendChild(createEnhancedResultsTable(results.fields, rows, total > rows.length ? offset : null, total));
+}
+
 /**
  * Create an enhanced table with pagination, scrolling, controlled wrapping,
  * and double-click column resizing.
@@ -147,7 +198,9 @@ document.addEventListener('DOMContentLoaded', function() {
  * @param {Array<Array<any>>} rows - Array of arrays representing the data rows.
  * @returns {HTMLElement} - The container element holding the table and controls.
  */
-function createEnhancedResultsTable(fields, rows) {
+function createEnhancedResultsTable(fields, rows, serverOffset = null, total = rows.length) {
+    // serverOffset: the first row's index when rows is one server page of a larger result (null: all rows)
+    const rowBase = serverOffset || 0, ofPage = serverOffset !== null ? ' on this page' : '';
     // --- Configuration ---
     const rowsPerPageOptions = [25, 50, 100, 250, 500, 1000];
     const initialRowsPerPage = 100;
@@ -220,7 +273,7 @@ function createEnhancedResultsTable(fields, rows) {
 
             // Add Row Number Cell
             const rowNumCell = document.createElement('td');
-            rowNumCell.textContent = (i + 1).toString();
+            rowNumCell.textContent = (rowBase + i + 1).toString();
             rowNumCell.className = 'row-number-cell';
             tr.appendChild(rowNumCell);
 
@@ -354,7 +407,7 @@ function createEnhancedResultsTable(fields, rows) {
     function updatePaginationUI(page) {
         const startRow = rows.length === 0 ? 0 : (page - 1) * rowsPerPage + 1;
         const endRow = Math.min(page * rowsPerPage, rows.length);
-        paginationInfo.textContent = `Showing ${startRow} to ${endRow} of ${rows.length} rows`;
+        paginationInfo.textContent = `Showing ${startRow} to ${endRow} of ${rows.length} rows${ofPage}`;
         firstPageBtn.disabled = page <= 1; prevPageBtn.disabled = page <= 1; nextPageBtn.disabled = page >= totalPages; lastPageBtn.disabled = page >= totalPages; pageNumberInput.value = page; pageNumberInput.disabled = totalPages <= 1;
     }
 
@@ -381,7 +434,7 @@ function createEnhancedResultsTable(fields, rows) {
     container.appendChild(tableContainerWrapper);
     const footer = document.createElement('div');
     footer.className = 'results-footer';
-    footer.textContent = `${rows.length} result${rows.length !== 1 ? 's' : ''}`;
+    footer.textContent = `${total.toLocaleString()} result${total !== 1 ? 's' : ''}`;
     container.appendChild(footer);
 
     // --- Initial Render ---
@@ -412,7 +465,10 @@ function setupExportButtons(results) {
     // JSON Export
     if (exportJsonBtn) {
         exportJsonBtn.disabled = !canExportOrCopy;
-        exportJsonBtn.onclick = canExportOrCopy ? () => exportData(results, `splunk_query_results_${executionId}.json`, 'application/json') : null;
+        // a table result is written by the server, every row (the page holds only the first rows)
+        exportJsonBtn.onclick = !canExportOrCopy ? null : isTableData
+            ? () => { window.location.href = `/api/query/execution/${encodeURIComponent(executionId)}/export/json`; }
+            : () => exportData(results, `splunk_query_results_${executionId}.json`, 'application/json');
     }
 
     // Excel export: the server writes the workbook (values as text, every row)
@@ -432,11 +488,12 @@ function setupExportButtons(results) {
         copyResultsBtn.onclick = canExportOrCopy ? async () => {
             let text;
             if (isTableData) {
-                const fieldNames = results.fields.map(field => (typeof field === 'object' && field !== null) ? field.name : String(field));
-                text = [
-                    fieldNames.join('\t'), // Header row (TSV for easy pasting)
-                    ...results.rows.map(row => row.map(cell => (cell === null || cell === undefined) ? '' : String(cell).replace(/[\n\r\t]/g, ' ')).join('\t')) // Data rows
-                ].join('\n');
+                // every row, as tab-separated text from the server
+                try {
+                    const r = await fetch(`/api/query/execution/${encodeURIComponent(executionId)}/export/tsv`);
+                    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+                    text = await r.text();
+                } catch (e) { showError(`Could not read the rows: ${e.message}`); return; }
             } else {
                 text = typeof results === 'string' ? results : JSON.stringify(results, null, 2);
             }
