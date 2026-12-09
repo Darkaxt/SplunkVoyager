@@ -62,9 +62,9 @@ class PollingEtagTest(unittest.TestCase):
     def setUp(self):
         self.wb._findings_cache.clear()
         self.wb._findings_jobs.clear()
-        self.alive = mock.patch.object(self.wb, "_alive", return_value=True)
-        self.alive.start()
-        self.addCleanup(self.alive.stop)
+        patcher = mock.patch.object(self.wb, "_alive", return_value=True)
+        self.alive = patcher.start()
+        self.addCleanup(patcher.stop)
 
     def test_unchanged_investigation_answers_304(self):
         r = self.c.get("/api/inv/case")
@@ -107,9 +107,7 @@ class PollingEtagTest(unittest.TestCase):
             (self.an / "extra.py").write_text("TITLE = 'x'\n")
 
         def pid_dies():
-            self.alive.stop()
-            self.alive = mock.patch.object(self.wb, "_alive", return_value=False)
-            self.alive.start()
+            self.alive.return_value = False
 
         for name, change in [("job.json rewritten", rewrite_job), ("log appended", append_log),
                              ("progress manifest touched", touch_manifest), ("settings saved", save_settings),
