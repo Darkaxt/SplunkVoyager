@@ -454,7 +454,15 @@ XML; syslog relays that wrap any of these; two CSV exports; one source with no e
   a value that is not a valid entity of its kind is dropped. The bounded per-sourcetype family check (L5) stays.
 - **V9** Cost. Every family together stays within about 60 microseconds per event on the fixtures (the profile reads
   at most 10,000 events; the transform tries one family per sourcetype after its first 1,000 rows).
-*Accept (V1-V9):* invented fixtures (never data from the issues) for each variant above are read by their family
+- **V10** Family `mail` (added 2026-12-09 from the survey: one "CSV export" is a mail server's message tracking log,
+  whose rows a quoted line break in a subject splits, so the same source also shows as key=value and syslog). Fields:
+  the documented 30 message tracking columns (time, client and server IP and host, source, event, message IDs,
+  recipient, recipient status, bytes, subject, sender, return path, direction, original client and server IP, log ID,
+  schema version...). Readers: a row read by column (time first, an event ID ninth); the head of a split row up to
+  the break; the tail of a split row from its end (log ID, schema version last); the same field names as keys.
+  Recognised: an event ID or the row's schema tail, plus a sender, recipient or message ID. Facts: sender sent mail
+  to each recipient; the (original) client IP sent mail as the sender.
+*Accept (V1-V10):* invented fixtures (never data from the issues) for each variant above are read by their family
 with the fields listed; the envelope fixtures read the same as the bare ones; each new family's metrics appear in
 the report; an unrelated fixture stays `unknown`; a transform over a fixture window writes family facts with the
 family as parser; the benchmark holds; full suite green; then the issues' metrics meet V7.
