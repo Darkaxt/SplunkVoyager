@@ -19,6 +19,10 @@ CPU/RAM) and the owner's decisions of the same day.
   request and is superseded: raw data is not kept in a cold store.
 - **D5 Auto-update safety (owner, 2026-12-08).** Every merge to `main` reaches installed copies by itself, so
   every stage must keep stored investigations working across the update (requirement U1).
+- **D6 No dumps (owner, 2026-12-09).** "The objective was to move away from dumping to disk and to analyze and
+  collect what matters on each dump." Every Splunk pull is analysed window by window as it streams in, and only
+  what matters (facts, findings and their evidence events) is kept, in SQLite. No raw results are written to
+  disk, not even for one window. This supersedes H6 and moves the streaming work ahead of stages 5-6 (stage 4.3).
 - **D3 Release.** Work happens on the `maturation` branch, one commit per finding, with the full suite per
   stage. It is merged to `main` (which auto-updates installs) at milestones, each with a release note.
 - Standing Payload Analyzer rules: `payload_analyzer/` is vendored from Darkaxt/payload-analyzer and is fixed
@@ -209,6 +213,36 @@ H1 and H2 are replaced by H6. H3-H5 stand.
 - **H5** Existing investigations keep working: readers accept the old layouts, and a one-time conversion is
   offered rather than forced.
 
+### W: analyse each window, keep what matters, dump nothing (D6, stage 4.3)
+H6 is replaced by W. A "raw file" below is any file holding Splunk result events or a copy of them (export parts,
+merged request files, temporary buckets, event dumps beside reports).
+- **W1** The exporter hands each window's results, as they stream from Splunk, to the run's analyzer in the same
+  process; no raw file is written. The analyzer commits what it keeps and the window's completion in one SQLite
+  transaction. A killed run resumes at the first window not committed, which is fetched again; nothing is
+  counted twice. The 2 GB quota rules (results deleted on Splunk once read) stay.
+- **W2** Network runs (attack map): each window's requests are merged into `attack.db` (one row per site, path
+  and query, with counts, times and sample events), and requests new to the run go through the Payload Analyzer
+  in that window. No `export/` parts and no `requests.jsonl(.gz)`. *Accept:* the same findings and map as the
+  batch path on the existing fixtures.
+- **W3** Entity-mapper pulls and the pivot graph (stages 1 and 2): counts, entities and relations go straight
+  into the case's SQLite store per window; sample events are kept whole as evidence (N4).
+- **W4** Authentication analysis: per window, authentication events become rows in SQLite; the report, the
+  attack map's auth summary and the "Auth events (Excel)" workbook are built from those rows. No
+  `auth_events.jsonl` (added in Release 3.2) and no event dump.
+- **W5** Transform jobs (Splunktego) and the source profiler read the stream in-process too: no part file per
+  window.
+- **W6** What is kept: every fact and finding with its counts and time range, and the whole raw events a report
+  shows as evidence (N1, N4). Everything else in a window is dropped once the window commits. Re-analysis
+  queries Splunk again from provenance.
+- **W7** Memory and disk do not grow with the number of events, only with what is kept: peak working set and the
+  run folder's size measured on the N6 dump against Release 3.2.
+- **W8** U1: investigations from before keep working: their parts, merged files and CSV/JSONL are still read
+  where they exist, removable, and never rewritten.
+
+*Accept (W1-W8):* after a run of each kind on a mocked Splunk stream, the run folder holds no raw file; a run
+killed mid-window and resumed gives the same store as an uninterrupted one; the findings, graph, auth report and
+attack map equal the batch path on the existing fixtures; the N6 measurement is recorded.
+
 ### C: CPU and RAM at scale
 - **C1** Full findings lists load asynchronously (no request waits up to 30 minutes); "show all" pages or
   virtualises in the browser.
@@ -289,12 +323,14 @@ One ACTIVE stage at a time. Full suite at each stage's closure, plus a review ag
 | 4 | Source reporting | Q1-Q7, U1 | **Release 2.1** (Q2, Q3, Q7), **Release 3** |
 | 4.1 | No count caps in reports (owner, 2026-12-08) | N1-N6 | **Release 3.1** |
 | 4.2 | Excel workbooks instead of CSV (owner, 2026-12-09) | X1-X7 | **Release 3.2** |
+| 4.3 | Analyse each window, keep what matters, dump nothing (owner, 2026-12-09) | W1-W8, U1 | **Release 4** |
 | 5 | Package structure and shared helpers | A1-A4, A6, A7, U1 | |
 | 6 | Parser and analyzer plugin layer | P1-P5, U1 | |
-| 7 | Streaming engine for everything | H3-H6, C1-C5, U1 | **Release 4** |
+| 7 | Findings lists and polling at scale | H3-H5, C1-C5, U1 | **Release 4.1** |
 | 8 | Tests, UX, docs | T1-T3, A5, U1 | **Release 5** |
 
-Order (owner, 2026-12-08): the canvas and the source reporting come first. New code lives in `voyager/` from
+Order (owner, 2026-12-08): the canvas and the source reporting come first. Then (D6, 2026-12-09) stage 4.3,
+which removes every raw dump. New code lives in `voyager/` from
 stage 3 on and imports the existing helpers where they are; stage 5 moves and consolidates those. Stage 6
 needs the facts model of stage 3. A5's docs describe the final architecture, so they come last. The task plan
 of the active stage is in `docs/plans/`.
@@ -309,6 +345,7 @@ of the active stage is in `docs/plans/`.
 | 4 | COMPLETE (2026-12-08) | Q1-Q7, U1 (Stage 4 scope) | 0 | 1 (U1 versions of investigation and job JSON, Stage 5, carried from Stage 3) | **Release 2.1**, **Release 3**; see "Stage 4 evidence" below |
 | 4.1 | COMPLETE (2026-12-09) | N1-N6 | 0 | 1 (U1 versions of investigation and job JSON, Stage 5, carried) | **Release 3.1**; see "Stage 4.1 evidence" below |
 | 4.2 | COMPLETE (2026-12-09) | X1-X7 | 0 | 1 (U1 versions of investigation and job JSON, Stage 5, carried) | **Release 3.2**; see "Stage 4.2 evidence" below |
+| 4.3 | ACTIVE (2026-12-09) | | | | Plan: `docs/plans/2026-12-09-stage4.3-no-dumps.md` |
 | 5 | planned | | | | |
 | 6 | planned | | | | |
 | 7 | planned | | | | |
