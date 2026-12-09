@@ -6,7 +6,7 @@ Q4: post outbox entries as shape-only GitHub issues, through the configured prox
 One issue per source, found by the hidden marker `<!-- splunktego:<pseudonym> -->` (the issue number is also kept
 locally); a changed shape becomes a comment. Bodies longer than one GitHub comment are split at line ends across
 comments, never cut. A pause separates issue creations, and 403/429 replies wait for `Retry-After` (up to 900 s;
-longer leaves the rest pending). A failed post leaves its entry pending, with a category as the reason, for the
+longer leaves the rest pending), or a minute for a rate limit that names no wait. A failed post leaves its entry pending, with a category as the reason, for the
 next run. The token travels only in the Authorization header and the proxy password only in the proxy URL given
 to `requests`; error texts are never stored or logged, only categories.
 """
@@ -93,6 +93,12 @@ class GitHub:
         if r.headers.get("x-ratelimit-remaining") == "0" and r.headers.get("x-ratelimit-reset", "").isdigit():
             return max(1, int(r.headers["x-ratelimit-reset"]) - int(time.time()))
         if r.status_code == 429:
+            return 60
+        try:                    # GitHub's secondary limit may say so in the message only: wait at least a minute
+            said = str((r.json() or {}).get("message") or "")
+        except (ValueError, AttributeError):
+            said = ""
+        if "rate limit" in said.lower():
             return 60
         return None
 

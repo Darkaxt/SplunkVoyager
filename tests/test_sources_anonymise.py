@@ -8,7 +8,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from voyager.sources.anonymise import Blocked, anonymised_body, key_ok, leaks  # noqa: E402
+from voyager.sources.anonymise import anonymised_body, key_ok, leaks  # noqa: E402
 from voyager.sources.shape import Profile  # noqa: E402
 from voyager.sources.store import open_sources  # noqa: E402
 
@@ -106,11 +106,12 @@ class AnonymiseTest(unittest.TestCase):
         self.assertEqual(leaks("a examplecorp:fw b", set(), {"examplecorp:fw"}), ["name"])
         self.assertEqual(leaks("<domain> 443 events json", {"main", "443", "events", "json"}, {"main"}), [])
         # the owner lets a data word through the key test; the sample also has it as a value (a user name usually
-        # is): the final check still stops the body
+        # is): the final check still keeps it out, withholding the lines that hold it (Release 6.1: not the body)
         prof, values = profile_of("json_data_keys.log")
-        with self.assertRaises(Blocked) as ctx:
-            anonymised_body("st-0123456789", prof, None, values | {"jdoe"}, NAMES, {"jdoe", "logins"})
-        self.assertEqual(ctx.exception.categories, ["value"])
+        body = anonymised_body("st-0123456789", prof, None, values | {"jdoe"}, NAMES, {"jdoe", "logins"})
+        self.assertNotIn("jdoe", body.lower())
+        self.assertIn("withheld (key table", body)
+        self.assertIn("`action`", body)
 
     def test_pseudonym_stable(self):
         with tempfile.TemporaryDirectory() as a, tempfile.TemporaryDirectory() as b:

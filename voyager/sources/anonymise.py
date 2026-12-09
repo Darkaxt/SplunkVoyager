@@ -300,9 +300,21 @@ def _checked_names(names) -> set:
     return out
 
 
+_LETTERS = re.compile(r"[^\W\d_]+")
+
+
+def _vocabulary(c: str) -> bool:
+    """The body's own text: no digit, and every run of letters a word the template writes or a generic key word
+    (`---`, `<!--`, `limit.`, `(lengths`). Such a run tells nothing about a source even when a sample holds it as
+    a value or a name; a run with any other letter (`ñoño`) or a digit is still looked for."""
+    if any(ch.isdigit() for ch in c):
+        return False
+    return all(w in TEMPLATE_WORDS or w in keywords() for w in _LETTERS.findall(c))
+
+
 def _found(body: str, vals, nms: set) -> list[str]:
     """`vals`: lowercased values (a set or a ValueSet); `nms`: from `_checked_names`."""
-    cands = {c for c in _candidates(body) if not c.isdigit()}
+    cands = {c for c in _candidates(body) if not c.isdigit() and not _vocabulary(c)}
     hits = vals.hits(cands) if isinstance(vals, ValueSet) else (c for c in cands if c in vals)
     found = []
     if any(c not in TEMPLATE_WORDS and not _generic(c) for c in hits):
@@ -312,9 +324,34 @@ def _found(body: str, vals, nms: set) -> list[str]:
     return found
 
 
-def leaks(body: str, values, names: set) -> list[str]:
+def leaks(body: str, values, names: set, pseudonym: str = "") -> list[str]:
+    """`pseudonym`: the body's own (an HMAC, not data), left out of the check."""
     vals = values if isinstance(values, ValueSet) else {str(v).strip().lower() for v in values}
-    return _found(body, vals, _checked_names(names))
+    return _found(body.replace(pseudonym, " ") if pseudonym else body, vals, _checked_names(names))
+
+
+def _withhold(body: str, values, names: set, pseudonym: str) -> str:
+    """Replace each line the leak check still finds something in (a renderer defect: samples and templates were
+    checked one by one) with a notice, and say how many and where. The rest of the report leaves."""
+    vals = values if isinstance(values, ValueSet) else {str(v).strip().lower() for v in values}
+    nms = _checked_names(names)
+    out, where, part = [], Counter(), "header"
+    for line in body.split("\n"):
+        if line.startswith("### "):
+            part = line[4:].strip().lower()
+        elif line.startswith("| ") and part == "header":
+            part = "key table"
+        if line and _found(line.replace(pseudonym, " "), vals, nms):
+            where[part] += 1
+            line = "| (withheld) | | |" if line.startswith("|") else "(withheld)"
+        elif part == "key table" and not line.startswith("|"):
+            part = "notes"
+        out.append(line)
+    n = sum(where.values())
+    note = (f"{n} line{'s' if n != 1 else ''} withheld (" + ", ".join(f"{k} {v}" if v > 1 else k
+                                                                    for k, v in sorted(where.items()))
+            + "): the leak check found a sample value or name in them.")
+    return "\n".join(out).rstrip("\n") + "\n\n" + note + "\n"
 
 
 def anonymised_body(pseudonym: str, profile: dict, splunk_says: dict | None, values, names: set,
@@ -326,7 +363,9 @@ def anonymised_body(pseudonym: str, profile: dict, splunk_says: dict | None, val
     else:
         values = set(values) | says
     body = render(pseudonym, profile, splunk_says, values, names, extra)
-    found = leaks(body, values, names)
-    if found:
-        raise Blocked(found)
+    if leaks(body, values, names, pseudonym):
+        body = _withhold(body, values, names, pseudonym)
+        found = leaks(body, values, names, pseudonym)
+        if found:
+            raise Blocked(found)
     return body

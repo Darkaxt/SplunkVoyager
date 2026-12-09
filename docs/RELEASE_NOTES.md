@@ -1,5 +1,27 @@
 # Release notes
 
+## Release 6.1 (2026-12-09): field fixes for the profiler and the outbox
+
+Owner, after Release 6: the CPU stayed near 90%, the Sources page had to be reloaded, reports waited for the end of
+the run, and some were blocked. Rulings in `docs/decisions/release-6.1.md`.
+
+### Fixed
+
+- **CPU.** The terminal monitor repainted the whole terminal ten times a second. It now draws only when its data
+  changes or a key is pressed.
+- **The Sources page updates itself**: every 3 s while profiling or sending, every 20 s otherwise. No reload.
+- **Reports are sent as they are made**, not after the whole run. A sending stopped by GitHub's secondary rate
+  limit now waits and goes on; a sending whose process died shows "interrupted" (with the reason) instead of
+  "queued", and errors are shown next to the status.
+- **No more blocked reports for template punctuation.** A sample value such as `---` matched the report's own
+  markup and blocked it. Any line that still fails the leak check is withheld, and the report says how many and
+  where; nothing unsanitised leaves.
+
+### Do this after updating
+
+Nothing: the update restarts Voyager. Blocked sources are profiled again on the next run; *Profile sources now*
+starts it at once.
+
 ## Release 6 (2026-12-09): shape reports a parser can be written from
 
 Owner, after the first issues were posted: even the keys were masked, and the raw events were not shown. Reports now

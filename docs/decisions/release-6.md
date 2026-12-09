@@ -46,6 +46,9 @@ Rulings made while implementing spec K (`docs/MATURATION.md`), each with what it
   point of Stage 9); in most logs a user name is also a value somewhere in the sample, which masks it. Cost if
   wrong: such a name in a private issue. If the owner wants it closed, the change is to mask non-vocabulary
   segments one by one (`sessions.<seg#1>.count`).
+- **Owner, 2026-12-09: risks accepted.** "We assume those risks, private repo and we are not reporting malicious
+  activity per se, just standard activity during a malicious time window." The K2 word-key ruling and the deferred
+  minors stand; do not reopen them in later reviews.
 - Deferred minor: a template near 5% of the sample can move in and out of the shape hash between runs and queue
   a comment each time.
 - Deferred minor: the notes after the templates block (at most three short lines) are outside the size budget;

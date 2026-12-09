@@ -263,6 +263,28 @@ class ProfilerScheduleTest(unittest.TestCase):
         self.assertEqual(c.post("/api/sources/post").status_code, 409)            # one at a time
         self.assertIn("Post pending now", c.get("/sources").get_data(as_text=True))
 
+    def test_sources_page_refreshes_itself(self):
+        """Release 6.1: the page marks the parts sources.js refreshes, and whether a job is active (it polls faster
+        then); following a job needs no reload."""
+        c = self.app.test_client()
+        c.environ_base["HTTP_X_VOYAGER_TOKEN"] = self.token
+        self.wb.start_profiler()
+        html = c.get("/sources").get_data(as_text=True)
+        for part in ('id="pf-live" data-active="1"', 'id="ob-live"', 'id="ob-list"'):
+            self.assertIn(part, html)
+        self.assertNotIn("reload this page", (ROOT / "app" / "static" / "js" / "sources.js").read_text())
+        self.setUp()
+        self.assertIn('id="pf-live" data-active="0"', c.get("/sources").get_data(as_text=True))
+
+    def test_newest_job_only(self):
+        for _ in range(3):
+            self.wb.start_profiler()
+            self.setUp()
+        with unittest.mock.patch.object(self.wb, "job_status", wraps=self.wb.job_status) as js:
+            jobs = self.wb.profiler_jobs(tail=12, limit=1)
+        self.assertEqual(len(jobs), 1)
+        self.assertEqual(js.call_count, 1)
+
     def test_coverage_page(self):
         c = self.app.test_client()
         c.environ_base["HTTP_X_VOYAGER_TOKEN"] = self.token

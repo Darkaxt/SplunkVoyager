@@ -541,7 +541,9 @@ def _spawn(jd):
         kw["preexec_fn"] = lambda: os.nice(10)
     with open(Path(jd) / "log.txt", "ab") as log:          # a runner that cannot start says why in the job log
         kw["stdout"] = kw["stderr"] = log
-        subprocess.Popen([sys.executable, "-m", "voyager.jobrun", str(jd)], **kw)
+        p = subprocess.Popen([sys.executable, "-m", "voyager.jobrun", str(jd)], **kw)
+    # the runner's process, so a job whose runner died before it started is not "queued" (and in the way) forever
+    _modify_job(Path(jd), lambda job: job.update(runner=p.pid))
 
 
 def start_job(slug, jid):
@@ -789,6 +791,9 @@ def job_status(d, jid, tail=40):
     job = _read(jd / "job.json", {}) or {"id": jid, "kind": "?", "title": jid, "status": "missing", "steps": []}
     if job.get("status") in ("running", "waiting") and not _alive(job.get("pid"), jid):
         job["status"] = "interrupted"     # the runner died (reboot, killed): Resume continues at this step
+    elif job.get("status") == "queued" and job.get("runner") and not _alive(job["runner"], jid):
+        job["status"] = "interrupted"     # its runner ended before it started the job
+        job["error"] = job.get("error") or "the job's runner process ended before it started the job"
     steps = job.get("steps", [])
     out = {k: job.get(k) for k in ("id", "kind", "title", "created", "started", "ended", "status", "rc", "error", "meta")}
     out["step"] = job.get("step", 0)
@@ -1137,13 +1142,13 @@ def _profiler_dir():
     return sources_data_dir() / "sources"
 
 
-def profiler_jobs(tail=0, kind="profiler"):
-    """The source profiler's (or poster's) jobs, newest first."""
+def profiler_jobs(tail=0, kind="profiler", limit=None):
+    """The source profiler's (or poster's) jobs, newest first; `limit`: only that many (the Sources page polls)."""
     jd = _profiler_dir() / "jobs"
     if not jd.is_dir():
         return []
     return [job_status(_profiler_dir(), p.name, tail=tail)
-            for p in sorted(jd.glob(f"{kind}-*"), key=lambda p: p.name, reverse=True)]
+            for p in sorted(jd.glob(f"{kind}-*"), key=lambda p: p.name, reverse=True)[:limit]]
 
 
 def start_poster():

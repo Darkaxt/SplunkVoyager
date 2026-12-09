@@ -206,6 +206,8 @@ def main(argv=None, log=print):
             log(f"[{i}/{len(todo)}] {store.pseudonym('sourcetype', st)}")
             r = profile_one(a, work, store, st, names, extra, log)
             counts[r] = counts.get(r, 0) + 1
+            if r == "pending":                  # each report leaves as soon as it is made, not after the whole run
+                github.post_after_job(a, log)
         log("outbox: " + (", ".join(f"{n} {k}" for k, n in sorted(counts.items())) or "nothing new")
             + ("." if a.post else ". Nothing was sent: see the Sources page."))
     finally:
