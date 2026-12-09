@@ -317,6 +317,36 @@ character and a literal `_x0041_` read back unchanged; a value over the cell lim
 - **T3** A long run warns when no keep-alive tab is open. Analysis and store steps report progress (step
   stage and elapsed time), not just exporter windows.
 
+### K: shape reports that can be parsed (owner, 2026-12-09)
+Owner, after the first issues were posted: "even the keys are masked, how can that be useful to parse anything?",
+"I thought you were going to parse the raw instead", and "shipping the first 5 raw results doing our best to mask
+the IPs and similar will give information regarding the sourcetype shape, we can just iterate the parser
+identifying issues after each revision". A report must let a parser be written without the data leaving. Masking is
+allow-list: what is not known to be structure or generic vocabulary becomes its shape token.
+- **K1** Bodies carry nothing from Splunk's own field extraction ("Splunk says" is gone). Its values still widen the
+  leak check.
+- **K2** A key parsed from the raw is shown in the clear when it is structural: the key test of Q3 passes, or its
+  name is made of letters, `_.-@[]` and at most 2 digits, at most 40 characters, every part a word (not shaped like
+  an address, hash or number), no part from a real name of the inventory, seen in at least 10 events and 5% of the
+  sample, and no piece of it equal to a sample value or name. Otherwise it stays `<key#N>`.
+- **K3** Masked samples: the first 5 events of the sample, each whole (every line), with their exact structure
+  (keys, punctuation, quoting, nesting, order). A key in a sample is shown as K2 decided for it; a word is kept
+  only when it is generic vocabulary (the key word list or a short list of English function words) and not a
+  sample value or name; every other value or word becomes its shape token.
+- **K4** Line templates: for key=value, syslog and free-text events, the first line of each event as a K3 template
+  with lengths dropped (`<int>`, `<text>`) and runs of masked words joined (`<words>`), with the number of events of
+  each. Every template is listed; past 500 distinct templates the rest is counted (a stated criterion).
+- **K5** Parse coverage: per format, how many events the raw parser read whole, and how many it could not read
+  (key=value events with text outside the pairs, XML that does not parse).
+- **K6** No raw value is stored: a profile keeps key names (as before), generic words, punctuation and shape tokens.
+  The leak check of Q3 still runs on every body.
+- **K7** Profiles made before K are made again on the next run, whatever "Re-profile after" says, and their issues
+  get the new body as a comment. Samples do not change a shape's hash; templates of at least 5% of the sample do.
+*Accept (K1-K7):* every hostile fixture's body has no sensitive string (samples and templates included); a
+key=value fixture's sample keeps its keys and `=` with values as shapes; a free-text fixture gives a template that
+keeps its generic words; a structural key seen in 10+ events is in the clear, one seen in 2 is not; no "Splunk says";
+an old profile is profiled again; full suite green.
+
 ## Staged plan
 
 One ACTIVE stage at a time. Full suite at each stage's closure, plus a review agent over the stage diff.
@@ -334,6 +364,7 @@ One ACTIVE stage at a time. Full suite at each stage's closure, plus a review ag
 | 6 | Parser and analyzer plugin layer | P1-P5, U1 | |
 | 7 | Findings lists and polling at scale | H3-H5, C1-C5, U1 | **Release 4.1** |
 | 8 | Tests, UX, docs | T1-T3, A5, U1 | **Release 5** |
+| 9 | Shape reports that can be parsed (owner, 2026-12-09) | K1-K7 | **Release 6** |
 
 Order (owner, 2026-12-08): the canvas and the source reporting come first. Then (D6, 2026-12-09) stage 4.3,
 which removes every raw dump. New code lives in `voyager/` from
@@ -356,6 +387,7 @@ of the active stage is in `docs/plans/`.
 | 6 | COMPLETE (2026-12-09) | P1-P5, U1 (Stage 6 scope) | 0 | 1 (A1/U1: the by-path bootstrap of five job scripts, Stage 8, carried from Stage 5) | No release (ships with **Release 4.1**); see "Stage 6 evidence" below |
 | 7 | COMPLETE (2026-12-09) | H3-H5, C1-C5, U1 (Stage 7 scope) | 0 | 1 (A1/U1: the by-path bootstrap of five job scripts, Stage 8, carried from Stage 5) | **Release 4.1**; see "Stage 7 evidence" below |
 | 8 | COMPLETE (2026-12-09) | T1-T3, A5, U1 (incl. the Stage 5 deferral A1/U1: the by-path bootstrap) | 0 | 0 | **Release 5**; see "Stage 8 evidence" below |
+| 9 | ACTIVE (2026-12-09) | K1-K7 | | | **Release 6** |
 
 ### Stage 1 evidence (2026-12-08)
 
