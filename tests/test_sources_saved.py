@@ -44,6 +44,27 @@ class SavedEventsTest(unittest.TestCase):
         self.assertTrue(all("_raw" in e and "_time" in e for e in evs))      # the {"result": ...} wrapping undone
         self.assertEqual(saved.skipped_jobs(self.inv), [])
 
+    def test_saved_events_stage43(self):
+        """A Stage 4.3 pull keeps no part file: the raw events it kept of each shape (mapper.db) are profiled."""
+        import test_mapper_stream as tms
+        self.add_group_pull()
+        legacy = list(saved.saved_events(self.inv))
+        new = Path(self.tmp.name) / "investigations" / "case-new"
+        new.mkdir(parents=True)
+        tms.stream_copy(self.inv / "entities", new / "entities")
+        self.assertFalse(list((new / "entities").glob("*/*/raw/*/part-*")))
+        evs = list(saved.saved_events(new))
+        self.assertEqual({(e["sourcetype"], e["index"]) for e in evs}, {(e["sourcetype"], e["index"]) for e in legacy})
+        self.assertTrue(evs and all(e["_raw"] and e["_time"] for e in evs))
+        self.assertLessEqual({e["_raw"] for e in evs}, {e["_raw"] for e in legacy})
+        rc = structure_job.main(["--inv", str(new), "--data-dir", str(self.data)])
+        self.assertEqual(rc, 0)
+        st = open_sources(self.data)
+        try:
+            self.assertEqual(len(st.outbox()), 3)                             # one per sourcetype
+        finally:
+            st.close()
+
     def test_structure_job_outbox(self):
         before = snapshot(self.inv)
         rc = structure_job.main(["--inv", str(self.inv), "--data-dir", str(self.data)])
