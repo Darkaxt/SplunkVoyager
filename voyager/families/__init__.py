@@ -15,7 +15,7 @@ from voyager.families.unix import Unix
 from voyager.families.windows import Windows
 from voyager.sources.shape import detect_format, fields
 
-FAMILIES: tuple[Family, ...] = (Http(), Windows(), Mail(), Network(), Unix(), Directory(), App())   # V6: app is last
+FAMILIES: tuple[Family, ...] = (Http(), Directory(), Windows(), Mail(), Network(), Unix(), App())   # V6: app is last; V5: directory before windows (1644)
 THRESHOLD = 0.5
 MAX_EVENTS = 10_000                      # events per profile the parsers read (C: cost at scale), stated in reports
 _ORDER = {f.name: i for i, f in enumerate(FAMILIES)}   # a tie goes to the family listed first

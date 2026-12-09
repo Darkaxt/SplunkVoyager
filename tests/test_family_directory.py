@@ -89,3 +89,22 @@ class DirectoryTest(unittest.TestCase):
                                          "entries": "3"}),
                          [("account", "uid=jdoe", "searched", "object", "dc=example,dc=org")])
         self.assertEqual(self.fam.facts({"operation": "SRCH", "base": "dc=example,dc=org"}), [])
+
+
+class DirectoryBeforeWindowsTest(unittest.TestCase):
+    """V5 ruling: a 1644 search event that the windows family also reads goes to directory (listed first)."""
+
+    RAW = ('EventCode=1644 Computer=dc1.corp.example Data[Client]=192.0.2.5:50123 '
+           'Data[StartingNode]="DC=corp,DC=example" Data[Filter]="(objectClass=user)" Data[EntriesReturned]=500')
+
+    def test_both_recognise_directory_reads_it(self):
+        fmt = detect_format(self.RAW)
+        win = families.get("windows")
+        self.assertTrue(win.recognised(win.parse(self.RAW, fmt, fields(self.RAW, fmt))[0]))
+        fam, f = families.read({"_raw": self.RAW})
+        self.assertEqual(fam.name, "directory")
+        self.assertEqual((f["operation"], f["base"]), ("SRCH", "DC=corp,DC=example"))
+
+    def test_tie_chooses_directory(self):
+        fams = {"windows": {"events": 4, "recognised": 4}, "directory": {"events": 4, "recognised": 4}}
+        self.assertEqual(families.choose(fams)["name"], "directory")
