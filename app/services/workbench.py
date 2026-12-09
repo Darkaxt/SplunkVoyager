@@ -372,6 +372,10 @@ def impact(slug, action, jid=None, values=None, earliest=None, latest=None):
         if kept:
             lines.append(f"{len(kept)} search folder(s) are shared with values that stay: they are kept, and the "
                          "removed values' events in them are no longer used.")
+        if values is not None and stay:
+            lines.append("An event found by a removed value and by a value searched separately that stays was counted "
+                         "under the value searched first: if that is a removed value, the graph shows the event no "
+                         "longer until the value that stays is searched again.")
         lines.append("Getting them back means searching Splunk again. This cannot be undone.")
         if values is not None:
             lines.append("The values: " + ", ".join(s["value"] for s in gone))
@@ -1000,8 +1004,8 @@ def start_auth(slug):
     return jid
 
 
-ENTITY_OUTPUTS = ("graph.html", "graph_entities.xlsx", "auth_report.html", "auth_events.xlsx", "auth_events.jsonl",
-                  "graph_entities.csv", "auth_events.csv")      # the last two: older investigations (U1)
+ENTITY_OUTPUTS = ("graph.html", "graph_entities.xlsx", "auth_report.html", "auth_events.xlsx",
+                  "auth_events.jsonl", "graph_entities.csv", "auth_events.csv")     # the last three: older investigations (U1)
 
 
 def _entities_plan(d, values=None):
@@ -1041,8 +1045,10 @@ def delete_entities(slug, values=None):
         shutil.rmtree(ed, ignore_errors=True)
         return None
     case, gone, stay, dirs, _ = _entities_plan(d, set(values))
+    from voyager import mapper_store
     for p in dirs:
         shutil.rmtree(p, ignore_errors=True)
+        mapper_store.drop(ed, p.relative_to(ed).as_posix())     # what their pulls kept (Stage 4.3)
     case["seeds"] = stay
     used = {s.get("group") for s in stay}
     case["groups"] = {g: v for g, v in (case.get("groups") or {}).items() if g in used}

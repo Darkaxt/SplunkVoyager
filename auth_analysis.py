@@ -1,10 +1,13 @@
-"""Authentication analysis of an entity-mapper dump: failed, locked and successful logons per account and per
-source, from the raw events the entity mapper exported. Facts only, as an HTML report and a CSV of every
-parsed event.
+"""Authentication analysis of an entity-mapper investigation: failed, locked and successful logons per account
+and per source. Facts only, as an HTML report and a workbook of every parsed event.
+
+Since Stage 4.3 the entity mapper parses the authentication events of each Splunk window as it arrives and keeps
+them (raw text whole) in <entities>/mapper.db; nothing else of the pulled events is kept. A pull made by an
+earlier version (part files) is read into the same table once.
 
   python auth_analysis.py data\\investigations\\<case>        -> <case>\\entities\\auth_report.html (+ auth_events.xlsx)
 
-Formats parsed (from _raw; the dump holds _time, _raw, index, sourcetype, host):
+Formats parsed (from _raw; a pull returns _time, _raw, index, sourcetype, host):
   oracle:audit:db       LOGON rows: USERNAME, RETURNCODE, DB_NAME / CDB_NAME / CLUSTER_NAME, USERHOST, client
                         address, OS user, DBLINK_INFO
   oracle:audit:text     CONNECT records (length-prefixed fields): DATABASE USER, STATUS, PRIVILEGE, CLIENT USER,
@@ -270,60 +273,20 @@ def parser_for(st):
     return None
 
 
-# ------------------------------------------------------------------ reading the dump
+# ------------------------------------------------------------------ reading what the pulls kept
 def read_dump(case, log=print):
-    """All parsed events from every raw folder under the case (seeds/*/raw/*), each event once."""
+    """Every parsed authentication event of the investigation (each once, time order) and the counters, from
+    <entities>/mapper.db; an earlier version's raw folders (seeds/*/raw/*, groups/*/raw/*) are read in first."""
+    from voyager import mapper_store as ms
     root = Path(case)
     ed = root / "entities" if (root / "entities").is_dir() else root
-    dirs = sorted(p for sub in ("seeds", "groups") for p in (ed / sub).glob("*/raw/*") if p.is_dir())
-    if not dirs:
+    if not ms.has_pulls(ed):
         raise SystemExit(f"No raw folders under {ed / 'seeds'} or {ed / 'groups'}")
-    events, seen, stats = [], set(), Counter()
-    coverage = defaultdict(lambda: [0, 0])          # sourcetype -> [events analysed, events not analysed]
-    t0, last = time.time(), time.time()
-    for i, d in enumerate(dirs, 1):
-        meta = {}
-        try:
-            meta = json.loads((d / "node.json").read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            pass
-        for part in exportfiles.parts(d, "jsonl"):
-            with part.open() as fh:
-                for line in fh:
-                    try:
-                        r = json.loads(line)
-                    except ValueError:
-                        continue
-                    r = r.get("result", r) if isinstance(r, dict) else {}
-                    raw = str(r.get("_raw") or "")
-                    st = r.get("sourcetype") or meta.get("sourcetype") or ""
-                    p = parser_for(st)
-                    stats["read"] += 1
-                    if not p or not raw:
-                        coverage[st or "(no sourcetype)"][1] += 1
-                        continue
-                    key = hashlib.blake2b(f"{st}\x00{r.get('host', '')}\x00{r.get('_time', '')}\x00{raw}".encode(
-                        "utf-8", "surrogatepass"), digest_size=12).digest()
-                    if key in seen:
-                        stats["duplicates"] += 1
-                        continue
-                    seen.add(key)
-                    coverage[st][0] += 1
-                    t = _epoch(r.get("_time"))
-                    base = {"t": t, "sourcetype": st, "host": r.get("host", ""), "raw": raw}
-                    try:
-                        evs = p(raw, base)
-                    except Exception as e:            # one odd event never stops the analysis
-                        stats[f"unparsed {st}"] += 1
-                        continue
-                    for e in evs:
-                        events.append(e)
-                        stats[f"{st}: {e['kind']}"] += 1
-        if time.time() - last > 20 or i == len(dirs):
-            last = time.time()
-            log(f"Read {i}/{len(dirs)} folders, {stats['read']:,} events, {len(events):,} authentication / connection events")
-    events.sort(key=lambda e: (e["t"] is None, e["t"] or 0))     # events without a readable time last
-    stats["coverage"] = {k: v for k, v in sorted(coverage.items())}
+    n = ms.ingest_legacy(ed, log=log)
+    events = list(ms.auth_events(ed))
+    stats = ms.auth_stats(ed)
+    log(f"{len(events):,} authentication / connection events of {stats.get('read', 0):,} events pulled"
+        + (f" ({n} earlier pull(s) read now)" if n else ""))
     return events, stats
 
 
@@ -457,17 +420,15 @@ EVENT_COLS = ["time_utc", "kind", "result", "code", "meaning", "account", "targe
               "src_host", "os_user", "program", "privilege", "auth", "via", "sourcetype", "host"]
 
 
+def event_row(e):
+    return [utc(e["t"])] + [e.get(c, "") for c in EVENT_COLS[1:]]
+
+
 def write_events(events, ed):
-    """Every event: auth_events.xlsx for people (X2, values as text), auth_events.jsonl for the attack map."""
+    """Every event: auth_events.xlsx for people (X2, values as text). The attack map reads the events from
+    mapper.db (Stage 4.3), so no other copy is written."""
     from voyager.xlsx import write_xlsx
-    ed = Path(ed)
-    rows = lambda: ([utc(e["t"])] + [e.get(c, "") for c in EVENT_COLS[1:]] for e in events)
-    write_xlsx(ed / "auth_events.xlsx", [("Auth events", EVENT_COLS, rows())])
-    tmp = ed / "auth_events.jsonl.tmp"
-    with open(tmp, "w", encoding="utf-8", newline="\n") as fh:       # ASCII JSON: a lone surrogate can't break it
-        for r in rows():
-            fh.write(json.dumps(dict(zip(EVENT_COLS, r)), default=str) + "\n")
-    tmp.replace(ed / "auth_events.jsonl")
+    write_xlsx(Path(ed) / "auth_events.xlsx", [("Auth events", EVENT_COLS, (event_row(e) for e in events))])
 
 
 def _report(fh, facts, stats, title):

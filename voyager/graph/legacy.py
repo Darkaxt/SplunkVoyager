@@ -27,6 +27,7 @@ if str(ROOT) not in sys.path:
 
 import json  # noqa: E402
 
+import exportfiles  # noqa: E402
 import pivot_graph  # noqa: E402
 from voyager.graph import store as gstore  # noqa: E402
 from voyager.graph.entities import canonical  # noqa: E402
@@ -47,9 +48,11 @@ def _seeds(inv_dir):
 
 
 def pulls(inv_dir):
-    """[(seed, node.json path, tag)] of every raw pull of the case (cheap: globs, reads no events)."""
+    """[(seed, node.json path, tag)] of every raw pull of the case that kept its events in part files (cheap: globs,
+    reads no events). A Stage 4.3 pull keeps no events (only what the graph needs, in mapper.db): nothing to import."""
     cdir, seeds = _seeds(inv_dir)
-    return [(sd, meta, tag) for sd in seeds for meta, tag in pivot_graph.seed_raw(cdir, sd)]
+    return [(sd, meta, tag) for sd in seeds for meta, tag in pivot_graph.seed_raw(cdir, sd)
+            if exportfiles.parts(Path(meta).parent, "jsonl")]
 
 
 def folders(inv_dir):

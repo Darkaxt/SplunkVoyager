@@ -540,13 +540,13 @@ class AuthAnalysisTest(unittest.TestCase):
             html_ = Path(d, "entities", "auth_report.html").read_text(encoding="utf-8")
             self.assertIn('"logons": 18', html_)
             self.assertNotIn("__DATA__", html_)
-            import openpyxl                     # X2: a workbook for people, JSONL for the attack map, no CSV
-            ws = openpyxl.load_workbook(Path(d, "entities", "auth_events.xlsx")).active
+            import openpyxl                     # X2: a workbook for people; the attack map reads mapper.db; no CSV
+            wb = openpyxl.load_workbook(Path(d, "entities", "auth_events.xlsx"))
+            ws = wb.active
             self.assertEqual(ws.max_row, 1 + 22)
             self.assertEqual(ws.cell(1, 1).value, "time_utc")
-            lines = Path(d, "entities", "auth_events.jsonl").read_text(encoding="utf-8").splitlines()
-            self.assertEqual(len(lines), 22)
-            self.assertEqual(set(json.loads(lines[0])), {c.value for c in ws[1]})
+            wb.close()
+            self.assertFalse(Path(d, "entities", "auth_events.jsonl").exists())
             self.assertFalse(Path(d, "entities", "auth_events.csv").exists())
             # quick check: who sent failures to whom, and each named system's place
             import bf_check
@@ -1112,21 +1112,10 @@ class EndToEndTest(unittest.TestCase):
         for v in ("198.51.100.23", "cb.attacker.example"):
             self.run_py("pivot_graph.py", "seed", case, v, "--earliest", "1792454400", "--latest", "1792713600",
                         "--poll", "1")
-        self.assertFalse([p for p in case.rglob("part-*") if p.suffix != ".zip"])   # every window compressed
-        self.assertTrue(list(case.rglob("part-*.zip")))
+        self.assertFalse(list(case.rglob("part-*")))           # Stage 4.3: no pulled event is kept as a file
+        self.assertTrue((case / "mapper.db").is_file())
         self.run_py("pivot_graph.py", "build", case, "-o", case / "graph.html", "--bin", "1")
         html = (case / "graph.html").read_text(encoding="utf-8")
-        # the same graph from loose part files (unpacked) as from the zips
-        import zipfile
-        loose = Path(self.tmp.name, "case_loose")
-        shutil.copytree(case, loose)
-        for z in loose.rglob("part-*.zip"):
-            with zipfile.ZipFile(z) as zz:
-                zz.extractall(z.parent)
-            z.unlink()
-        self.run_py("pivot_graph.py", "build", loose, "-o", loose / "graph.html", "--bin", "1")
-        strip = lambda h: re.sub(r'"generated":"[^"]*"|"case":"[^"]*"|"cases":\[[^\]]*\]', "", h)
-        self.assertEqual(strip(html), strip((loose / "graph.html").read_text(encoding="utf-8")))
         self.assertIn("fw:traffic", html)
         self.assertIn("linux_secure", html)
         self.assertIn('"kind":"cooccur"', html)       # the two seeds appear in the same web request
@@ -1140,9 +1129,7 @@ class EndToEndTest(unittest.TestCase):
         exports = re.findall(r">>> export -> (\S+)", r.stdout)
         self.assertEqual(sum(e.endswith("stage1") for e in exports), 1)              # one stage-1 search for both
         self.assertFalse((both / "seeds").exists())
-        rows = lambda c: sum(1 for d in c.rglob("node.json") for part in exportfiles.parts(d.parent, "jsonl")
-                             for line in part.open() if line.strip())
-        self.assertLess(rows(both), rows(case))                     # the shared web request is stored once
+        self.assertFalse(list(both.rglob("part-*")))
         for man in both.glob("groups/*/raw/*/manifest.json"):          # Splunk refuses mvappend() of one argument
             q = json.loads(man.read_text())["query"]
             self.assertTrue("mvappend(" not in q or q.count("searchmatch(") >= 2, q)

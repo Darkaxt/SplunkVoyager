@@ -27,7 +27,8 @@ def raw_folders(inv_dir) -> list[Path]:
 
 def saved_events(inv_dir, errors=None):
     """Every saved raw event (streamed), with index and sourcetype filled from its folder's node.json when the
-    event lacks them. A folder that cannot be read is skipped and named in `errors` when a list is given."""
+    event lacks them. A folder that cannot be read is skipped and named in `errors` when a list is given. Only an
+    earlier version's pulls saved their events (part files); a Stage 4.3 pull keeps none."""
     for folder in raw_folders(inv_dir):
         try:
             meta = json.loads((folder / "node.json").read_text(encoding="utf-8"))
