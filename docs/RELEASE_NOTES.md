@@ -1,5 +1,16 @@
 # Release notes
 
+## Release 6.1.1 (2026-12-09): a posting queued before 6.1 no longer blocks posting
+
+A job queued before Release 6.1 has no runner recorded, so 6.1 kept showing a dead one as "queued", refused
+*Post pending now* ("already being posted") and kept the Sources page polling every 3 s. A job still
+queued without a runner two minutes after it was queued never started: it shows "interrupted" (the job never
+started) and the next one can run. Resuming a job queues it afresh.
+
+### Do this after updating
+
+Nothing: the update restarts Voyager.
+
 ## Release 6.1 (2026-12-09): field fixes for the profiler and the outbox
 
 Owner, after Release 6: the CPU stayed near 90%, the Sources page had to be reloaded, reports waited for the end of

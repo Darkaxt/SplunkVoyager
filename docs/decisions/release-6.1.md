@@ -30,3 +30,7 @@ about a dozen reports were blocked by the leak check. Rulings, each with what it
 - **The Sources page follows itself.** It fetches itself every 3 s while the profiler or the sending runs, every
   20 s otherwise, not while the tab is hidden, and swaps in the run, the sending and the outbox list (parsed nodes,
   no HTML strings). Only the newest run of each is read for the page.
+- **6.1.1: a queued job without a runner after 120 s is interrupted.** Every job is spawned as it is queued, so
+  this means it never started (jobs queued before 6.1 record no runner). Resuming sets `queued_at` and drops the
+  old runner. Cost if wrong: a machine so loaded that a runner takes over two minutes to be recorded shows a live
+  job as interrupted until it records itself; the job still runs.
