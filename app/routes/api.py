@@ -80,6 +80,8 @@ def receive_cookies():
                             'message': 'Cookies are accepted only from a Splunk instance configured in Settings.'}), 403
         data = request.json
         keepalive = bool(data.get('keepalive'))
+        from app.services import bridge
+        bridge.seen(origin, data.get('script'), keepalive)   # what posted, for Settings (T2); never the cookies
         domain = urlsplit(origin).hostname
         cookies = data.get('cookies', {})
 

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Voyager session bridge
 // @namespace    http://splunkvoyager.local/
-// @version      0.6
+// @version      0.7
 // @updateURL    __BACKEND__/voyager.user.js
 // @downloadURL  __BACKEND__/voyager.user.js
 // @description  Extract Splunk cookies (including HTTP-only) and send to local backend; keep-alive tab reloads on request
@@ -20,6 +20,9 @@ console.log("SplunkVoyager: Script initialized");
     // Configuration
     const backendUrl = '__BACKEND__/api/receive_cookies';
     const accessToken = '__TOKEN__';   // this Voyager install's access token; reinstall the script if it changes
+    // Reported with each post so Settings can tell an outdated script, or one installed for other instances.
+    const SCRIPT = __SCRIPT__;
+    let cookieApi = 'document';        // "gm" when the GM cookie API listed HTTP-only cookies, "gm-no-httponly"
 
     // Keep-alive tab: open any Splunk page with #voyager at the end of the URL once. The mark is kept in
     // sessionStorage, so it survives reloads and SSO redirects in that tab. Only that tab is ever reloaded.
@@ -36,7 +39,9 @@ console.log("SplunkVoyager: Script initialized");
         if (typeof GM !== 'undefined' && GM.cookie) {
             try {
                 console.log("SplunkVoyager: Using GM.cookie API");
-                return await GM.cookie.list({ url: window.location.href });
+                const list = await GM.cookie.list({ url: window.location.href });
+                cookieApi = list.some(c => c.httpOnly) ? 'gm' : 'gm-no-httponly';
+                return list;
             } catch (error) {
                 console.error("SplunkVoyager: Error using GM.cookie:", error);
             }
@@ -51,6 +56,7 @@ console.log("SplunkVoyager: Script initialized");
                         console.error("SplunkVoyager: Error getting cookies:", error);
                         reject(error);
                     } else {
+                        cookieApi = (cookies || []).some(c => c.httpOnly) ? 'gm' : 'gm-no-httponly';
                         resolve(cookies);
                     }
                 });
@@ -59,6 +65,7 @@ console.log("SplunkVoyager: Script initialized");
 
         // Fall back to standard JS cookies if neither API is available
         console.log("SplunkVoyager: Falling back to standard JS cookies (HTTP-only cookies will not be included)");
+        cookieApi = 'document';
         const jsrCookies = getJSCookies();
 
         // Convert JS cookies to array format similar to GM_cookie output
@@ -117,6 +124,7 @@ console.log("SplunkVoyager: Script initialized");
                 url: window.location.href,
                 cookies: cookies,
                 keepalive: isKeepalive(),
+                script: { ...SCRIPT, cookie_api: cookieApi },
                 timestamp: new Date().toISOString()
             };
 

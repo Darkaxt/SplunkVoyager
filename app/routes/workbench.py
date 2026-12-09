@@ -207,6 +207,8 @@ def userscript():
     match = "\n".join(f"// @match        {o}/*" for o in origins)
     js = js.replace("// @match        __MATCH__", match).replace("__BACKEND__", backend)
     js = js.replace("__TOKEN__", current_app.config["VOYAGER_TOKEN"])
+    from app.services import bridge
+    js = js.replace("__SCRIPT__", json.dumps({"version": bridge.USERSCRIPT_VERSION, "matches": origins}))
     return Response(js, mimetype="application/javascript")
 
 
@@ -237,7 +239,9 @@ def api_debug_stacks():
 @workbench_bp.route("/api/settings", methods=["GET", "POST"])
 def api_settings():
     if request.method == "GET":
-        return jsonify({**voyager_settings.load(), "secrets": _secrets_status()})
+        from app.services import bridge
+        return jsonify({**voyager_settings.load(), "secrets": _secrets_status(),
+                        "bridge": bridge.state(voyager_settings.origins())})
     data = _json()
     try:
         return jsonify({**voyager_settings.save(data), "secrets": _secrets_status()})

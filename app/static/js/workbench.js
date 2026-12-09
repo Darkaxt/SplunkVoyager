@@ -138,8 +138,51 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
     };
   }
 
+  // T2: what the userscript reports from each instance (built with DOM methods; refreshed every 30 s)
+  function bridgePanel() {
+    const box = $('#bridge-state');
+    if (!box) return;
+    const API = {'gm': 'Tampermonkey cookie API (BETA), HTTP-only cookies included',
+                 'gm-no-httponly': 'Tampermonkey cookie API without HTTP-only cookies: use the BETA build',
+                 'document': 'page cookies only (no HTTP-only cookies): use Tampermonkey BETA'};
+    const cell = (tr, text, cls) => { const td = document.createElement('td'); td.textContent = text; if (cls) td.className = cls; tr.appendChild(td); };
+    const ago = t => { const s = Math.max(0, Math.round(Date.now() / 1000 - t)); return s < 120 ? `${s} s ago` : `${Math.round(s / 60)} min ago`; };
+    const draw = b => {
+      box.replaceChildren();
+      const tbl = document.createElement('table');
+      tbl.className = 't';
+      const head = document.createElement('tr');
+      ['Instance', 'State', 'Script', 'Cookie reading', 'Keep-alive tab'].forEach(h => { const th = document.createElement('th'); th.textContent = h; head.appendChild(th); });
+      tbl.appendChild(head);
+      (b.instances || []).forEach(i => {
+        const tr = document.createElement('tr');
+        cell(tr, i.origin, 'mono');
+        cell(tr, i.connected ? `connected (${ago(i.last_seen)})` : i.last_seen ? `no tab (last ${ago(i.last_seen)})` : 'never seen', i.connected ? '' : 'muted');
+        cell(tr, i.last_seen == null ? '' : i.version == null ? 'old (no version): reinstall'
+          : `${i.version}${i.version_ok ? '' : ` (current ${b.script_version}): reinstall`}${i.matches_ok ? '' : '; installed for other instances: reinstall'}`);
+        cell(tr, i.cookie_api ? API[i.cookie_api] || i.cookie_api : '');
+        cell(tr, i.keepalive ? 'open' : '');
+        tbl.appendChild(tr);
+      });
+      box.appendChild(tbl);
+      if (b.reinstall) {
+        const p = document.createElement('div');
+        p.className = 'note warn';
+        p.append('The userscript in your browser is outdated or was installed for other instances. ');
+        const a = document.createElement('a');
+        a.className = 'b'; a.href = '/voyager.user.js'; a.target = '_blank'; a.textContent = 'Reinstall the userscript';
+        p.appendChild(a);
+        box.appendChild(p);
+      }
+    };
+    const load = async () => { try { const s = await api('/api/settings'); if (s.bridge) draw(s.bridge); } catch (e) { box.textContent = e.message; } };
+    load();
+    setInterval(load, 30000);
+  }
+
   function settingsPage(instances, def, updateMode) {
     updatesPanel(updateMode);
+    bridgePanel();
     const tbl = $('#inst-table');
     const row = (i = {}) => {
       const tr = document.createElement('tr');
