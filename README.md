@@ -65,8 +65,8 @@ unsigned or untrusted version is then not installed, and the log and Settings â†
 
 For long runs, open one Splunk tab with `#voyager` at the end of its URL: it becomes the keep-alive tab and
 reloads itself when Splunk ends the session, so the pulls continue on their own. While a pull runs, Voyager
-also asks Windows not to go to sleep (closing the lid still does). While a job runs and no keep-alive tab has
-posted for 90 seconds, the investigation page shows a warning. Each running job shows what its step is doing now
+also asks Windows not to go to sleep (closing the lid still does). While a job runs and no keep-alive tab of the
+investigation's Splunk has posted for 90 seconds, the investigation page shows a warning. Each running job shows what its step is doing now
 and how long the step has run (for example "Payload analysis: slices (3/8) Â· 12m 25s").
 
 ## Using the modules

@@ -1,5 +1,54 @@
 # Release notes
 
+## Release 5 (2026-12-09): userscript state in Settings, step progress, keep-alive warning
+
+Maturation stage 8 (`docs/MATURATION.md`: T1-T3, A5, U1, and the A1/U1 deferral carried from Stage 5). Every
+decision taken while implementing it (with what it costs if wrong) and every minor issue the review deferred are in
+`docs/decisions/release-5.md`.
+
+### Do this after updating
+
+**Reinstall the userscript** (Settings, the **Reinstall the userscript** button or the install link). Version 0.7
+reports its state with each cookie post; until you reinstall, Settings shows the old one as "reinstall". The old
+userscript keeps working: cookies are accepted as before. Nothing else is required. A job running during the
+update finishes or resumes, and investigations of every earlier release open as before.
+
+### Changed
+
+- **Userscript state in Settings (T2).** Each configured instance shows whether the userscript is connected (a
+  post within 90 seconds), its version, whether it covers the instances you configured, how it reads cookies
+  (the userscript manager's cookie API, which reads HTTP-only cookies and is BETA, or the page's cookies) and
+  whether a keep-alive tab is open. A post from a Splunk that is no longer configured is still refused, and
+  Settings asks you to reinstall the userscript (it was installed for other instances).
+- **Step progress and keep-alive warning (T3).** A running job shows what its current step is doing and how long
+  the step has run, for example "Payload analysis: slices (3/8) · 12m 25s"; the time keeps counting on the page.
+  The network analysis, attack store, graph, analyzers, entity-mapper store, transforms and source profiler report
+  their stage. While a job runs and no keep-alive tab of the investigation's Splunk has posted for 90 seconds, the
+  investigation page warns that the run stops when the Splunk session expires.
+- **Design notes (A5).** `docs/DESIGN_NOTES.md` now describes the current architecture: processes, data folders,
+  data flow, plugin layer, storage and versions, security boundaries. A test checks that every path it names
+  exists.
+- **Lint (A5).** Unused imports, redefinitions and misplaced imports are removed. `pip install -e .[dev]` adds ruff
+  for development, and a test keeps the code clean (skipped where ruff is not installed; the app never needs it).
+- **Tests (T1).** The old catch-all test file is split into one file per module, with every test kept. New
+  tests cover the findings worker, the attack-map routes and SQL console, the Splunk exporter's time parsing,
+  windows and search request, and the Payload Analyzer findings as Voyager reads them; each was checked to fail
+  against a deliberate fault.
+- **Release 4 compatibility.** Five job scripts no longer add the checkout to Python's path when started by file
+  path. A Release 4 job's stored steps still run: the job runner starts them as package modules.
+
+### Fixed
+
+- The attack map's SQL console accepted `ATTACH DATABASE '<path>'`, which created an empty file at any path the
+  app can write. ATTACH (and so `VACUUM INTO`) is refused now.
+- A test of the jobs page left the exported zip open, so on Windows the run folder could not be removed.
+
+### Known minor issues (deferred by the review)
+
+Listed in `docs/decisions/release-5.md` (lines `minor (deferred)`): the keep-alive warning also shows while only
+local jobs run (they need no Splunk session); a one-off stage line can be skipped on Windows when the page reads
+the stage file at that instant; and three cosmetic leftovers in the code.
+
 ## Release 4.1 (2026-12-09): one package, analyzer plugins, findings and results read page by page
 
 Maturation stages 5, 6 and 7 (`docs/MATURATION.md`: A1-A7, P1-P5, H3-H5, C1-C5, U1). Every decision taken while

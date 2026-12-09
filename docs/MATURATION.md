@@ -355,7 +355,7 @@ of the active stage is in `docs/plans/`.
 | 5 | COMPLETE (2026-12-09) | A1-A4, A6, A7, U1 (incl. the Stage 3 deferral: versions of investigation and job JSON) | 0 | 1 (A1/U1: remove the by-path bootstrap of five job scripts, Stage 8) | No release (ships with **Release 4.1**); see "Stage 5 evidence" below |
 | 6 | COMPLETE (2026-12-09) | P1-P5, U1 (Stage 6 scope) | 0 | 1 (A1/U1: the by-path bootstrap of five job scripts, Stage 8, carried from Stage 5) | No release (ships with **Release 4.1**); see "Stage 6 evidence" below |
 | 7 | COMPLETE (2026-12-09) | H3-H5, C1-C5, U1 (Stage 7 scope) | 0 | 1 (A1/U1: the by-path bootstrap of five job scripts, Stage 8, carried from Stage 5) | **Release 4.1**; see "Stage 7 evidence" below |
-| 8 | planned | | | | |
+| 8 | COMPLETE (2026-12-09) | T1-T3, A5, U1 (incl. the Stage 5 deferral A1/U1: the by-path bootstrap) | 0 | 0 | **Release 5**; see "Stage 8 evidence" below |
 
 ### Stage 1 evidence (2026-12-08)
 
@@ -766,3 +766,32 @@ Plan: `docs/plans/2026-12-09-stage7-findings-polling.md`; its rulings are in `do
 - Tracked deferral carried from Stage 5 (Stage 8): the five guarded by-path bootstrap lines.
 - Refactoring assessment: the Release 4 findings and query-result readers are the U1 compatibility layer; one
   write path each. No consolidation stage is needed.
+
+### Stage 8 evidence (2026-12-09, Release 5)
+
+Plan: `docs/plans/2026-12-09-stage8-tests-ux-docs.md`; its rulings are in `docs/decisions/release-5.md`.
+- A1/U1 (Stage 5 deferral): the five guarded by-path bootstrap blocks are gone; only `voyager/vendored.py` edits
+  `sys.path`. A Release 4 job's by-path step runs as the package module (`Release4LaunchTest`, a real run), and
+  each module's usage line says `python -m` (`tests/test_package_layout.py`).
+- T1: `tests/test_voyager.py` is split into seven files per module with the same 29 tests and identical class
+  bodies. New: `tests/test_findings_worker.py`, `tests/test_attack_map_routes.py` (routes and the SQL console:
+  writes, ATTACH and VACUUM INTO refused, the Excel export streams every row), `tests/test_splunk_export.py`,
+  `tests/test_payload_assessor.py`; each new test was run against a deliberate fault and failed (26 faults). The
+  console's ATTACH created files anywhere; it is refused now (`connect_ro` authorizer).
+- T2: Settings shows each instance's userscript state (connected, version, instance list, cookie reading, keep-alive
+  tab) and a reinstall button when the script is old, covers other instances, or posts from an instance no longer
+  configured; an old script's cookies are still accepted (`tests/test_bridge.py`; isolated-harness page check).
+- T3: steps report their stage to `jobs/<id>/stage.json` (`voyager/progress.py`, through `voyager_settings.env`);
+  the job row shows stage and time in the step and the ETag follows the file; the investigation page warns while
+  a job runs and no keep-alive tab of its instance posted for 90 s (`tests/test_progress.py`; isolated-harness
+  page check). A stage file held open by the server never stops the job runner.
+- A5: `docs/DESIGN_NOTES.md` describes the current architecture and every path it names exists
+  (`tests/test_docs_paths.py`); `ruff` F401/F811/E402 is clean (`tests/test_lint.py`, ruff in the `dev` group).
+- U1: no stored format changed; Release 4.1 jobs resume (their steps start with `-m`); userscript 0.5/0.6 keep
+  posting cookies.
+- Whole-branch review (fresh Opus reviewer): 0 critical, 2 important fixed (keep-alive of the investigation's own
+  instance; a script on a replaced instance asks for a reinstall), 4 minors re-graded important and fixed, each with
+  a test that failed first; 3 minors deferred, 4 rulings (ledger, Release 5 notes).
+- Full suite (pipeline gate): 562 passed, 1 514 subtests; `data/` unchanged.
+- Refactoring assessment: the progress helper is one write path and one reader; the bridge state is one in-memory
+  owner. No consolidation stage is needed.
