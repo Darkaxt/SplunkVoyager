@@ -117,8 +117,9 @@
 
   <div class="panel full">
     <div class="toolbar"><h2 style="margin:0">Jobs</h2><span class="sub">Running jobs keep going if you close this page or restart Voyager.</span></div>
+    <div id="keepalive-warn" class="note warn" hidden>No keep-alive tab is open: a long run stops when the Splunk session
+      expires. Open any Splunk page with <span class="mono">#voyager</span> at the end of the URL.</div>
     <div id="jobs"></div>
-    
   </div>
 </div>
 {% endblock %}

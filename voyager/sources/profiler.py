@@ -21,6 +21,7 @@ import time
 from pathlib import Path
 
 
+from voyager import progress  # noqa: E402
 from voyager import pull  # noqa: E402
 from voyager.common import spl_quote  # noqa: E402
 from voyager.sources import github  # noqa: E402
@@ -188,6 +189,7 @@ def main(argv=None, log=print):
                 if r.get("index"):
                     names.add(str(r["index"]))
 
+    progress.stage("Inventory of sourcetypes")
     log("Inventory: sourcetypes of the last 24 hours")
     if not search(a, work, INVENTORY_SPL, take_inventory, log):
         return 1
@@ -201,6 +203,7 @@ def main(argv=None, log=print):
         log(f"{len(inventory)} sourcetypes, {len(inventory) - len(todo)} profiled recently, {len(todo)} to profile")
         counts: dict = {}
         for i, st in enumerate(todo, 1):
+            progress.stage("Profiling sourcetypes", i - 1, len(todo))
             log(f"[{i}/{len(todo)}] {store.pseudonym('sourcetype', st)}")
             r = profile_one(a, work, store, st, names, extra, log)
             counts[r] = counts.get(r, 0) + 1

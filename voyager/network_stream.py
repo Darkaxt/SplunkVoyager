@@ -32,6 +32,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
+from voyager import progress  # noqa: E402
 from voyager import vendored
 from voyager.pull import ROOT, WindowSink, run_pull, session
 
@@ -214,6 +215,7 @@ class NetworkSink(WindowSink):
         self.kept = len(self.groups)
 
     def on_committed(self, w):
+        progress.stage(f"Splunk stream: window {w['n']} analysed")
         reqs = sum(v[0] for v in self.sites.values())
         self.log(f"[{datetime.now():%H:%M:%S}] Window {w['n']}: {reqs:,} requests in "
                  f"{sum(v[1] for v in self.sites.values()):,} groups, {self.kept:,} with a payload kept")
@@ -264,6 +266,7 @@ def _crawl_units(con, report, final):
 def refresh(run_dir, log=None, final=False):
     """Analysis, attack store, report view, HTML report and findings from stream.db as it is now (final: the
     whole range is pulled)."""
+    progress.stage("Final analysis from the stream" if final else "Analysis from the stream: refreshing")
     log = log or (lambda m: print(m, file=sys.stderr, flush=True))
     nd = Path(run_dir).resolve()
     db = nd / "stream.db"

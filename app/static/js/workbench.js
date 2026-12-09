@@ -520,6 +520,22 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
     }
 
     // jobs
+    // time in the running step: "12m 03s", "2h 05m"
+    function dur(sec) {
+      sec = Math.max(0, Math.floor(sec));
+      const two = n => String(n).padStart(2, '0');
+      return sec >= 3600 ? `${Math.floor(sec / 3600)}h ${two(Math.floor(sec / 60) % 60)}m` : `${Math.floor(sec / 60)}m ${two(sec % 60)}s`;
+    }
+    // the step's clock goes on between answers (an unchanged investigation answers 304)
+    setInterval(() => document.querySelectorAll('#jobs [data-since]').forEach(el => {
+      el.textContent = dur((Date.now() - Number(el.dataset.since)) / 1000);
+    }), 1000);
+    function stageHtml(j, at) {
+      if (j.status !== 'running' || j.elapsed == null) return '';
+      const since = (at || Date.now()) - j.elapsed * 1000;
+      const st = j.stage ? `${esc(j.stage.stage)}${j.stage.total ? ` (${j.stage.done}/${j.stage.total})` : ''} · ` : '';
+      return `<div class="muted" style="font-size:11.5px">${st}<span data-since="${since}">${dur(j.elapsed)}</span></div>`;
+    }
     function jobsHtml(inv) {
       if (!inv.jobs.length) return '<div class="empty">No jobs yet.</div>';
       return `<table class="t"><tr><th>Job</th><th>Status</th><th>Step</th><th>Started</th><th>Ended</th><th></th></tr>` +
@@ -531,7 +547,7 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
           return `<tr><td><b>${esc(j.title)}</b><div class="muted mono" style="font-size:11.5px">${esc(j.kind)} · ${esc(j.id)}</div>
               ${j.error ? `<div class="err">${esc(j.error)}</div>` : ''}</td>
             <td>${badge(j.status)}</td>
-            <td>${j.status === 'done' ? `<span class="muted">${j.steps.length} steps</span>` : `${Math.min(j.step + 1, j.steps.length)}/${j.steps.length} ${esc(stepName)}`}${pr}</td>
+            <td>${j.status === 'done' ? `<span class="muted">${j.steps.length} steps</span>` : `${Math.min(j.step + 1, j.steps.length)}/${j.steps.length} ${esc(stepName)}`}${stageHtml(j, inv._at)}${pr}</td>
             <td class="mono nowrap muted">${esc(fmt(j.started))}</td><td class="mono nowrap muted">${esc(fmt(j.ended))}</td>
             <td class="nowrap">
               ${running ? `<button class="danger" data-act="stop" data-j="${esc(j.id)}">Stop</button>` : ''}
@@ -608,6 +624,7 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
       $('#nf-sub').textContent = inv.network.length ? `${inv.network.length} run${inv.network.length > 1 ? 's' : ''}` : '';
       logPanels.forEach(p => { if (p.box.isConnected) p.top = p.pre.scrollTop; });
       setHtml($('#jobs'), jobsHtml(inv));
+      $('#keepalive-warn').hidden = !(inv.jobs.some(j => j.status === 'running') && inv.keepalive === false);
       renderLogs(inv);
       force = false;
     }
@@ -627,6 +644,7 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
         const inv = ct.includes('json') ? await r.json() : await r.text();
         if (!r.ok) { const e = new Error((inv && inv.message) || `HTTP ${r.status}`); e.status = r.status; e.data = inv; throw e; }
         etag = r.headers.get('ETag');
+        inv._at = Date.now();          // when the elapsed times in it were measured
         // full logs for the open ones
         await Promise.all(inv.jobs.filter(j => openLogs.has(j.id)).map(async j => { j.log = await api(`${base}/jobs/${j.id}/log?tail=400`); }));
         render(inv);

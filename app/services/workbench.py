@@ -26,6 +26,7 @@ from pathlib import Path
 from voyager import voyager_settings
 from voyager import common
 from app.config import DATA_DIR, logger
+from app.services import bridge
 
 ROOT = Path(__file__).resolve().parents[2]
 INV_ROOT = Path(DATA_DIR) / "investigations"
@@ -316,6 +317,7 @@ def get_investigation(slug):
     jobs = [job_status(d, j.name) for j in (d / "jobs").glob("*") if j.is_dir()]
     jobs.sort(key=lambda j: (j.get("created") or "", j["id"]), reverse=True)   # newest first
     inv["jobs"] = jobs
+    inv["keepalive"] = bridge.keepalive_open()
     from voyager import blocklist
     bl = blocklist.from_settings()
     net = []
@@ -697,6 +699,7 @@ def investigation_etag(slug):
     if any(k.startswith(root) for k in list(_findings_jobs)):
         return None
     h = hashlib.sha1(_BOOT.encode())
+    h.update(f"keepalive|{bridge.keepalive_open()}\n".encode())
     _stat_into(h, d / "investigation.json")
     _stat_into(h, voyager_settings.SETTINGS_PATH)
     try:
@@ -707,6 +710,7 @@ def investigation_etag(slug):
         jd = d / "jobs" / jid
         _stat_into(h, jd / "job.json")
         _stat_into(h, jd / "log.txt")
+        _stat_into(h, jd / "stage.json")
         job = _read(jd / "job.json", {}) or {}
         status = job.get("status")
         if status in ("running", "waiting"):
@@ -784,6 +788,10 @@ def job_status(d, jid, tail=40):
     out["step"] = job.get("step", 0)
     out["steps"] = [s["name"] for s in steps]
     out["progress"] = _progress(job) if job.get("status") in ("running", "interrupted", "stopped") else None
+    running = job.get("status") == "running"
+    st = _read(jd / "stage.json", None) if running else None
+    out["stage"] = {k: st.get(k) for k in ("stage", "done", "total")} if isinstance(st, dict) and st.get("stage") else None
+    out["elapsed"] = max(0, int(time.time() - job["step_started"])) if running and job.get("step_started") else None
     if tail:
         out["log"] = _tail(jd / "log.txt", tail)
     return out

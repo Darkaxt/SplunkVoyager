@@ -36,6 +36,7 @@ from collections import defaultdict
 from datetime import datetime
 from pathlib import Path
 
+from voyager import progress  # noqa: E402
 from voyager import vendored
 from voyager import common
 
@@ -179,6 +180,7 @@ def _own_domains(sites):
 
 def resources(db, log=None):
     """res (kind, value) and res_pay (resource, payload) from every payload's stored analysis."""
+    progress.stage("Attack store: resources")
     log = log or (lambda m: None)
     db.executescript("""DROP TABLE IF EXISTS res; DROP TABLE IF EXISTS res_pay;
         CREATE TABLE res(id INTEGER PRIMARY KEY, kind TEXT, value TEXT);
@@ -213,6 +215,7 @@ def groupings(db, log=None):
     """src_node / site_node: the hierarchy each ring of the map opens.
     Sources: campaign (addresses that keep appearing in the same request groups) > network (/24, /48) > address.
     Sites: the domain tree (a parent with a single child is skipped) > site; bare-address sites under their /24."""
+    progress.stage("Attack store: groupings")
     import ipaddress
     log = log or (lambda m: None)
     db.executescript("""DROP TABLE IF EXISTS src_node; DROP TABLE IF EXISTS site_node;
@@ -316,6 +319,7 @@ def groupings(db, log=None):
 def ring(db, log=None):
     """What the ring map needs beyond the pair tables: figures of every group (exact distinct payloads over the
     group's members), drawing activity per address and site, and which sites each resource was asked for on."""
+    progress.stage("Attack store: ring figures")
     log = log or (lambda m: None)
     from voyager import network_map as nm
     db.executescript("""DROP TABLE IF EXISTS node_fig; DROP TABLE IF EXISTS act_ip_site; DROP TABLE IF EXISTS res_site;
@@ -451,6 +455,7 @@ def store_path(analysis):
 
 def build(analysis, out=None, requests=None, log=None, workers=None, batch=20000):
     """Build the store beside the analysis (attack.db). Returns its path."""
+    progress.stage("Attack store: reading the analysis")
     from voyager import network_feed as nf
     from concurrent.futures import ProcessPoolExecutor
     log = log or (lambda m: print(m, file=sys.stderr, flush=True))
@@ -737,6 +742,7 @@ def aggregates(db, log=None):
     per source and per site, the drawing activity per address set + target + time bucket, and the global
     timeline. Distinct payloads are counted exactly: pass 1 walks the request groups payload by payload,
     pass 2 walks them injection point by injection point (site, path, parameter, time)."""
+    progress.stage("Attack store: aggregates")
     from voyager import network_map as nm
     log = log or (lambda m: print(m, file=sys.stderr, flush=True))
     for t in ("pair", "pair_path", "point", "src", "site", "act", "act_site", "tl", "tl_src"):

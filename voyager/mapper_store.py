@@ -32,6 +32,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 
+from voyager import progress  # noqa: E402
 from voyager import exportfiles  # noqa: E402
 from voyager import pivot_graph as pg  # noqa: E402
 from voyager import analyzers as _analyzers  # noqa: E402
@@ -432,6 +433,7 @@ def ingest_legacy(cdir, log=None):
     n = 0
     for f in todo:
         meta = {}
+        progress.stage("Reading earlier pulls into the store", n, len(todo))
         if (f / "node.json").is_file():
             try:
                 meta = json.loads((f / "node.json").read_text(encoding="utf-8"))

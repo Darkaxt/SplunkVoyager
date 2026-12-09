@@ -19,6 +19,7 @@ from collections import Counter
 from pathlib import Path
 
 
+from voyager import progress  # noqa: E402
 from voyager import pivot_graph  # noqa: E402
 from voyager import pull, transforms  # noqa: E402
 from voyager.graph import store as gstore  # noqa: E402
@@ -162,6 +163,7 @@ def main(argv=None):
                     st.set_run_meta(sub, {"run": a.run, "step": i, "transform": step["transform"],
                                           "machine": a.machine or None, "kind": kind, "values": group,
                                           "earliest": a.earliest, "latest": a.latest, "spl": spl})
+                    progress.stage(f"Step {i + 1}/{depth}: {t['label']} on {len(group)} {kind} value(s)")
                     log(f"Step {i + 1}/{depth}: {t['label']} on {len(group)} {kind} value(s)")
                     rc = run_search(a, st, sub, inv / "graph" / "runs" / a.run / sub.split(".", 1)[1], spl, seeds)
                     if rc:

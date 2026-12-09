@@ -24,6 +24,7 @@ from pathlib import Path
 
 import json  # noqa: E402
 
+from voyager import progress  # noqa: E402
 from voyager import exportfiles  # noqa: E402
 from voyager import pivot_graph  # noqa: E402
 from voyager.graph import store as gstore  # noqa: E402
@@ -105,6 +106,7 @@ def _seen(db, src, ev, keys):
 
 def import_entity_case(inv_dir, st, log=print):
     """Ingest every raw pull of the case as run legacy-<date>. Returns {run, sources, events, facts}."""
+    progress.stage("Importing the entity-mapper searches into the graph")
     todo = folders(inv_dir)
     if not todo:
         raise ValueError("this investigation has no entity-mapper searches to import")

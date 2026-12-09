@@ -37,6 +37,7 @@ from pathlib import Path
 from urllib.parse import quote, quote_plus, unquote, unquote_plus, urlparse
 
 HERE = Path(__file__).resolve().parents[1]          # the repository root
+from voyager import progress  # noqa: E402
 from voyager import exportfiles  # noqa: E402  (export folders: part files or export.zip)
 from voyager.htmlsafe import json_for_script  # noqa: E402
 from voyager import common  # noqa: E402
@@ -428,6 +429,7 @@ def ev_tags(ev):
 def cmd_seeds(args):
     """Several values: one stage-1 search and one raw pull per index/sourcetype for all of them, each event
     tagged in Splunk (searchmatch) with the values it matches, and stored once."""
+    progress.stage("Searching the values")
     case = case_load(args.case)
     vals = list(dict.fromkeys(v.strip() for v in args.iocs if v and v.strip()))
     by_val = {s["value"]: s for s in case["seeds"]}
@@ -500,6 +502,7 @@ def cmd_seeds(args):
 
 
 def run_group(args, gid):
+    progress.stage(f"Searching group {gid}")
     case = case_load(args.case)
     g = case["groups"][gid]
     members = sorted((s for s in case["seeds"] if s.get("group") == gid), key=lambda s: s["gi"])
@@ -683,6 +686,7 @@ def extract(raw, host_field=None):
 # =========================================================================== build
 def cmd_build(args):
     # one or more case folders; seeds with the same value in several cases are kept once (first case wins)
+    progress.stage("Build graph")
     seed_list = []          # (case_dir, seed dict)
     seen_vals = {}
     for cdir in args.case:
