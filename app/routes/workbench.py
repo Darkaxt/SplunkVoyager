@@ -350,7 +350,22 @@ def api_investigation(slug):
         if request.method == "PATCH":
             d = _json()
             wb.update_investigation(slug, **d)
-        return jsonify(wb.get_investigation(slug))
+            return jsonify(wb.get_investigation(slug))
+        # polling (C5): unchanged since the tag the page holds -> 304 and no body
+        tag = wb.investigation_etag(slug)
+        if tag and tag in request.if_none_match:
+            r = Response(status=304)
+            r.set_etag(tag)
+            r.headers["Cache-Control"] = "no-store"
+            return r
+        payload = wb.get_investigation(slug)
+        r = jsonify(payload)
+        r.headers["Cache-Control"] = "no-store"
+        # tagged only when nothing changed while it was built (a findings overview that started loading in the
+        # worker clears the tag: investigation_etag is None until it is ready)
+        if tag and wb.investigation_etag(slug) == tag:
+            r.set_etag(tag)
+        return r
     except FileNotFoundError:
         return _err("no such investigation", 404)
     except (ValueError, RuntimeError) as e:

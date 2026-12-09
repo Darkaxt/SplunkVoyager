@@ -208,6 +208,7 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
     const base = `/api/inv/${slug}`;
     const openLogs = new Set();
     let last = null;
+    let etag = null;     // the tag of the last answer: the server says 304 while nothing changed (C5)
 
     $('#inv-delete').onclick = async () => {
       $('#inv-delete').disabled = true;
@@ -500,7 +501,7 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
     }
     $('#jobs').addEventListener('click', async e => {
       const l = e.target.closest('[data-log]');
-      if (l) { openLogs.has(l.dataset.log) ? openLogs.delete(l.dataset.log) : openLogs.add(l.dataset.log); force = true; render(last); return; }
+      if (l) { openLogs.has(l.dataset.log) ? openLogs.delete(l.dataset.log) : openLogs.add(l.dataset.log); etag = null; force = true; render(last); return; }
       const a = e.target.closest('[data-act]');
       if (!a) return;
       a.disabled = true;
@@ -572,7 +573,17 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
       if (busy) return;
       busy = true;
       try {
-        const inv = await api(base);
+        // ask with the tag of the last answer (none after an action: its result is wanted at once)
+        const r = await fetch(base, {cache: 'no-store', headers: etag && !force ? {'If-None-Match': etag} : {}});
+        if (r.status === 304) {        // nothing changed: the page already shows it
+          lastOk = new Date();
+          notice(null, 'conn');
+          return;
+        }
+        const ct = r.headers.get('content-type') || '';
+        const inv = ct.includes('json') ? await r.json() : await r.text();
+        if (!r.ok) { const e = new Error((inv && inv.message) || `HTTP ${r.status}`); e.status = r.status; e.data = inv; throw e; }
+        etag = r.headers.get('ETag');
         // full logs for the open ones
         await Promise.all(inv.jobs.filter(j => openLogs.has(j.id)).map(async j => { j.log = await api(`${base}/jobs/${j.id}/log?tail=400`); }));
         render(inv);

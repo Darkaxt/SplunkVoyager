@@ -645,6 +645,74 @@ def delete_job(slug, jid):
         shutil.rmtree(d / "network" / jid, ignore_errors=True)
 
 
+_BOOT = f"{os.getpid()}-{time.time_ns()}"     # a restarted (or updated) server never answers 304 to an old tag
+
+
+def _stat_into(h, p):
+    try:
+        st = os.stat(p)
+    except OSError:
+        h.update(f"{p}|-\n".encode())
+        return
+    h.update(f"{p}|{st.st_mtime_ns}|{st.st_size}\n".encode())
+
+
+def _entries_into(h, folder):
+    """The stat of each top-level entry of folder (not recursive: what the page shows is named at the top)."""
+    try:
+        with os.scandir(folder) as it:
+            names = sorted(e.name for e in it)
+    except OSError:
+        h.update(f"{folder}|-\n".encode())
+        return
+    for n in names:
+        _stat_into(h, os.path.join(folder, n))
+
+
+def investigation_etag(slug):
+    """A tag over everything get_investigation(slug) is built from, cheap to compute (stats, no reads but the job
+    files): the page polls every few seconds and gets 304 while it is unchanged (C5). None while a findings
+    overview of the investigation is still loading in the worker: that answer changes without any file changing."""
+    import hashlib
+    d = inv_dir(slug)
+    root = str(d) + os.sep
+    if any(str(k[0]).startswith(root) for k in list(_findings_jobs)):
+        return None
+    h = hashlib.sha1(_BOOT.encode())
+    _stat_into(h, d / "investigation.json")
+    _stat_into(h, voyager_settings.SETTINGS_PATH)
+    try:
+        jids = sorted(j.name for j in (d / "jobs").iterdir() if j.is_dir())
+    except OSError:
+        jids = []
+    for jid in jids:
+        jd = d / "jobs" / jid
+        _stat_into(h, jd / "job.json")
+        _stat_into(h, jd / "log.txt")
+        job = _read(jd / "job.json", {}) or {}
+        status = job.get("status")
+        if status in ("running", "waiting"):
+            h.update(f"alive|{jid}|{bool(_alive(job.get('pid'), jid))}\n".encode())
+        if status in ("running", "interrupted", "stopped", "waiting") and job.get("steps"):
+            st = job["steps"][min(job.get("step", 0), len(job["steps"]) - 1)]
+            for g in st.get("progress", []):
+                for m in sorted(glob.glob(g)):
+                    _stat_into(h, m)
+    nroot = d / "network"
+    try:
+        runs = sorted(n.name for n in nroot.iterdir() if n.is_dir())
+    except OSError:
+        runs = []
+    for run in runs:
+        _entries_into(h, nroot / run)
+        _entries_into(h, nroot / run / "findings")
+    _entries_into(h, d / "entities")
+    ap = (voyager_settings.load().get("analyzer_path") or "").strip()
+    if ap:
+        _entries_into(h, ap)
+    return h.hexdigest()
+
+
 def _alive(pid, jid=None):
     """pid is a running job runner (of job jid when given): process numbers are reused after a restart."""
     from voyager import jobrun
