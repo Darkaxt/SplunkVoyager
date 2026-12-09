@@ -766,7 +766,7 @@ function createEnhancedResultsTable(fields, rows) {
 	function adjustColumnWidths() {
 		const headers = table.querySelectorAll('th:not(.row-number-cell)');
 		headers.forEach((header) => {
-            // Remove previous listener if any to prevent duplicates
+            // Remove the previous handler if any to prevent duplicates
             header.ondblclick = null; // Simple way to remove previous inline handler if set
 
 			// Double-click to expand/collapse column

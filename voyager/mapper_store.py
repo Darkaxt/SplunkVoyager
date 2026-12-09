@@ -12,11 +12,9 @@ what the pivot graph and the authentication analysis need is committed with the 
                ent / ent_bin: entities (pivot_graph.extract of the redacted event) with counts, span, 60-s bins
                ent_sample: up to 3 sample events per entity and value, sample_ev: those events whole (N4)
                co / co_bin / co_seen / co_sample: two values in one event (each event once per pair)
-  auth         (the auth plugin, voyager/analyzers/auth/store.py) auth_block: every authentication event
-               parsed, raw kept whole (N1),
-               deduplicated across pulls (auth_seen), in zlib blocks of up to AUTH_BLOCK events sorted by time
-               (read back merged, auth_events); auth_stat / auth_cov: the analysis' counters;
-               auth_kind / auth_sample: auth_samples.py's kinds and a few events of each shape
+  analyzers    every installed analyzer (voyager.analyzers) sees every raw event and keeps the ones it selects:
+               an_event by default, its own tables otherwise (the auth plugin: voyager/analyzers/auth/store.py).
+               A failing analyzer is reported on stderr and skipped for the rest of that pull; the pull goes on.
 
 Bins are stored at 60 s, so the graph sums them exactly to the 1, 5, 15 or 60 minutes asked at build time. A run
 is dropped with its folder (stale pull, new range, value removed). Pre-4.3 pull folders (part files) are read
@@ -36,7 +34,8 @@ ROOT = Path(__file__).resolve().parent.parent
 
 from voyager import exportfiles  # noqa: E402
 from voyager import pivot_graph as pg  # noqa: E402
-from voyager.analyzers.auth import ANALYZER as _AUTH, store as _auth_store  # noqa: E402
+from voyager import analyzers as _analyzers  # noqa: E402
+from voyager.analyzers.auth import store as _auth_store  # noqa: E402
 from voyager.pull import WindowSink  # noqa: E402
 
 DB = "mapper.db"
@@ -67,7 +66,7 @@ CREATE TABLE IF NOT EXISTS co_bin (a TEXT, b TEXT, run TEXT, tag TEXT, bin INTEG
 CREATE TABLE IF NOT EXISTS co_seen (a TEXT, b TEXT, h BLOB, run TEXT, PRIMARY KEY (a, b, h)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS co_sample (a TEXT, b TEXT, i INTEGER, run TEXT, t REAL, ev INTEGER, idx TEXT, st TEXT,
                                       PRIMARY KEY (a, b, i)) WITHOUT ROWID;
-""" + _auth_store.SCHEMA
+"""
 RUN_TABLES = ("s1", "pt", "pt_bin", "pt_var", "seen", "ent", "ent_bin", "ent_sample", "co", "co_bin", "co_seen",
               "co_sample", "pull_window")
 
@@ -104,11 +103,31 @@ def legacy_done(folder):
     return bool(ws) and all(w.get("state") == "done" for w in ws)
 
 
+def _hook(a, hook, *args):
+    """Run one analyzer hook; True when it worked. A failure is reported and never stops the caller (P3)."""
+    try:
+        getattr(a, hook)(*args)
+        return True
+    except Exception as e:                       # a plugin's bug must not stop a pull or a reader
+        sys.stderr.write(f"analyzer {a.name}: {hook} failed ({type(e).__name__}: {e})\n")
+        return False
+
+
+def _open_analyzers(con):
+    """The installed analyzers whose tables are ready in con (broken ones and failing opens left out)."""
+    return [a for a in _analyzers.installed().values() if not a.broken and _hook(a, "open", con)]
+
+
 class _Sink(WindowSink):
     def __init__(self, cdir, folder):
         super().__init__(path(cdir), run_of(cdir, folder))
         self.con.execute("PRAGMA cache_size = -32768")     # 32 MB of pages at most: the dedupe lookups stay in memory
         self.con.executescript(SCHEMA)
+        self.analyzers = _open_analyzers(self.con)
+
+    def _each(self, hook, *args):
+        """Call a hook of every analyzer still in this pull; one that fails keeps nothing more from it."""
+        self.analyzers = [a for a in self.analyzers if _hook(a, hook, *args)]
 
 
 class Stage1Sink(_Sink):
@@ -177,12 +196,19 @@ class RawSink(_Sink):
 
     def on_begin(self, w):
         self.pt, self.ent, self.cand, self.co, self.co_cand, self.texts = {}, {}, {}, {}, {}, {}
-        _AUTH.begin(self.con, self.run)
+        self._each("begin", self.con, self.run)
 
     def on_rows(self, rows):
         for r in rows:
             r = _unwrap(r)
-            _AUTH.ingest(self.con, self.run, r if r.get("sourcetype") or not self.st else dict(r, sourcetype=self.st))
+            if self.analyzers:
+                e = r if r.get("sourcetype") or not self.st else dict(r, sourcetype=self.st)
+                for a in self.analyzers:
+                    try:
+                        a.ingest(self.con, self.run, e)
+                    except Exception as x:       # reported once; the pull goes on without it
+                        sys.stderr.write(f"analyzer {a.name}: ingest failed ({type(x).__name__}: {x})\n")
+                        self.analyzers = [b for b in self.analyzers if b is not a]
             if self.tags:
                 self._graph(r)
 
@@ -290,13 +316,13 @@ class RawSink(_Sink):
             for i, (h, t) in enumerate(lst[:max(0, CO_SAMPLES - have)]):
                 con.execute("INSERT INTO co_sample VALUES (?,?,?,?,?,?,?,?)",
                             (a, c, nxt + i, run, t, self._ev(h), self.idx, self.st))
-        _AUTH.commit(con, run)
+        self._each("commit", con, run)
         if self.nsampled > 2 * SAMPLE_ENTS:
             self._prune()
         self.texts = {}
 
     def close(self):
-        _AUTH.close(self.con, self.run)
+        self._each("close", self.con, self.run)
         super().close()
 
     def _prune(self):
@@ -335,8 +361,14 @@ def drop(cdir, prefix):
         con.executescript(SCHEMA)
         con.execute("CREATE TABLE IF NOT EXISTS pull_window (run TEXT NOT NULL, n INTEGER NOT NULL, earliest REAL, "
                     "latest REAL, records INTEGER, finished TEXT, PRIMARY KEY (run, n))")
+        found = _open_analyzers(con)
         with con:
-            _auth_store.drop(con, pre)
+            for a in found:
+                _hook(a, "drop", con, pre)
+            try:                                 # what analyzers no longer installed kept goes too
+                con.execute("DELETE FROM an_event WHERE run = ? OR substr(run, 1, ?) = ?", (pre, len(pre) + 1, pre + "/"))
+            except sqlite3.OperationalError:     # no an_event table: nothing was kept there
+                pass
             for t in RUN_TABLES:
                 con.execute(f"DELETE FROM {t} WHERE run = ? OR substr(run, 1, ?) = ?", (pre, len(pre) + 1, pre + "/"))
             _orphans(con)
@@ -430,6 +462,7 @@ def connect(cdir):
         return None
     con = sqlite3.connect(p, timeout=60)
     con.executescript(SCHEMA)
+    _open_analyzers(con)
     return con
 
 

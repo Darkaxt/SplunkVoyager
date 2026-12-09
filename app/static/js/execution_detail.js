@@ -392,7 +392,7 @@ function createEnhancedResultsTable(fields, rows) {
         synchronizeScrollbars();
     }, 50);
     window.addEventListener('resize', synchronizeScrollbars);
-    // TODO: Need cleanup for resize listener
+    // TODO: Need cleanup for the resize handler
 
     return container;
 }

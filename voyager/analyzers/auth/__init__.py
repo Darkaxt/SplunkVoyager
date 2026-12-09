@@ -46,6 +46,8 @@ class Auth(Analyzer):
     title = "Authentication analysis"
     sourcetypes = SUBSTRINGS
     outputs = ("auth_report.html", "auth_events.xlsx", "auth_facts.json")
+    description = ("Failed, locked and successful logons in the mapped values' raw events (Oracle audit, listener "
+                   "and alert logs, Windows Security, Linux auth)")
 
     def __init__(self):
         self._pulls = {}                       # (id(con), run) -> store.Pull of a sink that is open

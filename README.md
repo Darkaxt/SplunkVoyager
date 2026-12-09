@@ -308,7 +308,7 @@ Settings page are the usual way.
 | `voyager/splunk_export.py` | resumable, windowed Splunk pulls: each window to an in-process sink (or part files on its own) |
 | `voyager/network/` | network runs: `query` (SPL builder), `merge` (older batch merge), `report` (findings), `runner` (the window-by-window `stream` and `refresh`); `voyager/network_feed.py` is the command line |
 | `voyager/network_map.py` | attack map of a network run |
-| `voyager/analyzers/` | analyzer plugins: the registry, the `Analyzer` base class and the facts shape |
+| `voyager/analyzers/` | analyzer plugins: the registry, the `Analyzer` base class, the facts shape and `run` (`python -m voyager.analyzers.run <name> <investigation>`, what the entity mapper's analyzer buttons start) |
 | `voyager/analyzers/auth/` | the `auth` plugin: `parsers/` (Oracle, Windows, Linux), `report` (authentication analysis), `bf` (who sent failed logons to whom), `samples` (sample raw events per sourcetype and kind), `store` (its tables in `mapper.db`), `cli`; `voyager/auth_analysis.py`, `bf_check.py` and `auth_samples.py` are their Release 4 names |
 | `voyager/credentials.py` | credentials in request URLs: scan, credentials.jsonl, report section |
 | `voyager/blocklist.py` | global blocklist for the findings lists |

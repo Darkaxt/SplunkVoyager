@@ -20,6 +20,7 @@ class Analyzer:
     sourcetypes = ()        # lower-case substrings of the sourcetype
     patterns = ()           # regexes searched in _raw (only for sourcetypes the list above does not select)
     outputs = ()            # the file names analyze() writes in out_dir
+    description = ""        # one line for the entity mapper's button
 
     broken = False
 

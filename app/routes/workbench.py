@@ -461,6 +461,23 @@ def api_auth(slug):
         return _err(e)
 
 
+@workbench_bp.route("/api/inv/<slug>/analyzers")
+def api_analyzers(slug):
+    try:
+        return jsonify({"analyzers": wb.analyzers(slug)})
+    except (ValueError, FileNotFoundError) as e:
+        return _err(e)
+
+
+@workbench_bp.route("/api/inv/<slug>/analyzers/<name>", methods=["POST"])
+def api_analyzer_start(slug, name):
+    _json()
+    try:
+        return jsonify({"status": "started", "job": wb.start_analyzer(slug, name)})
+    except (ValueError, FileNotFoundError) as e:
+        return _err(e)
+
+
 @workbench_bp.route("/api/inv/<slug>/jobs/<jid>/<action>", methods=["POST"])
 def api_job_action(slug, jid, action):
     body = _json()

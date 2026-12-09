@@ -260,11 +260,13 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
       catch (err) { notice(err.message); }
       $('#em-structure').disabled = false;
     };
-    $('#em-auth').onclick = async () => {
-      $('#em-auth').disabled = true;
-      try { await api(`${base}/entities/auth`, {}); refresh(); } catch (err) { notice(err.message); }
-      $('#em-auth').disabled = false;
-    };
+    $('#em-analyzers').addEventListener('click', async ev => {
+      const b = ev.target.closest('[data-analyzer]');
+      if (!b) return;
+      b.disabled = true;
+      try { await api(`${base}/analyzers/${encodeURIComponent(b.dataset.analyzer)}`, {}); refresh(); } catch (err) { notice(err.message); }
+      b.disabled = false;
+    });
     async function unmap(values, btn) {
       $('#em-err').textContent = '';
       if (btn) btn.disabled = true;
@@ -403,12 +405,15 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
       let h = e.seeds.length ? e.seeds.map(s => `<span class="pill mono" title="searched ${esc(s.earliest)} → ${esc(s.latest || 'now')}">${esc(s.value)}
         <span class="muted">${esc(s.earliest)} → ${esc(s.latest || 'now')}</span>
         <button class="x" data-unmap="${esc(s.value)}" title="Remove this value and its Splunk results">×</button></span>`).join('') : '<div class="empty">Nothing yet.</div>';
-      if (e.graph || e.auth) h += `<div class="actions" style="margin-top:6px">${e.graph ? `<a class="b" target="_blank" href="/inv/${slug}/files/${esc(e.graph)}">Open graph</a>` : ''}
+      // every output an installed analyzer wrote, plus an older investigation's auth list (U1)
+      const outs = (e.analyzers || []).flatMap(a => (a.outputs || []).filter(o => o.href).map(o =>
+        `<a class="b" ${o.file.endsWith('.html') ? 'target="_blank" ' : ''}href="/inv/${slug}/files/${esc(o.href)}">${esc(a.title)}: ${esc(o.file)}</a>`));
+      if (e.auth_csv && !e.auth_xlsx) outs.push(`<a class="b" href="/inv/${slug}/files/${esc(e.auth_csv)}">Auth events (CSV)</a>`);
+      if (e.graph || outs.length) h += `<div class="actions" style="margin-top:6px">${e.graph ? `<a class="b" target="_blank" href="/inv/${slug}/files/${esc(e.graph)}">Open graph</a>` : ''}
         ${e.xlsx ? `<a class="b" href="/inv/${slug}/files/${esc(e.xlsx)}">All entities (Excel)</a>` : e.csv ? `<a class="b" href="/inv/${slug}/files/${esc(e.csv)}">All entities (CSV)</a>` : ''}
-        ${e.auth ? `<a class="b" target="_blank" href="/inv/${slug}/files/${esc(e.auth)}">Open auth report</a>` : ''}
-        ${e.auth_xlsx ? `<a class="b" href="/inv/${slug}/files/${esc(e.auth_xlsx)}">Auth events (Excel)</a>` : e.auth_csv ? `<a class="b" href="/inv/${slug}/files/${esc(e.auth_csv)}">Auth events (CSV)</a>` : ''}</div>`;
+        ${outs.join(' ')}</div>`;
       $('#em-rebuild').disabled = !e.seeds.length;
-      $('#em-auth').disabled = !e.seeds.length;
+      document.querySelectorAll('#em-analyzers [data-analyzer]').forEach(b => { b.disabled = !e.seeds.length; });
       $('#em-structure').disabled = !e.seeds.length;
       $('#em-clear').disabled = !e.seeds.length;
       return h;

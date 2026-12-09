@@ -251,7 +251,8 @@ def get_investigation(slug):
                        "auth_xlsx": (ed / "auth_events.xlsx").is_file() and "entities/auth_events.xlsx",
                        # an older investigation's lists, until its next run writes the workbooks (U1)
                        "csv": (ed / "graph_entities.csv").is_file() and "entities/graph_entities.csv",
-                       "auth_csv": (ed / "auth_events.csv").is_file() and "entities/auth_events.csv"}
+                       "auth_csv": (ed / "auth_events.csv").is_file() and "entities/auth_events.csv",
+                       "analyzers": _analyzer_list(ed)}
     return inv
 
 
@@ -1009,22 +1010,55 @@ def start_machine(slug, kind, key, machine):
     return _graph_job(slug, kind, key, "machine", machine, None, None)
 
 
-def start_auth(slug):
-    """Authentication analysis of the entity mapper's dump (failed / locked / successful logons)."""
+def _analyzer_list(ed):
+    """The installed analyzers (P3) for the entity mapper: broken ones with their error, each output with its link
+    when present."""
+    from voyager import analyzers as an
+    out = []
+    for name, a in sorted(an.installed().items()):
+        out.append({"name": name, "title": a.title or name, "description": getattr(a, "description", "") or "",
+                    "broken": bool(a.broken), "error": a.error if a.broken else "",
+                    "outputs": [{"file": f, "href": (ed / f).is_file() and f"entities/{f}"} for f in a.outputs]})
+    return out
+
+
+def analyzers(slug):
+    return _analyzer_list(inv_dir(slug) / "entities")
+
+
+def start_analyzer(slug, name):
+    """Run one installed analyzer over the entity mapper's store (voyager.analyzers.run)."""
+    from voyager import analyzers as an
+    a = an.installed().get(name)
+    if a is None:
+        raise ValueError(f"no analyzer named {name!r}")
+    if a.broken:
+        raise ValueError(f"the analyzer {name!r} cannot run: {a.error}")
     d = inv_dir(slug)
     ed = d / "entities"
     if not (ed / "seeds").is_dir() and not (ed / "groups").is_dir():
         raise ValueError("no entity searches yet")
     title = _read(d / "investigation.json", {}).get("name", "") or slug
-    step = {"name": "Authentication analysis", "argv": [PY, "-m", "voyager.auth_analysis", str(d),
-                                                        "-o", str(ed / "auth_report.html"), "--title", f"{title}: authentication"]}
-    jid = _new_job(d, "entities", "Authentication analysis", [step], lock="entities")
+    step = {"name": a.title, "argv": [PY, "-m", "voyager.analyzers.run", name, str(d), "--title", f"{title}: {a.title}"]}
+    jid = _new_job(d, "entities", a.title, [step], lock="entities")
     _spawn(d / "jobs" / jid)
     return jid
 
 
-ENTITY_OUTPUTS = ("graph.html", "graph_entities.xlsx", "auth_report.html", "auth_events.xlsx",
-                  "auth_events.jsonl", "graph_entities.csv", "auth_events.csv")     # the last three: older investigations (U1)
+def start_auth(slug):
+    """Authentication analysis of the entity mapper's dump (failed / locked / successful logons)."""
+    return start_analyzer(slug, "auth")
+
+
+LEGACY_ENTITY_OUTPUTS = ("graph.html", "graph_entities.xlsx", "auth_report.html", "auth_events.xlsx",
+                         "auth_events.jsonl", "graph_entities.csv", "auth_events.csv")   # the last three: older investigations (U1)
+
+
+def entity_outputs():
+    """Every file the entity mapper and the installed analyzers write in the entities folder."""
+    from voyager import analyzers as an
+    return LEGACY_ENTITY_OUTPUTS + tuple(f for a in an.installed().values() for f in a.outputs
+                                         if f not in LEGACY_ENTITY_OUTPUTS and Path(f).name == f and f not in (".", ".."))
 
 
 def _entities_plan(d, values=None):
@@ -1072,7 +1106,7 @@ def delete_entities(slug, values=None):
     used = {s.get("group") for s in stay}
     case["groups"] = {g: v for g, v in (case.get("groups") or {}).items() if g in used}
     _write(ed / "case.json", case)
-    for f in ENTITY_OUTPUTS:
+    for f in entity_outputs():
         (ed / f).unlink(missing_ok=True)
     if not stay:
         return None

@@ -23,6 +23,7 @@ class BrokenAnalyzer:
     broken = True
     title = ""
     outputs = ()
+    description = ""
 
     def __init__(self, name, path, error):
         self.name, self.path, self.error = name, str(path), error

@@ -453,10 +453,10 @@ def _auth_events(nd):
     """The investigation's authentication events, streamed in time order: the entity mapper's table
     (entities/mapper.db, Stage 4.3), or an older investigation's auth_events.jsonl / auth_events.csv (U1)."""
     if _auth_db(nd):
-        from voyager import auth_analysis as aa
-        from voyager import mapper_store as ms
-        for e in ms.auth_events(Path(nd).parent.parent / "entities"):
-            yield dict(zip(aa.EVENT_COLS, aa.event_row(e)))
+        from voyager import analyzers
+        from voyager.analyzers.auth import report
+        for e in analyzers.get("auth").events(Path(nd).parent.parent / "entities"):
+            yield dict(zip(report.EVENT_COLS, report.event_row(e)))
         return
     j, c = _auth_files(nd)
     if j.is_file():
