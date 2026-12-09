@@ -1,13 +1,13 @@
-from voyager_settings import use_instance
+from voyager.voyager_settings import use_instance
 from urllib.parse import urlsplit
-import voyager_settings
+from voyager import voyager_settings
 from flask import Blueprint, request, jsonify, Response, abort
 import json
 from voyager import xlsx
 import socket
 
 # Updated imports: Query removed, QueryDefinition and QueryExecution added
-from app.models.database import Session, Cookie, QueryDefinition, QueryExecution, generate_query_hash, InstanceUserMapping 
+from app.models.database import Session, Cookie, QueryDefinition, QueryExecution, generate_query_hash, InstanceUserMapping, ROWS_PAGE
 from app.services.session import process_cookies, validate_session
 from app.services.splunk import execute_query, get_available_endpoints, get_username_and_app
 from app.config import logger
@@ -406,6 +406,7 @@ def api_execute_query():
                 except Exception as parse_err:
                     logger.warning(f"Failed to parse cached results JSON for def {definition_id}: {parse_err}")
                     results = existing_definition['results'] # Return raw if unparseable
+                results = QueryDefinition.first_page(definition_id, results)   # the first rows; the rest are paged
                 return jsonify({ 'status': 'success', 'message': 'Retrieved cached results', 'query_definition_id': definition_id, 'execution_id': execution_id, 'results': results })
 
             elif existing_definition['status'] == 'failed':
@@ -465,7 +466,7 @@ def api_execute_query():
                 'message': 'Query executed successfully',
                 'query_definition_id': definition_id,
                 'execution_id': execution_id,
-                'results': results_data # results_data includes SID etc.
+                'results': QueryDefinition.first_page(definition_id, results_data)  # the first rows, row_count, SID etc.
             })
         else:
             return jsonify({
@@ -507,7 +508,7 @@ def get_query_execution(execution_id):
     """
     Get a specific query execution by ID, including definition and session info.
     """
-    execution = QueryExecution.get_by_id(execution_id)
+    execution = QueryExecution.get_execution_details(execution_id)
 
     if not execution:
         return jsonify({
@@ -515,7 +516,8 @@ def get_query_execution(execution_id):
             'message': f'Query execution {execution_id} not found'
         }), 404
 
-    # Results are already processed (JSON parsed) by get_by_id if possible
+    # the results as the page gets them: the first rows and row_count; the rest through /rows
+    execution['results'] = QueryDefinition.first_page(execution['query_definition_id'], execution.get('results'))
     return jsonify({
         'status': 'success',
         'execution': execution
@@ -678,7 +680,7 @@ def rerun_query_definition(definition_id):
             'execution_id': execution_id,
             # Use 'results' key for success, 'error' key for failure for consistency?
             # Let's return the payload under 'results' for success, 'error' for failure
-            ('results' if success else 'error'): final_results
+            ('results' if success else 'error'): QueryDefinition.first_page(definition_id, final_results) if success else final_results
         }), http_status_code
 
     # --- Outer Exception Handling ---
@@ -781,14 +783,12 @@ def export_execution_results_xlsx(execution_id):
             abort(400, description="Results data is corrupted or not valid JSON.")
 
         # 4. Validate Format (Fields & Rows required for table export)
-        if not isinstance(results_data, dict) or \
-           'fields' not in results_data or not isinstance(results_data['fields'], list) or \
-           'rows' not in results_data or not isinstance(results_data['rows'], list):
+        if not _is_table(results_data):
             logger.warning(f"XLSX Export: Results for definition {definition_id} are not in table format (missing fields/rows).")
             abort(400, description="Results are not in a format suitable for XLSX export (requires 'fields' and 'rows').")
 
         fields = results_data.get('fields', [])
-        rows = results_data.get('rows', [])
+        rows = QueryDefinition.iter_rows(definition_id, results_data)   # read in chunks, never whole (H4)
 
         # 5. The workbook, through Voyager's writer (X1, X5): every value as text (a logged =HYPERLINK(...) never
         # runs), every row, a value longer than a cell continued whole in "Long values"; streamed from a temporary
@@ -821,6 +821,92 @@ def export_execution_results_xlsx(execution_id):
         abort(500, description=f"An internal server error occurred while generating the XLSX file: {str(e)}")
         
         
+def _is_table(res):
+    """A completed result in the {'fields': [...], 'rows': [...]} shape, its rows inline (Release 4) or in the table."""
+    return (isinstance(res, dict) and isinstance(res.get('fields'), list)
+            and (res.get('rows_table') is True or isinstance(res.get('rows'), list)))
+
+
+def _field_names(fields):
+    return [str(f['name']) if isinstance(f, dict) and 'name' in f else str(f) for f in fields]
+
+
+def _execution_results(execution_id):
+    """(definition_id, results) of an execution, or an abort."""
+    execution = QueryExecution.get_execution_details(execution_id)
+    if not execution:
+        abort(404, description=f"Query execution {execution_id} not found.")
+    res = execution.get('results')
+    if not isinstance(res, dict):
+        abort(404, description="No results data available for this execution.")
+    return execution['query_definition_id'], res
+
+
+@api_bp.route('/query/definition/<int:definition_id>/rows', methods=['GET'])
+def query_rows(definition_id):
+    """A page of a completed query's rows (H4): at most ROWS_PAGE, with the fields and the total."""
+    try:
+        offset = max(0, int(request.args.get('offset', 0)))
+        limit = min(max(0, int(request.args.get('limit', ROWS_PAGE))), ROWS_PAGE)
+    except ValueError:
+        return jsonify({'status': 'error', 'message': 'offset and limit must be numbers'}), 400
+    definition = QueryDefinition.get_by_id(definition_id)
+    if not definition or not _is_table(definition.get('results')):
+        return jsonify({'status': 'error', 'message': f'No table results for query definition {definition_id}'}), 404
+    res = definition['results']
+    return jsonify({'fields': res['fields'], 'rows': QueryDefinition.rows(definition_id, offset, limit, res),
+                    'offset': offset, 'total': QueryDefinition.row_count(definition_id, res)})
+
+
+@api_bp.route('/query/definition/<int:definition_id>/convert', methods=['POST'])
+def convert_query_results(definition_id):
+    """A Release 4 result (rows inline) moved to the rows table (H5)."""
+    if not QueryDefinition.get_by_id(definition_id):
+        return jsonify({'status': 'error', 'message': f'Query definition {definition_id} not found'}), 404
+    if not QueryDefinition.convert_results(definition_id):
+        return jsonify({'status': 'error', 'message': 'These results are already stored as rows'}), 400
+    return jsonify({'status': 'converted', 'row_count': QueryDefinition.row_count(definition_id)})
+
+
+@api_bp.route('/query/execution/<int:execution_id>/export/json', methods=['GET'])
+def export_execution_results_json(execution_id):
+    """Every row and the result's details as one JSON document (Release 4's shape), streamed."""
+    definition_id, res = _execution_results(execution_id)
+    meta = {k: v for k, v in res.items() if k not in ('rows', 'rows_table', 'row_count')}
+
+    def body():
+        head = json.dumps(meta, default=str)
+        if not _is_table(res):
+            yield head
+            return
+        yield head[:-1] + (', ' if meta else '') + '"rows": ['
+        for i, row in enumerate(QueryDefinition.iter_rows(definition_id, res)):
+            yield (',' if i else '') + json.dumps(row, default=str)
+        yield ']}'
+    return Response(body(), mimetype='application/json', headers={
+        'Content-Disposition': f'attachment; filename="splunk_query_results_{execution_id}.json"'})
+
+
+@api_bp.route('/query/execution/<int:execution_id>/export/tsv', methods=['GET'])
+def export_execution_results_tsv(execution_id):
+    """Every row as tab-separated text (what Copy puts on the clipboard), streamed."""
+    definition_id, res = _execution_results(execution_id)
+    if not _is_table(res):
+        abort(400, description="Results are not in table format (requires 'fields' and 'rows').")
+
+    def cell(v):
+        if v is None:
+            return ''
+        s = json.dumps(v, default=str) if isinstance(v, (dict, list)) else str(v)
+        return s.replace('\r', ' ').replace('\n', ' ').replace('\t', ' ')
+
+    def body():
+        yield '\t'.join(cell(n) for n in _field_names(res['fields'])) + '\n'
+        for row in QueryDefinition.iter_rows(definition_id, res):
+            yield '\t'.join(cell(c) for c in (row if isinstance(row, (list, tuple)) else [row])) + '\n'
+    return Response(body(), mimetype='text/tab-separated-values; charset=utf-8')
+
+
 @api_bp.route('/query/refresh/<int:definition_id>', methods=['POST'])
 def refresh_query_status(definition_id):
     """

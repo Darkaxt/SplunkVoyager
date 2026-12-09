@@ -132,17 +132,15 @@
 
 {% block extra_js %}
 <script>
-  // Define the global JS variable using Jinja - results are already parsed by backend if possible
-  const queryResultsData = {{ execution.results|tojson|safe if execution.results is not none else 'null' }};
-  
-  // Pass template variables to external JS
-  window.executionDetailConfig = {
-    executionId: "{{ execution.execution_id }}",
-    definitionId: "{{ execution.query_definition_id }}",
-    sessionId: "{{ execution.session_id }}",
-    domain: "{{ execution.domain }}",
-    status: "{{ execution.status }}",
-    sessionDetailUrl: "{{ url_for('views.session_detail', session_id=execution.session_id) }}"
+  // the page's values for execution_detail.js (results are already parsed by the backend when possible)
+  window.Voyager.executionDetailConfig = {
+    results: {{ execution.results|tojson if execution.results is not none else 'null' }},
+    executionId: {{ execution.execution_id|tojson }},
+    definitionId: {{ execution.query_definition_id|tojson }},
+    sessionId: {{ execution.session_id|tojson }},
+    domain: {{ execution.domain|tojson }},
+    status: {{ execution.status|tojson }},
+    sessionDetailUrl: {{ url_for('views.session_detail', session_id=execution.session_id)|tojson }}
   };
 </script>
 <script src="{{ url_for('static', filename='js/execution_detail.js') }}"></script>

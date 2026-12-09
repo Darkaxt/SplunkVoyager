@@ -12,7 +12,7 @@ import json
 import re
 from pathlib import Path
 
-import pivot_graph
+from voyager import pivot_graph
 from voyager.graph.entities import KINDS
 
 HERE = Path(__file__).resolve().parent
@@ -94,7 +94,7 @@ def load(transforms_dir=None):
     """The built-ins plus the in-house folder (`transforms_dir`, default: the setting). Broken files or entries are
     skipped and listed in `Registry.errors`, so one bad file can't take the others down."""
     if transforms_dir is None:
-        import voyager_settings
+        from voyager import voyager_settings
         transforms_dir = voyager_settings.load().get("transforms_dir") or ""
     files = [HERE / "builtin.json"]
     if transforms_dir and Path(transforms_dir).is_dir():

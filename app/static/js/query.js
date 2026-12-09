@@ -1,3 +1,6 @@
+(() => {
+const {apiRequest, showError, showSuccess, escapeHTML, formatDate, formatJSON, exportData, copyToClipboard} = window.Voyager;
+
 /**
  * SplunkVoyager query page JavaScript
  * Handles query execution and result display
@@ -402,6 +405,21 @@ function displayQueryResults(response) {
              if (splunkResults.rows.length > 0) {
                  const partialNote = partialResultsNotice(splunkResults);
                  if (partialNote) { resultStatus.textContent = 'Completed (partial)'; resultsData.appendChild(partialNote); }
+                 const total = splunkResults.row_count != null ? splunkResults.row_count : splunkResults.rows.length;
+                 if (total > splunkResults.rows.length) {
+                     // the answer carries the first rows; every row is on the execution page and in the exports
+                     const more = document.createElement('div');
+                     more.className = 'partial-results-notice';
+                     more.style.cssText = 'margin:0 0 0.6rem;padding:0.5rem 0.75rem;border:1px solid #9ec5fe;background:#e7f1ff;border-radius:4px;';
+                     more.append(`Showing the first ${splunkResults.rows.length.toLocaleString()} of ${total.toLocaleString()} rows. `);
+                     if (response.execution_id) {
+                         const a = document.createElement('a');
+                         a.href = `/query/execution/${encodeURIComponent(response.execution_id)}`;
+                         a.textContent = 'Open the execution page to page through all of them';
+                         more.append(a, '; Export and Copy take every row.');
+                     }
+                     resultsData.appendChild(more);
+                 }
                  const table = createEnhancedResultsTable(splunkResults.fields, splunkResults.rows);
                  resultsData.appendChild(table);
              } else {
@@ -763,7 +781,7 @@ function createEnhancedResultsTable(fields, rows) {
 	function adjustColumnWidths() {
 		const headers = table.querySelectorAll('th:not(.row-number-cell)');
 		headers.forEach((header) => {
-            // Remove previous listener if any to prevent duplicates
+            // Remove the previous handler if any to prevent duplicates
             header.ondblclick = null; // Simple way to remove previous inline handler if set
 
 			// Double-click to expand/collapse column
@@ -888,6 +906,11 @@ function addExportEventListeners(results, executionId) {
         const canExportJson = results !== null && results !== undefined;
         exportJsonBtn.disabled = !canExportJson;
         exportJsonBtn.onclick = canExportJson ? () => {
+            const isTable = results && Array.isArray(results.fields) && Array.isArray(results.rows);
+            if (isTable && executionId) {   // every row, written by the server
+                window.location.href = `/api/query/execution/${encodeURIComponent(executionId)}/export/json`;
+                return;
+            }
             exportData(results, 'splunk_query_results.json', 'application/json'); // Assumes exportData global
         } : null;
     }
@@ -910,7 +933,14 @@ function addExportEventListeners(results, executionId) {
         copyResultsBtn.onclick = canCopy ? async () => {
             let text;
             const isTableData = results && results.fields && Array.isArray(results.fields) && results.rows && Array.isArray(results.rows);
-            if (isTableData) {
+            if (isTableData && executionId) {
+                // every row, as tab-separated text from the server
+                try {
+                    const r = await fetch(`/api/query/execution/${encodeURIComponent(executionId)}/export/tsv`);
+                    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+                    text = await r.text();
+                } catch (e) { showError(`Could not read the rows: ${e.message}`); return; }
+            } else if (isTableData) {
                 const fieldNames = results.fields.map(field => (typeof field === 'object' && field !== null) ? field.name : String(field));
                 text = [
                     fieldNames.join('\t'), // Use Tab for clipboard friendliness
@@ -1094,3 +1124,4 @@ function partialResultsNotice(results) {
     note.textContent = `Partial: ${fetched.toLocaleString()} of ${expected.toLocaleString()} rows (row cap reached; narrow the time range or query to see everything).`;
     return note;
 }
+})();

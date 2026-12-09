@@ -158,7 +158,9 @@ class InvestigationFilesTest(unittest.TestCase):
         self.assertFalse(e["xlsx"] or e["auth_xlsx"])
         js = (ROOT / "app" / "static" / "js" / "workbench.js").read_text(encoding="utf-8")
         self.assertIn("All entities (Excel)", js)
-        self.assertIn("Auth events (Excel)", js)
+        labels = {o["file"]: o["label"] for a in self.wb.analyzers("new") if a["name"] == "auth" for o in a["outputs"]}
+        self.assertEqual(labels["auth_events.xlsx"], "Auth events (Excel)")     # the auth plugin's link text (P3)
+        self.assertIn("o.label", js)
 
     def test_route_serves_workbooks(self):
         r = self.c.get("/inv/new/files/entities/auth_events.xlsx")
@@ -254,12 +256,12 @@ class ExportsTest(unittest.TestCase):
 
     def test_no_page_builds_a_csv(self):
         pages = ["app/templates/execution_detail.html", "app/static/js/execution_detail.js", "app/static/js/query.js",
-                 "app/static/js/main.js", "attack_map_app.html"]
+                 "app/static/js/main.js", "templates/reports/attack_map_app.html"]
         for f in pages:
             text = (ROOT / f).read_text(encoding="utf-8")
             for bad in ("text/csv", "export-csv", "Export CSV", "sqlcsv", ".csv"):
                 self.assertFalse(bad in text, f"{bad} in {f}")
-        self.assertIn("sql.xlsx", (ROOT / "attack_map_app.html").read_text(encoding="utf-8"))
+        self.assertIn("sql.xlsx", (ROOT / "templates" / "reports" / "attack_map_app.html").read_text(encoding="utf-8"))
         self.assertIn("/export/xlsx", (ROOT / "app/static/js/query.js").read_text(encoding="utf-8"))
 
 

@@ -352,9 +352,9 @@ of the active stage is in `docs/plans/`.
 | 4.1 | COMPLETE (2026-12-09) | N1-N6 | 0 | 1 (U1 versions of investigation and job JSON, Stage 5, carried) | **Release 3.1**; see "Stage 4.1 evidence" below |
 | 4.2 | COMPLETE (2026-12-09) | X1-X7 | 0 | 1 (U1 versions of investigation and job JSON, Stage 5, carried) | **Release 3.2**; see "Stage 4.2 evidence" below |
 | 4.3 | COMPLETE (2026-12-09) | W0-W8, U1 | 0 | 1 (U1 versions of investigation and job JSON, Stage 5, carried) | **Release 4**; see "Stage 4.3 evidence" below |
-| 5 | planned | | | | |
-| 6 | planned | | | | |
-| 7 | planned | | | | |
+| 5 | COMPLETE (2026-12-09) | A1-A4, A6, A7, U1 (incl. the Stage 3 deferral: versions of investigation and job JSON) | 0 | 1 (A1/U1: remove the by-path bootstrap of five job scripts, Stage 8) | No release (ships with **Release 4.1**); see "Stage 5 evidence" below |
+| 6 | COMPLETE (2026-12-09) | P1-P5, U1 (Stage 6 scope) | 0 | 1 (A1/U1: the by-path bootstrap of five job scripts, Stage 8, carried from Stage 5) | No release (ships with **Release 4.1**); see "Stage 6 evidence" below |
+| 7 | COMPLETE (2026-12-09) | H3-H5, C1-C5, U1 (Stage 7 scope) | 0 | 1 (A1/U1: the by-path bootstrap of five job scripts, Stage 8, carried from Stage 5) | **Release 4.1**; see "Stage 7 evidence" below |
 | 8 | planned | | | | |
 
 ### Stage 1 evidence (2026-12-08)
@@ -658,3 +658,111 @@ Plan: `docs/plans/2026-12-09-stage4.3-no-dumps.md`; its rulings are listed in th
 - Refactoring assessment: the batch network path (`merge`, `analyse`) and the part-file readers stay only for
   older investigations and hand exports, each beside its stream counterpart; one store per consumer (`stream.db`,
   `mapper.db`, `graph.db`) owns its windows. No consolidation stage is needed.
+
+### Stage 5 evidence (2026-12-09, no release: ships with Release 4.1)
+
+Plan: `docs/plans/2026-12-09-stage5-package-structure.md`; its 25 rulings are in `docs/decisions/release-4.1.md`.
+- A2/U1: `voyager/common.py` holds the one timestamp parser (`to_epoch`, each caller's old handling of times
+  without an offset kept), `spl_quote`, `write_json_atomic`/`read_json` and `check_version`. Investigation and
+  job JSON carry `version` 1; a file without one reads as Releases 1-4, a newer one is refused with a clear
+  message (listing shows it with the error). This closes the Stage 3 tracked deferral (`tests/test_common.py`,
+  Release 1-4 fixtures through the new readers).
+- A3: environment variables are read only through `voyager_settings.env`, all listed in the README
+  (`tests/test_settings_env.py`).
+- A1/A7 templates/U1: the library is the `voyager/` package (run as `python -m voyager.<module>`); every root
+  script is a shim that aliases itself to the package module, so `import network_feed`, `python network_feed.py`
+  and a Release 4 job's stored argv reach the same code; `jobrun` maps Release 4 script paths to `-m`; the report
+  templates are in `templates/reports/` and found from any working directory; `voyager/vendored.py` is the only
+  `sys.path` edit (`tests/test_package_layout.py`).
+- A6: `voyager/network/` (query, merge, report, runner; no import cycle); `network_feed.py` is the command line.
+  Fixed on the way: a slice loop that never ended when a slice failed with others still queued
+  (`tests/test_network_package.py`).
+- A4: `pyproject.toml` (version 4.1, dependencies from `requirements.txt`) replaces `setup.py`.
+- A7: `main.js` puts the shared helpers in `window.Voyager`; each page script is one IIFE that takes what it uses
+  from it; the investigations pages keep `WB` (= `Voyager.workbench`); the detail templates pass their values as
+  JSON (`|tojson`, which also fixes HTML-escaped values inside JS strings). `tests/test_page_scripts.py`: added
+  globals per script, inline template scripts, bare helper use, the rendered configuration with quotes, `&` and
+  `</script>`. Every page loaded in the isolated harness without a console error.
+- Whole-branch review (fresh Opus reviewer): one critical (`workbench.js` called `vConfirm` as a global, so every
+  confirmed action failed closed) and one important (a Release 4 runner alive at the update starts five job
+  scripts by path without `PYTHONPATH`) fixed with RED then GREEN tests; 5 minors deferred (`docs/decisions/release-4.1.md`).
+- Full suite (pipeline gate): 441 passed, 1313 subtests passed in 342 s; `data/` unchanged.
+- Tracked deferral: `voyager/transform_job.py`, `voyager/graph/legacy.py`, `voyager/sources/{structure_job,github,
+  profiler}.py` put the repository root on `sys.path` when started by path (`__main__` without a package), for a
+  Release 4 runner still alive at the update (U1). Destination: Stage 8 (after Release 4.1 has shipped): remove
+  the five guarded lines and their exception in `test_no_sys_path_edits_in_library_code`. Verify: that test
+  without the exception.
+- Refactoring assessment: the helpers duplicated between `jobrun.py` and `app/services/workbench.py` are one
+  implementation now; the batch and stream network paths stay side by side for older runs (as in Stage 4.3). No
+  consolidation stage is needed.
+
+### Stage 6 evidence (2026-12-09, no release: ships with Release 4.1)
+
+Plan: `docs/plans/2026-12-09-stage6-analyzer-plugins.md`; its rulings are in `docs/decisions/release-4.1.md`.
+- P1: `voyager/analyzers/` holds the interface (`base.Analyzer`: name, title, sourcetypes, patterns, outputs,
+  pull-time hooks, a streaming `analyze`), the registry (built-ins plus the `analyzer_path` folder; a file that
+  fails to load is listed as broken, the others still work) and the facts file (`facts.write_facts`, validated)
+  (`tests/test_analyzers.py`, `tests/test_analyzer_core.py`).
+- P2: the authentication analysis is the `auth` plugin (`voyager/analyzers/auth/`); its report, Excel rows, `bf`
+  and samples output equal Release 4's (golden digests computed from the Release 4 code), and old command names
+  and `mapper.db` tables still work (`tests/test_auth_plugin.py`).
+- P3: the entity mapper hands every pulled event to the installed analyzers through guarded hooks (a failing hook
+  keeps nothing of its pull; a failing drop rolls the removal back); the investigation page lists the analyzers
+  with a run button each and links their outputs (`tests/test_analyzer_core.py`, isolated-harness page check).
+- P4: `docs/analyzers.md` documents the interface; its example is `tests/fixtures/analyzers/example_count.py`,
+  which the tests pull and run (`tests/test_analyzer_example.py`).
+- P5: analyzers see Splunk's extracted fields only for sourcetypes on the `field_sourcetypes` allowlist
+  (Settings > Analyzers); otherwise `_raw`, `_time`, `host`, `index`, `source`, `sourcetype`
+  (`tests/test_analyzer_fields.py`).
+- U1: `mapper.db` gains the `an_event` table and an index, never changes an existing one; a Release 4 store
+  without the table is read and extended (`tests/test_analyzer_core.py`).
+- Whole-branch review (fresh Opus reviewer): 2 important fixed with RED then GREEN tests (an event two pulls kept
+  was counted twice; a hook failing half way left partial writes), one docstring host name replaced, and a
+  re-graded minor fixed (test subprocesses read the real `data/settings.json`: `VOYAGER_SETTINGS` and the root
+  `conftest.py` now point every test and its subprocesses at a temporary file); 8 minors deferred in the plan
+  ledger (listed in the Release 4.1 notes).
+- Full suite (pipeline gate): 473 passed, 1313 subtests passed in 339 s; `data/` unchanged.
+- Tracked deferral carried from Stage 5 (Stage 8): the five guarded by-path bootstrap lines.
+- Refactoring assessment: the auth-specific code left in `mapper_store` is the Release 4 alias layer (U1); the
+  analyzer loop is the single pull path. No consolidation stage is needed.
+
+### Stage 7 evidence (2026-12-09, Release 4.1)
+
+Plan: `docs/plans/2026-12-09-stage7-findings-polling.md`; its rulings are in `docs/decisions/release-4.1.md`.
+- H3: a run's findings are a `findings/` folder with one record per line per list (sources, callbacks,
+  credentials masked) and a small `summary.json`; the hidden lists are computed at read time from the current
+  blocklist; readers stream with offset/limit and never load a whole list (`tests/test_findings_store.py`).
+- H4: legacy query results are stored as rows in their own table (the app database is versioned,
+  `user_version` 1); the execution page pages them and the XLSX/JSON/TSV exports stream every row
+  (`tests/test_query_rows.py`).
+- H5: Release 4 `findings.json` and Release 4 query results (one JSON string) are still read; a one-time Convert
+  is offered on the page, never forced (`findings.json` is kept as `findings.json.bak`)
+  (`tests/test_findings_store.py`, `tests/test_query_rows.py`).
+- C1: the overview carries the top 50 rows per list; "Show all" pages from the server; no request waits for a
+  whole list (`tests/test_findings_paging.py`).
+- C2: the network map is built from `attack.db` alone (`tests/test_attack_map_store_only.py`).
+- C3: the attack store's per-node figures come from one bottom-up aggregation per side through temporary tables
+  (`tests/test_attack_store_ring.py`, same figures as the per-node queries on a seeded fixture).
+- C4: upstream Payload Analyzer v1.9.10 (Darkaxt/payload-analyzer 77ddae1) makes the email and URL/domain IOC
+  patterns linear (200 000-character shapes under 2 s; a frozen corpus of 1.9.8's output, 9 620 inputs including
+  IOCs touching each other, proves the same writes), re-vendored with `UPSTREAM_COMMIT`
+  (`payload_analyzer/tests/test_ioc_linear.py`). v1.9.9 had left the local part of an email, or a URL, in clear
+  when it touched a preceding IOC; the review found it and 1.9.10 fixes it (`test_touching_iocs_leave_nothing_in_clear`).
+- C5: `GET /api/inv/<slug>` carries an ETag over what the payload is built from (job files, logs, progress
+  globs, run and findings entries, settings, analyzers, a server boot token) and answers 304 when unchanged; no
+  tag while a findings overview is still loading (`tests/test_polling_etag.py`; isolated-harness page check:
+  idle polls 304, a changed job shows on the page).
+- U1: Release 4 findings and query results still read; app database migrations only add; the store gains only
+  temporary tables.
+- Test isolation: a test that called `create_app()` without `data_dir` had applied the schema migration to the
+  real `data/` database (no rows; harmless). The root `conftest.py` now points the app database, cookies, token
+  folder and investigations at a temporary folder for every test (`tests/test_test_isolation.py`).
+- Whole-branch review (fresh Opus reviewer): 1 critical (the 1.9.9 sanitizer regression above, fixed upstream as
+  1.9.10 and re-vendored), 3 important fixed with tests that failed first (stale worker jobs stacking; a findings
+  rewrite failing on Windows while a reader holds a list open, now generation-named files named by summary.json;
+  Convert racing a re-analysis), 1 minor re-graded important and fixed (an export during a re-run ended early
+  silently; it now fails loudly), 6 minors deferred and 6 rulings (ledger, Release 4.1 notes).
+- Full suite (pipeline gate): 505 passed, 1 405 subtests; `data/` unchanged.
+- Tracked deferral carried from Stage 5 (Stage 8): the five guarded by-path bootstrap lines.
+- Refactoring assessment: the Release 4 findings and query-result readers are the U1 compatibility layer; one
+  write path each. No consolidation stage is needed.

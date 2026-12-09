@@ -138,6 +138,14 @@ blocklist, edited under *Settings* or with *Hide* on a row: domains with their s
 and networks, exact values or regular expressions, plus a switch for single-label names. Nothing is deleted:
 each list shows how many values are hidden and, on demand, which entry hides each one.
 
+**Analyzers.** The entity mapper's pulls hand every raw event to the installed analyzers (built-in: the
+authentication analysis; in-house ones: Python files in the folder set under *Settings > Analyzers*); each keeps
+the events it selects and runs from its button on the investigation page. Parsers work on `_raw`: Splunk's
+extracted fields reach them only for the sourcetypes listed under *Settings > Analyzers* (exact names), since only
+the main sources' field extractions are trustworthy. Transform windows count the events an analyzer's parser
+understood, which is what the Coverage page reports as parsed. [docs/analyzers.md](docs/analyzers.md) says how to write one. Settings `analyzer_path` and `field_sourcetypes`
+in `data/settings.json`.
+
 **After updating Payload Analyzer**, *Re-analyse* on a network run rebuilds the analysis, attack store, report
 and findings from what the run kept (`stream.db`: every request group with a parameter worth analysing, with its
 counts, times and sources); Splunk isn't queried. Requests that were not kept are not stored anywhere: to look at
@@ -267,27 +275,58 @@ with the new range. Each script has `--help`. The command-line tools use the def
 (`data/settings.json`), or `--base`/`--locale`/`--app`; the environment variables `SPLUNK_BASE`, `SPLUNK_LOCALE`,
 `SPLUNK_APP` and `SPLUNK_COOKIE` override the default instance.
 
+### Environment variables
+
+Voyager reads these and no others (`voyager_settings.ENV`). None is needed; settings made on the
+Settings page are the usual way.
+
+| Variable | Default | What it does |
+| --- | --- | --- |
+| `SPLUNK_BASE` |  | Splunk web address; overrides the default instance's |
+| `SPLUNK_LOCALE` |  | Splunk web locale (en-US); overrides the default instance's |
+| `SPLUNK_APP` |  | Splunk app the searches run in; overrides the default instance's |
+| `SPLUNK_COOKIE` |  | a Cookie header for splunk_export.py, used before any other session source |
+| `VOYAGER_URL` |  | the address the exporters reach Voyager at; overrides the voyager_url setting |
+| `VOYAGER_HOST` | 127.0.0.1 | the address run.py listens on |
+| `VOYAGER_PORT` | 8080 | the port run.py listens on |
+| `VOYAGER_DEBUG` |  | 1 runs the web app in Flask debug mode |
+| `SECRET_KEY` |  | the web app's session key; a random one per start when unset |
+| `VOYAGER_SETTINGS` |  | the settings file (default `data/settings.json`); the tests point it at a temporary one |
+| `VOYAGER_CHILD` |  | set to 1 by run.py's supervisor for the server process it restarts after updates |
+| `SPLUNKVOYAGER_DEBUG` | false | true logs every Splunk request and answer (run.py --debug sets it) |
+| `SPLUNKVOYAGER_STANDALONE` | false | true runs the terminal monitor without the web app |
+| `VOYAGER_MERGE_BUCKET_ROWS` | 300000 | export rows per on-disk bucket when merging an older network export |
+| `VOYAGER_ANALYSIS_MEMORY_GB` |  | memory budget of a network analysis (default a quarter of the RAM) |
+| `VOYAGER_ANALYSIS_WORKERS` |  | parallel analysis workers (default half the cores, at most 6) |
+| `VOYAGER_REPORT_UNITS` |  | work units per HTML report slice of a network analysis |
+
 ## Where things are
 
 | Path | Contents |
 | --- | --- |
-| `run.py`, `app/`, `monitors/` | web app and terminal dashboard |
-| `jobrun.py` | runs one job's steps, detached from the web app |
-| `updater.py` | update check, fast-forward and rollback used by `run.py` |
+| `run.py`, `app/`, `monitors/` | web app and terminal dashboard (`app/static/js/main.js` puts the shared page helpers in `window.Voyager`) |
+| `voyager/` | the library: everything below lives here, run as `python -m voyager.<module>` |
+| `voyager/jobrun.py` | runs one job's steps, detached from the web app |
+| `voyager/updater.py` | update check, fast-forward and rollback used by `run.py` |
+| `voyager/voyager_settings.py` | settings file and the environment variables (the only place that reads them) |
+| `voyager/common.py` | shared helpers: timestamps, SPL quoting, atomic JSON writes, stored-format versions |
+| `voyager/vendored.py` | the one place that puts `payload_analyzer/` on the import path |
 | `requirements.lock`, `tools/lock_requirements.py` | hash-pinned dependencies the updater installs, and its generator |
-| `cookie_crypt.py` | session cookies at rest: DPAPI on Windows, owner-only files elsewhere |
-| `splunk_export.py` | resumable, windowed Splunk pulls: each window to an in-process sink (or part files on its own) |
-| `network_feed.py` | query builder, the window-by-window network run (`stream`, `refresh`), the older batch merge, findings |
-| `network_map.py`, `network_map_template.html` | attack map of a network run |
-| `auth_analysis.py` | authentication analysis of an entity-mapper investigation (+ `auth_report_template.html`) |
-| `bf_check.py` | quick brute-force check: who sent failed logons to whom |
-| `auth_samples.py` | sample raw events per sourcetype and kind from what the pulls kept |
-| `credentials.py` | credentials in request URLs: scan, credentials.jsonl, report section |
-| `blocklist.py` | global blocklist for the findings lists |
-| `exportfiles.py` | export folders of hand-made and older runs: part files, per-window zips or `export.zip`; `pack` command |
-| `htmlsafe.py` | JSON for the `<script>` blocks of the generated reports (log values stay data) |
-| `attack_store.py` | network run store (SQLite): every payload and request group |
-| `pivot_graph.py`, `pivot_graph_template.html` | entity mapper |
+| `pyproject.toml` | project metadata; dependencies come from `requirements.txt` |
+| `voyager/cookie_crypt.py` | session cookies at rest: DPAPI on Windows, owner-only files elsewhere |
+| `voyager/splunk_export.py` | resumable, windowed Splunk pulls: each window to an in-process sink (or part files on its own) |
+| `voyager/network/` | network runs: `query` (SPL builder), `merge` (older batch merge), `report` (findings), `runner` (the window-by-window `stream` and `refresh`); `voyager/network_feed.py` is the command line |
+| `voyager/network_map.py` | attack map of a network run |
+| `voyager/analyzers/` | analyzer plugins: the registry, the `Analyzer` base class, the facts shape and `run` (`python -m voyager.analyzers.run <name> <investigation>`, what the entity mapper's analyzer buttons start) |
+| `voyager/analyzers/auth/` | the `auth` plugin: `parsers/` (Oracle, Windows, Linux), `report` (authentication analysis), `bf` (who sent failed logons to whom), `samples` (sample raw events per sourcetype and kind), `store` (its tables in `mapper.db`), `cli`; `voyager/auth_analysis.py`, `bf_check.py` and `auth_samples.py` are their Release 4 names |
+| `voyager/credentials.py` | credentials in request URLs: scan, credentials.jsonl, report section |
+| `voyager/blocklist.py` | global blocklist for the findings lists |
+| `voyager/exportfiles.py` | export folders of hand-made and older runs: part files, per-window zips or `export.zip`; `pack` command |
+| `voyager/htmlsafe.py` | JSON for the `<script>` blocks of the generated reports (log values stay data) |
+| `voyager/attack_store.py` | network run store (SQLite): every payload and request group |
+| `voyager/pivot_graph.py` | entity mapper |
+| `templates/reports/` | HTML templates of the generated reports (attack map, network map, auth report, entity mapper) |
+| `*.py` in the root (except `run.py`) | small shims so older commands and job files (`python network_feed.py ...`) keep working |
 | `payload_analyzer/` | Payload Analyzer, unchanged copy (commit in `UPSTREAM_COMMIT`), standard library only |
 | `data/` | your local state: session cookies, settings, investigations. Never commit it |
 

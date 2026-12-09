@@ -4,10 +4,11 @@ Layout under data/investigations/<slug>/:
   investigation.json
   network/<job id>/   stream.db (what matters of each Splunk window: groups with a payload, size samples,
                       credentials), pull/manifest.json, analysis.json(.gz), analysis.view.json, attack.db,
-                      report.html, findings.json; runs made before Stage 4.3: export/ and requests.jsonl.gz
+                      report.html, findings/ (one file per list, summary.json; Release 4: findings.json);
+                      runs made before Stage 4.3: export/ and requests.jsonl.gz
   entities/           one pivot case shared by all entity jobs: case.json, seeds/, graph.html
   jobs/<job id>/      job.json (steps, status), log.txt
-Jobs run in jobrun.py, detached from the web app.
+Jobs run in voyager.jobrun, detached from the web app.
 """
 import glob
 import shutil
@@ -18,10 +19,12 @@ import subprocess
 import sys
 import time
 import threading
+from collections import OrderedDict
 from datetime import datetime
 from pathlib import Path
 
-import voyager_settings
+from voyager import voyager_settings
+from voyager import common
 from app.config import DATA_DIR, logger
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -48,23 +51,12 @@ def _read(p, default=None):
 
 
 def _write(p, data):
-    p = Path(p)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_name(f"{p.name}.{os.getpid()}-{threading.get_ident()}.web.tmp")   # one per writer
-    tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
-    for _ in range(40):
-        try:
-            os.replace(tmp, p)
-            return
-        except PermissionError:
-            time.sleep(0.25)
-    tmp.unlink(missing_ok=True)      # never write over the file in place (a reader would see it half written)
-    raise PermissionError(f"could not replace {p}: the file stayed in use")
+    common.write_json_atomic(p, data)
 
 
 def _modify_job(jd, fn):
     """Change a job's job.json under the lock the runner uses too."""
-    import jobrun
+    from voyager import jobrun
     return jobrun.modify(Path(jd) / "job.json", fn)
 
 
@@ -94,9 +86,14 @@ def check_job_id(jid):
 
 
 # ------------------------------------------------------------------ findings
-FINDINGS_PAGE = 500                  # rows per list sent with the investigation page (polled every 3 s)
-FINDINGS_SYNC_BYTES = 20 * 2**20      # larger findings files are read in a separate process, never in the server
-_findings_cache, _findings_jobs, _findings_failed = {}, {}, {}
+FINDINGS_TOP = 50                    # rows per list sent with the investigation page (polled every 3 s)
+FINDINGS_PAGE = 500                  # rows per page of a whole list ("Show all")
+FINDINGS_SYNC_BYTES = 20 * 2**20      # larger findings are read in a separate process, never in the server
+_findings_cache, _findings_jobs, _findings_failed = {}, {}, {}   # jobs: run folder -> (findings key, worker job)
+_rows_cache, _rows_jobs = OrderedDict(), {}   # pages of whole lists: (findings key, list, offset, limit) -> page;
+#                                               jobs: (run folder, list) -> (page key, worker job)
+_convert_jobs = {}                            # run folder -> worker job
+ROWS_CACHED = 64                     # pages kept in the server (each at most FINDINGS_PAGE rows)
 _findings_pool = None
 
 
@@ -105,7 +102,7 @@ def _pool():
     global _findings_pool
     if _findings_pool is None:
         import multiprocessing
-        import findings_worker
+        from voyager import findings_worker
         _findings_pool = multiprocessing.get_context("spawn").Pool(1, initializer=findings_worker.low_priority,
                                                                    maxtasksperchild=1)
         import atexit
@@ -113,60 +110,149 @@ def _pool():
     return _findings_pool
 
 
-def _fkey(fp, bl):
-    st = fp.stat()
-    return (str(fp), st.st_mtime_ns, st.st_size, bl.single_label, tuple(r[2] for r in bl.rules)), st.st_size
+def _fkey(nd, bl):
+    """(cache key, bytes to read) of a run's findings, or None when there are none (yet)."""
+    from voyager import findings_store
+    loc = findings_store.location(nd)
+    if loc is None:
+        return None
+    kind, where = loc
+    if kind == "dir":
+        marker = where / findings_store.SUMMARY
+        try:
+            s = findings_store.summary(where)
+        except (OSError, ValueError):
+            return None                      # replaced or unreadable this instant: the next poll sees it
+        paths = [findings_store.list_path(where, s, k) for k in ("sources", "callbacks")]
+        size = sum(p.stat().st_size for p in paths if p.is_file())
+    else:
+        marker = where
+        size = where.stat().st_size
+    st = marker.stat()
+    return (str(marker), st.st_mtime_ns, st.st_size, bl.single_label, tuple(r[2] for r in bl.rules)), size
 
 
 def findings_page(nd, bl):
     """What the investigation page shows of a run's findings: the first rows of each list and the totals. Only
-    this is kept in the server. A large findings.json is read by the worker process; meanwhile
-    {"loading": True, "size": bytes}."""
-    import findings_worker
-    fp = nd / "findings.json"
+    this is kept in the server. Large lists (or a large Release 4 findings.json) are read by the worker process;
+    meanwhile {"loading": True, "size": bytes}."""
+    from voyager import findings_worker
     try:
-        key, size = _fkey(fp, bl)
+        fk = _fkey(nd, bl)
     except OSError:
         return None
-    hit = _findings_cache.get(str(fp))
+    if fk is None:
+        return None
+    key, size = fk
+    ck = str(nd)
+    hit = _findings_cache.get(ck)
     if hit and hit[0] == key:
         return hit[1]
     if size <= FINDINGS_SYNC_BYTES:
-        val = findings_worker.page(fp, bl, FINDINGS_PAGE)
-        _findings_cache[str(fp)] = (key, val)
+        val = findings_worker.overview(nd, bl, FINDINGS_TOP)
+        _findings_cache[ck] = (key, val)
         return val
-    if key in _findings_failed:
-        return {"loading": False, "error": f"could not read findings.json: {_findings_failed[key]}", "size": size}
-    job = _findings_jobs.get(key)
-    if job is None:
-        _findings_jobs[key] = _pool().apply_async(findings_worker.page, (fp, bl, FINDINGS_PAGE))
+    state, val = _from_worker(_findings_jobs, ck, key, findings_worker.overview, (nd, bl, FINDINGS_TOP))
+    if state == "loading":
         return {"loading": True, "size": size}
-    if not job.ready():
-        return {"loading": True, "size": size}
-    _findings_jobs.pop(key, None)
-    try:
-        val = job.get()
-    except Exception as e:                    # MemoryError on a huge file, a half-written file...
-        _findings_failed[key] = f"{type(e).__name__}: {e}"[:300]
-        return {"loading": False, "error": f"could not read findings.json: {_findings_failed[key]}", "size": size}
-    _findings_cache[str(fp)] = (key, val)
+    if state == "error":
+        return {"loading": False, "error": val, "size": size}
+    _findings_cache[ck] = (key, val)
     return val
 
 
-def findings_list(slug, jid, which):
-    """One whole list of a run's findings (sources, callbacks, hidden-sources, hidden-callbacks)."""
-    import blocklist
-    import findings_worker
+def _from_worker(jobs, slot, key, fn, args, kept=None):
+    """fn(*args) in the worker process, never waiting for it: ("ok", result) once ready, else ("loading", None),
+    or ("error", message). At most one job per slot (a run, or a run's list): while one runs, a request for another
+    key (a refreshed summary, another page) waits for it instead of queueing a pass the single worker would make
+    anyway; a finished job for an older key goes to kept(key, result) and the current key is asked for then."""
+    if key in _findings_failed:
+        return "error", _findings_failed[key]
+    cur = jobs.get(slot)
+    if cur is not None:
+        k, job = cur
+        if not job.ready():
+            return "loading", None
+        jobs.pop(slot, None)
+        try:
+            val = job.get()
+        except Exception as e:                # MemoryError on a huge file, a half-written file...
+            _findings_failed[k] = f"could not read the findings: {type(e).__name__}: {e}"[:300]
+            if k == key:
+                return "error", _findings_failed[k]
+        else:
+            if k == key:
+                return "ok", val
+            if kept:
+                kept(k, val)
+    jobs[slot] = (key, _pool().apply_async(fn, args))
+    return "loading", None
+
+
+def _keep_rows(key, val):
+    _rows_cache[key] = val
+    while len(_rows_cache) > ROWS_CACHED:
+        _rows_cache.popitem(last=False)
+
+
+def findings_rows(slug, jid, which, offset=0, limit=FINDINGS_PAGE):
+    """One page of a whole list of a run's findings (sources, callbacks, hidden-sources, hidden-callbacks):
+    {"rows", "total", "offset"}, or {"loading": True} while the worker reads a large list (ask again)."""
+    from voyager import blocklist
+    from voyager import findings_worker
     check_job_id(jid)
     if which not in ("sources", "callbacks", "hidden-sources", "hidden-callbacks"):
         raise ValueError("unknown list")
-    fp = inv_dir(slug) / "network" / jid / "findings.json"
-    if not fp.is_file():
-        return []
+    try:
+        offset, limit = int(offset), int(limit)
+    except (TypeError, ValueError):
+        raise ValueError("offset and limit are numbers")
+    offset, limit = max(0, offset), min(max(1, limit), FINDINGS_PAGE)
+    nd = inv_dir(slug) / "network" / jid
     bl = blocklist.from_settings()
-    if fp.stat().st_size <= FINDINGS_SYNC_BYTES:
-        return findings_worker.one_list(fp, bl, which)
-    return _pool().apply_async(findings_worker.one_list, (fp, bl, which)).get(timeout=1800)
+    fk = _fkey(nd, bl)
+    if fk is None:
+        return {"rows": [], "total": 0, "offset": offset}
+    key = (fk[0], which, offset, limit)
+    if key in _rows_cache:
+        _rows_cache.move_to_end(key)
+        return _rows_cache[key]
+    if fk[1] <= FINDINGS_SYNC_BYTES:
+        val = findings_worker.page(nd, bl, which, offset, limit)
+    else:
+        state, val = _from_worker(_rows_jobs, (str(nd), which), key, findings_worker.page,
+                                  (nd, bl, which, offset, limit), _keep_rows)
+        if state == "loading":
+            return {"loading": True}
+        if state == "error":
+            return {"loading": False, "error": val}
+    _keep_rows(key, val)
+    return val
+
+
+def convert_findings(slug, jid):
+    """Turn a Release 4 findings.json into the folder layout (H5), in the worker when large: {"status":
+    "converted", "counts"} or {"loading": True} while it runs (ask again)."""
+    from voyager import findings_store
+    from voyager import findings_worker
+    check_job_id(jid)
+    nd = inv_dir(slug) / "network" / jid
+    key = ("convert", str(nd))
+    loc = findings_store.location(nd)
+    if (loc is None or loc[0] != "legacy") and str(nd) not in _convert_jobs:
+        raise ValueError("this run's findings are already in the new layout")
+    if str(nd) not in _convert_jobs and _run_busy(inv_dir(slug), jid):
+        raise ValueError("this run is being processed: convert it once that job has finished")
+    if str(nd) not in _convert_jobs and loc[1].stat().st_size <= FINDINGS_SYNC_BYTES:
+        counts = findings_worker.convert(nd)
+    else:
+        state, counts = _from_worker(_convert_jobs, str(nd), key, findings_worker.convert, (nd,))
+        if state == "loading":
+            return {"loading": True}
+        if state == "error":
+            return {"loading": False, "error": counts}
+    _findings_cache.pop(str(nd), None)
+    return {"status": "converted", "counts": counts}
 
 
 def _tail(path, n):
@@ -192,6 +278,12 @@ def list_investigations():
     out = []
     for f in sorted(INV_ROOT.glob("*/investigation.json")):
         inv = _read(f, {})
+        try:
+            common.check_version(inv, "This investigation")
+        except ValueError as e:      # listed, so the owner sees it, but not read further
+            out.append({"slug": f.parent.name, "name": inv.get("name") or f.parent.name,
+                        "created": inv.get("created", ""), "error": str(e), "jobs_running": 0, "jobs_total": 0})
+            continue
         jobs = [job_status(f.parent, j.name, tail=0) for j in sorted((f.parent / "jobs").glob("*")) if j.is_dir()]
         inv["jobs_running"] = sum(j["status"] in ("running", "waiting", "queued") for j in jobs)
         inv["jobs_total"] = len(jobs)
@@ -212,7 +304,7 @@ def create_investigation(name, earliest, latest, notes="", instance=""):
     d = INV_ROOT / slug
     (d / "jobs").mkdir(parents=True)
     inv = {"slug": slug, "name": name.strip(), "earliest": earliest, "latest": latest or "now",
-           "notes": notes, "instance": inst["name"], "created": _now()}
+           "notes": notes, "instance": inst["name"], "created": _now(), "version": common.FORMAT_VERSION}
     _write(d / "investigation.json", inv)
     return inv
 
@@ -220,10 +312,11 @@ def create_investigation(name, earliest, latest, notes="", instance=""):
 def get_investigation(slug):
     d = inv_dir(slug)
     inv = _read(d / "investigation.json", {})
+    common.check_version(inv, "This investigation")
     jobs = [job_status(d, j.name) for j in (d / "jobs").glob("*") if j.is_dir()]
     jobs.sort(key=lambda j: (j.get("created") or "", j["id"]), reverse=True)   # newest first
     inv["jobs"] = jobs
-    import blocklist
+    from voyager import blocklist
     bl = blocklist.from_settings()
     net = []
     for j in jobs:
@@ -254,7 +347,8 @@ def get_investigation(slug):
                        "auth_xlsx": (ed / "auth_events.xlsx").is_file() and "entities/auth_events.xlsx",
                        # an older investigation's lists, until its next run writes the workbooks (U1)
                        "csv": (ed / "graph_entities.csv").is_file() and "entities/graph_entities.csv",
-                       "auth_csv": (ed / "auth_events.csv").is_file() and "entities/auth_events.csv"}
+                       "auth_csv": (ed / "auth_events.csv").is_file() and "entities/auth_events.csv",
+                       "analyzers": _analyzer_list(ed)}
     return inv
 
 
@@ -334,8 +428,8 @@ def impact(slug, action, jid=None, values=None, earliest=None, latest=None):
                 "Finished windows and results are kept: Resume continues from where it stopped."]}
         if action == "reanalyze":
             nd = d / "network" / jid
-            out = [f for f in ("analysis.json", "analysis.json.gz", "analysis.view.json", "attack.db", "report.html", "findings.json",
-                               "attack_map.html") if (nd / f).is_file()]
+            out = [f for f in ("analysis.json", "analysis.json.gz", "analysis.view.json", "attack.db", "report.html", "findings", "findings.json",
+                               "attack_map.html") if (nd / f).exists()]
             return {"title": f"Re-analyse “{title}”?", "token": f"reanalyze:{jid}", "label": "Re-analyse",
                     "lines": [f"Replaced with the new results: {', '.join(out) or 'nothing yet'}.",
                               ("What the run kept of each window is analysed again" if (nd / "stream.db").is_file()
@@ -409,7 +503,7 @@ def impact(slug, action, jid=None, values=None, earliest=None, latest=None):
 
 
 def update_investigation(slug, **kv):
-    import jobrun
+    from voyager import jobrun
     p = inv_dir(slug) / "investigation.json"
     with jobrun.locked(p):          # two requests editing at once must not drop each other's change
         inv = _read(p, {})
@@ -428,7 +522,7 @@ def _new_job(d, kind, title, steps, lock=None, meta=None):
     jd = d / "jobs" / jid
     jd.mkdir(parents=True)
     job = {"id": jid, "kind": kind, "title": title, "created": _now(), "status": "queued", "step": 0,
-           "steps": steps, "lock": lock, "meta": meta or {}}
+           "steps": steps, "lock": lock, "meta": meta or {}, "version": common.FORMAT_VERSION}
     _write(jd / "job.json", job)
     return jid
 
@@ -443,7 +537,9 @@ def _spawn(jd):
     else:
         kw["start_new_session"] = True
         kw["preexec_fn"] = lambda: os.nice(10)
-    subprocess.Popen([sys.executable, str(ROOT / "jobrun.py"), str(jd)], **kw)
+    with open(Path(jd) / "log.txt", "ab") as log:          # a runner that cannot start says why in the job log
+        kw["stdout"] = kw["stderr"] = log
+        subprocess.Popen([sys.executable, "-m", "voyager.jobrun", str(jd)], **kw)
 
 
 def start_job(slug, jid):
@@ -535,7 +631,10 @@ def stop_job(slug, jid):
             kw["creationflags"] = 0x00000200 | 0x08000000
         else:
             kw["start_new_session"] = True
-        subprocess.Popen([sys.executable, str(ROOT / "splunk_export.py"), "delete", *sids, "--verify-minutes", "2"], **kw)
+        with open(jd / "log.txt", "ab") as log:
+            kw["stdout"] = kw["stderr"] = log
+            subprocess.Popen([sys.executable, "-m", "voyager.splunk_export", "delete", *sids, "--verify-minutes", "2"],
+                             **kw)
         logger.info(f"stop {jid}: cancelling {len(sids)} Splunk search(es)")
     return jid
 
@@ -564,9 +663,77 @@ def delete_job(slug, jid):
         shutil.rmtree(d / "network" / jid, ignore_errors=True)
 
 
+_BOOT = f"{os.getpid()}-{time.time_ns()}"     # a restarted (or updated) server never answers 304 to an old tag
+
+
+def _stat_into(h, p):
+    try:
+        st = os.stat(p)
+    except OSError:
+        h.update(f"{p}|-\n".encode())
+        return
+    h.update(f"{p}|{st.st_mtime_ns}|{st.st_size}\n".encode())
+
+
+def _entries_into(h, folder):
+    """The stat of each top-level entry of folder (not recursive: what the page shows is named at the top)."""
+    try:
+        with os.scandir(folder) as it:
+            names = sorted(e.name for e in it)
+    except OSError:
+        h.update(f"{folder}|-\n".encode())
+        return
+    for n in names:
+        _stat_into(h, os.path.join(folder, n))
+
+
+def investigation_etag(slug):
+    """A tag over everything get_investigation(slug) is built from, cheap to compute (stats, no reads but the job
+    files): the page polls every few seconds and gets 304 while it is unchanged (C5). None while a findings
+    overview of the investigation is still loading in the worker: that answer changes without any file changing."""
+    import hashlib
+    d = inv_dir(slug)
+    root = str(d) + os.sep
+    if any(k.startswith(root) for k in list(_findings_jobs)):
+        return None
+    h = hashlib.sha1(_BOOT.encode())
+    _stat_into(h, d / "investigation.json")
+    _stat_into(h, voyager_settings.SETTINGS_PATH)
+    try:
+        jids = sorted(j.name for j in (d / "jobs").iterdir() if j.is_dir())
+    except OSError:
+        jids = []
+    for jid in jids:
+        jd = d / "jobs" / jid
+        _stat_into(h, jd / "job.json")
+        _stat_into(h, jd / "log.txt")
+        job = _read(jd / "job.json", {}) or {}
+        status = job.get("status")
+        if status in ("running", "waiting"):
+            h.update(f"alive|{jid}|{bool(_alive(job.get('pid'), jid))}\n".encode())
+        if status in ("running", "interrupted", "stopped", "waiting") and job.get("steps"):
+            st = job["steps"][min(job.get("step", 0), len(job["steps"]) - 1)]
+            for g in st.get("progress", []):
+                for m in sorted(glob.glob(g)):
+                    _stat_into(h, m)
+    nroot = d / "network"
+    try:
+        runs = sorted(n.name for n in nroot.iterdir() if n.is_dir())
+    except OSError:
+        runs = []
+    for run in runs:
+        _entries_into(h, nroot / run)
+        _entries_into(h, nroot / run / "findings")
+    _entries_into(h, d / "entities")
+    ap = (voyager_settings.load().get("analyzer_path") or "").strip()
+    if ap:
+        _entries_into(h, ap)
+    return h.hexdigest()
+
+
 def _alive(pid, jid=None):
     """pid is a running job runner (of job jid when given): process numbers are reused after a restart."""
-    import jobrun
+    from voyager import jobrun
     return jobrun.job_process(pid, jid)
 
 
@@ -647,7 +814,7 @@ def _common_export_args(d):
 # ------------------------------------------------------------------ module: network analysis (Payload Analyzer)
 def start_network(slug, base, extract="", fields=None, earliest=None, latest=None, chunk="1d", title="",
                   low_memory=False):
-    from network_feed import build_query
+    from voyager.network_feed import build_query
     d = inv_dir(slug)
     inv = _read(d / "investigation.json", {})
     spl = build_query(base, extract, fields)
@@ -666,7 +833,7 @@ def start_network(slug, base, extract="", fields=None, earliest=None, latest=Non
     # newest window first, each analysed as it comes; only what matters is kept (stream.db), and the analysis,
     # attack store, report and findings are rebuilt while it runs. Resume continues with the windows not done.
     steps = [
-        {"name": "Splunk stream and analysis", "argv": [PY, str(ROOT / "network_feed.py"), "stream", str(nd),
+        {"name": "Splunk stream and analysis", "argv": [PY, "-m", "voyager.network_feed", "stream", str(nd),
                                                         "--query", "@" + str(nd / "query.spl"),
                                                         f"--earliest={earliest}", f"--latest={latest}",
                                                         "--chunk", chunk] + common,
@@ -687,18 +854,18 @@ def _analysis_steps(nd, title="Attack map", low_memory=False):
     pa = ROOT / "payload_analyzer"
     return [
         # two stages streamed through a JSON Lines intermediate (pipeline loads it whole: MemoryError on big logs)
-        {"name": "Payload analysis", "argv": [PY, str(ROOT / "network_feed.py"), "analyse",
+        {"name": "Payload analysis", "argv": [PY, "-m", "voyager.network_feed", "analyse",
                                               str(_requests_path(nd)), "-o", str(nd / "analysis.json")]
                                              + (["--low-memory"] if low_memory else [])},
         # every payload and request group in a SQLite store: what the attack map and SQL queries read
-        {"name": "Attack store", "argv": [PY, str(ROOT / "attack_store.py"), "build", str(nd / "analysis.json")]},
+        {"name": "Attack store", "argv": [PY, "-m", "voyager.attack_store", "build", str(nd / "analysis.json")]},
         # the report and the map load their input whole: they get a view that fits in memory (all of a small
         # analysis); the full analysis is compressed to analysis.json.gz and the findings read all of it
-        {"name": "Report view", "argv": [PY, str(ROOT / "network_feed.py"), "view", str(nd / "analysis.json")]},
+        {"name": "Report view", "argv": [PY, "-m", "voyager.network_feed", "view", str(nd / "analysis.json")]},
         {"name": "HTML report", "argv": [PY, "-I", str(pa / "report_builder.py"), str(nd / "analysis.view.json"),
                                          "-o", str(nd / "report.html")]},
-        {"name": "Findings and credentials", "argv": [PY, str(ROOT / "network_feed.py"), "iocs",
-                                                             str(nd / "analysis.json"), "-o", str(nd / "findings.json")]},
+        {"name": "Findings and credentials", "argv": [PY, "-m", "voyager.network_feed", "iocs",
+                                                             str(nd / "analysis.json"), "-o", str(nd / "findings")]},
     ]
 
 
@@ -751,13 +918,22 @@ def start_store(slug, jid, update=False):
         if (jj.get("meta") or {}).get("store") == jid and job_status(d, j.name, tail=0)["status"] in ("running", "waiting", "queued"):
             return j.name
     title = job_title(slug, jid)
-    argv = [PY, str(ROOT / "attack_store.py"), "update", str(nd / "attack.db")] if src is None \
-        else [PY, str(ROOT / "attack_store.py"), "build", str(src)]
+    argv = [PY, "-m", "voyager.attack_store", "update", str(nd / "attack.db")] if src is None \
+        else [PY, "-m", "voyager.attack_store", "build", str(src)]
     jid2 = _new_job(d, "reanalysis", f"Attack store: {title}",
                     [{"name": "Attack store" + (" update" if src is None else ""), "argv": argv}],
                     meta={"store": jid, "target": jid})
     _spawn(d / "jobs" / jid2)
     return jid2
+
+
+def _run_busy(d, jid):
+    """True while the run's own job, or a job targeting it (a re-analysis), is queued or running."""
+    for j in (d / "jobs").glob("*"):
+        st = job_status(d, j.name, tail=0)
+        if st["status"] in ("running", "waiting", "queued") and (j.name == jid or (st.get("meta") or {}).get("target") == jid):
+            return True
+    return False
 
 
 def reanalyze_network(slug, jid):
@@ -767,13 +943,11 @@ def reanalyze_network(slug, jid):
     stream = (nd / "stream.db").is_file()
     if not stream and not _requests_path(nd).is_file():
         raise ValueError("this run has no merged export yet: let it finish (or Resume it) first")
-    for j in (d / "jobs").glob("*"):
-        st = job_status(d, j.name, tail=0)
-        if st["status"] in ("running", "waiting", "queued") and (j.name == jid or (st.get("meta") or {}).get("target") == jid):
-            raise RuntimeError("this run is already being processed")
+    if _run_busy(d, jid):
+        raise RuntimeError("this run is already being processed")
     job = _read(d / "jobs" / jid / "job.json", {})
     title = job.get("title", jid)
-    steps = ([{"name": "Analysis from the stream", "argv": [PY, str(ROOT / "network_feed.py"), "refresh", str(nd)]}]
+    steps = ([{"name": "Analysis from the stream", "argv": [PY, "-m", "voyager.network_feed", "refresh", str(nd)]}]
              if stream else _analysis_steps(nd, f"Attack map · {title}", (job.get("meta") or {}).get("low_memory")))
     new = _new_job(d, "reanalysis", f"Re-analyse: {title}", steps, meta={"target": jid})
     _spawn(d / "jobs" / new)
@@ -797,7 +971,7 @@ def _build_step(d, slug, bin_min=5, group="sourcetype"):
     ed = d / "entities"
     inst = _instance(d)
     links = ["--splunk-base", inst["base"], "--locale", inst["locale"]] + (["--app", inst["app"]] if inst.get("app") else [])
-    return {"name": "Build graph", "argv": [PY, str(ROOT / "pivot_graph.py"), "build", str(ed), "-o", str(ed / "graph.html"),
+    return {"name": "Build graph", "argv": [PY, "-m", "voyager.pivot_graph", "build", str(ed), "-o", str(ed / "graph.html"),
                                             "--bin", str(bin_min), "--group", group] + links + [
                                             "--voyager-api", f"/api/inv/{slug}/entities",
                                             "--title", _read(d / "investigation.json", {}).get("name", "IOC pivot graph")]}
@@ -816,7 +990,7 @@ def start_entities(slug, values, earliest=None, latest=None, include="", max_eve
     common = _common_export_args(d)
     # all the values in one search (and one raw pull per index/sourcetype), each event tagged in Splunk with
     # the values it matches and stored once
-    argv = [PY, str(ROOT / "pivot_graph.py"), "seeds", str(ed), f"--earliest={earliest}", f"--latest={latest}",
+    argv = [PY, "-m", "voyager.pivot_graph", "seeds", str(ed), f"--earliest={earliest}", f"--latest={latest}",
             "--max-events", str(int(max_events))] + common
     if include.strip():
         argv += [f"--include={include.strip()}"]
@@ -856,7 +1030,7 @@ def _graph_job(slug, kind, key, what, name, earliest, latest):
         raise ValueError(f"no {what} {name!r} for {kind}")
     earliest, latest = earliest or inv["earliest"], latest or inv.get("latest") or "now"
     run = f"{datetime.now():%Y%m%d-%H%M%S}-{os.urandom(3).hex()}"
-    argv = [PY, str(ROOT / "voyager" / "transform_job.py"), "--inv", str(d), "--run", run, "--kind", kind,
+    argv = [PY, "-m", "voyager.transform_job", "--inv", str(d), "--run", run, "--kind", kind,
             f"--earliest={earliest}", f"--latest={latest}", f"--{what}={name}"] + _common_export_args(d)
     # the value comes from the logs: after "--" a value such as "--base-search=... | delete" stays a value
     argv += ["--", key]
@@ -886,7 +1060,7 @@ def start_legacy_import(slug):
     if transform_running(slug):
         raise RuntimeError("a graph job is already running in this investigation")
     steps = [{"name": "Import entity-mapper searches",
-              "argv": [PY, str(ROOT / "voyager" / "graph" / "legacy.py"), "--inv", str(d)]}]
+              "argv": [PY, "-m", "voyager.graph.legacy", "--inv", str(d)]}]
     jid = _new_job(d, "transform", "Import entity-mapper searches into the graph", steps, lock="transform",
                    meta={"legacy": True})
     _spawn(d / "jobs" / jid)
@@ -912,7 +1086,7 @@ def start_structure(slug):
     words = str(s.get("shape_key_words") or "")
     post = post_args(s)
     steps = [{"name": "Analyse log structure",
-              "argv": [PY, str(ROOT / "voyager" / "sources" / "structure_job.py"), "--inv", str(d),
+              "argv": [PY, "-m", "voyager.sources.structure_job", "--inv", str(d),
                        "--data-dir", str(sources_data_dir()), f"--key-words={words}", *post]}]
     jid = _new_job(d, "structure", "Analyse log structure" + ("" if post else " (nothing is sent)"), steps,
                    lock="structure")
@@ -954,7 +1128,7 @@ def start_poster():
         raise RuntimeError("pending reports are already being posted")
     d = _profiler_dir()
     d.mkdir(parents=True, exist_ok=True)
-    argv = [PY, str(ROOT / "voyager" / "sources" / "github.py"), "--data-dir", str(sources_data_dir()), *post]
+    argv = [PY, "-m", "voyager.sources.github", "--data-dir", str(sources_data_dir()), *post]
     jid = _new_job(d, "poster", "Post pending source reports", [{"name": "Post to GitHub", "argv": argv}],
                    lock="poster")
     _spawn(d / "jobs" / jid)
@@ -969,7 +1143,7 @@ def start_profiler():
     inst = voyager_settings.instance(None)
     if not inst.get("base"):
         raise ValueError("no Splunk instance in Settings")
-    argv = [PY, str(ROOT / "voyager" / "sources" / "profiler.py"), "--data-dir", str(sources_data_dir()),
+    argv = [PY, "-m", "voyager.sources.profiler", "--data-dir", str(sources_data_dir()),
             "--inv-root", str(INV_ROOT), "--quota-mb", str(int(s.get("splunk_quota_mb") or 0)),
             "--refresh-days", str(s.get("profile_refresh_days") or PROFILE_REFRESH_DAYS), f"--key-words={s.get('shape_key_words') or ''}",
             "--base", inst["base"], "--locale", inst.get("locale") or "en-US", *post_args(s)]
@@ -1007,22 +1181,56 @@ def start_machine(slug, kind, key, machine):
     return _graph_job(slug, kind, key, "machine", machine, None, None)
 
 
-def start_auth(slug):
-    """Authentication analysis of the entity mapper's dump (failed / locked / successful logons)."""
+def _analyzer_list(ed):
+    """The installed analyzers (P3) for the entity mapper: broken ones with their error, each output with its link
+    when present."""
+    from voyager import analyzers as an
+    out = []
+    for name, a in sorted(an.installed().items()):
+        out.append({"name": name, "title": a.title or name, "description": getattr(a, "description", "") or "",
+                    "broken": bool(a.broken), "error": a.error if a.broken else "",
+                    "outputs": [{"file": f, "label": (getattr(a, "labels", None) or {}).get(f) or f"{a.title or name}: {f}",
+                                 "href": (ed / f).is_file() and f"entities/{f}"} for f in a.outputs]})
+    return out
+
+
+def analyzers(slug):
+    return _analyzer_list(inv_dir(slug) / "entities")
+
+
+def start_analyzer(slug, name):
+    """Run one installed analyzer over the entity mapper's store (voyager.analyzers.run)."""
+    from voyager import analyzers as an
+    a = an.installed().get(name)
+    if a is None:
+        raise ValueError(f"no analyzer named {name!r}")
+    if a.broken:
+        raise ValueError(f"the analyzer {name!r} cannot run: {a.error}")
     d = inv_dir(slug)
     ed = d / "entities"
     if not (ed / "seeds").is_dir() and not (ed / "groups").is_dir():
         raise ValueError("no entity searches yet")
     title = _read(d / "investigation.json", {}).get("name", "") or slug
-    step = {"name": "Authentication analysis", "argv": [PY, str(ROOT / "auth_analysis.py"), str(d),
-                                                        "-o", str(ed / "auth_report.html"), "--title", f"{title}: authentication"]}
-    jid = _new_job(d, "entities", "Authentication analysis", [step], lock="entities")
+    step = {"name": a.title, "argv": [PY, "-m", "voyager.analyzers.run", name, str(d), "--title", f"{title}: {a.title}"]}
+    jid = _new_job(d, "entities", a.title, [step], lock="entities")
     _spawn(d / "jobs" / jid)
     return jid
 
 
-ENTITY_OUTPUTS = ("graph.html", "graph_entities.xlsx", "auth_report.html", "auth_events.xlsx",
-                  "auth_events.jsonl", "graph_entities.csv", "auth_events.csv")     # the last three: older investigations (U1)
+def start_auth(slug):
+    """Authentication analysis of the entity mapper's dump (failed / locked / successful logons)."""
+    return start_analyzer(slug, "auth")
+
+
+LEGACY_ENTITY_OUTPUTS = ("graph.html", "graph_entities.xlsx", "auth_report.html", "auth_events.xlsx",
+                         "auth_events.jsonl", "graph_entities.csv", "auth_events.csv")   # the last three: older investigations (U1)
+
+
+def entity_outputs():
+    """Every file the entity mapper and the installed analyzers write in the entities folder."""
+    from voyager import analyzers as an
+    return LEGACY_ENTITY_OUTPUTS + tuple(f for a in an.installed().values() for f in a.outputs
+                                         if f not in LEGACY_ENTITY_OUTPUTS and Path(f).name == f and f not in (".", ".."))
 
 
 def _entities_plan(d, values=None):
@@ -1070,7 +1278,7 @@ def delete_entities(slug, values=None):
     used = {s.get("group") for s in stay}
     case["groups"] = {g: v for g, v in (case.get("groups") or {}).items() if g in used}
     _write(ed / "case.json", case)
-    for f in ENTITY_OUTPUTS:
+    for f in entity_outputs():
         (ed / f).unlink(missing_ok=True)
     if not stay:
         return None

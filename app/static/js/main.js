@@ -1,3 +1,7 @@
+/* Shared helpers of every page, in window.Voyager (the page scripts take what they use from it). */
+(() => {
+const Voyager = window.Voyager = window.Voyager || {};
+
 /**
  * vConfirm: the confirmation dialog for every destructive action. Resolves to false (cancel, Escape, click
  * outside) or true; with `type`, the confirm button stays disabled until that exact text is typed, and the
@@ -497,4 +501,7 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     `;
     document.head.appendChild(style);
+})();
+
+Object.assign(Voyager, {apiRequest, showError, showSuccess, escapeHTML, formatDate, formatJSON, exportData, copyToClipboard, getCookie, vConfirm, updateUserDropdown});
 })();

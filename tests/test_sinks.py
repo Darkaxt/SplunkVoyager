@@ -112,13 +112,13 @@ class ScriptEmbeddingTest(unittest.TestCase):
     def test_templates_escape_statuses(self):
         """Statuses come from the logs: every page escapes them like the other values."""
         for f in ("network_map_template.html", "attack_map_app.html"):
-            src = (ROOT / f).read_text(encoding="utf-8")
+            src = (ROOT / "templates" / "reports" / f).read_text(encoding="utf-8")
             line = next(l for l in src.splitlines() if "<dt>Statuses</dt>" in l)
             self.assertIn("${esc(", line, f)
 
     def test_pivot_copy_command_ends_options(self):
         """The 'copy command' of a node: its label comes after "--", so a label can't be read as an option."""
-        src = (ROOT / "pivot_graph_template.html").read_text(encoding="utf-8")
+        src = (ROOT / "templates" / "reports" / "pivot_graph_template.html").read_text(encoding="utf-8")
         cmd = re.search(r"const cmd=`([^`]*)`", src).group(1)
         self.assertTrue(cmd.endswith("-- ${shq(n.label)}"), cmd)
         self.assertIn("seed ${shq(", cmd)
@@ -126,7 +126,7 @@ class ScriptEmbeddingTest(unittest.TestCase):
     @unittest.skipUnless(shutil.which("node"), "needs node")
     def test_pivot_copy_command_quoting(self):
         """shq gives one PowerShell argument in which nothing expands: $(...), backticks, %VAR%, & and ; stay text."""
-        src = (ROOT / "pivot_graph_template.html").read_text(encoding="utf-8")
+        src = (ROOT / "templates" / "reports" / "pivot_graph_template.html").read_text(encoding="utf-8")
         shq = re.search(r"^const shq=.*$", src, re.M).group(0)
         values = ["plain.host-1", "-rf", "a'b", "$(calc)", "`whoami`", "%PATH%", "a & b; c | d", 'x"y', "é ü", "a’; calc", "@admin", "a,b"]
         out = subprocess.run(["node", "-e", shq + "\nprocess.stdout.write(JSON.stringify(" + json.dumps(values) + ".map(shq)))"],
@@ -170,7 +170,7 @@ class SplQuotingTest(unittest.TestCase):
             argv = json.loads((inv / "jobs" / jid / "job.json").read_text())["steps"][0]["argv"]
         seen = {}
         with unittest.mock.patch.object(pg, "cmd_seeds", lambda a: seen.update(vars(a))), \
-                unittest.mock.patch.object(sys, "argv", ["pivot_graph.py"] + argv[2:]):
+                unittest.mock.patch.object(sys, "argv", ["pivot_graph.py"] + argv[3:]):
             pg.main()
         self.assertEqual(seen["iocs"], [v.strip() for v in HOSTILE])
         self.assertIsNone(seen["base_search"])
@@ -191,7 +191,7 @@ class SplQuotingTest(unittest.TestCase):
             argv = json.loads((inv / "jobs" / jid / "job.json").read_text())["steps"][0]["argv"]
         seen = {}
         with unittest.mock.patch.object(pg, "cmd_seeds", lambda a: seen.update(vars(a))), \
-                unittest.mock.patch.object(sys, "argv", ["pivot_graph.py"] + argv[2:]):
+                unittest.mock.patch.object(sys, "argv", ["pivot_graph.py"] + argv[3:]):
             pg.main()
         self.assertEqual((seen["earliest"], seen["latest"], seen["include"]), ("-7d@d", "-1h", ["-x"]))
         self.assertEqual(seen["iocs"], ["198.51.100.23"])

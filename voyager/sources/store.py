@@ -16,7 +16,7 @@ import sqlite3
 import time
 from pathlib import Path
 
-import cookie_crypt
+from voyager import cookie_crypt
 
 SCHEMA_VERSION = 1
 PREFIX = {"index": "ix", "sourcetype": "st", "source": "src", "host": "h"}

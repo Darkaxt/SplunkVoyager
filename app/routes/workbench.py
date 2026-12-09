@@ -5,7 +5,7 @@ from urllib.parse import urlsplit
 
 from flask import Blueprint, render_template, jsonify, request, g, send_from_directory, abort, Response, url_for, current_app
 
-import voyager_settings
+from voyager import voyager_settings
 from app.config import logger, BASE_DIR as ROOT_DIR
 from app.routes.views import load_preferred_user
 from app.services import workbench as wb
@@ -69,7 +69,7 @@ def investigation_page(slug):
 
 @workbench_bp.route("/investigations/<slug>/graph")
 def graph_page(slug):
-    from htmlsafe import json_for_script
+    from voyager.htmlsafe import json_for_script
     from voyager.graph.entities import KINDS
     try:
         inv = wb.get_investigation(slug)
@@ -108,7 +108,7 @@ def _run_dir(slug, jid):
 def attack_map_page(slug, jid):
     from markupsafe import escape
     _run_dir(slug, jid)
-    html = (ROOT_DIR / "attack_map_app.html").read_text(encoding="utf-8")
+    html = (ROOT_DIR / "templates" / "reports" / "attack_map_app.html").read_text(encoding="utf-8")
     return Response(html.replace("__API__", str(escape(f"/api/inv/{slug}/network/{jid}/map")), 1), mimetype="text/html")
 
 
@@ -275,7 +275,7 @@ def api_sources_test():
 @workbench_bp.route("/api/blocklist/add", methods=["POST"])
 def api_blocklist_add():
     """Append one entry to the global blocklist (from a findings row)."""
-    import blocklist
+    from voyager import blocklist
     entry = str(_json().get("entry") or "").strip()
     if not entry or "\n" in entry:
         return _err(ValueError("one entry, on one line"))
@@ -292,28 +292,28 @@ def api_blocklist_add():
 
 @workbench_bp.route("/api/blocklist/suggest", methods=["POST"])
 def api_blocklist_suggest():
-    import blocklist
+    from voyager import blocklist
     return jsonify({"entry": blocklist.suggest(_json().get("value"))})
 
 
 @workbench_bp.route("/api/update", methods=["GET"])
 def api_update_status():
-    import updater
+    from voyager import updater
     s = voyager_settings.load()
     return jsonify({**updater.status, "mode": s.get("auto_update"), "interval": s.get("update_interval"),
-                    "supervised": os.environ.get("VOYAGER_CHILD") == "1", "checkout": updater.is_checkout()})
+                    "supervised": voyager_settings.env("VOYAGER_CHILD") == "1", "checkout": updater.is_checkout()})
 
 
 @workbench_bp.route("/api/update/<action>", methods=["POST"])
 def api_update_action(action):
     import threading
-    import updater
+    from voyager import updater
     _json()
     if action == "check":
         updater.check()
         return api_update_status()
     if action == "apply":
-        if os.environ.get("VOYAGER_CHILD") != "1":
+        if voyager_settings.env("VOYAGER_CHILD") != "1":
             return _err("Voyager was started with --no-supervisor: update with git pull and restart it yourself")
         if not updater.check() or updater.status["blocked"]:
             return _err(updater.status["blocked"] or updater.status["error"] or "already up to date")
@@ -350,7 +350,22 @@ def api_investigation(slug):
         if request.method == "PATCH":
             d = _json()
             wb.update_investigation(slug, **d)
-        return jsonify(wb.get_investigation(slug))
+            return jsonify(wb.get_investigation(slug))
+        # polling (C5): unchanged since the tag the page holds -> 304 and no body
+        tag = wb.investigation_etag(slug)
+        if tag and tag in request.if_none_match:
+            r = Response(status=304)
+            r.set_etag(tag)
+            r.headers["Cache-Control"] = "no-store"
+            return r
+        payload = wb.get_investigation(slug)
+        r = jsonify(payload)
+        r.headers["Cache-Control"] = "no-store"
+        # tagged only when nothing changed while it was built (a findings overview that started loading in the
+        # worker clears the tag: investigation_etag is None until it is ready)
+        if tag and wb.investigation_etag(slug) == tag:
+            r.set_etag(tag)
+        return r
     except FileNotFoundError:
         return _err("no such investigation", 404)
     except (ValueError, RuntimeError) as e:
@@ -359,7 +374,7 @@ def api_investigation(slug):
 
 @workbench_bp.route("/api/network/preview", methods=["POST"])
 def api_network_preview():
-    from network_feed import build_query
+    from voyager.network_feed import build_query
     d = _json()
     try:
         return jsonify({"spl": build_query(d.get("base", ""), d.get("extract", ""), d.get("fields") or {})})
@@ -442,10 +457,23 @@ def api_rebuild(slug):
         return _err(e)
 
 
+@workbench_bp.route("/api/inv/<slug>/network/<jid>/findings/convert", methods=["POST"])
+def api_findings_convert(slug, jid):
+    _json()
+    try:
+        return jsonify(wb.convert_findings(slug, jid))
+    except FileNotFoundError:
+        return jsonify({"error": "not found"}), 404
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+
+
 @workbench_bp.route("/api/inv/<slug>/network/<jid>/findings/<which>")
 def api_findings_list(slug, jid, which):
+    """A page of a findings list: ?offset=&limit= (at most FINDINGS_PAGE rows); {"loading": true} means ask again."""
     try:
-        return jsonify(wb.findings_list(slug, jid, which))
+        return jsonify(wb.findings_rows(slug, jid, which, request.args.get("offset", 0),
+                                        request.args.get("limit", wb.FINDINGS_PAGE)))
     except FileNotFoundError:
         return jsonify({"error": "not found"}), 404
     except ValueError as e:
@@ -457,6 +485,23 @@ def api_auth(slug):
     _json()
     try:
         return jsonify({"status": "started", "job": wb.start_auth(slug)})
+    except (ValueError, FileNotFoundError) as e:
+        return _err(e)
+
+
+@workbench_bp.route("/api/inv/<slug>/analyzers")
+def api_analyzers(slug):
+    try:
+        return jsonify({"analyzers": wb.analyzers(slug)})
+    except (ValueError, FileNotFoundError) as e:
+        return _err(e)
+
+
+@workbench_bp.route("/api/inv/<slug>/analyzers/<name>", methods=["POST"])
+def api_analyzer_start(slug, name):
+    _json()
+    try:
+        return jsonify({"status": "started", "job": wb.start_analyzer(slug, name)})
     except (ValueError, FileNotFoundError) as e:
         return _err(e)
 

@@ -200,7 +200,7 @@ class ProfilerScheduleTest(unittest.TestCase):
         jid = self.wb.start_profiler()
         job = json.loads((Path(self.tmp.name) / "sources" / "jobs" / jid / "job.json").read_text())
         argv = job["steps"][0]["argv"]
-        self.assertTrue(argv[1].endswith("profiler.py"))
+        self.assertEqual(argv[1:3], ["-m", "voyager.sources.profiler"])
         self.assertEqual(argv[argv.index("--quota-mb") + 1], "900")
         self.assertEqual(argv[argv.index("--base") + 1], "https://splunk.example.com")
         self.assertEqual(argv[argv.index("--inv-root") + 1], str(self.wb.INV_ROOT))
@@ -258,7 +258,7 @@ class ProfilerScheduleTest(unittest.TestCase):
         self.assertTrue(r.get_json()["job"].startswith("poster-"))
         argv = json.loads((Path(self.tmp.name) / "sources" / "jobs" / r.get_json()["job"] / "job.json")
                           .read_text())["steps"][0]["argv"]
-        self.assertTrue(argv[1].endswith("github.py"))
+        self.assertEqual(argv[1:3], ["-m", "voyager.sources.github"])
         self.assertEqual(c.post("/api/sources/post").status_code, 409)            # one at a time
         self.assertIn("Post pending now", c.get("/sources").get_data(as_text=True))
 

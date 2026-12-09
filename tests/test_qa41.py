@@ -186,7 +186,7 @@ class TemplatesTest(unittest.TestCase):
     """F2, F5, F8-F11: the pages' own fixes (structure checks; behaviour checked in the browser)."""
 
     def src(self, f):
-        return (ROOT / f).read_text(encoding="utf-8")
+        return (ROOT / ("voyager" if f.endswith(".py") else "templates/reports") / f).read_text(encoding="utf-8")
 
     def test_offline_map_reads_parts_and_pages_addresses(self):
         s = self.src("attack_map_app.html")

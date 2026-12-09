@@ -19,6 +19,8 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tests"))
 
 import network_feed  # noqa: E402
+from voyager.network import runner  # noqa: E402  (the analysis run: its memory plan and analyser processes)
+from voyager import findings_store  # noqa: E402
 import exportfiles  # noqa: E402
 
 
@@ -208,7 +210,7 @@ class WebAppTest(unittest.TestCase):
         (nd / "findings.json").write_text(json.dumps(f))
         bl = blocklist.from_settings()
         page = wb.findings_page(nd, bl)
-        self.assertEqual((len(page["sources"]), page["sources_total"]), (wb.FINDINGS_PAGE, 1200))
+        self.assertEqual((len(page["sources"]), page["sources_total"]), (wb.FINDINGS_TOP, 1200))
         self.assertEqual((page["callbacks_total"], page["hidden_total"]["callbacks"]), (900, 1))
         self.assertEqual((page["credentials_total"], len(page["credential_sites"])), (10, 6))
         self.assertNotIn("targets", page)
@@ -224,12 +226,17 @@ class WebAppTest(unittest.TestCase):
                 time.sleep(0.2)
             self.assertEqual(page2["sources_total"], 1200)
             with unittest.mock.patch.object(wb, "INV_ROOT", root):
-                self.assertEqual(len(wb.findings_list("big-case", "network-1", "sources")), 1200)
+                for _ in range(100):                                                     # a page, read by the worker
+                    p = wb.findings_rows("big-case", "network-1", "sources", 1000, 500)
+                    if not p.get("loading"):
+                        break
+                    time.sleep(0.2)
+                self.assertEqual((p["total"], len(p["rows"])), (1200, 200))
         with unittest.mock.patch.object(wb, "INV_ROOT", root):
             r = self.c.get("/api/inv/big-case/network/network-1/findings/sources")
-            self.assertEqual(len(r.get_json()), 1200)
+            self.assertEqual((r.get_json()["total"], len(r.get_json()["rows"])), (1200, wb.FINDINGS_PAGE))
             r = self.c.get("/api/inv/big-case/network/network-1/findings/hidden-callbacks")
-            self.assertEqual([x["value"] for x in r.get_json()], ["www.w3.org"])
+            self.assertEqual([x["value"] for x in r.get_json()["rows"]], ["www.w3.org"])
             self.assertEqual(self.c.get("/api/inv/big-case/network/network-1/findings/nope").status_code, 400)
         log = nd / "log.txt"
         log.write_text("".join(f"line {i}\n" for i in range(100000)))
@@ -623,7 +630,8 @@ class UpdaterTest(unittest.TestCase):
             t = Path(t)
             src = t / "src"
             src.mkdir()
-            (src / "updater.py").write_text((ROOT / "updater.py").read_text())
+            (src / "voyager").mkdir()
+            (src / "voyager" / "updater.py").write_text((ROOT / "voyager" / "updater.py").read_text())
             (src / "requirements.lock").write_text("")     # empty lock: no install
             self.git(src, "init", "-q", "-b", "main")
             self.git(src, "add", "-A")
@@ -631,7 +639,7 @@ class UpdaterTest(unittest.TestCase):
             subprocess.run(["git", "clone", "-q", "--bare", str(src), str(t / "remote.git")], check=True)
             subprocess.run(["git", "clone", "-q", str(t / "remote.git"), str(t / "inst")], check=True)
             subprocess.run(["git", "clone", "-q", str(t / "remote.git"), str(t / "dev")], check=True)
-            spec = importlib.util.spec_from_file_location("updater_t", t / "inst" / "updater.py")
+            spec = importlib.util.spec_from_file_location("updater_t", t / "inst" / "voyager" / "updater.py")
             up = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(up)
             self.assertEqual(up.check(), 0)
@@ -639,11 +647,11 @@ class UpdaterTest(unittest.TestCase):
             self.git(t / "dev", "add", "-A"); self.git(t / "dev", "commit", "-qm", "two"); self.git(t / "dev", "push", "-q")
             self.assertEqual(up.check(), 1)
             self.assertIsNone(up.status["blocked"])
-            (t / "inst" / "updater.py").write_text((t / "inst" / "updater.py").read_text() + "\n# local edit\n")
+            (t / "inst" / "voyager" / "updater.py").write_text((t / "inst" / "voyager" / "updater.py").read_text() + "\n# local edit\n")
             up.check()
             self.assertIn("edited locally", up.status["blocked"])
             self.assertFalse(up.apply(log=lambda m: None))
-            self.git(t / "inst", "checkout", "-q", "updater.py")
+            self.git(t / "inst", "checkout", "-q", "voyager/updater.py")
             self.assertTrue(up.apply(log=lambda m: None))
             self.assertEqual((t / "inst" / "f.txt").read_text(), "two")
             self.assertTrue(up.rollback(log=lambda m: None))        # as if the new version had not started
@@ -714,7 +722,7 @@ class EndToEndTest(unittest.TestCase):
         self.run_py(ROOT / "payload_analyzer" / "report_builder.py", d / "analysis.json", "-o", d / "report.html",
                     isolated=True)
         self.run_py("network_feed.py", "iocs", d / "analysis.json", "-o", d / "findings.json")
-        f = json.loads((d / "findings.json").read_text())
+        f = findings_store.read_all(d)
         srcs = {s["value"]: s for s in f["sources"]}
         self.assertEqual(set(srcs), {"203.0.113.7", "198.51.100.23", "192.0.2.200"})
         self.assertIn("sqli", srcs["203.0.113.7"]["categories"])
@@ -735,7 +743,7 @@ class EndToEndTest(unittest.TestCase):
         with unittest.mock.patch.dict(os.environ, {"VOYAGER_ANALYSIS_MEMORY_GB": str(size * 15 / 3.5 / 2**30)}):
             network_feed.analyse(d / "requests.jsonl", d / "sliced.json")
             single = d / "single.json"
-            with unittest.mock.patch.object(network_feed, "MATCHED_FACTOR", 0.001):
+            with unittest.mock.patch.object(runner, "MATCHED_FACTOR", 0.001):
                 network_feed.analyse(d / "requests.jsonl", single, low_memory=True)
         self.assertEqual(json.loads((d / "sliced.mode.json").read_text())["slices"], 4)
         self.assertNotIn("slices", json.loads((d / "single.mode.json").read_text()))
@@ -771,9 +779,9 @@ class EndToEndTest(unittest.TestCase):
             return r
         err = io.StringIO()
         with unittest.mock.patch.dict(os.environ, {"VOYAGER_ANALYSIS_MEMORY_GB": "1", "VOYAGER_ANALYSIS_WORKERS": "4"}), \
-                unittest.mock.patch.object(network_feed, "MATCHED_FACTOR", int(2**30 * 6.5 / size)), \
-                unittest.mock.patch.object(network_feed, "_mem", mem), \
-                unittest.mock.patch.object(network_feed, "_analyse_once", slow), contextlib.redirect_stderr(err):
+                unittest.mock.patch.object(runner, "MATCHED_FACTOR", int(2**30 * 6.5 / size)), \
+                unittest.mock.patch.object(runner, "_mem", mem), \
+                unittest.mock.patch.object(runner, "_analyse_once", slow), contextlib.redirect_stderr(err):
             network_feed.analyse(d / "requests.jsonl", d / "parallel.json", low_memory=True)
         log = err.getvalue()
         self.assertTrue(re.search(r"; [3-4] running", log), "\n".join(l for l in log.splitlines() if not l.startswith("[slice")))
@@ -822,13 +830,13 @@ class EndToEndTest(unittest.TestCase):
         report = (d / "report.html").read_text(encoding="utf-8")
         self.assertIn('id="s-cred"', report)
         self.assertEqual(report.count('href="#s-cred"'), 1)
-        findings = json.loads((d / "findings.json").read_text(encoding="utf-8"))
+        findings = findings_store.read_all(d)
         for secret in ("W1nter#Pass", "W1nter%23Pass", "Summer2026!", "Summer2026%21"):
             self.assertNotIn(secret, report.split("<!--voyager-credentials-->", 1)[1])   # the section and after
             self.assertNotIn(secret, json.dumps(findings["credentials"]))
         cbu = next(c for c in findings["callbacks"] if "svc_backup" in c["value"])   # Payload Analyzer's artifact
         self.assertEqual(cbu["display"], "http://svc_backup:W•••••••••s@192.168.10.5/admin")
-        fc = {c["user"]: c for c in json.loads((d / "findings.json").read_text(encoding="utf-8"))["credentials"]}
+        fc = {c["user"]: c for c in findings_store.read_all(d)["credentials"]}
         self.assertEqual((fc["jdoe"]["masked"], fc["jdoe"]["length"]), ("S•••••••••!", 11))
         self.assertEqual(fc["svc_backup"]["attack_sources"], ["198.51.100.23"])
         # running the findings step again replaces the section instead of adding a second one
@@ -914,8 +922,8 @@ class EndToEndTest(unittest.TestCase):
                          sum(int(o["activity"].get("request_count") or 1) for u in att for o in u["occurrences"]))
         self.run_py(ROOT / "payload_analyzer" / "report_builder.py", v, "-o", vdir / "report.html", isolated=True)
         network_feed.iocs(vdir / "analysis.json", vdir / "findings.json")     # finds the .gz
-        self.assertEqual(json.loads((vdir / "findings.json").read_text())["sources"],
-                         json.loads((d / "findings.json").read_text())["sources"])
+        self.assertEqual(findings_store.read_all(vdir)["sources"],
+                         findings_store.read_all(d)["sources"])
         h = (vdir / "report.html").read_text(encoding="utf-8")
         model = json.loads(rb.decode_html(h))
         self.assertEqual({c: n for c, n in model["scope"]["units"].items() if n}, dict(cnt))

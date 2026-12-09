@@ -1,5 +1,73 @@
 # Release notes
 
+## Release 4.1 (2026-12-09): one package, analyzer plugins, findings and results read page by page
+
+Maturation stages 5, 6 and 7 (`docs/MATURATION.md`: A1-A7, P1-P5, H3-H5, C1-C5, U1). Every decision taken while
+implementing them (with what it costs if wrong) and every minor issue the reviews deferred are in
+`docs/decisions/release-4.1.md`.
+
+### Do this after updating
+
+Nothing is required. A job running during the update finishes or resumes. Two things are converted in place the
+first time this release opens them, both additive:
+
+- the app database gains a table for query result rows (`user_version` 1). Results stored by Release 4 keep their
+  rows where they were and still show; the execution page offers **Convert** to move them into the table;
+- a network run's `findings.json` keeps working as it is; the run's **Convert findings** button writes the new
+  findings folder and keeps the old file as `findings.json.bak`.
+
+This is an exception to U1's "migrate a copy": neither change rewrites existing data, and a run's old file is kept.
+Release 4 still opens the database after a downgrade (it ignores the new table); a converted run needs its
+`findings.json.bak` renamed back to `findings.json` there.
+
+### Changed
+
+- **Package layout (Stage 5).** The library is the `voyager/` package (`python -m voyager.<module>`); the root
+  scripts are thin entry points, so old commands and a Release 4 job's stored steps still run. Network analysis is
+  split into `voyager/network/` (query, merge, report, runner). One timestamp parser, one atomic JSON writer and a
+  format `version` in investigation and job files: a file written by a newer Voyager is refused with a clear
+  message. Every environment variable is read in one place and listed in the README. `pyproject.toml` replaces
+  `setup.py`. Page scripts share helpers through `window.Voyager` instead of globals.
+- **Analyzer plugins (Stage 6).** The entity mapper hands each pulled event to the installed analyzers. The
+  authentication analysis is now the built-in `auth` plugin (same report, Excel and samples as Release 4). Your own
+  analyzers go in the folder set in Settings > Analyzers (`docs/analyzers.md`). One that fails to load is listed as
+  broken, and one that fails during a pull keeps nothing of that pull and never stops it. Analyzers see Splunk's
+  extracted fields only for the sourcetypes you list as trusted; otherwise they get `_raw`, `_time`, `host`,
+  `index`, `source` and `sourcetype`.
+- **Findings at any size (Stage 7).** A run's findings are one file per list plus `summary.json`. The page reads 50
+  rows per list and pages through the rest from the server. The blocklist is applied as the lists are read, so
+  editing it applies to every run without rewriting anything. A rewrite (re-analysis) never replaces a file a page
+  is still reading.
+- **Query results at any size.** Results are stored as rows and read 1 000 at a time. Copy, the JSON, TSV and
+  Excel exports take every row from the server. An export that a re-run overtakes fails with an error instead of
+  ending early.
+- **Polling.** The investigation page gets 304 Not Modified while nothing changed. A large overview is read by a
+  worker process while the page shows "loading".
+- **Payload Analyzer 1.9.10** (includes 1.9.7-1.9.9). Its IOC patterns run in linear time on long tokens, which
+  used to stall the sanitizer for minutes. Their output is pinned against 1.9.8 on a 9 620-input corpus. 1.9.9 had
+  left an email's local part, or a URL, in clear when it touched a preceding IOC (`fe80::1-john.doe@example.com`).
+  1.9.9 never shipped in a Voyager release; 1.9.10 fixes it.
+- **Attack store.** Per-node figures come from one aggregation per side instead of a query per node.
+
+### Fixed
+
+- The execution page's API call and the debug page always answered 500: they called a missing method.
+- Re-running a query that was already running raised a script error (`showWarning`) instead of showing the
+  message.
+- A network analysis split into slices never ended when one slice failed while others were queued.
+- Tests could reach the real `data/` folder. One had applied the database migration to it (no rows changed).
+  Every test and every process a test starts now uses a temporary folder.
+
+### Known minor issues (deferred by the reviews)
+
+All are listed, with the stage that found them, in `docs/decisions/release-4.1.md` (lines `minor (deferred)`):
+- Stage 5: 5, among them a Release 4 view/merge pool started just after the update, and a downgraded job file.
+- Stage 6: 9, mostly about plugins you write yourself (malformed attributes, one event dict shared by all
+  analyzers, outputs named like core files, the plugin list cached until restart), plus a per-event cost on
+  transforms and one test that reads the settings file outside the test folder.
+- Stage 7: 6, among them "Show all" keeping stale rows when the totals are unchanged, and a page error remembered
+  until the findings change.
+
 ## Release 4 (2026-12-09): newest first, analysed window by window, nothing dumped to disk
 
 Maturation stage 4.3 complete (`docs/MATURATION.md`, requirements W0-W8). Every Splunk pull asks for the newest

@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
+import binascii
 import json
 import os
 import re
@@ -396,12 +398,106 @@ def _sql_changed(original, decoded):
             != ''.join(t for t in _sql_tokens(decoded) if not t.isspace()))
 
 
+_SQL_DELAY = {'SLE' + 'EP', 'BENCH' + 'MARK', 'PG_SLE' + 'EP', 'WAIT' + 'FOR',
+              'DBMS_' + 'PIPE', 'DBMS_' + 'LOCK'}
+
+
+def _sql_delay(name):
+    return any(part in _SQL_DELAY for part in name.upper().split('.'))
+
+
+def _sql_fold(name, args):
+    """Evaluate a deliberately small literal-only allowlist, never database code."""
+    if any(len(a) > 4096 for a in args):
+        return None
+    args = [_strip_parens(a) for a in args]
+    if name in ('FN_SQLVARBASETOSTR', 'FN_VARBINTOHEXSTR') and len(args) == 1:
+        call = re.fullmatch(r'HASHBYTES\s*\((.*)\)', args[0], re.I | re.S)
+        parts = [_strip_parens(a) for a in _split_args(call.group(1))] if call else []
+        if len(parts) != 2 or not all(_sql_literal(a) for a in parts):
+            return None
+        algorithm = {'MD5': 'md5', 'SHA1': 'sha1', 'SHA2_256': 'sha256',
+                     'SHA2_512': 'sha512'}.get(_sql_unquote(parts[0]).upper())
+        if not algorithm:
+            return None
+        encoding = 'utf-16le' if parts[1].startswith(('n', 'N')) else 'utf-8'
+        return _sql_quote('0x' + hashlib.new(algorithm, _sql_unquote(parts[1]).encode(encoding)).hexdigest())
+    values = []
+    for arg in args:
+        if _sql_literal(arg):
+            values.append(_sql_unquote(arg))
+        elif re.fullmatch(r'[+-]?\d{1,100}', arg):
+            values.append(str(int(arg)))
+        else:
+            return None
+    n = len(values)
+    value = None
+    if name in ('MD5', 'SHA', 'SHA1') and n == 1:
+        value = hashlib.new('md5' if name == 'MD5' else 'sha1', values[0].encode('utf-8')).hexdigest()
+    elif name == 'SHA2' and n == 2 and values[1] in ('224', '256', '384', '512'):
+        value = hashlib.new('sha' + values[1], values[0].encode('utf-8')).hexdigest()
+    elif name in ('UPPER', 'UCASE', 'LOWER', 'LCASE') and n == 1:
+        value = values[0].upper() if name in ('UPPER', 'UCASE') else values[0].lower()
+    elif name in ('SUBSTRING', 'SUBSTR', 'MID') and n in (2, 3):
+        start = int(values[1])
+        if start == 0 or (n == 3 and int(values[2]) < 0):
+            return None
+        start = start - 1 if start > 0 else max(0, len(values[0]) + start)
+        value = values[0][start:] if n == 2 else values[0][start:start + int(values[2])]
+    elif name in ('LEFT', 'RIGHT') and n == 2 and int(values[1]) >= 0:
+        width = int(values[1])
+        value = values[0][:width] if name == 'LEFT' else (values[0][-width:] if width else '')
+    elif name in ('LENGTH', 'LEN', 'CHAR_LENGTH') and n == 1:
+        return str(len(values[0].rstrip(' ') if name == 'LEN' else values[0]))
+    elif name in ('ASCII', 'ORD') and n == 1 and len(values[0]) == 1 and ord(values[0]) < 128:
+        return str(ord(values[0]))
+    elif name == 'REVERSE' and n == 1:
+        value = values[0][::-1]
+    elif name == 'REPLACE' and n == 3 and values[1]:
+        if len(values[0]) + values[0].count(values[1]) * max(0, len(values[2]) - len(values[1])) <= 4096:
+            value = values[0].replace(values[1], values[2])
+    elif name in ('TRIM', 'LTRIM', 'RTRIM') and n == 1:
+        value = getattr(values[0], {'TRIM': 'strip', 'LTRIM': 'lstrip', 'RTRIM': 'rstrip'}[name])(' ')
+    elif name == 'HEX' and n == 1:
+        value = binascii.hexlify(values[0].encode('utf-8')).decode('ascii').upper()
+    elif name == 'UNHEX' and n == 1:
+        raw = binascii.unhexlify(values[0])
+        if all(32 <= b <= 126 for b in raw):
+            value = raw.decode('ascii')
+    elif name == 'CONCAT' and n >= 2 and sum(map(len, values)) <= 4096:
+        value = ''.join(values)
+    return _sql_quote(value) if value is not None and len(value) <= 4096 else None
+
+
 def sql_decode(text):
     """Deterministic display-only SQL decoding; unknown syntax remains untouched."""
+    original = text
     try:
-        return _sql_annotate(_sql_simplify(_sql_decode(text, 0)))
-    except (ValueError, OverflowError, RecursionError, TypeError):
+        protected = []
+        masked = ''.join(' ' * len(t) if _sql_literal(t) or t.startswith(('--', '#', '/*')) else t
+                         for t in _sql_tokens(text))
+        for call in re.finditer(r'[\w.$]+\s*\(', masked):
+            if not _sql_delay(call.group().rstrip(' (')):
+                continue
+            end = _balanced(text, call.end() - 1)
+            if end > 0 and not any(a <= call.start() < b for a, b, _ in protected):
+                key = 'SQL_DELAY_OPAQUE_' + str(len(protected))
+                while key in original:
+                    key += '_'
+                protected.append((call.start(), end, key))
+        for start, end, key in reversed(protected):
+            text = text[:start] + key + text[end:]
+        for _ in range(32):
+            decoded = _sql_simplify(_sql_decode(text, 0))
+            if decoded == text:
+                break
+            text = decoded
+        text = _sql_annotate(text)
+        for start, end, key in protected:
+            text = text.replace(key, original[start:end])
         return text
+    except (ValueError, OverflowError, RecursionError, TypeError):
+        return original
 
 
 def _sql_decode(text, depth):
@@ -431,18 +527,63 @@ def _sql_decode(text, depth):
         while j < len(tokens) and tokens[j].isspace():
             j += 1
         name = token.upper()
+        if re.fullmatch(r'\d{1,100}', token):
+            end = i + 1
+            while end < len(tokens) and (tokens[end].isspace() or tokens[end] in ('+', '-', '*')
+                                         or re.fullmatch(r'\d{1,100}', tokens[end])):
+                end += 1
+            run = ''.join(tokens[i:end]).strip()
+            before = ''.join(tokens[:i]).rstrip()
+            after = ''.join(tokens[end:]).lstrip()
+            if (len(run) <= 4096 and re.fullmatch(r'\d+(?:\s*[+*-]\s*\d+)+', run)
+                    and not re.search(r'[\w.$@+*/-]$', before)
+                    and not re.match(r'[\w.$@+*/-]', after)):
+                terms = re.split(r'\s*([+*-])\s*', run)
+                sums, current, sign = [], int(terms[0]), 1
+                for op, operand in zip(terms[1::2], terms[2::2]):
+                    if op == '*':
+                        current *= int(operand)
+                    else:
+                        sums.append(sign * current)
+                        current, sign = int(operand), (1 if op == '+' else -1)
+                result = str(sum(sums) + sign * current)
+                if len(result) <= 4096:
+                    out.append(result + (' ' if tokens[end - 1].isspace() else ''))
+                    i = end
+                    continue
         if j < len(tokens) and tokens[j] == '(':
             level, k = 1, j + 1
             while k < len(tokens) and level:
                 level += (tokens[k] == '(') - (tokens[k] == ')')
                 k += 1
             if not level:
+                prefix = ''.join(tokens[:i])
+                qualified = re.search(r'([\w.$]+\.)$', prefix)
+                full_name = (qualified.group(1) if qualified else '') + name
+                if _sql_delay(full_name):
+                    out.append(''.join(tokens[i:k]))
+                    i = k
+                    continue
                 inner = _sql_decode(''.join(tokens[j + 1:k - 1]), depth + 1)
                 args = _split_args(inner)
+                # SQL's alternate substring syntax has literal FROM/FOR operands.
+                if name in ('SUBSTRING', 'SUBSTR', 'MID') and len(args) == 1:
+                    match = re.fullmatch(r"((?:[nN]?'(?:''|[^'])*'|[+-]?\d+))\s+FROM\s+([+-]?\d+)(?:\s+FOR\s+([+-]?\d+))?", inner, re.I)
+                    if match:
+                        args = [a for a in match.groups() if a is not None]
                 if name in ('CHR', 'CHAR', 'NCHR', 'NCHAR'):
                     args = _split_args(''.join(tokens[j + 1:k - 1]))
-                replacement = None
-                if name in ('CHR', 'CHAR', 'NCHR', 'NCHAR') and len(args) == 1 and re.fullmatch(r'(?:\d+|0[xX][0-9a-fA-F]+)', args[0]):
+                try:
+                    replacement = (_sql_fold(name, args) if not qualified or full_name.upper() in
+                                   ('SYS.FN_SQLVARBASETOSTR', 'MASTER.DBO.FN_VARBINTOHEXSTR') else None)
+                except (ValueError, OverflowError, UnicodeError):
+                    replacement = None
+                if replacement is not None:
+                    if qualified:
+                        remove = len(qualified.group(1))
+                        while remove:
+                            remove -= len(out.pop())
+                elif name in ('CHR', 'CHAR', 'NCHR', 'NCHAR') and len(args) == 1 and re.fullmatch(r'(?:\d+|0[xX][0-9a-fA-F]+)', args[0]):
                     number = int(args[0], 16 if args[0].lower().startswith('0x') else 10)
                     if 32 <= number <= 126:
                         replacement = _sql_quote(chr(number))
@@ -488,6 +629,19 @@ def _sql_decode(text, depth):
     out, i = [], 0
     while i < len(tokens):
         token = tokens[i]
+        if _sql_delay(token):
+            j = i + 1
+            while j < len(tokens) and tokens[j].isspace():
+                j += 1
+            if j < len(tokens) and tokens[j] == '(':
+                level, end = 1, j + 1
+                while end < len(tokens) and level:
+                    level += (tokens[end] == '(') - (tokens[end] == ')')
+                    end += 1
+                if not level:
+                    out.extend(tokens[i:end])
+                    i = end
+                    continue
         if _sql_literal(token):
             value, end = _sql_unquote(token), i + 1
             while True:
@@ -500,6 +654,8 @@ def _sql_decode(text, depth):
                 while k < len(tokens) and tokens[k].isspace():
                     k += 1
                 if k >= len(tokens) or not _sql_literal(tokens[k]):
+                    break
+                if len(value) + len(_sql_unquote(tokens[k])) > 4096:
                     break
                 value += _sql_unquote(tokens[k])
                 end = k + 1
@@ -536,6 +692,11 @@ def _sql_simplify(text, depth=0):
         while previous >= 0 and tokens[previous].isspace():
             previous -= 1
         is_call = previous >= 0 and bool(re.fullmatch(r'[\w.$]+', tokens[previous]))
+        call_name = re.search(r'([\w.$]+)\s*$', ''.join(tokens[:i]))
+        if call_name and _sql_delay(call_name.group(1)):
+            out.extend(tokens[i:end])
+            i = end
+            continue
         inner = _sql_simplify(''.join(tokens[i + 1:end - 1]), depth + 1).strip()
         constant = re.fullmatch(r'(?:SELECT\s+(' + literal + r')(?:\s+FROM\s+' + dummy + r')?|VALUES\s+(' + literal + r'))', inner, re.I)
         count = re.fullmatch(r'SELECT\s+COUNT\s*\(\s*\*\s*\)\s+FROM\s+' + dummy + r'(?:\s+WHERE\s+(.+))?', inner, re.I | re.S)
@@ -851,7 +1012,8 @@ def _error_constant(expr, depth=0):
             'MD5', 'HASHBYTES', 'SYS.FN_SQLVARBASETOSTR', 'ASCII', 'ORD', 'UNICODE',
             'LENGTH', 'LEN', 'CHAR_LENGTH', 'LOWER', 'UPPER', 'TRIM', 'LTRIM', 'RTRIM',
             'REPLACE', 'REVERSE', 'COALESCE', 'NVL', 'IFNULL', 'TO_CHAR', 'HEX', 'UNHEX',
-            'LEFT', 'RIGHT', 'REPEAT', 'SPACE', 'ABS'}
+            'LEFT', 'RIGHT', 'REPEAT', 'SPACE', 'ABS', 'SHA', 'SHA1', 'SHA2', 'UCASE', 'LCASE',
+            'MASTER.DBO.FN_VARBINTOHEXSTR'}
     return name in pure and bool(args) and all(_error_constant(arg, depth + 1) for arg in args)
 
 
@@ -991,6 +1153,23 @@ def phase_of(cat, lane, rules, analysis, text, error_calls=None):
             return 'exploitation'
         return 'probing'
     return 'probing'
+
+
+_SQL_TECHNIQUES = (('time_based', 'time-based'), ('error_based', 'error-based'),
+                   ('boolean_blind', 'boolean-blind'), ('union_select', 'UNION-based'),
+                   ('stacked_query', 'stacked-query'), ('out_of_band', 'out-of-band'))
+
+
+def sql_techniques(cat, rules):
+    """SQL injection technique labels shown beside the phase tag. A conditional that only
+    decides whether a delay runs is part of the time-based technique, not boolean-blind."""
+    if cat != 'sqli':
+        return []
+    found = [label for key, label in _SQL_TECHNIQUES
+             if any(r == 'sqli.' + key or r.startswith('sqli.' + key + '.') for r in rules)]
+    if 'time-based' in found and 'boolean-blind' in found:
+        found.remove('boolean-blind')
+    return found
 
 
 def lane_of(cat, rules):
@@ -1267,7 +1446,8 @@ def build_model(report, ioc_top=40, intel=None):
             'first': str(unit.get('first_seen') or ''), 'last': str(unit.get('last_seen') or ''),
             'ts': first_ts or 0, 'count': reqs, 'ips': sorted(ips), 'statuses': sorted(statuses),
             'value': value, 'truncated': False, 'injected': injected_sections(unit, analysis),
-            'lane': lane, 'phase': phase, '_line': min(lines) if lines else 0,
+            'lane': lane, 'phase': phase, 'tech': sql_techniques(cat, eff_rules),
+            '_line': min(lines) if lines else 0,
             '_analysis': analysis, '_targets': targets, '_full': value, '_error_calls': error_calls,
         })
         for ioc in sorted({main_entity(i) for i in unit_iocs(unit, analysis)} - {None}):
@@ -1836,7 +2016,8 @@ const tname=r=>D.tech_names[r]||r;
 const IN=D.intel||null;const ipi=ip=>{const x=IN&&IN[ip];if(!x)return '';if(x.error)return ' [AbuseIPDB: '+x.error+']';return ' ['+(x.infra||'unknown')+(x.isp?' ('+x.isp+')':'')+', '+(x.country||'?')+', AbuseIPDB score '+x.score+', '+fmt(x.reports||0)+' reports]';};
 const ipl=a=>a.map(ip=>ip+ipi(ip)).join(', ');const ring=s=>s==null?null:s>=75?'#d32f2f':s>=25?'#fb8c00':s>0?'#fdd835':'#9e9e9e';
 const PH={probing:'#b8860b',enumeration:'#3554a5',extraction:'#1baf7a',exploitation:'#c62828'};const PHL={probing:'probing',enumeration:'enumeration',extraction:'extraction',exploitation:'exploitation attempt'};
-function phTag(p){return el('span',{class:'tag phase-'+p,style:'background:'+PH[p]},PHL[p]||p);}
+const phText=(p,u)=>(PHL[p]||p)+(u&&u.tech&&u.tech.length?' \u00b7 '+u.tech.join(', ')+' SQL injection':'');
+function phTag(p,u){return el('span',{class:'tag phase-'+p,style:'background:'+PH[p]},phText(p,u));}
 function tag(c){return el('span',{class:'tag',style:'background:'+(C[c]||'#555')},D.labels[c]||c);}
 function infTag(){return el('span',{class:'tag inf'},'related payload (inferred)');}
 const LANEC=(()=>{const m={};for(const c of CATS){const ls=D.lanes[c]||[];ls.forEach((l,i)=>{m[c+'|'+l]=C[c];});}return m;})();
@@ -1869,7 +2050,7 @@ table(t,[['Kind',x=>x[0]],['Position',x=>x[1]],['Candidates',x=>x[2]],['Bounds',
 det.appendChild(el('div',{class:'muted'},fmt(ids.length)+' payload(s) \u2014 ',
 el('a',{href:'#s-pay',onclick:()=>PAYTABLE&&PAYTABLE.filter(new Set(ids.map(x=>UIDX.get(x)).filter(x=>x!=null)),'selected evolution entry')},'show them in the payload table')));
 for(const id of ids){const u=D.units[UIDX.get(id)];if(!u)continue;
-det.appendChild(el('div',{class:'muted'},phTag(u.phase),' Unit '+u.id+' | '+u.site+u.path+' param '+u.param+' | '+u.first+' to '+u.last+' | source IPs: '+(ipl(u.ips)||'n/a')+' | statuses '+(u.statuses.join(', ')||'n/a')+' | '+u.count+' request(s)'));
+det.appendChild(el('div',{class:'muted'},phTag(u.phase,u),' Unit '+u.id+' | '+u.site+u.path+' param '+u.param+' | '+u.first+' to '+u.last+' | source IPs: '+(ipl(u.ips)||'n/a')+' | statuses '+(u.statuses.join(', ')||'n/a')+' | '+u.count+' request(s)'));
 det.appendChild(el('pre',null,u.value+(u.truncated?'\n[value truncated at 4000 characters]':'')));injected(det,u.injected);}
 det.scrollIntoView({block:'nearest'});}
 function simple(host,heads,rows,sort,dir){if(!rows.length)return;const t=el('div');host.appendChild(t);const det=el('div',{class:'det'});
@@ -2027,8 +2208,8 @@ table(t,[['IP',r=>r.ip],['Infrastructure',r=>r.error?'':(r.infra||'unknown'),r=>
 // ---- payload drill-down
 let PAYTABLE=null;(function(){const host=document.getElementById('payloads');const det=el('div');
 PAYTABLE=table(host,[['Unit',r=>r.id],['Category',r=>r.cat,r=>tag(r.cat)],['Campaign',r=>r.camp||''],['Site',r=>r.site],['Path',r=>r.path],['Parameter',r=>r.param],['Technique',r=>r.rules.map(tname).join('; ')],
-['Phase',r=>r.phase,r=>phTag(r.phase)],['Stage',r=>r.lane],['First seen',r=>r.first],['Requests',r=>r.count],['Summary',r=>r.summary]],D.units,{sort:9,catFilter:true,search:r=>r.value+' '+(r.ips||[]).join(' '),onclick:u=>{
-det.replaceChildren(el('h3',null,'Unit '+u.id+' ',tag(u.cat),phTag(u.phase),u.related?infTag():null),
+['Phase',r=>phText(r.phase,r),r=>phTag(r.phase,r)],['Stage',r=>r.lane],['First seen',r=>r.first],['Requests',r=>r.count],['Summary',r=>r.summary]],D.units,{sort:9,catFilter:true,search:r=>r.value+' '+(r.ips||[]).join(' '),onclick:u=>{
+det.replaceChildren(el('h3',null,'Unit '+u.id+' ',tag(u.cat),phTag(u.phase,u),u.related?infTag():null),
 el('p',null,u.summary),el('p',{class:'muted'},'Technique: '+u.rules.map(r=>tname(r)+(r.startsWith('related:')?'':' ('+r+')')).join('; ')+' | stage '+u.lane+' | campaign '+(u.camp||'-')+' | '+u.site+u.path+' param '+u.param+(u.ntargets>1?' (+'+(u.ntargets-1)+' more targets)':'')+' | source IPs: '+(ipl(u.ips)||'n/a')+' | statuses '+(u.statuses.join(', ')||'n/a')+' | '+u.first+' to '+u.last),
 el('div',{class:'muted'},'Decoded value'+(u.truncated?' (truncated)':'')+':'),el('pre',null,u.value));injected(det,u.injected);det.scrollIntoView({block:'nearest'});}});
 host.appendChild(det);})();
