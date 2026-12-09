@@ -371,11 +371,14 @@ def impact(slug, action, jid=None, values=None, earliest=None, latest=None):
                     if stay else ", with the graph and the auth report.")]
         if kept:
             lines.append(f"{len(kept)} search folder(s) are shared with values that stay: they are kept, and the "
-                         "removed values' events in them are no longer used.")
+                         "removed values' events in them are no longer used. An event found there by a removed value "
+                         "and by one that stays keeps its authentication events, but what the event names was counted "
+                         "under the value listed first in the search: if that is a removed value, those counts are "
+                         "shown again only after the values that stay are searched again.")
         if values is not None and stay:
             lines.append("An event found by a removed value and by a value searched separately that stays was counted "
                          "under the value searched first: if that is a removed value, the graph shows the event no "
-                         "longer until the value that stays is searched again.")
+                         "longer until the value that stays is searched again (its authentication events stay).")
         lines.append("Getting them back means searching Splunk again. This cannot be undone.")
         if values is not None:
             lines.append("The values: " + ", ".join(s["value"] for s in gone))

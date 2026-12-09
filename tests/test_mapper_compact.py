@@ -130,6 +130,21 @@ class RemovalTest(unittest.TestCase):
             con.close()
 
 
+    def test_removed_value_leaves_shared_auth_events_to_the_other(self):
+        from voyager import mapper_store as ms
+        fail = {"_time": "2026-10-21T06:03:00.000+00:00", "host": "srv-1", "sourcetype": "linux_secure", "index": "os",
+                "_raw": f"srv-1 sshd[1]: Failed password for jdoe from {self.VB} port 22 ssh2 {self.VA}"}
+        self.pull("01_a", [fail], "os", "linux_secure")
+        self.pull("02_b", [fail], "os", "linux_secure")
+        self.assertEqual(ms.auth_stats(self.cdir)["duplicates"], 1)
+        ms.drop(self.cdir, "seeds/01_a")
+        self.assertEqual(len(list(ms.auth_events(self.cdir))), 1)
+        st = ms.auth_stats(self.cdir)
+        self.assertEqual((st["duplicates"], st["linux_secure: logon"], st["coverage"]["linux_secure"]), (0, 1, [1, 0]))
+        ms.drop(self.cdir, "seeds/02_b")
+        self.assertEqual(list(ms.auth_events(self.cdir)), [])
+
+
 class KindTest(unittest.TestCase):
     def test_kind_of_matches_the_patterns(self):
         import auth_samples as asm

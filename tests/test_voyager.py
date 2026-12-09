@@ -253,6 +253,7 @@ class WebAppTest(unittest.TestCase):
             imp = wb.impact("rm-case", "delete_entities", values=["b"])
             self.assertEqual(imp["token"], "delete")
             self.assertIn("shared with values that stay", " ".join(imp["lines"]))
+            self.assertIn("shown again only after the values that stay are searched again", " ".join(imp["lines"]))
             r = self.c.delete("/api/inv/rm-case/entities", json={"values": ["b"]})
             self.assertEqual(r.status_code, 409)                       # the double check first
             self.assertTrue((ed / "groups" / "g01_x").is_dir())

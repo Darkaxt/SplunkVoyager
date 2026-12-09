@@ -71,6 +71,7 @@ CREATE TABLE IF NOT EXISTS co_seen (a TEXT, b TEXT, h BLOB, run TEXT, PRIMARY KE
 CREATE TABLE IF NOT EXISTS co_sample (a TEXT, b TEXT, i INTEGER, run TEXT, t REAL, ev INTEGER, idx TEXT, st TEXT,
                                       PRIMARY KEY (a, b, i)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS auth_seen (key BLOB PRIMARY KEY, run TEXT) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS auth_dup (key BLOB, run TEXT, PRIMARY KEY (key, run)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS auth_block (id INTEGER PRIMARY KEY, run TEXT, tmin REAL, tmax REAL, n INTEGER, data BLOB);
 CREATE TABLE IF NOT EXISTS auth_stat (run TEXT, k TEXT, n INTEGER, PRIMARY KEY (run, k)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS auth_cov (run TEXT, st TEXT, ok INTEGER, no INTEGER, PRIMARY KEY (run, st)) WITHOUT ROWID;
@@ -79,7 +80,7 @@ CREATE TABLE IF NOT EXISTS auth_sample (id INTEGER PRIMARY KEY, run TEXT, st TEX
                                         t TEXT, raw TEXT, UNIQUE (run, st, kind, shape));
 """
 RUN_TABLES = ("s1", "pt", "pt_bin", "pt_var", "seen", "ent", "ent_bin", "ent_sample", "co", "co_bin", "co_seen",
-              "co_sample", "auth_seen", "auth_block", "auth_stat", "auth_cov", "auth_kind", "auth_sample", "pull_window")
+              "co_sample", "auth_seen", "auth_dup", "auth_block", "auth_stat", "auth_cov", "auth_kind", "auth_sample", "pull_window")
 
 
 def path(cdir):
@@ -290,7 +291,8 @@ class RawSink(_Sink):
         key = hashlib.blake2b(f"{st}\x00{r.get('host', '')}\x00{r.get('_time', '')}\x00{raw}".encode(
             "utf-8", "surrogatepass"), digest_size=12).digest()
         if self.con.execute("INSERT OR IGNORE INTO auth_seen VALUES (?, ?)", (key, self.run)).rowcount != 1:
-            self.astat["duplicates"] += 1
+            self.astat["duplicates"] += 1        # kept by the run that read it first; noted for when that run goes
+            self.con.execute("INSERT OR IGNORE INTO auth_dup VALUES (?, ?)", (key, self.run))
             return
         self.acov[st][0] += 1
         t = aa._epoch(r.get("_time"))
@@ -300,22 +302,15 @@ class RawSink(_Sink):
         except Exception:                         # one odd event never stops the analysis
             self.astat[f"unparsed {st}"] += 1
             return
+        kh = key.hex()
         for e in evs:
-            self.ablock.append((t, json.dumps([t, e], default=str)))
+            self.ablock.append((t, json.dumps([t, kh, e], default=str)))
             self.astat[f"{st}: {e['kind']}"] += 1
         if len(self.ablock) >= AUTH_BLOCK:
             self._flush_auth()
 
     def _flush_auth(self):
-        """The buffered events as compressed blocks: one with a time, sorted by it (insertion order kept for equal
-        times), and one of those without."""
-        timed = sorted((x for x in self.ablock if x[0] is not None), key=lambda x: x[0])
-        untimed = [x for x in self.ablock if x[0] is None]
-        for blk, lo, hi in ((timed, timed[0][0] if timed else None, timed[-1][0] if timed else None),
-                            (untimed, None, None)):
-            if blk:
-                self.con.execute("INSERT INTO auth_block (run, tmin, tmax, n, data) VALUES (?,?,?,?,?)",
-                                 (self.run, lo, hi, len(blk), zlib.compress("\n".join(d for _, d in blk).encode(), 6)))
+        _auth_blocks(self.con, self.run, self.ablock)
         self.ablock = []
 
     # ------------------------------------------------------------------ commit
@@ -383,6 +378,61 @@ class RawSink(_Sink):
         self.nsampled = SAMPLE_ENTS
 
 
+def _auth_blocks(con, run, lines):
+    """Buffered authentication events [(t, json line)] as compressed blocks: one with a time, sorted by it
+    (insertion order kept for equal times), and one of those without."""
+    timed = sorted((x for x in lines if x[0] is not None), key=lambda x: x[0])
+    untimed = [x for x in lines if x[0] is None]
+    for blk, lo, hi in ((timed, timed[0][0] if timed else None, timed[-1][0] if timed else None),
+                        (untimed, None, None)):
+        if blk:
+            con.execute("INSERT INTO auth_block (run, tmin, tmax, n, data) VALUES (?,?,?,?,?)",
+                        (run, lo, hi, len(blk), zlib.compress("\n".join(d for _, d in blk).encode(), 6)))
+
+
+def _rehome_auth(con, pre):
+    """Authentication events are kept once, by the run that read them first; the others only count them as
+    duplicates (auth_dup). Before the runs at or under `pre` go, the events another, staying run also read move
+    to that run, with its counts, so removing one value never loses another value's events."""
+    gone = "(run = :p OR substr(run, 1, :n) = :q)"
+    arg = {"p": pre, "n": len(pre) + 1, "q": pre + "/"}
+    moves = {}
+    for key, owner, to in con.execute(
+            f"SELECT s.key, s.run, min(d.run) FROM auth_seen s JOIN auth_dup d ON d.key = s.key "
+            f"WHERE (s.run = :p OR substr(s.run, 1, :n) = :q) AND NOT (d.run = :p OR substr(d.run, 1, :n) = :q) "
+            f"GROUP BY s.key", arg):
+        moves[key.hex()] = to
+    if not moves:
+        return
+    out, kinds, cov = defaultdict(list), Counter(), Counter()
+    for (data,) in con.execute(f"SELECT data FROM auth_block WHERE {gone} ORDER BY id", arg):
+        for line in zlib.decompress(data).split(b"\n"):
+            x = json.loads(line)
+            to = moves.get(x[1]) if len(x) == 3 else None
+            if to is None:
+                continue
+            t, kh, e = x
+            out[to].append((t, line.decode()))
+            kinds[(to, f"{e.get('sourcetype', '')}: {e.get('kind')}")] += 1
+            if kh not in cov:
+                cov[kh] = 1
+                cov[(to, e.get("sourcetype", ""))] += 1
+    for to, lines in out.items():
+        for i in range(0, len(lines), AUTH_BLOCK):
+            _auth_blocks(con, to, lines[i:i + AUTH_BLOCK])
+    for kh, to in moves.items():
+        key = bytes.fromhex(kh)
+        con.execute("UPDATE auth_seen SET run = ? WHERE key = ?", (to, key))
+        con.execute("DELETE FROM auth_dup WHERE key = ? AND run = ?", (key, to))
+    dup = Counter(moves.values())
+    con.executemany("INSERT INTO auth_stat VALUES (?, 'duplicates', ?) ON CONFLICT (run, k) DO UPDATE SET n = n + excluded.n",
+                    [(to, -n) for to, n in dup.items()])
+    con.executemany("INSERT INTO auth_stat VALUES (?,?,?) ON CONFLICT (run, k) DO UPDATE SET n = n + excluded.n",
+                    [(to, k, n) for (to, k), n in kinds.items()])
+    con.executemany("INSERT INTO auth_cov VALUES (?,?,?,0) ON CONFLICT (run, st) DO UPDATE SET ok = ok + excluded.ok",
+                    [(k[0], k[1], n) for k, n in cov.items() if isinstance(k, tuple)])
+
+
 def _orphans(con):
     con.execute("DELETE FROM sample_ev WHERE id NOT IN (SELECT ev FROM ent_sample UNION SELECT ev FROM co_sample)")
 
@@ -405,6 +455,7 @@ def drop(cdir, prefix):
         con.execute("CREATE TABLE IF NOT EXISTS pull_window (run TEXT NOT NULL, n INTEGER NOT NULL, earliest REAL, "
                     "latest REAL, records INTEGER, finished TEXT, PRIMARY KEY (run, n))")
         with con:
+            _rehome_auth(con, pre)
             for t in RUN_TABLES:
                 con.execute(f"DELETE FROM {t} WHERE run = ? OR substr(run, 1, ?) = ?", (pre, len(pre) + 1, pre + "/"))
             _orphans(con)
@@ -590,7 +641,8 @@ def auth_events(cdir):
     def lines(bid):
         data = con.execute("SELECT data FROM auth_block WHERE id = ?", (bid,)).fetchone()[0]
         for seq, line in enumerate(zlib.decompress(data).split(b"\n")):
-            t, e = json.loads(line)
+            x = json.loads(line)
+            t, e = x[0], x[-1]                    # [t, key, event]; [t, event] in blocks kept before the key was
             yield t, bid, seq, {memo.setdefault(k, k): memo.setdefault(v, v) if type(v) is str and len(v) <= 64 else v
                                 for k, v in e.items()}
 
