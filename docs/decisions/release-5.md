@@ -62,3 +62,9 @@ Fixes for shapes issue 1 (reported from the field) and the three minors deferred
 5.1: minor (deferred): a very short proxy user/password masked in a reason mangles the reason text; URL-encoded secrets are not masked (GitHub does not echo them).
 5.1: minor (deferred): test gaps: listing page numbers / exactly 100 issues, the `known` sync on the deleted-issue and create paths, a failing listing, proxy secrets in 422 reasons, the csv.Error branch (a field over 131072 chars), needs_session after the search step.
 5.1: minor (deferred): mock_github has a duplicate issues-path match and does not cap per_page.
+
+## Release 5.2
+
+5.2: owner (2026-12-09): "it only needs the session token" — reloading every tab to clear a version warning is too much. bridge.state: "reinstall" only when a seen script's @match list lacks a configured instance, or a refused origin posted recently; an older version is "update_available" (information) — test_bridge::test_an_older_script_that_delivers_the_session_needs_no_reinstall RED→GREEN
+5.2: Ruling: a script whose instance list is unknown (before 0.7) counts as covering the instances (it posts, so it runs there); one that also covers removed instances is fine (superset) — cost if wrong: an old script missing a newly added instance is flagged only by that instance staying "never seen".
+

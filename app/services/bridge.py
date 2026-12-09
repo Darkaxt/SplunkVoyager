@@ -57,8 +57,10 @@ def refused(now=None):
 
 
 def state(origins, now=None, max_age=CONNECTED_S):
-    """Every configured origin with what was last seen from it; "reinstall" when a seen script is not the current
-    one or was installed for another set of instances."""
+    """Every configured origin with what was last seen from it. The script only has to deliver the session (owner,
+    2026-12-09), so "reinstall" means a session cannot arrive: a seen script was installed without one of the
+    configured instances, or a tab of an instance no longer configured posts. An older version that delivers the
+    session is information only ("update_available")."""
     now = time.time() if now is None else now
     want = frozenset(_origin(o) for o in origins)
     with _lock:
@@ -73,12 +75,13 @@ def state(origins, now=None, max_age=CONNECTED_S):
             continue
         out.append({"origin": o, "connected": now - e["t"] <= max_age, "last_seen": e["t"], "version": e["version"],
                     "version_ok": e["version"] == USERSCRIPT_VERSION,
-                    "matches_ok": e["matches"] is not None and e["matches"] == want,
+                    "matches_ok": e["matches"] is None or want <= e["matches"],   # unknown (older script): it posts
                     "cookie_api": e["cookie_api"],
                     "keepalive": e["keepalive_t"] is not None and now - e["keepalive_t"] <= max_age})
     return {"script_version": USERSCRIPT_VERSION, "instances": out,
-            "reinstall": any(i["last_seen"] is not None and not (i["version_ok"] and i["matches_ok"]) for i in out)
-            or (refused_t is not None and now - refused_t <= max_age)}
+            "reinstall": any(i["last_seen"] is not None and not i["matches_ok"] for i in out)
+            or (refused_t is not None and now - refused_t <= max_age),
+            "update_available": any(i["last_seen"] is not None and not i["version_ok"] for i in out)}
 
 
 def keepalive_open(origin=None, max_age=CONNECTED_S, now=None):

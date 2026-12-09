@@ -1,5 +1,22 @@
 # Release notes
 
+## Release 5.2 (2026-12-09): no reinstall warning while the session arrives
+
+Owner: the userscript only has to deliver the session. Settings asked for a reinstall whenever a tab still ran an
+older copy of the script (open tabs keep the copy they loaded until they reload), even though the session arrived.
+
+### Changed
+
+- An older userscript that delivers the session is shown as information only ("0.6 (0.7 available, optional)");
+  no warning, no button, nothing to reload.
+- **Reinstall the userscript** appears only when a session cannot arrive: the installed script does not run on one
+  of the instances saved in Settings, or a tab of an instance no longer saved keeps posting. A script that also
+  runs on an instance you removed is fine.
+
+### Do this after updating
+
+Nothing: the update restarts Voyager by itself. Reload the Settings page if it was open.
+
 ## Release 5.1 (2026-12-09): source reporting fixes from the field, Release 5's deferred minors
 
 Two faults reported from the first run on real data (issue 1 of the shapes repository), and the three minor issues

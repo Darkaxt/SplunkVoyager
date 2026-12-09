@@ -38,19 +38,31 @@ class BridgeStateTest(unittest.TestCase):
         self.assertEqual(st["script_version"], bridge.USERSCRIPT_VERSION)
         self.assertFalse(st["reinstall"])
 
-    def test_an_old_script_asks_for_a_reinstall(self):
-        bridge.seen(A, None, keepalive=False, now=NOW)
-        st = bridge.state([A], now=NOW)
-        a = self.inst(st, A)
-        self.assertIsNone(a["version"])
-        self.assertFalse(a["version_ok"])
-        self.assertTrue(st["reinstall"])
+    def test_an_older_script_that_delivers_the_session_needs_no_reinstall(self):
+        """Owner (2026-12-09): the script only has to deliver the session; an older version is information only."""
+        for script_block in (None, script(version="0.6"), {"version": "0.6", "matches": [A]}):
+            with self.subTest(script=script_block):
+                bridge.reset()
+                bridge.seen(A, script_block, keepalive=False, now=NOW)
+                st = bridge.state([A], now=NOW)
+                a = self.inst(st, A)
+                self.assertFalse(a["version_ok"])
+                self.assertTrue(a["matches_ok"])
+                self.assertFalse(st["reinstall"])
+                self.assertTrue(st["update_available"])
+        bridge.reset()
+        bridge.seen(A, script(), keepalive=False, now=NOW)
+        self.assertFalse(bridge.state([A, B], now=NOW)["update_available"])
 
     def test_a_changed_instance_list_asks_for_a_reinstall(self):
         bridge.seen(A, script(matches=[A]), keepalive=False, now=NOW)
         st = bridge.state([A, B], now=NOW)
-        self.assertFalse(self.inst(st, A)["matches_ok"])
+        self.assertFalse(self.inst(st, A)["matches_ok"])       # the script does not run on B: B gets no session
         self.assertTrue(st["reinstall"])
+        bridge.seen(A, script(matches=[A, B, "https://removed.example.net"]), keepalive=False, now=NOW)
+        st = bridge.state([A, B], now=NOW)
+        self.assertTrue(self.inst(st, A)["matches_ok"])        # an extra, removed instance costs no session
+        self.assertFalse(st["reinstall"])
         # the script's @match patterns may carry the "/*" suffix and any case
         bridge.seen(A, script(matches=[A.upper() + "/*", B + "/*"]), keepalive=False, now=NOW)
         self.assertTrue(self.inst(bridge.state([A, B], now=NOW), A)["matches_ok"])
@@ -141,7 +153,8 @@ class BridgeRoutesTest(unittest.TestCase):
         self.assertEqual(pc.call_count, 1)                      # cookies accepted as before
         inst, st = self.settings_bridge()
         self.assertIsNone(inst[A]["version"])
-        self.assertTrue(st["reinstall"])
+        self.assertFalse(st["reinstall"])
+        self.assertTrue(st["update_available"])
         self.assertTrue(bridge.keepalive_open())
 
     def test_a_refused_origin_is_not_recorded(self):
