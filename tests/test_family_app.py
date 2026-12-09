@@ -56,6 +56,47 @@ class AppTest(unittest.TestCase):
             dict(level="ERROR", component="example.jobs", message="Job failed", error="ValueError"),
         ])
 
+    def test_tab_separated_trace_with_named_levels(self):
+        # Trace service rows: time, process (id), thread, area, category, event id, level, message, correlation.
+        self.check_fixture("app_uls.log", [
+            dict(time="12/09/2026 10:00:01.23", level="INFO", thread="0x0F10", component="SharePoint Foundation",
+                 message="Lookup of configuration item completed for site collection"),
+            dict(level="NOTICE", component="SharePoint Server Search"),
+            dict(level="ERROR", thread="0x1D20", message="Unknown SQL Exception 53 occurred on server db01.example.org"),
+        ])
+
+    def test_api_audit_records(self):
+        # Request and response records of a secrets service's audit device: who did what to which path, from where.
+        self.check_fixture("app_vault_audit.log", [
+            dict(time="2026-12-09T10:00:01.123Z", action="read", user="approle-web", client_ip="192.0.2.44",
+                 url="/v1/secret/data/web/db"),
+            dict(action="read", user="approle-web", client_ip="192.0.2.44"),
+            dict(action="update", user="userpass-jdoe", client_ip="198.51.100.7", url="secret/data/admin",
+                 error="permission denied"),
+        ])
+        app = families.get("app")
+        rows = events("app_vault_audit.log")
+        self.assertIn(("ip", "192.0.2.44", "logged-on-as", "account", "approle-web"),
+                      app.facts(self.parse(rows[0]["_raw"])))
+        self.assertEqual(app.facts(self.parse(rows[2]["_raw"])), [])
+
+    def test_length_prefixed_audit_records(self):
+        # Multi-line audit records, NAME:[length] 'value'; an OS-authenticated user ('/') is the client user.
+        self.check_fixture("app_audit_records.log", [
+            dict(time="Wed Dec  9 10:00:01 2026 +00:00", action="CONNECT", user="jdoe"),
+            dict(action="CONNECT", user="APP_RPT", client_ip="198.51.100.23", error="status 1017"),
+            dict(action="SELECT", user="APP_RPT"),
+        ])
+        app = families.get("app")
+        rows = events("app_audit_records.log")
+        self.assertEqual(app.facts(self.parse(rows[1]["_raw"])), [])
+
+    def test_audit_lookalikes_are_not_read(self):
+        for raw in ('{"type":"request","request":{"path":"x"}}', '{"type":"response","auth":{"display_name":"x"}}',
+                    "ACTION :[3] 'abc'", "x\ty\tz\tw\tv\tu\tMedium\tmsg\tid"):
+            with self.subTest(raw=raw):
+                self.assertFalse(families.get("app").recognised(self.parse(raw)))
+
     def test_level_must_be_valid_and_in_header(self):
         for raw in ('{"level":2,"message":"Some record"}', 'level=INFO',
                     '2026-12-09 10:00:00 words about ERROR here', '2026-12-09 10:00:00 note: INFO is a word'):

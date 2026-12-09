@@ -63,6 +63,15 @@ class HttpNetworkTest(unittest.TestCase):
                 want["dest_ip"] = "198.51.100.1"
         self.check_variants("network", "httpnet_flow.log", expected)
 
+    def test_session_flow_text(self):
+        # Firewall session records: session created | closed <reason>: | denied, src/port->dst/port, then NAT and
+        # policy columns; the first pair is the original flow.
+        self.check_variants("network", "network_session.log", [
+            dict(src_ip="192.0.2.10", src_port="51000", dest_ip="203.0.113.80", dest_port="443", action="allow"),
+            dict(src_ip="192.0.2.10", dest_ip="203.0.113.80", dest_port="443", action="allow"),
+            dict(src_ip="192.0.2.11", src_port="52000", dest_ip="203.0.113.81", dest_port="23", action="deny"),
+        ])
+
     def test_existing_fixtures_keep_their_family_without_cross_recognition(self):
         for filename, owner in {
             "http_kv.log": "http", "http_combined.log": "http", "http_iis.log": "http",

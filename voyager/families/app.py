@@ -1,7 +1,9 @@
 """Application logging headers, structured records, and message context (V6)."""
 from __future__ import annotations
 
+import json
 import re
+from functools import lru_cache
 from ipaddress import ip_address
 
 from voyager.families.base import SKIP, Family, clean
@@ -30,6 +32,15 @@ _DETAIL = re.compile(
 )
 _USER_UID = re.compile(r'\buser[ \t]+uid[ \t]+"([^"\r\n]+)"', re.I)
 _URL = re.compile(r"https?://[^\s<>\"'\]\)]+", re.I)
+# A tracing service's tab-separated rows: time, process (id), thread, area, category, event id, level, message,
+# correlation id; its levels are named words, read by position only.
+_TRACE_PROCESS = re.compile(r"\S.* \(0x[0-9A-Fa-f]+\)$")
+_TRACE_LEVELS = {"critical": "CRITICAL", "unexpected": "ERROR", "monitorable": "WARNING", "high": "NOTICE",
+                 "medium": "INFO", "verbose": "VERBOSE", "verboseex": "VERBOSE"}
+# Multi-line audit records: a time line, then NAME:[length] 'value' lines; the length skips multi-line values.
+_RECORD_TIME = re.compile(r"^[A-Z][a-z]{2} [A-Z][a-z]{2} [ \d]\d \d\d:\d\d:\d\d \d{4}(?: [+-]\d\d:\d\d)?$")
+_RECORD_FIELD = re.compile(r"(?m)^([A-Z][A-Z $#_]{0,40}?)\s*:\[(\d{1,6})\] '")
+_RECORD_HOST = re.compile(r"\(HOST=([^)\s]{1,255})\)", re.I)
 _ERROR = re.compile(r"(?<![\w.])([\w.]{0,160}(?:Exception|Error))(?=[:\s(]|$)")
 
 
@@ -106,7 +117,8 @@ def _header(line):
 class App(Family):
     name = "app"
     version = 1
-    fields = ("time", "level", "thread", "component", "message", "user", "client_ip", "url", "session", "error")
+    fields = ("time", "level", "thread", "component", "message", "user", "client_ip", "url", "session", "error",
+              "action")
     aliases = {
         "time": ("time", "timestamp", "@timestamp", "@t", "msg@time", "event@timestamp"),
         "level": ("level", "levelname", "severity", "log.level", "@l", "msg@level", "event@level"),
@@ -119,15 +131,33 @@ class App(Family):
         "session": ("session", "session_id", "sessionid", "session.id"),
         "error": ("exception", "exception.type", "error", "error.type", "@x"),
     }
-    text_labels = frozenset({"log header", "message context", "exception class"})
+    text_labels = frozenset({"log header", "message context", "exception class", "trace row", "audit record"})
 
     def text_fields(self, raw, fmt):
+        if fmt == "json":
+            if '"request"' in raw and '"type"' in raw:
+                yield from _api_audit(raw)
+            return
         if fmt in ("text", "syslog", "kv", "csv"):
-            for k, v in _header(raw.lstrip().partition("\n")[0].rstrip("\r")).items():
+            first = raw.lstrip().partition("\n")[0].rstrip("\r")
+            if ":[" in raw and "\n" in raw and (record := _record(raw)):
+                yield from record
+                return
+            if first.count("\t") >= 7 and (trace := _trace(first)):
+                yield from trace
+                return
+            for k, v in _header(first).items():
                 yield "log header", k, v
 
     def parse(self, raw, fmt, pairs):
         f, src, unmapped = super().parse(raw, fmt, pairs)
+        if src.get("action") == "text: audit record":      # an audit record has no level; its action says what
+            f.pop("level", None)
+            src.pop("level", None)
+            if fmt == "json":       # the record's own reading, never a key inside its request or response data
+                for _, k, v in _api_audit(raw):
+                    f[k], src[k] = v, "text: audit record"
+            return f, src, unmapped
         level = f.get("level", "").upper()
         if level not in _LEVELS:
             f.pop("level", None)
@@ -155,4 +185,63 @@ class App(Family):
         return f, src, unmapped
 
     def recognised(self, f):
+        if f.get("action"):                                 # only audit records give an action
+            return bool(f.get("user") or f.get("client_ip"))
         return f.get("level", "").upper() in _LEVELS and any(f.get(k) for k in ("component", "thread", "message"))
+
+    def event_type(self, f):
+        return f.get("action") or f.get("level")
+
+    def facts(self, f):
+        if f.get("action") and f.get("user") and f.get("client_ip") and not f.get("error"):
+            return [("ip", f["client_ip"], "logged-on-as", "account", f["user"])]
+        return []
+
+
+def _trace(line):
+    cols = [c.strip() for c in line.split("\t")]
+    if len(cols) < 8 or not _TRACE_PROCESS.match(cols[1]):
+        return None
+    level = _TRACE_LEVELS.get(cols[6].lower())
+    if level is None:
+        return None
+    return [("trace row", k, v) for k, v in (("time", cols[0]), ("thread", cols[2]), ("component", cols[3]),
+                                             ("level", level), ("message", cols[7])) if v]
+
+
+def _record(raw):
+    when, _, rest = raw.lstrip().partition("\n")
+    if not _RECORD_TIME.match(when.strip()):
+        return None
+    out, pos = {}, 0
+    while (m := _RECORD_FIELD.search(rest, pos)) is not None:
+        end = m.end() + int(m[2])
+        out.setdefault(m[1].strip(), rest[m.end():end])
+        pos = end
+    action = out.get("ACTION", "").strip()
+    if not action:
+        return None
+    db_user, client = out.get("DATABASE USER", "").strip(), out.get("CLIENT USER", "").strip()
+    host = _RECORD_HOST.search(out.get("CLIENT ADDRESS", ""))
+    status = out.get("STATUS", "").strip()
+    return [("audit record", k, v) for k, v in (
+        ("time", when.strip()), ("action", action), ("user", client if db_user == "/" else db_user),
+        ("client_ip", host[1] if host else ""), ("error", f"status {status}" if status not in ("", "0") else ""))
+        if v]
+
+
+@lru_cache(maxsize=8)
+def _api_audit(raw):
+    """Request and response records of an API audit device: type, auth.display_name, request.operation, path and
+    remote_address, error."""
+    try:
+        ev = json.loads(raw)
+    except ValueError:
+        return ()
+    req = ev.get("request") if isinstance(ev, dict) else None
+    if ev.get("type") not in ("request", "response") or not isinstance(req, dict) or not req.get("operation"):
+        return ()
+    auth = ev.get("auth") if isinstance(ev.get("auth"), dict) else {}
+    return tuple(("audit record", k, v) for k, v in (
+        ("action", req.get("operation")), ("user", auth.get("display_name")), ("client_ip", req.get("remote_address")),
+        ("url", req.get("request_uri") or req.get("path")), ("error", ev.get("error"))) if isinstance(v, str) and v)

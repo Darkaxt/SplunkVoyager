@@ -16,6 +16,9 @@ _FROM = re.compile(rf"\bfrom\s+({_EP})\s+to\s+({_EP})(?=[\s,;)]|$)", re.I)
 _TO = re.compile(rf"\b({_EP})\s+to\s+({_EP})(?=[\s,;)]|$)", re.I)
 _ACL = re.compile(rf"\bIP\s+({_EP})\s+is\s+in(?:\s+\S+){{1,8}}?\s+is\s+(allowed|denied)\b", re.I)
 _BYTES = re.compile(r"\((\d+) bytes?\)", re.I)
+# Firewall session records: "session created|closed <reason>:|denied src/port->dst/port ..." (original flow first).
+_SESSION = re.compile(rf"\bsession (created|closed|denied)\b[^\n>]{{0,80}}?\s({_EP})/(\d{{1,5}})->({_EP})/(\d{{1,5}})\b")
+_SESSION_ACTION = {"created": "allow", "closed": "allow", "denied": "deny"}
 _ACTIONS = {
     "allow": "allow", "allowed": "allow", "accept": "accept", "accepted": "accept",
     "deny": "deny", "denied": "deny", "reject": "reject", "rejected": "reject",
@@ -47,7 +50,7 @@ class Network(Family):
     version = 2
     fields = ("src_ip", "dest_ip", "src_port", "dest_port", "protocol", "action", "bytes", "rule", "user",
               "dns_type", "domain", "request_count", "threat_object_type", "risk_score")
-    text_labels = frozenset({"connection endpoints", "address policy", "DNS query"})
+    text_labels = frozenset({"connection endpoints", "address policy", "DNS query", "session flow"})
     aliases = {
         "src_ip": ["src_ip", "src", "source_ip", "srcip", "src_addr", "saddr", "source.ip", "id.orig_h",
                    "source-address"],
@@ -77,6 +80,14 @@ class Network(Family):
     def text_fields(self, raw, fmt):
         if fmt not in ("kv", "syslog", "text"):
             return
+        if "session " in raw and "->" in raw and (m := _SESSION.search(raw)):
+            src, _ = _endpoint(m[2])
+            dst, _ = _endpoint(m[4])
+            if src and dst:
+                for canon, value in (("src_ip", src), ("src_port", m[3]), ("dest_ip", dst), ("dest_port", m[5]),
+                                     ("action", _SESSION_ACTION[m[1]])):
+                    yield "session flow", canon, value
+                return
         lower = raw.lower()
         if "client=" in lower and "local=" in lower:
             m = _LOCAL.search(raw)
