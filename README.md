@@ -143,7 +143,7 @@ authentication analysis; in-house ones: Python files in the folder set under *Se
 the events it selects and runs from its button on the investigation page. Parsers work on `_raw`: Splunk's
 extracted fields reach them only for the sourcetypes listed under *Settings > Analyzers* (exact names), since only
 the main sources' field extractions are trustworthy. Transform windows count the events an analyzer's parser
-understood, which is what the Coverage page reports as parsed. Settings `analyzer_path` and `field_sourcetypes`
+understood, which is what the Coverage page reports as parsed. [docs/analyzers.md](docs/analyzers.md) says how to write one. Settings `analyzer_path` and `field_sourcetypes`
 in `data/settings.json`.
 
 **After updating Payload Analyzer**, *Re-analyse* on a network run rebuilds the analysis, attack store, report
