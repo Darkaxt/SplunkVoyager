@@ -47,8 +47,9 @@ shows a terminal dashboard (`python run.py --help` for options). Then:
 2. On the same page, install the userscript. It is generated for your instances and runs only on them
    (reinstall it after adding one). Settings lists each instance with the userscript's state: connected or not,
    its version, whether it covers the instances you configured, how it reads cookies (reading HTTP-only cookies
-   through the userscript manager is BETA) and whether a keep-alive tab is open. When the installed userscript is
-   older or covers other instances, a **Reinstall the userscript** button appears.
+   through the userscript manager is BETA) and whether a keep-alive tab is open. The script only has to deliver
+   the session: an older version that does is shown as information only. A **Reinstall the userscript** button
+   appears only when some instance gets no session (the script was installed before you added it).
 3. Open any Splunk page. The session appears in Voyager's header within 30 seconds.
 4. Open **Investigations**, create one with a time range (and, with several instances, the Splunk to search),
    and start the analyses. On the **Query** page, the session of your default instance is preselected.

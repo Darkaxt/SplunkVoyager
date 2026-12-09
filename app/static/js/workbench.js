@@ -158,8 +158,7 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
         const tr = document.createElement('tr');
         cell(tr, i.origin, 'mono');
         cell(tr, i.connected ? `connected (${ago(i.last_seen)})` : i.last_seen ? `no tab (last ${ago(i.last_seen)})` : 'never seen', i.connected ? '' : 'muted');
-        cell(tr, i.last_seen == null ? '' : i.version == null ? 'old (no version): reinstall'
-          : `${i.version}${i.version_ok ? '' : ` (current ${b.script_version}): reinstall`}${i.matches_ok ? '' : '; installed for other instances: reinstall'}`);
+        cell(tr, i.last_seen == null ? '' : `${i.version == null ? 'older (no version)' : i.version}${i.version_ok ? '' : ` (${b.script_version} available, optional)`}${i.matches_ok ? '' : '; not installed for every instance: reinstall'}`);
         cell(tr, i.cookie_api ? API[i.cookie_api] || i.cookie_api : '');
         cell(tr, i.keepalive ? 'open' : '');
         tbl.appendChild(tr);
@@ -168,7 +167,7 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
       if (b.reinstall) {
         const p = document.createElement('div');
         p.className = 'note warn';
-        p.append('The userscript in your browser is outdated or was installed for other instances. ');
+        p.append('The userscript does not run on every instance saved here, so some get no session. ');
         const a = document.createElement('a');
         a.className = 'b'; a.href = '/voyager.user.js'; a.target = '_blank'; a.textContent = 'Reinstall the userscript';
         p.appendChild(a);
