@@ -32,17 +32,19 @@ counters or small summaries, so a large pull does not fill memory. `options` hol
 Return a short summary (a dict) for the command line.
 
 The default pull-time hooks keep every selected event whole in the `an_event` table of the investigation's
-`mapper.db`. An analyzer that needs more (its own tables, parsing while pulling) overrides `open`, `ingest`,
-`begin`, `commit`, `close` and `drop`, as the authentication analysis does. An exception in a hook is reported and
-drops only that analyzer from the pull. `parses(event)` tells the Coverage page whether one of the analyzer's
-parsers understands an event; the default says no.
+`mapper.db` (its time, sourcetype, host and `_raw`); `events()` reads an event that several pulls kept (two
+mapped values found in the same lines) once. An analyzer that needs more (other fields, its own tables, parsing
+while pulling) overrides `open`, `ingest`, `begin`, `commit`, `close` and `drop`, as the authentication analysis
+does. An exception in a pull-time hook is reported, and that analyzer keeps nothing of that pull; a failing `drop`
+stops the removal it was part of, with nothing removed. `parses(event)` tells the Coverage page whether one of the
+analyzer's parsers understands an event; the default says no.
 
 ## Which fields an analyzer sees
 
 Splunk's extracted fields are only trusted for the main sources. While pulling, an analyzer gets an event's
 extracted fields only when its sourcetype is listed under *Settings > Analyzers* (the `field_sourcetypes` setting:
 exact names, any case); otherwise it sees `_raw`, `_time`, `host`, `index`, `source` and `sourcetype`. Parse
-`_raw` yourself.
+`_raw` yourself. This is what `ingest` receives; the default store keeps only the fields listed above.
 
 ## The facts file
 

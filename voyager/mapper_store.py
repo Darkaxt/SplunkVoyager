@@ -126,8 +126,25 @@ class _Sink(WindowSink):
         self.analyzers = _open_analyzers(self.con)
 
     def _each(self, hook, *args):
-        """Call a hook of every analyzer still in this pull; one that fails keeps nothing more from it."""
-        self.analyzers = [a for a in self.analyzers if _hook(a, hook, *args)]
+        """Call a hook of every analyzer still in this pull; one that fails keeps nothing of it (_fail)."""
+        for a in list(self.analyzers):
+            try:
+                getattr(a, hook)(*args)
+            except Exception as e:
+                self._fail(a, hook, e)
+
+    def _fail(self, a, hook, e):
+        """An analyzer failed in this pull: it leaves the pull, and what it kept of the pull so far (this window
+        and the ones already committed) is dropped, so nothing half written stays. If even that fails, the error
+        goes up: the window rolls back and the pull stops, as in Release 4."""
+        sys.stderr.write(f"analyzer {a.name}: {hook} failed ({type(e).__name__}: {e}); "
+                         f"nothing of this pull is kept for it\n")
+        self.analyzers = [b for b in self.analyzers if b is not a]
+        try:
+            a.close(self.con, self.run)
+        except Exception:
+            pass
+        a.drop(self.con, self.run)
 
 
 class Stage1Sink(_Sink):
@@ -209,8 +226,7 @@ class RawSink(_Sink):
                     try:
                         a.ingest(self.con, self.run, e)
                     except Exception as x:       # reported once; the pull goes on without it
-                        sys.stderr.write(f"analyzer {a.name}: ingest failed ({type(x).__name__}: {x})\n")
-                        self.analyzers = [b for b in self.analyzers if b is not a]
+                        self._fail(a, "ingest", x)
             if self.tags:
                 self._graph(r)
 
@@ -365,8 +381,12 @@ def drop(cdir, prefix):
                     "latest REAL, records INTEGER, finished TEXT, PRIMARY KEY (run, n))")
         found = _open_analyzers(con)
         with con:
-            for a in found:
-                _hook(a, "drop", con, pre)
+            for a in found:                      # a failing drop rolls the whole removal back (as in Release 4)
+                try:
+                    a.drop(con, pre)
+                except Exception as e:
+                    raise RuntimeError(f"analyzer {a.name}: drop failed ({type(e).__name__}: {e}); "
+                                       f"nothing was removed") from e
             try:                                 # what analyzers no longer installed kept goes too
                 con.execute("DELETE FROM an_event WHERE run = ? OR substr(run, 1, ?) = ?", (pre, len(pre) + 1, pre + "/"))
             except sqlite3.OperationalError:     # no an_event table: nothing was kept there

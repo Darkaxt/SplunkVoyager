@@ -85,19 +85,23 @@ class Analyzer:
             pass
 
     def events(self, entities_dir):
-        """The kept events in time order, one at a time."""
+        """The kept events in time order, one at a time. An event several pulls kept (two values found in the same
+        lines) is read once; one a pull logged more than once is read as often as the most any pull logged it."""
         db = Path(entities_dir) / "mapper.db"
         if not db.is_file():
             return
         con = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True)
         try:
             try:
-                cur = con.execute("SELECT t, st, host, raw, run FROM an_event WHERE analyzer=? "
-                                  "ORDER BY t, rowid", (self.name,))
+                cur = con.execute("SELECT t, st, host, raw, min(run), max(n), min(r) FROM ("
+                                  " SELECT t, st, host, raw, run, count(*) AS n, min(rowid) AS r FROM an_event"
+                                  " WHERE analyzer = ? GROUP BY run, t, st, host, raw)"
+                                  " GROUP BY t, st, host, raw ORDER BY t, 7", (self.name,))
             except sqlite3.OperationalError:          # a mapper.db written before this table existed
                 return
-            for t, st, host, raw, run in cur:
-                yield {"_time": t, "sourcetype": st, "host": host, "_raw": raw, "run": run}
+            for t, st, host, raw, run, n, _ in cur:
+                for _ in range(n):
+                    yield {"_time": t, "sourcetype": st, "host": host, "_raw": raw, "run": run}
         finally:
             con.close()
 

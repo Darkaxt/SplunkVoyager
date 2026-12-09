@@ -87,6 +87,92 @@ class CoreWordsTest(unittest.TestCase):
         self.assertEqual(hits, [])
 
 
+HALF_PLUGIN = textwrap.dedent('''
+    from voyager.analyzers.base import Analyzer
+
+    class Half(Analyzer):
+        name = "half_test"
+        title = "Half"
+        sourcetypes = ("acme",)
+        n = 0
+
+        def ingest(self, con, run, event):
+            kept = super().ingest(con, run, event)
+            Half.n += 1
+            if Half.n == 2:
+                raise RuntimeError("half way")
+            return kept
+
+    ANALYZER = Half()
+''')
+BAD_DROP_PLUGIN = textwrap.dedent('''
+    from voyager.analyzers.base import Analyzer
+
+    class BadDrop(Analyzer):
+        name = "bad_drop"
+        title = "Bad drop"
+        sourcetypes = ("acme",)
+
+        def drop(self, con, prefix):
+            con.execute("DELETE FROM an_event WHERE analyzer = ?", (self.name,))
+            raise RuntimeError("drop failed half way")
+
+    ANALYZER = BadDrop()
+''')
+
+
+def acme(minute, raw="GET /"):
+    return {"_time": f"2026-11-26T06:{minute:02d}:00+00:00", "_raw": raw, "sourcetype": "acme:web", "host": "w1",
+            "index": "i"}
+
+
+def pull(case, seed, rows):
+    d = Path(case) / "entities" / "seeds" / seed / "raw" / "x__acme_web"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "node.json").write_text(json.dumps({"sourcetype": "acme:web"}))
+    (d / "part-0001.jsonl").write_text("".join(json.dumps({"result": r}) + "\n" for r in rows))
+
+
+class KeptOnceTest(unittest.TestCase):
+    """Review fixes: an event two pulls kept is read once; a failing hook leaves nothing half written."""
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.case = Path(self.tmp.name, "case")
+        self.ed = self.case / "entities"
+
+    def test_overlapping_pulls_count_once_and_repeats_within_a_pull_stay(self):
+        pull(self.case, "seed-a", [acme(1), acme(1), acme(2)])
+        pull(self.case, "seed-b", [acme(1), acme(2), acme(3)])
+        with Plugins(self.tmp.name, count_test=COUNT_PLUGIN.replace('("linux_secure",)', '("acme",)')):
+            ms.ingest_legacy(self.ed, log=lambda m: None)
+            count = analyzers.get("count_test")
+            got = [e["_raw"] + str(e["_time"]) for e in count.events(self.ed)]
+            self.assertEqual(len(got), 4)                    # minute 1 twice (one pull logged it twice), 2 and 3 once
+            ms.drop(self.ed, "seeds/seed-a")
+            self.assertEqual(len(list(count.events(self.ed))), 3)   # seed-b still holds 1, 2 and 3
+
+    def test_a_failing_ingest_keeps_nothing_of_that_pull(self):
+        pull(self.case, "seed-a", [acme(1), acme(2), acme(3)])
+        with Plugins(self.tmp.name, half_test=HALF_PLUGIN, count_test=COUNT_PLUGIN.replace('("linux_secure",)', '("acme",)')):
+            ms.ingest_legacy(self.ed, log=lambda m: None)
+            self.assertEqual(list(analyzers.get("half_test").events(self.ed)), [])
+            self.assertEqual(len(list(analyzers.get("count_test").events(self.ed))), 3)
+
+    def test_a_failing_drop_rolls_the_removal_back(self):
+        pull(self.case, "seed-a", [acme(1), acme(2)])
+        with Plugins(self.tmp.name, bad_drop=BAD_DROP_PLUGIN):
+            ms.ingest_legacy(self.ed, log=lambda m: None)
+            with self.assertRaisesRegex(RuntimeError, "bad_drop"):
+                ms.drop(self.ed, "seeds/seed-a")
+            self.assertEqual(len(list(analyzers.get("bad_drop").events(self.ed))), 2)
+            con = sqlite3.connect(ms.path(self.ed))
+            try:
+                self.assertTrue(con.execute("SELECT count(*) FROM pull_window").fetchone()[0])
+            finally:
+                con.close()
+
+
 class StoreLoopTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -105,7 +191,7 @@ class StoreLoopTest(unittest.TestCase):
             n = len(list(count.events(self.ed)))
             auth = analyzers.get("auth")
             summary = auth.analyze(auth.events(self.ed), Path(self.tmp.name), {"title": TITLE, "entities_dir": str(self.ed)})
-        self.assertEqual(n, 2 * len(self.ev["linux_secure"]))       # each fixture event is read by two seeds' pulls
+        self.assertEqual(n, len(self.ev["linux_secure"]))           # read by two seeds' pulls, counted once
         self.assertEqual(summary["logons"], 18)
         con = sqlite3.connect(ms.path(self.ed))
         try:

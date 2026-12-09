@@ -3,13 +3,13 @@
   python bf_check.py data\\investigations\\<case>                       all directions with failures and, for
                                                                        each value the entity mapper searched (the
                                                                        seeds), what it sent and what it received
-  python bf_check.py data\\investigations\\<case> idt014958 10.1.2.3    the same for these systems instead
+  python bf_check.py data\\investigations\\<case> host01 10.1.2.3    the same for these systems instead
 
 Uses the auth plugin's parsers (Oracle audit, listener and alert logs, Windows Security, Linux auth).
 Source = the client (address, and host name when the log has it); destination = the system that logged the
 failure (database and its host, Windows computer, Linux host). A system is matched by any part of its name or
-address, case-insensitively, and a host name also by its short form and the reverse ("idt014958.example.org"
-matches a log that says "idt014958").
+address, case-insensitively, and a host name also by its short form and the reverse ("host01.example.org"
+matches a log that says "host01").
 """
 import argparse
 import json
@@ -59,7 +59,7 @@ def flows(events):
 
 def matcher(name):
     """Any part of the name or address; a host name also matches its short form and the reverse
-    (idt014958.example.org matches a log that says idt014958)."""
+    (host01.example.org matches a log that says host01)."""
     q = name.lower().strip()
     short = q.split(".")[0] if not re.fullmatch(r"[\d.:]+", q) else None
 
