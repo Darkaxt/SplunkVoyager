@@ -4,7 +4,7 @@ import threading
 import json
 import os
 from datetime import datetime
-from app.utils.debug import log_request, get_session
+from app.utils.debug import get_session
 
 from voyager.voyager_settings import env, splunk_url, use_instance
 from app.config import (
@@ -12,7 +12,7 @@ from app.config import (
     COOKIE_DIR,
     logger
 )
-from app.models.database import Session, Cookie, get_connection
+from app.models.database import Session, Cookie
 from voyager.cookie_crypt import PREFIX, ENCRYPTS, owner_only, protect
 
 # Dictionary to track active beacon threads

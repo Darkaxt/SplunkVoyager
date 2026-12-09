@@ -5,7 +5,6 @@ Terminal UI for SplunkVoyager Monitor
 import curses
 import time
 import signal
-import threading
 from datetime import datetime, timedelta
 
 from monitors.config import (

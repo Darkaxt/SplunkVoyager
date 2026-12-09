@@ -5,6 +5,8 @@ from flask import Blueprint, request, jsonify, Response, abort
 import json
 from voyager import xlsx
 import socket
+import threading
+import time as _time
 
 # Updated imports: Query removed, QueryDefinition and QueryExecution added
 from app.models.database import Session, Cookie, QueryDefinition, QueryExecution, generate_query_hash, InstanceUserMapping, ROWS_PAGE
@@ -17,7 +19,6 @@ api_bp = Blueprint('api', __name__, url_prefix='/api')
 
 # --- Keep-alive tab: the exporter asks for a browser refresh when Splunk answers 401; the next cookie post from
 # a tab marked as keep-alive (open any Splunk page with #voyager once) is answered with reload=true.
-import threading, time as _time
 _refresh = {"requested": 0.0, "served": 0.0, "reason": ""}
 _refresh_lock = threading.Lock()
 RELOAD_MIN_GAP = 120  # seconds between two reloads

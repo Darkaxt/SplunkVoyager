@@ -4,10 +4,9 @@ System monitor for SplunkVoyager Terminal Monitor
 
 import os
 import psutil
-import time
 from datetime import datetime, timedelta
 
-from monitors.config import log, format_bytes
+from monitors.config import log
 
 class SystemMonitor:
     """Monitor system resources used by the SplunkVoyager application"""

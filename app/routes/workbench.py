@@ -1,9 +1,8 @@
 """Investigations GUI: pages and JSON API for the network analysis and entity mapper modules."""
 import json
 import os
-from urllib.parse import urlsplit
 
-from flask import Blueprint, render_template, jsonify, request, g, send_from_directory, abort, Response, url_for, current_app
+from flask import Blueprint, render_template, jsonify, request, g, send_from_directory, abort, Response, current_app
 
 from voyager import voyager_settings
 from app.config import logger, BASE_DIR as ROOT_DIR

@@ -15,8 +15,7 @@ from voyager import progress  # noqa: E402
 from voyager import vendored
 from voyager import voyager_settings
 from voyager.network.merge import requests_info
-from voyager.network.report import (_attack_cats, _open_text, _remap_lines, _replace_all, _view_name, iter_analysis,
-                                     stats)
+from voyager.network.report import (_attack_cats, _open_text, _remap_lines, _replace_all, _view_name, iter_analysis)
 
 
 PROGRESS = re.compile(r"^\[(\w+)\] (records|analysed|buckets)=([\d,]+)(?:/([\d,]+))?(.*)$")
@@ -244,7 +243,7 @@ def _merge_slices(pa, parts, dest, src, src_sha, slices, attackers):
     addresses that also sent attack payloads, per hour and set of addresses, and the number of all the others.
     That keeps the merged analysis about the size of the attack findings, however large the traffic."""
     from array import array
-    from collections import Counter, defaultdict
+    from collections import Counter
     attack = _attack_cats(pa)
     meta, unmatched = None, []
     unrelated, crawl, other = Counter(), defaultdict(int), {"n": 0, "t": None}
@@ -497,7 +496,6 @@ def analyse(requests_path, out, low_memory=False):
     grows past the limit is stopped: full mode then continues with matched parameters only.
     The mode used is written to <output>.mode.json.
     """
-    import math
     log = lambda m: print(m, file=sys.stderr, flush=True)
     pa = vendored.PA
     src, out = Path(requests_path).resolve(), Path(out).resolve()

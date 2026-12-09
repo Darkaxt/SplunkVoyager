@@ -5,7 +5,6 @@ from flask import Flask, request, jsonify, redirect
 from urllib.parse import urlsplit, urlencode
 from voyager import voyager_settings
 import threading
-import json
 
 from app.config import SECRET_KEY, HOST, DATA_DIR, logger
 from app.models.database import init_db, QueryDefinition, QueryExecution, Session, Cookie
@@ -13,7 +12,6 @@ from app.services.session import restore_active_sessions, secure_cookie_files
 from app.routes.api import api_bp
 from app.routes.views import views_bp
 from app.routes.workbench import workbench_bp
-from app.models.database import QueryDefinition, QueryExecution, Session, Cookie
 from app.services.splunk import check_job_status, get_all_job_results, background_rerun_query
 
 def recover_running_jobs():

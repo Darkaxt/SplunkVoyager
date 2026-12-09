@@ -2,10 +2,8 @@
 Configuration and logging module for SplunkVoyager Terminal Monitor
 """
 
-import os
 import sys
 import logging
-from pathlib import Path
 
 from voyager.voyager_settings import env
 

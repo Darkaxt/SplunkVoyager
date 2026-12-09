@@ -18,7 +18,6 @@ import re
 import subprocess
 import sys
 import time
-import threading
 from collections import OrderedDict
 from datetime import datetime
 from pathlib import Path

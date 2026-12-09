@@ -21,12 +21,10 @@ is dropped with its folder (stale pull, new range, value removed). Pre-4.3 pull 
 once through the same sinks (ingest_legacy) and never changed (U1, W8).
 """
 import hashlib
-import heapq
 import json
 import re
 import sqlite3
 import sys
-import zlib
 from collections import Counter, defaultdict
 from pathlib import Path
 

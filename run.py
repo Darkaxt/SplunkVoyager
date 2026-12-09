@@ -12,7 +12,7 @@ from waitress import serve
 
 from voyager import voyager_settings
 from app import create_app, LOOPBACK_HOSTS
-from app.config import HOST, PORT, DEBUG, logger, DB_PATH, log_to_file
+from app.config import HOST, PORT, logger, DB_PATH, log_to_file
 
 def confirm_wipe(yes=False):
     """List what --wipe removes and ask to type 'wipe'. Without a terminal, only --yes proceeds."""
@@ -116,7 +116,6 @@ def _probe(host):
 
 def open_browser_when_ready():
     """Open the GUI once the server answers: Settings if no Splunk instance is configured yet."""
-    import urllib.request
     import webbrowser
     from voyager import voyager_settings
     host = "localhost" if HOST in ("0.0.0.0", "127.0.0.1", "::") else HOST
@@ -148,7 +147,6 @@ def request_restart():
 
 def confirm_when_ready():
     """Once the web interface answers, an update that was just installed counts as good."""
-    import urllib.request
     from voyager import updater
     host = "localhost" if HOST in ("0.0.0.0", "127.0.0.1", "::") else HOST
     for _ in range(120):
