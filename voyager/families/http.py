@@ -64,12 +64,31 @@ def _combined(raw):
         return
 
 
+def _pipe(cols):
+    """Readings of a pipe-separated access row: a method column followed by a path column, the first address column
+    as the client, and the status the column before the method (else the first status-like column after the path).
+    None when the row has no such method, path and address."""
+    for i, col in enumerate(cols[:-1]):
+        if col in _METHODS and cols[i + 1].startswith("/"):
+            break
+    else:
+        return None
+    client = next((c for c in cols if token(c) in _IP), None)
+    if client is None:
+        return None
+    status = cols[i - 1] if i and _STATUS.fullmatch(cols[i - 1]) else next(
+        (c for c in cols[i + 2:] if _STATUS.fullmatch(c)), "")
+    return [*_request("pipe access", col, cols[i + 1]), ("pipe access", "client_ip", client),
+            ("pipe access", "status", status)]
+
+
 class Http(Family):
     name = "http"
     version = 2
     fields = ("time", "client_ip", "user", "method", "host", "uri", "query", "status", "bytes_in", "bytes_out",
               "user_agent", "referrer", "action")
-    text_labels = frozenset({"IIS fields", "request line", "combined log", "squid native", "tabular access"})
+    text_labels = frozenset({"IIS fields", "request line", "combined log", "squid native", "tabular access",
+                             "pipe access"})
     aliases = {
         "time": ["time", "timestamp", "@timestamp", "datetime", "date_time", "time_local", "rt"],
         "client_ip": ["c_ip", "clientip", "client_ip", "remote_addr", "remote_ip", "source_ip", "source.ip",
@@ -129,6 +148,9 @@ class Http(Family):
                                  ("bytes_out", size), ("user", user or "")):
                     yield "squid native", canon, v
                 return
+        if s.count("|") >= 5 and (got := _pipe(s.split("|"))):
+            yield from got
+            return
         if "HTTP/" in s:
             combined = _combined(s)
             if first := next(combined, None):

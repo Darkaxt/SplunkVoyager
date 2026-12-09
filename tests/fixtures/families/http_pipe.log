@@ -1,0 +1,3 @@
+Dec  9 10:00:00.123 192.0.2.20 1 2026-12-09T10:00:00.123Z web01.example.org APPSRV 123456 req [meta@1000 node="WEB1"] 2026-12-09 10:00:00,123|192.0.2.40|ANONYMOUS|200|GET|/portal/home|/portal/home|0|51234|1|ok
+%%
+2026-12-09 10:00:01,456|198.51.100.41|JDOE|404|POST|/portal/api/items?id=7|/portal/api/items|0|312|3|fail

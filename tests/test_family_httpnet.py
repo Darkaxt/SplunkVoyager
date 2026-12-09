@@ -41,6 +41,18 @@ class HttpNetworkTest(unittest.TestCase):
         keys = ("client_ip", "method", "uri", "status", "bytes_out")
         self.check_variants("http", "httpnet_access.log", [dict(zip(keys, row[:5]), **row[5]) for row in expected])
 
+    def test_pipe_columns(self):
+        # Pipe-separated access rows: the first address column is the client, the method column is followed by
+        # the path, and the status is the column before the method (else the first status-like one after the path).
+        self.check_variants("http", "http_pipe.log", [
+            dict(client_ip="192.0.2.40", method="GET", uri="/portal/home", status="200"),
+            dict(client_ip="198.51.100.41", method="POST", uri="/portal/api/items", query="id=7", status="404"),
+        ])
+        family = families.get("http")
+        for raw in ("a|b|c|d|e|f|g", "t|192.0.2.1|GET|nopath|200|x|y", "t|x|200|GET|/p|1|2|3"):
+            with self.subTest(raw=raw):
+                self.assertFalse(family.recognised(read(family, {"_raw": raw})))
+
     def test_flow_layouts(self):
         expected = [
             {"dest_port": "443", "action": "accept", "rule": "42"},
