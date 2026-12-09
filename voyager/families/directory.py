@@ -18,6 +18,11 @@ _ENDPOINTS = re.compile(r"^(?:connection|ACCEPT)[ \t]+from[ \t]+(?:IP=)?([^\s()]
                         r"[ \t]+(?:to[ \t]+(?:IP=)?|\(IP=)([^\s()]+)")
 _V4_PORT = re.compile(r"^([0-9.]+):[0-9]+$")
 _BRACKET_PORT = re.compile(r"^\[([^\]]+)\](?::[0-9]+)?$")
+# A directory change monitor's multi-line object records: one key=value per line, the whole line the value.
+_RECORD_LINE = re.compile(r"(?m)^[ \t]*([A-Za-z][\w-]{0,60})=(.*?)[ \t]*\r?$")
+_RECORD_KEYS = {"distinguishedname": "dn", "samaccountname": "account", "objectsid": "sid",
+                "objectcategory": "object_class", "dcname": "server"}
+_CHANGE_KEYS = frozenset({"admoneventtype", "changetype"})
 
 
 def _address(endpoint):
@@ -34,7 +39,7 @@ class Directory(Family):
     name = "directory"
     version = 1
     fields = ("time", "conn", "op", "operation", "dn", "base", "scope", "filter", "attrs", "result", "entries",
-              "elapsed", "client_ip", "server_ip")
+              "elapsed", "client_ip", "server_ip", "account", "sid", "object_class", "server")
     aliases = {
         "time": ["time", "timestamp", "@timestamp", "systemtime", "TimeCreated@SystemTime"],
         "conn": ["conn", "connectionid", "connection_id"],
@@ -53,7 +58,7 @@ class Directory(Family):
         "server_ip": ["server_ip", "serverip", "serveraddress", "server_address"],
         "_event_id": ["eventid", "eventcode", "event_id", "event.code", "winlog.event_id"],
     }
-    text_labels = frozenset({"LDAP access", "LDAP connection", "AD search event"})
+    text_labels = frozenset({"LDAP access", "LDAP connection", "AD search event", "object record"})
     envelope_fields = {"time": "time"}
 
     def __init__(self):
@@ -75,6 +80,9 @@ class Directory(Family):
         return super().map_key(key)
 
     def text_fields(self, raw, fmt):
+        if fmt == "kv" and "\n" in raw and "bjectCategory=" in raw:
+            yield from _object_record(raw)
+            return
         if fmt not in ("kv", "text", "syslog") or not raw.startswith(("conn=", "[")):
             return
         access = _ACCESS.match(raw)
@@ -119,7 +127,7 @@ class Directory(Family):
             access = _ACCESS.match(payload)
             if access and (attrs := _ATTRS.match(access[2])) and not attrs[1].startswith('"'):
                 f["attrs"], src["attrs"] = attrs[1].rstrip(), "text: LDAP access"
-        if (op := f.get("operation")) and op not in _OPERATIONS:
+        if (op := f.get("operation")) and op not in _OPERATIONS and src["operation"] != "text: object record":
             op = op.upper()
             f["operation"] = _OP_ALIASES.get(op, op)
         for k in ("client_ip", "server_ip"):
@@ -133,12 +141,14 @@ class Directory(Family):
 
     def recognised(self, f):
         op = f.get("operation")
+        if op and op.startswith("object "):
+            return bool(f.get("object_class") and (f.get("dn") or f.get("account")))
         return bool(f.get("conn") and (op in _OPERATIONS or
                     (not op and f["conn"].isascii() and f["conn"].isdecimal() and f.get("result", "").isdecimal())))
 
     def event_type(self, f):
         op = f.get("operation", "RESULT")
-        return op if op in _OPERATIONS else None
+        return op if op in _OPERATIONS or op.startswith("object ") else None
 
     def facts(self, f):
         dn = f.get("dn")
@@ -147,3 +157,20 @@ class Directory(Family):
         if dn and f.get("operation") == "SRCH" and f.get("base"):
             return [("account", dn, "searched", "object", f["base"])]
         return []
+
+
+def _object_record(raw):
+    """(label, canonical, value) of a multi-line directory object record: its change type, DN, account name, SID,
+    the category's first name (`CN=Person,CN=Schema,...` -> `Person`) and the reporting server."""
+    seen, change = set(), ""
+    for k, v in _RECORD_LINE.findall(raw):
+        lower = k.lower()
+        if lower in _CHANGE_KEYS and not change:
+            change = v
+        elif (canon := _RECORD_KEYS.get(lower)) and canon not in seen and v:
+            seen.add(canon)
+            if canon == "object_class":
+                v = v.split(",", 1)[0].partition("=")[2] or v
+            yield "object record", canon, v
+    if "object_class" in seen:
+        yield "object record", "operation", "object " + (change.lower() or "record")

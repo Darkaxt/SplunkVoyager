@@ -76,9 +76,21 @@ class DirectoryTest(unittest.TestCase):
                     d, _ = profile(path.name)
                     self.assertEqual(d["family"]["name"], family)
 
+    def test_object_change_records(self):
+        # Multi-line object records from a directory change monitor: whole-line key=value values (a DN holds
+        # spaces, commas and "="), the change type, the object's category, account name and SID.
+        self.check_fixture("directory_objects.log", [
+            dict(operation="object update", dn="CN=John Doe,OU=Staff,DC=example,DC=org", account="jdoe",
+                 sid="S-1-5-21-1000000000-2000000000-3000000000-1105", object_class="Person",
+                 server="dc01.example.org"),
+            dict(operation="object sync", dn="CN=Web Admins,OU=Groups,DC=example,DC=org", account="web-admins",
+                 object_class="Group"),
+        ])
+
     def test_requires_directory_evidence(self):
         for raw in ('conn=9 op=1 operation=GET result=200', 'conn=9 op=1',
-                    'EventCode=4624 Client=192.0.2.1 Filter="(uid=*)"', 'EventCode=1644 Computer=ldap.example.org'):
+                    'EventCode=4624 Client=192.0.2.1 Filter="(uid=*)"', 'EventCode=1644 Computer=ldap.example.org',
+                    'when=1\nstate=Update\n\tdistinguishedName=CN=x,DC=example,DC=org\n\tname=x'):
             with self.subTest(raw=raw):
                 self.assertFalse(self.fam.recognised(self.parse(raw)))
 

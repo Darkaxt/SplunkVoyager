@@ -1,0 +1,30 @@
+12/09/2026 10:00:00.000
+dcName=dc01.example.org
+admonEventType=Update
+Names:
+	objectCategory=CN=Person,CN=Schema,CN=Configuration,DC=example,DC=org
+	name=John Doe
+	displayName=John Doe
+	distinguishedName=CN=John Doe,OU=Staff,DC=example,DC=org
+Object Details:
+	sAMAccountType=805306368
+	sAMAccountName=jdoe
+	userPrincipalName=jdoe@example.org
+	objectSid=S-1-5-21-1000000000-2000000000-3000000000-1105
+	objectGUID=6f708192-aaaa-4bbb-8ccc-ddddeeeeffff
+	whenChanged=10:00.00 PM, Wed 12/09/2026
+	logonCount=12
+Event Details:
+	uSNChanged=123456
+%%
+12/09/2026 10:05:00.000
+dcName=dc02.example.org
+admonEventType=Sync
+Names:
+	objectCategory=CN=Group,CN=Schema,CN=Configuration,DC=example,DC=org
+	name=Web Admins
+	distinguishedName=CN=Web Admins,OU=Groups,DC=example,DC=org
+Object Details:
+	sAMAccountName=web-admins
+	objectSid=S-1-5-21-1000000000-2000000000-3000000000-2201
+	member=CN=John Doe,OU=Staff,DC=example,DC=org
