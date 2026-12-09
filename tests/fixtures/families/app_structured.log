@@ -1,0 +1,3 @@
+{"@timestamp":"2026-12-09T10:00:00Z","level":"info","logger":"example.jobs","thread":"worker-1","msg":"Started User: asmith","client_ip":"198.51.100.8"}
+{"@t":"2026-12-09T10:00:01Z","@l":"Error","SourceContext":"Example.Server","@m":"Could not save","@x":"System.InvalidOperationException: refused\n   at Example.Server.Save()"}
+<msg time="2026-12-09T10:00:02Z" level="WARNING" host_addr="203.0.113.8" pid="41"><txt>Storage low</txt></msg>
