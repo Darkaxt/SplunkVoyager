@@ -51,7 +51,9 @@ def _part_zips(folder, ext):
 
 
 def parts(folder, ext):
-    """Part files of a folder, oldest window first (part-0001 = earliest), loose files and zip members."""
+    """Part files of a folder in part-number order, loose files and zip members. Window n is part n: an older
+    version pulled oldest first (part-0001 = earliest); a pull made since Stage 4.3 runs newest first, so
+    part-0001 is its latest window."""
     folder = str(folder)
     found = {}
     zp = os.path.join(folder, ZIP_NAME)

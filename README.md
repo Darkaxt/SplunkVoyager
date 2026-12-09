@@ -4,13 +4,17 @@ Investigation workbench for Splunk. It runs heavy searches without the Splunk we
 session, and analyses the results on your computer:
 
 - **Network analysis** ([Payload Analyzer](payload_analyzer/README.md)): give the base search for your web or
-  WAF logs; Voyager exports the request groups window by window, merges them and classifies every decoded
-  parameter as SQL injection, command execution, file access, SSRF, XSS or benign, with an offline HTML report.
+  WAF logs; Voyager pulls the request groups window by window, newest first, and classifies every decoded
+  parameter of each window as it arrives (SQL injection, command execution, file access, SSRF, XSS or benign),
+  with an offline HTML report and an attack map that show the windows done so far.
 - **Entity mapper**: search any value (an address, a callback host, an account, a URL, a leaked password)
   across all indexes, in every encoding it may appear in. A two-stage search counts where it occurs, pulls the
   raw events of the smaller sources, and builds an animated graph of how its relations appear over time.
-- **Heavy-query export** underneath both: searches split into time windows, several running at once, each
-  window retried on its own, resumable after a laptop sleep, a reboot or an expired session.
+- **Heavy-query pulls** underneath both: searches split into time windows, newest first, several running at
+  once, each window retried on its own, resumable after a laptop sleep, a reboot or an expired session.
+- **Nothing dumped to disk**: each window is analysed in the same process as it streams from Splunk, and only
+  what matters is kept in the run's SQLite store (facts, findings with their counts and times, and the whole raw
+  events shown as evidence). No export part, merged request file or event dump is written.
 
 Findings from the network analysis (attack sources, callback hosts) go to the entity mapper with one click, and
 both run in the background at the same time.
@@ -57,7 +61,7 @@ or SSH allowed-signers setup), set `"update_require_signed": true` in `data/sett
 unsigned or untrusted version is then not installed, and the log and Settings → Updates say why.
 
 For long runs, open one Splunk tab with `#voyager` at the end of its URL: it becomes the keep-alive tab and
-reloads itself when Splunk ends the session, so the exports continue on their own. While an export runs, Voyager
+reloads itself when Splunk ends the session, so the pulls continue on their own. While a pull runs, Voyager
 also asks Windows not to go to sleep (closing the lid still does).
 
 ## Using the modules
@@ -117,8 +121,8 @@ before; passwords in URLs are masked on the map. The inner ring shows what paylo
 reached. A store built by an earlier version is updated in place (*Update the store* on the map, or
 `python attack_store.py update attack.db`).
 
-**Credentials in URLs.** The findings step also looks through every merged request (path and query string,
-decoded as many times as needed) for `scheme://user:password@host`, `Basic <base64>` values, and password,
+**Credentials in URLs.** Every request of each window (path and query string, decoded as many times as
+needed; in runs made before Release 4, every merged request) is looked through for `scheme://user:password@host`, `Basic <base64>` values, and password,
 token or API-key parameters (not anti-CSRF, captcha, nonce or paging ones). It writes the full values to
 `credentials.jsonl` in the run's folder and adds a *Credentials in URLs* section to the HTML report: kind, site
 and path, parameter, user, secret, requests, status codes, sources (flagged when they are also attack sources),
@@ -134,8 +138,11 @@ blocklist, edited under *Settings* or with *Hide* on a row: domains with their s
 and networks, exact values or regular expressions, plus a switch for single-label names. Nothing is deleted:
 each list shows how many values are hidden and, on demand, which entry hides each one.
 
-**After updating Payload Analyzer**, *Re-analyse* on a network run runs the analysis, report and findings
-again on the export it already has; Splunk isn't queried.
+**After updating Payload Analyzer**, *Re-analyse* on a network run rebuilds the analysis, attack store, report
+and findings from what the run kept (`stream.db`: every request group with a parameter worth analysing, with its
+counts, times and sources); Splunk isn't queried. Requests that were not kept are not stored anywhere: to look at
+them with the new analyzer, run the search again. A run made before Release 4 is re-analysed from its export as
+before.
 
 **Destructive actions ask twice.** Deleting an investigation or a network run, removing a job, stopping a job,
 re-analysing a run, replacing the range of values already mapped, removing a Splunk instance, and the older
@@ -150,21 +157,32 @@ stopped, without repeating finished windows.
 
 ## Command line
 
-**Authentication analysis.** *Auth analysis* (entity mapper) reads the raw events the entity mapper exported
-and reports failed, locked and successful logons: per account and target (invalid credentials, lockouts,
+**Authentication analysis.** *Auth analysis* (entity mapper) reads the authentication events the entity
+mapper's pulls kept (each window's are parsed as it arrives into `entities/mapper.db`, raw text whole) and reports failed, locked and successful logons: per account and target (invalid credentials, lockouts,
 first and last failure, first lockout, success after failure / after the lockout, sources, client OS users,
 database links, each event with its raw evidence), per source (accounts tried, accounts with failures, most
 failures on one account, peak in 10 minutes), an hourly timeline, listener connections, outbound connection
 failures and alert-log logons. Parsed: `oracle:audit:db` LOGON rows, `oracle:audit:text` CONNECT records
 (length-prefixed fields, so SQL text is never mistaken for a status), `oracle:listener:xml`, `oracle:alert:xml`,
 Windows Security 4624/4625/4648/4740/4771/4776, Linux sshd / pam / faillock. An event exported under several
-mapped values counts once. Output: `entities/auth_report.html` and `entities/auth_events.xlsx` (an Excel workbook; `auth_events.jsonl` beside it feeds the attack map); by hand:
+mapped values counts once. Output: `entities/auth_report.html` and `entities/auth_events.xlsx` (an Excel
+workbook; the attack map reads the events from `mapper.db`). A pull made by an earlier version (part files) is
+read into the same table once, and its files are left as they are. By hand:
 `python auth_analysis.py data\investigations\<case>`. `python bf_check.py data\investigations\<case> [system ...]` is the quick version in the terminal: failed logons
 and connections by direction (source -> destination, failures, lockouts, successes, accounts, first/last), and
-for each system named, the failures it sent and those it received. `python auth_samples.py <case>` picks a few raw events
-per sourcetype to look at a dump's formats.
+for each system named, the failures it sent and those it received. `python auth_samples.py <case>` shows a few raw events
+per sourcetype and kind (the pulls keep up to 10 of each shape) to look at the formats.
 
-**Memory during the analysis.** Before Payload Analyzer starts, Voyager plans its memory: a budget of 25% of
+**Network runs, window by window.** A network run is one step, *Splunk stream and analysis*
+(`network_feed.py stream`): the windows are requested newest first, each window's request groups are merged into
+`stream.db` and the groups new to the run go through Payload Analyzer in that window. The window and what it kept
+are committed together, so a run stopped or killed mid-window resumes at that window and counts nothing twice.
+While later windows download, the analysis, attack store, report and findings are rebuilt every 30 seconds or
+so; the job's progress says how much of the range is covered. `python network_feed.py refresh RUN_DIR` rebuilds
+them by hand. What a run keeps: every request group with a parameter worth analysing, per-site request counts,
+response sizes per target, and credentials found in URLs. Everything else of a window is dropped once it commits.
+
+**Memory during the analysis (runs made before Release 4).** Before Payload Analyzer starts, Voyager plans its memory: a budget of 25% of
 the machine's RAM (`VOYAGER_ANALYSIS_MEMORY_GB` to change it). With every parameter it needs about 60 times the
 size of `requests.jsonl`, with matched parameters only about 15 times. Full mode runs only when the whole file
 fits the budget; otherwise matched parameters only, in as many slices by site and path as the budget needs,
@@ -201,7 +219,7 @@ compressed to `analysis.json.gz`, and the findings (sources, callbacks, targets,
 A run resumed after an update gets the current analysis steps. `python network_feed.py stats analysis.json`
 shows what an analysis is made of (by category, site, parameter, source address and /24 network).
 
-**Large exports.** The merge of the time windows keeps its memory bounded however big the export is: above
+**Large exports (runs made before Release 4, and `splunk_export.py` by hand).** The merge of the time windows keeps its memory bounded however big the export is: above
 300,000 rows it spreads the rows over compressed buckets beside the output (about 40 bytes per row) and
 aggregates one bucket at a time, in up to 4 processes, logging progress and the time left. The merged
 requests are written compressed (`requests.jsonl.gz`, with `requests.jsonl.gz.info.json` holding the sha256 and
@@ -212,8 +230,16 @@ until its *Report view* step compresses it (or `python network_feed.py compress 
 Everything the GUI does is available from the command line too:
 
 ```
-python splunk_export.py run "@query.spl" --earliest 2026-11-01 --latest 2026-11-20 --chunk 1d --out-dir exports\x
 python network_feed.py query "index=web" --site host --src clientip        # print the network-analysis SPL
+python network_feed.py stream runs\x --query "@query.spl" --earliest 2026-11-01 --latest 2026-11-20 --chunk 1d
+python network_feed.py refresh runs\x                                       # rebuild its results from stream.db
+```
+
+The batch path is still there for exports made by hand (`splunk_export.py` writes part files when it runs on its
+own; nothing in Voyager calls it that way any more):
+
+```
+python splunk_export.py run "@query.spl" --earliest 2026-11-01 --latest 2026-11-20 --chunk 1d --out-dir exports\x
 python network_feed.py merge exports\x -o requests.jsonl
 python -I payload_analyzer\payload_analyzer.py pipeline requests.jsonl -o analysis.json
 python network_feed.py view analysis.json                                   # analysis.view.json, then .gz
@@ -225,12 +251,14 @@ python pivot_graph.py status cases\acct                                     # ra
 python pivot_graph.py build cases\acct cases\other -o combined.html          # several cases in one graph
 ```
 
-Each export run writes one part file per time window, and compresses it into its own zip as soon as that window
+`splunk_export.py run` on its own writes one part file per time window, and compresses it into its own zip as soon as that window
 is downloaded (`part-0001.jsonl` -> `part-0001.jsonl.zip`), so loose files never pile up during a long run
 (`--no-pack` keeps them loose). A resumed run first compresses the windows it finished before, and Voyager
 compresses the finished windows of every run under its investigations every two minutes, including runs still
 going with an older exporter. All the tools read loose parts, per-window zips and the single `export.zip` of
 earlier versions. By hand: `python exportfiles.py pack cases data\investigations` (finished windows only).
+Investigations made before Release 4 keep their part files and merged requests: they are read where they are,
+removed with their run or value, and never rewritten.
 
 A value already in a case keeps the time range of its first search; `seed ... --reset-range` searches it again
 with the new range. Each script has `--help`. The command-line tools use the default instance from the same settings
@@ -246,15 +274,15 @@ with the new range. Each script has `--help`. The command-line tools use the def
 | `updater.py` | update check, fast-forward and rollback used by `run.py` |
 | `requirements.lock`, `tools/lock_requirements.py` | hash-pinned dependencies the updater installs, and its generator |
 | `cookie_crypt.py` | session cookies at rest: DPAPI on Windows, owner-only files elsewhere |
-| `splunk_export.py` | resumable, windowed Splunk export |
-| `network_feed.py` | query builder, window merge and findings between the export and Payload Analyzer |
+| `splunk_export.py` | resumable, windowed Splunk pulls: each window to an in-process sink (or part files on its own) |
+| `network_feed.py` | query builder, the window-by-window network run (`stream`, `refresh`), the older batch merge, findings |
 | `network_map.py`, `network_map_template.html` | attack map of a network run |
-| `auth_analysis.py` | authentication analysis of an entity-mapper dump (+ `auth_report_template.html`) |
+| `auth_analysis.py` | authentication analysis of an entity-mapper investigation (+ `auth_report_template.html`) |
 | `bf_check.py` | quick brute-force check: who sent failed logons to whom |
-| `auth_samples.py` | sample raw events per sourcetype from a dump |
+| `auth_samples.py` | sample raw events per sourcetype and kind from what the pulls kept |
 | `credentials.py` | credentials in request URLs: scan, credentials.jsonl, report section |
 | `blocklist.py` | global blocklist for the findings lists |
-| `exportfiles.py` | export folders: part files, per-window zips or `export.zip`; `pack` command |
+| `exportfiles.py` | export folders of hand-made and older runs: part files, per-window zips or `export.zip`; `pack` command |
 | `htmlsafe.py` | JSON for the `<script>` blocks of the generated reports (log values stay data) |
 | `attack_store.py` | network run store (SQLite): every payload and request group |
 | `pivot_graph.py`, `pivot_graph_template.html` | entity mapper |
