@@ -151,8 +151,9 @@ class PackagingTest(unittest.TestCase):
             rel = p.relative_to(ROOT)
             if rel.parts[0] in SKIP or not p.is_file() or p.suffix not in (".py", ".md", ".bat", ".ps1", ".toml", ".txt"):
                 continue
-            if rel.as_posix() == "docs/MATURATION.md" or rel.parts[:2] == ("docs", "plans"):
-                continue                                 # the spec and plans record what was replaced
+            if (rel.as_posix() in ("docs/MATURATION.md", "docs/RELEASE_NOTES.md")
+                    or rel.parts[:2] in (("docs", "plans"), ("docs", "decisions"))):
+                continue                     # the spec, plans, release notes and decisions record what was replaced
             if "setup.py" in p.read_text(encoding="utf-8", errors="replace"):
                 found.append(rel.as_posix())
         self.assertEqual(found, [])
