@@ -1018,7 +1018,8 @@ def _analyzer_list(ed):
     for name, a in sorted(an.installed().items()):
         out.append({"name": name, "title": a.title or name, "description": getattr(a, "description", "") or "",
                     "broken": bool(a.broken), "error": a.error if a.broken else "",
-                    "outputs": [{"file": f, "href": (ed / f).is_file() and f"entities/{f}"} for f in a.outputs]})
+                    "outputs": [{"file": f, "label": (getattr(a, "labels", None) or {}).get(f) or f"{a.title or name}: {f}",
+                                 "href": (ed / f).is_file() and f"entities/{f}"} for f in a.outputs]})
     return out
 
 

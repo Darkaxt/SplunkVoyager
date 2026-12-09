@@ -407,7 +407,7 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
         <button class="x" data-unmap="${esc(s.value)}" title="Remove this value and its Splunk results">×</button></span>`).join('') : '<div class="empty">Nothing yet.</div>';
       // every output an installed analyzer wrote, plus an older investigation's auth list (U1)
       const outs = (e.analyzers || []).flatMap(a => (a.outputs || []).filter(o => o.href).map(o =>
-        `<a class="b" ${o.file.endsWith('.html') ? 'target="_blank" ' : ''}href="/inv/${slug}/files/${esc(o.href)}">${esc(a.title)}: ${esc(o.file)}</a>`));
+        `<a class="b" ${o.file.endsWith('.html') ? 'target="_blank" ' : ''}href="/inv/${slug}/files/${esc(o.href)}">${esc(o.label || `${a.title}: ${o.file}`)}</a>`));
       if (e.auth_csv && !e.auth_xlsx) outs.push(`<a class="b" href="/inv/${slug}/files/${esc(e.auth_csv)}">Auth events (CSV)</a>`);
       if (e.graph || outs.length) h += `<div class="actions" style="margin-top:6px">${e.graph ? `<a class="b" target="_blank" href="/inv/${slug}/files/${esc(e.graph)}">Open graph</a>` : ''}
         ${e.xlsx ? `<a class="b" href="/inv/${slug}/files/${esc(e.xlsx)}">All entities (Excel)</a>` : e.csv ? `<a class="b" href="/inv/${slug}/files/${esc(e.csv)}">All entities (CSV)</a>` : ''}

@@ -46,6 +46,8 @@ class Auth(Analyzer):
     title = "Authentication analysis"
     sourcetypes = SUBSTRINGS
     outputs = ("auth_report.html", "auth_events.xlsx", "auth_facts.json")
+    labels = {"auth_report.html": "Open auth report", "auth_events.xlsx": "Auth events (Excel)",
+              "auth_facts.json": "Auth facts (JSON)"}
     description = ("Failed, locked and successful logons in the mapped values' raw events (Oracle audit, listener "
                    "and alert logs, Windows Security, Linux auth)")
 

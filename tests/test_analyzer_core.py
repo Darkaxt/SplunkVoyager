@@ -185,6 +185,8 @@ class ApiTest(unittest.TestCase):
         self.assertEqual(got["auth"]["title"], "Authentication analysis")
         self.assertFalse(got["auth"]["broken"])
         outs = {o["file"]: o["href"] for o in got["auth"]["outputs"]}
+        self.assertEqual({o["file"]: o["label"] for o in got["count_test"]["outputs"]},
+                         {"count_test.json": "Count (test): count_test.json"})
         self.assertEqual(outs["auth_report.html"], "entities/auth_report.html")
         self.assertIs(outs["auth_events.xlsx"], False)
         self.assertFalse(got["count_test"]["broken"])
