@@ -62,6 +62,8 @@ class SavedEventsTest(unittest.TestCase):
         st = open_sources(self.data)
         try:
             self.assertEqual(len(st.outbox()), 3)                             # one per sourcetype
+            for e in st.outbox():                  # review: a profile of kept samples says its counts are of them
+                self.assertIn("not of the traffic", st.entry(e["id"])["body"])
         finally:
             st.close()
 
@@ -82,6 +84,7 @@ class SavedEventsTest(unittest.TestCase):
                 self.assertTrue(body.startswith(f"<!-- splunktego:{e['pseudonym']} -->"))
                 for s in REAL_NAMES:
                     self.assertNotIn(s.lower(), body.lower())
+                self.assertNotIn("not of the traffic", body)                  # every event of the pull
                 self.assertEqual(st.name_of(e["pseudonym"])[0], "sourcetype")
             # a second run with the same shapes adds nothing: the pending entries are refreshed in place
             structure_job.main(["--inv", str(self.inv), "--data-dir", str(self.data)])

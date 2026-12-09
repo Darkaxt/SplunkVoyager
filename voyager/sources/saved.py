@@ -29,10 +29,11 @@ def raw_folders(inv_dir) -> list[Path]:
     return [Path(m).parent for m in metas]
 
 
-def saved_events(inv_dir, errors=None):
+def saved_events(inv_dir, errors=None, per_shape=None):
     """Every saved raw event (streamed), with index and sourcetype filled from its folder's node.json when the
     event lacks them: an earlier version's part files, then the events Stage 4.3 pulls kept of each shape. A folder
-    that cannot be read is skipped and named in `errors` when a list is given."""
+    that cannot be read is skipped and named in `errors` when a list is given; the sourcetypes of events that are
+    such per-shape samples are added to `per_shape` when a set is given."""
     ed = Path(inv_dir) / "entities"
     kept = {}
     for folder in raw_folders(inv_dir):
@@ -51,7 +52,10 @@ def saved_events(inv_dir, errors=None):
             if errors is not None:
                 errors.append((folder.name, type(e).__name__))
     if kept:
-        yield from _kept(ed, kept, errors)
+        for ev in _kept(ed, kept, errors):
+            if per_shape is not None:
+                per_shape.add(str(ev.get("sourcetype") or "unknown"))
+            yield ev
 
 
 def _kept(ed, kept, errors):
