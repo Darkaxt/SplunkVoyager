@@ -354,7 +354,7 @@ of the active stage is in `docs/plans/`.
 | 4.3 | COMPLETE (2026-12-09) | W0-W8, U1 | 0 | 1 (U1 versions of investigation and job JSON, Stage 5, carried) | **Release 4**; see "Stage 4.3 evidence" below |
 | 5 | COMPLETE (2026-12-09) | A1-A4, A6, A7, U1 (incl. the Stage 3 deferral: versions of investigation and job JSON) | 0 | 1 (A1/U1: remove the by-path bootstrap of five job scripts, Stage 8) | No release (ships with **Release 4.1**); see "Stage 5 evidence" below |
 | 6 | COMPLETE (2026-12-09) | P1-P5, U1 (Stage 6 scope) | 0 | 1 (A1/U1: the by-path bootstrap of five job scripts, Stage 8, carried from Stage 5) | No release (ships with **Release 4.1**); see "Stage 6 evidence" below |
-| 7 | planned | | | | |
+| 7 | ACTIVE (2026-12-09) | | | | Plan: `docs/plans/2026-12-09-stage7-findings-polling.md` |
 | 8 | planned | | | | |
 
 ### Stage 1 evidence (2026-12-08)
