@@ -1251,3 +1251,27 @@ separate release would only repeat the merge. Cost if wrong: none for installs (
 Ruling: a stale entry stays pending rather than being dropped, so a failed re-profile loses nothing. Cost if wrong:
 the outbox count includes entries that wait for their source's re-profile.
 - Full suite on 909018d (2026-12-10): 739 passed, 0 failed, 1931 subtests, 621 s, CostTest within its 60 us budget.
+
+### Stage 10.2 offline triage of the new source issues (2026-12-10, Release 9.2)
+- The source issues opened since Release 8 (the old outbox, see the field fix above) were triaged offline: each
+  report's line templates, weighted by their counts, were filled with invented values (valid ones after keys such as
+  level, method, status, port, user) and run through the family parsers. A triage aid, not V7's measure: the reports
+  mask words, so a level or operation word becomes `<text>` and text sources cannot be judged this way. Key=value
+  sources keep their key names and the estimate matched the field metrics where both exist (four issues, 98-100%).
+- Read by the current parsers once the words are valid: the access-key proxy rows (http), logfmt and upper-case-key
+  service logs (app), OpenLDAP access lines (directory), an identity service's bracketed-level lines with a quoted user and an
+  address (app, user and address read), and the audit records (unix).
+- Gap fixed: audit records in text with `log_format=ENRICHED` (six reported sources). The reader lower-cased every
+  key, so the resolved `UID="root"` replaced the raw `uid=0`, and it never named the login user, so a text audit
+  record gave no graph fact. Now the login user (resolved `AUID`, else `acct`, else resolved `UID`) is the user, the
+  raw ids stay numeric, EXECVE's arguments, PROCTITLE's hex and USER_CMD's hex `cmd` give the command, and `success`
+  gives the outcome (`UnixTest.test_enriched_audit_text_names_the_login_user_and_command`,
+  `test_audit_text_without_names_keeps_the_numeric_ids`, both RED first). unix parser version 2, so these sources
+  are profiled again. V9: 44.2 us per event over 2,940 fixture events.
+- #7 (app, 797 of 1,000 read, 79.7%): the events not read are fragments of multi-line object dumps that the relay
+  split into separate events (`}`, `name = "..."` lines), with no level, component or entity; answered on the issue.
+Ruling: mapping `action`/`operation`/`src` as app aliases was tried and reverted: aliases take precedence over the
+audit readers' own fields and five app readings regressed, for about 55 events of one issue. Cost if wrong: those
+events keep no action or address.
+Ruling: V7 stays BLOCKED on the field metrics: only the re-profile (now with Release 9.2's parsers) measures text
+sources. Cost if wrong: none; the triage only chose what to fix first.

@@ -59,6 +59,28 @@ class UnixTest(unittest.TestCase):
                  process="/usr/bin/curl", command="curl http://203.0.113.80/x"),
         ])
 
+    def test_enriched_audit_text_names_the_login_user_and_command(self):
+        # Text records as auditd writes them with log_format=ENRICHED: the login user (AUID) is the actor; the
+        # command comes from EXECVE's arguments, PROCTITLE's or USER_CMD's hex.
+        self.check_fixture("unix_audit_enriched.log", [
+            dict(audit_type="SYSCALL", host="node.example.org", pid="642", uid="0", user="jdoe",
+                 process="/usr/bin/cat", action="accepted"),
+            dict(audit_type="EXECVE", command="cat /etc/hosts"),
+            dict(audit_type="PROCTITLE", command="cat /etc/hosts"),
+            dict(audit_type="USER_CMD", user="jdoe", command="/usr/bin/id -u", process="/usr/bin/sudo",
+                 action="accepted"),
+        ])
+        rows = events("unix_audit_enriched.log")
+        self.assertIn(("account", "jdoe", "ran-command-on", "host", "node.example.org"),
+                      UNIX.facts(read(rows[3]["_raw"])))
+
+    def test_audit_text_without_names_keeps_the_numeric_ids(self):
+        f = read('type=SYSCALL msg=audit(1796810400.125:421): pid=642 auid=4294967295 uid=0 exe="/usr/bin/id" '
+                 'proctitle="not hex"')
+        self.assertEqual((f.get("uid"), f.get("user")), ("0", None))
+        f = read("type=PROCTITLE msg=audit(1796810400.125:421): proctitle=6E6F7420")
+        self.assertEqual(f.get("command"), "not")
+
     def test_json_with_an_id_key_is_not_audit(self):
         for raw in ('{"ID":"abc","PATH":[{"item":0,"name":"/x"}]}',
                     '{"ID":"1796810400.125:421","name":"/x","user":"jdoe"}'):

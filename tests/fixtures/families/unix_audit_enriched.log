@@ -1,0 +1,4 @@
+node=node.example.org type=SYSCALL msg=audit(1796810400.125:421): arch=c000003e syscall=59 success=yes exit=0 ppid=640 pid=642 auid=1001 uid=0 gid=0 euid=0 ses=3 comm="cat" exe="/usr/bin/cat" key="hosts" ARCH=x86_64 SYSCALL=execve AUID="jdoe" UID="root" GID="root" EUID="root"
+node=node.example.org type=EXECVE msg=audit(1796810400.125:421): argc=2 a0="cat" a1="/etc/hosts"
+node=node.example.org type=PROCTITLE msg=audit(1796810400.125:421): proctitle=636174002F6574632F686F737473
+node=node.example.org type=USER_CMD msg=audit(1796810460.500:430): pid=700 uid=1001 auid=1001 ses=3 msg='cwd="/home/jdoe" cmd=2F7573722F62696E2F6964202D75 exe="/usr/bin/sudo" terminal=pts/0 res=success' UID="jdoe" AUID="jdoe"

@@ -1,5 +1,16 @@
 # Release notes
 
+## Release 9.2 (2026-12-10): audit records name who did it
+
+- **Linux audit logs in text** (auditd with resolved names) now give the login user behind each record, not the
+  account it ran as, and the command line from the EXECVE, PROCTITLE and sudo command records. These events now
+  feed the investigation graph ("account ran a command on host").
+- Audit sources are profiled again once after the update.
+
+### Do this after updating
+
+Nothing.
+
 ## Release 9.1 (2026-12-09): Splunk counts what each family's signature selects
 
 - **Coverage measured in Splunk.** Each source family now has a signature, a few regular expressions that select the
