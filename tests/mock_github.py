@@ -8,7 +8,7 @@ import base64
 import json
 import re
 from http.server import BaseHTTPRequestHandler
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 TOKEN = "github_pat_TESTONLY0123456789abcdef"
 STATE = {}
@@ -17,13 +17,13 @@ STATE = {}
 def reset(proxy_auth=None):
     """proxy_auth: (user, password) the proxy demands, or None for no proxy check."""
     STATE.clear()
-    STATE.update(issues={}, requests=[], proxy_auth=proxy_auth, rate_limit=[], bare_limit=0, fail=None, fail_comments=None, next=1)
+    STATE.update(issues={}, requests=[], proxy_auth=proxy_auth, rate_limit=[], bare_limit=0, fail=None, fail_comments=None, fail_labels=None, next=1)
 
 
 def add_issue(title, body):
     n = STATE["next"]
     STATE["next"] += 1
-    STATE["issues"][n] = {"number": n, "title": title, "body": body, "comments": []}
+    STATE["issues"][n] = {"number": n, "title": title, "body": body, "comments": [], "labels": []}
     return n
 
 
@@ -96,6 +96,22 @@ class H(BaseHTTPRequestHandler):
                 return self.reply(STATE["fail_comments"], {"message": "comment failed"})
             STATE["issues"][int(m.group(1))]["comments"].append(body["body"])
             return self.reply(201, {"id": len(STATE["issues"][int(m.group(1))]["comments"])})
+        m = re.fullmatch(r"/repos/[^/]+/[^/]+/issues/(\d+)(/labels(?:/([^/]+))?)?", path)
+        if m and int(m.group(1)) in STATE["issues"]:
+            issue = STATE["issues"][int(m.group(1))]
+            if m.group(2) and STATE["fail_labels"]:
+                return self.reply(STATE["fail_labels"], {"message": "labels failed"})
+            if method == "GET" and not m.group(2):
+                return self.reply(200, {"number": issue["number"], "labels": [{"name": n} for n in issue["labels"]]})
+            if method == "POST" and m.group(2) and not m.group(3):
+                issue["labels"] += [n for n in body["labels"] if n not in issue["labels"]]
+                return self.reply(200, [{"name": n} for n in issue["labels"]])
+            if method == "DELETE" and m.group(3):
+                name = unquote(m.group(3))
+                if name not in issue["labels"]:
+                    return self.reply(404, {"message": "Label does not exist"})
+                issue["labels"].remove(name)
+                return self.reply(200, [{"name": n} for n in issue["labels"]])
         if method == "GET" and re.fullmatch(r"/repos/[^/]+/[^/]+", path):
             return self.reply(200, {"private": True, "has_issues": True})
         return self.reply(404, {"message": "Not Found"})
@@ -105,3 +121,6 @@ class H(BaseHTTPRequestHandler):
 
     def do_POST(self):
         self.handle_any("POST")
+
+    def do_DELETE(self):
+        self.handle_any("DELETE")

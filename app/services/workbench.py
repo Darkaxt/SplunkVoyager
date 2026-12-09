@@ -1146,6 +1146,7 @@ def start_structure(slug):
 
 
 PROFILE_REFRESH_DAYS = 7
+DISCOVERY_HOURS = 24                     # M1: a new sourcetype gets its report within a day
 
 
 def post_args(s):
@@ -1210,14 +1211,18 @@ def start_profiler():
 
 
 def profiler_tick(active=None):
-    """The app's hourly check: start the profiler when the last inventory is over PROFILE_REFRESH_DAYS old and a
-    Splunk session is active. Returns the job id it started, or None."""
-    from voyager.sources.profiler import last_inventory
+    """The app's hourly check, while a Splunk session is active: start the profiler when the last inventory is over
+    DISCOVERY_HOURS old (M1: new sourcetypes are found and reported; the run profiles only new sources and those
+    older than "Re-profile after" or read by a changed parser), or when the family parsers changed since the last
+    run (M2: an update re-profiles what its parsers read, without anyone clicking). Returns the job id, or None."""
+    from voyager.sources.profiler import last_inventory, parsers_changed
     if active is None:
         from app.models.database import Session
         active = bool(Session.get_all_active())
-    days = voyager_settings.load().get("profile_refresh_days") or PROFILE_REFRESH_DAYS
-    if not active or time.time() - last_inventory(sources_data_dir()) < days * 86400:
+    if not active:
+        return None
+    d = sources_data_dir()
+    if time.time() - last_inventory(d) < DISCOVERY_HOURS * 3600 and not parsers_changed(d):
         return None
     try:
         return start_profiler()

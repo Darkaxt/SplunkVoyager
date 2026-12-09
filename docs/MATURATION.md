@@ -390,6 +390,23 @@ family source has "Parser metrics" with fill rates, mapping, unread templates an
 sample value; a parser version bump re-profiles the source and comments on its issue; the leak check still runs on
 every body; full suite green.
 
+### M: the feedback loop runs by itself (owner, 2026-12-09)
+
+Owner: with the GitHub integration in place, waiting for someone to click *Profile sources now* is a self-imposed
+restriction; discovery of unsupported sources and tracking of parser updates are automatic.
+- **M1** Discovery. While a Splunk session is active, the app inventories Splunk's sourcetypes at least once a day
+  (not only every "Re-profile after" days). A run profiles only new sources, those older than "Re-profile after"
+  and those a changed parser reads (L4), so a new sourcetype gets its issue within a day.
+- **M2** Parser updates. Each finished profiler run records the family parser versions it used; when the installed
+  versions differ (an update), the next hourly check runs the profiler, which re-profiles the sources those parsers
+  read and comments their metrics. An installation that never recorded versions counts as changed.
+- **M3** Triage labels. Every posted report labels its issue with the family that read the source (`family:http`)
+  or `unsupported`; an earlier family label is removed and labels set by hand stay. A failed label call is logged and
+  does not fail the post.
+*Accept (M1-M3):* the hourly check starts the profiler after 24 hours without an inventory and after a parser
+version change, and not otherwise; a run records the versions; labels follow the family across posts and keep
+manual labels; a refused label call leaves the entry posted; full suite green.
+
 ## Staged plan
 
 One ACTIVE stage at a time. Full suite at each stage's closure, plus a review agent over the stage diff.
@@ -409,6 +426,7 @@ One ACTIVE stage at a time. Full suite at each stage's closure, plus a review ag
 | 8 | Tests, UX, docs | T1-T3, A5, U1 | **Release 5** |
 | 9 | Shape reports that can be parsed (owner, 2026-12-09) | K1-K7 | **Release 6** |
 | 10 | Source families, parsers with metrics in the issues (owner, 2026-12-09) | L1-L5, U1 | **Release 7** |
+| 10.1 | The feedback loop runs by itself (owner, 2026-12-09) | M1-M3 | **Release 7.1** |
 | 11 | Detections and the chain view | L6, L7, U1 | **Release 8** |
 
 Order (owner, 2026-12-08): the canvas and the source reporting come first. Then (D6, 2026-12-09) stage 4.3,
@@ -434,6 +452,7 @@ of the active stage is in `docs/plans/`.
 | 8 | COMPLETE (2026-12-09) | T1-T3, A5, U1 (incl. the Stage 5 deferral A1/U1: the by-path bootstrap) | 0 | 0 | **Release 5**; see "Stage 8 evidence" below |
 | 9 | COMPLETE (2026-12-09) | K1-K7 | 0 | 0 | **Release 6**; see "Stage 9 evidence" below |
 | 10 | COMPLETE (2026-12-09) | L1-L5, U1 (Stage 10 scope) | 0 | 1 (L2: write the family facts into graph.db, Stage 11) | **Release 7**; see "Stage 10 evidence" below |
+| 10.1 | COMPLETE (2026-12-09) | M1-M3 | 0 | 0 | **Release 7.1**; see "Stage 10.1 evidence" below |
 | 11 | PLANNED | | | | Detailed once the Stage 10 metrics show the parsers read the sources; carries the L2 facts deferral |
 
 ### Stage 1 evidence (2026-12-08)
@@ -934,4 +953,15 @@ Rulings: `docs/decisions/release-7.md`. Tests: `tests/test_families.py` (new; in
   the issues are reviewed and the parsers adjusted, nothing set by hand).
 - Refactoring assessment: one mechanism detects and parses (`Family.parse`/`recognised`); the metrics section
   reuses the K2/K3 helpers and the leak check. No consolidation stage is needed.
+
+### Stage 10.1 evidence (2026-12-09, Release 7.1)
+
+Tests (each seen failing first): `test_run_records_parser_versions`, `test_tick_discovers_new_sources_daily`,
+`test_tick_after_a_parser_update` (`tests/test_sources_profiler.py`); `test_issue_labelled_with_its_family`,
+`test_no_family_no_label`, `test_label_failure_does_not_fail_the_post` (`tests/test_sources_github.py`, with label
+endpoints in `tests/mock_github.py`).
+- M1: `DISCOVERY_HOURS = 24` in `profiler_tick`; the run still skips sources profiled recently by current parsers.
+- M2: `parser_versions` in the sources store's meta, written at the end of a run; `profiler.parsers_changed`.
+- M3: `github.set_family_label` after each post, from `SourcesStore.family_of`.
+- Refactoring assessment: no new mechanism; the tick and the poster gained one check each. No consolidation needed.
 

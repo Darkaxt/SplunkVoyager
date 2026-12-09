@@ -31,6 +31,8 @@ _MARKER = re.compile(r"<!-- splunktego:([A-Za-z0-9_-]+) -->")
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 PART_CHARS = 60_000                      # GitHub takes 65,536 per body; room for the continuation line
 CONTINUED = "<!-- splunktego:continued -->\n"
+FAMILY_LABEL = "family:"                 # M3: issue labels, so unsupported sources list themselves
+UNSUPPORTED = "unsupported"
 
 
 class PostError(Exception):
@@ -149,6 +151,20 @@ class GitHub:
     def create_issue(self, title: str, body: str) -> int:
         return int(self._call("POST", f"/repos/{self.repo}/issues", json={"title": title, "body": body})["number"])
 
+    def labels(self, number: int) -> list:
+        return [str(x.get("name")) for x in (self._call("GET", f"/repos/{self.repo}/issues/{int(number)}") or {})
+                .get("labels") or [] if isinstance(x, dict)]
+
+    def add_labels(self, number: int, names: list):
+        self._call("POST", f"/repos/{self.repo}/issues/{int(number)}/labels", json={"labels": list(names)})
+
+    def remove_label(self, number: int, name: str):
+        try:
+            self._call("DELETE", f"/repos/{self.repo}/issues/{int(number)}/labels/{quote(name, safe='')}")
+        except PostError as x:
+            if x.status != 404:
+                raise
+
     def comment(self, number: int, body: str):
         self._call("POST", f"/repos/{self.repo}/issues/{int(number)}/comments", json={"body": body})
 
@@ -174,6 +190,28 @@ def split_body(body: str) -> list:
 
 def strip_continued(part: str) -> str:
     return part[len(CONTINUED):] if part.startswith(CONTINUED) else part
+
+
+def family_label(name) -> str:
+    return f"{FAMILY_LABEL}{name}" if name else UNSUPPORTED
+
+
+def set_family_label(store, gh: GitHub, ps: str, number: int, log) -> None:
+    """M3: the issue's label says which family read the source (`family:http`), or `unsupported`; an earlier
+    family label goes, labels set by hand stay. A failure is logged and the post stands."""
+    name = store.family_of(ps)
+    if name is False:
+        return
+    want = family_label(name)
+    try:
+        have = gh.labels(number)
+        for old in have:
+            if old != want and (old.startswith(FAMILY_LABEL) or old == UNSUPPORTED):
+                gh.remove_label(number, old)
+        if want not in have:
+            gh.add_labels(number, [want])
+    except PostError as x:
+        log(f"{ps}: issue #{number} posted, its label not set ({x.category})")
 
 
 def post_pending(store, gh: GitHub, pause_s: float = 10, log=None) -> dict:
@@ -214,6 +252,7 @@ def post_pending(store, gh: GitHub, pause_s: float = 10, log=None) -> dict:
                 created, parts = True, parts[1:]
             for p in parts:
                 gh.comment(number, p)
+            set_family_label(store, gh, ps, number, log)
             if store.mark_posted(e["id"], body, number):
                 counts["posted"] += 1
                 log(f"{ps}: posted to issue #{number}")

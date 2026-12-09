@@ -17,6 +17,7 @@ sys.path.insert(0, str(ROOT / "tests"))
 import mock_splunk  # noqa: E402
 from voyager.graph import store as gstore  # noqa: E402
 from voyager.sources import profiler  # noqa: E402
+from voyager import families  # noqa: E402
 from voyager.sources.store import open_sources  # noqa: E402
 
 REAL = ["fw:traffic", "linux_secure", "squid", "access_combined", "fw-01", "app-01", "proxy-01", "web-01",
@@ -136,6 +137,14 @@ class ProfilerTest(unittest.TestCase):
         self.assertEqual(len(again), 1)                                        # the inventory only
         self.assertEqual(sample_sourcetypes(again), [])
 
+    def test_run_records_parser_versions(self):
+        self.run_profiler()
+        st = open_sources(self.data)
+        try:
+            self.assertEqual(json.loads(st.get_meta("parser_versions")), families.versions())
+        finally:
+            st.close()
+
     def test_changed_shape_gives_comment(self):
         self.run_profiler()
         st = open_sources(self.data)
@@ -217,9 +226,33 @@ class ProfilerScheduleTest(unittest.TestCase):
         st = open_sources(Path(self.tmp.name))
         try:
             st.set_meta("inventory_at", str(time.time() - 3600))
+            st.set_meta("parser_versions", json.dumps(families.versions()))
         finally:
             st.close()
         self.assertIsNone(self.wb.profiler_tick(active=True))                  # inventoried an hour ago
+
+    def tick_after(self, hours, versions):
+        self.setUp()
+        st = open_sources(Path(self.tmp.name))
+        try:
+            st.set_meta("inventory_at", str(time.time() - hours * 3600))
+            if versions is None:
+                st.db.execute("DELETE FROM meta WHERE key='parser_versions'")
+                st.db.commit()
+            else:
+                st.set_meta("parser_versions", json.dumps(versions))
+        finally:
+            st.close()
+        return self.wb.profiler_tick(active=True)
+
+    def test_tick_discovers_new_sources_daily(self):
+        self.assertIsNone(self.tick_after(23, families.versions()))
+        self.assertTrue(self.tick_after(25, families.versions()))             # not the 7 refresh days
+
+    def test_tick_after_a_parser_update(self):
+        self.assertTrue(self.tick_after(1, {**families.versions(), "http": 0}))
+        self.assertTrue(self.tick_after(1, None))                              # never recorded: before 7.1
+        self.assertIsNone(self.tick_after(1, families.versions()))
 
     def test_route(self):
         c = self.app.test_client()

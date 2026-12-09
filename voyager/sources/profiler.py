@@ -140,6 +140,19 @@ def last_inventory(data_dir) -> float:
         st.close()
 
 
+def parsers_changed(data_dir) -> bool:
+    """M2: the family parsers differ from those of the last finished run (or no run recorded them)."""
+    st = open_sources(data_dir)
+    try:
+        rec = st.get_meta("parser_versions")
+    finally:
+        st.close()
+    try:
+        return json.loads(rec) != families.versions() if rec else True
+    except ValueError:
+        return True
+
+
 def profile_one(a, work, store, sourcetype, names, extra, log):
     prof, values, says = Profile(), ValueSet(Path(a.data_dir) / "sources"), {}
     try:
@@ -210,6 +223,7 @@ def main(argv=None, log=print):
             counts[r] = counts.get(r, 0) + 1
             if r == "pending":                  # each report leaves as soon as it is made, not after the whole run
                 github.post_after_job(a, log)
+        store.set_meta("parser_versions", json.dumps(families.versions()))   # M2: this run used these parsers
         log("outbox: " + (", ".join(f"{n} {k}" for k, n in sorted(counts.items())) or "nothing new")
             + ("." if a.post else ". Nothing was sent: see the Sources page."))
     finally:
