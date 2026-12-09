@@ -42,7 +42,7 @@ def _ip(v: str) -> str:
 
 class Windows(Family):
     name = "windows"
-    version = 1
+    version = 2
     fields = ("event_id", "computer", "channel", "target_account", "target_domain", "subject_account",
               "subject_domain", "logon_type", "auth_package", "src_ip", "workstation", "process", "parent_process",
               "command_line", "service", "ticket_encryption", "object")
