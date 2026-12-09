@@ -10,7 +10,7 @@ import logging
 from pathlib import Path
 from waitress import serve
 
-import voyager_settings
+from voyager import voyager_settings
 from app import create_app, LOOPBACK_HOSTS
 from app.config import HOST, PORT, DEBUG, logger, DB_PATH, log_to_file
 
@@ -118,7 +118,7 @@ def open_browser_when_ready():
     """Open the GUI once the server answers: Settings if no Splunk instance is configured yet."""
     import urllib.request
     import webbrowser
-    import voyager_settings
+    from voyager import voyager_settings
     host = "localhost" if HOST in ("0.0.0.0", "127.0.0.1", "::") else HOST
     page = "investigations" if voyager_settings.load()["instances"] else "settings"
     url = f"http://{host}:{PORT}/{page}"
@@ -149,7 +149,7 @@ def request_restart():
 def confirm_when_ready():
     """Once the web interface answers, an update that was just installed counts as good."""
     import urllib.request
-    import updater
+    from voyager import updater
     host = "localhost" if HOST in ("0.0.0.0", "127.0.0.1", "::") else HOST
     for _ in range(120):
         try:
@@ -166,8 +166,8 @@ def supervise(argv):
     stays with one process. If the server dies right after an update, the update is rolled back.
     """
     import subprocess
-    import updater
-    import voyager_settings
+    from voyager import updater
+    from voyager import voyager_settings
     log = lambda m: print(f"[updater] {m}", flush=True)
     s = voyager_settings.load()
     if s.get("auto_update") == "apply" and updater.is_checkout():
@@ -233,7 +233,7 @@ def start_application(open_browser=True):
     def compress_finished_windows():
         """Export runs started by an older exporter (still running) get their finished windows compressed here."""
         import time as _t
-        import exportfiles
+        from voyager import exportfiles
         from datetime import datetime as _dt
         from app.services.workbench import INV_ROOT
 
@@ -276,8 +276,8 @@ def start_application(open_browser=True):
                 logger.error(f"Source profiler check: {e}")
     threading.Thread(target=source_profiler, daemon=True, name="profiler").start()
     try:
-        import updater
-        import voyager_settings
+        from voyager import updater
+        from voyager import voyager_settings
         s = voyager_settings.load()
         updater.restart_hook = request_restart
         if voyager_settings.env("VOYAGER_CHILD") == "1":      # only under the supervisor, which does the restart
@@ -369,7 +369,7 @@ def main():
             sys.exit(supervise(sys.argv[1:]))
         start_application(open_browser=not args.no_browser)
         if RESTART.is_set():
-            import updater
+            from voyager import updater
             sys.exit(updater.RESTART_CODE)
             
     except Exception as e:

@@ -7,7 +7,7 @@ import sys
 import logging
 from pathlib import Path
 
-from voyager_settings import env
+from voyager.voyager_settings import env
 
 # Create logger
 log = logging.getLogger('splunkvoyager-monitor')

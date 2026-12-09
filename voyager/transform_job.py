@@ -19,10 +19,8 @@ from collections import Counter
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
 
-import pivot_graph  # noqa: E402
+from voyager import pivot_graph  # noqa: E402
 from voyager import pull, transforms  # noqa: E402
 from voyager.graph import store as gstore  # noqa: E402
 from voyager.graph.entities import canonical  # noqa: E402
@@ -106,7 +104,7 @@ def parse(argv):
     p.add_argument("values", nargs="+")
     a = p.parse_args(argv)
     if a.quota_mb is None:
-        import voyager_settings
+        from voyager import voyager_settings
         a.quota_mb = int(voyager_settings.load().get("splunk_quota_mb") or 0)
     return a
 

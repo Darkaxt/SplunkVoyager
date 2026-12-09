@@ -32,12 +32,11 @@ import time
 from datetime import datetime
 from pathlib import Path
 
+from voyager import vendored
 from voyager.pull import ROOT, WindowSink, run_pull, session
 
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
-import credentials  # noqa: E402
-import network_feed as nf  # noqa: E402
+from voyager import credentials  # noqa: E402
+from voyager import network_feed as nf  # noqa: E402
 
 REFRESH_S = 30            # least time between two rebuilds while the pull runs
 RESERVOIR = 501           # response sizes sampled per site + path (as attack_store does over merged requests)
@@ -58,15 +57,7 @@ CREATE TABLE IF NOT EXISTS crawl(hour INTEGER, ip TEXT, n INTEGER, PRIMARY KEY(h
 
 def _modules():
     """Payload Analyzer's assessor and analyzer, imported from its folder (not the folder as a package)."""
-    if str(PA) not in sys.path:
-        sys.path.insert(0, str(PA))
-    for name in ("payload_analyzer", "payload_assessor"):
-        m = sys.modules.get(name)
-        if m is not None and getattr(m, "__file__", None) is None:
-            del sys.modules[name]                       # the folder, imported as a namespace package
-    import payload_analyzer
-    import payload_assessor
-    return payload_assessor, payload_analyzer
+    return vendored.module("payload_assessor"), vendored.module("payload_analyzer")
 
 
 def _join(g, h):
@@ -279,7 +270,7 @@ def refresh(run_dir, log=None, final=False):
     if not db.is_file():
         raise SystemExit(f"{db} not found: this run was not made window by window")
     ass, pan = _modules()
-    import attack_store
+    from voyager import attack_store
     t0 = time.time()
     con = sqlite3.connect(db, timeout=60)
     try:

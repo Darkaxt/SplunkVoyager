@@ -217,7 +217,7 @@ class WorkbenchTest(unittest.TestCase):
             self.assertIn("Payload analysis", [s["name"] for s in old["steps"]])
             new = json.loads((d / "jobs" / wb.reanalyze_network("case-1", "network-new") / "job.json").read_text())
             self.assertEqual([s["name"] for s in new["steps"]], ["Analysis from the stream"])
-            self.assertEqual(new["steps"][0]["argv"][2:4], ["refresh", str(d / "network" / "network-new")])
+            self.assertEqual(new["steps"][0]["argv"][1:5], ["-m", "voyager.network_feed", "refresh", str(d / "network" / "network-new")])
 
 
     def test_search_again_from_provenance(self):

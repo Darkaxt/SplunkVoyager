@@ -6,14 +6,14 @@ import os
 from datetime import datetime
 from app.utils.debug import log_request, get_session
 
-from voyager_settings import env, splunk_url, use_instance
+from voyager.voyager_settings import env, splunk_url, use_instance
 from app.config import (
     BEACON_INTERVAL, 
     COOKIE_DIR,
     logger
 )
 from app.models.database import Session, Cookie, get_connection
-from cookie_crypt import PREFIX, ENCRYPTS, owner_only, protect
+from voyager.cookie_crypt import PREFIX, ENCRYPTS, owner_only, protect
 
 # Dictionary to track active beacon threads
 active_beacons = {}

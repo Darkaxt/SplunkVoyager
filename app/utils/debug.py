@@ -7,7 +7,7 @@ import requests
 from urllib.parse import urlparse
 import traceback
 
-from voyager_settings import env
+from voyager.voyager_settings import env
 
 # Configure logging
 logger = logging.getLogger('splunkvoyager.debug')

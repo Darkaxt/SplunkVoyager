@@ -9,7 +9,7 @@ import json
 import os
 from pathlib import Path
 
-import cookie_crypt
+from voyager import cookie_crypt
 from voyager import common
 
 NAMES = ("github_token", "proxy_password")

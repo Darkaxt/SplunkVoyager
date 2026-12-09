@@ -8,7 +8,7 @@ import json
 from collections import Counter
 from urllib.parse import urlsplit
 
-import pivot_graph
+from voyager import pivot_graph
 from voyager.graph.entities import canonical
 from voyager.graph.store import Fact
 

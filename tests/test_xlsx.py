@@ -254,12 +254,12 @@ class ExportsTest(unittest.TestCase):
 
     def test_no_page_builds_a_csv(self):
         pages = ["app/templates/execution_detail.html", "app/static/js/execution_detail.js", "app/static/js/query.js",
-                 "app/static/js/main.js", "attack_map_app.html"]
+                 "app/static/js/main.js", "templates/reports/attack_map_app.html"]
         for f in pages:
             text = (ROOT / f).read_text(encoding="utf-8")
             for bad in ("text/csv", "export-csv", "Export CSV", "sqlcsv", ".csv"):
                 self.assertFalse(bad in text, f"{bad} in {f}")
-        self.assertIn("sql.xlsx", (ROOT / "attack_map_app.html").read_text(encoding="utf-8"))
+        self.assertIn("sql.xlsx", (ROOT / "templates" / "reports" / "attack_map_app.html").read_text(encoding="utf-8"))
         self.assertIn("/export/xlsx", (ROOT / "app/static/js/query.js").read_text(encoding="utf-8"))
 
 

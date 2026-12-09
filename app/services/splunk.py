@@ -8,8 +8,8 @@ import urllib.parse
 
 from app.models.database import QueryDefinition, Session, Cookie # Import Session/Cookie needed for rerun service
 from app.config import logger
-import voyager_settings
-from voyager_settings import splunk_url
+from voyager import voyager_settings
+from voyager.voyager_settings import splunk_url
 from app.services.session import cookies_to_header
 from app.utils.debug import log_request, get_session
 

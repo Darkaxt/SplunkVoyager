@@ -3,7 +3,7 @@ import os
 import secrets
 from flask import Flask, request, jsonify, redirect
 from urllib.parse import urlsplit, urlencode
-import voyager_settings
+from voyager import voyager_settings
 import threading
 import json
 

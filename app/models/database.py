@@ -5,7 +5,7 @@ import datetime
 import hashlib
 from contextlib import contextmanager
 from app.config import DB_PATH, logger
-from cookie_crypt import ENCRYPTS, owner_only, protect, unprotect
+from voyager.cookie_crypt import ENCRYPTS, owner_only, protect, unprotect
 
 # Seconds SQLite waits on a locked database before raising (busy timeout).
 BUSY_TIMEOUT = 30

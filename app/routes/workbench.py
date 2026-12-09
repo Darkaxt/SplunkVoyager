@@ -5,7 +5,7 @@ from urllib.parse import urlsplit
 
 from flask import Blueprint, render_template, jsonify, request, g, send_from_directory, abort, Response, url_for, current_app
 
-import voyager_settings
+from voyager import voyager_settings
 from app.config import logger, BASE_DIR as ROOT_DIR
 from app.routes.views import load_preferred_user
 from app.services import workbench as wb
@@ -69,7 +69,7 @@ def investigation_page(slug):
 
 @workbench_bp.route("/investigations/<slug>/graph")
 def graph_page(slug):
-    from htmlsafe import json_for_script
+    from voyager.htmlsafe import json_for_script
     from voyager.graph.entities import KINDS
     try:
         inv = wb.get_investigation(slug)
@@ -108,7 +108,7 @@ def _run_dir(slug, jid):
 def attack_map_page(slug, jid):
     from markupsafe import escape
     _run_dir(slug, jid)
-    html = (ROOT_DIR / "attack_map_app.html").read_text(encoding="utf-8")
+    html = (ROOT_DIR / "templates" / "reports" / "attack_map_app.html").read_text(encoding="utf-8")
     return Response(html.replace("__API__", str(escape(f"/api/inv/{slug}/network/{jid}/map")), 1), mimetype="text/html")
 
 
@@ -275,7 +275,7 @@ def api_sources_test():
 @workbench_bp.route("/api/blocklist/add", methods=["POST"])
 def api_blocklist_add():
     """Append one entry to the global blocklist (from a findings row)."""
-    import blocklist
+    from voyager import blocklist
     entry = str(_json().get("entry") or "").strip()
     if not entry or "\n" in entry:
         return _err(ValueError("one entry, on one line"))
@@ -292,13 +292,13 @@ def api_blocklist_add():
 
 @workbench_bp.route("/api/blocklist/suggest", methods=["POST"])
 def api_blocklist_suggest():
-    import blocklist
+    from voyager import blocklist
     return jsonify({"entry": blocklist.suggest(_json().get("value"))})
 
 
 @workbench_bp.route("/api/update", methods=["GET"])
 def api_update_status():
-    import updater
+    from voyager import updater
     s = voyager_settings.load()
     return jsonify({**updater.status, "mode": s.get("auto_update"), "interval": s.get("update_interval"),
                     "supervised": voyager_settings.env("VOYAGER_CHILD") == "1", "checkout": updater.is_checkout()})
@@ -307,7 +307,7 @@ def api_update_status():
 @workbench_bp.route("/api/update/<action>", methods=["POST"])
 def api_update_action(action):
     import threading
-    import updater
+    from voyager import updater
     _json()
     if action == "check":
         updater.check()
@@ -359,7 +359,7 @@ def api_investigation(slug):
 
 @workbench_bp.route("/api/network/preview", methods=["POST"])
 def api_network_preview():
-    from network_feed import build_query
+    from voyager.network_feed import build_query
     d = _json()
     try:
         return jsonify({"spl": build_query(d.get("base", ""), d.get("extract", ""), d.get("fields") or {})})

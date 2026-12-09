@@ -32,13 +32,11 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
 
-import auth_analysis as aa  # noqa: E402
-import auth_samples as asm  # noqa: E402
-import exportfiles  # noqa: E402
-import pivot_graph as pg  # noqa: E402
+from voyager import auth_analysis as aa  # noqa: E402
+from voyager import auth_samples as asm  # noqa: E402
+from voyager import exportfiles  # noqa: E402
+from voyager import pivot_graph as pg  # noqa: E402
 from voyager.pull import WindowSink  # noqa: E402
 
 DB = "mapper.db"

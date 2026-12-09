@@ -6,8 +6,8 @@ import time
 from collections import defaultdict
 from pathlib import Path
 
-import attack_store
-import network_map as nm
+from voyager import attack_store
+from voyager import network_map as nm
 from voyager import common
 
 _cache, _lock = {}, threading.Lock()
@@ -329,7 +329,7 @@ def export(nd, title=""):
     what the payloads reached for and of the callback hosts, each with every payload. A payload's own fields are
     stored once (pays); a detail lists [id, first time, requests, statuses, source sets] as that node saw it, so the
     copy grows with the payloads, not with payloads x nodes. Each node takes one pass over its request groups."""
-    root = Path(attack_store.__file__).resolve().parent
+    root = Path(attack_store.__file__).resolve().parents[1]          # the repository root
     summ = dict(summary2(nd, title))
     out = _Parts()
     seen, want = set(), set()
@@ -398,7 +398,7 @@ def export(nd, title=""):
     summ["export_note"] = "Exported copy · " + "; ".join(notes) + " · every figure covers the whole run"
     out.whole({"summary": summ, "act": act, "dbs": dbs, "feed": fd})
     data_js = "window.ATTACK_MAP_DATA_Z = " + json.dumps(out.parts) + ";\n"
-    html = (root / "attack_map_app.html").read_text(encoding="utf-8")
+    html = (root / "templates" / "reports" / "attack_map_app.html").read_text(encoding="utf-8")
     html = html.replace('<body data-api="__API__">', '<body data-api="">\n<script src="attack_map.data.js"></script>', 1)
     return html, data_js
 
@@ -453,7 +453,7 @@ def _auth_events(nd):
     """The investigation's authentication events, streamed in time order: the entity mapper's table
     (entities/mapper.db, Stage 4.3), or an older investigation's auth_events.jsonl / auth_events.csv (U1)."""
     if _auth_db(nd):
-        import auth_analysis as aa
+        from voyager import auth_analysis as aa
         from voyager import mapper_store as ms
         for e in ms.auth_events(Path(nd).parent.parent / "entities"):
             yield dict(zip(aa.EVENT_COLS, aa.event_row(e)))

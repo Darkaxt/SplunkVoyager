@@ -78,7 +78,7 @@ class SettingsFileTest(unittest.TestCase):
     def test_exporters_use_the_settings_module(self):
         """No private fallback that reads the environment when the settings module fails."""
         for name in ("splunk_export.py", "pivot_graph.py"):
-            text = (ROOT / name).read_text(encoding="utf-8")
+            text = (ROOT / "voyager" / name).read_text(encoding="utf-8")
             self.assertNotIn("except Exception:\n    SETTINGS", text, name)
 
 

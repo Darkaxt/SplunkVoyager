@@ -89,9 +89,7 @@ _SESSIONS = {}
 
 def session(base=None, locale=None, cookies=None, db=None):
     """The exporter module and an authenticated Splunk session, made once per process and Splunk."""
-    if str(ROOT) not in sys.path:
-        sys.path.insert(0, str(ROOT))
-    import splunk_export as se
+    from voyager import splunk_export as se
     base = base or se.DEFAULT_BASE
     if not base:
         sys.exit("No Splunk URL: set it in Voyager's Settings page, SPLUNK_BASE, or --base https://splunk.example.com")

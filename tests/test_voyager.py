@@ -623,7 +623,8 @@ class UpdaterTest(unittest.TestCase):
             t = Path(t)
             src = t / "src"
             src.mkdir()
-            (src / "updater.py").write_text((ROOT / "updater.py").read_text())
+            (src / "voyager").mkdir()
+            (src / "voyager" / "updater.py").write_text((ROOT / "voyager" / "updater.py").read_text())
             (src / "requirements.lock").write_text("")     # empty lock: no install
             self.git(src, "init", "-q", "-b", "main")
             self.git(src, "add", "-A")
@@ -631,7 +632,7 @@ class UpdaterTest(unittest.TestCase):
             subprocess.run(["git", "clone", "-q", "--bare", str(src), str(t / "remote.git")], check=True)
             subprocess.run(["git", "clone", "-q", str(t / "remote.git"), str(t / "inst")], check=True)
             subprocess.run(["git", "clone", "-q", str(t / "remote.git"), str(t / "dev")], check=True)
-            spec = importlib.util.spec_from_file_location("updater_t", t / "inst" / "updater.py")
+            spec = importlib.util.spec_from_file_location("updater_t", t / "inst" / "voyager" / "updater.py")
             up = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(up)
             self.assertEqual(up.check(), 0)
@@ -639,11 +640,11 @@ class UpdaterTest(unittest.TestCase):
             self.git(t / "dev", "add", "-A"); self.git(t / "dev", "commit", "-qm", "two"); self.git(t / "dev", "push", "-q")
             self.assertEqual(up.check(), 1)
             self.assertIsNone(up.status["blocked"])
-            (t / "inst" / "updater.py").write_text((t / "inst" / "updater.py").read_text() + "\n# local edit\n")
+            (t / "inst" / "voyager" / "updater.py").write_text((t / "inst" / "voyager" / "updater.py").read_text() + "\n# local edit\n")
             up.check()
             self.assertIn("edited locally", up.status["blocked"])
             self.assertFalse(up.apply(log=lambda m: None))
-            self.git(t / "inst", "checkout", "-q", "updater.py")
+            self.git(t / "inst", "checkout", "-q", "voyager/updater.py")
             self.assertTrue(up.apply(log=lambda m: None))
             self.assertEqual((t / "inst" / "f.txt").read_text(), "two")
             self.assertTrue(up.rollback(log=lambda m: None))        # as if the new version had not started

@@ -185,7 +185,7 @@ class StructureRoutesTest(unittest.TestCase):
         jid = r.get_json()["job"]
         job = json.loads((self.wb.INV_ROOT / self.inv / "jobs" / jid / "job.json").read_text())
         argv = job["steps"][0]["argv"]
-        self.assertIn("structure_job.py", argv[1])
+        self.assertEqual(argv[1:3], ["-m", "voyager.sources.structure_job"])
         self.assertEqual(argv[argv.index("--data-dir") + 1], str(Path(self.tmp.name)))
         self.assertEqual(self.c().post(f"/api/inv/{self.inv}/structure").status_code, 409)   # one at a time
 

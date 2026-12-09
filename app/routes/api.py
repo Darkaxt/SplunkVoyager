@@ -1,6 +1,6 @@
-from voyager_settings import use_instance
+from voyager.voyager_settings import use_instance
 from urllib.parse import urlsplit
-import voyager_settings
+from voyager import voyager_settings
 from flask import Blueprint, request, jsonify, Response, abort
 import json
 from voyager import xlsx

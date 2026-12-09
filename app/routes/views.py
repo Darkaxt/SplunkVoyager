@@ -147,7 +147,7 @@ def query():
     Render the query page
     """
     # Get all domains with active sessions
-    import voyager_settings
+    from voyager import voyager_settings
     s = voyager_settings.load()
     domains = []
     for session in Session.get_all_active():

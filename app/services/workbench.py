@@ -7,7 +7,7 @@ Layout under data/investigations/<slug>/:
                       report.html, findings.json; runs made before Stage 4.3: export/ and requests.jsonl.gz
   entities/           one pivot case shared by all entity jobs: case.json, seeds/, graph.html
   jobs/<job id>/      job.json (steps, status), log.txt
-Jobs run in jobrun.py, detached from the web app.
+Jobs run in voyager.jobrun, detached from the web app.
 """
 import glob
 import shutil
@@ -21,7 +21,7 @@ import threading
 from datetime import datetime
 from pathlib import Path
 
-import voyager_settings
+from voyager import voyager_settings
 from voyager import common
 from app.config import DATA_DIR, logger
 
@@ -54,7 +54,7 @@ def _write(p, data):
 
 def _modify_job(jd, fn):
     """Change a job's job.json under the lock the runner uses too."""
-    import jobrun
+    from voyager import jobrun
     return jobrun.modify(Path(jd) / "job.json", fn)
 
 
@@ -95,7 +95,7 @@ def _pool():
     global _findings_pool
     if _findings_pool is None:
         import multiprocessing
-        import findings_worker
+        from voyager import findings_worker
         _findings_pool = multiprocessing.get_context("spawn").Pool(1, initializer=findings_worker.low_priority,
                                                                    maxtasksperchild=1)
         import atexit
@@ -112,7 +112,7 @@ def findings_page(nd, bl):
     """What the investigation page shows of a run's findings: the first rows of each list and the totals. Only
     this is kept in the server. A large findings.json is read by the worker process; meanwhile
     {"loading": True, "size": bytes}."""
-    import findings_worker
+    from voyager import findings_worker
     fp = nd / "findings.json"
     try:
         key, size = _fkey(fp, bl)
@@ -145,8 +145,8 @@ def findings_page(nd, bl):
 
 def findings_list(slug, jid, which):
     """One whole list of a run's findings (sources, callbacks, hidden-sources, hidden-callbacks)."""
-    import blocklist
-    import findings_worker
+    from voyager import blocklist
+    from voyager import findings_worker
     check_job_id(jid)
     if which not in ("sources", "callbacks", "hidden-sources", "hidden-callbacks"):
         raise ValueError("unknown list")
@@ -220,7 +220,7 @@ def get_investigation(slug):
     jobs = [job_status(d, j.name) for j in (d / "jobs").glob("*") if j.is_dir()]
     jobs.sort(key=lambda j: (j.get("created") or "", j["id"]), reverse=True)   # newest first
     inv["jobs"] = jobs
-    import blocklist
+    from voyager import blocklist
     bl = blocklist.from_settings()
     net = []
     for j in jobs:
@@ -406,7 +406,7 @@ def impact(slug, action, jid=None, values=None, earliest=None, latest=None):
 
 
 def update_investigation(slug, **kv):
-    import jobrun
+    from voyager import jobrun
     p = inv_dir(slug) / "investigation.json"
     with jobrun.locked(p):          # two requests editing at once must not drop each other's change
         inv = _read(p, {})
@@ -440,7 +440,9 @@ def _spawn(jd):
     else:
         kw["start_new_session"] = True
         kw["preexec_fn"] = lambda: os.nice(10)
-    subprocess.Popen([sys.executable, str(ROOT / "jobrun.py"), str(jd)], **kw)
+    with open(Path(jd) / "log.txt", "ab") as log:          # a runner that cannot start says why in the job log
+        kw["stdout"] = kw["stderr"] = log
+        subprocess.Popen([sys.executable, "-m", "voyager.jobrun", str(jd)], **kw)
 
 
 def start_job(slug, jid):
@@ -532,7 +534,10 @@ def stop_job(slug, jid):
             kw["creationflags"] = 0x00000200 | 0x08000000
         else:
             kw["start_new_session"] = True
-        subprocess.Popen([sys.executable, str(ROOT / "splunk_export.py"), "delete", *sids, "--verify-minutes", "2"], **kw)
+        with open(jd / "log.txt", "ab") as log:
+            kw["stdout"] = kw["stderr"] = log
+            subprocess.Popen([sys.executable, "-m", "voyager.splunk_export", "delete", *sids, "--verify-minutes", "2"],
+                             **kw)
         logger.info(f"stop {jid}: cancelling {len(sids)} Splunk search(es)")
     return jid
 
@@ -563,7 +568,7 @@ def delete_job(slug, jid):
 
 def _alive(pid, jid=None):
     """pid is a running job runner (of job jid when given): process numbers are reused after a restart."""
-    import jobrun
+    from voyager import jobrun
     return jobrun.job_process(pid, jid)
 
 
@@ -644,7 +649,7 @@ def _common_export_args(d):
 # ------------------------------------------------------------------ module: network analysis (Payload Analyzer)
 def start_network(slug, base, extract="", fields=None, earliest=None, latest=None, chunk="1d", title="",
                   low_memory=False):
-    from network_feed import build_query
+    from voyager.network_feed import build_query
     d = inv_dir(slug)
     inv = _read(d / "investigation.json", {})
     spl = build_query(base, extract, fields)
@@ -663,7 +668,7 @@ def start_network(slug, base, extract="", fields=None, earliest=None, latest=Non
     # newest window first, each analysed as it comes; only what matters is kept (stream.db), and the analysis,
     # attack store, report and findings are rebuilt while it runs. Resume continues with the windows not done.
     steps = [
-        {"name": "Splunk stream and analysis", "argv": [PY, str(ROOT / "network_feed.py"), "stream", str(nd),
+        {"name": "Splunk stream and analysis", "argv": [PY, "-m", "voyager.network_feed", "stream", str(nd),
                                                         "--query", "@" + str(nd / "query.spl"),
                                                         f"--earliest={earliest}", f"--latest={latest}",
                                                         "--chunk", chunk] + common,
@@ -684,17 +689,17 @@ def _analysis_steps(nd, title="Attack map", low_memory=False):
     pa = ROOT / "payload_analyzer"
     return [
         # two stages streamed through a JSON Lines intermediate (pipeline loads it whole: MemoryError on big logs)
-        {"name": "Payload analysis", "argv": [PY, str(ROOT / "network_feed.py"), "analyse",
+        {"name": "Payload analysis", "argv": [PY, "-m", "voyager.network_feed", "analyse",
                                               str(_requests_path(nd)), "-o", str(nd / "analysis.json")]
                                              + (["--low-memory"] if low_memory else [])},
         # every payload and request group in a SQLite store: what the attack map and SQL queries read
-        {"name": "Attack store", "argv": [PY, str(ROOT / "attack_store.py"), "build", str(nd / "analysis.json")]},
+        {"name": "Attack store", "argv": [PY, "-m", "voyager.attack_store", "build", str(nd / "analysis.json")]},
         # the report and the map load their input whole: they get a view that fits in memory (all of a small
         # analysis); the full analysis is compressed to analysis.json.gz and the findings read all of it
-        {"name": "Report view", "argv": [PY, str(ROOT / "network_feed.py"), "view", str(nd / "analysis.json")]},
+        {"name": "Report view", "argv": [PY, "-m", "voyager.network_feed", "view", str(nd / "analysis.json")]},
         {"name": "HTML report", "argv": [PY, "-I", str(pa / "report_builder.py"), str(nd / "analysis.view.json"),
                                          "-o", str(nd / "report.html")]},
-        {"name": "Findings and credentials", "argv": [PY, str(ROOT / "network_feed.py"), "iocs",
+        {"name": "Findings and credentials", "argv": [PY, "-m", "voyager.network_feed", "iocs",
                                                              str(nd / "analysis.json"), "-o", str(nd / "findings.json")]},
     ]
 
@@ -748,8 +753,8 @@ def start_store(slug, jid, update=False):
         if (jj.get("meta") or {}).get("store") == jid and job_status(d, j.name, tail=0)["status"] in ("running", "waiting", "queued"):
             return j.name
     title = job_title(slug, jid)
-    argv = [PY, str(ROOT / "attack_store.py"), "update", str(nd / "attack.db")] if src is None \
-        else [PY, str(ROOT / "attack_store.py"), "build", str(src)]
+    argv = [PY, "-m", "voyager.attack_store", "update", str(nd / "attack.db")] if src is None \
+        else [PY, "-m", "voyager.attack_store", "build", str(src)]
     jid2 = _new_job(d, "reanalysis", f"Attack store: {title}",
                     [{"name": "Attack store" + (" update" if src is None else ""), "argv": argv}],
                     meta={"store": jid, "target": jid})
@@ -770,7 +775,7 @@ def reanalyze_network(slug, jid):
             raise RuntimeError("this run is already being processed")
     job = _read(d / "jobs" / jid / "job.json", {})
     title = job.get("title", jid)
-    steps = ([{"name": "Analysis from the stream", "argv": [PY, str(ROOT / "network_feed.py"), "refresh", str(nd)]}]
+    steps = ([{"name": "Analysis from the stream", "argv": [PY, "-m", "voyager.network_feed", "refresh", str(nd)]}]
              if stream else _analysis_steps(nd, f"Attack map · {title}", (job.get("meta") or {}).get("low_memory")))
     new = _new_job(d, "reanalysis", f"Re-analyse: {title}", steps, meta={"target": jid})
     _spawn(d / "jobs" / new)
@@ -794,7 +799,7 @@ def _build_step(d, slug, bin_min=5, group="sourcetype"):
     ed = d / "entities"
     inst = _instance(d)
     links = ["--splunk-base", inst["base"], "--locale", inst["locale"]] + (["--app", inst["app"]] if inst.get("app") else [])
-    return {"name": "Build graph", "argv": [PY, str(ROOT / "pivot_graph.py"), "build", str(ed), "-o", str(ed / "graph.html"),
+    return {"name": "Build graph", "argv": [PY, "-m", "voyager.pivot_graph", "build", str(ed), "-o", str(ed / "graph.html"),
                                             "--bin", str(bin_min), "--group", group] + links + [
                                             "--voyager-api", f"/api/inv/{slug}/entities",
                                             "--title", _read(d / "investigation.json", {}).get("name", "IOC pivot graph")]}
@@ -813,7 +818,7 @@ def start_entities(slug, values, earliest=None, latest=None, include="", max_eve
     common = _common_export_args(d)
     # all the values in one search (and one raw pull per index/sourcetype), each event tagged in Splunk with
     # the values it matches and stored once
-    argv = [PY, str(ROOT / "pivot_graph.py"), "seeds", str(ed), f"--earliest={earliest}", f"--latest={latest}",
+    argv = [PY, "-m", "voyager.pivot_graph", "seeds", str(ed), f"--earliest={earliest}", f"--latest={latest}",
             "--max-events", str(int(max_events))] + common
     if include.strip():
         argv += [f"--include={include.strip()}"]
@@ -853,7 +858,7 @@ def _graph_job(slug, kind, key, what, name, earliest, latest):
         raise ValueError(f"no {what} {name!r} for {kind}")
     earliest, latest = earliest or inv["earliest"], latest or inv.get("latest") or "now"
     run = f"{datetime.now():%Y%m%d-%H%M%S}-{os.urandom(3).hex()}"
-    argv = [PY, str(ROOT / "voyager" / "transform_job.py"), "--inv", str(d), "--run", run, "--kind", kind,
+    argv = [PY, "-m", "voyager.transform_job", "--inv", str(d), "--run", run, "--kind", kind,
             f"--earliest={earliest}", f"--latest={latest}", f"--{what}={name}"] + _common_export_args(d)
     # the value comes from the logs: after "--" a value such as "--base-search=... | delete" stays a value
     argv += ["--", key]
@@ -883,7 +888,7 @@ def start_legacy_import(slug):
     if transform_running(slug):
         raise RuntimeError("a graph job is already running in this investigation")
     steps = [{"name": "Import entity-mapper searches",
-              "argv": [PY, str(ROOT / "voyager" / "graph" / "legacy.py"), "--inv", str(d)]}]
+              "argv": [PY, "-m", "voyager.graph.legacy", "--inv", str(d)]}]
     jid = _new_job(d, "transform", "Import entity-mapper searches into the graph", steps, lock="transform",
                    meta={"legacy": True})
     _spawn(d / "jobs" / jid)
@@ -909,7 +914,7 @@ def start_structure(slug):
     words = str(s.get("shape_key_words") or "")
     post = post_args(s)
     steps = [{"name": "Analyse log structure",
-              "argv": [PY, str(ROOT / "voyager" / "sources" / "structure_job.py"), "--inv", str(d),
+              "argv": [PY, "-m", "voyager.sources.structure_job", "--inv", str(d),
                        "--data-dir", str(sources_data_dir()), f"--key-words={words}", *post]}]
     jid = _new_job(d, "structure", "Analyse log structure" + ("" if post else " (nothing is sent)"), steps,
                    lock="structure")
@@ -951,7 +956,7 @@ def start_poster():
         raise RuntimeError("pending reports are already being posted")
     d = _profiler_dir()
     d.mkdir(parents=True, exist_ok=True)
-    argv = [PY, str(ROOT / "voyager" / "sources" / "github.py"), "--data-dir", str(sources_data_dir()), *post]
+    argv = [PY, "-m", "voyager.sources.github", "--data-dir", str(sources_data_dir()), *post]
     jid = _new_job(d, "poster", "Post pending source reports", [{"name": "Post to GitHub", "argv": argv}],
                    lock="poster")
     _spawn(d / "jobs" / jid)
@@ -966,7 +971,7 @@ def start_profiler():
     inst = voyager_settings.instance(None)
     if not inst.get("base"):
         raise ValueError("no Splunk instance in Settings")
-    argv = [PY, str(ROOT / "voyager" / "sources" / "profiler.py"), "--data-dir", str(sources_data_dir()),
+    argv = [PY, "-m", "voyager.sources.profiler", "--data-dir", str(sources_data_dir()),
             "--inv-root", str(INV_ROOT), "--quota-mb", str(int(s.get("splunk_quota_mb") or 0)),
             "--refresh-days", str(s.get("profile_refresh_days") or PROFILE_REFRESH_DAYS), f"--key-words={s.get('shape_key_words') or ''}",
             "--base", inst["base"], "--locale", inst.get("locale") or "en-US", *post_args(s)]
@@ -1011,7 +1016,7 @@ def start_auth(slug):
     if not (ed / "seeds").is_dir() and not (ed / "groups").is_dir():
         raise ValueError("no entity searches yet")
     title = _read(d / "investigation.json", {}).get("name", "") or slug
-    step = {"name": "Authentication analysis", "argv": [PY, str(ROOT / "auth_analysis.py"), str(d),
+    step = {"name": "Authentication analysis", "argv": [PY, "-m", "voyager.auth_analysis", str(d),
                                                         "-o", str(ed / "auth_report.html"), "--title", f"{title}: authentication"]}
     jid = _new_job(d, "entities", "Authentication analysis", [step], lock="entities")
     _spawn(d / "jobs" / jid)

@@ -1,6 +1,6 @@
 import os
 
-from voyager_settings import env
+from voyager.voyager_settings import env
 import logging
 from pathlib import Path
 
