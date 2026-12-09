@@ -43,8 +43,8 @@ class Sampler:
     def __init__(self):
         self.metrics = {f.name: Metrics(f) for f in FAMILIES}
 
-    def add(self, raw: str, fmt: str, pairs):
-        tmpl = lazy_template(raw, fmt)
+    def add(self, raw: str, fmt: str, pairs, tmpl=None):
+        tmpl = tmpl or lazy_template(raw, fmt)
         for m in self.metrics.values():
             m.add(raw, fmt, pairs, tmpl)
 

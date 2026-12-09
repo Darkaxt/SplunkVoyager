@@ -23,9 +23,11 @@ _NON_ALNUM = re.compile(r"[^0-9a-zA-Z]+")
 _BRACKET = re.compile(r"\[([^\]]+)\]$")
 SKIP = {"", "-", "--", "n/a", "null", "none"}
 MAX_UNMAPPED = 500                       # distinct unmapped key names kept per family (more are counted)
+MAX_MEMO = 4096                          # key names remembered per family (V9 cost)
 MAX_TEMPLATES = 200                      # distinct templates of events not read (more are counted)
 
 
+@lru_cache(maxsize=4096)                 # V9: key names repeat across events and families
 def norm(key: str) -> str:
     """`Data[TargetUserName]` -> `targetusername`, `cs-uri-stem` -> `cs_uri_stem`, `http.request.method` ->
     `http_request_method`."""
@@ -53,6 +55,7 @@ class Family:
         self.text_labels = frozenset(self.text_labels | {"envelope"})
         self._map = {}
         self._names = set()
+        self._memo: dict = {}
         for canon, names in self.aliases.items():
             for n in names:
                 self._map.setdefault(norm(n), canon)
@@ -67,12 +70,17 @@ class Family:
         return label
 
     def map_key(self, key: str):
+        memo = self._memo
+        if key in memo:
+            return memo[key]
         n = norm(key)
-        if n in self._map:
-            return self._map[n]
-        if "." in key and "[" not in key:
-            return self._map.get(norm(key.rsplit(".", 1)[1]))
-        return None
+        canon = self._map.get(n)
+        if canon is None and "." in key and "[" not in key:
+            canon = self._map.get(norm(key.rsplit(".", 1)[1]))
+        if len(memo) >= MAX_MEMO:                    # V9: bounded; a source with ever-new key names starts over
+            memo.clear()
+        memo[key] = canon
+        return canon
 
     def text_fields(self, raw: str, fmt: str):
         """(label, canonical, value) read from the text of the event, for renderings without keys."""
@@ -137,6 +145,9 @@ def reading(src: dict, fam=None) -> str:
     return " + ".join((["keys"] if keys else []) + texts) or "nothing"
 
 
+_token = lru_cache(maxsize=4096)(token)  # V9: the same value is shaped once for every family
+
+
 class Metrics:
     """One family's reading of one sample: counts, value shapes and key names only (no values)."""
 
@@ -180,10 +191,13 @@ class Metrics:
                     self.templates[t_] += 1
                 else:
                     self.other_templates += 1
+        shapes, srcs = self.shapes, self.src
         for canon, v in f.items():
             self.fill[canon] += 1
-            self.shapes.setdefault(canon, Counter())[token(v)] += 1
-            self.src.setdefault(canon, Counter())[src[canon]] += 1
+            if canon not in shapes:
+                shapes[canon], srcs[canon] = Counter(), Counter()
+            shapes[canon][_token(v)] += 1
+            srcs[canon][src[canon]] += 1
         self.seconds += time.perf_counter() - t
         return ok
 
