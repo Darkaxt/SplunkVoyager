@@ -391,6 +391,14 @@ def api_reanalyze(slug, jid):
         return _err(e)
 
 
+@workbench_bp.route("/api/inv/<slug>/network/<jid>/search_again", methods=["POST"])
+def api_search_again(slug, jid):
+    try:
+        return jsonify({"status": "started", "job": wb.search_network_again(slug, jid)})
+    except (ValueError, FileNotFoundError) as e:
+        return _err(e)
+
+
 @workbench_bp.route("/api/inv/<slug>/entities", methods=["POST"])
 def api_entities(slug):
     d = _json()

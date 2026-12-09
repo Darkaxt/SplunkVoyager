@@ -141,7 +141,7 @@ each list shows how many values are hidden and, on demand, which entry hides eac
 **After updating Payload Analyzer**, *Re-analyse* on a network run rebuilds the analysis, attack store, report
 and findings from what the run kept (`stream.db`: every request group with a parameter worth analysing, with its
 counts, times and sources); Splunk isn't queried. Requests that were not kept are not stored anywhere: to look at
-them with the new analyzer, run the search again. A run made before Release 4 is re-analysed from its export as
+them with the new analyzer, use *Search again* on the run (a new run with the same search, range and windows; the old one stays). A run made before Release 4 is re-analysed from its export as
 before.
 
 **Destructive actions ask twice.** Deleting an investigation or a network run, removing a job, stopping a job,

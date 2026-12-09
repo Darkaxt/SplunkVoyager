@@ -29,7 +29,7 @@ authentication analysis needs it. An unfinished one is pulled again, newest firs
   sources' counts are dropped.
 - **Re-analyse** on a run made by this release rebuilds the analysis, attack store, report and findings from
   `stream.db`; Splunk isn't queried. Requests that were not kept are not stored anywhere, so to look at them with
-  a newer Payload Analyzer, run the search again. A run made before this release is re-analysed from its export,
+  a newer Payload Analyzer, use *Search again* on the run: it queries Splunk with the same search, range and windows as a new run. A run made before this release is re-analysed from its export,
   as before.
 - **Entity mapper and pivot graph**: each window's counts, entities, relations and sample events go into
   `entities/mapper.db` as the window arrives. The graph is built from that store, so the entity extraction that

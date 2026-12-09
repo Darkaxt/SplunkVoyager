@@ -220,5 +220,30 @@ class WorkbenchTest(unittest.TestCase):
             self.assertEqual(new["steps"][0]["argv"][2:4], ["refresh", str(d / "network" / "network-new")])
 
 
+    def test_search_again_from_provenance(self):
+        """W6: a run can query Splunk again from what started it (query, range, windows); a new run, the old one
+        stays as it is."""
+        from app.services import workbench as wb
+        root = Path(self.tmp.name, "investigations")
+        d = root / "case-1"
+        d.mkdir(parents=True)
+        (d / "investigation.json").write_text(json.dumps({"slug": "case-1", "earliest": "-7d"}))
+        with unittest.mock.patch.object(wb, "INV_ROOT", root), unittest.mock.patch.object(wb, "_spawn", lambda jd: None),                 unittest.mock.patch.object(wb, "_common_export_args", lambda d: ["--base", "https://s", "--max-jobs", "2"]):
+            first = wb.start_network("case-1", "index=web", "", {"src": "clientip"}, "-3d", "-1d", "4h", "web")
+            wb._modify_job(d / "jobs" / first, lambda j: j.update(status="done"))
+            run = next(r for r in wb.get_investigation("case-1")["network"] if r["job"] == first)
+            self.assertTrue(run["can_search_again"])
+            again = wb.search_network_again("case-1", first)
+            self.assertNotEqual(again, first)
+            a, b = (json.loads((d / "jobs" / j / "job.json").read_text()) for j in (first, again))
+            self.assertEqual(b["meta"]["spl"], a["meta"]["spl"])
+            argv = b["steps"][0]["argv"]
+            self.assertIn("--earliest=-3d", argv)
+            self.assertIn("--latest=-1d", argv)
+            self.assertEqual(argv[argv.index("--chunk") + 1], "4h")
+            self.assertEqual((d / "network" / again / "query.spl").read_text(), a["meta"]["spl"])
+            self.assertTrue((d / "network" / first).is_dir())
+
+
 if __name__ == "__main__":
     unittest.main()

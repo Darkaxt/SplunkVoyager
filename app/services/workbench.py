@@ -235,6 +235,8 @@ def get_investigation(slug):
         net.append({"job": j["id"], "title": j["title"], "status": "reanalysing" if busy else j["status"],
                     "can_reanalyse": (_requests_path(nd).is_file() or (nd / "stream.db").is_file()) and not busy
                                      and j["status"] not in ("running", "waiting", "queued"),
+                    "can_search_again": bool((_read(d / "jobs" / j["id"] / "job.json", {}).get("meta") or {}).get("base"))
+                                        and j["status"] not in ("running", "waiting", "queued"),
                     "report": (nd / "report.html").is_file() and f"network/{j['id']}/report.html",
                     "map": (nd / "attack_map.html").is_file() and f"network/{j['id']}/attack_map.html",
                     "map_url": ((nd / "attack.db").is_file() or (nd / "analysis.json").is_file()
@@ -776,6 +778,18 @@ def reanalyze_network(slug, jid):
     new = _new_job(d, "reanalysis", f"Re-analyse: {title}", steps, meta={"target": jid})
     _spawn(d / "jobs" / new)
     return new
+
+
+def search_network_again(slug, jid):
+    """W6: query Splunk again from the run's provenance (search, field names, range, window size) as a new run;
+    the run it came from stays as it is."""
+    job = _read(inv_dir(slug) / "jobs" / jid / "job.json", {})
+    m = job.get("meta") or {}
+    if job.get("kind") != "network" or not m.get("base"):
+        raise ValueError("this run does not record the search that started it")
+    return start_network(slug, m["base"], m.get("extract") or "", m.get("fields") or {}, m.get("earliest"),
+                         m.get("latest"), m.get("chunk") or "1d", f"{job.get('title', jid)} (searched again)",
+                         bool(m.get("low_memory")))
 
 
 # ------------------------------------------------------------------ module: entity evolution mapper (pivot graph)
