@@ -1,0 +1,48 @@
+12/08/2026 10:00:01 AM
+LogName=Security
+EventCode=4624
+EventType=0
+ComputerName=web01.corp.example
+SourceName=Microsoft Windows security auditing.
+Type=Information
+Keywords=Audit Success
+Message=An account was successfully logged on.
+
+Subject:
+	Security ID:		S-1-5-18
+	Account Name:		WEB01$
+	Account Domain:		CORP
+
+Logon Information:
+	Logon Type:		10
+
+New Logon:
+	Security ID:		S-1-5-21-1-2-3-1105
+	Account Name:		svc_web
+	Account Domain:		CORP
+
+Network Information:
+	Workstation Name:	KALI
+	Source Network Address:	203.0.113.66
+	Source Port:		50211
+
+Detailed Authentication Information:
+	Authentication Package:	Negotiate
+%%
+12/08/2026 10:00:02 AM
+LogName=Security
+EventCode=4769
+ComputerName=dc01.corp.example
+Message=A Kerberos service ticket was requested.
+
+Account Information:
+	Account Name:		svc_web@CORP.EXAMPLE
+
+Service Information:
+	Service Name:		MSSQLSvc01
+
+Network Information:
+	Client Address:		::ffff:203.0.113.66
+
+Additional Information:
+	Ticket Encryption Type:	0x17

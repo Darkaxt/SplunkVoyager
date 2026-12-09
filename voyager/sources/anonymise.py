@@ -48,7 +48,26 @@ word words none up to kept are traffic counts
 parsed whole with outside template templates only first each free replaced by their lengths dropped masked
 joined its number samples withheld leak check found in it more shown body would pass github character limit
 other past counted header after
+parser metrics family families recognised partly read chosen detection owner bound scores mapped filled from
+time ms reading readings combined log request iis http windows network id not keys
 """.split()) | STOPWORDS
+
+
+def _family_words() -> frozenset:
+    """The families' own vocabulary (field names, text-reading labels): code constants, never data."""
+    from voyager import families
+    from voyager.families import windows
+    words = set()
+    for fam in families.FAMILIES:
+        for f in fam.fields:
+            words.update(segments(f))
+    for sec, label in windows._CLASSIC:
+        for part in (sec or "", label):
+            words.update(w.lower() for w in re.findall(r"[A-Za-z]+", part))
+    return frozenset(words)
+
+
+TEMPLATE_WORDS = TEMPLATE_WORDS | _family_words()
 
 
 def _says_values(splunk_says) -> set:
@@ -215,6 +234,8 @@ def render(pseudonym: str, profile: dict, splunk_says: dict | None, values, name
     def fence(text):
         return text.replace("~~~", "~ ~ ~")
 
+    _parser_metrics(profile, events, add, fits, fence, name_of, shown, banned, nms)
+
     samples = profile.get("samples") or []
     if samples:                                                         # K3
         add(["", "### Samples", "", f"The first {len(samples)} events of the sample, values replaced by their shape."])
@@ -255,6 +276,80 @@ def render(pseudonym: str, profile: dict, splunk_says: dict | None, values, name
             add(["", f"{over} more templates ({over_n} events) not shown: the body would pass GitHub's "
                      "65,536-character limit."])
     return "\n".join(out) + "\n"
+
+
+def _parser_metrics(profile, events, add, fits, fence, name_of, shown, banned, nms):
+    """L3: how the chosen family's parser read the sample: counts, value shapes, key names (as K2 shows them) and
+    the family's own labels; templates of the events it did not read. No values."""
+    from voyager import families
+    fam, fams = profile.get("family"), profile.get("families") or {}
+    if not fam or not fams:
+        return
+    read = max(int(d.get("events") or 0) for d in fams.values())
+    over = f" over the first {read:,} events" if read < events else ""
+    scores = "Scores: " + ", ".join(f"{n} {round(s * 100)}%" for n, s in fam.get("scores") or []) + "."
+    lines = ["", "### Parser metrics", ""]
+    name = fam.get("name")
+    m = fams.get(name) if name else None
+    if not m:
+        add(lines + [f"Family: unknown. No family recognised at least half of the events{over}. {scores}"])
+        return
+    impl = families.get(name)
+    n, rec = int(m.get("events") or 0), int(m.get("recognised") or 0)
+    pct = round(100 * rec / n) if n else 0
+    lines += [f"Family: {name} (parser {name} v{m.get('version')}), chosen by "
+              f"{'the owner' if fam.get('bound') else 'detection'}: {rec} of {n} events recognised ({pct}%){over}. "
+              + scores,
+              f"Read: {rec} recognised, {m.get('partly', 0)} partly, {n - rec - int(m.get('partly') or 0)} not read.",
+              "Readings: " + (", ".join(f"{r} {c}" for r, c in sorted((m.get("readings") or {}).items(),
+                                                                       key=lambda kv: (-kv[1], kv[0]))) or "none")
+              + ".",
+              f"Parse time: {1e6 * float(m.get('seconds') or 0) / max(n, 1):.2f} ms per 1,000 events.",
+              "", "| Field | Filled | Value shapes | From |", "| --- | --- | --- | --- |"]
+
+    def src_name(s, c):
+        if s.startswith("text: "):
+            return s if impl is not None and s[6:] in impl.text_labels else "text: (other)"
+        if impl is not None and impl.alias(s) and s not in banned and not _found(f"`{s}`", banned.values, nms):
+            return f"`{s}`"
+        return name_of(s, c)
+
+    fill, shapes, src = m.get("fill") or {}, m.get("shapes") or {}, m.get("src") or {}
+    for canon in (impl.fields if impl else sorted(fill)):
+        frm = ", ".join(f"{src_name(s, c)} {c}" for s, c in sorted((src.get(canon) or {}).items(),
+                                                                  key=lambda kv: (-kv[1], kv[0])))
+        lines.append(f"| {canon} | {fill.get(canon, 0)} | {_shapes(shapes.get(canon) or {})} | {frm} |")
+    unm = sorted((m.get("unmapped") or {}).items(), key=lambda kv: (-kv[1], kv[0]))
+    lines += ["", "Keys not mapped (in recognised events): "
+              + (", ".join(f"{name_of(k, c)} {c}" for k, c in unm) or "none")
+              + (f"; {m['other_unmapped']} more past the first {len(unm)}" if m.get("other_unmapped") else "") + "."]
+    types = sorted((m.get("types") or {}).items(), key=lambda kv: (-kv[1], kv[0]))
+    if types:
+        lines += ["", "| Event ID | Events |", "| --- | --- |"] + [f"| {t} | {c} |" for t, c in types]
+    add(lines)
+    tl: Counter = Counter()
+    for ps, c in m.get("templates") or []:
+        tl[fence("".join(x for _, x in normalize([shown(kind, x) for kind, x in ps])))] += c
+    if tl:
+        add(["", "Templates of the events not recognised (key=value, syslog and free text), with their number of "
+                 "events:", "", "~~~"])
+        held = held_n = over_t = over_n = 0
+        for line, c in sorted(tl.items(), key=lambda kv: (-kv[1], kv[0])):
+            row = f"{c}\t{line}"
+            if _found(line, banned.values, nms):
+                held, held_n = held + 1, held_n + c
+            elif over_t or not fits(row + "\n~~~"):
+                over_t, over_n = over_t + 1, over_n + c
+            else:
+                add([row])
+        add(["~~~"])
+        if m.get("other_templates"):
+            add(["", f"Other templates: {m['other_templates']} events past the first {len(tl)}, counted only."])
+        if held:
+            add(["", f"{held} templates ({held_n} events) withheld: the leak check found a sample value or name in them."])
+        if over_t:
+            add(["", f"{over_t} more templates ({over_n} events) not shown: the body would pass GitHub's "
+                     "65,536-character limit."])
 
 
 # Separators for the leak check: whitespace, pipes, backticks, and the shape tokens the renderer writes (exactly

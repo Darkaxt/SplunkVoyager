@@ -13,6 +13,7 @@ import time
 from pathlib import Path
 
 from voyager.sources import github, saved
+from voyager import families
 from voyager.sources.anonymise import Blocked, ValueSet, anonymised_body
 from voyager.sources.shape import Profile
 from voyager.sources.store import open_sources, shape_hash
@@ -25,6 +26,7 @@ def main(argv=None, log=print):
     ap.add_argument("--inv", required=True)
     ap.add_argument("--data-dir", required=True)
     ap.add_argument("--key-words", default="", help="the owner's extra generic key words (shape_key_words)")
+    ap.add_argument("--families", default="", help="the owner's source families (source_families: st-x=http)")
     github.add_post_args(ap)
     a = ap.parse_args(argv)
     extra = set(a.key_words.lower().split())
@@ -59,7 +61,7 @@ def main(argv=None, log=print):
         try:
             for st, p in sorted(profiles.items()):
                 ps = store.pseudonym("sourcetype", st)
-                prof = p.to_dict()
+                prof = families.bind(p.to_dict(), families.parse_bindings(a.families).get(ps))
                 if st in per_shape:                       # Stage 4.3 pulls keep a few events per shape, not all
                     prof["per_shape"] = True
                 try:

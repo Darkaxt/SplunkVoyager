@@ -369,6 +369,7 @@ class Profile:
         self.lines_min = self.lines_max = None
         self._lengths: list[int] = []
         self._rng = random.Random(0)
+        self._sampler = None                          # L1-L3: the family parsers, over the first MAX_EVENTS
 
     def add(self, event: dict) -> list[tuple[str, str]]:
         """Account one event; returns its (key, value) pairs so callers can keep values for the leak check."""
@@ -387,6 +388,11 @@ class Profile:
         else:
             pairs, state = fields(raw, fmt), _parse_state(s, fmt)
         self.parse[f"{fmt}:{state}"] += 1
+        from voyager import families
+        if self.events <= families.MAX_EVENTS:
+            if self._sampler is None:
+                self._sampler = families.Sampler()
+            self._sampler.add(s, fmt, pairs)
         if len(self.samples) < self.SAMPLES:
             self.samples.append(pieces(s, fmt == "xml"))
         if fmt in ("kv", "syslog", "text"):
@@ -439,4 +445,5 @@ class Profile:
             "length": {"min": self.len_min or 0, "p50": pct(0.5), "p95": pct(0.95), "max": self.len_max or 0},
             "timestamps": dict(self.timestamps),
             "lines": {"min": self.lines_min or 0, "max": self.lines_max or 0},
+            "families": self._sampler.to_dict() if self._sampler else {},
         }

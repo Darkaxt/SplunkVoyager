@@ -1,0 +1,182 @@
+"""L1-L3: a source family (http, windows, network) reads an event into canonical fields, says whether it recognised
+it, and its Metrics say how well it read a sample: the feedback that goes into the source's shapes issue.
+
+A family is told from what its parser reads, not from Splunk's fields: the share of a sample's events whose core
+fields the parser fills. One family can be written in very different ways (key=value with any of many key names,
+JSON, XML, a request line, an IIS line, classic multi-line Windows text): the alias lists and text readers cover
+the renderings, and the metrics say per field which key or text reading filled it, so a variant the parser misses
+shows in the issue as unmapped keys, empty fields and templates of the events not read.
+"""
+from __future__ import annotations
+
+import json
+import re
+import time
+from collections import Counter
+
+from voyager.sources.shape import template, token
+
+_NON_ALNUM = re.compile(r"[^0-9a-zA-Z]+")
+_BRACKET = re.compile(r"\[([^\]]+)\]$")
+SKIP = {"", "-", "--", "n/a", "null", "none"}
+MAX_UNMAPPED = 500                       # distinct unmapped key names kept per family (more are counted)
+MAX_TEMPLATES = 200                      # distinct templates of events not read (more are counted)
+
+
+def norm(key: str) -> str:
+    """`Data[TargetUserName]` -> `targetusername`, `cs-uri-stem` -> `cs_uri_stem`, `http.request.method` ->
+    `http_request_method`."""
+    m = _BRACKET.search(key)
+    k = m.group(1) if m else key
+    return _NON_ALNUM.sub("_", k).strip("_").lower()
+
+
+def clean(v) -> str:
+    v = str(v).strip()
+    if len(v) >= 2 and v[0] == v[-1] and v[0] in "'\"":
+        v = v[1:-1].strip()
+    return v
+
+
+class Family:
+    name = ""
+    version = 1
+    fields: tuple = ()                   # canonical field names, in report order
+    aliases: dict = {}                   # canonical -> key names (normalised by norm)
+    text_labels: frozenset = frozenset()  # the labels text_fields may give (code constants)
+
+    def __init__(self):
+        self._map = {}
+        self._names = set()
+        for canon, names in self.aliases.items():
+            for n in names:
+                self._map.setdefault(norm(n), canon)
+                self._names.add(n.lower())
+
+    def alias(self, key: str) -> bool:
+        """The key is one of the parser's alias names as written (any case): public code, shown by name."""
+        return key.lower() in self._names
+
+    def reading_kind(self, label: str) -> str:
+        """The kind of text reading a label belongs to (one line of "Readings")."""
+        return label
+
+    def map_key(self, key: str):
+        n = norm(key)
+        if n in self._map:
+            return self._map[n]
+        if "." in key and "[" not in key:
+            return self._map.get(norm(key.rsplit(".", 1)[1]))
+        return None
+
+    def text_fields(self, raw: str, fmt: str):
+        """(label, canonical, value) read from the text of the event, for renderings without keys."""
+        return ()
+
+    def parse(self, raw: str, fmt: str, pairs) -> tuple[dict, dict, list]:
+        """fields {canonical: value}, src {canonical: source key or "text: label"}, unmapped [keys]."""
+        f, src, unmapped = {}, {}, []
+        for k, v in pairs:
+            canon = self.map_key(k)
+            if canon is None:
+                unmapped.append(k)
+                continue
+            v = clean(v)
+            if canon not in f and v.lower() not in SKIP:
+                f[canon], src[canon] = v, k
+        for label, canon, v in self.text_fields(raw, fmt):
+            v = clean(v)
+            if canon not in f and v.lower() not in SKIP:
+                f[canon], src[canon] = v, f"text: {label}"
+        return f, src, unmapped
+
+    def recognised(self, f: dict) -> bool:
+        raise NotImplementedError
+
+    def event_type(self, f: dict):
+        return None
+
+    def facts(self, f: dict) -> list:
+        """L2: (kind, value, relation, kind, value) facts of one event, for the graph (wired in Stage 11)."""
+        return []
+
+
+def reading(src: dict, fam=None) -> str:
+    """How an event was read: `keys`, or the kinds of text reading that filled fields (`keys + text: request
+    line`), as the family names them."""
+    kind = fam.reading_kind if fam is not None else (lambda label: label)
+    texts = sorted({"text: " + kind(s[6:]) for s in src.values() if s.startswith("text: ")})
+    keys = any(not s.startswith("text: ") for s in src.values())
+    return " + ".join((["keys"] if keys else []) + texts) or "nothing"
+
+
+class Metrics:
+    """One family's reading of one sample: counts, value shapes and key names only (no values)."""
+
+    def __init__(self, family: Family):
+        self.fam = family
+        self.events = self.recognised = self.partly = 0
+        self.fill: Counter = Counter()
+        self.shapes: dict = {}
+        self.src: dict = {}
+        self.readings: Counter = Counter()
+        self.unmapped: Counter = Counter()
+        self.other_unmapped = 0
+        self.types: Counter = Counter()
+        self.templates: Counter = Counter()
+        self.other_templates = 0
+        self.seconds = 0.0
+
+    def add(self, raw: str, fmt: str, pairs, tmpl):
+        t = time.perf_counter()
+        f, src, unmapped = self.fam.parse(raw, fmt, pairs)
+        ok = self.fam.recognised(f)
+        self.events += 1
+        if ok:
+            self.recognised += 1
+            self.readings[reading(src, self.fam)] += 1
+            et = self.fam.event_type(f)
+            if et is not None:
+                self.types[et] += 1
+            for k in set(unmapped):
+                if k in self.unmapped or len(self.unmapped) < MAX_UNMAPPED:
+                    self.unmapped[k] += 1
+                else:
+                    self.other_unmapped += 1
+        else:
+            if any(k != "time" for k in f):          # a timestamp alone says nothing about the family
+                self.partly += 1
+            t_ = tmpl()
+            if t_ is not None:
+                if t_ in self.templates or len(self.templates) < MAX_TEMPLATES:
+                    self.templates[t_] += 1
+                else:
+                    self.other_templates += 1
+        for canon, v in f.items():
+            self.fill[canon] += 1
+            self.shapes.setdefault(canon, Counter())[token(v)] += 1
+            self.src.setdefault(canon, Counter())[src[canon]] += 1
+        self.seconds += time.perf_counter() - t
+        return ok
+
+    def to_dict(self) -> dict:
+        return {"version": self.fam.version, "events": self.events, "recognised": self.recognised,
+                "partly": self.partly, "fill": dict(self.fill),
+                "shapes": {k: dict(v) for k, v in self.shapes.items()},
+                "src": {k: dict(v) for k, v in self.src.items()}, "readings": dict(self.readings),
+                "unmapped": dict(self.unmapped), "other_unmapped": self.other_unmapped,
+                "types": dict(self.types),
+                "templates": [[json.loads(t), n] for t, n in
+                              sorted(self.templates.items(), key=lambda kv: (-kv[1], kv[0]))],
+                "other_templates": self.other_templates, "seconds": round(self.seconds, 6)}
+
+
+def lazy_template(s: str, fmt: str):
+    """The event's template as json, computed once and only if a family did not read the event."""
+    memo = []
+
+    def get():
+        if not memo:
+            memo.append(json.dumps(template(s, fmt)) if fmt in ("kv", "syslog", "text") else None)
+        return memo[0]
+    return get

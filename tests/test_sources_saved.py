@@ -187,6 +187,7 @@ class StructureRoutesTest(unittest.TestCase):
         argv = job["steps"][0]["argv"]
         self.assertEqual(argv[1:3], ["-m", "voyager.sources.structure_job"])
         self.assertEqual(argv[argv.index("--data-dir") + 1], str(Path(self.tmp.name)))
+        self.assertIn("--families=", argv)
         self.assertEqual(self.c().post(f"/api/inv/{self.inv}/structure").status_code, 409)   # one at a time
 
     def test_outbox_api_has_no_secrets_or_names(self):

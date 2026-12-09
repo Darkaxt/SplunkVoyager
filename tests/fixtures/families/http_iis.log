@@ -1,0 +1,2 @@
+2026-12-08 10:00:01 192.0.2.10 GET /default.aspx id=3 443 - 203.0.113.9 Mozilla/5.0+(Windows+NT+10.0) - 200 0 0 46
+2026-12-08 10:00:02 192.0.2.10 POST /api/upload.aspx - 443 CORP\jdoe 203.0.113.10 curl/8.4.0 https://intra.example.com/ 201 0 0 120

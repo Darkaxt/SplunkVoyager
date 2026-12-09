@@ -24,6 +24,7 @@ from voyager import progress
 from voyager import pull
 from voyager.common import spl_quote
 from voyager.sources import github
+from voyager import families
 from voyager.sources.anonymise import Blocked, ValueSet, anonymised_body
 from voyager.sources.shape import Profile
 from voyager.sources.store import open_sources, shape_hash
@@ -48,6 +49,7 @@ def parse(argv=None):
     ap.add_argument("--quota-mb", type=int, default=0, help="Splunk search-disk margin, passed to the exporter")
     ap.add_argument("--refresh-days", type=float, default=7)
     ap.add_argument("--key-words", default="", help="the owner's extra generic key words (shape_key_words)")
+    ap.add_argument("--families", default="", help="the owner's source families (source_families: st-x=http)")
     github.add_post_args(ap)
     ap.add_argument("--base")
     ap.add_argument("--locale")
@@ -159,7 +161,7 @@ def profile_one(a, work, store, sourcetype, names, extra, log):
         if not search(a, work, summary_spl(sourcetype), take_summary, log):
             return "failed"
         ps = store.pseudonym("sourcetype", sourcetype)
-        d = prof.to_dict()
+        d = families.bind(prof.to_dict(), families.parse_bindings(a.families).get(ps))
         try:
             body, status, reason = anonymised_body(ps, d, says, values, names, extra), "pending", ""
         except Blocked as b:
@@ -197,7 +199,7 @@ def main(argv=None, log=print):
         store.set_meta("inventory_at", str(time.time()))
         unparsed = unparsed_sourcetypes(a.inv_root)
         order = sorted(inventory, key=lambda s: (s not in unparsed, -unparsed.get(s, 0), -inventory[s], s))
-        recent = store.profiled_since(time.time() - a.refresh_days * 86400)
+        recent = store.profiled_since(time.time() - a.refresh_days * 86400, families.versions())
         todo = [s for s in order if store.pseudonym("sourcetype", s) not in recent]
         log(f"{len(inventory)} sourcetypes, {len(inventory) - len(todo)} profiled recently, {len(todo)} to profile")
         counts: dict = {}

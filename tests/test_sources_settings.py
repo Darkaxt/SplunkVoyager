@@ -134,6 +134,7 @@ class SettingsRoutesTest(unittest.TestCase):
         self.assertIn("Source reporting", page)
         self.assertNotIn("reviewed", page)                  # there is no review step: say what posting does
         self.assertIn("every pending report is posted", page)
+        self.assertNotIn('id="sr-families"', page)       # parsers are fixed from the metrics, not by the owner
         c.post("/api/settings/secret", json={"name": "github_token", "value": ""})       # empty clears
         self.assertEqual(c.get("/api/settings").get_json()["secrets"]["github_token"], False)
         self.assertEqual(c.post("/api/settings/secret", json={"name": "other", "value": "x"}).status_code, 400)
@@ -146,6 +147,8 @@ class SettingsRoutesTest(unittest.TestCase):
         self.assertEqual(s["profile_refresh_days"], 1)
         self.assertIs(s["posting_enabled"], True)
         self.assertEqual(s["shape_key_words"], "foo bar")
+        s = self.vs.save({"source_families": " st-0123456789=http junk st-abcdefabcd=nope st-1111111111=windows "})
+        self.assertEqual(s["source_families"], "st-0123456789=http st-1111111111=windows")      # L1 bindings
         for bad in ({"source_repo": "not a repo"}, {"proxy_url": "proxy.example:8080"}):
             with self.assertRaises(ValueError):
                 self.vs.save(bad)
