@@ -86,6 +86,50 @@ class AuthStoreTest(unittest.TestCase):
         self.assertEqual(len(list(ms.auth_events(self.cdir))), 800)
 
 
+class RemovalTest(unittest.TestCase):
+    """Values searched alone share events; removing one and pulling it again keeps working (review C1, I1)."""
+    VA, VB = "203.0.113.50", "10.9.9.9"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.cdir = Path(self.tmp.name, "entities")
+        self.cdir.mkdir()
+        (self.cdir / "case.json").write_text(json.dumps({"seeds": [
+            {"value": self.VA, "slug": "01_a", "earliest": "-7d", "latest": "now"},
+            {"value": self.VB, "slug": "02_b", "earliest": "-7d", "latest": "now"}]}))
+
+    def pull(self, slug, rows, idx="net", st="fw:traffic"):
+        from voyager import mapper_store as ms
+        folder = self.cdir / "seeds" / slug / "raw" / f"{idx}__{st.replace(':', '_')}"
+        folder.mkdir(parents=True, exist_ok=True)
+        sink = ms.raw_sink(self.cdir, folder, {"index": idx, "sourcetype": st})
+        try:
+            w = {"n": 1, "earliest": 0, "latest": 1}
+            sink.begin(w)
+            sink.rows(rows)
+            sink.commit(w, len(rows))
+        finally:
+            sink.close()
+
+    def both(self, h):
+        return {"_time": f"2026-10-21T{h:02d}:07:00.000+00:00", "host": "fw-01", "sourcetype": "fw:traffic",
+                "index": "net", "_raw": f"src={self.VA} dst={self.VB} dport={1000 + h}"}
+
+    def test_value_pulled_again_after_removal(self):
+        import sqlite3
+        from voyager import mapper_store as ms
+        self.pull("01_a", [self.both(1), self.both(2)])
+        self.pull("02_b", [self.both(3), self.both(4), self.both(5)])
+        ms.drop(self.cdir, "seeds/01_a")
+        self.pull("01_a", [self.both(1), self.both(2)])
+        con = sqlite3.connect(self.cdir / "mapper.db")
+        try:
+            self.assertEqual(con.execute("SELECT count(*) FROM co_sample").fetchone()[0], 5)
+        finally:
+            con.close()
+
+
 class KindTest(unittest.TestCase):
     def test_kind_of_matches_the_patterns(self):
         import auth_samples as asm

@@ -352,10 +352,12 @@ class RawSink(_Sink):
             con.executemany("INSERT INTO co_bin VALUES (?,?,?,?,?,?) ON CONFLICT (a, b, run, tag, bin) "
                             "DO UPDATE SET n = n + excluded.n", [(a, c, run, tg, b, x) for b, x in bins.items()])
         for (a, c), lst in self.co_cand.items():
-            have = con.execute("SELECT count(*) FROM co_sample WHERE a = ? AND b = ?", (a, c)).fetchone()[0]
+            # numbered after the highest kept: a removed pull leaves gaps, so the count is not the next number
+            have, nxt = con.execute("SELECT count(*), coalesce(max(i) + 1, 0) FROM co_sample WHERE a = ? AND b = ?",
+                                    (a, c)).fetchone()
             for i, (h, t) in enumerate(lst[:max(0, CO_SAMPLES - have)]):
                 con.execute("INSERT INTO co_sample VALUES (?,?,?,?,?,?,?,?)",
-                            (a, c, have + i, run, t, self._ev(h), self.idx, self.st))
+                            (a, c, nxt + i, run, t, self._ev(h), self.idx, self.st))
         con.executemany("INSERT INTO auth_stat VALUES (?,?,?) ON CONFLICT (run, k) DO UPDATE SET n = n + excluded.n",
                         [(run, k, n) for k, n in self.astat.items()])
         con.executemany("INSERT INTO auth_cov VALUES (?,?,?,?) ON CONFLICT (run, st) DO UPDATE SET "
