@@ -1,0 +1,2 @@
+Dec  9 10:00:11 203.0.113.7 1 2026-12-09T10:00:10Z node.example.org hostd 800 - - Account updated user=asmith
+<15>1 2026-12-09T10:00:11Z node.example.org nodeagent 801 - - Authenticated user svc_web from 198.51.100.8

@@ -1,0 +1,2 @@
+date-time=2026-12-09T10:02:00Z client-ip=192.0.2.12 server-ip=198.51.100.20 event-id=RECEIVE source=SMTP sender-address=asmith@example.org recipient-address=jdoe@corp.example message-id="<msg5@example.org>" total-bytes=1024 message-subject="Hello"
+{"date_time": "2026-12-09T10:02:01Z", "client_ip": "192.0.2.13", "event_id": "SEND", "sender_address": "svc_web@corp.example", "recipient_address": "bsmith@example.com", "message_id": "<msg6@corp.example>", "total_bytes": 512}

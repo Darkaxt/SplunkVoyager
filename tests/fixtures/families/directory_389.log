@@ -1,0 +1,8 @@
+2026-12-08T10:00:01Z ldap.example.org ns-slapd[123]: conn=41 fd=8 slot=8 connection from IP=192.0.2.10 (IP=198.51.100.11:389)
+2026-12-08T10:00:02Z ldap.example.org ns-slapd[123]: conn=41 op=0 BIND dn="uid=jdoe,dc=example,dc=org" method=128
+2026-12-08T10:00:03Z ldap.example.org ns-slapd[123]: conn=41 op=1 SRCH base="ou=People,dc=example,dc=org" scope=2 filter="(uid=jdoe)" attrs="uid mail"
+2026-12-08T10:00:04Z ldap.example.org ns-slapd[123]: conn=41 op=1 RESULT err=0 tag=101 nentries=3 etime=0.001
+2026-12-08T10:00:05Z ldap.example.org ns-slapd[123]: conn=41 op=2 SRCH attr=uid mail displayName
+2026-12-08T10:00:06Z ldap.example.org ns-slapd[123]: conn=41 fd=8 closed
+2026-12-08T10:00:07Z ldap.example.org ns-slapd[123]: conn=42 fd=9 TLS1.3 tls_ssf=256 ssf=256 tls_proto=TLS1.3
+[08/Dec/2026:10:00:08.001 +0000] conn=42 op=0 BIND dn="uid=asmith,dc=example,dc=org" method=128

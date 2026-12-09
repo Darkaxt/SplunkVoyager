@@ -1,0 +1,3 @@
+12/09/2026 10:00:01.23 	w3wp.exe (0x1A2C)                       	0x0F10	SharePoint Foundation         	Topology                      	aj1kx	Medium  	Lookup of configuration item completed for site collection	6f708192-aaaa-4bbb-8ccc-ddddeeeeffff
+12/09/2026 10:00:02.40 	w3wp.exe (0x1A2C)                       	0x0F10	SharePoint Server Search      	Query                         	ac3jn	High    	Query Duration: query 0.25, connection 0.02 for request on server app01.example.org	6f708192-aaaa-4bbb-8ccc-ddddeeeeffff
+12/09/2026 10:00:03.05 	OWSTIMER.EXE (0x0B44)                   	0x1D20	SharePoint Foundation         	Database                      	5586	Unexpected	Unknown SQL Exception 53 occurred on server db01.example.org	7a809103-bbbb-4ccc-8ddd-eeeeffff0000

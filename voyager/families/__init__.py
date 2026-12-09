@@ -6,14 +6,19 @@ from __future__ import annotations
 import re
 
 from voyager.families.base import Family, Metrics, lazy_template, norm  # noqa: F401
+from voyager.families.app import App
+from voyager.families.directory import Directory
 from voyager.families.http import Http
+from voyager.families.mail import Mail
 from voyager.families.network import Network
+from voyager.families.unix import Unix
 from voyager.families.windows import Windows
 from voyager.sources.shape import detect_format, fields
 
-FAMILIES: tuple[Family, ...] = (Http(), Windows(), Network())
+FAMILIES: tuple[Family, ...] = (Http(), Directory(), Windows(), Mail(), Network(), Unix(), App())   # V6: app is last; V5: directory before windows (1644)
 THRESHOLD = 0.5
 MAX_EVENTS = 10_000                      # events per profile the parsers read (C: cost at scale), stated in reports
+_ORDER = {f.name: i for i, f in enumerate(FAMILIES)}   # a tie goes to the family listed first
 _BINDING = re.compile(r"^(st-[0-9a-f]{10})=([a-z]+)$")
 
 
@@ -39,8 +44,8 @@ class Sampler:
     def __init__(self):
         self.metrics = {f.name: Metrics(f) for f in FAMILIES}
 
-    def add(self, raw: str, fmt: str, pairs):
-        tmpl = lazy_template(raw, fmt)
+    def add(self, raw: str, fmt: str, pairs, tmpl=None):
+        tmpl = tmpl or lazy_template(raw, fmt)
         for m in self.metrics.values():
             m.add(raw, fmt, pairs, tmpl)
 
@@ -50,7 +55,7 @@ class Sampler:
 
 def choose(fams: dict, bound=None) -> dict:
     scores = sorted(([n, round(d["recognised"] / d["events"], 4) if d.get("events") else 0.0]
-                     for n, d in (fams or {}).items()), key=lambda s: (-s[1], s[0]))
+                     for n, d in (fams or {}).items()), key=lambda s: (-s[1], _ORDER.get(s[0], len(_ORDER)), s[0]))
     if bound and get(bound):
         name, by = bound, True
     elif scores and scores[0][1] >= THRESHOLD:
@@ -67,14 +72,24 @@ def bind(profile: dict, bound=None) -> dict:
     return profile
 
 
-def recognises(event: dict, family: str | None = None):
-    """L5: the name of the family parser that recognises this event (only `family` when given), else None."""
+def read(event: dict, family: str | None = None):
+    """L5/V8: (family, fields) of the first family parser that recognises this event (only `family` when given),
+    else (None, None)."""
     raw = str(event.get("_raw") or "").strip()
     if not raw:
-        return None
+        return None, None
     fmt = detect_format(raw)
     pairs = fields(raw, fmt)
     for f in FAMILIES if family is None else [get(family)]:
-        if f is not None and f.recognised(f.parse(raw, fmt, pairs)[0]):
-            return f.name
-    return None
+        if f is None:
+            continue
+        got = f.parse(raw, fmt, pairs)[0]
+        if f.recognised(got):
+            return f, got
+    return None, None
+
+
+def recognises(event: dict, family: str | None = None):
+    """L5: the name of the family parser that recognises this event (only `family` when given), else None."""
+    f = read(event, family)[0]
+    return f.name if f is not None else None

@@ -1,0 +1,5 @@
+192.0.2.1 1 2026-12-09T10:00:00.123456Z 192.0.2.2 uaa rs2 - [instance@1000 director="" deployment="cf" group="" az="z1" id="6f708192-aaaa-4bbb-8ccc-ddddeeeeffff"] [2026-12-09T10:00:00.123456Z] uaa - 7 [http-nio-8080-exec-5] .... INFO --- Audit: ClientAuthenticationSuccess ('Client authentication success'): principal=cf, origin=[remoteAddress=192.0.2.30, clientId=cf], identityZoneId=[uaa]
+%%
+192.0.2.1 1 2026-12-09T10:00:00.123456Z 192.0.2.2 uaa rs2 - [instance@1000 director="" deployment="cf" group="" az="z1" id="6f708192-aaaa-4bbb-8ccc-ddddeeeeffff"] [2026-12-09T10:00:01.123456Z] uaa - 7 [http-nio-8080-exec-6] .... WARN --- Audit: UserAuthenticationFailure ('jdoe'): principal=4f1e2d3c, origin=[remoteAddress=203.0.113.8, sessionId=<SESSION>], identityZoneId=[uaa]
+%%
+192.0.2.1 1 2026-12-09T10:00:00.123456Z 192.0.2.2 uaa rs2 - [instance@1000 director="" deployment="cf" group="" az="z1" id="6f708192-aaaa-4bbb-8ccc-ddddeeeeffff"] I, [2026-12-09T10:00:02.123456 #12] [] INFO -- runner: job|a|b|done|/var/vcap/x

@@ -1,0 +1,7 @@
+2026-12-09T10:00:00.123Z info hostd[2099] [ctx@1000 sub=Vimsvc.TaskManager opID=ab12cd34 sid=5a6b7c8d user=svc-admin] Task Created
+%%
+2026-12-09T10:00:01.123Z Wa(164) hostd[2099]: [ctx@1000 sub=Default] Session limit near
+%%
+Dec  9 relay01 192.0.2.20 1 2026-12-09T10:00:02.123Z hv01.example.org Hostd - - - info hostd[2099] [ctx@1000 sub=Vimsvc opID=ab12 user=root] Task Created
+%%
+Dec  9 10:00:03 hv01.example.org info hostd[2099]: [7F1C2B70 sub=Vimsvc.ha-eventmgr opID=ab12cd34 user=root] Received request from client; request duration: 12ms

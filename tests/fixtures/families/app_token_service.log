@@ -1,0 +1,7 @@
+2026-12-09 10:00:00,123 [[ACTIVE] ExecuteThread: '12' for queue: 'app.kernel.Default (self-tuning)'] INFO auth.LoginService [sess-1] Authentication succeeded for principal "jdoe", user uid "jdoe", IP=192.0.2.50 [direct], proxy=198.51.100.9, networkOrigin=INTERNET
+%%
+2026-12-09 10:00:01,456 [[STANDBY] ExecuteThread: '3' for queue: 'app.kernel.Default (self-tuning)'] INFO oauth.TokenEndpoint [abc] received token request: client clientID="c-77" with grantType="authorization_code" for uid="asmith" and target audience "https://api.example.org", IP=203.0.113.5
+%%
+2026-12-09 10:00:02,789 [[ACTIVE] ExecuteThread: '3' for queue: 'app.kernel.Default (self-tuning)'] INFO oauth.TokenEndpoint[abc] sending Token response to clientID "c-77", uid "asmith", target audience "https://api.example.org" with AccessToken="eyJx" and Access Token type="Bearer"
+%%
+2026-12-09 10:00:03,123 [req-7f3a] [web portal] [jdoe@example.org] [] [[ACTIVE] ExecuteThread: '4' for queue: 'app.kernel.Default (self-tuning)'] INFO svc.FormHandler handle [abc] Message action [send] with value [https://example.org/x]

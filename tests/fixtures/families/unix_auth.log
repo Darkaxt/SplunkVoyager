@@ -1,0 +1,11 @@
+Dec  9 10:00:00 node.example.org sshd[321]: Accepted publickey for jdoe from 192.0.2.10 port 42000 ssh2
+Dec  9 10:00:01 node.example.org sshd[322]: Failed password for invalid user asmith from 2001:db8::23 port 42001 ssh2
+Dec  9 10:00:02 node.example.org sshd[321]: pam_unix(sshd:session): session opened for user jdoe(uid=1001) by (uid=0)
+Dec  9 10:00:03 node.example.org su[323]: pam_unix(su:session): session closed for user svc_web
+Dec  9 10:00:04 node.example.org sudo[324]: jdoe : TTY=pts/0 ; PWD=/home/jdoe ; USER=svc_web ; COMMAND=/usr/bin/id -u
+2026-12-09T10:00:05Z node.example.org CRON[325]: (svc_web) CMD (/usr/bin/date)
+2026-12-09T10:00:06Z node.example.org systemd-logind[326]: New session 7 of user jdoe.
+2026-12-09T10:00:07Z node.example.org sssd[327]: User asmith is on pid 789
+2026-12-09T10:00:08Z node.example.org sshd[321]: Starting session: command for jdoe from 192.0.2.10 port 42000 id 0
+2026-12-09T10:00:09Z node.example.org sshd[321]: Connection closed by authenticating user jdoe 192.0.2.10 port 42000 [preauth]
+2026-12-09T10:00:10Z node.example.org sshd[321]: Starting session: subsystem 'sftp' for jdoe from 192.0.2.10 port 42000 id 1
