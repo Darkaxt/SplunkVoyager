@@ -1,6 +1,6 @@
 # Generic field-name words (Q3 key test). A key may leave only when every segment is listed here or in the
 # owner's shape_key_words setting. Keep this list to vocabulary any vendor would use; never data or names.
-access account accounts acct action actions activity addr address agent alert alerts algorithm allowed api app
+access account accounts acct action actions activity addr address agent alert alerts algorithm allowed api app syslog
 application applications arch args argument arguments attempt attempts attr attribute attributes audit auth
 authentication authorization avg base bcc bind blocked body bound browser bucket build bytes cache call caller
 category cause cc cert certificate change channel check checksum cipher city class classification cli client

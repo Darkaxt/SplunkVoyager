@@ -14,6 +14,8 @@ import random
 import re
 import xml.etree.ElementTree as ET
 from collections import Counter
+from functools import lru_cache
+from pathlib import Path
 
 TOKENS = frozenset({
     r"<empty>", r"<ipv4>", r"<ipv6>", r"<int:\d{1,4}>", r"<float>", r"<hex:\d{1,5}>", r"<uuid>",
@@ -181,13 +183,182 @@ def fields(raw: str, fmt: str) -> list[tuple[str, str]]:
     return out
 
 
+@lru_cache(maxsize=1)
+def keywords() -> frozenset:
+    """Generic field-name words (keywords.txt): the vocabulary a key or a kept sample word may be made of."""
+    words = set()
+    for line in (Path(__file__).with_name("keywords.txt")).read_text(encoding="utf-8").splitlines():
+        if not line.startswith("#"):
+            words.update(w.lower() for w in line.split())
+    return frozenset(words)
+
+
+# English function words: kept in samples and templates (K3), never data on their own.
+STOPWORDS = frozenset("a an the of for from to by on in at with as is was were be been not no and or but if then "
+                      "than via into over per".split())
+
+_KEY_RE = re.compile(r"[A-Za-z_@][A-Za-z0-9_.\-@\[\]]*")
+_CAMEL1 = re.compile(r"([a-z0-9])([A-Z])")
+_CAMEL2 = re.compile(r"([A-Z]+)([A-Z][a-z])")
+
+
+def segments(key: str) -> list[str]:
+    s = _CAMEL2.sub(r"\1 \2", _CAMEL1.sub(r"\1 \2", key))
+    return [p.lower() for p in re.split(r"[\s_.\-\[\]@]+|(?<=[A-Za-z])(?=\d)|(?<=\d)(?=[A-Za-z])", s) if p]
+
+
+@lru_cache(maxsize=1)
+def _vocab() -> frozenset:
+    return keywords() | STOPWORDS
+
+
+@lru_cache(maxsize=4096)
+def generic_word(w: str) -> bool:
+    """Made only of generic vocabulary (key words and function words), with the key charset and digit rule."""
+    if not (1 <= len(w) <= 40) or not _KEY_RE.fullmatch(w) or sum(c.isdigit() for c in w) > 2:
+        return False
+    vocab = _vocab()
+    segs = segments(w)
+    return bool(segs) and all(s in vocab or s.isdigit() for s in segs)
+
+
+# K3: a raw event as pieces [kind, text]. "p" punctuation or whitespace, "w" a generic word (kept), "k" a key, "t" a
+# shape token. Values and other words never become pieces as themselves: only generic words, keys and tokens do.
+_PIECE = re.compile(r'(?P<kv>(?P<k>[A-Za-z_@][\w.\-@]*)=(?P<v>"[^"]*"|[^\s,;|&"]*))'
+                    r'|(?P<qk>"(?:[^"\\]|\\.)*")(?=\s*:)'
+                    r'|(?P<q>"(?:[^"\\]|\\.)*")'
+                    r'|(?P<sp>\s+)'
+                    r'|(?P<run>[^\s\[\](){}<>"\',;=|&]+)'
+                    r'|(?P<p>.)', re.S)
+
+
+def _word(x: str) -> list:
+    return [["w", x]] if generic_word(x) else [["t", token(x)]]
+
+
+def _key(x: str) -> list:
+    return [["k", x]] if 1 <= len(x) <= 200 and _KEY_RE.fullmatch(x) else [["t", token(x)]]
+
+
+def _quoted(q: str, inner) -> list:
+    body = q[1:-1]
+    return [["p", '"'], *(inner(body) if body else []), ["p", '"']]
+
+
+def pieces(raw: str) -> list:
+    out: list = []
+    for m in _PIECE.finditer(raw.replace("\r\n", "\n")):
+        if m.group("kv"):
+            v = m.group("v")
+            out += [["k", m.group("k")], ["p", "="]]
+            out += _quoted(v, _word) if v.startswith('"') and len(v) > 1 else (_word(v) if v else [])
+        elif m.group("qk"):
+            out += _quoted(m.group("qk"), _key)
+        elif m.group("q"):
+            out += _quoted(m.group("q"), _word)
+        elif m.group("sp"):
+            out.append(["p", m.group("sp")])
+        elif m.group("run"):
+            run = m.group("run")
+            tag = bool(out) and out[-1] == ["p", "<"]           # an XML element name is a key
+            core = run.rstrip(".:")
+            lead = "/" if core.startswith("/") and "/" not in core[1:] and len(core) > 1 else ""
+            core = core[len(lead):]
+            if lead:
+                out.append(["p", lead])
+            if core:
+                out += _key(core) if tag else _word(core)
+            if run[len(lead) + len(core):]:
+                out.append(["p", run[len(lead) + len(core):]])
+        else:
+            out.append(["p", m.group("p")])
+    return out
+
+
+_LENGTHS = re.compile(r"<(int|hex|words):\d+>|<(text):[^>]+>")
+_WORDS = {"<word>", "<Word>", "<WORD>", "<words>"}
+
+
+def _joinable(out: list) -> bool:
+    """`out` ends with a masked word run, one space after it, and the run is not a key=value value."""
+    return (len(out) >= 2 and out[-1] == ["p", " "] and out[-2][0] == "t"
+            and (out[-2][1] in _WORDS or out[-2][1].startswith("<words:"))
+            and (len(out) < 3 or out[-3] != ["p", "="]))
+
+
+def collapse(ps: list) -> list:
+    """K3: runs of masked words in a sample as one `<words:N>` (a value after `=` stays apart)."""
+    out: list = []
+    for kind, x in ps:
+        if kind == "t" and x in _WORDS:
+            if _joinable(out):
+                out.pop()
+                n = int(out[-1][1][7:-1]) if out[-1][1].startswith("<words:") else 1
+                out[-1] = ["t", f"<words:{n + 1}>"]
+                continue
+        out.append([kind, x])
+    return out
+
+
+def normalize(ps: list) -> list:
+    """K4: a template's pieces: lengths dropped, whitespace one space, runs of masked words one `<words>`."""
+    out: list = []
+    for kind, x in ps:
+        if kind == "p" and x.isspace():
+            x = " "
+        elif kind == "t":
+            x = _LENGTHS.sub(lambda m: f"<{m.group(1) or m.group(2)}>", x)
+            if x in _WORDS:
+                x = "<words>"
+                if _joinable(out):
+                    out.pop()
+                    continue
+        out.append([kind, x])
+    return out
+
+
+def template(s: str, fmt: str) -> list:
+    """The first line of a key=value, syslog or free-text event as normalized pieces."""
+    head: list = []
+    if fmt == "syslog":
+        m = _SYSLOG.match(s)
+        if m:
+            s, head = m.group(6), [["t", "<syslog header>"], ["p", " "]]
+    return normalize(head + pieces(s.split("\n", 1)[0].strip()))
+
+
+PARSE_STATES = ("whole", "with text outside key=value", "template only", "not parsed")
+
+
+def _parse_state(s: str, fmt: str) -> str:
+    """K5: whether the raw parser read the event whole (xml is decided where it is parsed)."""
+    if fmt in ("json", "csv"):
+        return "whole"
+    if fmt == "syslog":
+        m = _SYSLOG.match(s)
+        s = m.group(6) if m else ""
+        if not _KV.search(s):
+            return "template only"
+    elif fmt != "kv":
+        return "template only"
+    return "whole" if not any(c.isalnum() for c in _KV.sub("", s)) else "with text outside key=value"
+
+
 class Profile:
-    """Running shape statistics for one sourcetype. Memory: at most MAX_KEYS key counters, a 10,000-length reservoir."""
+    """Running shape statistics for one sourcetype. Memory: at most MAX_KEYS key counters, a 10,000-length
+    reservoir, SAMPLES masked events and MAX_TEMPLATES line templates."""
 
     _RESERVOIR = 10_000
     MAX_KEYS = 500                                    # keys that are data (one per address or user) stop here
+    SAMPLES = 5
+    MAX_TEMPLATES = 500
+    VERSION = 2                                       # K7: profiles before samples and templates are made again
 
     def __init__(self):
+        self.samples: list = []
+        self.templates: Counter = Counter()           # json of a template's pieces -> events
+        self.other_templates = 0                      # events whose template came past MAX_TEMPLATES distinct ones
+        self.parse: Counter = Counter()               # "format:state" -> events
         self.events = 0
         self.formats: Counter = Counter()
         self.keys: dict[str, list] = {}               # key -> [n, Counter(tokens)]
@@ -204,7 +375,25 @@ class Profile:
         fmt = detect_format(raw)
         self.events += 1
         self.formats[fmt] += 1
-        pairs = fields(raw, fmt)
+        s = raw.strip()
+        if fmt == "xml":                              # parsed once: the pairs and whether it parsed
+            pairs: list = []
+            try:
+                _xml(ET.fromstring(s), "", pairs)
+                state = "whole"
+            except ET.ParseError:
+                state = "not parsed"
+        else:
+            pairs, state = fields(raw, fmt), _parse_state(s, fmt)
+        self.parse[f"{fmt}:{state}"] += 1
+        if len(self.samples) < self.SAMPLES:
+            self.samples.append(pieces(s))
+        if fmt in ("kv", "syslog", "text"):
+            t = json.dumps(template(s, fmt))
+            if t in self.templates or len(self.templates) < self.MAX_TEMPLATES:
+                self.templates[t] += 1
+            else:
+                self.other_templates += 1
         for k, v in pairs:
             slot = self.keys.get(k)
             if slot is None:
@@ -233,6 +422,11 @@ class Profile:
         ls = sorted(self._lengths)
         pct = (lambda q: ls[min(len(ls) - 1, int(q * len(ls)))]) if ls else (lambda q: 0)
         return {
+            "v": self.VERSION,
+            "parse": dict(self.parse),
+            "samples": self.samples,
+            "templates": [[json.loads(t), n] for t, n in sorted(self.templates.items(), key=lambda kv: (-kv[1], kv[0]))],
+            "other_templates": self.other_templates,
             "events": self.events,
             "formats": dict(self.formats),
             "keys": {k: {"n": n, "tokens": dict(c)} for k, (n, c) in self.keys.items()},
