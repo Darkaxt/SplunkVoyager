@@ -398,22 +398,32 @@ class QueryDefinition:
 
     @staticmethod
     def iter_rows(definition_id, results=None, chunk=1000):
-        """Every row in order, read chunk rows at a time."""
+        """Every row in order, read chunk rows at a time. Raises RuntimeError when the results are replaced (a
+        re-run) while being read, so an export never ends early or mixes two runs."""
         res = results if results is not None else QueryDefinition._stored(definition_id)
         if not isinstance(res, dict):
             return
         if not res.get('rows_table'):
             yield from (res['rows'] if isinstance(res.get('rows'), list) else [])
             return
-        seq = 0
+
+        def stamp():
+            row = _read("SELECT completed_at FROM query_definitions WHERE id = ?", (definition_id,), one=True)
+            return row['completed_at'] if row else None
+        first, seq, n = stamp(), 0, 0
         while True:
             got = _read("""SELECT seq, row FROM query_result_rows WHERE definition_id = ? AND seq >= ?
                            ORDER BY seq LIMIT ?""", (definition_id, seq, chunk))
+            if stamp() != first:
+                raise RuntimeError(f"the results of query {definition_id} changed while being read (run again?)")
             if not got:
-                return
+                break
             for r in got:
                 yield json.loads(r['row'])
+            n += len(got)
             seq = got[-1]['seq'] + 1
+        if isinstance(res.get('row_count'), int) and n != res['row_count']:
+            raise RuntimeError(f"query {definition_id} has {n} stored rows, not {res['row_count']}")
 
     @staticmethod
     def first_page(definition_id, results, n=FIRST_PAGE):

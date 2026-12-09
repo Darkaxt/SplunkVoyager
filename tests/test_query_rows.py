@@ -104,6 +104,19 @@ class QueryRowsTest(unittest.TestCase):
         eid = db.QueryExecution.insert_user_execution(did, "u", "d", sid)
         return did, eid
 
+    def test_an_export_fails_loudly_when_the_results_change_under_it(self):
+        """A re-run while an export streams replaces the rows: the export must not end early or mix two runs."""
+        self.app()
+        for n in (300, 2500):
+            with self.subTest(rerun_rows=n):
+                did, _ = self.completed(None, 2500)
+                it = db.QueryDefinition.iter_rows(did)
+                got = [next(it) for _ in range(1500)]
+                self.assertEqual(got, make_rows(2500)[:1500])
+                db.QueryDefinition.update_status(did, "completed", results(n))
+                with self.assertRaises(RuntimeError):
+                    list(it)
+
     def test_completed_results_are_stored_as_rows_and_paged(self):
         c = self.app()
         did, _ = self.completed(c, 2500)
