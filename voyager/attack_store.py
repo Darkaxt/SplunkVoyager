@@ -1016,6 +1016,8 @@ def connect_ro(path, timeout_s=None):
     """Read-only connection (the SQL console and the pages): the file can't be changed through it."""
     db = sqlite3.connect(f"file:{Path(path).resolve().as_posix()}?mode=ro", uri=True, check_same_thread=False)
     db.execute("PRAGMA query_only = ON")
+    # ATTACH opens (and creates) any file read-write: the console may not reach past this store
+    db.set_authorizer(lambda action, *_: sqlite3.SQLITE_DENY if action == sqlite3.SQLITE_ATTACH else sqlite3.SQLITE_OK)
     if timeout_s:
         deadline = time.time() + timeout_s
         db.set_progress_handler(lambda: 1 if time.time() > deadline else 0, 10000)
