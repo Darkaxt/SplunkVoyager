@@ -343,27 +343,50 @@ def ring(db, log=None):
         if n in leaf:
             return [leaf[n]]
         return [x for c in kd.get(n, ()) for x in leaves(c, kd, leaf)]
+    # each side: the group -> leaf pairs in a temp table, then ONE aggregation over grp for every group (C3)
     lv_ip = dict(db.execute("SELECT ip, level FROM src"))
     rows = []
-    for nid, kind in db.execute("SELECT id, kind FROM src_node WHERE kind != 'address'").fetchall():
+    src_groups = [nid for (nid,) in db.execute("SELECT id FROM src_node WHERE kind != 'address'").fetchall()]
+    db.execute("DROP TABLE IF EXISTS temp.ip_node")
+    db.execute("CREATE TEMP TABLE ip_node(ip TEXT, node TEXT)")
+    members = {}
+    for nid in src_groups:
         ips = leaves(nid, kids, leaf_ip)
-        sets = [r[0] for r in db.execute(f"SELECT DISTINCT x.srcset FROM srcset_ip x JOIN ip i ON i.id = x.ip "
-                                         f"WHERE i.ip IN (SELECT value FROM json_each(?))", (json.dumps(ips),))]
-        f = db.execute("SELECT count(DISTINCT g.payload), sum(g.requests), min(g.t), max(g.t) FROM grp g "
-                       "JOIN payload p ON p.id = g.payload WHERE p.attack = 1 AND g.srcset IN (SELECT value FROM json_each(?))",
-                       (json.dumps(sets),)).fetchone()
-        rows.append(("src", nid, f[0], f[1], f[2], f[3], max((lv_ip.get(i, 0) for i in ips), default=0), len(ips)))
+        members[nid] = (max((lv_ip.get(i, 0) for i in ips), default=0), len(ips))
+        db.executemany("INSERT INTO temp.ip_node VALUES (?, ?)", [(i, nid) for i in ips])
+    db.executescript("""DROP TABLE IF EXISTS temp.srcset_node;
+        CREATE TEMP TABLE srcset_node(srcset INTEGER, node TEXT, PRIMARY KEY (srcset, node)) WITHOUT ROWID;
+        INSERT OR IGNORE INTO temp.srcset_node SELECT x.srcset, n.node FROM temp.ip_node n
+          JOIN ip i ON i.ip = n.ip JOIN srcset_ip x ON x.ip = i.id;
+        DROP TABLE temp.ip_node;""")
+    figs = {r[0]: r[1:] for r in db.execute(
+        "SELECT s.node, count(DISTINCT g.payload), sum(g.requests), min(g.t), max(g.t) FROM temp.srcset_node s "
+        "JOIN grp g ON g.srcset = s.srcset JOIN payload p ON p.id = g.payload WHERE p.attack = 1 GROUP BY s.node")}
+    db.execute("DROP TABLE temp.srcset_node")
+    for nid in src_groups:
+        f = figs.get(nid, (0, None, None, None))
+        rows.append(("src", nid, f[0], f[1], f[2], f[3], *members[nid]))
     kids = defaultdict(list)
     for nid, par in db.execute("SELECT id, parent FROM site_node"):
         kids[par].append(nid)
     leaf_site = dict(db.execute("SELECT id, site FROM site_node WHERE kind = 'site'"))
     lv_site = dict(db.execute("SELECT site, level FROM site"))
-    for nid, kind in db.execute("SELECT id, kind FROM site_node WHERE kind != 'site'").fetchall():
+    site_groups = [nid for (nid,) in db.execute("SELECT id FROM site_node WHERE kind != 'site'").fetchall()]
+    db.execute("DROP TABLE IF EXISTS temp.site_node_leaf")
+    db.execute("CREATE TEMP TABLE site_node_leaf(site TEXT, node TEXT, PRIMARY KEY (site, node)) WITHOUT ROWID")
+    members = {}
+    for nid in site_groups:
         sites = leaves(nid, kids, leaf_site)
-        f = db.execute("SELECT count(DISTINCT g.payload), sum(g.requests), min(g.t), max(g.t) FROM grp g "
-                       "JOIN payload p ON p.id = g.payload JOIN target t ON t.id = g.target "
-                       "WHERE p.attack = 1 AND t.site IN (SELECT value FROM json_each(?))", (json.dumps(sites),)).fetchone()
-        rows.append(("site", nid, f[0], f[1], f[2], f[3], max((lv_site.get(x, 0) for x in sites), default=0), len(sites)))
+        members[nid] = (max((lv_site.get(x, 0) for x in sites), default=0), len(sites))
+        db.executemany("INSERT OR IGNORE INTO temp.site_node_leaf VALUES (?, ?)", [(x, nid) for x in sites])
+    figs = {r[0]: r[1:] for r in db.execute(
+        "SELECT l.node, count(DISTINCT g.payload), sum(g.requests), min(g.t), max(g.t) FROM temp.site_node_leaf l "
+        "JOIN target t ON t.site = l.site JOIN grp g ON g.target = t.id JOIN payload p ON p.id = g.payload "
+        "WHERE p.attack = 1 GROUP BY l.node")}
+    db.execute("DROP TABLE temp.site_node_leaf")
+    for nid in site_groups:
+        f = figs.get(nid, (0, None, None, None))
+        rows.append(("site", nid, f[0], f[1], f[2], f[3], *members[nid]))
     db.executemany("INSERT INTO node_fig VALUES (?,?,?,?,?,?,?,?)", rows)
     db.commit()
     log(f"[{datetime.now():%H:%M:%S}] Ring map: {len(rows):,} groups, "
