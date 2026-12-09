@@ -117,5 +117,31 @@ class JobTest(unittest.TestCase):
         self.assertIn("newer Voyager", log.read_text(encoding="utf-8", errors="replace"))
 
 
+class PackagingTest(unittest.TestCase):
+    """A4: pyproject.toml describes the project; setup.py is gone and nothing refers to it."""
+
+    def test_pyproject(self):
+        import tomllib
+        cfg = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+        self.assertEqual(cfg["project"]["requires-python"], ">=3.11")
+        self.assertIn("dependencies", cfg["project"]["dynamic"])
+        self.assertEqual(cfg["tool"]["setuptools"]["dynamic"]["dependencies"]["file"], ["requirements.txt"])
+        self.assertEqual(sorted(cfg["tool"]["setuptools"]["packages"]["find"]["include"]),
+                         ["app*", "monitors*", "voyager*"])
+
+    def test_no_setup_py(self):
+        self.assertFalse((ROOT / "setup.py").exists())
+        found = []
+        for p in ROOT.rglob("*"):
+            rel = p.relative_to(ROOT)
+            if rel.parts[0] in SKIP or not p.is_file() or p.suffix not in (".py", ".md", ".bat", ".ps1", ".toml", ".txt"):
+                continue
+            if rel.as_posix() == "docs/MATURATION.md" or rel.parts[:2] == ("docs", "plans"):
+                continue                                 # the spec and plans record what was replaced
+            if "setup.py" in p.read_text(encoding="utf-8", errors="replace"):
+                found.append(rel.as_posix())
+        self.assertEqual(found, [])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -182,7 +182,7 @@ SplunkVoyager/
 │   ├── `system_monitor.py`
 │   └── `terminal_ui.py`
 ├── `run.py`                       # Application entry point
-├── `setup.py`                     # Setup script
+├── `pyproject.toml`               # Project metadata; dependencies from requirements.txt
 └── `requirements.txt`             # Dependencies
 
 ### Next Steps
