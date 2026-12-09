@@ -1,0 +1,310 @@
+"""Application logging headers, structured records, and message context (V6)."""
+from __future__ import annotations
+
+import json
+import re
+from functools import lru_cache
+from ipaddress import ip_address
+
+from voyager.families.base import SKIP, Family, clean, unwrap
+
+_LEVEL = "TRACE|DEBUG|INFO|INFORMATION|NOTICE|WARN|WARNING|ERROR|SEVERE|FATAL|CRITICAL|VERBOSE"
+_SHORT = {"VRB": "VERBOSE", "DBG": "DEBUG", "INF": "INFO", "WRN": "WARNING", "ERR": "ERROR", "FTL": "FATAL",
+          "INFORMATION": "INFO"}
+_LEVELS = frozenset(_LEVEL.split("|")) | _SHORT.keys()
+_BRACKET_LEVEL = rf"\[[ \t]*(?P<level>{_LEVEL}|VRB|DBG|INF|WRN|ERR|FTL)[ \t]*\]"
+_TIME = r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d{1,9})?(?:Z| ?[+-]\d{2}:?\d{2})?(?:,\d{1,9})?"
+_TIMESTAMP = re.compile(rf"^(?P<time>{_TIME})[ \t]+")
+_COMPONENT = r"[\w.$+/-]{1,160}"
+_PYTHON = re.compile(rf"^(?P<level>{_LEVEL}):(?P<component>{_COMPONENT}):[ \t]*")
+_PYTHON_TIMED = re.compile(rf"^-[ \t]+(?P<component>{_COMPONENT})[ \t]+-[ \t]+(?P<level>{_LEVEL})[ \t]+-[ \t]+")
+_COMPONENT_FIRST = re.compile(rf"^:?[ \t]*(?P<component>{_COMPONENT}):[ \t]+{_BRACKET_LEVEL}[ \t]*:?[ \t]*")
+_BRACKET_ONLY = re.compile(rf"^{_BRACKET_LEVEL}[ \t]+")
+_LEVEL_FIRST = re.compile(rf"^(?P<level>{_LEVEL})[ \t]+")
+# After a time only: | LEVEL | thread | logger | [context |] message; level prog[pid]; thread LEVEL (a thread
+# name holds a digit or punctuation, so a plain word before a level stays message text).
+_PIPES = re.compile(rf"^\|[ \t]*(?P<level>{_LEVEL})[ \t]*\|[ \t]*(?P<thread>[^|\r\n]{{0,200}}?)[ \t]*\|"
+                    rf"[ \t]*(?P<component>[^|\s]{{1,160}})[ \t]*\|(?:[^|\r\n]{{0,200}}\|)?[ \t]*")
+# level prog[pid]: the level a word, or a two-letter code with its syslog priority (`Wa(164)`).
+_CODES = {"Db": "DEBUG", "In": "INFO", "No": "NOTICE", "Wa": "WARNING", "Er": "ERROR", "Cr": "CRITICAL",
+          "Al": "CRITICAL", "Em": "CRITICAL"}
+_PROC_LEVEL = re.compile(rf"^(?P<level>(?i:{_LEVEL})|(?:{'|'.join(_CODES)})\(\d{{1,3}}\))[ \t]+"
+                         rf"(?P<component>[\w.-]{{1,80}})\[(?P<thread>\d{{1,10}})\]:?[ \t]+")
+_THREAD_LEVEL = re.compile(rf"^(?P<thread>(?=[\w.$@/-]*[\d_.@/-])[\w.$@/-]{{1,160}})[ \t]+(?P<level>{_LEVEL})[ \t]+")
+_DOTTED = re.compile(r"^(?P<component>[A-Za-z_$][\w$]*(?:\.[\w$]+)+)[ \t]+")
+# [time] app - pid [thread] .... LEVEL --- message; and a letter, then [time #pid] [tags] LEVEL -- progname: message.
+_BRACKET_TIME = re.compile(rf"^\[(?P<time>{_TIME})\][ \t]+(?P<component>[\w.-]{{1,80}})[ \t]+-[ \t]+\d{{1,10}}[ \t]+"
+                           rf"\[(?P<thread>[^\]\r\n]{{1,200}})\][ \t]+\.{{2,4}}[ \t]+(?P<level>{_LEVEL})[ \t]+---[ \t]+")
+_LETTER = re.compile(rf"^[DIWEFAU], \[(?P<time>{_TIME})[ \t]+#(?P<thread>\d{{1,10}})\][ \t]+(?:\[[^\]\r\n]{{0,80}}\][ \t]+)?"
+                     rf"(?P<level>{_LEVEL})[ \t]+--[ \t]+(?P<component>[^:\r\n]{{0,80}}):[ \t]*")
+_READERS = (_PYTHON, _BRACKET_ONLY, _LEVEL_FIRST, _PYTHON_TIMED, _COMPONENT_FIRST, _PROC_LEVEL, _BRACKET_TIME,
+            _LETTER)
+_STAMPED = _READERS + (_PIPES, _THREAD_LEVEL)
+_CONTEXT = re.compile(r"^\[(?P<thread>[^\[\]\r\n]{0,200})\][ \t]+")
+_QUEUE = re.compile(r"^\[\[(?P<thread>[^\]\r\n]{1,300})\]\][ \t]+")
+# An application server's [[STATE] thread name]: the thread is the name after its state.
+_STATE_QUEUE = re.compile(r"^\[\[[A-Z][\w-]{0,30}\][ \t]*(?P<thread>[^\[\]\r\n]{1,300})\][ \t]+")
+# An application server's angle-bracket log: [####]<time> <Level> <subsystem> ... <message>.
+_ANGLE = re.compile(r"^(?:####)?<(?P<time>[A-Z][a-z]{2} \d{1,2}, \d{4} [^<>\r\n]{4,40})> <(?P<level>[A-Z][a-z]{3,9})> "
+                    r"<(?P<component>[^<>\r\n]{1,80})> ")
+_ANGLE_LEVELS = {"Alert": "CRITICAL", "Emergency": "CRITICAL"}
+_BRACES = re.compile(r"^\{(?P<thread>[^}\r\n]{1,200})\}[ \t]+")
+_LOGGER = re.compile(rf"^(?P<component>{_COMPONENT})(?:[ \t]+-[ \t]+|:[ \t]+)")
+_QUEUE_LOGGER = re.compile(rf"^(?P<component>{_COMPONENT})(?:\[[^\[\]\s]{{0,80}}\])?[ \t]+")
+_DETAIL = re.compile(
+    r"(?<!\w)(?:(?P<user>user(?:name)?|uid|principal)|(?P<client_ip>client[_-]?ip|ip|remote_?address)|(?P<session>session(?:[_-]?id)?))"
+    r"[ \t]*[=:][ \t]*(?:\"([^\"\r\n]+)\"|'([^'\r\n]+)'|([^\s,;<>\[\]\"']+))", re.I
+)
+_USER_UID = re.compile(r'\b(?:user[ \t]+)?uid[ \t]+"([^"\r\n]+)"', re.I)
+_URL = re.compile(r"https?://[^\s<>\"'\]\)]+", re.I)
+# A tracing service's tab-separated rows: time, process (id), thread, area, category, event id, level, message,
+# correlation id; its levels are named words, read by position only.
+_TRACE_PROCESS = re.compile(r"\S.* \(0x[0-9A-Fa-f]+\)$")
+_TRACE_LEVELS = {"critical": "CRITICAL", "unexpected": "ERROR", "monitorable": "WARNING", "high": "NOTICE",
+                 "medium": "INFO", "verbose": "VERBOSE", "verboseex": "VERBOSE"}
+# Multi-line audit records: a time line, then NAME:[length] 'value' lines; the length skips multi-line values.
+_RECORD_TIME = re.compile(r"^[A-Z][a-z]{2} [A-Z][a-z]{2} [ \d]\d \d\d:\d\d:\d\d \d{4}(?: [+-]\d\d:\d\d)?$")
+_RECORD_FIELD = re.compile(r"(?m)^([A-Z][A-Z $#_]{0,40}?)\s*:\[(\d{1,6})\] '")
+_RECORD_HOST = re.compile(r"\(HOST=([^)\s]{1,255})\)", re.I)
+# The same audit records as key="value" columns (an audit trail exported by a forwarder).
+_TRAIL_PAIR = re.compile(r'\b([A-Z][A-Z_]{1,40})="([^"]*)"')
+_ERROR = re.compile(r"(?<![\w.])([\w.]{0,160}(?:Exception|Error))(?=[:\s(]|$)")
+
+
+def _header(line):
+    """Consume only level slots, never an arbitrary severity word in the message."""
+    out = {}
+    stamp = _TIMESTAMP.match(line)
+    if stamp:
+        out.update(stamp.groupdict())
+        line = line[stamp.end():]
+    for reader in _STAMPED if stamp else _READERS:
+        m = reader.match(line)
+        if m:
+            out.update(m.groupdict())
+            rest = line[m.end():]
+            if reader is _PROC_LEVEL and "(" in out["level"]:
+                out["level"] = _CODES[out["level"][:2]]
+            elif reader is _THREAD_LEVEL and (logger := _DOTTED.match(rest)):
+                out["component"] = logger["component"]
+                rest = rest[logger.end():]
+            break
+    else:
+        # Java diagnostic context can precede the level, ending in a double-bracketed thread.
+        prefix = line
+        context = []
+        for _ in range(5):
+            if _BRACKET_ONLY.match(prefix):
+                break
+            m = _CONTEXT.match(prefix)
+            if not m:
+                break
+            context.append(m["thread"])
+            prefix = prefix[m.end():]
+        queue = _QUEUE.match(prefix) or _STATE_QUEUE.match(prefix)
+        if queue:
+            prefix = prefix[queue.end():]
+        if not (queue or context) or not (m := _LEVEL_FIRST.match(prefix) or _BRACKET_ONLY.match(prefix)):
+            return {}
+        out.update(m.groupdict())
+        out["thread"] = next((v for v in context if v and "@" not in v), queue["thread"] if queue else "")
+        if user := next((v for v in context if "@" in v), ""):
+            out["user"] = user
+        rest = prefix[m.end():]
+        if queue and (logger := _LOGGER.match(rest) or _QUEUE_LOGGER.match(rest)):
+            out["component"] = logger["component"]
+            rest = rest[logger.end():]
+    if "thread" not in out:
+        m = _CONTEXT.match(rest) or _BRACES.match(rest)
+        if m:
+            v = m["thread"].strip()
+            if _TIMESTAMP.fullmatch(v + " "):
+                out.setdefault("time", v)
+                rest = rest[m.end():]
+                m = _CONTEXT.match(rest)
+            if m:
+                out["thread"] = m["thread"]
+                rest = rest[m.end():]
+    if "component" not in out and (logger := _LOGGER.match(rest)):
+        out["component"] = logger["component"]
+        rest = rest[logger.end():]
+    if stamp and "\t" in line and "thread" not in out:
+        ident, sep, body = rest.partition("\t")
+        if sep and ident.isdecimal():
+            out["thread"] = ident
+            rest = body
+            for value in body.split("\t")[1:]:
+                if "." not in value and ":" not in value:
+                    continue
+                try:
+                    ip_address(value)
+                except ValueError:
+                    continue
+                out["client_ip"] = value
+                break
+    out["message"] = rest
+    return out
+
+
+class App(Family):
+    name = "app"
+    version = 1
+    fields = ("time", "level", "thread", "component", "message", "user", "client_ip", "url", "session", "error",
+              "action")
+    aliases = {
+        "time": ("time", "timestamp", "@timestamp", "@t", "msg@time", "event@timestamp"),
+        "level": ("level", "levelname", "severity", "log.level", "@l", "msg@level", "event@level"),
+        "thread": ("thread", "thread_id", "threadid", "thread_name", "threadname", "msg@pid", "event@thread"),
+        "component": ("logger", "logger_name", "component", "sourcecontext", "log.logger", "event@logger"),
+        "message": ("message", "msg", "@m", "renderedmessage", "msg.txt"),
+        "user": ("user", "username", "user_name", "user.name"),
+        "client_ip": ("ip", "client_ip", "clientip", "client.ip", "remote_addr", "remote_address"),
+        "url": ("url", "url.original", "request_uri"),
+        "session": ("session", "session_id", "sessionid", "session.id"),
+        "error": ("exception", "exception.type", "error", "error.type", "@x"),
+    }
+    text_labels = frozenset({"log header", "message context", "exception class", "trace row", "audit record"})
+
+    def text_fields(self, raw, fmt):
+        if fmt == "json":
+            if '"request"' in raw and '"type"' in raw:
+                yield from _api_audit(raw)
+            return
+        if fmt == "xml" or raw.startswith("####<"):
+            if m := _ANGLE.match(raw):
+                level = m["level"]
+                for k, v in (("time", m["time"]), ("level", _ANGLE_LEVELS.get(level, level)),
+                             ("component", m["component"]), ("message", raw[m.end():].partition("\n")[0])):
+                    yield "log header", k, v
+            return
+        if fmt in ("text", "syslog", "kv", "csv"):
+            if fmt == "kv" and 'ACTION_NAME="' in raw and (trail := _audit_trail(raw)):
+                yield from trail
+                return
+            first = raw.lstrip().partition("\n")[0].rstrip("\r")
+            if ":[" in raw and "\n" in raw and (record := _record(raw)):
+                yield from record
+                return
+            if first.count("\t") >= 7 and (trace := _trace(first)):
+                yield from trace
+                return
+            for k, v in _header(first).items():
+                yield "log header", k, v
+
+    def parse(self, raw, fmt, pairs):
+        f, src, unmapped = super().parse(raw, fmt, pairs)
+        if src.get("action") == "text: audit record":      # an audit record has no level; its action says what
+            f.pop("level", None)
+            src.pop("level", None)
+            payload, pfmt, _, _ = unwrap(raw, fmt, pairs)
+            # The record's own reading, never a key inside its request or response data or a "/" user column.
+            own = _api_audit(payload) if pfmt == "json" else _audit_trail(payload) if pfmt == "kv" else ()
+            for _, k, v in own:
+                f[k], src[k] = v, "text: audit record"
+            return f, src, unmapped
+        level = f.get("level", "").upper()
+        if level not in _LEVELS:
+            f.pop("level", None)
+            src.pop("level", None)
+            return f, src, unmapped
+        f["level"] = _SHORT.get(level, level)
+        message = f.get("message", "")
+        for m in _DETAIL.finditer(message):
+            canon = "user" if m["user"] else "client_ip" if m["client_ip"] else "session"
+            v = clean(m[4] or m[5] or m[6])
+            if canon not in f and v.lower() not in SKIP:
+                f[canon], src[canon] = v, "text: message context"
+        if "user" not in f and '"' in message and (m := _USER_UID.search(message)):
+            if (v := clean(m[1])).lower() not in SKIP:
+                f["user"], src["user"] = v, "text: message context"
+        if "url" not in f and (m := _URL.search(message)):
+            f["url"], src["url"] = m[0].rstrip(".,;"), "text: message context"
+        # Structured exceptions may contain a full stack; text stacks are outside the header message.
+        if err := f.get("error"):
+            m = _ERROR.search(err)
+            if m:
+                f["error"] = m[1]
+        elif m := _ERROR.search(message) or ("\n" in raw and _ERROR.search(raw, raw.index("\n") + 1)):
+            f["error"], src["error"] = m[1], "text: exception class"
+        return f, src, unmapped
+
+    def recognised(self, f):
+        if f.get("action"):                                 # only audit records give an action
+            return bool(f.get("user") or f.get("client_ip"))
+        return f.get("level", "").upper() in _LEVELS and any(f.get(k) for k in ("component", "thread", "message"))
+
+    def event_type(self, f):
+        return f.get("action") or f.get("level")
+
+    def facts(self, f):
+        if f.get("action") and f.get("user") and f.get("client_ip") and not f.get("error"):
+            return [("ip", f["client_ip"], "logged-on-as", "account", f["user"])]
+        return []
+
+
+def _trace(line):
+    cols = [c.strip() for c in line.split("\t")]
+    if len(cols) < 8 or not _TRACE_PROCESS.match(cols[1]):
+        return None
+    level = _TRACE_LEVELS.get(cols[6].lower())
+    if level is None:
+        return None
+    return [("trace row", k, v) for k, v in (("time", cols[0]), ("thread", cols[2]), ("component", cols[3]),
+                                             ("level", level), ("message", cols[7])) if v]
+
+
+def _record(raw):
+    when, _, rest = raw.lstrip().partition("\n")
+    if not _RECORD_TIME.match(when.strip()):
+        return None
+    out, pos = {}, 0
+    while (m := _RECORD_FIELD.search(rest, pos)) is not None:
+        end = m.end() + int(m[2])
+        out.setdefault(m[1].strip(), rest[m.end():end])
+        pos = end
+    action = out.get("ACTION", "").strip()
+    if not action:
+        return None
+    db_user, client = out.get("DATABASE USER", "").strip(), out.get("CLIENT USER", "").strip()
+    host = _RECORD_HOST.search(out.get("CLIENT ADDRESS", ""))
+    status = out.get("STATUS", "").strip()
+    return [("audit record", k, v) for k, v in (
+        ("time", when.strip()), ("action", action), ("user", client if db_user == "/" else db_user),
+        ("client_ip", host[1] if host else ""), ("error", f"status {status}" if status not in ("", "0") else ""))
+        if v]
+
+
+@lru_cache(maxsize=8)
+def _audit_trail(raw):
+    cols = {}
+    for k, v in _TRAIL_PAIR.findall(raw):
+        cols.setdefault(k, v.strip())
+    action, db_user, os_user = cols.get("ACTION_NAME", ""), cols.get("USERNAME", ""), cols.get("OS_USERNAME", "")
+    user = os_user if db_user in ("", "/") else db_user
+    if not action or not user:
+        return ()
+    host = _RECORD_HOST.search(cols.get("COMMENT_TEXT", ""))
+    code = cols.get("RETURNCODE", "")
+    return tuple(("audit record", k, v) for k, v in (
+        ("time", cols.get("PRECISE_TIMESTAMP", "")), ("action", action), ("user", user),
+        ("client_ip", host[1] if host else ""), ("session", cols.get("SESSIONID", "")),
+        ("error", f"status {code}" if code not in ("", "0") else "")) if v)
+
+
+@lru_cache(maxsize=8)
+def _api_audit(raw):
+    """Request and response records of an API audit device: type, auth.display_name, request.operation, path and
+    remote_address, error."""
+    try:
+        ev = json.loads(raw)
+    except ValueError:
+        return ()
+    if not isinstance(ev, dict):
+        return ()
+    req = ev.get("request")
+    if ev.get("type") not in ("request", "response") or not isinstance(req, dict) or not req.get("operation"):
+        return ()
+    auth = ev.get("auth") if isinstance(ev.get("auth"), dict) else {}
+    return tuple(("audit record", k, v) for k, v in (
+        ("action", req.get("operation")), ("user", auth.get("display_name")), ("client_ip", req.get("remote_address")),
+        ("url", req.get("request_uri") or req.get("path")), ("error", ev.get("error"))) if isinstance(v, str) and v)

@@ -389,14 +389,15 @@ class Profile:
             pairs, state = fields(raw, fmt), _parse_state(s, fmt)
         self.parse[f"{fmt}:{state}"] += 1
         from voyager import families
+        tmpl = families.lazy_template(s, fmt)         # V9: one template per event, for the profile and the families
         if self.events <= families.MAX_EVENTS:
             if self._sampler is None:
                 self._sampler = families.Sampler()
-            self._sampler.add(s, fmt, pairs)
+            self._sampler.add(s, fmt, pairs, tmpl)
         if len(self.samples) < self.SAMPLES:
             self.samples.append(pieces(s, fmt == "xml"))
         if fmt in ("kv", "syslog", "text"):
-            t = json.dumps(template(s, fmt))
+            t = tmpl()
             if t in self.templates or len(self.templates) < self.MAX_TEMPLATES:
                 self.templates[t] += 1
             else:

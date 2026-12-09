@@ -1,5 +1,29 @@
 # Release notes
 
+## Release 8 (2026-12-09): every reported source is read
+
+- **Syslog relays are unwrapped** before any parser reads an event: RFC 5424 and RFC 3164 headers, with a relay's
+  own time and address in front, nested up to three deep. The header's time and host fill the event's when the
+  payload has none.
+- **Four new families**: `unix` (sshd, PAM, sudo, logind, sssd, auditd, host agents), `directory` (LDAP access
+  logs, directory search events, directory change records), `app` (application logs: level, thread, component,
+  message, user, client address, URL, error class, in text, JSON and server log layouts) and `mail` (message
+  tracking logs, including rows a line break in a subject splits).
+- **More layouts of the existing families**: access logs with leading and trailing extra fields, proxy native
+  lines, tab- and pipe-separated access rows, connection lines in several wordings.
+- **Facts into the graph**: what the family parsers read (who logged on where from which address, who sent mail to
+  whom, who searched the directory) now goes into the investigation's graph with the parser and its version.
+- **The reported sources get new metrics by themselves**: the parser versions changed, so the next hourly check
+  profiles every source again and its issue gets the new report. Sources that no parser can read are answered on
+  their issue with the reason.
+- **A malformed or very long event cannot stall a profile**: an odd JSON shape or a parser error loses only
+  that event, and long single-line events are read in linear time.
+
+### Do this after updating
+
+Nothing: the update restarts Voyager, and within the hour (with a Splunk session open) the sources are profiled
+again.
+
 ## Release 7.1 (2026-12-09): the feedback loop runs by itself
 
 - **New sources are found daily.** While a Splunk session is open, Voyager inventories Splunk's sourcetypes once a

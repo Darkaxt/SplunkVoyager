@@ -14,15 +14,20 @@ import re
 import time
 from collections import Counter
 
-from voyager.sources.shape import template, token
+from functools import lru_cache
+
+from voyager.families.envelope import envelope
+from voyager.sources.shape import detect_format, fields as shape_fields, template, token
 
 _NON_ALNUM = re.compile(r"[^0-9a-zA-Z]+")
 _BRACKET = re.compile(r"\[([^\]]+)\]$")
 SKIP = {"", "-", "--", "n/a", "null", "none"}
 MAX_UNMAPPED = 500                       # distinct unmapped key names kept per family (more are counted)
+MAX_MEMO = 4096                          # key names remembered per family (V9 cost)
 MAX_TEMPLATES = 200                      # distinct templates of events not read (more are counted)
 
 
+@lru_cache(maxsize=4096)                 # V9: key names repeat across events and families
 def norm(key: str) -> str:
     """`Data[TargetUserName]` -> `targetusername`, `cs-uri-stem` -> `cs_uri_stem`, `http.request.method` ->
     `http_request_method`."""
@@ -35,6 +40,8 @@ def clean(v) -> str:
     v = str(v).strip()
     if len(v) >= 2 and v[0] == v[-1] and v[0] in "'\"":
         v = v[1:-1].strip()
+    if v.endswith("]") and "[" not in v:        # the last key=value of a bracketed context: `[... user=x]`
+        v = v[:-1].rstrip()
     return v
 
 
@@ -44,10 +51,14 @@ class Family:
     fields: tuple = ()                   # canonical field names, in report order
     aliases: dict = {}                   # canonical -> key names (normalised by norm)
     text_labels: frozenset = frozenset()  # the labels text_fields may give (code constants)
+    envelope_fields: dict = {"time": "time"}   # V1: canonical -> syslog header part, filled when the payload has none
 
     def __init__(self):
+        self.text_labels = frozenset(self.text_labels | {"envelope"})
         self._map = {}
         self._names = set()
+        self._memo: dict = {}
+        self._plans: dict = {}
         for canon, names in self.aliases.items():
             for n in names:
                 self._map.setdefault(norm(n), canon)
@@ -62,32 +73,78 @@ class Family:
         return label
 
     def map_key(self, key: str):
+        memo = self._memo
+        if key in memo:
+            return memo[key]
         n = norm(key)
-        if n in self._map:
-            return self._map[n]
-        if "." in key and "[" not in key:
-            return self._map.get(norm(key.rsplit(".", 1)[1]))
-        return None
+        canon = self._map.get(n)
+        if canon is None and "." in key and "[" not in key:
+            canon = self._map.get(norm(key.rsplit(".", 1)[1]))
+        if len(memo) >= MAX_MEMO:                    # V9: bounded; a source with ever-new key names starts over
+            memo.clear()
+        memo[key] = canon
+        return canon
+
+    def _plan(self, pairs):
+        """V9: ((position, canonical, key) of the mapped keys, unmapped keys) of an event's key layout. Events of one
+        source repeat the same layout, so each family maps it once."""
+        global _keys
+        last = _keys
+        if last[0] is pairs:
+            keys = last[1]
+        else:
+            keys = tuple([k for k, _ in pairs])
+            _keys = (pairs, keys)
+        plan = self._plans.get(keys)
+        if plan is None:
+            mapped, unmapped = [], []
+            for i, k in enumerate(keys):
+                canon = self.map_key(k)
+                if canon is None:
+                    unmapped.append(k)
+                else:
+                    mapped.append((i, canon, k))
+            plan = (tuple(mapped), tuple(dict.fromkeys(unmapped)))     # each unmapped key once
+            if len(self._plans) >= MAX_MEMO:             # bounded, as the key memo
+                self._plans.clear()
+            self._plans[keys] = plan
+        return plan
+
+    def extra_pairs(self, raw: str, fmt: str):
+        """(key, value) pairs of the payload the shared key=value reader cannot see (key syntax of one family)."""
+        return ()
 
     def text_fields(self, raw: str, fmt: str):
         """(label, canonical, value) read from the text of the event, for renderings without keys."""
         return ()
 
-    def parse(self, raw: str, fmt: str, pairs) -> tuple[dict, dict, list]:
-        """fields {canonical: value}, src {canonical: source key or "text: label"}, unmapped [keys]."""
-        f, src, unmapped = {}, {}, []
-        for k, v in pairs:
-            canon = self.map_key(k)
-            if canon is None:
-                unmapped.append(k)
+    def parse(self, raw: str, fmt: str, pairs) -> tuple[dict, dict, tuple]:
+        """fields {canonical: value}, src {canonical: source key or "text: label"}, unmapped (keys, each once). An
+        event in a syslog envelope (V1) is read from its payload, and the header fills `envelope_fields` the payload
+        lacks."""
+        raw, fmt, pairs, head = unwrap(raw, fmt, pairs)
+        if extra := self.extra_pairs(raw, fmt):
+            pairs = (*pairs, *extra)
+        f, src = {}, {}
+        mapped, unmapped = self._plan(pairs)
+        for i, canon, k in mapped:
+            if canon not in f:
+                v = clean(pairs[i][1])
+                if v.lower() not in SKIP:
+                    f[canon], src[canon] = v, k
+        for label, canon, v in self.text_fields(raw, fmt):
+            if canon in f:
                 continue
             v = clean(v)
-            if canon not in f and v.lower() not in SKIP:
-                f[canon], src[canon] = v, k
-        for label, canon, v in self.text_fields(raw, fmt):
-            v = clean(v)
-            if canon not in f and v.lower() not in SKIP:
-                f[canon], src[canon] = v, f"text: {label}"
+            if v.lower() not in SKIP:
+                f[canon], src[canon] = v, "text: " + label
+        if head:
+            for canon, part in self.envelope_fields.items():
+                if canon in f or canon not in self.fields:
+                    continue
+                v = clean(head.get(part) or "")
+                if v.lower() not in SKIP:
+                    f[canon], src[canon] = v, "text: envelope"
         return f, src, unmapped
 
     def recognised(self, f: dict) -> bool:
@@ -101,6 +158,31 @@ class Family:
         return []
 
 
+@lru_cache(maxsize=16)
+def _payload(payload: str):
+    fmt = detect_format(payload)
+    return fmt, tuple(shape_fields(payload, fmt))
+
+
+_last = (None, None, None)              # V9: every family unwraps the same event in turn; keep the last answer
+
+
+def unwrap(raw: str, fmt: str, pairs):
+    """V1: (raw, fmt, pairs, header) of the event's payload when it has a syslog envelope, else as given."""
+    global _last
+    last = _last
+    if last[0] is raw and last[1] is pairs:
+        return last[2]
+    payload, head = envelope(raw)
+    if head is None:
+        out = (raw, fmt, pairs, None)
+    else:
+        pfmt, ppairs = _payload(payload)
+        out = (payload, pfmt, ppairs, head)
+    _last = (raw, pairs, out)
+    return out
+
+
 def reading(src: dict, fam=None) -> str:
     """How an event was read: `keys`, or the kinds of text reading that filled fields (`keys + text: request
     line`), as the family names them."""
@@ -110,41 +192,57 @@ def reading(src: dict, fam=None) -> str:
     return " + ".join((["keys"] if keys else []) + texts) or "nothing"
 
 
+cached_token = lru_cache(maxsize=4096)(token)
+_keys = (None, ())                      # V9: the key layout of the last event, shared by every family  # V9: the same value is shaped once for every family
+
+
+TIME_EVERY = 16                         # V9: the parse time is an estimate; two clock reads per event cost more
+
+
 class Metrics:
     """One family's reading of one sample: counts, value shapes and key names only (no values)."""
 
     def __init__(self, family: Family):
         self.fam = family
         self.events = self.recognised = self.partly = 0
-        self.fill: Counter = Counter()
-        self.shapes: dict = {}
-        self.src: dict = {}
+        self.cells: dict = {}                # V9: (canonical, value shape, source) -> events; fill, shapes, src in to_dict
+        self._readings: dict = {}            # sources of the fields -> the reading they make
         self.readings: Counter = Counter()
         self.unmapped: Counter = Counter()
         self.other_unmapped = 0
         self.types: Counter = Counter()
         self.templates: Counter = Counter()
         self.other_templates = 0
-        self.seconds = 0.0
+        self.seconds = 0.0                   # V9: parse time of every TIME_EVERY-th event, scaled in to_dict
+        self.timed = 0
 
     def add(self, raw: str, fmt: str, pairs, tmpl):
-        t = time.perf_counter()
-        f, src, unmapped = self.fam.parse(raw, fmt, pairs)
-        ok = self.fam.recognised(f)
+        t = time.perf_counter() if not self.events % TIME_EVERY else None
+        try:
+            f, src, unmapped = self.fam.parse(raw, fmt, pairs)
+            ok = self.fam.recognised(f)
+        except Exception:                        # one family's error never loses the profile: the event is not read
+            f, src, unmapped, ok = {}, {}, (), False
         self.events += 1
         if ok:
             self.recognised += 1
-            self.readings[reading(src, self.fam)] += 1
+            sk = tuple(src.values())
+            r = self._readings.get(sk)
+            if r is None:
+                if len(self._readings) >= MAX_MEMO:
+                    self._readings.clear()
+                r = self._readings[sk] = reading(src, self.fam)
+            self.readings[r if envelope(raw)[1] is None else "envelope + " + r] += 1
             et = self.fam.event_type(f)
             if et is not None:
                 self.types[et] += 1
-            for k in set(unmapped):
+            for k in unmapped:
                 if k in self.unmapped or len(self.unmapped) < MAX_UNMAPPED:
                     self.unmapped[k] += 1
                 else:
                     self.other_unmapped += 1
         else:
-            if any(k != "time" for k in f):          # a timestamp alone says nothing about the family
+            if len(f) > ("time" in f):               # a timestamp alone says nothing about the family
                 self.partly += 1
             t_ = tmpl()
             if t_ is not None:
@@ -152,23 +250,30 @@ class Metrics:
                     self.templates[t_] += 1
                 else:
                     self.other_templates += 1
+        cells = self.cells
         for canon, v in f.items():
-            self.fill[canon] += 1
-            self.shapes.setdefault(canon, Counter())[token(v)] += 1
-            self.src.setdefault(canon, Counter())[src[canon]] += 1
-        self.seconds += time.perf_counter() - t
+            c = (canon, cached_token(v), src[canon])
+            cells[c] = cells.get(c, 0) + 1
+        if t is not None:
+            self.seconds += time.perf_counter() - t
+            self.timed += 1
         return ok
 
     def to_dict(self) -> dict:
+        fill, shapes, srcs = Counter(), {}, {}
+        for (canon, shape, s), n in self.cells.items():
+            fill[canon] += n
+            shapes.setdefault(canon, Counter())[shape] += n
+            srcs.setdefault(canon, Counter())[s] += n
         return {"version": self.fam.version, "events": self.events, "recognised": self.recognised,
-                "partly": self.partly, "fill": dict(self.fill),
-                "shapes": {k: dict(v) for k, v in self.shapes.items()},
-                "src": {k: dict(v) for k, v in self.src.items()}, "readings": dict(self.readings),
+                "partly": self.partly, "fill": dict(fill),
+                "shapes": {k: dict(v) for k, v in shapes.items()},
+                "src": {k: dict(v) for k, v in srcs.items()}, "readings": dict(self.readings),
                 "unmapped": dict(self.unmapped), "other_unmapped": self.other_unmapped,
                 "types": dict(self.types),
                 "templates": [[json.loads(t), n] for t, n in
                               sorted(self.templates.items(), key=lambda kv: (-kv[1], kv[0]))],
-                "other_templates": self.other_templates, "seconds": round(self.seconds, 6)}
+                "other_templates": self.other_templates, "seconds": round(self.seconds * self.events / max(self.timed, 1), 6)}
 
 
 def lazy_template(s: str, fmt: str):

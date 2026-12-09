@@ -22,8 +22,8 @@ from voyager import progress
 from voyager import pivot_graph
 from voyager import pull, transforms
 from voyager.graph import store as gstore
-from voyager.graph.entities import canonical
-from voyager.graph.extract import fold_into, folded, summarize
+from voyager.graph.entities import KINDS, canonical
+from voyager.graph.extract import EXCERPT, fold_into, folded, summarize
 
 
 def log(msg):
@@ -35,6 +35,7 @@ def _spl_hash(spl):
     return hashlib.sha256(spl.strip().encode("utf-8")).hexdigest()
 
 
+FACT_KINDS = {"service": "account", "object": "file"}   # V8: family fact kinds graph.db has not
 FAMILY_PROBE = 1000      # rows of a sourcetype every family parser reads; then only the one that read them, or none
 
 
@@ -63,12 +64,15 @@ class GraphSink:
         fold_into(self.agg, self.per_st, rows, self.seeds, self.window.get("earliest"))
         from voyager.analyzers import trusted_view
         for r in rows:          # parsed: an analyzer's or a family's parser understood it (P5, L5, coverage)
-            if (self.analyzers and any(self._parses(a, trusted_view(r, self.fields)) for a in self.analyzers))                     or self._family(r):
+            by_analyzer = self.analyzers and any(self._parses(a, trusted_view(r, self.fields)) for a in self.analyzers)
+            fam = self._family(r)                # V8: its facts go into the window even when an analyzer read it
+            if by_analyzer or fam:
                 self.parsed[str(r.get("sourcetype") or "")] += 1
 
     def _family(self, r):
         """L5 at a bounded cost: a sourcetype's first FAMILY_PROBE rows go through every family parser; after
-        them only the family that read the most of them is tried, and a sourcetype none read is not tried again."""
+        them only the family that read the most of them is tried, and a sourcetype none read is not tried again.
+        V8: the facts of a recognised row are added to the window. Returns the family's name or None."""
         from voyager import families
         st = str(r.get("sourcetype") or "")
         m = self.fam_memo.get(st)
@@ -76,20 +80,51 @@ class GraphSink:
             return None
         try:
             if isinstance(m, str):
-                return families.recognises(r, m)
-            m = self.fam_memo.setdefault(st, [0, Counter()])
-            name = families.recognises(r)
+                fam, f = families.read(r, m)
+            else:
+                m = self.fam_memo.setdefault(st, [0, Counter()])
+                fam, f = families.read(r)
+            if fam is not None:
+                t = pivot_graph.to_epoch(r.get("_time"))
+                self._add_facts(fam, fam.facts(f), r, t if t is not None else (self.window or {}).get("earliest"))
         except Exception as e:                   # one odd row: not parsed, the window goes on
             if not getattr(self, "_fam_err", False):
                 self._fam_err = True
                 log(f"  family parsers: a row failed ({type(e).__name__}: {e}); such rows count as not parsed")
             return None
-        m[0] += 1
-        if name:
-            m[1][name] += 1
-        if m[0] >= FAMILY_PROBE:
-            self.fam_memo[st] = m[1].most_common(1)[0][0] if m[1] else False
+        name = fam.name if fam is not None else None
+        if not isinstance(m, str):
+            m[0] += 1
+            if name:
+                m[1][name] += 1
+            if m[0] >= FAMILY_PROBE:
+                self.fam_memo[st] = m[1].most_common(1)[0][0] if m[1] else False
         return name
+
+    def _add_facts(self, fam, facts, r, t):
+        """V8: a family's facts of one row, folded into the window like the other facts (one row per relation);
+        kinds graph.db has not are mapped (FACT_KINDS) and a value that is not a valid entity is dropped."""
+        excerpt = None
+        for k1, v1, rel, k2, v2 in facts:
+            k1, k2 = FACT_KINDS.get(k1, k1), FACT_KINDS.get(k2, k2)
+            if k1 not in KINDS or k2 not in KINDS:
+                continue
+            a, b = canonical(k1, v1), canonical(k2, v2)
+            if a is None or b is None or (k1, a) == (k2, b):
+                continue
+            if excerpt is None:
+                raw = r.get("_raw") or ""
+                excerpt = pivot_graph.redact(raw if isinstance(raw, str) else str(raw))[:EXCERPT]
+            k = ((k1, a), (k2, b), rel, r.get("index") or "", r.get("sourcetype") or "", fam.name, str(fam.version))
+            row = self.agg.get(k)
+            if row is None:
+                self.agg[k] = [1, t, t, excerpt]
+            else:
+                row[0] += 1
+                if t is not None and (row[1] is None or t < row[1]):
+                    row[1] = t
+                if t is not None and (row[2] is None or t > row[2]):
+                    row[2], row[3] = t, excerpt
 
     def _parses(self, a, event):
         try:

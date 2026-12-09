@@ -1,0 +1,9 @@
+2026-12-09 10:00:00,123 INFO [worker-7] com.example.Cache - Ready user=jdoe IP=192.0.2.9 session=s42
+2026-12-09 10:00:01,234 - example.jobs - WARNING - Waiting for work
+2026-12-09 10:00:02.345 +00:00 [ERR] Could not update https://example.org/items
+2026-12-09 10:00:03,456 [worker-8] [svc_web@example.org] [] [[queue worker 7]] INFO com.example.Queue - received <item status="ok"/>
+2026-12-09 10:00:04 : Queue: [ INFO] {main} Processing batch
+[INFO ] [2026-12-09 10:00:05] [http-worker] Remote call
+2026-12-09 10:00:06,123 [[queue worker 9]] INFO com.example.Remote fetch completed
+2026-12-09 10:00:07,123	[]	[INFO] action "Signed in", user uid "jdoe", IP=192.0.2.11
+2026-12-09 10:00:08,123	INFO	129	Service request	192.0.2.30	https://example.org/signin

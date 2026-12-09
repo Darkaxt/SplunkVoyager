@@ -1,0 +1,3 @@
+EventCode=1644 SystemTime=2026-12-08T10:00:08Z Data[Client]="203.0.113.15:51523" Data[StartingNode]="dc=example,dc=org" Data[Filter]="(uid=*)" Data[SearchScope]=2 Data[AttributeSelection]="uid mail" Data[ReturnedEntries]=3 Data[SearchTimeMS]=12
+{"winlog":{"event_id":1644,"event_data":{"Client":"[2001:db8::12]:41200","StartingNode":"dc=example,dc=org","Filter":"(uid=jdoe)","SearchScope":2,"AttributeSelection":"uid mail","ReturnedEntries":1,"SearchTimeMS":5,"ConnectionId":9}}}
+<Event><System><EventID>1644</EventID><TimeCreated SystemTime="2026-12-08T10:00:09Z"/></System><EventData><Data Name="Client">192.0.2.18:41200</Data><Data Name="Starting Node">dc=example,dc=org</Data><Data Name="Filter">(uid=asmith)</Data><Data Name="Returned Entries">1</Data></EventData></Event>

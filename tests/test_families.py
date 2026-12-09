@@ -317,7 +317,7 @@ class CoverageTest(unittest.TestCase):
         sink.analyzers, sink.fields, sink.seeds = [], set(), ["203.0.113.40"]
         sink.window, sink.agg, sink.per_st = {"earliest": 0}, {}, __import__("collections").Counter()
         sink.parsed, sink.fam_memo = __import__("collections").Counter(), {}
-        with mock.patch.object(families, "recognises", side_effect=ValueError("bad row")):
+        with mock.patch.object(families, "read", side_effect=ValueError("bad row")):
             sink.rows([{"_raw": "x 203.0.113.40", "sourcetype": "acme:web", "_time": "2026-12-08T10:00:02+00:00"}])
         self.assertEqual(sink.parsed, {})
 
@@ -333,8 +333,8 @@ class CoverageTest(unittest.TestCase):
         other = [{"_raw": f"widget {i} spun", "sourcetype": "acme:widget"} for i in range(tj.FAMILY_PROBE + 50)]
         web = [{"_raw": events("http_combined.log")[0]["_raw"], "sourcetype": "acme:web"}] * (tj.FAMILY_PROBE + 50)
         calls = []
-        real = families.recognises
-        with mock.patch.object(families, "recognises", side_effect=lambda e, fam=None: calls.append(fam) or real(e, fam)):
+        real = families.read
+        with mock.patch.object(families, "read", side_effect=lambda e, fam=None: calls.append(fam) or real(e, fam)):
             sink.rows(other + web)
         self.assertEqual(calls.count(None), 2 * tj.FAMILY_PROBE)
         self.assertEqual(calls.count("http"), 50)

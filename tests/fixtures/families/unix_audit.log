@@ -1,0 +1,2 @@
+node=node.example.org type=SYSCALL msg=audit(1796810400.125:421): arch=c000003e syscall=59 success=yes pid=642 auid=1001 uid=0 comm="id" exe="/usr/bin/id"
+type=USER_LOGIN msg=audit(1796810401.001:422): pid=643 uid=0 auid=1001 msg='op=login acct="jdoe" exe="/usr/sbin/sshd" addr=198.51.100.24 terminal=ssh res=success'

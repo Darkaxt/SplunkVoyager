@@ -1,0 +1,7 @@
+Dec  9 relay01.example.org 192.0.2.20 1 2026-12-09T10:00:00.123Z app01.example.org svc-api - - - 2026-12-09T10:00:00.120Z worker-pool-1  INFO  com.example.Store Data was moved to cache.
+%%
+Dec  9 relay01.example.org 192.0.2.20 1 2026-12-09T10:00:01.123Z app01.example.org svc-api 4321 - - 2026-12-09T10:00:01.120Z | ERROR  | worker-pool-2            | com.example.Store            |                                      | Request failed for user=jdoe
+%%
+Dec  9 relay01.example.org 192.0.2.20 1 2026-12-09T10:00:02.123Z app01.example.org svc-mgr 4321 - - 2026-12-09T10:00:02.120Z info svc-mgr[04321] [ctx@1000 sub=Default] Session opened
+%%
+Dec  9 relay01.example.org 192.0.2.20 1 2026-12-09T10:00:03.123Z app01.example.org svc-api 4321 - - 2026-12-09T10:00:03.120Z,123 WARN worker-pool-3 (pool) [op-1;192.0.2.30] com.example.Store slow request

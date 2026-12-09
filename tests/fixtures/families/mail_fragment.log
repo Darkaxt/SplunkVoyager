@@ -1,0 +1,7 @@
+2026-12-09T10:01:00.000Z,192.0.2.10,MAIL01,198.51.100.20,MAIL02,08DCF0A1B2C3D4E6;250 2.6.0 queued,Default MAIL01,SMTP,RECEIVE,423456789012,<msg4@example.org>,5e6f7081-9999-4aaa-8bbb-ccccddddeeee,jdoe@corp.example,,2048,1,,,"Weekly status: build 7
+%%
+second line of the subject",asmith@example.org,asmith@example.org,,Incoming,,203.0.113.5,198.51.100.20,S:DeliveryPriority=Normal;S:AccountForest=corp.example,Email,6f708192-aaaa-4bbb-8ccc-ddddeeeeffff,15.02.1544.004
+%%
+Dec  9 10:01:00 mail01 relay: New report ready",asmith@example.org,asmith@example.org,,Incoming,,203.0.113.6,198.51.100.20,S:DeliveryPriority=Normal;S:action=allow,Email,708192a3-bbbb-4ccc-8ddd-eeeeffff0000,15.02.1544.004
+%%
+1, 2, 3, 4",,STOREDRIV,DELIVER,,,,,,,,,,,,,,,,,,,svc_web@corp.example,,2026-12-09T10:01:02.000Z;SRV=MAIL02.corp.example,,,,,S:Mailboxes=1,Email,8192a3b4-cccc-4ddd-8eee-ffff00001111,15.02.1544.004
