@@ -132,6 +132,19 @@ class SourcesStore:
         self.db.commit()
         return eid
 
+    def stale(self, pseudonym: str, versions: dict) -> bool:
+        """A profiler shape made by another profile version or other family parsers than `versions`: the running
+        re-profile refreshes it in place, so it waits rather than going out without the current metrics. Shapes
+        from saved searches are never stale here (no profiler run would refresh them)."""
+        r = self.db.execute("SELECT source, json_extract(profile_json, '$.v'), "
+                            "json_extract(profile_json, '$.family.versions') FROM profiles WHERE pseudonym=?",
+                            (pseudonym,)).fetchone()
+        if not r or r[0] != "splunk":
+            return False
+        if r[1] != PROFILE_VERSION:
+            return True
+        return r[2] is not None and json.loads(r[2]) != versions
+
     _COLS = "id, pseudonym, action, status, reason, created, posted_at, issue, length(body)"
 
     @staticmethod

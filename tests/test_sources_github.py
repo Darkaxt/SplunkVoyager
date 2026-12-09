@@ -50,6 +50,26 @@ class PostTest(unittest.TestCase):
         body = f"<!-- splunktego:{ps} -->\n## Source {ps}\n{body_extra}\n"
         return ps, self.st.queue(ps, "sourcetype", body, "h-" + body_extra[:20], status, "", profile or {}, "saved")
 
+    def test_a_shape_made_by_older_parsers_waits_for_its_re_profile(self):
+        """Field (shapes 67-113, Release 8.1): reports queued by an earlier version went out without parser metrics
+        when the re-profile's first new report flushed the outbox. A profiler shape made by another profile version
+        or other parsers stays pending until the re-profile refreshes it in place; then it goes."""
+        from voyager import families
+        from voyager.sources.store import PROFILE_VERSION
+        ps = self.st.pseudonym("sourcetype", "old")
+        body = f"<!-- splunktego:{ps} -->\n## Source {ps}\nold\n"
+        self.st.queue(ps, "sourcetype", body, "h1", "pending", "", {"v": PROFILE_VERSION - 1}, "splunk")
+        ps2 = self.st.pseudonym("sourcetype", "older-parsers")
+        self.st.queue(ps2, "sourcetype", body.replace(ps, ps2), "h2", "pending", "",
+                      {"v": PROFILE_VERSION, "family": {"name": "http", "versions": {"http": 0}}}, "splunk")
+        logs = []
+        self.assertEqual(github.post_pending(self.st, self.gh(), pause_s=0, log=logs.append)["posted"], 0)
+        self.assertEqual({e["status"] for e in self.st.outbox()}, {"pending"})
+        self.assertTrue(any("re-profile" in m for m in logs), logs)
+        fresh = {"v": PROFILE_VERSION, "family": {"name": "http", "versions": families.versions()}}
+        self.st.queue(ps, "sourcetype", body + "new\n", "h3", "pending", "", fresh, "splunk")
+        self.assertEqual(github.post_pending(self.st, self.gh(), pause_s=0)["posted"], 1)
+
     def test_issue_labelled_with_its_family(self):
         self.queue("a", profile={"family": {"name": "http", "version": 1}})
         github.post_pending(self.st, self.gh(), pause_s=0)

@@ -1239,3 +1239,14 @@ it "signatures" and the beacon keeps the parsers' own measure. Cost if wrong: a 
 for the parsers' coverage.
 Ruling: Release 9 ships together with 9.1 in one milestone merge after the full suite on the final commit: the
 separate release would only repeat the merge. Cost if wrong: none for installs (they update to the latest main).
+
+### Field fix: reports made by an earlier version wait for the re-profile (2026-12-10, Release 9.1)
+- Field evidence: shapes issues #65 onwards, opened within minutes on 2026-12-09, had no "Family:" line and no Parser
+  metrics. The outbox still held reports queued by profilers older than the families; the first report of the 8.1
+  re-profile flushed them (`post_after_job` posts every pending entry).
+- `SourcesStore.stale(pseudonym, versions)`: a Splunk-made profile whose version is not the current
+  `Profile.VERSION`, or whose family parser versions differ from the current ones, is stale. `post_pending` leaves stale
+  entries pending (the re-profile replaces them) and logs how many wait
+  (`PostTest.test_a_shape_made_by_older_parsers_waits_for_its_re_profile`, RED 2 != 0 before the fix).
+Ruling: a stale entry stays pending rather than being dropped, so a failed re-profile loses nothing. Cost if wrong:
+the outbox count includes entries that wait for their source's re-profile.

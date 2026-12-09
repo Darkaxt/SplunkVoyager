@@ -120,7 +120,7 @@ class SamplesTest(unittest.TestCase):
 
     def test_shape_hash(self):                                                # K7
         prof, _ = profile_of("secrets.log")
-        self.assertEqual(prof["v"], 2)
+        self.assertEqual(prof["v"], 3)                                         # V11: signature counts
         self.assertEqual(shape_hash(prof), shape_hash({**prof, "samples": []}))
         old = {k: v for k, v in prof.items() if k not in ("v", "templates", "samples", "parse", "other_templates")}
         self.assertNotEqual(shape_hash(prof), shape_hash(old))

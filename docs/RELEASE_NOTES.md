@@ -7,6 +7,8 @@
   counts comes back, so it costs almost no search disk): the source's events over the last 24 hours and, per
   family, how many its signature selects. The report's "Parser metrics" open with those counts.
 - **Every source is profiled again once** after the update, so each source's issue gets the counts.
+- **Old queued reports wait.** Reports queued by an earlier version no longer go out without parser metrics:
+  they stay queued until their source's re-profile replaces them.
 
 ### Do this after updating
 
