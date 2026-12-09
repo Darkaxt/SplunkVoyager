@@ -162,5 +162,95 @@ class InvestigationFilesTest(unittest.TestCase):
             self.assertEqual(sorted(p.name for p in (self.root / slug / "entities").iterdir()), ["case.json"])
 
 
+class ExportsTest(unittest.TestCase):
+    """X5-X6: the query results and the SQL console export workbooks (every row, values as text); no page builds
+    a CSV."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        import voyager_settings
+        cls.vs = voyager_settings
+        cls._orig = voyager_settings.SETTINGS_PATH
+        voyager_settings.SETTINGS_PATH = Path(cls.tmp.name) / "settings.json"
+        from app import create_app
+        app = create_app()
+        cls.c = app.test_client()
+        cls.h = {"X-Voyager-Token": app.config["VOYAGER_TOKEN"]}
+        from tests.test_attack_map_nocaps import make_store
+        cls.nd = Path(cls.tmp.name) / "inv" / "network" / "j1"
+        make_store(cls.nd)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.vs.SETTINGS_PATH = cls._orig
+        cls.tmp.cleanup()
+
+    def sql_xlsx(self, q):
+        from app.routes import workbench as rw
+        with mock.patch.object(rw, "_run_dir", return_value=self.nd):
+            return self.c.post("/api/inv/case/network/j1/map/sql.xlsx", json={"sql": q}, headers=self.h)
+
+    def test_sql_export_has_every_row(self):
+        r = self.sql_xlsx("WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 2500) "
+                          "SELECT n, '=1+' || n AS f FROM c")
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("attachment", r.headers.get("Content-Disposition", ""))
+        import io
+        ws = openpyxl.load_workbook(io.BytesIO(r.data)).active
+        rows = [[c.value for c in row] for row in ws.iter_rows()]
+        self.assertEqual(rows[0], ["n", "f"])
+        self.assertEqual(len(rows), 2501)                                # past the console's 1,000
+        self.assertEqual(rows[-1], [2500, "=1+2500"])
+        self.assertTrue(all(c.data_type != "f" for row in ws.iter_rows() for c in row))
+
+    def test_sent_workbook_is_removed(self):
+        import tempfile as tf
+        d = Path(self.tmp.name) / "temp"
+        d.mkdir()
+        with mock.patch.object(tf, "tempdir", str(d)):
+            r = self.sql_xlsx("SELECT 1 AS one")
+            self.assertEqual(r.status_code, 200)
+            self.assertTrue(r.data.startswith(b"PK"))
+            r.close()
+            bad = self.sql_xlsx("SELECT * FROM no_such_table")
+            self.assertEqual(bad.status_code, 400)
+        self.assertEqual(list(d.iterdir()), [])
+
+    def test_sql_export_refuses_writes(self):
+        r = self.sql_xlsx("DELETE FROM ip")
+        self.assertEqual(r.status_code, 400)
+        import attack_store
+        self.assertEqual(attack_store.query(self.nd / "attack.db", "SELECT count(*) FROM ip")[1], [[7]])
+
+    def test_execution_export_keeps_long_values_whole(self):
+        import io
+        from app.routes import api
+        long = "x" * 1000 + "END"
+        res = {"fields": ["v", "w"], "rows": [["=1+1", long], [{"k": 1}, None]]}
+        with mock.patch.object(api.QueryExecution, "get_execution_details", return_value={"query_definition_id": 1}), \
+                mock.patch.object(api.QueryDefinition, "get_by_id", return_value={"results": res}), \
+                mock.patch.object(xlsx, "MAX_CELL", 100):
+            r = self.c.get("/api/query/execution/1/export/xlsx", headers=self.h)
+        self.assertEqual(r.status_code, 200)
+        wb = openpyxl.load_workbook(io.BytesIO(r.data))
+        rows = [[c.value for c in row] for row in wb.worksheets[0].iter_rows()]
+        self.assertEqual(rows[0], ["v", "w"])
+        self.assertEqual(rows[1][0], "=1+1")
+        self.assertEqual(rows[2], ['{"k": 1}', None])
+        parts = [row for row in wb["Long values"].iter_rows(min_row=2, values_only=True)]
+        self.assertEqual("".join(p[2] for p in sorted(parts, key=lambda p: p[1])), long)
+
+    def test_no_page_builds_a_csv(self):
+        pages = ["app/templates/execution_detail.html", "app/static/js/execution_detail.js", "app/static/js/query.js",
+                 "app/static/js/main.js", "attack_map_app.html"]
+        for f in pages:
+            text = (ROOT / f).read_text(encoding="utf-8")
+            for bad in ("text/csv", "export-csv", "Export CSV", "sqlcsv", ".csv"):
+                self.assertFalse(bad in text, f"{bad} in {f}")
+        self.assertIn("sql.xlsx", (ROOT / "attack_map_app.html").read_text(encoding="utf-8"))
+        self.assertIn("/export/xlsx", (ROOT / "app/static/js/query.js").read_text(encoding="utf-8"))
+
+
 if __name__ == "__main__":
     unittest.main()

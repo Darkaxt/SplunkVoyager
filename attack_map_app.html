@@ -128,7 +128,10 @@ function server(base) {
           paths: site => get('/paths', {site}), detail: (sel, offset) => post('/detail2', {sel, offset}),
           db: (host, srcs) => get('/db', srcs ? {host, srcs: JSON.stringify(srcs)} : {host}),
           srcset: (id, offset) => get('/srcset', {id, offset}),
-          feed: (t0, t1) => get('/feed', {t0, t1, limit: 400}), sql: q => post('/sql', {sql: q}), schema: () => get('/schema')};
+          feed: (t0, t1) => get('/feed', {t0, t1, limit: 400}), sql: q => post('/sql', {sql: q}), schema: () => get('/schema'),
+          // every row of a statement as an Excel workbook (values as text), written by the server
+          sqlXlsx: async q => { const r = await fetch(base + '/sql.xlsx', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({sql: q})});
+            if (!r.ok) { const d = await r.json().catch(() => ({})); throw new Error(d.message || `HTTP ${r.status}`); } return r.blob(); }};
 }
 const PG = 300;
 // the addresses of one or more source sets of an exported copy
@@ -796,11 +799,14 @@ function sqlPanel() {
   const run = async () => {
     const q = $('#sqlq').value.trim(); if (!q) return; $('#sqlr').innerHTML = '<div class="muted">running…</div>'; $('#sqlrun').disabled = true;
     try { const r = await SRC.sql(q); lastRes = r;
-      $('#sqlr').innerHTML = `<div class="muted">${r.rows.length.toLocaleString()} row(s)${r.truncated ? ' (the first ' + r.rows.length.toLocaleString() + ')' : ''} in ${r.seconds}s <button id="sqlcsv">CSV</button></div>` +
+      $('#sqlr').innerHTML = `<div class="muted">${r.rows.length.toLocaleString()} row(s)${r.truncated ? ' (the first ' + r.rows.length.toLocaleString() + ')' : ''} in ${r.seconds}s <button id="sqlxl" title="every row, as an Excel workbook">Excel</button></div>` +
         `<table class="p"><tr>${r.columns.map(c => `<th>${esc(c)}</th>`).join('')}</tr>${r.rows.map(row => `<tr>${row.map(v => `<td class="v">${esc(v)}</td>`).join('')}</tr>`).join('')}</table>`;
-      $('#sqlcsv').onclick = () => { const q2 = v => v == null ? '' : /[",\n]/.test(String(v)) ? '"' + String(v).replace(/"/g, '""') + '"' : String(v);
-        const blob = new Blob([[r.columns, ...r.rows].map(x => x.map(q2).join(',')).join('\n')], {type: 'text/csv'}), a = document.createElement('a');
-        a.href = URL.createObjectURL(blob); a.download = 'query.csv'; document.body.append(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 2000); }; }
+      $('#sqlxl').onclick = async () => { const btn = $('#sqlxl'); btn.disabled = true; btn.textContent = 'writing…';
+        try { const blob = await SRC.sqlXlsx(q), a = document.createElement('a');
+          a.href = URL.createObjectURL(blob); a.download = 'query.xlsx'; document.body.append(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 2000);
+          btn.textContent = 'Excel'; }
+        catch (e) { btn.textContent = 'Excel failed: ' + e.message; }
+        btn.disabled = false; }; }
     catch (e) { $('#sqlr').innerHTML = `<div class="err">${esc(e.message)}</div>`; }
     $('#sqlrun').disabled = false;
   };

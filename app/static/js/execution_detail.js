@@ -399,7 +399,6 @@ function createEnhancedResultsTable(fields, rows) {
  */
 function setupExportButtons(results) {
     const exportJsonBtn = document.getElementById('export-json-btn');
-    const exportCsvBtn = document.getElementById('export-csv-btn');
     const exportXlsxBtn = document.getElementById('export-xlsx-btn'); // Get the new button
     const copyResultsBtn = document.getElementById('copy-results-btn');
     const executionId = config.executionId; // Get execution ID from global config
@@ -413,30 +412,10 @@ function setupExportButtons(results) {
         exportJsonBtn.onclick = canExportOrCopy ? () => exportData(results, `splunk_query_results_${executionId}.json`, 'application/json') : null;
     }
 
-    // CSV Export
-    if (exportCsvBtn) {
-        exportCsvBtn.disabled = !isTableData;
-        exportCsvBtn.title = isTableData ? "" : "CSV export only available for table-formatted results";
-        exportCsvBtn.onclick = isTableData ? () => {
-            const fieldNames = results.fields.map(field => (typeof field === 'object' && field !== null) ? field.name : String(field));
-            const csvContent = [
-                fieldNames.map(name => `"${String(name).replace(/"/g, '""')}"`).join(','), // Header row
-                ...results.rows.map(row => row.map(cell => { // Data rows
-                    if (cell === null || cell === undefined) return '';
-                    let value = (typeof cell === 'object') ? JSON.stringify(cell) : String(cell);
-                    // Quote if necessary
-                    if (/[",\n\r]/.test(value)) return `"${value.replace(/"/g, '""')}"`;
-                    return value;
-                }).join(','))
-            ].join('\n');
-            exportData(csvContent, `splunk_query_results_${executionId}.csv`, 'text/csv;charset=utf-8;');
-        } : null;
-    }
-
-    // XLSX Export (New)
+    // Excel export: the server writes the workbook (values as text, every row)
     if (exportXlsxBtn) {
         exportXlsxBtn.disabled = !isTableData;
-        exportXlsxBtn.title = isTableData ? "" : "XLSX export only available for table-formatted results";
+        exportXlsxBtn.title = isTableData ? "" : "Excel export only available for table-formatted results";
         // When clicked, navigate the browser to the download endpoint
         exportXlsxBtn.onclick = isTableData ? () => {
             window.location.href = `/api/query/execution/${executionId}/export/xlsx`;

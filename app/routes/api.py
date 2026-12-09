@@ -2,9 +2,8 @@ from voyager_settings import use_instance
 from urllib.parse import urlsplit
 import voyager_settings
 from flask import Blueprint, request, jsonify, Response, abort
-from io import BytesIO
 import json
-import openpyxl
+from voyager import xlsx
 import socket
 
 # Updated imports: Query removed, QueryDefinition and QueryExecution added
@@ -791,69 +790,29 @@ def export_execution_results_xlsx(execution_id):
         fields = results_data.get('fields', [])
         rows = results_data.get('rows', [])
 
-        # 5. Generate XLSX File using openpyxl
-        workbook = openpyxl.Workbook()
-        sheet = workbook.active
-        sheet.title = "Query Results"
+        # 5. The workbook, through Voyager's writer (X1, X5): every value as text (a logged =HYPERLINK(...) never
+        # runs), every row, a value longer than a cell continued whole in "Long values"; streamed from a temporary
+        # file that is removed once sent.
+        header_names = [str(f['name']) if isinstance(f, dict) and 'name' in f else str(f) for f in fields]
 
-        # Write header row - extract field names correctly
-        header_names = []
-        for field in fields:
-            if isinstance(field, dict) and 'name' in field:
-                header_names.append(str(field['name']))
-            else:
-                header_names.append(str(field)) # Handle simple string fields
-        if header_names:
-            sheet.append(header_names)
+        def cell(v):
+            if isinstance(v, (dict, list)):
+                try:
+                    return json.dumps(v)
+                except TypeError:
+                    return str(v)
+            return v
 
-        # Write data rows
-        for row_data in rows:
-            # Ensure row_data is a list/tuple for consistent processing
-            if not isinstance(row_data, (list, tuple)):
-                 # If not a list/tuple, wrap it as a single-element list
-                 # This might happen if results somehow aren't structured as expected
-                 logger.debug(f"XLSX Export: Row data for def {definition_id} is not a list/tuple, wrapping: {type(row_data)}")
-                 row_data = [row_data]
+        def data_rows():
+            for row_data in rows:
+                yield [cell(c) for c in (row_data if isinstance(row_data, (list, tuple)) else [row_data])]
 
-            processed_row = []
-            # Iterate based on the length of the row_data received
-            for cell in row_data:
-                if isinstance(cell, (dict, list)):
-                    # Convert complex types (dict, list) to JSON strings for Excel
-                    try:
-                        processed_row.append(json.dumps(cell))
-                    except TypeError:
-                         processed_row.append("#SerializationError#")
-                # Add more specific type handling here if needed (e.g., dates)
-                # openpyxl handles numbers, bools, None reasonably well by default
-                else:
-                     processed_row.append(cell) # Append directly
-
-            # Append the potentially processed row to the sheet
-            if processed_row: # Avoid appending empty rows if processing fails completely
-                 sheet.append(processed_row)
-
-        # openpyxl stores a string starting with "=" as a formula: a logged value such as =HYPERLINK(...) would run
-        # in Excel. Every value from the results stays text, exactly as found.
-        for sheet_row in sheet.iter_rows():
-            for c in sheet_row:
-                if c.data_type == "f":
-                    c.data_type = "s"
-
-        # 6. Save to In-Memory Stream
-        file_stream = BytesIO()
-        workbook.save(file_stream)
-        file_stream.seek(0) # Reset stream position
-
-        # 7. Create and Return Flask Response
+        path = xlsx.write_temp([("Query Results", header_names, data_rows())], "results.xlsx")
         logger.info(f"XLSX Export: Successfully generated XLSX file for execution {execution_id} (Definition {definition_id}).")
         return Response(
-            file_stream,
-            mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-            headers={
-                # Include execution ID in filename for uniqueness
-                'Content-Disposition': f'attachment; filename="splunk_query_results_{execution_id}.xlsx"'
-            }
+            xlsx.stream_and_remove(path),
+            mimetype=xlsx.MIME,
+            headers={'Content-Disposition': f'attachment; filename="splunk_query_results_{execution_id}.xlsx"'}
         )
 
     except Exception as e:

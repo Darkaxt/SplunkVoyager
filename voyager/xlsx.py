@@ -14,6 +14,8 @@ import json
 import math
 import os
 import re
+import shutil
+import tempfile
 import zipfile
 from pathlib import Path
 
@@ -192,6 +194,33 @@ def write_xlsx(path, sheets):
                     p.unlink()
             except OSError:
                 pass
+
+
+MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+
+
+def write_temp(sheets, name="export.xlsx"):
+    """write_xlsx into a new temporary folder; returns the workbook's path (the folder goes on failure)."""
+    d = Path(tempfile.mkdtemp(prefix="voyager-xlsx-"))
+    try:
+        write_xlsx(d / name, sheets)
+        return d / name
+    except BaseException:
+        shutil.rmtree(d, ignore_errors=True)
+        raise
+
+
+def stream_and_remove(path, chunk=1 << 16):
+    """The bytes of a write_temp workbook a chunk at a time; its folder is removed once read (or abandoned)."""
+    try:
+        with open(path, "rb") as fh:
+            while True:
+                b = fh.read(chunk)
+                if not b:
+                    return
+                yield b
+    finally:
+        shutil.rmtree(Path(path).parent, ignore_errors=True)
 
 
 def _sheet(b, want, header, rows, pre_escaped=False):

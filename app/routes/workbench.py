@@ -170,6 +170,12 @@ def attack_map_api(slug, jid, what):
         if what == "sql" and request.method == "POST":
             q = str((request.get_json(silent=True) or {}).get("sql") or "")
             return jsonify(am.sql(nd, q))
+        if what == "sql.xlsx" and request.method == "POST":
+            from voyager import xlsx
+            q = str((request.get_json(silent=True) or {}).get("sql") or "")
+            path = am.sql_xlsx(nd, q)
+            return Response(xlsx.stream_and_remove(path), mimetype=xlsx.MIME,
+                            headers={"Content-Disposition": f'attachment; filename="{slug}_{jid}_query.xlsx"'})
     except FileNotFoundError as e:
         return _err(e, 404)
     except Exception as e:                          # a bad query, a time limit: the message is the answer

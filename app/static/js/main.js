@@ -250,39 +250,6 @@ function exportData(data, filename, type) {
         } else {
             content = data;
         }
-    } else if (type === 'text/csv') {
-        if (typeof data === 'object') {
-            if (Array.isArray(data)) {
-                // Convert array of objects to CSV
-                if (data.length === 0) {
-                    content = '';
-                } else {
-                    const headers = Object.keys(data[0]);
-                    const rows = [
-                        headers.join(','),
-                        ...data.map(obj => headers.map(header => {
-                            const value = obj[header];
-                            if (value === null || value === undefined) return '';
-                            if (typeof value === 'string') {
-                                // Escape quotes and wrap in quotes if needed
-                                if (value.includes(',') || value.includes('"') || value.includes('\n')) {
-                                    return `"${value.replace(/"/g, '""')}"`;
-                                }
-                                return value;
-                            }
-                            return String(value);
-                        }).join(','))
-                    ];
-                    content = rows.join('\n');
-                }
-            } else {
-                // Convert object to CSV
-                const rows = Object.entries(data).map(([key, value]) => `${key},${value}`);
-                content = rows.join('\n');
-            }
-        } else {
-            content = data;
-        }
     } else {
         content = String(data);
     }

@@ -267,6 +267,16 @@ def sql(nd, text, limit=1000, timeout_s=60):
     return {"columns": cols, "rows": rows, "truncated": more, "seconds": round(time.time() - t, 2)}
 
 
+def sql_xlsx(nd, text, timeout_s=300):
+    """Every row of a SQL console statement as a workbook (X6); returns its temporary path (xlsx.stream_and_remove)."""
+    from voyager import xlsx
+    cols, rows = attack_store.iter_query(store(nd), text, timeout_s=timeout_s)
+    try:
+        return xlsx.write_temp([("Query", cols, rows)], "query.xlsx")
+    finally:
+        rows.close()
+
+
 def schema(nd):
     p = store(nd)
     db = _db(p)
