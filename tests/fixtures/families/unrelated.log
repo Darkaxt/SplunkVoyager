@@ -1,3 +1,3 @@
-2026-12-08 10:00:01,123 INFO [main] com.example.App - Started job 42 for tenant acme
-level=info msg="cache warm" duration_ms=12 module=cache
-2026-12-08 10:00:02,456 WARN [pool-1] com.example.Sync - retry 3 of 5 for batch 77
+Backup set rotated after the weekly window closed
+Nightly batch finished with every queue drained
+Disk usage summary generated for the shared volume

@@ -83,6 +83,17 @@ class MessageTrackingTest(unittest.TestCase):
             self.assertTrue(mail().recognised(f))
 
 
+class GenericKeysTest(unittest.TestCase):
+    def test_generic_key_names_are_not_mail_fields(self):
+        raw = "time=2026-12-09T10:00:00Z source=agent event=start bytes=10 reference=abc subject=x client_ip=192.0.2.1"
+        f, _, _ = mail().parse(raw, detect_format(raw), fields(raw, detect_format(raw)))
+        self.assertEqual(f, {})
+
+    def test_line_with_few_commas_not_parsed_as_a_row(self):
+        raw = "2026-12-09T10:00:00Z,RECEIVE"
+        self.assertEqual(list(mail().text_fields(raw, detect_format(raw))), [])
+
+
 class ChoiceTest(unittest.TestCase):
     def test_mail_fixtures_chosen_as_mail(self):
         for name in ("mail_msgtrk.log", "mail_fragment.log", "mail_kv.log"):

@@ -33,6 +33,7 @@ _MAIL = ("<email>",)
 _IP = ("<ipv4>", "<ipv6>")
 TRACKING = "message tracking"
 TRACKING_TAIL = "message tracking tail"
+_GENERIC = frozenset({"client-ip", "server-ip", "source", "reference"})   # other families' key names too
 
 
 def _row(s: str) -> list:
@@ -46,19 +47,19 @@ class Mail(Family):
     name = "mail"
     version = 1
     fields = COLUMNS
-    aliases = {c: [c, n] for c, n in zip(COLUMNS, (
+    aliases = {c: [n] for c, n in zip(COLUMNS, (
         "date-time", "client-ip", "client-hostname", "server-ip", "server-hostname", "source-context", "connector-id",
         "source", "event-id", "internal-message-id", "message-id", "network-message-id", "recipient-address",
         "recipient-status", "total-bytes", "recipient-count", "related-recipient-address", "reference",
         "message-subject", "sender-address", "return-path", "message-info", "directionality", "tenant-id",
         "original-client-ip", "original-server-ip", "custom-data", "transport-traffic-type", "log-id",
-        "schema-version"))}
+        "schema-version")) if n not in _GENERIC}
     text_labels = frozenset({TRACKING, TRACKING_TAIL})
     envelope_fields: dict = {}               # a tail's start can look like a syslog header: it is subject text
 
     def text_fields(self, raw, fmt):
         s = raw.split("\n", 1)[0]
-        if "," not in s:
+        if s.count(",") < 9:                         # a head reaches the event ID, a tail has eleven columns
             return
         head = _ISO.match(s) is not None
         tail = _ROW_TAIL.search(s[-80:]) is not None
