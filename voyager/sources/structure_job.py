@@ -35,10 +35,10 @@ def main(argv=None, log=print):
 
     for jid in saved.skipped_jobs(a.inv):
         log(f"skipped network job {jid}: it keeps aggregated rows, not raw events")
-    profiles, names, values, errors = {}, set(), ValueSet(Path(a.data_dir) / "sources"), []
+    profiles, names, values, errors, per_shape = {}, set(), ValueSet(Path(a.data_dir) / "sources"), [], set()
     t0, n = time.time(), 0
     try:
-        for ev in saved.saved_events(a.inv, errors):
+        for ev in saved.saved_events(a.inv, errors, per_shape):
             st = str(ev.get("sourcetype") or "unknown")
             p = profiles.get(st)
             if p is None:
@@ -64,6 +64,8 @@ def main(argv=None, log=print):
             for st, p in sorted(profiles.items()):
                 ps = store.pseudonym("sourcetype", st)
                 prof = p.to_dict()
+                if st in per_shape:                       # Stage 4.3 pulls keep a few events per shape, not all
+                    prof["per_shape"] = True
                 try:
                     body, status, reason = anonymised_body(ps, prof, None, values, names, extra), "pending", ""
                 except Blocked as b:

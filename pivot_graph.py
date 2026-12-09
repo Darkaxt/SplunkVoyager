@@ -165,29 +165,52 @@ def stale_pull(out_dir, query, masks, fmt):
     return m.get("format", fmt) != fmt and any(w.get("state") != "done" for w in m.get("windows", []))
 
 
-def run_export(args, query, out_dir, earliest, latest, chunk, fmt, masks=(), windows=None):
+def run_export(args, query, out_dir, earliest, latest, chunk, fmt, masks=(), windows=None, sink=None):
+    """One pull, newest window first, each window's events through sink() (voyager.mapper_store) in this process:
+    the folder keeps only the exporter's manifest (and node.json once a raw pull is done), never the events."""
     shown = mask_all(query, masks) if masks else query
     print(f"\n>>> export -> {out_dir}\n    {shown[:300]}", flush=True)
     if args.dry_run:
         return 0
+    from voyager import mapper_store as ms
+    from voyager import pull
+    out_dir = Path(out_dir)
+    if ms.legacy_parts(out_dir):
+        if ms.legacy_done(out_dir):
+            print("    (pulled by an earlier version: its events are read where they are)", flush=True)
+            return 0
+        se, sp = exporter(args)
+        if not stale_pull(out_dir, query, masks, fmt):
+            # finished the way it was started (part files, read once when done): its windows are kept (W8)
+            print("    (an earlier version's unfinished pull: finishing it as it was started)", flush=True)
+            ns = argparse.Namespace(query=query, out_dir=str(out_dir), earliest=earliest, latest=latest, chunk=chunk,
+                                    format=fmt, app=args.app, max_jobs=args.max_jobs, max_attempts=4,
+                                    accept_incomplete=False, retry_failed=True, keep_jobs=False, merge=False,
+                                    page_size=se.PAGE_SIZE, poll=int(args.poll or 15), job_ttl=3 * 86400,
+                                    search_level="fast", mask=[v for sec in masks for _, v in variants(sec)],
+                                    windows=windows)
+            try:
+                se.run(ns, sp)
+                return 0
+            except SystemExit as e:
+                if isinstance(e.code, int) or e.code is None:
+                    return e.code or 0
+                print(f"    export stopped: {e.code}", flush=True)
+                return 1
     se, sp = exporter(args)
     if stale_pull(out_dir, query, masks, fmt):
         print(f"    (the unfinished pull in this folder used another query or format: starting it again)", flush=True)
         shutil.rmtree(out_dir, ignore_errors=True)
-    ns = argparse.Namespace(query=query, out_dir=str(out_dir), earliest=earliest, latest=latest, chunk=chunk,
-                            format=fmt, app=args.app, max_jobs=args.max_jobs, max_attempts=4,
-                            accept_incomplete=False, retry_failed=True, keep_jobs=False, merge=False,
-                            page_size=se.PAGE_SIZE, poll=int(args.poll or 15), job_ttl=3 * 86400,
-                            search_level="fast", mask=[v for sec in masks for _, v in variants(sec)],
-                            windows=windows)
+        ms.drop(args.case, ms.run_of(args.case, out_dir))
+    out_dir.mkdir(parents=True, exist_ok=True)
+    s = sink()
     try:
-        se.run(ns, sp)
-        return 0
-    except SystemExit as e:
-        if isinstance(e.code, int) or e.code is None:
-            return e.code or 0
-        print(f"    export stopped: {e.code}", flush=True)
-        return 1
+        return pull.run_pull((se, sp), query, out_dir, earliest, latest, s, chunk=chunk, windows=windows,
+                             max_jobs=args.max_jobs, app=args.app, poll=int(args.poll or 15),
+                             masks=[v for sec in masks for _, v in variants(sec)], search_level="fast",
+                             retry_failed=True)
+    finally:
+        s.close()
 
 
 def pack_windows(bins, min_events=1000, max_events=50000, gap_hours=2):
@@ -254,7 +277,12 @@ def stage1_nodes(stage_dir, col="count"):
     """{(index, sourcetype): {'count': n, 'bins': {bin_epoch: n}}} from the stage-1 run (col: the count column,
     s<i> for one value of a search of several)."""
     nodes = {}
-    # JSONL since Stage 4.2; a finished pull of an older version is CSV
+    stage_dir = Path(stage_dir)
+    ms = _sinks()
+    if not ms.legacy_parts(stage_dir):                   # Stage 4.3: the hourly counts are in <case>/mapper.db
+        cdir = stage_dir.parents[2]
+        return ms.stage1(cdir, ms.run_of(cdir, stage_dir), col)
+    # an earlier version's pull: JSONL part files (CSV before Stage 4.2)
     rows = read_parts(stage_dir, "jsonl") if exportfiles.parts(stage_dir, "jsonl") else read_parts(stage_dir, "csv")
     for row in rows:
         idx, st = row.get("index", ""), row.get("sourcetype", "")
@@ -286,6 +314,7 @@ def cmd_seed(args):
         if getattr(args, "reset_range", False):
             # throw away this seed's results (stage 1 and raw pulls) and search again with the new range
             shutil.rmtree(Path(args.case) / "seeds" / sd["slug"], ignore_errors=True)
+            _drop_runs(args.case, f"seeds/{sd['slug']}")
             sd.update(earliest=args.earliest, latest=args.latest)
             sd.pop("variants", None)
             case_save(args.case, case)
@@ -313,7 +342,8 @@ def cmd_seed(args):
     # ---- stage 1
     base = args.base_search or "index=*"
     q1 = f"{base} {terms} | bin _time span=1h | stats count by index sourcetype _time"
-    rc = run_export(args, q1, seed_dir / "stage1", sd["earliest"], sd["latest"], args.chunk_stage1, "jsonl", masks)
+    rc = run_export(args, q1, seed_dir / "stage1", sd["earliest"], sd["latest"], args.chunk_stage1, "jsonl", masks,
+                    sink=lambda: _sinks().stage1_sink(args.case, seed_dir / "stage1"))
     if rc != 0:
         sys.exit(f"Stage 1 did not finish (exit {rc}). Rerun the same command to resume.")
     if args.dry_run:
@@ -346,7 +376,8 @@ def cmd_seed(args):
         q2 = (f"index={spl_quote(idx)} sourcetype={spl_quote(st)} {terms} "
               f"| fields _time _raw index sourcetype host | fields - _bkt _cd _si _serial _indextime _sourcetype _subsecond")
         out = seed_dir / "raw" / slug(f"{idx}__{st}", 90)
-        rc = run_export(args, q2, out, sd["earliest"], sd["latest"], None, "jsonl", masks, windows=rngs)
+        rc = run_export(args, q2, out, sd["earliest"], sd["latest"], None, "jsonl", masks, windows=rngs,
+                        sink=lambda: _sinks().raw_sink(args.case, out, {"index": idx, "sourcetype": st}))
         if rc != 0:
             failed += 1
             print(f"  !! raw pull for {idx}/{st} did not finish (exit {rc}); rerun to resume")
@@ -363,6 +394,16 @@ def cmd_seed(args):
             if s_["value"] == ioc:
                 s_["done"] = True
         case_save(args.case, case)
+
+
+def _sinks():
+    from voyager import mapper_store
+    return mapper_store
+
+
+def _drop_runs(cdir, prefix):
+    """What the pulls under <case>/<prefix> kept is forgotten with their folder."""
+    _sinks().drop(cdir, prefix)
 
 
 # =========================================================================== several values in one search
@@ -424,6 +465,7 @@ def cmd_seeds(args):
                           file=sys.stderr)
                 else:
                     shutil.rmtree(Path(args.case) / "seeds" / sd["slug"], ignore_errors=True)
+                    _drop_runs(args.case, f"seeds/{sd['slug']}")
                     print(f"Range of {v!r} reset to {args.earliest} -> {args.latest}; its earlier results were removed.",
                           file=sys.stderr)
                 for k in ("group", "gi", "done", "variants"):
@@ -500,7 +542,8 @@ def run_group(args, gid):
     sums = " ".join(f"sum(s{i}) as s{i}" for i in sorted(terms))
     base = args.base_search or "index=*"
     q1 = f"{base} {any_terms} | eval {marks} | bin _time span=1h | stats count {sums} by index sourcetype _time"
-    rc = run_export(args, q1, gdir / "stage1", g["earliest"], g["latest"], args.chunk_stage1, "jsonl")
+    rc = run_export(args, q1, gdir / "stage1", g["earliest"], g["latest"], args.chunk_stage1, "jsonl",
+                    sink=lambda: _sinks().stage1_sink(args.case, gdir / "stage1"))
     if rc != 0:
         print(f"  !! stage 1 did not finish (exit {rc}). Rerun the same command to resume.")
         return 1
@@ -538,13 +581,14 @@ def run_group(args, gid):
               + " | fields _time _raw index sourcetype host voyager_seeds"
               + " | fields - _bkt _cd _si _serial _indextime _sourcetype _subsecond")
         out = gdir / "raw" / slug(f"{idx}__{st}", 90)
-        rc = run_export(args, q2, out, g["earliest"], g["latest"], None, "jsonl", windows=rngs)
+        meta = {"index": idx, "sourcetype": st, "seeds": [str(i) for i in take]}
+        rc = run_export(args, q2, out, g["earliest"], g["latest"], None, "jsonl", windows=rngs,
+                        sink=lambda: _sinks().raw_sink(args.case, out, meta))
         if rc != 0:
             failed += 1
             print(f"  !! raw pull for {idx}/{st} did not finish (exit {rc}); rerun to resume")
         else:
-            (out / "node.json").write_text(json.dumps({"index": idx, "sourcetype": st, "seeds": [str(i) for i in take]}),
-                                           encoding="utf-8")
+            (out / "node.json").write_text(json.dumps(meta), encoding="utf-8")
     if not failed:
         case = case_load(args.case)
         for sd in case["seeds"]:
@@ -690,24 +734,20 @@ def cmd_build(args):
             return f"ix:{idx}", idx
         return f"st:{idx}/{st}", f"{idx} · {st}"
 
-    # sources pulled by more than one seed: only those need per-event dedup (keeps memory flat otherwise)
-    pulls = defaultdict(set)
-    raw_metas = []
-    for cdir, sd in seed_list:
-        for meta, _ in seed_raw(cdir, sd):
-            m = json.loads(Path(meta).read_text(encoding="utf-8"))
-            pulls[src_id(m["index"], m["sourcetype"])[0]].add(sd["value"])
-            raw_metas.append(meta)
-    shared = {k for k, v in pulls.items() if len(v) > 1}
-    total_bytes = sum(exportfiles.total_size(os.path.dirname(meta), "jsonl") for meta in raw_metas)
-    print(f"Reading {len(raw_metas)} raw source folder(s), {total_bytes / 1e9:.2f} GB of events", file=sys.stderr)
-    t_start, done_bytes, src_i = time.time(), 0, 0
+    # what each pull kept (<case>/mapper.db); an earlier version's pulls (part files) are read into it once (U1)
+    from voyager import mapper_store as ms
+    cdirs = list(dict.fromkeys(c for c, _ in seed_list))
+    for cdir in cdirs:
+        ms.ingest_legacy(cdir, log=lambda m: print(m, file=sys.stderr, flush=True))
+    readers = {cdir: ms.Reader(cdir) for cdir in cdirs}
+    raw_metas = [(cdir, meta) for cdir, sd in seed_list for meta, _ in seed_raw(cdir, sd)]
+    total_ev = sum(readers[c].events(ms.run_of(c, Path(m).parent)) for c, m in raw_metas)
+    print(f"Reading what {len(raw_metas)} raw pull(s) kept of {total_ev:,} events", file=sys.stderr)
+    t_start, done_ev, src_i = time.time(), 0, 0
     # long tail: entities too rare in a source to ever be drawn or listed get only a compact counter
     tail = {}            # key -> [count, first, last, source bitmask]
     tail_src = []        # source labels, index = bit
     full_per_src = max(args.max_entities, args.table_limit)
-    seen_ev = defaultdict(set)    # source node id -> event hashes already counted (event pulled by several seeds)
-    co_seen = defaultdict(set)    # (seed key a, seed key b) -> event hashes
     nodes = {}      # id -> node
     edges = {}      # (a, b) -> edge
     samples = defaultdict(list)
@@ -738,6 +778,7 @@ def cmd_build(args):
         for _, var in seed_terms[v]:
             seed_keys[var.lower()] = k
         seed_keys[v.lower()] = k
+    key_set = set(seed_keys.values())
     for cdir, sd in seed_list:
         sk = seed_keys[sd["value"].lower()]
         sn = node(sk, type=sk.split(":", 1)[0], label=sd["value"], seed=True)
@@ -756,102 +797,70 @@ def cmd_build(args):
         # raw pulls
         raw_bins = {}       # (index, sourcetype) -> {fine bin: events of this seed}
         raw_span = {}       # (index, sourcetype) -> [exact first, exact last] event time
-        lterms = [(lbl, var.lower()) for lbl, var in seed_terms[sd["value"]]]
-        others = [(ov, [v.lower() for _, v in ot]) for ov, ot in seed_terms.items() if ov != sd["value"]]
+        rd = readers[cdir]
         for meta, tag in seed_raw(cdir, sd):
             m = json.loads(Path(meta).read_text(encoding="utf-8"))
             nid, lbl = src_id(m["index"], m["sourcetype"])
             src_i += 1
-            folder = os.path.dirname(meta)
-            sbytes = exportfiles.total_size(folder, "jsonl")
-            t_src, last_tick = time.time(), time.time()
-            print(f"[{src_i}/{len(raw_metas)}] {m['index']} · {m['sourcetype']}  ({sbytes / 1e6:,.0f} MB)",
+            run, tg = ms.run_of(cdir, Path(meta).parent), ("" if tag is None else tag)
+            sev = rd.events(run)
+            t_src = time.time()
+            print(f"[{src_i}/{len(raw_metas)}] {m['index']} · {m['sourcetype']}  ({sev:,} events pulled)",
                   file=sys.stderr, flush=True)
             n = node(nid, type="source", label=lbl, by_index={}, by_st={})
             n["pulled"] = True
             nev = 0
             per_ent = {}   # key -> [count, tmin, tmax, type, label, {bin: n}]
-            dedup = nid in shared
-            nread = 0
             rb = raw_bins.setdefault((m["index"], m["sourcetype"]), defaultdict(int))
             rt = raw_span.setdefault((m["index"], m["sourcetype"]), [None, None])
-            for fpath, lineno, ev in read_parts_ref(folder):
-                nread += 1
-                if not nread % 20000 and time.time() - last_tick > 15:
-                    last_tick = time.time()
-                    print(f"      {nread:,} events, {len(per_ent):,} entities, "
-                          f"{nread / (last_tick - t_src):,.0f} ev/s", file=sys.stderr, flush=True)
-                if tag is not None and tag not in ev_tags(ev):
-                    continue                     # pulled with other values; not one of this value's events
-                t = to_epoch(ev.get("_time"))
-                raw = ev.get("_raw")
-                if t is None or not raw:
-                    continue
-                rb[int(t // bin_s * bin_s)] += 1
-                if rt[0] is None or t < rt[0]: rt[0] = t
-                if rt[1] is None or t > rt[1]: rt[1] = t
-                raw = raw if isinstance(raw, str) else json.dumps(raw)
-                low = raw.lower()
+            p = rd.pull(run, tg)                 # this value's events in the pull (before dedup), 60-s bins
+            if p:
+                for b, c in p["bins"].items():
+                    rb[int(b // bin_s * bin_s)] += c
+                rt[0] = p["tmin"] if rt[0] is None else min(rt[0], p["tmin"])
+                rt[1] = p["tmax"] if rt[1] is None else max(rt[1], p["tmax"])
                 vc = n.setdefault("variants", {})
-                for lbl, var in lterms:
-                    if var in low:
-                        vc[lbl] = vc.get(lbl, 0) + 1
-                h = None
-                # direct seed <-> seed link: the event also contains another seed (any form)
-                rraw = None
-                for ov, oterms in others:
-                    if not any(var in low for var in oterms):
-                        continue
-                    h = h or hashlib.sha1(f"{t}|{raw}".encode("utf-8", "replace")).digest()[:12]
-                    ok = seed_keys[ov.lower()]
-                    pair = tuple(sorted((sk, ok)))
-                    if h in co_seen[pair]:
-                        continue
-                    co_seen[pair].add(h)
-                    e = edge(pair[0], pair[1], "cooccur")
-                    e["bins"][int(t // bin_s * bin_s)] += 1
-                    e["count"] += 1
-                    e["first"] = t if "first" not in e else min(e["first"], t)
-                    e["last"] = max(e.get("last", t), t)
-                    if len(samples[pair]) < 5:
-                        rraw = rraw or (raw if args.no_redact else redact(raw))
-                        samples[pair].append({"t": t, "raw": rraw, "src": n["label"]})
-                if dedup:               # same source pulled by another seed: count each event once
-                    h = h or hashlib.sha1(f"{t}|{raw}".encode("utf-8", "replace")).digest()[:12]
-                    if h in seen_ev[nid]:
-                        continue
-                    seen_ev[nid].add(h)
-                nev += 1
-                raw = rraw or (raw if args.no_redact else redact(raw))
-                b = int(t // bin_s * bin_s)
-                ref = None
-                for typ, val in sorted(extract(raw, ev.get("host"))):
-                    k = seed_keys.get(val.lower(), f"{typ}:{val.lower()}")   # value of any seed -> that seed's node
-                    if k == sk:
-                        continue
-                    pe = per_ent.get(k)
-                    if pe is None:
-                        tv = (nodes[k]["type"], nodes[k]["label"]) if k in nodes and nodes[k].get("seed") else (typ, val)
-                        pe = per_ent[k] = [0, t, t, tv[0], tv[1], {}]
-                    pe[0] += 1
-                    if t < pe[1]: pe[1] = t
-                    if t > pe[2]: pe[2] = t
-                    pe[5][b] = pe[5].get(b, 0) + 1
-                    sl = samples[(nid, k)]
-                    if len(sl) < 3:
-                        # keep a pointer, not the text: read back only for entities that reach the HTML
-                        ref = ref or (fpath, lineno, t)
-                        sl.append(ref)
+                for vl, c in sorted(p["variants"].items()):
+                    vc[vl] = vc.get(vl, 0) + c
+                nev = p["nev"]                   # counted once: an event pulled before counts there
+            # direct seed <-> seed link: events of this pull that also hold another seed (any form), each once
+            for a, b2, cnt, tmin, tmax, cb in rd.co(run, tg):
+                if a not in key_set or b2 not in key_set:
+                    continue                     # a value no longer in the case
+                e = edge(a, b2, "cooccur")
+                for b, c in cb.items():
+                    e["bins"][int(b // bin_s * bin_s)] += c
+                e["count"] += cnt
+                e["first"] = tmin if "first" not in e else min(e["first"], tmin)
+                e["last"] = max(e.get("last", tmax), tmax)
+                if not samples.get((a, b2)):
+                    samples[(a, b2)] = [{"t": t, "raw": raw if args.no_redact else redact(raw), "src": src_id(i_, s_)[1]}
+                                        for t, raw, i_, s_ in rd.co_samples(a, b2)]
+            smp = rd.samples(run, tg)
+            for typ, low, val, cnt, tmin, tmax, eb in rd.entities(run, tg):
+                k = seed_keys.get(low, f"{typ}:{low}")   # value of any seed -> that seed's node
+                if k == sk:
+                    continue
+                pe = per_ent.get(k)
+                if pe is None:
+                    tv = (nodes[k]["type"], nodes[k]["label"]) if k in nodes and nodes[k].get("seed") else (typ, val)
+                    pe = per_ent[k] = [0, tmin, tmax, tv[0], tv[1], {}]
+                pe[0] += cnt
+                pe[1], pe[2] = min(pe[1], tmin), max(pe[2], tmax)
+                for b, c in eb.items():
+                    bb = int(b // bin_s * bin_s)
+                    pe[5][bb] = pe[5].get(bb, 0) + c
+                sl = samples[(nid, k)]
+                for ev_id, t in smp.get((typ, low), ()):
+                    if len(sl) < 3 and (cdir, ev_id, t) not in sl:
+                        sl.append((cdir, ev_id, t))  # a pointer: the text is read only for what reaches the HTML
             n["raw_events"] = n.get("raw_events", 0) + nev
             for fld, v in (("by_index", m["index"]), ("by_st", m["sourcetype"])):
                 if not n[fld].get(v):           # no stage-1 count for it: use the pulled events
                     n[fld][v] = n[fld].get(v, 0) + nev
-            done_bytes += sbytes
-            el = time.time() - t_start
-            eta = el / done_bytes * (total_bytes - done_bytes) if done_bytes else 0
+            done_ev += sev
             print(f"      {nev:,} events, {len(per_ent):,} entities in {time.time() - t_src:,.0f}s"
-                  f"  | overall {done_bytes / max(total_bytes, 1):.0%}, ~{eta / 60:,.0f} min left",
-                  file=sys.stderr, flush=True)
+                  f"  | overall {done_ev / max(total_ev, 1):.0%}", file=sys.stderr, flush=True)
             ranked = sorted(per_ent, key=lambda k: -per_ent[k][0])
             if len(ranked) > full_per_src:
                 if n["label"] not in tail_src:
@@ -977,13 +986,11 @@ def cmd_build(args):
                 wanted[x[0]].add(x[1])
     texts = {}
     if not args.sanitize:
-        for fpath, lines in wanted.items():
-            with exportfiles.open_part(fpath) as fh:
-                for i, line in enumerate(fh):
-                    if i in lines:
-                        r = json.loads(line).get("_raw")
-                        r = r if isinstance(r, str) else json.dumps(r)
-                        texts[(fpath, i)] = r if args.no_redact else redact(r)
+        for cdir, ids in wanted.items():
+            for i, r in readers[cdir].texts(ids).items():
+                texts[(cdir, i)] = r if args.no_redact else redact(r)
+    for rd in readers.values():
+        rd.close()
     for k in list(samples):
         samples[k] = [x if isinstance(x, dict) else {"t": x[2], "raw": texts.get((x[0], x[1]), "")}
                       for x in samples[k]]
@@ -1013,12 +1020,13 @@ def cmd_build(args):
         return o
     out_nodes = [ser_node(n) for n in nodes.values()]
     out_edges = []
-    for e in edges.values():
+    # a fixed order: what a pull found first depends on which values the case held when it ran
+    for e in sorted(edges.values(), key=lambda e: (e["s"], e["t"], e["kind"])):
         bins = sorted(e["bins"].items())
         out_edges.append({"s": e["s"], "t": e["t"], "kind": e["kind"], "count": e["count"],
                           "b": [[k, v] for k, v in bins], "share": round(e.get("share", 0), 4),
                           "ft": e.get("first"), "last": e.get("last")})
-    samp = {} if args.sanitize else {f"{a}|{b}": v for (a, b), v in samples.items()}
+    samp = {} if args.sanitize else {f"{a}|{b}": v for (a, b), v in sorted(samples.items())}
     seeds_out = [{"value": mapping.get(s["value"], s["value"]) if args.sanitize else s["value"],
                   "key": seed_keys[s["value"].lower()], "earliest": s["earliest"], "latest": s["latest"],
                   "variants": s.get("variants", ["as given"]),

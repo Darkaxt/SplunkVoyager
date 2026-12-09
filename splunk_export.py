@@ -16,7 +16,7 @@ Main command: run (resumable, split by time windows)
   python splunk_export.py run "@query.spl" --earliest 2026-11-01 --latest 2026-11-20 \\
          --chunk 1d --app search --out-dir exports\\rps
   - Runs one Splunk job per window (--max-jobs at a time), downloads each window to its
-    own file (part-0001 = earliest), and retries windows that fail or come back with
+    own file (part-0001 = first planned window), and retries windows that fail or come back with
     indexer-peer errors. Add --merge to also get one merged file.
   - Progress lives in exports\\rps\\manifest.json. After any interruption run:
         python splunk_export.py run --out-dir exports\\rps
@@ -31,6 +31,7 @@ Other commands
   delete <SID|URL> [...]    remove jobs, even stuck ones (tries DELETE, cancel, then a 5s lifetime)
 """
 import argparse
+import contextlib
 import json
 import os
 import re
@@ -440,6 +441,11 @@ def write_page(resp, fh, fmt, first):
     return len(rows)
 
 
+def page_rows(resp):
+    """The rows of one JSON results page."""
+    return resp.json().get("results", [])
+
+
 def page_has_rows(resp, fmt):
     try:
         return bool(resp.json().get("results"))
@@ -448,10 +454,12 @@ def page_has_rows(resp, fmt):
 
 
 def download_job(sp, sid, app, content, out, fmt, page_size, start_offset=0, quiet=False, notes=None):
-    """Page through a finished job until an empty page. Returns records written in total.
+    """Page through a finished job until an empty page. Returns records written in total. `out` is a file path,
+    or a callable taking each page's rows (a sink: nothing is written to disk).
     Job counts are only a hint: they can be 0 on odd jobs while data still exists. Fewer records than the
     job announced is reported (log and notes) rather than passed off silently as a complete window."""
-    out = Path(out)
+    sink = out if callable(out) else None
+    out = None if sink else Path(out)
     counts = {"results": int(content.get("resultCount", 0)), "events": int(content.get("eventCount", 0))}
     order = ["results", "events"] if content.get("reportSearch") or counts["results"] else ["events", "results"]
     api_fmt = "json"
@@ -468,19 +476,26 @@ def download_job(sp, sid, app, content, out, fmt, page_size, start_offset=0, qui
             endpoint = ep
             break
     if endpoint is None:
-        if start_offset == 0:
+        if start_offset == 0 and not sink:
             out.write_text("", encoding="utf-8")
         return start_offset
 
     total = counts[endpoint] or None
     offset = start_offset
     t0 = time.time()
-    with open(out, "a" if start_offset else "w", encoding="utf-8", newline="") as fh:
+    with (contextlib.nullcontext() if sink else
+          open(out, "a" if start_offset else "w", encoding="utf-8", newline="")) as fh:
         while total is None or offset < total:
             n = page_size if total is None else min(page_size, total - offset)
             r = sp.results_page(sid, app, offset, n, api_fmt, endpoint)
-            got = 0 if r is None else write_page(r, fh, fmt, first=(offset == 0))
-            fh.flush()
+            if sink:
+                rows = [] if r is None else page_rows(r)
+                if rows:
+                    sink(rows)
+                got = len(rows)
+            else:
+                got = 0 if r is None else write_page(r, fh, fmt, first=(offset == 0))
+                fh.flush()
             if got == 0:
                 break
             offset += got
@@ -620,9 +635,10 @@ def plan(args, sp):
         ranges = [(earliest, latest)]
     if latest <= earliest:
         sys.exit("--latest must be after --earliest")
-    # newest first: the latest window is submitted first, so the most recent facts arrive first; --grow
-    # starts with one --chunk and doubles each next window up to --max-chunk (few jobs for a long quiet past)
-    newest = getattr(args, "newest_first", False)
+    # newest first (the default since Stage 4.3, W0): the latest window is submitted first, so the most recent
+    # facts arrive first; --oldest-first plans the other way. --grow starts with one --chunk and doubles each
+    # next window up to --max-chunk (few jobs for a long quiet past)
+    newest = not getattr(args, "oldest_first", False)
     grow = getattr(args, "grow", False)
     max_step = parse_chunk(getattr(args, "max_chunk", None) or "1d")
     bounds = []
@@ -664,15 +680,17 @@ def keep_awake(on):
         log(f"(could not change sleep setting: {e})")
 
 
-def run(args, sp):
+def run(args, sp, sink=None):
     keep_awake(True)
     try:
-        return _run(args, sp)
+        return _run(args, sp, sink)
     finally:
         keep_awake(False)
 
 
-def _run(args, sp):
+def _run(args, sp, sink=None):
+    """With a `sink` (voyager.pull.WindowSink) each window's rows go to it in this process and no file is
+    written; the sink, not this manifest, records which windows are done."""
     man = Manifest(args.out_dir)
     if man.exists():
         man.load()
@@ -712,12 +730,18 @@ def _run(args, sp):
     for w in man.windows:
         if w["state"] == "downloading":
             w["state"] = "running"
+    if sink:            # the sink committed these (a kill can come between its commit and this manifest)
+        for w in man.windows:
+            if w["state"] != "done" and sink.done(w["n"]):
+                if w.get("sid") and not args.keep_jobs:
+                    cancel_quietly(sp, w["sid"])
+                w["state"], w["file"] = "done", None
     man.save()
 
     # each finished window is compressed into its own zip in the background, so loose files never pile up;
     # windows finished before (also by older versions, or before a restart) are compressed first
     packer = None
-    if not getattr(args, "no_pack", False):
+    if not getattr(args, "no_pack", False) and not sink:
         import exportfiles
         from concurrent.futures import ThreadPoolExecutor
         packer = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pack")
@@ -816,16 +840,34 @@ def _run(args, sp):
                     w["notes"].append(t)
                 # 3) download
                 w["state"] = "downloading"
-                w["file"] = f"part-{w['n']:04d}.{ext}"
+                w["file"] = None if sink else f"part-{w['n']:04d}.{ext}"
                 man.save()
                 log(f"Window {w['n']}: done ({int(c.get('resultCount', 0)):,} results), downloading...")
-                w["records"] = download_job(sp, w["sid"], app, c, man.dir / w["file"], fmt, args.page_size,
-                                            quiet=True, notes=w["notes"])
+                if sink:
+                    sink.begin(w)
+                    try:
+                        w["records"] = download_job(sp, w["sid"], app, c, sink.rows, fmt, args.page_size,
+                                                    quiet=True, notes=w["notes"])
+                        sink.commit(w, w["records"])
+                    except (AuthError, JobGone, requests.exceptions.RequestException):
+                        sink.abort(w)       # the window is fetched again from its start
+                        raise
+                    except Exception:
+                        sink.abort(w)       # the analysis failed: free this run's jobs on Splunk, then stop
+                        cancel_active(man, sp)
+                        raise
+                    except BaseException:
+                        sink.abort(w)       # killed: resumable, the jobs keep their TTL
+                        raise
+                else:
+                    w["records"] = download_job(sp, w["sid"], app, c, man.dir / w["file"], fmt, args.page_size,
+                                                quiet=True, notes=w["notes"])
                 w["state"] = "done"
                 w["finished"] = datetime.now().isoformat(timespec="seconds")
                 man.save()
                 next_submit = 0  # a slot on Splunk is free again
-                log(f"Window {w['n']}: saved {w['records']:,} records to {w['file']}")
+                log(f"Window {w['n']}: " + (f"analysed {w['records']:,} records" if sink
+                                            else f"saved {w['records']:,} records to {w['file']}"))
                 if packer:
                     packer.submit(exportfiles.pack_part, man.dir / w["file"], log)
                 if not args.keep_jobs:
@@ -859,7 +901,7 @@ def _run(args, sp):
         log(f"{len(failed)} window(s) failed after {args.max_attempts} attempts. Fix the cause and rerun with "
             f"--retry-failed to try them again. Not merging yet.")
         sys.exit(2)
-    if args.merge:
+    if args.merge and not sink:
         merge(man, fmt)
     files = [w["file"] for w in sorted(man.windows, key=lambda w: w["earliest"]) if w["file"]]
     if files and not args.merge:
@@ -1079,7 +1121,8 @@ def main():
     p.add_argument("--latest", default=None)
     p.add_argument("--chunk", help="window size, e.g. 30m, 6h, 1d (default: whole range as one window)")
     p.add_argument("--max-jobs", type=int, default=2, help="windows running at once on Splunk (default 2)")
-    p.add_argument("--newest-first", action="store_true", help="plan and submit the latest window first")
+    p.add_argument("--newest-first", action="store_true", help="(the default) plan and submit the latest window first")
+    p.add_argument("--oldest-first", action="store_true", help="plan and submit the earliest window first")
     p.add_argument("--grow", action="store_true",
                    help="first window is --chunk long, each next one doubles up to --max-chunk")
     p.add_argument("--max-chunk", default="1d", help="largest window with --grow (default 1d)")

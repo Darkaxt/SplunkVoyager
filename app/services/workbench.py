@@ -2,8 +2,9 @@
 
 Layout under data/investigations/<slug>/:
   investigation.json
-  network/<job id>/   export/ (Splunk windows), requests.jsonl.gz, analysis.json(.gz), analysis.view.json,
-                      report.html, findings.json
+  network/<job id>/   stream.db (what matters of each Splunk window: groups with a payload, size samples,
+                      credentials), pull/manifest.json, analysis.json(.gz), analysis.view.json, attack.db,
+                      report.html, findings.json; runs made before Stage 4.3: export/ and requests.jsonl.gz
   entities/           one pivot case shared by all entity jobs: case.json, seeds/, graph.html
   jobs/<job id>/      job.json (steps, status), log.txt
 Jobs run in jobrun.py, detached from the web app.
@@ -232,8 +233,10 @@ def get_investigation(slug):
         busy = any(x["kind"] == "reanalysis" and (x.get("meta") or {}).get("target") == j["id"]
                    and x["status"] in ("running", "waiting", "queued") for x in jobs)
         net.append({"job": j["id"], "title": j["title"], "status": "reanalysing" if busy else j["status"],
-                    "can_reanalyse": _requests_path(nd).is_file() and not busy
+                    "can_reanalyse": (_requests_path(nd).is_file() or (nd / "stream.db").is_file()) and not busy
                                      and j["status"] not in ("running", "waiting", "queued"),
+                    "can_search_again": bool((_read(d / "jobs" / j["id"] / "job.json", {}).get("meta") or {}).get("base"))
+                                        and j["status"] not in ("running", "waiting", "queued"),
                     "report": (nd / "report.html").is_file() and f"network/{j['id']}/report.html",
                     "map": (nd / "attack_map.html").is_file() and f"network/{j['id']}/attack_map.html",
                     "map_url": ((nd / "attack.db").is_file() or (nd / "analysis.json").is_file()
@@ -335,16 +338,19 @@ def impact(slug, action, jid=None, values=None, earliest=None, latest=None):
                                "attack_map.html") if (nd / f).is_file()]
             return {"title": f"Re-analyse “{title}”?", "token": f"reanalyze:{jid}", "label": "Re-analyse",
                     "lines": [f"Replaced with the new results: {', '.join(out) or 'nothing yet'}.",
-                              "The export is kept and Splunk isn't queried. The current report can't be restored."]}
+                              ("What the run kept of each window is analysed again" if (nd / "stream.db").is_file()
+                               else "The export is kept") + " and Splunk isn't queried. "
+                              "The current report can't be restored."]}
         if st["kind"] == "network":
             nd = d / "network" / jid
             size, files = _du(nd)
             ex, _ = _du(nd / "export")
+            ex += sum(f.stat().st_size for f in nd.glob("stream.db*") if f.is_file())
             re_n = sum(1 for j in (d / "jobs").glob("reanalysis-*")
                        if (_read(j / "job.json", {}).get("meta") or {}).get("target") == jid)
             return {"title": f"Delete the network run “{title}”?", "type": "delete", "token": "delete",
                     "label": "Delete run", "lines": [
-                        f"{_human(size)} in {files:,} files are removed, including the Splunk export ({_human(ex)}), "
+                        f"{_human(size)} in {files:,} files are removed, including what was kept from Splunk ({_human(ex)}), "
                         f"the report, findings and attack map" + (f", and its {re_n} re-analysis job(s)" if re_n else "") + ".",
                         "Getting them back means exporting from Splunk again. This cannot be undone."]}
         return {"title": f"Remove the job “{title}”?", "token": f"delete:{jid}", "label": "Remove job",
@@ -367,7 +373,14 @@ def impact(slug, action, jid=None, values=None, earliest=None, latest=None):
                     if stay else ", with the graph and the auth report.")]
         if kept:
             lines.append(f"{len(kept)} search folder(s) are shared with values that stay: they are kept, and the "
-                         "removed values' events in them are no longer used.")
+                         "removed values' events in them are no longer used. An event found there by a removed value "
+                         "and by one that stays keeps its authentication events, but what the event names was counted "
+                         "under the value listed first in the search: if that is a removed value, those counts are "
+                         "shown again only after the values that stay are searched again.")
+        if values is not None and stay:
+            lines.append("An event found by a removed value and by a value searched separately that stays was counted "
+                         "under the value searched first: if that is a removed value, the graph shows the event no "
+                         "longer until the value that stays is searched again (its authentication events stay).")
         lines.append("Getting them back means searching Splunk again. This cannot be undone.")
         if values is not None:
             lines.append("The values: " + ", ".join(s["value"] for s in gone))
@@ -650,16 +663,15 @@ def start_network(slug, base, extract="", fields=None, earliest=None, latest=Non
     (nd / "query.spl").write_text(spl, encoding="utf-8")
     pa = ROOT / "payload_analyzer"
     common = _common_export_args(d)     # --base B --locale L, then --max-jobs N [--app A]
+    # newest window first, each analysed as it comes; only what matters is kept (stream.db), and the analysis,
+    # attack store, report and findings are rebuilt while it runs. Resume continues with the windows not done.
     steps = [
-        # splunk_export.py: --base/--locale are global options (before "run"), the rest belong to "run"
-        {"name": "Splunk export", "argv": [PY, str(ROOT / "splunk_export.py")] + common[:4] + [
-                                           "run", "@" + str(nd / "query.spl"),
-                                           f"--earliest={earliest}", f"--latest={latest}", "--chunk", chunk,
-                                           "--out-dir", str(nd / "export"), "-f", "jsonl"] + common[4:],
-         "progress": [str(nd / "export" / "manifest.json")]},
-        {"name": "Merge time windows", "argv": [PY, str(ROOT / "network_feed.py"), "merge", str(nd / "export"),
-                                                "-o", str(nd / "requests.jsonl.gz")]},
-    ] + _analysis_steps(nd, f"Attack map · {title}", low_memory)
+        {"name": "Splunk stream and analysis", "argv": [PY, str(ROOT / "network_feed.py"), "stream", str(nd),
+                                                        "--query", "@" + str(nd / "query.spl"),
+                                                        f"--earliest={earliest}", f"--latest={latest}",
+                                                        "--chunk", chunk] + common,
+         "progress": [str(nd / "pull" / "manifest.json")]},
+    ]
     _modify_job(d / "jobs" / jid, lambda job: job.update(steps=steps))
     _spawn(d / "jobs" / jid)
     return jid
@@ -752,7 +764,8 @@ def reanalyze_network(slug, jid):
     """Run Payload Analyzer again on a finished export (e.g. after updating it); Splunk isn't queried."""
     d = inv_dir(slug)
     nd = d / "network" / jid
-    if not _requests_path(nd).is_file():
+    stream = (nd / "stream.db").is_file()
+    if not stream and not _requests_path(nd).is_file():
         raise ValueError("this run has no merged export yet: let it finish (or Resume it) first")
     for j in (d / "jobs").glob("*"):
         st = job_status(d, j.name, tail=0)
@@ -760,11 +773,23 @@ def reanalyze_network(slug, jid):
             raise RuntimeError("this run is already being processed")
     job = _read(d / "jobs" / jid / "job.json", {})
     title = job.get("title", jid)
-    new = _new_job(d, "reanalysis", f"Re-analyse: {title}",
-                   _analysis_steps(nd, f"Attack map · {title}", (job.get("meta") or {}).get("low_memory")),
-                   meta={"target": jid})
+    steps = ([{"name": "Analysis from the stream", "argv": [PY, str(ROOT / "network_feed.py"), "refresh", str(nd)]}]
+             if stream else _analysis_steps(nd, f"Attack map · {title}", (job.get("meta") or {}).get("low_memory")))
+    new = _new_job(d, "reanalysis", f"Re-analyse: {title}", steps, meta={"target": jid})
     _spawn(d / "jobs" / new)
     return new
+
+
+def search_network_again(slug, jid):
+    """W6: query Splunk again from the run's provenance (search, field names, range, window size) as a new run;
+    the run it came from stays as it is."""
+    job = _read(inv_dir(slug) / "jobs" / jid / "job.json", {})
+    m = job.get("meta") or {}
+    if job.get("kind") != "network" or not m.get("base"):
+        raise ValueError("this run does not record the search that started it")
+    return start_network(slug, m["base"], m.get("extract") or "", m.get("fields") or {}, m.get("earliest"),
+                         m.get("latest"), m.get("chunk") or "1d", f"{job.get('title', jid)} (searched again)",
+                         bool(m.get("low_memory")))
 
 
 # ------------------------------------------------------------------ module: entity evolution mapper (pivot graph)
@@ -836,7 +861,7 @@ def _graph_job(slug, kind, key, what, name, earliest, latest):
     # the value comes from the logs: after "--" a value such as "--base-search=... | delete" stays a value
     argv += ["--", key]
     steps = [{"name": f"{label}: {key[:60]}", "argv": argv,
-              "progress": [str(d / "graph" / "runs" / run / "*" / "export" / "manifest.json")]}]
+              "progress": [str(d / "graph" / "runs" / run / "*" / "manifest.json")]}]
     jid = _new_job(d, "transform", f"{label}: {key}"[:100], steps, lock="transform",
                    meta={"kind": kind, "key": key, what: name, "run": run})
     _spawn(d / "jobs" / jid)
@@ -996,8 +1021,8 @@ def start_auth(slug):
     return jid
 
 
-ENTITY_OUTPUTS = ("graph.html", "graph_entities.xlsx", "auth_report.html", "auth_events.xlsx", "auth_events.jsonl",
-                  "graph_entities.csv", "auth_events.csv")      # the last two: older investigations (U1)
+ENTITY_OUTPUTS = ("graph.html", "graph_entities.xlsx", "auth_report.html", "auth_events.xlsx",
+                  "auth_events.jsonl", "graph_entities.csv", "auth_events.csv")     # the last three: older investigations (U1)
 
 
 def _entities_plan(d, values=None):
@@ -1037,8 +1062,10 @@ def delete_entities(slug, values=None):
         shutil.rmtree(ed, ignore_errors=True)
         return None
     case, gone, stay, dirs, _ = _entities_plan(d, set(values))
+    from voyager import mapper_store
     for p in dirs:
         shutil.rmtree(p, ignore_errors=True)
+        mapper_store.drop(ed, p.relative_to(ed).as_posix())     # what their pulls kept (Stage 4.3)
     case["seeds"] = stay
     used = {s.get("group") for s in stay}
     case["groups"] = {g: v for g, v in (case.get("groups") or {}).items() if g in used}

@@ -1,22 +1,22 @@
-"""Pick sample authentication events from an entity-mapper dump, a few per sourcetype and per kind (failed,
-successful, lockout, other), so the log formats can be seen without browsing every folder.
+"""Pick sample authentication events from an entity-mapper investigation, a few per sourcetype and per kind
+(failed, successful, lockout, other), so the log formats can be seen without browsing every folder.
 
   python auth_samples.py data\\investigations\\<case>                 -> <case>\\auth_samples.txt
   python auth_samples.py data\\investigations\\<case> --mask-ips -n 4 --all
 
-Reads the dump as it is (loose part files or zips). Only sourcetypes that look authentication-related are
-looked at unless --all. Events of the same shape (digits ignored) are shown once. Review the file before
+The entity mapper keeps up to 10 events of each shape-distinct kind per pull and sourcetype as the windows
+arrive (<entities>/mapper.db, Stage 4.3); an earlier version's raw folders are read into it first. Only pulls
+that look authentication-related are shown unless --all. Events of the same shape (digits ignored) are shown
+once. Review the file before
 sharing it: --mask-ips replaces IPv4 addresses consistently, user names and host names are left as they are.
 """
 import argparse
 import ipaddress
-import json
 import re
 import sys
 from collections import defaultdict
 from pathlib import Path
 
-import exportfiles
 
 RELEVANT = re.compile(r"oracle|linux|secure|auth|win|syslog|sshd|weblogic|db", re.I)
 KINDS = [
@@ -33,9 +33,20 @@ def shape(raw):
     return re.sub(r"\d+", "#", raw)[:300]
 
 
+# kind_of runs on every pulled event: the patterns on the lower-cased text (no re.I), each tried only when one of
+# the literals every one of its alternatives contains is there (same result as KINDS, about half the time)
+_LOW = [(k, re.compile(rx.pattern.lower())) for k, rx in KINDS]
+_LIT = {"lockout": ("28000", "locked", "4740"),
+        "failed": ("1017", "invalid username", "logon denied", "failed", "authentication failure", "4625", "auth",
+                   "incorrect password"),
+        "successful": ("4624", "accepted ", "session opened", "establish", "logon", "connect", "logged in",
+                       "login succe")}
+
+
 def kind_of(raw):
-    for k, rx in KINDS:
-        if rx.search(raw):
+    low = raw.lower()
+    for k, rx in _LOW:
+        if any(x in low for x in _LIT[k]) and rx.search(low):
             return k
     return "other"
 
@@ -62,52 +73,30 @@ def main():
     ap.add_argument("-n", type=int, default=3, help="samples per sourcetype and kind (default 3)")
     ap.add_argument("--all", action="store_true", help="every sourcetype, not only authentication-looking ones")
     ap.add_argument("--mask-ips", action="store_true", help="replace IPv4 addresses (consistently)")
-    ap.add_argument("--max-events", type=int, default=200000, help="events read per folder at most")
+    ap.add_argument("--max-events", type=int, default=200000, help="ignored since Stage 4.3 (every event is counted)")
     ap.add_argument("-o", "--output")
     a = ap.parse_args()
+    from voyager import mapper_store as ms
     root = Path(a.case)
     ed = root / "entities" if (root / "entities").is_dir() else root
-    seeds = ed / "seeds" if ((ed / "seeds").is_dir() or (ed / "groups").is_dir()) else root
-    dirs = sorted(p for p in seeds.glob("*/raw/*") if p.is_dir())
-    if seeds == ed / "seeds":
-        dirs += sorted(p for p in (ed / "groups").glob("*/raw/*") if p.is_dir())   # values searched together
-    if not dirs:
+    seeds = ed / "seeds"
+    if not ms.has_pulls(ed):
         sys.exit(f"No raw folders under {seeds}")
+    ms.ingest_legacy(ed, log=lambda m: print(m, file=sys.stderr))
     mask = masker() if a.mask_ips else (lambda s: s)
     picked = defaultdict(lambda: defaultdict(list))      # sourcetype -> kind -> [(host, time, raw)]
     shapes = defaultdict(set)
     counts = defaultdict(lambda: defaultdict(int))
-    for d in dirs:
-        meta = {}
-        try:
-            meta = json.loads((d / "node.json").read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            pass
-        name = d.name
+    rows, kinds = ms.auth_samples(ed)
+    for name, st, k, n in kinds:
+        if a.all or RELEVANT.search(name):
+            counts[st][k] += n
+    for name, st, k, sh, host, t, raw in rows:
         if not a.all and not RELEVANT.search(name):
             continue
-        read = 0
-        for part in exportfiles.parts(d, "jsonl"):
-            with part.open() as fh:
-                for line in fh:
-                    if read >= a.max_events:
-                        break
-                    try:
-                        r = json.loads(line)
-                    except ValueError:
-                        continue
-                    r = r.get("result", r) if isinstance(r, dict) else {}
-                    raw = str(r.get("_raw") or "")
-                    if not raw:
-                        continue
-                    read += 1
-                    st = r.get("sourcetype") or meta.get("sourcetype") or name
-                    k = kind_of(raw)
-                    counts[st][k] += 1
-                    sh = shape(raw)
-                    if len(picked[st][k]) < a.n and (k, sh) not in shapes[st]:
-                        shapes[st].add((k, sh))
-                        picked[st][k].append((r.get("host", ""), r.get("_time", ""), raw[:3000]))
+        if len(picked[st][k]) < a.n and (k, sh) not in shapes[st]:
+            shapes[st].add((k, sh))
+            picked[st][k].append((host, t, raw[:3000]))
     out = Path(a.output) if a.output else (root / "auth_samples.txt")
     with open(out, "w", encoding="utf-8", newline="\n") as fh:
         fh.write(f"Sample events from {seeds} (kinds guessed by keywords; review before sharing)\n")

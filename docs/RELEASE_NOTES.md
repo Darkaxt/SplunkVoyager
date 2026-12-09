@@ -1,5 +1,70 @@
 # Release notes
 
+## Release 4 (2026-12-09): newest first, analysed window by window, nothing dumped to disk
+
+Maturation stage 4.3 complete (`docs/MATURATION.md`, requirements W0-W8). Every Splunk pull asks for the newest
+window first, and each window is analysed in the same process as it arrives. Only what matters is kept, in the
+run's SQLite store: facts, findings with their counts and times, and the whole raw events shown as evidence. No
+export part, merged request file or event dump is written any more.
+
+### Do this after updating
+
+Nothing is required. Investigations made before this release open, list, re-analyse and remove as before: their
+part files, merged requests and `auth_events.jsonl` are read where they are and never rewritten. A finished
+entity-mapper pull of an earlier version is read into the new store once, the first time the graph or the
+authentication analysis needs it. An unfinished one keeps the windows it has and is finished the way it was
+started, then read in the same way.
+
+### Changed
+
+- **Network runs** are one step, *Splunk stream and analysis* (`network_feed.py stream`). The windows are
+  requested newest first. Each window's request groups are merged into the run's `stream.db`, and the groups new
+  to the run go through Payload Analyzer in that window. While later windows download, the analysis, attack map,
+  report and findings are rebuilt about every 30 seconds, and the job's progress says how much of the range is
+  covered. A run stopped mid-window resumes at that window and counts nothing twice.
+- **What a network run keeps**: every request group with a parameter worth analysing, with its counts, times and
+  sources; per-site request counts; response sizes per target; credentials found in URLs. Everything else in a
+  window is dropped once the window commits, except a count per hour and source address of the requests not
+  kept: the report's "related crawling" (an attacking source's other requests) reads the attacking sources'
+  counts, whether their window came before or after the attack's, and when the whole range is done the other
+  sources' counts are dropped.
+- **Re-analyse** on a run made by this release rebuilds the analysis, attack store, report and findings from
+  `stream.db`; Splunk isn't queried. Requests that were not kept are not stored anywhere, so to look at them with
+  a newer Payload Analyzer, use *Search again* on the run: it queries Splunk with the same search, range and windows as a new run. A run made before this release is re-analysed from its export,
+  as before.
+- **Entity mapper and pivot graph**: each window's counts, entities, relations and sample events go into
+  `entities/mapper.db` as the window arrives. The graph is built from that store, so the entity extraction that
+  the graph build used to do now happens during the pull.
+- **Authentication analysis** reads the authentication events the pulls kept in `mapper.db` (stored compressed,
+  with the raw text whole). `auth_events.jsonl` is no longer written; the attack map reads the events from
+  `mapper.db`, and `auth_events.xlsx` is still written for people. `auth_samples.py` shows up to 10 events per
+  pull, sourcetype, kind and shape.
+- **Analyse log structure** profiles, for a pull made by this release, the raw events the pull kept of each shape
+  (up to 10 per sourcetype, kind and shape), since there is no part file to read.
+- **Transforms and the source profiler** read each window in the same process too: no part file per window.
+- **`splunk_export.py run` by hand** still writes part files: a person asking for an export file gets the file.
+  Nothing in Voyager calls it that way any more, and its windows are now requested newest first as well
+  (`--oldest-first` restores the old order).
+- **Removing** a value, a pull, a run or the whole entity mapping removes what it kept from the stores too.
+
+### Speed, memory and disk
+
+Measured on a 200,000-event synthetic replay through a mocked Splunk (each step in its own process, peak working
+set of the process tree):
+
+| | Release 3.2 | Release 4 |
+|---|---|---|
+| Network run: time, every step | 209 s | 27 s |
+| Network run: peak memory | 1,284 MB (HTML report step) | 179 MB |
+| Network run: folder on disk | 434.8 MB | 21.8 MB |
+| Entity mapper: pull + auth analysis + graph build | 72.5 s | 97.3 s |
+| Auth analysis: peak memory | 519 MB | 387 MB |
+| Entity mapper folder after all three | 285.8 MB | 277.4 MB (`mapper.db` 77 MB) |
+
+Both find the same 20 attack sources. The entity mapper's pull takes longer because the entity extraction the
+graph build used to do (about 40 s) now happens while the windows arrive; the graph build itself drops from 41 s
+to about 1 s.
+
 ## Release 3.2 (2026-12-09): Excel workbooks instead of CSV
 
 Maturation stage 4.2 complete (`docs/MATURATION.md`, requirements X1-X7). Voyager writes no CSV. A CSV opened in

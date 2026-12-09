@@ -253,6 +253,7 @@ class WebAppTest(unittest.TestCase):
             imp = wb.impact("rm-case", "delete_entities", values=["b"])
             self.assertEqual(imp["token"], "delete")
             self.assertIn("shared with values that stay", " ".join(imp["lines"]))
+            self.assertIn("shown again only after the values that stay are searched again", " ".join(imp["lines"]))
             r = self.c.delete("/api/inv/rm-case/entities", json={"values": ["b"]})
             self.assertEqual(r.status_code, 409)                       # the double check first
             self.assertTrue((ed / "groups" / "g01_x").is_dir())
@@ -540,13 +541,13 @@ class AuthAnalysisTest(unittest.TestCase):
             html_ = Path(d, "entities", "auth_report.html").read_text(encoding="utf-8")
             self.assertIn('"logons": 18', html_)
             self.assertNotIn("__DATA__", html_)
-            import openpyxl                     # X2: a workbook for people, JSONL for the attack map, no CSV
-            ws = openpyxl.load_workbook(Path(d, "entities", "auth_events.xlsx")).active
+            import openpyxl                     # X2: a workbook for people; the attack map reads mapper.db; no CSV
+            wb = openpyxl.load_workbook(Path(d, "entities", "auth_events.xlsx"))
+            ws = wb.active
             self.assertEqual(ws.max_row, 1 + 22)
             self.assertEqual(ws.cell(1, 1).value, "time_utc")
-            lines = Path(d, "entities", "auth_events.jsonl").read_text(encoding="utf-8").splitlines()
-            self.assertEqual(len(lines), 22)
-            self.assertEqual(set(json.loads(lines[0])), {c.value for c in ws[1]})
+            wb.close()
+            self.assertFalse(Path(d, "entities", "auth_events.jsonl").exists())
             self.assertFalse(Path(d, "entities", "auth_events.csv").exists())
             # quick check: who sent failures to whom, and each named system's place
             import bf_check
@@ -971,11 +972,12 @@ class EndToEndTest(unittest.TestCase):
                              {"203.0.113.7", "198.51.100.23", "192.0.2.200"})
             self.assertTrue(got["network"][0]["map_url"])
             nd = wb.inv_dir(inv["slug"]) / "network" / jn
-            self.assertEqual(sorted(f.name for f in nd.iterdir() if f.is_file() and "requests" in f.name),
-                             ["requests.jsonl.gz", "requests.jsonl.gz.info.json"])    # no plain copy left behind
-            self.assertFalse(list(nd.glob(".requests-*")))
+            # analysed window by window (Stage 4.3): no export, no merged requests, what matters in stream.db
+            self.assertEqual([p.name for p in nd.rglob("*") if "requests" in p.name or p.name.startswith("part-")
+                              or p.name == "export"], [])
+            self.assertTrue((nd / "stream.db").is_file())
             from app.services import attack_map as am                           # the served map, from the store
-            self.assertTrue(am.summary(nd)["sizes"]["req"])                     # sizes read from the .gz
+            self.assertTrue(am.summary(nd)["sizes"]["req"])                     # sizes read from stream.db
             self.assertTrue(am.activity(nd))
             from app import create_app
             from app.models import database as _db
@@ -1046,14 +1048,14 @@ class EndToEndTest(unittest.TestCase):
                 time.sleep(1)
             self.assertEqual(st[jr]["status"], "done", wb.read_log(inv["slug"], jr))
             self.assertNotIn("Splunk export", st[jr]["steps"])
-            self.assertIn("Attack store", st[jr]["steps"])
+            self.assertEqual(st[jr]["steps"], ["Analysis from the stream"])     # from stream.db
             self.assertTrue(rep.is_file())
             with self.assertRaises(RuntimeError):            # belongs to its run
                 wb.delete_job(inv["slug"], jr)
             # what the double check tells before each destructive action
             imp = wb.impact(inv["slug"], "delete_job", jn)
             self.assertEqual((imp["type"], imp["token"]), ("delete", "delete"))
-            self.assertIn("Splunk export", imp["lines"][0])
+            self.assertIn("kept from Splunk", imp["lines"][0])
             self.assertIn("1 re-analysis job(s)", imp["lines"][0])
             self.assertIn("report.html", " ".join(wb.impact(inv["slug"], "reanalyze", jn)["lines"]))
             self.assertIn("Resume", " ".join(wb.impact(inv["slug"], "stop", jn)["lines"]))
@@ -1111,21 +1113,10 @@ class EndToEndTest(unittest.TestCase):
         for v in ("198.51.100.23", "cb.attacker.example"):
             self.run_py("pivot_graph.py", "seed", case, v, "--earliest", "1792454400", "--latest", "1792713600",
                         "--poll", "1")
-        self.assertFalse([p for p in case.rglob("part-*") if p.suffix != ".zip"])   # every window compressed
-        self.assertTrue(list(case.rglob("part-*.zip")))
+        self.assertFalse(list(case.rglob("part-*")))           # Stage 4.3: no pulled event is kept as a file
+        self.assertTrue((case / "mapper.db").is_file())
         self.run_py("pivot_graph.py", "build", case, "-o", case / "graph.html", "--bin", "1")
         html = (case / "graph.html").read_text(encoding="utf-8")
-        # the same graph from loose part files (unpacked) as from the zips
-        import zipfile
-        loose = Path(self.tmp.name, "case_loose")
-        shutil.copytree(case, loose)
-        for z in loose.rglob("part-*.zip"):
-            with zipfile.ZipFile(z) as zz:
-                zz.extractall(z.parent)
-            z.unlink()
-        self.run_py("pivot_graph.py", "build", loose, "-o", loose / "graph.html", "--bin", "1")
-        strip = lambda h: re.sub(r'"generated":"[^"]*"|"case":"[^"]*"|"cases":\[[^\]]*\]', "", h)
-        self.assertEqual(strip(html), strip((loose / "graph.html").read_text(encoding="utf-8")))
         self.assertIn("fw:traffic", html)
         self.assertIn("linux_secure", html)
         self.assertIn('"kind":"cooccur"', html)       # the two seeds appear in the same web request
@@ -1139,9 +1130,7 @@ class EndToEndTest(unittest.TestCase):
         exports = re.findall(r">>> export -> (\S+)", r.stdout)
         self.assertEqual(sum(e.endswith("stage1") for e in exports), 1)              # one stage-1 search for both
         self.assertFalse((both / "seeds").exists())
-        rows = lambda c: sum(1 for d in c.rglob("node.json") for part in exportfiles.parts(d.parent, "jsonl")
-                             for line in part.open() if line.strip())
-        self.assertLess(rows(both), rows(case))                     # the shared web request is stored once
+        self.assertFalse(list(both.rglob("part-*")))
         for man in both.glob("groups/*/raw/*/manifest.json"):          # Splunk refuses mvappend() of one argument
             q = json.loads(man.read_text())["query"]
             self.assertTrue("mvappend(" not in q or q.count("searchmatch(") >= 2, q)

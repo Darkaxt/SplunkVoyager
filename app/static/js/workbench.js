@@ -328,7 +328,8 @@ const WB = (() => {
             ${cats.map(([k, v]) => `<span class="badge cat">${esc(k)} ${v}</span>`).join('')}</div>
             <div>${n.report ? `<a class="b" target="_blank" href="/inv/${slug}/files/${esc(n.report)}">Open report</a>` : ''}
               ${n.map_url ? `<a class="b" target="_blank" href="${esc(n.map_url)}">Open attack map</a>` : n.map ? `<a class="b" target="_blank" href="/inv/${slug}/files/${esc(n.map)}">Open attack map</a>` : ''}
-              ${n.can_reanalyse ? `<button data-reanalyse="${esc(n.job)}" title="Run Payload Analyzer again on this export (after updating it). Splunk isn't queried.">Re-analyse</button>` : ''}
+              ${n.can_reanalyse ? `<button data-reanalyse="${esc(n.job)}" title="Run Payload Analyzer again on what this run kept (after updating it). Splunk isn't queried.">Re-analyse</button>` : ''}
+              ${n.can_search_again ? `<button data-search-again="${esc(n.job)}" title="Query Splunk again with this run's search and range, as a new run (this one stays).">Search again</button>` : ''}
               <button class="map-sel">Map selected</button></div></div>
           ${f.credentials_total ? `<div class="note warn" style="margin:6px 0">${f.credentials_total.toLocaleString()} credential(s) seen in request URLs
             (${(f.credential_sites || []).slice(0, 5).map(esc).join(', ')}${(f.credential_sites || []).length > 5 ? ', …' : ''}).
@@ -368,6 +369,14 @@ const WB = (() => {
           `  example.org = the domain and its subdomains · 1.2.3.0/24 = addresses · =value = this exact value`, entry);
         if (!v || !v.trim()) return;
         try { await api('/api/blocklist/add', {entry: v.trim()}); force = true; refresh(); } catch (err) { notice(err.message); }
+        return;
+      }
+      const sa = e.target.closest('[data-search-again]');
+      if (sa) {
+        sa.disabled = true;
+        try { await apiC(`${base}/network/${sa.dataset.searchAgain}/search_again`, {}); refresh(); }
+        catch (err) { notice(err.message); }
+        sa.disabled = false;
         return;
       }
       const ra = e.target.closest('[data-reanalyse]');

@@ -61,7 +61,7 @@ TEMPLATE_WORDS = frozenset("""
 splunktego source sample events event formats format length lines line min max p50 p95 timestamps timestamp key
 keys seen value values shapes shape splunk says not trusted field fields count distinct of the and per
 json kv csv syslog xml text empty ipv4 ipv6 int float hex uuid ts iso8601 epoch email url domain path win unix
-word words none
+word words none up to kept are traffic counts
 """.split())
 
 
@@ -155,7 +155,9 @@ def render(pseudonym: str, profile: dict, splunk_says: dict | None, values, name
 
     ln, li = profile.get("length", {}), profile.get("lines", {})
     out = [f"<!-- splunktego:{pseudonym} -->", f"## Source {pseudonym}", "",
-           f"Sample: {profile.get('events', 0)} events. Formats: "
+           f"Sample: {profile.get('events', 0)} events"
+           + (", up to 10 kept per shape (the counts are of the sample, not of the traffic)" if profile.get("per_shape") else "")
+           + ". Formats: "
            + ", ".join(f"{k} {v}" for k, v in sorted(profile.get("formats", {}).items())) + ".",
            f"Length: min {ln.get('min', 0)}, p50 {ln.get('p50', 0)}, p95 {ln.get('p95', 0)}, max {ln.get('max', 0)}."
            f" Lines: min {li.get('min', 0)}, max {li.get('max', 0)}.",

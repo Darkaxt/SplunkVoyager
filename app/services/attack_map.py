@@ -435,21 +435,44 @@ def _auth_files(nd):
     return ed / "auth_events.jsonl", ed / "auth_events.csv"
 
 
+def _auth_db(nd):
+    p = Path(nd).parent.parent / "entities" / "mapper.db"
+    if not p.is_file():
+        return None
+    import sqlite3
+    con = sqlite3.connect(f"file:{p.as_posix()}?mode=ro", uri=True, timeout=60)
+    try:
+        ok = con.execute("SELECT 1 FROM sqlite_master WHERE name = 'auth_block'").fetchone()
+    finally:
+        con.close()
+    return p if ok else None
+
+
 def _auth_events(nd):
-    """The investigation's authentication events (entity mapper + auth analysis), if any: entities/auth_events.jsonl,
-    or an older investigation's auth_events.csv (U1)."""
+    """The investigation's authentication events, streamed in time order: the entity mapper's table
+    (entities/mapper.db, Stage 4.3), or an older investigation's auth_events.jsonl / auth_events.csv (U1)."""
+    if _auth_db(nd):
+        import auth_analysis as aa
+        from voyager import mapper_store as ms
+        for e in ms.auth_events(Path(nd).parent.parent / "entities"):
+            yield dict(zip(aa.EVENT_COLS, aa.event_row(e)))
+        return
     j, c = _auth_files(nd)
     if j.is_file():
         with open(j, encoding="utf-8") as fh:
-            return [json.loads(line) for line in fh if line.strip()]
-    if c.is_file():
+            for line in fh:
+                if line.strip():
+                    yield json.loads(line)
+    elif c.is_file():
         import csv
         with open(c, encoding="utf-8-sig", newline="") as fh:
-            return list(csv.DictReader(fh))
-    return []
+            yield from csv.DictReader(fh)
 
 
 def _auth_mtime(nd):
+    if _auth_db(nd):
+        ed = Path(nd).parent.parent / "entities"
+        return max(p.stat().st_mtime_ns for p in (ed / "mapper.db", ed / "mapper.db-wal") if p.is_file())
     j, c = _auth_files(nd)
     return j.stat().st_mtime_ns if j.is_file() else c.stat().st_mtime_ns if c.is_file() else 0
 
