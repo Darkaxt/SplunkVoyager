@@ -40,6 +40,8 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import exportfiles  # noqa: E402  (export folders: part files or export.zip)
 from htmlsafe import json_for_script  # noqa: E402
+from voyager import common  # noqa: E402
+from voyager.common import spl_quote  # noqa: E402,F401
 try:  # shared with the Voyager web app (data/settings.json)
     import voyager_settings as _vs
     SETTINGS = _vs.load()
@@ -58,27 +60,8 @@ def slug(s, n=60):
     return (s[:n] or "x")
 
 
-def spl_quote(s):
-    return '"' + str(s).replace("\\", "\\\\").replace('"', '\\"') + '"'
-
-
 def to_epoch(v):
-    if v is None or v == "":
-        return None
-    s = str(v).strip()
-    if re.fullmatch(r"\d{9,11}(\.\d+)?", s):
-        return float(s)
-    s = re.sub(r"(\.\d{6})\d+", r"\1", s).replace("Z", "+00:00")
-    m = re.match(r"(.*[+-]\d\d)(\d\d)$", s)          # +0000 -> +00:00
-    if m and ":" not in s[-6:]:
-        s = f"{m.group(1)}:{m.group(2)}"
-    try:
-        d = datetime.fromisoformat(s)
-    except ValueError:
-        return None
-    if d.tzinfo is None:
-        d = d.astimezone()
-    return d.timestamp()
+    return common.to_epoch(v, naive="local")
 
 
 def variants(s):
@@ -143,10 +126,7 @@ def case_load(case_dir):
 
 def case_save(case_dir, case):
     Path(case_dir).mkdir(parents=True, exist_ok=True)
-    p = Path(case_dir) / "case.json"
-    tmp = p.with_suffix(".tmp")
-    tmp.write_text(json.dumps(case, indent=2), encoding="utf-8")
-    os.replace(tmp, p)
+    common.write_json_atomic(Path(case_dir) / "case.json", case)
 
 
 def stale_pull(out_dir, query, masks, fmt):

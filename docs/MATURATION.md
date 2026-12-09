@@ -352,7 +352,7 @@ of the active stage is in `docs/plans/`.
 | 4.1 | COMPLETE (2026-12-09) | N1-N6 | 0 | 1 (U1 versions of investigation and job JSON, Stage 5, carried) | **Release 3.1**; see "Stage 4.1 evidence" below |
 | 4.2 | COMPLETE (2026-12-09) | X1-X7 | 0 | 1 (U1 versions of investigation and job JSON, Stage 5, carried) | **Release 3.2**; see "Stage 4.2 evidence" below |
 | 4.3 | COMPLETE (2026-12-09) | W0-W8, U1 | 0 | 1 (U1 versions of investigation and job JSON, Stage 5, carried) | **Release 4**; see "Stage 4.3 evidence" below |
-| 5 | planned | | | | |
+| 5 | ACTIVE (2026-12-09) | | | | Plan: `docs/plans/2026-12-09-stage5-package-structure.md` |
 | 6 | planned | | | | |
 | 7 | planned | | | | |
 | 8 | planned | | | | |

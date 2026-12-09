@@ -22,6 +22,7 @@ from datetime import datetime
 from pathlib import Path
 
 import voyager_settings
+from voyager import common
 from app.config import DATA_DIR, logger
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -48,18 +49,7 @@ def _read(p, default=None):
 
 
 def _write(p, data):
-    p = Path(p)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_name(f"{p.name}.{os.getpid()}-{threading.get_ident()}.web.tmp")   # one per writer
-    tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
-    for _ in range(40):
-        try:
-            os.replace(tmp, p)
-            return
-        except PermissionError:
-            time.sleep(0.25)
-    tmp.unlink(missing_ok=True)      # never write over the file in place (a reader would see it half written)
-    raise PermissionError(f"could not replace {p}: the file stayed in use")
+    common.write_json_atomic(p, data)
 
 
 def _modify_job(jd, fn):
@@ -192,6 +182,12 @@ def list_investigations():
     out = []
     for f in sorted(INV_ROOT.glob("*/investigation.json")):
         inv = _read(f, {})
+        try:
+            common.check_version(inv, "This investigation")
+        except ValueError as e:      # listed, so the owner sees it, but not read further
+            out.append({"slug": f.parent.name, "name": inv.get("name") or f.parent.name,
+                        "created": inv.get("created", ""), "error": str(e), "jobs_running": 0, "jobs_total": 0})
+            continue
         jobs = [job_status(f.parent, j.name, tail=0) for j in sorted((f.parent / "jobs").glob("*")) if j.is_dir()]
         inv["jobs_running"] = sum(j["status"] in ("running", "waiting", "queued") for j in jobs)
         inv["jobs_total"] = len(jobs)
@@ -212,7 +208,7 @@ def create_investigation(name, earliest, latest, notes="", instance=""):
     d = INV_ROOT / slug
     (d / "jobs").mkdir(parents=True)
     inv = {"slug": slug, "name": name.strip(), "earliest": earliest, "latest": latest or "now",
-           "notes": notes, "instance": inst["name"], "created": _now()}
+           "notes": notes, "instance": inst["name"], "created": _now(), "version": common.FORMAT_VERSION}
     _write(d / "investigation.json", inv)
     return inv
 
@@ -220,6 +216,7 @@ def create_investigation(name, earliest, latest, notes="", instance=""):
 def get_investigation(slug):
     d = inv_dir(slug)
     inv = _read(d / "investigation.json", {})
+    common.check_version(inv, "This investigation")
     jobs = [job_status(d, j.name) for j in (d / "jobs").glob("*") if j.is_dir()]
     jobs.sort(key=lambda j: (j.get("created") or "", j["id"]), reverse=True)   # newest first
     inv["jobs"] = jobs
@@ -428,7 +425,7 @@ def _new_job(d, kind, title, steps, lock=None, meta=None):
     jd = d / "jobs" / jid
     jd.mkdir(parents=True)
     job = {"id": jid, "kind": kind, "title": title, "created": _now(), "status": "queued", "step": 0,
-           "steps": steps, "lock": lock, "meta": meta or {}}
+           "steps": steps, "lock": lock, "meta": meta or {}, "version": common.FORMAT_VERSION}
     _write(jd / "job.json", job)
     return jid
 

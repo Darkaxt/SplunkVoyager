@@ -35,6 +35,8 @@ from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 
+from voyager import common
+
 FIELDS = ("site", "uri_path", "uri_query", "src", "status", "action")
 # Request and response sizes, first field present wins. Names vary by source: IIS/W3C use cs_bytes (client to
 # server, the request) and sc_bytes (server to client, the response); some feeds use cs_B/sc_B or bytes_out/bytes_in.
@@ -114,18 +116,7 @@ def _num(v):
 
 
 def _epoch(v):
-    if v in (None, ""):
-        return None
-    try:
-        return float(v)
-    except (TypeError, ValueError):
-        pass
-    s = str(v).strip().replace("Z", "+00:00")
-    try:
-        dt = datetime.fromisoformat(s)
-    except ValueError:
-        return None
-    return (dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)).timestamp()
+    return common.to_epoch(v)
 
 
 def _utc(t):

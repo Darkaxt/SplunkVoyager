@@ -16,6 +16,8 @@ from pathlib import Path
 import re
 from urllib.parse import urlsplit
 
+from voyager import common
+
 HERE = Path(__file__).resolve().parent
 SETTINGS_PATH = HERE / "data" / "settings.json"
 
@@ -168,10 +170,7 @@ def save(values):
     if s["default_instance"] not in names:
         s["default_instance"] = names[0] if names else ""
     out = {k: s[k] for k in DEFAULTS}
-    SETTINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
-    tmp = SETTINGS_PATH.with_suffix(".tmp")
-    tmp.write_text(json.dumps(out, indent=2), encoding="utf-8")
-    os.replace(tmp, SETTINGS_PATH)
+    common.write_json_atomic(SETTINGS_PATH, out)
     return load()
 
 

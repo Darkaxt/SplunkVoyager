@@ -36,6 +36,8 @@ from collections import defaultdict
 from datetime import datetime
 from pathlib import Path
 
+from voyager import common
+
 HERE = Path(__file__).resolve().parent
 VERSION = 1
 SCHEMA = """
@@ -565,16 +567,7 @@ def build(analysis, out=None, requests=None, log=None, workers=None, batch=20000
     return out
 
 
-def _replace(tmp, out, tries=40):
-    """os.replace, retried while a reader holds the old store open (Windows refuses to replace an open file)."""
-    for i in range(tries):
-        try:
-            os.replace(tmp, out)
-            return
-        except PermissionError:
-            if i == tries - 1:
-                raise
-            time.sleep(0.25)
+_replace = common.replace_retry
 
 
 def _sizes(db, src, meta, requests, log):

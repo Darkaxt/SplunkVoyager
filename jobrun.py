@@ -14,6 +14,8 @@ from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
+from voyager import common
+
 HERE = Path(__file__).resolve().parent
 
 
@@ -31,18 +33,7 @@ def read(path):
 
 
 def write(path, data):
-    path = Path(path)
-    tmp = path.with_name(path.name + f".{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
-    for i in range(40):  # Windows: antivirus or a reader can hold the file for a moment
-        try:
-            os.replace(tmp, path)
-            return
-        except PermissionError:
-            time.sleep(0.25)
-    # never write over the file in place: a reader would see it half written, a crash would leave it so
-    tmp.unlink(missing_ok=True)
-    raise PermissionError(f"could not replace {path}: the file stayed in use")
+    common.write_json_atomic(path, data)
 
 
 LOCK_TIMEOUT_S = 30        # a job.json lock is held for milliseconds
@@ -213,6 +204,7 @@ class Job:
         sys.exit(1)
 
     def run(self):
+        common.check_version(read(self.path), "This job")
         d = self.update(status="running", pid=os.getpid(), started=now(), ended=None, rc=None, error=None)
         for sig in (signal.SIGTERM, getattr(signal, "SIGBREAK", None)):
             if sig:

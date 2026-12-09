@@ -29,6 +29,8 @@ import sys
 import time
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
+
+from voyager import common
 from pathlib import Path
 
 import exportfiles
@@ -64,10 +66,7 @@ def ora_result(code):
 
 
 def _epoch(s):
-    try:
-        return datetime.fromisoformat(str(s).replace("Z", "+00:00")).timestamp()
-    except ValueError:
-        return None
+    return common.to_epoch(s, naive="local")
 
 
 def utc(t, fmt="%Y-%m-%d %H:%M:%S"):

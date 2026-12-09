@@ -8,6 +8,7 @@ from pathlib import Path
 
 import attack_store
 import network_map as nm
+from voyager import common
 
 _cache, _lock = {}, threading.Lock()
 PAGE = 300
@@ -478,11 +479,7 @@ def _auth_mtime(nd):
 
 
 def _epoch(s):
-    from datetime import datetime, timezone
-    try:
-        return datetime.strptime(s[:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc).timestamp()
-    except (TypeError, ValueError):
-        return None
+    return common.to_epoch(s[:19] if isinstance(s, str) else s)
 
 
 def summary2(nd, title=""):

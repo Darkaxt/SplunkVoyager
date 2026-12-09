@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 
 import cookie_crypt
+from voyager import common
 
 NAMES = ("github_token", "proxy_password")
 VERSION = 1
@@ -35,7 +36,7 @@ def _save(data_dir, values: dict):
     tmp = p.with_suffix(".tmp")
     tmp.write_text(json.dumps({"version": VERSION, "values": values}, indent=2), encoding="utf-8")
     cookie_crypt.owner_only(tmp)
-    os.replace(tmp, p)
+    common.replace_retry(tmp, p)
     cookie_crypt.owner_only(p)
 
 

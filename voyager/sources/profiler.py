@@ -25,6 +25,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from voyager import pull  # noqa: E402
+from voyager.common import spl_quote  # noqa: E402
 from voyager.sources import github  # noqa: E402
 from voyager.sources.anonymise import Blocked, ValueSet, anonymised_body  # noqa: E402
 from voyager.sources.shape import Profile  # noqa: E402
@@ -33,10 +34,6 @@ from voyager.sources.store import open_sources, shape_hash  # noqa: E402
 EARLIEST = "-24h"
 INVENTORY_SPL = "index=* | stats count by index, sourcetype"
 NAME_FIELDS = ("index", "sourcetype", "source", "host")
-
-
-def spl_quote(s) -> str:
-    return '"' + str(s).replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
 def sample_spl(sourcetype) -> str:
