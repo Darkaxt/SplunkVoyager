@@ -52,6 +52,13 @@ def _address(value):
 
 class Unix(Family):
     name = "unix"
+    signature = (
+        '\\b(?:sshd|sshd-session|sudo|su|cron|CRON|crond|systemd-logind|sssd\\w*|auditd|hostd|nodeagent)\\[\\d+\\]:',
+        '\\b(?:sshd|sudo|su|cron|crond|systemd-logind|sssd\\w*|auditd|hostd|nodeagent):\\s',
+        '\\b(?:sshd|sudo|cron|crond|systemd-logind|sssd\\w*|auditd|hostd|nodeagent)\\s+\\d+\\s+-\\s',
+        '\\btype=[A-Z][A-Z0-9_]+ +msg=audit\\(',
+        '[\\"\']ID[\\"\']\\s*:\\s*[\\"\']\\d+(?:\\.\\d+)?:\\d+[\\"\']',
+    )
     version = 1
     fields = ("time", "host", "program", "pid", "user", "src_ip", "src_port", "action", "command", "process",
               "audit_type", "uid")

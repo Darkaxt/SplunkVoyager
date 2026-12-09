@@ -1,5 +1,17 @@
 # Release notes
 
+## Release 9.1 (2026-12-09): Splunk counts what each family's signature selects
+
+- **Coverage measured in Splunk.** Each source family now has a signature, a few regular expressions that select the
+  events its parser reads. For every profiled source the profiler runs one more search, stats only (a single row of
+  counts comes back, so it costs almost no search disk): the source's events over the last 24 hours and, per
+  family, how many its signature selects. The report's "Parser metrics" open with those counts.
+- **Every source is profiled again once** after the update, so each source's issue gets the counts.
+
+### Do this after updating
+
+Nothing: within minutes of the restart (with a Splunk session open) the profiler starts again.
+
 ## Release 9 (2026-12-09): the entity mapper reports anomalies; the graph can be resized and saved
 
 - **Anomalies report.** Every mapper pull is now checked against stated rules as it is read: web attacks (SQL,

@@ -45,6 +45,11 @@ def _row(s: str) -> list:
 
 class Mail(Family):
     name = "mail"
+    signature = (
+        r",(?:" + "|".join(sorted(EVENTS)) + r"),",
+        r"(?i)[\"']?\b(?:event[-_]id|sender[-_]address|recipient[-_]address|message[-_]id|network[-_]message[-_]id)[\"']?\s*[=:]",
+        r",(?:Incoming|Originating|Outgoing|Undefined),",
+    )
     version = 1
     fields = COLUMNS
     aliases = {c: [n] for c, n in zip(COLUMNS, (

@@ -118,6 +118,14 @@ def profiler(search):
             agg[(ev["index"], ev["sourcetype"])] = agg.get((ev["index"], ev["sourcetype"]), 0) + 1
         return [{"index": i, "sourcetype": s, "count": c} for (i, s), c in sorted(agg.items())], ["index", "sourcetype", "count"]
     m = re.search(r'sourcetype="((?:[^"\\]|\\.)*)"', search)
+    if m and "| stats count AS events, " in search:          # V11: the families' signature counts (stats only)
+        from voyager import families
+        st = re.sub(r"\\(.)", r"\1", m.group(1))
+        raws = [ev["raw"] for ev in EV if ev["sourcetype"] == st]
+        row = {"events": len(raws)}
+        for f in families.FAMILIES:
+            row[f.name] = sum(any(re.search(r, raw) for r in f.signature) for raw in raws)
+        return [row], ["events", *[f.name for f in families.FAMILIES]]
     if not m or "| head 1000" not in search:
         return None
     st = re.sub(r"\\(.)", r"\1", m.group(1))

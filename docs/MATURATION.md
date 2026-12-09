@@ -580,7 +580,7 @@ of the active stage is in `docs/plans/`.
 | 9 | COMPLETE (2026-12-09) | K1-K7 | 0 | 0 | **Release 6**; see "Stage 9 evidence" below |
 | 10 | COMPLETE (2026-12-09) | L1-L5, U1 (Stage 10 scope) | 0 | 1 (L2: write the family facts into graph.db, Stage 10.2 V8) | **Release 7**; see "Stage 10 evidence" below |
 | 10.1 | COMPLETE (2026-12-09) | M1-M3 | 0 | 0 | **Release 7.1**; see "Stage 10.1 evidence" below |
-| 10.2 | BLOCKED (2026-12-09; Release 8.1 shipped) | V1-V6, V8-V10 (incl. the Stage 10 deferral L2 as V8) | 1 (V7: external, the issues' metrics after the owner's installs re-profile; resumes when they arrive); V11 (owner, 2026-12-09) is scheduled right after Stage 11 (Release 9.1) | 0 | **Release 8**, **Release 8.1**; see "Stage 10.2 evidence" below |
+| 10.2 | BLOCKED (2026-12-09; Release 8.1 shipped) | V1-V6, V8-V10 (incl. the Stage 10 deferral L2 as V8) | 1 (V7: external, the issues' metrics after the owner's installs re-profile; resumes when they arrive); V11 (owner, 2026-12-09) done in Release 9.1, see "V11 evidence" | 0 | **Release 8**, **Release 8.1**; see "Stage 10.2 evidence" below |
 | 11 | COMPLETE (2026-12-09) | E1-E9, L6 (http injection and command payloads), U1 | 0 | 0 | **Release 9**; see "Stage 11 evidence" below |
 | 12 | PLANNED | | | | L6 windows and directory detections and L7, once the family facts show in the field |
 
@@ -1217,3 +1217,25 @@ report's Findings note says so. Cost if wrong: a spike can be listed once per va
 Stage-closure refactoring assessment: the analyzer reuses the mapper's ingest hooks, `facts.write_facts`,
 `write_xlsx` and `write_json_for_script`; the graph reads detections through `detect.analyse` only. No duplicated
 logic or obsolete path found; no consolidation stage.
+
+### V11 evidence (2026-12-09, Release 9.1)
+- Each family has a Splunk-side signature (`Family.signature`): a few regular expressions both PCRE and Python
+  read (no named groups). `SignatureTest`: every family has one and it compiles; over the family fixtures the
+  signature selects at least 95% of the events its parser reads (each family); the unrelated fixture matches no
+  signature.
+- `families.signature_spl`: `index=* sourcetype=<quoted> earliest=-24h latest=now | eval sig_<family>=if(match(_raw,
+  ...) OR ..., 1, 0), ... | stats count AS events, sum(sig_<family>) AS <family>, ...`: stats only, one row back, the
+  window stated (`SearchTest`).
+- The profiler runs it after the sample and the summary; a failed signature search leaves the counts out and the
+  report still goes. The report's Parser metrics open with "Splunk-side signatures over the last 24 hours: N events;
+  <family> n (p%), ..." (`ProfilerTest.test_signature_search_counts_in_the_report`, against the mock Splunk, which
+  evaluates each signature on its events).
+- Profile version 3: a source profiled before the counts is profiled again however recent, so its issue gets them
+  (`ProfilerTest.test_profiles_before_signature_counts_are_made_again`, RED at version 2).
+Ruling: the counts are not part of a shape's hash, so a later run with other counts but the same shape sends nothing
+new; the version bump sends them once. Cost if wrong: the counts in an issue are those of its last shape change.
+Ruling: a signature selects candidates, not what the parser reads (Splunk cannot run the parsers); the report names
+it "signatures" and the beacon keeps the parsers' own measure. Cost if wrong: a reader takes the Splunk-side share
+for the parsers' coverage.
+Ruling: Release 9 ships together with 9.1 in one milestone merge after the full suite on the final commit: the
+separate release would only repeat the merge. Cost if wrong: none for installs (they update to the latest main).
