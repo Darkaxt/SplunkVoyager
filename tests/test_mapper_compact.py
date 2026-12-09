@@ -63,6 +63,21 @@ class AuthStoreTest(unittest.TestCase):
         kept = sum(p.stat().st_size for p in self.cdir.glob("mapper.db*"))
         self.assertLess(kept, raw_bytes * 0.4, (kept, raw_bytes))
 
+    def test_auth_events_in_memory_share_repeated_strings(self):
+        """The analysis holds every event: keys and repeated short values (sourcetype, kind, host...) are one
+        object each, so the list costs little more than the raw texts."""
+        import tracemalloc
+        from voyager import mapper_store as ms
+        self.pull("01_a", [secure_rows(1, 4000, range(0, 24))])
+        tracemalloc.start()
+        try:
+            evs = list(ms.auth_events(self.cdir))
+            held = tracemalloc.get_traced_memory()[0]
+        finally:
+            tracemalloc.stop()
+        raw = sum(len(e["raw"]) + 49 for e in evs)                  # the raw strings themselves
+        self.assertLess(held - raw, len(evs) * 1400, (held, raw, len(evs)))
+
     def test_removing_a_pull_removes_its_auth_events(self):
         from voyager import mapper_store as ms
         self.pull("01_a", [secure_rows(1, 1200, range(0, 24))])

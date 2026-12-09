@@ -577,16 +577,20 @@ class Reader:
 def auth_events(cdir):
     """Every authentication event kept, in time order (events without a readable time last; equal times in the
     order they were kept). Blocks are sorted within; they are merged as the sweep reaches each one's first time,
-    so only the blocks that overlap in time are open at once."""
+    so only the blocks that overlap in time are open at once. Keys and short repeated values (sourcetype, kind,
+    host, account...) are shared between events: the analysis holds them all, and a fresh copy of each in every
+    event took over twice the memory."""
     con = connect(cdir)
     if con is None:
         return
+    memo = {}
 
     def lines(bid):
         data = con.execute("SELECT data FROM auth_block WHERE id = ?", (bid,)).fetchone()[0]
         for seq, line in enumerate(zlib.decompress(data).split(b"\n")):
             t, e = json.loads(line)
-            yield t, bid, seq, e
+            yield t, bid, seq, {memo.setdefault(k, k): memo.setdefault(v, v) if type(v) is str and len(v) <= 64 else v
+                                for k, v in e.items()}
 
     try:
         blocks = con.execute("SELECT id, tmin FROM auth_block WHERE tmin IS NOT NULL ORDER BY tmin, id").fetchall()
