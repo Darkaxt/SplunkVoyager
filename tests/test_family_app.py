@@ -155,6 +155,16 @@ class AppTest(unittest.TestCase):
             with self.subTest(raw=raw):
                 self.assertFalse(families.get("app").recognised(self.parse(raw)))
 
+    def test_bracketed_time_audit_and_letter_level_headers(self):
+        # [time] app - pid [thread] .... LEVEL --- message, its principal= and remoteAddress= the user and the
+        # client; and `I, [time #pid] [tags] LEVEL -- progname: message`.
+        self.check_fixture("app_platform.log", [
+            dict(time="2026-12-09T10:00:00.123456Z", level="INFO", thread="http-nio-8080-exec-5", user="cf",
+                 client_ip="192.0.2.30"),
+            dict(level="WARN", thread="http-nio-8080-exec-6", client_ip="203.0.113.8"),
+            dict(time="2026-12-09T10:00:02.123456", level="INFO", thread="12", component="runner"),
+        ])
+
     def test_audit_lookalikes_are_not_read(self):
         for raw in ('{"type":"request","request":{"path":"x"}}', '{"type":"response","auth":{"display_name":"x"}}',
                     "ACTION :[3] 'abc'", "x\ty\tz\tw\tv\tu\tMedium\tmsg\tid"):

@@ -32,7 +32,13 @@ _PROC_LEVEL = re.compile(rf"^(?P<level>(?i:{_LEVEL})|(?:{'|'.join(_CODES)})\(\d{
                          rf"(?P<component>[\w.-]{{1,80}})\[(?P<thread>\d{{1,10}})\]:?[ \t]+")
 _THREAD_LEVEL = re.compile(rf"^(?P<thread>(?=[\w.$@/-]*[\d_.@/-])[\w.$@/-]{{1,160}})[ \t]+(?P<level>{_LEVEL})[ \t]+")
 _DOTTED = re.compile(r"^(?P<component>[A-Za-z_$][\w$]*(?:\.[\w$]+)+)[ \t]+")
-_READERS = (_PYTHON, _BRACKET_ONLY, _LEVEL_FIRST, _PYTHON_TIMED, _COMPONENT_FIRST, _PROC_LEVEL)
+# [time] app - pid [thread] .... LEVEL --- message; and a letter, then [time #pid] [tags] LEVEL -- progname: message.
+_BRACKET_TIME = re.compile(rf"^\[(?P<time>{_TIME})\][ \t]+(?P<component>[\w.-]{{1,80}})[ \t]+-[ \t]+\d{{1,10}}[ \t]+"
+                           rf"\[(?P<thread>[^\]\r\n]{{1,200}})\][ \t]+\.{{2,4}}[ \t]+(?P<level>{_LEVEL})[ \t]+---[ \t]+")
+_LETTER = re.compile(rf"^[DIWEFAU], \[(?P<time>{_TIME})[ \t]+#(?P<thread>\d{{1,10}})\][ \t]+(?:\[[^\]\r\n]{{0,80}}\][ \t]+)?"
+                     rf"(?P<level>{_LEVEL})[ \t]+--[ \t]+(?P<component>[^:\r\n]{{0,80}}):[ \t]*")
+_READERS = (_PYTHON, _BRACKET_ONLY, _LEVEL_FIRST, _PYTHON_TIMED, _COMPONENT_FIRST, _PROC_LEVEL, _BRACKET_TIME,
+            _LETTER)
 _STAMPED = _READERS + (_PIPES, _THREAD_LEVEL)
 _CONTEXT = re.compile(r"^\[(?P<thread>[^\[\]\r\n]{0,200})\][ \t]+")
 _QUEUE = re.compile(r"^\[\[(?P<thread>[^\]\r\n]{1,300})\]\][ \t]+")
@@ -46,7 +52,7 @@ _BRACES = re.compile(r"^\{(?P<thread>[^}\r\n]{1,200})\}[ \t]+")
 _LOGGER = re.compile(rf"^(?P<component>{_COMPONENT})(?:[ \t]+-[ \t]+|:[ \t]+)")
 _QUEUE_LOGGER = re.compile(rf"^(?P<component>{_COMPONENT})(?:\[[^\[\]\s]{{0,80}}\])?[ \t]+")
 _DETAIL = re.compile(
-    r"(?<!\w)(?:(?P<user>user(?:name)?|uid)|(?P<client_ip>client[_-]?ip|ip)|(?P<session>session(?:[_-]?id)?))"
+    r"(?<!\w)(?:(?P<user>user(?:name)?|uid|principal)|(?P<client_ip>client[_-]?ip|ip|remote_?address)|(?P<session>session(?:[_-]?id)?))"
     r"[ \t]*[=:][ \t]*(?:\"([^\"\r\n]+)\"|'([^'\r\n]+)'|([^\s,;<>\[\]\"']+))", re.I
 )
 _USER_UID = re.compile(r'\b(?:user[ \t]+)?uid[ \t]+"([^"\r\n]+)"', re.I)
