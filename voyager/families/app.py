@@ -6,7 +6,7 @@ import re
 from functools import lru_cache
 from ipaddress import ip_address
 
-from voyager.families.base import SKIP, Family, clean
+from voyager.families.base import SKIP, Family, clean, unwrap
 
 _LEVEL = "TRACE|DEBUG|INFO|INFORMATION|NOTICE|WARN|WARNING|ERROR|SEVERE|FATAL|CRITICAL|VERBOSE"
 _SHORT = {"VRB": "VERBOSE", "DBG": "DEBUG", "INF": "INFO", "WRN": "WARNING", "ERR": "ERROR", "FTL": "FATAL",
@@ -54,6 +54,8 @@ _TRACE_LEVELS = {"critical": "CRITICAL", "unexpected": "ERROR", "monitorable": "
 _RECORD_TIME = re.compile(r"^[A-Z][a-z]{2} [A-Z][a-z]{2} [ \d]\d \d\d:\d\d:\d\d \d{4}(?: [+-]\d\d:\d\d)?$")
 _RECORD_FIELD = re.compile(r"(?m)^([A-Z][A-Z $#_]{0,40}?)\s*:\[(\d{1,6})\] '")
 _RECORD_HOST = re.compile(r"\(HOST=([^)\s]{1,255})\)", re.I)
+# The same audit records as key="value" columns (an audit trail exported by a forwarder).
+_TRAIL_PAIR = re.compile(r'\b([A-Z][A-Z_]{1,40})="([^"]*)"')
 _ERROR = re.compile(r"(?<![\w.])([\w.]{0,160}(?:Exception|Error))(?=[:\s(]|$)")
 
 
@@ -157,6 +159,9 @@ class App(Family):
                 yield from _api_audit(raw)
             return
         if fmt in ("text", "syslog", "kv", "csv"):
+            if fmt == "kv" and 'ACTION_NAME="' in raw and (trail := _audit_trail(raw)):
+                yield from trail
+                return
             first = raw.lstrip().partition("\n")[0].rstrip("\r")
             if ":[" in raw and "\n" in raw and (record := _record(raw)):
                 yield from record
@@ -172,9 +177,11 @@ class App(Family):
         if src.get("action") == "text: audit record":      # an audit record has no level; its action says what
             f.pop("level", None)
             src.pop("level", None)
-            if fmt == "json":       # the record's own reading, never a key inside its request or response data
-                for _, k, v in _api_audit(raw):
-                    f[k], src[k] = v, "text: audit record"
+            payload, pfmt, _, _ = unwrap(raw, fmt, pairs)
+            # The record's own reading, never a key inside its request or response data or a "/" user column.
+            own = _api_audit(payload) if pfmt == "json" else _audit_trail(payload) if pfmt == "kv" else ()
+            for _, k, v in own:
+                f[k], src[k] = v, "text: audit record"
             return f, src, unmapped
         level = f.get("level", "").upper()
         if level not in _LEVELS:
@@ -246,6 +253,23 @@ def _record(raw):
         ("time", when.strip()), ("action", action), ("user", client if db_user == "/" else db_user),
         ("client_ip", host[1] if host else ""), ("error", f"status {status}" if status not in ("", "0") else ""))
         if v]
+
+
+@lru_cache(maxsize=8)
+def _audit_trail(raw):
+    cols = {}
+    for k, v in _TRAIL_PAIR.findall(raw):
+        cols.setdefault(k, v.strip())
+    action, db_user, os_user = cols.get("ACTION_NAME", ""), cols.get("USERNAME", ""), cols.get("OS_USERNAME", "")
+    user = os_user if db_user in ("", "/") else db_user
+    if not action or not user:
+        return ()
+    host = _RECORD_HOST.search(cols.get("COMMENT_TEXT", ""))
+    code = cols.get("RETURNCODE", "")
+    return tuple(("audit record", k, v) for k, v in (
+        ("time", cols.get("PRECISE_TIMESTAMP", "")), ("action", action), ("user", user),
+        ("client_ip", host[1] if host else ""), ("session", cols.get("SESSIONID", "")),
+        ("error", f"status {code}" if code not in ("", "0") else "")) if v)
 
 
 @lru_cache(maxsize=8)

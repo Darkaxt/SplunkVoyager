@@ -91,6 +91,20 @@ class AppTest(unittest.TestCase):
         rows = events("app_audit_records.log")
         self.assertEqual(app.facts(self.parse(rows[1]["_raw"])), [])
 
+    def test_keyed_audit_trail_records(self):
+        # The same audit records as key="value" columns: the action name, the database user (an OS-authenticated
+        # "/" gives the OS user), the client address in the comment, the session, and a non-zero return code.
+        self.check_fixture("app_audit_trail.log", [
+            dict(action="LOGON", user="APP_RPT", client_ip="198.51.100.23", session="123456789", error=None),
+            dict(action="LOGOFF", user="svc_batch", client_ip=None),
+            dict(action="LOGON", user="APP_RPT", client_ip="203.0.113.9", error="status 1017"),
+        ])
+        app = families.get("app")
+        rows = events("app_audit_trail.log")
+        self.assertEqual(app.facts(self.parse(rows[0]["_raw"])), [("ip", "198.51.100.23", "logged-on-as", "account",
+                                                                   "APP_RPT")])
+        self.assertEqual(app.facts(self.parse(rows[2]["_raw"])), [])
+
     def test_relayed_headers_with_thread_pipe_and_process_levels(self):
         # A relay's 5424 envelope (relay address, no relay time) around: time thread LEVEL logger; time | LEVEL |
         # thread | logger | context | message; time level prog[pid] [context]; time,millis LEVEL thread.
