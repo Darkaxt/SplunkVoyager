@@ -353,7 +353,7 @@ of the active stage is in `docs/plans/`.
 | 4.2 | COMPLETE (2026-12-09) | X1-X7 | 0 | 1 (U1 versions of investigation and job JSON, Stage 5, carried) | **Release 3.2**; see "Stage 4.2 evidence" below |
 | 4.3 | COMPLETE (2026-12-09) | W0-W8, U1 | 0 | 1 (U1 versions of investigation and job JSON, Stage 5, carried) | **Release 4**; see "Stage 4.3 evidence" below |
 | 5 | COMPLETE (2026-12-09) | A1-A4, A6, A7, U1 (incl. the Stage 3 deferral: versions of investigation and job JSON) | 0 | 1 (A1/U1: remove the by-path bootstrap of five job scripts, Stage 8) | No release (ships with **Release 4.1**); see "Stage 5 evidence" below |
-| 6 | ACTIVE (2026-12-09) | | | | Plan: `docs/plans/2026-12-09-stage6-analyzer-plugins.md` |
+| 6 | COMPLETE (2026-12-09) | P1-P5, U1 (Stage 6 scope) | 0 | 1 (A1/U1: the by-path bootstrap of five job scripts, Stage 8, carried from Stage 5) | No release (ships with **Release 4.1**); see "Stage 6 evidence" below |
 | 7 | planned | | | | |
 | 8 | planned | | | | |
 
@@ -695,3 +695,33 @@ Plan: `docs/plans/2026-12-09-stage5-package-structure.md`; its 25 rulings are in
 - Refactoring assessment: the helpers duplicated between `jobrun.py` and `app/services/workbench.py` are one
   implementation now; the batch and stream network paths stay side by side for older runs (as in Stage 4.3). No
   consolidation stage is needed.
+
+### Stage 6 evidence (2026-12-09, no release: ships with Release 4.1)
+
+Plan: `docs/plans/2026-12-09-stage6-analyzer-plugins.md`; its rulings are in the plan ledger.
+- P1: `voyager/analyzers/` holds the interface (`base.Analyzer`: name, title, sourcetypes, patterns, outputs,
+  pull-time hooks, a streaming `analyze`), the registry (built-ins plus the `analyzer_path` folder; a file that
+  fails to load is listed as broken, the others still work) and the facts file (`facts.write_facts`, validated)
+  (`tests/test_analyzers.py`, `tests/test_analyzer_core.py`).
+- P2: the authentication analysis is the `auth` plugin (`voyager/analyzers/auth/`); its report, Excel rows, `bf`
+  and samples output equal Release 4's (golden digests computed from the Release 4 code), and old command names
+  and `mapper.db` tables still work (`tests/test_auth_plugin.py`).
+- P3: the entity mapper hands every pulled event to the installed analyzers through guarded hooks (a failing hook
+  keeps nothing of its pull; a failing drop rolls the removal back); the investigation page lists the analyzers
+  with a run button each and links their outputs (`tests/test_analyzer_core.py`, isolated-harness page check).
+- P4: `docs/analyzers.md` documents the interface; its example is `tests/fixtures/analyzers/example_count.py`,
+  which the tests pull and run (`tests/test_analyzer_example.py`).
+- P5: analyzers see Splunk's extracted fields only for sourcetypes on the `field_sourcetypes` allowlist
+  (Settings > Analyzers); otherwise `_raw`, `_time`, `host`, `index`, `source`, `sourcetype`
+  (`tests/test_analyzer_fields.py`).
+- U1: `mapper.db` gains the `an_event` table and an index, never changes an existing one; a Release 4 store
+  without the table is read and extended (`tests/test_analyzer_core.py`).
+- Whole-branch review (fresh Opus reviewer): 2 important fixed with RED then GREEN tests (an event two pulls kept
+  was counted twice; a hook failing half way left partial writes), one docstring host name replaced, and a
+  re-graded minor fixed (test subprocesses read the real `data/settings.json`: `VOYAGER_SETTINGS` and the root
+  `conftest.py` now point every test and its subprocesses at a temporary file); 8 minors deferred in the plan
+  ledger (listed in the Release 4.1 notes).
+- Full suite (pipeline gate): 473 passed, 1313 subtests passed in 339 s; `data/` unchanged.
+- Tracked deferral carried from Stage 5 (Stage 8): the five guarded by-path bootstrap lines.
+- Refactoring assessment: the auth-specific code left in `mapper_store` is the Release 4 alias layer (U1); the
+  analyzer loop is the single pull path. No consolidation stage is needed.
