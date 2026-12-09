@@ -15,7 +15,7 @@ sys.path.insert(0, str(ROOT / "tests"))
 from test_families import events, parsed  # noqa: E402
 from voyager import families  # noqa: E402
 from voyager.families.envelope import envelope  # noqa: E402
-from voyager.sources.shape import Profile  # noqa: E402
+from voyager.sources.shape import Profile, detect_format, fields  # noqa: E402
 
 RELAY_5424 = ('Dec  9 10:00:00 192.0.2.10 1 2026-12-09T10:00:00.000Z relay01.example.org web 4242 - '
               '[meta sequenceId="7" note="a]b"] ')
@@ -90,6 +90,49 @@ class EnvelopeTest(unittest.TestCase):
             p.add({"_raw": BSD_3164 + ev["_raw"], "_time": "2026-12-09T10:00:00Z"})
         readings = p.to_dict()["families"]["http"]["readings"]
         self.assertTrue(readings and all(k.startswith("envelope + ") for k in readings), readings)
+
+
+class RobustnessTest(unittest.TestCase):
+    """Review fixes: envelopes reach every reading; no input stops a profile or takes seconds."""
+
+    def test_wrapped_bracket_keys_and_json_request_read_like_bare(self):
+        for name, i, fam_name, keys in (("directory_1644.log", 0, "directory", ("base", "filter", "client_ip")),):
+            raw = wrapped(BSD_3164, name, i)
+            fmt = detect_format(raw)
+            f = families.get(fam_name).parse(raw, fmt, fields(raw, fmt))[0]
+            self.assertEqual({k: f.get(k) for k in keys}, {k: parsed(name, i)[1].get(k) for k in keys})
+        raw = BSD_3164 + '{"request": "GET /a?q=1 HTTP/1.1", "status": 200}'
+        fmt = detect_format(raw)
+        f = families.get("http").parse(raw, fmt, fields(raw, fmt))[0]
+        self.assertEqual((f.get("method"), f.get("uri")), ("GET", "/a"))
+
+    def test_odd_json_shapes_do_not_raise(self):
+        for raw in ('[{"type":"request","request":{"operation":"read"}}]',
+                    '{"ID":"1.0:1","SYSCALL":{"uid":"0"},"PROCTITLE":["a"],"EXECVE":"x"}', '[{"SYSCALL":{}}]',
+                    '{"type":"request","request":{"operation":"read"},"auth":[1]}'):
+            fmt = detect_format(raw)
+            for fam in families.FAMILIES:
+                with self.subTest(raw=raw, family=fam.name):
+                    fam.recognised(fam.parse(raw, fmt, fields(raw, fmt))[0])
+
+    def test_a_failing_family_does_not_lose_the_profile(self):
+        s = families.Sampler()
+        raw = events("http_combined.log")[0]["_raw"]
+        with mock.patch.object(families.get("app"), "parse", side_effect=ValueError("bad")):
+            s.add(raw, detect_format(raw), fields(raw, detect_format(raw)))
+        out = s.to_dict()
+        self.assertEqual((out["http"]["recognised"], out["app"]["events"], out["app"]["recognised"]), (1, 1, 0))
+
+    def test_long_compact_lines_are_read_quickly(self):
+        import time
+        raw = '{"t":[' + ",".join('"2026-12-09T10:00:00Z"' for _ in range(7000)) + "]}"
+        raw2 = "objectCategory=x\nk=" + " " * 50000 + "x"
+        raw3 = "An account was logged on.\n\tAccount Name: a" + " " * 50000 + "b"
+        for r in (raw, raw.replace('"', ""), raw2, raw3):
+            fmt = detect_format(r)
+            t = time.perf_counter()
+            families.Sampler().add(r, fmt, fields(r, fmt))
+            self.assertLess(time.perf_counter() - t, 1.0, r[:30])
 
 
 class ChoiceTest(unittest.TestCase):

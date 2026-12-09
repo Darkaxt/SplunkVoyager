@@ -8,12 +8,12 @@ from ipaddress import ip_address
 from voyager.families.base import Family, unwrap
 
 _HOST_PROGRAMS = frozenset({"sshd", "sshd-session", "sudo", "su", "cron", "crond", "systemd-logind", "sssd",
-                            "sssd_be", "sssd_pam", "sssd_nss", "auditd", "hostd", "vpxa", "vmkernel", "vobd"})
+                            "sssd_be", "sssd_pam", "sssd_nss", "auditd", "hostd", "nodeagent"})
 _ACTIONS = {"accepted": "accepted", "authenticated": "accepted", "success": "accepted", "yes": "accepted",
             "failed": "failed", "failure": "failed", "denied": "failed", "no": "failed", "opened": "opened",
             "closed": "closed", "command": "command", "changed": "changed", "updated": "changed"}
 _LEVEL = r"(?:TRACE|DEBUG|INFO|NOTICE|WARN(?:ING)?|ERR(?:OR)?|SEVERE|FATAL|CRITICAL)"
-_APP = re.compile(rf"^(?:\S+T\d\S*\s+)?(?:\[{_LEVEL}\]|{_LEVEL})(?:\s|[:|])", re.I)
+_APP = re.compile(rf"^(?:[\d-]{{6,10}}T\d\S{{0,40}}\s+)?(?:\[{_LEVEL}\]|{_LEVEL})(?:\s|[:|])", re.I)
 _APP_KEYS = frozenset({"level", "severity", "logger", "log.level"})
 
 _USER = r"([^\s():;]+)"
@@ -164,12 +164,16 @@ class Unix(Family):
             ev = json.loads(raw)
         except ValueError:
             return
+        if not isinstance(ev, dict):
+            return
         kinds = [k for k, v in ev.items() if isinstance(v, dict) and k not in _AUDIT_PARTS and k.isupper()]
         if not kinds:
             return
         kind = "SYSCALL" if "SYSCALL" in kinds else kinds[0]
         rec = ev[kind]
-        argv = (ev.get("PROCTITLE") or {}).get("ARGV") or (ev.get("EXECVE") or {}).get("ARGV")
+        title, execve = ev.get("PROCTITLE"), ev.get("EXECVE")
+        argv = (title.get("ARGV") if isinstance(title, dict) else None) or (
+            execve.get("ARGV") if isinstance(execve, dict) else None)
         command = " ".join(str(a) for a in argv) if isinstance(argv, list) else rec.get("cmd")
         user = next((str(rec[k]) for k in ("AUID", "UID", "acct") if str(rec.get(k, "")) not in _UNSET), None)
         uid = rec.get("uid", rec.get("auid"))

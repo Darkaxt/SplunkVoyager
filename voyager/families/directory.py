@@ -19,7 +19,7 @@ _ENDPOINTS = re.compile(r"^(?:connection|ACCEPT)[ \t]+from[ \t]+(?:IP=)?([^\s()]
 _V4_PORT = re.compile(r"^([0-9.]+):[0-9]+$")
 _BRACKET_PORT = re.compile(r"^\[([^\]]+)\](?::[0-9]+)?$")
 # A directory change monitor's multi-line object records: one key=value per line, the whole line the value.
-_RECORD_LINE = re.compile(r"(?m)^[ \t]*([A-Za-z][\w-]{0,60})=(.*?)[ \t]*\r?$")
+_RECORD_LINE = re.compile(r"(?m)^[ \t]*([A-Za-z][\w-]{0,60})=(.*)$")   # values stripped after the match
 _RECORD_KEYS = {"distinguishedname": "dn", "samaccountname": "account", "objectsid": "sid",
                 "objectcategory": "object_class", "dcname": "server"}
 _CHANGE_KEYS = frozenset({"admoneventtype", "changetype"})
@@ -110,9 +110,10 @@ class Directory(Family):
             yield "LDAP connection", "client_ip", _address(endpoints[1])
             yield "LDAP connection", "server_ip", _address(endpoints[2])
 
+    def extra_pairs(self, raw, fmt):
+        return _BRACKET_KV.findall(raw) if fmt == "kv" and "Data[" in raw else ()
+
     def parse(self, raw, fmt, pairs):
-        if fmt == "kv" and "Data[" in raw:
-            pairs = (*pairs, *_BRACKET_KV.findall(raw))
         f, src, unmapped = super().parse(raw, fmt, pairs)
         marker = src.pop("_event_id", None)
         event_id = f.pop("_event_id", None)
@@ -164,6 +165,7 @@ def _object_record(raw):
     the category's first name (`CN=Person,CN=Schema,...` -> `Person`) and the reporting server."""
     seen, change = set(), ""
     for k, v in _RECORD_LINE.findall(raw):
+        v = v.rstrip(" \t\r")
         lower = k.lower()
         if lower in _CHANGE_KEYS and not change:
             change = v

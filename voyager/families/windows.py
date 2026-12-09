@@ -6,7 +6,7 @@ import re
 from voyager.families.base import Family
 
 _SECTION = re.compile(r"^([A-Z][^:\t]*):\s*$")
-_ITEM = re.compile(r"^\t+([^:\t][^:]*?):\s*(.*?)\s*$")
+_ITEM = re.compile(r"^\t+([^:\t][^:]*?):\s*(.*)$")         # the value is stripped after the match
 _ID = re.compile(r"^\d{1,5}$")
 
 # (section, label) -> canonical; a section of None matches any.
@@ -81,7 +81,7 @@ class Windows(Family):
             m = _ITEM.match(line)
             if not m:
                 continue
-            label, v = m.group(1).strip(), m.group(2)
+            label, v = m.group(1).strip(), m.group(2).rstrip()
             if (section, label) in _CLASSIC:          # the label shown is always the parser's own text
                 yield f"{section} / {label}", _CLASSIC[(section, label)], v
             elif label in _ANY_SECTION:

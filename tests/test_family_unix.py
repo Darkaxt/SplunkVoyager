@@ -68,7 +68,7 @@ class UnixTest(unittest.TestCase):
         self.check_fixture("unix_agent.log", [
             dict(time="2026-12-09T10:00:10Z", host="node.example.org", program="hostd", pid="800",
                  user="asmith", action="changed"),
-            dict(program="vpxa", action="accepted", user="svc_web", src_ip="198.51.100.8"),
+            dict(program="nodeagent", action="accepted", user="svc_web", src_ip="198.51.100.8"),
         ])
 
     def test_other_families_not_recognised(self):

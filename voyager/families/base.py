@@ -110,6 +110,10 @@ class Family:
             self._plans[keys] = plan
         return plan
 
+    def extra_pairs(self, raw: str, fmt: str):
+        """(key, value) pairs of the payload the shared key=value reader cannot see (key syntax of one family)."""
+        return ()
+
     def text_fields(self, raw: str, fmt: str):
         """(label, canonical, value) read from the text of the event, for renderings without keys."""
         return ()
@@ -119,6 +123,8 @@ class Family:
         event in a syslog envelope (V1) is read from its payload, and the header fills `envelope_fields` the payload
         lacks."""
         raw, fmt, pairs, head = unwrap(raw, fmt, pairs)
+        if extra := self.extra_pairs(raw, fmt):
+            pairs = (*pairs, *extra)
         f, src = {}, {}
         mapped, unmapped = self._plan(pairs)
         for i, canon, k in mapped:
@@ -208,8 +214,11 @@ class Metrics:
 
     def add(self, raw: str, fmt: str, pairs, tmpl):
         t = time.perf_counter()
-        f, src, unmapped = self.fam.parse(raw, fmt, pairs)
-        ok = self.fam.recognised(f)
+        try:
+            f, src, unmapped = self.fam.parse(raw, fmt, pairs)
+            ok = self.fam.recognised(f)
+        except Exception:                        # one family's error never loses the profile: the event is not read
+            f, src, unmapped, ok = {}, {}, (), False
         self.events += 1
         if ok:
             self.recognised += 1

@@ -299,7 +299,9 @@ def _api_audit(raw):
         ev = json.loads(raw)
     except ValueError:
         return ()
-    req = ev.get("request") if isinstance(ev, dict) else None
+    if not isinstance(ev, dict):
+        return ()
+    req = ev.get("request")
     if ev.get("type") not in ("request", "response") or not isinstance(req, dict) or not req.get("operation"):
         return ()
     auth = ev.get("auth") if isinstance(ev.get("auth"), dict) else {}

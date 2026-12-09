@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import re
 
-from voyager.families.base import Family
+from voyager.families.base import Family, unwrap
 from voyager.families.base import cached_token as token
 
 _METHOD = r"GET|POST|PUT|DELETE|HEAD|OPTIONS|PATCH|CONNECT|PROPFIND|TRACE|PROPPATCH|MKCOL|COPY|MOVE|LOCK|UNLOCK"
@@ -111,8 +111,8 @@ class Http(Family):
 
     def parse(self, raw, fmt, pairs):
         f, src, unmapped = super().parse(raw, fmt, pairs)
-        if fmt == "json" and "uri" not in f:
-            for k, v in pairs:
+        if "uri" not in f and (payload := unwrap(raw, fmt, pairs))[1] == "json":
+            for k, v in payload[2]:
                 if k == "request" and isinstance(v, str) and (r := _REQ.fullmatch(v)):
                     for label, canon, value in _request("request line", *r.groups()):
                         if canon not in f:
