@@ -4,7 +4,7 @@ from __future__ import annotations
 import re
 
 from voyager.families.base import Family
-from voyager.sources.shape import token
+from voyager.families.base import cached_token as token
 
 _IP = ("<ipv4>", "<ipv6>")
 # Bound endpoint candidates before validating them. A colon on a bare IPv6

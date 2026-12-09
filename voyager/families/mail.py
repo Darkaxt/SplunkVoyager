@@ -14,7 +14,7 @@ import csv
 import re
 
 from voyager.families.base import Family
-from voyager.sources.shape import token
+from voyager.families.base import cached_token as token
 
 COLUMNS = ("time", "client_ip", "client_host", "server_ip", "server_host", "source_context", "connector", "source",
            "event", "internal_id", "message_id", "network_message_id", "recipient", "recipient_status", "bytes",

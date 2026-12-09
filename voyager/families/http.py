@@ -4,7 +4,7 @@ from __future__ import annotations
 import re
 
 from voyager.families.base import Family
-from voyager.sources.shape import token
+from voyager.families.base import cached_token as token
 
 _METHOD = r"GET|POST|PUT|DELETE|HEAD|OPTIONS|PATCH|CONNECT|PROPFIND|TRACE|PROPPATCH|MKCOL|COPY|MOVE|LOCK|UNLOCK"
 _METHODS = frozenset(_METHOD.split("|"))

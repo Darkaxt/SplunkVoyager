@@ -86,7 +86,13 @@ class Family:
     def _plan(self, pairs):
         """V9: ((position, canonical, key) of the mapped keys, unmapped keys) of an event's key layout. Events of one
         source repeat the same layout, so each family maps it once."""
-        keys = tuple([k for k, _ in pairs])
+        global _keys
+        last = _keys
+        if last[0] is pairs:
+            keys = last[1]
+        else:
+            keys = tuple([k for k, _ in pairs])
+            _keys = (pairs, keys)
         plan = self._plans.get(keys)
         if plan is None:
             mapped, unmapped = [], []
@@ -146,13 +152,23 @@ def _payload(payload: str):
     return fmt, tuple(shape_fields(payload, fmt))
 
 
+_last = (None, None, None)              # V9: every family unwraps the same event in turn; keep the last answer
+
+
 def unwrap(raw: str, fmt: str, pairs):
     """V1: (raw, fmt, pairs, header) of the event's payload when it has a syslog envelope, else as given."""
+    global _last
+    last = _last
+    if last[0] is raw and last[1] is pairs:
+        return last[2]
     payload, head = envelope(raw)
     if head is None:
-        return raw, fmt, pairs, None
-    pfmt, ppairs = _payload(payload)
-    return payload, pfmt, ppairs, head
+        out = (raw, fmt, pairs, None)
+    else:
+        pfmt, ppairs = _payload(payload)
+        out = (payload, pfmt, ppairs, head)
+    _last = (raw, pairs, out)
+    return out
 
 
 def reading(src: dict, fam=None) -> str:
@@ -164,7 +180,8 @@ def reading(src: dict, fam=None) -> str:
     return " + ".join((["keys"] if keys else []) + texts) or "nothing"
 
 
-_token = lru_cache(maxsize=4096)(token)  # V9: the same value is shaped once for every family
+cached_token = lru_cache(maxsize=4096)(token)
+_keys = (None, ())                      # V9: the key layout of the last event, shared by every family  # V9: the same value is shaped once for every family
 
 
 class Metrics:
@@ -216,7 +233,7 @@ class Metrics:
                     self.other_templates += 1
         cells = self.cells
         for canon, v in f.items():
-            c = (canon, _token(v), src[canon])
+            c = (canon, cached_token(v), src[canon])
             cells[c] = cells.get(c, 0) + 1
         self.seconds += time.perf_counter() - t
         return ok
