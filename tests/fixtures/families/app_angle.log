@@ -1,0 +1,5 @@
+<Dec 9, 2026 10:00:00,123 AM UTC> <Error> <AppKernel> <APP-000337> <[STUCK] ExecuteThread: '12' for queue: 'app.kernel.Default (self-tuning)' has been busy for "610" seconds working on the request "Http Request: /portal/home", which is more than the configured time of "600" seconds.>
+	java.net.SocketInputStream.socketRead0(Native Method)
+	java.net.SocketInputStream.read(SocketInputStream.java:150)
+%%
+####<Dec 9, 2026 10:00:01,456 AM UTC> <Warning> <Security> <app01.example.org> <AdminServer> <[ACTIVE] ExecuteThread: '3' for queue: 'app.kernel.Default (self-tuning)'> <<anonymous>> <> <a1b2c3> <1765274401456> <[severity-value: 16]> <APP-090078> <User jdoe in security realm myrealm has had 5 invalid login attempts, locking account for 30 minutes.>

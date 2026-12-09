@@ -144,6 +144,17 @@ class AppTest(unittest.TestCase):
                  url="https://example.org/x"),
         ])
 
+    def test_angle_bracket_server_log(self):
+        # <time> <Level> <subsystem> ... <message>, one line or with a stack below; the long form adds the host,
+        # server, thread, user and ids between them.
+        self.check_fixture("app_angle.log", [
+            dict(time="Dec 9, 2026 10:00:00,123 AM UTC", level="ERROR", component="AppKernel"),
+            dict(time="Dec 9, 2026 10:00:01,456 AM UTC", level="WARNING", component="Security"),
+        ])
+        for raw in ("<root><a>1</a></root>", "<Dec 9> <Something> <x> <y>"):
+            with self.subTest(raw=raw):
+                self.assertFalse(families.get("app").recognised(self.parse(raw)))
+
     def test_audit_lookalikes_are_not_read(self):
         for raw in ('{"type":"request","request":{"path":"x"}}', '{"type":"response","auth":{"display_name":"x"}}',
                     "ACTION :[3] 'abc'", "x\ty\tz\tw\tv\tu\tMedium\tmsg\tid"):

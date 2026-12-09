@@ -38,6 +38,10 @@ _CONTEXT = re.compile(r"^\[(?P<thread>[^\[\]\r\n]{0,200})\][ \t]+")
 _QUEUE = re.compile(r"^\[\[(?P<thread>[^\]\r\n]{1,300})\]\][ \t]+")
 # An application server's [[STATE] thread name]: the thread is the name after its state.
 _STATE_QUEUE = re.compile(r"^\[\[[A-Z][\w-]{0,30}\][ \t]*(?P<thread>[^\[\]\r\n]{1,300})\][ \t]+")
+# An application server's angle-bracket log: [####]<time> <Level> <subsystem> ... <message>.
+_ANGLE = re.compile(r"^(?:####)?<(?P<time>[A-Z][a-z]{2} \d{1,2}, \d{4} [^<>\r\n]{4,40})> <(?P<level>[A-Z][a-z]{3,9})> "
+                    r"<(?P<component>[^<>\r\n]{1,80})> ")
+_ANGLE_LEVELS = {"Alert": "CRITICAL", "Emergency": "CRITICAL"}
 _BRACES = re.compile(r"^\{(?P<thread>[^}\r\n]{1,200})\}[ \t]+")
 _LOGGER = re.compile(rf"^(?P<component>{_COMPONENT})(?:[ \t]+-[ \t]+|:[ \t]+)")
 _QUEUE_LOGGER = re.compile(rf"^(?P<component>{_COMPONENT})(?:\[[^\[\]\s]{{0,80}}\])?[ \t]+")
@@ -159,6 +163,13 @@ class App(Family):
         if fmt == "json":
             if '"request"' in raw and '"type"' in raw:
                 yield from _api_audit(raw)
+            return
+        if fmt == "xml" or raw.startswith("####<"):
+            if m := _ANGLE.match(raw):
+                level = m["level"]
+                for k, v in (("time", m["time"]), ("level", _ANGLE_LEVELS.get(level, level)),
+                             ("component", m["component"]), ("message", raw[m.end():].partition("\n")[0])):
+                    yield "log header", k, v
             return
         if fmt in ("text", "syslog", "kv", "csv"):
             if fmt == "kv" and 'ACTION_NAME="' in raw and (trail := _audit_trail(raw)):
