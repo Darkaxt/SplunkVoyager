@@ -45,7 +45,10 @@ shows a terminal dashboard (`python run.py --help` for options). Then:
    locale shown in your Splunk URLs (`en-US`, `en-GB`...) and, optionally, the app your searches should run in.
    Add more instances if you work with several Splunks; one of them is the default.
 2. On the same page, install the userscript. It is generated for your instances and runs only on them
-   (reinstall it after adding one).
+   (reinstall it after adding one). Settings lists each instance with the userscript's state: connected or not,
+   its version, whether it covers the instances you configured, how it reads cookies (reading HTTP-only cookies
+   through the userscript manager is BETA) and whether a keep-alive tab is open. When the installed userscript is
+   older or covers other instances, a **Reinstall the userscript** button appears.
 3. Open any Splunk page. The session appears in Voyager's header within 30 seconds.
 4. Open **Investigations**, create one with a time range (and, with several instances, the Splunk to search),
    and start the analyses. On the **Query** page, the session of your default instance is preselected.
@@ -62,7 +65,9 @@ unsigned or untrusted version is then not installed, and the log and Settings â†
 
 For long runs, open one Splunk tab with `#voyager` at the end of its URL: it becomes the keep-alive tab and
 reloads itself when Splunk ends the session, so the pulls continue on their own. While a pull runs, Voyager
-also asks Windows not to go to sleep (closing the lid still does).
+also asks Windows not to go to sleep (closing the lid still does). While a job runs and no keep-alive tab of the
+investigation's Splunk has posted for 90 seconds, the investigation page shows a warning. Each running job shows what its step is doing now
+and how long the step has run (for example "Payload analysis: slices (3/8) Â· 12m 25s").
 
 ## Using the modules
 
@@ -299,6 +304,7 @@ Settings page are the usual way.
 | `VOYAGER_ANALYSIS_MEMORY_GB` |  | memory budget of a network analysis (default a quarter of the RAM) |
 | `VOYAGER_ANALYSIS_WORKERS` |  | parallel analysis workers (default half the cores, at most 6) |
 | `VOYAGER_REPORT_UNITS` |  | work units per HTML report slice of a network analysis |
+| `VOYAGER_STAGE_FILE` |  | set by the job runner for each step: the file the step writes its current stage to |
 
 ## Where things are
 
@@ -361,7 +367,12 @@ python -m unittest discover -s tests                          # Voyager, includi
 python -I -m unittest discover -s payload_analyzer/tests      # Payload Analyzer
 ```
 
-The end-to-end tests run against `tests/mock_splunk.py`, a small fake Splunk with made-up data.
+The end-to-end tests run against `tests/mock_splunk.py`, a small fake Splunk with made-up data. Tests are one file
+per module; none of them reads or writes your `data/` folder.
+
+For development, `python -m pip install -e .[dev]` adds ruff, and `tests/test_lint.py` then checks for unused
+imports, redefinitions and misplaced imports (`python -m ruff check .`). Without ruff that test is skipped and
+says why; the app never needs it. How the parts fit together is in `docs/DESIGN_NOTES.md`.
 
 ## Licence
 

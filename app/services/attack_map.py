@@ -1,6 +1,7 @@
 """The attack map of a network run, served from its store (attack.db): the page asks for what it shows."""
 import json
 import sqlite3
+import re as _re
 import threading
 import time
 from collections import defaultdict
@@ -422,7 +423,6 @@ def export_zip(nd, title="", log=None):
 
 
 # ================================================================== ring map (v2): groups, resources, callbacks
-import re as _re
 _USERINFO = _re.compile(r"(//[^/@\s:]*):[^/@\s]*@")
 
 
@@ -744,7 +744,6 @@ DB_EVENT_KEY = ("kind", "result", "meaning", "account", "target", "privilege", "
 
 if __name__ == "__main__":
     import argparse
-    import sys
     ap = argparse.ArgumentParser(description="Export a run's attack map (opens without Voyager)")
     ap.add_argument("cmd", choices=["export"])
     ap.add_argument("run_dir")

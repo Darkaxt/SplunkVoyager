@@ -4,10 +4,9 @@ Session monitor for SplunkVoyager Terminal Monitor
 
 import os
 import sqlite3
-import json
-from datetime import datetime, timedelta
+from datetime import datetime
 
-from monitors.config import log, format_time_ago, STANDALONE_MODE
+from monitors.config import log, STANDALONE_MODE
 
 class SessionMonitor:
     """Class to monitor session-related metrics"""

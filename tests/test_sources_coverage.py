@@ -1,6 +1,5 @@
 """Q6: parser coverage over the transform windows of every investigation, per run and rolling (event-weighted)."""
 import json
-import os
 import sqlite3
 import sys
 import tempfile

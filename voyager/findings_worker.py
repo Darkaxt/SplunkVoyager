@@ -1,7 +1,6 @@
 """Reading a network run's findings away from the web server: large lists (millions of values) or a Release 4
 findings.json (read whole) are read in a separate low-priority process, which exits afterwards, so the server
 keeps only what the page shows and its memory and CPU stay free."""
-import json
 import os
 import sys
 

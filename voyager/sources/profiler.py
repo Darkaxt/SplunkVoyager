@@ -2,7 +2,7 @@
 Q1: quota-aware source profiler. Inventories the sourcetypes Splunk saw in the last 24 hours, then samples each
 one into an anonymised structure report in the local outbox (nothing is sent).
 
-    python voyager/sources/profiler.py --data-dir DATA --inv-root INVESTIGATIONS --quota-mb N [--base URL ...]
+    python -m voyager.sources.profiler --data-dir DATA --inv-root INVESTIGATIONS --quota-mb N [--base URL ...]
 
 Searches run one at a time through the exporter in this process (one window, the `--quota-mb` margin); their rows
 stay in memory and are dropped once read (nothing is written to disk):
@@ -20,10 +20,8 @@ import sys
 import time
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[2]
-if __name__ == "__main__" and not __package__:
-    sys.path.insert(0, str(ROOT))   # U1: a Release 4 jobrun starts this by path; remove after Release 4.1
 
+from voyager import progress  # noqa: E402
 from voyager import pull  # noqa: E402
 from voyager.common import spl_quote  # noqa: E402
 from voyager.sources import github  # noqa: E402
@@ -191,6 +189,7 @@ def main(argv=None, log=print):
                 if r.get("index"):
                     names.add(str(r["index"]))
 
+    progress.stage("Inventory of sourcetypes")
     log("Inventory: sourcetypes of the last 24 hours")
     if not search(a, work, INVENTORY_SPL, take_inventory, log):
         return 1
@@ -204,6 +203,7 @@ def main(argv=None, log=print):
         log(f"{len(inventory)} sourcetypes, {len(inventory) - len(todo)} profiled recently, {len(todo)} to profile")
         counts: dict = {}
         for i, st in enumerate(todo, 1):
+            progress.stage("Profiling sourcetypes", i - 1, len(todo))
             log(f"[{i}/{len(todo)}] {store.pseudonym('sourcetype', st)}")
             r = profile_one(a, work, store, st, names, extra, log)
             counts[r] = counts.get(r, 0) + 1

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "splunkvoyager"
-version = "4.1"
+version = "5"
 description = "Splunk exports, investigations and network analysis from a local web app"
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -16,3 +16,13 @@ dependencies = { file = ["requirements.txt"] }
 
 [tool.setuptools.packages.find]
 include = ["voyager*", "app*", "monitors*"]
+
+[project.optional-dependencies]
+dev = ["ruff>=0.6"]          # lint only (tests/test_lint.py); not needed to run Voyager
+
+[tool.ruff]
+extend-exclude = ["payload_analyzer", "venv"]     # payload_analyzer is vendored: fixed upstream
+line-length = 120
+
+[tool.ruff.lint]
+select = ["F401", "F811", "E402"]

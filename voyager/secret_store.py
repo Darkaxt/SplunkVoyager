@@ -6,7 +6,6 @@ one is set. (Not named `secrets.py`: scripts run from this folder would shadow P
 from __future__ import annotations
 
 import json
-import os
 from pathlib import Path
 
 from voyager import cookie_crypt

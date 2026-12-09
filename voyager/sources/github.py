@@ -1,7 +1,7 @@
 """
 Q4: post outbox entries as shape-only GitHub issues, through the configured proxy (Basic authentication).
 
-    python voyager/sources/github.py --data-dir DATA --post --repo owner/name [--proxy-url URL --proxy-user U]
+    python -m voyager.sources.github --data-dir DATA --post --repo owner/name [--proxy-url URL --proxy-user U]
 
 One issue per source, found by the hidden marker `<!-- splunktego:<pseudonym> -->` (the issue number is also kept
 locally); a changed shape becomes a comment. Bodies longer than one GitHub comment are split at line ends across
@@ -20,9 +20,6 @@ from urllib.parse import quote, urlsplit
 
 import requests
 
-ROOT = Path(__file__).resolve().parents[2]
-if __name__ == "__main__" and not __package__:
-    sys.path.insert(0, str(ROOT))   # U1: a Release 4 jobrun starts this by path; remove after Release 4.1
 
 API = "https://api.github.com"
 TIMEOUT_S = 30

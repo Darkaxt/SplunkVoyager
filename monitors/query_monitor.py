@@ -7,7 +7,7 @@ import sqlite3
 import json
 from datetime import datetime
 
-from monitors.config import log, STANDALONE_MODE
+from monitors.config import log
 
 class QueryMonitor:
     """Class to monitor Splunk query-related metrics"""

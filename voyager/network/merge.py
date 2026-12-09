@@ -236,9 +236,8 @@ def merge(export_dir, out, log=None, bucket_rows=MERGE_BUCKET_ROWS, workers=None
     `workers` processes (default: cores - 1, at most 4). Progress is logged as it goes.
     """
     from voyager import exportfiles
-    import shutil
     import time
-    from concurrent.futures import ProcessPoolExecutor, as_completed
+    from concurrent.futures import ProcessPoolExecutor
     log = log or (lambda m: print(m, file=sys.stderr, flush=True))
     files = exportfiles.parts(export_dir, "jsonl")
     if not files:

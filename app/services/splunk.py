@@ -1,17 +1,13 @@
-import requests
 import json
 import time
 import traceback # Added for execute_query exception logging
-import threading # Added for background monitoring
-from urllib.parse import urljoin
-import urllib.parse
 
 from app.models.database import QueryDefinition, Session, Cookie # Import Session/Cookie needed for rerun service
 from app.config import logger
 from voyager import voyager_settings
 from voyager.voyager_settings import splunk_url
 from app.services.session import cookies_to_header
-from app.utils.debug import log_request, get_session
+from app.utils.debug import get_session
 
 def get_username_and_app(cookies):
     """

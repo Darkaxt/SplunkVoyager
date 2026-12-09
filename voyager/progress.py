@@ -1,0 +1,33 @@
+"""What a long job step is doing now (T3): the job runner names a stage file per step in $VOYAGER_STAGE_FILE, a step
+writes its current stage there, and the investigation page shows it beside the time spent in the step.
+
+Without the variable (a step run by hand) stage() does nothing. Writing never fails the step."""
+import json
+import os
+import threading
+import time
+
+from voyager.voyager_settings import env
+
+ENV = "VOYAGER_STAGE_FILE"
+_last = [None]                  # (path, text, done, total) last written: a loop may report the same stage often
+
+
+def stage(text, done=None, total=None):
+    path = env(ENV)
+    if not path:
+        return
+    key = (path, str(text)[:200], done, total)
+    if key == _last[0] and os.path.exists(path):
+        return
+    tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"     # the stream's refresh thread reports too
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"stage": str(text)[:200], "done": done, "total": total, "t": time.time()}, f)
+        os.replace(tmp, path)
+        _last[0] = key
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass

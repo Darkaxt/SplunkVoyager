@@ -5,7 +5,6 @@ from flask import Flask, request, jsonify, redirect
 from urllib.parse import urlsplit, urlencode
 from voyager import voyager_settings
 import threading
-import json
 
 from app.config import SECRET_KEY, HOST, DATA_DIR, logger
 from app.models.database import init_db, QueryDefinition, QueryExecution, Session, Cookie
@@ -13,7 +12,6 @@ from app.services.session import restore_active_sessions, secure_cookie_files
 from app.routes.api import api_bp
 from app.routes.views import views_bp
 from app.routes.workbench import workbench_bp
-from app.models.database import QueryDefinition, QueryExecution, Session, Cookie
 from app.services.splunk import check_job_status, get_all_job_results, background_rerun_query
 
 def recover_running_jobs():
@@ -241,6 +239,13 @@ def install_origin_guard(app, host=HOST):
             if request.method == "OPTIONS":
                 return app.make_default_options_response()
             return None
+        if request.path in COOKIE_PATHS and TOKEN_HEADER.lower() in (
+                request.headers.get("Access-Control-Request-Headers", "").lower() if request.method == "OPTIONS"
+                else " ".join(k.lower() for k in request.headers.keys())):
+            # the userscript on an instance no longer configured: Settings asks for a reinstall (T2). Only the
+            # time is kept; a page faking this can at most show that hint.
+            from app.services import bridge
+            bridge.refused()
         if origin != own and request.method not in ("GET", "HEAD"):
             return jsonify({"status": "error", "message": "cross-origin request refused"}), 403
         return None

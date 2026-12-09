@@ -66,6 +66,7 @@ ENV = {
     "VOYAGER_ANALYSIS_MEMORY_GB": (None, "memory budget of a network analysis (default a quarter of the RAM)"),
     "VOYAGER_ANALYSIS_WORKERS": (None, "parallel analysis workers (default half the cores, at most 6)"),
     "VOYAGER_REPORT_UNITS": (None, "work units per HTML report slice of a network analysis"),
+    "VOYAGER_STAGE_FILE": (None, "set by the job runner for each step: the file the step writes its current stage to"),
 }
 
 

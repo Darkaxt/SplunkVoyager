@@ -1,7 +1,7 @@
 """
 Release 1 entity-mapper cases on the graph page (U1).
 
-    python voyager/graph/legacy.py --inv DIR
+    python -m voyager.graph.legacy --inv DIR
 
 The case's raw pulls (entities/seeds/*/raw/*, entities/groups/*/raw/*) are read where they are and ingested into
 the investigation's graph.db as one run, `legacy-<date>`, one window per pull folder. Nothing of the case is changed
@@ -21,12 +21,10 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[2]
-if __name__ == "__main__" and not __package__:
-    sys.path.insert(0, str(ROOT))   # U1: a Release 4 jobrun starts this by path; remove after Release 4.1
 
 import json  # noqa: E402
 
+from voyager import progress  # noqa: E402
 from voyager import exportfiles  # noqa: E402
 from voyager import pivot_graph  # noqa: E402
 from voyager.graph import store as gstore  # noqa: E402
@@ -108,6 +106,7 @@ def _seen(db, src, ev, keys):
 
 def import_entity_case(inv_dir, st, log=print):
     """Ingest every raw pull of the case as run legacy-<date>. Returns {run, sources, events, facts}."""
+    progress.stage("Importing the entity-mapper searches into the graph")
     todo = folders(inv_dir)
     if not todo:
         raise ValueError("this investigation has no entity-mapper searches to import")

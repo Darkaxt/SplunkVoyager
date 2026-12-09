@@ -11,11 +11,11 @@ from collections import defaultdict
 from datetime import datetime
 from pathlib import Path
 
+from voyager import progress  # noqa: E402
 from voyager import vendored
 from voyager import voyager_settings
 from voyager.network.merge import requests_info
-from voyager.network.report import (_attack_cats, _open_text, _remap_lines, _replace_all, _view_name, iter_analysis,
-                                     stats)
+from voyager.network.report import (_attack_cats, _open_text, _remap_lines, _replace_all, _view_name, iter_analysis)
 
 
 PROGRESS = re.compile(r"^\[(\w+)\] (records|analysed|buckets)=([\d,]+)(?:/([\d,]+))?(.*)$")
@@ -243,7 +243,7 @@ def _merge_slices(pa, parts, dest, src, src_sha, slices, attackers):
     addresses that also sent attack payloads, per hour and set of addresses, and the number of all the others.
     That keeps the merged analysis about the size of the attack findings, however large the traffic."""
     from array import array
-    from collections import Counter, defaultdict
+    from collections import Counter
     attack = _attack_cats(pa)
     meta, unmatched = None, []
     unrelated, crawl, other = Counter(), defaultdict(int), {"n": 0, "t": None}
@@ -432,6 +432,7 @@ def _run_slices(pa, sdir, todo, k, budget, limit, log):
     log(f"\n[{datetime.now():%H:%M:%S}] {len(todo)} slice(s) to analyse, up to {wmax} at once within {gb(combined)}")
     last_note = 0
     while running or (queue and not failed):        # a failure starts nothing new; the running ones finish
+        progress.stage("Payload analysis: slices", len(todo) - len(queue) - len(running), len(todo))
         # start what memory allows
         while queue and len(running) < wmax and not failed:
             i = queue[0]
@@ -495,7 +496,6 @@ def analyse(requests_path, out, low_memory=False):
     grows past the limit is stopped: full mode then continues with matched parameters only.
     The mode used is written to <output>.mode.json.
     """
-    import math
     log = lambda m: print(m, file=sys.stderr, flush=True)
     pa = vendored.PA
     src, out = Path(requests_path).resolve(), Path(out).resolve()
@@ -510,9 +510,11 @@ def analyse(requests_path, out, low_memory=False):
     info = requests_info(src)
     size = info["bytes"]                                        # uncompressed: what Payload Analyzer reads
     budget, limit = memory_plan()
+    progress.stage("Payload analysis: planning memory")
 
     def once(mode):
         """Whole-file analysis; a .gz is decompressed beside the output for it and removed afterwards."""
+        progress.stage("Payload analysis: whole file")
         if not src.name.endswith(".gz"):
             return _analyse_once(pa, src, out, mode, limit)
         plain = out.with_name(".requests-" + out.stem + ".jsonl")
@@ -565,6 +567,7 @@ def analyse(requests_path, out, low_memory=False):
         shutil.rmtree(sdir, ignore_errors=True)
         sdir.mkdir()
         log(f"Splitting the requests into {k} slices by site and path (about {gb(size / k * MATCHED_FACTOR)} of memory each)")
+        progress.stage("Payload analysis: splitting the requests into slices")
         counts, sizes = _split_requests(src, sdir, k, log)
         for i in range(k):
             if not counts[i]:
@@ -592,6 +595,7 @@ def analyse(requests_path, out, low_memory=False):
     attackers = set()
     for f in sdir.glob("s*.summary.json"):
         attackers.update(json.loads(f.read_text(encoding="utf-8"))["attack_ips"])
+    progress.stage("Payload analysis: merging the slices")
     log(f"\n[{datetime.now():%H:%M:%S}] Merging the {len(parts)} slice analyses ({len(attackers):,} attacking addresses)")
     src_sha = info["sha256"]
     _merge_slices(pa, parts, out, src, src_sha, k, attackers)

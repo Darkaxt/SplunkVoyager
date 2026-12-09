@@ -11,6 +11,7 @@ from collections import defaultdict
 from datetime import datetime
 from pathlib import Path
 
+from voyager import progress  # noqa: E402
 from voyager import vendored
 from voyager import voyager_settings
 from voyager.network.merge import compress_requests
@@ -195,6 +196,7 @@ def iocs(analysis_path, out):
     folder out (findings_store's layout). An out ending in .json (a Release 4 job's stored command) means the
     findings folder beside it. When a report view (<analysis>.view.json) is beside it, the HTML report built from
     that view gets the whole analysis's totals."""
+    progress.stage("Findings and credentials")
     from voyager import findings_store
     analysis_path = Path(analysis_path)
     out = Path(out)
@@ -427,6 +429,7 @@ def view(analysis, out=None, budget=None, compress=True, log=None, workers=None)
     counted over the whole analysis and written in the view's meta ("voyager_view"); the findings step puts them
     in the report. The whole analysis is then compressed to <analysis>.gz (compress=False keeps it).
     """
+    progress.stage("Report view")
     from array import array
     from collections import Counter
     import gzip

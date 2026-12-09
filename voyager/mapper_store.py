@@ -21,17 +21,16 @@ is dropped with its folder (stale pull, new range, value removed). Pre-4.3 pull 
 once through the same sinks (ingest_legacy) and never changed (U1, W8).
 """
 import hashlib
-import heapq
 import json
 import re
 import sqlite3
 import sys
-import zlib
 from collections import Counter, defaultdict
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 
+from voyager import progress  # noqa: E402
 from voyager import exportfiles  # noqa: E402
 from voyager import pivot_graph as pg  # noqa: E402
 from voyager import analyzers as _analyzers  # noqa: E402
@@ -430,8 +429,9 @@ def ingest_legacy(cdir, log=None):
         return 0
     case = pg.case_load(cdir) if (cdir / "case.json").is_file() else {"seeds": []}
     n = 0
-    for f in todo:
+    for at, f in enumerate(todo):
         meta = {}
+        progress.stage("Reading earlier pulls into the store", at, len(todo))
         if (f / "node.json").is_file():
             try:
                 meta = json.loads((f / "node.json").read_text(encoding="utf-8"))

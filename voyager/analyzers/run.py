@@ -9,6 +9,8 @@ import argparse
 import sys
 from pathlib import Path
 
+from voyager import progress
+
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -29,11 +31,13 @@ def main(argv=None):
     if not ms.has_pulls(ed):
         raise SystemExit(f"No raw folders under {ed / 'seeds'} or {ed / 'groups'}")
     log = lambda m: print(m, file=sys.stderr, flush=True)    # noqa: E731
+    progress.stage("Analyzer: reading earlier pulls")
     n = ms.ingest_legacy(ed, log=log)
     if n:
         log(f"{n} earlier pull(s) read now")
     out = Path(a.output) if a.output else ed
     out.mkdir(parents=True, exist_ok=True)
+    progress.stage(f"Analyzer: {an.title}")
     summary = an.analyze(an.events(ed), out, {"title": a.title or an.title, "entities_dir": str(ed)})
     log(f"{an.title}: {summary}")
 

@@ -1,6 +1,5 @@
 """Q4: posting outbox entries to GitHub (tests/mock_github.py), through an authenticated proxy, never leaking."""
 import json
-import os
 import sys
 import tempfile
 import threading
