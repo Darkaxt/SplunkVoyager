@@ -242,6 +242,33 @@ Display paging, collapsed values and "show all" are fine as long as every item s
   200,000-event synthetic dump peaks at most 10% above Release 3's on the same dump. *Accept (N1-N6):* for each cap, a test with more items
   than the old cap shows the item past it in the report; full suite green.
 
+### X: Excel workbooks instead of CSV (owner, 2026-12-09)
+Owner: "don't use csv and instead export to xlsx directly". A CSV opened in Excel runs a logged value such as
+`=HYPERLINK(...)` as a formula; a workbook written as text cannot. Voyager writes no CSV any more; files people open
+are `.xlsx`. Reading CSV stays where it is input (Splunk responses, CSV-shaped log lines, older exports and
+investigations, U1).
+- **X1** One writer, `voyager/xlsx.py`, standard library only, streaming (rows go straight into the zip; memory does
+  not grow with rows). Every string is stored as text, never a formula. Characters XML cannot hold are written as
+  Excel's `_xHHHH_` escapes (a literal `_xHHHH_` is escaped too), so every character survives. Nothing is cut: a
+  value over Excel's 32,767-character cell limit shows its start and continues whole in a "Long values" sheet; past
+  Excel's 1,048,576 rows a sheet continues in "<name> (2)" with its header. Header row bold and frozen.
+- **X2** Authentication analysis writes `entities/auth_events.xlsx` instead of `auth_events.csv`. The attack map
+  reads the events from `entities/auth_events.jsonl` (a data file, not opened by people), or from an older
+  investigation's `auth_events.csv`.
+- **X3** Pivot graph writes `<graph>_entities.xlsx` instead of `_entities.csv`.
+- **X4** The investigation page links the workbooks ("All entities (Excel)", "Auth events (Excel)"), and an older
+  investigation's CSVs while they exist; the files route serves `.xlsx` as a download; removing or resetting mapped
+  values removes the new and the old files.
+- **X5** Query results: "Export CSV" is gone; "Export XLSX" uses the X1 writer. Unused CSV code in the page scripts
+  is removed.
+- **X6** Attack map SQL console: "Excel" downloads every row of the query (not only the rows shown), through X1.
+- **X7** `splunk_export.py` writes JSONL only (`-f jsonl`, the default). The pivot graph's stage 1 pulls, which used
+  CSV, pull JSONL. Older CSV exports stay readable: a finished older pull is read as it is, an unfinished one is
+  started again (the pivot graph) or refused with how to start it again (`splunk_export.py run`).
+*Accept (X1-X7):* a value starting with `=` reads back from the workbook as that text with no formula; an XML-illegal
+character and a literal `_x0041_` read back unchanged; a value over the cell limit and a sheet over the row limit
+(limits lowered in the test) keep every character and row; no production code writes CSV; full suite green.
+
 ### T: tests and UX
 - **T1** `tests/test_voyager.py` is split per module. New tests cover `findings_worker`, the attack-map
   routes and the SQL console, `splunk_export` time parsing and SPL building, and `payload_assessor`.
@@ -261,6 +288,7 @@ One ACTIVE stage at a time. Full suite at each stage's closure, plus a review ag
 | 3 | Splunktego canvas | G1-G8, U1 | **Release 2** |
 | 4 | Source reporting | Q1-Q7, U1 | **Release 2.1** (Q2, Q3, Q7), **Release 3** |
 | 4.1 | No count caps in reports (owner, 2026-12-08) | N1-N6 | **Release 3.1** |
+| 4.2 | Excel workbooks instead of CSV (owner, 2026-12-09) | X1-X7 | **Release 3.2** |
 | 5 | Package structure and shared helpers | A1-A4, A6, A7, U1 | |
 | 6 | Parser and analyzer plugin layer | P1-P5, U1 | |
 | 7 | Streaming engine for everything | H3-H6, C1-C5, U1 | **Release 4** |
@@ -280,6 +308,7 @@ of the active stage is in `docs/plans/`.
 | 3 | COMPLETE (2026-12-08) | G1-G8, U1 (Stage 3 scope) | 0 | 1 (U1 versions of investigation and job JSON, Stage 5) | See "Stage 3 evidence" below |
 | 4 | COMPLETE (2026-12-08) | Q1-Q7, U1 (Stage 4 scope) | 0 | 1 (U1 versions of investigation and job JSON, Stage 5, carried from Stage 3) | **Release 2.1**, **Release 3**; see "Stage 4 evidence" below |
 | 4.1 | COMPLETE (2026-12-09) | N1-N6 | 0 | 1 (U1 versions of investigation and job JSON, Stage 5, carried) | **Release 3.1**; see "Stage 4.1 evidence" below |
+| 4.2 | COMPLETE (2026-12-09) | X1-X7 | 0 | 1 (U1 versions of investigation and job JSON, Stage 5, carried) | **Release 3.2**; see "Stage 4.2 evidence" below |
 | 5 | planned | | | | |
 | 6 | planned | | | | |
 | 7 | planned | | | | |
@@ -524,3 +553,28 @@ leak, the CRLF log tail, cached manifest counts, polling only while visible, and
   grouping in `_groups`/`db_detail`, and keyboard/sticky/title polish on the report tables.
 - Refactoring assessment: the export no longer has its own paging path; `_groups` and `db_detail` share a grouping
   idea in two places, to be merged with the Stage 5 job helpers (A2). No consolidation stage is needed.
+
+### Stage 4.2 evidence (Release 3.2, 2026-12-09)
+
+- X1: `voyager/xlsx.py`, a standard-library writer that streams rows into the zip (inline strings, no formulas,
+  no shared-strings table). `tests/test_xlsx.py`: formula-looking values stay text, odd characters and literal
+  `_xHHHH_` read back exactly, a value longer than a cell continues whole in "Long values" (each piece decodes on its
+  own), a sheet past the row limit continues in "<name> (2)" with its header.
+- X2-X6: auth events, the pivot entity list, the workbench links, the execution export and the attack map's SQL
+  console all write `.xlsx`; the attack map reads its auth events from JSONL; older investigations' CSV files stay
+  readable, linked and removable (U1).
+- X7: Voyager writes no CSV (`tests/test_jsonl_only.py`): the exporter is JSONL only, refuses a `.csv` output and an
+  unfinished older CSV run, and pivot stage 1 pulls JSONL while still reading a finished older CSV pull.
+- N6: 200,000-event synthetic dump, peak working set and time: Release 3.1 519 MB / 22.3 s; Stage 4.2 519 MB /
+  21.9 s (workbook write 13.0 s with the first writer, 4.1 s after the per-cell fast paths at compression level 1).
+  Reports identical apart from the generated time.
+- Whole-branch review (one Opus reviewer): one Important finding, a long value split inside the lookalike escape
+  after a protected `_x005F_`, fixed by test (`test_split_pieces_each_read_back_exactly`, RED then GREEN). Four
+  minors deferred in the plan ledger: the SQL export deadline also counts workbook writing, the attack map's Excel
+  download is buffered in the browser, `_auth_events` reads its JSONL whole, the reserved sheet name "History".
+- Browser check (isolated harness, synthetic investigation): the attack map's SQL console shows "Excel" after a
+  query; its export returns a workbook (200, spreadsheet content type) and a write statement is refused. The button
+  itself was not clicked, to avoid saving a download.
+- Full suite (pipeline gate) after the review fix: 364 passed, 1313 subtests. Real `data/` unchanged before and after.
+- Refactoring assessment: CSV writing is gone from every production module; the one remaining reader per format
+  sits beside its writer. No consolidation stage is needed.

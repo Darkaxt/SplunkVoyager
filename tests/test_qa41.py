@@ -47,15 +47,14 @@ def make_store(nd, grps, ips=2, payloads=1):
 
 
 def write_auth_csv(nd, rows):
+    """The auth events as the analysis leaves them for the attack map (X2: JSONL, keys as the old CSV columns)."""
     ed = nd.parent.parent / "entities"
     ed.mkdir(exist_ok=True)
     cols = ["time_utc", "kind", "result", "meaning", "account", "target", "target_host", "src_ip", "src_host",
             "os_user", "program", "privilege", "auth", "via", "sourcetype"]
-    with open(ed / "auth_events.csv", "w", encoding="utf-8-sig", newline="") as fh:
-        w = csv.writer(fh)
-        w.writerow(cols)
+    with open(ed / "auth_events.jsonl", "w", encoding="utf-8") as fh:
         for r in rows:
-            w.writerow([r.get(c, "") for c in cols])
+            fh.write(json.dumps({c: r.get(c, "") for c in cols}) + "\n")
 
 
 class ExportScaleTest(unittest.TestCase):

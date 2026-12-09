@@ -246,8 +246,11 @@ def get_investigation(slug):
     inv["entities"] = {"seeds": [{"value": s["value"], "earliest": s.get("earliest"), "latest": s.get("latest")}
                                  for s in case.get("seeds", [])],
                        "graph": (ed / "graph.html").is_file() and "entities/graph.html",
-                       "csv": (ed / "graph_entities.csv").is_file() and "entities/graph_entities.csv",
+                       "xlsx": (ed / "graph_entities.xlsx").is_file() and "entities/graph_entities.xlsx",
                        "auth": (ed / "auth_report.html").is_file() and "entities/auth_report.html",
+                       "auth_xlsx": (ed / "auth_events.xlsx").is_file() and "entities/auth_events.xlsx",
+                       # an older investigation's lists, until its next run writes the workbooks (U1)
+                       "csv": (ed / "graph_entities.csv").is_file() and "entities/graph_entities.csv",
                        "auth_csv": (ed / "auth_events.csv").is_file() and "entities/auth_events.csv"}
     return inv
 
@@ -993,7 +996,8 @@ def start_auth(slug):
     return jid
 
 
-ENTITY_OUTPUTS = ("graph.html", "graph_entities.csv", "auth_report.html", "auth_events.csv")
+ENTITY_OUTPUTS = ("graph.html", "graph_entities.xlsx", "auth_report.html", "auth_events.xlsx", "auth_events.jsonl",
+                  "graph_entities.csv", "auth_events.csv")      # the last two: older investigations (U1)
 
 
 def _entities_plan(d, values=None):

@@ -267,6 +267,16 @@ def sql(nd, text, limit=1000, timeout_s=60):
     return {"columns": cols, "rows": rows, "truncated": more, "seconds": round(time.time() - t, 2)}
 
 
+def sql_xlsx(nd, text, timeout_s=300):
+    """Every row of a SQL console statement as a workbook (X6); returns its temporary path (xlsx.stream_and_remove)."""
+    from voyager import xlsx
+    cols, rows = attack_store.iter_query(store(nd), text, timeout_s=timeout_s)
+    try:
+        return xlsx.write_temp([("Query", cols, rows)], "query.xlsx")
+    finally:
+        rows.close()
+
+
 def schema(nd):
     p = store(nd)
     db = _db(p)
@@ -420,14 +430,28 @@ def mask_secret(v):
     return _USERINFO.sub(r"\1:****@", str(v or ""))
 
 
+def _auth_files(nd):
+    ed = Path(nd).parent.parent / "entities"
+    return ed / "auth_events.jsonl", ed / "auth_events.csv"
+
+
 def _auth_events(nd):
-    """The investigation's authentication events (entity mapper + auth analysis), if any: entities/auth_events.csv."""
-    import csv
-    f = Path(nd).parent.parent / "entities" / "auth_events.csv"
-    if not f.is_file():
-        return []
-    with open(f, encoding="utf-8-sig", newline="") as fh:
-        return list(csv.DictReader(fh))
+    """The investigation's authentication events (entity mapper + auth analysis), if any: entities/auth_events.jsonl,
+    or an older investigation's auth_events.csv (U1)."""
+    j, c = _auth_files(nd)
+    if j.is_file():
+        with open(j, encoding="utf-8") as fh:
+            return [json.loads(line) for line in fh if line.strip()]
+    if c.is_file():
+        import csv
+        with open(c, encoding="utf-8-sig", newline="") as fh:
+            return list(csv.DictReader(fh))
+    return []
+
+
+def _auth_mtime(nd):
+    j, c = _auth_files(nd)
+    return j.stat().st_mtime_ns if j.is_file() else c.stat().st_mtime_ns if c.is_file() else 0
 
 
 def _epoch(s):
@@ -533,8 +557,7 @@ def summary2(nd, title=""):
                     "db_src": [[k[0], k[1], v["failed"], v["ok"], v["other"], v["first"], v["last"]] for k, v in db_src.items()],
                     "db_site": [[k[0], k[1], n] for k, n in db_site.items()]})
         return out
-    auth = Path(nd).parent.parent / "entities" / "auth_events.csv"
-    return _cached(p, ("summary2", title, auth.stat().st_mtime_ns if auth.is_file() else 0), build)
+    return _cached(p, ("summary2", title, _auth_mtime(nd)), build)
 
 
 def act2(nd, src_map, site_map, path_sites=()):

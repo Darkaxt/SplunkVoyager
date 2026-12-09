@@ -968,6 +968,29 @@ def query(path, sql, params=(), limit=1000, timeout_s=30):
         db.close()
 
 
+def iter_query(path, sql, params=(), timeout_s=300):
+    """(columns, rows) of one read-only statement, every row: rows is an iterator fetching a batch at a time, and
+    the connection closes when it runs out (or is abandoned)."""
+    db = connect_ro(path, timeout_s)
+    try:
+        cur = db.execute(sql, params)
+    except BaseException:
+        db.close()
+        raise
+    cols = [d[0] for d in cur.description or []]
+
+    def rows():
+        try:
+            while True:
+                batch = cur.fetchmany(2000)
+                if not batch:
+                    return
+                yield from batch
+        finally:
+            db.close()
+    return cols, rows()
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)

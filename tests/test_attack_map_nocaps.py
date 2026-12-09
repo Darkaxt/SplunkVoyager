@@ -56,6 +56,7 @@ class AttackMapNoCapsTest(unittest.TestCase):
         self.assertEqual(row["srcs"] + rest["ips"], [f"10.0.0.{i}" for i in range(1, 8)])
 
     def test_every_auth_event_of_a_database(self):
+        """Read from an older investigation's auth_events.csv (U1; new ones write auth_events.jsonl, X2)."""
         ed = self.nd.parent.parent / "entities"
         ed.mkdir()
         with open(ed / "auth_events.csv", "w", encoding="utf-8-sig", newline="") as fh:

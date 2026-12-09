@@ -31,8 +31,6 @@ Other commands
   delete <SID|URL> [...]    remove jobs, even stuck ones (tries DELETE, cancel, then a 5s lifetime)
 """
 import argparse
-import csv
-import io
 import json
 import os
 import re
@@ -431,36 +429,18 @@ def describe_done(c):
 def count_records(path, fmt):
     if not Path(path).exists():
         return 0
-    if fmt == "jsonl":
-        with open(path, "rb") as f:
-            return sum(1 for line in f if line.strip())
-    with open(path, encoding="utf-8", newline="") as f:
-        return max(sum(1 for _ in csv.reader(f)) - 1, 0)
+    with open(path, "rb") as f:
+        return sum(1 for line in f if line.strip())
 
 
 def write_page(resp, fh, fmt, first):
-    """Write one page (already fully received) to the open text file; return record count."""
-    if fmt == "csv":
-        # Parsed as CSV, not lines, so multi-line field values are kept intact and counted correctly.
-        reader = csv.reader(io.StringIO(resp.content.decode("utf-8-sig"), newline=""))
-        try:
-            header = next(reader)
-        except StopIteration:
-            return 0
-        rows = list(reader)
-        w = csv.writer(fh)
-        if first:
-            w.writerow(header)
-        w.writerows(rows)
-        return len(rows)
+    """Write one page (already fully received) to the open text file as JSONL; return record count."""
     rows = resp.json().get("results", [])
     fh.write("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows))
     return len(rows)
 
 
 def page_has_rows(resp, fmt):
-    if fmt == "csv":
-        return len([l for l in resp.content.splitlines() if l.strip()]) >= 2  # header + a row
     try:
         return bool(resp.json().get("results"))
     except ValueError:
@@ -474,7 +454,7 @@ def download_job(sp, sid, app, content, out, fmt, page_size, start_offset=0, qui
     out = Path(out)
     counts = {"results": int(content.get("resultCount", 0)), "events": int(content.get("eventCount", 0))}
     order = ["results", "events"] if content.get("reportSearch") or counts["results"] else ["events", "results"]
-    api_fmt = {"csv": "csv", "jsonl": "json"}[fmt]
+    api_fmt = "json"
 
     endpoint = None
     for ep in order:
@@ -722,6 +702,7 @@ def _run(args, sp):
             f"from {ts(man.data['earliest'])} to {ts(man.data['latest'])} -> {man.dir}")
 
     d = man.data
+    check_format(man)
     app, fmt = d["app"], d["format"]
     real_query = d["query"]
     if args.query and args.query != "@":
@@ -979,40 +960,43 @@ def summarize(man, sp, final=False):
                     pass
 
 
+def output_format(fmt, out):
+    """The format of a single download: JSONL (Stage 4.2, X7). A .csv output name is refused rather than filled
+    with JSON lines."""
+    if str(out).lower().endswith(".csv"):
+        sys.exit(f"{out}: Voyager writes JSONL only (no CSV: Excel runs logged values such as =HYPERLINK(...) "
+                 f"as formulas). Name the output .jsonl.")
+    return fmt or "jsonl"
+
+
+def check_format(man):
+    """A run an older SplunkVoyager started in CSV: finished, its parts stay readable; unfinished, it cannot go on
+    (Voyager writes no CSV) and is started again in a new folder."""
+    if man.data.get("format", "jsonl") == "jsonl":
+        return
+    if any(w["state"] != "done" for w in man.windows):
+        sys.exit(f"{man.path} is an unfinished CSV export of an older SplunkVoyager, which now writes JSONL only. "
+                 f"Start it again in a new --out-dir; the finished CSV parts here stay readable.")
+
+
 def merge(man, fmt):
-    ext = "csv" if fmt == "csv" else "jsonl"
-    out = man.dir / f"merged.{ext}"
-    total, header_written = 0, False
+    if fmt != "jsonl":
+        log(f"{man.dir} holds CSV parts of an older SplunkVoyager: they are not merged (Voyager writes no CSV).")
+        return
+    out = man.dir / "merged.jsonl"
+    total = 0
     with open(out, "w", encoding="utf-8", newline="") as fo:
         import exportfiles
-        avail = {pt.name: pt for pt in exportfiles.parts(man.dir, ext)}
+        avail = {pt.name: pt for pt in exportfiles.parts(man.dir, "jsonl")}
         for w in sorted(man.windows, key=lambda w: w["earliest"]):
             pt = avail.get(w["file"] or "")
             if pt is None:
                 continue
-            if fmt == "csv":
-                with pt.open(newline="") as fi:
-                    r = csv.reader(fi)
-                    hdr = next(r, None)
-                    if hdr is None:
-                        continue
-                    wr = csv.writer(fo)
-                    if not header_written:
-                        wr.writerow(hdr)
-                        header_written = True
-                        first_hdr = hdr
-                    elif hdr != first_hdr:
-                        log(f"WARNING: {w['file']} has different columns than the first file; "
-                            f"merged.csv columns may not line up (use jsonl to avoid this).")
-                    for row in r:
-                        wr.writerow(row)
+            with pt.open() as fi:
+                for line in fi:
+                    if line.strip():
+                        fo.write(line if line.endswith("\n") else line + "\n")
                         total += 1
-            else:
-                with pt.open() as fi:
-                    for line in fi:
-                        if line.strip():
-                            fo.write(line if line.endswith("\n") else line + "\n")
-                            total += 1
     man.data["merged"] = {"file": out.name, "records": total, "at": datetime.now().isoformat(timespec="seconds")}
     man.save()
     log(f"Merged {total:,} records into {out}")
@@ -1041,7 +1025,7 @@ def wait_done(sp, sid, poll, keepalive_ttl):
 
 def cmd_single(args, sp, sid, app, resume):
     out = Path(args.out)
-    fmt = args.format or ("jsonl" if str(out).endswith((".jsonl", ".json")) else "csv")
+    fmt = output_format(args.format, out)
     while True:
         try:
             c = wait_done(sp, sid, args.poll, args.job_ttl)
@@ -1077,7 +1061,8 @@ def main():
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     def common(p):
-        p.add_argument("-f", "--format", choices=["csv", "jsonl"], default=None)
+        p.add_argument("-f", "--format", choices=["jsonl"], default=None,
+                       help="jsonl (the only format: Voyager writes no CSV, which Excel would run as formulas)")
         p.add_argument("--page-size", type=int, default=PAGE_SIZE)
         p.add_argument("--poll", type=int, default=15, help="seconds between status checks")
         p.add_argument("--job-ttl", type=int, default=3 * 86400,

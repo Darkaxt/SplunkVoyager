@@ -149,22 +149,31 @@ def case_save(case_dir, case):
     os.replace(tmp, p)
 
 
+def stale_pull(out_dir, query, masks, fmt):
+    """A pull folder this version cannot go on with: made with another query, or an unfinished pull in another
+    format (an older version's CSV, Stage 4.2). A finished older pull is kept and read as it is."""
+    man = Path(out_dir) / "manifest.json"
+    if not man.is_file() or (Path(out_dir) / "node.json").is_file():
+        return False
+    try:
+        m = json.loads(man.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        m = {}
+    old = m.get("query", "")
+    if old.strip() != (mask_all(query, masks) if masks else query).strip():
+        return True
+    return m.get("format", fmt) != fmt and any(w.get("state") != "done" for w in m.get("windows", []))
+
+
 def run_export(args, query, out_dir, earliest, latest, chunk, fmt, masks=(), windows=None):
     shown = mask_all(query, masks) if masks else query
     print(f"\n>>> export -> {out_dir}\n    {shown[:300]}", flush=True)
     if args.dry_run:
         return 0
     se, sp = exporter(args)
-    man = Path(out_dir) / "manifest.json"
-    if man.is_file() and not (Path(out_dir) / "node.json").is_file():
-        try:
-            old = json.loads(man.read_text(encoding="utf-8")).get("query", "")
-        except (OSError, ValueError):
-            old = ""
-        if old.strip() != mask_all(query, masks).strip() if masks else old.strip() != query.strip():
-            # an unfinished pull made with a query this version no longer writes: start it again
-            print(f"    (the unfinished pull in this folder used another query: starting it again)", flush=True)
-            shutil.rmtree(out_dir, ignore_errors=True)
+    if stale_pull(out_dir, query, masks, fmt):
+        print(f"    (the unfinished pull in this folder used another query or format: starting it again)", flush=True)
+        shutil.rmtree(out_dir, ignore_errors=True)
     ns = argparse.Namespace(query=query, out_dir=str(out_dir), earliest=earliest, latest=latest, chunk=chunk,
                             format=fmt, app=args.app, max_jobs=args.max_jobs, max_attempts=4,
                             accept_incomplete=False, retry_failed=True, keep_jobs=False, merge=False,
@@ -245,7 +254,9 @@ def stage1_nodes(stage_dir, col="count"):
     """{(index, sourcetype): {'count': n, 'bins': {bin_epoch: n}}} from the stage-1 run (col: the count column,
     s<i> for one value of a search of several)."""
     nodes = {}
-    for row in read_parts(stage_dir, "csv"):
+    # JSONL since Stage 4.2; a finished pull of an older version is CSV
+    rows = read_parts(stage_dir, "jsonl") if exportfiles.parts(stage_dir, "jsonl") else read_parts(stage_dir, "csv")
+    for row in rows:
         idx, st = row.get("index", ""), row.get("sourcetype", "")
         t = to_epoch(row.get("_time"))
         try:
@@ -302,7 +313,7 @@ def cmd_seed(args):
     # ---- stage 1
     base = args.base_search or "index=*"
     q1 = f"{base} {terms} | bin _time span=1h | stats count by index sourcetype _time"
-    rc = run_export(args, q1, seed_dir / "stage1", sd["earliest"], sd["latest"], args.chunk_stage1, "csv", masks)
+    rc = run_export(args, q1, seed_dir / "stage1", sd["earliest"], sd["latest"], args.chunk_stage1, "jsonl", masks)
     if rc != 0:
         sys.exit(f"Stage 1 did not finish (exit {rc}). Rerun the same command to resume.")
     if args.dry_run:
@@ -489,7 +500,7 @@ def run_group(args, gid):
     sums = " ".join(f"sum(s{i}) as s{i}" for i in sorted(terms))
     base = args.base_search or "index=*"
     q1 = f"{base} {any_terms} | eval {marks} | bin _time span=1h | stats count {sums} by index sourcetype _time"
-    rc = run_export(args, q1, gdir / "stage1", g["earliest"], g["latest"], args.chunk_stage1, "csv")
+    rc = run_export(args, q1, gdir / "stage1", g["earliest"], g["latest"], args.chunk_stage1, "jsonl")
     if rc != 0:
         print(f"  !! stage 1 did not finish (exit {rc}). Rerun the same command to resume.")
         return 1
@@ -918,7 +929,7 @@ def cmd_build(args):
                 nodes[b]["hidden"] = True
                 dropped += 1
 
-    # full entity list -> CSV (the HTML only carries what a browser can handle)
+    # full entity list -> workbook (X3; the HTML only carries what a browser can handle)
     out = args.output or str(Path(args.case[0]) / (("combined_" if len(args.case) > 1 else "") +
                                                 ("graph_sanitized.html" if args.sanitize else "graph.html")))
     srcs_of = defaultdict(list)
@@ -927,27 +938,26 @@ def cmd_build(args):
             srcs_of[b].append(nodes[a]["label"])
     all_ents = sorted((n for n in nodes.values() if n["type"] != "source" and not n.get("seed")),
                       key=lambda n: -n["count"])
-    csv_path = None
+    list_path = None                         # the entity list's path (a workbook since Stage 4.2)
     if not args.sanitize:
-        csv_path = str(Path(out).with_name(Path(out).stem + "_entities.csv"))
-        with open(csv_path, "w", encoding="utf-8-sig", newline="") as fh:
-            w = csv.writer(fh)
-            w.writerow(["type", "value", "events", "first_utc", "last_utc", "infrastructure", "in_graph", "sources"])
+        from voyager.xlsx import write_xlsx
+        list_path = str(Path(out).with_name(Path(out).stem + "_entities.xlsx"))
+        ts = lambda t: datetime.fromtimestamp(t, timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        day = lambda t: ts(t) if t else ""
+
+        def ent_rows():
             for n in all_ents:
-                w.writerow([n["type"], n["label"], n["count"],
-                            datetime.fromtimestamp(n["first"], timezone.utc).strftime("%Y-%m-%d %H:%M:%S") if n["first"] else "",
-                            datetime.fromtimestamp(n["last"], timezone.utc).strftime("%Y-%m-%d %H:%M:%S") if n["last"] else "",
-                            "yes" if n.get("infra") else "", "" if n.get("hidden") else "yes",
-                            " | ".join(sorted(srcs_of[n["id"]]))])
+                yield [n["type"], n["label"], n["count"], day(n["first"]), day(n["last"]),
+                       "yes" if n.get("infra") else "", "" if n.get("hidden") else "yes",
+                       " | ".join(sorted(srcs_of[n["id"]]))]
             for k, (cnt, tmin, tmax, mask) in sorted(tail.items(), key=lambda kv: -kv[1][0]):
-                full = nodes.get(k)    # rare here, but a full node elsewhere: already written above
-                if full is not None:
+                if nodes.get(k) is not None:    # rare here, but a full node elsewhere: already written above
                     continue
                 typ, _, val = k.partition(":")
-                w.writerow([typ, val, cnt,
-                            datetime.fromtimestamp(tmin, timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
-                            datetime.fromtimestamp(tmax, timezone.utc).strftime("%Y-%m-%d %H:%M:%S"), "", "",
-                            " | ".join(sorted(l for i, l in enumerate(tail_src) if mask >> i & 1))])
+                yield [typ, val, cnt, ts(tmin), ts(tmax), "", "",
+                       " | ".join(sorted(l for i, l in enumerate(tail_src) if mask >> i & 1))]
+        write_xlsx(list_path, [("Entities", ["type", "value", "events", "first_utc", "last_utc", "infrastructure",
+                                            "in_graph", "sources"], ent_rows())])
     # keep in the HTML: everything drawn, plus the busiest hidden entities for the table
     nodes_all = set(nodes)
     extra = [n["id"] for n in all_ents if n.get("hidden")][:args.table_limit]
@@ -1053,9 +1063,9 @@ def cmd_build(args):
     left_out += n_tail
     if left_out:
         print(f"{left_out:,} low-count hidden entities left out of the HTML table (--table-limit {args.table_limit:,})"
-              + (f"; all are in {csv_path}" if csv_path else ""), file=sys.stderr)
-    elif csv_path:
-        print(f"Entity list: {csv_path}", file=sys.stderr)
+              + (f"; all are in {list_path}" if list_path else ""), file=sys.stderr)
+    elif list_path:
+        print(f"Entity list: {list_path}", file=sys.stderr)
 
 
 def ent_key_for_seed(v):
@@ -1151,7 +1161,7 @@ def main():
                         "or per index/sourcetype pair (the old behaviour)")
     b.add_argument("--table-limit", type=int, default=20000,
                    help="hidden (not drawn) entities kept in the HTML table, busiest first (default 20000); "
-                        "the full list always goes to *_entities.csv")
+                        "the full list always goes to *_entities.xlsx")
     b.add_argument("--title", default="IOC pivot graph")
     b.add_argument("--voyager-api", help=argparse.SUPPRESS)   # set by the Voyager GUI: in-page "Search it" buttons
     b.add_argument("--sanitize", action="store_true", help="replace every identifier by a placeholder, drop raw samples")

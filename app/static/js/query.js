@@ -417,7 +417,7 @@ function displayQueryResults(response) {
         } else {
              resultsData.innerHTML = '<p>Query completed successfully, but returned no results data.</p>';
         }
-        addExportEventListeners(splunkResults); // Add export buttons for the results
+        addExportEventListeners(splunkResults, response.execution_id); // Add export buttons for the results
 
     } else {
         // Handle API error response or other non-success status
@@ -857,7 +857,7 @@ function createEnhancedResultsTable(fields, rows) {
  * Add event listeners for exporting results
  * @param {Object|Array|string|null} results - Query results
  */
-function addExportEventListeners(results) {
+function addExportEventListeners(results, executionId) {
     let exportContainer = document.getElementById('export-options-container'); // Use a dedicated container ID
 
     // Create container if it doesn't exist within the results area
@@ -867,7 +867,7 @@ function addExportEventListeners(results) {
         exportContainer.className = 'export-options'; // Use existing class for styling
         exportContainer.innerHTML = `
             <button id="export-json-btn" class="btn">Export JSON</button>
-            <button id="export-csv-btn" class="btn">Export CSV</button>
+            <button id="export-xlsx-btn" class="btn">Export Excel</button>
             <button id="copy-results-btn" class="btn">Copy to Clipboard</button>
         `;
         // Insert after results metadata or at the start of results data area
@@ -880,7 +880,7 @@ function addExportEventListeners(results) {
     }
 
     const exportJsonBtn = document.getElementById('export-json-btn');
-    const exportCsvBtn = document.getElementById('export-csv-btn');
+    const exportXlsxBtn = document.getElementById('export-xlsx-btn');
     const copyResultsBtn = document.getElementById('copy-results-btn');
 
     // JSON Export
@@ -892,28 +892,14 @@ function addExportEventListeners(results) {
         } : null;
     }
 
-    // CSV Export
-    if (exportCsvBtn) {
+    // Excel export: the server writes the workbook of this execution (values as text, every row)
+    if (exportXlsxBtn) {
         const isTableData = results && results.fields && Array.isArray(results.fields) && results.rows && Array.isArray(results.rows);
-        exportCsvBtn.disabled = !isTableData;
-        exportCsvBtn.title = isTableData ? "" : "CSV export only available for table-formatted results";
-        exportCsvBtn.onclick = isTableData ? () => {
-            const fieldNames = results.fields.map(field => (typeof field === 'object' && field !== null) ? field.name : String(field));
-            const csvContent = [
-                fieldNames.map(name => `"${String(name).replace(/"/g, '""')}"`).join(','),
-                ...results.rows.map(row =>
-                    row.map(cell => {
-                        if (cell === null || cell === undefined) return '';
-                        let value = (typeof cell === 'object') ? JSON.stringify(cell) : String(cell);
-                        // Quote if necessary
-                        if (/[",\n\r]/.test(value)) {
-                            return `"${value.replace(/"/g, '""')}"`;
-                        }
-                        return value;
-                    }).join(',')
-                )
-            ].join('\n');
-            exportData(csvContent, 'splunk_query_results.csv', 'text/csv;charset=utf-8;'); // Assumes exportData global
+        const ok = isTableData && executionId;
+        exportXlsxBtn.disabled = !ok;
+        exportXlsxBtn.title = ok ? "" : "Excel export only available for table-formatted results";
+        exportXlsxBtn.onclick = ok ? () => {
+            window.location.href = `/api/query/execution/${encodeURIComponent(executionId)}/export/xlsx`;
         } : null;
     }
 

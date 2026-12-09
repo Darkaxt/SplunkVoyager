@@ -170,6 +170,12 @@ def attack_map_api(slug, jid, what):
         if what == "sql" and request.method == "POST":
             q = str((request.get_json(silent=True) or {}).get("sql") or "")
             return jsonify(am.sql(nd, q))
+        if what == "sql.xlsx" and request.method == "POST":
+            from voyager import xlsx
+            q = str((request.get_json(silent=True) or {}).get("sql") or "")
+            path = am.sql_xlsx(nd, q)
+            return Response(xlsx.stream_and_remove(path), mimetype=xlsx.MIME,
+                            headers={"Content-Disposition": f'attachment; filename="{slug}_{jid}_query.xlsx"'})
     except FileNotFoundError as e:
         return _err(e, 404)
     except Exception as e:                          # a bad query, a time limit: the message is the answer
@@ -179,14 +185,14 @@ def attack_map_api(slug, jid, what):
 
 @workbench_bp.route("/inv/<slug>/files/<path:p>")
 def inv_file(slug, p):
-    """Reports, graphs and CSVs of an investigation (nothing outside its folder)."""
+    """Reports, graphs and workbooks of an investigation (nothing outside its folder); an older investigation's CSVs."""
     try:
         d = wb.inv_dir(slug)
     except (FileNotFoundError, ValueError):
         abort(404)
-    if not (p.endswith(".html") or p.endswith(".csv") or p.endswith(".json") or p.endswith(".spl")):
+    if not p.endswith((".html", ".xlsx", ".csv", ".json", ".spl")):
         abort(404)
-    return send_from_directory(str(d), p, as_attachment=p.endswith(".csv"))
+    return send_from_directory(str(d), p, as_attachment=p.endswith((".xlsx", ".csv")))
 
 
 @workbench_bp.route("/voyager.user.js")
