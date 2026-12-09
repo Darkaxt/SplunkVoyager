@@ -113,6 +113,44 @@ class PagingTest(unittest.TestCase):
             self.assertEqual(self.get("callbacks", offset=500, limit=500), p)       # cached
             self.assertEqual(pool.calls, 1)
 
+    def _touch_summary(self, run="network-1"):
+        import os
+        sm = self.wb.INV_ROOT / "case" / "network" / run / "findings" / "summary.json"
+        st = sm.stat()
+        os.utime(sm, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000_000))   # a streaming run's refresh
+
+    def test_a_refreshed_summary_never_stacks_overview_jobs(self):
+        from voyager import blocklist
+        nd = self.wb.INV_ROOT / "case" / "network" / "network-1"
+        bl = blocklist.from_settings()
+        pool = FakePool()
+        with mock.patch.object(self.wb, "FINDINGS_SYNC_BYTES", 0), mock.patch.object(self.wb, "_pool", lambda: pool):
+            self.assertTrue(self.wb.findings_page(nd, bl)["loading"])
+            for _ in range(3):
+                self._touch_summary()
+                self.assertTrue(self.wb.findings_page(nd, bl)["loading"])
+            self.assertEqual(pool.calls, 1)                 # one job per run at a time
+            self.assertEqual(len(self.wb._findings_jobs), 1)
+            pool.ready[0] = True
+            self.assertTrue(self.wb.findings_page(nd, bl)["loading"])   # the finished job was for an older summary
+            self.assertEqual(pool.calls, 2)
+            self.assertEqual(self.wb.findings_page(nd, bl)["sources_total"], 1080)
+            self.assertEqual(self.wb._findings_jobs, {})
+            self.assertIsNotNone(self.wb.investigation_etag("case"))   # polling gets its 304s back
+
+    def test_moving_through_pages_never_stacks_list_jobs(self):
+        pool = FakePool()
+        with mock.patch.object(self.wb, "FINDINGS_SYNC_BYTES", 0), mock.patch.object(self.wb, "_pool", lambda: pool):
+            for off in (0, 500, 1000, 0, 500):
+                self.assertEqual(self.get("sources", offset=off, limit=500), {"loading": True})
+            self.assertEqual(pool.calls, 1)                 # one job per list at a time
+            pool.ready[0] = True
+            self.assertEqual(self.get("sources", offset=500, limit=500), {"loading": True})
+            self.assertEqual(pool.calls, 2)
+            self.assertEqual(self.get("sources", offset=500, limit=500)["offset"], 500)
+            self.assertEqual(self.get("sources", offset=0, limit=500)["offset"], 0)   # the first job's page was kept
+            self.assertEqual(pool.calls, 2)
+
     def test_overview_carries_the_top_rows_and_every_total(self):
         page = self.wb.findings_page(self.wb.INV_ROOT / "case" / "network" / "network-1",
                                      __import__("voyager.blocklist").blocklist.from_settings())

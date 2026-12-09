@@ -89,8 +89,10 @@ def check_job_id(jid):
 FINDINGS_TOP = 50                    # rows per list sent with the investigation page (polled every 3 s)
 FINDINGS_PAGE = 500                  # rows per page of a whole list ("Show all")
 FINDINGS_SYNC_BYTES = 20 * 2**20      # larger findings are read in a separate process, never in the server
-_findings_cache, _findings_jobs, _findings_failed = {}, {}, {}
-_rows_cache, _rows_jobs = OrderedDict(), {}   # pages of whole lists: (findings key, list, offset, limit) -> page
+_findings_cache, _findings_jobs, _findings_failed = {}, {}, {}   # jobs: run folder -> (findings key, worker job)
+_rows_cache, _rows_jobs = OrderedDict(), {}   # pages of whole lists: (findings key, list, offset, limit) -> page;
+#                                               jobs: (run folder, list) -> (page key, worker job)
+_convert_jobs = {}                            # run folder -> worker job
 ROWS_CACHED = 64                     # pages kept in the server (each at most FINDINGS_PAGE rows)
 _findings_pool = None
 
@@ -146,40 +148,47 @@ def findings_page(nd, bl):
         val = findings_worker.overview(nd, bl, FINDINGS_TOP)
         _findings_cache[ck] = (key, val)
         return val
-    if key in _findings_failed:
-        return {"loading": False, "error": f"could not read the findings: {_findings_failed[key]}", "size": size}
-    job = _findings_jobs.get(key)
-    if job is None:
-        _findings_jobs[key] = _pool().apply_async(findings_worker.overview, (nd, bl, FINDINGS_TOP))
+    state, val = _from_worker(_findings_jobs, ck, key, findings_worker.overview, (nd, bl, FINDINGS_TOP))
+    if state == "loading":
         return {"loading": True, "size": size}
-    if not job.ready():
-        return {"loading": True, "size": size}
-    _findings_jobs.pop(key, None)
-    try:
-        val = job.get()
-    except Exception as e:                    # MemoryError on a huge file, a half-written file...
-        _findings_failed[key] = f"{type(e).__name__}: {e}"[:300]
-        return {"loading": False, "error": f"could not read the findings: {_findings_failed[key]}", "size": size}
+    if state == "error":
+        return {"loading": False, "error": val, "size": size}
     _findings_cache[ck] = (key, val)
     return val
 
 
-def _from_worker(jobs, failed, key, fn, args):
-    """fn(*args) in the worker process: the result once ready, else {"loading": True}; never waits for it."""
-    if key in failed:
-        return {"loading": False, "error": failed[key]}
-    job = jobs.get(key)
-    if job is None:
-        jobs[key] = _pool().apply_async(fn, args)
-        return {"loading": True}
-    if not job.ready():
-        return {"loading": True}
-    jobs.pop(key, None)
-    try:
-        return job.get()
-    except Exception as e:                    # MemoryError on a huge file, a half-written file...
-        failed[key] = f"could not read the findings: {type(e).__name__}: {e}"[:300]
-        return {"loading": False, "error": failed[key]}
+def _from_worker(jobs, slot, key, fn, args, kept=None):
+    """fn(*args) in the worker process, never waiting for it: ("ok", result) once ready, else ("loading", None),
+    or ("error", message). At most one job per slot (a run, or a run's list): while one runs, a request for another
+    key (a refreshed summary, another page) waits for it instead of queueing a pass the single worker would make
+    anyway; a finished job for an older key goes to kept(key, result) and the current key is asked for then."""
+    if key in _findings_failed:
+        return "error", _findings_failed[key]
+    cur = jobs.get(slot)
+    if cur is not None:
+        k, job = cur
+        if not job.ready():
+            return "loading", None
+        jobs.pop(slot, None)
+        try:
+            val = job.get()
+        except Exception as e:                # MemoryError on a huge file, a half-written file...
+            _findings_failed[k] = f"could not read the findings: {type(e).__name__}: {e}"[:300]
+            if k == key:
+                return "error", _findings_failed[k]
+        else:
+            if k == key:
+                return "ok", val
+            if kept:
+                kept(k, val)
+    jobs[slot] = (key, _pool().apply_async(fn, args))
+    return "loading", None
+
+
+def _keep_rows(key, val):
+    _rows_cache[key] = val
+    while len(_rows_cache) > ROWS_CACHED:
+        _rows_cache.popitem(last=False)
 
 
 def findings_rows(slug, jid, which, offset=0, limit=FINDINGS_PAGE):
@@ -207,12 +216,13 @@ def findings_rows(slug, jid, which, offset=0, limit=FINDINGS_PAGE):
     if fk[1] <= FINDINGS_SYNC_BYTES:
         val = findings_worker.page(nd, bl, which, offset, limit)
     else:
-        val = _from_worker(_rows_jobs, _findings_failed, key, findings_worker.page, (nd, bl, which, offset, limit))
-        if "rows" not in val:
-            return val
-    _rows_cache[key] = val
-    while len(_rows_cache) > ROWS_CACHED:
-        _rows_cache.popitem(last=False)
+        state, val = _from_worker(_rows_jobs, (str(nd), which), key, findings_worker.page,
+                                  (nd, bl, which, offset, limit), _keep_rows)
+        if state == "loading":
+            return {"loading": True}
+        if state == "error":
+            return {"loading": False, "error": val}
+    _keep_rows(key, val)
     return val
 
 
@@ -225,14 +235,16 @@ def convert_findings(slug, jid):
     nd = inv_dir(slug) / "network" / jid
     key = ("convert", str(nd))
     loc = findings_store.location(nd)
-    if (loc is None or loc[0] != "legacy") and key not in _rows_jobs:
+    if (loc is None or loc[0] != "legacy") and str(nd) not in _convert_jobs:
         raise ValueError("this run's findings are already in the new layout")
-    if key not in _rows_jobs and loc[1].stat().st_size <= FINDINGS_SYNC_BYTES:
+    if str(nd) not in _convert_jobs and loc[1].stat().st_size <= FINDINGS_SYNC_BYTES:
         counts = findings_worker.convert(nd)
     else:
-        counts = _from_worker(_rows_jobs, _findings_failed, key, findings_worker.convert, (nd,))
-        if "loading" in counts:
-            return counts
+        state, counts = _from_worker(_convert_jobs, str(nd), key, findings_worker.convert, (nd,))
+        if state == "loading":
+            return {"loading": True}
+        if state == "error":
+            return {"loading": False, "error": counts}
     _findings_cache.pop(str(nd), None)
     return {"status": "converted", "counts": counts}
 
@@ -676,7 +688,7 @@ def investigation_etag(slug):
     import hashlib
     d = inv_dir(slug)
     root = str(d) + os.sep
-    if any(str(k[0]).startswith(root) for k in list(_findings_jobs)):
+    if any(k.startswith(root) for k in list(_findings_jobs)):
         return None
     h = hashlib.sha1(_BOOT.encode())
     _stat_into(h, d / "investigation.json")
