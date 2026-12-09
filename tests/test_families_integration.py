@@ -57,6 +57,11 @@ class EnvelopeTest(unittest.TestCase):
                                                                     "Hostd"))
         self.assertIsNone(envelope("2026-12-09T10:00:00Z a b c d e f g 2026-12-09T10:00:00Z x")[1])
 
+    def test_3164_time_and_host_before_a_level_and_program(self):
+        payload, head = envelope("Dec  9 10:00:03 hv01.example.org info hostd[2099]: [x sub=y] Task done")
+        self.assertEqual((payload, head["host"], head["time"]),
+                         ("info hostd[2099]: [x sub=y] Task done", "hv01.example.org", "Dec  9 10:00:03"))
+
     def test_no_envelope(self):
         for raw in ("plain text line", events("http_combined.log")[0]["_raw"], events("win_kv.log")[0]["_raw"],
                     '{"a": 1}'):

@@ -124,6 +124,8 @@ class AppTest(unittest.TestCase):
             dict(time="2026-12-09T10:00:00.123Z", level="INFO", component="hostd", thread="2099", user="svc-admin"),
             dict(time="2026-12-09T10:00:01.123Z", level="WARNING", component="hostd", thread="2099"),
             dict(time="2026-12-09T10:00:02.123Z", level="INFO", component="hostd", user="root"),
+            # A 3164 time and host before the level: the envelope gives the time, the payload keeps the level.
+            dict(time="Dec  9 10:00:03", level="INFO", component="hostd", thread="2099", user="root"),
         ])
 
     def test_server_thread_state_and_token_service_context(self):

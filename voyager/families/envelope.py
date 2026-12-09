@@ -17,6 +17,8 @@ _5424 = re.compile(r"^1 (\S+) (\S+) (\S+) (\S+) (\S+) ")
 _BARE = re.compile(r"^(\d{4}-\d\d-\d\dT\S+) (\S+) (\S+)((?: \S+){1,3}) (?=\d{4}-\d\d-\d\d[T ]\d\d:)")
 _3164 = re.compile(rf"^({_TS}) (\S+) ([^\s:\[\]]+)(?:\[(\d+)\])?: ?(.*)$", re.S)
 _LEVELS = frozenset("trace debug info notice warn warning error err severe fatal critical crit alert emerg".split())
+# A 3164 time and host, then the writer's own `level prog[pid]:` (the payload keeps the level).
+_LEVEL_HOST = re.compile(rf"^({_TS}) (\S+) (?=(?i:{'|'.join(_LEVELS)}) [\w.-]{{1,80}}\[\d{{1,10}}\]:? )")
 _CODE = re.compile(r"^[A-Z][a-z]\(\d{1,3}\)$")    # a level code with its priority (`In(166)`), not a host
 MAX_DEPTH = 3
 
@@ -69,6 +71,9 @@ def _once(s: str):
     if m and m.group(2).lower() not in _LEVELS and m.group(3).lower() not in _LEVELS and not _CODE.match(m.group(2)):
         t, host, prog, pid, msg = m.groups()
         return msg, {"time": t, "host": host, "program": prog, "pid": pid}
+    m = _LEVEL_HOST.match(s)
+    if m:
+        return s[m.end():], {"time": m.group(1), "host": m.group(2), "program": None, "pid": None}
     m = _BARE.match(s)
     if m and m.group(2).lower() not in _LEVELS and m.group(3).lower() not in _LEVELS:
         t, host, app, rest = m.groups()
