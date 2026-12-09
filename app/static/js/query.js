@@ -1,3 +1,6 @@
+(() => {
+const {apiRequest, showError, showSuccess, escapeHTML, formatDate, formatJSON, exportData, copyToClipboard} = window.Voyager;
+
 /**
  * SplunkVoyager query page JavaScript
  * Handles query execution and result display
@@ -1094,3 +1097,4 @@ function partialResultsNotice(results) {
     note.textContent = `Partial: ${fetched.toLocaleString()} of ${expected.toLocaleString()} rows (row cap reached; narrow the time range or query to see everything).`;
     return note;
 }
+})();

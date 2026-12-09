@@ -1,8 +1,11 @@
+(() => {
+const {apiRequest, showError, showSuccess, escapeHTML, formatDate, formatJSON, copyToClipboard, vConfirm} = window.Voyager;
+
 // execution_detail.js
 
 // Get global config and results data
-const config = window.executionDetailConfig || {};
-// queryResultsData is already defined in the template
+const config = window.Voyager.executionDetailConfig || {};
+// the results come with the configuration (config.results), from the template
 
 document.addEventListener('DOMContentLoaded', function() {
     // Format dates (Assume formatDate is global)
@@ -99,7 +102,7 @@ document.addEventListener('DOMContentLoaded', function() {
         loadingSpinner.style.display = 'block';
         setTimeout(() => {
             try {
-                const results = queryResultsData; // Use global variable
+                const results = config.results;
                 resultsContainer.innerHTML = '';
 
                 if (results === null || results === undefined) {
@@ -468,3 +471,4 @@ function partialResultsNotice(results) {
     note.textContent = `Partial: ${fetched.toLocaleString()} of ${expected.toLocaleString()} rows (row cap reached; narrow the time range or query to see everything).`;
     return note;
 }
+})();

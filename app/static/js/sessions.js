@@ -1,3 +1,6 @@
+(() => {
+const {apiRequest, showError, showSuccess, formatDate, vConfirm} = window.Voyager;
+
 /**
  * SplunkVoyager sessions page JavaScript
  * Handles session management functionality
@@ -145,3 +148,4 @@ if (invalidateButton) {
         }
     });
 }
+})();

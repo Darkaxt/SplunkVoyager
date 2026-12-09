@@ -1,8 +1,11 @@
+(() => {
+const {apiRequest, showError, showSuccess, formatDate, vConfirm} = window.Voyager;
+
 // session_detail.js
 
 document.addEventListener('DOMContentLoaded', function() {
     // Get config values from window object
-    const config = window.sessionDetailConfig || {};
+    const config = window.Voyager.sessionDetailConfig || {};
     
     // Format dates (No changes needed here)
     document.querySelectorAll('.date-format').forEach(element => {
@@ -147,3 +150,4 @@ document.addEventListener('DOMContentLoaded', function() {
         });
     });
 });
+})();

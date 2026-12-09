@@ -1,3 +1,6 @@
+(() => {
+const {apiRequest, showError, escapeHTML, formatDate} = window.Voyager;
+
 /**
  * SplunkVoyager Dashboard JavaScript
  * Handles dynamic updates for the dashboard page (e.g., index.html)
@@ -128,3 +131,4 @@ document.addEventListener('DOMContentLoaded', () => {
 //         clearInterval(activeSessionsIntervalId);
 //     }
 // });
+})();

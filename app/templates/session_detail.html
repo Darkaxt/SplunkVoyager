@@ -161,11 +161,11 @@
 
 {% block extra_js %}
 <script>
-// Pass template variables to external JS
-window.sessionDetailConfig = {
-    sessionId: "{{ session.id }}",
-    sessionDetailUrl: "{{ url_for('views.session_detail', session_id=0) }}".replace('/0', ''), // Base URL without ID
-    executionDetailUrl: "{{ url_for('views.execution_detail', execution_id=0) }}".replace('/0', '') // Base URL without ID
+// the page's values for session_detail.js; the URLs are the bases without an ID
+window.Voyager.sessionDetailConfig = {
+    sessionId: {{ session.id|tojson }},
+    sessionDetailUrl: {{ url_for('views.session_detail', session_id=0)|tojson }}.replace('/0', ''),
+    executionDetailUrl: {{ url_for('views.execution_detail', execution_id=0)|tojson }}.replace('/0', '')
 };
 </script>
 <script src="{{ url_for('static', filename='js/session_detail.js') }}"></script>

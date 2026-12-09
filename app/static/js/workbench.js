@@ -1,5 +1,5 @@
 /* Investigations GUI */
-const WB = (() => {
+window.WB = (window.Voyager = window.Voyager || {}).workbench = (() => {
   const $ = s => document.querySelector(s);
   const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
   async function api(url, body, method) {
