@@ -1,5 +1,19 @@
 # Release notes
 
+## Release 7.1 (2026-12-09): the feedback loop runs by itself
+
+- **New sources are found daily.** While a Splunk session is open, Voyager inventories Splunk's sourcetypes once a
+  day and reports new ones; sources already profiled are not searched again before "Re-profile a source after".
+- **Parser updates re-profile by themselves.** After an update that changes a family parser, the next hourly check
+  profiles the sources that parser reads, and their issues get the new metrics.
+- **Issues are labelled** with the family that read the source (`family:http`, `family:windows`,
+  `family:network`) or `unsupported`. Labels set by hand stay.
+
+### Do this after updating
+
+Nothing: the update restarts Voyager, and within the hour (with a Splunk session open) the sources are profiled
+and their issues get the parser metrics. *Profile sources now* is no longer needed for this.
+
 ## Release 7 (2026-12-09): source families and parser metrics in the issues
 
 Each profiled source is now read by the family parsers (http, windows, network), and its report gets a

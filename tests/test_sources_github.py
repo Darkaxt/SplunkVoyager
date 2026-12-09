@@ -45,10 +45,38 @@ class PostTest(unittest.TestCase):
         args = {"repo": "owner/shapes", "token": TOKEN, "base": self.base, "sleep": self.sleeps.append, **kw}
         return github.GitHub(**args)
 
-    def queue(self, name, body_extra="x", status="pending"):
+    def queue(self, name, body_extra="x", status="pending", profile=None):
         ps = self.st.pseudonym("sourcetype", name)
         body = f"<!-- splunktego:{ps} -->\n## Source {ps}\n{body_extra}\n"
-        return ps, self.st.queue(ps, "sourcetype", body, "h-" + body_extra[:20], status, "", {}, "saved")
+        return ps, self.st.queue(ps, "sourcetype", body, "h-" + body_extra[:20], status, "", profile or {}, "saved")
+
+    def test_issue_labelled_with_its_family(self):
+        self.queue("a", profile={"family": {"name": "http", "version": 1}})
+        github.post_pending(self.st, self.gh(), pause_s=0)
+        (n, issue), = mock_github.STATE["issues"].items()
+        self.assertEqual(issue["labels"], ["family:http"])
+        issue["labels"].append("triaged")                                      # a label set by hand stays
+        self.queue("a", "changed", profile={"family": {"name": None, "version": None}})
+        github.post_pending(self.st, self.gh(), pause_s=0)
+        self.assertEqual(sorted(issue["labels"]), ["triaged", "unsupported"])
+        self.queue("a", "again", profile={"family": {"name": "windows", "version": 1}})
+        github.post_pending(self.st, self.gh(), pause_s=0)
+        self.assertEqual(sorted(issue["labels"]), ["family:windows", "triaged"])
+
+    def test_no_family_no_label(self):
+        self.queue("a")                                                        # a profile from before families
+        github.post_pending(self.st, self.gh(), pause_s=0)
+        (n, issue), = mock_github.STATE["issues"].items()
+        self.assertEqual(issue["labels"], [])
+
+    def test_label_failure_does_not_fail_the_post(self):
+        mock_github.STATE["fail_labels"] = 403
+        ps, eid = self.queue("a", profile={"family": {"name": "http", "version": 1}})
+        logs = []
+        counts = github.post_pending(self.st, self.gh(), pause_s=0, log=logs.append)
+        self.assertEqual(counts["posted"], 1)
+        self.assertEqual(self.st.entry(eid)["status"], "posted")
+        self.assertTrue(any("label" in m for m in logs), logs)
 
     def test_new_issue_then_comment(self):
         ps, eid = self.queue("a")

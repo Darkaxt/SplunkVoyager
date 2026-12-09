@@ -185,6 +185,17 @@ class SourcesStore:
                 out.add(ps)
         return out
 
+    def family_of(self, pseudonym: str):
+        """M3: the stored profile's family: its name (None when no family read the source), or False when the
+        profile has no family (made before families, or none stored)."""
+        row = self.db.execute("SELECT json_extract(profile_json, '$.family') FROM profiles WHERE pseudonym=?",
+                              (pseudonym,)).fetchone()
+        try:
+            fam = json.loads(row[0]) if row and row[0] else None
+        except ValueError:
+            fam = None
+        return fam.get("name") if isinstance(fam, dict) else False
+
     def names(self) -> list:
         """The local-only pseudonym map, for the Sources page."""
         return [dict(zip(("pseudonym", "kind", "name"), r))
