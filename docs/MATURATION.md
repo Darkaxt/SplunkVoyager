@@ -1088,3 +1088,12 @@ keeps each source's issue and posted/discarded dates in a `reports` table; a pos
 the outbox, which holds only pending, failed and blocked entries; the page numbers rows by position. Opening a
 schema 1 database moves the issue numbers to `reports` and drops the finished rows in one transaction (U1:
 `test_v1_database_migrated`). Tests: `tests/test_sources_queue.py`, seen failing first.
+
+Owner's request (2026-12-09): a "beaconing" issue the program updates periodically with its resource usage and the
+status of its areas. `voyager/sources/beacon.py` builds the body (numbers, fixed words and pseudonyms only) and
+rewrites one issue per install (`GitHub.edit_issue`, its number in the store's meta; remade when deleted);
+`workbench.beacon_tick` sends it while posting is on, from a `run.py` thread five minutes after start and then
+hourly. Tests: `tests/test_sources_beacon.py`. Process note: `beacon.py` was drafted before its tests; it was moved
+out of the tree, the tests were seen failing without it (and failing on the missing `edit_issue`, `beacon_tick` and
+job end time), then restored. Ruling: the beacon goes to the shapes repository with the reports rather than a
+separate one, since it carries the same kind of data and uses the same token. Cost if wrong: one more issue there.

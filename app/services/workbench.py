@@ -1240,6 +1240,44 @@ def profiler_tick(active=None):
         return None
 
 
+def beacon_tick(active=None, gh=None, log=None):
+    """The app's hourly beacon (Release 8.1): while posting is on, rewrite this install's beacon issue with the
+    app's resource use and the state of its areas. Returns the issue number, or None when nothing was sent. Never
+    raises: a failed beacon is logged by its category only and the next hour tries again."""
+    from voyager import secret_store
+    from voyager.sources import beacon, github
+    from voyager.sources.profiler import parsers_changed
+    from voyager.sources.store import open_sources
+    log = log or logger.info
+    s = voyager_settings.load()
+    if not (s.get("posting_enabled") and s.get("source_repo")):
+        return None
+    d = sources_data_dir()
+    try:
+        if gh is None:
+            token = secret_store.get_secret(d, "github_token")
+            if not token:
+                return None
+            gh = github.GitHub(s["source_repo"], token, s.get("proxy_url") or "", s.get("proxy_user") or "",
+                               secret_store.get_secret(d, "proxy_password") or "")
+        if active is None:
+            from app.models.database import Session
+            active = bool(Session.get_all_active())
+        jobs, posts = profiler_jobs(limit=1), profiler_jobs(kind="poster", limit=1)
+        st = open_sources(d)
+        try:
+            snap = beacon.snapshot(st, d, profiler=jobs[0] if jobs else None, poster=posts[0] if posts else None,
+                                   session=active, stale_parsers=parsers_changed(d))
+            return beacon.send(st, gh, beacon.render(snap), log)
+        finally:
+            st.close()
+    except github.PostError as x:
+        log(f"Beacon not sent ({x.category})")
+    except Exception as e:                                 # noqa: BLE001 - the category only, never the text
+        log(f"Beacon not sent ({type(e).__name__})")
+    return None
+
+
 def _stop_stale_profiler() -> bool:
     """M2: stop the profiler runs started by other parser versions (or before runs recorded them). A job outlives
     the app's restart after an update and goes on with the code it started with, and while it runs no other can

@@ -1,6 +1,6 @@
 # Release notes
 
-## Release 8.1 (2026-12-09): an update re-profiles even while an older run is going; the outbox is a queue
+## Release 8.1 (2026-12-09): an update re-profiles even while an older run is going; the outbox is a queue; the beacon
 
 - **A profiler run started before an update is replaced.** A run outlives Voyager's restart and goes on with the
   code it started with, so its reports had no parser metrics, and while it ran no new run could start. The hourly
@@ -11,6 +11,11 @@
   discarded; the outbox shows only reports still waiting (pending, failed or blocked), numbered 1, 2, 3 by row.
   Which issue each source reports to is kept per source, so later shapes still go to the same issue as comments.
   On the first start after the update, the finished entries are cleared and their issue numbers kept.
+- **The beacon.** While posting is on, Voyager keeps one issue in the reporting repository, "Splunktego beacon",
+  and rewrites it five minutes after start and then every hour: its memory and average CPU, the job processes it
+  runs, the machine's free RAM and disk, the Splunk session, the profiler's and the poster's last runs, the outbox,
+  and how many sourcetypes the parsers read (the ones under the bar by pseudonym). Only numbers, fixed words and
+  pseudonyms are sent: no source names, paths, hosts or error texts.
 
 ### Do this after updating
 

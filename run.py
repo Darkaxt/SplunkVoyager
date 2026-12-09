@@ -275,6 +275,19 @@ def start_application(open_browser=True):
             except Exception as e:
                 logger.error(f"Source profiler check: {e}")
     threading.Thread(target=source_profiler, daemon=True, name="profiler").start()
+
+    def beacon():
+        """Release 8.1: five minutes after start, then every hour, rewrite the beacon issue while posting is on."""
+        import time as _t
+        from app.services import workbench as _wb
+        delay = 300
+        while True:
+            _t.sleep(delay)
+            delay = 3600
+            n = _wb.beacon_tick()
+            if n:
+                logger.info(f"Beacon issue #{n} updated")
+    threading.Thread(target=beacon, daemon=True, name="beacon").start()
     try:
         from voyager import updater
         from voyager import voyager_settings
