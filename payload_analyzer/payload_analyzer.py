@@ -296,7 +296,7 @@ from functools import lru_cache
 _spec = importlib.util.spec_from_file_location(_text(0), Path(__file__).with_name(_text(1)))
 paxio = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(paxio)
-ANALYZER_VERSION = '1.9.6'
+ANALYZER_VERSION = '1.9.9'
 TECHNIQUE_PRIORITY = (
     ('rce.',), ('file_access.',), ('sqli.out_of_band',), ('sqli.time_based',),
     ('sqli.error_based',), ('sqli.boolean_blind',), ('sqli.union_select',),
@@ -2240,13 +2240,16 @@ def _sanitizer(fixed=frozenset()):
         'Software', 'Foundation', 'Tomcat', 'webapps', 'ROOT', 'WEB-INF', 'META-INF', 'htdocs', 'xampp',
         'nginx', 'Java', 'jdk', 'jre', 'Oracle', 'MySQL', 'boot', 'repair', 'debug', 'Fonts', 'Tasks')}
     canaries = [rx for rule, rx in COMPILED if rule[_text(21)].startswith('file_access.') and 'canary' in rule[_text(21)]]
-    ent = (r'(?P<email>[\w.+-]+@[\w-]+(?:\.[\w-]+)*\.[A-Za-z]{2,})'
+    # Every pattern starts only where its token starts (a look-behind), so a long token without a match costs one
+    # scan instead of one per offset (linear time on 100 KB+ values).
+    ent = (r'(?P<email>(?<![\w.+-])[\w.+-]+@[\w-]+(?:\.[\w-]+)*\.[A-Za-z]{2,})'
            r'|(?P<ip4>(?<!\d)(?<!\d\.)(?:\d{1,3}\.){3}\d{1,3}(?!\d)(?!\.\d))'
            r'|(?P<ip6>(?<![0-9A-Fa-f:])(?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4}(?![0-9A-Fa-f:]))'
            r'|(?P<fqdn>(?<![\w-])(?<![\w-]\.)(?:[A-Za-z0-9_-]+\.)+[A-Za-z]{2,}(?![\w-]))')
     ent_re = re.compile(ent)
     main_re = re.compile(
-        r'''(?P<url>[A-Za-z][\w+.-]*://[^\s<>"']*)'''
+        # pre: what precedes the scheme's first ASCII letter in the same token (digits, _ + . -, other letters)
+        r'''(?P<url>(?<![\w+.-])(?P<pre>(?:[^\WA-Za-z]|[+.-])*)[A-Za-z][\w+.-]*://[^\s<>"']*)'''
         r'''|(?P<win>(?:\\\\[\w.$-]+|(?<![A-Za-z])[A-Za-z]:(?=[\\/]))(?:[\\/]+[^\s<>"'|;&()\\/,]+)*[\\/]?)'''
         r'''|(?P<unix>(?<![\w/:.-])/[^\s<>"'?#;,()|&]+)'''
         r'|' + ent)
@@ -2276,6 +2279,8 @@ def _sanitizer(fixed=frozenset()):
         text = m.group()
         if m.group('url'):
             # scheme://[credentials@]host[:port][/path][?query]; the rest of the URL gets the entity scan.
+            pre = m.group('pre')
+            text = text[len(pre):]
             scheme, rest = text.split('://', 1)
             cred, host, tail = re.match(r'([^/?#@]*@)?(\[[^\]/]*\]?|[^/?#:\[]*)(.*)', rest, re.S).groups()
             core = host.strip('[]')
@@ -2284,7 +2289,7 @@ def _sanitizer(fixed=frozenset()):
                 tail = (port or '') + uri(path) + ent_re.sub(ent_sub, query)
             else:
                 tail = ent_re.sub(ent_sub, tail)
-            return (ent_re.sub(ent_sub, scheme) + '://' + ent_re.sub(ent_sub, cred or '')
+            return (ent_re.sub(ent_sub, pre + scheme) + '://' + ent_re.sub(ent_sub, cred or '')
                     + (host.replace(core, entity(core, True)) if core else host) + tail)
         if m.group('win'):
             return win_path(text)

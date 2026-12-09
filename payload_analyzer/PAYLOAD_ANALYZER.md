@@ -16,6 +16,8 @@ SQL phases distinguish probing (syntax, boolean, timing and capability checks, e
 
 SQL expressions are decoded (CHR/CHAR codes, concatenation, hex literals, SQL embedded in strings) for display and classification (1.9.6)
 
+Constant-only expressions (hashes, string functions, integer arithmetic) are resolved in the decoded form; time-delay arguments are kept verbatim (1.9.7). SQL phase tags name the injection technique beside the phase, e.g. "probing · time-based SQL injection" (time-based, error-based, boolean-blind, UNION-based, stacked-query, out-of-band); a conditional that only gates a delay counts as time-based (1.9.8).
+
 ## Recommended pipeline
 
 ```
@@ -86,6 +88,9 @@ timestamps and statuses are never rewritten.
 separate entity-original-to-replacement table for local use only: never share it with
 the sanitized report. Review the output before sharing; pseudonymisation is best-effort.
 Replacement counts and written paths appear on stderr.
+The entity and URL patterns are anchored at token starts, so sanitizing runs in linear time on very long
+values (hundreds of KB without separators); the output is unchanged, checked against 1.9.8 on a frozen
+corpus (`tests/fixtures/sanitize_corpus.json.gz`, rebuilt only by `make_sanitize_corpus.py`) (1.9.9).
 
 Keyword probes expose the most frequent determined category; RCE > file access > SQLi > XSS breaks ties only. Catalogue families require support from at least 5% of determined members (each member counts once per family); minority matches below that threshold neither list a family nor enable path promotion. Plain path probes require substantial file-access support and always promote only to `file_access`, never RCE. Simple alphanumeric identifiers separated by `/`, `-`, `_`, `.`, or `:` do not trigger the unmatched suspicious-syntax heuristic; keyword and catalogue checks still apply.
 Promoted members retain `own_category`. Units expose `effective_category` without changing rule-based
