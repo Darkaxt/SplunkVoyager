@@ -21,15 +21,14 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
+import json
 
-import json  # noqa: E402
-
-from voyager import progress  # noqa: E402
-from voyager import exportfiles  # noqa: E402
-from voyager import pivot_graph  # noqa: E402
-from voyager.graph import store as gstore  # noqa: E402
-from voyager.graph.entities import canonical  # noqa: E402
-from voyager.graph.extract import _entities, fold, summarize  # noqa: E402
+from voyager import progress
+from voyager import exportfiles
+from voyager import pivot_graph
+from voyager.graph import store as gstore
+from voyager.graph.entities import canonical
+from voyager.graph.extract import _entities, fold, summarize
 
 PREFIX = "legacy-"
 

@@ -11,7 +11,7 @@ from collections import defaultdict
 from datetime import datetime
 from pathlib import Path
 
-from voyager import progress  # noqa: E402
+from voyager import progress
 from voyager import vendored
 from voyager import voyager_settings
 from voyager.network.merge import requests_info
