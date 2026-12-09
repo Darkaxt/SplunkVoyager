@@ -119,8 +119,12 @@ def _fkey(nd, bl):
     kind, where = loc
     if kind == "dir":
         marker = where / findings_store.SUMMARY
-        size = sum((where / f"{k}.jsonl").stat().st_size for k in ("sources", "callbacks")
-                   if (where / f"{k}.jsonl").is_file())
+        try:
+            s = findings_store.summary(where)
+        except (OSError, ValueError):
+            return None                      # replaced or unreadable this instant: the next poll sees it
+        paths = [findings_store.list_path(where, s, k) for k in ("sources", "callbacks")]
+        size = sum(p.stat().st_size for p in paths if p.is_file())
     else:
         marker = where
         size = where.stat().st_size

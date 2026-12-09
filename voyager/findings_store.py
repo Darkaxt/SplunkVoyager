@@ -3,11 +3,19 @@ summary.json written last, which marks the lists complete. Pages are read by str
 values never sits in memory. What the global blocklist hides is decided when reading, so editing the blocklist
 applies to every run at once and no findings file is rewritten.
 
+Each write uses new file names (<list>.<generation>.jsonl) that summary.json names, and replaces only summary.json:
+a reader still streaming the previous lists keeps them (Windows refuses to replace or delete an open file), and the
+older files are removed when nothing holds them (or at the next write). A summary without "files" (Stage 7
+development layout) means <list>.jsonl.
+
 Release 4 wrote one findings.json (H5): it is still read (whole, in the findings worker process) and convert()
 turns it into the folder layout, keeping the old file as findings.json.bak."""
 import json
 import os
+import time
 from pathlib import Path
+
+from voyager import common
 
 VERSION = 1
 LISTS = ("sources", "callbacks", "targets", "credentials")      # credentials: masked only, never a secret
@@ -15,37 +23,46 @@ WHICH = ("sources", "callbacks", "hidden-sources", "hidden-callbacks")
 LEGACY, FOLDER, SUMMARY = "findings.json", "findings", "summary.json"
 
 
-def _replace(tmp, path):
-    os.replace(tmp, path)
+_replace = common.replace_retry            # summary.json may be open for a moment in a reader
+
+
+def list_path(fdir, s, k):
+    """The file holding list k of the findings whose summary is s."""
+    return Path(fdir) / ((s.get("files") or {}).get(k) or f"{k}.jsonl")
 
 
 def write(fdir, res):
-    """Write res ({list: [records]}, "categories") as the folder layout; summary.json last."""
+    """Write res ({list: [records]}, "categories") as the folder layout: new list files first, then summary.json
+    naming them, then the older files are removed where nothing holds them open."""
     fdir = Path(fdir)
     fdir.mkdir(parents=True, exist_ok=True)
     summary = fdir / SUMMARY
-    if summary.exists():
-        summary.unlink()                     # readers see "not ready" until the new lists are complete
-    counts = {}
+    gen = time.time_ns()
+    while any((fdir / f"{k}.{gen}.jsonl").exists() for k in LISTS):
+        gen += 1
+    counts, files = {}, {}
     for k in LISTS:
-        path = fdir / f"{k}.jsonl"
         if k not in res:
-            if path.exists():
-                path.unlink()
             continue
-        tmp = Path(str(path) + ".tmp")
+        files[k] = f"{k}.{gen}.jsonl"
         n = 0
-        with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
+        with open(fdir / files[k], "w", encoding="utf-8", newline="\n") as fh:
             for rec in res[k] or []:
                 fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
                 n += 1
-        _replace(tmp, path)
         counts[k] = n
     sites = list(dict.fromkeys(c.get("site") for c in res.get("credentials") or []))
-    tmp = Path(str(summary) + ".tmp")
+    tmp = Path(str(summary) + f".{gen}.tmp")
     tmp.write_text(json.dumps({"version": VERSION, "categories": res.get("categories"), "counts": counts,
-                               "credential_sites": sites}, ensure_ascii=False), encoding="utf-8")
+                               "credential_sites": sites, "files": files}, ensure_ascii=False), encoding="utf-8")
     _replace(tmp, summary)
+    keep = set(files.values())
+    for p in fdir.iterdir():
+        if p.name != SUMMARY and p.name not in keep and (p.suffix == ".jsonl" or p.name.endswith(".tmp")):
+            try:
+                p.unlink()
+            except OSError:
+                pass                         # still open in a reader: removed at the next write
 
 
 def location(nd):
@@ -60,7 +77,6 @@ def location(nd):
 
 def summary(fdir):
     s = json.loads((Path(fdir) / SUMMARY).read_text(encoding="utf-8"))
-    from voyager import common
     common.check_version(s, "These findings")
     return s
 
@@ -95,7 +111,7 @@ def _list_source(nd, which):
     kind, where = location(nd) or (None, None)
     name = which.split("-", 1)[1] if which.startswith("hidden-") else which
     if kind == "dir":
-        return _records(where / f"{name}.jsonl")
+        return _records(list_path(where, summary(where), name))
     if kind == "legacy":
         return iter(_legacy(where).get(name) or [])
     return iter(())
@@ -127,7 +143,7 @@ def overview(nd, bl, n):
         for k in ("sources", "callbacks"):
             kept, hid = [], []
             kt = ht = 0
-            for it in _records(where / f"{k}.jsonl"):
+            for it in _records(list_path(where, s, k)):
                 r = bl.match(it.get("value"))
                 if r:
                     if ht < n:
@@ -168,7 +184,7 @@ def read_all(nd):
     if kind == "legacy":
         return _legacy(where)
     s = summary(where)
-    out = {k: list(_records(where / f"{k}.jsonl")) for k in LISTS if k in (s.get("counts") or {})}
+    out = {k: list(_records(list_path(where, s, k))) for k in LISTS if k in (s.get("counts") or {})}
     out["categories"] = s.get("categories")
     return out
 

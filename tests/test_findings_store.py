@@ -95,7 +95,7 @@ class FindingsStoreTest(unittest.TestCase):
         summary = json.loads((fd / "summary.json").read_text(encoding="utf-8"))
         self.assertEqual(summary["version"], 1)
         for k in ("sources", "callbacks", "targets"):
-            lines = (fd / f"{k}.jsonl").read_text(encoding="utf-8").splitlines()
+            lines = findings_store.list_path(fd, summary, k).read_text(encoding="utf-8").splitlines()
             self.assertEqual(summary["counts"][k], len(lines), k)
             self.assertTrue(lines, k)
         self.assertEqual(summary["categories"], {"sqli": 12, "rce": 12})
@@ -103,7 +103,7 @@ class FindingsStoreTest(unittest.TestCase):
         self.assertEqual(findings_store.location(self.nd)[0], "dir")
         # the lists are exactly what Release 4 put in findings.json, in the same order
         whole = findings_store.read_all(self.nd)
-        src = [json.loads(x) for x in (fd / "sources.jsonl").read_text(encoding="utf-8").splitlines()]
+        src = [json.loads(x) for x in findings_store.list_path(fd, summary, "sources").read_text(encoding="utf-8").splitlines()]
         self.assertEqual(whole["sources"], src)
         self.assertEqual(src[0]["requests"], max(s["requests"] for s in src))
 
@@ -158,6 +158,21 @@ class FindingsStoreTest(unittest.TestCase):
         self.assertIsNone(findings_store.location(self.nd))
         (self.nd / "findings.json").write_bytes(RELEASE4.read_bytes())   # an older file beside it is still shown
         self.assertEqual(findings_store.location(self.nd)[0], "legacy")
+
+    def test_rewrite_while_a_reader_holds_a_list_open(self):
+        """I3: a page being read keeps its list open; a re-analysis rewriting the findings meanwhile must neither fail
+        nor leave the run without findings (Windows refuses to replace or delete an open file)."""
+        old, new = big_findings(300), big_findings(40)
+        findings_store.write(self.nd / "findings", old)
+        reading = findings_store._list_source(self.nd, "sources")
+        first = next(reading)                                            # the old list is now open
+        findings_store.write(self.nd / "findings", new)
+        self.assertEqual([first] + list(reading), old["sources"])        # the reader finishes on what it started
+        self.assertEqual(findings_store.read_all(self.nd), new)
+        findings_store.write(self.nd / "findings", old)                  # nothing open now: older files are removed
+        self.assertEqual(findings_store.read_all(self.nd), old)
+        lists = sorted(p.name for p in (self.nd / "findings").iterdir() if p.name != "summary.json")
+        self.assertEqual(len(lists), 4, lists)
 
     def test_reanalysis_argv_from_release4_writes_the_folder(self):
         (self.nd / "findings.json").write_bytes(RELEASE4.read_bytes())
