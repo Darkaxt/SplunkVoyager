@@ -795,3 +795,8 @@ Plan: `docs/plans/2026-12-09-stage8-tests-ux-docs.md`; its rulings are in `docs/
 - Full suite (pipeline gate): 562 passed, 1 514 subtests; `data/` unchanged.
 - Refactoring assessment: the progress helper is one write path and one reader; the bridge state is one in-memory
   owner. No consolidation stage is needed.
+
+Release 5.1 (2026-12-09): the three minors deferred by the Stage 8 review are fixed, and two faults reported from
+the field (shapes issue 1: a multi-line CSV event stopped Profile sources; the issue lookup used the search API,
+refused with 422) are fixed. Details and rulings: `docs/decisions/release-5.md`, section "Release 5.1".
+

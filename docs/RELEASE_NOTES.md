@@ -1,5 +1,33 @@
 # Release notes
 
+## Release 5.1 (2026-12-09): source reporting fixes from the field, Release 5's deferred minors
+
+Two faults reported from the first run on real data (issue 1 of the shapes repository), and the three minor issues
+Release 5 deferred. Rulings are in `docs/decisions/release-5.md`, section "Release 5.1".
+
+### Fixed
+
+- **Profile sources stopped at one event.** An event that looks like CSV but has a line break in an unquoted field
+  raised `csv.Error`, and the whole step failed. The profiler now reads such an event's first record (a quoted line
+  break stays part of its field) and goes on.
+- **Every GitHub post was refused (HTTP 422).** Before posting, the reporter looked for an entry's existing issue
+  with GitHub's search API. GitHub answers that search with 422 when the token may read the repository but not
+  search it, so every entry failed before its body was sent, and the log blamed the body. Existing issues are now
+  found by listing the repository's issues (once a run, only when an entry has no known issue yet), which needs
+  nothing beyond **Issues: read and write**. Entries left pending by the failed run are posted on the next one;
+  nothing has to be re-profiled.
+- A refused request now logs GitHub's own reason (for example "body is too long"), on one line, with the token and
+  proxy credentials hidden.
+- The keep-alive warning shows only while a job still has a step that searches Splunk; local steps (attack store
+  build, legacy import, transforms) need no session.
+- On Windows, a stage line is no longer skipped when the page reads the stage file at the moment a step replaces
+  it (one retry).
+- Code tidying: needless `# noqa: E402` lines and doubled blank lines removed.
+
+### Do this after updating
+
+Nothing new. If posting is turned on, the next **Profile sources** run posts the entries still pending.
+
 ## Release 5 (2026-12-09): userscript state in Settings, step progress, keep-alive warning
 
 Maturation stage 8 (`docs/MATURATION.md`: T1-T3, A5, U1, and the A1/U1 deferral carried from Stage 5). Every

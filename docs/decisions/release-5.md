@@ -42,3 +42,18 @@ Final: Ruling: VACUUM INTO in the SQL console was already refused by the ATTACH 
 Final: minor (deferred): the keep-alive banner also shows while only local jobs run (attack store build, legacy import), which need no Splunk session.
 Final: minor (deferred): progress.stage drops a one-off stage when os.replace fails on a reader's open handle (Windows); the next stage overwrites it.
 Final: minor (deferred): unneeded `# noqa: E402` on top-of-file progress imports (attack_store, network/report, network/runner, network_stream), double blank lines where the bootstrap blocks were, `saved ={` spacing in tests/test_webapp.py.
+
+## Release 5.1
+
+Fixes for shapes issue 1 (reported from the field) and the three minors deferred above.
+
+5.1: fixed shape.fields csv.Error on a line break in an unquoted field (stopped Profile sources) — test_sources_shape::test_a_multi_line_csv_event_never_fails RED (the reported csv.Error)→GREEN
+5.1: Ruling: no catch-all around each event in the profiler — fields() is made total for every format instead (json/xml already caught their parse errors), so a real bug still shows — cost if wrong: another malformed format could stop a run until fixed.
+5.1: fixed every post refused with 422 — the existing-issue lookup used the search API, which answers 422 to a token that may read the repository but not search it; issues are now found by listing /repos/{repo}/issues (paged by 100, state=all, oldest first, pull requests skipped, once a run and only when needed) — test_sources_github::test_existing_issues_found_without_the_search_api RED (all 12 posting tests failed against a search-refusing mock)→GREEN
+5.1: Ruling: the mock now refuses the search API with GitHub's real 422 body, so no future code can depend on search — cost if wrong: none for posting; a search-based feature would need its own mock switch.
+5.1: Ruling: cause inferred, not observed on the corporate token — reproduced with a token that cannot search a repository (identical 422 "cannot be searched"); the 422 now logs GitHub's reason, so a different cause would name itself on the next run — cost if wrong: posting still fails, but the log says why.
+5.1: fixed a 422 logged only "GitHub refused the body" — the stored reason now carries GitHub's message and errors (control characters removed, token and proxy credentials replaced by [hidden], at most 300 characters) — test_sources_github::test_a_refused_request_says_why RED→GREEN
+5.1: fixed minor: keep-alive warning while only local jobs run — job_status needs_session (a remaining step whose argv has --base before any "--") — test_progress::test_only_steps_that_search_splunk_need_a_session RED→GREEN
+5.1: fixed minor: a one-off stage dropped when os.replace meets a reader's handle — one retry after 50 ms — test_progress::test_a_stage_survives_one_refused_replace RED→GREEN
+5.1: fixed minor: needless noqa and doubled blank lines removed (ruff clean; the noqa in mapper_store and pivot_graph stay, they are needed); the `saved ={` spacing was already gone.
+
