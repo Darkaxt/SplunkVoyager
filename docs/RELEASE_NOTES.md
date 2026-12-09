@@ -1,12 +1,16 @@
 # Release notes
 
-## Release 8.1 (2026-12-09): an update re-profiles even while an older run is going
+## Release 8.1 (2026-12-09): an update re-profiles even while an older run is going; the outbox is a queue
 
 - **A profiler run started before an update is replaced.** A run outlives Voyager's restart and goes on with the
   code it started with, so its reports had no parser metrics, and while it ran no new run could start. The hourly
   check now stops a run started by other parser versions and starts one with the current parsers; the new run
   skips sources the current parsers already profiled.
 - **The first check comes five minutes after Voyager starts**, not an hour, so an update's re-profile starts soon.
+- **The outbox is a queue, not a ledger.** A report leaves the Sources page's outbox once it is posted or
+  discarded; the outbox shows only reports still waiting (pending, failed or blocked), numbered 1, 2, 3 by row.
+  Which issue each source reports to is kept per source, so later shapes still go to the same issue as comments.
+  On the first start after the update, the finished entries are cleared and their issue numbers kept.
 
 ### Do this after updating
 

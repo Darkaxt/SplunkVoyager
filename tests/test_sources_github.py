@@ -75,7 +75,7 @@ class PostTest(unittest.TestCase):
         logs = []
         counts = github.post_pending(self.st, self.gh(), pause_s=0, log=logs.append)
         self.assertEqual(counts["posted"], 1)
-        self.assertEqual(self.st.entry(eid)["status"], "posted")
+        self.assertIsNone(self.st.entry(eid))                                  # posted: it left the queue
         self.assertTrue(any("label" in m for m in logs), logs)
 
     def test_new_issue_then_comment(self):
@@ -84,8 +84,8 @@ class PostTest(unittest.TestCase):
         self.assertEqual(counts["posted"], 1)
         (n, issue), = mock_github.STATE["issues"].items()
         self.assertEqual(issue["title"], f"Source {ps}")
-        self.assertEqual(self.st.entry(eid)["status"], "posted")
-        self.assertEqual(self.st.entry(eid)["issue"], n)
+        self.assertIsNone(self.st.entry(eid))
+        self.assertEqual(self.st.issue_of(ps), n)
         # a changed shape: a comment on the same issue; an unchanged one: nothing
         ps, eid2 = self.queue("a", "changed")
         self.assertEqual(self.st.entry(eid2)["action"], "comment")
@@ -115,9 +115,9 @@ class PostTest(unittest.TestCase):
         ps2, eid2 = self.queue("new")
         counts = github.post_pending(self.st, self.gh(), pause_s=0)
         self.assertEqual(counts, {"posted": 2, "failed": 0})
-        self.assertEqual(self.st.entry(eid)["issue"], found[ps])
+        self.assertEqual(self.st.issue_of(ps), found[ps])
         self.assertEqual(len(mock_github.STATE["issues"][found[ps]]["comments"]), 1)
-        self.assertNotIn(self.st.entry(eid2)["issue"], found.values())
+        self.assertNotIn(self.st.issue_of(ps2), found.values())
         paths = [r["path"] for r in mock_github.STATE["requests"]]
         self.assertNotIn("/search/issues", paths)
         self.assertEqual(paths.count("/repos/owner/shapes/issues") - 1, 2)   # two listing pages, one creation
@@ -197,10 +197,9 @@ class PostTest(unittest.TestCase):
         _, other = self.queue("k")
         counts = github.post_pending(self.st, self.gh(), pause_s=0)
         self.assertEqual(counts["posted"], 2)
-        self.assertEqual(self.st.entry(eid)["status"], "posted")
-        self.assertEqual(self.st.entry(other)["status"], "posted")
+        self.assertEqual(self.st.outbox(), [])
         self.assertEqual(len(mock_github.STATE["issues"]), 2)
-        self.assertEqual(self.st.issue_of(ps), self.st.entry(eid)["issue"])
+        self.assertIn(self.st.issue_of(ps), mock_github.STATE["issues"])
 
     def test_partial_post_no_duplicate_issue(self):
         long = chr(10).join(f"| `key{i}` | {i} |" for i in range(6000))

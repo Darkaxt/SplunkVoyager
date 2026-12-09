@@ -1081,3 +1081,10 @@ starts a new one (`test_tick_replaces_a_run_started_by_older_parsers`, seen fail
 comes five minutes after start instead of an hour, so an update's re-profile starts soon; the thread loop in
 `run.py` has no test harness, so this timing is not covered by a test. Cost if wrong: a restart loop would start a
 profiler check every five minutes; the check is cheap and the run itself is single.
+
+Owner's ruling (2026-12-09): "the queue should clean after every finished task... it is a queue not a ledger". The
+outbox held every entry ever made (the page showed entry #260 after a day of re-profiles). Fix: `sources.db` schema 2
+keeps each source's issue and posted/discarded dates in a `reports` table; a posted or discarded entry is deleted from
+the outbox, which holds only pending, failed and blocked entries; the page numbers rows by position. Opening a
+schema 1 database moves the issue numbers to `reports` and drops the finished rows in one transaction (U1:
+`test_v1_database_migrated`). Tests: `tests/test_sources_queue.py`, seen failing first.
