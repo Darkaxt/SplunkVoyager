@@ -9,7 +9,8 @@ from functools import lru_cache
 
 _PRI = re.compile(r"^<\d{1,3}>")
 _TS = r"(?:[A-Z][a-z]{2} +\d{1,2} \d\d:\d\d:\d\d(?:\.\d+)?|\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:?\d\d)?)"
-_RELAY = re.compile(rf"^{_TS} \S+ (?=1 \d{{4}}-)")                        # a relay's time and address before 5424
+# A relay's time (or only its date) and its name and/or address before 5424.
+_RELAY = re.compile(rf"^(?:{_TS}|[A-Z][a-z]{{2}} +\d{{1,2}})(?: \S+){{1,2}} (?=1 \d{{4}}-)")
 _5424 = re.compile(r"^1 (\S+) (\S+) (\S+) (\S+) (\S+) ")
 _3164 = re.compile(rf"^({_TS}) (\S+) ([^\s:\[\]]+)(?:\[(\d+)\])?: ?(.*)$", re.S)
 _LEVELS = frozenset("trace debug info notice warn warning error err severe fatal critical crit alert emerg".split())

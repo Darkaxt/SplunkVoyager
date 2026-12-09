@@ -42,6 +42,11 @@ class EnvelopeTest(unittest.TestCase):
         payload, head = envelope(ISO_3164 + "Accepted password")
         self.assertEqual((payload, head["program"]), ("Accepted password", "sshd"))
 
+    def test_relay_date_host_and_address_before_5424(self):
+        payload, head = envelope("Dec  9 relay01.example.org 192.0.2.20 1 2026-12-09T10:00:00.123Z app01 web - - - "
+                                 "hello world")
+        self.assertEqual((payload, head["host"], head["program"]), ("hello world", "app01", "web"))
+
     def test_no_envelope(self):
         for raw in ("plain text line", events("http_combined.log")[0]["_raw"], events("win_kv.log")[0]["_raw"],
                     '{"a": 1}'):

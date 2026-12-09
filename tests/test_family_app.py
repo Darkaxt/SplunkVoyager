@@ -91,6 +91,18 @@ class AppTest(unittest.TestCase):
         rows = events("app_audit_records.log")
         self.assertEqual(app.facts(self.parse(rows[1]["_raw"])), [])
 
+    def test_relayed_headers_with_thread_pipe_and_process_levels(self):
+        # A relay's 5424 envelope (relay address, no relay time) around: time thread LEVEL logger; time | LEVEL |
+        # thread | logger | context | message; time level prog[pid] [context]; time,millis LEVEL thread.
+        self.check_fixture("app_relayed.log", [
+            dict(time="2026-12-09T10:00:00.120Z", level="INFO", thread="worker-pool-1", component="com.example.Store",
+                 message="Data was moved to cache."),
+            dict(time="2026-12-09T10:00:01.120Z", level="ERROR", thread="worker-pool-2", component="com.example.Store",
+                 message="Request failed for user=jdoe", user="jdoe"),
+            dict(time="2026-12-09T10:00:02.120Z", level="INFO", component="svc-mgr", thread="04321"),
+            dict(time="2026-12-09T10:00:03.120Z,123", level="WARN"),
+        ])
+
     def test_audit_lookalikes_are_not_read(self):
         for raw in ('{"type":"request","request":{"path":"x"}}', '{"type":"response","auth":{"display_name":"x"}}',
                     "ACTION :[3] 'abc'", "x\ty\tz\tw\tv\tu\tMedium\tmsg\tid"):
@@ -99,7 +111,7 @@ class AppTest(unittest.TestCase):
 
     def test_level_must_be_valid_and_in_header(self):
         for raw in ('{"level":2,"message":"Some record"}', 'level=INFO',
-                    '2026-12-09 10:00:00 words about ERROR here', '2026-12-09 10:00:00 note: INFO is a word'):
+                    '2026-12-09 10:00:00 words about ERROR here', '2026-12-09 10:00:00 job ERROR here', '2026-12-09 10:00:00 error opening file', '2026-12-09 10:00:00 note: INFO is a word'):
             with self.subTest(raw=raw):
                 self.assertFalse(families.get("app").recognised(self.parse(raw)))
 

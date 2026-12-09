@@ -13,7 +13,7 @@ _SHORT = {"VRB": "VERBOSE", "DBG": "DEBUG", "INF": "INFO", "WRN": "WARNING", "ER
           "INFORMATION": "INFO"}
 _LEVELS = frozenset(_LEVEL.split("|")) | _SHORT.keys()
 _BRACKET_LEVEL = rf"\[[ \t]*(?P<level>{_LEVEL}|VRB|DBG|INF|WRN|ERR|FTL)[ \t]*\]"
-_TIME = r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d{1,9})?(?:Z| ?[+-]\d{2}:?\d{2})?"
+_TIME = r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d{1,9})?(?:Z| ?[+-]\d{2}:?\d{2})?(?:,\d{1,9})?"
 _TIMESTAMP = re.compile(rf"^(?P<time>{_TIME})[ \t]+")
 _COMPONENT = r"[\w.$+/-]{1,160}"
 _PYTHON = re.compile(rf"^(?P<level>{_LEVEL}):(?P<component>{_COMPONENT}):[ \t]*")
@@ -21,6 +21,15 @@ _PYTHON_TIMED = re.compile(rf"^-[ \t]+(?P<component>{_COMPONENT})[ \t]+-[ \t]+(?
 _COMPONENT_FIRST = re.compile(rf"^:?[ \t]*(?P<component>{_COMPONENT}):[ \t]+{_BRACKET_LEVEL}[ \t]*:?[ \t]*")
 _BRACKET_ONLY = re.compile(rf"^{_BRACKET_LEVEL}[ \t]+")
 _LEVEL_FIRST = re.compile(rf"^(?P<level>{_LEVEL})[ \t]+")
+# After a time only: | LEVEL | thread | logger | [context |] message; level prog[pid]; thread LEVEL (a thread
+# name holds a digit or punctuation, so a plain word before a level stays message text).
+_PIPES = re.compile(rf"^\|[ \t]*(?P<level>{_LEVEL})[ \t]*\|[ \t]*(?P<thread>[^|\r\n]{{0,200}}?)[ \t]*\|"
+                    rf"[ \t]*(?P<component>[^|\s]{{1,160}})[ \t]*\|(?:[^|\r\n]{{0,200}}\|)?[ \t]*")
+_PROC_LEVEL = re.compile(rf"^(?P<level>(?i:{_LEVEL}))[ \t]+(?P<component>[\w.-]{{1,80}})\[(?P<thread>\d{{1,10}})\][ \t]+")
+_THREAD_LEVEL = re.compile(rf"^(?P<thread>(?=[\w.$@/-]*[\d_.@/-])[\w.$@/-]{{1,160}})[ \t]+(?P<level>{_LEVEL})[ \t]+")
+_DOTTED = re.compile(r"^(?P<component>[A-Za-z_$][\w$]*(?:\.[\w$]+)+)[ \t]+")
+_READERS = (_PYTHON, _BRACKET_ONLY, _LEVEL_FIRST, _PYTHON_TIMED, _COMPONENT_FIRST)
+_STAMPED = _READERS + (_PIPES, _PROC_LEVEL, _THREAD_LEVEL)
 _CONTEXT = re.compile(r"^\[(?P<thread>[^\[\]\r\n]{0,200})\][ \t]+")
 _QUEUE = re.compile(r"^\[\[(?P<thread>[^\]\r\n]{1,300})\]\][ \t]+")
 _BRACES = re.compile(r"^\{(?P<thread>[^}\r\n]{1,200})\}[ \t]+")
@@ -51,11 +60,14 @@ def _header(line):
     if stamp:
         out.update(stamp.groupdict())
         line = line[stamp.end():]
-    for reader in (_PYTHON, _BRACKET_ONLY, _LEVEL_FIRST, _PYTHON_TIMED, _COMPONENT_FIRST):
+    for reader in _STAMPED if stamp else _READERS:
         m = reader.match(line)
         if m:
             out.update(m.groupdict())
             rest = line[m.end():]
+            if reader is _THREAD_LEVEL and (logger := _DOTTED.match(rest)):
+                out["component"] = logger["component"]
+                rest = rest[logger.end():]
             break
     else:
         # Java diagnostic context can precede the level, ending in a double-bracketed thread.
