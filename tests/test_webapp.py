@@ -1,0 +1,248 @@
+"""The web app: investigations, jobs and their pages through the Flask test client.  (Moved from tests/test_voyager.py, Stage 8 T1.)"""
+import json
+import os
+import shutil
+import sys
+import tempfile
+import time
+import unittest
+import unittest.mock
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "tests"))
+
+
+
+class WebAppTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        import voyager_settings
+        cls.vs = voyager_settings
+        cls._orig = voyager_settings.SETTINGS_PATH
+        voyager_settings.SETTINGS_PATH = Path(cls.tmp.name) / "settings.json"
+        for k in ("SPLUNK_BASE", "SPLUNK_LOCALE", "SPLUNK_APP", "VOYAGER_URL"):
+            os.environ.pop(k, None)
+        from app.models import database as _db
+        from app.services import session as _sess
+        cls._paths = (_db.DB_PATH, _sess.COOKIE_DIR)   # create_app(data_dir) points them into the temp dir
+        from app import create_app
+        cls.app = create_app(data_dir=cls.tmp.name)
+        cls.c = cls.app.test_client()
+        cls.c.environ_base["HTTP_X_VOYAGER_TOKEN"] = cls.app.config["VOYAGER_TOKEN"]
+
+    @classmethod
+    def tearDownClass(cls):
+        from app.models import database as _db
+        from app.services import session as _sess
+        _db.DB_PATH, _sess.COOKIE_DIR = cls._paths
+        cls.vs.SETTINGS_PATH = cls._orig
+        cls.tmp.cleanup()
+
+    def test_settings_and_userscript(self):
+        r = self.c.post("/api/settings", json={"splunk_base": "https://splunk.example.com/", "splunk_locale": "en-GB"})
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.get_json()["splunk_base"], "https://splunk.example.com")
+        self.assertEqual(self.vs.splunk_url("config"), "https://splunk.example.com/en-GB/config")
+        js = self.c.get("/voyager.user.js").get_data(as_text=True)
+        self.assertIn("// @match        https://splunk.example.com/*", js)
+        self.assertIn("http://localhost/api/receive_cookies", js)
+        self.assertEqual(self.c.post("/api/settings", json={"splunk_base": "not a url"}).status_code, 400)
+
+    def test_blocklist(self):
+        import blocklist
+        bl = blocklist.Blocklist(blocklist.DEFAULT + "203.0.113.0/24\n*.cdn.example\n=http://exact\nre:\\.local(/|$)\n")
+        hidden = {"a": "single-label name", "http://a": "single-label name", "www.w3.org": "w3.org",
+                  "http://www.w3.org/1999/XSL/Transform": "w3.org", "xml.apache.org": "apache.org",
+                  "http://203.0.113.9:8080/x": "203.0.113.0/24", "x.cdn.example": "*.cdn.example",
+                  "http://exact": "=http://exact", "intranet.local": "re:\\.local(/|$)"}
+        for v, rule in hidden.items():
+            self.assertEqual(bl.match(v), rule, v)
+        for v in ("cb.attacker.example", "evilw3.org", "localhost", "127.0.0.1", "198.51.100.23", "http://exact.example"):
+            self.assertIsNone(bl.match(v), v)
+        self.assertIsNone(blocklist.Blocklist("", single_label=False).match("http://a"))
+        self.assertEqual(blocklist.suggest("http://cdn.evil.co.uk/x.js"), "evil.co.uk")
+        self.assertEqual(blocklist.suggest("http://1.2.3.4/x"), "1.2.3.4")
+        # through the app: the default list, a bad regex refused, an entry added from a findings row
+        self.assertIn("w3.org", self.c.get("/api/settings").get_json()["blocklist"])
+        self.assertEqual(self.c.post("/api/settings", json={"blocklist": "re:(unclosed"}).status_code, 400)
+        r = self.c.post("/api/blocklist/add", json={"entry": "evil.example"})
+        self.assertEqual(r.status_code, 200)
+        self.assertTrue(r.get_json()["blocklist"].rstrip().endswith("evil.example"))
+        self.assertEqual(self.c.post("/api/blocklist/suggest", json={"value": "http://a.b.evil.example/"}).get_json(),
+                         {"entry": "evil.example"})
+        f = blocklist.filter_findings({"sources": [{"value": "198.51.100.23"}],
+                                       "callbacks": [{"value": "http://x.evil.example/p"}, {"value": "cb.attacker.example"}]},
+                                      blocklist.from_settings())
+        self.assertEqual([c["value"] for c in f["callbacks"]], ["cb.attacker.example"])
+        self.assertEqual(f["hidden"]["callbacks"][0]["rule"], "evil.example")
+
+    def test_large_findings_sent_in_part(self):
+        import blocklist
+        from app.services import workbench as wb
+        root = Path(self.tmp.name, "invs")
+        nd = root / "big-case" / "network" / "network-1"
+        nd.mkdir(parents=True)
+        (root / "big-case" / "investigation.json").write_text(json.dumps({"slug": "big-case", "name": "big"}))
+        f = {"categories": {"sqli": 3}, "sources": [{"value": f"198.51.100.{i % 250}", "n": i} for i in range(1200)],
+             "callbacks": [{"value": f"http://cb{i}.example/x"} for i in range(900)] + [{"value": "www.w3.org"}],
+             "targets": [{"site": "x"}] * 5000,
+             "credentials": [{"site": f"s{i}.example"} for i in range(10)]}
+        (nd / "findings.json").write_text(json.dumps(f))
+        bl = blocklist.from_settings()
+        page = wb.findings_page(nd, bl)
+        self.assertEqual((len(page["sources"]), page["sources_total"]), (wb.FINDINGS_TOP, 1200))
+        self.assertEqual((page["callbacks_total"], page["hidden_total"]["callbacks"]), (900, 1))
+        self.assertEqual((page["credentials_total"], len(page["credential_sites"])), (10, 6))
+        self.assertNotIn("targets", page)
+        self.assertIs(wb.findings_page(nd, bl), wb.findings_page(nd, bl))                # read once
+        with unittest.mock.patch.object(wb, "FINDINGS_SYNC_BYTES", 10):                  # large: in the worker process
+            wb._findings_cache.clear()
+            first = wb.findings_page(nd, bl)
+            self.assertTrue(first["loading"])
+            for _ in range(100):
+                page2 = wb.findings_page(nd, bl)
+                if not page2.get("loading"):
+                    break
+                time.sleep(0.2)
+            self.assertEqual(page2["sources_total"], 1200)
+            with unittest.mock.patch.object(wb, "INV_ROOT", root):
+                for _ in range(100):                                                     # a page, read by the worker
+                    p = wb.findings_rows("big-case", "network-1", "sources", 1000, 500)
+                    if not p.get("loading"):
+                        break
+                    time.sleep(0.2)
+                self.assertEqual((p["total"], len(p["rows"])), (1200, 200))
+        with unittest.mock.patch.object(wb, "INV_ROOT", root):
+            r = self.c.get("/api/inv/big-case/network/network-1/findings/sources")
+            self.assertEqual((r.get_json()["total"], len(r.get_json()["rows"])), (1200, wb.FINDINGS_PAGE))
+            r = self.c.get("/api/inv/big-case/network/network-1/findings/hidden-callbacks")
+            self.assertEqual([x["value"] for x in r.get_json()["rows"]], ["www.w3.org"])
+            self.assertEqual(self.c.get("/api/inv/big-case/network/network-1/findings/nope").status_code, 400)
+        log = nd / "log.txt"
+        log.write_text("".join(f"line {i}\n" for i in range(100000)))
+        self.assertEqual(wb._tail(log, 3), "line 99997\nline 99998\nline 99999\n")
+
+    def test_remove_mapped_values(self):
+        from app.services import workbench as wb
+        root = Path(self.tmp.name, "invs_rm")
+        d = root / "rm-case"
+        ed = d / "entities"
+        for sub in ("seeds/01_a/raw/x", "groups/g01_x/raw/y", "groups/g01_x/stage1"):
+            (ed / sub).mkdir(parents=True)
+            (ed / sub / "part-0001.jsonl").write_text("{}\n" * 10)
+        (d / "jobs").mkdir()
+        (d / "investigation.json").write_text(json.dumps({"slug": "rm-case", "name": "rm"}))
+        seeds = [{"value": "a", "slug": "01_a"}, {"value": "b", "slug": "02_b", "group": "g01_x", "gi": 0},
+                 {"value": "c", "slug": "03_c", "group": "g01_x", "gi": 1}]
+        (ed / "case.json").write_text(json.dumps({"seeds": seeds, "groups": {"g01_x": {"values": ["b", "c"]}}}))
+        (ed / "graph.html").write_text("x")
+        with unittest.mock.patch.object(wb, "INV_ROOT", root), unittest.mock.patch.object(wb, "_spawn") as spawn:
+            imp = wb.impact("rm-case", "delete_entities", values=["b"])
+            self.assertEqual(imp["token"], "delete")
+            self.assertIn("shared with values that stay", " ".join(imp["lines"]))
+            self.assertIn("shown again only after the values that stay are searched again", " ".join(imp["lines"]))
+            r = self.c.delete("/api/inv/rm-case/entities", json={"values": ["b"]})
+            self.assertEqual(r.status_code, 409)                       # the double check first
+            self.assertTrue((ed / "groups" / "g01_x").is_dir())
+            r = self.c.delete("/api/inv/rm-case/entities", json={"values": ["b"], "confirm": "delete"})
+            self.assertEqual(r.status_code, 200, r.get_json())
+            self.assertTrue((ed / "groups" / "g01_x").is_dir())        # still used by c
+            self.assertFalse((ed / "graph.html").exists())
+            self.assertLessEqual(spawn.call_count, 1)                  # graph rebuilt from a and c (with an instance)
+            self.assertEqual([s_["value"] for s_ in json.loads((ed / "case.json").read_text())["seeds"]], ["a", "c"])
+            busy = wb._entities_busy(d)
+            if busy:                                                    # the rebuild job (not started: _spawn mocked)
+                with self.assertRaises(RuntimeError):
+                    wb.delete_entities("rm-case", ["c"])
+                shutil.rmtree(d / "jobs")
+                (d / "jobs").mkdir()
+            wb.delete_entities("rm-case", ["c", "a"])
+            self.assertFalse((ed / "groups" / "g01_x").exists())
+            self.assertFalse((ed / "seeds" / "01_a").exists())
+            self.assertEqual(json.loads((ed / "case.json").read_text()), {"seeds": [], "groups": {}})
+            (ed / "case.json").write_text(json.dumps({"seeds": seeds[:1]}))
+            self.assertIn("All 1 mapped value(s)", wb.impact("rm-case", "delete_entities")["lines"][0])
+            wb.delete_entities("rm-case")
+            self.assertFalse(ed.exists())
+
+    def test_several_instances(self):
+        self.vs.SETTINGS_PATH.write_text(json.dumps({"splunk_base": "https://old.example.com", "splunk_locale": "en-GB"}))
+        s = self.vs.load()                                   # single-URL settings convert to one instance
+        self.assertEqual([(i["name"], i["locale"]) for i in s["instances"]], [("old.example.com", "en-GB")])
+        r = self.c.post("/api/settings", json={"instances": [
+            {"name": "prod", "base": "https://splunk.example.com/", "locale": "en-GB", "app": "secops"},
+            {"name": "lab", "base": "https://lab-splunk.example.org", "locale": ""}], "default_instance": "lab"})
+        self.assertEqual(r.status_code, 200, r.get_data(as_text=True))
+        s = self.vs.load()
+        self.assertEqual(s["splunk_base"], "https://lab-splunk.example.org")      # default instance
+        self.assertEqual(self.vs.instance(".example.com")["name"], "prod")         # by cookie domain
+        self.assertEqual(self.vs.instance("splunk.example.com")["app"], "secops")
+        self.assertEqual(self.vs.instance("nowhere.test")["name"], "lab")           # unknown -> default
+        with self.vs.use_instance("splunk.example.com"):
+            self.assertEqual(self.vs.splunk_url("config"), "https://splunk.example.com/en-GB/config")
+        self.assertEqual(self.vs.splunk_url("config"), "https://lab-splunk.example.org/en-US/config")
+        js = self.c.get("/voyager.user.js").get_data(as_text=True)
+        self.assertIn("// @match        https://splunk.example.com/*", js)
+        self.assertIn("// @match        https://lab-splunk.example.org/*", js)
+        for o in ("https://splunk.example.com", "https://lab-splunk.example.org"):
+            pre = self.c.options("/api/receive_cookies", headers={"Origin": o, "Access-Control-Request-Method": "POST"})
+            self.assertEqual(pre.headers.get("Access-Control-Allow-Origin"), o)
+        bad = self.c.post("/api/settings", json={"instances": [{"name": "a", "base": "https://x.example"},
+                                                               {"name": "A", "base": "https://y.example"}]})
+        self.assertEqual(bad.status_code, 400)
+
+    def test_origin_guard(self):
+        self.c.post("/api/settings", json={"splunk_base": "https://splunk.example.com"})
+        evil = {"Origin": "https://evil.example"}
+        self.assertEqual(self.c.post("/api/inv", json={"name": "x", "earliest": "-1d"}, headers=evil).status_code, 403)
+        self.assertEqual(self.c.post("/api/request_refresh", json={}, headers=evil).status_code, 403)
+        self.assertEqual(self.c.post("/api/receive_cookies", json={}, headers=evil).status_code, 403)
+        self.assertEqual(self.c.post("/api/inv", data="name=x").status_code, 415)   # plain form posts refused
+        pre = self.c.options("/api/receive_cookies", headers={"Origin": "https://splunk.example.com",
+                                                              "Access-Control-Request-Method": "POST"})
+        self.assertEqual(pre.headers.get("Access-Control-Allow-Origin"), "https://splunk.example.com")
+        self.assertIsNone(self.c.options("/api/receive_cookies", headers=evil).headers.get("Access-Control-Allow-Origin"))
+        # DNS rebinding: evil.example resolved to 127.0.0.1 is same-origin to the browser; its Host header gives it away
+        for host in ("evil.example:8080", "evil.example"):
+            rebound = {"Host": host, "Origin": f"http://{host}"}
+            self.assertEqual(self.c.get("/api/sessions/active", headers=rebound).status_code, 403)
+            self.assertEqual(self.c.post("/api/inv", json={"name": "x", "earliest": "-1d"}, headers=rebound).status_code, 403)
+        for host in ("localhost:8080", "127.0.0.1:8080", "[::1]:8080"):
+            self.assertNotEqual(self.c.get("/api/sessions/active", headers={"Host": host}).status_code, 403)
+
+    def test_files_stay_inside_investigation(self):
+        from app.services import workbench as wb
+        self.c.post("/api/settings", json={"instances": [{"base": "https://splunk.example.com"}]})
+        with tempfile.TemporaryDirectory() as d:
+            orig = wb.INV_ROOT
+            wb.INV_ROOT = Path(d)
+            try:
+                inv = wb.create_investigation("Guard test", "-1d", "now")
+                (Path(d) / inv["slug"] / "x.html").write_text("ok")
+                self.assertEqual(self.c.get(f"/inv/{inv['slug']}/files/x.html").status_code, 200)
+                self.assertEqual(self.c.get(f"/inv/{inv['slug']}/files/../../settings.json").status_code, 404)
+                self.assertEqual(self.c.get(f"/inv/{inv['slug']}/files/investigation.py").status_code, 404)
+                self.assertEqual(self.c.get("/inv/..%2f..%2fapp/files/x.html").status_code, 404)
+                evil = {"Origin": "https://evil.example"}
+                self.assertEqual(self.c.delete(f"/api/inv/{inv['slug']}", headers=evil).status_code, 403)
+                # double check: refused with what would be removed until the name is typed
+                r = self.c.delete(f"/api/inv/{inv['slug']}", json={})
+                self.assertEqual(r.status_code, 409)
+                c = r.get_json()["confirm"]
+                self.assertEqual(c["type"], "Guard test")
+                self.assertNotIn("token", c)
+                self.assertTrue(any("cannot be undone" in l for l in c["lines"]))
+                self.assertEqual(self.c.delete(f"/api/inv/{inv['slug']}", json={"confirm": "guard test"}).status_code, 409)
+                self.assertTrue((Path(d) / inv["slug"]).exists())
+                self.assertEqual(self.c.delete(f"/api/inv/{inv['slug']}", json={"confirm": "Guard test"}).status_code, 200)
+                self.assertFalse((Path(d) / inv["slug"]).exists())
+                self.assertEqual(self.c.get(f"/investigations/{inv['slug']}").status_code, 404)
+            finally:
+                wb.INV_ROOT = orig
+
+
+if __name__ == "__main__":
+    unittest.main()
