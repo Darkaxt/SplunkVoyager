@@ -200,8 +200,8 @@ class ExportReliabilityTest(unittest.TestCase):
         self.assertEqual(ws[-1]["earliest"], 1792454400)
         self.assertEqual([w["n"] for w in ws], list(range(1, len(ws) + 1)))
 
-    def test_default_plan_unchanged(self):
-        ws = splunk_export.plan(args_for(self.tmp.name), FakeSplunk())["windows"]
+    def test_oldest_first_plan_unchanged(self):
+        ws = splunk_export.plan(args_for(self.tmp.name, oldest_first=True), FakeSplunk())["windows"]
         self.assertEqual([(w["n"], w["earliest"], w["latest"]) for w in ws],
                          [(1, 1792454400, 1792458000), (2, 1792458000, 1792461600)])
 
