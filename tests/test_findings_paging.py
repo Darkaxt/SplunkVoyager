@@ -172,5 +172,22 @@ class PagingTest(unittest.TestCase):
         self.assertEqual(self.c.post("/api/inv/case/network/network-2/findings/convert", json={}).status_code, 400)
 
 
+    def test_convert_is_refused_while_the_run_is_reanalysed(self):
+        """I4: a re-analysis rewrites the findings; a Convert at the same time would race it."""
+        inv = self.wb.INV_ROOT / "case"
+        nd = inv / "network" / "network-3"
+        nd.mkdir(parents=True)
+        (nd / "findings.json").write_text(json.dumps(self.f, indent=1), encoding="utf-8")
+        jid = self.wb._new_job(inv, "reanalysis", "Re-analyse: network-3", [], meta={"target": "network-3"})
+        try:
+            r = self.c.post("/api/inv/case/network/network-3/findings/convert", json={})
+            self.assertEqual(r.status_code, 400, r.get_data(as_text=True))
+            self.assertTrue((nd / "findings.json").is_file())
+            self.assertFalse((nd / "findings").exists())
+        finally:
+            import shutil
+            shutil.rmtree(inv / "jobs" / jid)
+
+
 if __name__ == "__main__":
     unittest.main()

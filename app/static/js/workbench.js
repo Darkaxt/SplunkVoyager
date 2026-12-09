@@ -379,7 +379,7 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
               ${n.map_url ? `<a class="b" target="_blank" href="${esc(n.map_url)}">Open attack map</a>` : n.map ? `<a class="b" target="_blank" href="/inv/${slug}/files/${esc(n.map)}">Open attack map</a>` : ''}
               ${n.can_reanalyse ? `<button data-reanalyse="${esc(n.job)}" title="Run Payload Analyzer again on what this run kept (after updating it). Splunk isn't queried.">Re-analyse</button>` : ''}
               ${n.can_search_again ? `<button data-search-again="${esc(n.job)}" title="Query Splunk again with this run's search and range, as a new run (this one stays).">Search again</button>` : ''}
-              ${f.layout === 'legacy' ? `<button data-convert="${esc(n.job)}" title="Write this run's findings in the current layout (one file per list), so its lists are read page by page instead of whole. The old findings.json is kept as findings.json.bak.">Convert findings</button>` : ''}
+              ${f.layout === 'legacy' && n.status !== 'reanalysing' ? `<button data-convert="${esc(n.job)}" title="Write this run's findings in the current layout (one file per list), so its lists are read page by page instead of whole. The old findings.json is kept as findings.json.bak.">Convert findings</button>` : ''}
               <button class="map-sel">Map selected</button></div></div>
           ${f.credentials_total ? `<div class="note warn" style="margin:6px 0">${f.credentials_total.toLocaleString()} credential(s) seen in request URLs
             (${(f.credential_sites || []).slice(0, 5).map(esc).join(', ')}${(f.credential_sites || []).length > 5 ? ', …' : ''}).

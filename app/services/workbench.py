@@ -241,6 +241,8 @@ def convert_findings(slug, jid):
     loc = findings_store.location(nd)
     if (loc is None or loc[0] != "legacy") and str(nd) not in _convert_jobs:
         raise ValueError("this run's findings are already in the new layout")
+    if str(nd) not in _convert_jobs and _run_busy(inv_dir(slug), jid):
+        raise ValueError("this run is being processed: convert it once that job has finished")
     if str(nd) not in _convert_jobs and loc[1].stat().st_size <= FINDINGS_SYNC_BYTES:
         counts = findings_worker.convert(nd)
     else:
@@ -925,6 +927,15 @@ def start_store(slug, jid, update=False):
     return jid2
 
 
+def _run_busy(d, jid):
+    """True while the run's own job, or a job targeting it (a re-analysis), is queued or running."""
+    for j in (d / "jobs").glob("*"):
+        st = job_status(d, j.name, tail=0)
+        if st["status"] in ("running", "waiting", "queued") and (j.name == jid or (st.get("meta") or {}).get("target") == jid):
+            return True
+    return False
+
+
 def reanalyze_network(slug, jid):
     """Run Payload Analyzer again on a finished export (e.g. after updating it); Splunk isn't queried."""
     d = inv_dir(slug)
@@ -932,10 +943,8 @@ def reanalyze_network(slug, jid):
     stream = (nd / "stream.db").is_file()
     if not stream and not _requests_path(nd).is_file():
         raise ValueError("this run has no merged export yet: let it finish (or Resume it) first")
-    for j in (d / "jobs").glob("*"):
-        st = job_status(d, j.name, tail=0)
-        if st["status"] in ("running", "waiting", "queued") and (j.name == jid or (st.get("meta") or {}).get("target") == jid):
-            raise RuntimeError("this run is already being processed")
+    if _run_busy(d, jid):
+        raise RuntimeError("this run is already being processed")
     job = _read(d / "jobs" / jid / "job.json", {})
     title = job.get("title", jid)
     steps = ([{"name": "Analysis from the stream", "argv": [PY, "-m", "voyager.network_feed", "refresh", str(nd)]}]
