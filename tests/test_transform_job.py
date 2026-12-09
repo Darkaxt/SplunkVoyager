@@ -175,6 +175,11 @@ class TransformJobTest(unittest.TestCase):
                              {"kind": "account", "key": "--base-search=x", "transform": "anywhere"})
             argv = job["steps"][0]["argv"]
             self.assertEqual(argv[-2:], ["--", "--base-search=x"])
+            # the progress glob finds the manifest the job writes
+            with unittest.mock.patch.object(subprocess, "Popen", side_effect=AssertionError("no exporter child")):
+                transform_job.main(argv[2:-2] + ["--base", self.base, "--poll", "1", "--", A2])
+            import glob as _glob
+            self.assertTrue(_glob.glob(job["steps"][0]["progress"][0]), job["steps"][0]["progress"])
             a = transform_job.parse(argv[2:])
             self.assertEqual((a.values, a.transform, a.earliest, a.run), (["--base-search=x"], "anywhere", "-7d",
                                                                          job["meta"]["run"]))

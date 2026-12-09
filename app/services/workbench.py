@@ -836,7 +836,7 @@ def _graph_job(slug, kind, key, what, name, earliest, latest):
     # the value comes from the logs: after "--" a value such as "--base-search=... | delete" stays a value
     argv += ["--", key]
     steps = [{"name": f"{label}: {key[:60]}", "argv": argv,
-              "progress": [str(d / "graph" / "runs" / run / "*" / "export" / "manifest.json")]}]
+              "progress": [str(d / "graph" / "runs" / run / "*" / "manifest.json")]}]
     jid = _new_job(d, "transform", f"{label}: {key}"[:100], steps, lock="transform",
                    meta={"kind": kind, "key": key, what: name, "run": run})
     _spawn(d / "jobs" / jid)
