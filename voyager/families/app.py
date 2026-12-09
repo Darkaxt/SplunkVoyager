@@ -36,14 +36,16 @@ _READERS = (_PYTHON, _BRACKET_ONLY, _LEVEL_FIRST, _PYTHON_TIMED, _COMPONENT_FIRS
 _STAMPED = _READERS + (_PIPES, _THREAD_LEVEL)
 _CONTEXT = re.compile(r"^\[(?P<thread>[^\[\]\r\n]{0,200})\][ \t]+")
 _QUEUE = re.compile(r"^\[\[(?P<thread>[^\]\r\n]{1,300})\]\][ \t]+")
+# An application server's [[STATE] thread name]: the thread is the name after its state.
+_STATE_QUEUE = re.compile(r"^\[\[[A-Z][\w-]{0,30}\][ \t]*(?P<thread>[^\[\]\r\n]{1,300})\][ \t]+")
 _BRACES = re.compile(r"^\{(?P<thread>[^}\r\n]{1,200})\}[ \t]+")
 _LOGGER = re.compile(rf"^(?P<component>{_COMPONENT})(?:[ \t]+-[ \t]+|:[ \t]+)")
-_QUEUE_LOGGER = re.compile(rf"^(?P<component>{_COMPONENT})[ \t]+")
+_QUEUE_LOGGER = re.compile(rf"^(?P<component>{_COMPONENT})(?:\[[^\[\]\s]{{0,80}}\])?[ \t]+")
 _DETAIL = re.compile(
     r"(?<!\w)(?:(?P<user>user(?:name)?|uid)|(?P<client_ip>client[_-]?ip|ip)|(?P<session>session(?:[_-]?id)?))"
     r"[ \t]*[=:][ \t]*(?:\"([^\"\r\n]+)\"|'([^'\r\n]+)'|([^\s,;<>\[\]\"']+))", re.I
 )
-_USER_UID = re.compile(r'\buser[ \t]+uid[ \t]+"([^"\r\n]+)"', re.I)
+_USER_UID = re.compile(r'\b(?:user[ \t]+)?uid[ \t]+"([^"\r\n]+)"', re.I)
 _URL = re.compile(r"https?://[^\s<>\"'\]\)]+", re.I)
 # A tracing service's tab-separated rows: time, process (id), thread, area, category, event id, level, message,
 # correlation id; its levels are named words, read by position only.
@@ -89,7 +91,7 @@ def _header(line):
                 break
             context.append(m["thread"])
             prefix = prefix[m.end():]
-        queue = _QUEUE.match(prefix)
+        queue = _QUEUE.match(prefix) or _STATE_QUEUE.match(prefix)
         if queue:
             prefix = prefix[queue.end():]
         if not (queue or context) or not (m := _LEVEL_FIRST.match(prefix) or _BRACKET_ONLY.match(prefix)):

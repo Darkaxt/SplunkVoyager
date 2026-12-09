@@ -126,6 +126,18 @@ class AppTest(unittest.TestCase):
             dict(time="2026-12-09T10:00:02.123Z", level="INFO", component="hostd", user="root"),
         ])
 
+    def test_server_thread_state_and_token_service_context(self):
+        # [[STATE] thread name] LEVEL logger[ctx]: the thread is the name after the state; uid "x" / uid="x" and
+        # IP=x in the message are the user and the client.
+        thread = "ExecuteThread: '{}' for queue: 'app.kernel.Default (self-tuning)'"
+        self.check_fixture("app_token_service.log", [
+            dict(level="INFO", thread=thread.format(12), component="auth.LoginService", user="jdoe",
+                 client_ip="192.0.2.50"),
+            dict(level="INFO", thread=thread.format(3), component="oauth.TokenEndpoint", user="asmith",
+                 client_ip="203.0.113.5", url="https://api.example.org"),
+            dict(level="INFO", thread=thread.format(3), component="oauth.TokenEndpoint", user="asmith"),
+        ])
+
     def test_audit_lookalikes_are_not_read(self):
         for raw in ('{"type":"request","request":{"path":"x"}}', '{"type":"response","auth":{"display_name":"x"}}',
                     "ACTION :[3] 'abc'", "x\ty\tz\tw\tv\tu\tMedium\tmsg\tid"):
