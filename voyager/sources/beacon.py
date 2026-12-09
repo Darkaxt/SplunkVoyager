@@ -1,0 +1,173 @@
+"""The beacon (Release 8.1): one GitHub issue per install whose body the app rewrites every hour with its resource
+use and the state of its areas: Splunk session, profiler, poster, outbox and parser coverage.
+
+Only numbers, fixed words and pseudonyms leave: never real source names, paths, hosts or error texts.
+"""
+from __future__ import annotations
+
+import time
+from pathlib import Path
+
+from voyager.sources.github import PostError
+
+MARKER = "<!-- splunktego:beacon -->"
+TITLE = "Splunktego beacon"
+BAR = 0.8                 # V7: a source is read when its family recognises 80% of its events (owner, 2026-12-09)
+_ROOT = Path(__file__).resolve().parents[2]
+_cpu = {}                                       # the app's CPU seconds at the last beacon, for the average since
+
+
+def version() -> str:
+    try:
+        for line in (_ROOT / "pyproject.toml").read_text(encoding="utf-8").splitlines():
+            if line.startswith("version"):
+                return line.split("=", 1)[1].strip().strip('"')
+    except OSError:
+        pass
+    return "unknown"
+
+
+def resources(data_dir) -> dict:
+    """The app process, the job processes it started, and the machine."""
+    import psutil
+    me = psutil.Process()
+    now, t = time.time(), me.cpu_times()
+    cpu_s = t.user + t.system
+    prev = _cpu.get(me.pid)
+    _cpu[me.pid] = (now, cpu_s)
+    cpu_pct = None
+    if prev and now > prev[0]:
+        cpu_pct = 100 * (cpu_s - prev[1]) / (now - prev[0]) / (psutil.cpu_count() or 1)
+    jobs, jobs_rss = 0, 0
+    for c in me.children(recursive=True):
+        try:
+            jobs_rss += c.memory_info().rss
+            jobs += 1
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
+    vm = psutil.virtual_memory()
+    try:
+        free = psutil.disk_usage(str(data_dir)).free
+    except OSError:
+        free = None
+    return {"app_rss_mb": me.memory_info().rss / 2**20, "app_cpu_pct": cpu_pct, "processes": jobs,
+            "processes_rss_mb": jobs_rss / 2**20, "ram_used_pct": vm.percent,
+            "ram_available_gb": vm.available / 2**30, "cpus": psutil.cpu_count() or 0,
+            "disk_free_gb": None if free is None else free / 2**30}
+
+
+def coverage(store) -> dict:
+    """V7 per source: read (its family recognises at least 80% of the events), under the bar, no family, or a
+    profile without parser metrics (made by a run older than Release 7)."""
+    import json
+    out = {"read": 0, "under": [], "no_family": [], "no_metrics": 0}
+    for ps, raw in store.db.execute("SELECT pseudonym, profile_json FROM profiles WHERE kind='sourcetype'"):
+        try:
+            prof = json.loads(raw)
+        except ValueError:
+            continue
+        fam, fams = prof.get("family"), prof.get("families") or {}
+        if not isinstance(fam, dict) or not fams:
+            out["no_metrics"] += 1
+            continue
+        m = fams.get(fam.get("name")) if fam.get("name") else None
+        if not m:
+            out["no_family"].append(ps)
+            continue
+        n, rec = int(m.get("events") or 0), int(m.get("recognised") or 0)
+        if n and rec >= BAR * n:
+            out["read"] += 1
+        else:
+            out["under"].append((ps, fam.get("name"), round(100 * rec / n) if n else 0))
+    return out
+
+
+def _job(j) -> dict:
+    if not j:
+        return {"status": "never"}
+    return {"status": j.get("status"), "started": j.get("started") or j.get("created"),
+            "finished": j.get("ended")}
+
+
+def snapshot(store, data_dir, profiler=None, poster=None, session=None, stale_parsers=None, now=None) -> dict:
+    from voyager import families
+    queue = {}
+    for (status, n) in store.db.execute("SELECT status, COUNT(*) FROM outbox GROUP BY status"):
+        queue[status] = n
+    reported = store.db.execute("SELECT COUNT(*) FROM reports WHERE issue IS NOT NULL").fetchone()[0]
+    return {"at": now or time.time(), "version": version(), "parsers": families.versions(),
+            "resources": resources(data_dir), "session": session, "profiler": _job(profiler),
+            "poster": _job(poster), "inventory_at": float(store.get_meta("inventory_at") or 0),
+            "stale_parsers": stale_parsers, "queue": queue, "reported": reported, "coverage": coverage(store)}
+
+
+def _num(v, fmt="{:,.0f}"):
+    return "n/a" if v is None else fmt.format(v)
+
+
+def _age(t, now):
+    if not t:
+        return "never"
+    try:
+        s = max(0, now - float(t))
+    except (TypeError, ValueError):
+        return "unknown"
+    return f"{s / 60:.0f} min ago" if s < 7200 else f"{s / 3600:.1f} h ago" if s < 172800 else f"{s / 86400:.0f} days ago"
+
+
+def _yes(v):
+    return "unknown" if v is None else "yes" if v else "no"
+
+
+def render(snap: dict) -> str:
+    now, r, c, q = snap["at"], snap["resources"], snap["coverage"], snap["queue"]
+    total = c["read"] + len(c["under"]) + len(c["no_family"]) + c["no_metrics"]
+    lines = [MARKER, f"## {TITLE}", "",
+             f"Updated {time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime(now))} by Voyager {snap['version']}. "
+             "The app rewrites this issue every hour while posting is on.", "",
+             "### Resources", "", "| Measure | Value |", "| --- | --- |",
+             f"| App memory | {_num(r['app_rss_mb'], '{:,.0f} MB')} |",
+             f"| App CPU, average since the last beacon | {_num(r['app_cpu_pct'], '{:.1f} %')} |",
+             f"| Job processes running | {r['processes']} ({_num(r['processes_rss_mb'])} MB) |",
+             f"| Machine RAM used | {_num(r['ram_used_pct'], '{:.0f} %')} ({_num(r['ram_available_gb'], '{:.1f}')} GB "
+             f"available, {r['cpus']} CPUs) |",
+             f"| Free disk where the data is | {_num(r['disk_free_gb'], '{:.1f} GB')} |", "",
+             "### Areas", "", "| Area | State |", "| --- | --- |",
+             f"| Splunk session | {'active' if snap['session'] else 'none' if snap['session'] is not None else 'unknown'} |"]
+    for name in ("profiler", "poster"):
+        j = snap[name]
+        state = j["status"] if j["status"] == "never" else (
+            f"{j['status']}, started {_age(j['started'], now)}"
+            + (f", finished {_age(j['finished'], now)}" if j.get("finished") else ""))
+        lines.append(f"| {name.capitalize()} | {state} |")
+    lines += [f"| Last inventory | {_age(snap['inventory_at'], now)} |",
+              f"| Parsers changed since the last run | {_yes(snap['stale_parsers'])} |",
+              f"| Outbox | {', '.join(f'{n} {s}' for s, n in sorted(q.items())) or 'empty'} |",
+              f"| Sources with an issue | {snap['reported']} |",
+              f"| Parsers | {', '.join(f'{k} v{v}' for k, v in sorted(snap['parsers'].items()))} |", "",
+              "### Parser coverage (sourcetypes)", "",
+              f"{total} profiled: {c['read']} read (at least {round(BAR * 100)}% of events recognised), "
+              f"{len(c['under'])} under that, {len(c['no_family'])} with no family, "
+              f"{c['no_metrics']} without parser metrics yet."]
+    if c["under"]:
+        lines += ["", "Under the bar: " + ", ".join(f"`{ps}` ({fam} {pct}%)" for ps, fam, pct in sorted(c["under"]))]
+    if c["no_family"]:
+        lines += ["", "No family: " + ", ".join(f"`{ps}`" for ps in sorted(c["no_family"]))]
+    return "\n".join(lines) + "\n"
+
+
+def send(store, gh, body: str, log=None) -> int:
+    """Rewrite this install's beacon issue, making it the first time (or when it was deleted). Returns its number."""
+    log = log or (lambda m: None)
+    number = store.get_meta("beacon_issue")
+    if number:
+        try:
+            gh.edit_issue(int(number), body)
+            return int(number)
+        except PostError as x:
+            if x.status not in (404, 410):
+                raise
+            log(f"beacon issue #{number} is gone; making a new one")
+    number = gh.create_issue(TITLE, body)
+    store.set_meta("beacon_issue", str(number))
+    return number

@@ -203,7 +203,8 @@ class StructureRoutesTest(unittest.TestCase):
         self.assertIn(lst[0]["pseudonym"], page)
         r = c.post(f"/api/sources/outbox/{lst[0]['id']}/discard")
         self.assertEqual(r.status_code, 200)
-        self.assertEqual(c.get(f"/api/sources/outbox/{lst[0]['id']}").get_json()["status"], "discarded")
+        self.assertEqual(c.get(f"/api/sources/outbox/{lst[0]['id']}").status_code, 404)    # it left the queue
+        self.assertEqual(len(c.get("/api/sources/outbox").get_json()["entries"]), 2)
         self.assertEqual(c.get("/api/sources/outbox/99999").status_code, 404)
 
 

@@ -35,7 +35,7 @@
       <tr><th>#</th><th>Source</th><th>Action</th><th>Status</th><th>Reason</th><th>Size</th><th></th></tr>
       {% for e in entries %}
       <tr data-id="{{ e.id }}">
-        <td>{{ e.id }}</td><td><code>{{ e.pseudonym }}</code></td><td>{{ e.action }}</td><td>{{ e.status }}</td>
+        <td>{{ loop.index }}</td><td><code>{{ e.pseudonym }}</code></td><td>{{ e.action }}</td><td>{{ e.status }}</td>
         <td>{{ e.reason }}</td><td>{{ e.size }}</td>
         <td><button data-view="{{ e.id }}" {% if not e.size %}disabled{% endif %}>View</button>
           {% if e.status in ("pending", "blocked", "failed") %}<button class="danger" data-discard="{{ e.id }}">Discard</button>{% endif %}</td>

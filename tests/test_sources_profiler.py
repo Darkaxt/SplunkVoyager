@@ -233,6 +233,37 @@ class ProfilerScheduleTest(unittest.TestCase):
 
     def tick_after(self, hours, versions):
         self.setUp()
+        return self._tick_keeping_jobs(hours, versions)
+
+    def test_tick_discovers_new_sources_daily(self):
+        self.assertIsNone(self.tick_after(23, families.versions()))
+        self.assertTrue(self.tick_after(25, families.versions()))             # not the 7 refresh days
+
+    def test_tick_after_a_parser_update(self):
+        self.assertTrue(self.tick_after(1, {**families.versions(), "http": 0}))
+        self.assertTrue(self.tick_after(1, None))                              # never recorded: before 7.1
+        self.assertIsNone(self.tick_after(1, families.versions()))
+
+    def test_tick_replaces_a_run_started_by_older_parsers(self):
+        """M2: a profiler run started before an update goes on with the code it started with (a job outlives the
+        app's restart), and while it runs no new run can start; the hourly check stops it and starts one."""
+        jobs = Path(self.tmp.name) / "sources" / "jobs"
+        for meta in ({}, {"parser_versions": {**families.versions(), "http": 0}}):
+            with self.subTest(meta=meta):
+                self.setUp()
+                old = self.wb.start_profiler()
+                jf = jobs / old / "job.json"
+                jf.write_text(json.dumps({**json.loads(jf.read_text()), "meta": meta}))
+                new = self._tick_keeping_jobs(1, None)
+                self.assertTrue(new)
+                self.assertNotEqual(new, old)
+                self.assertEqual(json.loads(jf.read_text())["status"], "stopped")
+        self.setUp()
+        cur = self.wb.start_profiler()                                         # started by the current parsers
+        self.assertIsNone(self._tick_keeping_jobs(1, None))
+        self.assertEqual(json.loads((jobs / cur / "job.json").read_text())["status"], "queued")
+
+    def _tick_keeping_jobs(self, hours, versions):
         st = open_sources(Path(self.tmp.name))
         try:
             st.set_meta("inventory_at", str(time.time() - hours * 3600))
@@ -244,15 +275,6 @@ class ProfilerScheduleTest(unittest.TestCase):
         finally:
             st.close()
         return self.wb.profiler_tick(active=True)
-
-    def test_tick_discovers_new_sources_daily(self):
-        self.assertIsNone(self.tick_after(23, families.versions()))
-        self.assertTrue(self.tick_after(25, families.versions()))             # not the 7 refresh days
-
-    def test_tick_after_a_parser_update(self):
-        self.assertTrue(self.tick_after(1, {**families.versions(), "http": 0}))
-        self.assertTrue(self.tick_after(1, None))                              # never recorded: before 7.1
-        self.assertIsNone(self.tick_after(1, families.versions()))
 
     def test_route(self):
         c = self.app.test_client()

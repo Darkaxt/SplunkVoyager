@@ -101,6 +101,9 @@ class H(BaseHTTPRequestHandler):
             issue = STATE["issues"][int(m.group(1))]
             if m.group(2) and STATE["fail_labels"]:
                 return self.reply(STATE["fail_labels"], {"message": "labels failed"})
+            if method == "PATCH" and not m.group(2):
+                issue["body"] = body["body"]
+                return self.reply(200, {"number": issue["number"]})
             if method == "GET" and not m.group(2):
                 return self.reply(200, {"number": issue["number"], "labels": [{"name": n} for n in issue["labels"]]})
             if method == "POST" and m.group(2) and not m.group(3):
@@ -124,3 +127,6 @@ class H(BaseHTTPRequestHandler):
 
     def do_DELETE(self):
         self.handle_any("DELETE")
+
+    def do_PATCH(self):
+        self.handle_any("PATCH")

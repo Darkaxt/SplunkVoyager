@@ -113,7 +113,7 @@ class SecondaryLimitTest(_GitHubServer):
         sleeps = []
         gh = github.GitHub("owner/shapes", TOKEN, base=self.gh_base, sleep=sleeps.append)
         self.assertEqual(github.post_pending(st, gh, pause_s=0)["posted"], 1)
-        self.assertEqual(st.entry(eid)["status"], "posted")
+        self.assertIsNone(st.entry(eid))                                    # posted: it left the queue
         self.assertIn(60, sleeps)
 
 

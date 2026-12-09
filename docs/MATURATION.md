@@ -444,10 +444,12 @@ XML; syslog relays that wrap any of these; two CSV exports; one source with no e
   component, thread or message. The family is the last one tried for the choice: when another family reads at
   least as many events, the other one is chosen (a web server's error log is http if http reads it).
 - **V7** Every reported source accounted for. After the next automatic profile run (M1/M2), each source issue's
-  latest metrics show a family that recognises at least 50% of its events, or the issue says why none can (no
+  latest metrics show a family that recognises at least 80% of its events, or the issue says why none can (no
   events; no structure a parser can use, with the templates as the evidence). An issue whose source is read is
   labelled with its family (M3); one that cannot be is answered with the reason. The issues are reviewed against
-  their metrics and the parsers fixed from them until this holds.
+  their metrics and the parsers fixed from them until this holds. (Owner, 2026-12-09: "normally the tendency is
+  towards 80%"; the bar was 50%. Family detection keeps its 50% threshold: it only chooses which parser reads a
+  source, so a source read 50-79% keeps its family label and counts as under the bar.)
 - **V8** Integration: family facts in graph.db (the L2 deferral). A transform window adds the facts of every event a
   family recognises, with the family as parser and its version, the event's redacted excerpt and time, folded like
   the other facts (one row per relation). Kinds outside graph.db's are mapped: service to account, object to file;
@@ -1070,3 +1072,30 @@ choice, graph facts) and `tests/test_families_cost.py` (V9).
 - Full suite (pipeline gate, at 0b528bf): 697 passed, 1 869 subtests.
 - Refactoring assessment: one envelope reader, one `extra_pairs` hook for readings outside the key pairs, one
   guard in `Metrics.add`. No consolidation stage is needed.
+
+### Stage 10.2 field fix (2026-12-09, Release 8.1)
+
+After Release 8, new shape issues arrived without a "Parser metrics" section: the owner's profiler run had started
+before Release 7 and went on with that code (jobs outlive the app's restart), and while it ran `profiler_tick`
+could not start a run with the new parsers, so M2 never re-profiled. Fix: profiler jobs record the parser versions
+they read with; the tick stops a busy run started by other versions (or by a release that did not record them) and
+starts a new one (`test_tick_replaces_a_run_started_by_older_parsers`, seen failing first). Ruling: the first tick
+comes five minutes after start instead of an hour, so an update's re-profile starts soon; the thread loop in
+`run.py` has no test harness, so this timing is not covered by a test. Cost if wrong: a restart loop would start a
+profiler check every five minutes; the check is cheap and the run itself is single.
+
+Owner's ruling (2026-12-09): "the queue should clean after every finished task... it is a queue not a ledger". The
+outbox held every entry ever made (the page showed entry #260 after a day of re-profiles). Fix: `sources.db` schema 2
+keeps each source's issue and posted/discarded dates in a `reports` table; a posted or discarded entry is deleted from
+the outbox, which holds only pending, failed and blocked entries; the page numbers rows by position. Opening a
+schema 1 database moves the issue numbers to `reports` and drops the finished rows in one transaction (U1:
+`test_v1_database_migrated`). Tests: `tests/test_sources_queue.py`, seen failing first.
+
+Owner's request (2026-12-09): a "beaconing" issue the program updates periodically with its resource usage and the
+status of its areas. `voyager/sources/beacon.py` builds the body (numbers, fixed words and pseudonyms only) and
+rewrites one issue per install (`GitHub.edit_issue`, its number in the store's meta; remade when deleted);
+`workbench.beacon_tick` sends it while posting is on, from a `run.py` thread five minutes after start and then
+hourly. Tests: `tests/test_sources_beacon.py`. Process note: `beacon.py` was drafted before its tests; it was moved
+out of the tree, the tests were seen failing without it (and failing on the missing `edit_issue`, `beacon_tick` and
+job end time), then restored. Ruling: the beacon goes to the shapes repository with the reports rather than a
+separate one, since it carries the same kind of data and uses the same token. Cost if wrong: one more issue there.

@@ -151,6 +151,9 @@ class GitHub:
     def create_issue(self, title: str, body: str) -> int:
         return int(self._call("POST", f"/repos/{self.repo}/issues", json={"title": title, "body": body})["number"])
 
+    def edit_issue(self, number: int, body: str):
+        self._call("PATCH", f"/repos/{self.repo}/issues/{int(number)}", json={"body": body})
+
     def labels(self, number: int) -> list:
         return [str(x.get("name")) for x in (self._call("GET", f"/repos/{self.repo}/issues/{int(number)}") or {})
                 .get("labels") or [] if isinstance(x, dict)]
