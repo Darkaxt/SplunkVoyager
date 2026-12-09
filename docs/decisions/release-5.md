@@ -57,3 +57,8 @@ Fixes for shapes issue 1 (reported from the field) and the three minors deferred
 5.1: fixed minor: a one-off stage dropped when os.replace meets a reader's handle — one retry after 50 ms — test_progress::test_a_stage_survives_one_refused_replace RED→GREEN
 5.1: fixed minor: needless noqa and doubled blank lines removed (ruff clean; the noqa in mapper_store and pivot_graph stay, they are needed); the `saved ={` spacing was already gone.
 
+5.1: Final review: fresh reviewer (a815683..bbb43d8): 0 critical, 0 important, 7 minor.
+5.1: minor (deferred): github._reason and issue_numbers trust GitHub's JSON shape (a non-list `errors` or a row without `number` would raise outside PostError and end that posting run).
+5.1: minor (deferred): a very short proxy user/password masked in a reason mangles the reason text; URL-encoded secrets are not masked (GitHub does not echo them).
+5.1: minor (deferred): test gaps: listing page numbers / exactly 100 issues, the `known` sync on the deleted-issue and create paths, a failing listing, proxy secrets in 422 reasons, the csv.Error branch (a field over 131072 chars), needs_session after the search step.
+5.1: minor (deferred): mock_github has a duplicate issues-path match and does not cap per_page.
