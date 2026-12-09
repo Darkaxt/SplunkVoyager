@@ -1,0 +1,13 @@
+src=192.0.2.1 dst=198.51.100.1 spt=41001 dpt=443 proto=6 act=accept polid=42
+hn=fw.example.org src=192.0.2.2 dst=198.51.100.1 spt=41002 svc=53 proto=17 rnm=allow-dns act=accept
+host=dns.example.org message=query src=192.0.2.3 spt=41003 qt=A dest=198.51.100.1
+source-address="192.0.2.4" destination-address="198.51.100.1" source-port="41004" destination-port="443" protocol-id="6" policy-name="allow-web" username="jdoe"
+src=192.0.2.5 dst=198.51.100.1 spt=41005 deviceAction=allowed suser=jdoe
+peer connection accepted; fd=9, client=[2001:db8::6]:41006, local=198.51.100.1:443
+connection received: from 192.0.2.7[41007] to 198.51.100.1[443] (320 bytes)
+connection denied from 192.0.2.8:41008 to 198.51.100.1:443
+connection allowed src 192.0.2.9 sport 41009 dst 198.51.100.1 dport 443
+peer IP 192.0.2.10 is in example zone is allowed
+packet 192.0.2.11[41011] to 198.51.100.1[443] (17 bytes)
+connection from 2001:db8::12 to 2001:db8::1
+{"src":"192.0.2.13","domain":"example.org","request_count":15,"threat_object_type":"domain","risk_score":42}

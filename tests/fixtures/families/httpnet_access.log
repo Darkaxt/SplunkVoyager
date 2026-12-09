@@ -1,0 +1,10 @@
+web.example.org 192.0.2.1 - jdoe [08/Dec/2026:10:00:01 +0000] "GET /store?q=1 HTTP/1.1" 200 512 "-" "ExampleClient/1.0" 12
+edge.example.org;198.51.100.2 - - [08/Dec/2026:10:00:02 +0000] "POST /store HTTP/2.0" 201 213 45 "ExampleClient/1.0"
+203.0.113.8, 198.51.100.8 192.0.2.3 - - [08/Dec/2026:10:00:03 +0000] "HEAD /store HTTP/1.1" 204 0
+192.0.2.4 - - edge.example.org [08/Dec/2026:10:00:04 +0000] vhost[web.example.org] 0.015 "GET /store HTTP/1.1" 200 42
+1765255200.123 42 192.0.2.5 TCP_MISS/200 151 GET https://example.org/store?q=2 jdoe DIRECT/198.51.100.3 text/html
+2026-12-08 10:00:06 198.51.100.3 GET /store q=3 443 jdoe 192.0.2.6 ExampleClient/1.0 - 200 0 0 34 512 128 -
+2026-12-08	10:00:07	0.015	192.0.2.7	-	200	714	-	GET	/store	ExampleClient/1.0
+{"remoteAddress":"192.0.2.8","requestMethod":"GET","requestUri":"/store","responseStatus":200,"bytes":618}
+rt=1765255200 c_ip=192.0.2.9 method=POST r_path=/store hh=web.example.org status=201 sc_B=777
+{"remote_addr":"192.0.2.10","request":"GET /store?q=4 HTTP/1.1","status":200,"bytes":81}
