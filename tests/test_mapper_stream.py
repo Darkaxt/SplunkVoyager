@@ -246,6 +246,45 @@ class AuthTest(unittest.TestCase):
         self.assertEqual([e["kind"] for e in attack_map._auth_events(old_nd)], ["x"])
 
 
+class LegacyResumeTest(unittest.TestCase):
+    def test_unfinished_earlier_pull_is_finished_where_it_is(self):
+        """Review I2 (W8): a pull an earlier version left unfinished keeps the windows it has and is finished
+        the way it was started (part files), not deleted and pulled again."""
+        import argparse
+        import unittest.mock
+        import pivot_graph as pg
+        from voyager import pull
+        with tempfile.TemporaryDirectory() as d:
+            case = Path(d, "case")
+            legacy_case(case)
+            out = case / "seeds" / "03_a2" / "raw" / "net__fw_traffic"
+            (out / "node.json").unlink()
+            (out / "manifest.json").write_text(json.dumps({"query": "q", "format": "jsonl", "windows": [
+                {"n": 1, "state": "done"}, {"n": 2, "state": "pending"}]}))
+            before = (out / "part-0001.jsonl").read_bytes()
+            calls = []
+
+            class FakeSe:
+                PAGE_SIZE = 50000
+
+                @staticmethod
+                def run(ns, sp, sink=None):
+                    calls.append((ns, sink))
+                    (Path(ns.out_dir) / "part-0002.jsonl").write_text("")
+
+            args = argparse.Namespace(dry_run=False, case=str(case), app=None, max_jobs=2, poll=1)
+            with unittest.mock.patch.object(pg, "exporter", lambda a: (FakeSe, None)), \
+                    unittest.mock.patch.object(pull, "run_pull", side_effect=AssertionError("pulled again")):
+                rc = pg.run_export(args, "q", out, "-7d", "now", None, "jsonl", [], windows=[(1, 2)],
+                                   sink=lambda: self.fail("no sink for an earlier version's pull"))
+            self.assertEqual(rc, 0)
+            self.assertEqual((out / "part-0001.jsonl").read_bytes(), before)
+            self.assertEqual(len(calls), 1)
+            ns, sink = calls[0]
+            self.assertIsNone(sink)
+            self.assertEqual((ns.out_dir, ns.query, ns.windows), (str(out), "q", [(1, 2)]))
+
+
 class MockRunTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

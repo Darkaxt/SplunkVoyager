@@ -179,9 +179,24 @@ def run_export(args, query, out_dir, earliest, latest, chunk, fmt, masks=(), win
         if ms.legacy_done(out_dir):
             print("    (pulled by an earlier version: its events are read where they are)", flush=True)
             return 0
-        print("    (an earlier version's unfinished pull: starting it again)", flush=True)
-        shutil.rmtree(out_dir, ignore_errors=True)
-        ms.drop(args.case, ms.run_of(args.case, out_dir))
+        se, sp = exporter(args)
+        if not stale_pull(out_dir, query, masks, fmt):
+            # finished the way it was started (part files, read once when done): its windows are kept (W8)
+            print("    (an earlier version's unfinished pull: finishing it as it was started)", flush=True)
+            ns = argparse.Namespace(query=query, out_dir=str(out_dir), earliest=earliest, latest=latest, chunk=chunk,
+                                    format=fmt, app=args.app, max_jobs=args.max_jobs, max_attempts=4,
+                                    accept_incomplete=False, retry_failed=True, keep_jobs=False, merge=False,
+                                    page_size=se.PAGE_SIZE, poll=int(args.poll or 15), job_ttl=3 * 86400,
+                                    search_level="fast", mask=[v for sec in masks for _, v in variants(sec)],
+                                    windows=windows)
+            try:
+                se.run(ns, sp)
+                return 0
+            except SystemExit as e:
+                if isinstance(e.code, int) or e.code is None:
+                    return e.code or 0
+                print(f"    export stopped: {e.code}", flush=True)
+                return 1
     se, sp = exporter(args)
     if stale_pull(out_dir, query, masks, fmt):
         print(f"    (the unfinished pull in this folder used another query or format: starting it again)", flush=True)
