@@ -8,7 +8,6 @@ import re
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -106,15 +105,16 @@ class JobTest(unittest.TestCase):
 
     def test_runner_failure_reaches_the_job_log(self):
         """A runner that cannot start the job (here: a job from a newer Voyager) says why in the job's log."""
+        import subprocess as sp
+        from unittest import mock
         from app.services import workbench as wb
         self.job([], version=99)
-        wb._spawn(self.jd)
-        log = self.jd / "log.txt"
-        for _ in range(200):
-            if log.is_file() and "newer Voyager" in log.read_text(encoding="utf-8", errors="replace"):
-                break
-            time.sleep(0.1)
-        self.assertIn("newer Voyager", log.read_text(encoding="utf-8", errors="replace"))
+        started, real = [], sp.Popen
+        with mock.patch.object(wb.subprocess, "Popen", lambda *a, **k: started.append(real(*a, **k)) or started[-1]):
+            wb._spawn(self.jd)
+        self.assertEqual(len(started), 1)
+        started[0].wait(timeout=120)   # the runner holds log.txt open until it exits; the temp folder goes after it
+        self.assertIn("newer Voyager", (self.jd / "log.txt").read_text(encoding="utf-8", errors="replace"))
 
 
 class PackagingTest(unittest.TestCase):
