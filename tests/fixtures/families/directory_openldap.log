@@ -1,0 +1,8 @@
+conn=54 fd=11 ACCEPT from IP=[2001:db8::10]:57890 (IP=[2001:db8::11]:389)
+conn=54 fd=11 connection from 192.0.2.10 to 198.51.100.11
+conn=54 op=0 BIND dn=uid=asmith,dc=example,dc=org method=128
+conn=54 op=1 SEARCH RESULT tag=101 err=0 nentries=0 etime=0.005
+conn=54 op=2 operation=SRCH base="dc=example,dc=org" scope=2 filter="(uid=*)" attrs="uid mail"
+conn=54 op=3 MOD dn="uid=asmith,dc=example,dc=org"
+conn=54 op=4 UNBIND
+conn=54 op=5 result=49
