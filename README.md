@@ -267,6 +267,30 @@ with the new range. Each script has `--help`. The command-line tools use the def
 (`data/settings.json`), or `--base`/`--locale`/`--app`; the environment variables `SPLUNK_BASE`, `SPLUNK_LOCALE`,
 `SPLUNK_APP` and `SPLUNK_COOKIE` override the default instance.
 
+### Environment variables
+
+Voyager reads these and no others (`voyager_settings.ENV`). None is needed; settings made on the
+Settings page are the usual way.
+
+| Variable | Default | What it does |
+| --- | --- | --- |
+| `SPLUNK_BASE` |  | Splunk web address; overrides the default instance's |
+| `SPLUNK_LOCALE` |  | Splunk web locale (en-US); overrides the default instance's |
+| `SPLUNK_APP` |  | Splunk app the searches run in; overrides the default instance's |
+| `SPLUNK_COOKIE` |  | a Cookie header for splunk_export.py, used before any other session source |
+| `VOYAGER_URL` |  | the address the exporters reach Voyager at; overrides the voyager_url setting |
+| `VOYAGER_HOST` | 127.0.0.1 | the address run.py listens on |
+| `VOYAGER_PORT` | 8080 | the port run.py listens on |
+| `VOYAGER_DEBUG` |  | 1 runs the web app in Flask debug mode |
+| `SECRET_KEY` |  | the web app's session key; a random one per start when unset |
+| `VOYAGER_CHILD` |  | set to 1 by run.py's supervisor for the server process it restarts after updates |
+| `SPLUNKVOYAGER_DEBUG` | false | true logs every Splunk request and answer (run.py --debug sets it) |
+| `SPLUNKVOYAGER_STANDALONE` | false | true runs the terminal monitor without the web app |
+| `VOYAGER_MERGE_BUCKET_ROWS` | 300000 | export rows per on-disk bucket when merging an older network export |
+| `VOYAGER_ANALYSIS_MEMORY_GB` |  | memory budget of a network analysis (default a quarter of the RAM) |
+| `VOYAGER_ANALYSIS_WORKERS` |  | parallel analysis workers (default half the cores, at most 6) |
+| `VOYAGER_REPORT_UNITS` |  | work units per HTML report slice of a network analysis |
+
 ## Where things are
 
 | Path | Contents |

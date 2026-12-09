@@ -45,13 +45,9 @@ from urllib.parse import urlparse, parse_qs, quote
 import requests
 
 HERE = Path(__file__).resolve().parent
-try:  # shared with the Voyager web app (data/settings.json); environment variables win there too
-    sys.path.insert(0, str(HERE))
-    import voyager_settings as _vs
-    SETTINGS = _vs.load()
-except Exception:
-    SETTINGS = {"splunk_base": os.environ.get("SPLUNK_BASE", ""), "splunk_locale": os.environ.get("SPLUNK_LOCALE", "en-US"),
-                "splunk_app": os.environ.get("SPLUNK_APP", ""), "voyager_url": os.environ.get("VOYAGER_URL", "http://localhost:8080")}
+sys.path.insert(0, str(HERE))
+import voyager_settings as _vs  # noqa: E402  (shared with the Voyager web app; environment variables win there too)
+SETTINGS = _vs.load()
 DEFAULT_BASE = SETTINGS["splunk_base"]
 DEFAULT_LOCALE = SETTINGS["splunk_locale"]
 PAGE_SIZE = 50000  # Splunk's default [restapi] maxresultrows; larger pages get truncated server-side
@@ -99,7 +95,7 @@ def cookies_from_db(db_path, host, quiet=False):
 
 def find_cookies(path_or_none, db_or_none, host, quiet=False):
     """Return a Cookie header string, or None if no source has one."""
-    env = os.environ.get("SPLUNK_COOKIE")
+    env = _vs.env("SPLUNK_COOKIE")
     if env:
         return env.strip()
 

@@ -6,7 +6,7 @@ import os
 from datetime import datetime
 from app.utils.debug import log_request, get_session
 
-from voyager_settings import splunk_url, use_instance
+from voyager_settings import env, splunk_url, use_instance
 from app.config import (
     BEACON_INTERVAL, 
     COOKIE_DIR,
@@ -19,7 +19,7 @@ from cookie_crypt import PREFIX, ENCRYPTS, owner_only, protect
 active_beacons = {}
 
 # Check if debug mode is enabled
-DEBUG_ENABLED = os.environ.get('SPLUNKVOYAGER_DEBUG', 'false').lower() == 'true'
+DEBUG_ENABLED = (env('SPLUNKVOYAGER_DEBUG') or '').lower() == 'true'
 
 def cookies_to_header(cookies):
     """Convert cookies dict to header string"""

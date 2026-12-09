@@ -35,6 +35,7 @@ from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 
+import voyager_settings
 from voyager import common
 
 FIELDS = ("site", "uri_path", "uri_query", "src", "status", "action")
@@ -123,7 +124,7 @@ def _utc(t):
     return datetime.fromtimestamp(t, timezone.utc).strftime("%Y-%m-%d %H:%M:%S") if t is not None else None
 
 
-MERGE_BUCKET_ROWS = int(os.environ.get("VOYAGER_MERGE_BUCKET_ROWS", 300_000))       # export rows per on-disk bucket when merging; bounds each worker's memory
+MERGE_BUCKET_ROWS = int(voyager_settings.env("VOYAGER_MERGE_BUCKET_ROWS"))       # export rows per on-disk bucket when merging; bounds each worker's memory
 
 
 def _new_group():
@@ -516,7 +517,7 @@ def memory_plan():
         total = psutil.virtual_memory().total
     except Exception:
         pass
-    env = os.environ.get("VOYAGER_ANALYSIS_MEMORY_GB")
+    env = voyager_settings.env("VOYAGER_ANALYSIS_MEMORY_GB")
     budget = int(float(env) * 2**30) if env else int((total or 16 * 2**30) * 0.25)
     limit = min(budget * 2, int((total or budget * 4) * 0.6)) if total else budget * 2
     return budget, max(limit, budget, 2**30)        # never below 1 GB: a Python process alone takes some
@@ -963,7 +964,7 @@ def _run_slices(pa, sdir, todo, k, budget, limit, log):
     gb = lambda b: f"{b / 2**30:,.1f} GB"
     BASE = 120 * 2**20
     cores = os.cpu_count() or 2
-    wmax = int(os.environ.get("VOYAGER_ANALYSIS_WORKERS") or max(1, min(6, cores // 2)))
+    wmax = int(voyager_settings.env("VOYAGER_ANALYSIS_WORKERS") or max(1, min(6, cores // 2)))
     combined = budget * 2
     sizes = {i: (sdir / f"s{i:04d}.jsonl").stat().st_size for i in todo}
     rate = []                                       # measured peak bytes per byte of requests
@@ -1448,7 +1449,7 @@ def view(analysis, out=None, budget=None, compress=True, log=None, workers=None)
     if not src.is_file() and Path(str(src) + ".gz").is_file():
         src = Path(str(src) + ".gz")
     out = Path(out) if out else _view_name(src)
-    budget = int(budget or os.environ.get("VOYAGER_REPORT_UNITS") or REPORT_UNITS)
+    budget = int(budget or voyager_settings.env("VOYAGER_REPORT_UNITS") or REPORT_UNITS)
     attack = set(_rb().ATTACK)
     size = src.stat().st_size
     t0 = time.time()

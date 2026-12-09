@@ -42,12 +42,8 @@ import exportfiles  # noqa: E402  (export folders: part files or export.zip)
 from htmlsafe import json_for_script  # noqa: E402
 from voyager import common  # noqa: E402
 from voyager.common import spl_quote  # noqa: E402,F401
-try:  # shared with the Voyager web app (data/settings.json)
-    import voyager_settings as _vs
-    SETTINGS = _vs.load()
-except Exception:
-    SETTINGS = {"splunk_base": os.environ.get("SPLUNK_BASE", ""), "splunk_locale": os.environ.get("SPLUNK_LOCALE", "en-US"),
-                "splunk_app": os.environ.get("SPLUNK_APP", "")}
+import voyager_settings as _vs  # noqa: E402  (shared with the Voyager web app: data/settings.json)
+SETTINGS = _vs.load()
 EXPORTER = HERE / "splunk_export.py"
 BIN = 3600  # base bin: 1 hour
 

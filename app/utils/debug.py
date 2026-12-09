@@ -7,6 +7,8 @@ import requests
 from urllib.parse import urlparse
 import traceback
 
+from voyager_settings import env
+
 # Configure logging
 logger = logging.getLogger('splunkvoyager.debug')
 
@@ -16,7 +18,7 @@ DEBUG_DIR = os.path.join(BASE_DIR, 'debug')
 os.makedirs(DEBUG_DIR, exist_ok=True)
 
 # Check if debug mode is enabled
-DEBUG_ENABLED = os.environ.get('SPLUNKVOYAGER_DEBUG', 'false').lower() == 'true'
+DEBUG_ENABLED = (env('SPLUNKVOYAGER_DEBUG') or '').lower() == 'true'
 
 def log_request(url, method, headers=None, params=None, data=None, response=None, error=None):
     """

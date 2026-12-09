@@ -43,6 +43,33 @@ DEFAULTS = {
     "shape_key_words": "",      # the owner's extra generic key words for the anonymiser
 }
 INSTANCE_DEFAULTS = {"name": "", "base": "", "locale": "en-US", "app": ""}
+
+# Every environment variable Voyager reads (A3): name -> (default, what it does). Read them with env(); the README
+# lists them all.
+ENV = {
+    "SPLUNK_BASE": (None, "Splunk web address; overrides the default instance's"),
+    "SPLUNK_LOCALE": (None, "Splunk web locale (en-US); overrides the default instance's"),
+    "SPLUNK_APP": (None, "Splunk app the searches run in; overrides the default instance's"),
+    "SPLUNK_COOKIE": (None, "a Cookie header for splunk_export.py, used before any other session source"),
+    "VOYAGER_URL": (None, "the address the exporters reach Voyager at; overrides the voyager_url setting"),
+    "VOYAGER_HOST": ("127.0.0.1", "the address run.py listens on"),
+    "VOYAGER_PORT": ("8080", "the port run.py listens on"),
+    "VOYAGER_DEBUG": (None, "1 runs the web app in Flask debug mode"),
+    "SECRET_KEY": (None, "the web app's session key; a random one per start when unset"),
+    "VOYAGER_CHILD": (None, "set to 1 by run.py's supervisor for the server process it restarts after updates"),
+    "SPLUNKVOYAGER_DEBUG": ("false", "true logs every Splunk request and answer (run.py --debug sets it)"),
+    "SPLUNKVOYAGER_STANDALONE": ("false", "true runs the terminal monitor without the web app"),
+    "VOYAGER_MERGE_BUCKET_ROWS": ("300000", "export rows per on-disk bucket when merging an older network export"),
+    "VOYAGER_ANALYSIS_MEMORY_GB": (None, "memory budget of a network analysis (default a quarter of the RAM)"),
+    "VOYAGER_ANALYSIS_WORKERS": (None, "parallel analysis workers (default half the cores, at most 6)"),
+    "VOYAGER_REPORT_UNITS": (None, "work units per HTML report slice of a network analysis"),
+}
+
+
+def env(name):
+    """An environment variable Voyager reads, or its default; a name not in ENV is a bug (KeyError)."""
+    default = ENV[name][0]
+    return os.environ.get(name, default)
 _current = contextvars.ContextVar("voyager_splunk_instance", default=None)
 
 
@@ -85,15 +112,15 @@ def load():
     names = [i["name"] for i in insts]
     if s["default_instance"] not in names:
         s["default_instance"] = names[0] if names else ""
-    if os.environ.get("VOYAGER_URL"):
-        s["voyager_url"] = os.environ["VOYAGER_URL"]
+    if env("VOYAGER_URL"):
+        s["voyager_url"] = env("VOYAGER_URL")
     d = dict(next((i for i in insts if i["name"] == s["default_instance"]), INSTANCE_DEFAULTS))
-    if os.environ.get("SPLUNK_BASE"):
-        d.update(base=os.environ["SPLUNK_BASE"].rstrip("/"), name=d["name"] or host_of(os.environ["SPLUNK_BASE"]))
-    if os.environ.get("SPLUNK_LOCALE"):
-        d["locale"] = os.environ["SPLUNK_LOCALE"]
-    if os.environ.get("SPLUNK_APP"):
-        d["app"] = os.environ["SPLUNK_APP"]
+    if env("SPLUNK_BASE"):
+        d.update(base=env("SPLUNK_BASE").rstrip("/"), name=d["name"] or host_of(env("SPLUNK_BASE")))
+    if env("SPLUNK_LOCALE"):
+        d["locale"] = env("SPLUNK_LOCALE")
+    if env("SPLUNK_APP"):
+        d["app"] = env("SPLUNK_APP")
     s["default"] = d
     if s.get("blocklist") is None:
         import blocklist

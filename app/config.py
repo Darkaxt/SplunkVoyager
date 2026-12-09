@@ -1,4 +1,6 @@
 import os
+
+from voyager_settings import env
 import logging
 from pathlib import Path
 
@@ -25,11 +27,11 @@ BEACON_INTERVAL = 240  # keep-alive request per session every 4 minutes (Splunk 
 SESSION_TIMEOUT = 3600  # 1 hour - for when a session is considered stale
 
 # Flask settings
-DEBUG = os.environ.get('VOYAGER_DEBUG') == '1'
-SECRET_KEY = os.environ.get('SECRET_KEY') or os.urandom(24).hex()
+DEBUG = env('VOYAGER_DEBUG') == '1'
+SECRET_KEY = env('SECRET_KEY') or os.urandom(24).hex()
 # Local only by default: this app holds your Splunk session. VOYAGER_HOST=0.0.0.0 exposes it on the network.
-HOST = os.environ.get('VOYAGER_HOST', '127.0.0.1')
-PORT = int(os.environ.get('VOYAGER_PORT', 8080))
+HOST = env('VOYAGER_HOST')
+PORT = int(env('VOYAGER_PORT'))
 
 # Logging configuration
 LOG_FILE = os.path.join(LOG_DIR, 'splunkvoyager.log')

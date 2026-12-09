@@ -7,6 +7,8 @@ import sys
 import logging
 from pathlib import Path
 
+from voyager_settings import env
+
 # Create logger
 log = logging.getLogger('splunkvoyager-monitor')
 
@@ -70,7 +72,7 @@ def truncate_text(text, max_length):
     return text[:max_length-3] + "..."
 
 # Check if running in standalone mode
-STANDALONE_MODE = os.environ.get('SPLUNKVOYAGER_STANDALONE', 'false').lower() == 'true'
+STANDALONE_MODE = (env('SPLUNKVOYAGER_STANDALONE') or '').lower() == 'true'
 
 # Color definitions
 COLOR_GREEN = 1

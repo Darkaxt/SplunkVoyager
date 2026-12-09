@@ -9,6 +9,8 @@ import time
 import logging
 from pathlib import Path
 from waitress import serve
+
+import voyager_settings
 from app import create_app, LOOPBACK_HOSTS
 from app.config import HOST, PORT, DEBUG, logger, DB_PATH, log_to_file
 
@@ -278,7 +280,7 @@ def start_application(open_browser=True):
         import voyager_settings
         s = voyager_settings.load()
         updater.restart_hook = request_restart
-        if os.environ.get("VOYAGER_CHILD") == "1":      # only under the supervisor, which does the restart
+        if voyager_settings.env("VOYAGER_CHILD") == "1":      # only under the supervisor, which does the restart
             threading.Thread(target=updater.loop, daemon=True, name="updater",
                              args=(request_restart, logger.info, s.get("auto_update", "apply"),
                                    s.get("update_interval", 30))).start()
@@ -363,7 +365,7 @@ def main():
         os.environ['SPLUNKVOYAGER_DB'] = str(DB_PATH)
         
         # Start the application with terminal UI
-        if os.environ.get("VOYAGER_CHILD") != "1" and not args.no_supervisor:
+        if voyager_settings.env("VOYAGER_CHILD") != "1" and not args.no_supervisor:
             sys.exit(supervise(sys.argv[1:]))
         start_application(open_browser=not args.no_browser)
         if RESTART.is_set():
