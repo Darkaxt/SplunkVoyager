@@ -136,6 +136,10 @@ class AppTest(unittest.TestCase):
             dict(level="INFO", thread=thread.format(3), component="oauth.TokenEndpoint", user="asmith",
                  client_ip="203.0.113.5", url="https://api.example.org"),
             dict(level="INFO", thread=thread.format(3), component="oauth.TokenEndpoint", user="asmith"),
+            # Diagnostic context before the server thread: the first plain context is the thread, the address
+            # the user.
+            dict(level="INFO", thread="req-7f3a", user="jdoe@example.org", component="svc.FormHandler",
+                 url="https://example.org/x"),
         ])
 
     def test_audit_lookalikes_are_not_read(self):
