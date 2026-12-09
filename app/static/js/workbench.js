@@ -94,7 +94,7 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
         try {
           await api('/api/settings', {source_repo: $('#sr-repo').value, posting_enabled: $('#sr-post').checked,
             coverage_target: $('#sr-cov').value, profile_refresh_days: $('#sr-days').value,
-            shape_key_words: $('#sr-words').value, proxy_url: $('#sr-proxy').value, proxy_user: $('#sr-puser').value});
+            shape_key_words: $('#sr-words').value, source_families: $('#sr-families').value, proxy_url: $('#sr-proxy').value, proxy_user: $('#sr-puser').value});
           srMsg('Saved.');
         } catch (e) { srMsg(e.message); }
       };

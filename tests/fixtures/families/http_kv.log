@@ -1,0 +1,5 @@
+time="2026-12-08T10:00:01Z" c_ip=203.0.113.7 user=jdoe method=GET r_host=shop.example.com uri=https://shop.example.com/cart?id=4 status=200 cs_B=412 sc_B=5120 ua="Mozilla/5.0 (Windows NT 10.0)" referrer=https://shop.example.com/ s_action=OBSERVED x_tag=alpha
+time="2026-12-08T10:00:02Z" c_ip=203.0.113.8 user=asmith method=POST r_host=shop.example.com uri=https://shop.example.com/login status=302 cs_B=733 sc_B=211 ua="Mozilla/5.0 (X11; Linux)" referrer=https://shop.example.com/cart s_action=ALLOWED x_tag=beta
+time="2026-12-08T10:00:03Z" c_ip=198.51.100.9 user=- method=GET r_host=api.example.net uri=https://api.example.net/v1/items status=404 cs_B=301 sc_B=97 ua="curl/8.4.0" referrer=- s_action=OBSERVED x_tag=alpha
+time="2026-12-08T10:00:04Z" c_ip=203.0.113.7 user=jdoe method=GET r_host=shop.example.com uri=https://shop.example.com/search?q=1%27%20or%201=1 status=500 cs_B=388 sc_B=81233 ua="sqlmap/1.7" referrer=- s_action=OBSERVED x_tag=gamma
+time="2026-12-08T10:00:05Z" note="cache warm" level=info

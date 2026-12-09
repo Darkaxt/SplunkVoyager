@@ -1137,7 +1137,8 @@ def start_structure(slug):
     post = post_args(s)
     steps = [{"name": "Analyse log structure",
               "argv": [PY, "-m", "voyager.sources.structure_job", "--inv", str(d),
-                       "--data-dir", str(sources_data_dir()), f"--key-words={words}", *post]}]
+                       "--data-dir", str(sources_data_dir()), f"--key-words={words}",
+                       f"--families={s.get('source_families') or ''}", *post]}]
     jid = _new_job(d, "structure", "Analyse log structure" + ("" if post else " (nothing is sent)"), steps,
                    lock="structure")
     _spawn(d / "jobs" / jid)
@@ -1196,6 +1197,7 @@ def start_profiler():
     argv = [PY, "-m", "voyager.sources.profiler", "--data-dir", str(sources_data_dir()),
             "--inv-root", str(INV_ROOT), "--quota-mb", str(int(s.get("splunk_quota_mb") or 0)),
             "--refresh-days", str(s.get("profile_refresh_days") or PROFILE_REFRESH_DAYS), f"--key-words={s.get('shape_key_words') or ''}",
+            f"--families={s.get('source_families') or ''}",
             "--base", inst["base"], "--locale", inst.get("locale") or "en-US", *post_args(s)]
     if inst.get("app"):
         argv += ["--app", inst["app"]]

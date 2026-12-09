@@ -347,6 +347,49 @@ key=value fixture's sample keeps its keys and `=` with values as shapes; a free-
 keeps its generic words; a structural key seen in 10+ events is in the clear, one seen in 2 is not; no "Splunk says";
 an old profile is profiled again; full suite green.
 
+### L: source families, parsers that measure themselves, detections (owner, 2026-12-09)
+Owner: "implement heuristics for each source type, then the parser and within the parser you can implement a
+metrics generator to update the issue and give you more feedback", and "heuristics to detect the source type: http
+log, active directory...". The detection target is the usual web-to-directory chain: a web application taken over
+(RCE or SQL injection) leaks credentials or runs as its service account, which then reads many accounts from Active
+Directory. The sanitising of what is posted stays best effort (owner, 2026-12-09); issues can be trimmed by hand.
+- **L1** Family detection. Each profiled source is scored against source families from its profile only (format,
+  key names, value shapes, line templates; never Splunk's fields): `http` (web server, proxy, WAF access logs),
+  `windows` (Windows event logs, including the Security log of domain controllers), `network` (firewall and flow
+  logs), else `unknown`. A family is a plugin: a detector, a parser and a version. The detector returns a score
+  and the evidence it matched (key names, template features). A source can be bound to a family by its pseudonym in
+  a setting when detection is wrong.
+- **L2** Family parsers read `_raw` into canonical fields. `http`: time, client_ip, user, method, host, uri, status,
+  bytes_in, bytes_out, user_agent, referrer, action. `windows`: event_id, computer, account (target and subject),
+  logon_type, process, parent_process, command_line, src_ip, service, ticket_encryption, object (directory object
+  or share). A parser maps the source's own key names to these from aliases (`c_ip`, `src_ip`, `clientip` ->
+  client_ip), and also reads a request line (`GET /x HTTP/1.1`) or an XML or key=value Windows rendering. Facts
+  (P1) follow from the fields: client_ip requested host, account logged on to computer from src_ip, process
+  started process.
+- **L3** Metrics generator. When a source has a family, the profiler runs the family's parser over the same sample
+  and the report gains "Parser metrics": family and parser version with the detection score and evidence; events
+  read whole, partly, not at all; for every canonical field its fill rate and value shapes; the key-to-field
+  mapping used and the keys left unmapped; the K4 templates of the events not read; for `windows` the count of
+  each event ID (public codes, shown in the clear); parse time per 1,000 events. Counts, shapes and key names only.
+  A source with no family gets its best three scores, so a missed family shows.
+- **L4** Feedback loop. A source whose family or parser version changed since its last report is profiled again on
+  the next run, whatever "Re-profile after" says, and its issue gets the new report as a comment.
+- **L5** Coverage counts an event as parsed when a family parser read it whole (P1's "parsed").
+- **L6** Detections (stage 11, detailed when the L3 metrics show the parsers read the sources): `http`: injection
+  and command payloads (the Payload Analyzer), error bursts per client, responses far larger than usual for a URL,
+  first requests to script paths, scanner agents. `windows`: a web server process starting a shell or a directory
+  tool, the service account logging on interactively or from a new host, logons with explicit credentials, AppLocker
+  blocks; on domain controllers bursts of Kerberos service tickets (weak encryption) and one account reading many
+  directory objects. Each detection is a fact in the graph with its provenance.
+- **L7** Chain view (stage 11): from a detection, pivot through host, service account and the accounts and objects it
+  touched, on one timeline.
+*Accept (L1-L5):* invented fixtures of an access log (key=value and request-line), a Windows Security log
+(key=value and XML) and a firewall log are each detected as their family with the evidence listed, an unrelated
+fixture is `unknown` with its best scores; each parser fills the canonical fields of its fixture; the report of a
+family source has "Parser metrics" with fill rates, mapping, unread templates and (windows) event ID counts and no
+sample value; a parser version bump re-profiles the source and comments on its issue; the leak check still runs on
+every body; full suite green.
+
 ## Staged plan
 
 One ACTIVE stage at a time. Full suite at each stage's closure, plus a review agent over the stage diff.
@@ -365,6 +408,8 @@ One ACTIVE stage at a time. Full suite at each stage's closure, plus a review ag
 | 7 | Findings lists and polling at scale | H3-H5, C1-C5, U1 | **Release 4.1** |
 | 8 | Tests, UX, docs | T1-T3, A5, U1 | **Release 5** |
 | 9 | Shape reports that can be parsed (owner, 2026-12-09) | K1-K7 | **Release 6** |
+| 10 | Source families, parsers with metrics in the issues (owner, 2026-12-09) | L1-L5, U1 | **Release 7** |
+| 11 | Detections and the chain view | L6, L7, U1 | **Release 8** |
 
 Order (owner, 2026-12-08): the canvas and the source reporting come first. Then (D6, 2026-12-09) stage 4.3,
 which removes every raw dump. New code lives in `voyager/` from
@@ -388,6 +433,8 @@ of the active stage is in `docs/plans/`.
 | 7 | COMPLETE (2026-12-09) | H3-H5, C1-C5, U1 (Stage 7 scope) | 0 | 1 (A1/U1: the by-path bootstrap of five job scripts, Stage 8, carried from Stage 5) | **Release 4.1**; see "Stage 7 evidence" below |
 | 8 | COMPLETE (2026-12-09) | T1-T3, A5, U1 (incl. the Stage 5 deferral A1/U1: the by-path bootstrap) | 0 | 0 | **Release 5**; see "Stage 8 evidence" below |
 | 9 | COMPLETE (2026-12-09) | K1-K7 | 0 | 0 | **Release 6**; see "Stage 9 evidence" below |
+| 10 | COMPLETE (2026-12-09) | L1-L5, U1 (Stage 10 scope) | 0 | 1 (L2: write the family facts into graph.db, Stage 11) | **Release 7**; see "Stage 10 evidence" below |
+| 11 | PLANNED | | | | Detailed once the Stage 10 metrics show the parsers read the sources; carries the L2 facts deferral |
 
 ### Stage 1 evidence (2026-12-08)
 
@@ -862,3 +909,23 @@ Q3 tests of `tests/test_sources_anonymise.py`.
 - Full suite (pipeline gate): 584 passed, 1 521 subtests; `data/` unchanged.
 - Refactoring assessment: the vocabulary and key helpers moved to `shape.py` (one owner, re-exported); the leak
   check has one core (`_found`). No consolidation stage is needed.
+
+### Stage 10 evidence (2026-12-09, Release 7)
+
+Rulings: `docs/decisions/release-7.md`. Tests: `tests/test_families.py` (new; invented fixtures in
+`tests/fixtures/families/`), plus `--families` argv and the `source_families` setting in
+`tests/test_sources_profiler.py`, `tests/test_sources_saved.py` and `tests/test_sources_settings.py`.
+- L1: each fixture (proxy key=value, combined log, IIS, Windows key=value, XML and classic text, CEF and key=value
+  firewall) is detected as its family; the unrelated fixture is `unknown` with every score below 50%; an owner
+  binding wins; bindings are validated (`DetectionTest`). Evidence: the per-field "From" column and "Readings".
+- L2: canonical fields of every fixture, including the request line, IIS line, combined log and classic sections;
+  facts per family (`ParserTest`). Writing facts into graph.db: tracked deferral to Stage 11.
+- L3: "Parser metrics" with read states, readings, fill counts, value shapes and source keys, unmapped keys, the
+  event IDs in the clear, templates of unread events, parse time, the stated 10,000-event bound; no sensitive
+  fixture string in any body (`MetricsReportTest`).
+- L4: the family version is in the shape hash; stale families, unknowns after any parser change, and profiles made
+  before families are profiled again (`LoopTest`).
+- L5: a transform window counts a family-recognised event as parsed with no analyzer installed (`CoverageTest`).
+- U1: profiles without families still load and are re-profiled; no investigation or job format changed.
+- Cost: 1,120 mixed events profiled with families in 0.3 s; the transform check about 33 microseconds per event.
+

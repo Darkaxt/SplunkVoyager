@@ -159,14 +159,31 @@ class SourcesStore:
         self.db.execute("INSERT OR REPLACE INTO meta VALUES (?, ?)", (key, str(value)))
         self.db.commit()
 
-    def profiled_since(self, since: float) -> set:
+    def profiled_since(self, since: float, versions: dict | None = None) -> set:
         """Pseudonyms profiled (from any source) at or after `since` by the current profile version: one made
         before K7 is profiled again whatever its age, so its issue gets the new body; so is one whose report the
-        leak check blocked, so a fixed renderer gets to send it."""
-        return {r[0] for r in self.db.execute(
-            "SELECT pseudonym FROM profiles WHERE profiled_at >= ? AND json_extract(profile_json, '$.v') = ? "
+        leak check blocked, so a fixed renderer gets to send it. With `versions` (the family parsers', L4), one
+        whose family parser changed, or with no family when any parser changed, or made before families, is
+        profiled again too."""
+        rows = self.db.execute(
+            "SELECT pseudonym, json_extract(profile_json, '$.family') FROM profiles WHERE profiled_at >= ? "
+            "AND json_extract(profile_json, '$.v') = ? "
             "AND pseudonym NOT IN (SELECT pseudonym FROM outbox WHERE status='blocked')",
-            (since, PROFILE_VERSION))}
+            (since, PROFILE_VERSION))
+        if versions is None:
+            return {r[0] for r in rows}
+        out = set()
+        for ps, fam in rows:
+            try:
+                fam = json.loads(fam) if fam else None
+            except ValueError:
+                fam = None
+            if not isinstance(fam, dict):
+                continue
+            name = fam.get("name")
+            if (versions.get(name) == fam.get("version")) if name else fam.get("versions") == versions:
+                out.add(ps)
+        return out
 
     def names(self) -> list:
         """The local-only pseudonym map, for the Sources page."""
@@ -182,6 +199,9 @@ def shape_hash(profile: dict) -> str:
             "keys": {k: sorted(v.get("tokens", {})) for k, v in profile.get("keys", {}).items()},
             "v": profile.get("v"),
             "templates": sorted(json.dumps(t) for t, n in profile.get("templates", []) if n * 20 >= events)}
+    fam = profile.get("family")
+    if fam:                                       # L4: a new family or parser version is a new report
+        core["family"] = [fam.get("name"), fam.get("version")]
     return hashlib.sha256(json.dumps(core, sort_keys=True).encode("utf-8")).hexdigest()
 
 

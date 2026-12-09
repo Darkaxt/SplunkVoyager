@@ -1,5 +1,24 @@
 # Release notes
 
+## Release 7 (2026-12-09): source families and parser metrics in the issues
+
+Each profiled source is now read by the family parsers (http, windows, network), and its report gets a
+**Parser metrics** section: the family chosen (or `unknown` with every family's score), how many events were
+recognised, partly read or not read, how they were read (keys, request line, IIS fields, combined log, classic
+Windows text), every canonical field with its fill count, value shapes and the keys it came from, the keys not
+mapped, the Windows event IDs present, the templates of the events not recognised, and the parse time. Counts,
+shapes and key names only. Rulings in `docs/decisions/release-7.md`.
+
+- **A wrong family can be corrected** in Settings, *Source families*: `st-0123456789=http` (http, windows or
+  network), space separated.
+- **Every source is profiled once more** on the next run, whatever "Re-profile a source after" says, so each issue
+  gets its metrics as a comment. A later parser version does the same for its sources.
+- **Coverage** counts an event a family parser recognises as parsed.
+
+### Do this after updating
+
+On the Sources page, click **Profile sources now**. The issues get their metrics as the run goes.
+
 ## Release 6.1.1 (2026-12-09): a posting queued before 6.1 no longer blocks posting
 
 A job queued before Release 6.1 has no runner recorded, so 6.1 kept showing a dead one as "queued", refused

@@ -1,0 +1,116 @@
+"""Windows events (Security, AppLocker, Sysmon-like), in key=value, XML or classic multi-line text renderings."""
+from __future__ import annotations
+
+import re
+
+from voyager.families.base import Family
+
+_SECTION = re.compile(r"^([A-Z][^:\t]*):\s*$")
+_ITEM = re.compile(r"^\t+([^:\t][^:]*?):\s*(.*?)\s*$")
+_ID = re.compile(r"^\d{1,5}$")
+
+# (section, label) -> canonical; a section of None matches any.
+_CLASSIC = {
+    ("Subject", "Account Name"): "subject_account",
+    ("Subject", "Account Domain"): "subject_domain",
+    ("New Logon", "Account Name"): "target_account",
+    ("New Logon", "Account Domain"): "target_domain",
+    ("Account For Which Logon Failed", "Account Name"): "target_account",
+    ("Account For Which Logon Failed", "Account Domain"): "target_domain",
+    ("Account Information", "Account Name"): "target_account",
+    ("Account Information", "Account Domain"): "target_domain",
+    ("Target Account", "Account Name"): "target_account",
+    (None, "Logon Type"): "logon_type",
+    (None, "Workstation Name"): "workstation",
+    (None, "Source Network Address"): "src_ip",
+    (None, "Client Address"): "src_ip",
+    (None, "New Process Name"): "process",
+    (None, "Creator Process Name"): "parent_process",
+    (None, "Process Command Line"): "command_line",
+    (None, "Service Name"): "service",
+    (None, "Ticket Encryption Type"): "ticket_encryption",
+    (None, "Object Name"): "object",
+    (None, "Share Name"): "object",
+    (None, "Authentication Package"): "auth_package",
+}
+_ANY_SECTION = {label: canon for (sec, label), canon in _CLASSIC.items() if sec is None}
+
+
+def _ip(v: str) -> str:
+    return v[7:] if v.lower().startswith("::ffff:") and "." in v else v
+
+
+class Windows(Family):
+    name = "windows"
+    version = 1
+    fields = ("event_id", "computer", "channel", "target_account", "target_domain", "subject_account",
+              "subject_domain", "logon_type", "auth_package", "src_ip", "workstation", "process", "parent_process",
+              "command_line", "service", "ticket_encryption", "object")
+    aliases = {
+        "event_id": ["eventid", "eventcode", "event_id", "event.code", "winlog.event_id"],
+        "computer": ["computer", "computername", "winlog.computer_name"],
+        "channel": ["channel", "logname", "winlog.channel"],
+        "target_account": ["targetusername", "target_user_name"],
+        "target_domain": ["targetdomainname"],
+        "subject_account": ["subjectusername"],
+        "subject_domain": ["subjectdomainname"],
+        "logon_type": ["logontype", "logon_type"],
+        "auth_package": ["authenticationpackagename", "authenticationpackage"],
+        "src_ip": ["ipaddress", "clientaddress", "sourcenetworkaddress"],
+        "workstation": ["workstationname", "workstation"],
+        "process": ["newprocessname", "processname", "image"],
+        "parent_process": ["parentprocessname", "parentimage"],
+        "command_line": ["commandline", "processcommandline"],
+        "service": ["servicename"],
+        "ticket_encryption": ["ticketencryptiontype"],
+        "object": ["objectname", "objectdn", "sharename"],
+    }
+    _CORE = ("computer", "channel", "target_account", "subject_account", "logon_type", "process")
+
+    def text_fields(self, raw, fmt):
+        if "\n\t" not in raw:
+            return
+        section = ""
+        for line in raw.split("\n"):
+            line = line.rstrip("\r")
+            m = _SECTION.match(line)
+            if m:
+                section = m.group(1).strip()
+                continue
+            m = _ITEM.match(line)
+            if not m:
+                continue
+            label, v = m.group(1).strip(), m.group(2)
+            canon = _CLASSIC.get((section, label)) or _ANY_SECTION.get(label)
+            if canon:
+                yield f"{section} / {label}" if section else label, canon, v
+
+    def parse(self, raw, fmt, pairs):
+        f, src, unmapped = super().parse(raw, fmt, pairs)
+        if "src_ip" in f:
+            f["src_ip"] = _ip(f["src_ip"])
+        return f, src, unmapped
+
+    def recognised(self, f):
+        return bool(_ID.match(f.get("event_id", ""))) and any(k in f for k in self._CORE)
+
+    def event_type(self, f):
+        eid = f.get("event_id", "")
+        return eid if _ID.match(eid) else None
+
+    def facts(self, f):
+        out = []
+        eid, comp = f.get("event_id"), (f.get("computer") or "").lower()
+        target, subject, ip = f.get("target_account"), f.get("subject_account"), f.get("src_ip")
+        if eid in ("4624", "4625", "4648") and target:
+            if comp:
+                out.append(("account", target, "logged-on-to", "host", comp))
+            if ip:
+                out.append(("ip", ip, "logged-on-as", "account", target))
+        if f.get("process") and f.get("parent_process"):
+            out.append(("process", f["parent_process"].lower(), "started", "process", f["process"].lower()))
+        if f.get("service") and target:
+            out.append(("account", target, "requested-ticket-for", "service", f["service"]))
+        if f.get("object") and subject:
+            out.append(("account", subject, "accessed", "object", f["object"]))
+        return out

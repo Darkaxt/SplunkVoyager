@@ -40,6 +40,7 @@ DEFAULTS = {
     "coverage_target": 70,      # percent of events a real parser should understand before the shared graph
     "profile_refresh_days": 7,  # the profiler skips sourcetypes profiled more recently
     "shape_key_words": "",      # the owner's extra generic key words for the anonymiser
+    "source_families": "",      # L1: the owner's family per source, "st-0123456789=http st-...=windows"
     # analyzers (stage 6)
     "analyzer_path": "",        # a folder of in-house analyzer plugins (*.py), added to the built-in ones
     "field_sourcetypes": [],    # sourcetypes whose Splunk-extracted fields a parser may use (lower case, exact)
@@ -198,6 +199,10 @@ def save(values):
         s["profile_refresh_days"] = max(1, min(90, int(values["profile_refresh_days"])))
     if "shape_key_words" in values:
         s["shape_key_words"] = " ".join(str(values["shape_key_words"] or "").lower().split())
+    if "source_families" in values:
+        from voyager import families
+        s["source_families"] = " ".join(f"{k}={v}" for k, v in
+                                        families.parse_bindings(str(values["source_families"] or "").lower()).items())
     if "analyzer_path" in values:
         s["analyzer_path"] = str(values["analyzer_path"] or "").strip()
     if "field_sourcetypes" in values:

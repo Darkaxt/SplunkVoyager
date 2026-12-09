@@ -1,0 +1,3 @@
+CEF:0|Example|FW|1.0|100|traffic|3|src=203.0.113.4 dst=198.51.100.20 spt=51515 dpt=443 proto=TCP act=allow suser=jdoe
+CEF:0|Example|FW|1.0|100|traffic|3|src=198.51.100.20 dst=203.0.113.99 spt=50000 dpt=4444 proto=TCP act=allow
+action=deny src_ip=192.0.2.50 dest_ip=198.51.100.21 dest_port=22 proto=tcp rule=r12

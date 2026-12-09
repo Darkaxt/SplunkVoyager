@@ -57,12 +57,11 @@ class GraphSink:
     def rows(self, rows):
         rows = [r for r in rows if isinstance(r, dict)]
         fold_into(self.agg, self.per_st, rows, self.seeds, self.window.get("earliest"))
-        if self.analyzers:
-            from voyager.analyzers import trusted_view
-            for r in rows:                       # parsed: an analyzer's parser understood it (P5, coverage)
-                v = trusted_view(r, self.fields)
-                if any(self._parses(a, v) for a in self.analyzers):
-                    self.parsed[str(r.get("sourcetype") or "")] += 1
+        from voyager import families
+        from voyager.analyzers import trusted_view
+        for r in rows:          # parsed: an analyzer's or a family's parser understood it (P5, L5, coverage)
+            if (self.analyzers and any(self._parses(a, trusted_view(r, self.fields)) for a in self.analyzers))                     or families.recognises(r):
+                self.parsed[str(r.get("sourcetype") or "")] += 1
 
     def _parses(self, a, event):
         try:

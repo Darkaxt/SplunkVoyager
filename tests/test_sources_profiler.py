@@ -239,6 +239,7 @@ class ProfilerScheduleTest(unittest.TestCase):
         argv = json.loads((Path(self.tmp.name) / "sources" / "jobs" / self.wb.start_profiler() / "job.json")
                           .read_text())["steps"][0]["argv"]
         self.assertNotIn("--post", argv)
+        self.assertIn("--families=", argv)                                    # L1: the owner's bindings
         self.setUp()
         self.posting(True)
         argv = json.loads((Path(self.tmp.name) / "sources" / "jobs" / self.wb.start_profiler() / "job.json")
