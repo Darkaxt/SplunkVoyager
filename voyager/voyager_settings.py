@@ -41,6 +41,9 @@ DEFAULTS = {
     "coverage_target": 70,      # percent of events a real parser should understand before the shared graph
     "profile_refresh_days": 7,  # the profiler skips sourcetypes profiled more recently
     "shape_key_words": "",      # the owner's extra generic key words for the anonymiser
+    # analyzers (stage 6)
+    "analyzer_path": "",        # a folder of in-house analyzer plugins (*.py), added to the built-in ones
+    "field_sourcetypes": [],    # sourcetypes whose Splunk-extracted fields a parser may use (lower case, exact)
 }
 INSTANCE_DEFAULTS = {"name": "", "base": "", "locale": "en-US", "app": ""}
 
@@ -191,6 +194,18 @@ def save(values):
         s["profile_refresh_days"] = max(1, min(90, int(values["profile_refresh_days"])))
     if "shape_key_words" in values:
         s["shape_key_words"] = " ".join(str(values["shape_key_words"] or "").lower().split())
+    if "analyzer_path" in values:
+        s["analyzer_path"] = str(values["analyzer_path"] or "").strip()
+    if "field_sourcetypes" in values:
+        v = values["field_sourcetypes"] or []
+        if isinstance(v, str):
+            v = v.splitlines()
+        seen = []
+        for x in v:
+            x = str(x).strip().lower()
+            if x and x not in seen:
+                seen.append(x)
+        s["field_sourcetypes"] = seen
     if "blocklist_single_label" in values:
         s["blocklist_single_label"] = bool(values["blocklist_single_label"])
     names = [i["name"] for i in s["instances"]]

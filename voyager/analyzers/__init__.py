@@ -1,0 +1,111 @@
+"""Analyzer plugins (P): the registry.
+
+Built-in analyzers are the modules and packages of this folder that define ANALYZER; in-house ones are the *.py
+files of the folder in the analyzer_path setting. A plugin that fails to import, or defines no analyzer, is listed
+as a BrokenAnalyzer with its error; the others still load.
+"""
+import importlib
+import importlib.util
+import pkgutil
+import sys
+import traceback
+from pathlib import Path
+
+from voyager.analyzers.base import Analyzer
+
+HERE = Path(__file__).resolve().parent
+NOT_PLUGINS = {"base", "facts", "run"}
+# what a parser sees of an event whose sourcetype is not on the field_sourcetypes allowlist (P5)
+META = ("_raw", "_time", "host", "index", "source", "sourcetype")
+
+
+class BrokenAnalyzer:
+    broken = True
+    title = ""
+    outputs = ()
+
+    def __init__(self, name, path, error):
+        self.name, self.path, self.error = name, str(path), error
+        self.title = name
+
+    def selects(self, event):
+        return False
+
+    def __repr__(self):
+        return f"<broken analyzer {self.name}: {self.error}>"
+
+
+def _error():
+    return traceback.format_exc(limit=-3).strip()
+
+
+def _take(mod, key, path, found):
+    a = getattr(mod, "ANALYZER", None)
+    if not isinstance(a, Analyzer) or not a.name:
+        found[key] = BrokenAnalyzer(key, path, "defines no ANALYZER (an Analyzer instance with a name)")
+    elif a.name in found:
+        found[key] = BrokenAnalyzer(key, path, f"analyzer name {a.name!r} is already used by {found[a.name]!r}")
+    else:
+        found[a.name] = a
+
+
+def discover(extra_path=None):
+    """Every analyzer: name -> Analyzer, or BrokenAnalyzer (keyed by its module name)."""
+    found = {}
+    for info in sorted(pkgutil.iter_modules([str(HERE)]), key=lambda i: i.name):
+        if info.name in NOT_PLUGINS or info.name.startswith("_"):
+            continue
+        try:
+            mod = importlib.import_module(f"{__name__}.{info.name}")
+        except Exception:
+            found[info.name] = BrokenAnalyzer(info.name, HERE / info.name, _error())
+            continue
+        _take(mod, info.name, HERE / info.name, found)
+    folder = Path(extra_path) if extra_path else None
+    if folder is None or not folder.is_dir():
+        return found
+    for path in sorted(folder.glob("*.py")):
+        key = path.stem
+        if key.startswith("_"):
+            continue
+        if key in found:
+            found[key + ".py"] = BrokenAnalyzer(key, path, f"the name {key!r} is already used by {found[key]!r}")
+            continue
+        modname = f"voyager_inhouse_analyzers.{key}"
+        try:
+            spec = importlib.util.spec_from_file_location(modname, path)
+            mod = importlib.util.module_from_spec(spec)
+            sys.modules[modname] = mod                 # dataclasses and pickling look modules up by name
+            spec.loader.exec_module(mod)
+        except Exception:
+            sys.modules.pop(modname, None)
+            found[key] = BrokenAnalyzer(key, path, _error())
+            continue
+        _take(mod, key, path, found)
+    return found
+
+
+_cache = {}
+
+
+def installed():
+    """The analyzers of this process: discovered once per analyzer_path."""
+    from voyager import voyager_settings
+    path = voyager_settings.load().get("analyzer_path") or ""
+    if path not in _cache:
+        _cache[path] = discover(path or None)
+    return _cache[path]
+
+
+def get(name):
+    """An installed analyzer by name, or None."""
+    return installed().get(name)
+
+
+def trusted_view(event, field_sourcetypes):
+    """The event as a parser may see it: Splunk's extracted fields only for allowlisted sourcetypes (exact,
+    case-insensitive), else only _raw and the metadata."""
+    st = (event.get("sourcetype") or "").lower()
+    if st and st in {str(s).strip().lower() for s in field_sourcetypes or ()}:
+        return dict(event)
+    return {k: event[k] for k in META if k in event}
