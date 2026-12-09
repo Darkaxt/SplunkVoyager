@@ -20,9 +20,6 @@ from urllib.parse import quote, urlsplit
 
 import requests
 
-ROOT = Path(__file__).resolve().parents[2]
-if __name__ == "__main__" and not __package__:
-    sys.path.insert(0, str(ROOT))   # U1: a Release 4 jobrun starts this by path; remove after Release 4.1
 
 API = "https://api.github.com"
 TIMEOUT_S = 30
