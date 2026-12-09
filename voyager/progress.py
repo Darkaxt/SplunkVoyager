@@ -24,7 +24,11 @@ def stage(text, done=None, total=None):
     try:
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump({"stage": str(text)[:200], "done": done, "total": total, "t": time.time()}, f)
-        os.replace(tmp, path)
+        try:
+            os.replace(tmp, path)
+        except PermissionError:         # the page reading the file right now (Windows): once more, after it let go
+            time.sleep(0.05)
+            os.replace(tmp, path)
         _last[0] = key
     except OSError:
         try:

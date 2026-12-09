@@ -13,6 +13,7 @@ to `requests`; error texts are never stored or logged, only categories.
 from __future__ import annotations
 
 import argparse
+import re
 import sys
 import time
 from pathlib import Path
@@ -24,6 +25,10 @@ import requests
 API = "https://api.github.com"
 TIMEOUT_S = 30
 RETRY_CAP_S = 900
+PAGE = 100                               # issues per listing page (GitHub's largest)
+REASON_CHARS = 300                       # of GitHub's words kept with a refused entry
+_MARKER = re.compile(r"<!-- splunktego:([A-Za-z0-9_-]+) -->")
+_CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 PART_CHARS = 60_000                      # GitHub takes 65,536 per body; room for the continuation line
 CONTINUED = "<!-- splunktego:continued -->\n"
 
@@ -45,6 +50,7 @@ def proxy_url_with(proxy_url: str, user: str, password: str) -> str:
 class GitHub:
     def __init__(self, repo, token, proxy_url="", proxy_user="", proxy_password="", base=None, sleep=time.sleep):
         self.repo, self.base, self.sleep = repo, (base or API).rstrip("/"), sleep
+        self._secrets = [x for x in (token, proxy_password, proxy_user) if x]   # never in a stored reason
         self.s = requests.Session()
         self.s.headers.update({"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json",
                                "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "Voyager-source-reporting"})
@@ -73,7 +79,7 @@ class GitHub:
                     self.sleep(wait)
                     continue
             if r.status_code >= 400:
-                raise self._error(r.status_code)
+                raise self._error(r.status_code, self._reason(r))
             try:
                 return r.json()
             except ValueError:
@@ -90,24 +96,49 @@ class GitHub:
             return 60
         return None
 
+    def _reason(self, r) -> str:
+        """GitHub's own words for a refusal (its message and each error's), as one plain line without secrets."""
+        try:
+            j = r.json()
+        except ValueError:
+            return ""
+        if not isinstance(j, dict):
+            return ""
+        said = [j.get("message")] + [e.get("message") or e.get("code") for e in j.get("errors") or []
+                                     if isinstance(e, dict)]
+        text = "; ".join(str(x) for x in said if x)
+        for secret in self._secrets:
+            text = text.replace(secret, "[hidden]")
+        return " ".join(_CONTROL.sub(" ", text).split())[:REASON_CHARS]
+
     @staticmethod
-    def _error(status):
+    def _error(status, reason=""):
+        if status == 422:
+            return PostError("GitHub refused the request" + (f": {reason}" if reason else ""), status=422)
         return {401: PostError("token rejected", stop=True, status=401),
                 403: PostError("the token may not do this (it needs Issues: read and write)", stop=True, status=403),
                 404: PostError("repository not found, or the token has no access", stop=True, status=404),
-                407: PostError("proxy credentials rejected", stop=True, status=407),
-                422: PostError("GitHub refused the body", status=422)}.get(
+                407: PostError("proxy credentials rejected", stop=True, status=407)}.get(
             status, PostError(f"GitHub error {status}", status=status))
 
     def repo_info(self):
         return self._call("GET", f"/repos/{self.repo}")
 
-    def find_issue(self, marker: str):
-        j = self._call("GET", "/search/issues", params={"q": f'repo:{self.repo} in:body "{marker}"'}) or {}
-        for it in j.get("items") or []:
-            if marker in (it.get("body") or ""):
-                return int(it["number"])
-        return None
+    def issue_numbers(self) -> dict:
+        """Pseudonym -> number of its oldest issue, open or closed, by listing the repository's issues. Not the
+        search API: it answers 422 to a token that may read the repository but not search it (shapes issue 1)."""
+        found, page = {}, 1
+        while True:
+            rows = self._call("GET", f"/repos/{self.repo}/issues", params={
+                "state": "all", "sort": "created", "direction": "asc", "per_page": PAGE, "page": page}) or []
+            for it in rows:
+                if not isinstance(it, dict) or "pull_request" in it:
+                    continue
+                for ps in _MARKER.findall(it.get("body") or ""):
+                    found.setdefault(ps, int(it["number"]))
+            if len(rows) < PAGE:
+                return found
+            page += 1
 
     def create_issue(self, title: str, body: str) -> int:
         return int(self._call("POST", f"/repos/{self.repo}/issues", json={"title": title, "body": body})["number"])
@@ -142,14 +173,18 @@ def strip_continued(part: str) -> str:
 def post_pending(store, gh: GitHub, pause_s: float = 10, log=None) -> dict:
     """Post every pending entry with a body, oldest first. Returns {"posted", "failed"}."""
     log = log or (lambda m: None)
-    counts, created = {"posted": 0, "failed": 0}, False
+    counts, created, known = {"posted": 0, "failed": 0}, False, None
     for e in sorted(store.outbox(["pending"]), key=lambda e: e["id"]):
         body = (store.entry(e["id"]) or {}).get("body") or ""
         if not body:
             continue
         ps, number = e["pseudonym"], None
         try:
-            number = store.issue_of(ps) or gh.find_issue(f"splunktego:{ps}")
+            number = store.issue_of(ps)
+            if number is None:
+                if known is None:
+                    known = gh.issue_numbers()                     # once a run, only when some entry needs it
+                number = known.get(ps)
             parts = split_body(body)
             if number is not None:
                 try:
@@ -159,6 +194,8 @@ def post_pending(store, gh: GitHub, pause_s: float = 10, log=None) -> dict:
                     if x.status not in (404, 410):
                         raise
                     store.forget_issue(ps, number)                 # deleted on GitHub: make a new one
+                    if known is not None:
+                        known.pop(ps, None)
                     log(f"{ps}: issue #{number} is gone; making a new issue")
                     number = None
             if number is None:
@@ -166,6 +203,8 @@ def post_pending(store, gh: GitHub, pause_s: float = 10, log=None) -> dict:
                     gh.sleep(pause_s)
                 number = gh.create_issue(f"Source {ps}", parts[0])
                 store.set_issue(e["id"], number)                   # before the comments: a retry reuses it
+                if known is not None:
+                    known[ps] = number
                 created, parts = True, parts[1:]
             for p in parts:
                 gh.comment(number, p)

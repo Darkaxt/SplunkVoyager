@@ -32,7 +32,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from voyager import progress  # noqa: E402
+from voyager import progress
 from voyager import vendored
 from voyager.pull import ROOT, WindowSink, run_pull, session
 

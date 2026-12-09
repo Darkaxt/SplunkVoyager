@@ -18,13 +18,12 @@ import sys
 from collections import Counter
 from pathlib import Path
 
-
-from voyager import progress  # noqa: E402
-from voyager import pivot_graph  # noqa: E402
-from voyager import pull, transforms  # noqa: E402
-from voyager.graph import store as gstore  # noqa: E402
-from voyager.graph.entities import canonical  # noqa: E402
-from voyager.graph.extract import fold_into, folded, summarize  # noqa: E402
+from voyager import progress
+from voyager import pivot_graph
+from voyager import pull, transforms
+from voyager.graph import store as gstore
+from voyager.graph.entities import canonical
+from voyager.graph.extract import fold_into, folded, summarize
 
 
 def log(msg):

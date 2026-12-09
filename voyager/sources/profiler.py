@@ -20,14 +20,13 @@ import sys
 import time
 from pathlib import Path
 
-
-from voyager import progress  # noqa: E402
-from voyager import pull  # noqa: E402
-from voyager.common import spl_quote  # noqa: E402
-from voyager.sources import github  # noqa: E402
-from voyager.sources.anonymise import Blocked, ValueSet, anonymised_body  # noqa: E402
-from voyager.sources.shape import Profile  # noqa: E402
-from voyager.sources.store import open_sources, shape_hash  # noqa: E402
+from voyager import progress
+from voyager import pull
+from voyager.common import spl_quote
+from voyager.sources import github
+from voyager.sources.anonymise import Blocked, ValueSet, anonymised_body
+from voyager.sources.shape import Profile
+from voyager.sources.store import open_sources, shape_hash
 
 EARLIEST = "-24h"
 INVENTORY_SPL = "index=* | stats count by index, sourcetype"

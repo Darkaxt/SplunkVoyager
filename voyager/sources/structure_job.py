@@ -12,11 +12,10 @@ import sys
 import time
 from pathlib import Path
 
-
-from voyager.sources import github, saved  # noqa: E402
-from voyager.sources.anonymise import Blocked, ValueSet, anonymised_body  # noqa: E402
-from voyager.sources.shape import Profile  # noqa: E402
-from voyager.sources.store import open_sources, shape_hash  # noqa: E402
+from voyager.sources import github, saved
+from voyager.sources.anonymise import Blocked, ValueSet, anonymised_body
+from voyager.sources.shape import Profile
+from voyager.sources.store import open_sources, shape_hash
 
 NAME_FIELDS = ("index", "sourcetype", "source", "host")
 

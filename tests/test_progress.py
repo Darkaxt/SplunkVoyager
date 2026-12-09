@@ -47,6 +47,23 @@ class StageFileTest(unittest.TestCase):
                 self.assertEqual((got["stage"], got["done"], got["total"]), ("Ring figures", None, None))
             self.assertEqual(sorted(p.name for p in Path(d).iterdir()), ["stage.json"])   # no temp file left
 
+    def test_a_stage_survives_one_refused_replace(self):
+        """Deferred minor (Release 5): on Windows the page may hold stage.json open as the step replaces it."""
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "stage.json"
+            real, calls = os.replace, []
+
+            def busy_once(a, b):
+                calls.append(a)
+                if len(calls) == 1:
+                    raise PermissionError(5, "Access is denied", str(b))
+                return real(a, b)
+            with unittest.mock.patch.dict(os.environ, {progress.ENV: str(f)}), \
+                    unittest.mock.patch.object(progress.os, "replace", busy_once):
+                progress.stage("Attack store: groupings")
+            self.assertEqual(json.loads(f.read_text(encoding="utf-8"))["stage"], "Attack store: groupings")
+            self.assertEqual(sorted(p.name for p in Path(d).iterdir()), ["stage.json"])
+
     def test_a_bad_stage_file_path_never_fails_the_step(self):
         with tempfile.TemporaryDirectory() as d:
             with unittest.mock.patch.dict(os.environ, {progress.ENV: str(Path(d) / "missing" / "x" / "stage.json")}):
@@ -163,6 +180,20 @@ class WorkbenchStageTest(unittest.TestCase):
         from app.services import bridge
         bridge.seen("https://other.example.org", None, keepalive=True)
         self.assertFalse(self.wb.get_investigation(self.slug)["keepalive"])
+
+    def test_only_steps_that_search_splunk_need_a_session(self):
+        """Deferred minor (Release 5): the keep-alive warning is for jobs that still have a Splunk search to run."""
+        def steps(*argvs):
+            jobrun.modify(self.jd / "job.json", lambda j: j.update(step=0, steps=[{"name": f"s{i}", "argv": a}
+                                                                                   for i, a in enumerate(argvs)]))
+            return self.wb.job_status(self.wb.inv_dir(self.slug), "network-9")["needs_session"]
+        local = ["{python}", "-m", "voyager.attack_store", "update", "x"]
+        search = ["{python}", "-m", "voyager.network_feed", "--base", "https://splunk.example.com", "--locale", "en-US"]
+        self.assertFalse(steps(local))
+        self.assertTrue(steps(local, search))
+        self.assertFalse(steps(["{python}", "-m", "voyager.transform_job", "--", "--base"]))   # a value, not an option
+        jobrun.modify(self.jd / "job.json", lambda j: j.update(status="done", pid=None))
+        self.assertFalse(self.wb.job_status(self.wb.inv_dir(self.slug), "network-9")["needs_session"])
 
     def test_stage_counts_are_numbers_only(self):
         (self.jd / "stage.json").write_text(json.dumps({"stage": "x", "done": "<img src=x>", "total": True, "t": 1}),

@@ -778,6 +778,12 @@ def _manifest_counts(path, st):
     return got
 
 
+def _searches_splunk(argv):
+    """A step that runs Splunk searches gets the instance as --base (an option, not a value after "--")."""
+    argv = list(argv or [])
+    return "--base" in (argv[:argv.index("--")] if "--" in argv else argv)
+
+
 def job_status(d, jid, tail=40):
     jd = Path(d) / "jobs" / jid
     job = _read(jd / "job.json", {}) or {"id": jid, "kind": "?", "title": jid, "status": "missing", "steps": []}
@@ -789,6 +795,8 @@ def job_status(d, jid, tail=40):
     out["steps"] = [s["name"] for s in steps]
     out["progress"] = _progress(job) if job.get("status") in ("running", "interrupted", "stopped") else None
     running = job.get("status") == "running"
+    # the keep-alive warning is for jobs with a Splunk search still to run (this step or a later one)
+    out["needs_session"] = running and any(_searches_splunk(s.get("argv")) for s in steps[out["step"]:])
     st = _read(jd / "stage.json", None) if running else None
     out["stage"] = ({"stage": str(st["stage"])[:200], **{k: st.get(k) if type(st.get(k)) is int else None
                                                          for k in ("done", "total")}}

@@ -75,6 +75,35 @@ class PostTest(unittest.TestCase):
         self.assertEqual(len(mock_github.STATE["issues"]), 1)
         self.assertEqual(len(mock_github.STATE["issues"][n]["comments"]), 1)
 
+    def test_existing_issues_found_without_the_search_api(self):
+        """Shapes issue 1: the search API answered 422 for a token that may read the repository but not search it,
+        and every entry failed before its body was sent. Existing issues are found by listing the repository's."""
+        found = {}
+        for i in range(130):                                    # more than one page of issues
+            ps = self.st.pseudonym("sourcetype", f"old{i}")
+            found[ps] = mock_github.add_issue(f"Source {ps}", f"<!-- splunktego:{ps} -->\nearlier")
+        mock_github.STATE["issues"][mock_github.add_issue("A pull request", "")]["extra"] = {"pull_request": {}}
+        ps, eid = self.queue("old129")
+        ps2, eid2 = self.queue("new")
+        counts = github.post_pending(self.st, self.gh(), pause_s=0)
+        self.assertEqual(counts, {"posted": 2, "failed": 0})
+        self.assertEqual(self.st.entry(eid)["issue"], found[ps])
+        self.assertEqual(len(mock_github.STATE["issues"][found[ps]]["comments"]), 1)
+        self.assertNotIn(self.st.entry(eid2)["issue"], found.values())
+        paths = [r["path"] for r in mock_github.STATE["requests"]]
+        self.assertNotIn("/search/issues", paths)
+        self.assertEqual(paths.count("/repos/owner/shapes/issues") - 1, 2)   # two listing pages, one creation
+
+    def test_a_refused_request_says_why(self):
+        self.queue("r")
+        logs = []
+        mock_github.STATE["fail"] = 422
+        github.post_pending(self.st, self.gh(), log=logs.append)
+        reason = self.st.outbox(["pending"])[0]["reason"]
+        self.assertTrue(reason.startswith("GitHub refused the request: failure echoing "), reason)
+        self.assertIn("a [31m second reason", reason)                    # control characters never stored
+        self.assertNotIn(TOKEN, reason + "\n".join(logs))
+
     def test_long_body_split_not_cut(self):
         long = "\n".join(f"| `key{i}` | {i} | `<int:3>` {i} |" for i in range(6000))       # ~170,000 chars
         ps, eid = self.queue("c", long)
