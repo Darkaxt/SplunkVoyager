@@ -1,4 +1,5 @@
 """Q3: the default-deny anonymiser. Nothing from a sample but shape tokens and generic key names may reach a body."""
+import re
 import sys
 import tempfile
 import unittest
@@ -57,7 +58,7 @@ class AnonymiseTest(unittest.TestCase):
         body = body_of("company_keys.log")
         self.assertNotIn("examplecorp", body)
         self.assertIn("`action`", body)
-        self.assertEqual(body.count("<key#"), 2)
+        self.assertEqual(len(set(re.findall(r"<key#\d+>", body))), 2)       # two masked keys (also in samples)
 
     def test_windows_event_keys(self):
         body = body_of("winevent.log")
@@ -90,12 +91,12 @@ class AnonymiseTest(unittest.TestCase):
         self.assertFalse(key_ok("port123", set(), set()))            # more than 2 digits
         self.assertFalse(key_ok("x" * 41, set(), {"x" * 41}))
 
-    def test_splunk_says_only_tokens(self):
+    def test_splunk_says_values_not_leaked(self):
         says = {"user": {"count": 3, "distinct_count": 2, "values": '[{"value":"jdoe","count":2}]',
                          "min": "", "max": ""},
                 "examplecorp_dept": {"count": 3, "distinct_count": 1, "values": [{"value": "Finance", "count": 3}]}}
         body = body_of("secrets.log", splunk_says=says)
-        self.assertIn("Splunk says", body)
+        self.assertNotIn("Splunk says", body)                         # K1: Splunk's extraction is not trusted
         self.assertNotIn("jdoe", body)
         self.assertNotIn("Finance", body)
         self.assertNotIn("examplecorp", body)

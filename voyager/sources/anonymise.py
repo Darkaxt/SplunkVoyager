@@ -13,35 +13,18 @@ import re
 import sqlite3
 import tempfile
 from collections import Counter
-from functools import lru_cache
 from pathlib import Path
 
-from voyager.sources.shape import token
+from voyager.sources.shape import (  # noqa: F401  (keywords, segments: imported from here elsewhere)
+    _KEY_RE, PARSE_STATES, STOPWORDS, collapse, keywords, normalize, segments, token)
+
+BODY_LIMIT = 60_000            # GitHub refuses an issue or comment body over 65,536 characters
 
 
 class Blocked(Exception):
     def __init__(self, categories):
         super().__init__("body blocked: " + ", ".join(categories))
         self.categories = categories
-
-
-@lru_cache(maxsize=1)
-def keywords() -> frozenset:
-    words = set()
-    for line in (Path(__file__).with_name("keywords.txt")).read_text(encoding="utf-8").splitlines():
-        if not line.startswith("#"):
-            words.update(w.lower() for w in line.split())
-    return frozenset(words)
-
-
-_KEY_RE = re.compile(r"[A-Za-z_@][A-Za-z0-9_.\-@\[\]]*")
-_CAMEL1 = re.compile(r"([a-z0-9])([A-Z])")
-_CAMEL2 = re.compile(r"([A-Z]+)([A-Z][a-z])")
-
-
-def segments(key: str) -> list[str]:
-    s = _CAMEL2.sub(r"\1 \2", _CAMEL1.sub(r"\1 \2", key))
-    return [p.lower() for p in re.split(r"[\s_.\-\[\]@]+|(?<=[A-Za-z])(?=\d)|(?<=\d)(?=[A-Za-z])", s) if p]
 
 
 def key_ok(key: str, values: set, extra: set, deny_segments: frozenset = frozenset()) -> bool:
@@ -62,7 +45,10 @@ splunktego source sample events event formats format length lines line min max p
 keys seen value values shapes shape splunk says not trusted field fields count distinct of the and per
 json kv csv syslog xml text empty ipv4 ipv6 int float hex uuid ts iso8601 epoch email url domain path win unix
 word words none up to kept are traffic counts
-""".split())
+parsed whole with outside template templates only first each free replaced by their lengths dropped masked
+joined its number samples withheld leak check found in it more shown body would pass github character limit
+other past counted header after
+""".split()) | STOPWORDS
 
 
 def _says_values(splunk_says) -> set:
@@ -123,6 +109,14 @@ class ValueSet:
         self._flush()
         return self.db.execute("SELECT 1 FROM v WHERE s=?", (str(s).lower(),)).fetchone() is not None
 
+    def hits(self, items):
+        """The lowercased `items` that are values, looked up 500 at a time."""
+        self._flush()
+        items = list(items)
+        for i in range(0, len(items), 500):
+            b = items[i:i + 500]
+            yield from (r[0] for r in self.db.execute(f"SELECT s FROM v WHERE s IN ({','.join('?' * len(b))})", b))
+
     def close(self):
         self.db.close()
         if self.path is not None:
@@ -141,59 +135,141 @@ class _Lookup:
         return s in self.names or s in self.values
 
 
-def render(pseudonym: str, profile: dict, splunk_says: dict | None, values, names: set, extra: set) -> str:
-    banned = _Lookup(values, names)
-    name_segs = frozenset(seg for n in names for seg in segments(n) if len(seg) >= 3 and seg not in keywords())
-    numbered: dict[str, str] = {}
+_WORD_TOKENS = ("<word>", "<Word>", "<WORD>")
 
-    def name_of(key):
-        if key_ok(key, banned, extra, name_segs):
+
+def render(pseudonym: str, profile: dict, splunk_says: dict | None, values, names: set, extra: set) -> str:
+    """K1: `splunk_says` is not shown (Splunk's own extraction is not trusted); `anonymised_body` still adds its
+    values to the leak check."""
+    banned = _Lookup(values, names)
+    nms = _checked_names(names)
+    name_segs = frozenset(seg for n in names for seg in segments(n) if len(seg) >= 3 and seg not in keywords())
+    events = int(profile.get("events") or 0)
+    numbered: dict[str, str] = {}
+    clear_parts: set = set()
+
+    def structural(key, n):
+        """K2: a key made of words, in at least 10 events and 5% of the sample (`n`: events that carry it), no
+        piece of it a value or name of the sample."""
+        if not (1 <= len(key) <= 40) or not _KEY_RE.fullmatch(key) or sum(c.isdigit() for c in key) > 2:
+            return False
+        if n < 10 or n * 20 < events or key in banned:
+            return False
+        for seg in segments(key):
+            if len(seg) > 30 or seg in name_segs:
+                return False
+            if not (seg.isdigit() and len(seg) <= 2) and not (seg.isalpha() and token(seg) in _WORD_TOKENS):
+                return False
+        return not _found(f"`{key}`", banned.values, nms)
+
+    def name_of(key, n):
+        if key_ok(key, banned, extra, name_segs) or structural(key, n):
+            clear_parts.update(part for part in re.split(r"[.@\[\]]+", key) if part)
             return f"`{key}`"
         if key not in numbered:
             numbered[key] = f"<key#{len(numbered) + 1}>"
         return numbered[key]
 
+    def shown(kind, x):
+        """K3: a piece as it may leave. A kept word that is a value or name is masked; a key shows as K2 decided."""
+        if kind == "w" and (x in banned or any(seg in name_segs for seg in segments(x))):
+            return ["t", token(x)]
+        if kind == "k" and not x.startswith("<"):
+            if x in clear_parts or key_ok(x, banned, extra, name_segs):
+                return ["k", x]
+            return ["k", numbered.get(x, "<key>")]
+        return [kind, x]
+
     ln, li = profile.get("length", {}), profile.get("lines", {})
     out = [f"<!-- splunktego:{pseudonym} -->", f"## Source {pseudonym}", "",
-           f"Sample: {profile.get('events', 0)} events"
+           f"Sample: {events} events"
            + (", up to 10 kept per shape (the counts are of the sample, not of the traffic)" if profile.get("per_shape") else "")
            + ". Formats: "
            + ", ".join(f"{k} {v}" for k, v in sorted(profile.get("formats", {}).items())) + ".",
            f"Length: min {ln.get('min', 0)}, p50 {ln.get('p50', 0)}, p95 {ln.get('p95', 0)}, max {ln.get('max', 0)}."
            f" Lines: min {li.get('min', 0)}, max {li.get('max', 0)}.",
-           "Timestamps: " + (_shapes(profile.get("timestamps", {})) or "none") + ".", "",
-           "| Key | Seen | Value shapes |", "| --- | --- | --- |"]
+           "Timestamps: " + (_shapes(profile.get("timestamps", {})) or "none") + "."]
+    by_format: dict = {}
+    for fs, n in (profile.get("parse") or {}).items():
+        f, _, state = fs.partition(":")
+        by_format.setdefault(f, {})[state] = n
+    if by_format:                                                       # K5
+        out.append("Parsed: " + "; ".join(
+            f + " " + ", ".join(f"{by_format[f][st]} {st}" for st in PARSE_STATES if st in by_format[f])
+            for f in sorted(by_format)) + ".")
+    out += ["", "| Key | Seen | Value shapes |", "| --- | --- | --- |"]
     for key, k in profile.get("keys", {}).items():
-        out.append(f"| {name_of(key)} | {k['n']} | {_shapes(k['tokens'])} |")
+        out.append(f"| {name_of(key, int(k.get('events') or 0))} | {k['n']} | {_shapes(k['tokens'])} |")
     if profile.get("other_keys"):
         out += ["", f"Other keys: {profile['other_keys']} occurrences of keys past the first {len(profile['keys'])}, not profiled."]
-    if splunk_says:
-        out += ["", "### Splunk says (not trusted)", "", "| Field | Count | Distinct | Value shapes |",
-                "| --- | --- | --- | --- |"]
-        for field, f in splunk_says.items():
-            vals = f.get("values") or []
-            if isinstance(vals, str):
-                try:
-                    vals = json.loads(vals)
-                except ValueError:
-                    vals = []
-            toks: Counter = Counter()
-            for v in vals:
-                if isinstance(v, dict):
-                    toks[token(str(v.get("value", "")))] += int(v.get("count") or 0)
-            for k in ("min", "max"):
-                if f.get(k) not in (None, ""):
-                    toks[token(str(f[k]))] += 0
-            out.append(f"| {name_of(field)} | {int(f.get('count') or 0)} | {int(f.get('distinct_count') or 0)}"
-                       f" | {_shapes(dict(toks))} |")
+
+    size = [len("\n".join(out))]
+
+    def add(lines):
+        out.extend(lines)
+        size[0] += sum(len(x) + 1 for x in lines)
+
+    def fits(text):
+        return size[0] + len(text) + 1 <= BODY_LIMIT
+
+    def fence(text):
+        return text.replace("~~~", "~ ~ ~")
+
+    samples = profile.get("samples") or []
+    if samples:                                                         # K3
+        add(["", "### Samples", "", f"The first {len(samples)} events of the sample, values replaced by their shape."])
+        for i, ps in enumerate(samples, 1):
+            text = fence("".join(x for _, x in collapse([shown(kind, x) for kind, x in ps])))
+            block = ["", "~~~", text, "~~~"]
+            if _found(text, banned.values, nms):
+                add(["", f"Sample {i} withheld: the leak check found a sample value or name in it."])
+            elif not fits("\n".join(block) + "\n### Line templates"):
+                add(["", f"Sample {i} not shown: with its {len(text)} characters the body would pass GitHub's "
+                          "65,536-character limit."])
+            else:
+                add(block)
+
+    lines: Counter = Counter()
+    for ps, n in profile.get("templates") or []:
+        lines[fence("".join(x for _, x in normalize([shown(kind, x) for kind, x in ps])))] += n
+    if lines:                                                           # K4
+        add(["", "### Line templates", "",
+             "The first line of each key=value, syslog and free-text event, values replaced by their shape (lengths "
+             "dropped, masked words joined), with its number of events.", "", "~~~"])
+        held = held_n = over = over_n = 0
+        for line, n in sorted(lines.items(), key=lambda kv: (-kv[1], kv[0])):
+            row = f"{n}\t{line}"
+            if _found(line, banned.values, nms):
+                held, held_n = held + 1, held_n + n
+            elif over or not fits(row + "\n~~~"):
+                over, over_n = over + 1, over_n + n
+            else:
+                add([row])
+        add(["~~~"])
+        if profile.get("other_templates"):
+            add(["", f"Other templates: {profile['other_templates']} events past the first {len(profile['templates'])}"
+                     " distinct templates, counted only."])
+        if held:
+            add(["", f"{held} templates ({held_n} events) withheld: the leak check found a sample value or name in them."])
+        if over:
+            add(["", f"{over} more templates ({over_n} events) not shown: the body would pass GitHub's "
+                     "65,536-character limit."])
     return "\n".join(out) + "\n"
 
 
+# Separators for the leak check: whitespace, pipes, backticks, and the shape tokens the renderer writes (exactly
+# these, so a raw `<name>` in a sample is still looked at).
+_SPLIT = re.compile(r"[\s|`]+|<(?:empty|ipv4|ipv6|int(?::\d+)?|float|hex(?::\d+)?|uuid|ts:(?:iso8601|syslog|epoch)"
+                    r"|email|url|domain|path:(?:win|unix)|word|words(?::\d+)?|text(?::(?:1-8|9-32|33-128|129\+))?"
+                    r"|key(?:#\d+)?|syslog header)>", re.I)
+
+
 def _candidates(body: str):
-    """Every run of whole word/punctuation pieces inside each whitespace, pipe or backtick separated chunk of the
-    body, lowercased: a value or name can only appear in a body as one of these."""
+    """Every run of whole word/punctuation pieces inside each chunk of the body between separators (`_SPLIT`),
+    lowercased: a value or name can only appear in a body as one of these. A shape token is never a value, so it
+    ends a chunk; each distinct chunk is looked at once."""
     out = set()
-    for chunk in re.split(r"[\s|`]+", body.lower()):
+    for chunk in set(_SPLIT.split(body.lower())):
         pieces = re.findall(r"\w+|\W", chunk)
         for i in range(len(pieces)):
             run = ""
@@ -224,16 +300,21 @@ def _checked_names(names) -> set:
     return out
 
 
-def leaks(body: str, values, names: set) -> list[str]:
-    vals = values if isinstance(values, ValueSet) else {str(v).strip().lower() for v in values}
-    nms = _checked_names(names)
+def _found(body: str, vals, nms: set) -> list[str]:
+    """`vals`: lowercased values (a set or a ValueSet); `nms`: from `_checked_names`."""
+    cands = {c for c in _candidates(body) if not c.isdigit()}
+    hits = vals.hits(cands) if isinstance(vals, ValueSet) else (c for c in cands if c in vals)
     found = []
-    cands = [c for c in _candidates(body) if not c.isdigit()]
-    if any(c in vals for c in cands if c not in TEMPLATE_WORDS and not _generic(c)):
+    if any(c not in TEMPLATE_WORDS and not _generic(c) for c in hits):
         found.append("value")
-    if any(c in nms for c in cands):
+    if not nms.isdisjoint(cands):
         found.append("name")
     return found
+
+
+def leaks(body: str, values, names: set) -> list[str]:
+    vals = values if isinstance(values, ValueSet) else {str(v).strip().lower() for v in values}
+    return _found(body, vals, _checked_names(names))
 
 
 def anonymised_body(pseudonym: str, profile: dict, splunk_says: dict | None, values, names: set,

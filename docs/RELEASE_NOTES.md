@@ -1,5 +1,31 @@
 # Release notes
 
+## Release 6 (2026-12-09): shape reports a parser can be written from
+
+Owner, after the first issues were posted: even the keys were masked, and the raw events were not shown. Reports now
+show the raw structure with every value masked. Spec K1-K7 in `docs/MATURATION.md`; rulings in
+`docs/decisions/release-6.md`.
+
+### Changed
+
+- **Masked samples.** Each report shows the first 5 events of the sample whole, every line: keys, quoting,
+  punctuation, nesting and order as they are, every value and every non-generic word replaced by its shape token
+  (`<ipv4>`, `<int:4>`, `<words:3>`...). Generic words (the key word list and English function words) stay.
+- **Line templates.** For key=value, syslog and free-text sources, the first line of each event as a template
+  (lengths dropped, masked words joined) with the number of events of each, every template listed.
+- **Parse coverage.** "Parsed:" says, per format, how many events the raw parser read whole and how many it could
+  not (text outside key=value, XML that does not parse, free text read as a template only).
+- **Structural keys in the clear.** A key made of words that at least 10 events and 5% of the sample carry is
+  shown, unless a piece of it is a value or a name of the sample. Other keys stay `<key#N>`, also inside samples.
+- **"Splunk says" is gone.** Splunk's own field extraction is not trusted; its values still widen the leak check.
+- The leak check runs on each sample and template too: one that fails it is withheld (and said so) instead of
+  blocking the whole report. A report keeps under GitHub's 65,536-character limit and says what it left out.
+
+### Do this after updating
+
+Nothing: the update restarts Voyager by itself. The next *Profile sources now* profiles every source again,
+whatever *Re-profile after* says, and each existing issue gets the new report as a comment.
+
 ## Release 5.2 (2026-12-09): no reinstall warning while the session arrives
 
 Owner: the userscript only has to deliver the session. Settings asked for a reinstall whenever a tab still ran an

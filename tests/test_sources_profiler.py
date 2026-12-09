@@ -107,7 +107,8 @@ class ProfilerTest(unittest.TestCase):
             self.assertEqual({e["action"] for e in entries}, {"issue"})
             for e in entries:
                 body = st.entry(e["id"])["body"]
-                self.assertIn("### Splunk says (not trusted)", body)
+                self.assertNotIn("Splunk says", body)
+                self.assertIn("### Samples", body)
                 for s in REAL:
                     self.assertNotIn(s, body)
         finally:

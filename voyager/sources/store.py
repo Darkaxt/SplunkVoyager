@@ -17,6 +17,9 @@ import time
 from pathlib import Path
 
 from voyager import cookie_crypt
+from voyager.sources.shape import Profile
+
+PROFILE_VERSION = Profile.VERSION
 
 SCHEMA_VERSION = 1
 PREFIX = {"index": "ix", "sourcetype": "st", "source": "src", "host": "h"}
@@ -157,8 +160,11 @@ class SourcesStore:
         self.db.commit()
 
     def profiled_since(self, since: float) -> set:
-        """Pseudonyms profiled (from any source) at or after `since`."""
-        return {r[0] for r in self.db.execute("SELECT pseudonym FROM profiles WHERE profiled_at >= ?", (since,))}
+        """Pseudonyms profiled (from any source) at or after `since` by the current profile version: one made
+        before K7 is profiled again whatever its age, so its issue gets the new body."""
+        return {r[0] for r in self.db.execute(
+            "SELECT pseudonym FROM profiles WHERE profiled_at >= ? AND json_extract(profile_json, '$.v') = ?",
+            (since, PROFILE_VERSION))}
 
     def names(self) -> list:
         """The local-only pseudonym map, for the Sources page."""
@@ -167,9 +173,13 @@ class SourcesStore:
 
 
 def shape_hash(profile: dict) -> str:
-    """What a shape is, without its counts: formats, keys and their token kinds."""
+    """What a shape is, without its counts: formats, keys and their token kinds, the profile version and the line
+    templates of at least 5% of the sample. Samples are not part of it (K7): other events, same shape."""
+    events = profile.get("events", 0) or 0
     core = {"formats": sorted(profile.get("formats", {})),
-            "keys": {k: sorted(v.get("tokens", {})) for k, v in profile.get("keys", {}).items()}}
+            "keys": {k: sorted(v.get("tokens", {})) for k, v in profile.get("keys", {}).items()},
+            "v": profile.get("v"),
+            "templates": sorted(json.dumps(t) for t, n in profile.get("templates", []) if n * 20 >= events)}
     return hashlib.sha256(json.dumps(core, sort_keys=True).encode("utf-8")).hexdigest()
 
 

@@ -152,9 +152,8 @@ The owner chose 1, with SQLite wherever possible.
   (`index=* | stats count by index, sourcetype`, known to work for the owner's account) lists the sources and their volumes. For each
   index/sourcetype, a cheap profiling search runs over a sample of recent events (sampling, not a full scan):
   `| fieldsummary` for what Splunk extracts (field names, counts, distinct counts, numeric ranges), plus a set of
-  sampled `_raw` events for our own format analysis. Splunk's fields are recorded as "Splunk says", not trusted.
-  The fieldsummary `values`, `min` and `max` columns hold real values: they are turned into shape tokens like
-  everything else and never posted as such. Sources are profiled largest first and re-profiled periodically to
+  sampled `_raw` events for our own format analysis. Splunk's fields are not trusted and not reported (K1); the
+  fieldsummary `values`, `min` and `max` columns only widen the leak check. Sources are profiled largest first and re-profiled periodically to
   catch format changes.
 - Searches feed the same queue: sourcetypes that transforms return but no parser handles are profiled first.
 - For each profiled sourcetype, Voyager builds a **shape profile** from the sampled events: format
@@ -165,7 +164,11 @@ The owner chose 1, with SQLite wherever possible.
   emitted; anything else is dropped.
   - Values never appear, only shape tokens.
   - A key name is kept only if it looks like a field name (short identifier, no digits-heavy or
-    entity-shaped content); otherwise it becomes a shape token too.
+    entity-shaped content); otherwise it becomes a shape token too. A key made of words that most events carry
+    is structural and kept too (K2).
+  - Reports carry masked samples (the first 5 events, structure kept, values as shape tokens, only generic words
+    kept), line templates with their event counts and the parse coverage per format (K3-K5), so a parser can be
+    written and checked from the issues alone.
   - Index, sourcetype and source names are replaced by stable pseudonyms; the mapping stays local in
     `data/`.
   - The profile is checked against all values seen in the sample: any match blocks posting.

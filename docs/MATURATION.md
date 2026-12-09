@@ -317,6 +317,36 @@ character and a literal `_x0041_` read back unchanged; a value over the cell lim
 - **T3** A long run warns when no keep-alive tab is open. Analysis and store steps report progress (step
   stage and elapsed time), not just exporter windows.
 
+### K: shape reports that can be parsed (owner, 2026-12-09)
+Owner, after the first issues were posted: "even the keys are masked, how can that be useful to parse anything?",
+"I thought you were going to parse the raw instead", and "shipping the first 5 raw results doing our best to mask
+the IPs and similar will give information regarding the sourcetype shape, we can just iterate the parser
+identifying issues after each revision". A report must let a parser be written without the data leaving. Masking is
+allow-list: what is not known to be structure or generic vocabulary becomes its shape token.
+- **K1** Bodies carry nothing from Splunk's own field extraction ("Splunk says" is gone). Its values still widen the
+  leak check.
+- **K2** A key parsed from the raw is shown in the clear when it is structural: the key test of Q3 passes, or its
+  name is made of letters, `_.-@[]` and at most 2 digits, at most 40 characters, every part a word (not shaped like
+  an address, hash or number), no part from a real name of the inventory, seen in at least 10 events and 5% of the
+  sample, and no piece of it equal to a sample value or name. Otherwise it stays `<key#N>`.
+- **K3** Masked samples: the first 5 events of the sample, each whole (every line), with their exact structure
+  (keys, punctuation, quoting, nesting, order). A key in a sample is shown as K2 decided for it; a word is kept
+  only when it is generic vocabulary (the key word list or a short list of English function words) and not a
+  sample value or name; every other value or word becomes its shape token.
+- **K4** Line templates: for key=value, syslog and free-text events, the first line of each event as a K3 template
+  with lengths dropped (`<int>`, `<text>`) and runs of masked words joined (`<words>`), with the number of events of
+  each. Every template is listed; past 500 distinct templates the rest is counted (a stated criterion).
+- **K5** Parse coverage: per format, how many events the raw parser read whole, and how many it could not read
+  (key=value events with text outside the pairs, XML that does not parse).
+- **K6** No raw value is stored: a profile keeps key names (as before), generic words, punctuation and shape tokens.
+  The leak check of Q3 still runs on every body.
+- **K7** Profiles made before K are made again on the next run, whatever "Re-profile after" says, and their issues
+  get the new body as a comment. Samples do not change a shape's hash; templates of at least 5% of the sample do.
+*Accept (K1-K7):* every hostile fixture's body has no sensitive string (samples and templates included); a
+key=value fixture's sample keeps its keys and `=` with values as shapes; a free-text fixture gives a template that
+keeps its generic words; a structural key seen in 10+ events is in the clear, one seen in 2 is not; no "Splunk says";
+an old profile is profiled again; full suite green.
+
 ## Staged plan
 
 One ACTIVE stage at a time. Full suite at each stage's closure, plus a review agent over the stage diff.
@@ -334,6 +364,7 @@ One ACTIVE stage at a time. Full suite at each stage's closure, plus a review ag
 | 6 | Parser and analyzer plugin layer | P1-P5, U1 | |
 | 7 | Findings lists and polling at scale | H3-H5, C1-C5, U1 | **Release 4.1** |
 | 8 | Tests, UX, docs | T1-T3, A5, U1 | **Release 5** |
+| 9 | Shape reports that can be parsed (owner, 2026-12-09) | K1-K7 | **Release 6** |
 
 Order (owner, 2026-12-08): the canvas and the source reporting come first. Then (D6, 2026-12-09) stage 4.3,
 which removes every raw dump. New code lives in `voyager/` from
@@ -356,6 +387,7 @@ of the active stage is in `docs/plans/`.
 | 6 | COMPLETE (2026-12-09) | P1-P5, U1 (Stage 6 scope) | 0 | 1 (A1/U1: the by-path bootstrap of five job scripts, Stage 8, carried from Stage 5) | No release (ships with **Release 4.1**); see "Stage 6 evidence" below |
 | 7 | COMPLETE (2026-12-09) | H3-H5, C1-C5, U1 (Stage 7 scope) | 0 | 1 (A1/U1: the by-path bootstrap of five job scripts, Stage 8, carried from Stage 5) | **Release 4.1**; see "Stage 7 evidence" below |
 | 8 | COMPLETE (2026-12-09) | T1-T3, A5, U1 (incl. the Stage 5 deferral A1/U1: the by-path bootstrap) | 0 | 0 | **Release 5**; see "Stage 8 evidence" below |
+| 9 | COMPLETE (2026-12-09) | K1-K7 | 0 | 0 | **Release 6**; see "Stage 9 evidence" below |
 
 ### Stage 1 evidence (2026-12-08)
 
@@ -800,3 +832,33 @@ Release 5.1 (2026-12-09): the three minors deferred by the Stage 8 review are fi
 the field (shapes issue 1: a multi-line CSV event stopped Profile sources; the issue lookup used the search API,
 refused with 422) are fixed. Details and rulings: `docs/decisions/release-5.md`, section "Release 5.1".
 
+### Stage 9 evidence (2026-12-09, Release 6)
+
+Rulings and review outcomes: `docs/decisions/release-6.md`. Tests: `tests/test_sources_samples.py` (new) and the
+Q3 tests of `tests/test_sources_anonymise.py`.
+- K1: no "Splunk says" in any body; Splunk's values still reach the leak check (`test_no_splunk_says`,
+  `test_splunk_says_values_not_leaked`).
+- K2: a word key in 10+ of 20 events is clear, one in 2 is not; a key that is also a value never is; one event with
+  an array of the same key does not count as 10 (`test_structural_key_needs_enough_events`,
+  `test_structural_key_never_a_value`, `test_one_event_cannot_make_a_key_structural`).
+- K3: key=value and JSON samples keep keys, `=`, quoting and nesting with values as shapes; an event is whole
+  (every line); masked word runs are `<words:N>`; words with digits are masked (`test_kv_sample_*`,
+  `test_json_sample_*`, `test_whole_event_in_sample`, `test_masked_words_joined`, `test_words_with_digits_masked`).
+- K4: a free-text template keeps its generic words; a key=value value is not joined with the text after it
+  (`test_freetext_template_keeps_generic_words`, `test_masked_words_joined`).
+- K5: "Parsed:" per format with whole / text outside key=value / template only / not parsed (`test_parse_coverage`).
+- K6: samples and templates of the hostile fixtures hold no sensitive string; `<...>` in free text is not stored as
+  a key (`test_profile_keeps_no_raw_value`, `test_angle_brackets_in_free_text_are_not_keys`); every hostile
+  fixture's whole body has none (`test_no_fixture_value_in_body`).
+- K7: profiles carry `"v": 2`; older ones are not "recent" whatever their age; samples do not change the hash,
+  templates of 5% do (`test_old_profile_profiled_again`, `test_shape_hash`); a changed hash comments on the posted
+  issue (`test_changed_shape_gives_comment`).
+- GitHub's body limit: a body stays under 65,536 characters and names what it left out
+  (`test_body_stays_under_github_limit`, seen failing with the limit removed).
+- Laptops: templates cost about 24 microseconds per event; the leak check of a 53,000-character body of compact
+  JSON samples takes 0.04 s (48.7 s before the review fix; `test_large_json_sample_checked_quickly`).
+- Whole-branch review (fresh reviewer): 1 critical and 3 important fixed with tests that failed first (a minor
+  re-graded important); 1 important ruled (K2 word keys, residual risk recorded); 2 minors deferred.
+- Full suite (pipeline gate): 584 passed, 1 521 subtests; `data/` unchanged.
+- Refactoring assessment: the vocabulary and key helpers moved to `shape.py` (one owner, re-exported); the leak
+  check has one core (`_found`). No consolidation stage is needed.
