@@ -918,7 +918,7 @@ def cmd_build(args):
                 nodes[b]["hidden"] = True
                 dropped += 1
 
-    # full entity list -> CSV (the HTML only carries what a browser can handle)
+    # full entity list -> workbook (X3; the HTML only carries what a browser can handle)
     out = args.output or str(Path(args.case[0]) / (("combined_" if len(args.case) > 1 else "") +
                                                 ("graph_sanitized.html" if args.sanitize else "graph.html")))
     srcs_of = defaultdict(list)
@@ -927,27 +927,26 @@ def cmd_build(args):
             srcs_of[b].append(nodes[a]["label"])
     all_ents = sorted((n for n in nodes.values() if n["type"] != "source" and not n.get("seed")),
                       key=lambda n: -n["count"])
-    csv_path = None
+    list_path = None                         # the entity list's path (a workbook since Stage 4.2)
     if not args.sanitize:
-        csv_path = str(Path(out).with_name(Path(out).stem + "_entities.csv"))
-        with open(csv_path, "w", encoding="utf-8-sig", newline="") as fh:
-            w = csv.writer(fh)
-            w.writerow(["type", "value", "events", "first_utc", "last_utc", "infrastructure", "in_graph", "sources"])
+        from voyager.xlsx import write_xlsx
+        list_path = str(Path(out).with_name(Path(out).stem + "_entities.xlsx"))
+        ts = lambda t: datetime.fromtimestamp(t, timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        day = lambda t: ts(t) if t else ""
+
+        def ent_rows():
             for n in all_ents:
-                w.writerow([n["type"], n["label"], n["count"],
-                            datetime.fromtimestamp(n["first"], timezone.utc).strftime("%Y-%m-%d %H:%M:%S") if n["first"] else "",
-                            datetime.fromtimestamp(n["last"], timezone.utc).strftime("%Y-%m-%d %H:%M:%S") if n["last"] else "",
-                            "yes" if n.get("infra") else "", "" if n.get("hidden") else "yes",
-                            " | ".join(sorted(srcs_of[n["id"]]))])
+                yield [n["type"], n["label"], n["count"], day(n["first"]), day(n["last"]),
+                       "yes" if n.get("infra") else "", "" if n.get("hidden") else "yes",
+                       " | ".join(sorted(srcs_of[n["id"]]))]
             for k, (cnt, tmin, tmax, mask) in sorted(tail.items(), key=lambda kv: -kv[1][0]):
-                full = nodes.get(k)    # rare here, but a full node elsewhere: already written above
-                if full is not None:
+                if nodes.get(k) is not None:    # rare here, but a full node elsewhere: already written above
                     continue
                 typ, _, val = k.partition(":")
-                w.writerow([typ, val, cnt,
-                            datetime.fromtimestamp(tmin, timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
-                            datetime.fromtimestamp(tmax, timezone.utc).strftime("%Y-%m-%d %H:%M:%S"), "", "",
-                            " | ".join(sorted(l for i, l in enumerate(tail_src) if mask >> i & 1))])
+                yield [typ, val, cnt, ts(tmin), ts(tmax), "", "",
+                       " | ".join(sorted(l for i, l in enumerate(tail_src) if mask >> i & 1))]
+        write_xlsx(list_path, [("Entities", ["type", "value", "events", "first_utc", "last_utc", "infrastructure",
+                                            "in_graph", "sources"], ent_rows())])
     # keep in the HTML: everything drawn, plus the busiest hidden entities for the table
     nodes_all = set(nodes)
     extra = [n["id"] for n in all_ents if n.get("hidden")][:args.table_limit]
@@ -1053,9 +1052,9 @@ def cmd_build(args):
     left_out += n_tail
     if left_out:
         print(f"{left_out:,} low-count hidden entities left out of the HTML table (--table-limit {args.table_limit:,})"
-              + (f"; all are in {csv_path}" if csv_path else ""), file=sys.stderr)
-    elif csv_path:
-        print(f"Entity list: {csv_path}", file=sys.stderr)
+              + (f"; all are in {list_path}" if list_path else ""), file=sys.stderr)
+    elif list_path:
+        print(f"Entity list: {list_path}", file=sys.stderr)
 
 
 def ent_key_for_seed(v):
@@ -1151,7 +1150,7 @@ def main():
                         "or per index/sourcetype pair (the old behaviour)")
     b.add_argument("--table-limit", type=int, default=20000,
                    help="hidden (not drawn) entities kept in the HTML table, busiest first (default 20000); "
-                        "the full list always goes to *_entities.csv")
+                        "the full list always goes to *_entities.xlsx")
     b.add_argument("--title", default="IOC pivot graph")
     b.add_argument("--voyager-api", help=argparse.SUPPRESS)   # set by the Voyager GUI: in-page "Search it" buttons
     b.add_argument("--sanitize", action="store_true", help="replace every identifier by a placeholder, drop raw samples")

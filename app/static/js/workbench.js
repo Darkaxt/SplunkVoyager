@@ -394,9 +394,9 @@ const WB = (() => {
         <span class="muted">${esc(s.earliest)} → ${esc(s.latest || 'now')}</span>
         <button class="x" data-unmap="${esc(s.value)}" title="Remove this value and its Splunk results">×</button></span>`).join('') : '<div class="empty">Nothing yet.</div>';
       if (e.graph || e.auth) h += `<div class="actions" style="margin-top:6px">${e.graph ? `<a class="b" target="_blank" href="/inv/${slug}/files/${esc(e.graph)}">Open graph</a>` : ''}
-        ${e.csv ? `<a class="b" href="/inv/${slug}/files/${esc(e.csv)}">All entities (CSV)</a>` : ''}
+        ${e.xlsx ? `<a class="b" href="/inv/${slug}/files/${esc(e.xlsx)}">All entities (Excel)</a>` : e.csv ? `<a class="b" href="/inv/${slug}/files/${esc(e.csv)}">All entities (CSV)</a>` : ''}
         ${e.auth ? `<a class="b" target="_blank" href="/inv/${slug}/files/${esc(e.auth)}">Open auth report</a>` : ''}
-        ${e.auth_csv ? `<a class="b" href="/inv/${slug}/files/${esc(e.auth_csv)}">Auth events (CSV)</a>` : ''}</div>`;
+        ${e.auth_xlsx ? `<a class="b" href="/inv/${slug}/files/${esc(e.auth_xlsx)}">Auth events (Excel)</a>` : e.auth_csv ? `<a class="b" href="/inv/${slug}/files/${esc(e.auth_csv)}">Auth events (CSV)</a>` : ''}</div>`;
       $('#em-rebuild').disabled = !e.seeds.length;
       $('#em-auth').disabled = !e.seeds.length;
       $('#em-structure').disabled = !e.seeds.length;

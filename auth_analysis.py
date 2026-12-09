@@ -2,7 +2,7 @@
 source, from the raw events the entity mapper exported. Facts only, as an HTML report and a CSV of every
 parsed event.
 
-  python auth_analysis.py data\\investigations\\<case>        -> <case>\\entities\\auth_report.html (+ auth_events.csv)
+  python auth_analysis.py data\\investigations\\<case>        -> <case>\\entities\\auth_report.html (+ auth_events.xlsx)
 
 Formats parsed (from _raw; the dump holds _time, _raw, index, sourcetype, host):
   oracle:audit:db       LOGON rows: USERNAME, RETURNCODE, DB_NAME / CDB_NAME / CLUSTER_NAME, USERHOST, client
@@ -17,7 +17,6 @@ Formats parsed (from _raw; the dump holds _time, _raw, index, sourcetype, host):
 The same event found under several mapped values is counted once.
 """
 import argparse
-import csv
 import glob
 import hashlib
 import html
@@ -454,14 +453,21 @@ def _groups(events, key):
     return list(out.values())
 
 
-def write_csv(events, path):
-    cols = ["time_utc", "kind", "result", "code", "meaning", "account", "target", "target_host", "src_ip", "src_port",
-            "src_host", "os_user", "program", "privilege", "auth", "via", "sourcetype", "host"]
-    with open(path, "w", encoding="utf-8-sig", newline="") as fh:
-        w = csv.writer(fh)
-        w.writerow(cols)
-        for e in events:
-            w.writerow([utc(e["t"])] + [e.get(c, "") for c in cols[1:]])
+EVENT_COLS = ["time_utc", "kind", "result", "code", "meaning", "account", "target", "target_host", "src_ip", "src_port",
+              "src_host", "os_user", "program", "privilege", "auth", "via", "sourcetype", "host"]
+
+
+def write_events(events, ed):
+    """Every event: auth_events.xlsx for people (X2, values as text), auth_events.jsonl for the attack map."""
+    from voyager.xlsx import write_xlsx
+    ed = Path(ed)
+    rows = lambda: ([utc(e["t"])] + [e.get(c, "") for c in EVENT_COLS[1:]] for e in events)
+    write_xlsx(ed / "auth_events.xlsx", [("Auth events", EVENT_COLS, rows())])
+    tmp = ed / "auth_events.jsonl.tmp"
+    with open(tmp, "w", encoding="utf-8", newline="\n") as fh:       # ASCII JSON: a lone surrogate can't break it
+        for r in rows():
+            fh.write(json.dumps(dict(zip(EVENT_COLS, r)), default=str) + "\n")
+    tmp.replace(ed / "auth_events.jsonl")
 
 
 def _report(fh, facts, stats, title):
@@ -502,7 +508,7 @@ def main():
     events, stats = read_dump(root, log)
     facts = analyse(events)
     out = Path(a.output) if a.output else ed / "auth_report.html"
-    write_csv(events, out.with_name("auth_events.csv"))
+    write_events(events, out.parent)
     write_report(out, facts, stats, a.title)
     t = facts["totals"]
     log(f"{facts['logons']:,} logon attempts ({', '.join(f'{k} {v:,}' for k, v in sorted(t.items()))}), "

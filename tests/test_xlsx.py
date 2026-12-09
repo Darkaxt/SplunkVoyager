@@ -100,5 +100,67 @@ class WriterTest(unittest.TestCase):
         self.assertFalse(list(Path(self.d.name).glob("*.tmp")))
 
 
+ROOT = Path(__file__).resolve().parent.parent
+
+
+class InvestigationFilesTest(unittest.TestCase):
+    """X2-X4: the investigation page links the workbooks (and an older investigation's CSVs), the route serves
+    them as downloads, removing mapped values removes new and old files."""
+
+    @classmethod
+    def setUpClass(cls):
+        import json
+        cls.tmp = tempfile.TemporaryDirectory()
+        import voyager_settings
+        cls.vs = voyager_settings
+        cls._orig = voyager_settings.SETTINGS_PATH
+        voyager_settings.SETTINGS_PATH = Path(cls.tmp.name) / "settings.json"
+        from app import create_app
+        cls.c = create_app().test_client()
+        from app.services import workbench as wb
+        cls.wb = wb
+        cls.root = Path(cls.tmp.name) / "investigations"
+        new, old = ("graph_entities.xlsx", "auth_events.xlsx", "auth_events.jsonl"), ("graph_entities.csv", "auth_events.csv")
+        # rm-new / rm-old: the removal test's own copies, so test order does not matter
+        for slug, files in (("new", new), ("old", old), ("rm-new", new), ("rm-old", old)):
+            ed = cls.root / slug / "entities"
+            ed.mkdir(parents=True)
+            (cls.root / slug / "investigation.json").write_text(json.dumps({"slug": slug, "name": slug}))
+            (ed / "case.json").write_text(json.dumps({"seeds": [{"value": "x"}]}))
+            for f in files:
+                (ed / f).write_bytes(b"PK")
+        cls.patch = mock.patch.object(wb, "INV_ROOT", cls.root)
+        cls.patch.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.patch.stop()
+        cls.vs.SETTINGS_PATH = cls._orig
+        cls.tmp.cleanup()
+
+    def test_links(self):
+        e = self.wb.get_investigation("new")["entities"]
+        self.assertEqual((e["xlsx"], e["auth_xlsx"]), ("entities/graph_entities.xlsx", "entities/auth_events.xlsx"))
+        self.assertFalse(e["csv"] or e["auth_csv"])
+        e = self.wb.get_investigation("old")["entities"]
+        self.assertEqual((e["csv"], e["auth_csv"]), ("entities/graph_entities.csv", "entities/auth_events.csv"))
+        self.assertFalse(e["xlsx"] or e["auth_xlsx"])
+        js = (ROOT / "app" / "static" / "js" / "workbench.js").read_text(encoding="utf-8")
+        self.assertIn("All entities (Excel)", js)
+        self.assertIn("Auth events (Excel)", js)
+
+    def test_route_serves_workbooks(self):
+        r = self.c.get("/inv/new/files/entities/auth_events.xlsx")
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("attachment", r.headers.get("Content-Disposition", ""))
+        r.close()
+        self.assertEqual(self.c.get("/inv/new/files/entities/auth_events.jsonl").status_code, 404)
+
+    def test_removing_values_removes_new_and_old_files(self):
+        for slug in ("rm-new", "rm-old"):
+            self.wb.delete_entities(slug, ["x"])
+            self.assertEqual(sorted(p.name for p in (self.root / slug / "entities").iterdir()), ["case.json"])
+
+
 if __name__ == "__main__":
     unittest.main()

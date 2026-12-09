@@ -540,8 +540,14 @@ class AuthAnalysisTest(unittest.TestCase):
             html_ = Path(d, "entities", "auth_report.html").read_text(encoding="utf-8")
             self.assertIn('"logons": 18', html_)
             self.assertNotIn("__DATA__", html_)
-            rows = Path(d, "entities", "auth_events.csv").read_text(encoding="utf-8-sig").splitlines()
-            self.assertEqual(len(rows), 1 + 22)
+            import openpyxl                     # X2: a workbook for people, JSONL for the attack map, no CSV
+            ws = openpyxl.load_workbook(Path(d, "entities", "auth_events.xlsx")).active
+            self.assertEqual(ws.max_row, 1 + 22)
+            self.assertEqual(ws.cell(1, 1).value, "time_utc")
+            lines = Path(d, "entities", "auth_events.jsonl").read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(lines), 22)
+            self.assertEqual(set(json.loads(lines[0])), {c.value for c in ws[1]})
+            self.assertFalse(Path(d, "entities", "auth_events.csv").exists())
             # quick check: who sent failures to whom, and each named system's place
             import bf_check
             fl = bf_check.flows(events)
@@ -1124,7 +1130,8 @@ class EndToEndTest(unittest.TestCase):
         self.assertIn("linux_secure", html)
         self.assertIn('"kind":"cooccur"', html)       # the two seeds appear in the same web request
         self.assertRegex(html, "TCP_MISS/200[^\"]*(pad ){250}")   # N4: a 1,000-character sample event is kept whole
-        self.assertTrue((case / "graph_entities.csv").is_file())
+        self.assertTrue((case / "graph_entities.xlsx").is_file())          # X3
+        self.assertFalse((case / "graph_entities.csv").exists())
         # the same two values searched together: one search, shared events stored once, the same graph
         both = Path(self.tmp.name, "case_both")
         r = self.run_py("pivot_graph.py", "seeds", both, "198.51.100.23", "cb.attacker.example", "--earliest", "1792454400",
