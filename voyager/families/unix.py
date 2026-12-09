@@ -1,6 +1,7 @@
 """V4: Linux and Unix authentication, scheduled jobs, audit and host-agent logs."""
 from __future__ import annotations
 
+import json
 import re
 from ipaddress import ip_address
 
@@ -29,6 +30,11 @@ _AUDIT = re.compile(r"^(?:node=(\S+) )?type=([A-Z][A-Z0-9_]+) +msg=audit\((\d+(?
 _KV = re.compile(r'''(?<!\S)([A-Za-z_][\w-]*)=(?:"([^"\n]*)"|'([^'\n]*)'|([^\s]+))''')
 _PLAIN_USER = re.compile(rf"\b(?:Authenticated|Accepted|Failed) user {_USER}", re.I)
 _FROM = re.compile(r"\bfrom (\S+)(?: port (\d+))?", re.I)
+# One JSON object per audit event, records as keys (SYSCALL, EXECVE, CWD, PATH[], PROCTITLE, USER_LOGIN ...), with
+# names resolved in upper-case keys (AUID, UID); the event ID comes first.
+_AUDIT_JSON = re.compile(r'^\{\s*"ID"\s*:\s*"(\d+(?:\.\d+)?):\d+"')
+_AUDIT_PARTS = frozenset({"EXECVE", "CWD", "PATH", "PROCTITLE", "SOCKADDR", "ID"})
+_UNSET = frozenset({"unset", "-1", "4294967295", ""})
 _HOST_ACTION = re.compile(r"\b(authenticated|accepted|failed|denied|opened|closed|changed|updated)\b", re.I)
 
 
@@ -108,6 +114,10 @@ class Unix(Family):
             yield "action", m[1]
 
     def text_fields(self, raw, fmt):
+        if fmt == "json":
+            if m := _AUDIT_JSON.match(raw):
+                yield from self._audit_json(raw, m[1])
+            return
         if fmt not in ("text", "syslog", "kv"):
             return
         if m := _AUDIT.match(raw):
@@ -147,6 +157,28 @@ class Unix(Family):
         for k, v in values:
             if v:
                 yield label, k, v
+
+    @staticmethod
+    def _audit_json(raw, when):
+        try:
+            ev = json.loads(raw)
+        except ValueError:
+            return
+        kinds = [k for k, v in ev.items() if isinstance(v, dict) and k not in _AUDIT_PARTS and k.isupper()]
+        if not kinds:
+            return
+        kind = "SYSCALL" if "SYSCALL" in kinds else kinds[0]
+        rec = ev[kind]
+        argv = (ev.get("PROCTITLE") or {}).get("ARGV") or (ev.get("EXECVE") or {}).get("ARGV")
+        command = " ".join(str(a) for a in argv) if isinstance(argv, list) else rec.get("cmd")
+        user = next((str(rec[k]) for k in ("AUID", "UID", "acct") if str(rec.get(k, "")) not in _UNSET), None)
+        uid = rec.get("uid", rec.get("auid"))
+        for k, v in (("audit_type", kind), ("time", when), ("pid", rec.get("pid")),
+                     ("uid", None if uid is None else str(uid)), ("user", user),
+                     ("process", rec.get("exe") or rec.get("comm")), ("command", command),
+                     ("src_ip", rec.get("addr")), ("action", rec.get("success") or rec.get("res"))):
+            if v is not None and str(v) not in ("", "?"):
+                yield "auditd", k, str(v)
 
     @staticmethod
     def _audit(raw, match):

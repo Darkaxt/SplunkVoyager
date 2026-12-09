@@ -50,6 +50,20 @@ class UnixTest(unittest.TestCase):
                  src_ip="198.51.100.24", process="/usr/sbin/sshd"),
         ])
 
+    def test_audit_records_as_json(self):
+        # One JSON object per audit event (SYSCALL, EXECVE, CWD, PATH[], PROCTITLE), names already resolved.
+        self.check_fixture("unix_audit_json.log", [
+            dict(audit_type="SYSCALL", time="1796810400.125", pid="642", uid="0", user="jdoe",
+                 process="/usr/bin/id", command="id", action="accepted"),
+            dict(audit_type="SYSCALL", time="1796810460.500", pid="705", uid="33", user="www-data",
+                 process="/usr/bin/curl", command="curl http://203.0.113.80/x"),
+        ])
+
+    def test_json_with_an_id_key_is_not_audit(self):
+        for raw in ('{"ID":"abc","PATH":[{"item":0,"name":"/x"}]}',
+                    '{"ID":"1796810400.125:421","name":"/x","user":"jdoe"}'):
+            self.assertFalse(UNIX.recognised(read(raw)), raw)
+
     def test_agent_and_relay(self):
         self.check_fixture("unix_agent.log", [
             dict(time="2026-12-09T10:00:10Z", host="node.example.org", program="hostd", pid="800",
