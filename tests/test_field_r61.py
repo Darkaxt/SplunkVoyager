@@ -8,6 +8,7 @@ import tempfile
 import threading
 import unittest
 import unittest.mock
+from datetime import datetime, timedelta
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
@@ -169,6 +170,41 @@ class QueuedJobTest(unittest.TestCase):
             st = wb.job_status(d, jid, tail=0)
             self.assertEqual(st["status"], "interrupted")
             self.assertIn("runner", st["error"])
+
+    def _age(self, jd, seconds):
+        job = json.loads((jd / "job.json").read_text())
+        job["created"] = (datetime.now() - timedelta(seconds=seconds)).isoformat(timespec="seconds")
+        (jd / "job.json").write_text(json.dumps(job))
+
+    def test_old_queued_job_without_runner_is_interrupted(self):
+        """A job queued before Release 6.1 has no runner recorded; jobs are spawned as they are made, so one still
+        queued minutes later never started, and must not block the next posting."""
+        from app.services import workbench as wb
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            jid = wb._new_job(d, "poster", "Post", [{"name": "x", "argv": ["python", "-c", "0"]}], lock="poster")
+            self._age(d / "jobs" / jid, 600)
+            st = wb.job_status(d, jid, tail=0)
+            self.assertEqual(st["status"], "interrupted")
+            self.assertIn("never started", st["error"])
+
+    def test_requeued_job_is_queued_until_spawned(self):
+        """Resuming an old job queues it again: its age and its previous (dead) runner do not count."""
+        from app.services import workbench as wb
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            inv = d / "inv"
+            jid = wb._new_job(inv, "entities", "E", [{"name": "x", "argv": ["python", "-c", "0"]}], lock="entities")
+            dead = subprocess.Popen([sys.executable, "-c", "0"])
+            dead.wait()
+            with unittest.mock.patch.object(wb.subprocess, "Popen", return_value=dead):
+                wb._spawn(inv / "jobs" / jid)
+            self._age(inv / "jobs" / jid, 600)
+            with unittest.mock.patch.object(wb, "inv_dir", return_value=inv), \
+                    unittest.mock.patch.object(wb, "_spawn"), \
+                    unittest.mock.patch.object(wb, "_refresh_analysis_steps"):
+                wb.start_job("x", jid)
+            self.assertEqual(wb.job_status(inv, jid, tail=0)["status"], "queued")
 
 
 class TerminalRedrawTest(unittest.TestCase):

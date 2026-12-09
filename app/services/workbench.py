@@ -555,7 +555,8 @@ def start_job(slug, jid):
 
     def queue(job):
         _refresh_analysis_steps(d, job)
-        job.update(status="queued", error=None)
+        job.update(status="queued", error=None, queued_at=_now())
+        job.pop("runner", None)          # the previous run's runner: _spawn records the new one
     _modify_job(jd, queue)
     _spawn(jd)
     return jid
@@ -737,6 +738,17 @@ def investigation_etag(slug):
     return h.hexdigest()
 
 
+QUEUED_GRACE_S = 120
+
+
+def _age_s(stamp):
+    """Seconds since an ISO time stamp (_now()); 0 when there is none or it does not parse."""
+    try:
+        return (datetime.now() - datetime.fromisoformat(stamp)).total_seconds()
+    except (TypeError, ValueError):
+        return 0
+
+
 def _alive(pid, jid=None):
     """pid is a running job runner (of job jid when given): process numbers are reused after a restart."""
     from voyager import jobrun
@@ -794,6 +806,12 @@ def job_status(d, jid, tail=40):
     elif job.get("status") == "queued" and job.get("runner") and not _alive(job["runner"], jid):
         job["status"] = "interrupted"     # its runner ended before it started the job
         job["error"] = job.get("error") or "the job's runner process ended before it started the job"
+    elif job.get("status") == "queued" and not job.get("runner") and _age_s(job.get("queued_at")
+                                                                             or job.get("created")) > QUEUED_GRACE_S:
+        # every job is spawned as it is queued: no runner minutes later (a job queued before Release 6.1, or a
+        # spawn that failed) means it never started, and it must not block the next job of its kind
+        job["status"] = "interrupted"
+        job["error"] = job.get("error") or "the job never started"
     steps = job.get("steps", [])
     out = {k: job.get(k) for k in ("id", "kind", "title", "created", "started", "ended", "status", "rc", "error", "meta")}
     out["step"] = job.get("step", 0)
