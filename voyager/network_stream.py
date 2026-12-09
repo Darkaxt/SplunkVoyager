@@ -9,7 +9,11 @@ Each window's request groups (site, path, query) are looked at as they arrive an
 - target_size: per site + path, a sample of 501 average response sizes, for the median a payload's response is
   compared with (sampled per window row, not per merged group);
 - site_count: requests and rows per site, for the progress log;
-- cred: credentials in the request URLs, aggregated like the batch scan.
+- cred: credentials in the request URLs, aggregated like the batch scan;
+- crawl: the requests of the other groups per hour and source address, for the report's "related crawling" (an
+  attacking source's other requests). Under newest first, a source's requests after its attack arrive before the
+  attack does, so every source's are counted while the run goes; the report reads the attacking sources' only,
+  and once the whole range is done the other sources' are dropped.
 
 Nothing else of a window is written: no part file, no merged requests file. While the pull runs, a worker thread
 rebuilds the analysis, the attack store, the report and the findings from stream.db when windows were added (at
@@ -48,6 +52,7 @@ CREATE TABLE IF NOT EXISTS target_size(site TEXT, path TEXT, n INTEGER, reservoi
 CREATE TABLE IF NOT EXISTS site_count(site TEXT PRIMARY KEY, requests INTEGER, rows INTEGER);
 CREATE TABLE IF NOT EXISTS cred(kind TEXT, site TEXT, path TEXT, param TEXT, user TEXT, secret TEXT, requests INTEGER,
   qs TEXT, status TEXT, src TEXT, first TEXT, last TEXT, evidence TEXT, PRIMARY KEY(kind, site, path, param, user, secret));
+CREATE TABLE IF NOT EXISTS crawl(hour INTEGER, ip TEXT, n INTEGER, PRIMARY KEY(hour, ip)) WITHOUT ROWID;
 """
 
 
@@ -100,7 +105,7 @@ class NetworkSink(WindowSink):
         self._reset()
 
     def _reset(self):
-        self.groups, self.sizes, self.sites, self.creds, self.matched = {}, {}, {}, {}, {}
+        self.groups, self.sizes, self.sites, self.creds, self.matched, self.crawl = {}, {}, {}, {}, {}, {}
 
     def on_begin(self, w):
         self._reset()
@@ -150,6 +155,12 @@ class NetworkSink(WindowSink):
                 self._creds(r, key, n)
             if self._is_payload(key):
                 nf._add(self.groups.setdefault(key, nf._new_group()), r)
+            else:
+                et = nf._epoch(r.get("et"))
+                if et is not None and n:
+                    h = int(et // 3600 * 3600)
+                    for ip in nf._list(r.get("src")):
+                        self.crawl[(h, ip)] = self.crawl.get((h, ip), 0) + n
 
     def _creds(self, r, key, n):
         hits, ev = credentials.scan_row(r)
@@ -207,6 +218,8 @@ class NetworkSink(WindowSink):
             con.execute("INSERT OR REPLACE INTO cred VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
                         (*k, a["requests"], json.dumps(sorted(a["qs"])), json.dumps(sorted(a["status"])),
                          json.dumps(sorted(a["src"])), a["first"], a["last"], json.dumps(a["evidence"], ensure_ascii=False)))
+        con.executemany("INSERT INTO crawl VALUES (?,?,?) ON CONFLICT(hour, ip) DO UPDATE SET n = n + excluded.n",
+                        [(h, ip, n) for (h, ip), n in self.crawl.items()])
         self.kept = len(self.groups)
 
     def on_committed(self, w):
@@ -237,8 +250,29 @@ def _record(row):
     return nf._group_row(key, g)
 
 
-def refresh(run_dir, log=None):
-    """Analysis, attack store, report view, HTML report and findings from stream.db as it is now."""
+def _crawl_units(con, report, final):
+    """The report's "related crawling": the attacking sources' requests of the groups not kept, per hour and
+    address, as one summary unit (like the batch merge's voyager_summary units). final: the whole range is done,
+    so the other sources' counts can go."""
+    attack = nf._attack_cats(PA)
+    ips = {ip for u in report.get("units") or [] if u.get("effective_category") in attack
+           for o in u.get("occurrences") or [] for ip in (o.get("activity") or {}).get("source_ips") or ()}
+    con.execute("CREATE TEMP TABLE IF NOT EXISTS atk(ip TEXT PRIMARY KEY) WITHOUT ROWID")
+    con.execute("DELETE FROM temp.atk")
+    con.executemany("INSERT INTO temp.atk VALUES (?)", [(ip,) for ip in ips])
+    occ = [{"activity": {"first_seen": nf._utc(h), "request_count": n, "source_ips": [ip]}} for h, ip, n in
+           con.execute("SELECT hour, ip, n FROM crawl WHERE ip IN (SELECT ip FROM temp.atk) ORDER BY hour, ip")]
+    if final:
+        with con:
+            con.execute("DELETE FROM crawl WHERE ip NOT IN (SELECT ip FROM temp.atk)")
+    if occ:
+        report.setdefault("units", []).append({"unit_id": "voyager_summary_not_attack", "effective_category": "not_attack",
+                                               "occurrences": occ, "voyager_summary": True})
+
+
+def refresh(run_dir, log=None, final=False):
+    """Analysis, attack store, report view, HTML report and findings from stream.db as it is now (final: the
+    whole range is pulled)."""
     log = log or (lambda m: print(m, file=sys.stderr, flush=True))
     nd = Path(run_dir).resolve()
     db = nd / "stream.db"
@@ -258,6 +292,8 @@ def refresh(run_dir, log=None):
             for row in con.execute(f"SELECT id, site, uri_path, uri_query, {GRP_COLS} FROM grp ORDER BY id"):
                 yield from ass.analyze_record(_record(row), row[0], DEPTH)
         report = pan.build_report(items(), str(db), digest.hexdigest())
+        con.execute("COMMIT")
+        _crawl_units(con, report, final)
     finally:
         con.close()
     out = nd / "analysis.json"
@@ -313,7 +349,7 @@ def stream(run_dir, query, earliest, latest, chunk=None, *, base=None, locale=No
         done = sink.covered()
         sink.close()
     if done:
-        refresh(nd, log)
+        refresh(nd, log, final=rc == 0)
     else:
         log("No window finished: nothing to analyse yet")
     return rc

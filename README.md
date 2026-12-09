@@ -180,7 +180,9 @@ are committed together, so a run stopped or killed mid-window resumes at that wi
 While later windows download, the analysis, attack store, report and findings are rebuilt every 30 seconds or
 so; the job's progress says how much of the range is covered. `python network_feed.py refresh RUN_DIR` rebuilds
 them by hand. What a run keeps: every request group with a parameter worth analysing, per-site request counts,
-response sizes per target, and credentials found in URLs. Everything else of a window is dropped once it commits.
+response sizes per target, credentials found in URLs, and the other requests' count per hour and source address
+(the report's "related crawling" of attacking sources; the counts of sources that never attacked are dropped when
+the whole range is done). Everything else of a window is dropped once it commits.
 
 **Memory during the analysis (runs made before Release 4).** Before Payload Analyzer starts, Voyager plans its memory: a budget of 25% of
 the machine's RAM (`VOYAGER_ANALYSIS_MEMORY_GB` to change it). With every parameter it needs about 60 times the

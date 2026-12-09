@@ -70,6 +70,31 @@ class SinkTest(unittest.TestCase):
                           for t in ("grp", "target_size", "site_count", "cred", "pull_window")], [0] * 5)
 
 
+    def test_related_crawling_of_attacking_sources_kept(self):
+        """Review I4: an attacking source's other requests (the report's "related crawling") are kept whether
+        their window arrives before or after the attack's; other sources' are dropped when the run ends."""
+        atk, other = "203.0.113.7", "192.0.2.1"
+        self.window(1, [row("q=shoes", 4, 1792461700, 1792461800, [atk]),           # after the attack, seen first
+                        row("q=shoes", 9, 1792461700, 1792461800, [other])])
+        self.window(2, [row(SQLI, 2, 1792458000, 1792458100, [atk]),
+                        row("q=boots", 3, 1792454500, 1792454600, [atk])])          # reconnaissance, seen last
+        network_stream.refresh(self.tmp.name, log=lambda m: None, final=True)
+        import gzip
+        a = json.loads(gzip.decompress(Path(self.tmp.name, "analysis.json.gz").read_bytes()))     # the whole one
+        crawl = [o["activity"] for u in a["units"] if u.get("voyager_summary") for o in u["occurrences"]]
+        self.assertEqual(sorted((c["first_seen"], c["request_count"], c["source_ips"]) for c in crawl),
+                         [(network_feed._utc(1792454400), 3, [atk]), (network_feed._utc(1792461600), 4, [atk])])
+        sys.path.insert(0, str(ROOT / "payload_analyzer"))
+        import report_builder
+        v = json.loads(Path(self.tmp.name, "analysis.view.json").read_text(encoding="utf-8"))
+        self.assertEqual(report_builder.build_model(v)["crawl"]["requests"], 7)            # what the report shows
+        con = sqlite3.connect(Path(self.tmp.name, "stream.db"))
+        try:
+            self.assertEqual({ip for (ip,) in con.execute("SELECT ip FROM crawl")}, {atk})
+        finally:
+            con.close()
+
+
 class StreamTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

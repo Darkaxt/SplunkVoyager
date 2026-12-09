@@ -23,9 +23,10 @@ authentication analysis needs it. An unfinished one is pulled again, newest firs
   covered. A run stopped mid-window resumes at that window and counts nothing twice.
 - **What a network run keeps**: every request group with a parameter worth analysing, with its counts, times and
   sources; per-site request counts; response sizes per target; credentials found in URLs. Everything else in a
-  window is dropped once the window commits. The full mode's "related crawling" list (an attacker's other
-  requests) is no longer kept: with the newest window first, those requests often arrive before the attack that
-  makes them related.
+  window is dropped once the window commits, except a count per hour and source address of the requests not
+  kept: the report's "related crawling" (an attacking source's other requests) reads the attacking sources'
+  counts, whether their window came before or after the attack's, and when the whole range is done the other
+  sources' counts are dropped.
 - **Re-analyse** on a run made by this release rebuilds the analysis, attack store, report and findings from
   `stream.db`; Splunk isn't queried. Requests that were not kept are not stored anywhere, so to look at them with
   a newer Payload Analyzer, run the search again. A run made before this release is re-analysed from its export,
