@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "splunkvoyager"
-version = "8.1"
+version = "9"
 description = "Splunk exports, investigations and network analysis from a local web app"
 readme = "README.md"
 license = { file = "LICENSE" }
