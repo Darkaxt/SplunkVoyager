@@ -262,8 +262,9 @@ investigations, U1).
 - **X5** Query results: "Export CSV" is gone; "Export XLSX" uses the X1 writer. Unused CSV code in the page scripts
   is removed.
 - **X6** Attack map SQL console: "Excel" downloads every row of the query (not only the rows shown), through X1.
-- **X7** `splunk_export.py` writes JSONL only (`-f jsonl`, the default); the app already used only JSONL. Older
-  CSV exports stay readable.
+- **X7** `splunk_export.py` writes JSONL only (`-f jsonl`, the default). The pivot graph's stage 1 pulls, which used
+  CSV, pull JSONL. Older CSV exports stay readable: a finished older pull is read as it is, an unfinished one is
+  started again (the pivot graph) or refused with how to start it again (`splunk_export.py run`).
 *Accept (X1-X7):* a value starting with `=` reads back from the workbook as that text with no formula; an XML-illegal
 character and a literal `_x0041_` read back unchanged; a value over the cell limit and a sheet over the row limit
 (limits lowered in the test) keep every character and row; no production code writes CSV; full suite green.

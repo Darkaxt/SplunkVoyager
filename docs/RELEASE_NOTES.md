@@ -1,5 +1,32 @@
 # Release notes
 
+## Release 3.2 (2026-12-09): Excel workbooks instead of CSV
+
+Maturation stage 4.2 complete (`docs/MATURATION.md`, requirements X1-X7). Voyager writes no CSV. A CSV opened in
+Excel runs a logged value such as `=HYPERLINK(...)` as a formula; in Voyager's workbooks every value is text.
+
+### Do this after updating
+
+Nothing is required. Older investigations keep their CSV files, and the investigation page still links them until
+the next run writes the workbooks. One exception: an export you started with `splunk_export.py run -f csv` before
+updating, and that has not finished, cannot go on (Voyager no longer writes CSV). The exporter says so; start it
+again in a new folder. Its finished parts stay readable.
+
+### Changed
+
+- **Workbooks**: authentication events (`entities/auth_events.xlsx`) and the pivot graph's entity list
+  (`<graph>_entities.xlsx`) are Excel workbooks. The investigation page links them as "All entities (Excel)" and
+  "Auth events (Excel)". Every value is text, never a formula. Nothing is cut to fit Excel: a value longer than a
+  cell holds (32,767 characters) continues whole in a "Long values" sheet, and more rows than a sheet holds
+  continue on the next sheet with the header. Control characters are kept, in Excel's own escaped form.
+- **Query results**: "Export CSV" is gone. "Export Excel" downloads a workbook written by the same writer (the
+  query page has the button too). JSON export and copy are unchanged.
+- **Attack map SQL console**: "Excel" downloads every row of the statement, not only the 1,000 shown.
+- **Exporter**: `splunk_export.py` writes JSONL only (`-f jsonl`, the default); `-f csv` is refused. The pivot
+  graph's first stage pulls JSONL too. A first stage an older version finished in CSV is still read.
+- **Speed**: on a 200,000-event test dump, the authentication analysis with its workbook takes 21.9 s and 519 MB
+  at most (Release 3.1: 22.3 s, 519 MB with the CSV).
+
 ## Release 3.1 (2026-12-09): no count caps in reports
 
 Maturation stage 4.1 complete (`docs/MATURATION.md`, requirements N1-N6). A report no longer leaves out a

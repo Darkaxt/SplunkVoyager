@@ -31,7 +31,10 @@ _BAD_NAME = re.compile(r"[\[\]:*?/\\]")
 
 def escape(s):
     """The text as Excel stores it: a literal _xHHHH_ protected, then every character XML can't hold escaped."""
-    s = _LITERAL.sub(r"_x005F_\1", s)
+    if "_x" in s:
+        s = _LITERAL.sub(r"_x005F_\1", s)
+    if s.isascii() and s.isprintable():         # the common case: nothing XML can't hold (saves a regex pass)
+        return s
     return _ILLEGAL.sub(lambda m: "_x%04X_" % ord(m.group()), s)
 
 
@@ -101,18 +104,21 @@ class _Book:
         return head + note
 
     def cell(self, ref, v):
-        if v is None:
+        if type(v) is str:                          # most values: checked first (this runs once per cell)
+            esc = escape(v)
+        elif v is None:
             return ""
-        if isinstance(v, bool):
+        elif isinstance(v, bool):
             return f'<c r="{ref}" t="b"><v>{int(v)}</v></c>'
-        if isinstance(v, int) and abs(v) < 10 ** 15:
+        elif isinstance(v, int) and abs(v) < 10 ** 15:
             return f'<c r="{ref}"><v>{v}</v></c>'
-        if isinstance(v, float) and math.isfinite(v):
+        elif isinstance(v, float) and math.isfinite(v):
             return f'<c r="{ref}"><v>{v!r}</v></c>'
-        esc = escape(v if isinstance(v, str) else str(v))
-        if _units(esc) > MAX_CELL:
+        else:
+            esc = escape(str(v))
+        if len(esc) * 2 > MAX_CELL and _units(esc) > MAX_CELL:
             esc = self.long(esc)
-        return self.text(ref, esc)
+        return f'<c r="{ref}" t="inlineStr"><is><t xml:space="preserve">{_xml(esc)}</t></is></c>'
 
     @staticmethod
     def text(ref, esc, style=""):
@@ -169,7 +175,7 @@ def write_xlsx(path, sheets):
     long_path = path.with_name(path.name + ".long.tmp")
     total = 0
     try:
-        with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
+        with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED, compresslevel=1) as z:   # 1: far less CPU, a slightly larger file
             b = _Book(z, long_path)
             for name, header, rows in sheets:
                 total += _sheet(b, name, header, rows)

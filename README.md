@@ -158,7 +158,7 @@ failures on one account, peak in 10 minutes), an hourly timeline, listener conne
 failures and alert-log logons. Parsed: `oracle:audit:db` LOGON rows, `oracle:audit:text` CONNECT records
 (length-prefixed fields, so SQL text is never mistaken for a status), `oracle:listener:xml`, `oracle:alert:xml`,
 Windows Security 4624/4625/4648/4740/4771/4776, Linux sshd / pam / faillock. An event exported under several
-mapped values counts once. Output: `entities/auth_report.html` and `entities/auth_events.csv`; by hand:
+mapped values counts once. Output: `entities/auth_report.html` and `entities/auth_events.xlsx` (an Excel workbook; `auth_events.jsonl` beside it feeds the attack map); by hand:
 `python auth_analysis.py data\investigations\<case>`. `python bf_check.py data\investigations\<case> [system ...]` is the quick version in the terminal: failed logons
 and connections by direction (source -> destination, failures, lockouts, successes, accounts, first/last), and
 for each system named, the failures it sent and those it received. `python auth_samples.py <case>` picks a few raw events

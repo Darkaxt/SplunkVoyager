@@ -149,22 +149,31 @@ def case_save(case_dir, case):
     os.replace(tmp, p)
 
 
+def stale_pull(out_dir, query, masks, fmt):
+    """A pull folder this version cannot go on with: made with another query, or an unfinished pull in another
+    format (an older version's CSV, Stage 4.2). A finished older pull is kept and read as it is."""
+    man = Path(out_dir) / "manifest.json"
+    if not man.is_file() or (Path(out_dir) / "node.json").is_file():
+        return False
+    try:
+        m = json.loads(man.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        m = {}
+    old = m.get("query", "")
+    if old.strip() != (mask_all(query, masks) if masks else query).strip():
+        return True
+    return m.get("format", fmt) != fmt and any(w.get("state") != "done" for w in m.get("windows", []))
+
+
 def run_export(args, query, out_dir, earliest, latest, chunk, fmt, masks=(), windows=None):
     shown = mask_all(query, masks) if masks else query
     print(f"\n>>> export -> {out_dir}\n    {shown[:300]}", flush=True)
     if args.dry_run:
         return 0
     se, sp = exporter(args)
-    man = Path(out_dir) / "manifest.json"
-    if man.is_file() and not (Path(out_dir) / "node.json").is_file():
-        try:
-            old = json.loads(man.read_text(encoding="utf-8")).get("query", "")
-        except (OSError, ValueError):
-            old = ""
-        if old.strip() != mask_all(query, masks).strip() if masks else old.strip() != query.strip():
-            # an unfinished pull made with a query this version no longer writes: start it again
-            print(f"    (the unfinished pull in this folder used another query: starting it again)", flush=True)
-            shutil.rmtree(out_dir, ignore_errors=True)
+    if stale_pull(out_dir, query, masks, fmt):
+        print(f"    (the unfinished pull in this folder used another query or format: starting it again)", flush=True)
+        shutil.rmtree(out_dir, ignore_errors=True)
     ns = argparse.Namespace(query=query, out_dir=str(out_dir), earliest=earliest, latest=latest, chunk=chunk,
                             format=fmt, app=args.app, max_jobs=args.max_jobs, max_attempts=4,
                             accept_incomplete=False, retry_failed=True, keep_jobs=False, merge=False,
@@ -245,7 +254,9 @@ def stage1_nodes(stage_dir, col="count"):
     """{(index, sourcetype): {'count': n, 'bins': {bin_epoch: n}}} from the stage-1 run (col: the count column,
     s<i> for one value of a search of several)."""
     nodes = {}
-    for row in read_parts(stage_dir, "csv"):
+    # JSONL since Stage 4.2; a finished pull of an older version is CSV
+    rows = read_parts(stage_dir, "jsonl") if exportfiles.parts(stage_dir, "jsonl") else read_parts(stage_dir, "csv")
+    for row in rows:
         idx, st = row.get("index", ""), row.get("sourcetype", "")
         t = to_epoch(row.get("_time"))
         try:
@@ -302,7 +313,7 @@ def cmd_seed(args):
     # ---- stage 1
     base = args.base_search or "index=*"
     q1 = f"{base} {terms} | bin _time span=1h | stats count by index sourcetype _time"
-    rc = run_export(args, q1, seed_dir / "stage1", sd["earliest"], sd["latest"], args.chunk_stage1, "csv", masks)
+    rc = run_export(args, q1, seed_dir / "stage1", sd["earliest"], sd["latest"], args.chunk_stage1, "jsonl", masks)
     if rc != 0:
         sys.exit(f"Stage 1 did not finish (exit {rc}). Rerun the same command to resume.")
     if args.dry_run:
@@ -489,7 +500,7 @@ def run_group(args, gid):
     sums = " ".join(f"sum(s{i}) as s{i}" for i in sorted(terms))
     base = args.base_search or "index=*"
     q1 = f"{base} {any_terms} | eval {marks} | bin _time span=1h | stats count {sums} by index sourcetype _time"
-    rc = run_export(args, q1, gdir / "stage1", g["earliest"], g["latest"], args.chunk_stage1, "csv")
+    rc = run_export(args, q1, gdir / "stage1", g["earliest"], g["latest"], args.chunk_stage1, "jsonl")
     if rc != 0:
         print(f"  !! stage 1 did not finish (exit {rc}). Rerun the same command to resume.")
         return 1
