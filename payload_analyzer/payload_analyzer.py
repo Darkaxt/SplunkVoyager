@@ -283,6 +283,7 @@ import hashlib
 import gzip
 import json
 import os
+import bisect
 import re
 import sys
 import tempfile
@@ -296,7 +297,7 @@ from functools import lru_cache
 _spec = importlib.util.spec_from_file_location(_text(0), Path(__file__).with_name(_text(1)))
 paxio = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(paxio)
-ANALYZER_VERSION = '1.9.9'
+ANALYZER_VERSION = '1.9.10'
 TECHNIQUE_PRIORITY = (
     ('rce.',), ('file_access.',), ('sqli.out_of_band',), ('sqli.time_based',),
     ('sqli.error_based',), ('sqli.boolean_blind',), ('sqli.union_select',),
@@ -2172,6 +2173,44 @@ def _apply_spans(text, spans):
     return ''.join(parts) + text[pos:]
 
 
+_IOC_RUN = re.compile(r'[\w+.-]+')
+
+
+def _ioc_finditer(rx, resume, text, url, alt=None):
+    """rx.finditer(text), except that where a match ends inside a run of [\w+.-] characters and that run ends at
+    '@' (or '://' when url), the pattern without the token-start look-behind (resume) is tried once at that position:
+    an email or URL touching the previous IOC is found whole, as 1.9.8 found it. A run where that try failed is not
+    tried again (a later start in the same run fails the same way), so the scan stays linear.
+    A URL match with a prefix before its scheme's first letter (pre) yields to an IP address or host name (alt) that
+    starts inside that prefix, which 1.9.8 found first; the check reads only the URL's first token."""
+    runs = dead = None
+    n = len(text)
+    m = rx.search(text)
+    while m:
+        if alt is not None and m.lastgroup == 'url' and m.group('pre'):
+            first = m.start() + len(m.group('pre'))
+            a = alt.search(text, m.start(), m.start() + m.group('url').index('://') + 1)
+            if a and a.start() < first:
+                m = alt.match(text, a.start()) or m
+        yield m
+        pos = m.end()
+        m = None
+        if 0 < pos < n:
+            if runs is None:
+                runs = [(r.start(), r.end()) for r in _IOC_RUN.finditer(text)]
+                starts = [r[0] for r in runs]
+                dead = set()
+            i = bisect.bisect_right(starts, pos - 1) - 1
+            if i >= 0 and runs[i][0] < pos < runs[i][1]:
+                e = runs[i][1]
+                if e not in dead and (text.startswith('@', e) or (url and text.startswith('://', e))):
+                    m = resume.match(text, pos)
+                    if not (m and (m.group('email') or (url and m.group('url')))):
+                        dead.add(e)
+        if m is None and pos < n:
+            m = rx.search(text, pos)
+
+
 def _sanitizer(fixed=frozenset()):
     """Shared pseudonymisation core: one consistent entity table plus the text rewriting helpers.
 
@@ -2253,6 +2292,24 @@ def _sanitizer(fixed=frozenset()):
         r'''|(?P<win>(?:\\\\[\w.$-]+|(?<![A-Za-z])[A-Za-z]:(?=[\\/]))(?:[\\/]+[^\s<>"'|;&()\\/,]+)*[\\/]?)'''
         r'''|(?P<unix>(?<![\w/:.-])/[^\s<>"'?#;,()|&]+)'''
         r'|' + ent)
+    # Where a match ends inside a token, the next one may start right there (as in 1.9.8, whose patterns had no
+    # look-behind): resume_* are the patterns without it, tried once at that position (_ioc_finditer).
+    resume_ent = re.compile(ent.replace('(?<![\w.+-])', '', 1))
+    resume_main = re.compile(
+        r'''(?P<url>(?P<pre>(?:[^\WA-Za-z]|[+.-])*)[A-Za-z][\w+.-]*://[^\s<>"']*)'''
+        r'''|(?P<win>(?:\\[\w.$-]+|(?<![A-Za-z])[A-Za-z]:(?=[\/]))(?:[\/]+[^\s<>"'|;&()\/,]+)*[\/]?)'''
+        r'''|(?P<unix>(?<![\w/:.-])/[^\s<>"'?#;,()|&]+)'''
+        r'|' + ent.replace('(?<![\w.+-])', '', 1))
+    assert resume_ent.pattern != ent and '(?<![\w.+-])' not in resume_main.pattern
+
+    def ent_all(text):
+        out, prev = [], 0
+        for m in _ioc_finditer(ent_re, resume_ent, text, False):
+            out.append(text[prev:m.start()])
+            out.append(ent_sub(m))
+            prev = m.end()
+        out.append(text[prev:])
+        return ''.join(out)
     uris = set()
 
     def uri(value):
@@ -2277,34 +2334,39 @@ def _sanitizer(fixed=frozenset()):
 
     def sub(m):
         text = m.group()
-        if m.group('url'):
+        kind = m.lastgroup
+        if kind == 'url':
             # scheme://[credentials@]host[:port][/path][?query]; the rest of the URL gets the entity scan.
             pre = m.group('pre')
             text = text[len(pre):]
             scheme, rest = text.split('://', 1)
+            head = pre + ent_all(scheme)   # first, as 1.9.8 named it first; pre holds no IOC (_ioc_finditer)
             cred, host, tail = re.match(r'([^/?#@]*@)?(\[[^\]/]*\]?|[^/?#:\[]*)(.*)', rest, re.S).groups()
             core = host.strip('[]')
             port, path, query = re.match(r'(:\d+)?(/[^?#]*)?(.*)', tail, re.S).groups()
             if path in uris:
-                tail = (port or '') + uri(path) + ent_re.sub(ent_sub, query)
+                tail = (port or '') + uri(path) + ent_all(query)
             else:
-                tail = ent_re.sub(ent_sub, tail)
-            return (ent_re.sub(ent_sub, pre + scheme) + '://' + ent_re.sub(ent_sub, cred or '')
+                tail = ent_all(tail)
+            return (head + '://' + ent_all(cred or '')
                     + (host.replace(core, entity(core, True)) if core else host) + tail)
-        if m.group('win'):
+        if kind == 'win':
             return win_path(text)
-        if m.group('unix'):
+        if kind == 'unix':
             core = text.rstrip('.')
-            return uri(core) + text[len(core):] if core in uris else ent_re.sub(ent_sub, text)
+            return uri(core) + text[len(core):] if core in uris else ent_all(text)
         return entity(text)
 
     def percent_aware(spans):
         # Percent-encoded text: replace entities found in the decoded text; everything else keeps its encoding.
         return lambda t: _encoded_spans(t, spans) if _PERCENT.search(t) else spans(t)
 
-    def regex_spans(rx, fn):
-        return lambda t: [(m.start(), m.end(), r) for m in rx.finditer(t) if (r := fn(m)) != m.group()]
-    clean_spans = percent_aware(regex_spans(main_re, sub))
+    def regex_spans(rx, fn, finditer=None):
+        it = finditer or rx.finditer
+        return lambda t: [(m.start(), m.end(), r) for m in it(t) if (r := fn(m)) != m.group()]
+    alt_re = re.compile(ent.split('|', 1)[1])
+    assert alt_re.pattern.startswith('(?P<ip4>')
+    clean_spans = percent_aware(regex_spans(main_re, sub, lambda t: _ioc_finditer(main_re, resume_main, t, True, alt_re)))
 
     def names_spans():
         """Whole-word replacement spans of learned single-label host names (UNC servers, bare sites), or None."""

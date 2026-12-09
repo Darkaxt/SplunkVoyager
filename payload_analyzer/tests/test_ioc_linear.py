@@ -22,7 +22,14 @@ SHAPES = {
     'plus_scheme': "'a+' * (SIZE // 2) + ':/'",
     'word_scheme': "'ab' * (SIZE // 2) + ':'",
     'digits_letters': "'1a' * (SIZE // 2)",
+    # matches ending inside one long token, which ends in '@' with no domain: each resume must not rescan it
+    'resume_mail': "'1.1.1.1-' * (SIZE // 8) + 'a@'",
+    'resume_scheme': "'1.1.1.1-' * (SIZE // 8) + '1:/'",
 }
+# an IOC that touches the previous one keeps nothing in clear (1.9.9 left these local parts and the URL behind)
+TOUCHING = {'fe80::1-john.doe@example.com': 'john.doe', '\\srv+abc@x.example.com': 'abc',
+            '2001:db8::5_bob@corp.example.com': 'bob', '::1.alice@mail.example.org': 'alice',
+            'fe80::1-http://admin@files.example.org/x': 'files.example'}
 PROBE = '''
 import importlib.util, sys, time
 spec = importlib.util.spec_from_file_location("probe_analyzer", sys.argv[1])
@@ -44,6 +51,11 @@ class IocLinearTests(unittest.TestCase):
                     self.fail(f'{name}: {SIZE:,} characters took over 20 s')
                 self.assertEqual(p.returncode, 0, p.stderr[-500:])
                 self.assertLess(float(p.stdout.strip()), 2.0, name)
+
+    def test_touching_iocs_leave_nothing_in_clear(self):
+        for text, secret in TOUCHING.items():
+            with self.subTest(text):
+                self.assertNotIn(secret, a._sanitizer().clean(text))
 
     def test_sanitize_output_unchanged(self):
         with gzip.open(ROOT / 'tests' / 'fixtures' / 'sanitize_corpus.json.gz', 'rt', encoding='utf-8') as f:
