@@ -260,6 +260,21 @@ class SourcesStore:
             fam = None
         return fam.get("name") if isinstance(fam, dict) else False
 
+    def coverage_of(self, pseudonym: str):
+        """The share of events the stored profile's family reads (the best family's when none was chosen), or None
+        when the profile has no family scores."""
+        row = self.db.execute("SELECT json_extract(profile_json, '$.family') FROM profiles WHERE pseudonym=?",
+                              (pseudonym,)).fetchone()
+        try:
+            fam = json.loads(row[0]) if row and row[0] else None
+            scores = {str(n): float(r) for n, r in fam.get("scores") or []}
+        except (ValueError, TypeError, AttributeError):
+            return None
+        if not scores:
+            return None
+        name = fam.get("name")
+        return scores.get(name, 0.0) if name else max(scores.values())
+
     def names(self) -> list:
         """The local-only pseudonym map, for the Sources page."""
         return [dict(zip(("pseudonym", "kind", "name"), r))

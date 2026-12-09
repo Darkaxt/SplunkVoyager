@@ -31,6 +31,7 @@ _MARKER = re.compile(r"<!-- splunktego:([A-Za-z0-9_-]+) -->")
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 PART_CHARS = 60_000                      # GitHub takes 65,536 per body; room for the continuation line
 CONTINUED = "<!-- splunktego:continued -->\n"
+COVERAGE_LABEL = "coverage:"             # the share of events the family reads, in V7 bands
 FAMILY_LABEL = "family:"                 # M3: issue labels, so unsupported sources list themselves
 UNSUPPORTED = "unsupported"
 
@@ -199,20 +200,33 @@ def family_label(name) -> str:
     return f"{FAMILY_LABEL}{name}" if name else UNSUPPORTED
 
 
+def coverage_label(share) -> str | None:
+    """The V7 bands of the share of events read: 80% is the bar, 50% the family detection threshold."""
+    if share is None:
+        return None
+    pct = round(share * 100, 2)
+    return f"{COVERAGE_LABEL}{'80-100' if pct >= 80 else '50-79' if pct >= 50 else '0-49'}"
+
+
+def _ours(label: str) -> bool:
+    return label.startswith((FAMILY_LABEL, COVERAGE_LABEL)) or label == UNSUPPORTED
+
+
 def set_family_label(store, gh: GitHub, ps: str, number: int, log) -> None:
-    """M3: the issue's label says which family read the source (`family:http`), or `unsupported`; an earlier
-    family label goes, labels set by hand stay. A failure is logged and the post stands."""
+    """M3: the issue's labels say which family read the source (`family:http`), or `unsupported`, and how much of
+    it (`coverage:80-100`); earlier such labels go, labels set by hand stay. A failure is logged and the post
+    stands."""
     name = store.family_of(ps)
     if name is False:
         return
-    want = family_label(name)
+    want = [x for x in (family_label(name), coverage_label(store.coverage_of(ps))) if x]
     try:
         have = gh.labels(number)
         for old in have:
-            if old != want and (old.startswith(FAMILY_LABEL) or old == UNSUPPORTED):
+            if old not in want and _ours(old):
                 gh.remove_label(number, old)
-        if want not in have:
-            gh.add_labels(number, [want])
+        if missing := [x for x in want if x not in have]:
+            gh.add_labels(number, missing)
     except PostError as x:
         log(f"{ps}: issue #{number} posted, its label not set ({x.category})")
 

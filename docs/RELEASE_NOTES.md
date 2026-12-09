@@ -6,6 +6,8 @@
   account it ran as, and the command line from the EXECVE, PROCTITLE and sudo command records. These events now
   feed the investigation graph ("account ran a command on host").
 - **Record-change audits** (which user changed which field of which table) are now read.
+- **Coverage labels**: each source's issue now shows how much of it its family reads (`coverage:80-100`,
+  `coverage:50-79` or `coverage:0-49`) beside the family label, updated at each report.
 - Audit and application sources are profiled again once after the update.
 
 ### Do this after updating

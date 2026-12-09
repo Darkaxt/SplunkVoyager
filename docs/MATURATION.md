@@ -1270,6 +1270,10 @@ the outbox count includes entries that wait for their source's re-profile.
   are profiled again. V9: 44.2 us per event over 2,940 fixture events.
 - #7 (app, 797 of 1,000 read, 79.7%): the events not read are fragments of multi-line object dumps that the relay
   split into separate events (`}`, `name = "..."` lines), with no level, component or entity; answered on the issue.
+- Coverage label (owner request): each shapes issue carries `coverage:80-100`, `coverage:50-79` or `coverage:0-49`
+  beside its family label, the share of events the chosen family reads (the best family's when none is chosen);
+  older coverage labels go, hand labels stay, a profile without family scores gets none
+  (`test_issue_labelled_with_its_coverage`, RED first). Issues get it at their next report post.
 - Gap fixed: a record-change audit exported as key="value" columns (table, field, old and new value, user; one
   reported source) was read by no family. app reads it now: the action `changed <table>.<field>` and the user; the
   old and new values are not fields (`AppTest.test_record_change_audit`, RED first; a row without a user is not
