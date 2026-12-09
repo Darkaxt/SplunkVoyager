@@ -1,0 +1,169 @@
+"""The anomalies analyzer's event rules (E4): web attack and data leak patterns, IDS alerts and byte counts.
+
+Each rule states its criterion; the report prints it next to every finding. `scan` is what the pull runs on every
+raw event: a lower-case keyword test first (cheap substring searches), the rules' regular expressions only when a
+keyword is there, URL-encoded text decoded first.
+"""
+import json
+import re
+from collections import namedtuple
+from urllib.parse import unquote_plus
+
+CATS = {"web": "Web attack", "leak": "Data leak", "ids": "IDS alert", "new": "New source",
+        "spike": "Event spike", "volume": "Volume spike"}
+SEVERITIES = ("high", "medium", "low")
+
+Rule = namedtuple("Rule", "id cat sev title criterion rx")
+
+
+def _r(pattern):
+    return re.compile(pattern, re.I)
+
+
+RULES = (
+    Rule("web.sqli", "web", "high", "SQL injection",
+         "UNION SELECT, a time delay (SLEEP, BENCHMARK, WAITFOR DELAY), information_schema, xp_cmdshell, LOAD_FILE, "
+         "INTO OUTFILE/DUMPFILE or a quoted OR/AND comparison, after URL decoding",
+         _r(r"union(?:\s|\+|/\*.*?\*/)+(?:all(?:\s|\+)+)?select\b|\b(?:sleep|benchmark|pg_sleep)\s*\(\s*\d"
+            r"|waitfor\s+delay\s+'|information_schema\.|xp_cmdshell|\bload_file\s*\(|\binto\s+(?:out|dump)file\b"
+            r"|'\s*(?:or|and)\s+'?\d+'?\s*=\s*'?\d+|'\s*(?:or|and)\s+'[^']*'\s*=\s*'")),
+    Rule("web.cmd", "web", "high", "Command injection",
+         "a shell, downloader or interpreter chained after ; | & or ` , $( ) around a command, /bin/sh, cmd /c, an "
+         "encoded PowerShell command, certutil -urlcache or bitsadmin /transfer",
+         _r(r"[;|&`]\s*(?:wget|curl|bash|sh|nc|ncat|python[23]?|perl|php|powershell|certutil|bitsadmin)(?=[\s+]|$)"
+            r"|\$\(\s*(?:curl|wget|id|whoami|uname|cat)\b|/bin/(?:ba|z|da)?sh\b|\bcmd(?:\.exe)?\s+/[ck]\s"
+            r"|\bpowershell(?:\.exe)?\b.*\s-(?:e|en|enc|encodedcommand)\s|\bcertutil(?:\.exe)?\s+-urlcache"
+            r"|\bbitsadmin(?:\.exe)?\s+/transfer")),
+    Rule("web.traversal", "web", "medium", "Path traversal",
+         "two or more ../ in a row, or a request for /etc/passwd, /etc/shadow, win.ini, boot.ini or system32, after "
+         "URL decoding",
+         _r(r"(?:\.\.[/\\]){2,}|/etc/(?:passwd|shadow)\b|\bwin\.ini\b|\bboot\.ini\b|c:\\windows\\system32")),
+    Rule("web.xss", "web", "medium", "Script injection",
+         "a <script> tag, an onerror/onload/onmouseover handler, a javascript: URL, an <svg> with a handler or "
+         "document.cookie, after URL decoding",
+         _r(r"<script\b|\bon(?:error|load|mouseover)\s*=\s*['\"]?[a-z]|javascript:[a-z]|<svg[^>]*\bon\w+="
+            r"|document\.cookie")),
+    Rule("web.injection", "web", "high", "JNDI or template injection",
+         "${jndi:, a ${lower:/upper:/env:/sys:} lookup, an arithmetic template ({{7*7}}, ${7*7}), an OGNL %{(# "
+         "expression or class.module.classLoader",
+         _r(r"\$\{\s*jndi:|\$\{(?:lower|upper|env|sys|::-)[:}]|\{\{\s*\d+\s*\*\s*\d+\s*\}\}|\$\{\s*\d+\s*\*\s*\d+\s*\}"
+            r"|%\{\s*\(#|\bclass\.module\.classloader")),
+    Rule("web.shell", "web", "high", "Web shell request",
+         "a script page (.php .jsp .asp .aspx .cgi) called with cmd=, exec=, command=, execute= or shell=, an "
+         "eval call on base64_decode, gzinflate, str_rot13 or gzuncompress, or a known web shell file name",
+         _r(r"\.(?:php\d?|jspx?|aspx?|cgi)\?(?:[^ ]*&)?(?:cmd|exec|command|execute|shell)="
+            r"|\beval\s*\(\s*(?:base64_decode|gzinflate|str_rot13|gzuncompress)|\b(?:c99|r57|b374k|wso)\.php\b")),
+    Rule("leak.key", "leak", "high", "Private key in a log",
+         "a -----BEGIN ... PRIVATE KEY header",
+         _r(r"-----BEGIN (?:RSA |DSA |EC |OPENSSH |ENCRYPTED |PGP )?PRIVATE KEY")),
+    Rule("leak.secret", "leak", "medium", "Credential in clear",
+         "password, passwd, pass, pwd, secret, api key, access key, auth token or client secret followed by = or : "
+         "and a value of 4 or more characters that is not masked (***, REDACTED, null), or an AWS access key id",
+         _r(r"\b(?:[a-z0-9]+_)?(?:password|passwd|pass|pwd|secret|api[_-]?key|access[_-]?key|auth[_-]?token"
+            r"|client[_-]?secret)[\"']?(?:=|:\s*)[\"']?(?![*x\u2022]{3}|redacted|masked|null\b|none\b|\$\{|%s|<)"
+            r"[^\s\"'&,;*]{4,}|(?-i:\bAKIA[0-9A-Z]{16}\b)")),
+    Rule("leak.tool", "leak", "medium", "Dump, archive or upload tool",
+         "mysqldump, pg_dump, mongodump, ntdsutil, vssadmin create shadow, rclone copy/sync, tar c...f of an "
+         "archive, 7z/rar a, zip -r, curl uploading a file (-T, --upload-file, -F x=@, --data-binary @) or scp to "
+         "user@host:",
+         _r(r"\b(?:mysqldump|pg_dump(?:all)?|mongodump|ntdsutil)\b|\bvssadmin(?:\.exe)?\s+create\s+shadow"
+            r"|\brclone\s+(?:copy|sync)\b|\btar\s+-?[a-z]*c[a-z]*f?\s+\S+\.(?:tgz|tar(?:\.gz|\.bz2|\.xz)?)\b"
+            r"|\b(?:7z|7za|rar)(?:\.exe)?\s+a\s|\bzip\s+-r\s"
+            r"|\bcurl\b.*\s(?:-T|--upload-file|-F\s*\S*=@|--data-binary\s+@)|\bscp\s+\S+\s+\S+@\S+:")),
+)
+BY_ID = {r.id: r for r in RULES}
+IDS_RULE = Rule("ids.alert", "ids", "medium", "IDS alert",
+                "an alert of an IDS: a Suricata EVE event with event_type alert, or a Snort/Suricata fast-log "
+                "[**] [gid:sid:rev] line; severity from its own priority (1 high, 2 medium, else low)", None)
+
+KEYWORDS = ("union", "sleep", "benchmark", "waitfor", "information_schema", "xp_cmdshell", "load_file",
+            "outfile", "dumpfile", "' or", "'or", "' and", "'and", "wget", "curl", "/bin/", "cmd", "powershell",
+            "certutil", "bitsadmin", "$(", "../", "..\\", "/etc/", "win.ini", "boot.ini", "system32", "<script",
+            "onerror", "onload", "onmouseover", "javascript:", "<svg", "document.cookie", "${", "{{", "%{",
+            "classloader", ".php", ".jsp", ".asp", ".cgi", "eval", "private key", "pass", "pwd", "secret", "api",
+            "access", "auth", "client", "akia", "dump", "ntdsutil", "vssadmin", "rclone", "tar ", "7z", "rar ",
+            "zip ", "scp ")
+_PCT = re.compile(r"%[0-9a-fA-F]{2}")
+
+
+def _text(raw):
+    if "%" in raw and _PCT.search(raw):
+        try:
+            return unquote_plus(raw)
+        except Exception:
+            return raw
+    return raw
+
+
+def _match(text):
+    low = text.lower()
+    if not any(k in low for k in KEYWORDS):
+        return []
+    return [r.id for r in RULES if r.rx.search(text)]
+
+
+def match(raw):
+    """The ids of the rules the event matches (RULES order); [] for none."""
+    return _match(_text(str(raw or "")))
+
+
+_EVE = re.compile(r'"event_type"\s*:\s*"alert"')
+_FAST = re.compile(r"\[\*\*\]\s*\[(\d+):(\d+):(\d+)\]\s*(.*?)\s*\[\*\*\](?:\s*\[Classification:\s*([^\]]*)\])?"
+                   r"(?:\s*\[Priority:\s*(\d+)\])?.*?\{(\w+)\}\s*(\d{1,3}(?:\.\d{1,3}){3})(?::\d+)?\s*->\s*"
+                   r"(\d{1,3}(?:\.\d{1,3}){3})")
+
+
+def _sev(p):
+    try:
+        p = int(p)
+    except (TypeError, ValueError):
+        return "low"
+    return "high" if p <= 1 else "medium" if p == 2 else "low"
+
+
+def ids_alert(raw):
+    """{signature, sid, category, sev, src, dst} of an IDS alert event, else None."""
+    raw = str(raw or "")
+    if '"event_type"' in raw and _EVE.search(raw):
+        i = raw.find("{")
+        try:
+            o = json.loads(raw[i:]) if i >= 0 else None
+        except ValueError:
+            o = None
+        if isinstance(o, dict) and o.get("event_type") == "alert":
+            a = o.get("alert") if isinstance(o.get("alert"), dict) else {}
+            return {"signature": str(a.get("signature") or "(no signature)"), "sid": str(a.get("signature_id") or ""),
+                    "category": str(a.get("category") or ""), "sev": _sev(a.get("severity")),
+                    "src": str(o.get("src_ip") or ""), "dst": str(o.get("dest_ip") or "")}
+    if "[**]" in raw:
+        m = _FAST.search(raw)
+        if m:
+            return {"signature": m.group(4), "sid": m.group(2), "category": m.group(5) or "", "sev": _sev(m.group(6)),
+                    "src": m.group(8), "dst": m.group(9)}
+    return None
+
+
+_BYTES = re.compile(r"\b(?:bytes_out|bytes_in|bytes_sent|bytes_received|sentbyte|rcvdbyte|sc-bytes|cs-bytes|out_bytes"
+                    r"|in_bytes|bytes)[\"']?\s*[=:]\s*\"?(\d+)", re.I)
+_CLF = re.compile(r'"\s(\d{3})\s(\d+)\b')
+
+
+def bytes_of(raw):
+    """The bytes an event states (the sum of its byte-count keys, else a common log format size), else None."""
+    raw = str(raw or "")
+    if "yte" in raw or "YTE" in raw:
+        ns = _BYTES.findall(raw)
+        if ns:
+            return sum(int(n) for n in ns)
+    if '" ' in raw:
+        m = _CLF.search(raw)
+        if m:
+            return int(m.group(2))
+    return None
+
+
+def scan(raw):
+    """(rule ids, IDS alert or None, bytes or None) of one raw event."""
+    raw = str(raw or "")
+    alert = ids_alert(raw) if ('"event_type"' in raw or "[**]" in raw) else None
+    return _match(_text(raw)), alert, bytes_of(raw)

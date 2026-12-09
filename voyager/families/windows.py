@@ -42,6 +42,12 @@ def _ip(v: str) -> str:
 
 class Windows(Family):
     name = "windows"
+    signature = (
+        '\\bEventCode=\\d{1,5}\\b',
+        '(?i)\\bEventID[\\"\']?\\s*[=:]\\s*[\\"\']?\\d{1,5}\\b',
+        '<EventID[^>]*>\\d{1,5}<',
+        '\\bMicrosoft-Windows-[A-Za-z-]+',
+    )
     version = 2
     fields = ("event_id", "computer", "channel", "target_account", "target_domain", "subject_account",
               "subject_domain", "logon_type", "auth_package", "src_ip", "workstation", "process", "parent_process",

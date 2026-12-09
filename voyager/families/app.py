@@ -148,6 +148,15 @@ def _header(line):
 
 class App(Family):
     name = "app"
+    signature = (
+        '(?i)(?:^|[\\s|\\[<,:])(?:TRACE|DEBUG|INFO|INFORMATION|NOTICE|WARN|WARNING|ERROR|SEVERE|FATAL|CRITICAL|VERBOSE)(?:[\\s|\\]>:,]|$)',
+        '\\[(?:VRB|DBG|INF|WRN|ERR|FTL)\\]',
+        '\\b(?:Db|In|No|Wa|Er|Cr|Al|Em)\\(\\d+\\)',
+        '(?i)[\\"\'](?:level|@l|severity|log\\.level)[\\"\']\\s*:',
+        '\\bACTION\\s*:\\s*\\[\\d+\\]|\\bACTION_NAME=',
+        '[\\"\']type[\\"\']\\s*:\\s*[\\"\'](?:request|response)[\\"\']',
+        '\\t(?:Medium|High|Unexpected|Monitorable|Verbose|VerboseEx|Critical)\\s*\\t',
+    )
     version = 1
     fields = ("time", "level", "thread", "component", "message", "user", "client_ip", "url", "session", "error",
               "action")

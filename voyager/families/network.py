@@ -47,6 +47,16 @@ def _endpoint(value):
 
 class Network(Family):
     name = "network"
+    signature = (
+        '(?i)\\bsrc=\\S+\\s+(?:\\S+\\s+){0,3}dst=\\S+',
+        '(?i)[\\"\']?\\b(?:src|source)[_-]?(?:ip|addr|address)?[\\"\']?\\s*[=:]\\s*[\\"\']?[0-9a-f.:\\[\\]]{3,}',
+        '\\S+\\[\\d{1,5}\\] to \\S+\\[\\d{1,5}\\]',
+        '(?i)\\bsession (?:created|closed|denied)\\b',
+        '(?i)\\bfrom\\s+[0-9a-f.:\\[\\]]{3,60}\\s+to\\s+[0-9a-f.:\\[\\]]{3,60}',
+        '(?i)\\bsrc\\s+\\S+\\s+sport\\s+\\d+',
+        '(?i)\\bclient=\\S+,?\\s+local=',
+        '(?i)\\bIP\\s+\\S+\\s+is\\s+in\\b',
+    )
     version = 2
     fields = ("src_ip", "dest_ip", "src_port", "dest_port", "protocol", "action", "bytes", "rule", "user",
               "dns_type", "domain", "request_count", "threat_object_type", "risk_score")

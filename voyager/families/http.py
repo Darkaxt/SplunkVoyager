@@ -84,6 +84,14 @@ def _pipe(cols):
 
 class Http(Family):
     name = "http"
+    signature = (
+        '\\b(?:GET|POST|PUT|DELETE|HEAD|OPTIONS|PATCH|CONNECT|PROPFIND|TRACE) \\S+ HTTP/\\d',
+        '^\\d{4}-\\d\\d-\\d\\d \\d\\d:\\d\\d:\\d\\d \\S+ (?:GET|POST|PUT|DELETE|HEAD|OPTIONS|PATCH|CONNECT|PROPFIND|TRACE) /',
+        '\\|(?:GET|POST|PUT|DELETE|HEAD|OPTIONS|PATCH|CONNECT|PROPFIND|TRACE)\\|/',
+        '\\t(?:GET|POST|PUT|DELETE|HEAD|OPTIONS|PATCH|CONNECT|PROPFIND|TRACE)\\t/',
+        '\\s[A-Z][A-Z_]+/[1-5]\\d\\d\\s+\\d+\\s+(?:GET|POST|PUT|DELETE|HEAD|OPTIONS|PATCH|CONNECT|PROPFIND|TRACE)\\s',
+        '(?i)[\\"\']?\\b(?:cs[_-])?(?:http_|request_|request)?method[\\"\']?\\s*[=:]\\s*[\\"\']?(?:GET|POST|PUT|DELETE|HEAD|OPTIONS|PATCH|CONNECT|PROPFIND|TRACE)\\b',
+    )
     version = 2
     fields = ("time", "client_ip", "user", "method", "host", "uri", "query", "status", "bytes_in", "bytes_out",
               "user_agent", "referrer", "action")

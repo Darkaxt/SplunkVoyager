@@ -220,10 +220,15 @@ def set_family_label(store, gh: GitHub, ps: str, number: int, log) -> None:
 def post_pending(store, gh: GitHub, pause_s: float = 10, log=None) -> dict:
     """Post every pending entry with a body, oldest first. Returns {"posted", "failed"}."""
     log = log or (lambda m: None)
+    from voyager import families
     counts, created, known = {"posted": 0, "failed": 0}, False, None
+    current, waiting = families.versions(), 0
     for e in sorted(store.outbox(["pending"]), key=lambda e: e["id"]):
         body = (store.entry(e["id"]) or {}).get("body") or ""
         if not body:
+            continue
+        if store.stale(e["pseudonym"], current):
+            waiting += 1
             continue
         ps, number = e["pseudonym"], None
         try:
@@ -267,6 +272,8 @@ def post_pending(store, gh: GitHub, pause_s: float = 10, log=None) -> dict:
             log(f"{ps}: not posted ({x.category}); it stays pending for the next run")
             if x.stop:
                 break
+    if waiting:
+        log(f"{waiting} report(s) made by an earlier version wait for the re-profile with the current parsers")
     return counts
 
 

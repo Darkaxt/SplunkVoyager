@@ -289,6 +289,12 @@ def _parser_metrics(profile, events, add, fits, fence, name_of, shown, banned, n
     over = f" over the first {read:,} events" if read < events else ""
     scores = "Scores: " + ", ".join(f"{n} {round(s * 100)}%" for n, s in fam.get("scores") or []) + "."
     lines = ["", "### Parser metrics", ""]
+    sig = profile.get("signatures")
+    if sig:
+        tot = int(sig.get("events") or 0)
+        per = sorted((sig.get("families") or {}).items(), key=lambda kv: (-kv[1], kv[0]))
+        lines += [f"Splunk-side signatures over the {sig.get('window', 'window')}: {tot:,} events; "
+                  + ", ".join(f"{n} {c:,} ({round(100 * c / tot) if tot else 0}%)" for n, c in per) + ".", ""]
     name = fam.get("name")
     m = fams.get(name) if name else None
     if not m:

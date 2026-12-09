@@ -37,6 +37,11 @@ def _address(endpoint):
 
 class Directory(Family):
     name = "directory"
+    signature = (
+        '\\bconn=\\d+\\s+(?:op=\\d+|fd=\\d+|slot=\\d+|ACCEPT\\b|connection\\b)',
+        '\\bEventCode=1644\\b|Data\\[StartingNode\\]|<EventID>1644<|[\\"\'][Ee]vent_?[Ii][Dd][\\"\']\\s*:\\s*1644\\b',
+        '(?i)\\b(?:admonEventType|distinguishedName|objectSid)=',
+    )
     version = 1
     fields = ("time", "conn", "op", "operation", "dn", "base", "scope", "filter", "attrs", "result", "entries",
               "elapsed", "client_ip", "server_ip", "account", "sid", "object_class", "server")

@@ -1016,6 +1016,22 @@ def cmd_build(args):
     case_label, splunk_cfg = " + ".join(str(Path(c)) for c in args.case), {"base": (args.splunk_base or SETTINGS["splunk_base"]).rstrip("/"),
                                                                                     "locale": args.locale or SETTINGS["splunk_locale"],
                                                                                     "app": args.app or SETTINGS["splunk_app"] or "search"}
+    # E7: the anomalies of each case, on its source nodes and the timeline (a failure never stops the graph)
+    detections = []
+    node_ids = {n["id"] for n in out_nodes}
+    for cdir in cdirs:
+        try:
+            from voyager.analyzers.anomalies import detect
+            res = detect.analyse(cdir)
+        except Exception as e:                       # noqa: BLE001 - reported, the graph is still written
+            print(f"note: anomalies of {cdir} not computed: {e}", file=sys.stderr)
+            continue
+        for f in res["findings"]:
+            nid = src_id(f["idx"], f["st"])[0]
+            detections.append({"cat": f["cat"], "sev": f["sev"], "title": f["title"], "criterion": f["criterion"],
+                               "t0": f["t0"], "t1": f["t1"], "count": f["count"],
+                               "node": nid if nid in node_ids else None, "source": f["source"],
+                               "detail": f.get("detail", ""), "value": f.get("value", "")})
     if args.sanitize:
         # node ids embed raw values (ip:..., st:index/sourcetype): replace every id with an opaque one
         idmap = {n["id"]: f"n{i}" for i, n in enumerate(out_nodes)}
@@ -1027,13 +1043,16 @@ def cmd_build(args):
             sd["key"] = idmap.get(sd["key"], sd["key"])
             sd["earliest"] = sd["latest"] = ""
         case_label, splunk_cfg = "<case>", {"base": "", "locale": "", "app": ""}
+        detections = [{"cat": d["cat"], "sev": d["sev"], "title": d["title"], "criterion": d["criterion"],
+                       "t0": d["t0"], "t1": d["t1"], "count": d["count"], "node": idmap.get(d["node"])}
+                      for d in detections]
     data = {
         "generated": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "title": args.title, "sanitized": bool(args.sanitize), "bin": bin_s,
         "api": None if args.sanitize else args.voyager_api,
         "nodes": out_nodes, "edges": out_edges, "samples": samp, "seeds": seeds_out,
         "case": case_label, "cases": [] if args.sanitize else [str(Path(c)) for c in args.case],
-        "splunk": splunk_cfg,
+        "splunk": splunk_cfg, "detections": detections,
     }
     blob = json_for_script(data, separators=(",", ":"))
     Path(out).write_text(TEMPLATE.replace("__TITLE__", html.escape(args.title)).replace("__DATA__", blob),

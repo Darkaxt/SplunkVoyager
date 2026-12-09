@@ -7,8 +7,9 @@ one into an anonymised structure report in the local outbox (nothing is sent).
 Searches run one at a time through the exporter in this process (one window, the `--quota-mb` margin); their rows
 stay in memory and are dropped once read (nothing is written to disk):
 - `index=* | stats count by index, sourcetype` over the last 24 hours (the inventory);
-- per sourcetype, `index=* sourcetype=<quoted> | head 1000 | fields _time _raw index sourcetype source host` and
-  the same `| head 1000 | fieldsummary`.
+- per sourcetype, `index=* sourcetype=<quoted> | head 1000 | fields _time _raw index sourcetype source host`, the
+  same `| head 1000 | fieldsummary`, and (V11) the families' signature counts over the last 24 hours, stats only
+  (`families.signature_spl`: one row of counts comes back).
 Order: sourcetypes the investigations' transforms returned unparsed (window summaries in each `graph.db`, most
 events first), then by inventory count. A sourcetype profiled less than `--refresh-days` ago is skipped.
 """
@@ -173,8 +174,14 @@ def profile_one(a, work, store, sourcetype, names, extra, log):
             return "failed"
         if not search(a, work, summary_spl(sourcetype), take_summary, log):
             return "failed"
+        sig = []
+        if not search(a, work, families.signature_spl(sourcetype), sig.extend, log):
+            log("  the signature counts are left out of this report")
         ps = store.pseudonym("sourcetype", sourcetype)
         d = families.bind(prof.to_dict(), families.parse_bindings(a.families).get(ps))
+        counts = families.signature_counts(sig)
+        if counts:
+            d["signatures"] = counts                    # V11: not part of the shape (shape_hash leaves counts out)
         try:
             body, status, reason = anonymised_body(ps, d, says, values, names, extra), "pending", ""
         except Blocked as b:

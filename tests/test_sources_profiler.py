@@ -117,6 +117,36 @@ class ProfilerTest(unittest.TestCase):
         self.assertFalse(any((self.data / "sources" / "work").glob("*")))      # results deleted
         self.assertGreater(profiler.last_inventory(self.data), time.time() - 60)
 
+    def test_signature_search_counts_in_the_report(self):
+        """V11: one stats-only signature search per profiled source; the report gives every family's matches out of
+        the window's events."""
+        searches = self.run_profiler()
+        sig = [s for s in searches if "| stats count AS events, " in s]
+        self.assertEqual(len(sig), len(self.counts()))
+        self.assertTrue(all("earliest=-24h" in s and "| head" not in s for s in sig))
+        st = open_sources(self.data)
+        try:
+            web = st.pseudonym("sourcetype", "access_combined")
+            e = next(e for e in st.outbox() if e["pseudonym"] == web)
+            body = st.entry(e["id"])["body"]
+        finally:
+            st.close()
+        n = self.counts()["access_combined"]
+        self.assertIn(f"Splunk-side signatures over the last 24 hours: {n:,} events; http {n:,} (100%)", body)
+
+    def test_profiles_before_signature_counts_are_made_again(self):
+        """V11: a source profiled by Release 9 or earlier (profile version 2, no counts) is profiled again however
+        recent, so its issue gets the counts."""
+        self.run_profiler()
+        st = open_sources(self.data)
+        try:
+            st.db.execute("UPDATE profiles SET profile_json = json_set(profile_json, '$.v', 2)")
+            st.db.commit()
+        finally:
+            st.close()
+        again = self.run_profiler()
+        self.assertEqual(sum("| stats count AS events, " in s for s in again), len(self.counts()))
+
     def test_profile_writes_no_rows_to_disk(self):
         a = profiler.parse(self.argv())
         work, seen = self.data / "sources" / "work", []
