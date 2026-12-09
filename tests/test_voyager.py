@@ -20,6 +20,7 @@ sys.path.insert(0, str(ROOT / "tests"))
 
 import network_feed  # noqa: E402
 from voyager.network import runner  # noqa: E402  (the analysis run: its memory plan and analyser processes)
+from voyager import findings_store  # noqa: E402
 import exportfiles  # noqa: E402
 
 
@@ -716,7 +717,7 @@ class EndToEndTest(unittest.TestCase):
         self.run_py(ROOT / "payload_analyzer" / "report_builder.py", d / "analysis.json", "-o", d / "report.html",
                     isolated=True)
         self.run_py("network_feed.py", "iocs", d / "analysis.json", "-o", d / "findings.json")
-        f = json.loads((d / "findings.json").read_text())
+        f = findings_store.read_all(d)
         srcs = {s["value"]: s for s in f["sources"]}
         self.assertEqual(set(srcs), {"203.0.113.7", "198.51.100.23", "192.0.2.200"})
         self.assertIn("sqli", srcs["203.0.113.7"]["categories"])
@@ -824,13 +825,13 @@ class EndToEndTest(unittest.TestCase):
         report = (d / "report.html").read_text(encoding="utf-8")
         self.assertIn('id="s-cred"', report)
         self.assertEqual(report.count('href="#s-cred"'), 1)
-        findings = json.loads((d / "findings.json").read_text(encoding="utf-8"))
+        findings = findings_store.read_all(d)
         for secret in ("W1nter#Pass", "W1nter%23Pass", "Summer2026!", "Summer2026%21"):
             self.assertNotIn(secret, report.split("<!--voyager-credentials-->", 1)[1])   # the section and after
             self.assertNotIn(secret, json.dumps(findings["credentials"]))
         cbu = next(c for c in findings["callbacks"] if "svc_backup" in c["value"])   # Payload Analyzer's artifact
         self.assertEqual(cbu["display"], "http://svc_backup:W•••••••••s@192.168.10.5/admin")
-        fc = {c["user"]: c for c in json.loads((d / "findings.json").read_text(encoding="utf-8"))["credentials"]}
+        fc = {c["user"]: c for c in findings_store.read_all(d)["credentials"]}
         self.assertEqual((fc["jdoe"]["masked"], fc["jdoe"]["length"]), ("S•••••••••!", 11))
         self.assertEqual(fc["svc_backup"]["attack_sources"], ["198.51.100.23"])
         # running the findings step again replaces the section instead of adding a second one
@@ -916,8 +917,8 @@ class EndToEndTest(unittest.TestCase):
                          sum(int(o["activity"].get("request_count") or 1) for u in att for o in u["occurrences"]))
         self.run_py(ROOT / "payload_analyzer" / "report_builder.py", v, "-o", vdir / "report.html", isolated=True)
         network_feed.iocs(vdir / "analysis.json", vdir / "findings.json")     # finds the .gz
-        self.assertEqual(json.loads((vdir / "findings.json").read_text())["sources"],
-                         json.loads((d / "findings.json").read_text())["sources"])
+        self.assertEqual(findings_store.read_all(vdir)["sources"],
+                         findings_store.read_all(d)["sources"])
         h = (vdir / "report.html").read_text(encoding="utf-8")
         model = json.loads(rb.decode_html(h))
         self.assertEqual({c: n for c, n in model["scope"]["units"].items() if n}, dict(cnt))

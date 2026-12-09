@@ -304,7 +304,7 @@ def refresh(run_dir, log=None, final=False):
     if r.returncode != 0:
         raise RuntimeError(f"HTML report failed: {r.stderr.strip()[-2000:]}")
     os.replace(rtmp, rep)
-    nf.iocs(out, nd / "findings.json")
+    nf.iocs(out, nd / "findings")
     (nd / "analysis.mode.json").write_text(json.dumps({"mode": "matched-only", "reason": "stream"}), encoding="utf-8")
     log(f"[{datetime.now():%H:%M:%S}] Analysis refreshed in {time.time() - t0:,.1f} s")
 

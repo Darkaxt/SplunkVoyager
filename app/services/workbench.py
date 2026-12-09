@@ -4,7 +4,8 @@ Layout under data/investigations/<slug>/:
   investigation.json
   network/<job id>/   stream.db (what matters of each Splunk window: groups with a payload, size samples,
                       credentials), pull/manifest.json, analysis.json(.gz), analysis.view.json, attack.db,
-                      report.html, findings.json; runs made before Stage 4.3: export/ and requests.jsonl.gz
+                      report.html, findings/ (one file per list, summary.json; Release 4: findings.json);
+                      runs made before Stage 4.3: export/ and requests.jsonl.gz
   entities/           one pivot case shared by all entity jobs: case.json, seeds/, graph.html
   jobs/<job id>/      job.json (steps, status), log.txt
 Jobs run in voyager.jobrun, detached from the web app.
@@ -103,33 +104,49 @@ def _pool():
     return _findings_pool
 
 
-def _fkey(fp, bl):
-    st = fp.stat()
-    return (str(fp), st.st_mtime_ns, st.st_size, bl.single_label, tuple(r[2] for r in bl.rules)), st.st_size
+def _fkey(nd, bl):
+    """(cache key, bytes to read) of a run's findings, or None when there are none (yet)."""
+    from voyager import findings_store
+    loc = findings_store.location(nd)
+    if loc is None:
+        return None
+    kind, where = loc
+    if kind == "dir":
+        marker = where / findings_store.SUMMARY
+        size = sum((where / f"{k}.jsonl").stat().st_size for k in ("sources", "callbacks")
+                   if (where / f"{k}.jsonl").is_file())
+    else:
+        marker = where
+        size = where.stat().st_size
+    st = marker.stat()
+    return (str(marker), st.st_mtime_ns, st.st_size, bl.single_label, tuple(r[2] for r in bl.rules)), size
 
 
 def findings_page(nd, bl):
     """What the investigation page shows of a run's findings: the first rows of each list and the totals. Only
-    this is kept in the server. A large findings.json is read by the worker process; meanwhile
-    {"loading": True, "size": bytes}."""
+    this is kept in the server. Large lists (or a large Release 4 findings.json) are read by the worker process;
+    meanwhile {"loading": True, "size": bytes}."""
     from voyager import findings_worker
-    fp = nd / "findings.json"
     try:
-        key, size = _fkey(fp, bl)
+        fk = _fkey(nd, bl)
     except OSError:
         return None
-    hit = _findings_cache.get(str(fp))
+    if fk is None:
+        return None
+    key, size = fk
+    ck = str(nd)
+    hit = _findings_cache.get(ck)
     if hit and hit[0] == key:
         return hit[1]
     if size <= FINDINGS_SYNC_BYTES:
-        val = findings_worker.page(fp, bl, FINDINGS_PAGE)
-        _findings_cache[str(fp)] = (key, val)
+        val = findings_worker.overview(nd, bl, FINDINGS_PAGE)
+        _findings_cache[ck] = (key, val)
         return val
     if key in _findings_failed:
-        return {"loading": False, "error": f"could not read findings.json: {_findings_failed[key]}", "size": size}
+        return {"loading": False, "error": f"could not read the findings: {_findings_failed[key]}", "size": size}
     job = _findings_jobs.get(key)
     if job is None:
-        _findings_jobs[key] = _pool().apply_async(findings_worker.page, (fp, bl, FINDINGS_PAGE))
+        _findings_jobs[key] = _pool().apply_async(findings_worker.overview, (nd, bl, FINDINGS_PAGE))
         return {"loading": True, "size": size}
     if not job.ready():
         return {"loading": True, "size": size}
@@ -138,8 +155,8 @@ def findings_page(nd, bl):
         val = job.get()
     except Exception as e:                    # MemoryError on a huge file, a half-written file...
         _findings_failed[key] = f"{type(e).__name__}: {e}"[:300]
-        return {"loading": False, "error": f"could not read findings.json: {_findings_failed[key]}", "size": size}
-    _findings_cache[str(fp)] = (key, val)
+        return {"loading": False, "error": f"could not read the findings: {_findings_failed[key]}", "size": size}
+    _findings_cache[ck] = (key, val)
     return val
 
 
@@ -150,13 +167,14 @@ def findings_list(slug, jid, which):
     check_job_id(jid)
     if which not in ("sources", "callbacks", "hidden-sources", "hidden-callbacks"):
         raise ValueError("unknown list")
-    fp = inv_dir(slug) / "network" / jid / "findings.json"
-    if not fp.is_file():
-        return []
+    nd = inv_dir(slug) / "network" / jid
     bl = blocklist.from_settings()
-    if fp.stat().st_size <= FINDINGS_SYNC_BYTES:
-        return findings_worker.one_list(fp, bl, which)
-    return _pool().apply_async(findings_worker.one_list, (fp, bl, which)).get(timeout=1800)
+    fk = _fkey(nd, bl)
+    if fk is None:
+        return []
+    if fk[1] <= FINDINGS_SYNC_BYTES:
+        return findings_worker.page(nd, bl, which, 0, 1 << 62)["rows"]
+    return _pool().apply_async(findings_worker.page, (nd, bl, which, 0, 1 << 62)).get(timeout=1800)["rows"]
 
 
 def _tail(path, n):
@@ -332,8 +350,8 @@ def impact(slug, action, jid=None, values=None, earliest=None, latest=None):
                 "Finished windows and results are kept: Resume continues from where it stopped."]}
         if action == "reanalyze":
             nd = d / "network" / jid
-            out = [f for f in ("analysis.json", "analysis.json.gz", "analysis.view.json", "attack.db", "report.html", "findings.json",
-                               "attack_map.html") if (nd / f).is_file()]
+            out = [f for f in ("analysis.json", "analysis.json.gz", "analysis.view.json", "attack.db", "report.html", "findings", "findings.json",
+                               "attack_map.html") if (nd / f).exists()]
             return {"title": f"Re-analyse “{title}”?", "token": f"reanalyze:{jid}", "label": "Re-analyse",
                     "lines": [f"Replaced with the new results: {', '.join(out) or 'nothing yet'}.",
                               ("What the run kept of each window is analysed again" if (nd / "stream.db").is_file()
@@ -701,7 +719,7 @@ def _analysis_steps(nd, title="Attack map", low_memory=False):
         {"name": "HTML report", "argv": [PY, "-I", str(pa / "report_builder.py"), str(nd / "analysis.view.json"),
                                          "-o", str(nd / "report.html")]},
         {"name": "Findings and credentials", "argv": [PY, "-m", "voyager.network_feed", "iocs",
-                                                             str(nd / "analysis.json"), "-o", str(nd / "findings.json")]},
+                                                             str(nd / "analysis.json"), "-o", str(nd / "findings")]},
     ]
 
 

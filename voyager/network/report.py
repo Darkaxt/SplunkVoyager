@@ -191,9 +191,15 @@ def _kind(v):
 
 
 def iocs(analysis_path, out):
-    """Findings over the whole analysis, read element by element (plain or .gz, any size). When a report view
-    (<analysis>.view.json) is beside it, the HTML report built from that view gets the whole analysis's totals."""
+    """Findings over the whole analysis, read element by element (plain or .gz, any size), written to the findings
+    folder out (findings_store's layout). An out ending in .json (a Release 4 job's stored command) means the
+    findings folder beside it. When a report view (<analysis>.view.json) is beside it, the HTML report built from
+    that view gets the whole analysis's totals."""
+    from voyager import findings_store
     analysis_path = Path(analysis_path)
+    out = Path(out)
+    if out.suffix == ".json":
+        out = out.with_name(findings_store.FOLDER)
     if not analysis_path.is_file() and Path(str(analysis_path) + ".gz").is_file():
         analysis_path = Path(str(analysis_path) + ".gz")
     meta = {}
@@ -264,7 +270,7 @@ def iocs(analysis_path, out):
         else:                                               # a run analysed window by window (no requests file)
             from voyager import network_stream
             creds = network_stream.credentials_found(sdb)
-        credentials.write_jsonl(creds, Path(out).with_name("credentials.jsonl"))
+        credentials.write_jsonl(creds, out.with_name("credentials.jsonl"))
         res["credentials"] = credentials.summary(creds, src.keys())
         report = Path(analysis_path).with_name("report.html")
         if report.is_file():
@@ -280,9 +286,10 @@ def iocs(analysis_path, out):
                 vmeta = (el or {}).get("voyager_view") or {}
     if report.is_file() and (comp or vmeta):
         _report_scope(report, comp["unrelated_units"] if comp else None, vmeta)
-    tmp = Path(str(out) + ".tmp")
-    tmp.write_text(json.dumps(res, indent=1), encoding="utf-8")
-    os.replace(tmp, out)
+    findings_store.write(out, res)
+    stale = out.with_name(findings_store.LEGACY)              # a Release 4 file the re-analysis replaces
+    if stale.is_file():
+        stale.unlink()
     print(f"{len(res['sources'])} attack sources, {len(res['callbacks'])} callback artifacts, "
           f"{len(res['targets'])} targeted sites"
           + (f", {len(res['credentials'])} credential(s) in URLs" if "credentials" in res else "") + f" -> {out}",

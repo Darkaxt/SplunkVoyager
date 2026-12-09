@@ -18,6 +18,7 @@ sys.path.insert(0, str(ROOT / "tests"))
 import mock_splunk  # noqa: E402
 import network_feed  # noqa: E402
 from voyager import network_stream  # noqa: E402
+from voyager import findings_store  # noqa: E402
 
 EARLIEST, LATEST = "1792454400", "1792713600"            # the mock's 3 days
 SPL = network_feed.build_query("index=web sourcetype=access_combined")
@@ -152,7 +153,7 @@ class StreamTest(unittest.TestCase):
         nd, bd = Path(self.tmp.name, "stream"), Path(self.tmp.name, "batch")
         self.assertEqual(self.stream(nd), 0)
         self.batch(bd)
-        f, g = (json.loads((x / "findings.json").read_text(encoding="utf-8")) for x in (nd, bd))
+        f, g = (findings_store.read_all(x) for x in (nd, bd))
         self.assertEqual({s["value"] for s in f["sources"]}, {"203.0.113.7", "198.51.100.23", "192.0.2.200"})
         for k in ("sources", "callbacks", "targets", "categories", "credentials"):
             self.assertEqual(f.get(k), g.get(k), k)
@@ -170,7 +171,7 @@ class StreamTest(unittest.TestCase):
                 deadline, early = time.time() + 120, None
                 while time.time() < deadline and early is None:
                     try:
-                        f = json.loads((nd / "findings.json").read_text(encoding="utf-8"))
+                        f = findings_store.read_all(nd) or {}
                     except (OSError, ValueError):
                         f = {}
                     if "203.0.113.7" in {s["value"] for s in f.get("sources", [])} and (nd / "attack.db").is_file():
@@ -190,7 +191,7 @@ class StreamTest(unittest.TestCase):
         bad = [n for n in names if "export" in n.split("/") or n.split("/")[-1].startswith("part-")
                or "requests" in n or "bucket" in n]
         self.assertEqual(bad, [])
-        self.assertTrue((nd / "attack.db").is_file() and (nd / "findings.json").is_file())
+        self.assertTrue((nd / "attack.db").is_file() and (nd / "findings" / "summary.json").is_file())
 
 
 class WorkbenchTest(unittest.TestCase):

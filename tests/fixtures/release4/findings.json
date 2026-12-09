@@ -1,0 +1,133 @@
+{
+ "sources": [
+  {
+   "value": "203.0.113.7",
+   "requests": 40,
+   "categories": [
+    "sqli"
+   ],
+   "first": "2026-11-01T00:00:00",
+   "last": "2026-11-03T00:00:00",
+   "targets": [
+    "shop.example"
+   ]
+  },
+  {
+   "value": "10.9.4.4",
+   "requests": 20,
+   "categories": [
+    "sqli"
+   ],
+   "first": "2026-11-01T00:00:00",
+   "last": "2026-11-01T00:00:00",
+   "targets": [
+    "shop.example"
+   ]
+  },
+  {
+   "value": "198.51.100.23",
+   "requests": 9,
+   "categories": [
+    "rce",
+    "sqli"
+   ],
+   "first": null,
+   "last": null,
+   "targets": [
+    "files.example"
+   ]
+  },
+  {
+   "value": "192.0.2.200",
+   "requests": 3,
+   "categories": [
+    "xss"
+   ],
+   "first": "2026-11-02T00:00:00",
+   "last": "2026-11-02T00:00:00",
+   "targets": [
+    "shop.example"
+   ]
+  }
+ ],
+ "callbacks": [
+  {
+   "value": "evil.example.org",
+   "kind": "host",
+   "internal": false,
+   "units": 4,
+   "categories": [
+    "rce"
+   ],
+   "display": "evil.example.org"
+  },
+  {
+   "value": "intranet",
+   "kind": "host",
+   "internal": false,
+   "units": 2,
+   "categories": [
+    "rce"
+   ],
+   "display": "intranet"
+  },
+  {
+   "value": "http://svc:W\u2022\u2022\u2022s@192.0.2.5/admin",
+   "kind": "url",
+   "internal": false,
+   "units": 1,
+   "categories": [
+    "rce"
+   ],
+   "display": "http://svc:W\u2022\u2022\u2022s@192.0.2.5/admin"
+  },
+  {
+   "value": "10.0.0.1",
+   "kind": "ip",
+   "internal": true,
+   "units": 1,
+   "categories": [
+    "rce"
+   ],
+   "display": "10.0.0.1"
+  }
+ ],
+ "targets": [
+  {
+   "site": "shop.example",
+   "requests": 63,
+   "paths": 3,
+   "categories": [
+    "sqli",
+    "xss"
+   ]
+  }
+ ],
+ "categories": {
+  "sqli": 3,
+  "rce": 2,
+  "xss": 1,
+  "not_attack": 5
+ },
+ "credentials": [
+  {
+   "kind": "password",
+   "site": "shop.example",
+   "path": "/login",
+   "param": "pw",
+   "user": "jdoe",
+   "masked": "S\u2022\u2022\u2022!",
+   "length": 5,
+   "fingerprint": "0a1b2c3d4e5f",
+   "requests": 3,
+   "status": [
+    "302"
+   ],
+   "sources": 1,
+   "attack_sources": [],
+   "first": null,
+   "last": null,
+   "same_secret": []
+  }
+ ]
+}

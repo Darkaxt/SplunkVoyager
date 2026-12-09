@@ -11,7 +11,7 @@
   python network_feed.py view analysis.json
         analysis.view.json: what the HTML report and the attack map are built from (all of a small analysis; a
         selection of a large one, with the totals of all of it), then analysis.json is compressed to .gz
-  python network_feed.py iocs analysis.json -o findings.json
+  python network_feed.py iocs analysis.json -o findings      (a folder: one file per list and summary.json)
         attack sources, callback hosts/URLs and targets from Payload Analyzer's output, ranked by requests
   python network_feed.py stream RUN_DIR --query @query.spl --earliest -7d [--chunk 1d]
         newest first, each window analysed as it comes; only the groups with a payload, response-size samples
