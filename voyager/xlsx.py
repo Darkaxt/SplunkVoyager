@@ -68,10 +68,13 @@ def _pieces(esc, size):
     out, pos = [], 0
     while pos < len(esc):
         end = min(pos + size, len(esc))
-        if end < len(esc):
-            k = esc.rfind("_x", max(pos, end - 6), end)
-            if k > pos and _ESCAPE.match(esc, k) and k + 7 > end:
-                end = k
+        if end < len(esc) and esc.find("_x", pos, end + 1) != -1:
+            # escapes as Excel reads them, left to right from the piece's start: a protected literal
+            # _x005F_x0041_ is one escape then plain text, though its closing "_" opens a lookalike
+            for m in _ESCAPE.finditer(esc, pos, end + 6):
+                if m.start() < end < m.end():
+                    end = m.start() if m.start() > pos else m.end()
+                    break
         out.append(esc[pos:end])
         pos = end
     return out

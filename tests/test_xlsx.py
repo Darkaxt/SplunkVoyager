@@ -56,6 +56,17 @@ class WriterTest(unittest.TestCase):
         parts = [row for row in sheets["Long values"][1:] if row[0] == "L1"]
         self.assertEqual("".join(row[2] for row in sorted(parts, key=lambda r: r[1])), long)
 
+    def test_split_pieces_each_read_back_exactly(self):
+        # every piece is its own cell, so each must decode on its own: a cut never lands inside an escape,
+        # including the protected literal _x005F_x0041_ whose closing "_" also opens a lookalike
+        for token in ("_x0041_", "\x07", "_x0041_\x07_x00e9_"):
+            for off in range(30):
+                v = "a" * off + token + "b" * 40
+                pieces = xlsx._pieces(xlsx.escape(v), 20)
+                with self.subTest(token=token, off=off):
+                    self.assertTrue(all(len(p) <= 20 for p in pieces))
+                    self.assertEqual("".join(xlsx.unescape(p) for p in pieces), v)
+
     def test_rows_continue_on_next_sheet(self):
         with mock.patch.object(xlsx, "MAX_ROWS", 4):            # header + 3 rows per sheet
             r = xlsx.write_xlsx(self.p, [("Events", ["n"], [[i] for i in range(8)])])
