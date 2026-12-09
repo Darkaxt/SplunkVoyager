@@ -156,8 +156,9 @@ class App(Family):
         '\\bACTION\\s*:\\s*\\[\\d+\\]|\\bACTION_NAME=',
         '[\\"\']type[\\"\']\\s*:\\s*[\\"\'](?:request|response)[\\"\']',
         '\\t(?:Medium|High|Unexpected|Monitorable|Verbose|VerboseEx|Critical)\\s*\\t',
+        '\\btablename=\\"[^\\"]+\\".*\\bfieldname=\\"|\\bfieldname=\\"[^\\"]+\\".*\\btablename=\\"',
     )
-    version = 1
+    version = 2
     fields = ("time", "level", "thread", "component", "message", "user", "client_ip", "url", "session", "error",
               "action")
     aliases = {
@@ -189,6 +190,9 @@ class App(Family):
         if fmt in ("text", "syslog", "kv", "csv"):
             if fmt == "kv" and 'ACTION_NAME="' in raw and (trail := _audit_trail(raw)):
                 yield from trail
+                return
+            if fmt == "kv" and 'tablename="' in raw and 'fieldname="' in raw and (change := _record_change(raw)):
+                yield from change
                 return
             first = raw.lstrip().partition("\n")[0].rstrip("\r")
             if ":[" in raw and "\n" in raw and (record := _record(raw)):
@@ -298,6 +302,22 @@ def _audit_trail(raw):
         ("time", cols.get("PRECISE_TIMESTAMP", "")), ("action", action), ("user", user),
         ("client_ip", host[1] if host else ""), ("session", cols.get("SESSIONID", "")),
         ("error", f"status {code}" if code not in ("", "0") else "")) if v)
+
+
+_CHANGE_PAIR = re.compile(r'(?<![\w.])(tablename|fieldname|user)="([^"]*)"')
+
+
+@lru_cache(maxsize=8)
+def _record_change(raw):
+    """A record-change audit as key="value" columns: the table and field changed, and who changed them. The old and
+    new values are not read (they can hold anything)."""
+    cols = {}
+    for k, v in _CHANGE_PAIR.findall(raw):
+        cols.setdefault(k, v.strip())
+    table, field, user = cols.get("tablename"), cols.get("fieldname"), cols.get("user")
+    if not (table and field and user):
+        return ()
+    return (("audit record", "action", f"changed {table}.{field}"), ("audit record", "user", user))
 
 
 @lru_cache(maxsize=8)

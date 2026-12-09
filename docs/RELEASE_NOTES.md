@@ -5,7 +5,8 @@
 - **Linux audit logs in text** (auditd with resolved names) now give the login user behind each record, not the
   account it ran as, and the command line from the EXECVE, PROCTITLE and sudo command records. These events now
   feed the investigation graph ("account ran a command on host").
-- Audit sources are profiled again once after the update.
+- **Record-change audits** (which user changed which field of which table) are now read.
+- Audit and application sources are profiled again once after the update.
 
 ### Do this after updating
 

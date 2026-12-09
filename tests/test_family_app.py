@@ -165,6 +165,17 @@ class AppTest(unittest.TestCase):
             dict(time="2026-12-09T10:00:02.123456", level="INFO", thread="12", component="runner"),
         ])
 
+    def test_record_change_audit(self):
+        # A record-change audit exported as key="value" columns: the table and field changed, and the user. The old
+        # and new values are not fields (they can hold anything).
+        self.check_fixture("app_record_changes.log", [
+            dict(action="changed ticket.state", user="jdoe", message=None),
+            dict(action="changed ticket.assigned_to", user="svc_sync"),
+            dict(action="changed account.active", user="admin.ops"),
+        ])
+        no_user = self.parse('fieldname="state",newvalue="closed",tablename="ticket",oldvalue="open"')
+        self.assertFalse(families.get("app").recognised(no_user))
+
     def test_audit_lookalikes_are_not_read(self):
         for raw in ('{"type":"request","request":{"path":"x"}}', '{"type":"response","auth":{"display_name":"x"}}',
                     "ACTION :[3] 'abc'", "x\ty\tz\tw\tv\tu\tMedium\tmsg\tid"):

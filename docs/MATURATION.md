@@ -1270,6 +1270,13 @@ the outbox count includes entries that wait for their source's re-profile.
   are profiled again. V9: 44.2 us per event over 2,940 fixture events.
 - #7 (app, 797 of 1,000 read, 79.7%): the events not read are fragments of multi-line object dumps that the relay
   split into separate events (`}`, `name = "..."` lines), with no level, component or entity; answered on the issue.
+- Gap fixed: a record-change audit exported as key="value" columns (table, field, old and new value, user; one
+  reported source) was read by no family. app reads it now: the action `changed <table>.<field>` and the user; the
+  old and new values are not fields (`AppTest.test_record_change_audit`, RED first; a row without a user is not
+  read). app parser version 2, and its signature selects the layout (`SignatureTest`).
+- Answered on their issues, no family can read them: record tables with no activity (asset rows, user directory
+  rows, a dependency map, platform job-queue rows) and two Splunk-generated summaries (risk scores, licence usage),
+  whose entities come from the sources they summarise.
 Ruling: mapping `action`/`operation`/`src` as app aliases was tried and reverted: aliases take precedence over the
 audit readers' own fields and five app readings regressed, for about 55 events of one issue. Cost if wrong: those
 events keep no action or address.
