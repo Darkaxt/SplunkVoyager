@@ -26,3 +26,8 @@ def overview(nd, bl, n):
 def page(nd, bl, which, offset, limit):
     from voyager import findings_store
     return findings_store.page(nd, bl, which, offset, limit)
+
+
+def convert(nd):
+    from voyager import findings_store
+    return findings_store.convert(nd)

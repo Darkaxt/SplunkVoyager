@@ -295,24 +295,60 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
     };
 
     // findings
-    const TOP = 50, showAll = new Set(), showHidden = new Set();
-    // the page gets the first rows of each list and the totals; a whole list is fetched when asked for
-    const fullLists = new Map();   // "<job>:<list>" -> rows
-    const listOf = (job, which, rows, total) => {
-      const k = job + ':' + which, full = fullLists.get(k);
-      if (full && full.length !== total) { fullLists.delete(k); return rows; }   // findings or blocklist changed
-      return full || rows;
-    };
+    const TOP = 50, PAGE = 500;
+    // The page gets the first rows of each list and the totals. "Show all" pages through the whole list on the
+    // server, PAGE rows at a time; a large list is read by the server's worker, so a page may answer "loading":
+    // it is asked again every 2 s, and nothing waits for a whole list.
+    const paged = new Map();   // "<job>:<which>" -> {job, which, offset, total, rows, loading, error}
+    const pkey = (job, which) => job + ':' + which;
+    async function loadPage(job, which, offset) {
+      const k = pkey(job, which), old = paged.get(k) || {};
+      const st = {job, which, offset, total: old.total || 0, rows: old.rows || [], loading: true, error: ''};
+      paged.set(k, st); force = true; render(last);
+      for (;;) {
+        if (paged.get(k) !== st) return;          // closed, or another page was asked for meanwhile
+        let r;
+        try { r = await api(`${base}/network/${job}/findings/${which}?offset=${offset}&limit=${PAGE}`); }
+        catch (err) { st.error = err.message; break; }
+        if (r.loading) { await new Promise(res => setTimeout(res, 2000)); continue; }
+        if (r.error) { st.error = r.error; break; }
+        Object.assign(st, {rows: r.rows, total: r.total, offset: r.offset});
+        break;
+      }
+      st.loading = false;
+      if (paged.get(k) === st) { force = true; render(last); }
+    }
+    function reloadPaged() { for (const st of [...paged.values()]) loadPage(st.job, st.which, st.offset); }
+    function pager(job, which) {
+      const st = paged.get(pkey(job, which));
+      if (!st) return '';
+      if (st.error) return `<div class="err">${esc(st.error)}</div>`;
+      if (st.loading && !st.rows.length) return '<div class="muted">Reading the list…</div>';
+      const a = st.total ? st.offset + 1 : 0, b = st.offset + st.rows.length;
+      const btn = (label, off, ok) => `<button class="ghost" data-page="1" data-job="${esc(job)}" data-which="${esc(which)}" data-off="${off}"${ok ? '' : ' disabled'}>${label}</button>`;
+      return `<div class="listfoot">Rows ${a.toLocaleString()}-${b.toLocaleString()} of ${st.total.toLocaleString()}${st.loading ? ' (reading…)' : ''}
+        ${btn('Previous', Math.max(0, st.offset - PAGE), st.offset > 0)} ${btn('Next', st.offset + PAGE, b < st.total)}</div>`;
+    }
+    // a paged list whose total no longer matches the run's (findings rewritten, blocklist edited): read it again
+    function checkPaged(job, which, total) {
+      const st = paged.get(pkey(job, which));
+      if (st && !st.loading && !st.error && st.total !== total)
+        setTimeout(() => loadPage(job, which, Math.min(st.offset, Math.max(0, Math.floor((total - 1) / PAGE) * PAGE))), 0);
+    }
     const hideBtn = v => `<button class="ghost" data-block="${esc(v)}" title="Hide from the findings of every investigation (adds it to the blocklist in Settings)">Hide</button>`;
-    function listFoot(key, total, hidden, hiddenTotal) {
+    function listFoot(job, kind, total, hiddenTotal) {
+      const all = paged.has(pkey(job, kind)), hk = 'hidden-' + kind, hid = paged.get(pkey(job, hk));
       let h = '';
-      if (total > TOP) h += `<button class="ghost" data-more="${esc(key)}">${showAll.has(key) ? `Show the top ${TOP}` : `Show all ${total.toLocaleString()}`}</button> `;
-      if (hiddenTotal) h += `<button class="ghost" data-hid="${esc(key)}">${showHidden.has(key) ? 'Hide the' : 'Show the'} ${hiddenTotal.toLocaleString()} hidden by the blocklist</button>`;
-      if (showHidden.has(key) && hidden.length)
-        h += `<table class="t hiddenlist"><tr><th>Value</th><th>Hidden by</th></tr>${hidden.map(x => `<tr><td class="mono ellip" title="${esc(x.value)}">${esc(x.value)}</td><td class="mono muted">${esc(x.rule)}</td></tr>`).join('')}</table>`;
+      if (total > TOP) h += `<button class="ghost" data-more="1" data-job="${esc(job)}" data-which="${kind}">${all ? `Show the top ${TOP}` : `Show all ${total.toLocaleString()}`}</button> `;
+      if (hiddenTotal) h += `<button class="ghost" data-hid="1" data-job="${esc(job)}" data-which="${hk}">${hid ? 'Hide the' : 'Show the'} ${hiddenTotal.toLocaleString()} hidden by the blocklist</button>`;
+      if (hid) {
+        if (hid.rows.length)
+          h += `<table class="t hiddenlist"><tr><th>Value</th><th>Hidden by</th></tr>${hid.rows.map(x => `<tr><td class="mono ellip" title="${esc(x.value)}">${esc(x.value)}</td><td class="mono muted">${esc(x.rule)}</td></tr>`).join('')}</table>`;
+        h += pager(job, hk);
+      }
       return h ? `<div class="listfoot">${h}</div>` : '';
     }
-    const cnt = (total, hidTotal, key) => `${total.toLocaleString()}${total > TOP && !showAll.has(key) ? `, top ${TOP} shown` : ''}${hidTotal ? ` · ${hidTotal.toLocaleString()} hidden` : ''}`;
+    const cnt = (total, hidTotal, all) => `${total.toLocaleString()}${total > TOP && !all ? `, top ${TOP} shown` : ''}${hidTotal ? ` · ${hidTotal.toLocaleString()} hidden` : ''}`;
     function findingsHtml(inv) {
       const mapped = new Set((inv.entities.seeds || []).map(s => s.value.toLowerCase()));
       const runs = inv.network.filter(n => n.findings || n.report);
@@ -330,10 +366,10 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
         const H = f.hidden || {}, HT = f.hidden_total || {};
         const tS = f.sources_total ?? (f.sources || []).length, tC = f.callbacks_total ?? (f.callbacks || []).length;
         const hsT = HT.sources ?? (H.sources || []).length, hcT = HT.callbacks ?? (H.callbacks || []).length;
-        const hs = listOf(n.job, 'hidden-sources', H.sources || [], hsT), hc = listOf(n.job, 'hidden-callbacks', H.callbacks || [], hcT);
-        const kS = n.job + ':src', kC = n.job + ':cb';
-        const allS = listOf(n.job, 'sources', f.sources || [], tS), allC = listOf(n.job, 'callbacks', f.callbacks || [], tC);
-        const src = showAll.has(kS) ? allS : allS.slice(0, TOP), cb = showAll.has(kC) ? allC : allC.slice(0, TOP);
+        checkPaged(n.job, 'sources', tS); checkPaged(n.job, 'callbacks', tC);
+        checkPaged(n.job, 'hidden-sources', hsT); checkPaged(n.job, 'hidden-callbacks', hcT);
+        const pS = paged.get(pkey(n.job, 'sources')), pC = paged.get(pkey(n.job, 'callbacks'));
+        const src = pS ? pS.rows : (f.sources || []).slice(0, TOP), cb = pC ? pC.rows : (f.callbacks || []).slice(0, TOP);
         return `<div class="nrun" style="margin-bottom:18px">
           ${n.mode && n.mode.mode === 'matched-only' ? `<div class="note warn" style="margin:0 0 8px">Analysed on matched parameters only (${esc(n.mode.reason)})${n.mode.slices ? `, in ${n.mode.slices} slices by site and path to stay within memory` : ''}: attack findings are complete; series cover only those parameters.${n.mode.compacted ? ' Non-attack parameters are counted, not kept, in the analysis file (the report shows the same figures).' : ''}</div>` : ''}
           <div class="toolbar"><div><b>${esc(n.title)}</b> ${badge(n.status)}
@@ -342,45 +378,56 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
               ${n.map_url ? `<a class="b" target="_blank" href="${esc(n.map_url)}">Open attack map</a>` : n.map ? `<a class="b" target="_blank" href="/inv/${slug}/files/${esc(n.map)}">Open attack map</a>` : ''}
               ${n.can_reanalyse ? `<button data-reanalyse="${esc(n.job)}" title="Run Payload Analyzer again on what this run kept (after updating it). Splunk isn't queried.">Re-analyse</button>` : ''}
               ${n.can_search_again ? `<button data-search-again="${esc(n.job)}" title="Query Splunk again with this run's search and range, as a new run (this one stays).">Search again</button>` : ''}
+              ${f.layout === 'legacy' ? `<button data-convert="${esc(n.job)}" title="Write this run's findings in the current layout (one file per list), so its lists are read page by page instead of whole. The old findings.json is kept as findings.json.bak.">Convert findings</button>` : ''}
               <button class="map-sel">Map selected</button></div></div>
           ${f.credentials_total ? `<div class="note warn" style="margin:6px 0">${f.credentials_total.toLocaleString()} credential(s) seen in request URLs
             (${(f.credential_sites || []).slice(0, 5).map(esc).join(', ')}${(f.credential_sites || []).length > 5 ? ', …' : ''}).
             ${n.report ? `See <a target="_blank" href="/inv/${slug}/files/${esc(n.report)}#s-cred">Credentials in URLs</a> in the report: masked, click a value to decode it.` : ''}
             Full values: credentials.jsonl in this run's folder.</div>` : ''}
           <div class="grid2" style="margin-top:6px">
-            <div><h3>Attack sources (${cnt(tS, hsT, kS)})</h3>
+            <div><h3>Attack sources (${cnt(tS, hsT, pS)})</h3>
               ${src.length ? `<table class="t"><tr><th></th><th>Address</th><th class="right">Requests</th><th>Categories</th><th>Active</th><th></th></tr>
               ${src.map(s => `<tr><td>${chk(s.value)}</td><td class="mono">${esc(s.value)}</td><td class="right">${s.requests.toLocaleString()}</td>
                 <td>${s.categories.map(c => `<span class="badge cat">${esc(c)}</span>`).join('')}</td>
                 <td class="mono nowrap muted">${esc(s.first || '')}${s.last && s.last !== s.first ? '<br>' + esc(s.last) : ''}</td><td class="nowrap">${mapBtn(s.value)} ${hideBtn(s.value)}</td></tr>`).join('')}</table>` : '<div class="empty">None.</div>'}
-              ${listFoot(kS, tS, hs, hsT)}</div>
-            <div><h3>Callbacks and embedded hosts (${cnt(tC, hcT, kC)})</h3>
+              ${pS ? pager(n.job, 'sources') : ''}${listFoot(n.job, 'sources', tS, hsT)}</div>
+            <div><h3>Callbacks and embedded hosts (${cnt(tC, hcT, pC)})</h3>
               ${cb.length ? `<table class="t"><tr><th></th><th>Value</th><th>Kind</th><th>Categories</th><th></th></tr>
               ${cb.map(c => `<tr><td>${chk(c.value)}</td><td class="mono ellip" title="${esc(c.display || c.value)}">${esc(c.display || c.value)}</td>
                 <td class="muted">${esc(c.kind)}${c.internal ? ' · internal' : ''}</td>
                 <td>${c.categories.map(x => `<span class="badge cat">${esc(x)}</span>`).join('')}</td><td class="nowrap">${mapBtn(c.value)} ${hideBtn(c.value)}</td></tr>`).join('')}</table>` : '<div class="empty">None.</div>'}
-              ${listFoot(kC, tC, hc, hcT)}</div>
+              ${pC ? pager(n.job, 'callbacks') : ''}${listFoot(n.job, 'callbacks', tC, hcT)}</div>
           </div></div>`;
       }).join('');
     }
     $('#nf').addEventListener('click', async e => {
       const mo = e.target.closest('[data-more]'), hi = e.target.closest('[data-hid]'), bk = e.target.closest('[data-block]');
+      const pg = e.target.closest('[data-page]'), cv = e.target.closest('[data-convert]');
       if (mo || hi) {
-        const set = mo ? showAll : showHidden, k = (mo || hi).dataset[mo ? 'more' : 'hid'];
-        const [job, kind] = k.split(':'), which = (hi ? 'hidden-' : '') + (kind === 'src' ? 'sources' : 'callbacks');
-        if (!set.has(k) && !fullLists.has(job + ':' + which)) {        // fetch the whole list once
-          const btn = mo || hi; btn.disabled = true;
-          try { fullLists.set(job + ':' + which, await api(`${base}/network/${job}/findings/${which}`)); }
-          catch (err) { notice(err.message); btn.disabled = false; return; }
-        }
-        set.has(k) ? set.delete(k) : set.add(k); force = true; render(last); return;
+        const {job, which} = (mo || hi).dataset;
+        if (paged.has(pkey(job, which))) { paged.delete(pkey(job, which)); force = true; render(last); }
+        else loadPage(job, which, 0);
+        return;
+      }
+      if (pg) { loadPage(pg.dataset.job, pg.dataset.which, Math.max(0, +pg.dataset.off || 0)); return; }
+      if (cv) {
+        cv.disabled = true;
+        try {
+          for (;;) {
+            const r = await api(`${base}/network/${cv.dataset.convert}/findings/convert`, {});
+            if (!r.loading) break;
+            await new Promise(res => setTimeout(res, 2000));
+          }
+          force = true; refresh();
+        } catch (err) { notice(err.message); cv.disabled = false; }
+        return;
       }
       if (bk) {
         const {entry} = await api('/api/blocklist/suggest', {value: bk.dataset.block});
         const v = prompt(`Hide from the findings of every investigation.\n\nBlocklist entry (edit it if needed):\n` +
           `  example.org = the domain and its subdomains · 1.2.3.0/24 = addresses · =value = this exact value`, entry);
         if (!v || !v.trim()) return;
-        try { await api('/api/blocklist/add', {entry: v.trim()}); force = true; refresh(); } catch (err) { notice(err.message); }
+        try { await api('/api/blocklist/add', {entry: v.trim()}); force = true; refresh(); reloadPaged(); } catch (err) { notice(err.message); }
         return;
       }
       const sa = e.target.closest('[data-search-again]');

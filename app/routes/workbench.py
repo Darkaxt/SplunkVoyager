@@ -442,10 +442,23 @@ def api_rebuild(slug):
         return _err(e)
 
 
+@workbench_bp.route("/api/inv/<slug>/network/<jid>/findings/convert", methods=["POST"])
+def api_findings_convert(slug, jid):
+    _json()
+    try:
+        return jsonify(wb.convert_findings(slug, jid))
+    except FileNotFoundError:
+        return jsonify({"error": "not found"}), 404
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+
+
 @workbench_bp.route("/api/inv/<slug>/network/<jid>/findings/<which>")
 def api_findings_list(slug, jid, which):
+    """A page of a findings list: ?offset=&limit= (at most FINDINGS_PAGE rows); {"loading": true} means ask again."""
     try:
-        return jsonify(wb.findings_list(slug, jid, which))
+        return jsonify(wb.findings_rows(slug, jid, which, request.args.get("offset", 0),
+                                        request.args.get("limit", wb.FINDINGS_PAGE)))
     except FileNotFoundError:
         return jsonify({"error": "not found"}), 404
     except ValueError as e:

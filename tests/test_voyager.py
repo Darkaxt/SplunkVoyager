@@ -210,7 +210,7 @@ class WebAppTest(unittest.TestCase):
         (nd / "findings.json").write_text(json.dumps(f))
         bl = blocklist.from_settings()
         page = wb.findings_page(nd, bl)
-        self.assertEqual((len(page["sources"]), page["sources_total"]), (wb.FINDINGS_PAGE, 1200))
+        self.assertEqual((len(page["sources"]), page["sources_total"]), (wb.FINDINGS_TOP, 1200))
         self.assertEqual((page["callbacks_total"], page["hidden_total"]["callbacks"]), (900, 1))
         self.assertEqual((page["credentials_total"], len(page["credential_sites"])), (10, 6))
         self.assertNotIn("targets", page)
@@ -226,12 +226,17 @@ class WebAppTest(unittest.TestCase):
                 time.sleep(0.2)
             self.assertEqual(page2["sources_total"], 1200)
             with unittest.mock.patch.object(wb, "INV_ROOT", root):
-                self.assertEqual(len(wb.findings_list("big-case", "network-1", "sources")), 1200)
+                for _ in range(100):                                                     # a page, read by the worker
+                    p = wb.findings_rows("big-case", "network-1", "sources", 1000, 500)
+                    if not p.get("loading"):
+                        break
+                    time.sleep(0.2)
+                self.assertEqual((p["total"], len(p["rows"])), (1200, 200))
         with unittest.mock.patch.object(wb, "INV_ROOT", root):
             r = self.c.get("/api/inv/big-case/network/network-1/findings/sources")
-            self.assertEqual(len(r.get_json()), 1200)
+            self.assertEqual((r.get_json()["total"], len(r.get_json()["rows"])), (1200, wb.FINDINGS_PAGE))
             r = self.c.get("/api/inv/big-case/network/network-1/findings/hidden-callbacks")
-            self.assertEqual([x["value"] for x in r.get_json()], ["www.w3.org"])
+            self.assertEqual([x["value"] for x in r.get_json()["rows"]], ["www.w3.org"])
             self.assertEqual(self.c.get("/api/inv/big-case/network/network-1/findings/nope").status_code, 400)
         log = nd / "log.txt"
         log.write_text("".join(f"line {i}\n" for i in range(100000)))
