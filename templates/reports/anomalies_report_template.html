@@ -1,0 +1,142 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>__TITLE__</title>
+<style>
+:root{--bg:#f6f7f9;--panel:#fff;--fg:#1c2330;--muted:#5d6878;--line:#dde2e8;--th:#eef1f5;--hover:#f2f5fa;--high:#c0392b;--medium:#d68910;--low:#7f8c8d;--accent:#2f6fde;--lane:#f0f2f5}
+@media (prefers-color-scheme:dark){:root{--bg:#14171c;--panel:#1c2027;--fg:#e4e8ee;--muted:#98a2b1;--line:#2d333d;--th:#232831;--hover:#232a35;--high:#ff6b5e;--medium:#f5b041;--low:#9aa4ad;--accent:#6ea1ff;--lane:#20252d}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+header{position:sticky;top:0;z-index:5;background:var(--panel);border-bottom:1px solid var(--line);padding:10px 22px;display:flex;gap:18px;align-items:center;flex-wrap:wrap}
+header h1{font-size:17px;margin:0 12px 0 0}header a{color:var(--accent);text-decoration:none;font-size:13px}
+main{max-width:1600px;margin:0 auto;padding:16px 22px 60px}
+section{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:14px 18px;margin:0 0 16px}
+h2{font-size:16px;margin:0 0 8px}h3{font-size:14px;margin:12px 0 4px}.note{color:var(--muted);margin:0 0 10px}
+.cards{display:flex;gap:10px;flex-wrap:wrap;margin:6px 0 4px}.card{border:1px solid var(--line);border-radius:6px;padding:8px 12px;min-width:130px}
+.card b{display:block;font-size:20px}.card span{color:var(--muted);font-size:12px}
+table{border-collapse:collapse;width:100%;font-size:13px}th,td{border-bottom:1px solid var(--line);padding:5px 7px;text-align:left;vertical-align:top}
+th{background:var(--th);font-weight:600;position:sticky;top:52px;cursor:pointer;white-space:nowrap;user-select:none}th.s-asc::after{content:" ▲"}th.s-desc::after{content:" ▼"}
+td.n{text-align:right;white-space:nowrap;font-variant-numeric:tabular-nums}.mono{font-family:Consolas,Menlo,monospace;font-size:12.5px;word-break:break-word}
+tr.row{cursor:pointer}tr.row:hover td,tr.open td{background:var(--hover)}tr.det>td{background:var(--hover);padding:8px 14px 12px}
+.sev{display:inline-block;padding:0 7px;border-radius:9px;border:1px solid currentColor;font-size:12px;white-space:nowrap}
+.sev-high{color:var(--high)}.sev-medium{color:var(--medium)}.sev-low{color:var(--low)}
+.tools{display:flex;gap:10px;align-items:center;margin:0 0 8px;flex-wrap:wrap}.tools input,.tools select{padding:5px 8px;border:1px solid var(--line);border-radius:5px;background:var(--panel);color:var(--fg);font:inherit;font-size:13px}
+.tools input{flex:0 1 340px}.tools span{color:var(--muted);font-size:12px}
+button{font:inherit;font-size:12px;padding:3px 9px;border:1px solid var(--line);border-radius:4px;background:var(--panel);color:var(--fg);cursor:pointer}button:hover{border-color:var(--accent)}
+pre{white-space:pre-wrap;word-break:break-word;margin:4px 0;font:12px/1.4 Consolas,Menlo,monospace;background:var(--bg);border:1px solid var(--line);border-radius:4px;padding:6px 8px;max-height:220px;overflow:auto}
+a{color:var(--accent)}td.nw{white-space:nowrap}
+.muted{color:var(--muted)}.kv{display:grid;grid-template-columns:max-content 1fr;gap:2px 14px;margin:4px 0 8px}.kv dt{color:var(--muted)}.kv dd{margin:0}
+.legend span{margin-right:14px;font-size:12px}.legend i{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:4px;vertical-align:-1px}
+svg text{fill:var(--muted);font-size:11px}svg rect.mark{cursor:pointer}svg rect.mark:hover{stroke:var(--fg);stroke-width:1}
+.ev{border-top:1px solid var(--line);padding:4px 0}.ev .meta{font-size:12px;color:var(--muted)}
+</style></head><body>
+<header><h1 id="title"></h1>
+<a href="#s-sum">Summary</a><a href="#s-time">Timeline</a><a href="#s-find">Findings</a><a href="#s-ids">IDS cross-check</a><a href="#s-notes">Notes</a></header>
+<main>
+<section id="s-sum"><h2>Summary</h2><p class="note" id="sum-note"></p><div class="cards" id="cards"></div><div class="cards" id="sevs"></div></section>
+<section id="s-time"><h2>Findings over time (UTC)</h2><p class="note">One lane per category with its findings, then one lane per source: its events of the mapped values per hour (log scale) with its findings marked under them. A mark spans a finding's first to last event; click it for the finding.</p><div class="legend" id="legend"></div><div id="timeline"></div></section>
+<section id="s-find"><h2>Findings</h2><p class="note">Every finding, with the criterion that raised it. Click a row for its criterion, detail and every event it holds. Spikes and volumes are per mapped value and source: an event holding two mapped values counts for each.</p>
+<div class="tools"><input id="q" placeholder="Filter (any column)"><select id="fcat"></select><select id="fsev"></select><span id="fcount"></span></div><div id="find"></div></section>
+<section id="s-ids"><h2>IDS cross-check</h2><p class="note">For each IDS alert group: the other recorded events of its addresses within 15 minutes of one of its alerts, per source, and the other detections that name one of its addresses in that window.</p><div id="ids"></div></section>
+<section id="s-notes"><h2>Notes</h2><div id="notes"></div></section>
+</main>
+<script id="data" type="application/json">__DATA__</script>
+<script>
+const D=JSON.parse(document.getElementById('data').textContent);
+document.getElementById('data').textContent='';
+const $=s=>document.querySelector(s), SVGNS='http://www.w3.org/2000/svg';
+const pad=n=>String(n).padStart(2,'0'), ts=t=>{if(t==null)return'';const d=new Date(t*1000);return `${d.getUTCFullYear()}-${pad(d.getUTCMonth()+1)}-${pad(d.getUTCDate())} ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}:${pad(d.getUTCSeconds())}`};
+const num=v=>Number(v||0).toLocaleString();
+function el(tag,props,...kids){const e=document.createElement(tag);for(const [k,v] of Object.entries(props||{})){if(v==null)continue;if(k==='class')e.className=v;else if(k==='text')e.textContent=v;else if(k.startsWith('on'))e.addEventListener(k.slice(2),v);else e.setAttribute(k,v)}
+ for(const c of kids.flat()){if(c==null)continue;e.appendChild(typeof c==='object'?c:document.createTextNode(String(c)))}return e}
+function sv(tag,attrs,...kids){const e=document.createElementNS(SVGNS,tag);for(const [k,v] of Object.entries(attrs||{}))e.setAttribute(k,v);for(const c of kids){if(c!=null)e.appendChild(typeof c==='object'?c:document.createTextNode(String(c)))}return e}
+const SEVS=['high','medium','low'], CATS=D.cats, F=D.findings, H=D.hits;
+const sev=s=>el('span',{class:'sev sev-'+s,text:s});
+const unitOf=f=>f.cat==='volume'?' bytes':' events';
+document.title=D.title; $('#title').textContent=D.title;
+
+// summary
+const P=D.period||[null,null];
+$('#sum-note').textContent=`${num(F.length)} findings and ${num(H.length)} matched events`+(P[0]!=null?`, over the mapped values' events from ${ts(P[0])} to ${ts(P[1])} UTC`:'')+`. Generated ${D.generated} UTC.`;
+const byCat={}, bySev={};for(const f of F){byCat[f.cat]=(byCat[f.cat]||0)+1;bySev[f.sev]=(bySev[f.sev]||0)+1}
+for(const [c,label] of Object.entries(CATS))$('#cards').appendChild(el('div',{class:'card'},el('b',{text:num(byCat[c])}),el('span',{text:label})));
+for(const s of SEVS)$('#sevs').appendChild(el('div',{class:'card'},el('b',{class:'sev-'+s,text:num(bySev[s])}),el('span',{text:s+' severity'})));
+
+// timeline
+function timeline(){
+ const box=$('#timeline');box.replaceChildren();const leg=$('#legend');leg.replaceChildren();
+ for(const s of SEVS)leg.appendChild(el('span',{},el('i',{style:`background:var(--${s})`}),s));
+ // one lane per category with every finding, then one lane per source: its hourly events (log scale) with its
+ // findings marked under them
+ const cats=Object.keys(CATS).filter(c=>byCat[c]), SER=D.series||{}, srcs=Object.keys(SER);
+ const ts0=[P[0],...F.map(f=>f.t0)].filter(t=>t!=null), ts1=[P[1],...F.map(f=>f.t1??f.t0)].filter(t=>t!=null);
+ if(!ts0.length){box.appendChild(el('p',{class:'muted',text:'Nothing to draw.'}));return}
+ const A=Math.min(...ts0), B=Math.max(...ts1), span=Math.max(3600,B-A);
+ const W=Math.max(600,box.clientWidth||900), X0=180, LH=24, SH=30, top=cats.length*LH+(srcs.length?10:0), h=top+srcs.length*SH+26;
+ const x=t=>X0+(W-X0-10)*(t-A)/span, svg=sv('svg',{width:W,height:h,role:'img'});
+ const mark=(f,y,hh)=>{const x0=x(f.t0),w=Math.max(3,x(f.t1??f.t0)-x0);
+  const r=sv('rect',{class:'mark',x:x0,y,width:w,height:hh,fill:`var(--${f.sev})`,rx:2},sv('title',{},`${f.title} · ${f.source}\n${ts(f.t0)} – ${ts(f.t1)}\n${num(f.count)}${unitOf(f)}`));
+  r.addEventListener('click',()=>openFinding(f.id));svg.appendChild(r)};
+ cats.forEach((c,i)=>{const y=i*LH;svg.appendChild(sv('rect',{x:X0,y:y+3,width:W-X0-10,height:LH-6,fill:'var(--lane)'}));svg.appendChild(sv('text',{x:4,y:y+LH/2+4},CATS[c]))});
+ for(const f of F)if(f.t0!=null)mark(f,cats.indexOf(f.cat)*LH+5,LH-10);
+ const bw=Math.max(1,(W-X0-10)*3600/span-0.5);
+ srcs.forEach((s,i)=>{const y=top+i*SH,vals=SER[s],mx=Math.max(1,...vals.map(v=>v[1]));
+  svg.appendChild(sv('rect',{x:X0,y:y+2,width:W-X0-10,height:SH-4,fill:'var(--lane)'}));
+  svg.appendChild(sv('text',{x:4,y:y+SH/2+4},s.length>28?s.slice(0,27)+'…':s,sv('title',{},`${s}: ${num(vals.reduce((a,v)=>a+v[1],0))} events of the mapped values, hourly`)));
+  for(const [t,n] of vals){const hh=Math.max(1.5,18*Math.log10(n+1)/Math.log10(mx+1));
+   svg.appendChild(sv('rect',{x:x(t),y:y+21-hh,width:bw,height:hh,fill:'var(--accent)',opacity:.75},sv('title',{},`${s}\n${ts(t).slice(0,13)}:00 · ${num(n)} events`)))}
+  for(const f of F)if(f.t0!=null&&f.source===s)mark(f,y+22,5)});
+ const y=h-10;for(let k=0;k<=4;k++){const t=A+span*k/4;svg.appendChild(sv('text',{x:Math.min(x(t),W-120),y},ts(t).slice(0,16)))}
+ box.appendChild(svg)}
+timeline();addEventListener('resize',timeline);
+
+// findings
+const COLS=[['sev','Severity'],['cat','Category'],['title','Title'],['source','Source'],['value','Value'],['t0','First (UTC)'],['t1','Last (UTC)'],['count','Count'],['detail','Detail']];
+let sortK='t0',sortD=1,shown=[];const open=new Set();
+$('#fcat').appendChild(el('option',{value:'',text:'every category'}));for(const [c,l] of Object.entries(CATS))$('#fcat').appendChild(el('option',{value:c,text:l}));
+$('#fsev').appendChild(el('option',{value:'',text:'every severity'}));for(const s of SEVS)$('#fsev').appendChild(el('option',{value:s,text:s}));
+const key=(f,k)=>k==='sev'?SEVS.indexOf(f.sev):k==='cat'?CATS[f.cat]:f[k];
+function events(f,box){
+ const PAGE=200;let at=0;const list=el('div');const more=el('div',{class:'tools'});box.append(list,more);
+ function page(all){const end=all?f.hits.length:Math.min(f.hits.length,at+PAGE);for(;at<end;at++){const h=H[f.hits[at]];
+   list.appendChild(el('div',{class:'ev'},el('div',{class:'meta',text:`${ts(h.t)} · ${h.idx} · ${h.st}${h.host?' · '+h.host:''} · rules ${h.rules.join(', ')}`}),el('pre',{text:h.raw})))}
+  more.replaceChildren();if(at<f.hits.length){more.append(el('button',{text:`Show the next ${Math.min(PAGE,f.hits.length-at)}`,onclick:()=>page(false)}),el('button',{text:`Show all ${num(f.hits.length)}`,onclick:()=>page(true)}),el('span',{text:`${num(at)} of ${num(f.hits.length)} shown`}))}}
+ page(false)}
+function related(f){
+ const box=el('div');
+ if(f.related&&f.related.length){box.appendChild(el('h3',{text:'Other events of its addresses within 15 minutes of an alert'}));
+  box.appendChild(el('table',{},el('tr',{},['Source','Events','First (UTC)','Last (UTC)'].map(t=>el('th',{text:t}))),f.related.map(r=>el('tr',{},el('td',{text:r.source}),el('td',{class:'n',text:num(r.count)}),el('td',{text:ts(r.first)}),el('td',{text:ts(r.last)})))))}
+ else if(f.cat==='ids')box.appendChild(el('p',{class:'muted',text:'No other recorded event of its addresses within 15 minutes of an alert.'}));
+ if(f.detections&&f.detections.length){box.appendChild(el('h3',{text:'Other detections naming its addresses in that window'}));
+  box.appendChild(el('table',{},el('tr',{},['Detection','Source','Events'].map(t=>el('th',{text:t}))),f.detections.map(d=>el('tr',{},el('td',{text:`${d.title} (${d.rule})`}),el('td',{text:d.source}),el('td',{class:'n',text:num(d.count)})))))}
+ return box}
+function detail(f){
+ const box=el('div');
+ box.appendChild(el('dl',{class:'kv'},el('dt',{text:'Criterion'}),el('dd',{text:f.criterion}),el('dt',{text:'Detail'}),el('dd',{text:f.detail||''}),el('dt',{text:'Rule'}),el('dd',{class:'mono',text:f.rule}),
+  f.value?[el('dt',{text:'Mapped value'}),el('dd',{class:'mono',text:f.value})]:null));
+ box.appendChild(related(f));
+ if(f.hits.length){box.appendChild(el('h3',{text:`Events (${num(f.hits.length)})`}));events(f,box)}
+ return box}
+function render(){
+ const q=$('#q').value.toLowerCase(),c=$('#fcat').value,s=$('#fsev').value;
+ shown=F.filter(f=>(!c||f.cat===c)&&(!s||f.sev===s)&&(!q||COLS.some(([k])=>String(k==='t0'||k==='t1'?ts(f[k]):k==='cat'?CATS[f.cat]:f[k]??'').toLowerCase().includes(q))));
+ shown.sort((a,b)=>{const x=key(a,sortK),y=key(b,sortK);return (x==null)-(y==null)||(x<y?-sortD:x>y?sortD:0)});
+ $('#fcount').textContent=`${num(shown.length)} of ${num(F.length)} findings`;
+ const head=el('tr',{},COLS.map(([k,l])=>el('th',{class:k===sortK?(sortD>0?'s-asc':'s-desc'):null,text:l,onclick:()=>{sortD=k===sortK?-sortD:1;sortK=k;render()}})));
+ const body=[];for(const f of shown){const tr=el('tr',{class:'row'+(open.has(f.id)?' open':''),id:'f-'+f.id,onclick:()=>{open.has(f.id)?open.delete(f.id):open.add(f.id);render()}},
+   el('td',{},sev(f.sev)),el('td',{text:CATS[f.cat]||f.cat}),el('td',{text:f.title}),el('td',{class:'mono',text:f.source}),el('td',{class:'mono'+((f.value||'').length<=40?' nw':''),text:f.value||''}),
+   el('td',{text:ts(f.t0)}),el('td',{text:ts(f.t1)}),el('td',{class:'n',text:num(f.count)+(f.cat==='volume'?' B':'')}),el('td',{class:'mono',text:f.detail||''}));
+  body.push(tr);if(open.has(f.id))body.push(el('tr',{class:'det'},el('td',{colspan:COLS.length},detail(f))))}
+ $('#find').replaceChildren(shown.length?el('table',{},head,body):el('p',{class:'muted',text:'No finding matches.'}))}
+function openFinding(id){$('#q').value='';$('#fcat').value='';$('#fsev').value='';open.add(id);render();const r=document.getElementById('f-'+id);if(r)r.scrollIntoView({block:'center'})}
+for(const s of ['#q','#fcat','#fsev'])$(s).addEventListener('input',render);
+render();
+
+// IDS cross-check
+const IDS=F.filter(f=>f.cat==='ids');
+if(!IDS.length)$('#ids').appendChild(el('p',{class:'muted',text:'No IDS alert among the mapped values\' events.'}));
+for(const f of IDS)$('#ids').appendChild(el('div',{},el('h3',{},sev(f.sev),' ',el('a',{href:'#f-'+f.id,onclick:e=>{e.preventDefault();openFinding(f.id)},text:f.detail}),
+ el('span',{class:'muted',text:` · ${f.source} · ${num(f.count)} alert${f.count===1?"":"s"}, ${ts(f.t0)} – ${ts(f.t1)}`})),related(f)));
+
+// notes
+const notes=[...D.notes,'Thresholds are stated with every finding; nothing is left out for its number.'];
+$('#notes').appendChild(el('ul',{},notes.map(n=>el('li',{text:n}))));
+</script></body></html>

@@ -1,5 +1,40 @@
 # Release notes
 
+## Release 9.1 (2026-12-09): Splunk counts what each family's signature selects
+
+- **Coverage measured in Splunk.** Each source family now has a signature, a few regular expressions that select the
+  events its parser reads. For every profiled source the profiler runs one more search, stats only (a single row of
+  counts comes back, so it costs almost no search disk): the source's events over the last 24 hours and, per
+  family, how many its signature selects. The report's "Parser metrics" open with those counts.
+- **Every source is profiled again once** after the update, so each source's issue gets the counts.
+- **Old queued reports wait.** Reports queued by an earlier version no longer go out without parser metrics:
+  they stay queued until their source's re-profile replaces them.
+
+### Do this after updating
+
+Nothing: within minutes of the restart (with a Splunk session open) the profiler starts again.
+
+## Release 9 (2026-12-09): the entity mapper reports anomalies; the graph can be resized and saved
+
+- **Anomalies report.** Every mapper pull is now checked against stated rules as it is read: web attacks (SQL,
+  command and template injection, path traversal, script injection, JNDI, web shell requests), data leaks (private
+  keys and credentials in clear, dump, archive and upload tooling) and IDS alerts (Suricata EVE and fast-log). From
+  the timeline it also finds new sources (a source that starts well after the others), event spikes and volume
+  spikes over an otherwise steady hourly series, and new sources that arrive as a burst. Each finding states its
+  criterion. `anomalies_report.html` shows summary cards, an hourly timeline per source with the findings marked,
+  every finding with every event it holds (paged, never cut), and an IDS cross-check: for each alert, the other
+  sources holding its addresses within 15 minutes and their detections. `anomalies_events.xlsx` holds every event
+  and finding.
+- **The evolution graph** draws the detections as timeline lanes and lists them in the side panel; a click moves the
+  cursor to the finding and selects its source. The side panel and the timeline are resizable (drag, arrow keys,
+  double click to reset; sizes are remembered), "Fit lanes" shows the whole timeline without scrolling and "Save
+  timeline" writes it as a PNG. The page follows the reports' colours and dark mode.
+
+### Do this after updating
+
+Nothing. Cases pulled before this release still get the timeline findings; pattern and IDS findings need a new
+pull, and the report says so.
+
 ## Release 8.1 (2026-12-09): an update re-profiles even while an older run is going; the outbox is a queue; the beacon
 
 - **A profiler run started before an update is replaced.** A run outlives Voyager's restart and goes on with the

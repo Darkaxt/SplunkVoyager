@@ -468,6 +468,69 @@ XML; syslog relays that wrap any of these; two CSV exports; one source with no e
 with the fields listed; the envelope fixtures read the same as the bare ones; each new family's metrics appear in
 the report; an unrelated fixture stays `unknown`; a transform over a fixture window writes family facts with the
 family as parser; the benchmark holds; full suite green; then the issues' metrics meet V7.
+- **V11** Coverage measured in Splunk (owner, 2026-12-09: "define a set of regex... and run an open search over the
+  sourcetype in splunk to report the number of matches"). Each family has a Splunk-side signature, a few regular
+  expressions that select the events its parser reads. The profiler runs one stats-only search per profiled source
+  over a stated window (events counted, none returned, so the search disk stays small) and the report's Parser
+  metrics gain, per family, the events matched out of the events in the window. *Accept:* each family's signature
+  matches its fixtures and not an unrelated one; the search string is stats-only with the window stated; the
+  metrics carry the counts; full suite green.
+
+### E: the entity mapper reports anomalies, in a layout that can be resized (owner, 2026-12-09)
+
+Owner: "expand the entity mapper with: resizable sections, I cannot make an screenshot of the timeline because I am
+forced to scroll; dangerous/suspicious event detections", and "it looks very PoC, the UI is not polished like the
+other reports... It would be very useful if it could create a report on anomalous events based on the timeline.
+Like source detected for the first time, high spike of number of events over otherwise constant behaviours, data
+leak patterns detected, web attack pattern detected... maybe even cross check suricata alert (we have a sudden new
+log source related to suricata and spike in the current investigation) with the rest of recorded events".
+Every detection states its criterion; none is dropped by a count (N). All of it reads only what the mapper's pulls
+already hold: the events containing the mapped values.
+- **E1** Resizable layout. The evolution graph has splitters between the graph and the side panel and between the
+  graph and the timeline. They move by mouse drag and by arrow keys when focused; a double click restores the
+  default. Sizes persist per browser (localStorage). The graph keeps its view and the timeline redraws to the new
+  width.
+- **E2** Whole timeline. A "Fit lanes" toggle sizes the timeline to every lane, so nothing scrolls inside it. A
+  "Save timeline" button writes the whole timeline (every lane, full width) as a PNG on the user's click.
+- **E3** Polish. The graph page uses the reports' palette (the auth report's colours, with dark mode), groups its
+  controls, and keeps every current function.
+- **E4** Capture at pull time. A built-in analyzer `anomalies` checks every raw event of a pull against stated
+  rules: web attack (SQL injection, command injection, path traversal, script injection, JNDI and template
+  injection, web shell requests), data leak (private keys and credentials in clear, dump, archive and upload
+  tooling) and IDS alert (Suricata EVE alerts, Snort/Suricata fast-log alerts). Each rule has an id, a category, a
+  severity and its criterion as text. A matching event is kept whole once (time and raw hash) with its rule ids.
+  For every source and 60-s bin it keeps the events and, when the event states a byte count, the bytes. The check
+  costs no more than about 25 microseconds per event on the fixtures.
+- **E5** Timeline anomalies, from what the store holds. *New source*: a source whose first event comes after the
+  mapped values were seen in other sources for at least max(24 hours, 10% of the period). *Event spike*: per value
+  and source, an hour (adjacent hours merged) with at least 10 events, at least 3 times the median hour and a
+  robust z-score (median, MAD) of at least 5, over at least 24 hours of history. *Volume spike*: the same rule on a
+  source's hourly bytes with at least 1 MB in the hour (data leaving or entering far above the usual). A series is
+  "otherwise constant" when the source has events in at least half of its hours; a sparse or bursty source gives
+  no spike (a late one is a new source). *New source with a spike*: a new source whose busiest hour within 24
+  hours of its first event has at least 10 events and either 3 times its median active hour or the source has
+  fewer than 24 active hours (it arrived as a burst); raised to high.
+- **E6** IDS cross-check. Alerts are grouped by signature, source and destination address. Each group lists the
+  other recorded events of its addresses within 15 minutes of an alert: per source the count with its first and
+  last time (from the mapper's entity bins), and the other detections on those addresses.
+- **E7** Report. `anomalies_report.html`, styled like the auth report: summary cards per category, an hourly
+  timeline of the sources with every finding marked, the findings (severity, category, criterion, source, value,
+  first and last time, events), each opening to every event it holds (paged, whole), and the IDS cross-check.
+  `anomalies_events.xlsx` has every kept event and every finding; `anomalies_facts.json` gives each detection as a
+  fact (P1) with its addresses and source.
+- **E8** Graph. The built graph carries the detections: a timeline lane per category and an overview list of every
+  detection; a click moves the cursor to its time and selects its source. A sanitised build keeps the category,
+  criterion, time and count only.
+- **E9** U1. A store from an earlier version has no capture tables: the timeline anomalies (E5 except the volume
+  spike) are still found, and the report says that pattern and IDS detections need a pull made by Release 9 or
+  later. Nothing is re-pulled by itself.
+*Accept (E1-E9):* a template test finds the splitters, the persisted sizes, Fit lanes and Save timeline, and no
+fixed timeline height; invented fixture events trigger each rule (and benign look-alikes do not); a synthetic hourly
+series with one burst gives one spike with its criterion while a steady or a too-short series gives none; a source
+starting late in a fixture case is a new source; an IDS alert fixture lists the other source holding its address
+within 15 minutes; the report and the workbook hold an item past any former display limit; the graph data carries
+the detections, sanitised without raw text; an earlier store gives the timeline anomalies and the stated note; the
+per-event cost holds; full suite green.
 
 ## Staged plan
 
@@ -490,7 +553,8 @@ One ACTIVE stage at a time. Full suite at each stage's closure, plus a review ag
 | 10 | Source families, parsers with metrics in the issues (owner, 2026-12-09) | L1-L5, U1 | **Release 7** |
 | 10.1 | The feedback loop runs by itself (owner, 2026-12-09) | M1-M3 | **Release 7.1** |
 | 10.2 | Every reported source is read (owner, 2026-12-09) | V1-V9, L2 deferral | **Release 8** |
-| 11 | Detections and the chain view | L6, L7, U1 | **Release 9** |
+| 11 | The entity mapper reports anomalies; resizable, polished graph (owner, 2026-12-09) | E1-E9, L6 (http injection and command payloads), U1 | **Release 9** |
+| 12 | Family detections and the chain view | L6 (the rest), L7, U1 | |
 
 Order (owner, 2026-12-08): the canvas and the source reporting come first. Then (D6, 2026-12-09) stage 4.3,
 which removes every raw dump. New code lives in `voyager/` from
@@ -516,8 +580,9 @@ of the active stage is in `docs/plans/`.
 | 9 | COMPLETE (2026-12-09) | K1-K7 | 0 | 0 | **Release 6**; see "Stage 9 evidence" below |
 | 10 | COMPLETE (2026-12-09) | L1-L5, U1 (Stage 10 scope) | 0 | 1 (L2: write the family facts into graph.db, Stage 10.2 V8) | **Release 7**; see "Stage 10 evidence" below |
 | 10.1 | COMPLETE (2026-12-09) | M1-M3 | 0 | 0 | **Release 7.1**; see "Stage 10.1 evidence" below |
-| 10.2 | ACTIVE (2026-12-09; Release 8 shipped, V7 open) | V1-V6, V8-V10 (incl. the Stage 10 deferral L2 as V8) | 1 (V7: the issues' metrics after the automatic re-profile) | 0 | **Release 8**; see "Stage 10.2 evidence" below |
-| 11 | PLANNED | | | | Detailed once the Stage 10.2 metrics show the parsers read the sources |
+| 10.2 | BLOCKED (2026-12-09; Release 8.1 shipped) | V1-V6, V8-V10 (incl. the Stage 10 deferral L2 as V8) | 1 (V7: external, the issues' metrics after the owner's installs re-profile; resumes when they arrive); V11 (owner, 2026-12-09) done in Release 9.1, see "V11 evidence" | 0 | **Release 8**, **Release 8.1**; see "Stage 10.2 evidence" below |
+| 11 | COMPLETE (2026-12-09) | E1-E9, L6 (http injection and command payloads), U1 | 0 | 0 | **Release 9**; see "Stage 11 evidence" below |
+| 12 | PLANNED | | | | L6 windows and directory detections and L7, once the family facts show in the field |
 
 ### Stage 1 evidence (2026-12-08)
 
@@ -1099,3 +1164,90 @@ hourly. Tests: `tests/test_sources_beacon.py`. Process note: `beacon.py` was dra
 out of the tree, the tests were seen failing without it (and failing on the missing `edit_issue`, `beacon_tick` and
 job end time), then restored. Ruling: the beacon goes to the shapes repository with the reports rather than a
 separate one, since it carries the same kind of data and uses the same token. Cost if wrong: one more issue there.
+
+### Stage 11 (2026-12-09, Release 9)
+Ruling: Stage 10.2 is parked BLOCKED on V7, an external condition (the owner's installs must re-profile and post
+metrics; the watch task wakes this thread when they do); Stage 11 becomes the one ACTIVE stage. The owner's entity
+mapper requests define Stage 11 as E1-E9, which carry the http part of L6 (injection and command payloads); the
+rest of L6 (windows and directory detections) and L7 move to a new Stage 12. Cost if wrong: L6 windows detections
+come one release later.
+
+### Stage 11 evidence (2026-12-09, Release 9)
+- E1, E2, E3: `TemplateTest.test_resizable_fit_and_save` finds both splitters, the persisted sizes, Fit lanes, Save
+  timeline and no fixed timeline height. Browser check on an invented case (Chrome, served from 127.0.0.1): the
+  splitters move by drag and arrow keys and reset on double click, Fit lanes shows every lane without inner scroll,
+  Save timeline produced a 1.1 MB PNG of the whole timeline (the download intercepted, not written), the page
+  follows dark mode, no console errors.
+- E4: the built-in analyzer `anomalies` (`voyager/analyzers/anomalies`) captures at pull time through the mapper's
+  streaming ingest (`anom_run`, `anom_hit`, `anom_vol`). `RulesTest`: every rule triggers on its invented fixture,
+  benign look-alikes match nothing, every rule states its criterion, Suricata EVE and fast-log alerts, byte counts,
+  and the per-event cost (min of 3 runs) within 25 us.
+- E5: `SpikeTest` (one burst over a steady series; steady, short and sparse series give none; volume needs 1 MB);
+  `CaseTest` (event spike with its criterion, the late source is new and high, the volume spike).
+- E6: `CaseTest.test_ids_alert_cross_checked` lists the web source holding the alert's address within 15 minutes and
+  its SQL injection detection.
+- E7: `CaseTest.test_report_workbook_and_facts`; `NoCapTest` (1,200 hits: the report holds the 1,199th, the workbook
+  has every event row); `NoCapTest.test_report_timeline_draws_the_sources_hourly`. Browser check: summary cards,
+  category and per-source hourly lanes with their findings marked, the findings table with filters, sorting and
+  expandable rows, the IDS cross-check; no console errors.
+- E8: `CaseTest.test_graph_carries_detections` (raw text absent from the sanitised build). E9:
+  `CaseTest.test_earlier_store_still_gives_timeline_anomalies` (timeline anomalies found, the stated note).
+- Full suite run 1: 728 passed, 2 failed. (1) `EndToEndTest.test_entity_mapper`: two values searched together gave
+  a different graph from the same values searched alone, because a pattern finding named every value of the
+  search that pulled its events ("A + B"). Fixed: it names the mapped values its events contain, as given or
+  url-encoded (`GroupTest`, RED then GREEN; the end-to-end test passes). (2) `CostTest` (V9 families, untouched
+  here) at 69 us against 60: under the same host load (45-59% CPU from other processes) the unchanged Release 8.1
+  checkout measured 67.6 us and this branch 64.0 us, so the load, not the change; rerun on a quieter host.
+  Lint clean (ruff).
+Ruling: a pattern finding whose events contain none of the mapped values as given or url-encoded (another
+encoding) keeps the values of the searches that pulled them. Cost if wrong: such a finding can differ between a
+grouped and a separate search.
+Ruling: a volume spike stays per pull: its byte bins are counted per search, so values searched together give
+one series for the group. Cost if wrong: a grouped search can show one volume spike where separate searches show
+one per value.
+Ruling: the sanitised graph keeps each detection's criterion, severity, title and an opaque node id besides the
+category, time and count that E8 names: the criterion and title are fixed rule text (no event data) and the node id is
+the sanitised graph's own pseudonym, and without them the lane cannot say what was detected. The test checks that raw
+event text (a request path) is absent rather than a rule keyword. Cost if wrong: drop severity and title from the
+sanitised detections.
+Ruling: over a flat byte series the MAD is 0 and the 1-byte floor gives huge z-scores; the detail shows them as
+"z >= 1,000" instead of an exponent. The rule itself is unchanged. Cost if wrong: a cosmetic bound.
+Ruling: event and volume spikes are per value and source, so an event holding two mapped values counts for each; the
+report's Findings note says so. Cost if wrong: a spike can be listed once per value.
+Stage-closure refactoring assessment: the analyzer reuses the mapper's ingest hooks, `facts.write_facts`,
+`write_xlsx` and `write_json_for_script`; the graph reads detections through `detect.analyse` only. No duplicated
+logic or obsolete path found; no consolidation stage.
+
+### V11 evidence (2026-12-09, Release 9.1)
+- Each family has a Splunk-side signature (`Family.signature`): a few regular expressions both PCRE and Python
+  read (no named groups). `SignatureTest`: every family has one and it compiles; over the family fixtures the
+  signature selects at least 95% of the events its parser reads (each family); the unrelated fixture matches no
+  signature.
+- `families.signature_spl`: `index=* sourcetype=<quoted> earliest=-24h latest=now | eval sig_<family>=if(match(_raw,
+  ...) OR ..., 1, 0), ... | stats count AS events, sum(sig_<family>) AS <family>, ...`: stats only, one row back, the
+  window stated (`SearchTest`).
+- The profiler runs it after the sample and the summary; a failed signature search leaves the counts out and the
+  report still goes. The report's Parser metrics open with "Splunk-side signatures over the last 24 hours: N events;
+  <family> n (p%), ..." (`ProfilerTest.test_signature_search_counts_in_the_report`, against the mock Splunk, which
+  evaluates each signature on its events).
+- Profile version 3: a source profiled before the counts is profiled again however recent, so its issue gets them
+  (`ProfilerTest.test_profiles_before_signature_counts_are_made_again`, RED at version 2).
+Ruling: the counts are not part of a shape's hash, so a later run with other counts but the same shape sends nothing
+new; the version bump sends them once. Cost if wrong: the counts in an issue are those of its last shape change.
+Ruling: a signature selects candidates, not what the parser reads (Splunk cannot run the parsers); the report names
+it "signatures" and the beacon keeps the parsers' own measure. Cost if wrong: a reader takes the Splunk-side share
+for the parsers' coverage.
+Ruling: Release 9 ships together with 9.1 in one milestone merge after the full suite on the final commit: the
+separate release would only repeat the merge. Cost if wrong: none for installs (they update to the latest main).
+
+### Field fix: reports made by an earlier version wait for the re-profile (2026-12-10, Release 9.1)
+- Field evidence: shapes issues #65 onwards, opened within minutes on 2026-12-09, had no "Family:" line and no Parser
+  metrics. The outbox still held reports queued by profilers older than the families; the first report of the 8.1
+  re-profile flushed them (`post_after_job` posts every pending entry).
+- `SourcesStore.stale(pseudonym, versions)`: a Splunk-made profile whose version is not the current
+  `Profile.VERSION`, or whose family parser versions differ from the current ones, is stale. `post_pending` leaves stale
+  entries pending (the re-profile replaces them) and logs how many wait
+  (`PostTest.test_a_shape_made_by_older_parsers_waits_for_its_re_profile`, RED 2 != 0 before the fix).
+Ruling: a stale entry stays pending rather than being dropped, so a failed re-profile loses nothing. Cost if wrong:
+the outbox count includes entries that wait for their source's re-profile.
+- Full suite on 909018d (2026-12-10): 739 passed, 0 failed, 1931 subtests, 621 s, CostTest within its 60 us budget.

@@ -1,0 +1,347 @@
+"""Stage 11 (E5, E6, E9): the anomalies of an entity-mapper investigation, from what <entities>/mapper.db holds.
+
+  new source     its first event comes at least max(24 h, 10% of the period) after the period starts
+  event spike    per value and source, hourly stage-1 counts (spikes())
+  volume spike   per pull, hourly bytes the events state (spikes() with MIN_BYTES)
+  web, leak, ids the events the rules matched at pull time (anom_hit), grouped by rule (or IDS signature and
+                 addresses) and source; each IDS group cross-checked with the other events of its addresses
+
+Nothing is capped: every finding and every matched event is returned (N).
+"""
+import bisect
+import json
+import sqlite3
+from collections import defaultdict
+from datetime import datetime, timezone
+from pathlib import Path
+from statistics import median
+from urllib.parse import quote
+
+from voyager.analyzers.anomalies import rules
+
+HOUR = 3600
+MIN_EVENTS = 10
+MIN_BYTES = 1_000_000
+RATIO = 3
+ZMIN = 5
+MIN_HIST = 24
+MIN_ACTIVE = 0.5
+NEW_LEAD = 86400
+NEW_SHARE = 0.10
+CROSS = 900                     # seconds around an IDS alert for the cross-check
+SEV_ORDER = {"high": 0, "medium": 1, "low": 2}
+
+SPIKE_CRITERION = (f"an hour (adjacent hours merged) with at least {{min_n}}, at least {RATIO} times the median hour "
+                   f"and a robust z-score (median, MAD) of at least {ZMIN}, on a source with events in at least half "
+                   f"of its hours over at least {MIN_HIST} hours")
+NEW_CRITERION = ("the source's first event comes at least max(24 hours, 10% of the period) after the mapped values "
+                 "were first seen in other sources")
+NEW_SPIKE_CRITERION = (NEW_CRITERION + ", and its busiest hour within 24 hours of that first event has at least "
+                       f"{MIN_EVENTS} events and either {RATIO} times its median active hour or the source has fewer "
+                       f"than {MIN_HIST} active hours")
+
+
+def utc(t):
+    return datetime.fromtimestamp(t, timezone.utc).strftime("%Y-%m-%d %H:%M UTC") if t is not None else ""
+
+
+def _zs(z):
+    """A z-score for people: over a flat series (no spread) it is huge, and only its bound says anything."""
+    return "z ≥ 1,000" if z >= 1000 else f"z {z:g}"
+
+
+def spikes(series, min_n=MIN_EVENTS):
+    """The spikes of an hourly series {hour epoch: n}: [{t0, t1, peak, total, median, z}] (see SPIKE_CRITERION)."""
+    if not series:
+        return []
+    h0, h1 = min(series), max(series)
+    n_hours = int((h1 - h0) // HOUR) + 1
+    if n_hours < MIN_HIST:
+        return []
+    vals = [series.get(h0 + i * HOUR, 0) for i in range(n_hours)]
+    if sum(1 for v in vals if v) < MIN_ACTIVE * n_hours:
+        return []
+    med = median(vals)
+    scale = 1.4826 * max(median(abs(v - med) for v in vals), 1)
+    out, cur = [], None
+    for i, v in enumerate(vals):
+        z = (v - med) / scale
+        if v >= min_n and v >= RATIO * med and z >= ZMIN:
+            if cur is None:
+                cur = {"t0": h0 + i * HOUR, "peak": 0, "total": 0, "median": med, "z": 0}
+                out.append(cur)
+            cur["t1"] = h0 + (i + 1) * HOUR - 1
+            cur["peak"] = max(cur["peak"], v)
+            cur["total"] += v
+            cur["z"] = round(max(cur["z"], z), 1)
+        else:
+            cur = None
+    return out
+
+
+def _case(ed):
+    p = Path(ed) / "case.json"
+    return json.loads(p.read_text(encoding="utf-8")) if p.is_file() else {"seeds": []}
+
+
+def _value_of(run, case):
+    """The mapped value(s) a pull searched, from its folder name."""
+    parts = run.split("/")
+    if len(parts) > 1 and parts[0] == "seeds":
+        return next((s["value"] for s in case.get("seeds", []) if s.get("slug") == parts[1]), "")
+    if len(parts) > 1 and parts[0] == "groups":
+        vals = (case.get("groups", {}).get(parts[1]) or {}).get("values") or \
+            [s["value"] for s in case.get("seeds", []) if s.get("group") == parts[1]]
+        return " + ".join(vals)
+    return ""
+
+
+def _held(raws, values):
+    """The mapped values the events contain (as given or url-encoded, any case), so a finding reads the same whether
+    its values were searched alone or together."""
+    low = [r.lower() for r in raws]
+    out = []
+    for v in values:
+        forms = {v.lower(), quote(v, safe="").lower()} - {""}
+        if any(f in r for f in forms for r in low):
+            out.append(v)
+    return sorted(out)
+
+
+def _label(idx, st):
+    return f"{idx} · {st}"
+
+
+def _tables(con):
+    return {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+
+
+def analyse(ed):
+    """{findings, hits, notes, series, period} of the investigation whose entities folder is ed."""
+    from voyager import pivot_graph as pg
+    ed = Path(ed)
+    case = _case(ed)
+    values = sorted({s["value"] for s in case.get("seeds", []) if s.get("value")})
+    findings, hits, notes = [], [], []
+
+    # ---------------------------------------------------------------- timeline (stage-1 hourly counts)
+    per_seed = []                                    # (value, {(idx, st): {hour: n}})
+    for sd in case.get("seeds", []):
+        try:
+            s1 = pg.seed_stage1(ed, sd)
+        except Exception:                            # a seed whose stage 1 never ran
+            s1 = {}
+        per_seed.append((sd.get("value", ""), {k: dict(d["bins"]) for k, d in s1.items()}))
+    series = defaultdict(lambda: defaultdict(int))   # (idx, st) -> hour -> events, every value together
+    for _, srcs in per_seed:
+        for k, bins in srcs.items():
+            for h, n in bins.items():
+                series[k][h] += n
+    hours = [h for s in series.values() for h in s]
+    period = [min(hours), max(hours) + HOUR - 1] if hours else [None, None]
+    if hours:
+        p0, p1 = period
+        lead = max(NEW_LEAD, NEW_SHARE * (p1 - p0))
+        for (idx, st), s in sorted(series.items()):
+            first = min(s)
+            if first - p0 < lead:
+                continue
+            active = [n for n in s.values() if n]
+            med = median(active)
+            first_day = [n for h, n in s.items() if h < first + 86400]
+            peak = max(first_day)
+            burst = peak >= MIN_EVENTS and (peak >= RATIO * med or len(active) < MIN_HIST)
+            findings.append({"cat": "new", "sev": "high" if burst else "medium", "rule": "timeline.new",
+                             "title": "New source with a spike" if burst else "New source",
+                             "criterion": NEW_SPIKE_CRITERION if burst else NEW_CRITERION,
+                             "idx": idx, "st": st, "value": "", "t0": first, "t1": max(s) + HOUR - 1,
+                             "count": sum(active),
+                             "detail": f"first event {utc(first)}, {(first - p0) / 3600:.0f} h after the period starts; "
+                                       f"busiest hour of its first day {peak:,} events; {len(active)} active hours"})
+        for value, srcs in per_seed:
+            for (idx, st), bins in sorted(srcs.items()):
+                for sp in spikes(bins):
+                    findings.append({"cat": "spike", "sev": "medium", "rule": "timeline.spike", "title": "Event spike",
+                                     "criterion": SPIKE_CRITERION.format(min_n=f"{MIN_EVENTS} events"),
+                                     "idx": idx, "st": st, "value": value, "t0": sp["t0"], "t1": sp["t1"],
+                                     "count": sp["total"],
+                                     "detail": f"peak {sp['peak']:,} events in an hour; median hour {sp['median']:g}; "
+                                               f"{_zs(sp['z'])}"})
+
+    # ---------------------------------------------------------------- what the pulls caught
+    db = ed / "mapper.db"
+    con = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True) if db.is_file() else None
+    try:
+        have = _tables(con) if con is not None else set()
+        raw_runs = {r[0] for r in con.execute("SELECT DISTINCT run FROM pt")} if "pt" in have else set()
+        if "anom_run" in have:
+            src_of = {run: (idx, st) for run, idx, st in con.execute("SELECT run, idx, st FROM anom_run")}
+        else:
+            src_of = {}
+        old = sorted(raw_runs - set(src_of))
+        if old:
+            notes.append(f"Pattern, IDS and volume detections need pulls made by Release 9 or later: {len(old)} of "
+                         f"the {len(raw_runs)} raw pulls here were made earlier and are not checked (pull the value "
+                         f"again to check them).")
+
+        def source(run):
+            s = src_of.get(run)
+            if s is None:
+                m = ed / run / "node.json"
+                try:
+                    j = json.loads(m.read_text(encoding="utf-8")) if m.is_file() else {}
+                except ValueError:
+                    j = {}
+                s = src_of[run] = (j.get("index", ""), j.get("sourcetype", ""))
+            return s
+
+        if "anom_vol" in have:
+            vol = defaultdict(lambda: defaultdict(int))
+            for run, b, nb in con.execute("SELECT run, b, bytes FROM anom_vol WHERE bytes > 0"):
+                vol[run][int(b // HOUR * HOUR)] += nb
+            for run in sorted(vol):
+                idx, st = source(run)
+                for sp in spikes(vol[run], MIN_BYTES):
+                    findings.append({"cat": "volume", "sev": "medium", "rule": "timeline.volume",
+                                     "title": "Volume spike",
+                                     "criterion": SPIKE_CRITERION.format(min_n="1 MB"),
+                                     "idx": idx, "st": st, "value": _value_of(run, case), "t0": sp["t0"],
+                                     "t1": sp["t1"], "count": sp["total"],
+                                     "detail": f"peak {sp['peak'] / 1e6:,.1f} MB in an hour; median hour "
+                                               f"{sp['median'] / 1e6:,.3f} MB; {_zs(sp['z'])}"})
+
+        if "anom_hit" in have:
+            for h, t, idx, st, host, rl, raw, run in con.execute(
+                    "SELECT h, min(t), idx, st, host, rules, raw, min(run) FROM anom_hit GROUP BY h ORDER BY 2, h"):
+                if not (idx or st):
+                    idx, st = source(run)
+                hits.append({"t": t, "idx": idx, "st": st, "host": host, "run": run, "rules": rl.split(","),
+                             "raw": raw})
+    finally:
+        if con is not None:
+            con.close()
+
+    groups, alerts = {}, {}
+    for i, hit in enumerate(hits):
+        for rid in hit["rules"]:
+            if rid == rules.IDS_RULE.id:
+                a = rules.ids_alert(hit["raw"]) or {"signature": "(unreadable)", "sid": "", "category": "",
+                                                    "sev": "low", "src": "", "dst": ""}
+                key = ("ids", a["signature"], a["src"], a["dst"], hit["idx"], hit["st"])
+                alerts.setdefault(key, a)
+            else:
+                key = (rid, hit["idx"], hit["st"])
+            g = groups.get(key)
+            if g is None:
+                g = groups[key] = []
+            g.append(i)
+    for key, idxs in groups.items():
+        ts = [hits[i]["t"] for i in idxs if hits[i]["t"] is not None]
+        if key[0] == "ids":
+            a = alerts[key]
+            _, sig, src, dst, idx, st = key
+            sevs = [(rules.ids_alert(hits[i]["raw"]) or {}).get("sev", "low") for i in idxs]
+            sev = min(sevs, key=lambda s: SEV_ORDER.get(s, 2))
+            r = rules.IDS_RULE
+            f = {"cat": "ids", "sev": sev, "rule": r.id, "title": r.title, "criterion": r.criterion,
+                 "detail": f"{sig}{' (' + a['category'] + ')' if a['category'] else ''}: {src or '?'} -> {dst or '?'}",
+                 "addresses": [x for x in (src, dst) if x], "signature": sig}
+        else:
+            r = rules.BY_ID[key[0]]
+            idx, st = key[1], key[2]
+            f = {"cat": r.cat, "sev": r.sev, "rule": r.id, "title": r.title, "criterion": r.criterion,
+                 "detail": "hosts: " + ", ".join(sorted({hits[i]["host"] for i in idxs if hits[i]["host"]}))}
+        runs = sorted({hits[i]["run"] for i in idxs})
+        held = _held([hits[i]["raw"] for i in idxs], values)
+        value = " | ".join(held) if held else " | ".join(sorted({_value_of(x, case) for x in runs} - {""}))
+        f.update({"idx": idx, "st": st, "value": value,
+                  "t0": min(ts) if ts else None, "t1": max(ts) if ts else None, "count": len(idxs), "hits": idxs})
+        findings.append(f)
+    _cross_check(ed, findings, hits)
+
+    for f in findings:
+        f.setdefault("hits", [])
+        f.setdefault("related", [])
+        f.setdefault("detections", [])
+        f["source"] = _label(f["idx"], f["st"])
+    findings.sort(key=lambda f: (f["t0"] if f["t0"] is not None else float("inf"), SEV_ORDER.get(f["sev"], 2),
+                                 f["cat"], f["source"]))
+    for i, f in enumerate(findings):
+        f["id"] = f"d{i + 1}"
+    return {"findings": findings, "hits": hits, "notes": notes, "period": period,
+            "series": {_label(*k): sorted(v.items()) for k, v in sorted(series.items())}}
+
+
+def _cross_check(ed, findings, hits):
+    """E6: for each IDS group, the other recorded events of its addresses within CROSS seconds of one of its alerts:
+    per source from the mapper's entity bins, and the other detections that name an address."""
+    ids = [f for f in findings if f["cat"] == "ids"]
+    if not ids:
+        return
+    addrs = sorted({a for f in ids for a in f["addresses"]})
+    rows = defaultdict(list)                         # address -> [(60-s bin, run, n)]
+    db = Path(ed) / "mapper.db"
+    src = {}
+    if db.is_file() and addrs:
+        con = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True)
+        try:
+            have = _tables(con)
+            if "anom_run" in have:
+                src = {run: (i, s) for run, i, s in con.execute("SELECT run, idx, st FROM anom_run")}
+            if "ent_bin" in have:
+                for k in range(0, len(addrs), 500):
+                    chunk = addrs[k:k + 500]
+                    for run, low, b, n in con.execute(
+                            f"SELECT run, low, b, n FROM ent_bin WHERE typ = 'ip' AND low IN ({','.join('?' * len(chunk))})",
+                            chunk):
+                        rows[low].append((b, run, n))
+        finally:
+            con.close()
+
+    def source(run):
+        s = src.get(run)
+        if s is None:
+            m = Path(ed) / run / "node.json"
+            try:
+                j = json.loads(m.read_text(encoding="utf-8")) if m.is_file() else {}
+            except ValueError:
+                j = {}
+            s = src[run] = (j.get("index", ""), j.get("sourcetype", ""))
+        return s
+
+    for f in ids:
+        times = sorted(hits[i]["t"] for i in f["hits"] if hits[i]["t"] is not None)
+        if not times:
+            continue
+
+        def near(t):
+            j = bisect.bisect_left(times, t - CROSS)
+            return j < len(times) and times[j] <= t + CROSS
+
+        own = (f["idx"], f["st"])
+        rel = {}
+        for a in f["addresses"]:
+            for b, run, n in rows.get(a, ()):
+                s = source(run)
+                if s == own or not near(b + 30):
+                    continue
+                r = rel.get(s)
+                if r is None:
+                    r = rel[s] = {"source": _label(*s), "count": 0, "first": b, "last": b}
+                r["count"] += n
+                r["first"], r["last"] = min(r["first"], b), max(r["last"], b)
+        f["related"] = sorted(rel.values(), key=lambda r: (-r["count"], r["source"]))
+        det = {}
+        for o in findings:
+            if o["cat"] in ("ids", "new", "spike", "volume"):
+                continue
+            for i in o["hits"]:
+                h = hits[i]
+                if h["t"] is None or not near(h["t"]) or not any(a in h["raw"] for a in f["addresses"]):
+                    continue
+                d = det.get((o["rule"], o["idx"], o["st"]))
+                if d is None:
+                    d = det[(o["rule"], o["idx"], o["st"])] = {"rule": o["rule"], "title": o["title"], "id": None,
+                                                               "source": _label(o["idx"], o["st"]), "count": 0}
+                d["count"] += 1
+        f["detections"] = sorted(det.values(), key=lambda d: (-d["count"], d["rule"]))

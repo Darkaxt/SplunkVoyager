@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import re
 
+from voyager.common import spl_quote
+
 from voyager.families.base import Family, Metrics, lazy_template, norm  # noqa: F401
 from voyager.families.app import App
 from voyager.families.directory import Directory
@@ -19,6 +21,8 @@ FAMILIES: tuple[Family, ...] = (Http(), Directory(), Windows(), Mail(), Network(
 THRESHOLD = 0.5
 MAX_EVENTS = 10_000                      # events per profile the parsers read (C: cost at scale), stated in reports
 _ORDER = {f.name: i for i, f in enumerate(FAMILIES)}   # a tie goes to the family listed first
+SIGNATURE_EARLIEST = "-24h"               # V11: the window the signature search counts over
+SIGNATURE_WINDOW = "last 24 hours"
 _BINDING = re.compile(r"^(st-[0-9a-f]{10})=([a-z]+)$")
 
 
@@ -93,3 +97,28 @@ def recognises(event: dict, family: str | None = None):
     """L5: the name of the family parser that recognises this event (only `family` when given), else None."""
     f = read(event, family)[0]
     return f.name if f is not None else None
+
+
+def signature_spl(sourcetype) -> str:
+    """V11: one stats-only search over the window: the source's events and, per family, how many its signature
+    selects. Nothing but one row of counts comes back, so the search disk stays small."""
+    evals = ", ".join(f"sig_{f.name}=if(" + " OR ".join(f"match(_raw, {spl_quote(r)})" for r in f.signature)
+                      + ", 1, 0)" for f in FAMILIES)
+    sums = ", ".join(f"sum(sig_{f.name}) AS {f.name}" for f in FAMILIES)
+    return (f"index=* sourcetype={spl_quote(sourcetype)} earliest={SIGNATURE_EARLIEST} latest=now | eval {evals} "
+            f"| stats count AS events, {sums}")
+
+
+def signature_counts(rows):
+    """The signature search's row as {window, events, families: {name: matched}}; None without a row."""
+    if not rows:
+        return None
+    r = rows[0]
+
+    def num(v):
+        try:
+            return int(float(v or 0))
+        except (TypeError, ValueError):
+            return 0
+    return {"window": SIGNATURE_WINDOW, "events": num(r.get("events")),
+            "families": {f.name: num(r.get(f.name)) for f in FAMILIES}}

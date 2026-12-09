@@ -2,21 +2,22 @@
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>__TITLE__</title>
 <style>
-:root{--bg:#f5f6f8;--panel:#fff;--ink:#1d2330;--mute:#667085;--line:#e3e6ea;--accent:#2f5bd3;--mono:ui-monospace,SFMono-Regular,Consolas,monospace}
+:root{--bg:#f5f6f8;--panel:#fff;--ink:#1d2330;--mute:#667085;--line:#e3e6ea;--accent:#2f5bd3;--stage:#fbfcfd;--soft:#f3f4f6;--hover:#f6f8fb;--side-w:380px;--tl-h:200px;--mono:ui-monospace,SFMono-Regular,Consolas,monospace}
+@media (prefers-color-scheme:dark){:root{--bg:#14171c;--panel:#1c2027;--ink:#e4e8ee;--mute:#98a2b1;--line:#2d333d;--accent:#6ea1ff;--stage:#171a20;--soft:#232831;--hover:#232a35}}
 *{box-sizing:border-box}html,body{margin:0;height:100%}
-body{font:13px/1.4 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;background:var(--bg);color:var(--ink);display:grid;grid-template-rows:auto auto 1fr auto;height:100vh;overflow:hidden}
+body{font:13px/1.4 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;background:var(--bg);color:var(--ink);display:grid;grid-template-rows:auto auto 1fr 6px auto;height:100vh;overflow:hidden}
 header{padding:10px 16px;background:var(--panel);border-bottom:1px solid var(--line);display:flex;gap:16px;align-items:baseline;flex-wrap:wrap}
 header h1{font-size:16px;margin:0}header .meta{color:var(--mute);font-size:12px}
 .bar{display:flex;gap:10px;align-items:center;flex-wrap:wrap;padding:7px 16px;background:var(--panel);border-bottom:1px solid var(--line)}
 .bar label{display:inline-flex;gap:4px;align-items:center;color:var(--mute);font-size:12px;white-space:nowrap}
-.bar select,.bar input[type=search],.bar input[type=number]{font:inherit;font-size:12px;padding:3px 6px;border:1px solid var(--line);border-radius:5px;background:#fff}
+.bar select,.bar input[type=search],.bar input[type=number]{font:inherit;font-size:12px;padding:3px 6px;border:1px solid var(--line);border-radius:5px;background:var(--panel);color:var(--ink)}
 .bar input[type=search]{width:180px}.bar input[type=number]{width:56px}
-button{font:inherit;font-size:12px;padding:4px 10px;border:1px solid var(--line);border-radius:5px;background:#fff;cursor:pointer}
+button{font:inherit;font-size:12px;padding:4px 10px;border:1px solid var(--line);border-radius:5px;background:var(--panel);color:var(--ink);cursor:pointer}
 button:hover{border-color:var(--accent)}button.on{background:var(--accent);color:#fff;border-color:var(--accent)}
 .sep{width:1px;height:20px;background:var(--line)}
 #clock{font-family:var(--mono);font-size:12.5px;min-width:180px}
-main{display:grid;grid-template-columns:1fr 380px;min-height:0}
-#stage{position:relative;min-height:0;overflow:hidden;background:#fbfcfd}
+main{display:grid;grid-template-columns:1fr 6px var(--side-w);min-height:0}
+#stage{position:relative;min-height:0;overflow:hidden;background:var(--stage)}
 #graph{width:100%;height:100%;display:block;cursor:grab}
 #graph.drag{cursor:grabbing}
 #side{background:var(--panel);border-left:1px solid var(--line);overflow:auto;padding:12px 14px}
@@ -25,26 +26,31 @@ main{display:grid;grid-template-columns:1fr 380px;min-height:0}
 .tag.infra{background:#f1f1f1;color:#777}.tag.seed{background:#efe5fb;color:#6b2fbf}
 dl{display:grid;grid-template-columns:90px 1fr;gap:2px 8px;margin:6px 0}dt{color:var(--mute)}dd{margin:0;word-break:break-all}
 .mono{font-family:var(--mono);font-size:12px}
-.list div{padding:3px 0;border-bottom:1px solid #f0f1f3;cursor:pointer;display:flex;gap:6px;align-items:center}.list div:hover{background:#f6f8fb}
+.list div{padding:3px 0;border-bottom:1px solid var(--line);cursor:pointer;display:flex;gap:6px;align-items:center}.list div:hover{background:var(--hover)}
 .list .n{margin-left:auto;color:var(--mute);font-family:var(--mono);font-size:11.5px}
 .dot{width:9px;height:9px;border-radius:50%;flex:none}
-pre.raw{font-family:var(--mono);font-size:11px;background:#f3f4f6;padding:7px;border-radius:5px;white-space:pre-wrap;word-break:break-all;max-height:170px;overflow:auto;margin:4px 0}
-.cmd{font-family:var(--mono);font-size:11.5px;background:#f3f4f6;padding:7px;border-radius:5px;word-break:break-all}
+pre.raw{font-family:var(--mono);font-size:11px;background:var(--soft);padding:7px;border-radius:5px;white-space:pre-wrap;word-break:break-all;max-height:170px;overflow:auto;margin:4px 0}
+.cmd{font-family:var(--mono);font-size:11.5px;background:var(--soft);padding:7px;border-radius:5px;word-break:break-all}
 a{color:var(--accent);text-decoration:none}a:hover{text-decoration:underline}
-#tl{background:var(--panel);border-top:1px solid var(--line);height:190px;overflow:auto;position:relative}
+#tl{background:var(--panel);height:var(--tl-h);overflow:auto;position:relative}
 #tlsvg{display:block;cursor:crosshair}
-.legend{position:absolute;left:10px;bottom:10px;background:rgba(255,255,255,.92);border:1px solid var(--line);border-radius:6px;padding:6px 9px;font-size:11.5px;color:var(--mute)}
+.legend{position:absolute;left:10px;bottom:10px;background:var(--panel);opacity:.95;border:1px solid var(--line);border-radius:6px;padding:6px 9px;font-size:11.5px;color:var(--mute)}
 .legend span{display:inline-flex;align-items:center;gap:4px;margin-right:9px}
-.hint{position:absolute;right:10px;bottom:10px;font-size:11.5px;color:var(--mute);background:rgba(255,255,255,.9);padding:3px 7px;border-radius:5px}
+.hint{position:absolute;right:10px;bottom:10px;font-size:11.5px;color:var(--mute);background:var(--panel);opacity:.9;padding:3px 7px;border-radius:5px}
 @keyframes pulse{0%{stroke:#e4002b;stroke-opacity:1}100%{stroke-opacity:.9}}
 .edge.new{animation:pulse 1.2s ease-out}
 .edge.co{stroke-dasharray:7 4}
-.node text{font-size:11px;fill:#1d2330;paint-order:stroke;stroke:#fff;stroke-width:3px;pointer-events:none}
+.node text{font-size:11px;fill:var(--ink);paint-order:stroke;stroke:var(--stage);stroke-width:3px;pointer-events:none}
 .node.dim{opacity:.15}.edge.dim{opacity:.05}
 .node.sel circle{stroke:#111;stroke-width:2.5px}
-table.ents{width:100%;border-collapse:collapse;font-size:12px}table.ents td,table.ents th{padding:3px 5px;border-bottom:1px solid #eef0f2;text-align:left}
-table.ents th{color:var(--mute);font-weight:600;cursor:pointer;position:sticky;top:0;background:#fff}
-table.ents tr:hover td{background:#f6f8fb;cursor:pointer}
+table.ents{width:100%;border-collapse:collapse;font-size:12px}table.ents td,table.ents th{padding:3px 5px;border-bottom:1px solid var(--line);text-align:left}
+table.ents th{color:var(--mute);font-weight:600;cursor:pointer;position:sticky;top:0;background:var(--panel)}
+table.ents tr:hover td{background:var(--hover);cursor:pointer}
+.split{background:var(--line);outline:none;transition:background .15s}.split:hover,.split:focus,.split.on{background:var(--accent)}
+#split-side{cursor:col-resize}#split-tl{cursor:row-resize}
+#tlsvg text{fill:var(--mute)}#tlsvg text[fill="#1d2330"]{fill:var(--ink)}#tlsvg line[stroke="#eef0f2"]{stroke:var(--line)}#tlsvg text.detl{fill:#c0392b;font-weight:600}
+#tlsvg rect.detm{cursor:pointer}#tlsvg rect.detm:hover{stroke:var(--ink);stroke-width:1}
+#side svg{background:var(--soft)!important}.muted{color:var(--mute)}.tag{background:var(--soft)}
 </style></head><body>
 <header><h1 id="title"></h1><span class="meta" id="meta"></span></header>
 <div class="bar">
@@ -64,12 +70,16 @@ table.ents tr:hover td{background:#f6f8fb;cursor:pointer}
   <span class="sep"></span>
   <label><input type="checkbox" id="local"> local time</label>
   <button id="tableBtn">Entity table</button><button id="fit">Fit</button>
+  <span class="sep"></span>
+  <button id="fitLanes" title="Size the timeline to show every lane (the size stays as you leave it)">Fit lanes</button><button id="saveTl" title="Save the whole timeline, every lane, as a PNG image">Save timeline</button>
 </div>
 <main>
   <div id="stage"><svg id="graph"></svg>
     <div class="legend" id="legend"></div><div class="hint">drag background to pan · wheel to zoom · drag nodes · click for details</div></div>
+  <div id="split-side" class="split" role="separator" aria-orientation="vertical" tabindex="0" title="Drag to resize · arrow keys · double-click resets"></div>
   <div id="side"></div>
 </main>
+<div id="split-tl" class="split" role="separator" aria-orientation="horizontal" tabindex="0" title="Drag to resize · arrow keys · double-click resets"></div>
 <div id="tl"><svg id="tlsvg"></svg></div>
 <script type="application/json" id="data">__DATA__</script>
 <script>
@@ -194,13 +204,13 @@ const tl=$('#tlsvg');let TLX0=230,TLW=0,laneH=15,lanes=[];
 function buildTimeline(){
  const srcs=VN.filter(n=>n.type==='source').sort((a,b)=>a.firstStep-b.firstStep||(a.first??0)-(b.first??0));
  const cos=VE.filter(e=>e.kind==='cooccur').map(e=>({label:`${N.get(e.s).label} ⇄ ${N.get(e.t).label}`,kind:'co',edge:e,node:N.get(e.s)}));
- lanes=[{label:'new entities',kind:'new'},...cos,...srcs.map(n=>({label:n.label,node:n}))];
+ lanes=[...detLanes(),{label:'new entities',kind:'new'},...cos,...srcs.map(n=>({label:n.label,node:n}))];
  TLW=Math.max(600,($('#tl').clientWidth||900)-TLX0-20);const H=lanes.length*laneH+26;tl.setAttribute('width',TLX0+TLW+10);tl.setAttribute('height',H);tl.innerHTML='';
  const bw=TLW/Math.max(1,T.length);
  // axis ticks
  const nt=Math.min(12,T.length);for(let k=0;k<nt;k++){const i=Math.round(k*(T.length-1)/Math.max(1,nt-1));const x=TLX0+i*bw;
   tl.append(el('line',{x1:x,x2:x,y1:14,y2:H,stroke:'#eef0f2'}));const t=el('text',{x:x+2,y:11,'font-size':10,fill:'#667085'});t.textContent=ft(T[i],STEP<86400);tl.append(t)}
- lanes.forEach((ln,r)=>{const y=18+r*laneH;const lab=el('text',{x:6,y:y+10,'font-size':11,fill:ln.kind?'#7b2fd3':'#1d2330'});lab.textContent=(ln.node&&ln.node.coarse&&STEP<3600?'~ ':'')+short(ln.label).slice(0,34);tl.append(lab);
+ lanes.forEach((ln,r)=>{if(ln.kind==='det'){detLane(ln,r);return}const y=18+r*laneH;const lab=el('text',{x:6,y:y+10,'font-size':11,fill:ln.kind?'#7b2fd3':'#1d2330'});lab.textContent=(ln.node&&ln.node.coarse&&STEP<3600?'~ ':'')+short(ln.label).slice(0,34);tl.append(lab);
   let vals;if(ln.kind==='new'){vals=new Array(T.length).fill(0);VN.forEach(n=>{if(!n.seed&&n.type!=='source'&&n.firstStep<T.length&&nodeAllowed(n))vals[n.firstStep]++})}
   else if(ln.kind==='co'){vals=new Array(T.length).fill(0);addVals(vals,ln.edge)}
   else{vals=new Array(T.length).fill(0);adj.get(ln.node.id).filter(e=>e.kind==='seed').forEach(e=>addVals(vals,e))}
@@ -209,6 +219,7 @@ function buildTimeline(){
   const tt=el('title',{});tt.textContent=`${ln.label}: ${vals.reduce((x,y)=>x+y,0).toLocaleString()} in view${ln.node?' (click for details)':''}`;lab.append(tt);
   if(ln.node){lab.style.cursor='pointer';lab.addEventListener('click',()=>select(ln.node))}});
  tl.__cursor=el('line',{y1:14,y2:H,stroke:'#e4002b','stroke-width':1.5});tl.append(tl.__cursor);
+ if(FITL)setTl(H+4,false);
 }
 function drawCursor(){if(!tl.__cursor)return;const bw=TLW/Math.max(1,T.length);const x=TLX0+(cur+0.5)*bw;tl.__cursor.setAttribute('x1',x);tl.__cursor.setAttribute('x2',x)}
 function tlPick(ev){const r=tl.getBoundingClientRect();const x=ev.clientX-r.left-TLX0;const i=Math.floor(x/(TLW/Math.max(1,T.length)));if(i>=0&&i<T.length){cur=i;draw()}}
@@ -230,7 +241,8 @@ function spark(n){const vals=new Array(T.length).fill(0);adj.get(n.id).forEach(e
  return `<svg width="${W}" height="${H}" style="background:#f7f8fa;border-radius:4px"><path d="${d}" fill="none" stroke="#2f5bd3" stroke-width="1.3"/><line x1="${cx}" x2="${cx}" y1="0" y2="${H}" stroke="#e4002b"/></svg>`}
 let allConn=false;
 function select(n){if(n!==selected)allConn=false;selected=n;draw();renderSide()}
-function renderSide(){const n=selected;if(!n){$('#side').innerHTML=sideHelp();return}
+function renderSide(){renderSide0();detSide(selected)}
+function renderSide0(){const n=selected;if(!n){$('#side').innerHTML=sideHelp();return}
  const es=adj.get(n.id).slice().sort((a,b)=>b.count-a.count);
  const tags=(n.seed?'<span class="tag seed">seed</span>':'')+`<span class="tag">${esc(n.type)}</span>`+(n.infra?'<span class="tag infra">infrastructure</span>':'')+(n.hidden?'<span class="tag infra">not drawn</span>':'');
  let h=`<h2>${esc(n.label)}</h2>${tags}<dl>`;
@@ -317,6 +329,62 @@ $('#local').onchange=e=>{LOCAL=e.target.checked;buildTimeline();draw();renderSid
 $('#fit').onclick=fit;$('#tableBtn').onclick=showTable;
 document.addEventListener('keydown',e=>{if(e.target.tagName==='INPUT')return;if(e.key===' '){e.preventDefault();setPlaying(!playing)}
  if(e.key==='ArrowRight')$('#stepf').click();if(e.key==='ArrowLeft')$('#stepb').click()});
+
+// ------------------------------------------------------------------ detections (Stage 11: the anomalies of the case)
+const DET=D.detections||[], SEVC={high:'#c0392b',medium:'#d68910',low:'#7f8c8d'};
+const DCAT={new:'new sources',spike:'event spikes',volume:'volume spikes',web:'web attacks',leak:'data leaks',ids:'IDS alerts'};
+function hEl(t,p,...kids){const e=document.createElement(t);for(const [k,v] of Object.entries(p||{})){if(v==null)continue;if(k==='class')e.className=v;else if(k==='text')e.textContent=v;else if(k.startsWith('on'))e.addEventListener(k.slice(2),v);else e.setAttribute(k,v)}
+ for(const c of kids){if(c!=null)e.append(c)}return e}
+function detLanes(){const order=Object.keys(DCAT),cs=[...new Set(DET.map(d=>d.cat))].sort((a,b)=>order.indexOf(a)-order.indexOf(b));
+ return cs.map(c=>({label:'⚠ '+(DCAT[c]||c),kind:'det',cat:c}))}
+const stepIdx=t=>Math.floor((stepOf(t)-T[0])/STEP);
+function detLane(ln,r){const y=18+r*laneH,bw=TLW/Math.max(1,T.length);const lab=el('text',{x:6,y:y+10,'font-size':11,class:'detl'});lab.textContent=ln.label;tl.append(lab);let n=0;
+ DET.filter(d=>d.cat===ln.cat&&d.t0!=null).forEach(d=>{let i0=stepIdx(d.t0),i1=stepIdx(d.t1??d.t0);if(i1<0||i0>=T.length)return;i0=Math.max(0,i0);i1=Math.min(T.length-1,i1);n++;
+  const rc=el('rect',{x:TLX0+i0*bw,y:y+2,width:Math.max(3,(i1-i0+1)*bw-0.5),height:laneH-4,rx:2,fill:SEVC[d.sev]||SEVC.low,class:'detm'});
+  const tt=el('title',{});tt.textContent=`${d.title}${d.source?' · '+d.source:''} (${d.sev})\n${ft(d.t0,true,true)} → ${ft(d.t1,true,true)} · ${Number(d.count).toLocaleString()}${d.cat==='volume'?' bytes':' events'}${d.detail?'\n'+d.detail:''}\n${d.criterion}`;rc.append(tt);
+  rc.addEventListener('mousedown',e=>{e.stopPropagation();detGo(d)});tl.append(rc)});
+ const tt=el('title',{});tt.textContent=`${ln.label}: ${n.toLocaleString()} in view (click a mark to go to it)`;lab.append(tt)}
+function detGo(d){setPlaying(false);if(stepIdx(d.t0)<0||stepIdx(d.t0)>=T.length){$('#range').value='0';reaxis()}
+ cur=Math.max(0,Math.min(T.length-1,stepIdx(d.t0)));const n=d.node&&N.get(d.node);if(n)select(n);else{draw();renderSide()}}
+function detSide(n){const list=(n?DET.filter(d=>d.node===n.id):DET).slice().sort((a,b)=>(a.t0??0)-(b.t0??0));if(!list.length)return;
+ const side=$('#side'),box=hEl('div',{class:'list'});side.append(hEl('h3',{text:`Detections (${list.length.toLocaleString()})`}),box);
+ for(const d of list)box.append(hEl('div',{title:d.criterion,onclick:()=>detGo(d)},hEl('span',{class:'dot',style:`background:${SEVC[d.sev]||SEVC.low}`}),
+  `${d.title}${!n&&d.source?' · '+short(d.source):''}`,hEl('span',{class:'n',text:`${Number(d.count).toLocaleString()}${d.cat==='volume'?' B':''} · ${ft(d.t0)}`})));
+ if(!n&&!D.sanitized)side.append(hEl('p',{class:'muted',text:'Each detection\'s criterion and every event behind it: the Anomalies analyzer of this investigation.'}))}
+
+// ------------------------------------------------------------------ resizable panes, fit lanes, save timeline
+const LS={get(k,d){try{const v=localStorage.getItem('voyager.graph.'+k);return v==null?d:+v}catch(e){return d}},
+ set(k,v){try{localStorage.setItem('voyager.graph.'+k,String(v))}catch(e){}}};
+const ROOTEL=document.documentElement,cssPx=k=>parseFloat(getComputedStyle(ROOTEL).getPropertyValue(k))||0,DEF={side:380,tl:200};
+function setSide(w,save=true){w=Math.round(Math.max(220,Math.min(innerWidth-260,w)));ROOTEL.style.setProperty('--side-w',w+'px');if(save)LS.set('side',w)}
+function setTl(h,save=true){h=Math.round(Math.max(48,Math.min(innerHeight-150,h)));ROOTEL.style.setProperty('--tl-h',h+'px');if(save)LS.set('tl',h)}
+let FITL=!!LS.get('fitl',0);
+function setFitLanes(on,restore=true){FITL=on;LS.set('fitl',on?1:0);$('#fitLanes').classList.toggle('on',on);
+ if(on)setTl((+tl.getAttribute('height')||0)+4,false);else if(restore)setTl(LS.get('tl',DEF.tl),false)}
+function relayout(){buildTimeline();drawCursor()}
+function splitter(id,axis,get,set,def){const s=$(id);
+ s.addEventListener('mousedown',e=>{e.preventDefault();const p0=axis==='x'?e.clientX:e.clientY,v0=get();s.classList.add('on');
+  const mv=ev=>{if(axis==='y'&&FITL)setFitLanes(false,false);set(v0-((axis==='x'?ev.clientX:ev.clientY)-p0))};
+  const up=()=>{removeEventListener('mousemove',mv);removeEventListener('mouseup',up);s.classList.remove('on');relayout()};
+  addEventListener('mousemove',mv);addEventListener('mouseup',up)});
+ s.addEventListener('keydown',e=>{const k={ArrowLeft:1,ArrowUp:1,ArrowRight:-1,ArrowDown:-1}[e.key];if(!k)return;e.preventDefault();e.stopPropagation();
+  if(axis==='y'&&FITL)setFitLanes(false,false);set(get()+k*(e.shiftKey?80:20));relayout()});
+ s.addEventListener('dblclick',()=>{if(axis==='y'&&FITL)setFitLanes(false,false);set(def);relayout()})}
+splitter('#split-side','x',()=>cssPx('--side-w'),setSide,DEF.side);
+splitter('#split-tl','y',()=>cssPx('--tl-h'),setTl,DEF.tl);
+$('#fitLanes').onclick=()=>setFitLanes(!FITL);
+// the whole timeline (every lane, scrolled or not) as a PNG: the svg with its computed colours, drawn on a canvas
+function saveTimeline(){const clone=tl.cloneNode(true),a=tl.querySelectorAll('*'),b=clone.querySelectorAll('*');
+ a.forEach((x,i)=>{const cs=getComputedStyle(x);for(const k of ['fill','stroke','stroke-width','stroke-opacity','font-size','font-family','font-weight','opacity'])b[i].style.setProperty(k,cs.getPropertyValue(k))});
+ const W=+tl.getAttribute('width'),Hh=+tl.getAttribute('height');clone.setAttribute('xmlns',NS);
+ const bg=document.createElementNS(NS,'rect');bg.setAttribute('width',W);bg.setAttribute('height',Hh);bg.setAttribute('fill',getComputedStyle($('#tl')).backgroundColor);clone.insertBefore(bg,clone.firstChild);
+ const k=Math.min(2,8000/Math.max(W,Hh,1)),img=new Image();
+ img.onload=()=>{const c=document.createElement('canvas');c.width=Math.round(W*k);c.height=Math.round(Hh*k);const g=c.getContext('2d');g.scale(k,k);g.drawImage(img,0,0);
+  c.toBlob(bl=>{const u=URL.createObjectURL(bl),l=document.createElement('a');l.href=u;l.download=`${String(D.title||'graph').replace(/[^\w.-]+/g,'_')}_timeline.png`;
+   document.body.append(l);l.click();l.remove();setTimeout(()=>URL.revokeObjectURL(u),2000)},'image/png')};
+ img.src='data:image/svg+xml;charset=utf-8,'+encodeURIComponent(new XMLSerializer().serializeToString(clone))}
+$('#saveTl').onclick=saveTimeline;
+setSide(LS.get('side',DEF.side),false);setTl(LS.get('tl',DEF.tl),false);$('#fitLanes').classList.toggle('on',FITL);
 
 // ------------------------------------------------------------------ init
 $('#title').textContent=D.title;

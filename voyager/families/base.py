@@ -51,6 +51,7 @@ class Family:
     fields: tuple = ()                   # canonical field names, in report order
     aliases: dict = {}                   # canonical -> key names (normalised by norm)
     text_labels: frozenset = frozenset()  # the labels text_fields may give (code constants)
+    signature: tuple = ()                # V11: regular expressions (PCRE and Python) selecting the events read
     envelope_fields: dict = {"time": "time"}   # V1: canonical -> syslog header part, filled when the payload has none
 
     def __init__(self):

@@ -353,7 +353,7 @@ class Profile:
     MAX_KEYS = 500                                    # keys that are data (one per address or user) stop here
     SAMPLES = 5
     MAX_TEMPLATES = 500
-    VERSION = 2                                       # K7: profiles before samples and templates are made again
+    VERSION = 3                                       # K7 (2), V11 (3): earlier profiles are made again
 
     def __init__(self):
         self.samples: list = []
