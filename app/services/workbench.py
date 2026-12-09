@@ -596,8 +596,9 @@ def _refresh_analysis_steps(d, job):
     job["step"] = step
 
 
-def stop_job(slug, jid):
-    jd = inv_dir(slug) / "jobs" / jid
+def stop_job(slug, jid, d=None):
+    """`d`: the jobs' folder when they are not an investigation's (the source profiler's)."""
+    jd = Path(d or inv_dir(slug)) / "jobs" / jid
     job = _read(jd / "job.json", {})
     pid = job.get("pid")
     if pid and not _alive(pid, jid):
@@ -1204,8 +1205,10 @@ def start_profiler():
         argv += ["--app", inst["app"]]
     d = _profiler_dir()
     d.mkdir(parents=True, exist_ok=True)
+    from voyager import families
     jid = _new_job(d, "profiler", "Profile Splunk sources" + ("" if "--post" in argv else " (nothing is sent)"),
-                   [{"name": "Profile sources", "argv": argv}], lock="profiler")
+                   [{"name": "Profile sources", "argv": argv}], lock="profiler",
+                   meta={"parser_versions": families.versions()})      # M2: the parsers this run reads with
     _spawn(d / "jobs" / jid)
     return jid
 
@@ -1226,8 +1229,31 @@ def profiler_tick(active=None):
         return None
     try:
         return start_profiler()
+    except ValueError:
+        return None
+    except RuntimeError:                       # a run is going: replace it if older parsers started it
+        if not _stop_stale_profiler():
+            return None
+    try:
+        return start_profiler()
     except (RuntimeError, ValueError):
         return None
+
+
+def _stop_stale_profiler() -> bool:
+    """M2: stop the profiler runs started by other parser versions (or before runs recorded them). A job outlives
+    the app's restart after an update and goes on with the code it started with, and while it runs no other can
+    start; the next run skips the sources the current parsers already profiled. True when one was stopped."""
+    from voyager import families
+    stopped = False
+    current = families.versions()
+    for j in profiler_jobs():
+        busy = j.get("status") in ("queued", "waiting", "running")
+        if busy and (j.get("meta") or {}).get("parser_versions") != current:
+            logger.info(f"Stopping {j['id']}: started by other parsers than this version's")
+            stop_job(None, j["id"], d=_profiler_dir())
+            stopped = True
+    return stopped
 
 
 def start_transform(slug, kind, key, transform, earliest=None, latest=None):

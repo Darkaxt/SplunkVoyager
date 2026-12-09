@@ -1070,3 +1070,14 @@ choice, graph facts) and `tests/test_families_cost.py` (V9).
 - Full suite (pipeline gate, at 0b528bf): 697 passed, 1 869 subtests.
 - Refactoring assessment: one envelope reader, one `extra_pairs` hook for readings outside the key pairs, one
   guard in `Metrics.add`. No consolidation stage is needed.
+
+### Stage 10.2 field fix (2026-12-09, Release 8.1)
+
+After Release 8, new shape issues arrived without a "Parser metrics" section: the owner's profiler run had started
+before Release 7 and went on with that code (jobs outlive the app's restart), and while it ran `profiler_tick`
+could not start a run with the new parsers, so M2 never re-profiled. Fix: profiler jobs record the parser versions
+they read with; the tick stops a busy run started by other versions (or by a release that did not record them) and
+starts a new one (`test_tick_replaces_a_run_started_by_older_parsers`, seen failing first). Ruling: the first tick
+comes five minutes after start instead of an hour, so an update's re-profile starts soon; the thread loop in
+`run.py` has no test harness, so this timing is not covered by a test. Cost if wrong: a restart loop would start a
+profiler check every five minutes; the check is cheap and the run itself is single.

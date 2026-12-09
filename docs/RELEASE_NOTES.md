@@ -1,5 +1,18 @@
 # Release notes
 
+## Release 8.1 (2026-12-09): an update re-profiles even while an older run is going
+
+- **A profiler run started before an update is replaced.** A run outlives Voyager's restart and goes on with the
+  code it started with, so its reports had no parser metrics, and while it ran no new run could start. The hourly
+  check now stops a run started by other parser versions and starts one with the current parsers; the new run
+  skips sources the current parsers already profiled.
+- **The first check comes five minutes after Voyager starts**, not an hour, so an update's re-profile starts soon.
+
+### Do this after updating
+
+Nothing: within minutes of the restart (with a Splunk session open) the old run is stopped and a new one starts.
+Reports it makes carry the "Parser metrics" section.
+
 ## Release 8 (2026-12-09): every reported source is read
 
 - **Syslog relays are unwrapped** before any parser reads an event: RFC 5424 and RFC 3164 headers, with a relay's
