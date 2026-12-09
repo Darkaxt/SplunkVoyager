@@ -192,6 +192,15 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
         $('#b-msg').textContent = 'Saved. Investigation pages apply it at their next refresh.';
       } catch (e) { $('#b-msg').textContent = e.message; }
     };
+    $('#a-save').onclick = async () => {
+      $('#a-msg').textContent = '';
+      try {
+        const s = await api('/api/settings', {analyzer_path: $('#a-path').value, field_sourcetypes: $('#a-fields').value});
+        $('#a-path').value = s.analyzer_path;
+        $('#a-fields').value = s.field_sourcetypes.join('\n');
+        $('#a-msg').textContent = 'Saved. Pulls and jobs started from now on use it.';
+      } catch (e) { $('#a-msg').textContent = e.message; }
+    };
   }
 
   // ---------------------------------------------------------------- investigation page

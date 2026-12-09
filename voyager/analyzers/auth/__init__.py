@@ -60,6 +60,17 @@ class Auth(Analyzer):
             p = self._pulls[(id(con), run)] = store.Pull(con, run)
         return p
 
+    def parses(self, event):
+        from voyager.analyzers.auth.parsers import parser_for
+        st, raw = event.get("sourcetype") or "", event.get("_raw")
+        p = parser_for(st)
+        if not p or not raw:
+            return False
+        try:
+            return bool(p(str(raw), {"t": None, "sourcetype": st, "host": event.get("host", ""), "raw": str(raw)}))
+        except Exception:                         # one odd event is simply not parsed
+            return False
+
     def open(self, con):
         store.create(con)
 

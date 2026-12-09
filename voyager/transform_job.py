@@ -45,28 +45,46 @@ class GraphSink:
     neither fetched nor counted again; a window cut short is folded again from its first page."""
 
     def __init__(self, st, sub, seeds, spl_hash):
+        from voyager import analyzers
         self.st, self.sub, self.seeds, self.spl_hash = st, sub, seeds, spl_hash
-        self.window, self.agg, self.per_st = None, {}, Counter()
+        self.window, self.agg, self.per_st, self.parsed = None, {}, Counter(), Counter()
+        self.analyzers = [a for a in analyzers.installed().values() if not a.broken]
+        self.fields = analyzers.allowlist_setting()
 
     def done(self, n):
         return self.st.window_done(self.sub, n)
 
     def begin(self, w):
-        self.window, self.agg, self.per_st = w, {}, Counter()
+        self.window, self.agg, self.per_st, self.parsed = w, {}, Counter(), Counter()
 
     def rows(self, rows):
-        fold_into(self.agg, self.per_st, (r for r in rows if isinstance(r, dict)), self.seeds,
-                  self.window.get("earliest"))
+        rows = [r for r in rows if isinstance(r, dict)]
+        fold_into(self.agg, self.per_st, rows, self.seeds, self.window.get("earliest"))
+        if self.analyzers:
+            from voyager.analyzers import trusted_view
+            for r in rows:                       # parsed: an analyzer's parser understood it (P5, coverage)
+                v = trusted_view(r, self.fields)
+                if any(self._parses(a, v) for a in self.analyzers):
+                    self.parsed[str(r.get("sourcetype") or "")] += 1
+
+    def _parses(self, a, event):
+        try:
+            return a.parses(event)
+        except Exception as e:                   # a plugin's bug: reported, then it is left out of this search
+            log(f"  analyzer {a.name}: parses failed ({type(e).__name__}: {e})")
+            self.analyzers = [b for b in self.analyzers if b is not a]
+            return False
 
     def commit(self, w, records):
-        facts, summary = folded(self.agg), summarize(self.per_st, 0)
-        self.window, self.agg, self.per_st = None, {}, Counter()
+        facts = folded(self.agg)
+        summary = summarize(self.per_st, sum(self.parsed.values()), +self.parsed)
+        self.window, self.agg, self.per_st, self.parsed = None, {}, Counter(), Counter()
         self.st.ingest_window(self.sub, {"n": w["n"], "earliest": w.get("earliest"), "latest": w.get("latest")},
                               self.spl_hash, facts, summary)
         log(f"  window {w['n']}: {summary['events']:,} events -> {len(facts):,} facts")
 
     def abort(self, w):
-        self.window, self.agg, self.per_st = None, {}, Counter()
+        self.window, self.agg, self.per_st, self.parsed = None, {}, Counter(), Counter()
 
 
 def run_search(a, st, sub, run_dir, spl, seeds):

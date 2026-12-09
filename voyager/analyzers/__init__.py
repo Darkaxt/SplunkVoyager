@@ -104,10 +104,21 @@ def get(name):
     return installed().get(name)
 
 
+def allowlist(field_sourcetypes):
+    """The field_sourcetypes setting as trusted_view's lookup set (build it once per pull, not per event)."""
+    return frozenset(str(s).strip().lower() for s in field_sourcetypes or () if str(s).strip())
+
+
+def allowlist_setting():
+    from voyager import voyager_settings
+    return allowlist(voyager_settings.load().get("field_sourcetypes"))
+
+
 def trusted_view(event, field_sourcetypes):
     """The event as a parser may see it: Splunk's extracted fields only for allowlisted sourcetypes (exact,
-    case-insensitive), else only _raw and the metadata."""
+    case-insensitive), else only _raw and the metadata (P5)."""
+    allowed = field_sourcetypes if isinstance(field_sourcetypes, frozenset) else allowlist(field_sourcetypes)
     st = (event.get("sourcetype") or "").lower()
-    if st and st in {str(s).strip().lower() for s in field_sourcetypes or ()}:
+    if st and st in allowed:
         return dict(event)
     return {k: event[k] for k in META if k in event}

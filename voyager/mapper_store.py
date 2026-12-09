@@ -182,6 +182,7 @@ class RawSink(_Sink):
     the authentication events, per window."""
     def __init__(self, cdir, folder, meta, case=None):
         super().__init__(cdir, folder)
+        self.fields = _analyzers.allowlist_setting()     # sourcetypes whose Splunk fields analyzers may see (P5)
         if case is None:
             case = pg.case_load(cdir) if (Path(cdir) / "case.json").is_file() else {"seeds": []}
         self.idx, self.st = meta.get("index", ""), meta.get("sourcetype", "")
@@ -202,7 +203,8 @@ class RawSink(_Sink):
         for r in rows:
             r = _unwrap(r)
             if self.analyzers:
-                e = r if r.get("sourcetype") or not self.st else dict(r, sourcetype=self.st)
+                e = _analyzers.trusted_view(r if r.get("sourcetype") or not self.st else dict(r, sourcetype=self.st),
+                                            self.fields)
                 for a in self.analyzers:
                     try:
                         a.ingest(self.con, self.run, e)

@@ -40,6 +40,11 @@ class Analyzer:
             rx = self.__dict__["_rx"] = [re.compile(p, re.I) for p in self.patterns]
         return rx
 
+    def parses(self, event):
+        """Whether one of this analyzer's parsers understands the event (the coverage page's "parsed"). An analyzer
+        that only keeps events has no parser: False."""
+        return False
+
     def selects(self, event):
         if self._st_selected(event.get("sourcetype") or ""):
             return True

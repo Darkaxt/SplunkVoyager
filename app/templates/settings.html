@@ -78,6 +78,19 @@
     </div>
   </div>
   <div class="panel full">
+    <h2>Analyzers</h2>
+    <div class="hint" style="margin-top:0">Analyzers read the raw events of the entity mapper's pulls (see docs/analyzers.md).
+      In-house ones are Python files in the folder below, added to the built-in ones.
+      Parsers work on <span class="mono">_raw</span>: Splunk's extracted fields reach them only for the sourcetypes listed
+      here (one per line, exact name, any case), the sources whose field extractions you trust.</div>
+    <div class="row">
+      <div><label class="f">In-house analyzer folder (empty = built-in only)</label><input type="text" id="a-path" value="{{ settings.analyzer_path }}" placeholder="D:\path\to\analyzers"></div>
+    </div>
+    <label class="f">Sourcetypes whose Splunk fields analyzers may use</label>
+    <textarea id="a-fields" class="mono" rows="5" spellcheck="false">{{ settings.field_sourcetypes|join('\n') }}</textarea>
+    <div class="actions"><button class="primary" id="a-save">Save</button><span class="sub" id="a-msg"></span></div>
+  </div>
+  <div class="panel full">
     <div class="toolbar"><h2 style="margin:0">Updates</h2><span class="sub" id="u-state"></span></div>
     <div class="row">
       <div><label class="f">When a new version is on GitHub</label>

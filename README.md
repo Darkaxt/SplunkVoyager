@@ -138,6 +138,14 @@ blocklist, edited under *Settings* or with *Hide* on a row: domains with their s
 and networks, exact values or regular expressions, plus a switch for single-label names. Nothing is deleted:
 each list shows how many values are hidden and, on demand, which entry hides each one.
 
+**Analyzers.** The entity mapper's pulls hand every raw event to the installed analyzers (built-in: the
+authentication analysis; in-house ones: Python files in the folder set under *Settings > Analyzers*); each keeps
+the events it selects and runs from its button on the investigation page. Parsers work on `_raw`: Splunk's
+extracted fields reach them only for the sourcetypes listed under *Settings > Analyzers* (exact names), since only
+the main sources' field extractions are trustworthy. Transform windows count the events an analyzer's parser
+understood, which is what the Coverage page reports as parsed. Settings `analyzer_path` and `field_sourcetypes`
+in `data/settings.json`.
+
 **After updating Payload Analyzer**, *Re-analyse* on a network run rebuilds the analysis, attack store, report
 and findings from what the run kept (`stream.db`: every request group with a parameter worth analysing, with its
 counts, times and sources); Splunk isn't queried. Requests that were not kept are not stored anywhere: to look at
