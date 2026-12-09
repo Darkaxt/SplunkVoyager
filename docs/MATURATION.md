@@ -407,6 +407,58 @@ restriction; discovery of unsupported sources and tracking of parser updates are
 version change, and not otherwise; a run records the versions; labels follow the family across posts and keep
 manual labels; a refused label call leaves the entry posted; full suite green.
 
+### V: every reported source is read (owner, 2026-12-09)
+
+Owner: "focus on adding support to cover all the reported issues including whatever side feature is needed for
+their proper integration". The reported sources (the shapes issues, surveyed 2026-12-09 from their latest reports)
+are web and proxy access logs in key=value, JSON and many text layouts; one Windows Security source; firewall and
+flow logs in key=value and text; Linux and Unix host logs (sshd, PAM, sudo, auditd, hypervisor host agents); an LDAP
+directory server's access log; application logs (timestamp, level, thread or component, message) in text, JSON and
+XML; syslog relays that wrap any of these; two CSV exports; one source with no events. Detection stays parsing (L1).
+- **V1** Envelopes. A family reads the payload of an event wrapped in a syslog header (RFC 3164 or RFC 5424, with
+  or without a relay's own leading timestamp and address) as it reads the bare payload; the header's time and host
+  fill `time` and `host` (or the family's equivalent) when the payload has none. One shared reader, before every
+  family; the "Readings" line names it (`envelope`).
+- **V2** http variants. The combined and common log formats are read with leading fields (an X-Forwarded-For list,
+  a virtual host, a `name;address` pair) and trailing extra fields; a squid-style native line (time, elapsed, client,
+  action/status, bytes, method, URL); JSON keys of access logs. `client_ip`, `status` and `bytes_out` are filled
+  for these, not only the request line.
+- **V3** network variants. Text renderings of connections: `from A[:p] to B[:p]`, `A[p] to B[p]`, `client=A:p`
+  with `local=B:p`, `src A sport p dst B dport q`, allow/deny wording as `action`, byte counts.
+- **V4** Family `unix`: host logs of Linux and Unix. Fields: time, host, program, pid, user, src_ip, src_port,
+  action (accepted, failed, opened, closed, command, changed), command, process, audit_type, uid. Readers: sshd,
+  PAM session, sudo and su lines, logind, sssd; auditd records (`type=... msg=audit(...)` with uid/auid/exe/comm and
+  key=value); hypervisor and agent lines with `user=` or `from <addr>`. Recognised: a program or audit type plus a
+  user, address, action or command. Facts: account logged on to host from IP; account ran command on host.
+- **V5** Family `directory`: directory server access logs. Fields: time, conn, op, operation (BIND, SRCH, MOD, ADD,
+  DEL, MODRDN, CMP, EXT, UNBIND, ABANDON, RESULT, connection), dn, base, scope, filter, attrs, result, entries,
+  elapsed, client_ip, server_ip. Readers: `conn=N op=N OPERATION key=value...` lines (also `fd=`/`slot=`
+  connection lines), the same keys in key=value renderings, Windows directory-service search events (1644) through
+  key aliases. Recognised: conn plus an operation or a result. Facts: client IP bound as DN; DN searched base
+  (with entries returned, for enumeration).
+- **V6** Family `app`: application logs. Fields: time, level, thread, component, message, user, client_ip, url,
+  session, error (an exception or error class). Readers: a level word (TRACE, DEBUG, INFO, NOTICE, WARN, WARNING,
+  ERROR, SEVERE, FATAL, CRITICAL) in the level position of a text line (bracketed, after the timestamp, or after
+  a thread or component), JSON and XML keys (level, severity, logger, thread, msg, message...), and inside the
+  message generic patterns (`user=`, `User: `, `IP=`, a URL, an exception class). Recognised: a level plus a
+  component, thread or message. The family is the last one tried for the choice: when another family reads at
+  least as many events, the other one is chosen (a web server's error log is http if http reads it).
+- **V7** Every reported source accounted for. After the next automatic profile run (M1/M2), each source issue's
+  latest metrics show a family that recognises at least 50% of its events, or the issue says why none can (no
+  events; no structure a parser can use, with the templates as the evidence). An issue whose source is read is
+  labelled with its family (M3); one that cannot be is answered with the reason. The issues are reviewed against
+  their metrics and the parsers fixed from them until this holds.
+- **V8** Integration: family facts in graph.db (the L2 deferral). A transform window adds the facts of every event a
+  family recognises, with the family as parser and its version, the event's redacted excerpt and time, folded like
+  the other facts (one row per relation). Kinds outside graph.db's are mapped: service to account, object to file;
+  a value that is not a valid entity of its kind is dropped. The bounded per-sourcetype family check (L5) stays.
+- **V9** Cost. Every family together stays within about 60 microseconds per event on the fixtures (the profile reads
+  at most 10,000 events; the transform tries one family per sourcetype after its first 1,000 rows).
+*Accept (V1-V9):* invented fixtures (never data from the issues) for each variant above are read by their family
+with the fields listed; the envelope fixtures read the same as the bare ones; each new family's metrics appear in
+the report; an unrelated fixture stays `unknown`; a transform over a fixture window writes family facts with the
+family as parser; the benchmark holds; full suite green; then the issues' metrics meet V7.
+
 ## Staged plan
 
 One ACTIVE stage at a time. Full suite at each stage's closure, plus a review agent over the stage diff.
@@ -427,7 +479,8 @@ One ACTIVE stage at a time. Full suite at each stage's closure, plus a review ag
 | 9 | Shape reports that can be parsed (owner, 2026-12-09) | K1-K7 | **Release 6** |
 | 10 | Source families, parsers with metrics in the issues (owner, 2026-12-09) | L1-L5, U1 | **Release 7** |
 | 10.1 | The feedback loop runs by itself (owner, 2026-12-09) | M1-M3 | **Release 7.1** |
-| 11 | Detections and the chain view | L6, L7, U1 | **Release 8** |
+| 10.2 | Every reported source is read (owner, 2026-12-09) | V1-V9, L2 deferral | **Release 8** |
+| 11 | Detections and the chain view | L6, L7, U1 | **Release 9** |
 
 Order (owner, 2026-12-08): the canvas and the source reporting come first. Then (D6, 2026-12-09) stage 4.3,
 which removes every raw dump. New code lives in `voyager/` from
@@ -451,9 +504,10 @@ of the active stage is in `docs/plans/`.
 | 7 | COMPLETE (2026-12-09) | H3-H5, C1-C5, U1 (Stage 7 scope) | 0 | 1 (A1/U1: the by-path bootstrap of five job scripts, Stage 8, carried from Stage 5) | **Release 4.1**; see "Stage 7 evidence" below |
 | 8 | COMPLETE (2026-12-09) | T1-T3, A5, U1 (incl. the Stage 5 deferral A1/U1: the by-path bootstrap) | 0 | 0 | **Release 5**; see "Stage 8 evidence" below |
 | 9 | COMPLETE (2026-12-09) | K1-K7 | 0 | 0 | **Release 6**; see "Stage 9 evidence" below |
-| 10 | COMPLETE (2026-12-09) | L1-L5, U1 (Stage 10 scope) | 0 | 1 (L2: write the family facts into graph.db, Stage 11) | **Release 7**; see "Stage 10 evidence" below |
+| 10 | COMPLETE (2026-12-09) | L1-L5, U1 (Stage 10 scope) | 0 | 1 (L2: write the family facts into graph.db, Stage 10.2 V8) | **Release 7**; see "Stage 10 evidence" below |
 | 10.1 | COMPLETE (2026-12-09) | M1-M3 | 0 | 0 | **Release 7.1**; see "Stage 10.1 evidence" below |
-| 11 | PLANNED | | | | Detailed once the Stage 10 metrics show the parsers read the sources; carries the L2 facts deferral |
+| 10.2 | ACTIVE (2026-12-09) | | | | Spec V; carries the L2 facts deferral from Stage 10 (V8) |
+| 11 | PLANNED | | | | Detailed once the Stage 10.2 metrics show the parsers read the sources |
 
 ### Stage 1 evidence (2026-12-08)
 

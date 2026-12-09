@@ -14,7 +14,10 @@ import re
 import time
 from collections import Counter
 
-from voyager.sources.shape import template, token
+from functools import lru_cache
+
+from voyager.families.envelope import envelope
+from voyager.sources.shape import detect_format, fields as shape_fields, template, token
 
 _NON_ALNUM = re.compile(r"[^0-9a-zA-Z]+")
 _BRACKET = re.compile(r"\[([^\]]+)\]$")
@@ -44,8 +47,10 @@ class Family:
     fields: tuple = ()                   # canonical field names, in report order
     aliases: dict = {}                   # canonical -> key names (normalised by norm)
     text_labels: frozenset = frozenset()  # the labels text_fields may give (code constants)
+    envelope_fields: dict = {"time": "time"}   # V1: canonical -> syslog header part, filled when the payload has none
 
     def __init__(self):
+        self.text_labels = frozenset(self.text_labels | {"envelope"})
         self._map = {}
         self._names = set()
         for canon, names in self.aliases.items():
@@ -74,7 +79,9 @@ class Family:
         return ()
 
     def parse(self, raw: str, fmt: str, pairs) -> tuple[dict, dict, list]:
-        """fields {canonical: value}, src {canonical: source key or "text: label"}, unmapped [keys]."""
+        """fields {canonical: value}, src {canonical: source key or "text: label"}, unmapped [keys]. An event in a
+        syslog envelope (V1) is read from its payload, and the header fills `envelope_fields` the payload lacks."""
+        raw, fmt, pairs, head = unwrap(raw, fmt, pairs)
         f, src, unmapped = {}, {}, []
         for k, v in pairs:
             canon = self.map_key(k)
@@ -88,6 +95,11 @@ class Family:
             v = clean(v)
             if canon not in f and v.lower() not in SKIP:
                 f[canon], src[canon] = v, f"text: {label}"
+        if head:
+            for canon, part in self.envelope_fields.items():
+                v = clean(head.get(part) or "")
+                if canon in self.fields and canon not in f and v.lower() not in SKIP:
+                    f[canon], src[canon] = v, "text: envelope"
         return f, src, unmapped
 
     def recognised(self, f: dict) -> bool:
@@ -99,6 +111,21 @@ class Family:
     def facts(self, f: dict) -> list:
         """L2: (kind, value, relation, kind, value) facts of one event, for the graph (wired in Stage 11)."""
         return []
+
+
+@lru_cache(maxsize=16)
+def _payload(payload: str):
+    fmt = detect_format(payload)
+    return fmt, tuple(shape_fields(payload, fmt))
+
+
+def unwrap(raw: str, fmt: str, pairs):
+    """V1: (raw, fmt, pairs, header) of the event's payload when it has a syslog envelope, else as given."""
+    payload, head = envelope(raw)
+    if head is None:
+        return raw, fmt, pairs, None
+    pfmt, ppairs = _payload(payload)
+    return payload, pfmt, ppairs, head
 
 
 def reading(src: dict, fam=None) -> str:
@@ -134,7 +161,8 @@ class Metrics:
         self.events += 1
         if ok:
             self.recognised += 1
-            self.readings[reading(src, self.fam)] += 1
+            r = reading(src, self.fam)
+            self.readings[r if envelope(raw)[1] is None else "envelope + " + r] += 1
             et = self.fam.event_type(f)
             if et is not None:
                 self.types[et] += 1
