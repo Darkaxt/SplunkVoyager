@@ -1250,3 +1250,4 @@ separate release would only repeat the merge. Cost if wrong: none for installs (
   (`PostTest.test_a_shape_made_by_older_parsers_waits_for_its_re_profile`, RED 2 != 0 before the fix).
 Ruling: a stale entry stays pending rather than being dropped, so a failed re-profile loses nothing. Cost if wrong:
 the outbox count includes entries that wait for their source's re-profile.
+- Full suite on 909018d (2026-12-10): 739 passed, 0 failed, 1931 subtests, 621 s, CostTest within its 60 us budget.
