@@ -1,5 +1,6 @@
 """Stage 10.2 (V9): every family together stays within about 60 microseconds per event on the fixtures. Every
 fixture is invented (documentation addresses, example domains)."""
+import gc
 import sys
 import time
 import unittest
@@ -18,8 +19,9 @@ BUDGET_US = 60.0
 
 def per_event_us(evs) -> float:
     """Microseconds per event the family parsers add to a profile: the format, key pairs and template are the
-    profile's own (it computes them for every event anyway), so they are made before the clock starts. The best of
-    three runs, so a busy machine does not fail the check."""
+    profile's own (it computes them for every event anyway), so they are made before the clock starts. As timeit
+    does, the best of five runs with the cyclic collector off (it would collect the heap of every earlier test),
+    so a busy machine or a long test session does not fail the check."""
     prepared = []
     for e in evs:
         raw = e["_raw"].strip()
@@ -28,13 +30,19 @@ def per_event_us(evs) -> float:
         tmpl()
         prepared.append((raw, fmt, fields(raw, fmt), tmpl))
     best = None
-    for _ in range(3):
-        s = families.Sampler()
-        t = time.perf_counter()
-        for raw, fmt, pairs, tmpl in prepared:
-            s.add(raw, fmt, pairs, tmpl)
-        dt = time.perf_counter() - t
-        best = dt if best is None else min(best, dt)
+    enabled = gc.isenabled()
+    gc.disable()
+    try:
+        for _ in range(5):
+            s = families.Sampler()
+            t = time.perf_counter()
+            for raw, fmt, pairs, tmpl in prepared:
+                s.add(raw, fmt, pairs, tmpl)
+            dt = time.perf_counter() - t
+            best = dt if best is None else min(best, dt)
+    finally:
+        if enabled:
+            gc.enable()
     return best / len(prepared) * 1e6
 
 

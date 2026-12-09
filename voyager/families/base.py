@@ -104,7 +104,7 @@ class Family:
                     unmapped.append(k)
                 else:
                     mapped.append((i, canon, k))
-            plan = (tuple(mapped), tuple(unmapped))
+            plan = (tuple(mapped), tuple(dict.fromkeys(unmapped)))     # each unmapped key once
             if len(self._plans) >= MAX_MEMO:             # bounded, as the key memo
                 self._plans.clear()
             self._plans[keys] = plan
@@ -114,9 +114,10 @@ class Family:
         """(label, canonical, value) read from the text of the event, for renderings without keys."""
         return ()
 
-    def parse(self, raw: str, fmt: str, pairs) -> tuple[dict, dict, list]:
-        """fields {canonical: value}, src {canonical: source key or "text: label"}, unmapped [keys]. An event in a
-        syslog envelope (V1) is read from its payload, and the header fills `envelope_fields` the payload lacks."""
+    def parse(self, raw: str, fmt: str, pairs) -> tuple[dict, dict, tuple]:
+        """fields {canonical: value}, src {canonical: source key or "text: label"}, unmapped (keys, each once). An
+        event in a syslog envelope (V1) is read from its payload, and the header fills `envelope_fields` the payload
+        lacks."""
         raw, fmt, pairs, head = unwrap(raw, fmt, pairs)
         f, src = {}, {}
         mapped, unmapped = self._plan(pairs)
@@ -125,15 +126,18 @@ class Family:
                 v = clean(pairs[i][1])
                 if v.lower() not in SKIP:
                     f[canon], src[canon] = v, k
-        unmapped = list(unmapped)
         for label, canon, v in self.text_fields(raw, fmt):
+            if canon in f:
+                continue
             v = clean(v)
-            if canon not in f and v.lower() not in SKIP:
-                f[canon], src[canon] = v, f"text: {label}"
+            if v.lower() not in SKIP:
+                f[canon], src[canon] = v, "text: " + label
         if head:
             for canon, part in self.envelope_fields.items():
+                if canon in f or canon not in self.fields:
+                    continue
                 v = clean(head.get(part) or "")
-                if canon in self.fields and canon not in f and v.lower() not in SKIP:
+                if v.lower() not in SKIP:
                     f[canon], src[canon] = v, "text: envelope"
         return f, src, unmapped
 
@@ -219,7 +223,7 @@ class Metrics:
             et = self.fam.event_type(f)
             if et is not None:
                 self.types[et] += 1
-            for k in set(unmapped):
+            for k in unmapped:
                 if k in self.unmapped or len(self.unmapped) < MAX_UNMAPPED:
                     self.unmapped[k] += 1
                 else:
