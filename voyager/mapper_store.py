@@ -46,6 +46,7 @@ SAMPLES = 3                 # sample events per entity (as the graph always kept
 CO_SAMPLES = 5              # per pair of values
 SAMPLE_ENTS = 20000         # entities of a pull that keep samples (the graph's default --table-limit)
 AUTH_SAMPLES = 10           # auth_samples.py: events per pull, sourcetype, kind and shape at most
+LEGACY_CHUNK = 50000        # events of an earlier version's pull per window as it is read (bounds the memory)
 AUTH_BLOCK = 5000           # authentication events per compressed block (bounds the sink's and reader's memory)
 BIN = 60
 
@@ -485,8 +486,10 @@ def _part_rows(folder):
 
 
 def ingest_legacy(cdir, log=None):
-    """Pre-4.3 raw pulls (part files) go through the same sink once, as one window (n 0); their files are read
-    where they are and never changed. Returns the number of folders read now."""
+    """Pre-4.3 raw pulls (part files) go through the same sink once, in windows of LEGACY_CHUNK events (n -1, -2,
+    ... in part order, so a read stopped part way resumes after the windows it committed), then an empty window 0
+    that marks the folder read. Their files are read where they are and never changed. Returns the number of
+    folders read now."""
     cdir = Path(cdir)
     todo = [f for f in raw_folders(cdir) if legacy_parts(f)]
     if not todo:
@@ -506,18 +509,32 @@ def ingest_legacy(cdir, log=None):
                 continue
             if log:
                 log(f"Reading the earlier version's pull {sink.run}")
-            w, rec, batch = {"n": 0, "earliest": None, "latest": None}, 0, []
-            sink.begin(w)
+            w, rec, batch, k = None, 0, [], 0
             try:
-                for r in _part_rows(f):
+                for i, r in enumerate(_part_rows(f)):
+                    if i % LEGACY_CHUNK == 0:
+                        if w is not None:
+                            sink.rows(batch)
+                            sink.commit(w, rec + len(batch))
+                        k, w, rec, batch = k + 1, None, 0, []
+                        if not sink.done(-k):
+                            w = {"n": -k, "earliest": None, "latest": None}
+                            sink.begin(w)
+                    if w is None:
+                        continue                  # committed by a read that stopped later
                     batch.append(r)
                     if len(batch) >= 5000:
                         sink.rows(batch)
                         rec, batch = rec + len(batch), []
-                sink.rows(batch)
-                sink.commit(w, rec + len(batch))
+                if w is not None:
+                    sink.rows(batch)
+                    sink.commit(w, rec + len(batch))
+                w = {"n": 0, "earliest": None, "latest": None}
+                sink.begin(w)
+                sink.commit(w, 0)
             except BaseException:
-                sink.abort(w)
+                if w is not None:
+                    sink.abort(w)
                 raise
             n += 1
         finally:

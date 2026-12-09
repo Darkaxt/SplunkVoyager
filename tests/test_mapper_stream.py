@@ -163,6 +163,35 @@ class GraphTest(unittest.TestCase):
         again = graph(self.old)                                          # read once: the second build is the same
         self.assertEqual(shape(again), shape(g))
 
+    def test_old_pull_read_in_bounded_windows(self):
+        """Review I3: an earlier version's pull is read in windows of LEGACY_CHUNK events (memory bounded by the
+        window, not the folder); stopped part way, the next read resumes and counts nothing twice."""
+        import unittest.mock
+        from voyager import mapper_store as ms
+        new = Path(self.tmp.name, "new")
+        stream_copy(self.old, new)
+        real, calls = ms._part_rows, []
+
+        def stop_once(folder):
+            for i, r in enumerate(real(folder)):
+                if not calls and i == 7:
+                    calls.append(folder)
+                    raise KeyboardInterrupt
+                yield r
+        with unittest.mock.patch.object(ms, "LEGACY_CHUNK", 3), unittest.mock.patch.object(ms, "_part_rows", stop_once):
+            with self.assertRaises(KeyboardInterrupt):
+                ms.ingest_legacy(self.old)
+            ms.ingest_legacy(self.old)
+        con = sqlite3.connect(self.old / "mapper.db")
+        try:
+            wins = con.execute("SELECT count(*) FROM pull_window WHERE run = 'groups/g1/raw/net__fw_traffic'").fetchone()[0]
+        finally:
+            con.close()
+        self.assertEqual(wins, 18 // 3 + 1)                                  # six windows of three, then the mark
+        a, b = shape(graph(self.old)), shape(graph(new))
+        self.assertEqual(a, b)
+
+
     def test_removing_a_value_forgets_its_pulls(self):
         """A value removed (or its range reset): what its pulls kept goes with its folder; other runs stay."""
         from voyager import mapper_store as ms
