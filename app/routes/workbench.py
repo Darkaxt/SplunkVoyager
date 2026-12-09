@@ -690,8 +690,8 @@ def sources_page():
         inventory = float(st.get_meta("inventory_at") or 0)
     finally:
         st.close()
-    jobs = wb.profiler_jobs(tail=12)
-    posts = wb.profiler_jobs(tail=12, kind="poster")
+    jobs = wb.profiler_jobs(tail=12, limit=1)
+    posts = wb.profiler_jobs(tail=12, kind="poster", limit=1)
     s = voyager_settings.load()
     return render_template("sources.html", current_user=g.user, entries=entries, names=names,
                            inventory=inventory, profiler=jobs[0] if jobs else None,

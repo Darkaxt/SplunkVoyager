@@ -15,16 +15,21 @@
       hours and samples 1,000 events of each one not profiled in the last 7 days, one search at a time and within
       the search-disk margin of Settings. Last inventory:
       {% if inventory %}<span class="ts" data-epoch="{{ inventory }}">{{ inventory | int }}</span>{% else %}never{% endif %}.</div>
-    {% if profiler %}<div class="sub">Last run: {{ profiler.status }}</div>
-    <pre style="white-space:pre-wrap;max-height:12em;overflow:auto">{{ profiler.log }}</pre>{% endif %}
+    <div id="pf-live" data-active="{{ '1' if profiler and profiler.status in ('queued', 'waiting', 'running') else '0' }}">
+    {% if profiler %}<div class="sub">Last run: {{ profiler.status }}{% if profiler.error %} ({{ profiler.error }}){% endif %}</div>
+    <pre class="live-log" style="white-space:pre-wrap;max-height:12em;overflow:auto">{{ profiler.log }}</pre>{% endif %}
+    </div>
   </div>
 
   <div class="panel full">
     <div class="toolbar"><h2 style="margin:0">Outbox</h2>
       <button id="ob-post" {% if not posting %}disabled title="Posting is off (Settings, Source reporting)"{% endif %}>Post pending now</button>
       <span class="sub" id="ob-msg"></span></div>
-    {% if poster %}<div class="sub">Last posting: {{ poster.status }}</div>
-    <pre style="white-space:pre-wrap;max-height:8em;overflow:auto">{{ poster.log }}</pre>{% endif %}
+    <div id="ob-live" data-active="{{ '1' if poster and poster.status in ('queued', 'waiting', 'running') else '0' }}">
+    {% if poster %}<div class="sub">Last posting: {{ poster.status }}{% if poster.error %} ({{ poster.error }}){% endif %}</div>
+    <pre class="live-log" style="white-space:pre-wrap;max-height:8em;overflow:auto">{{ poster.log }}</pre>{% endif %}
+    </div>
+    <div id="ob-list">
     {% if entries %}
     <table class="t" id="ob-table">
       <tr><th>#</th><th>Source</th><th>Action</th><th>Status</th><th>Reason</th><th>Size</th><th></th></tr>
@@ -40,6 +45,7 @@
     {% else %}
     <div class="empty">Nothing yet. On an investigation, "Analyse log structure" profiles the logs it already holds.</div>
     {% endif %}
+    </div>
     <pre id="ob-body" style="display:none;white-space:pre-wrap;margin-top:10px"></pre>
   </div>
 

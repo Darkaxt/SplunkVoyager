@@ -703,13 +703,9 @@ class TerminalUI:
     
     def render_footer(self):
         """Render the footer with help text and stats"""
-        # Calculate refresh countdown
-        if self.last_update_time:
-            time_since_update = (datetime.now() - self.last_update_time).total_seconds()
-            countdown = max(0, self.refresh_interval - time_since_update)
-            countdown_str = f"Next refresh in {countdown:.1f}s"
-        else:
-            countdown_str = f"Refresh interval: {self.refresh_interval}s"
+        # the screen is drawn when its data changes, so a countdown would stand still: say when it last changed
+        countdown_str = f"Refresh every {self.refresh_interval}s" + (
+            f", last {self.last_update_time:%H:%M:%S}" if self.last_update_time else "")
         
         # Create footer with help text
         help_text = "q: Quit | r: Refresh | F1-F5: Change view | ↑/↓: Scroll"
@@ -761,8 +757,9 @@ class TerminalUI:
         return True
     
     def draw_screen(self):
-        """Draw the screen with current view and data"""
-        self.screen.clear()
+        """Draw the screen with current view and data. erase(), not clear(): clear() makes curses repaint the
+        whole terminal, which keeps the console host busy."""
+        self.screen.erase()
         
         # Update screen dimensions
         self.max_y, self.max_x = self.screen.getmaxyx()
@@ -806,26 +803,30 @@ class TerminalUI:
             # Initial data update
             self.update_data()
             
-            # Main loop
+            # Main loop: draw only when the data changed or a key was pressed (a resize comes as a key); drawing
+            # every 100 ms kept a CPU core and the console host busy (shapes issue 1)
             last_refresh_time = time.time()
-            
+            dirty = True
+
             while self.running:
-                # Draw the screen
-                self.draw_screen()
-                
-                # Check if it's time to refresh data
+                if dirty:
+                    self.draw_screen()
+                    dirty = False
+
                 current_time = time.time()
                 if current_time - last_refresh_time >= self.refresh_interval:
                     self.update_data()
                     last_refresh_time = current_time
-                
+                    dirty = True
+
                 # Wait for user input with timeout
                 self.screen.timeout(100)  # 100ms timeout
                 key = self.screen.getch()
-                
+
                 # Handle input if a key was pressed
                 if key != -1:
                     self.running = self.handle_input(key)
+                    dirty = True
             
         except Exception as e:
             log.exception(f"Error in terminal UI: {e}")

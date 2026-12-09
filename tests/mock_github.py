@@ -17,7 +17,7 @@ STATE = {}
 def reset(proxy_auth=None):
     """proxy_auth: (user, password) the proxy demands, or None for no proxy check."""
     STATE.clear()
-    STATE.update(issues={}, requests=[], proxy_auth=proxy_auth, rate_limit=[], fail=None, fail_comments=None, next=1)
+    STATE.update(issues={}, requests=[], proxy_auth=proxy_auth, rate_limit=[], bare_limit=0, fail=None, fail_comments=None, next=1)
 
 
 def add_issue(title, body):
@@ -57,6 +57,9 @@ class H(BaseHTTPRequestHandler):
                 return self.reply(407, {"message": "Proxy Authentication Required"})
         if self.headers.get("Authorization") != f"Bearer {TOKEN}":
             return self.reply(401, {"message": "Bad credentials"})
+        if STATE["bare_limit"]:                    # secondary limit without any wait header
+            STATE["bare_limit"] -= 1
+            return self.reply(403, {"message": "You have exceeded a secondary rate limit. Please wait a few minutes before you try again."})
         if STATE["rate_limit"]:
             return self.reply(403, {"message": "secondary rate limit"},
                               {"Retry-After": str(STATE["rate_limit"].pop(0))})

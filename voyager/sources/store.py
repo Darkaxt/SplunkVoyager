@@ -161,9 +161,11 @@ class SourcesStore:
 
     def profiled_since(self, since: float) -> set:
         """Pseudonyms profiled (from any source) at or after `since` by the current profile version: one made
-        before K7 is profiled again whatever its age, so its issue gets the new body."""
+        before K7 is profiled again whatever its age, so its issue gets the new body; so is one whose report the
+        leak check blocked, so a fixed renderer gets to send it."""
         return {r[0] for r in self.db.execute(
-            "SELECT pseudonym FROM profiles WHERE profiled_at >= ? AND json_extract(profile_json, '$.v') = ?",
+            "SELECT pseudonym FROM profiles WHERE profiled_at >= ? AND json_extract(profile_json, '$.v') = ? "
+            "AND pseudonym NOT IN (SELECT pseudonym FROM outbox WHERE status='blocked')",
             (since, PROFILE_VERSION))}
 
     def names(self) -> list:
