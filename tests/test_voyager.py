@@ -971,11 +971,12 @@ class EndToEndTest(unittest.TestCase):
                              {"203.0.113.7", "198.51.100.23", "192.0.2.200"})
             self.assertTrue(got["network"][0]["map_url"])
             nd = wb.inv_dir(inv["slug"]) / "network" / jn
-            self.assertEqual(sorted(f.name for f in nd.iterdir() if f.is_file() and "requests" in f.name),
-                             ["requests.jsonl.gz", "requests.jsonl.gz.info.json"])    # no plain copy left behind
-            self.assertFalse(list(nd.glob(".requests-*")))
+            # analysed window by window (Stage 4.3): no export, no merged requests, what matters in stream.db
+            self.assertEqual([p.name for p in nd.rglob("*") if "requests" in p.name or p.name.startswith("part-")
+                              or p.name == "export"], [])
+            self.assertTrue((nd / "stream.db").is_file())
             from app.services import attack_map as am                           # the served map, from the store
-            self.assertTrue(am.summary(nd)["sizes"]["req"])                     # sizes read from the .gz
+            self.assertTrue(am.summary(nd)["sizes"]["req"])                     # sizes read from stream.db
             self.assertTrue(am.activity(nd))
             from app import create_app
             from app.models import database as _db
@@ -1046,14 +1047,14 @@ class EndToEndTest(unittest.TestCase):
                 time.sleep(1)
             self.assertEqual(st[jr]["status"], "done", wb.read_log(inv["slug"], jr))
             self.assertNotIn("Splunk export", st[jr]["steps"])
-            self.assertIn("Attack store", st[jr]["steps"])
+            self.assertEqual(st[jr]["steps"], ["Analysis from the stream"])     # from stream.db
             self.assertTrue(rep.is_file())
             with self.assertRaises(RuntimeError):            # belongs to its run
                 wb.delete_job(inv["slug"], jr)
             # what the double check tells before each destructive action
             imp = wb.impact(inv["slug"], "delete_job", jn)
             self.assertEqual((imp["type"], imp["token"]), ("delete", "delete"))
-            self.assertIn("Splunk export", imp["lines"][0])
+            self.assertIn("kept from Splunk", imp["lines"][0])
             self.assertIn("1 re-analysis job(s)", imp["lines"][0])
             self.assertIn("report.html", " ".join(wb.impact(inv["slug"], "reanalyze", jn)["lines"]))
             self.assertIn("Resume", " ".join(wb.impact(inv["slug"], "stop", jn)["lines"]))

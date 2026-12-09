@@ -187,6 +187,12 @@ def scan_requests(requests_path, log=None):
     for a in agg.values():
         a["status"], a["src"] = sorted(a["status"]), sorted(a["src"])
         out.append(a)
+    return finish(out, log, f" in {rows:,} request groups ({looked:,} looked at)")
+
+
+def finish(out, log=None, where=""):
+    """Credentials found (scan_requests' shape): how often each secret is used elsewhere, then sorted."""
+    log = log or (lambda m: print(m, file=sys.stderr, flush=True))
     # the same secret elsewhere (other sites, users or parameters)
     by_secret = {}
     for a in out:
@@ -194,7 +200,7 @@ def scan_requests(requests_path, log=None):
     for a in out:
         a["same_secret"] = len(by_secret[a["secret"]]) - 1
     out.sort(key=lambda a: (KIND_ORDER[a["kind"]], -a["requests"], a["site"], a["path"]))
-    log(f"Credentials: {len(out):,} found in {rows:,} request groups ({looked:,} looked at)")
+    log(f"Credentials: {len(out):,} found{where}")
     return out
 
 

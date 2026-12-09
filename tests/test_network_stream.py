@@ -1,0 +1,199 @@
+"""Stage 4.3 (W2, W6): network runs analyse each window into stream.db and attack.db; no export part, no requests file."""
+import json
+import os
+import sqlite3
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import unittest.mock
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "tests"))
+
+import mock_splunk  # noqa: E402
+import network_feed  # noqa: E402
+from voyager import network_stream  # noqa: E402
+
+EARLIEST, LATEST = "1792454400", "1792713600"            # the mock's 3 days
+SPL = network_feed.build_query("index=web sourcetype=access_combined")
+SQLI = "q=%27%20OR%201%3D1--"
+
+
+def row(query, count, et, lt, src, site="shop.example", path="/search", **kw):
+    return {"site": site, "uri_path": path, "uri_query": query, "count": str(count), "et": str(et), "lt": str(lt),
+            "src": src, "status": ["500"], "action": "allowed", **kw}
+
+
+class SinkTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.sink = network_stream.NetworkSink(self.tmp.name)
+        self.addCleanup(self.sink.close)
+
+    def window(self, n, rows):
+        w = {"n": n, "earliest": 1792454400 + n * 3600, "latest": 1792454400 + (n + 1) * 3600}
+        self.sink.begin(w)
+        self.sink.rows(rows)
+        self.sink.commit(w, len(rows))
+
+    def test_group_merged_across_windows(self):
+        self.window(1, [row(SQLI, 2, 1792458000, 1792458100, ["203.0.113.7"])])
+        self.window(2, [row(SQLI, 3, 1792454500, 1792454600, ["198.51.100.23", "203.0.113.7"])])
+        got = self.sink.con.execute("SELECT site, uri_path, uri_query, count, et, lt, src FROM grp").fetchall()
+        self.assertEqual(len(got), 1)
+        site, path, query, count, et, lt, src = got[0]
+        self.assertEqual((site, path, query, count, et, lt), ("shop.example", "/search", SQLI, 5, 1792454500, 1792458100))
+        self.assertEqual(json.loads(src), ["198.51.100.23", "203.0.113.7"])
+
+    def test_unmatched_groups_not_kept(self):
+        self.window(1, [row("q=shoes", 7, 1792458000, 1792458100, ["192.0.2.1"], site="app.example", path="/item",
+                            resp_bytes="9000", resp_n="2")])
+        con = self.sink.con
+        self.assertEqual(con.execute("SELECT count(*) FROM grp").fetchone()[0], 0)
+        self.assertEqual(con.execute("SELECT requests FROM site_count WHERE site='app.example'").fetchone()[0], 7)
+        n, res = con.execute("SELECT n, reservoir FROM target_size WHERE site='app.example' AND path='/item'").fetchone()
+        self.assertEqual((n, json.loads(res)), (1, [4500.0]))
+
+    def test_abort_keeps_nothing_of_the_window(self):
+        w = {"n": 1, "earliest": 1, "latest": 2}
+        self.sink.begin(w)
+        self.sink.rows([row(SQLI, 2, 1792458000, 1792458100, ["203.0.113.7"], resp_bytes="10", resp_n="1")])
+        self.sink.abort(w)
+        con = self.sink.con
+        self.assertEqual([con.execute(f"SELECT count(*) FROM {t}").fetchone()[0]
+                          for t in ("grp", "target_size", "site_count", "cred", "pull_window")], [0] * 5)
+
+
+class StreamTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.srv = ThreadingHTTPServer(("127.0.0.1", 0), mock_splunk.H)
+        threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
+        cls.base = f"http://127.0.0.1:{cls.srv.server_address[1]}"
+        cls.env = {"SPLUNK_COOKIE": "splunkd_8000=test", "SPLUNK_BASE": cls.base, "SPLUNK_LOCALE": "en-US",
+                   "VOYAGER_URL": "http://127.0.0.1:9", "PYTHONIOENCODING": "utf-8"}
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.srv.shutdown()
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        p = unittest.mock.patch.dict(os.environ, self.env)
+        p.start()
+        self.addCleanup(p.stop)
+        mock_splunk.HOLD_BEFORE = None
+        self.addCleanup(setattr, mock_splunk, "HOLD_BEFORE", None)
+
+    def stream(self, nd):
+        return network_stream.stream(nd, SPL, EARLIEST, LATEST, "1d", base=self.base, locale="en-US", poll=1,
+                                     log=lambda m: None)
+
+    def batch(self, d):
+        """The batch path (export, merge, matched-only analysis, store, view, findings) on the same data."""
+        from voyager import pull
+        import attack_store
+        se, sp = pull.session(self.base, "en-US")
+        import argparse
+        a = argparse.Namespace(query=SPL, out_dir=str(d / "export"), earliest=EARLIEST, latest=LATEST, chunk="1d",
+                               format="jsonl", app=None, max_jobs=2, max_attempts=4, accept_incomplete=False,
+                               retry_failed=False, keep_jobs=False, merge=False, page_size=se.PAGE_SIZE, poll=1,
+                               job_ttl=600, search_level=None, mask=None, windows=None, grow=False, max_chunk=None,
+                               quota_mb=0, no_pack=True)
+        se.run(a, sp)
+        network_feed.merge(d / "export", d / "requests.jsonl.gz", log=lambda m: None)
+        network_feed.analyse(d / "requests.jsonl.gz", d / "analysis.json", low_memory=True)
+        attack_store.build(d / "analysis.json", log=lambda m: None)
+        network_feed.view(d / "analysis.json", log=lambda m: None)
+        network_feed.iocs(d / "analysis.json", d / "findings.json")
+
+    @staticmethod
+    def pairs(nd):
+        con = sqlite3.connect(nd / "attack.db")
+        try:
+            return sorted(con.execute("SELECT ip, site, payloads, requests, first, last, cats, phases, statuses, level, "
+                                      "reasons, bi, bo FROM pair"))
+        finally:
+            con.close()
+
+    def test_findings_equal_batch(self):
+        nd, bd = Path(self.tmp.name, "stream"), Path(self.tmp.name, "batch")
+        self.assertEqual(self.stream(nd), 0)
+        self.batch(bd)
+        f, g = (json.loads((x / "findings.json").read_text(encoding="utf-8")) for x in (nd, bd))
+        self.assertEqual({s["value"] for s in f["sources"]}, {"203.0.113.7", "198.51.100.23", "192.0.2.200"})
+        for k in ("sources", "callbacks", "targets", "categories", "credentials"):
+            self.assertEqual(f.get(k), g.get(k), k)
+        self.assertEqual(self.pairs(nd), self.pairs(bd))
+        self.assertTrue((nd / "report.html").stat().st_size > 10000)
+
+    def test_findings_while_window_held(self):
+        nd = Path(self.tmp.name, "stream")
+        mock_splunk.HOLD_BEFORE = int(EARLIEST) + 1          # the oldest day waits; the attacks are on day 2
+        box = {}
+        with unittest.mock.patch.object(network_stream, "REFRESH_S", 0):
+            t = threading.Thread(target=lambda: box.setdefault("rc", self.stream(nd)), daemon=True)
+            t.start()
+            try:
+                deadline, early = time.time() + 120, None
+                while time.time() < deadline and early is None:
+                    try:
+                        f = json.loads((nd / "findings.json").read_text(encoding="utf-8"))
+                    except (OSError, ValueError):
+                        f = {}
+                    if "203.0.113.7" in {s["value"] for s in f.get("sources", [])} and (nd / "attack.db").is_file():
+                        early = f
+                    time.sleep(0.3)
+                self.assertIsNotNone(early, "findings of a finished window while an older one is held")
+                self.assertTrue(t.is_alive(), "the run still waits for the oldest window")
+            finally:
+                mock_splunk.HOLD_BEFORE = None
+            t.join(180)
+        self.assertEqual(box.get("rc"), 0)
+
+    def test_no_raw_file_after_network_run(self):
+        nd = Path(self.tmp.name, "stream")
+        self.assertEqual(self.stream(nd), 0)
+        names = [p.relative_to(nd).as_posix() for p in nd.rglob("*")]
+        bad = [n for n in names if "export" in n.split("/") or n.split("/")[-1].startswith("part-")
+               or "requests" in n or "bucket" in n]
+        self.assertEqual(bad, [])
+        self.assertTrue((nd / "attack.db").is_file() and (nd / "findings.json").is_file())
+
+
+class WorkbenchTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    def test_old_run_still_reanalysed(self):
+        from app.services import workbench as wb
+        root = Path(self.tmp.name, "investigations")
+        d = root / "case-1"
+        (d / "jobs" / "network-old").mkdir(parents=True)
+        (d / "jobs" / "network-new").mkdir(parents=True)
+        (d / "investigation.json").write_text(json.dumps({"slug": "case-1", "earliest": "-7d"}))
+        for jid in ("network-old", "network-new"):
+            (d / "jobs" / jid / "job.json").write_text(json.dumps({"id": jid, "kind": "network", "title": jid,
+                                                                   "status": "done", "steps": []}))
+        (d / "network" / "network-old").mkdir(parents=True)
+        (d / "network" / "network-old" / "requests.jsonl.gz").write_bytes(b"")
+        (d / "network" / "network-new").mkdir(parents=True)
+        sqlite3.connect(d / "network" / "network-new" / "stream.db").close()
+        with unittest.mock.patch.object(wb, "INV_ROOT", root), unittest.mock.patch.object(wb, "_spawn", lambda jd: None):
+            old = json.loads((d / "jobs" / wb.reanalyze_network("case-1", "network-old") / "job.json").read_text())
+            self.assertIn("Payload analysis", [s["name"] for s in old["steps"]])
+            new = json.loads((d / "jobs" / wb.reanalyze_network("case-1", "network-new") / "job.json").read_text())
+            self.assertEqual([s["name"] for s in new["steps"]], ["Analysis from the stream"])
+            self.assertEqual(new["steps"][0]["argv"][2:4], ["refresh", str(d / "network" / "network-new")])
+
+
+if __name__ == "__main__":
+    unittest.main()

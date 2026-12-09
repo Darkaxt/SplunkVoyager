@@ -13,6 +13,11 @@
         selection of a large one, with the totals of all of it), then analysis.json is compressed to .gz
   python network_feed.py iocs analysis.json -o findings.json
         attack sources, callback hosts/URLs and targets from Payload Analyzer's output, ranked by requests
+  python network_feed.py stream RUN_DIR --query @query.spl --earliest -7d [--chunk 1d]
+        newest first, each window analysed as it comes; only the groups with a payload, response-size samples
+        and credentials are kept (RUN_DIR/stream.db), and the results are rebuilt while it runs (no export kept)
+  python network_feed.py refresh RUN_DIR
+        rebuild such a run's analysis, attack store, report and findings from its stream.db
   python network_feed.py stats analysis.json
         what an analysis is made of, by category, site, parameter and source
 """
@@ -158,16 +163,22 @@ def _add(g, r):
         g["resp_max"] = mx if g["resp_max"] is None else max(g["resp_max"], mx)
 
 
+def _group_row(key, g):
+    """The merged request line of one group (what Payload Analyzer reads)."""
+    site, path, query = key
+    row = {"site": site, "uri_path": path, "uri_query": query, "count": g["count"],
+           "et": _utc(g["et"]), "lt": _utc(g["lt"]), "src": sorted(g["src"]),
+           "status": sorted(g["status"]), "action": sorted(g["action"])}
+    if g["req_n"]:
+        row.update(req_bytes=int(g["req_bytes"]), req_n=int(g["req_n"]))
+    if g["resp_n"]:
+        row.update(resp_bytes=int(g["resp_bytes"]), resp_n=int(g["resp_n"]), resp_max=int(g["resp_max"] or 0))
+    return row
+
+
 def _write_groups(fh, groups):
-    for (site, path, query), g in sorted(groups.items()):
-        row = {"site": site, "uri_path": path, "uri_query": query, "count": g["count"],
-               "et": _utc(g["et"]), "lt": _utc(g["lt"]), "src": sorted(g["src"]),
-               "status": sorted(g["status"]), "action": sorted(g["action"])}
-        if g["req_n"]:
-            row.update(req_bytes=int(g["req_bytes"]), req_n=int(g["req_n"]))
-        if g["resp_n"]:
-            row.update(resp_bytes=int(g["resp_bytes"]), resp_n=int(g["resp_n"]), resp_max=int(g["resp_max"] or 0))
-        fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+    for key, g in sorted(groups.items()):
+        fh.write(json.dumps(_group_row(key, g), ensure_ascii=False) + "\n")
 
 
 def _rows(part):
@@ -1268,9 +1279,14 @@ def iocs(analysis_path, out):
     # credentials in the request URLs: full values in credentials.jsonl, masked in findings.json, masked and
     # encoded (decoded on click) in the HTML report
     reqs = _requests_for(analysis_path, {"meta": meta})
-    if reqs:
+    sdb = Path(analysis_path).with_name("stream.db")
+    if reqs or sdb.is_file():
         import credentials
-        creds = credentials.scan_requests(reqs)
+        if reqs:
+            creds = credentials.scan_requests(reqs)
+        else:                                               # a run analysed window by window (no requests file)
+            from voyager import network_stream
+            creds = network_stream.credentials_found(sdb)
         credentials.write_jsonl(creds, Path(out).with_name("credentials.jsonl"))
         res["credentials"] = credentials.summary(creds, src.keys())
         report = Path(analysis_path).with_name("report.html")
@@ -1287,7 +1303,9 @@ def iocs(analysis_path, out):
                 vmeta = (el or {}).get("voyager_view") or {}
     if report.is_file() and (comp or vmeta):
         _report_scope(report, comp["unrelated_units"] if comp else None, vmeta)
-    Path(out).write_text(json.dumps(res, indent=1), encoding="utf-8")
+    tmp = Path(str(out) + ".tmp")
+    tmp.write_text(json.dumps(res, indent=1), encoding="utf-8")
+    os.replace(tmp, out)
     print(f"{len(res['sources'])} attack sources, {len(res['callbacks'])} callback artifacts, "
           f"{len(res['targets'])} targeted sites"
           + (f", {len(res['credentials'])} credential(s) in URLs" if "credentials" in res else "") + f" -> {out}",
@@ -1716,6 +1734,20 @@ def main():
     st = sub.add_parser("stats", help="what an analysis is made of (reads it element by element, any size)")
     st.add_argument("analysis")
     st.add_argument("--top", type=int, default=15)
+    sm = sub.add_parser("stream", help="pull newest first and analyse each window as it comes (no export kept)")
+    sm.add_argument("run_dir")
+    sm.add_argument("--query", required=True, help="the SPL, or @file")
+    sm.add_argument("--earliest", required=True)
+    sm.add_argument("--latest", default="now")
+    sm.add_argument("--chunk")
+    sm.add_argument("--base")
+    sm.add_argument("--locale")
+    sm.add_argument("--app")
+    sm.add_argument("--max-jobs", type=int, default=2)
+    sm.add_argument("--quota-mb", type=int, default=0)
+    sm.add_argument("--poll", type=float, default=15)
+    rf = sub.add_parser("refresh", help="rebuild a window-by-window run's analysis from its stream.db")
+    rf.add_argument("run_dir")
     q = sub.add_parser("query", help="print the SPL for a base search")
     q.add_argument("base")
     q.add_argument("--extract", default="")
@@ -1737,6 +1769,15 @@ def main():
         compress_requests(a.requests)
     elif a.cmd == "view":
         view(a.analysis, a.output, a.budget, not a.keep_plain)
+    elif a.cmd in ("stream", "refresh"):
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from voyager import network_stream
+        if a.cmd == "refresh":
+            network_stream.refresh(a.run_dir)
+            return
+        query = Path(a.query[1:]).read_text(encoding="utf-8") if a.query.startswith("@") else a.query
+        sys.exit(network_stream.stream(a.run_dir, query, a.earliest, a.latest, a.chunk, base=a.base, locale=a.locale,
+                                       app=a.app, max_jobs=a.max_jobs, quota_mb=a.quota_mb, poll=a.poll))
     else:
         print(build_query(a.base, a.extract, {f: getattr(a, f) for f in (*FIELDS, *SIZE_FIELDS)}))
 

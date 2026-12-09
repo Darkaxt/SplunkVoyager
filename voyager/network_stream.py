@@ -1,0 +1,319 @@
+"""Network runs analysed window by window as Splunk answers, newest first (Stage 4.3, W2 and W6).
+
+Each window's request groups (site, path, query) are looked at as they arrive and only what matters is kept, in
+`<run>/stream.db`, in the same transaction that records the window as done:
+
+- grp: the groups in which Payload Analyzer's assessor finds a payload (the same groups a matched-only batch
+  analysis would analyse), merged across windows like the batch merge does (counts summed, first/last time,
+  sources, statuses and actions united, sizes summed);
+- target_size: per site + path, a sample of 501 average response sizes, for the median a payload's response is
+  compared with (sampled per window row, not per merged group);
+- site_count: requests and rows per site, for the progress log;
+- cred: credentials in the request URLs, aggregated like the batch scan.
+
+Nothing else of a window is written: no part file, no merged requests file. While the pull runs, a worker thread
+rebuilds the analysis, the attack store, the report and the findings from stream.db when windows were added (at
+most every REFRESH_S seconds), so the findings of the newest windows are there while older ones still run; a
+last rebuild follows the pull.
+"""
+import hashlib
+import json
+import os
+import random
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+from datetime import datetime
+from pathlib import Path
+
+from voyager.pull import ROOT, WindowSink, run_pull, session
+
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+import credentials  # noqa: E402
+import network_feed as nf  # noqa: E402
+
+REFRESH_S = 30            # least time between two rebuilds while the pull runs
+RESERVOIR = 501           # response sizes sampled per site + path (as attack_store does over merged requests)
+DEPTH = 4                 # the assessor's decoding depth (its default)
+PA = ROOT / "payload_analyzer"
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS grp(id INTEGER PRIMARY KEY, site TEXT, uri_path TEXT, uri_query TEXT, count INTEGER,
+  et REAL, lt REAL, src TEXT, status TEXT, action TEXT, req_bytes REAL, req_n REAL, resp_bytes REAL, resp_n REAL,
+  resp_max REAL, UNIQUE(site, uri_path, uri_query));
+CREATE TABLE IF NOT EXISTS target_size(site TEXT, path TEXT, n INTEGER, reservoir TEXT, PRIMARY KEY(site, path));
+CREATE TABLE IF NOT EXISTS site_count(site TEXT PRIMARY KEY, requests INTEGER, rows INTEGER);
+CREATE TABLE IF NOT EXISTS cred(kind TEXT, site TEXT, path TEXT, param TEXT, user TEXT, secret TEXT, requests INTEGER,
+  qs TEXT, status TEXT, src TEXT, first TEXT, last TEXT, evidence TEXT, PRIMARY KEY(kind, site, path, param, user, secret));
+"""
+
+
+def _modules():
+    """Payload Analyzer's assessor and analyzer, imported from its folder (not the folder as a package)."""
+    if str(PA) not in sys.path:
+        sys.path.insert(0, str(PA))
+    for name in ("payload_analyzer", "payload_assessor"):
+        m = sys.modules.get(name)
+        if m is not None and getattr(m, "__file__", None) is None:
+            del sys.modules[name]                       # the folder, imported as a namespace package
+    import payload_analyzer
+    import payload_assessor
+    return payload_assessor, payload_analyzer
+
+
+def _join(g, h):
+    """Merge group h into g (both in network_feed._new_group's shape), as network_feed._add does row by row."""
+    g["count"] += h["count"]
+    for k, f in (("et", min), ("lt", max)):
+        if h[k] is not None:
+            g[k] = h[k] if g[k] is None else f(g[k], h[k])
+    for k in ("src", "status", "action"):
+        g[k].update(h[k])
+    for k in nf.SIZE_SUMS:
+        g[k] += h[k]
+    if h["resp_max"] is not None:
+        g["resp_max"] = h["resp_max"] if g["resp_max"] is None else max(g["resp_max"], h["resp_max"])
+
+
+def _group_of(row):
+    """A grp row (without id and key) -> network_feed group."""
+    count, et, lt, src, status, action, rb, rn, ob, on, om = row
+    return {"count": count, "et": et, "lt": lt, "src": set(json.loads(src)), "status": set(json.loads(status)),
+            "action": set(json.loads(action)), "req_bytes": rb, "req_n": rn, "resp_bytes": ob, "resp_n": on,
+            "resp_max": om}
+
+
+GRP_COLS = "count, et, lt, src, status, action, req_bytes, req_n, resp_bytes, resp_n, resp_max"
+
+
+class NetworkSink(WindowSink):
+    def __init__(self, run_dir, log=None):
+        super().__init__(Path(run_dir) / "stream.db")
+        self.con.executescript(SCHEMA)
+        self.log = log or (lambda m: None)
+        self.ass, _ = _modules()
+        self.rnd = random.Random(7)
+        self.changed = threading.Event()
+        self._reset()
+
+    def _reset(self):
+        self.groups, self.sizes, self.sites, self.creds, self.matched = {}, {}, {}, {}, {}
+
+    def on_begin(self, w):
+        self._reset()
+
+    def on_abort(self, w):
+        self._reset()
+
+    def _is_payload(self, key):
+        m = self.matched.get(key)
+        if m is None:
+            rec = {"site": key[0], "uri_path": key[1], "uri_query": key[2]}
+            m = self.matched[key] = next(self.ass.analyze_record(rec, 0, DEPTH), None) is not None
+        return m
+
+    def _size(self, site, path):
+        k = (site, path)
+        s = self.sizes.get(k)
+        if s is None:
+            r = self.con.execute("SELECT n, reservoir FROM target_size WHERE site = ? AND path = ?", k).fetchone()
+            s = self.sizes[k] = [r[0], json.loads(r[1])] if r else [0, []]
+        return s
+
+    def on_rows(self, rows):
+        for r in rows:
+            key = nf._key(r)
+            site, path, query = key
+            try:
+                n = int(float(r.get("count") or 0))
+            except (TypeError, ValueError):
+                n = 0
+            sc = self.sites.setdefault(site, [0, 0])
+            sc[0] += n
+            sc[1] += 1
+            rn = nf._num(r.get("resp_n"))
+            if rn:
+                v = (nf._num(r.get("resp_bytes")) or 0) / rn
+                s = self._size(site, path)
+                s[0] += 1
+                if len(s[1]) < RESERVOIR:
+                    s[1].append(v)
+                else:
+                    j = self.rnd.randrange(s[0])
+                    if j < RESERVOIR:
+                        s[1][j] = v
+            low = (site + path + query).lower()
+            if any(h in low for h in credentials.HINTS):
+                self._creds(r, key, n)
+            if self._is_payload(key):
+                nf._add(self.groups.setdefault(key, nf._new_group()), r)
+
+    def _creds(self, r, key, n):
+        hits, ev = credentials.scan_row(r)
+        if not hits:
+            return
+        et, lt = nf._utc(nf._epoch(r.get("et"))), nf._utc(nf._epoch(r.get("lt")))
+        qh = hashlib.sha256(key[2].encode("utf-8", "surrogatepass")).hexdigest()[:16]
+        for kind, param, user, secret in hits:
+            k = (kind, key[0], key[1], param, user, secret)
+            a = self.creds.get(k)
+            if a is None:
+                a = self.creds[k] = {"requests": 0, "qs": set(), "status": set(), "src": set(), "first": None,
+                                     "last": None, "evidence": ev}
+            a["requests"] += n
+            a["qs"].add(qh)
+            a["status"].update(nf._list(r.get("status")))
+            a["src"].update(nf._list(r.get("src")))
+            for f, fn, v in (("first", min, et), ("last", max, lt)):
+                if v:
+                    a[f] = v if a[f] is None else fn(a[f], v)
+
+    def on_commit(self, w):
+        con = self.con
+        for key, g in self.groups.items():
+            old = con.execute(f"SELECT {GRP_COLS} FROM grp WHERE site = ? AND uri_path = ? AND uri_query = ?",
+                              key).fetchone()
+            if old:
+                h = g
+                g = _group_of(old)
+                _join(g, h)
+            con.execute(f"INSERT INTO grp (site, uri_path, uri_query, {GRP_COLS}) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+                        "ON CONFLICT(site, uri_path, uri_query) DO UPDATE SET count = excluded.count, et = excluded.et, "
+                        "lt = excluded.lt, src = excluded.src, status = excluded.status, action = excluded.action, "
+                        "req_bytes = excluded.req_bytes, req_n = excluded.req_n, resp_bytes = excluded.resp_bytes, "
+                        "resp_n = excluded.resp_n, resp_max = excluded.resp_max",
+                        (*key, g["count"], g["et"], g["lt"], json.dumps(sorted(g["src"])),
+                         json.dumps(sorted(g["status"])), json.dumps(sorted(g["action"])), g["req_bytes"], g["req_n"],
+                         g["resp_bytes"], g["resp_n"], g["resp_max"]))
+        con.executemany("INSERT OR REPLACE INTO target_size VALUES (?,?,?,?)",
+                        [(s, p, v[0], json.dumps(v[1])) for (s, p), v in self.sizes.items()])
+        con.executemany("INSERT INTO site_count VALUES (?,?,?) ON CONFLICT(site) DO UPDATE SET "
+                        "requests = requests + excluded.requests, rows = rows + excluded.rows",
+                        [(s, v[0], v[1]) for s, v in self.sites.items()])
+        for k, a in self.creds.items():
+            old = con.execute("SELECT requests, qs, status, src, first, last, evidence FROM cred WHERE kind = ? AND "
+                              "site = ? AND path = ? AND param = ? AND user = ? AND secret = ?", k).fetchone()
+            if old:
+                a["requests"] += old[0]
+                for f, i in (("qs", 1), ("status", 2), ("src", 3)):
+                    a[f].update(json.loads(old[i]))
+                for f, fn, v in (("first", min, old[4]), ("last", max, old[5])):
+                    if v:
+                        a[f] = v if a[f] is None else fn(a[f], v)
+                a["evidence"] = json.loads(old[6])                  # the first seen stays
+            con.execute("INSERT OR REPLACE INTO cred VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (*k, a["requests"], json.dumps(sorted(a["qs"])), json.dumps(sorted(a["status"])),
+                         json.dumps(sorted(a["src"])), a["first"], a["last"], json.dumps(a["evidence"], ensure_ascii=False)))
+        self.kept = len(self.groups)
+
+    def on_committed(self, w):
+        reqs = sum(v[0] for v in self.sites.values())
+        self.log(f"[{datetime.now():%H:%M:%S}] Window {w['n']}: {reqs:,} requests in "
+                 f"{sum(v[1] for v in self.sites.values()):,} groups, {self.kept:,} with a payload kept")
+        self._reset()
+        self.changed.set()
+
+
+def credentials_found(db):
+    """The credentials of a stream run, in credentials.scan_requests' shape."""
+    con = sqlite3.connect(db)
+    try:
+        out = [{"kind": k, "site": s, "path": p, "param": pa, "user": u, "secret": sec, "requests": n,
+                "groups": len(json.loads(qs)), "status": json.loads(st), "src": json.loads(src), "first": f,
+                "last": la, "evidence": json.loads(ev)}
+               for k, s, p, pa, u, sec, n, qs, st, src, f, la, ev in con.execute("SELECT * FROM cred")]
+        rows = con.execute("SELECT coalesce(sum(rows), 0) FROM site_count").fetchone()[0]
+    finally:
+        con.close()
+    return credentials.finish(out, None, f" in {rows:,} request groups")
+
+
+def _record(row):
+    """A grp row -> the merged request line the batch path would have written for that group."""
+    key, g = (row[1], row[2], row[3]), _group_of(row[4:])
+    return nf._group_row(key, g)
+
+
+def refresh(run_dir, log=None):
+    """Analysis, attack store, report view, HTML report and findings from stream.db as it is now."""
+    log = log or (lambda m: print(m, file=sys.stderr, flush=True))
+    nd = Path(run_dir).resolve()
+    db = nd / "stream.db"
+    if not db.is_file():
+        raise SystemExit(f"{db} not found: this run was not made window by window")
+    ass, pan = _modules()
+    import attack_store
+    t0 = time.time()
+    con = sqlite3.connect(db, timeout=60)
+    try:
+        con.execute("BEGIN")                                     # one snapshot for both passes
+        digest = hashlib.sha256()
+        for row in con.execute(f"SELECT id, site, uri_path, uri_query, {GRP_COLS} FROM grp ORDER BY id"):
+            digest.update(json.dumps(row).encode("utf-8", "surrogatepass"))
+
+        def items():
+            for row in con.execute(f"SELECT id, site, uri_path, uri_query, {GRP_COLS} FROM grp ORDER BY id"):
+                yield from ass.analyze_record(_record(row), row[0], DEPTH)
+        report = pan.build_report(items(), str(db), digest.hexdigest())
+    finally:
+        con.close()
+    out = nd / "analysis.json"
+    tmp = nd / "analysis.json.tmp"
+    with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
+        json.dump(report, fh, ensure_ascii=False, indent=2, allow_nan=False)
+        fh.write("\n")
+    os.replace(tmp, out)
+    del report
+    attack_store.build(out, log=log)
+    nf.view(out, log=log)
+    rep = nd / "report.html"
+    rtmp = nd / "report.html.tmp"
+    r = subprocess.run([sys.executable, "-I", str(PA / "report_builder.py"), str(nd / "analysis.view.json"),
+                        "-o", str(rtmp)], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+                       encoding="utf-8", errors="replace")
+    if r.returncode != 0:
+        raise RuntimeError(f"HTML report failed: {r.stderr.strip()[-2000:]}")
+    os.replace(rtmp, rep)
+    nf.iocs(out, nd / "findings.json")
+    (nd / "analysis.mode.json").write_text(json.dumps({"mode": "matched-only", "reason": "stream"}), encoding="utf-8")
+    log(f"[{datetime.now():%H:%M:%S}] Analysis refreshed in {time.time() - t0:,.1f} s")
+
+
+def stream(run_dir, query, earliest, latest, chunk=None, *, base=None, locale=None, app=None, max_jobs=2,
+           quota_mb=0, poll=15, log=None):
+    """Pull newest first, keep what matters of each window in stream.db, rebuild the results while it runs and
+    once at the end. Returns the pull's exit code."""
+    log = log or (lambda m: print(m, file=sys.stderr, flush=True))
+    nd = Path(run_dir)
+    nd.mkdir(parents=True, exist_ok=True)
+    sink = NetworkSink(nd, log)
+    stop = threading.Event()
+
+    def worker():
+        last = 0.0
+        while not stop.wait(0.2):
+            if sink.changed.is_set() and time.time() - last >= REFRESH_S:
+                sink.changed.clear()
+                try:
+                    refresh(nd, log)
+                except Exception as e:                           # the final rebuild reports it for good
+                    log(f"Analysis refresh failed (retried later): {e}")
+                last = time.time()
+    t = threading.Thread(target=worker, name="network-refresh", daemon=True)
+    t.start()
+    try:
+        rc = run_pull(session(base, locale), query, nd / "pull", earliest, latest, sink, chunk=chunk, app=app,
+                      max_jobs=max_jobs, quota_mb=quota_mb, poll=poll)
+    finally:
+        stop.set()
+        t.join()
+        done = sink.covered()
+        sink.close()
+    if done:
+        refresh(nd, log)
+    else:
+        log("No window finished: nothing to analyse yet")
+    return rc

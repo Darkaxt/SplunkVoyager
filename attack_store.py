@@ -559,10 +559,22 @@ def build(analysis, out=None, requests=None, log=None, workers=None, batch=20000
     db.execute("ANALYZE")
     db.commit()
     db.close()
-    os.replace(tmp, out)
+    _replace(tmp, out)
     log(f"[{datetime.now():%H:%M:%S}] Store: {out} ({out.stat().st_size / 2**30:,.2f} GB, "
         f"{(time.time() - t0) / 60:,.1f} min)")
     return out
+
+
+def _replace(tmp, out, tries=40):
+    """os.replace, retried while a reader holds the old store open (Windows refuses to replace an open file)."""
+    for i in range(tries):
+        try:
+            os.replace(tmp, out)
+            return
+        except PermissionError:
+            if i == tries - 1:
+                raise
+            time.sleep(0.25)
 
 
 def _sizes(db, src, meta, requests, log):
@@ -570,6 +582,9 @@ def _sizes(db, src, meta, requests, log):
     of response sizes over all its requests (for the median a payload's response is compared with)."""
     import network_feed as nf
     rq = Path(requests) if requests else nf._requests_for(src, {"meta": meta})
+    sdb = src.with_name("stream.db")
+    if (not rq or not rq.is_file()) and not requests and sdb.is_file():
+        return _sizes_stream(db, sdb, log)
     if not rq or not rq.is_file():
         log("Store: no merged requests beside the analysis: sizes left out")
         return
@@ -622,6 +637,38 @@ def _sizes(db, src, meta, requests, log):
     db.executemany("INSERT INTO target_median VALUES (?,?,?)",
                    [(k, statistics.median(v), seen[k]) for k, v in samples.items() if v])
     db.commit()
+
+
+def _sizes_stream(db, sdb, log):
+    """_sizes for a run analysed window by window: the groups' sizes and the response-size samples are in its
+    stream.db (a group's line in the analysis is its id there)."""
+    import statistics
+    s = sqlite3.connect(sdb, timeout=60)
+    try:
+        db.execute("CREATE TEMP TABLE sz(line INTEGER PRIMARY KEY, rb INTEGER, rn INTEGER, ob INTEGER, onn INTEGER, om INTEGER)")
+        cur = s.execute("SELECT id, req_bytes, req_n, resp_bytes, resp_n, resp_max FROM grp")
+        while True:
+            rows = cur.fetchmany(50000)
+            if not rows:
+                break
+            db.executemany("INSERT INTO sz VALUES (?,?,?,?,?,?)",
+                           [(i, int(rb) if rn else None, int(rn) if rn else None, int(ob) if on else None,
+                             int(on) if on else None, int(om or 0) if on else None) for i, rb, rn, ob, on, om in rows])
+        tgt = {(si, p): i for i, si, p in db.execute("SELECT id, site, path FROM target")}
+        med = []
+        for site, path, n, res in s.execute("SELECT site, path, n, reservoir FROM target_size"):
+            k = tgt.get((site, path))
+            v = json.loads(res)
+            if k is not None and v:
+                med.append((k, statistics.median(v), n))
+    finally:
+        s.close()
+    db.execute("UPDATE grp SET req_bytes = sz.rb, req_n = sz.rn, resp_bytes = sz.ob, resp_n = sz.onn, resp_max = sz.om "
+               "FROM sz WHERE sz.line = grp.line")
+    db.execute("CREATE TABLE target_median(target INTEGER PRIMARY KEY, resp_median REAL, requests_seen INTEGER)")
+    db.executemany("INSERT INTO target_median VALUES (?,?,?)", med)
+    db.commit()
+    log(f"Store: sizes from {sdb.name}")
 
 
 def _payload_sizes(db):
