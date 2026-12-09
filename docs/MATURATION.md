@@ -927,5 +927,11 @@ Rulings: `docs/decisions/release-7.md`. Tests: `tests/test_families.py` (new; in
   before families are profiled again (`LoopTest`).
 - L5: a transform window counts a family-recognised event as parsed with no analyzer installed (`CoverageTest`).
 - U1: profiles without families still load and are re-profiled; no investigation or job format changed.
-- Cost: 1,120 mixed events profiled with families in 0.3 s; the transform check about 33 microseconds per event.
+- Cost: 1,120 mixed events profiled with families in 0.3 s; the transform check about 33 microseconds per row
+  for a sourcetype's first 1,000 rows, then one family or none.
+- Whole-branch review (fresh reviewer): 1 critical and 3 important fixed with tests that failed first; 4 minors
+  deferred (`docs/decisions/release-7.md`). The Source families field was taken off the Settings page (owner:
+  the issues are reviewed and the parsers adjusted, nothing set by hand).
+- Refactoring assessment: one mechanism detects and parses (`Family.parse`/`recognised`); the metrics section
+  reuses the K2/K3 helpers and the leak check. No consolidation stage is needed.
 

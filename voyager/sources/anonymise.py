@@ -309,7 +309,7 @@ def _parser_metrics(profile, events, add, fits, fence, name_of, shown, banned, n
 
     def src_name(s, c):
         if s.startswith("text: "):
-            return s
+            return s if impl is not None and s[6:] in impl.text_labels else "text: (other)"
         if impl is not None and impl.alias(s) and s not in banned and not _found(f"`{s}`", banned.values, nms):
             return f"`{s}`"
         return name_of(s, c)

@@ -65,6 +65,7 @@ class Windows(Family):
         "ticket_encryption": ["ticketencryptiontype"],
         "object": ["objectname", "objectdn", "sharename"],
     }
+    text_labels = frozenset({f"{s} / {lab}" for s, lab in _CLASSIC if s} | set(_ANY_SECTION))
     _CORE = ("computer", "channel", "target_account", "subject_account", "logon_type", "process")
 
     def text_fields(self, raw, fmt):
@@ -81,9 +82,13 @@ class Windows(Family):
             if not m:
                 continue
             label, v = m.group(1).strip(), m.group(2)
-            canon = _CLASSIC.get((section, label)) or _ANY_SECTION.get(label)
-            if canon:
-                yield f"{section} / {label}" if section else label, canon, v
+            if (section, label) in _CLASSIC:          # the label shown is always the parser's own text
+                yield f"{section} / {label}", _CLASSIC[(section, label)], v
+            elif label in _ANY_SECTION:
+                yield label, _ANY_SECTION[label], v
+
+    def reading_kind(self, label):
+        return "classic sections"
 
     def parse(self, raw, fmt, pairs):
         f, src, unmapped = super().parse(raw, fmt, pairs)

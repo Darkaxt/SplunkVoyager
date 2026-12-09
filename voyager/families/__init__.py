@@ -67,11 +67,14 @@ def bind(profile: dict, bound=None) -> dict:
     return profile
 
 
-def recognises(event: dict) -> bool:
-    """L5: a family parser recognises this event (a transform window counts it as parsed)."""
+def recognises(event: dict, family: str | None = None):
+    """L5: the name of the family parser that recognises this event (only `family` when given), else None."""
     raw = str(event.get("_raw") or "").strip()
     if not raw:
-        return False
+        return None
     fmt = detect_format(raw)
     pairs = fields(raw, fmt)
-    return any(f.recognised(f.parse(raw, fmt, pairs)[0]) for f in FAMILIES)
+    for f in FAMILIES if family is None else [get(family)]:
+        if f is not None and f.recognised(f.parse(raw, fmt, pairs)[0]):
+            return f.name
+    return None

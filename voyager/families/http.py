@@ -23,6 +23,7 @@ class Http(Family):
     version = 1
     fields = ("time", "client_ip", "user", "method", "host", "uri", "query", "status", "bytes_in", "bytes_out",
               "user_agent", "referrer", "action")
+    text_labels = frozenset({"IIS fields", "request line", "combined log"})
     aliases = {
         "time": ["time", "timestamp", "@timestamp", "datetime", "date_time", "time_local"],
         "client_ip": ["c_ip", "clientip", "client_ip", "remote_addr", "remote_ip", "source_ip", "source.ip",

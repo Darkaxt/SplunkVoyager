@@ -40,7 +40,7 @@ DEFAULTS = {
     "coverage_target": 70,      # percent of events a real parser should understand before the shared graph
     "profile_refresh_days": 7,  # the profiler skips sourcetypes profiled more recently
     "shape_key_words": "",      # the owner's extra generic key words for the anonymiser
-    "source_families": "",      # L1: the owner's family per source, "st-0123456789=http st-...=windows"
+    "source_families": "",      # L1 fallback (settings.json only): "st-0123456789=http st-...=windows"
     # analyzers (stage 6)
     "analyzer_path": "",        # a folder of in-house analyzer plugins (*.py), added to the built-in ones
     "field_sourcetypes": [],    # sourcetypes whose Splunk-extracted fields a parser may use (lower case, exact)

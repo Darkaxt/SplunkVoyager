@@ -9,8 +9,7 @@ Windows text), every canonical field with its fill count, value shapes and the k
 mapped, the Windows event IDs present, the templates of the events not recognised, and the parse time. Counts,
 shapes and key names only. Rulings in `docs/decisions/release-7.md`.
 
-- **A wrong family can be corrected** in Settings, *Source families*: `st-0123456789=http` (http, windows or
-  network), space separated.
+- **A wrong or missing family is fixed in the parser**, from the issue's metrics: nothing to set by hand.
 - **Every source is profiled once more** on the next run, whatever "Re-profile a source after" says, so each issue
   gets its metrics as a comment. A later parser version does the same for its sources.
 - **Coverage** counts an event a family parser recognises as parsed.

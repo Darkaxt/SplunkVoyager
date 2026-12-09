@@ -43,16 +43,23 @@ class Family:
     version = 1
     fields: tuple = ()                   # canonical field names, in report order
     aliases: dict = {}                   # canonical -> key names (normalised by norm)
-    text_label = "text"
+    text_labels: frozenset = frozenset()  # the labels text_fields may give (code constants)
 
     def __init__(self):
         self._map = {}
+        self._names = set()
         for canon, names in self.aliases.items():
             for n in names:
                 self._map.setdefault(norm(n), canon)
+                self._names.add(n.lower())
 
     def alias(self, key: str) -> bool:
-        return norm(key) in self._map
+        """The key is one of the parser's alias names as written (any case): public code, shown by name."""
+        return key.lower() in self._names
+
+    def reading_kind(self, label: str) -> str:
+        """The kind of text reading a label belongs to (one line of "Readings")."""
+        return label
 
     def map_key(self, key: str):
         n = norm(key)
@@ -94,10 +101,11 @@ class Family:
         return []
 
 
-def reading(src: dict) -> str:
+def reading(src: dict, fam=None) -> str:
     """How an event was read: `keys`, or the kinds of text reading that filled fields (`keys + text: request
-    line`); a label `section / item` is one kind, `classic sections`."""
-    texts = sorted({"text: classic sections" if " / " in s else s for s in src.values() if s.startswith("text: ")})
+    line`), as the family names them."""
+    kind = fam.reading_kind if fam is not None else (lambda label: label)
+    texts = sorted({"text: " + kind(s[6:]) for s in src.values() if s.startswith("text: ")})
     keys = any(not s.startswith("text: ") for s in src.values())
     return " + ".join((["keys"] if keys else []) + texts) or "nothing"
 
@@ -126,7 +134,7 @@ class Metrics:
         self.events += 1
         if ok:
             self.recognised += 1
-            self.readings[reading(src)] += 1
+            self.readings[reading(src, self.fam)] += 1
             et = self.fam.event_type(f)
             if et is not None:
                 self.types[et] += 1

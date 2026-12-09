@@ -35,6 +35,9 @@ def _spl_hash(spl):
     return hashlib.sha256(spl.strip().encode("utf-8")).hexdigest()
 
 
+FAMILY_PROBE = 1000      # rows of a sourcetype every family parser reads; then only the one that read them, or none
+
+
 class GraphSink:
     """The exporter's window sink for one search (voyager.pull protocol): each page's events are folded into the
     window's facts in memory (one row per relation, never per event) and the window is ingested into graph.db in
@@ -47,6 +50,7 @@ class GraphSink:
         self.window, self.agg, self.per_st, self.parsed = None, {}, Counter(), Counter()
         self.analyzers = [a for a in analyzers.installed().values() if not a.broken]
         self.fields = analyzers.allowlist_setting()
+        self.fam_memo = {}                       # sourcetype -> [rows probed, Counter(family)] | family | False
 
     def done(self, n):
         return self.st.window_done(self.sub, n)
@@ -57,11 +61,35 @@ class GraphSink:
     def rows(self, rows):
         rows = [r for r in rows if isinstance(r, dict)]
         fold_into(self.agg, self.per_st, rows, self.seeds, self.window.get("earliest"))
-        from voyager import families
         from voyager.analyzers import trusted_view
         for r in rows:          # parsed: an analyzer's or a family's parser understood it (P5, L5, coverage)
-            if (self.analyzers and any(self._parses(a, trusted_view(r, self.fields)) for a in self.analyzers))                     or families.recognises(r):
+            if (self.analyzers and any(self._parses(a, trusted_view(r, self.fields)) for a in self.analyzers))                     or self._family(r):
                 self.parsed[str(r.get("sourcetype") or "")] += 1
+
+    def _family(self, r):
+        """L5 at a bounded cost: a sourcetype's first FAMILY_PROBE rows go through every family parser; after
+        them only the family that read the most of them is tried, and a sourcetype none read is not tried again."""
+        from voyager import families
+        st = str(r.get("sourcetype") or "")
+        m = self.fam_memo.get(st)
+        if m is False:
+            return None
+        try:
+            if isinstance(m, str):
+                return families.recognises(r, m)
+            m = self.fam_memo.setdefault(st, [0, Counter()])
+            name = families.recognises(r)
+        except Exception as e:                   # one odd row: not parsed, the window goes on
+            if not getattr(self, "_fam_err", False):
+                self._fam_err = True
+                log(f"  family parsers: a row failed ({type(e).__name__}: {e}); such rows count as not parsed")
+            return None
+        m[0] += 1
+        if name:
+            m[1][name] += 1
+        if m[0] >= FAMILY_PROBE:
+            self.fam_memo[st] = m[1].most_common(1)[0][0] if m[1] else False
+        return name
 
     def _parses(self, a, event):
         try:

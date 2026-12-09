@@ -184,6 +184,30 @@ class MetricsReportTest(unittest.TestCase):
         self.assertIn("text: New Logon / Account Name 1", body)
         self.assertIn("Readings: keys + text: classic sections 2.", body)
 
+    def test_free_section_line_never_in_labels(self):
+        """Review: a raw line that looks like a section heading is data; only the parser's own labels are shown."""
+        raw = ("EventCode=4624\nComputerName=web01.corp.example\nMessage=x\n\nZorvex Qadrant Zeta77:\n"
+               "\tLogon Type:\t3\n\tAccount Name:\tqwertyuser\n")
+        p = Profile()
+        values = {v for _, v in p.add({"_raw": raw, "_time": "2026-12-08T10:00:00Z"})}
+        d = families.bind(p.to_dict(), None)
+        body = anonymised_body("st-0123456789", d, None, values, NAMES, set()).lower()
+        self.assertIn("text: logon type 1", body)
+        self.assertNotIn("zorvex", body)
+        self.assertNotIn("zeta77", body)
+
+    def test_odd_key_with_alias_inside_not_clear(self):
+        """Review: a key that only normalises to an alias (`Acme-Corp[user]`) follows K2, not the alias rule."""
+        evs = [{"_raw": json.dumps({"Zorblax-Corp[user]": f"u{i}", "uri": "/a", "method": "GET"}),
+                "_time": "2026-12-08T10:00:00Z"} for i in range(3)]
+        p, values = Profile(), set()
+        for e in evs:
+            values.update(v for _, v in p.add(e))
+        d = families.bind(p.to_dict(), None)
+        self.assertEqual(d["family"]["name"], "http")
+        body = anonymised_body("st-0123456789", d, None, values, NAMES, set()).lower()
+        self.assertNotIn("zorblax", body)
+
     def test_request_line_source_named(self):
         body, _ = self.body("http_combined.log")
         self.assertIn("text: request line", body)
@@ -285,6 +309,36 @@ class CoverageTest(unittest.TestCase):
             finally:
                 con.close()
         self.assertEqual(summary["parsed_sourcetypes"], {"acme:web": 1})
+
+    def test_family_check_failure_does_not_lose_the_window(self):
+        from voyager import transform_job as tj
+        from unittest import mock
+        sink = tj.GraphSink.__new__(tj.GraphSink)
+        sink.analyzers, sink.fields, sink.seeds = [], set(), ["203.0.113.40"]
+        sink.window, sink.agg, sink.per_st = {"earliest": 0}, {}, __import__("collections").Counter()
+        sink.parsed, sink.fam_memo = __import__("collections").Counter(), {}
+        with mock.patch.object(families, "recognises", side_effect=ValueError("bad row")):
+            sink.rows([{"_raw": "x 203.0.113.40", "sourcetype": "acme:web", "_time": "2026-12-08T10:00:02+00:00"}])
+        self.assertEqual(sink.parsed, {})
+
+    def test_family_check_bounded_per_sourcetype(self):
+        """Review (CPU): a sourcetype no family read in its first rows is not checked again; one that a family
+        read is checked with that family only."""
+        from voyager import transform_job as tj
+        from unittest import mock
+        sink = tj.GraphSink.__new__(tj.GraphSink)
+        sink.analyzers, sink.fields, sink.seeds = [], set(), []
+        sink.window, sink.agg, sink.per_st = {"earliest": 0}, {}, __import__("collections").Counter()
+        sink.parsed, sink.fam_memo = __import__("collections").Counter(), {}
+        other = [{"_raw": f"widget {i} spun", "sourcetype": "acme:widget"} for i in range(tj.FAMILY_PROBE + 50)]
+        web = [{"_raw": events("http_combined.log")[0]["_raw"], "sourcetype": "acme:web"}] * (tj.FAMILY_PROBE + 50)
+        calls = []
+        real = families.recognises
+        with mock.patch.object(families, "recognises", side_effect=lambda e, fam=None: calls.append(fam) or real(e, fam)):
+            sink.rows(other + web)
+        self.assertEqual(calls.count(None), 2 * tj.FAMILY_PROBE)
+        self.assertEqual(calls.count("http"), 50)
+        self.assertEqual(sink.parsed, {"acme:web": tj.FAMILY_PROBE + 50})
 
 
 if __name__ == "__main__":

@@ -134,7 +134,7 @@ class SettingsRoutesTest(unittest.TestCase):
         self.assertIn("Source reporting", page)
         self.assertNotIn("reviewed", page)                  # there is no review step: say what posting does
         self.assertIn("every pending report is posted", page)
-        self.assertIn('id="sr-families"', page)
+        self.assertNotIn('id="sr-families"', page)       # parsers are fixed from the metrics, not by the owner
         c.post("/api/settings/secret", json={"name": "github_token", "value": ""})       # empty clears
         self.assertEqual(c.get("/api/settings").get_json()["secrets"]["github_token"], False)
         self.assertEqual(c.post("/api/settings/secret", json={"name": "other", "value": "x"}).status_code, 400)
