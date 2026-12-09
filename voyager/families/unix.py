@@ -1,15 +1,183 @@
-"""Linux and Unix host logs: sshd, PAM, sudo and su, logind, sssd, auditd records, host agents (V4). Stage 10.2: to be implemented."""
+"""V4: Linux and Unix authentication, scheduled jobs, audit and host-agent logs."""
 from __future__ import annotations
 
-from voyager.families.base import Family
+import re
+from ipaddress import ip_address
+
+from voyager.families.base import Family, unwrap
+
+_HOST_PROGRAMS = frozenset({"sshd", "sshd-session", "sudo", "su", "cron", "crond", "systemd-logind", "sssd",
+                            "sssd_be", "sssd_pam", "sssd_nss", "auditd", "hostd", "vpxa", "vmkernel", "vobd"})
+_ACTIONS = {"accepted": "accepted", "authenticated": "accepted", "success": "accepted", "yes": "accepted",
+            "failed": "failed", "failure": "failed", "denied": "failed", "no": "failed", "opened": "opened",
+            "closed": "closed", "command": "command", "changed": "changed", "updated": "changed"}
+_LEVEL = r"(?:TRACE|DEBUG|INFO|NOTICE|WARN(?:ING)?|ERR(?:OR)?|SEVERE|FATAL|CRITICAL)"
+_APP = re.compile(rf"^(?:\S+T\d\S*\s+)?(?:\[{_LEVEL}\]|{_LEVEL})(?:\s|[:|])", re.I)
+_APP_KEYS = frozenset({"level", "severity", "logger", "log.level"})
+
+_USER = r"([^\s():;]+)"
+_SSH_AUTH = re.compile(rf"^(Accepted|Failed) \S+ for (?:invalid user )?{_USER} from (\S+) port (\d+)", re.I)
+_SSH_SESSION = re.compile(rf"^Starting session: (command|shell|subsystem)(?: '([^'\n]+)')? for {_USER} from (\S+) port (\d+)")
+_SSH_CLOSED = re.compile(rf"^Connection closed by (?:(?:authenticating|invalid) user )?{_USER} (\S+) port (\d+)")
+_PAM = re.compile(rf"^pam_[\w]+\(([^:\s)]+):[^)]+\): session (opened|closed) for user {_USER}(?:\(uid=(\d+)\))?")
+_PAM_FAILURE = re.compile(r"^pam_[\w]+\(([^:\s)]+):[^)]+\): authentication failure\b")
+_SUDO = re.compile(r"^([^\s:;]+) *:(?:[^;\n]*;)* *COMMAND=([^\n]+)")
+_CRON = re.compile(r"^\(([^)\s]+)\) CMD \(([^\n]*)\)$")
+_LOGIND = re.compile(r"^New session \S+ of user ([^\s]+)\.$", re.I)
+_USER_PID = re.compile(rf"^User {_USER} is on pid \d+\b", re.I)
+_AUDIT = re.compile(r"^(?:node=(\S+) )?type=([A-Z][A-Z0-9_]+) +msg=audit\((\d+(?:\.\d+)?):\d+\):\s*")
+_KV = re.compile(r'''(?<!\S)([A-Za-z_][\w-]*)=(?:"([^"\n]*)"|'([^'\n]*)'|([^\s]+))''')
+_PLAIN_USER = re.compile(rf"\b(?:Authenticated|Accepted|Failed) user {_USER}", re.I)
+_FROM = re.compile(r"\bfrom (\S+)(?: port (\d+))?", re.I)
+_HOST_ACTION = re.compile(r"\b(authenticated|accepted|failed|denied|opened|closed|changed|updated)\b", re.I)
+
+
+def _pairs(s):
+    for key, double, single, bare in _KV.findall(s):
+        yield key.lower(), double or single or bare
+
+
+def _address(value):
+    try:
+        return str(ip_address(value))
+    except ValueError:
+        return None
 
 
 class Unix(Family):
     name = "unix"
     version = 1
-    fields = ("time", "host", "program", "pid", "user", "src_ip", "src_port", "action", "command", "process", "audit_type", "uid")
-    aliases: dict = {}
+    fields = ("time", "host", "program", "pid", "user", "src_ip", "src_port", "action", "command", "process",
+              "audit_type", "uid")
+    aliases = {
+        "time": ["time", "timestamp", "@timestamp"],
+        "host": ["host", "hostname", "syslog.host"],
+        "program": ["program", "syslog.program"],
+        "pid": ["pid"],
+        "user": ["username", "user.name"],
+        "src_ip": ["src_ip", "source.ip"],
+        "src_port": ["src_port", "source.port"],
+        "action": ["action", "event.action"],
+        "command": ["command_line", "process.command_line"],
+        "process": ["process.name", "process.executable"],
+    }
     envelope_fields = {"time": "time", "host": "host", "program": "program", "pid": "pid"}
+    text_labels = frozenset({"sshd", "PAM", "sudo", "cron", "logind", "host agent", "auditd"})
+
+    def parse(self, raw, fmt, pairs):
+        payload, _, payload_pairs, head = unwrap(raw, fmt, pairs)
+        if _APP.match(payload) or any(k.lower() in _APP_KEYS for k, _ in payload_pairs):
+            return {}, {}, []
+        f, src, unmapped = super().parse(raw, fmt, pairs)
+        if head and head.get("program") and src.get("program", "").startswith("text:"):
+            f["program"], src["program"] = head["program"], "text: envelope"
+        program = f.get("program", "").lower()
+        if program in _HOST_PROGRAMS and "audit_type" not in f:
+            # Plain account and address readings need the host program as context.
+            for k, v in self._host_fields(payload):
+                if v and k not in f:
+                    f[k], src[k] = v, "text: host agent"
+        if "src_ip" in f:
+            address = _address(f["src_ip"])
+            if address:
+                f["src_ip"] = address
+            else:
+                del f["src_ip"], src["src_ip"]
+        if "action" in f:
+            action = _ACTIONS.get(f["action"].lower())
+            if action:
+                f["action"] = action
+            else:
+                del f["action"], src["action"]
+        return f, src, unmapped
+
+    @staticmethod
+    def _host_fields(raw):
+        if "=" in raw:
+            for k, v in _pairs(raw):
+                if k in ("user", "ruser", "acct") and v not in ("", "-", "?", "none", "null"):
+                    yield "user", v
+                elif k in ("rhost", "addr") and v:
+                    yield "src_ip", v
+        if m := _PLAIN_USER.search(raw):
+            yield "user", m[1]
+        if m := _FROM.search(raw):
+            yield "src_ip", m[1]
+            yield "src_port", m[2]
+        if m := _HOST_ACTION.search(raw):
+            yield "action", m[1]
+
+    def text_fields(self, raw, fmt):
+        if fmt not in ("text", "syslog", "kv"):
+            return
+        if m := _AUDIT.match(raw):
+            yield from self._audit(raw, m)
+            return
+        if m := _SSH_AUTH.match(raw):
+            label, program = "sshd", "sshd"
+            values = zip(("action", "user", "src_ip", "src_port"), m.groups())
+        elif m := _SSH_SESSION.match(raw):
+            label, program = "sshd", "sshd"
+            kind, command, user, ip, port = m.groups()
+            values = zip(("action", "command", "user", "src_ip", "src_port"),
+                         ("command" if kind == "command" else "opened", command, user, ip, port))
+        elif m := _SSH_CLOSED.match(raw):
+            label, program = "sshd", "sshd"
+            values = [("action", "closed"), *zip(("user", "src_ip", "src_port"), m.groups())]
+        elif m := _PAM.match(raw):
+            label, program = "PAM", m[1]
+            values = zip(("action", "user", "uid"), m.groups()[1:])
+        elif m := _PAM_FAILURE.match(raw):
+            label, program, values = "PAM", m[1], [("action", "failed")]
+        elif m := _SUDO.match(raw):
+            label, program = "sudo", "sudo"
+            values = [("action", "command"), ("user", m[1]), ("command", m[2])]
+        elif m := _CRON.match(raw):
+            label, program = "cron", "cron"
+            values = [("action", "command"), ("user", m[1]), ("command", m[2])]
+        elif m := _LOGIND.match(raw):
+            label, program, values = "logind", "systemd-logind", [("action", "opened"), ("user", m[1])]
+        elif m := _USER_PID.match(raw):
+            label, program, values = "host agent", "", [("user", m[1])]
+        else:
+            return
+        # Supply a program for distinctive bare payloads, but preserve an explicit header.
+        if program:
+            yield label, "program", program
+        for k, v in values:
+            if v:
+                yield label, k, v
+
+    @staticmethod
+    def _audit(raw, match):
+        host, audit_type, when = match.groups()
+        pairs = dict(_pairs(raw[match.end():]))
+        if "msg" in pairs:
+            pairs.update(_pairs(pairs["msg"]))
+        for k, v in (("host", host), ("audit_type", audit_type), ("time", when), ("pid", pairs.get("pid")),
+                     ("uid", pairs.get("uid") or pairs.get("auid")), ("user", pairs.get("acct")),
+                     ("process", pairs.get("exe") or pairs.get("comm")), ("command", pairs.get("cmd")),
+                     ("src_ip", pairs.get("addr")), ("action", pairs.get("res"))):
+            if v and v != "?":
+                yield "auditd", k, v
 
     def recognised(self, f):
-        return False
+        return bool(f.get("audit_type") or (f.get("program", "").lower() in _HOST_PROGRAMS
+                    and any(k in f for k in ("user", "src_ip", "action", "command"))))
+
+    def event_type(self, f):
+        return f.get("audit_type") or f.get("action")
+
+    def facts(self, f):
+        user, ip, host = f.get("user"), f.get("src_ip"), f.get("host")
+        if not user:
+            return []
+        out = []
+        if f.get("action") in ("accepted", "opened"):
+            if host:
+                out.append(("account", user, "logged-on-to", "host", host.lower()))
+            if ip:
+                out.append(("ip", ip, "logged-on-as", "account", user))
+        if f.get("command") and host:
+            out.append(("account", user, "ran-command-on", "host", host.lower()))
+        return out
