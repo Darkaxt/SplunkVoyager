@@ -291,6 +291,7 @@ Settings page are the usual way.
 | `VOYAGER_PORT` | 8080 | the port run.py listens on |
 | `VOYAGER_DEBUG` |  | 1 runs the web app in Flask debug mode |
 | `SECRET_KEY` |  | the web app's session key; a random one per start when unset |
+| `VOYAGER_SETTINGS` |  | the settings file (default `data/settings.json`); the tests point it at a temporary one |
 | `VOYAGER_CHILD` |  | set to 1 by run.py's supervisor for the server process it restarts after updates |
 | `SPLUNKVOYAGER_DEBUG` | false | true logs every Splunk request and answer (run.py --debug sets it) |
 | `SPLUNKVOYAGER_STANDALONE` | false | true runs the terminal monitor without the web app |

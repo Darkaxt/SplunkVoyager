@@ -84,3 +84,15 @@ class SettingsFileTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class IsolationTest(unittest.TestCase):
+    def test_tests_and_their_subprocesses_never_read_the_real_settings(self):
+        import subprocess
+        from voyager import voyager_settings
+        real = (ROOT / "data" / "settings.json").resolve()
+        r = subprocess.run([sys.executable, "-B", "-c", "from voyager import voyager_settings as v; print(v.SETTINGS_PATH)"],
+                           capture_output=True, text=True, cwd=ROOT)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotEqual(Path(r.stdout.strip()).resolve(), real)
+        self.assertNotEqual(Path(voyager_settings.SETTINGS_PATH).resolve(), real)

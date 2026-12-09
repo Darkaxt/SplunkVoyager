@@ -19,7 +19,6 @@ from urllib.parse import urlsplit
 from voyager import common
 
 HERE = Path(__file__).resolve().parents[1]          # the repository root
-SETTINGS_PATH = HERE / "data" / "settings.json"
 
 DEFAULTS = {
     "instances": [],            # [{"name", "base", "locale", "app"}]
@@ -59,6 +58,7 @@ ENV = {
     "VOYAGER_PORT": ("8080", "the port run.py listens on"),
     "VOYAGER_DEBUG": (None, "1 runs the web app in Flask debug mode"),
     "SECRET_KEY": (None, "the web app's session key; a random one per start when unset"),
+    "VOYAGER_SETTINGS": (None, "the settings file (default data/settings.json); the tests point it at a temporary one"),
     "VOYAGER_CHILD": (None, "set to 1 by run.py's supervisor for the server process it restarts after updates"),
     "SPLUNKVOYAGER_DEBUG": ("false", "true logs every Splunk request and answer (run.py --debug sets it)"),
     "SPLUNKVOYAGER_STANDALONE": ("false", "true runs the terminal monitor without the web app"),
@@ -73,6 +73,9 @@ def env(name):
     """An environment variable Voyager reads, or its default; a name not in ENV is a bug (KeyError)."""
     default = ENV[name][0]
     return os.environ.get(name, default)
+
+
+SETTINGS_PATH = Path(env("VOYAGER_SETTINGS")) if env("VOYAGER_SETTINGS") else HERE / "data" / "settings.json"
 _current = contextvars.ContextVar("voyager_splunk_instance", default=None)
 
 
