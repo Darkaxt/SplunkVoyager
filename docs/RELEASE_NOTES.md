@@ -12,7 +12,8 @@ export part, merged request file or event dump is written any more.
 Nothing is required. Investigations made before this release open, list, re-analyse and remove as before: their
 part files, merged requests and `auth_events.jsonl` are read where they are and never rewritten. A finished
 entity-mapper pull of an earlier version is read into the new store once, the first time the graph or the
-authentication analysis needs it. An unfinished one is pulled again, newest first.
+authentication analysis needs it. An unfinished one keeps the windows it has and is finished the way it was
+started, then read in the same way.
 
 ### Changed
 

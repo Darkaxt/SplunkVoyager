@@ -351,7 +351,7 @@ of the active stage is in `docs/plans/`.
 | 4 | COMPLETE (2026-12-08) | Q1-Q7, U1 (Stage 4 scope) | 0 | 1 (U1 versions of investigation and job JSON, Stage 5, carried from Stage 3) | **Release 2.1**, **Release 3**; see "Stage 4 evidence" below |
 | 4.1 | COMPLETE (2026-12-09) | N1-N6 | 0 | 1 (U1 versions of investigation and job JSON, Stage 5, carried) | **Release 3.1**; see "Stage 4.1 evidence" below |
 | 4.2 | COMPLETE (2026-12-09) | X1-X7 | 0 | 1 (U1 versions of investigation and job JSON, Stage 5, carried) | **Release 3.2**; see "Stage 4.2 evidence" below |
-| 4.3 | ACTIVE (2026-12-09) | | | | Plan: `docs/plans/2026-12-09-stage4.3-no-dumps.md` |
+| 4.3 | COMPLETE (2026-12-09) | W0-W8, U1 | 0 | 1 (U1 versions of investigation and job JSON, Stage 5, carried) | **Release 4**; see "Stage 4.3 evidence" below |
 | 5 | planned | | | | |
 | 6 | planned | | | | |
 | 7 | planned | | | | |
@@ -621,3 +621,40 @@ leak, the CRLF log tail, cached manifest counts, polling only while visible, and
 - Full suite (pipeline gate) after the review fix: 364 passed, 1313 subtests. Real `data/` unchanged before and after.
 - Refactoring assessment: CSV writing is gone from every production module; the one remaining reader per format
   sits beside its writer. No consolidation stage is needed.
+
+### Stage 4.3 evidence (Release 4, 2026-12-09)
+
+Plan: `docs/plans/2026-12-09-stage4.3-no-dumps.md`; its rulings are listed in the Release 4 report.
+- W0-W1: `voyager/pull.py` (WindowSink: what a window keeps and its completion in one SQLite transaction) and the
+  exporter's sink seam, newest first by default (`--oldest-first` for a hand export). `tests/test_pull.py`: newest
+  window first, a run killed after a commit does not fetch or count that window again, one killed mid-window rolls
+  back and fetches it again, a failing sink still cancels the Splunk job (quota).
+- W2: network runs are `network_feed.py stream` into `stream.db`, analysed per window and rebuilt while windows run.
+  `tests/test_network_stream.py`: findings and attack map equal the batch path on the fixtures, no `export/` and no
+  `requests.jsonl(.gz)`, an aborted window keeps nothing, the same group in several windows is merged, findings are
+  shown while a later window is held, an attacking source's "related crawling" is kept whether its window came
+  before or after the attack's, and a run made before this stage is still re-analysed from its export.
+- W3-W4: entity mapper, pivot graph and auth analysis from `entities/mapper.db`. `tests/test_mapper_stream.py`
+  and the one-off oracle (pre-4.3 code at 3e4ddd3 against this stage, on the legacy fixture and on its stream
+  copy): graph nodes, edges and sample counts equal; auth events, stats and analysis equal. No
+  `auth_events.jsonl`; the attack map reads `mapper.db`.
+- W5: transforms and the source profiler read the stream in-process (`tests/test_transform_job.py`,
+  `tests/test_sources_profiler.py`). "Analyse log structure" profiles a 4.3 pull from the raw events it kept of
+  each shape (`tests/test_sources_saved.py::test_saved_events_stage43`).
+- W6: what is kept is stated in the README and the release notes. *Re-analyse* of a 4.3 network run rebuilds from
+  `stream.db` without querying Splunk; *Search again* queries Splunk from the run's provenance (search, field
+  names, range, window size) as a new run (`tests/test_network_stream.py::WorkbenchTest`).
+- W7: measured on the N6-sized 200,000-event replay through the mocked Splunk, Release 3.2 against this stage.
+  Network run: 434.8 MB to 21.8 MB on disk, peak 1,284 MB to 179 MB, 209 s to 27 s, same 20 attack sources.
+  Entity mapper (pull, auth analysis, graph build): folder 285.8 MB to 277.4 MB, auth analysis peak 519 MB to
+  387 MB, time 72.5 s to 97.3 s (the extraction moved from the graph build into the pull). The first measurement
+  of this stage found `mapper.db` at 345 MB and the auth analysis at 774 MB: fixed by compressed time-sorted
+  blocks of authentication events and shared strings on read (`tests/test_mapper_compact.py`, RED then GREEN).
+- W8/U1: `tests/test_no_dumps.py`: a Release 3.2 investigation (part files, `auth_events.jsonl`, a network run
+  with its export) opens, lists, re-analyses from its export and keeps its files unchanged; removing a value, the
+  entity mapping or a run removes what the new stores kept.
+- Whole-branch review (fresh Opus reviewer): With fixes. C1 and I1-I4 fixed with RED then GREEN tests, plus *Search again* (W6) and the sampled-profile note; 7 minor findings deferred and listed in the release report.
+- Full suite (pipeline gate): 400 passed, 1313 subtests passed in 365 s.
+- Refactoring assessment: the batch network path (`merge`, `analyse`) and the part-file readers stay only for
+  older investigations and hand exports, each beside its stream counterpart; one store per consumer (`stream.db`,
+  `mapper.db`, `graph.db`) owns its windows. No consolidation stage is needed.
