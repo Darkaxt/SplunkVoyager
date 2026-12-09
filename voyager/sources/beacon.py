@@ -12,7 +12,7 @@ from voyager.sources.github import PostError
 
 MARKER = "<!-- splunktego:beacon -->"
 TITLE = "Splunktego beacon"
-BAR = 0.5                                       # V7: a source is read when its family recognises half its events
+BAR = 0.8                 # V7: a source is read when its family recognises 80% of its events (owner, 2026-12-09)
 _ROOT = Path(__file__).resolve().parents[2]
 _cpu = {}                                       # the app's CPU seconds at the last beacon, for the average since
 
@@ -57,7 +57,7 @@ def resources(data_dir) -> dict:
 
 
 def coverage(store) -> dict:
-    """V7 per source: read (its family recognises at least half the events), under the bar, no family, or a
+    """V7 per source: read (its family recognises at least 80% of the events), under the bar, no family, or a
     profile without parser metrics (made by a run older than Release 7)."""
     import json
     out = {"read": 0, "under": [], "no_family": [], "no_metrics": 0}

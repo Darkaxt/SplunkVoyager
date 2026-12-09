@@ -56,6 +56,7 @@ class BeaconTest(_MockGitHub):
     def test_body_reports_areas_and_coverage_without_names(self):
         read = self.profile(REAL, fam("http", 100, 90))
         under = self.profile("b", fam("app", 100, 20))
+        near = self.profile("e", fam("unix", 100, 70))                   # V7: the bar is 80%, not detection's 50%
         none = self.profile("c", {"family": {"name": None, "scores": []}, "families": {"app": {"events": 10}}})
         self.profile("d", {})                                            # before Release 7: no parser metrics
         self.st.set_status(self.st.outbox()[0]["id"], "blocked", "leak check")
@@ -64,7 +65,8 @@ class BeaconTest(_MockGitHub):
                                session=True, stale_parsers=False)
         body = beacon.render(snap)
         self.assertTrue(body.startswith(beacon.MARKER))
-        self.assertIn("4 profiled: 1 read", body)
+        self.assertIn("5 profiled: 1 read (at least 80% of events recognised), 2 under that", body)
+        self.assertIn(f"`{near}` (unix 70%)", body)
         self.assertIn(f"`{under}` (app 20%)", body)
         self.assertIn(f"`{none}`", body)
         self.assertNotIn(f"`{read}`", body)                              # read sources are only counted

@@ -444,10 +444,12 @@ XML; syslog relays that wrap any of these; two CSV exports; one source with no e
   component, thread or message. The family is the last one tried for the choice: when another family reads at
   least as many events, the other one is chosen (a web server's error log is http if http reads it).
 - **V7** Every reported source accounted for. After the next automatic profile run (M1/M2), each source issue's
-  latest metrics show a family that recognises at least 50% of its events, or the issue says why none can (no
+  latest metrics show a family that recognises at least 80% of its events, or the issue says why none can (no
   events; no structure a parser can use, with the templates as the evidence). An issue whose source is read is
   labelled with its family (M3); one that cannot be is answered with the reason. The issues are reviewed against
-  their metrics and the parsers fixed from them until this holds.
+  their metrics and the parsers fixed from them until this holds. (Owner, 2026-12-09: "normally the tendency is
+  towards 80%"; the bar was 50%. Family detection keeps its 50% threshold: it only chooses which parser reads a
+  source, so a source read 50-79% keeps its family label and counts as under the bar.)
 - **V8** Integration: family facts in graph.db (the L2 deferral). A transform window adds the facts of every event a
   family recognises, with the family as parser and its version, the event's redacted excerpt and time, folded like
   the other facts (one row per relation). Kinds outside graph.db's are mapped: service to account, object to file;

@@ -14,7 +14,7 @@
 - **The beacon.** While posting is on, Voyager keeps one issue in the reporting repository, "Splunktego beacon",
   and rewrites it five minutes after start and then every hour: its memory and average CPU, the job processes it
   runs, the machine's free RAM and disk, the Splunk session, the profiler's and the poster's last runs, the outbox,
-  and how many sourcetypes the parsers read (the ones under the bar by pseudonym). Only numbers, fixed words and
+  and how many sourcetypes the parsers read, at least 80% of their events (the ones under that by pseudonym). Only numbers, fixed words and
   pseudonyms are sent: no source names, paths, hosts or error texts.
 
 ### Do this after updating
