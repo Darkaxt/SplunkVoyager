@@ -19,6 +19,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tests"))
 
 import network_feed  # noqa: E402
+from voyager.network import runner  # noqa: E402  (the analysis run: its memory plan and analyser processes)
 import exportfiles  # noqa: E402
 
 
@@ -736,7 +737,7 @@ class EndToEndTest(unittest.TestCase):
         with unittest.mock.patch.dict(os.environ, {"VOYAGER_ANALYSIS_MEMORY_GB": str(size * 15 / 3.5 / 2**30)}):
             network_feed.analyse(d / "requests.jsonl", d / "sliced.json")
             single = d / "single.json"
-            with unittest.mock.patch.object(network_feed, "MATCHED_FACTOR", 0.001):
+            with unittest.mock.patch.object(runner, "MATCHED_FACTOR", 0.001):
                 network_feed.analyse(d / "requests.jsonl", single, low_memory=True)
         self.assertEqual(json.loads((d / "sliced.mode.json").read_text())["slices"], 4)
         self.assertNotIn("slices", json.loads((d / "single.mode.json").read_text()))
@@ -772,9 +773,9 @@ class EndToEndTest(unittest.TestCase):
             return r
         err = io.StringIO()
         with unittest.mock.patch.dict(os.environ, {"VOYAGER_ANALYSIS_MEMORY_GB": "1", "VOYAGER_ANALYSIS_WORKERS": "4"}), \
-                unittest.mock.patch.object(network_feed, "MATCHED_FACTOR", int(2**30 * 6.5 / size)), \
-                unittest.mock.patch.object(network_feed, "_mem", mem), \
-                unittest.mock.patch.object(network_feed, "_analyse_once", slow), contextlib.redirect_stderr(err):
+                unittest.mock.patch.object(runner, "MATCHED_FACTOR", int(2**30 * 6.5 / size)), \
+                unittest.mock.patch.object(runner, "_mem", mem), \
+                unittest.mock.patch.object(runner, "_analyse_once", slow), contextlib.redirect_stderr(err):
             network_feed.analyse(d / "requests.jsonl", d / "parallel.json", low_memory=True)
         log = err.getvalue()
         self.assertTrue(re.search(r"; [3-4] running", log), "\n".join(l for l in log.splitlines() if not l.startswith("[slice")))
