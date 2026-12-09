@@ -1,0 +1,104 @@
+"""Stage 4.2 (X1): Voyager's workbooks hold every value as text, whole, never as a formula."""
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+from unittest import mock
+
+import openpyxl
+
+from voyager import xlsx
+
+FORMULAS = ['=HYPERLINK("http://x.example","y")', "+1", "-1+2", "@SUM(A1)", "=1+1", "\t=cmd"]
+ODD = ["a\x00b", "esc\x1b[0m", "bell\x07", "lone \ud800 surrogate", "_x0041_", "x_x00e9_y", "tab\tnl\ncr\r", "é漢🙂"]
+
+
+def read(path):
+    wb = openpyxl.load_workbook(path)
+    return {ws.title: [[c.value for c in row] for row in ws.iter_rows()] for ws in wb.worksheets}, wb
+
+
+class WriterTest(unittest.TestCase):
+    def setUp(self):
+        self.d = tempfile.TemporaryDirectory()
+        self.p = Path(self.d.name) / "out.xlsx"
+
+    def tearDown(self):
+        self.d.cleanup()
+
+    def test_formula_looking_values_stay_text(self):
+        xlsx.write_xlsx(self.p, [("Values", ["v"], [[v] for v in FORMULAS])])
+        sheets, wb = read(self.p)
+        self.assertEqual([r[0] for r in sheets["Values"][1:]], FORMULAS)
+        for row in wb["Values"].iter_rows(min_row=2):
+            self.assertEqual(row[0].data_type, "s")
+        with zipfile.ZipFile(self.p) as z:
+            xml = z.read("xl/worksheets/sheet1.xml").decode()
+        self.assertNotIn("<f>", xml)
+        self.assertNotIn("<f ", xml)
+
+    def test_odd_characters_round_trip(self):
+        xlsx.write_xlsx(self.p, [("Values", ["v"], [[v] for v in ODD])])
+        got = [r[0] for r in read(self.p)[0]["Values"][1:]]
+        # openpyxl reads Excel's _xHHHH_ escapes back as text; decode them as Excel does
+        self.assertEqual([xlsx.unescape(v) for v in got], ODD)
+
+    def test_long_value_kept_whole(self):
+        long = "".join(chr(65 + i % 26) for i in range(1000)) + "END"
+        with mock.patch.object(xlsx, "MAX_CELL", 100):
+            r = xlsx.write_xlsx(self.p, [("Values", ["id", "v"], [[1, "short"], [2, long]])])
+        self.assertEqual(r["long_values"], 1)
+        sheets = read(self.p)[0]
+        cell = sheets["Values"][2][1]
+        self.assertLessEqual(len(cell), 100)
+        self.assertIn("Long values", cell)
+        self.assertEqual(sheets["Long values"][0], ["value", "part", "text"])
+        parts = [row for row in sheets["Long values"][1:] if row[0] == "L1"]
+        self.assertEqual("".join(row[2] for row in sorted(parts, key=lambda r: r[1])), long)
+
+    def test_rows_continue_on_next_sheet(self):
+        with mock.patch.object(xlsx, "MAX_ROWS", 4):            # header + 3 rows per sheet
+            r = xlsx.write_xlsx(self.p, [("Events", ["n"], [[i] for i in range(8)])])
+        sheets = read(self.p)[0]
+        self.assertEqual(r["sheets"], ["Events", "Events (2)", "Events (3)"])
+        self.assertEqual(r["rows"], 8)
+        got = []
+        for name in r["sheets"]:
+            self.assertEqual(sheets[name][0], ["n"])
+            got += [row[0] for row in sheets[name][1:]]
+        self.assertEqual(got, list(range(8)))
+
+    def test_types(self):
+        xlsx.write_xlsx(self.p, [("T", ["a", "b", "c", "d", "e", "f", "g"],
+                                  [[1, 2.5, True, None, 1234567890123456789, float("nan"), {"k": 1}]])])
+        row = read(self.p)[0]["T"][1]
+        self.assertEqual(row[:4], [1, 2.5, True, None])
+        self.assertEqual(row[4], "1234567890123456789")
+        self.assertEqual(row[5], "nan")
+        self.assertEqual(row[6], "{'k': 1}")
+
+    def test_sheet_names_made_valid_and_unique(self):
+        r = xlsx.write_xlsx(self.p, [("a/b:c*d?e[f]g\\h and a long tail past thirty-one", ["x"], [[1]]),
+                                     ("a/b:c*d?e[f]g\\h and a long tail past thirty-one", ["x"], [[2]])])
+        self.assertEqual(len(set(r["sheets"])), 2)
+        for n in r["sheets"]:
+            self.assertLessEqual(len(n), 31)
+            self.assertFalse(set(n) & set("[]:*?/\\"))
+        self.assertEqual(set(read(self.p)[0]), set(r["sheets"]))
+
+    def test_streams_rows(self):
+        """A generator of rows is consumed once, never listed: memory does not grow with rows."""
+        seen = []
+
+        def gen():
+            for i in range(5000):
+                seen.append(i)
+                yield [i, "x" * 10]
+        xlsx.write_xlsx(self.p, [("S", ["i", "x"], gen())])
+        self.assertEqual(len(seen), 5000)
+        self.assertEqual(read(self.p)[0]["S"][-1], [4999, "x" * 10])
+        self.assertFalse(list(Path(self.d.name).glob("*.tmp")))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -242,6 +242,32 @@ Display paging, collapsed values and "show all" are fine as long as every item s
   200,000-event synthetic dump peaks at most 10% above Release 3's on the same dump. *Accept (N1-N6):* for each cap, a test with more items
   than the old cap shows the item past it in the report; full suite green.
 
+### X: Excel workbooks instead of CSV (owner, 2026-12-09)
+Owner: "don't use csv and instead export to xlsx directly". A CSV opened in Excel runs a logged value such as
+`=HYPERLINK(...)` as a formula; a workbook written as text cannot. Voyager writes no CSV any more; files people open
+are `.xlsx`. Reading CSV stays where it is input (Splunk responses, CSV-shaped log lines, older exports and
+investigations, U1).
+- **X1** One writer, `voyager/xlsx.py`, standard library only, streaming (rows go straight into the zip; memory does
+  not grow with rows). Every string is stored as text, never a formula. Characters XML cannot hold are written as
+  Excel's `_xHHHH_` escapes (a literal `_xHHHH_` is escaped too), so every character survives. Nothing is cut: a
+  value over Excel's 32,767-character cell limit shows its start and continues whole in a "Long values" sheet; past
+  Excel's 1,048,576 rows a sheet continues in "<name> (2)" with its header. Header row bold and frozen.
+- **X2** Authentication analysis writes `entities/auth_events.xlsx` instead of `auth_events.csv`. The attack map
+  reads the events from `entities/auth_events.jsonl` (a data file, not opened by people), or from an older
+  investigation's `auth_events.csv`.
+- **X3** Pivot graph writes `<graph>_entities.xlsx` instead of `_entities.csv`.
+- **X4** The investigation page links the workbooks ("All entities (Excel)", "Auth events (Excel)"), and an older
+  investigation's CSVs while they exist; the files route serves `.xlsx` as a download; removing or resetting mapped
+  values removes the new and the old files.
+- **X5** Query results: "Export CSV" is gone; "Export XLSX" uses the X1 writer. Unused CSV code in the page scripts
+  is removed.
+- **X6** Attack map SQL console: "Excel" downloads every row of the query (not only the rows shown), through X1.
+- **X7** `splunk_export.py` writes JSONL only (`-f jsonl`, the default); the app already used only JSONL. Older
+  CSV exports stay readable.
+*Accept (X1-X7):* a value starting with `=` reads back from the workbook as that text with no formula; an XML-illegal
+character and a literal `_x0041_` read back unchanged; a value over the cell limit and a sheet over the row limit
+(limits lowered in the test) keep every character and row; no production code writes CSV; full suite green.
+
 ### T: tests and UX
 - **T1** `tests/test_voyager.py` is split per module. New tests cover `findings_worker`, the attack-map
   routes and the SQL console, `splunk_export` time parsing and SPL building, and `payload_assessor`.
@@ -261,6 +287,7 @@ One ACTIVE stage at a time. Full suite at each stage's closure, plus a review ag
 | 3 | Splunktego canvas | G1-G8, U1 | **Release 2** |
 | 4 | Source reporting | Q1-Q7, U1 | **Release 2.1** (Q2, Q3, Q7), **Release 3** |
 | 4.1 | No count caps in reports (owner, 2026-12-08) | N1-N6 | **Release 3.1** |
+| 4.2 | Excel workbooks instead of CSV (owner, 2026-12-09) | X1-X7 | **Release 3.2** |
 | 5 | Package structure and shared helpers | A1-A4, A6, A7, U1 | |
 | 6 | Parser and analyzer plugin layer | P1-P5, U1 | |
 | 7 | Streaming engine for everything | H3-H6, C1-C5, U1 | **Release 4** |
@@ -280,6 +307,7 @@ of the active stage is in `docs/plans/`.
 | 3 | COMPLETE (2026-12-08) | G1-G8, U1 (Stage 3 scope) | 0 | 1 (U1 versions of investigation and job JSON, Stage 5) | See "Stage 3 evidence" below |
 | 4 | COMPLETE (2026-12-08) | Q1-Q7, U1 (Stage 4 scope) | 0 | 1 (U1 versions of investigation and job JSON, Stage 5, carried from Stage 3) | **Release 2.1**, **Release 3**; see "Stage 4 evidence" below |
 | 4.1 | COMPLETE (2026-12-09) | N1-N6 | 0 | 1 (U1 versions of investigation and job JSON, Stage 5, carried) | **Release 3.1**; see "Stage 4.1 evidence" below |
+| 4.2 | ACTIVE (2026-12-09) | | | | Plan: `docs/plans/2026-12-09-stage4.2-xlsx.md` |
 | 5 | planned | | | | |
 | 6 | planned | | | | |
 | 7 | planned | | | | |
