@@ -1,32 +1,117 @@
-"""Network: firewall, flow and connection logs (key=value, CEF extensions, JSON)."""
+"""Network: firewall, flow, DNS and connection logs (key=value, CEF, JSON and text)."""
 from __future__ import annotations
+
+import re
 
 from voyager.families.base import Family
 from voyager.sources.shape import token
 
 _IP = ("<ipv4>", "<ipv6>")
+# Bound endpoint candidates before validating them. A colon on a bare IPv6
+# address is not a port separator; IPv6 with a port needs brackets.
+_EP = r"[0-9A-Fa-f:.\[\]]{1,60}"
+_LOCAL = re.compile(rf"\bclient=({_EP}),?\s+local=({_EP})(?=[\s,;]|$)", re.I)
+_PORTS = re.compile(rf"\bsrc\s+({_EP})\s+sport\s+(\d{{1,5}})\s+dst\s+({_EP})\s+dport\s+(\d{{1,5}})\b", re.I)
+_FROM = re.compile(rf"\bfrom\s+({_EP})\s+to\s+({_EP})(?=[\s,;)]|$)", re.I)
+_TO = re.compile(rf"\b({_EP})\s+to\s+({_EP})(?=[\s,;)]|$)", re.I)
+_ACL = re.compile(rf"\bIP\s+({_EP})\s+is\s+in(?:\s+\S+){{1,8}}?\s+is\s+(allowed|denied)\b", re.I)
+_BYTES = re.compile(r"\((\d+) bytes?\)", re.I)
+_ACTIONS = {
+    "allow": "allow", "allowed": "allow", "accept": "accept", "accepted": "accept",
+    "deny": "deny", "denied": "deny", "reject": "reject", "rejected": "reject",
+    "drop": "drop", "dropped": "drop", "blocked": "deny", "block": "deny",
+}
+_ACTION = re.compile(r"\b(?:" + "|".join(_ACTIONS) + r")\b", re.I)
+
+
+def _endpoint(value):
+    if value.startswith("["):
+        ip, sep, suffix = value[1:].partition("]")
+        if not sep or (suffix and not suffix.startswith(":")):
+            return "", ""
+        port = suffix[1:]
+    elif "[" in value and value.endswith("]"):
+        ip, port = value[:-1].split("[", 1)
+    elif value.count(":") == 1 and "." in value:
+        ip, port = value.rsplit(":", 1)
+    else:
+        ip, port = value, ""
+    if token(ip) not in _IP or (port and (not port.isascii() or not port.isdecimal() or len(port) > 5
+                                          or int(port) > 65535)):
+        return "", ""
+    return ip, port
 
 
 class Network(Family):
     name = "network"
-    version = 1
-    fields = ("src_ip", "dest_ip", "src_port", "dest_port", "protocol", "action", "bytes", "rule", "user")
+    version = 2
+    fields = ("src_ip", "dest_ip", "src_port", "dest_port", "protocol", "action", "bytes", "rule", "user",
+              "dns_type", "domain", "request_count", "threat_object_type", "risk_score")
+    text_labels = frozenset({"connection endpoints", "address policy", "DNS query"})
     aliases = {
-        "src_ip": ["src_ip", "src", "source_ip", "srcip", "src_addr", "saddr", "source.ip", "id.orig_h"],
+        "src_ip": ["src_ip", "src", "source_ip", "srcip", "src_addr", "saddr", "source.ip", "id.orig_h",
+                   "source-address"],
         "dest_ip": ["dest_ip", "dst", "dst_ip", "dest", "destination_ip", "dstip", "dst_addr", "daddr",
-                    "destination.ip", "id.resp_h"],
-        "src_port": ["src_port", "spt", "sport", "srcport", "source.port", "id.orig_p"],
-        "dest_port": ["dest_port", "dst_port", "dpt", "dport", "dstport", "destination.port", "id.resp_p"],
-        "protocol": ["proto", "protocol", "transport", "network.transport"],
-        "action": ["action", "act", "disposition", "event.action"],
+                    "destination.ip", "id.resp_h", "destination-address"],
+        "src_port": ["src_port", "spt", "sport", "srcport", "source.port", "id.orig_p", "source-port"],
+        "dest_port": ["dest_port", "dst_port", "dpt", "dport", "dstport", "destination.port", "id.resp_p",
+                      "destination-port", "svc"],
+        "protocol": ["proto", "protocol", "transport", "network.transport", "protocol-id"],
+        "action": ["action", "act", "disposition", "event.action", "deviceAction"],
         "bytes": ["bytes", "bytes_total", "network.bytes"],
-        "rule": ["rule", "rule_name", "policy", "rulename", "policy_name"],
-        "user": ["user", "suser", "srcuser", "src_user"],
+        "rule": ["rule", "rule_name", "policy", "rulename", "policy_name", "polid", "rnm"],
+        "user": ["user", "suser", "srcuser", "src_user", "username"],
+        "dns_type": ["qt", "dns.question.type"],
+        "domain": ["domain", "dns.question.name", "destination_domain_name"],
+        "request_count": ["request_count"],
+        "threat_object_type": ["threat_object_type"],
+        "risk_score": ["risk_score"],
     }
 
+    def parse(self, raw, fmt, pairs):
+        f, src, unmapped = super().parse(raw, fmt, pairs)
+        if "dns_type" in f and "protocol" not in f:
+            f["protocol"], src["protocol"] = "dns", "text: DNS query"
+        return f, src, unmapped
+
+    def text_fields(self, raw, fmt):
+        if fmt not in ("kv", "syslog", "text"):
+            return
+        lower = raw.lower()
+        if "client=" in lower and "local=" in lower:
+            m = _LOCAL.search(raw)
+        elif " sport " in lower and " dport " in lower:
+            m = _PORTS.search(raw)
+        elif " to " in lower:
+            m = _FROM.search(raw) or _TO.search(raw)
+        else:
+            m = None
+        if m:
+            a, b = (m[1], m[3]) if m.re is _PORTS else m.groups()
+            src, sport = _endpoint(a)
+            dst, dport = _endpoint(b)
+            if src and dst:
+                if m.re is _PORTS:
+                    sport, dport = m[2], m[4]
+                action = _ACTION.search(raw, 0, m.start()) or _ACTION.search(raw, m.end())
+                size = _BYTES.search(raw, m.end())
+                for canon, value in (("src_ip", src), ("dest_ip", dst), ("src_port", sport), ("dest_port", dport),
+                                     ("action", _ACTIONS[action[0].lower()] if action else "connect"),
+                                     ("bytes", size[1] if size else "")):
+                    yield "connection endpoints", canon, value
+                return
+        if " is in " in lower and (m := _ACL.search(raw)) and token(m[1]) in _IP:
+            yield "address policy", "src_ip", m[1]
+            yield "address policy", "action", _ACTIONS[m[2].lower()]
+            yield "address policy", "rule", "address policy"
+
     def recognised(self, f):
-        return (token(f.get("src_ip", "")) in _IP and token(f.get("dest_ip", "")) in _IP
-                and any(k in f for k in ("dest_port", "action", "protocol")))
+        if token(f.get("src_ip", "")) not in _IP:
+            return False
+        if token(f.get("dest_ip", "")) in _IP:
+            return any(k in f for k in ("dest_port", "action", "protocol"))
+        return (f.get("rule") == "address policy" and f.get("action") in ("allow", "deny")) or (
+            f.get("threat_object_type") == "domain" and all(k in f for k in ("domain", "request_count", "risk_score")))
 
     def facts(self, f):
         if token(f.get("src_ip", "")) in _IP and token(f.get("dest_ip", "")) in _IP:
