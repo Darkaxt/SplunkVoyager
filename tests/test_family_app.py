@@ -103,6 +103,15 @@ class AppTest(unittest.TestCase):
             dict(time="2026-12-09T10:00:03.120Z,123", level="WARN"),
         ])
 
+    def test_host_agent_levels_and_bracketed_context(self):
+        # level prog[pid] [context key=value ...] message, the level a word or a two-letter code with its syslog
+        # priority; the time may come from the envelope only. A key=value inside the bracket ends before "]".
+        self.check_fixture("app_host_agent.log", [
+            dict(time="2026-12-09T10:00:00.123Z", level="INFO", component="hostd", thread="2099", user="svc-admin"),
+            dict(time="2026-12-09T10:00:01.123Z", level="WARNING", component="hostd", thread="2099"),
+            dict(time="2026-12-09T10:00:02.123Z", level="INFO", component="hostd", user="root"),
+        ])
+
     def test_audit_lookalikes_are_not_read(self):
         for raw in ('{"type":"request","request":{"path":"x"}}', '{"type":"response","auth":{"display_name":"x"}}',
                     "ACTION :[3] 'abc'", "x\ty\tz\tw\tv\tu\tMedium\tmsg\tid"):

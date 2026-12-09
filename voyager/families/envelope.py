@@ -14,6 +14,7 @@ _RELAY = re.compile(rf"^(?:{_TS}|[A-Z][a-z]{{2}} +\d{{1,2}})(?: \S+){{1,2}} (?=1
 _5424 = re.compile(r"^1 (\S+) (\S+) (\S+) (\S+) (\S+) ")
 _3164 = re.compile(rf"^({_TS}) (\S+) ([^\s:\[\]]+)(?:\[(\d+)\])?: ?(.*)$", re.S)
 _LEVELS = frozenset("trace debug info notice warn warning error err severe fatal critical crit alert emerg".split())
+_CODE = re.compile(r"^[A-Z][a-z]\(\d{1,3}\)$")    # a level code with its priority (`In(166)`), not a host
 MAX_DEPTH = 3
 
 
@@ -62,7 +63,7 @@ def _once(s: str):
             t, host, app, pid, _msgid = m.groups()
             return msg, {"time": _nil(t), "host": _nil(host), "program": _nil(app), "pid": _nil(pid)}
     m = _3164.match(s)
-    if m and m.group(2).lower() not in _LEVELS and m.group(3).lower() not in _LEVELS:
+    if m and m.group(2).lower() not in _LEVELS and m.group(3).lower() not in _LEVELS and not _CODE.match(m.group(2)):
         t, host, prog, pid, msg = m.groups()
         return msg, {"time": t, "host": host, "program": prog, "pid": pid}
     return None

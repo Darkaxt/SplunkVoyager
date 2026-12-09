@@ -40,6 +40,8 @@ def clean(v) -> str:
     v = str(v).strip()
     if len(v) >= 2 and v[0] == v[-1] and v[0] in "'\"":
         v = v[1:-1].strip()
+    if v.endswith("]") and "[" not in v:        # the last key=value of a bracketed context: `[... user=x]`
+        v = v[:-1].rstrip()
     return v
 
 

@@ -25,11 +25,15 @@ _LEVEL_FIRST = re.compile(rf"^(?P<level>{_LEVEL})[ \t]+")
 # name holds a digit or punctuation, so a plain word before a level stays message text).
 _PIPES = re.compile(rf"^\|[ \t]*(?P<level>{_LEVEL})[ \t]*\|[ \t]*(?P<thread>[^|\r\n]{{0,200}}?)[ \t]*\|"
                     rf"[ \t]*(?P<component>[^|\s]{{1,160}})[ \t]*\|(?:[^|\r\n]{{0,200}}\|)?[ \t]*")
-_PROC_LEVEL = re.compile(rf"^(?P<level>(?i:{_LEVEL}))[ \t]+(?P<component>[\w.-]{{1,80}})\[(?P<thread>\d{{1,10}})\][ \t]+")
+# level prog[pid]: the level a word, or a two-letter code with its syslog priority (`Wa(164)`).
+_CODES = {"Db": "DEBUG", "In": "INFO", "No": "NOTICE", "Wa": "WARNING", "Er": "ERROR", "Cr": "CRITICAL",
+          "Al": "CRITICAL", "Em": "CRITICAL"}
+_PROC_LEVEL = re.compile(rf"^(?P<level>(?i:{_LEVEL})|(?:{'|'.join(_CODES)})\(\d{{1,3}}\))[ \t]+"
+                         rf"(?P<component>[\w.-]{{1,80}})\[(?P<thread>\d{{1,10}})\]:?[ \t]+")
 _THREAD_LEVEL = re.compile(rf"^(?P<thread>(?=[\w.$@/-]*[\d_.@/-])[\w.$@/-]{{1,160}})[ \t]+(?P<level>{_LEVEL})[ \t]+")
 _DOTTED = re.compile(r"^(?P<component>[A-Za-z_$][\w$]*(?:\.[\w$]+)+)[ \t]+")
-_READERS = (_PYTHON, _BRACKET_ONLY, _LEVEL_FIRST, _PYTHON_TIMED, _COMPONENT_FIRST)
-_STAMPED = _READERS + (_PIPES, _PROC_LEVEL, _THREAD_LEVEL)
+_READERS = (_PYTHON, _BRACKET_ONLY, _LEVEL_FIRST, _PYTHON_TIMED, _COMPONENT_FIRST, _PROC_LEVEL)
+_STAMPED = _READERS + (_PIPES, _THREAD_LEVEL)
 _CONTEXT = re.compile(r"^\[(?P<thread>[^\[\]\r\n]{0,200})\][ \t]+")
 _QUEUE = re.compile(r"^\[\[(?P<thread>[^\]\r\n]{1,300})\]\][ \t]+")
 _BRACES = re.compile(r"^\{(?P<thread>[^}\r\n]{1,200})\}[ \t]+")
@@ -65,7 +69,9 @@ def _header(line):
         if m:
             out.update(m.groupdict())
             rest = line[m.end():]
-            if reader is _THREAD_LEVEL and (logger := _DOTTED.match(rest)):
+            if reader is _PROC_LEVEL and "(" in out["level"]:
+                out["level"] = _CODES[out["level"][:2]]
+            elif reader is _THREAD_LEVEL and (logger := _DOTTED.match(rest)):
                 out["component"] = logger["component"]
                 rest = rest[logger.end():]
             break
