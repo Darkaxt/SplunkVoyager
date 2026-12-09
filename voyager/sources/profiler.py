@@ -2,7 +2,7 @@
 Q1: quota-aware source profiler. Inventories the sourcetypes Splunk saw in the last 24 hours, then samples each
 one into an anonymised structure report in the local outbox (nothing is sent).
 
-    python voyager/sources/profiler.py --data-dir DATA --inv-root INVESTIGATIONS --quota-mb N [--base URL ...]
+    python -m voyager.sources.profiler --data-dir DATA --inv-root INVESTIGATIONS --quota-mb N [--base URL ...]
 
 Searches run one at a time through the exporter in this process (one window, the `--quota-mb` margin); their rows
 stay in memory and are dropped once read (nothing is written to disk):

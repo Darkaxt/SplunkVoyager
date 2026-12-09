@@ -1,7 +1,7 @@
 """
 Release 1 entity-mapper cases on the graph page (U1).
 
-    python voyager/graph/legacy.py --inv DIR
+    python -m voyager.graph.legacy --inv DIR
 
 The case's raw pulls (entities/seeds/*/raw/*, entities/groups/*/raw/*) are read where they are and ingested into
 the investigation's graph.db as one run, `legacy-<date>`, one window per pull folder. Nothing of the case is changed

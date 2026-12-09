@@ -45,6 +45,12 @@ class LayoutTest(unittest.TestCase):
                  if re.search(r"sys\.path\.(insert|append)", line) and rel.as_posix() != "voyager/vendored.py"]
         self.assertEqual(found, [])
 
+    def test_usage_lines_start_modules_with_m(self):
+        """Review: without the by-path bootstrap `python voyager/x.py` fails; a module's usage says `python -m`."""
+        found = [f"{rel}:{n}" for rel, text in library_files() for n, line in enumerate(text.splitlines(), 1)
+                 if re.search(r"python voyager/", line)]
+        self.assertEqual(found, [])
+
     def test_steps_start_with_python_m(self):
         """No launch names a library script by path; the vendored Payload Analyzer scripts are the exception."""
         names = "|".join(MOVED)

@@ -429,9 +429,9 @@ def ingest_legacy(cdir, log=None):
         return 0
     case = pg.case_load(cdir) if (cdir / "case.json").is_file() else {"seeds": []}
     n = 0
-    for f in todo:
+    for at, f in enumerate(todo):
         meta = {}
-        progress.stage("Reading earlier pulls into the store", n, len(todo))
+        progress.stage("Reading earlier pulls into the store", at, len(todo))
         if (f / "node.json").is_file():
             try:
                 meta = json.loads((f / "node.json").read_text(encoding="utf-8"))

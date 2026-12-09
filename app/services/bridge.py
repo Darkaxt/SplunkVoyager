@@ -12,11 +12,13 @@ COOKIE_APIS = ("gm", "gm-no-httponly", "document")
 
 _lock = threading.Lock()
 _seen = {}                              # origin -> {"t", "version", "matches", "cookie_api", "keepalive_t"}
+_refused = [None]                       # when a tab of an origin no longer configured last posted
 
 
 def reset():
     with _lock:
         _seen.clear()
+        _refused[0] = None
 
 
 def _origin(m):
@@ -47,6 +49,13 @@ def seen(origin, script=None, keepalive=False, now=None):
             e["keepalive_t"] = now
 
 
+def refused(now=None):
+    """A post from an origin no longer configured: its script runs on a replaced instance, so Settings asks for a
+    reinstall. Only the time is kept (no origin, no cookie)."""
+    with _lock:
+        _refused[0] = time.time() if now is None else now
+
+
 def state(origins, now=None, max_age=CONNECTED_S):
     """Every configured origin with what was last seen from it; "reinstall" when a seen script is not the current
     one or was installed for another set of instances."""
@@ -54,6 +63,7 @@ def state(origins, now=None, max_age=CONNECTED_S):
     want = frozenset(_origin(o) for o in origins)
     with _lock:
         seen_now = {o: dict(e) for o, e in _seen.items()}
+        refused_t = _refused[0]
     out = []
     for o in origins:
         e = seen_now.get(o)
@@ -67,11 +77,13 @@ def state(origins, now=None, max_age=CONNECTED_S):
                     "cookie_api": e["cookie_api"],
                     "keepalive": e["keepalive_t"] is not None and now - e["keepalive_t"] <= max_age})
     return {"script_version": USERSCRIPT_VERSION, "instances": out,
-            "reinstall": any(i["last_seen"] is not None and not (i["version_ok"] and i["matches_ok"]) for i in out)}
+            "reinstall": any(i["last_seen"] is not None and not (i["version_ok"] and i["matches_ok"]) for i in out)
+            or (refused_t is not None and now - refused_t <= max_age)}
 
 
-def keepalive_open(max_age=CONNECTED_S, now=None):
-    """True when a keep-alive tab of any instance posted within max_age seconds."""
+def keepalive_open(origin=None, max_age=CONNECTED_S, now=None):
+    """True when a keep-alive tab of origin (any instance when origin is None) posted within max_age seconds."""
     now = time.time() if now is None else now
     with _lock:
-        return any(e["keepalive_t"] is not None and now - e["keepalive_t"] <= max_age for e in _seen.values())
+        es = _seen.values() if origin is None else [_seen[origin]] if origin in _seen else []
+        return any(e["keepalive_t"] is not None and now - e["keepalive_t"] <= max_age for e in es)

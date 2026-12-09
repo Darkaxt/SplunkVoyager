@@ -76,6 +76,27 @@ class JobRunStageTest(unittest.TestCase):
             self.assertEqual(existed, "False")            # the first step's stage was gone when the second began
             self.assertEqual(json.loads((jd / "stage.json").read_text())["stage"], "second step")
 
+    def test_a_locked_stage_file_does_not_stop_the_job(self):
+        """Review: on Windows the server may hold stage.json open at a step boundary; the runner goes on."""
+        with tempfile.TemporaryDirectory() as d:
+            jd = Path(d) / "jobs" / "network-2"
+            jd.mkdir(parents=True)
+            jobrun.write(jd / "job.json", {"id": "network-2", "status": "queued", "steps": [
+                {"name": "one", "argv": ["{python}", "-c", "pass"]}, {"name": "two", "argv": ["{python}", "-c", "pass"]}]})
+            real = Path.unlink
+
+            def locked(p, *a, **k):
+                if p.name == "stage.json":
+                    raise PermissionError(32, "The process cannot access the file", str(p))
+                return real(p, *a, **k)
+            job = jobrun.Job(jd)
+            try:
+                with unittest.mock.patch.object(Path, "unlink", locked):
+                    self.assertEqual(job.run(), 0)
+            finally:
+                job.log.close()
+            self.assertEqual(jobrun.read(jd / "job.json")["status"], "done")
+
 
 class WorkbenchStageTest(unittest.TestCase):
     @classmethod
@@ -136,6 +157,18 @@ class WorkbenchStageTest(unittest.TestCase):
         bridge.seen("https://splunk.example.com", None, keepalive=True)
         self.assertTrue(self.wb.get_investigation(self.slug)["keepalive"])
         self.assertNotEqual(self.wb.investigation_etag(self.slug), before)   # a cached 304 never hides it
+
+    def test_keepalive_of_another_instance_does_not_count(self):
+        """Review I1: a keep-alive tab on another Splunk does not keep this investigation's session alive."""
+        from app.services import bridge
+        bridge.seen("https://other.example.org", None, keepalive=True)
+        self.assertFalse(self.wb.get_investigation(self.slug)["keepalive"])
+
+    def test_stage_counts_are_numbers_only(self):
+        (self.jd / "stage.json").write_text(json.dumps({"stage": "x", "done": "<img src=x>", "total": True, "t": 1}),
+                                            encoding="utf-8")
+        js = self.wb.job_status(self.wb.inv_dir(self.slug), "network-9")
+        self.assertEqual(js["stage"], {"stage": "x", "done": None, "total": None})
 
 
 class InstrumentedStepsTest(unittest.TestCase):

@@ -217,7 +217,10 @@ class Job:
         try:
             for i in range(d.get("step", 0), len(d["steps"])):
                 st = d["steps"][i]
-                (self.dir / "stage.json").unlink(missing_ok=True)       # the last step's stage is not this one's
+                try:
+                    (self.dir / "stage.json").unlink(missing_ok=True)   # the last step's stage is not this one's
+                except OSError:                 # the server reading it (Windows): the next stage overwrites it
+                    pass
                 env["VOYAGER_STAGE_FILE"] = str(self.dir / "stage.json")
                 self.update(step=i, step_started=time.time())
                 self.say(f"== step {i + 1}/{len(d['steps'])}: {st['name']}")

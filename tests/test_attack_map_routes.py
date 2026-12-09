@@ -125,7 +125,8 @@ class AttackMapRoutesTest(unittest.TestCase):
     def test_sql_console_refuses_writes(self):
         outside = self.d / "attached.db"
         for q in ("INSERT INTO ip VALUES (99, '10.9.9.9')", "DELETE FROM ip", "CREATE TABLE z(a)",
-                  "PRAGMA user_version = 7", f"ATTACH DATABASE '{outside.as_posix()}' AS x"):
+                  "PRAGMA user_version = 7", f"ATTACH DATABASE '{outside.as_posix()}' AS x",
+                  f"VACUUM INTO '{outside.as_posix()}'"):
             r = self.post(API + "sql", json={"sql": q})
             self.assertEqual(r.status_code, 400, (q, r.data[:300]))
         self.assertFalse(outside.exists())                       # ATTACH would create a file anywhere on the disk

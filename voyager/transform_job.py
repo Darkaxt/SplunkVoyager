@@ -1,7 +1,7 @@
 """
 A transform or machine job: search Splunk from an entity and turn the events into facts, window by window.
 
-    python voyager/transform_job.py --inv DIR --run RUN --kind ip --transform anywhere \
+    python -m voyager.transform_job --inv DIR --run RUN --kind ip --transform anywhere \
         --earliest=-7d --latest=now [--machine two-hops] [--base URL ...] -- 198.51.100.23
 
 The exporter runs in this process (newest window first, growing windows, search-disk margin) and hands each

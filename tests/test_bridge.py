@@ -145,12 +145,32 @@ class BridgeRoutesTest(unittest.TestCase):
         self.assertTrue(bridge.keepalive_open())
 
     def test_a_refused_origin_is_not_recorded(self):
-        r, _ = self.post({"cookies": {"splunkd_8000": {"value": "x"}}, "script": script()},
-                         origin="https://other.example.net")
+        r, pc = self.post({"cookies": {"splunkd_8000": {"value": "x"}}, "script": script()},
+                          origin="https://other.example.net")
         self.assertEqual(r.status_code, 403)
-        inst, _ = self.settings_bridge()
+        self.assertEqual(pc.call_count, 0)                      # no cookie of an unconfigured origin is kept
+        inst, st = self.settings_bridge()
         self.assertNotIn("https://other.example.net", inst)
         self.assertFalse(any(i["connected"] for i in inst.values()))
+        # review I2: a script still running on a replaced instance can only be fixed by reinstalling it
+        self.assertTrue(st["reinstall"])
+
+    def test_a_refused_preflight_asks_for_a_reinstall(self):
+        """In a browser the userscript's fetch sends a preflight first, which the origin guard refuses."""
+        c = self.app.test_client()
+        c.post("/api/settings", headers={"Origin": "https://other.example.net", **self.tok}, json={})
+        self.assertFalse(self.settings_bridge()[1]["reinstall"])          # another path: no hint
+        r = c.options("/api/receive_cookies", headers={"Origin": "https://other.example.net",
+                                                       "Access-Control-Request-Method": "POST",
+                                                       "Access-Control-Request-Headers": "content-type,x-voyager-token"})
+        self.assertNotIn("Access-Control-Allow-Origin", r.headers)
+        self.assertTrue(self.settings_bridge()[1]["reinstall"])
+
+    def test_keepalive_of_one_instance(self):
+        self.post({"cookies": {"splunkd_8000": {"value": "x"}}, "script": script(), "keepalive": True})
+        self.assertTrue(bridge.keepalive_open(A))
+        self.assertFalse(bridge.keepalive_open(B))
+        self.assertTrue(bridge.keepalive_open())                # instance not known: any keep-alive tab counts
 
     def test_the_served_script_reports_the_configured_instances(self):
         c = self.app.test_client()

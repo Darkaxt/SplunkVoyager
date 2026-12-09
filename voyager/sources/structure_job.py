@@ -1,7 +1,7 @@
 """
 Q7: profile the raw logs an investigation already holds into anonymised structure reports, one per sourcetype.
 
-    python voyager/sources/structure_job.py --inv DIR --data-dir DATA [--key-words "w1 w2"]
+    python -m voyager.sources.structure_job --inv DIR --data-dir DATA [--key-words "w1 w2"]
 
 No Splunk search runs and nothing leaves the computer: each report goes to the outbox in DATA/sources/sources.db
 (pending, or blocked when the final leak check finds a sample value or real name in it). Memory: one running

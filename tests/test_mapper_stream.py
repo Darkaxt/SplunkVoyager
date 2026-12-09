@@ -163,6 +163,17 @@ class GraphTest(unittest.TestCase):
         again = graph(self.old)                                          # read once: the second build is the same
         self.assertEqual(shape(again), shape(g))
 
+    def test_resumed_read_counts_the_folders_already_read(self):
+        """Review: the stage line of a resumed read says how far it is, not how many folders this run read."""
+        import unittest.mock
+        from voyager import mapper_store as ms
+        ms.ingest_legacy(self.old)
+        seen = []
+        with unittest.mock.patch.object(ms.progress, "stage", lambda text, done=None, total=None: seen.append(done)):
+            ms.ingest_legacy(self.old)
+        self.assertGreaterEqual(len(seen), 2)
+        self.assertEqual(seen, list(range(len(seen))))
+
     def test_old_pull_read_in_bounded_windows(self):
         """Review I3: an earlier version's pull is read in windows of LEGACY_CHUNK events (memory bounded by the
         window, not the folder); stopped part way, the next read resumes and counts nothing twice."""

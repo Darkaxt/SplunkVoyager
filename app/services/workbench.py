@@ -20,6 +20,7 @@ import sys
 import time
 from collections import OrderedDict
 from datetime import datetime
+from urllib.parse import urlsplit
 from pathlib import Path
 
 from voyager import voyager_settings
@@ -316,7 +317,7 @@ def get_investigation(slug):
     jobs = [job_status(d, j.name) for j in (d / "jobs").glob("*") if j.is_dir()]
     jobs.sort(key=lambda j: (j.get("created") or "", j["id"]), reverse=True)   # newest first
     inv["jobs"] = jobs
-    inv["keepalive"] = bridge.keepalive_open()
+    inv["keepalive"] = _keepalive(d)
     from voyager import blocklist
     bl = blocklist.from_settings()
     net = []
@@ -698,7 +699,7 @@ def investigation_etag(slug):
     if any(k.startswith(root) for k in list(_findings_jobs)):
         return None
     h = hashlib.sha1(_BOOT.encode())
-    h.update(f"keepalive|{bridge.keepalive_open()}\n".encode())
+    h.update(f"keepalive|{_keepalive(d)}\n".encode())
     _stat_into(h, d / "investigation.json")
     _stat_into(h, voyager_settings.SETTINGS_PATH)
     try:
@@ -789,7 +790,9 @@ def job_status(d, jid, tail=40):
     out["progress"] = _progress(job) if job.get("status") in ("running", "interrupted", "stopped") else None
     running = job.get("status") == "running"
     st = _read(jd / "stage.json", None) if running else None
-    out["stage"] = {k: st.get(k) for k in ("stage", "done", "total")} if isinstance(st, dict) and st.get("stage") else None
+    out["stage"] = ({"stage": str(st["stage"])[:200], **{k: st.get(k) if type(st.get(k)) is int else None
+                                                         for k in ("done", "total")}}
+                    if isinstance(st, dict) and st.get("stage") else None)
     out["elapsed"] = max(0, int(time.time() - job["step_started"])) if running and job.get("step_started") else None
     if tail:
         out["log"] = _tail(jd / "log.txt", tail)
@@ -798,6 +801,15 @@ def job_status(d, jid, tail=40):
 
 def read_log(slug, jid, tail=400):
     return _tail(inv_dir(slug) / "jobs" / jid / "log.txt", tail)
+
+
+def _keepalive(d):
+    """Whether a keep-alive tab of the investigation's Splunk posted lately (of any, when it has none)."""
+    try:
+        u = urlsplit(_instance(d)["base"])
+    except ValueError:
+        return bridge.keepalive_open()
+    return bridge.keepalive_open(f"{u.scheme}://{u.netloc}".lower())
 
 
 def _instance(d):
