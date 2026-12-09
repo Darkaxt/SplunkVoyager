@@ -14,7 +14,7 @@ import re
 import sys
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse, parse_qs, unquote_plus
+from urllib.parse import urlparse, parse_qs
 
 random.seed(7)
 T0 = int(datetime(2026, 10, 20, tzinfo=timezone.utc).timestamp())

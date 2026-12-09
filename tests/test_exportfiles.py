@@ -22,7 +22,6 @@ class ExportFilesTest(unittest.TestCase):
             (d / f"part-{i:04d}.jsonl").write_text(f'{{"n": {i}, "_raw": "{"x" * 500}"}}\n' * 50)
 
     def test_pack_read_and_replace(self):
-        import exportfiles
         with tempfile.TemporaryDirectory() as d:
             d = Path(d)
             self.write_parts(d)
@@ -81,7 +80,6 @@ class ExportFilesTest(unittest.TestCase):
             self.assertIn("5 of 10", notes[0])
 
     def test_only_finished_windows_and_one_packer_at_a_time(self):
-        import exportfiles
         with tempfile.TemporaryDirectory() as d:
             d = Path(d)
             self.write_parts(d)

@@ -368,7 +368,7 @@ class EndToEndTest(unittest.TestCase):
             self.assertEqual(d2["payloads"], users["payloads"])
 
             # the copy that opens without Voyager: page + data script, every figure of the whole run
-            import zipfile, base64, gzip as _gz
+            import zipfile
             z = am.export_zip(nd, "t", log=lambda m: None)
             with zipfile.ZipFile(z) as zz:
                 self.assertEqual(sorted(zz.namelist()), ["attack_map/attack_map.data.js", "attack_map/attack_map.html"])

@@ -106,7 +106,6 @@ class JobTest(unittest.TestCase):
     def test_runner_failure_reaches_the_job_log(self):
         """A runner that cannot start the job (here: a job from a newer Voyager) says why in the job's log."""
         import subprocess as sp
-        from unittest import mock
         from app.services import workbench as wb
         self.job([], version=99)
         started, real = [], sp.Popen

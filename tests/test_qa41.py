@@ -1,6 +1,4 @@
 """Stage 4.1 QA fix pass: export scale and correctness, grouping keys, missed caps, report usability."""
-import csv
-import io
 import json
 import re
 import sqlite3
@@ -9,7 +7,6 @@ import tempfile
 import unittest
 import unittest.mock
 from collections import Counter
-from contextlib import redirect_stdout
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]

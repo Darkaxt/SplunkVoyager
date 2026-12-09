@@ -2,7 +2,6 @@
 file-serving routes) stay data."""
 import io
 import json
-import os
 import re
 import shutil
 import subprocess

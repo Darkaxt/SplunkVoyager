@@ -1,5 +1,4 @@
 """App database (R1) and row-cap truncation (R7) tests."""
-import json
 import os
 import shutil
 import sqlite3
