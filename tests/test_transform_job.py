@@ -87,6 +87,38 @@ class TransformJobTest(unittest.TestCase):
         self.assertEqual(left, [])
         self.assertTrue(self.content(inv))
 
+    def test_no_export_folder(self):
+        inv = Path(self.tmp.name, "inv")
+        with unittest.mock.patch.object(subprocess, "Popen", side_effect=AssertionError("no exporter child")):
+            self.assertEqual(transform_job.main(self.argv(inv, "r1")), 0)
+        self.assertEqual([p for p in inv.rglob("*") if p.name == "export" or p.name.startswith("part-")], [])
+        self.assertTrue(self.content(inv))
+
+    def test_facts_visible_while_later_window_held(self):
+        inv = Path(self.tmp.name, "inv")
+        mock_splunk.HOLD_BEFORE = DAY2 + 3 * 3600          # the oldest window (with the firewall events) waits
+        box = {}
+        t = threading.Thread(target=lambda: box.setdefault("rc", transform_job.main(self.argv(inv, "r1"))),
+                             daemon=True)
+        with unittest.mock.patch.object(subprocess, "Popen", side_effect=AssertionError("no exporter child")):
+            t.start()
+            try:
+                deadline, early = time.time() + 60, None
+                while time.time() < deadline and early is None:
+                    if (inv / "graph.db").exists():
+                        got = self.content(inv)
+                        if any(d == ("account", "admin") for _, d, _, _ in got):
+                            early = got
+                    time.sleep(0.3)
+                self.assertIsNotNone(early, "facts of the newer window arrived before the job ended")
+                self.assertTrue(t.is_alive(), "the job is still running: the oldest window is held")
+                self.assertFalse(any(d == ("ip", "10.0.0.5") for _, d, _, _ in early))
+            finally:
+                mock_splunk.HOLD_BEFORE = None
+            t.join(120)
+        self.assertEqual(box.get("rc"), 0)
+        self.assertTrue(any(d == ("ip", "10.0.0.5") for _, d, _, _ in self.content(inv)))
+
     def test_resume_after_kill(self):
         clean, killed = Path(self.tmp.name, "clean"), Path(self.tmp.name, "killed")
         self.assertEqual(transform_job.main(self.argv(clean, "r1")), 0)

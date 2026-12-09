@@ -72,12 +72,15 @@ class ProfilerTest(unittest.TestCase):
             c[ev["sourcetype"]] = c.get(ev["sourcetype"], 0) + 1
         return c
 
-    def test_export_command_passes_quota(self):
-        a = profiler.parse(self.argv())
-        cmd = profiler.export_cmd(a, Path("q.spl"), Path("out"))
-        self.assertEqual(cmd[cmd.index("--quota-mb") + 1], "700")
-        self.assertEqual(cmd[cmd.index("--max-jobs") + 1], "1")
-        self.assertIn("--earliest=-24h", cmd)
+    def test_export_passes_quota(self):
+        a, got = profiler.parse(self.argv()), {}
+
+        def run_pull(se_sp, query, out_dir, earliest, latest, sink, **kw):
+            got.update(kw, earliest=earliest)
+            return 0
+        with unittest.mock.patch.object(profiler.pull, "run_pull", run_pull):
+            self.assertTrue(profiler.search(a, self.data / "w", "index=x", lambda rows: None, lambda m: None))
+        self.assertEqual((got["quota_mb"], got["max_jobs"], got["earliest"]), (700, 1, "-24h"))
 
     def test_sample_search_quotes_sourcetype(self):
         self.assertEqual(profiler.sample_spl('a"b\\c'),
@@ -111,6 +114,20 @@ class ProfilerTest(unittest.TestCase):
             st.close()
         self.assertFalse(any((self.data / "sources" / "work").glob("*")))      # results deleted
         self.assertGreater(profiler.last_inventory(self.data), time.time() - 60)
+
+    def test_profile_writes_no_rows_to_disk(self):
+        a = profiler.parse(self.argv())
+        work, seen = self.data / "sources" / "work", []
+
+        def consume(rows):
+            on_disk = [p for p in work.rglob("*") if p.is_file() and p.name != "manifest.json"
+                       and p.name != "query.spl"]
+            self.assertEqual(on_disk, [])                   # the rows are in memory only
+            seen.extend(rows)
+        with unittest.mock.patch("subprocess.call", side_effect=AssertionError("no exporter child")):
+            self.assertTrue(profiler.search(a, work, profiler.sample_spl("linux_secure"), consume, lambda m: None))
+        self.assertTrue(seen)
+        self.assertTrue(all(r.get("sourcetype") == "linux_secure" for r in seen))
 
     def test_recently_profiled_skipped(self):
         self.run_profiler()

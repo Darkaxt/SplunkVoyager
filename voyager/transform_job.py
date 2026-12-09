@@ -4,20 +4,18 @@ A transform or machine job: search Splunk from an entity and turn the events int
     python voyager/transform_job.py --inv DIR --run RUN --kind ip --transform anywhere \
         --earliest=-7d --latest=now [--machine two-hops] [--base URL ...] -- 198.51.100.23
 
-The exporter runs as a child (newest window first, growing windows, search-disk margin) into
-graph/runs/<run>/<search>/export. Every 2 s the job reads its manifest and ingests each finished window into
-graph.db in one transaction, then deletes the window's raw file: no raw event outlives its window. Killed and
-started again, the exporter resumes its manifest and windows already in graph.db are skipped (their leftover raw
-file is deleted), so nothing is counted twice.
+The exporter runs in this process (newest window first, growing windows, search-disk margin) and hands each
+window's pages to a GraphSink, which folds them into facts in memory and ingests the window into graph.db in one
+transaction: no raw event is written to disk (Stage 4.3, W5). graph/runs/<run>/<search> keeps only the query and
+the exporter's manifest. Killed and started again, the exporter resumes its manifest and windows already in
+graph.db are skipped, so nothing is counted twice.
 
 A machine runs its steps in order: each step searches the entities the previous step found (only the kinds the
 step takes, never one already searched), up to the machine's depth.
 """
 import argparse
-import json
-import subprocess
 import sys
-import time
+from collections import Counter
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -25,12 +23,10 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import pivot_graph  # noqa: E402
-from voyager import transforms  # noqa: E402
+from voyager import pull, transforms  # noqa: E402
 from voyager.graph import store as gstore  # noqa: E402
 from voyager.graph.entities import canonical  # noqa: E402
-from voyager.graph.extract import fold, summarize  # noqa: E402
-
-MANIFEST_POLL_S = 2
+from voyager.graph.extract import fold_into, folded, summarize  # noqa: E402
 
 
 def log(msg):
@@ -42,83 +38,51 @@ def _spl_hash(spl):
     return hashlib.sha256(spl.strip().encode("utf-8")).hexdigest()
 
 
-def _events(part):
-    """The events of one window's raw file, read once, line by line."""
-    if not part.is_file():
-        return
-    with open(part, encoding="utf-8") as fh:
-        for line in fh:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                ev = json.loads(line)
-            except ValueError:
-                continue
-            if isinstance(ev, dict):
-                yield ev
+class GraphSink:
+    """The exporter's window sink for one search (voyager.pull protocol): each page's events are folded into the
+    window's facts in memory (one row per relation, never per event) and the window is ingested into graph.db in
+    one transaction when its last page is in. graph.db's window row is the done mark, so a window already there is
+    neither fetched nor counted again; a window cut short is folded again from its first page."""
 
+    def __init__(self, st, sub, seeds, spl_hash):
+        self.st, self.sub, self.seeds, self.spl_hash = st, sub, seeds, spl_hash
+        self.window, self.agg, self.per_st = None, {}, Counter()
 
-def _window_facts(part, seeds, window):
-    return fold(_events(part), seeds, window.get("earliest"))
+    def done(self, n):
+        return self.st.window_done(self.sub, n)
 
+    def begin(self, w):
+        self.window, self.agg, self.per_st = w, {}, Counter()
 
-def ingest_ready(st, sub, export_dir, seeds, spl_hash):
-    """Ingest every finished window of the exporter's manifest that graph.db doesn't have yet. Returns how many."""
-    try:
-        man = json.loads((export_dir / "manifest.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return 0                                  # not written yet, or being replaced: next poll
-    n = 0
-    for w in man.get("windows", []):
-        if w.get("state") != "done":
-            continue
-        part = export_dir / (w.get("file") or f"part-{int(w['n']):04d}.jsonl")
-        if not st.window_done(sub, w["n"]):
-            facts, per_st = _window_facts(part, seeds, w)
-            summary = summarize(per_st, 0)
-            if not part.is_file() and w.get("records"):
-                summary["note"] = "raw file missing: window not analysed"
-            st.ingest_window(sub, {"n": w["n"], "earliest": w.get("earliest"), "latest": w.get("latest")}, spl_hash,
-                             facts, summary)
-            n += 1
-            log(f"  window {w['n']}: {summary['events']:,} events -> {len(facts):,} facts")
-        part.unlink(missing_ok=True)              # after the commit: a kill in between only leaves a file to delete
-    return n
+    def rows(self, rows):
+        fold_into(self.agg, self.per_st, (r for r in rows if isinstance(r, dict)), self.seeds,
+                  self.window.get("earliest"))
+
+    def commit(self, w, records):
+        facts, summary = folded(self.agg), summarize(self.per_st, 0)
+        self.window, self.agg, self.per_st = None, {}, Counter()
+        self.st.ingest_window(self.sub, {"n": w["n"], "earliest": w.get("earliest"), "latest": w.get("latest")},
+                              self.spl_hash, facts, summary)
+        log(f"  window {w['n']}: {summary['events']:,} events -> {len(facts):,} facts")
+
+    def abort(self, w):
+        self.window, self.agg, self.per_st = None, {}, Counter()
 
 
 def run_search(a, st, sub, run_dir, spl, seeds):
-    """One exporter child for one SPL; ingest its windows while it runs. Returns the exporter's exit code."""
-    export_dir = run_dir / "export"
-    export_dir.mkdir(parents=True, exist_ok=True)
-    qfile = run_dir / "query.spl"
-    qfile.write_text(spl, encoding="utf-8")
-    h = _spl_hash(spl)
-    cmd = [sys.executable, str(ROOT / "splunk_export.py")]
-    if a.base:
-        cmd += ["--base", a.base]
-    if a.locale:
-        cmd += ["--locale", a.locale]
-    cmd += ["run", f"@{qfile}", "--out-dir", str(export_dir), f"--earliest={a.earliest}", f"--latest={a.latest}",
-            "--chunk", a.chunk, "--newest-first", "--grow", "--max-chunk", a.max_chunk, "--no-pack", "-f", "jsonl",
-            "--quota-mb", str(a.quota_mb), "--poll", str(a.poll), "--max-jobs", str(a.max_jobs)]
-    if a.app:
-        cmd += ["--app", a.app]
-    proc = subprocess.Popen(cmd, cwd=str(ROOT))
+    """One search, newest window first, each window analysed in this process as it arrives (no raw file): its facts
+    are in graph.db before the next window is read. run_dir keeps only the query and the exporter's manifest (job
+    ids, to resume). Returns the exporter's exit code."""
+    run_dir.mkdir(parents=True, exist_ok=True)
+    (run_dir / "query.spl").write_text(spl, encoding="utf-8")
+    sink = GraphSink(st, sub, seeds, _spl_hash(spl))
     try:
-        while True:
-            rc = proc.poll()
-            ingest_ready(st, sub, export_dir, seeds, h)
-            if rc is not None:
-                return rc
-            time.sleep(MANIFEST_POLL_S)
-    finally:
-        if proc.poll() is None:                   # this job was stopped or failed: don't leave the exporter running
-            proc.terminate()
-            try:
-                proc.wait(15)
-            except subprocess.TimeoutExpired:
-                proc.kill()
+        return pull.run_pull(pull.session(a.base, a.locale), spl, run_dir, a.earliest, a.latest, sink, chunk=a.chunk,
+                             max_chunk=a.max_chunk, grow=True, quota_mb=a.quota_mb, max_jobs=a.max_jobs, app=a.app,
+                             poll=a.poll)
+    except Exception as e:                       # a lost connection or a bad window: the next search still runs
+        log(f"  the search stopped: {type(e).__name__}: {e}")
+        return 1
 
 
 def parse(argv):

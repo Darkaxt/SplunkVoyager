@@ -4,8 +4,8 @@ one into an anonymised structure report in the local outbox (nothing is sent).
 
     python voyager/sources/profiler.py --data-dir DATA --inv-root INVESTIGATIONS --quota-mb N [--base URL ...]
 
-Searches run one at a time through `splunk_export.py run` (one window, `--quota-mb`), and each result is deleted
-as soon as it has been read:
+Searches run one at a time through the exporter in this process (one window, the `--quota-mb` margin); their rows
+stay in memory and are dropped once read (nothing is written to disk):
 - `index=* | stats count by index, sourcetype` over the last 24 hours (the inventory);
 - per sourcetype, `index=* sourcetype=<quoted> | head 1000 | fields _time _raw index sourcetype source host` and
   the same `| head 1000 | fieldsummary`.
@@ -16,7 +16,6 @@ import argparse
 import json
 import shutil
 import sqlite3
-import subprocess
 import sys
 import time
 from pathlib import Path
@@ -25,6 +24,7 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from voyager import pull  # noqa: E402
 from voyager.sources import github  # noqa: E402
 from voyager.sources.anonymise import Blocked, ValueSet, anonymised_body  # noqa: E402
 from voyager.sources.shape import Profile  # noqa: E402
@@ -62,46 +62,50 @@ def parse(argv=None):
     return ap.parse_args(argv)
 
 
-def export_cmd(a, qfile: Path, out_dir: Path) -> list:
-    cmd = [sys.executable, str(ROOT / "splunk_export.py")]
-    if a.base:
-        cmd += ["--base", a.base]
-    if a.locale:
-        cmd += ["--locale", a.locale]
-    cmd += ["run", f"@{qfile}", "--out-dir", str(out_dir), f"--earliest={EARLIEST}", "--latest=now", "--no-pack",
-            "-f", "jsonl", "--quota-mb", str(a.quota_mb), "--max-jobs", "1", "--poll", str(a.poll)]
-    if a.app:
-        cmd += ["--app", a.app]
-    return cmd
+class ProfileSink:
+    """The exporter's window sink for one profiler search (voyager.pull protocol): the rows stay in memory (each
+    search is `| head 1000` or a fieldsummary, one window), never on disk."""
 
+    def __init__(self):
+        self.kept, self.window = [], []
 
-def _rows(out_dir: Path):
-    """Every row of the exporter's part files, unwrapped, read line by line."""
-    for part in sorted(out_dir.glob("part-*.jsonl")):
-        with open(part, encoding="utf-8") as fh:
-            for line in fh:
-                try:
-                    r = json.loads(line)
-                except ValueError:
-                    continue
-                if isinstance(r, dict) and isinstance(r.get("result"), dict):
-                    r = r["result"]
-                if isinstance(r, dict):
-                    yield r
+    def done(self, n):
+        return False
+
+    def begin(self, w):
+        self.window = []
+
+    def rows(self, rows):
+        for r in rows:
+            if isinstance(r, dict) and isinstance(r.get("result"), dict):
+                r = r["result"]
+            if isinstance(r, dict):
+                self.window.append(r)
+
+    def commit(self, w, records):
+        self.kept.extend(self.window)
+        self.window = []
+
+    def abort(self, w):
+        self.window = []
 
 
 def search(a, work: Path, spl: str, consume, log):
-    """Run one search; hand its rows to `consume`; delete the results. Returns True when it finished."""
+    """Run one search in this process; hand its rows to `consume`; keep nothing. Returns True when it finished."""
     out = work / f"s-{time.time_ns()}"
     out.mkdir(parents=True)
+    sink = ProfileSink()
     try:
-        qfile = out / "query.spl"
-        qfile.write_text(spl, encoding="utf-8")
-        rc = subprocess.call(export_cmd(a, qfile, out / "export"), cwd=str(ROOT))
+        try:
+            rc = pull.run_pull(pull.session(a.base, a.locale), spl, out, EARLIEST, "now", sink, grow=False,
+                               quota_mb=a.quota_mb, max_jobs=1, app=a.app, poll=a.poll)
+        except Exception as e:
+            log(f"  the search failed ({type(e).__name__}: {e})")
+            return False
         if rc != 0:
             log(f"  the search failed (exporter exit {rc})")
             return False
-        consume(_rows(out / "export"))
+        consume(sink.kept)
         return True
     finally:
         shutil.rmtree(out, ignore_errors=True)

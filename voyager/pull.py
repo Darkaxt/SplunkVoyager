@@ -84,17 +84,20 @@ class WindowSink:
         pass
 
 
-_SESSION = None
+_SESSIONS = {}
 
 
 def session(base=None, locale=None, cookies=None, db=None):
-    """The exporter module and an authenticated Splunk session, loaded once per process."""
-    global _SESSION
-    if _SESSION:
-        return _SESSION
-    sys.path.insert(0, str(ROOT))
+    """The exporter module and an authenticated Splunk session, made once per process and Splunk."""
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
     import splunk_export as se
     base = base or se.DEFAULT_BASE
+    if not base:
+        sys.exit("No Splunk URL: set it in Voyager's Settings page, SPLUNK_BASE, or --base https://splunk.example.com")
+    key = (base, locale, cookies, db)
+    if key in _SESSIONS:
+        return _SESSIONS[key]
     host = urlparse(base).hostname
     sp = se.Splunk(base, locale or se.DEFAULT_LOCALE, lambda quiet: se.find_cookies(cookies, db, host, quiet))
     while True:
@@ -104,18 +107,18 @@ def session(base=None, locale=None, cookies=None, db=None):
         except se.AuthError as e:
             sp.reauth_wait(str(e))
     se.log(f"Authenticated as {user}")
-    _SESSION = (se, sp)
-    return _SESSION
+    _SESSIONS[key] = (se, sp)
+    return _SESSIONS[key]
 
 
 def run_pull(se_sp, query, out_dir, earliest, latest, sink, *, chunk=None, max_chunk=None, grow=True, windows=None,
-             quota_mb=0, max_jobs=2, app=None, poll=15, masks=(), search_level="fast"):
+             quota_mb=0, max_jobs=2, app=None, poll=15, masks=(), search_level=None, retry_failed=False):
     """Run one pull newest first with `sink`; `out_dir` holds only the exporter's manifest. Returns an exit code."""
     se, sp = se_sp
     ns = argparse.Namespace(query=query, out_dir=str(out_dir), earliest=earliest, latest=latest, chunk=chunk,
                             format="jsonl", app=app, max_jobs=max_jobs, max_attempts=4, accept_incomplete=False,
-                            retry_failed=True, keep_jobs=False, merge=False, page_size=se.PAGE_SIZE, poll=poll,
-                            job_ttl=3 * 86400, search_level=search_level, mask=list(masks), windows=windows,
+                            retry_failed=retry_failed, keep_jobs=False, merge=False, page_size=se.PAGE_SIZE, poll=poll,
+                            job_ttl=3 * 86400, search_level=search_level, mask=list(masks) or None, windows=windows,
                             grow=grow and not windows, max_chunk=max_chunk, quota_mb=quota_mb, no_pack=True)
     try:
         se.run(ns, sp, sink=sink)

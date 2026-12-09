@@ -78,6 +78,12 @@ def fold(events, seeds, default_t=None, known=False):
     and the event count per sourcetype. Each keeps its count, first/last time and the newest event's excerpt.
     seeds: a list, or a function of the event giving its seeds (a pull shared by several values)."""
     agg, per_st = {}, Counter()
+    fold_into(agg, per_st, events, seeds, default_t, known)
+    return folded(agg), per_st
+
+
+def fold_into(agg, per_st, events, seeds, default_t=None, known=False):
+    """fold(), adding to `agg` and `per_st`: a window's pages are folded as they arrive."""
     for ev in events:
         per_st[str(ev.get("sourcetype") or "")] += 1
         for f in facts_from_event(ev, seeds(ev) if callable(seeds) else seeds, known):
@@ -92,10 +98,13 @@ def fold(events, seeds, default_t=None, known=False):
                     r[1] = t
                 if t is not None and (r[2] is None or t > r[2]):
                     r[2], r[3] = t, f.excerpt
-    facts = [Fact(src=s, dst=d, rel=rel, count=c, first=a, last=b, index=i, sourcetype=st, parser=p,
+
+
+def folded(agg):
+    """The facts of a fold_into() aggregate."""
+    return [Fact(src=s, dst=d, rel=rel, count=c, first=a, last=b, index=i, sourcetype=st, parser=p,
                   parser_version=pv, excerpt=x)
-             for (s, d, rel, i, st, p, pv), (c, a, b, x) in agg.items()]
-    return facts, per_st
+            for (s, d, rel, i, st, p, pv), (c, a, b, x) in agg.items()]
 
 
 def summarize(events_by_sourcetype, parsed, parsed_by_sourcetype=None):
