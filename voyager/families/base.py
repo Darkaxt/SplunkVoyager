@@ -56,6 +56,7 @@ class Family:
         self._map = {}
         self._names = set()
         self._memo: dict = {}
+        self._plans: dict = {}
         for canon, names in self.aliases.items():
             for n in names:
                 self._map.setdefault(norm(n), canon)
@@ -82,6 +83,25 @@ class Family:
         memo[key] = canon
         return canon
 
+    def _plan(self, pairs):
+        """V9: ((position, canonical, key) of the mapped keys, unmapped keys) of an event's key layout. Events of one
+        source repeat the same layout, so each family maps it once."""
+        keys = tuple([k for k, _ in pairs])
+        plan = self._plans.get(keys)
+        if plan is None:
+            mapped, unmapped = [], []
+            for i, k in enumerate(keys):
+                canon = self.map_key(k)
+                if canon is None:
+                    unmapped.append(k)
+                else:
+                    mapped.append((i, canon, k))
+            plan = (tuple(mapped), tuple(unmapped))
+            if len(self._plans) >= MAX_MEMO:             # bounded, as the key memo
+                self._plans.clear()
+            self._plans[keys] = plan
+        return plan
+
     def text_fields(self, raw: str, fmt: str):
         """(label, canonical, value) read from the text of the event, for renderings without keys."""
         return ()
@@ -90,15 +110,14 @@ class Family:
         """fields {canonical: value}, src {canonical: source key or "text: label"}, unmapped [keys]. An event in a
         syslog envelope (V1) is read from its payload, and the header fills `envelope_fields` the payload lacks."""
         raw, fmt, pairs, head = unwrap(raw, fmt, pairs)
-        f, src, unmapped = {}, {}, []
-        for k, v in pairs:
-            canon = self.map_key(k)
-            if canon is None:
-                unmapped.append(k)
-                continue
-            v = clean(v)
-            if canon not in f and v.lower() not in SKIP:
-                f[canon], src[canon] = v, k
+        f, src = {}, {}
+        mapped, unmapped = self._plan(pairs)
+        for i, canon, k in mapped:
+            if canon not in f:
+                v = clean(pairs[i][1])
+                if v.lower() not in SKIP:
+                    f[canon], src[canon] = v, k
+        unmapped = list(unmapped)
         for label, canon, v in self.text_fields(raw, fmt):
             v = clean(v)
             if canon not in f and v.lower() not in SKIP:
@@ -154,9 +173,8 @@ class Metrics:
     def __init__(self, family: Family):
         self.fam = family
         self.events = self.recognised = self.partly = 0
-        self.fill: Counter = Counter()
-        self.shapes: dict = {}
-        self.src: dict = {}
+        self.cells: dict = {}                # V9: (canonical, value shape, source) -> events; fill, shapes, src in to_dict
+        self._readings: dict = {}            # sources of the fields -> the reading they make
         self.readings: Counter = Counter()
         self.unmapped: Counter = Counter()
         self.other_unmapped = 0
@@ -172,7 +190,12 @@ class Metrics:
         self.events += 1
         if ok:
             self.recognised += 1
-            r = reading(src, self.fam)
+            sk = tuple(src.values())
+            r = self._readings.get(sk)
+            if r is None:
+                if len(self._readings) >= MAX_MEMO:
+                    self._readings.clear()
+                r = self._readings[sk] = reading(src, self.fam)
             self.readings[r if envelope(raw)[1] is None else "envelope + " + r] += 1
             et = self.fam.event_type(f)
             if et is not None:
@@ -183,7 +206,7 @@ class Metrics:
                 else:
                     self.other_unmapped += 1
         else:
-            if any(k != "time" for k in f):          # a timestamp alone says nothing about the family
+            if len(f) > ("time" in f):               # a timestamp alone says nothing about the family
                 self.partly += 1
             t_ = tmpl()
             if t_ is not None:
@@ -191,21 +214,23 @@ class Metrics:
                     self.templates[t_] += 1
                 else:
                     self.other_templates += 1
-        shapes, srcs = self.shapes, self.src
+        cells = self.cells
         for canon, v in f.items():
-            self.fill[canon] += 1
-            if canon not in shapes:
-                shapes[canon], srcs[canon] = Counter(), Counter()
-            shapes[canon][_token(v)] += 1
-            srcs[canon][src[canon]] += 1
+            c = (canon, _token(v), src[canon])
+            cells[c] = cells.get(c, 0) + 1
         self.seconds += time.perf_counter() - t
         return ok
 
     def to_dict(self) -> dict:
+        fill, shapes, srcs = Counter(), {}, {}
+        for (canon, shape, s), n in self.cells.items():
+            fill[canon] += n
+            shapes.setdefault(canon, Counter())[shape] += n
+            srcs.setdefault(canon, Counter())[s] += n
         return {"version": self.fam.version, "events": self.events, "recognised": self.recognised,
-                "partly": self.partly, "fill": dict(self.fill),
-                "shapes": {k: dict(v) for k, v in self.shapes.items()},
-                "src": {k: dict(v) for k, v in self.src.items()}, "readings": dict(self.readings),
+                "partly": self.partly, "fill": dict(fill),
+                "shapes": {k: dict(v) for k, v in shapes.items()},
+                "src": {k: dict(v) for k, v in srcs.items()}, "readings": dict(self.readings),
                 "unmapped": dict(self.unmapped), "other_unmapped": self.other_unmapped,
                 "types": dict(self.types),
                 "templates": [[json.loads(t), n] for t, n in
