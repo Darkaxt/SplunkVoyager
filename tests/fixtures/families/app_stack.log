@@ -1,0 +1,9 @@
+2026-12-09 10:00:00,123 ERROR [worker-7] com.example.Cache - Refresh failed
+java.lang.IllegalStateException: cache unavailable
+    at com.example.Cache.refresh(Cache.java:42)
+%%
+ERROR:example.jobs:Job failed
+Traceback (most recent call last):
+  File "jobs.py", line 10, in run
+    raise ValueError("bad input")
+ValueError: bad input
