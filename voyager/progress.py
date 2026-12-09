@@ -7,12 +7,14 @@ import os
 import threading
 import time
 
+from voyager.voyager_settings import env
+
 ENV = "VOYAGER_STAGE_FILE"
 _last = [None]                  # (path, text, done, total) last written: a loop may report the same stage often
 
 
 def stage(text, done=None, total=None):
-    path = os.environ.get(ENV)
+    path = env(ENV)
     if not path:
         return
     key = (path, str(text)[:200], done, total)
