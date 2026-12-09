@@ -387,7 +387,7 @@ of the active stage is in `docs/plans/`.
 | 6 | COMPLETE (2026-12-09) | P1-P5, U1 (Stage 6 scope) | 0 | 1 (A1/U1: the by-path bootstrap of five job scripts, Stage 8, carried from Stage 5) | No release (ships with **Release 4.1**); see "Stage 6 evidence" below |
 | 7 | COMPLETE (2026-12-09) | H3-H5, C1-C5, U1 (Stage 7 scope) | 0 | 1 (A1/U1: the by-path bootstrap of five job scripts, Stage 8, carried from Stage 5) | **Release 4.1**; see "Stage 7 evidence" below |
 | 8 | COMPLETE (2026-12-09) | T1-T3, A5, U1 (incl. the Stage 5 deferral A1/U1: the by-path bootstrap) | 0 | 0 | **Release 5**; see "Stage 8 evidence" below |
-| 9 | ACTIVE (2026-12-09) | K1-K7 | | | **Release 6** |
+| 9 | COMPLETE (2026-12-09) | K1-K7 | 0 | 0 | **Release 6**; see "Stage 9 evidence" below |
 
 ### Stage 1 evidence (2026-12-08)
 
@@ -832,3 +832,33 @@ Release 5.1 (2026-12-09): the three minors deferred by the Stage 8 review are fi
 the field (shapes issue 1: a multi-line CSV event stopped Profile sources; the issue lookup used the search API,
 refused with 422) are fixed. Details and rulings: `docs/decisions/release-5.md`, section "Release 5.1".
 
+### Stage 9 evidence (2026-12-09, Release 6)
+
+Rulings and review outcomes: `docs/decisions/release-6.md`. Tests: `tests/test_sources_samples.py` (new) and the
+Q3 tests of `tests/test_sources_anonymise.py`.
+- K1: no "Splunk says" in any body; Splunk's values still reach the leak check (`test_no_splunk_says`,
+  `test_splunk_says_values_not_leaked`).
+- K2: a word key in 10+ of 20 events is clear, one in 2 is not; a key that is also a value never is; one event with
+  an array of the same key does not count as 10 (`test_structural_key_needs_enough_events`,
+  `test_structural_key_never_a_value`, `test_one_event_cannot_make_a_key_structural`).
+- K3: key=value and JSON samples keep keys, `=`, quoting and nesting with values as shapes; an event is whole
+  (every line); masked word runs are `<words:N>`; words with digits are masked (`test_kv_sample_*`,
+  `test_json_sample_*`, `test_whole_event_in_sample`, `test_masked_words_joined`, `test_words_with_digits_masked`).
+- K4: a free-text template keeps its generic words; a key=value value is not joined with the text after it
+  (`test_freetext_template_keeps_generic_words`, `test_masked_words_joined`).
+- K5: "Parsed:" per format with whole / text outside key=value / template only / not parsed (`test_parse_coverage`).
+- K6: samples and templates of the hostile fixtures hold no sensitive string; `<...>` in free text is not stored as
+  a key (`test_profile_keeps_no_raw_value`, `test_angle_brackets_in_free_text_are_not_keys`); every hostile
+  fixture's whole body has none (`test_no_fixture_value_in_body`).
+- K7: profiles carry `"v": 2`; older ones are not "recent" whatever their age; samples do not change the hash,
+  templates of 5% do (`test_old_profile_profiled_again`, `test_shape_hash`); a changed hash comments on the posted
+  issue (`test_changed_shape_gives_comment`).
+- GitHub's body limit: a body stays under 65,536 characters and names what it left out
+  (`test_body_stays_under_github_limit`, seen failing with the limit removed).
+- Laptops: templates cost about 24 microseconds per event; the leak check of a 53,000-character body of compact
+  JSON samples takes 0.04 s (48.7 s before the review fix; `test_large_json_sample_checked_quickly`).
+- Whole-branch review (fresh reviewer): 1 critical and 3 important fixed with tests that failed first (a minor
+  re-graded important); 1 important ruled (K2 word keys, residual risk recorded); 2 minors deferred.
+- Full suite (pipeline gate): 584 passed, 1 521 subtests; `data/` unchanged.
+- Refactoring assessment: the vocabulary and key helpers moved to `shape.py` (one owner, re-exported); the leak
+  check has one core (`_found`). No consolidation stage is needed.

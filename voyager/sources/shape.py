@@ -214,8 +214,9 @@ def _vocab() -> frozenset:
 
 @lru_cache(maxsize=4096)
 def generic_word(w: str) -> bool:
-    """Made only of generic vocabulary (key words and function words), with the key charset and digit rule."""
-    if not (1 <= len(w) <= 40) or not _KEY_RE.fullmatch(w) or sum(c.isdigit() for c in w) > 2:
+    """Made only of generic vocabulary (key words and function words), in the key charset, without digits (a
+    word with digits is often a host name: web01)."""
+    if not (1 <= len(w) <= 40) or not _KEY_RE.fullmatch(w) or any(c.isdigit() for c in w):
         return False
     vocab = _vocab()
     segs = segments(w)
@@ -245,7 +246,7 @@ def _quoted(q: str, inner) -> list:
     return [["p", '"'], *(inner(body) if body else []), ["p", '"']]
 
 
-def pieces(raw: str) -> list:
+def pieces(raw: str, xml: bool = False) -> list:
     out: list = []
     for m in _PIECE.finditer(raw.replace("\r\n", "\n")):
         if m.group("kv"):
@@ -260,7 +261,7 @@ def pieces(raw: str) -> list:
             out.append(["p", m.group("sp")])
         elif m.group("run"):
             run = m.group("run")
-            tag = bool(out) and out[-1] == ["p", "<"]           # an XML element name is a key
+            tag = xml and bool(out) and out[-1] == ["p", "<"]   # an XML element name is a key
             core = run.rstrip(".:")
             lead = "/" if core.startswith("/") and "/" not in core[1:] and len(core) > 1 else ""
             core = core[len(lead):]
@@ -361,7 +362,7 @@ class Profile:
         self.parse: Counter = Counter()               # "format:state" -> events
         self.events = 0
         self.formats: Counter = Counter()
-        self.keys: dict[str, list] = {}               # key -> [n, Counter(tokens)]
+        self.keys: dict[str, list] = {}               # key -> [n, Counter(tokens), events with the key]
         self.other_keys = 0                           # occurrences of keys past MAX_KEYS (not kept)
         self.timestamps: Counter = Counter()
         self.len_min = self.len_max = None
@@ -387,22 +388,26 @@ class Profile:
             pairs, state = fields(raw, fmt), _parse_state(s, fmt)
         self.parse[f"{fmt}:{state}"] += 1
         if len(self.samples) < self.SAMPLES:
-            self.samples.append(pieces(s))
+            self.samples.append(pieces(s, fmt == "xml"))
         if fmt in ("kv", "syslog", "text"):
             t = json.dumps(template(s, fmt))
             if t in self.templates or len(self.templates) < self.MAX_TEMPLATES:
                 self.templates[t] += 1
             else:
                 self.other_templates += 1
+        seen = set()
         for k, v in pairs:
             slot = self.keys.get(k)
             if slot is None:
                 if len(self.keys) >= self.MAX_KEYS:
                     self.other_keys += 1
                     continue
-                slot = self.keys[k] = [0, Counter()]
+                slot = self.keys[k] = [0, Counter(), 0]
             slot[0] += 1
             slot[1][token(v)] += 1
+            if k not in seen:
+                seen.add(k)
+                slot[2] += 1
         if event.get("_time"):
             self.timestamps[token(str(event["_time"]))] += 1
         n, lines = len(raw), raw.count("\n") + 1
@@ -429,7 +434,7 @@ class Profile:
             "other_templates": self.other_templates,
             "events": self.events,
             "formats": dict(self.formats),
-            "keys": {k: {"n": n, "tokens": dict(c)} for k, (n, c) in self.keys.items()},
+            "keys": {k: {"n": n, "tokens": dict(c), "events": e} for k, (n, c, e) in self.keys.items()},
             "other_keys": self.other_keys,
             "length": {"min": self.len_min or 0, "p50": pct(0.5), "p95": pct(0.95), "max": self.len_max or 0},
             "timestamps": dict(self.timestamps),

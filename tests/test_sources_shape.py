@@ -88,7 +88,7 @@ class ProfileTest(unittest.TestCase):
         d = p.to_dict()
         self.assertEqual(d["events"], 3)
         self.assertEqual(d["formats"], {"kv": 3})
-        self.assertEqual(d["keys"]["action"], {"n": 3, "tokens": {"<word>": 3}})
+        self.assertEqual(d["keys"]["action"], {"n": 3, "tokens": {"<word>": 3}, "events": 3})
         self.assertEqual(d["keys"]["port"]["tokens"], {"<int:3>": 1, "<int:2>": 1, "<int:4>": 1})
         self.assertEqual(d["keys"]["extra"]["n"], 1)
         self.assertEqual(d["length"]["min"], len("action=deny port=80"))

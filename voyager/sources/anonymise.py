@@ -149,8 +149,8 @@ def render(pseudonym: str, profile: dict, splunk_says: dict | None, values, name
     clear_parts: set = set()
 
     def structural(key, n):
-        """K2: a key made of words, seen in at least 10 events and 5% of the sample, no piece of it a value or
-        name of the sample."""
+        """K2: a key made of words, in at least 10 events and 5% of the sample (`n`: events that carry it), no
+        piece of it a value or name of the sample."""
         if not (1 <= len(key) <= 40) or not _KEY_RE.fullmatch(key) or sum(c.isdigit() for c in key) > 2:
             return False
         if n < 10 or n * 20 < events or key in banned:
@@ -199,7 +199,7 @@ def render(pseudonym: str, profile: dict, splunk_says: dict | None, values, name
             for f in sorted(by_format)) + ".")
     out += ["", "| Key | Seen | Value shapes |", "| --- | --- | --- |"]
     for key, k in profile.get("keys", {}).items():
-        out.append(f"| {name_of(key, k['n'])} | {k['n']} | {_shapes(k['tokens'])} |")
+        out.append(f"| {name_of(key, int(k.get('events') or 0))} | {k['n']} | {_shapes(k['tokens'])} |")
     if profile.get("other_keys"):
         out += ["", f"Other keys: {profile['other_keys']} occurrences of keys past the first {len(profile['keys'])}, not profiled."]
 
@@ -257,11 +257,19 @@ def render(pseudonym: str, profile: dict, splunk_says: dict | None, values, name
     return "\n".join(out) + "\n"
 
 
+# Separators for the leak check: whitespace, pipes, backticks, and the shape tokens the renderer writes (exactly
+# these, so a raw `<name>` in a sample is still looked at).
+_SPLIT = re.compile(r"[\s|`]+|<(?:empty|ipv4|ipv6|int(?::\d+)?|float|hex(?::\d+)?|uuid|ts:(?:iso8601|syslog|epoch)"
+                    r"|email|url|domain|path:(?:win|unix)|word|words(?::\d+)?|text(?::(?:1-8|9-32|33-128|129\+))?"
+                    r"|key(?:#\d+)?|syslog header)>", re.I)
+
+
 def _candidates(body: str):
-    """Every run of whole word/punctuation pieces inside each whitespace, pipe or backtick separated chunk of the
-    body, lowercased: a value or name can only appear in a body as one of these."""
+    """Every run of whole word/punctuation pieces inside each chunk of the body between separators (`_SPLIT`),
+    lowercased: a value or name can only appear in a body as one of these. A shape token is never a value, so it
+    ends a chunk; each distinct chunk is looked at once."""
     out = set()
-    for chunk in re.split(r"[\s|`]+", body.lower()):
+    for chunk in set(_SPLIT.split(body.lower())):
         pieces = re.findall(r"\w+|\W", chunk)
         for i in range(len(pieces)):
             run = ""

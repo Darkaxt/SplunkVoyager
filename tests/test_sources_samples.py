@@ -75,6 +75,29 @@ class SamplesTest(unittest.TestCase):
         self.assertIn("user=<word> action=<word> <words:4>", section(body, "Samples"))
         self.assertIn("1	user=<words> action=<words> <words>", section(body, "Line templates"))
 
+    def test_one_event_cannot_make_a_key_structural(self):                  # review 1: events, not occurrences
+        prof, values = profile_lines([json.dumps({"rows": [{"zarqcorp": i} for i in range(12)]})])
+        body = anonymised_body("st-0123456789", prof, None, values, NAMES, set())
+        self.assertNotIn("zarqcorp", body)
+
+    def test_angle_brackets_in_free_text_are_not_keys(self):                # review 3: K6
+        prof, _ = profile_lines(["mail from John <jkowalski@zarq.example> rejected"])
+        self.assertNotIn("jkowalski", json.dumps([prof["samples"], prof["templates"]]))
+
+    def test_words_with_digits_masked(self):                                # review 5: host names in free text
+        prof, values = profile_lines(["connect to web01 from proxy02 failed"])
+        body = anonymised_body("st-0123456789", prof, None, values, NAMES, set())
+        self.assertNotIn("web01", body)
+        self.assertNotIn("proxy02", body)
+
+    def test_large_json_sample_checked_quickly(self):                        # review 4: laptops
+        import time
+        lines = [json.dumps({f"field{i}": f"val-{i}-x" for i in range(1500)}, separators=(",", ":"))] * 5
+        prof, values = profile_lines(lines)
+        t = time.perf_counter()
+        anonymised_body("st-0123456789", prof, None, values, NAMES, set())
+        self.assertLess(time.perf_counter() - t, 2)
+
     def test_no_splunk_says(self):                                          # K1
         says = {"user": {"count": 3, "distinct_count": 2, "values": '[{"value":"jdoe","count":2}]'}}
         body = body_of("secrets.log", splunk_says=says)
