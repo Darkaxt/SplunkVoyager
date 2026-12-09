@@ -1044,8 +1044,10 @@ choice, graph facts) and `tests/test_families_cost.py` (V9).
   last and a tie goes to the other family (`ChoiceTest`).
 - V8: a transform window writes the facts of family-recognised events into graph.db with the family as parser,
   its version and the redacted excerpt; kinds are mapped or dropped (`GraphFactsTest`).
-- V9: 55-57 microseconds per event over 2,860 fixture events and 7 families (best of five, collector off); the
-  measure varies by about 10% with machine load.
+- V9: 52 microseconds per event over 2,860 fixture events and 7 families (best of twenty, collector off). A full
+  suite under load first measured 62.7 with the best of five: the parse time is now timed on every 16th event and
+  scaled (two clock reads per family and event cost more than the estimate they serve), and the check takes the
+  best of twenty runs, as load only ever adds time. The budget stays at 60.
 - V7 (per issue, from the latest reports): every source issue is either read by a family through a reading added
   or checked from its templates, or answered with why no parser can read it: #19 (masked words, no level, method,
   status or address), #47 (pipe columns with no method or URI, the words masked), #48 (identity daemon diagnostics
@@ -1065,5 +1067,6 @@ choice, graph facts) and `tests/test_families_cost.py` (V9).
   lines with no level as 3164; `_DETAIL` values are not validated (`unknown`, `localhost:80`, `0(root)`); the
   directory extra pairs miss the key-layout cache. Each shows in the metrics if it matters.
 - The unix agent fixture and the host-program list use a generic program name instead of a vendor's.
+- Full suite (pipeline gate, at 0b528bf): 697 passed, 1 869 subtests.
 - Refactoring assessment: one envelope reader, one `extra_pairs` hook for readings outside the key pairs, one
   guard in `Metrics.add`. No consolidation stage is needed.

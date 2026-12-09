@@ -30,8 +30,10 @@ what it costs if wrong.
   family recognises, with the family as parser and its version and the event's redacted excerpt; kinds outside
   graph.db's are mapped (service to account, object to file) or dropped when the value is not a valid entity.
 - **Cost (V9).** Every family together stays under 60 microseconds per event on the fixtures (measured best of
-  five with the cyclic collector off). The per-event work every family repeats (envelope, key layout, value shape)
-  is done once per event. On this machine the measure varies between about 50 and 59 microseconds with load.
+  twenty with the cyclic collector off; load only ever adds time). The per-event work every family repeats
+  (envelope, key layout, value shape) is done once per event, and each family's parse time is measured on every
+  16th event and scaled. Cost if wrong: the reported parse time is an estimate, off by the variance of one event in
+  sixteen; a slower machine can fail the check on unchanged code.
 - **Sources no parser can read are answered, not forced (V7).** A source whose events carry no structure a parser
   can use (masked words without a level, method, status or address; protocol diagnostics with nothing to read) is
   answered on its issue with the templates as the evidence, instead of a reading guessed from masked shapes.
