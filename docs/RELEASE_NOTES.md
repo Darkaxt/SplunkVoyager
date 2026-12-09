@@ -1,5 +1,27 @@
 # Release notes
 
+## Release 8.1 (2026-12-09): an update re-profiles even while an older run is going; the outbox is a queue; the beacon
+
+- **A profiler run started before an update is replaced.** A run outlives Voyager's restart and goes on with the
+  code it started with, so its reports had no parser metrics, and while it ran no new run could start. The hourly
+  check now stops a run started by other parser versions and starts one with the current parsers; the new run
+  skips sources the current parsers already profiled.
+- **The first check comes five minutes after Voyager starts**, not an hour, so an update's re-profile starts soon.
+- **The outbox is a queue, not a ledger.** A report leaves the Sources page's outbox once it is posted or
+  discarded; the outbox shows only reports still waiting (pending, failed or blocked), numbered 1, 2, 3 by row.
+  Which issue each source reports to is kept per source, so later shapes still go to the same issue as comments.
+  On the first start after the update, the finished entries are cleared and their issue numbers kept.
+- **The beacon.** While posting is on, Voyager keeps one issue in the reporting repository, "Splunktego beacon",
+  and rewrites it five minutes after start and then every hour: its memory and average CPU, the job processes it
+  runs, the machine's free RAM and disk, the Splunk session, the profiler's and the poster's last runs, the outbox,
+  and how many sourcetypes the parsers read, at least 80% of their events (the ones under that by pseudonym). Only numbers, fixed words and
+  pseudonyms are sent: no source names, paths, hosts or error texts.
+
+### Do this after updating
+
+Nothing: within minutes of the restart (with a Splunk session open) the old run is stopped and a new one starts.
+Reports it makes carry the "Parser metrics" section.
+
 ## Release 8 (2026-12-09): every reported source is read
 
 - **Syslog relays are unwrapped** before any parser reads an event: RFC 5424 and RFC 3164 headers, with a relay's

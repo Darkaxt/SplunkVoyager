@@ -596,8 +596,9 @@ def _refresh_analysis_steps(d, job):
     job["step"] = step
 
 
-def stop_job(slug, jid):
-    jd = inv_dir(slug) / "jobs" / jid
+def stop_job(slug, jid, d=None):
+    """`d`: the jobs' folder when they are not an investigation's (the source profiler's)."""
+    jd = Path(d or inv_dir(slug)) / "jobs" / jid
     job = _read(jd / "job.json", {})
     pid = job.get("pid")
     if pid and not _alive(pid, jid):
@@ -1204,8 +1205,10 @@ def start_profiler():
         argv += ["--app", inst["app"]]
     d = _profiler_dir()
     d.mkdir(parents=True, exist_ok=True)
+    from voyager import families
     jid = _new_job(d, "profiler", "Profile Splunk sources" + ("" if "--post" in argv else " (nothing is sent)"),
-                   [{"name": "Profile sources", "argv": argv}], lock="profiler")
+                   [{"name": "Profile sources", "argv": argv}], lock="profiler",
+                   meta={"parser_versions": families.versions()})      # M2: the parsers this run reads with
     _spawn(d / "jobs" / jid)
     return jid
 
@@ -1226,8 +1229,69 @@ def profiler_tick(active=None):
         return None
     try:
         return start_profiler()
+    except ValueError:
+        return None
+    except RuntimeError:                       # a run is going: replace it if older parsers started it
+        if not _stop_stale_profiler():
+            return None
+    try:
+        return start_profiler()
     except (RuntimeError, ValueError):
         return None
+
+
+def beacon_tick(active=None, gh=None, log=None):
+    """The app's hourly beacon (Release 8.1): while posting is on, rewrite this install's beacon issue with the
+    app's resource use and the state of its areas. Returns the issue number, or None when nothing was sent. Never
+    raises: a failed beacon is logged by its category only and the next hour tries again."""
+    from voyager import secret_store
+    from voyager.sources import beacon, github
+    from voyager.sources.profiler import parsers_changed
+    from voyager.sources.store import open_sources
+    log = log or logger.info
+    s = voyager_settings.load()
+    if not (s.get("posting_enabled") and s.get("source_repo")):
+        return None
+    d = sources_data_dir()
+    try:
+        if gh is None:
+            token = secret_store.get_secret(d, "github_token")
+            if not token:
+                return None
+            gh = github.GitHub(s["source_repo"], token, s.get("proxy_url") or "", s.get("proxy_user") or "",
+                               secret_store.get_secret(d, "proxy_password") or "")
+        if active is None:
+            from app.models.database import Session
+            active = bool(Session.get_all_active())
+        jobs, posts = profiler_jobs(limit=1), profiler_jobs(kind="poster", limit=1)
+        st = open_sources(d)
+        try:
+            snap = beacon.snapshot(st, d, profiler=jobs[0] if jobs else None, poster=posts[0] if posts else None,
+                                   session=active, stale_parsers=parsers_changed(d))
+            return beacon.send(st, gh, beacon.render(snap), log)
+        finally:
+            st.close()
+    except github.PostError as x:
+        log(f"Beacon not sent ({x.category})")
+    except Exception as e:                                 # noqa: BLE001 - the category only, never the text
+        log(f"Beacon not sent ({type(e).__name__})")
+    return None
+
+
+def _stop_stale_profiler() -> bool:
+    """M2: stop the profiler runs started by other parser versions (or before runs recorded them). A job outlives
+    the app's restart after an update and goes on with the code it started with, and while it runs no other can
+    start; the next run skips the sources the current parsers already profiled. True when one was stopped."""
+    from voyager import families
+    stopped = False
+    current = families.versions()
+    for j in profiler_jobs():
+        busy = j.get("status") in ("queued", "waiting", "running")
+        if busy and (j.get("meta") or {}).get("parser_versions") != current:
+            logger.info(f"Stopping {j['id']}: started by other parsers than this version's")
+            stop_job(None, j["id"], d=_profiler_dir())
+            stopped = True
+    return stopped
 
 
 def start_transform(slug, kind, key, transform, earliest=None, latest=None):

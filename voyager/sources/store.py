@@ -1,9 +1,13 @@
-"""Source reporting store: `data/sources/sources.db` (schema_version 1, U1).
+"""Source reporting store: `data/sources/sources.db` (schema_version 2, U1).
 
 meta      key/value: schema_version, the pseudonym key (DPAPI-protected, created once)
 names     pseudonym -> (kind, real name): the local-only map shown on the Sources page, never posted
 profiles  last shape profile per pseudonym
-outbox    every body before it may leave: pending | posted | failed | blocked | discarded
+outbox    the queue: every body that has not left yet (pending | failed | blocked). A posted or discarded entry
+          leaves it (Release 8.1: a queue, not a ledger).
+reports   per source, what has already left or been turned down: its GitHub issue, when it was last posted, and
+          whether its last shape was discarded. Version 1 kept this in finished outbox rows; opening such a
+          database moves it here and drops those rows.
 """
 from __future__ import annotations
 
@@ -21,7 +25,7 @@ from voyager.sources.shape import Profile
 
 PROFILE_VERSION = Profile.VERSION
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 PREFIX = {"index": "ix", "sourcetype": "st", "source": "src", "host": "h"}
 
 _SCHEMA = """
@@ -32,6 +36,7 @@ CREATE TABLE IF NOT EXISTS profiles (pseudonym TEXT PRIMARY KEY, kind TEXT NOT N
 CREATE TABLE IF NOT EXISTS outbox (id INTEGER PRIMARY KEY AUTOINCREMENT, pseudonym TEXT NOT NULL,
     action TEXT NOT NULL, body TEXT NOT NULL, status TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '',
     created REAL NOT NULL, posted_at REAL, issue INTEGER);
+CREATE TABLE IF NOT EXISTS reports (pseudonym TEXT PRIMARY KEY, issue INTEGER, posted_at REAL, discarded_at REAL);
 """
 
 
@@ -46,6 +51,8 @@ class SourcesStore:
         elif int(row[0]) > SCHEMA_VERSION:
             self.db.close()
             raise RuntimeError(f"sources.db schema {row[0]} is newer than this version understands")
+        elif int(row[0]) < 2:
+            self._migrate_v1()
         row = self.db.execute("SELECT value FROM meta WHERE key='pseudonym_key'").fetchone()
         if row is None:
             secret = base64.b64encode(os.urandom(32)).decode("ascii")
@@ -57,6 +64,29 @@ class SourcesStore:
 
     def close(self):
         self.db.close()
+
+    def _migrate_v1(self):
+        """Version 1 kept finished entries in the outbox: move each source's issue and dates to `reports`, then
+        drop the finished rows. One transaction: a failure leaves version 1 as it was."""
+        with self.db:
+            self.db.execute(
+                "INSERT OR REPLACE INTO reports (pseudonym, issue, posted_at, discarded_at) "
+                "SELECT pseudonym, (SELECT o2.issue FROM outbox o2 WHERE o2.pseudonym=o.pseudonym "
+                "AND o2.issue IS NOT NULL ORDER BY o2.id DESC LIMIT 1), "
+                "MAX(CASE WHEN status='posted' THEN COALESCE(posted_at, created) END), "
+                "MAX(CASE WHEN status='discarded' THEN created END) "
+                "FROM outbox o WHERE status IN ('posted', 'discarded') OR issue IS NOT NULL GROUP BY pseudonym")
+            self.db.execute("DELETE FROM outbox WHERE status NOT IN (?,?,?)", self.OPEN)
+            self.db.execute("UPDATE meta SET value=? WHERE key='schema_version'", (str(SCHEMA_VERSION),))
+
+    def _report(self, pseudonym: str, **cols):
+        self.db.execute("INSERT OR IGNORE INTO reports (pseudonym) VALUES (?)", (pseudonym,))
+        for k, v in cols.items():
+            self.db.execute(f"UPDATE reports SET {k}=? WHERE pseudonym=?", (v, pseudonym))
+
+    def _pseudonym_of(self, eid: int):
+        r = self.db.execute("SELECT pseudonym FROM outbox WHERE id=?", (eid,)).fetchone()
+        return r[0] if r else None
 
     def pseudonym(self, kind: str, name: str) -> str:
         digest = hmac.new(self._key, f"{kind}\0{name}".encode("utf-8"), hashlib.sha256).hexdigest()
@@ -75,9 +105,9 @@ class SourcesStore:
 
     def queue(self, pseudonym: str, kind: str, body: str, shape_hash: str, status: str, reason: str,
               profile: dict, source: str):
-        """Record a profile and the body it gives. An entry not yet posted is refreshed in place; after a posted or
-        discarded one, an unchanged shape adds nothing and a changed one adds a comment. Returns the entry id or
-        None."""
+        """Record a profile and the body it gives. An entry not yet posted is refreshed in place; once the source's
+        last shape was posted or discarded, an unchanged shape adds nothing and a changed one adds an entry: a
+        comment when the source was posted before, else an issue. Returns the entry id or None."""
         prev = self.db.execute("SELECT shape_hash FROM profiles WHERE pseudonym=?", (pseudonym,)).fetchone()
         now = time.time()
         row = self.db.execute("SELECT id FROM outbox WHERE pseudonym=? AND status IN (?,?,?) ORDER BY id DESC "
@@ -87,10 +117,11 @@ class SourcesStore:
                             (body, status, reason, now, row[0]))
             eid = row[0]
         elif prev is not None and prev[0] == shape_hash and self.db.execute(
-                "SELECT 1 FROM outbox WHERE pseudonym=?", (pseudonym,)).fetchone():
+                "SELECT 1 FROM reports WHERE pseudonym=? AND (posted_at IS NOT NULL OR discarded_at IS NOT NULL)",
+                (pseudonym,)).fetchone():
             eid = None
         else:
-            posted = self.db.execute("SELECT 1 FROM outbox WHERE pseudonym=? AND status='posted'",
+            posted = self.db.execute("SELECT 1 FROM reports WHERE pseudonym=? AND posted_at IS NOT NULL",
                                      (pseudonym,)).fetchone()
             cur = self.db.execute("INSERT INTO outbox (pseudonym, action, body, status, reason, created) "
                                   "VALUES (?, ?, ?, ?, ?, ?)",
@@ -122,34 +153,54 @@ class SourcesStore:
         return self._row(r[:-1], r[-1]) if r else None
 
     def set_status(self, eid: int, status: str, reason: str = "", issue=None):
-        self.db.execute("UPDATE outbox SET status=?, reason=?, issue=COALESCE(?, issue), "
-                        "posted_at=CASE WHEN ?='posted' THEN ? ELSE posted_at END WHERE id=?",
-                        (status, reason, issue, status, time.time(), eid))
+        """An open status updates the entry; `posted` or `discarded` finishes it: the source's report records it
+        and the entry leaves the queue."""
+        ps = self._pseudonym_of(eid)
+        if ps is None:
+            return
+        if issue is not None:
+            self._report(ps, issue=int(issue))
+        if status == "posted":
+            self._report(ps, posted_at=time.time(), discarded_at=None)
+        elif status == "discarded":
+            self._report(ps, discarded_at=time.time())
+        if status in self.OPEN:
+            self.db.execute("UPDATE outbox SET status=?, reason=?, issue=COALESCE(?, issue) WHERE id=?",
+                            (status, reason, issue, eid))
+        else:
+            self.db.execute("DELETE FROM outbox WHERE id=?", (eid,))
         self.db.commit()
 
     def issue_of(self, pseudonym: str):
-        """The GitHub issue of this source, or None: the newest one recorded, posted or not (an issue made by a
-        post that failed halfway is still the source's issue; GitHub's search may not show it for hours)."""
-        r = self.db.execute("SELECT issue FROM outbox WHERE pseudonym=? AND issue IS NOT NULL "
-                            "ORDER BY id DESC LIMIT 1", (pseudonym,)).fetchone()
+        """The GitHub issue of this source, or None. An issue made by a post that failed halfway is the source's
+        issue too (GitHub's search may not show it for hours)."""
+        r = self.db.execute("SELECT issue FROM reports WHERE pseudonym=? AND issue IS NOT NULL",
+                            (pseudonym,)).fetchone()
         return int(r[0]) if r else None
 
     def forget_issue(self, pseudonym: str, number: int):
         """The issue is gone from GitHub (deleted or transferred): stop pointing at it."""
+        self.db.execute("UPDATE reports SET issue=NULL WHERE pseudonym=? AND issue=?", (pseudonym, int(number)))
         self.db.execute("UPDATE outbox SET issue=NULL WHERE pseudonym=? AND issue=?", (pseudonym, int(number)))
         self.db.commit()
 
     def set_issue(self, eid: int, number: int):
-        self.db.execute("UPDATE outbox SET issue=? WHERE id=?", (int(number), eid))
-        self.db.commit()
+        ps = self._pseudonym_of(eid)
+        if ps is not None:
+            self._report(ps, issue=int(number))
+            self.db.execute("UPDATE outbox SET issue=? WHERE id=?", (int(number), eid))
+            self.db.commit()
 
     def mark_posted(self, eid: int, body: str, number: int) -> bool:
-        """Mark the entry posted only if its body is still the one that was sent; a job that refreshed it in the
-        meantime left a newer shape, which stays pending for the next run. Returns whether it was marked."""
-        cur = self.db.execute("UPDATE outbox SET status='posted', reason='', issue=?, posted_at=? "
-                              "WHERE id=? AND body=?", (int(number), time.time(), eid, body))
+        """Finish the entry only if its body is still the one that was sent; a job that refreshed it in the
+        meantime left a newer shape, which stays pending for the next run. Returns whether it was finished."""
+        r = self.db.execute("SELECT pseudonym FROM outbox WHERE id=? AND body=?", (eid, body)).fetchone()
+        if r is None:
+            return False
+        self._report(r[0], issue=int(number), posted_at=time.time(), discarded_at=None)
+        self.db.execute("DELETE FROM outbox WHERE id=?", (eid,))
         self.db.commit()
-        return cur.rowcount == 1
+        return True
 
     def get_meta(self, key: str):
         row = self.db.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
