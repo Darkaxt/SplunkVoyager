@@ -42,7 +42,8 @@ class LayoutTest(unittest.TestCase):
 
     def test_no_sys_path_edits_in_library_code(self):
         found = [f"{rel}:{n}" for rel, text in library_files() for n, line in enumerate(text.splitlines(), 1)
-                 if re.search(r"sys\.path\.(insert|append)", line) and rel.as_posix() != "voyager/vendored.py"]
+                 if re.search(r"sys\.path\.(insert|append)", line) and rel.as_posix() != "voyager/vendored.py"
+                 and not (rel.as_posix() in Release4LaunchTest.SCRIPTS and "U1" in line)]
         self.assertEqual(found, [])
 
     def test_steps_start_with_python_m(self):
@@ -116,6 +117,20 @@ class JobTest(unittest.TestCase):
         started[0].wait(timeout=120)   # the runner holds log.txt open until it exits; the temp folder goes after it
         self.assertIn("newer Voyager", (self.jd / "log.txt").read_text(encoding="utf-8", errors="replace"))
 
+
+
+class Release4LaunchTest(unittest.TestCase):
+    """A Release 4 jobrun still alive at the update starts these by path, without PYTHONPATH (U1)."""
+    SCRIPTS = ["voyager/transform_job.py", "voyager/graph/legacy.py", "voyager/sources/structure_job.py",
+               "voyager/sources/github.py", "voyager/sources/profiler.py"]
+
+    def test_scripts_run_by_path(self):
+        env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+        with tempfile.TemporaryDirectory() as tmp:
+            for rel in self.SCRIPTS:
+                r = subprocess.run([PY, "-B", str(ROOT / rel), "--help"], cwd=tmp, env=env, capture_output=True,
+                                   text=True, timeout=120)
+                self.assertEqual(r.returncode, 0, (rel, r.stderr[-1500:]))
 
 class PackagingTest(unittest.TestCase):
     """A4: pyproject.toml describes the project; setup.py is gone and nothing refers to it."""

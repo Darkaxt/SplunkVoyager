@@ -295,23 +295,30 @@ Settings page are the usual way.
 
 | Path | Contents |
 | --- | --- |
-| `run.py`, `app/`, `monitors/` | web app and terminal dashboard |
-| `jobrun.py` | runs one job's steps, detached from the web app |
-| `updater.py` | update check, fast-forward and rollback used by `run.py` |
+| `run.py`, `app/`, `monitors/` | web app and terminal dashboard (`app/static/js/main.js` puts the shared page helpers in `window.Voyager`) |
+| `voyager/` | the library: everything below lives here, run as `python -m voyager.<module>` |
+| `voyager/jobrun.py` | runs one job's steps, detached from the web app |
+| `voyager/updater.py` | update check, fast-forward and rollback used by `run.py` |
+| `voyager/voyager_settings.py` | settings file and the environment variables (the only place that reads them) |
+| `voyager/common.py` | shared helpers: timestamps, SPL quoting, atomic JSON writes, stored-format versions |
+| `voyager/vendored.py` | the one place that puts `payload_analyzer/` on the import path |
 | `requirements.lock`, `tools/lock_requirements.py` | hash-pinned dependencies the updater installs, and its generator |
-| `cookie_crypt.py` | session cookies at rest: DPAPI on Windows, owner-only files elsewhere |
-| `splunk_export.py` | resumable, windowed Splunk pulls: each window to an in-process sink (or part files on its own) |
-| `network_feed.py` | query builder, the window-by-window network run (`stream`, `refresh`), the older batch merge, findings |
-| `network_map.py`, `network_map_template.html` | attack map of a network run |
-| `auth_analysis.py` | authentication analysis of an entity-mapper investigation (+ `auth_report_template.html`) |
-| `bf_check.py` | quick brute-force check: who sent failed logons to whom |
-| `auth_samples.py` | sample raw events per sourcetype and kind from what the pulls kept |
-| `credentials.py` | credentials in request URLs: scan, credentials.jsonl, report section |
-| `blocklist.py` | global blocklist for the findings lists |
-| `exportfiles.py` | export folders of hand-made and older runs: part files, per-window zips or `export.zip`; `pack` command |
-| `htmlsafe.py` | JSON for the `<script>` blocks of the generated reports (log values stay data) |
-| `attack_store.py` | network run store (SQLite): every payload and request group |
-| `pivot_graph.py`, `pivot_graph_template.html` | entity mapper |
+| `pyproject.toml` | project metadata; dependencies come from `requirements.txt` |
+| `voyager/cookie_crypt.py` | session cookies at rest: DPAPI on Windows, owner-only files elsewhere |
+| `voyager/splunk_export.py` | resumable, windowed Splunk pulls: each window to an in-process sink (or part files on its own) |
+| `voyager/network/` | network runs: `query` (SPL builder), `merge` (older batch merge), `report` (findings), `runner` (the window-by-window `stream` and `refresh`); `voyager/network_feed.py` is the command line |
+| `voyager/network_map.py` | attack map of a network run |
+| `voyager/auth_analysis.py` | authentication analysis of an entity-mapper investigation |
+| `voyager/bf_check.py` | quick brute-force check: who sent failed logons to whom |
+| `voyager/auth_samples.py` | sample raw events per sourcetype and kind from what the pulls kept |
+| `voyager/credentials.py` | credentials in request URLs: scan, credentials.jsonl, report section |
+| `voyager/blocklist.py` | global blocklist for the findings lists |
+| `voyager/exportfiles.py` | export folders of hand-made and older runs: part files, per-window zips or `export.zip`; `pack` command |
+| `voyager/htmlsafe.py` | JSON for the `<script>` blocks of the generated reports (log values stay data) |
+| `voyager/attack_store.py` | network run store (SQLite): every payload and request group |
+| `voyager/pivot_graph.py` | entity mapper |
+| `templates/reports/` | HTML templates of the generated reports (attack map, network map, auth report, entity mapper) |
+| `*.py` in the root (except `run.py`) | small shims so older commands and job files (`python network_feed.py ...`) keep working |
 | `payload_analyzer/` | Payload Analyzer, unchanged copy (commit in `UPSTREAM_COMMIT`), standard library only |
 | `data/` | your local state: session cookies, settings, investigations. Never commit it |
 

@@ -181,6 +181,11 @@ SplunkVoyager/
 │   ├── `session_monitor.py`
 │   ├── `system_monitor.py`
 │   └── `terminal_ui.py`
+├── voyager/                       # the library (python -m voyager.<module>): jobs, pulls, network runs,
+│   │                              # reports, settings, updater; common.py holds the shared helpers
+│   └── network/                   # query, merge, report, runner (network_feed.py is the CLI)
+├── templates/reports/             # HTML templates of the generated reports
+├── `*.py` (root)                  # shims for older commands and Release 4 job files
 ├── `run.py`                       # Application entry point
 ├── `pyproject.toml`               # Project metadata; dependencies from requirements.txt
 └── `requirements.txt`             # Dependencies

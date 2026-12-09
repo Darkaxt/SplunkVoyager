@@ -1,5 +1,6 @@
 /* Investigations GUI */
 window.WB = (window.Voyager = window.Voyager || {}).workbench = (() => {
+const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
   const $ = s => document.querySelector(s);
   const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
   async function api(url, body, method) {

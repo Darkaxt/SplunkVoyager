@@ -54,6 +54,26 @@ class GlobalsTest(unittest.TestCase):
                 self.assertEqual(out["page"]["added"], ["WB"], out)
 
 
+
+class HelperUseTest(unittest.TestCase):
+    def test_bare_helpers_come_from_voyager(self):
+        """main.js keeps its helpers inside its IIFE: a page script that calls one by its bare name must take it
+        from window.Voyager (const {...} = window.Voyager) or define its own."""
+        found = []
+        for f in sorted(JS.glob("*.js")):
+            if f.name == "main.js":
+                continue
+            s = f.read_text(encoding="utf-8")
+            code = re.sub(r"//[^\n]*", "", s)
+            taken = set()
+            for m in re.finditer(r"const\s*\{([^}]*)\}\s*=\s*(?:window\.)?Voyager\b", code):
+                taken |= {n.strip() for n in m.group(1).split(",")}
+            own = set(re.findall(r"(?:function\s+|(?:const|let|var)\s+)([A-Za-z_$][\w$]*)", code))
+            for h in HELPERS:
+                if re.search(rf"(?<![\w$.]){h}\b(?!\s*:)", code) and h not in taken and h not in own:
+                    found.append(f"{f.name}: {h}")
+        self.assertEqual(found, [])
+
 class TemplatesTest(unittest.TestCase):
     INLINE = re.compile(r"<script(?![^>]*\bsrc=)(?![^>]*application/json)[^>]*>(.*?)</script>", re.S)
 

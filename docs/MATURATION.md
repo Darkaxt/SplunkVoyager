@@ -352,7 +352,7 @@ of the active stage is in `docs/plans/`.
 | 4.1 | COMPLETE (2026-12-09) | N1-N6 | 0 | 1 (U1 versions of investigation and job JSON, Stage 5, carried) | **Release 3.1**; see "Stage 4.1 evidence" below |
 | 4.2 | COMPLETE (2026-12-09) | X1-X7 | 0 | 1 (U1 versions of investigation and job JSON, Stage 5, carried) | **Release 3.2**; see "Stage 4.2 evidence" below |
 | 4.3 | COMPLETE (2026-12-09) | W0-W8, U1 | 0 | 1 (U1 versions of investigation and job JSON, Stage 5, carried) | **Release 4**; see "Stage 4.3 evidence" below |
-| 5 | ACTIVE (2026-12-09) | | | | Plan: `docs/plans/2026-12-09-stage5-package-structure.md` |
+| 5 | COMPLETE (2026-12-09) | A1-A4, A6, A7, U1 (incl. the Stage 3 deferral: versions of investigation and job JSON) | 0 | 1 (A1/U1: remove the by-path bootstrap of five job scripts, Stage 8) | No release (ships with **Release 4.1**); see "Stage 5 evidence" below |
 | 6 | planned | | | | |
 | 7 | planned | | | | |
 | 8 | planned | | | | |
@@ -658,3 +658,40 @@ Plan: `docs/plans/2026-12-09-stage4.3-no-dumps.md`; its rulings are listed in th
 - Refactoring assessment: the batch network path (`merge`, `analyse`) and the part-file readers stay only for
   older investigations and hand exports, each beside its stream counterpart; one store per consumer (`stream.db`,
   `mapper.db`, `graph.db`) owns its windows. No consolidation stage is needed.
+
+### Stage 5 evidence (2026-12-09, no release: ships with Release 4.1)
+
+Plan: `docs/plans/2026-12-09-stage5-package-structure.md`; its 25 rulings are in the plan ledger.
+- A2/U1: `voyager/common.py` holds the one timestamp parser (`to_epoch`, each caller's old handling of times
+  without an offset kept), `spl_quote`, `write_json_atomic`/`read_json` and `check_version`. Investigation and
+  job JSON carry `version` 1; a file without one reads as Releases 1-4, a newer one is refused with a clear
+  message (listing shows it with the error). This closes the Stage 3 tracked deferral (`tests/test_common.py`,
+  Release 1-4 fixtures through the new readers).
+- A3: environment variables are read only through `voyager_settings.env`, all listed in the README
+  (`tests/test_settings_env.py`).
+- A1/A7 templates/U1: the library is the `voyager/` package (run as `python -m voyager.<module>`); every root
+  script is a shim that aliases itself to the package module, so `import network_feed`, `python network_feed.py`
+  and a Release 4 job's stored argv reach the same code; `jobrun` maps Release 4 script paths to `-m`; the report
+  templates are in `templates/reports/` and found from any working directory; `voyager/vendored.py` is the only
+  `sys.path` edit (`tests/test_package_layout.py`).
+- A6: `voyager/network/` (query, merge, report, runner; no import cycle); `network_feed.py` is the command line.
+  Fixed on the way: a slice loop that never ended when a slice failed with others still queued
+  (`tests/test_network_package.py`).
+- A4: `pyproject.toml` (version 4.1, dependencies from `requirements.txt`) replaces `setup.py`.
+- A7: `main.js` puts the shared helpers in `window.Voyager`; each page script is one IIFE that takes what it uses
+  from it; the investigations pages keep `WB` (= `Voyager.workbench`); the detail templates pass their values as
+  JSON (`|tojson`, which also fixes HTML-escaped values inside JS strings). `tests/test_page_scripts.py`: added
+  globals per script, inline template scripts, bare helper use, the rendered configuration with quotes, `&` and
+  `</script>`. Every page loaded in the isolated harness without a console error.
+- Whole-branch review (fresh Opus reviewer): one critical (`workbench.js` called `vConfirm` as a global, so every
+  confirmed action failed closed) and one important (a Release 4 runner alive at the update starts five job
+  scripts by path without `PYTHONPATH`) fixed with RED then GREEN tests; 5 minors deferred in the plan ledger.
+- Full suite (pipeline gate): 441 passed, 1313 subtests passed in 342 s; `data/` unchanged.
+- Tracked deferral: `voyager/transform_job.py`, `voyager/graph/legacy.py`, `voyager/sources/{structure_job,github,
+  profiler}.py` put the repository root on `sys.path` when started by path (`__main__` without a package), for a
+  Release 4 runner still alive at the update (U1). Destination: Stage 8 (after Release 4.1 has shipped): remove
+  the five guarded lines and their exception in `test_no_sys_path_edits_in_library_code`. Verify: that test
+  without the exception.
+- Refactoring assessment: the helpers duplicated between `jobrun.py` and `app/services/workbench.py` are one
+  implementation now; the batch and stream network paths stay side by side for older runs (as in Stage 4.3). No
+  consolidation stage is needed.
