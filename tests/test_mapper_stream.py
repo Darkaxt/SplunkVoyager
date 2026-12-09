@@ -272,7 +272,7 @@ class MockRunTest(unittest.TestCase):
             try:
                 self.assertGreater(con.execute("SELECT count(*) FROM s1").fetchone()[0], 0)
                 self.assertGreater(con.execute("SELECT count(*) FROM ent").fetchone()[0], 0)
-                self.assertGreater(con.execute("SELECT count(*) FROM auth_event").fetchone()[0], 0)   # linux_secure
+                self.assertGreater(con.execute("SELECT count(*) FROM auth_block").fetchone()[0], 0)   # linux_secure
             finally:
                 con.close()
             g = graph(case)

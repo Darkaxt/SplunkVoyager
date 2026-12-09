@@ -442,7 +442,7 @@ def _auth_db(nd):
     import sqlite3
     con = sqlite3.connect(f"file:{p.as_posix()}?mode=ro", uri=True, timeout=60)
     try:
-        ok = con.execute("SELECT 1 FROM sqlite_master WHERE name = 'auth_event'").fetchone()
+        ok = con.execute("SELECT 1 FROM sqlite_master WHERE name = 'auth_block'").fetchone()
     finally:
         con.close()
     return p if ok else None

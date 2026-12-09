@@ -33,9 +33,20 @@ def shape(raw):
     return re.sub(r"\d+", "#", raw)[:300]
 
 
+# kind_of runs on every pulled event: the patterns on the lower-cased text (no re.I), each tried only when one of
+# the literals every one of its alternatives contains is there (same result as KINDS, about half the time)
+_LOW = [(k, re.compile(rx.pattern.lower())) for k, rx in KINDS]
+_LIT = {"lockout": ("28000", "locked", "4740"),
+        "failed": ("1017", "invalid username", "logon denied", "failed", "authentication failure", "4625", "auth",
+                   "incorrect password"),
+        "successful": ("4624", "accepted ", "session opened", "establish", "logon", "connect", "logged in",
+                       "login succe")}
+
+
 def kind_of(raw):
-    for k, rx in KINDS:
-        if rx.search(raw):
+    low = raw.lower()
+    for k, rx in _LOW:
+        if any(x in low for x in _LIT[k]) and rx.search(low):
             return k
     return "other"
 

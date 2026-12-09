@@ -12,8 +12,9 @@ what the pivot graph and the authentication analysis need is committed with the 
                ent / ent_bin: entities (pivot_graph.extract of the redacted event) with counts, span, 60-s bins
                ent_sample: up to 3 sample events per entity and value, sample_ev: those events whole (N4)
                co / co_bin / co_seen / co_sample: two values in one event (each event once per pair)
-  auth         auth_event: every authentication event parsed (auth_analysis parsers), raw kept whole (N1),
-               deduplicated across pulls (auth_seen); auth_stat / auth_cov: the analysis' counters;
+  auth         auth_block: every authentication event parsed (auth_analysis parsers), raw kept whole (N1),
+               deduplicated across pulls (auth_seen), in zlib blocks of up to AUTH_BLOCK events sorted by time
+               (read back merged, auth_events); auth_stat / auth_cov: the analysis' counters;
                auth_kind / auth_sample: auth_samples.py's kinds and a few events of each shape
 
 Bins are stored at 60 s, so the graph sums them exactly to the 1, 5, 15 or 60 minutes asked at build time. A run
@@ -21,10 +22,12 @@ is dropped with its folder (stale pull, new range, value removed). Pre-4.3 pull 
 once through the same sinks (ingest_legacy) and never changed (U1, W8).
 """
 import hashlib
+import heapq
 import json
 import re
 import sqlite3
 import sys
+import zlib
 from collections import Counter, defaultdict
 from pathlib import Path
 
@@ -43,6 +46,7 @@ SAMPLES = 3                 # sample events per entity (as the graph always kept
 CO_SAMPLES = 5              # per pair of values
 SAMPLE_ENTS = 20000         # entities of a pull that keep samples (the graph's default --table-limit)
 AUTH_SAMPLES = 10           # auth_samples.py: events per pull, sourcetype, kind and shape at most
+AUTH_BLOCK = 5000           # authentication events per compressed block (bounds the sink's and reader's memory)
 BIN = 60
 
 SCHEMA = """
@@ -67,7 +71,7 @@ CREATE TABLE IF NOT EXISTS co_seen (a TEXT, b TEXT, h BLOB, run TEXT, PRIMARY KE
 CREATE TABLE IF NOT EXISTS co_sample (a TEXT, b TEXT, i INTEGER, run TEXT, t REAL, ev INTEGER, idx TEXT, st TEXT,
                                       PRIMARY KEY (a, b, i)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS auth_seen (key BLOB PRIMARY KEY, run TEXT) WITHOUT ROWID;
-CREATE TABLE IF NOT EXISTS auth_event (id INTEGER PRIMARY KEY, run TEXT, t REAL, data TEXT);
+CREATE TABLE IF NOT EXISTS auth_block (id INTEGER PRIMARY KEY, run TEXT, tmin REAL, tmax REAL, n INTEGER, data BLOB);
 CREATE TABLE IF NOT EXISTS auth_stat (run TEXT, k TEXT, n INTEGER, PRIMARY KEY (run, k)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS auth_cov (run TEXT, st TEXT, ok INTEGER, no INTEGER, PRIMARY KEY (run, st)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS auth_kind (run TEXT, st TEXT, kind TEXT, n INTEGER, PRIMARY KEY (run, st, kind)) WITHOUT ROWID;
@@ -75,7 +79,7 @@ CREATE TABLE IF NOT EXISTS auth_sample (id INTEGER PRIMARY KEY, run TEXT, st TEX
                                         t TEXT, raw TEXT, UNIQUE (run, st, kind, shape));
 """
 RUN_TABLES = ("s1", "pt", "pt_bin", "pt_var", "seen", "ent", "ent_bin", "ent_sample", "co", "co_bin", "co_seen",
-              "co_sample", "auth_seen", "auth_event", "auth_stat", "auth_cov", "auth_kind", "auth_sample", "pull_window")
+              "co_sample", "auth_seen", "auth_block", "auth_stat", "auth_cov", "auth_kind", "auth_sample", "pull_window")
 
 
 def path(cdir):
@@ -113,6 +117,7 @@ def legacy_done(folder):
 class _Sink(WindowSink):
     def __init__(self, cdir, folder):
         super().__init__(path(cdir), run_of(cdir, folder))
+        self.con.execute("PRAGMA cache_size = -32768")     # 32 MB of pages at most: the dedupe lookups stay in memory
         self.con.executescript(SCHEMA)
 
 
@@ -184,6 +189,7 @@ class RawSink(_Sink):
     def on_begin(self, w):
         self.pt, self.ent, self.cand, self.co, self.co_cand, self.texts = {}, {}, {}, {}, {}, {}
         self.astat, self.acov, self.akind, self.asamp = Counter(), defaultdict(lambda: [0, 0]), Counter(), {}
+        self.ablock = []
 
     def on_rows(self, rows):
         for r in rows:
@@ -295,12 +301,27 @@ class RawSink(_Sink):
             self.astat[f"unparsed {st}"] += 1
             return
         for e in evs:
-            self.con.execute("INSERT INTO auth_event (run, t, data) VALUES (?,?,?)", (self.run, t, json.dumps(e, default=str)))
+            self.ablock.append((t, json.dumps([t, e], default=str)))
             self.astat[f"{st}: {e['kind']}"] += 1
+        if len(self.ablock) >= AUTH_BLOCK:
+            self._flush_auth()
+
+    def _flush_auth(self):
+        """The buffered events as compressed blocks: one with a time, sorted by it (insertion order kept for equal
+        times), and one of those without."""
+        timed = sorted((x for x in self.ablock if x[0] is not None), key=lambda x: x[0])
+        untimed = [x for x in self.ablock if x[0] is None]
+        for blk, lo, hi in ((timed, timed[0][0] if timed else None, timed[-1][0] if timed else None),
+                            (untimed, None, None)):
+            if blk:
+                self.con.execute("INSERT INTO auth_block (run, tmin, tmax, n, data) VALUES (?,?,?,?,?)",
+                                 (self.run, lo, hi, len(blk), zlib.compress("\n".join(d for _, d in blk).encode(), 6)))
+        self.ablock = []
 
     # ------------------------------------------------------------------ commit
     def on_commit(self, w):
         con, run = self.con, self.run
+        self._flush_auth()
         for tg, (bins, tmin, tmax, var, nev) in self.pt.items():
             con.execute("INSERT INTO pt VALUES (?,?,?,?,?) ON CONFLICT (run, tag) DO UPDATE SET nev = nev + excluded.nev, "
                         "tmin = min(tmin, excluded.tmin), tmax = max(tmax, excluded.tmax)", (run, tg, nev, tmin, tmax))
@@ -554,18 +575,37 @@ class Reader:
 
 
 def auth_events(cdir):
-    """Every authentication event kept, in time order (events without a readable time last)."""
+    """Every authentication event kept, in time order (events without a readable time last; equal times in the
+    order they were kept). Blocks are sorted within; they are merged as the sweep reaches each one's first time,
+    so only the blocks that overlap in time are open at once."""
     con = connect(cdir)
     if con is None:
         return
+
+    def lines(bid):
+        data = con.execute("SELECT data FROM auth_block WHERE id = ?", (bid,)).fetchone()[0]
+        for seq, line in enumerate(zlib.decompress(data).split(b"\n")):
+            t, e = json.loads(line)
+            yield t, bid, seq, e
+
     try:
-        cur = con.execute("SELECT data FROM auth_event ORDER BY t IS NULL, t, id")
+        blocks = con.execute("SELECT id, tmin FROM auth_block WHERE tmin IS NOT NULL ORDER BY tmin, id").fetchall()
+        heap, i = [], 0
         while True:
-            rows = cur.fetchmany(5000)
-            if not rows:
+            while i < len(blocks) and (not heap or blocks[i][1] <= heap[0][0]):
+                it = lines(blocks[i][0])
+                heapq.heappush(heap, (*next(it), it))
+                i += 1
+            if not heap:
                 break
-            for (d,) in rows:
-                yield json.loads(d)
+            *_, e, it = heapq.heappop(heap)
+            yield e
+            nxt = next(it, None)
+            if nxt is not None:
+                heapq.heappush(heap, (*nxt, it))
+        for (bid,) in con.execute("SELECT id FROM auth_block WHERE tmin IS NULL ORDER BY id").fetchall():
+            for *_, e in lines(bid):
+                yield e
     finally:
         con.close()
 
