@@ -68,6 +68,17 @@ class FormatTest(unittest.TestCase):
         self.assertIn(("Event.System@id", "4"), xml)
         self.assertIn(("Event.System.Name", "x"), xml)
 
+    def test_a_multi_line_csv_event_never_fails(self):
+        """Shapes issue 1: a csv-looking event with a line break in an unquoted field stopped the profiler."""
+        raw = "a1,b2,c3,d4\ne5,f6,g7"
+        self.assertEqual(detect_format(raw), "csv")
+        self.assertEqual(fields(raw, "csv"), [("col1", "a1"), ("col2", "b2"), ("col3", "c3"), ("col4", "d4")])
+        self.assertEqual(fields('a,"two\nlines",c,d', "csv")[1], ("col2", "two\nlines"))   # a quoted break is data
+        self.assertEqual(fields("a,b,\r\n,d,e", "csv")[0], ("col1", "a"))
+        p = Profile()
+        p.add({"_raw": raw})
+        self.assertEqual(p.events, 1)
+
 
 class ProfileTest(unittest.TestCase):
     def test_profile(self):

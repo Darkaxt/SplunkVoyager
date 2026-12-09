@@ -1,5 +1,6 @@
-"""Mock GitHub REST API for the source-reporting tests: issues, comments, issue search, rate limits, and a forward
-proxy with Basic authentication (requests whose path is an absolute URL came through the proxy).
+"""Mock GitHub REST API for the source-reporting tests: issues, comments, issue listing (search refuses,
+as for a token that cannot search), rate limits, and a forward proxy with Basic authentication (requests whose path
+is an absolute URL came through the proxy).
 
 Run in-process: `srv = ThreadingHTTPServer(("127.0.0.1", 0), mock_github.H)`; reset with `mock_github.reset()`.
 """
@@ -60,14 +61,22 @@ class H(BaseHTTPRequestHandler):
             return self.reply(403, {"message": "secondary rate limit"},
                               {"Retry-After": str(STATE["rate_limit"].pop(0))})
         if STATE["fail"]:
-            return self.reply(STATE["fail"], {"message": f"failure echoing {TOKEN}"})
+            return self.reply(STATE["fail"], {"message": f"failure echoing {TOKEN}",
+                                              "errors": [{"message": "a\x1b[31m second\nreason"}]})
         path = u.path
         if method == "GET" and path == "/search/issues":
-            q = parse_qs(u.query)["q"][0]
-            marker = re.search(r'"([^"]+)"', q).group(1)
-            items = [{"number": i["number"], "body": i["body"]} for i in STATE["issues"].values()
-                     if marker in i["body"]]
-            return self.reply(200, {"total_count": len(items), "items": items})
+            # shapes issue 1: a token that may read the repository but not search it gets this 422
+            return self.reply(422, {"message": "Validation Failed", "errors": [{
+                "message": "The listed users and repositories cannot be searched either because the resources do "
+                           "not exist or you do not have permission to view them.", "code": "invalid"}]})
+        m = re.fullmatch(r"/repos/[^/]+/[^/]+/issues", path)
+        if method == "GET" and m:
+            q = {k: v[0] for k, v in parse_qs(u.query).items()}
+            per, page = int(q.get("per_page", 30)), int(q.get("page", 1))
+            rows = sorted(STATE["issues"].values(), key=lambda i: i["number"], reverse=q.get("direction") != "asc")
+            rows = [{"number": i["number"], "title": i["title"], "body": i["body"], **i.get("extra", {})}
+                    for i in rows][(page - 1) * per:page * per]
+            return self.reply(200, rows)
         m = re.fullmatch(r"/repos/[^/]+/[^/]+/issues", path)
         if method == "POST" and m:
             if len(body["body"]) > 65536:

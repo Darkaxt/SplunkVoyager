@@ -7,6 +7,7 @@ line and timestamp statistics. Keys are still the real ones here: `anonymise` de
 from __future__ import annotations
 
 import csv
+import io
 import ipaddress
 import json
 import random
@@ -162,7 +163,10 @@ def fields(raw: str, fmt: str) -> list[tuple[str, str]]:
     elif fmt == "kv":
         out = [(k, v[1:-1] if v.startswith('"') and v.endswith('"') and len(v) > 1 else v) for k, v in _KV.findall(s)]
     elif fmt == "csv":
-        row = next(csv.reader([s]), [])
+        try:                                          # the first record; a quoted line break stays data
+            row = next(csv.reader(io.StringIO(s, newline="")), [])
+        except csv.Error:
+            row = []
         out = [(f"col{i + 1}", v) for i, v in enumerate(row)]
     elif fmt == "xml":
         try:
