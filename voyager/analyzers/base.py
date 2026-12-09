@@ -60,6 +60,23 @@ class Analyzer:
                      event.get("host") or "", event.get("_raw") or ""))
         return True
 
+    def begin(self, con, run):
+        """A window of the pull `run` starts (its transaction is open)."""
+
+    def commit(self, con, run):
+        """The window commits: write what was buffered, in the same transaction."""
+
+    def close(self, con, run):
+        """The pull's sink closes."""
+
+    def drop(self, con, prefix):
+        """Forget what the runs at or under `prefix` kept (that pull folder is removed)."""
+        try:
+            con.execute("DELETE FROM an_event WHERE analyzer = ? AND (run = ? OR substr(run, 1, ?) = ?)",
+                        (self.name, prefix, len(prefix) + 1, prefix + "/"))
+        except sqlite3.OperationalError:              # no table: nothing was kept
+            pass
+
     def events(self, entities_dir):
         """The kept events in time order, one at a time."""
         db = Path(entities_dir) / "mapper.db"

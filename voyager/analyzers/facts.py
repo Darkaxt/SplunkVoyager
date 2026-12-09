@@ -1,11 +1,13 @@
-"""The facts an analyzer hands to the shared graph: entities and the relations between them (P1)."""
+"""The facts an analyzer hands to the shared graph: entities and the relations between them (P1). A relation's first
+and last time are null when none of its events had a readable time."""
 from pathlib import Path
 
 from voyager import common
 
 VERSION = 1
 ENTITY_KEYS = {"kind": str, "id": str, "attributes": dict}
-RELATION_KEYS = {"source": str, "target": str, "kind": str, "first": (int, float), "last": (int, float),
+RELATION_KEYS = {"source": str, "target": str, "kind": str, "first": (int, float, type(None)),
+                 "last": (int, float, type(None)),
                  "count": int, "evidence": str}
 
 
