@@ -196,6 +196,9 @@ cached_token = lru_cache(maxsize=4096)(token)
 _keys = (None, ())                      # V9: the key layout of the last event, shared by every family  # V9: the same value is shaped once for every family
 
 
+TIME_EVERY = 16                         # V9: the parse time is an estimate; two clock reads per event cost more
+
+
 class Metrics:
     """One family's reading of one sample: counts, value shapes and key names only (no values)."""
 
@@ -210,10 +213,11 @@ class Metrics:
         self.types: Counter = Counter()
         self.templates: Counter = Counter()
         self.other_templates = 0
-        self.seconds = 0.0
+        self.seconds = 0.0                   # V9: parse time of every TIME_EVERY-th event, scaled in to_dict
+        self.timed = 0
 
     def add(self, raw: str, fmt: str, pairs, tmpl):
-        t = time.perf_counter()
+        t = time.perf_counter() if not self.events % TIME_EVERY else None
         try:
             f, src, unmapped = self.fam.parse(raw, fmt, pairs)
             ok = self.fam.recognised(f)
@@ -250,7 +254,9 @@ class Metrics:
         for canon, v in f.items():
             c = (canon, cached_token(v), src[canon])
             cells[c] = cells.get(c, 0) + 1
-        self.seconds += time.perf_counter() - t
+        if t is not None:
+            self.seconds += time.perf_counter() - t
+            self.timed += 1
         return ok
 
     def to_dict(self) -> dict:
@@ -267,7 +273,7 @@ class Metrics:
                 "types": dict(self.types),
                 "templates": [[json.loads(t), n] for t, n in
                               sorted(self.templates.items(), key=lambda kv: (-kv[1], kv[0]))],
-                "other_templates": self.other_templates, "seconds": round(self.seconds, 6)}
+                "other_templates": self.other_templates, "seconds": round(self.seconds * self.events / max(self.timed, 1), 6)}
 
 
 def lazy_template(s: str, fmt: str):

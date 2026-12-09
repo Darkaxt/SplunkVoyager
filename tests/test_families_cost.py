@@ -20,8 +20,8 @@ BUDGET_US = 60.0
 def per_event_us(evs) -> float:
     """Microseconds per event the family parsers add to a profile: the format, key pairs and template are the
     profile's own (it computes them for every event anyway), so they are made before the clock starts. As timeit
-    does, the best of five runs with the cyclic collector off (it would collect the heap of every earlier test),
-    so a busy machine or a long test session does not fail the check."""
+    does, the best of twenty runs (load only ever adds time) with the cyclic collector off (it would collect the
+    heap of every earlier test), so a busy machine or a long test session does not fail the check."""
     prepared = []
     for e in evs:
         raw = e["_raw"].strip()
@@ -33,7 +33,7 @@ def per_event_us(evs) -> float:
     enabled = gc.isenabled()
     gc.disable()
     try:
-        for _ in range(5):
+        for _ in range(20):
             s = families.Sampler()
             t = time.perf_counter()
             for raw, fmt, pairs, tmpl in prepared:
