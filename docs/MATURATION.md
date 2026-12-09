@@ -514,7 +514,7 @@ of the active stage is in `docs/plans/`.
 | 9 | COMPLETE (2026-12-09) | K1-K7 | 0 | 0 | **Release 6**; see "Stage 9 evidence" below |
 | 10 | COMPLETE (2026-12-09) | L1-L5, U1 (Stage 10 scope) | 0 | 1 (L2: write the family facts into graph.db, Stage 10.2 V8) | **Release 7**; see "Stage 10 evidence" below |
 | 10.1 | COMPLETE (2026-12-09) | M1-M3 | 0 | 0 | **Release 7.1**; see "Stage 10.1 evidence" below |
-| 10.2 | ACTIVE (2026-12-09) | | | | Spec V; carries the L2 facts deferral from Stage 10 (V8) |
+| 10.2 | ACTIVE (2026-12-09; Release 8 shipped, V7 open) | V1-V6, V8-V10 (incl. the Stage 10 deferral L2 as V8) | 1 (V7: the issues' metrics after the automatic re-profile) | 0 | **Release 8**; see "Stage 10.2 evidence" below |
 | 11 | PLANNED | | | | Detailed once the Stage 10.2 metrics show the parsers read the sources |
 
 ### Stage 1 evidence (2026-12-08)
@@ -1027,3 +1027,43 @@ endpoints in `tests/mock_github.py`).
 - M3: `github.set_family_label` after each post, from `SourcesStore.family_of`.
 - Refactoring assessment: no new mechanism; the tick and the poster gained one check each. No consolidation needed.
 
+
+### Stage 10.2 evidence (2026-12-09, Release 8; V7 open until the re-profile metrics)
+
+Rulings: `docs/decisions/release-8.md`. Tests: `tests/test_family_httpnet.py`, `tests/test_family_app.py`,
+`tests/test_family_unix.py`, `tests/test_family_mail.py`, `tests/test_family_directory.py` (one invented fixture per
+reported layout in `tests/fixtures/families/`), `tests/test_families_integration.py` (envelopes, robustness, the
+choice, graph facts) and `tests/test_families_cost.py` (V9).
+- V1: one envelope reader before every family: RFC 5424 with or without a relay's time, date, name or address (or
+  only its address), RFC 3164 with a BSD or ISO time, a 3164 time and host before the writer's `level prog[pid]:`,
+  and 5424 without its version when the message has its own time; up to three nested headers. Families read
+  wrapped fixtures as the bare ones (`EnvelopeTest`); "Readings" names `envelope + <reading>`.
+- V2/V3: http reads prefixed combined lines, W3C and tabular rows, proxy native lines, JSON access keys and pipe
+  access rows; network reads the text connection renderings and firewall session records.
+- V4-V6, V10: the unix, directory, app and mail families with a fixture for each reported layout; app is tried
+  last and a tie goes to the other family (`ChoiceTest`).
+- V8: a transform window writes the facts of family-recognised events into graph.db with the family as parser,
+  its version and the redacted excerpt; kinds are mapped or dropped (`GraphFactsTest`).
+- V9: 55-57 microseconds per event over 2,860 fixture events and 7 families (best of five, collector off); the
+  measure varies by about 10% with machine load.
+- V7 (per issue, from the latest reports): every source issue is either read by a family through a reading added
+  or checked from its templates, or answered with why no parser can read it: #19 (masked words, no level, method,
+  status or address), #47 (pipe columns with no method or URI, the words masked), #48 (identity daemon diagnostics
+  with no account, address or outcome) and #57 (key-exchange diagnostics; network reads its packet lines). #22's
+  error-only lines carry no entity; its connection lines are read. V7 holds only when the issues' next automatic
+  profile (the family versions changed, M2) shows it; the parsers are fixed from those metrics until it does.
+- Whole-branch review (fresh reviewer): no critical. Important, fixed with tests seen failing first
+  (`RobustnessTest`):
+  - `Final: fixed` a JSON array or list-shaped audit record raised in the app and unix readers, and one failing
+    family lost the whole profile: `test_odd_json_shapes_do_not_raise`, `test_a_failing_family_does_not_lose_the_profile`.
+  - `Final: fixed` directory bracket keys and the http JSON request ignored the envelope:
+    `test_wrapped_bracket_keys_and_json_request_read_like_bare`.
+  - `Final: fixed` (Minor regraded Important: one hostile line stalls a profile for seconds) the unix level-line
+    pattern took 6 s on a 7,000-timestamp JSON line, and the directory record line and the Windows tab item 10-18 s
+    on a 50,000-space run; each is linear now: `test_long_compact_lines_are_read_quickly`.
+- `Final: minor (deferred)`: pipe columns are not stripped (`| GET |`); the envelope can take `TS thread Word: msg`
+  lines with no level as 3164; `_DETAIL` values are not validated (`unknown`, `localhost:80`, `0(root)`); the
+  directory extra pairs miss the key-layout cache. Each shows in the metrics if it matters.
+- The unix agent fixture and the host-program list use a generic program name instead of a vendor's.
+- Refactoring assessment: one envelope reader, one `extra_pairs` hook for readings outside the key pairs, one
+  guard in `Metrics.add`. No consolidation stage is needed.
