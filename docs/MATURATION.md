@@ -1825,3 +1825,18 @@ command injection rule matched the shell path), and the summary read "How it sta
   record's ID, which the family parser needs to read it as a process).
 Ruling: the title is set in the incident report only; the anomalies analyzer's finding keeps the rule's title. Cost if
 wrong: the anomalies report still says "Command injection" for these processes.
+
+### Release 11.18 evidence (2026-12-10)
+
+Read on field digest v15: the indicators listed accounts has, and, files, pass, sent, profile and one made of
+backslashes, and hosts n, nt, x, 10, windows; step 7's link read "both hold has and 9 other shared indicators".
+- `test_prose_about_a_user_names_no_account` (RED: has, profile, and; GREEN).
+- `test_an_escaped_path_names_no_host` (RED: nt, windows, 10 and a backslash run; GREEN).
+- The first fix (upper-case USER only) failed the full suite: two transform-job tests wait for sshd's "Failed
+  password for invalid user admin". The sshd case was added to the prose test (RED: admin missing, invalid present;
+  GREEN).
+Ruling: in free text, "user X" is an account only after invalid/illegal/for (sshd, PAM) or as upper-case USER (FTP).
+Cost if wrong: another product's lower-case "user X" phrase loses that account unless a field (user=, login=) names
+it.
+Ruling: a share path must start a value (not follow a word character, a colon or a backslash). Cost if wrong: a
+share path glued to a preceding word gives no host.
