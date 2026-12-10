@@ -5,7 +5,11 @@ Only numbers, fixed words and pseudonyms leave: never real source names, paths, 
 """
 from __future__ import annotations
 
+import re
+import sys
+import threading
 import time
+from collections import Counter
 from pathlib import Path
 
 from voyager.sources.github import PostError
@@ -15,6 +19,9 @@ TITLE = "Splunktego beacon"
 BAR = 0.8                 # V7: a source is read when its family recognises 80% of its events (owner, 2026-12-09)
 _ROOT = Path(__file__).resolve().parents[2]
 _cpu = {}                                       # the app's CPU seconds at the last beacon, for the average since
+_thread_cpu = {}                                # each thread's CPU seconds at the last beacon (native id)
+_VENV = _ROOT / "venv"
+_STAGES = ("Inventory of sourcetypes", "Profiling sourcetypes")    # voyager/sources/profiler.py's stages
 
 
 def version() -> str:
@@ -56,6 +63,68 @@ def resources(data_dir) -> dict:
             "disk_free_gb": None if free is None else free / 2**30}
 
 
+def _group(name) -> str:
+    """A thread's name without its number: the names are this program's and its libraries' fixed words."""
+    g = re.sub(r"[-_ ]?\d+", "", str(name or ""))
+    return re.sub(r"[^A-Za-z_ ().]", "", g)[:40] or "unnamed"
+
+
+def threads() -> dict:
+    """Release 10.1: the app's threads by name, how many and the CPU seconds each group used since the last beacon
+    (a thread started since: all of its CPU). Threads Python did not start count as "native"."""
+    import psutil
+    cpu = {t.id: t.user_time + t.system_time for t in psutil.Process().threads()}
+    names = {t.native_id: t.name for t in threading.enumerate()}
+    out = {}
+    for tid, s in cpu.items():
+        g = out.setdefault(_group(names[tid]) if tid in names else "native", {"count": 0, "cpu_s": 0.0})
+        g["count"] += 1
+        g["cpu_s"] += max(0.0, s - _thread_cpu.get(tid, 0.0))
+    _thread_cpu.clear()
+    _thread_cpu.update(cpu)
+    return out
+
+
+def _ours(path: str) -> bool:
+    try:
+        p = Path(path).resolve()
+        return p.is_relative_to(_ROOT) and not p.is_relative_to(_VENV)
+    except (OSError, ValueError):
+        return False
+
+
+def _label(code) -> str:
+    rel = Path(code.co_filename).resolve().relative_to(_ROOT).with_suffix("")
+    return ".".join(rel.parts) + ":" + code.co_name
+
+
+def hot_frames(seconds=2.0, every=0.05, busy_share=0.2) -> list:
+    """Release 10.1: what the busy threads run. Samples every thread's stack for `seconds`; a thread is busy when
+    it used at least `busy_share` of a CPU meanwhile. Returns [(our innermost functions, samples)], most sampled
+    first: module:function of this program's code only (never values, paths or library internals)."""
+    import psutil
+    me = psutil.Process()
+    before = {t.id: t.user_time + t.system_time for t in me.threads()}
+    samples, own, t0 = [], threading.get_ident(), time.time()
+    while time.time() - t0 < seconds:
+        for ident, frame in sys._current_frames().items():
+            if ident == own:
+                continue
+            chain, f = [], frame
+            while f is not None and len(chain) < 3:
+                if _ours(f.f_code.co_filename):
+                    chain.append(_label(f.f_code))
+                f = f.f_back
+            if chain:
+                samples.append((ident, " < ".join(chain)))
+        time.sleep(every)
+    span = max(time.time() - t0, 1e-6)
+    after = {t.id: t.user_time + t.system_time for t in me.threads()}
+    native = {t.ident: t.native_id for t in threading.enumerate()}
+    busy = {i for i, n in native.items() if n in after and after[n] - before.get(n, 0.0) >= busy_share * span}
+    return Counter(label for ident, label in samples if ident in busy).most_common()
+
+
 def coverage(store) -> dict:
     """V7 per source: read (its family recognises at least 80% of the events), under the bar, no family, or a
     profile without parser metrics (made by a run older than Release 7)."""
@@ -85,8 +154,13 @@ def coverage(store) -> dict:
 def _job(j) -> dict:
     if not j:
         return {"status": "never"}
+    st = j.get("stage") or {}
+    at = None
+    if st.get("stage") in _STAGES:                 # only this program's own stage names, with their counts
+        at = st["stage"] + (f" {int(st['done']) + 1} of {int(st['total'])}"
+                            if isinstance(st.get("done"), int) and isinstance(st.get("total"), int) else "")
     return {"status": j.get("status"), "started": j.get("started") or j.get("created"),
-            "finished": j.get("ended")}
+            "finished": j.get("ended"), "at": at}
 
 
 def snapshot(store, data_dir, profiler=None, poster=None, session=None, stale_parsers=None, now=None) -> dict:
@@ -111,7 +185,11 @@ def _age(t, now):
     try:
         s = max(0, now - float(t))
     except (TypeError, ValueError):
-        return "unknown"
+        try:                                     # jobs record their start as an ISO date in local time
+            from datetime import datetime
+            s = max(0, now - datetime.fromisoformat(str(t)).timestamp())
+        except ValueError:
+            return "unknown"
     return f"{s / 60:.0f} min ago" if s < 7200 else f"{s / 3600:.1f} h ago" if s < 172800 else f"{s / 86400:.0f} days ago"
 
 
@@ -138,14 +216,23 @@ def render(snap: dict) -> str:
         j = snap[name]
         state = j["status"] if j["status"] == "never" else (
             f"{j['status']}, started {_age(j['started'], now)}"
-            + (f", finished {_age(j['finished'], now)}" if j.get("finished") else ""))
+            + (f", finished {_age(j['finished'], now)}" if j.get("finished") else "")
+            + (f", at {j['at']}" if j.get("at") and j["status"] == "running" else ""))
         lines.append(f"| {name.capitalize()} | {state} |")
     lines += [f"| Last inventory | {_age(snap['inventory_at'], now)} |",
               f"| Parsers changed since the last run | {_yes(snap['stale_parsers'])} |",
               f"| Outbox | {', '.join(f'{n} {s}' for s, n in sorted(q.items())) or 'empty'} |",
               f"| Sources with an issue | {snap['reported']} |",
-              f"| Parsers | {', '.join(f'{k} v{v}' for k, v in sorted(snap['parsers'].items()))} |", "",
-              "### Parser coverage (sourcetypes)", "",
+              f"| Parsers | {', '.join(f'{k} v{v}' for k, v in sorted(snap['parsers'].items()))} |", ""]
+    if snap.get("threads"):
+        lines += ["### Threads", "", "| Thread | Count | CPU since the last beacon |", "| --- | --- | --- |"]
+        lines += [f"| {name} | {g['count']} | {_num(g['cpu_s'], '{:,.0f} s')} |"
+                  for name, g in sorted(snap["threads"].items(), key=lambda x: (-x[1]["cpu_s"], x[0]))]
+        lines.append("")
+    if snap.get("hot") is not None:
+        lines += ["Busy code (stack samples of the threads using at least a fifth of a CPU): "
+                  + (", ".join(f"`{f}` {n}" for f, n in snap["hot"]) or "none"), ""]
+    lines += ["### Parser coverage (sourcetypes)", "",
               f"{total} profiled: {c['read']} read (at least {round(BAR * 100)}% of events recognised), "
               f"{len(c['under'])} under that, {len(c['no_family'])} with no family, "
               f"{c['no_metrics']} without parser metrics yet."]
