@@ -35,9 +35,11 @@ RULES = (
             r"|\bpowershell(?:\.exe)?\b.*\s-(?:e|en|enc|encodedcommand)\s|\bcertutil(?:\.exe)?\s+-urlcache"
             r"|\bbitsadmin(?:\.exe)?\s+/transfer")),
     Rule("web.traversal", "web", "medium", "Path traversal",
-         "two or more ../ in a row, or a request for /etc/passwd, /etc/shadow, win.ini, boot.ini or system32, after "
+         "two or more ../ in a row, or a request for /etc/passwd, /etc/shadow, win.ini, boot.ini or "
+         "c:\\windows\\system32 (in a request's path or query value, not a process path in a Windows event), after "
          "URL decoding",
-         _r(r"(?:\.\.[/\\]){2,}|/etc/(?:passwd|shadow)\b|\bwin\.ini\b|\bboot\.ini\b|c:\\windows\\system32")),
+         _r(r"(?:\.\.[/\\]){2,}|/etc/(?:passwd|shadow)\b|\bwin\.ini\b|\bboot\.ini\b"
+            r"|(?:\.\.[/\\]|[?&][^=\s]*=|/)c:[/\\]windows[/\\]system32")),
     Rule("web.xss", "web", "medium", "Script injection",
          "a <script> tag, an onerror/onload/onmouseover handler, a javascript: URL, an <svg> with a handler or "
          "document.cookie, after URL decoding",

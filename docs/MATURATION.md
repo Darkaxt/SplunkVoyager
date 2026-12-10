@@ -1564,3 +1564,25 @@ one link away, in the appendix.
 Ruling: the digest's copy of the report masks values only (entity map, hosts, extracted addresses), not words, so
 payloads read as written; the withhold check still runs over every line. Cost if wrong: a value the map never saw
 and that does not look like an address stays in a payload; the sanitiser is best effort and issues can be trimmed.
+
+### Release 11.4 evidence (the first fed-back report, read)
+
+The #153 digest v4 carried the incident report. Reading it showed: an `Authorization: Basic` credential in clear
+(45 times; the shapes issue comments were redacted the same hour), a 16,590-event "Path traversal" made of Windows
+logon events naming System32 processes, command injection evidence reduced to `/bin/bash`, and words such as
+"and" and "event" replaced as accounts ("Scope {ACCOUNT_n} limits").
+
+- `pivot_graph.RE_SECRETS` and `incident._SECRET` skip an auth scheme word and mask what follows; `incident._SCHEME`
+  masks `Basic|Bearer <credential>` anywhere. `test_auth_header_credential_redacted_not_its_scheme`,
+  `test_the_credential_after_an_auth_scheme_is_masked` (RED, then GREEN).
+- `web.traversal`: system32 only in a request's path or query value or after `../`. Fixtures in
+  `test_anomalies.py` (two Windows event look-alikes, two request forms; RED, then GREEN).
+- `excerpt()`: hard cut at CONTEXT when no space follows. `test_context_kept_when_no_space_follows_the_match`.
+- `digest._known` drops keywords, stopwords and values without a letter or digit; `_Masker.values` keeps a map
+  value or host that is a Windows path segment. Two MaskerTest tests (RED, then GREEN). Digest version 5.
+
+Ruling: the system32 criterion needs a request context (`?x=`, `/`, `../`) before `c:`. Cost if wrong: a request
+for system32 written another way is missed; ../ sequences and win.ini still match.
+Ruling: common words are the app's own keyword list and stopwords. Cost if wrong: an account named like a common
+word shows in the digest's report; best effort, issues can be trimmed.
+Ruling: the long indicator lists in link sentences stay in full (no numeric caps). Cost if wrong: long lines.

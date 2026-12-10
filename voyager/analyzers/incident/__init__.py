@@ -51,7 +51,10 @@ SEV_ORDER = {"high": 0, "medium": 1, "low": 2}
 
 _KEY = re.compile(r"(-----BEGIN [A-Z ]*PRIVATE KEY-{0,5})(.*?)(-----END [A-Z ]*PRIVATE KEY-----|$)", re.S)
 _SECRET = re.compile(r"(?i)(\b(?:[a-z0-9]+_)?(?:password|passwd|pass|pwd|secret|token|api[_-]?key|access[_-]?key"
-                     r"|auth[_-]?token|client[_-]?secret|authorization)[\"']?\s*[=:]\s*[\"']?)([^\s\"'&,;]+)")
+                     r"|auth[_-]?token|client[_-]?secret|authorization)[\"']?\s*[=:]\s*[\"']?"
+                     r"(?:(?:basic|bearer|digest|negotiate|ntlm|token)\s+)?)([^\s\"'&,;]+)")
+# an auth scheme and its credential anywhere (field digest, 2026-12-10: "Authorization: Basic <credential>" kept it)
+_SCHEME = re.compile(r"(?i)(\b(?:basic|bearer)\s+)([A-Za-z0-9+/._~-]{12,}=*)")
 _AKID = re.compile(r"\bAKIA[0-9A-Z]{16}\b")
 _REQUEST = re.compile(r"\b(?:GET|POST|PUT|DELETE|HEAD|OPTIONS|PATCH|PROPFIND|CONNECT|TRACE) \S.*? HTTP/\d(?:\.\d)?")
 
@@ -62,6 +65,7 @@ def mask(text):
     text = pivot_graph.redact(text)
     text = _KEY.sub(lambda m: f"{m.group(1)} [key material removed] {m.group(3)}".rstrip(), text)
     text = _SECRET.sub(lambda m: m.group(1) + "****", text)
+    text = _SCHEME.sub(lambda m: m.group(1) + "****", text)
     return _AKID.sub("AKIA****", text)
 
 
@@ -133,7 +137,7 @@ def excerpt(text, rule):
     a, b = m.start(), min(len(text), m.end() + CONTEXT)
     if b < len(text):
         sp = [x.start() for x in re.finditer(r"\s", text[m.end():b])]
-        b = m.end() + sp[-1] if sp else m.end()
+        b = m.end() + sp[-1] if sp else b                # one long token after the match: cut it at CONTEXT
     return ("… " if a > 0 else "") + mask(text[a:b].strip()) + (" …" if b < len(text) else "")
 
 

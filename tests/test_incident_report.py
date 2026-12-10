@@ -193,6 +193,28 @@ class IncidentReportTest(unittest.TestCase):
         self.assertIn("<details", self.html_raw)
 
 
+class EvidenceTextTest(unittest.TestCase):
+    """Field digest, 2026-12-10: an Authorization header kept its credential (the scheme word was masked), and a
+    match followed by one long token showed no context at all."""
+
+    def test_the_credential_after_an_auth_scheme_is_masked(self):
+        from voyager.analyzers import incident
+        cred = "dXNlcjpwYXNzd29yZDEyMzQ1Njc4OTA="
+        for text in (f"curl -H 'Authorization: Basic {cred}' https://example.com/",
+                     f'"authorization":"Bearer {cred}"', f"header Bearer {cred} sent"):
+            with self.subTest(text=text):
+                out = incident.mask(text)
+                self.assertNotIn(cred, out)
+                self.assertIn("****", out)
+
+    def test_context_kept_when_no_space_follows_the_match(self):
+        from voyager.analyzers import incident
+        text = "x /bin/bash," + ",".join(f"arg{i}" for i in range(40))
+        out = incident.excerpt(text, "web.cmd")
+        self.assertIn("/bin/bash,arg0,arg1", out)
+        self.assertLess(len(out), len(text))
+
+
 class NoLinkTest(unittest.TestCase):
     def test_earliest_sign_when_nothing_links(self):
         tmp = tempfile.mkdtemp()

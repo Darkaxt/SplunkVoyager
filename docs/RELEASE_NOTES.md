@@ -1,5 +1,22 @@
 # Release notes
 
+## Release 11.4 (2026-12-10): fixes from reading the first fed-back report
+
+- **A credential after an auth scheme is now masked.** `Authorization: Basic <credential>` and `Bearer <token>`
+  masked only the word Basic or Bearer and kept the credential, in the reports and in the digest. Now the scheme
+  stays and the credential is masked, wherever it appears.
+- **Path traversal no longer fires on Windows process paths.** `c:\windows\system32` counted anywhere, so every
+  Windows logon event naming a System32 process was a "path traversal". It now counts only in a request's path or
+  query value, or after `../`.
+- **Evidence followed by one long token keeps its context.** A match followed by text without spaces (JSON, a
+  comma-joined command) showed only the match; it now shows 40 characters after it.
+- **The digest's report keeps ordinary words.** Common words the entity map holds as values ("and", "event") and
+  Windows path segments ("Windows", "System32") are no longer replaced by placeholders. Digests are now version 5.
+
+### Do this after updating
+
+- Run **Anomalies** and **Incident report** again on the investigation: the path traversal detections change.
+
 ## Release 11.3 (2026-12-10): payloads first, and the report in the digest
 
 - **Each step's evidence starts with the payloads.** For a web request it is now the value of the parameter the
