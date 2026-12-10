@@ -1704,3 +1704,24 @@ Python 3.12 on (checked with 3.14: "may" missing; 3.11: present).
 Ruling: an alert's phase is read from its signature words, web shell first, then exploitation, then execution. Cost
 if wrong: an alert naming both an exploit and a command reads Initial access, not Execution; its signature still
 shows in the summary's IDS line.
+
+### Release 11.10 evidence (Stage 10.2)
+
+A new source (a sign-in service's audit as flat JSON, 31 keys) read by no family: "Family: unknown", every score 0%.
+It holds the event category, the remote address and a proxy address, the user agent, and the user as an e-mail, a
+submitted name or a uid (each on 12-65% of the records), with a request id under a key containing "login". A
+second new source (device statistics: device number, metric key, value, error word, node) has no account, address,
+request or process and was answered on its issue.
+
+- `app._sign_in`: `test_sign_in_audit_records` with invented key names (RED: none read; GREEN), then RED/GREEN for a
+  login request id taken as the user, a uid-only record, a record with no user but a description, and a message id
+  taken as the description. Checked locally (not committed) against the source's own key names: all five record
+  shapes read with the description, the remote address (not the proxy's) and the right user.
+- The two file-audit signatures now also take category keys and remote and source addresses:
+  `test_signature_selects_what_its_parser_reads` stays at or above 95%, `test_other_fixture_family_is_unchanged`.
+
+Ruling: a sign-in record is read without a user when it has a description (an attempt before anyone typed a name).
+Cost if wrong: a JSON record with an action, a source address and a message from another kind of source is read by
+the app family; families are still chosen by their share of a source's events.
+Ruling: the user is the first of: a user key (not a user agent), an e-mail, a login or account name, a uid. Cost if
+wrong: a record holding both an e-mail and a different user id shows the e-mail.
