@@ -121,6 +121,22 @@ class WithholdTest(unittest.TestCase):
         self.assertIn("1 line withheld (samples)", out[-1])
 
 
+class MaskerTest(unittest.TestCase):
+    """Release 10.2 (field digest of 12 MB): a short value was replaced inside every longer word and inside encoded
+    payloads, 1,842 placeholders in one line, so near-identical events no longer grouped."""
+
+    def masker(self):
+        return digest._Masker({"web1": "SEED_1"}, set(), set())
+
+    def test_a_value_inside_a_longer_word_is_not_a_placeholder(self):
+        text = self.masker().template('dst=web1 payload="QWxweb1Zbweb1Q=" note=web12')[0]
+        self.assertEqual(text.count("{SEED_1}"), 1, text)
+
+    def test_a_value_between_separators_still_is(self):
+        text = self.masker().template(r"from web1_backup to EXAMPLE\web1 in /srv/web1")[0]
+        self.assertEqual(text.count("{SEED_1}"), 3, text)
+
+
 class PostTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
