@@ -94,6 +94,14 @@ def isolate(raw, rule):
             return mask(dpath), "in the path"
         if hit(unquote_plus(target)):
             return mask(unquote_plus(target)), "in the request"
+    if not m:
+        # a process record (an audit EXECVE, a process creation event): the command line it ran, as its family
+        # parser reads it, is the payload, not the shell path the rule matched (field digest v6)
+        from voyager import families
+        _, got = families.read({"_raw": raw})
+        cmd = (got or {}).get("command") or (got or {}).get("command_line")
+        if cmd:
+            return mask(_ESCAPED_BREAK.sub(" ", str(cmd)).strip()), "run as a process"
     # not a request, or the match is outside its request line (a body, another field): what matched, and the request
     # that carried it (a command carried by a request is not one that ran)
     return excerpt(rules._text(raw), rule), (f"outside the URL of {m.group(0).split(' ', 1)[0]} {mask(dpath)}"

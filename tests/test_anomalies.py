@@ -102,6 +102,13 @@ class RulesTest(unittest.TestCase):
         self.assertLess(best, 25.0)
 
 
+class CountWordsTest(unittest.TestCase):
+    def test_one_reads_singular(self):
+        # field digest v6: "busiest hour of its first day 1 events; 1 active hours"
+        self.assertEqual(detect.count(1, "active hour"), "1 active hour")
+        self.assertEqual(detect.count(1200, "event"), "1,200 events")
+
+
 class SpikeTest(unittest.TestCase):
     def series(self, vals):
         return {H0 + i * 3600: v for i, v in enumerate(vals) if v}
@@ -246,6 +253,21 @@ class CaseTest(unittest.TestCase):
         self.assertNotIn("access", blob)
         self.assertTrue(all(set(d) <= {"cat", "sev", "title", "criterion", "t0", "t1", "count", "node"}
                             for d in s["detections"]))
+
+    def test_kept_hits_are_judged_by_the_current_rules(self):
+        """A rule fixed in a later release must reach investigations pulled before it: the rule ids stored at pull
+        time are a pre-filter, the current rules decide (#153 kept 16,590 Windows events of a since-fixed rule)."""
+        old = Path(self.tmp) / "stale"
+        shutil.copytree(self.ed, old)
+        con = sqlite3.connect(old / "mapper.db")
+        con.execute("INSERT INTO anom_hit (h, run, t, idx, st, host, rules, raw) SELECT randomblob(12), run, t, idx, st, "
+                    "host, 'web.traversal', 'Process Name: C:\\Windows\\System32\\lsass.exe' FROM anom_hit LIMIT 1")
+        con.execute("UPDATE anom_hit SET rules = 'web.retired' WHERE raw LIKE '%UNION%'")
+        con.commit()
+        con.close()
+        res = detect.analyse(old)
+        rule_ids = {f["rule"] for f in res["findings"] if f["cat"] == "web"}
+        self.assertEqual(rule_ids, {"web.sqli"})
 
     def test_earlier_store_still_gives_timeline_anomalies(self):
         old = Path(self.tmp) / "old"

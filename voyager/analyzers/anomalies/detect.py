@@ -3,7 +3,8 @@
   new source     its first event comes at least max(24 h, 10% of the period) after the period starts
   event spike    per value and source, hourly stage-1 counts (spikes())
   volume spike   per pull, hourly bytes the events state (spikes() with MIN_BYTES)
-  web, leak, ids the events the rules matched at pull time (anom_hit), grouped by rule (or IDS signature and
+  web, leak, ids the events the rules matched at pull time (anom_hit), matched again with the current rules (a
+                 fixed rule reaches earlier pulls), grouped by rule (or IDS signature and
                  addresses) and source; each IDS group cross-checked with the other events of its addresses
 
 Nothing is capped: every finding and every matched event is returned (N).
@@ -116,6 +117,11 @@ def _tables(con):
     return {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
 
 
+def count(n, word):
+    """n and its word, singular for one: "1 active hour", "1,200 events"."""
+    return f"{n:,} {word}{'' if n == 1 else 's'}"
+
+
 def analyse(ed):
     """{findings, hits, notes, series, period} of the investigation whose entities folder is ed."""
     from voyager import pivot_graph as pg
@@ -157,7 +163,8 @@ def analyse(ed):
                              "idx": idx, "st": st, "value": "", "t0": first, "t1": max(s) + HOUR - 1,
                              "count": sum(active),
                              "detail": f"first event {utc(first)}, {(first - p0) / 3600:.0f} h after the period starts; "
-                                       f"busiest hour of its first day {peak:,} events; {len(active)} active hours"})
+                                       f"busiest hour of its first day {count(peak, 'event')}; "
+                                       f"{count(len(active), 'active hour')}"})
         for value, srcs in per_seed:
             for (idx, st), bins in sorted(srcs.items()):
                 for sp in spikes(bins):
@@ -213,9 +220,14 @@ def analyse(ed):
         if "anom_hit" in have:
             for h, t, idx, st, host, rl, raw, run in con.execute(
                     "SELECT h, min(t), idx, st, host, rules, raw, min(run) FROM anom_hit GROUP BY h ORDER BY 2, h"):
+                ids, alert, _ = rules.scan(raw)        # the current rules judge what an earlier pull kept
+                if alert is not None:
+                    ids = ids + [rules.IDS_RULE.id]
+                if not ids:
+                    continue
                 if not (idx or st):
                     idx, st = source(run)
-                hits.append({"t": t, "idx": idx, "st": st, "host": host, "run": run, "rules": rl.split(","),
+                hits.append({"t": t, "idx": idx, "st": st, "host": host, "run": run, "rules": ids,
                              "raw": raw})
     finally:
         if con is not None:

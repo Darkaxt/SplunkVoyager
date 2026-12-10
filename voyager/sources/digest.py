@@ -6,6 +6,7 @@ Sources are named by their index and sourcetype pseudonyms (the shapes issues' o
 `SEED_N` and the other extracted entities `{TYPE}_N`, written where they stood in the masked sample events. Times
 are offsets from the investigation's first event. Every line is leak-checked; a line still holding a value or a
 name is withheld and counted. Nothing is capped: distinct templates are the only grouping (N)."""
+import functools
 import hashlib
 import json
 import re
@@ -17,7 +18,7 @@ from voyager import families
 from voyager.sources.anonymise import ValueSet, _checked_names, _found, key_ok
 from voyager.sources.shape import KEEP_CLOSE, KEEP_OPEN, keywords, normalize, pieces, segments, token
 
-VERSION = 8                                       # Release 11.7: escaped line breaks read as spaces
+VERSION = 9                                       # Release 11.8: kept hits re-judged, report words kept
 
 
 def _rules_version() -> str:
@@ -307,6 +308,24 @@ _WHEN = re.compile(r"\b(\d{4}-\d\d-\d\d \d\d:\d\d(?::\d\d)?) UTC\b")
 _TOKEN = re.compile(r"[^\s`'\"(),;<>{}\[\]|*]+")
 
 
+@functools.lru_cache(maxsize=1)
+def _report_words():
+    """The words the incident report writes itself (the string literals of the modules that write its text: the
+    report, the rules' criteria, the detections' details): its prose stays prose when an entity is named like one of
+    them (field digest v6: "which {ACCOUNT_98} have used them" for "may", "the source {ACCOUNT_89} fewer")."""
+    import io
+    import tokenize
+    from voyager.analyzers import incident
+    from voyager.analyzers.anomalies import detect, rules
+    words = set()
+    for mod in (incident, rules, detect):
+        with open(mod.__file__, encoding="utf-8") as f:
+            for tok in tokenize.generate_tokens(io.StringIO(f.read()).readline):
+                if tok.type == tokenize.STRING:
+                    words.update(w.lower() for w in re.findall(r"[A-Za-z]{3,}", tok.string))
+    return frozenset(words)
+
+
 def _known(con, lines):
     """{lowercased value: entity type} of the report's words that the entity map holds: a value is replaced by its
     typed placeholder because the map read it from a key field, not because it looks like an address (owner,
@@ -318,7 +337,7 @@ def _known(con, lines):
             cand.add(w)
             cand.update(x for x in re.split(r"[=/?&:@]", w) if x)
     from voyager.sources.shape import STOPWORDS, keywords
-    common = keywords() | STOPWORDS                     # "and", "event": words, not entities (field digest)
+    common = keywords() | STOPWORDS | _report_words()   # "and", "event", "may": words, not entities (field digest)
     cand = {w for w in cand if len(w) >= 3 and w not in common and re.search(r"[a-z0-9]", w)}
     known = {}
     if cand:
