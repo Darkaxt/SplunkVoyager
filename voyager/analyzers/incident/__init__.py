@@ -133,14 +133,17 @@ def _natural(s):
 
 
 def patterns(payloads):
-    """{(payload, where): [count, first]} as patterns in time order: [{pattern, where, count, first, items}], items
-    being (payload, count, first) in time order. Every payload stays in its pattern."""
+    """{(payload, where): [count, first, hosts]} as patterns in time order: [{pattern, where, count, first, items,
+    hosts_of}], items being (payload, count, first) in time order and hosts_of each payload's hosts. Every payload
+    stays in its pattern."""
     out = {}
-    for (p, where), (c, t) in payloads.items():
+    for (p, where), (c, t, *hs) in payloads.items():
         g = out.setdefault((pattern(p), where), {"pattern": pattern(p), "where": where, "count": 0, "first": None,
-                                                 "items": []})
+                                                 "items": [], "hosts_of": {}})
         g["count"] += c
         g["items"].append((p, c, t))
+        if hs:
+            g["hosts_of"][p] = sorted(set(g["hosts_of"].get(p, ())) | set(hs[0]))
         if t is not None and (g["first"] is None or t < g["first"]):
             g["first"] = t
     key = (lambda t: (t is None, t or 0))
@@ -240,11 +243,13 @@ def build(res, seeds):
                 p = isolate(str(h["raw"] or ""), f["rule"])
             slot = payloads.get(p)
             if slot is None:
-                payloads[p] = [1, h["t"]]
+                payloads[p] = slot = [1, h["t"], set()]
             else:
                 slot[0] += 1
                 if h["t"] is not None and (slot[1] is None or h["t"] < slot[1]):
                     slot[1] = h["t"]
+            if h["host"]:
+                slot[2].add(h["host"])
             for typ, val in pivot_graph.extract(text, h["host"] or None):
                 if val.lower() not in seeds:
                     ents.setdefault((typ, val), []).append(h["t"])
@@ -427,12 +432,19 @@ def cred_kinds(steps):
 
 
 def creds_by_host(steps):
-    """Each credential kind with the hosts it appeared on ("db_password on web-01, private key on db-01")."""
-    by = {}
+    """Each credential kind with the hosts of the evidence it appeared in ("db_password on web-01, private key on
+    db-01"); the step's hosts when its evidence names no kind."""
+    by, low = {}, {}
     for s in steps:
-        for k in cred_kinds([s]) or ["credentials"]:
-            hs = by.setdefault(k, set())
-            hs.update(s["hosts"])
+        found = False
+        for g in s["patterns"]:
+            for p, _, _ in g["items"]:
+                for k in cred_kinds([{"patterns": [{"items": [(p, 1, 0)]}]}]):
+                    found = True
+                    k = low.setdefault(k.lower(), k)          # one account named in two cases
+                    by.setdefault(k, set()).update(g.get("hosts_of", {}).get(p) or s["hosts"])
+        if not found:
+            by.setdefault("credentials", set()).update(s["hosts"])
     return ", ".join(f"{k} {_where([{'hosts': sorted(hs)}])}" for k, hs in by.items())
 
 
