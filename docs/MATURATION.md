@@ -1776,3 +1776,23 @@ From the synthetic incident report rendered on 11.12 (`build_chain`), read as a 
   `test_sources_read_include_the_sources_of_every_step` (RED; GREEN).
 - "SQL Injection Attempt (1) (step 1)": the count now says "1 alert"; criteria and notes end with a period
   (`test_summary_answers_what_ran_leaked_and_left`, `test_scope_lines_end_with_a_period`, RED; GREEN).
+
+### Release 11.14 evidence (report clarity, field digest v12)
+
+The first field digest from 11.12 code (Voyager 11.12, #153 digest v12) read as a reader would:
+
+- The summary's Commands and Credentials in clear lines were withheld, with a link line: the digest's leak check
+  looked for the report's own words, which `_known` keeps as prose when a value of the case is spelled like one.
+  `test_the_incident_reports_own_words_are_not_withheld` (RED; GREEN); values of the case are still withheld there,
+  and samples are checked as before.
+- IDS alerts of the execution and persistence phases were counted under Commands as commands seen in logs:
+  `test_ids_alerts_are_not_commands` (RED; GREEN).
+- An upload match ran across a JSON body's escaped line breaks (code naming curl, a later -T):
+  the `tar -T` look-alike in BENIGN (RED: leak.tool; GREEN).
+- Evidence showed 16 backslashes for one in a doubly nested JSON body: `test_escaping_backslashes_read_as_one`
+  (RED; GREEN).
+Ruling: the report's own words are not looked for in the digest's incident report part only. Cost if wrong: a value
+of the case spelled exactly like a report word ("first", "sent") is shown there as that word.
+- The credential criterion in the digest's scope read "a user:{ACCOUNT_130} given to a command's -u option": the
+  generic extractor read the report's own "user:password" as an account. `test_the_reports_own_words_are_not_
+  extracted_as_entities` (RED; GREEN).

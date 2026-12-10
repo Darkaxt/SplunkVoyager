@@ -153,6 +153,7 @@ CONTEXT = 40    # characters kept on each side of what a rule matched, out to th
 # a line break escaped once or more (JSON inside JSON: \n, \\n), read as a space; not when a lowercase letter or digit
 # follows, so Windows paths (C:\new\tools) keep their backslashes
 _ESCAPED_BREAK = re.compile(r"\\+[nrt](?![a-z0-9])")
+_ESCAPES = re.compile(r"\\{2,}")                 # a backslash escaped once per level of nesting (field digest v12)
 
 
 def excerpt(text, rule):
@@ -161,7 +162,7 @@ def excerpt(text, rule):
     masked. The whole event stays in the report's appendix (owner, 2026-12-10: a step showed
     every event in full, not the relevant part)."""
     from voyager.analyzers.anomalies import rules
-    text = _ESCAPED_BREAK.sub(" ", text)
+    text = _ESCAPES.sub(r"\\", _ESCAPED_BREAK.sub(" ", text))
     r = rules.BY_ID.get(rule)
     m = r.rx.search(text) if r is not None and r.rx is not None else None
     if m is None:
@@ -476,10 +477,11 @@ def summary(res, model):
         else:
             text += ", is the earliest sign of attack; no later step links to it, so the order rests on time alone."
         out.append(("How it started", text))
-    cmds = [x for x in steps if x["phase"] in ("execution", "persistence")]
-    creds = [x for x in steps if x["phase"] == "credentials"]
-    exfil = [x for x in steps if x["phase"] == "exfil"]
-    ids = [x for x in steps if x["f"]["rule"] == "ids.alert"]
+    ids = [x for x in steps if x["f"]["rule"] == "ids.alert"]          # their own line, whatever their phase
+    found = [x for x in steps if x not in ids]
+    cmds = [x for x in found if x["phase"] in ("execution", "persistence")]
+    creds = [x for x in found if x["phase"] == "credentials"]
+    exfil = [x for x in found if x["phase"] == "exfil"]
     if cmds:
         t0, t1 = _span(cmds)
         titles = ", ".join(dict.fromkeys(x["f"]["title"] for x in cmds))
