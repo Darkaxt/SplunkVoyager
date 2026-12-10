@@ -1849,3 +1849,15 @@ UTC" on all 25 lines, and Scope listed the command rule's criterion twice (Comma
 - `test_one_rule_is_one_criterion_under_both_titles` (RED: two lines; GREEN).
 Ruling: the per-payload count and time are dropped only when every payload of the pattern shares them. Cost if wrong:
 none known; the pattern line states the shared first time and the total.
+
+### Release 11.20 evidence (2026-12-10)
+
+Owner feedback on shapes issue 1: the activity centres on when new logs appeared and on a very active new source,
+while the summary said only "16 sources started or spiked; they are not attack patterns". Digest 17 showed the steps
+came from those new sources (step 1 from one, steps 2 and 3-8 from a later burst) and one new source had events in
+161 hours.
+- `test_changes_are_told_as_bursts_holding_the_steps` (RED: the old count line; GREEN), with the Scope criterion
+  (RED: KeyError; GREEN).
+- `test_late_source_is_new_and_high` asserts the finding's active hours.
+Ruling: a burst gap of 12 hours and a busy source as events in at least half its remaining hours (and 24). Cost if
+wrong: changes a little more than 12 hours apart are told as two bursts; both stay listed.

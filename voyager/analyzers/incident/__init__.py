@@ -534,9 +534,49 @@ def summary(res, model):
     if unseen and steps:
         out.append(("Not seen", ", ".join(unseen) + "."))
     if context:
-        out.append(("Changes in the period", f"{_plural(len(context), 'source')} started or spiked; they are not "
-                                             f"attack patterns and are listed in the context table."))
+        out.append(("Changes in the period", changes(res, model)))
     return out
+
+
+BURST_GAP = 12 * 3600       # changes whose first events are less than 12 hours apart are one burst
+BUSY_MIN = 24               # a new source with events in at least half its hours, and 24 of them, stayed busy
+
+
+def changes(res, model):
+    """New sources and spikes as bursts in time, each naming the steps seen in its sources, and the new sources that
+    stayed busy (owner, shapes #1: the activity centres on when new logs appeared and on very active windows)."""
+    ctx = model["context"]
+    timed = sorted((c for c in ctx if c["f"]["t0"] is not None), key=lambda c: c["f"]["t0"])
+    bursts = []
+    for c in timed:
+        if bursts and c["f"]["t0"] - bursts[-1][-1]["f"]["t0"] < BURST_GAP:
+            bursts[-1].append(c)
+        else:
+            bursts.append([c])
+    parts = []
+    for b in bursts:
+        t0, t1 = b[0]["f"]["t0"], b[-1]["f"]["t0"]
+        srcs = {c["f"]["source"] for c in b}
+        held = [s for s in model["steps"] if s["f"]["source"] in srcs]
+        seen = f", where {_nums(held)} {'was' if len(held) == 1 else 'were'} seen" if held else ""
+        parts.append(f"{when(t0) if t0 == t1 else f'{when(t0)} to {when(t1)}'} "
+                     f"({', '.join(c['n'] for c in b)}{seen})")
+    untimed = [c["n"] for c in ctx if c["f"]["t0"] is None]
+    if untimed:
+        parts.append(f"no time ({', '.join(untimed)})")
+    verb = "appeared" if all(c["f"]["rule"] == "timeline.new" for c in ctx) else "appeared or spiked"
+    text = f"{_plural(len(ctx), 'source')} {verb} in {_plural(len(bursts), 'burst')}: " + "; ".join(parts)
+    p1 = (res.get("period") or [None, None])[1]
+    busy = []
+    for c in timed:
+        a = c["f"].get("active")
+        if a and p1 is not None:
+            after = round((p1 - c["f"]["t0"] + 1) / 3600)
+            if a >= BUSY_MIN and 2 * a >= after:
+                busy.append(f"{c['n']} (events in {a:,} of the {after:,} hours after it appeared)")
+    if busy:
+        text += "; busy from then on: " + ", ".join(busy)
+    return text + "."
 
 
 def reached(entry):
@@ -596,6 +636,11 @@ def scope(res, model):
         crit.setdefault(s["f"]["criterion"], set()).add(s["f"]["title"])
     for ts, c in sorted((sorted(ts), c) for c, ts in crit.items()):
         out.append((f"Criterion: {', '.join(ts)}", c.rstrip(".") + "."))
+    if model["context"]:
+        out.append(("Criterion: Changes in the period",
+                    f"new sources and spikes whose first events are less than {BURST_GAP // 3600} hours apart are "
+                    f"one burst; a new source is busy when it has events in at least half the hours after it "
+                    f"appeared, and in at least {BUSY_MIN} of them."))
     for n in res.get("notes") or []:
         out.append(("Note", n.rstrip(".") + "."))
     out.append(("Confidence", "Links between steps are inferred from time order and shared indicators or hosts; "
