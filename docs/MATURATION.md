@@ -1657,3 +1657,32 @@ Ruling: an escape followed by a lowercase letter or digit is kept, so `C:
 ew` stays a path. Cost if wrong: an
 escaped break before a lowercase word stays visible as `
 `.
+
+### Release 11.8 evidence
+
+Read on real data (an investigation digest made by 11.5, version 6). The report still opened with a 16,590-event
+"Path traversal" step of Windows audit events, although 11.4 had fixed the rule: the rule ids are stored with each
+event at pull time, and `detect.analyse` grouped by the stored ids. A command injection step built on audit records of
+a shell read `… /bin/bash","pid":N}},"EXECVE":{"argc":N,"A …`, and the digest replaced report words that equal an
+account or host name ("which {ACCOUNT} have used them").
+
+- `detect.analyse` matches each kept event again with the current rules (stored ids are a pre-filter only):
+  `test_kept_hits_are_judged_by_the_current_rules` (RED: a retired rule id raised KeyError; GREEN).
+- `incident.isolate`: an event that is not a web request and that a family parser reads with a `command` or
+  `command_line` shows that command line, "run as a process": `test_a_process_record_shows_the_command_line_it_ran`.
+- `digest._known` keeps the string-literal words of the incident report, rules and detections modules as words:
+  `test_the_reports_own_words_stay_words`. `detect.count` gives singular counts: `test_one_reads_singular`.
+
+- `incident.mask`: an Authorization header masks the credential after any scheme word, and a 16+ character token
+  right after `****` is masked (the digest showed `Authorization: **** <credential>` for an API key scheme; the
+  three posted comments were redacted the same hour): `test_the_credential_after_an_auth_scheme_is_masked` (RED for
+  `ApiKey` and a custom scheme, then GREEN).
+
+Ruling: stored rule ids are not trusted; only events a pull kept can be re-judged, so a rule widened later reaches
+earlier investigations only after they are pulled again. Cost if wrong: an older investigation misses a new rule's
+matches until re-pulled; the scope's criteria lines still state what the current rules look for.
+Ruling: a process record's command line is the payload, whichever part of the record the rule matched. Cost if
+wrong: the exact matched text is not highlighted; the whole event stays in the report's appendix.
+Ruling: words in the report's own text modules are never placeholders. Cost if wrong: an account or host named like
+one of those words ("admin" is not among them; "windows", "pass" are) shows in the clear in a private digest
+(best-effort sanitiser, owner 2026-12-10).

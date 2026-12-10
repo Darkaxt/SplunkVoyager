@@ -243,11 +243,21 @@ class EvidenceTextTest(unittest.TestCase):
     """Field digest, 2026-12-10: an Authorization header kept its credential (the scheme word was masked), and a
     match followed by one long token showed no context at all."""
 
+    def test_a_process_record_shows_the_command_line_it_ran(self):
+        # field digest v6: an audit record of a shell read `… /bin/bash","pid":N}},"EXECVE":{"argc":N,"A …`
+        from voyager.analyzers import incident
+        raw = json.dumps({"ID": "1764590000.123:456", "SYSCALL": {"exe": "/bin/bash", "pid": 3473184, "uid": 33},
+                          "EXECVE": {"argc": 3, "ARGV": ["bash", "-c", "id; uname -a"]}})
+        self.assertEqual(incident.isolate(raw, "web.cmd"), ("bash -c id; uname -a", "run as a process"))
+
     def test_the_credential_after_an_auth_scheme_is_masked(self):
         from voyager.analyzers import incident
         cred = "dXNlcjpwYXNzd29yZDEyMzQ1Njc4OTA="
         for text in (f"curl -H 'Authorization: Basic {cred}' https://example.com/",
-                     f'"authorization":"Bearer {cred}"', f"header Bearer {cred} sent"):
+                     f'"authorization":"Bearer {cred}"', f"header Bearer {cred} sent",
+                     # field digest v6: a scheme the mask did not know kept the credential after it
+                     f"curl, -sk, -H, Authorization: ApiKey {cred}, https://example.com/",
+                     f"Authorization: Custom-Scheme {cred}"):
             with self.subTest(text=text):
                 out = incident.mask(text)
                 self.assertNotIn(cred, out)
@@ -301,6 +311,8 @@ class SummaryPartsTest(unittest.TestCase):
                                                    "key AKIA**** app_pass=****", "[key material removed]"])
         self.assertEqual(incident.cred_kinds([s]),
                          ["Authorization header", "app_pass", "access key ID", "private key"])
+        s = self.step(1, "Credentials in clear", [incident.mask("-H, Authorization: ApiKey dXNlcjpwYXNzd29yZDEyMzQ=")])
+        self.assertEqual(incident.cred_kinds([s]), ["Authorization header"])
 
 
 class IndicatorGroupsTest(unittest.TestCase):
