@@ -1,0 +1,276 @@
+"""Stage 11.1 (F1-F3, F7): an investigation's sanitised digest, so what it found can be read back and the
+parsers and rules improved from it.
+
+Made from the investigation's entity-mapper case (`entities/`: case.json, mapper.db, the anomalies analysis).
+Sources are named by their index and sourcetype pseudonyms (the shapes issues' own), the mapped values are
+`SEED_N` and the other extracted entities `{TYPE}_N`, written where they stood in the masked sample events. Times
+are offsets from the investigation's first event. Every line is leak-checked; a line still holding a value or a
+name is withheld and counted. Nothing is capped: distinct templates are the only grouping (N)."""
+import hashlib
+import json
+import re
+from collections import Counter, defaultdict
+from pathlib import Path
+
+from voyager import families
+from voyager.sources.anonymise import ValueSet, _checked_names, _found, key_ok
+from voyager.sources.shape import KEEP_CLOSE, KEEP_OPEN, keywords, normalize, pieces, segments, token
+
+VERSION = 1
+
+
+def _rules_version() -> str:
+    from voyager.analyzers.anomalies import rules
+    spec = [(r.id, r.criterion, r.rx.pattern if r.rx is not None else "") for r in (*rules.RULES, rules.IDS_RULE)]
+    return hashlib.sha256(json.dumps(spec).encode("utf-8")).hexdigest()[:8]
+
+
+def versions() -> dict:
+    """F5: what a digest was made with; a release that changes any of it digests every investigation again."""
+    return {"digest": VERSION, "families": families.versions(), "rules": _rules_version()}
+
+
+def withhold(lines: list, values, names: set, own=()) -> list:
+    """F2: each line still holding a value or a name becomes "(withheld)"; a closing line says how many, where.
+    `own`: texts of this program (rule titles and criteria), left out of the check: a sourcetype named like a
+    word of them is no reason to hide them."""
+    nms = _checked_names(names)
+    own = sorted({t for t in own if t}, key=len, reverse=True)
+    out, where, part = [], Counter(), "header"
+    for line in lines:
+        if line.startswith("### "):
+            part = line[4:].strip().lower()
+        checked = line
+        for t in own:
+            checked = checked.replace(t, " ")
+        if checked.strip() and _found(checked, values, nms):
+            where[part] += 1
+            line = "(withheld)"
+        out.append(line)
+    if where:
+        n = sum(where.values())
+        out += ["", f"{n} line{'s' if n != 1 else ''} withheld ("
+                + ", ".join(f"{k} {v}" if v > 1 else k for k, v in sorted(where.items()))
+                + "): the leak check found a value or a name in them."]
+    return out
+
+
+def _offset(t, base) -> str:
+    if t is None or base is None:
+        return "?"
+    s = max(0, int(t - base))
+    return f"+{s // 3600}h{s % 3600 // 60:02d}m"
+
+
+class _Masker:
+    """Sample events as templates: the case's values as placeholders where they stood, the rest masked as in the
+    shape reports (K3), keys shown only when they are generic field words (K2)."""
+
+    def __init__(self, seed_of: dict, banned, names: set):
+        self.seed_of = seed_of                    # lowercased value or variant -> SEED_N
+        self.ent = {}                             # "typ:low" -> TYPE_N, numbered as first shown
+        self.n = Counter()
+        self.banned = banned
+        self.name_segs = frozenset(seg for nm in names for seg in segments(nm) if len(seg) >= 3
+                                   and seg not in keywords())
+
+    def placeholder(self, typ, low):
+        if low in self.seed_of:
+            return self.seed_of[low]
+        k = f"{typ}:{low}"
+        if k not in self.ent:
+            self.n[typ] += 1
+            self.ent[k] = f"{typ.upper()}_{self.n[typ]}"
+        return self.ent[k]
+
+    def _shown(self, kind, x):
+        if kind == "k":
+            return ["k", x if key_ok(x, self.banned, set(), self.name_segs) else "<key>"]
+        if kind == "w" and (x.lower() in self.banned or any(s in self.name_segs for s in segments(x))):
+            return ["t", token(x)]
+        return [kind, x]
+
+    def template(self, raw: str):
+        """(masked text, family name or "none", the canonical fields it filled as `name=shape`)."""
+        from voyager import pivot_graph as pg
+        repl = {}
+        for low, ph in self.seed_of.items():
+            if low and low in raw.lower():
+                repl[low] = ph
+        for typ, val in sorted(pg.extract(pg.redact(raw))):
+            low = val.lower()
+            repl.setdefault(low, self.placeholder(typ, low))
+        keep, sub = [], raw.replace(KEEP_OPEN, " ").replace(KEEP_CLOSE, " ")
+        if repl:
+            rx = re.compile("|".join(re.escape(v) for v in sorted(repl, key=lambda v: (-len(v), v))), re.I)
+
+            def mark(m):
+                keep.append("{" + repl[m.group(0).lower()] + "}")
+                return f"{KEEP_OPEN}{len(keep) - 1}{KEEP_CLOSE}"
+            sub = rx.sub(mark, sub)
+        out = [self._shown(k, x) for k, x in pieces(sub, keep=keep)]
+        text = "".join(x for _, x in normalize(out)).strip().replace("~~~", "~ ~ ~")
+        fam, got = families.read({"_raw": raw})
+        filled = []
+        for name, v in sorted((got or {}).items()) if isinstance(got, dict) else ():
+            if v in (None, "", [], {}):
+                continue
+            s = str(v)
+            filled.append(f"{name}={'{' + repl[s.lower()] + '}' if s.lower() in repl else token(s)}")
+        return text, fam.name if fam is not None else "none", " ".join(filled) or "-"
+
+
+def build(ed, pseudonym, inv_ps: str):
+    """The digest of the case in `ed` (an investigation's entities folder) as markdown, or None when it has no
+    entity map. `pseudonym(kind, name)`: the source store's (`ix-`, `st-`)."""
+    from voyager import mapper_store as ms
+    from voyager import pivot_graph as pg
+    ed = Path(ed)
+    probe = ms.connect(ed) if (ed / "case.json").is_file() else None
+    if probe is None:
+        return None
+    probe.close()
+    seeds = [s for s in pg.case_load(ed).get("seeds", []) if isinstance(s, dict) and s.get("value")]
+    rd = ms.Reader(ed)
+    con = rd.con
+    values = ValueSet()
+    try:
+        seed_of, seed_key = {}, {}
+        for i, sd in enumerate(seeds, 1):
+            ph = f"SEED_{i}"
+            seed_key[pg.ent_key_for_seed(sd["value"])] = ph
+            for _, var in pg.variants(sd["value"]):
+                seed_of.setdefault(var.lower(), ph)
+                values.add(var)
+        for (v,) in con.execute("SELECT DISTINCT val FROM ent"):
+            values.add(v)
+        names, hosts = set(), set()
+        have = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if "anom_hit" in have:
+            hosts = {h for (h,) in con.execute("SELECT DISTINCT host FROM anom_hit") if h}
+
+        # sources: the pulls by their node.json's index and sourcetype, stage-1 counts per seed
+        src_runs, stage1, pulled, seed_srcs, seed_pulled = defaultdict(list), Counter(), Counter(), {}, Counter()
+        for i, sd in enumerate(seeds, 1):
+            try:
+                s1 = pg.seed_stage1(ed, sd)
+            except Exception:                            # noqa: BLE001 - a seed whose stage 1 never ran
+                s1 = {}
+            seed_srcs[i] = set(s1)
+            for k, d in s1.items():
+                stage1[k] += d["count"]
+            for meta, tag in pg.seed_raw(ed, sd):
+                m = json.loads(Path(meta).read_text(encoding="utf-8"))
+                k = (m.get("index", ""), m.get("sourcetype", ""))
+                run = ms.run_of(ed, Path(meta).parent)
+                if run not in src_runs[k]:
+                    src_runs[k].append(run)
+                p = rd.pull(run, "" if tag is None else tag)
+                if p:
+                    pulled[k] += p["nev"]
+                    seed_pulled[i] += p["nev"]
+                seed_srcs[i].add(k)
+        for idx, st in set(stage1) | set(src_runs):
+            names.update(x for x in (idx, st) if x)
+        names |= hosts
+        masker = _Masker(seed_of, _Banned(values, names), names)
+
+        res = None
+        try:
+            from voyager.analyzers.anomalies import detect
+            res = detect.analyse(ed)
+        except Exception:                                # noqa: BLE001 - the digest goes on without detections
+            res = None
+        starts = [r[0] for r in con.execute("SELECT min(tmin) FROM pt") if r[0] is not None]
+        if res and res.get("period") and res["period"][0] is not None:
+            starts.append(res["period"][0])
+        base = min(starts) if starts else None
+
+        def src_name(k):
+            return f"{pseudonym('sourcetype', k[1])} | {pseudonym('index', k[0])}"
+
+        v = versions()
+        out = [f"<!-- splunktego:{inv_ps} -->", f"## Investigation {inv_ps}", "",
+               f"Digest {v['digest']} · families " + ", ".join(f"{n} {x}" for n, x in sorted(v["families"].items()))
+               + f" · rules {v['rules']}. Times are offsets from the investigation's first event; sources are their "
+               "sourcetype and index pseudonyms; values are placeholders, the same one wherever a value appears.",
+               "", "### Mapped values", "", "| Value | Type | Sources | Events pulled |", "| --- | --- | --- | --- |"]
+        for i, sd in enumerate(seeds, 1):
+            out.append(f"| SEED_{i} | {pg.ent_key_for_seed(sd['value']).split(':', 1)[0]} | {len(seed_srcs[i])} | "
+                       f"{seed_pulled[i]} |")
+
+        pairs = Counter()
+        for a, b, n in con.execute("SELECT a, b, sum(n) FROM co GROUP BY a, b"):
+            if a in seed_key and b in seed_key:
+                pairs[tuple(sorted((seed_key[a], seed_key[b]), key=lambda s: int(s[5:])))] += n
+        if pairs:
+            out += ["", "### Values seen together", "", "One event holding both.", "", "| Pair | Events |",
+                    "| --- | --- |"]
+            out += [f"| {a} <-> {b} | {n} |" for (a, b), n in sorted(pairs.items(), key=lambda kv: (-kv[1], kv[0]))]
+
+        # per source: entity types, family read share and templates of the kept sample events
+        rows, samples = [], []
+        for k in sorted(set(stage1) | set(src_runs), key=lambda k: (-pulled[k], -stage1[k], src_name(k))):
+            runs = src_runs.get(k, [])
+            q = ",".join("?" * len(runs))
+            ents = (con.execute(f"SELECT typ, count(DISTINCT low), sum(n) FROM ent WHERE run IN ({q}) GROUP BY typ "
+                                "ORDER BY typ", runs).fetchall() if runs else [])
+            tmpl, fams, n_ev = Counter(), Counter(), 0
+            if runs:
+                for (raw,) in con.execute(f"SELECT raw FROM sample_ev WHERE id IN (SELECT ev FROM ent_sample WHERE "
+                                          f"run IN ({q})) ORDER BY t, id", runs):
+                    t = masker.template(raw)
+                    tmpl[t] += 1
+                    fams[t[1]] += 1
+                    n_ev += 1
+            share = ", ".join(f"{f} {n}/{n_ev}" for f, n in sorted(fams.items(), key=lambda kv: (-kv[1], kv[0])))
+            rows.append(f"| {src_name(k)} | {stage1[k]} | {pulled[k]} | {share or '-'} | "
+                        + (", ".join(f"{t} {d} ({n} events)" for t, d, n in ents) or "-") + " |")
+            if tmpl:
+                samples += ["", f"#### {src_name(k).replace(' | ', ' (')})", "", "~~~", "events\tfamily\tfields\ttemplate"]
+                samples += [f"{n}\t{f}\t{fl}\t{txt}" for (txt, f, fl), n in
+                            sorted(tmpl.items(), key=lambda kv: (-kv[1], kv[0]))]
+                samples.append("~~~")
+        out += ["", "### Sources", "", "Family read: the family parser that read each kept sample event (none: no "
+                "family read it).", "",
+                "| Source | Index | Stage-1 events | Pulled | Family read (samples) | Entities by type (distinct, events) |",
+                "| --- | --- | --- | --- | --- | --- |", *rows]
+
+        if res and res.get("findings"):
+            out += ["", "### Detections", ""]
+            hits = res.get("hits") or []
+            for f in res["findings"]:
+                k = (f.get("idx", ""), f.get("st", ""))
+                out += [f"#### {f.get('id', '')} · {f['sev']} · {f.get('rule', f['cat'])} · {f['title']}", "",
+                        f"Category {f['cat']}. Criterion: {f['criterion']}.",
+                        f"Source {src_name(k).replace(' | ', ' (')}); {f['count']} "
+                        f"{'bytes' if f['cat'] == 'volume' else 'event(s)'}, "
+                        f"{_offset(f.get('t0'), base)} to {_offset(f.get('t1'), base)}."]
+                held = Counter(masker.template(hits[i]["raw"]) for i in f.get("hits") or [] if i < len(hits)
+                               and hits[i].get("raw"))
+                if held:
+                    out += ["", "~~~", "events\tfamily\tfields\ttemplate"]
+                    out += [f"{n}\t{fm}\t{fl}\t{txt}" for (txt, fm, fl), n in
+                            sorted(held.items(), key=lambda kv: (-kv[1], kv[0]))]
+                    out.append("~~~")
+                out.append("")
+        if samples:
+            out += ["", "### Samples", "", "The kept sample events of each source as templates: values masked, the "
+                    "mapped values and extracted entities as their placeholders, with the family that read each and "
+                    "the canonical fields it filled. Identical templates are counted together."] + samples
+        own = [x for f in (res or {}).get("findings") or [] for x in (f.get("title"), f.get("criterion"))]
+        return "\n".join(withhold(out, values, names, own)).rstrip("\n") + "\n"
+    finally:
+        values.close()
+        rd.close()
+
+
+class _Banned:
+    """`in` over the case's lowercased values (a ValueSet) and names, for the key test and the word masking."""
+
+    def __init__(self, values, names):
+        self.values, self.names = values, {str(n).lower() for n in names}
+
+    def __contains__(self, s) -> bool:
+        s = str(s).lower()
+        return s in self.names or s in self.values

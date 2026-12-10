@@ -532,6 +532,48 @@ within 15 minutes; the report and the workbook hold an item past any former disp
 the detections, sanitised without raw text; an earlier store gives the timeline anomalies and the stated note; the
 per-event cost holds; full suite green.
 
+### F: investigations report back so the logic improves (owner, 2026-12-10)
+
+Owner: "make the current investigation provide feedbacks so that the reports can be analyzed and the logic
+improved", "translate the entity report masking each source type to the current hash, the log entries to their
+sanitized versions and allow you to look at what was discovered", and "create an issue per report and create a
+feedback-autoupgrade loop". The same rules as the source reports hold: shape only, values replaced, a leak check
+over every line, the private shapes repository, posting only while it is on.
+- **F1** Digest. Each investigation with an entity map gets a sanitised digest (`voyager/sources/digest.py`) made
+  from its `entities/` case (mapper.db, case.json, the anomalies analysis). It holds:
+  - the mapped values as `SEED_N (type)`;
+  - every source as its index and sourcetype pseudonyms (`ix-…`, `st-…`, the shapes issues' own), with its stage-1
+    and pulled events, the entity types found (distinct values and events per type) and the family read share over
+    its kept sample events;
+  - the values found together in one event (`SEED_1 <-> SEED_2`, events);
+  - the detections: rule, category, severity, criterion, source, count and time, and the templates of their events;
+  - the kept sample events of each source as masked templates: values masked as in the shape reports, the mapped
+    values and the extracted entities written as their placeholders (`{SEED_1}`, `{IP_3}`) where they stood, each
+    with the family that read it and the canonical fields it filled.
+  Times are offsets from the investigation's first event. No value, host, index, sourcetype, search or path leaves.
+- **F2** Leak check. Every line is checked against the mapped values, the extracted entity values, the hosts and
+  the index and sourcetype names; a line with one is withheld, and the digest says how many and where.
+- **F3** No caps (N). Distinct templates are the only grouping, each with its count; every one is in the digest. A
+  digest over GitHub's limit goes out as continuation comments, nothing cut.
+- **F4** One issue per investigation. The digest is queued in the source outbox under the investigation's
+  pseudonym `inv-…` and posted as the issue `Investigation inv-…` with the label `investigation`. It is made while
+  posting is off too (the Sources page shows it) and leaves only while posting is on.
+- **F5** The feedback-autoupgrade loop. An hourly check digests each investigation again when its entity map
+  changed or a release changed the digest, the family parsers or the detection rules (versions stated in the
+  digest). An investigation whose entity jobs are running waits. An unchanged digest adds nothing; a changed one
+  is a comment on the same issue, so a release made from a digest shows its effect there without a click. The
+  check starts the poster when it queued something and posting is on.
+- **F6** The watch tasks wake the maintainer thread for a new or changed investigation issue; its analysis turns
+  into parser and rule fixes, released like any other.
+- **F7** Cost (C). The digest reads the store with streamed queries; memory grows with distinct templates, not
+  events. No Splunk search.
+*Accept (F1-F7):* an invented fixture case gives a digest with the pseudonyms, placeholders inline in the
+templates, the family reading, entity counts, the seed pair and a detection with its criterion, and none of the
+fixture's values, hosts, index or sourcetype names; a line that still holds a value is withheld and counted; a
+digest past the limit splits with nothing lost; the outbox posts it as `Investigation inv-…` with the label
+`investigation`; the tick queues it once, adds nothing when nothing changed, re-digests after a version change,
+skips a busy investigation and starts the poster only while posting is on; full suite green.
+
 ## Staged plan
 
 One ACTIVE stage at a time. Full suite at each stage's closure, plus a review agent over the stage diff.
@@ -554,6 +596,7 @@ One ACTIVE stage at a time. Full suite at each stage's closure, plus a review ag
 | 10.1 | The feedback loop runs by itself (owner, 2026-12-09) | M1-M3 | **Release 7.1** |
 | 10.2 | Every reported source is read (owner, 2026-12-09) | V1-V9, L2 deferral | **Release 8** |
 | 11 | The entity mapper reports anomalies; resizable, polished graph (owner, 2026-12-09) | E1-E9, L6 (http injection and command payloads), U1 | **Release 9** |
+| 11.1 | Investigations report back: digest issues and the feedback-autoupgrade loop (owner, 2026-12-10) | F1-F7, U1 | **Release 10** |
 | 12 | Family detections and the chain view | L6 (the rest), L7, U1 | |
 
 Order (owner, 2026-12-08): the canvas and the source reporting come first. Then (D6, 2026-12-09) stage 4.3,
@@ -582,6 +625,7 @@ of the active stage is in `docs/plans/`.
 | 10.1 | COMPLETE (2026-12-09) | M1-M3 | 0 | 0 | **Release 7.1**; see "Stage 10.1 evidence" below |
 | 10.2 | BLOCKED (2026-12-09; Release 8.1 shipped) | V1-V6, V8-V10 (incl. the Stage 10 deferral L2 as V8) | 1 (V7: external, the issues' metrics after the owner's installs re-profile; resumes when they arrive); V11 (owner, 2026-12-09) done in Release 9.1, see "V11 evidence" | 0 | **Release 8**, **Release 8.1**; see "Stage 10.2 evidence" below |
 | 11 | COMPLETE (2026-12-09) | E1-E9, L6 (http injection and command payloads), U1 | 0 | 0 | **Release 9**; see "Stage 11 evidence" below |
+| 11.1 | ACTIVE (2026-12-10) | | 0 | 0 | See "Stage 11.1 evidence" below (Stage 10.2 stays BLOCKED on V7) |
 | 12 | PLANNED | | | | L6 windows and directory detections and L7, once the family facts show in the field |
 
 ### Stage 1 evidence (2026-12-08)
