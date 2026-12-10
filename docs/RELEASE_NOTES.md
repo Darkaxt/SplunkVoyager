@@ -3,7 +3,7 @@
 ## Release 11.7 (2026-12-10): evidence without escape noise
 
 - **Escaped line breaks read as spaces.** Evidence from a JSON body inside a JSON event showed `-V\n[2]`; it now
-  reads `-V [2]`. Windows paths keep their backslashes.
+  reads `-V [2]`. Windows paths keep their backslashes. Digests are now version 8.
 
 ## Release 11.6 (2026-12-10): one activity told once, and where a command sat
 
