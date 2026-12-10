@@ -74,8 +74,9 @@ RULES = (
          _r(r"\b(?:mysqldump|pg_dump(?:all)?|mongodump|ntdsutil)\b|\bvssadmin(?:\.exe)?\s+create\s+shadow"
             r"|\brclone\s+(?:copy|sync)\b|\btar\s+-?[a-z]*c[a-z]*f?\s+\S+\.(?:tgz|tar(?:\.gz|\.bz2|\.xz)?)\b"
             r"|\b(?:7z|7za|rar)(?:\.exe)?\s+a\s|\bzip\s+-r\s"
-            # one curl command: not across ; | & a line break or another curl (field digest v9)
-            r"|\bcurl\b(?:(?!\bcurl\b)[^;|&\n])*?\s(?:-T|--upload-file|-F\s*\S*=@|--data-binary\s+@)"
+            # one curl command: not across ; | & a line break, one escaped in JSON (\n, field digest v12) or another
+            # curl (field digest v9)
+            r"|\bcurl\b(?:(?!\bcurl\b|\\n)[^;|&\n])*?\s(?:-T|--upload-file|-F\s*\S*=@|--data-binary\s+@)"
             r"|\bscp\s+\S+\s+\S+@\S+:")),
 )
 BY_ID = {r.id: r for r in RULES}

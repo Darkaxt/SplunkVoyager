@@ -48,7 +48,10 @@ BENIGN = ["GET /union-station/select.html HTTP/1.1", f"sshd: Failed password for
           "user login password=****** ok", "password= empty", "select count(*) from users",
           "GET /img/../logo.png HTTP/1.1", "the script ran at noon", "onboarding=1 step=2",
           "GET /docs/tar-guide.html HTTP/1.1", "secret=REDACTED",
-          "docker run -u 1000:1000 img", "curl -s https://example.org/a; ls -T /tmp", "curl -u jdoe:**** https://example.org/", "sort -u /tmp/a.txt",
+          "docker run -u 1000:1000 img", "curl -s https://example.org/a; ls -T /tmp",
+          # a JSON body's line breaks are the two characters \n (field digest v12: code naming curl, then -T)
+          '{"content": "for t in (\'curl\', \'gzip\'):\\n    print(t)\\nrun(\'tar -T list\')"}',
+"curl -u jdoe:**** https://example.org/", "sort -u /tmp/a.txt",
           # a Windows event naming a System32 process is not a request for it (field digest, 2026-12-10)
           "An account was logged on. ProcessName='C:\\Windows\\System32\\lsass.exe' IpAddress=-",
           "Process Name:\tC:\\Windows\\System32\\services.exe"]

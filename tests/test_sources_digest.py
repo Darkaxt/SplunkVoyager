@@ -147,6 +147,17 @@ class WithholdTest(unittest.TestCase):
         self.assertIn("(withheld)", out)
         self.assertIn("1 line withheld (samples)", out[-1])
 
+    def test_the_incident_reports_own_words_are_not_withheld(self):
+        # field digest v12: the summary's Commands and Credentials lines were withheld; the report's own words stay
+        # prose when the case holds a value spelled like one (as _known keeps them), so they are no leak either
+        line = "1 event was sent in a request, not shown to have run"
+        out = digest.withhold(["### Incident report", line, "a line with secretvalue9 in it", "### Samples", line],
+                              {"sent", "secretvalue9"}, set())
+        self.assertEqual(out[1], line)
+        self.assertEqual(out[2], "(withheld)")                # a value of the case still is
+        self.assertEqual(out[4], "(withheld)")                # and the samples are the case's own text
+        self.assertIn("2 lines withheld (incident report, samples)", out[-1])
+
 
 class MaskerTest(unittest.TestCase):
     """Release 10.2 (field digest of 12 MB): a short value was replaced inside every longer word and inside encoded
