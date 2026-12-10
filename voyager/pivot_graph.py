@@ -595,7 +595,9 @@ RE_IP = re.compile(r"(?<![\w.#-])(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:
 RE_EMAIL = re.compile(r"(?<![\w.+-])[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,24}(?![\w-])")
 RE_DOMAIN = re.compile(r"(?<![\w@.-])((?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+([A-Za-z]{2,24}))(?![\w-])")
 # a UNC path starts a value: not inside a path (a\\b\\c) or after a drive (C:\\Windows\\), JSON-escaped or not
-RE_UNC = re.compile(r"(?<![\w:\\])(?:\\\\){1,2}([A-Za-z0-9][\w.-]{0,253})\\")
+# a share path as written (\\host\) or escaped once (\\\\host\\): the backslashes after the host match the escaping
+# before it, so escaped newlines starting a value (\\n\\n) are not host n (field digest v21)
+RE_UNC = re.compile(r"(?<![\w:\\])(?:\\\\([A-Za-z0-9][\w.-]{0,253})\\(?!\\)|\\\\\\\\([A-Za-z0-9][\w.-]{0,253})\\\\)")
 RE_ACCOUNT = re.compile(
     r"(?i)(?<![\w-])(?:user(?:_?name)?|uid|userid|login|account(?:_?name)?|TargetUserName|SubjectUserName|"
     r"src_user|WL_USERNAME|node-manager-username)[\"']?\s*(?:=|:|>)\s*[\"']?([A-Za-z0-9._@$\\-]{2,64})")
@@ -674,7 +676,7 @@ def extract(raw, host_field=None):
         if domain_ok(full, tld, text_noemail, m.end(1)):
             ents.add(("domain", full.lower()))
     for m in RE_UNC.finditer(text):
-        h = m.group(1)
+        h = m.group(1) or m.group(2)
         if RE_IP.fullmatch(h):
             ents.add(("ip", h))
         else:

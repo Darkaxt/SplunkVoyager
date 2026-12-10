@@ -93,6 +93,10 @@ class ExtractTest(unittest.TestCase):
         self.assertEqual({v for t, v in got if t in ("host", "account")}, set())
         self.assertIn(("host", "fs-01"), extract(r"copy \\fs-01\share\a.txt"))
         self.assertIn(("host", "fs-01"), extract(r'{"path":"\\\\fs-01\\share\\a.txt"}'))   # a UNC path in JSON
+        # field digest v21: escaped newlines starting a value (\\n\\n) were host n; a share path has as many
+        # backslashes after its host as one level of escaping gives, \\host\ or \\\\host\\, never \\host\\
+        got = extract(r'{"messages":[{"content":"\\n\\n## Plan\\r\\n\\t\\tstep"}]}')
+        self.assertEqual({v for t, v in got if t == "host"}, set())
 
     def test_generic_counts_as_unparsed(self):
         s = summarize(Counter({"fw": 3, "px": 2}), 0)

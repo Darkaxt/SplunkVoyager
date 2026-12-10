@@ -414,6 +414,11 @@ def _plural(n, word):
 _CRED_NAME = re.compile(r"(?i)([a-z][\w.-]*)[\"']?\s*[=:]\s*[\"']?(?:(?:basic|bearer|digest|negotiate|ntlm|token)\s+)?"
                         r"\*\*\*\*")
 _USER_MASKED = re.compile(r"""(?<![\w-])(?:-u|--user)(?:\s+|=|,\s*)['"]?([^\s:'"]+):\*\*\*\*""")
+# a masked secret field beside an account field, in either order ('password":"****","username":"x' or
+# 'user=x&passwd=****'): the secret is that account's (field digest v21)
+_PAIR_ACCT = r"""["']?(?:user(?:_?name)?|login|account)["']?\s*[=:]\s*["']?([A-Za-z0-9][^\s"'&,;:]*)"""
+_PAIR_SECRET = r"""["']?([a-z][\w.-]*)["']?\s*[=:]\s*["']?\*\*\*\*["']?"""
+_FIELD_PAIR = re.compile(rf"(?i){_PAIR_SECRET}\s*[,&;]\s*{_PAIR_ACCT}|{_PAIR_ACCT}\s*[,&;]\s*{_PAIR_SECRET}")
 
 
 def cred_kinds(steps):
@@ -431,6 +436,9 @@ def cred_kinds(steps):
                 for m in _USER_MASKED.finditer(p):       # the account whose password a command was given
                     add(f"password of {m.group(1)}")
                 p = _USER_MASKED.sub(" ", p)
+                for m in _FIELD_PAIR.finditer(p):
+                    add(f"{m.group(1) or m.group(4)} of {m.group(2) or m.group(3)}")
+                p = _FIELD_PAIR.sub(" ", p)
                 for m in _CRED_NAME.finditer(p):
                     name = m.group(1)
                     add("Authorization header" if name.lower() == "authorization" else name)
@@ -674,7 +682,8 @@ def indicator_groups(indicators):
 
 
 def actions(model):
-    acts = [(p["label"], p["action"]) for p in model["phases"]]
+    # each action names the steps and hosts it is about (field digest v21: "rotate every credential" said neither)
+    acts = [(f"{p['label']} ({_nums(p['steps'])} {_where(p['steps'])})", p["action"]) for p in model["phases"]]
     if model["context"]:                                 # no attack steps: nothing "above" to have caused them
         acts.append((PHASE["follow"][1], PHASE["follow"][3] if model["steps"] else
                      "Confirm whether they are expected changes."))
