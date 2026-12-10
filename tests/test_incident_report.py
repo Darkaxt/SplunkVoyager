@@ -437,6 +437,26 @@ class SummaryPartsTest(unittest.TestCase):
         s = self.step(1, "Credential in clear", [text])
         self.assertEqual(incident.cred_kinds([s]), ["password of CORP\\jdoe"])
 
+    def test_an_account_named_in_two_cases_is_one_credential(self):
+        # field digest v13: NET1\x and net1\x, the same Windows account, were two credentials
+        from voyager.analyzers import incident
+        s = self.step(1, "Credential in clear", ["curl -u CORP\\jdoe:**** x", "curl -u corp\\jdoe:**** y"])
+        self.assertEqual(incident.cred_kinds([s]), ["password of CORP\\jdoe"])
+
+    def test_a_password_in_a_command_step_is_a_credential_in_clear(self):
+        # field digest v13: the investigated account's password, given to curl -u in processes of a "Command
+        # injection" step, was missing from "Credentials in clear": did it leak the passwords?
+        from voyager.analyzers import incident
+        g = {"pattern": "curl -u CORP\\jdoe:**** x", "items": [("curl -u CORP\\jdoe:**** x", 4, 0)], "count": 4,
+             "where": "run as a process"}
+        s = {"n": 1, "phase": "execution", "hosts": ["app-01"], "sigs": {}, "patterns": [g],
+             "f": {"title": "Command injection", "rule": "web.cmd", "t0": 100.0, "t1": None, "source": "os · shell"}}
+        lines = dict(incident.summary({}, {"steps": [s], "context": [], "entry": None, "sign": None}))
+        self.assertIn("password of CORP\\jdoe on app-01", lines["Credentials in clear"])
+        self.assertIn("(step 1)", lines["Commands"])
+        self.assertNotIn("credentials", lines.get("Not seen", ""))
+        self.assertNotIn("after the first command", lines["Credentials in clear"])   # given to it, not after it
+
 
 class AlertPhaseTest(unittest.TestCase):
     def test_an_alert_names_the_phase_its_signature_describes(self):
