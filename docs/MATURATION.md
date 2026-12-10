@@ -1393,6 +1393,7 @@ not read. Cost if wrong: local-only audit records stay unread and show as such i
   and the busy code from a 2 s stack sample of the threads using at least a fifth of a CPU (this program's
   module:function only). A running profiler shows its stage and position. Job start dates given as ISO dates
   showed as "started unknown"; they are ages now. Tests in `tests/test_sources_beacon.py`, RED first.
+- Full suite on d18dc11: 774 passed, 1,965 subtests, 0 failed. ruff clean.
 - Open: the profiler run started at 01:27 UTC has finished no profile since (coverage unchanged across beacons).
   Not yet diagnosed; the next beacon shows its position.
 Ruling: the beacon's busy-code sample costs 2 s of the hourly beacon thread. Cost if wrong: none to the user; the
