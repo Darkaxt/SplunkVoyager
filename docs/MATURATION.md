@@ -1725,3 +1725,15 @@ Cost if wrong: a JSON record with an action, a source address and a message from
 the app family; families are still chosen by their share of a source's events.
 Ruling: the user is the first of: a user key (not a user agent), an e-mail, a login or account name, a uid. Cost if
 wrong: a record holding both an e-mail and a different user id shows the e-mail.
+
+### Release 11.11 evidence (report clarity)
+
+Read the incident report the current code writes for the test suite's attack chain (injection, commands,
+credentials, an upload, IDS alerts and two context rows) for clarity, as no field digest from 11.8 on exists yet.
+
+- One SQL injection pattern listed all 25 payloads under its line in the Markdown, though the line already counts
+  them: `test_a_patterns_payloads_are_folded_in_the_markdown` (RED: no fold; GREEN: a `<details>` fold holding all 25).
+- The context rows' action was labelled "Spread and follow-on activity", and an investigation with only context rows
+  was asked about "the steps above": `test_context_action_names_the_context_table` and
+  `test_context_only_action_does_not_point_at_steps` (RED; GREEN).
+- `test_scope_lines_end_with_a_period` (RED; GREEN).

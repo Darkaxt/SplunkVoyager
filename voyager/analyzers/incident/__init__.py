@@ -39,8 +39,8 @@ PHASES = (
      "Isolate the hosts that talked to the flagged destinations and block those destinations."),
     ("network", "Other network alerts", "",
      "Triage the IDS alerts against the hosts' own logs."),
-    ("follow", "Spread and follow-on activity", "",
-     "Confirm whether the new sources and spikes are expected changes or activity caused by the steps above."),
+    ("follow", "New sources and spikes", "",
+     "Confirm whether they are expected changes or activity caused by the steps above."),
 )
 PHASE = {p[0]: p for p in PHASES}
 ORDER = {p[0]: i for i, p in enumerate(PHASES)}
@@ -506,7 +506,7 @@ def scope(res, model):
     out = []
     p0, p1 = (res.get("period") or [None, None])[:2]
     out.append(("Period", f"{when(p0)} to {when(p1)}."))
-    out.append(("Sources read", ", ".join(sorted(res.get("series") or {})) or "none"))
+    out.append(("Sources read", (", ".join(sorted(res.get("series") or {})) or "none") + "."))
     crit = {}
     for s in model["steps"] + model["context"]:
         crit.setdefault(s["f"]["title"], s["f"]["criterion"])
@@ -535,8 +535,9 @@ def indicator_groups(indicators):
 
 def actions(model):
     acts = [(p["label"], p["action"]) for p in model["phases"]]
-    if model["context"]:
-        acts.append((PHASE["follow"][1], PHASE["follow"][3]))
+    if model["context"]:                                 # no attack steps: nothing "above" to have caused them
+        acts.append((PHASE["follow"][1], PHASE["follow"][3] if model["steps"] else
+                     "Confirm whether they are expected changes."))
     return acts
 
 
@@ -596,8 +597,10 @@ def markdown(title, res, model):
             L += [f"Evidence: {_evidence_count(s)}", ""]
             for g in s["patterns"]:
                 L.append(f"- {_pattern_line(g, _code)}")
-                if len(g["items"]) > 1:
+                if len(g["items"]) > 1:                  # folded: the pattern line already counts them
+                    L += [f"  <details><summary>The {len(g['items']):,} payloads</summary>", ""]
                     L += [f"  - {c:,}x, first {when(t)}: {_code(p)}" for p, c, t in g["items"]]
+                    L += ["", "  </details>"]
             L.append("")
     if not model["steps"]:
         L += ["None.", ""]

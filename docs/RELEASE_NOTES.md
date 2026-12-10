@@ -1,5 +1,16 @@
 # Release notes
 
+## Release 11.11 (2026-12-10): a shorter incident report
+
+- **A pattern's payloads are folded in the Markdown report.** The pattern line already says how many distinct
+  payloads it covers; the list of each payload now sits under a "The N payloads" fold (GitHub renders it), as in
+  the HTML report. Every payload stays one click away.
+- **The context action is named after the Context table.** "Recommended actions" now says "New sources and spikes"
+  instead of "Spread and follow-on activity", and, when an investigation has no attack steps, no longer asks whether
+  they were caused by "the steps above".
+- "Sources read" in the scope ends with a period like the other lines.
+- Investigation digest version 11.
+
 ## Release 11.10 (2026-12-10): sign-in audits are read
 
 - **A sign-in service's audit records are read.** Flat JSON records with an event word (under a key ending in event,
