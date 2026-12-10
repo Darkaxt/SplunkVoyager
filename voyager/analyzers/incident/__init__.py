@@ -65,22 +65,72 @@ def mask(text):
     return _AKID.sub("AKIA****", text)
 
 
-CONTEXT = 40     # characters kept on each side of what a rule matched, out to the nearest whole word
+def isolate(raw, rule):
+    """(payload, where) of an event the rule matched: in a web request, the decoded value of the parameter that
+    matched (or the path); elsewhere, what the rule matched with its context (excerpt). Masked."""
+    from urllib.parse import unquote_plus
+
+    from voyager.analyzers.anomalies import rules
+    r = rules.BY_ID.get(rule)
+    hit = (lambda s: r.rx.search(s) is not None) if r is not None and r.rx is not None else (lambda s: True)
+    m = _REQUEST.search(raw)
+    if m:
+        target = m.group(0).split(" ", 1)[1].rsplit(" HTTP/", 1)[0]
+        path, _, query = target.partition("?")
+        dpath = unquote_plus(path)
+        for part in query.split("&") if query else ():
+            k, eq, v = part.partition("=")
+            dv = unquote_plus(v if eq else k)
+            if hit(dv) or hit(unquote_plus(part)):
+                return mask(dv), (f"in parameter {mask(unquote_plus(k))} of {mask(dpath)}" if eq
+                                  else f"in the query of {mask(dpath)}")
+        if hit(dpath):
+            return mask(dpath), "in the path"
+        return mask(unquote_plus(target)), "in the request"
+    return excerpt(rules._text(raw), rule), ""
+
+
+def pattern(payload):
+    """A payload with its numbers as N: payloads that differ only by numbers (ids, delays, offsets) share one."""
+    return re.sub(r"\d+", "N", payload)
+
+
+def _natural(s):
+    """Sort key reading numbers as numbers: 2 before 10."""
+    return [(0, int(x), "") if x.isdigit() else (1, 0, x) for x in re.split(r"(\d+)", s) if x]
+
+
+def patterns(payloads):
+    """{(payload, where): [count, first]} as patterns in time order: [{pattern, where, count, first, items}], items
+    being (payload, count, first) in time order. Every payload stays in its pattern."""
+    out = {}
+    for (p, where), (c, t) in payloads.items():
+        g = out.setdefault((pattern(p), where), {"pattern": pattern(p), "where": where, "count": 0, "first": None,
+                                                 "items": []})
+        g["count"] += c
+        g["items"].append((p, c, t))
+        if t is not None and (g["first"] is None or t < g["first"]):
+            g["first"] = t
+    key = (lambda t: (t is None, t or 0))
+    for g in out.values():
+        g["items"].sort(key=lambda x: (*key(x[2]), _natural(x[0])))
+    return sorted(out.values(), key=lambda g: (*key(g["first"]), g["pattern"]))
+
+
+CONTEXT = 40    # characters kept on each side of what a rule matched, out to the nearest whole word
 
 
 def excerpt(text, rule):
-    """The evidence of an event that is not a web request: what its rule matched, with CONTEXT characters each side
-    cut at whole words, masked. The whole event stays in the report's appendix (owner, 2026-12-10: a step showed
+    """The evidence of an event that is not a web request: what its rule matched, from where the match starts (the
+    payload starts there: the command, the key, the header) to CONTEXT characters after it, cut at a whole word,
+    masked. The whole event stays in the report's appendix (owner, 2026-12-10: a step showed
     every event in full, not the relevant part)."""
     from voyager.analyzers.anomalies import rules
     r = rules.BY_ID.get(rule)
     m = r.rx.search(text) if r is not None and r.rx is not None else None
     if m is None:
         return mask(text.strip())
-    a, b = max(0, m.start() - CONTEXT), min(len(text), m.end() + CONTEXT)
-    if a > 0:
-        sp = re.search(r"\s", text[a:m.start()])
-        a = a + sp.end() if sp else m.start()
+    a, b = m.start(), min(len(text), m.end() + CONTEXT)
     if b < len(text):
         sp = [x.start() for x in re.finditer(r"\s", text[m.end():b])]
         b = m.end() + sp[-1] if sp else m.end()
@@ -141,11 +191,10 @@ def build(res, seeds):
                 hosts.add(h["host"])
             if f["rule"] == "ids.alert":
                 a = rules.ids_alert(h["raw"]) or {}
-                p = f"{a.get('signature') or '(unreadable)'}" + (f" ({a['category']})" if a.get("category") else "") \
-                    + f": {a.get('src') or '?'} -> {a.get('dst') or '?'}"
+                p = (f"{a.get('signature') or '(unreadable)'}" + (f" ({a['category']})" if a.get("category") else "")
+                     + f": {a.get('src') or '?'} -> {a.get('dst') or '?'}", "")
             else:
-                m = _REQUEST.search(text)
-                p = m.group(0) if m else excerpt(rules._text(str(h["raw"] or "")), f["rule"])
+                p = isolate(str(h["raw"] or ""), f["rule"])
             slot = payloads.get(p)
             if slot is None:
                 payloads[p] = [1, h["t"]]
@@ -160,7 +209,7 @@ def build(res, seeds):
             if a.lower() not in seeds:
                 ents.setdefault(("ip", a), []).append(f["t0"])
         steps.append({"n": n, "f": f, "phase": phase_of(f), "hosts": sorted(hosts), "ents": ents,
-                      "payloads": sorted(payloads.items(), key=lambda kv: (kv[1][1] is None, kv[1][1] or 0, kv[0])),
+                      "payloads": len(payloads), "patterns": patterns(payloads),
                       "events": sorted(events, key=lambda e: (e[0] is None, e[0] or 0)), "link": None,
                       "led": []})
 
@@ -341,6 +390,20 @@ def _cell(s):
     return str(s).replace("|", "\\|").replace("\n", " ")
 
 
+def _evidence_count(s):
+    n, k = s["payloads"], len(s["patterns"])
+    return (f"{n:,} distinct payload{'s' if n != 1 else ''}" + (f" in {k:,} pattern{'s' if k != 1 else ''}"
+                                                              if k != n else "") + ".")
+
+
+def _pattern_line(g, code, esc=str):
+    """One pattern: its events, the pattern (or the payload, when it is the only one), where it sat, first time."""
+    one = len(g["items"]) == 1
+    text = g["items"][0][0] if one else g["pattern"]
+    return (f"{g['count']:,}x {code(text)}" + esc((f" {g['where']}" if g["where"] else "")
+            + ("" if one else f", {len(g['items']):,} distinct payloads") + f", first {when(g['first'])}"))
+
+
 def markdown(title, res, model):
     L = [f"# {title}", "", "## Situation", "", situation(res, model), ""]
     L += ["## Chain of phases", ""]
@@ -354,9 +417,12 @@ def markdown(title, res, model):
               f"- link: {link_sentence(s)}",
               f"- indicators: {_ind_text(s)}",
               f"- detail: {mask(f.get('detail') or '')}", ""]
-        if s["payloads"]:
-            L += [f"Evidence, {len(s['payloads'])} distinct payload{'s' if len(s['payloads']) != 1 else ''}:", ""]
-            L += [f"- {c:,}x, first {when(t)}: {_code(p)}" for p, (c, t) in s["payloads"]]
+        if s["patterns"]:
+            L += [f"Evidence: {_evidence_count(s)}", ""]
+            for g in s["patterns"]:
+                L.append(f"- {_pattern_line(g, _code)}")
+                if len(g["items"]) > 1:
+                    L += [f"  - {c:,}x, first {when(t)}: {_code(p)}" for p, c, t in g["items"]]
             L.append("")
     L += ["## Indicators", ""]
     if model["indicators"]:
@@ -408,11 +474,15 @@ def render_html(title, res, model):
               f'<span class="sev-{_e(f["sev"])}">{_e(f["sev"])} severity</span></p>',
               f'<p class="link">{_e(link_sentence(s))}</p>',
               f"<p>indicators: {_e(_ind_text(s))}<br>detail: {_e(mask(f.get('detail') or ''))}</p>"]
-        if s["payloads"]:
-            n = len(s["payloads"])
-            H.append(f"<details{' open' if n <= 10 else ''}><summary>Evidence: {n} distinct "
-                     f"payload{'s' if n != 1 else ''}</summary><ul>")
-            H += [f"<li>{c:,}x, first {_e(when(t))}: <code>{_e(p)}</code></li>" for p, (c, t) in s["payloads"]]
+        if s["patterns"]:
+            H.append(f"<details open><summary>Evidence: {_e(_evidence_count(s))}</summary><ul>")
+            for g in s["patterns"]:
+                H.append(f"<li>{_pattern_line(g, lambda x: f'<code>{_e(x)}</code>', _e)}")
+                if len(g["items"]) > 1:
+                    H.append(f"<details><summary>The {len(g['items']):,} payloads</summary><ul>")
+                    H += [f"<li>{c:,}x, first {_e(when(t))}: <code>{_e(p)}</code></li>" for p, c, t in g["items"]]
+                    H.append("</ul></details>")
+                H.append("</li>")
             H.append(f'</ul><p><a href="#events-{s["n"]}">The {len(s["events"]):,} whole event'
                      f'{"s" if len(s["events"]) != 1 else ""}</a></p></details>')
         H.append("</div>")
