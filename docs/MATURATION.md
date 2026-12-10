@@ -574,6 +574,39 @@ digest past the limit splits with nothing lost; the outbox posts it as `Investig
 `investigation`; the tick queues it once, adds nothing when nothing changed, re-digests after a version change,
 skips a busy investigation and starts the poster only while posting is on; full suite green.
 
+### I: the incident report, from the forest to the trees (owner, 2026-12-10)
+
+Owner: analysts and AI tooling look at single events and miss the whole; the report goes the other way, from the
+forest to the trees, adding abstraction layers that explain the chain of events, and is fit to share.
+- **I1** A new analyzer, `incident` ("Incident report"), writes `incident_report.html` (self-contained, readable
+  without scripts, prints cleanly) and `incident_report.md` with the same content, from the investigation's
+  entity-mapper store and its anomalies.
+- **I2** Layers, top down; each summarises the one beneath and points to it: (1) **Situation**: one paragraph:
+  what was detected, when, where, how severe, the probable entry point and how far it reached. (2) **Chain of
+  phases**: the kill-chain phases found (probing, initial access, execution, persistence, credential access,
+  collection and exfiltration, command and control, other network alerts, spread and follow-on activity), each with
+  its time span, its detections and its link to the phases before. (3) **Steps**: every detection in time order
+  with its source, hosts, indicators and its link to an earlier step. (4) **Evidence**: under each step, every
+  distinct payload (URL-decoded; the request or command, or the IDS signature with its addresses) with its count and
+  first time, and in the HTML its events.
+- **I3** Links state their evidence. A later step "most likely led to" from an earlier one only when both hold the
+  same indicator (address, domain, URL, account or email) other than the investigated values; "then, on the same
+  host" when they share only a host; otherwise "followed by", with the time between. The probable entry point is
+  the earliest probing, access, execution or persistence step that a later step links to by indicator or host; when
+  none, the report names the earliest sign of attack instead and says that no link was found.
+- **I4** Credentials in clear and private key material are masked everywhere in the report (the key or name and
+  the separator stay).
+- **I5** Indicators (every address, domain, URL, account, email and host of the detection events, other than the
+  investigated values, with first and last time and the steps that hold it), recommended actions for the phases
+  found, and scope and limits (period, sources read, each criterion used, notes of the anomalies analysis, and that
+  links are inferred from time and shared indicators, not proven).
+- **I6** Nothing is capped (N): every detection, payload and indicator is in both files.
+*Accept:* an invented case (SQL injection, then a command injection that downloads from an external address, then
+an upload to the same address from another source, then a new source) gives a Situation naming the SQL injection
+date and the entry point, phases in kill-chain order, "most likely led to" between the command injection and the
+upload via the external address, the decoded SQL payload, a masked credential, no unmasked secret, the same steps in
+the Markdown; full suite green.
+
 ## Staged plan
 
 One ACTIVE stage at a time. Full suite at each stage's closure, plus a review agent over the stage diff.
@@ -597,6 +630,7 @@ One ACTIVE stage at a time. Full suite at each stage's closure, plus a review ag
 | 10.2 | Every reported source is read (owner, 2026-12-09) | V1-V9, L2 deferral | **Release 8** |
 | 11 | The entity mapper reports anomalies; resizable, polished graph (owner, 2026-12-09) | E1-E9, L6 (http injection and command payloads), U1 | **Release 9** |
 | 11.1 | Investigations report back: digest issues and the feedback-autoupgrade loop (owner, 2026-12-10) | F1-F7, U1 | **Release 10** |
+| 11.2 | The incident report, from the forest to the trees (owner, 2026-12-10) | I1-I6 | **Release 11** |
 | 12 | Family detections and the chain view | L6 (the rest), L7, U1 | |
 
 Order (owner, 2026-12-08): the canvas and the source reporting come first. Then (D6, 2026-12-09) stage 4.3,
@@ -626,6 +660,7 @@ of the active stage is in `docs/plans/`.
 | 10.2 | BLOCKED (2026-12-09; Release 8.1 shipped) | V1-V6, V8-V10 (incl. the Stage 10 deferral L2 as V8) | 1 (V7: external, the issues' metrics after the owner's installs re-profile; resumes when they arrive); V11 (owner, 2026-12-09) done in Release 9.1, see "V11 evidence" | 0 | **Release 8**, **Release 8.1**; see "Stage 10.2 evidence" below |
 | 11 | COMPLETE (2026-12-09) | E1-E9, L6 (http injection and command payloads), U1 | 0 | 0 | **Release 9**; see "Stage 11 evidence" below |
 | 11.1 | COMPLETE (2026-12-10) | F1-F7, U1 | 0 | 0 | **Release 10**; see "Stage 11.1 evidence" below (Stage 10.2 stays BLOCKED on V7) |
+| 11.2 | ACTIVE (2026-12-10) | | | | |
 | 12 | PLANNED | | | | L6 windows and directory detections and L7, once the family facts show in the field |
 
 ### Stage 1 evidence (2026-12-08)
@@ -1441,3 +1476,29 @@ wrong: none known; these are this program's fixed words.
 Ruling: a value inside a longer word is left to the masking and the withhold check, not replaced. Cost if wrong: a
 value glued to letters or digits shows masked as text rather than as its placeholder, and the line is withheld
 only if the withhold check finds it.
+
+### Stage 11.2 evidence (Release 11, the incident report)
+
+- I1: `voyager/analyzers/incident/__init__.py`, found by `analyzers.discover()` like the other analyzers. It keeps
+  nothing at pull time, reads `detect.analyse(entities)`, and writes `incident_report.html` and
+  `incident_report.md`. The app's file route now serves `.md` as a download (`test_route_serves_the_markdown_report`,
+  RED 404 then GREEN).
+- I2-I6: `tests/test_incident_report.py` uses an invented case built on the anomalies fixture. The chain is a SQL
+  injection on web-01, a command injection on web-01 that downloads from 203.0.113.9, a credential in clear, an
+  upload to 203.0.113.9 from db-01 in another source, a private key, 25 distinct SQL payloads and a new source.
+  Twelve tests ran RED (`KeyError: 'incident'`) and then GREEN. A second RED/GREEN round added what the entry point
+  reached to the Situation, and volume spikes shown in MB instead of "events".
+- Reading the produced report: entry point step 4 (SQL injection, web-01); "most likely led to" only between the
+  command injection and the upload (both hold 203.0.113.9); "on the same host" between the SQL and command
+  injections; credentials and key material masked.
+
+Ruling: the phase of an IDS alert comes from its signature and category words: scan or recon means probing;
+trojan, malware or C2 means command and control; exploit, attack or injection means initial access; anything else
+is other network alerts. Cost if wrong: an alert sits in the wrong phase of the chain; its step, evidence and links
+are unchanged.
+Ruling: a step links to the latest earlier step that shares an indicator; failing that, to the latest earlier step
+on the same host; failing that, to the step just before it in time. Cost if wrong: a step that shares indicators
+with several earlier steps names only the nearest one. The indicators table still lists every step that holds each
+indicator.
+Ruling: the payload list opens by itself when it holds 10 payloads or fewer, and starts folded when longer. All
+payloads are in the file either way, so this is display only, not a cap.

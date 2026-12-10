@@ -189,9 +189,9 @@ def inv_file(slug, p):
         d = wb.inv_dir(slug)
     except (FileNotFoundError, ValueError):
         abort(404)
-    if not p.endswith((".html", ".xlsx", ".csv", ".json", ".spl")):
+    if not p.endswith((".html", ".xlsx", ".csv", ".json", ".spl", ".md")):
         abort(404)
-    return send_from_directory(str(d), p, as_attachment=p.endswith((".xlsx", ".csv")))
+    return send_from_directory(str(d), p, as_attachment=p.endswith((".xlsx", ".csv", ".md")))
 
 
 @workbench_bp.route("/voyager.user.js")

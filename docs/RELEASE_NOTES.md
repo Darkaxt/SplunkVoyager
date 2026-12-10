@@ -1,5 +1,31 @@
 # Release notes
 
+## Release 11 (2026-12-10): the incident report
+
+- **New: the Incident report**, in the entity mapper's list of analyzers. It tells the anomalies of an
+  investigation as an incident, from the whole down to the single event:
+  - **Situation**: one paragraph saying what was detected first, when, where and how severe, whether it is the
+    probable entry point, and which later steps link back to it.
+  - **Chain of phases**: the kill-chain phases found (initial access, execution, credential access, collection and
+    exfiltration, and others), each with its time span and how it links to the phases before it.
+  - **Steps**: every detection in time order, with its link to an earlier step. "Most likely led to" is used only
+    when both steps hold the same address, domain, URL, account or email other than the investigated values.
+    "On the same host" is used when they share only a host. Otherwise the report says "followed", with the time
+    between.
+  - **Evidence** under each step: every distinct payload, URL-decoded, with its count and first time. The HTML also
+    holds the events.
+  - Then the indicators, recommended actions for the phases found, and scope and limits: the period, the sources
+    read, every criterion used, and that the links are inferred, not proven.
+- Passwords, secrets, tokens and private keys found in clear are masked everywhere in the report.
+- Nothing is left out: every detection, payload and indicator is in the report.
+- It writes `incident_report.html` (no scripts, prints cleanly) and `incident_report.md` (the same content, to
+  paste into a ticket). The Markdown link downloads the file.
+
+### Do this after updating
+
+- Open an investigation's entity mapper and run **Incident report**. It reads what the anomalies analysis reads;
+  nothing has to be pulled again.
+
 ## Release 10.3 (2026-12-10): investigation digests a fraction of the size
 
 - **Fixed: an investigation digest grew to 12 MB** (262 issue parts). A short value of the case was replaced
