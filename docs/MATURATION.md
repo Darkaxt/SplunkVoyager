@@ -1747,3 +1747,18 @@ credentials, an upload, IDS alerts and two context rows) for clarity, as no fiel
   GREEN.
 Ruling: a value after -u/--user is a credential only when it holds a colon and is not uid:gid digits. Cost if wrong:
 a tool whose -u takes another user:value pair has that value masked and reported as a credential.
+
+### Release 11.12 evidence (report clarity)
+
+From the field digest v9 (Voyager 11.8) detection sections and templates: the command injection and upload steps of
+#153 were HTTP records logged as JSON (method and uri fields), their matches in a long text field of the request.
+
+- 12 of 14 command patterns had no location, so commands sent in a request body read as commands run:
+  `test_a_structured_request_record_names_the_request_that_carried_a_match` (RED: no location; GREEN).
+- The summary's "Commands run" mixed processes a host ran with commands carried by requests:
+  `test_commands_are_told_apart_by_how_they_were_seen`, `test_summary_shows_the_command_and_whether_it_ran` (RED;
+  GREEN). Label now "Commands"; "Not seen" says "commands".
+- The upload evidence of one step was a whole field of commands: `test_an_upload_match_is_one_command` and the
+  look-alike `curl -s https://example.org/a; ls -T /tmp` (RED: matched; GREEN).
+Ruling: a command injected in a request parameter counts as sent, not run, like one in a body. Cost if wrong: an
+injection that did run reads as an attempt until a process record of it is found.

@@ -18,7 +18,7 @@ from voyager import families
 from voyager.sources.anonymise import ValueSet, _checked_names, _found, key_ok
 from voyager.sources.shape import KEEP_CLOSE, KEEP_OPEN, keywords, normalize, pieces, segments, token
 
-VERSION = 11                                      # Release 11.11: folded payload lists, context action
+VERSION = 12                                      # Release 11.12: commands by how they were seen
 
 
 def _rules_version() -> str:
