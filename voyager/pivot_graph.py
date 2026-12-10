@@ -602,9 +602,14 @@ RE_ACCOUNT2 = re.compile(r"(?i)\b(?:with userid|requested by|password for|USER|n
 RE_SFTP = re.compile(r"\[(?:SFTP|FTPS?|HTTPS?):[^:\]]+:([^:\]]+):[^\]]*\]")
 NOT_ACCOUNTS = {"-", "null", "none", "n/a", "unknown", "true", "false", "anonymous", "the", "a", "is"}
 STACK_LINE = re.compile(r"^\s*(?:at\s+[\w$.]+\(|\.\.\.\s*\d+\s+more|Caused by:)")
+# a user:password given to a command's -u/--user option (curl, field digest v9); a numeric uid:gid is not one.
+# Group 1 is the option and the user, group 2 the password.
+RE_USEROPT = re.compile(r"""((?<![\w-])(?:-u|--user)(?:\s+|=|,\s*)['"]?(?!\d+:\d+(?![^\s'",]))[^\s:'"]+:)"""
+                        r"""(?!\*{3}|REDACTED)([^\s'",]+)""")
 
 
 def redact(text):
+    text = RE_USEROPT.sub(r"\1REDACTED", text)
     text = RE_USERINFO.sub(r"\1REDACTED@", text)
     return RE_SECRETS.sub(lambda m: f"{m.group(1)}{m.group(2)}REDACTED", text)
 

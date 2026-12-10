@@ -1,5 +1,21 @@
 # Release notes
 
+## Release 11.11 (2026-12-10): command-line passwords, a shorter incident report
+
+- **A password given to a command is masked and reported.** A `user:password` after a command's `-u` or `--user`
+  option (curl, and the same option written in an argument list) kept its password in clear in reports, samples
+  and the incident report, and counted only as a command. It is now masked everywhere values are redacted, it
+  matches "Credential in clear" (a numeric `uid:gid` does not), and the summary names it as the password of that
+  account.
+- **A pattern's payloads are folded in the Markdown report.** The pattern line already says how many distinct
+  payloads it covers; the list of each payload now sits under a "The N payloads" fold (GitHub renders it), as in
+  the HTML report. Every payload stays one click away.
+- **The context action is named after the Context table.** "Recommended actions" now says "New sources and spikes"
+  instead of "Spread and follow-on activity", and, when an investigation has no attack steps, no longer asks whether
+  they were caused by "the steps above".
+- "Sources read" in the scope ends with a period like the other lines.
+- Investigation digest version 11.
+
 ## Release 11.10 (2026-12-10): sign-in audits are read
 
 - **A sign-in service's audit records are read.** Flat JSON records with an event word (under a key ending in event,
