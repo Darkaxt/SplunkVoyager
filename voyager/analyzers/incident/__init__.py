@@ -591,11 +591,11 @@ def scope(res, model):
     read = set(res.get("series") or {}) | {s["f"]["source"] for s in model["steps"] + model["context"]
                                            if s["f"].get("source")}
     out.append(("Sources read", (", ".join(sorted(read)) or "none") + "."))
-    crit = {}
+    crit = {}                                      # one line per criterion, naming every title it was reported under
     for s in model["steps"] + model["context"]:
-        crit.setdefault(s["f"]["title"], s["f"]["criterion"])
-    for t, c in sorted(crit.items()):
-        out.append((f"Criterion: {t}", c.rstrip(".") + "."))
+        crit.setdefault(s["f"]["criterion"], set()).add(s["f"]["title"])
+    for ts, c in sorted((sorted(ts), c) for c, ts in crit.items()):
+        out.append((f"Criterion: {', '.join(ts)}", c.rstrip(".") + "."))
     for n in res.get("notes") or []:
         out.append(("Note", n.rstrip(".") + "."))
     out.append(("Confidence", "Links between steps are inferred from time order and shared indicators or hosts; "
@@ -644,6 +644,13 @@ def _evidence_count(s):
                                                               if k != n else "") + ".")
 
 
+def _item_lead(items):
+    """Each folded payload's "Nx, first T: ", or nothing when all share them: the pattern line already says so."""
+    if len({(c, t) for _, c, t in items}) == 1:
+        return lambda c, t: ""
+    return lambda c, t: f"{c:,}x, first {when(t)}: "
+
+
 def _pattern_line(g, code, esc=str):
     """One pattern: its events, the pattern (or the payload, when it is the only one), where it sat, first time."""
     one = len(g["items"]) == 1
@@ -683,7 +690,8 @@ def markdown(title, res, model):
                 L.append(f"- {_pattern_line(g, _code)}")
                 if len(g["items"]) > 1:                  # folded: the pattern line already counts them
                     L += [f"  <details><summary>The {len(g['items']):,} payloads</summary>", ""]
-                    L += [f"  - {c:,}x, first {when(t)}: {_code(p)}" for p, c, t in g["items"]]
+                    lead = _item_lead(g["items"])
+                    L += [f"  - {lead(c, t)}{_code(p)}" for p, c, t in g["items"]]
                     L += ["", "  </details>"]
             L.append("")
     if not model["steps"]:
@@ -759,7 +767,8 @@ def render_html(title, res, model):
                 H.append(f"<li>{_pattern_line(g, lambda x: f'<code>{_e(x)}</code>', _e)}")
                 if len(g["items"]) > 1:
                     H.append(f"<details><summary>The {len(g['items']):,} payloads</summary><ul>")
-                    H += [f"<li>{c:,}x, first {_e(when(t))}: <code>{_e(p)}</code></li>" for p, c, t in g["items"]]
+                    lead = _item_lead(g["items"])
+                    H += [f"<li>{_e(lead(c, t))}<code>{_e(p)}</code></li>" for p, c, t in g["items"]]
                     H.append("</ul></details>")
                 H.append("</li>")
             H.append(f'</ul><p><a href="#events-{s["n"]}">The {len(s["events"]):,} whole event'
