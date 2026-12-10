@@ -1502,3 +1502,25 @@ with several earlier steps names only the nearest one. The indicators table stil
 indicator.
 Ruling: the payload list opens by itself when it holds 10 payloads or fewer, and starts folded when longer. All
 payloads are in the file either way, so this is display only, not a cap.
+
+### Release 11.1 evidence (a stuck profiler, beacon blind spot, digest size)
+
+Found from the field beacon and the first version 2 digest, not from a user request; fixed as project manager.
+
+- Stuck profiler: the beacon showed a profiler run 11.2 hours old at sourcetype 12 of 2301 with "Parsers changed
+  since the last run: yes", and no job processes. `_stop_stale_profiler` compared only parser versions, so a run
+  started by pre-10.2 code was never replaced. `start_profiler` now stores the app version in the job's meta, and a
+  run whose parser versions or app version differ is stopped (`tests/test_sources_profiler.py`, RED then GREEN).
+- Beacon blind spot: `resources()` walked only the app's own child processes. It now also lists live job runners
+  from the jobs folder that are not the app's children, marked as started by an earlier app run
+  (`test_a_job_runner_left_by_an_earlier_app_is_listed`, RED then GREEN).
+- Digest size: version 2 was 6.3 MB in 135 parts; 1,049 template rows held 784 distinct templates (6.1 MB against
+  2.4 MB). A template text that appears in more than one row is written once under Templates and the rows say
+  `see T<n>` (`test_each_template_written_once`, RED then GREEN). Digest version 3.
+
+Ruling: a profiler run without a recorded app version counts as from another version and is stopped. Cost if
+wrong: one healthy run started by 11 is restarted once after the update.
+Ruling: templates are shared by their text; family and fields stay on each row. Cost if wrong: none for content;
+the digest is lossless either way.
+Ruling: repeated placeholders inside a template are not squeezed; that would only reach 2.1 MB. Cost if wrong: a
+digest a little larger than it could be.

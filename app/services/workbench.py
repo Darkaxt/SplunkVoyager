@@ -1207,9 +1207,11 @@ def start_profiler():
     d = _profiler_dir()
     d.mkdir(parents=True, exist_ok=True)
     from voyager import families
+    from voyager.sources.beacon import version
     jid = _new_job(d, "profiler", "Profile Splunk sources" + ("" if "--post" in argv else " (nothing is sent)"),
                    [{"name": "Profile sources", "argv": argv}], lock="profiler",
-                   meta={"parser_versions": families.versions()})      # M2: the parsers this run reads with
+                   meta={"parser_versions": families.versions(),       # M2: the parsers this run reads with
+                         "app_version": version()})                    # and the code it runs
     _spawn(d / "jobs" / jid)
     return jid
 
@@ -1338,16 +1340,19 @@ def digest_tick(log=None):
 
 
 def _stop_stale_profiler() -> bool:
-    """M2: stop the profiler runs started by other parser versions (or before runs recorded them). A job outlives
-    the app's restart after an update and goes on with the code it started with, and while it runs no other can
-    start; the next run skips the sources the current parsers already profiled. True when one was stopped."""
+    """M2: stop the profiler runs started by other parser versions or another app version (or before runs
+    recorded them). A job outlives the app's restart after an update and goes on with the code it started with,
+    and while it runs no other can start; the next run skips the sources the current parsers already profiled.
+    True when one was stopped."""
     from voyager import families
+    from voyager.sources.beacon import version
     stopped = False
-    current = families.versions()
+    current = (families.versions(), version())
     for j in profiler_jobs():
         busy = j.get("status") in ("queued", "waiting", "running")
-        if busy and (j.get("meta") or {}).get("parser_versions") != current:
-            logger.info(f"Stopping {j['id']}: started by other parsers than this version's")
+        meta = j.get("meta") or {}
+        if busy and (meta.get("parser_versions"), meta.get("app_version")) != current:
+            logger.info(f"Stopping {j['id']}: started by other parsers or code than this version's")
             stop_job(None, j["id"], d=_profiler_dir())
             stopped = True
     return stopped

@@ -1,5 +1,23 @@
 # Release notes
 
+## Release 11.1 (2026-12-10): a stuck profiler replaced, smaller digests
+
+- **A profiler run left by older code is now replaced.** A run started before Release 10.2 kept going with the old
+  whole-day search and was never restarted, because the app only checked whether the parsers had changed. Each
+  profiler run now records the app version that started it; a run from another version is stopped and a new one
+  starts at the next hourly check.
+- **The beacon now lists job runners started by an earlier app run.** Its job process table showed only the jobs the
+  current app had started; a runner left over from before an update was invisible. Such runners now appear,
+  marked "started by an earlier app run", with their CPU and memory.
+- **Investigation digests write each repeated template once.** An event template that appeared under its source
+  and under every detection holding it is now written once in a final Templates section, and the rows say
+  `see T<n>`. Nothing is left out. The first field digest was 6.3 MB, 6.1 MB of it repeated templates; the same
+  case should now come to about 2.5 MB. Digests are now version 3, so each investigation gets the corrected one.
+
+### Do this after updating
+
+- Nothing. The hourly check replaces the old profiler run by itself, and digests are posted again at version 3.
+
 ## Release 11 (2026-12-10): the incident report
 
 - **New: the Incident report**, in the entity mapper's list of analyzers. It tells the anomalies of an
