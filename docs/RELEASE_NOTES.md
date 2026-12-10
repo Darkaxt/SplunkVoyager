@@ -1,5 +1,21 @@
 # Release notes
 
+## Release 9.2 (2026-12-10): audit records name who did it
+
+- **Linux audit logs in text** (auditd with resolved names) now give the login user behind each record, not the
+  account it ran as, and the command line from the EXECVE, PROCTITLE and sudo command records. These events now
+  feed the investigation graph ("account ran a command on host").
+- **Record-change audits** (which user changed which field of which table) are now read.
+- **Container logs** shipped as the container runtime's JSON record are read by their content (the `log` line).
+- **Cloud API audit trails** in the OCSF schema are read: operation, service, user, source address and error.
+- **Coverage labels**: each source's issue now shows how much of it its family reads (`coverage:80-100`,
+  `coverage:50-79` or `coverage:0-49`) beside the family label, updated at each report.
+- Audit, application and unrecognised sources are profiled again once after the update.
+
+### Do this after updating
+
+Nothing.
+
 ## Release 9.1 (2026-12-09): Splunk counts what each family's signature selects
 
 - **Coverage measured in Splunk.** Each source family now has a signature, a few regular expressions that select the

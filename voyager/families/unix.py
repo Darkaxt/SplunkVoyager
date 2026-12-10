@@ -43,6 +43,17 @@ def _pairs(s):
         yield key.lower(), double or single or bare
 
 
+_HEX = re.compile(r"(?:[0-9A-Fa-f]{2})+")
+
+
+def _unhex(value):
+    """auditd writes a value with spaces or odd bytes as unquoted hex, NUL between arguments."""
+    if not value or not _HEX.fullmatch(value):
+        return value
+    text = bytes.fromhex(value).replace(b"\0", b" ").decode("utf-8", "replace").strip()
+    return text or None
+
+
 def _address(value):
     try:
         return str(ip_address(value))
@@ -59,7 +70,7 @@ class Unix(Family):
         '\\btype=[A-Z][A-Z0-9_]+ +msg=audit\\(',
         '[\\"\']ID[\\"\']\\s*:\\s*[\\"\']\\d+(?:\\.\\d+)?:\\d+[\\"\']',
     )
-    version = 1
+    version = 2
     fields = ("time", "host", "program", "pid", "user", "src_ip", "src_port", "action", "command", "process",
               "audit_type", "uid")
     aliases = {
@@ -194,13 +205,32 @@ class Unix(Family):
     @staticmethod
     def _audit(raw, match):
         host, audit_type, when = match.groups()
-        pairs = dict(_pairs(raw[match.end():]))
+        pairs, names, bare = {}, {}, set()      # raw fields; names ENRICHED resolves (AUID="jdoe"); unquoted keys
+
+        def take(s):
+            for key, double, single, value in _KV.findall(s):
+                if key.isupper() and len(key) > 1:
+                    names.setdefault(key, double or single or value)
+                else:
+                    k = key.lower()
+                    pairs.setdefault(k, double or single or value)
+                    if value and pairs[k] == value:
+                        bare.add(k)
+        take(raw[match.end():])
         if "msg" in pairs:
-            pairs.update(_pairs(pairs["msg"]))
+            take(pairs["msg"])
+        user = next((v for v in (names.get("AUID"), pairs.get("acct"), names.get("UID")) if v not in _UNSET and v),
+                    None)
+        command = _unhex(pairs["cmd"]) if "cmd" in bare else pairs.get("cmd")
+        if audit_type == "EXECVE":
+            argv = [pairs[f"a{i}"] for i in range(int(pairs.get("argc", "0") or 0)) if f"a{i}" in pairs]
+            command = " ".join(argv) or None
+        elif audit_type == "PROCTITLE" and "proctitle" in pairs:
+            command = _unhex(pairs["proctitle"]) if "proctitle" in bare else pairs["proctitle"]
         for k, v in (("host", host), ("audit_type", audit_type), ("time", when), ("pid", pairs.get("pid")),
-                     ("uid", pairs.get("uid") or pairs.get("auid")), ("user", pairs.get("acct")),
-                     ("process", pairs.get("exe") or pairs.get("comm")), ("command", pairs.get("cmd")),
-                     ("src_ip", pairs.get("addr")), ("action", pairs.get("res"))):
+                     ("uid", pairs.get("uid") or pairs.get("auid")), ("user", user),
+                     ("process", pairs.get("exe") or pairs.get("comm")), ("command", command),
+                     ("src_ip", pairs.get("addr")), ("action", pairs.get("res") or pairs.get("success"))):
             if v and v != "?":
                 yield "auditd", k, v
 
