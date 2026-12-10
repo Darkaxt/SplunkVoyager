@@ -312,17 +312,19 @@ _TOKEN = re.compile(r"[^\s`'\"(),;<>{}\[\]|*]+")
 def _report_words():
     """The words the incident report writes itself (the string literals of the modules that write its text: the
     report, the rules' criteria, the detections' details): its prose stays prose when an entity is named like one of
-    them (field digest v6: "which {ACCOUNT_98} have used them" for "may", "the source {ACCOUNT_89} fewer")."""
-    import io
-    import tokenize
+    them (field digest v6: "which {ACCOUNT_98} have used them" for "may", "the source {ACCOUNT_89} fewer").
+    Read through the syntax tree: an f-string's literal parts are string constants on every Python version, while
+    the tokenizer splits f-strings into other tokens from 3.12 on and missed "may" there."""
+    import ast
     from voyager.analyzers import incident
     from voyager.analyzers.anomalies import detect, rules
     words = set()
     for mod in (incident, rules, detect):
         with open(mod.__file__, encoding="utf-8") as f:
-            for tok in tokenize.generate_tokens(io.StringIO(f.read()).readline):
-                if tok.type == tokenize.STRING:
-                    words.update(w.lower() for w in re.findall(r"[A-Za-z]{3,}", tok.string))
+            tree = ast.parse(f.read())
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                words.update(w.lower() for w in re.findall(r"[A-Za-z]{3,}", node.value))
     return frozenset(words)
 
 
