@@ -144,6 +144,15 @@ class IncidentReportTest(unittest.TestCase):
                 self.assertIn("New source", ctx)
                 self.assertIn("the context table", self.summary_of(text))
 
+    def test_context_detail_does_not_repeat_the_when_column(self):
+        # field digest v8: "+X | ... | first event <time>, N h after the period starts; ..."
+        for name, text in self.both():
+            with self.subTest(name):
+                ctx = text[text.find("Context"):text.find("Indicators")]
+                self.assertIn("busiest hour of its first day", ctx)
+                self.assertNotIn("first event 20", ctx)
+                self.assertNotIn("after the period starts", ctx)
+
     def test_volume_in_bytes_not_events(self):
         for name, text in self.both():
             with self.subTest(name):
@@ -313,6 +322,21 @@ class SummaryPartsTest(unittest.TestCase):
                          ["Authorization header", "app_pass", "access key ID", "private key"])
         s = self.step(1, "Credentials in clear", [incident.mask("-H, Authorization: ApiKey dXNlcjpwYXNzd29yZDEyMzQ=")])
         self.assertEqual(incident.cred_kinds([s]), ["Authorization header"])
+
+
+class AlertPhaseTest(unittest.TestCase):
+    def test_an_alert_names_the_phase_its_signature_describes(self):
+        # field digest v8: a web shell command, a runtime exec and a cmdlet in a response read "Other network alerts"
+        from voyager.analyzers import incident
+        cases = {"Webshell command =dir%20": "persistence",
+                 "Inbound Java Runtime Exec in HTTP POST": "execution",
+                 "Powershell ScheduledTasks cmdlet Get-ScheduledTask command in HTTP Body Response": "execution",
+                 "bin bash base64 encoded Remote Code Execution": "access",
+                 "Possible port scan": "probing",
+                 "Known botnet beacon": "c2",
+                 "Unusual TLS version": "network"}
+        got = {sig: incident.phase_of({"rule": "ids.alert", "signature": sig}) for sig in cases}
+        self.assertEqual(got, cases)
 
 
 class IndicatorGroupsTest(unittest.TestCase):

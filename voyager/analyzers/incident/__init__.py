@@ -188,8 +188,12 @@ def phase_of(f):
             return "probing"
         if re.search(r"trojan|malware|botnet|\bc2\b|cnc|command and control|beacon", text):
             return "c2"
-        if re.search(r"exploit|attack|injection|web_server|overflow|rce", text):
+        if re.search(r"web ?shell", text):
+            return "persistence"
+        if re.search(r"exploit|attack|injection|web_server|overflow|rce|remote code execution", text):
             return "access"
+        if re.search(r"\bexec\b|command|cmdlet|powershell", text):     # a command sent or its output returned
+            return "execution"
         return "network"
     return RULE_PHASE.get(f["rule"], "follow")
 
@@ -563,6 +567,11 @@ def _pattern_line(g, code, esc=str):
             + ("" if one else f", {len(g['items']):,} distinct payloads") + f", first {when(g['first'])}"))
 
 
+def _context_detail(f):
+    """A context row's detail without the first-event time the When column already shows (field digest v8)."""
+    return mask(re.sub(r"^first event [^;]*;\s*", "", f.get("detail") or ""))
+
+
 def markdown(title, res, model):
     L = [f"# {title}", "", "## Summary", ""]
     L += [f"- **{k}**: {v}" for k, v in summary(res, model)]
@@ -596,7 +605,7 @@ def markdown(title, res, model):
     if model["context"]:
         L += ["| When | Ref | What | Source | Amount | Detail |", "| --- | --- | --- | --- | --- | --- |"]
         L += [f"| {when(s['f']['t0'])} | {s['n']} | {_cell(s['f']['title'])} | {_cell(s['f']['source'])} | "
-              f"{_amount(s['f'])} | {_cell(mask(s['f'].get('detail') or ''))} |" for s in model["context"]]
+              f"{_amount(s['f'])} | {_cell(_context_detail(s['f']))} |" for s in model["context"]]
     else:
         L.append("No new sources or spikes.")
     L += ["", "## Indicators", ""]
@@ -675,7 +684,7 @@ def render_html(title, res, model):
     if model["context"]:
         H.append("<table>" + _row(["When", "Ref", "What", "Source", "Amount", "Detail"], "th"))
         H += [_row([_e(when(s["f"]["t0"])), _e(s["n"]), _e(s["f"]["title"]), _e(s["f"]["source"]),
-                    _e(_amount(s["f"])), _e(mask(s["f"].get("detail") or ""))]) for s in model["context"]]
+                    _e(_amount(s["f"])), _e(_context_detail(s["f"]))]) for s in model["context"]]
         H.append("</table>")
     else:
         H.append("<p>No new sources or spikes.</p>")
