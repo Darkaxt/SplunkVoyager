@@ -16,7 +16,7 @@ from voyager import families
 from voyager.sources.anonymise import ValueSet, _checked_names, _found, key_ok
 from voyager.sources.shape import KEEP_CLOSE, KEEP_OPEN, keywords, normalize, pieces, segments, token
 
-VERSION = 1
+VERSION = 2                                       # Release 10.2: values replaced only where they stand alone
 
 
 def _rules_version() -> str:
@@ -102,7 +102,10 @@ class _Masker:
             repl.setdefault(low, self.placeholder(typ, low))
         keep, sub = [], raw.replace(KEEP_OPEN, " ").replace(KEEP_CLOSE, " ")
         if repl:
-            rx = re.compile("|".join(re.escape(v) for v in sorted(repl, key=lambda v: (-len(v), v))), re.I)
+            # Release 10.2: only where the value stands alone, not inside a longer word or an encoded payload (a
+            # short value was replaced 1,842 times in one event and near-identical events no longer grouped)
+            rx = re.compile("(?<![A-Za-z0-9])(?:" + "|".join(re.escape(v) for v in sorted(repl, key=lambda v: (-len(v), v)))
+                            + ")(?![A-Za-z0-9])", re.I)
 
             def mark(m):
                 keep.append("{" + repl[m.group(0).lower()] + "}")

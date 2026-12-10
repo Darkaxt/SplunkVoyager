@@ -1424,3 +1424,20 @@ Ruling: blocked sources are profiled first, before the unparsed and biggest ones
 sources wait for about 90 profiles.
 Ruling: a job process is named by its module or script file name and its job's kind, never its arguments. Cost if
 wrong: none known; these are this program's fixed words.
+
+### Release 10.3 evidence (2026-12-10): the first field digest was 12 MB
+
+- Field: the first investigation digest (shapes #153) came to 12.1 MB in 262 parts. 9.0 MB of it was detections,
+  3.1 MB samples. Template lines ran to 53 KB, and one placeholder stood 336,505 times in the digest (1,842 in one
+  line), glued inside words and base64 payloads (`<text>{HOST_1}<text>=`).
+- Root cause: `_Masker.template` replaced each value wherever it occurred, with no word boundary. A short value
+  matched inside longer words and encoded runs, so events that differed only in payload bytes became distinct
+  templates. Reproduced: `MaskerTest.test_a_value_inside_a_longer_word_is_not_a_placeholder`, RED 4 != 1. Fix:
+  a value is replaced only when no letter or digit touches it (GREEN). `test_a_value_between_separators_still_is`
+  guards `_`, `\` and `/`.
+- Estimate from the posted text (merging the glued fragments): 1,095 template lines to 782 distinct, 12.1 to about
+  2.3 MB. The next field digest gives the actual size. The digest version is now 2, so each issue gets the
+  corrected digest as a comment.
+Ruling: a value inside a longer word is left to the masking and the withhold check, not replaced. Cost if wrong: a
+value glued to letters or digits shows masked as text rather than as its placeholder, and the line is withheld
+only if the withhold check finds it.

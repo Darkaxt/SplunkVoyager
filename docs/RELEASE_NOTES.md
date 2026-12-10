@@ -1,5 +1,17 @@
 # Release notes
 
+## Release 10.3 (2026-12-10): investigation digests a fraction of the size
+
+- **Fixed: an investigation digest grew to 12 MB** (262 issue parts). A short value of the case was replaced
+  inside every longer word and encoded payload that happened to contain it, hundreds of thousands of times. That
+  cut the masked events into fragments, so near-identical events no longer counted together. Values are now replaced
+  only where they stand alone. The digest's version changes, so each investigation's issue gets the corrected
+  digest once.
+
+### Do this after updating
+
+Nothing.
+
 ## Release 10.2 (2026-12-10): the source profiler finishes again
 
 - **Fixed: the source profiler had stopped making progress** since Release 9.1. Its per-source family count ran
