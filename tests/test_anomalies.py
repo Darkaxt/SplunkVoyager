@@ -185,6 +185,36 @@ def build_case(src):
     pull("ids__suricata", {"index": "ids", "sourcetype": "suricata"}, ids)
 
 
+class SourceChangeTest(unittest.TestCase):
+    # owner, shapes #1, 2026-12-10, "New logs" and "Very active windows": besides sources seen for the first time,
+    # a known source came back after days of silence, and a known source turned busy (events nearly every hour)
+    # without any hour high enough to be a spike
+    H = 3600
+
+    def test_a_known_source_back_after_a_silence(self):
+        s = {h * self.H: 2 for h in range(0, 100, 5)}           # every 5 hours, then silent until hour 300
+        s.update({h * self.H: 3 for h in range(300, 311)})
+        back = detect.back_after_silence(s, 24 * self.H)
+        self.assertEqual((back["t0"], back["silent"], back["active"], back["count"]), (300 * self.H, 204, 11, 33))
+
+    def test_a_regular_schedule_is_not_a_return(self):
+        self.assertIsNone(detect.back_after_silence({h * self.H: 1 for h in range(0, 700, 168)}, 24 * self.H))
+        self.assertIsNone(detect.back_after_silence({h * self.H: 1 for h in (0, 5, 10, 30)}, 24 * self.H))
+
+    def test_a_known_source_turned_busy(self):
+        s = {h * self.H: 1 for h in range(0, 200, 20)}          # one event every 20 hours, then every hour
+        s.update({h * self.H: 4 for h in range(200, 300)})
+        busy = detect.busy_window(s, 0, 300 * self.H - 1)
+        self.assertEqual((busy["t0"], busy["t1"], busy["active"], busy["hours"], busy["out_active"],
+                          busy["out_hours"]), (200 * self.H, 300 * self.H - 1, 100, 100, 10, 200))
+
+    def test_always_busy_or_a_short_burst_is_no_busy_window(self):
+        self.assertIsNone(detect.busy_window({h * self.H: 1 for h in range(300)}, 0, 300 * self.H - 1))
+        s = {h * self.H: 1 for h in range(0, 300, 20)}
+        s.update({h * self.H: 50 for h in range(100, 110)})    # ten hours: a spike's matter, not a busy window
+        self.assertIsNone(detect.busy_window(s, 0, 300 * self.H - 1))
+
+
 class CaseTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
