@@ -176,6 +176,25 @@ class AppTest(unittest.TestCase):
         no_user = self.parse('fieldname="state",newvalue="closed",tablename="ticket",oldvalue="open"')
         self.assertFalse(families.get("app").recognised(no_user))
 
+    def test_cloud_api_activity_records(self):
+        # A cloud control plane's audit trail in the OCSF schema (API activity): the operation and service, the
+        # actor's user (its name, else its id), the source address when it is one, the response error, time_dt.
+        self.check_fixture("app_cloud_api_activity.log", [
+            dict(action="GetObject", component="storage.example.org", user="jdoe", client_ip="192.0.2.60",
+                 time="2026-12-09T10:00:01.000Z", error=None, level=None),
+            dict(action="DeleteBucket", user="role-backup-0002", client_ip="198.51.100.12", error="AccessDenied"),
+            dict(action="AssumeRole", user="svc-sync", client_ip=None),
+        ])
+        app = families.get("app")
+        rows = events("app_cloud_api_activity.log")
+        self.assertEqual(app.facts(self.parse(rows[0]["_raw"])), [("ip", "192.0.2.60", "logged-on-as", "account",
+                                                                   "jdoe")])
+        self.assertEqual(app.facts(self.parse(rows[1]["_raw"])), [])
+        for raw in ('{"class_uid": 6003, "api": {"operation": "GetObject"}}',
+                    '{"class_uid": 3002, "actor": {"user": {"name": "jdoe"}}}'):
+            with self.subTest(raw=raw):
+                self.assertFalse(app.recognised(self.parse(raw)))
+
     def test_audit_lookalikes_are_not_read(self):
         for raw in ('{"type":"request","request":{"path":"x"}}', '{"type":"response","auth":{"display_name":"x"}}',
                     "ACTION :[3] 'abc'", "x\ty\tz\tw\tv\tu\tMedium\tmsg\tid"):

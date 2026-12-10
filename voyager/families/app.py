@@ -153,6 +153,7 @@ class App(Family):
         '\\[(?:VRB|DBG|INF|WRN|ERR|FTL)\\]',
         '\\b(?:Db|In|No|Wa|Er|Cr|Al|Em)\\(\\d+\\)',
         '(?i)[\\"\'](?:level|@l|severity|log\\.level)[\\"\']\\s*:',
+        '[\\"\']class_uid[\\"\']\\s*:\\s*\\d.*[\\"\']operation[\\"\']\\s*:|[\\"\']operation[\\"\']\\s*:.*[\\"\']class_uid[\\"\']\\s*:\\s*\\d',
         '\\bACTION\\s*:\\s*\\[\\d+\\]|\\bACTION_NAME=',
         '[\\"\']type[\\"\']\\s*:\\s*[\\"\'](?:request|response)[\\"\']',
         '\\t(?:Medium|High|Unexpected|Monitorable|Verbose|VerboseEx|Critical)\\s*\\t',
@@ -177,8 +178,7 @@ class App(Family):
 
     def text_fields(self, raw, fmt):
         if fmt == "json":
-            if '"request"' in raw and '"type"' in raw:
-                yield from _api_audit(raw)
+            yield from _json_audit(raw)
             return
         if fmt == "xml" or raw.startswith("####<"):
             if m := _ANGLE.match(raw):
@@ -211,9 +211,13 @@ class App(Family):
             src.pop("level", None)
             payload, pfmt, _, _ = unwrap(raw, fmt, pairs)
             # The record's own reading, never a key inside its request or response data or a "/" user column.
-            own = _api_audit(payload) if pfmt == "json" else _audit_trail(payload) if pfmt == "kv" else ()
+            own = _json_audit(payload) if pfmt == "json" else _audit_trail(payload) if pfmt == "kv" else ()
             for _, k, v in own:
                 f[k], src[k] = v, "text: audit record"
+            for k in ("user", "client_ip") if pfmt == "json" else ():   # who and from where: the record's reading
+                if src.get(k) not in (None, "text: audit record"):
+                    f.pop(k)
+                    src.pop(k)
             return f, src, unmapped
         level = f.get("level", "").upper()
         if level not in _LEVELS:
@@ -318,6 +322,44 @@ def _record_change(raw):
     if not (table and field and user):
         return ()
     return (("audit record", "action", f"changed {table}.{field}"), ("audit record", "user", user))
+
+
+def _json_audit(raw):
+    if '"request"' in raw and '"type"' in raw and (got := _api_audit(raw)):
+        return got
+    if '"class_uid"' in raw and '"operation"' in raw:
+        return _cloud_api(raw)
+    return ()
+
+
+def _obj(v) -> dict:
+    return v if isinstance(v, dict) else {}
+
+
+@lru_cache(maxsize=8)
+def _cloud_api(raw):
+    """API activity records of a cloud control plane's audit trail in the OCSF schema: api.operation and its service,
+    the actor's user (its name, else its id), src_endpoint.ip when it is an address, api.response.error, time_dt."""
+    try:
+        ev = json.loads(raw)
+    except ValueError:
+        return ()
+    if not isinstance(ev, dict) or "class_uid" not in ev:
+        return ()
+    api = _obj(ev.get("api"))
+    if not isinstance(api.get("operation"), str):
+        return ()
+    user = _obj(_obj(ev.get("actor")).get("user"))
+    ip = _obj(ev.get("src_endpoint")).get("ip")
+    try:
+        ip_address(ip)
+    except ValueError:
+        ip = None
+    return tuple(("audit record", k, v) for k, v in (
+        ("action", api["operation"]), ("component", _obj(api.get("service")).get("name")),
+        ("user", user.get("name") or user.get("uid")), ("client_ip", ip),
+        ("error", _obj(api.get("response")).get("error")), ("time", ev.get("time_dt")))
+        if isinstance(v, str) and v.strip().lower() not in SKIP)
 
 
 @lru_cache(maxsize=8)

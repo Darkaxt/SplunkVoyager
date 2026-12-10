@@ -1270,6 +1270,15 @@ the outbox count includes entries that wait for their source's re-profile.
   are profiled again. V9: 44.2 us per event over 2,940 fixture events.
 - #7 (app, 797 of 1,000 read, 79.7%): the events not read are fragments of multi-line object dumps that the relay
   split into separate events (`}`, `name = "..."` lines), with no level, component or entity; answered on the issue.
+- Gap fixed: container logs shipped as the runtime's JSON record (`log`, `stream`, `time` and orchestrator
+  metadata; one reported source, no family above 1%) were read by no family, since the event is the `log` string.
+  The record is an envelope now: every family reads its `log` as the bare event, the header gives the time, node
+  and container, and an event no family reads shows its own template in the report
+  (`ContainerEnvelopeTest`, RED first). Whether the contained lines reach 80% shows in the re-profile.
+- Gap fixed: a cloud control plane's audit trail in the OCSF schema (API activity; one reported source, 0% for every
+  family) is read by app: action = the operation, component = the service, the actor's user, the source address
+  when it is one, the response error (`AppTest.test_cloud_api_activity_records`, RED first; the user and address of
+  a JSON audit record come from its own reading only).
 - Coverage label (owner request): each shapes issue carries `coverage:80-100`, `coverage:50-79` or `coverage:0-49`
   beside its family label, the share of events the chosen family reads (the best family's when none is chosen);
   older coverage labels go, hand labels stay, a profile without family scores gets none

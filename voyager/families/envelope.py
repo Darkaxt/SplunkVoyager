@@ -1,9 +1,11 @@
 """V1: syslog envelopes. A relay or a syslog daemon wraps the event a family reads (an access log line, a Windows
 key=value record, a firewall line) in a header: RFC 5424 (`<pri>1 time host app procid msgid [sd] msg`), RFC 3164
 (`<pri>Mmm dd hh:mm:ss host prog[pid]: msg`, or an ISO time), and relays put their own time and address before it.
+A container runtime's JSON record (`log`, `stream`, `time`) wraps its event the same way.
 `envelope(raw)` gives the payload and the innermost header, so every family reads the payload as if it were bare."""
 from __future__ import annotations
 
+import json
 import re
 from functools import lru_cache
 
@@ -53,7 +55,33 @@ def _nil(v: str):
     return None if v == "-" else v
 
 
+_STREAM = re.compile(r'"stream"\s*:\s*"std(?:out|err)"')
+
+
+def _text(v):
+    return v if isinstance(v, str) and v else None
+
+
+def _container(s: str):
+    """A container runtime's JSON record (`log`, `stream`, `time`, and the orchestrator's metadata a log shipper
+    adds): its `log` string is the event."""
+    if '"log"' not in s or not _STREAM.search(s):
+        return None
+    try:
+        ev = json.loads(s)
+    except ValueError:
+        return None
+    log = ev.get("log") if isinstance(ev, dict) else None
+    if not isinstance(log, str) or not log.strip():
+        return None
+    meta = ev.get("kubernetes") if isinstance(ev.get("kubernetes"), dict) else {}
+    return log.rstrip("\r\n"), {"time": _text(ev.get("time")), "host": _text(meta.get("host")),
+                                 "program": _text(meta.get("container_name")), "pid": None}
+
+
 def _once(s: str):
+    if s.startswith("{"):
+        return _container(s)
     s = _PRI.sub("", s, count=1)
     r = _RELAY.match(s)
     if r:
