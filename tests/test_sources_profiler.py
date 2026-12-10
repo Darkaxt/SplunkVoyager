@@ -294,7 +294,11 @@ class ProfilerScheduleTest(unittest.TestCase):
         """M2: a profiler run started before an update goes on with the code it started with (a job outlives the
         app's restart), and while it runs no new run can start; the hourly check stops it and starts one."""
         jobs = Path(self.tmp.name) / "sources" / "jobs"
-        for meta in ({}, {"parser_versions": {**families.versions(), "http": 0}}):
+        # Release 11.1: the same parsers but older code (10.1's whole-day search kept a run going 11 h after the
+        # update, at 12 of 2301 sources): a run started by another app version is replaced too
+        for meta in ({}, {"parser_versions": {**families.versions(), "http": 0}},
+                     {"parser_versions": families.versions()},
+                     {"parser_versions": families.versions(), "app_version": "10.1"}):
             with self.subTest(meta=meta):
                 self.setUp()
                 old = self.wb.start_profiler()

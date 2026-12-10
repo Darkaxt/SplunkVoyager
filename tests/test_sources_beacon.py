@@ -109,6 +109,29 @@ class BeaconTest(_MockGitHub):
         self.assertRegex(row, r"^\| busy_worker\.py \| \d+ s \| [\d,]+ MB \| \d+ min ago \|$")
         self.assertNotIn(self.tmp.name.replace("\\", "/"), body.replace("\\", "/"))
 
+    def test_a_job_runner_left_by_an_earlier_app_is_listed(self):
+        # Release 11.1: a profiler job outlives the app's restart after an update; the beacon said "0 job processes"
+        # while it ran for 11 hours, because it only looked at the app's own children
+        import json
+        import subprocess
+        jid = "profiler-20261210-000000-abc"
+        jd = self.data / "sources" / "jobs" / jid
+        jd.mkdir(parents=True)
+        launcher = ("import subprocess, sys; p = subprocess.Popen([sys.executable, '-c', "
+                    "'import time; time.sleep(30)', 'jobrun', sys.argv[1]], stdout=subprocess.DEVNULL, "
+                    "stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL); print(p.pid)")
+        out = subprocess.run([sys.executable, "-c", launcher, jid], capture_output=True, text=True, check=True)
+        pid = int(out.stdout.strip())
+        import psutil
+        self.addCleanup(lambda: psutil.pid_exists(pid) and psutil.Process(pid).kill())
+        (jd / "job.json").write_text(json.dumps({"kind": "profiler", "status": "running", "pid": pid}),
+                                     encoding="utf-8")
+        r = beacon.resources(self.data)
+        self.assertEqual([j for j in r["jobs"] if j.get("pid") == pid and j["earlier"]].__len__(), 1, r["jobs"])
+        self.assertGreaterEqual(r["processes"], 1)
+        body = beacon.render(beacon.snapshot(self.st, self.data))
+        self.assertIn("(started by an earlier app run) |", body)
+
     def test_a_job_runner_is_named_by_its_job_kind(self):
         jd = Path(self.tmp.name) / "case-x" / "jobs" / "rebuild-1"
         jd.mkdir(parents=True)
