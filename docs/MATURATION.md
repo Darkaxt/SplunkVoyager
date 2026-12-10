@@ -1578,6 +1578,8 @@ logon events naming System32 processes, command injection evidence reduced to `/
 - `web.traversal`: system32 only in a request's path or query value or after `../`. Fixtures in
   `test_anomalies.py` (two Windows event look-alikes, two request forms; RED, then GREEN).
 - `excerpt()`: hard cut at CONTEXT when no space follows. `test_context_kept_when_no_space_follows_the_match`.
+- `isolate()`: a web event whose match is in neither a parameter, the path nor the request target falls back to
+  the excerpt. `test_a_match_outside_the_request_line_is_not_the_request` (RED, then GREEN).
 - `digest._known` drops keywords, stopwords and values without a letter or digit; `_Masker.values` keeps a map
   value or host that is a Windows path segment. Two MaskerTest tests (RED, then GREEN). Digest version 5.
 
@@ -1586,3 +1588,5 @@ for system32 written another way is missed; ../ sequences and win.ini still matc
 Ruling: common words are the app's own keyword list and stopwords. Cost if wrong: an account named like a common
 word shows in the digest's report; best effort, issues can be trimmed.
 Ruling: the long indicator lists in link sentences stay in full (no numeric caps). Cost if wrong: long lines.
+Note: the first full run failed only `test_every_family_within_budget` (65.8 us under full-suite load); alone it
+measured 41.4 and 41.2 us (budget 60); the families do not call the changed redact.

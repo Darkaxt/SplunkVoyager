@@ -207,6 +207,15 @@ class EvidenceTextTest(unittest.TestCase):
                 self.assertNotIn(cred, out)
                 self.assertIn("****", out)
 
+    def test_a_match_outside_the_request_line_is_not_the_request(self):
+        # field digest: a command in a POST body showed as "/v1/chat/completions in the request"
+        from voyager.analyzers import incident
+        raw = 'POST /v1/chat/completions HTTP/1.1 body={"cmd":"x; /bin/sh -c id"}'
+        payload, where = incident.isolate(raw, "web.cmd")
+        self.assertIn("/bin/sh -c id", payload)
+        self.assertNotIn("/v1/chat/completions", payload)
+        self.assertEqual(where, "")
+
     def test_context_kept_when_no_space_follows_the_match(self):
         from voyager.analyzers import incident
         text = "x /bin/bash," + ",".join(f"arg{i}" for i in range(40))

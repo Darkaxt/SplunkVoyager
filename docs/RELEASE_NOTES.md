@@ -10,6 +10,8 @@
   query value, or after `../`.
 - **Evidence followed by one long token keeps its context.** A match followed by text without spaces (JSON, a
   comma-joined command) showed only the match; it now shows 40 characters after it.
+- **A web event whose match is outside the request line shows what matched.** A command in a POST body showed as
+  the request path ("/v1/chat/completions in the request"); it now shows the command.
 - **The digest's report keeps ordinary words.** Common words the entity map holds as values ("and", "event") and
   Windows path segments ("Windows", "System32") are no longer replaced by placeholders. Digests are now version 5.
 

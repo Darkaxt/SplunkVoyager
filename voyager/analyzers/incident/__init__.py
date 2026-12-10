@@ -90,7 +90,9 @@ def isolate(raw, rule):
                                   else f"in the query of {mask(dpath)}")
         if hit(dpath):
             return mask(dpath), "in the path"
-        return mask(unquote_plus(target)), "in the request"
+        if hit(unquote_plus(target)):
+            return mask(unquote_plus(target)), "in the request"
+    # not a request, or the match is outside its request line (a body, another field): what matched
     return excerpt(rules._text(raw), rule), ""
 
 
