@@ -1,10 +1,12 @@
 """The `incident` analyzer (Stage 11.2, I1-I6): the anomalies of an investigation told as an incident report, from the
 forest to the trees.
 
-Layers, top down; each summarises the one beneath: the Situation (one paragraph), the chain of kill-chain phases,
-the steps (every detection in time order, with its link to an earlier step) and, under each step, its evidence
-(every distinct payload, decoded, and in the HTML its events). Then the indicators, recommended actions, and scope
-and limits. Credentials and key material are masked everywhere (I4); nothing is capped (I6).
+Layers, top down; each summarises the one beneath: the summary (labelled answers, only those the detections
+give: how it started, commands run, credentials in clear, data taken out, IDS alerts, what was not seen), the
+timeline of attack steps, the steps (each with its link to an earlier step) and, under each step, its evidence
+(every distinct payload, decoded, and in the HTML its events). New sources and spikes are context, in a table of
+their own, not steps. Then the indicators, recommended actions, and scope and limits. Credentials and key material
+are masked everywhere (I4); nothing is capped (I6).
 
 Links are inferred, and say on what: a shared indicator other than the investigated values ("most likely led to"),
 a shared host ("then, on the same host"), or time alone ("followed").
@@ -51,7 +53,10 @@ SEV_ORDER = {"high": 0, "medium": 1, "low": 2}
 
 _KEY = re.compile(r"(-----BEGIN [A-Z ]*PRIVATE KEY-{0,5})(.*?)(-----END [A-Z ]*PRIVATE KEY-----|$)", re.S)
 _SECRET = re.compile(r"(?i)(\b(?:[a-z0-9]+_)?(?:password|passwd|pass|pwd|secret|token|api[_-]?key|access[_-]?key"
-                     r"|auth[_-]?token|client[_-]?secret|authorization)[\"']?\s*[=:]\s*[\"']?)([^\s\"'&,;]+)")
+                     r"|auth[_-]?token|client[_-]?secret|authorization)[\"']?\s*[=:]\s*[\"']?"
+                     r"(?:(?:basic|bearer|digest|negotiate|ntlm|token)\s+)?)([^\s\"'&,;]+)")
+# an auth scheme and its credential anywhere (field digest, 2026-12-10: "Authorization: Basic <credential>" kept it)
+_SCHEME = re.compile(r"(?i)(\b(?:basic|bearer)\s+)([A-Za-z0-9+/._~-]{12,}=*)")
 _AKID = re.compile(r"\bAKIA[0-9A-Z]{16}\b")
 _REQUEST = re.compile(r"\b(?:GET|POST|PUT|DELETE|HEAD|OPTIONS|PATCH|PROPFIND|CONNECT|TRACE) \S.*? HTTP/\d(?:\.\d)?")
 
@@ -62,6 +67,7 @@ def mask(text):
     text = pivot_graph.redact(text)
     text = _KEY.sub(lambda m: f"{m.group(1)} [key material removed] {m.group(3)}".rstrip(), text)
     text = _SECRET.sub(lambda m: m.group(1) + "****", text)
+    text = _SCHEME.sub(lambda m: m.group(1) + "****", text)
     return _AKID.sub("AKIA****", text)
 
 
@@ -86,7 +92,9 @@ def isolate(raw, rule):
                                   else f"in the query of {mask(dpath)}")
         if hit(dpath):
             return mask(dpath), "in the path"
-        return mask(unquote_plus(target)), "in the request"
+        if hit(unquote_plus(target)):
+            return mask(unquote_plus(target)), "in the request"
+    # not a request, or the match is outside its request line (a body, another field): what matched
     return excerpt(rules._text(raw), rule), ""
 
 
@@ -133,7 +141,7 @@ def excerpt(text, rule):
     a, b = m.start(), min(len(text), m.end() + CONTEXT)
     if b < len(text):
         sp = [x.start() for x in re.finditer(r"\s", text[m.end():b])]
-        b = m.end() + sp[-1] if sp else m.end()
+        b = m.end() + sp[-1] if sp else b                # one long token after the match: cut it at CONTEXT
     return ("… " if a > 0 else "") + mask(text[a:b].strip()) + (" …" if b < len(text) else "")
 
 
@@ -180,9 +188,9 @@ def build(res, seeds):
     from voyager import pivot_graph
     from voyager.analyzers.anomalies import rules
     hits = res["hits"]
-    steps = []
-    for n, f in enumerate(res["findings"], 1):
-        payloads, events, ents, hosts = {}, [], {}, set()
+    steps, context = [], []
+    for f in res["findings"]:
+        payloads, events, ents, hosts, sigs = {}, [], {}, set(), {}
         for i in f.get("hits") or []:
             h = hits[i]
             text = mask(rules._text(str(h["raw"] or "")))
@@ -191,7 +199,9 @@ def build(res, seeds):
                 hosts.add(h["host"])
             if f["rule"] == "ids.alert":
                 a = rules.ids_alert(h["raw"]) or {}
-                p = (f"{a.get('signature') or '(unreadable)'}" + (f" ({a['category']})" if a.get("category") else "")
+                sig = a.get("signature") or "(unreadable)"
+                sigs[sig] = sigs.get(sig, 0) + 1
+                p = (sig + (f" ({a['category']})" if a.get("category") else "")
                      + f": {a.get('src') or '?'} -> {a.get('dst') or '?'}", "")
             else:
                 p = isolate(str(h["raw"] or ""), f["rule"])
@@ -208,10 +218,16 @@ def build(res, seeds):
         for a in f.get("addresses") or []:
             if a.lower() not in seeds:
                 ents.setdefault(("ip", a), []).append(f["t0"])
-        steps.append({"n": n, "f": f, "phase": phase_of(f), "hosts": sorted(hosts), "ents": ents,
-                      "payloads": len(payloads), "patterns": patterns(payloads),
-                      "events": sorted(events, key=lambda e: (e[0] is None, e[0] or 0)), "link": None,
-                      "led": []})
+        s = {"f": f, "phase": phase_of(f), "hosts": sorted(hosts), "ents": ents, "sigs": sigs,
+             "payloads": len(payloads), "patterns": patterns(payloads),
+             "events": sorted(events, key=lambda e: (e[0] is None, e[0] or 0)), "link": None, "led": []}
+        # new sources and spikes are context: changes in the period, not attack patterns (owner, 2026-12-10:
+        # clarity, less is better); they are listed apart, not told as steps
+        (context if s["phase"] == "follow" else steps).append(s)
+    for n, s in enumerate(steps, 1):
+        s["n"] = n
+    for n, s in enumerate(context, 1):
+        s["n"] = f"C{n}"
 
     # I3: each step's link to an earlier one
     for j, s in enumerate(steps):
@@ -265,44 +281,149 @@ def build(res, seeds):
             d["ts"] += [t for t in ts if t is not None]
             if s["n"] not in d["steps"]:
                 d["steps"].append(s["n"])
-    return {"steps": steps, "phases": phases, "entry": entry, "sign": sign, "indicators": indicators}
+    # a link names its most specific shared indicator first: the one the fewest steps hold
+    spread = {}
+    for (_, v), d in indicators.items():
+        spread[v] = min(spread.get(v, len(d["steps"])), len(d["steps"]))
+    for s in steps:
+        if s["link"] and s["link"]["kind"] == "indicator":
+            s["link"]["shared"].sort(key=lambda v: (spread.get(v, 0), v))
+    return {"steps": steps, "context": context, "phases": phases, "entry": entry, "sign": sign,
+            "indicators": indicators}
 
 
 def _hosts_of(s):
     return ", ".join(s["hosts"]) if s["hosts"] else "no host named"
 
 
-def situation(res, model):
-    steps = model["steps"]
-    if not steps:
+def _nums(steps):
+    ns = [str(s["n"]) for s in steps]
+    return ("step " if len(ns) == 1 else "steps ") + ", ".join(ns)
+
+
+def _span(steps):
+    ts = [s["f"]["t0"] for s in steps if s["f"]["t0"] is not None] + \
+         [s["f"]["t1"] for s in steps if s["f"]["t1"] is not None]
+    return (min(ts) if ts else None), (max(ts) if ts else None)
+
+
+def _where(steps):
+    hosts = sorted({h for s in steps for h in s["hosts"]})
+    return "on " + ", ".join(hosts) if hosts else "with no host named"
+
+
+def _range(t0, t1):
+    """One time for a single moment, else the two ends."""
+    return when(t0) if t1 is None or t1 == t0 else f"{when(t0)} to {when(t1)}"
+
+
+def _top(steps):
+    """The most common pattern of these steps (the payload itself when it is the only one), and how many others."""
+    gs = sorted((g for x in steps for g in x["patterns"]), key=lambda g: -g["count"])
+    if not gs:
+        return ""
+    g = gs[0]
+    text = g["items"][0][0] if len(g["items"]) == 1 else g["pattern"]
+    more = len(gs) - 1
+    return f"; {'most common ' if more else ''}\"{text}\"" + (f" and {_plural(more, 'other pattern')}" if more else "")
+
+
+def _plural(n, word):
+    return f"{n:,} {word}{'' if n == 1 else 's'}"
+
+
+_CRED_NAME = re.compile(r"(?i)([a-z][\w.-]*)[\"']?\s*[=:]\s*[\"']?(?:(?:basic|bearer|digest|negotiate|ntlm|token)\s+)?"
+                        r"\*\*\*\*")
+
+
+def cred_kinds(steps):
+    """What appeared in clear, by name (a field such as db_password, an Authorization header, an access key ID, a
+    private key), read from the masked evidence."""
+    kinds = []
+
+    def add(k):
+        if k not in kinds:
+            kinds.append(k)
+    for s in steps:
+        for g in s["patterns"]:
+            for p, _, _ in g["items"]:
+                for m in _CRED_NAME.finditer(p):
+                    name = m.group(1)
+                    add("Authorization header" if name.lower() == "authorization" else name)
+                if "AKIA****" in p:
+                    add("access key ID")
+                if "[key material removed]" in p:
+                    add("private key")
+    return kinds
+
+
+def summary(res, model):
+    """(label, text) answers, top down: how it started, what ran, what was exposed, what left, what the IDS saw,
+    what else was tried, what was not seen. Only what the detections answer (generic: an investigation that is not
+    about a compromise gets no empty answers); the steps behind each answer are named."""
+    steps, context = model["steps"], model["context"]
+    if not steps and not context:
         p0, p1 = (res.get("period") or [None, None])[:2]
-        return (f"No detections were found in the period from {when(p0)} to {when(p1)}: no attack pattern, IDS "
-                f"alert, new source or spike met the criteria listed under scope and limits.")
+        return [("Result", f"No detections were found in the period from {when(p0)} to {when(p1)}: no attack "
+                           f"pattern, IDS alert, new source or spike met the criteria listed under scope and limits.")]
+    out = []
     s = model["entry"] or model["sign"]
-    f = s["f"]
-    out = [f"On {when(f['t0'])}, {f['title']} was detected in {f['source']} on {_hosts_of(s)} ({f['sev']} severity"
-           + (f", events holding the investigated value {f['value']}" if f.get("value") else "") + ")."]
-    if model["entry"]:
-        reach = reached(s)
-        out.append(f"It is the probable entry point, and most likely the root cause of what followed: "
-                   f"{len(reach)} later step{'s' if len(reach) != 1 else ''} link back to it by a shared host or "
-                   f"indicator: " + "; then ".join(
-                       f"step {x['n']} {x['f']['title']} ({_how(x['link'])})" for x in reach) + ".")
-    else:
-        out.append("It is the earliest sign of attack; no link by a shared host or indicator was found from it to "
-                   "a later step, so the order below rests on time alone.")
-    ts = [x["f"]["t0"] for x in steps if x["f"]["t0"] is not None] + \
-         [x["f"]["t1"] for x in steps if x["f"]["t1"] is not None]
-    srcs = sorted({x["f"]["source"] for x in steps})
-    hosts = sorted({h for x in steps for h in x["hosts"]})
-    worst = min((x["f"]["sev"] for x in steps), key=lambda v: SEV_ORDER.get(v, 2))
-    labels = [p["label"].lower() for p in model["phases"]]
-    out.append(f"In all, {len(steps)} detection{'s' if len(steps) != 1 else ''} in {len(labels)} "
-               f"phase{'s' if len(labels) != 1 else ''} ({', '.join(labels)}) were found between "
-               f"{when(min(ts) if ts else None)} and {when(max(ts) if ts else None)}, in {len(srcs)} "
-               f"source{'s' if len(srcs) != 1 else ''} and on {len(hosts)} host{'s' if len(hosts) != 1 else ''}"
-               + (f" ({', '.join(hosts)})" if hosts else "") + f"; the highest severity is {worst}.")
-    return " ".join(out)
+    if s is not None:
+        f = s["f"]
+        text = f"{f['title']} {_where([s])} at {when(f['t0'])} (step {s['n']}), in {f['source']}"
+        if model["entry"]:
+            n = len(reached(s))
+            text += (f", is the probable entry point: {_plural(n, 'later step')} link back to it by a shared host "
+                     f"or indicator.")
+        else:
+            text += ", is the earliest sign of attack; no later step links to it, so the order rests on time alone."
+        out.append(("How it started", text))
+    cmds = [x for x in steps if x["phase"] in ("execution", "persistence")]
+    creds = [x for x in steps if x["phase"] == "credentials"]
+    exfil = [x for x in steps if x["phase"] == "exfil"]
+    ids = [x for x in steps if x["f"]["rule"] == "ids.alert"]
+    if cmds:
+        t0, t1 = _span(cmds)
+        n = sum(x["f"]["count"] for x in cmds)
+        titles = ", ".join(dict.fromkeys(x["f"]["title"] for x in cmds))
+        span = f"at {when(t0)}" if t1 is None or t1 == t0 else f"from {when(t0)} to {when(t1)}"
+        out.append(("Commands run", f"{titles}, {_plural(n, 'event')} {_where(cmds)} {span}{_top(cmds)} "
+                                    f"({_nums(cmds)})."))
+    if creds:
+        t0, _ = _span(creds)
+        kinds = cred_kinds(creds) or ["credentials"]
+        text = f"{', '.join(kinds)}, {_where(creds)}, first at {when(t0)} ({_nums(creds)})"
+        if cmds:
+            c0, _ = _span(cmds)
+            if t0 is not None and c0 is not None:
+                text += (f"; they appeared {gap(c0 - t0)} before the first command, which may have used them"
+                         if t0 < c0 else f"; they appeared {gap(t0 - c0)} after the first command")
+        out.append(("Credentials in clear", text + "."))
+    if exfil:
+        items = ", ".join(f"{x['f']['title']} ({_amount(x['f'])})" for x in exfil)
+        out.append(("Data taken out", f"possibly: {items} {_where(exfil)} ({_nums(exfil)})."))
+    if ids:
+        sigs = {}
+        for x in ids:
+            for sig, c in x["sigs"].items():
+                sigs[sig] = sigs.get(sig, 0) + c
+        out.append(("IDS alerts", "; ".join(f"{sig} ({c:,})" for sig, c in sorted(sigs.items(), key=lambda kv: -kv[1]))
+                    + f" ({_nums(ids)})."))
+    other = [x for x in steps if x not in cmds + creds + exfil + ids and x is not s]
+    if other:
+        by = {}
+        for x in other:
+            by.setdefault(x["f"]["title"], []).append(x)
+        out.append(("Other attack patterns", "; ".join(
+            f"{t} ({_plural(sum(x['f']['count'] for x in xs), 'event')}, {_nums(xs)})" for t, xs in by.items()) + "."))
+    unseen = [label for label, xs in (("commands run", cmds), ("credentials in clear", creds),
+                                      ("data taken out", exfil), ("IDS alerts", ids)) if not xs]
+    if unseen and steps:
+        out.append(("Not seen", ", ".join(unseen) + "."))
+    if context:
+        out.append(("Changes in the period", f"{_plural(len(context), 'source')} started or spiked; they are not "
+                                             f"attack patterns and are listed in the context table."))
+    return out
 
 
 def reached(entry):
@@ -316,29 +437,21 @@ def reached(entry):
     return sorted(seen.values(), key=lambda x: (x["f"]["t0"], x["n"]))
 
 
-def _how(link):
-    if link["kind"] == "indicator":
-        return f"via {', '.join(link['shared'])}, after step {link['step']['n']}"
-    return f"on the same host {', '.join(link['shared'])}, after step {link['step']['n']}"
-
-
 def _amount(f):
     if f["rule"] == "timeline.volume":
         return f"{f['count'] / 1e6:,.1f} MB"
-    return f"{f['count']:,} event{'s' if f['count'] != 1 else ''}"
+    return _plural(f["count"], "event")
 
 
-def phase_sentence(p):
-    titles = ", ".join(f"{s['n']} {s['f']['title']}" for s in p["steps"])
-    text = (f"{p['label']}" + (f" ({p['tech']})" if p["tech"] else "") + f": {when(p['t0'])} to {when(p['t1'])}; "
-            f"step{'s' if len(p['steps']) != 1 else ''} {titles}.")
-    if p["back"]:
-        b = p["back"][0]
-        how = "the shared " + ("indicator" if b["kind"] == "indicator" else "host") + " " + ", ".join(b["shared"])
-        text += f" Linked to {PHASE[b['step']['phase']][1].lower()} (step {b['step']['n']}) by {how}."
-    else:
-        text += " Placed by time; no shared host or indicator links it to an earlier phase."
-    return text
+def _phase(s):
+    label, tech = PHASE[s["phase"]][1], PHASE[s["phase"]][2]
+    return label + (f" ({tech})" if tech else "")
+
+
+def _shared(vals):
+    """The most specific shared indicator, and how many others; every one is in the indicators table."""
+    more = len(vals) - 1
+    return vals[0] + (f" and {_plural(more, 'other shared indicator')} (listed under indicators)" if more else "")
 
 
 def link_sentence(s):
@@ -346,18 +459,13 @@ def link_sentence(s):
     if lk is None:
         return "The first step found in the period."
     e = lk["step"]
-    ref = f"step {e['n']} ({e['f']['title']}, {e['f']['source']})"
+    ref = f"step {e['n']} ({e['f']['title']})"
     if lk["kind"] == "indicator":
-        return (f"{ref[0].upper()}{ref[1:]} most likely led to this step, {gap(lk['gap'])} later: both hold "
-                f"{', '.join(lk['shared'])}.")
+        return f"{ref[0].upper()}{ref[1:]} most likely led to this step, {gap(lk['gap'])} later: both hold " \
+               f"{_shared(lk['shared'])}."
     if lk["kind"] == "host":
         return f"Then, on the same host {', '.join(lk['shared'])}, {gap(lk['gap'])} after {ref}."
     return f"This followed {ref} by {gap(lk['gap'])}; no shared host or indicator was found."
-
-
-def _ind_text(s):
-    items = sorted(f"{typ} {v}" for typ, v in s["ents"])
-    return ", ".join(items) if items else "none beyond the investigated values"
 
 
 def scope(res, model):
@@ -366,7 +474,7 @@ def scope(res, model):
     out.append(("Period", f"{when(p0)} to {when(p1)}."))
     out.append(("Sources read", ", ".join(sorted(res.get("series") or {})) or "none"))
     crit = {}
-    for s in model["steps"]:
+    for s in model["steps"] + model["context"]:
         crit.setdefault(s["f"]["title"], s["f"]["criterion"])
     for t, c in sorted(crit.items()):
         out.append((f"Criterion: {t}", c))
@@ -375,6 +483,13 @@ def scope(res, model):
     out.append(("Confidence", "Links between steps are inferred from time order and shared indicators or hosts; "
                               "they are not proven. A matched pattern shows an attempt, not its success."))
     return out
+
+
+def actions(model):
+    acts = [(p["label"], p["action"]) for p in model["phases"]]
+    if model["context"]:
+        acts.append((PHASE["follow"][1], PHASE["follow"][3]))
+    return acts
 
 
 # ---------------------------------------------------------------- markdown
@@ -405,18 +520,25 @@ def _pattern_line(g, code, esc=str):
 
 
 def markdown(title, res, model):
-    L = [f"# {title}", "", "## Situation", "", situation(res, model), ""]
-    L += ["## Chain of phases", ""]
-    L += [f"{i}. {phase_sentence(p)}" for i, p in enumerate(model["phases"], 1)] or ["No phases."]
+    L = [f"# {title}", "", "## Summary", ""]
+    L += [f"- **{k}**: {v}" for k, v in summary(res, model)]
+    L += ["", "## Timeline", ""]
+    if model["steps"]:
+        L += ["| When | Step | Phase | What | Where | Amount |", "| --- | --- | --- | --- | --- | --- |"]
+        L += [f"| {when(s['f']['t0'])} | {s['n']} | {_cell(_phase(s))} | {_cell(s['f']['title'])} | "
+              f"{_cell(s['f']['source'])}, {_cell(_hosts_of(s))} | {_amount(s['f'])} |" for s in model["steps"]]
+    else:
+        L.append("No attack steps.")
     L += ["", "## Steps", ""]
     for s in model["steps"]:
         f = s["f"]
         L += [f"### Step {s['n']}: {f['title']} ({PHASE[s['phase']][1]})", "",
-              f"- when: {when(f['t0'])} to {when(f['t1'])}; {_amount(f)}",
+              f"- when: {_range(f['t0'], f['t1'])}; {_amount(f)}",
               f"- where: {f['source']}, {_hosts_of(s)}; {f['sev']} severity",
-              f"- link: {link_sentence(s)}",
-              f"- indicators: {_ind_text(s)}",
-              f"- detail: {mask(f.get('detail') or '')}", ""]
+              f"- link: {link_sentence(s)}"]
+        if not s["patterns"]:
+            L.append(f"- detail: {mask(f.get('detail') or '')}")
+        L.append("")
         if s["patterns"]:
             L += [f"Evidence: {_evidence_count(s)}", ""]
             for g in s["patterns"]:
@@ -424,7 +546,16 @@ def markdown(title, res, model):
                 if len(g["items"]) > 1:
                     L += [f"  - {c:,}x, first {when(t)}: {_code(p)}" for p, c, t in g["items"]]
             L.append("")
-    L += ["## Indicators", ""]
+    if not model["steps"]:
+        L += ["None.", ""]
+    L += ["## Context", ""]
+    if model["context"]:
+        L += ["| When | Ref | What | Source | Amount | Detail |", "| --- | --- | --- | --- | --- | --- |"]
+        L += [f"| {when(s['f']['t0'])} | {s['n']} | {_cell(s['f']['title'])} | {_cell(s['f']['source'])} | "
+              f"{_amount(s['f'])} | {_cell(mask(s['f'].get('detail') or ''))} |" for s in model["context"]]
+    else:
+        L.append("No new sources or spikes.")
+    L += ["", "## Indicators", ""]
     if model["indicators"]:
         L += ["| Type | Value | First | Last | Steps |", "| --- | --- | --- | --- | --- |"]
         for (typ, v), d in sorted(model["indicators"].items(), key=lambda kv: (min(kv[1]["ts"], default=0), kv[0])):
@@ -433,7 +564,7 @@ def markdown(title, res, model):
     else:
         L.append("None beyond the investigated values.")
     L += ["", "## Recommended actions", ""]
-    L += [f"- {p['label']}: {p['action']}" for p in model["phases"]] or ["- None: nothing was detected."]
+    L += [f"- {k}: {v}" for k, v in actions(model)] or ["- None: nothing was detected."]
     L += ["", "## Scope and limits", ""]
     L += [f"- {k}: {v}" for k, v in scope(res, model)]
     return "\n".join(L) + "\n"
@@ -442,7 +573,7 @@ def markdown(title, res, model):
 # ---------------------------------------------------------------- html
 CSS = """body{font:14px/1.5 system-ui,Segoe UI,Arial,sans-serif;color:#1d2430;max-width:1100px;margin:24px auto;padding:0 16px}
 h1{font-size:22px}h2{font-size:18px;border-bottom:2px solid #d6dbe3;padding-bottom:4px;margin-top:28px}
-h3{font-size:15px;margin:18px 0 4px}.sit{font-size:15px;background:#f3f5f8;border-left:4px solid #b4232a;padding:10px 14px}
+h3{font-size:15px;margin:18px 0 4px}.sit{font-size:15px;background:#f3f5f8;border-left:4px solid #b4232a;padding:10px 14px 10px 30px}
 .sev-high{color:#b4232a;font-weight:600}.sev-medium{color:#a35c00;font-weight:600}.sev-low{color:#4a5568}
 .step{border:1px solid #d6dbe3;border-radius:6px;padding:4px 14px 10px;margin:10px 0}.link{font-style:italic}
 code,pre{font:12px/1.4 Consolas,monospace;white-space:pre-wrap;word-break:break-all}
@@ -455,25 +586,33 @@ def _e(s):
     return html.escape(str(s), quote=True)
 
 
+def _row(cells, tag="td"):
+    return "<tr>" + "".join(f"<{tag}>{c}</{tag}>" for c in cells) + "</tr>"
+
+
 def render_html(title, res, model):
     H = ["<!DOCTYPE html>", '<html lang="en"><head><meta charset="utf-8">', f"<title>{_e(title)}</title>",
-         f"<style>{CSS}</style></head><body>", f"<h1>{_e(title)}</h1>",
-         "<h2>Situation</h2>", f'<p class="sit">{_e(situation(res, model))}</p>', "<h2>Chain of phases</h2>"]
-    if model["phases"]:
-        H.append("<ol>")
-        H += [f"<li>{_e(phase_sentence(p))}</li>" for p in model["phases"]]
-        H.append("</ol>")
+         f"<style>{CSS}</style></head><body>", f"<h1>{_e(title)}</h1>", "<h2>Summary</h2>", '<ul class="sit">']
+    H += [f"<li><b>{_e(k)}</b>: {_e(v)}</li>" for k, v in summary(res, model)]
+    H += ["</ul>", "<h2>Timeline</h2>"]
+    if model["steps"]:
+        H.append("<table>" + _row(["When", "Step", "Phase", "What", "Where", "Amount"], "th"))
+        H += [_row([_e(when(s["f"]["t0"])), f'<a href="#step-{s["n"]}">{s["n"]}</a>', _e(_phase(s)),
+                    _e(s["f"]["title"]), _e(f"{s['f']['source']}, {_hosts_of(s)}"), _e(_amount(s["f"]))])
+              for s in model["steps"]]
+        H.append("</table>")
     else:
-        H.append("<p>No phases.</p>")
+        H.append("<p>No attack steps.</p>")
     H.append("<h2>Steps</h2>")
     for s in model["steps"]:
         f = s["f"]
         H += [f'<div class="step" id="step-{s["n"]}">',
               f"<h3>Step {s['n']}: {_e(f['title'])} ({_e(PHASE[s['phase']][1])})</h3>",
-              f"<p>when: {_e(when(f['t0']))} to {_e(when(f['t1']))}; {_e(_amount(f))}<br>where: {_e(f['source'])}, {_e(_hosts_of(s))}; "
-              f'<span class="sev-{_e(f["sev"])}">{_e(f["sev"])} severity</span></p>',
-              f'<p class="link">{_e(link_sentence(s))}</p>',
-              f"<p>indicators: {_e(_ind_text(s))}<br>detail: {_e(mask(f.get('detail') or ''))}</p>"]
+              f"<p>when: {_e(_range(f['t0'], f['t1']))}; {_e(_amount(f))}<br>where: {_e(f['source'])}, "
+              f'{_e(_hosts_of(s))}; <span class="sev-{_e(f["sev"])}">{_e(f["sev"])} severity</span></p>',
+              f'<p class="link">{_e(link_sentence(s))}</p>']
+        if not s["patterns"]:
+            H.append(f"<p>detail: {_e(mask(f.get('detail') or ''))}</p>")
         if s["patterns"]:
             H.append(f"<details open><summary>Evidence: {_e(_evidence_count(s))}</summary><ul>")
             for g in s["patterns"]:
@@ -486,19 +625,28 @@ def render_html(title, res, model):
             H.append(f'</ul><p><a href="#events-{s["n"]}">The {len(s["events"]):,} whole event'
                      f'{"s" if len(s["events"]) != 1 else ""}</a></p></details>')
         H.append("</div>")
+    if not model["steps"]:
+        H.append("<p>None.</p>")
+    H.append("<h2>Context</h2>")
+    if model["context"]:
+        H.append("<table>" + _row(["When", "Ref", "What", "Source", "Amount", "Detail"], "th"))
+        H += [_row([_e(when(s["f"]["t0"])), _e(s["n"]), _e(s["f"]["title"]), _e(s["f"]["source"]),
+                    _e(_amount(s["f"])), _e(mask(s["f"].get("detail") or ""))]) for s in model["context"]]
+        H.append("</table>")
+    else:
+        H.append("<p>No new sources or spikes.</p>")
     H.append("<h2>Indicators</h2>")
     if model["indicators"]:
-        H.append("<table><tr><th>Type</th><th>Value</th><th>First</th><th>Last</th><th>Steps</th></tr>")
+        H.append("<table>" + _row(["Type", "Value", "First", "Last", "Steps"], "th"))
         for (typ, v), d in sorted(model["indicators"].items(), key=lambda kv: (min(kv[1]["ts"], default=0), kv[0])):
             stp = ", ".join(f'<a href="#step-{n}">{n}</a>' for n in d["steps"])
-            H.append(f"<tr><td>{_e(typ)}</td><td><code>{_e(v)}</code></td><td>{_e(when(min(d['ts'], default=None)))}"
-                     f"</td><td>{_e(when(max(d['ts'], default=None)))}</td><td>{stp}</td></tr>")
+            H.append(_row([_e(typ), f"<code>{_e(v)}</code>", _e(when(min(d["ts"], default=None))),
+                           _e(when(max(d["ts"], default=None))), stp]))
         H.append("</table>")
     else:
         H.append("<p>None beyond the investigated values.</p>")
     H.append("<h2>Recommended actions</h2><ul>")
-    H += [f"<li><b>{_e(p['label'])}</b>: {_e(p['action'])}</li>" for p in model["phases"]] or \
-        ["<li>None: nothing was detected.</li>"]
+    H += [f"<li><b>{_e(k)}</b>: {_e(v)}</li>" for k, v in actions(model)] or ["<li>None: nothing was detected.</li>"]
     H.append("</ul><h2>Scope and limits</h2><ul>")
     H += [f"<li><b>{_e(k)}</b>: {_e(v)}</li>" for k, v in scope(res, model)]
     H.append("</ul>")
@@ -527,8 +675,8 @@ class Incident(Analyzer):
     title = "Incident report"
     outputs = ("incident_report.html", "incident_report.md")
     labels = {"incident_report.html": "Open incident report", "incident_report.md": "Incident report (Markdown)"}
-    description = ("The anomalies told as an incident: situation, chain of phases, linked steps and their "
-                   "evidence, indicators and actions")
+    description = ("The anomalies told as an incident: a summary, a timeline, linked steps and their "
+                   "evidence, context, indicators and actions")
 
     def open(self, con):
         """Keeps nothing at pull time: it reads the anomalies analyzer's tables."""

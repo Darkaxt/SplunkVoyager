@@ -1,5 +1,44 @@
 # Release notes
 
+## Release 11.5 (2026-12-10): an incident report that answers first
+
+- **The report opens with a summary of answers.** One line each, only for what the detections show, each naming
+  its steps: how it started (the probable entry point, or the earliest sign), the commands run (with the most
+  common one), the credentials seen in clear (by name: a password field, an Authorization header, an access key ID,
+  a private key; and whether they appeared before or after the first command), data possibly taken out, the IDS
+  alerts by signature, other attack patterns, and one "not seen" line for what was looked for and not found. An
+  investigation that is not about an attack gets no empty answers.
+- **A timeline table replaces the chain of phases**: one row per step with its time, phase, what, where and amount.
+- **New sources and spikes are context, not steps.** They are listed in a table of their own, so the steps are the
+  attack only.
+- **A link names the most specific shared indicator** and counts the others ("and 31 other shared indicators");
+  every one of them is still in the indicators table with its steps.
+- **Less repetition.** A step no longer repeats its indicators, nor its detail when its evidence shows the
+  payloads; a single moment shows one time instead of "from 17:20 to 17:20". Digests are now version 6.
+
+### Do this after updating
+
+- Run **Incident report** again on the investigation.
+
+## Release 11.4 (2026-12-10): fixes from reading the first fed-back report
+
+- **A credential after an auth scheme is now masked.** `Authorization: Basic <credential>` and `Bearer <token>`
+  masked only the word Basic or Bearer and kept the credential, in the reports and in the digest. Now the scheme
+  stays and the credential is masked, wherever it appears.
+- **Path traversal no longer fires on Windows process paths.** `c:\windows\system32` counted anywhere, so every
+  Windows logon event naming a System32 process was a "path traversal". It now counts only in a request's path or
+  query value, or after `../`.
+- **Evidence followed by one long token keeps its context.** A match followed by text without spaces (JSON, a
+  comma-joined command) showed only the match; it now shows 40 characters after it.
+- **A web event whose match is outside the request line shows what matched.** A command in a POST body showed as
+  the request path ("/v1/chat/completions in the request"); it now shows the command.
+- **The digest's report keeps ordinary words.** Common words the entity map holds as values ("and", "event") and
+  Windows path segments ("Windows", "System32") are no longer replaced by placeholders. Digests are now version 5.
+
+### Do this after updating
+
+- Run **Anomalies** and **Incident report** again on the investigation: the path traversal detections change.
+
 ## Release 11.3 (2026-12-10): payloads first, and the report in the digest
 
 - **Each step's evidence starts with the payloads.** For a web request it is now the value of the parameter the
