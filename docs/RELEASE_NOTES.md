@@ -1,5 +1,20 @@
 # Release notes
 
+## Release 11.6 (2026-12-10): one activity told once, and where a command sat
+
+- **Steps that matched the same events say so.** When several rules match the same requests (an IDS alert on a
+  request that carries a command and a credential), the later step reads "12 of these events also matched step 13
+  (IDS alert)" instead of "most likely led to this step, 0 s later" with a list of addresses.
+- **A command carried by a request names that request.** A match outside a request's URL now reads "outside the URL
+  of POST /path", in the evidence and in the summary's commands line: a command in a request body was sent, not
+  necessarily run.
+- **Indicators held by the same steps share one row**, with all their values: hundreds of rows become a few dozen.
+  Digests are now version 7.
+
+### Do this after updating
+
+- Run **Incident report** again on the investigation.
+
 ## Release 11.5 (2026-12-10): an incident report that answers first
 
 - **The report opens with a summary of answers.** One line each, only for what the detections show, each naming

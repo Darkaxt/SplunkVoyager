@@ -94,8 +94,10 @@ def isolate(raw, rule):
             return mask(dpath), "in the path"
         if hit(unquote_plus(target)):
             return mask(unquote_plus(target)), "in the request"
-    # not a request, or the match is outside its request line (a body, another field): what matched
-    return excerpt(rules._text(raw), rule), ""
+    # not a request, or the match is outside its request line (a body, another field): what matched, and the request
+    # that carried it (a command carried by a request is not one that ran)
+    return excerpt(rules._text(raw), rule), (f"outside the URL of {m.group(0).split(' ', 1)[0]} {mask(dpath)}"
+                                             if m else "")
 
 
 def pattern(payload):
@@ -218,7 +220,7 @@ def build(res, seeds):
         for a in f.get("addresses") or []:
             if a.lower() not in seeds:
                 ents.setdefault(("ip", a), []).append(f["t0"])
-        s = {"f": f, "phase": phase_of(f), "hosts": sorted(hosts), "ents": ents, "sigs": sigs,
+        s = {"f": f, "phase": phase_of(f), "hits": set(f.get("hits") or []), "hosts": sorted(hosts), "ents": ents, "sigs": sigs,
              "payloads": len(payloads), "patterns": patterns(payloads),
              "events": sorted(events, key=lambda e: (e[0] is None, e[0] or 0)), "link": None, "led": []}
         # new sources and spikes are context: changes in the period, not attack patterns (owner, 2026-12-10:
@@ -238,11 +240,19 @@ def build(res, seeds):
         myhosts = {k[1] for k in s["ents"] if k[0] == "host"}
         earlier = [e for e in steps[:j] if e["f"]["t0"] is not None and e["f"]["t0"] <= t]
         link = None
+        # several rules can match the same events (an IDS alert on a request that carries a command): that is one
+        # activity seen twice, said as such rather than as one step leading to another
         for e in reversed(earlier):
-            shared = sorted(v for (typ, v) in mine & {k for k in e["ents"] if k[0] != "host"})
-            if shared:
-                link = {"kind": "indicator", "step": e, "shared": shared}
+            same = s["hits"] & e["hits"]
+            if same:
+                link = {"kind": "same", "step": e, "shared": [], "events": len(same)}
                 break
+        if link is None:
+            for e in reversed(earlier):
+                shared = sorted(v for (typ, v) in mine & {k for k in e["ents"] if k[0] != "host"})
+                if shared:
+                    link = {"kind": "indicator", "step": e, "shared": shared}
+                    break
         if link is None:
             for e in reversed(earlier):
                 shared = sorted(myhosts & {k[1] for k in e["ents"] if k[0] == "host"})
@@ -325,7 +335,8 @@ def _top(steps):
     g = gs[0]
     text = g["items"][0][0] if len(g["items"]) == 1 else g["pattern"]
     more = len(gs) - 1
-    return f"; {'most common ' if more else ''}\"{text}\"" + (f" and {_plural(more, 'other pattern')}" if more else "")
+    return (f"; {'most common ' if more else ''}\"{text}\"" + (f" {g['where']}" if g["where"] else "")
+            + (f" and {_plural(more, 'other pattern')}" if more else ""))
 
 
 def _plural(n, word):
@@ -373,8 +384,7 @@ def summary(res, model):
         text = f"{f['title']} {_where([s])} at {when(f['t0'])} (step {s['n']}), in {f['source']}"
         if model["entry"]:
             n = len(reached(s))
-            text += (f", is the probable entry point: {_plural(n, 'later step')} link back to it by a shared host "
-                     f"or indicator.")
+            text += f", is the probable entry point: {_plural(n, 'later step')} link back to it."
         else:
             text += ", is the earliest sign of attack; no later step links to it, so the order rests on time alone."
         out.append(("How it started", text))
@@ -460,6 +470,8 @@ def link_sentence(s):
         return "The first step found in the period."
     e = lk["step"]
     ref = f"step {e['n']} ({e['f']['title']})"
+    if lk["kind"] == "same":
+        return f"{lk['events']:,} of these events also matched {ref}."
     if lk["kind"] == "indicator":
         return f"{ref[0].upper()}{ref[1:]} most likely led to this step, {gap(lk['gap'])} later: both hold " \
                f"{_shared(lk['shared'])}."
@@ -483,6 +495,20 @@ def scope(res, model):
     out.append(("Confidence", "Links between steps are inferred from time order and shared indicators or hosts; "
                               "they are not proven. A matched pattern shows an attempt, not its success."))
     return out
+
+
+def indicator_groups(indicators):
+    """Indicators grouped by the steps that hold them and their type: [(steps, type, first, last, values)], in time
+    order. Every value is kept; values held by the same steps are one row (they tell the same thing)."""
+    groups = {}
+    for (typ, v), d in indicators.items():
+        g = groups.setdefault((tuple(d["steps"]), typ), [None, None, []])
+        for t in d["ts"]:
+            g[0] = t if g[0] is None or t < g[0] else g[0]
+            g[1] = t if g[1] is None or t > g[1] else g[1]
+        g[2].append(v)
+    rows = [(steps, typ, a, b, sorted(vs, key=_natural)) for (steps, typ), (a, b, vs) in groups.items()]
+    return sorted(rows, key=lambda r: (r[2] is None, r[2] or 0, r[0], r[1]))
 
 
 def actions(model):
@@ -557,10 +583,10 @@ def markdown(title, res, model):
         L.append("No new sources or spikes.")
     L += ["", "## Indicators", ""]
     if model["indicators"]:
-        L += ["| Type | Value | First | Last | Steps |", "| --- | --- | --- | --- | --- |"]
-        for (typ, v), d in sorted(model["indicators"].items(), key=lambda kv: (min(kv[1]["ts"], default=0), kv[0])):
-            L.append(f"| {typ} | {_cell(v)} | {when(min(d['ts'], default=None))} | "
-                     f"{when(max(d['ts'], default=None))} | {', '.join(map(str, d['steps']))} |")
+        L += ["| Steps | Type | First | Last | Values |", "| --- | --- | --- | --- | --- |"]
+        for steps, typ, a, b, vs in indicator_groups(model["indicators"]):
+            L.append(f"| {', '.join(map(str, steps))} | {typ} | {when(a)} | {when(b)} | "
+                     f"{_cell(', '.join(vs))} |")
     else:
         L.append("None beyond the investigated values.")
     L += ["", "## Recommended actions", ""]
@@ -637,11 +663,10 @@ def render_html(title, res, model):
         H.append("<p>No new sources or spikes.</p>")
     H.append("<h2>Indicators</h2>")
     if model["indicators"]:
-        H.append("<table>" + _row(["Type", "Value", "First", "Last", "Steps"], "th"))
-        for (typ, v), d in sorted(model["indicators"].items(), key=lambda kv: (min(kv[1]["ts"], default=0), kv[0])):
-            stp = ", ".join(f'<a href="#step-{n}">{n}</a>' for n in d["steps"])
-            H.append(_row([_e(typ), f"<code>{_e(v)}</code>", _e(when(min(d["ts"], default=None))),
-                           _e(when(max(d["ts"], default=None))), stp]))
+        H.append("<table>" + _row(["Steps", "Type", "First", "Last", "Values"], "th"))
+        for steps, typ, a, b, vs in indicator_groups(model["indicators"]):
+            stp = ", ".join(f'<a href="#step-{n}">{n}</a>' for n in steps)
+            H.append(_row([stp, _e(typ), _e(when(a)), _e(when(b)), ", ".join(f"<code>{_e(v)}</code>" for v in vs)]))
         H.append("</table>")
     else:
         H.append("<p>None beyond the investigated values.</p>")
