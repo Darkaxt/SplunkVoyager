@@ -1,5 +1,16 @@
 # Release notes
 
+## Release 11.18 (2026-12-10): no accounts or hosts made of words or path pieces
+
+- **Prose about a user names no account**: "the user has two files" gave the accounts has, and, profile. Only an
+  upper-case `USER name` (an FTP login) counts now; `user=`, `login=` and similar fields are unchanged.
+- **A path names no host unless it starts a share path**: pieces of JSON-escaped paths (`C:\\Windows\\...`,
+  `a\\nt\\x`) gave the hosts windows, nt, 10. A share path (`\\server\share`, escaped or not) still names its
+  server.
+- **A value with no letter or digit is not an account** (a run of backslashes was one).
+- Fewer junk indicators also means fewer false links between steps ("both hold has").
+- Investigation digest version 18.
+
 ## Release 11.17 (2026-12-10): a command that ran is not called an injection
 
 - **A command step whose evidence is only process records is titled "Shell command"**, not "Command injection":
