@@ -1,0 +1,5 @@
+{"Time": "2026-12-09T10:00:00Z", "EventCategory": "LOGIN", "MessageId": "L1", "Description": "Login succeeded", "RemoteAddr": "203.0.113.7", "ProxyAddr": "198.51.100.2", "UserAgent": "Mozilla/5.0 (X11; Linux x86_64)", "Uid": "u1001", "Email": "jdoe@example.org", "ServiceUrl": "https://sso.example.org/app"}
+{"time": "2026-12-09T10:00:05Z", "actionType": "PASSWORD_RESET", "sourceIp": "2001:db8::5", "login": "asmith", "details": "Reset requested by the account owner"}
+{"Time": "2026-12-09T10:00:09Z", "Category": "LOGIN_FAILED", "Description": "Invalid password", "ClientAddress": "192.0.2.77", "ProxyAddr": "198.51.100.2", "attemptedUsername": "guess@example.org", "UserAgent": "curl/8.0"}
+{"Time": "2026-12-09T10:00:12Z", "EventCategory": "LOGIN", "Description": "Login started", "RemoteAddr": "203.0.113.8", "login_request": "req-7f3a91c2"}
+{"Time": "2026-12-09T10:00:15Z", "EventCategory": "LOGOUT", "RemoteAddr": "203.0.113.9", "Uid": "u2002"}

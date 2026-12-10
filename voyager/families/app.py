@@ -158,11 +158,11 @@ class App(Family):
         '[\\"\']type[\\"\']\\s*:\\s*[\\"\'](?:request|response)[\\"\']',
         '\\t(?:Medium|High|Unexpected|Monitorable|Verbose|VerboseEx|Critical)\\s*\\t',
         '\\btablename=\\"[^\\"]+\\".*\\bfieldname=\\"|\\bfieldname=\\"[^\\"]+\\".*\\btablename=\\"',
-        # a file access audit: an event word and a client address, either order
-        '(?i)\\w*(?:event|operation|action)(?:_?type|_?name)?\\"\\s*:\\s*\\"[A-Za-z][\\w.-]*\\".*\\"\\w*client\\w*\\"\\s*:\\s*\\"\\d',
-        '(?i)\\"\\w*client\\w*\\"\\s*:\\s*\\"\\d.*\\w*(?:event|operation|action)(?:_?type|_?name)?\\"\\s*:\\s*\\"[A-Za-z]',
+        # a file access or sign-in audit: an event word and a peer address, either order
+        '(?i)\\w*(?:event|operation|action|category)(?:_?type|_?name)?\\"\\s*:\\s*\\"[A-Za-z][\\w.-]*\\".*\\"\\w*(?:client|remote|source|src)\\w*\\"\\s*:\\s*\\"[0-9a-f:]',
+        '(?i)\\"\\w*(?:client|remote|source|src)\\w*\\"\\s*:\\s*\\"[0-9a-f:].*\\w*(?:event|operation|action|category)(?:_?type|_?name)?\\"\\s*:\\s*\\"[A-Za-z]',
     )
-    version = 3
+    version = 4
     fields = ("time", "level", "thread", "component", "message", "user", "client_ip", "url", "session", "error",
               "action", "object")
     aliases = {
@@ -332,8 +332,10 @@ def _json_audit(raw):
         return got
     if '"class_uid"' in raw and '"operation"' in raw:
         return _cloud_api(raw)
-    if "\\\\" in raw:                                       # a JSON-escaped backslash: maybe a Windows path
-        return _file_audit(raw)
+    if "\\\\" in raw and (got := _file_audit(raw)):         # a JSON-escaped backslash: maybe a Windows path
+        return got
+    if _ADDR_HINT.search(raw):
+        return _sign_in(raw)
     return ()
 
 
@@ -372,6 +374,60 @@ def _file_audit(raw):
             got["user"] = v
     if not ("action" in got and "object" in got and "client_ip" in got):
         return ()
+    return tuple(("audit record", k, v) for k, v in got.items())
+
+
+_ADDR_HINT = re.compile(r'(?i)"\w*(?:remote|client|source|src)\w*"\s*:\s*"[0-9a-f:.]{3,}"')
+_SIGN_IN_EVENT = re.compile(r"(?:event|operation|action|category)(?:_?type|_?name)?$", re.I)
+_PEER_KEY = re.compile(r"remote|client|source|src", re.I)
+_USER_KEYS = (re.compile(r"user(?!_?agent)", re.I), re.compile(r"e-?mail", re.I),
+              re.compile(r"(?:login|account)(?:_?name)?$", re.I), re.compile(r"^uid$", re.I))   # not a login request id
+_DESCRIPTION_KEY = re.compile(r"description|message$|details?$|reason$", re.I)   # not a message id
+_FAILED = re.compile(r"fail|denied|invalid|reject|locked|error", re.I)
+
+
+@lru_cache(maxsize=8)
+def _sign_in(raw):
+    """A sign-in or account service's audit as one flat JSON record, whatever its key names: the event word (a key
+    ending in event, operation, action or category), the peer address (an address under a remote, client or source
+    key, so not a proxy's), the user (a user key that is not a user agent, else an e-mail, else a login or account
+    name, else a uid), the description and the URL. Read only with the event, the address and the user or a
+    description (an attempt before anyone typed a name is still a sign-in record). A failure word in the event or the description is the error, so a failed attempt is not taken as a log-on."""
+    try:
+        ev = json.loads(raw)
+    except ValueError:
+        return ()
+    if not isinstance(ev, dict):
+        return ()
+    got, users = {}, {}
+    for k, v in ev.items():
+        if not isinstance(v, str) or not v.strip() or v.strip().lower() in SKIP:
+            continue
+        if "action" not in got and _SIGN_IN_EVENT.search(k) and _EVENT_WORD.fullmatch(v):
+            got["action"] = v
+        elif "client_ip" not in got and _PEER_KEY.search(k):
+            try:
+                ip_address(v)
+            except ValueError:
+                continue
+            got["client_ip"] = v
+        elif "message" not in got and _DESCRIPTION_KEY.search(k):
+            got["message"] = v
+        elif "url" not in got and k.lower().endswith("url"):
+            got["url"] = v
+        else:
+            for rank, rx in enumerate(_USER_KEYS):
+                if rx.search(k):
+                    users.setdefault(rank, v)
+                    break
+    if users:
+        got["user"] = users[min(users)]
+    if not ("action" in got and "client_ip" in got and ("user" in got or "message" in got)):
+        return ()
+    for k in ("action", "message"):
+        if k in got and _FAILED.search(got[k]):
+            got["error"] = got[k]
+            break
     return tuple(("audit record", k, v) for k, v in got.items())
 
 

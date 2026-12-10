@@ -214,6 +214,32 @@ class AppTest(unittest.TestCase):
             with self.subTest(raw=raw):
                 self.assertFalse(app.recognised(self.parse(raw)))
 
+    def test_sign_in_audit_records(self):
+        # A sign-in service's audit as flat JSON (shapes source, 2026-12-10): the event word under a key ending in
+        # event, operation, action or category, the address under a remote, client or source key (not a proxy's), the
+        # user under a user, e-mail, login or account key (not a user agent), whatever the key names.
+        self.check_fixture("app_sign_in_audit.log", [
+            dict(action="LOGIN", client_ip="203.0.113.7", user="jdoe@example.org", message="Login succeeded",
+                 url="https://sso.example.org/app", error=None, level=None),
+            dict(action="PASSWORD_RESET", client_ip="2001:db8::5", user="asmith",
+                 message="Reset requested by the account owner"),
+            dict(action="LOGIN_FAILED", client_ip="192.0.2.77", user="guess@example.org", error="LOGIN_FAILED"),
+            dict(action="LOGIN", client_ip="203.0.113.8", user=None, message="Login started"),   # a request id, no user
+            dict(action="LOGOUT", client_ip="203.0.113.9", user="u2002"),                        # a user id key
+        ])
+        app = families.get("app")
+        rows = events("app_sign_in_audit.log")
+        self.assertEqual(app.facts(self.parse(rows[0]["_raw"])),
+                         [("ip", "203.0.113.7", "logged-on-as", "account", "jdoe@example.org")])
+        self.assertEqual(app.facts(self.parse(rows[2]["_raw"])), [])          # a failed attempt is not a log-on
+        for raw in ('{"EventCategory": "LOGIN", "RemoteAddr": "203.0.113.7"}',           # no user, no description
+                    '{"RemoteAddr": "203.0.113.7", "Email": "a@example.org"}',                   # no event word
+                    '{"EventCategory": "LOGIN", "ProxyAddr": "198.51.100.2", "Email": "a@example.org"}',  # proxy only
+                    '{"EventCategory": "LOGIN", "RemoteAddr": "host-1", "Email": "a@example.org"}',  # not an address
+                    '{"EventCategory": "LOGIN", "RemoteAddr": "203.0.113.7", "UserAgent": "curl/8.0"}'):  # agent
+            with self.subTest(raw=raw):
+                self.assertFalse(app.recognised(self.parse(raw)))
+
     def test_audit_lookalikes_are_not_read(self):
         for raw in ('{"type":"request","request":{"path":"x"}}', '{"type":"response","auth":{"display_name":"x"}}',
                     "ACTION :[3] 'abc'", "x\ty\tz\tw\tv\tu\tMedium\tmsg\tid"):
