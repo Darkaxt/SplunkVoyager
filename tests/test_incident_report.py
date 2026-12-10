@@ -356,11 +356,11 @@ class EvidenceTextTest(unittest.TestCase):
         self.assertIn("python3 -V [2] /usr/bin/perl -e 1 - next", out)
 
     def test_escaping_backslashes_read_as_one(self):
-        # field digest v12: a JSON body inside a JSON event showed "-u, net1\\\\\\\\\\\\\\\\jdoe:****"
+        # field digest v12: a JSON body inside a JSON event showed "-u, corp\\\\\\\\\\\\\\\\jdoe:****"
         from voyager.analyzers import incident
-        out = incident.excerpt('{"m":"curl, -u, net1' + "\\" * 16 + 'jdoe:S3cretPass1, https://example.org/"}',
+        out = incident.excerpt('{"m":"curl, -u, corp' + "\\" * 16 + 'jdoe:S3cretPass1, https://example.org/"}',
                                "leak.secret")
-        self.assertIn("-u, net1\\jdoe:****", out)
+        self.assertIn("-u, corp\\jdoe:****", out)
 
     def test_windows_paths_keep_their_backslashes(self):
         from voyager.analyzers import incident

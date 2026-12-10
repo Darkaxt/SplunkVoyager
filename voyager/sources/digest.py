@@ -111,8 +111,9 @@ class _Masker:
             if h and h.lower() in low_text and h.lower() not in repl:
                 repl[h.lower()] = self.placeholder("host", h.lower())
                 soft.add(h.lower())
+        words = _report_words()                  # "user:password" in a criterion is prose (field digest v12)
         for typ, val in sorted(pg.extract(pg.redact(text))):
-            if val.lower() not in repl:
+            if val.lower() not in repl and val.lower() not in words:
                 repl[val.lower()] = self.placeholder(typ, val.lower())
                 soft.discard(val.lower())
         if not repl:

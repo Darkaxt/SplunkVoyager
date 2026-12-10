@@ -200,6 +200,12 @@ class MaskerTest(unittest.TestCase):
                                              "the source has fewer; password, pass, pwd; a process path in a Windows "
                                              "event"]), {"alice": "user"})
 
+    def test_the_reports_own_words_are_not_extracted_as_entities(self):
+        # field digest v12: the credential criterion read "a user:{ACCOUNT_130} given to a command's -u option"
+        text = "a user:password given to a command's -u or --user option, by user:alice9"
+        self.assertEqual(self.masker().values(text), "a user:password given to a command's -u or --user option, by "
+                                                     "user:{ACCOUNT_1}")
+
     def test_a_windows_path_segment_is_not_a_host(self):
         out = self.masker().values("C:\\Windows\\System32\\lsass.exe on windows", known={"windows": "host"})
         self.assertEqual(out, "C:\\Windows\\System32\\lsass.exe on {HOST_1}")

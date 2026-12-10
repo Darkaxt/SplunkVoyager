@@ -1793,3 +1793,6 @@ The first field digest from 11.12 code (Voyager 11.12, #153 digest v12) read as 
   (RED; GREEN).
 Ruling: the report's own words are not looked for in the digest's incident report part only. Cost if wrong: a value
 of the case spelled exactly like a report word ("first", "sent") is shown there as that word.
+- The credential criterion in the digest's scope read "a user:{ACCOUNT_130} given to a command's -u option": the
+  generic extractor read the report's own "user:password" as an account. `test_the_reports_own_words_are_not_
+  extracted_as_entities` (RED; GREEN).
