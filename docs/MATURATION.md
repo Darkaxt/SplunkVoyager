@@ -1643,3 +1643,17 @@ Ruling: same events outrank shared indicators as a link. Cost if wrong: a step t
 told as the same activity; its indicators are still in the table.
 Ruling: grouped indicator rows give the group's first and last time, not each value's. Cost if wrong: a value's own
 times need its steps' evidence.
+
+### Release 11.7 evidence
+
+A real report's evidence carried JSON escapes (a literal backslash-n between two commands), which read as noise.
+`excerpt()` reads one or more backslashes before n, r or t as a space unless a lowercase letter or digit follows.
+`test_escaped_line_breaks_read_as_spaces` (RED, then GREEN); `test_windows_paths_keep_their_backslashes` guards
+`C:
+ew	ools
+1` (passes before and after).
+
+Ruling: an escape followed by a lowercase letter or digit is kept, so `C:
+ew` stays a path. Cost if wrong: an
+escaped break before a lowercase word stays visible as `
+`.
