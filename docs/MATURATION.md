@@ -595,7 +595,7 @@ forest to the trees, adding abstraction layers that explain the chain of events,
   under each step, every distinct payload (URL-decoded; the request or command, or the IDS signature with its
   addresses) with its count and first time, and in the HTML its events. New sources and spikes are **context**
   (changes in the period, not attack patterns): a table of their own, not steps.
-- **I3** Links state their evidence. A later step "most likely led to" from an earlier one only when both hold the
+- **I3** Links state their evidence. Steps that matched the same events (several rules on one request) say so ("N of these events also matched step k", revised 2026-12-10, Release 11.6). Otherwise a later step "most likely led to" from an earlier one only when both hold the
   same indicator (address, domain, URL, account or email) other than the investigated values; "then, on the same
   host" when they share only a host; otherwise "followed by", with the time between. The probable entry point is
   the earliest probing, access, execution or persistence step that a later step links to by indicator or host; when
@@ -603,7 +603,7 @@ forest to the trees, adding abstraction layers that explain the chain of events,
 - **I4** Credentials in clear and private key material are masked everywhere in the report (the key or name and
   the separator stay).
 - **I5** Indicators (every address, domain, URL, account, email and host of the attack steps' events, other than the
-  investigated values, with first and last time and the steps that hold it), recommended actions for the phases
+  investigated values, with first and last time and the steps that hold it; since Release 11.6 one row per group of values held by the same steps, every value kept), recommended actions for the phases
   found, and scope and limits (period, sources read, each criterion used, notes of the anomalies analysis, and that
   links are inferred from time and shared indicators, not proven).
 - **I6** Nothing is capped (N): every detection, payload and indicator is in both files.
@@ -1622,3 +1622,24 @@ credentials, data taken out and IDS alerts when some attack step exists. Cost if
 "not looked for"; the scope lists each criterion used.
 Ruling: "data taken out" says "possibly": a dump tool or a volume spike shows an attempt or a transfer, not what
 left. Cost if wrong: understatement, which the steps correct.
+
+### Release 11.6 evidence
+
+Reading the #153 v4 report (real data) again with 11.4 and 11.5 in mind: steps 13-16 (IDS alert, command
+injection, upload tool, credential in clear) were the same requests matched by four rules, told as each leading to
+the next "0 s later" with dozens of shared addresses; the commands sat in POST bodies to an API, and since 11.4 the
+evidence no longer named the request that carried them; the indicators table had 665 rows, 261 held by the same two
+steps.
+
+- `build()`: a step whose events also matched an earlier step links to it as "same" ("N of these events also
+  matched step k"), before indicator, host and time links. `SameEventsTest` (RED, then GREEN).
+- `isolate()`: a match outside a request's URL says "outside the URL of METHOD path"; the summary's most common
+  command carries where it sat. `test_a_match_outside_the_request_line_is_not_the_request`,
+  `test_summary_shows_the_command_that_ran` (RED, then GREEN).
+- `indicator_groups()`: one row per (steps, type) with every value. `IndicatorGroupsTest` and the md row check (RED,
+  then GREEN). Digest version 7.
+
+Ruling: same events outrank shared indicators as a link. Cost if wrong: a step that also had an earlier cause is
+told as the same activity; its indicators are still in the table.
+Ruling: grouped indicator rows give the group's first and last time, not each value's. Cost if wrong: a value's own
+times need its steps' evidence.
