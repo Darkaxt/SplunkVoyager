@@ -1,5 +1,14 @@
 # Release notes
 
+## Release 11.10 (2026-12-10): sign-in audits are read
+
+- **A sign-in service's audit records are read.** Flat JSON records with an event word (under a key ending in event,
+  operation, action or category), the peer address (under a remote, client or source key, never a proxy's) and the
+  user (a user key that is not a user agent, an e-mail, a login or account name, or a uid) or a description are read
+  by the app family, whatever the key names. A successful sign-in links the address to the account; a failed one
+  (a failure word in the event or description) does not. The app parser is now version 4, so profiled sources are
+  read again.
+
 ## Release 11.9 (2026-12-10): alerts in their phase, and no repeated times
 
 - **An IDS alert sits in the phase its signature describes.** A web shell command reads as Persistence, a runtime
