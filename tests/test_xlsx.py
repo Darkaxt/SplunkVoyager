@@ -169,6 +169,14 @@ class InvestigationFilesTest(unittest.TestCase):
         r.close()
         self.assertEqual(self.c.get("/inv/new/files/entities/auth_events.jsonl").status_code, 404)
 
+    def test_route_serves_the_markdown_report(self):
+        # Release 11: the incident report's Markdown copy, for tickets, downloads
+        (self.root / "new" / "entities" / "incident_report.md").write_text("# Report", encoding="utf-8")
+        r = self.c.get("/inv/new/files/entities/incident_report.md")
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("attachment", r.headers.get("Content-Disposition", ""))
+        r.close()
+
     def test_removing_values_removes_new_and_old_files(self):
         for slug in ("rm-new", "rm-old"):
             self.wb.delete_entities(slug, ["x"])
