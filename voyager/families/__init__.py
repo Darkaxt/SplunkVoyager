@@ -22,7 +22,8 @@ THRESHOLD = 0.5
 MAX_EVENTS = 10_000                      # events per profile the parsers read (C: cost at scale), stated in reports
 _ORDER = {f.name: i for i, f in enumerate(FAMILIES)}   # a tie goes to the family listed first
 SIGNATURE_EARLIEST = "-24h"               # V11: the window the signature search counts over
-SIGNATURE_WINDOW = "last 24 hours"
+SIGNATURE_EVENTS = 100000                 # Release 10.2: the newest events of the window, so Splunk stops early
+SIGNATURE_WINDOW = f"newest {SIGNATURE_EVENTS:,} events of the last 24 hours"
 _BINDING = re.compile(r"^(st-[0-9a-f]{10})=([a-z]+)$")
 
 
@@ -101,11 +102,13 @@ def recognises(event: dict, family: str | None = None):
 
 def signature_spl(sourcetype) -> str:
     """V11: one stats-only search over the window: the source's events and, per family, how many its signature
-    selects. Nothing but one row of counts comes back, so the search disk stays small."""
+    selects. Nothing but one row of counts comes back, so the search disk stays small. Release 10.2: over the
+    newest SIGNATURE_EVENTS events only, so Splunk stops early on big sources (the whole day ran for hours)."""
     evals = ", ".join(f"sig_{f.name}=if(" + " OR ".join(f"match(_raw, {spl_quote(r)})" for r in f.signature)
                       + ", 1, 0)" for f in FAMILIES)
     sums = ", ".join(f"sum(sig_{f.name}) AS {f.name}" for f in FAMILIES)
-    return (f"index=* sourcetype={spl_quote(sourcetype)} earliest={SIGNATURE_EARLIEST} latest=now | eval {evals} "
+    return (f"index=* sourcetype={spl_quote(sourcetype)} earliest={SIGNATURE_EARLIEST} latest=now "
+            f"| head {SIGNATURE_EVENTS} | eval {evals} "
             f"| stats count AS events, {sums}")
 
 

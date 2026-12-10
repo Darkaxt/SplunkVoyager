@@ -1,5 +1,21 @@
 # Release notes
 
+## Release 10.2 (2026-12-10): the source profiler finishes again
+
+- **Fixed: the source profiler had stopped making progress** since Release 9.1. Its per-source family count ran
+  every family's signature over all of a source's events of the last 24 hours, which on the biggest sources took
+  close to an hour each, and those came first. It now counts over the newest 100,000 events of the last 24 hours,
+  and the report says so.
+- **Blocked reports are made again first.** The rows the Sources page shows as "blocked" (reports from before the
+  leak check withheld single lines) are rebuilt at the start of the next profiler run and posted normally.
+- **The hourly beacon lists each job process**: what it runs (the job's kind, never its folder or arguments), its
+  CPU, memory and age. In Task Manager the jobs show under run.py, so this tells which one is busy.
+
+### Do this after updating
+
+Nothing. The update restarts the app and the profiler starts over with the blocked sources; you don't need to
+discard them.
+
 ## Release 10.1 (2026-12-10): the app no longer grows busier the longer it runs
 
 - **Fixed: the app's CPU use grew hour after hour** until it took most of the machine. Every time a Splunk tab
