@@ -147,6 +147,17 @@ class WithholdTest(unittest.TestCase):
         self.assertIn("(withheld)", out)
         self.assertIn("1 line withheld (samples)", out[-1])
 
+    def test_the_incident_reports_own_words_are_not_withheld(self):
+        # field digest v12: the summary's Commands and Credentials lines were withheld; the report's own words stay
+        # prose when the case holds a value spelled like one (as _known keeps them), so they are no leak either
+        line = "1 event was sent in a request, not shown to have run"
+        out = digest.withhold(["### Incident report", line, "a line with secretvalue9 in it", "### Samples", line],
+                              {"sent", "secretvalue9"}, set())
+        self.assertEqual(out[1], line)
+        self.assertEqual(out[2], "(withheld)")                # a value of the case still is
+        self.assertEqual(out[4], "(withheld)")                # and the samples are the case's own text
+        self.assertIn("2 lines withheld (incident report, samples)", out[-1])
+
 
 class MaskerTest(unittest.TestCase):
     """Release 10.2 (field digest of 12 MB): a short value was replaced inside every longer word and inside encoded
@@ -188,6 +199,12 @@ class MaskerTest(unittest.TestCase):
         self.assertEqual(digest._known(con, ["which may have used them; most common, by alice",
                                              "the source has fewer; password, pass, pwd; a process path in a Windows "
                                              "event"]), {"alice": "user"})
+
+    def test_the_reports_own_words_are_not_extracted_as_entities(self):
+        # field digest v12: the credential criterion read "a user:{ACCOUNT_130} given to a command's -u option"
+        text = "a user:password given to a command's -u or --user option, by user:alice9"
+        self.assertEqual(self.masker().values(text), "a user:password given to a command's -u or --user option, by "
+                                                     "user:{ACCOUNT_1}")
 
     def test_a_windows_path_segment_is_not_a_host(self):
         out = self.masker().values("C:\\Windows\\System32\\lsass.exe on windows", known={"windows": "host"})

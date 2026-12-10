@@ -18,7 +18,7 @@ from voyager import families
 from voyager.sources.anonymise import ValueSet, _checked_names, _found, key_ok
 from voyager.sources.shape import KEEP_CLOSE, KEEP_OPEN, keywords, normalize, pieces, segments, token
 
-VERSION = 13                                      # Release 11.13: summary pairs what with where
+VERSION = 14                                      # Release 11.14: report words not withheld
 
 
 def _rules_version() -> str:
@@ -35,9 +35,11 @@ def versions() -> dict:
 def withhold(lines: list, values, names: set, own=()) -> list:
     """F2: each line still holding a value or a name becomes "(withheld)"; a closing line says how many, where.
     `own`: texts of this program (rule titles and criteria), left out of the check: a sourcetype named like a
-    word of them is no reason to hide them."""
+    word of them is no reason to hide them. In the incident report the report's own words are prose, as `_known`
+    keeps them: field digest v12 withheld its Commands and Credentials lines for one of them."""
     nms = _checked_names(names)
     own = sorted({t for t in own if t}, key=len, reverse=True)
+    words = _report_words()
     out, where, part = [], Counter(), "header"
     for line in lines:
         if line.startswith("### "):
@@ -45,7 +47,7 @@ def withhold(lines: list, values, names: set, own=()) -> list:
         checked = line
         for t in own:
             checked = checked.replace(t, " ")
-        if checked.strip() and _found(checked, values, nms):
+        if checked.strip() and _found(checked, values, nms, words if part == "incident report" else frozenset()):
             where[part] += 1
             line = "(withheld)"
         out.append(line)
@@ -109,8 +111,9 @@ class _Masker:
             if h and h.lower() in low_text and h.lower() not in repl:
                 repl[h.lower()] = self.placeholder("host", h.lower())
                 soft.add(h.lower())
+        words = _report_words()                  # "user:password" in a criterion is prose (field digest v12)
         for typ, val in sorted(pg.extract(pg.redact(text))):
-            if val.lower() not in repl:
+            if val.lower() not in repl and val.lower() not in words:
                 repl[val.lower()] = self.placeholder(typ, val.lower())
                 soft.discard(val.lower())
         if not repl:

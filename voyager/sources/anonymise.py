@@ -413,9 +413,10 @@ def _vocabulary(c: str) -> bool:
     return all(w in TEMPLATE_WORDS or w in keywords() for w in _LETTERS.findall(c))
 
 
-def _found(body: str, vals, nms: set) -> list[str]:
-    """`vals`: lowercased values (a set or a ValueSet); `nms`: from `_checked_names`."""
-    cands = {c for c in _candidates(body) if not c.isdigit() and not _vocabulary(c)}
+def _found(body: str, vals, nms: set, prose=frozenset()) -> list[str]:
+    """`vals`: lowercased values (a set or a ValueSet); `nms`: from `_checked_names`; `prose`: lowercased words the
+    body's writer writes itself, not looked for."""
+    cands = {c for c in _candidates(body) if not c.isdigit() and not _vocabulary(c) and c not in prose}
     hits = vals.hits(cands) if isinstance(vals, ValueSet) else (c for c in cands if c in vals)
     found = []
     if any(c not in TEMPLATE_WORDS and not _generic(c) for c in hits):

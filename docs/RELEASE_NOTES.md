@@ -1,5 +1,15 @@
 # Release notes
 
+## Release 11.14 (2026-12-10): the summary's answers reach the digest
+
+- **The digest no longer withholds the summary's Commands and Credentials lines** for a word the report writes
+  itself that a value of the case is spelled like; values of the case are still withheld.
+- **IDS alerts are not counted as commands**; they keep their own line in the summary.
+- **An upload match stops at a line break escaped in a JSON body**, not only at a real one.
+- **Evidence shows one backslash where nested JSON escaped it many times.**
+- The digest no longer reads the report's own words as entities ("user:password" in a criterion became an account).
+- Investigation digest version 14.
+
 ## Release 11.13 (2026-12-10): the summary pairs what with where
 
 - **Credentials in clear names each kind with its own hosts**: "db_password on web-01, private key on db-01", not

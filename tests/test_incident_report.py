@@ -355,6 +355,13 @@ class EvidenceTextTest(unittest.TestCase):
         out = incident.excerpt('{"m":"x; python3 -V\\n[2] /usr/bin/perl -e 1\\\\n- next"}', "web.cmd")
         self.assertIn("python3 -V [2] /usr/bin/perl -e 1 - next", out)
 
+    def test_escaping_backslashes_read_as_one(self):
+        # field digest v12: a JSON body inside a JSON event showed "-u, corp\\\\\\\\\\\\\\\\jdoe:****"
+        from voyager.analyzers import incident
+        out = incident.excerpt('{"m":"curl, -u, corp' + "\\" * 16 + 'jdoe:S3cretPass1, https://example.org/"}',
+                               "leak.secret")
+        self.assertIn("-u, corp\\jdoe:****", out)
+
     def test_windows_paths_keep_their_backslashes(self):
         from voyager.analyzers import incident
         out = incident.excerpt(r"run cmd /c dir C:\new\tools\n1", "web.cmd")
@@ -395,6 +402,22 @@ class SummaryPartsTest(unittest.TestCase):
                          '5 events ran as processes, most common "curl -s x" and 1 other pattern; 2 events were sent '
                          'in requests, not shown to have run: "a; id" outside the URL of POST /v1/x; 1 event was '
                          'seen in a log: "b | sh"')
+
+    def test_ids_alerts_are_not_commands(self):
+        # field digest v12: IDS alerts of the execution and persistence phases were counted under "Commands" as
+        # commands seen in logs; they have their own line
+        from voyager.analyzers import incident
+
+        def st(n, rule, title, phase, sigs=None):
+            g = {"pattern": f"p{n}", "items": [(f"p{n}", 1, 0)], "count": 1, "where": "run as a process"}
+            return {"n": n, "phase": phase, "hosts": ["web-01"], "sigs": sigs or {}, "patterns": [g],
+                    "f": {"title": title, "rule": rule, "t0": 100.0 + n, "t1": None, "source": "os · shell"}}
+        steps = [st(1, "web.cmd", "Command injection", "execution"),
+                 st(2, "ids.alert", "IDS alert", "execution", {"Exec in HTTP POST": 3})]
+        lines = dict(incident.summary({}, {"steps": steps, "context": [], "entry": None, "sign": None}))
+        self.assertIn("(step 1)", lines["Commands"])
+        self.assertNotIn("IDS alert", lines["Commands"])
+        self.assertIn("Exec in HTTP POST: 3 alerts (step 2).", lines["IDS alerts"])
 
     def test_credential_kinds_are_named_from_the_masked_evidence(self):
         from voyager.analyzers import incident
