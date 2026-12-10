@@ -625,7 +625,7 @@ of the active stage is in `docs/plans/`.
 | 10.1 | COMPLETE (2026-12-09) | M1-M3 | 0 | 0 | **Release 7.1**; see "Stage 10.1 evidence" below |
 | 10.2 | BLOCKED (2026-12-09; Release 8.1 shipped) | V1-V6, V8-V10 (incl. the Stage 10 deferral L2 as V8) | 1 (V7: external, the issues' metrics after the owner's installs re-profile; resumes when they arrive); V11 (owner, 2026-12-09) done in Release 9.1, see "V11 evidence" | 0 | **Release 8**, **Release 8.1**; see "Stage 10.2 evidence" below |
 | 11 | COMPLETE (2026-12-09) | E1-E9, L6 (http injection and command payloads), U1 | 0 | 0 | **Release 9**; see "Stage 11 evidence" below |
-| 11.1 | ACTIVE (2026-12-10) | | 0 | 0 | See "Stage 11.1 evidence" below (Stage 10.2 stays BLOCKED on V7) |
+| 11.1 | COMPLETE (2026-12-10) | F1-F7, U1 | 0 | 0 | **Release 10**; see "Stage 11.1 evidence" below (Stage 10.2 stays BLOCKED on V7) |
 | 12 | PLANNED | | | | L6 windows and directory detections and L7, once the family facts show in the field |
 
 ### Stage 1 evidence (2026-12-08)
@@ -1340,3 +1340,40 @@ audit readers' own fields and five app readings regressed, for about 55 events o
 events keep no action or address.
 Ruling: V7 stays BLOCKED on the field metrics: only the re-profile (now with Release 9.2's parsers) measures text
 sources. Cost if wrong: none; the triage only chose what to fix first.
+### Stage 11.1 evidence (2026-12-10, Release 10)
+- F1: `voyager/sources/digest.py` builds the digest from the case's `entities/` folder: the mapped values as
+  `SEED_N (type)`, every source under its index and sourcetype pseudonyms with stage-1/pulled events, entity counts
+  by type and the family read share, values seen together, detections with rule, criterion, source, count and
+  offset, and the kept sample events as masked templates with the mapped and extracted values as placeholders
+  where they stood (`{SEED_1}`, `{IP_3}`), each with the family that read it and the fields it filled
+  (`DigestTest`, RED first). A pull's source is its node.json's, as in the graph build.
+- Placeholders are carried through the shape masker as private-use sentinels (`shape.KEEP_OPEN/KEEP_CLOSE`,
+  `pieces(keep=...)`), so a JSON event keeps its quote pairing around them
+  (`test_placeholders_keep_the_event_structure`, RED first).
+- F2: every line is checked against the mapped values, entity values, hosts and index/sourcetype names; a line with
+  one is withheld and counted by section (`WithholdTest`). This program's own rule titles and criteria are left out
+  of the check (`test_our_own_rule_text_is_not_withheld`, RED first: the IDS criterion names a product that was also
+  a sourcetype of the fixture).
+- F3: templates are grouped only by being equal, each with its count; a long digest splits into continuation
+  comments with nothing lost (`test_a_long_digest_is_split_with_nothing_lost`).
+- F4: the outbox posts `Investigation inv-…` with the label `investigation` instead of family labels
+  (`test_investigation_issue_title_and_label`); the digest is queued while posting is off too.
+- F5: `workbench.digest_tick`, run by the hourly beacon thread, queues a digest once, adds nothing when the map and
+  the versions (digest, families, rules hash) are unchanged, re-digests after a version change (a comment on the
+  same issue), skips an investigation whose entity jobs run, and starts the poster only while posting is on
+  (`TickTest`). The mark stored is taken after the build, so the build's own store open is not a change.
+- F6: both readiness tasks (`splunktego-shapes-reports`, `splunktego-shapes-readiness-daily-from-week-2`) list new
+  or updated investigation issues as INVESTIGATION and wake the maintainer thread.
+- F7: the digest reads mapper.db with streamed queries; memory follows distinct templates. No Splunk search.
+- A detection's count is in bytes for the volume rules, events otherwise (`test_a_volume_detection_counts_bytes`,
+  RED first).
+- Stage 10.2 (same release): a file server's access audit as flat JSON (one reported source, no family read it) is
+  read by app: the event word, the first Windows path as the object, the client address, the user (SID or name),
+  whatever the key names; the signature selects the layout (`AppTest.test_file_access_audit_records`, RED first).
+  app parser version 3.
+- Release 10 evidence: full suite on fce17fc, 766 passed, 1,965 subtests; 1 failed: the V9 cost test at 61.8 us under host load. Alone it passed (58.0, 51.7 us), and an A/B the same hour measured Release 9.2 at 56.0 and 59.8 us against this branch's 49.6 and 55.3 us, so the change adds no measurable cost. ruff clean.
+Ruling: a sourcetype that shares a word with a rule's own text does not withhold the rule's line: the check skips
+this program's rule titles and criteria. Cost if wrong: a case value equal to a rule's whole criterion text would
+pass; criteria are sentences, not values.
+Ruling: the file access reader needs the event, a Windows path and a client address; a record without an address is
+not read. Cost if wrong: local-only audit records stay unread and show as such in their report.
