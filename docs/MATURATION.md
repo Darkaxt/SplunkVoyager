@@ -1840,3 +1840,12 @@ Cost if wrong: another product's lower-case "user X" phrase loses that account u
 it.
 Ruling: a share path must start a value (not follow a word character, a colon or a backslash). Cost if wrong: a
 share path glued to a preceding word gives no host.
+
+### Release 11.19 evidence (2026-12-10)
+
+Read on the full synthetic render with 11.18 code: the SLEEP pattern's fold repeated "1x, first 2026-10-21 17:06:00
+UTC" on all 25 lines, and Scope listed the command rule's criterion twice (Command injection, Shell command).
+- `test_a_fold_does_not_repeat_what_its_payloads_share` (RED; GREEN).
+- `test_one_rule_is_one_criterion_under_both_titles` (RED: two lines; GREEN).
+Ruling: the per-payload count and time are dropped only when every payload of the pattern shares them. Cost if wrong:
+none known; the pattern line states the shared first time and the total.

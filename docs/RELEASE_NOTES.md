@@ -1,5 +1,13 @@
 # Release notes
 
+## Release 11.19 (2026-12-10): the report says each thing once
+
+- **A pattern's folded payloads list only the payloads** when they all share one count and first time; the pattern
+  line already says both. Payloads that differ keep their own count and time.
+- **One criterion line per rule**: a rule reported under two titles (Command injection for requests, Shell command
+  for processes) is one line naming both, not the same text twice.
+- Investigation digest version 19.
+
 ## Release 11.18 (2026-12-10): no accounts or hosts made of words or path pieces
 
 - **Prose about a user names no account**: "the user has two files" gave the accounts has, and, profile. In free text,

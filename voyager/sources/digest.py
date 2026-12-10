@@ -18,7 +18,7 @@ from voyager import families
 from voyager.sources.anonymise import ValueSet, _checked_names, _found, key_ok
 from voyager.sources.shape import KEEP_CLOSE, KEEP_OPEN, keywords, normalize, pieces, segments, token
 
-VERSION = 18                                      # Release 11.18: no accounts or hosts from prose or paths
+VERSION = 19                                      # Release 11.19: no repeated fold leads or criteria
 
 
 def _rules_version() -> str:
