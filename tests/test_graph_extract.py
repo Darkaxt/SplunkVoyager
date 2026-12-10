@@ -72,6 +72,28 @@ class ExtractTest(unittest.TestCase):
         self.assertIn("-u 1000:1000", redact("docker run -u 1000:1000 img"))
         self.assertIn("-u, jdoe:REDACTED,", redact("curl, -s, -u, jdoe:S3cretPass1, https://example.org/"))
 
+    def test_prose_about_a_user_names_no_account(self):
+        # field digest v15: "the user has", "user and", "user files" in a chat body became accounts has, and, files;
+        # a step's link then read "both hold has"
+        from voyager.pivot_graph import extract
+        got = extract('{"content":"the user has two files; ask the user and the user profile"}')
+        self.assertEqual({v for t, v in got if t == "account"}, set())
+        self.assertIn(("account", "jdoe"), extract("ftp: USER jdoe"))            # the FTP command still names one
+        self.assertIn(("account", "jdoe"), extract("login=jdoe from 203.0.113.9"))
+        # sshd and PAM write the keyword in lower case
+        ssh = extract("sshd[2211]: Failed password for invalid user admin from 203.0.113.9 port 40001 ssh2")
+        self.assertEqual({v for t, v in ssh if t == "account"}, {"admin"})
+        self.assertIn(("account", "root"), extract("sshd[1]: Invalid user root from 203.0.113.9"))
+        self.assertIn(("account", "jdoe"), extract("pam_unix(sshd:session): session opened for user jdoe by (uid=0)"))
+
+    def test_an_escaped_path_names_no_host(self):
+        # field digest v15: JSON-escaped paths (a\\b\\c, C:\\Windows\\x, \\n\\) became hosts b, windows, n
+        from voyager.pivot_graph import extract
+        got = extract(r'{"cmd":"type C:\\Windows\\win.ini & dir a\\nt\\x\\10\\y","user":"\\\\\\\\"}')
+        self.assertEqual({v for t, v in got if t in ("host", "account")}, set())
+        self.assertIn(("host", "fs-01"), extract(r"copy \\fs-01\share\a.txt"))
+        self.assertIn(("host", "fs-01"), extract(r'{"path":"\\\\fs-01\\share\\a.txt"}'))   # a UNC path in JSON
+
     def test_generic_counts_as_unparsed(self):
         s = summarize(Counter({"fw": 3, "px": 2}), 0)
         self.assertEqual(s["events"], 5)

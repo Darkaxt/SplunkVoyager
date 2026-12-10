@@ -594,11 +594,15 @@ RE_SECRETS = re.compile(r"(?i)\b(password|passwd|pwd|pass|secret|token|apikey|ap
 RE_IP = re.compile(r"(?<![\w.#-])(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?![\w.]*\d)(?!\.\w)")
 RE_EMAIL = re.compile(r"(?<![\w.+-])[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,24}(?![\w-])")
 RE_DOMAIN = re.compile(r"(?<![\w@.-])((?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+([A-Za-z]{2,24}))(?![\w-])")
-RE_UNC = re.compile(r"\\\\([A-Za-z0-9][\w.-]{0,253})\\")
+# a UNC path starts a value: not inside a path (a\\b\\c) or after a drive (C:\\Windows\\), JSON-escaped or not
+RE_UNC = re.compile(r"(?<![\w:\\])(?:\\\\){1,2}([A-Za-z0-9][\w.-]{0,253})\\")
 RE_ACCOUNT = re.compile(
     r"(?i)(?<![\w-])(?:user(?:_?name)?|uid|userid|login|account(?:_?name)?|TargetUserName|SubjectUserName|"
     r"src_user|WL_USERNAME|node-manager-username)[\"']?\s*(?:=|:|>)\s*[\"']?([A-Za-z0-9._@$\\-]{2,64})")
-RE_ACCOUNT2 = re.compile(r"(?i)\b(?:with userid|requested by|password for|USER|nmConnect)\s+([A-Za-z0-9._@$\\-]{2,64})")
+# "user" in free text names an account only as sshd/PAM write it (invalid/illegal/for user X) or as FTP's USER X;
+# "the user has ..." does not (field digest v15)
+RE_ACCOUNT2 = re.compile(r"(?i)\b(?:with userid|requested by|password for(?:\s+(?:invalid|illegal)\s+user)?|"
+                         r"(?:invalid|illegal|for)\s+user|(?-i:USER)|nmConnect)\s+([A-Za-z0-9._@$\\-]{2,64})")
 RE_SFTP = re.compile(r"\[(?:SFTP|FTPS?|HTTPS?):[^:\]]+:([^:\]]+):[^\]]*\]")
 NOT_ACCOUNTS = {"-", "null", "none", "n/a", "unknown", "true", "false", "anonymous", "the", "a", "is"}
 STACK_LINE = re.compile(r"^\s*(?:at\s+[\w$.]+\(|\.\.\.\s*\d+\s+more|Caused by:)")
@@ -678,7 +682,8 @@ def extract(raw, host_field=None):
     for rx in (RE_ACCOUNT, RE_ACCOUNT2, RE_SFTP):
         for m in rx.finditer(text):
             v = m.group(1).strip(".,;:'\"")
-            if v.lower() in NOT_ACCOUNTS or len(v) < 2 or v.isdigit() or "REDACTED" in v:
+            if (v.lower() in NOT_ACCOUNTS or len(v) < 2 or v.isdigit() or "REDACTED" in v
+                    or not re.search(r"[A-Za-z0-9]", v)):
                 continue
             ents.add(("account", v.lower()))
     if host_field:
