@@ -144,6 +144,15 @@ class IncidentReportTest(unittest.TestCase):
                 self.assertIn("New source", ctx)
                 self.assertIn("the context table", self.summary_of(text))
 
+    def test_context_detail_does_not_repeat_the_when_column(self):
+        # field digest v8: "+X | ... | first event <time>, N h after the period starts; ..."
+        for name, text in self.both():
+            with self.subTest(name):
+                ctx = text[text.find("Context"):text.find("Indicators")]
+                self.assertIn("busiest hour of its first day", ctx)
+                self.assertNotIn("first event 20", ctx)
+                self.assertNotIn("after the period starts", ctx)
+
     def test_volume_in_bytes_not_events(self):
         for name, text in self.both():
             with self.subTest(name):
