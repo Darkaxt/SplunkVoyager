@@ -1,5 +1,18 @@
 # Release notes
 
+## Release 11.2 (2026-12-10): incident report evidence shows what matched
+
+- **Each step's evidence is now the part of the event that matched**, not the whole event. For a web request it
+  is the request line, as before. For other events it is what the rule matched, with a few words on each side,
+  marked with … where the event goes on. Passwords and keys stay masked.
+- **The whole events moved to an appendix**, "Events behind each step", at the end of the HTML report, folded per
+  step and linked from the step. It is left out when the report is printed or saved as PDF, so a shared report
+  reads as the story and its evidence. Every event is still in the HTML file.
+
+### Do this after updating
+
+- Run **Incident report** again on the investigation to get the new layout.
+
 ## Release 11.1 (2026-12-10): a stuck profiler replaced, smaller digests
 
 - **A profiler run left by older code is now replaced.** A run started before Release 10.2 kept going with the old
