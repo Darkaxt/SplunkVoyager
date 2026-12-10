@@ -307,9 +307,16 @@ def build(res, seeds):
                 link["step"]["led"].append(s)
 
     timed = sorted((s for s in steps if s["f"]["t0"] is not None), key=lambda s: s["f"]["t0"])
-    entry = next((s for s in timed if s["phase"] in ENTRY and s["led"]), None)
-    sign = entry or next((s for s in timed if s["phase"] in ENTRY), None) \
-        or next((s for s in timed if s["phase"] != "follow"), None) or (timed[0] if timed else None)
+    # a step seen over at least half the period is background (scanning, a noisy rule): it comes before and after
+    # everything else, so it cannot be shown to have started anything (owner, shapes #1: "the initial entry makes no
+    # sense" for Path traversal seen over weeks). It stays a step; it is only not taken as how it started.
+    p0, p1 = (res.get("period") or [None, None])[:2]
+    wide = [s for s in timed if p0 is not None and p1 is not None and p1 > p0 and s["f"]["t1"] is not None
+            and 2 * (s["f"]["t1"] - s["f"]["t0"]) >= p1 - p0]
+    cand = [s for s in timed if s not in wide] or timed
+    entry = next((s for s in cand if s["phase"] in ENTRY and s["led"]), None)
+    sign = entry or next((s for s in cand if s["phase"] in ENTRY), None) \
+        or next((s for s in cand if s["phase"] != "follow"), None) or (cand[0] if cand else None)
 
     phases = []
     for key, label, tech, action in PHASES:
@@ -338,7 +345,7 @@ def build(res, seeds):
         if s["link"] and s["link"]["kind"] == "indicator":
             s["link"]["shared"].sort(key=lambda v: (spread.get(v, 0), v))
     return {"steps": steps, "context": context, "phases": phases, "entry": entry, "sign": sign,
-            "indicators": indicators}
+            "indicators": indicators, "wide": wide}
 
 
 def _hosts_of(s):
@@ -636,6 +643,10 @@ def scope(res, model):
         crit.setdefault(s["f"]["criterion"], set()).add(s["f"]["title"])
     for ts, c in sorted((sorted(ts), c) for c, ts in crit.items()):
         out.append((f"Criterion: {', '.join(ts)}", c.rstrip(".") + "."))
+    if model.get("wide"):
+        out.append(("Criterion: How it started",
+                    f"a step seen over at least half the period ({_nums(model['wide'])}) is background activity and "
+                    f"is not taken as how it started."))
     if model["context"]:
         out.append(("Criterion: Changes in the period",
                     f"new sources and spikes whose first events are less than {BURST_GAP // 3600} hours apart are "

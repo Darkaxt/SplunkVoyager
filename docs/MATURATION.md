@@ -1861,3 +1861,14 @@ came from those new sources (step 1 from one, steps 2 and 3-8 from a later burst
 - `test_late_source_is_new_and_high` asserts the finding's active hours.
 Ruling: a burst gap of 12 hours and a busy source as events in at least half its remaining hours (and 24). Cost if
 wrong: changes a little more than 12 hours apart are told as two bursts; both stay listed.
+
+### Release 11.21 evidence (2026-12-10)
+
+Owner feedback on shapes issue 1: "the initial entry makes no sense" for a Path traversal step seen over weeks (thousands
+of events) told as the probable entry point. The code still allowed it: the first entry-phase step that later steps
+link back to won, and a step spanning the period links to everything on its host.
+- `test_a_detection_spread_over_the_period_is_not_how_it_started` (RED: "Path traversal ... is the probable entry
+  point"; GREEN: Command injection, with the Scope criterion).
+Ruling: a step whose first-to-last span covers at least half the period is not an entry candidate (unless every step
+is). Cost if wrong: a real attack that ran over most of the period is not named as how it started; it stays a step
+and Scope names it.
