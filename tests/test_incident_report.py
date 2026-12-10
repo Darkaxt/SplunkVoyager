@@ -283,9 +283,9 @@ class SummaryPartsTest(unittest.TestCase):
     def test_credential_kinds_are_named_from_the_masked_evidence(self):
         from voyager.analyzers import incident
         s = self.step(1, "Credentials in clear", ["curl -H 'Authorization: Basic ****' http://example.org/",
-                                                   "key AKIA**** j_password=****", "[key material removed]"])
+                                                   "key AKIA**** app_pass=****", "[key material removed]"])
         self.assertEqual(incident.cred_kinds([s]),
-                         ["Authorization header", "j_password", "access key ID", "private key"])
+                         ["Authorization header", "app_pass", "access key ID", "private key"])
 
 
 class NoLinkTest(unittest.TestCase):
