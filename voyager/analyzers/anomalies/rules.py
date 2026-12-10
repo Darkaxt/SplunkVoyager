@@ -60,10 +60,13 @@ RULES = (
          _r(r"-----BEGIN (?:RSA |DSA |EC |OPENSSH |ENCRYPTED |PGP )?PRIVATE KEY")),
     Rule("leak.secret", "leak", "medium", "Credential in clear",
          "password, passwd, pass, pwd, secret, api key, access key, auth token or client secret followed by = or : "
-         "and a value of 4 or more characters that is not masked (***, REDACTED, null), or an AWS access key id",
+         "and a value of 4 or more characters that is not masked (***, REDACTED, null), an AWS access key id, or a "
+         "user:password given to a command's -u or --user option (not a numeric uid:gid)",
          _r(r"\b(?:[a-z0-9]+_)?(?:password|passwd|pass|pwd|secret|api[_-]?key|access[_-]?key|auth[_-]?token"
             r"|client[_-]?secret)[\"']?(?:=|:\s*)[\"']?(?![*x\u2022]{3}|redacted|masked|null\b|none\b|\$\{|%s|<)"
-            r"[^\s\"'&,;*]{4,}|(?-i:\bAKIA[0-9A-Z]{16}\b)")),
+            r"[^\s\"'&,;*]{4,}|(?-i:\bAKIA[0-9A-Z]{16}\b)"
+            r"|(?<![\w-])(?:-u|--user)(?:\s+|=|,\s*)['\"]?(?!\d+:\d+(?![^\s'\",]))[^\s:'\"]+:"
+            r"(?![*x\u2022]{3}|redacted|masked|\$\{|%s|<)[^\s'\",]{4,}")),
     Rule("leak.tool", "leak", "medium", "Dump, archive or upload tool",
          "mysqldump, pg_dump, mongodump, ntdsutil, vssadmin create shadow, rclone copy/sync, tar c...f of an "
          "archive, 7z/rar a, zip -r, curl uploading a file (-T, --upload-file, -F x=@, --data-binary @) or scp to "
@@ -84,7 +87,7 @@ KEYWORDS = ("union", "sleep", "benchmark", "waitfor", "information_schema", "xp_
             "onerror", "onload", "onmouseover", "javascript:", "<svg", "document.cookie", "${", "{{", "%{",
             "classloader", ".php", ".jsp", ".asp", ".cgi", "eval", "private key", "pass", "pwd", "secret", "api",
             "access", "auth", "client", "akia", "dump", "ntdsutil", "vssadmin", "rclone", "tar ", "7z", "rar ",
-            "zip ", "scp ")
+            "zip ", "scp ", "-u ", "-u,", "--user")
 _PCT = re.compile(r"%[0-9a-fA-F]{2}")
 
 

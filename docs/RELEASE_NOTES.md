@@ -1,7 +1,12 @@
 # Release notes
 
-## Release 11.11 (2026-12-10): a shorter incident report
+## Release 11.11 (2026-12-10): command-line passwords, a shorter incident report
 
+- **A password given to a command is masked and reported.** A `user:password` after a command's `-u` or `--user`
+  option (curl, and the same option written in an argument list) kept its password in clear in reports, samples
+  and the incident report, and counted only as a command. It is now masked everywhere values are redacted, it
+  matches "Credential in clear" (a numeric `uid:gid` does not), and the summary names it as the password of that
+  account.
 - **A pattern's payloads are folded in the Markdown report.** The pattern line already says how many distinct
   payloads it covers; the list of each payload now sits under a "The N payloads" fold (GitHub renders it), as in
   the HTML report. Every payload stays one click away.

@@ -68,6 +68,7 @@ _REQUEST = re.compile(r"\b(?:GET|POST|PUT|DELETE|HEAD|OPTIONS|PATCH|PROPFIND|CON
 def mask(text):
     """I4: credentials in clear and private key material masked; the key or name and its separator stay."""
     from voyager import pivot_graph
+    text = pivot_graph.RE_USEROPT.sub(lambda m: m.group(1) + "****", text)
     text = pivot_graph.redact(text)
     text = _KEY.sub(lambda m: f"{m.group(1)} [key material removed] {m.group(3)}".rstrip(), text)
     text = _AUTHZ.sub(lambda m: m.group(1) + "****", text)
@@ -367,6 +368,7 @@ def _plural(n, word):
 
 _CRED_NAME = re.compile(r"(?i)([a-z][\w.-]*)[\"']?\s*[=:]\s*[\"']?(?:(?:basic|bearer|digest|negotiate|ntlm|token)\s+)?"
                         r"\*\*\*\*")
+_USER_MASKED = re.compile(r"""(?<![\w-])(?:-u|--user)(?:\s+|=|,\s*)['"]?([^\s:'"]+):\*\*\*\*""")
 
 
 def cred_kinds(steps):
@@ -380,6 +382,9 @@ def cred_kinds(steps):
     for s in steps:
         for g in s["patterns"]:
             for p, _, _ in g["items"]:
+                for m in _USER_MASKED.finditer(p):       # the account whose password a command was given
+                    add(f"password of {m.group(1)}")
+                p = _USER_MASKED.sub(" ", p)
                 for m in _CRED_NAME.finditer(p):
                     name = m.group(1)
                     add("Authorization header" if name.lower() == "authorization" else name)

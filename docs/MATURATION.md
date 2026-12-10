@@ -1737,3 +1737,13 @@ credentials, an upload, IDS alerts and two context rows) for clarity, as no fiel
   was asked about "the steps above": `test_context_action_names_the_context_table` and
   `test_context_only_action_does_not_point_at_steps` (RED; GREEN).
 - `test_scope_lines_end_with_a_period` (RED; GREEN).
+- Field digest v9 (Voyager 11.8, 2026-12-10) showed `curl --ntlm -u <domain user>:<password>` command lines with the
+  investigated account's password in clear (11 times, one comment; redacted on the issue, every other comment
+  scanned clean). Neither the shared redaction nor the report mask knew a command's `-u`/`--user` option, and the
+  credential rule did not match it, so the report showed the commands but never said the account's password was
+  used. `test_command_line_password_redacted_not_its_user` (redaction, also in an argument list),
+  `test_a_command_line_password_is_masked_and_named_by_its_account` (report mask, "password of <account>") and two
+  credential-rule fixtures with three look-alikes (`docker run -u 1000:1000`, a masked password, `sort -u`): RED, then
+  GREEN.
+Ruling: a value after -u/--user is a credential only when it holds a colon and is not uid:gid digits. Cost if wrong:
+a tool whose -u takes another user:value pair has that value masked and reported as a credential.

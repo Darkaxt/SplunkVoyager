@@ -340,6 +340,15 @@ class SummaryPartsTest(unittest.TestCase):
         s = self.step(1, "Credentials in clear", [incident.mask("-H, Authorization: ApiKey dXNlcjpwYXNzd29yZDEyMzQ=")])
         self.assertEqual(incident.cred_kinds([s]), ["Authorization header"])
 
+    def test_a_command_line_password_is_masked_and_named_by_its_account(self):
+        # field digest v9, 2026-12-10: the account's password given to curl -u showed in clear, as a command only
+        from voyager.analyzers import incident
+        text = incident.mask("curl -s --ntlm -u CORP\\jdoe:Winter2026@x -H Host: example.org https://example.org/")
+        self.assertNotIn("Winter2026", text)
+        self.assertIn("-u CORP\\jdoe:**** -H", text)
+        s = self.step(1, "Credential in clear", [text])
+        self.assertEqual(incident.cred_kinds([s]), ["password of CORP\\jdoe"])
+
 
 class AlertPhaseTest(unittest.TestCase):
     def test_an_alert_names_the_phase_its_signature_describes(self):

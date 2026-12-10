@@ -62,6 +62,16 @@ class ExtractTest(unittest.TestCase):
         self.assertNotIn(cred, out)
         self.assertIn("Authorization: Basic REDACTED", out)
 
+    def test_command_line_password_redacted_not_its_user(self):
+        # field digest v9, 2026-12-10: curl --ntlm -u DOMAIN\user:password kept the password
+        from voyager.pivot_graph import redact
+        out = redact("curl -s --ntlm -u CORP\\jdoe:Winter2026@x -H Host: example.org https://example.org/")
+        self.assertNotIn("Winter2026", out)
+        self.assertIn("-u CORP\\jdoe:REDACTED -H", out)
+        self.assertNotIn("S3cretPass1", redact("curl --user=jdoe:S3cretPass1 https://example.org/"))
+        self.assertIn("-u 1000:1000", redact("docker run -u 1000:1000 img"))
+        self.assertIn("-u, jdoe:REDACTED,", redact("curl, -s, -u, jdoe:S3cretPass1, https://example.org/"))
+
     def test_generic_counts_as_unparsed(self):
         s = summarize(Counter({"fw": 3, "px": 2}), 0)
         self.assertEqual(s["events"], 5)
