@@ -1279,6 +1279,7 @@ the outbox count includes entries that wait for their source's re-profile.
   family) is read by app: action = the operation, component = the service, the actor's user, the source address
   when it is one, the response error (`AppTest.test_cloud_api_activity_records`, RED first; the user and address of
   a JSON audit record come from its own reading only).
+- Release 9.2 evidence: full suite on 4c5f1d6, 748 passed, 1,956 subtests (tests and payload_analyzer/tests).
 - Coverage label (owner request): each shapes issue carries `coverage:80-100`, `coverage:50-79` or `coverage:0-49`
   beside its family label, the share of events the chosen family reads (the best family's when none is chosen);
   older coverage labels go, hand labels stay, a profile without family scores gets none
