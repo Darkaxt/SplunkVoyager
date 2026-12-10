@@ -1,5 +1,22 @@
 # Release notes
 
+## Release 11.3 (2026-12-10): payloads first, and the report in the digest
+
+- **Each step's evidence starts with the payloads.** For a web request it is now the value of the parameter the
+  rule matched, decoded, with where it was ("in parameter id of /item.php"), not the whole request line. For other
+  events it is the text from where the rule matched onwards, cut at a word.
+- **Payloads are grouped by pattern.** Payloads that differ only in their numbers are one row, with the count and
+  the pattern (`25x N' AND SLEEP(N)--`); the HTML folds the individual payloads under it, the Markdown lists them.
+  Every payload is still there.
+- **The investigation digest now carries the incident report as it reads**, sanitised: sources as pseudonyms,
+  times as offsets, and every value the entity map read from a key field, every host and every address as a typed
+  placeholder such as `{IP_1}` or `{USER_2}`. Payload wording stays readable, so how the report reads can be
+  judged and the logic improved. Digests are now version 4, so each investigation gets the new one.
+
+### Do this after updating
+
+- Run **Incident report** again on the investigation to get the new evidence layout.
+
 ## Release 11.2 (2026-12-10): incident report evidence shows what matched
 
 - **Each step's evidence is now the part of the event that matched**, not the whole event. For a web request it

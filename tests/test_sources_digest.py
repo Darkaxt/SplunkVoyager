@@ -118,6 +118,18 @@ class DigestTest(_Cases, unittest.TestCase):
                     self.assertRegex(body.split("### Templates", 1)[1], rf"\n{ref}\t\S")
         self.assertRegex(self.abody, r"\tsee T\d+\n")         # the SQL injection event is also a kept sample
 
+    def test_the_incident_report_as_it_reads(self):
+        # owner, 2026-12-10: the generated report fed back, sanitised, so how it reads can be judged
+        rep = self.abody.split("### Incident report", 1)
+        self.assertEqual(len(rep), 2, "no incident report section")
+        rep = rep[1]
+        for h in ("Situation", "Chain of phases", "Steps", "Indicators", "Recommended actions", "Scope and limits"):
+            self.assertIn(h, rep)
+        self.assertIn("UNION SELECT password FROM users", rep)          # the payload reads as it is
+        self.assertRegex(rep, r"\{SEED_1\}|\{HOST_\d+\}")              # values as the digest's placeholders
+        self.assertRegex(rep, r"\+\d+h\d{2}m")                         # times as offsets
+        self.assertNotRegex(rep, r"20\d\d-\d\d-\d\d")
+
     def test_versions_stated(self):
         self.assertIn(f"Digest {digest.VERSION}", self.body)
         self.assertIn("rules " + digest.versions()["rules"], self.body)
@@ -142,6 +154,19 @@ class MaskerTest(unittest.TestCase):
 
     def masker(self):
         return digest._Masker({"web1": "SEED_1"}, set(), set())
+
+    def test_an_entity_map_value_reads_as_its_typed_placeholder(self):
+        # owner, 2026-12-10: values the map read from key fields become typed references like IP_0 or domain_9
+        m = self.masker()
+        out = m.values("login by alice on web1, not alice2", known={"alice": "user"})
+        self.assertEqual(out, "login by {USER_1} on {SEED_1}, not alice2")
+
+    def test_known_keeps_only_the_maps_values_the_report_holds(self):
+        import sqlite3
+        con = sqlite3.connect(":memory:")
+        con.execute("CREATE TABLE ent (typ, low)")
+        con.executemany("INSERT INTO ent VALUES (?, ?)", [("user", "alice"), ("user", "bob"), ("host", "db-01")])
+        self.assertEqual(digest._known(con, ["user=Alice ran `x` on db-01."]), {"alice": "user", "db-01": "host"})
 
     def test_a_value_inside_a_longer_word_is_not_a_placeholder(self):
         text = self.masker().template('dst=web1 payload="QWxweb1Zbweb1Q=" note=web12')[0]
