@@ -1,0 +1,5 @@
+fieldname="state",record_id="9f1c2a",newvalue="closed",created="2026-12-09 10:00:00",documentkey="9f1c2a",checkpoint="3",tablename="ticket",user="jdoe",oldvalue="open",reason=""
+%%
+fieldname="assigned_to",record_id="9f1c2b",newvalue="asmith",created="2026-12-09 10:01:00",documentkey="9f1c2b",checkpoint="1",tablename="ticket",user="svc_sync",reason=""
+%%
+fieldname="active",record_id="77aa01",newvalue="false",created="2026-12-09 10:02:00",documentkey="77aa01",checkpoint="2",tablename="account",user="admin.ops",oldvalue="true",reason="offboarding"

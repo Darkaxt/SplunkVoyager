@@ -83,6 +83,25 @@ class PostTest(unittest.TestCase):
         github.post_pending(self.st, self.gh(), pause_s=0)
         self.assertEqual(sorted(issue["labels"]), ["family:windows", "triaged"])
 
+    def test_issue_labelled_with_its_coverage(self):
+        # The share of events the chosen family reads (the best family's when none is chosen), in the V7 bands.
+        def fam(name, *scores):
+            return {"family": {"name": name, "version": 1 if name else None, "scores": [list(s) for s in scores]}}
+        self.queue("a", profile=fam("http", ("http", 0.97), ("app", 0.1)))
+        github.post_pending(self.st, self.gh(), pause_s=0)
+        (n, issue), = mock_github.STATE["issues"].items()
+        self.assertEqual(sorted(issue["labels"]), ["coverage:80-100", "family:http"])
+        issue["labels"].append("triaged")
+        self.queue("a", "changed", profile=fam("app", ("http", 0.62), ("app", 0.62)))
+        github.post_pending(self.st, self.gh(), pause_s=0)
+        self.assertEqual(sorted(issue["labels"]), ["coverage:50-79", "family:app", "triaged"])
+        self.queue("a", "again", profile=fam(None, ("unix", 0.31), ("app", 0.0)))
+        github.post_pending(self.st, self.gh(), pause_s=0)
+        self.assertEqual(sorted(issue["labels"]), ["coverage:0-49", "triaged", "unsupported"])
+        self.queue("a", "once more", profile=fam("http", ("http", 0.8)))       # the band includes its lower bound
+        github.post_pending(self.st, self.gh(), pause_s=0)
+        self.assertEqual(sorted(issue["labels"]), ["coverage:80-100", "family:http", "triaged"])
+
     def test_no_family_no_label(self):
         self.queue("a")                                                        # a profile from before families
         github.post_pending(self.st, self.gh(), pause_s=0)

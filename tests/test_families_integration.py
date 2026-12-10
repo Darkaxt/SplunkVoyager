@@ -1,6 +1,7 @@
 """Stage 10.2 (V1, V6 choice, V8): syslog envelopes read like the bare payload, the app family ranks last, and the
 facts of family-recognised events go into graph.db. Every fixture is invented (documentation addresses)."""
 import collections
+import json
 import sqlite3
 import sys
 import tempfile
@@ -90,6 +91,52 @@ class EnvelopeTest(unittest.TestCase):
             p.add({"_raw": BSD_3164 + ev["_raw"], "_time": "2026-12-09T10:00:00Z"})
         readings = p.to_dict()["families"]["http"]["readings"]
         self.assertTrue(readings and all(k.startswith("envelope + ") for k in readings), readings)
+
+
+def contained(raw, **meta):
+    """A container runtime's JSON record around one event, as a log shipper writes it."""
+    return json.dumps({"time": "2026-12-09T10:00:00.123456Z", "stream": "stdout", "_p": "F", "log": raw + "\n",
+                       "kubernetes": {"pod_name": "web-7d9f", "namespace_name": "shop", "host": "node01.example.org",
+                                      "container_name": "web", **meta}})
+
+
+class ContainerEnvelopeTest(unittest.TestCase):
+    """A container runtime record (`log`, `stream`, `time` and the orchestrator's metadata): its `log` is the event."""
+
+    def test_header_and_payload(self):
+        payload, head = envelope(contained("hello world"))
+        self.assertEqual(payload, "hello world")
+        self.assertEqual((head["time"], head["host"], head["program"]),
+                         ("2026-12-09T10:00:00.123456Z", "node01.example.org", "web"))
+        payload, head = envelope(json.dumps({"log": "plain line\n", "stream": "stderr",
+                                             "time": "2026-12-09T10:00:01Z"}))
+        self.assertEqual((payload, head["time"], head["host"]), ("plain line", "2026-12-09T10:00:01Z", None))
+
+    def test_not_a_container_record(self):
+        for raw in ('{"log": "x"}', '{"log": {"level": "info"}, "stream": "stdout"}',
+                    '{"log": "", "stream": "stdout"}', '{"stream": "stdout", "message": "x"}', '{"log": "x", "stream'):
+            self.assertIsNone(envelope(raw)[1], raw)
+
+    def test_families_read_contained_like_bare(self):
+        for name in ("http_combined.log", "app_text.log", "app_structured.log"):
+            bare_fam, bare = parsed(name)
+            raw = contained(events(name)[0]["_raw"])
+            with self.subTest(fixture=name):
+                with mock.patch("test_families.events", lambda n, raw=raw: [{"_raw": raw}]):
+                    fam, f = parsed(name)
+                self.assertEqual(fam, bare_fam)
+                for k, v in bare.items():
+                    if k != "time" or v:
+                        self.assertEqual(f.get(k), v, k)
+
+    def test_unread_contained_lines_show_their_own_template(self):
+        p = Profile()
+        for i in range(3):
+            p.add({"_raw": contained(f"odd words {i} here"), "_time": "2026-12-09T10:00:00Z"})
+        templates = p.to_dict()["families"]["app"]["templates"]
+        self.assertTrue(templates)
+        self.assertNotIn("stream", json.dumps(templates))
+        self.assertEqual(templates[0][0], [["t", "<words>"], ["p", " "], ["t", "<int>"], ["p", " "], ["t", "<words>"]])
 
 
 class RobustnessTest(unittest.TestCase):

@@ -1251,3 +1251,48 @@ separate release would only repeat the merge. Cost if wrong: none for installs (
 Ruling: a stale entry stays pending rather than being dropped, so a failed re-profile loses nothing. Cost if wrong:
 the outbox count includes entries that wait for their source's re-profile.
 - Full suite on 909018d (2026-12-10): 739 passed, 0 failed, 1931 subtests, 621 s, CostTest within its 60 us budget.
+
+### Stage 10.2 offline triage of the new source issues (2026-12-10, Release 9.2)
+- The source issues opened since Release 8 (the old outbox, see the field fix above) were triaged offline: each
+  report's line templates, weighted by their counts, were filled with invented values (valid ones after keys such as
+  level, method, status, port, user) and run through the family parsers. A triage aid, not V7's measure: the reports
+  mask words, so a level or operation word becomes `<text>` and text sources cannot be judged this way. Key=value
+  sources keep their key names and the estimate matched the field metrics where both exist (four issues, 98-100%).
+- Read by the current parsers once the words are valid: the access-key proxy rows (http), logfmt and upper-case-key
+  service logs (app), OpenLDAP access lines (directory), an identity service's bracketed-level lines with a quoted user and an
+  address (app, user and address read), and the audit records (unix).
+- Gap fixed: audit records in text with `log_format=ENRICHED` (six reported sources). The reader lower-cased every
+  key, so the resolved `UID="root"` replaced the raw `uid=0`, and it never named the login user, so a text audit
+  record gave no graph fact. Now the login user (resolved `AUID`, else `acct`, else resolved `UID`) is the user, the
+  raw ids stay numeric, EXECVE's arguments, PROCTITLE's hex and USER_CMD's hex `cmd` give the command, and `success`
+  gives the outcome (`UnixTest.test_enriched_audit_text_names_the_login_user_and_command`,
+  `test_audit_text_without_names_keeps_the_numeric_ids`, both RED first). unix parser version 2, so these sources
+  are profiled again. V9: 44.2 us per event over 2,940 fixture events.
+- #7 (app, 797 of 1,000 read, 79.7%): the events not read are fragments of multi-line object dumps that the relay
+  split into separate events (`}`, `name = "..."` lines), with no level, component or entity; answered on the issue.
+- Gap fixed: container logs shipped as the runtime's JSON record (`log`, `stream`, `time` and orchestrator
+  metadata; one reported source, no family above 1%) were read by no family, since the event is the `log` string.
+  The record is an envelope now: every family reads its `log` as the bare event, the header gives the time, node
+  and container, and an event no family reads shows its own template in the report
+  (`ContainerEnvelopeTest`, RED first). Whether the contained lines reach 80% shows in the re-profile.
+- Gap fixed: a cloud control plane's audit trail in the OCSF schema (API activity; one reported source, 0% for every
+  family) is read by app: action = the operation, component = the service, the actor's user, the source address
+  when it is one, the response error (`AppTest.test_cloud_api_activity_records`, RED first; the user and address of
+  a JSON audit record come from its own reading only).
+- Release 9.2 evidence: full suite on 4c5f1d6, 748 passed, 1,956 subtests (tests and payload_analyzer/tests).
+- Coverage label (owner request): each shapes issue carries `coverage:80-100`, `coverage:50-79` or `coverage:0-49`
+  beside its family label, the share of events the chosen family reads (the best family's when none is chosen);
+  older coverage labels go, hand labels stay, a profile without family scores gets none
+  (`test_issue_labelled_with_its_coverage`, RED first). Issues get it at their next report post.
+- Gap fixed: a record-change audit exported as key="value" columns (table, field, old and new value, user; one
+  reported source) was read by no family. app reads it now: the action `changed <table>.<field>` and the user; the
+  old and new values are not fields (`AppTest.test_record_change_audit`, RED first; a row without a user is not
+  read). app parser version 2, and its signature selects the layout (`SignatureTest`).
+- Answered on their issues, no family can read them: record tables with no activity (asset rows, user directory
+  rows, a dependency map, platform job-queue rows) and two Splunk-generated summaries (risk scores, licence usage),
+  whose entities come from the sources they summarise.
+Ruling: mapping `action`/`operation`/`src` as app aliases was tried and reverted: aliases take precedence over the
+audit readers' own fields and five app readings regressed, for about 55 events of one issue. Cost if wrong: those
+events keep no action or address.
+Ruling: V7 stays BLOCKED on the field metrics: only the re-profile (now with Release 9.2's parsers) measures text
+sources. Cost if wrong: none; the triage only chose what to fix first.
