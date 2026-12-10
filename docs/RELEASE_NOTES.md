@@ -1,5 +1,10 @@
 # Release notes
 
+## Release 11.7 (2026-12-10): evidence without escape noise
+
+- **Escaped line breaks read as spaces.** Evidence from a JSON body inside a JSON event showed `-V\n[2]`; it now
+  reads `-V [2]`. Windows paths keep their backslashes.
+
 ## Release 11.6 (2026-12-10): one activity told once, and where a command sat
 
 - **Steps that matched the same events say so.** When several rules match the same requests (an IDS alert on a

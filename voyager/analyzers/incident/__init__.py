@@ -128,6 +128,9 @@ def patterns(payloads):
 
 
 CONTEXT = 40    # characters kept on each side of what a rule matched, out to the nearest whole word
+# a line break escaped once or more (JSON inside JSON: \n, \\n), read as a space; not when a lowercase letter or digit
+# follows, so Windows paths (C:\new\tools) keep their backslashes
+_ESCAPED_BREAK = re.compile(r"\\+[nrt](?![a-z0-9])")
 
 
 def excerpt(text, rule):
@@ -136,6 +139,7 @@ def excerpt(text, rule):
     masked. The whole event stays in the report's appendix (owner, 2026-12-10: a step showed
     every event in full, not the relevant part)."""
     from voyager.analyzers.anomalies import rules
+    text = _ESCAPED_BREAK.sub(" ", text)
     r = rules.BY_ID.get(rule)
     m = r.rx.search(text) if r is not None and r.rx is not None else None
     if m is None:

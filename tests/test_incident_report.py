@@ -263,6 +263,17 @@ class EvidenceTextTest(unittest.TestCase):
         # a command carried by a request is not one that ran: the request that carried it stays named
         self.assertEqual(where, "outside the URL of POST /v1/chat/completions")
 
+    def test_escaped_line_breaks_read_as_spaces(self):
+        # field digest: a JSON body inside a JSON event showed "python3 -V\\n[2] /usr/bin/perl"
+        from voyager.analyzers import incident
+        out = incident.excerpt('{"m":"x; python3 -V\\n[2] /usr/bin/perl -e 1\\\\n- next"}', "web.cmd")
+        self.assertIn("python3 -V [2] /usr/bin/perl -e 1 - next", out)
+
+    def test_windows_paths_keep_their_backslashes(self):
+        from voyager.analyzers import incident
+        out = incident.excerpt(r"run cmd /c dir C:\new\tools\n1", "web.cmd")
+        self.assertIn(r"C:\new\tools\n1", out)
+
     def test_context_kept_when_no_space_follows_the_match(self):
         from voyager.analyzers import incident
         text = "x /bin/bash," + ",".join(f"arg{i}" for i in range(40))
