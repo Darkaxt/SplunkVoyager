@@ -1,0 +1,3 @@
+{"status": "0x0", "auditEvent": "FILE_OPEN_READ", "fullPath": "C:\\shares\\finance\\report.xlsx", "origin": "Filer", "proto": "SMB2", "node": "nas1", "clientAddr": "192.0.2.41", "ownerSid": "S-1-5-21-1000-2000-3000-1104", "nodeAddr": "198.51.100.5"}
+{"status": "0x0", "auditEvent": "FILE_RENAME", "fullPath": "\\\\nas1\\shares\\hr\\old.docx", "newPath": "\\\\nas1\\shares\\hr\\new.docx", "origin": "Filer", "proto": "SMB3", "node": "nas1", "clientAddr": "192.0.2.42", "ownerSid": "S-1-5-21-1000-2000-3000-1105", "nodeAddr": "198.51.100.5", "numericUser": 1105}
+{"status": "0x0", "auditEvent": "DIR_CREATE", "fullPath": "D:\\data\\projects\\new", "origin": "Filer", "proto": "NFS3", "node": "nas2", "clientAddr": "203.0.113.17", "ownerSid": "jdoe", "nodeAddr": "198.51.100.6"}

@@ -26,7 +26,7 @@ from voyager.sources.shape import Profile
 PROFILE_VERSION = Profile.VERSION
 
 SCHEMA_VERSION = 2
-PREFIX = {"index": "ix", "sourcetype": "st", "source": "src", "host": "h"}
+PREFIX = {"index": "ix", "sourcetype": "st", "source": "src", "host": "h", "investigation": "inv"}
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);

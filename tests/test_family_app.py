@@ -195,6 +195,25 @@ class AppTest(unittest.TestCase):
             with self.subTest(raw=raw):
                 self.assertFalse(app.recognised(self.parse(raw)))
 
+    def test_file_access_audit_records(self):
+        # A file server's access audit as flat JSON: the event word, the Windows path, the client address and the
+        # user (its SID or name), whatever the key names; the path is the object reached.
+        self.check_fixture("app_file_access_audit.log", [
+            dict(action="FILE_OPEN_READ", object="C:\\shares\\finance\\report.xlsx", client_ip="192.0.2.41",
+                 user="S-1-5-21-1000-2000-3000-1104", level=None),
+            dict(action="FILE_RENAME", object="\\\\nas1\\shares\\hr\\old.docx", client_ip="192.0.2.42",
+                 user="S-1-5-21-1000-2000-3000-1105"),
+            dict(action="DIR_CREATE", object="D:\\data\\projects\\new", client_ip="203.0.113.17", user="jdoe"),
+        ])
+        app = families.get("app")
+        self.assertEqual(app.facts(self.parse(events("app_file_access_audit.log")[2]["_raw"])),
+                         [("ip", "203.0.113.17", "logged-on-as", "account", "jdoe")])
+        for raw in ('{"auditEvent": "FILE_OPEN", "clientAddr": "192.0.2.41"}',          # no path, no user
+                    '{"fullPath": "C:\\\\x\\\\y", "clientAddr": "192.0.2.41", "ownerSid": "S-1-5-21-1"}',   # no event
+                    '{"auditEvent": "FILE_OPEN", "fullPath": "C:\\\\x", "clientAddr": "nas1", "ownerSid": "S-1"}'):
+            with self.subTest(raw=raw):
+                self.assertFalse(app.recognised(self.parse(raw)))
+
     def test_audit_lookalikes_are_not_read(self):
         for raw in ('{"type":"request","request":{"path":"x"}}', '{"type":"response","auth":{"display_name":"x"}}',
                     "ACTION :[3] 'abc'", "x\ty\tz\tw\tv\tu\tMedium\tmsg\tid"):

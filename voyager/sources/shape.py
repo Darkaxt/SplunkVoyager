@@ -246,17 +246,37 @@ def _quoted(q: str, inner) -> list:
     return [["p", '"'], *(inner(body) if body else []), ["p", '"']]
 
 
-def pieces(raw: str, xml: bool = False) -> list:
+KEEP_OPEN, KEEP_CLOSE = "\ue000", "\ue001"     # around the index of a `keep` placeholder in the raw text
+_KEPT = re.compile(KEEP_OPEN + r"(\d+)" + KEEP_CLOSE)
+
+
+def _kept_word(x: str, keep: list) -> list:
+    """F1: a word holding placeholders: each written as itself, the text around it pieced as usual."""
+    if KEEP_OPEN not in x:
+        return _word(x)
+    out: list = []
+    for i, part in enumerate(_KEPT.split(x)):
+        if i % 2:
+            out.append(["p", keep[int(part)]] if int(part) < len(keep) else ["t", token(part)])
+        elif part:
+            out += pieces(part)
+    return out
+
+
+def pieces(raw: str, xml: bool = False, keep: list | None = None) -> list:
+    """The event as [kind, text] pieces, values masked. `keep`: placeholders written in the raw text as
+    KEEP_OPEN index KEEP_CLOSE, shown as themselves where they stand (quoted or not)."""
+    _word_ = (lambda x: _kept_word(x, keep)) if keep else _word
     out: list = []
     for m in _PIECE.finditer(raw.replace("\r\n", "\n")):
         if m.group("kv"):
             v = m.group("v")
             out += [["k", m.group("k")], ["p", "="]]
-            out += _quoted(v, _word) if v.startswith('"') and len(v) > 1 else (_word(v) if v else [])
+            out += _quoted(v, _word_) if v.startswith('"') and len(v) > 1 else (_word_(v) if v else [])
         elif m.group("qk"):
             out += _quoted(m.group("qk"), _key)
         elif m.group("q"):
-            out += _quoted(m.group("q"), _word)
+            out += _quoted(m.group("q"), _word_)
         elif m.group("sp"):
             out.append(["p", m.group("sp")])
         elif m.group("run"):
@@ -268,7 +288,7 @@ def pieces(raw: str, xml: bool = False) -> list:
             if lead:
                 out.append(["p", lead])
             if core:
-                out += _key(core) if tag else _word(core)
+                out += _key(core) if tag else _word_(core)
             if run[len(lead) + len(core):]:
                 out.append(["p", run[len(lead) + len(core):]])
         else:

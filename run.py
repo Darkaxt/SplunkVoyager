@@ -277,7 +277,8 @@ def start_application(open_browser=True):
     threading.Thread(target=source_profiler, daemon=True, name="profiler").start()
 
     def beacon():
-        """Release 8.1: five minutes after start, then every hour, rewrite the beacon issue while posting is on."""
+        """Release 8.1: five minutes after start, then every hour, rewrite the beacon issue while posting is on; F5:
+        then digest the investigations whose entity map or digest logic changed."""
         import time as _t
         from app.services import workbench as _wb
         delay = 300
@@ -287,6 +288,9 @@ def start_application(open_browser=True):
             n = _wb.beacon_tick()
             if n:
                 logger.info(f"Beacon issue #{n} updated")
+            q = _wb.digest_tick()                   # F5: investigations report back (never raises)
+            if q:
+                logger.info(f"{q} investigation digest(s) queued")
     threading.Thread(target=beacon, daemon=True, name="beacon").start()
     try:
         from voyager import updater
