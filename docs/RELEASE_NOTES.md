@@ -2,8 +2,10 @@
 
 ## Release 11.18 (2026-12-10): no accounts or hosts made of words or path pieces
 
-- **Prose about a user names no account**: "the user has two files" gave the accounts has, and, profile. Only an
-  upper-case `USER name` (an FTP login) counts now; `user=`, `login=` and similar fields are unchanged.
+- **Prose about a user names no account**: "the user has two files" gave the accounts has, and, profile. In free text,
+  "user X" names an account only as sshd and PAM write it (`invalid user X`, `for user X`) or as an FTP `USER X`;
+  `user=`, `login=` and similar fields are unchanged. "Failed password for invalid user X" no longer also gives
+  the account "invalid".
 - **A path names no host unless it starts a share path**: pieces of JSON-escaped paths (`C:\\Windows\\...`,
   `a\\nt\\x`) gave the hosts windows, nt, 10. A share path (`\\server\share`, escaped or not) still names its
   server.

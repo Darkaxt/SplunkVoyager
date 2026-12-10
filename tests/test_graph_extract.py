@@ -80,6 +80,11 @@ class ExtractTest(unittest.TestCase):
         self.assertEqual({v for t, v in got if t == "account"}, set())
         self.assertIn(("account", "jdoe"), extract("ftp: USER jdoe"))            # the FTP command still names one
         self.assertIn(("account", "jdoe"), extract("login=jdoe from 203.0.113.9"))
+        # sshd and PAM write the keyword in lower case
+        ssh = extract("sshd[2211]: Failed password for invalid user admin from 203.0.113.9 port 40001 ssh2")
+        self.assertEqual({v for t, v in ssh if t == "account"}, {"admin"})
+        self.assertIn(("account", "root"), extract("sshd[1]: Invalid user root from 203.0.113.9"))
+        self.assertIn(("account", "jdoe"), extract("pam_unix(sshd:session): session opened for user jdoe by (uid=0)"))
 
     def test_an_escaped_path_names_no_host(self):
         # field digest v15: JSON-escaped paths (a\\b\\c, C:\\Windows\\x, \\n\\) became hosts b, windows, n

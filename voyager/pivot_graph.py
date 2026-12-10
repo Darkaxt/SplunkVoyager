@@ -599,7 +599,10 @@ RE_UNC = re.compile(r"(?<![\w:\\])(?:\\\\){1,2}([A-Za-z0-9][\w.-]{0,253})\\")
 RE_ACCOUNT = re.compile(
     r"(?i)(?<![\w-])(?:user(?:_?name)?|uid|userid|login|account(?:_?name)?|TargetUserName|SubjectUserName|"
     r"src_user|WL_USERNAME|node-manager-username)[\"']?\s*(?:=|:|>)\s*[\"']?([A-Za-z0-9._@$\\-]{2,64})")
-RE_ACCOUNT2 = re.compile(r"(?i)\b(?:with userid|requested by|password for|(?-i:USER)|nmConnect)\s+([A-Za-z0-9._@$\\-]{2,64})")
+# "user" in free text names an account only as sshd/PAM write it (invalid/illegal/for user X) or as FTP's USER X;
+# "the user has ..." does not (field digest v15)
+RE_ACCOUNT2 = re.compile(r"(?i)\b(?:with userid|requested by|password for(?:\s+(?:invalid|illegal)\s+user)?|"
+                         r"(?:invalid|illegal|for)\s+user|(?-i:USER)|nmConnect)\s+([A-Za-z0-9._@$\\-]{2,64})")
 RE_SFTP = re.compile(r"\[(?:SFTP|FTPS?|HTTPS?):[^:\]]+:([^:\]]+):[^\]]*\]")
 NOT_ACCOUNTS = {"-", "null", "none", "n/a", "unknown", "true", "false", "anonymous", "the", "a", "is"}
 STACK_LINE = re.compile(r"^\s*(?:at\s+[\w$.]+\(|\.\.\.\s*\d+\s+more|Caused by:)")
