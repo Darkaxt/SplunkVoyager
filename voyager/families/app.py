@@ -158,10 +158,13 @@ class App(Family):
         '[\\"\']type[\\"\']\\s*:\\s*[\\"\'](?:request|response)[\\"\']',
         '\\t(?:Medium|High|Unexpected|Monitorable|Verbose|VerboseEx|Critical)\\s*\\t',
         '\\btablename=\\"[^\\"]+\\".*\\bfieldname=\\"|\\bfieldname=\\"[^\\"]+\\".*\\btablename=\\"',
+        # a file access audit: an event word and a client address, either order
+        '(?i)\\w*(?:event|operation|action)(?:_?type|_?name)?\\"\\s*:\\s*\\"[A-Za-z][\\w.-]*\\".*\\"\\w*client\\w*\\"\\s*:\\s*\\"\\d',
+        '(?i)\\"\\w*client\\w*\\"\\s*:\\s*\\"\\d.*\\w*(?:event|operation|action)(?:_?type|_?name)?\\"\\s*:\\s*\\"[A-Za-z]',
     )
-    version = 2
+    version = 3
     fields = ("time", "level", "thread", "component", "message", "user", "client_ip", "url", "session", "error",
-              "action")
+              "action", "object")
     aliases = {
         "time": ("time", "timestamp", "@timestamp", "@t", "msg@time", "event@timestamp"),
         "level": ("level", "levelname", "severity", "log.level", "@l", "msg@level", "event@level"),
@@ -329,7 +332,47 @@ def _json_audit(raw):
         return got
     if '"class_uid"' in raw and '"operation"' in raw:
         return _cloud_api(raw)
+    if "\\\\" in raw:                                       # a JSON-escaped backslash: maybe a Windows path
+        return _file_audit(raw)
     return ()
+
+
+_WIN_PATH = re.compile(r"(?:[A-Za-z]:\\|\\\\[^\\\s]+\\)")
+_EVENT_KEY = re.compile(r"(?:event|operation|action)(?:_?type|_?name)?$", re.I)
+_EVENT_WORD = re.compile(r"[A-Za-z][\w.-]{0,80}")
+_ACCOUNT_KEY = re.compile(r"sid|user|account", re.I)
+
+
+@lru_cache(maxsize=8)
+def _file_audit(raw):
+    """A file server's access audit as one flat JSON record, whatever its key names: the event word (a key ending in
+    event, operation or action), the first Windows path (drive or share) as the object, the address under a client
+    key, and the user under a SID, user or account key. Read only with the event, the path and a client address."""
+    try:
+        ev = json.loads(raw)
+    except ValueError:
+        return ()
+    if not isinstance(ev, dict):
+        return ()
+    got = {}
+    for k, v in ev.items():
+        if not isinstance(v, str) or v.strip().lower() in SKIP:
+            continue
+        if "object" not in got and _WIN_PATH.match(v):
+            got["object"] = v
+        elif "action" not in got and _EVENT_KEY.search(k) and _EVENT_WORD.fullmatch(v):
+            got["action"] = v
+        elif "client_ip" not in got and "client" in k.lower():
+            try:
+                ip_address(v)
+            except ValueError:
+                continue
+            got["client_ip"] = v
+        elif "user" not in got and _ACCOUNT_KEY.search(k):
+            got["user"] = v
+    if not ("action" in got and "object" in got and "client_ip" in got):
+        return ()
+    return tuple(("audit record", k, v) for k, v in got.items())
 
 
 def _obj(v) -> dict:
