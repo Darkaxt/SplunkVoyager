@@ -1,5 +1,15 @@
 # Release notes
 
+## Release 11.13 (2026-12-10): the summary pairs what with where
+
+- **Credentials in clear names each kind with its own hosts**: "db_password on web-01, private key on db-01", not
+  kinds and hosts in two lists that read as paired.
+- **Data taken out shows what left**: each step's payload (the upload command and its destination), or the amount of
+  a volume spike, each with its own hosts and step, instead of the rule's title.
+- **Sources read includes every source a detection came from**, not only the profiled ones.
+- IDS alert counts read "1 alert"; scope criteria and notes end with a period.
+- Investigation digest version 13.
+
 ## Release 11.12 (2026-12-10): commands run or only sent
 
 - **The summary tells commands that ran from commands only sent.** "Commands run" is now "Commands", and says how
