@@ -235,6 +235,23 @@ class IncidentReportTest(unittest.TestCase):
                 self.assertRegex(steps, r"in parameter id of /p,")
                 self.assertIn("1' UNION SELECT password FROM users--", steps)
 
+    def test_a_patterns_payloads_are_folded_in_the_markdown(self):
+        # less is better: the pattern line already says 25 distinct payloads; each stays one click away
+        steps = self.md[self.md.find("## Steps"):self.md.find("## Context")]
+        fold = steps[steps.find("<details>"):steps.find("</details>")]
+        self.assertIn("<summary>The 25 payloads</summary>", fold)
+        for i in range(25):
+            self.assertIn(f"{i}' AND SLEEP(5)--", fold)
+
+    def test_scope_lines_end_with_a_period(self):
+        scope = self.md[self.md.find("## Scope and limits"):]
+        self.assertRegex(scope, r"- Sources read: [^\n]*\.\n")
+
+    def test_context_action_names_the_context_table(self):
+        acts = self.md[self.md.find("## Recommended actions"):self.md.find("## Scope")]
+        self.assertNotIn("Spread", acts)
+        self.assertIn("- New sources and spikes: ", acts)
+
     def test_whole_events_in_a_folded_appendix(self):
         tail = self.html[self.html.find("Scope and limits"):]
         self.assertIn("Events behind each step", tail)
@@ -323,6 +340,15 @@ class SummaryPartsTest(unittest.TestCase):
         s = self.step(1, "Credentials in clear", [incident.mask("-H, Authorization: ApiKey dXNlcjpwYXNzd29yZDEyMzQ=")])
         self.assertEqual(incident.cred_kinds([s]), ["Authorization header"])
 
+    def test_a_command_line_password_is_masked_and_named_by_its_account(self):
+        # field digest v9, 2026-12-10: the account's password given to curl -u showed in clear, as a command only
+        from voyager.analyzers import incident
+        text = incident.mask("curl -s --ntlm -u CORP\\jdoe:Winter2026@x -H Host: example.org https://example.org/")
+        self.assertNotIn("Winter2026", text)
+        self.assertIn("-u CORP\\jdoe:**** -H", text)
+        s = self.step(1, "Credential in clear", [text])
+        self.assertEqual(incident.cred_kinds([s]), ["password of CORP\\jdoe"])
+
 
 class AlertPhaseTest(unittest.TestCase):
     def test_an_alert_names_the_phase_its_signature_describes(self):
@@ -389,6 +415,13 @@ class NoLinkTest(unittest.TestCase):
         # generic: an investigation without commands or credentials says so in one line, no empty answers
         self.assertIn("Not seen: commands run, credentials in clear.", sit)
         self.assertNotIn("Commands run:", sit)
+
+    def test_context_only_action_does_not_point_at_steps(self):
+        # generic: an investigation with spikes but no attack steps has no "steps above" to blame
+        from voyager.analyzers.incident import actions
+        acts = dict(actions({"steps": [], "phases": [], "context": [{"n": "C1"}]}))
+        self.assertEqual(list(acts), ["New sources and spikes"])
+        self.assertNotIn("steps above", acts["New sources and spikes"])
 
     def test_empty_store_still_writes_a_report(self):
         tmp = tempfile.mkdtemp()
