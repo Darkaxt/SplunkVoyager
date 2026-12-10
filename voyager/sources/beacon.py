@@ -5,6 +5,7 @@ Only numbers, fixed words and pseudonyms leave: never real source names, paths, 
 """
 from __future__ import annotations
 
+import json
 import re
 import sys
 import threading
@@ -45,11 +46,19 @@ def resources(data_dir) -> dict:
     cpu_pct = None
     if prev and now > prev[0]:
         cpu_pct = 100 * (cpu_s - prev[1]) / (now - prev[0]) / (psutil.cpu_count() or 1)
-    jobs, jobs_rss = 0, 0
+    jobs, jobs_rss, each = 0, 0, []
     for c in me.children(recursive=True):
         try:
-            jobs_rss += c.memory_info().rss
+            rss = c.memory_info().rss
+            jobs_rss += rss
             jobs += 1
+            ct = c.cpu_times()
+            try:
+                name = program(c.cmdline())
+            except (psutil.AccessDenied, OSError):
+                name = "unknown"
+            each.append({"program": name, "cpu_s": ct.user + ct.system, "rss_mb": rss / 2**20,
+                         "started": c.create_time()})
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             continue
     vm = psutil.virtual_memory()
@@ -58,9 +67,32 @@ def resources(data_dir) -> dict:
     except OSError:
         free = None
     return {"app_rss_mb": me.memory_info().rss / 2**20, "app_cpu_pct": cpu_pct, "processes": jobs,
-            "processes_rss_mb": jobs_rss / 2**20, "ram_used_pct": vm.percent,
+            "processes_rss_mb": jobs_rss / 2**20, "jobs": each, "ram_used_pct": vm.percent,
             "ram_available_gb": vm.available / 2**30, "cpus": psutil.cpu_count() or 0,
             "disk_free_gb": None if free is None else free / 2**30}
+
+
+def program(argv) -> str:
+    """Release 10.2: what a job process runs, as fixed words only: its module or script name, and for a job
+    runner the job's kind; never its arguments (paths, investigation names, search terms)."""
+    args = [str(a) for a in (argv or [])]
+    if "-m" in args[1:]:
+        i = args.index("-m", 1)
+        mod = re.sub(r"[^A-Za-z0-9_.]", "", args[i + 1] if i + 1 < len(args) else "")[:60] or "python"
+        if mod != "voyager.jobrun":
+            return mod
+        kind = None
+        if i + 2 < len(args):
+            try:
+                kind = json.loads((Path(args[i + 2]) / "job.json").read_text(encoding="utf-8")).get("kind")
+            except (OSError, ValueError, AttributeError):
+                kind = None
+        kind = re.sub(r"[^A-Za-z0-9_-]", "", str(kind or ""))[:30]
+        return f"jobrun {kind}" if kind else "jobrun"
+    for a in args[1:]:
+        if a.lower().endswith(".py"):
+            return re.sub(r"[^A-Za-z0-9_.-]", "", Path(a).name)[:60] or "script"
+    return re.sub(r"[^A-Za-z0-9_.-]", "", Path(args[0]).stem)[:60] if args else "unknown"
 
 
 def _group(name) -> str:
@@ -224,6 +256,12 @@ def render(snap: dict) -> str:
               f"| Outbox | {', '.join(f'{n} {s}' for s, n in sorted(q.items())) or 'empty'} |",
               f"| Sources with an issue | {snap['reported']} |",
               f"| Parsers | {', '.join(f'{k} v{v}' for k, v in sorted(snap['parsers'].items()))} |", ""]
+    if r.get("jobs"):
+        lines += ["### Job processes", "", "| Program | CPU since it started | Memory | Started |",
+                  "| --- | --- | --- | --- |"]
+        lines += [f"| {j['program']} | {_num(j['cpu_s'], '{:,.0f} s')} | {_num(j['rss_mb'], '{:,.0f} MB')} | "
+                  f"{_age(j['started'], now)} |" for j in sorted(r["jobs"], key=lambda j: -j["cpu_s"])]
+        lines.append("")
     if snap.get("threads"):
         lines += ["### Threads", "", "| Thread | Count | CPU since the last beacon |", "| --- | --- | --- |"]
         lines += [f"| {name} | {g['count']} | {_num(g['cpu_s'], '{:,.0f} s')} |"

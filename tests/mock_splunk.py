@@ -122,6 +122,8 @@ def profiler(search):
         from voyager import families
         st = re.sub(r"\\(.)", r"\1", m.group(1))
         raws = [ev["raw"] for ev in EV if ev["sourcetype"] == st]
+        head = re.search(r"\| head (\d+) ", search)
+        raws = raws[:int(head.group(1))] if head else raws
         row = {"events": len(raws)}
         for f in families.FAMILIES:
             row[f.name] = sum(any(re.search(r, raw) for r in f.signature) for raw in raws)

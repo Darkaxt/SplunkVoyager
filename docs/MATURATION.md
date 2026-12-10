@@ -1398,3 +1398,29 @@ not read. Cost if wrong: local-only audit records stay unread and show as such i
   Not yet diagnosed; the next beacon shows its position.
 Ruling: the beacon's busy-code sample costs 2 s of the hourly beacon thread. Cost if wrong: none to the user; the
 sample may miss a short burst.
+
+### Release 10.2 evidence (2026-12-10): the profiler made no progress
+
+- Field report (shapes #1): about 90 outbox rows "blocked" with size 0. Beacon at 10:59 UTC: profiler running for
+  9.6 h, "at Profiling sourcetypes 12 of 2301", coverage unchanged since Release 9.1.
+- Root cause: `families.signature_spl` ran every family's regexes over every event of the source's last 24 hours,
+  and the profiler orders the biggest sources first, so each took close to an hour (12 in 9.6 h). The blocked rows
+  are reports from before Release 6.1's per-line withholding; `profiled_since` re-profiles them only when the run
+  reaches them, which it never did.
+- Fix: the signature search reads the newest 100,000 events of the window (`| head 100000` before the evals, so
+  Splunk stops early), and the window is stated in the report (`SearchTest.test_stats_only_with_the_window_stated`,
+  `ProfilerTest.test_signature_search_counts_in_the_report`, RED first). Sources with a blocked report come first
+  in the run (`ProfilerTest.test_blocked_sources_profiled_first`, RED 'access_combined' != 'squid').
+- The owner asked why everything runs in run.py. It does not: jobs (profiler, rebuilds, exports) are separate
+  processes at below-normal priority, and the app process was 65 MB with little CPU at 10:59; Task Manager groups
+  the job processes under run.py. The beacon now lists each job process by program and job kind with CPU, memory
+  and age (`BeaconTest.test_each_job_process_is_listed_by_its_program`,
+  `test_a_job_runner_is_named_by_its_job_kind`, RED first).
+Ruling: signature counts over the newest 100,000 events of the last 24 h. The whole-day regex search ran for hours
+on big sources and no profile finished since Release 9.1. This is a stated criterion, not a hidden cap. Cost if
+wrong: the counts describe the newest part of the day; a source whose writers vary by time of day may read
+differently.
+Ruling: blocked sources are profiled first, before the unparsed and biggest ones. Cost if wrong: the unparsed
+sources wait for about 90 profiles.
+Ruling: a job process is named by its module or script file name and its job's kind, never its arguments. Cost if
+wrong: none known; these are this program's fixed words.
