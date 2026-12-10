@@ -581,14 +581,20 @@ forest to the trees, adding abstraction layers that explain the chain of events,
 - **I1** A new analyzer, `incident` ("Incident report"), writes `incident_report.html` (self-contained, readable
   without scripts, prints cleanly) and `incident_report.md` with the same content, from the investigation's
   entity-mapper store and its anomalies.
-- **I2** Layers, top down; each summarises the one beneath and points to it: (1) **Situation**: one paragraph:
-  what was detected, when, where, how severe, the probable entry point and how far it reached. (2) **Chain of
-  phases**: the kill-chain phases found (probing, initial access, execution, persistence, credential access,
-  collection and exfiltration, command and control, other network alerts, spread and follow-on activity), each with
-  its time span, its detections and its link to the phases before. (3) **Steps**: every detection in time order
-  with its source, hosts, indicators and its link to an earlier step. (4) **Evidence**: under each step, every
-  distinct payload (URL-decoded; the request or command, or the IDS signature with its addresses) with its count and
-  first time, and in the HTML its events.
+- **I2** Layers, top down; each summarises the one beneath and points to it (revised 2026-12-10, Release 11.5, from
+  the owner's goal: "The purpose is clarity, less is better. We need to be able to tell how the account was
+  compromissed, if it leaked the passwords or was only using remote command calls, what suspicious actities it
+  triggered and so on", and "the approach should try to be as generic as possible, so the next investigation that
+  is not about a compromissed account won't get penalized"): (1) **Summary**: labelled answers, each present only
+  when a detection gives it, each naming its steps: how it started (the probable entry point, or the earliest sign
+  and that nothing links to it), commands run (with the most common command), credentials in clear (by name or
+  kind, and whether before or after the first command), data taken out, IDS alerts (signatures and counts), other
+  attack patterns, one "not seen" line for the absent questions, and one line pointing to the context table.
+  (2) **Timeline**: one row per attack step: time, phase and ATT&CK technique, what, where, amount. (3) **Steps**:
+  every attack detection in time order with its source, hosts and its link to an earlier step. (4) **Evidence**:
+  under each step, every distinct payload (URL-decoded; the request or command, or the IDS signature with its
+  addresses) with its count and first time, and in the HTML its events. New sources and spikes are **context**
+  (changes in the period, not attack patterns): a table of their own, not steps.
 - **I3** Links state their evidence. A later step "most likely led to" from an earlier one only when both hold the
   same indicator (address, domain, URL, account or email) other than the investigated values; "then, on the same
   host" when they share only a host; otherwise "followed by", with the time between. The probable entry point is
@@ -596,14 +602,14 @@ forest to the trees, adding abstraction layers that explain the chain of events,
   none, the report names the earliest sign of attack instead and says that no link was found.
 - **I4** Credentials in clear and private key material are masked everywhere in the report (the key or name and
   the separator stay).
-- **I5** Indicators (every address, domain, URL, account, email and host of the detection events, other than the
+- **I5** Indicators (every address, domain, URL, account, email and host of the attack steps' events, other than the
   investigated values, with first and last time and the steps that hold it), recommended actions for the phases
   found, and scope and limits (period, sources read, each criterion used, notes of the anomalies analysis, and that
   links are inferred from time and shared indicators, not proven).
 - **I6** Nothing is capped (N): every detection, payload and indicator is in both files.
 *Accept:* an invented case (SQL injection, then a command injection that downloads from an external address, then
-an upload to the same address from another source, then a new source) gives a Situation naming the SQL injection
-date and the entry point, phases in kill-chain order, "most likely led to" between the command injection and the
+an upload to the same address from another source, then a new source) gives a summary naming the SQL injection
+date and the entry point, a timeline in kill-chain order, "most likely led to" between the command injection and the
 upload via the external address, the decoded SQL payload, a masked credential, no unmasked secret, the same steps in
 the Markdown; full suite green.
 
@@ -1590,3 +1596,29 @@ word shows in the digest's report; best effort, issues can be trimmed.
 Ruling: the long indicator lists in link sentences stay in full (no numeric caps). Cost if wrong: long lines.
 Note: the first full run failed only `test_every_family_within_budget` (65.8 us under full-suite load); alone it
 measured 41.4 and 41.2 us (budget 60); the families do not call the changed redact.
+
+### Release 11.5 evidence
+
+Owner's goal (2026-12-10): clarity, less is better; tell how the account was compromised, whether credentials
+leaked or only remote commands ran, and what suspicious activity it triggered; generic, so an investigation that
+is not about a compromise is not penalised. I2 revised accordingly (above). The #153 digest v4 had 28 steps, 16 of
+them new sources labelled "Spread and follow-on activity", and link sentences listing 30+ shared addresses.
+
+- `build()` splits findings into attack steps (1..) and context (C1..); links, phases, indicators and actions use
+  the attack steps; IDS steps carry their signature counts.
+- `summary()` replaces the Situation paragraph; `cred_kinds()` names credentials from the masked evidence;
+  `_top()` shows the most common command; `_range()` gives one time for a single moment.
+- Markdown and HTML: Summary, Timeline, Steps, Context, Indicators, Recommended actions, Scope and limits.
+- Tests (each RED, then GREEN): `test_summary_names_the_entry_point`, `test_summary_answers_what_ran_leaked_and_left`,
+  `test_summary_shows_the_command_that_ran`, `test_a_single_moment_is_one_time_not_a_range`,
+  `test_spikes_and_new_sources_are_context_not_steps`, `SummaryPartsTest` (link naming, credential kinds), the
+  layers, phases and no-link tests reworked; the digest's report headings.
+
+Ruling: a link names the indicator the fewest steps hold and counts the rest. This revises the 11.4 ruling that
+link lists stay in full. Every value stays in the indicators table with its steps, so nothing is dropped; the count
+is a summary, not a cap. Cost if wrong: the reader opens the table to see the rest.
+Ruling: the summary shows a question only when a detection answers it, plus one "not seen" line for commands,
+credentials, data taken out and IDS alerts when some attack step exists. Cost if wrong: an absent answer reads as
+"not looked for"; the scope lists each criterion used.
+Ruling: "data taken out" says "possibly": a dump tool or a volume spike shows an attempt or a transfer, not what
+left. Cost if wrong: understatement, which the steps correct.

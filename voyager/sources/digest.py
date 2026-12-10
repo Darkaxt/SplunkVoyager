@@ -17,7 +17,7 @@ from voyager import families
 from voyager.sources.anonymise import ValueSet, _checked_names, _found, key_ok
 from voyager.sources.shape import KEEP_CLOSE, KEEP_OPEN, keywords, normalize, pieces, segments, token
 
-VERSION = 5                                       # Release 11.4: credentials after an auth scheme, words kept
+VERSION = 6                                       # Release 11.5: the report opens with a summary
 
 
 def _rules_version() -> str:
