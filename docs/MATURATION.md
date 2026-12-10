@@ -660,7 +660,7 @@ of the active stage is in `docs/plans/`.
 | 10.2 | BLOCKED (2026-12-09; Release 8.1 shipped) | V1-V6, V8-V10 (incl. the Stage 10 deferral L2 as V8) | 1 (V7: external, the issues' metrics after the owner's installs re-profile; resumes when they arrive); V11 (owner, 2026-12-09) done in Release 9.1, see "V11 evidence" | 0 | **Release 8**, **Release 8.1**; see "Stage 10.2 evidence" below |
 | 11 | COMPLETE (2026-12-09) | E1-E9, L6 (http injection and command payloads), U1 | 0 | 0 | **Release 9**; see "Stage 11 evidence" below |
 | 11.1 | COMPLETE (2026-12-10) | F1-F7, U1 | 0 | 0 | **Release 10**; see "Stage 11.1 evidence" below (Stage 10.2 stays BLOCKED on V7) |
-| 11.2 | ACTIVE (2026-12-10) | | | | |
+| 11.2 | DONE (2026-12-10) | I1-I6 | 0 | 0 | **Release 11**; full suite 793 passed, 1983 subtests, 0 failed; see "Stage 11.2 evidence" below |
 | 12 | PLANNED | | | | L6 windows and directory detections and L7, once the family facts show in the field |
 
 ### Stage 1 evidence (2026-12-08)
