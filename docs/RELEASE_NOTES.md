@@ -1,5 +1,15 @@
 # Release notes
 
+## Release 11.22 (2026-12-10): actions say what they are about
+
+- **Each recommended action names its steps and hosts** ("Credential access (steps 1, 5 on web-01): Rotate ..."),
+  so the reader knows which credentials to rotate and which hosts to inspect.
+- **A password field names the account beside it**: 'password":"****","username":"x"' or 'user=x&passwd=****' reads
+  "password of x", not a bare "password".
+- **Escaped newlines are no longer a host**: a value starting with escaped line breaks (\\n\\n) gave host "n". A share
+  path now needs as many backslashes after its host as its escaping puts before it.
+- Investigation digest version 22.
+
 ## Release 11.21 (2026-12-10): a detection seen all along is not how it started
 
 - **A step seen over at least half the period is background** (scanning, a noisy rule): it is still listed as a
