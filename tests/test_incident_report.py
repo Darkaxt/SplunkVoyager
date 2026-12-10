@@ -315,6 +315,21 @@ class SummaryPartsTest(unittest.TestCase):
         self.assertEqual(incident.cred_kinds([s]), ["Authorization header"])
 
 
+class AlertPhaseTest(unittest.TestCase):
+    def test_an_alert_names_the_phase_its_signature_describes(self):
+        # field digest v8: a web shell command, a runtime exec and a cmdlet in a response read "Other network alerts"
+        from voyager.analyzers import incident
+        cases = {"Webshell command =dir%20": "persistence",
+                 "Inbound Java Runtime Exec in HTTP POST": "execution",
+                 "Powershell ScheduledTasks cmdlet Get-ScheduledTask command in HTTP Body Response": "execution",
+                 "bin bash base64 encoded Remote Code Execution": "access",
+                 "Possible port scan": "probing",
+                 "Known botnet beacon": "c2",
+                 "Unusual TLS version": "network"}
+        got = {sig: incident.phase_of({"rule": "ids.alert", "signature": sig}) for sig in cases}
+        self.assertEqual(got, cases)
+
+
 class IndicatorGroupsTest(unittest.TestCase):
     def test_values_held_by_the_same_steps_share_one_row(self):
         # field digest: 665 indicator rows, 261 of them held by the same two steps

@@ -188,8 +188,12 @@ def phase_of(f):
             return "probing"
         if re.search(r"trojan|malware|botnet|\bc2\b|cnc|command and control|beacon", text):
             return "c2"
-        if re.search(r"exploit|attack|injection|web_server|overflow|rce", text):
+        if re.search(r"web ?shell", text):
+            return "persistence"
+        if re.search(r"exploit|attack|injection|web_server|overflow|rce|remote code execution", text):
             return "access"
+        if re.search(r"\bexec\b|command|cmdlet|powershell", text):     # a command sent or its output returned
+            return "execution"
         return "network"
     return RULE_PHASE.get(f["rule"], "follow")
 
