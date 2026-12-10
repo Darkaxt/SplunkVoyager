@@ -1,6 +1,7 @@
 """Stage 11.1 (F1-F7): an investigation's sanitised digest, its issue and the feedback-autoupgrade loop.
 Invented fixtures only (documentation addresses, example domains)."""
 import hashlib
+import re
 import shutil
 import sys
 import tempfile
@@ -102,6 +103,20 @@ class DigestTest(_Cases, unittest.TestCase):
         sec = self.abody.split("web.sqli", 1)[1]
         self.assertRegex(sec, r"\+41h0[0-9]m")
         self.assertRegex(sec, r"\{SEED_1\}")
+
+    def test_each_template_written_once(self):
+        # Release 11.1: the first field digest repeated each event template under its source and under every
+        # detection holding it (1,049 template lines, 784 distinct, 6.1 MB); a repeated one is now written once in
+        # the Templates section and the rows name it
+        from collections import Counter
+        for name, body in (("legacy", self.body), ("anomalies", self.abody)):
+            with self.subTest(name):
+                rows = [x for x in body.splitlines() if x.count("\t") >= 3 and not x.startswith("events\t")]
+                texts = Counter(x.split("\t")[-1] for x in rows if not re.fullmatch(r"see T\d+", x.split("\t")[-1]))
+                self.assertEqual([t for t, n in texts.items() if n > 1], [])
+                for ref in re.findall(r"\tsee (T\d+)\n", body):
+                    self.assertRegex(body.split("### Templates", 1)[1], rf"\n{ref}\t\S")
+        self.assertRegex(self.abody, r"\tsee T\d+\n")         # the SQL injection event is also a kept sample
 
     def test_versions_stated(self):
         self.assertIn(f"Digest {digest.VERSION}", self.body)

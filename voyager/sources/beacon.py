@@ -58,7 +58,38 @@ def resources(data_dir) -> dict:
             except (psutil.AccessDenied, OSError):
                 name = "unknown"
             each.append({"program": name, "cpu_s": ct.user + ct.system, "rss_mb": rss / 2**20,
-                         "started": c.create_time()})
+                         "started": c.create_time(), "pid": c.pid, "earlier": False})
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
+    # Release 11.1: a job runner outlives the app that started it (an update restarts the app); its job file holds
+    # its pid. Those are not this process's children, so they are listed from the profiler's jobs folder.
+    from voyager.jobrun import job_process
+    seen = {j["pid"] for j in each}
+    for jf in sorted((Path(data_dir) / "sources" / "jobs").glob("*/job.json")):
+        try:
+            job = json.loads(jf.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        pid = job.get("pid")
+        if job.get("status") not in ("running", "waiting") or not pid or pid in seen                 or not job_process(pid, jf.parent.name):
+            continue
+        try:
+            p = psutil.Process(int(pid))
+            tree = [p] + p.children(recursive=True)
+            rss = cpu = 0.0
+            for q in tree:
+                try:
+                    rss += q.memory_info().rss
+                    ct = q.cpu_times()
+                    cpu += ct.user + ct.system
+                except (psutil.NoSuchProcess, psutil.AccessDenied):
+                    pass
+            kind = re.sub(r"[^A-Za-z0-9_-]", "", str(job.get("kind") or ""))[:30]
+            each.append({"program": f"jobrun {kind}".strip() + " (started by an earlier app run)", "cpu_s": cpu,
+                         "rss_mb": rss / 2**20, "started": p.create_time(), "pid": p.pid, "earlier": True})
+            jobs += len(tree)
+            jobs_rss += rss
+            seen.add(p.pid)
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             continue
     vm = psutil.virtual_memory()

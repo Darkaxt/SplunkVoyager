@@ -16,7 +16,7 @@ from voyager import families
 from voyager.sources.anonymise import ValueSet, _checked_names, _found, key_ok
 from voyager.sources.shape import KEEP_CLOSE, KEEP_OPEN, keywords, normalize, pieces, segments, token
 
-VERSION = 2                                       # Release 10.2: values replaced only where they stand alone
+VERSION = 3                                       # Release 11.1: repeated templates written once
 
 
 def _rules_version() -> str:
@@ -231,8 +231,7 @@ def build(ed, pseudonym, inv_ps: str):
                         + (", ".join(f"{t} {d} ({n} events)" for t, d, n in ents) or "-") + " |")
             if tmpl:
                 samples += ["", f"#### {src_name(k).replace(' | ', ' (')})", "", "~~~", "events\tfamily\tfields\ttemplate"]
-                samples += [f"{n}\t{f}\t{fl}\t{txt}" for (txt, f, fl), n in
-                            sorted(tmpl.items(), key=lambda kv: (-kv[1], kv[0]))]
+                samples += [(n, t) for t, n in sorted(tmpl.items(), key=lambda kv: (-kv[1], kv[0]))]
                 samples.append("~~~")
         out += ["", "### Sources", "", "Family read: the family parser that read each kept sample event (none: no "
                 "family read it).", "",
@@ -253,19 +252,43 @@ def build(ed, pseudonym, inv_ps: str):
                                and hits[i].get("raw"))
                 if held:
                     out += ["", "~~~", "events\tfamily\tfields\ttemplate"]
-                    out += [f"{n}\t{fm}\t{fl}\t{txt}" for (txt, fm, fl), n in
-                            sorted(held.items(), key=lambda kv: (-kv[1], kv[0]))]
+                    out += [(n, t) for t, n in sorted(held.items(), key=lambda kv: (-kv[1], kv[0]))]
                     out.append("~~~")
                 out.append("")
         if samples:
             out += ["", "### Samples", "", "The kept sample events of each source as templates: values masked, the "
                     "mapped values and extracted entities as their placeholders, with the family that read each and "
                     "the canonical fields it filled. Identical templates are counted together."] + samples
+        out = _share_templates(out)
         own = [x for f in (res or {}).get("findings") or [] for x in (f.get("title"), f.get("criterion"))]
         return "\n".join(withhold(out, values, names, own)).rstrip("\n") + "\n"
     finally:
         values.close()
         rd.close()
+
+
+def _share_templates(out):
+    """Template rows are `(events, (template, family, fields))` until here. A template that appears in more than one
+    block (a source's samples and each detection holding it) is written once, in a final Templates section, and its
+    rows name it: the first field digest repeated 784 distinct templates over 1,049 rows, 6.1 MB of 6.3."""
+    uses = Counter(x[1][0] for x in out if isinstance(x, tuple))
+    ids = {}
+    for x in out:
+        if isinstance(x, tuple) and uses[x[1][0]] > 1 and x[1][0] not in ids:
+            ids[x[1][0]] = f"T{len(ids) + 1}"
+    lines = []
+    for x in out:
+        if not isinstance(x, tuple):
+            lines.append(x)
+            continue
+        n, (txt, fam, fields) = x
+        lines.append(f"{n}\t{fam}\t{fields}\t" + (f"see {ids[txt]}" if txt in ids else txt))
+    if ids:
+        lines += ["", "### Templates", "", "Templates that appear in more than one row above, written once; a row "
+                  "that reads `see T<n>` stands for template T<n>.", "", "~~~", "id\ttemplate"]
+        lines += [f"{i}\t{txt}" for txt, i in ids.items()]
+        lines.append("~~~")
+    return lines
 
 
 class _Banned:
