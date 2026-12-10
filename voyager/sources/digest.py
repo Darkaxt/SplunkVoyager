@@ -18,7 +18,7 @@ from voyager import families
 from voyager.sources.anonymise import ValueSet, _checked_names, _found, key_ok
 from voyager.sources.shape import KEEP_CLOSE, KEEP_OPEN, keywords, normalize, pieces, segments, token
 
-VERSION = 14                                      # Release 11.14: report words not withheld
+VERSION = 15                                      # Release 11.15: passwords given to commands
 
 
 def _rules_version() -> str:

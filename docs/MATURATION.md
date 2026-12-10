@@ -1796,3 +1796,14 @@ of the case spelled exactly like a report word ("first", "sent") is shown there 
 - The credential criterion in the digest's scope read "a user:{ACCOUNT_130} given to a command's -u option": the
   generic extractor read the report's own "user:password" as an account. `test_the_reports_own_words_are_not_
   extracted_as_entities` (RED; GREEN).
+
+### Release 11.15 evidence (2026-12-10)
+
+Read on field digest v13 (11.13 code): the investigated account's password, given to curl -u in processes of a
+"Command injection" step, did not reach "Credentials in clear", which listed credential steps only.
+- `test_a_password_in_a_command_step_is_a_credential_in_clear` (RED: KeyError, then "appeared 0 s after the first
+  command"; GREEN).
+- `test_an_account_named_in_two_cases_is_one_credential` (RED; GREEN).
+Ruling: a step of any phase whose masked evidence names a credential feeds the Credentials line (IDS alerts excepted).
+Cost if wrong: a command step quoting a masked field name (a log line saying "password=****") reads as a credential
+in clear; it was masked because a value was there.

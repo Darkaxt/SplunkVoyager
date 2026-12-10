@@ -404,10 +404,11 @@ _USER_MASKED = re.compile(r"""(?<![\w-])(?:-u|--user)(?:\s+|=|,\s*)['"]?([^\s:'"
 def cred_kinds(steps):
     """What appeared in clear, by name (a field such as db_password, an Authorization header, an access key ID, a
     private key), read from the masked evidence."""
-    kinds = []
+    kinds, seen = [], set()
 
     def add(k):
-        if k not in kinds:
+        if k.lower() not in seen:                # a Windows account named in two cases is one account
+            seen.add(k.lower())
             kinds.append(k)
     for s in steps:
         for g in s["patterns"]:
@@ -480,7 +481,8 @@ def summary(res, model):
     ids = [x for x in steps if x["f"]["rule"] == "ids.alert"]          # their own line, whatever their phase
     found = [x for x in steps if x not in ids]
     cmds = [x for x in found if x["phase"] in ("execution", "persistence")]
-    creds = [x for x in found if x["phase"] == "credentials"]
+    # a credential step, or any other step whose evidence shows one (a password given to a command)
+    creds = [x for x in found if x["phase"] == "credentials" or cred_kinds([x])]
     exfil = [x for x in found if x["phase"] == "exfil"]
     if cmds:
         t0, t1 = _span(cmds)
@@ -492,7 +494,7 @@ def summary(res, model):
         text = f"{creds_by_host(creds)}, first at {when(t0)} ({_nums(creds)})"
         if cmds:
             c0, _ = _span(cmds)
-            if t0 is not None and c0 is not None:
+            if t0 is not None and c0 is not None and t0 != c0:     # the same time: given to the command
                 text += (f"; they appeared {gap(c0 - t0)} before the first command, which may have used them"
                          if t0 < c0 else f"; they appeared {gap(t0 - c0)} after the first command")
         out.append(("Credentials in clear", text + "."))

@@ -1,5 +1,13 @@
 # Release notes
 
+## Release 11.15 (2026-12-10): passwords given to commands are credentials in clear
+
+- **The summary's Credentials line names a password given to a command** (curl -u) wherever it appeared, not only
+  in a credential step: a command step that carries one now answers "did it leak the passwords?" too.
+- An account named in two cases (CORP and corp) is one credential.
+- No "appeared 0 s after the first command" when the password was given to that command.
+- Investigation digest version 15.
+
 ## Release 11.14 (2026-12-10): the summary's answers reach the digest
 
 - **The digest no longer withholds the summary's Commands and Credentials lines** for a word the report writes
