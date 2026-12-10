@@ -65,6 +65,28 @@ def mask(text):
     return _AKID.sub("AKIA****", text)
 
 
+CONTEXT = 40     # characters kept on each side of what a rule matched, out to the nearest whole word
+
+
+def excerpt(text, rule):
+    """The evidence of an event that is not a web request: what its rule matched, with CONTEXT characters each side
+    cut at whole words, masked. The whole event stays in the report's appendix (owner, 2026-12-10: a step showed
+    every event in full, not the relevant part)."""
+    from voyager.analyzers.anomalies import rules
+    r = rules.BY_ID.get(rule)
+    m = r.rx.search(text) if r is not None and r.rx is not None else None
+    if m is None:
+        return mask(text.strip())
+    a, b = max(0, m.start() - CONTEXT), min(len(text), m.end() + CONTEXT)
+    if a > 0:
+        sp = re.search(r"\s", text[a:m.start()])
+        a = a + sp.end() if sp else m.start()
+    if b < len(text):
+        sp = [x.start() for x in re.finditer(r"\s", text[m.end():b])]
+        b = m.end() + sp[-1] if sp else m.end()
+    return ("… " if a > 0 else "") + mask(text[a:b].strip()) + (" …" if b < len(text) else "")
+
+
 def when(t):
     return "unknown time" if t is None else \
         datetime.fromtimestamp(t, timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
@@ -123,7 +145,7 @@ def build(res, seeds):
                     + f": {a.get('src') or '?'} -> {a.get('dst') or '?'}"
             else:
                 m = _REQUEST.search(text)
-                p = m.group(0) if m else text.strip()
+                p = m.group(0) if m else excerpt(rules._text(str(h["raw"] or "")), f["rule"])
             slot = payloads.get(p)
             if slot is None:
                 payloads[p] = [1, h["t"]]
@@ -360,7 +382,7 @@ h3{font-size:15px;margin:18px 0 4px}.sit{font-size:15px;background:#f3f5f8;borde
 code,pre{font:12px/1.4 Consolas,monospace;white-space:pre-wrap;word-break:break-all}
 pre{background:#f6f7f9;padding:6px;margin:4px 0}table{border-collapse:collapse;width:100%}
 td,th{border:1px solid #d6dbe3;padding:3px 6px;text-align:left;vertical-align:top;font-size:13px}
-summary{cursor:pointer}@media print{details{display:block}details>*{display:block}body{margin:0}}"""
+summary{cursor:pointer}@media print{details{display:block}details>*{display:block}body{margin:0}.events{display:none}}"""
 
 
 def _e(s):
@@ -391,10 +413,8 @@ def render_html(title, res, model):
             H.append(f"<details{' open' if n <= 10 else ''}><summary>Evidence: {n} distinct "
                      f"payload{'s' if n != 1 else ''}</summary><ul>")
             H += [f"<li>{c:,}x, first {_e(when(t))}: <code>{_e(p)}</code></li>" for p, (c, t) in s["payloads"]]
-            H.append("</ul>")
-            H.append(f"<details><summary>Events ({len(s['events']):,})</summary>")
-            H += [f"<pre>{_e(when(t))} {_e(h)}\n{_e(raw)}</pre>" for t, h, raw in s["events"]]
-            H.append("</details></details>")
+            H.append(f'</ul><p><a href="#events-{s["n"]}">The {len(s["events"]):,} whole event'
+                     f'{"s" if len(s["events"]) != 1 else ""}</a></p></details>')
         H.append("</div>")
     H.append("<h2>Indicators</h2>")
     if model["indicators"]:
@@ -411,7 +431,18 @@ def render_html(title, res, model):
         ["<li>None: nothing was detected.</li>"]
     H.append("</ul><h2>Scope and limits</h2><ul>")
     H += [f"<li><b>{_e(k)}</b>: {_e(v)}</li>" for k, v in scope(res, model)]
-    H.append("</ul></body></html>")
+    H.append("</ul>")
+    # every matched event, whole and masked, for whoever checks the evidence; left out when printed
+    if any(s["events"] for s in model["steps"]):
+        H.append('<section class="events"><h2>Events behind each step</h2>')
+        for s in model["steps"]:
+            if s["events"]:
+                H.append(f'<details id="events-{s["n"]}"><summary>Step {s["n"]}: {_e(s["f"]["title"])} '
+                         f'({len(s["events"]):,} event{"s" if len(s["events"]) != 1 else ""})</summary>')
+                H += [f"<pre>{_e(when(t))} {_e(h)}\n{_e(raw)}</pre>" for t, h, raw in s["events"]]
+                H.append("</details>")
+        H.append("</section>")
+    H.append("</body></html>")
     return "\n".join(H) + "\n"
 
 

@@ -1524,3 +1524,21 @@ Ruling: templates are shared by their text; family and fields stay on each row. 
 the digest is lossless either way.
 Ruling: repeated placeholders inside a template are not squeezed; that would only reach 2.1 MB. Cost if wrong: a
 digest a little larger than it could be.
+
+### Release 11.2 evidence (incident report: relevant evidence, not every event)
+
+Owner, 2026-12-10, on the incident report: "the report contains a blurb with all the related events, not the
+relevant ones". An event that was not a web request had its whole text as its evidence, and each step held all its
+events in full, which a printout unfolds.
+
+- `excerpt()` in `voyager/analyzers/incident/__init__.py`: the rule's match with 40 characters each side, cut at
+  whole words, masked. `test_evidence_is_what_matched_not_the_whole_event` (a long log line around an upload
+  command; RED, the noise was in the step, then GREEN).
+- The whole events are in a folded appendix after Scope and limits, one block per step, linked from it, hidden in
+  print. `test_whole_events_in_a_folded_appendix` (RED then GREEN).
+
+Ruling: 40 characters of context each side. Cost if wrong: an excerpt too short to read a command's target, or
+longer than needed; the whole event is one link away either way.
+Ruling: the appendix is not printed. Every event stays in the HTML file, so nothing is unreachable; a printed
+report is the narrative and its evidence. Cost if wrong: someone who needs the raw events on paper has to open
+the HTML file for them.
