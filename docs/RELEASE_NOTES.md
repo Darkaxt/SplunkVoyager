@@ -1,5 +1,17 @@
 # Release notes
 
+## Release 10.1 (2026-12-10): the app no longer grows busier the longer it runs
+
+- **Fixed: the app's CPU use grew hour after hour** until it took most of the machine. Every time a Splunk tab
+  sent its session to Voyager (every 30 seconds) an extra keep-alive started, and none ever ended. Now each session
+  has one keep-alive.
+- **The hourly beacon says what uses the CPU**: the app's threads by kind with their CPU, and which part of
+  Voyager's code was busy. A running profiler shows how far it is, and job start times show as ages.
+
+### Do this after updating
+
+Nothing. The update restarts the app, which ends the extra keep-alives.
+
 ## Release 10 (2026-12-10): investigations report back
 
 - **Each investigation now reports back.** Once an investigation has an entity map, Voyager writes a sanitised

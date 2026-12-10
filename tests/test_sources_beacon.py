@@ -24,6 +24,14 @@ def fam(name, events, recognised):
     return {"family": {"name": name, "version": 1}, "families": {name: {"events": events, "recognised": recognised}}}
 
 
+def spin(seconds):
+    end = time.time() + seconds
+    x = 0
+    while time.time() < end:
+        for i in range(1000):
+            x += i * i
+
+
 class _MockGitHub(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -85,6 +93,63 @@ class BeaconTest(_MockGitHub):
         self.assertGreater(first["app_rss_mb"], 0)
         self.assertIsNotNone(second["app_cpu_pct"])
         self.assertGreaterEqual(second["app_cpu_pct"], 0)
+
+    def test_a_job_start_given_as_a_date_is_an_age(self):
+        # jobs record their start as an ISO date (local time): the beacon said "started unknown" for those
+        from datetime import datetime, timedelta
+        started = (datetime.now() - timedelta(minutes=30)).isoformat(timespec="seconds")
+        snap = beacon.snapshot(self.st, self.data, profiler={"status": "running", "started": started})
+        self.assertIn("| Profiler | running, started 30 min ago |", beacon.render(snap))
+
+    def test_a_running_profiler_says_where_it_is(self):
+        snap = beacon.snapshot(self.st, self.data, profiler={
+            "status": "running", "started": time.time() - 600,
+            "stage": {"stage": "Profiling sourcetypes", "done": 36, "total": 216}})
+        self.assertIn("| Profiler | running, started 10 min ago, at Profiling sourcetypes 37 of 216 |",
+                      beacon.render(snap))
+        snap = beacon.snapshot(self.st, self.data, profiler={
+            "status": "running", "started": time.time() - 600, "stage": {"stage": "secret words", "done": 1}})
+        self.assertNotIn("secret", beacon.render(snap))           # only this program's own stage names
+
+    def test_threads_counted_and_their_cpu_by_name(self):
+        stop = threading.Event()
+        idle = [threading.Thread(target=stop.wait, name=f"keepalive-{i}", daemon=True) for i in range(3)]
+        for t in idle:
+            t.start()
+        self.addCleanup(stop.set)
+        beacon.threads()                                   # the baseline
+        busy = threading.Thread(target=spin, args=(0.4,), name="hotloop", daemon=True)
+        busy.start()
+        busy.join()
+        groups = beacon.threads()
+        stop.set()
+        self.assertEqual(groups["keepalive"]["count"], 3)
+        self.assertGreaterEqual(groups["MainThread"]["count"], 1)
+        self.assertNotIn("hotloop", groups)                # ended before the beacon: its CPU is not attributed
+
+    def test_busy_threads_sampled_to_our_functions(self):
+        busy = threading.Thread(target=spin, args=(3.0,), name="hotloop", daemon=True)
+        busy.start()
+        stop = threading.Event()
+        threading.Thread(target=stop.wait, name="sleeper", daemon=True).start()
+        self.addCleanup(stop.set)
+        frames = beacon.hot_frames(seconds=1.0)
+        busy.join()
+        names = [f for f, n in frames]
+        self.assertTrue(any(f.startswith("tests.test_sources_beacon:spin") for f in names), names)
+        self.assertFalse(any("wait" in f for f in names), names)     # an idle thread is not busy code
+        for f in names:
+            self.assertNotIn("\\", f)
+            self.assertNotIn("/", f)
+
+    def test_render_shows_threads_and_busy_code(self):
+        snap = beacon.snapshot(self.st, self.data)
+        snap["threads"] = {"keepalive": {"count": 960, "cpu_s": 4321.0}, "MainThread": {"count": 1, "cpu_s": 1.0}}
+        snap["hot"] = [("app.services.session:session_beacon", 17)]
+        body = beacon.render(snap)
+        self.assertIn("| keepalive | 960 | 4,321 s |", body)
+        self.assertLess(body.index("| keepalive |"), body.index("| MainThread |"))
+        self.assertIn("`app.services.session:session_beacon` 17", body)
 
     def test_same_issue_rewritten(self):
         n = beacon.send(self.st, self.gh(), beacon.MARKER + "\none\n")

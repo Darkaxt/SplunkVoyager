@@ -1269,6 +1269,7 @@ def beacon_tick(active=None, gh=None, log=None):
         try:
             snap = beacon.snapshot(st, d, profiler=jobs[0] if jobs else None, poster=posts[0] if posts else None,
                                    session=active, stale_parsers=parsers_changed(d))
+            snap["threads"], snap["hot"] = beacon.threads(), beacon.hot_frames()   # Release 10.1: what uses the CPU
             return beacon.send(st, gh, beacon.render(snap), log)
         finally:
             st.close()

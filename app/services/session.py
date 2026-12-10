@@ -17,6 +17,8 @@ from voyager.cookie_crypt import PREFIX, ENCRYPTS, owner_only, protect
 
 # Dictionary to track active beacon threads
 active_beacons = {}
+_beacon_threads = {}          # the one keep-alive thread of each session (Release 10.1)
+_beacon_lock = threading.Lock()
 
 # Check if debug mode is enabled
 DEBUG_ENABLED = (env('SPLUNKVOYAGER_DEBUG') or '').lower() == 'true'
@@ -189,19 +191,18 @@ def start_beacon(domain, session_id):
         bool: True if started successfully, False otherwise
     """
     beacon_key = f"{domain}_{session_id}"
-    
-    # Stop any existing beacon for this session
-    stop_beacon(domain, session_id)
-    
-    # Start a new beacon thread
-    active_beacons[beacon_key] = True
-    beacon_thread = threading.Thread(
-        target=session_beacon,
-        args=(domain, session_id),
-        daemon=True
-    )
-    beacon_thread.start()
-    
+    with _beacon_lock:
+        active_beacons[beacon_key] = True
+        running = _beacon_threads.get(beacon_key)
+        if running is not None and running.is_alive():
+            # Release 10.1: the userscript posts the cookies every 30 s and each post lands here. The session's
+            # thread carries on (a stop it has not seen yet is undone by the flag above); starting another one per
+            # post added a thread every 30 s, each pinging Splunk, and the app's CPU grew hour after hour.
+            return True
+        beacon_thread = threading.Thread(target=session_beacon, args=(domain, session_id), daemon=True,
+                                         name="keepalive")
+        _beacon_threads[beacon_key] = beacon_thread
+        beacon_thread.start()
     logger.info(f"Started beacon for {domain} (ID: {session_id})")
     return True
 
