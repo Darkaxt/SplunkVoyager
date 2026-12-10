@@ -438,7 +438,7 @@ class SummaryPartsTest(unittest.TestCase):
         self.assertEqual(incident.cred_kinds([s]), ["password of CORP\\jdoe"])
 
     def test_an_account_named_in_two_cases_is_one_credential(self):
-        # field digest v13: NET1\x and net1\x, the same Windows account, were two credentials
+        # field digest v13: CORP\x and corp\x, the same Windows account, were two credentials
         from voyager.analyzers import incident
         s = self.step(1, "Credential in clear", ["curl -u CORP\\jdoe:**** x", "curl -u corp\\jdoe:**** y"])
         self.assertEqual(incident.cred_kinds([s]), ["password of CORP\\jdoe"])
