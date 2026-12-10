@@ -212,6 +212,23 @@ def _ours(label: str) -> bool:
     return label.startswith((FAMILY_LABEL, COVERAGE_LABEL)) or label == UNSUPPORTED
 
 
+INVESTIGATION = "inv"                 # F4: an investigation's digest (voyager/sources/digest.py)
+INVESTIGATION_LABEL = "investigation"
+
+
+def issue_kind(ps: str) -> str:
+    return "Investigation" if ps.startswith(INVESTIGATION + "-") else "Source"
+
+
+def set_investigation_label(gh: GitHub, ps: str, number: int, log) -> None:
+    """F4: an investigation's issue carries the label `investigation`. A failure is logged and the post stands."""
+    try:
+        if INVESTIGATION_LABEL not in gh.labels(number):
+            gh.add_labels(number, [INVESTIGATION_LABEL])
+    except PostError as x:
+        log(f"{ps}: issue #{number} posted, its label not set ({x.category})")
+
+
 def set_family_label(store, gh: GitHub, ps: str, number: int, log) -> None:
     """M3: the issue's labels say which family read the source (`family:http`), or `unsupported`, and how much of
     it (`coverage:80-100`); earlier such labels go, labels set by hand stay. A failure is logged and the post
@@ -267,14 +284,17 @@ def post_pending(store, gh: GitHub, pause_s: float = 10, log=None) -> dict:
             if number is None:
                 if created and pause_s:
                     gh.sleep(pause_s)
-                number = gh.create_issue(f"Source {ps}", parts[0])
+                number = gh.create_issue(f"{issue_kind(ps)} {ps}", parts[0])
                 store.set_issue(e["id"], number)                   # before the comments: a retry reuses it
                 if known is not None:
                     known[ps] = number
                 created, parts = True, parts[1:]
             for p in parts:
                 gh.comment(number, p)
-            set_family_label(store, gh, ps, number, log)
+            if ps.startswith(INVESTIGATION + "-"):
+                set_investigation_label(gh, ps, number, log)
+            else:
+                set_family_label(store, gh, ps, number, log)
             if store.mark_posted(e["id"], body, number):
                 counts["posted"] += 1
                 log(f"{ps}: posted to issue #{number}")

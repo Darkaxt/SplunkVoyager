@@ -1,0 +1,232 @@
+"""Stage 11.1 (F1-F7): an investigation's sanitised digest, its issue and the feedback-autoupgrade loop.
+Invented fixtures only (documentation addresses, example domains)."""
+import hashlib
+import shutil
+import sys
+import tempfile
+import threading
+import unittest
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "tests"))
+
+import mock_github  # noqa: E402
+from mock_github import TOKEN  # noqa: E402
+from test_anomalies import build_case  # noqa: E402
+from test_mapper_stream import ACC, A2, B2, IP, legacy_case, stream_copy  # noqa: E402
+
+from voyager.analyzers.anomalies import rules  # noqa: E402
+from voyager.sources import digest, github  # noqa: E402
+from voyager.sources.store import open_sources  # noqa: E402
+
+
+def fake_pseudonym(kind, name):
+    return {"index": "ix", "sourcetype": "st", "investigation": "inv"}[kind] + "-" + \
+        hashlib.sha256(f"{kind}|{name}".encode()).hexdigest()[:10]
+
+
+class _Cases:
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp()
+        src = Path(cls.tmp) / "src"
+        legacy_case(src)
+        cls.ed = Path(cls.tmp) / "case"
+        stream_copy(src, cls.ed)
+        cls.body = digest.build(cls.ed, fake_pseudonym, "inv-0123456789")
+        asrc = Path(cls.tmp) / "asrc"
+        build_case(asrc)
+        cls.aed = Path(cls.tmp) / "acase"
+        stream_copy(asrc, cls.aed)
+        cls.abody = digest.build(cls.aed, fake_pseudonym, "inv-0123456789")
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+
+class DigestTest(_Cases, unittest.TestCase):
+    def test_sources_named_by_their_pseudonyms(self):
+        self.assertIn(fake_pseudonym("sourcetype", "fw:traffic"), self.body)
+        self.assertIn(fake_pseudonym("index", "net"), self.body)
+        self.assertTrue(self.body.startswith("<!-- splunktego:inv-0123456789 -->\n## Investigation inv-0123456789\n"))
+
+    def test_no_value_host_or_name_leaves(self):
+        low = self.body + self.abody
+        for r in (*rules.RULES, rules.IDS_RULE):        # this program's own public text is not case data
+            low = low.replace(r.criterion, " ").replace(r.title, " ")
+        low = low.lower()
+        for v in (IP, ACC, A2, B2, "fw:traffic", "linux_secure", "fw-01", "srv-1", "evil.example", "hunter2",
+                  "10.0.0.5", "10.0.0.9", "ws-01", "web-01", "sensor-1", "suricata", "203.0.113.7",
+                  "198.51.100.20"):
+            self.assertNotIn(v.lower(), low, v)
+
+    def test_mapped_values_inline_as_placeholders(self):
+        self.assertRegex(self.body, r"src=\{SEED_1\}")
+        self.assertRegex(self.body, r"user=\{SEED_2\}")
+        self.assertRegex(self.body, r"dst=\{IP_\d+\}")
+        self.assertIn("| SEED_1 | ip |", self.body)
+
+    def test_our_own_rule_text_is_not_withheld(self):
+        # the IDS criterion names Suricata, which is also a sourcetype of the case: our text, not its data
+        self.assertIn(rules.IDS_RULE.criterion, self.abody)
+        self.assertNotIn("withheld", self.abody)
+
+    def test_placeholders_keep_the_event_structure(self):
+        self.assertIn('"src_ip": "{SEED_1}", "src_port": <int>, "dest_ip": "{IP_1}"', self.abody)
+
+    def test_a_volume_detection_counts_bytes(self):
+        self.assertRegex(self.abody.split("timeline.volume", 1)[1], r"; \d+ bytes, \+44h00m")
+
+    def test_each_template_says_which_family_read_it(self):
+        sec = self.body.split("### Samples", 1)[1]
+        self.assertRegex(sec, r"\n\d+\tnetwork\tdest_ip=\{IP_\d+\} [^\n]*src_ip=\{SEED_1\}\tsrc=\{SEED_1\}")
+        self.assertRegex(sec, r"\n\d+\tnone\t-\t[^\n]*Failed password for \{SEED_2\} from \{SEED_4\}")
+        # a pull's source is its node.json's: the sshd line came in with the firewall pull
+        self.assertRegex(self.body, r"\| " + fake_pseudonym("sourcetype", "fw:traffic") + r" \|[^\n]*network 6/\d+")
+
+    def test_entity_counts_by_type(self):
+        row = next(x for x in self.body.splitlines() if x.startswith("| " + fake_pseudonym("sourcetype", "fw:traffic")))
+        self.assertRegex(row, r"ip \d+ \(\d+ events\)")
+
+    def test_values_seen_together(self):
+        self.assertIn("| SEED_1 <-> SEED_2 | 6 |", self.body)
+        self.assertIn("| SEED_3 <-> SEED_4 | 2 |", self.body)
+
+    def test_detection_with_its_criterion_and_events(self):
+        r = rules.BY_ID["web.sqli"]
+        self.assertIn(r.criterion, self.abody)
+        sec = self.abody.split("web.sqli", 1)[1]
+        self.assertRegex(sec, r"\+41h0[0-9]m")
+        self.assertRegex(sec, r"\{SEED_1\}")
+
+    def test_versions_stated(self):
+        self.assertIn(f"Digest {digest.VERSION}", self.body)
+        self.assertIn("rules " + digest.versions()["rules"], self.body)
+
+    def test_nothing_without_an_entity_map(self):
+        empty = Path(self.tmp) / "empty"
+        empty.mkdir()
+        self.assertIsNone(digest.build(empty, fake_pseudonym, "inv-0123456789"))
+
+
+class WithholdTest(unittest.TestCase):
+    def test_a_line_with_a_value_is_withheld_and_counted(self):
+        out = digest.withhold(["### Samples", "fine line", "a line with secretvalue9 in it"], {"secretvalue9"}, set())
+        self.assertNotIn("secretvalue9", "\n".join(out))
+        self.assertIn("(withheld)", out)
+        self.assertIn("1 line withheld (samples)", out[-1])
+
+
+class PostTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.srv = ThreadingHTTPServer(("127.0.0.1", 0), mock_github.H)
+        threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
+        cls.base = f"http://127.0.0.1:{cls.srv.server_address[1]}"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.srv.shutdown()
+
+    def setUp(self):
+        mock_github.reset()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.st = open_sources(Path(self.tmp.name))
+        self.addCleanup(self.st.close)
+
+    def test_investigation_issue_title_and_label(self):
+        ps = self.st.pseudonym("investigation", "case-a")
+        self.assertTrue(ps.startswith("inv-"))
+        body = f"<!-- splunktego:{ps} -->\n## Investigation {ps}\n" + "x" * 10 + "\n"
+        self.st.queue(ps, "investigation", body, "h1", "pending", "", {"versions": digest.versions()}, "investigation")
+        gh = github.GitHub("owner/shapes", TOKEN, base=self.base, sleep=lambda s: None)
+        self.assertEqual(github.post_pending(self.st, gh, pause_s=0)["posted"], 1)
+        (issue,) = mock_github.STATE["issues"].values()
+        self.assertEqual(issue["title"], f"Investigation {ps}")
+        self.assertEqual(issue["labels"], ["investigation"])
+
+    def test_a_long_digest_is_split_with_nothing_lost(self):
+        ps = self.st.pseudonym("investigation", "case-b")
+        lines = [f"<!-- splunktego:{ps} -->", f"## Investigation {ps}"] + [f"line {i} " + "y" * 90 for i in range(1500)]
+        body = "\n".join(lines) + "\n"
+        self.st.queue(ps, "investigation", body, "h2", "pending", "", {}, "investigation")
+        gh = github.GitHub("owner/shapes", TOKEN, base=self.base, sleep=lambda s: None)
+        github.post_pending(self.st, gh, pause_s=0)
+        (issue,) = mock_github.STATE["issues"].values()
+        parts = [issue["body"]] + list(issue["comments"])
+        self.assertGreater(len(parts), 1)
+        self.assertEqual("".join(github.strip_continued(p) for p in parts), body)
+
+
+class TickTest(unittest.TestCase):
+    """F5: the hourly check digests each investigation, again only when it or a version changed."""
+
+    def setUp(self):
+        import voyager_settings
+        from app.services import workbench as wb
+        self.vs, self.wb = voyager_settings, wb
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.data = Path(self.tmp.name)
+        saved = (voyager_settings.SETTINGS_PATH, wb.INV_ROOT, wb.start_poster, wb._entities_busy, digest.VERSION)
+        self.addCleanup(lambda: (setattr(voyager_settings, "SETTINGS_PATH", saved[0]), setattr(wb, "INV_ROOT", saved[1]),
+                                 setattr(wb, "start_poster", saved[2]), setattr(wb, "_entities_busy", saved[3]),
+                                 setattr(digest, "VERSION", saved[4])))
+        voyager_settings.SETTINGS_PATH = self.data / "settings.json"
+        wb.INV_ROOT = self.data / "investigations"
+        self.started = []
+        wb.start_poster = lambda: self.started.append(1) or "poster-1"
+        src = self.data / "src"
+        legacy_case(src)
+        stream_copy(src, wb.INV_ROOT / "case-a" / "entities")
+
+    def outbox(self):
+        st = open_sources(self.data)
+        try:
+            return st.outbox()
+        finally:
+            st.close()
+
+    def finish(self):
+        st = open_sources(self.data)
+        try:
+            for e in st.outbox():
+                st.set_status(e["id"], "posted", issue=7)
+        finally:
+            st.close()
+
+    def test_queued_once_then_again_after_a_version_change(self):
+        self.assertEqual(self.wb.digest_tick(), 1)
+        (e,) = self.outbox()
+        self.assertTrue(e["pseudonym"].startswith("inv-"))
+        self.assertEqual(e["action"], "issue")
+        self.finish()
+        self.assertEqual(self.wb.digest_tick(), 0)                    # nothing changed: nothing rebuilt or queued
+        self.assertEqual(self.outbox(), [])
+        digest.VERSION += 1                                            # an update changed the digest
+        self.assertEqual(self.wb.digest_tick(), 1)
+        (e,) = self.outbox()
+        self.assertEqual(e["action"], "comment")
+
+    def test_a_busy_investigation_waits(self):
+        self.wb._entities_busy = lambda d: ["entities-1"]
+        self.assertEqual(self.wb.digest_tick(), 0)
+        self.assertEqual(self.outbox(), [])
+
+    def test_poster_started_only_while_posting_is_on(self):
+        self.vs.save({"posting_enabled": False, "source_repo": "owner/shapes"})
+        self.wb.digest_tick()
+        self.assertEqual(self.started, [])
+        digest.VERSION += 1
+        self.vs.save({"posting_enabled": True, "source_repo": "owner/shapes"})
+        self.wb.digest_tick()
+        self.assertEqual(self.started, [1])
+
+
+if __name__ == "__main__":
+    unittest.main()

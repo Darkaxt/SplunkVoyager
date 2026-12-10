@@ -1,5 +1,25 @@
 # Release notes
 
+## Release 10 (2026-12-10): investigations report back
+
+- **Each investigation now reports back.** Once an investigation has an entity map, Voyager writes a sanitised
+  digest of it: which sources took part (under the same pseudonyms as their source issues), how many entities of
+  each type each one gave and how much of it its family parser read, the values found together, the detections
+  with their criteria, and the sample events as masked templates with the investigated values shown as
+  placeholders (`{SEED_1}`, `{IP_3}`) where they stood. No value, host, index or sourcetype name leaves; a line that
+  still holds one is withheld and counted.
+- **One issue per investigation**, `Investigation inv-…` with the label `investigation`, posted like the source
+  reports (only while posting is on; the Sources page shows it either way).
+- **The loop.** Every hour Voyager checks each investigation again. When the investigation changed, or an update
+  changed the parsers, the detection rules or the digest itself, the new digest is added to the same issue as a
+  comment, so each fix made from a digest shows its effect there. Nothing is added when nothing changed.
+- **File server access audits** in JSON are read now: the operation, the path, the client address and the user.
+  Application and unrecognised sources are profiled again once after the update.
+
+### Do this after updating
+
+Nothing.
+
 ## Release 9.2 (2026-12-10): audit records name who did it
 
 - **Linux audit logs in text** (auditd with resolved names) now give the login user behind each record, not the

@@ -11,6 +11,7 @@ Layout under data/investigations/<slug>/:
 Jobs run in voyager.jobrun, detached from the web app.
 """
 import glob
+import hashlib
 import shutil
 import json
 import os
@@ -1276,6 +1277,63 @@ def beacon_tick(active=None, gh=None, log=None):
     except Exception as e:                                 # noqa: BLE001 - the category only, never the text
         log(f"Beacon not sent ({type(e).__name__})")
     return None
+
+
+def _digest_mark(ed) -> list:
+    """What an investigation's digest depends on locally: its case and its store as they are on disk."""
+    out = []
+    for name in ("case.json", "mapper.db", "mapper.db-wal"):
+        p = ed / name
+        out.append([name, p.stat().st_mtime_ns, p.stat().st_size] if p.is_file() else [name, None, None])
+    return out
+
+
+def digest_tick(log=None):
+    """F5, the feedback-autoupgrade loop: the app's hourly check digests each investigation's entity map into the
+    source outbox (issue `Investigation inv-...`), again only when its case or store changed or a release changed
+    the digest, the family parsers or the detection rules; one whose entity jobs run waits. An unchanged digest
+    adds nothing (the outbox compares it), a changed one is a comment. Starts the poster when it queued something
+    while posting is on. Returns how many entries it queued or refreshed. Never raises."""
+    from voyager.sources import digest
+    from voyager.sources.store import open_sources
+    log = log or logger.info
+    queued = 0
+    try:
+        if not INV_ROOT.is_dir():
+            return 0
+        st = open_sources(sources_data_dir())
+        try:
+            for ed in sorted(INV_ROOT.glob("*/entities")):
+                d = ed.parent
+                if not (ed / "mapper.db").is_file() or _entities_busy(d):
+                    continue
+                key = f"digest:{d.name}"
+                want = {"mark": _digest_mark(ed), "versions": digest.versions()}
+                try:
+                    if json.loads(st.get_meta(key) or "null") == want:
+                        continue
+                    ps = st.pseudonym("investigation", d.name)
+                    body = digest.build(ed, st.pseudonym, ps)
+                except Exception as e:                     # noqa: BLE001 - one investigation never stops the rest
+                    log(f"Digest of an investigation not made ({type(e).__name__})")
+                    continue
+                if body:
+                    h = hashlib.sha256(body.encode("utf-8")).hexdigest()
+                    if st.queue(ps, "investigation", body, h, "pending", "", {"versions": want["versions"]},
+                                "investigation") is not None:
+                        queued += 1
+                want["mark"] = _digest_mark(ed)            # as the build left it (opening the store may touch it)
+                st.set_meta(key, json.dumps(want))
+        finally:
+            st.close()
+        if queued and post_args(voyager_settings.load()):
+            try:
+                start_poster()
+            except RuntimeError:                           # a poster is running: it or the next run sends it
+                pass
+    except Exception as e:                                 # noqa: BLE001 - the category only, never the text
+        log(f"Investigation digests not made ({type(e).__name__})")
+    return queued
 
 
 def _stop_stale_profiler() -> bool:
