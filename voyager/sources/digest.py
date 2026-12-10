@@ -18,7 +18,7 @@ from voyager import families
 from voyager.sources.anonymise import ValueSet, _checked_names, _found, key_ok
 from voyager.sources.shape import KEEP_CLOSE, KEEP_OPEN, keywords, normalize, pieces, segments, token
 
-VERSION = 12                                      # Release 11.12: commands by how they were seen
+VERSION = 13                                      # Release 11.13: summary pairs what with where
 
 
 def _rules_version() -> str:

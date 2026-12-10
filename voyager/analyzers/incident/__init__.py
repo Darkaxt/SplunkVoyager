@@ -424,6 +424,38 @@ def cred_kinds(steps):
     return kinds
 
 
+def creds_by_host(steps):
+    """Each credential kind with the hosts it appeared on ("db_password on web-01, private key on db-01")."""
+    by = {}
+    for s in steps:
+        for k in cred_kinds([s]) or ["credentials"]:
+            hs = by.setdefault(k, set())
+            hs.update(s["hosts"])
+    return ", ".join(f"{k} {_where([{'hosts': sorted(hs)}])}" for k, hs in by.items())
+
+
+def _bare(excerpt):
+    """An excerpt without the marks of the event text cut around it."""
+    return excerpt.removeprefix("… ").removesuffix(" …")
+
+
+def what_left(steps):
+    """What each data-out step shows: its most common payload (how data was taken and where it went), else its
+    title and amount (a volume spike); each with its hosts and step."""
+    parts = []
+    for x in steps:
+        gs = sorted(x["patterns"], key=lambda g: -g["count"])
+        if gs:
+            g = gs[0]
+            text = f"\"{_bare(g['items'][0][0] if len(g['items']) == 1 else g['pattern'])}\""
+            if len(gs) > 1:
+                text += f" and {_plural(len(gs) - 1, 'other pattern')}"
+        else:
+            text = f"{x['f']['title']} ({_amount(x['f'])})"
+        parts.append(f"{text} {_where([x])} ({_nums([x])})")
+    return "; ".join(parts)
+
+
 def summary(res, model):
     """(label, text) answers, top down: how it started, what ran, what was exposed, what left, what the IDS saw,
     what else was tried, what was not seen. Only what the detections answer (generic: an investigation that is not
@@ -455,8 +487,7 @@ def summary(res, model):
         out.append(("Commands", f"{titles} {_where(cmds)} {span} ({_nums(cmds)}): {how_commands_were_seen(cmds)}."))
     if creds:
         t0, _ = _span(creds)
-        kinds = cred_kinds(creds) or ["credentials"]
-        text = f"{', '.join(kinds)}, {_where(creds)}, first at {when(t0)} ({_nums(creds)})"
+        text = f"{creds_by_host(creds)}, first at {when(t0)} ({_nums(creds)})"
         if cmds:
             c0, _ = _span(cmds)
             if t0 is not None and c0 is not None:
@@ -464,14 +495,13 @@ def summary(res, model):
                          if t0 < c0 else f"; they appeared {gap(t0 - c0)} after the first command")
         out.append(("Credentials in clear", text + "."))
     if exfil:
-        items = ", ".join(f"{x['f']['title']} ({_amount(x['f'])})" for x in exfil)
-        out.append(("Data taken out", f"possibly: {items} {_where(exfil)} ({_nums(exfil)})."))
+        out.append(("Data taken out", f"possibly: {what_left(exfil)}."))
     if ids:
         sigs = {}
         for x in ids:
             for sig, c in x["sigs"].items():
                 sigs[sig] = sigs.get(sig, 0) + c
-        out.append(("IDS alerts", "; ".join(f"{sig} ({c:,})" for sig, c in sorted(sigs.items(), key=lambda kv: -kv[1]))
+        out.append(("IDS alerts", "; ".join(f"{sig}: {_plural(c, 'alert')}" for sig, c in sorted(sigs.items(), key=lambda kv: -kv[1]))
                     + f" ({_nums(ids)})."))
     other = [x for x in steps if x not in cmds + creds + exfil + ids and x is not s]
     if other:
@@ -538,14 +568,17 @@ def scope(res, model):
     out = []
     p0, p1 = (res.get("period") or [None, None])[:2]
     out.append(("Period", f"{when(p0)} to {when(p1)}."))
-    out.append(("Sources read", (", ".join(sorted(res.get("series") or {})) or "none") + "."))
+    # the profiled sources, and any a detection came from (a source read without an hourly series still was read)
+    read = set(res.get("series") or {}) | {s["f"]["source"] for s in model["steps"] + model["context"]
+                                           if s["f"].get("source")}
+    out.append(("Sources read", (", ".join(sorted(read)) or "none") + "."))
     crit = {}
     for s in model["steps"] + model["context"]:
         crit.setdefault(s["f"]["title"], s["f"]["criterion"])
     for t, c in sorted(crit.items()):
-        out.append((f"Criterion: {t}", c))
+        out.append((f"Criterion: {t}", c.rstrip(".") + "."))
     for n in res.get("notes") or []:
-        out.append(("Note", n))
+        out.append(("Note", n.rstrip(".") + "."))
     out.append(("Confidence", "Links between steps are inferred from time order and shared indicators or hosts; "
                               "they are not proven. A matched pattern shows an attempt, not its success."))
     return out

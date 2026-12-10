@@ -1762,3 +1762,17 @@ From the field digest v9 (Voyager 11.8) detection sections and templates: the co
   look-alike `curl -s https://example.org/a; ls -T /tmp` (RED: matched; GREEN).
 Ruling: a command injected in a request parameter counts as sent, not run, like one in a body. Cost if wrong: an
 injection that did run reads as an attempt until a process record of it is found.
+
+### Release 11.13 evidence (report clarity)
+
+From the synthetic incident report rendered on 11.12 (`build_chain`), read as a reader would:
+
+- "Credentials in clear: db_password, private key, on db-01, web-01" listed kinds and hosts apart, so db_password read
+  as on db-01, where only the key appeared: `test_credentials_are_named_with_the_host_they_appeared_on` (RED; GREEN).
+- "Data taken out" named the rule ("Dump, archive or upload tool") and put a hostless volume spike "on db-01"; it now
+  shows the payload of each step, which says how and where data went, with that step's hosts:
+  `test_data_taken_out_shows_what_left_and_where` (RED; GREEN).
+- "Sources read" listed only profiled sources, not os · shell where three steps were found:
+  `test_sources_read_include_the_sources_of_every_step` (RED; GREEN).
+- "SQL Injection Attempt (1) (step 1)": the count now says "1 alert"; criteria and notes end with a period
+  (`test_summary_answers_what_ran_leaked_and_left`, `test_scope_lines_end_with_a_period`, RED; GREEN).
