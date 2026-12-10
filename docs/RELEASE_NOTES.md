@@ -1,5 +1,20 @@
 # Release notes
 
+## Release 11.9 (2026-12-10): alerts in their phase, and no repeated times
+
+- **An IDS alert sits in the phase its signature describes.** A web shell command reads as Persistence, a runtime
+  exec or a command (or its output) in HTTP as Execution, and "Remote Code Execution" as Initial access. They read
+  "Other network alerts" before.
+- **The context table states each time once.** A new source's detail no longer repeats the first-event time the When
+  column shows.
+- **Report words stay words on every Python version.** 11.8 kept the report's own words out of the digest's
+  placeholders only on Python 3.11; from 3.12 words inside formatted text ("which may have used them") were still
+  replaced. Digests are now version 10.
+
+### Do this after updating
+
+- Run **Incident report** again on the investigation.
+
 ## Release 11.8 (2026-12-10): fixed rules reach earlier investigations, and commands read as commands
 
 - **The current rules judge every investigation.** An investigation pulled before a rule was fixed kept that rule's

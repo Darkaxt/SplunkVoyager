@@ -1686,3 +1686,21 @@ wrong: the exact matched text is not highlighted; the whole event stays in the r
 Ruling: words in the report's own text modules are never placeholders. Cost if wrong: an account or host named like
 one of those words ("admin" is not among them; "windows", "pass" are) shows in the clear in a private digest
 (best-effort sanitiser, owner 2026-12-10).
+
+### Release 11.9 evidence
+
+Read on real data (an investigation digest made by 11.7, version 8, before 11.8 reached the laptop). The three IDS
+signatures after the first command (a web shell command, a runtime exec in a POST, a cmdlet in a response body) read
+"Other network alerts"; the context table repeated each new source's first-event time; the digest still showed
+"which {ACCOUNT} have used them", and `_report_words` read only tokenizer STRING tokens, which miss f-string text from
+Python 3.12 on (checked with 3.14: "may" missing; 3.11: present).
+
+- `incident.phase_of`: web shell -> persistence; exploit words and "remote code execution" -> access; `exec`,
+  command, cmdlet, powershell -> execution: `test_an_alert_names_the_phase_its_signature_describes` (RED, GREEN).
+- `incident._context_detail` drops the leading "first event ...;" clause in both renderers:
+  `test_context_detail_does_not_repeat_the_when_column` (RED in html and md, GREEN).
+- `digest._report_words` walks the syntax tree's string constants: same 701 words on 3.11 and 3.14.
+
+Ruling: an alert's phase is read from its signature words, web shell first, then exploitation, then execution. Cost
+if wrong: an alert naming both an exploit and a command reads Initial access, not Execution; its signature still
+shows in the summary's IDS line.
