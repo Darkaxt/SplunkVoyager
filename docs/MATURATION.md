@@ -1646,7 +1646,7 @@ times need its steps' evidence.
 
 ### Release 11.7 evidence
 
-The #153 v4 report's evidence carried JSON escapes (`python3 -V\n[2] /usr/bin/perl`, `(sigv4)\n- OAuth`).
+A real report's evidence carried JSON escapes (a literal backslash-n between two commands), which read as noise.
 `excerpt()` reads one or more backslashes before n, r or t as a space unless a lowercase letter or digit follows.
 `test_escaped_line_breaks_read_as_spaces` (RED, then GREEN); `test_windows_paths_keep_their_backslashes` guards
 `C:
