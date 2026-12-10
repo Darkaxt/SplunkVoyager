@@ -1540,5 +1540,5 @@ events in full, which a printout unfolds.
 Ruling: 40 characters of context each side. Cost if wrong: an excerpt too short to read a command's target, or
 longer than needed; the whole event is one link away either way.
 Ruling: the appendix is not printed. Every event stays in the HTML file, so nothing is unreachable; a printed
-report is the narrative and its evidence. Cost if wrong: someone who needs the raw events on paper prints them
-from the appendix's opened blocks... which print hides; they open the HTML instead.
+report is the narrative and its evidence. Cost if wrong: someone who needs the raw events on paper has to open
+the HTML file for them.
