@@ -18,7 +18,7 @@ from voyager import families
 from voyager.sources.anonymise import ValueSet, _checked_names, _found, key_ok
 from voyager.sources.shape import KEEP_CLOSE, KEEP_OPEN, keywords, normalize, pieces, segments, token
 
-VERSION = 15                                      # Release 11.15: passwords given to commands
+VERSION = 16                                      # Release 11.16: credentials with their own hosts
 
 
 def _rules_version() -> str:
