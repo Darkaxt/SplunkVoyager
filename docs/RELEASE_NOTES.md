@@ -1,5 +1,15 @@
 # Release notes
 
+## Release 11.20 (2026-12-10): the changes in the period are told as bursts
+
+- **New sources and spikes are told as bursts in time**, not as one count: each burst gives its time, its context
+  items and the steps seen in its sources ("7 sources appeared in 4 bursts: ... (C5, C6, where step 2 was seen)").
+  Changes less than 12 hours apart are one burst; Scope states the criterion.
+- **A new source that stayed busy is named**, with the hours it had events in after it appeared (events in at least
+  half of them, and at least 24).
+- The new-source finding carries its active hours.
+- Investigation digest version 20.
+
 ## Release 11.19 (2026-12-10): the report says each thing once
 
 - **A pattern's folded payloads list only the payloads** when they all share one count and first time; the pattern

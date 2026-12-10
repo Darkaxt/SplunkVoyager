@@ -18,7 +18,7 @@ from voyager import families
 from voyager.sources.anonymise import ValueSet, _checked_names, _found, key_ok
 from voyager.sources.shape import KEEP_CLOSE, KEEP_OPEN, keywords, normalize, pieces, segments, token
 
-VERSION = 19                                      # Release 11.19: no repeated fold leads or criteria
+VERSION = 20                                      # Release 11.20: changes told as bursts of new sources
 
 
 def _rules_version() -> str:

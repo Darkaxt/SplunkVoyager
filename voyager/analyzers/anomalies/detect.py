@@ -161,7 +161,7 @@ def analyse(ed):
                              "title": "New source with a spike" if burst else "New source",
                              "criterion": NEW_SPIKE_CRITERION if burst else NEW_CRITERION,
                              "idx": idx, "st": st, "value": "", "t0": first, "t1": max(s) + HOUR - 1,
-                             "count": sum(active),
+                             "count": sum(active), "active": len(active),
                              "detail": f"first event {utc(first)}, {(first - p0) / 3600:.0f} h after the period starts; "
                                        f"busiest hour of its first day {count(peak, 'event')}; "
                                        f"{count(len(active), 'active hour')}"})

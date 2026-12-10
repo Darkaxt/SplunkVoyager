@@ -210,6 +210,8 @@ class CaseTest(unittest.TestCase):
     def test_late_source_is_new_and_high(self):
         new = self.find("new")
         self.assertEqual([(f["source"], f["sev"], f["t0"]) for f in new], [("ids · suricata", "high", H0 + 40 * 3600)])
+        # its active hours as a number too: the incident report tells a source that stayed busy (owner, shapes #1)
+        self.assertEqual(f"{new[0]['active']} active hour", re.search(r"(\d+) active hour", new[0]["detail"]).group(0))
 
     def test_volume_spike(self):
         self.assertEqual([(f["source"], f["t0"]) for f in self.find("volume")], [("web · access", H0 + 44 * 3600)])
