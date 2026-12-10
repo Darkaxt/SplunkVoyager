@@ -1377,3 +1377,24 @@ this program's rule titles and criteria. Cost if wrong: a case value equal to a 
 pass; criteria are sentences, not values.
 Ruling: the file access reader needs the event, a Windows path and a client address; a record without an address is
 not read. Cost if wrong: local-only audit records stay unread and show as such in their report.
+
+### Release 10.1 evidence (2026-12-10): the app's CPU grew with its uptime
+
+- Field report: the app process at 100% CPU after hours of running. The hourly beacon showed the app's CPU
+  average rising every hour since the Release 10 start (2.1% to 37.4% of 16 CPUs in eight hours) and its memory
+  from 88 to 180 MB.
+- Root cause: the userscript posts the session cookies every 30 s, and each post calls `start_beacon`, which
+  "stopped" the session's keep-alive thread by clearing its flag and then set the same flag again. The old thread
+  never saw the stop, so every post added a keep-alive thread (about 120 an hour per Splunk tab), each pinging
+  Splunk every 4 minutes. Reproduced: five posts left five threads (`test_every_cookie_post_keeps_the_one_thread`,
+  RED 5 != 1). Fix: one thread per session; a post while it lives keeps it (GREEN, with the existing
+  `test_keepalive` loop test).
+- Self-diagnosis: the beacon now lists the app's threads by name with their count and CPU since the last beacon,
+  and the busy code from a 2 s stack sample of the threads using at least a fifth of a CPU (this program's
+  module:function only). A running profiler shows its stage and position. Job start dates given as ISO dates
+  showed as "started unknown"; they are ages now. Tests in `tests/test_sources_beacon.py`, RED first.
+- Full suite on d18dc11: 774 passed, 1,965 subtests, 0 failed. ruff clean.
+- Open: the profiler run started at 01:27 UTC has finished no profile since (coverage unchanged across beacons).
+  Not yet diagnosed; the next beacon shows its position.
+Ruling: the beacon's busy-code sample costs 2 s of the hourly beacon thread. Cost if wrong: none to the user; the
+sample may miss a short burst.
