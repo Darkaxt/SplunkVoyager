@@ -123,7 +123,7 @@ class ProfilerTest(unittest.TestCase):
         searches = self.run_profiler()
         sig = [s for s in searches if "| stats count AS events, " in s]
         self.assertEqual(len(sig), len(self.counts()))
-        self.assertTrue(all("earliest=-24h" in s and "| head" not in s for s in sig))
+        self.assertTrue(all("earliest=-24h latest=now | head 100000 | eval " in s for s in sig))
         st = open_sources(self.data)
         try:
             web = st.pseudonym("sourcetype", "access_combined")
@@ -132,7 +132,23 @@ class ProfilerTest(unittest.TestCase):
         finally:
             st.close()
         n = self.counts()["access_combined"]
-        self.assertIn(f"Splunk-side signatures over the last 24 hours: {n:,} events; http {n:,} (100%)", body)
+        self.assertIn(f"Splunk-side signatures over the newest 100,000 events of the last 24 hours: {n:,} events; "
+                      f"http {n:,} (100%)", body)
+
+    def test_blocked_sources_profiled_first(self):
+        """Release 10.1: a source whose report is blocked is made again first in the next run, not after the big
+        sources (their rows sat in the outbox while a run worked through the rest)."""
+        self.run_profiler()
+        smallest = min(self.counts(), key=lambda s: (self.counts()[s], s))
+        st = open_sources(self.data)
+        try:
+            st.db.execute("UPDATE profiles SET profiled_at = 0")          # every source is due again
+            ps = st.pseudonym("sourcetype", smallest)
+            st.set_status(next(e["id"] for e in st.outbox() if e["pseudonym"] == ps), "blocked", "leak check")
+            st.db.commit()
+        finally:
+            st.close()
+        self.assertEqual(sample_sourcetypes(self.run_profiler())[0], smallest)
 
     def test_profiles_before_signature_counts_are_made_again(self):
         """V11: a source profiled by Release 9 or earlier (profile version 2, no counts) is profiled again however

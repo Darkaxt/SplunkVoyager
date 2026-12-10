@@ -55,22 +55,25 @@ class SignatureTest(unittest.TestCase):
 
 class SearchTest(unittest.TestCase):
     def test_stats_only_with_the_window_stated(self):
+        # Release 10.1: the newest 100,000 events of the day, so Splunk stops early; over a whole day of a big source
+        # the regexes ran for hours and the profiler finished nothing
         spl = families.signature_spl('a"b')
-        self.assertTrue(spl.startswith('index=* sourcetype="a\\"b" earliest=-24h latest=now | eval '), spl)
+        self.assertTrue(spl.startswith('index=* sourcetype="a\\"b" earliest=-24h latest=now | head 100000 | eval '),
+                        spl)
         self.assertRegex(spl, r"\| stats count AS events, ")
-        for word in ("| head", "| fields", "| table", "_raw AS", "| rex"):
+        for word in ("| fields", "| table", "_raw AS", "| rex"):
             self.assertNotIn(word, spl)
         for f in families.FAMILIES:
             self.assertIn(f"sum(sig_{f.name}) AS {f.name}", spl)
             for r in f.signature:
                 self.assertIn(f"match(_raw, {spl_quote(r)})", spl)
-        self.assertEqual(families.SIGNATURE_WINDOW, "last 24 hours")
+        self.assertEqual(families.SIGNATURE_WINDOW, "newest 100,000 events of the last 24 hours")
 
     def test_counts_from_the_row(self):
         row = {"events": "1200", **{f.name: "0" for f in families.FAMILIES}, "http": "900"}
         got = families.signature_counts([row])
         self.assertEqual(got["events"], 1200)
-        self.assertEqual(got["window"], "last 24 hours")
+        self.assertEqual(got["window"], families.SIGNATURE_WINDOW)
         self.assertEqual(got["families"]["http"], 900)
         self.assertEqual(set(got["families"]), {f.name for f in families.FAMILIES})
         self.assertIsNone(families.signature_counts([]))

@@ -8,9 +8,9 @@ Searches run one at a time through the exporter in this process (one window, the
 stay in memory and are dropped once read (nothing is written to disk):
 - `index=* | stats count by index, sourcetype` over the last 24 hours (the inventory);
 - per sourcetype, `index=* sourcetype=<quoted> | head 1000 | fields _time _raw index sourcetype source host`, the
-  same `| head 1000 | fieldsummary`, and (V11) the families' signature counts over the last 24 hours, stats only
+  same `| head 1000 | fieldsummary`, and (V11) the families' signature counts over the newest 100,000 events of the last 24 hours, stats only
   (`families.signature_spl`: one row of counts comes back).
-Order: sourcetypes the investigations' transforms returned unparsed (window summaries in each `graph.db`, most
+Order: sourcetypes whose report the leak check blocked (Release 10.2), then those the investigations' transforms returned unparsed (window summaries in each `graph.db`, most
 events first), then by inventory count. A sourcetype profiled less than `--refresh-days` ago is skipped.
 """
 import argparse
@@ -218,7 +218,10 @@ def main(argv=None, log=print):
     try:
         store.set_meta("inventory_at", str(time.time()))
         unparsed = unparsed_sourcetypes(a.inv_root)
-        order = sorted(inventory, key=lambda s: (s not in unparsed, -unparsed.get(s, 0), -inventory[s], s))
+        blocked = {r[0] for r in store.db.execute("SELECT pseudonym FROM outbox WHERE status='blocked'")}
+        # Release 10.2: blocked reports are made again first, then sources investigations could not parse
+        order = sorted(inventory, key=lambda s: (store.pseudonym("sourcetype", s) not in blocked, s not in unparsed,
+                                                 -unparsed.get(s, 0), -inventory[s], s))
         recent = store.profiled_since(time.time() - a.refresh_days * 86400, families.versions())
         todo = [s for s in order if store.pseudonym("sourcetype", s) not in recent]
         log(f"{len(inventory)} sourcetypes, {len(inventory) - len(todo)} profiled recently, {len(todo)} to profile")

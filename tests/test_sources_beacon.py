@@ -94,6 +94,31 @@ class BeaconTest(_MockGitHub):
         self.assertIsNotNone(second["app_cpu_pct"])
         self.assertGreaterEqual(second["app_cpu_pct"], 0)
 
+    def test_each_job_process_is_listed_by_its_program(self):
+        # Release 10.2: Task Manager groups the job processes under run.py; the beacon says which one is busy
+        import subprocess
+        script = Path(self.tmp.name) / "busy_worker.py"
+        script.write_text("import time\nend = time.time() + 1\nwhile time.time() < end:\n    pass\ntime.sleep(30)\n")
+        p = subprocess.Popen([sys.executable, str(script)])
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        time.sleep(2)
+        body = beacon.render(beacon.snapshot(self.st, self.data))
+        self.assertIn("### Job processes", body)
+        row = next(x for x in body.splitlines() if x.startswith("| busy_worker.py |"))
+        self.assertRegex(row, r"^\| busy_worker\.py \| \d+ s \| [\d,]+ MB \| \d+ min ago \|$")
+        self.assertNotIn(self.tmp.name.replace("\\", "/"), body.replace("\\", "/"))
+
+    def test_a_job_runner_is_named_by_its_job_kind(self):
+        jd = Path(self.tmp.name) / "case-x" / "jobs" / "rebuild-1"
+        jd.mkdir(parents=True)
+        (jd / "job.json").write_text('{"kind": "rebuild"}', encoding="utf-8")
+        self.assertEqual(beacon.program([sys.executable, "-m", "voyager.jobrun", str(jd)]), "jobrun rebuild")
+        self.assertEqual(beacon.program([sys.executable, "-m", "voyager.splunk_export", "delete", "x"]),
+                         "voyager.splunk_export")
+        self.assertEqual(beacon.program([sys.executable, "-I", "C:/x/y/report_builder.py", "a"]), "report_builder.py")
+        self.assertEqual(beacon.program(["C:/tools/other.exe", "secret-arg"]), "other")
+
     def test_a_job_start_given_as_a_date_is_an_age(self):
         # jobs record their start as an ISO date (local time): the beacon said "started unknown" for those
         from datetime import datetime, timedelta
