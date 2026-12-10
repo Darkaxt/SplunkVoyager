@@ -1,5 +1,12 @@
 # Release notes
 
+## Release 11.21 (2026-12-10): a detection seen all along is not how it started
+
+- **A step seen over at least half the period is background** (scanning, a noisy rule): it is still listed as a
+  step, but it is no longer taken as how it started. It comes before and after everything else, so later steps
+  sharing its host do not show it led to them. Scope names such steps and the criterion.
+- Investigation digest version 21.
+
 ## Release 11.20 (2026-12-10): the changes in the period are told as bursts
 
 - **New sources and spikes are told as bursts in time**, not as one count: each burst gives its time, its context
