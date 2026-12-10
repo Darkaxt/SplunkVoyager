@@ -591,11 +591,11 @@ def scope(res, model):
     read = set(res.get("series") or {}) | {s["f"]["source"] for s in model["steps"] + model["context"]
                                            if s["f"].get("source")}
     out.append(("Sources read", (", ".join(sorted(read)) or "none") + "."))
-    crit = {}
+    crit = {}                                      # one line per criterion, naming every title it was reported under
     for s in model["steps"] + model["context"]:
-        crit.setdefault(s["f"]["title"], s["f"]["criterion"])
-    for t, c in sorted(crit.items()):
-        out.append((f"Criterion: {t}", c.rstrip(".") + "."))
+        crit.setdefault(s["f"]["criterion"], set()).add(s["f"]["title"])
+    for ts, c in sorted((sorted(ts), c) for c, ts in crit.items()):
+        out.append((f"Criterion: {', '.join(ts)}", c.rstrip(".") + "."))
     for n in res.get("notes") or []:
         out.append(("Note", n.rstrip(".") + "."))
     out.append(("Confidence", "Links between steps are inferred from time order and shared indicators or hosts; "
