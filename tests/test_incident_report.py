@@ -268,6 +268,17 @@ class IncidentReportTest(unittest.TestCase):
         for i in range(25):
             self.assertIn(f"{i}' AND SLEEP(5)--", fold)
 
+    def test_a_fold_does_not_repeat_what_its_payloads_share(self):
+        # less is better: 25 lines of "1x, first <same time>" repeat what the pattern line already says
+        steps = self.md[self.md.find("## Steps"):self.md.find("## Context")]
+        fold = steps[steps.find("<details>"):steps.find("</details>")]
+        self.assertNotIn("x, first", fold)
+        self.assertIn("- `7' AND SLEEP(5)--`", fold)
+        hfold = self.html_raw[self.html_raw.find("The 25 payloads"):]
+        hfold = hfold[:hfold.find("</details>")]
+        self.assertNotIn("x, first", hfold)
+        self.assertIn("7&#x27; AND SLEEP(5)--", hfold.replace("&#39;", "&#x27;"))
+
     def test_scope_lines_end_with_a_period(self):
         scope = self.md[self.md.find("## Scope and limits"):]
         self.assertRegex(scope, r"- Sources read: [^\n]*\.\n")
