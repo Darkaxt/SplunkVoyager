@@ -1884,3 +1884,22 @@ the password in the same record, and recommended actions that named no step or h
 Ruling: a share host needs one backslash after \\host or two after \\\\host. Cost if wrong: a share written with
 mixed escaping is not a host indicator. Ruling: an account field joined to a masked secret by , & or ; names it.
 Cost if wrong: a record pairing one account's name with another's secret names the wrong owner.
+
+### Release 11.23 evidence (2026-12-11)
+
+Owner screenshots (shapes issue 1) showed four kinds of change around the moment of interest: many sources with
+their first event at once, a new source then active nearly every hour, a known source returning after a long
+silence, and a known source turning busy without a single spiking hour. The first two were handled (11.20); the
+last two were not: timeline.new fires only on a first event and a spike needs 10 events, 3 times the median and
+z 5 in one hour.
+- `test_a_known_source_back_after_a_silence`, `test_a_regular_schedule_is_not_a_return` (RED: no
+  back_after_silence; GREEN).
+- `test_a_known_source_turned_busy`, `test_always_busy_or_a_short_burst_is_no_busy_window` (RED: no busy_window;
+  GREEN).
+- `test_changes_of_several_kinds_are_counted_by_kind` (RED: "appeared or spiked"; GREEN).
+- `test_changes_are_told_as_bursts_holding_the_steps` adds "events every hour since it appeared" (RED; GREEN).
+Ruling: a return is the source's longest silence, at least the new-source lead and 3 times its median gap. Cost if
+wrong: a source with irregular but legitimate pauses (maintenance) reads as a return; it is context, not a step.
+Ruling: a busy window is the hours covered by 24-hour windows with at least 12 active hours, trimmed to active
+hours, with the rest of the period at most a third as active. Cost if wrong: a slow ramp below half the hours is
+not told.

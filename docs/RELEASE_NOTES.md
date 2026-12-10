@@ -1,5 +1,18 @@
 # Release notes
 
+## Release 11.23 (2026-12-11): every kind of change in the period
+
+- **A known source coming back after a silence is a change**: a source already logging at the period's start that
+  falls silent for at least max(24 hours, 10% of the period) and at least 3 times its usual gap, then returns, is
+  reported as "Back after a silence". A regular schedule (equal gaps) is not.
+- **A known source turning busy without a spike is a change**: a stretch of at least 24 hours with events in at
+  least half the hours of every day, while the rest of the period is a third as active or less, is reported as
+  "Busy window". A source busy all period, or a burst of a few hours, is not.
+- **Changes in the period counts each kind**: "3 changes in 2 bursts (1 source appeared, 1 came back after a
+  silence, 1 had a busy window)"; one kind still reads "7 sources appeared in 4 bursts".
+- A new source with events every hour reads "events every hour since it appeared".
+- Investigation digest version 23.
+
 ## Release 11.22 (2026-12-10): actions say what they are about
 
 - **Each recommended action names its steps and hosts** ("Credential access (steps 1, 5 on web-01): Rotate ..."),

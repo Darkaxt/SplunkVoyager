@@ -80,6 +80,72 @@ def spikes(series, min_n=MIN_EVENTS):
     return out
 
 
+BACK_CRITERION = ("a source already seen at the period's start falls silent between two active hours for at least "
+                  "max(24 hours, 10% of the period) and at least 3 times its median gap (its longest silence), then "
+                  "comes back")
+BUSY_CRITERION = (f"a source already seen at the period's start has events in at least half the hours of every "
+                  f"{MIN_HIST} hours across a window of at least {MIN_HIST} hours, while the rest of the period (at "
+                  f"least {MIN_HIST} hours) has a share of active hours at most a third of the window's")
+
+
+def back_after_silence(series, lead):
+    """A known source's return after its longest silence {t0, silent hours, active hours, count from t0}, when that
+    silence lasts at least lead and RATIO times its median gap (a regular schedule's gaps are no return); else None.
+    Owner, shapes #1: a source that went quiet for days came back with the attack."""
+    hs = sorted(h for h, n in series.items() if n)
+    if len(hs) < 3:
+        return None
+    gaps = [(b - a, b) for a, b in zip(hs, hs[1:])]
+    g, t0 = max(gaps)
+    if g - HOUR < lead or g < RATIO * median(x for x, _ in gaps):
+        return None
+    after = [n for h, n in series.items() if h >= t0 and n]
+    return {"t0": t0, "silent": int((g - HOUR) // HOUR), "active": len(after), "count": sum(after)}
+
+
+def busy_window(series, p0, p1):
+    """A known source's busiest stretch {t0, t1, active, hours, count, out_active, out_hours}: the hours covered by
+    24-hour windows with events in at least half their hours, trimmed to its first and last active hour, when the
+    rest of the period is at least 24 hours and a third as active or less; else None (always busy is no change, a
+    burst of a few hours is a spike's matter). Owner, shapes #1: "very active windows"."""
+    if p0 is None or p1 is None:
+        return None
+    n = int((p1 - p0) // HOUR) + 1
+    if n < 2 * MIN_HIST:
+        return None
+    act = [1 if series.get(p0 + i * HOUR) else 0 for i in range(n)]
+    pre = [0]
+    for a in act:
+        pre.append(pre[-1] + a)
+    cover = [0] * (n + 1)                            # windows covering each hour (difference array)
+    for i in range(n - MIN_HIST + 1):
+        if pre[i + MIN_HIST] - pre[i] >= MIN_ACTIVE * MIN_HIST:
+            cover[i] += 1
+            cover[i + MIN_HIST] -= 1
+    best, run, start = None, 0, None
+    for i in range(n + 1):
+        run += cover[i] if i < n else 0
+        if i < n and run > 0:
+            start = i if start is None else start
+            continue
+        if start is not None:
+            a = next(j for j in range(start, i) if act[j])
+            b = next(j for j in range(i - 1, start - 1, -1) if act[j])
+            if best is None or pre[b + 1] - pre[a] > pre[best[1] + 1] - pre[best[0]]:
+                best = (a, b)
+            start = None
+    if best is None:
+        return None
+    a, b = best
+    active, hours = pre[b + 1] - pre[a], b - a + 1
+    out_active, out_hours = pre[n] - active, n - hours
+    if hours < MIN_HIST or out_hours < MIN_HIST or out_active * hours * RATIO > active * out_hours:
+        return None
+    return {"t0": p0 + a * HOUR, "t1": p0 + (b + 1) * HOUR - 1, "active": active, "hours": hours,
+            "count": sum(series.get(p0 + i * HOUR, 0) for i in range(a, b + 1)),
+            "out_active": out_active, "out_hours": out_hours}
+
+
 def _case(ed):
     p = Path(ed) / "case.json"
     return json.loads(p.read_text(encoding="utf-8")) if p.is_file() else {"seeds": []}
@@ -150,7 +216,23 @@ def analyse(ed):
         lead = max(NEW_LEAD, NEW_SHARE * (p1 - p0))
         for (idx, st), s in sorted(series.items()):
             first = min(s)
-            if first - p0 < lead:
+            if first - p0 < lead:                    # a known source: did it come back, or turn busy?
+                back = back_after_silence(s, lead)
+                if back:
+                    findings.append({"cat": "back", "sev": "medium", "rule": "timeline.back",
+                                     "title": "Back after a silence", "criterion": BACK_CRITERION,
+                                     "idx": idx, "st": st, "value": "", "t0": back["t0"], "t1": max(s) + HOUR - 1,
+                                     "count": back["count"], "active": back["active"],
+                                     "detail": f"silent {back['silent']:,} h before; "
+                                               f"{count(back['active'], 'active hour')} after"})
+                busy = busy_window(s, p0, p1)
+                if busy:
+                    findings.append({"cat": "busy", "sev": "medium", "rule": "timeline.busy", "title": "Busy window",
+                                     "criterion": BUSY_CRITERION, "idx": idx, "st": st, "value": "",
+                                     "t0": busy["t0"], "t1": busy["t1"], "count": busy["count"],
+                                     "active": busy["active"],
+                                     "detail": f"events in {busy['active']:,} of its {busy['hours']:,} hours; in "
+                                               f"{busy['out_active']:,} of the other {busy['out_hours']:,} hours"})
                 continue
             active = [n for n in s.values() if n]
             med = median(active)
@@ -345,7 +427,7 @@ def _cross_check(ed, findings, hits):
         f["related"] = sorted(rel.values(), key=lambda r: (-r["count"], r["source"]))
         det = {}
         for o in findings:
-            if o["cat"] in ("ids", "new", "spike", "volume"):
+            if o["cat"] in ("ids", "new", "spike", "volume", "back", "busy"):
                 continue
             for i in o["hits"]:
                 h = hits[i]

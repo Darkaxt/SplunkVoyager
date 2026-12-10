@@ -47,7 +47,7 @@ ORDER = {p[0]: i for i, p in enumerate(PHASES)}
 RULE_PHASE = {"web.sqli": "access", "web.traversal": "access", "web.xss": "access", "web.injection": "access",
               "web.cmd": "execution", "web.shell": "persistence", "leak.secret": "credentials",
               "leak.key": "credentials", "leak.tool": "exfil", "timeline.volume": "exfil",
-              "timeline.new": "follow", "timeline.spike": "follow"}
+              "timeline.new": "follow", "timeline.spike": "follow", "timeline.back": "follow", "timeline.busy": "follow"}
 ENTRY = ("probing", "access", "execution", "persistence")
 SEV_ORDER = {"high": 0, "medium": 1, "low": 2}
 
@@ -557,6 +557,10 @@ BURST_GAP = 12 * 3600       # changes whose first events are less than 12 hours 
 BUSY_MIN = 24               # a new source with events in at least half its hours, and 24 of them, stayed busy
 
 
+CHANGE_KIND = {"timeline.new": "appeared", "timeline.back": "came back after a silence",
+               "timeline.busy": "had a busy window"}          # any other change (spikes) "spiked"
+
+
 def changes(res, model):
     """New sources and spikes as bursts in time, each naming the steps seen in its sources, and the new sources that
     stayed busy (owner, shapes #1: the activity centres on when new logs appeared and on very active windows)."""
@@ -579,16 +583,27 @@ def changes(res, model):
     untimed = [c["n"] for c in ctx if c["f"]["t0"] is None]
     if untimed:
         parts.append(f"no time ({', '.join(untimed)})")
-    verb = "appeared" if all(c["f"]["rule"] == "timeline.new" for c in ctx) else "appeared or spiked"
-    text = f"{_plural(len(ctx), 'source')} {verb} in {_plural(len(bursts), 'burst')}: " + "; ".join(parts)
+    kinds = {}
+    for c in ctx:
+        k = CHANGE_KIND.get(c["f"]["rule"], "spiked")
+        kinds[k] = kinds.get(k, 0) + 1
+    order = [k for k in (*CHANGE_KIND.values(), "spiked") if k in kinds]
+    nb = _plural(len(bursts), 'burst')
+    if len(order) == 1:
+        head = f"{_plural(len(ctx), 'source')} {order[0]} in {nb}"
+    else:
+        head = f"{_plural(len(ctx), 'change')} in {nb} (" + ", ".join(
+            f"{_plural(kinds[k], 'source')} {k}" if i == 0 else f"{kinds[k]:,} {k}" for i, k in enumerate(order)) + ")"
+    text = f"{head}: " + "; ".join(parts)
     p1 = (res.get("period") or [None, None])[1]
     busy = []
     for c in timed:
         a = c["f"].get("active")
-        if a and p1 is not None:
+        if a and p1 is not None and c["f"]["rule"] == "timeline.new":
             after = round((p1 - c["f"]["t0"] + 1) / 3600)
             if a >= BUSY_MIN and 2 * a >= after:
-                busy.append(f"{c['n']} (events in {a:,} of the {after:,} hours after it appeared)")
+                busy.append(f"{c['n']} (events every hour since it appeared)" if a >= after else
+                            f"{c['n']} (events in {a:,} of the {after:,} hours after it appeared)")
     if busy:
         text += "; busy from then on: " + ", ".join(busy)
     return text + "."
