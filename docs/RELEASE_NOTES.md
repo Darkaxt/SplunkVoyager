@@ -1,5 +1,18 @@
 # Release notes
 
+## Release 11.12 (2026-12-10): commands run or only sent
+
+- **The summary tells commands that ran from commands only sent.** "Commands run" is now "Commands", and says how
+  many events ran as processes, how many were sent in requests (injected in a parameter or carried in a body: an
+  attempt, not shown to have run) and how many were only seen in a log, each with its most common command.
+- **A request logged as a structured record names the request that carried a match.** Records with method and uri
+  fields and no request line now get "in parameter q of /path" or "outside the URL of POST /path", like a request
+  line does.
+- **An upload match is one curl command.** The upload-tool rule matched from the first curl of a long field to a
+  later command's upload option, and showed the whole span as evidence; it now stops at ; | & a line break or the
+  next curl.
+- Investigation digest version 12.
+
 ## Release 11.11 (2026-12-10): command-line passwords, a shorter incident report
 
 - **A password given to a command is masked and reported.** A `user:password` after a command's `-u` or `--user`

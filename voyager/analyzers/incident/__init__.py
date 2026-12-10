@@ -2,7 +2,7 @@
 forest to the trees.
 
 Layers, top down; each summarises the one beneath: the summary (labelled answers, only those the detections
-give: how it started, commands run, credentials in clear, data taken out, IDS alerts, what was not seen), the
+give: how it started, commands (run or sent), credentials in clear, data taken out, IDS alerts, what was not seen), the
 timeline of attack steps, the steps (each with its link to an earlier step) and, under each step, its evidence
 (every distinct payload, decoded, and in the HTML its events). New sources and spikes are context, in a table of
 their own, not steps. Then the indicators, recommended actions, and scope and limits. Credentials and key material
@@ -86,9 +86,19 @@ def isolate(raw, rule):
     from voyager.analyzers.anomalies import rules
     r = rules.BY_ID.get(rule)
     hit = (lambda s: r.rx.search(s) is not None) if r is not None and r.rx is not None else (lambda s: True)
+    from voyager import families
+    got = None
     m = _REQUEST.search(raw)
     if m:
-        target = m.group(0).split(" ", 1)[1].rsplit(" HTTP/", 1)[0]
+        method, target = m.group(0).split(" ", 1)[0], m.group(0).split(" ", 1)[1].rsplit(" HTTP/", 1)[0]
+    else:
+        # a request logged as a structured record (method and uri fields, no request line; field digest v9)
+        _, got = families.read({"_raw": raw})
+        got = got or {}
+        method, target = got.get("method"), got.get("uri") or got.get("url")
+        if not (method and target):
+            method = target = None
+    if target:
         path, _, query = target.partition("?")
         dpath = unquote_plus(path)
         for part in query.split("&") if query else ():
@@ -101,18 +111,15 @@ def isolate(raw, rule):
             return mask(dpath), "in the path"
         if hit(unquote_plus(target)):
             return mask(unquote_plus(target)), "in the request"
-    if not m:
+    if not target:
         # a process record (an audit EXECVE, a process creation event): the command line it ran, as its family
         # parser reads it, is the payload, not the shell path the rule matched (field digest v6)
-        from voyager import families
-        _, got = families.read({"_raw": raw})
         cmd = (got or {}).get("command") or (got or {}).get("command_line")
         if cmd:
             return mask(_ESCAPED_BREAK.sub(" ", str(cmd)).strip()), "run as a process"
-    # not a request, or the match is outside its request line (a body, another field): what matched, and the request
-    # that carried it (a command carried by a request is not one that ran)
-    return excerpt(rules._text(raw), rule), (f"outside the URL of {m.group(0).split(' ', 1)[0]} {mask(dpath)}"
-                                             if m else "")
+    # not a request, or the match is outside its URL (a body, another field): what matched, and the request that
+    # carried it (a command carried by a request is not one that ran)
+    return excerpt(rules._text(raw), rule), (f"outside the URL of {method} {mask(dpath)}" if target else "")
 
 
 def pattern(payload):
@@ -350,16 +357,38 @@ def _range(t0, t1):
     return when(t0) if t1 is None or t1 == t0 else f"{when(t0)} to {when(t1)}"
 
 
-def _top(steps):
-    """The most common pattern of these steps (the payload itself when it is the only one), and how many others."""
-    gs = sorted((g for x in steps for g in x["patterns"]), key=lambda g: -g["count"])
-    if not gs:
-        return ""
-    g = gs[0]
-    text = g["items"][0][0] if len(g["items"]) == 1 else g["pattern"]
-    more = len(gs) - 1
-    return (f"; {'most common ' if more else ''}\"{text}\"" + (f" {g['where']}" if g["where"] else "")
-            + (f" and {_plural(more, 'other pattern')}" if more else ""))
+# how a command was seen, from where its evidence sat: (key, verb for many events, verb for one)
+_SEEN = (("ran", "ran as processes", "ran as a process"),
+         ("sent", "were sent in requests, not shown to have run", "was sent in a request, not shown to have run"),
+         ("log", "were seen in logs", "was seen in a log"))
+
+
+def _seen(where):
+    if where == "run as a process":
+        return "ran"
+    return "sent" if where.startswith(("in ", "outside the URL")) else "log"
+
+
+def how_commands_were_seen(steps):
+    """The commands of these steps by how they were seen (owner: did commands run, or was the account only used for
+    remote calls?): run as processes, sent in requests (injected in a parameter or carried in a body: an attempt),
+    or seen in a log; each with its events and its most common pattern (the payload itself when it is the only
+    one), and how many other patterns."""
+    by = {}
+    for x in steps:
+        for g in x["patterns"]:
+            by.setdefault(_seen(g["where"]), []).append(g)
+    parts = []
+    for key, many, one in _SEEN:
+        gs = sorted(by.get(key, ()), key=lambda g: -g["count"])
+        if not gs:
+            continue
+        n, g, more = sum(x["count"] for x in gs), gs[0], len(gs) - 1
+        text = f"\"{g['items'][0][0] if len(g['items']) == 1 else g['pattern']}\"" + \
+            (f" {g['where']}" if key == "sent" and g["where"] else "")
+        parts.append(f"{_plural(n, 'event')} {one if n == 1 else many}"
+                     + (f", most common {text} and {_plural(more, 'other pattern')}" if more else f": {text}"))
+    return "; ".join(parts)
 
 
 def _plural(n, word):
@@ -421,11 +450,9 @@ def summary(res, model):
     ids = [x for x in steps if x["f"]["rule"] == "ids.alert"]
     if cmds:
         t0, t1 = _span(cmds)
-        n = sum(x["f"]["count"] for x in cmds)
         titles = ", ".join(dict.fromkeys(x["f"]["title"] for x in cmds))
         span = f"at {when(t0)}" if t1 is None or t1 == t0 else f"from {when(t0)} to {when(t1)}"
-        out.append(("Commands run", f"{titles}, {_plural(n, 'event')} {_where(cmds)} {span}{_top(cmds)} "
-                                    f"({_nums(cmds)})."))
+        out.append(("Commands", f"{titles} {_where(cmds)} {span} ({_nums(cmds)}): {how_commands_were_seen(cmds)}."))
     if creds:
         t0, _ = _span(creds)
         kinds = cred_kinds(creds) or ["credentials"]
@@ -453,7 +480,7 @@ def summary(res, model):
             by.setdefault(x["f"]["title"], []).append(x)
         out.append(("Other attack patterns", "; ".join(
             f"{t} ({_plural(sum(x['f']['count'] for x in xs), 'event')}, {_nums(xs)})" for t, xs in by.items()) + "."))
-    unseen = [label for label, xs in (("commands run", cmds), ("credentials in clear", creds),
+    unseen = [label for label, xs in (("commands", cmds), ("credentials in clear", creds),
                                       ("data taken out", exfil), ("IDS alerts", ids)) if not xs]
     if unseen and steps:
         out.append(("Not seen", ", ".join(unseen) + "."))

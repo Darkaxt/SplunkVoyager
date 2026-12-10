@@ -69,12 +69,14 @@ RULES = (
             r"(?![*x\u2022]{3}|redacted|masked|\$\{|%s|<)[^\s'\",]{4,}")),
     Rule("leak.tool", "leak", "medium", "Dump, archive or upload tool",
          "mysqldump, pg_dump, mongodump, ntdsutil, vssadmin create shadow, rclone copy/sync, tar c...f of an "
-         "archive, 7z/rar a, zip -r, curl uploading a file (-T, --upload-file, -F x=@, --data-binary @) or scp to "
-         "user@host:",
+         "archive, 7z/rar a, zip -r, a curl command uploading a file (-T, --upload-file, -F x=@, --data-binary @) "
+         "or scp to user@host:",
          _r(r"\b(?:mysqldump|pg_dump(?:all)?|mongodump|ntdsutil)\b|\bvssadmin(?:\.exe)?\s+create\s+shadow"
             r"|\brclone\s+(?:copy|sync)\b|\btar\s+-?[a-z]*c[a-z]*f?\s+\S+\.(?:tgz|tar(?:\.gz|\.bz2|\.xz)?)\b"
             r"|\b(?:7z|7za|rar)(?:\.exe)?\s+a\s|\bzip\s+-r\s"
-            r"|\bcurl\b.*\s(?:-T|--upload-file|-F\s*\S*=@|--data-binary\s+@)|\bscp\s+\S+\s+\S+@\S+:")),
+            # one curl command: not across ; | & a line break or another curl (field digest v9)
+            r"|\bcurl\b(?:(?!\bcurl\b)[^;|&\n])*?\s(?:-T|--upload-file|-F\s*\S*=@|--data-binary\s+@)"
+            r"|\bscp\s+\S+\s+\S+@\S+:")),
 )
 BY_ID = {r.id: r for r in RULES}
 IDS_RULE = Rule("ids.alert", "ids", "medium", "IDS alert",
