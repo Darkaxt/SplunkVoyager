@@ -123,7 +123,7 @@ class DigestTest(_Cases, unittest.TestCase):
         rep = self.abody.split("### Incident report", 1)
         self.assertEqual(len(rep), 2, "no incident report section")
         rep = rep[1]
-        for h in ("Situation", "Chain of phases", "Steps", "Indicators", "Recommended actions", "Scope and limits"):
+        for h in ("Summary", "Timeline", "Steps", "Context", "Indicators", "Recommended actions", "Scope and limits"):
             self.assertIn(h, rep)
         self.assertIn("UNION SELECT password FROM users", rep)          # the payload reads as it is
         self.assertRegex(rep, r"\{SEED_1\}|\{HOST_\d+\}")              # values as the digest's placeholders
@@ -167,6 +167,19 @@ class MaskerTest(unittest.TestCase):
         con.execute("CREATE TABLE ent (typ, low)")
         con.executemany("INSERT INTO ent VALUES (?, ?)", [("user", "alice"), ("user", "bob"), ("host", "db-01")])
         self.assertEqual(digest._known(con, ["user=Alice ran `x` on db-01."]), {"alice": "user", "db-01": "host"})
+
+    def test_common_words_and_symbols_in_the_map_stay_words(self):
+        # field digest, 2026-12-10: "Scope {ACCOUNT_76} limits", "first {ACCOUNT_121}", quotes as accounts
+        import sqlite3
+        con = sqlite3.connect(":memory:")
+        con.execute("CREATE TABLE ent (typ, low)")
+        con.executemany("INSERT INTO ent VALUES (?, ?)", [("account", "and"), ("account", "event"),
+                                                          ("account", '\\\\"'), ("user", "alice")])
+        self.assertEqual(digest._known(con, ['Scope and limits; first event; \\\\" alice']), {"alice": "user"})
+
+    def test_a_windows_path_segment_is_not_a_host(self):
+        out = self.masker().values("C:\\Windows\\System32\\lsass.exe on windows", known={"windows": "host"})
+        self.assertEqual(out, "C:\\Windows\\System32\\lsass.exe on {HOST_1}")
 
     def test_a_value_inside_a_longer_word_is_not_a_placeholder(self):
         text = self.masker().template('dst=web1 payload="QWxweb1Zbweb1Q=" note=web12')[0]

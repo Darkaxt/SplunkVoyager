@@ -54,6 +54,14 @@ class ExtractTest(unittest.TestCase):
             self.assertNotIn("Hunter2Secret", f.excerpt)
             self.assertLessEqual(len(f.excerpt), 240)
 
+    def test_auth_header_credential_redacted_not_its_scheme(self):
+        # field digest, 2026-12-10: "Authorization: Basic <credential>" redacted the word Basic only
+        from voyager.pivot_graph import redact
+        cred = "dXNlcjpwYXNzd29yZDEyMzQ1Njc4OTA="
+        out = redact(f"curl -H 'Authorization: Basic {cred}' https://example.com/")
+        self.assertNotIn(cred, out)
+        self.assertIn("Authorization: Basic REDACTED", out)
+
     def test_generic_counts_as_unparsed(self):
         s = summarize(Counter({"fw": 3, "px": 2}), 0)
         self.assertEqual(s["events"], 5)

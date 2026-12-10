@@ -17,7 +17,7 @@ from voyager import families
 from voyager.sources.anonymise import ValueSet, _checked_names, _found, key_ok
 from voyager.sources.shape import KEEP_CLOSE, KEEP_OPEN, keywords, normalize, pieces, segments, token
 
-VERSION = 4                                       # Release 11.3: the incident report as it reads
+VERSION = 6                                       # Release 11.5: the report opens with a summary
 
 
 def _rules_version() -> str:
@@ -94,22 +94,35 @@ class _Masker:
     def values(self, text: str, hosts=(), known=None) -> str:
         """text with the mapped values, the entity map's `known` values ({low: type}), the given hosts and the
         extracted entities as their typed placeholders, where they stand alone; nothing else masked (the incident
-        report's own wording)."""
+        report's own wording). A map value or host that is a segment of a Windows path (`C:\\Windows\\System32`)
+        stays: a path segment is not a host (field digest, 2026-12-10); a UNC host (`\\\\host`) is still replaced."""
         from voyager import pivot_graph as pg
-        repl = {low: ph for low, ph in self.seed_of.items() if low and low in text.lower()}
+        low_text = text.lower()
+        repl = {low: ph for low, ph in self.seed_of.items() if low and low in low_text}
+        soft = set()
         for low, typ in (known or {}).items():
-            if low in text.lower():
-                repl.setdefault(low, self.placeholder(typ, low))
+            if low in low_text and low not in repl:
+                repl[low] = self.placeholder(typ, low)
+                soft.add(low)
         for h in hosts:
-            if h and h.lower() in text.lower():
-                repl.setdefault(h.lower(), self.placeholder("host", h.lower()))
+            if h and h.lower() in low_text and h.lower() not in repl:
+                repl[h.lower()] = self.placeholder("host", h.lower())
+                soft.add(h.lower())
         for typ, val in sorted(pg.extract(pg.redact(text))):
-            repl.setdefault(val.lower(), self.placeholder(typ, val.lower()))
+            if val.lower() not in repl:
+                repl[val.lower()] = self.placeholder(typ, val.lower())
+                soft.discard(val.lower())
         if not repl:
             return text
         rx = re.compile("(?<![A-Za-z0-9])(?:" + "|".join(re.escape(v) for v in sorted(repl, key=lambda v: (-len(v), v)))
                         + ")(?![A-Za-z0-9])", re.I)
-        return rx.sub(lambda m: "{" + repl[m.group(0).lower()] + "}", text)
+
+        def sub(m):
+            low, i = m.group(0).lower(), m.start()
+            if low in soft and i >= 1 and text[i - 1] == "\\" and (i < 2 or text[i - 2] != "\\"):
+                return m.group(0)
+            return "{" + repl[low] + "}"
+        return rx.sub(sub, text)
 
     def template(self, raw: str):
         """(masked text, family name or "none", the canonical fields it filled as `name=shape`)."""
@@ -304,7 +317,9 @@ def _known(con, lines):
             w = m.group(0).strip(".:").lower()
             cand.add(w)
             cand.update(x for x in re.split(r"[=/?&:@]", w) if x)
-    cand = {w for w in cand if len(w) >= 3}
+    from voyager.sources.shape import STOPWORDS, keywords
+    common = keywords() | STOPWORDS                     # "and", "event": words, not entities (field digest)
+    cand = {w for w in cand if len(w) >= 3 and w not in common and re.search(r"[a-z0-9]", w)}
     known = {}
     if cand:
         for typ, low in con.execute("SELECT DISTINCT typ, low FROM ent"):
