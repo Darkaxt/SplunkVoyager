@@ -7,6 +7,9 @@
   events each pull kept are now matched again with the current rules whenever the report is made.
 - **A process record shows the command it ran.** An audit record of a shell, or a process creation event, now shows
   its command line ("run as a process") instead of the shell path and the record's JSON around it.
+- **A credential after any Authorization scheme is masked.** The mask knew Basic and Bearer; a header with another
+  scheme word (an API key scheme) kept its credential in the evidence. Any scheme word is now followed by `****`, and
+  a long token right after a mask is masked too. If an earlier digest was posted, check it for such headers.
 - **The report's own words stay words in the digest.** A word the report writes ("may", "has", "pass", "Windows")
   is no longer replaced by a placeholder when an account or host has the same name. "1 active hour", not "1 active
   hours". Digests are now version 9.

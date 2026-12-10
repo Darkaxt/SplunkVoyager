@@ -58,6 +58,10 @@ _SECRET = re.compile(r"(?i)(\b(?:[a-z0-9]+_)?(?:password|passwd|pass|pwd|secret|
 # an auth scheme and its credential anywhere (field digest, 2026-12-10: "Authorization: Basic <credential>" kept it)
 _SCHEME = re.compile(r"(?i)(\b(?:basic|bearer)\s+)([A-Za-z0-9+/._~-]{12,}=*)")
 _AKID = re.compile(r"\bAKIA[0-9A-Z]{16}\b")
+# an Authorization header with any scheme word (field digest v6: "Authorization: ApiKey <credential>" kept it), and
+# a long token right after a mask, whatever masked the word before it
+_AUTHZ = re.compile(r"(?i)(\bauthorization[\"']?\s*[=:]\s*[\"']?[A-Za-z][\w-]*\s+)([A-Za-z0-9+/._~-]{12,}=*)")
+_AFTER_MASK = re.compile(r"(\*{4}\s+)([A-Za-z0-9+/._~-]{16,}=*)")
 _REQUEST = re.compile(r"\b(?:GET|POST|PUT|DELETE|HEAD|OPTIONS|PATCH|PROPFIND|CONNECT|TRACE) \S.*? HTTP/\d(?:\.\d)?")
 
 
@@ -66,8 +70,10 @@ def mask(text):
     from voyager import pivot_graph
     text = pivot_graph.redact(text)
     text = _KEY.sub(lambda m: f"{m.group(1)} [key material removed] {m.group(3)}".rstrip(), text)
+    text = _AUTHZ.sub(lambda m: m.group(1) + "****", text)
     text = _SECRET.sub(lambda m: m.group(1) + "****", text)
     text = _SCHEME.sub(lambda m: m.group(1) + "****", text)
+    text = _AFTER_MASK.sub(lambda m: m.group(1) + "****", text)
     return _AKID.sub("AKIA****", text)
 
 

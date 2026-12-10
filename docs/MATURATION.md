@@ -1673,6 +1673,11 @@ account or host name ("which {ACCOUNT} have used them").
 - `digest._known` keeps the string-literal words of the incident report, rules and detections modules as words:
   `test_the_reports_own_words_stay_words`. `detect.count` gives singular counts: `test_one_reads_singular`.
 
+- `incident.mask`: an Authorization header masks the credential after any scheme word, and a 16+ character token
+  right after `****` is masked (the digest showed `Authorization: **** <credential>` for an API key scheme; the
+  three posted comments were redacted the same hour): `test_the_credential_after_an_auth_scheme_is_masked` (RED for
+  `ApiKey` and a custom scheme, then GREEN).
+
 Ruling: stored rule ids are not trusted; only events a pull kept can be re-judged, so a rule widened later reaches
 earlier investigations only after they are pulled again. Cost if wrong: an older investigation misses a new rule's
 matches until re-pulled; the scope's criteria lines still state what the current rules look for.

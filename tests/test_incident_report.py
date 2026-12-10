@@ -254,7 +254,10 @@ class EvidenceTextTest(unittest.TestCase):
         from voyager.analyzers import incident
         cred = "dXNlcjpwYXNzd29yZDEyMzQ1Njc4OTA="
         for text in (f"curl -H 'Authorization: Basic {cred}' https://example.com/",
-                     f'"authorization":"Bearer {cred}"', f"header Bearer {cred} sent"):
+                     f'"authorization":"Bearer {cred}"', f"header Bearer {cred} sent",
+                     # field digest v6: a scheme the mask did not know kept the credential after it
+                     f"curl, -sk, -H, Authorization: ApiKey {cred}, https://example.com/",
+                     f"Authorization: Custom-Scheme {cred}"):
             with self.subTest(text=text):
                 out = incident.mask(text)
                 self.assertNotIn(cred, out)
@@ -308,6 +311,8 @@ class SummaryPartsTest(unittest.TestCase):
                                                    "key AKIA**** app_pass=****", "[key material removed]"])
         self.assertEqual(incident.cred_kinds([s]),
                          ["Authorization header", "app_pass", "access key ID", "private key"])
+        s = self.step(1, "Credentials in clear", [incident.mask("-H, Authorization: ApiKey dXNlcjpwYXNzd29yZDEyMzQ=")])
+        self.assertEqual(incident.cred_kinds([s]), ["Authorization header"])
 
 
 class IndicatorGroupsTest(unittest.TestCase):
