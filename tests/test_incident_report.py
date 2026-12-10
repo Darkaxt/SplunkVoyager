@@ -437,6 +437,21 @@ class SummaryPartsTest(unittest.TestCase):
         s = self.step(1, "Credential in clear", [text])
         self.assertEqual(incident.cred_kinds([s]), ["password of CORP\\jdoe"])
 
+    def test_a_pattern_keeps_the_hosts_of_each_payload(self):
+        from voyager.analyzers import incident
+        gs = incident.patterns({("curl -u a1:**** x", "run as a process"): [2, 5.0, {"app-01"}],
+                                ("curl -u a2:**** x", "run as a process"): [1, 6.0, {"web-01", "app-01"}]})
+        self.assertEqual(gs[0]["hosts_of"], {"curl -u a1:**** x": ["app-01"], "curl -u a2:**** x": ["app-01", "web-01"]})
+
+    def test_a_credential_is_named_with_the_hosts_of_its_own_evidence(self):
+        # synthetic render, 11.15: a step's curl -u on app-01 and its db_password on web-01 both read "on app-01,
+        # web-01": the hosts were the step's, not the evidence's
+        from voyager.analyzers import incident
+        s = {"n": 1, "hosts": ["app-01", "web-01"],
+             "patterns": [{"items": [("curl -u CORP\\jdoe:**** x", 1, 0), ("db_password=****", 1, 0)],
+                           "hosts_of": {"curl -u CORP\\jdoe:**** x": ["app-01"], "db_password=****": ["web-01"]}}]}
+        self.assertEqual(incident.creds_by_host([s]), "password of CORP\\jdoe on app-01, db_password on web-01")
+
     def test_an_account_named_in_two_cases_is_one_credential(self):
         # field digest v13: CORP\x and corp\x, the same Windows account, were two credentials
         from voyager.analyzers import incident

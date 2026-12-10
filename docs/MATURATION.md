@@ -1807,3 +1807,12 @@ Read on field digest v13 (11.13 code): the investigated account's password, give
 Ruling: a step of any phase whose masked evidence names a credential feeds the Credentials line (IDS alerts excepted).
 Cost if wrong: a command step quoting a masked field name (a log line saying "password=****") reads as a credential
 in clear; it was masked because a value was there.
+
+### Release 11.16 evidence (2026-12-10)
+
+Read on a synthetic render with 11.15 code (build_chain plus an audit record running curl -u through /bin/sh on
+another host): "password of CORP\jdoe on app-01, web-01, db_password on app-01, web-01"; each credential took every
+host of its step.
+- `test_a_pattern_keeps_the_hosts_of_each_payload` (RED: unpack error; GREEN).
+- `test_a_credential_is_named_with_the_hosts_of_its_own_evidence` (RED; GREEN). The render now reads "password of
+  CORP\jdoe on app-01, db_password on web-01".

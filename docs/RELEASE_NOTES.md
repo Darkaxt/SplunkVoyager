@@ -1,5 +1,12 @@
 # Release notes
 
+## Release 11.16 (2026-12-10): each credential with the hosts it appeared on
+
+- **The summary's Credentials line names each credential with the hosts of its own evidence**, not every host of
+  the step it was found in: a password given to a command on one host and a database password logged on another
+  no longer both read "on" both hosts.
+- Investigation digest version 16.
+
 ## Release 11.15 (2026-12-10): passwords given to commands are credentials in clear
 
 - **The summary's Credentials line names a password given to a command** (curl -u) wherever it appeared, not only
