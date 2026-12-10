@@ -1542,3 +1542,25 @@ longer than needed; the whole event is one link away either way.
 Ruling: the appendix is not printed. Every event stays in the HTML file, so nothing is unreachable; a printed
 report is the narrative and its evidence. Cost if wrong: someone who needs the raw events on paper has to open
 the HTML file for them.
+
+### Release 11.3 evidence (payloads first; the report fed back in the digest)
+
+Owner, 2026-12-10: "when the report provides evidences, it should isolate first the payloads, not show the full
+raw event and hope that I can see the pattern", and the generated report should be fed back, sanitised, "to tell
+how it reads", replacing the entity map's subentities with typed references "like IP_0 or domain_9".
+
+- `isolate()`, `pattern()` and `patterns()` in `voyager/analyzers/incident/__init__.py`.
+  `test_payloads_isolated_and_grouped_by_pattern` (RED: the request line and 25 separate rows; then GREEN).
+- `_incident()`, `_known()` and `_Masker.values()` in `voyager/sources/digest.py`; digest version 4.
+  `test_the_incident_report_as_it_reads`, `test_an_entity_map_value_reads_as_its_typed_placeholder` and
+  `test_known_keeps_only_the_maps_values_the_report_holds` (each RED, then GREEN).
+
+Ruling: a web payload is the value of the query parameter the rule matched; the whole query or the path only when
+no single parameter holds the match. Cost if wrong: a payload split across parameters shows as the whole query.
+Ruling: a pattern is the payload with every digit run as N. Cost if wrong: payloads that differ in letters only
+(random strings) stay separate rows; nothing is hidden either way.
+Ruling: the excerpt starts at the match, with 40 characters after it. Cost if wrong: context before the match is
+one link away, in the appendix.
+Ruling: the digest's copy of the report masks values only (entity map, hosts, extracted addresses), not words, so
+payloads read as written; the withhold check still runs over every line. Cost if wrong: a value the map never saw
+and that does not look like an address stays in a payload; the sanitiser is best effort and issues can be trimmed.

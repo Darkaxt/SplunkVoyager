@@ -10,13 +10,14 @@ import hashlib
 import json
 import re
 from collections import Counter, defaultdict
+from datetime import datetime, timezone
 from pathlib import Path
 
 from voyager import families
 from voyager.sources.anonymise import ValueSet, _checked_names, _found, key_ok
 from voyager.sources.shape import KEEP_CLOSE, KEEP_OPEN, keywords, normalize, pieces, segments, token
 
-VERSION = 3                                       # Release 11.1: repeated templates written once
+VERSION = 4                                       # Release 11.3: the incident report as it reads
 
 
 def _rules_version() -> str:
@@ -89,6 +90,26 @@ class _Masker:
         if kind == "w" and (x.lower() in self.banned or any(s in self.name_segs for s in segments(x))):
             return ["t", token(x)]
         return [kind, x]
+
+    def values(self, text: str, hosts=(), known=None) -> str:
+        """text with the mapped values, the entity map's `known` values ({low: type}), the given hosts and the
+        extracted entities as their typed placeholders, where they stand alone; nothing else masked (the incident
+        report's own wording)."""
+        from voyager import pivot_graph as pg
+        repl = {low: ph for low, ph in self.seed_of.items() if low and low in text.lower()}
+        for low, typ in (known or {}).items():
+            if low in text.lower():
+                repl.setdefault(low, self.placeholder(typ, low))
+        for h in hosts:
+            if h and h.lower() in text.lower():
+                repl.setdefault(h.lower(), self.placeholder("host", h.lower()))
+        for typ, val in sorted(pg.extract(pg.redact(text))):
+            repl.setdefault(val.lower(), self.placeholder(typ, val.lower()))
+        if not repl:
+            return text
+        rx = re.compile("(?<![A-Za-z0-9])(?:" + "|".join(re.escape(v) for v in sorted(repl, key=lambda v: (-len(v), v)))
+                        + ")(?![A-Za-z0-9])", re.I)
+        return rx.sub(lambda m: "{" + repl[m.group(0).lower()] + "}", text)
 
     def template(self, raw: str):
         """(masked text, family name or "none", the canonical fields it filled as `name=shape`)."""
@@ -255,6 +276,8 @@ def build(ed, pseudonym, inv_ps: str):
                     out += [(n, t) for t, n in sorted(held.items(), key=lambda kv: (-kv[1], kv[0]))]
                     out.append("~~~")
                 out.append("")
+        if res and res.get("findings"):
+            out += _incident(ed, res, masker, src_name, base, con)
         if samples:
             out += ["", "### Samples", "", "The kept sample events of each source as templates: values masked, the "
                     "mapped values and extracted entities as their placeholders, with the family that read each and "
@@ -265,6 +288,66 @@ def build(ed, pseudonym, inv_ps: str):
     finally:
         values.close()
         rd.close()
+
+
+_WHEN = re.compile(r"\b(\d{4}-\d\d-\d\d \d\d:\d\d(?::\d\d)?) UTC\b")
+_TOKEN = re.compile(r"[^\s`'\"(),;<>{}\[\]|*]+")
+
+
+def _known(con, lines):
+    """{lowercased value: entity type} of the report's words that the entity map holds: a value is replaced by its
+    typed placeholder because the map read it from a key field, not because it looks like an address (owner,
+    2026-12-10). One pass over the map's distinct values, kept only where the report has them."""
+    cand = set()
+    for line in lines:
+        for m in _TOKEN.finditer(line):
+            w = m.group(0).strip(".:").lower()
+            cand.add(w)
+            cand.update(x for x in re.split(r"[=/?&:@]", w) if x)
+    cand = {w for w in cand if len(w) >= 3}
+    known = {}
+    if cand:
+        for typ, low in con.execute("SELECT DISTINCT typ, low FROM ent"):
+            if low in cand:
+                known.setdefault(low, typ)
+    return known
+
+
+def _incident(ed, res, masker, src_name, base, con):
+    """Release 11.3 (owner: feed the generated report back, sanitised, to judge how it reads): the incident report
+    as the app writes it, its sources as pseudonyms, the entity map's values, its hosts and anything else that
+    looks like a value as the digest's typed placeholders, its times as offsets. Payloads stay as they read; the
+    withhold check still runs over every line."""
+    from voyager.analyzers import incident
+    try:
+        model = incident.build(res, incident._seed_values(ed))
+        md = incident.markdown("Incident report", res, model)
+    except Exception:                                    # noqa: BLE001 - the digest goes on without the report
+        return ["", "### Incident report", "", "(the report could not be written for this investigation)"]
+    labels = {}
+    for f in res["findings"]:
+        labels[f["source"]] = src_name((f["idx"], f["st"])).replace(" | ", " (") + ")"
+    for lab in res.get("series") or {}:
+        idx, _, st = lab.partition(" · ")
+        labels.setdefault(lab, src_name((idx, st)).replace(" | ", " (") + ")")
+    hosts = {h for s in model["steps"] for h in s["hosts"]}
+
+    def offset(m):
+        t = datetime.strptime(m.group(1)[:16], "%Y-%m-%d %H:%M").replace(tzinfo=timezone.utc).timestamp()
+        return _offset(t, base)
+    lines = ["", "### Incident report", "", "The incident report this investigation's analyzers write, as it reads: "
+             "sources as pseudonyms, values as the placeholders above, times as offsets.", ""]
+    body = []
+    for line in md.splitlines()[1:]:
+        if line.startswith("## "):
+            line = "#### " + line[3:]
+        elif line.startswith("### "):
+            line = "##### " + line[4:]
+        for lab in sorted(labels, key=len, reverse=True):
+            line = line.replace(lab, labels[lab])
+        body.append(_WHEN.sub(offset, line))
+    known = _known(con, body)
+    return lines + [masker.values(line, hosts, known) for line in body]
 
 
 def _share_templates(out):
