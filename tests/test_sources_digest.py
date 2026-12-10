@@ -177,6 +177,18 @@ class MaskerTest(unittest.TestCase):
                                                           ("account", '\\\\"'), ("user", "alice")])
         self.assertEqual(digest._known(con, ['Scope and limits; first event; \\\\" alice']), {"alice": "user"})
 
+    def test_the_reports_own_words_stay_words(self):
+        # field digest v6, 2026-12-10: "which {ACCOUNT_98} have used them" - an account named like a word the
+        # report writes itself ("may") replaced the report's own prose
+        import sqlite3
+        con = sqlite3.connect(":memory:")
+        con.execute("CREATE TABLE ent (typ, low)")
+        con.executemany("INSERT INTO ent VALUES (?, ?)", [("account", "may"), ("account", "most"), ("account", "has"),
+                                                          ("account", "pass"), ("host", "windows"), ("user", "alice")])
+        self.assertEqual(digest._known(con, ["which may have used them; most common, by alice",
+                                             "the source has fewer; password, pass, pwd; a process path in a Windows "
+                                             "event"]), {"alice": "user"})
+
     def test_a_windows_path_segment_is_not_a_host(self):
         out = self.masker().values("C:\\Windows\\System32\\lsass.exe on windows", known={"windows": "host"})
         self.assertEqual(out, "C:\\Windows\\System32\\lsass.exe on {HOST_1}")
