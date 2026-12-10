@@ -18,7 +18,7 @@ from voyager import families
 from voyager.sources.anonymise import ValueSet, _checked_names, _found, key_ok
 from voyager.sources.shape import KEEP_CLOSE, KEEP_OPEN, keywords, normalize, pieces, segments, token
 
-VERSION = 21                                      # Release 11.21: background steps are not how it started
+VERSION = 22                                      # Release 11.22: actions name steps; no escaped-newline hosts
 
 
 def _rules_version() -> str:

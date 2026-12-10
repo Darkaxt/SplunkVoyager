@@ -1872,3 +1872,15 @@ link back to won, and a step spanning the period links to everything on its host
 Ruling: a step whose first-to-last span covers at least half the period is not an entry candidate (unless every step
 is). Cost if wrong: a real attack that ran over most of the period is not named as how it started; it stays a step
 and Scope names it.
+
+### Release 11.22 evidence (2026-12-10)
+
+Field digest 21 (shapes issue 153, on 11.21) read right for 11.20-11.21 but showed three gaps: host "n" among the
+indicators of steps 3-8 (escaped newlines in request bodies), "password on <hosts>" with the account written beside
+the password in the same record, and recommended actions that named no step or host.
+- `test_an_escaped_path_names_no_host` (RED: host n; GREEN).
+- `test_a_password_field_is_named_by_the_account_beside_it` (RED: bare password, passwd; GREEN).
+- `test_each_action_names_its_steps_and_hosts` (RED: bare phase labels; GREEN).
+Ruling: a share host needs one backslash after \\host or two after \\\\host. Cost if wrong: a share written with
+mixed escaping is not a host indicator. Ruling: an account field joined to a masked secret by , & or ; names it.
+Cost if wrong: a record pairing one account's name with another's secret names the wrong owner.
