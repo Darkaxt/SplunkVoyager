@@ -256,6 +256,9 @@ def build(res, seeds):
         for a in f.get("addresses") or []:
             if a.lower() not in seeds:
                 ents.setdefault(("ip", a), []).append(f["t0"])
+        if f["rule"] == "web.cmd" and payloads and all(w == "run as a process" for _, w in payloads):
+            # process records show a command that ran, not one injected through a request (field digest v13)
+            f = dict(f, title="Shell command")
         s = {"f": f, "phase": phase_of(f), "hits": set(f.get("hits") or []), "hosts": sorted(hosts), "ents": ents, "sigs": sigs,
              "payloads": len(payloads), "patterns": patterns(payloads),
              "events": sorted(events, key=lambda e: (e[0] is None, e[0] or 0)), "link": None, "led": []}

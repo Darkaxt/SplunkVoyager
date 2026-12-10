@@ -1816,3 +1816,12 @@ host of its step.
 - `test_a_pattern_keeps_the_hosts_of_each_payload` (RED: unpack error; GREEN).
 - `test_a_credential_is_named_with_the_hosts_of_its_own_evidence` (RED; GREEN). The render now reads "password of
   CORP\jdoe on app-01, db_password on web-01".
+
+### Release 11.17 evidence (2026-12-10)
+
+Read on field digest v13: step 2's 11 payloads were all audit process records of curl run through /bin/sh (the
+command injection rule matched the shell path), and the summary read "How it started: Command injection on ...".
+- `test_commands_only_seen_as_processes_are_not_called_injection` (RED; GREEN; the fixture first lacked the audit
+  record's ID, which the family parser needs to read it as a process).
+Ruling: the title is set in the incident report only; the anomalies analyzer's finding keeps the rule's title. Cost if
+wrong: the anomalies report still says "Command injection" for these processes.

@@ -1,5 +1,13 @@
 # Release notes
 
+## Release 11.17 (2026-12-10): a command that ran is not called an injection
+
+- **A command step whose evidence is only process records is titled "Shell command"**, not "Command injection":
+  a process record shows a command that ran on the host (as the account, or through its shell), not one injected
+  through a request. The summary's "How it started" and "Commands" lines use that title. Steps with commands
+  carried by requests keep "Command injection".
+- Investigation digest version 17.
+
 ## Release 11.16 (2026-12-10): each credential with the hosts it appeared on
 
 - **The summary's Credentials line names each credential with the hosts of its own evidence**, not every host of
