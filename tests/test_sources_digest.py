@@ -260,17 +260,68 @@ class PostTest(unittest.TestCase):
         self.assertEqual(issue["title"], f"Investigation {ps}")
         self.assertEqual(issue["labels"], ["investigation"])
 
-    def test_a_long_digest_is_split_with_nothing_lost(self):
-        ps = self.st.pseudonym("investigation", "case-b")
-        lines = [f"<!-- splunktego:{ps} -->", f"## Investigation {ps}"] + [f"line {i} " + "y" * 90 for i in range(1500)]
+    def test_a_long_source_report_is_split_with_nothing_lost(self):
+        ps = self.st.pseudonym("sourcetype", "case-b")
+        lines = [f"<!-- splunktego:{ps} -->", f"## Source {ps}"] + [f"line {i} " + "y" * 90 for i in range(1500)]
         body = "\n".join(lines) + "\n"
-        self.st.queue(ps, "investigation", body, "h2", "pending", "", {}, "investigation")
+        self.st.queue(ps, "sourcetype", body, "h2", "pending", "", {}, "x")
         gh = github.GitHub("owner/shapes", TOKEN, base=self.base, sleep=lambda s: None)
         github.post_pending(self.st, gh, pause_s=0)
         (issue,) = mock_github.STATE["issues"].values()
         parts = [issue["body"]] + list(issue["comments"])
         self.assertGreater(len(parts), 1)
         self.assertEqual("".join(github.strip_continued(p) for p in parts), body)
+
+    def digest_body(self, ps, n=1500, word="y"):
+        return "\n".join([f"<!-- splunktego:{ps} -->", f"## Investigation {ps}", "", "### Sources", ""]
+                         + [f"line {i} " + word * 90 for i in range(n)]
+                         + ["", "### Incident report", "", "As it reads.", "", "#### What happened", "",
+                            "1. +360h51m · st-x: Shell command (step 1); with {HOST_1} <b> & `curl -u {SEED_1}:****`.",
+                            "   - 4 events: `x=<n>`", "", "#### Summary", "", "- **How it started**: item 1.", "",
+                            "#### Timeline", "", "| When | Ref |", "| --- | --- |", "| +360h51m | 1 |", "",
+                            "  <details><summary>The 2 payloads</summary>", "", "- a", "", "  </details>", "",
+                            "### Samples", "", "T1\tx"]) + "\n"
+
+    def test_a_digest_is_published_as_files_not_comments(self):
+        # owner, 2026-12-11: "why so many comments? Wouldn't it be better to publish an anonymized version of the
+        # HTML report?" (#153 had 1,411 comments: each changed digest re-posted in ~50 parts)
+        ps = self.st.pseudonym("investigation", "case-c")
+        body = self.digest_body(ps)
+        self.st.queue(ps, "investigation", body, "h3", "pending", "", {}, "investigation")
+        gh = github.GitHub("owner/shapes", TOKEN, base=self.base, sleep=lambda s: None)
+        self.assertEqual(github.post_pending(self.st, gh, pause_s=0)["posted"], 1)
+        files = mock_github.STATE["files"]
+        self.assertEqual(files[f"investigations/{ps}/digest.md"]["text"], body)
+        md = files[f"investigations/{ps}/incident_report.md"]["text"]
+        self.assertIn("## What happened", md)
+        self.assertNotIn("line 3 ", md)
+        self.assertNotIn("T1\tx", md)
+        page = files[f"investigations/{ps}/incident_report.html"]["text"]
+        self.assertIn("<h2>What happened</h2>", page)
+        self.assertIn("&lt;b&gt; &amp; <code>curl -u {SEED_1}:****</code>", page)      # escaped, nothing raw
+        self.assertIn("<details><summary>The 2 payloads</summary>", page)
+        self.assertIn("<td>+360h51m</td>", page)
+        (issue,) = mock_github.STATE["issues"].values()
+        self.assertEqual(issue["comments"], [])
+        self.assertLess(len(issue["body"]), 65536)
+        self.assertTrue(issue["body"].startswith(f"<!-- splunktego:{ps} -->\n## Investigation {ps}\n"))
+        for f in ("incident_report.html", "incident_report.md", "digest.md"):
+            self.assertIn(f"https://github.com/owner/shapes/blob/HEAD/investigations/{ps}/{f}", issue["body"])
+        self.assertIn("How it started", issue["body"])                               # the summary reads in place
+        self.assertNotIn("line 3 ", issue["body"])
+
+    def test_a_changed_digest_rewrites_the_files_and_says_so_once(self):
+        ps = self.st.pseudonym("investigation", "case-d")
+        gh = github.GitHub("owner/shapes", TOKEN, base=self.base, sleep=lambda s: None)
+        self.st.queue(ps, "investigation", self.digest_body(ps), "h4", "pending", "", {}, "investigation")
+        github.post_pending(self.st, gh, pause_s=0)
+        new = self.digest_body(ps, word="z")
+        self.st.queue(ps, "investigation", new, "h5", "pending", "", {}, "investigation")
+        self.assertEqual(github.post_pending(self.st, gh, pause_s=0)["posted"], 1)
+        self.assertEqual(mock_github.STATE["files"][f"investigations/{ps}/digest.md"]["text"], new)
+        (issue,) = mock_github.STATE["issues"].values()
+        self.assertEqual(len(issue["comments"]), 1)
+        self.assertIn("incident_report.html", issue["comments"][0])
 
 
 class TickTest(unittest.TestCase):

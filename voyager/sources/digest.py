@@ -8,6 +8,7 @@ are offsets from the investigation's first event. Every line is leak-checked; a 
 name is withheld and counted. Nothing is capped: distinct templates are the only grouping (N)."""
 import functools
 import hashlib
+import html
 import json
 import re
 from collections import Counter, defaultdict
@@ -422,6 +423,104 @@ def _incident(ed, res, masker, src_name, base, con):
     known = {**{k: t for k, t in extra.items() if len(k) >= 3 and k not in common},
              **{a: "account" for a in accounts if a not in common}, **_known(con, body)}
     return lines + [masker.values(line, hosts, known, firm) for line in body]
+
+
+_INLINE = re.compile(r"\*\*(.+?)\*\*")
+_DETAILS = re.compile(r"\s*<details( open)?><summary>(.*)</summary>\s*$")
+
+
+def report_markdown(body: str, ps: str) -> str:
+    """The digest's Incident report section as a document of its own: the report the app writes, sanitised as the
+    digest is (owner, 2026-12-11: publish it as a file rather than in comments). "" when the digest has none."""
+    a = body.find("\n### Incident report\n")
+    if a < 0:
+        return ""
+    b = body.find("\n### ", a + 1)
+    sec = body[a + 1:b + 1 if b >= 0 else len(body)].splitlines()[1:]
+    out = [f"# Incident report of {ps}"]
+    for line in sec:
+        if line.startswith("#### "):
+            line = "## " + line[5:]
+        elif line.startswith("##### "):
+            line = "### " + line[6:]
+        out.append(line)
+    return "\n".join(out).rstrip() + "\n"
+
+
+def _inline(text: str) -> str:
+    out = []
+    for i, p in enumerate(re.split(r"`([^`]*)`", text)):     # plain, code, plain...; a lone backtick stays text
+        out.append(f"<code>{html.escape(p, quote=False)}</code>" if i % 2 else
+                   _INLINE.sub(r"<b>\1</b>", html.escape(p, quote=False)))
+    return "".join(out)
+
+
+def report_html(md: str) -> str:
+    """The report's Markdown (report_markdown) as one HTML page with the app's style: headings, paragraphs, lists,
+    tables and the report's folded lists; every text escaped (nothing in it is markup but what the report writes)."""
+    from voyager.analyzers import incident
+    lines = md.splitlines()
+    title = lines[0][2:] if lines and lines[0].startswith("# ") else "Incident report"
+    H = ["<!DOCTYPE html>", '<html lang="en"><head><meta charset="utf-8">', f"<title>{html.escape(title)}</title>",
+         f"<style>{incident.CSS}</style></head><body>"]
+    lists, table = [], None
+
+    def close_lists(depth=0):
+        while len(lists) > depth:
+            H.append(f"</li></{lists.pop()}>")
+
+    def close_table():
+        nonlocal table
+        if table is not None:
+            H.append("</table>")
+            table = None
+    for line in lines:
+        m = re.match(r"( *)(- |\d+\. )(.*)", line)
+        if m and not line.startswith("|"):
+            close_table()
+            depth, kind = len(m.group(1)) // 3 + 1, "ul" if m.group(2) == "- " else "ol"
+            close_lists(depth)
+            if len(lists) == depth:
+                H.append("</li>")
+            else:
+                while len(lists) < depth:
+                    lists.append(kind)
+                    H.append(f"<{kind}>")
+            H.append(f"<li>{_inline(m.group(3))}")
+            continue
+        d = _DETAILS.match(line)
+        if d:
+            close_table()
+            H.append(f"<details{d.group(1) or ''}><summary>{_inline(d.group(2))}</summary>")
+            continue
+        if line.strip() == "</details>":
+            close_lists()
+            close_table()
+            H.append("</details>")
+            continue
+        if line.startswith("|"):
+            close_lists()
+            cells = [c.strip() for c in re.split(r"(?<!\\)\|", line.strip())[1:-1]]
+            if all(re.fullmatch(r"-+", c) for c in cells):
+                continue
+            tag = "th" if table is None else "td"
+            if table is None:
+                H.append("<table>")
+                table = True
+            H.append("<tr>" + "".join(f"<{tag}>{_inline(c.replace(chr(92) + '|', '|'))}</{tag}>" for c in cells)
+                     + "</tr>")
+            continue
+        if not line.strip():
+            close_table()
+            continue
+        close_lists()
+        close_table()
+        h = re.match(r"(#{1,4}) (.*)", line)
+        H.append(f"<h{len(h.group(1))}>{_inline(h.group(2))}</h{len(h.group(1))}>" if h else f"<p>{_inline(line)}</p>")
+    close_lists()
+    close_table()
+    H.append("</body></html>")
+    return "\n".join(H) + "\n"
 
 
 def _share_templates(out):
