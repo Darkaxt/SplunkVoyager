@@ -13,6 +13,7 @@ to `requests`; error texts are never stored or logged, only categories.
 from __future__ import annotations
 
 import argparse
+import base64
 import re
 import sys
 import time
@@ -172,6 +173,20 @@ class GitHub:
     def comment(self, number: int, body: str):
         self._call("POST", f"/repos/{self.repo}/issues/{int(number)}/comments", json={"body": body})
 
+    def put_file(self, path: str, text: str, message: str) -> str:
+        """Write one file of the repository (the contents API, one commit). Returns the commit's sha."""
+        url = f"/repos/{self.repo}/contents/{quote(path)}"
+        try:
+            sha = (self._call("GET", url) or {}).get("sha")
+        except PostError as x:
+            if x.status != 404:
+                raise
+            sha = None
+        payload = {"message": message, "content": base64.b64encode(text.encode("utf-8")).decode("ascii")}
+        if sha:
+            payload["sha"] = sha
+        return str(((self._call("PUT", url, json=payload) or {}).get("commit") or {}).get("sha") or "")
+
 
 def split_body(body: str) -> list:
     """Parts of at most PART_CHARS (+ the continuation line), split at line ends; their text joins back whole."""
@@ -248,6 +263,42 @@ def set_family_label(store, gh: GitHub, ps: str, number: int, log) -> None:
         log(f"{ps}: issue #{number} posted, its label not set ({x.category})")
 
 
+REPORT_FILES = ("incident_report.html", "incident_report.md", "digest.md")
+
+
+def publish_investigation(gh: GitHub, ps: str, body: str) -> tuple:
+    """Owner, 2026-12-11: an investigation's digest goes out as files in the repository (its anonymised report as
+    HTML and Markdown, and the whole digest), overwritten each run (the history keeps every run), instead of ~50
+    comments per run. Returns (the issue's short body, the one-line note of an update)."""
+    from voyager.sources import digest
+    md = digest.report_markdown(body, ps)
+    texts = {"incident_report.html": digest.report_html(md) if md else "", "incident_report.md": md,
+             "digest.md": body}
+    sha = ""
+    for name in REPORT_FILES:
+        if texts[name]:
+            sha = gh.put_file(f"investigations/{ps}/{name}", texts[name], f"{ps}: {name}") or sha
+    link = {n: f"https://github.com/{gh.repo}/blob/HEAD/investigations/{ps}/{n}" for n in REPORT_FILES}
+    names = {"incident_report.html": "report (HTML, download to read)", "incident_report.md": "report",
+             "digest.md": "whole digest (sources, samples, templates)"}
+    files = ", ".join(f"[{names[n]}]({link[n]})" for n in REPORT_FILES if texts[n])
+    head = body.split("\n", 2)
+    short = [head[0], head[1] if len(head) > 1 else f"## Investigation {ps}", "",
+             f"Published as files in this repository{f' (commit {sha[:7]})' if sha else ''}: {files}.", ""]
+    keep = []
+    for want in ("## What happened", "## Summary"):           # the scenario and its answers, readable in place
+        a = md.find("\n" + want + "\n")
+        if a >= 0:
+            b = md.find("\n## ", a + 1)
+            keep.append("#" + md[a + 1:b + 1 if b >= 0 else len(md)].strip())
+    for k in range(len(keep), -1, -1):                        # what fits in one issue body, whole sections only
+        text = "\n".join(short + ["\n\n".join(keep[:k])]).rstrip() + "\n"
+        if len(text) <= PART_CHARS:
+            break
+    note = f"New run{f' (commit {sha[:7]})' if sha else ''}: {files}."
+    return text, note
+
+
 def post_pending(store, gh: GitHub, pause_s: float = 10, log=None) -> dict:
     """Post every pending entry with a body, oldest first. Returns {"posted", "failed"}."""
     log = log or (lambda m: None)
@@ -268,10 +319,19 @@ def post_pending(store, gh: GitHub, pause_s: float = 10, log=None) -> dict:
                 if known is None:
                     known = gh.issue_numbers()                     # once a run, only when some entry needs it
                 number = known.get(ps)
-            parts = split_body(body)
+            inv = ps.startswith(INVESTIGATION + "-")
+            if inv:                                        # files, a short body, one note per run
+                short, note = publish_investigation(gh, ps, body)
+                parts = [short]
+            else:
+                parts = split_body(body)
             if number is not None:
                 try:
-                    gh.comment(number, parts[0])
+                    if inv:
+                        gh.edit_issue(number, short)
+                        gh.comment(number, note)
+                    else:
+                        gh.comment(number, parts[0])
                     parts = parts[1:]
                 except PostError as x:
                     if x.status not in (404, 410):

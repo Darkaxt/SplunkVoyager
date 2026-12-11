@@ -735,6 +735,73 @@ outputs) and a network run with its own report: the page data and script name on
 the run's attack map; the report holds the graph and no graph.html reference; the workbook has Entities (a value
 longer than an Excel cell whole) and Network findings sheets; full suite green.
 
+### Y: passwords found in clear searched again (owner, 2026-12-11)
+
+Owner: "take all the clear text password and fill them back into the investigation as a way to detect other time
+references. And generate a combined report." A password the report shows in clear is a value of the incident: where
+else and when else it appears tells how far the leak went. Searching it writes it into the search engine's own
+search history; the owner accepted that.
+- **Y1** Every job that writes the report again under the entities lock (mapping values, redrawing the graph, the
+  report on its own) ends with one step: each value the report's Credentials found lists as in clear, 6 characters
+  or more, not yet a mapped value and not unmapped by the user, is searched as a mapped value of the kind credential
+  over the investigation's range; the graph and report are written again; new values found the same way are searched
+  in turn until none is left. The values reach the search from the investigation's files, never a command line. Opening
+  an investigation with such a value pending queues that job once (L6).
+- **Y2** A credential value is shown only in the report's Credentials found table. Everywhere else (the page's
+  mapped values, the job titles and logs, the search folders' names, the logged searches, the graph, the report's
+  other sections) it is named by its row (K-ref) and shape. Unmapping it from the page works by that name and keeps
+  it from being searched again.
+- **Y3** The report's scope says that passwords found in clear were searched as mapped values and are shown by their
+  Credentials found row.
+- **Y4** The digest carries no credential value: a credential mapped value is a placeholder with its shape.
+*Accept:* an invented investigation whose report lists a clear password of 6 characters or more, one shorter and a
+hashed one: the step searches only the first, with the credential kind and the value read from the file; a second
+pass with nothing new stops; an unmapped one is not searched again; the page data, the job log, the folder names,
+the graph and the report outside Credentials found hold no credential value; the digest holds none; full suite green.
+
+### Z: forest to tree, the owner's method (owner, 2026-12-11)
+
+Owner: "Forest to Tree. We look for the key entities return all the logs, auto-detect sensible entities worth
+expanding to (like leaked passwords). Then we analyze the timeline understanding when the entity started to have a
+weird behavior (present on new logs not seen until them or usage spikes). We must understand the content of those
+logs, how they link to the entity and what do they mean. All that backed into a single report providing the more
+likely potential scenario for the attack chain." Also (shapes #1, 2026-12-10): the report "should be focused in the
+anomalous activity", "the activity should naturally be focused around these 4 events" (the new log sources and the
+very active windows of the timeline), and the timeline is the analyst's view (it was its own page until 13.2).
+
+This **supersedes I2's order and its rule that new sources and spikes are context, not steps**: that rule inverted
+the owner's method. Pattern detections (I3-I6, L, Y) stay as evidence inside the onsets.
+- **T1** The timeline is its own page, opened from the investigation page and from the report (13.2 had put it in a
+  frame of the report).
+- **Z1** Onsets are the report's spine: for each key entity (a mapped value) and each source, the moments its
+  behaviour changes: its first events in a source that held none of its events before, its return after a silence,
+  a spike of its events (the criteria of E, per entity). In time order.
+- **Z2** What an onset holds: the key entity's events in that source and window, grouped by kind (the message with
+  its values replaced), each kind with its count, first and last time, the field or position that links it to the
+  key entity, the entities it carries, and one raw example (credentials masked as L/Y). Kinds are counted at pull
+  time; an investigation pulled before shows its sample events instead and says so.
+- **Z3** Entities worth expanding: those that first appear in the investigation inside an onset, together with a key
+  entity (accounts, hosts, addresses, credentials in clear). Passwords in clear are searched automatically (Y); the
+  others are listed with the onset that found them and searched automatically too, as Y's loop does, until none is
+  new.
+- **Z4** Pattern detections (I, L) are placed in the onset whose window holds them. Activity of the key entities
+  that began before their first onset is the **baseline**: one line (what, where, how much over the period), never
+  the entry point, unless it shares an entity (other than the key entities) with an onset, which the line then names.
+- **Z5** Onsets link only through a shared entity other than the key entities, or through the same events; the link
+  names it. Time order alone links nothing: an onset with no shared entity says so.
+- **Z6** The report opens with the most likely scenario: the linked onsets as sentences, in order (when, which
+  source, what the events say, through which shared entity), each marked as shown (a shared entity or the same
+  events) or inferred (time only), then the baseline line. Nothing else comes before it.
+- **Z7** Generic: no wording of a particular source or attack; an investigation without changes in behaviour says
+  that no onset was found, and the report lists what was searched.
+*Accept:* an invented case with a known story (web scanning of a front end over the whole period; a password in clear
+in one web request; days later, a source never seen before holds the account of that password from an address never
+seen before, with a spike; then commands on a host from that address) gives a report whose first section names, in
+order, the new source and its spike, the address and account that link it to the password's request, and the
+commands on the host, each through its shared entity; the scanning is the baseline line, not the entry; every event
+kind of the onsets has its count, link field and example; the address and account are searched as Z3 entities;
+nothing capped; full suite green. The report is read as an analyst would, against that story, before each release.
+
 ## Staged plan
 
 One ACTIVE stage at a time. Full suite at each stage's closure, plus a review agent over the stage diff.
@@ -763,6 +830,8 @@ One ACTIVE stage at a time. Full suite at each stage's closure, plus a review ag
 | 11.4 | A single report with everything (owner, 2026-12-11) | K1-K5, U1 | **Release 13** |
 | 11.5 | Credentials the reader can check (owner, 2026-12-11) | L1-L6, U1 | **Release 13.1** |
 | 11.6 | One output: the Report and the Workbook (owner, 2026-12-11) | O1-O4, U1 | **Release 13.2** |
+| 11.7 | Passwords found in clear searched again (owner, 2026-12-11) | Y1-Y4 | **Release 13.3** |
+| 11.8 | Forest to tree, the owner's method (owner, 2026-12-11) | T1, Z1-Z7 | **Release 14** |
 | 12 | Family detections and the chain view | L6 (the rest), L7, U1 | |
 
 Order (owner, 2026-12-08): the canvas and the source reporting come first. Then (D6, 2026-12-09) stage 4.3,
@@ -797,6 +866,8 @@ of the active stage is in `docs/plans/`.
 | 11.4 | COMPLETE (2026-12-11) | K1-K5, U1 | 0 | 0 | **Release 13**; see "Release 13 evidence" below |
 | 11.5 | COMPLETE (2026-12-11) | L1-L6, U1 | 0 | 0 | **Release 13.1**; see "Release 13.1 evidence" below |
 | 11.6 | COMPLETE (2026-12-11) | O1-O4, U1 | 0 | 0 | **Release 13.2**; see "Release 13.2 evidence" below |
+| 11.7 | ACTIVE (2026-12-11): source ready for validation, full suite and review pending | Y1-Y4 | | | |
+| 11.8 | ACTIVE (2026-12-11): T1 done (3d1dd43); Z1-Z7 in work | T1, Z1-Z7 | | | 11.7 (Y) merges with it |
 | 12 | PLANNED | | | | L6 windows and directory detections and L7, once the family facts show in the field |
 
 ### Stage 1 evidence (2026-12-08)

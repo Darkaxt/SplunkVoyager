@@ -17,7 +17,7 @@ STATE = {}
 def reset(proxy_auth=None):
     """proxy_auth: (user, password) the proxy demands, or None for no proxy check."""
     STATE.clear()
-    STATE.update(issues={}, requests=[], proxy_auth=proxy_auth, rate_limit=[], bare_limit=0, fail=None, fail_comments=None, fail_labels=None, next=1)
+    STATE.update(issues={}, files={}, commits=0, requests=[], proxy_auth=proxy_auth, rate_limit=[], bare_limit=0, fail=None, fail_comments=None, fail_labels=None, next=1)
 
 
 def add_issue(title, body):
@@ -115,6 +115,23 @@ class H(BaseHTTPRequestHandler):
                     return self.reply(404, {"message": "Label does not exist"})
                 issue["labels"].remove(name)
                 return self.reply(200, [{"name": n} for n in issue["labels"]])
+        m = re.fullmatch(r"/repos/[^/]+/[^/]+/contents/(.+)", path)
+        if m:                                      # the contents API: one file, its blob sha, one commit per write
+            import hashlib
+            name = unquote(m.group(1))
+            have = STATE["files"].get(name)
+            if method == "GET":
+                return self.reply(200, {"path": name, "sha": have["sha"]}) if have else \
+                    self.reply(404, {"message": "Not Found"})
+            if method == "PUT":
+                if (have and body.get("sha") != have["sha"]) or (not have and body.get("sha")):
+                    return self.reply(409, {"message": "sha does not match"})
+                text = base64.b64decode(body["content"]).decode("utf-8")
+                STATE["commits"] += 1
+                STATE["files"][name] = {"text": text, "sha": hashlib.sha1(text.encode()).hexdigest(),
+                                        "message": body["message"]}
+                return self.reply(201 if not have else 200,
+                                  {"commit": {"sha": f"{STATE['commits']:040x}"}})
         if method == "GET" and re.fullmatch(r"/repos/[^/]+/[^/]+", path):
             return self.reply(200, {"private": True, "has_issues": True})
         return self.reply(404, {"message": "Not Found"})
@@ -130,3 +147,6 @@ class H(BaseHTTPRequestHandler):
 
     def do_PATCH(self):
         self.handle_any("PATCH")
+
+    def do_PUT(self):
+        self.handle_any("PUT")

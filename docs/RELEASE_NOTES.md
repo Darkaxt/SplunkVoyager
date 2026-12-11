@@ -1,5 +1,36 @@
 # Release notes
 
+## Release 14 (2026-12-11): forest to tree, one scenario
+
+- **What happened** opens the report: the changes in the key entities' logs (sources never seen before, spikes) in
+  time order, each with what its events say (each message with its values replaced, how many, when), the entities
+  it shares with the others and how it follows the item before it. The scenario starts at its first linked item; a
+  change before it that shares nothing with it is baseline, never how it started.
+- **Expanded**: the entities the scenario rests on (those linking items, and drivers first seen in their change) are
+  searched as values of their own, as the passwords found in clear are, until nothing new is found. The job is
+  called "Search what the report found".
+- **The timeline is its own page**.
+- **Published as files, not comments**: an investigation's digest is written to the shapes repository as
+  `investigations/<pseudonym>/incident_report.html`, `incident_report.md` and `digest.md`, overwritten each run (the
+  repository history keeps every run). The issue body is short: links, What happened and Summary; each changed run
+  adds one comment with the links.
+- A word of the report's prose is never masked as an account.
+- Opening an investigation rewrites its report once in the new format.
+
+## Release 13.3 (2026-12-11): passwords found in clear searched again
+
+- **Where else a leaked password appears**: every password the report lists in clear in Credentials found (6
+  characters or more) is searched over the investigation's range as a mapped value, the graph and report are
+  written again, and passwords found that way are searched in turn until no new one is found. Mapping values,
+  redrawing the graph or writing the report ends with this step; opening an investigation runs it once when a
+  password is waiting.
+- **Shown in clear in one place only**: such a value is in clear only in the report's Credentials found table. The
+  page, the job log, the search folders, the logged searches, the graph, the entity list and the rest of the report
+  name it by its tag and shape (for example "cred-1a2b3c4d · 10 characters: lower, digits"), and its Credentials
+  found row shows the same tag. Searching it does write it into the search engine's own search history.
+- **Unmapping it** from the page works by that name and keeps it from being searched again.
+- Opening an investigation rewrites its report once in the new format.
+
 ## Release 13.2 (2026-12-11): one Report, one Workbook
 
 - **Two things to open**: the investigation page offers the **Report** and the **Workbook**, next to the Graph tool

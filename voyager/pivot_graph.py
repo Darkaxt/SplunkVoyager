@@ -424,36 +424,58 @@ def ev_tags(ev):
     return [str(x) for x in v] if isinstance(v, list) else [str(v)]
 
 
+def _shown(sd):
+    """How a mapped value is named in the log: a credential by its tag and shape (Y2), others as they are."""
+    if sd.get("kind") == "credential":
+        from voyager import cred_seeds
+        return cred_seeds.label(sd["value"])
+    return sd["value"]
+
+
 def cmd_seeds(args):
     """Several values: one stage-1 search and one raw pull per index/sourcetype for all of them, each event
-    tagged in Splunk (searchmatch) with the values it matches, and stored once."""
+    tagged in Splunk (searchmatch) with the values it matches, and stored once. With --credentials, the passwords
+    the report found in clear (Y1) are added, read from the investigation's files, and mapped as credentials."""
     progress.stage("Searching the values")
     case = case_load(args.case)
     vals = list(dict.fromkeys(v.strip() for v in args.iocs if v and v.strip()))
+    creds, why = set(), {}
+    if getattr(args, "credentials", False):
+        from voyager import cred_seeds
+        creds = set(cred_seeds.pending(args.case))
+        vals += [v for v in cred_seeds.pending(args.case) if v not in vals]
+        why = {r["value"]: r.get("why") or "" for r in cred_seeds.expansions(args.case) if r["value"] not in creds}
+        vals += [v for v in why if v not in vals]                              # Z3: the entities the report expands
+    if not vals:
+        print("Nothing to search.")
+        return
     by_val = {s["value"]: s for s in case["seeds"]}
+
+    def name(v):
+        return _shown(by_val.get(v) or {"value": v, "kind": "credential" if v in creds else None})
     legacy, resume, new = [], set(), []
     for v in vals:
         sd = by_val.get(v)
         if sd and (args.earliest, args.latest) != (sd["earliest"], sd["latest"]):
             if args.reset_range:
                 if sd.get("group"):
-                    print(f"Range of {v!r} reset to {args.earliest} -> {args.latest}; it is searched again "
+                    print(f"Range of {name(v)!r} reset to {args.earliest} -> {args.latest}; it is searched again "
                           f"(its earlier results stay in the shared folder of the values searched with it).",
                           file=sys.stderr)
                 else:
                     shutil.rmtree(Path(args.case) / "seeds" / sd["slug"], ignore_errors=True)
                     _drop_runs(args.case, f"seeds/{sd['slug']}")
-                    print(f"Range of {v!r} reset to {args.earliest} -> {args.latest}; its earlier results were removed.",
+                    print(f"Range of {name(v)!r} reset to {args.earliest} -> {args.latest}; its earlier results were removed.",
                           file=sys.stderr)
                 for k in ("group", "gi", "done", "variants"):
                     sd.pop(k, None)
                 sd.update(earliest=args.earliest, latest=args.latest)
             else:
-                print(f"\n*** {v!r} is already in this case with the range {sd['earliest']} -> {sd['latest']}.\n"
+                print(f"\n*** {name(v)!r} is already in this case with the range {sd['earliest']} -> {sd['latest']}.\n"
                       f"*** Continuing with THAT range, not {args.earliest} -> {args.latest}.\n"
                       f"*** To search the new range, add --reset-range.\n", file=sys.stderr)
         if sd and sd.get("done"):
-            print(f"{v!r}: already searched ({sd['earliest']} -> {sd['latest']}).")
+            print(f"{name(v)!r}: already searched ({sd['earliest']} -> {sd['latest']}).")
             continue
         if sd and sd.get("group"):
             resume.add(sd["group"])                    # searched with others, unfinished: resume that search
@@ -464,6 +486,11 @@ def cmd_seeds(args):
                 sd = {"value": v, "slug": f"{len(case['seeds']) + 1:02d}_{slug(v, 40)}",
                       "earliest": args.earliest, "latest": args.latest,
                       "added": datetime.now().isoformat(timespec="seconds")}
+                if v in creds:                         # Y2: its folder is named by its tag, never the value
+                    from voyager import cred_seeds
+                    sd.update(kind="credential", slug=f"{len(case['seeds']) + 1:02d}_{cred_seeds.tag(v)}")
+                elif v in why:                         # Z3: why the report expanded to it
+                    sd["expanded"] = why[v]
                 case["seeds"].append(sd)
                 by_val[v] = sd
             new.append(sd)
@@ -483,7 +510,7 @@ def cmd_seeds(args):
     case_save(args.case, case)
     failed = 0
     for v in legacy:
-        print(f"\n=== {v} (started alone by an earlier version: resumed alone)")
+        print(f"\n=== {name(v)} (started alone by an earlier version: resumed alone)")
         ns = argparse.Namespace(**{**vars(args), "ioc": v, "reset_range": False})
         try:
             cmd_seed(ns)
@@ -511,8 +538,9 @@ def run_group(args, gid):
         sd["variants"] = [lbl for lbl, _ in var[sd["gi"]]]
     case_save(args.case, case)
     terms = {i: seed_terms(v) for i, v in var.items()}
+    masks = [sd["value"] for sd in members if sd.get("kind") == "credential"]     # Y2: the logged searches
     print(f"\n=== Searching {len(members)} value(s) together ({g['earliest']} -> {g['latest']}): "
-          + ", ".join(f"{sd['value']} ({len(var[sd['gi']])} form(s))" for sd in members))
+          + ", ".join(f"{_shown(sd)} ({len(var[sd['gi']])} form(s))" for sd in members))
     if any("*" in v for vs in var.values() for _, v in vs):
         print("  NOTE: '*' is a wildcard in Splunk searches, even in quotes; results may include extra matches.")
     any_terms = "(" + " OR ".join(terms[i] for i in sorted(terms)) + ")"
@@ -520,7 +548,7 @@ def run_group(args, gid):
     sums = " ".join(f"sum(s{i}) as s{i}" for i in sorted(terms))
     base = args.base_search or "index=*"
     q1 = f"{base} {any_terms} | eval {marks} | bin _time span=1h | stats count {sums} by index sourcetype _time"
-    rc = run_export(args, q1, gdir / "stage1", g["earliest"], g["latest"], args.chunk_stage1, "jsonl",
+    rc = run_export(args, q1, gdir / "stage1", g["earliest"], g["latest"], args.chunk_stage1, "jsonl", masks,
                     sink=lambda: _sinks().stage1_sink(args.case, gdir / "stage1"))
     if rc != 0:
         print(f"  !! stage 1 did not finish (exit {rc}). Rerun the same command to resume.")
@@ -531,7 +559,7 @@ def run_group(args, gid):
     keys = sorted({k for n in per.values() for k in n})
     for sd in members:
         n = per[sd["gi"]]
-        print(f"  {sd['value']}: {sum(d['count'] for d in n.values()):,} events in {len(n)} index/sourcetype node(s)")
+        print(f"  {_shown(sd)}: {sum(d['count'] for d in n.values()):,} events in {len(n)} index/sourcetype node(s)")
     if not keys:
         print("\nStage 1 found no events for these values in the range.")
     failed = 0
@@ -539,7 +567,7 @@ def run_group(args, gid):
         forced = any(f.lower() in f"{idx}/{st}".lower() for f in args.include)
         take = [i for i in sorted(per) if (idx, st) in per[i] and not args.stage1_only
                 and (per[i][(idx, st)]["count"] <= args.max_events or forced)]
-        counts = ", ".join(f"{members[i]['value'][:30]} {per[i][(idx, st)]['count']:,}" for i in sorted(per) if (idx, st) in per[i])
+        counts = ", ".join(f"{_shown(members[i])[:30]} {per[i][(idx, st)]['count']:,}" for i in sorted(per) if (idx, st) in per[i])
         print(f"  {'PULL ' if take else 'skip '} {idx} / {st}: {counts}")
         if not take:
             continue
@@ -560,7 +588,7 @@ def run_group(args, gid):
               + " | fields - _bkt _cd _si _serial _indextime _sourcetype _subsecond")
         out = gdir / "raw" / slug(f"{idx}__{st}", 90)
         meta = {"index": idx, "sourcetype": st, "seeds": [str(i) for i in take]}
-        rc = run_export(args, q2, out, g["earliest"], g["latest"], None, "jsonl", windows=rngs,
+        rc = run_export(args, q2, out, g["earliest"], g["latest"], None, "jsonl", masks, windows=rngs,
                         sink=lambda: _sinks().raw_sink(args.case, out, meta))
         if rc != 0:
             failed += 1
@@ -704,7 +732,7 @@ def cmd_build(args):
         for sd in c["seeds"]:
             lv = sd["value"].lower()
             if lv in seen_vals:
-                print(f"note: seed {sd['value']!r} is in both {seen_vals[lv]} and {cdir}; using {seen_vals[lv]}",
+                print(f"note: seed {_shown(sd)!r} is in both {seen_vals[lv]} and {cdir}; using {seen_vals[lv]}",
                       file=sys.stderr)
                 continue
             seen_vals[lv] = cdir
@@ -712,6 +740,9 @@ def cmd_build(args):
     if not seed_list:
         sys.exit(f"No seeds in {', '.join(args.case)}. Run `seed` first.")
     case = {"seeds": [sd for _, sd in seed_list]}
+    # Y2: a value mapped as a credential is named by its tag and shape in everything the graph writes
+    from voyager import cred_seeds
+    cmask = cred_seeds.masker([sd["value"] for sd in case["seeds"] if sd.get("kind") == "credential"])
     group = args.group
     bin_s = args.bin * 60
     if bin_s not in (60, 300, 900, 3600):
@@ -775,7 +806,7 @@ def cmd_build(args):
         sn = node(sk, type=sk.split(":", 1)[0], label=sd["value"], seed=True)
         sn["seed"] = True
         st_nodes = seed_stage1(cdir, sd)
-        print(f"seed {sd['value']!r}: {len(st_nodes)} index/sourcetype pair(s) -> "
+        print(f"seed {_shown(sd)!r}: {len(st_nodes)} index/sourcetype pair(s) -> "
               f"{len({src_id(i, t)[0] for i, t in st_nodes})} source node(s) (--group {group})", file=sys.stderr)
         for (idx, st), d in st_nodes.items():
             nid, lbl = src_id(idx, st)
@@ -957,7 +988,8 @@ def cmd_build(args):
                 yield [typ, val, cnt, ts(tmin), ts(tmax), "", "",
                        " | ".join(sorted(l for i, l in enumerate(tail_src) if mask >> i & 1))]
         write_xlsx(list_path, [("Entities", ["type", "value", "events", "first_utc", "last_utc", "infrastructure",
-                                            "in_graph", "sources"], ent_rows())])
+                                            "in_graph", "sources"],
+                                (cred_seeds.mask_data(r, cmask) for r in ent_rows()))])
     # keep in the HTML: everything drawn, plus the busiest hidden entities for the table
     nodes_all = set(nodes)
     extra = [n["id"] for n in all_ents if n.get("hidden")][:args.table_limit]
@@ -1022,7 +1054,7 @@ def cmd_build(args):
                   "key": seed_keys[s["value"].lower()], "earliest": s["earliest"], "latest": s["latest"],
                   "variants": s.get("variants", ["as given"]),
                   # the strings searched (as given, decoded, encoded...), for the report's Splunk links
-                  "terms": [] if args.sanitize else [[l, v] for l, v in seed_terms[s["value"]]
+                  "terms": [] if args.sanitize or s.get("kind") == "credential" else [[l, v] for l, v in seed_terms[s["value"]]
                                                      if l in s.get("variants", ["as given"])]}
                  for s in case["seeds"]]
     case_label, splunk_cfg = " + ".join(str(Path(c)) for c in args.case), {"base": (args.splunk_base or SETTINGS["splunk_base"]).rstrip("/"),
@@ -1066,6 +1098,7 @@ def cmd_build(args):
         "case": case_label, "cases": [] if args.sanitize else [str(Path(c)) for c in args.case],
         "splunk": splunk_cfg, "detections": detections,
     }
+    data = cred_seeds.mask_data(data, cmask)
     blob = json_for_script(data, separators=(",", ":"))
     Path(out).write_text(TEMPLATE.replace("__TITLE__", html.escape(args.title)).replace("__DATA__", blob),
                          encoding="utf-8")
@@ -1073,7 +1106,8 @@ def cmd_build(args):
     n_tail = sum(1 for k in tail if k not in nodes_all)
     for e in edges.values():
         if e["kind"] == "cooccur":
-            print(f"seed link {nodes[e['s']]['label']!r} <-> {nodes[e['t']]['label']!r}: {e['count']} event(s)",
+            print(f"seed link {cmask(nodes[e['s']]['label'])!r} <-> {cmask(nodes[e['t']]['label'])!r}: "
+                  f"{e['count']} event(s)",
                   file=sys.stderr)
     print(f"Graph: {len(case['seeds'])} seed(s), {len(src_nodes)} source node(s), {len(ents) + n_tail:,} entities "
           f"({sum(1 for n in ents if n.get('infra'))} infrastructure, {dropped} hidden beyond --max-entities). "
@@ -1114,7 +1148,7 @@ def cmd_status(args):
         if bins:
             f = lambda t: datetime.fromtimestamp(t, timezone.utc).strftime("%Y-%m-%d %H:00")
             found = f"   found {f(min(bins))} -> {f(max(bins))} UTC"
-        print(f"\n{sd['value']}  [searched {sd['earliest']} -> {sd['latest']}]{found}")
+        print(f"\n{_shown(sd)}  [searched {sd['earliest']} -> {sd['latest']}]{found}")
         for (idx, st), d in sorted(nodes.items(), key=lambda kv: -kv[1]["count"]):
             print(f"  {'raw' if (idx, st) in pulled else '   '} {d['count']:>12,}  {idx} / {st}")
 
@@ -1164,7 +1198,10 @@ def main():
     ss = sub.add_parser("seeds", help="several IOCs searched together: one search for all, each event stored once "
                                       "and tagged in Splunk with the values it matches (resumable)")
     ss.add_argument("case", help="case folder (created if missing)")
-    ss.add_argument("iocs", nargs="+", help="IOCs to search for")
+    ss.add_argument("iocs", nargs="*", help="IOCs to search for")
+    ss.add_argument("--credentials", action="store_true",
+                    help="also search the passwords the incident report found in clear (6 characters or more, not "
+                         "mapped or unmapped yet), read from the case folder's credentials_found.json")
     for p_ in (s, ss):
         _seed_options(p_)
 
@@ -1195,7 +1232,12 @@ def main():
     t = sub.add_parser("status", help="show what the case holds")
     t.add_argument("case")
 
-    a = ap.parse_args()
+    a, rest = ap.parse_known_args()
+    if rest:              # "seeds ... -- VALUE": iocs takes none after the options, so values after "--" come back here
+        if a.cmd == "seeds" and rest[0] == "--":
+            a.iocs = list(a.iocs) + rest[1:]
+        else:
+            ap.error("unrecognized arguments: " + " ".join(rest))
     {"seed": cmd_seed, "seeds": cmd_seeds, "build": cmd_build, "status": cmd_status}[a.cmd](a)
 
 

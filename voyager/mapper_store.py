@@ -33,6 +33,7 @@ ROOT = Path(__file__).resolve().parent.parent
 from voyager import progress  # noqa: E402
 from voyager import exportfiles  # noqa: E402
 from voyager import pivot_graph as pg  # noqa: E402
+from voyager import kinds as _kinds  # noqa: E402
 from voyager import analyzers as _analyzers  # noqa: E402
 from voyager.analyzers.auth import store as _auth_store  # noqa: E402
 from voyager.pull import WindowSink  # noqa: E402
@@ -65,9 +66,15 @@ CREATE TABLE IF NOT EXISTS co_bin (a TEXT, b TEXT, run TEXT, tag TEXT, bin INTEG
 CREATE TABLE IF NOT EXISTS co_seen (a TEXT, b TEXT, h BLOB, run TEXT, PRIMARY KEY (a, b, h)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS co_sample (a TEXT, b TEXT, i INTEGER, run TEXT, t REAL, ev INTEGER, idx TEXT, st TEXT,
                                       PRIMARY KEY (a, b, i)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS kind (run TEXT, tag TEXT, sig TEXT, n INTEGER, tmin REAL, tmax REAL, ev INTEGER,
+                                 PRIMARY KEY (run, tag, sig));
+CREATE TABLE IF NOT EXISTS kind_bin (run TEXT, tag TEXT, sig TEXT, b INTEGER, n INTEGER,
+                                     PRIMARY KEY (run, tag, sig, b)) WITHOUT ROWID;
 """
+# kind, kind_bin (Z2): the kinds of the key entities' events (voyager.kinds) per pull, in 60-second bins, with the
+# first event of each as its example
 RUN_TABLES = ("s1", "pt", "pt_bin", "pt_var", "seen", "ent", "ent_bin", "ent_sample", "co", "co_bin", "co_seen",
-              "co_sample", "pull_window")
+              "co_sample", "kind", "kind_bin", "pull_window")
 
 
 def path(cdir):
@@ -208,11 +215,13 @@ class RawSink(_Sink):
         values = [s["value"] for s in case.get("seeds", []) if isinstance(s, dict) and s.get("value")]
         self.key = {v: pg.ent_key_for_seed(v) for v in values}
         self.terms = {v: [(lbl, var.lower()) for lbl, var in pg.variants(v)] for v in values}
+        self.kpat = _kinds.compile_keys(values)               # Z2: where the key entities sit in a kind
         self.nsampled = self.con.execute("SELECT count(*) FROM (SELECT DISTINCT tag, typ, low FROM ent_sample "
                                          "WHERE run = ?)", (self.run,)).fetchone()[0]
 
     def on_begin(self, w):
         self.pt, self.ent, self.cand, self.co, self.co_cand, self.texts = {}, {}, {}, {}, {}, {}
+        self.kind = {}
         self._each("begin", self.con, self.run)
 
     def on_rows(self, rows):
@@ -274,6 +283,17 @@ class RawSink(_Sink):
                                 (self.idx, self.st, h, self.run)).rowcount != 1:
                 continue                         # pulled before (another value, another pull): counted there
             p[4] += 1
+            sig = _kinds.template(raw, None, self.kpat)                   # Z2: the event's kind
+            k = self.kind.get((tg, sig))
+            if k is None:
+                k = self.kind[(tg, sig)] = [0, t, t, Counter(), h]
+                self.texts[h] = (t, raw)
+            k[0] += 1
+            if t < k[1]:
+                k[1], k[4] = t, h
+                self.texts[h] = (t, raw)
+            k[2] = max(k[2], t)
+            k[3][b] += 1
             red = red or pg.redact(raw)
             for typ, val in sorted(pg.extract(red, r.get("host"))):
                 lv = val.lower()
@@ -333,6 +353,17 @@ class RawSink(_Sink):
             for i, (h, t) in enumerate(lst[:max(0, CO_SAMPLES - have)]):
                 con.execute("INSERT INTO co_sample VALUES (?,?,?,?,?,?,?,?)",
                             (a, c, nxt + i, run, t, self._ev(h), self.idx, self.st))
+        for (tg, sig), (n, tmin, tmax, bins, h) in self.kind.items():
+            old = con.execute("SELECT tmin FROM kind WHERE run = ? AND tag = ? AND sig = ?", (run, tg, sig)).fetchone()
+            if old is None:
+                con.execute("INSERT INTO kind VALUES (?,?,?,?,?,?,?)", (run, tg, sig, n, tmin, tmax, self._ev(h)))
+            else:                                # the example stays the kind's first event
+                ev = self._ev(h) if tmin < old[0] else None
+                con.execute("UPDATE kind SET n = n + ?, tmin = min(tmin, ?), tmax = max(tmax, ?), "
+                            "ev = coalesce(?, ev) WHERE run = ? AND tag = ? AND sig = ?",
+                            (n, tmin, tmax, ev, run, tg, sig))
+            con.executemany("INSERT INTO kind_bin VALUES (?,?,?,?,?) ON CONFLICT (run, tag, sig, b) "
+                            "DO UPDATE SET n = n + excluded.n", [(run, tg, sig, b, x) for b, x in bins.items()])
         self._each("commit", con, run)
         if self.nsampled > 2 * SAMPLE_ENTS:
             self._prune()
@@ -358,7 +389,8 @@ class RawSink(_Sink):
 
 
 def _orphans(con):
-    con.execute("DELETE FROM sample_ev WHERE id NOT IN (SELECT ev FROM ent_sample UNION SELECT ev FROM co_sample)")
+    con.execute("DELETE FROM sample_ev WHERE id NOT IN (SELECT ev FROM ent_sample UNION SELECT ev FROM co_sample "
+                "UNION SELECT ev FROM kind WHERE ev IS NOT NULL)")
 
 
 def raw_sink(cdir, folder, meta, case=None):

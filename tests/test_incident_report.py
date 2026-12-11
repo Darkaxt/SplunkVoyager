@@ -93,11 +93,13 @@ class IncidentReportTest(unittest.TestCase):
     def test_summary_names_the_entry_point(self):
         for name, text in self.both():
             with self.subTest(name):
+                # Z (owner, 2026-12-11): how it started is the scenario's first item, told in words: the key
+                # address's spike on the web server, which the later steps on web-01 share an entity with
                 line = next(x for x in self.summary_of(text).splitlines() if "How it started" in x)
-                self.assertIn("2026-10-21", line)
-                self.assertIn("SQL injection", line)
+                self.assertIn("2026-10-21 06:00", line)
+                self.assertIn("spike", line)
                 self.assertIn("web-01", line)
-                self.assertIn("probable entry point", line)
+                self.assertIn("item 1 of What happened", line)
 
     def test_summary_answers_what_ran_leaked_and_left(self):
         # owner, 2026-12-10: tell how it was compromised, whether credentials leaked or only remote commands ran,
@@ -641,8 +643,7 @@ class NoLinkTest(unittest.TestCase):
         an.analyze(an.events(ed), out, {"entities_dir": str(ed)})
         md = (out / "incident_report.md").read_text(encoding="utf-8")
         sit = md[md.find("Summary"):md.find("Timeline")].replace("**", "")
-        self.assertIn("earliest sign", sit)
-        self.assertIn("no later step links", sit)
+        self.assertIn("item 1 of What happened", sit)                    # Z: the scenario's first item
         self.assertNotIn("most likely led to", md)
         # generic: an investigation without commands or credentials says so in one line, no empty answers
         self.assertIn("Not seen: commands, credentials in clear.", sit)

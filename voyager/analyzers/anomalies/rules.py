@@ -9,7 +9,7 @@ import re
 from collections import namedtuple
 from urllib.parse import unquote_plus
 
-CATS = {"web": "Web attack", "leak": "Data leak", "ids": "IDS alert", "new": "New source",
+CATS = {"web": "Web attack", "exec": "Command", "leak": "Data leak", "ids": "IDS alert", "new": "New source",
         "spike": "Event spike", "volume": "Volume spike", "back": "Back after a silence", "busy": "Busy window"}
 SEVERITIES = ("high", "medium", "low")
 
@@ -58,6 +58,15 @@ RULES = (
     Rule("leak.key", "leak", "high", "Private key in a log",
          "a -----BEGIN ... PRIVATE KEY header",
          _r(r"-----BEGIN (?:RSA |DSA |EC |OPENSSH |ENCRYPTED |PGP )?PRIVATE KEY")),
+    # Z2 (owner, 2026-12-11): a command a host logged (not chained into a request: web.cmd tells that one)
+    Rule("exec.download", "exec", "high", "Download of a script or program",
+         "curl, wget, Invoke-WebRequest (iwr), Invoke-RestMethod (irm) or Start-BitsTransfer fetching an http(s) or "
+         "ftp URL whose path ends in a script or program (.sh .bash .ps1 .psm1 .py .pl .rb .php .bat .cmd .vbs .js "
+         ".hta .exe .dll .msi .elf .bin .so .jar), or curl or wget piped into a shell",
+         _r(r"\b(?:curl|wget|invoke-webrequest|iwr|invoke-restmethod|irm|start-bitstransfer)\b[^\n|;]*?"
+            r"\b(?:https?|ftp)://[^\s\"'|;?#]+\.(?:sh|bash|ps1|psm1|py|pl|rb|php|bat|cmd|vbs|js|hta|exe|dll|msi|elf"
+            r"|bin|so|jar)(?=[\s\"'?#;|]|$)"
+            r"|\b(?:curl|wget)\b[^\n|;]*\|\s*(?:sudo\s+)?(?:ba|z|da)?sh\b")),
     Rule("leak.secret", "leak", "medium", "Credential in clear",
          "password, passwd, pass, pwd, secret, api key, access key, auth token or client secret followed by = or : "
          "and a value of 4 or more characters that is not masked (***, REDACTED, null), an AWS access key id, or a "
@@ -90,7 +99,7 @@ KEYWORDS = ("union", "sleep", "benchmark", "waitfor", "information_schema", "xp_
             "onerror", "onload", "onmouseover", "javascript:", "<svg", "document.cookie", "${", "{{", "%{",
             "classloader", ".php", ".jsp", ".asp", ".cgi", "eval", "private key", "pass", "pwd", "secret", "api",
             "access", "auth", "client", "akia", "dump", "ntdsutil", "vssadmin", "rclone", "tar ", "7z", "rar ",
-            "zip ", "scp ", "-u ", "-u,", "--user")
+            "zip ", "scp ", "-u ", "-u,", "--user", "iwr", "irm", "invoke-", "start-bitstransfer")
 _PCT = re.compile(r"%[0-9a-fA-F]{2}")
 
 
@@ -107,7 +116,10 @@ def _match(text):
     low = text.lower()
     if not any(k in low for k in KEYWORDS):
         return []
-    return [r.id for r in RULES if r.rx.search(text)]
+    ids = [r.id for r in RULES if r.rx.search(text)]
+    if "web.cmd" in ids and "exec.download" in ids:      # the injection tells it; one event, one step
+        ids.remove("exec.download")
+    return ids
 
 
 def match(raw):

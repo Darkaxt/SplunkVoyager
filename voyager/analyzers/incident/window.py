@@ -42,6 +42,49 @@ def is_driver(inn, hours, out, out_hours):
     return inn / max(hours, 1) >= DRIVER_RATIO * out / max(out_hours, 1)
 
 
+def kinds(ed, windows):
+    """Z2: {key: [{sig, n, first, last, t, raw}]} for windows [(key, idx, st, t0, t1)]: the kinds of the key
+    entities' events the pulls of the window's source counted in it (in time order), each with its first event as
+    the example (t, raw). A window whose investigation was pulled before kinds were counted gets {"old": [(t, raw)]}:
+    the sample events the map kept in it, in time order."""
+    db = Path(ed) / "mapper.db"
+    out = {}
+    if not db.is_file() or not windows:
+        return out
+    con = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True)
+    try:
+        have = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        src = _sources(con, ed) if "ent" in have else {}
+        for key, idx, st, t0, t1 in windows:
+            runs = sorted(r for r, s in src.items() if s == (idx, st))
+            if t0 is None or t1 is None:
+                continue
+            q = ",".join("?" * len(runs))
+            if "kind" not in have or not runs or not con.execute(
+                    f"SELECT 1 FROM kind WHERE run IN ({q}) LIMIT 1", runs).fetchone():
+                old = []
+                if runs and {"ent_sample", "sample_ev"} <= have:
+                    old = con.execute(f"SELECT DISTINCT e.t, e.raw FROM ent_sample s JOIN sample_ev e ON e.id = s.ev "
+                                      f"WHERE s.run IN ({q}) AND e.t BETWEEN ? AND ? ORDER BY e.t, e.raw",
+                                      (*runs, t0, t1 + 1)).fetchall()
+                out[key] = {"old": old}
+                continue
+            marks = ",".join(f"?{i + 3}" for i in range(len(runs)))
+            rows = con.execute(
+                f"""SELECT k.sig, sum(k.n), min(k.b), max(k.b),
+                           (SELECT e.t FROM kind x JOIN sample_ev e ON e.id = x.ev
+                            WHERE x.run IN ({marks}) AND x.sig = k.sig ORDER BY x.tmin LIMIT 1),
+                           (SELECT e.raw FROM kind x JOIN sample_ev e ON e.id = x.ev
+                            WHERE x.run IN ({marks}) AND x.sig = k.sig ORDER BY x.tmin LIMIT 1)
+                    FROM kind_bin k WHERE k.run IN ({marks}) AND k.b BETWEEN ?1 AND ?2
+                    GROUP BY k.sig ORDER BY min(k.b), k.sig""", (t0, t1, *runs)).fetchall()
+            out[key] = [{"sig": s, "n": n, "first": a, "last": z, "t": t, "raw": raw}
+                        for s, n, a, z, t, raw in rows]
+    finally:
+        con.close()
+    return out
+
+
 def contents(ed, windows, seeds):
     """{key: {"values": [{typ, value, inn, out, out_hours, first, driver, new}], "drivers": [...], "others": n,
     "new": n}} for windows [(key, idx, st, t0, t1)]. Values in time order of their first event, drivers first."""

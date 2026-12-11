@@ -13,6 +13,7 @@ a shared host ("then, on the same host"), or time alone ("followed").
 """
 import bisect
 import itertools
+import json
 import html
 import os
 import re
@@ -55,7 +56,7 @@ PHASES = (
 PHASE = {p[0]: p for p in PHASES}
 ORDER = {p[0]: i for i, p in enumerate(PHASES)}
 RULE_PHASE = {"web.sqli": "access", "web.traversal": "access", "web.xss": "access", "web.injection": "access",
-              "web.cmd": "execution", "web.shell": "persistence", "leak.secret": "credentials",
+              "web.cmd": "execution", "exec.download": "execution", "web.shell": "persistence", "leak.secret": "credentials",
               "leak.key": "credentials", "leak.tool": "exfil", "timeline.volume": "exfil",
               "timeline.new": "follow", "timeline.spike": "follow", "timeline.back": "follow", "timeline.busy": "follow",
               "auth.guessing": "guessing", "auth.valid": "valid",
@@ -65,7 +66,7 @@ RULE_PHASE = {"web.sqli": "access", "web.traversal": "access", "web.xss": "acces
 ENTRY = ("probing", "valid", "access", "execution", "persistence")
 # the report's format: raised when a release changes what the report says, so opening an investigation writes its
 # report again once (L6); not the app version, so an unrelated update rewrites nothing
-REPORT_VERSION = 3                       # Release 13.2: one output (the graph inside, one workbook)
+REPORT_VERSION = 5                       # Release 13.3: credentials_found.json for the passwords searched again (Y1)
 SEV_ORDER = {"high": 0, "medium": 1, "low": 2}
 
 _KEY = re.compile(r"(-----BEGIN [A-Z ]*PRIVATE KEY-{0,5})(.*?)(-----END [A-Z ]*PRIVATE KEY-----|$)", re.S)
@@ -635,7 +636,11 @@ def cred_rows(model, secret=None):
     for r in model.get("creds") or []:
         raw = "; ".join(x for x in [_rows_text(r["hits"])] + [f"network run {j} (credentials.jsonl)" for j in r["runs"]]
                         if x)
-        out.append([r["n"], secret(r) if secret else cred_value(r), f"{r['verdict']} ({r['why']})", r["shape"],
+        ref = r["n"]
+        if not secret and r["value"] in (model.get("cred_seeds") or ()):      # Y2: the tag it is named by elsewhere
+            from voyager import cred_seeds
+            ref = f"{ref} · {cred_seeds.tag(r['value'])}"
+        out.append([ref, secret(r) if secret else cred_value(r), f"{r['verdict']} ({r['why']})", r["shape"],
                     r["account"] or "not named", ", ".join(r["fields"]),
                     ", ".join(_DISCLOSED_CELL[c] for c in r["channels"]), ", ".join(r["sources"]),
                     ", ".join(sorted(r["hosts"])) or "no host named", when(r["t0"]), when(r["t1"]), f"{r['events']:,}",
@@ -688,6 +693,13 @@ def summary(res, model):
                            f"pattern, IDS alert, new source or spike met the criteria listed under scope and limits.")]
     out = []
     s = model["entry"] or model["sign"]
+    st = model.get("story")
+    if st and st["items"]:
+        from voyager.analyzers.incident import story
+        what, ents, _ = story.item_parts(st["items"][0], _ref, mask)
+        out.append(("How it started", f"{what} in {st['items'][0]['source']} at {when(st['items'][0]['t'])}"
+                                      + (f", with {ents}" if ents else "") + " (item 1 of What happened)."))
+        s = None
     if s is not None:
         f = s["f"]
         text = f"{f['title']} {_where([s])} at {when(f['t0'])} (step {s['n']}), in {f['source']}"
@@ -883,6 +895,11 @@ def scope(res, model):
                     f"appeared, and in at least {BUSY_MIN} of them."))
     for n in res.get("notes") or []:
         out.append(("Note", n.rstrip(".") + "."))
+    if model.get("cred_seeds"):
+        from voyager import cred_seeds
+        out.append(("Passwords searched", f"Passwords found in clear ({cred_seeds.MIN_LEN} characters or more) were "
+                                          f"searched as mapped values; they are shown by their Credentials found row "
+                                          f"(its ref and tag), never in clear outside it."))
     out.append(("Confidence", "Links between steps are inferred from time order and shared indicators or hosts; "
                               "they are not proven. A matched pattern shows an attempt, not its success."))
     return out
@@ -1050,8 +1067,7 @@ def _has_map(s):
     return bool(s["f"].get("map")) and s["f"]["rule"] != "net.creds"
 
 
-GRAPH_NOTE = ("the evolution graph of the mapped values: their events over time, per source (inside the HTML "
-              "report)")
+GRAPH_NOTE = ("each source's events over time, with the anomalous windows and detections on their own lanes")
 
 
 def _context_detail(f):
@@ -1059,10 +1075,56 @@ def _context_detail(f):
     return mask(re.sub(r"^first event [^;]*;\s*", "", f.get("detail") or ""))
 
 
-def markdown(title, res, model, secret=None):
-    L = [f"# {title}", "", "## Summary", ""]
+def what_happened(model, quote, examples=True):
+    """Z6: the most likely scenario ([(line, kind lines)]) and the baseline line; None without a story (an older
+    caller). quote(text) shows a kind or an example (masked)."""
+    st = model.get("story")
+    if st is None:
+        return None
+    from voyager.analyzers.incident import story
+    return story.lines(st, _ref, when, mask, quote, examples)
+
+
+def _md_quote(s):
+    return _code(mask(s))
+
+
+def _html_quote(s):
+    return f"\u201c{mask(s)}\u201d"
+
+
+KINDS_NOTE = ("Under each change, the kinds of the key entities' events in it: each message with its values replaced "
+              "(<ip>, <n>, <time>, <v>, <email>, <hex>) and <key> where a key entity sits, with its count, when it "
+              "was seen in the window, and its first event as the example.")
+NO_CHANGE = ("No change in the behaviour of the key entities was found: no source new to them, no return after a "
+             "silence and no spike met the criteria listed under scope and limits.")
+
+
+def markdown(title, res, model, secret=None, examples=True):
+    L = [f"# {title}", ""]
+    wh = what_happened(model, _md_quote, examples)
+    if wh is not None:                      # Z6: the scenario comes first
+        items, base = wh
+        L += ["## What happened", ""]
+        if any(subs for _, subs in items):
+            L += [KINDS_NOTE, ""]
+        for n, (ln, subs) in enumerate(items, 1):
+            L.append(f"{n}. {ln}")
+            L += [f"   - {x}" for x in subs]
+        if not items:
+            L.append(NO_CHANGE)
+        from voyager.analyzers.incident import story
+        exp = story.expand_text(model.get("expand"), mask)
+        if exp:
+            L += ["", exp]
+        if base:
+            L += ["", base]
+        L.append("")
+    L += ["## Summary", ""]
     L += [f"- **{k}**: {v}" for k, v in summary(res, model)]
     L += ["", "## Timeline", ""]
+    if res.get("graph"):                    # T1: the timeline page, next to this report
+        L += [f"The timeline (graph.html, next to this report): {GRAPH_NOTE}.", ""]
     rows = timeline(model)
     if rows:
         L += ["| When | Ref | Kind | Phase | What | Where | Amount | Why anomalous |",
@@ -1073,8 +1135,6 @@ def markdown(title, res, model, secret=None):
               f"{_cell(_why(k, s))} |" for k, s in rows]
     else:
         L.append("No attack steps and no anomalous activity.")
-    if res.get("graph"):
-        L += ["", "## Evolution graph", "", f"{GRAPH_NOTE[0].upper()}{GRAPH_NOTE[1:]}."]
     L += ["", "## Steps", ""]
     for s in model["steps"]:
         f = s["f"]
@@ -1161,7 +1221,7 @@ code,pre{font:12px/1.4 Consolas,monospace;white-space:pre-wrap;word-break:break-
 pre{background:#f6f7f9;padding:6px;margin:4px 0}table{border-collapse:collapse;width:100%}
 td,th{border:1px solid #d6dbe3;padding:3px 6px;text-align:left;vertical-align:top;font-size:13px}
 .kind-anom{color:#a35c00;font-weight:600}.anom{border-left:4px solid #a35c00}
-iframe.graph{width:100%;height:640px;border:1px solid #d6dbe3}
+
 summary{cursor:pointer}@media print{details{display:block}details>*{display:block}body{margin:0}.events{display:none}}"""
 
 
@@ -1176,9 +1236,27 @@ def _row(cells, tag="td"):
 def render_html(title, res, model):
     H = ["<!DOCTYPE html>", '<html lang="en"><head><meta charset="utf-8">',
          f'<meta name="voyager-report" content="{REPORT_VERSION}">', f"<title>{_e(title)}</title>",
-         f"<style>{CSS}</style></head><body>", f"<h1>{_e(title)}</h1>", "<h2>Summary</h2>", '<ul class="sit">']
+         f"<style>{CSS}</style></head><body>", f"<h1>{_e(title)}</h1>"]
+    wh = what_happened(model, _html_quote)
+    if wh is not None:                      # Z6: the scenario comes first
+        items, base = wh
+        H.append("<h2>What happened</h2>")
+        if any(subs for _, subs in items):
+            H.append(f"<p>{_e(KINDS_NOTE)}</p>")
+        H += (["<ol>"] + [f"<li>{_e(ln)}" + ("<ul>" + "".join(f"<li>{_e(x)}</li>" for x in subs) + "</ul>"
+                                              if subs else "") + "</li>" for ln, subs in items] + ["</ol>"]
+              if items else [f"<p>{_e(NO_CHANGE)}</p>"])
+        from voyager.analyzers.incident import story
+        exp = story.expand_text(model.get("expand"), mask)
+        if exp:
+            H.append(f"<p>{_e(exp)}</p>")
+        if base:
+            H.append(f"<p>{_e(base)}</p>")
+    H += ["<h2>Summary</h2>", '<ul class="sit">']
     H += [f"<li><b>{_e(k)}</b>: {_e(v)}</li>" for k, v in summary(res, model)]
     H += ["</ul>", "<h2>Timeline</h2>"]
+    if res.get("graph"):                    # T1: the timeline page, full size, next to this report
+        H.append(f'<p><a href="graph.html" target="_blank" rel="noopener">Open the timeline</a>: {_e(GRAPH_NOTE)}.</p>')
     rows = timeline(model)
     if rows:
         H.append("<table>" + _row(["When", "Ref", "Kind", "Phase", "What", "Where", "Amount", "Why anomalous"], "th"))
@@ -1192,9 +1270,6 @@ def render_html(title, res, model):
         H.append("</table>")
     else:
         H.append("<p>No attack steps and no anomalous activity.</p>")
-    if res.get("graph"):                    # O1: the graph page inside the report, so the report is one file
-        H += ["<h2>Evolution graph</h2>", "<p>The evolution graph of the mapped values: their events over time, "
-              "per source.</p>", f'<iframe srcdoc="{_e(res["graph"])}" title="Evolution graph" class="graph"></iframe>']
     H.append("<h2>Steps</h2>")
     for s in model["steps"]:
         f = s["f"]
@@ -1324,14 +1399,34 @@ class Incident(Analyzer):
         res, model, wins, lg = prepare(ed)
         title = options.get("title") or self.title
         out = Path(out_dir)
-        _write(out / "incident_report.md", markdown(title, res, model))
-        _write(out / "incident_report.html", render_html(title, res, model))
+        from voyager import cred_seeds
+        # Y1: the rows the next step searches; Y2: a value mapped as a credential is in clear only in its row
+        _write(ed / cred_seeds.FOUND, json.dumps([{"ref": r["n"], "value": r["value"], "verdict": r["verdict"],
+                                                    "shape": r["shape"]} for r in model.get("creds") or []]))
+        # Z3: the values the next search expands to
+        _write(ed / cred_seeds.EXPAND, json.dumps([{k: r[k] for k in ("value", "typ", "item", "source", "why")}
+                                                   for r in model.get("expand") or []]))
+        cmask = cred_seeds.masker(model["cred_seeds"])
+        _write(out / "incident_report.md", _outside(markdown(title, res, model), "\n## Credentials found", "\n## ",
+                                                    cmask))
+        _write(out / "incident_report.html", _outside(render_html(title, res, model), "<h2>Credentials found</h2>",
+                                                      "<h2", cmask))
         write_workbook(out / "incident_events.xlsx", res, wins, ed)
         write_facts(out, res, lg)
         e = model["entry"] or model["sign"]
         return {"steps": len(model["steps"]), "phases": len(model["phases"]),
                 "entry": e["f"]["id"] if e else None, "indicators": len(model["indicators"]),
                 "windows": len(wins), "logons": res["logons"]["analysis"]["logons"]}
+
+
+def _outside(text, start, end, mask):
+    """text through mask, but for its section from start to the next end (the Credentials found table)."""
+    a = text.find(start)
+    if a < 0:
+        return mask(text)
+    b = text.find(end, a + len(start))
+    b = len(text) if b < 0 else b
+    return mask(text[:a]) + text[a:b] + mask(text[b:])
 
 
 def prepare(ed, res=None):
@@ -1344,8 +1439,7 @@ def prepare(ed, res=None):
     ed = Path(ed)
     res = dict(res or detect.analyse(ed))
     res["findings"] = list(res["findings"]) + network.findings(ed.parent)      # K3: the network analysis runs
-    g = ed / "graph.html"                                                      # K2, O1: its page, inlined
-    res["graph"] = g.read_text(encoding="utf-8", errors="replace") if g.is_file() else ""
+    res["graph"] = (ed / "graph.html").is_file()                               # T1: linked, not inlined
     p0, p1 = (res.get("period") or [None, None])[:2]
     if p0 is None:                                  # no mapped values: the period the network runs cover (K5)
         ts = [t for f in res["findings"] for t in (f["t0"], f["t1"]) if t is not None]
@@ -1365,9 +1459,19 @@ def prepare(ed, res=None):
                                           if v and not re.fullmatch(r"[0-9.]+|.*:.*", v)})}
     seeds = _seed_values(ed)
     model = build(res, seeds)
+    from voyager import cred_seeds
+    model["cred_seeds"] = cred_seeds.credential_values(ed)                   # Y2, Y3
     wins = model["context"] + [s for s in model["steps"] if s["f"]["rule"] == "timeline.volume"]
     res["windows"] = window.contents(ed, [(w["f"]["id"], w["f"]["idx"], w["f"]["st"], w["f"]["t0"], w["f"]["t1"])
                                          for w in wins], seeds)
+    res["kinds"] = window.kinds(ed, [(w["f"]["id"], w["f"]["idx"], w["f"]["st"], w["f"]["t0"], w["f"]["t1"])
+                                     for w in wins])                           # Z2
+    from voyager.analyzers.incident import story
+    model["story"] = story.build(res, model, seeds)                            # Z: forest to tree
+    gone = cred_seeds.unmapped(ed)
+    model["expand"] = [dict(r, status="unmapped" if cred_seeds.tag(r["value"]) in gone else
+                            "searched" if r["value"].lower() in seeds else "queued")
+                       for r in story.expansions(model["story"])]              # Z3
     return res, model, wins, lg
 
 

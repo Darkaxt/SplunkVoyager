@@ -81,6 +81,7 @@ class PageOutputsTest(unittest.TestCase):
         inv = self.wb.get_investigation("case")
         self.assertEqual(inv["report"], "entities/incident_report.html")
         self.assertEqual(inv["workbook"], "entities/incident_events.xlsx")
+        self.assertEqual(inv["timeline"], "entities/graph.html")       # T1: the timeline is its own page again
         for k in ("graph", "xlsx", "auth", "auth_xlsx", "csv", "auth_csv"):
             self.assertNotIn(k, inv["entities"])
         self.assertEqual([a["name"] for a in inv["entities"]["analyzers"] if a.get("outputs")], [])
@@ -97,12 +98,15 @@ class PageOutputsTest(unittest.TestCase):
         self.assertRegex(toolbar, r'id="inv-workbook"[^>]*href="/inv/case/files/entities/incident_events.xlsx"[^>]*>'
                                   r'Workbook</a>')
         self.assertIn(">Graph</a>", toolbar)
+        self.assertRegex(toolbar, r'id="inv-timeline"[^>]*href="/inv/case/files/entities/graph.html"[^>]*>'
+                                  r'Timeline</a>')                  # T1
 
     def test_page_script_lists_no_other_files(self):
         js = (ROOT / "app" / "static" / "js" / "workbench.js").read_text(encoding="utf-8")
         for gone in ("Open graph", "All entities", "Auth events (CSV)", ".outputs"):
             self.assertNotIn(gone, js)
         self.assertIn("#inv-workbook", js)
+        self.assertIn("#inv-timeline", js)                              # T1: shown once a job writes it
 
 
 class OneOutputTest(unittest.TestCase):
@@ -134,12 +138,14 @@ class OneOutputTest(unittest.TestCase):
     def test_runs(self):
         self.assertEqual(self.proc.returncode, 0, self.proc.stderr)
 
-    def test_report_holds_the_graph(self):
-        self.assertNotIn('src="graph.html"', self.raw)
-        self.assertNotIn('href="graph.html"', self.raw)
-        self.assertIn("GRAPH-MARK &amp;amp; &quot;q&quot;", self.raw)        # the graph, as the frame's srcdoc
-        self.assertIn('<meta name="voyager-report" content="3">', self.raw)
-        self.assertNotIn("graph.html", self.md)
+    def test_report_links_the_timeline(self):
+        # T1 (owner, 2026-12-11): 13.2 squeezed the timeline into a frame of the report, where it could not be used
+        self.assertNotIn("<iframe", self.raw)
+        self.assertNotIn("GRAPH-MARK", self.raw)
+        self.assertIn('href="graph.html"', self.raw)
+        from voyager.analyzers import incident
+        self.assertIn(f'<meta name="voyager-report" content="{incident.REPORT_VERSION}">', self.raw)
+        self.assertIn("graph.html", self.md)
 
     def test_workbook_sheets(self):
         names = sheet_names(self.book)

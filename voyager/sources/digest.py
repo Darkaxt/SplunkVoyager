@@ -8,6 +8,7 @@ are offsets from the investigation's first event. Every line is leak-checked; a 
 name is withheld and counted. Nothing is capped: distinct templates are the only grouping (N)."""
 import functools
 import hashlib
+import html
 import json
 import re
 from collections import Counter, defaultdict
@@ -240,8 +241,11 @@ def build(ed, pseudonym, inv_ps: str):
                "sourcetype and index pseudonyms; values are placeholders, the same one wherever a value appears.",
                "", "### Mapped values", "", "| Value | Type | Sources | Events pulled |", "| --- | --- | --- | --- |"]
         for i, sd in enumerate(seeds, 1):
-            out.append(f"| SEED_{i} | {pg.ent_key_for_seed(sd['value']).split(':', 1)[0]} | {len(seed_srcs[i])} | "
-                       f"{seed_pulled[i]} |")
+            typ = pg.ent_key_for_seed(sd["value"]).split(":", 1)[0]
+            if sd.get("kind") == "credential":            # Y4: a password searched again: its shape, no value
+                from voyager.analyzers.incident import creds
+                typ = f"credential ({creds.shape(sd['value'])})"
+            out.append(f"| SEED_{i} | {typ} | {len(seed_srcs[i])} | {seed_pulled[i]} |")
 
         pairs = Counter()
         for a, b, n in con.execute("SELECT a, b, sum(n) FROM co GROUP BY a, b"):
@@ -355,6 +359,19 @@ def _known(con, lines):
     return known
 
 
+def _firm(creds, common):
+    """L5: {low: "account"} for each account named with a credential, a value wherever it stands, its domain and
+    name parts too; never a word of the report's prose (field digest, 2026-12-11: an account read as "the" replaced
+    the word everywhere)."""
+    firm = {}
+    for r in creds:
+        a = (r.get("account") or "").lower()
+        if a and a not in common:
+            firm[a] = "account"
+            firm.update({p: "account" for p in re.split(r"[\\/@:]", a) if len(p) >= 2 and p not in common})
+    return firm
+
+
 def _incident(ed, res, masker, src_name, base, con):
     """Release 11.3 (owner: feed the generated report back, sanitised, to judge how it reads): the incident report
     as the app writes it, its sources as pseudonyms, the entity map's values, its hosts and anything else that
@@ -367,7 +384,8 @@ def _incident(ed, res, masker, src_name, base, con):
         # its verdict and shape stay in its row
         secrets = {}
         md = incident.markdown("Incident report", res, model,
-                               secret=lambda r: secrets.setdefault(r["value"], f"SECRET_{len(secrets) + 1}"))
+                               secret=lambda r: secrets.setdefault(r["value"], f"SECRET_{len(secrets) + 1}"),
+                               examples=False)          # Z2: a raw example's own times and values stay out
     except Exception:                                    # noqa: BLE001 - the digest goes on without the report
         return ["", "### Incident report", "", "(the report could not be written for this investigation)"]
     labels = {}
@@ -380,13 +398,9 @@ def _incident(ed, res, masker, src_name, base, con):
     # Release 12: the logons' hosts and accounts, and every value an anomalous window names, as placeholders too
     hosts |= {r[1] for r in res["logons"]["rows"] if r[1]} | set(res["logons"].get("src_hosts") or ())
     accounts = {r[0].lower() for r in res["logons"]["rows"] if r[0]}
-    # L5: an account named with a credential is a value wherever it stands, its domain and name parts too
-    firm = {}
-    for r in model.get("creds") or []:
-        a = r["account"].lower()
-        if a:
-            firm[a] = "account"
-            firm.update({p: "account" for p in re.split(r"[\\/@:]", a) if len(p) >= 2})
+    from voyager.sources.shape import STOPWORDS, keywords
+    common = keywords() | STOPWORDS | _report_words()    # a word, not a value (as _known)
+    firm = _firm(model.get("creds") or [], common)
     extra = {}
     for c in (res.get("windows") or {}).values():
         extra.update({v["value"].lower(): v["typ"] for v in c["drivers"]})
@@ -405,12 +419,108 @@ def _incident(ed, res, masker, src_name, base, con):
         for lab in sorted(labels, key=len, reverse=True):
             line = line.replace(lab, labels[lab])
         body.append(_WHEN.sub(offset, line))
-    from voyager.sources.shape import STOPWORDS, keywords
-    common = keywords() | STOPWORDS | _report_words()    # a word, not a value (as _known)
     # a logon's account is a value whatever its length ("jd"); only a word of the report's own stays
     known = {**{k: t for k, t in extra.items() if len(k) >= 3 and k not in common},
              **{a: "account" for a in accounts if a not in common}, **_known(con, body)}
     return lines + [masker.values(line, hosts, known, firm) for line in body]
+
+
+_INLINE = re.compile(r"\*\*(.+?)\*\*")
+_DETAILS = re.compile(r"\s*<details( open)?><summary>(.*)</summary>\s*$")
+
+
+def report_markdown(body: str, ps: str) -> str:
+    """The digest's Incident report section as a document of its own: the report the app writes, sanitised as the
+    digest is (owner, 2026-12-11: publish it as a file rather than in comments). "" when the digest has none."""
+    a = body.find("\n### Incident report\n")
+    if a < 0:
+        return ""
+    b = body.find("\n### ", a + 1)
+    sec = body[a + 1:b + 1 if b >= 0 else len(body)].splitlines()[1:]
+    out = [f"# Incident report of {ps}"]
+    for line in sec:
+        if line.startswith("#### "):
+            line = "## " + line[5:]
+        elif line.startswith("##### "):
+            line = "### " + line[6:]
+        out.append(line)
+    return "\n".join(out).rstrip() + "\n"
+
+
+def _inline(text: str) -> str:
+    out = []
+    for i, p in enumerate(re.split(r"`([^`]*)`", text)):     # plain, code, plain...; a lone backtick stays text
+        out.append(f"<code>{html.escape(p, quote=False)}</code>" if i % 2 else
+                   _INLINE.sub(r"<b>\1</b>", html.escape(p, quote=False)))
+    return "".join(out)
+
+
+def report_html(md: str) -> str:
+    """The report's Markdown (report_markdown) as one HTML page with the app's style: headings, paragraphs, lists,
+    tables and the report's folded lists; every text escaped (nothing in it is markup but what the report writes)."""
+    from voyager.analyzers import incident
+    lines = md.splitlines()
+    title = lines[0][2:] if lines and lines[0].startswith("# ") else "Incident report"
+    H = ["<!DOCTYPE html>", '<html lang="en"><head><meta charset="utf-8">', f"<title>{html.escape(title)}</title>",
+         f"<style>{incident.CSS}</style></head><body>"]
+    lists, table = [], None
+
+    def close_lists(depth=0):
+        while len(lists) > depth:
+            H.append(f"</li></{lists.pop()}>")
+
+    def close_table():
+        nonlocal table
+        if table is not None:
+            H.append("</table>")
+            table = None
+    for line in lines:
+        m = re.match(r"( *)(- |\d+\. )(.*)", line)
+        if m and not line.startswith("|"):
+            close_table()
+            depth, kind = len(m.group(1)) // 3 + 1, "ul" if m.group(2) == "- " else "ol"
+            close_lists(depth)
+            if len(lists) == depth:
+                H.append("</li>")
+            else:
+                while len(lists) < depth:
+                    lists.append(kind)
+                    H.append(f"<{kind}>")
+            H.append(f"<li>{_inline(m.group(3))}")
+            continue
+        d = _DETAILS.match(line)
+        if d:
+            close_table()
+            H.append(f"<details{d.group(1) or ''}><summary>{_inline(d.group(2))}</summary>")
+            continue
+        if line.strip() == "</details>":
+            close_lists()
+            close_table()
+            H.append("</details>")
+            continue
+        if line.startswith("|"):
+            close_lists()
+            cells = [c.strip() for c in re.split(r"(?<!\\)\|", line.strip())[1:-1]]
+            if all(re.fullmatch(r"-+", c) for c in cells):
+                continue
+            tag = "th" if table is None else "td"
+            if table is None:
+                H.append("<table>")
+                table = True
+            H.append("<tr>" + "".join(f"<{tag}>{_inline(c.replace(chr(92) + '|', '|'))}</{tag}>" for c in cells)
+                     + "</tr>")
+            continue
+        if not line.strip():
+            close_table()
+            continue
+        close_lists()
+        close_table()
+        h = re.match(r"(#{1,4}) (.*)", line)
+        H.append(f"<h{len(h.group(1))}>{_inline(h.group(2))}</h{len(h.group(1))}>" if h else f"<p>{_inline(line)}</p>")
+    close_lists()
+    close_table()
+    H.append("</body></html>")
+    return "\n".join(H) + "\n"
 
 
 def _share_templates(out):

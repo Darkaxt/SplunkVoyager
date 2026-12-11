@@ -71,6 +71,15 @@ def run_incident(inv):
     return r
 
 
+
+def report_step(steps):
+    """The step that writes the report: the last one, or the one before the search of passwords found in clear (Y1),
+    which itself ends by writing the report."""
+    if steps[-1]["name"] == "Search what the report found":
+        assert "--report" in steps[-1]["argv"], steps[-1]["argv"]
+        return steps[-2]
+    return steps[-1]
+
 class NetworkInReportTest(unittest.TestCase):
     """K3, K5: a network-only investigation gets the report, its network analysis told as attack steps."""
 
@@ -167,9 +176,9 @@ class DigestTest(unittest.TestCase):
 
 
 class GraphSectionTest(unittest.TestCase):
-    """K2: the report shows the evolution graph after the timeline."""
+    """T1: the report's Timeline section opens the timeline page (each source's events over time)."""
 
-    def test_graph_section_after_timeline(self):
+    def test_timeline_section_links_the_timeline_page(self):
         with tempfile.TemporaryDirectory() as t:
             inv = Path(t) / "case"
             (inv / "entities").mkdir(parents=True)
@@ -180,11 +189,11 @@ class GraphSectionTest(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stderr)
             raw = (inv / "entities" / "incident_report.html").read_text(encoding="utf-8")
             md = (inv / "entities" / "incident_report.md").read_text(encoding="utf-8")
-        self.assertIn('<iframe srcdoc="&lt;html&gt;&lt;/html&gt;"', raw)          # the graph inside (O1)
-        self.assertLess(raw.index("<h2>Timeline</h2>"), raw.index("<h2>Evolution graph</h2>"))
-        self.assertLess(raw.index("<h2>Evolution graph</h2>"), raw.index("<h2>Steps</h2>"))
-        self.assertIn("## Evolution graph", md)
-        self.assertIn("inside the HTML report", section(md, "## Evolution graph", "## Steps"))
+        self.assertNotIn("<iframe", raw)
+        self.assertNotIn("Evolution graph", raw)
+        tl = raw[raw.index("<h2>Timeline</h2>"):raw.index("<h2>Steps</h2>")]
+        self.assertIn('<a href="graph.html" target="_blank"', tl)
+        self.assertIn("graph.html", section(md, "## Timeline", "## Steps"))
 
 
 class JobsEndWithReportTest(unittest.TestCase):
@@ -216,9 +225,9 @@ class JobsEndWithReportTest(unittest.TestCase):
         cls.wb.INV_ROOT = cls._root
         cls.tmp.cleanup()
 
-    def last_step(self, jid):
-        job = json.loads((self.d / "jobs" / jid / "job.json").read_text())
-        return job["steps"][-1]
+    def last_step(self, jid, d=None):
+        job = json.loads(((d or self.d) / "jobs" / jid / "job.json").read_text())
+        return report_step(job["steps"])
 
     def assert_report(self, step):
         self.assertEqual(step["name"], "Incident report")
@@ -245,8 +254,7 @@ class JobsEndWithReportTest(unittest.TestCase):
         (d / "network" / "network-1").mkdir(parents=True)
         jid = self.wb.delete_entities("case2")
         self.assertIsNotNone(jid)
-        job = json.loads((d / "jobs" / jid / "job.json").read_text())
-        self.assertEqual(job["steps"][-1]["argv"][1:5], ["-m", "voyager.analyzers.run", "incident", str(d)])
+        self.assertEqual(self.last_step(jid, d)["argv"][1:5], ["-m", "voyager.analyzers.run", "incident", str(d)])
 
     def test_stream_reanalysis(self):
         jd = self.d / "jobs" / "network-9"
@@ -365,7 +373,7 @@ class ReviewFixTest(unittest.TestCase):
         new = [j for j in self.jobs() if j.startswith("entities-")]
         self.assertEqual(len(new), 1)
         steps = json.loads((self.d / "jobs" / new[0] / "job.json").read_text())["steps"]
-        self.assertEqual(steps[-1]["name"], "Incident report")
+        self.assertEqual(report_step(steps)["name"], "Incident report")
 
     def test_deleting_the_last_run_with_nothing_mapped_removes_the_report(self):
         (self.d / "entities" / "case.json").unlink()

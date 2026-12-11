@@ -343,9 +343,9 @@ def get_investigation(slug):
     # O3: the page opens two files, the report and the workbook; other files stay on disk, unlinked
     inv["report"] = (ed / "incident_report.html").is_file() and "entities/incident_report.html"     # K1
     inv["workbook"] = (ed / "incident_events.xlsx").is_file() and "entities/incident_events.xlsx"
+    inv["timeline"] = (ed / "graph.html").is_file() and "entities/graph.html"                  # T1
     case = _read(ed / "case.json", {"seeds": []})
-    inv["entities"] = {"seeds": [{"value": s["value"], "earliest": s.get("earliest"), "latest": s.get("latest")}
-                                 for s in case.get("seeds", [])],
+    inv["entities"] = {"seeds": [_page_seed(s, ed) for s in case.get("seeds", [])],
                        "analyzers": [{k: v for k, v in a.items() if k != "outputs"} for a in _analyzer_list(ed)]}
     return inv
 
@@ -394,6 +394,18 @@ def _searches(d, jid):
             for m in glob.glob(g):
                 n += sum(1 for w in (_read(m, {}) or {}).get("windows", []) if w.get("state") in ("running", "downloading"))
     return n
+
+
+def _page_seed(s, ed):
+    """A mapped value as the page shows it; a credential (Y2) by its tag (what unmapping sends back), its row in
+    the report's Credentials found and its shape, never its value."""
+    out = {"value": s["value"], "earliest": s.get("earliest"), "latest": s.get("latest")}
+    if s.get("kind") == "credential":
+        from voyager import cred_seeds
+        ref = next((r.get("ref") for r in cred_seeds.found(ed) if r.get("value") == s["value"]), None)
+        out.update(value=cred_seeds.tag(s["value"]), credential=True,
+                   label=f"password {ref + ' · ' if ref else ''}{cred_seeds.label(s['value'])}")
+    return out
 
 
 def impact(slug, action, jid=None, values=None, earliest=None, latest=None):
@@ -475,7 +487,7 @@ def impact(slug, action, jid=None, values=None, earliest=None, latest=None):
                          "longer until the value that stays is searched again (its authentication events stay).")
         lines.append("Getting them back means searching Splunk again. This cannot be undone.")
         if values is not None:
-            lines.append("The values: " + ", ".join(s["value"] for s in gone))
+            lines.append("The values: " + ", ".join(_page_seed(s, ed).get("label") or s["value"] for s in gone))
         return {"title": f"Remove {len(gone)} mapped value(s) and their results?", "type": "delete", "token": "delete",
                 "label": "Remove", "lines": lines}
     if action == "reset_range":
@@ -1034,6 +1046,30 @@ def _report_step(d):
                                                 "--title", f"{title}: Incident report"]}
 
 
+def _cred_step(d, bin_min=5, group="sourcetype"):
+    """Y1: the passwords the report found in clear searched as mapped values, the graph and report written again,
+    until no new one is found. None without a Splunk instance. No value is on its command line: the search reads
+    them from the investigation's files."""
+    try:
+        build, common = _build_step(d, d.name, bin_min, group), _common_export_args(d)
+    except (ValueError, TypeError, KeyError):         # no Splunk instance configured
+        return None
+    inv = _read(d / "investigation.json", {})
+    ed = d / "entities"
+    seeds = [PY, "-m", "voyager.pivot_graph", "seeds", str(ed), f"--earliest={inv.get('earliest') or '-30d'}",
+             f"--latest={inv.get('latest') or 'now'}", "--max-events", "500000"] + common
+    return {"name": "Search what the report found",
+            "argv": [PY, "-m", "voyager.cred_seeds", str(ed), "--seeds", json.dumps(seeds),
+                     "--build", json.dumps(build["argv"]), "--report", json.dumps(_report_step(d)["argv"])],
+            "progress": [str(ed / "groups" / "*" / "stage1" / "manifest.json"),
+                         str(ed / "groups" / "*" / "raw" / "*" / "manifest.json")]}
+
+
+def _with_creds(d, steps, bin_min=5, group="sourcetype"):
+    c = _cred_step(d, bin_min, group)
+    return steps + [c] if c else steps
+
+
 def start_entities(slug, values, earliest=None, latest=None, include="", max_events=500000, bin_min=5,
                    group="sourcetype", title="", reset_range=False):
     d = inv_dir(slug)
@@ -1059,7 +1095,7 @@ def start_entities(slug, values, earliest=None, latest=None, include="", max_eve
     steps = [{"name": name, "argv": argv,
               "progress": [str(ed / sub / "*" / "stage1" / "manifest.json") for sub in ("seeds", "groups")]
                           + [str(ed / sub / "*" / "raw" / "*" / "manifest.json") for sub in ("seeds", "groups")]}]
-    steps += [_build_step(d, slug, bin_min, group), _report_step(d)]
+    steps = _with_creds(d, steps + [_build_step(d, slug, bin_min, group), _report_step(d)], bin_min, group)
     title = title.strip() or ("Map " + ", ".join(values))[:100]
     jid = _new_job(d, "entities", title, steps, lock="entities",
                    meta={"values": values, "earliest": earliest, "latest": latest})
@@ -1435,6 +1471,10 @@ def _entities_plan(d, values=None):
     ed = d / "entities"
     case = _read(ed / "case.json", {"seeds": []})
     seeds = case.get("seeds", [])
+    if values is not None and any(s.get("kind") == "credential" for s in seeds):
+        from voyager import cred_seeds                 # Y2: the page sends a credential's tag, not its value
+        values = set(values) | {s["value"] for s in seeds if s.get("kind") == "credential"
+                                and cred_seeds.tag(s["value"]) in values}
     gone = [s for s in seeds if values is None or s["value"] in values]
     stay = [s for s in seeds if s not in gone]
     dirs, kept = [], []
@@ -1462,10 +1502,13 @@ def delete_entities(slug, values=None):
     if _entities_busy(d):
         raise RuntimeError("An entity job is running: stop it first.")
     ed = d / "entities"
+    from voyager import cred_seeds
+    case, gone, stay, dirs, _ = _entities_plan(d, None if values is None else set(values))
+    cred_seeds.dismiss(ed, [s["value"] for s in gone if s.get("kind") == "credential" or s.get("expanded")])
+    # (a password or an entity the report expanded to, Z3: not searched again)
     if values is None:
         shutil.rmtree(ed, ignore_errors=True)
         return _report_job(d)
-    case, gone, stay, dirs, _ = _entities_plan(d, set(values))
     from voyager import mapper_store
     for p in dirs:
         shutil.rmtree(p, ignore_errors=True)
@@ -1490,7 +1533,7 @@ def _report_job(d, meta=None):
     if not _has_report_input(d):
         _drop_report(d)                     # nothing left to tell: no report of what is gone
         return None
-    jid = _new_job(d, "entities", "Incident report", [_report_step(d)], lock="entities", meta=meta)
+    jid = _new_job(d, "entities", "Incident report", _with_creds(d, [_report_step(d)]), lock="entities", meta=meta)
     _spawn(d / "jobs" / jid)
     return jid
 
@@ -1509,26 +1552,32 @@ def refresh_report(slug):
     there is nothing to tell, not while an entities job is queued or running (it writes the report as it ends), and
     once per report format: a job already queued for this format, finished or failed, is not queued again. Returns
     the job id, or None."""
+    from voyager import cred_seeds
     from voyager.analyzers import incident
     d = inv_dir(slug)
     if not _has_report_input(d):
         return None
+    current = False
     try:
         with open(d / "entities" / "incident_report.html", encoding="utf-8", errors="replace") as fh:
             m = _STAMP.search(fh.read(4096))
-        if m and int(m.group(1)) >= incident.REPORT_VERSION:
-            return None
+        current = bool(m and int(m.group(1)) >= incident.REPORT_VERSION)
     except FileNotFoundError:
         pass
+    # Y1: a password in clear not searched yet (a network run found it, or a search stopped) is searched once
+    pend = sorted(cred_seeds.tag(v) for v in cred_seeds.pending_all(d / "entities"))      # Z3: and expansions
+    if current and (not pend or _cred_step(d) is None):
+        return None
     jobs = d / "jobs"
     for jd in (sorted(p for p in jobs.iterdir() if p.is_dir()) if jobs.is_dir() else ()):
         job = _read(jd / "job.json", {}) or {}
-        if (job.get("meta") or {}).get("report") == incident.REPORT_VERSION:
+        meta = job.get("meta") or {}
+        if (current or meta.get("report") == incident.REPORT_VERSION) and meta.get("creds", []) == pend:
             return None
         if job.get("lock") == "entities" and job.get("status") in ("queued", "running", "waiting") and \
                 job_status(d, jd.name, tail=0)["status"] in ("queued", "running", "waiting"):
             return None
-    return _report_job(d, meta={"report": incident.REPORT_VERSION})
+    return _report_job(d, meta={"report": incident.REPORT_VERSION, "creds": pend})
 
 
 def _drop_report(d):
@@ -1543,7 +1592,8 @@ def rebuild_graph(slug, bin_min=5, group="sourcetype"):
     d = inv_dir(slug)
     if not (d / "entities" / "case.json").is_file():
         raise ValueError("no entity searches yet")
-    jid = _new_job(d, "entities", "Redraw graph and report", [_build_step(d, slug, bin_min, group), _report_step(d)],
+    jid = _new_job(d, "entities", "Redraw graph and report",
+                   _with_creds(d, [_build_step(d, slug, bin_min, group), _report_step(d)], bin_min, group),
                    lock="entities")
     _spawn(d / "jobs" / jid)
     return jid
