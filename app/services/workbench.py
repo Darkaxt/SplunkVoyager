@@ -669,6 +669,7 @@ def delete_job(slug, jid):
         shutil.rmtree(j, ignore_errors=True)
     if st["kind"] == "network":
         shutil.rmtree(d / "network" / jid, ignore_errors=True)
+        _report_job(d)                      # K1: the report no longer tells the removed run
 
 
 _BOOT = f"{os.getpid()}-{time.time_ns()}"     # a restarted (or updated) server never answers 304 to an old tag
@@ -1492,11 +1493,21 @@ def delete_entities(slug, values=None):
 def _report_job(d):
     """K1: the report written again on its own, when nothing else is rebuilt; only when there is something left to
     tell (mapped values or a network run)."""
-    if not (d / "entities" / "case.json").is_file() and not any((d / "network").glob("*")):
+    seeds = _read(d / "entities" / "case.json", {}).get("seeds")
+    if not seeds and not any(p.is_dir() for p in (d / "network").glob("*")):
+        _drop_report(d)                     # nothing left to tell: no report of what is gone
         return None
     jid = _new_job(d, "entities", "Incident report", [_report_step(d)], lock="entities")
     _spawn(d / "jobs" / jid)
     return jid
+
+
+def _drop_report(d):
+    from voyager import analyzers as an
+    inc = an.installed().get("incident")
+    for f in (inc.outputs if inc else ()):
+        if Path(f).name == f:
+            (d / "entities" / f).unlink(missing_ok=True)
 
 
 def rebuild_graph(slug, bin_min=5, group="sourcetype"):

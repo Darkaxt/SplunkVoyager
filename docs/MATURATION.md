@@ -2055,3 +2055,19 @@ reader opens the attack map to see which value.
 Ruling: a network job resumed from an older layout (its last step "Attack map"), and an old stream-only job without a
 Payload analysis step, end without the report step. Cost if wrong: the report is written by the next job instead.
 Ruling: "Redraw graph and report" replaces the "Rebuild graph" job title. Cost if wrong: none.
+- Full suite before review: 899 passed, 1 failed, 1 error: removing the last mapped value queued a report job for an
+  investigation with nothing left (it blocked the next removal and, unmocked, started a real job). Fixed with tests
+  seen failing first (`ReviewFixTest` in `tests/test_single_report.py`): a report job is queued only while values are
+  mapped or a network run remains, otherwise the report files are removed
+  (`test_removing_the_last_value_alone_queues_nothing`).
+- Whole-branch review (fresh reviewer): no critical. Fixed with tests seen failing first: deleting a network run left
+  the report telling it, now the report is written again or removed
+  (`test_deleting_a_network_run_rewrites_the_report`, `test_deleting_the_last_run_with_nothing_mapped_removes_the_report`);
+  one unreadable attack store failed the whole report, now its run is left out and the job log says so
+  (`test_an_unreadable_store_skips_its_run`); report files were written through one fixed temporary name, so a network
+  job's report step and an entities job could clobber each other, now each process has its own
+  (`test_writers_do_not_share_a_temporary_file`).
+  Ruling: a step's source addresses and sites are listed in full, not capped (owner: no numeric caps, every item
+  reachable). Cost if wrong: a distributed scan makes a long Indicators table and timeline cell.
+  Deferred minors: a run with only a legacy findings.json has no credentials step; the report period ignores network
+  steps outside the mapped values' period.

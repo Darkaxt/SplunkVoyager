@@ -13,6 +13,7 @@ a shared host ("then, on the same host"), or time alone ("followed").
 """
 import bisect
 import html
+import os
 import re
 from datetime import datetime, timezone
 from pathlib import Path
@@ -1151,7 +1152,7 @@ def render_html(title, res, model):
 
 
 def _write(path, text):
-    tmp = path.with_name(path.name + ".tmp")
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")         # concurrent writers never share it
     tmp.write_text(text, encoding="utf-8", newline="\n")
     tmp.replace(path)
 

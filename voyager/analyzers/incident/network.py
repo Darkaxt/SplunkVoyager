@@ -7,6 +7,7 @@ URLs are one step of their own, their values masked.
 """
 import json
 import sqlite3
+import sys
 from pathlib import Path
 
 STAGES = ("probing", "enumeration", "extraction", "exploitation")
@@ -63,7 +64,11 @@ def findings(inv):
         source = f"network analysis · {title}"
         base = {"idx": "network", "st": jid, "value": "", "hits": [], "source": source, "map": jid}
         if (nd / "attack.db").is_file():
-            out += _store_findings(nd / "attack.db", base, incident)
+            try:
+                out += _store_findings(nd / "attack.db", base, incident)
+            except (sqlite3.Error, OSError) as e:       # one unreadable store must not sink the whole report
+                print(f"network run {jid}: its attack store cannot be read ({e}); its steps are left out",
+                      file=sys.stderr)
         out += _cred_findings(nd, base)
     for i, f in enumerate(out, 1):
         f["id"] = f"n{i}"

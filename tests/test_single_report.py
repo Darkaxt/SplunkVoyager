@@ -325,5 +325,73 @@ class PageTest(unittest.TestCase):
         self.assertIn("$('#em-bin').onchange", js)
 
 
+class ReviewFixTest(unittest.TestCase):
+    """Release 13 review: nothing left means no report job; deleting a run rewrites the report; one unreadable store
+    does not sink the report; concurrent writers do not share a temporary file."""
+
+    def setUp(self):
+        from app.services import workbench as wb
+        self.wb = wb
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name) / "investigations"
+        for p in (mock.patch.object(wb, "INV_ROOT", root), mock.patch.object(wb, "_spawn", lambda jd: None),
+                  mock.patch.object(wb, "_instance", lambda d: None)):
+            p.start()
+            self.addCleanup(p.stop)
+        self.d = root / "case"
+        (self.d / "jobs").mkdir(parents=True)
+        (self.d / "entities").mkdir()
+        (self.d / "entities" / "case.json").write_text(json.dumps({"seeds": [{"value": "203.0.113.9"}]}))
+        (self.d / "investigation.json").write_text(json.dumps({"slug": "case", "name": "Case"}))
+
+    def jobs(self):
+        return sorted(p.name for p in (self.d / "jobs").iterdir())
+
+    def test_removing_the_last_value_alone_queues_nothing(self):
+        self.assertIsNone(self.wb.delete_entities("case", ["203.0.113.9"]))
+        self.assertEqual(self.jobs(), [])
+
+    def test_removing_everything_alone_queues_nothing(self):
+        self.assertIsNone(self.wb.delete_entities("case"))
+        self.assertEqual(self.jobs(), [])
+
+    def test_deleting_a_network_run_rewrites_the_report(self):
+        make_network(self.d)
+        self.wb._modify_job(self.d / "jobs" / "network-1", lambda j: j.update(status="done"))
+        self.wb.delete_job("case", "network-1")
+        new = [j for j in self.jobs() if j.startswith("entities-")]
+        self.assertEqual(len(new), 1)
+        steps = json.loads((self.d / "jobs" / new[0] / "job.json").read_text())["steps"]
+        self.assertEqual(steps[-1]["name"], "Incident report")
+
+    def test_deleting_the_last_run_with_nothing_mapped_removes_the_report(self):
+        (self.d / "entities" / "case.json").unlink()
+        make_network(self.d)
+        self.wb._modify_job(self.d / "jobs" / "network-1", lambda j: j.update(status="done"))
+        (self.d / "entities" / "incident_report.html").write_text("old")
+        self.wb.delete_job("case", "network-1")
+        self.assertEqual(self.jobs(), [])
+        self.assertFalse((self.d / "entities" / "incident_report.html").exists())
+
+    def test_an_unreadable_store_skips_its_run(self):
+        from voyager.analyzers.incident import network
+        make_network(self.d, "network-1")
+        make_network(self.d, "network-2")
+        (self.d / "network" / "network-1" / "attack.db").write_bytes(b"not a database" * 100)
+        got = network.findings(self.d)
+        self.assertTrue(any(f["st"] == "network-2" and f["rule"] != "net.creds" for f in got))
+        self.assertFalse(any(f["st"] == "network-1" and f["rule"] != "net.creds" for f in got))
+
+    def test_writers_do_not_share_a_temporary_file(self):
+        from voyager.analyzers import incident
+        p = Path(self.tmp.name) / "r.html"
+        (Path(self.tmp.name) / "r.html.tmp").mkdir()          # another writer's fixed temporary name, in the way
+        incident._write(p, "x")
+        self.assertEqual(p.read_text(encoding="utf-8"), "x")
+        self.assertEqual(sorted(q.name for q in Path(self.tmp.name).iterdir()), ["investigations", "r.html",
+                                                                                 "r.html.tmp"])
+
+
 if __name__ == "__main__":
     unittest.main()
