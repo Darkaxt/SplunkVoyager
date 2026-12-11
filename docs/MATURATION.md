@@ -2071,3 +2071,5 @@ Ruling: "Redraw graph and report" replaces the "Rebuild graph" job title. Cost i
   reachable). Cost if wrong: a distributed scan makes a long Indicators table and timeline cell.
   Deferred minors: a run with only a legacy findings.json has no credentials step; the report period ignores network
   steps outside the mapped values' period.
+- Final full suite: 905 passed, 1 failed: the families cost budget (a timing test, 69 against 60 under the suite's
+  load; this release does not touch the families); it passed alone right after, and in the first full run.
