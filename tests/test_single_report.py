@@ -180,11 +180,11 @@ class GraphSectionTest(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stderr)
             raw = (inv / "entities" / "incident_report.html").read_text(encoding="utf-8")
             md = (inv / "entities" / "incident_report.md").read_text(encoding="utf-8")
-        self.assertIn('<iframe src="graph.html"', raw)
+        self.assertIn('<iframe srcdoc="&lt;html&gt;&lt;/html&gt;"', raw)          # the graph inside (O1)
         self.assertLess(raw.index("<h2>Timeline</h2>"), raw.index("<h2>Evolution graph</h2>"))
         self.assertLess(raw.index("<h2>Evolution graph</h2>"), raw.index("<h2>Steps</h2>"))
         self.assertIn("## Evolution graph", md)
-        self.assertIn("graph.html", section(md, "## Evolution graph", "## Steps"))
+        self.assertIn("inside the HTML report", section(md, "## Evolution graph", "## Steps"))
 
 
 class JobsEndWithReportTest(unittest.TestCase):

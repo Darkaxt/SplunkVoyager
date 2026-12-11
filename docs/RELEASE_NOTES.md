@@ -1,5 +1,16 @@
 # Release notes
 
+## Release 13.2 (2026-12-11): one Report, one Workbook
+
+- **Two things to open**: the investigation page offers the **Report** and the **Workbook**, next to the Graph tool
+  and each network run's attack map. The graph page, the entity list, the anomalies and authentication reports and
+  workbooks, and a network run's own report are no longer linked; files earlier releases wrote stay on disk.
+- **The Report is one file**: the evolution graph is inside it, not a separate graph.html beside it.
+- **The Workbook is one file**: besides findings, events, anomalous windows and logon events, it holds every entity
+  of the mapped values (the Entities sheet, every value whole) and every network run's findings: attack sources,
+  callbacks, targets and credentials (masked; their values are in the report's Credentials found).
+- Opening an investigation rewrites its report and workbook once in the new format.
+
 ## Release 13.1 (2026-12-11): credentials the reader can check
 
 - **Credentials found**: a new report section lists every credential value the detections' events hold, as found
