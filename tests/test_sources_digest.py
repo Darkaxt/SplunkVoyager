@@ -160,6 +160,17 @@ class WithholdTest(unittest.TestCase):
         self.assertIn("2 lines withheld (incident report, samples)", out[-1])
 
 
+class FirmTest(unittest.TestCase):
+    def test_a_prose_word_is_never_an_account(self):
+        # field digest, 2026-12-11: "is {ACCOUNT_95} probable entry point", "Changes in {ACCOUNT_95} period": a
+        # credential row's account read as "the" replaced the word everywhere
+        firm = digest._firm([{"account": "the"}, {"account": "CORP\\jdoe"}, {"account": ""}], {"the", "corp"})
+        self.assertNotIn("the", firm)
+        self.assertEqual(firm.get("corp\\jdoe"), "account")
+        self.assertEqual(firm.get("jdoe"), "account")
+        self.assertNotIn("corp", firm)
+
+
 class MaskerTest(unittest.TestCase):
     """Release 10.2 (field digest of 12 MB): a short value was replaced inside every longer word and inside encoded
     payloads, 1,842 placeholders in one line, so near-identical events no longer grouped."""

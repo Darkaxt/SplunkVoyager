@@ -93,7 +93,15 @@ def build(res, model, keys):
         if best is not None:
             i["link"] = {"to": best[0], "via": best[1]}
             best[0]["led"].append(i)
-    return {"items": items, "baseline": baseline, "first": first}
+    # Z4 (field digest, 2026-12-11): the scenario starts at its first linked item; a change or step before it that
+    # shares no entity with anything is baseline, never how it started. Without any link, time order stands.
+    start = next((j for j, i in enumerate(items) if i["link"] or i["led"]), 0)
+    baseline += [i["obj"] for i in items[:start]]
+    items = items[start:]
+    baseline.sort(key=lambda s: (s["f"]["t0"], s["f"]["source"]))
+    for n, i in enumerate(items, 1):
+        i["n"] = n
+    return {"items": items, "baseline": baseline, "first": items[0]["t"] if start else first}
 
 
 EXPAND_TYPES = ("ip", "host", "domain", "email")
@@ -167,8 +175,8 @@ def baseline_text(st, ref, when):
         return None
     parts = [f"{s['f']['source']}: {s['f']['title']} ({ref(s)}, {s['f']['count']:,} events from {when(s['f']['t0'])} "
              f"to {when(s['f']['t1'])})" for s in st["baseline"]]
-    return (f"Baseline, present before the first change ({when(st['first'])}) and sharing no entity with what "
-            f"follows: " + "; ".join(parts) + ".")
+    return (f"Baseline, present before the scenario began ({when(st['first'])}) and sharing no entity with it: "
+            + "; ".join(parts) + ".")
 
 
 OLD_PULL = ("the kinds of its events were not counted: the investigation was pulled before they were (Release 14); "

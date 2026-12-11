@@ -358,6 +358,19 @@ def _known(con, lines):
     return known
 
 
+def _firm(creds, common):
+    """L5: {low: "account"} for each account named with a credential, a value wherever it stands, its domain and
+    name parts too; never a word of the report's prose (field digest, 2026-12-11: an account read as "the" replaced
+    the word everywhere)."""
+    firm = {}
+    for r in creds:
+        a = (r.get("account") or "").lower()
+        if a and a not in common:
+            firm[a] = "account"
+            firm.update({p: "account" for p in re.split(r"[\\/@:]", a) if len(p) >= 2 and p not in common})
+    return firm
+
+
 def _incident(ed, res, masker, src_name, base, con):
     """Release 11.3 (owner: feed the generated report back, sanitised, to judge how it reads): the incident report
     as the app writes it, its sources as pseudonyms, the entity map's values, its hosts and anything else that
@@ -384,13 +397,9 @@ def _incident(ed, res, masker, src_name, base, con):
     # Release 12: the logons' hosts and accounts, and every value an anomalous window names, as placeholders too
     hosts |= {r[1] for r in res["logons"]["rows"] if r[1]} | set(res["logons"].get("src_hosts") or ())
     accounts = {r[0].lower() for r in res["logons"]["rows"] if r[0]}
-    # L5: an account named with a credential is a value wherever it stands, its domain and name parts too
-    firm = {}
-    for r in model.get("creds") or []:
-        a = r["account"].lower()
-        if a:
-            firm[a] = "account"
-            firm.update({p: "account" for p in re.split(r"[\\/@:]", a) if len(p) >= 2})
+    from voyager.sources.shape import STOPWORDS, keywords
+    common = keywords() | STOPWORDS | _report_words()    # a word, not a value (as _known)
+    firm = _firm(model.get("creds") or [], common)
     extra = {}
     for c in (res.get("windows") or {}).values():
         extra.update({v["value"].lower(): v["typ"] for v in c["drivers"]})
@@ -409,8 +418,6 @@ def _incident(ed, res, masker, src_name, base, con):
         for lab in sorted(labels, key=len, reverse=True):
             line = line.replace(lab, labels[lab])
         body.append(_WHEN.sub(offset, line))
-    from voyager.sources.shape import STOPWORDS, keywords
-    common = keywords() | STOPWORDS | _report_words()    # a word, not a value (as _known)
     # a logon's account is a value whatever its length ("jd"); only a word of the report's own stays
     known = {**{k: t for k, t in extra.items() if len(k) >= 3 and k not in common},
              **{a: "account" for a in accounts if a not in common}, **_known(con, body)}
