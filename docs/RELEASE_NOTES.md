@@ -1,5 +1,11 @@
 # Release notes
 
+## Release 11.26 (2026-12-11): security findings in the OCSF schema
+
+- **Findings in the OCSF schema read as application records (app parser v5)**: the severity id is the level
+  (Informational INFO ... Critical CRITICAL), the finding class the component and the finding's title the message when
+  it has none. Such a findings export was read by no family.
+
 ## Release 11.25 (2026-12-11): application request records read as access
 
 - **An application's per-request JSON record reads as access (http parser v3)**: its request path ("path") is the
