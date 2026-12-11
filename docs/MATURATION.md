@@ -1903,3 +1903,16 @@ wrong: a source with irregular but legitimate pauses (maintenance) reads as a re
 Ruling: a busy window is the hours covered by 24-hour windows with at least 12 active hours, trimmed to active
 hours, with the rest of the period at most a third as active. Cost if wrong: a slow ramp below half the hours is
 not told.
+
+### Release 11.24 evidence (2026-12-11)
+
+Field digest 23 (shapes issue 153, on 11.23) showed the new change kinds ("1 came back after a silence") and a
+secret joined to the account in a username field, unmasked (redacted from the comment). The owner asked for events
+in the context of their source: a credential in clear is not the same depending on where it was disclosed; the
+digest's line merged an account's password seen on command lines and in request bodies into one host list.
+- `test_a_secret_joined_to_the_account_in_a_user_field_is_masked` (RED: secret kept; GREEN).
+- `test_credentials_are_told_by_where_they_were_disclosed` (RED: one merged list; GREEN).
+Ruling: the disclosure is read from the record's shape (process, request URL, request body, log), not the source's
+name or family, which are pseudonyms or untrusted. Cost if wrong: a log that records a request in free text reads as
+a log record. Ruling: a user field value "a:b" masks b. Cost if wrong: a user field holding a URL or a
+domain:account pair loses its tail in the evidence.
