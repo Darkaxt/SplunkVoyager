@@ -288,3 +288,92 @@ def _parts(z, names):
                '<xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/></cellXfs>'
                '<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>'
                '</styleSheet>')
+
+
+_NS = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+_LONG_NOTE = re.compile(r" … \[continues whole in sheet '" + re.escape(LONG_SHEET) + r"', value (L\d+)\]$")
+
+
+def _col_index(ref):
+    n = 0
+    for ch in ref:
+        if not ch.isalpha():
+            break
+        n = n * 26 + ord(ch.upper()) - 64
+    return n - 1
+
+
+def _stream_sheet(z, idx):
+    """The rows of worksheet idx of a Voyager workbook as stored (escaped text, typed numbers), one at a time."""
+    from xml.etree.ElementTree import iterparse
+    with z.open(f"xl/worksheets/sheet{idx}.xml") as fh:
+        parent = None
+        for ev, el in iterparse(fh, events=("start", "end")):
+            if ev == "start":
+                if el.tag == _NS + "sheetData":
+                    parent = el                 # each row read is removed from it, so memory stays flat
+                continue
+            if el.tag != _NS + "row":
+                continue
+            row = []
+            for c in el.iter(_NS + "c"):
+                i = _col_index(c.get("r", ""))
+                while len(row) < i:
+                    row.append("")
+                t = c.get("t")
+                if t == "inlineStr":
+                    row.append("".join(x.text or "" for x in c.iter(_NS + "t")))
+                else:
+                    v = c.findtext(_NS + "v")
+                    if v is None:
+                        row.append("")
+                    elif t == "b":
+                        row.append(v == "1")
+                    elif t in ("s", "str"):
+                        row.append(v)
+                    else:
+                        row.append(int(v) if re.fullmatch(r"-?\d+", v) else float(v))
+            el.clear()
+            if parent is not None:
+                parent.remove(el)
+            yield row
+
+
+def read_rows(path, name):
+    """The rows of a sheet a Voyager workbook holds, header first, as write_xlsx was given them: text unescaped,
+    long values whole again, a sheet continued in "<name> (2)", ... read on. Streamed; nothing when there is no
+    such sheet."""
+    with zipfile.ZipFile(path) as z:
+        names = re.findall(r'<sheet name="([^"]*)"', z.read("xl/workbook.xml").decode("utf-8"))
+        names = [unescape(n.replace("&quot;", '"').replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&"))
+                 for n in names]
+        if name not in names:
+            return
+        parts = [names.index(name) + 1]
+        while parts[-1] < len(names):              # the continuations follow it, named as _sheet names them
+            k = len(parts) + 1
+            if names[parts[-1]] != f"{_BAD_NAME.sub('_', name)[:31 - len(f' ({k})')]} ({k})":
+                break
+            parts.append(parts[-1] + 1)
+        longs = None
+        if LONG_SHEET in names:
+            longs = {}
+            for r in _stream_sheet(z, names.index(LONG_SHEET) + 1):
+                if len(r) >= 3 and r[0] != "value":
+                    longs.setdefault(r[0], []).append(r[2])
+        width = None
+        for k, idx in enumerate(parts):
+            for j, row in enumerate(_stream_sheet(z, idx)):
+                if j == 0:
+                    if k:
+                        continue                  # a continued sheet repeats the header
+                    width = len(row)
+                row = row + [""] * (width - len(row)) if width and len(row) < width else row
+                out = []
+                for v in row:
+                    if isinstance(v, str):
+                        m = longs is not None and _LONG_NOTE.search(v)
+                        out.append(unescape("".join(longs[m.group(1)]) if m and m.group(1) in longs else v))
+                    else:
+                        out.append(v)
+                yield out

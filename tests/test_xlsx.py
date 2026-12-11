@@ -150,18 +150,15 @@ class InvestigationFilesTest(unittest.TestCase):
         cls.tmp.cleanup()
 
     def test_links(self):
-        e = self.wb.get_investigation("new")["entities"]
-        self.assertEqual((e["xlsx"], e["auth_xlsx"]), ("entities/graph_entities.xlsx", "entities/auth_events.xlsx"))
-        self.assertFalse(e["csv"] or e["auth_csv"])
-        e = self.wb.get_investigation("old")["entities"]
-        self.assertEqual((e["csv"], e["auth_csv"]), ("entities/graph_entities.csv", "entities/auth_events.csv"))
-        self.assertFalse(e["xlsx"] or e["auth_xlsx"])
-        js = (ROOT / "app" / "static" / "js" / "workbench.js").read_text(encoding="utf-8")
-        self.assertIn("All entities (Excel)", js)
+        # Release 13.2 (O3): the page links one workbook; the graph's and the auth analyzer's lists, new or older,
+        # stay on disk unlinked (the entity list is the workbook's Entities sheet)
+        for slug in ("new", "old"):
+            e = self.wb.get_investigation(slug)["entities"]
+            for k in ("xlsx", "auth_xlsx", "csv", "auth_csv"):
+                self.assertNotIn(k, e)
         labels = {o["file"]: o["label"] for a in self.wb.analyzers("new") if a["name"] == "incident"
                   for o in a["outputs"]}
         self.assertEqual(labels["incident_events.xlsx"], "Incident events (Excel)")  # the plugin's link text (P3)
-        self.assertIn("o.label", js)
 
     def test_route_serves_workbooks(self):
         r = self.c.get("/inv/new/files/entities/auth_events.xlsx")

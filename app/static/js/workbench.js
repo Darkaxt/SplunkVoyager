@@ -399,7 +399,7 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
     const cnt = (total, hidTotal, all) => `${total.toLocaleString()}${total > TOP && !all ? `, top ${TOP} shown` : ''}${hidTotal ? ` · ${hidTotal.toLocaleString()} hidden` : ''}`;
     function findingsHtml(inv) {
       const mapped = new Set((inv.entities.seeds || []).map(s => s.value.toLowerCase()));
-      const runs = inv.network.filter(n => n.findings || n.report);
+      const runs = inv.network.filter(n => n.findings || n.map || n.map_url);
       if (!runs.length) return `<div class="empty">${inv.network.length ? 'Waiting for the network analysis to finish.' : 'Run a network analysis to see attack sources and callbacks here.'}</div>`;
       return runs.map(n => {
         const f = n.findings || {};
@@ -507,16 +507,12 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
       let h = e.seeds.length ? e.seeds.map(s => `<span class="pill mono" title="searched ${esc(s.earliest)} → ${esc(s.latest || 'now')}">${esc(s.value)}
         <span class="muted">${esc(s.earliest)} → ${esc(s.latest || 'now')}</span>
         <button class="x" data-unmap="${esc(s.value)}" title="Remove this value and its Splunk results">×</button></span>`).join('') : '<div class="empty">Nothing yet.</div>';
-      // every output an installed analyzer wrote, plus an older investigation's auth list (U1)
-      const outs = (e.analyzers || []).flatMap(a => (a.outputs || []).filter(o => o.href).map(o =>
-        `<a class="b" ${o.file.endsWith('.html') ? 'target="_blank" ' : ''}href="/inv/${slug}/files/${esc(o.href)}">${esc(o.label || `${a.title}: ${o.file}`)}</a>`));
-      if (e.auth_csv && !e.auth_xlsx) outs.push(`<a class="b" href="/inv/${slug}/files/${esc(e.auth_csv)}">Auth events (CSV)</a>`);
-      if (e.graph || outs.length) h += `<div class="actions" style="margin-top:6px">${e.graph ? `<a class="b" target="_blank" href="/inv/${slug}/files/${esc(e.graph)}">Open graph</a>` : ''}
-        ${e.xlsx ? `<a class="b" href="/inv/${slug}/files/${esc(e.xlsx)}">All entities (Excel)</a>` : e.csv ? `<a class="b" href="/inv/${slug}/files/${esc(e.csv)}">All entities (CSV)</a>` : ''}
-        ${outs.join(' ')}</div>`;
+      // O3: what the page opens is the toolbar's Report and Workbook (and each run's attack map)
       mappedCount = e.seeds.length;
-      const rep = $('#inv-report');
-      if (rep) { rep.hidden = !inv.report; if (inv.report) rep.href = `/inv/${slug}/files/${inv.report}`; }
+      for (const [id, file] of [['#inv-report', inv.report], ['#inv-workbook', inv.workbook]]) {
+        const a = $(id);
+        if (a) { a.hidden = !file; if (file) a.href = `/inv/${slug}/files/${file}`; }
+      }
       document.querySelectorAll('#em-analyzers [data-analyzer]').forEach(b => { b.disabled = !e.seeds.length; });
       $('#em-structure').disabled = !e.seeds.length;
       $('#em-clear').disabled = !e.seeds.length;

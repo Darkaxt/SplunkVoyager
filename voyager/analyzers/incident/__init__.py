@@ -12,9 +12,12 @@ Links are inferred, and say on what: a shared indicator other than the investiga
 a shared host ("then, on the same host"), or time alone ("followed").
 """
 import bisect
+import itertools
 import html
 import os
 import re
+import sys
+import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -62,7 +65,7 @@ RULE_PHASE = {"web.sqli": "access", "web.traversal": "access", "web.xss": "acces
 ENTRY = ("probing", "valid", "access", "execution", "persistence")
 # the report's format: raised when a release changes what the report says, so opening an investigation writes its
 # report again once (L6); not the app version, so an unrelated update rewrites nothing
-REPORT_VERSION = 2                       # Release 13.1: credentials the reader can check
+REPORT_VERSION = 3                       # Release 13.2: one output (the graph inside, one workbook)
 SEV_ORDER = {"high": 0, "medium": 1, "low": 2}
 
 _KEY = re.compile(r"(-----BEGIN [A-Z ]*PRIVATE KEY-{0,5})(.*?)(-----END [A-Z ]*PRIVATE KEY-----|$)", re.S)
@@ -1047,8 +1050,8 @@ def _has_map(s):
     return bool(s["f"].get("map")) and s["f"]["rule"] != "net.creds"
 
 
-GRAPH_NOTE = ("the evolution graph of the mapped values: their events over time, per source (graph.html, beside "
-              "this report)")
+GRAPH_NOTE = ("the evolution graph of the mapped values: their events over time, per source (inside the HTML "
+              "report)")
 
 
 def _context_detail(f):
@@ -1189,10 +1192,9 @@ def render_html(title, res, model):
         H.append("</table>")
     else:
         H.append("<p>No attack steps and no anomalous activity.</p>")
-    if res.get("graph"):
-        H += ["<h2>Evolution graph</h2>", f"<p>{_e(GRAPH_NOTE[0].upper() + GRAPH_NOTE[1:])}: "
-              '<a href="graph.html" target="_blank">open it on its own</a>.</p>',
-              '<iframe src="graph.html" title="Evolution graph" class="graph"></iframe>']
+    if res.get("graph"):                    # O1: the graph page inside the report, so the report is one file
+        H += ["<h2>Evolution graph</h2>", "<p>The evolution graph of the mapped values: their events over time, "
+              "per source.</p>", f'<iframe srcdoc="{_e(res["graph"])}" title="Evolution graph" class="graph"></iframe>']
     H.append("<h2>Steps</h2>")
     for s in model["steps"]:
         f = s["f"]
@@ -1342,7 +1344,8 @@ def prepare(ed, res=None):
     ed = Path(ed)
     res = dict(res or detect.analyse(ed))
     res["findings"] = list(res["findings"]) + network.findings(ed.parent)      # K3: the network analysis runs
-    res["graph"] = (ed / "graph.html").is_file()                               # K2
+    g = ed / "graph.html"                                                      # K2, O1: its page, inlined
+    res["graph"] = g.read_text(encoding="utf-8", errors="replace") if g.is_file() else ""
     p0, p1 = (res.get("period") or [None, None])[:2]
     if p0 is None:                                  # no mapped values: the period the network runs cover (K5)
         ts = [t for f in res["findings"] for t in (f["t0"], f["t1"]) if t is not None]
@@ -1383,17 +1386,47 @@ def _window_rows(res, wins):
                    "yes" if v["driver"] else "no"]
 
 
+def _entity_rows(ed, xlsx):
+    """The graph's entity list, header first: its workbook, or an older investigation's CSV (U1)."""
+    import csv
+    book, old = ed / "graph_entities.xlsx", ed / "graph_entities.csv"
+    if book.is_file():
+        try:
+            rows = xlsx.read_rows(book, "Entities")
+            head = next(rows, None)
+        except (OSError, ValueError, KeyError, SyntaxError, zipfile.BadZipFile) as e:   # SyntaxError: ParseError
+            print(f"the graph's entity list cannot be read ({e}); the Entities sheet is left empty", file=sys.stderr)
+            return iter(())
+        return itertools.chain([head], rows) if head is not None else iter(())
+    if old.is_file():
+        def from_csv():
+            with open(old, encoding="utf-8", newline="") as fh:
+                yield from csv.reader(fh)
+        return from_csv()
+    return iter(())
+
+
+ENTITY_COLS = ["type", "value", "events", "first_utc", "last_utc", "infrastructure", "in_graph", "sources"]
+
+
 def write_workbook(path, res, wins, ed):
     """J2: one workbook: every finding, every matched event, every value of every anomalous window, every
-    authentication event (streamed from the auth analyzer's store of the entities folder ed)."""
+    authentication event (streamed from the auth analyzer's store of the entities folder ed); O2: every entity of
+    the graph's list and every network run's findings."""
     from voyager.analyzers.auth import store
     from voyager.analyzers.anomalies import report as an_report
     from voyager.analyzers.auth import report as auth_report
+    from voyager import xlsx
     from voyager.xlsx import write_xlsx
+    from voyager.analyzers.incident import network
+    rows = _entity_rows(ed, xlsx)
     write_xlsx(path, [("Findings", an_report.FINDING_COLS, an_report._finding_rows(res["findings"])),
                       ("Events", an_report.EVENT_COLS, an_report._event_rows(res)),
                       ("Anomalous windows", WINDOW_COLS, _window_rows(res, wins)),
-                      ("Logon events", auth_report.EVENT_COLS, (auth_report.event_row(e) for e in store.events(ed)))])
+                      ("Logon events", auth_report.EVENT_COLS, (auth_report.event_row(e) for e in store.events(ed))),
+                      # O2: the graph's entity list (header and rows as the graph wrote them) and the network runs
+                      ("Entities", next(rows, ENTITY_COLS), rows),
+                      ("Network findings", network.FINDING_COLS, network.finding_rows(ed.parent))])
 
 
 def write_facts(out, res, lg):
