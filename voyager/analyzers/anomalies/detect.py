@@ -30,6 +30,7 @@ MIN_ACTIVE = 0.5
 NEW_LEAD = 86400
 NEW_SHARE = 0.10
 CROSS = 900                     # seconds around an IDS alert for the cross-check
+EPISODE_GAP = 6 * 3600          # hits of a rule (or events of a change) more than 6 hours apart are separate episodes
 SEV_ORDER = {"high": 0, "medium": 1, "low": 2}
 
 SPIKE_CRITERION = (f"an hour (adjacent hours merged) with at least {{min_n}}, at least {RATIO} times the median hour "
@@ -86,6 +87,37 @@ BACK_CRITERION = ("a source already seen at the period's start falls silent betw
 BUSY_CRITERION = (f"a source already seen at the period's start has events in at least half the hours of every "
                   f"{MIN_HIST} hours across a window of at least {MIN_HIST} hours, while the rest of the period (at "
                   f"least {MIN_HIST} hours) has a share of active hours at most a third of the window's")
+
+
+def episodes(timed):
+    """[(t, i)] -> [[i]]: the hits of one rule split where EPISODE_GAP passes without one, in time order. Hits with no
+    time go with the first episode. A rule seen weeks apart is two things that happened, not one."""
+    when = sorted((t, i) for t, i in timed if t is not None)
+    out, last = [], None
+    for t, i in when:
+        if out and t - last <= EPISODE_GAP:
+            out[-1].append(i)
+        else:
+            out.append([i])
+        last = t
+    loose = [i for t, i in timed if t is None]
+    if loose:
+        if out:
+            out[0] = sorted(out[0] + loose)
+        else:
+            out.append(loose)
+    return out
+
+
+def run_end(series, t0):
+    """The last second of the burst that starts at hour t0: its active hours until EPISODE_GAP passes without one
+    (a change ends when its burst ends, not at the source's last event)."""
+    end = t0
+    for h in sorted(h for h, n in series.items() if n and h >= t0):
+        if h - end > EPISODE_GAP:
+            break
+        end = h
+    return end + HOUR - 1
 
 
 def back_after_silence(series, lead):
@@ -221,7 +253,7 @@ def analyse(ed):
                 if back:
                     findings.append({"cat": "back", "sev": "medium", "rule": "timeline.back",
                                      "title": "Back after a silence", "criterion": BACK_CRITERION,
-                                     "idx": idx, "st": st, "value": "", "t0": back["t0"], "t1": max(s) + HOUR - 1,
+                                     "idx": idx, "st": st, "value": "", "t0": back["t0"], "t1": run_end(s, back["t0"]),
                                      "count": back["count"], "active": back["active"],
                                      "detail": f"silent {back['silent']:,} h before; "
                                                f"{count(back['active'], 'active hour')} after"})
@@ -242,7 +274,7 @@ def analyse(ed):
             findings.append({"cat": "new", "sev": "high" if burst else "medium", "rule": "timeline.new",
                              "title": "New source with a spike" if burst else "New source",
                              "criterion": NEW_SPIKE_CRITERION if burst else NEW_CRITERION,
-                             "idx": idx, "st": st, "value": "", "t0": first, "t1": max(s) + HOUR - 1,
+                             "idx": idx, "st": st, "value": "", "t0": first, "t1": run_end(s, first),
                              "count": sum(active), "active": len(active),
                              "detail": f"first event {utc(first)}, {(first - p0) / 3600:.0f} h after the period starts; "
                                        f"busiest hour of its first day {count(peak, 'event')}; "
@@ -329,7 +361,12 @@ def analyse(ed):
             if g is None:
                 g = groups[key] = []
             g.append(i)
-    for key, idxs in groups.items():
+    split = []                                      # (key, episode hits, the whole rule's [first, last] hit)
+    for k, g in groups.items():
+        allt = [hits[i]["t"] for i in g if hits[i]["t"] is not None]
+        span = [min(allt), max(allt)] if allt else [None, None]
+        split += [(k, ep, span) for ep in episodes([(hits[i]["t"], i) for i in g])]
+    for key, idxs, span in split:
         ts = [hits[i]["t"] for i in idxs if hits[i]["t"] is not None]
         if key[0] == "ids":
             a = alerts[key]
@@ -349,7 +386,8 @@ def analyse(ed):
         held = _held([hits[i]["raw"] for i in idxs], values)
         value = " | ".join(held) if held else " | ".join(sorted({_value_of(x, case) for x in runs} - {""}))
         f.update({"idx": idx, "st": st, "value": value,
-                  "t0": min(ts) if ts else None, "t1": max(ts) if ts else None, "count": len(idxs), "hits": idxs})
+                  "t0": min(ts) if ts else None, "t1": max(ts) if ts else None, "count": len(idxs), "hits": idxs,
+                  "span": span})                    # the episodes of one rule share it: a background pattern
         findings.append(f)
     _cross_check(ed, findings, hits)
 

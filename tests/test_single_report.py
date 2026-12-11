@@ -178,7 +178,7 @@ class DigestTest(unittest.TestCase):
 class GraphSectionTest(unittest.TestCase):
     """T1: the report's Timeline section opens the timeline page (each source's events over time)."""
 
-    def test_timeline_section_links_the_timeline_page(self):
+    def test_timeline_section_draws_the_timeline(self):
         with tempfile.TemporaryDirectory() as t:
             inv = Path(t) / "case"
             (inv / "entities").mkdir(parents=True)
@@ -192,8 +192,9 @@ class GraphSectionTest(unittest.TestCase):
         self.assertNotIn("<iframe", raw)
         self.assertNotIn("Evolution graph", raw)
         tl = raw[raw.index("<h2>Timeline</h2>"):raw.index("<h2>Steps</h2>")]
-        self.assertIn('<a href="graph.html" target="_blank"', tl)
-        self.assertIn("graph.html", section(md, "## Timeline", "## Steps"))
+        self.assertIn("<svg", tl)                       # 14.3: drawn in the report, no page of its own
+        self.assertNotIn("graph.html", raw)
+        self.assertNotIn("graph.html", md)
 
 
 class JobsEndWithReportTest(unittest.TestCase):

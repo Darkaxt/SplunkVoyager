@@ -8,7 +8,8 @@ GUESS_WINDOW = 600
 
 GUESS_CRITERION = (f"a source with at least {GUESS_MIN} failed logons within {GUESS_WINDOW // 60} minutes, "
                    f"to any account; failures whose source is not named count per account.")
-VALID_CRITERION = "an account's first successful logon after failed ones, from any source."
+VALID_CRITERION = ("an account's first successful logon after failed ones, and each later one from a source that "
+                   "had not logged it on before.")
 
 
 def _src(e):
@@ -66,7 +67,8 @@ def steps(logons):
 
 
 def after_failures(logons):
-    """Each account's first successful logon after failed ones: {account, host, t, src, failed, events}."""
+    """Each account's first successful logon after failed ones, and every later one from a source that had not
+    logged the account on before: {account, host, t, src, failed, events}."""
     seq = {}
     for e in logons:
         if e["t"] is not None:
@@ -74,14 +76,16 @@ def after_failures(logons):
     out = []
     for (acct, host), evs in sorted(seq.items()):
         evs.sort(key=lambda e: e["t"])
-        fails = []
+        fails, known = [], set()
         for e in evs:
             if e["result"] != "success":
                 fails.append(e)
-            elif fails:
+                continue
+            if fails and (not known or _src(e) not in known):
                 out.append({"account": acct, "host": host, "t": e["t"], "src": _src(e), "failed": len(fails),
                             "events": fails + [e]})
-                break
+            known.add(_src(e))
+            fails = []
     return out
 
 

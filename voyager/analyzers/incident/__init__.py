@@ -58,7 +58,7 @@ PHASE = {p[0]: p for p in PHASES}
 ORDER = {p[0]: i for i, p in enumerate(PHASES)}
 RULE_PHASE = {"web.sqli": "access", "web.traversal": "access", "web.xss": "access", "web.injection": "access",
               "web.cmd": "execution", "exec.download": "execution", "web.shell": "persistence", "leak.secret": "credentials",
-              "leak.key": "credentials", "leak.tool": "exfil", "timeline.volume": "exfil",
+              "leak.key": "credentials", "leak.tool": "exfil", "timeline.volume": "follow",    # a byte spike is not data taken out
               "timeline.new": "follow", "timeline.spike": "follow", "timeline.back": "follow", "timeline.busy": "follow",
               "auth.guessing": "guessing", "auth.valid": "valid",
               # K3: a network analysis run's payloads by category and stage, and its credentials in URLs
@@ -67,7 +67,7 @@ RULE_PHASE = {"web.sqli": "access", "web.traversal": "access", "web.xss": "acces
 ENTRY = ("probing", "valid", "access", "execution", "persistence")
 # the report's format: raised when a release changes what the report says, so opening an investigation writes its
 # report again once (L6); not the app version, so an unrelated update rewrites nothing
-REPORT_VERSION = 7                       # Release 13.3: credentials_found.json for the passwords searched again (Y1)
+REPORT_VERSION = 8                       # Release 13.3: credentials_found.json for the passwords searched again (Y1)
 SEV_ORDER = {"high": 0, "medium": 1, "low": 2}
 
 _KEY = re.compile(r"(-----BEGIN [A-Z ]*PRIVATE KEY-{0,5})(.*?)(-----END [A-Z ]*PRIVATE KEY-----|$)", re.S)
@@ -395,8 +395,10 @@ def build(res, seeds):
     # everything else, so it cannot be shown to have started anything (owner, shapes #1: "the initial entry makes no
     # sense" for Path traversal seen over weeks). It stays a step; it is only not taken as how it started.
     p0, p1 = (res.get("period") or [None, None])[:2]
-    wide = [s for s in timed if p0 is not None and p1 is not None and p1 > p0 and s["f"]["t1"] is not None
-            and 2 * (s["f"]["t1"] - s["f"]["t0"]) >= p1 - p0]
+    def _span(f):                                  # a rule's episodes are judged by the rule's whole span
+        a, b = f.get("span") or [f["t0"], f["t1"]]
+        return (b - a) if a is not None and b is not None else 0
+    wide = [s for s in timed if p0 is not None and p1 is not None and p1 > p0 and 2 * _span(s["f"]) >= p1 - p0]
     cand = [s for s in timed if s not in wide] or timed
     entry = next((s for s in cand if s["phase"] in ENTRY and s["led"]), None)
     sign = entry or next((s for s in cand if s["phase"] in ENTRY), None) \
@@ -696,8 +698,12 @@ def summary(res, model):
     if st and st["items"]:
         from voyager.analyzers.incident import story
         what, ents, _ = story.item_parts(st["items"][0], _ref, mask)
-        out.append(("How it started", f"{what} in {st['items'][0]['source']} at {when(st['items'][0]['t'])}"
-                                      + (f", with {ents}" if ents else "") + " (item 1 of What happened)."))
+        unproven = "" if any(i["link"] or i["led"] for i in st["items"]) else (
+            "initial access not established: no item of What happened shares an entity with another; the earliest "
+            "is ")
+        out.append(("How it started", f"{unproven}{what} in {st['items'][0]['source']} at "
+                                      f"{when(st['items'][0]['t'])}" + (f", with {ents}" if ents else "")
+                                      + " (item 1 of What happened)."))
         s = None
     if s is not None:
         f = s["f"]
@@ -706,7 +712,8 @@ def summary(res, model):
             n = len(reached(s))
             text += f", is the probable entry point: {_plural(n, 'later step')} link back to it."
         else:
-            text += ", is the earliest sign of attack; no later step links to it, so the order rests on time alone."
+            text = ("initial access not established: no later step links to the earliest sign of attack, "
+                    + text[0].lower() + text[1:] + "; the order rests on time alone.")
         out.append(("How it started", text))
     ids = [x for x in steps if x["f"]["rule"] == "ids.alert"]          # their own line, whatever their phase
     found = [x for x in steps if x not in ids]
@@ -790,7 +797,10 @@ def changes(res, model):
     for b in bursts:
         t0, t1 = b[0]["f"]["t0"], b[-1]["f"]["t0"]
         srcs = {c["f"]["source"] for c in b}
-        held = [s for s in model["steps"] if s["f"]["source"] in srcs]
+        # a step belongs to a change of its own source whose time holds it (time alone links nothing)
+        held = [s for s in model["steps"] if s not in b and s["f"]["t0"] is not None
+                and any(c["f"]["source"] == s["f"]["source"] and c["f"]["t0"] <= s["f"]["t0"]
+                        <= (c["f"]["t1"] or c["f"]["t0"]) for c in b)]
         seen = f", where {_nums(held)} {'was' if len(held) == 1 else 'were'} seen" if held else ""
         parts.append(f"{when(t0) if t0 == t1 else f'{when(t0)} to {when(t1)}'} "
                      f"({', '.join(c['n'] for c in b)}{seen})")
@@ -981,8 +991,10 @@ def windows(res, model):
         inside, ok, bad = [], 0, 0
         if t0 is not None and t1 is not None:
             inside = [s for s in model["steps"] if s is not w and s["f"]["t0"] is not None
-                      and t0 <= s["f"]["t0"] <= t1]
-            for _, r in times[bisect.bisect_left(times, (t0, "")):bisect.bisect_right(times, (t1, "\uffff"))]:
+                      and s["f"]["source"] == f["source"] and t0 <= s["f"]["t0"] <= t1]
+            for _, r, st in times[bisect.bisect_left(times, (t0,)):bisect.bisect_right(times, (t1, "\uffff"))]:
+                if st != f.get("st"):              # the logons of the window's own source only
+                    continue
                 if r == "success":
                     ok += 1
                 else:
@@ -1437,7 +1449,8 @@ def prepare(ed, res=None):
                                         SEV_ORDER.get(f["sev"], 2), f["cat"], f["source"]))
     an = logons.analysis(lg)
     res["logons"] = {"analysis": an, "after": logons.after_failures(lg), "rows": logons.account_rows(an),
-                     "times": sorted((e["t"], e["result"]) for e in lg if e["t"] is not None),
+                     "times": sorted((e["t"], e["result"], e.get("sourcetype") or "") for e in lg
+                                     if e["t"] is not None),
                      # the named sources (a parser may file a name as the address): the digest's placeholders
                      "src_hosts": sorted({v for e in lg for v in (e.get("src_host"), e.get("src_ip"))
                                           if v and not re.fullmatch(r"[0-9.]+|.*:.*", v)})}

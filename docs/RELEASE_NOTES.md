@@ -1,5 +1,24 @@
 # Release notes
 
+## Release 14.4 (2026-12-11): what belongs to a change is shown, not assumed from time
+
+- **A change holds only its own source.** An anomalous window lists the steps and counts the logons of its own source
+  in its own time; the changes in the period name only the steps of their own sources inside their own times. Before,
+  anything at the same hour (or anything in the same source, weeks later) was counted as part of it.
+- **A change ends when its burst ends.** A new source or a source back after a silence lasted, as a window, until
+  the source's last event; it now ends when six hours pass without an event.
+- **Episodes.** A detection whose hits are more than six hours apart is reported as separate episodes, each with its
+  own time. Episodes of one pattern never explain each other, and a pattern that recurs over half the period is
+  background (baseline), not how it started.
+- **Every risky logon.** After the first logon that follows failed attempts, each later one from a source that had
+  not logged the account on before is a step too (only the first was told).
+- **Examples from inside the window.** The example event of each kind under a change is now its first one inside
+  the change, never an earlier one from outside it.
+- **A byte spike is not data taken out.** A volume spike is a change in the period; "Data taken out" lists only what
+  shows data leaving (an upload or dump command).
+- **Unproven starts say so.** When nothing links the earliest item to the rest, How it started begins with
+  "initial access not established".
+
 ## Release 14.3 (2026-12-11): the timeline is drawn in the report
 
 - **One timeline, inside the report.** The Timeline section now draws every source that has a change or an attack

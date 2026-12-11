@@ -144,7 +144,7 @@ class OneReportTest(unittest.TestCase):
     def test_the_timeline_holds_steps_and_anomalous_windows_in_time_order(self):
         for name, text in self.both():
             with self.subTest(name):
-                tl = section(text, "Timeline", "Steps")
+                tl = section(text, "Timeline", "Steps").split("open its card.", 1)[-1]   # the table
                 rows = [x for x in tl.splitlines() if "Event spike" in x or "SQL injection" in x
                         or "Password guessing" in x or "Logon after failed attempts" in x]
                 if name == "html":          # one cell per line once the tags are gone: read the table as one text

@@ -31,6 +31,12 @@ def _onset_what(f):
                                                                                  "in this source")
 
 
+def _same_pattern(a, b):
+    """Two episodes of one rule in one source: a recurring pattern, which links nothing to itself."""
+    return (a["kind"] == b["kind"] == "step" and a["source"] == b["source"]
+            and a["obj"]["f"]["rule"] == b["obj"]["f"]["rule"])
+
+
 def build(res, model, keys):
     """{"items", "baseline", "first"}. Items in time order, each {"n", "t", "source", "kind" ("onset" | "step"),
     "obj" (the window or step), "what", "ents" {(typ, lower): shown}, "notes" {ent: note}, "drivers", "inside" (the
@@ -57,6 +63,7 @@ def build(res, model, keys):
     first = min((i["t"] for i in items), default=None)
     onset_ents = set().union(*(i["ents"] for i in items)) if items else set()
     baseline = []
+    wide = model.get("wide") or []
     for s in model["steps"]:
         f = s["f"]
         if f["rule"] == "timeline.volume" or f["t0"] is None:
@@ -69,9 +76,9 @@ def build(res, model, keys):
             for k, v in ents.items():
                 home["ents"].setdefault(k, v)
             continue
-        if first is not None and f["t0"] < first and not (set(ents) & onset_ents):
-            baseline.append(s)                     # Z4: began before the first change and shares nothing with it
-            continue
+        if not (set(ents) & onset_ents) and ((first is not None and f["t0"] < first) or s in wide):
+            baseline.append(s)                     # Z4: began before the first change, or recurs over the period
+            continue                               # (an episode of background scanning), and shares nothing with it
         items.append({"t": f["t0"], "t1": f["t1"] or f["t0"], "source": f["source"], "kind": "step", "obj": s,
                       "what": f["title"], "ents": ents, "notes": {}, "drivers": set(), "inside": [],
                       "kinds": False})
@@ -87,6 +94,8 @@ def build(res, model, keys):
     for j, i in enumerate(items):
         best = None
         for e in reversed(items[:j]):
+            if _same_pattern(i, e):
+                continue
             shared = sorted(set(i["ents"]) & set(e["ents"]), key=lambda k: (spread[k], k))
             if shared and (best is None or spread[shared[0]] < spread[best[1][0]]):
                 best = (e, shared)
