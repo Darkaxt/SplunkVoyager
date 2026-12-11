@@ -75,13 +75,14 @@ class IncidentReportTest(unittest.TestCase):
 
     def test_discovered_with_its_outputs(self):
         self.assertEqual(self.an.title, "Incident report")
-        self.assertEqual(set(self.an.outputs), {"incident_report.html", "incident_report.md"})
+        self.assertEqual(set(self.an.outputs), {"incident_report.html", "incident_report.md", "incident_events.xlsx",
+                                                "incident_facts.json"})
         self.assertTrue(isinstance(self.summary, dict))
 
     def test_layers_from_the_forest_to_the_trees(self):
         for name, text in self.both():
             with self.subTest(name):
-                pos = [text.find(h) for h in ("Summary", "Timeline", "Steps", "Context", "Indicators",
+                pos = [text.find(h) for h in ("Summary", "Timeline", "Steps", "Anomalous activity", "Indicators",
                                               "Recommended actions", "Scope and limits")]
                 self.assertTrue(all(p >= 0 for p in pos), pos)
                 self.assertEqual(pos, sorted(pos))
@@ -161,10 +162,11 @@ class IncidentReportTest(unittest.TestCase):
     def test_spikes_and_new_sources_are_context_not_steps(self):
         for name, text in self.both():
             with self.subTest(name):
-                steps = text[text.find("## Steps") if name == "md" else text.find("Steps"):text.find("Context")]
+                steps = text[text.find("## Steps") if name == "md" else text.find("Steps"):
+                             text.find("Anomalous activity")]
                 self.assertNotIn("Event spike", steps)
                 self.assertNotIn("New source", steps)
-                ctx = text[text.find("Context"):text.find("Indicators")]
+                ctx = text[text.find("Anomalous activity"):text.find("Indicators")]
                 self.assertIn("Event spike", ctx)
                 self.assertIn("New source", ctx)
                 change = next(x for x in self.summary_of(text).splitlines() if "Changes in the period" in x)
@@ -175,7 +177,7 @@ class IncidentReportTest(unittest.TestCase):
         # field digest v8: "+X | ... | first event <time>, N h after the period starts; ..."
         for name, text in self.both():
             with self.subTest(name):
-                ctx = text[text.find("Context"):text.find("Indicators")]
+                ctx = text[text.find("Anomalous activity"):text.find("Indicators")]
                 self.assertIn("busiest hour of its first day", ctx)
                 self.assertNotIn("first event 20", ctx)
                 self.assertNotIn("after the period starts", ctx)

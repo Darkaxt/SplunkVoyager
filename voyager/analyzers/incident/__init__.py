@@ -11,6 +11,7 @@ are masked everywhere (I4); nothing is capped (I6).
 Links are inferred, and say on what: a shared indicator other than the investigated values ("most likely led to"),
 a shared host ("then, on the same host"), or time alone ("followed").
 """
+import bisect
 import html
 import re
 from datetime import datetime, timezone
@@ -22,6 +23,11 @@ from voyager.analyzers.base import Analyzer
 PHASES = (
     ("probing", "Probing and reconnaissance", "T1595",
      "Review the probed endpoints and block the probing addresses at the perimeter unless they are expected."),
+    ("guessing", "Credential access", "T1110",
+     "Block or rate-limit the guessing sources and review the targeted accounts' later logons."),
+    ("valid", "Initial access", "T1078",
+     "Confirm with each account's owner whether the logon was theirs; if not, disable the account, end its sessions "
+     "and review what it did."),
     ("access", "Initial access", "T1190",
      "Check the targeted application for the exploited flaw (input handling, patch level), review what it returned "
      "to the requester, and look for accounts, files and sessions created after the step."),
@@ -47,8 +53,9 @@ ORDER = {p[0]: i for i, p in enumerate(PHASES)}
 RULE_PHASE = {"web.sqli": "access", "web.traversal": "access", "web.xss": "access", "web.injection": "access",
               "web.cmd": "execution", "web.shell": "persistence", "leak.secret": "credentials",
               "leak.key": "credentials", "leak.tool": "exfil", "timeline.volume": "exfil",
-              "timeline.new": "follow", "timeline.spike": "follow", "timeline.back": "follow", "timeline.busy": "follow"}
-ENTRY = ("probing", "access", "execution", "persistence")
+              "timeline.new": "follow", "timeline.spike": "follow", "timeline.back": "follow", "timeline.busy": "follow",
+              "auth.guessing": "guessing", "auth.valid": "valid"}
+ENTRY = ("probing", "valid", "access", "execution", "persistence")
 SEV_ORDER = {"high": 0, "medium": 1, "low": 2}
 
 _KEY = re.compile(r"(-----BEGIN [A-Z ]*PRIVATE KEY-{0,5})(.*?)(-----END [A-Z ]*PRIVATE KEY-----|$)", re.S)
@@ -260,6 +267,10 @@ def build(res, seeds):
         for a in f.get("addresses") or []:
             if a.lower() not in seeds:
                 ents.setdefault(("ip", a), []).append(f["t0"])
+        for a in f.get("accounts") or []:              # a logon step's accounts
+            if a.lower() not in seeds:
+                ents.setdefault(("account", a), []).append(f["t0"])
+        hosts.update(f.get("hosts") or [])
         if f["rule"] == "web.cmd" and payloads and all(w == "run as a process" for _, w in payloads):
             # process records show a command that ran, not one injected through a request (field digest v13)
             f = dict(f, title="Shell command")
@@ -548,7 +559,8 @@ def summary(res, model):
     what else was tried, what was not seen. Only what the detections answer (generic: an investigation that is not
     about a compromise gets no empty answers); the steps behind each answer are named."""
     steps, context = model["steps"], model["context"]
-    if not steps and not context:
+    lg = res.get("logons")
+    if not steps and not context and not (lg and lg["analysis"]["logons"]):
         p0, p1 = (res.get("period") or [None, None])[:2]
         return [("Result", f"No detections were found in the period from {when(p0)} to {when(p1)}: no attack "
                            f"pattern, IDS alert, new source or spike met the criteria listed under scope and limits.")]
@@ -583,6 +595,8 @@ def summary(res, model):
                 text += (f"; they appeared {gap(c0 - t0)} before the first command, which may have used them"
                          if t0 < c0 else f"; they appeared {gap(t0 - c0)} after the first command")
         out.append(("Credentials in clear", text + "."))
+    if lg and lg["analysis"]["logons"]:
+        out.append(("Logons", logon_line(lg, steps)))
     if exfil:
         out.append(("Data taken out", f"possibly: {what_left(exfil)}."))
     if ids:
@@ -592,7 +606,8 @@ def summary(res, model):
                 sigs[sig] = sigs.get(sig, 0) + c
         out.append(("IDS alerts", "; ".join(f"{sig}: {_plural(c, 'alert')}" for sig, c in sorted(sigs.items(), key=lambda kv: -kv[1]))
                     + f" ({_nums(ids)})."))
-    other = [x for x in steps if x not in cmds + creds + exfil + ids and x is not s]
+    other = [x for x in steps if x not in cmds + creds + exfil + ids and x is not s
+             and not x["f"]["rule"].startswith("auth.")]           # the logon steps: told by the Logons line
     if other:
         by = {}
         for x in other:
@@ -725,6 +740,9 @@ def scope(res, model):
         out.append(("Criterion: How it started",
                     f"a step seen over at least half the period ({_nums(model['wide'])}) is background activity and "
                     f"is not taken as how it started."))
+    if not _no_windows(model):
+        from voyager.analyzers.incident import window
+        out.append(("Criterion: Anomalous activity drivers", window.CRITERION))
     if model["context"]:
         out.append(("Criterion: Changes in the period",
                     f"new sources and spikes whose first events are less than {BURST_GAP // 3600} hours apart are "
@@ -758,6 +776,91 @@ def actions(model):
         acts.append((PHASE["follow"][1], PHASE["follow"][3] if model["steps"] else
                      "Confirm whether they are expected changes."))
     return acts
+
+
+def logon_line(lg, steps):
+    """J5: how many logons succeeded and failed, for how many accounts and sources, which were locked, and each
+    account that logged on after failed attempts (when, from where, after how many)."""
+    an = lg["analysis"]
+    ok = an["totals"].get("success", 0)
+    text = (f"{ok:,} successful and {an['logons'] - ok:,} failed logons, for "
+            f"{_plural(len({a['account'] for a in an['accounts']}), 'account')} from "
+            f"{_plural(len(an['sources']), 'source')}")
+    locked = sorted({a["account"] for a in an["accounts"] if a["locked"]})
+    text += f"; locked: {', '.join(locked)}" if locked else "; no account was locked"
+    for a in lg["after"]:
+        st = next((x for x in steps if x["f"]["rule"] == "auth.valid" and x["f"]["t0"] == a["t"]
+                   and a["account"] in x["f"]["accounts"]), None)
+        text += (f"; {a['account']} on {a['host'] or 'an unnamed host'} logged on at {when(a['t'])} from {a['src']} "
+                 f"after {_plural(a['failed'], 'failed attempt')}" + (f" (step {st['n']})" if st else ""))
+    return text + "."
+
+
+def timeline(model):
+    """J3: every attack step and every anomalous window in time order: (kind, item). At the same time, the window
+    comes first: it holds the step."""
+    rows = [("attack step", s) for s in model["steps"]] + [("anomalous activity", c) for c in model["context"]]
+    return sorted(rows, key=lambda r: (r[1]["f"]["t0"] is None, r[1]["f"]["t0"] or 0, r[0] == "attack step",
+                                       str(r[1]["n"])))
+
+
+def _why(kind, s):
+    """Why a timeline row is anomalous: the detection's own numbers (a volume step is a window too)."""
+    if kind == "anomalous activity" or s["f"]["rule"] == "timeline.volume":
+        return _context_detail(s["f"])
+    return ""
+
+
+def _ref(s):
+    return f"step {s['n']}" if isinstance(s["n"], int) else s["n"]
+
+
+def _wref(w):
+    return f"Step {w['n']}" if isinstance(w["n"], int) else w["n"]
+
+
+def windows(res, model):
+    """J4: each anomalous window (the context, and the volume steps) with what it holds: drivers, how many other
+    values and how many first seen in it, and the steps and logons inside it."""
+    cont = res.get("windows") or {}
+    times = (res.get("logons") or {}).get("times") or []
+    out = []
+    items = model["context"] + [s for s in model["steps"] if s["f"]["rule"] == "timeline.volume"]
+    for w in sorted(items, key=lambda x: (x["f"]["t0"] is None, x["f"]["t0"] or 0, str(x["n"]))):
+        f = w["f"]
+        t0, t1 = f["t0"], f["t1"]
+        inside, ok, bad = [], 0, 0
+        if t0 is not None and t1 is not None:
+            inside = [s for s in model["steps"] if s is not w and s["f"]["t0"] is not None
+                      and t0 <= s["f"]["t0"] <= t1]
+            for _, r in times[bisect.bisect_left(times, (t0, "")):bisect.bisect_right(times, (t1, "\uffff"))]:
+                if r == "success":
+                    ok += 1
+                else:
+                    bad += 1
+        out.append({"w": w, "contents": cont.get(f["id"]), "inside": inside,
+                    "logons": f"{ok:,} successful and {bad:,} failed logons" if ok or bad else ""})
+    return out
+
+
+def driver_text(v, code=str):
+    where = "none outside" if not v["out"] else f"{v['out']:,} outside in {_plural(v['out_hours'], 'active hour')}"
+    return (f"{code(v['value'])} ({v['typ']}, {_plural(v['inn'], 'event')} in the window, {where}"
+            + (", first seen in the window)" if v["new"] else ")"))
+
+
+def others_text(c):
+    if c is None:
+        return "none recorded: the pulls of this source kept no events in it."
+    n, k = c["others"], c["new"]
+    if not n:
+        return "none."
+    return (f"{_plural(n, 'other value')}, {k:,} of them first seen in the window; every value is in the "
+            f"workbook (sheet Anomalous windows).")
+
+
+def _no_windows(model):
+    return not model["context"] and not any(s["f"]["rule"] == "timeline.volume" for s in model["steps"])
 
 
 # ---------------------------------------------------------------- markdown
@@ -803,12 +906,16 @@ def markdown(title, res, model):
     L = [f"# {title}", "", "## Summary", ""]
     L += [f"- **{k}**: {v}" for k, v in summary(res, model)]
     L += ["", "## Timeline", ""]
-    if model["steps"]:
-        L += ["| When | Step | Phase | What | Where | Amount |", "| --- | --- | --- | --- | --- | --- |"]
-        L += [f"| {when(s['f']['t0'])} | {s['n']} | {_cell(_phase(s))} | {_cell(s['f']['title'])} | "
-              f"{_cell(s['f']['source'])}, {_cell(_hosts_of(s))} | {_amount(s['f'])} |" for s in model["steps"]]
+    rows = timeline(model)
+    if rows:
+        L += ["| When | Ref | Kind | Phase | What | Where | Amount | Why anomalous |",
+              "| --- | --- | --- | --- | --- | --- | --- | --- |"]
+        L += [f"| {when(s['f']['t0'])} | {s['n']} | {k} | {_cell(_phase(s)) if k == 'attack step' else ''} | "
+              f"{_cell(s['f']['title'])} | {_cell(s['f']['source'])}"
+              f"{', ' + _cell(_hosts_of(s)) if k == 'attack step' else ''} | {_amount(s['f'])} | "
+              f"{_cell(_why(k, s))} |" for k, s in rows]
     else:
-        L.append("No attack steps.")
+        L.append("No attack steps and no anomalous activity.")
     L += ["", "## Steps", ""]
     for s in model["steps"]:
         f = s["f"]
@@ -831,13 +938,34 @@ def markdown(title, res, model):
             L.append("")
     if not model["steps"]:
         L += ["None.", ""]
-    L += ["## Context", ""]
-    if model["context"]:
-        L += ["| When | Ref | What | Source | Amount | Detail |", "| --- | --- | --- | --- | --- | --- |"]
-        L += [f"| {when(s['f']['t0'])} | {s['n']} | {_cell(s['f']['title'])} | {_cell(s['f']['source'])} | "
-              f"{_amount(s['f'])} | {_cell(_context_detail(s['f']))} |" for s in model["context"]]
+    L += ["## Anomalous activity", ""]
+    for x in windows(res, model):
+        w, c = x["w"], x["contents"]
+        f = w["f"]
+        L += [f"### {_wref(w)}: {f['title']} in {f['source']}", "",
+              f"- when: {_range(f['t0'], f['t1'])}; {_amount(f)}",
+              f"- why anomalous: {_context_detail(f)}"]
+        if c is not None:
+            L.append("- drivers: " + ("; ".join(driver_text(v, _code) for v in c["drivers"])
+                                      or "none met the criterion") + ".")
+        L.append(f"- other values: {others_text(c)}")
+        if x["inside"]:
+            L.append("- inside it: " + "; ".join(f"{_ref(s)} ({s['f']['title']})" for s in x["inside"]) + ".")
+        if x["logons"]:
+            L.append(f"- logons in it: {x['logons']}.")
+        L.append("")
+    if _no_windows(model):
+        L += ["No new sources, returns, busy windows or spikes.", ""]
+    L += ["## Logons", ""]
+    lg = res.get("logons")
+    if lg and lg["rows"]:
+        L += ["| Account | Host | Successful | Failed | Locked | Sources | First | Last |",
+              "| --- | --- | --- | --- | --- | --- | --- | --- |"]
+        L += [f"| {_cell(a)} | {_cell(h)} | {ok:,} | {bad:,} | {lk:,} | {_cell(src)} | {when(t0)} | {when(t1)} |"
+              for a, h, ok, bad, lk, src, t0, t1 in lg["rows"]]
     else:
-        L.append("No new sources or spikes.")
+        L.append("No logon events were read.")
+    L.append("")
     L += ["", "## Indicators", ""]
     if model["indicators"]:
         L += ["| Steps | Type | First | Last | Values |", "| --- | --- | --- | --- | --- |"]
@@ -862,6 +990,7 @@ h3{font-size:15px;margin:18px 0 4px}.sit{font-size:15px;background:#f3f5f8;borde
 code,pre{font:12px/1.4 Consolas,monospace;white-space:pre-wrap;word-break:break-all}
 pre{background:#f6f7f9;padding:6px;margin:4px 0}table{border-collapse:collapse;width:100%}
 td,th{border:1px solid #d6dbe3;padding:3px 6px;text-align:left;vertical-align:top;font-size:13px}
+.kind-anom{color:#a35c00;font-weight:600}.anom{border-left:4px solid #a35c00}
 summary{cursor:pointer}@media print{details{display:block}details>*{display:block}body{margin:0}.events{display:none}}"""
 
 
@@ -878,14 +1007,19 @@ def render_html(title, res, model):
          f"<style>{CSS}</style></head><body>", f"<h1>{_e(title)}</h1>", "<h2>Summary</h2>", '<ul class="sit">']
     H += [f"<li><b>{_e(k)}</b>: {_e(v)}</li>" for k, v in summary(res, model)]
     H += ["</ul>", "<h2>Timeline</h2>"]
-    if model["steps"]:
-        H.append("<table>" + _row(["When", "Step", "Phase", "What", "Where", "Amount"], "th"))
-        H += [_row([_e(when(s["f"]["t0"])), f'<a href="#step-{s["n"]}">{s["n"]}</a>', _e(_phase(s)),
-                    _e(s["f"]["title"]), _e(f"{s['f']['source']}, {_hosts_of(s)}"), _e(_amount(s["f"]))])
-              for s in model["steps"]]
+    rows = timeline(model)
+    if rows:
+        H.append("<table>" + _row(["When", "Ref", "Kind", "Phase", "What", "Where", "Amount", "Why anomalous"], "th"))
+        for k, s in rows:
+            step = k == "attack step"
+            H.append(_row([_e(when(s["f"]["t0"])), f'<a href="#{"step-" if step else "win-"}{s["n"]}">{_e(s["n"])}</a>',
+                           f'<span class="{"kind-step" if step else "kind-anom"}">{_e(k)}</span>',
+                           _e(_phase(s)) if step else "", _e(s["f"]["title"]),
+                           _e(f"{s['f']['source']}, {_hosts_of(s)}" if step else s["f"]["source"]),
+                           _e(_amount(s["f"])), _e(_why(k, s))]))
         H.append("</table>")
     else:
-        H.append("<p>No attack steps.</p>")
+        H.append("<p>No attack steps and no anomalous activity.</p>")
     H.append("<h2>Steps</h2>")
     for s in model["steps"]:
         f = s["f"]
@@ -911,14 +1045,37 @@ def render_html(title, res, model):
         H.append("</div>")
     if not model["steps"]:
         H.append("<p>None.</p>")
-    H.append("<h2>Context</h2>")
-    if model["context"]:
-        H.append("<table>" + _row(["When", "Ref", "What", "Source", "Amount", "Detail"], "th"))
-        H += [_row([_e(when(s["f"]["t0"])), _e(s["n"]), _e(s["f"]["title"]), _e(s["f"]["source"]),
-                    _e(_amount(s["f"])), _e(_context_detail(s["f"]))]) for s in model["context"]]
+    H.append("<h2>Anomalous activity</h2>")
+    for x in windows(res, model):
+        w, c = x["w"], x["contents"]
+        f = w["f"]
+        H += [f'<div class="step anom" id="win-{_e(w["n"])}">',
+              f"<h3>{_e(_wref(w))}: {_e(f['title'])} in {_e(f['source'])}</h3>",
+              f"<p>when: {_e(_range(f['t0'], f['t1']))}; {_e(_amount(f))}<br>why anomalous: "
+              f"{_e(_context_detail(f))}</p><ul>"]
+        if c is not None:
+            H.append("<li>drivers: " + ("; ".join(f"<code>{_e(v['value'])}</code>"
+                                                  + _e(driver_text(v)[len(v['value']):]) for v in c["drivers"])
+                                        or "none met the criterion") + ".</li>")
+        H.append(f"<li>other values: {_e(others_text(c))}</li>")
+        if x["inside"]:
+            H.append("<li>inside it: " + "; ".join(
+                f'<a href="#step-{s["n"]}">{_e(_ref(s))}</a> ({_e(s["f"]["title"])})' for s in x["inside"]) + ".</li>")
+        if x["logons"]:
+            H.append(f"<li>logons in it: {_e(x['logons'])}.</li>")
+        H.append("</ul></div>")
+    if _no_windows(model):
+        H.append("<p>No new sources, returns, busy windows or spikes.</p>")
+    H.append("<h2>Logons</h2>")
+    lg = res.get("logons")
+    if lg and lg["rows"]:
+        H.append("<table>" + _row(["Account", "Host", "Successful", "Failed", "Locked", "Sources", "First", "Last"],
+                                  "th"))
+        H += [_row([_e(a), _e(h), f"{ok:,}", f"{bad:,}", f"{lk:,}", _e(src), _e(when(t0)), _e(when(t1))])
+              for a, h, ok, bad, lk, src, t0, t1 in lg["rows"]]
         H.append("</table>")
     else:
-        H.append("<p>No new sources or spikes.</p>")
+        H.append("<p>No logon events were read.</p>")
     H.append("<h2>Indicators</h2>")
     if model["indicators"]:
         H.append("<table>" + _row(["Steps", "Type", "First", "Last", "Values"], "th"))
@@ -956,13 +1113,15 @@ def _write(path, text):
 class Incident(Analyzer):
     name = "incident"
     title = "Incident report"
-    outputs = ("incident_report.html", "incident_report.md")
-    labels = {"incident_report.html": "Open incident report", "incident_report.md": "Incident report (Markdown)"}
-    description = ("The anomalies told as an incident: a summary, a timeline, linked steps and their "
-                   "evidence, context, indicators and actions")
+    outputs = ("incident_report.html", "incident_report.md", "incident_events.xlsx", "incident_facts.json")
+    labels = {"incident_report.html": "Open incident report", "incident_report.md": "Incident report (Markdown)",
+              "incident_events.xlsx": "Incident events (Excel)", "incident_facts.json": "Incident facts (JSON)"}
+    description = ("One report of the period: a summary, a timeline of the attack steps and the anomalous activity, "
+                   "linked steps and their evidence, what each anomalous window holds, the logons, indicators and "
+                   "actions")
 
     def open(self, con):
-        """Keeps nothing at pull time: it reads the anomalies analyzer's tables."""
+        """Keeps nothing at pull time: it reads the anomalies and auth analyzers' tables."""
 
     def ingest(self, con, run, event):
         return False
@@ -971,17 +1130,90 @@ class Incident(Analyzer):
         return iter(())
 
     def analyze(self, events, out_dir, options):
-        from voyager.analyzers.anomalies import detect
         ed = Path(options["entities_dir"])
-        res = detect.analyse(ed)
-        model = build(res, _seed_values(ed))
+        res, model, wins, lg = prepare(ed)
         title = options.get("title") or self.title
         out = Path(out_dir)
         _write(out / "incident_report.md", markdown(title, res, model))
         _write(out / "incident_report.html", render_html(title, res, model))
+        write_workbook(out / "incident_events.xlsx", res, wins, ed)
+        write_facts(out, res, lg)
         e = model["entry"] or model["sign"]
         return {"steps": len(model["steps"]), "phases": len(model["phases"]),
-                "entry": e["f"]["id"] if e else None, "indicators": len(model["indicators"])}
+                "entry": e["f"]["id"] if e else None, "indicators": len(model["indicators"]),
+                "windows": len(wins), "logons": res["logons"]["analysis"]["logons"]}
+
+
+def prepare(ed, res=None):
+    """(res, model, windows, logon events) of the investigation whose entities folder is ed: the anomalies'
+    detections (res, when given, is not changed), the logon steps among them in time order (J5), the model, and what
+    each anomalous window holds (J4). Only the logon events are held; the workbook streams the rest."""
+    from voyager.analyzers.anomalies import detect
+    from voyager.analyzers.auth import store
+    from voyager.analyzers.incident import logons, window
+    ed = Path(ed)
+    res = dict(res or detect.analyse(ed))
+    res["findings"] = list(res["findings"])
+    # the logons the auth analyzer kept at pull time
+    lg = [e for e in store.events(ed) if e["kind"] == "logon"]
+    for i, f in enumerate(logons.steps(lg)):
+        f["id"] = f"l{i + 1}"
+        res["findings"].append(f)
+    res["findings"].sort(key=lambda f: (f["t0"] if f["t0"] is not None else float("inf"),
+                                        SEV_ORDER.get(f["sev"], 2), f["cat"], f["source"]))
+    an = logons.analysis(lg)
+    res["logons"] = {"analysis": an, "after": logons.after_failures(lg), "rows": logons.account_rows(an),
+                     "times": sorted((e["t"], e["result"]) for e in lg if e["t"] is not None),
+                     # the named sources (a parser may file a name as the address): the digest's placeholders
+                     "src_hosts": sorted({v for e in lg for v in (e.get("src_host"), e.get("src_ip"))
+                                          if v and not re.fullmatch(r"[0-9.]+|.*:.*", v)})}
+    seeds = _seed_values(ed)
+    model = build(res, seeds)
+    wins = model["context"] + [s for s in model["steps"] if s["f"]["rule"] == "timeline.volume"]
+    res["windows"] = window.contents(ed, [(w["f"]["id"], w["f"]["idx"], w["f"]["st"], w["f"]["t0"], w["f"]["t1"])
+                                         for w in wins], seeds)
+    return res, model, wins, lg
+
+
+WINDOW_COLS = ["Ref", "What", "Source", "Window from (UTC)", "Window to (UTC)", "Type", "Value", "Events in window",
+               "Events outside", "Active hours outside", "First seen (UTC)", "First seen in window", "Driver"]
+
+
+def _window_rows(res, wins):
+    from voyager.analyzers.anomalies.report import utc
+    for w in wins:
+        f = w["f"]
+        c = (res.get("windows") or {}).get(f["id"])
+        for v in (c or {}).get("values") or []:
+            yield [str(w["n"]), f["title"], f["source"], utc(f["t0"]), utc(f["t1"]), v["typ"], mask(v["value"]),
+                   v["inn"], v["out"], v["out_hours"], utc(v["first"]), "yes" if v["new"] else "no",
+                   "yes" if v["driver"] else "no"]
+
+
+def write_workbook(path, res, wins, ed):
+    """J2: one workbook: every finding, every matched event, every value of every anomalous window, every
+    authentication event (streamed from the auth analyzer's store of the entities folder ed)."""
+    from voyager.analyzers.auth import store
+    from voyager.analyzers.anomalies import report as an_report
+    from voyager.analyzers.auth import report as auth_report
+    from voyager.xlsx import write_xlsx
+    write_xlsx(path, [("Findings", an_report.FINDING_COLS, an_report._finding_rows(res["findings"])),
+                      ("Events", an_report.EVENT_COLS, an_report._event_rows(res)),
+                      ("Anomalous windows", WINDOW_COLS, _window_rows(res, wins)),
+                      ("Logon events", auth_report.EVENT_COLS, (auth_report.event_row(e) for e in store.events(ed)))])
+
+
+def write_facts(out, res, lg):
+    """J2: both analyzers' facts in one incident_facts.json, their evidence the incident workbook."""
+    from voyager.analyzers import facts as fx
+    from voyager.analyzers.anomalies import report as an_report
+    from voyager.analyzers.auth import facts_of
+    ents, rels = {}, []
+    for es, rs in (an_report._facts(res), facts_of(lg)):
+        for e in es:
+            ents.setdefault((e["kind"], e["id"]), e)
+        rels += [dict(r, evidence="incident_events.xlsx") for r in rs]
+    fx.write_facts(out, "incident", sorted(ents.values(), key=lambda e: (e["kind"], e["id"])), rels)
 
 
 ANALYZER = Incident()

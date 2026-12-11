@@ -1,0 +1,105 @@
+"""The logons (J5), from the auth analyzer's events: two kinds of step, and what the summary and the Logons section
+say. Password guessing: a source with at least GUESS_MIN failed logons within GUESS_WINDOW seconds. Logon after
+failed attempts: an account's first successful logon after failed ones."""
+from voyager.analyzers.auth import report as auth_report
+
+GUESS_MIN = 10
+GUESS_WINDOW = 600
+
+GUESS_CRITERION = (f"a source with at least {GUESS_MIN} failed logons within {GUESS_WINDOW // 60} minutes, "
+                   f"to any account; failures whose source is not named count per account.")
+VALID_CRITERION = "an account's first successful logon after failed ones, from any source."
+
+
+def _src(e):
+    return e.get("src_ip") or e.get("src_host") or "(unknown)"
+
+
+def _plural(n, word):
+    return f"{n:,} {word}{'' if n == 1 else 's'}"
+
+
+def _finding(rule, title, sev, criterion, evs, t0, t1, count, detail, accounts, addresses):
+    sts = sorted({e.get("sourcetype") or "" for e in evs} - {""})
+    return {"cat": "logon", "sev": sev, "rule": rule, "title": title, "criterion": criterion, "idx": "",
+            "st": ", ".join(sts), "value": "", "t0": t0, "t1": t1, "count": count, "detail": detail,
+            "hits": [], "accounts": accounts, "addresses": addresses, "related": [], "detections": [],
+            "source": "logons · " + (", ".join(sts) or "unknown"),
+            "hosts": sorted({e.get("target_host") or e.get("host") or "" for e in evs} - {""})}
+
+
+def steps(logons):
+    """Finding dicts for the logon steps, in time order."""
+    out = []
+    by_src = {}
+    for e in logons:
+        if e["result"] != "success" and e["t"] is not None:
+            # failures with no named source are not one source: they count per account
+            src = _src(e)
+            by_src.setdefault((src, e["account"] if src == "(unknown)" else ""), []).append(e)
+    for (src, _), fails in sorted(by_src.items()):
+        fails.sort(key=lambda e: e["t"])
+        j, peak, lo, hi = 0, 0, 0, 0
+        for i, e in enumerate(fails):
+            while e["t"] - fails[j]["t"] > GUESS_WINDOW:
+                j += 1
+            if i - j + 1 > peak:
+                peak, lo, hi = i - j + 1, j, i
+        if peak < GUESS_MIN:
+            continue
+        burst = fails[lo:hi + 1]                 # the step is the burst; the source's other failures are told
+        accts = sorted({e["account"] for e in burst})
+        name = "an unnamed source" if src == "(unknown)" else src
+        rest = (f"; {len(fails):,} failed logons in all from {auth_report.utc(fails[0]['t'])} to "
+                f"{auth_report.utc(fails[-1]['t'])} UTC" if len(fails) > peak else "")
+        out.append(_finding("auth.guessing", "Password guessing", "medium", GUESS_CRITERION, burst, burst[0]["t"],
+                            burst[-1]["t"], peak,
+                            f"{peak:,} failed logons within {GUESS_WINDOW // 60} minutes from "
+                            f"{auth_report.utc(burst[0]['t'])} UTC, from {name}; accounts: {', '.join(accts)}{rest}",
+                            accts, [src] if src != "(unknown)" else []))
+    for a in after_failures(logons):
+        out.append(_finding("auth.valid", "Logon after failed attempts", "high", VALID_CRITERION, a["events"], a["t"],
+                            a["t"], 1, f"{a['account']} on {a['host'] or 'an unnamed host'} from {a['src']} after "
+                                       f"{_plural(a['failed'], 'failed attempt')}", [a["account"]],
+                            [a["src"]] if a["src"] != "(unknown)" else []))
+    return sorted(out, key=lambda f: f["t0"])
+
+
+def after_failures(logons):
+    """Each account's first successful logon after failed ones: {account, host, t, src, failed, events}."""
+    seq = {}
+    for e in logons:
+        if e["t"] is not None:
+            seq.setdefault((e["account"], e.get("target_host") or ""), []).append(e)
+    out = []
+    for (acct, host), evs in sorted(seq.items()):
+        evs.sort(key=lambda e: e["t"])
+        fails = []
+        for e in evs:
+            if e["result"] != "success":
+                fails.append(e)
+            elif fails:
+                out.append({"account": acct, "host": host, "t": e["t"], "src": _src(e), "failed": len(fails),
+                            "events": fails + [e]})
+                break
+    return out
+
+
+def analysis(events):
+    """The auth analyzer's analysis of the logon events (accounts, sources, totals)."""
+    return auth_report.analyse(events)
+
+
+def failed(a):
+    return a["attempts"] - a["success"]
+
+
+def account_rows(an):
+    """(account, host, successful, failed, locked, sources, first, last) for every account."""
+    rows = []
+    for a in an["accounts"]:
+        ts = [t for t in (a["first_failure"], a["first_success"], a["last_failure"], a["last_success"]) if t]
+        rows.append((a["account"], a["target_host"] or a["target"] or "", a["success"], failed(a), a["locked"],
+                     ", ".join(f"{s} ({n:,})" for s, n in a["sources"]), min(ts) if ts else None,
+                     max(ts) if ts else None))
+    return rows

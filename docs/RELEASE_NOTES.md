@@ -1,5 +1,24 @@
 # Release notes
 
+## Release 12 (2026-12-11): one incident report, built on the timeline
+
+- **One report**: the entity mapper offers the incident report alone; it now tells what the anomalies and
+  authentication reports told. Their buttons are gone; an investigation's earlier anomalies or authentication files
+  stay linked on its page.
+- **The timeline is the spine**: every attack step and every anomalous window (new source, back after a silence, busy
+  window, event spike, volume spike) in one table in time order, each marked as an attack step or as anomalous
+  activity, with why it is anomalous in a few words.
+- **What a spike holds**: a new "Anomalous activity" section gives each window its drivers (the addresses, accounts,
+  hosts and other values with at least 10 events in it at 3 times their usual rate, or never seen outside it), how
+  many other values were in it and how many were first seen there, and the attack steps and logons that fall in it.
+- **Logons**: the summary says how many logons succeeded and failed, for how many accounts from how many sources, which
+  were locked, and which account logged on after failed attempts. Two new attack steps: "Password guessing" (T1110, a
+  source with at least 10 failed logons within 10 minutes) and "Logon after failed attempts" (T1078). A Logons section
+  lists every account.
+- **One workbook and one facts file**: incident_events.xlsx holds every finding, matched event, logon event and every
+  value of every anomalous window; incident_facts.json holds the facts for the shared graph.
+- The shapes digest (version 25) carries the one report, its values replaced by placeholders.
+
 ## Release 11.26 (2026-12-11): security findings in the OCSF schema
 
 - **Findings in the OCSF schema read as application records (app parser v5)**: the severity id is the level

@@ -1368,11 +1368,16 @@ def start_machine(slug, kind, key, machine):
 
 def _analyzer_list(ed):
     """The installed analyzers (P3) for the entity mapper: broken ones with their error, each output with its link
-    when present."""
+    when present. One that collects for another analyzer's report (listed False, J1) has no button; it is in the
+    list only when an earlier run left its files, so they stay linked."""
     from voyager import analyzers as an
     out = []
     for name, a in sorted(an.installed().items()):
+        listed = getattr(a, "listed", True)
+        if not listed and not any((ed / f).is_file() for f in a.outputs):
+            continue
         out.append({"name": name, "title": a.title or name, "description": getattr(a, "description", "") or "",
+                    "listed": listed,
                     "broken": bool(a.broken), "error": a.error if a.broken else "",
                     "outputs": [{"file": f, "label": (getattr(a, "labels", None) or {}).get(f) or f"{a.title or name}: {f}",
                                  "href": (ed / f).is_file() and f"entities/{f}"} for f in a.outputs]})
