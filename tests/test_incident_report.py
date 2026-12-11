@@ -330,6 +330,19 @@ class EvidenceTextTest(unittest.TestCase):
                 self.assertNotIn(cred, out)
                 self.assertIn("****", out)
 
+    def test_a_secret_joined_to_the_account_in_a_user_field_is_masked(self):
+        from voyager.analyzers import incident
+        # field digest 23: '"username":"<account>:<secret>"' kept the secret after the account's colon
+        for text, kept in (('{"password":"x1","username":"jdoe:Summer2026q"}', '"username":"jdoe:****"'),
+                           ("login=svc-app:9f8e7d6c5b4a&x=1", "login=svc-app:****"),
+                           ('"user": "CORP\\\\jdoe:Summer2026q"', '"user": "CORP\\\\jdoe:****"')):
+            with self.subTest(text=text):
+                out = incident.mask(text)
+                self.assertNotIn("Summer2026q", out)
+                self.assertNotIn("9f8e7d6c5b4a", out)
+                self.assertIn(kept, out)
+        self.assertEqual(incident.mask('"user":"jdoe"'), '"user":"jdoe"')
+
     def test_a_match_outside_the_request_line_is_not_the_request(self):
         # field digest: a command in a POST body showed as "/v1/chat/completions in the request"
         from voyager.analyzers import incident
@@ -471,6 +484,38 @@ class SummaryPartsTest(unittest.TestCase):
              "patterns": [{"items": [("curl -u CORP\\jdoe:**** x", 1, 0), ("db_password=****", 1, 0)],
                            "hosts_of": {"curl -u CORP\\jdoe:**** x": ["app-01"], "db_password=****": ["web-01"]}}]}
         self.assertEqual(incident.creds_by_host([s]), "password of CORP\\jdoe on app-01, db_password on web-01")
+
+    def test_credentials_are_told_by_where_they_were_disclosed(self):
+        # owner, 2026-12-11: credentials in clear are sensitive, but not the same depending on where they were
+        # disclosed: the record that showed each one (a command line, a request, a log) says who had it and who can
+        # read it
+        from voyager.analyzers import incident
+
+        def st(n, src, t0, where, payload, host):
+            g = {"pattern": payload, "where": where, "count": 1, "first": t0, "items": [(payload, 1, t0)],
+                 "hosts_of": {payload: [host]}}
+            return {"n": n, "phase": "credentials", "hosts": [host], "sigs": {}, "patterns": [g],
+                    "f": {"title": "Credential in clear", "rule": "leak.secret", "t0": t0, "t1": None, "source": src}}
+        steps = [st(1, "app · json", 100.0, "", 'password":"****","username":"jdoe', "db-01"),
+                 st(2, "os · shell", 200.0, "run as a process", "curl -u CORP\\asmith:**** x", "app-01"),
+                 st(3, "web · waf", 300.0, "outside the URL of POST /api", "curl -u CORP\\asmith:**** y", "web-01"),
+                 st(4, "web · proxy", 400.0, "in parameter key of /x", "api_key=****", "web-02")]
+        line = dict(incident.summary({}, {"steps": steps, "context": [], "entry": None, "sign": None}))[
+            "Credentials in clear"]
+        parts = line.split("; ")
+        self.assertTrue(parts[0].startswith("in log records of app · json, written into those logs (anyone who can "
+                                            "read them has it): password of jdoe on db-01"), parts[0])
+        self.assertTrue(parts[1].startswith("on process command lines logged by os · shell, held by whoever ran them "
+                                            "(visible to other users of the host while they run, and kept in its "
+                                            "audit logs and shell history): password of CORP\\asmith on app-01"),
+                        parts[1])
+        self.assertTrue(parts[2].startswith("in request bodies or headers logged by web · waf, held by whoever sent "
+                                            "them (kept only where request bodies are logged): password of "
+                                            "CORP\\asmith on web-01"), parts[2])
+        self.assertTrue(parts[3].startswith("in request URLs logged by web · proxy, held by whoever sent them (kept in "
+                                            "the logs of every server and proxy they passed): api_key on web-02"),
+                        parts[3])
+        self.assertIn("first at", parts[4])
 
     def test_an_account_named_in_two_cases_is_one_credential(self):
         # field digest v13: CORP\x and corp\x, the same Windows account, were two credentials
