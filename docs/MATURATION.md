@@ -1925,3 +1925,11 @@ address, user, agent) read 594 of 1,000 events as app audit records and none as 
 Ruling: "path" is a URI alias of the access parser. Cost if wrong: a JSON record with a file path, a status code and
 an HTTP method word reads as access; the method or a 3-digit status is still required. Ruling: params are read only
 when the record contains "params" (cost at scale).
+
+### Release 11.26 evidence (2026-12-11)
+
+Shapes report 162: a findings export in the OCSF schema (class_uid, severity_id, finding_info, compliance,
+resources) read 0% by every family, though the Splunk-side signature selected it as app.
+- `test_security_findings_in_the_ocsf_schema` (RED: not recognised, no component or message; GREEN).
+Ruling: only a record with class_uid and severity_id takes the OCSF severity as its level; elsewhere severity words
+stay no log level. Cost if wrong: an OCSF class whose severity means something else reads with a log level.
