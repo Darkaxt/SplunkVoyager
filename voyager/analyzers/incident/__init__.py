@@ -693,6 +693,13 @@ def summary(res, model):
                            f"pattern, IDS alert, new source or spike met the criteria listed under scope and limits.")]
     out = []
     s = model["entry"] or model["sign"]
+    st = model.get("story")
+    if st and st["items"]:
+        from voyager.analyzers.incident import story
+        what, ents, _ = story.item_parts(st["items"][0], _ref, mask)
+        out.append(("How it started", f"{what} in {st['items'][0]['source']} at {when(st['items'][0]['t'])}"
+                                      + (f", with {ents}" if ents else "") + " (item 1 of What happened)."))
+        s = None
     if s is not None:
         f = s["f"]
         text = f"{f['title']} {_where([s])} at {when(f['t0'])} (step {s['n']}), in {f['source']}"
@@ -1068,8 +1075,30 @@ def _context_detail(f):
     return mask(re.sub(r"^first event [^;]*;\s*", "", f.get("detail") or ""))
 
 
+def what_happened(model):
+    """Z6: the most likely scenario (numbered lines) and the baseline line; None without a story (an older caller)."""
+    st = model.get("story")
+    if st is None:
+        return None
+    from voyager.analyzers.incident import story
+    return story.lines(st, _ref, when, mask)
+
+
+NO_CHANGE = ("No change in the behaviour of the key entities was found: no source new to them, no return after a "
+             "silence and no spike met the criteria listed under scope and limits.")
+
+
 def markdown(title, res, model, secret=None):
-    L = [f"# {title}", "", "## Summary", ""]
+    L = [f"# {title}", ""]
+    wh = what_happened(model)
+    if wh is not None:                      # Z6: the scenario comes first
+        items, base = wh
+        L += ["## What happened", ""]
+        L += [f"{n}. {ln}" for n, ln in enumerate(items, 1)] or [NO_CHANGE]
+        if base:
+            L += ["", base]
+        L.append("")
+    L += ["## Summary", ""]
     L += [f"- **{k}**: {v}" for k, v in summary(res, model)]
     L += ["", "## Timeline", ""]
     if res.get("graph"):                    # T1: the timeline page, next to this report
@@ -1185,7 +1214,15 @@ def _row(cells, tag="td"):
 def render_html(title, res, model):
     H = ["<!DOCTYPE html>", '<html lang="en"><head><meta charset="utf-8">',
          f'<meta name="voyager-report" content="{REPORT_VERSION}">', f"<title>{_e(title)}</title>",
-         f"<style>{CSS}</style></head><body>", f"<h1>{_e(title)}</h1>", "<h2>Summary</h2>", '<ul class="sit">']
+         f"<style>{CSS}</style></head><body>", f"<h1>{_e(title)}</h1>"]
+    wh = what_happened(model)
+    if wh is not None:                      # Z6: the scenario comes first
+        items, base = wh
+        H.append("<h2>What happened</h2>")
+        H += (["<ol>"] + [f"<li>{_e(ln)}</li>" for ln in items] + ["</ol>"]) if items else [f"<p>{_e(NO_CHANGE)}</p>"]
+        if base:
+            H.append(f"<p>{_e(base)}</p>")
+    H += ["<h2>Summary</h2>", '<ul class="sit">']
     H += [f"<li><b>{_e(k)}</b>: {_e(v)}</li>" for k, v in summary(res, model)]
     H += ["</ul>", "<h2>Timeline</h2>"]
     if res.get("graph"):                    # T1: the timeline page, full size, next to this report
@@ -1394,6 +1431,8 @@ def prepare(ed, res=None):
     wins = model["context"] + [s for s in model["steps"] if s["f"]["rule"] == "timeline.volume"]
     res["windows"] = window.contents(ed, [(w["f"]["id"], w["f"]["idx"], w["f"]["st"], w["f"]["t0"], w["f"]["t1"])
                                          for w in wins], seeds)
+    from voyager.analyzers.incident import story
+    model["story"] = story.build(res, model, seeds)                            # Z: forest to tree
     return res, model, wins, lg
 
 
