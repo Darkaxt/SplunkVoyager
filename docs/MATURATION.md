@@ -866,8 +866,8 @@ of the active stage is in `docs/plans/`.
 | 11.4 | COMPLETE (2026-12-11) | K1-K5, U1 | 0 | 0 | **Release 13**; see "Release 13 evidence" below |
 | 11.5 | COMPLETE (2026-12-11) | L1-L6, U1 | 0 | 0 | **Release 13.1**; see "Release 13.1 evidence" below |
 | 11.6 | COMPLETE (2026-12-11) | O1-O4, U1 | 0 | 0 | **Release 13.2**; see "Release 13.2 evidence" below |
-| 11.7 | ACTIVE (2026-12-11): source ready for validation, full suite and review pending | Y1-Y4 | | | |
-| 11.8 | ACTIVE (2026-12-11): T1 done (3d1dd43); Z1-Z7 in work | T1, Z1-Z7 | | | 11.7 (Y) merges with it |
+| 11.7 | SHIPPED with Release 14 (0220cfb, 2026-12-11): targeted tests per change; owner ruling 2026-12-11 "tests are not deliverables" replaced the full suite and reviewer | Y1-Y4 | | | |
+| 11.8 | SHIPPED as Release 14 (0220cfb, 2026-12-11): T1, Z1-Z7; field fixes c71c542; digest published as files b43210f. Acceptance is read on the next real run | T1, Z1-Z7 | | | |
 | 12 | PLANNED | | | | L6 windows and directory detections and L7, once the family facts show in the field |
 
 ### Stage 1 evidence (2026-12-08)
