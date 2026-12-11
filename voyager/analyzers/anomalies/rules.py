@@ -10,7 +10,8 @@ from collections import namedtuple
 from urllib.parse import unquote_plus
 
 CATS = {"web": "Web attack", "exec": "Command", "leak": "Data leak", "ids": "IDS alert", "new": "New source",
-        "spike": "Event spike", "volume": "Volume spike", "back": "Back after a silence", "busy": "Busy window"}
+        "spike": "Event spike", "volume": "Volume spike", "back": "Back after a silence", "busy": "Busy window",
+        "offhours": "Active at unusual hours"}
 SEVERITIES = ("high", "medium", "low")
 
 Rule = namedtuple("Rule", "id cat sev title criterion rx")

@@ -10,7 +10,8 @@ import math
 
 W, LABEL, LANE, TOP, AXIS = 1100, 230, 24, 34, 22
 CAT = {"new": ("#2563eb", "new source"), "back": ("#7c3aed", "back after a silence"),
-       "busy": ("#d97706", "busy window"), "spike": ("#dc2626", "spike"), "volume": ("#0d9488", "volume")}
+       "busy": ("#d97706", "busy window"), "spike": ("#dc2626", "spike"), "volume": ("#0d9488", "volume"),
+       "offhours": ("#9333ea", "unusual hours")}
 STEP = "#b4232a"
 
 

@@ -1,7 +1,13 @@
 """Stage 11 (E5, E6, E9): the anomalies of an entity-mapper investigation, from what <entities>/mapper.db holds.
 
-  new source     its first event comes at least max(24 h, 10% of the period) after the period starts
-  event spike    per value and source, hourly stage-1 counts (spikes())
+  new source     per key entity: the source's first event of that entity comes at least max(24 h, 10% of the
+                 entity's period) after the entity's first event anywhere (spec R1: per key entity, not merged)
+  back, busy     per key entity and known source (back_after_silence(), busy_window())
+  event spike    per key entity and source, hourly stage-1 counts; a source seen for less than a day in 15- or
+                 5-minute bins of its raw pull (short_step()); a sparse source against its active bins (spikes())
+  off hours      per key entity and source, hours of the day it never used on its earlier days (off_hours())
+  first seen     each change lists the hosts, addresses, domains and mail addresses first seen with its key entity
+                 inside it, in that source
   volume spike   per pull, hourly bytes the events state (spikes() with MIN_BYTES)
   web, leak, ids the events the rules matched at pull time (anom_hit), matched again with the current rules (a
                  fixed rule reaches earlier pulls), grouped by rule (or IDS signature and
@@ -32,12 +38,19 @@ NEW_SHARE = 0.10
 CROSS = 900                     # seconds around an IDS alert for the cross-check
 EPISODE_GAP = 6 * 3600          # hits of a rule (or events of a change) more than 6 hours apart are separate episodes
 SEV_ORDER = {"high": 0, "medium": 1, "low": 2}
+OFF_DAYS = 3                    # earlier days with events an entity needs before an hour of the day is unusual for it
+SHORT = ((MIN_HIST * 900, 900), (MIN_HIST * 300, 300))     # a span under a day: 15-minute bins, under 6 h 5-minute
+FIRST_TYPES = ("ip", "host", "domain", "email")
+FIRST_WORD = {"ip": "address", "host": "host", "domain": "domain", "email": "mail address"}
 
 SPIKE_CRITERION = (f"an hour (adjacent hours merged) with at least {{min_n}}, at least {RATIO} times the median hour "
                    f"and a robust z-score (median, MAD) of at least {ZMIN}, on a source with events in at least half "
                    f"of its hours over at least {MIN_HIST} hours")
-NEW_CRITERION = ("the source's first event comes at least max(24 hours, 10% of the period) after the mapped values "
-                 "were first seen in other sources")
+NEW_CRITERION = ("the source's first event of the key entity comes at least max(24 hours, 10% of the entity's "
+                 "period) after the key entity was first seen in other sources")
+OFF_CRITERION = (f"at least {MIN_EVENTS} events of a key entity in a source within an hour of the day (UTC) in which "
+                 f"it had no event in that source on any earlier day, after at least {OFF_DAYS} earlier days with "
+                 f"events there; adjacent hours merged")
 NEW_SPIKE_CRITERION = (NEW_CRITERION + ", and its busiest hour within 24 hours of that first event has at least "
                        f"{MIN_EVENTS} events and either {RATIO} times its median active hour or the source has fewer "
                        f"than {MIN_HIST} active hours")
@@ -52,27 +65,53 @@ def _zs(z):
     return "z ≥ 1,000" if z >= 1000 else f"z {z:g}"
 
 
-def spikes(series, min_n=MIN_EVENTS):
-    """The spikes of an hourly series {hour epoch: n}: [{t0, t1, peak, total, median, z}] (see SPIKE_CRITERION)."""
+def spike_criterion(min_n, step=HOUR, sparse=False):
+    """SPIKE_CRITERION as it applied: the bin it read and, for a sparse source, the bins it compared with."""
+    if step == HOUR and not sparse:
+        return SPIKE_CRITERION.format(min_n=min_n)
+    unit = "hour" if step == HOUR else f"{step // 60}-minute bin"
+    text = (f"a {unit} (adjacent ones merged) with at least {min_n}, at least {RATIO} times the median "
+            f"{'active ' if sparse else ''}{unit} and a robust z-score (median, MAD) of at least {ZMIN}, over at least "
+            f"{MIN_HIST} {unit}s")
+    if step != HOUR:
+        text += (" (a source seen for less than a day is read in 15-minute bins, under 6 hours in 5-minute bins, "
+                 "from its raw events)")
+    if sparse:
+        text += "; the source has events in fewer than half of them, so only its active ones are compared"
+    return text
+
+
+def short_step(span):
+    """The bin for a series spanning fewer than MIN_HIST hours: 15 minutes when that gives MIN_HIST bins, else 5
+    minutes, else None (too short to tell a peak)."""
+    return next((step for need, step in SHORT if span >= need), None)
+
+
+def spikes(series, min_n=MIN_EVENTS, step=HOUR):
+    """The spikes of a series {bin epoch: n} of step-second bins: [{t0, t1, peak, total, median, z, sparse, step}]
+    (see spike_criterion). A sparse series (events in fewer than half its bins: a business-hours application) is
+    judged against its active bins rather than skipped."""
     if not series:
         return []
     h0, h1 = min(series), max(series)
-    n_hours = int((h1 - h0) // HOUR) + 1
-    if n_hours < MIN_HIST:
+    n_bins = int((h1 - h0) // step) + 1
+    if n_bins < MIN_HIST:
         return []
-    vals = [series.get(h0 + i * HOUR, 0) for i in range(n_hours)]
-    if sum(1 for v in vals if v) < MIN_ACTIVE * n_hours:
-        return []
-    med = median(vals)
-    scale = 1.4826 * max(median(abs(v - med) for v in vals), 1)
+    vals = [series.get(h0 + i * step, 0) for i in range(n_bins)]
+    active = [v for v in vals if v]
+    sparse = len(active) < MIN_ACTIVE * n_bins
+    base = active if sparse else vals
+    med = median(base)
+    scale = 1.4826 * max(median(abs(v - med) for v in base), 1)
     out, cur = [], None
     for i, v in enumerate(vals):
         z = (v - med) / scale
         if v >= min_n and v >= RATIO * med and z >= ZMIN:
             if cur is None:
-                cur = {"t0": h0 + i * HOUR, "peak": 0, "total": 0, "median": med, "z": 0}
+                cur = {"t0": h0 + i * step, "peak": 0, "total": 0, "median": med, "z": 0, "sparse": sparse,
+                       "step": step}
                 out.append(cur)
-            cur["t1"] = h0 + (i + 1) * HOUR - 1
+            cur["t1"] = h0 + (i + 1) * step - 1
             cur["peak"] = max(cur["peak"], v)
             cur["total"] += v
             cur["z"] = round(max(cur["z"], z), 1)
@@ -178,6 +217,30 @@ def busy_window(series, p0, p1):
             "out_active": out_active, "out_hours": out_hours}
 
 
+def off_hours(series):
+    """[{t0, t1, count, days}]: the hours of an hourly series {hour epoch: n} with at least MIN_EVENTS events at an
+    hour of the day (UTC) the series had no event at on any earlier day, once it has OFF_DAYS earlier days with
+    events; adjacent hours merged (see OFF_CRITERION). A shift to unusual hours, judged on the entity's own past."""
+    by_day = defaultdict(dict)
+    for h, n in series.items():
+        if n:
+            by_day[int(h // 86400)][h] = n
+    used, out, cur = set(), [], None
+    for k, day in enumerate(sorted(by_day)):
+        hours = by_day[day]
+        for h in sorted(hours):
+            n = hours[h]
+            if k >= OFF_DAYS and (h % 86400) // HOUR not in used and n >= MIN_EVENTS:
+                if cur is not None and cur["t1"] + 1 == h:
+                    cur["t1"] = h + HOUR - 1
+                    cur["count"] += n
+                else:
+                    cur = {"t0": h, "t1": h + HOUR - 1, "count": n, "days": k}
+                    out.append(cur)
+        used |= {(h % 86400) // HOUR for h in hours}
+    return out
+
+
 def _case(ed):
     p = Path(ed) / "case.json"
     return json.loads(p.read_text(encoding="utf-8")) if p.is_file() else {"seeds": []}
@@ -207,6 +270,94 @@ def _held(raws, values):
     return sorted(out)
 
 
+def _name(ed, sd):
+    """How a key entity is named in a finding: a password by whose it is (never its value), others as they are."""
+    if sd.get("kind") == "credential":
+        from voyager import cred_seeds
+        return cred_seeds.label(sd["value"], ed)
+    return sd["value"]
+
+
+def _pulls(ed, case):
+    """{seed value: [(run, tag, (idx, st))]}: the raw pulls holding each key entity's events."""
+    from voyager import pivot_graph as pg
+    out = {}
+    for sd in case.get("seeds", []):
+        if not sd.get("value"):
+            continue
+        try:
+            metas = pg.seed_raw(ed, sd)
+        except Exception:                            # a seed with no raw pull folder
+            metas = []
+        for meta, tag in metas:
+            try:
+                m = json.loads(Path(meta).read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                m = {}
+            run = Path(meta).parent.resolve().relative_to(Path(ed).resolve()).as_posix()
+            out.setdefault(sd["value"], []).append((run, tag or "", (m.get("index", ""), m.get("sourcetype", ""))))
+    return out
+
+
+def _fine(con, have, runs, src, step):
+    """{bin epoch: n} of one key entity in one source, in step-second bins, from its raw pulls' 60-second bins."""
+    out = defaultdict(int)
+    if con is None or "pt_bin" not in have:
+        return out
+    for run, tag, s in runs:
+        if s != src:
+            continue
+        for b, n in con.execute("SELECT b, n FROM pt_bin WHERE run = ? AND tag = ?", (run, tag)):
+            out[int(b // step * step)] += n
+    return out
+
+
+def _first_seen(con, runs, own, keys):
+    """Each change of one key entity gets first_seen: the hosts, addresses, domains and mail addresses first seen
+    with that entity (in any of its pulls) inside the change, in the change's source."""
+    first = {}                                       # (typ, low) -> (tmin, val, source)
+    for run, tag, src in runs:
+        for typ, low, val, tmin in con.execute(
+                f"SELECT typ, low, val, tmin FROM ent WHERE run = ? AND tag = ? AND typ IN "
+                f"({','.join('?' * len(FIRST_TYPES))})", (run, tag, *FIRST_TYPES)):
+            if low in keys or tmin is None:
+                continue
+            k = (typ, low)
+            if k not in first or tmin < first[k][0]:
+                first[k] = (tmin, val, src)
+    for f in own:
+        got = sorted(({"typ": typ, "value": val, "t": int(t)} for (typ, _), (t, val, src) in first.items()
+                      if src == (f["idx"], f["st"]) and f["t0"] <= t <= f["t1"]), key=lambda e: (e["t"], e["value"]))
+        f["first_seen"] = got
+        if got:
+            by = defaultdict(int)
+            for e in got:
+                by[e["typ"]] += 1
+            f["detail"] += "; first seen with it here: " + ", ".join(count(n, FIRST_WORD[t]) for t, n in sorted(by.items()))
+
+
+def _merge(drift):
+    """One change several key entities share (same rule, source and start) is one finding naming them all."""
+    out, at = [], {}
+    for f in drift:
+        f.setdefault("first_seen", [])
+        k = (f["rule"], f["idx"], f["st"], f["t0"])
+        g = at.get(k)
+        if g is None:
+            at[k] = f
+            f["_values"] = {f["value"]}
+            out.append(f)
+            continue
+        g["_values"].add(f["value"])
+        g["t1"] = max(g["t1"], f["t1"])
+        g["count"] = max(g["count"], f["count"])
+        seen = {(e["typ"], e["value"]) for e in g["first_seen"]}
+        g["first_seen"] += [e for e in f["first_seen"] if (e["typ"], e["value"]) not in seen]
+    for f in out:
+        f["value"] = " | ".join(sorted(f.pop("_values")))
+    return out
+
+
 def _label(idx, st):
     return f"{idx} · {st}"
 
@@ -228,66 +379,93 @@ def analyse(ed):
     values = sorted({s["value"] for s in case.get("seeds", []) if s.get("value")})
     findings, hits, notes = [], [], []
 
-    # ---------------------------------------------------------------- timeline (stage-1 hourly counts)
-    per_seed = []                                    # (value, {(idx, st): {hour: n}})
+    # ---------------------------------------------------------------- timeline, per key entity (spec R1)
+    per_seed = []                                    # (seed, its name, {(idx, st): {hour: n}})
     for sd in case.get("seeds", []):
+        if not sd.get("value"):
+            continue
         try:
             s1 = pg.seed_stage1(ed, sd)
         except Exception:                            # a seed whose stage 1 never ran
             s1 = {}
-        per_seed.append((sd.get("value", ""), {k: dict(d["bins"]) for k, d in s1.items()}))
-    series = defaultdict(lambda: defaultdict(int))   # (idx, st) -> hour -> events, every value together
-    for _, srcs in per_seed:
+        per_seed.append((sd, _name(ed, sd), {k: {h: n for h, n in d["bins"].items() if n} for k, d in s1.items()}))
+    series = defaultdict(lambda: defaultdict(int))   # (idx, st) -> hour -> events, every value together (the lanes)
+    for _, _, srcs in per_seed:
         for k, bins in srcs.items():
             for h, n in bins.items():
                 series[k][h] += n
     hours = [h for s in series.values() for h in s]
     period = [min(hours), max(hours) + HOUR - 1] if hours else [None, None]
-    if hours:
-        p0, p1 = period
-        lead = max(NEW_LEAD, NEW_SHARE * (p1 - p0))
-        for (idx, st), s in sorted(series.items()):
-            first = min(s)
-            if first - p0 < lead:                    # a known source: did it come back, or turn busy?
-                back = back_after_silence(s, lead)
-                if back:
-                    findings.append({"cat": "back", "sev": "medium", "rule": "timeline.back",
-                                     "title": "Back after a silence", "criterion": BACK_CRITERION,
-                                     "idx": idx, "st": st, "value": "", "t0": back["t0"], "t1": run_end(s, back["t0"]),
-                                     "count": back["count"], "active": back["active"],
-                                     "detail": f"silent {back['silent']:,} h before; "
-                                               f"{count(back['active'], 'active hour')} after"})
-                busy = busy_window(s, p0, p1)
-                if busy:
-                    findings.append({"cat": "busy", "sev": "medium", "rule": "timeline.busy", "title": "Busy window",
-                                     "criterion": BUSY_CRITERION, "idx": idx, "st": st, "value": "",
-                                     "t0": busy["t0"], "t1": busy["t1"], "count": busy["count"],
-                                     "active": busy["active"],
-                                     "detail": f"events in {busy['active']:,} of its {busy['hours']:,} hours; in "
-                                               f"{busy['out_active']:,} of the other {busy['out_hours']:,} hours"})
+    pulls = _pulls(ed, case)
+    db = ed / "mapper.db"
+    con = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True) if db.is_file() else None
+    drift = []
+    try:
+        have = _tables(con) if con is not None else set()
+        keys = {v.lower() for v in values}
+        for sd, name, srcs in per_seed:
+            mine = [h for s in srcs.values() for h in s]
+            if not mine:
                 continue
-            active = [n for n in s.values() if n]
-            med = median(active)
-            first_day = [n for h, n in s.items() if h < first + 86400]
-            peak = max(first_day)
-            burst = peak >= MIN_EVENTS and (peak >= RATIO * med or len(active) < MIN_HIST)
-            findings.append({"cat": "new", "sev": "high" if burst else "medium", "rule": "timeline.new",
-                             "title": "New source with a spike" if burst else "New source",
-                             "criterion": NEW_SPIKE_CRITERION if burst else NEW_CRITERION,
-                             "idx": idx, "st": st, "value": "", "t0": first, "t1": run_end(s, first),
-                             "count": sum(active), "active": len(active),
-                             "detail": f"first event {utc(first)}, {(first - p0) / 3600:.0f} h after the period starts; "
-                                       f"busiest hour of its first day {count(peak, 'event')}; "
-                                       f"{count(len(active), 'active hour')}"})
-        for value, srcs in per_seed:
-            for (idx, st), bins in sorted(srcs.items()):
-                for sp in spikes(bins):
-                    findings.append({"cat": "spike", "sev": "medium", "rule": "timeline.spike", "title": "Event spike",
-                                     "criterion": SPIKE_CRITERION.format(min_n=f"{MIN_EVENTS} events"),
-                                     "idx": idx, "st": st, "value": value, "t0": sp["t0"], "t1": sp["t1"],
-                                     "count": sp["total"],
-                                     "detail": f"peak {sp['peak']:,} events in an hour; median hour {sp['median']:g}; "
-                                               f"{_zs(sp['z'])}"})
+            q0, q1 = min(mine), max(mine) + HOUR - 1
+            lead = max(NEW_LEAD, NEW_SHARE * (q1 - q0))
+            runs = pulls.get(sd["value"], [])
+            own = []
+            for (idx, st), s in sorted(srcs.items()):
+                if not s:
+                    continue
+                base = {"idx": idx, "st": st, "value": name}
+                first = min(s)
+                if first - q0 < lead:                # a known source: did it come back, or turn busy?
+                    back = back_after_silence(s, lead)
+                    if back:
+                        own.append(dict(base, cat="back", sev="medium", rule="timeline.back",
+                                        title="Back after a silence", criterion=BACK_CRITERION, t0=back["t0"],
+                                        t1=run_end(s, back["t0"]), count=back["count"], active=back["active"],
+                                        detail=f"silent {back['silent']:,} h before; "
+                                               f"{count(back['active'], 'active hour')} after"))
+                    busy = busy_window(s, q0, q1)
+                    if busy:
+                        own.append(dict(base, cat="busy", sev="medium", rule="timeline.busy", title="Busy window",
+                                        criterion=BUSY_CRITERION, t0=busy["t0"], t1=busy["t1"], count=busy["count"],
+                                        active=busy["active"],
+                                        detail=f"events in {busy['active']:,} of its {busy['hours']:,} hours; in "
+                                               f"{busy['out_active']:,} of the other {busy['out_hours']:,} hours"))
+                else:
+                    active = list(s.values())
+                    med = median(active)
+                    peak = max(n for h, n in s.items() if h < first + 86400)
+                    burst = peak >= MIN_EVENTS and (peak >= RATIO * med or len(active) < MIN_HIST)
+                    own.append(dict(base, cat="new", sev="high" if burst else "medium", rule="timeline.new",
+                                    title="New source with a spike" if burst else "New source",
+                                    criterion=NEW_SPIKE_CRITERION if burst else NEW_CRITERION, t0=first,
+                                    t1=run_end(s, first), count=sum(active), active=len(active),
+                                    detail=f"first event {utc(first)}, {(first - q0) / 3600:.0f} h after the key "
+                                           f"entity's first event; busiest hour of its first day "
+                                           f"{count(peak, 'event')}; {count(len(active), 'active hour')}"))
+                span = max(s) - first + HOUR
+                step = HOUR if span >= MIN_HIST * HOUR else short_step(span)
+                bins = s if step == HOUR else _fine(con, have, runs, (idx, st), step) if step else {}
+                for sp in spikes(bins, step=step or HOUR):
+                    per = "an hour" if sp["step"] == HOUR else f"{sp['step'] // 60} minutes"
+                    own.append(dict(base, cat="spike", sev="medium", rule="timeline.spike", title="Event spike",
+                                    criterion=spike_criterion(f"{MIN_EVENTS} events", sp["step"], sp["sparse"]),
+                                    t0=sp["t0"], t1=sp["t1"], count=sp["total"],
+                                    detail=f"peak {sp['peak']:,} events in {per}; median "
+                                           f"{'active ' if sp['sparse'] else ''}bin {sp['median']:g}; {_zs(sp['z'])}"))
+                for o in off_hours(s):
+                    own.append(dict(base, cat="offhours", sev="medium", rule="timeline.offhours",
+                                    title="Active at unusual hours", criterion=OFF_CRITERION, t0=o["t0"], t1=o["t1"],
+                                    count=o["count"],
+                                    detail=f"{count(o['count'], 'event')} at hours of the day it never used on its "
+                                           f"{count(o['days'], 'earlier day')} with events here"))
+            if own and "ent" in have:
+                _first_seen(con, runs, own, keys)
+            drift += own
+    finally:
+        if con is not None:
+            con.close()
+    findings += _merge(drift)
 
     # ---------------------------------------------------------------- what the pulls caught
     db = ed / "mapper.db"
@@ -465,7 +643,7 @@ def _cross_check(ed, findings, hits):
         f["related"] = sorted(rel.values(), key=lambda r: (-r["count"], r["source"]))
         det = {}
         for o in findings:
-            if o["cat"] in ("ids", "new", "spike", "volume", "back", "busy"):
+            if o["cat"] in ("ids", "new", "spike", "volume", "back", "busy", "offhours"):
                 continue
             for i in o["hits"]:
                 h = hits[i]

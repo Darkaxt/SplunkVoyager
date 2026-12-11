@@ -2257,3 +2257,73 @@ Ruling: "Redraw graph and report" replaces the "Rebuild graph" job title. Cost i
   (`test_real_passwords_are_not_taken_for_references_or_hashes`). Fixed with it: opening the page checked every
   finished entities job's process (`test_finished_jobs_are_not_checked_for_life`), and a step's credential rows were
   deduplicated by a list scan (now a set; no behaviour change, no test).
+
+## Spec R: one investigation workspace on one episode model (authorized 2026-12-11)
+
+Source: an external review of Releases 14.2-14.5 and its two follow-ups. The owner asked for it to be carried out
+in full, with no shortcuts or partial substitutes. Ambiguities go back to the reviewer; nothing below is narrowed
+without the owner.
+
+### Requirements
+
+| ID | Requirement | Acceptance |
+| --- | --- | --- |
+| R1 | Per-entity behavioural drift: new source, back after a silence, busy window and spike computed per key entity and source (not all seeds merged); first-seen hosts, addresses and actions per entity inside a change; the entity's active-hour profile and off-hours shifts; short periods (< 24 h) and sparse sources read in 5- and 15-minute bins, never skipped for few active hours | each drift finding names its key entity and states its criterion; a 6-hour investigation finds its peaks |
+| R2 | `voyager/families/` read at pull time: each event kind keeps its family and canonical fields (user, source, destination, host, action, outcome ...) | the map holds them; roles come from fields, the word heuristic only for events no family reads |
+| R3 | Family-driven semantic detections on canonical fields, beside or instead of the raw-text regexes: Windows/AD (4648, 4672, 4720, 4728, 4769 RC4, 4698, 7045, a web process spawning a shell), Unix (sudo, a reverse shell on its own, execution from /tmp), HTTP (4xx/5xx bursts, response-size outliers), Vault/secret read spikes, Authorization Basic/Bearer and token leaks | each rule states its criterion; invented events of each kind are found |
+| R4 | Logons keep their whole context: logon type (via), OS users, failure codes, success after a lockout, the raw evidence | the report and workbook show them |
+| R5 | Cross-source corroboration: an episode another source's episode confirms through a shared entity in time says so; an unlinked high-severity finding is never baseline: it is listed as "not linked to the scenario" | shown in the report |
+| R6 | ONE episode model: every detection and every change is an episode E1..En (credentials K1..Kn), with four zoom levels, one shared-entity linker (the I3 host/time linker retired), folded event kinds with in-window examples, no Steps / Anomalous activity / Changes split | one ID scheme in the report and the workspace |
+| R7 | The report is rebuilt on the episodes: forest to tree, What happened folded and hyperlinked, baseline collapsed | read on the real #153 report |
+| R8 | One store API serving entities, episodes, links and series from mapper.db | the workspace and the export read only it |
+| R9 | The investigation workspace: Maltego-style signal canvas (left, ~50%): key entities, episodes, linking and driving entities; drop or add a key entity and watch it expand live; baseline hidden; right-click "Mark as baseline/expected" silences a node in the canvas and the report | usable on the real investigation |
+| R10 | A full-width, resizable video-editor timeline under both panes: playhead scrubbing, play / pause / step, cumulative or sliding window, zoom into peaks | synced with the canvas and the report |
+| R11 | The live report on the right (~50%, resizable), synced: a click or scrub in any pane selects the same episode in the other two | |
+| R12 | Export: one self-contained HTML report (scripts and data inside) plus the Excel workbook | opens offline |
+| R13 | Retire the entities/graph.html build, the graph.db seen-with hairball page and the dead Time resolution / Source nodes controls | nothing links to them |
+| R14 | The self-improving loop is canonical parser extraction only, not report regex or prose patches | process rule |
+| R15 | Installed copies auto-update: stored investigations keep opening (REPORT_VERSION, older maps read with stated limits) | |
+
+### Stages
+
+| Stage | Covers | Verification |
+| --- | --- | --- |
+| A1 per-entity drift | R1 | test file for drift; the next real report |
+| A2 families in the map, semantic detections, auth context | R2, R3, R4 | rule tests on invented events; real report |
+| A3 episode model, one linker, corroboration, report rebuilt | R5, R6, R7, R15 | report tests; real report |
+| B1 store API | R8 | API tests |
+| B2 workspace: canvas, timeline, live report, sync, mark as baseline | R9, R10, R11 | the page driven in the isolated harness |
+| B3 export, retirements | R12, R13 | export opens offline; no links left |
+
+R14 applies throughout.
+
+### Answers from the reviewer (2026-12-11)
+
+The four zoom levels (R6, R7, R12) are four levels of one report, the same in the live pane and the export, drawn by
+ONE renderer so the two never drift:
+
+1. Forest, one screen: a key-figure strip (key entities, period, sources covered and the sources not pulled, onsets
+   and peaks, high-severity findings, credentials in clear); the most likely scenario as one line per episode with
+   E/K chips and "shown via <entity>" marks, no raw kinds; one-line answers (initial access, commands ran vs sent,
+   credentials in clear vs tokens, risky logons, data out, IDS alerts); the visible "not linked to the scenario"
+   list; a collapsed Baseline drawer.
+2. Time and peaks: the swimlane timeline (the workspace scrubber; in the export an interactive scrubber with a
+   static print fallback) and one chronological episode table with filters: All, Scenario chain, New sources and
+   peaks, Attack detections, Unlinked high, Baseline.
+3. One card per episode (replaces Steps and Anomalous activity): why it stood out (new, back, peak, off-hours,
+   drivers, first-seen entities); event context (the family's role, folded kinds with count, span, entities and an
+   in-window example; the rest under a fold, no caps); the detections inside it, payloads grouped by pattern.
+4. Evidence: Credentials found (K), logons with their whole context, indicators cross-linked to episodes,
+   recommended actions, scope, criteria and coverage limits, folded raw events, the workbook.
+
+Mark as baseline/expected (R9): per investigation only, kept in the investigation's own store, reversible from the
+Baseline drawer. Never carried to other investigations; an organisation-wide suppression would be a separate,
+explicit setting beside the blocklist.
+
+### Ledger
+
+| Stage | State | Evidence |
+| --- | --- | --- |
+| A1 | DONE (Release 15.0) | tests/test_drift.py (per-entity new source, shared change merged, first seen with the key entity, 15/5-minute bins, sparse source, off hours, report line); report-affected tests pass |
+| A1 gap | tracked_deferral -> A2 | R1 "first-seen actions per entity" needs the families' canonical action field (R2); verified with A2's tests |
+| A2 | ACTIVE | |

@@ -1,5 +1,20 @@
 # Release notes
 
+## Release 15.0 (2026-12-11): changes read per key entity
+
+The first stage of the investigation-workspace refactor (spec R, stage A1).
+
+- New sources, returns after a silence, busy windows and spikes are now found for each key entity on its own. A
+  source that one key entity used from the start but another reached only later is a change for the second. A change
+  several key entities share is one finding naming them all, and the report line says whose change it is.
+- Each change lists the hosts, addresses, domains and mail addresses first seen with its key entity inside it; the
+  report marks them "first seen with the key entity".
+- A source seen for less than a day is read in 15-minute bins (5-minute under six hours), so a short triage window
+  finds its peaks. A source active only part of the time (business hours) is compared with its active hours instead
+  of being skipped. Each spike states which bins it read.
+- New finding: "Active at unusual hours", a key entity with events at an hour of the day it never used on its earlier
+  days in that source (criterion stated).
+
 ## Release 14.6 (2026-12-11): fixes to 14.3-14.5
 
 - **Examples are back.** 14.4 asked for each kind's example inside its change, but the map kept only a kind's very

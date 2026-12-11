@@ -8,7 +8,8 @@ Generic: no wording of a particular source or attack. Reads only the report's mo
 contents (window.contents): nothing per event is held here."""
 import re
 
-ONSET_RULES = ("timeline.new", "timeline.back", "timeline.busy", "timeline.spike", "timeline.volume")
+ONSET_RULES = ("timeline.new", "timeline.back", "timeline.busy", "timeline.spike", "timeline.volume",
+               "timeline.offhours")
 
 
 def _key(typ, v):
@@ -23,14 +24,23 @@ def _step_ents(s, keys):
     return out
 
 
+def _who(f):
+    """The key entities a change is about (spec R1: drift is per key entity); an older stored result names none."""
+    vals = [v for v in str(f.get("value") or "").split(" | ") if v]
+    if not vals:
+        return "the key entities"
+    return vals[0] if len(vals) == 1 else ", ".join(vals[:-1]) + " and " + vals[-1]
+
+
 def _onset_what(f):
+    who = _who(f)
     if f["rule"] == "timeline.new":
-        return "first events of the key entities in this source" + (
-            ", with a spike" if "spike" in f["title"].lower() else "")
-    return {"timeline.back": "the key entities back in this source after a silence",
-            "timeline.busy": "a busy window of the key entities in this source",
-            "timeline.volume": "a volume spike in this source"}.get(f["rule"], "a spike of the key entities' events "
-                                                                                 "in this source")
+        return f"first events of {who} in this source" + (", with a spike" if "spike" in f["title"].lower() else "")
+    return {"timeline.back": f"{who} back in this source after a silence",
+            "timeline.busy": f"a busy window of {who} in this source",
+            "timeline.offhours": f"{who} active here at hours of the day never used before",
+            "timeline.volume": "a volume spike in this source"}.get(f["rule"], f"a spike of the events of {who} in "
+                                                                               "this source")
 
 
 def _same_pattern(a, b):
@@ -52,11 +62,15 @@ def build(res, model, keys):
     for w in onsets:
         vals = [v for v in ((cont.get(w["f"]["id"]) or {}).get("values") or [])
                 if str(v["value"]).lower() not in keys]
+        fs = w["f"].get("first_seen")              # A1: first seen with its key entity; older results: in the source
+        new = (lambda v: _key(v["typ"], v["value"]) in {_key(e["typ"], e["value"]) for e in fs}) \
+            if fs is not None else (lambda v: v["new"])
+        label = "first seen with the key entity" if fs is not None else "first seen here"
         items.append({"t": w["f"]["t0"], "t1": w["f"]["t1"] or w["f"]["t0"], "source": w["f"]["source"],
                       "kind": "onset", "obj": w, "what": _onset_what(w["f"]),
                       "ents": {_key(v["typ"], v["value"]): str(v["value"]) for v in vals},
                       "notes": {_key(v["typ"], v["value"]): ", ".join(
-                          x for x, on in (("first seen here", v["new"]), ("driver", v["driver"])) if on)
+                          x for x, on in ((label, new(v)), ("driver", v["driver"])) if on)
                           for v in vals},
                       "drivers": {_key(v["typ"], v["value"]) for v in vals if v["driver"]}, "inside": [],
                       # Z2: the kinds of its events; {"old": samples}: pulled before they were counted; False: not
