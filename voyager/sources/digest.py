@@ -18,7 +18,7 @@ from voyager import families
 from voyager.sources.anonymise import ValueSet, _checked_names, _found, key_ok
 from voyager.sources.shape import KEEP_CLOSE, KEEP_OPEN, keywords, normalize, pieces, segments, token
 
-VERSION = 26                                      # Release 13: the network analysis and the graph in the report
+VERSION = 27                                      # Release 13.1: credentials as placeholders and shapes
 
 
 def _rules_version() -> str:
@@ -94,7 +94,7 @@ class _Masker:
             return ["t", token(x)]
         return [kind, x]
 
-    def values(self, text: str, hosts=(), known=None) -> str:
+    def values(self, text: str, hosts=(), known=None, firm=None) -> str:
         """text with the mapped values, the entity map's `known` values ({low: type}), the given hosts and the
         extracted entities as their typed placeholders, where they stand alone; nothing else masked (the incident
         report's own wording). A map value or host that is a segment of a Windows path (`C:\\Windows\\System32`)
@@ -103,6 +103,9 @@ class _Masker:
         low_text = text.lower()
         repl = {low: ph for low, ph in self.seed_of.items() if low and low in low_text}
         soft = set()
+        for low, typ in (firm or {}).items():
+            if low in low_text and low not in repl:
+                repl[low] = self.placeholder(typ, low)
         for low, typ in (known or {}).items():
             if low in low_text and low not in repl:
                 repl[low] = self.placeholder(typ, low)
@@ -307,7 +310,7 @@ def build(ed, pseudonym, inv_ps: str):
         rd.close()
 
 
-_WHEN = re.compile(r"\b(\d{4}-\d\d-\d\d \d\d:\d\d(?::\d\d)?) UTC\b")
+_WHEN = re.compile(r"\b(\d{4}-\d\d-\d\d \d\d:\d\d(?::\d\d)?)(?: UTC\b)?")
 _TOKEN = re.compile(r"[^\s`'\"(),;<>{}\[\]|*]+")
 
 
@@ -360,7 +363,11 @@ def _incident(ed, res, masker, src_name, base, con):
     from voyager.analyzers import incident
     try:
         res, model, _, _ = incident.prepare(ed, res)
-        md = incident.markdown("Incident report", res, model)
+        # L5: each credential value as a placeholder (the same one wherever the value appears), never the value;
+        # its verdict and shape stay in its row
+        secrets = {}
+        md = incident.markdown("Incident report", res, model,
+                               secret=lambda r: secrets.setdefault(r["value"], f"SECRET_{len(secrets) + 1}"))
     except Exception:                                    # noqa: BLE001 - the digest goes on without the report
         return ["", "### Incident report", "", "(the report could not be written for this investigation)"]
     labels = {}
@@ -373,6 +380,13 @@ def _incident(ed, res, masker, src_name, base, con):
     # Release 12: the logons' hosts and accounts, and every value an anomalous window names, as placeholders too
     hosts |= {r[1] for r in res["logons"]["rows"] if r[1]} | set(res["logons"].get("src_hosts") or ())
     accounts = {r[0].lower() for r in res["logons"]["rows"] if r[0]}
+    # L5: an account named with a credential is a value wherever it stands, its domain and name parts too
+    firm = {}
+    for r in model.get("creds") or []:
+        a = r["account"].lower()
+        if a:
+            firm[a] = "account"
+            firm.update({p: "account" for p in re.split(r"[\\/@:]", a) if len(p) >= 2})
     extra = {}
     for c in (res.get("windows") or {}).values():
         extra.update({v["value"].lower(): v["typ"] for v in c["drivers"]})
@@ -396,7 +410,7 @@ def _incident(ed, res, masker, src_name, base, con):
     # a logon's account is a value whatever its length ("jd"); only a word of the report's own stays
     known = {**{k: t for k, t in extra.items() if len(k) >= 3 and k not in common},
              **{a: "account" for a in accounts if a not in common}, **_known(con, body)}
-    return lines + [masker.values(line, hosts, known) for line in body]
+    return lines + [masker.values(line, hosts, known, firm) for line in body]
 
 
 def _share_templates(out):

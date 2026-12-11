@@ -1490,16 +1490,51 @@ def delete_entities(slug, values=None):
         return _report_job(d)
 
 
-def _report_job(d):
+def _report_job(d, meta=None):
     """K1: the report written again on its own, when nothing else is rebuilt; only when there is something left to
     tell (mapped values or a network run)."""
-    seeds = _read(d / "entities" / "case.json", {}).get("seeds")
-    if not seeds and not any(p.is_dir() for p in (d / "network").glob("*")):
+    if not _has_report_input(d):
         _drop_report(d)                     # nothing left to tell: no report of what is gone
         return None
-    jid = _new_job(d, "entities", "Incident report", [_report_step(d)], lock="entities")
+    jid = _new_job(d, "entities", "Incident report", [_report_step(d)], lock="entities", meta=meta)
     _spawn(d / "jobs" / jid)
     return jid
+
+
+def _has_report_input(d):
+    return bool(_read(d / "entities" / "case.json", {}).get("seeds")) or \
+        any(p.is_dir() for p in (d / "network").glob("*"))
+
+
+_STAMP = re.compile(r'<meta name="voyager-report" content="(\d+)">')
+
+
+def refresh_report(slug):
+    """L6 (owner, 2026-12-11: no button to find): opening an investigation whose report is missing or was written by
+    an older report format queues one report job, from the results already on disk (no search, no remap). Not when
+    there is nothing to tell, not while an entities job is queued or running (it writes the report as it ends), and
+    once per report format: a job already queued for this format, finished or failed, is not queued again. Returns
+    the job id, or None."""
+    from voyager.analyzers import incident
+    d = inv_dir(slug)
+    if not _has_report_input(d):
+        return None
+    try:
+        with open(d / "entities" / "incident_report.html", encoding="utf-8", errors="replace") as fh:
+            m = _STAMP.search(fh.read(4096))
+        if m and int(m.group(1)) >= incident.REPORT_VERSION:
+            return None
+    except FileNotFoundError:
+        pass
+    jobs = d / "jobs"
+    for jd in (sorted(p for p in jobs.iterdir() if p.is_dir()) if jobs.is_dir() else ()):
+        job = _read(jd / "job.json", {}) or {}
+        if (job.get("meta") or {}).get("report") == incident.REPORT_VERSION:
+            return None
+        if job.get("lock") == "entities" and job.get("status") in ("queued", "running", "waiting") and \
+                job_status(d, jd.name, tail=0)["status"] in ("queued", "running", "waiting"):
+            return None
+    return _report_job(d, meta={"report": incident.REPORT_VERSION})
 
 
 def _drop_report(d):

@@ -60,6 +60,9 @@ RULE_PHASE = {"web.sqli": "access", "web.traversal": "access", "web.xss": "acces
               "net.probing": "probing", "net.access": "access", "net.execution": "execution",
               "net.creds": "credentials"}
 ENTRY = ("probing", "valid", "access", "execution", "persistence")
+# the report's format: raised when a release changes what the report says, so opening an investigation writes its
+# report again once (L6); not the app version, so an unrelated update rewrites nothing
+REPORT_VERSION = 2                       # Release 13.1: credentials the reader can check
 SEV_ORDER = {"high": 0, "medium": 1, "low": 2}
 
 _KEY = re.compile(r"(-----BEGIN [A-Z ]*PRIVATE KEY-{0,5})(.*?)(-----END [A-Z ]*PRIVATE KEY-----|$)", re.S)
@@ -238,10 +241,45 @@ def build(res, seeds):
     """The report's model: steps (with payloads, indicators, links), phases, entry point and indicators."""
     from voyager import pivot_graph
     from voyager.analyzers.anomalies import rules
+    from voyager.analyzers.incident import creds as cr
     hits = res["hits"]
     steps, context = [], []
+    found = {}                                   # (value, account) -> its row in "Credentials found" (L2)
+
+    def register(c, f, channel, host, t, hit=None, run=None, events=1):
+        k = (c["value"], (c.get("account") or "").lower())
+        r = found.get(k)
+        if r is None:
+            v, why = cr.verdict(c["value"])
+            found[k] = r = {"value": c["value"], "account": c.get("account") or "", "verdict": v, "why": why,
+                            "shape": cr.shape(c["value"]), "fields": {}, "channels": {}, "sources": {}, "hosts": set(),
+                            "t0": None, "t1": None, "events": 0, "steps": [], "hits": set(), "runs": {}}
+        r["fields"][c["field"]] = None
+        r["channels"][channel] = None
+        r["sources"][f["source"]] = None
+        for x in ([host] if isinstance(host, str) else host or []):
+            if x:
+                r["hosts"].add(x)
+        for x in (t if isinstance(t, (list, tuple)) else (t, t)):
+            if x is not None:
+                r["t0"] = x if r["t0"] is None or x < r["t0"] else r["t0"]
+                r["t1"] = x if r["t1"] is None or x > r["t1"] else r["t1"]
+        r["events"] += events
+        if hit is not None:
+            r["hits"].add(hit)
+        if run:
+            r["runs"][run] = None
+        return r
+
     for f in res["findings"]:
         payloads, events, ents, hosts, sigs = {}, [], {}, set(), {}
+        mine, mine_ids = [], set()              # a set beside the list: thousands of values in one step (review)
+        for c in f.get("creds") or []:           # a network run's credentials, with their values (L4)
+            r = register(c, f, "url", c.get("hosts"), (c.get("t0"), c.get("t1")), run=f.get("map"),
+                         events=int(c.get("events") or 0))
+            if id(r) not in mine_ids:
+                mine_ids.add(id(r))
+                mine.append(r)
         for i in f.get("hits") or []:
             h = hits[i]
             text = mask(rules._text(str(h["raw"] or "")))
@@ -256,6 +294,11 @@ def build(res, seeds):
                      + f": {a.get('src') or '?'} -> {a.get('dst') or '?'}", "")
             else:
                 p = isolate(str(h["raw"] or ""), f["rule"])
+            for c in cr.collect(rules._text(str(h["raw"] or ""))):
+                r = register(c, f, _channel(p[1]) if f["rule"] != "ids.alert" else "log", h["host"], h["t"], hit=i)
+                if id(r) not in mine_ids:
+                    mine_ids.add(id(r))
+                    mine.append(r)
             slot = payloads.get(p)
             if slot is None:
                 payloads[p] = slot = [1, h["t"], set()]
@@ -285,7 +328,14 @@ def build(res, seeds):
         s = {"f": f, "phase": phase_of(f), "hits": set(f.get("hits") or []), "hosts": sorted(hosts), "ents": ents, "sigs": sigs,
              "payloads": f.get("payloads", 0) if pats is not None else len(payloads),
              "patterns": pats if pats is not None else patterns(payloads),
-             "events": sorted(events, key=lambda e: (e[0] is None, e[0] or 0)), "link": None, "led": []}
+             "events": sorted(events, key=lambda e: (e[0] is None, e[0] or 0)), "link": None, "led": [],
+             "creds": mine}
+        # L3: a credential step whose values are none in clear (a hash, a mask, a reference, a key ID) is not an
+        # attack step; its values stay in "Credentials found" with their verdicts
+        if f["rule"] in ("leak.secret", "net.creds") and mine and all(r["verdict"] != cr.CLEAR for r in mine):
+            continue
+        for r in mine:
+            r["steps"].append(s)
         # new sources and spikes are context: changes in the period, not attack patterns (owner, 2026-12-10:
         # clarity, less is better); they are listed apart, not told as steps
         (context if s["phase"] == "follow" else steps).append(s)
@@ -293,6 +343,10 @@ def build(res, seeds):
         s["n"] = n
     for n, s in enumerate(context, 1):
         s["n"] = f"C{n}"
+    creds = sorted(found.values(), key=lambda r: (r["t0"] is None, r["t0"] or 0, r["verdict"] != cr.CLEAR,
+                                                  r["value"], r["account"]))
+    for n, r in enumerate(creds, 1):
+        r["n"] = f"K{n}"
 
     # I3: each step's link to an earlier one
     for j, s in enumerate(steps):
@@ -369,7 +423,7 @@ def build(res, seeds):
         if s["link"] and s["link"]["kind"] == "indicator":
             s["link"]["shared"].sort(key=lambda v: (spread.get(v, 0), v))
     return {"steps": steps, "context": context, "phases": phases, "entry": entry, "sign": sign,
-            "indicators": indicators, "wide": wide}
+            "indicators": indicators, "wide": wide, "creds": creds}
 
 
 def _hosts_of(s):
@@ -541,6 +595,62 @@ def creds_by_disclosure(steps):
     return "; ".join(parts)
 
 
+# where a credential was disclosed, as a table cell
+_DISCLOSED_CELL = {"log": "log record", "ran": "process command line", "body": "request body or header",
+                   "url": "request URL"}
+
+
+def _rows_text(hits):
+    """The workbook's Events sheet rows of these hits (hit i is row i + 2), runs of rows joined."""
+    rows = sorted(i + 2 for i in hits)
+    parts, a = [], None
+    for j, x in enumerate(rows):
+        if a is None:
+            a = x
+        if j + 1 == len(rows) or rows[j + 1] != x + 1:
+            parts.append(str(a) if a == x else f"{a}-{x}")
+            a = None
+    if not parts:
+        return ""
+    return f"Events sheet row{'s' if len(rows) > 1 else ''} {', '.join(parts)}"
+
+
+def cred_value(r):
+    """A credential value as the section shows it: as found; a private key by its first line and length."""
+    v = r["value"]
+    if r["verdict"] == "private key":            # a block of thousands of characters: its header and length; the
+        m = _KEY.match(v)                         # whole block is in the raw events the row points to
+        return f"{m.group(1) if m else 'private key'} ... ({len(v):,} characters)"
+    return v
+
+
+def cred_rows(model, secret=None):
+    """The cells of "Credentials found", one row per distinct value and account: ref, value (through secret when
+    given: the digest's placeholder), verdict and why, shape, account, field, where disclosed, sources, hosts, first,
+    last, events, steps, where the raw events are."""
+    out = []
+    for r in model.get("creds") or []:
+        raw = "; ".join(x for x in [_rows_text(r["hits"])] + [f"network run {j} (credentials.jsonl)" for j in r["runs"]]
+                        if x)
+        out.append([r["n"], secret(r) if secret else cred_value(r), f"{r['verdict']} ({r['why']})", r["shape"],
+                    r["account"] or "not named", ", ".join(r["fields"]),
+                    ", ".join(_DISCLOSED_CELL[c] for c in r["channels"]), ", ".join(r["sources"]),
+                    ", ".join(sorted(r["hosts"])) or "no host named", when(r["t0"]), when(r["t1"]), f"{r['events']:,}",
+                    ", ".join(str(s["n"]) for s in r["steps"]) or "none (not an attack step)", raw])
+    return out
+
+
+CRED_HEAD = ["Ref", "Value", "Verdict", "Shape", "Account", "Field", "Disclosed in", "Sources", "Hosts", "First",
+             "Last", "Events", "Steps", "Raw events"]
+CRED_NOTE = ("every credential value the detections' events hold, as found, with its verdict: only values in clear "
+             "are leaks; a hash, a mask, a reference or a key ID is listed so the verdict can be checked. Values in "
+             "clear appear only here; the steps name these rows")
+
+
+def _md_text(s):
+    return _cell(str(s).replace("\\", "\\\\"))
+
+
 def _bare(excerpt):
     """An excerpt without the marks of the event text cut around it."""
     return excerpt.removeprefix("… ").removesuffix(" …")
@@ -603,6 +713,16 @@ def summary(res, model):
             if t0 is not None and c0 is not None and t0 != c0:     # the same time: given to the command
                 text += (f"; they appeared {gap(c0 - t0)} before the first command, which may have used them"
                          if t0 < c0 else f"; they appeared {gap(t0 - c0)} after the first command")
+        clear = [r["n"] for r in model.get("creds") or [] if r["verdict"] == "in clear"]
+        if clear:
+            text += f"; values in Credentials found {', '.join(clear)}"
+        rest = {}
+        for r in model.get("creds") or []:
+            if r["verdict"] != "in clear":
+                rest[r["verdict"]] = rest.get(r["verdict"], 0) + 1
+        if rest:
+            text += ("; " + _plural(sum(rest.values()), "other value") + " not in clear ("
+                     + ", ".join(f"{v} {n:,}" for v, n in rest.items()) + "), listed there with their verdicts")
         out.append(("Credentials in clear", text + "."))
     if lg and lg["analysis"]["logons"]:
         out.append(("Logons", logon_line(lg, steps)))
@@ -936,7 +1056,7 @@ def _context_detail(f):
     return mask(re.sub(r"^first event [^;]*;\s*", "", f.get("detail") or ""))
 
 
-def markdown(title, res, model):
+def markdown(title, res, model, secret=None):
     L = [f"# {title}", "", "## Summary", ""]
     L += [f"- **{k}**: {v}" for k, v in summary(res, model)]
     L += ["", "## Timeline", ""]
@@ -959,6 +1079,8 @@ def markdown(title, res, model):
               f"- when: {_range(f['t0'], f['t1'])}; {_amount(f)}",
               f"- where: {f['source']}, {_hosts_of(s)}; {f['sev']} severity",
               f"- link: {link_sentence(s)}"]
+        if s.get("creds"):
+            L.append(f"- credentials: {', '.join(r['n'] for r in s['creds'])} (see Credentials found)")
         if not s["patterns"]:
             L.append(f"- detail: {mask(f.get('detail') or '')}")
         L.append("")
@@ -976,6 +1098,13 @@ def markdown(title, res, model):
             L.append("")
     if not model["steps"]:
         L += ["None.", ""]
+    if model.get("creds"):
+        L += ["## Credentials found", "", f"{CRED_NOTE[0].upper()}{CRED_NOTE[1:]}.", "",
+              "| " + " | ".join(CRED_HEAD) + " |", "|" + " --- |" * len(CRED_HEAD)]
+        for c in cred_rows(model, secret):
+            c[1] = _cell(_code(c[1]))
+            L.append("| " + " | ".join([c[0], c[1]] + [_md_text(x) for x in c[2:]]) + " |")
+        L.append("")
     L += ["## Anomalous activity", ""]
     for x in windows(res, model):
         w, c = x["w"], x["contents"]
@@ -1042,7 +1171,8 @@ def _row(cells, tag="td"):
 
 
 def render_html(title, res, model):
-    H = ["<!DOCTYPE html>", '<html lang="en"><head><meta charset="utf-8">', f"<title>{_e(title)}</title>",
+    H = ["<!DOCTYPE html>", '<html lang="en"><head><meta charset="utf-8">',
+         f'<meta name="voyager-report" content="{REPORT_VERSION}">', f"<title>{_e(title)}</title>",
          f"<style>{CSS}</style></head><body>", f"<h1>{_e(title)}</h1>", "<h2>Summary</h2>", '<ul class="sit">']
     H += [f"<li><b>{_e(k)}</b>: {_e(v)}</li>" for k, v in summary(res, model)]
     H += ["</ul>", "<h2>Timeline</h2>"]
@@ -1071,6 +1201,9 @@ def render_html(title, res, model):
               f"<p>when: {_e(_range(f['t0'], f['t1']))}; {_e(_amount(f))}<br>where: {_e(f['source'])}, "
               f'{_e(_hosts_of(s))}; <span class="sev-{_e(f["sev"])}">{_e(f["sev"])} severity</span></p>',
               f'<p class="link">{_e(link_sentence(s))}</p>']
+        if s.get("creds"):
+            H.append("<p>credentials: " + ", ".join(f'<a href="#cred-{r["n"]}">{r["n"]}</a>' for r in s["creds"])
+                     + "</p>")
         if not s["patterns"]:
             H.append(f"<p>detail: {_e(mask(f.get('detail') or ''))}</p>")
         if s["patterns"]:
@@ -1092,6 +1225,13 @@ def render_html(title, res, model):
         H.append("</div>")
     if not model["steps"]:
         H.append("<p>None.</p>")
+    if model.get("creds"):
+        H += ["<h2>Credentials found</h2>", f"<p>{_e(CRED_NOTE[0].upper() + CRED_NOTE[1:])}.</p>",
+              "<table>" + _row(CRED_HEAD, "th")]
+        for c in cred_rows(model):
+            cells = [f'<span id="cred-{_e(c[0])}">{_e(c[0])}</span>', f"<code>{_e(c[1])}</code>"]
+            H.append(_row(cells + [_e(x) for x in c[2:]]))
+        H.append("</table>")
     H.append("<h2>Anomalous activity</h2>")
     for x in windows(res, model):
         w, c = x["w"], x["contents"]
