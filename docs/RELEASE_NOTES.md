@@ -1,5 +1,21 @@
 # Release notes
 
+## Release 13 (2026-12-11): a single report with everything
+
+- **The report writes itself**: every job that changes what it tells (Search and map, a change of the graph options,
+  removing mapped values, a network analysis run and its re-analysis) ends with an "Incident report" step. The
+  "Incident report" and "Rebuild graph" buttons are gone; the page's toolbar links the report once it exists.
+  Changing the time resolution or the source nodes redraws the graph and rewrites the report without searching Splunk.
+- **The evolution graph is in the report**: an "Evolution graph" section after the timeline shows it.
+- **The network analysis is in the report**: each run's payloads become attack steps, one per attack category and
+  stage, with their requests, first and last time, source addresses and target sites. Extraction and exploitation
+  payloads are listed in full; probing and enumeration patterns are counted with one example; each step links the
+  run's attack map, which holds every payload. Credentials seen in request URLs are one step, their values masked.
+  An investigation with network runs and no mapped values gets the report too.
+- "Analyse log structure" (the shapes reports) moved into a "Diagnostics" fold.
+- After the update, run any job (or change a graph option) once to write the new report.
+- The shapes digest (version 26) carries the network steps, run titles and sites replaced by placeholders.
+
 ## Release 12 (2026-12-11): one incident report, built on the timeline
 
 - **One report**: the entity mapper offers the incident report alone; it now tells what the anomalies and

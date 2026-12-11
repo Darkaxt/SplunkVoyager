@@ -13,7 +13,8 @@
         {% if inv.notes %} · {{ inv.notes }}{% endif %}
       </div>
     </div>
-    <div><a class="b" href="{{ url_for('workbench.graph_page', slug=inv.slug) }}" title="Splunktego: pivot on entities, facts arrive newest first">Graph</a>
+    <div><a class="b" id="inv-report" target="_blank" href="/inv/{{ inv.slug }}/files/{{ inv.report or 'entities/incident_report.html' }}" {% if not inv.report %}hidden{% endif %} title="One report of the investigation: summary, timeline, evolution graph, steps with their evidence, anomalous activity, logons, indicators. Every job that changes it writes it again">Incident report</a>
+    <a class="b" href="{{ url_for('workbench.graph_page', slug=inv.slug) }}" title="Splunktego: pivot on entities, facts arrive newest first">Graph</a>
     <button class="danger" id="inv-delete" title="Stops its jobs and removes all its data">Delete investigation</button></div>
   </div>
   <div id="range-editor" class="panel" style="display:none;margin-top:10px">
@@ -96,15 +97,18 @@
           <div><label class="f">Source nodes</label>
             <select id="em-group"><option value="sourcetype" selected>per sourcetype</option><option value="index">per index</option><option value="index-sourcetype">per index + sourcetype</option></select></div>
         </div>
+        <div class="hint">Changing the time resolution or the source nodes redraws the graph and the incident report from what is already pulled; Splunk is not searched.</div>
       </details>
       <div class="actions">
         <button class="primary" id="em-run">Search and map</button>
-        <button id="em-rebuild" {% if not inv.entities.seeds %}disabled{% endif %}>Rebuild graph</button>
         <span id="em-analyzers">{% for a in inv.entities.analyzers %}{% if a.listed is sameas false %}{% elif a.broken %}<span class="pill" title="This analyzer cannot load: {{ a.error }}">{{ a.name }}: cannot load</span>{% else %}<button data-analyzer="{{ a.name }}" {% if not inv.entities.seeds %}disabled{% endif %} title="{{ a.description }}">{{ a.title }}</button>{% endif %}{% endfor %}</span>
-        <button id="em-structure" {% if not inv.entities.seeds %}disabled{% endif %} title="Profile the raw logs this investigation already holds into anonymised, shape-only reports per sourcetype. No Splunk search runs and nothing is sent: the reports wait on the Sources page">Analyse log structure</button>
         <button id="em-clear" class="danger" {% if not inv.entities.seeds %}disabled{% endif %} title="Remove every mapped value with its Splunk results, the graph and the analyzers' outputs">Remove all</button>
         <span class="err" id="em-err"></span>
       </div>
+      <details style="margin-top:6px">
+        <summary>Diagnostics</summary>
+        <div class="actions"><button id="em-structure" {% if not inv.entities.seeds %}disabled{% endif %} title="Profile the raw logs this investigation already holds into anonymised, shape-only reports per sourcetype. No Splunk search runs and nothing is sent: the reports wait on the Sources page">Analyse log structure</button></div>
+      </details>
       <h3>Mapped so far</h3>
       <div id="em-state"></div>
     </div>

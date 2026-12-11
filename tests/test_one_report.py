@@ -106,14 +106,15 @@ class OneReportTest(unittest.TestCase):
         got = {a["name"]: a for a in workbench._analyzer_list(ed)}
         self.assertEqual(set(got), {"incident", "auth"})
         self.assertFalse(got["auth"]["listed"])
-        self.assertTrue(got["incident"]["listed"])
+        self.assertFalse(got["incident"]["listed"])          # Release 13 (K1): written by every job, no button
+        self.assertTrue(got["incident"]["automatic"])
         self.assertEqual({o["file"]: o["href"] for o in got["auth"]["outputs"]}["auth_report.html"],
                          "entities/auth_report.html")
         tpl = (ROOT / "app" / "templates" / "investigation.html").read_text(encoding="utf-8")
         line = next(x for x in tpl.splitlines() if 'id="em-analyzers"' in x)
         with Flask(__name__).app_context():          # the template line alone; no app, no data folder
             out = render_template_string(line, inv={"entities": {"analyzers": list(got.values()), "seeds": [1]}})
-        self.assertIn('data-analyzer="incident"', out)
+        self.assertNotIn('data-analyzer="incident"', out)
         self.assertNotIn('data-analyzer="auth"', out)
 
     # J2

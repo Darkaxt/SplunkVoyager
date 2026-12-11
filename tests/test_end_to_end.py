@@ -280,7 +280,8 @@ class EndToEndTest(unittest.TestCase):
         job = {"id": "network-1", "title": "t", "steps": old, "step": 3, "meta": {}}
         wb._refresh_analysis_steps(d, job)
         names = [s["name"] for s in job["steps"]]
-        self.assertEqual(names[2:], ["Payload analysis", "Attack store", "Report view", "HTML report", "Findings and credentials"])
+        self.assertEqual(names[2:], ["Payload analysis", "Attack store", "Report view", "HTML report", "Findings and credentials",
+                                     "Incident report"])                  # Release 13 (K1)
         self.assertEqual(names[job["step"]], "Report view")                   # its view does not exist yet
         (nd / "analysis.view.json").write_text("{}")
         job["steps"], job["step"] = old, 5                               # stopped in the static map, which is gone
@@ -397,7 +398,8 @@ class EndToEndTest(unittest.TestCase):
                 time.sleep(1)
             self.assertEqual(st[jr]["status"], "done", wb.read_log(inv["slug"], jr))
             self.assertNotIn("Splunk export", st[jr]["steps"])
-            self.assertEqual(st[jr]["steps"], ["Analysis from the stream"])     # from stream.db
+            # from stream.db; then the incident report is written again (Release 13, K1)
+            self.assertEqual(st[jr]["steps"], ["Analysis from the stream", "Incident report"])
             self.assertTrue(rep.is_file())
             with self.assertRaises(RuntimeError):            # belongs to its run
                 wb.delete_job(inv["slug"], jr)

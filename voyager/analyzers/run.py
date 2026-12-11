@@ -27,14 +27,22 @@ def main(argv=None):
     if an.broken:
         raise SystemExit(f"The analyzer {a.name!r} cannot run: {an.error}")
     root = Path(a.case)
-    ed = root / "entities" if (root / "entities").is_dir() else root
-    if not ms.has_pulls(ed):
-        raise SystemExit(f"No raw folders under {ed / 'seeds'} or {ed / 'groups'}")
+    automatic = getattr(an, "automatic", False)
+    if (root / "entities").is_dir():
+        ed = root / "entities"
+    elif automatic and (root / "investigation.json").is_file():
+        ed = root / "entities"           # K5: an investigation with no mapped values still gets the report
+        ed.mkdir(exist_ok=True)
+    else:
+        ed = root
     log = lambda m: print(m, file=sys.stderr, flush=True)    # noqa: E731
-    progress.stage("Analyzer: reading earlier pulls")
-    n = ms.ingest_legacy(ed, log=log)
-    if n:
-        log(f"{n} earlier pull(s) read now")
+    if ms.has_pulls(ed):
+        progress.stage("Analyzer: reading earlier pulls")
+        n = ms.ingest_legacy(ed, log=log)
+        if n:
+            log(f"{n} earlier pull(s) read now")
+    elif not automatic:
+        raise SystemExit(f"No raw folders under {ed / 'seeds'} or {ed / 'groups'}")
     out = Path(a.output) if a.output else ed
     out.mkdir(parents=True, exist_ok=True)
     progress.stage(f"Analyzer: {an.title}")
