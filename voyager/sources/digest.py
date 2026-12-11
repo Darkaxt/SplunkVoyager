@@ -370,7 +370,8 @@ def _incident(ed, res, masker, src_name, base, con):
         # its verdict and shape stay in its row
         secrets = {}
         md = incident.markdown("Incident report", res, model,
-                               secret=lambda r: secrets.setdefault(r["value"], f"SECRET_{len(secrets) + 1}"))
+                               secret=lambda r: secrets.setdefault(r["value"], f"SECRET_{len(secrets) + 1}"),
+                               examples=False)          # Z2: a raw example's own times and values stay out
     except Exception:                                    # noqa: BLE001 - the digest goes on without the report
         return ["", "### Incident report", "", "(the report could not be written for this investigation)"]
     labels = {}

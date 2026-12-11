@@ -56,7 +56,7 @@ PHASES = (
 PHASE = {p[0]: p for p in PHASES}
 ORDER = {p[0]: i for i, p in enumerate(PHASES)}
 RULE_PHASE = {"web.sqli": "access", "web.traversal": "access", "web.xss": "access", "web.injection": "access",
-              "web.cmd": "execution", "web.shell": "persistence", "leak.secret": "credentials",
+              "web.cmd": "execution", "exec.download": "execution", "web.shell": "persistence", "leak.secret": "credentials",
               "leak.key": "credentials", "leak.tool": "exfil", "timeline.volume": "exfil",
               "timeline.new": "follow", "timeline.spike": "follow", "timeline.back": "follow", "timeline.busy": "follow",
               "auth.guessing": "guessing", "auth.valid": "valid",
@@ -1075,26 +1075,44 @@ def _context_detail(f):
     return mask(re.sub(r"^first event [^;]*;\s*", "", f.get("detail") or ""))
 
 
-def what_happened(model):
-    """Z6: the most likely scenario (numbered lines) and the baseline line; None without a story (an older caller)."""
+def what_happened(model, quote, examples=True):
+    """Z6: the most likely scenario ([(line, kind lines)]) and the baseline line; None without a story (an older
+    caller). quote(text) shows a kind or an example (masked)."""
     st = model.get("story")
     if st is None:
         return None
     from voyager.analyzers.incident import story
-    return story.lines(st, _ref, when, mask)
+    return story.lines(st, _ref, when, mask, quote, examples)
 
 
+def _md_quote(s):
+    return _code(mask(s))
+
+
+def _html_quote(s):
+    return f"\u201c{mask(s)}\u201d"
+
+
+KINDS_NOTE = ("Under each change, the kinds of the key entities' events in it: each message with its values replaced "
+              "(<ip>, <n>, <time>, <v>, <email>, <hex>) and <key> where a key entity sits, with its count, when it "
+              "was seen in the window, and its first event as the example.")
 NO_CHANGE = ("No change in the behaviour of the key entities was found: no source new to them, no return after a "
              "silence and no spike met the criteria listed under scope and limits.")
 
 
-def markdown(title, res, model, secret=None):
+def markdown(title, res, model, secret=None, examples=True):
     L = [f"# {title}", ""]
-    wh = what_happened(model)
+    wh = what_happened(model, _md_quote, examples)
     if wh is not None:                      # Z6: the scenario comes first
         items, base = wh
         L += ["## What happened", ""]
-        L += [f"{n}. {ln}" for n, ln in enumerate(items, 1)] or [NO_CHANGE]
+        if any(subs for _, subs in items):
+            L += [KINDS_NOTE, ""]
+        for n, (ln, subs) in enumerate(items, 1):
+            L.append(f"{n}. {ln}")
+            L += [f"   - {x}" for x in subs]
+        if not items:
+            L.append(NO_CHANGE)
         if base:
             L += ["", base]
         L.append("")
@@ -1215,11 +1233,15 @@ def render_html(title, res, model):
     H = ["<!DOCTYPE html>", '<html lang="en"><head><meta charset="utf-8">',
          f'<meta name="voyager-report" content="{REPORT_VERSION}">', f"<title>{_e(title)}</title>",
          f"<style>{CSS}</style></head><body>", f"<h1>{_e(title)}</h1>"]
-    wh = what_happened(model)
+    wh = what_happened(model, _html_quote)
     if wh is not None:                      # Z6: the scenario comes first
         items, base = wh
         H.append("<h2>What happened</h2>")
-        H += (["<ol>"] + [f"<li>{_e(ln)}</li>" for ln in items] + ["</ol>"]) if items else [f"<p>{_e(NO_CHANGE)}</p>"]
+        if any(subs for _, subs in items):
+            H.append(f"<p>{_e(KINDS_NOTE)}</p>")
+        H += (["<ol>"] + [f"<li>{_e(ln)}" + ("<ul>" + "".join(f"<li>{_e(x)}</li>" for x in subs) + "</ul>"
+                                              if subs else "") + "</li>" for ln, subs in items] + ["</ol>"]
+              if items else [f"<p>{_e(NO_CHANGE)}</p>"])
         if base:
             H.append(f"<p>{_e(base)}</p>")
     H += ["<h2>Summary</h2>", '<ul class="sit">']
@@ -1431,6 +1453,8 @@ def prepare(ed, res=None):
     wins = model["context"] + [s for s in model["steps"] if s["f"]["rule"] == "timeline.volume"]
     res["windows"] = window.contents(ed, [(w["f"]["id"], w["f"]["idx"], w["f"]["st"], w["f"]["t0"], w["f"]["t1"])
                                          for w in wins], seeds)
+    res["kinds"] = window.kinds(ed, [(w["f"]["id"], w["f"]["idx"], w["f"]["st"], w["f"]["t0"], w["f"]["t1"])
+                                     for w in wins])                           # Z2
     from voyager.analyzers.incident import story
     model["story"] = story.build(res, model, seeds)                            # Z: forest to tree
     return res, model, wins, lg

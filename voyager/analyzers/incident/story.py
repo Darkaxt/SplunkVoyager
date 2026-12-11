@@ -50,7 +50,10 @@ def build(res, model, keys):
                       "notes": {_key(v["typ"], v["value"]): ", ".join(
                           x for x, on in (("first seen here", v["new"]), ("driver", v["driver"])) if on)
                           for v in vals},
-                      "drivers": {_key(v["typ"], v["value"]) for v in vals if v["driver"]}, "inside": []})
+                      "drivers": {_key(v["typ"], v["value"]) for v in vals if v["driver"]}, "inside": [],
+                      # Z2: the kinds of its events; {"old": samples}: pulled before they were counted; False: not
+                      # looked up
+                      "kinds": (res.get("kinds") or {}).get(w["f"]["id"], False)})
     first = min((i["t"] for i in items), default=None)
     onset_ents = set().union(*(i["ents"] for i in items)) if items else set()
     baseline = []
@@ -70,7 +73,8 @@ def build(res, model, keys):
             baseline.append(s)                     # Z4: began before the first change and shares nothing with it
             continue
         items.append({"t": f["t0"], "t1": f["t1"] or f["t0"], "source": f["source"], "kind": "step", "obj": s,
-                      "what": f["title"], "ents": ents, "notes": {}, "drivers": set(), "inside": []})
+                      "what": f["title"], "ents": ents, "notes": {}, "drivers": set(), "inside": [],
+                      "kinds": False})
     items.sort(key=lambda i: (i["t"], i["kind"] != "onset", i["source"]))
 
     # Z5: a link names a shared entity; the most specific one (held by the fewest items) decides
@@ -130,10 +134,34 @@ def baseline_text(st, ref, when):
             f"follows: " + "; ".join(parts) + ".")
 
 
-def lines(st, ref, when, code=str):
-    """The numbered lines (without the numbers) of the scenario, then the baseline line or None."""
+OLD_PULL = ("the kinds of its events were not counted: the investigation was pulled before they were (Release 14); "
+            "pull it again to see them")
+
+
+def kind_lines(i, when, quote, examples=True):
+    """Z2: one line per kind of the item's events (in time order), or why there are none."""
+    if isinstance(i["kinds"], dict):            # pulled before kinds were counted: the samples the map kept
+        old = i["kinds"]["old"]
+        head = OLD_PULL + (f"; the {len(old):,} sample events kept in it follow" if old else
+                           "; no sample event was kept in it")
+        if not examples:
+            return [head]
+        return [head] + [f"sample event ({when(t)}): {quote(raw)}" for t, raw in old]
+    out = []
+    for k in i["kinds"] or []:
+        span = f"at {when(k['first'])}" if k["first"] == k["last"] else f"from {when(k['first'])} to {when(k['last'])}"
+        n = f"{k['n']:,} event{'' if k['n'] == 1 else 's'}"
+        ex = f"; example ({when(k['t'])}): {quote(k['raw'])}" if examples and k.get("raw") else ""
+        out.append(f"{n} {span}: {quote(k['sig'])}{ex}")
+    return out
+
+
+def lines(st, ref, when, code=str, quote=lambda s: f"\u201c{s}\u201d", examples=True):
+    """[(numbered line without its number, kind lines)] of the scenario, then the baseline line or None. Without
+    examples (the digest), the kinds are told without their raw first event."""
     out = []
     for i in st["items"]:
         what, ents, link = item_parts(i, ref, code)
-        out.append(f"{when(i['t'])} · {i['source']}: {what}" + (f"; with {ents}" if ents else "") + f"; {link}.")
+        out.append((f"{when(i['t'])} · {i['source']}: {what}" + (f"; with {ents}" if ents else "") + f"; {link}.",
+                    kind_lines(i, when, quote, examples)))
     return out, baseline_text(st, ref, when)
