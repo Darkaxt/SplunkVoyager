@@ -18,7 +18,7 @@ from voyager import families
 from voyager.sources.anonymise import ValueSet, _checked_names, _found, key_ok
 from voyager.sources.shape import KEEP_CLOSE, KEEP_OPEN, keywords, normalize, pieces, segments, token
 
-VERSION = 24                                      # Release 11.24: credentials by disclosure; user-field secrets
+VERSION = 25                                      # Release 12: one incident report (windows, logons)
 
 
 def _rules_version() -> str:
@@ -359,7 +359,7 @@ def _incident(ed, res, masker, src_name, base, con):
     withhold check still runs over every line."""
     from voyager.analyzers import incident
     try:
-        model = incident.build(res, incident._seed_values(ed))
+        res, model, _, _ = incident.prepare(ed, res)
         md = incident.markdown("Incident report", res, model)
     except Exception:                                    # noqa: BLE001 - the digest goes on without the report
         return ["", "### Incident report", "", "(the report could not be written for this investigation)"]
@@ -370,6 +370,12 @@ def _incident(ed, res, masker, src_name, base, con):
         idx, _, st = lab.partition(" · ")
         labels.setdefault(lab, src_name((idx, st)).replace(" | ", " (") + ")")
     hosts = {h for s in model["steps"] for h in s["hosts"]}
+    # Release 12: the logons' hosts and accounts, and every value an anomalous window names, as placeholders too
+    hosts |= {r[1] for r in res["logons"]["rows"] if r[1]} | set(res["logons"].get("src_hosts") or ())
+    accounts = {r[0].lower() for r in res["logons"]["rows"] if r[0]}
+    extra = {}
+    for c in (res.get("windows") or {}).values():
+        extra.update({v["value"].lower(): v["typ"] for v in c["drivers"]})
 
     def offset(m):
         t = datetime.strptime(m.group(1)[:16], "%Y-%m-%d %H:%M").replace(tzinfo=timezone.utc).timestamp()
@@ -385,7 +391,11 @@ def _incident(ed, res, masker, src_name, base, con):
         for lab in sorted(labels, key=len, reverse=True):
             line = line.replace(lab, labels[lab])
         body.append(_WHEN.sub(offset, line))
-    known = _known(con, body)
+    from voyager.sources.shape import STOPWORDS, keywords
+    common = keywords() | STOPWORDS | _report_words()    # a word, not a value (as _known)
+    # a logon's account is a value whatever its length ("jd"); only a word of the report's own stays
+    known = {**{k: t for k, t in extra.items() if len(k) >= 3 and k not in common},
+             **{a: "account" for a in accounts if a not in common}, **_known(con, body)}
     return lines + [masker.values(line, hosts, known) for line in body]
 
 

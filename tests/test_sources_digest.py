@@ -123,7 +123,8 @@ class DigestTest(_Cases, unittest.TestCase):
         rep = self.abody.split("### Incident report", 1)
         self.assertEqual(len(rep), 2, "no incident report section")
         rep = rep[1]
-        for h in ("Summary", "Timeline", "Steps", "Context", "Indicators", "Recommended actions", "Scope and limits"):
+        for h in ("Summary", "Timeline", "Steps", "Anomalous activity", "Logons", "Indicators", "Recommended actions",
+                  "Scope and limits"):
             self.assertIn(h, rep)
         self.assertIn("UNION SELECT password FROM users", rep)          # the payload reads as it is
         self.assertRegex(rep, r"\{SEED_1\}|\{HOST_\d+\}")              # values as the digest's placeholders

@@ -158,8 +158,9 @@ class InvestigationFilesTest(unittest.TestCase):
         self.assertFalse(e["xlsx"] or e["auth_xlsx"])
         js = (ROOT / "app" / "static" / "js" / "workbench.js").read_text(encoding="utf-8")
         self.assertIn("All entities (Excel)", js)
-        labels = {o["file"]: o["label"] for a in self.wb.analyzers("new") if a["name"] == "auth" for o in a["outputs"]}
-        self.assertEqual(labels["auth_events.xlsx"], "Auth events (Excel)")     # the auth plugin's link text (P3)
+        labels = {o["file"]: o["label"] for a in self.wb.analyzers("new") if a["name"] == "incident"
+                  for o in a["outputs"]}
+        self.assertEqual(labels["incident_events.xlsx"], "Incident events (Excel)")  # the plugin's link text (P3)
         self.assertIn("o.label", js)
 
     def test_route_serves_workbooks(self):

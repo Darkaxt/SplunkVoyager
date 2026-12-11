@@ -35,6 +35,7 @@ class _Pull:
 class Anomalies(Analyzer):
     name = "anomalies"
     title = "Anomalies"
+    listed = False          # Release 12: its detections are told in the incident report (J1); it still collects
     outputs = ("anomalies_report.html", "anomalies_events.xlsx", "anomalies_facts.json")
     labels = {"anomalies_report.html": "Open anomalies report", "anomalies_events.xlsx": "Anomalies (Excel)",
               "anomalies_facts.json": "Anomalies facts (JSON)"}
