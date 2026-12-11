@@ -1,5 +1,12 @@
 # Release notes
 
+## Release 14.5 (2026-12-11): each change says how the key entity appears in it
+
+- Each change in What happened now says how its events name the key entity, read from the messages themselves
+  (the word before it: user=, src=, for, from, ...): for example "the key entity is named as user in 150 events
+  (2 kinds), as src in 4 events". An account seen as the source of traffic, or an address seen as a user, shows
+  at a glance.
+
 ## Release 14.4 (2026-12-11): what belongs to a change is shown, not assumed from time
 
 - **A change holds only its own source.** An anomalous window lists the steps and counts the logons of its own source

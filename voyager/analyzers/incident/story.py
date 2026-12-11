@@ -6,6 +6,8 @@ nothing.
 
 Generic: no wording of a particular source or attack. Reads only the report's model (build) and the windows'
 contents (window.contents): nothing per event is held here."""
+import re
+
 ONSET_RULES = ("timeline.new", "timeline.back", "timeline.busy", "timeline.spike", "timeline.volume")
 
 
@@ -151,6 +153,32 @@ def baseline_text(st, ref, when):
             + "; ".join(parts) + ".")
 
 
+_ROLE = re.compile(r'([A-Za-z_][\w.-]*)"?\s*(?:[=:]\s*"?|\s+)<key>')
+
+
+def role(sig):
+    """The word that names the key entity in a kind of message: the key before = or :, or the word before it
+    ("for <key>", "user=<key>", "client": "<key>"); "" when nothing names it."""
+    m = _ROLE.search(sig)
+    return m.group(1) if m else ""
+
+
+def roles_text(i):
+    """The key entity's role in a change's events: as what it is named, by events, most first."""
+    if not isinstance(i.get("kinds"), list) or not i["kinds"]:
+        return ""
+    by = {}
+    for k in i["kinds"]:
+        r = role(k["sig"])
+        n, c = by.get(r, (0, 0))
+        by[r] = (n + k["n"], c + 1)
+    parts = []
+    for r, (n, c) in sorted(by.items(), key=lambda kv: (-kv[1][0], kv[0])):
+        ev = f"{n:,} event{'' if n == 1 else 's'}" + (f" ({c} kinds)" if c > 1 else "")
+        parts.append(f"as {r} in {ev}" if r else f"unnamed in {ev}")
+    return "the key entity is named " + ", ".join(parts)
+
+
 OLD_PULL = ("the kinds of its events were not counted: the investigation was pulled before they were (Release 14); "
             "pull it again to see them")
 
@@ -179,6 +207,8 @@ def lines(st, ref, when, code=str, quote=lambda s: f"\u201c{s}\u201d", examples=
     out = []
     for i in st["items"]:
         what, ents, link = item_parts(i, ref, code)
-        out.append((f"{when(i['t'])} · {i['source']}: {what}" + (f"; with {ents}" if ents else "") + f"; {link}.",
+        rl = roles_text(i)
+        out.append((f"{when(i['t'])} · {i['source']}: {what}" + (f"; {rl}" if rl else "")
+                    + (f"; with {ents}" if ents else "") + f"; {link}.",
                     kind_lines(i, when, quote, examples)))
     return out, baseline_text(st, ref, when)
