@@ -509,7 +509,7 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
         <button class="x" data-unmap="${esc(s.value)}" title="Remove this value and its Splunk results">×</button></span>`).join('') : '<div class="empty">Nothing yet.</div>';
       // O3: what the page opens is the toolbar's Report and Workbook (and each run's attack map)
       mappedCount = e.seeds.length;
-      for (const [id, file] of [['#inv-report', inv.report], ['#inv-workbook', inv.workbook]]) {
+      for (const [id, file] of [['#inv-report', inv.report], ['#inv-workbook', inv.workbook], ['#inv-timeline', inv.timeline]]) {
         const a = $(id);
         if (a) { a.hidden = !file; if (file) a.href = `/inv/${slug}/files/${file}`; }
       }

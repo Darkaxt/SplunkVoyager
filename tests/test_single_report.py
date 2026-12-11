@@ -176,9 +176,9 @@ class DigestTest(unittest.TestCase):
 
 
 class GraphSectionTest(unittest.TestCase):
-    """K2: the report shows the evolution graph after the timeline."""
+    """T1: the report's Timeline section opens the timeline page (each source's events over time)."""
 
-    def test_graph_section_after_timeline(self):
+    def test_timeline_section_links_the_timeline_page(self):
         with tempfile.TemporaryDirectory() as t:
             inv = Path(t) / "case"
             (inv / "entities").mkdir(parents=True)
@@ -189,11 +189,11 @@ class GraphSectionTest(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stderr)
             raw = (inv / "entities" / "incident_report.html").read_text(encoding="utf-8")
             md = (inv / "entities" / "incident_report.md").read_text(encoding="utf-8")
-        self.assertIn('<iframe srcdoc="&lt;html&gt;&lt;/html&gt;"', raw)          # the graph inside (O1)
-        self.assertLess(raw.index("<h2>Timeline</h2>"), raw.index("<h2>Evolution graph</h2>"))
-        self.assertLess(raw.index("<h2>Evolution graph</h2>"), raw.index("<h2>Steps</h2>"))
-        self.assertIn("## Evolution graph", md)
-        self.assertIn("inside the HTML report", section(md, "## Evolution graph", "## Steps"))
+        self.assertNotIn("<iframe", raw)
+        self.assertNotIn("Evolution graph", raw)
+        tl = raw[raw.index("<h2>Timeline</h2>"):raw.index("<h2>Steps</h2>")]
+        self.assertIn('<a href="graph.html" target="_blank"', tl)
+        self.assertIn("graph.html", section(md, "## Timeline", "## Steps"))
 
 
 class JobsEndWithReportTest(unittest.TestCase):

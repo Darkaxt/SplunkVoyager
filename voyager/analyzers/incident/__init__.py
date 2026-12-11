@@ -1060,8 +1060,7 @@ def _has_map(s):
     return bool(s["f"].get("map")) and s["f"]["rule"] != "net.creds"
 
 
-GRAPH_NOTE = ("the evolution graph of the mapped values: their events over time, per source (inside the HTML "
-              "report)")
+GRAPH_NOTE = ("each source's events over time, with the anomalous windows and detections on their own lanes")
 
 
 def _context_detail(f):
@@ -1073,6 +1072,8 @@ def markdown(title, res, model, secret=None):
     L = [f"# {title}", "", "## Summary", ""]
     L += [f"- **{k}**: {v}" for k, v in summary(res, model)]
     L += ["", "## Timeline", ""]
+    if res.get("graph"):                    # T1: the timeline page, next to this report
+        L += [f"The timeline (graph.html, next to this report): {GRAPH_NOTE}.", ""]
     rows = timeline(model)
     if rows:
         L += ["| When | Ref | Kind | Phase | What | Where | Amount | Why anomalous |",
@@ -1083,8 +1084,6 @@ def markdown(title, res, model, secret=None):
               f"{_cell(_why(k, s))} |" for k, s in rows]
     else:
         L.append("No attack steps and no anomalous activity.")
-    if res.get("graph"):
-        L += ["", "## Evolution graph", "", f"{GRAPH_NOTE[0].upper()}{GRAPH_NOTE[1:]}."]
     L += ["", "## Steps", ""]
     for s in model["steps"]:
         f = s["f"]
@@ -1171,7 +1170,7 @@ code,pre{font:12px/1.4 Consolas,monospace;white-space:pre-wrap;word-break:break-
 pre{background:#f6f7f9;padding:6px;margin:4px 0}table{border-collapse:collapse;width:100%}
 td,th{border:1px solid #d6dbe3;padding:3px 6px;text-align:left;vertical-align:top;font-size:13px}
 .kind-anom{color:#a35c00;font-weight:600}.anom{border-left:4px solid #a35c00}
-iframe.graph{width:100%;height:640px;border:1px solid #d6dbe3}
+
 summary{cursor:pointer}@media print{details{display:block}details>*{display:block}body{margin:0}.events{display:none}}"""
 
 
@@ -1189,6 +1188,8 @@ def render_html(title, res, model):
          f"<style>{CSS}</style></head><body>", f"<h1>{_e(title)}</h1>", "<h2>Summary</h2>", '<ul class="sit">']
     H += [f"<li><b>{_e(k)}</b>: {_e(v)}</li>" for k, v in summary(res, model)]
     H += ["</ul>", "<h2>Timeline</h2>"]
+    if res.get("graph"):                    # T1: the timeline page, full size, next to this report
+        H.append(f'<p><a href="graph.html" target="_blank" rel="noopener">Open the timeline</a>: {_e(GRAPH_NOTE)}.</p>')
     rows = timeline(model)
     if rows:
         H.append("<table>" + _row(["When", "Ref", "Kind", "Phase", "What", "Where", "Amount", "Why anomalous"], "th"))
@@ -1202,9 +1203,6 @@ def render_html(title, res, model):
         H.append("</table>")
     else:
         H.append("<p>No attack steps and no anomalous activity.</p>")
-    if res.get("graph"):                    # O1: the graph page inside the report, so the report is one file
-        H += ["<h2>Evolution graph</h2>", "<p>The evolution graph of the mapped values: their events over time, "
-              "per source.</p>", f'<iframe srcdoc="{_e(res["graph"])}" title="Evolution graph" class="graph"></iframe>']
     H.append("<h2>Steps</h2>")
     for s in model["steps"]:
         f = s["f"]
@@ -1371,8 +1369,7 @@ def prepare(ed, res=None):
     ed = Path(ed)
     res = dict(res or detect.analyse(ed))
     res["findings"] = list(res["findings"]) + network.findings(ed.parent)      # K3: the network analysis runs
-    g = ed / "graph.html"                                                      # K2, O1: its page, inlined
-    res["graph"] = g.read_text(encoding="utf-8", errors="replace") if g.is_file() else ""
+    res["graph"] = (ed / "graph.html").is_file()                               # T1: linked, not inlined
     p0, p1 = (res.get("period") or [None, None])[:2]
     if p0 is None:                                  # no mapped values: the period the network runs cover (K5)
         ts = [t for f in res["findings"] for t in (f["t0"], f["t1"]) if t is not None]

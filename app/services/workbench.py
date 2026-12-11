@@ -343,6 +343,7 @@ def get_investigation(slug):
     # O3: the page opens two files, the report and the workbook; other files stay on disk, unlinked
     inv["report"] = (ed / "incident_report.html").is_file() and "entities/incident_report.html"     # K1
     inv["workbook"] = (ed / "incident_events.xlsx").is_file() and "entities/incident_events.xlsx"
+    inv["timeline"] = (ed / "graph.html").is_file() and "entities/graph.html"                  # T1
     case = _read(ed / "case.json", {"seeds": []})
     inv["entities"] = {"seeds": [_page_seed(s, ed) for s in case.get("seeds", [])],
                        "analyzers": [{k: v for k, v in a.items() if k != "outputs"} for a in _analyzer_list(ed)]}
