@@ -101,9 +101,12 @@ def html_block(res, model, when):
         body.append('<g class="chain">')
         body.append(f'<text x="{LABEL - 8}" y="{y + 15}" text-anchor="end" font-size="11" font-weight="600">'
                     f'What happened</text>')
-        if len(pts) > 1:
-            body.append('<polyline points="' + " ".join(f"{px:.1f},{y + 11}" for px, _ in pts) +
-                        '" fill="none" stroke="#b4232a" stroke-width="1.5"/>')
+        at = {id(i): px for px, i in pts}
+        for px, i in pts:                       # a line only where the report shows a link (a shared entity)
+            to = (i.get("link") or {}).get("to")
+            if to is not None and id(to) in at:
+                body.append(f'<line class="link" x1="{at[id(to)]:.1f}" x2="{px:.1f}" y1="{y + 11}" y2="{y + 11}" '
+                            f'stroke="#b4232a" stroke-width="1.5"/>')
         for px, i in pts:
             body.append(f'<a href="{_e(_anchor(i))}"><circle cx="{px:.1f}" cy="{y + 11}" r="8" fill="#fff" '
                         f'stroke="#b4232a" stroke-width="1.5"><title>Item {i["n"]}: {_e(i["what"])} in '
@@ -119,8 +122,8 @@ def html_block(res, model, when):
     legend = " ".join(f'<span style="border-left:10px solid {c};padding-left:4px;margin-right:10px">{w}</span>'
                       for c, w in CAT.values())
     out.append(f'<p style="font-size:12px">{legend}<span style="color:{STEP}">&#9670;</span> attack step; '
-               f'grey bars: events per hour (log scale, per source); numbered circles: the items of What happened. '
-               f'Click a mark to open its card.</p>')
+               f'grey bars: events per hour (log scale, per source); numbered circles: the items of What happened, joined where they share an '
+               f'entity. Click a mark to open its card.</p>')
     if quiet:
         qb, qy = [], 4
         for src in quiet:

@@ -1,5 +1,16 @@
 # Release notes
 
+## Release 14.6 (2026-12-11): fixes to 14.3-14.5
+
+- **Examples are back.** 14.4 asked for each kind's example inside its change, but the map kept only a kind's very
+  first event, so a kind that began before the change lost its example. The map now keeps each kind's first event
+  of every active hour (new pulls); an investigation pulled earlier shows the first event and says it comes from
+  before the change.
+- **No invented chain.** The timeline's top row joins two items of What happened only where the report shows a
+  link (a shared entity), not every item in time order.
+- **Roles name a field, not a preposition.** "named as for" or "named as sudo" is gone: only a field (user=,
+  "client":) or a noun before the key entity (user jdoe) names its role.
+
 ## Release 14.5 (2026-12-11): each change says how the key entity appears in it
 
 - Each change in What happened now says how its events name the key entity, read from the messages themselves

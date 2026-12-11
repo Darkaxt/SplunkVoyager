@@ -154,13 +154,17 @@ def baseline_text(st, ref, when):
 
 
 _ROLE = re.compile(r'([A-Za-z_][\w.-]*)"?\s*(?:[=:]\s*"?|\s+)<key>')
+_NOT_A_NAME = {"for", "from", "to", "by", "of", "on", "in", "at", "as", "with", "via", "and", "or", "the", "a", "an",
+               "is", "was", "sudo", "su"}
 
 
 def role(sig):
-    """The word that names the key entity in a kind of message: the key before = or :, or the word before it
-    ("for <key>", "user=<key>", "client": "<key>"); "" when nothing names it."""
+    """The name the message gives the key entity: a field before = or : ("user=<key>", "client": "<key>"), or a
+    noun right before it ("user <key>"); "" when a preposition or a command stands there ("for <key>")."""
     m = _ROLE.search(sig)
-    return m.group(1) if m else ""
+    if not m or m.group(1).lower() in _NOT_A_NAME:
+        return ""
+    return m.group(1)
 
 
 def roles_text(i):
@@ -196,7 +200,9 @@ def kind_lines(i, when, quote, examples=True):
     for k in i["kinds"] or []:
         span = f"at {when(k['first'])}" if k["first"] == k["last"] else f"from {when(k['first'])} to {when(k['last'])}"
         n = f"{k['n']:,} event{'' if k['n'] == 1 else 's'}"
-        ex = f"; example ({when(k['t'])}): {quote(k['raw'])}" if examples and k.get("raw") else ""
+        early = k.get("t") is not None and i.get("t") is not None and k["t"] < i["t"]
+        ex = (f"; example{' from before this change' if early else ''} ({when(k['t'])}): {quote(k['raw'])}"
+              if examples and k.get("raw") else "")
         out.append(f"{n} {span}: {quote(k['sig'])}{ex}")
     return out
 

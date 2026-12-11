@@ -77,7 +77,10 @@ class WindowAttributionTest(unittest.TestCase):
 
 
 class ExampleInsideTest(unittest.TestCase):
-    def test_the_example_of_a_kind_is_inside_the_window(self):
+    """A kind keeps its first event as its example; 14.4 asked for one inside the window and got none when the kind
+    began earlier (Gemini review). The map now keeps each kind's first event of every hour."""
+
+    def kinds(self, hourly):
         from voyager.analyzers.incident import window
         with tempfile.TemporaryDirectory() as t:
             con = sqlite3.connect(Path(t) / "mapper.db")
@@ -86,12 +89,45 @@ class ExampleInsideTest(unittest.TestCase):
                 CREATE TABLE kind_bin(run, sig, b, n); CREATE TABLE sample_ev(id, t, raw);
                 INSERT INTO anom_run VALUES ('r1', 'web', 'access'); INSERT INTO ent VALUES ('r1');
                 INSERT INTO sample_ev VALUES (1, 100, 'before the window'), (2, 5000, 'inside the window');
-                INSERT INTO kind VALUES ('r1', 'GET <path>', 1, 100), ('r1', 'GET <path>', 2, 5000);
+                INSERT INTO kind VALUES ('r1', 'GET <path>', 1, 100);
                 INSERT INTO kind_bin VALUES ('r1', 'GET <path>', 100, 1), ('r1', 'GET <path>', 5000, 1);""")
+            if hourly:
+                con.executescript("""CREATE TABLE kind_ex(run, tag, sig, hr, ev);
+                    INSERT INTO kind_ex VALUES ('r1', 't', 'GET <path>', 0, 1), ('r1', 't', 'GET <path>', 3600, 2);""")
             con.commit()
             con.close()
-            got = window.kinds(t, [("k", "web", "access", 4000, 6000)])["k"][0]
+            return window.kinds(t, [("k", "web", "access", 4000, 6000)])["k"][0]
+
+    def test_the_example_of_a_kind_is_inside_the_window(self):
+        got = self.kinds(True)
         self.assertEqual((got["t"], got["raw"]), (5000, "inside the window"))
+
+    def test_an_older_map_shows_the_first_example_and_says_when(self):
+        got = self.kinds(False)
+        self.assertEqual((got["t"], got["raw"]), (100, "before the window"))
+        from voyager.analyzers.incident import story
+        line = story.kind_lines({"t": 4000, "kinds": [got]}, str, str)[0]
+        self.assertIn("example from before this change (100)", line)
+
+    def test_the_map_keeps_a_first_event_per_hour(self):
+        from voyager import mapper_store
+        self.assertIn("kind_ex", mapper_store.RUN_TABLES)
+        self.assertIn("CREATE TABLE IF NOT EXISTS kind_ex", mapper_store.SCHEMA)
+
+
+class ChainLineTest(unittest.TestCase):
+    def test_only_linked_items_are_joined(self):
+        from voyager.analyzers.incident import timechart
+        a = {"n": 1, "t": T, "kind": "step", "obj": step(1, "web · access", T), "what": "a", "source": "web · access",
+             "link": None}
+        b = {"n": 2, "t": T + H, "kind": "step", "obj": step(2, "os · shell", T + H), "what": "b",
+             "source": "os · shell", "link": None}
+        c = {"n": 3, "t": T + 2 * H, "kind": "step", "obj": step(3, "os · shell", T + 2 * H), "what": "c",
+             "source": "os · shell", "link": {"to": b, "via": []}}
+        model = {"steps": [a["obj"], b["obj"], c["obj"]], "context": [], "story": {"items": [a, b, c]}}
+        svg = timechart.html_block({"period": [T, T + 3 * H], "series": {}}, model, str)
+        self.assertNotIn("<polyline", svg)
+        self.assertEqual(svg.count('class="link"'), 1)              # 2 -> 3 only: 1 and 2 share nothing
 
 
 class SummaryTest(unittest.TestCase):

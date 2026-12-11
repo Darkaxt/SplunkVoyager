@@ -16,10 +16,14 @@ def kind(sig, n):
 class RoleTest(unittest.TestCase):
     def test_the_word_that_names_the_key_entity(self):
         from voyager.analyzers.incident import story
-        self.assertEqual(story.role("Accepted password for <key> from <ip> port <n>"), "for")
+        self.assertEqual(story.role("Accepted password for <key> from <ip> port <n>"), "")   # a preposition
         self.assertEqual(story.role("action=login user=<key> src=<ip>"), "user")
         self.assertEqual(story.role('{"client": "<key>", "status": <n>}'), "client")
         self.assertEqual(story.role("<key> GET /index.html <n>"), "")
+        self.assertEqual(story.role("session opened for user <key> by <v>"), "user")
+        self.assertEqual(story.role("sudo <key> : TTY=<v>"), "")
+        self.assertEqual(story.role("session opened for user <key> by <v>"), "user")
+        self.assertEqual(story.role("sudo <key> : TTY=<v>"), "")
 
     def test_a_change_says_the_key_entitys_role(self):
         from voyager.analyzers.incident import story

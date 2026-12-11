@@ -45,7 +45,7 @@ def is_driver(inn, hours, out, out_hours):
 def kinds(ed, windows):
     """Z2: {key: [{sig, n, first, last, t, raw}]} for windows [(key, idx, st, t0, t1)]: the kinds of the key
     entities' events the pulls of the window's source counted in it (in time order), each with its first event as
-    the example (t, raw): its first sample inside the window, None when none is. A window whose investigation was pulled before kinds were counted gets {"old": [(t, raw)]}:
+    the example (t, raw): its first event inside the window (see _example). A window whose investigation was pulled before kinds were counted gets {"old": [(t, raw)]}:
     the sample events the map kept in it, in time order."""
     db = Path(ed) / "mapper.db"
     out = {}
@@ -71,20 +71,29 @@ def kinds(ed, windows):
                 continue
             marks = ",".join(f"?{i + 3}" for i in range(len(runs)))
             rows = con.execute(
-                f"""SELECT k.sig, sum(k.n), min(k.b), max(k.b),
-                           (SELECT e.t FROM kind x JOIN sample_ev e ON e.id = x.ev
-                            WHERE x.run IN ({marks}) AND x.sig = k.sig AND e.t BETWEEN ?1 AND ?2
-                            ORDER BY e.t LIMIT 1),
-                           (SELECT e.raw FROM kind x JOIN sample_ev e ON e.id = x.ev
-                            WHERE x.run IN ({marks}) AND x.sig = k.sig AND e.t BETWEEN ?1 AND ?2
-                            ORDER BY e.t LIMIT 1)
+                f"""SELECT k.sig, sum(k.n), min(k.b), max(k.b)
                     FROM kind_bin k WHERE k.run IN ({marks}) AND k.b BETWEEN ?1 AND ?2
                     GROUP BY k.sig ORDER BY min(k.b), k.sig""", (t0, t1, *runs)).fetchall()
-            out[key] = [{"sig": s, "n": n, "first": a, "last": z, "t": t, "raw": raw}
-                        for s, n, a, z, t, raw in rows]
+            out[key] = [{"sig": s, "n": n, "first": a, "last": z, **_example(con, have, runs, s, a, t1)}
+                        for s, n, a, z in rows]
     finally:
         con.close()
     return out
+
+
+def _example(con, have, runs, sig, t0, t1):
+    """{t, raw}: the kind's first event inside [t0, t1] (kind_ex, its first event of each hour); a map written
+    before kind_ex gives the kind's first event, which may come before the window (the report says so)."""
+    q = ",".join("?" * len(runs))
+    row = None
+    if "kind_ex" in have:
+        row = con.execute(f"SELECT e.t, e.raw FROM kind_ex x JOIN sample_ev e ON e.id = x.ev WHERE x.run IN ({q}) "
+                          f"AND x.sig = ? AND x.hr BETWEEN ? AND ? AND e.t BETWEEN ? AND ? ORDER BY e.t LIMIT 1",
+                          (*runs, sig, int(t0 // HOUR * HOUR), t1, t0, t1)).fetchone()
+    if row is None:
+        row = con.execute(f"SELECT e.t, e.raw FROM kind x JOIN sample_ev e ON e.id = x.ev WHERE x.run IN ({q}) "
+                          f"AND x.sig = ? ORDER BY e.t LIMIT 1", (*runs, sig)).fetchone()
+    return {"t": row[0], "raw": row[1]} if row else {"t": None, "raw": None}
 
 
 def contents(ed, windows, seeds):

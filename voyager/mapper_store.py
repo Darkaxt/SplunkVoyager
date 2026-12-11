@@ -70,11 +70,13 @@ CREATE TABLE IF NOT EXISTS kind (run TEXT, tag TEXT, sig TEXT, n INTEGER, tmin R
                                  PRIMARY KEY (run, tag, sig));
 CREATE TABLE IF NOT EXISTS kind_bin (run TEXT, tag TEXT, sig TEXT, b INTEGER, n INTEGER,
                                      PRIMARY KEY (run, tag, sig, b)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS kind_ex (run TEXT, tag TEXT, sig TEXT, hr INTEGER, ev INTEGER,
+                                    PRIMARY KEY (run, tag, sig, hr)) WITHOUT ROWID;
 """
 # kind, kind_bin (Z2): the kinds of the key entities' events (voyager.kinds) per pull, in 60-second bins, with the
-# first event of each as its example
+# first event of each as its example; kind_ex: its first event of every active hour, so a window has its own example
 RUN_TABLES = ("s1", "pt", "pt_bin", "pt_var", "seen", "ent", "ent_bin", "ent_sample", "co", "co_bin", "co_seen",
-              "co_sample", "kind", "kind_bin", "pull_window")
+              "co_sample", "kind", "kind_bin", "kind_ex", "pull_window")
 
 
 def path(cdir):
@@ -221,7 +223,7 @@ class RawSink(_Sink):
 
     def on_begin(self, w):
         self.pt, self.ent, self.cand, self.co, self.co_cand, self.texts = {}, {}, {}, {}, {}, {}
-        self.kind = {}
+        self.kind, self.kex = {}, {}
         self._each("begin", self.con, self.run)
 
     def on_rows(self, rows):
@@ -294,6 +296,11 @@ class RawSink(_Sink):
                 self.texts[h] = (t, raw)
             k[2] = max(k[2], t)
             k[3][b] += 1
+            hr = int(t // 3600 * 3600)
+            x = self.kex.get((tg, sig, hr))
+            if x is None or t < x[0]:
+                self.kex[(tg, sig, hr)] = (t, h)
+                self.texts[h] = (t, raw)
             red = red or pg.redact(raw)
             for typ, val in sorted(pg.extract(red, r.get("host"))):
                 lv = val.lower()
@@ -364,6 +371,11 @@ class RawSink(_Sink):
                             (n, tmin, tmax, ev, run, tg, sig))
             con.executemany("INSERT INTO kind_bin VALUES (?,?,?,?,?) ON CONFLICT (run, tag, sig, b) "
                             "DO UPDATE SET n = n + excluded.n", [(run, tg, sig, b, x) for b, x in bins.items()])
+        for (tg, sig, hr), (t, h) in self.kex.items():
+            old = con.execute("SELECT e.t FROM kind_ex x JOIN sample_ev e ON e.id = x.ev WHERE x.run = ? AND x.tag = ? "
+                              "AND x.sig = ? AND x.hr = ?", (run, tg, sig, hr)).fetchone()
+            if old is None or t < old[0]:
+                con.execute("INSERT OR REPLACE INTO kind_ex VALUES (?,?,?,?,?)", (run, tg, sig, hr, self._ev(h)))
         self._each("commit", con, run)
         if self.nsampled > 2 * SAMPLE_ENTS:
             self._prune()
@@ -390,7 +402,7 @@ class RawSink(_Sink):
 
 def _orphans(con):
     con.execute("DELETE FROM sample_ev WHERE id NOT IN (SELECT ev FROM ent_sample UNION SELECT ev FROM co_sample "
-                "UNION SELECT ev FROM kind WHERE ev IS NOT NULL)")
+                "UNION SELECT ev FROM kind WHERE ev IS NOT NULL UNION SELECT ev FROM kind_ex)")
 
 
 def raw_sink(cdir, folder, meta, case=None):

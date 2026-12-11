@@ -220,7 +220,7 @@ class GraphTest(unittest.TestCase):
                                               "UNION SELECT run FROM seen UNION SELECT run FROM co")}
             orphan = con.execute("SELECT count(*) FROM sample_ev WHERE id NOT IN "
                                  "(SELECT ev FROM ent_sample UNION SELECT ev FROM co_sample "
-                                 "UNION SELECT ev FROM kind)").fetchone()[0]          # Z2: kinds keep an example
+                                 "UNION SELECT ev FROM kind UNION SELECT ev FROM kind_ex)").fetchone()[0]          # Z2: kinds keep an example
         finally:
             con.close()
         self.assertFalse([r for r in runs if r.startswith("seeds/03_a2/")])
