@@ -1,5 +1,11 @@
 # Release notes
 
+## Release 11.25 (2026-12-11): application request records read as access
+
+- **An application's per-request JSON record reads as access (http parser v3)**: its request path ("path") is the
+  URI, and its parameters given as [{"key": k, "value": v}] are the query, so detections see what was sent in them.
+  Such a source read 59% as application audit records and 0% as access.
+
 ## Release 11.24 (2026-12-11): where each credential was disclosed
 
 - **Credentials in clear are told by where they were disclosed**, from the record that showed each one: on process

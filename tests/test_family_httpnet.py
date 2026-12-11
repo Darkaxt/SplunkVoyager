@@ -25,6 +25,22 @@ class HttpNetworkTest(unittest.TestCase):
                 self.assertTrue(family.recognised(got))
         self.assertEqual(profile(filename)[0]["family"]["name"], name)
 
+    def test_an_application_request_record_reads_as_access(self):
+        # shapes report 2026-12-11: an application's per-request JSON (method, path, status, params as key/value
+        # pairs) read 59% as app audit records and 0% as access: "path" was no uri, and its params no query
+        import json
+        raw = json.dumps({"method": "GET", "path": "/api/v4/projects", "format": "json", "controller": "ProjectsAPI",
+                          "action": "index", "status": 200, "time": "2026-12-01T10:00:00.000Z",
+                          "params": [{"key": "search", "value": "a b"}, {"key": "id", "value": "7"}],
+                          "remote_ip": "192.0.2.10", "username": "jdoe", "ua": "ExampleClient/1.0",
+                          "correlation_id": "01ABCDEF", "db_count": 3})
+        fam, got = families.read({"_raw": raw})
+        self.assertEqual(fam.name if fam else None, "http")
+        self.assertEqual({k: got.get(k) for k in ("method", "uri", "query", "status", "client_ip", "user",
+                                                  "user_agent")},
+                         {"method": "GET", "uri": "/api/v4/projects", "query": "search=a+b&id=7", "status": "200",
+                          "client_ip": "192.0.2.10", "user": "jdoe", "user_agent": "ExampleClient/1.0"})
+
     def test_access_layouts(self):
         expected = [
             ("192.0.2.1", "GET", "/store", "200", "512", {"query": "q=1", "user": "jdoe"}),
