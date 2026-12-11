@@ -1916,3 +1916,12 @@ Ruling: the disclosure is read from the record's shape (process, request URL, re
 name or family, which are pseudonyms or untrusted. Cost if wrong: a log that records a request in free text reads as
 a log record. Ruling: a user field value "a:b" masks b. Cost if wrong: a user field holding a URL or a
 domain:account pair loses its tail in the evidence.
+
+### Release 11.25 evidence (2026-12-11)
+
+Shapes report 161: a JSON source of per-request records (method, path, status, params as key/value pairs, client
+address, user, agent) read 594 of 1,000 events as app audit records and none as access.
+- `test_an_application_request_record_reads_as_access` (RED: family app; then query missing; GREEN).
+Ruling: "path" is a URI alias of the access parser. Cost if wrong: a JSON record with a file path, a status code and
+an HTTP method word reads as access; the method or a 3-digit status is still required. Ruling: params are read only
+when the record contains "params" (cost at scale).
