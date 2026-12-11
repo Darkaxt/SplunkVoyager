@@ -222,6 +222,103 @@ class OneReportTest(unittest.TestCase):
                 self.assertTrue(all(p >= 0 for p in pos), pos)
                 self.assertEqual(pos, sorted(pos))
 
+    # review fixes
+    def test_window_values_are_named_from_the_windows_own_rows(self):
+        """The display values come with each window's own values, not from a scan of the source's whole map."""
+        import sqlite3 as real
+
+        from voyager.analyzers.incident import window
+        seen = []
+        orig = real.connect
+
+        def connect(*a, **k):
+            con = orig(*a, **k)
+            con.set_trace_callback(seen.append)
+            return con
+        from unittest import mock
+        from voyager.analyzers import incident
+        res, model, wins, _ = incident.prepare(self.ed)
+        keys = [(w["f"]["id"], w["f"]["idx"], w["f"]["st"], w["f"]["t0"], w["f"]["t1"]) for w in wins]
+        with mock.patch.object(window.sqlite3, "connect", connect):
+            got = window.contents(self.ed, keys, set())
+        self.assertTrue(any(v["value"] == DRV for c in got.values() for v in c["drivers"]))
+        alone = [q for q in seen if "max(val)" in q and "ent_bin" not in q]     # the source's whole map, per window
+        self.assertEqual(alone, [])
+
+    def test_only_logons_stay_in_memory_and_every_auth_event_reaches_the_workbook(self):
+        from unittest import mock
+
+        from voyager.analyzers import incident
+        from voyager.analyzers.auth import store
+        real = store.events
+
+        def events(ed):
+            for e in real(ed):
+                yield e
+                if e["result"] == "success":
+                    yield dict(e, kind="connection", account="conn-marker")
+        out = Path(self.tmp) / "out-mem"
+        out.mkdir()
+        with mock.patch.object(store, "events", events):
+            res, model, wins, kept = incident.prepare(self.ed)
+            self.an.analyze(None, out, {"entities_dir": str(self.ed)})
+        self.assertEqual({e["kind"] for e in kept}, {"logon"})
+        with zipfile.ZipFile(out / "incident_events.xlsx") as z:
+            book = "\n".join(z.read(n).decode("utf-8") for n in z.namelist() if n.endswith(".xml"))
+        self.assertIn("conn-marker", book)
+
+
+def fail(t, account="jdoe", src="", host="bastion-1"):
+    return {"t": t, "result": "failure", "account": account, "src_ip": src if src[:1].isdigit() else "",
+            "src_host": "" if src[:1].isdigit() else src, "target_host": host, "host": host,
+            "sourcetype": "linux_secure"}
+
+
+class LogonStepsTest(unittest.TestCase):
+    def test_failures_without_a_source_are_not_pooled_into_one(self):
+        from voyager.analyzers.incident import logons
+        spread = [fail(i * 30, account=f"user{i}") for i in range(12)]          # 12 accounts, no source
+        self.assertEqual([f["rule"] for f in logons.steps(spread)], [])
+        one = [fail(i * 30) for i in range(12)]                                 # one account, no source
+        got = logons.steps(one)
+        self.assertEqual([f["rule"] for f in got], ["auth.guessing"])
+        self.assertIn("an unnamed source", got[0]["detail"])
+
+    def test_a_guessing_step_spans_its_burst_and_tells_the_rest(self):
+        from voyager.analyzers.incident import logons
+        evs = [fail(i * 20, src=GUESS) for i in range(12)] + [fail(7 * 86400 + i, src=GUESS) for i in range(3)]
+        f = logons.steps(evs)[0]
+        self.assertEqual((f["t0"], f["t1"], f["count"]), (0, 220, 12))
+        self.assertIn("15 failed logons in all", f["detail"])
+
+
+class DigestLogonsTest(unittest.TestCase):
+    def test_short_accounts_and_named_sources_of_logons_are_placeholders(self):
+        from test_sources_digest import fake_pseudonym
+
+        from voyager.sources import digest
+        tmp = tempfile.mkdtemp()
+        try:
+            src = Path(tmp) / "src"
+            build_chain(src)
+            d = Path(src) / "seeds" / "01_ip" / "raw" / "os__linux_secure"
+            d.mkdir(parents=True)
+            (d / "node.json").write_text(json.dumps({"index": "os", "sourcetype": "linux_secure"}), encoding="utf-8")
+            rows = [{"_time": iso(43, i)[:17] + "00" + iso(43, i)[19:], "host": "bastion-1", "index": "os",
+                     "sourcetype": "linux_secure",
+                     "_raw": f"Oct 21 19:{i:02d}:00 bastion-1 sshd[4242]: {'Accepted' if i == 12 else 'Failed'} "
+                             f"password for jd from gw7 port {50000 + i} ssh2"} for i in range(13)]
+            (d / "part-0001.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+            ed = Path(tmp) / "case"
+            stream_copy(src, ed)
+            body = digest.build(ed, fake_pseudonym, "inv-0123456789")
+            rep = body.split("### Incident report", 1)[1]
+            self.assertIn("Logon after failed attempts", rep)
+            for v in ("jd", "gw7"):
+                self.assertNotRegex(rep, rf"(?i)(?<![A-Za-z0-9]){v}(?![A-Za-z0-9])")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1131,13 +1131,13 @@ class Incident(Analyzer):
 
     def analyze(self, events, out_dir, options):
         ed = Path(options["entities_dir"])
-        res, model, wins, auth = prepare(ed)
+        res, model, wins, lg = prepare(ed)
         title = options.get("title") or self.title
         out = Path(out_dir)
         _write(out / "incident_report.md", markdown(title, res, model))
         _write(out / "incident_report.html", render_html(title, res, model))
-        write_workbook(out / "incident_events.xlsx", res, wins, auth)
-        write_facts(out, res, auth)
+        write_workbook(out / "incident_events.xlsx", res, wins, ed)
+        write_facts(out, res, lg)
         e = model["entry"] or model["sign"]
         return {"steps": len(model["steps"]), "phases": len(model["phases"]),
                 "entry": e["f"]["id"] if e else None, "indicators": len(model["indicators"]),
@@ -1145,9 +1145,9 @@ class Incident(Analyzer):
 
 
 def prepare(ed, res=None):
-    """(res, model, windows, auth events) of the investigation whose entities folder is ed: the anomalies'
+    """(res, model, windows, logon events) of the investigation whose entities folder is ed: the anomalies'
     detections (res, when given, is not changed), the logon steps among them in time order (J5), the model, and what
-    each anomalous window holds (J4)."""
+    each anomalous window holds (J4). Only the logon events are held; the workbook streams the rest."""
     from voyager.analyzers.anomalies import detect
     from voyager.analyzers.auth import store
     from voyager.analyzers.incident import logons, window
@@ -1155,22 +1155,24 @@ def prepare(ed, res=None):
     res = dict(res or detect.analyse(ed))
     res["findings"] = list(res["findings"])
     # the logons the auth analyzer kept at pull time
-    auth = list(store.events(ed))
-    lg = [e for e in auth if e["kind"] == "logon"]
+    lg = [e for e in store.events(ed) if e["kind"] == "logon"]
     for i, f in enumerate(logons.steps(lg)):
         f["id"] = f"l{i + 1}"
         res["findings"].append(f)
     res["findings"].sort(key=lambda f: (f["t0"] if f["t0"] is not None else float("inf"),
                                         SEV_ORDER.get(f["sev"], 2), f["cat"], f["source"]))
-    an = logons.analysis(auth)
+    an = logons.analysis(lg)
     res["logons"] = {"analysis": an, "after": logons.after_failures(lg), "rows": logons.account_rows(an),
-                     "times": sorted((e["t"], e["result"]) for e in lg if e["t"] is not None)}
+                     "times": sorted((e["t"], e["result"]) for e in lg if e["t"] is not None),
+                     # the named sources (a parser may file a name as the address): the digest's placeholders
+                     "src_hosts": sorted({v for e in lg for v in (e.get("src_host"), e.get("src_ip"))
+                                          if v and not re.fullmatch(r"[0-9.]+|.*:.*", v)})}
     seeds = _seed_values(ed)
     model = build(res, seeds)
     wins = model["context"] + [s for s in model["steps"] if s["f"]["rule"] == "timeline.volume"]
     res["windows"] = window.contents(ed, [(w["f"]["id"], w["f"]["idx"], w["f"]["st"], w["f"]["t0"], w["f"]["t1"])
                                          for w in wins], seeds)
-    return res, model, wins, auth
+    return res, model, wins, lg
 
 
 WINDOW_COLS = ["Ref", "What", "Source", "Window from (UTC)", "Window to (UTC)", "Type", "Value", "Events in window",
@@ -1188,25 +1190,26 @@ def _window_rows(res, wins):
                    "yes" if v["driver"] else "no"]
 
 
-def write_workbook(path, res, wins, auth):
-    """J2: one workbook: every finding, every matched event, every value of every anomalous window, every logon
-    event."""
+def write_workbook(path, res, wins, ed):
+    """J2: one workbook: every finding, every matched event, every value of every anomalous window, every
+    authentication event (streamed from the auth analyzer's store of the entities folder ed)."""
+    from voyager.analyzers.auth import store
     from voyager.analyzers.anomalies import report as an_report
     from voyager.analyzers.auth import report as auth_report
     from voyager.xlsx import write_xlsx
     write_xlsx(path, [("Findings", an_report.FINDING_COLS, an_report._finding_rows(res["findings"])),
                       ("Events", an_report.EVENT_COLS, an_report._event_rows(res)),
                       ("Anomalous windows", WINDOW_COLS, _window_rows(res, wins)),
-                      ("Logon events", auth_report.EVENT_COLS, (auth_report.event_row(e) for e in auth))])
+                      ("Logon events", auth_report.EVENT_COLS, (auth_report.event_row(e) for e in store.events(ed)))])
 
 
-def write_facts(out, res, auth):
+def write_facts(out, res, lg):
     """J2: both analyzers' facts in one incident_facts.json, their evidence the incident workbook."""
     from voyager.analyzers import facts as fx
     from voyager.analyzers.anomalies import report as an_report
     from voyager.analyzers.auth import facts_of
     ents, rels = {}, []
-    for es, rs in (an_report._facts(res), facts_of(auth)):
+    for es, rs in (an_report._facts(res), facts_of(lg)):
         for e in es:
             ents.setdefault((e["kind"], e["id"]), e)
         rels += [dict(r, evidence="incident_events.xlsx") for r in rs]

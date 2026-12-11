@@ -62,26 +62,24 @@ def contents(ed, windows, seeds):
             marks = ",".join(f"?{i + 3}" for i in range(len(runs)))     # ?1, ?2: the window's bounds
             # one event under several tags (a group pull's values) is counted once: the most of any tag per bin;
             # pulls of the same source keep each event once (the mapper's seen table)
+            # the display value (as written, not lowered) of the window's own values only, through the map's
+            # (run, tag, typ, low) key: a source's whole map is never read per window
             rows = con.execute(
-                f"""SELECT typ, low, sum(CASE WHEN b BETWEEN ?1 AND ?2 THEN n ELSE 0 END) AS inn,
-                           sum(CASE WHEN b BETWEEN ?1 AND ?2 THEN 0 ELSE n END),
-                           count(DISTINCT CASE WHEN b BETWEEN ?1 AND ?2 THEN NULL ELSE b / {HOUR} END), min(b)
-                    FROM (SELECT typ, low, b, max(n) AS n FROM ent_bin WHERE run IN ({marks})
-                          GROUP BY run, typ, low, b)
-                    GROUP BY typ, low HAVING inn > 0""", (t0, t1, *runs)).fetchall()
-            display = {}
-            for i in range(0, len(runs), 500):
-                part = runs[i:i + 500]
-                for typ, low, val in con.execute(
-                        f"SELECT typ, low, max(val) FROM ent WHERE run IN ({','.join('?' * len(part))}) "
-                        f"GROUP BY typ, low", part):
-                    display[(typ, low)] = val
+                f"""SELECT typ, low, inn, outn, outh, first,
+                           (SELECT max(val) FROM ent WHERE run IN ({marks}) AND ent.typ = w.typ AND ent.low = w.low)
+                    FROM (SELECT typ, low, sum(CASE WHEN b BETWEEN ?1 AND ?2 THEN n ELSE 0 END) AS inn,
+                                 sum(CASE WHEN b BETWEEN ?1 AND ?2 THEN 0 ELSE n END) AS outn,
+                                 count(DISTINCT CASE WHEN b BETWEEN ?1 AND ?2 THEN NULL ELSE b / {HOUR} END) AS outh,
+                                 min(b) AS first
+                          FROM (SELECT typ, low, b, max(n) AS n FROM ent_bin WHERE run IN ({marks})
+                                GROUP BY run, typ, low, b)
+                          GROUP BY typ, low HAVING inn > 0) AS w""", (t0, t1, *runs)).fetchall()
             hours = (t1 - t0 + 1) / HOUR
             vals = []
-            for typ, low, inn, outn, outh, first in rows:
+            for typ, low, inn, outn, outh, first, val in rows:
                 if low in seeds:
                     continue
-                vals.append({"typ": typ, "value": display.get((typ, low)) or low, "inn": inn, "out": outn,
+                vals.append({"typ": typ, "value": val or low, "inn": inn, "out": outn,
                              "out_hours": outh, "first": first, "new": first >= t0,
                              "driver": is_driver(inn, hours, outn, outh)})
             vals.sort(key=lambda v: (not v["driver"], -v["inn"] if v["driver"] else 0, v["first"], v["typ"],

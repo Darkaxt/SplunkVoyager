@@ -1987,3 +1987,15 @@ Ruling: steps "inside" a window are those whose start falls in it, whatever thei
 (a new source's first day) lists unrelated steps; they are still in time order in the timeline.
 Ruling: a host value can be a driver by the definition (J4). Cost if wrong: the window's own host is named among its
 drivers.
+- Whole-branch review (fresh reviewer): no critical. Fixed with tests seen failing first: a window's display values
+  read the source's whole map once per window, now only its own values (`test_window_values_are_named_from_the_windows_own_rows`);
+  every authentication event was held in memory, now only the logons, the workbook streams the rest
+  (`test_only_logons_stay_in_memory_and_every_auth_event_reaches_the_workbook`); the digest kept logon accounts
+  shorter than 3 letters and named logon sources as they read (`test_short_accounts_and_named_sources_of_logons_are_placeholders`);
+  failures with no named source were pooled into one guessing source, now counted per account
+  (`test_failures_without_a_source_are_not_pooled_into_one`); a guessing step spanned all of a source's failures, now
+  its burst, the rest told in its detail (`test_a_guessing_step_spans_its_burst_and_tells_the_rest`).
+  Deferred minors: a window with no time or no matching pull reads "the pulls kept no events in it" rather than why it
+  was not read; steps with the same start sort "10" before "2" in the timeline.
+  Ruling: a source's pulls go into one SQL statement (no chunking); SQLite allows 32,766 variables. Cost if wrong: a
+  source with more pulls than that has no Anomalous activity contents.

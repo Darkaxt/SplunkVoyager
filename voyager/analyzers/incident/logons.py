@@ -7,7 +7,7 @@ GUESS_MIN = 10
 GUESS_WINDOW = 600
 
 GUESS_CRITERION = (f"a source with at least {GUESS_MIN} failed logons within {GUESS_WINDOW // 60} minutes, "
-                   f"to any account.")
+                   f"to any account; failures whose source is not named count per account.")
 VALID_CRITERION = "an account's first successful logon after failed ones, from any source."
 
 
@@ -34,22 +34,28 @@ def steps(logons):
     by_src = {}
     for e in logons:
         if e["result"] != "success" and e["t"] is not None:
-            by_src.setdefault(_src(e), []).append(e)
-    for src, fails in sorted(by_src.items()):
+            # failures with no named source are not one source: they count per account
+            src = _src(e)
+            by_src.setdefault((src, e["account"] if src == "(unknown)" else ""), []).append(e)
+    for (src, _), fails in sorted(by_src.items()):
         fails.sort(key=lambda e: e["t"])
-        j, peak, at = 0, 0, None
+        j, peak, lo, hi = 0, 0, 0, 0
         for i, e in enumerate(fails):
             while e["t"] - fails[j]["t"] > GUESS_WINDOW:
                 j += 1
             if i - j + 1 > peak:
-                peak, at = i - j + 1, fails[j]["t"]
+                peak, lo, hi = i - j + 1, j, i
         if peak < GUESS_MIN:
             continue
-        accts = sorted({e["account"] for e in fails})
-        out.append(_finding("auth.guessing", "Password guessing", "medium", GUESS_CRITERION, fails, fails[0]["t"],
-                            fails[-1]["t"], len(fails),
+        burst = fails[lo:hi + 1]                 # the step is the burst; the source's other failures are told
+        accts = sorted({e["account"] for e in burst})
+        name = "an unnamed source" if src == "(unknown)" else src
+        rest = (f"; {len(fails):,} failed logons in all from {auth_report.utc(fails[0]['t'])} to "
+                f"{auth_report.utc(fails[-1]['t'])} UTC" if len(fails) > peak else "")
+        out.append(_finding("auth.guessing", "Password guessing", "medium", GUESS_CRITERION, burst, burst[0]["t"],
+                            burst[-1]["t"], peak,
                             f"{peak:,} failed logons within {GUESS_WINDOW // 60} minutes from "
-                            f"{auth_report.utc(at)} UTC, from {src}; accounts: {', '.join(accts)}",
+                            f"{auth_report.utc(burst[0]['t'])} UTC, from {name}; accounts: {', '.join(accts)}{rest}",
                             accts, [src] if src != "(unknown)" else []))
     for a in after_failures(logons):
         out.append(_finding("auth.valid", "Logon after failed attempts", "high", VALID_CRITERION, a["events"], a["t"],

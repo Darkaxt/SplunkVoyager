@@ -371,8 +371,9 @@ def _incident(ed, res, masker, src_name, base, con):
         labels.setdefault(lab, src_name((idx, st)).replace(" | ", " (") + ")")
     hosts = {h for s in model["steps"] for h in s["hosts"]}
     # Release 12: the logons' hosts and accounts, and every value an anomalous window names, as placeholders too
-    hosts |= {r[1] for r in res["logons"]["rows"] if r[1]}
-    extra = {r[0].lower(): "account" for r in res["logons"]["rows"] if r[0]}
+    hosts |= {r[1] for r in res["logons"]["rows"] if r[1]} | set(res["logons"].get("src_hosts") or ())
+    accounts = {r[0].lower() for r in res["logons"]["rows"] if r[0]}
+    extra = {}
     for c in (res.get("windows") or {}).values():
         extra.update({v["value"].lower(): v["typ"] for v in c["drivers"]})
 
@@ -392,7 +393,9 @@ def _incident(ed, res, masker, src_name, base, con):
         body.append(_WHEN.sub(offset, line))
     from voyager.sources.shape import STOPWORDS, keywords
     common = keywords() | STOPWORDS | _report_words()    # a word, not a value (as _known)
-    known = dict({k: t for k, t in extra.items() if len(k) >= 3 and k not in common}, **_known(con, body))
+    # a logon's account is a value whatever its length ("jd"); only a word of the report's own stays
+    known = {**{k: t for k, t in extra.items() if len(k) >= 3 and k not in common},
+             **{a: "account" for a in accounts if a not in common}, **_known(con, body)}
     return lines + [masker.values(line, hosts, known) for line in body]
 
 
