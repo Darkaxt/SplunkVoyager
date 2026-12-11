@@ -123,6 +123,19 @@ class StoryTest(unittest.TestCase):
     def tearDownClass(cls):
         shutil.rmtree(cls.tmp, ignore_errors=True)
 
+    def test_the_timeline_is_drawn_in_the_report(self):
+        # owner, 2026-12-11 (#1): the timeline as a separate page or an iframe "simply doesn't fit at all"
+        a = self.raw.index("<h2>Timeline</h2>")
+        tl = self.raw[a:self.raw.index("<h2>", a + 5)]
+        self.assertIn("<svg", tl)
+        self.assertNotIn("graph.html", self.raw)
+        self.assertNotIn("<iframe", self.raw)
+        for lane in ("web · access", "vault · audit", "os · shell"):          # every source with a change or a step
+            self.assertIn(f">{lane}</text>", tl)
+        self.assertIn('href="#win-C', tl)                                        # each change opens its card
+        self.assertIn('href="#step-', tl)                                        # each step its card
+        self.assertIn('class="chain"', tl)                                       # the scenario's items, in order
+
     def line(self, needle):
         got = [ln for ln in self.lines if needle in ln]
         self.assertEqual(len(got), 1, (needle, self.story))

@@ -1,5 +1,14 @@
 # Release notes
 
+## Release 14.3 (2026-12-11): the timeline is drawn in the report
+
+- **One timeline, inside the report.** The Timeline section now draws every source that has a change or an attack
+  step as a lane: its events per hour, each change (new source, back after a silence, busy window, spike, volume) as
+  a coloured band and each step as a red mark. A row on top joins the items of What happened in order. Every band,
+  mark and item opens its card in the report. No separate page, no frame, no script; it prints as it shows.
+- Sources with activity and no change are drawn the same way under a folded list.
+- The Timeline button on the investigation page is gone (the report holds it). Stored reports are rewritten.
+
 ## Release 14.2 (2026-12-11): only leaked passwords are searched on their own
 
 - **No more automatic network pivots.** Release 14 searched every host, address, domain and mail address the scenario

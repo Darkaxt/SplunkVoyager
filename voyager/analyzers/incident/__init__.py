@@ -23,6 +23,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from voyager.analyzers.base import Analyzer
+from voyager.analyzers.incident import timechart
 
 # (key, label, ATT&CK techniques, recommended action)
 PHASES = (
@@ -66,7 +67,7 @@ RULE_PHASE = {"web.sqli": "access", "web.traversal": "access", "web.xss": "acces
 ENTRY = ("probing", "valid", "access", "execution", "persistence")
 # the report's format: raised when a release changes what the report says, so opening an investigation writes its
 # report again once (L6); not the app version, so an unrelated update rewrites nothing
-REPORT_VERSION = 6                       # Release 13.3: credentials_found.json for the passwords searched again (Y1)
+REPORT_VERSION = 7                       # Release 13.3: credentials_found.json for the passwords searched again (Y1)
 SEV_ORDER = {"high": 0, "medium": 1, "low": 2}
 
 _KEY = re.compile(r"(-----BEGIN [A-Z ]*PRIVATE KEY-{0,5})(.*?)(-----END [A-Z ]*PRIVATE KEY-----|$)", re.S)
@@ -1065,7 +1066,6 @@ def _has_map(s):
     return bool(s["f"].get("map")) and s["f"]["rule"] != "net.creds"
 
 
-GRAPH_NOTE = ("each source's events over time, with the anomalous windows and detections on their own lanes")
 
 
 def _context_detail(f):
@@ -1117,8 +1117,6 @@ def markdown(title, res, model, secret=None, examples=True):
     L += ["## Summary", ""]
     L += [f"- **{k}**: {v}" for k, v in summary(res, model)]
     L += ["", "## Timeline", ""]
-    if res.get("graph"):                    # T1: the timeline page, next to this report
-        L += [f"The timeline (graph.html, next to this report): {GRAPH_NOTE}.", ""]
     rows = timeline(model)
     if rows:
         L += ["| When | Ref | Kind | Phase | What | Where | Amount | Why anomalous |",
@@ -1245,8 +1243,7 @@ def render_html(title, res, model):
     H += ["<h2>Summary</h2>", '<ul class="sit">']
     H += [f"<li><b>{_e(k)}</b>: {_e(v)}</li>" for k, v in summary(res, model)]
     H += ["</ul>", "<h2>Timeline</h2>"]
-    if res.get("graph"):                    # T1: the timeline page, full size, next to this report
-        H.append(f'<p><a href="graph.html" target="_blank" rel="noopener">Open the timeline</a>: {_e(GRAPH_NOTE)}.</p>')
+    H.append(timechart.html_block(res, model, when))     # drawn here, not a separate page (owner, #1)
     rows = timeline(model)
     if rows:
         H.append("<table>" + _row(["When", "Ref", "Kind", "Phase", "What", "Where", "Amount", "Why anomalous"], "th"))
@@ -1427,7 +1424,6 @@ def prepare(ed, res=None):
     ed = Path(ed)
     res = dict(res or detect.analyse(ed))
     res["findings"] = list(res["findings"]) + network.findings(ed.parent)      # K3: the network analysis runs
-    res["graph"] = (ed / "graph.html").is_file()                               # T1: linked, not inlined
     p0, p1 = (res.get("period") or [None, None])[:2]
     if p0 is None:                                  # no mapped values: the period the network runs cover (K5)
         ts = [t for f in res["findings"] for t in (f["t0"], f["t1"]) if t is not None]
