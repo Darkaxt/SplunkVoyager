@@ -220,9 +220,18 @@ class IncidentReportTest(unittest.TestCase):
                 self.assertIn("ET WEB_SERVER SQL Injection Attempt", text)
 
     def test_credentials_and_keys_masked(self):
-        for name, text in (("html", self.html_raw), ("md", self.md)):
+        # Release 13.1 (L2): values in clear appear only in "Credentials found", the key material nowhere
+        html_rest = re.sub(r"<h2>Credentials found</h2>.*?</table>", "", self.html_raw, flags=re.S)
+        a = self.md.find("## Credentials found")
+        md_rest = self.md[:a] + self.md[self.md.find("\n## ", a + 1):]
+        self.assertGreaterEqual(a, 0)
+        self.assertIn(SECRET, self.md[a:])
+        for name, text in (("html", html_rest), ("md", md_rest)):
             with self.subTest(name):
                 self.assertNotIn(SECRET, text)
+                self.assertNotIn(KEYDATA, text)
+        for name, text in (("html", self.html_raw), ("md", self.md)):
+            with self.subTest(name):
                 self.assertNotIn(KEYDATA, text)
                 self.assertIn("db_password=", text)
                 self.assertIn("BEGIN RSA PRIVATE KEY", text)

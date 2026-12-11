@@ -1,5 +1,23 @@
 # Release notes
 
+## Release 13.1 (2026-12-11): credentials the reader can check
+
+- **Credentials found**: a new report section lists every credential value the detections' events hold, as found
+  (values in clear included), with a verdict and its reason: in clear, hashed, redacted, placeholder, key ID or
+  private key. Each row gives the value's shape, its account, the field or option that carried it, where it was
+  disclosed, its sources, hosts, times, events, the steps it appears in, and the workbook rows (or network run) with
+  the raw events. Values in clear appear only there; the steps name their rows (K1, K2...).
+- **Only values in clear are leaks**: a "Credential in clear" detection whose values are all hashes, masks,
+  references or key IDs is no longer an attack step, and the summary's "Credentials in clear" counts only values in
+  clear and says how many others were found and what they are.
+- **Network runs**: their credentials in request URLs come with their values from the run's credentials.jsonl.
+- **The report updates itself**: opening an investigation whose report is missing or was written by an older report
+  format queues one "Incident report" job, from the results already on disk (no search, no remap). It happens once
+  per report format, and not while an entities job is queued or running.
+- **Shapes digest** (version 27): credential values are placeholders (SECRET_n) with their verdict and shape, never
+  the value; accounts named with a credential are account placeholders everywhere; times written without "UTC" are
+  offsets too.
+
 ## Release 13 (2026-12-11): a single report with everything
 
 - **The report writes itself**: every job that changes what it tells (Search and map, a change of the graph options,
