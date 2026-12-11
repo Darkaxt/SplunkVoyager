@@ -712,6 +712,29 @@ hashed, redacted and key ID, the clear one in clear with its account, shape and 
 ones make no "Credential in clear" step; the digest shows placeholders and shapes, no value and no account name; a
 step detail's time is an offset in the digest; opening an investigation with an older report queues one report job, opening it again does not; full suite green.
 
+### O: one output (owner, 2026-12-11)
+
+Owner, on the investigation page after Release 13: "you have combined the report generation pipeline but not the
+output"; "Why do I have an anomaly, a graph, a incident report and so on?" (shapes issue #1 shows ten buttons). The
+page offers two things to open, the Report and the Workbook; the Graph tool (a pivot tool, not a report) and each
+network run's attack map (a drill-down from the report's network steps) stay.
+- **O1** The Report is one self-contained file: the evolution graph is inside it (the graph page as the frame's
+  content), not a link to graph.html beside it. The Markdown copy names the graph as part of the HTML report.
+- **O2** The Workbook is one Excel file: the findings, the events, the anomalous windows and the logon events (J2),
+  plus every entity of the mapped values (the graph's entity list, every value whole, no cap) and every network run's
+  findings (attack sources, callbacks, targets and credentials as each run's findings hold them: the credentials
+  masked; their values are in the report's Credentials found).
+- **O3** The page shows Report and Workbook in the toolbar, the Graph tool, and each network run's attack map. It
+  links no other file: not the graph page, the graph's entity list, an analyzer's own report or workbook, a run's
+  own report, nor any file an earlier release wrote. Those files stay on disk, unlinked (removed with their values
+  as before).
+- **O4** The report format is raised (REPORT_VERSION 3), so opening an investigation rewrites its report and workbook
+  once (L6).
+*Accept:* an investigation holding every file earlier releases wrote (anomalies, auth, graph, entity list, incident
+outputs) and a network run with its own report: the page data and script name only the report, the workbook and
+the run's attack map; the report holds the graph and no graph.html reference; the workbook has Entities (a value
+longer than an Excel cell whole) and Network findings sheets; full suite green.
+
 ## Staged plan
 
 One ACTIVE stage at a time. Full suite at each stage's closure, plus a review agent over the stage diff.
@@ -739,6 +762,7 @@ One ACTIVE stage at a time. Full suite at each stage's closure, plus a review ag
 | 11.3 | One report, built on the timeline (owner, 2026-12-11) | J1-J5, U1 | **Release 12** |
 | 11.4 | A single report with everything (owner, 2026-12-11) | K1-K5, U1 | **Release 13** |
 | 11.5 | Credentials the reader can check (owner, 2026-12-11) | L1-L6, U1 | **Release 13.1** |
+| 11.6 | One output: the Report and the Workbook (owner, 2026-12-11) | O1-O4, U1 | **Release 13.2** |
 | 12 | Family detections and the chain view | L6 (the rest), L7, U1 | |
 
 Order (owner, 2026-12-08): the canvas and the source reporting come first. Then (D6, 2026-12-09) stage 4.3,
@@ -772,6 +796,7 @@ of the active stage is in `docs/plans/`.
 | 11.3 | COMPLETE (2026-12-11) | J1-J5, U1 | 0 | 0 | **Release 12**; see "Release 12 evidence" below |
 | 11.4 | COMPLETE (2026-12-11) | K1-K5, U1 | 0 | 0 | **Release 13**; see "Release 13 evidence" below |
 | 11.5 | COMPLETE (2026-12-11) | L1-L6, U1 | 0 | 0 | **Release 13.1**; see "Release 13.1 evidence" below |
+| 11.6 | ACTIVE (2026-12-11): source ready for validation, full suite and review pending | O1-O4, U1 | | | |
 | 12 | PLANNED | | | | L6 windows and directory detections and L7, once the family facts show in the field |
 
 ### Stage 1 evidence (2026-12-08)
@@ -2129,6 +2154,23 @@ Ruling: "Redraw graph and report" replaces the "Rebuild graph" job title. Cost i
   upper-case $NAME is a reference; a digest needs a hex or base64 body); finished jobs no longer checked for life on
   every page open; a step's value list deduplicated with a set.
 - Full suite on the reviewed branch: 926 passed, 2081 subtests, 0 failed.
+
+### Release 13.2 evidence (2026-12-11)
+
+- Root cause of the owner's ten buttons (shapes issue #1 screenshot): the page listed every file an analyzer had
+  written (the automatic incident's four, the anomalies and auth analyzers' files left by earlier releases) plus the
+  graph page and its entity list. The Release 13 tests used fresh investigations, so they missed it.
+- Tests seen failing first (`tests/test_one_output.py`: no workbook link, the run's own report and the analyzers'
+  files listed, `src="graph.html"`, no Entities or Network findings sheet, no reader), then green with the affected
+  tests: 98 passed.
+- Changed on purpose by O1/O3: `GraphSectionTest` (the graph is the frame's content), `test_xlsx` `test_links` (the
+  entity list and auth lists are not linked), `test_end_to_end` (the graph page is checked on disk).
+  Ruling: the entity list goes in the workbook (Entities sheet), not in the report; the report keeps Indicators.
+  A list of every entity is a table to filter, and the report stays readable. Cost if wrong: the reader opens the
+  workbook for an entity the report does not name.
+  Ruling: the Entities sheet is copied from the graph's own workbook (graph_entities.xlsx, or an older
+  investigation's CSV), streamed, long values whole; the graph step is not changed. Cost if wrong: an investigation
+  whose graph has not been rebuilt since the list was written shows that list.
 - Full suite before review: 924 passed.
 - Whole-branch review (fresh reviewer): no critical. Re-graded important by effect: a real password read as a
   reference ("$Summer2024", ":admin2024") or a digest ("md5-Secret123") would drop its step and hide a leak (L3); now

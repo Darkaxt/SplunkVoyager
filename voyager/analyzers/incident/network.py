@@ -56,6 +56,35 @@ def runs(inv):
     return out
 
 
+FINDING_COLS = ["Run", "List", "Value", "Requests", "First (UTC)", "Last (UTC)", "Detail"]
+
+
+def finding_rows(inv):
+    """O2: every network run's findings lists (attack sources, callbacks, targets, credentials masked) as the run
+    wrote them, one row per record, streamed."""
+    from voyager import findings_store
+    from voyager.analyzers.anomalies.report import utc
+    for _jid, title, nd in runs(inv):
+        loc = findings_store.location(nd)
+        if loc is None:
+            continue
+        kind, where = loc
+        if kind == "dir":
+            s = findings_store.summary(where)
+            lists = ((k, findings_store._records(findings_store.list_path(where, s, k)))
+                     for k in findings_store.LISTS if k in (s.get("counts") or {}))
+        else:
+            old = findings_store._legacy(where)
+            lists = ((k, iter(old.get(k) or [])) for k in findings_store.LISTS)
+        for k, recs in lists:
+            for r in recs:
+                rest = {x: v for x, v in r.items() if x not in ("value", "requests", "first", "last")}
+                yield [title, k, r.get("value", ""), r.get("requests"),
+                       utc(r["first"]) if isinstance(r.get("first"), (int, float)) else r.get("first", ""),
+                       utc(r["last"]) if isinstance(r.get("last"), (int, float)) else r.get("last", ""),
+                       json.dumps(rest, ensure_ascii=False, sort_keys=True) if rest else ""]
+
+
 def findings(inv):
     """The findings (steps) of every network run of the investigation folder inv."""
     from voyager.analyzers import incident

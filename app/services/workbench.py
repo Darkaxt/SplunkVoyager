@@ -333,7 +333,6 @@ def get_investigation(slug):
                                      and j["status"] not in ("running", "waiting", "queued"),
                     "can_search_again": bool((_read(d / "jobs" / j["id"] / "job.json", {}).get("meta") or {}).get("base"))
                                         and j["status"] not in ("running", "waiting", "queued"),
-                    "report": (nd / "report.html").is_file() and f"network/{j['id']}/report.html",
                     "map": (nd / "attack_map.html").is_file() and f"network/{j['id']}/attack_map.html",
                     "map_url": ((nd / "attack.db").is_file() or (nd / "analysis.json").is_file()
                                 or (nd / "analysis.json.gz").is_file()) and f"/inv/{slug}/network/{j['id']}/map",
@@ -341,18 +340,13 @@ def get_investigation(slug):
                     "findings": findings_page(nd, bl)})
     inv["network"] = net
     ed = d / "entities"
+    # O3: the page opens two files, the report and the workbook; other files stay on disk, unlinked
     inv["report"] = (ed / "incident_report.html").is_file() and "entities/incident_report.html"     # K1
+    inv["workbook"] = (ed / "incident_events.xlsx").is_file() and "entities/incident_events.xlsx"
     case = _read(ed / "case.json", {"seeds": []})
     inv["entities"] = {"seeds": [{"value": s["value"], "earliest": s.get("earliest"), "latest": s.get("latest")}
                                  for s in case.get("seeds", [])],
-                       "graph": (ed / "graph.html").is_file() and "entities/graph.html",
-                       "xlsx": (ed / "graph_entities.xlsx").is_file() and "entities/graph_entities.xlsx",
-                       "auth": (ed / "auth_report.html").is_file() and "entities/auth_report.html",
-                       "auth_xlsx": (ed / "auth_events.xlsx").is_file() and "entities/auth_events.xlsx",
-                       # an older investigation's lists, until its next run writes the workbooks (U1)
-                       "csv": (ed / "graph_entities.csv").is_file() and "entities/graph_entities.csv",
-                       "auth_csv": (ed / "auth_events.csv").is_file() and "entities/auth_events.csv",
-                       "analyzers": _analyzer_list(ed)}
+                       "analyzers": [{k: v for k, v in a.items() if k != "outputs"} for a in _analyzer_list(ed)]}
     return inv
 
 
