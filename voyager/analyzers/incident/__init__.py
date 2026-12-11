@@ -13,6 +13,7 @@ a shared host ("then, on the same host"), or time alone ("followed").
 """
 import bisect
 import itertools
+import json
 import html
 import os
 import re
@@ -65,7 +66,7 @@ RULE_PHASE = {"web.sqli": "access", "web.traversal": "access", "web.xss": "acces
 ENTRY = ("probing", "valid", "access", "execution", "persistence")
 # the report's format: raised when a release changes what the report says, so opening an investigation writes its
 # report again once (L6); not the app version, so an unrelated update rewrites nothing
-REPORT_VERSION = 3                       # Release 13.2: one output (the graph inside, one workbook)
+REPORT_VERSION = 4                       # Release 13.3: credentials_found.json for the passwords searched again (Y1)
 SEV_ORDER = {"high": 0, "medium": 1, "low": 2}
 
 _KEY = re.compile(r"(-----BEGIN [A-Z ]*PRIVATE KEY-{0,5})(.*?)(-----END [A-Z ]*PRIVATE KEY-----|$)", re.S)
@@ -635,7 +636,11 @@ def cred_rows(model, secret=None):
     for r in model.get("creds") or []:
         raw = "; ".join(x for x in [_rows_text(r["hits"])] + [f"network run {j} (credentials.jsonl)" for j in r["runs"]]
                         if x)
-        out.append([r["n"], secret(r) if secret else cred_value(r), f"{r['verdict']} ({r['why']})", r["shape"],
+        ref = r["n"]
+        if not secret and r["value"] in (model.get("cred_seeds") or ()):      # Y2: the tag it is named by elsewhere
+            from voyager import cred_seeds
+            ref = f"{ref} · {cred_seeds.tag(r['value'])}"
+        out.append([ref, secret(r) if secret else cred_value(r), f"{r['verdict']} ({r['why']})", r["shape"],
                     r["account"] or "not named", ", ".join(r["fields"]),
                     ", ".join(_DISCLOSED_CELL[c] for c in r["channels"]), ", ".join(r["sources"]),
                     ", ".join(sorted(r["hosts"])) or "no host named", when(r["t0"]), when(r["t1"]), f"{r['events']:,}",
@@ -883,6 +888,11 @@ def scope(res, model):
                     f"appeared, and in at least {BUSY_MIN} of them."))
     for n in res.get("notes") or []:
         out.append(("Note", n.rstrip(".") + "."))
+    if model.get("cred_seeds"):
+        from voyager import cred_seeds
+        out.append(("Passwords searched", f"Passwords found in clear ({cred_seeds.MIN_LEN} characters or more) were "
+                                          f"searched as mapped values; they are shown by their Credentials found row "
+                                          f"(its ref and tag), never in clear outside it."))
     out.append(("Confidence", "Links between steps are inferred from time order and shared indicators or hosts; "
                               "they are not proven. A matched pattern shows an attempt, not its success."))
     return out
@@ -1324,14 +1334,31 @@ class Incident(Analyzer):
         res, model, wins, lg = prepare(ed)
         title = options.get("title") or self.title
         out = Path(out_dir)
-        _write(out / "incident_report.md", markdown(title, res, model))
-        _write(out / "incident_report.html", render_html(title, res, model))
+        from voyager import cred_seeds
+        # Y1: the rows the next step searches; Y2: a value mapped as a credential is in clear only in its row
+        _write(ed / cred_seeds.FOUND, json.dumps([{"ref": r["n"], "value": r["value"], "verdict": r["verdict"],
+                                                    "shape": r["shape"]} for r in model.get("creds") or []]))
+        cmask = cred_seeds.masker(model["cred_seeds"])
+        _write(out / "incident_report.md", _outside(markdown(title, res, model), "\n## Credentials found", "\n## ",
+                                                    cmask))
+        _write(out / "incident_report.html", _outside(render_html(title, res, model), "<h2>Credentials found</h2>",
+                                                      "<h2", cmask))
         write_workbook(out / "incident_events.xlsx", res, wins, ed)
         write_facts(out, res, lg)
         e = model["entry"] or model["sign"]
         return {"steps": len(model["steps"]), "phases": len(model["phases"]),
                 "entry": e["f"]["id"] if e else None, "indicators": len(model["indicators"]),
                 "windows": len(wins), "logons": res["logons"]["analysis"]["logons"]}
+
+
+def _outside(text, start, end, mask):
+    """text through mask, but for its section from start to the next end (the Credentials found table)."""
+    a = text.find(start)
+    if a < 0:
+        return mask(text)
+    b = text.find(end, a + len(start))
+    b = len(text) if b < 0 else b
+    return mask(text[:a]) + text[a:b] + mask(text[b:])
 
 
 def prepare(ed, res=None):
@@ -1365,6 +1392,8 @@ def prepare(ed, res=None):
                                           if v and not re.fullmatch(r"[0-9.]+|.*:.*", v)})}
     seeds = _seed_values(ed)
     model = build(res, seeds)
+    from voyager import cred_seeds
+    model["cred_seeds"] = cred_seeds.credential_values(ed)                   # Y2, Y3
     wins = model["context"] + [s for s in model["steps"] if s["f"]["rule"] == "timeline.volume"]
     res["windows"] = window.contents(ed, [(w["f"]["id"], w["f"]["idx"], w["f"]["st"], w["f"]["t0"], w["f"]["t1"])
                                          for w in wins], seeds)

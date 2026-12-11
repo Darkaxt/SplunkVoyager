@@ -138,7 +138,8 @@ class OneOutputTest(unittest.TestCase):
         self.assertNotIn('src="graph.html"', self.raw)
         self.assertNotIn('href="graph.html"', self.raw)
         self.assertIn("GRAPH-MARK &amp;amp; &quot;q&quot;", self.raw)        # the graph, as the frame's srcdoc
-        self.assertIn('<meta name="voyager-report" content="3">', self.raw)
+        from voyager.analyzers import incident
+        self.assertIn(f'<meta name="voyager-report" content="{incident.REPORT_VERSION}">', self.raw)
         self.assertNotIn("graph.html", self.md)
 
     def test_workbook_sheets(self):

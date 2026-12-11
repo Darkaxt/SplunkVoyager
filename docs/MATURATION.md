@@ -735,6 +735,30 @@ outputs) and a network run with its own report: the page data and script name on
 the run's attack map; the report holds the graph and no graph.html reference; the workbook has Entities (a value
 longer than an Excel cell whole) and Network findings sheets; full suite green.
 
+### Y: passwords found in clear searched again (owner, 2026-12-11)
+
+Owner: "take all the clear text password and fill them back into the investigation as a way to detect other time
+references. And generate a combined report." A password the report shows in clear is a value of the incident: where
+else and when else it appears tells how far the leak went. Searching it writes it into the search engine's own
+search history; the owner accepted that.
+- **Y1** Every job that writes the report again under the entities lock (mapping values, redrawing the graph, the
+  report on its own) ends with one step: each value the report's Credentials found lists as in clear, 6 characters
+  or more, not yet a mapped value and not unmapped by the user, is searched as a mapped value of the kind credential
+  over the investigation's range; the graph and report are written again; new values found the same way are searched
+  in turn until none is left. The values reach the search from the investigation's files, never a command line. Opening
+  an investigation with such a value pending queues that job once (L6).
+- **Y2** A credential value is shown only in the report's Credentials found table. Everywhere else (the page's
+  mapped values, the job titles and logs, the search folders' names, the logged searches, the graph, the report's
+  other sections) it is named by its row (K-ref) and shape. Unmapping it from the page works by that name and keeps
+  it from being searched again.
+- **Y3** The report's scope says that passwords found in clear were searched as mapped values and are shown by their
+  Credentials found row.
+- **Y4** The digest carries no credential value: a credential mapped value is a placeholder with its shape.
+*Accept:* an invented investigation whose report lists a clear password of 6 characters or more, one shorter and a
+hashed one: the step searches only the first, with the credential kind and the value read from the file; a second
+pass with nothing new stops; an unmapped one is not searched again; the page data, the job log, the folder names,
+the graph and the report outside Credentials found hold no credential value; the digest holds none; full suite green.
+
 ## Staged plan
 
 One ACTIVE stage at a time. Full suite at each stage's closure, plus a review agent over the stage diff.
@@ -763,6 +787,7 @@ One ACTIVE stage at a time. Full suite at each stage's closure, plus a review ag
 | 11.4 | A single report with everything (owner, 2026-12-11) | K1-K5, U1 | **Release 13** |
 | 11.5 | Credentials the reader can check (owner, 2026-12-11) | L1-L6, U1 | **Release 13.1** |
 | 11.6 | One output: the Report and the Workbook (owner, 2026-12-11) | O1-O4, U1 | **Release 13.2** |
+| 11.7 | Passwords found in clear searched again (owner, 2026-12-11) | Y1-Y4 | **Release 13.3** |
 | 12 | Family detections and the chain view | L6 (the rest), L7, U1 | |
 
 Order (owner, 2026-12-08): the canvas and the source reporting come first. Then (D6, 2026-12-09) stage 4.3,
@@ -797,6 +822,7 @@ of the active stage is in `docs/plans/`.
 | 11.4 | COMPLETE (2026-12-11) | K1-K5, U1 | 0 | 0 | **Release 13**; see "Release 13 evidence" below |
 | 11.5 | COMPLETE (2026-12-11) | L1-L6, U1 | 0 | 0 | **Release 13.1**; see "Release 13.1 evidence" below |
 | 11.6 | COMPLETE (2026-12-11) | O1-O4, U1 | 0 | 0 | **Release 13.2**; see "Release 13.2 evidence" below |
+| 11.7 | ACTIVE (2026-12-11): source ready for validation, full suite and review pending | Y1-Y4 | | | |
 | 12 | PLANNED | | | | L6 windows and directory detections and L7, once the family facts show in the field |
 
 ### Stage 1 evidence (2026-12-08)

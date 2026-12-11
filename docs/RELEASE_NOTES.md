@@ -1,5 +1,19 @@
 # Release notes
 
+## Release 13.3 (2026-12-11): passwords found in clear searched again
+
+- **Where else a leaked password appears**: every password the report lists in clear in Credentials found (6
+  characters or more) is searched over the investigation's range as a mapped value, the graph and report are
+  written again, and passwords found that way are searched in turn until no new one is found. Mapping values,
+  redrawing the graph or writing the report ends with this step; opening an investigation runs it once when a
+  password is waiting.
+- **Shown in clear in one place only**: such a value is in clear only in the report's Credentials found table. The
+  page, the job log, the search folders, the logged searches, the graph, the entity list and the rest of the report
+  name it by its tag and shape (for example "cred-1a2b3c4d · 10 characters: lower, digits"), and its Credentials
+  found row shows the same tag. Searching it does write it into the search engine's own search history.
+- **Unmapping it** from the page works by that name and keeps it from being searched again.
+- Opening an investigation rewrites its report once in the new format.
+
 ## Release 13.2 (2026-12-11): one Report, one Workbook
 
 - **Two things to open**: the investigation page offers the **Report** and the **Workbook**, next to the Graph tool

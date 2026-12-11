@@ -504,7 +504,7 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
     // entity state
     function entityHtml(inv) {
       const e = inv.entities;
-      let h = e.seeds.length ? e.seeds.map(s => `<span class="pill mono" title="searched ${esc(s.earliest)} → ${esc(s.latest || 'now')}">${esc(s.value)}
+      let h = e.seeds.length ? e.seeds.map(s => `<span class="pill mono" title="searched ${esc(s.earliest)} → ${esc(s.latest || 'now')}${s.credential ? ': a password found in clear, named by its row in the report' : ''}">${esc(s.label || s.value)}
         <span class="muted">${esc(s.earliest)} → ${esc(s.latest || 'now')}</span>
         <button class="x" data-unmap="${esc(s.value)}" title="Remove this value and its Splunk results">×</button></span>`).join('') : '<div class="empty">Nothing yet.</div>';
       // O3: what the page opens is the toolbar's Report and Workbook (and each run's attack map)

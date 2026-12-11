@@ -240,8 +240,11 @@ def build(ed, pseudonym, inv_ps: str):
                "sourcetype and index pseudonyms; values are placeholders, the same one wherever a value appears.",
                "", "### Mapped values", "", "| Value | Type | Sources | Events pulled |", "| --- | --- | --- | --- |"]
         for i, sd in enumerate(seeds, 1):
-            out.append(f"| SEED_{i} | {pg.ent_key_for_seed(sd['value']).split(':', 1)[0]} | {len(seed_srcs[i])} | "
-                       f"{seed_pulled[i]} |")
+            typ = pg.ent_key_for_seed(sd["value"]).split(":", 1)[0]
+            if sd.get("kind") == "credential":            # Y4: a password searched again: its shape, no value
+                from voyager.analyzers.incident import creds
+                typ = f"credential ({creds.shape(sd['value'])})"
+            out.append(f"| SEED_{i} | {typ} | {len(seed_srcs[i])} | {seed_pulled[i]} |")
 
         pairs = Counter()
         for a, b, n in con.execute("SELECT a, b, sum(n) FROM co GROUP BY a, b"):

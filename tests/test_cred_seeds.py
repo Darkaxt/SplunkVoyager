@@ -1,0 +1,349 @@
+"""Release 13.3 (Y1-Y4): passwords the report finds in clear are searched again as mapped values of the kind
+credential, until no new one is found; such a value is named by its tag and shape everywhere but the report's
+Credentials found table (page, job log, folder names, logged searches, graph, the report's other sections, digest).
+Invented fixtures only (documentation addresses, example domains)."""
+import contextlib
+import hashlib
+import io
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "tests"))
+
+CLEAR = "Zq7!mPw2xL"          # in clear, 10 characters: searched
+SHORT = "ab1!x"               # in clear, 5 characters: not searched
+NEXT = "Tr0ub4dor&3"          # found in clear by the first search: searched in the second round
+HMAC = "hmac-sha256:" + "9f2c" * 16
+TAG = "cred-" + hashlib.sha256(CLEAR.encode()).hexdigest()[:8]
+
+
+def found(*rows):
+    return [{"ref": f"K{i}", "value": v, "verdict": verdict, "shape": "x"} for i, (v, verdict) in enumerate(rows, 1)]
+
+
+def write(p, obj):
+    Path(p).parent.mkdir(parents=True, exist_ok=True)
+    Path(p).write_text(json.dumps(obj), encoding="utf-8")
+
+
+def case_with(ed, seeds, creds):
+    write(Path(ed) / "case.json", {"seeds": seeds})
+    write(Path(ed) / "credentials_found.json", creds)
+
+
+class PendingTest(unittest.TestCase):
+    """Y1: what the step searches."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.ed = Path(self.tmp.name) / "inv" / "entities"
+        case_with(self.ed, [{"value": "203.0.113.9"}],
+                  found((CLEAR, "in clear"), (SHORT, "in clear"), (HMAC, "hashed"), (CLEAR, "in clear")))
+
+    def test_only_clear_values_of_six_or_more(self):
+        from voyager import cred_seeds
+        self.assertEqual(cred_seeds.pending(self.ed), [CLEAR])
+
+    def test_a_mapped_value_is_not_searched_again(self):
+        from voyager import cred_seeds
+        write(self.ed / "case.json", {"seeds": [{"value": CLEAR, "kind": "credential"}]})
+        self.assertEqual(cred_seeds.pending(self.ed), [])
+
+    def test_an_unmapped_value_is_not_searched_again(self):
+        from voyager import cred_seeds
+        cred_seeds.dismiss(self.ed, [CLEAR])
+        self.assertEqual(cred_seeds.pending(self.ed), [])
+
+    def test_no_report_yet_nothing_pending(self):
+        from voyager import cred_seeds
+        (self.ed / "credentials_found.json").unlink()
+        self.assertEqual(cred_seeds.pending(self.ed), [])
+
+    def test_tag_and_label(self):
+        from voyager import cred_seeds
+        self.assertEqual(cred_seeds.tag(CLEAR), TAG)
+        self.assertEqual(cred_seeds.label(CLEAR), f"{TAG} · 10 characters: lower, upper, digits, symbols")
+
+    def test_masker_replaces_every_form(self):
+        from urllib.parse import quote
+        from voyager import cred_seeds
+        m = cred_seeds.masker([CLEAR])
+        got = m(f"a {CLEAR} b {quote(CLEAR, safe='')} c")
+        self.assertNotIn(CLEAR, got)
+        self.assertNotIn(quote(CLEAR, safe=""), got)
+        self.assertIn(TAG, got)
+        self.assertEqual(cred_seeds.masker([])("same"), "same")
+
+
+class LoopTest(unittest.TestCase):
+    """Y1: search, graph, report; again while the report finds new ones; the values never on a command line."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.ed = Path(self.tmp.name) / "inv" / "entities"
+        case_with(self.ed, [{"value": "203.0.113.9"}], found((CLEAR, "in clear"), (SHORT, "in clear")))
+        self.calls = []
+
+    def fake(self, add=True, report_adds=NEXT, fail=None):
+        rounds = {"n": 0}
+
+        def run(argv):
+            self.calls.append(list(argv))
+            name = argv[3]
+            if fail == name:
+                return 2
+            if name == "seeds" and add:
+                from voyager import cred_seeds
+                case = json.loads((self.ed / "case.json").read_text())
+                case["seeds"] += [{"value": v, "kind": "credential"} for v in cred_seeds.pending(self.ed)]
+                write(self.ed / "case.json", case)
+            if name == "report":
+                rounds["n"] += 1
+                if rounds["n"] == 1 and report_adds:
+                    write(self.ed / "credentials_found.json",
+                          found((CLEAR, "in clear"), (SHORT, "in clear"), (report_adds, "in clear")))
+            return 0
+        return run
+
+    def loop(self, run):
+        from voyager import cred_seeds
+        return cred_seeds.loop(self.ed, ["py", "-m", "x", "seeds", "case"], ["py", "-m", "x", "build"],
+                               ["py", "-m", "x", "report"], run=run)
+
+    def test_two_rounds_then_stop(self):
+        self.assertEqual(self.loop(self.fake()), 0)
+        self.assertEqual([c[3] for c in self.calls], ["seeds", "build", "report"] * 2)
+        seeds = [c for c in self.calls if c[3] == "seeds"]
+        self.assertTrue(all(c[-1] == "--credentials" for c in seeds))
+        for c in self.calls:
+            for v in (CLEAR, NEXT, SHORT):
+                self.assertNotIn(v, " ".join(c))
+
+    def test_nothing_pending_runs_nothing(self):
+        write(self.ed / "credentials_found.json", found((SHORT, "in clear"), (HMAC, "hashed")))
+        self.assertEqual(self.loop(self.fake()), 0)
+        self.assertEqual(self.calls, [])
+
+    def test_a_failed_step_stops(self):
+        self.assertEqual(self.loop(self.fake(fail="build")), 2)
+        self.assertEqual([c[3] for c in self.calls], ["seeds", "build"])
+
+    def test_a_search_that_maps_nothing_does_not_loop(self):
+        self.assertNotEqual(self.loop(self.fake(add=False, report_adds=None)), 0)
+        self.assertEqual([c[3] for c in self.calls], ["seeds"])
+
+
+class SeedSearchTest(unittest.TestCase):
+    """Y1, Y2: pivot_graph seeds --credentials reads the values from the report's file, maps them as credentials,
+    and names them by their tag in its log, its folders and its logged searches."""
+
+    def test_search(self):
+        from voyager import pivot_graph
+        with tempfile.TemporaryDirectory() as t:
+            ed = Path(t) / "inv" / "entities"
+            case_with(ed, [], found((CLEAR, "in clear"), (SHORT, "in clear")))
+            seen = []
+
+            def export(args, query, out_dir, earliest, latest, chunk, fmt, masks=(), **kw):
+                seen.append((query, list(masks), str(out_dir)))
+                print(f">>> export {pivot_graph.mask_all(query, masks) if masks else query}")
+                return 0
+            out = io.StringIO()
+            argv = ["pivot_graph.py", "seeds", str(ed), "--earliest=-7d", "--latest=now", "--dry-run", "--credentials"]
+            with mock.patch.object(sys, "argv", argv), mock.patch.object(pivot_graph, "run_export", export), \
+                    contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+                pivot_graph.main()
+            case = json.loads((ed / "case.json").read_text())
+            self.assertEqual([(s["value"], s.get("kind")) for s in case["seeds"]], [(CLEAR, "credential")])
+            self.assertNotIn(CLEAR, case["seeds"][0]["slug"])
+            self.assertTrue(seen)
+            self.assertIn(CLEAR, seen[0][1])                                   # the logged search is masked
+            self.assertNotIn(CLEAR, out.getvalue())
+            self.assertIn(TAG, out.getvalue())
+            for p in ed.rglob("*"):
+                self.assertNotIn(CLEAR, p.name)
+
+
+class WorkbenchTest(unittest.TestCase):
+    """Y1, Y2: the step ends the entities jobs; the page names a credential by its tag; unmapping works by it."""
+
+    def setUp(self):
+        from app.services import workbench as wb
+        self.wb = wb
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name) / "investigations"
+        inst = {"base": "https://splunk.example", "locale": "en-US"}
+        for p in (mock.patch.object(wb, "INV_ROOT", root), mock.patch.object(wb, "_spawn", lambda jd: None),
+                  mock.patch.object(wb, "_instance", lambda d: inst),
+                  mock.patch.object(wb, "_common_export_args", lambda d: ["--base", inst["base"]])):
+            p.start()
+            self.addCleanup(p.stop)
+        self.d = root / "case"
+        (self.d / "jobs").mkdir(parents=True)
+        write(self.d / "investigation.json", {"slug": "case", "name": "Case", "earliest": "-7d", "latest": "now"})
+        self.ed = self.d / "entities"
+        case_with(self.ed, [{"value": CLEAR, "kind": "credential", "slug": "02_credential_x"},
+                            {"value": "203.0.113.9", "slug": "01_ip"}],
+                  [{"ref": "K2", "value": CLEAR, "verdict": "in clear", "shape": "10 characters: lower, upper, "
+                                                                                 "digits, symbols"}])
+
+    def steps(self, jid):
+        return json.loads((self.d / "jobs" / jid / "job.json").read_text())["steps"]
+
+    def check_last(self, jid):
+        st = self.steps(jid)
+        self.assertEqual(st[-1]["name"], "Search passwords found in clear")
+        self.assertEqual(st[-1]["argv"][1:3], ["-m", "voyager.cred_seeds"])
+        self.assertEqual(st[-2]["name"], "Incident report")
+        self.assertNotIn(CLEAR, json.dumps(st))
+
+    def test_jobs_end_with_the_step(self):
+        self.check_last(self.wb.start_entities("case", ["198.51.100.7"]))
+        self.check_last(self.wb.rebuild_graph("case"))
+        self.check_last(self.wb._report_job(self.d))
+
+    def test_no_instance_no_step(self):
+        with mock.patch.object(self.wb, "_instance", side_effect=ValueError("no instance")):
+            self.assertEqual(self.steps(self.wb._report_job(self.d))[-1]["name"], "Incident report")
+
+    def test_page_names_the_tag(self):
+        inv = self.wb.get_investigation("case")
+        seeds = inv["entities"]["seeds"]
+        cred = next(s for s in seeds if s.get("credential"))
+        self.assertEqual(cred["value"], TAG)
+        self.assertIn("K2", cred["label"])
+        self.assertIn("10 characters", cred["label"])
+        self.assertNotIn(CLEAR, json.dumps(inv))
+        js = (ROOT / "app" / "static" / "js" / "workbench.js").read_text(encoding="utf-8")
+        self.assertIn("s.label || s.value", js)
+
+    def test_unmap_by_tag(self):
+        from voyager import cred_seeds
+        self.assertIsNotNone(self.wb.impact("case", "delete_entities", values=[TAG]))
+        self.wb.delete_entities("case", [TAG])
+        case = json.loads((self.ed / "case.json").read_text())
+        self.assertEqual([s["value"] for s in case["seeds"]], ["203.0.113.9"])
+        self.assertEqual(cred_seeds.pending(self.ed), [])           # unmapped: not searched again
+
+    def test_opening_queues_a_pending_search_once(self):
+        from voyager.analyzers import incident
+        res = {"period": [None, None], "hits": [], "findings": []}
+        (self.ed / "incident_report.html").write_text(
+            incident.render_html("Case", res, incident.build(res, set())), encoding="utf-8")
+        write(self.ed / "case.json", {"seeds": [{"value": "203.0.113.9", "slug": "01_ip"}]})
+        jid = self.wb.refresh_report("case")
+        self.assertIsNotNone(jid)
+        self.check_last(jid)
+        self.assertIsNone(self.wb.refresh_report("case"))
+
+
+class OutputsTest(unittest.TestCase):
+    """Y2, Y3: graph and report of an investigation with a credential mapped value; the value is only in the
+    report's Credentials found table."""
+
+    @classmethod
+    def setUpClass(cls):
+        from test_anomalies import iso
+        from test_incident_report import SECRET, build_chain
+        from test_mapper_stream import graph, stream_copy
+        from test_single_report import run_incident
+        cls.secret = SECRET
+        cls.tag = "cred-" + hashlib.sha256(SECRET.encode()).hexdigest()[:8]
+        cls.tmp = tempfile.TemporaryDirectory()
+        src = Path(cls.tmp.name) / "src"
+        build_chain(src)
+        case = json.loads((src / "case.json").read_text())
+        case["seeds"].append({"value": SECRET, "kind": "credential", "slug": "02_credential", "earliest": "-7d",
+                              "latest": "now", "done": True})
+        write(src / "case.json", case)
+        sd = src / "seeds" / "02_credential"
+        (sd / "stage1").mkdir(parents=True)
+        (sd / "stage1" / "part-0001.jsonl").write_text(
+            json.dumps({"index": "os", "sourcetype": "shell", "_time": iso(41), "count": "2"}) + "\n")
+        (sd / "raw" / "os__shell").mkdir(parents=True)
+        write(sd / "raw" / "os__shell" / "node.json", {"index": "os", "sourcetype": "shell"})
+        rows = [{"_time": iso(41, 30), "host": "web-01", "index": "os", "sourcetype": "shell",
+                 "_raw": f"config db_password={SECRET} loaded"},
+                {"_time": iso(41, 50), "host": "web-02", "index": "os", "sourcetype": "shell",
+                 "_raw": f"restore typed {SECRET} at the prompt for 203.0.113.7"}]
+        (sd / "raw" / "os__shell" / "part-0001.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+        cls.inv = Path(cls.tmp.name) / "inv"
+        cls.inv.mkdir()
+        write(cls.inv / "investigation.json", {"slug": "inv", "name": "Case"})
+        cls.ed = cls.inv / "entities"
+        stream_copy(src, cls.ed)
+        cls.r1 = run_incident(cls.inv)                                  # writes credentials_found.json
+        cls.g = json.dumps(graph(cls.ed))
+        cls.r2 = run_incident(cls.inv)                                  # the report with the graph inside
+        cls.html = (cls.ed / "incident_report.html").read_text(encoding="utf-8")
+        cls.md = (cls.ed / "incident_report.md").read_text(encoding="utf-8")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def test_ran(self):
+        self.assertEqual(self.r1.returncode, 0, self.r1.stderr[-2000:])
+        self.assertEqual(self.r2.returncode, 0, self.r2.stderr[-2000:])
+
+    def test_credentials_file(self):
+        rows = json.loads((self.ed / "credentials_found.json").read_text(encoding="utf-8"))
+        row = next(r for r in rows if r["value"] == self.secret)
+        self.assertEqual(row["verdict"], "in clear")
+        self.assertRegex(row["ref"], r"^K\d+$")
+
+    def test_graph_holds_no_value(self):
+        self.assertNotIn(self.secret, self.g)
+        self.assertIn(self.tag, self.g)
+        self.assertNotIn(self.secret, (self.ed / "graph.html").read_text(encoding="utf-8"))
+
+    def test_report_holds_it_only_in_credentials_found(self):
+        from test_creds_table import section
+        sec = section(self.md, "Credentials found")
+        self.assertIn(self.secret, sec)
+        self.assertNotIn(self.secret, self.md.replace(sec, ""))
+        a = self.html.find("Credentials found</h2>")
+        self.assertGreater(a, 0)
+        b = self.html.find("<h2", a)
+        rest = self.html[:a] + self.html[b if b > 0 else len(self.html):]
+        self.assertNotIn(self.secret, rest)
+        self.assertIn(self.tag, sec)                                    # the row names its tag
+
+    def test_scope_says_so(self):
+        self.assertIn("Passwords found in clear (6 characters or more) were searched as mapped values", self.md)
+
+
+class DigestTest(unittest.TestCase):
+    """Y4: a credential mapped value is a placeholder with its shape in the digest."""
+
+    def test_digest(self):
+        from test_incident_report import SECRET, build_chain
+        from test_mapper_stream import stream_copy
+        from test_sources_digest import fake_pseudonym
+        from voyager.sources import digest
+        with tempfile.TemporaryDirectory() as t:
+            src = Path(t) / "src"
+            build_chain(src)
+            case = json.loads((src / "case.json").read_text())
+            case["seeds"].append({"value": SECRET, "kind": "credential", "slug": "02_credential"})
+            write(src / "case.json", case)
+            ed = Path(t) / "case"
+            stream_copy(src, ed)
+            body = digest.build(ed, fake_pseudonym, "inv-0123456789")
+        self.assertNotIn(SECRET, body)
+        row = next(ln for ln in body.splitlines() if ln.startswith("| SEED_2 "))
+        self.assertIn("credential", row)
+        self.assertIn("12 characters", row)
+
+
+if __name__ == "__main__":
+    unittest.main()
