@@ -2178,6 +2178,7 @@ Ruling: "Redraw graph and report" replaces the "Rebuild graph" job title. Cost i
   (an XML parse error) left the report job failing; the Entities sheet is left empty and the reason printed.
   Deferred minors: the reader holds the Long values pieces of the workbook it reads (bounded by the over-long
   cells); the graph page is held while the report is written (a few copies of a page that is already bounded).
+- Full suite on the reviewed branch: 940 passed, 2081 subtests, 0 failed.
 - Full suite before review: 924 passed.
 - Whole-branch review (fresh reviewer): no critical. Re-graded important by effect: a real password read as a
   reference ("$Summer2024", ":admin2024") or a digest ("md5-Secret123") would drop its step and hide a leak (L3); now
