@@ -60,7 +60,19 @@ RULE_PHASE = {"web.sqli": "access", "web.traversal": "access", "web.xss": "acces
               "web.cmd": "execution", "exec.download": "execution", "web.shell": "persistence", "leak.secret": "credentials",
               "leak.key": "credentials", "leak.tool": "exfil", "timeline.volume": "follow",    # a byte spike is not data taken out
               "timeline.new": "follow", "timeline.spike": "follow", "timeline.back": "follow", "timeline.busy": "follow",
-              "timeline.offhours": "follow",
+              "timeline.offhours": "follow", "timeline.http": "follow", "timeline.secret": "follow",
+              "timeline.size": "follow",
+              # spec R3: detections read through the families
+              "win.explicit": "valid", "win.privileges": "follow", "win.account": "persistence",
+              "win.group": "persistence", "win.rc4": "credentials", "win.task": "persistence",
+              "win.service": "persistence", "win.webshell": "execution", "unix.sudo": "execution",
+              "unix.revshell": "execution", "unix.tmpexec": "execution", "leak.token": "credentials", "timeline.http": "follow", "timeline.secret": "follow",
+              "timeline.size": "follow",
+              # spec R3: detections read through the families
+              "win.explicit": "valid", "win.privileges": "follow", "win.account": "persistence",
+              "win.group": "persistence", "win.rc4": "credentials", "win.task": "persistence",
+              "win.service": "persistence", "win.webshell": "execution", "unix.sudo": "execution",
+              "unix.revshell": "execution", "unix.tmpexec": "execution", "leak.token": "credentials",
               "auth.guessing": "guessing", "auth.valid": "valid",
               # K3: a network analysis run's payloads by category and stage, and its credentials in URLs
               "net.probing": "probing", "net.access": "access", "net.execution": "execution",
@@ -68,7 +80,7 @@ RULE_PHASE = {"web.sqli": "access", "web.traversal": "access", "web.xss": "acces
 ENTRY = ("probing", "valid", "access", "execution", "persistence")
 # the report's format: raised when a release changes what the report says, so opening an investigation writes its
 # report again once (L6); not the app version, so an unrelated update rewrites nothing
-REPORT_VERSION = 11                       # Release 15.0: drift per key entity (spec R1)
+REPORT_VERSION = 12                       # Release 15.1: families, semantic detections, logon context (A2)
 SEV_ORDER = {"high": 0, "medium": 1, "low": 2}
 
 _KEY = re.compile(r"(-----BEGIN [A-Z ]*PRIVATE KEY-{0,5})(.*?)(-----END [A-Z ]*PRIVATE KEY-----|$)", re.S)
@@ -243,6 +255,11 @@ def _seed_values(ed):
     return {v.lower() for v in vals if v}
 
 
+# the Logons table: each account's logons with how they were made and why they failed (spec R4)
+LOGON_COLS = ("Account", "Host", "Successful", "Failed", "Locked", "Logon via", "OS users", "Failure codes",
+              "Success after lockout", "Sources", "First", "Last")
+
+
 def build(res, seeds):
     """The report's model: steps (with payloads, indicators, links), phases, entry point and indicators."""
     from voyager import pivot_graph
@@ -317,6 +334,10 @@ def build(res, seeds):
             for typ, val in pivot_graph.extract(text, h["host"] or None):
                 if val.lower() not in seeds:
                     ents.setdefault((typ, val), []).append(h["t"])
+        for t, h, raw in f.get("raw_events") or []:     # a logon step's own logons (spec R4)
+            events.append((t, h, mask(rules._text(str(raw)))))
+            if h:
+                hosts.add(h)
         for a in f.get("addresses") or []:
             if a.lower() not in seeds:
                 ents.setdefault(("ip", a), []).append(f["t0"])
@@ -1194,10 +1215,10 @@ def markdown(title, res, model, secret=None, examples=True):
     L += ["## Logons", ""]
     lg = res.get("logons")
     if lg and lg["rows"]:
-        L += ["| Account | Host | Successful | Failed | Locked | Sources | First | Last |",
-              "| --- | --- | --- | --- | --- | --- | --- | --- |"]
-        L += [f"| {_cell(a)} | {_cell(h)} | {ok:,} | {bad:,} | {lk:,} | {_cell(src)} | {when(t0)} | {when(t1)} |"
-              for a, h, ok, bad, lk, src, t0, t1 in lg["rows"]]
+        L += ["| " + " | ".join(LOGON_COLS) + " |", "|" + " --- |" * len(LOGON_COLS)]
+        L += [f"| {_cell(a)} | {_cell(h)} | {ok:,} | {bad:,} | {lk:,} | {_cell(via)} | {_cell(osu)} | "
+              f"{_cell(codes)} | {when(lock) if lock is not None else ''} | {_cell(src)} | {when(t0)} | {when(t1)} |"
+              for a, h, ok, bad, lk, via, osu, codes, lock, src, t0, t1 in lg["rows"]]
     else:
         L.append("No logon events were read.")
     L.append("")
@@ -1333,10 +1354,10 @@ def render_html(title, res, model):
     H.append("<h2>Logons</h2>")
     lg = res.get("logons")
     if lg and lg["rows"]:
-        H.append("<table>" + _row(["Account", "Host", "Successful", "Failed", "Locked", "Sources", "First", "Last"],
-                                  "th"))
-        H += [_row([_e(a), _e(h), f"{ok:,}", f"{bad:,}", f"{lk:,}", _e(src), _e(when(t0)), _e(when(t1))])
-              for a, h, ok, bad, lk, src, t0, t1 in lg["rows"]]
+        H.append("<table>" + _row(list(LOGON_COLS), "th"))
+        H += [_row([_e(a), _e(h), f"{ok:,}", f"{bad:,}", f"{lk:,}", _e(via), _e(osu), _e(codes),
+                    _e(when(lock)) if lock is not None else "", _e(src), _e(when(t0)), _e(when(t1))])
+              for a, h, ok, bad, lk, via, osu, codes, lock, src, t0, t1 in lg["rows"]]
         H.append("</table>")
     else:
         H.append("<p>No logon events were read.</p>")
@@ -1517,11 +1538,15 @@ def write_workbook(path, res, wins, ed):
     from voyager import xlsx
     from voyager.xlsx import write_xlsx
     from voyager.analyzers.incident import network
+    from voyager.analyzers.anomalies import rules
     rows = _entity_rows(ed, xlsx)
     write_xlsx(path, [("Findings", an_report.FINDING_COLS, an_report._finding_rows(res["findings"])),
                       ("Events", an_report.EVENT_COLS, an_report._event_rows(res)),
                       ("Anomalous windows", WINDOW_COLS, _window_rows(res, wins)),
-                      ("Logon events", auth_report.EVENT_COLS, (auth_report.event_row(e) for e in store.events(ed))),
+                      # every authentication event with its raw text, masked (spec R4)
+                      ("Logon events", auth_report.EVENT_COLS + ["raw"],
+                       (auth_report.event_row(e) + [mask(rules._text(str(e.get("raw") or "")))]
+                        for e in store.events(ed))),
                       # O2: the graph's entity list (header and rows as the graph wrote them) and the network runs
                       ("Entities", next(rows, ENTITY_COLS), rows),
                       ("Network findings", network.FINDING_COLS, network.finding_rows(ed.parent))])

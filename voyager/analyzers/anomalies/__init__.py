@@ -5,6 +5,9 @@ Its tables in <entities>/mapper.db:
   anom_run   every pull it saw, with its index and sourcetype (a pull missing here was made before Release 9)
   anom_hit   every event a rule matched, whole (N1), once per pull (time and raw hash); read back once per event
   anom_vol   per pull and 60-s bin: the events and the bytes they state
+  anom_sem   per pull, 60-s bin and kind: HTTP responses of status class 4 and 5, reads of a secret (spec R3)
+  anom_size  per pull: HTTP responses by power-of-two size class (bit length of the size), for the median
+  anom_big   every HTTP response of at least MIN_BIG bytes, once per pull
 """
 import hashlib
 import json
@@ -12,7 +15,7 @@ import sqlite3
 from pathlib import Path
 
 from voyager import common
-from voyager.analyzers.anomalies import rules
+from voyager.analyzers.anomalies import rules, semantic
 from voyager.analyzers.base import Analyzer
 
 SCHEMA = """
@@ -20,16 +23,20 @@ CREATE TABLE IF NOT EXISTS anom_run (run TEXT PRIMARY KEY, idx TEXT, st TEXT);
 CREATE TABLE IF NOT EXISTS anom_hit (id INTEGER PRIMARY KEY, h BLOB, run TEXT, t REAL, idx TEXT, st TEXT, host TEXT,
                                      rules TEXT, raw TEXT, UNIQUE (h, run));
 CREATE TABLE IF NOT EXISTS anom_vol (run TEXT, b INTEGER, n INTEGER, bytes INTEGER, PRIMARY KEY (run, b)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS anom_sem (run TEXT, b INTEGER, k TEXT, n INTEGER, PRIMARY KEY (run, b, k)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS anom_size (run TEXT, lb INTEGER, n INTEGER, PRIMARY KEY (run, lb)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS anom_big (run TEXT, h BLOB, t REAL, bytes INTEGER, PRIMARY KEY (run, h)) WITHOUT ROWID;
 """
-TABLES = ("anom_run", "anom_hit", "anom_vol")
+TABLES = ("anom_run", "anom_hit", "anom_vol", "anom_sem", "anom_size", "anom_big")
+MIN_BIG = 1_000_000             # an HTTP response this large is kept to be judged against its source's median
 
 
 class _Pull:
-    __slots__ = ("idx", "st", "hits", "vol")
+    __slots__ = ("idx", "st", "hits", "vol", "sem", "size", "big")
 
     def __init__(self):
         self.idx = self.st = None
-        self.hits, self.vol = {}, {}
+        self.hits, self.vol, self.sem, self.size, self.big = {}, {}, {}, {}, {}
 
 
 class Anomalies(Analyzer):
@@ -66,7 +73,8 @@ class Anomalies(Analyzer):
         if p.idx is None:
             p.idx, p.st = event.get("index") or "", event.get("sourcetype") or ""
         t = common.to_epoch(event.get("_time"))
-        ids, alert, nb = rules.scan(raw)
+        sem = semantic.read(raw)
+        ids, alert, nb = rules.scan(raw, sem)
         if t is not None:
             b = int(t // 60 * 60)
             v = p.vol.get(b)
@@ -75,6 +83,13 @@ class Anomalies(Analyzer):
             v[0] += 1
             if nb:
                 v[1] += nb
+            for k in ((str(sem["status"]),) if sem["status"] in (4, 5) else ()) + (("secret",) if sem["secret"] else ()):
+                p.sem[(b, k)] = p.sem.get((b, k), 0) + 1
+            if sem["bytes"] is not None:
+                lb = sem["bytes"].bit_length()
+                p.size[lb] = p.size.get(lb, 0) + 1
+                if sem["bytes"] >= MIN_BIG:
+                    p.big[hashlib.sha1(f"{t}|{raw}".encode("utf-8", "replace")).digest()[:12]] = (t, sem["bytes"])
         if not ids and alert is None:
             return False
         if alert is not None:
@@ -94,7 +109,13 @@ class Anomalies(Analyzer):
         con.executemany("INSERT INTO anom_vol VALUES (?,?,?,?) ON CONFLICT (run, b) DO UPDATE SET "
                         "n = n + excluded.n, bytes = bytes + excluded.bytes",
                         [(run, b, n, nb) for b, (n, nb) in p.vol.items()])
-        p.hits, p.vol = {}, {}
+        con.executemany("INSERT INTO anom_sem VALUES (?,?,?,?) ON CONFLICT (run, b, k) DO UPDATE SET n = n + excluded.n",
+                        [(run, b, k, n) for (b, k), n in p.sem.items()])
+        con.executemany("INSERT INTO anom_size VALUES (?,?,?) ON CONFLICT (run, lb) DO UPDATE SET n = n + excluded.n",
+                        [(run, lb, n) for lb, n in p.size.items()])
+        con.executemany("INSERT OR IGNORE INTO anom_big VALUES (?,?,?,?)",
+                        [(run, h, t, n) for h, (t, n) in p.big.items()])
+        p.hits, p.vol, p.sem, p.size, p.big = {}, {}, {}, {}, {}
 
     def close(self, con, run):
         self._pulls.pop((id(con), run), None)

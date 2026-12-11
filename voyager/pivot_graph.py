@@ -627,10 +627,17 @@ RE_ACCOUNT = re.compile(
     r"src_user|WL_USERNAME|node-manager-username)[\"']?\s*(?:=|:|>)\s*[\"']?([A-Za-z0-9._@$\\-]{2,64})")
 # "user" in free text names an account only as sshd/PAM write it (invalid/illegal/for user X) or as FTP's USER X;
 # "the user has ..." does not (field digest v15)
-RE_ACCOUNT2 = re.compile(r"(?i)\b(?:with userid|requested by|password for(?:\s+(?:invalid|illegal)\s+user)?|"
+RE_ACCOUNT2 = re.compile(r"(?i)\b(?:with userid|requested by|password for(?:\s+(?:(?:invalid|illegal)\s+)?user)?|"
                          r"(?:invalid|illegal|for)\s+user|(?-i:USER)|nmConnect)\s+([A-Za-z0-9._@$\\-]{2,64})")
 RE_SFTP = re.compile(r"\[(?:SFTP|FTPS?|HTTPS?):[^:\]]+:([^:\]]+):[^\]]*\]")
 NOT_ACCOUNTS = {"-", "null", "none", "n/a", "unknown", "true", "false", "anonymous", "the", "a", "is"}
+# words of a sentence after the keyword ("for user message delivery", "USER AND GROUP"): prose, not an account
+PROSE = {"an", "and", "or", "not", "no", "of", "to", "in", "on", "at", "by", "as", "if", "it", "its", "be", "was",
+         "were", "are", "has", "have", "had", "with", "without", "from", "that", "this", "then", "than", "which",
+         "who", "when", "will", "would", "can", "could", "should", "may", "must", "did", "does", "do", "been",
+         "being", "but", "so", "all", "any", "each", "some", "message", "messages", "name", "names", "account",
+         "accounts", "user", "users", "group", "groups", "profile", "data", "info", "information", "details",
+         "request", "requests", "session", "sessions", "password", "id"}
 STACK_LINE = re.compile(r"^\s*(?:at\s+[\w$.]+\(|\.\.\.\s*\d+\s+more|Caused by:)")
 # a user:password given to a command's -u/--user option (curl, field digest v9); a numeric uid:gid is not one.
 # Group 1 is the option and the user, group 2 the password.
@@ -708,7 +715,7 @@ def extract(raw, host_field=None):
     for rx in (RE_ACCOUNT, RE_ACCOUNT2, RE_SFTP):
         for m in rx.finditer(text):
             v = m.group(1).strip(".,;:'\"")
-            if (v.lower() in NOT_ACCOUNTS or len(v) < 2 or v.isdigit() or "REDACTED" in v
+            if (v.lower() in NOT_ACCOUNTS or v.lower() in PROSE or len(v) < 2 or v.isdigit() or "REDACTED" in v
                     or not re.search(r"[A-Za-z0-9]", v)):
                 continue
             ents.add(("account", v.lower()))

@@ -74,8 +74,13 @@ def kinds(ed, windows):
                 f"""SELECT k.sig, sum(k.n), min(k.b), max(k.b)
                     FROM kind_bin k WHERE k.run IN ({marks}) AND k.b BETWEEN ?1 AND ?2
                     GROUP BY k.sig ORDER BY min(k.b), k.sig""", (t0, t1, *runs)).fetchall()
-            out[key] = [{"sig": s, "n": n, "first": a, "last": z, **_example(con, have, runs, s, a, t1)}
-                        for s, n, a, z in rows]
+            fam = {}
+            if "kind_fam" in have:                  # spec R2: family, role and action of each kind
+                for s, f, r, act in con.execute(f"SELECT sig, fam, role, action FROM kind_fam WHERE run IN ({q}) "
+                                                f"ORDER BY run", runs):
+                    fam.setdefault(s, {"fam": f, "role": r, "action": act})
+            out[key] = [{"sig": s, "n": n, "first": a, "last": z, **_example(con, have, runs, s, a, t1),
+                         **fam.get(s, {})} for s, n, a, z in rows]
     finally:
         con.close()
     return out

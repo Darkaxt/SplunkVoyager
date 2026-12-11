@@ -22,7 +22,7 @@ _SSH_SESSION = re.compile(rf"^Starting session: (command|shell|subsystem)(?: '([
 _SSH_CLOSED = re.compile(rf"^Connection closed by (?:(?:authenticating|invalid) user )?{_USER} (\S+) port (\d+)")
 _PAM = re.compile(rf"^pam_[\w]+\(([^:\s)]+):[^)]+\): session (opened|closed) for user {_USER}(?:\(uid=(\d+)\))?")
 _PAM_FAILURE = re.compile(r"^pam_[\w]+\(([^:\s)]+):[^)]+\): authentication failure\b")
-_SUDO = re.compile(r"^([^\s:;]+) *:(?:[^;\n]*;)* *COMMAND=([^\n]+)")
+_SUDO = re.compile(r"^\s*([^\s:;]+) *:(?:[^;\n]*;)* *COMMAND=([^\n]+)")
 _CRON = re.compile(r"^\(([^)\s]+)\) CMD \(([^\n]*)\)$")
 _LOGIND = re.compile(r"^New session \S+ of user ([^\s]+)\.$", re.I)
 _USER_PID = re.compile(rf"^User {_USER} is on pid \d+\b", re.I)
@@ -70,7 +70,7 @@ class Unix(Family):
         '\\btype=[A-Z][A-Z0-9_]+ +msg=audit\\(',
         '[\\"\']ID[\\"\']\\s*:\\s*[\\"\']\\d+(?:\\.\\d+)?:\\d+[\\"\']',
     )
-    version = 2
+    version = 3
     fields = ("time", "host", "program", "pid", "user", "src_ip", "src_port", "action", "command", "process",
               "audit_type", "uid")
     aliases = {
@@ -107,6 +107,12 @@ class Unix(Family):
                 f["src_ip"] = address
             else:
                 del f["src_ip"], src["src_ip"]
+        if (m := _SUDO.match(payload)) and f.get("user") != m[1]:
+            # sudo's USER= names the account the command runs as; the record's user is who ran sudo (spec R3)
+            f["user"], src["user"] = m[1], "text: sudo"
+            for k, v in (("program", "sudo"), ("action", "command"), ("command", m[2])):
+                if k not in f:
+                    f[k], src[k] = v, "text: sudo"
         if "action" in f:
             action = _ACTIONS.get(f["action"].lower())
             if action:

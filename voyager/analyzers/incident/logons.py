@@ -1,6 +1,8 @@
 """The logons (J5), from the auth analyzer's events: two kinds of step, and what the summary and the Logons section
 say. Password guessing: a source with at least GUESS_MIN failed logons within GUESS_WINDOW seconds. Logon after
 failed attempts: an account's first successful logon after failed ones."""
+from collections import Counter
+
 from voyager.analyzers.auth import report as auth_report
 
 GUESS_MIN = 10
@@ -20,13 +22,30 @@ def _plural(n, word):
     return f"{n:,} {word}{'' if n == 1 else 's'}"
 
 
+def _counted(pairs):
+    return ", ".join(f"{v} ({n:,})" for v, n in pairs)
+
+
+def _context(evs):
+    """How the logons were made and why the failed ones failed (spec R4): 'failure codes: ...; logon via ...'."""
+    codes = Counter(" ".join(x for x in (e.get("code"), e.get("meaning")) if x) for e in evs
+                    if e["result"] != "success")
+    via = Counter(e.get("via") for e in evs if e.get("via"))
+    parts = [f"failure codes: {_counted(codes.most_common())}" if codes else "",
+             f"logon via {_counted(via.most_common())}" if via else ""]
+    return "; ".join(p for p in parts if p)
+
+
 def _finding(rule, title, sev, criterion, evs, t0, t1, count, detail, accounts, addresses):
     sts = sorted({e.get("sourcetype") or "" for e in evs} - {""})
+    ctx = _context(evs)
     return {"cat": "logon", "sev": sev, "rule": rule, "title": title, "criterion": criterion, "idx": "",
-            "st": ", ".join(sts), "value": "", "t0": t0, "t1": t1, "count": count, "detail": detail,
+            "st": ", ".join(sts), "value": "", "t0": t0, "t1": t1, "count": count, "detail": detail + (f" ({ctx})" if ctx else ""),
             "hits": [], "accounts": accounts, "addresses": addresses, "related": [], "detections": [],
             "source": "logons · " + (", ".join(sts) or "unknown"),
-            "hosts": sorted({e.get("target_host") or e.get("host") or "" for e in evs} - {""})}
+            "hosts": sorted({e.get("target_host") or e.get("host") or "" for e in evs} - {""}),
+            # the logons themselves, for whoever checks the step (spec R4)
+            "raw_events": [(e["t"], e.get("host") or e.get("target_host") or "", e.get("raw") or "") for e in evs]}
 
 
 def steps(logons):
@@ -61,7 +80,9 @@ def steps(logons):
     for a in after_failures(logons):
         out.append(_finding("auth.valid", "Logon after failed attempts", "high", VALID_CRITERION, a["events"], a["t"],
                             a["t"], 1, f"{a['account']} on {a['host'] or 'an unnamed host'} from {a['src']} after "
-                                       f"{_plural(a['failed'], 'failed attempt')}", [a["account"]],
+                                       f"{_plural(a['failed'], 'failed attempt')}"
+                                       + ("; after a lockout" if any(e["result"] == "locked" for e in a["events"])
+                                          else ""), [a["account"]],
                             [a["src"]] if a["src"] != "(unknown)" else []))
     return sorted(out, key=lambda f: f["t0"])
 
@@ -98,12 +119,24 @@ def failed(a):
     return a["attempts"] - a["success"]
 
 
+def _failure_codes(a):
+    """[(code meaning, n)] of an account's failed logons, most first."""
+    c = Counter()
+    for g in a["groups"]:
+        if g["result"] != "success":
+            c[" ".join(x for x in (g.get("code"), g.get("meaning")) if x)] += g["count"]
+    return c.most_common()
+
+
 def account_rows(an):
-    """(account, host, successful, failed, locked, sources, first, last) for every account."""
+    """(account, host, successful, failed, locked, logon via, OS users, failure codes, success after lockout,
+    sources, first, last) for every account: the logons with their context (spec R4)."""
     rows = []
     for a in an["accounts"]:
-        ts = [t for t in (a["first_failure"], a["first_success"], a["last_failure"], a["last_success"]) if t]
+        ts = [t for t in (a["first_failure"], a["first_success"], a["last_failure"], a["last_success"])
+              if t is not None]
         rows.append((a["account"], a["target_host"] or a["target"] or "", a["success"], failed(a), a["locked"],
-                     ", ".join(f"{s} ({n:,})" for s, n in a["sources"]), min(ts) if ts else None,
-                     max(ts) if ts else None))
+                     _counted(a["via"]), _counted(a["os_users"]), _counted(_failure_codes(a)),
+                     a["success_after_lock"],
+                     _counted(a["sources"]), min(ts) if ts else None, max(ts) if ts else None))
     return rows

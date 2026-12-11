@@ -72,11 +72,32 @@ CREATE TABLE IF NOT EXISTS kind_bin (run TEXT, tag TEXT, sig TEXT, b INTEGER, n 
                                      PRIMARY KEY (run, tag, sig, b)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS kind_ex (run TEXT, tag TEXT, sig TEXT, hr INTEGER, ev INTEGER,
                                     PRIMARY KEY (run, tag, sig, hr)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS kind_fam (run TEXT, tag TEXT, sig TEXT, fam TEXT, role TEXT, action TEXT, fields TEXT,
+                                     PRIMARY KEY (run, tag, sig)) WITHOUT ROWID;
 """
 # kind, kind_bin (Z2): the kinds of the key entities' events (voyager.kinds) per pull, in 60-second bins, with the
-# first event of each as its example; kind_ex: its first event of every active hour, so a window has its own example
+# first event of each as its example; kind_ex: its first event of every active hour, so a window has its own example;
+# kind_fam (spec R2): the family that reads the kind's example, the canonical field naming the key entity (its role),
+# its action and its canonical fields
 RUN_TABLES = ("s1", "pt", "pt_bin", "pt_var", "seen", "ent", "ent_bin", "ent_sample", "co", "co_bin", "co_seen",
-              "co_sample", "kind", "kind_bin", "kind_ex", "pull_window")
+              "co_sample", "kind", "kind_bin", "kind_ex", "kind_fam", "pull_window")
+# the canonical fields that say what an event does, first found first
+ACTION_FIELDS = ("event_id", "method", "operation", "action", "program", "op", "audit_type")
+
+
+def kind_family(raw, terms):
+    """(family, role, action, fields JSON) of a kind's example event read by the families (spec R2), else None. The
+    role is the first canonical field (in the family's order) whose value holds the key entity, spaced for a person
+    ("target account"); the action the first of ACTION_FIELDS it has."""
+    from voyager import families
+    f, got = families.read({"_raw": raw})
+    if f is None:
+        return None
+    got = {k: str(v) for k, v in (got or {}).items() if v not in (None, "")}
+    role = next((k.replace("_", " ") for k in f.fields if k in got
+                 and any(var and var in got[k].lower() for _, var in terms)), "")
+    action = next((got[k] for k in ACTION_FIELDS if got.get(k)), "")
+    return f.name, role, action, json.dumps(got, sort_keys=True)
 
 
 def path(cdir):
@@ -364,6 +385,16 @@ class RawSink(_Sink):
             old = con.execute("SELECT tmin FROM kind WHERE run = ? AND tag = ? AND sig = ?", (run, tg, sig)).fetchone()
             if old is None:
                 con.execute("INSERT INTO kind VALUES (?,?,?,?,?,?,?)", (run, tg, sig, n, tmin, tmax, self._ev(h)))
+                v = self.tags.get(tg, "")
+                fam = kind_family(self.texts[h][1], self.terms.get(v) or [(lbl, x.lower()) for lbl, x in pg.variants(v)]) \
+                    if h in self.texts else None
+                if fam is not None:
+                    con.execute("INSERT OR IGNORE INTO kind_fam VALUES (?,?,?,?,?,?,?)", (run, tg, sig, *fam))
+                v = self.tags.get(tg, "")
+                fam = kind_family(self.texts[h][1], self.terms.get(v) or [(lbl, x.lower()) for lbl, x in pg.variants(v)]) \
+                    if h in self.texts else None
+                if fam is not None:
+                    con.execute("INSERT OR IGNORE INTO kind_fam VALUES (?,?,?,?,?,?,?)", (run, tg, sig, *fam))
             else:                                # the example stays the kind's first event
                 ev = self._ev(h) if tmin < old[0] else None
                 con.execute("UPDATE kind SET n = n + ?, tmin = min(tmin, ?), tmax = max(tmax, ?), "

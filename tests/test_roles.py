@@ -30,7 +30,11 @@ class RoleTest(unittest.TestCase):
         i = {"kinds": [kind("action=login user=<key> src=<ip>", 120), kind("action=logout user=<key>", 30),
                        kind("deny src=<key> dst=<ip>", 4), kind("<key> GET /index.html <n>", 2)]}
         self.assertEqual(story.roles_text(i), "the key entity is named as user in 150 events (2 kinds), as src in "
-                                              "4 events, unnamed in 2 events")
+                                              "4 events, and in 2 events by no field")
+
+    def test_no_field_naming_it_says_nothing(self):
+        from voyager.analyzers.incident import story
+        self.assertEqual(story.roles_text({"kinds": [kind("<key> GET /index.html <n>", 2)]}), "")
 
     def test_no_kinds_no_role(self):
         from voyager.analyzers.incident import story

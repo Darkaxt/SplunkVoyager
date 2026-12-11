@@ -15,6 +15,8 @@ _IP = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b|\b(?:[0-9a-fA-F]{1,4}:){2,7}[0-9a
 _QUERY = re.compile(r"([?&][\w.\[\]-]+=)([^&\s\"'#]*)")
 _HEX = re.compile(r"\b(?=[0-9a-fA-F-]*\d)[0-9a-fA-F]{8,}(?:-[0-9a-fA-F]{4,})*\b")
 _NUM = re.compile(r"\d+")
+# a Windows event id says what the event is (4624 a logon, 4625 a failed one): it stays in the kind (spec R2)
+_EID = re.compile(r"(?i)(\b(?:eventcode|eventid|event_id|event\.code)[\"']?\s*[=:>]\s*[\"']?)(\d{1,5})\b")
 
 
 def compile_keys(keys):
@@ -37,4 +39,8 @@ def template(raw, keys, pat=None):
     s = _IP.sub("<ip>", s)
     s = _QUERY.sub(lambda m: m.group(0) if m.group(2) == KEY else m.group(1) + "<v>", s)
     s = _HEX.sub("<hex>", s)
-    return _NUM.sub("<n>", s)
+    out, last = [], 0
+    for m in _EID.finditer(s):
+        out += [_NUM.sub("<n>", s[last:m.end(1)]), m.group(2)]
+        last = m.end()
+    return "".join(out) + _NUM.sub("<n>", s[last:])

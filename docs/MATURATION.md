@@ -2325,5 +2325,6 @@ explicit setting beside the blocklist.
 | Stage | State | Evidence |
 | --- | --- | --- |
 | A1 | DONE (Release 15.0) | tests/test_drift.py (per-entity new source, shared change merged, first seen with the key entity, 15/5-minute bins, sparse source, off hours, report line); report-affected tests pass |
-| A1 gap | tracked_deferral -> A2 | R1 "first-seen actions per entity" needs the families' canonical action field (R2); verified with A2's tests |
-| A2 | ACTIVE | |
+| A1 gap | closed in A2 (Release 15.1) | first_actions per change from kind_fam.action; tests/test_semantic.py FirstActionsTest |
+| A2 | DONE (Release 15.1) | R2: kind_fam (family, role, action, fields) per kind, roles from fields (tests/test_semantic.py, tests/test_roles.py); R3: semantic rules with criteria on invented events (tests/test_semantic.py); R4: Logons table, step detail, raw events in report and workbook (tests/test_logon_context.py); regression fix: late key entity is a change (tests/test_drift.py LateKeyEntityTest); real-report reading pending the next #153 run |
+| A3 | ACTIVE | |

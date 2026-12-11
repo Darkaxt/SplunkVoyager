@@ -1,5 +1,26 @@
 # Release notes
 
+## Release 15.1 (2026-12-12): events read through their families; logons with their whole context
+
+The second stage of the investigation-workspace refactor (spec R, stage A2).
+
+- Each kind of event in the map keeps the family that reads it and its canonical fields. The key entity's role in a
+  change now comes from the field that holds it ("as target account in 5 events"); the word heuristic is used only
+  for events no family reads, and nothing is said when no field names it. Windows events with different event ids
+  are no longer one kind.
+- New detections read through the families, each with its criterion: explicit-credential logons (4648), special
+  privileges (4672), accounts created or added to groups (4720, 4728...), RC4 service tickets (4769), scheduled
+  tasks (4698), services installed (7045), a web server process starting a shell, sudo commands, a reverse shell,
+  programs run from temporary folders. Over time: bursts of HTTP errors, responses far larger than usual, spikes of
+  secret reads. In text: Authorization headers and tokens in clear.
+- Each change lists the actions first seen with its key entity inside it.
+- Logons keep their context: the Logons table shows how each account logged on (logon type), the OS users, the
+  failure codes and a success after a lockout; a logon step says its logon type and failure codes and carries its
+  raw events under "Events behind each step"; the workbook's Logon events sheet has the raw event (masked).
+- Fixes: a key entity that first shows up late (a leaked password found on day two) is a change again (lost in
+  15.0); sudo's working directory (PWD=) is no longer a password; host command records (sudo, process starts) are no
+  longer "Command injection"; the sudo user is the one who ran it; prose words after "user" are no longer accounts.
+
 ## Release 15.0 (2026-12-11): changes read per key entity
 
 The first stage of the investigation-workspace refactor (spec R, stage A1).

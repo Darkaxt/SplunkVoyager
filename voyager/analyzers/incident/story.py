@@ -9,7 +9,7 @@ contents (window.contents): nothing per event is held here."""
 import re
 
 ONSET_RULES = ("timeline.new", "timeline.back", "timeline.busy", "timeline.spike", "timeline.volume",
-               "timeline.offhours")
+               "timeline.offhours", "timeline.http", "timeline.secret", "timeline.size")
 
 
 def _key(typ, v):
@@ -39,7 +39,10 @@ def _onset_what(f):
     return {"timeline.back": f"{who} back in this source after a silence",
             "timeline.busy": f"a busy window of {who} in this source",
             "timeline.offhours": f"{who} active here at hours of the day never used before",
-            "timeline.volume": "a volume spike in this source"}.get(f["rule"], f"a spike of the events of {who} in "
+            "timeline.volume": "a volume spike in this source",
+            "timeline.http": f"a burst of HTTP errors of {who} in this source",
+            "timeline.secret": f"a spike of the secret reads of {who} in this source",
+            "timeline.size": f"responses far larger than usual for {who} in this source"}.get(f["rule"], f"a spike of the events of {who} in "
                                                                                "this source")
 
 
@@ -187,14 +190,18 @@ def roles_text(i):
         return ""
     by = {}
     for k in i["kinds"]:
-        r = role(k["sig"])
+        r = k.get("role") or role(k["sig"])          # spec R2: the field naming it; the words only without one
         n, c = by.get(r, (0, 0))
         by[r] = (n + k["n"], c + 1)
-    parts = []
+    parts, rest = [], ""
     for r, (n, c) in sorted(by.items(), key=lambda kv: (-kv[1][0], kv[0])):
         ev = f"{n:,} event{'' if n == 1 else 's'}" + (f" ({c} kinds)" if c > 1 else "")
-        parts.append(f"as {r} in {ev}" if r else f"unnamed in {ev}")
-    return "the key entity is named " + ", ".join(parts)
+        if r:
+            parts.append(f"as {r} in {ev}")
+        else:
+            rest = f"and in {ev} by no field"
+    # no field names it anywhere: nothing to say (the kinds below show where it sits)
+    return "the key entity is named " + ", ".join(parts + [rest] if rest else parts) if parts else ""
 
 
 OLD_PULL = ("the kinds of its events were not counted: the investigation was pulled before they were (Release 14); "

@@ -48,7 +48,7 @@ class Windows(Family):
         '<EventID[^>]*>\\d{1,5}<',
         '\\bMicrosoft-Windows-[A-Za-z-]+',
     )
-    version = 2
+    version = 3
     fields = ("event_id", "computer", "channel", "target_account", "target_domain", "subject_account",
               "subject_domain", "logon_type", "auth_package", "src_ip", "workstation", "process", "parent_process",
               "command_line", "service", "ticket_encryption", "object")
@@ -72,7 +72,7 @@ class Windows(Family):
         "object": ["objectname", "objectdn", "sharename"],
     }
     text_labels = frozenset({f"{s} / {lab}" for s, lab in _CLASSIC if s} | set(_ANY_SECTION))
-    _CORE = ("computer", "channel", "target_account", "subject_account", "logon_type", "process")
+    _CORE = ("computer", "channel", "target_account", "subject_account", "logon_type", "process", "service")
 
     def text_fields(self, raw, fmt):
         if "\n\t" not in raw:

@@ -198,5 +198,28 @@ class StoryTest(unittest.TestCase):
         self.assertEqual(i["notes"][("ip", NEW_DST.lower())], "first seen here")
 
 
+
+class LateKeyEntityTest(unittest.TestCase):
+    """A key entity that first shows up late in the investigation (a leaked password found on day two): its
+    appearance is a change, even though its own history starts there."""
+
+    def test_its_first_events_are_a_new_source(self):
+        tmp = tempfile.mkdtemp()
+        try:
+            pw = "Winter-2026-x"
+            stage1 = {"01_user": [("web", "access", H0 + h * H, 5) for h in range(72)],
+                      "02_pw": [("os", "shell", H0 + 41 * H, 2)]}
+            pulls = {"01_user": {("web", "access"): [(H0 + h * H + 60, f"{USER} GET /") for h in range(72)]},
+                     "02_pw": {("os", "shell"): [(H0 + 41 * H + 60, f"restore typed {pw} at the prompt"),
+                                                 (H0 + 41 * H + 120, f"db_password={pw}")]}}
+            write_case(Path(tmp) / "src", [(USER, "01_user"), (pw, "02_pw")], stage1, pulls)
+            stream_copy(Path(tmp) / "src", Path(tmp) / "case")
+            new = [(f["source"], f["t0"]) for f in detect.analyse(Path(tmp) / "case")["findings"]
+                   if f["cat"] == "new"]
+            self.assertEqual(new, [("os · shell", H0 + 41 * H)])
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
 if __name__ == "__main__":
     unittest.main()

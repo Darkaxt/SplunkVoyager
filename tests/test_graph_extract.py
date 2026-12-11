@@ -86,6 +86,14 @@ class ExtractTest(unittest.TestCase):
         self.assertIn(("account", "root"), extract("sshd[1]: Invalid user root from 203.0.113.9"))
         self.assertIn(("account", "jdoe"), extract("pam_unix(sshd:session): session opened for user jdoe by (uid=0)"))
 
+    def test_a_prose_word_after_the_keyword_is_no_account(self):
+        # field digest 2026-12-11: accounts "and" and "message" in a key entity's list
+        from voyager.pivot_graph import extract
+        for raw in ("notification queued for user message delivery", "THE USER AND GROUP TABLES WERE SYNCED",
+                    "prompt login: and then password", "audit for user with no profile", "account: was locked"):
+            self.assertEqual({v for t, v in extract(raw) if t == "account"}, set(), raw)
+        self.assertIn(("account", "admin"), extract("Failed password for user admin from 203.0.113.9"))
+
     def test_an_escaped_path_names_no_host(self):
         # field digest v15: JSON-escaped paths (a\\b\\c, C:\\Windows\\x, \\n\\) became hosts b, windows, n
         from voyager.pivot_graph import extract

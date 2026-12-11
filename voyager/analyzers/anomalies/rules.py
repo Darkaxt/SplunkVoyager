@@ -9,9 +9,12 @@ import re
 from collections import namedtuple
 from urllib.parse import unquote_plus
 
+from voyager.analyzers.anomalies import semantic
+
 CATS = {"web": "Web attack", "exec": "Command", "leak": "Data leak", "ids": "IDS alert", "new": "New source",
         "spike": "Event spike", "volume": "Volume spike", "back": "Back after a silence", "busy": "Busy window",
-        "offhours": "Active at unusual hours"}
+        "offhours": "Active at unusual hours", "auth": "Account and privilege", "alert": "Security finding",
+        "http": "HTTP errors", "size": "Large response", "secret": "Secret reads"}
 SEVERITIES = ("high", "medium", "low")
 
 Rule = namedtuple("Rule", "id cat sev title criterion rx")
@@ -72,11 +75,17 @@ RULES = (
          "password, passwd, pass, pwd, secret, api key, access key, auth token or client secret followed by = or : "
          "and a value of 4 or more characters that is not masked (***, REDACTED, null), an AWS access key id, or a "
          "user:password given to a command's -u or --user option (not a numeric uid:gid)",
-         _r(r"\b(?:[a-z0-9]+_)?(?:password|passwd|pass|pwd|secret|api[_-]?key|access[_-]?key|auth[_-]?token"
+         _r(r"\b(?:[a-z0-9]+_)?(?:password|passwd|pass|pwd(?![\"']?(?:=|:\s*)[\"']?[/~])|secret|api[_-]?key|access[_-]?key|auth[_-]?token"
             r"|client[_-]?secret)[\"']?(?:=|:\s*)[\"']?(?![*x\u2022]{3}|redacted|masked|null\b|none\b|\$\{|%s|<)"
             r"[^\s\"'&,;*]{4,}|(?-i:\bAKIA[0-9A-Z]{16}\b)"
             r"|(?<![\w-])(?:-u|--user)(?:\s+|=|,\s*)['\"]?(?!\d+:\d+(?![^\s'\",]))[^\s:'\"]+:"
             r"(?![*x\u2022]{3}|redacted|masked|\$\{|%s|<)[^\s'\",]{4,}")),
+    Rule("leak.token", "leak", "high", "Token or Authorization header in clear",
+         "an Authorization header with a Basic or Bearer credential of 12 or more characters that is not masked, a "
+         "JSON web token (eyJ...eyJ...), a GitHub token (ghp_, gho_, ghs_, github_pat_) or a Slack token (xox.-)",
+         _r(r"\b(?:basic|bearer)\s+(?![*x\u2022]{3}|redacted|masked)[A-Za-z0-9+/._~-]{12,}=*"
+            r"|\beyJ[\w-]{8,}\.eyJ[\w-]{8,}\.[\w-]{8,}|\b(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_\w{30,})"
+            r"|\bxox[abprs]-[\w-]{10,}")),
     Rule("leak.tool", "leak", "medium", "Dump, archive or upload tool",
          "mysqldump, pg_dump, mongodump, ntdsutil, vssadmin create shadow, rclone copy/sync, tar c...f of an "
          "archive, 7z/rar a, zip -r, a curl command uploading a file (-T, --upload-file, -F x=@, --data-binary @) "
@@ -90,6 +99,7 @@ RULES = (
             r"|\bscp\s+\S+\s+\S+@\S+:")),
 )
 BY_ID = {r.id: r for r in RULES}
+BY_ID.update(semantic.BY_ID)
 IDS_RULE = Rule("ids.alert", "ids", "medium", "IDS alert",
                 "an alert of an IDS: a Suricata EVE event with event_type alert, or a Snort/Suricata fast-log "
                 "[**] [gid:sid:rev] line; severity from its own priority (1 high, 2 medium, else low)", None)
@@ -100,7 +110,8 @@ KEYWORDS = ("union", "sleep", "benchmark", "waitfor", "information_schema", "xp_
             "onerror", "onload", "onmouseover", "javascript:", "<svg", "document.cookie", "${", "{{", "%{",
             "classloader", ".php", ".jsp", ".asp", ".cgi", "eval", "private key", "pass", "pwd", "secret", "api",
             "access", "auth", "client", "akia", "dump", "ntdsutil", "vssadmin", "rclone", "tar ", "7z", "rar ",
-            "zip ", "scp ", "-u ", "-u,", "--user", "iwr", "irm", "invoke-", "start-bitstransfer")
+            "zip ", "scp ", "-u ", "-u,", "--user", "iwr", "irm", "invoke-", "start-bitstransfer", "basic", "bearer", "eyj", "ghp_", "gho_",
+            "ghs_", "ghu_", "ghr_", "github_pat_", "xox")
 _PCT = re.compile(r"%[0-9a-fA-F]{2}")
 
 
@@ -183,8 +194,17 @@ def bytes_of(raw):
     return None
 
 
-def scan(raw):
-    """(rule ids, IDS alert or None, bytes or None) of one raw event."""
+# a host's own command record: its semantic rule tells it, it is no injection into a request
+HOST_COMMAND = {"unix.sudo", "unix.revshell", "unix.tmpexec", "win.webshell"}
+
+
+def scan(raw, sem=None):
+    """(rule ids, IDS alert or None, bytes or None) of one raw event: the text rules (RULES), then the rules read
+    through the families (semantic.RULES). `sem` is semantic.read(raw) when the caller has it."""
     raw = str(raw or "")
     alert = ids_alert(raw) if ('"event_type"' in raw or "[**]" in raw) else None
-    return _match(_text(raw)), alert, bytes_of(raw)
+    ids = _match(_text(raw))
+    s = (sem if sem is not None else semantic.read(raw))["rules"]
+    if HOST_COMMAND & set(s) and "web.cmd" in ids:
+        ids.remove("web.cmd")
+    return ids + [r for r in s if r not in ids], alert, bytes_of(raw)

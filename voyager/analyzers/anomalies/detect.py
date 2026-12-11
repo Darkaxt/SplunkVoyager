@@ -48,6 +48,20 @@ SPIKE_CRITERION = (f"an hour (adjacent hours merged) with at least {{min_n}}, at
                    f"of its hours over at least {MIN_HIST} hours")
 NEW_CRITERION = ("the source's first event of the key entity comes at least max(24 hours, 10% of the entity's "
                  "period) after the key entity was first seen in other sources")
+SIZE_X = 100                    # an HTTP response this many times its source's median response is an outlier
+SIZE_CRITERION = (f"an HTTP response of at least 1 MB and at least {SIZE_X} times the source's median response "
+                  f"(the median read from power-of-two size classes); responses less than {EPISODE_GAP // 3600} "
+                  f"hours apart are one finding")
+SEM_SPIKES = (("4", "http", "timeline.http", "Client error burst", "client errors (4xx)"),
+              ("5", "http", "timeline.http", "Server error burst", "server errors (5xx)"),
+              ("secret", "secret", "timeline.secret", "Secret read spike", "reads of a secret"))
+SIZE_X = 100                    # an HTTP response this many times its source's median response is an outlier
+SIZE_CRITERION = (f"an HTTP response of at least 1 MB and at least {SIZE_X} times the source's median response "
+                  f"(the median read from power-of-two size classes); responses less than {EPISODE_GAP // 3600} "
+                  f"hours apart are one finding")
+SEM_SPIKES = (("4", "http", "timeline.http", "Client error burst", "client errors (4xx)"),
+              ("5", "http", "timeline.http", "Server error burst", "server errors (5xx)"),
+              ("secret", "secret", "timeline.secret", "Secret read spike", "reads of a secret"))
 OFF_CRITERION = (f"at least {MIN_EVENTS} events of a key entity in a source within an hour of the day (UTC) in which "
                  f"it had no event in that source on any earlier day, after at least {OFF_DAYS} earlier days with "
                  f"events there; adjacent hours merged")
@@ -87,10 +101,11 @@ def short_step(span):
     return next((step for need, step in SHORT if span >= need), None)
 
 
-def spikes(series, min_n=MIN_EVENTS, step=HOUR):
+def spikes(series, min_n=MIN_EVENTS, step=HOUR, active=None):
     """The spikes of a series {bin epoch: n} of step-second bins: [{t0, t1, peak, total, median, z, sparse, step}]
     (see spike_criterion). A sparse series (events in fewer than half its bins: a business-hours application) is
-    judged against its active bins rather than skipped."""
+    judged against its active bins rather than skipped. `active`: the bins the source had events in, when the series
+    counts only some of them (its errors), so a bin with none of them is a quiet bin, not an inactive one."""
     if not series:
         return []
     h0, h1 = min(series), max(series)
@@ -98,7 +113,7 @@ def spikes(series, min_n=MIN_EVENTS, step=HOUR):
     if n_bins < MIN_HIST:
         return []
     vals = [series.get(h0 + i * step, 0) for i in range(n_bins)]
-    active = [v for v in vals if v]
+    active = [v for i, v in enumerate(vals) if v or (active is not None and h0 + i * step in active)]
     sparse = len(active) < MIN_ACTIVE * n_bins
     base = active if sparse else vals
     med = median(base)
@@ -334,6 +349,20 @@ def _first_seen(con, runs, own, keys):
             for e in got:
                 by[e["typ"]] += 1
             f["detail"] += "; first seen with it here: " + ", ".join(count(n, FIRST_WORD[t]) for t, n in sorted(by.items()))
+    acts = {}                                        # (action, source) -> its first time with the key entity
+    if {"kind", "kind_fam"} <= _tables(con):
+        for run, tag, src in runs:
+            for tmin, action in con.execute(
+                    "SELECT k.tmin, f.action FROM kind k JOIN kind_fam f ON f.run = k.run AND f.tag = k.tag "
+                    "AND f.sig = k.sig WHERE k.run = ? AND k.tag = ? AND f.action != ''", (run, tag)):
+                if tmin is not None and ((action, src) not in acts or tmin < acts[(action, src)]):
+                    acts[(action, src)] = tmin
+    for f in own:                                    # spec R1: the actions first seen with the key entity in it
+        fa = sorted(({"action": a, "t": int(t)} for (a, src), t in acts.items()
+                     if src == (f["idx"], f["st"]) and f["t0"] <= t <= f["t1"]), key=lambda e: (e["t"], e["action"]))
+        f["first_actions"] = fa
+        if fa:
+            f["detail"] += "; first actions with it here: " + ", ".join(sorted({e["action"] for e in fa}))
 
 
 def _merge(drift):
@@ -341,6 +370,7 @@ def _merge(drift):
     out, at = [], {}
     for f in drift:
         f.setdefault("first_seen", [])
+        f.setdefault("first_actions", [])
         k = (f["rule"], f["idx"], f["st"], f["t0"])
         g = at.get(k)
         if g is None:
@@ -353,9 +383,22 @@ def _merge(drift):
         g["count"] = max(g["count"], f["count"])
         seen = {(e["typ"], e["value"]) for e in g["first_seen"]}
         g["first_seen"] += [e for e in f["first_seen"] if (e["typ"], e["value"]) not in seen]
+        acts = {e["action"] for e in g["first_actions"]}
+        g["first_actions"] += [e for e in f["first_actions"] if e["action"] not in acts]
     for f in out:
         f["value"] = " | ".join(sorted(f.pop("_values")))
     return out
+
+
+def _median_size(hist):
+    """The median HTTP response size from its power-of-two classes {bit length: n}: the lower bound of the class
+    holding the middle response (0 for none)."""
+    total, seen = sum(hist.values()), 0
+    for lb in sorted(hist):
+        seen += hist[lb]
+        if 2 * seen >= total:
+            return 1 << (lb - 1) if lb else 0
+    return 0
 
 
 def _label(idx, st):
@@ -409,6 +452,9 @@ def analyse(ed):
                 continue
             q0, q1 = min(mine), max(mine) + HOUR - 1
             lead = max(NEW_LEAD, NEW_SHARE * (q1 - q0))
+            # a key entity that shows up late in the investigation (a leaked password found on day two): its
+            # appearance is itself a change, so its sources are judged from the investigation's start
+            late = q0 - period[0] >= max(NEW_LEAD, NEW_SHARE * (q1 - period[0]))
             runs = pulls.get(sd["value"], [])
             own = []
             for (idx, st), s in sorted(srcs.items()):
@@ -416,7 +462,7 @@ def analyse(ed):
                     continue
                 base = {"idx": idx, "st": st, "value": name}
                 first = min(s)
-                if first - q0 < lead:                # a known source: did it come back, or turn busy?
+                if first - q0 < lead and not late:   # a known source: did it come back, or turn busy?
                     back = back_after_silence(s, lead)
                     if back:
                         own.append(dict(base, cat="back", sev="medium", rule="timeline.back",
@@ -440,8 +486,11 @@ def analyse(ed):
                                     title="New source with a spike" if burst else "New source",
                                     criterion=NEW_SPIKE_CRITERION if burst else NEW_CRITERION, t0=first,
                                     t1=run_end(s, first), count=sum(active), active=len(active),
-                                    detail=f"first event {utc(first)}, {(first - q0) / 3600:.0f} h after the key "
-                                           f"entity's first event; busiest hour of its first day "
+                                    detail=f"first event {utc(first)}, "
+                                           + (f"{(first - period[0]) / 3600:.0f} h after the investigation's first "
+                                              f"event, where the key entity first shows up" if late and first == q0
+                                              else f"{(first - q0) / 3600:.0f} h after the key entity's first event")
+                                           + f"; busiest hour of its first day "
                                            f"{count(peak, 'event')}; {count(len(active), 'active hour')}"))
                 span = max(s) - first + HOUR
                 step = HOUR if span >= MIN_HIST * HOUR else short_step(span)
@@ -508,6 +557,46 @@ def analyse(ed):
                                      "t1": sp["t1"], "count": sp["total"],
                                      "detail": f"peak {sp['peak'] / 1e6:,.1f} MB in an hour; median hour "
                                                f"{sp['median'] / 1e6:,.3f} MB; {_zs(sp['z'])}"})
+
+        active = defaultdict(set)                    # run -> its hours with events
+        if "anom_vol" in have and "anom_sem" in have:
+            for run, b in con.execute("SELECT run, b FROM anom_vol"):
+                active[run].add(int(b // HOUR * HOUR))
+        if "anom_sem" in have:                       # spec R3: HTTP error bursts and secret-read spikes
+            sem = defaultdict(lambda: defaultdict(lambda: defaultdict(int)))
+            for run, b, k, n in con.execute("SELECT run, b, k, n FROM anom_sem"):
+                sem[run][k][int(b // HOUR * HOUR)] += n
+            for run in sorted(sem):
+                idx, st = source(run)
+                for k, cat, rule, title, what in SEM_SPIKES:
+                    s = sem[run].get(k)
+                    if not s:
+                        continue
+                    for sp in spikes({**{h: 0 for h in active[run]}, **s}, active=active[run]):
+                        findings.append({"cat": cat, "sev": "medium", "rule": rule, "title": title,
+                                         "criterion": spike_criterion(f"{MIN_EVENTS} {what}", HOUR, sp["sparse"]),
+                                         "idx": idx, "st": st, "value": _value_of(run, case), "t0": sp["t0"],
+                                         "t1": sp["t1"], "count": sp["total"],
+                                         "detail": f"peak {sp['peak']:,} {what} in an hour; "
+                                                   f"median hour {sp['median']:g}; {_zs(sp['z'])}"})
+        if "anom_size" in have and "anom_big" in have:   # spec R3: responses far larger than the source's usual
+            hist = defaultdict(dict)
+            for run, lb, n in con.execute("SELECT run, lb, n FROM anom_size"):
+                hist[run][lb] = n
+            big = defaultdict(list)
+            for run, t, nb in con.execute("SELECT run, t, bytes FROM anom_big ORDER BY t"):
+                big[run].append((t, nb))
+            for run in sorted(big):
+                med = _median_size(hist[run])
+                out = [(t, nb) for t, nb in big[run] if nb >= max(MIN_BYTES, SIZE_X * med)]
+                idx, st = source(run)
+                for ep in episodes([(t, i) for i, (t, _) in enumerate(out)]):
+                    ts, nbs = [out[i][0] for i in ep], [out[i][1] for i in ep]
+                    findings.append({"cat": "size", "sev": "medium", "rule": "timeline.size", "title": "Large response",
+                                     "criterion": SIZE_CRITERION, "idx": idx, "st": st, "value": _value_of(run, case),
+                                     "t0": min(ts), "t1": max(ts), "count": len(ep),
+                                     "detail": f"{count(len(ep), 'response')}, the largest {max(nbs):,} bytes; the "
+                                               f"source's median response about {med:,} bytes"})
 
         if "anom_hit" in have:
             for h, t, idx, st, host, rl, raw, run in con.execute(
