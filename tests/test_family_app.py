@@ -195,6 +195,34 @@ class AppTest(unittest.TestCase):
             with self.subTest(raw=raw):
                 self.assertFalse(app.recognised(self.parse(raw)))
 
+    def test_security_findings_in_the_ocsf_schema(self):
+        # shapes report 2026-12-11: a findings export in the OCSF schema (class_uid, severity_id, finding_info) read
+        # 0% by every family: its severity words (Informational, Low, Medium, High, Critical) are no log levels
+        import json
+        app = families.get("app")
+
+        def finding(sev, sid, title="Storage allows public read", message=""):
+            return json.dumps({"time": 1765274400000, "time_dt": "2026-12-09T10:00:00.000Z", "class_uid": 2003,
+                               "class_name": "Compliance Finding", "category_name": "Findings",
+                               "activity_name": "Create", "activity_id": 1, "severity": sev, "severity_id": sid,
+                               "status": "New", "message": message,
+                               "finding_info": {"title": title, "uid": "finding-0001", "desc": "A check failed."},
+                               "compliance": {"status": "FAILED", "control": "CTL.1"},
+                               "resources": [{"type": "Storage", "uid": "store-0001", "region": "region-1"}]})
+        for sev, sid, level in (("Informational", 1, "INFO"), ("Low", 2, "NOTICE"), ("Medium", 3, "WARNING"),
+                                ("High", 4, "ERROR"), ("Critical", 5, "CRITICAL")):
+            with self.subTest(severity=sev):
+                got = self.parse(finding(sev, sid))
+                self.assertTrue(app.recognised(got), got)
+                self.assertEqual({k: got.get(k) for k in ("level", "component", "message")},
+                                 {"level": level, "component": "Compliance Finding",
+                                  "message": "Storage allows public read"})
+        got = self.parse(finding("High", 4, message="Public read granted"))
+        self.assertEqual(got.get("message"), "Public read granted")           # its own message stays
+        self.assertEqual(families.recognises({"_raw": finding("Medium", 3)}), "app")
+        # outside the OCSF schema, a severity word is still no log level
+        self.assertFalse(app.recognised(self.parse('{"severity": "High", "message": "x", "logger": "y"}')))
+
     def test_file_access_audit_records(self):
         # A file server's access audit as flat JSON: the event word, the Windows path, the client address and the
         # user (its SID or name), whatever the key names; the path is the object reached.

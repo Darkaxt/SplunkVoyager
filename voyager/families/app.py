@@ -12,6 +12,8 @@ _LEVEL = "TRACE|DEBUG|INFO|INFORMATION|NOTICE|WARN|WARNING|ERROR|SEVERE|FATAL|CR
 _SHORT = {"VRB": "VERBOSE", "DBG": "DEBUG", "INF": "INFO", "WRN": "WARNING", "ERR": "ERROR", "FTL": "FATAL",
           "INFORMATION": "INFO"}
 _LEVELS = frozenset(_LEVEL.split("|")) | _SHORT.keys()
+# OCSF severity_id as a log level (1 Informational ... 6 Fatal; 0 Unknown and 99 Other are none)
+_OCSF_SEVERITY = {"1": "INFO", "2": "NOTICE", "3": "WARNING", "4": "ERROR", "5": "CRITICAL", "6": "FATAL"}
 _BRACKET_LEVEL = rf"\[[ \t]*(?P<level>{_LEVEL}|VRB|DBG|INF|WRN|ERR|FTL)[ \t]*\]"
 _TIME = r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d{1,9})?(?:Z| ?[+-]\d{2}:?\d{2})?(?:,\d{1,9})?"
 _TIMESTAMP = re.compile(rf"^(?P<time>{_TIME})[ \t]+")
@@ -162,7 +164,7 @@ class App(Family):
         '(?i)\\w*(?:event|operation|action|category)(?:_?type|_?name)?\\"\\s*:\\s*\\"[A-Za-z][\\w.-]*\\".*\\"\\w*(?:client|remote|source|src)\\w*\\"\\s*:\\s*\\"[0-9a-f:]',
         '(?i)\\"\\w*(?:client|remote|source|src)\\w*\\"\\s*:\\s*\\"[0-9a-f:].*\\w*(?:event|operation|action|category)(?:_?type|_?name)?\\"\\s*:\\s*\\"[A-Za-z]',
     )
-    version = 4
+    version = 5                 # 5: findings in the OCSF schema
     fields = ("time", "level", "thread", "component", "message", "user", "client_ip", "url", "session", "error",
               "action", "object")
     aliases = {
@@ -222,6 +224,15 @@ class App(Family):
                     f.pop(k)
                     src.pop(k)
             return f, src, unmapped
+        if '"class_uid"' in raw and '"severity_id"' in raw:
+            # a finding in the OCSF schema: its severity id as the level, its class as the component and its
+            # title as the message when it has none (shapes report 2026-12-11: read by no family)
+            d = dict(unwrap(raw, fmt, pairs)[2])
+            if sev := _OCSF_SEVERITY.get(str(d.get("severity_id"))):
+                f["level"], src["level"] = sev, "severity_id"
+                for canon, key in (("component", "class_name"), ("message", "finding_info.title")):
+                    if not f.get(canon) and d.get(key):
+                        f[canon], src[canon] = str(d[key]), key
         level = f.get("level", "").upper()
         if level not in _LEVELS:
             f.pop("level", None)
