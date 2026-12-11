@@ -1,9 +1,11 @@
 """Y1-Y2 (Release 13.3): passwords the report finds in clear searched again as mapped values.
 
-Each value the report's Credentials found lists as in clear, MIN_LEN characters or more, not yet mapped and not
-unmapped by the user, is searched as a mapped value of the kind credential; the graph and report are written again,
-and new values found that way are searched in turn. Such a value is named by its tag and shape (label()) everywhere
-but the report's Credentials found table.
+Each password the report's Credentials found lists in clear (is_password: MIN_LEN characters or more, not a token),
+not yet mapped and not unmapped by the user, is searched as a mapped value of the kind credential; the graph and
+report are written again, and new passwords found that way are searched in turn. Nothing else is searched on its own
+(owner, 2026-12-11: "instead of focusing on what matter, like leaked passwords, it started adding every type of
+network artifact"). Such a value is named by whose it is and its row (label()) everywhere but the report's
+Credentials found table.
 
     python -m voyager.cred_seeds ENTITIES_DIR --seeds JSON --build JSON --report JSON
 
@@ -22,16 +24,27 @@ MIN_LEN = 6
 FOUND = "credentials_found.json"            # written by the report: ref, value, verdict, shape of each row
 UNMAPPED = "credentials_unmapped.json"      # in the investigation folder: tags the user unmapped (kept on "delete all")
 KIND = "credential"
-EXPAND = "expand.json"                      # Z3, written by the report: value, typ, item, source, why of each row
 
 
 def tag(value):
     return "cred-" + hashlib.sha256(value.encode("utf-8")).hexdigest()[:8]
 
 
-def label(value):
+def is_password(value):
+    """A value searched on its own: in clear, MIN_LEN characters or more, not a token or encoded key."""
     from voyager.analyzers.incident import creds
-    return f"{tag(value)} · {creds.shape(value)}"
+    v = str(value).strip()
+    return len(v) >= MIN_LEN and creds.verdict(v)[0] == creds.CLEAR
+
+
+def label(value, ed=None):
+    """How a searched password is named outside its row: "password of jdoe (K2)", "password K2" when the report
+    names no account; never its value, never a hash tag (owner, 2026-12-11)."""
+    row = next((r for r in found(ed) if r.get("value") == value), {}) if ed else {}
+    ref, acc = row.get("ref"), (row.get("account") or "").strip()
+    if acc:
+        return f"password of {acc}" + (f" ({ref})" if ref else "")
+    return f"password {ref}" if ref else "a password found in clear"
 
 
 def _read(p, default):
@@ -69,33 +82,30 @@ def pending(ed):
     out = []
     for r in found(ed):
         v = (r.get("value") or "").strip()            # as the search maps it
-        if r.get("verdict") == creds.CLEAR and len(v) >= MIN_LEN and v not in have and tag(v) not in gone \
+        if r.get("verdict") == creds.CLEAR and is_password(v) and v not in have and tag(v) not in gone \
                 and v not in out:
             out.append(v)
     return out
 
 
-def expansions(ed):
-    """Z3: the report's expansion rows not mapped yet and not unmapped by the user, in the report's order."""
-    rows = _read(Path(ed) / EXPAND, [])
-    case = _read(Path(ed) / "case.json", {})
-    have = {str(s.get("value", "")).lower() for s in case.get("seeds", []) if isinstance(s, dict)}
-    for g in (case.get("groups") or {}).values():
-        have |= {str(v).lower() for v in g.get("values") or []}
-    gone = unmapped(ed)
-    out, seen = [], set()
-    for r in rows if isinstance(rows, list) else []:
-        v = str(r.get("value") or "").strip() if isinstance(r, dict) else ""
-        if v and v.lower() not in have and v.lower() not in seen and tag(v) not in gone:
-            seen.add(v.lower())
-            out.append(dict(r, value=v))
-    return out
-
-
 def pending_all(ed):
-    """The values the next search maps: the passwords in clear (pending), then the expansions (Z3)."""
-    out = pending(ed)
-    return out + [r["value"] for r in expansions(ed) if r["value"] not in out]
+    """The values the next search maps: the passwords in clear (pending); nothing else is searched on its own."""
+    return pending(ed)
+
+
+def auto_added(ed):
+    """What earlier releases mapped on their own and this one no longer would: the entities the report expanded to
+    (Z3, removed in 14.2) and credentials that are not passwords (tokens, encoded keys). [(seed, value to unmap)]."""
+    case = _read(Path(ed) / "case.json", {})
+    out = []
+    for s in case.get("seeds", []):
+        if not isinstance(s, dict) or not s.get("value"):
+            continue
+        if s.get("expanded"):
+            out.append((s, s["value"]))
+        elif s.get("kind") == KIND and not is_password(s["value"]):
+            out.append((s, tag(s["value"])))
+    return out
 
 
 def credential_values(ed):
@@ -105,7 +115,7 @@ def credential_values(ed):
             and s.get("value")]
 
 
-def masker(values):
+def masker(values, ed=None):
     """text -> text with every searched form of each value (as given, encoded, decoded...) replaced by its label."""
     if not values:
         return lambda text: text
@@ -115,7 +125,7 @@ def masker(values):
         for _, f in pivot_graph.variants(v):
             # as searched, and as an HTML page or a Markdown table cell writes it
             for g in (f, html.escape(f), html.escape(f, quote=False), f.replace("\\", "\\\\"), f.replace("|", "\\|")):
-                forms.setdefault(g.lower(), label(v))
+                forms.setdefault(g.lower(), label(v, ed))
     rx = re.compile("|".join(re.escape(f) for f in sorted(forms, key=len, reverse=True)), re.I)
     return lambda text: rx.sub(lambda m: forms[m.group(0).lower()], text) if text else text
 
@@ -141,12 +151,11 @@ def loop(ed, seeds, build, report, run=None):
     while True:
         todo = pending_all(ed)
         if not todo:
-            print(f"No password in clear or entity to expand left to search ({rounds} round(s)).", flush=True)
+            print(f"No password in clear left to search ({rounds} round(s)).", flush=True)
             return 0
         rounds += 1
-        creds = set(pending(ed))
-        print(f"Round {rounds}: searching {len(todo)} value(s) found by the report: "
-              + ", ".join(label(v) if v in creds else v for v in todo), flush=True)
+        print(f"Round {rounds}: searching {len(todo)} password(s) found by the report: "
+              + ", ".join(label(v, ed) for v in todo), flush=True)
         for i, argv in enumerate((list(seeds) + ["--credentials"], build, report)):
             rc = run([sys.executable if a == "{python}" else a for a in argv])     # as the job runner does
             if rc:

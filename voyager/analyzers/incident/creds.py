@@ -10,8 +10,8 @@ import re
 from voyager import pivot_graph
 from voyager.analyzers import incident as _inc
 
-CLEAR, HASHED, REDACTED, PLACEHOLDER, KEY_ID, PRIVATE_KEY = (
-    "in clear", "hashed", "redacted", "placeholder", "key ID", "private key")
+CLEAR, HASHED, REDACTED, PLACEHOLDER, KEY_ID, PRIVATE_KEY, TOKEN = (
+    "in clear", "hashed", "redacted", "placeholder", "key ID", "private key", "token")
 
 _HASH = (
     # the body a digest is written as: hex, or base64 (a short or mixed word after "md5-" is a password)
@@ -26,6 +26,10 @@ _REDACT_WORD = (re.compile(r"(?i)^[\[<(]?(?:redacted|masked|hidden|removed|filte
 _PLACEHOLDERS = re.compile(r"^(?:\$\{[^}]+\}|\$[A-Z_][A-Z0-9_]*|%[A-Za-z_]\w*%|\{\{[^}]*\}\}|%[sd]"
                            r"|<[A-Za-z_][\w-]*>|\?)$")
 _KEYID = re.compile(r"^(?:AKIA|ASIA)[0-9A-Z]{16}$")
+# Release 14.2 (owner, 2026-12-11): a long value of an encoding alphabet with letters and digits (base64, hex, a JWT)
+# is a token or key a program sends, not a password a person types; a passphrase of words has no digits
+_JWT = re.compile(r"^eyJ[\w-]+\.[\w-]+\.[\w-]*$")
+_ENCODED = re.compile(r"^(?=.*\d)(?=.*[A-Za-z])[A-Za-z0-9+/=_.~-]{32,}$")
 
 
 def verdict(value):
@@ -43,6 +47,9 @@ def verdict(value):
             return REDACTED, why
     if _PLACEHOLDERS.match(v):
         return PLACEHOLDER, "a variable or format reference, not a value"
+    if _JWT.match(v) or _ENCODED.match(v):
+        return TOKEN, "a token or encoded key (a long value of letters and digits in an encoding alphabet), readable " \
+                      "as written; not a password, so not searched on its own"
     return CLEAR, "readable as written: not a hash, a mask, a redaction word or a reference"
 
 

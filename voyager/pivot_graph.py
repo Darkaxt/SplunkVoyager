@@ -425,7 +425,7 @@ def ev_tags(ev):
 
 
 def _shown(sd):
-    """How a mapped value is named in the log: a credential by its tag and shape (Y2), others as they are."""
+    """How a mapped value is named in the log: a credential by whose it is (Y2), others as they are."""
     if sd.get("kind") == "credential":
         from voyager import cred_seeds
         return cred_seeds.label(sd["value"])
@@ -439,13 +439,11 @@ def cmd_seeds(args):
     progress.stage("Searching the values")
     case = case_load(args.case)
     vals = list(dict.fromkeys(v.strip() for v in args.iocs if v and v.strip()))
-    creds, why = set(), {}
+    creds = set()
     if getattr(args, "credentials", False):
         from voyager import cred_seeds
         creds = set(cred_seeds.pending(args.case))
         vals += [v for v in cred_seeds.pending(args.case) if v not in vals]
-        why = {r["value"]: r.get("why") or "" for r in cred_seeds.expansions(args.case) if r["value"] not in creds}
-        vals += [v for v in why if v not in vals]                              # Z3: the entities the report expands
     if not vals:
         print("Nothing to search.")
         return
@@ -489,8 +487,6 @@ def cmd_seeds(args):
                 if v in creds:                         # Y2: its folder is named by its tag, never the value
                     from voyager import cred_seeds
                     sd.update(kind="credential", slug=f"{len(case['seeds']) + 1:02d}_{cred_seeds.tag(v)}")
-                elif v in why:                         # Z3: why the report expanded to it
-                    sd["expanded"] = why[v]
                 case["seeds"].append(sd)
                 by_val[v] = sd
             new.append(sd)
@@ -742,7 +738,8 @@ def cmd_build(args):
     case = {"seeds": [sd for _, sd in seed_list]}
     # Y2: a value mapped as a credential is named by its tag and shape in everything the graph writes
     from voyager import cred_seeds
-    cmask = cred_seeds.masker([sd["value"] for sd in case["seeds"] if sd.get("kind") == "credential"])
+    cmask = cred_seeds.masker([sd["value"] for sd in case["seeds"] if sd.get("kind") == "credential"],
+                              Path(args.case[0]) if args.case else None)
     group = args.group
     bin_s = args.bin * 60
     if bin_s not in (60, 300, 900, 3600):

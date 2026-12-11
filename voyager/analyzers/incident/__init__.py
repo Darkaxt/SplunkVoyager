@@ -66,7 +66,7 @@ RULE_PHASE = {"web.sqli": "access", "web.traversal": "access", "web.xss": "acces
 ENTRY = ("probing", "valid", "access", "execution", "persistence")
 # the report's format: raised when a release changes what the report says, so opening an investigation writes its
 # report again once (L6); not the app version, so an unrelated update rewrites nothing
-REPORT_VERSION = 5                       # Release 13.3: credentials_found.json for the passwords searched again (Y1)
+REPORT_VERSION = 6                       # Release 13.3: credentials_found.json for the passwords searched again (Y1)
 SEV_ORDER = {"high": 0, "medium": 1, "low": 2}
 
 _KEY = re.compile(r"(-----BEGIN [A-Z ]*PRIVATE KEY-{0,5})(.*?)(-----END [A-Z ]*PRIVATE KEY-----|$)", re.S)
@@ -336,7 +336,8 @@ def build(res, seeds):
              "creds": mine}
         # L3: a credential step whose values are none in clear (a hash, a mask, a reference, a key ID) is not an
         # attack step; its values stay in "Credentials found" with their verdicts
-        if f["rule"] in ("leak.secret", "net.creds") and mine and all(r["verdict"] != cr.CLEAR for r in mine):
+        if f["rule"] in ("leak.secret", "net.creds") and mine and \
+                all(r["verdict"] not in (cr.CLEAR, cr.TOKEN) for r in mine):
             continue
         for r in mine:
             r["steps"].append(s)
@@ -636,10 +637,7 @@ def cred_rows(model, secret=None):
     for r in model.get("creds") or []:
         raw = "; ".join(x for x in [_rows_text(r["hits"])] + [f"network run {j} (credentials.jsonl)" for j in r["runs"]]
                         if x)
-        ref = r["n"]
-        if not secret and r["value"] in (model.get("cred_seeds") or ()):      # Y2: the tag it is named by elsewhere
-            from voyager import cred_seeds
-            ref = f"{ref} · {cred_seeds.tag(r['value'])}"
+        ref = r["n"]                    # the row's anchor (cred-K1): steps and the story link to it
         out.append([ref, secret(r) if secret else cred_value(r), f"{r['verdict']} ({r['why']})", r["shape"],
                     r["account"] or "not named", ", ".join(r["fields"]),
                     ", ".join(_DISCLOSED_CELL[c] for c in r["channels"]), ", ".join(r["sources"]),
@@ -951,7 +949,7 @@ def timeline(model):
     comes first: it holds the step."""
     rows = [("attack step", s) for s in model["steps"]] + [("anomalous activity", c) for c in model["context"]]
     return sorted(rows, key=lambda r: (r[1]["f"]["t0"] is None, r[1]["f"]["t0"] or 0, r[0] == "attack step",
-                                       str(r[1]["n"])))
+                                       len(str(r[1]["n"])), str(r[1]["n"])))
 
 
 def _why(kind, s):
@@ -1113,10 +1111,6 @@ def markdown(title, res, model, secret=None, examples=True):
             L += [f"   - {x}" for x in subs]
         if not items:
             L.append(NO_CHANGE)
-        from voyager.analyzers.incident import story
-        exp = story.expand_text(model.get("expand"), mask)
-        if exp:
-            L += ["", exp]
         if base:
             L += ["", base]
         L.append("")
@@ -1246,10 +1240,6 @@ def render_html(title, res, model):
         H += (["<ol>"] + [f"<li>{_e(ln)}" + ("<ul>" + "".join(f"<li>{_e(x)}</li>" for x in subs) + "</ul>"
                                               if subs else "") + "</li>" for ln, subs in items] + ["</ol>"]
               if items else [f"<p>{_e(NO_CHANGE)}</p>"])
-        from voyager.analyzers.incident import story
-        exp = story.expand_text(model.get("expand"), mask)
-        if exp:
-            H.append(f"<p>{_e(exp)}</p>")
         if base:
             H.append(f"<p>{_e(base)}</p>")
     H += ["<h2>Summary</h2>", '<ul class="sit">']
@@ -1402,11 +1392,9 @@ class Incident(Analyzer):
         from voyager import cred_seeds
         # Y1: the rows the next step searches; Y2: a value mapped as a credential is in clear only in its row
         _write(ed / cred_seeds.FOUND, json.dumps([{"ref": r["n"], "value": r["value"], "verdict": r["verdict"],
-                                                    "shape": r["shape"]} for r in model.get("creds") or []]))
-        # Z3: the values the next search expands to
-        _write(ed / cred_seeds.EXPAND, json.dumps([{k: r[k] for k in ("value", "typ", "item", "source", "why")}
-                                                   for r in model.get("expand") or []]))
-        cmask = cred_seeds.masker(model["cred_seeds"])
+                                                    "shape": r["shape"], "account": r["account"]}
+                                                   for r in model.get("creds") or []]))
+        cmask = cred_seeds.masker(model["cred_seeds"], ed)
         _write(out / "incident_report.md", _outside(markdown(title, res, model), "\n## Credentials found", "\n## ",
                                                     cmask))
         _write(out / "incident_report.html", _outside(render_html(title, res, model), "<h2>Credentials found</h2>",
@@ -1468,10 +1456,6 @@ def prepare(ed, res=None):
                                      for w in wins])                           # Z2
     from voyager.analyzers.incident import story
     model["story"] = story.build(res, model, seeds)                            # Z: forest to tree
-    gone = cred_seeds.unmapped(ed)
-    model["expand"] = [dict(r, status="unmapped" if cred_seeds.tag(r["value"]) in gone else
-                            "searched" if r["value"].lower() in seeds else "queued")
-                       for r in story.expansions(model["story"])]              # Z3
     return res, model, wins, lg
 
 

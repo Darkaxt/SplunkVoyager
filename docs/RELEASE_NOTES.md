@@ -1,5 +1,19 @@
 # Release notes
 
+## Release 14.2 (2026-12-11): only leaked passwords are searched on their own
+
+- **No more automatic network pivots.** Release 14 searched every host, address, domain and mail address the scenario
+  rested on as a value of its own. That is gone: only passwords found in clear are searched on their own.
+- **Opening an investigation cleans it.** Entities earlier releases mapped on their own (those network entities, and
+  tokens taken for passwords) are unmapped once with their search results, never searched again, and the graph and
+  report are rebuilt without them. The values you mapped stay.
+- **Tokens are not passwords.** A long value of letters and digits in an encoding alphabet (base64, hex, a JWT) is
+  listed in Credentials found as a token: still a leak and still a step, but not searched as a password.
+- **Readable names.** A searched password is named "password of jdoe (K2)" ("password K2" when no account is
+  named) on the page, in the graph and in the report, instead of a hash tag and its character classes. Its links to
+  its Credentials found row work again.
+- Opening an investigation rewrites its report once in the new format.
+
 ## Release 14.1 (2026-12-11): application logs with other key names
 
 - Application logs that name the time `ts` or `timestamp_iso`, the message `formattedMessage`, the logger

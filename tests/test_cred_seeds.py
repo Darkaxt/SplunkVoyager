@@ -77,7 +77,7 @@ class PendingTest(unittest.TestCase):
     def test_tag_and_label(self):
         from voyager import cred_seeds
         self.assertEqual(cred_seeds.tag(CLEAR), TAG)
-        self.assertEqual(cred_seeds.label(CLEAR), f"{TAG} · 10 characters: lower, upper, digits, symbols")
+        self.assertEqual(cred_seeds.label(CLEAR), "a password found in clear")   # 14.2: never the tag
 
     def test_masker_replaces_every_form(self):
         from urllib.parse import quote
@@ -86,7 +86,7 @@ class PendingTest(unittest.TestCase):
         got = m(f"a {CLEAR} b {quote(CLEAR, safe='')} c")
         self.assertNotIn(CLEAR, got)
         self.assertNotIn(quote(CLEAR, safe=""), got)
-        self.assertIn(TAG, got)
+        self.assertIn("a password found in clear", got)
         self.assertEqual(cred_seeds.masker([])("same"), "same")
 
 
@@ -184,7 +184,7 @@ class SeedSearchTest(unittest.TestCase):
             self.assertTrue(seen)
             self.assertIn(CLEAR, seen[0][1])                                   # the logged search is masked
             self.assertNotIn(CLEAR, out.getvalue())
-            self.assertIn(TAG, out.getvalue())
+            self.assertIn("a password found in clear", out.getvalue())
             for p in ed.rglob("*"):
                 self.assertNotIn(CLEAR, p.name)
 
@@ -237,8 +237,7 @@ class WorkbenchTest(unittest.TestCase):
         seeds = inv["entities"]["seeds"]
         cred = next(s for s in seeds if s.get("credential"))
         self.assertEqual(cred["value"], TAG)
-        self.assertIn("K2", cred["label"])
-        self.assertIn("10 characters", cred["label"])
+        self.assertEqual(cred["label"], "password K2")
         self.assertNotIn(CLEAR, json.dumps(inv))
         js = (ROOT / "app" / "static" / "js" / "workbench.js").read_text(encoding="utf-8")
         self.assertIn("s.label || s.value", js)
@@ -248,7 +247,6 @@ class WorkbenchTest(unittest.TestCase):
         asked = self.wb.impact("case", "delete_entities", values=[TAG])
         self.assertIsNotNone(asked)
         self.assertNotIn(CLEAR, json.dumps(asked))                     # review of 13.3: the confirmation named it
-        self.assertIn(TAG, json.dumps(asked, ensure_ascii=False))
         self.wb.delete_entities("case", [TAG])
         case = json.loads((self.ed / "case.json").read_text())
         self.assertEqual([s["value"] for s in case["seeds"]], ["203.0.113.9"])
@@ -323,7 +321,7 @@ class OutputsTest(unittest.TestCase):
 
     def test_graph_holds_no_value(self):
         self.assertNotIn(self.secret, self.g)
-        self.assertIn(self.tag, self.g)
+        self.assertRegex(self.g, r"password (of \S+ \(K\d+\)|K\d+)|a password found in clear")
         self.assertNotIn(self.secret, (self.ed / "graph.html").read_text(encoding="utf-8"))
 
     def test_report_holds_it_only_in_credentials_found(self):
@@ -336,7 +334,7 @@ class OutputsTest(unittest.TestCase):
         b = self.html.find("<h2", a)
         rest = self.html[:a] + self.html[b if b > 0 else len(self.html):]
         self.assertNotIn(self.secret, rest)
-        self.assertIn(self.tag, sec)                                    # the row names its tag
+        self.assertRegex(self.md.replace(sec, ""), r"password (of \S+ \(K\d+\)|K\d+)|a password found in clear")            # named by whose it is and its row
 
     def test_scope_says_so(self):
         self.assertIn("Passwords found in clear (6 characters or more) were searched as mapped values", self.md)
