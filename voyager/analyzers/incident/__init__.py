@@ -54,7 +54,10 @@ RULE_PHASE = {"web.sqli": "access", "web.traversal": "access", "web.xss": "acces
               "web.cmd": "execution", "web.shell": "persistence", "leak.secret": "credentials",
               "leak.key": "credentials", "leak.tool": "exfil", "timeline.volume": "exfil",
               "timeline.new": "follow", "timeline.spike": "follow", "timeline.back": "follow", "timeline.busy": "follow",
-              "auth.guessing": "guessing", "auth.valid": "valid"}
+              "auth.guessing": "guessing", "auth.valid": "valid",
+              # K3: a network analysis run's payloads by category and stage, and its credentials in URLs
+              "net.probing": "probing", "net.access": "access", "net.execution": "execution",
+              "net.creds": "credentials"}
 ENTRY = ("probing", "valid", "access", "execution", "persistence")
 SEV_ORDER = {"high": 0, "medium": 1, "low": 2}
 
@@ -271,11 +274,16 @@ def build(res, seeds):
             if a.lower() not in seeds:
                 ents.setdefault(("account", a), []).append(f["t0"])
         hosts.update(f.get("hosts") or [])
+        if f["rule"].startswith("net."):             # a network step's sites: the host its link can share (K3)
+            for h in f.get("hosts") or []:
+                ents.setdefault(("host", h), []).append(f["t0"])
         if f["rule"] == "web.cmd" and payloads and all(w == "run as a process" for _, w in payloads):
             # process records show a command that ran, not one injected through a request (field digest v13)
             f = dict(f, title="Shell command")
+        pats = f.get("patterns")                   # a network step's patterns, read from its attack store (K3)
         s = {"f": f, "phase": phase_of(f), "hits": set(f.get("hits") or []), "hosts": sorted(hosts), "ents": ents, "sigs": sigs,
-             "payloads": len(payloads), "patterns": patterns(payloads),
+             "payloads": f.get("payloads", 0) if pats is not None else len(payloads),
+             "patterns": pats if pats is not None else patterns(payloads),
              "events": sorted(events, key=lambda e: (e[0] is None, e[0] or 0)), "link": None, "led": []}
         # new sources and spikes are context: changes in the period, not attack patterns (owner, 2026-12-10:
         # clarity, less is better); they are listed apart, not told as steps
@@ -613,7 +621,8 @@ def summary(res, model):
         for x in other:
             by.setdefault(x["f"]["title"], []).append(x)
         out.append(("Other attack patterns", "; ".join(
-            f"{t} ({_plural(sum(x['f']['count'] for x in xs), 'event')}, {_nums(xs)})" for t, xs in by.items()) + "."))
+            f"{t} ({_amount(dict(xs[0]['f'], count=sum(x['f']['count'] for x in xs)))}, {_nums(xs)})"
+            for t, xs in by.items()) + "."))
     unseen = [label for label, xs in (("commands", cmds), ("credentials in clear", creds),
                                       ("data taken out", exfil), ("IDS alerts", ids)) if not xs]
     if unseen and steps:
@@ -693,7 +702,7 @@ def reached(entry):
 def _amount(f):
     if f["rule"] == "timeline.volume":
         return f"{f['count'] / 1e6:,.1f} MB"
-    return _plural(f["count"], "event")
+    return _plural(f["count"], "request" if f["rule"].startswith("net.") else "event")
 
 
 def _phase(s):
@@ -890,11 +899,35 @@ def _item_lead(items):
 
 
 def _pattern_line(g, code, esc=str):
-    """One pattern: its events, the pattern (or the payload, when it is the only one), where it sat, first time."""
-    one = len(g["items"]) == 1
-    text = g["items"][0][0] if one else g["pattern"]
-    return (f"{g['count']:,}x {code(text)}" + esc((f" {g['where']}" if g["where"] else "")
-            + ("" if one else f", {len(g['items']):,} distinct payloads") + f", first {when(g['first'])}"))
+    """One pattern: its events, the pattern (or the payload, when it is the only one), where it sat, first time. A
+    counted pattern (K3: what an attack tried) gives one example; its payloads are in the attack map."""
+    n = g.get("distinct", len(g["items"]))
+    text = g["items"][0][0] if n == 1 else g["pattern"]
+    line = (f"{g['count']:,}x {code(text)}" + esc((f" {g['where']}" if g["where"] else "")
+            + ("" if n == 1 else f", {n:,} distinct payloads")))
+    if g.get("example"):
+        line += esc(", for example ") + code(g["items"][0][0])
+    return line + esc(f", first {when(g['first'])}")
+
+
+def _folded(g):
+    """Whether a pattern's payloads are listed under it: more than one, and not counted with an example."""
+    return len(g["items"]) > 1 and not g.get("example")
+
+
+MAP_NOTE = "every payload of this step is in the run's attack map"
+
+
+def _map_href(f):
+    return f"../../network/{f['map']}/map"
+
+
+def _has_map(s):
+    return bool(s["f"].get("map")) and s["f"]["rule"] != "net.creds"
+
+
+GRAPH_NOTE = ("the evolution graph of the mapped values: their events over time, per source (graph.html, beside "
+              "this report)")
 
 
 def _context_detail(f):
@@ -916,6 +949,8 @@ def markdown(title, res, model):
               f"{_cell(_why(k, s))} |" for k, s in rows]
     else:
         L.append("No attack steps and no anomalous activity.")
+    if res.get("graph"):
+        L += ["", "## Evolution graph", "", f"{GRAPH_NOTE[0].upper()}{GRAPH_NOTE[1:]}."]
     L += ["", "## Steps", ""]
     for s in model["steps"]:
         f = s["f"]
@@ -930,11 +965,13 @@ def markdown(title, res, model):
             L += [f"Evidence: {_evidence_count(s)}", ""]
             for g in s["patterns"]:
                 L.append(f"- {_pattern_line(g, _code)}")
-                if len(g["items"]) > 1:                  # folded: the pattern line already counts them
+                if _folded(g):                           # folded: the pattern line already counts them
                     L += [f"  <details><summary>The {len(g['items']):,} payloads</summary>", ""]
                     lead = _item_lead(g["items"])
                     L += [f"  - {lead(c, t)}{_code(p)}" for p, c, t in g["items"]]
                     L += ["", "  </details>"]
+            if _has_map(s):
+                L.append(f"- {MAP_NOTE[0].upper()}{MAP_NOTE[1:]}.")
             L.append("")
     if not model["steps"]:
         L += ["None.", ""]
@@ -991,6 +1028,7 @@ code,pre{font:12px/1.4 Consolas,monospace;white-space:pre-wrap;word-break:break-
 pre{background:#f6f7f9;padding:6px;margin:4px 0}table{border-collapse:collapse;width:100%}
 td,th{border:1px solid #d6dbe3;padding:3px 6px;text-align:left;vertical-align:top;font-size:13px}
 .kind-anom{color:#a35c00;font-weight:600}.anom{border-left:4px solid #a35c00}
+iframe.graph{width:100%;height:640px;border:1px solid #d6dbe3}
 summary{cursor:pointer}@media print{details{display:block}details>*{display:block}body{margin:0}.events{display:none}}"""
 
 
@@ -1020,6 +1058,10 @@ def render_html(title, res, model):
         H.append("</table>")
     else:
         H.append("<p>No attack steps and no anomalous activity.</p>")
+    if res.get("graph"):
+        H += ["<h2>Evolution graph</h2>", f"<p>{_e(GRAPH_NOTE[0].upper() + GRAPH_NOTE[1:])}: "
+              '<a href="graph.html" target="_blank">open it on its own</a>.</p>',
+              '<iframe src="graph.html" title="Evolution graph" class="graph"></iframe>']
     H.append("<h2>Steps</h2>")
     for s in model["steps"]:
         f = s["f"]
@@ -1034,14 +1076,18 @@ def render_html(title, res, model):
             H.append(f"<details open><summary>Evidence: {_e(_evidence_count(s))}</summary><ul>")
             for g in s["patterns"]:
                 H.append(f"<li>{_pattern_line(g, lambda x: f'<code>{_e(x)}</code>', _e)}")
-                if len(g["items"]) > 1:
+                if _folded(g):
                     H.append(f"<details><summary>The {len(g['items']):,} payloads</summary><ul>")
                     lead = _item_lead(g["items"])
                     H += [f"<li>{_e(lead(c, t))}<code>{_e(p)}</code></li>" for p, c, t in g["items"]]
                     H.append("</ul></details>")
                 H.append("</li>")
-            H.append(f'</ul><p><a href="#events-{s["n"]}">The {len(s["events"]):,} whole event'
-                     f'{"s" if len(s["events"]) != 1 else ""}</a></p></details>')
+            if _has_map(s):
+                H.append(f'<li><a href="{_e(_map_href(f))}" target="_blank">{_e(MAP_NOTE[0].upper() + MAP_NOTE[1:])}'
+                         '</a></li>')
+            H.append("</ul>" + (f'<p><a href="#events-{s["n"]}">The {len(s["events"]):,} whole event'
+                                f'{"s" if len(s["events"]) != 1 else ""}</a></p>' if s["events"] else "")
+                     + "</details>")
         H.append("</div>")
     if not model["steps"]:
         H.append("<p>None.</p>")
@@ -1116,6 +1162,7 @@ class Incident(Analyzer):
     outputs = ("incident_report.html", "incident_report.md", "incident_events.xlsx", "incident_facts.json")
     labels = {"incident_report.html": "Open incident report", "incident_report.md": "Incident report (Markdown)",
               "incident_events.xlsx": "Incident events (Excel)", "incident_facts.json": "Incident facts (JSON)"}
+    automatic = True        # K1: every job that changes what it tells writes it again
     description = ("One report of the period: a summary, a timeline of the attack steps and the anomalous activity, "
                    "linked steps and their evidence, what each anomalous window holds, the logons, indicators and "
                    "actions")
@@ -1150,10 +1197,15 @@ def prepare(ed, res=None):
     each anomalous window holds (J4). Only the logon events are held; the workbook streams the rest."""
     from voyager.analyzers.anomalies import detect
     from voyager.analyzers.auth import store
-    from voyager.analyzers.incident import logons, window
+    from voyager.analyzers.incident import logons, network, window
     ed = Path(ed)
     res = dict(res or detect.analyse(ed))
-    res["findings"] = list(res["findings"])
+    res["findings"] = list(res["findings"]) + network.findings(ed.parent)      # K3: the network analysis runs
+    res["graph"] = (ed / "graph.html").is_file()                               # K2
+    p0, p1 = (res.get("period") or [None, None])[:2]
+    if p0 is None:                                  # no mapped values: the period the network runs cover (K5)
+        ts = [t for f in res["findings"] for t in (f["t0"], f["t1"]) if t is not None]
+        res["period"] = [min(ts), max(ts)] if ts else [None, None]
     # the logons the auth analyzer kept at pull time
     lg = [e for e in store.events(ed) if e["kind"] == "logon"]
     for i, f in enumerate(logons.steps(lg)):

@@ -23,6 +23,8 @@ class Analyzer:
     description = ""        # one line for the entity mapper's button
     labels = {}             # {output file: its link text}; "<title>: <file>" otherwise
     listed = True           # offered in the entity mapper; False: collects at pull time for another analyzer
+    automatic = False       # K1: written by every job that changes what it tells (no button; its files are linked);
+                            # it runs on an investigation with no mapped values too (K5)
 
     broken = False
 

@@ -647,6 +647,36 @@ time order with the SQL injection; the spike's section names the new address as 
 it; the summary names the account that logged on after failures; the workbook holds the spike's every value; the
 Markdown says the same; full suite green.
 
+### K: a single report with everything (owner, 2026-12-11)
+
+Owner, after Release 12: "why yet again after requesting you to merge the 3 reports into one, we still have rebuild
+graph button and similar?" and "I want a single report with everything". J kept the graph and the network analysis
+apart; K brings them in.
+- **K1** One report, written by itself: the incident report is written again as the last step of every job that
+  changes what it tells (Search and map, a change of the graph options, removing mapped values, a network analysis
+  run and its re-analysis). The page has no "Incident report" and no "Rebuild graph" button: changing the graph
+  options (time resolution, source nodes) redraws the graph and rewrites the report without querying Splunk. The
+  page's toolbar links the report when it exists. An analyzer that writes the report by itself (`automatic`) has no
+  button; its files are linked.
+- **K2** The report holds the evolution graph: in HTML an "Evolution graph" section after the timeline shows it
+  (graph.html of the same folder); in Markdown the section names the file.
+- **K3** The report holds the network analysis: each run's attack payloads become attack steps, one per attack
+  category and stage (probing, enumeration, extraction, exploitation) with its requests, first and last time, source
+  addresses and target sites; probing is "Probing and reconnaissance" (T1595), command execution past probing is
+  "Execution" (T1059), the rest "Initial access" (T1190). Evidence: the payloads by pattern. Every payload of the
+  extraction and exploitation stages is listed; the probing and enumeration stages give each pattern with its count
+  and one example (a stated criterion: what the attack did is listed in full, what it tried is counted); every
+  payload of every stage is in the run's attack map, which the step links. Credentials seen in a run's request URLs
+  are a step "Credentials in request URLs" (T1552) with their count and sites, the values masked. The run's own report
+  is no longer linked from the page; its attack map is.
+- **K4** "Share structure" (the shapes reports, not a report to read) moves into a "Diagnostics" fold. The
+  Splunktego canvas (Graph) stays: it is the pivot workspace, not a report.
+- **K5** An investigation with network runs and no mapped values still gets the report.
+*Accept:* an invented case with mapped values and a network run whose store holds an SQL injection extraction payload
+and probing payloads: the page has no Incident report or Rebuild graph button and the Search and map job ends with
+the report step; the report shows the graph section and network steps with the extraction payload listed and the
+probing pattern counted with the attack map named; a network-only investigation gets the report; full suite green.
+
 ## Staged plan
 
 One ACTIVE stage at a time. Full suite at each stage's closure, plus a review agent over the stage diff.
@@ -672,6 +702,7 @@ One ACTIVE stage at a time. Full suite at each stage's closure, plus a review ag
 | 11.1 | Investigations report back: digest issues and the feedback-autoupgrade loop (owner, 2026-12-10) | F1-F7, U1 | **Release 10** |
 | 11.2 | The incident report, from the forest to the trees (owner, 2026-12-10) | I1-I6 | **Release 11** |
 | 11.3 | One report, built on the timeline (owner, 2026-12-11) | J1-J5, U1 | **Release 12** |
+| 11.4 | A single report with everything (owner, 2026-12-11) | K1-K5, U1 | **Release 13** |
 | 12 | Family detections and the chain view | L6 (the rest), L7, U1 | |
 
 Order (owner, 2026-12-08): the canvas and the source reporting come first. Then (D6, 2026-12-09) stage 4.3,
@@ -703,6 +734,7 @@ of the active stage is in `docs/plans/`.
 | 11.1 | COMPLETE (2026-12-10) | F1-F7, U1 | 0 | 0 | **Release 10**; see "Stage 11.1 evidence" below (Stage 10.2 stays BLOCKED on V7) |
 | 11.2 | DONE (2026-12-10) | I1-I6 | 0 | 0 | **Release 11**; full suite 793 passed, 1983 subtests, 0 failed; see "Stage 11.2 evidence" below |
 | 11.3 | COMPLETE (2026-12-11) | J1-J5, U1 | 0 | 0 | **Release 12**; see "Release 12 evidence" below |
+| 11.4 | COMPLETE (2026-12-11) | K1-K5, U1 | 0 | 0 | **Release 13**; see "Release 13 evidence" below |
 | 12 | PLANNED | | | | L6 windows and directory detections and L7, once the family facts show in the field |
 
 ### Stage 1 evidence (2026-12-08)
@@ -1999,3 +2031,27 @@ drivers.
   was not read; steps with the same start sort "10" before "2" in the timeline.
   Ruling: a source's pulls go into one SQL statement (no chunking); SQLite allows 32,766 variables. Cost if wrong: a
   source with more pulls than that has no Anomalous activity contents.
+
+### Release 13 evidence (2026-12-11)
+
+Stage 11.4 (K1-K5). `tests/test_single_report.py` holds the Accept case (mapped values and a network run whose store
+holds an SQL injection extraction payload and probing payloads; a network-only investigation; a run with credentials
+in its request URLs), each test seen failing before its part was built: `NetworkInReportTest` (K3, K5),
+`GraphSectionTest` (K2), `JobsEndWithReportTest` (K1: Search and map, graph options, network run, analysis steps,
+removing every value, stream re-analysis), `PageTest` (K1, K4: no report or rebuild button, toolbar link, Share
+structure in Diagnostics, incident automatic, no run report link), `DigestTest` (U1: run titles and sites are
+placeholders). Older tests changed where the page changed: the incident analyzer is listed false and automatic,
+re-analysis and resumed network jobs end with the report step, and removing a value queues a report-only job.
+Ruling: a network run's steps are per category and stage; probing and enumeration patterns are counted with one
+example (the pattern's first payload), extraction and exploitation listed in full; every payload is in the attack map,
+linked relatively from the report. Cost if wrong: a probing payload that mattered is only in the map.
+Ruling: a network step's sites count as its hosts, so steps on the same site are linked. Cost if wrong: unrelated
+steps on a busy site linked.
+Ruling: a network-only investigation's period is the span of its findings. Cost if wrong: none beyond the heading.
+Ruling: removing values without a Splunk instance, or removing all values while network runs remain, queues a
+report-only job. Cost if wrong: a second removal is refused while that job runs.
+Ruling: the credentials step shows field names only ("password=****"), never masked fragments. Cost if wrong: the
+reader opens the attack map to see which value.
+Ruling: a network job resumed from an older layout (its last step "Attack map"), and an old stream-only job without a
+Payload analysis step, end without the report step. Cost if wrong: the report is written by the next job instead.
+Ruling: "Redraw graph and report" replaces the "Rebuild graph" job title. Cost if wrong: none.

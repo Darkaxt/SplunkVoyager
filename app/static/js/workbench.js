@@ -331,11 +331,16 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
       const b = e.target.closest('[data-unmap]');
       if (b) unmap([b.dataset.unmap], b);
     });
-    $('#em-rebuild').onclick = async () => {
+    // K1: a change of the graph options redraws the graph and writes the report again (no Splunk search)
+    let mappedCount = 0;
+    async function redraw() {
       $('#em-err').textContent = '';
+      if (!mappedCount) return;
       try { await api(`${base}/entities/build`, {bin: $('#em-bin').value, group: $('#em-group').value}); refresh(); }
       catch (e) { $('#em-err').textContent = e.message; }
-    };
+    }
+    $('#em-bin').onchange = redraw;
+    $('#em-group').onchange = redraw;
 
     // findings
     const TOP = 50, PAGE = 500;
@@ -400,8 +405,7 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
         const f = n.findings || {};
         if (f.loading || f.error) return `<div class="nrun" style="margin-bottom:18px"><b>${esc(n.title)}</b> ${badge(n.status)}
           <div class="${f.error ? 'err' : 'muted'}" style="margin-top:6px">${f.error ? esc(f.error) : `Reading the findings (${(f.size / 2**20).toLocaleString(undefined, {maximumFractionDigits: 0})} MB)…`}</div>
-          <div class="actions" style="margin-top:6px">${n.report ? `<a class="b" target="_blank" href="/inv/${slug}/files/${esc(n.report)}">Open report</a>` : ''}
-          ${n.map_url ? `<a class="b" target="_blank" href="${esc(n.map_url)}">Open attack map</a>` : ''}</div></div>`;
+          <div class="actions" style="margin-top:6px">${n.map_url ? `<a class="b" target="_blank" href="${esc(n.map_url)}">Open attack map</a>` : ''}</div></div>`;
         const cats = Object.entries(f.categories || {}).filter(([k, v]) => v && !['not_attack', 'undetermined'].includes(k));
         const mapBtn = v => mapped.has(String(v).toLowerCase()) ? '<span class="muted">mapped</span>' :
           `<button data-map="${esc(v)}">Map</button>`;
@@ -417,15 +421,14 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
           ${n.mode && n.mode.mode === 'matched-only' ? `<div class="note warn" style="margin:0 0 8px">Analysed on matched parameters only (${esc(n.mode.reason)})${n.mode.slices ? `, in ${n.mode.slices} slices by site and path to stay within memory` : ''}: attack findings are complete; series cover only those parameters.${n.mode.compacted ? ' Non-attack parameters are counted, not kept, in the analysis file (the report shows the same figures).' : ''}</div>` : ''}
           <div class="toolbar"><div><b>${esc(n.title)}</b> ${badge(n.status)}
             ${cats.map(([k, v]) => `<span class="badge cat">${esc(k)} ${v}</span>`).join('')}</div>
-            <div>${n.report ? `<a class="b" target="_blank" href="/inv/${slug}/files/${esc(n.report)}">Open report</a>` : ''}
-              ${n.map_url ? `<a class="b" target="_blank" href="${esc(n.map_url)}">Open attack map</a>` : n.map ? `<a class="b" target="_blank" href="/inv/${slug}/files/${esc(n.map)}">Open attack map</a>` : ''}
+            <div>${n.map_url ? `<a class="b" target="_blank" href="${esc(n.map_url)}">Open attack map</a>` : n.map ? `<a class="b" target="_blank" href="/inv/${slug}/files/${esc(n.map)}">Open attack map</a>` : ''}
               ${n.can_reanalyse ? `<button data-reanalyse="${esc(n.job)}" title="Run Payload Analyzer again on what this run kept (after updating it). Splunk isn't queried.">Re-analyse</button>` : ''}
               ${n.can_search_again ? `<button data-search-again="${esc(n.job)}" title="Query Splunk again with this run's search and range, as a new run (this one stays).">Search again</button>` : ''}
               ${f.layout === 'legacy' && n.status !== 'reanalysing' ? `<button data-convert="${esc(n.job)}" title="Write this run's findings in the current layout (one file per list), so its lists are read page by page instead of whole. The old findings.json is kept as findings.json.bak.">Convert findings</button>` : ''}
               <button class="map-sel">Map selected</button></div></div>
           ${f.credentials_total ? `<div class="note warn" style="margin:6px 0">${f.credentials_total.toLocaleString()} credential(s) seen in request URLs
             (${(f.credential_sites || []).slice(0, 5).map(esc).join(', ')}${(f.credential_sites || []).length > 5 ? ', …' : ''}).
-            ${n.report ? `See <a target="_blank" href="/inv/${slug}/files/${esc(n.report)}#s-cred">Credentials in URLs</a> in the report: masked, click a value to decode it.` : ''}
+            ${inv.report ? `See Credentials in request URLs in the <a target="_blank" href="/inv/${slug}/files/${esc(inv.report)}">incident report</a> (masked).` : ''}
             Full values: credentials.jsonl in this run's folder.</div>` : ''}
           <div class="grid2" style="margin-top:6px">
             <div><h3>Attack sources (${cnt(tS, hsT, pS)})</h3>
@@ -511,7 +514,9 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
       if (e.graph || outs.length) h += `<div class="actions" style="margin-top:6px">${e.graph ? `<a class="b" target="_blank" href="/inv/${slug}/files/${esc(e.graph)}">Open graph</a>` : ''}
         ${e.xlsx ? `<a class="b" href="/inv/${slug}/files/${esc(e.xlsx)}">All entities (Excel)</a>` : e.csv ? `<a class="b" href="/inv/${slug}/files/${esc(e.csv)}">All entities (CSV)</a>` : ''}
         ${outs.join(' ')}</div>`;
-      $('#em-rebuild').disabled = !e.seeds.length;
+      mappedCount = e.seeds.length;
+      const rep = $('#inv-report');
+      if (rep) { rep.hidden = !inv.report; if (inv.report) rep.href = `/inv/${slug}/files/${inv.report}`; }
       document.querySelectorAll('#em-analyzers [data-analyzer]').forEach(b => { b.disabled = !e.seeds.length; });
       $('#em-structure').disabled = !e.seeds.length;
       $('#em-clear').disabled = !e.seeds.length;

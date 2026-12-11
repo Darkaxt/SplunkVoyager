@@ -271,7 +271,9 @@ class ApiTest(unittest.TestCase):
         # Release 12 (J1): the auth and anomalies analyzers collect for the incident report, which tells them
         # with no button; auth's earlier report here stays linked, anomalies left no files and is not listed
         self.assertFalse(got["auth"]["listed"])
-        self.assertTrue(got["incident"]["listed"])
+        # Release 13 (K1): the incident report is written by every job that changes it: no button, files linked
+        self.assertFalse(got["incident"]["listed"])
+        self.assertTrue(got["incident"]["automatic"])
         self.assertNotIn("anomalies", got)
         self.assertEqual(got["incident"]["title"], "Incident report")
         self.assertEqual({o["file"]: o["label"] for o in got["count_test"]["outputs"]},
@@ -285,7 +287,7 @@ class ApiTest(unittest.TestCase):
 
     def test_page_lists_analyzers(self):
         html = self.client().get("/investigations/case").get_data(as_text=True)
-        self.assertIn('data-analyzer="incident"', html)
+        self.assertNotIn('data-analyzer="incident"', html)
         self.assertNotIn('data-analyzer="auth"', html)
         self.assertIn('data-analyzer="count_test"', html)
         self.assertIn("bad_import", html)
