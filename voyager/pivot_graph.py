@@ -439,11 +439,13 @@ def cmd_seeds(args):
     progress.stage("Searching the values")
     case = case_load(args.case)
     vals = list(dict.fromkeys(v.strip() for v in args.iocs if v and v.strip()))
-    creds = set()
+    creds, why = set(), {}
     if getattr(args, "credentials", False):
         from voyager import cred_seeds
         creds = set(cred_seeds.pending(args.case))
         vals += [v for v in cred_seeds.pending(args.case) if v not in vals]
+        why = {r["value"]: r.get("why") or "" for r in cred_seeds.expansions(args.case) if r["value"] not in creds}
+        vals += [v for v in why if v not in vals]                              # Z3: the entities the report expands
     if not vals:
         print("Nothing to search.")
         return
@@ -487,6 +489,8 @@ def cmd_seeds(args):
                 if v in creds:                         # Y2: its folder is named by its tag, never the value
                     from voyager import cred_seeds
                     sd.update(kind="credential", slug=f"{len(case['seeds']) + 1:02d}_{cred_seeds.tag(v)}")
+                elif v in why:                         # Z3: why the report expanded to it
+                    sd["expanded"] = why[v]
                 case["seeds"].append(sd)
                 by_val[v] = sd
             new.append(sd)

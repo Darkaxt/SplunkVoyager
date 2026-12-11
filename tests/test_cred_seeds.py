@@ -218,7 +218,7 @@ class WorkbenchTest(unittest.TestCase):
 
     def check_last(self, jid):
         st = self.steps(jid)
-        self.assertEqual(st[-1]["name"], "Search passwords found in clear")
+        self.assertEqual(st[-1]["name"], "Search what the report found")
         self.assertEqual(st[-1]["argv"][1:3], ["-m", "voyager.cred_seeds"])
         self.assertEqual(st[-2]["name"], "Incident report")
         self.assertNotIn(CLEAR, json.dumps(st))

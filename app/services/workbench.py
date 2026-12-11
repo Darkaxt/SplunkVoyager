@@ -1058,7 +1058,7 @@ def _cred_step(d, bin_min=5, group="sourcetype"):
     ed = d / "entities"
     seeds = [PY, "-m", "voyager.pivot_graph", "seeds", str(ed), f"--earliest={inv.get('earliest') or '-30d'}",
              f"--latest={inv.get('latest') or 'now'}", "--max-events", "500000"] + common
-    return {"name": "Search passwords found in clear",
+    return {"name": "Search what the report found",
             "argv": [PY, "-m", "voyager.cred_seeds", str(ed), "--seeds", json.dumps(seeds),
                      "--build", json.dumps(build["argv"]), "--report", json.dumps(_report_step(d)["argv"])],
             "progress": [str(ed / "groups" / "*" / "stage1" / "manifest.json"),
@@ -1504,7 +1504,8 @@ def delete_entities(slug, values=None):
     ed = d / "entities"
     from voyager import cred_seeds
     case, gone, stay, dirs, _ = _entities_plan(d, None if values is None else set(values))
-    cred_seeds.dismiss(ed, [s["value"] for s in gone if s.get("kind") == "credential"])    # not searched again
+    cred_seeds.dismiss(ed, [s["value"] for s in gone if s.get("kind") == "credential" or s.get("expanded")])
+    # (a password or an entity the report expanded to, Z3: not searched again)
     if values is None:
         shutil.rmtree(ed, ignore_errors=True)
         return _report_job(d)
@@ -1564,7 +1565,7 @@ def refresh_report(slug):
     except FileNotFoundError:
         pass
     # Y1: a password in clear not searched yet (a network run found it, or a search stopped) is searched once
-    pend = sorted(cred_seeds.tag(v) for v in cred_seeds.pending(d / "entities"))
+    pend = sorted(cred_seeds.tag(v) for v in cred_seeds.pending_all(d / "entities"))      # Z3: and expansions
     if current and (not pend or _cred_step(d) is None):
         return None
     jobs = d / "jobs"

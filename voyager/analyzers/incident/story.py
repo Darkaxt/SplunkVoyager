@@ -96,6 +96,43 @@ def build(res, model, keys):
     return {"items": items, "baseline": baseline, "first": first}
 
 
+EXPAND_TYPES = ("ip", "host", "domain", "email")
+
+
+def expansions(st):
+    """Z3: the entities the scenario rests on, worth searching as values in their own right: each one a link goes
+    through (shared by two items), and each driver first seen in its change. [{value, typ, item, source, why}], in
+    the order of the first item that names them; never a key entity (they never sit in an item)."""
+    out, seen = [], set()
+    for i in st["items"]:
+        later = {k: o for o in i["led"] for k in set(o["ents"]) & set(i["ents"])}
+        for k in sorted(i["ents"]):
+            if k[0] not in EXPAND_TYPES or k in seen:
+                continue
+            if i["link"] and k in i["link"]["via"]:
+                why = f"links item {i['n']} to item {i['link']['to']['n']}"
+            elif k in later:
+                why = f"links item {later[k]['n']} to item {i['n']}"
+            elif k in i["drivers"] and "first seen here" in (i["notes"].get(k) or ""):
+                why = f"drives the change of item {i['n']} and was first seen in it"
+            else:
+                continue
+            seen.add(k)
+            out.append({"value": i["ents"][k], "typ": k[0], "item": i["n"], "source": i["source"], "why": why})
+    return out
+
+
+def expand_text(rows, code=str):
+    """One line: the values the next search expands to, each with why and whether it was searched already."""
+    if not rows:
+        return None
+    state = {"searched": "searched", "queued": "searched by the next search", "unmapped": "unmapped by you: not "
+             "searched again"}
+    return ("Expanded: the entities the scenario rests on are searched as values of their own, as the passwords found "
+            "in clear are: " + "; ".join(f"{code(r['value'])} ({r['typ']}, item {r['item']}: {r['why']}; "
+                                         f"{state[r['status']]})" for r in rows) + ".")
+
+
 def item_parts(i, ref, code=str):
     """(what, with, link) texts of an item's line. ref(step) names a step, code(value) formats a value. The entities
     named are the ones that link (to earlier or later items) and the window's drivers; the rest are in the

@@ -22,6 +22,7 @@ MIN_LEN = 6
 FOUND = "credentials_found.json"            # written by the report: ref, value, verdict, shape of each row
 UNMAPPED = "credentials_unmapped.json"      # in the investigation folder: tags the user unmapped (kept on "delete all")
 KIND = "credential"
+EXPAND = "expand.json"                      # Z3, written by the report: value, typ, item, source, why of each row
 
 
 def tag(value):
@@ -74,6 +75,29 @@ def pending(ed):
     return out
 
 
+def expansions(ed):
+    """Z3: the report's expansion rows not mapped yet and not unmapped by the user, in the report's order."""
+    rows = _read(Path(ed) / EXPAND, [])
+    case = _read(Path(ed) / "case.json", {})
+    have = {str(s.get("value", "")).lower() for s in case.get("seeds", []) if isinstance(s, dict)}
+    for g in (case.get("groups") or {}).values():
+        have |= {str(v).lower() for v in g.get("values") or []}
+    gone = unmapped(ed)
+    out, seen = [], set()
+    for r in rows if isinstance(rows, list) else []:
+        v = str(r.get("value") or "").strip() if isinstance(r, dict) else ""
+        if v and v.lower() not in have and v.lower() not in seen and tag(v) not in gone:
+            seen.add(v.lower())
+            out.append(dict(r, value=v))
+    return out
+
+
+def pending_all(ed):
+    """The values the next search maps: the passwords in clear (pending), then the expansions (Z3)."""
+    out = pending(ed)
+    return out + [r["value"] for r in expansions(ed) if r["value"] not in out]
+
+
 def credential_values(ed):
     """The values mapped as credentials."""
     case = _read(Path(ed) / "case.json", {})
@@ -115,18 +139,19 @@ def loop(ed, seeds, build, report, run=None):
     run = run or (lambda argv: subprocess.call(argv))
     rounds = 0
     while True:
-        todo = pending(ed)
+        todo = pending_all(ed)
         if not todo:
-            print(f"No password in clear left to search ({rounds} round(s)).", flush=True)
+            print(f"No password in clear or entity to expand left to search ({rounds} round(s)).", flush=True)
             return 0
         rounds += 1
-        print(f"Round {rounds}: searching {len(todo)} password(s) found in clear: "
-              + ", ".join(label(v) for v in todo), flush=True)
+        creds = set(pending(ed))
+        print(f"Round {rounds}: searching {len(todo)} value(s) found by the report: "
+              + ", ".join(label(v) if v in creds else v for v in todo), flush=True)
         for i, argv in enumerate((list(seeds) + ["--credentials"], build, report)):
             rc = run([sys.executable if a == "{python}" else a for a in argv])     # as the job runner does
             if rc:
                 return rc
-            if i == 0 and set(todo) & set(pending(ed)):
+            if i == 0 and set(todo) & set(pending_all(ed)):
                 print("The search did not map the values it was given; stopping.", flush=True)
                 return 1
 

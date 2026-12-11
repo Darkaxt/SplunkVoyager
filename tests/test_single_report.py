@@ -75,7 +75,7 @@ def run_incident(inv):
 def report_step(steps):
     """The step that writes the report: the last one, or the one before the search of passwords found in clear (Y1),
     which itself ends by writing the report."""
-    if steps[-1]["name"] == "Search passwords found in clear":
+    if steps[-1]["name"] == "Search what the report found":
         assert "--report" in steps[-1]["argv"], steps[-1]["argv"]
         return steps[-2]
     return steps[-1]
