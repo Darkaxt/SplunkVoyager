@@ -62,6 +62,9 @@ _AKID = re.compile(r"\bAKIA[0-9A-Z]{16}\b")
 # a long token right after a mask, whatever masked the word before it
 _AUTHZ = re.compile(r"(?i)(\bauthorization[\"']?\s*[=:]\s*[\"']?[A-Za-z][\w-]*\s+)([A-Za-z0-9+/._~-]{12,}=*)")
 _AFTER_MASK = re.compile(r"(\*{4}\s+)([A-Za-z0-9+/._~-]{16,}=*)")
+# a secret joined to the account in a user field, "username":"<account>:<secret>" (field digest 23 kept it)
+_USER_SECRET = re.compile(r"(?i)(\b(?:user(?:_?name)?|login|account)[\"']?\s*[=:]\s*[\"']?[^\s\"'&,;:]+:)"
+                          r"(?!\*{4})([^\s\"'&,;]+)")
 _REQUEST = re.compile(r"\b(?:GET|POST|PUT|DELETE|HEAD|OPTIONS|PATCH|PROPFIND|CONNECT|TRACE) \S.*? HTTP/\d(?:\.\d)?")
 
 
@@ -75,6 +78,7 @@ def mask(text):
     text = _SECRET.sub(lambda m: m.group(1) + "****", text)
     text = _SCHEME.sub(lambda m: m.group(1) + "****", text)
     text = _AFTER_MASK.sub(lambda m: m.group(1) + "****", text)
+    text = _USER_SECRET.sub(lambda m: m.group(1) + "****", text)
     return _AKID.sub("AKIA****", text)
 
 
@@ -449,21 +453,72 @@ def cred_kinds(steps):
     return kinds
 
 
-def creds_by_host(steps):
+def creds_by_host(steps, channel=None):
     """Each credential kind with the hosts of the evidence it appeared in ("db_password on web-01, private key on
-    db-01"); the step's hosts when its evidence names no kind."""
+    db-01"); the step's hosts when its evidence names no kind. Only the evidence disclosed that way when a channel
+    is given."""
     by, low = {}, {}
     for s in steps:
         found = False
         for g in s["patterns"]:
+            if channel is not None and _channel(g.get("where") or "") != channel:
+                continue
             for p, _, _ in g["items"]:
                 for k in cred_kinds([{"patterns": [{"items": [(p, 1, 0)]}]}]):
                     found = True
                     k = low.setdefault(k.lower(), k)          # one account named in two cases
                     by.setdefault(k, set()).update(g.get("hosts_of", {}).get(p) or s["hosts"])
-        if not found:
+        if not found and (channel is None or channel == _step_channel(s)):
             by.setdefault("credentials", set()).update(s["hosts"])
     return ", ".join(f"{k} {_where([{'hosts': sorted(hs)}])}" for k, hs in by.items())
+
+
+# where a credential was disclosed, read from the record that showed it (owner, 2026-12-11: a credential in clear
+# is not the same depending on where it was disclosed): (place, who had it and who can read it)
+_DISCLOSED = {
+    "log": ("in log records of {src}", "written into those logs (anyone who can read them has it)"),
+    "ran": ("on process command lines logged by {src}", "held by whoever ran them (visible to other users of the "
+            "host while they run, and kept in its audit logs and shell history)"),
+    "body": ("in request bodies or headers logged by {src}", "held by whoever sent them (kept only where request "
+             "bodies are logged)"),
+    "url": ("in request URLs logged by {src}", "held by whoever sent them (kept in the logs of every server and "
+            "proxy they passed)"),
+}
+
+
+def _channel(where):
+    """How a record showed its evidence: run as a process, in a request's URL, elsewhere in a request, in a log."""
+    if where == "run as a process":
+        return "ran"
+    if where.startswith("outside the URL"):
+        return "body"
+    return "url" if where.startswith("in ") else "log"
+
+
+def _step_channel(s):
+    return _channel((s["patterns"][0].get("where") or "") if s["patterns"] else "")
+
+
+def creds_by_disclosure(steps):
+    """The credentials in clear by where they were disclosed, in the order each way was first seen: the place and
+    its sources, who had them and who can read them, and each credential with its hosts."""
+    first, srcs = {}, {}
+    for s in steps:
+        named = bool(cred_kinds([s]))           # then only the evidence naming a credential says where it was
+        chans = [(_channel(g.get("where") or ""), g.get("first")) for g in s["patterns"]
+                 if not named or cred_kinds([{"patterns": [g]}])] or [(_step_channel(s), None)]
+        for ch, t in chans:
+            t = s["f"]["t0"] if t is None else t
+            if ch not in first or (t is not None and (first[ch] is None or t < first[ch])):
+                first[ch] = t
+            srcs.setdefault(ch, {})[s["f"]["source"]] = None
+    parts = []
+    for ch in sorted(first, key=lambda c: (first[c] is None, first[c] or 0)):
+        creds = creds_by_host(steps, ch)
+        if creds:
+            place, meaning = _DISCLOSED[ch]
+            parts.append(f"{place.format(src=', '.join(srcs[ch]))}, {meaning}: {creds}")
+    return "; ".join(parts)
 
 
 def _bare(excerpt):
@@ -521,7 +576,7 @@ def summary(res, model):
         out.append(("Commands", f"{titles} {_where(cmds)} {span} ({_nums(cmds)}): {how_commands_were_seen(cmds)}."))
     if creds:
         t0, _ = _span(creds)
-        text = f"{creds_by_host(creds)}, first at {when(t0)} ({_nums(creds)})"
+        text = f"{creds_by_disclosure(creds)}; first at {when(t0)} ({_nums(creds)})"
         if cmds:
             c0, _ = _span(cmds)
             if t0 is not None and c0 is not None and t0 != c0:     # the same time: given to the command

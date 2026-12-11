@@ -18,7 +18,7 @@ from voyager import families
 from voyager.sources.anonymise import ValueSet, _checked_names, _found, key_ok
 from voyager.sources.shape import KEEP_CLOSE, KEEP_OPEN, keywords, normalize, pieces, segments, token
 
-VERSION = 23                                      # Release 11.23: sources back after a silence, busy windows
+VERSION = 24                                      # Release 11.24: credentials by disclosure; user-field secrets
 
 
 def _rules_version() -> str:

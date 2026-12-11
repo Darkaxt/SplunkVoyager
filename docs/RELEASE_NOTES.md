@@ -1,5 +1,15 @@
 # Release notes
 
+## Release 11.24 (2026-12-11): where each credential was disclosed
+
+- **Credentials in clear are told by where they were disclosed**, from the record that showed each one: on process
+  command lines (held by whoever ran them, visible to other users of the host, kept in audit logs and shell
+  history), in request URLs (kept in every server and proxy log on the way), in request bodies or headers (held by
+  whoever sent them), or in log records (anyone who can read those logs has them); each with the sources that
+  logged it. The same password on a command line and in a request is no longer one line.
+- **A secret joined to the account in a user field is masked**: '"username":"<account>:<secret>"' kept the secret.
+- Investigation digest version 24.
+
 ## Release 11.23 (2026-12-11): every kind of change in the period
 
 - **A known source coming back after a silence is a change**: a source already logging at the period's start that
