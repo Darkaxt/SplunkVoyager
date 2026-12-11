@@ -341,6 +341,7 @@ def get_investigation(slug):
                     "findings": findings_page(nd, bl)})
     inv["network"] = net
     ed = d / "entities"
+    inv["report"] = (ed / "incident_report.html").is_file() and "entities/incident_report.html"     # K1
     case = _read(ed / "case.json", {"seeds": []})
     inv["entities"] = {"seeds": [{"value": s["value"], "earliest": s.get("earliest"), "latest": s.get("latest")}
                                  for s in case.get("seeds", [])],
@@ -668,6 +669,7 @@ def delete_job(slug, jid):
         shutil.rmtree(j, ignore_errors=True)
     if st["kind"] == "network":
         shutil.rmtree(d / "network" / jid, ignore_errors=True)
+        _report_job(d)                      # K1: the report no longer tells the removed run
 
 
 _BOOT = f"{os.getpid()}-{time.time_ns()}"     # a restarted (or updated) server never answers 304 to an old tag
@@ -890,6 +892,7 @@ def start_network(slug, base, extract="", fields=None, earliest=None, latest=Non
                                                         f"--earliest={earliest}", f"--latest={latest}",
                                                         "--chunk", chunk] + common,
          "progress": [str(nd / "pull" / "manifest.json")]},
+        _report_step(d),
     ]
     _modify_job(d / "jobs" / jid, lambda job: job.update(steps=steps))
     _spawn(d / "jobs" / jid)
@@ -918,6 +921,7 @@ def _analysis_steps(nd, title="Attack map", low_memory=False):
                                          "-o", str(nd / "report.html")]},
         {"name": "Findings and credentials", "argv": [PY, "-m", "voyager.network_feed", "iocs",
                                                              str(nd / "analysis.json"), "-o", str(nd / "findings")]},
+        _report_step(nd.parent.parent),
     ]
 
 
@@ -999,8 +1003,8 @@ def reanalyze_network(slug, jid):
         raise RuntimeError("this run is already being processed")
     job = _read(d / "jobs" / jid / "job.json", {})
     title = job.get("title", jid)
-    steps = ([{"name": "Analysis from the stream", "argv": [PY, "-m", "voyager.network_feed", "refresh", str(nd)]}]
-             if stream else _analysis_steps(nd, f"Attack map · {title}", (job.get("meta") or {}).get("low_memory")))
+    steps = ([{"name": "Analysis from the stream", "argv": [PY, "-m", "voyager.network_feed", "refresh", str(nd)]},
+              _report_step(d)] if stream else _analysis_steps(nd, f"Attack map · {title}", (job.get("meta") or {}).get("low_memory")))
     new = _new_job(d, "reanalysis", f"Re-analyse: {title}", steps, meta={"target": jid})
     _spawn(d / "jobs" / new)
     return new
@@ -1029,6 +1033,13 @@ def _build_step(d, slug, bin_min=5, group="sourcetype"):
                                             "--title", _read(d / "investigation.json", {}).get("name", "IOC pivot graph")]}
 
 
+def _report_step(d):
+    """K1: the incident report written again, the last step of every job that changes what it tells."""
+    title = _read(d / "investigation.json", {}).get("name", "") or d.name
+    return {"name": "Incident report", "argv": [PY, "-m", "voyager.analyzers.run", "incident", str(d),
+                                                "--title", f"{title}: Incident report"]}
+
+
 def start_entities(slug, values, earliest=None, latest=None, include="", max_events=500000, bin_min=5,
                    group="sourcetype", title="", reset_range=False):
     d = inv_dir(slug)
@@ -1054,7 +1065,7 @@ def start_entities(slug, values, earliest=None, latest=None, include="", max_eve
     steps = [{"name": name, "argv": argv,
               "progress": [str(ed / sub / "*" / "stage1" / "manifest.json") for sub in ("seeds", "groups")]
                           + [str(ed / sub / "*" / "raw" / "*" / "manifest.json") for sub in ("seeds", "groups")]}]
-    steps.append(_build_step(d, slug, bin_min, group))
+    steps += [_build_step(d, slug, bin_min, group), _report_step(d)]
     title = title.strip() or ("Map " + ", ".join(values))[:100]
     jid = _new_job(d, "entities", title, steps, lock="entities",
                    meta={"values": values, "earliest": earliest, "latest": latest})
@@ -1373,11 +1384,12 @@ def _analyzer_list(ed):
     from voyager import analyzers as an
     out = []
     for name, a in sorted(an.installed().items()):
-        listed = getattr(a, "listed", True)
-        if not listed and not any((ed / f).is_file() for f in a.outputs):
+        automatic = bool(getattr(a, "automatic", False))         # K1: no button, its files linked
+        listed = getattr(a, "listed", True) and not automatic
+        if not listed and not automatic and not any((ed / f).is_file() for f in a.outputs):
             continue
         out.append({"name": name, "title": a.title or name, "description": getattr(a, "description", "") or "",
-                    "listed": listed,
+                    "listed": listed, "automatic": automatic,
                     "broken": bool(a.broken), "error": a.error if a.broken else "",
                     "outputs": [{"file": f, "label": (getattr(a, "labels", None) or {}).get(f) or f"{a.title or name}: {f}",
                                  "href": (ed / f).is_file() and f"entities/{f}"} for f in a.outputs]})
@@ -1458,7 +1470,7 @@ def delete_entities(slug, values=None):
     ed = d / "entities"
     if values is None:
         shutil.rmtree(ed, ignore_errors=True)
-        return None
+        return _report_job(d)
     case, gone, stay, dirs, _ = _entities_plan(d, set(values))
     from voyager import mapper_store
     for p in dirs:
@@ -1471,17 +1483,38 @@ def delete_entities(slug, values=None):
     for f in entity_outputs():
         (ed / f).unlink(missing_ok=True)
     if not stay:
-        return None
+        return _report_job(d)
     try:
         return rebuild_graph(slug)
     except ValueError:              # no Splunk instance configured (the graph's links need one): rebuild later
+        return _report_job(d)
+
+
+def _report_job(d):
+    """K1: the report written again on its own, when nothing else is rebuilt; only when there is something left to
+    tell (mapped values or a network run)."""
+    seeds = _read(d / "entities" / "case.json", {}).get("seeds")
+    if not seeds and not any(p.is_dir() for p in (d / "network").glob("*")):
+        _drop_report(d)                     # nothing left to tell: no report of what is gone
         return None
+    jid = _new_job(d, "entities", "Incident report", [_report_step(d)], lock="entities")
+    _spawn(d / "jobs" / jid)
+    return jid
+
+
+def _drop_report(d):
+    from voyager import analyzers as an
+    inc = an.installed().get("incident")
+    for f in (inc.outputs if inc else ()):
+        if Path(f).name == f:
+            (d / "entities" / f).unlink(missing_ok=True)
 
 
 def rebuild_graph(slug, bin_min=5, group="sourcetype"):
     d = inv_dir(slug)
     if not (d / "entities" / "case.json").is_file():
         raise ValueError("no entity searches yet")
-    jid = _new_job(d, "entities", "Rebuild graph", [_build_step(d, slug, bin_min, group)], lock="entities")
+    jid = _new_job(d, "entities", "Redraw graph and report", [_build_step(d, slug, bin_min, group), _report_step(d)],
+                   lock="entities")
     _spawn(d / "jobs" / jid)
     return jid

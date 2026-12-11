@@ -81,7 +81,9 @@ class OlderLayoutsTest(unittest.TestCase):
         tms.legacy_case(old)
         tms.stream_copy(old, ed)
         self.assertFalse(list(ed.rglob("part-*")))
-        self.wb.delete_entities("new", [tms.A2])                                 # a value searched alone
+        jid = self.wb.delete_entities("new", [tms.A2])                           # a value searched alone
+        # Release 13 (K1): the report is written again (no Splunk instance here, so no graph); say it finished
+        self.wb._modify_job(d / "jobs" / jid, lambda j: j.update(status="done"))
         con = sqlite3.connect(ed / "mapper.db")
         try:
             runs = {r for (r,) in con.execute("SELECT run FROM pull_window UNION SELECT run FROM ent")}
