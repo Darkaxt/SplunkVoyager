@@ -50,7 +50,7 @@ def steps(logons):
         burst = fails[lo:hi + 1]                 # the step is the burst; the source's other failures are told
         accts = sorted({e["account"] for e in burst})
         name = "an unnamed source" if src == "(unknown)" else src
-        rest = (f"; {len(fails):,} failed logons in all from {auth_report.utc(fails[0]['t'])} to "
+        rest = (f"; {len(fails):,} failed logons in all from {auth_report.utc(fails[0]['t'])} UTC to "
                 f"{auth_report.utc(fails[-1]['t'])} UTC" if len(fails) > peak else "")
         out.append(_finding("auth.guessing", "Password guessing", "medium", GUESS_CRITERION, burst, burst[0]["t"],
                             burst[-1]["t"], peak,

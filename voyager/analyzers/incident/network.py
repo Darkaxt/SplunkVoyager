@@ -142,6 +142,34 @@ def _store_findings(db, base, incident):
     return out
 
 
+_CRED_FIELD = {"url-credentials": "URL user information", "basic-auth": "Basic value"}
+
+
+def _cred_values(nd):
+    """L4: the run's credentials with their values, from the credentials.jsonl its report wrote (the findings store
+    holds them masked), for the report's "Credentials found" rows; none when the run wrote no such file."""
+    path = next(iter(sorted(Path(nd).rglob("credentials.jsonl"))), None)
+    if path is None:
+        return []
+    out = []
+    try:
+        with open(path, encoding="utf-8") as fh:
+            for line in fh:
+                if not line.strip():
+                    continue
+                c = json.loads(line)
+                if not c.get("secret"):
+                    continue
+                out.append({"value": str(c["secret"]), "account": str(c.get("user") or ""),
+                            "field": _CRED_FIELD.get(c.get("kind"), f"{c.get('param') or 'credential'} parameter"),
+                            "hosts": [c["site"]] if c.get("site") else [], "t0": _num(c.get("first")),
+                            "t1": _num(c.get("last")), "events": int(c.get("requests") or 0)})
+    except (OSError, ValueError) as e:
+        print(f"{path}: the credentials cannot be read ({e}); their values are left out", file=sys.stderr)
+        return []
+    return out
+
+
 def _cred_findings(nd, base):
     """The credentials the run's findings saw in request URLs: one step, each named by its field, masked."""
     from voyager import findings_store
@@ -182,6 +210,7 @@ def _cred_findings(nd, base):
     for g in pats.values():
         g["items"] = [(g["pattern"], g["count"], g["first"])]
     k = s["counts"]["credentials"]
+    base = dict(base, creds=_cred_values(nd))
     return [dict(base, cat="network", sev="high", rule="net.creds", title="Credentials in request URLs",
                  criterion=CRED_CRITERION, t0=t0, t1=t1, count=n, hosts=sorted(sites), addresses=[],
                  patterns=sorted(pats.values(), key=lambda g: ((g["first"] is None), g["first"] or 0, g["pattern"])),

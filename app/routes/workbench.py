@@ -63,6 +63,10 @@ def investigation_page(slug):
         inv = wb.get_investigation(slug)
     except (FileNotFoundError, ValueError):
         abort(404)
+    try:
+        wb.refresh_report(slug)             # L6: a missing or older report is written again, once
+    except (OSError, ValueError, RuntimeError) as e:
+        current_app.logger.warning("report refresh of %s not queued: %s", slug, e)
     return render_template("investigation.html", current_user=g.user, inv=inv, settings=voyager_settings.load())
 
 

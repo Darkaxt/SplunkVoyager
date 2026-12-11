@@ -677,6 +677,41 @@ and probing payloads: the page has no Incident report or Rebuild graph button an
 the report step; the report shows the graph section and network steps with the extraction payload listed and the
 probing pattern counted with the attack map named; a network-only investigation gets the report; full suite green.
 
+### L: credentials the reader can check (owner, 2026-12-11)
+
+Owner, reading the Release 12 report of a real case: "a security report must be able to validate that the
+afirmation is indeed valid" and "I would go as far as too providing a table with the clear passwords instead". A
+masked "password=****" cannot be checked: a hash, a redaction or a variable reference reads the same.
+- **L1** Every credential value the report masks gets a verdict with its reason: *in clear*; *hashed* (an
+  algorithm-prefixed digest such as hmac-sha256:..., a crypt string $1$/$2b$/$5$/$6$/$argon2..., an LDAP {SSHA}-style
+  value); *redacted* (only mask characters, or a redaction word); *placeholder* (a variable reference such as ${X},
+  $X, %X%, {{x}}, %s); *key ID* (an access key ID names a key, it is not its secret); *private key*. Only values in
+  clear are leaks.
+- **L2** The report has a "Credentials found" section: one row per distinct value and account, with the value as
+  found (a private key by its header and length), the verdict and why, its shape (length and character
+  classes), the account it belongs to when the record names one, the field or option that carried it, where it was
+  disclosed (log record, process command line, request URL, request body), sources, hosts, first and last time,
+  events, the steps it appears in, and where the raw events are (rows of the workbook's Events sheet, or the network
+  run). Values in clear appear only in this section: steps, summary, timeline and indicators stay masked and name the
+  section's rows. Every value is listed (no cap).
+- **L3** A credential step (Credential in clear) whose values are none in clear is not an attack step; its values stay
+  in the section with their verdict. The summary's "Credentials in clear" counts only values in clear.
+- **L4** A network run's credentials in request URLs (K3) come from its credentials.jsonl: same rows, same verdicts.
+- **L5** The digest carries the section with each value replaced by a placeholder (the same placeholder wherever the
+  same value appears) and its verdict and shape, never the value; accounts named in credentials (a command's
+  user:password, a user field next to a secret, a domain\account) are account placeholders everywhere; times in the
+  report's text (step details included) are offsets like every other time.
+- **L6** A report kept up to date without a button (owner: "I just see the button Search & Map and the rest are
+  buttons to open the reports"): the report records its report format (raised only when a release changes what
+  the report says, not on every app update: owner, 2026-12-11, on the CPU a rewrite costs); opening an investigation whose
+  report is missing or older, with values mapped or a network run, queues the report job (no Splunk search) unless
+  an entities job is already queued or running; once per report format, even if that job fails.
+*Accept:* an invented case whose events hold a password in clear in a command's -u option, an hmac-sha256 digest in a
+password field, a masked password and an access key ID: the report's section lists the four with verdicts in clear,
+hashed, redacted and key ID, the clear one in clear with its account, shape and workbook rows; the hashed and redacted
+ones make no "Credential in clear" step; the digest shows placeholders and shapes, no value and no account name; a
+step detail's time is an offset in the digest; opening an investigation with an older report queues one report job, opening it again does not; full suite green.
+
 ## Staged plan
 
 One ACTIVE stage at a time. Full suite at each stage's closure, plus a review agent over the stage diff.
@@ -703,6 +738,7 @@ One ACTIVE stage at a time. Full suite at each stage's closure, plus a review ag
 | 11.2 | The incident report, from the forest to the trees (owner, 2026-12-10) | I1-I6 | **Release 11** |
 | 11.3 | One report, built on the timeline (owner, 2026-12-11) | J1-J5, U1 | **Release 12** |
 | 11.4 | A single report with everything (owner, 2026-12-11) | K1-K5, U1 | **Release 13** |
+| 11.5 | Credentials the reader can check (owner, 2026-12-11) | L1-L6, U1 | **Release 13.1** |
 | 12 | Family detections and the chain view | L6 (the rest), L7, U1 | |
 
 Order (owner, 2026-12-08): the canvas and the source reporting come first. Then (D6, 2026-12-09) stage 4.3,
@@ -735,6 +771,7 @@ of the active stage is in `docs/plans/`.
 | 11.2 | DONE (2026-12-10) | I1-I6 | 0 | 0 | **Release 11**; full suite 793 passed, 1983 subtests, 0 failed; see "Stage 11.2 evidence" below |
 | 11.3 | COMPLETE (2026-12-11) | J1-J5, U1 | 0 | 0 | **Release 12**; see "Release 12 evidence" below |
 | 11.4 | COMPLETE (2026-12-11) | K1-K5, U1 | 0 | 0 | **Release 13**; see "Release 13 evidence" below |
+| 11.5 | COMPLETE (2026-12-11) | L1-L6, U1 | 0 | 0 | **Release 13.1**; see "Release 13.1 evidence" below |
 | 12 | PLANNED | | | | L6 windows and directory detections and L7, once the family facts show in the field |
 
 ### Stage 1 evidence (2026-12-08)
@@ -2073,3 +2110,29 @@ Ruling: "Redraw graph and report" replaces the "Rebuild graph" job title. Cost i
   steps outside the mapped values' period.
 - Final full suite: 905 passed, 1 failed: the families cost budget (a timing test, 69 against 60 under the suite's
   load; this release does not touch the families); it passed alone right after, and in the first full run.
+
+### Release 13.1 evidence (2026-12-11)
+
+- Tests seen failing first (`tests/test_creds_table.py`: missing module, no section, the hmac step kept, no
+  `refresh_report`), then green with `tests/test_incident_report.py`, `tests/test_single_report.py`,
+  `tests/test_sources_digest.py`: 134 passed.
+- `test_credentials_and_keys_masked` changed on purpose by L2: a value in clear is now in "Credentials found" and
+  nowhere else; private key material is still nowhere in the report.
+- Tests that open an investigation page with mapped values now mock the job start: opening it queues the report (L6).
+  Ruling: a private key's row shows its header and length, not the block; the block is in the workbook rows the row
+  names. Cost if wrong: the reader opens the workbook to see the key.
+  Ruling: a user field whose whole value is a hash ("username":"hmac-sha256:...") is a hashed account name, not a
+  credential; it is not listed. Cost if wrong: a hashed user value is missing from the section.
+  Ruling: the report format is a number of its own (REPORT_VERSION), not the app version (owner, on the CPU cost).
+- Fresh whole-branch review: no critical. Re-graded important by effect and fixed RED to GREEN: a real password
+  read as a placeholder ("$Summer2024") or a digest ("md5-Secret123") would drop its step and hide a leak (only
+  upper-case $NAME is a reference; a digest needs a hex or base64 body); finished jobs no longer checked for life on
+  every page open; a step's value list deduplicated with a set.
+- Full suite on the reviewed branch: 926 passed, 2081 subtests, 0 failed.
+- Full suite before review: 924 passed.
+- Whole-branch review (fresh reviewer): no critical. Re-graded important by effect: a real password read as a
+  reference ("$Summer2024", ":admin2024") or a digest ("md5-Secret123") would drop its step and hide a leak (L3); now
+  only upper-case $NAME is a reference and a digest needs a hex or base64 body
+  (`test_real_passwords_are_not_taken_for_references_or_hashes`). Fixed with it: opening the page checked every
+  finished entities job's process (`test_finished_jobs_are_not_checked_for_life`), and a step's credential rows were
+  deduplicated by a list scan (now a set; no behaviour change, no test).

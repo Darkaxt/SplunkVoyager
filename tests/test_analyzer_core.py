@@ -286,7 +286,8 @@ class ApiTest(unittest.TestCase):
         self.assertEqual({a["name"] for a in inv["entities"]["analyzers"]}, set(got))
 
     def test_page_lists_analyzers(self):
-        html = self.client().get("/investigations/case").get_data(as_text=True)
+        with mock.patch.object(self.wb, "_spawn", lambda jd: None):  # opening it may queue the report (L6)
+            html = self.client().get("/investigations/case").get_data(as_text=True)
         self.assertNotIn('data-analyzer="incident"', html)
         self.assertNotIn('data-analyzer="auth"', html)
         self.assertIn('data-analyzer="count_test"', html)
