@@ -486,7 +486,7 @@ def impact(slug, action, jid=None, values=None, earliest=None, latest=None):
                          "longer until the value that stays is searched again (its authentication events stay).")
         lines.append("Getting them back means searching Splunk again. This cannot be undone.")
         if values is not None:
-            lines.append("The values: " + ", ".join(s["value"] for s in gone))
+            lines.append("The values: " + ", ".join(_page_seed(s, ed).get("label") or s["value"] for s in gone))
         return {"title": f"Remove {len(gone)} mapped value(s) and their results?", "type": "delete", "token": "delete",
                 "label": "Remove", "lines": lines}
     if action == "reset_range":
@@ -1051,7 +1051,7 @@ def _cred_step(d, bin_min=5, group="sourcetype"):
     them from the investigation's files."""
     try:
         build, common = _build_step(d, d.name, bin_min, group), _common_export_args(d)
-    except ValueError:
+    except (ValueError, TypeError, KeyError):         # no Splunk instance configured
         return None
     inv = _read(d / "investigation.json", {})
     ed = d / "entities"

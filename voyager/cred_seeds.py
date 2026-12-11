@@ -67,7 +67,7 @@ def pending(ed):
     gone = unmapped(ed)
     out = []
     for r in found(ed):
-        v = r.get("value") or ""
+        v = (r.get("value") or "").strip()            # as the search maps it
         if r.get("verdict") == creds.CLEAR and len(v) >= MIN_LEN and v not in have and tag(v) not in gone \
                 and v not in out:
             out.append(v)
@@ -123,7 +123,7 @@ def loop(ed, seeds, build, report, run=None):
         print(f"Round {rounds}: searching {len(todo)} password(s) found in clear: "
               + ", ".join(label(v) for v in todo), flush=True)
         for i, argv in enumerate((list(seeds) + ["--credentials"], build, report)):
-            rc = run(argv)
+            rc = run([sys.executable if a == "{python}" else a for a in argv])     # as the job runner does
             if rc:
                 return rc
             if i == 0 and set(todo) & set(pending(ed)):

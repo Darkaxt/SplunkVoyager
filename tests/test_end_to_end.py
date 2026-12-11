@@ -385,7 +385,11 @@ class EndToEndTest(unittest.TestCase):
             self.assertEqual(c.get(api + "/export", query_string={"status": 1}).get_json()["ready"], True)
             with c.get(api + "/export") as r:          # closed: an open download keeps the zip locked (Windows)
                 self.assertEqual(r.status_code, 200)
-            self.assertEqual([s["value"] for s in got["entities"]["seeds"]], ["203.0.113.7"])
+            seeds = got["entities"]["seeds"]
+            self.assertEqual(seeds[0]["value"], "203.0.113.7")
+            # Y1: the passwords the report found in clear were searched too; the page names them by tag only
+            self.assertTrue(seeds[1:])
+            self.assertTrue(all(s["credential"] and s["value"].startswith("cred-") for s in seeds[1:]))
             self.assertTrue((wb.inv_dir(inv["slug"]) / "entities" / "graph.html").is_file())   # inside the report (O1)
             # re-analyse the finished export (as after updating Payload Analyzer): no Splunk step
             rep = wb.inv_dir(inv["slug"]) / "network" / jn / "report.html"

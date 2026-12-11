@@ -61,6 +61,14 @@ class PendingTest(unittest.TestCase):
         cred_seeds.dismiss(self.ed, [CLEAR])
         self.assertEqual(cred_seeds.pending(self.ed), [])
 
+    def test_a_value_with_spaces_is_searched_as_the_search_maps_it(self):
+        # review of 13.3: the search maps the value stripped; pending kept the spaces, so the step never converged
+        from voyager import cred_seeds
+        write(self.ed / "credentials_found.json", found((f" {CLEAR} ", "in clear")))
+        self.assertEqual(cred_seeds.pending(self.ed), [CLEAR])
+        write(self.ed / "case.json", {"seeds": [{"value": CLEAR, "kind": "credential"}]})
+        self.assertEqual(cred_seeds.pending(self.ed), [])
+
     def test_no_report_yet_nothing_pending(self):
         from voyager import cred_seeds
         (self.ed / "credentials_found.json").unlink()
@@ -91,6 +99,15 @@ class LoopTest(unittest.TestCase):
         self.ed = Path(self.tmp.name) / "inv" / "entities"
         case_with(self.ed, [{"value": "203.0.113.9"}], found((CLEAR, "in clear"), (SHORT, "in clear")))
         self.calls = []
+
+    def test_the_steps_run_with_this_interpreter(self):
+        # 13.3 full suite: the job runner fills in "{python}" only on its own step, not on the commands given here
+        import sys
+        from voyager import cred_seeds
+        cred_seeds.loop(self.ed, ["{python}", "-m", "x", "seeds"], ["{python}", "-m", "x", "build"],
+                        ["{python}", "-m", "x", "report"], run=self.fake(report_adds=None))
+        self.assertTrue(self.calls)
+        self.assertEqual({c[0] for c in self.calls}, {sys.executable})
 
     def fake(self, add=True, report_adds=NEXT, fail=None):
         rounds = {"n": 0}
@@ -228,7 +245,10 @@ class WorkbenchTest(unittest.TestCase):
 
     def test_unmap_by_tag(self):
         from voyager import cred_seeds
-        self.assertIsNotNone(self.wb.impact("case", "delete_entities", values=[TAG]))
+        asked = self.wb.impact("case", "delete_entities", values=[TAG])
+        self.assertIsNotNone(asked)
+        self.assertNotIn(CLEAR, json.dumps(asked))                     # review of 13.3: the confirmation named it
+        self.assertIn(TAG, json.dumps(asked, ensure_ascii=False))
         self.wb.delete_entities("case", [TAG])
         case = json.loads((self.ed / "case.json").read_text())
         self.assertEqual([s["value"] for s in case["seeds"]], ["203.0.113.9"])

@@ -1228,7 +1228,12 @@ def main():
     t = sub.add_parser("status", help="show what the case holds")
     t.add_argument("case")
 
-    a = ap.parse_args()
+    a, rest = ap.parse_known_args()
+    if rest:              # "seeds ... -- VALUE": iocs takes none after the options, so values after "--" come back here
+        if a.cmd == "seeds" and rest[0] == "--":
+            a.iocs = list(a.iocs) + rest[1:]
+        else:
+            ap.error("unrecognized arguments: " + " ".join(rest))
     {"seed": cmd_seed, "seeds": cmd_seeds, "build": cmd_build, "status": cmd_status}[a.cmd](a)
 
 
