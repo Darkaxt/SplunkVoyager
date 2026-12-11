@@ -796,7 +796,7 @@ of the active stage is in `docs/plans/`.
 | 11.3 | COMPLETE (2026-12-11) | J1-J5, U1 | 0 | 0 | **Release 12**; see "Release 12 evidence" below |
 | 11.4 | COMPLETE (2026-12-11) | K1-K5, U1 | 0 | 0 | **Release 13**; see "Release 13 evidence" below |
 | 11.5 | COMPLETE (2026-12-11) | L1-L6, U1 | 0 | 0 | **Release 13.1**; see "Release 13.1 evidence" below |
-| 11.6 | ACTIVE (2026-12-11): source ready for validation, full suite and review pending | O1-O4, U1 | | | |
+| 11.6 | COMPLETE (2026-12-11) | O1-O4, U1 | 0 | 0 | **Release 13.2**; see "Release 13.2 evidence" below |
 | 12 | PLANNED | | | | L6 windows and directory detections and L7, once the family facts show in the field |
 
 ### Stage 1 evidence (2026-12-08)
@@ -2171,6 +2171,13 @@ Ruling: "Redraw graph and report" replaces the "Rebuild graph" job title. Cost i
   Ruling: the Entities sheet is copied from the graph's own workbook (graph_entities.xlsx, or an older
   investigation's CSV), streamed, long values whole; the graph step is not changed. Cost if wrong: an investigation
   whose graph has not been rebuilt since the list was written shows that list.
+- Full suite on 6d259c1: 938 passed, 2081 subtests, 0 failed.
+- Fresh whole-branch review: no critical. Important, fixed RED to GREEN (`test_memory_flat_over_rows`: 16 MB peak
+  over 200,000 rows before): the workbook reader kept every row read attached to the parsed tree; each row is now
+  removed once read. Minor fixed with it (`test_damaged_entity_list_leaves_the_sheet_empty`): a damaged entity list
+  (an XML parse error) left the report job failing; the Entities sheet is left empty and the reason printed.
+  Deferred minors: the reader holds the Long values pieces of the workbook it reads (bounded by the over-long
+  cells); the graph page is held while the report is written (a few copies of a page that is already bounded).
 - Full suite before review: 924 passed.
 - Whole-branch review (fresh reviewer): no critical. Re-graded important by effect: a real password read as a
   reference ("$Summer2024", ":admin2024") or a digest ("md5-Secret123") would drop its step and hide a leak (L3); now

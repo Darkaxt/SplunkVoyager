@@ -1394,7 +1394,7 @@ def _entity_rows(ed, xlsx):
         try:
             rows = xlsx.read_rows(book, "Entities")
             head = next(rows, None)
-        except (OSError, ValueError, KeyError, zipfile.BadZipFile) as e:
+        except (OSError, ValueError, KeyError, SyntaxError, zipfile.BadZipFile) as e:   # SyntaxError: ParseError
             print(f"the graph's entity list cannot be read ({e}); the Entities sheet is left empty", file=sys.stderr)
             return iter(())
         return itertools.chain([head], rows) if head is not None else iter(())

@@ -307,7 +307,12 @@ def _stream_sheet(z, idx):
     """The rows of worksheet idx of a Voyager workbook as stored (escaped text, typed numbers), one at a time."""
     from xml.etree.ElementTree import iterparse
     with z.open(f"xl/worksheets/sheet{idx}.xml") as fh:
-        for _, el in iterparse(fh):
+        parent = None
+        for ev, el in iterparse(fh, events=("start", "end")):
+            if ev == "start":
+                if el.tag == _NS + "sheetData":
+                    parent = el                 # each row read is removed from it, so memory stays flat
+                continue
             if el.tag != _NS + "row":
                 continue
             row = []
@@ -329,6 +334,8 @@ def _stream_sheet(z, idx):
                     else:
                         row.append(int(v) if re.fullmatch(r"-?\d+", v) else float(v))
             el.clear()
+            if parent is not None:
+                parent.remove(el)
             yield row
 
 

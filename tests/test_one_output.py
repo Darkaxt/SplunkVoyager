@@ -180,6 +180,29 @@ class ReadRowsTest(unittest.TestCase):
             xlsx.write_xlsx(p, [("S", ["h"], [[i] for i in range(5)])])
             self.assertEqual(list(xlsx.read_rows(p, "S")), [["h"], [0], [1], [2], [3], [4]])
 
+    def test_memory_flat_over_rows(self):
+        # review of 13.2: rows read stayed attached to the parsed tree, so memory grew with the sheet
+        import tracemalloc
+        with tempfile.TemporaryDirectory() as t:
+            p = Path(t) / "b.xlsx"
+            xlsx.write_xlsx(p, [("S", ["a", "b"], ([i, "v"] for i in range(200_000)))])
+            tracemalloc.start()
+            n = sum(1 for _ in xlsx.read_rows(p, "S"))
+            peak = tracemalloc.get_traced_memory()[1]
+            tracemalloc.stop()
+        self.assertEqual(n, 200_001)
+        self.assertLess(peak, 8 << 20)
+
+    def test_damaged_entity_list_leaves_the_sheet_empty(self):
+        # review of 13.2: a damaged graph_entities.xlsx must not sink the report
+        from voyager.analyzers import incident
+        with tempfile.TemporaryDirectory() as t:
+            ed_ = Path(t)
+            with zipfile.ZipFile(ed_ / "graph_entities.xlsx", "w") as z:
+                z.writestr("xl/workbook.xml", '<sheets><sheet name="Entities" sheetId="1"/></sheets>')
+                z.writestr("xl/worksheets/sheet1.xml", "<worksheet><sheetData><row")
+            self.assertEqual(list(incident._entity_rows(ed_, xlsx)), [])
+
     def test_missing_sheet_is_empty(self):
         with tempfile.TemporaryDirectory() as t:
             p = Path(t) / "b.xlsx"
