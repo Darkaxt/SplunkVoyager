@@ -268,13 +268,15 @@ class ApiTest(unittest.TestCase):
 
     def test_list(self):
         got = {a["name"]: a for a in self.client().get("/api/inv/case/analyzers").get_json()["analyzers"]}
-        self.assertEqual(got["auth"]["title"], "Authentication analysis")
-        self.assertFalse(got["auth"]["broken"])
-        outs = {o["file"]: o["href"] for o in got["auth"]["outputs"]}
+        # Release 12 (J1): the auth and anomalies analyzers collect for the incident report, which tells them
+        # with no button; auth's earlier report here stays linked, anomalies left no files and is not listed
+        self.assertFalse(got["auth"]["listed"])
+        self.assertTrue(got["incident"]["listed"])
+        self.assertNotIn("anomalies", got)
+        self.assertEqual(got["incident"]["title"], "Incident report")
         self.assertEqual({o["file"]: o["label"] for o in got["count_test"]["outputs"]},
                          {"count_test.json": "Count (test): count_test.json"})
-        self.assertEqual(outs["auth_report.html"], "entities/auth_report.html")
-        self.assertIs(outs["auth_events.xlsx"], False)
+        self.assertIs({o["file"]: o["href"] for o in got["incident"]["outputs"]}["incident_events.xlsx"], False)
         self.assertFalse(got["count_test"]["broken"])
         self.assertTrue(got["bad_import"]["broken"])
         self.assertIn("nope", got["bad_import"]["error"])
@@ -283,7 +285,8 @@ class ApiTest(unittest.TestCase):
 
     def test_page_lists_analyzers(self):
         html = self.client().get("/investigations/case").get_data(as_text=True)
-        self.assertIn('data-analyzer="auth"', html)
+        self.assertIn('data-analyzer="incident"', html)
+        self.assertNotIn('data-analyzer="auth"', html)
         self.assertIn('data-analyzer="count_test"', html)
         self.assertIn("bad_import", html)
 

@@ -44,6 +44,7 @@ def facts_of(events):
 class Auth(Analyzer):
     name = "auth"
     title = "Authentication analysis"
+    listed = False          # Release 12: its logons are told in the incident report (J1); it still collects
     sourcetypes = SUBSTRINGS
     outputs = ("auth_report.html", "auth_events.xlsx", "auth_facts.json")
     labels = {"auth_report.html": "Open auth report", "auth_events.xlsx": "Auth events (Excel)",

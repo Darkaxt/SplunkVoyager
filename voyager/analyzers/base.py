@@ -22,6 +22,7 @@ class Analyzer:
     outputs = ()            # the file names analyze() writes in out_dir
     description = ""        # one line for the entity mapper's button
     labels = {}             # {output file: its link text}; "<title>: <file>" otherwise
+    listed = True           # offered in the entity mapper; False: collects at pull time for another analyzer
 
     broken = False
 

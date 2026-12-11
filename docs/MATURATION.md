@@ -613,6 +613,40 @@ date and the entry point, a timeline in kill-chain order, "most likely led to" b
 upload via the external address, the decoded SQL payload, a masked credential, no unmasked secret, the same steps in
 the Markdown; full suite green.
 
+### J: one report, built on the timeline (owner, 2026-12-11)
+
+Owner: "combining all 3 reports into a single one" (the anomalies, authentication and incident reports), and "make
+it focus on the timeline and explain what can be found in the spike. We could also highlight what the report
+considers anomalus activities (spikes and loads)".
+- **J1** The entity mapper offers one report: the `incident` analyzer ("Incident report"). The `anomalies` and `auth`
+  analyzers keep collecting at pull time (the incident report and the attack map read their tables) but are no
+  longer listed as reports of their own (`listed = False`); their earlier files stay where they are.
+- **J2** The incident report carries what the three reports told: the attack steps and evidence (I1-I6), every
+  anomaly detection, and the logons. One workbook, `incident_events.xlsx`, holds every finding, every matched event,
+  every logon event and every value of every anomalous window (nothing capped, N); `incident_facts.json` holds the
+  facts of both analyzers for the shared graph.
+- **J3** The timeline is the spine: one table, in time order, of every attack step and every anomalous window (new
+  source, back after a silence, busy window, event spike, volume spike), each row marked as an attack step or as
+  anomalous activity, with why it is anomalous in a few words (the peak against the median hour, the silence, the
+  share of active hours).
+- **J4** Anomalous activity has a section of its own: for each anomalous window, what it holds. Its events and
+  their source; the values (address, account, host, domain, URL, email) that drive it, a driver being a value with
+  at least 10 events in the window at a rate per hour at least 3 times its rate per active hour outside it in the
+  same source (a value never seen outside it counts with any rate); how many other values were in it and how many
+  of them were first seen there (every one listed in the workbook); and the attack steps and logons that fall in
+  it. The investigated values are not drivers (they are in every event).
+- **J5** Logons: the summary says how many logons succeeded and failed, of how many accounts from how many sources,
+  which accounts were locked, and which account logged on after failed attempts (when, from where, after how many).
+  Two kinds of attack step come from the logons: "Password guessing" (credential access, T1110), a source with at
+  least 10 failed logons within 10 minutes; and "Logon after failed attempts" (initial access, T1078), an account's
+  first success after its failures. A Logons section lists every account with its results, sources and those times.
+*Accept:* an invented case with an event spike driven by one new address among steady traffic, a source with 12
+failed logons in 5 minutes then a success for the same account, and a SQL injection step: the entities page lists
+only the incident report; the timeline shows the spike marked as anomalous activity and the two logon steps in
+time order with the SQL injection; the spike's section names the new address as its driver and the steps inside
+it; the summary names the account that logged on after failures; the workbook holds the spike's every value; the
+Markdown says the same; full suite green.
+
 ## Staged plan
 
 One ACTIVE stage at a time. Full suite at each stage's closure, plus a review agent over the stage diff.
@@ -637,6 +671,7 @@ One ACTIVE stage at a time. Full suite at each stage's closure, plus a review ag
 | 11 | The entity mapper reports anomalies; resizable, polished graph (owner, 2026-12-09) | E1-E9, L6 (http injection and command payloads), U1 | **Release 9** |
 | 11.1 | Investigations report back: digest issues and the feedback-autoupgrade loop (owner, 2026-12-10) | F1-F7, U1 | **Release 10** |
 | 11.2 | The incident report, from the forest to the trees (owner, 2026-12-10) | I1-I6 | **Release 11** |
+| 11.3 | One report, built on the timeline (owner, 2026-12-11) | J1-J5, U1 | **Release 12** |
 | 12 | Family detections and the chain view | L6 (the rest), L7, U1 | |
 
 Order (owner, 2026-12-08): the canvas and the source reporting come first. Then (D6, 2026-12-09) stage 4.3,
@@ -667,6 +702,7 @@ of the active stage is in `docs/plans/`.
 | 11 | COMPLETE (2026-12-09) | E1-E9, L6 (http injection and command payloads), U1 | 0 | 0 | **Release 9**; see "Stage 11 evidence" below |
 | 11.1 | COMPLETE (2026-12-10) | F1-F7, U1 | 0 | 0 | **Release 10**; see "Stage 11.1 evidence" below (Stage 10.2 stays BLOCKED on V7) |
 | 11.2 | DONE (2026-12-10) | I1-I6 | 0 | 0 | **Release 11**; full suite 793 passed, 1983 subtests, 0 failed; see "Stage 11.2 evidence" below |
+| 11.3 | COMPLETE (2026-12-11) | J1-J5, U1 | 0 | 0 | **Release 12**; see "Release 12 evidence" below |
 | 12 | PLANNED | | | | L6 windows and directory detections and L7, once the family facts show in the field |
 
 ### Stage 1 evidence (2026-12-08)
@@ -1933,3 +1969,21 @@ resources) read 0% by every family, though the Splunk-side signature selected it
 - `test_security_findings_in_the_ocsf_schema` (RED: not recognised, no component or message; GREEN).
 Ruling: only a record with class_uid and severity_id takes the OCSF severity as its level; elsewhere severity words
 stay no log level. Cost if wrong: an OCSF class whose severity means something else reads with a log level.
+
+### Release 12 evidence (2026-12-11)
+
+Stage 11.3 (J1-J5). `tests/test_one_report.py` holds the Accept case (an event spike driven by one new address among
+steady traffic, 12 failed logons in 5 minutes then a success, a SQL injection step); each test was seen failing before
+its part was built. Older tests changed where the report changed: "Context" became "Anomalous activity", the incident
+analyzer lists four outputs, and the auth and anomalies analyzers are not offered.
+Ruling: a volume spike stays an attack step (exfiltration) and also gets an Anomalous activity block and a "why
+anomalous" cell. Cost if wrong: it is told twice, as a step and as a window.
+Ruling: an unlisted analyzer (J1) is still in the analyzer list, with listed false and no button, when an earlier run
+left its files, so they stay linked (auto-update must not break stored investigations). Cost if wrong: an old file
+shown beside the new report.
+Ruling: logon events carry no index, so the logon steps' source reads "logons · <sourcetypes>". Cost if wrong: none
+beyond the label.
+Ruling: steps "inside" a window are those whose start falls in it, whatever their source. Cost if wrong: a long window
+(a new source's first day) lists unrelated steps; they are still in time order in the timeline.
+Ruling: a host value can be a driver by the definition (J4). Cost if wrong: the window's own host is named among its
+drivers.

@@ -100,7 +100,7 @@
       <div class="actions">
         <button class="primary" id="em-run">Search and map</button>
         <button id="em-rebuild" {% if not inv.entities.seeds %}disabled{% endif %}>Rebuild graph</button>
-        <span id="em-analyzers">{% for a in inv.entities.analyzers %}{% if a.broken %}<span class="pill" title="This analyzer cannot load: {{ a.error }}">{{ a.name }}: cannot load</span>{% else %}<button data-analyzer="{{ a.name }}" {% if not inv.entities.seeds %}disabled{% endif %} title="{{ a.description }}">{{ a.title }}</button>{% endif %}{% endfor %}</span>
+        <span id="em-analyzers">{% for a in inv.entities.analyzers %}{% if a.listed is sameas false %}{% elif a.broken %}<span class="pill" title="This analyzer cannot load: {{ a.error }}">{{ a.name }}: cannot load</span>{% else %}<button data-analyzer="{{ a.name }}" {% if not inv.entities.seeds %}disabled{% endif %} title="{{ a.description }}">{{ a.title }}</button>{% endif %}{% endfor %}</span>
         <button id="em-structure" {% if not inv.entities.seeds %}disabled{% endif %} title="Profile the raw logs this investigation already holds into anonymised, shape-only reports per sourcetype. No Splunk search runs and nothing is sent: the reports wait on the Sources page">Analyse log structure</button>
         <button id="em-clear" class="danger" {% if not inv.entities.seeds %}disabled{% endif %} title="Remove every mapped value with its Splunk results, the graph and the analyzers' outputs">Remove all</button>
         <span class="err" id="em-err"></span>
