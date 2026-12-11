@@ -771,7 +771,7 @@ of the active stage is in `docs/plans/`.
 | 11.2 | DONE (2026-12-10) | I1-I6 | 0 | 0 | **Release 11**; full suite 793 passed, 1983 subtests, 0 failed; see "Stage 11.2 evidence" below |
 | 11.3 | COMPLETE (2026-12-11) | J1-J5, U1 | 0 | 0 | **Release 12**; see "Release 12 evidence" below |
 | 11.4 | COMPLETE (2026-12-11) | K1-K5, U1 | 0 | 0 | **Release 13**; see "Release 13 evidence" below |
-| 11.5 | ACTIVE (2026-12-11): source ready for validation, full suite and review pending | L1-L6, U1 | | | |
+| 11.5 | COMPLETE (2026-12-11) | L1-L6, U1 | 0 | 0 | **Release 13.1**; see "Release 13.1 evidence" below |
 | 12 | PLANNED | | | | L6 windows and directory detections and L7, once the family facts show in the field |
 
 ### Stage 1 evidence (2026-12-08)
@@ -2124,6 +2124,11 @@ Ruling: "Redraw graph and report" replaces the "Rebuild graph" job title. Cost i
   Ruling: a user field whose whole value is a hash ("username":"hmac-sha256:...") is a hashed account name, not a
   credential; it is not listed. Cost if wrong: a hashed user value is missing from the section.
   Ruling: the report format is a number of its own (REPORT_VERSION), not the app version (owner, on the CPU cost).
+- Fresh whole-branch review: no critical. Re-graded important by effect and fixed RED to GREEN: a real password
+  read as a placeholder ("$Summer2024") or a digest ("md5-Secret123") would drop its step and hide a leak (only
+  upper-case $NAME is a reference; a digest needs a hex or base64 body); finished jobs no longer checked for life on
+  every page open; a step's value list deduplicated with a set.
+- Full suite on the reviewed branch: 926 passed, 2081 subtests, 0 failed.
 - Full suite before review: 924 passed.
 - Whole-branch review (fresh reviewer): no critical. Re-graded important by effect: a real password read as a
   reference ("$Summer2024", ":admin2024") or a digest ("md5-Secret123") would drop its step and hide a leak (L3); now
