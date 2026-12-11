@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+from urllib.parse import urlencode
 
 from voyager.families.base import Family, unwrap
 from voyager.families.base import cached_token as token
@@ -92,7 +93,7 @@ class Http(Family):
         '\\s[A-Z][A-Z_]+/[1-5]\\d\\d\\s+\\d+\\s+(?:GET|POST|PUT|DELETE|HEAD|OPTIONS|PATCH|CONNECT|PROPFIND|TRACE)\\s',
         '(?i)[\\"\']?\\b(?:cs[_-])?(?:http_|request_|request)?method[\\"\']?\\s*[=:]\\s*[\\"\']?(?:GET|POST|PUT|DELETE|HEAD|OPTIONS|PATCH|CONNECT|PROPFIND|TRACE)\\b',
     )
-    version = 2
+    version = 3                 # 3: an application's request record (path; params as key/value pairs)
     fields = ("time", "client_ip", "user", "method", "host", "uri", "query", "status", "bytes_in", "bytes_out",
               "user_agent", "referrer", "action")
     text_labels = frozenset({"IIS fields", "request line", "combined log", "squid native", "tabular access",
@@ -105,7 +106,7 @@ class Http(Family):
         "method": ["method", "http_method", "cs_method", "request_method", "http.request.method", "requestMethod"],
         "host": ["r_host", "cs_host", "http_host", "server_name", "host", "url.domain", "dest_host", "hostname", "hh"],
         "uri": ["uri", "url", "cs_uri_stem", "uri_path", "request_uri", "url.original", "url.path", "requestUri",
-                "r_path"],
+                "r_path", "path"],
         "query": ["uri_query", "cs_uri_query", "query", "query_string", "url.query"],
         "status": ["status", "sc_status", "http_status", "status_code", "response_code", "responseStatus",
                    "http.response.status_code"],
@@ -119,13 +120,19 @@ class Http(Family):
 
     def parse(self, raw, fmt, pairs):
         f, src, unmapped = super().parse(raw, fmt, pairs)
-        if "uri" not in f and (payload := unwrap(raw, fmt, pairs))[1] == "json":
+        if ("uri" not in f or ("query" not in f and '"params"' in raw)) and (payload := unwrap(raw, fmt, pairs))[1] == "json":
+            kv = []                     # an application's request parameters, [{"key": k, "value": v}]
             for k, v in payload[2]:
-                if k == "request" and isinstance(v, str) and (r := _REQ.fullmatch(v)):
+                if k == "request" and "uri" not in f and isinstance(v, str) and (r := _REQ.fullmatch(v)):
                     for label, canon, value in _request("request line", *r.groups()):
                         if canon not in f:
                             f[canon], src[canon] = value, f"text: {label}"
-                    break
+                elif k == "params[].key":
+                    kv.append([str(v), ""])
+                elif k == "params[].value" and kv:
+                    kv[-1][1] = str(v)
+            if kv and "query" not in f:
+                f["query"], src["query"] = urlencode([tuple(x) for x in kv]), "params"
         return f, src, unmapped
 
     def text_fields(self, raw, fmt):
