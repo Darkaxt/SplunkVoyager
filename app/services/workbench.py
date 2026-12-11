@@ -1531,8 +1531,8 @@ def refresh_report(slug):
         job = _read(jd / "job.json", {}) or {}
         if (job.get("meta") or {}).get("report") == incident.REPORT_VERSION:
             return None
-        if job.get("lock") == "entities" and job_status(d, jd.name, tail=0)["status"] in ("queued", "running",
-                                                                                          "waiting"):
+        if job.get("lock") == "entities" and job.get("status") in ("queued", "running", "waiting") and \
+                job_status(d, jd.name, tail=0)["status"] in ("queued", "running", "waiting"):
             return None
     return _report_job(d, meta={"report": incident.REPORT_VERSION})
 

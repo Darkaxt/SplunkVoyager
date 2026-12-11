@@ -273,10 +273,13 @@ def build(res, seeds):
 
     for f in res["findings"]:
         payloads, events, ents, hosts, sigs = {}, [], {}, set(), {}
-        mine = []
+        mine, mine_ids = [], set()              # a set beside the list: thousands of values in one step (review)
         for c in f.get("creds") or []:           # a network run's credentials, with their values (L4)
-            mine.append(register(c, f, "url", c.get("hosts"), (c.get("t0"), c.get("t1")), run=f.get("map"),
-                                 events=int(c.get("events") or 0)))
+            r = register(c, f, "url", c.get("hosts"), (c.get("t0"), c.get("t1")), run=f.get("map"),
+                         events=int(c.get("events") or 0))
+            if id(r) not in mine_ids:
+                mine_ids.add(id(r))
+                mine.append(r)
         for i in f.get("hits") or []:
             h = hits[i]
             text = mask(rules._text(str(h["raw"] or "")))
@@ -293,7 +296,8 @@ def build(res, seeds):
                 p = isolate(str(h["raw"] or ""), f["rule"])
             for c in cr.collect(rules._text(str(h["raw"] or ""))):
                 r = register(c, f, _channel(p[1]) if f["rule"] != "ids.alert" else "log", h["host"], h["t"], hit=i)
-                if r not in mine:
+                if id(r) not in mine_ids:
+                    mine_ids.add(id(r))
                     mine.append(r)
             slot = payloads.get(p)
             if slot is None:

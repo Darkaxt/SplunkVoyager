@@ -14,16 +14,17 @@ CLEAR, HASHED, REDACTED, PLACEHOLDER, KEY_ID, PRIVATE_KEY = (
     "in clear", "hashed", "redacted", "placeholder", "key ID", "private key")
 
 _HASH = (
+    # the body a digest is written as: hex, or base64 (a short or mixed word after "md5-" is a password)
     (re.compile(r"(?i)^(?:hmac-)?(?:md5|sha-?1|sha-?224|sha-?256|sha-?384|sha-?512|sha3-\d+|blake2\w*)[:$=-]"
-                r"[A-Za-z0-9+/=._$-]{8,}$"), "an algorithm-prefixed digest"),
+                r"(?:[0-9a-f]{16,}|[A-Za-z0-9+/]{20,}={0,2})$"), "an algorithm-prefixed digest"),
     (re.compile(r"^\$(?:1|2[abxy]?|5|6|y|7|gy|argon2(?:id|i|d)|pbkdf2[\w-]*|scrypt|sha1|md5)\$"), "a crypt string"),
     (re.compile(r"(?i)^\{(?:SSHA\d*|SHA\d*|SMD5|MD5|CRYPT|PBKDF2[^}]*|ARGON2)\}\S+$"), "an LDAP-style hashed value"),
 )
-_REDACTED = (re.compile(r"^[*•#xX]+$"), "only mask characters")
+_REDACTED = (re.compile(r"^(?:\*+|•+|#+|x{3,}|X{3,})$"), "only mask characters")
 _REDACT_WORD = (re.compile(r"(?i)^[\[<(]?(?:redacted|masked|hidden|removed|filtered|obfuscated|sanitized|censored"
                            r"|protected|not ?shown)[\]>)]?$"), "a redaction word")
-_PLACEHOLDERS = re.compile(r"^(?:\$\{[^}]+\}|\$[A-Za-z_]\w*|%[A-Za-z_]\w*%|\{\{[^}]*\}\}|%[sd]|<[A-Za-z_][\w-]*>"
-                           r"|\?|:[A-Za-z_]\w*)$")
+_PLACEHOLDERS = re.compile(r"^(?:\$\{[^}]+\}|\$[A-Z_][A-Z0-9_]*|%[A-Za-z_]\w*%|\{\{[^}]*\}\}|%[sd]"
+                           r"|<[A-Za-z_][\w-]*>|\?)$")
 _KEYID = re.compile(r"^(?:AKIA|ASIA)[0-9A-Z]{16}$")
 
 

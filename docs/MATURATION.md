@@ -2124,3 +2124,10 @@ Ruling: "Redraw graph and report" replaces the "Rebuild graph" job title. Cost i
   Ruling: a user field whose whole value is a hash ("username":"hmac-sha256:...") is a hashed account name, not a
   credential; it is not listed. Cost if wrong: a hashed user value is missing from the section.
   Ruling: the report format is a number of its own (REPORT_VERSION), not the app version (owner, on the CPU cost).
+- Full suite before review: 924 passed.
+- Whole-branch review (fresh reviewer): no critical. Re-graded important by effect: a real password read as a
+  reference ("$Summer2024", ":admin2024") or a digest ("md5-Secret123") would drop its step and hide a leak (L3); now
+  only upper-case $NAME is a reference and a digest needs a hex or base64 body
+  (`test_real_passwords_are_not_taken_for_references_or_hashes`). Fixed with it: opening the page checked every
+  finished entities job's process (`test_finished_jobs_are_not_checked_for_life`), and a step's credential rows were
+  deduplicated by a list scan (now a set; no behaviour change, no test).

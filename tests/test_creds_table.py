@@ -62,6 +62,16 @@ class VerdictTest(unittest.TestCase):
                 self.assertEqual(verdict, want)
                 self.assertTrue(why)
 
+    def test_real_passwords_are_not_taken_for_references_or_hashes(self):
+        # review of 13.1: "$Summer2024" read as a variable and "md5-Secret123" as a digest would hide a leak (L3)
+        from voyager.analyzers.incident import creds
+        for value in ("$Summer2024", "md5-Secret123", ":admin2024", "xX#x9"):
+            with self.subTest(value):
+                self.assertEqual(creds.verdict(value)[0], "in clear")
+        for value, want in (("$DB_PASS", "placeholder"), ("sha256:" + "ab" * 32, "hashed"), ("xxxx", "redacted")):
+            with self.subTest(value):
+                self.assertEqual(creds.verdict(value)[0], want)
+
     def test_shape(self):
         from voyager.analyzers.incident import creds
         self.assertEqual(creds.shape(CLEAR), "10 characters: lower, upper, digits, symbols")
@@ -225,6 +235,15 @@ class SelfUpdatingReportTest(unittest.TestCase):
             incident.render_html("Case", res, incident.build(res, set())), encoding="utf-8")
         self.assertIsNone(self.wb.refresh_report("case"))
         self.assertEqual(self.jobs(), [])
+
+    def test_finished_jobs_are_not_checked_for_life(self):
+        # review of 13.1: every page open checked every finished entities job's process
+        from unittest import mock
+        jd = self.d / "jobs" / "entities-old"
+        jd.mkdir()
+        (jd / "job.json").write_text(json.dumps({"id": "entities-old", "status": "done", "lock": "entities"}))
+        with mock.patch.object(self.wb, "job_status", side_effect=AssertionError("checked a finished job")):
+            self.assertIsNotNone(self.wb.refresh_report("case"))
 
     def test_nothing_to_tell_nothing_queued(self):
         (self.d / "entities" / "case.json").write_text(json.dumps({"seeds": []}))
