@@ -49,6 +49,16 @@ class AppTest(unittest.TestCase):
             dict(time="2026-12-09T10:00:02Z", level="WARNING", thread="41", message="Storage low"),
         ])
 
+    def test_logback_style_json_keys(self):
+        # field shapes, 2026-12-11: time, message, component and user under other common key names went unread
+        got = self.parse('{"timestamp_iso":"2026-12-09T10:00:00Z","formattedMessage":"Order 7 saved","level":"INFO",'
+                         '"threadName":"http-nio-1","loggerName":"example.orders.Service",'
+                         '"mdc":{"requestIdentifier":"r-1","userIdentifier":"asmith"}}')
+        self.assertEqual((got.get("time"), got.get("message"), got.get("component"), got.get("user")),
+                         ("2026-12-09T10:00:00Z", "Order 7 saved", "example.orders.Service", "asmith"))
+        got = self.parse('{"ts":"2026-12-09T10:00:01Z","level":"WARN","logger_name":"example.jobs","message":"Slow"}')
+        self.assertEqual(got.get("time"), "2026-12-09T10:00:01Z")
+
     def test_stack_trace_keeps_message_and_class(self):
         self.check_fixture("app_stack.log", [
             dict(time="2026-12-09 10:00:00,123", level="ERROR", thread="worker-7", component="com.example.Cache",

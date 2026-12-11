@@ -164,16 +164,17 @@ class App(Family):
         '(?i)\\w*(?:event|operation|action|category)(?:_?type|_?name)?\\"\\s*:\\s*\\"[A-Za-z][\\w.-]*\\".*\\"\\w*(?:client|remote|source|src)\\w*\\"\\s*:\\s*\\"[0-9a-f:]',
         '(?i)\\"\\w*(?:client|remote|source|src)\\w*\\"\\s*:\\s*\\"[0-9a-f:].*\\w*(?:event|operation|action|category)(?:_?type|_?name)?\\"\\s*:\\s*\\"[A-Za-z]',
     )
-    version = 5                 # 5: findings in the OCSF schema
+    version = 6                 # 5: findings in the OCSF schema; 6: logback-style key names
     fields = ("time", "level", "thread", "component", "message", "user", "client_ip", "url", "session", "error",
               "action", "object")
     aliases = {
-        "time": ("time", "timestamp", "@timestamp", "@t", "msg@time", "event@timestamp"),
+        "time": ("time", "timestamp", "@timestamp", "@t", "msg@time", "event@timestamp", "ts", "timestamp_iso"),
         "level": ("level", "levelname", "severity", "log.level", "@l", "msg@level", "event@level"),
         "thread": ("thread", "thread_id", "threadid", "thread_name", "threadname", "msg@pid", "event@thread"),
-        "component": ("logger", "logger_name", "component", "sourcecontext", "log.logger", "event@logger"),
-        "message": ("message", "msg", "@m", "renderedmessage", "msg.txt"),
-        "user": ("user", "username", "user_name", "user.name"),
+        "component": ("logger", "logger_name", "loggername", "component", "sourcecontext", "log.logger",
+                      "event@logger"),
+        "message": ("message", "msg", "@m", "renderedmessage", "formattedmessage", "msg.txt"),
+        "user": ("user", "username", "user_name", "user.name", "useridentifier", "mdc.useridentifier"),
         "client_ip": ("ip", "client_ip", "clientip", "client.ip", "remote_addr", "remote_address"),
         "url": ("url", "url.original", "request_uri"),
         "session": ("session", "session_id", "sessionid", "session.id"),

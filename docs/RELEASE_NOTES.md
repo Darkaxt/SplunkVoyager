@@ -1,5 +1,11 @@
 # Release notes
 
+## Release 14.1 (2026-12-11): application logs with other key names
+
+- Application logs that name the time `ts` or `timestamp_iso`, the message `formattedMessage`, the logger
+  `loggerName` and the user `userIdentifier` (also under `mdc`) are read: their events get a time, a message, a
+  component and a user. Sources are profiled again with the new parser version.
+
 ## Release 14 (2026-12-11): forest to tree, one scenario
 
 - **What happened** opens the report: the changes in the key entities' logs (sources never seen before, spikes) in
