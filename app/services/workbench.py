@@ -1481,11 +1481,6 @@ def refresh_report(slug):
     d = inv_dir(slug)
     if not _has_report_input(d):
         return None
-    # Release 14.2 (owner, 2026-12-11): what earlier releases mapped on their own (network entities the report
-    # expanded to, tokens taken for passwords) is unmapped once, with its results; the graph and report follow
-    gone = cred_seeds.auto_added(d / "entities")
-    if gone and not _entities_busy(d):
-        return delete_entities(slug, [v for _, v in gone])
     current = False
     try:
         with open(d / "entities" / "incident_report.html", encoding="utf-8", errors="replace") as fh:
@@ -1493,6 +1488,10 @@ def refresh_report(slug):
         current = bool(m and int(m.group(1)) >= incident.REPORT_VERSION)
     except FileNotFoundError:
         pass
+    # Release 14.2 / 16.0.1: unmap auto-added seeds no longer considered valid passwords (or dropped by a current report)
+    gone = cred_seeds.auto_added(d / "entities", prune_stale=current)
+    if gone and not _entities_busy(d):
+        return delete_entities(slug, [v for _, v in gone])
     # Y1: a password in clear not searched yet (a network run found it, or a search stopped) is searched once
     pend = sorted(cred_seeds.tag(v) for v in cred_seeds.pending_all(d / "entities"))
     if current and (not pend or _cred_step(d) is None):

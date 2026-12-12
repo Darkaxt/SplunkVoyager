@@ -93,3 +93,23 @@ class OpeningTest(unittest.TestCase):
         seeds = self.wb.get_investigation("case")["entities"]["seeds"]
         cred = next(s for s in seeds if s.get("credential"))
         self.assertEqual(cred["label"], "password of jdoe (K2)")
+
+    def test_garbage_credential_seeds_and_bad_accounts_are_cleaned_up(self):
+        """Issue #1: previously auto-mapped backslash/escape garbage seeds are unmapped automatically,
+        and dirty account names in old credentials_found.json are cleaned in labels."""
+        from voyager import cred_seeds
+        write(self.ed / "case.json", {"seeds": [
+            {"value": "jdoe", "slug": "01_jdoe"},
+            {"value": PASSWORD, "kind": "credential", "slug": "02_cred-ok"},
+            {"value": r"\\\\\\\",", "kind": "credential", "slug": "03_cred-bs"},
+            {"value": r"foo\r\nx-forwarded-port", "kind": "credential", "slug": "04_cred-crlf"},
+            {"value": "bad`pass", "kind": "credential", "slug": "05_cred-bt"},
+        ]})
+        write(self.ed / "credentials_found.json", [
+            {"ref": "K19", "value": PASSWORD, "verdict": "in clear", "shape": "x",
+             "account": r"console\r\nx-forwarded-port"},
+        ])
+        self.assertEqual(cred_seeds.label(PASSWORD, self.ed), "password of console (K19)")
+        self.wb.refresh_report("case")
+        case = json.loads((self.ed / "case.json").read_text())
+        self.assertEqual([s["value"] for s in case["seeds"]], ["jdoe", PASSWORD])

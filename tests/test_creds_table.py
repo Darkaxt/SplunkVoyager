@@ -91,6 +91,32 @@ class VerdictTest(unittest.TestCase):
         self.assertFalse([c for c in got if c["account"].lower().startswith("hmac")])
         self.assertTrue(all(creds.verdict(c["value"])[0] != "in clear" for c in got))
 
+    def test_escaped_json_headers_backticks_and_backslashes_are_rejected(self):
+        """Issue #1 regression: escaped HTTP headers (console\\r\\nx-forwarded-port), backtick keywords (pass`),
+        and multi-escaped JSON backslashes (\\\\\\\\\\\\\\) must never become accounts or clear-text passwords."""
+        from voyager.analyzers.incident import creds
+        # 1. JSON-escaped HTTP headers: user: console\r\nx-forwarded-port: 443
+        raw_hdr = r'{"headers":"user: console\r\nx-forwarded-port:443\r\npassword: MyRealPass1\r\nx-other:foo"}'
+        got_hdr = creds.collect(raw_hdr)
+        self.assertEqual([(c["value"], c["account"]) for c in got_hdr], [("MyRealPass1", "console")])
+        # 2. Escaped JSON backslashes: "user": "\\\\\\\"..." / "password": "\\\\\\\"..."
+        raw_bs = r'{"user":"\\\\\\\"x","password":"\\\\\\\"y","api_key":"RealSecret99\""}'
+        got_bs = creds.collect(raw_bs)
+        self.assertEqual([(c["value"], c["account"]) for c in got_bs], [("RealSecret99", "")])
+        # 3. Backtick/SQL keyword as user field: user=pass`
+        raw_bt = "sql query user=pass` and db_password=ValidPass77"
+        got_bt = creds.collect(raw_bt)
+        self.assertEqual([(c["value"], c["account"]) for c in got_bt], [("ValidPass77", "")])
+        # 4. Pure punctuation/backslashes and null/bool literals are never "in clear"
+        for bad in (r"\\\\\\", r"\\\"", "null", "false", "true", "none", "------", "{}"):
+            with self.subTest(bad):
+                self.assertEqual(creds.verdict(bad)[0], creds.PLACEHOLDER)
+        # 5. Valid Windows domain accounts (single or JSON-escaped double backslash) stay intact
+        self.assertEqual(creds._clean_account(r"CORP\\jdoe"), r"CORP\jdoe")
+        self.assertEqual(creds._clean_account(r"console\r\nx-forwarded-port"), "console")
+        self.assertEqual(creds._clean_account("pass`"), "")
+        self.assertEqual(creds._clean_account(r"\\\\\\"), "")
+
 
 class ReportSectionTest(unittest.TestCase):
     @classmethod

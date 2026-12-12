@@ -31,17 +31,25 @@ def tag(value):
 
 
 def is_password(value):
-    """A value searched on its own: in clear, MIN_LEN characters or more, not a token or encoded key."""
+    """A value searched on its own: in clear, MIN_LEN characters or more, not a token, encoded key, or
+    escaped-JSON/header/syntax artifact."""
     from voyager.analyzers.incident import creds
     v = str(value).strip()
-    return len(v) >= MIN_LEN and creds.verdict(v)[0] == creds.CLEAR
+    if len(v) < MIN_LEN or creds.verdict(v)[0] != creds.CLEAR:
+        return False
+    if re.search(r"\\+[rnt\"']|`", v):
+        return False
+    if v.startswith("\\") or v.endswith("\\") or "\\\\" in v:
+        return False
+    return True
 
 
 def label(value, ed=None):
     """How a searched password is named outside its row: "password of jdoe (K2)", "password K2" when the report
     names no account; never its value, never a hash tag (owner, 2026-12-11)."""
+    from voyager.analyzers.incident import creds
     row = next((r for r in found(ed) if r.get("value") == value), {}) if ed else {}
-    ref, acc = row.get("ref"), (row.get("account") or "").strip()
+    ref, acc = row.get("ref"), creds._clean_account(row.get("account") or "")
     if acc:
         return f"password of {acc}" + (f" ({ref})" if ref else "")
     return f"password {ref}" if ref else "a password found in clear"
@@ -93,17 +101,25 @@ def pending_all(ed):
     return pending(ed)
 
 
-def auto_added(ed):
+def auto_added(ed, prune_stale=False):
     """What earlier releases mapped on their own and this one no longer would: the entities the report expanded to
-    (Z3, removed in 14.2) and credentials that are not passwords (tokens, encoded keys). [(seed, value to unmap)]."""
+    (Z3, removed in 14.2), credentials that are not passwords (tokens, encoded keys, syntax/escape garbage), and
+    (when prune_stale is set after a current report) auto-mapped credential seeds no longer found in clear."""
+    from voyager.analyzers.incident import creds
     case = _read(Path(ed) / "case.json", {})
+    found_path = Path(ed) / FOUND
+    found_clear = None
+    if prune_stale and found_path.is_file():
+        found_clear = {str(r.get("value") or "").strip() for r in found(ed)
+                       if r.get("verdict") == creds.CLEAR}
     out = []
     for s in case.get("seeds", []):
         if not isinstance(s, dict) or not s.get("value"):
             continue
         if s.get("expanded"):
             out.append((s, s["value"]))
-        elif s.get("kind") == KIND and not is_password(s["value"]):
+        elif s.get("kind") == KIND and (not is_password(s["value"])
+                                        or (found_clear is not None and s["value"].strip() not in found_clear)):
             out.append((s, tag(s["value"])))
     return out
 

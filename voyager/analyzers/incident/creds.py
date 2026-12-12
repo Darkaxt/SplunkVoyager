@@ -25,6 +25,7 @@ _REDACT_WORD = (re.compile(r"(?i)^[\[<(]?(?:redacted|masked|hidden|removed|filte
                            r"|protected|not ?shown)[\]>)]?$"), "a redaction word")
 _PLACEHOLDERS = re.compile(r"^(?:\$\{[^}]+\}|\$[A-Z_][A-Z0-9_]*|%[A-Za-z_]\w*%|\{\{[^}]*\}\}|%[sd]"
                            r"|<[A-Za-z_][\w-]*>|\?)$")
+_LITERAL_WORDS = frozenset({"null", "none", "nil", "true", "false", "undefined", "empty", "n/a", "na", "nan", "yes", "no"})
 _KEYID = re.compile(r"^(?:AKIA|ASIA)[0-9A-Z]{16}$")
 # Release 14.2 (owner, 2026-12-11): a long value of an encoding alphabet with letters and digits (base64, hex, a JWT)
 # is a token or key a program sends, not a password a person types; a passphrase of words has no digits
@@ -47,6 +48,10 @@ def verdict(value):
             return REDACTED, why
     if _PLACEHOLDERS.match(v):
         return PLACEHOLDER, "a variable or format reference, not a value"
+    if v.lower() in _LITERAL_WORDS:
+        return PLACEHOLDER, "a null/boolean literal, not a credential value"
+    if not any(c.isalnum() for c in v):
+        return PLACEHOLDER, "syntax or escape characters only, not a credential value"
     if _JWT.match(v) or _ENCODED.match(v):
         return TOKEN, "a token or encoded key (a long value of letters and digits in an encoding alphabet), readable " \
                       "as written; not a password, so not searched on its own"
@@ -62,19 +67,60 @@ def shape(value):
     return f"{len(v)} character{'' if len(v) == 1 else 's'}: {', '.join(cls) or 'none'}"
 
 
-_USER_FIELD = re.compile(r"""(?i)\b(?:user(?:_?name)?|login|account)["']?\s*[=:]\s*["']?([^\s"'&,;]+)""")
+_USER_FIELD = re.compile(r"""(?i)(?:\b|(?<=\\[rnt]))(?:user(?:_?name)?|login|account)["']?\s*[=:]\s*["']?((?:(?!\\+[rnt"'])[^\s"'`&,;{}\[\]()<>])+)""")
 _OPT = re.compile(r"""^(?:-u|--user)(?:\s+|=|,\s*)['"]?""")
+_ESC_BREAK = re.compile(r"\\+[rnt]")
+_NON_ACCOUNTS = frozenset({
+    "pass", "passwd", "password", "pwd", "secret", "token", "key", "apikey", "api_key", "auth",
+    "authorization", "bearer", "basic", "digest", "negotiate", "ntlm", "http", "https", "ftp", "ssh",
+    "ldap", "ldaps", "null", "none", "nil", "true", "false", "undefined", "unknown", "empty", "n/a",
+    "na", "nan", "redacted", "masked", "hidden", "anonymous",
+})
+_BAD_ACCT_CHARS = re.compile(r"""[`"'{}[\]()<>\s]""")
+
+
+def _clean_account(raw):
+    """Validate and normalize an extracted account name: stop at escaped line breaks, collapse JSON-escaped
+    domain backslashes (CORP\\\\jdoe -> CORP\\jdoe), and reject syntax/escape garbage or field keywords."""
+    v = _ESC_BREAK.split(str(raw or ""), 1)[0].strip()
+    v = v.strip("\"'`\\:,;{}[]()<>")
+    v = re.sub(r"\\{2,}", r"\\", v).strip("\\")
+    if not v or not any(c.isalnum() for c in v) or _BAD_ACCT_CHARS.search(v):
+        return ""
+    if v.lower() in _NON_ACCOUNTS:
+        return ""
+    if verdict(v)[0] != CLEAR:
+        return ""
+    return v
+
+
+def _clean_value(raw, next_ch=""):
+    """Trim JSON-escaped line breaks, escape backslashes immediately preceding a quote, and unbalanced trailing
+    JSON closers (}, ]) from an extracted credential candidate."""
+    v = _ESC_BREAK.split(str(raw or ""), 1)[0]
+    if next_ch in ('"', "'"):
+        v = v.rstrip("\\")
+    while v and ((v.endswith("}") and v.count("}") > v.count("{"))
+                 or (v.endswith("]") and v.count("]") > v.count("["))):
+        v = v[:-1]
+    return v.strip()
 
 
 def _account_near(text):
-    """The account a record's user field names, unless that field holds no readable account (a hash)."""
-    m = _USER_FIELD.search(text)
-    if not m:
-        return ""
-    v = m.group(1)
-    if verdict(v)[0] != CLEAR:
-        return ""
-    return v.split(":", 1)[0] if ":" in v and verdict(v.split(":", 1)[1])[0] == CLEAR else v
+    """The account a record's user field names, unless that field holds no readable account (a hash or noise)."""
+    for m in _USER_FIELD.finditer(text):
+        v = m.group(1)
+        if verdict(v)[0] != CLEAR:
+            continue
+        if ":" in v:
+            head, tail = v.split(":", 1)
+            if tail and verdict(tail)[0] != CLEAR:
+                continue
+            v = head
+        clean = _clean_account(v)
+        if clean:
+            return clean
+    return ""
 
 
 def collect(text):
@@ -83,14 +129,18 @@ def collect(text):
     text = str(text)
     out, taken = [], []
 
-    def add(a, b, value, account, field):
+    def add(a, b, value, account, field, clean=True):
+        if clean:
+            nxt = text[b:b + 1] if b < len(text) else ""
+            value = _clean_value(value, nxt)
+        account = _clean_account(account) if account else ""
         if not value or any(a < y and x < b for x, y in taken):
             return
         taken.append((a, b))
         out.append({"value": value, "account": account, "field": field, "at": a})
 
     for m in _inc._KEY.finditer(text):
-        add(m.start(), m.end(), (m.group(1) + m.group(2) + m.group(3)).strip(), "", "private key block")
+        add(m.start(), m.end(), (m.group(1) + m.group(2) + m.group(3)).strip(), "", "private key block", clean=False)
     for m in pivot_graph.RE_USEROPT.finditer(text):
         opt = m.group(1)
         add(m.start(2), m.end(2), m.group(2), _OPT.sub("", opt).rstrip(":"),
@@ -104,12 +154,15 @@ def collect(text):
         add(m.start(2), m.end(2), m.group(2), "", "Authorization header")
     for m in _inc._USER_SECRET.finditer(text):
         head = m.group(1)
-        acct = re.sub(r"""(?i)^\b(?:user(?:_?name)?|login|account)["']?\s*[=:]\s*["']?""", "", head)[:-1]
-        whole = acct + ":" + m.group(2)
+        raw_acct = re.sub(r"""(?i)^\b(?:user(?:_?name)?|login|account)["']?\s*[=:]\s*["']?""", "", head)[:-1]
+        val = _clean_value(m.group(2), text[m.end(2):m.end(2) + 1])
+        whole = raw_acct + ":" + val
         if verdict(whole)[0] != CLEAR:         # "username":"hmac-sha256:<hex>" is a hashed account name, no secret
-            taken.append((m.start(1) + len(head) - len(acct) - 1, m.end(2)))
+            taken.append((m.start(1) + len(head) - len(raw_acct) - 1, m.end(2)))
         else:
-            add(m.start(2), m.end(2), m.group(2), acct, "user field")
+            acct = _clean_account(raw_acct)
+            if acct and val:
+                add(m.start(2), m.end(2), val, acct, "user field", clean=False)
     acct = None
     for m in _inc._SECRET.finditer(text):
         if acct is None:
@@ -120,6 +173,6 @@ def collect(text):
     for m in _inc._SCHEME.finditer(text):
         add(m.start(2), m.end(2), m.group(2), "", "Authorization scheme")
     for m in _inc._AKID.finditer(text):
-        add(m.start(), m.end(), m.group(0), "", "access key ID")
+        add(m.start(), m.end(), m.group(0), "", "access key ID", clean=False)
     out.sort(key=lambda c: c.pop("at"))
     return out

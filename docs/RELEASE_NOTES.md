@@ -1,5 +1,17 @@
 # Release notes
 
+## Release 16.0.1 (2026-12-12): stop escaped JSON/headers and syntax noise from becoming credential seeds
+
+- **Credential and account extraction hardening** (fixes issue #1): `_SECRET`, `_USER_SECRET`, `_USER_FIELD`,
+  `creds.collect`, `creds.verdict`, `leak.secret` and `cred_seeds.is_password` now stop cleanly before JSON-escaped
+  line breaks (`\r`, `\n`, `\t`) and escaped quotes (`\"`), strip unbalanced trailing JSON closers, reject
+  backslash/punctuation-only escape sequences (`\\\\\\\`), backtick/SQL keywords (`pass\``) and null/boolean literals
+  as accounts or clear-text passwords.
+- **Automatic cleanup of stale garbage seeds:** Opening an investigation cleans up previously auto-mapped credential
+  seeds that fail the hardened password checks (and, once regenerated at `REPORT_VERSION 19`, prunes auto-mapped
+  credential seeds no longer present in `Credentials found`). Account labels in `MAPPED SO FAR` are also sanitized
+  immediately on read.
+
 ## Release 16.0 (2026-12-12): Maltego-style entity canvas, native focused attack report, and interactive offline export
 
 - **Maltego-style entity canvas (left 50%).** Drag or click entity types (`Account`, `IP Address`, `Host`, `Domain`,
