@@ -5,8 +5,9 @@
 {% block content %}
 <div class="wb">
   <h1>Parser coverage</h1>
-  <div class="sub">How many of the events Voyager's transforms read a real parser understood (the generic extractor
-    does not count), weighted by events over the last {{ c.runs | length }} transform runs. The shared graph waits
+  <div class="sub">How many of the events the entity mapper pulled a real parser understood (the generic extractor
+    does not count), weighted by events over the last {{ c.runs | length }} runs (each investigation's pulls, and older
+    investigations' transform runs). The shared graph waits
     until coverage reaches the target of Settings: {{ c.target }}%.</div>
 
   <div class="panel full" style="margin-top:10px">
@@ -17,7 +18,7 @@
       {% if share * 100 >= c.target %}The target of {{ c.target }}% is reached.
       {% else %}{{ "%.1f" | format(c.target - share * 100) }} points below the target of {{ c.target }}%.{% endif %}</div>
     {% else %}
-    <div class="empty">No transform has run yet. Target: {{ c.target }}%.</div>
+    <div class="empty">Nothing has been pulled yet. Target: {{ c.target }}%.</div>
     {% endif %}
   </div>
 
@@ -37,7 +38,7 @@
 
   {% if c.runs %}
   <div class="panel full">
-    <h2>Recent transform runs</h2>
+    <h2>Recent runs</h2>
     <table class="t">
       <tr><th>Investigation</th><th>Run</th><th>Events</th><th>Parsed</th><th>Coverage</th></tr>
       {% for r in c.runs %}

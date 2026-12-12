@@ -530,12 +530,18 @@ div.card.ws-marked::before{content:"Marked as baseline/expected in this investig
     ]);
   }
   function entMenu(ev, en) {
-    openMenu(ev, en.key ? [[`Key entity ${short(en.value, 30)}`], ['Drop this key entity…', () => dropKey(en.value)]]
-                        : [[`${en.typ} ${short(en.value, 30)}`], ['Add as a key entity', () => addKey(en.value)]]);
+    if (en.key) return openMenu(ev, [[`Key entity ${short(en.value, 30)}`], ['Drop this key entity…', () => dropKey(en.value)]]);
+    const eps = (en.episodes || []).map(n => EP.get(n)).filter(Boolean);
+    const on = eps.some(e => !e.marked);              // silence a noisy entity: all its episodes, reversibly
+    const items = [[`${en.typ} ${short(en.value, 30)}`], ['Add as a key entity', () => addKey(en.value)]];
+    if (eps.length) items.push([on ? `Mark its episodes as baseline/expected (${eps.length})` : `Unmark its episodes (${eps.length})`,
+                                () => mark(eps, on)]);
+    openMenu(ev, items);
   }
-  async function mark(e, on) {
-    try { await api(`${base}/workspace/baseline`, {key: e.key, on}); await load(true); }
-    catch (err) { status('Could not mark ' + e.id + ': ' + err.message); }
+  async function mark(es, on) {
+    es = [].concat(es).filter(e => !!e.marked !== on);
+    try { for (const e of es) await api(`${base}/workspace/baseline`, {key: e.key, on}); await load(true); }
+    catch (err) { status('Could not mark ' + es.map(e => e.id).join(', ') + ': ' + err.message); }
   }
   async function addKey(v) {
     v = String(v || '').trim();
@@ -592,5 +598,7 @@ div.card.ws-marked::before{content:"Marked as baseline/expected in this investig
   new ResizeObserver(() => drawTimeline()).observe(wrap);
 
   $('#ws-inv').textContent = D.name;
+  $('#ws-export').href = `${base}/workspace/export`;            // R12: one self-contained HTML, opens offline
+  $('#ws-export-book').href = `${base}/workspace/export?what=workbook`;
   load(true).then(() => fit());
 })();

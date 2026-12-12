@@ -1,6 +1,8 @@
-"""Q6: how much of what Voyager reads a real parser understands, from the window summaries in every
-investigation's graph.db: per transform run and rolling over the last runs, weighted by events (a small fully
-parsed run must not hide a big unparsed one), and the sourcetypes with the most unparsed events.
+"""Q6: how much of what Voyager reads a real parser understands, per run and rolling over the last runs, weighted
+by events (a small fully parsed run must not hide a big unparsed one), and the sourcetypes with the most unparsed
+events. Read from every investigation's entities/mapper.db (spec R13: the kinds of the events the entity mapper
+pulled, each read by a family or not; one run per investigation) and from the window summaries an older
+investigation's graph.db keeps (its transform runs; nothing new writes graph.db).
 
 The generic extractor does not count as a parser. A window summary may carry `parsed_sourcetypes` (parsed events
 per sourcetype); windows without it share their unparsed events out by sourcetype size.
@@ -14,6 +16,8 @@ from pathlib import Path
 
 def _runs(db: Path):
     """[(run, created, [summary, ...])] of one graph.db, read-only; [] when it cannot be read."""
+    if not Path(db).is_file():
+        return []
     try:
         con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
         try:
@@ -29,6 +33,56 @@ def _runs(db: Path):
     except sqlite3.Error:
         return []
     return [(run, float(created.get(run) or 0), ws) for run, ws in per.items()]
+
+
+def mapper_runs(db: Path):
+    """[("mapper", modified, [summary])] of one investigation's mapper.db, read-only: its pulls' events per
+    sourcetype (the kinds counted) and those a family reads (kind_fam). [] when it cannot be read or has no kinds."""
+    sts: dict = {}
+    parsed: dict = {}
+    try:
+        con = sqlite3.connect(f"file:{Path(db).as_posix()}?mode=ro", uri=True)
+        try:
+            have = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+            if "kind" not in have:
+                return []
+            src = {}
+            if "anom_run" in have:
+                src = {run: st for run, _, st in con.execute("SELECT run, idx, st FROM anom_run")}
+            read = "kind_fam" in have
+            q = ("SELECT k.run, sum(k.n), sum(CASE WHEN f.sig IS NULL THEN 0 ELSE k.n END) FROM kind k "
+                 "LEFT JOIN kind_fam f ON f.run = k.run AND f.tag = k.tag AND f.sig = k.sig GROUP BY k.run") if read \
+                else "SELECT run, sum(n), 0 FROM kind GROUP BY run"
+            rows = con.execute(q).fetchall()
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return []
+    for run, n, p in rows:
+        st = src.get(run)
+        if st is None:
+            try:
+                st = json.loads((Path(db).parent / run / "node.json").read_text(encoding="utf-8")).get("sourcetype")
+            except (OSError, ValueError):
+                st = None
+        st = str(st or "unknown")
+        sts[st] = sts.get(st, 0) + int(n or 0)
+        if p:
+            parsed[st] = parsed.get(st, 0) + int(p)
+    if not sts:
+        return []
+    e, p = sum(sts.values()), sum(parsed.values())
+    return [("mapper", Path(db).stat().st_mtime, [{"events": e, "parsed": p, "unparsed": e - p, "sourcetypes": sts,
+                                                    "parsed_sourcetypes": parsed}])]
+
+
+def all_runs(root):
+    """[(created, investigation, run, [summary])] of every investigation under root: its mapper.db and its graph.db."""
+    runs = []
+    for d in sorted(p for p in root.iterdir() if p.is_dir()) if root and root.is_dir() else []:
+        for run, created, ws in mapper_runs(d / "entities" / "mapper.db") + _runs(d / "graph.db"):
+            runs.append((created, d.name, run, ws))
+    return runs
 
 
 def _share(parsed, events):
@@ -48,11 +102,7 @@ def _unparsed_by_sourcetype(s: dict) -> dict:
 
 
 def coverage(inv_root, last_n: int = 20, target: int = 70, pseudonyms: dict | None = None) -> dict:
-    runs = []
-    root = Path(inv_root) if inv_root else None
-    for db in sorted(root.glob("*/graph.db")) if root and root.is_dir() else []:
-        for run, created, ws in _runs(db):
-            runs.append((created, db.parent.name, run, ws))
+    runs = all_runs(Path(inv_root) if inv_root else None)
     runs.sort(key=lambda r: (-r[0], r[1], r[2]))
     out, tot_e, tot_p, unparsed = [], 0, 0, {}
     for created, inv, run, ws in runs[:max(1, int(last_n))]:

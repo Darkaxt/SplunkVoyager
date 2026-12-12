@@ -6,6 +6,8 @@
 .ws-bar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:7px 14px;background:#fff;border-bottom:1px solid var(--line)}
 .ws-bar input[type=search]{font:inherit;font-size:12px;padding:4px 6px;border:1px solid var(--line);border-radius:5px;width:240px}
 .ws button,.ws select{font:inherit;font-size:12px;padding:4px 10px;border:1px solid var(--line);border-radius:5px;background:#fff;cursor:pointer;color:var(--ink)}
+.ws a.ws-btn{font-size:12px;padding:4px 10px;border:1px solid var(--line);border-radius:5px;background:#fff;color:var(--ink);text-decoration:none}
+.ws a.ws-btn:hover{border-color:var(--accent)}
 .ws button:hover{border-color:var(--accent)}.ws button:disabled{opacity:.45;cursor:default}
 .ws button.on{background:#1d2430;color:#fff}
 .ws-sep{width:1px;height:20px;background:var(--line)}

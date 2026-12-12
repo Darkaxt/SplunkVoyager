@@ -275,70 +275,41 @@ class LoopTest(unittest.TestCase):
                 st.close()
 
 
+def mapped(tmp, pulls, seed):
+    """The entity mapper's store of one investigation (spec R13): pulls {(index, sourcetype): [raw]}, each event
+    through the mapper's sink, as a real pull leaves it."""
+    from test_drift import H0, write_case
+    from test_mapper_stream import stream_copy
+    src, inv = Path(tmp, "src"), Path(tmp, "investigations", "case")
+    write_case(src, [(seed, "01_x")], {"01_x": [(i, s, H0, len(r)) for (i, s), r in pulls.items()]},
+               {"01_x": {k: [(H0 + j, raw) for j, raw in enumerate(r)] for k, r in pulls.items()}})
+    inv.mkdir(parents=True)
+    stream_copy(src, inv / "entities")
+    return inv
+
+
 class CoverageTest(unittest.TestCase):
-    """L5: a transform window counts an event a family parser recognised as parsed."""
+    """L5, spec R13: an event a family parser reads counts as parsed in what the entity mapper pulled."""
 
     def test_family_event_counts_as_parsed(self):
-        from voyager import analyzers, voyager_settings
-        from voyager import transform_job as tj
-        from voyager.graph import store as gstore
-        from unittest import mock
+        from voyager.sources import coverage
+        seed = "203.0.113.40"
         with tempfile.TemporaryDirectory() as tmp:
-            sp = Path(tmp, "settings.json")
-            sp.write_text("{}", encoding="utf-8")
-            with mock.patch.object(voyager_settings, "SETTINGS_PATH", sp):
-                analyzers._cache.clear()
-                inv = Path(tmp, "investigations", "case")
-                inv.mkdir(parents=True)
-                st = gstore.open_store(inv / "graph.db")
-                st.set_run_meta("r1.s0.ip.0", {"run": "r1", "step": 0, "transform": "anywhere", "kind": "ip",
-                                               "values": ["203.0.113.40"], "spl": 'index=* "203.0.113.40"'})
-                sink = tj.GraphSink(st, "r1.s0.ip.0", ["203.0.113.40"], "h")
-                sink.begin({"n": 1, "earliest": 0, "latest": 2e9})
-                sink.rows([{"_time": "2026-12-08T10:00:02+00:00", "_raw": events("http_combined.log")[1]["_raw"],
-                            "sourcetype": "acme:web", "host": "w1", "index": "web"},
-                           {"_time": "2026-12-08T10:00:03+00:00", "_raw": "widget 203.0.113.40 spun",
-                            "sourcetype": "acme:widget", "host": "w1", "index": "app"}])
-                sink.commit({"n": 1, "earliest": 0, "latest": 2e9}, 2)
-                st.close()
-                analyzers._cache.clear()
-            import sqlite3
-            con = sqlite3.connect(inv / "graph.db")
-            try:
-                summary = json.loads(con.execute("SELECT summary FROM windows").fetchone()[0])
-            finally:
-                con.close()
-        self.assertEqual(summary["parsed_sourcetypes"], {"acme:web": 1})
+            inv = mapped(tmp, {("web", "acme_web"): [events("http_combined.log")[1]["_raw"]],
+                               ("app", "acme_widget"): [f"widget {seed} spun"]}, seed)
+            (s,) = coverage.mapper_runs(inv / "entities" / "mapper.db")[0][2]
+        self.assertEqual(s["parsed_sourcetypes"], {"acme_web": 1})
+        self.assertEqual((s["events"], s["parsed"]), (2, 1))
 
-    def test_family_check_failure_does_not_lose_the_window(self):
-        from voyager import transform_job as tj
+    def test_family_check_failure_does_not_lose_the_pull(self):
         from unittest import mock
-        sink = tj.GraphSink.__new__(tj.GraphSink)
-        sink.analyzers, sink.fields, sink.seeds = [], set(), ["203.0.113.40"]
-        sink.window, sink.agg, sink.per_st = {"earliest": 0}, {}, __import__("collections").Counter()
-        sink.parsed, sink.fam_memo = __import__("collections").Counter(), {}
-        with mock.patch.object(families, "read", side_effect=ValueError("bad row")):
-            sink.rows([{"_raw": "x 203.0.113.40", "sourcetype": "acme:web", "_time": "2026-12-08T10:00:02+00:00"}])
-        self.assertEqual(sink.parsed, {})
-
-    def test_family_check_bounded_per_sourcetype(self):
-        """Review (CPU): a sourcetype no family read in its first rows is not checked again; one that a family
-        read is checked with that family only."""
-        from voyager import transform_job as tj
-        from unittest import mock
-        sink = tj.GraphSink.__new__(tj.GraphSink)
-        sink.analyzers, sink.fields, sink.seeds = [], set(), []
-        sink.window, sink.agg, sink.per_st = {"earliest": 0}, {}, __import__("collections").Counter()
-        sink.parsed, sink.fam_memo = __import__("collections").Counter(), {}
-        other = [{"_raw": f"widget {i} spun", "sourcetype": "acme:widget"} for i in range(tj.FAMILY_PROBE + 50)]
-        web = [{"_raw": events("http_combined.log")[0]["_raw"], "sourcetype": "acme:web"}] * (tj.FAMILY_PROBE + 50)
-        calls = []
-        real = families.read
-        with mock.patch.object(families, "read", side_effect=lambda e, fam=None: calls.append(fam) or real(e, fam)):
-            sink.rows(other + web)
-        self.assertEqual(calls.count(None), 2 * tj.FAMILY_PROBE)
-        self.assertEqual(calls.count("http"), 50)
-        self.assertEqual(sink.parsed, {"acme:web": tj.FAMILY_PROBE + 50})
+        from voyager.sources import coverage
+        seed = "203.0.113.40"
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(families, "read", side_effect=ValueError("bad row")):
+            inv = mapped(tmp, {("web", "acme_web"): [events("http_combined.log")[1]["_raw"]]}, seed)
+            (s,) = coverage.mapper_runs(inv / "entities" / "mapper.db")[0][2]
+        self.assertEqual((s["events"], s["parsed"]), (1, 0))
 
 
 if __name__ == "__main__":

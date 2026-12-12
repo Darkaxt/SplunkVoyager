@@ -74,6 +74,14 @@ class StoreTest(unittest.TestCase):
         self.assertNotIn(STEADY, ents)                   # steady in its source: it links and drives nothing
         self.assertFalse(ents["203.0.113.9"]["key"])
 
+    def test_the_key_entity_reaches_every_episode_on_it(self):
+        """Its detections too (their value is the key entity), not only its changes; the account's episodes are
+        not the address's."""
+        ents = {e["value"]: e for e in self.snap["entities"]}
+        for n in ("E1", "E2", "E3", "E4", "E5", "E6", "E7"):
+            self.assertIn(n, ents[IP]["episodes"])
+        self.assertNotIn("E8", ents[IP]["episodes"])
+
     def test_each_source_has_its_series(self):
         web = dict(map(tuple, self.snap["series"]["web · access"]))
         self.assertEqual(max(web.values()), 80)                         # the spike hour, as the report says
@@ -147,9 +155,7 @@ class RouteTest(unittest.TestCase):
         build_one(src)
         stream_copy(src, d / "entities")
         (d / "investigation.json").write_text(json.dumps({"slug": "case", "name": "Case"}))
-        out = d / "reports"
-        out.mkdir()
-        analyze(d / "entities", out)
+        analyze(d / "entities", d / "entities")         # where the app's report job writes it
 
     @classmethod
     def tearDownClass(cls):
@@ -199,6 +205,38 @@ class RouteTest(unittest.TestCase):
         for pane in ('id="ws-canvas"', 'id="ws-report"', 'id="ws-timeline"', "js/workspace.js", "css/workspace.css"):
             self.assertIn(pane, page)
         self.assertEqual(self.client().get("/investigations/nosuch/workspace").status_code, 404)
+
+    def test_the_export_is_one_self_contained_report_with_the_marks(self):
+        """R12: one HTML file holding its style, script and data, nothing fetched: it opens offline."""
+        got = self.client().get("/api/inv/case/workspace").get_json()
+        e10 = next(e for e in got["episodes"] if e["id"] == "E10")
+        self.client().post("/api/inv/case/workspace/baseline", json={"key": e10["key"], "on": True})
+        try:
+            r = self.client().get("/api/inv/case/workspace/export")
+        finally:
+            self.client().post("/api/inv/case/workspace/baseline", json={"key": e10["key"], "on": False})
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("attachment", r.headers["Content-Disposition"])
+        self.assertTrue(r.headers["Content-Disposition"].rstrip('"').endswith(".html"))
+        page = r.get_data(as_text=True)
+        self.assertTrue(page.startswith("<!DOCTYPE html>"))
+        for part in ("<style>", "<script>", 'data-ep="E4"', 'class="tl-box"', "ws-marked"):
+            self.assertIn(part, page)
+        self.assertIn('"E10"', page[page.index('id="ws-marks"'):])
+        for remote in ('src="http', "src='http", "<link", "@import", "url(http"):
+            self.assertNotIn(remote, page)
+        self.assertEqual(self.client().get("/api/inv/nosuch/workspace/export").status_code, 404)
+
+    def test_the_workbook_is_exported_beside_it(self):
+        r = self.client().get("/api/inv/case/workspace/export?what=workbook")
+        self.assertEqual(r.status_code, 200)
+        self.assertTrue(r.headers["Content-Disposition"].rstrip('"').endswith(".xlsx"))
+        self.assertTrue(r.get_data().startswith(b"PK"))
+
+    def test_the_workspace_offers_the_export(self):
+        page = self.client().get("/investigations/case/workspace").get_data(as_text=True)
+        self.assertIn('id="ws-export"', page)
+        self.assertIn('id="ws-export-book"', page)
 
     def test_the_investigation_links_its_workspace(self):
         page = (ROOT / "app" / "templates" / "investigation.html").read_text(encoding="utf-8")

@@ -11,13 +11,10 @@ written as Markdown and HTML from them. Credentials and key material are masked 
 nothing is capped (I6). Links are inferred from shared entities and say on which.
 """
 import bisect
-import itertools
 import json
 import html
 import os
 import re
-import sys
-import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -74,7 +71,7 @@ RULE_PHASE = {"web.sqli": "access", "web.traversal": "access", "web.xss": "acces
 ENTRY = ("probing", "valid", "access", "execution", "persistence")
 # the report's format: raised when a release changes what the report says, so opening an investigation writes its
 # report again once (L6); not the app version, so an unrelated update rewrites nothing
-REPORT_VERSION = 15                       # Release 15.4: the workspace (B2)
+REPORT_VERSION = 16                       # Release 15.5: export, retirements (B3)
 SEV_ORDER = {"high": 0, "medium": 1, "low": 2}
 
 _KEY = re.compile(r"(-----BEGIN [A-Z ]*PRIVATE KEY-{0,5})(.*?)(-----END [A-Z ]*PRIVATE KEY-----|$)", re.S)
@@ -1351,11 +1348,37 @@ def _e(s):
 
 def render_html(title, res, model):
     from voyager.analyzers.incident import doc
-    body = doc.to_html(report_blocks(title, res, model, html_out=True))
+    return page_of(title, doc.to_html(report_blocks(title, res, model, html_out=True)))
+
+
+def page_of(title, body, css="", tail=""):
+    """The report file around its body: style and script inside, nothing fetched (it opens offline)."""
     return "\n".join(["<!DOCTYPE html>", '<html lang="en"><head><meta charset="utf-8">',
                       f'<meta name="voyager-report" content="{REPORT_VERSION}">', f"<title>{_e(title)}</title>",
-                      f"<style>{CSS}</style></head><body>", body, f"<script>{timechart.SCRIPT}</script>",
-                      "</body></html>"]) + "\n"
+                      f"<style>{CSS}{css}</style></head><body>", body, f"<script>{timechart.SCRIPT}</script>",
+                      tail, "</body></html>"]) + "\n"
+
+
+MARKED_CSS = ("\n[data-ep].ws-marked{opacity:.45}\ndiv.card.ws-marked::before{content:\"Marked as baseline/expected in "
+              "this investigation\";display:block;font-size:12px;color:#667085;font-style:italic}"
+              "\np.ws-marks-note{color:#667085;font-style:italic}")
+MARKED_JS = ("(function(){var m=JSON.parse(document.getElementById('ws-marks').textContent);"
+             "document.querySelectorAll('[data-ep]').forEach(function(el){"
+             "if(m.indexOf(el.getAttribute('data-ep'))>=0)el.classList.add('ws-marked');});})();")
+
+
+def export_page(title, body, marked):
+    """Spec R12: the investigation's report as one self-contained file, as the workspace shows it: the report the
+    last analysis wrote (the same body), the episodes the analyst marked as baseline/expected dimmed and named."""
+    marked = list(marked)
+    if marked:
+        note = (f'<p class="ws-marks-note">Marked as baseline/expected in this investigation: '
+                f'{_e(", ".join(marked))} (dimmed below).</p>')
+        at = body.find("</h1>")
+        body = body[:at + 5] + note + body[at + 5:] if at >= 0 else note + body
+    data = json.dumps(marked).replace("<", "\\u003c")
+    tail = f'<script type="application/json" id="ws-marks">{data}</script><script>{MARKED_JS}</script>'
+    return page_of(title, body, MARKED_CSS, tail)
 
 
 def _write(path, text):
@@ -1399,7 +1422,7 @@ class Incident(Analyzer):
                                                     cmask))
         page = _outside(render_html(title, res, model), "<h2>Credentials found</h2>", "<h2", cmask)
         _write(out / "incident_report.html", page)
-        write_workbook(out / "incident_events.xlsx", res, wins, ed)
+        write_workbook(out / "incident_events.xlsx", res, wins, ed, cmask)
         write_facts(out, res, lg)
         from voyager.analyzers.incident import workspace
         workspace.save(ed, res, model, body_of(page))   # spec R8: the workspace's one store, its live report
@@ -1482,33 +1505,37 @@ def _window_rows(res, wins):
                    "yes" if v["driver"] else "no"]
 
 
-def _entity_rows(ed, xlsx):
-    """The graph's entity list, header first: its workbook, or an older investigation's CSV (U1)."""
-    import csv
-    book, old = ed / "graph_entities.xlsx", ed / "graph_entities.csv"
-    if book.is_file():
+def _entity_rows(ed, cmask):
+    """Spec R13: every entity the entity mapper pulled (mapper.db, the one store), summed over its pulls, the busiest
+    first, with the sources it was seen in; values masked (cmask: a mapped password shows as its label)."""
+    import sqlite3
+    from voyager.analyzers.anomalies.report import utc
+    from voyager.analyzers.incident import window
+    db = Path(ed) / "mapper.db"
+    if not db.is_file():
+        return
+    con = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True)
+    try:
         try:
-            rows = xlsx.read_rows(book, "Entities")
-            head = next(rows, None)
-        except (OSError, ValueError, KeyError, SyntaxError, zipfile.BadZipFile) as e:   # SyntaxError: ParseError
-            print(f"the graph's entity list cannot be read ({e}); the Entities sheet is left empty", file=sys.stderr)
-            return iter(())
-        return itertools.chain([head], rows) if head is not None else iter(())
-    if old.is_file():
-        def from_csv():
-            with open(old, encoding="utf-8", newline="") as fh:
-                yield from csv.reader(fh)
-        return from_csv()
-    return iter(())
+            src = window._sources(con, ed)
+            cur = con.execute("SELECT typ, min(val), sum(n), min(tmin), max(tmax), group_concat(DISTINCT run) FROM ent "
+                              "GROUP BY typ, low ORDER BY sum(n) DESC, typ, low")
+        except sqlite3.Error:
+            return
+        for typ, val, n, t0, t1, runs in cur:
+            names = {(src.get(r) or ("", ""))[1] or (src.get(r) or ("", ""))[0] or r for r in (runs or "").split(",")}
+            yield [typ, cmask(mask(str(val or ""))), int(n or 0), utc(t0), utc(t1), " | ".join(sorted(names))]
+    finally:
+        con.close()
 
 
-ENTITY_COLS = ["type", "value", "events", "first_utc", "last_utc", "infrastructure", "in_graph", "sources"]
+ENTITY_COLS = ["type", "value", "events", "first_utc", "last_utc", "sources"]
 
 
-def write_workbook(path, res, wins, ed):
+def write_workbook(path, res, wins, ed, cmask=None):
     """J2: one workbook: every finding, every matched event, every value of every anomalous window, every
-    authentication event (streamed from the auth analyzer's store of the entities folder ed); O2: every entity of
-    the graph's list and every network run's findings."""
+    authentication event (streamed from the auth analyzer's store of the entities folder ed); O2: every entity the
+    entity mapper pulled (spec R13) and every network run's findings."""
     from voyager.analyzers.auth import store
     from voyager.analyzers.anomalies import report as an_report
     from voyager.analyzers.auth import report as auth_report
@@ -1524,8 +1551,8 @@ def write_workbook(path, res, wins, ed):
                       ("Logon events", auth_report.EVENT_COLS + ["raw"],
                        (auth_report.event_row(e) + [mask(rules._text(str(e.get("raw") or "")))]
                         for e in store.events(ed))),
-                      # O2: the graph's entity list (header and rows as the graph wrote them) and the network runs
-                      ("Entities", next(rows, ENTITY_COLS), rows),
+                      # O2: the entities the mapper pulled (spec R13) and the network runs
+                      ("Entities", ENTITY_COLS, _entity_rows(ed, cmask or (lambda s: s))),
                       ("Network findings", network.FINDING_COLS, network.finding_rows(ed.parent))])
 
 

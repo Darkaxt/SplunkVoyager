@@ -64,9 +64,10 @@ def snapshot(res, model):
                 x["episodes"].append(e["n"])
                 if driver:
                     x["drivers"].append(e["n"])
-        for s in episodes.steps_of(e):          # the key entities' episodes
-            for typ, v in s.get("ents") or ():
-                if str(v).lower() in low_keys:
+        for s in episodes.steps_of(e):          # the key entities' episodes: the value its detections are on
+            f = s["f"]
+            for v in [f.get("value"), *(f.get("accounts") or ())]:
+                if str(v or "").lower() in low_keys:
                     x = ents[("key", str(v).lower())]
                     if e["n"] not in x["episodes"]:
                         x["episodes"].append(e["n"])

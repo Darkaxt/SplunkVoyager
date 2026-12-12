@@ -76,34 +76,16 @@ class TrustedFieldsTest(unittest.TestCase):
 
 
 class ParsedCoverageTest(unittest.TestCase):
-    def test_transform_window_counts_parsed_and_coverage_ranks_unparsed(self):
-        from voyager import transform_job as tj
-        from voyager.graph import store as gstore
+    def test_mapper_pull_counts_parsed_and_coverage_ranks_unparsed(self):
+        """Spec R13: what the entity mapper pulled, each kind read by a family or not, is the coverage."""
+        from test_families import mapped
         from voyager.sources import coverage
         with tempfile.TemporaryDirectory() as tmp, Settings(tmp):
-            inv = Path(tmp, "investigations", "case")
-            inv.mkdir(parents=True)
-            st = gstore.open_store(inv / "graph.db")
-            st.set_run_meta("r1.s0.ip.0", {"run": "r1", "step": 0, "transform": "anywhere", "kind": "ip",
-                                           "values": ["10.9.8.7"], "spl": 'index=* "10.9.8.7"'})
-            sink = tj.GraphSink(st, "r1.s0.ip.0", ["10.9.8.7"], "h")
-            sink.begin({"n": 1, "earliest": 0, "latest": 2e9})
-            sink.rows([{"_time": "2026-11-26T06:00:00+00:00", "_raw": AUTH_RAW, "sourcetype": "linux_secure",
-                        "host": "apphost1", "index": "os"},
-                       {"_time": "2026-11-26T06:00:01+00:00", "_raw": "widget 10.9.8.7 spun", "sourcetype": "acme:widget",
-                        "host": "w1", "index": "app"}])
-            sink.commit({"n": 1, "earliest": 0, "latest": 2e9}, 2)
-            st.close()
-            import sqlite3
-            con = sqlite3.connect(inv / "graph.db")
-            try:
-                summary = json.loads(con.execute("SELECT summary FROM windows").fetchone()[0])
-            finally:
-                con.close()
+            inv = mapped(tmp, {("os", "linux_secure"): [AUTH_RAW], ("app", "acme_widget"): ["widget 10.9.8.7 spun"]},
+                         "10.9.8.7")
             cov = coverage.coverage(inv.parent)
-        self.assertEqual((summary["events"], summary["parsed"], summary["unparsed"]), (2, 1, 1))
-        self.assertEqual(summary["parsed_sourcetypes"], {"linux_secure": 1})
-        self.assertEqual([u["sourcetype"] for u in cov["unparsed"]], ["acme:widget"])
+        self.assertEqual([(r["events"], r["parsed"]) for r in cov["runs"]], [(2, 1)])
+        self.assertEqual([u["sourcetype"] for u in cov["unparsed"]], ["acme_widget"])
 
 
 class SettingsPageTest(unittest.TestCase):

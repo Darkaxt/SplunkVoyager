@@ -16,7 +16,6 @@ events first), then by inventory count. A sourcetype profiled less than `--refre
 import argparse
 import json
 import shutil
-import sqlite3
 import sys
 import time
 from pathlib import Path
@@ -109,26 +108,19 @@ def search(a, work: Path, spl: str, consume, log):
 
 
 def unparsed_sourcetypes(inv_root) -> dict:
-    """Events per sourcetype in transform windows that had unparsed events, over every investigation's graph.db."""
+    """Events per sourcetype that had unparsed events, over every investigation: the entity mapper's pulls (their
+    kinds no family reads, mapper.db) and an older investigation's transform windows (graph.db)."""
+    from voyager.sources import coverage
     out: dict = {}
     if not inv_root or not Path(inv_root).is_dir():
         return out
-    for db in Path(inv_root).glob("*/graph.db"):
-        try:
-            con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
-            try:
-                rows = con.execute("SELECT summary FROM windows").fetchall()
-            finally:
-                con.close()
-        except sqlite3.Error:
-            continue
-        for (summary,) in rows:
-            try:
-                s = json.loads(summary or "{}")
-            except ValueError:
+    for _, _, run, ws in coverage.all_runs(Path(inv_root)):
+        for s in ws:
+            if int(s.get("unparsed") or 0) <= 0:
                 continue
-            if int(s.get("unparsed") or 0) > 0:
-                for st, n in (s.get("sourcetypes") or {}).items():
+            ps = s.get("parsed_sourcetypes") if run == "mapper" else None
+            for st, n in (s.get("sourcetypes") or {}).items():
+                if ps is None or int(n or 0) > int(ps.get(st) or 0):     # the mapper's: only the unread sources
                     out[st] = out.get(st, 0) + int(n or 0)
     return out
 

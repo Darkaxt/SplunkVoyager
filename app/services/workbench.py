@@ -6,7 +6,7 @@ Layout under data/investigations/<slug>/:
                       credentials), pull/manifest.json, analysis.json(.gz), analysis.view.json, attack.db,
                       report.html, findings/ (one file per list, summary.json; Release 4: findings.json);
                       runs made before Stage 4.3: export/ and requests.jsonl.gz
-  entities/           one pivot case shared by all entity jobs: case.json, seeds/, graph.html
+  entities/           one pivot case shared by all entity jobs: case.json, mapper.db, the incident report
   jobs/<job id>/      job.json (steps, status), log.txt
 Jobs run in voyager.jobrun, detached from the web app.
 """
@@ -1033,16 +1033,6 @@ def search_network_again(slug, jid):
 
 
 # ------------------------------------------------------------------ module: entity evolution mapper (pivot graph)
-def _build_step(d, slug, bin_min=5, group="sourcetype"):
-    ed = d / "entities"
-    inst = _instance(d)
-    links = ["--splunk-base", inst["base"], "--locale", inst["locale"]] + (["--app", inst["app"]] if inst.get("app") else [])
-    return {"name": "Build graph", "argv": [PY, "-m", "voyager.pivot_graph", "build", str(ed), "-o", str(ed / "graph.html"),
-                                            "--bin", str(bin_min), "--group", group] + links + [
-                                            "--voyager-api", f"/api/inv/{slug}/entities",
-                                            "--title", _read(d / "investigation.json", {}).get("name", "IOC pivot graph")]}
-
-
 def _report_step(d):
     """K1: the incident report written again, the last step of every job that changes what it tells."""
     title = _read(d / "investigation.json", {}).get("name", "") or d.name
@@ -1050,12 +1040,12 @@ def _report_step(d):
                                                 "--title", f"{title}: Incident report"]}
 
 
-def _cred_step(d, bin_min=5, group="sourcetype"):
-    """Y1: the passwords the report found in clear searched as mapped values, the graph and report written again,
+def _cred_step(d):
+    """Y1: the passwords the report found in clear searched as mapped values, the report written again,
     until no new one is found. None without a Splunk instance. No value is on its command line: the search reads
     them from the investigation's files."""
     try:
-        build, common = _build_step(d, d.name, bin_min, group), _common_export_args(d)
+        common = _common_export_args(d)
     except (ValueError, TypeError, KeyError):         # no Splunk instance configured
         return None
     inv = _read(d / "investigation.json", {})
@@ -1064,18 +1054,18 @@ def _cred_step(d, bin_min=5, group="sourcetype"):
              f"--latest={inv.get('latest') or 'now'}", "--max-events", "500000"] + common
     return {"name": "Search what the report found",
             "argv": [PY, "-m", "voyager.cred_seeds", str(ed), "--seeds", json.dumps(seeds),
-                     "--build", json.dumps(build["argv"]), "--report", json.dumps(_report_step(d)["argv"])],
+                     "--report", json.dumps(_report_step(d)["argv"])],
             "progress": [str(ed / "groups" / "*" / "stage1" / "manifest.json"),
                          str(ed / "groups" / "*" / "raw" / "*" / "manifest.json")]}
 
 
-def _with_creds(d, steps, bin_min=5, group="sourcetype"):
-    c = _cred_step(d, bin_min, group)
+def _with_creds(d, steps):
+    c = _cred_step(d)
     return steps + [c] if c else steps
 
 
-def start_entities(slug, values, earliest=None, latest=None, include="", max_events=500000, bin_min=5,
-                   group="sourcetype", title="", reset_range=False):
+def start_entities(slug, values, earliest=None, latest=None, include="", max_events=500000, title="",
+                   reset_range=False):
     d = inv_dir(slug)
     inv = _read(d / "investigation.json", {})
     values = [v.strip() for v in values if v and v.strip()]
@@ -1099,67 +1089,10 @@ def start_entities(slug, values, earliest=None, latest=None, include="", max_eve
     steps = [{"name": name, "argv": argv,
               "progress": [str(ed / sub / "*" / "stage1" / "manifest.json") for sub in ("seeds", "groups")]
                           + [str(ed / sub / "*" / "raw" / "*" / "manifest.json") for sub in ("seeds", "groups")]}]
-    steps = _with_creds(d, steps + [_build_step(d, slug, bin_min, group), _report_step(d)], bin_min, group)
+    steps = _with_creds(d, steps + [_report_step(d)])
     title = title.strip() or ("Map " + ", ".join(values))[:100]
     jid = _new_job(d, "entities", title, steps, lock="entities",
                    meta={"values": values, "earliest": earliest, "latest": latest})
-    _spawn(d / "jobs" / jid)
-    return jid
-
-
-# ------------------------------------------------------------------ Splunktego: transforms and machines
-def _graph_job(slug, kind, key, what, name, earliest, latest):
-    """A job running voyager/transform_job.py from one entity; facts go to <investigation>/graph.db."""
-    from voyager import transforms
-    from voyager.graph.entities import canonical
-    d = inv_dir(slug)
-    inv = _read(d / "investigation.json", {})
-    if canonical(kind, key) is None:                      # also refuses an unknown kind (ValueError)
-        raise ValueError(f"not a valid {kind}: {key!r}")
-    reg = transforms.load()
-    try:
-        if what == "machine":
-            label = reg.machine(name)["label"]
-        else:
-            reg.spl(name, kind, [key])
-            label = reg.transforms[name]["label"]
-    except KeyError:
-        raise ValueError(f"no {what} {name!r} for {kind}")
-    earliest, latest = earliest or inv["earliest"], latest or inv.get("latest") or "now"
-    run = f"{datetime.now():%Y%m%d-%H%M%S}-{os.urandom(3).hex()}"
-    argv = [PY, "-m", "voyager.transform_job", "--inv", str(d), "--run", run, "--kind", kind,
-            f"--earliest={earliest}", f"--latest={latest}", f"--{what}={name}"] + _common_export_args(d)
-    # the value comes from the logs: after "--" a value such as "--base-search=... | delete" stays a value
-    argv += ["--", key]
-    steps = [{"name": f"{label}: {key[:60]}", "argv": argv,
-              "progress": [str(d / "graph" / "runs" / run / "*" / "manifest.json")]}]
-    jid = _new_job(d, "transform", f"{label}: {key}"[:100], steps, lock="transform",
-                   meta={"kind": kind, "key": key, what: name, "run": run})
-    _spawn(d / "jobs" / jid)
-    return jid
-
-
-def transform_running(slug):
-    """A transform or machine job of this investigation is queued, waiting or running (the canvas polls faster)."""
-    jd = inv_dir(slug) / "jobs"
-    if not jd.is_dir():
-        return False
-    return any(job_status(jd.parent, p.name, tail=0)["status"] in ("queued", "waiting", "running")
-               for p in jd.glob("transform-*"))
-
-
-def start_legacy_import(slug):
-    """Import the Release 1 entity-mapper searches into graph.db as a job (U1: their files are only read)."""
-    from voyager.graph import legacy
-    d = inv_dir(slug)
-    if not legacy.pulls(d):
-        raise ValueError("this investigation has no entity-mapper searches to import")
-    if transform_running(slug):
-        raise RuntimeError("a graph job is already running in this investigation")
-    steps = [{"name": "Import entity-mapper searches",
-              "argv": [PY, "-m", "voyager.graph.legacy", "--inv", str(d)]}]
-    jid = _new_job(d, "transform", "Import entity-mapper searches into the graph", steps, lock="transform",
-                   meta={"legacy": True})
     _spawn(d / "jobs" / jid)
     return jid
 
@@ -1403,14 +1336,6 @@ def _stop_stale_profiler() -> bool:
     return stopped
 
 
-def start_transform(slug, kind, key, transform, earliest=None, latest=None):
-    return _graph_job(slug, kind, key, "transform", transform, earliest, latest)
-
-
-def start_machine(slug, kind, key, machine):
-    return _graph_job(slug, kind, key, "machine", machine, None, None)
-
-
 def _analyzer_list(ed):
     """The installed analyzers (P3) for the entity mapper: broken ones with their error, each output with its link
     when present. One that collects for another analyzer's report (listed False, J1) has no button; it is in the
@@ -1523,12 +1448,7 @@ def delete_entities(slug, values=None):
     _write(ed / "case.json", case)
     for f in entity_outputs():
         (ed / f).unlink(missing_ok=True)
-    if not stay:
-        return _report_job(d)
-    try:
-        return rebuild_graph(slug)
-    except ValueError:              # no Splunk instance configured (the graph's links need one): rebuild later
-        return _report_job(d)
+    return _report_job(d)
 
 
 def _report_job(d, meta=None):
@@ -1597,14 +1517,3 @@ def _drop_report(d):
             (d / "entities" / f).unlink(missing_ok=True)
     from voyager.analyzers.incident import workspace
     workspace.clear(d / "entities")         # and no workspace of it
-
-
-def rebuild_graph(slug, bin_min=5, group="sourcetype"):
-    d = inv_dir(slug)
-    if not (d / "entities" / "case.json").is_file():
-        raise ValueError("no entity searches yet")
-    jid = _new_job(d, "entities", "Redraw graph and report",
-                   _with_creds(d, [_build_step(d, slug, bin_min, group), _report_step(d)], bin_min, group),
-                   lock="entities")
-    _spawn(d / "jobs" / jid)
-    return jid

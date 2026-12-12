@@ -24,10 +24,27 @@ LEFTOVERS = ("anomalies_report.html", "anomalies_events.xlsx", "anomalies_facts.
              "graph_entities.csv", "incident_report.html", "incident_report.md", "incident_events.xlsx",
              "incident_facts.json")
 GRAPH = '<html><body><p id="mark">GRAPH-MARK &amp; "q"</p></body></html>'
-ENT_HEAD = ["type", "value", "events", "first_utc", "last_utc", "infrastructure", "in_graph", "sources"]
-ENT_ROWS = [["ip", "203.0.113.9", 12, "2025-10-09 08:00:00", "2025-10-09 09:00:00", "", "yes", "web"],
-            ["url", "https://shop.example/" + "a" * 40000, 1, "2025-10-09 08:30:00", "2025-10-09 08:30:00", "", "",
-             "web"]]
+ENT_HEAD = ["type", "value", "events", "first_utc", "last_utc", "sources"]
+LONG = "https://shop.example/" + "a" * 40000
+# spec R13: what the entity mapper pulled (mapper.db's ent table), per pull and tag; the same value in two pulls
+ENT = [("seeds/01_x/raw/main__web", "t", "ip", "203.0.113.9", "203.0.113.9", 8, T, T + 1800),
+       ("seeds/01_x/raw/main__fw", "t", "ip", "203.0.113.9", "203.0.113.9", 4, T + 600, T + 3600),
+       ("seeds/01_x/raw/main__web", "t", "url", LONG.lower(), LONG, 1, T + 900, T + 900)]
+ENT_ROWS = [["ip", "203.0.113.9", 12, "2025-10-09 08:53:20", "2025-10-09 09:53:20", "fw | web"],
+            ["url", LONG, 1, "2025-10-09 09:08:20", "2025-10-09 09:08:20", "web"]]
+
+
+def mapper_entities(ed):
+    import sqlite3
+    from voyager import mapper_store
+    con = sqlite3.connect(ed / "mapper.db")
+    con.executescript(mapper_store.SCHEMA)
+    con.executemany("INSERT INTO ent VALUES (?, ?, ?, ?, ?, ?, ?, ?)", ENT)
+    con.commit()
+    con.close()
+    for run, st in (("seeds/01_x/raw/main__web", "web"), ("seeds/01_x/raw/main__fw", "fw")):
+        (ed / run).mkdir(parents=True, exist_ok=True)
+        (ed / run / "node.json").write_text(json.dumps({"index": "main", "sourcetype": st}))
 
 
 def sheet_names(path):
@@ -97,7 +114,8 @@ class PageOutputsTest(unittest.TestCase):
                                   r'Report</a>')
         self.assertRegex(toolbar, r'id="inv-workbook"[^>]*href="/inv/case/files/entities/incident_events.xlsx"[^>]*>'
                                   r'Workbook</a>')
-        self.assertIn(">Graph</a>", toolbar)
+        self.assertNotIn(">Graph</a>", toolbar)            # spec R13: the graph page is retired
+        self.assertIn(">Workspace</a>", toolbar)
         self.assertNotIn("inv-timeline", toolbar)          # 14.3: drawn in the report
 
     def test_page_script_lists_no_other_files(self):
@@ -118,7 +136,7 @@ class OneOutputTest(unittest.TestCase):
         (inv / "entities").mkdir(parents=True)
         (inv / "investigation.json").write_text(json.dumps({"slug": "case", "name": "Case"}))
         (inv / "entities" / "graph.html").write_text(GRAPH, encoding="utf-8")
-        xlsx.write_xlsx(inv / "entities" / "graph_entities.xlsx", [("Entities", ENT_HEAD, ENT_ROWS)])
+        mapper_entities(inv / "entities")
         nd = make_network(inv)
         findings_store.write(nd / findings_store.FOLDER, {
             "sources": [{"value": "203.0.113.9", "requests": 4, "categories": ["sqli"], "first": T, "last": T + 60}],
@@ -151,9 +169,11 @@ class OneOutputTest(unittest.TestCase):
         for want in ("Findings", "Events", "Anomalous windows", "Logon events", "Entities", "Network findings"):
             self.assertIn(want, names)
 
-    def test_entities_copied_whole(self):
+    def test_entities_from_what_the_mapper_pulled(self):
+        # spec R13: the graph build is retired; every entity the mapper pulled, summed over its pulls, the busiest
+        # first, its sources named, the long value whole
         rows = list(xlsx.read_rows(self.book, "Entities"))
-        self.assertEqual(rows, [ENT_HEAD] + ENT_ROWS)           # the long value whole, not its start and a pointer
+        self.assertEqual(rows, [ENT_HEAD] + ENT_ROWS)
 
     def test_network_findings_listed(self):
         rows = list(xlsx.read_rows(self.book, "Network findings"))
@@ -198,15 +218,10 @@ class ReadRowsTest(unittest.TestCase):
         self.assertEqual(n, 200_001)
         self.assertLess(peak, 8 << 20)
 
-    def test_damaged_entity_list_leaves_the_sheet_empty(self):
-        # review of 13.2: a damaged graph_entities.xlsx must not sink the report
+    def test_no_mapper_store_leaves_the_sheet_empty(self):
         from voyager.analyzers import incident
         with tempfile.TemporaryDirectory() as t:
-            ed_ = Path(t)
-            with zipfile.ZipFile(ed_ / "graph_entities.xlsx", "w") as z:
-                z.writestr("xl/workbook.xml", '<sheets><sheet name="Entities" sheetId="1"/></sheets>')
-                z.writestr("xl/worksheets/sheet1.xml", "<worksheet><sheetData><row")
-            self.assertEqual(list(incident._entity_rows(ed_, xlsx)), [])
+            self.assertEqual(list(incident._entity_rows(Path(t), str)), [])
 
     def test_missing_sheet_is_empty(self):
         with tempfile.TemporaryDirectory() as t:

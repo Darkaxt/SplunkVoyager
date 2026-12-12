@@ -293,8 +293,7 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
 
     // entity mapper form
     const emOpts = () => ({earliest: $('#em-earliest').value.trim(), latest: $('#em-latest').value.trim(),
-      include: $('#em-include').value, max_events: $('#em-max').value, bin: $('#em-bin').value, group: $('#em-group').value,
-      reset_range: $('#em-reset').checked});
+      include: $('#em-include').value, max_events: $('#em-max').value, reset_range: $('#em-reset').checked});
     async function mapValues(values, btn) {
       $('#em-err').textContent = '';
       if (btn) btn.disabled = true;
@@ -331,16 +330,6 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
       const b = e.target.closest('[data-unmap]');
       if (b) unmap([b.dataset.unmap], b);
     });
-    // K1: a change of the graph options redraws the graph and writes the report again (no Splunk search)
-    let mappedCount = 0;
-    async function redraw() {
-      $('#em-err').textContent = '';
-      if (!mappedCount) return;
-      try { await api(`${base}/entities/build`, {bin: $('#em-bin').value, group: $('#em-group').value}); refresh(); }
-      catch (e) { $('#em-err').textContent = e.message; }
-    }
-    $('#em-bin').onchange = redraw;
-    $('#em-group').onchange = redraw;
 
     // findings
     const TOP = 50, PAGE = 500;
@@ -508,7 +497,6 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
         <span class="muted">${esc(s.earliest)} → ${esc(s.latest || 'now')}</span>
         <button class="x" data-unmap="${esc(s.value)}" title="Remove this value and its Splunk results">×</button></span>`).join('') : '<div class="empty">Nothing yet.</div>';
       // O3: what the page opens is the toolbar's Report and Workbook (and each run's attack map)
-      mappedCount = e.seeds.length;
       for (const [id, file] of [['#inv-report', inv.report], ['#inv-workbook', inv.workbook]]) {
         const a = $(id);
         if (a) { a.hidden = !file; if (file) a.href = `/inv/${slug}/files/${file}`; }

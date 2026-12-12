@@ -1,31 +1,26 @@
 #!/usr/bin/env python3
 """
-pivot_graph.py - IOC pivot graph with an animated timeline, built from Splunk exports.
+pivot_graph.py - the entity mapper's Splunk side: searches the key entities and stores what they pull.
 
   1. seed    Stage 1 in Splunk: hourly counts of an IOC by index/sourcetype (cheap), then
              raw pulls (_time, _raw, host only) for every index/sourcetype under a size
              threshold. Both run through splunk_export.py: resumable, sleep-proof.
-  2. build   Everything else on the laptop: entity extraction (IPs, URLs, domains, emails,
-             accounts, hosts), binning, graph, one self-contained HTML file.
+  2. seeds   Several IOCs searched together, each event stored once and tagged with the values it matches.
   3. status  What a case folder holds.
 
-Expanding a node = seeding the case again with that entity.
+The pulls land in the case's mapper.db (voyager/mapper_store.py); the analyzers and the incident report read them
+there. Entity extraction (extract) and redaction (redact) live here too.
 
 Examples
   python pivot_graph.py seed cases\\acct "<ACCOUNT>" --earliest 2026-10-15 --latest 2026-11-16
-  python pivot_graph.py build cases\\acct -o cases\\acct\\graph.html
-  python pivot_graph.py seed cases\\acct "10.1.2.3" --earliest 2026-10-20 --latest 2026-10-23
-  python pivot_graph.py build cases\\acct --sanitize -o graph_shareable.html
+  python pivot_graph.py seeds cases\\acct "10.1.2.3" "<ACCOUNT>" --earliest 2026-10-20 --latest 2026-10-23
 """
 import argparse
 import csv
 import importlib.util
 import glob
 import hashlib
-import time
-import html
 import json
-import os
 import shutil
 import re
 import sys
@@ -37,7 +32,6 @@ from urllib.parse import quote, quote_plus, unquote, unquote_plus, urlparse
 HERE = Path(__file__).resolve().parents[1]          # the repository root
 from voyager import progress  # noqa: E402
 from voyager import exportfiles  # noqa: E402  (export folders: part files or export.zip)
-from voyager.htmlsafe import json_for_script  # noqa: E402
 from voyager import common  # noqa: E402
 from voyager.common import spl_quote  # noqa: E402,F401
 from voyager import voyager_settings as _vs  # noqa: E402  (shared with the Voyager web app: data/settings.json)
@@ -725,405 +719,6 @@ def extract(raw, host_field=None):
 
 
 # =========================================================================== build
-def cmd_build(args):
-    # one or more case folders; seeds with the same value in several cases are kept once (first case wins)
-    progress.stage("Build graph")
-    seed_list = []          # (case_dir, seed dict)
-    seen_vals = {}
-    for cdir in args.case:
-        c = case_load(cdir)
-        for sd in c["seeds"]:
-            lv = sd["value"].lower()
-            if lv in seen_vals:
-                print(f"note: seed {_shown(sd)!r} is in both {seen_vals[lv]} and {cdir}; using {seen_vals[lv]}",
-                      file=sys.stderr)
-                continue
-            seen_vals[lv] = cdir
-            seed_list.append((cdir, sd))
-    if not seed_list:
-        sys.exit(f"No seeds in {', '.join(args.case)}. Run `seed` first.")
-    case = {"seeds": [sd for _, sd in seed_list]}
-    # Y2: a value mapped as a credential is named by its tag and shape in everything the graph writes
-    from voyager import cred_seeds
-    cmask = cred_seeds.masker([sd["value"] for sd in case["seeds"] if sd.get("kind") == "credential"],
-                              Path(args.case[0]) if args.case else None)
-    group = args.group
-    bin_s = args.bin * 60
-    if bin_s not in (60, 300, 900, 3600):
-        sys.exit("--bin must be 1, 5, 15 or 60 (minutes)")
-
-    def src_id(idx, st):
-        """Source node for an index/sourcetype pair, per --group."""
-        if group == "sourcetype":
-            return f"st:{st}", st
-        if group == "index":
-            return f"ix:{idx}", idx
-        return f"st:{idx}/{st}", f"{idx} · {st}"
-
-    # what each pull kept (<case>/mapper.db); an earlier version's pulls (part files) are read into it once (U1)
-    from voyager import mapper_store as ms
-    cdirs = list(dict.fromkeys(c for c, _ in seed_list))
-    for cdir in cdirs:
-        ms.ingest_legacy(cdir, log=lambda m: print(m, file=sys.stderr, flush=True))
-    readers = {cdir: ms.Reader(cdir) for cdir in cdirs}
-    raw_metas = [(cdir, meta) for cdir, sd in seed_list for meta, _ in seed_raw(cdir, sd)]
-    total_ev = sum(readers[c].events(ms.run_of(c, Path(m).parent)) for c, m in raw_metas)
-    print(f"Reading what {len(raw_metas)} raw pull(s) kept of {total_ev:,} events", file=sys.stderr)
-    t_start, done_ev, src_i = time.time(), 0, 0
-    # long tail: entities too rare in a source to ever be drawn or listed get only a compact counter
-    tail = {}            # key -> [count, first, last, source bitmask]
-    tail_src = []        # source labels, index = bit
-    full_per_src = max(args.max_entities, args.table_limit)
-    nodes = {}      # id -> node
-    edges = {}      # (a, b) -> edge
-    samples = defaultdict(list)
-
-    def node(nid, **kw):
-        n = nodes.get(nid)
-        if n is None:
-            n = nodes[nid] = {"id": nid, "count": 0, "first": None, "last": None, "seeds": set(), **kw}
-        return n
-
-    def touch(n, t, c=1):
-        n["count"] += c
-        n["first"] = t if n["first"] is None else min(n["first"], t)
-        n["last"] = t if n["last"] is None else max(n["last"], t)
-
-    def edge(a, b, kind):
-        e = edges.get((a, b))
-        if e is None:
-            e = edges[(a, b)] = {"s": a, "t": b, "kind": kind, "bins": defaultdict(int), "count": 0}
-        return e
-
-    seed_keys = {}
-    seed_terms = {}
-    for sd in case["seeds"]:
-        v = sd["value"]
-        k = ent_key_for_seed(v)
-        seed_terms[v] = variants(v)
-        for _, var in seed_terms[v]:
-            seed_keys[var.lower()] = k
-        seed_keys[v.lower()] = k
-    key_set = set(seed_keys.values())
-    for cdir, sd in seed_list:
-        sk = seed_keys[sd["value"].lower()]
-        sn = node(sk, type=sk.split(":", 1)[0], label=sd["value"], seed=True)
-        sn["seed"] = True
-        st_nodes = seed_stage1(cdir, sd)
-        print(f"seed {_shown(sd)!r}: {len(st_nodes)} index/sourcetype pair(s) -> "
-              f"{len({src_id(i, t)[0] for i, t in st_nodes})} source node(s) (--group {group})", file=sys.stderr)
-        for (idx, st), d in st_nodes.items():
-            nid, lbl = src_id(idx, st)
-            n = node(nid, type="source", label=lbl, by_index={}, by_st={})
-            n["by_index"][idx] = n["by_index"].get(idx, 0) + d["count"]
-            n["by_st"][st] = n["by_st"].get(st, 0) + d["count"]
-            n["seeds"].add(sd["value"])
-            edge(sk, nid, "seed")      # bins and first/last filled after the raw pulls (exact when pulled)
-            n["stage1"] = n.get("stage1", 0) + d["count"]
-        # raw pulls
-        raw_bins = {}       # (index, sourcetype) -> {fine bin: events of this seed}
-        raw_span = {}       # (index, sourcetype) -> [exact first, exact last] event time
-        rd = readers[cdir]
-        for meta, tag in seed_raw(cdir, sd):
-            m = json.loads(Path(meta).read_text(encoding="utf-8"))
-            nid, lbl = src_id(m["index"], m["sourcetype"])
-            src_i += 1
-            run, tg = ms.run_of(cdir, Path(meta).parent), ("" if tag is None else tag)
-            sev = rd.events(run)
-            t_src = time.time()
-            print(f"[{src_i}/{len(raw_metas)}] {m['index']} · {m['sourcetype']}  ({sev:,} events pulled)",
-                  file=sys.stderr, flush=True)
-            n = node(nid, type="source", label=lbl, by_index={}, by_st={})
-            n["pulled"] = True
-            nev = 0
-            per_ent = {}   # key -> [count, tmin, tmax, type, label, {bin: n}]
-            rb = raw_bins.setdefault((m["index"], m["sourcetype"]), defaultdict(int))
-            rt = raw_span.setdefault((m["index"], m["sourcetype"]), [None, None])
-            p = rd.pull(run, tg)                 # this value's events in the pull (before dedup), 60-s bins
-            if p:
-                for b, c in p["bins"].items():
-                    rb[int(b // bin_s * bin_s)] += c
-                rt[0] = p["tmin"] if rt[0] is None else min(rt[0], p["tmin"])
-                rt[1] = p["tmax"] if rt[1] is None else max(rt[1], p["tmax"])
-                vc = n.setdefault("variants", {})
-                for vl, c in sorted(p["variants"].items()):
-                    vc[vl] = vc.get(vl, 0) + c
-                nev = p["nev"]                   # counted once: an event pulled before counts there
-            # direct seed <-> seed link: events of this pull that also hold another seed (any form), each once
-            for a, b2, cnt, tmin, tmax, cb in rd.co(run, tg):
-                if a not in key_set or b2 not in key_set:
-                    continue                     # a value no longer in the case
-                e = edge(a, b2, "cooccur")
-                for b, c in cb.items():
-                    e["bins"][int(b // bin_s * bin_s)] += c
-                e["count"] += cnt
-                e["first"] = tmin if "first" not in e else min(e["first"], tmin)
-                e["last"] = max(e.get("last", tmax), tmax)
-                if not samples.get((a, b2)):
-                    samples[(a, b2)] = [{"t": t, "raw": raw if args.no_redact else redact(raw), "src": src_id(i_, s_)[1]}
-                                        for t, raw, i_, s_ in rd.co_samples(a, b2)]
-            smp = rd.samples(run, tg)
-            for typ, low, val, cnt, tmin, tmax, eb in rd.entities(run, tg):
-                k = seed_keys.get(low, f"{typ}:{low}")   # value of any seed -> that seed's node
-                if k == sk:
-                    continue
-                pe = per_ent.get(k)
-                if pe is None:
-                    tv = (nodes[k]["type"], nodes[k]["label"]) if k in nodes and nodes[k].get("seed") else (typ, val)
-                    pe = per_ent[k] = [0, tmin, tmax, tv[0], tv[1], {}]
-                pe[0] += cnt
-                pe[1], pe[2] = min(pe[1], tmin), max(pe[2], tmax)
-                for b, c in eb.items():
-                    bb = int(b // bin_s * bin_s)
-                    pe[5][bb] = pe[5].get(bb, 0) + c
-                sl = samples[(nid, k)]
-                for ev_id, t in smp.get((typ, low), ()):
-                    if len(sl) < 3 and (cdir, ev_id, t) not in sl:
-                        sl.append((cdir, ev_id, t))  # a pointer: the text is read only for what reaches the HTML
-            n["raw_events"] = n.get("raw_events", 0) + nev
-            for fld, v in (("by_index", m["index"]), ("by_st", m["sourcetype"])):
-                if not n[fld].get(v):           # no stage-1 count for it: use the pulled events
-                    n[fld][v] = n[fld].get(v, 0) + nev
-            done_ev += sev
-            print(f"      {nev:,} events, {len(per_ent):,} entities in {time.time() - t_src:,.0f}s"
-                  f"  | overall {done_ev / max(total_ev, 1):.0%}", file=sys.stderr, flush=True)
-            ranked = sorted(per_ent, key=lambda k: -per_ent[k][0])
-            if len(ranked) > full_per_src:
-                if n["label"] not in tail_src:
-                    tail_src.append(n["label"])
-                bit = 1 << tail_src.index(n["label"])
-                for k in ranked[full_per_src:]:
-                    if k in nodes:
-                        continue            # already a full node from another source: keep it complete
-                    cnt, tmin, tmax = per_ent[k][:3]
-                    tr = tail.get(k)
-                    if tr is None:
-                        tail[k] = [cnt, tmin, tmax, bit]
-                    else:
-                        tr[0] += cnt; tr[1] = min(tr[1], tmin); tr[2] = max(tr[2], tmax); tr[3] |= bit
-                    samples.pop((nid, k), None)
-                    del per_ent[k]
-            for k, (cnt, tmin, tmax, typ, lbl, bins) in per_ent.items():
-                en = node(k, type=typ, label=lbl)
-                en["seeds"].add(sd["value"])
-                e = edge(nid, k, "entity")
-                for b, c in bins.items():
-                    e["bins"][b] += c
-                e["count"] += cnt
-                touch(en, tmin, cnt)
-                touch(en, tmax, 0)
-                e["first"] = tmin if "first" not in e else min(e["first"], tmin)
-                e["share"] = max(e.get("share", 0), cnt / max(nev, 1))
-            per_ent = None
-        # seed -> source activity: exact (from the pulled events) where pulled, hourly stage-1 counts otherwise
-        for (idx, st), d in st_nodes.items():
-            nid, _ = src_id(idx, st)
-            e = edge(sk, nid, "seed")
-            rb = raw_bins.get((idx, st))
-            if rb:
-                for b, c in rb.items():
-                    e["bins"][b] += c
-                    e["count"] += c
-                t0, t1 = raw_span[(idx, st)]
-            else:
-                for b, c in d["bins"].items():
-                    e["bins"][b] += c
-                    e["count"] += c
-                t0, t1 = min(d["bins"]), max(d["bins"]) + BIN - 1
-                if bin_s < BIN:
-                    nodes[nid]["coarse"] = True
-            for n_ in (nodes[nid], sn):
-                touch(n_, t0, 0)
-                touch(n_, t1, 0)
-
-    # merge seed nodes that are also entities (expansions) - same key, nothing to do; mark infra
-    src_nodes = [n for n in nodes.values() if n["type"] == "source"]
-    deg = defaultdict(int)
-    for (a, b), e in edges.items():
-        if e["kind"] == "entity":
-            deg[b] += 1
-    for (a, b), e in edges.items():
-        if e["kind"] != "entity":
-            continue
-        n = nodes[b]
-        src = nodes[a]
-        if (e.get("share", 0) >= args.infra_share and src.get("raw_events", 0) >= 50) or \
-                (len(src_nodes) >= 5 and deg[b] >= 0.6 * len(src_nodes)):
-            n["infra"] = True
-    # cap entities per source node for drawing (table keeps all)
-    keep = set(nodes)
-    by_src = defaultdict(list)
-    for (a, b), e in edges.items():
-        if e["kind"] == "entity":
-            by_src[a].append((e["count"], b))
-    dropped = 0
-    for a, lst in by_src.items():
-        lst.sort(reverse=True)
-        for _, b in lst[args.max_entities:]:
-            if not nodes[b].get("seed") and not nodes[b].get("hidden"):
-                nodes[b]["hidden"] = True
-                dropped += 1
-
-    # full entity list -> workbook (X3; the HTML only carries what a browser can handle)
-    out = args.output or str(Path(args.case[0]) / (("combined_" if len(args.case) > 1 else "") +
-                                                ("graph_sanitized.html" if args.sanitize else "graph.html")))
-    srcs_of = defaultdict(list)
-    for (a, b), e in edges.items():
-        if e["kind"] == "entity":
-            srcs_of[b].append(nodes[a]["label"])
-    all_ents = sorted((n for n in nodes.values() if n["type"] != "source" and not n.get("seed")),
-                      key=lambda n: -n["count"])
-    list_path = None                         # the entity list's path (a workbook since Stage 4.2)
-    if not args.sanitize:
-        from voyager.xlsx import write_xlsx
-        list_path = str(Path(out).with_name(Path(out).stem + "_entities.xlsx"))
-        ts = lambda t: datetime.fromtimestamp(t, timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
-        day = lambda t: ts(t) if t else ""
-
-        def ent_rows():
-            for n in all_ents:
-                yield [n["type"], n["label"], n["count"], day(n["first"]), day(n["last"]),
-                       "yes" if n.get("infra") else "", "" if n.get("hidden") else "yes",
-                       " | ".join(sorted(srcs_of[n["id"]]))]
-            for k, (cnt, tmin, tmax, mask) in sorted(tail.items(), key=lambda kv: -kv[1][0]):
-                if nodes.get(k) is not None:    # rare here, but a full node elsewhere: already written above
-                    continue
-                typ, _, val = k.partition(":")
-                yield [typ, val, cnt, ts(tmin), ts(tmax), "", "",
-                       " | ".join(sorted(l for i, l in enumerate(tail_src) if mask >> i & 1))]
-        write_xlsx(list_path, [("Entities", ["type", "value", "events", "first_utc", "last_utc", "infrastructure",
-                                            "in_graph", "sources"],
-                                (cred_seeds.mask_data(r, cmask) for r in ent_rows()))])
-    # keep in the HTML: everything drawn, plus the busiest hidden entities for the table
-    nodes_all = set(nodes)
-    extra = [n["id"] for n in all_ents if n.get("hidden")][:args.table_limit]
-    keep_ids = {n["id"] for n in nodes.values() if n["type"] == "source" or n.get("seed") or not n.get("hidden")}
-    keep_ids.update(extra)
-    left_out = len(nodes) - len(keep_ids)
-    if left_out:
-        nodes = {k: v for k, v in nodes.items() if k in keep_ids}
-        edges = {k: v for k, v in edges.items() if k[0] in keep_ids and k[1] in keep_ids}
-        samples = defaultdict(list, {k: v for k, v in samples.items() if k[0] in keep_ids and k[1] in keep_ids})
-
-    # read back the sample events that are still referenced
-    wanted = defaultdict(set)
-    for v in samples.values():
-        for x in v:
-            if isinstance(x, tuple):
-                wanted[x[0]].add(x[1])
-    texts = {}
-    if not args.sanitize:
-        for cdir, ids in wanted.items():
-            for i, r in readers[cdir].texts(ids).items():
-                texts[(cdir, i)] = r if args.no_redact else redact(r)
-    for rd in readers.values():
-        rd.close()
-    for k in list(samples):
-        samples[k] = [x if isinstance(x, dict) else {"t": x[2], "raw": texts.get((x[0], x[1]), "")}
-                      for x in samples[k]]
-
-    # sanitisation
-    mapping = {}
-    if args.sanitize:
-        counters = defaultdict(int)
-        for n in sorted(nodes.values(), key=lambda n: (n["first"] or 0)):
-            typ = n["type"]
-            if typ == "source":
-                counters["idx"] += 1
-                n["label"] = f"SOURCE_{counters['idx']}"
-                n.pop("by_index", None)
-                n.pop("by_st", None)
-            else:
-                counters[typ] += 1
-                ph = f"{typ.upper()}_{counters[typ]}"
-                mapping[n["label"]] = ph
-                n["label"] = ph
-        samples.clear()
-
-    # serialise
-    def ser_node(n):
-        o = {k: v for k, v in n.items() if k != "seeds"}
-        o["seeds"] = sorted(mapping.get(s, s) for s in n["seeds"]) if args.sanitize else sorted(n["seeds"])
-        return o
-    out_nodes = [ser_node(n) for n in nodes.values()]
-    out_edges = []
-    # a fixed order: what a pull found first depends on which values the case held when it ran
-    for e in sorted(edges.values(), key=lambda e: (e["s"], e["t"], e["kind"])):
-        bins = sorted(e["bins"].items())
-        out_edges.append({"s": e["s"], "t": e["t"], "kind": e["kind"], "count": e["count"],
-                          "b": [[k, v] for k, v in bins], "share": round(e.get("share", 0), 4),
-                          "ft": e.get("first"), "last": e.get("last")})
-    samp = {} if args.sanitize else {f"{a}|{b}": v for (a, b), v in sorted(samples.items())}
-    seeds_out = [{"value": mapping.get(s["value"], s["value"]) if args.sanitize else s["value"],
-                  "key": seed_keys[s["value"].lower()], "earliest": s["earliest"], "latest": s["latest"],
-                  "variants": s.get("variants", ["as given"]),
-                  # the strings searched (as given, decoded, encoded...), for the report's Splunk links
-                  "terms": [] if args.sanitize or s.get("kind") == "credential" else [[l, v] for l, v in seed_terms[s["value"]]
-                                                     if l in s.get("variants", ["as given"])]}
-                 for s in case["seeds"]]
-    case_label, splunk_cfg = " + ".join(str(Path(c)) for c in args.case), {"base": (args.splunk_base or SETTINGS["splunk_base"]).rstrip("/"),
-                                                                                    "locale": args.locale or SETTINGS["splunk_locale"],
-                                                                                    "app": args.app or SETTINGS["splunk_app"] or "search"}
-    # E7: the anomalies of each case, on its source nodes and the timeline (a failure never stops the graph)
-    detections = []
-    node_ids = {n["id"] for n in out_nodes}
-    for cdir in cdirs:
-        try:
-            from voyager.analyzers.anomalies import detect
-            res = detect.analyse(cdir)
-        except Exception as e:                       # noqa: BLE001 - reported, the graph is still written
-            print(f"note: anomalies of {cdir} not computed: {e}", file=sys.stderr)
-            continue
-        for f in res["findings"]:
-            nid = src_id(f["idx"], f["st"])[0]
-            detections.append({"cat": f["cat"], "sev": f["sev"], "title": f["title"], "criterion": f["criterion"],
-                               "t0": f["t0"], "t1": f["t1"], "count": f["count"],
-                               "node": nid if nid in node_ids else None, "source": f["source"],
-                               "detail": f.get("detail", ""), "value": f.get("value", "")})
-    if args.sanitize:
-        # node ids embed raw values (ip:..., st:index/sourcetype): replace every id with an opaque one
-        idmap = {n["id"]: f"n{i}" for i, n in enumerate(out_nodes)}
-        for n in out_nodes:
-            n["id"] = idmap[n["id"]]
-        for e in out_edges:
-            e["s"], e["t"] = idmap[e["s"]], idmap[e["t"]]
-        for sd in seeds_out:
-            sd["key"] = idmap.get(sd["key"], sd["key"])
-            sd["earliest"] = sd["latest"] = ""
-        case_label, splunk_cfg = "<case>", {"base": "", "locale": "", "app": ""}
-        detections = [{"cat": d["cat"], "sev": d["sev"], "title": d["title"], "criterion": d["criterion"],
-                       "t0": d["t0"], "t1": d["t1"], "count": d["count"], "node": idmap.get(d["node"])}
-                      for d in detections]
-    data = {
-        "generated": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        "title": args.title, "sanitized": bool(args.sanitize), "bin": bin_s,
-        "api": None if args.sanitize else args.voyager_api,
-        "nodes": out_nodes, "edges": out_edges, "samples": samp, "seeds": seeds_out,
-        "case": case_label, "cases": [] if args.sanitize else [str(Path(c)) for c in args.case],
-        "splunk": splunk_cfg, "detections": detections,
-    }
-    data = cred_seeds.mask_data(data, cmask)
-    blob = json_for_script(data, separators=(",", ":"))
-    Path(out).write_text(TEMPLATE.replace("__TITLE__", html.escape(args.title)).replace("__DATA__", blob),
-                         encoding="utf-8")
-    ents = all_ents
-    n_tail = sum(1 for k in tail if k not in nodes_all)
-    for e in edges.values():
-        if e["kind"] == "cooccur":
-            print(f"seed link {cmask(nodes[e['s']]['label'])!r} <-> {cmask(nodes[e['t']]['label'])!r}: "
-                  f"{e['count']} event(s)",
-                  file=sys.stderr)
-    print(f"Graph: {len(case['seeds'])} seed(s), {len(src_nodes)} source node(s), {len(ents) + n_tail:,} entities "
-          f"({sum(1 for n in ents if n.get('infra'))} infrastructure, {dropped} hidden beyond --max-entities). "
-          f"Written to {out} ({os.path.getsize(out) / 1e6:.1f} MB)", file=sys.stderr)
-    left_out += n_tail
-    if left_out:
-        print(f"{left_out:,} low-count hidden entities left out of the HTML table (--table-limit {args.table_limit:,})"
-              + (f"; all are in {list_path}" if list_path else ""), file=sys.stderr)
-    elif list_path:
-        print(f"Entity list: {list_path}", file=sys.stderr)
-
-
 def ent_key_for_seed(v):
     s = v.strip()
     if RE_IP.fullmatch(s):
@@ -1158,8 +753,6 @@ def cmd_status(args):
 
 
 # =========================================================================== template
-_TEMPLATE_PATH = HERE / "templates" / "reports" / "pivot_graph_template.html"
-TEMPLATE = _TEMPLATE_PATH.read_text(encoding="utf-8") if _TEMPLATE_PATH.is_file() else "__EMBEDDED__"
 
 
 def _seed_options(s):
@@ -1209,30 +802,6 @@ def main():
     for p_ in (s, ss):
         _seed_options(p_)
 
-    b = sub.add_parser("build", help="extract entities locally and write the HTML graph")
-    b.add_argument("case", nargs="+", help="one or more case folders; several are combined into one graph")
-    b.add_argument("-o", "--output")
-    b.add_argument("--bin", type=int, default=5,
-                   help="time resolution in minutes: 1, 5 (default), 15 or 60. Pulled sources use their exact "
-                        "event times; sources over the pull limit only have hourly counts")
-    b.add_argument("--group", choices=["sourcetype", "index", "index-sourcetype"], default="sourcetype",
-                   help="one source node per sourcetype (default; its indexes are merged), per index, "
-                        "or per index/sourcetype pair (the old behaviour)")
-    b.add_argument("--table-limit", type=int, default=20000,
-                   help="hidden (not drawn) entities kept in the HTML table, busiest first (default 20000); "
-                        "the full list always goes to *_entities.xlsx")
-    b.add_argument("--title", default="IOC pivot graph")
-    b.add_argument("--voyager-api", help=argparse.SUPPRESS)   # set by the Voyager GUI: in-page "Search it" buttons
-    b.add_argument("--sanitize", action="store_true", help="replace every identifier by a placeholder, drop raw samples")
-    b.add_argument("--no-redact", action="store_true",
-                   help="keep credentials in URLs / password= fields as found (default: redacted in the graph)")
-    b.add_argument("--max-entities", type=int, default=80, help="entities drawn per source node (all are in the table)")
-    b.add_argument("--infra-share", type=float, default=0.5,
-                   help="entity in at least this share of a node's events is flagged as infrastructure")
-    b.add_argument("--splunk-base", default=None, help="for pivot links (default: Voyager settings)")
-    b.add_argument("--locale", default=None)
-    b.add_argument("--app", default=None)
-
     t = sub.add_parser("status", help="show what the case holds")
     t.add_argument("case")
 
@@ -1242,7 +811,7 @@ def main():
             a.iocs = list(a.iocs) + rest[1:]
         else:
             ap.error("unrecognized arguments: " + " ".join(rest))
-    {"seed": cmd_seed, "seeds": cmd_seeds, "build": cmd_build, "status": cmd_status}[a.cmd](a)
+    {"seed": cmd_seed, "seeds": cmd_seeds, "status": cmd_status}[a.cmd](a)
 
 
 if __name__ == "__main__":

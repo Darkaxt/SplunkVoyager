@@ -90,7 +90,12 @@ def kind_family(raw, terms):
     role is the first canonical field (in the family's order) whose value holds the key entity, spaced for a person
     ("target account"); the action the first of ACTION_FIELDS it has."""
     from voyager import families
-    f, got = families.read({"_raw": raw})
+    try:
+        f, got = families.read({"_raw": raw})
+    except Exception as e:      # a family's bug must not lose the pull: the kind stays, unread
+        print(f"a family could not read a kind's example ({type(e).__name__}: {e}); it is left unread",
+              file=sys.stderr)
+        return None
     if f is None:
         return None
     got = {k: str(v) for k, v in (got or {}).items() if v not in (None, "")}
@@ -576,7 +581,7 @@ def stage1(cdir, run, col="count"):
 
 
 class Reader:
-    """What cmd_build reads of one case."""
+    """What the digest reads of one case's pulls."""
     def __init__(self, cdir):
         self.cdir = Path(cdir)
         self.con = connect(cdir)

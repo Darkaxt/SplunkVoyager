@@ -1,4 +1,4 @@
-"""Q6: parser coverage over the transform windows of every investigation, per run and rolling (event-weighted)."""
+"""Q6: parser coverage over what every investigation's entity mapper pulled (and older transform windows), per run and rolling (event-weighted)."""
 import json
 import sqlite3
 import sys
@@ -32,6 +32,27 @@ def graph(inv_root, slug, runs):
     con.close()
 
 
+def mapper(inv_root, slug, pulls):
+    """pulls: {run: (sourcetype, [(kind signature, events, read by a family)])}: an investigation's mapper.db (spec
+    R13: what the entity mapper pulled, each kind read by a family or not)."""
+    ed = Path(inv_root) / slug / "entities"
+    ed.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(ed / "mapper.db")
+    con.executescript("CREATE TABLE kind (run TEXT, tag TEXT, sig TEXT, n INTEGER, tmin REAL, tmax REAL, ev INTEGER, "
+                      "PRIMARY KEY (run, tag, sig));"
+                      "CREATE TABLE kind_fam (run TEXT, tag TEXT, sig TEXT, fam TEXT, role TEXT, action TEXT, "
+                      "fields TEXT, PRIMARY KEY (run, tag, sig)) WITHOUT ROWID;")
+    for run, (st, kinds) in pulls.items():
+        (ed / run).mkdir(parents=True, exist_ok=True)
+        (ed / run / "node.json").write_text(json.dumps({"index": "main", "sourcetype": st}))
+        for sig, n, read in kinds:
+            con.execute("INSERT INTO kind VALUES (?, '', ?, ?, 0, 0, 0)", (run, sig, n))
+            if read:
+                con.execute("INSERT INTO kind_fam VALUES (?, '', ?, 'fam', '', '', '{}')", (run, sig))
+    con.commit()
+    con.close()
+
+
 class CoverageTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -48,6 +69,16 @@ class CoverageTest(unittest.TestCase):
         (self.root / "broken").mkdir()
         (self.root / "broken" / "graph.db").write_bytes(b"not a database")
         self.assertEqual(coverage(self.root)["runs"], [])
+
+    def test_the_entity_mappers_pulls_count(self):
+        """Spec R13: nothing new writes graph.db; what the mapper pulled and the families read is the coverage."""
+        mapper(self.root, "m", {"seeds/01_x/raw/main__app": ("app", [("a", 30, True), ("b", 70, False)]),
+                                "seeds/01_x/raw/main__fw": ("fw", [("c", 50, True)])})
+        c = coverage(self.root)
+        self.assertEqual([(r["inv"], r["run"], r["events"], r["parsed"]) for r in c["runs"]], [("m", "mapper", 150, 80)])
+        self.assertEqual(c["unparsed"], [{"sourcetype": "app", "events": 70, "pseudonym": None}])
+        graph(self.root, "old", [("r1", 1, [({"fw": 10}, 10)])])                # older investigations still count
+        self.assertEqual(coverage(self.root)["rolling"]["events"], 160)
 
     def test_event_weighted(self):
         # a tiny fully parsed run must not outweigh a big unparsed one: 10/10 and 0/990 -> 1%, not 50%
@@ -77,13 +108,6 @@ class CoverageTest(unittest.TestCase):
         graph(self.root, "a", [("r1", 1, [({"a": 30, "b": 10}, 20)])])         # windows from before the field
         self.assertEqual([(u["sourcetype"], u["events"]) for u in coverage(self.root)["unparsed"]],
                          [("a", 15), ("b", 5)])
-
-    def test_summary_keeps_parsed_per_sourcetype(self):
-        from collections import Counter
-        from voyager.graph.extract import summarize
-        s = summarize(Counter({"fw": 3, "px": 2}), 3, Counter({"fw": 3}))
-        self.assertEqual(s["parsed_sourcetypes"], {"fw": 3})
-        self.assertNotIn("parsed_sourcetypes", summarize(Counter({"fw": 3}), 0))
 
 
 if __name__ == "__main__":

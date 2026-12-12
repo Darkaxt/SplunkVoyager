@@ -71,8 +71,8 @@ class OlderLayoutsTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertTrue((d / "entities" / "auth_report.html").is_file())
         self.assertEqual({p: p.read_bytes() for p in (d / "entities").rglob("part-*")}, before)    # never changed
-        g = tms.graph(d / "entities")
-        self.assertTrue(any(n["id"] == "st:fw:traffic" for n in g["nodes"]))
+        g = tms.shape(d / "entities")                                   # read into the one store (spec R13)
+        self.assertTrue(any(st == "fw:traffic" for _, st, _ in g["seen"]))
 
     def test_removal_takes_the_new_stores(self):
         d = investigation(self.root, "new")

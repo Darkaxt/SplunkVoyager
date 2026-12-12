@@ -104,8 +104,8 @@ class LoopTest(unittest.TestCase):
         # 13.3 full suite: the job runner fills in "{python}" only on its own step, not on the commands given here
         import sys
         from voyager import cred_seeds
-        cred_seeds.loop(self.ed, ["{python}", "-m", "x", "seeds"], ["{python}", "-m", "x", "build"],
-                        ["{python}", "-m", "x", "report"], run=self.fake(report_adds=None))
+        cred_seeds.loop(self.ed, ["{python}", "-m", "x", "seeds"], ["{python}", "-m", "x", "report"],
+                        run=self.fake(report_adds=None))
         self.assertTrue(self.calls)
         self.assertEqual({c[0] for c in self.calls}, {sys.executable})
 
@@ -132,12 +132,11 @@ class LoopTest(unittest.TestCase):
 
     def loop(self, run):
         from voyager import cred_seeds
-        return cred_seeds.loop(self.ed, ["py", "-m", "x", "seeds", "case"], ["py", "-m", "x", "build"],
-                               ["py", "-m", "x", "report"], run=run)
+        return cred_seeds.loop(self.ed, ["py", "-m", "x", "seeds", "case"], ["py", "-m", "x", "report"], run=run)
 
     def test_two_rounds_then_stop(self):
         self.assertEqual(self.loop(self.fake()), 0)
-        self.assertEqual([c[3] for c in self.calls], ["seeds", "build", "report"] * 2)
+        self.assertEqual([c[3] for c in self.calls], ["seeds", "report"] * 2)       # R13: no graph build
         seeds = [c for c in self.calls if c[3] == "seeds"]
         self.assertTrue(all(c[-1] == "--credentials" for c in seeds))
         for c in self.calls:
@@ -150,8 +149,8 @@ class LoopTest(unittest.TestCase):
         self.assertEqual(self.calls, [])
 
     def test_a_failed_step_stops(self):
-        self.assertEqual(self.loop(self.fake(fail="build")), 2)
-        self.assertEqual([c[3] for c in self.calls], ["seeds", "build"])
+        self.assertEqual(self.loop(self.fake(fail="report")), 2)
+        self.assertEqual([c[3] for c in self.calls], ["seeds", "report"])
 
     def test_a_search_that_maps_nothing_does_not_loop(self):
         self.assertNotEqual(self.loop(self.fake(add=False, report_adds=None)), 0)
@@ -225,11 +224,10 @@ class WorkbenchTest(unittest.TestCase):
 
     def test_jobs_end_with_the_step(self):
         self.check_last(self.wb.start_entities("case", ["198.51.100.7"]))
-        self.check_last(self.wb.rebuild_graph("case"))
         self.check_last(self.wb._report_job(self.d))
 
     def test_no_instance_no_step(self):
-        with mock.patch.object(self.wb, "_instance", side_effect=ValueError("no instance")):
+        with mock.patch.object(self.wb, "_common_export_args", side_effect=ValueError("no instance")):
             self.assertEqual(self.steps(self.wb._report_job(self.d))[-1]["name"], "Incident report")
 
     def test_page_names_the_tag(self):
@@ -265,14 +263,15 @@ class WorkbenchTest(unittest.TestCase):
 
 
 class OutputsTest(unittest.TestCase):
-    """Y2, Y3: graph and report of an investigation with a credential mapped value; the value is only in the
+    """Y2, Y3: entity list and report of an investigation with a credential mapped value; the value is only in the
     report's Credentials found table."""
 
     @classmethod
     def setUpClass(cls):
         from test_anomalies import iso
         from test_incident_report import SECRET, build_chain
-        from test_mapper_stream import graph, stream_copy
+        from test_mapper_stream import stream_copy
+        from voyager import xlsx
         from test_single_report import run_incident
         cls.secret = SECRET
         cls.tag = "cred-" + hashlib.sha256(SECRET.encode()).hexdigest()[:8]
@@ -300,8 +299,9 @@ class OutputsTest(unittest.TestCase):
         cls.ed = cls.inv / "entities"
         stream_copy(src, cls.ed)
         cls.r1 = run_incident(cls.inv)                                  # writes credentials_found.json
-        cls.g = json.dumps(graph(cls.ed))
-        cls.r2 = run_incident(cls.inv)                                  # the report with the graph inside
+        cls.r2 = run_incident(cls.inv)                                  # the report, the value mapped
+        # spec R13: the entity list is the workbook's Entities sheet, read from mapper.db
+        cls.g = json.dumps(list(xlsx.read_rows(cls.ed / "incident_events.xlsx", "Entities")))
         cls.html = (cls.ed / "incident_report.html").read_text(encoding="utf-8")
         cls.md = (cls.ed / "incident_report.md").read_text(encoding="utf-8")
 
@@ -319,10 +319,9 @@ class OutputsTest(unittest.TestCase):
         self.assertEqual(row["verdict"], "in clear")
         self.assertRegex(row["ref"], r"^K\d+$")
 
-    def test_graph_holds_no_value(self):
+    def test_entity_list_holds_no_value(self):
         self.assertNotIn(self.secret, self.g)
-        self.assertRegex(self.g, r"password (of \S+ \(K\d+\)|K\d+)|a password found in clear")
-        self.assertNotIn(self.secret, (self.ed / "graph.html").read_text(encoding="utf-8"))
+        self.assertIn("203.0.113.7", self.g)                     # the list is there, only the value is not
 
     def test_report_holds_it_only_in_credentials_found(self):
         from test_creds_table import section

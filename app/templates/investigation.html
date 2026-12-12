@@ -13,10 +13,9 @@
         {% if inv.notes %} · {{ inv.notes }}{% endif %}
       </div>
     </div>
-    <div><a class="b" id="inv-report" target="_blank" href="/inv/{{ inv.slug }}/files/{{ inv.report or 'entities/incident_report.html' }}" {% if not inv.report %}hidden{% endif %} title="One report of the investigation: what happened, summary, timeline, steps with their evidence, credentials found, anomalous activity, logons, indicators. Every job that changes it writes it again">Report</a>
+    <div><a class="b primary" href="{{ url_for('workbench.workspace_page', slug=inv.slug) }}" title="The investigation workspace: the signal canvas, the live report and the timeline, in sync; add or drop key entities, mark episodes as baseline, export the report">Workspace</a>
+    <a class="b" id="inv-report" target="_blank" href="/inv/{{ inv.slug }}/files/{{ inv.report or 'entities/incident_report.html' }}" {% if not inv.report %}hidden{% endif %} title="One report of the investigation: what happened, summary, timeline, steps with their evidence, credentials found, anomalous activity, logons, indicators. Every job that changes it writes it again">Report</a>
     <a class="b" id="inv-workbook" href="/inv/{{ inv.slug }}/files/{{ inv.workbook or 'entities/incident_events.xlsx' }}" {% if not inv.workbook %}hidden{% endif %} title="Every row behind the report in one Excel file: findings, events, anomalous windows, logon events, every entity of the mapped values, every network run's findings">Workbook</a>
-    <a class="b" href="{{ url_for('workbench.workspace_page', slug=inv.slug) }}" title="The investigation workspace: the signal canvas, the live report and the timeline, in sync">Workspace</a>
-    <a class="b" href="{{ url_for('workbench.graph_page', slug=inv.slug) }}" title="Splunktego: pivot on entities, facts arrive newest first">Graph</a>
     <button class="danger" id="inv-delete" title="Stops its jobs and removes all its data">Delete investigation</button></div>
   </div>
   <div id="range-editor" class="panel" style="display:none;margin-top:10px">
@@ -76,35 +75,28 @@
 
     <!-- entity mapper -->
     <div class="panel">
-      <h2>Entity mapper <span class="muted" style="font-weight:400">· evolution graph</span></h2>
+      <h2>Key entities <span class="muted" style="font-weight:400">· entity mapper</span></h2>
       <label class="f">Values to search, one per line (address, host, account, URL, password...)</label>
       <textarea id="em-values" rows="3" placeholder="203.0.113.7&#10;cb.attacker.example"></textarea>
-      <div class="hint">Each value is searched across all indexes in every encoding it may appear in; busy sources are counted, smaller ones pulled for the graph.</div>
+      <div class="hint">Each value is searched across all indexes in every encoding it may appear in; busy sources are counted, smaller ones pulled for the report and the workspace.</div>
       <div class="row">
         <div><label class="f">Earliest</label><input type="text" id="em-earliest" placeholder="{{ inv.earliest }}"></div>
         <div><label class="f">Latest</label><input type="text" id="em-latest" placeholder="{{ inv.latest }}"></div>
       </div>
-      <div class="hint">Empty = the investigation's range. Each value keeps its own range, so values can cover different periods in the same graph.</div>
+      <div class="hint">Empty = the investigation's range. Each value keeps its own range, so values can cover different periods in the same investigation.</div>
       <label class="hint" style="display:block;margin-top:6px;cursor:pointer"><input type="checkbox" id="em-reset">
         New range replaces the earlier search, for values already mapped (their results are searched again)</label>
       <details>
-        <summary>Pull and graph options</summary>
+        <summary>Pull options</summary>
         <div class="row">
           <div><label class="f">Pull raw events up to (per source)</label><input type="number" id="em-max" value="500000"></div>
           <div><label class="f">Always pull sources containing</label><input type="text" id="em-include" placeholder="e.g. weblogic"></div>
         </div>
-        <div class="row">
-          <div><label class="f">Time resolution</label>
-            <select id="em-bin"><option value="1">1 minute</option><option value="5" selected>5 minutes</option><option value="15">15 minutes</option><option value="60">1 hour</option></select></div>
-          <div><label class="f">Source nodes</label>
-            <select id="em-group"><option value="sourcetype" selected>per sourcetype</option><option value="index">per index</option><option value="index-sourcetype">per index + sourcetype</option></select></div>
-        </div>
-        <div class="hint">Changing the time resolution or the source nodes redraws the graph and the incident report from what is already pulled; Splunk is not searched.</div>
       </details>
       <div class="actions">
         <button class="primary" id="em-run">Search and map</button>
         <span id="em-analyzers">{% for a in inv.entities.analyzers %}{% if a.listed is sameas false %}{% elif a.broken %}<span class="pill" title="This analyzer cannot load: {{ a.error }}">{{ a.name }}: cannot load</span>{% else %}<button data-analyzer="{{ a.name }}" {% if not inv.entities.seeds %}disabled{% endif %} title="{{ a.description }}">{{ a.title }}</button>{% endif %}{% endfor %}</span>
-        <button id="em-clear" class="danger" {% if not inv.entities.seeds %}disabled{% endif %} title="Remove every mapped value with its Splunk results, the graph and the analyzers' outputs">Remove all</button>
+        <button id="em-clear" class="danger" {% if not inv.entities.seeds %}disabled{% endif %} title="Remove every mapped value with its Splunk results and the analyzers' outputs">Remove all</button>
         <span class="err" id="em-err"></span>
       </div>
       <details style="margin-top:6px">

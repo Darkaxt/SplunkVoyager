@@ -21,8 +21,7 @@ MOVED = ["attack_store", "auth_analysis", "auth_samples", "bf_check", "blocklist
          "splunk_export", "updater", "voyager_settings"]
 COMMANDS = ["attack_store", "auth_analysis", "auth_samples", "bf_check", "exportfiles", "network_feed",
             "network_map", "pivot_graph", "splunk_export"]
-TEMPLATES = ["attack_map_app.html", "auth_report_template.html", "network_map_template.html",
-             "pivot_graph_template.html"]
+TEMPLATES = ["attack_map_app.html", "auth_report_template.html", "network_map_template.html"]
 SKIP = ("venv", "tests", "payload_analyzer", "tools", ".git", ".superpowers", "data", "debug")
 
 
@@ -77,8 +76,7 @@ class CommandTest(unittest.TestCase):
 
     def test_templates_load_from_another_folder(self):
         code = ("import os, sys; sys.path.insert(0, sys.argv[1]); os.chdir(sys.argv[2]);"
-                "from voyager import pivot_graph, network_map, auth_analysis;"
-                "assert pivot_graph.TEMPLATE.lstrip().startswith('<'), 'pivot';"
+                "from voyager import network_map, auth_analysis;"
                 "assert network_map.template().lstrip().startswith('<'), 'map';"
                 "assert auth_analysis.template()[0].lstrip().startswith('<'), 'auth'")
         with tempfile.TemporaryDirectory() as tmp:
@@ -125,8 +123,7 @@ class JobTest(unittest.TestCase):
 
 class Release4LaunchTest(unittest.TestCase):
     """A Release 4 job's stored steps name these scripts by path; jobrun runs them as package modules (U1)."""
-    SCRIPTS = ["voyager/transform_job.py", "voyager/graph/legacy.py", "voyager/sources/structure_job.py",
-               "voyager/sources/github.py", "voyager/sources/profiler.py"]
+    SCRIPTS = ["voyager/sources/structure_job.py", "voyager/sources/github.py", "voyager/sources/profiler.py"]
 
     def test_release4_step_argv_runs_as_a_module(self):
         from voyager import jobrun

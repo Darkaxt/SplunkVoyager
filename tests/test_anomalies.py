@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tests"))
 
-from test_mapper_stream import graph, stream_copy  # noqa: E402
+from test_mapper_stream import stream_copy  # noqa: E402
 
 from voyager.analyzers.anomalies import detect, report, rules  # noqa: E402
 
@@ -288,20 +288,6 @@ class CaseTest(unittest.TestCase):
         self.assertTrue(any(e["kind"] == "detection" for e in facts["entities"]))
         self.assertEqual(summary["findings"], len(self.res["findings"]))
 
-    def test_graph_carries_detections(self):
-        g = graph(self.ed)
-        cats = {d["cat"] for d in g["detections"]}
-        self.assertTrue({"spike", "new", "web", "ids", "volume"} <= cats)
-        ids = [d for d in g["detections"] if d["cat"] == "ids"][0]
-        self.assertTrue(any(n["id"] == ids["node"] for n in g["nodes"]))
-        s = graph(self.ed, "--sanitize")
-        blob = json.dumps(s["detections"])
-        self.assertNotIn(IP, blob)
-        self.assertNotIn("item.php", blob)          # raw events stay out; rule criteria are generic text
-        self.assertNotIn("access", blob)
-        self.assertTrue(all(set(d) <= {"cat", "sev", "title", "criterion", "t0", "t1", "count", "node"}
-                            for d in s["detections"]))
-
     def test_kept_hits_are_judged_by_the_current_rules(self):
         """A rule fixed in a later release must reach investigations pulled before it: the rule ids stored at pull
         time are a pre-filter, the current rules decide (#153 kept 16,590 Windows events of a since-fixed rule)."""
@@ -380,15 +366,6 @@ class NoCapTest(unittest.TestCase):
     def test_report_timeline_draws_the_sources_hourly(self):
         t = (ROOT / "templates" / "reports" / "anomalies_report_template.html").read_text(encoding="utf-8")
         self.assertIn("D.series", t)                               # E7: the sources' hourly events, findings marked
-
-
-class TemplateTest(unittest.TestCase):
-    def test_resizable_fit_and_save(self):
-        t = (ROOT / "templates" / "reports" / "pivot_graph_template.html").read_text(encoding="utf-8")
-        for needle in ('id="split-side"', 'id="split-tl"', "localStorage", "Fit lanes", "Save timeline",
-                       "prefers-color-scheme:dark", "D.detections"):
-            self.assertIn(needle, t)
-        self.assertIsNone(re.search(r"#tl\{[^}]*height:190px", t))
 
 
 if __name__ == "__main__":

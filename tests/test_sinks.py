@@ -3,8 +3,6 @@ file-serving routes) stay data."""
 import io
 import json
 import re
-import shutil
-import subprocess
 import sys
 import tempfile
 import unittest
@@ -92,56 +90,12 @@ class ScriptEmbeddingTest(unittest.TestCase):
         self.assertEqual(json.loads(b)["facts"], facts)
         self.assertIn("<title>&lt;/script&gt;", html)
 
-    def test_pivot_graph(self):
-        with tempfile.TemporaryDirectory() as d:
-            case = Path(d) / "case"
-            case.mkdir()
-            (case / "case.json").write_text(json.dumps({"seeds": [{"value": HOSTILE[1], "slug": "01_x", "earliest": "0", "latest": "now"}]}),
-                                             encoding="utf-8")
-            out = Path(d) / "graph.html"
-            r = subprocess.run([sys.executable, "-B", str(ROOT / "pivot_graph.py"), "build", str(case), "-o", str(out),
-                                "--title", HOSTILE[0]], capture_output=True, text=True, cwd=d)
-            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-            html = out.read_text(encoding="utf-8")
-        b = self.assert_inert(html, '"title"')
-        data = json.loads(b)
-        self.assertEqual(data["title"], HOSTILE[0])
-        self.assertEqual([s_["value"] for s_ in data["seeds"]], [HOSTILE[1]])
-
     def test_templates_escape_statuses(self):
         """Statuses come from the logs: every page escapes them like the other values."""
         for f in ("network_map_template.html", "attack_map_app.html"):
             src = (ROOT / "templates" / "reports" / f).read_text(encoding="utf-8")
             line = next(l for l in src.splitlines() if "<dt>Statuses</dt>" in l)
             self.assertIn("${esc(", line, f)
-
-    def test_pivot_copy_command_ends_options(self):
-        """The 'copy command' of a node: its label comes after "--", so a label can't be read as an option."""
-        src = (ROOT / "templates" / "reports" / "pivot_graph_template.html").read_text(encoding="utf-8")
-        cmd = re.search(r"const cmd=`([^`]*)`", src).group(1)
-        self.assertTrue(cmd.endswith("-- ${shq(n.label)}"), cmd)
-        self.assertIn("seed ${shq(", cmd)
-
-    @unittest.skipUnless(shutil.which("node"), "needs node")
-    def test_pivot_copy_command_quoting(self):
-        """shq gives one PowerShell argument in which nothing expands: $(...), backticks, %VAR%, & and ; stay text."""
-        src = (ROOT / "templates" / "reports" / "pivot_graph_template.html").read_text(encoding="utf-8")
-        shq = re.search(r"^const shq=.*$", src, re.M).group(0)
-        values = ["plain.host-1", "-rf", "a'b", "$(calc)", "`whoami`", "%PATH%", "a & b; c | d", 'x"y', "é ü", "a’; calc", "@admin", "a,b"]
-        out = subprocess.run(["node", "-e", shq + "\nprocess.stdout.write(JSON.stringify(" + json.dumps(values) + ".map(shq)))"],
-                             capture_output=True, text=True, encoding="utf-8", check=True).stdout
-        got = dict(zip(values, json.loads(out)))
-        self.assertEqual(got["plain.host-1"], "plain.host-1")
-        for v in values[1:]:
-            q = got[v]
-            self.assertTrue(q.startswith("'") and q.endswith("'"), q)
-            body = q[1:-1]
-            for c in "'‘’‚‛":            # PowerShell reads all of these as a single quote
-                body = body.replace(c + c, "\0" + c)
-                self.assertNotIn(c, body.replace("\0" + c, ""), q)   # no lone quote can end the argument early
-                body = body.replace("\0" + c, c)
-            self.assertEqual(body, v)
-
 
 class SplQuotingTest(unittest.TestCase):
     def test_values_stay_one_quoted_term(self):

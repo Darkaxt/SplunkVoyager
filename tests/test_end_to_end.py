@@ -307,7 +307,7 @@ class EndToEndTest(unittest.TestCase):
             voyager_settings.save({"instances": [{"name": "mock", "base": self.base, "locale": "en-GB"}]})
             inv = wb.create_investigation("GUI test", "1792454400", "1792713600")
             jn = wb.start_network(inv["slug"], "index=web sourcetype=access_combined", chunk="1d")
-            je = wb.start_entities(inv["slug"], ["203.0.113.7"], bin_min=1)
+            je = wb.start_entities(inv["slug"], ["203.0.113.7"])
             deadline = time.time() + 300
             while time.time() < deadline:
                 st = {j["id"]: j for j in wb.get_investigation(inv["slug"])["jobs"]}
@@ -390,7 +390,7 @@ class EndToEndTest(unittest.TestCase):
             # Y1: the passwords the report found in clear were searched too; the page names them by tag only
             self.assertTrue(seeds[1:])
             self.assertTrue(all(s["credential"] and s["value"].startswith("cred-") for s in seeds[1:]))
-            self.assertTrue((wb.inv_dir(inv["slug"]) / "entities" / "graph.html").is_file())   # inside the report (O1)
+            self.assertFalse((wb.inv_dir(inv["slug"]) / "entities" / "graph.html").exists())   # R13: no graph build
             # re-analyse the finished export (as after updating Payload Analyzer): no Splunk step
             rep = wb.inv_dir(inv["slug"]) / "network" / jn / "report.html"
             rep.unlink()
@@ -424,6 +424,14 @@ class EndToEndTest(unittest.TestCase):
             left = {j["id"] for j in wb.get_investigation(inv["slug"])["jobs"]}
             self.assertFalse({jn, jr} & left)
             self.assertFalse((wb.inv_dir(inv["slug"]) / "network" / jn).exists())
+            # the report job the deletion starts (K1) ends before the folder goes: it holds the entities lock
+            for _ in range(300):
+                if all(j["status"] not in ("running", "waiting", "queued")
+                       for j in wb.get_investigation(inv["slug"])["jobs"]):
+                    break
+                time.sleep(1)
+            self.assertTrue(all(j["status"] not in ("running", "waiting", "queued")
+                                for j in wb.get_investigation(inv["slug"])["jobs"]))
         finally:
             voyager_settings.SETTINGS_PATH, wb.INV_ROOT = orig_settings, orig_root
             for k, v in saved.items():
@@ -463,6 +471,24 @@ class EndToEndTest(unittest.TestCase):
             if saved is not None:
                 os.environ["SPLUNK_BASE"] = saved
 
+    @staticmethod
+    def store(case):
+        """What the entity mapper keeps of a case (spec R13: mapper.db is the one store): the sources its pulls
+        came from, the entities it extracted, the pairs seen in one event and the sample events."""
+        import sqlite3
+        con = sqlite3.connect(Path(case) / "mapper.db")
+        try:
+            runs = [r for (r,) in con.execute("SELECT DISTINCT run FROM ent")]
+            ents = set(con.execute("SELECT typ, low FROM ent"))
+            co = [(a, b) for a, b in con.execute("SELECT a, b FROM co")]
+            raws = [r for (r,) in con.execute("SELECT raw FROM sample_ev")]
+            var = {lbl for (lbl,) in con.execute("SELECT label FROM pt_var")}
+        finally:
+            con.close()
+        sts = {json.loads((Path(case) / r / "node.json").read_text())["sourcetype"] for r in runs
+               if (Path(case) / r / "node.json").is_file()}
+        return {"sourcetypes": sts, "ents": ents, "co": co, "raws": raws, "variants": var}
+
     def test_entity_mapper(self):
         case = Path(self.tmp.name, "case")
         for v in ("198.51.100.23", "cb.attacker.example"):
@@ -470,14 +496,11 @@ class EndToEndTest(unittest.TestCase):
                         "--poll", "1")
         self.assertFalse(list(case.rglob("part-*")))           # Stage 4.3: no pulled event is kept as a file
         self.assertTrue((case / "mapper.db").is_file())
-        self.run_py("pivot_graph.py", "build", case, "-o", case / "graph.html", "--bin", "1")
-        html = (case / "graph.html").read_text(encoding="utf-8")
-        self.assertIn("fw:traffic", html)
-        self.assertIn("linux_secure", html)
-        self.assertIn('"kind":"cooccur"', html)       # the two seeds appear in the same web request
-        self.assertRegex(html, "TCP_MISS/200[^\"]*(pad ){250}")   # N4: a 1,000-character sample event is kept whole
-        self.assertTrue((case / "graph_entities.xlsx").is_file())          # X3
-        self.assertFalse((case / "graph_entities.csv").exists())
+        one = self.store(case)
+        self.assertTrue({"fw:traffic", "linux_secure"} <= one["sourcetypes"], one["sourcetypes"])
+        self.assertTrue(any("198.51.100.23" in a + b and "cb.attacker.example" in a + b for a, b in one["co"]),
+                        one["co"])                    # the two seeds appear in the same web request
+        self.assertTrue(any(re.search("TCP_MISS/200.*(pad ){250}", r) for r in one["raws"]))   # N4: kept whole
         # the same two values searched together: one search, shared events stored once, the same graph
         both = Path(self.tmp.name, "case_both")
         r = self.run_py("pivot_graph.py", "seeds", both, "198.51.100.23", "cb.attacker.example", "--earliest", "1792454400",
@@ -492,9 +515,8 @@ class EndToEndTest(unittest.TestCase):
         self.assertTrue(any("mvappend(" not in json.loads(m.read_text())["query"] for m in both.glob("groups/*/raw/*/manifest.json")))
         cj = json.loads((both / "case.json").read_text())
         self.assertTrue(all(s_["done"] and s_["group"] for s_ in cj["seeds"]))
-        self.run_py("pivot_graph.py", "build", both, "-o", both / "graph.html", "--bin", "1")
-        norm = lambda h: re.sub(r'"(generated|case|slug)":"[^"]*"|"cases":\[[^\]]*\]', "", h)
-        self.assertEqual(norm(html), norm((both / "graph.html").read_text(encoding="utf-8")))
+        two = self.store(both)
+        self.assertEqual((one["sourcetypes"], one["ents"]), (two["sourcetypes"], two["ents"]))   # the same entities
         st = self.run_py("pivot_graph.py", "status", both).stdout
         self.assertIn("raw", st)
         again = self.run_py("pivot_graph.py", "seeds", both, "198.51.100.23", "--earliest", "1792454400",
@@ -524,14 +546,7 @@ class EndToEndTest(unittest.TestCase):
         case = Path(self.tmp.name, "case_enc")
         self.run_py("pivot_graph.py", "seed", case, "../etc/passwd", "--earliest", "1792454400", "--latest", "1792713600",
                     "--poll", "1")
-        self.run_py("pivot_graph.py", "build", case, "-o", case / "graph.html", "--bin", "1")
-        html = (case / "graph.html").read_text(encoding="utf-8")
-        self.assertIn('"terms":', html)
-        self.assertIn('["url-encoded","..%2Fetc%2Fpasswd"]', html.replace(", ", ","))
-        self.assertIn('["as given","../etc/passwd"]', html.replace(", ", ","))
-        self.assertIn("const sq=v=>", html)
-        self.assertIn("${srcSpl(n)} ${sq(s)}", html)        # source pivots use every form
-        self.assertIn('"url-encoded":', html)                # the events were found through the encoded form
+        self.assertIn("url-encoded", self.store(case)["variants"])    # found through the encoded form
 
 
 if __name__ == "__main__":

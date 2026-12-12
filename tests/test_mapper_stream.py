@@ -104,19 +104,21 @@ def stream_copy(src, dst):
             p.unlink()
 
 
-def graph(cdir, *extra):
-    out = Path(cdir) / "graph.html"
-    subprocess.run([sys.executable, str(ROOT / "pivot_graph.py"), "build", str(cdir), "-o", str(out), "--bin", "1",
-                    *extra], check=True, capture_output=True, cwd=ROOT)
-    html = out.read_text(encoding="utf-8")
-    return json.loads(re.search(r'<script type="application/json" id="data">(.*?)</script>', html, re.S).group(1))
-
-
-def shape(g):
-    nodes = {n["id"]: {k: v for k, v in n.items()} for n in g["nodes"]}
-    edges = {(e["s"], e["t"], e["kind"]): (e["count"], e["b"], e["ft"], e["last"], e["share"]) for e in g["edges"]}
-    samples = {k: len(v) for k, v in g["samples"].items()}
-    return nodes, edges, samples
+def shape(cdir):
+    """What the entity mapper keeps of a case (spec R13: mapper.db is the one store), an earlier version's part
+    files read into it first, as the analyzers do."""
+    from voyager import mapper_store as ms
+    ms.ingest_legacy(cdir, log=lambda m: None)
+    con = sqlite3.connect(Path(cdir) / "mapper.db")
+    try:
+        q = lambda s: sorted(con.execute(s).fetchall())
+        return {"ent": q("SELECT run, tag, typ, low, val, n, tmin, tmax FROM ent"),
+                "co": q("SELECT a, b, run, tag, n, tmin, tmax FROM co"),
+                "kind": q("SELECT run, tag, sig, n, tmin, tmax FROM kind"),
+                "seen": q("SELECT idx, st, count(*) FROM seen GROUP BY idx, st"),
+                "raws": q("SELECT raw FROM sample_ev")}
+    finally:
+        con.close()
 
 
 def parts_anywhere(d):
@@ -134,34 +136,25 @@ class GraphTest(unittest.TestCase):
         new = Path(self.tmp.name, "new")
         stream_copy(self.old, new)
         self.assertEqual(parts_anywhere(new), [])
-        a, b = graph(self.old), graph(new)
-        na, ea, sa = shape(a)
-        nb, eb, sb = shape(b)
-        self.assertEqual(set(na), set(nb))
-        for k in na:
-            self.assertEqual(na[k], nb[k], k)
-        self.assertEqual(ea, eb)
-        self.assertEqual(sa, sb)
-        both = {(s, t, k) for s, t, k in ea} | {(t, s, k) for s, t, k in ea}
-        self.assertIn(("ip:" + A2, "ip:" + B2, "cooccur"), both)          # seed pair in one event
-        self.assertIn(("ip:" + IP, "ioc:" + ACC, "cooccur"), both)
-        self.assertEqual(na["st:fw:traffic"]["raw_events"], 18 + 3 + 2)  # the two shared events counted once
-        self.assertTrue(all("Hunter2" not in x["raw"] for v in b["samples"].values() for x in v))   # redacted
-        self.assertTrue(any("Hunter2" in x["raw"] for v in graph(new, "--no-redact")["samples"].values() for x in v))
+        a, b = shape(self.old), shape(new)
+        self.assertEqual(a, b)
+        pairs = {frozenset((x, y)) for x, y, *_ in a["co"]}
+        self.assertTrue(any(A2 in " ".join(p) and B2 in " ".join(p) for p in pairs), pairs)   # seed pair in one event
+        self.assertTrue(any(IP in " ".join(p) and ACC.lower() in " ".join(p).lower() for p in pairs), pairs)
+        self.assertIn(("net", "fw:traffic", 18 + 3 + 2), a["seen"])      # the two shared events counted once
 
     def test_old_dump_investigation_still_reads(self):
         """U1: a pre-4.3 case builds, its parts are read where they are and never changed."""
         before = {p: p.read_bytes() for p in self.old.rglob("*") if p.is_file()}
-        g = graph(self.old)
-        self.assertTrue(any(n["id"] == "st:fw:traffic" for n in g["nodes"]))
+        g = shape(self.old)
+        self.assertTrue(any(st == "fw:traffic" for _, st, _ in g["seen"]))
         import auth_analysis
         events, stats = auth_analysis.read_dump(self.old, log=lambda m: None)
         self.assertEqual([e["account"] for e in events if e["kind"] == "logon"], [ACC])
         for p, data in before.items():
             self.assertEqual(p.read_bytes(), data, p)
         self.assertTrue((self.old / "mapper.db").is_file())
-        again = graph(self.old)                                          # read once: the second build is the same
-        self.assertEqual(shape(again), shape(g))
+        self.assertEqual(shape(self.old), g)                              # read once: the second read is the same
 
     def test_resumed_read_counts_the_folders_already_read(self):
         """Review: the stage line of a resumed read says how far it is, not how many folders this run read."""
@@ -199,8 +192,7 @@ class GraphTest(unittest.TestCase):
         finally:
             con.close()
         self.assertEqual(wins, 18 // 3 + 1)                                  # six windows of three, then the mark
-        a, b = shape(graph(self.old)), shape(graph(new))
-        self.assertEqual(a, b)
+        self.assertEqual(shape(self.old), shape(new))
 
 
     def test_removing_a_value_forgets_its_pulls(self):
@@ -230,9 +222,7 @@ class GraphTest(unittest.TestCase):
         cj = json.loads((new / "case.json").read_text())
         cj["seeds"] = [s for s in cj["seeds"] if s["value"] != A2]
         (new / "case.json").write_text(json.dumps(cj))
-        g = graph(new)
-        self.assertNotIn("ip:" + A2, {n["id"] for n in g["nodes"]})
-        self.assertFalse([e for e in g["edges"] if "ip:" + A2 in (e["s"], e["t"])])
+        self.assertFalse([r for r in shape(new)["ent"] if r[0].startswith("seeds/03_a2/")])
 
 
 class AuthTest(unittest.TestCase):
@@ -355,10 +345,9 @@ class MockRunTest(unittest.TestCase):
                 self.assertGreater(con.execute("SELECT count(*) FROM auth_block").fetchone()[0], 0)   # linux_secure
             finally:
                 con.close()
-            g = graph(case)
-            self.assertTrue(any(e["kind"] == "cooccur" for e in g["edges"]))
-            self.assertTrue(any(re.search("TCP_MISS/200[^\"]*(pad ){250}", x["raw"])
-                                for v in g["samples"].values() for x in v))    # N4: a sample event kept whole
+            g = shape(case)
+            self.assertTrue(g["co"])
+            self.assertTrue(any(re.search("TCP_MISS/200.*(pad ){250}", r) for (r,) in g["raws"]))   # N4: kept whole
 
 
 if __name__ == "__main__":

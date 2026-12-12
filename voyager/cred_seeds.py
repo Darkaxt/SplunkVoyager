@@ -1,16 +1,16 @@
 """Y1-Y2 (Release 13.3): passwords the report finds in clear searched again as mapped values.
 
 Each password the report's Credentials found lists in clear (is_password: MIN_LEN characters or more, not a token),
-not yet mapped and not unmapped by the user, is searched as a mapped value of the kind credential; the graph and
-report are written again, and new passwords found that way are searched in turn. Nothing else is searched on its own
+not yet mapped and not unmapped by the user, is searched as a mapped value of the kind credential; the report is
+written again, and new passwords found that way are searched in turn. Nothing else is searched on its own
 (owner, 2026-12-11: "instead of focusing on what matter, like leaked passwords, it started adding every type of
 network artifact"). Such a value is named by whose it is and its row (label()) everywhere but the report's
 Credentials found table.
 
-    python -m voyager.cred_seeds ENTITIES_DIR --seeds JSON --build JSON --report JSON
+    python -m voyager.cred_seeds ENTITIES_DIR --seeds JSON --report JSON
 
-The three JSON arguments are the argv of the seeds search (without values: it reads them from the investigation's
-files with --credentials), the graph build and the report; none of them holds a value."""
+The two JSON arguments are the argv of the seeds search (without values: it reads them from the investigation's
+files with --credentials) and the report; neither holds a value."""
 import argparse
 import hashlib
 import html
@@ -143,8 +143,8 @@ def mask_data(obj, mask):
     return obj
 
 
-def loop(ed, seeds, build, report, run=None):
-    """Search what is pending, write the graph and report again, until nothing new is pending. Returns 0, the
+def loop(ed, seeds, report, run=None):
+    """Search what is pending, write the report again, until nothing new is pending. Returns 0, the
     failed step's exit code, or 1 when a search mapped none of its values (it would loop)."""
     run = run or (lambda argv: subprocess.call(argv))
     rounds = 0
@@ -156,7 +156,7 @@ def loop(ed, seeds, build, report, run=None):
         rounds += 1
         print(f"Round {rounds}: searching {len(todo)} password(s) found by the report: "
               + ", ".join(label(v, ed) for v in todo), flush=True)
-        for i, argv in enumerate((list(seeds) + ["--credentials"], build, report)):
+        for i, argv in enumerate((list(seeds) + ["--credentials"], report)):
             rc = run([sys.executable if a == "{python}" else a for a in argv])     # as the job runner does
             if rc:
                 return rc
@@ -169,10 +169,9 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("entities")
     ap.add_argument("--seeds", required=True)
-    ap.add_argument("--build", required=True)
     ap.add_argument("--report", required=True)
     a = ap.parse_args(argv)
-    sys.exit(loop(a.entities, json.loads(a.seeds), json.loads(a.build), json.loads(a.report)))
+    sys.exit(loop(a.entities, json.loads(a.seeds), json.loads(a.report)))
 
 
 if __name__ == "__main__":

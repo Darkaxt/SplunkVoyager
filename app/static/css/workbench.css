@@ -23,7 +23,7 @@
 .wb button, .wb .b { background:var(--panel2); color:var(--text); border:1px solid var(--line); border-radius:5px;
   padding:6px 12px; font:inherit; font-size:13px; cursor:pointer; white-space:nowrap; }
 .wb button:hover, .wb .b:hover { border-color:var(--accent); text-decoration:none; }
-.wb button.primary { background:var(--accent); border-color:var(--accent); color:#0d1b26; font-weight:600; }
+.wb button.primary, .wb a.b.primary { background:var(--accent); border-color:var(--accent); color:#0d1b26; font-weight:600; }
 .wb button.danger:hover { border-color:var(--bad); color:var(--bad); }
 .wb button:disabled { opacity:.5; cursor:default; }
 .wb .actions { display:flex; gap:8px; align-items:center; margin-top:14px; flex-wrap:wrap; }

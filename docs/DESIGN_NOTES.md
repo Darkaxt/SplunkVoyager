@@ -16,7 +16,7 @@ loaded whole). Splunk's search disk quota (2 GB) is the third: searches are spli
 | Web server | `run.py` | `app/` (Flask, served by waitress on 127.0.0.1) | pages and the JSON API; reads job and store files, never runs a long step itself |
 | Updater | thread of `run.py` | `voyager/updater.py` | fast-forwards the checkout from `main` (auto-update) and restarts the server |
 | Job runner | the server, detached (`python -m voyager.jobrun <job folder>`) | `voyager/jobrun.py` | runs a job's steps one after the other; survives the server closing or restarting |
-| Step | the job runner (`python -m voyager.<module> ...`) | `voyager/network_feed.py`, `voyager/attack_store.py`, `voyager/pivot_graph.py`, `voyager/transform_job.py`, `voyager/analyzers/run.py`, `voyager/graph/legacy.py`, `voyager/sources/profiler.py`, ... | one unit of work; its output goes to the job log |
+| Step | the job runner (`python -m voyager.<module> ...`) | `voyager/network_feed.py`, `voyager/attack_store.py`, `voyager/pivot_graph.py`, `voyager/analyzers/run.py`, `voyager/sources/profiler.py`, ... | one unit of work; its output goes to the job log |
 | Findings worker | the server, on demand | `voyager/findings_worker.py` | reads a large findings list at low priority and exits, so the server keeps only the page shown |
 
 The server and the job runner share state only through files: `job.json` (modified under a file lock,
@@ -51,8 +51,8 @@ An investigation folder:
 | `<inv>/investigation.json` | name, range, instance, format version |
 | `<inv>/jobs/<id>/` | `job.json` (steps, state), `log.txt`, `stage.json` |
 | `<inv>/network/<id>/` | one network run: `stream.db` (what each Splunk window kept), the analysis, `attack.db`, `findings/`, `report.html`, `attack_map.html` |
-| `<inv>/entities/` | the entity mapper: `case.json` (values), `mapper.db` (stage-1 counts, kept events of analyzers), reports |
-| `<inv>/graph.db` | the Splunktego graph: entities, relations and their provenance (`voyager/graph/store.py`) |
+| `<inv>/entities/` | the entity mapper: `case.json` (values), `mapper.db` (stage-1 counts, entities, kinds read by the families, kept events of analyzers: the one store the workspace and the report read), the incident report, its workbook and `workspace.json` |
+| `<inv>/graph.db` | an older release's transform graph: still read for parser coverage, nothing writes it any more |
 
 ## Data flow
 
@@ -62,8 +62,8 @@ An investigation folder:
 2. **Keep what matters, per window.** The sink keeps only what its analysis needs and commits the window in the
    same SQLite transaction that marks it done, so a killed run resumes after the last committed window:
    network runs keep request groups with payloads in `stream.db` (`voyager/network_stream.py`), the entity mapper
-   keeps stage-1 counts and the events analyzers asked for in `mapper.db` (`voyager/mapper_store.py`), transforms
-   fold facts into `graph.db` (`voyager/transform_job.py`). Raw logs are discarded once their facts are extracted.
+   keeps stage-1 counts, entities, kinds and the events analyzers asked for in `mapper.db`
+   (`voyager/mapper_store.py`). Raw logs are discarded once their facts are extracted.
 3. **Analyse.** Network runs: Payload Analyzer (vendored in `payload_analyzer/`, run by
    `voyager/network/runner.py` within a memory plan, in slices when large) gives the analysis; the attack store
    (`voyager/attack_store.py`) aggregates it into `attack.db` for the map. Entity mapper: analyzers
@@ -77,8 +77,8 @@ An investigation folder:
 - **Analyzers**: `*.py` files in the folder set under Settings that define `ANALYZER` (a subclass of
   `voyager/analyzers/base.py`), loaded beside the built-in authentication analysis. A file that fails to load is
   listed with its error; the others still run. See `docs/analyzers.md`.
-- **Transforms**: SPL templates by entity kind, built in (`voyager/transforms/builtin.json`) plus in-house JSON
-  files; machines chain them over several steps (`voyager/transforms/__init__.py`).
+- **Families**: the parsers that read each source's events into canonical fields (`voyager/families/`); the
+  entity mapper records which family reads each kind of event, and parser coverage counts them.
 
 ## Storage and versions
 

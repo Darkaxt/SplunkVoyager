@@ -1,5 +1,26 @@
 # Release notes
 
+## Release 15.5 (2026-12-12): export, and the old graph retired
+
+The last part of the workspace stage (spec R, stage B3).
+
+- **Export.** The workspace has **Export HTML** and **Workbook** buttons. Export HTML is one self-contained page
+  (no server, no external file): the report as the workspace shows it, with the episodes you marked as
+  baseline/expected shown as such. Workbook is the incident workbook.
+- **Mark a noisy entity.** Right-click an entity that is not a key entity: "Mark its episodes as baseline/expected"
+  marks all the episodes it appears in at once, and "Unmark its episodes" undoes it.
+- **A key entity's episodes** come from the steps it appears in (their values and accounts), so the canvas links it
+  to every episode it is part of.
+- **The old graph is retired.** The separate Graph page, its APIs, the graph build of the entity mapper and the
+  transforms/machines are gone: the workspace is the one view, and `entities/mapper.db` is the one store. "Expand"
+  is "Add as a key entity".
+- **The workbook's Entities sheet** comes from the entity mapper's store: type, value, events, first and last seen,
+  and the sources each was seen in.
+- **Parser coverage** is read from the mapper's store (and an older release's graph, when there is one).
+- A parser bug while reading a kind of event no longer loses the pull: the kind stays unread and the pull goes on.
+- Stored investigations keep working: their report is written again in the new format when opened. Old jobs that
+  named the retired graph build or transforms cannot be re-run; start a new search instead.
+
 ## Release 15.4 (2026-12-12): the investigation workspace
 
 The second part of the workspace stage (spec R, stage B2). An investigation page has a **Workspace** button that

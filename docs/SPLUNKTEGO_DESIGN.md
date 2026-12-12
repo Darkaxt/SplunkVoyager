@@ -1,5 +1,9 @@
 # Splunktego: design
 
+> Superseded in part (2026-12-12): spec R in `docs/MATURATION.md` replaced the graph page, its transforms and
+> machines with the investigation workspace (Release 15.5). Expanding an entity now adds it as a key entity of the
+> entity mapper; the sections below on transforms, machines and graph.db are history.
+
 Status: draft for the owner's approval (2026-12-08). When approved, it revises stages 3-7 of
 `docs/MATURATION.md` (now stages 3-8) (see "Effect on the maturation plan"). Stages 1-2 (R, S) are done and shipped as Release 1.
 

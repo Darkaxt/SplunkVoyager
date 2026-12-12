@@ -18,9 +18,8 @@ from voyager import jobrun, progress  # noqa: E402
 
 # the step modules that report their stage: each one's main work calls progress.stage
 INSTRUMENTED = ["voyager/network/runner.py", "voyager/network/report.py", "voyager/network_stream.py",
-                "voyager/attack_store.py", "voyager/pivot_graph.py", "voyager/graph/legacy.py",
-                "voyager/analyzers/run.py", "voyager/mapper_store.py", "voyager/transform_job.py",
-                "voyager/sources/profiler.py"]
+                "voyager/attack_store.py", "voyager/pivot_graph.py", "voyager/analyzers/run.py",
+                "voyager/mapper_store.py", "voyager/sources/profiler.py"]
 
 
 class StageFileTest(unittest.TestCase):
@@ -191,7 +190,7 @@ class WorkbenchStageTest(unittest.TestCase):
         search = ["{python}", "-m", "voyager.network_feed", "--base", "https://splunk.example.com", "--locale", "en-US"]
         self.assertFalse(steps(local))
         self.assertTrue(steps(local, search))
-        self.assertFalse(steps(["{python}", "-m", "voyager.transform_job", "--", "--base"]))   # a value, not an option
+        self.assertFalse(steps(["{python}", "-m", "voyager.analyzers.run", "--", "--base"]))   # a value, not an option
         jobrun.modify(self.jd / "job.json", lambda j: j.update(status="done", pid=None))
         self.assertFalse(self.wb.job_status(self.wb.inv_dir(self.slug), "network-9")["needs_session"])
 

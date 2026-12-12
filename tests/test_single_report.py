@@ -246,9 +246,6 @@ class JobsEndWithReportTest(unittest.TestCase):
     def test_search_and_map(self):
         self.assert_report(self.last_step(self.wb.start_entities("case", ["203.0.113.9"])))
 
-    def test_graph_options(self):
-        self.assert_report(self.last_step(self.wb.rebuild_graph("case", 15, "index")))
-
     def test_network_run(self):
         self.assert_report(self.last_step(self.wb.start_network("case", "index=web")))
 
@@ -342,7 +339,7 @@ class PageTest(unittest.TestCase):
         self.assertNotIn(">Open report<", js)
         self.assertIn("Open attack map", js)
         self.assertNotIn("em-rebuild", js)
-        self.assertIn("$('#em-bin').onchange", js)
+        self.assertNotIn("em-bin", js)                     # spec R13: the graph options are retired
 
 
 class ReviewFixTest(unittest.TestCase):

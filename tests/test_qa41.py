@@ -209,11 +209,6 @@ class TemplatesTest(unittest.TestCase):
         self.assertNotIn("D.items.indexOf(", s)
         self.assertNotIn(".join('|'), 'g')", s)
 
-    def test_pivot_sample_header_counts_every_connection(self):
-        s = self.src("pivot_graph_template.html")
-        self.assertNotIn("if(sm.length)tot+=e.count", s)
-
-
 if __name__ == "__main__":
     unittest.main()
 

@@ -15,7 +15,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tests"))
 
 import mock_splunk  # noqa: E402
-from voyager.graph import store as gstore  # noqa: E402
+from test_sources_coverage import graph, mapper  # noqa: E402
 from voyager.sources import profiler  # noqa: E402
 from voyager import families  # noqa: E402
 from voyager.sources.store import open_sources  # noqa: E402
@@ -88,13 +88,14 @@ class ProfilerTest(unittest.TestCase):
                          'index=* sourcetype="a\\"b\\\\c" | head 1000 | fields _time _raw index sourcetype source host')
         self.assertEqual(profiler.summary_spl("fw:traffic"), 'index=* sourcetype="fw:traffic" | head 1000 | fieldsummary')
 
+    def test_the_mappers_unparsed_sources_come_first_too(self):
+        """Spec R13: the entity mapper's pulls feed the profiler's order (kinds no family reads)."""
+        mapper(self.inv_root, "case-2", {"seeds/01_x/raw/main__app": ("app", [("a", 5, True), ("b", 7, False)]),
+                                         "seeds/01_x/raw/main__fw": ("fw", [("c", 9, True)])})
+        self.assertEqual(profiler.unparsed_sourcetypes(self.inv_root), {"app": 12})
+
     def test_queue_order_unparsed_first(self):
-        (self.inv_root / "case-1").mkdir()
-        g = gstore.open_store(self.inv_root / "case-1" / "graph.db")
-        g.set_run_meta("r1", {})
-        g.ingest_window("r1", {"n": 1, "earliest": 0, "latest": 1}, "", [],
-                        {"events": 1, "parsed": 0, "unparsed": 1, "sourcetypes": {"squid": 1}})
-        g.close()
+        graph(self.inv_root, "case-1", [("r1", 1, [({"squid": 1}, 0)])])
         searches = self.run_profiler()
         self.assertIn("| stats count by index, sourcetype", searches[0])
         by_count = sorted((st for st in self.counts() if st != "squid"), key=lambda s: -self.counts()[s])
@@ -396,7 +397,7 @@ class ProfilerScheduleTest(unittest.TestCase):
         c.environ_base["HTTP_X_VOYAGER_TOKEN"] = self.token
         html = c.get("/coverage").get_data(as_text=True)
         self.assertIn("Parser coverage", html)
-        self.assertIn("No transform has run yet", html)
+        self.assertIn("Nothing has been pulled yet", html)
         self.assertIn("70%", html)                                                  # the default target
 
 

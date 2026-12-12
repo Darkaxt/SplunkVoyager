@@ -251,7 +251,8 @@ class SelfUpdatingReportTest(unittest.TestCase):
 
     def test_the_page_refreshes_it(self):
         src = (ROOT / "app" / "routes" / "workbench.py").read_text(encoding="utf-8")
-        page = src[src.find("def investigation_page"):src.find("def graph_page")]
+        a = src.find("def investigation_page")
+        page = src[a:src.find("\ndef ", a + 1)]
         self.assertIn("refresh_report(slug)", page)
 
 

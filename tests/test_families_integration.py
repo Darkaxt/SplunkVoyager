@@ -1,10 +1,7 @@
 """Stage 10.2 (V1, V6 choice, V8): syslog envelopes read like the bare payload, the app family ranks last, and the
 facts of family-recognised events go into graph.db. Every fixture is invented (documentation addresses)."""
-import collections
 import json
-import sqlite3
 import sys
-import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -194,69 +191,6 @@ class ChoiceTest(unittest.TestCase):
         self.assertEqual([f.name for f in families.FAMILIES][-1], "app")
         for name in ("unix", "directory", "app"):
             self.assertIsNotNone(families.get(name), name)
-
-
-class GraphFactsTest(unittest.TestCase):
-    """V8: a transform window writes the facts of family-recognised events, the family as their parser."""
-
-    def test_family_facts_in_graph(self):
-        from voyager import analyzers, voyager_settings
-        from voyager import transform_job as tj
-        from voyager.graph import store as gstore
-        with tempfile.TemporaryDirectory() as tmp:
-            sp = Path(tmp, "settings.json")
-            sp.write_text("{}", encoding="utf-8")
-            with mock.patch.object(voyager_settings, "SETTINGS_PATH", sp):
-                analyzers._cache.clear()
-                inv = Path(tmp, "investigations", "case")
-                inv.mkdir(parents=True)
-                st = gstore.open_store(inv / "graph.db")
-                st.set_run_meta("r1.s0.ip.0", {"run": "r1", "step": 0, "transform": "anywhere", "kind": "ip",
-                                               "values": ["198.51.100.7"], "spl": 'index=* "198.51.100.7"'})
-                sink = tj.GraphSink(st, "r1.s0.ip.0", ["198.51.100.7"], "h")
-                sink.begin({"n": 1, "earliest": 0, "latest": 2e9})
-                sink.rows([{"_time": "2026-12-08T10:00:02+00:00", "_raw": events("win_kv.log")[0]["_raw"],
-                            "sourcetype": "acme:win", "host": "dc1", "index": "win"},
-                           {"_time": "2026-12-08T10:00:03+00:00", "_raw": "widget 198.51.100.7 spun",
-                            "sourcetype": "acme:widget", "host": "w1", "index": "app"}])
-                sink.commit({"n": 1, "earliest": 0, "latest": 2e9}, 2)
-                st.close()
-                analyzers._cache.clear()
-            con = sqlite3.connect(inv / "graph.db")
-            try:
-                rows = con.execute(
-                    "SELECT s.kind, s.key, r.rel, d.kind, d.key, p.parser, p.parser_version, p.sourcetype, p.excerpt "
-                    "FROM provenance p JOIN relations r ON r.id = p.relation JOIN entities s ON s.id = r.src "
-                    "JOIN entities d ON d.id = r.dst WHERE p.parser = 'windows'").fetchall()
-            finally:
-                con.close()
-        rels = {(r[0], r[1], r[2], r[3], r[4]) for r in rows}
-        self.assertIn(("account", "jdoe", "logged-on-to", "host", "ws-jdoe.corp.example"), rels)
-        self.assertTrue(all(r[6] == str(families.get("windows").version) and r[7] == "acme:win" and r[8]
-                            for r in rows))
-
-    def test_kinds_outside_the_graph_are_mapped_or_dropped(self):
-        from voyager import transform_job as tj
-        sink = tj.GraphSink.__new__(tj.GraphSink)
-        sink.agg = {}
-        fam = families.get("windows")
-        sink._add_facts(fam, [("account", "jdoe", "requested-ticket-for", "service", "HTTP/web01"),
-                              ("account", "jdoe", "accessed", "object", r"C:\Share\a.txt"),
-                              ("ip", "not-an-ip", "logged-on-as", "account", "jdoe")],
-                        {"index": "win", "sourcetype": "acme:win", "_raw": "x"}, 1.0)
-        kinds = {(k[0][0], k[1][0], k[2]) for k in sink.agg}
-        self.assertEqual(kinds, {("account", "account", "requested-ticket-for"), ("account", "file", "accessed")})
-
-    def test_window_counts_family_rows_with_read(self):
-        from voyager import transform_job as tj
-        sink = tj.GraphSink.__new__(tj.GraphSink)
-        sink.analyzers, sink.fields, sink.seeds = [], set(), []
-        sink.window, sink.agg, sink.per_st = {"earliest": 0}, {}, collections.Counter()
-        sink.parsed, sink.fam_memo = collections.Counter(), {}
-        sink.rows([{"_raw": events("http_combined.log")[0]["_raw"], "sourcetype": "acme:web",
-                    "_time": "2026-12-08T10:00:02+00:00"}])
-        self.assertEqual(sink.parsed, {"acme:web": 1})
-        self.assertTrue(any(k[5] == "http" for k in sink.agg), list(sink.agg))
 
 
 if __name__ == "__main__":
