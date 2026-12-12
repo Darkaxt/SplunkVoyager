@@ -537,10 +537,19 @@ class RouteTest(unittest.TestCase):
         r = self.client().get("/api/inv/case/workspace/export?what=pdf")
         self.assertEqual(r.status_code, 200)
         page = r.get_data(as_text=True)
-        self.assertIn("ws-do-print", page)
-        self.assertIn("@media print", page)
-        self.assertIn('data-ep="E4"', page)
+        for part in (
+            "ws-do-print", "@media print", 'data-ep="E4"',
+            "1. Executive Summary", "2. Forest to Trees", "2.1 Entity &amp; Attack Relationship Map",
+            "2.2 Multi-Lane Activity &amp; Episode Timeline", "2.3 Focused Spike &amp; Sudden-Source Breakdown",
+            "3. Attack Chain &amp; Signal Episodes", "<h2>Credentials found</h2>",
+            "4.1 Clear-Text Passwords", "5. Suspicious Logon &amp; Compromised Account Activity",
+            "pdf-svg", "pdf-mini-svg", "pdf-chk-mask", "pdf-toggle-shot",
+        ):
+            self.assertIn(part, page)
         self.assertNotIn(SECRET, page[:page.index("<h2>Credentials found</h2>")])
+        self.assertIn(SECRET, page[page.index("<h2>Credentials found</h2>"):])
+        for bad in ("inner" + "HTML", "outer" + "HTML", "insertAdjacent" + "HTML", "document." + "write"):
+            self.assertNotIn(bad, page)
 
     def test_the_export_is_one_self_contained_report_with_the_marks(self):
         """R12: one HTML file holding the interactive Maltego workspace, timeline, focused report and marks,

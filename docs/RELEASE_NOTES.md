@@ -1,5 +1,18 @@
 # Release notes
 
+## Release 18.17 (2026-12-13): Workspace-powered Executive & Technical PDF Report with Vector/Live Visuals, Spike Mini-Charts & Prioritized Sections
+
+- **Replaced the old monolithic text-blurb PDF export (`?what=pdf`) with a structured, multi-section executive & technical report built directly from the Workspace data (`voyager/analyzers/incident/pdf_report.py`):**
+  - **1. Executive Summary (Attack Chain cards as protagonist):** 6 KPI tiles, structured executive answer cards (`How it started`, `Commands`, `Credentials in clear`, `Logons`, `Data taken out`, `IDS alerts`), and numbered priority response actions.
+  - **2. Forest to Trees (Visuals & Focused Spike Analysis):**
+    - **Entity & Attack Relationship Map:** razor-sharp print-friendly Vector SVG topology of key entities and severity-colored semantic links, PLUS automatic **Live Workspace Canvas screenshot handoff** when clicked from the live Workspace (with a 1-click `Vector SVG / Live Canvas` toggle in the print toolbar).
+    - **Multi-Lane Activity Timeline SVG:** mirrors the NLE timeline tracks sorted by severity with log-scaled activity bars and `E#` episode bands.
+    - **Focused Spike & Sudden-Source Breakdown:** dedicated zoomed-in SVG sparkline/bar mini-charts beside each spike/change episode explaining what spiked, peak vs baseline, driver entities (`NEW` badges), and linked detections.
+  - **3. Attack Chain & Signal Episodes:** structured chronological cards with analyst baseline marks preserved (`Include baseline` toggle).
+  - **4. Credentials found (Prioritized by Type):** cleanly split into **4.1 Clear-Text Passwords (Immediate Rotation Priority)**, **4.2 API Keys, Session Tokens, JWTs & Private Keys**, and **4.3 Password Hashes, Redacted & Placeholders**, with a 1-click **`Redact clear creds`** executive toggle in the toolbar (and strict scrubbing so no clear secret ever appears before `<h2>Credentials found</h2>`).
+  - **5. Suspicious Logon & Compromised Account Activity:** consolidated per-account forensic cards showing cross-log actions/objects accessed, targets logged into, programs/auth/failure codes, co-occurring entities, and busiest UTC hours.
+  - **6–8. Key Interpreted Events, HTTP & Network Payload Analysis, Signal Indicators & Investigation Scope:** complete technical appendix with toggleable raw log excerpts (`Raw excerpts` checkbox).
+
 ## Release 18.16 (2026-12-13): Compromised Account Activity & Logon Drilldown ("What did this account check?")
 
 - **Consolidated per-account forensic profiles across auth & non-auth logs (`voyager/analyzers/incident/workspace.py`, `voyager/analyzers/incident/__init__.py`):**

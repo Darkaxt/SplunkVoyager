@@ -1,0 +1,1189 @@
+"""Workspace-powered printable Executive & Technical PDF Report (Release 18.17).
+
+Builds a structured, print-ready HTML report (opened via browser Print / Save as PDF, 100% pure Python +
+inline vector SVGs, zero external dependencies) directly from the Workspace snapshot (`snap`) and
+Credentials payload (`creds`):
+
+  1. Executive Summary — KPIs, Attack Chain structured answer cards as protagonist, priority actions
+  2. Forest to Trees — Vector Entity/Attack Topology SVG (+ optional Live Workspace Canvas capture),
+     Multi-Lane Activity Timeline SVG, and Focused Spike & Sudden-Source Mini-Charts with explanations
+  3. Attack Chain & Signal Episodes — Chronological cards with baseline marks preserved (`data-ep`)
+  4. Credentials found — Prioritized by type (Clear Passwords → API Keys/Tokens/JWTs → Hashes/Redacted)
+  5. Suspicious Logon & Compromised Account Activity — Per-account cross-log actions, targets, rates
+  6. Key Interpreted Events — Human-readable auditd/cloud audit/JSON/Windows/HTTP event ledger
+  7. HTTP & Network Payload Analysis — Stage breakdown and matched attack payloads
+  8. Signal Indicators & Investigation Scope — Audit trail of indicators, sources, and criteria
+
+Security invariant (Y2/L2): clear-text credential values NEVER appear anywhere before
+`<h2>Credentials found</h2>`. Any mapped password key appearing in earlier sections or diagrams
+is scrubbed to its safe ref label (`K# · password (<account>)`).
+"""
+from datetime import datetime, timezone
+import html
+import math
+import re
+
+from voyager.htmlsafe import json_for_script
+
+
+def _e(s):
+    return html.escape(str(s if s is not None else ""), quote=True)
+
+
+def _utc(t, sec=False):
+    if t is None:
+        return "—"
+    try:
+        fmt = "%Y-%m-%d %H:%M:%S UTC" if sec else "%Y-%m-%d %H:%M UTC"
+        return datetime.fromtimestamp(float(t), timezone.utc).strftime(fmt)
+    except (ValueError, OSError, TypeError):
+        return "—"
+
+
+def _utc_short(t):
+    if t is None:
+        return ""
+    try:
+        return datetime.fromtimestamp(float(t), timezone.utc).strftime("%m-%d %H:%M")
+    except (ValueError, OSError, TypeError):
+        return ""
+
+
+def _num(n):
+    try:
+        return f"{int(n):,}"
+    except (ValueError, TypeError):
+        return str(n or 0)
+
+
+def _trunc(s, n=80):
+    s = str(s or "")
+    return (s[:n - 1] + "…") if len(s) > n else s
+
+
+def _make_scrubber(creds):
+    """Return a function that replaces any clear-text credential value with its safe ref label
+    for all sections appearing BEFORE `<h2>Credentials found</h2>`."""
+    pairs = []
+    for c in (creds or []):
+        v = str(c.get("value") or "")
+        if not v or c.get("verdict") != "in clear":
+            continue
+        acc = str(c.get("account") or "").strip()
+        ref = str(c.get("ref") or "K?")
+        lbl = f"{ref} · password ({acc})" if acc and acc.lower() != "not named" else f"{ref} · clear credential"
+        pairs.append((v, lbl))
+    pairs.sort(key=lambda kv: -len(kv[0]))
+    if not pairs:
+        return lambda s: str(s or "")
+
+    def scrub(text):
+        out = str(text or "")
+        for val, lbl in pairs:
+            if val in out:
+                out = out.replace(val, lbl)
+            elif len(val) >= 6 and val.lower() in out.lower():
+                out = re.sub(re.escape(val), lbl, out, flags=re.I)
+        return out
+
+    return scrub
+
+
+# ── Vector Visuals (Razor-Sharp Print SVGs) ────────────────────────────────────
+
+_NODE_COL = {
+    "key": "#0284c7",
+    "account": "#db2777",
+    "host": "#0f766e",
+    "ip": "#2563eb",
+    "domain": "#4f46e5",
+    "url": "#7c3aed",
+    "cred": "#9333ea",
+    "cred_key": "#9333ea",
+    "source": "#475569",
+    "other": "#64748b",
+}
+_SEV_COL = {"high": "#dc2626", "medium": "#d97706", "low": "#64748b", "hard": "#7c3aed"}
+
+
+def _render_graph_svg(snap, scrub):
+    """Render a clean, uncluttered light-theme Vector SVG of the relevant entities and
+    severity-colored semantic links (mirrors the Workspace Maltego canvas without noise)."""
+    rels = [r for r in (snap.get("relations") or []) if r.get("relevant") or r.get("hard") or r.get("sev") in ("high", "medium")]
+    if not rels:
+        rels = list(snap.get("relations") or [])[:20]
+
+    # Collect nodes from key entities + top relevant relations (capped at 22 for legibility)
+    nodes = {}
+
+    def add_node(typ, val, is_key=False, sev="low"):
+        t = str(typ or "other").lower()
+        v = str(val or "").strip()
+        if not v:
+            return None
+        nid = f"{t}:{v.lower()}"
+        safe_v = scrub(v)
+        cur = nodes.get(nid)
+        if cur is None:
+            nodes[nid] = {
+                "id": nid, "typ": "cred" if t == "cred_key" else t, "label": safe_v,
+                "is_key": is_key, "sev": sev, "deg": 0,
+            }
+        else:
+            cur["is_key"] = cur["is_key"] or is_key
+            if {"high": 0, "medium": 1, "low": 2}.get(sev, 2) < {"high": 0, "medium": 1, "low": 2}.get(cur["sev"], 2):
+                cur["sev"] = sev
+        return nid
+
+    key_lows = {str(k).lower() for k in (snap.get("keys") or [])}
+    for e in (snap.get("entities") or []):
+        if e.get("key"):
+            add_node(e.get("kind") or "key", e.get("value"), is_key=True, sev=e.get("sev") or "low")
+
+    edges = []
+    for r in rels:
+        a = add_node(r.get("from_typ"), r.get("from_val"),
+                     is_key=str(r.get("from_val") or "").lower() in key_lows, sev=r.get("sev") or "low")
+        b = add_node(r.get("to_typ"), r.get("to_val"),
+                     is_key=str(r.get("to_val") or "").lower() in key_lows, sev=r.get("sev") or "low")
+        if a and b and a != b:
+            nodes[a]["deg"] += 1
+            nodes[b]["deg"] += 1
+            edges.append({
+                "from": a, "to": b, "sev": "hard" if r.get("hard") else (r.get("sev") or "low"),
+                "hard": bool(r.get("hard")), "label": scrub(r.get("label") or ""),
+                "count": int(r.get("count") or 0),
+            })
+
+    if not nodes:
+        return '<div class="pdf-empty">No linked entity graph relationships recorded for this investigation.</div>'
+
+    # Keep top 22 most-important nodes
+    sev_ord = {"high": 0, "medium": 1, "low": 2}
+    keep_list = sorted(nodes.values(), key=lambda n: (not n["is_key"], sev_ord.get(n["sev"], 2), -n["deg"], n["label"]))[:22]
+    keep_ids = {n["id"] for n in keep_list}
+    edges = [e for e in edges if e["from"] in keep_ids and e["to"] in keep_ids][:40]
+
+    # Deterministic layered column layout by forensic role:
+    # Col 0: External/Source IPs & Domains | Col 1: Key Entities & Accounts | Col 2: Hosts / Creds / Targets
+    cols = [[], [], []]
+    for n in keep_list:
+        t = n["typ"]
+        if t in ("ip", "domain", "url"):
+            cols[0].append(n)
+        elif n["is_key"] or t in ("account", "key"):
+            cols[1].append(n)
+        else:
+            cols[2].append(n)
+    # Rebalance if one column is empty and another is crowded
+    non_empty = [c for c in cols if c]
+    if len(non_empty) == 1 and len(non_empty[0]) >= 4:
+        all_n = non_empty[0]
+        half = (len(all_n) + 1) // 2
+        cols = [all_n[:half], [], all_n[half:]]
+
+    W = 920
+    max_rows = max(len(c) for c in cols)
+    H = max(250, min(520, 74 + max_rows * 56))
+    col_xs = [160, 460, 760]
+    pos = {}
+    for ci, col in enumerate(cols):
+        if not col:
+            continue
+        step = (H - 76) / max(1, len(col))
+        for ri, n in enumerate(col):
+            y = 48 + step * (ri + 0.5)
+            # Slight alternating x-jitter inside dense columns so intra-column edges stay readable
+            x = col_xs[ci] + ((-22 if ri % 2 else 22) if len(col) >= 5 else 0)
+            pos[n["id"]] = (x, y)
+
+    parts = [
+        f'<svg class="pdf-svg" viewBox="0 0 {W} {H}" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Entity Relationship Graph">',
+        '<defs>',
+        '<marker id="arr-high" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#dc2626"/></marker>',
+        '<marker id="arr-medium" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#d97706"/></marker>',
+        '<marker id="arr-hard" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#7c3aed"/></marker>',
+        '<marker id="arr-low" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#94a3b8"/></marker>',
+        '</defs>',
+        f'<rect x="0" y="0" width="{W}" height="{H}" rx="8" fill="#f8fafc" stroke="#cbd5e1"/>',
+    ]
+
+    # Column headers
+    for ci, hdr in enumerate(("Sources / External", "Key Entities & Accounts", "Hosts / Targets / Credentials")):
+        if cols[ci]:
+            parts.append(f'<text x="{col_xs[ci]}" y="22" text-anchor="middle" font-size="10" font-weight="700" '
+                         f'fill="#64748b" letter-spacing="0.6">{_e(hdr.upper())}</text>')
+
+    # Draw edges first
+    for idx_e, e in enumerate(edges):
+        x1, y1 = pos[e["from"]]
+        x2, y2 = pos[e["to"]]
+        dx, dy = x2 - x1, y2 - y1
+        dist = max(1.0, math.hypot(dx, dy))
+        pad = 22.0
+        sx, sy = x1 + (dx / dist) * pad, y1 + (dy / dist) * pad
+        tx, ty = x2 - (dx / dist) * pad, y2 - (dy / dist) * pad
+        # Gentle arc for same-column edges
+        mx, my = (sx + tx) / 2, (sy + ty) / 2
+        if abs(dx) < 60:
+            curve_off = -34 if (idx_e % 2 == 0) else 34
+            cx, cy = mx + curve_off, my
+        else:
+            cx, cy = mx, my - 10
+        sev = e["sev"]
+        col = _SEV_COL.get(sev, "#94a3b8")
+        sw = 2.4 if sev in ("high", "hard") else (1.8 if sev == "medium" else 1.2)
+        dash = ' stroke-dasharray="5,3"' if sev == "low" else ""
+        mk = f' marker-end="url(#arr-{sev})"' if sev in ("high", "medium", "hard", "low") else ""
+        parts.append(f'<path d="M {sx:.1f} {sy:.1f} Q {cx:.1f} {cy:.1f} {tx:.1f} {ty:.1f}" '
+                     f'fill="none" stroke="{col}" stroke-width="{sw}" opacity="0.88"{dash}{mk}/>')
+        if e["label"] and sev in ("high", "hard", "medium"):
+            lx, ly = (sx + 2 * cx + tx) / 4, (sy + 2 * cy + ty) / 4
+            lbl = _trunc(e["label"], 28)
+            tw = min(155, max(44, len(lbl) * 5.2 + 10))
+            parts.append(f'<rect x="{lx - tw/2:.1f}" y="{ly - 8:.1f}" width="{tw:.1f}" height="15" rx="3" '
+                         f'fill="#ffffff" stroke="{col}" stroke-width="0.7" opacity="0.95"/>')
+            parts.append(f'<text x="{lx:.1f}" y="{ly + 2.5:.1f}" text-anchor="middle" font-size="8.5" '
+                         f'font-weight="600" fill="{col}">{_e(lbl)}</text>')
+
+    # Draw nodes
+    for n in keep_list:
+        x, y = pos[n["id"]]
+        fill = _NODE_COL.get(n["typ"], "#475569")
+        r = 14 if n["is_key"] else 11
+        ring = _SEV_COL.get(n["sev"], fill) if n["sev"] in ("high", "medium") else "#ffffff"
+        parts.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="{r}" fill="{fill}" stroke="{ring}" '
+                     f'stroke-width="{2.5 if n["is_key"] else 1.8}"/>')
+        badge_txt = {"account": "U", "host": "H", "ip": "IP", "domain": "D", "cred": "K", "key": "★"}.get(n["typ"], "E")
+        parts.append(f'<text x="{x:.1f}" y="{y + 3.5:.1f}" text-anchor="middle" font-size="9" font-weight="700" '
+                     f'fill="#ffffff">{badge_txt}</text>')
+        lbl = _trunc(n["label"], 30)
+        parts.append(f'<text x="{x:.1f}" y="{y + r + 13:.1f}" text-anchor="middle" font-size="10" '
+                     f'font-weight="{"700" if n["is_key"] else "600"}" fill="#0f172a">{_e(lbl)}</text>')
+
+    parts.append("</svg>")
+    return "\n".join(parts)
+
+
+def _render_timeline_svg(snap, marked_set):
+    """Render a crisp light-theme Multi-Lane Activity & Episode Timeline SVG."""
+    series = snap.get("series") or {}
+    eps = [e for e in (snap.get("episodes") or []) if e.get("state") != "base" and e.get("id") not in marked_set]
+
+    t0, t1 = (snap.get("period") or [None, None])[:2]
+    for pts in series.values():
+        for t, _ in pts or ():
+            t0 = t if t0 is None or t < t0 else t0
+            t1 = t if t1 is None or t > t1 else t1
+    for e in eps:
+        if e.get("t") is not None:
+            t0 = e["t"] if t0 is None or e["t"] < t0 else t0
+            e1 = e.get("t1") or e["t"]
+            t1 = e1 if t1 is None or e1 > t1 else t1
+    if t0 is None or t1 is None:
+        return '<div class="pdf-empty">No time-series or dated episodes available for timeline rendering.</div>'
+    if t1 <= t0:
+        t1 = t0 + 3600
+
+    eps_by_src = {}
+    for e in eps:
+        src = e.get("source") or ""
+        if src:
+            eps_by_src.setdefault(src, []).append(e)
+    sources = list(series.keys())
+    for src in eps_by_src:
+        if src not in series:
+            sources.append(src)
+    sev_rank = {"high": 0, "medium": 1, "low": 2}
+    sources.sort(key=lambda s: (
+        min((sev_rank.get(e.get("sev"), 2) for e in eps_by_src.get(s, ())), default=3),
+        -len(eps_by_src.get(s, ())),
+        -sum(n for _, n in (series.get(s) or ())),
+        s,
+    ))
+    sources = sources[:12]
+    if not sources:
+        return '<div class="pdf-empty">No log source lanes recorded.</div>'
+
+    W, LBL_W, PAD_R, AXIS_H, LANE_H = 920, 235, 18, 24, 28
+    H = AXIS_H + len(sources) * LANE_H + 10
+
+    def x_of(t):
+        return LBL_W + ((float(t) - t0) / max(1.0, float(t1 - t0))) * (W - LBL_W - PAD_R)
+
+    parts = [
+        f'<svg class="pdf-svg" viewBox="0 0 {W} {H}" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Multi-lane Timeline">',
+        f'<rect x="0" y="0" width="{W}" height="{H}" rx="8" fill="#ffffff" stroke="#cbd5e1"/>',
+        f'<rect x="0" y="0" width="{W}" height="{AXIS_H}" fill="#f1f5f9"/>',
+    ]
+    for i in range(7):
+        tt = t0 + (i / 6.0) * (t1 - t0)
+        x = x_of(tt)
+        parts.append(f'<line x1="{x:.1f}" y1="{AXIS_H}" x2="{x:.1f}" y2="{H}" stroke="#e2e8f0" stroke-width="1"/>')
+        anc = "end" if i == 6 else ("start" if i == 0 else "middle")
+        parts.append(f'<text x="{x:.1f}" y="15" text-anchor="{anc}" font-size="9.5" font-family="ui-monospace,monospace" '
+                     f'fill="#475569">{_e(_utc_short(tt))}</text>')
+
+    for idx_s, src in enumerate(sources):
+        y = AXIS_H + idx_s * LANE_H
+        bg = "#f8fafc" if idx_s % 2 else "#ffffff"
+        parts.append(f'<rect x="1" y="{y}" width="{W - 2}" height="{LANE_H}" fill="{bg}"/>')
+        parts.append(f'<line x1="0" y1="{y + LANE_H}" x2="{W}" y2="{y + LANE_H}" stroke="#e2e8f0"/>')
+        tr_eps = eps_by_src.get(src, [])
+        top_sev = min((sev_rank.get(e.get("sev"), 2) for e in tr_eps), default=3)
+        dot_c = "#dc2626" if top_sev == 0 else ("#d97706" if top_sev == 1 else "#64748b")
+        parts.append(f'<circle cx="10" cy="{y + LANE_H / 2:.1f}" r="3.2" fill="{dot_c}"/>')
+        parts.append(f'<text x="18" y="{y + LANE_H / 2 + 3.5:.1f}" font-size="9.5" font-family="ui-monospace,monospace" '
+                     f'fill="#0f172a">{_e(_trunc(src, 31))}</text>')
+
+        pts = series.get(src) or []
+        if pts:
+            max_log = max(0.5, math.log10(1 + max(1, *(n for _, n in pts))))
+            for t, n in pts:
+                if not n:
+                    continue
+                x = x_of(t)
+                bh = max(2.5, (math.log10(1 + n) / max_log) * (LANE_H - 7))
+                parts.append(f'<rect x="{x - 1.5:.1f}" y="{y + LANE_H - 3 - bh:.1f}" width="3" height="{bh:.1f}" '
+                             f'rx="0.8" fill="#0284c7" opacity="0.5"/>')
+
+        for ep in sorted(tr_eps, key=lambda e: -((e.get("t1") or e.get("t") or 0) - (e.get("t") or 0))):
+            if ep.get("t") is None:
+                continue
+            x0 = max(LBL_W, x_of(ep["t"]))
+            x1 = min(W - PAD_R, max(x0 + 8, x_of(ep.get("t1") or ep["t"])))
+            bw = max(8.0, x1 - x0)
+            col = _SEV_COL.get(ep.get("sev"), "#64748b")
+            op = 0.28 if bw > 140 else 0.85
+            parts.append(f'<rect x="{x0:.1f}" y="{y + 4}" width="{bw:.1f}" height="{LANE_H - 8}" rx="3.5" '
+                         f'fill="{col}" opacity="{op}" stroke="{col}" stroke-width="1"/>')
+            if bw >= 22:
+                tc = "#0f172a" if bw > 140 else "#ffffff"
+                parts.append(f'<text x="{x0 + 4:.1f}" y="{y + LANE_H / 2 + 3:.1f}" font-size="8.5" font-weight="700" '
+                             f'fill="{tc}">{_e(ep["id"])}</text>')
+
+    parts.append("</svg>")
+    return "\n".join(parts)
+
+
+def _render_spike_chart_svg(pts, ep):
+    """Focused mini bar chart of ONE source highlighting the spike/change window in red/amber vs baseline."""
+    W, H, PAD_L, PAD_R, PAD_T, PAD_B = 340, 112, 34, 10, 16, 20
+    if not pts:
+        return (f'<svg class="pdf-mini-svg" viewBox="0 0 {W} {H}" xmlns="http://www.w3.org/2000/svg">'
+                f'<rect x="0" y="0" width="{W}" height="{H}" rx="6" fill="#f8fafc" stroke="#cbd5e1"/>'
+                f'<text x="{W/2}" y="{H/2}" text-anchor="middle" font-size="10" fill="#64748b">'
+                f'Point detection at {_e(_utc_short(ep.get("t")))}</text></svg>')
+
+    s_pts = sorted(pts, key=lambda p: p[0])
+    e0 = ep.get("t")
+    e1 = ep.get("t1") or e0
+    # Zoom window around spike if series is very long (>96 bins), preserving context before & after
+    if len(s_pts) > 96 and e0 is not None:
+        span = max(86400, (e1 - e0) * 4)
+        win = [p for p in s_pts if e0 - span <= p[0] <= e1 + span]
+        if len(win) >= 8:
+            s_pts = win
+    t_min, t_max = s_pts[0][0], s_pts[-1][0]
+    if t_max <= t_min:
+        t_max = t_min + 3600
+    max_n = max(1, *(n for _, n in s_pts))
+    plot_w = W - PAD_L - PAD_R
+    plot_h = H - PAD_T - PAD_B
+
+    def x_of(t):
+        return PAD_L + ((t - t_min) / max(1.0, float(t_max - t_min))) * plot_w
+
+    col_hi = _SEV_COL.get(ep.get("sev"), "#d97706")
+    parts = [
+        f'<svg class="pdf-mini-svg" viewBox="0 0 {W} {H}" xmlns="http://www.w3.org/2000/svg">',
+        f'<rect x="0" y="0" width="{W}" height="{H}" rx="6" fill="#f8fafc" stroke="#cbd5e1"/>',
+    ]
+    # Highlight spike window background band
+    if e0 is not None:
+        bx0 = max(PAD_L, x_of(e0))
+        bx1 = min(W - PAD_R, max(bx0 + 6, x_of(e1)))
+        parts.append(f'<rect x="{bx0:.1f}" y="{PAD_T}" width="{bx1 - bx0:.1f}" height="{plot_h}" '
+                     f'fill="{col_hi}" opacity="0.14"/>')
+    # Y-axis max & baseline lines
+    parts.append(f'<line x1="{PAD_L}" y1="{PAD_T}" x2="{W - PAD_R}" y2="{PAD_T}" stroke="#e2e8f0" stroke-dasharray="2,2"/>')
+    parts.append(f'<line x1="{PAD_L}" y1="{H - PAD_B}" x2="{W - PAD_R}" y2="{H - PAD_B}" stroke="#94a3b8"/>')
+    parts.append(f'<text x="{PAD_L - 4}" y="{PAD_T + 4}" text-anchor="end" font-size="8.5" fill="#475569">{_e(_num(max_n))}</text>')
+    parts.append(f'<text x="{PAD_L - 4}" y="{H - PAD_B}" text-anchor="end" font-size="8.5" fill="#64748b">0</text>')
+
+    bw = max(2.2, min(8.0, plot_w / max(10, len(s_pts)) * 0.8))
+    for t, n in s_pts:
+        x = x_of(t)
+        bh = max(1.5, (n / max_n) * plot_h) if n else 0
+        in_win = e0 is not None and (e0 - 3600 <= t <= e1 + 3600)
+        fill = col_hi if in_win else "#64748b"
+        op = "0.92" if in_win else "0.52"
+        if bh:
+            parts.append(f'<rect x="{x - bw/2:.1f}" y="{H - PAD_B - bh:.1f}" width="{bw:.1f}" height="{bh:.1f}" '
+                         f'rx="1" fill="{fill}" opacity="{op}"/>')
+
+    parts.append(f'<text x="{PAD_L}" y="{H - 5}" font-size="8.5" font-family="ui-monospace,monospace" fill="#475569">{_e(_utc_short(t_min))}</text>')
+    parts.append(f'<text x="{W - PAD_R}" y="{H - 5}" text-anchor="end" font-size="8.5" font-family="ui-monospace,monospace" fill="#475569">{_e(_utc_short(t_max))}</text>')
+    parts.append(f'<text x="{W - PAD_R}" y="11" text-anchor="end" font-size="8.5" font-weight="700" fill="{col_hi}">Peak {_e(_num(max_n))}/bin</text>')
+    parts.append("</svg>")
+    return "\n".join(parts)
+
+
+# ── Section Builders ───────────────────────────────────────────────────────────
+
+def _sec_executive(title, snap, marked, scrub):
+    k = snap.get("kpis") or {}
+    p0, p1 = (snap.get("period") or [None, None])[:2]
+    keys = [scrub(x) for x in (snap.get("keys") or [])]
+    out = ['<section class="pdf-sec pdf-cover">']
+    out.append(
+        '<div class="pdf-hero">'
+        '<div class="pdf-eyebrow">SPLUNKVOYAGER SECURITY INCIDENT REPORT</div>'
+        f'<h1>{_e(title)}</h1>'
+        f'<div class="pdf-meta">'
+        f'<span><strong>Period:</strong> {_e(_utc(p0))} → {_e(_utc(p1))}</span>'
+        f'<span><strong>Generated:</strong> {_e(_utc(snap.get("written")))}</span>'
+        f'<span><strong>Key Entities:</strong> {_e(", ".join(keys) or "—")}</span>'
+        '</div>'
+        '</div>'
+    )
+    if marked:
+        out.append(
+            f'<p class="ws-marks-note">Marked as baseline/expected in this investigation: '
+            f'{_e(", ".join(marked))} (dimmed/excluded from primary attack chain).</p>'
+        )
+
+    kpis = [
+        (_num(k.get("episodes_signal", 0)), "Signal Episodes", "hi" if k.get("high_sev_count") else "ac"),
+        (_num(k.get("high_sev_count", 0)), "High Severity", "hi" if k.get("high_sev_count") else ""),
+        (_num(k.get("sources_read", 0)), "Log Sources Read", "ac"),
+        (_num(k.get("clear_creds_count", 0)), "Clear Credentials", "hi" if k.get("clear_creds_count") else ""),
+        (_num(k.get("http_matches_count", 0)), "HTTP Payloads", "hi" if k.get("http_matches_count") else ""),
+        (_num(k.get("logons_total", 0)), "Logon Events", ""),
+    ]
+    out.append('<div class="pdf-kpi-grid">' + "".join(
+        f'<div class="pdf-kpi {cls}"><div class="pdf-kpi-v">{v}</div><div class="pdf-kpi-l">{lbl}</div></div>'
+        for v, lbl, cls in kpis
+    ) + '</div>')
+
+    # Protagonist Executive Answer Cards (from Attack Chain tab)
+    answers = snap.get("answers") or []
+    if answers:
+        out.append('<h2>1. Executive Summary</h2>')
+        out.append('<div class="pdf-ans-grid">')
+        for a in answers:
+            sev = a.get("sev") or "info"
+            lbl = _e(a.get("label") or "")
+            head = _e(scrub(a.get("headline") or ""))
+            metrics = a.get("metrics") or []
+            bullets = a.get("bullets") or []
+            eps = list(a.get("episodes") or [])[:8]
+            extra = len(a.get("extra_episodes") or [])
+            card = [f'<div class="pdf-ans sev-{_e(sev)}">', f'<div class="pdf-ans-lbl">{lbl}</div>']
+            if head:
+                card.append(f'<div class="pdf-ans-head">{head}</div>')
+            if metrics:
+                card.append('<div class="pdf-chips">' + "".join(
+                    f'<span class="pdf-chip">{_e(scrub(m))}</span>' for m in metrics
+                ) + '</div>')
+            if bullets:
+                card.append('<ul class="pdf-ans-list">' + "".join(
+                    f'<li>{"<b>" + _e(scrub(b["k"])) + ":</b> " if b.get("k") else ""}{_e(scrub(b.get("v") or ""))}</li>'
+                    for b in bullets
+                ) + '</ul>')
+            elif not head:
+                card.append(f'<p class="pdf-txt">{_e(scrub(a.get("text") or ""))}</p>')
+            if eps:
+                card.append('<div class="pdf-chips">' + "".join(
+                    f'<span class="pdf-ep-chip">{_e(eid)}</span>' for eid in eps
+                ) + (f'<span class="pdf-ep-chip">+{extra} more</span>' if extra else "") + '</div>')
+            card.append('</div>')
+            out.append("".join(card))
+        out.append('</div>')
+
+    # Priority Actions
+    actions = snap.get("actions") or []
+    if actions:
+        out.append('<h3>Priority Response Actions</h3><ol class="pdf-act-list">')
+        for act in actions:
+            tech = f' <span class="pdf-chip">{_e(act["tech"])}</span>' if act.get("tech") else ""
+            eps_s = f' <span class="pdf-muted">({_e(", ".join(act.get("episodes") or []))})</span>' if act.get("episodes") else ""
+            out.append(f'<li><strong>{_e(scrub(act.get("label") or ""))}</strong>{tech}{eps_s} — '
+                       f'{_e(scrub(act.get("text") or ""))}</li>')
+        out.append('</ol>')
+    out.append('</section>')
+    return "\n".join(out)
+
+
+def _sec_forest_to_trees(snap, marked_set, scrub):
+    out = ['<section class="pdf-sec pdf-break"><h2>2. Forest to Trees: Topology, Timeline &amp; Activity Spikes</h2>']
+
+    # 2.1 Entity & Attack Relationship Visual (+ live canvas screenshot slot)
+    out.append(
+        '<div class="pdf-vis-block">'
+        '<div class="pdf-vis-hdr"><h3>2.1 Entity &amp; Attack Relationship Map</h3>'
+        '<div class="pdf-legend">'
+        '<span><i style="background:#dc2626"></i>High severity</span>'
+        '<span><i style="background:#d97706"></i>Medium / logon anomaly</span>'
+        '<span><i style="background:#7c3aed"></i>User ↔ Password</span>'
+        '<span><i style="background:#64748b"></i>Context</span>'
+        '</div></div>'
+        '<div id="pdf-live-shot" class="pdf-live-shot" hidden>'
+        '<img id="pdf-live-img" alt="Live Workspace Graph Snapshot">'
+        '<div class="pdf-caption">Captured directly from the active Workspace Maltego canvas.</div>'
+        '</div>'
+        f'<div id="pdf-vec-graph">{_render_graph_svg(snap, scrub)}</div>'
+        '</div>'
+    )
+
+    # 2.2 Multi-Lane Timeline
+    out.append(
+        '<div class="pdf-vis-block">'
+        '<h3>2.2 Multi-Lane Activity &amp; Episode Timeline</h3>'
+        f'{_render_timeline_svg(snap, marked_set)}'
+        '</div>'
+    )
+
+    # 2.3 Focused Spike & Sudden-Source Breakdown
+    series = snap.get("series") or {}
+    all_eps = [e for e in (snap.get("episodes") or []) if e.get("state") != "base" and e.get("id") not in marked_set]
+    spikes = [e for e in all_eps if e.get("kind") == "change" or str(e.get("rule") or "").startswith("timeline.")]
+    if not spikes:
+        spikes = [e for e in all_eps if e.get("sev") in ("high", "medium")][:6]
+    else:
+        sev_ord = {"high": 0, "medium": 1, "low": 2}
+        spikes.sort(key=lambda e: (sev_ord.get(e.get("sev"), 2), e.get("t") or 0))
+        spikes = spikes[:8]
+
+    if spikes:
+        out.append('<h3>2.3 Focused Spike &amp; Sudden-Source Breakdown</h3>')
+        out.append('<div class="pdf-spike-grid">')
+        for ep in spikes:
+            pts = series.get(ep.get("source") or "") or []
+            sev = ep.get("sev") or "low"
+            drivers = ep.get("drivers") or []
+            inside = ep.get("inside") or []
+            d_chips = "".join(
+                f'<span class="pdf-chip{" is-new" if d.get("new") else ""}">'
+                f'{_e(scrub(d.get("value") or ""))} ({_e(_num(d.get("inn")))}{" NEW" if d.get("new") else ""})</span>'
+                for d in drivers[:5]
+            )
+            in_txt = f'<div class="pdf-spike-meta"><strong>Detections inside window:</strong> {_e(", ".join(inside[:6]))}</div>' if inside else ""
+            out.append(
+                f'<div class="pdf-spike-card sev-{_e(sev)}" data-ep="{_e(ep["id"])}">'
+                f'<div class="pdf-spike-chart">{_render_spike_chart_svg(pts, ep)}</div>'
+                '<div class="pdf-spike-body">'
+                f'<div class="pdf-card-top">'
+                f'<span class="pdf-badge b-{_e(sev)}">{_e(ep["id"])} · {_e(sev.upper())}</span>'
+                f'<span class="pdf-badge b-src">{_e(ep.get("source") or "—")}</span>'
+                f'</div>'
+                f'<div class="pdf-spike-title">{_e(scrub(ep.get("headline") or ep.get("what") or ""))}</div>'
+                f'<div class="pdf-spike-time">{_e(_utc(ep.get("t")))}'
+                f'{(" → " + _e(_utc(ep.get("t1")))) if ep.get("t1") and ep.get("t1") != ep.get("t") else ""}</div>'
+                f'<div class="pdf-spike-sum">{_e(scrub(ep.get("summary") or ep.get("why") or ""))}</div>'
+                + (f'<div class="pdf-chips"><span class="pdf-muted">Drivers:</span> {d_chips}</div>' if d_chips else "")
+                + in_txt
+                + '</div></div>'
+            )
+        out.append('</div>')
+
+    out.append('</section>')
+    return "\n".join(out)
+
+
+def _sec_attack_chain(snap, marked_set, scrub):
+    eps = snap.get("episodes") or []
+    sig = [e for e in eps if e.get("state") != "base" and e.get("id") not in marked_set]
+    base = [e for e in eps if e.get("state") == "base" or e.get("id") in marked_set]
+    out = [f'<section class="pdf-sec pdf-break"><h2>3. Attack Chain &amp; Signal Episodes ({len(sig)})</h2>']
+    if not sig:
+        out.append('<div class="pdf-empty">No non-baseline signal episodes recorded.</div>')
+    else:
+        for ep in sig:
+            sev = ep.get("sev") or "low"
+            chain_b = '<span class="pdf-badge b-chain">CHAIN</span>' if ep.get("state") == "chain" else ""
+            hosts = ", ".join(ep.get("hosts") or [])
+            lk = ep.get("link") or {}
+            lk_s = (f'Linked to <strong>{_e(lk["to"])}</strong> via {_e(scrub((lk.get("via") or {}).get("value") or ""))}'
+                    if lk.get("to") else "")
+            out.append(
+                f'<div class="card pdf-ep sev-{_e(sev)}" data-ep="{_e(ep["id"])}">'
+                '<div class="pdf-card-top">'
+                f'<span class="pdf-badge b-{_e(sev)}">{_e(ep["id"])} · {_e(sev.upper())}</span>'
+                f'{chain_b}'
+                f'<span class="pdf-badge b-src">{_e(ep.get("source") or "—")}</span>'
+                f'<span class="pdf-ep-title">{_e(scrub(ep.get("headline") or ep.get("what") or ""))}</span>'
+                f'<span class="pdf-ep-time">{_e(_utc(ep.get("t")))}</span>'
+                '</div>'
+                f'<div class="pdf-ep-sum">{_e(scrub(ep.get("summary") or ep.get("why") or ""))}</div>'
+                '<div class="pdf-ep-foot">'
+                + (f'<span><strong>Hosts:</strong> {_e(hosts)}</span>' if hosts else "")
+                + (f'<span>{lk_s}</span>' if lk_s else "")
+                + (f'<span><strong>Events:</strong> {_e(_num(ep.get("count")))}</span>' if ep.get("count") else "")
+                + '</div></div>'
+            )
+    if base:
+        out.append(f'<div class="pdf-baseline-wrap" id="pdf-baseline-wrap" hidden>'
+                   f'<h3>Baseline / Analyst-Marked Episodes ({len(base)})</h3>')
+        for ep in base:
+            out.append(
+                f'<div class="card pdf-ep ws-marked" data-ep="{_e(ep["id"])}">'
+                f'<div class="pdf-card-top"><span class="pdf-badge b-low">{_e(ep["id"])}</span>'
+                f'<span class="pdf-badge b-src">{_e(ep.get("source") or "—")}</span>'
+                f'<span class="pdf-ep-title">{_e(scrub(ep.get("headline") or ep.get("what") or ""))}</span>'
+                f'<span class="pdf-ep-time">{_e(_utc(ep.get("t")))}</span></div>'
+                '</div>'
+            )
+        out.append('</div>')
+    out.append('</section>')
+    return "\n".join(out)
+
+
+def _cred_priority_group(c):
+    ct = str(c.get("cred_type") or "").strip()
+    verd = str(c.get("verdict") or "").strip().lower()
+    if verd == "in clear" and (ct == "Password" or not ct):
+        return "passwords"
+    if ct in ("API Key", "API Key ID", "Session Token", "JWT", "Token", "Private Key") or verd in ("token", "key id", "private key"):
+        return "tokens"
+    return "other"
+
+
+def _sec_credentials(creds):
+    """Section 4: ALWAYS uses exact `<h2>Credentials found</h2>` heading and groups by priority:
+      4.1 Clear-Text Passwords (highest risk)
+      4.2 API Keys, Session Tokens, JWTs & Private Keys
+      4.3 Password Hashes, Redacted & Placeholders (verification ledger)"""
+    rows = list(creds or [])
+    pw_rows = [c for c in rows if _cred_priority_group(c) == "passwords"]
+    tok_rows = [c for c in rows if _cred_priority_group(c) == "tokens"]
+    oth_rows = [c for c in rows if _cred_priority_group(c) == "other"]
+
+    out = ['<section class="pdf-sec pdf-break"><h2>Credentials found</h2>']
+    out.append(
+        '<div class="pdf-chips" style="margin-bottom:10px">'
+        f'<span class="pdf-badge b-high">{len(pw_rows)} Clear Password(s)</span>'
+        f'<span class="pdf-badge b-medium">{len(tok_rows)} API Key(s) / Token(s) / JWT(s)</span>'
+        f'<span class="pdf-badge b-low">{len(oth_rows)} Hash(es) / Redacted / Other</span>'
+        '</div>'
+    )
+    if not rows:
+        out.append('<div class="pdf-empty">No credentials or secret patterns were extracted in this investigation.</div></section>')
+        return "\n".join(out)
+
+    def render_table(title_txt, badge_cls, items, show_samples=True):
+        if not items:
+            return ""
+        t = [f'<div class="pdf-subsec"><h3 class="pdf-cred-hdr {badge_cls}">{_e(title_txt)} ({len(items)})</h3>',
+             '<table class="pdf-tbl"><thead><tr>'
+             '<th>Ref</th><th>Type</th><th>Account</th><th>Value</th><th>Verdict</th><th>Where Seen</th>'
+             '</tr></thead><tbody>']
+        for c in items:
+            is_clear = c.get("verdict") == "in clear"
+            val_html = (f'<code class="cred-secret" data-ref="{_e(c.get("ref"))}">{_e(c.get("value"))}</code>'
+                        if is_clear else f'<code class="pdf-code">{_e(_trunc(c.get("value") or "—", 90))}</code>')
+            where = " · ".join(x for x in [
+                ", ".join(c.get("hosts") or []),
+                ", ".join(c.get("channels") or []),
+                ", ".join(c.get("sources") or []),
+            ] if x) or "—"
+            steps_s = (" · " + ", ".join(c.get("steps") or [])) if c.get("steps") else ""
+            smp_html = ""
+            if show_samples and (c.get("samples") or []):
+                st, sh, ssrc, sraw = c["samples"][0]
+                smp_html = (f'<div class="pdf-raw-snip"><span class="pdf-muted">{_e(_utc(st, True))} · {_e(sh)}</span> '
+                            f'<code>{_e(_trunc(sraw, 220))}</code></div>')
+            t.append(
+                '<tr>'
+                f'<td class="mono">{_e(c.get("ref"))}</td>'
+                f'<td><span class="pdf-badge b-src">{_e(c.get("cred_type") or "Credential")}</span></td>'
+                f'<td class="mono"><strong>{_e(c.get("account") or "not named")}</strong></td>'
+                f'<td>{val_html}{smp_html}</td>'
+                f'<td><span class="pdf-badge {"b-high" if is_clear else "b-low"}">{_e(c.get("verdict"))}</span></td>'
+                f'<td class="mono small">{_e(where)}{_e(steps_s)}</td>'
+                '</tr>'
+            )
+        t.append('</tbody></table></div>')
+        return "".join(t)
+
+    out.append(render_table("4.1 Clear-Text Passwords (Immediate Rotation Priority)", "hdr-high", pw_rows, show_samples=True))
+    out.append(render_table("4.2 API Keys, Session Tokens, JWTs & Private Keys", "hdr-med", tok_rows, show_samples=False))
+    out.append(render_table("4.3 Password Hashes, Redacted & Placeholders (Verification Ledger)", "hdr-low", oth_rows, show_samples=False))
+    out.append('</section>')
+    return "\n".join(out)
+
+
+def _sec_logons_and_activity(snap):
+    """Section 5: Suspicious Logon & Compromised Account Activity (consolidated per unique account)."""
+    lg = snap.get("logons") or {}
+    profs = lg.get("accounts") or []
+    rows = lg.get("rows") or []
+    if not profs and not rows and not lg.get("summary"):
+        return ""
+
+    out = ['<section class="pdf-sec pdf-break"><h2>5. Suspicious Logon &amp; Compromised Account Activity</h2>']
+    if lg.get("summary"):
+        out.append(f'<p class="pdf-callout">{_e(lg["summary"])}</p>')
+
+    if profs:
+        for p in profs[:15]:
+            hs = p.get("hourly_summary") or {}
+            reasons = "".join(f'<span class="pdf-badge b-high">{_e(r)}</span>' for r in (p.get("compromise_reasons") or []))
+            rate_s = (f'avg {_num(hs["avg_per_hour"])}/hr · peak {_num(hs["peak_total"])}/hr @ {_utc(hs.get("peak_hour"))}'
+                      if hs.get("peak_total") else "")
+            out.append(
+                f'<div class="pdf-acct-card{" is-comp" if p.get("is_compromised") else ""}">'
+                '<div class="pdf-acct-hdr">'
+                f'<div><strong class="mono" style="font-size:14px">{_e(p.get("account"))}</strong> {reasons}</div>'
+                '<div class="pdf-chips">'
+                f'<span class="pdf-chip"><b>OK:</b> {_num(p.get("ok"))}</span>'
+                f'<span class="pdf-chip"><b>Failed:</b> {_num(p.get("bad"))}</span>'
+                + (f'<span class="pdf-badge {"b-high" if p.get("after_lock") else "b-medium"}">{_num(p.get("locked"))} locked'
+                   f'{" · OK after" if p.get("after_lock") else ""}</span>' if p.get("locked") else "")
+                + (f'<span class="pdf-chip">{_e(rate_s)}</span>' if rate_s else "")
+                + '</div></div>'
+            )
+
+            # 5a. What this account checked / accessed across logs
+            acts = p.get("actions") or []
+            asrcs = p.get("activity_sources") or []
+            if acts:
+                out.append('<h4>What This Account Checked / Accessed (Cross-Log Actions)</h4>'
+                           '<table class="pdf-tbl"><thead><tr>'
+                           '<th>Log Source</th><th>Action</th><th>Objects / Interpreted Summary</th><th>Count</th>'
+                           '</tr></thead><tbody>')
+                for a in acts[:12]:
+                    objs = " · ".join(a.get("objects") or [])
+                    desc = " — ".join(x for x in [a.get("summary") or "", objs] if x) or (a.get("sig") or "—")
+                    smp = (f'<div class="pdf-raw-snip"><code>{_e(_trunc(a["sample_raw"], 200))}</code></div>'
+                           if a.get("sample_raw") else "")
+                    out.append(
+                        f'<tr><td class="mono small">{_e(a.get("source"))}</td>'
+                        f'<td><span class="pdf-badge b-src">{_e(a.get("action") or a.get("fam") or "event")}</span></td>'
+                        f'<td>{_e(desc)}{smp}</td>'
+                        f'<td class="mono">{_num(a.get("count"))}</td></tr>'
+                    )
+                out.append('</tbody></table>')
+            elif asrcs:
+                out.append('<h4>Log Sources Mentioning Account</h4>'
+                           '<table class="pdf-tbl"><thead><tr>'
+                           '<th>Log Source</th><th>Events</th><th>Span (UTC)</th><th>Sample</th>'
+                           '</tr></thead><tbody>')
+                for s in asrcs[:10]:
+                    smp_s = ""
+                    if s.get("samples"):
+                        st, ssum, sraw = s["samples"][0]
+                        smp_s = _e(ssum or _trunc(sraw, 160))
+                    out.append(
+                        f'<tr><td class="mono small">{_e(s.get("source"))}</td>'
+                        f'<td class="mono">{_num(s.get("events"))}</td>'
+                        f'<td class="mono small">{_e(_utc(s.get("t0")))} → {_e(_utc(s.get("t1")))}</td>'
+                        f'<td class="small">{smp_s or "—"}</td></tr>'
+                    )
+                out.append('</tbody></table>')
+
+            # 5b. Targets & services logged into
+            tgts = p.get("targets") or []
+            if tgts:
+                out.append(f'<h4>Targets &amp; Services Logged Into ({len(tgts)})</h4>'
+                           '<table class="pdf-tbl"><thead><tr>'
+                           '<th>Target / Host</th><th>OK</th><th>Fail</th><th>Lock</th>'
+                           '<th>Sources</th><th>Program / OS User</th><th>Auth / Via / Failure Codes</th>'
+                           '</tr></thead><tbody>')
+                for t in tgts[:12]:
+                    prog_s = " · ".join(x for x in [t.get("programs"), ("OS: " + t["os_users"]) if t.get("os_users") else ""] if x) or "—"
+                    det_s = " · ".join(x for x in [t.get("auth"), t.get("via"), t.get("privileges"),
+                                                   ("fail: " + t["codes"]) if t.get("codes") else ""] if x) or "—"
+                    out.append(
+                        f'<tr><td class="mono"><strong>{_e(t.get("label"))}</strong></td>'
+                        f'<td class="mono">{_num(t.get("ok"))}</td>'
+                        f'<td class="mono">{_num(t.get("bad"))}</td>'
+                        f'<td class="mono">{_num(t.get("locked"))}{" · OK after" if t.get("after_lock") else ""}</td>'
+                        f'<td class="mono small">{_e(t.get("sources") or "—")}</td>'
+                        f'<td class="mono small">{_e(prog_s)}</td>'
+                        f'<td class="mono small">{_e(det_s)}</td></tr>'
+                    )
+                out.append('</tbody></table>')
+
+            # 5c. Co-occurring entities & Peak hours
+            co = p.get("co_entities") or []
+            if co:
+                out.append('<div class="pdf-chips" style="margin-top:6px"><span class="pdf-muted">Co-occurring entities:</span> ' + "".join(
+                    f'<span class="pdf-chip">{_e(c["typ"])}: {_e(_trunc(c["value"], 42))} ({_num(c["count"])})</span>'
+                    for c in co[:10]
+                ) + '</div>')
+            if hs.get("top_hours"):
+                out.append('<div class="pdf-chips" style="margin-top:5px"><span class="pdf-muted">Busiest hours (UTC):</span> ' + "".join(
+                    f'<span class="pdf-chip"><b>{_e(_utc_short(h))}:</b> {_num(ok)} OK'
+                    f'{(", " + _num(bad) + " fail") if bad else ""}{(f", {lk} lock") if lk else ""}</span>'
+                    for h, ok, bad, lk in hs["top_hours"][:6]
+                ) + '</div>')
+            out.append('</div>')
+    else:
+        out.append('<table class="pdf-tbl"><thead><tr>'
+                   '<th>Account</th><th>Host</th><th>OK</th><th>Fail</th><th>Lock</th><th>Via</th><th>Codes</th><th>Sources</th>'
+                   '</tr></thead><tbody>')
+        for r in rows[:40]:
+            out.append(
+                f'<tr><td class="mono">{_e(r.get("account"))}</td><td class="mono">{_e(r.get("host"))}</td>'
+                f'<td class="mono">{_num(r.get("ok"))}</td><td class="mono">{_num(r.get("bad"))}</td>'
+                f'<td class="mono">{_num(r.get("locked"))}</td><td class="mono small">{_e(r.get("via") or "—")}</td>'
+                f'<td class="mono small">{_e(r.get("codes") or "—")}</td><td class="mono small">{_e(r.get("sources") or "—")}</td></tr>'
+            )
+        out.append('</tbody></table>')
+
+    out.append('</section>')
+    return "\n".join(out)
+
+
+def _sec_key_events(snap, marked_set):
+    rows = []
+    for ep in (snap.get("episodes") or []):
+        if ep.get("state") == "base" or ep.get("id") in marked_set:
+            continue
+        for ev in (ep.get("events") or [])[:15]:
+            t = ev[0] if len(ev) > 0 else ep.get("t")
+            h = ev[1] if len(ev) > 1 else ""
+            raw = ev[2] if len(ev) > 2 else ""
+            summary = ev[3] if len(ev) > 3 else ""
+            fields = ev[4] if len(ev) > 4 and isinstance(ev[4], dict) else {}
+            rows.append((t or 0, ep["id"], ep.get("sev") or "low", ep.get("source") or "", h or "—",
+                         summary or ep.get("headline") or "", fields, raw))
+    if not rows:
+        return ""
+    rows.sort(key=lambda r: r[0])
+    shown = rows[:80]
+    out = [f'<section class="pdf-sec pdf-break"><h2>6. Key Interpreted Events ({len(shown)}'
+           f'{f" of {len(rows):,}" if len(rows) > len(shown) else ""})</h2>',
+           '<table class="pdf-tbl"><thead><tr>'
+           '<th>Time (UTC)</th><th>Ep</th><th>Sev</th><th>Log Source</th><th>Host</th><th>Interpreted Event</th>'
+           '</tr></thead><tbody>']
+    for t, eid, sev, src, host, summary, fields, raw in shown:
+        f_chips = "".join(f'<span class="pdf-chip"><b>{_e(k)}=</b>{_e(_trunc(v, 48))}</span>'
+                          for k, v in list(fields.items())[:5])
+        raw_html = (f'<div class="pdf-raw-snip"><code>{_e(_trunc(raw, 240))}</code></div>' if raw else "")
+        out.append(
+            f'<tr><td class="mono small">{_e(_utc(t, True))}</td>'
+            f'<td class="mono">{_e(eid)}</td>'
+            f'<td><span class="pdf-badge b-{_e(sev)}">{_e(sev.upper())}</span></td>'
+            f'<td class="mono small">{_e(_trunc(src, 28))}</td>'
+            f'<td class="mono small">{_e(host)}</td>'
+            f'<td><div class="pdf-ev-sum">{_e(summary)}</div>'
+            + (f'<div class="pdf-chips">{f_chips}</div>' if f_chips else "")
+            + raw_html + '</td></tr>'
+        )
+    out.append('</tbody></table></section>')
+    return "\n".join(out)
+
+
+def _sec_http_network(snap):
+    ha = snap.get("http_analysis") or {}
+    items = ha.get("items") or []
+    if not items:
+        return ""
+    st = ha.get("stats") or {}
+    stages = st.get("stages") or {}
+    out = [f'<section class="pdf-sec pdf-break"><h2>7. HTTP &amp; Network Payload Analysis ({len(items)})</h2>',
+           '<div class="pdf-chips" style="margin-bottom:10px">'
+           f'<span class="pdf-badge b-high">Exploitation: {_num(stages.get("exploitation", 0))}</span>'
+           f'<span class="pdf-badge b-high">Extraction: {_num(stages.get("extraction", 0))}</span>'
+           f'<span class="pdf-badge b-medium">Enumeration: {_num(stages.get("enumeration", 0))}</span>'
+           f'<span class="pdf-badge b-low">Probing: {_num(stages.get("probing", 0))}</span>'
+           '</div>',
+           '<table class="pdf-tbl"><thead><tr>'
+           '<th>Stage</th><th>Sev</th><th>Category</th><th>Target / Pattern</th><th>Source IP</th><th>Count</th>'
+           '</tr></thead><tbody>']
+    for it in items[:50]:
+        sev = it.get("sev") or "low"
+        tgt = it.get("site") or it.get("target") or it.get("url") or "—"
+        pat = it.get("pattern") or it.get("sample") or ""
+        out.append(
+            f'<tr><td><span class="pdf-badge b-src">{_e(it.get("stage") or "—")}</span></td>'
+            f'<td><span class="pdf-badge b-{_e(sev)}">{_e(sev.upper())}</span></td>'
+            f'<td class="mono small">{_e(it.get("category") or "—")}</td>'
+            f'<td class="mono small"><strong>{_e(_trunc(tgt, 64))}</strong>'
+            + (f'<div class="pdf-raw-snip"><code>{_e(_trunc(pat, 180))}</code></div>' if pat else "")
+            + '</td>'
+            f'<td class="mono small">{_e(it.get("src_ip") or "—")}</td>'
+            f'<td class="mono">{_num(it.get("count") or 1)}</td></tr>'
+        )
+    out.append('</tbody></table></section>')
+    return "\n".join(out)
+
+
+def _sec_indicators_and_scope(snap):
+    inds = snap.get("indicators") or []
+    scope = snap.get("scope") or []
+    if not inds and not scope:
+        return ""
+    out = ['<section class="pdf-sec pdf-break"><h2>8. Signal Indicators &amp; Investigation Scope</h2>']
+    if inds:
+        out.append(f'<h3>Signal Indicators ({len(inds)})</h3>'
+                   '<table class="pdf-tbl"><thead><tr>'
+                   '<th>Type</th><th>Values</th><th>Episodes</th><th>First Seen (UTC)</th>'
+                   '</tr></thead><tbody>')
+        for r in inds[:60]:
+            out.append(
+                f'<tr><td><span class="pdf-badge b-src">{_e(r.get("typ"))}</span></td>'
+                f'<td class="mono small">{_e(", ".join(r.get("values") or []))}</td>'
+                f'<td class="mono small">{_e(", ".join(r.get("episodes") or []))}</td>'
+                f'<td class="mono small">{_e(_utc(r.get("first")))}</td></tr>'
+            )
+        out.append('</tbody></table>')
+    if scope:
+        out.append('<h3>Scope, Criteria &amp; Methodology</h3><table class="pdf-tbl"><tbody>')
+        for s in scope:
+            out.append(f'<tr><th style="width:220px;text-align:left">{_e(s.get("label"))}</th>'
+                       f'<td class="small">{_e(s.get("text"))}</td></tr>')
+        out.append('</tbody></table>')
+    out.append('</section>')
+    return "\n".join(out)
+
+
+# ── Page Shell (CSS + Minimal Print Toolbar JS) ───────────────────────────────
+
+PDF_CSS = """
+@page { size: A4; margin: 14mm 12mm; }
+* { box-sizing: border-box; }
+body {
+  margin: 0; padding: 0 24px 36px; background: #f1f5f9; color: #0f172a;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  font-size: 12.5px; line-height: 1.48;
+}
+.pdf-page { max-width: 1020px; margin: 0 auto; background: #ffffff; padding: 24px 28px 34px; box-shadow: 0 4px 24px rgba(15,23,42,.08); }
+.ws-print-bar {
+  position: sticky; top: 0; z-index: 99; display: flex; align-items: center; justify-content: space-between;
+  flex-wrap: wrap; gap: 10px; padding: 10px 20px; margin: 0 -24px 18px;
+  background: #0f172a; color: #e2e8f0; border-bottom: 1px solid #334155; font-size: 12.5px;
+}
+.ws-print-ctrls { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.ws-print-bar label { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; color: #cbd5e1; font-size: 12px; }
+.ws-print-bar button {
+  background: #0284c7; color: #ffffff; border: 0; border-radius: 6px;
+  padding: 6px 14px; font-weight: 600; cursor: pointer; font-size: 12.5px;
+}
+.ws-print-bar button.sec { background: #1e293b; border: 1px solid #475569; color: #e2e8f0; padding: 5px 10px; font-size: 12px; }
+.ws-print-bar button:hover { filter: brightness(1.12); }
+
+.pdf-hero { border-bottom: 2px solid #0f172a; padding-bottom: 12px; margin-bottom: 14px; }
+.pdf-eyebrow { font-size: 10px; font-weight: 800; letter-spacing: .12em; color: #0284c7; }
+h1 { margin: 4px 0 8px; font-size: 22px; color: #0f172a; }
+h2 { margin: 22px 0 10px; padding-bottom: 5px; border-bottom: 1.5px solid #cbd5e1; font-size: 16px; color: #0f172a; break-after: avoid; }
+h3 { margin: 14px 0 7px; font-size: 13.5px; color: #1e293b; break-after: avoid; }
+h4 { margin: 10px 0 5px; font-size: 11.5px; text-transform: uppercase; letter-spacing: .05em; color: #0284c7; break-after: avoid; }
+.pdf-meta { display: flex; flex-wrap: wrap; gap: 14px; font-size: 11.5px; color: #475569; }
+.ws-marks-note { font-style: italic; color: #64748b; font-size: 11.5px; margin: 6px 0 10px; }
+
+.pdf-kpi-grid { display: grid; grid-template-columns: repeat(6, 1fr); gap: 8px; margin: 12px 0 16px; }
+.pdf-kpi { background: #f8fafc; border: 1px solid #cbd5e1; border-radius: 7px; padding: 8px 10px; text-align: center; }
+.pdf-kpi.hi { border-color: #fca5a5; background: #fef2f2; }
+.pdf-kpi.ac { border-color: #7dd3fc; background: #f0f9ff; }
+.pdf-kpi-v { font-size: 18px; font-weight: 800; font-family: ui-monospace, monospace; color: #0f172a; }
+.pdf-kpi.hi .pdf-kpi-v { color: #b91c1c; }
+.pdf-kpi.ac .pdf-kpi-v { color: #0369a1; }
+.pdf-kpi-l { font-size: 10px; color: #475569; text-transform: uppercase; letter-spacing: .04em; margin-top: 2px; }
+
+.pdf-ans-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; margin-bottom: 12px; }
+.pdf-ans {
+  background: #f8fafc; border: 1px solid #cbd5e1; border-left: 4px solid #64748b;
+  border-radius: 6px; padding: 9px 11px; break-inside: avoid;
+}
+.pdf-ans.sev-high { border-left-color: #dc2626; background: #fffafb; }
+.pdf-ans.sev-medium { border-left-color: #d97706; background: #fffdf5; }
+.pdf-ans.sev-info { border-left-color: #0284c7; }
+.pdf-ans-lbl { font-size: 10px; font-weight: 800; text-transform: uppercase; letter-spacing: .06em; color: #475569; }
+.pdf-ans-head { font-size: 13px; font-weight: 700; color: #0f172a; margin: 3px 0 5px; }
+.pdf-ans-list { margin: 5px 0 0; padding-left: 16px; font-size: 11.8px; color: #1e293b; }
+.pdf-ans-list li { margin-bottom: 3px; }
+.pdf-act-list { margin: 6px 0 0; padding-left: 18px; font-size: 12px; }
+.pdf-act-list li { margin-bottom: 5px; }
+
+.pdf-vis-block { margin: 12px 0 16px; break-inside: avoid; }
+.pdf-vis-hdr { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
+.pdf-legend { display: flex; gap: 10px; font-size: 10.5px; color: #475569; }
+.pdf-legend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 4px; vertical-align: -1px; }
+.pdf-svg, .pdf-mini-svg { width: 100%; height: auto; display: block; }
+.pdf-live-shot img { width: 100%; max-height: 460px; object-fit: contain; border-radius: 8px; border: 1px solid #cbd5e1; background: #0b0e17; display: block; }
+.pdf-caption { font-size: 10.5px; color: #64748b; font-style: italic; margin-top: 4px; }
+
+.pdf-spike-grid { display: flex; flex-direction: column; gap: 10px; }
+.pdf-spike-card {
+  display: grid; grid-template-columns: 330px 1fr; gap: 12px; align-items: start;
+  background: #ffffff; border: 1px solid #cbd5e1; border-left: 4px solid #64748b;
+  border-radius: 6px; padding: 9px 11px; break-inside: avoid;
+}
+.pdf-spike-card.sev-high { border-left-color: #dc2626; }
+.pdf-spike-card.sev-medium { border-left-color: #d97706; }
+.pdf-spike-title { font-size: 13px; font-weight: 700; color: #0f172a; margin: 4px 0 2px; }
+.pdf-spike-time { font-family: ui-monospace, monospace; font-size: 10.5px; color: #475569; margin-bottom: 4px; }
+.pdf-spike-sum { font-size: 11.8px; color: #1e293b; margin-bottom: 5px; }
+.pdf-spike-meta { font-size: 11px; color: #334155; margin-top: 4px; }
+
+.pdf-ep {
+  background: #ffffff; border: 1px solid #cbd5e1; border-left: 4px solid #64748b;
+  border-radius: 6px; padding: 8px 10px; margin-bottom: 7px; break-inside: avoid;
+}
+.pdf-ep.sev-high { border-left-color: #dc2626; }
+.pdf-ep.sev-medium { border-left-color: #d97706; }
+.pdf-ep.ws-marked { opacity: .5; }
+.pdf-card-top { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.pdf-ep-title { font-weight: 700; color: #0f172a; font-size: 12.5px; }
+.pdf-ep-time { margin-left: auto; font-family: ui-monospace, monospace; font-size: 10.5px; color: #64748b; }
+.pdf-ep-sum { font-size: 11.8px; color: #334155; margin-top: 4px; }
+.pdf-ep-foot { display: flex; flex-wrap: wrap; gap: 12px; font-size: 11px; color: #475569; margin-top: 4px; }
+
+.pdf-cred-hdr { padding: 5px 9px; border-radius: 5px; font-size: 12.5px; }
+.pdf-cred-hdr.hdr-high { background: #fef2f2; color: #991b1b; border-left: 4px solid #dc2626; }
+.pdf-cred-hdr.hdr-med { background: #fffbeb; color: #92400e; border-left: 4px solid #d97706; }
+.pdf-cred-hdr.hdr-low { background: #f1f5f9; color: #334155; border-left: 4px solid #64748b; }
+.cred-secret { background: #fef2f2; color: #991b1b; padding: 2px 5px; border-radius: 4px; font-family: ui-monospace, monospace; font-weight: 700; word-break: break-all; }
+.pdf-code { background: #f1f5f9; color: #0f172a; padding: 1px 4px; border-radius: 3px; font-family: ui-monospace, monospace; font-size: 11px; word-break: break-all; }
+
+.pdf-acct-card {
+  border: 1px solid #cbd5e1; border-left: 4px solid #0284c7; border-radius: 7px;
+  padding: 10px 12px; margin-bottom: 12px; background: #ffffff; break-inside: avoid;
+}
+.pdf-acct-card.is-comp { border-left-color: #dc2626; background: #fffcfc; }
+.pdf-acct-hdr { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; padding-bottom: 6px; border-bottom: 1px solid #e2e8f0; }
+.pdf-callout { background: #f8fafc; border: 1px solid #cbd5e1; border-radius: 6px; padding: 8px 10px; font-size: 12px; }
+
+.pdf-tbl { width: 100%; border-collapse: collapse; margin: 6px 0 10px; font-size: 11.2px; }
+.pdf-tbl th, .pdf-tbl td { border: 1px solid #cbd5e1; padding: 5px 7px; text-align: left; vertical-align: top; }
+.pdf-tbl th { background: #f1f5f9; color: #1e293b; font-weight: 700; font-size: 10.5px; text-transform: uppercase; letter-spacing: .03em; }
+.pdf-tbl tr { break-inside: avoid; }
+.pdf-raw-snip { margin-top: 4px; padding: 3px 6px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 4px; font-size: 10px; word-break: break-all; color: #334155; }
+body.hide-raw .pdf-raw-snip { display: none; }
+.pdf-ev-sum { font-weight: 600; color: #0f172a; }
+
+.pdf-chips { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; margin-top: 4px; }
+.pdf-chip { display: inline-block; font-family: ui-monospace, monospace; font-size: 10px; background: #e2e8f0; color: #1e293b; border-radius: 4px; padding: 1px 6px; }
+.pdf-chip.is-new { background: #fef3c7; color: #92400e; border: 1px solid #f59e0b; }
+.pdf-ep-chip { display: inline-block; font-family: ui-monospace, monospace; font-size: 10px; background: #0f172a; color: #f8fafc; border-radius: 4px; padding: 1px 5px; font-weight: 700; }
+.pdf-badge { display: inline-block; font-size: 10px; font-weight: 700; border-radius: 4px; padding: 1px 6px; font-family: ui-monospace, monospace; }
+.b-high { background: #fee2e2; color: #991b1b; }
+.b-medium { background: #fef3c7; color: #92400e; }
+.b-low { background: #e2e8f0; color: #334155; }
+.b-chain { background: #dbeafe; color: #1e40af; }
+.b-src { background: #f1f5f9; color: #0f172a; border: 1px solid #cbd5e1; }
+.mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+.small { font-size: 10.5px; }
+.pdf-muted { color: #64748b; font-size: 11px; }
+.pdf-empty { padding: 10px; color: #64748b; font-style: italic; background: #f8fafc; border: 1px dashed #cbd5e1; border-radius: 6px; }
+
+@media print {
+  body { background: #ffffff !important; padding: 0 !important; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+  .pdf-page { max-width: none !important; box-shadow: none !important; padding: 0 !important; }
+  .ws-print-bar { display: none !important; }
+  .pdf-break { break-before: page; page-break-before: always; }
+  .pdf-ans, .pdf-ep, .pdf-spike-card, .pdf-vis-block, .pdf-acct-card { break-inside: avoid; }
+  h1, h2, h3, h4 { break-after: avoid; }
+}
+"""
+
+PDF_JS = """(function(){
+  var meta = {};
+  try { meta = JSON.parse(document.getElementById('pdf-meta').textContent || '{}'); } catch (e) {}
+  var btn = document.getElementById('ws-do-print');
+  if (btn) btn.addEventListener('click', function(){ window.print(); });
+
+  var baseChk = document.getElementById('pdf-chk-base');
+  var baseWrap = document.getElementById('pdf-baseline-wrap');
+  if (baseChk && baseWrap) {
+    baseChk.addEventListener('change', function(){ baseWrap.hidden = !baseChk.checked; });
+  }
+  var rawChk = document.getElementById('pdf-chk-raw');
+  if (rawChk) {
+    rawChk.addEventListener('change', function(){ document.body.classList.toggle('hide-raw', !rawChk.checked); });
+  }
+  var maskChk = document.getElementById('pdf-chk-mask');
+  if (maskChk) {
+    var orig = [];
+    document.querySelectorAll('.cred-secret').forEach(function(el){ orig.push([el, el.textContent]); });
+    maskChk.addEventListener('change', function(){
+      orig.forEach(function(pair){
+        pair[0].textContent = maskChk.checked ? ('[REDACTED — ' + (pair[0].getAttribute('data-ref') || 'secret') + ']') : pair[1];
+      });
+    });
+  }
+  // Optional live Workspace canvas screenshot handoff (captured when clicking PDF Report in Workspace)
+  var shotBtn = document.getElementById('pdf-toggle-shot');
+  var liveBox = document.getElementById('pdf-live-shot');
+  var liveImg = document.getElementById('pdf-live-img');
+  var vecBox = document.getElementById('pdf-vec-graph');
+  if (meta.slug && liveBox && liveImg && vecBox) {
+    try {
+      var key = 'voyager-pdf-snap-' + meta.slug;
+      var raw = localStorage.getItem(key);
+      if (raw) {
+        var obj = JSON.parse(raw);
+        if (obj && obj.img && obj.img.indexOf('data:image/png;base64,') === 0 && (Date.now() - (obj.at || 0)) < 120000) {
+          liveImg.src = obj.img;
+          if (shotBtn) {
+            shotBtn.hidden = false;
+            var useLive = true;
+            liveBox.hidden = false;
+            vecBox.hidden = true;
+            shotBtn.textContent = 'Graph: Live Canvas (Switch to Vector)';
+            shotBtn.addEventListener('click', function(){
+              useLive = !useLive;
+              liveBox.hidden = !useLive;
+              vecBox.hidden = useLive;
+              shotBtn.textContent = useLive ? 'Graph: Live Canvas (Switch to Vector)' : 'Graph: Vector SVG (Switch to Live Canvas)';
+            });
+          }
+        }
+        localStorage.removeItem(key);
+      }
+    } catch (e) {}
+  }
+})();"""
+
+
+def render_pdf_report(title, snap, creds=None, marked=None, slug="", report_version=32):
+    """Build the complete Workspace-powered printable PDF report HTML."""
+    marked_list = list(marked or [])
+    marked_set = set(marked_list)
+    scrub = _make_scrubber(creds)
+
+    bar = (
+        '<div class="ws-print-bar">'
+        f'<span><strong>SplunkVoyager Executive &amp; Technical Report</strong> · {_e(title)}</span>'
+        '<div class="ws-print-ctrls">'
+        '<button type="button" id="pdf-toggle-shot" class="sec" hidden>Graph: Vector SVG</button>'
+        '<label><input type="checkbox" id="pdf-chk-raw" checked> Raw excerpts</label>'
+        '<label><input type="checkbox" id="pdf-chk-mask"> Redact clear creds</label>'
+        '<label><input type="checkbox" id="pdf-chk-base"> Include baseline</label>'
+        '<button type="button" id="ws-do-print">Print / Save as PDF</button>'
+        '</div></div>'
+    )
+
+    sections = [
+        _sec_executive(title, snap, marked_list, scrub),
+        _sec_forest_to_trees(snap, marked_set, scrub),
+        _sec_attack_chain(snap, marked_set, scrub),
+        _sec_credentials(creds),
+        _sec_logons_and_activity(snap),
+        _sec_key_events(snap, marked_set),
+        _sec_http_network(snap),
+        _sec_indicators_and_scope(snap),
+    ]
+
+    meta_json = json_for_script({"slug": slug, "title": str(title)})
+    marks_json = json_for_script(marked_list)
+    return "\n".join([
+        "<!DOCTYPE html>",
+        '<html lang="en"><head><meta charset="utf-8">',
+        '<meta name="color-scheme" content="light"><meta name="darkreader-lock">',
+        f'<meta name="voyager-report" content="{int(report_version)}">',
+        f"<title>{_e(title)} · Executive PDF Report</title>",
+        f"<style>{PDF_CSS}</style>",
+        "</head><body>",
+        bar,
+        '<main class="pdf-page">',
+        "\n".join(s for s in sections if s),
+        "</main>",
+        f'<script type="application/json" id="pdf-meta">{meta_json}</script>',
+        f'<script type="application/json" id="ws-marks">{marks_json}</script>',
+        f"<script>{PDF_JS}</script>",
+        "</body></html>",
+    ]) + "\n"

@@ -4090,7 +4090,20 @@
 
     if (!OFFLINE && SLUG) {
       const base = "/api/inv/" + encodeURIComponent(SLUG) + "/workspace/export";
-      const pdf = $("#ws-export-pdf"); if (pdf) pdf.href = base + "?what=pdf";
+      const pdf = $("#ws-export-pdf");
+      if (pdf) {
+        pdf.href = base + "?what=pdf";
+        pdf.addEventListener("click", () => {
+          try {
+            const cv = $("#ws-graph");
+            if (cv && cv.width && cv.height) {
+              localStorage.setItem("voyager-pdf-snap-" + SLUG, JSON.stringify({
+                at: Date.now(), img: cv.toDataURL("image/png"),
+              }));
+            }
+          } catch (_) { /* ignore storage quota / tainted canvas errors */ }
+        });
+      }
       const exp = $("#ws-export"); if (exp) exp.href = base;
       const bk = $("#ws-export-book"); if (bk) bk.href = base + "?what=workbook";
     }

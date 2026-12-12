@@ -608,10 +608,11 @@ def api_workspace_export(slug):
         return _err("no analysis of this investigation yet", 404)
     name = (wb.get_investigation_meta(slug) or {}).get("name") or slug
     marked = [e["id"] for e in snap["episodes"] if e.get("marked")]
+    creds = workspace.read_creds(ed)
     if what in ("pdf", "print"):
-        page = incident.print_report_page(name, body, marked)
+        page = incident.print_report_page(name, body, marked, snap=snap, creds=creds, slug=slug)
         return Response(page, mimetype="text/html")
-    page = incident.export_page(name, body, marked, snap=snap, creds=workspace.read_creds(ed))
+    page = incident.export_page(name, body, marked, snap=snap, creds=creds)
     return Response(page, mimetype="text/html",
                     headers={"Content-Disposition": f'attachment; filename="{slug}-incident-report.html"'})
 

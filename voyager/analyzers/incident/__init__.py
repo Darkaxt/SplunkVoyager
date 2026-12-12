@@ -1433,9 +1433,15 @@ PRINT_JS = ("(function(){var b=document.getElementById('ws-do-print');"
             "if(b)b.addEventListener('click',function(){window.print();});})();")
 
 
-def print_report_page(title, body, marked):
-    """PDF-ready executive incident report (printable via browser Save as PDF), built from the single report renderer
-    with analyst baseline marks preserved."""
+def print_report_page(title, body, marked, snap=None, creds=None, slug=""):
+    """PDF-ready executive & technical incident report (printable via browser Save as PDF), built directly from
+    the Workspace snapshot (executive cards, vector/live graph & timeline visuals, focused spike charts,
+    prioritized credentials by type, consolidated compromised account activity, interpreted key events, and
+    HTTP/network payloads) with analyst baseline marks preserved."""
+    if snap is not None:
+        from voyager.analyzers.incident import pdf_report
+        return pdf_report.render_pdf_report(title, snap, creds=creds, marked=marked, slug=slug,
+                                            report_version=REPORT_VERSION)
     from voyager.htmlsafe import json_for_script
     marked = list(marked)
     bar = (
