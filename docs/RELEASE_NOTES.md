@@ -6,6 +6,7 @@
   - **Clear only:** Remove its Splunk results now without blacklisting it (skipping immediate re-collection during the delete job, while still allowing it to be collected again later), or
   - **Clear and blacklist:** Remove its Splunk results and add it to the investigation's blacklist (`credentials_unmapped.json`) so auto-collection never adds it again — including for manually mapped passwords.
 - **Smart default & manual override:** The dialog defaults to **Clear and blacklist** when removing auto-collected credentials and **Clear only** for ordinary entities. Explicitly re-searching a previously blacklisted value via **Search and map** / **`⚡ Expand`** automatically removes it from the blacklist.
+- **Fail fast when an entity job is running & automatic asset cache-busting:** `DELETE /api/inv/<slug>/entities` now checks `_entities_busy()` *before* opening the confirmation dialog (instead of rejecting after typing `"delete"`), `_confirm()` forwards `choice` to the browser, and static JS/CSS links include `?v=<sha>` so browsers load updated scripts immediately after auto-updates.
 
 ## Release 18.1 (2026-12-12): remove K## placeholders from graph & add dedicated Credentials tab
 

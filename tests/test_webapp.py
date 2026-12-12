@@ -146,8 +146,10 @@ class WebAppTest(unittest.TestCase):
             self.assertIn("shown again only after the values that stay are searched again", " ".join(imp["lines"]))
             r = self.c.delete("/api/inv/rm-case/entities", json={"values": ["b"]})
             self.assertEqual(r.status_code, 409)                       # the double check first
+            cbody = r.get_json()["confirm"]
+            self.assertEqual(cbody["choice"]["key"], "blacklist")      # Clear only vs Clear & blacklist reaches client
             self.assertTrue((ed / "groups" / "g01_x").is_dir())
-            r = self.c.delete("/api/inv/rm-case/entities", json={"values": ["b"], "confirm": "delete"})
+            r = self.c.delete("/api/inv/rm-case/entities", json={"values": ["b"], "confirm": "delete", "blacklist": True})
             self.assertEqual(r.status_code, 200, r.get_json())
             self.assertTrue((ed / "groups" / "g01_x").is_dir())        # still used by c
             self.assertFalse((ed / "graph.html").exists())
@@ -155,6 +157,9 @@ class WebAppTest(unittest.TestCase):
             self.assertEqual([s_["value"] for s_ in json.loads((ed / "case.json").read_text())["seeds"]], ["a", "c"])
             busy = wb._entities_busy(d)
             if busy:                                                    # the rebuild job (not started: _spawn mocked)
+                rb = self.c.delete("/api/inv/rm-case/entities", json={"values": ["c"]})
+                self.assertEqual(rb.status_code, 409)
+                self.assertEqual(rb.get_json()["status"], "error")     # fails immediately before asking to type "delete"
                 with self.assertRaises(RuntimeError):
                     wb.delete_entities("rm-case", ["c"])
                 shutil.rmtree(d / "jobs")

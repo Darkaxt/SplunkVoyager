@@ -1,7 +1,7 @@
 {% extends "base.html" %}
 {% block extra_head %}<meta name="color-scheme" content="dark"><meta name="darkreader-lock">{% endblock %}
 {% block title %}{{ inv.name }} · Workspace · Voyager{% endblock %}
-{% block extra_css %}<link rel="stylesheet" href="{{ url_for('static', filename='css/workspace.css') }}">{% endblock %}
+{% block extra_css %}<link rel="stylesheet" href="{{ url_for('static', filename='css/workspace.css', v=(voyager_version.sha if voyager_version and voyager_version.sha else '1')) }}">{% endblock %}
 {% block content %}
 <div class="ws" id="ws">
   <div class="ws-bar">
@@ -115,5 +115,5 @@
 <script type="application/json" id="ws-data">{{ page_data|safe }}</script>
 {% endblock %}
 {% block extra_js %}
-<script src="{{ url_for('static', filename='js/workspace.js') }}"></script>
+<script src="{{ url_for('static', filename='js/workspace.js', v=(voyager_version.sha if voyager_version and voyager_version.sha else '1')) }}"></script>
 {% endblock %}

@@ -31,7 +31,7 @@ def _confirm(body, imp):
     """The double check: a destructive request is refused (409) with what it would remove, until it is sent again
     with that confirmation's token (for the irreversible ones: the text the user had to type)."""
     if imp and str(body.get("confirm") or "") != imp["token"]:
-        info = {k: imp[k] for k in ("title", "lines", "label", "type") if imp.get(k)}
+        info = {k: imp[k] for k in ("title", "lines", "label", "type", "choice") if imp.get(k)}
         if not imp.get("type"):
             info["token"] = imp["token"]          # typed confirmations: the typed text is the token
         return jsonify({"status": "confirm", "message": imp["title"], "confirm": info}), 409
@@ -451,6 +451,8 @@ def api_entities_delete(slug):
     values = None if values is None else [str(v) for v in values]
     blacklist = bool(body["blacklist"]) if "blacklist" in body and body["blacklist"] is not None else None
     try:
+        if wb._entities_busy(wb.inv_dir(slug)):
+            raise RuntimeError("An entity job is running: stop it first.")
         need = _confirm(body, wb.impact(slug, "delete_entities", values=values))
         if need:
             return need

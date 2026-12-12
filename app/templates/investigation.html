@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 {% block title %}{{ inv.name }} · Voyager{% endblock %}
-{% block extra_css %}<link rel="stylesheet" href="{{ url_for('static', filename='css/workbench.css') }}">{% endblock %}
+{% block extra_css %}<link rel="stylesheet" href="{{ url_for('static', filename='css/workbench.css', v=(voyager_version.sha if voyager_version and voyager_version.sha else '1')) }}">{% endblock %}
 {% block content %}
 <div class="wb" id="wb" data-slug="{{ inv.slug }}">
   <div class="toolbar">
@@ -122,6 +122,6 @@
 </div>
 {% endblock %}
 {% block extra_js %}
-<script src="{{ url_for('static', filename='js/workbench.js') }}"></script>
+<script src="{{ url_for('static', filename='js/workbench.js', v=(voyager_version.sha if voyager_version and voyager_version.sha else '1')) }}"></script>
 <script>WB.invPage({{ inv.slug|tojson }});</script>
 {% endblock %}
