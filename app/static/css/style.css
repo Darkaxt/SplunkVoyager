@@ -1075,3 +1075,20 @@ thead .row-number-cell {
   background: #7f1d1d; color: #fff; box-shadow: 0 4px 16px rgba(0, 0, 0, .3); white-space: pre-wrap;
 }
 .wb-notice[hidden] { display: none; }
+
+/* Running version & last-updated badge in header */
+.logo { display: flex; align-items: center; gap: 10px; }
+.header-ver {
+    font-size: 0.72rem;
+    font-weight: 500;
+    font-family: ui-monospace, Consolas, monospace;
+    color: #94a3b8;
+    background: rgba(255, 255, 255, 0.06);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    border-radius: 999px;
+    padding: 2px 9px;
+    white-space: nowrap;
+    transition: color 0.15s, border-color 0.15s;
+}
+.header-ver:hover { color: #e2e8f0; border-color: rgba(255, 255, 255, 0.28); }
+.header-ver.has-update { color: #38bdf8; border-color: rgba(56, 189, 248, 0.45); background: rgba(56, 189, 248, 0.12); }

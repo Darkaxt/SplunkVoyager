@@ -124,8 +124,9 @@ def auto_added(ed, prune_stale=False):
             continue
         if s.get("expanded"):
             out.append((s, s["value"]))
-        elif s.get("kind") == KIND and (not is_password(s["value"])
-                                        or (found_clear is not None and s["value"].strip() not in found_clear)):
+        elif (s.get("kind") == KIND or "_cred-" in str(s.get("slug") or "")) and (
+                not is_password(s["value"])
+                or (found_clear is not None and s["value"].strip() not in found_clear)):
             out.append((s, tag(s["value"])))
     return out
 

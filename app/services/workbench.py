@@ -18,6 +18,7 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
 from collections import OrderedDict
 from datetime import datetime
@@ -1463,7 +1464,9 @@ def _entities_plan(d, values=None):
 
 def _entities_busy(d):
     return [j for j in (d / "jobs").glob("entities-*")
-            if j.is_dir() and job_status(d, j.name, tail=0)["status"] in ("running", "waiting", "queued")]
+            if j.is_dir()
+            and (_read(j / "job.json", {}) or {}).get("status") in ("running", "waiting", "queued")
+            and job_status(d, j.name, tail=0)["status"] in ("running", "waiting", "queued")]
 
 
 def delete_entities(slug, values=None):
@@ -1490,7 +1493,8 @@ def delete_entities(slug, values=None):
     _write(ed / "case.json", case)
     for f in entity_outputs():
         (ed / f).unlink(missing_ok=True)
-    return _report_job(d)
+    from voyager.analyzers import incident
+    return _report_job(d, meta={"report": incident.REPORT_VERSION})
 
 
 def _report_job(d, meta=None, include_creds=True):
@@ -1511,42 +1515,46 @@ def _has_report_input(d):
 
 
 _STAMP = re.compile(r'<meta name="voyager-report" content="(\d+)">')
+_REFRESH_LOCK = threading.Lock()
 
 
 def refresh_report(slug, include_creds=True):
     """L6: regenerate an investigation's report when missing or written by an older report format, from the results
-    already on disk (no remap). Runs proactively in the background after startup/updates (refresh_stale_reports) and
-    as a fallback on page open. Returns the job id, or None."""
+    already on disk (no remap). Serialized with _REFRESH_LOCK so concurrent page loads and startup background
+    refreshers never spawn duplicate Incident report jobs. Returns the job id, or None."""
     from voyager import cred_seeds
     from voyager.analyzers import incident
-    d = inv_dir(slug)
-    if not _has_report_input(d):
-        return None
-    current = False
-    try:
-        with open(d / "entities" / "incident_report.html", encoding="utf-8", errors="replace") as fh:
-            m = _STAMP.search(fh.read(4096))
-        current = bool(m and int(m.group(1)) >= incident.REPORT_VERSION)
-    except FileNotFoundError:
-        pass
-    # Release 14.2 / 16.0.1: unmap auto-added seeds no longer considered valid passwords (or dropped by a current report)
-    gone = cred_seeds.auto_added(d / "entities", prune_stale=current)
-    if gone and not _entities_busy(d):
-        return delete_entities(slug, [v for _, v in gone])
-    # Y1: a password in clear not searched yet (a network run found it, or a search stopped) is searched once
-    pend = sorted(cred_seeds.tag(v) for v in cred_seeds.pending_all(d / "entities")) if include_creds else []
-    if current and (not pend or _cred_step(d) is None):
-        return None
-    jobs = d / "jobs"
-    for jd in (sorted(p for p in jobs.iterdir() if p.is_dir()) if jobs.is_dir() else ()):
-        job = _read(jd / "job.json", {}) or {}
-        meta = job.get("meta") or {}
-        if (current or meta.get("report") == incident.REPORT_VERSION) and meta.get("creds", []) == pend:
+    with _REFRESH_LOCK:
+        d = inv_dir(slug)
+        if not _has_report_input(d):
             return None
-        if job.get("lock") == "entities" and job.get("status") in ("queued", "running", "waiting") and \
-                job_status(d, jd.name, tail=0)["status"] in ("queued", "running", "waiting"):
+        current = False
+        try:
+            with open(d / "entities" / "incident_report.html", encoding="utf-8", errors="replace") as fh:
+                m = _STAMP.search(fh.read(4096))
+            current = bool(m and int(m.group(1)) >= incident.REPORT_VERSION)
+        except FileNotFoundError:
+            pass
+        # Release 14.2 / 16.0.1 / 17.1: unmap auto-added seeds no longer considered valid passwords (or dropped by a current report)
+        gone = cred_seeds.auto_added(d / "entities", prune_stale=current)
+        if gone and not _entities_busy(d):
+            return delete_entities(slug, [v for _, v in gone])
+        # Y1: a password in clear not searched yet (a network run found it, or a search stopped) is searched once
+        pend = sorted(cred_seeds.tag(v) for v in cred_seeds.pending_all(d / "entities")) if include_creds else []
+        if current and (not pend or _cred_step(d) is None):
             return None
-    return _report_job(d, meta={"report": incident.REPORT_VERSION, "creds": pend}, include_creds=include_creds)
+        if _entities_busy(d):
+            return None
+        jobs = d / "jobs"
+        for jd in (sorted(p for p in jobs.iterdir() if p.is_dir()) if jobs.is_dir() else ()):
+            job = _read(jd / "job.json", {}) or {}
+            meta = job.get("meta") or {}
+            if (current or meta.get("report") == incident.REPORT_VERSION) and meta.get("creds", []) == pend:
+                return None
+            if job.get("lock") == "entities" and job.get("status") in ("queued", "running", "waiting") and \
+                    job_status(d, jd.name, tail=0)["status"] in ("queued", "running", "waiting"):
+                return None
+        return _report_job(d, meta={"report": incident.REPORT_VERSION, "creds": pend}, include_creds=include_creds)
 
 
 def refresh_stale_reports(wait=True, stop_event=None, log=None):

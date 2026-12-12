@@ -370,6 +370,11 @@ def create_app(data_dir=None, host=HOST):
     app.register_blueprint(views_bp)
     app.register_blueprint(workbench_bp)
 
+    @app.context_processor
+    def _inject_version():
+        from voyager import updater
+        return {"voyager_version": updater.running_version()}
+
     with app.app_context():
         try:
             secure_cookie_files()

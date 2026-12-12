@@ -10,6 +10,7 @@ the setting update_require_signed, a new version is installed only if `git verif
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -24,6 +25,32 @@ RESTART_CODE = 42                               # exit code of the server asking
 status = {"enabled": False, "checked": None, "behind": 0, "current": None, "upstream": None, "error": None,
           "blocked": None, "applying": False, "log": []}
 _lock = threading.Lock()
+_version_cache = None
+_REL_RE = re.compile(r"\bRelease\s+([0-9]+(?:\.[0-9]+)*)\b", re.I)
+
+
+def running_version(refresh=False):
+    """Cached metadata of the currently running checkout: {sha, updated, release, subject, behind, checked}."""
+    global _version_cache
+    if _version_cache is None or refresh:
+        info = {"sha": "", "updated": "", "release": "", "subject": ""}
+        if is_checkout():
+            try:
+                line = _git("log", "-1", "--format=%h|%ci|%s", timeout=10)
+                parts = line.split("|", 2)
+                if len(parts) == 3:
+                    sha, dt, subj = parts
+                    m = _REL_RE.search(subj)
+                    info = {
+                        "sha": sha.strip(),
+                        "updated": dt.strip()[:16],
+                        "release": f"v{m.group(1)}" if m else "",
+                        "subject": subj.strip(),
+                    }
+            except (RuntimeError, OSError, subprocess.TimeoutExpired):
+                pass
+        _version_cache = info
+    return {**_version_cache, "behind": int(status.get("behind") or 0), "checked": status.get("checked") or ""}
 
 
 def _git(*args, timeout=60):
@@ -144,6 +171,7 @@ def apply(log=print, require_signed=None):
                     _note(f"pip install failed, back to {old[:7]}: {(r.stderr or r.stdout).strip()[-300:]}", log)
                     return False
             write_state(previous=old, applied=new, applied_at=time.time())
+            running_version(refresh=True)
             return True
         except (RuntimeError, OSError, subprocess.TimeoutExpired) as e:
             _note(f"update failed: {e}", log)

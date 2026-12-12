@@ -16,6 +16,13 @@
                 <a href="{{ url_for('views.index') }}">
                     <span class="logo-splunk">splunk></span><span class="logo-voyager">voyager</span>
                 </a>
+                {% if voyager_version and voyager_version.sha %}
+                <a class="header-ver{% if voyager_version.behind %} has-update{% endif %}"
+                   href="{{ url_for('workbench.settings_page') }}"
+                   title="Running {{ voyager_version.release or voyager_version.sha }} ({{ voyager_version.sha }}) · updated {{ voyager_version.updated }}{% if voyager_version.subject %} · {{ voyager_version.subject }}{% endif %}{% if voyager_version.behind %} · {{ voyager_version.behind }} update(s) available{% endif %}">
+                    {% if voyager_version.release %}{{ voyager_version.release }} · {% endif %}{{ voyager_version.sha }}{% if voyager_version.updated %} · {{ voyager_version.updated }}{% endif %}{% if voyager_version.behind %} · ↑{{ voyager_version.behind }}{% endif %}
+                </a>
+                {% endif %}
             </div>
 			<nav>
 				<ul class="nav">

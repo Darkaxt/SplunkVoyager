@@ -341,6 +341,28 @@ class SelfUpdatingReportTest(unittest.TestCase):
         self.assertEqual((seeds["203.0.113.9"]["events"], seeds["203.0.113.9"]["sources"]), (150, 2))
         self.assertEqual((seeds["198.51.100.77"]["events"], seeds["198.51.100.77"]["sources"]), (40, 1))
 
+    def test_concurrent_refresh_report_never_starts_two_incident_reports(self):
+        """Issue #1 (#7658863179): concurrent page loads / startup refresher never spawn two Incident report jobs."""
+        import threading
+        (self.d / "entities" / "incident_report.html").write_text(
+            '<meta name="voyager-report" content="1">', encoding="utf-8")
+        results = []
+        ts = [threading.Thread(target=lambda: results.append(self.wb.refresh_report("case"))) for _ in range(4)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join()
+        started = [x for x in results if x]
+        self.assertEqual(len(started), 1)
+        self.assertEqual(len(list((self.d / "jobs").glob("entities-*"))), 1)
+
+    def test_running_version_metadata_for_header(self):
+        from voyager import updater
+        v = updater.running_version(refresh=True)
+        self.assertTrue(v["sha"])
+        self.assertTrue(v["updated"])
+        self.assertIn("behind", v)
+
 
 if __name__ == "__main__":
     unittest.main()

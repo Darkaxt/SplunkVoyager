@@ -60,13 +60,17 @@ def investigations_page():
 @workbench_bp.route("/investigations/<slug>")
 def investigation_page(slug):
     try:
-        inv = wb.get_investigation(slug)
+        wb.inv_dir(slug)
     except (FileNotFoundError, ValueError):
         abort(404)
     try:
-        wb.refresh_report(slug)             # L6: a missing or older report is written again, once
+        wb.refresh_report(slug)             # L6: unmap stale garbage seeds and refresh older reports before rendering
     except (OSError, ValueError, RuntimeError) as e:
         current_app.logger.warning("report refresh of %s not queued: %s", slug, e)
+    try:
+        inv = wb.get_investigation(slug)
+    except (FileNotFoundError, ValueError):
+        abort(404)
     return render_template("investigation.html", current_user=g.user, inv=inv, settings=voyager_settings.load())
 
 
