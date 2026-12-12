@@ -59,8 +59,8 @@ def make_network(inv, jid="network-1", title="Web logs"):
 
 
 def step_of(md, title):
-    """The Markdown section of the step titled title."""
-    a = next(m.start() for m in re.finditer(r"^### Step \d+: (.*)$", md, re.M) if m.group(1).startswith(title + " ("))
+    """The Markdown card of the episode titled title (spec R7: "### E2: <title> in <source>")."""
+    a = next(m.start() for m in re.finditer(r"^### E\d+: (.*)$", md, re.M) if m.group(1).startswith(title + " in "))
     b = md.find("\n### ", a + 1)
     return md[a:b if b > 0 else len(md)]
 
@@ -104,7 +104,12 @@ class NetworkInReportTest(unittest.TestCase):
 
     def test_network_only_investigation_gets_the_report(self):
         self.assertEqual(self.proc.returncode, 0, self.proc.stderr)
-        self.assertIn("## Steps", self.md)
+        self.assertIn("## Episodes", self.md)
+
+    def test_the_source_its_detections_came_from_was_read(self):
+        # a network run's detections come from the run, not from pulled events: it was read, not "not pulled"
+        self.assertNotIn("Sources not pulled", self.md)
+        self.assertIn("1 source read;", self.md)
 
     def test_extraction_payloads_listed_in_full(self):
         step = step_of(self.md, "SQL injection (extraction)")
@@ -125,9 +130,9 @@ class NetworkInReportTest(unittest.TestCase):
         self.assertIn('href="../../network/network-1/map"', self.raw)
 
     def test_techniques_in_the_timeline(self):
-        tl = section(self.html, "Timeline", "Steps")
-        self.assertIn("T1190", tl)
-        self.assertIn("T1595", tl)
+        cards = section(self.md, "## Episodes", "## Logons")
+        self.assertIn("T1190", cards)
+        self.assertIn("T1595", cards)
 
     def test_credentials_in_request_urls(self):
         step = step_of(self.md, "Credentials in request URLs")
@@ -136,12 +141,16 @@ class NetworkInReportTest(unittest.TestCase):
         self.assertIn("password", step)
         self.assertNotIn("se****", self.md)
 
-    def test_steps_on_the_same_site_are_linked(self):
-        self.assertIn("on the same host shop.example", step_of(self.md, "SQL injection (extraction)"))
+    def test_the_site_alone_does_not_link_episodes_of_one_source(self):
+        # spec R5 (one shared-entity linker): the site is the host every request of this source names, so it links
+        # nothing within the source; the probing and the extraction came from different addresses
+        card = step_of(self.md, "SQL injection (extraction)")
+        self.assertIn("shop.example", card)
+        self.assertIn("no entity shared with another episode", card)
 
     def test_network_amounts_are_requests(self):
-        summary = section(self.md, "## Summary", "## Timeline")
-        self.assertIn("SQL injection (extraction) (4 requests", summary)
+        self.assertIn("; 4 requests;", step_of(self.md, "SQL injection (extraction)"))
+        self.assertIn("; 20 requests;", step_of(self.md, "SQL injection (probing)"))
 
     def test_period_from_the_network_runs(self):
         self.assertNotIn("unknown time to unknown time", section(self.md, "## Scope", "\n- Sources"))
@@ -191,7 +200,7 @@ class GraphSectionTest(unittest.TestCase):
             md = (inv / "entities" / "incident_report.md").read_text(encoding="utf-8")
         self.assertNotIn("<iframe", raw)
         self.assertNotIn("Evolution graph", raw)
-        tl = raw[raw.index("<h2>Timeline</h2>"):raw.index("<h2>Steps</h2>")]
+        tl = raw[raw.index("<h2>Timeline and episodes</h2>"):raw.index("<h2>Episodes</h2>")]
         self.assertIn("<svg", tl)                       # 14.3: drawn in the report, no page of its own
         self.assertNotIn("graph.html", raw)
         self.assertNotIn("graph.html", md)

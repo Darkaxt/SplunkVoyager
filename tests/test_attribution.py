@@ -16,7 +16,7 @@ T = 1_700_000_000 // H * H
 
 
 def step(n, source, t0, t1=None, rule="web.cmd", title="Command injection", cat="web"):
-    return {"n": n, "phase": "execution", "led": [], "hosts": [], "ents": [], "patterns": [],
+    return {"n": n, "phase": "execution", "led": [], "hosts": [], "ents": [], "patterns": [], "hits": set(),
             "f": {"source": source, "t0": t0, "t1": t1 if t1 is not None else t0, "rule": rule, "title": title,
                   "cat": cat, "st": source.split(" · ")[-1], "id": f"d{n}", "count": 1, "criterion": "c.",
                   "sev": "high", "detail": "", "hits": [], "accounts": [], "addresses": []}}
@@ -61,19 +61,21 @@ class WindowAttributionTest(unittest.TestCase):
         self.later = step(3, "web · access", T + 20 * 86400)          # the same source, weeks later
         self.model = {"context": [self.w], "steps": [self.same, self.other, self.later]}
 
-    def test_a_window_holds_the_steps_of_its_own_source(self):
-        from voyager.analyzers import incident
-        res = {"windows": {}, "logons": {"times": [(T + H, "success", "access"), (T + H, "failure", "shell")]}}
-        x = incident.windows(res, self.model)[0]
-        self.assertEqual(x["inside"], [self.same])
-        self.assertEqual(x["logons"], "1 successful and 0 failed logons")
+    def test_a_change_holds_the_detections_of_its_own_source_and_time(self):
+        # spec R6: a detection inside a change's window in its own source is part of that change's episode; the
+        # same hour in another source, or the same source weeks later, is an episode of its own
+        from voyager.analyzers.incident import episodes
+        ep = episodes.build({}, self.model)
+        w = next(e for e in ep["all"] if e["kind"] == "change")
+        self.assertEqual(w["inside"], [self.same])
+        self.assertEqual(self.same["n"], w["n"])
+        alone = [e["obj"] for e in ep["all"] if e["kind"] == "detection"]
+        self.assertEqual(sorted(s["f"]["id"] for s in alone), ["d2", "d3"])
 
-    def test_a_burst_names_the_steps_in_its_time_and_source(self):
+    def test_a_change_counts_the_logons_of_its_own_source(self):
         from voyager.analyzers import incident
-        text = incident.changes({}, self.model)
-        self.assertIn("where step 1 was seen", text)
-        self.assertNotIn("step 3", text)
-        self.assertNotIn("step 2", text)
+        res = {"logons": {"times": [(T + H, "success", "access"), (T + H, "failure", "shell")]}}
+        self.assertEqual(incident._logons_in(res, self.w["f"]), "1 successful and 0 failed logons")
 
 
 class ExampleInsideTest(unittest.TestCase):
@@ -105,9 +107,10 @@ class ExampleInsideTest(unittest.TestCase):
     def test_an_older_map_shows_the_first_example_and_says_when(self):
         got = self.kinds(False)
         self.assertEqual((got["t"], got["raw"]), (100, "before the window"))
-        from voyager.analyzers.incident import story
-        line = story.kind_lines({"t": 4000, "kinds": [got]}, str, str)[0]
-        self.assertIn("example from before this change (100)", line)
+        from voyager.analyzers import incident
+        line = incident._kind_items({"t": 4000, "kinds": [dict(got, n=1, first=100, last=100)]}, True)[0]
+        flat = "".join(x if isinstance(x, str) else x[1] for x in line)
+        self.assertIn("example from before this change (" + incident.when(100) + ")", flat)
 
     def test_the_map_keeps_a_first_event_per_hour(self):
         from voyager import mapper_store
@@ -118,13 +121,13 @@ class ExampleInsideTest(unittest.TestCase):
 class ChainLineTest(unittest.TestCase):
     def test_only_linked_items_are_joined(self):
         from voyager.analyzers.incident import timechart
-        a = {"n": 1, "t": T, "kind": "step", "obj": step(1, "web · access", T), "what": "a", "source": "web · access",
-             "link": None}
-        b = {"n": 2, "t": T + H, "kind": "step", "obj": step(2, "os · shell", T + H), "what": "b",
-             "source": "os · shell", "link": None}
-        c = {"n": 3, "t": T + 2 * H, "kind": "step", "obj": step(3, "os · shell", T + 2 * H), "what": "c",
-             "source": "os · shell", "link": {"to": b, "via": []}}
-        model = {"steps": [a["obj"], b["obj"], c["obj"]], "context": [], "story": {"items": [a, b, c]}}
+        def ep(n, source, t, link=None):
+            return {"n": f"E{n}", "t": t, "t1": t, "kind": "detection", "obj": step(n, source, t), "what": "x",
+                    "source": source, "link": link, "also": [], "inside": [], "state": "chain" if link else "unlinked"}
+        a, b = ep(1, "web · access", T), ep(2, "os · shell", T + H)
+        c = ep(3, "os · shell", T + 2 * H, {"to": b, "via": [("ip", "203.0.113.9")]})
+        b["state"] = "chain"
+        model = {"steps": [a["obj"], b["obj"], c["obj"]], "context": [], "episodes": {"all": [a, b, c]}}
         svg = timechart.html_block({"period": [T, T + 3 * H], "series": {}}, model, str)
         self.assertNotIn("<polyline", svg)
         self.assertEqual(svg.count('class="link"'), 1)              # 2 -> 3 only: 1 and 2 share nothing
@@ -138,6 +141,6 @@ class SummaryTest(unittest.TestCase):
     def test_an_unproven_start_says_so(self):
         from voyager.analyzers import incident
         s = step(1, "web · access", T)
-        model = {"steps": [s], "context": [], "entry": None, "sign": s, "story": None, "wide": []}
+        model = {"steps": [s], "context": [], "wide": []}
         lines = dict(incident.summary({"period": [T, T + H]}, model))
         self.assertIn("initial access not established", lines["How it started"])

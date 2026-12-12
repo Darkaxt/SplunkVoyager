@@ -123,9 +123,9 @@ class DigestTest(_Cases, unittest.TestCase):
         rep = self.abody.split("### Incident report", 1)
         self.assertEqual(len(rep), 2, "no incident report section")
         rep = rep[1]
-        for h in ("Summary", "Timeline", "Steps", "Anomalous activity", "Logons", "Indicators", "Recommended actions",
+        for h in ("What happened", "Timeline and episodes", "Episodes", "Logons", "Indicators", "Recommended actions",
                   "Scope and limits"):
-            self.assertIn(h, rep)
+            self.assertIn(f"#### {h}\n", rep)
         self.assertIn("UNION SELECT password FROM users", rep)          # the payload reads as it is
         self.assertRegex(rep, r"\{SEED_1\}|\{HOST_\d+\}")              # values as the digest's placeholders
         self.assertRegex(rep, r"\+\d+h\d{2}m")                         # times as offsets
@@ -276,9 +276,11 @@ class PostTest(unittest.TestCase):
         return "\n".join([f"<!-- splunktego:{ps} -->", f"## Investigation {ps}", "", "### Sources", ""]
                          + [f"line {i} " + word * 90 for i in range(n)]
                          + ["", "### Incident report", "", "As it reads.", "", "#### What happened", "",
-                            "1. +360h51m · st-x: Shell command (step 1); with {HOST_1} <b> & `curl -u {SEED_1}:****`.",
-                            "   - 4 events: `x=<n>`", "", "#### Summary", "", "- **How it started**: item 1.", "",
-                            "#### Timeline", "", "| When | Ref |", "| --- | --- |", "| +360h51m | 1 |", "",
+                            "##### Most likely scenario", "",
+                            "1. E1 · +360h51m · st-x: Shell command; with {HOST_1} <b> & `curl -u {SEED_1}:****`.",
+                            "   - 4 events: `x=<n>`", "", "##### Answers", "", "- **How it started**: E1.", "",
+                            "#### Timeline and episodes", "", "| When | Ref |", "| --- | --- |", "| +360h51m | E1 |",
+                            "",
                             "  <details><summary>The 2 payloads</summary>", "", "- a", "", "  </details>", "",
                             "### Samples", "", "T1\tx"]) + "\n"
 

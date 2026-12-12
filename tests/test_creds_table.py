@@ -127,7 +127,7 @@ class ReportSectionTest(unittest.TestCase):
         self.assertEqual([s["f"]["id"] for s in steps], ["d1"])
 
     def test_steps_name_their_rows(self):
-        st = self.md[self.md.find("## Steps"):self.md.find("## Anomalous")]
+        st = self.md[self.md.find("## Episodes"):self.md.find("## Credentials found")]
         self.assertRegex(st, r"credentials: K\d")
 
     def test_summary_counts_values_in_clear_only(self):

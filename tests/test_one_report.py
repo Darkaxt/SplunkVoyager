@@ -87,6 +87,22 @@ class OneReportTest(unittest.TestCase):
     def both(self):
         return (("html", self.html), ("md", self.md))
 
+    def part(self, name, head):
+        """The level-2 section head to the next one (tag-stripped for html)."""
+        if name == "md":
+            a = self.md.index(f"\n## {head}\n")
+            b = self.md.find("\n## ", a + 3)
+            return self.md[a:b if b >= 0 else len(self.md)]
+        a = self.html_raw.index(f"<h2>{head}</h2>")
+        b = self.html_raw.find("<h2>", a + 4)
+        return text_of(self.html_raw[a:b if b >= 0 else len(self.html_raw)])
+
+    def card(self, name, n):
+        cards = self.part(name, "Episodes")
+        a = cards.index(f"{n}: ")
+        b = cards.find(f"E{int(n[1:]) + 1}: ", a)
+        return cards[a:b if b >= 0 else len(cards)]
+
     # J1
     def test_only_the_incident_report_is_offered(self):
         from app.services import workbench
@@ -144,40 +160,55 @@ class OneReportTest(unittest.TestCase):
     def test_the_timeline_holds_steps_and_anomalous_windows_in_time_order(self):
         for name, text in self.both():
             with self.subTest(name):
-                tl = section(text, "Timeline", "Steps").split("open its card.", 1)[-1]   # the table
-                rows = [x for x in tl.splitlines() if "Event spike" in x or "SQL injection" in x
-                        or "Password guessing" in x or "Logon after failed attempts" in x]
-                if name == "html":          # one cell per line once the tags are gone: read the table as one text
-                    flat = " ".join(tl.split())
-                    pos = [flat.find(w) for w in ("Event spike", "SQL injection", "Password guessing",
-                                                  "Logon after failed attempts")]
-                else:
-                    pos = [next(i for i, r in enumerate(rows) if w in r) for w in
-                           ("Event spike", "SQL injection", "Password guessing", "Logon after failed attempts")]
+                tl = self.part(name, "Timeline and episodes")
+                words = ("a spike of the events", "SQL injection", "Password guessing", "Logon after failed attempts")
+                flat = " ".join(tl.split())
+                pos = [flat.find(w) for w in words]
                 self.assertTrue(all(p >= 0 for p in pos), pos)
                 self.assertEqual(pos, sorted(pos))
-                self.assertIn("anomalous activity", tl)
-                self.assertIn("attack step", tl)
-                self.assertIn("peak 80 events in an hour", tl)       # why it is anomalous
+                self.assertIn("change", tl)                          # spec R6: one table, each episode's kind
+                self.assertIn("detection", tl)
+                self.assertIn("peak 80 events in an hour", self.card(name, "E1"))      # why it is anomalous
+
+    def test_the_table_tells_the_scenario_from_other_linked_groups(self):
+        rows = {r.split(" | ")[0].strip("| "): r for r in self.part("md", "Timeline and episodes").splitlines()
+                if r.startswith("| E")}
+        self.assertIn("| in the scenario |", rows["E4"])
+        self.assertIn("| in another linked group |", rows["E9"])         # the guessing, not linked to the scenario
+
+    def test_how_it_started_counts_the_scenario_only(self):
+        start = next(x for x in self.part("md", "What happened").splitlines() if "How it started" in x)
+        self.assertIn("SQL injection", start)
+        n = len(re.findall(r"^\d+\. ", self.part("md", "What happened").split("### Most likely scenario")[1]
+                           .split("\n### ")[0], re.M))
+        self.assertIn(f"the probable entry point: {n - 1} later episodes of the scenario follow it", start)
 
     # J4
     def test_a_spike_names_its_drivers_and_the_steps_inside_it(self):
         for name, text in self.both():
             with self.subTest(name):
-                sec = section(text, "Anomalous activity", "Logons")
+                sec = self.card(name, "E1")
                 self.assertIn("Event spike", sec)
                 self.assertIn(DRV, sec)
-                self.assertNotIn(STEADY, sec)                         # steady: in the workbook only
-                self.assertNotIn(IP, sec)                             # the investigated value is never a driver
+                # steady: never named as the window's entity (a raw example line of its kind may hold it)
+                self.assertNotIn(STEADY, sec.split("kinds of its events")[0])
+                drivers = next(x for x in sec.splitlines() if "drivers:" in x)
+                self.assertNotIn(IP, drivers)                         # the investigated value is never a driver
                 self.assertRegex(sec, r"first seen in the window")
                 self.assertRegex(sec, r"\d+ other values?")
-                self.assertIn("SQL injection", sec)                   # the step inside the spike
+                self.assertIn("SQL injection", sec)                   # the detection inside the spike
+
+    def test_a_value_steady_in_its_source_links_nothing(self):
+        # STEADY asks for /health twice every hour: it is in the spike and in the volume spike as in every other
+        # hour, which says nothing of a link between them (time alone links nothing)
+        self.assertNotIn(STEADY, self.part("md", "What happened"))
+        self.assertIn("link: no entity shared", self.card("md", "E10"))
 
     # J5
     def test_summary_tells_the_logons(self):
         for name, text in self.both():
             with self.subTest(name):
-                summ = section(text, "Summary", "Timeline")
+                summ = self.part(name, "What happened")
                 line = next(x for x in summ.splitlines() if "Logons" in x)
                 self.assertIn("1 successful", line)
                 self.assertIn("12 failed", line)
@@ -188,17 +219,16 @@ class OneReportTest(unittest.TestCase):
     def test_logon_steps_with_their_techniques(self):
         for name, text in self.both():
             with self.subTest(name):
-                steps = section(text, "Steps", "Anomalous activity")
-                self.assertIn("Password guessing", steps)
-                self.assertIn("Logon after failed attempts", steps)
-                tl = section(text, "Timeline", "Steps")
-                self.assertIn("T1110", tl)
-                self.assertIn("T1078", tl)
+                cards = self.part(name, "Episodes")
+                self.assertIn("Password guessing", cards)
+                self.assertIn("Logon after failed attempts", cards)
+                self.assertIn("T1110", cards)
+                self.assertIn("T1078", cards)
 
     def test_a_logons_section_lists_every_account(self):
         for name, text in self.both():
             with self.subTest(name):
-                sec = section(text, "Logons", "Indicators")
+                sec = self.part(name, "Logons")
                 self.assertIn("jdoe", sec)
                 self.assertIn(GUESS, sec)
                 self.assertIn("bastion-1", sec)
@@ -209,7 +239,7 @@ class OneReportTest(unittest.TestCase):
         from voyager.sources import digest
         body = digest.build(self.ed, fake_pseudonym, "inv-0123456789")
         rep = body.split("### Incident report", 1)[1]
-        for h in ("#### Anomalous activity", "#### Logons", "Logon after failed attempts", "Event spike"):
+        for h in ("#### Episodes", "#### Logons", "Logon after failed attempts", "Event spike"):
             self.assertIn(h, rep)
         for v in ("jdoe", "bastion-1", DRV, GUESS, STEADY, "linux_secure", "web-01"):
             self.assertNotIn(v, rep.lower())
@@ -217,9 +247,9 @@ class OneReportTest(unittest.TestCase):
     def test_layers_in_order(self):
         for name, text, head in (("html", self.html_raw, "<h2>{}</h2>"), ("md", self.md, "\n## {}\n")):
             with self.subTest(name):
-                pos = [text.find(head.format(h)) for h in ("Summary", "Timeline", "Steps", "Anomalous activity",
-                                                            "Logons", "Indicators", "Recommended actions",
-                                                            "Scope and limits")]
+                pos = [text.find(head.format(h)) for h in ("What happened", "Timeline and episodes", "Episodes",
+                                                            "Credentials found", "Logons", "Indicators",
+                                                            "Recommended actions", "Scope and limits")]
                 self.assertTrue(all(p >= 0 for p in pos), pos)
                 self.assertEqual(pos, sorted(pos))
 

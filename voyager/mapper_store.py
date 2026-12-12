@@ -390,11 +390,6 @@ class RawSink(_Sink):
                     if h in self.texts else None
                 if fam is not None:
                     con.execute("INSERT OR IGNORE INTO kind_fam VALUES (?,?,?,?,?,?,?)", (run, tg, sig, *fam))
-                v = self.tags.get(tg, "")
-                fam = kind_family(self.texts[h][1], self.terms.get(v) or [(lbl, x.lower()) for lbl, x in pg.variants(v)]) \
-                    if h in self.texts else None
-                if fam is not None:
-                    con.execute("INSERT OR IGNORE INTO kind_fam VALUES (?,?,?,?,?,?,?)", (run, tg, sig, *fam))
             else:                                # the example stays the kind's first event
                 ev = self._ev(h) if tmin < old[0] else None
                 con.execute("UPDATE kind SET n = n + ?, tmin = min(tmin, ?), tmax = max(tmax, ?), "

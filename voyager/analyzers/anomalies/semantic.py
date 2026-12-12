@@ -56,7 +56,11 @@ BY_ID = {r.id: r for r in RULES}
 
 KEYWORDS = ("4648", "4672", "4720", "4728", "4732", "4756", "4769", "4698", "7045", "4697", "4688", "eventid",
             "sudo", "/dev/tcp", "/dev/udp", "nc ", "ncat", "netcat", "socat", "mkfifo", "pty.spawn", "/tmp/",
-            "/dev/shm/", "/var/tmp/", "class_uid", "operation", "http/", "status")
+            "/dev/shm/", "/var/tmp/", "class_uid", "operation", "http/", "status",
+            # vault reads (op=read, "action": "read", secret paths), Sysmon process events, HTTP records without a
+            # request line or a status word (pipe-separated, proxy result codes, JSON responseCode)
+            "op=", "secret", "action", "sysmon", "eventcode", "event_id", "get ", "post ", "put ", "|get|", "|post|",
+            "responsecode", "tcp_", "sc-status", "\"code\"")
 _REV = re.compile(r"/dev/(?:tcp|udp)/[\w.:-]+/\d+|\b(?:nc|ncat|netcat)\b[^\n;|&]*\s-[ce]\s"
                   r"|\bmkfifo\b.*\|\s*(?:nc|ncat|netcat)\b|\bsocat\b[^\n]*\bexec:|\bpty\.spawn\(", re.I)
 _INTERP = re.compile(r"^(?:\S*/)?(?:sh|bash|dash|zsh|python[\d.]*|perl|ruby|php)$")

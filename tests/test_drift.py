@@ -173,13 +173,14 @@ class StoryTest(unittest.TestCase):
              "source": "web · access", "count": 3}
         if first_seen is not None:
             f["first_seen"] = first_seen
-        return {"n": "C1", "phase": "follow", "f": f, "led": [], "hosts": [], "ents": [], "patterns": []}
+        return {"n": "C1", "phase": "follow", "f": f, "led": [], "hosts": [], "ents": [], "patterns": [],
+                "hits": set()}
 
     def build(self, w, vals):
-        from voyager.analyzers.incident import story
+        from voyager.analyzers.incident import episodes
         res = {"windows": {"d1": {"values": vals}}}
         model = {"context": [w], "steps": [], "wide": []}
-        return story.build(res, model, [USER])["items"][0]
+        return episodes.build(res, model, [USER])["all"][0]
 
     def test_the_change_names_its_key_entity(self):
         from voyager.analyzers.incident import story

@@ -65,7 +65,7 @@ class LogonContextTest(unittest.TestCase):
         self.assertEqual(len(s["events"]), 14)
         self.assertIn("marker-1000", s["events"][-1][2])
         html = incident.render_html("Case", res, model)
-        self.assertIn("marker-1000", html.split("Events behind each step", 1)[1])
+        self.assertIn("marker-1000", html.split("Events behind each episode", 1)[1])
 
     def test_the_workbook_logon_sheet_keeps_the_raw_event(self):
         import shutil

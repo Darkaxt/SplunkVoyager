@@ -286,7 +286,7 @@ def publish_investigation(gh: GitHub, ps: str, body: str) -> tuple:
     short = [head[0], head[1] if len(head) > 1 else f"## Investigation {ps}", "",
              f"Published as files in this repository{f' (commit {sha[:7]})' if sha else ''}: {files}.", ""]
     keep = []
-    for want in ("## What happened", "## Summary"):           # the scenario and its answers, readable in place
+    for want in ("## What happened",):           # the scenario and its answers, readable in place
         a = md.find("\n" + want + "\n")
         if a >= 0:
             b = md.find("\n## ", a + 1)

@@ -332,8 +332,12 @@ def _report_words():
     for mod in (incident, rules, detect):
         with open(mod.__file__, encoding="utf-8") as f:
             tree = ast.parse(f.read())
+        # a docstring is not text the report writes: its examples ("password of jdoe") would keep a value as prose
+        docs = {id(n.body[0].value) for n in ast.walk(tree)
+                if isinstance(n, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
+                and ast.get_docstring(n, clean=False) is not None}
         for node in ast.walk(tree):
-            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in docs:
                 words.update(w.lower() for w in re.findall(r"[A-Za-z]{3,}", node.value))
     return frozenset(words)
 
@@ -404,6 +408,14 @@ def _incident(ed, res, masker, src_name, base, con):
     extra = {}
     for c in (res.get("windows") or {}).values():
         extra.update({v["value"].lower(): v["typ"] for v in c["drivers"]})
+    for e in (model.get("episodes") or {}).get("all") or []:      # spec R6: every entity an episode line names
+        for (typ, low), shown in e["ents"].items():
+            if typ == "host":
+                hosts.add(shown)
+            elif typ == "account":
+                accounts.add(low)
+            else:
+                extra.setdefault(low, typ)
 
     def offset(m):
         t = datetime.strptime(m.group(1)[:16], "%Y-%m-%d %H:%M").replace(tzinfo=timezone.utc).timestamp()

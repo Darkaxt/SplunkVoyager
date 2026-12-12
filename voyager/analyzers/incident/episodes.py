@@ -1,0 +1,239 @@
+"""Spec R5, R6 (stage A3): one episode model. Every change of a key entity's behaviour (a new source, a return after a
+silence, a busy window, a spike) and every detection is an episode, numbered E1..En in time order; credentials stay
+K1..Kn. A detection inside a change's window in the same source is part of that change's episode; a detection that
+matched the same events as an earlier one is that activity seen twice, part of the earlier episode.
+
+One linker: an episode follows an earlier one when both hold an entity other than the key entities (the most specific
+shared entity, held by the fewest episodes, decides); time alone links nothing, and two episodes of one rule in one
+source (a recurring pattern) never link to each other. The linked episodes are the scenario; it starts at its first
+linked episode. An episode another source's episode holds an entity of, within CORR_GAP of it, is confirmed by it.
+
+A host is the machine that wrote the events: two episodes of one source on one host are that source's own events,
+not a link; a host links episodes of different sources (a logon on it, then a command run on it).
+
+A change is drift of the key entities' behaviour: a new source, a return after a silence, a busy window, a spike of
+events or bytes, activity at unusual hours. Every other finding (attack patterns, credentials, HTTP error bursts,
+secret reads, oversized responses, logons, IDS alerts) is a detection.
+
+A detection recurring over at least half the period (background) is one episode: its later episodes in the same
+source are folded into the first.
+
+What is not linked: a background detection is baseline, and so is a change before the scenario began, whatever its
+severity (drift that shares nothing with the scenario); any other episode, and every detection of high severity, is
+listed as not linked to the scenario (an attack pattern is never buried in the baseline). Without any link there is
+no chain, and initial access is not established.
+
+Generic: no wording of a particular source or attack. Reads only the report's model (build) and the windows'
+contents (window.contents)."""
+from voyager.analyzers.incident import story
+
+CORR_GAP = 3600         # two episodes of different sources holding one entity within an hour confirm each other
+SEV = {"high": 0, "medium": 1, "low": 2}
+CRITERION_LINK = ("an episode follows an earlier one when both hold an entity other than the key entities; the most "
+                  "specific shared entity (held by the fewest episodes) decides; a change links only through what "
+                  "sets its window apart (its drivers and the values first seen in it) and through the detections "
+                  "inside it, never through a value steady across its source; an episode no later one follows is "
+                  "linked to the first later one sharing an entity with it; time alone links nothing and two "
+                  "episodes of one rule in one source never link to each other")
+CRITERION_CORR = (f"an episode is confirmed by an episode of another source holding one of its entities (other than "
+                  f"the key entities) within {CORR_GAP // 60} minutes of it")
+CRITERION_REST = ("an episode no other episode shares an entity with is not linked to the scenario; a detection "
+                  "recurring over at least half the period (one episode, its recurrences folded in), or a change "
+                  "(new source, return, busy window, spike, unusual hours) before the scenario began, is baseline; any "
+                  "other episode, and any detection of high severity, is listed as not linked")
+DRIFT = ("timeline.new", "timeline.back", "timeline.busy", "timeline.spike", "timeline.volume", "timeline.offhours")
+CRITERION_HOST = ("a host (the machine that wrote the events) links episodes of different sources only: two episodes of "
+                  "one source on one host are that source's own events")
+
+
+def _key(typ, v):
+    return (typ, str(v).lower())
+
+
+def is_change(s):
+    """Whether a finding is drift of the key entities' behaviour (a change), not a detection."""
+    return s["f"]["rule"] in DRIFT
+
+
+def _change(w, cont, kinds, keys):
+    f = w["f"]
+    vals = [v for v in ((cont.get(f.get("id")) or {}).get("values") or []) if str(v["value"]).lower() not in keys]
+    fs = f.get("first_seen")                     # A1: first seen with its key entity; older results: in the source
+    seen = {_key(e["typ"], e["value"]) for e in fs} if fs is not None else None
+    label = "first seen with the key entity" if fs is not None else "first seen here"
+    notes = {}
+    for v in vals:
+        k = _key(v["typ"], v["value"])
+        new = k in seen if seen is not None else v["new"]
+        notes[k] = ", ".join(x for x, on in ((label, new), ("driver", v["driver"])) if on)
+    return {"kind": "change", "obj": w, "what": story._onset_what(f),
+            "ents": {_key(v["typ"], v["value"]): str(v["value"]) for v in vals}, "notes": notes,
+            "drivers": {_key(v["typ"], v["value"]) for v in vals if v["driver"]},
+            # what can link it: what sets its window apart, never a value steady across its source
+            "linkable": {k for k, n in notes.items() if n},
+            # Z2: the kinds of its events; {"old": samples}: pulled before they were counted; False: not looked up
+            "kinds": kinds.get(f.get("id"), False)}
+
+
+def _detection(s, keys):
+    ents = story._step_ents(s, keys)
+    return {"kind": "detection", "obj": s, "what": s["f"]["title"], "ents": ents, "notes": {},
+            "drivers": set(), "kinds": False, "linkable": set(ents)}
+
+
+def _home_of(f, e):
+    """Whether detection f sits in change e's window, in e's source; a logon step by its sourcetype (its source is
+    named by the logons it read, without an index)."""
+    if e["kind"] != "change" or e["t"] is None or not e["t"] <= f["t0"] <= e["t1"]:
+        return False
+    if f.get("cat") == "logon":
+        return e["obj"]["f"].get("st", "") in [x.strip() for x in str(f.get("st") or "").split(",")]
+    return e["source"] == f["source"]
+
+
+def _shared(a, b, spread):
+    """The entities two episodes share, the most specific first; a host only across sources."""
+    return sorted((k for k in a["linkable"] & b["linkable"] if k[0] != "host" or a["source"] != b["source"]),
+                  key=lambda k: (spread[k], k))
+
+
+def _same_pattern(a, b):
+    return (a["kind"] == b["kind"] == "detection" and a["source"] == b["source"]
+            and a["obj"]["f"]["rule"] == b["obj"]["f"]["rule"])
+
+
+def steps_of(e):
+    """The detections of an episode: its own, then the ones inside it."""
+    return ([] if e["kind"] == "change" else [e["obj"]]) + e["inside"]
+
+
+def build(res, model, keys=None):
+    """{"all", "chain", "unlinked", "baseline", "start", "threads", "first", "groups"}. Each episode: {"n", "t", "t1",
+    "source", "kind" ("change" | "detection"), "obj" (its change or detection), "inside" (the detections in it),
+    "what", "ents" {(typ, lower): shown}, "notes", "drivers", "kinds", "sev", "creds", "link" {"to", "via"} or
+    None, "led" (the later episodes linked to it), "also" (an earlier episode
+    alone but for it, {"to", "via"}), "corr" [(episode, entity key)], "state" ("chain" | "unlinked" | "base"), "cats" (the episode
+    table's filters)}. Sets each finding's "n" to its episode's id."""
+    keys = {str(k).lower() for k in (model.get("keys") or () if keys is None else keys)}
+    cont, kinds = res.get("windows") or {}, res.get("kinds") or {}
+    eps = []
+    for w in model["context"]:
+        e = _change(w, cont, kinds, keys)
+        e["inside"] = []
+        eps.append(e)
+    for e in eps:
+        f = e["obj"]["f"]
+        e["t"], e["t1"], e["source"] = f["t0"], f["t1"] if f["t1"] is not None else f["t0"], f["source"]
+    wide = {id(s) for s in model.get("wide") or []}
+    for s in sorted(model["steps"], key=lambda s: (s["f"]["t0"] is None, s["f"]["t0"] or 0)):
+        f = s["f"]
+        home = None
+        if f["t0"] is not None:                     # in the change whose window holds it, in its own source
+            home = next((e for e in eps if _home_of(f, e)), None)
+        if home is None and s["hits"]:              # the same events as an earlier detection: one activity
+            home = next((e for e in eps if e["kind"] == "detection" and e["obj"]["hits"] & s["hits"]), None)
+        if home is None and id(s) in wide:          # background: one episode of its rule in its source
+            home = next((e for e in eps if e["kind"] == "detection" and id(e["obj"]) in wide
+                         and e["source"] == f["source"] and e["obj"]["f"]["rule"] == f["rule"]), None)
+        if home is not None:
+            home["inside"].append(s)
+            if f["t1"] is not None and home["t1"] is not None and f["t1"] > home["t1"] and home["kind"] != "change":
+                home["t1"] = f["t1"]
+            for k, v in story._step_ents(s, keys).items():
+                home["ents"].setdefault(k, v)
+                home["linkable"].add(k)
+            continue
+        e = _detection(s, keys)
+        e.update(inside=[], t=f["t0"], t1=f["t1"] if f["t1"] is not None else f["t0"], source=f["source"])
+        eps.append(e)
+    eps.sort(key=lambda e: (e["t"] is None, e["t"] or 0, e["kind"] != "change", e["source"]))
+    for n, e in enumerate(eps, 1):
+        e["n"] = f"E{n}"
+        e["obj"]["n"] = e["n"]
+        mine = [e["obj"]] + e["inside"]
+        for s in e["inside"]:
+            s["n"] = e["n"]
+        e["sev"] = min((s["f"].get("sev") or "low" for s in mine), key=lambda x: SEV.get(x, 2))
+        e["creds"] = list({id(r): r for s in mine for r in s.get("creds") or []}.values())
+        e["link"], e["led"], e["corr"], e["also"] = None, [], [], []
+
+    # the one linker: through the most specific shared entity, never through time alone
+    spread = {}
+    for e in eps:
+        for k in e["linkable"]:
+            spread[k] = spread.get(k, 0) + 1
+    timed = [e for e in eps if e["t"] is not None]
+    for j, e in enumerate(timed):
+        best = None
+        for o in reversed(timed[:j]):
+            if _same_pattern(e, o):
+                continue
+            shared = _shared(e, o, spread)
+            if shared and (best is None or spread[shared[0]] < spread[best[1][0]]):
+                best = (o, shared)
+        if best is not None:
+            e["link"] = {"to": best[0], "via": best[1]}
+            best[0]["led"].append(e)
+    # an episode still alone that shares an entity with a later one is linked to the first such (the later one
+    # followed another episode through a more specific entity): sharing an entity is what links
+    for j, o in enumerate(timed):
+        if o["link"] or o["led"]:
+            continue
+        for e in timed[j + 1:]:
+            shared = [] if _same_pattern(e, o) else _shared(e, o, spread)
+            if shared:
+                e["also"].append({"to": o, "via": shared})
+                o["led"].append(e)
+                break
+    # R5: another source's episode holding one of its entities, in time
+    for j, a in enumerate(timed):
+        for b in timed[j + 1:]:
+            if b["t"] > a["t1"] + CORR_GAP:
+                continue
+            if a["source"] == b["source"] or a["t"] > b["t1"] + CORR_GAP:
+                continue
+            shared = _shared(a, b, spread)
+            if shared:
+                a["corr"].append((b, shared[0]))
+                b["corr"].append((a, shared[0]))
+
+    # the chains: episodes joined by links
+    root = {id(e): e for e in eps}
+
+    def find(e):
+        while root[id(e)] is not e:
+            e = root[id(e)]
+        return e
+    for e in eps:
+        for lk in ([e["link"]] if e["link"] else []) + e["also"]:
+            a, b = find(e), find(lk["to"])
+            if a is not b:
+                root[id(a)] = b
+    groups = {}
+    for e in eps:
+        if e["link"] or e["led"] or e["also"]:
+            groups.setdefault(id(find(e)), []).append(e)
+    chains = sorted(groups.values(), key=lambda g: (-len(g), g[0]["t"]))
+    first = min((g[0]["t"] for g in chains), default=None)
+    scenario = {id(e) for e in (chains[0] if chains else [])}
+    for e in eps:
+        if e["link"] or e["led"] or e["also"]:
+            e["state"] = "chain"
+        elif e["t"] is None:
+            e["state"] = "unlinked"
+        elif e["kind"] == "detection":              # an attack pattern is never buried: only background, never high
+            e["state"] = "base" if id(e["obj"]) in wide and e["sev"] != "high" else "unlinked"
+        else:                                       # drift before the scenario that shares nothing with it
+            e["state"] = "base" if first is not None and e["t"] < first and \
+                not any(s["f"].get("sev") == "high" for s in e["inside"]) else "unlinked"
+        e["cats"] = [c for c, on in (("chain", id(e) in scenario), ("drift", e["kind"] == "change"),
+                                     ("detect", bool(steps_of(e))),
+                                     ("unlinked", e["state"] == "unlinked" and e["sev"] == "high"),
+                                     ("base", e["state"] == "base")) if on]
+    return {"all": eps, "chain": [e for e in eps if e["state"] == "chain"],
+            "unlinked": sorted((e for e in eps if e["state"] == "unlinked"),
+                               key=lambda e: (SEV.get(e["sev"], 2), e["t"] is None, e["t"] or 0)),
+            "baseline": [e for e in eps if e["state"] == "base"],
+            "start": chains[0][0] if chains else None, "threads": [g[0] for g in chains[1:]], "first": first,
+            # the linked groups, the largest first: the most likely scenario, then the other linked episodes
+            "groups": chains}

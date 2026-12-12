@@ -1,15 +1,14 @@
-"""The `incident` analyzer (Stage 11.2, I1-I6): the anomalies of an investigation told as an incident report, from the
-forest to the trees.
+"""The `incident` analyzer: the anomalies of an investigation told as one incident report, from the forest to the
+trees (spec R7: four levels, one renderer).
 
-Layers, top down; each summarises the one beneath: the summary (labelled answers, only those the detections
-give: how it started, commands (run or sent), credentials in clear, data taken out, IDS alerts, what was not seen), the
-timeline of attack steps, the steps (each with its link to an earlier step) and, under each step, its evidence
-(every distinct payload, decoded, and in the HTML its events). New sources and spikes are context, in a table of
-their own, not steps. Then the indicators, recommended actions, and scope and limits. Credentials and key material
-are masked everywhere (I4); nothing is capped (I6).
-
-Links are inferred, and say on what: a shared indicator other than the investigated values ("most likely led to"),
-a shared host ("then, on the same host"), or time alone ("followed").
+Every change of the key entities' behaviour and every detection is an episode (episodes.py, E1..En); credentials are
+K1..Kn. Levels, top down, each summarising the one beneath: What happened (key figures, the most likely scenario,
+the answers, what is not linked to it, the baseline folded), the timeline drawn with its episode table and filters,
+one card per episode (why it stood out, its link, its entities and their role, the kinds of its events, the
+detections in it and their evidence) and, in the HTML, every event behind them. Then the credentials found, the
+logons, indicators, recommended actions, and scope and limits. The report is built once as blocks (doc.py) and
+written as Markdown and HTML from them. Credentials and key material are masked everywhere but in their table (I4);
+nothing is capped (I6). Links are inferred from shared entities and say on which.
 """
 import bisect
 import itertools
@@ -63,16 +62,11 @@ RULE_PHASE = {"web.sqli": "access", "web.traversal": "access", "web.xss": "acces
               "timeline.offhours": "follow", "timeline.http": "follow", "timeline.secret": "follow",
               "timeline.size": "follow",
               # spec R3: detections read through the families
-              "win.explicit": "valid", "win.privileges": "follow", "win.account": "persistence",
-              "win.group": "persistence", "win.rc4": "credentials", "win.task": "persistence",
-              "win.service": "persistence", "win.webshell": "execution", "unix.sudo": "execution",
-              "unix.revshell": "execution", "unix.tmpexec": "execution", "leak.token": "credentials", "timeline.http": "follow", "timeline.secret": "follow",
-              "timeline.size": "follow",
-              # spec R3: detections read through the families
-              "win.explicit": "valid", "win.privileges": "follow", "win.account": "persistence",
+              "win.explicit": "valid", "win.privileges": "valid", "win.account": "persistence",
               "win.group": "persistence", "win.rc4": "credentials", "win.task": "persistence",
               "win.service": "persistence", "win.webshell": "execution", "unix.sudo": "execution",
               "unix.revshell": "execution", "unix.tmpexec": "execution", "leak.token": "credentials",
+              "ocsf.finding": "access",
               "auth.guessing": "guessing", "auth.valid": "valid",
               # K3: a network analysis run's payloads by category and stage, and its credentials in URLs
               "net.probing": "probing", "net.access": "access", "net.execution": "execution",
@@ -80,7 +74,7 @@ RULE_PHASE = {"web.sqli": "access", "web.traversal": "access", "web.xss": "acces
 ENTRY = ("probing", "valid", "access", "execution", "persistence")
 # the report's format: raised when a release changes what the report says, so opening an investigation writes its
 # report again once (L6); not the app version, so an unrelated update rewrites nothing
-REPORT_VERSION = 12                       # Release 15.1: families, semantic detections, logon context (A2)
+REPORT_VERSION = 13                       # Release 15.2: one episode model, one renderer (A3)
 SEV_ORDER = {"high": 0, "medium": 1, "low": 2}
 
 _KEY = re.compile(r"(-----BEGIN [A-Z ]*PRIVATE KEY-{0,5})(.*?)(-----END [A-Z ]*PRIVATE KEY-----|$)", re.S)
@@ -261,10 +255,12 @@ LOGON_COLS = ("Account", "Host", "Successful", "Failed", "Locked", "Logon via", 
 
 
 def build(res, seeds):
-    """The report's model: steps (with payloads, indicators, links), phases, entry point and indicators."""
+    """The report's model: the detections ("steps", with payloads, entities, credentials), the changes of the key
+    entities' behaviour ("context"), phases, indicators and credentials. episodes.build turns them into the one
+    episode model (spec R5): its numbers, links and scenario."""
     from voyager import pivot_graph
     from voyager.analyzers.anomalies import rules
-    from voyager.analyzers.incident import creds as cr
+    from voyager.analyzers.incident import creds as cr, episodes
     hits = res["hits"]
     steps, context = [], []
     found = {}                                   # (value, account) -> its row in "Credentials found" (L2)
@@ -355,8 +351,7 @@ def build(res, seeds):
         s = {"f": f, "phase": phase_of(f), "hits": set(f.get("hits") or []), "hosts": sorted(hosts), "ents": ents, "sigs": sigs,
              "payloads": f.get("payloads", 0) if pats is not None else len(payloads),
              "patterns": pats if pats is not None else patterns(payloads),
-             "events": sorted(events, key=lambda e: (e[0] is None, e[0] or 0)), "link": None, "led": [],
-             "creds": mine}
+             "events": sorted(events, key=lambda e: (e[0] is None, e[0] or 0)), "creds": mine}
         # L3: a credential step whose values are none in clear (a hash, a mask, a reference, a key ID) is not an
         # attack step; its values stay in "Credentials found" with their verdicts
         if f["rule"] in ("leak.secret", "net.creds") and mine and \
@@ -364,53 +359,13 @@ def build(res, seeds):
             continue
         for r in mine:
             r["steps"].append(s)
-        # new sources and spikes are context: changes in the period, not attack patterns (owner, 2026-12-10:
-        # clarity, less is better); they are listed apart, not told as steps
-        (context if s["phase"] == "follow" else steps).append(s)
-    for n, s in enumerate(steps, 1):
-        s["n"] = n
-    for n, s in enumerate(context, 1):
-        s["n"] = f"C{n}"
+        # a change of the key entities' behaviour (a new source, a return, a busy window, a spike) or a detection:
+        # both become episodes (spec R5); episodes.build numbers them
+        (context if episodes.is_change(s) else steps).append(s)
     creds = sorted(found.values(), key=lambda r: (r["t0"] is None, r["t0"] or 0, r["verdict"] != cr.CLEAR,
                                                   r["value"], r["account"]))
     for n, r in enumerate(creds, 1):
         r["n"] = f"K{n}"
-
-    # I3: each step's link to an earlier one
-    for j, s in enumerate(steps):
-        t = s["f"]["t0"]
-        if t is None:
-            continue
-        mine = {k for k in s["ents"] if k[0] != "host"}
-        myhosts = {k[1] for k in s["ents"] if k[0] == "host"}
-        earlier = [e for e in steps[:j] if e["f"]["t0"] is not None and e["f"]["t0"] <= t]
-        link = None
-        # several rules can match the same events (an IDS alert on a request that carries a command): that is one
-        # activity seen twice, said as such rather than as one step leading to another
-        for e in reversed(earlier):
-            same = s["hits"] & e["hits"]
-            if same:
-                link = {"kind": "same", "step": e, "shared": [], "events": len(same)}
-                break
-        if link is None:
-            for e in reversed(earlier):
-                shared = sorted(v for (typ, v) in mine & {k for k in e["ents"] if k[0] != "host"})
-                if shared:
-                    link = {"kind": "indicator", "step": e, "shared": shared}
-                    break
-        if link is None:
-            for e in reversed(earlier):
-                shared = sorted(myhosts & {k[1] for k in e["ents"] if k[0] == "host"})
-                if shared:
-                    link = {"kind": "host", "step": e, "shared": shared}
-                    break
-        if link is None and earlier:
-            link = {"kind": "time", "step": earlier[-1], "shared": []}
-        if link is not None:
-            link["gap"] = t - link["step"]["f"]["t0"]
-            s["link"] = link
-            if link["kind"] != "time":
-                link["step"]["led"].append(s)
 
     timed = sorted((s for s in steps if s["f"]["t0"] is not None), key=lambda s: s["f"]["t0"])
     # a step seen over at least half the period is background (scanning, a noisy rule): it comes before and after
@@ -421,10 +376,6 @@ def build(res, seeds):
         a, b = f.get("span") or [f["t0"], f["t1"]]
         return (b - a) if a is not None and b is not None else 0
     wide = [s for s in timed if p0 is not None and p1 is not None and p1 > p0 and 2 * _span(s["f"]) >= p1 - p0]
-    cand = [s for s in timed if s not in wide] or timed
-    entry = next((s for s in cand if s["phase"] in ENTRY and s["led"]), None)
-    sign = entry or next((s for s in cand if s["phase"] in ENTRY), None) \
-        or next((s for s in cand if s["phase"] != "follow"), None) or (cand[0] if cand else None)
 
     phases = []
     for key, label, tech, action in PHASES:
@@ -433,27 +384,18 @@ def build(res, seeds):
             continue
         ts = [s["f"]["t0"] for s in mine if s["f"]["t0"] is not None] + \
              [s["f"]["t1"] for s in mine if s["f"]["t1"] is not None]
-        back = [s["link"] for s in mine if s["link"] and s["link"]["kind"] != "time"
-                and s["link"]["step"]["phase"] != key]
         phases.append({"key": key, "label": label, "tech": tech, "action": action, "steps": mine,
-                       "t0": min(ts) if ts else None, "t1": max(ts) if ts else None, "back": back})
+                       "t0": min(ts) if ts else None, "t1": max(ts) if ts else None})
 
     indicators = {}
     for s in steps:
         for k, ts in s["ents"].items():
             d = indicators.setdefault(k, {"ts": [], "steps": []})
             d["ts"] += [t for t in ts if t is not None]
-            if s["n"] not in d["steps"]:
-                d["steps"].append(s["n"])
-    # a link names its most specific shared indicator first: the one the fewest steps hold
-    spread = {}
-    for (_, v), d in indicators.items():
-        spread[v] = min(spread.get(v, len(d["steps"])), len(d["steps"]))
-    for s in steps:
-        if s["link"] and s["link"]["kind"] == "indicator":
-            s["link"]["shared"].sort(key=lambda v: (spread.get(v, 0), v))
-    return {"steps": steps, "context": context, "phases": phases, "entry": entry, "sign": sign,
-            "indicators": indicators, "wide": wide, "creds": creds}
+            if all(x is not s for x in d["steps"]):
+                d["steps"].append(s)                     # its episode is named when the report is written
+    return {"steps": steps, "context": context, "phases": phases, "indicators": indicators, "wide": wide,
+            "creds": creds, "keys": sorted(seeds), "episodes": None}
 
 
 def _hosts_of(s):
@@ -461,8 +403,8 @@ def _hosts_of(s):
 
 
 def _nums(steps):
-    ns = [str(s["n"]) for s in steps]
-    return ("step " if len(ns) == 1 else "steps ") + ", ".join(ns)
+    """The episodes holding these detections or changes: "E2, E5"."""
+    return ", ".join(dict.fromkeys(str(s["n"]) for s in steps))
 
 
 def _span(steps):
@@ -678,10 +620,6 @@ CRED_NOTE = ("every credential value the detections' events hold, as found, with
              "clear appear only here; the steps name these rows")
 
 
-def _md_text(s):
-    return _cell(str(s).replace("\\", "\\\\"))
-
-
 def _bare(excerpt):
     """An excerpt without the marks of the event text cut around it."""
     return excerpt.removeprefix("… ").removesuffix(" …")
@@ -704,39 +642,84 @@ def what_left(steps):
     return "; ".join(parts)
 
 
+def episodes_of(res, model):
+    """The model's episodes (spec R5, R6), built once (prepare builds them; a caller of build alone gets them here)."""
+    if model.get("episodes") is None:
+        from voyager.analyzers.incident import episodes
+        model["episodes"] = episodes.build(res, model)
+    return model["episodes"]
+
+
+def _ent_text(e, keys):
+    return ", ".join(f"{mask(e['ents'][k])} ({k[0]}" + (f", {e['notes'][k]}" if e["notes"].get(k) else "") + ")"
+                     for k in sorted(keys) if k in e["ents"])
+
+
+def _named(e):
+    """The entities an episode's line names: its change's drivers, the most specific one it follows through, and
+    the most specific one each later episode follows it through; every other one is in its card and the workbook."""
+    named = set(e["drivers"])
+    for lk in ([e["link"]] if e["link"] else []) + e["also"]:
+        named.add(lk["via"][0])
+    for o in e["led"]:                           # the entity each later episode follows it through
+        for lk in ([o["link"]] if o["link"] else []) + o["also"]:
+            if lk["to"] is e:
+                named.add(lk["via"][0])
+    return named
+
+
+def _via(o, e):
+    """The entity later episode o follows e through (its link, or the extra link of an episode left alone)."""
+    return next(lk["via"][0] for lk in ([o["link"]] if o["link"] else []) + o["also"] if lk["to"] is e)
+
+
+def _ep_short(e):
+    """"E4, Credential in clear in web · access at T, with x (ip)"."""
+    ents = _ent_text(e, _named(e))
+    return (f"{e['n']}, {mask(e['what'])} in {e['source']} at {when(e['t'])}" + (f", with {ents}" if ents else ""))
+
+
+def how_it_started(ep):
+    """The start of the scenario (its first linked episode), and whether it shows how access was gained; without a
+    link, initial access not established and the earliest episode outside the baseline."""
+    s = ep["start"]
+    if s is None:
+        rest = [e for e in ep["all"] if e["t"] is not None and e["state"] != "base"] or \
+            [e for e in ep["all"] if e["t"] is not None]
+        if not rest:
+            return "initial access not established: no episode has a time."
+        return (f"initial access not established: no episode shares an entity with another; the earliest is "
+                f"{_ep_short(rest[0])}.")
+    text = f"the scenario begins with {_ep_short(s)}"
+    after = [e for e in ep["groups"][0] if e is not s and e["t"] is not None and e["t"] >= s["t"]]
+    entry = next((x for x in ([s["obj"]] if s["kind"] == "detection" else []) + s["inside"]
+                  if phase_of(x["f"]) in ENTRY), None)
+    if entry is not None:
+        follow = f"the probable entry point: {_plural(len(after), 'later episode')} of the scenario follow it"
+        if entry is s["obj"]:
+            text += ", " + follow
+        else:                                       # a change whose window holds the attack detection
+            text += f"; inside it, {mask(entry['f']['title'])} at {when(entry['f']['t0'])} is {follow}"
+    else:
+        text += ("; how access was first gained is not established: nothing before it shares an entity with it "
+                 "(no attack detection opens the scenario)")
+    if ep["threads"]:
+        text += "; other linked episodes, not linked to it, begin at " + ", ".join(e["n"] for e in ep["threads"])
+    return text + "."
+
+
 def summary(res, model):
-    """(label, text) answers, top down: how it started, what ran, what was exposed, what left, what the IDS saw,
-    what else was tried, what was not seen. Only what the detections answer (generic: an investigation that is not
-    about a compromise gets no empty answers); the steps behind each answer are named."""
+    """(label, text) answers, top down: how it started, what ran, what was exposed, the logons, what left, what the
+    IDS saw, what was not seen. Only what the detections answer (generic: an investigation that is not about a
+    compromise gets no empty answers); the episodes behind each answer are named."""
     steps, context = model["steps"], model["context"]
     lg = res.get("logons")
     if not steps and not context and not (lg and lg["analysis"]["logons"]):
         p0, p1 = (res.get("period") or [None, None])[:2]
         return [("Result", f"No detections were found in the period from {when(p0)} to {when(p1)}: no attack "
                            f"pattern, IDS alert, new source or spike met the criteria listed under scope and limits.")]
-    out = []
-    s = model["entry"] or model["sign"]
-    st = model.get("story")
-    if st and st["items"]:
-        from voyager.analyzers.incident import story
-        what, ents, _ = story.item_parts(st["items"][0], _ref, mask)
-        unproven = "" if any(i["link"] or i["led"] for i in st["items"]) else (
-            "initial access not established: no item of What happened shares an entity with another; the earliest "
-            "is ")
-        out.append(("How it started", f"{unproven}{what} in {st['items'][0]['source']} at "
-                                      f"{when(st['items'][0]['t'])}" + (f", with {ents}" if ents else "")
-                                      + " (item 1 of What happened)."))
-        s = None
-    if s is not None:
-        f = s["f"]
-        text = f"{f['title']} {_where([s])} at {when(f['t0'])} (step {s['n']}), in {f['source']}"
-        if model["entry"]:
-            n = len(reached(s))
-            text += f", is the probable entry point: {_plural(n, 'later step')} link back to it."
-        else:
-            text = ("initial access not established: no later step links to the earliest sign of attack, "
-                    + text[0].lower() + text[1:] + "; the order rests on time alone.")
-        out.append(("How it started", text))
+    ep = episodes_of(res, model)
+    out = [("How it started", how_it_started(ep))]
     ids = [x for x in steps if x["f"]["rule"] == "ids.alert"]          # their own line, whatever their phase
     found = [x for x in steps if x not in ids]
     cmds = [x for x in found if x["phase"] in ("execution", "persistence")]
@@ -776,94 +759,14 @@ def summary(res, model):
         for x in ids:
             for sig, c in x["sigs"].items():
                 sigs[sig] = sigs.get(sig, 0) + c
-        out.append(("IDS alerts", "; ".join(f"{sig}: {_plural(c, 'alert')}" for sig, c in sorted(sigs.items(), key=lambda kv: -kv[1]))
+        out.append(("IDS alerts", "; ".join(f"{sig}: {_plural(c, 'alert')}"
+                                            for sig, c in sorted(sigs.items(), key=lambda kv: -kv[1]))
                     + f" ({_nums(ids)})."))
-    other = [x for x in steps if x not in cmds + creds + exfil + ids and x is not s
-             and not x["f"]["rule"].startswith("auth.")]           # the logon steps: told by the Logons line
-    if other:
-        by = {}
-        for x in other:
-            by.setdefault(x["f"]["title"], []).append(x)
-        out.append(("Other attack patterns", "; ".join(
-            f"{t} ({_amount(dict(xs[0]['f'], count=sum(x['f']['count'] for x in xs)))}, {_nums(xs)})"
-            for t, xs in by.items()) + "."))
     unseen = [label for label, xs in (("commands", cmds), ("credentials in clear", creds),
                                       ("data taken out", exfil), ("IDS alerts", ids)) if not xs]
     if unseen and steps:
         out.append(("Not seen", ", ".join(unseen) + "."))
-    if context:
-        out.append(("Changes in the period", changes(res, model)))
     return out
-
-
-BURST_GAP = 12 * 3600       # changes whose first events are less than 12 hours apart are one burst
-BUSY_MIN = 24               # a new source with events in at least half its hours, and 24 of them, stayed busy
-
-
-CHANGE_KIND = {"timeline.new": "appeared", "timeline.back": "came back after a silence",
-               "timeline.busy": "had a busy window"}          # any other change (spikes) "spiked"
-
-
-def changes(res, model):
-    """New sources and spikes as bursts in time, each naming the steps seen in its sources, and the new sources that
-    stayed busy (owner, shapes #1: the activity centres on when new logs appeared and on very active windows)."""
-    ctx = model["context"]
-    timed = sorted((c for c in ctx if c["f"]["t0"] is not None), key=lambda c: c["f"]["t0"])
-    bursts = []
-    for c in timed:
-        if bursts and c["f"]["t0"] - bursts[-1][-1]["f"]["t0"] < BURST_GAP:
-            bursts[-1].append(c)
-        else:
-            bursts.append([c])
-    parts = []
-    for b in bursts:
-        t0, t1 = b[0]["f"]["t0"], b[-1]["f"]["t0"]
-        srcs = {c["f"]["source"] for c in b}
-        # a step belongs to a change of its own source whose time holds it (time alone links nothing)
-        held = [s for s in model["steps"] if s not in b and s["f"]["t0"] is not None
-                and any(c["f"]["source"] == s["f"]["source"] and c["f"]["t0"] <= s["f"]["t0"]
-                        <= (c["f"]["t1"] or c["f"]["t0"]) for c in b)]
-        seen = f", where {_nums(held)} {'was' if len(held) == 1 else 'were'} seen" if held else ""
-        parts.append(f"{when(t0) if t0 == t1 else f'{when(t0)} to {when(t1)}'} "
-                     f"({', '.join(c['n'] for c in b)}{seen})")
-    untimed = [c["n"] for c in ctx if c["f"]["t0"] is None]
-    if untimed:
-        parts.append(f"no time ({', '.join(untimed)})")
-    kinds = {}
-    for c in ctx:
-        k = CHANGE_KIND.get(c["f"]["rule"], "spiked")
-        kinds[k] = kinds.get(k, 0) + 1
-    order = [k for k in (*CHANGE_KIND.values(), "spiked") if k in kinds]
-    nb = _plural(len(bursts), 'burst')
-    if len(order) == 1:
-        head = f"{_plural(len(ctx), 'source')} {order[0]} in {nb}"
-    else:
-        head = f"{_plural(len(ctx), 'change')} in {nb} (" + ", ".join(
-            f"{_plural(kinds[k], 'source')} {k}" if i == 0 else f"{kinds[k]:,} {k}" for i, k in enumerate(order)) + ")"
-    text = f"{head}: " + "; ".join(parts)
-    p1 = (res.get("period") or [None, None])[1]
-    busy = []
-    for c in timed:
-        a = c["f"].get("active")
-        if a and p1 is not None and c["f"]["rule"] == "timeline.new":
-            after = round((p1 - c["f"]["t0"] + 1) / 3600)
-            if a >= BUSY_MIN and 2 * a >= after:
-                busy.append(f"{c['n']} (events every hour since it appeared)" if a >= after else
-                            f"{c['n']} (events in {a:,} of the {after:,} hours after it appeared)")
-    if busy:
-        text += "; busy from then on: " + ", ".join(busy)
-    return text + "."
-
-
-def reached(entry):
-    """The steps that link back to entry, directly or through each other, in time order."""
-    seen, todo = {}, list(entry["led"])
-    while todo:
-        x = todo.pop()
-        if x["n"] not in seen:
-            seen[x["n"]] = x
-            todo += x["led"]
-    return sorted(seen.values(), key=lambda x: (x["f"]["t0"], x["n"]))
 
 
 def _amount(f):
@@ -872,58 +775,48 @@ def _amount(f):
     return _plural(f["count"], "request" if f["rule"].startswith("net.") else "event")
 
 
+def _ep_amount(e):
+    """An episode's amount: its change's, or the sum of its detections' (a recurring one folds many)."""
+    from voyager.analyzers.incident import episodes
+    if e["kind"] == "change":
+        return _amount(e["obj"]["f"])
+    steps = episodes.steps_of(e)
+    return _amount(dict(steps[0]["f"], count=sum(s["f"]["count"] for s in steps)))
+
+
 def _phase(s):
     label, tech = PHASE[s["phase"]][1], PHASE[s["phase"]][2]
     return label + (f" ({tech})" if tech else "")
 
 
-def _shared(vals):
-    """The most specific shared indicator, and how many others; every one is in the indicators table."""
-    more = len(vals) - 1
-    return vals[0] + (f" and {_plural(more, 'other shared indicator')} (listed under indicators)" if more else "")
-
-
-def link_sentence(s):
-    lk = s["link"]
-    if lk is None:
-        return "The first step found in the period."
-    e = lk["step"]
-    ref = f"step {e['n']} ({e['f']['title']})"
-    if lk["kind"] == "same":
-        return f"{lk['events']:,} of these events also matched {ref}."
-    if lk["kind"] == "indicator":
-        return f"{ref[0].upper()}{ref[1:]} most likely led to this step, {gap(lk['gap'])} later: both hold " \
-               f"{_shared(lk['shared'])}."
-    if lk["kind"] == "host":
-        return f"Then, on the same host {', '.join(lk['shared'])}, {gap(lk['gap'])} after {ref}."
-    return f"This followed {ref} by {gap(lk['gap'])}; no shared host or indicator was found."
-
-
 def scope(res, model):
+    from voyager.analyzers.incident import episodes
     out = []
     p0, p1 = (res.get("period") or [None, None])[:2]
     out.append(("Period", f"{when(p0)} to {when(p1)}."))
-    # the profiled sources, and any a detection came from (a source read without an hourly series still was read)
-    read = set(res.get("series") or {}) | {s["f"]["source"] for s in model["steps"] + model["context"]
-                                           if s["f"].get("source")}
+    read = _sources_read(res, model)
     out.append(("Sources read", (", ".join(sorted(read)) or "none") + "."))
+    unpulled = sorted(_unpulled(res, model))
+    if unpulled:
+        out.append(("Sources not pulled", ", ".join(unpulled) + ": profiled, but no events of them were pulled, so "
+                                                                 "nothing in them was read for this report."))
     crit = {}                                      # one line per criterion, naming every title it was reported under
     for s in model["steps"] + model["context"]:
         crit.setdefault(s["f"]["criterion"], set()).add(s["f"]["title"])
     for ts, c in sorted((sorted(ts), c) for c, ts in crit.items()):
         out.append((f"Criterion: {', '.join(ts)}", c.rstrip(".") + "."))
-    if model.get("wide"):
-        out.append(("Criterion: How it started",
-                    f"a step seen over at least half the period ({_nums(model['wide'])}) is background activity and "
-                    f"is not taken as how it started."))
-    if not _no_windows(model):
-        from voyager.analyzers.incident import window
-        out.append(("Criterion: Anomalous activity drivers", window.CRITERION))
+    out.append(("Criterion: Episodes", "every change of a key entity's behaviour and every detection is an episode, "
+                                       "numbered E1..En in time order; a detection inside a change's window in the "
+                                       "same source is part of that change's episode; a detection that matched the "
+                                       "same events as an earlier one is part of its episode."))
+    out.append(("Criterion: Links", episodes.CRITERION_LINK + "; " + episodes.CRITERION_HOST + "."))
+    out.append(("Criterion: Confirmed", episodes.CRITERION_CORR + "."))
+    out.append(("Criterion: Not linked and baseline", episodes.CRITERION_REST
+                + f"; a detection is background when it recurs over at least half the period"
+                + (f" ({_nums(model['wide'])})" if model.get("wide") else "") + "."))
     if model["context"]:
-        out.append(("Criterion: Changes in the period",
-                    f"new sources and spikes whose first events are less than {BURST_GAP // 3600} hours apart are "
-                    f"one burst; a new source is busy when it has events in at least half the hours after it "
-                    f"appeared, and in at least {BUSY_MIN} of them."))
+        from voyager.analyzers.incident import window
+        out.append(("Criterion: Change drivers", window.CRITERION))
     for n in res.get("notes") or []:
         out.append(("Note", n.rstrip(".") + "."))
     if model.get("cred_seeds"):
@@ -931,30 +824,47 @@ def scope(res, model):
         out.append(("Passwords searched", f"Passwords found in clear ({cred_seeds.MIN_LEN} characters or more) were "
                                           f"searched as mapped values; they are shown by their Credentials found row "
                                           f"(its ref and tag), never in clear outside it."))
-    out.append(("Confidence", "Links between steps are inferred from time order and shared indicators or hosts; "
-                              "they are not proven. A matched pattern shows an attempt, not its success."))
+    out.append(("Confidence", "Links between episodes are inferred from shared entities; they are not proven. A "
+                              "matched pattern shows an attempt, not its success."))
     return out
 
 
+def _sources_read(res, model):
+    """The profiled sources, and any a detection came from (a source read without an hourly series still was)."""
+    return set(res.get("series") or {}) | {s["f"]["source"] for s in model["steps"] + model["context"]
+                                           if s["f"].get("source") and s["f"].get("cat") != "logon"}
+
+
+def _unpulled(res, model):
+    """Profiled sources none of whose events were pulled and that no detection came from (a network run's
+    detections come from the run, not from pulled events: that source was read)."""
+    if res.get("pulled") is None:
+        return set()
+    found = {s["f"]["source"] for s in model["steps"] + model["context"] if s["f"].get("source")}
+    return _sources_read(res, model) - set(res["pulled"]) - found
+
+
 def indicator_groups(indicators):
-    """Indicators grouped by the steps that hold them and their type: [(steps, type, first, last, values)], in time
-    order. Every value is kept; values held by the same steps are one row (they tell the same thing)."""
+    """Indicators grouped by the episodes that hold them and their type: [(episodes, type, first, last, values)], in
+    time order. Every value is kept; values held by the same episodes are one row (they tell the same thing)."""
     groups = {}
     for (typ, v), d in indicators.items():
-        g = groups.setdefault((tuple(d["steps"]), typ), [None, None, []])
+        eps = tuple(sorted({str(s["n"]) for s in d["steps"]}, key=_natural))
+        g = groups.setdefault((eps, typ), [None, None, []])
         for t in d["ts"]:
             g[0] = t if g[0] is None or t < g[0] else g[0]
             g[1] = t if g[1] is None or t > g[1] else g[1]
         g[2].append(v)
-    rows = [(steps, typ, a, b, sorted(vs, key=_natural)) for (steps, typ), (a, b, vs) in groups.items()]
+    rows = [(eps, typ, a, b, sorted(vs, key=_natural)) for (eps, typ), (a, b, vs) in groups.items()]
     return sorted(rows, key=lambda r: (r[2] is None, r[2] or 0, r[0], r[1]))
 
 
 def actions(model):
-    # each action names the steps and hosts it is about (field digest v21: "rotate every credential" said neither)
+    # each action names the episodes and hosts it is about (field digest v21: "rotate every credential" said neither)
     acts = [(f"{p['label']} ({_nums(p['steps'])} {_where(p['steps'])})", p["action"]) for p in model["phases"]]
     if model["context"]:                                 # no attack steps: nothing "above" to have caused them
-        acts.append((PHASE["follow"][1], PHASE["follow"][3] if model["steps"] else
+        acts.append((f"{PHASE['follow'][1]} ({_nums(model['context'])})",
+                     PHASE["follow"][3].replace("the steps above", "the detections above") if model["steps"] else
                      "Confirm whether they are expected changes."))
     return acts
 
@@ -973,57 +883,24 @@ def logon_line(lg, steps):
         st = next((x for x in steps if x["f"]["rule"] == "auth.valid" and x["f"]["t0"] == a["t"]
                    and a["account"] in x["f"]["accounts"]), None)
         text += (f"; {a['account']} on {a['host'] or 'an unnamed host'} logged on at {when(a['t'])} from {a['src']} "
-                 f"after {_plural(a['failed'], 'failed attempt')}" + (f" (step {st['n']})" if st else ""))
+                 f"after {_plural(a['failed'], 'failed attempt')}" + (f" ({st['n']})" if st and "n" in st else ""))
     return text + "."
 
 
-def timeline(model):
-    """J3: every attack step and every anomalous window in time order: (kind, item). At the same time, the window
-    comes first: it holds the step."""
-    rows = [("attack step", s) for s in model["steps"]] + [("anomalous activity", c) for c in model["context"]]
-    return sorted(rows, key=lambda r: (r[1]["f"]["t0"] is None, r[1]["f"]["t0"] or 0, r[0] == "attack step",
-                                       len(str(r[1]["n"])), str(r[1]["n"])))
-
-
-def _why(kind, s):
-    """Why a timeline row is anomalous: the detection's own numbers (a volume step is a window too)."""
-    if kind == "anomalous activity" or s["f"]["rule"] == "timeline.volume":
-        return _context_detail(s["f"])
-    return ""
-
-
-def _ref(s):
-    return f"step {s['n']}" if isinstance(s["n"], int) else s["n"]
-
-
-def _wref(w):
-    return f"Step {w['n']}" if isinstance(w["n"], int) else w["n"]
-
-
-def windows(res, model):
-    """J4: each anomalous window (the context, and the volume steps) with what it holds: drivers, how many other
-    values and how many first seen in it, and the steps and logons inside it."""
-    cont = res.get("windows") or {}
+def _logons_in(res, f):
+    """The logons of a change's own source inside its window: "N successful and M failed logons", or ""."""
     times = (res.get("logons") or {}).get("times") or []
-    out = []
-    items = model["context"] + [s for s in model["steps"] if s["f"]["rule"] == "timeline.volume"]
-    for w in sorted(items, key=lambda x: (x["f"]["t0"] is None, x["f"]["t0"] or 0, str(x["n"]))):
-        f = w["f"]
-        t0, t1 = f["t0"], f["t1"]
-        inside, ok, bad = [], 0, 0
-        if t0 is not None and t1 is not None:
-            inside = [s for s in model["steps"] if s is not w and s["f"]["t0"] is not None
-                      and s["f"]["source"] == f["source"] and t0 <= s["f"]["t0"] <= t1]
-            for _, r, st in times[bisect.bisect_left(times, (t0,)):bisect.bisect_right(times, (t1, "\uffff"))]:
-                if st != f.get("st"):              # the logons of the window's own source only
-                    continue
-                if r == "success":
-                    ok += 1
-                else:
-                    bad += 1
-        out.append({"w": w, "contents": cont.get(f["id"]), "inside": inside,
-                    "logons": f"{ok:,} successful and {bad:,} failed logons" if ok or bad else ""})
-    return out
+    t0, t1 = f["t0"], f["t1"]
+    ok = bad = 0
+    if t0 is not None and t1 is not None:
+        for _, r, st in times[bisect.bisect_left(times, (t0,)):bisect.bisect_right(times, (t1, "\uffff"))]:
+            if st != f.get("st"):
+                continue
+            if r == "success":
+                ok += 1
+            else:
+                bad += 1
+    return f"{ok:,} successful and {bad:,} failed logons" if ok or bad else ""
 
 
 def driver_text(v, code=str):
@@ -1042,11 +919,6 @@ def others_text(c):
             f"workbook (sheet Anomalous windows).")
 
 
-def _no_windows(model):
-    return not model["context"] and not any(s["f"]["rule"] == "timeline.volume" for s in model["steps"])
-
-
-# ---------------------------------------------------------------- markdown
 def _code(s):
     s = s.replace("\r", " ").replace("\n", " ")
     ticks = max((len(m) for m in re.findall(r"`+", s)), default=0) + 1
@@ -1072,16 +944,32 @@ def _item_lead(items):
     return lambda c, t: f"{c:,}x, first {when(t)}: "
 
 
-def _pattern_line(g, code, esc=str):
-    """One pattern: its events, the pattern (or the payload, when it is the only one), where it sat, first time. A
-    counted pattern (K3: what an attack tried) gives one example; its payloads are in the attack map."""
+def _hider(steps):
+    """text -> text with each credential value the detections hold named by its row ("password of jdoe (K1)"): a
+    value isolated as a payload (a URL parameter's value) carries no name mask() could see; in clear only in
+    Credentials found."""
+    names = {}
+    for s in steps:
+        for r in s.get("creds") or []:
+            if len(r["value"]) >= 4:
+                acc = (r.get("account") or "").strip()
+                names.setdefault(r["value"], f"password of {acc} ({r['n']})" if acc else f"password {r['n']}")
+    if not names:
+        return lambda text: text
+    rx = re.compile("|".join(re.escape(v) for v in sorted(names, key=len, reverse=True)))
+    return lambda text: rx.sub(lambda m: names[m.group(0)], text) if text else text
+
+
+def _pattern_inl(g, hide=lambda x: x):
+    """One pattern as inlines: its events, the pattern (or the payload, when it is the only one), where it sat, first
+    time. A counted pattern (K3: what an attack tried) gives one example; its payloads are in the attack map."""
     n = g.get("distinct", len(g["items"]))
     text = g["items"][0][0] if n == 1 else g["pattern"]
-    line = (f"{g['count']:,}x {code(text)}" + esc((f" {g['where']}" if g["where"] else "")
-            + ("" if n == 1 else f", {n:,} distinct payloads")))
+    out = [f"{g['count']:,}x ", ("code", hide(text)),
+           (f" {g['where']}" if g["where"] else "") + ("" if n == 1 else f", {n:,} distinct payloads")]
     if g.get("example"):
-        line += esc(", for example ") + code(g["items"][0][0])
-    return line + esc(f", first {when(g['first'])}")
+        out += [", for example ", ("code", hide(g["items"][0][0]))]
+    return out + [f", first {when(g['first'])}"]
 
 
 def _folded(g):
@@ -1089,7 +977,7 @@ def _folded(g):
     return len(g["items"]) > 1 and not g.get("example")
 
 
-MAP_NOTE = "every payload of this step is in the run's attack map"
+MAP_NOTE = "every payload of this detection is in the run's attack map"
 
 
 def _map_href(f):
@@ -1100,293 +988,360 @@ def _has_map(s):
     return bool(s["f"].get("map")) and s["f"]["rule"] != "net.creds"
 
 
-
-
 def _context_detail(f):
-    """A context row's detail without the first-event time the When column already shows (field digest v8)."""
+    """A change's detail without the first-event time the card's when already shows (field digest v8)."""
     return mask(re.sub(r"^first event [^;]*;\s*", "", f.get("detail") or ""))
 
 
-def what_happened(model, quote, examples=True):
-    """Z6: the most likely scenario ([(line, kind lines)]) and the baseline line; None without a story (an older
-    caller). quote(text) shows a kind or an example (masked)."""
-    st = model.get("story")
-    if st is None:
-        return None
-    from voyager.analyzers.incident import story
-    return story.lines(st, _ref, when, mask, quote, examples)
-
-
-def _md_quote(s):
-    return _code(mask(s))
-
-
-def _html_quote(s):
-    return f"\u201c{mask(s)}\u201d"
-
-
-KINDS_NOTE = ("Under each change, the kinds of the key entities' events in it: each message with its values replaced "
+KINDS_NOTE = ("Each change lists the kinds of the key entities' events in it: each message with its values replaced "
               "(<ip>, <n>, <time>, <v>, <email>, <hex>) and <key> where a key entity sits, with its count, when it "
-              "was seen in the window, and its first event as the example.")
-NO_CHANGE = ("No change in the behaviour of the key entities was found: no source new to them, no return after a "
-             "silence and no spike met the criteria listed under scope and limits.")
+              "was seen in the window, the family that read it (what the event is and does), and its first event as "
+              "the example.")
+NO_EPISODE = ("No episode: no change in the behaviour of the key entities (no source new to them, no return after a "
+              "silence, no spike) and no detection met the criteria listed under scope and limits.")
+
+
+# ---------------------------------------------------------------- the report's four levels (spec R7)
+def _refs(eps):
+    out = []
+    for i, n in enumerate(dict.fromkeys(eps)):
+        out += ([", "] if i else []) + [("a", f"#{n}", n)]
+    return out
+
+
+def _sev_word(e):
+    return f"{e['sev']} severity"
+
+
+def _confirms(e):
+    """The episodes of other sources confirming e, once each, but for the one it follows (its link names the
+    entity)."""
+    linked = ({id(e["link"]["to"])} if e["link"] else set()) | {id(lk["to"]) for lk in e["also"]}
+    return [ok for i, ok in dict((id(o), (o, k)) for o, k in e["corr"]).items() if i not in linked]
+
+
+def _line(e, inside=True):
+    """An episode in one line (the scenario, the lists): id, time, source, what, the detections in it, its
+    credentials, the key entity's role, the entities that link it, how it is linked and what confirms it."""
+    from voyager.analyzers.incident import episodes, story
+    text = f"{e['n']} · {when(e['t'])} · {e['source']}: {mask(e['what'])}"
+    steps = [s for s in episodes.steps_of(e) if s is not e["obj"]]
+    if inside and steps:
+        text += "; detections in it: " + ", ".join(dict.fromkeys(s["f"]["title"] for s in steps))
+    if e["creds"]:
+        text += "; credentials " + ", ".join(r["n"] for r in e["creds"])
+    rl = story.roles_text(e)
+    if rl:
+        text += f"; {rl}"
+    ents = _ent_text(e, _named(e))
+    if ents:
+        text += f"; with {ents}"
+    if e["link"]:
+        to = e["link"]["to"]
+        text += f"; follows {to['n']}, shown via {mask(to['ents'][e['link']['via'][0]])}"
+    elif e["led"]:                               # what follows it, through what (each episode's line says once)
+        text += "; followed by " + ", ".join(f"{o['n']} via {mask(e['ents'][_via(o, e)])}" for o in e["led"])
+    for o, k in _confirms(e):
+        text += f"; confirmed by {o['n']} in {o['source']} via {mask(o['ents'][k])}"
+    return text + "."
+
+
+def _key_figures(res, model, ep):
+    from voyager.analyzers.incident import creds as cr
+    keys = res.get("keys") or sorted(model.get("keys") or ())
+    p0, p1 = (res.get("period") or [None, None])[:2]
+    read = _sources_read(res, model)
+    parts = [f"key entities {', '.join(map(str, keys))}" if keys else "",
+             f"{when(p0)} to {when(p1)}",
+             _plural(len(read), "source") + " read" + (f", {len(_unpulled(res, model)):,} not pulled"
+                                                       if _unpulled(res, model) else "")]
+    eps = ep["all"]
+    nc = sum(1 for e in eps if e["kind"] == "change")
+    parts.append(f"{_plural(len(eps), 'episode')} ({_plural(nc, 'change')}, {_plural(len(eps) - nc, 'detection')})")
+    parts.append(f"{len(ep['groups'][0]) if ep['groups'] else 0:,} in the most likely scenario"
+                 + (f", {len(ep['chain']) - len(ep['groups'][0]):,} in {_plural(len(ep['groups']) - 1, 'other linked group')}"
+                    if len(ep["groups"]) > 1 else ""))
+    parts.append(f"{sum(1 for e in eps if e['sev'] == 'high'):,} high-severity")
+    parts.append(f"{sum(1 for r in model.get('creds') or [] if r['verdict'] == cr.CLEAR):,} credential"
+                 f"{'' if sum(1 for r in model.get('creds') or [] if r['verdict'] == cr.CLEAR) == 1 else 's'} in clear")
+    return [("b", "Key figures"), ": " + "; ".join(p for p in parts if p) + "."]
+
+
+def _forest(res, model, ep):
+    """Level 1: what happened, in one screen: key figures, the most likely scenario, the answers, what is not linked
+    to it, and the baseline folded."""
+    B = [("h", 2, "What happened", None), ("p", _key_figures(res, model, ep)), ("h", 3, "Most likely scenario", None)]
+    if not ep["all"]:
+        B.append(("p", NO_EPISODE))
+    elif ep["groups"]:
+        B.append(("ol", [_line(e) for e in ep["groups"][0]]))
+    else:
+        B.append(("p", "No two episodes share an entity other than the key entities: no scenario links them. Every "
+                       "episode is listed below and in the episode table, by time."))
+    if len(ep["groups"]) > 1:
+        B += [("h", 3, "Other linked episodes", None),
+              ("p", "Episodes linked to each other through a shared entity, but not to the scenario above; each group "
+                    "in time order.")]
+        B.append(("ul", [(f"{g[0]['n']} to {g[-1]['n']} ({_plural(len(g), 'episode')})", [("ol", [_line(e) for e in g])])
+                         for g in ep["groups"][1:]]))
+    B += [("h", 3, "Answers", None), ("ul", [[("b", k), f": {v}"] for k, v in summary(res, model)])]
+    if ep["unlinked"]:
+        B += [("h", 3, "Not linked to the scenario", None),
+              ("p", "Episodes no other episode shares an entity with; a high-severity one first."),
+              ("ul", [_line(e)[:-1] + f" ({_sev_word(e)})." for e in ep["unlinked"]])]
+    if ep["baseline"]:
+        B.append(("details", f"Baseline: {_plural(len(ep['baseline']), 'episode')} recurring over the period or "
+                             f"before the scenario began, sharing no entity with it",
+                  [("ul", [f"{e['n']} · {e['source']}: {mask(e['what'])} ({_ep_amount(e)} from "
+                           f"{when(e['t'])} to {when(e['t1'])})" for e in ep["baseline"]])], False))
+    return B
+
+
+FILTERS = (("all", "All"), ("chain", "In the scenario"), ("drift", "Changes"), ("detect", "Detections"),
+           ("unlinked", "Unlinked high"), ("base", "Baseline"))
+STATE_WORD = {"chain": "in the scenario", "other": "in another linked group", "unlinked": "not linked",
+              "base": "baseline"}
+
+
+def _table(res, model, ep, html_out):
+    """Level 2: the timeline drawn, with its zoom (HTML), and the episode table with its filters."""
+    from voyager.analyzers.incident import episodes
+    B = [("h", 2, "Timeline and episodes", None)]
+    if html_out:
+        B.append(("raw", timechart.html_block(res, model, when), None))
+        B.append(("raw", '<p class="filters">Show: ' + "".join(
+            f'<button type="button" data-filter="{k}"{" class=" + chr(34) + "on" + chr(34) if k == "all" else ""}>'
+            f'{w}</button>' for k, w in FILTERS) + "</p>", None))
+    if not ep["all"]:
+        return B + [("p", NO_EPISODE)]
+    rows, attrs = [], []
+    for e in ep["all"]:
+        inner = [s for s in episodes.steps_of(e) if s is not e["obj"]]
+        link = [f"follows {e['link']['to']['n']} via {mask(e['link']['to']['ents'][e['link']['via'][0]])}"] \
+            if e["link"] else []
+        rows.append([[("a", f"#{e['n']}", e["n"])], _range(e["t"], e["t1"]), e["source"],
+                     mask(e["what"]) + (f" (+{_plural(len(inner), 'detection')})" if inner else ""),
+                     "change" if e["kind"] == "change" else "detection", e["sev"],
+                     STATE_WORD["chain" if e in ep["groups"][0] else "other"] if e["state"] == "chain"
+                     else STATE_WORD[e["state"]],
+                     link[0] if link else ""])
+        attrs.append({"class": " ".join(e["cats"]), "data-ep": e["n"]})
+    B.append(("table", ["Episode", "When", "Source", "What", "Kind", "Severity", "Scenario", "Link"], rows, attrs))
+    return B
+
+
+def _kind_items(e, examples):
+    """The kinds of a change's events (Z2), with the family that read each (spec R2: what it is, its action, the
+    canonical fields of its example), as list items."""
+    from voyager.analyzers.incident import story
+    if not e["kinds"]:
+        return []
+    if isinstance(e["kinds"], dict):            # pulled before kinds were counted: the samples the map kept
+        old = e["kinds"]["old"]
+        head = story.OLD_PULL + (f"; the {len(old):,} sample events kept in it follow" if old else
+                                 "; no sample event was kept in it")
+        return [head] + ([[f"sample event ({when(t)}): ", ("code", mask(raw))] for t, raw in old] if examples else [])
+    out = []
+    for k in e["kinds"]:
+        span = f"at {when(k['first'])}" if k["first"] == k["last"] else f"from {when(k['first'])} to {when(k['last'])}"
+        inl = [f"{_plural(k['n'], 'event')} {span}: ", ("code", mask(k["sig"]))]
+        fam = " · ".join(x for x in (k.get("fam"), k.get("action")) if x)
+        if fam or k.get("role"):
+            inl.append(f" (read as {fam or 'its family'}" + (f", the key entity as {k['role']}" if k.get("role") else "")
+                       + ")")
+        if examples and k.get("fields"):
+            inl += ["; fields: "] + [x for i, (f, v) in enumerate(sorted(k["fields"].items()))
+                                     for x in ([", "] if i else []) + [("code", f"{f}={_clip(mask(str(v)))}")]]
+        if examples and k.get("raw"):
+            early = k.get("t") is not None and e.get("t") is not None and k["t"] < e["t"]
+            inl += [f"; example{' from before this change' if early else ''} ({when(k['t'])}): ",
+                    ("code", mask(k["raw"]))]
+        out.append(inl)
+    return out
+
+
+def _clip(v, n=60):
+    return v if len(v) <= n else v[:n - 1] + "…"
+
+
+def _detection_items(s):
+    """One detection in a card: its title, amount, severity and hosts, then its evidence."""
+    f = s["f"]
+    sub = []
+    hide = _hider([s])
+    if s["patterns"]:
+        ev = []
+        for g in s["patterns"]:
+            folded = []
+            if _folded(g):
+                lead = _item_lead(g["items"])
+                folded = [("details", f"The {len(g['items']):,} payloads",
+                           [("ul", [[lead(c, t), ("code", hide(p))] for p, c, t in g["items"]])], False)]
+            ev.append((_pattern_inl(g, hide), folded))
+        if _has_map(s):
+            ev.append([("a", _map_href(f), MAP_NOTE[0].upper() + MAP_NOTE[1:])])
+        sub.append(("ul", [(f"evidence: {_evidence_count(s)}", [("ul", ev)])]))
+    elif f.get("detail"):
+        sub.append(("ul", [f"detail: {mask(f['detail'])}"]))
+    return (f"{f['title']} ({_phase(s)}; {_amount(f)} from {_range(f['t0'], f['t1'])}; {f['sev']} severity; "
+            f"{_hosts_of(s)})", sub)
+
+
+def _card(res, e, examples):
+    """Level 3: one episode's card: when, where, why it stood out, how it links, its credentials, its entities and
+    their role, the kinds of its events, the detections in it and their evidence."""
+    from voyager.analyzers.incident import episodes, story
+    f = e["obj"]["f"]
+    steps = episodes.steps_of(e)
+    hosts = sorted({h for s in steps for h in s["hosts"]})
+    it = [f"when: {_range(e['t'], e['t1'])}; {_ep_amount(e)}; {_sev_word(e)}",
+          f"where: {e['source']}" + (f", {', '.join(hosts)}" if hosts else "")]
+    why = f"{mask(e['what'])}; {_context_detail(f)}" if e["kind"] == "change" else mask(f["criterion"])
+    it.append(f"why it stood out: {why.rstrip('; ')}")
+    if e["link"]:
+        to, via = e["link"]["to"], e["link"]["via"]
+        more = f" and {_plural(len(via) - 1, 'other shared entity')}" if len(via) > 1 else ""
+        it.append(["link: follows ", ("a", f"#{to['n']}", to["n"]),
+                   f" ({mask(to['what'])}), {gap(e['t'] - to['t'])} later, shown via "
+                   f"{mask(to['ents'][via[0]])}{more}"])
+    elif e["led"]:
+        it.append(["link: followed by "] + [x for i, o in enumerate(e["led"]) for x in
+                                             ([", "] if i else []) + [("a", f"#{o['n']}", o["n"]),
+                                                                      f" via {mask(e['ents'][_via(o, e)])}"]])
+    else:
+        it.append("link: no entity shared with another episode (not linked to the scenario)")
+    for lk in e["also"]:
+        it.append(["also shares ", ("code", mask(lk["to"]["ents"][lk["via"][0]])), " with ",
+                   ("a", f"#{lk['to']['n']}", lk["to"]["n"]), f" ({mask(lk['to']['what'])})"])
+    for o, k in _confirms(e):
+        it.append(["confirmed by ", ("a", f"#{o['n']}", o["n"]), f" in {o['source']} via {mask(o['ents'][k])}"])
+    if e["creds"]:
+        it.append(["credentials: "] + [x for i, r in enumerate(e["creds"])
+                                       for x in ([", "] if i else []) + [("a", f"#cred-{r['n']}", r["n"])]]
+                  + [" (values in Credentials found)"])
+    rl = story.roles_text(e)
+    if rl:
+        it.append(f"role: {rl}")
+    c = (res.get("windows") or {}).get(f.get("id")) if e["kind"] == "change" else None
+    if c is not None:
+        it.append(["drivers: "] + ([x for i, v in enumerate(c["drivers"])
+                                    for x in (["; "] if i else []) + [("code", mask(v["value"])),
+                                                                     driver_text(v)[len(v["value"]):]]]
+                                   or ["none met the criterion"]))
+        it.append(f"other values: {others_text(c)}")
+    elif e["kind"] == "change":
+        it.append(f"other values: {others_text(None)}")
+    if e["kind"] == "change":
+        lg = _logons_in(res, f)
+        if lg:
+            it.append(f"logons in it: {lg}")
+    B = [("h", 3, f"{e['n']}: {f['title']} in {e['source']}", None), ("ul", it)]
+    kinds = _kind_items(e, examples)
+    if kinds:
+        B.append(("ul", [(f"kinds of its events ({len(kinds):,}):", [("ul", kinds[:3])])]))
+        if len(kinds) > 3:
+            B.append(("details", f"{_plural(len(kinds) - 3, 'more kind')} of its events", [("ul", kinds[3:])], False))
+    dets, seen = [], {}
+    for s in steps:                                # a recurring rule: its first detection, then how often it recurs
+        seen.setdefault((s["f"]["rule"], s["f"]["source"]), []).append(s)
+    for same in seen.values():
+        dets.append(_detection_items(same[0]))
+        if len(same) > 1:
+            dets.append(f"{same[0]['f']['title']} recurs: {_plural(len(same) - 1, 'more episode')} of it from "
+                        f"{when(same[1]['f']['t0'])} to {when(max(x['f']['t1'] or x['f']['t0'] for x in same))}, "
+                        f"{_plural(sum(x['f']['count'] for x in same[1:]), 'event')} (each in the workbook, sheet "
+                        f"Findings)")
+    if dets:
+        B.append(("ul", [("detections in it:" if e["kind"] == "change" else "detection:", [("ul", dets)])]))
+    return ("card", e["n"], e["cats"], B)
+
+
+def report_blocks(title, res, model, secret=None, examples=True, html_out=False):
+    """The whole report as blocks (doc): the four levels, then the evidence tables, scope and limits; the HTML gets
+    the drawn timeline, the filters and every event behind each episode."""
+    from voyager.analyzers.incident import doc
+    ep = episodes_of(res, model)
+    B = [("h", 1, title, None)]
+    B += _forest(res, model, ep)
+    B += _table(res, model, ep, html_out)
+    B.append(("h", 2, "Episodes", None))
+    if any(isinstance(e["kinds"], list) and e["kinds"] for e in ep["all"]):
+        B.append(("p", KINDS_NOTE))
+    B += [_card(res, e, examples) for e in ep["all"]] or [("p", NO_EPISODE)]
+    if model.get("creds"):
+        rows = []
+        for c in cred_rows(model, secret):
+            rows.append([[("id", f"cred-{c[0]}", c[0])], [("code", c[1])]] + [str(x) for x in c[2:]])
+        B += [("h", 2, "Credentials found", None), ("p", f"{CRED_NOTE[0].upper()}{CRED_NOTE[1:]}."),
+              ("table", CRED_HEAD, rows, None)]
+    B.append(("h", 2, "Logons", None))
+    lg = res.get("logons")
+    if lg and lg["rows"]:
+        B.append(("table", list(LOGON_COLS),
+                  [[a, h, f"{ok:,}", f"{bad:,}", f"{lk:,}", via, osu, codes, when(lock) if lock is not None else "",
+                    src, when(t0), when(t1)] for a, h, ok, bad, lk, via, osu, codes, lock, src, t0, t1 in lg["rows"]],
+                  None))
+    else:
+        B.append(("p", "No logon events were read."))
+    B.append(("h", 2, "Indicators", None))
+    if model["indicators"]:
+        B.append(("table", ["Episodes", "Type", "First", "Last", "Values"],
+                  [[_refs(eps), typ, when(a), when(b),
+                    [x for i, v in enumerate(vs) for x in ([", "] if i else []) + [("code", v)]]]
+                   for eps, typ, a, b, vs in indicator_groups(model["indicators"])], None))
+    else:
+        B.append(("p", "None beyond the investigated values."))
+    B.append(("h", 2, "Recommended actions", None))
+    B.append(("ul", [[("b", k), f": {v}"] for k, v in actions(model)] or ["None: nothing was detected."]))
+    B += [("h", 2, "Scope and limits", None), ("ul", [[("b", k), f": {v}"] for k, v in scope(res, model)])]
+    if html_out and any(s["events"] for s in model["steps"]):
+        # every matched event, whole and masked, for whoever checks the evidence; left out when printed
+        H = ['<section class="events"><h2>Events behind each episode</h2>']
+        for s in model["steps"]:
+            if s["events"]:
+                H.append(f'<details id="events-{doc._e(s["f"]["id"])}"><summary>{doc._e(s["n"])}: '
+                         f'{doc._e(s["f"]["title"])} ({len(s["events"]):,} event{"s" if len(s["events"]) != 1 else ""})'
+                         f'</summary>')
+                H += [f"<pre>{doc._e(when(t))} {doc._e(h)}\n{doc._e(raw)}</pre>" for t, h, raw in s["events"]]
+                H.append("</details>")
+        H.append("</section>")
+        B.append(("raw", "\n".join(H), None))
+    return B
 
 
 def markdown(title, res, model, secret=None, examples=True):
-    L = [f"# {title}", ""]
-    wh = what_happened(model, _md_quote, examples)
-    if wh is not None:                      # Z6: the scenario comes first
-        items, base = wh
-        L += ["## What happened", ""]
-        if any(subs for _, subs in items):
-            L += [KINDS_NOTE, ""]
-        for n, (ln, subs) in enumerate(items, 1):
-            L.append(f"{n}. {ln}")
-            L += [f"   - {x}" for x in subs]
-        if not items:
-            L.append(NO_CHANGE)
-        if base:
-            L += ["", base]
-        L.append("")
-    L += ["## Summary", ""]
-    L += [f"- **{k}**: {v}" for k, v in summary(res, model)]
-    L += ["", "## Timeline", ""]
-    rows = timeline(model)
-    if rows:
-        L += ["| When | Ref | Kind | Phase | What | Where | Amount | Why anomalous |",
-              "| --- | --- | --- | --- | --- | --- | --- | --- |"]
-        L += [f"| {when(s['f']['t0'])} | {s['n']} | {k} | {_cell(_phase(s)) if k == 'attack step' else ''} | "
-              f"{_cell(s['f']['title'])} | {_cell(s['f']['source'])}"
-              f"{', ' + _cell(_hosts_of(s)) if k == 'attack step' else ''} | {_amount(s['f'])} | "
-              f"{_cell(_why(k, s))} |" for k, s in rows]
-    else:
-        L.append("No attack steps and no anomalous activity.")
-    L += ["", "## Steps", ""]
-    for s in model["steps"]:
-        f = s["f"]
-        L += [f"### Step {s['n']}: {f['title']} ({PHASE[s['phase']][1]})", "",
-              f"- when: {_range(f['t0'], f['t1'])}; {_amount(f)}",
-              f"- where: {f['source']}, {_hosts_of(s)}; {f['sev']} severity",
-              f"- link: {link_sentence(s)}"]
-        if s.get("creds"):
-            L.append(f"- credentials: {', '.join(r['n'] for r in s['creds'])} (see Credentials found)")
-        if not s["patterns"]:
-            L.append(f"- detail: {mask(f.get('detail') or '')}")
-        L.append("")
-        if s["patterns"]:
-            L += [f"Evidence: {_evidence_count(s)}", ""]
-            for g in s["patterns"]:
-                L.append(f"- {_pattern_line(g, _code)}")
-                if _folded(g):                           # folded: the pattern line already counts them
-                    L += [f"  <details><summary>The {len(g['items']):,} payloads</summary>", ""]
-                    lead = _item_lead(g["items"])
-                    L += [f"  - {lead(c, t)}{_code(p)}" for p, c, t in g["items"]]
-                    L += ["", "  </details>"]
-            if _has_map(s):
-                L.append(f"- {MAP_NOTE[0].upper()}{MAP_NOTE[1:]}.")
-            L.append("")
-    if not model["steps"]:
-        L += ["None.", ""]
-    if model.get("creds"):
-        L += ["## Credentials found", "", f"{CRED_NOTE[0].upper()}{CRED_NOTE[1:]}.", "",
-              "| " + " | ".join(CRED_HEAD) + " |", "|" + " --- |" * len(CRED_HEAD)]
-        for c in cred_rows(model, secret):
-            c[1] = _cell(_code(c[1]))
-            L.append("| " + " | ".join([c[0], c[1]] + [_md_text(x) for x in c[2:]]) + " |")
-        L.append("")
-    L += ["## Anomalous activity", ""]
-    for x in windows(res, model):
-        w, c = x["w"], x["contents"]
-        f = w["f"]
-        L += [f"### {_wref(w)}: {f['title']} in {f['source']}", "",
-              f"- when: {_range(f['t0'], f['t1'])}; {_amount(f)}",
-              f"- why anomalous: {_context_detail(f)}"]
-        if c is not None:
-            L.append("- drivers: " + ("; ".join(driver_text(v, _code) for v in c["drivers"])
-                                      or "none met the criterion") + ".")
-        L.append(f"- other values: {others_text(c)}")
-        if x["inside"]:
-            L.append("- inside it: " + "; ".join(f"{_ref(s)} ({s['f']['title']})" for s in x["inside"]) + ".")
-        if x["logons"]:
-            L.append(f"- logons in it: {x['logons']}.")
-        L.append("")
-    if _no_windows(model):
-        L += ["No new sources, returns, busy windows or spikes.", ""]
-    L += ["## Logons", ""]
-    lg = res.get("logons")
-    if lg and lg["rows"]:
-        L += ["| " + " | ".join(LOGON_COLS) + " |", "|" + " --- |" * len(LOGON_COLS)]
-        L += [f"| {_cell(a)} | {_cell(h)} | {ok:,} | {bad:,} | {lk:,} | {_cell(via)} | {_cell(osu)} | "
-              f"{_cell(codes)} | {when(lock) if lock is not None else ''} | {_cell(src)} | {when(t0)} | {when(t1)} |"
-              for a, h, ok, bad, lk, via, osu, codes, lock, src, t0, t1 in lg["rows"]]
-    else:
-        L.append("No logon events were read.")
-    L.append("")
-    L += ["", "## Indicators", ""]
-    if model["indicators"]:
-        L += ["| Steps | Type | First | Last | Values |", "| --- | --- | --- | --- | --- |"]
-        for steps, typ, a, b, vs in indicator_groups(model["indicators"]):
-            L.append(f"| {', '.join(map(str, steps))} | {typ} | {when(a)} | {when(b)} | "
-                     f"{_cell(', '.join(vs))} |")
-    else:
-        L.append("None beyond the investigated values.")
-    L += ["", "## Recommended actions", ""]
-    L += [f"- {k}: {v}" for k, v in actions(model)] or ["- None: nothing was detected."]
-    L += ["", "## Scope and limits", ""]
-    L += [f"- {k}: {v}" for k, v in scope(res, model)]
-    return "\n".join(L) + "\n"
+    from voyager.analyzers.incident import doc
+    return doc.to_markdown(report_blocks(title, res, model, secret, examples))
 
 
 # ---------------------------------------------------------------- html
 CSS = """body{font:14px/1.5 system-ui,Segoe UI,Arial,sans-serif;color:#1d2430;max-width:1100px;margin:24px auto;padding:0 16px}
 h1{font-size:22px}h2{font-size:18px;border-bottom:2px solid #d6dbe3;padding-bottom:4px;margin-top:28px}
-h3{font-size:15px;margin:18px 0 4px}.sit{font-size:15px;background:#f3f5f8;border-left:4px solid #b4232a;padding:10px 14px 10px 30px}
-.sev-high{color:#b4232a;font-weight:600}.sev-medium{color:#a35c00;font-weight:600}.sev-low{color:#4a5568}
-.step{border:1px solid #d6dbe3;border-radius:6px;padding:4px 14px 10px;margin:10px 0}.link{font-style:italic}
+h3{font-size:15px;margin:18px 0 4px}.sev-high{color:#b4232a;font-weight:600}
+.card{border:1px solid #d6dbe3;border-radius:6px;padding:4px 14px 10px;margin:10px 0}
+.card.chain{border-left:4px solid #b4232a}.card.unlinked{border-left:4px solid #a35c00}.card.base{opacity:.8}
 code,pre{font:12px/1.4 Consolas,monospace;white-space:pre-wrap;word-break:break-all}
 pre{background:#f6f7f9;padding:6px;margin:4px 0}table{border-collapse:collapse;width:100%}
 td,th{border:1px solid #d6dbe3;padding:3px 6px;text-align:left;vertical-align:top;font-size:13px}
-.kind-anom{color:#a35c00;font-weight:600}.anom{border-left:4px solid #a35c00}
-
-summary{cursor:pointer}@media print{details{display:block}details>*{display:block}body{margin:0}.events{display:none}}"""
+tr.chain td:first-child{border-left:4px solid #b4232a}tr.unlinked td:first-child{border-left:4px solid #a35c00}
+.filters button{font:inherit;border:1px solid #b8c0cc;background:#fff;border-radius:12px;padding:1px 10px;margin:0 4px 4px 0;cursor:pointer}
+.filters button.on{background:#1d2430;color:#fff}
+summary{cursor:pointer}
+@media print{details{display:block}details>*{display:block}body{margin:0}.events,.filters,.tl-ctl{display:none}
+tr,div.card{display:revert!important}.card{break-inside:avoid}}"""
 
 
 def _e(s):
     return html.escape(str(s), quote=True)
 
 
-def _row(cells, tag="td"):
-    return "<tr>" + "".join(f"<{tag}>{c}</{tag}>" for c in cells) + "</tr>"
-
-
 def render_html(title, res, model):
-    H = ["<!DOCTYPE html>", '<html lang="en"><head><meta charset="utf-8">',
-         f'<meta name="voyager-report" content="{REPORT_VERSION}">', f"<title>{_e(title)}</title>",
-         f"<style>{CSS}</style></head><body>", f"<h1>{_e(title)}</h1>"]
-    wh = what_happened(model, _html_quote)
-    if wh is not None:                      # Z6: the scenario comes first
-        items, base = wh
-        H.append("<h2>What happened</h2>")
-        if any(subs for _, subs in items):
-            H.append(f"<p>{_e(KINDS_NOTE)}</p>")
-        H += (["<ol>"] + [f"<li>{_e(ln)}" + ("<ul>" + "".join(f"<li>{_e(x)}</li>" for x in subs) + "</ul>"
-                                              if subs else "") + "</li>" for ln, subs in items] + ["</ol>"]
-              if items else [f"<p>{_e(NO_CHANGE)}</p>"])
-        if base:
-            H.append(f"<p>{_e(base)}</p>")
-    H += ["<h2>Summary</h2>", '<ul class="sit">']
-    H += [f"<li><b>{_e(k)}</b>: {_e(v)}</li>" for k, v in summary(res, model)]
-    H += ["</ul>", "<h2>Timeline</h2>"]
-    H.append(timechart.html_block(res, model, when))     # drawn here, not a separate page (owner, #1)
-    rows = timeline(model)
-    if rows:
-        H.append("<table>" + _row(["When", "Ref", "Kind", "Phase", "What", "Where", "Amount", "Why anomalous"], "th"))
-        for k, s in rows:
-            step = k == "attack step"
-            H.append(_row([_e(when(s["f"]["t0"])), f'<a href="#{"step-" if step else "win-"}{s["n"]}">{_e(s["n"])}</a>',
-                           f'<span class="{"kind-step" if step else "kind-anom"}">{_e(k)}</span>',
-                           _e(_phase(s)) if step else "", _e(s["f"]["title"]),
-                           _e(f"{s['f']['source']}, {_hosts_of(s)}" if step else s["f"]["source"]),
-                           _e(_amount(s["f"])), _e(_why(k, s))]))
-        H.append("</table>")
-    else:
-        H.append("<p>No attack steps and no anomalous activity.</p>")
-    H.append("<h2>Steps</h2>")
-    for s in model["steps"]:
-        f = s["f"]
-        H += [f'<div class="step" id="step-{s["n"]}">',
-              f"<h3>Step {s['n']}: {_e(f['title'])} ({_e(PHASE[s['phase']][1])})</h3>",
-              f"<p>when: {_e(_range(f['t0'], f['t1']))}; {_e(_amount(f))}<br>where: {_e(f['source'])}, "
-              f'{_e(_hosts_of(s))}; <span class="sev-{_e(f["sev"])}">{_e(f["sev"])} severity</span></p>',
-              f'<p class="link">{_e(link_sentence(s))}</p>']
-        if s.get("creds"):
-            H.append("<p>credentials: " + ", ".join(f'<a href="#cred-{r["n"]}">{r["n"]}</a>' for r in s["creds"])
-                     + "</p>")
-        if not s["patterns"]:
-            H.append(f"<p>detail: {_e(mask(f.get('detail') or ''))}</p>")
-        if s["patterns"]:
-            H.append(f"<details open><summary>Evidence: {_e(_evidence_count(s))}</summary><ul>")
-            for g in s["patterns"]:
-                H.append(f"<li>{_pattern_line(g, lambda x: f'<code>{_e(x)}</code>', _e)}")
-                if _folded(g):
-                    H.append(f"<details><summary>The {len(g['items']):,} payloads</summary><ul>")
-                    lead = _item_lead(g["items"])
-                    H += [f"<li>{_e(lead(c, t))}<code>{_e(p)}</code></li>" for p, c, t in g["items"]]
-                    H.append("</ul></details>")
-                H.append("</li>")
-            if _has_map(s):
-                H.append(f'<li><a href="{_e(_map_href(f))}" target="_blank">{_e(MAP_NOTE[0].upper() + MAP_NOTE[1:])}'
-                         '</a></li>')
-            H.append("</ul>" + (f'<p><a href="#events-{s["n"]}">The {len(s["events"]):,} whole event'
-                                f'{"s" if len(s["events"]) != 1 else ""}</a></p>' if s["events"] else "")
-                     + "</details>")
-        H.append("</div>")
-    if not model["steps"]:
-        H.append("<p>None.</p>")
-    if model.get("creds"):
-        H += ["<h2>Credentials found</h2>", f"<p>{_e(CRED_NOTE[0].upper() + CRED_NOTE[1:])}.</p>",
-              "<table>" + _row(CRED_HEAD, "th")]
-        for c in cred_rows(model):
-            cells = [f'<span id="cred-{_e(c[0])}">{_e(c[0])}</span>', f"<code>{_e(c[1])}</code>"]
-            H.append(_row(cells + [_e(x) for x in c[2:]]))
-        H.append("</table>")
-    H.append("<h2>Anomalous activity</h2>")
-    for x in windows(res, model):
-        w, c = x["w"], x["contents"]
-        f = w["f"]
-        H += [f'<div class="step anom" id="win-{_e(w["n"])}">',
-              f"<h3>{_e(_wref(w))}: {_e(f['title'])} in {_e(f['source'])}</h3>",
-              f"<p>when: {_e(_range(f['t0'], f['t1']))}; {_e(_amount(f))}<br>why anomalous: "
-              f"{_e(_context_detail(f))}</p><ul>"]
-        if c is not None:
-            H.append("<li>drivers: " + ("; ".join(f"<code>{_e(v['value'])}</code>"
-                                                  + _e(driver_text(v)[len(v['value']):]) for v in c["drivers"])
-                                        or "none met the criterion") + ".</li>")
-        H.append(f"<li>other values: {_e(others_text(c))}</li>")
-        if x["inside"]:
-            H.append("<li>inside it: " + "; ".join(
-                f'<a href="#step-{s["n"]}">{_e(_ref(s))}</a> ({_e(s["f"]["title"])})' for s in x["inside"]) + ".</li>")
-        if x["logons"]:
-            H.append(f"<li>logons in it: {_e(x['logons'])}.</li>")
-        H.append("</ul></div>")
-    if _no_windows(model):
-        H.append("<p>No new sources, returns, busy windows or spikes.</p>")
-    H.append("<h2>Logons</h2>")
-    lg = res.get("logons")
-    if lg and lg["rows"]:
-        H.append("<table>" + _row(list(LOGON_COLS), "th"))
-        H += [_row([_e(a), _e(h), f"{ok:,}", f"{bad:,}", f"{lk:,}", _e(via), _e(osu), _e(codes),
-                    _e(when(lock)) if lock is not None else "", _e(src), _e(when(t0)), _e(when(t1))])
-              for a, h, ok, bad, lk, via, osu, codes, lock, src, t0, t1 in lg["rows"]]
-        H.append("</table>")
-    else:
-        H.append("<p>No logon events were read.</p>")
-    H.append("<h2>Indicators</h2>")
-    if model["indicators"]:
-        H.append("<table>" + _row(["Steps", "Type", "First", "Last", "Values"], "th"))
-        for steps, typ, a, b, vs in indicator_groups(model["indicators"]):
-            stp = ", ".join(f'<a href="#step-{n}">{n}</a>' for n in steps)
-            H.append(_row([stp, _e(typ), _e(when(a)), _e(when(b)), ", ".join(f"<code>{_e(v)}</code>" for v in vs)]))
-        H.append("</table>")
-    else:
-        H.append("<p>None beyond the investigated values.</p>")
-    H.append("<h2>Recommended actions</h2><ul>")
-    H += [f"<li><b>{_e(k)}</b>: {_e(v)}</li>" for k, v in actions(model)] or ["<li>None: nothing was detected.</li>"]
-    H.append("</ul><h2>Scope and limits</h2><ul>")
-    H += [f"<li><b>{_e(k)}</b>: {_e(v)}</li>" for k, v in scope(res, model)]
-    H.append("</ul>")
-    # every matched event, whole and masked, for whoever checks the evidence; left out when printed
-    if any(s["events"] for s in model["steps"]):
-        H.append('<section class="events"><h2>Events behind each step</h2>')
-        for s in model["steps"]:
-            if s["events"]:
-                H.append(f'<details id="events-{s["n"]}"><summary>Step {s["n"]}: {_e(s["f"]["title"])} '
-                         f'({len(s["events"]):,} event{"s" if len(s["events"]) != 1 else ""})</summary>')
-                H += [f"<pre>{_e(when(t))} {_e(h)}\n{_e(raw)}</pre>" for t, h, raw in s["events"]]
-                H.append("</details>")
-        H.append("</section>")
-    H.append("</body></html>")
-    return "\n".join(H) + "\n"
+    from voyager.analyzers.incident import doc
+    body = doc.to_html(report_blocks(title, res, model, html_out=True))
+    return "\n".join(["<!DOCTYPE html>", '<html lang="en"><head><meta charset="utf-8">',
+                      f'<meta name="voyager-report" content="{REPORT_VERSION}">', f"<title>{_e(title)}</title>",
+                      f"<style>{CSS}</style></head><body>", body, f"<script>{timechart.SCRIPT}</script>",
+                      "</body></html>"]) + "\n"
 
 
 def _write(path, text):
@@ -1402,9 +1357,9 @@ class Incident(Analyzer):
     labels = {"incident_report.html": "Open incident report", "incident_report.md": "Incident report (Markdown)",
               "incident_events.xlsx": "Incident events (Excel)", "incident_facts.json": "Incident facts (JSON)"}
     automatic = True        # K1: every job that changes what it tells writes it again
-    description = ("One report of the period: a summary, a timeline of the attack steps and the anomalous activity, "
-                   "linked steps and their evidence, what each anomalous window holds, the logons, indicators and "
-                   "actions")
+    description = ("One report of the period: what happened (the most likely scenario and the answers), the "
+                   "timeline and its episodes, each episode's card with its evidence, the credentials found, the "
+                   "logons, indicators and actions")
 
     def open(self, con):
         """Keeps nothing at pull time: it reads the anomalies and auth analyzers' tables."""
@@ -1432,9 +1387,10 @@ class Incident(Analyzer):
                                                       "<h2", cmask))
         write_workbook(out / "incident_events.xlsx", res, wins, ed)
         write_facts(out, res, lg)
-        e = model["entry"] or model["sign"]
-        return {"steps": len(model["steps"]), "phases": len(model["phases"]),
-                "entry": e["f"]["id"] if e else None, "indicators": len(model["indicators"]),
+        ep = model["episodes"]
+        return {"steps": len(model["steps"]), "episodes": len(ep["all"]),
+                "start": ep["start"]["obj"]["f"]["id"] if ep["start"] else None,
+                "indicators": len(model["indicators"]),
                 "windows": len(wins), "logons": res["logons"]["analysis"]["logons"]}
 
 
@@ -1480,13 +1436,13 @@ def prepare(ed, res=None):
     model = build(res, seeds)
     from voyager import cred_seeds
     model["cred_seeds"] = cred_seeds.credential_values(ed)                   # Y2, Y3
-    wins = model["context"] + [s for s in model["steps"] if s["f"]["rule"] == "timeline.volume"]
+    wins = model["context"]
     res["windows"] = window.contents(ed, [(w["f"]["id"], w["f"]["idx"], w["f"]["st"], w["f"]["t0"], w["f"]["t1"])
                                          for w in wins], seeds)
     res["kinds"] = window.kinds(ed, [(w["f"]["id"], w["f"]["idx"], w["f"]["st"], w["f"]["t0"], w["f"]["t1"])
                                      for w in wins])                           # Z2
-    from voyager.analyzers.incident import story
-    model["story"] = story.build(res, model, seeds)                            # Z: forest to tree
+    from voyager.analyzers.incident import episodes
+    model["episodes"] = episodes.build(res, model, seeds)                      # spec R5, R6: one episode model
     return res, model, wins, lg
 
 

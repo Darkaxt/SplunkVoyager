@@ -76,9 +76,13 @@ def kinds(ed, windows):
                     GROUP BY k.sig ORDER BY min(k.b), k.sig""", (t0, t1, *runs)).fetchall()
             fam = {}
             if "kind_fam" in have:                  # spec R2: family, role and action of each kind
-                for s, f, r, act in con.execute(f"SELECT sig, fam, role, action FROM kind_fam WHERE run IN ({q}) "
-                                                f"ORDER BY run", runs):
-                    fam.setdefault(s, {"fam": f, "role": r, "action": act})
+                for s, f, r, act, fl in con.execute(f"SELECT sig, fam, role, action, fields FROM kind_fam "
+                                                    f"WHERE run IN ({q}) ORDER BY run", runs):
+                    try:
+                        fl = json.loads(fl) if fl else {}
+                    except ValueError:
+                        fl = {}
+                    fam.setdefault(s, {"fam": f, "role": r, "action": act, "fields": fl})
             out[key] = [{"sig": s, "n": n, "first": a, "last": z, **_example(con, have, runs, s, a, t1),
                          **fam.get(s, {})} for s, n, a, z in rows]
     finally:

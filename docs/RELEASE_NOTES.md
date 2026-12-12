@@ -1,5 +1,31 @@
 # Release notes
 
+## Release 15.2 (2026-12-12): one report built on episodes
+
+The third stage of the investigation-workspace refactor (spec R, stage A3). The report is rebuilt on one model:
+every change of a key entity's behaviour and every detection is an episode, E1..En in time order (credentials
+K1..Kn), and one linker joins them.
+
+- The report reads forest to tree in four levels: What happened (key figures, the most likely scenario one line
+  per episode, the other linked groups, one-line answers, what is not linked, a collapsed baseline); Timeline and
+  episodes (the drawn timeline and one episode table with filters); one card per episode (why it stood out, its
+  drivers, the kinds of its events with an example from inside its window, the detections in it); then the
+  evidence (Credentials found, Logons, Indicators, Recommended actions, Scope and limits). The Steps, Anomalous
+  activity and Changes sections are gone; the older story linker is retired.
+- Links: an episode follows an earlier one through the most specific entity both hold (never through time alone,
+  a host only across sources). A change links only through what sets its window apart (its drivers and the values
+  first seen in it) and the detections inside it, never through a value steady across its source, such as a
+  health checker or the server that writes every event.
+- An episode confirmed by another source's episode through a shared entity within an hour says so. An unlinked
+  high-severity episode is listed as not linked, never put in the baseline.
+- How it started names the scenario's first episode; when that is a change whose window holds an attack detection,
+  that detection is named as the probable entry point. The count of later episodes is the scenario's own.
+- The episode table tells the scenario from other linked groups ("in another linked group").
+- Fixes: the evidence of a credential detection never carries the password; a source the detections came from is
+  never reported as not pulled; the digest masks every entity an episode names (a realistic name in a code comment
+  no longer counts as report prose); table cells keep backslashes.
+- Stored investigations rewrite their report once (report format 13).
+
 ## Release 15.1 (2026-12-12): events read through their families; logons with their whole context
 
 The second stage of the investigation-workspace refactor (spec R, stage A2).
