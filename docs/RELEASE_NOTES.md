@@ -1,5 +1,27 @@
 # Release notes
 
+## Release 15.4 (2026-12-12): the investigation workspace
+
+The second part of the workspace stage (spec R, stage B2). An investigation page has a **Workspace** button that
+opens one page with three synced panes:
+
+- **Signal canvas** (left): the episodes E1..En in rows (the most likely chain first, then the other linked groups,
+  then the unlinked ones; baseline on request), in time order, with the entities that link or drive them and the
+  links between them labelled with what they share. Drag, pan, zoom, Fit. Right-click an episode to select it,
+  mark it as baseline/expected (reversible, kept across analyses) or zoom the timeline to it; right-click a key
+  entity to drop it; right-click any other entity to add it as a key entity.
+- **Live report** (right): the report itself, as the report file has it (one renderer), with its filters. Selecting
+  an episode anywhere highlights and scrolls to it here; its own E links select it everywhere. Episodes marked as
+  baseline are dimmed.
+- **Timeline** (bottom, full width, resizable): lanes per source with their volume and the episodes on them. Play,
+  pause and step through the investigation; cumulative or sliding window (15 min to 7 days); zoom to the selected
+  episode's peak; wheel zoom, drag to pan, scrub on the ruler. What lies after the playhead (or outside the window)
+  fades in the canvas and the report too.
+
+Adding or dropping a key entity re-runs the mapping and the analysis; the workspace follows while jobs run.
+Dropping the last key entity clears the workspace (baseline marks stay). Stored reports are rewritten once
+(report version 15).
+
 ## Release 15.3 (2026-12-12): the workspace's store; What happened is clickable
 
 The first part of the workspace stage (spec R, stage B1).

@@ -5,7 +5,9 @@ or drive episodes (never a value steady in its source), and the links between ep
 read only this. An analyst's marks of an episode as baseline are kept per investigation in the same store, by a key
 that survives a new analysis (the rule, the source and the start), and are reversible.
 
-No credential value is kept: every text goes through the report's masks; credentials are their K references."""
+No credential value is kept in the snapshot: every text goes through the report's masks; credentials are their K
+references. The live report pane's body is kept beside it exactly as the report file has it (one renderer), so its
+Credentials found table holds the values in clear as the local report does, and nothing else does."""
 import json
 import sqlite3
 import time
@@ -100,8 +102,9 @@ def snapshot(res, model):
             "entities": sorted(ents.values(), key=lambda x: (not x["key"], x["typ"], str(x["value"]).lower()))}
 
 
-def save(ed, res, model):
-    """Keep the snapshot of this analysis in the investigation's store, every text through the report's masks."""
+def save(ed, res, model, report_html=None):
+    """Keep the snapshot of this analysis in the investigation's store, every text through the report's masks, and
+    the report's body (report_html, as written to the report file) for the workspace's live report."""
     from voyager import cred_seeds
     from voyager.analyzers.incident import mask
     cmask = cred_seeds.masker(model.get("cred_seeds"), ed)
@@ -111,6 +114,8 @@ def save(ed, res, model):
     try:
         with con:
             con.execute("INSERT OR REPLACE INTO ws_snapshot VALUES ('snapshot', ?)", (json.dumps(snap),))
+            if report_html is not None:
+                con.execute("INSERT OR REPLACE INTO ws_snapshot VALUES ('report_html', ?)", (report_html,))
     finally:
         con.close()
 
@@ -133,6 +138,32 @@ def read(ed):
     for e in snap["episodes"]:
         e["marked"] = e["key"] in marked
     return snap
+
+
+def read_report(ed):
+    """The report's body as the last analysis wrote it, None before the first analysis."""
+    if not Path(ed).is_dir():
+        return None
+    con = _connect(ed)
+    if con is None:
+        return None
+    try:
+        row = con.execute("SELECT v FROM ws_snapshot WHERE k = 'report_html'").fetchone()
+    finally:
+        con.close()
+    return row[0] if row else None
+
+
+def clear(ed):
+    """Nothing left to tell: drop the snapshot and the report's body; the baseline marks stay with the investigation."""
+    con = _connect(ed)
+    if con is None:
+        return
+    try:
+        with con:
+            con.execute("DELETE FROM ws_snapshot")
+    finally:
+        con.close()
 
 
 def mark(ed, key, on):

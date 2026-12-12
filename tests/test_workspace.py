@@ -94,10 +94,39 @@ class StoreTest(unittest.TestCase):
         workspace.mark(self.ed, key, False)
         self.assertFalse({e["id"]: e for e in workspace.read(self.ed)["episodes"]}["E10"]["marked"])
 
+    def test_the_live_report_is_the_reports_own_body(self):
+        html = (self.out / "incident_report.html").read_text(encoding="utf-8")
+        body = html[html.index("<body>") + len("<body>"):html.index("<script>")].strip()
+        frag = workspace.read_report(self.ed)
+        self.assertEqual(frag.strip(), body)                            # one renderer: the pane is the report
+        self.assertIn('data-ep="E4"', frag)
+        cred = frag.index("<h2>Credentials found</h2>")
+        self.assertNotIn(SECRET, frag[:cred])                           # in clear only in its own table
+        self.assertNotIn(SECRET, frag[frag.index("<h2", cred + 5):])
+
     def test_nothing_before_the_first_analysis(self):
         empty = Path(self.tmp) / "empty"
         empty.mkdir()
         self.assertIsNone(workspace.read(empty))
+
+
+class DropTest(unittest.TestCase):
+    def test_nothing_left_to_tell_leaves_no_workspace(self):
+        from app.services import workbench as wb
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp) / "inv"
+            src = Path(tmp) / "src"
+            build_one(src)
+            stream_copy(src, d / "entities")
+            (d / "out").mkdir()
+            analyze(d / "entities", d / "out")
+            key = workspace.read(d / "entities")["episodes"][0]["key"]
+            workspace.mark(d / "entities", key, True)
+            wb._drop_report(d)               # the last mapped value removed: no report of what is gone
+            self.assertIsNone(workspace.read(d / "entities"))
+            self.assertIsNone(workspace.read_report(d / "entities"))
+            analyze(d / "entities", d / "out")
+            self.assertTrue(workspace.read(d / "entities")["episodes"][0]["marked"])   # the marks stay
 
 
 class RouteTest(unittest.TestCase):
@@ -147,6 +176,33 @@ class RouteTest(unittest.TestCase):
 
     def test_no_workspace_before_an_analysis(self):
         self.assertEqual(self.client().get("/api/inv/nosuch/workspace").status_code, 404)
+        self.assertEqual(self.client().get("/api/inv/nosuch/workspace/report").status_code, 404)
+
+    def test_the_workspace_says_whether_jobs_run(self):
+        self.assertEqual(self.client().get("/api/inv/case/workspace").get_json()["jobs_running"], 0)
+        d = self.wb.INV_ROOT / "fresh"                     # not analysed yet: it says so, and whether a job runs
+        d.mkdir()
+        (d / "investigation.json").write_text(json.dumps({"slug": "fresh", "name": "Fresh"}))
+        r = self.client().get("/api/inv/fresh/workspace")
+        self.assertEqual((r.status_code, r.get_json()["jobs_running"]), (404, 0))
+
+    def test_the_live_report_is_served_with_its_style(self):
+        got = self.client().get("/api/inv/case/workspace/report").get_json()
+        self.assertIn('data-ep="E4"', got["html"])
+        self.assertIn("div.card", got["css"])
+        self.assertNotIn(SECRET, got["html"][:got["html"].index("<h2>Credentials found</h2>")])
+
+    def test_the_workspace_page_has_its_three_panes(self):
+        r = self.client().get("/investigations/case/workspace")
+        self.assertEqual(r.status_code, 200)
+        page = r.get_data(as_text=True)
+        for pane in ('id="ws-canvas"', 'id="ws-report"', 'id="ws-timeline"', "js/workspace.js", "css/workspace.css"):
+            self.assertIn(pane, page)
+        self.assertEqual(self.client().get("/investigations/nosuch/workspace").status_code, 404)
+
+    def test_the_investigation_links_its_workspace(self):
+        page = (ROOT / "app" / "templates" / "investigation.html").read_text(encoding="utf-8")
+        self.assertIn("url_for('workbench.workspace_page', slug=inv.slug)", page)
 
 
 if __name__ == "__main__":

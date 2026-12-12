@@ -156,7 +156,7 @@ def html_block(res, model, when):
     opts = [f'<option value="{p0},{p1}">Whole period</option>']
     opts += [f'<option value="{e["t"]},{e["t1"]}">{_e(e["n"])} · {_e(e["source"])}: {_e(e["obj"]["f"]["title"])}'
              f'</option>' for e in eps if e["kind"] == "change" and e["t"] is not None]
-    out = [f'<p class="tl-ctl">Zoom: <select class="tl-zoom" aria-label="Zoom the timeline">{"".join(opts)}</select></p>',
+    out = ['<div class="tl-box">', f'<p class="tl-ctl">Zoom: <select class="tl-zoom" aria-label="Zoom the timeline">{"".join(opts)}</select></p>',
            _svg(body, y + AXIS + 4, "Timeline of the episodes and their sources", p0, p1)]
     legend = " ".join(f'<span style="border-left:10px solid {c};padding-left:4px;margin-right:10px">{w}</span>'
                       for c, w in CAT.values())
@@ -172,6 +172,7 @@ def html_block(res, model, when):
         qb += _axis(qy + 2, x, p0, p1, when)
         out.append(f"<details><summary>{len(quiet)} source{'s' if len(quiet) != 1 else ''} with activity and no "
                    f"episode</summary>{_svg(qb, qy + AXIS + 4, 'Sources without an episode', p0, p1)}</details>")
+    out.append("</div>")
     return "\n".join(out)
 
 

@@ -15,6 +15,7 @@
     </div>
     <div><a class="b" id="inv-report" target="_blank" href="/inv/{{ inv.slug }}/files/{{ inv.report or 'entities/incident_report.html' }}" {% if not inv.report %}hidden{% endif %} title="One report of the investigation: what happened, summary, timeline, steps with their evidence, credentials found, anomalous activity, logons, indicators. Every job that changes it writes it again">Report</a>
     <a class="b" id="inv-workbook" href="/inv/{{ inv.slug }}/files/{{ inv.workbook or 'entities/incident_events.xlsx' }}" {% if not inv.workbook %}hidden{% endif %} title="Every row behind the report in one Excel file: findings, events, anomalous windows, logon events, every entity of the mapped values, every network run's findings">Workbook</a>
+    <a class="b" href="{{ url_for('workbench.workspace_page', slug=inv.slug) }}" title="The investigation workspace: the signal canvas, the live report and the timeline, in sync">Workspace</a>
     <a class="b" href="{{ url_for('workbench.graph_page', slug=inv.slug) }}" title="Splunktego: pivot on entities, facts arrive newest first">Graph</a>
     <button class="danger" id="inv-delete" title="Stops its jobs and removes all its data">Delete investigation</button></div>
   </div>

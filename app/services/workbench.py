@@ -349,6 +349,13 @@ def get_investigation(slug):
     return inv
 
 
+def jobs_running(slug):
+    """How many of the investigation's jobs are queued, waiting or running."""
+    d = inv_dir(slug)
+    return sum(job_status(d, j.name, tail=0)["status"] in ("running", "waiting", "queued")
+               for j in (d / "jobs").glob("*") if j.is_dir())
+
+
 def delete_investigation(slug):
     """Stop the investigation's jobs (and their Splunk searches), then remove its folder."""
     import shutil
@@ -1588,6 +1595,8 @@ def _drop_report(d):
     for f in (inc.outputs if inc else ()):
         if Path(f).name == f:
             (d / "entities" / f).unlink(missing_ok=True)
+    from voyager.analyzers.incident import workspace
+    workspace.clear(d / "entities")         # and no workspace of it
 
 
 def rebuild_graph(slug, bin_min=5, group="sourcetype"):

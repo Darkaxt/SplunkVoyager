@@ -1,0 +1,60 @@
+{% extends "base.html" %}
+{% block title %}{{ inv.name }} · Workspace · Voyager{% endblock %}
+{% block extra_css %}<link rel="stylesheet" href="{{ url_for('static', filename='css/workspace.css') }}">{% endblock %}
+{% block content %}
+<div class="ws" id="ws">
+  <div class="ws-bar">
+    <span class="ws-crumb"><a href="{{ url_for('workbench.investigations_page') }}">Investigations</a> /
+      <a href="{{ url_for('workbench.investigation_page', slug=inv.slug) }}" id="ws-inv"></a> / Workspace</span>
+    <span class="ws-sep"></span>
+    <input type="search" id="ws-add-value" placeholder="Add a key entity (account, IP, host…)" spellcheck="false">
+    <button id="ws-add">Add</button>
+    <span class="ws-sep"></span>
+    <label class="ws-chk"><input type="checkbox" id="ws-show-base"> Show baseline</label>
+    <button id="ws-fit" title="Fit the canvas to what it shows">Fit</button>
+    <button id="ws-marked" title="Episodes marked as baseline/expected in this investigation">Marked as baseline (0)</button>
+    <span id="ws-status" class="ws-status"></span>
+  </div>
+  <div class="ws-grid" id="ws-grid">
+    <section class="ws-pane" id="ws-canvas" aria-label="Signal canvas">
+      <svg id="ws-svg"></svg>
+      <div class="ws-legend" id="ws-legend"></div>
+      <div class="ws-hint">Click an episode to select it everywhere · right-click for actions · drag to move · wheel to zoom</div>
+      <div class="ws-empty" id="ws-empty" hidden></div>
+    </section>
+    <div class="ws-vsplit" id="ws-vsplit" role="separator" aria-orientation="vertical" title="Drag to resize"></div>
+    <section class="ws-pane" id="ws-report" aria-label="Live report"></section>
+    <div class="ws-hsplit" id="ws-hsplit" role="separator" aria-orientation="horizontal" title="Drag to resize"></div>
+    <section class="ws-tl" id="ws-timeline" aria-label="Timeline">
+      <div class="ws-tl-bar">
+        <button id="tl-play" title="Play the investigation through time">Play</button>
+        <button id="tl-step" title="Jump to the next episode">Step</button>
+        <select id="tl-mode" title="What the playhead shows">
+          <option value="cum">Cumulative: everything up to the playhead</option>
+          <option value="win">Sliding window around the playhead</option>
+        </select>
+        <select id="tl-width" title="Width of the sliding window" disabled>
+          <option value="900">15 min</option><option value="3600">1 hour</option>
+          <option value="21600" selected>6 hours</option><option value="86400">1 day</option>
+          <option value="604800">7 days</option>
+        </select>
+        <select id="tl-speed" title="Playback speed">
+          <option value="60">slow</option><option value="20" selected>normal</option><option value="6">fast</option>
+        </select>
+        <span class="ws-sep"></span>
+        <button id="tl-peak" title="Zoom to the selected episode's window" disabled>Zoom to peak</button>
+        <button id="tl-all" title="The whole period">Whole period</button>
+        <button id="tl-live" title="Show everything again (playhead off)">Playhead off</button>
+        <span id="tl-at" class="ws-status"></span>
+      </div>
+      <div id="tl-wrap"><svg id="tl-svg"></svg></div>
+    </section>
+  </div>
+  <div class="ws-menu" id="ws-menu" hidden></div>
+  <div class="ws-drawer" id="ws-drawer" hidden></div>
+</div>
+<script type="application/json" id="ws-data">{{ page_data|safe }}</script>
+{% endblock %}
+{% block extra_js %}
+<script src="{{ url_for('static', filename='js/workspace.js') }}"></script>
+{% endblock %}

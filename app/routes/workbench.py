@@ -70,6 +70,18 @@ def investigation_page(slug):
     return render_template("investigation.html", current_user=g.user, inv=inv, settings=voyager_settings.load())
 
 
+@workbench_bp.route("/investigations/<slug>/workspace")
+def workspace_page(slug):
+    """Spec R9-R11: the investigation workspace (signal canvas, live report, timeline), fed by its one store."""
+    from voyager.htmlsafe import json_for_script
+    try:
+        inv = wb.get_investigation(slug)
+    except (FileNotFoundError, ValueError):
+        abort(404)
+    data = {"slug": inv["slug"], "name": inv.get("name") or inv["slug"]}
+    return render_template("workspace.html", current_user=g.user, inv=inv, page_data=json_for_script(data))
+
+
 @workbench_bp.route("/investigations/<slug>/graph")
 def graph_page(slug):
     from voyager.htmlsafe import json_for_script
@@ -573,8 +585,24 @@ def api_workspace(slug):
     except (FileNotFoundError, ValueError):
         abort(404)
     if snap is None:
-        return _err("no analysis of this investigation yet", 404)
+        return jsonify({"status": "error", "message": "no analysis of this investigation yet",
+                        "jobs_running": wb.jobs_running(slug)}), 404
+    snap["jobs_running"] = wb.jobs_running(slug)        # the workspace polls while jobs expand it
     return jsonify(snap)
+
+
+@workbench_bp.route("/api/inv/<slug>/workspace/report")
+def api_workspace_report(slug):
+    """The live report pane: the report's body as the last analysis wrote it, and the report's style."""
+    from voyager.analyzers import incident
+    from voyager.analyzers.incident import workspace
+    try:
+        body = workspace.read_report(wb.inv_dir(slug) / "entities")
+    except (FileNotFoundError, ValueError):
+        abort(404)
+    if body is None:
+        return _err("no analysis of this investigation yet", 404)
+    return jsonify({"html": body, "css": incident.CSS})
 
 
 @workbench_bp.route("/api/inv/<slug>/workspace/baseline", methods=["POST"])

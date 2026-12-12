@@ -74,7 +74,7 @@ RULE_PHASE = {"web.sqli": "access", "web.traversal": "access", "web.xss": "acces
 ENTRY = ("probing", "valid", "access", "execution", "persistence")
 # the report's format: raised when a release changes what the report says, so opening an investigation writes its
 # report again once (L6); not the app version, so an unrelated update rewrites nothing
-REPORT_VERSION = 14                       # Release 15.3: What happened linked; the workspace store (B1)
+REPORT_VERSION = 15                       # Release 15.4: the workspace (B2)
 SEV_ORDER = {"high": 0, "medium": 1, "low": 2}
 
 _KEY = re.compile(r"(-----BEGIN [A-Z ]*PRIVATE KEY-{0,5})(.*?)(-----END [A-Z ]*PRIVATE KEY-----|$)", re.S)
@@ -1397,17 +1397,22 @@ class Incident(Analyzer):
         cmask = cred_seeds.masker(model["cred_seeds"], ed)
         _write(out / "incident_report.md", _outside(markdown(title, res, model), "\n## Credentials found", "\n## ",
                                                     cmask))
-        _write(out / "incident_report.html", _outside(render_html(title, res, model), "<h2>Credentials found</h2>",
-                                                      "<h2", cmask))
+        page = _outside(render_html(title, res, model), "<h2>Credentials found</h2>", "<h2", cmask)
+        _write(out / "incident_report.html", page)
         write_workbook(out / "incident_events.xlsx", res, wins, ed)
         write_facts(out, res, lg)
         from voyager.analyzers.incident import workspace
-        workspace.save(ed, res, model)                  # spec R8: the workspace's one store
+        workspace.save(ed, res, model, body_of(page))   # spec R8: the workspace's one store, its live report
         ep = model["episodes"]
         return {"steps": len(model["steps"]), "episodes": len(ep["all"]),
                 "start": ep["start"]["obj"]["f"]["id"] if ep["start"] else None,
                 "indicators": len(model["indicators"]),
                 "windows": len(wins), "logons": res["logons"]["analysis"]["logons"]}
+
+
+def body_of(page):
+    """The report's body as render_html wrote it (what the workspace's live report pane shows)."""
+    return page[page.index("<body>") + len("<body>"):page.index("<script>")].strip()
 
 
 def _outside(text, start, end, mask):
