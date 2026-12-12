@@ -71,7 +71,7 @@ RULE_PHASE = {"web.sqli": "access", "web.traversal": "access", "web.xss": "acces
 ENTRY = ("probing", "valid", "access", "execution", "persistence")
 # the report's format: raised when a release changes what the report says, so opening an investigation writes its
 # report again once (L6); not the app version, so an unrelated update rewrites nothing
-REPORT_VERSION = 23                       # Release 18.0: entity-to-entity severity-colored event links, User<->Password hard links, clickable edge inspector
+REPORT_VERSION = 24                       # Release 18.4: drop plain-word cred noise ("program"), deduplicate unnamed cred rows, auto-resume incomplete seeds
 SEV_ORDER = {"high": 0, "medium": 1, "low": 2}
 
 _KEY = re.compile(r"(-----BEGIN [A-Z ]*PRIVATE KEY-{0,5})(.*?)(-----END [A-Z ]*PRIVATE KEY-----|$)", re.S)
@@ -265,6 +265,8 @@ def build(res, seeds):
     found = {}                                   # (value, account) -> its row in "Credentials found" (L2)
 
     def register(c, f, channel, host, t, hit=None, run=None, events=1):
+        if cr.is_noise_placeholder(c["value"]):
+            return None
         k = (c["value"], (c.get("account") or "").lower())
         r = found.get(k)
         if r is None:
@@ -291,11 +293,12 @@ def build(res, seeds):
 
     for f in res["findings"]:
         payloads, events, ents, hosts, sigs = {}, [], {}, set(), {}
-        mine, mine_ids = [], set()              # a set beside the list: thousands of values in one step (review)
+        mine, mine_ids, saw_cred = [], set(), False  # a set beside the list: thousands of values in one step (review)
         for c in f.get("creds") or []:           # a network run's credentials, with their values (L4)
+            saw_cred = True
             r = register(c, f, "url", c.get("hosts"), (c.get("t0"), c.get("t1")), run=f.get("map"),
                          events=int(c.get("events") or 0))
-            if id(r) not in mine_ids:
+            if r is not None and id(r) not in mine_ids:
                 mine_ids.add(id(r))
                 mine.append(r)
         for i in f.get("hits") or []:
@@ -313,8 +316,9 @@ def build(res, seeds):
             else:
                 p = isolate(str(h["raw"] or ""), f["rule"])
             for c in cr.collect(rules._text(str(h["raw"] or ""))):
+                saw_cred = True
                 r = register(c, f, _channel(p[1]) if f["rule"] != "ids.alert" else "log", h["host"], h["t"], hit=i)
-                if id(r) not in mine_ids:
+                if r is not None and id(r) not in mine_ids:
                     mine_ids.add(id(r))
                     mine.append(r)
             slot = payloads.get(p)
@@ -351,16 +355,48 @@ def build(res, seeds):
              "payloads": f.get("payloads", 0) if pats is not None else len(payloads),
              "patterns": pats if pats is not None else patterns(payloads),
              "events": sorted(events, key=lambda e: (e[0] is None, e[0] or 0)), "creds": mine}
-        # L3: a credential step whose values are none in clear (a hash, a mask, a reference, a key ID) is not an
-        # attack step; its values stay in "Credentials found" with their verdicts
-        if f["rule"] in ("leak.secret", "net.creds") and mine and \
-                all(r["verdict"] not in (cr.CLEAR, cr.TOKEN) for r in mine):
+        # L3: a credential step whose values are none in clear (a hash, a mask, a reference, a key ID, or dropped noise)
+        # is not an attack step; verifiable non-clear values stay in "Credentials found" with their verdicts
+        if f["rule"] in ("leak.secret", "net.creds") and (
+                (saw_cred and not mine) or (mine and all(r["verdict"] not in (cr.CLEAR, cr.TOKEN) for r in mine))):
             continue
         for r in mine:
             r["steps"].append(s)
         # a change of the key entities' behaviour (a new source, a return, a busy window, a spike) or a detection:
         # both become episodes (spec R5); episodes.build numbers them
         (context if episodes.is_change(s) else steps).append(s)
+    # Deduplicate unnamed row (val, "") into its named row (val, acct) when only one account is associated with val
+    by_val = {}
+    for (v, acct), r in list(found.items()):
+        by_val.setdefault(v, []).append((acct, r))
+    for v, pairs in by_val.items():
+        named = [(a, r) for a, r in pairs if a]
+        unnamed = [r for a, r in pairs if not a]
+        if len(named) == 1 and unnamed:
+            tgt = named[0][1]
+            for u in unnamed:
+                tgt["fields"].update(u["fields"])
+                tgt["channels"].update(u["channels"])
+                tgt["sources"].update(u["sources"])
+                tgt["hosts"].update(u["hosts"])
+                tgt["hits"].update(u["hits"])
+                tgt["runs"].update(u["runs"])
+                tgt["events"] += u["events"]
+                if u["t0"] is not None and (tgt["t0"] is None or u["t0"] < tgt["t0"]):
+                    tgt["t0"] = u["t0"]
+                if u["t1"] is not None and (tgt["t1"] is None or u["t1"] > tgt["t1"]):
+                    tgt["t1"] = u["t1"]
+                for st in u["steps"]:
+                    if all(x is not st for x in tgt["steps"]):
+                        tgt["steps"].append(st)
+                    new_creds, seen_ids = [], set()
+                    for x in st["creds"]:
+                        item = tgt if x is u else x
+                        if id(item) not in seen_ids:
+                            seen_ids.add(id(item))
+                            new_creds.append(item)
+                    st["creds"] = new_creds
+                found.pop((v, ""), None)
     creds = sorted(found.values(), key=lambda r: (r["t0"] is None, r["t0"] or 0, r["verdict"] != cr.CLEAR,
                                                   r["value"], r["account"]))
     for n, r in enumerate(creds, 1):

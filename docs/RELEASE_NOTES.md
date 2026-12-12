@@ -1,5 +1,15 @@
 # Release notes
 
+## Release 18.4 (2026-12-12): fully automatic incomplete-entity search & clean deduplicated Credentials table
+
+- **Zero-click automatic completion for incomplete entities:**
+  - `cred_seeds.loop()` (which automatically runs right after every `Incident report` step) now checks for any unfinished `incomplete` entities in `case.json` and launches them together with any newly discovered clear passwords in **one combined URL-encoded Splunk search** (`--incomplete` / `--credentials`).
+  - Live investigation polling (`GET /api/inv/<slug>`) also automatically kicks off `refresh_report()` as soon as an active job finishes and leaves any `incomplete` entities behind, so you never have to reload or click a manual trigger.
+- **No plain-word noise (e.g. `"program"`) or duplicate rows in the Credentials table:**
+  - `creds.verdict()` and `creds.is_noise_placeholder()` now classify plain single-case / TitleCase English dictionary words (`program`, `service`, `failed`, `Password`, `EXCEPTION`) as non-credential noise (`PLACEHOLDER`) and exclude them from `Credentials found` and `leak.secret` steps entirely (while preserving plain-word account names like `jdoe` / `console`, verifiable redactions like `********` / `REDACTED`, hashes, key IDs, and variable references).
+  - When a real credential appears once with an associated account (`user=jdoe`) and once without (`not named`), `incident.build()` now merges the unnamed duplicate into the named row instead of listing the same secret twice.
+  - Bumped `REPORT_VERSION = 24` so existing investigations automatically clean `"program"` and duplicates on open.
+
 ## Release 18.3 (2026-12-12): auto-resume incomplete entities in one combined URL-encoded Splunk search
 
 - **Automatic combined search for incomplete entities:** Opening an investigation when no entity job is running now automatically detects any `incomplete` mapped entities (whose Stage-1 search hasn't completed yet) and launches **one combined Splunk search** (`pivot_graph.py seeds --incomplete`) with full URL-encoding / form-encoding / double-encoding variant matching (`pivot_graph.variants`).

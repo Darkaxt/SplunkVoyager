@@ -372,6 +372,14 @@ def api_investigation(slug):
             r.headers["Cache-Control"] = "no-store"
             return r
         payload = wb.get_investigation(slug)
+        # If an earlier job just finished leaving incomplete entities, auto-start one combined search immediately
+        if any(s.get("status") == "incomplete" for s in (payload.get("entities") or {}).get("seeds") or ()):
+            try:
+                if wb.refresh_report(slug):
+                    payload = wb.get_investigation(slug)
+                    tag = None
+            except (OSError, ValueError, RuntimeError):
+                pass
         r = jsonify(payload)
         r.headers["Cache-Control"] = "no-store"
         # tagged only when nothing changed while it was built (a findings overview that started loading in the

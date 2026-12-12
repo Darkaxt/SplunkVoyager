@@ -215,10 +215,59 @@ def prune(ed):
     return sorted(drop_vals)
 
 
+def incomplete(ed):
+    """Mapped seeds in case.json (with a recorded time range and folder/group) whose Stage-1 Splunk search has not
+    completed yet (no done flag, no Stage-1 rows in mapper.db, and no completed Stage-1 manifest)."""
+    import sqlite3
+    ed = Path(ed)
+    case = _read(ed / "case.json", {})
+    seeds = [s for s in (case.get("seeds") or []) if isinstance(s, dict) and s.get("value")]
+    if not seeds:
+        return []
+    have_s1 = set()
+    db = ed / "mapper.db"
+    if db.is_file():
+        by_key = {}
+        for s in seeds:
+            if s.get("group") and s.get("gi") is not None:
+                by_key[(f"groups/{s['group']}/stage1", f"s{s['gi']}")] = s["value"]
+            elif s.get("slug"):
+                by_key[(f"seeds/{s['slug']}/stage1", "count")] = s["value"]
+        if by_key:
+            try:
+                con = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True)
+                try:
+                    if con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='s1'").fetchone():
+                        for run, col in con.execute("SELECT DISTINCT run, col FROM s1"):
+                            v = by_key.get((run, col))
+                            if v is not None:
+                                have_s1.add(v)
+                finally:
+                    con.close()
+            except sqlite3.Error:
+                pass
+    out = []
+    for s in seeds:
+        v = str(s["value"]).strip()
+        if not v or s.get("done") or v in have_s1:
+            continue
+        if not s.get("earliest") or not (s.get("group") or s.get("slug")):
+            continue
+        m = (ed / "groups" / s["group"] / "stage1" / "manifest.json") if s.get("group") else (
+            ed / "seeds" / s["slug"] / "stage1" / "manifest.json")
+        ws = (_read(m, {}) or {}).get("windows") or []
+        if ws and all(w.get("state") == "done" for w in ws):
+            continue
+        if v not in out:
+            out.append(v)
+    return out
+
+
 def loop(ed, seeds, report, run=None):
-    """Prune any stale auto-added seeds dropped by the just-written report, then search what is pending and
-    write the report again until nothing new is pending. Returns 0, the failed step's exit code, or 1 when a
-    search mapped none of its values (it would loop)."""
+    """Prune any stale auto-added seeds dropped by the just-written report, then automatically search any
+    incomplete entities and pending clear passwords together (with URL-encoding variants) and rewrite the report
+    until nothing new is pending. Returns 0, the failed step's exit code, or 1 when a credential search mapped
+    none of its values (it would loop)."""
     run = run or (lambda argv: subprocess.call(argv))
     pruned = prune(ed)
     if pruned:
@@ -228,19 +277,29 @@ def loop(ed, seeds, report, run=None):
         if rc:
             return rc
     rounds = 0
+    tried_inc = False
     while True:
+        inc = [] if tried_inc else incomplete(ed)
         todo = pending_all(ed)
-        if not todo:
-            print(f"No password in clear left to search ({rounds} round(s)).", flush=True)
+        if not inc and not todo:
+            print(f"No incomplete entities or passwords in clear left to search ({rounds} round(s)).", flush=True)
             return 0
         rounds += 1
-        print(f"Round {rounds}: searching {len(todo)} password(s) found by the report: "
-              + ", ".join(label(v, ed) for v in todo), flush=True)
-        for i, argv in enumerate((list(seeds) + ["--credentials"], report)):
+        flags = []
+        bits = []
+        if inc:
+            tried_inc = True
+            flags.append("--incomplete")
+            bits.append(f"{len(inc)} incomplete value(s)")
+        if todo:
+            flags.append("--credentials")
+            bits.append(f"{len(todo)} password(s): " + ", ".join(label(v, ed) for v in todo))
+        print(f"Round {rounds}: searching " + " and ".join(bits), flush=True)
+        for i, argv in enumerate((list(seeds) + flags, report)):
             rc = run([sys.executable if a == "{python}" else a for a in argv])     # as the job runner does
             if rc:
                 return rc
-            if i == 0 and set(todo) & set(pending_all(ed)):
+            if i == 0 and todo and set(todo) & set(pending_all(ed)):
                 print("The search did not map the values it was given; stopping.", flush=True)
                 return 1
 

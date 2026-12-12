@@ -38,7 +38,36 @@ _JWT = re.compile(r"^eyJ[\w-]+\.[\w-]+\.[\w-]*$")
 _ENCODED = re.compile(r"^(?=.*\d)(?=.*[A-Za-z])[A-Za-z0-9+/=_.~-]{32,}$")
 
 
-def verdict(value):
+def _is_plain_word(v):
+    """True for a plain single-case ASCII word (e.g. 'program', 'service', 'Password', 'EXCEPTION'):
+    common log/config words that are not verifiable clear-text passwords."""
+    return bool(v) and v.isascii() and v.isalpha() and (
+        v.islower() or v.isupper() or (v[0].isupper() and v[1:].islower())
+    )
+
+
+def is_noise_placeholder(value):
+    """True for non-credential log-field noise (literals, auth schemes, plain single-case words, pipe tokens,
+    syntax garbage) that should never clutter the Credentials found table — while preserving verifiable
+    redactions (********, REDACTED), hashes, key IDs, variable references (${DB_PASS}), tokens, and clear passwords."""
+    v = str(value).strip("\"'")
+    if not v:
+        return True
+    if v.startswith("-----BEGIN") or _KEYID.match(v) or _PLACEHOLDERS.match(v):
+        return False
+    for rx, _ in (*_HASH, _REDACTED, _REDACT_WORD):
+        if rx.match(v):
+            return False
+    if v.lower() in _LITERAL_WORDS:
+        return True
+    if v.startswith("|") or v.endswith("|") or v.count("|") >= 2:
+        return True
+    if not any(c.isalnum() for c in v):
+        return True
+    return _is_plain_word(v)
+
+
+def verdict(value, *, for_account=False):
     """(verdict, why) of a credential value as found."""
     v = str(value).strip("\"'")
     if v.startswith("-----BEGIN"):
@@ -62,6 +91,8 @@ def verdict(value):
     if _JWT.match(v) or _ENCODED.match(v):
         return TOKEN, "a token or encoded key (a long value of letters and digits in an encoding alphabet), readable " \
                       "as written; not a password, so not searched on its own"
+    if not for_account and _is_plain_word(v):
+        return PLACEHOLDER, "a plain single-case word, not a verifiable credential value"
     return CLEAR, "readable as written: not a hash, a mask, a redaction word or a reference"
 
 
@@ -96,7 +127,7 @@ def _clean_account(raw):
         return ""
     if v.lower() in _NON_ACCOUNTS:
         return ""
-    if verdict(v)[0] != CLEAR:
+    if verdict(v, for_account=True)[0] != CLEAR:
         return ""
     return v
 
@@ -117,11 +148,11 @@ def _account_near(text):
     """The account a record's user field names, unless that field holds no readable account (a hash or noise)."""
     for m in _USER_FIELD.finditer(text):
         v = m.group(1)
-        if verdict(v)[0] != CLEAR:
+        if verdict(v, for_account=True)[0] != CLEAR:
             continue
         if ":" in v:
             head, tail = v.split(":", 1)
-            if tail and verdict(tail)[0] != CLEAR:
+            if tail and verdict(tail, for_account=True)[0] != CLEAR:
                 continue
             v = head
         clean = _clean_account(v)

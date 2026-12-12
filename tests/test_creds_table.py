@@ -126,10 +126,21 @@ class VerdictTest(unittest.TestCase):
             with self.subTest(bad):
                 self.assertEqual(creds.verdict(bad)[0], creds.PLACEHOLDER)
                 self.assertFalse(cred_seeds.is_password(bad))
-        # Plain single-case English dictionary words like "program" must never auto-pivot across all of Splunk
+        # Plain single-case English dictionary words like "program" must never auto-pivot or enter Credentials found
         for word in ("program", "service", "failed", "Password", "EXCEPTION"):
             with self.subTest(word):
+                self.assertEqual(creds.verdict(word)[0], creds.PLACEHOLDER)
+                self.assertTrue(creds.is_noise_placeholder(word))
                 self.assertFalse(cred_seeds.is_password(word))
+        # Plain-word account names like "jdoe" and "console" remain valid when evaluated for_account=True
+        for acct in ("jdoe", "console", "administrator"):
+            with self.subTest(acct):
+                self.assertEqual(creds.verdict(acct, for_account=True)[0], creds.CLEAR)
+                self.assertEqual(creds._clean_account(acct), acct)
+        # Verifiable redactions/hashes/placeholders/key IDs are NOT noise
+        for keep in ("********", "REDACTED", "${DB_PASS}", HMAC, KEYID, CLEAR):
+            with self.subTest(keep):
+                self.assertFalse(creds.is_noise_placeholder(keep))
         # Authorization: ApiKey <masked> skips ApiKey scheme word; pipe-delimited logs stop before '|'
         self.assertEqual([c["value"] for c in creds.collect("Authorization: ApiKey ********")
                           if creds.verdict(c["value"])[0] == creds.CLEAR], [])
@@ -139,6 +150,33 @@ class VerdictTest(unittest.TestCase):
         for good in ("S3cretValue1", "Zq7!mPw2xL", "correct-horse-battery-staple"):
             with self.subTest(good):
                 self.assertTrue(cred_seeds.is_password(good))
+
+    def test_plain_word_program_excluded_and_unnamed_cred_rows_deduplicated(self):
+        """Release 18.4: plain English words like 'program' never appear in Credentials found (not once, not twice),
+        and a real clear password seen once with an account and once without merges into ONE named row."""
+        from voyager.analyzers import incident
+        res = {
+            "period": [0, 10_000],
+            "hits": [
+                {"t": 100, "host": "web-01", "raw": "auth user=jdoe password=program ok", "idx": "os", "st": "app"},
+                {"t": 110, "host": "web-02", "raw": "cfg password=program mode=1", "idx": "os", "st": "app"},
+                {"t": 200, "host": "web-01", "raw": f"login user=jdoe password={CLEAR} ok", "idx": "os", "st": "app"},
+                {"t": 210, "host": "web-02", "raw": f"retry password={CLEAR} ok", "idx": "os", "st": "app"},
+            ],
+            "findings": [
+                finding(1, [0, 1], 100),
+                finding(2, [2, 3], 200),
+            ],
+        }
+        model = incident.build(res, set())
+        self.assertEqual([c["value"] for c in model["creds"] if c["value"].lower() == "program"], [])
+        clear_rows = [c for c in model["creds"] if c["value"] == CLEAR]
+        self.assertEqual(len(clear_rows), 1)
+        self.assertEqual(clear_rows[0]["account"], "jdoe")
+        self.assertEqual(clear_rows[0]["events"], 2)
+        self.assertEqual(sorted(clear_rows[0]["hosts"]), ["web-01", "web-02"])
+        # Only finding d2 produced a leak.secret step; d1 ("program") was dropped completely
+        self.assertEqual([s["f"]["id"] for s in model["steps"] if s["f"]["rule"] == "leak.secret"], ["d2"])
 
 
 class ReportSectionTest(unittest.TestCase):

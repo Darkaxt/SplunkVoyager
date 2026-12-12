@@ -170,6 +170,24 @@ class LoopTest(unittest.TestCase):
         self.assertIn(CLEAR, stay)
         self.assertEqual([c[3] for c in self.calls], ["report", "seeds", "report"])
 
+    def test_incomplete_seeds_are_auto_searched_once_inside_loop(self):
+        """Release 18.4: cred_seeds.loop() automatically searches any incomplete seeds in one combined --incomplete
+        Splunk search right after the report runs, without needing manual triggers or page reloads, and never loops."""
+        from voyager import cred_seeds
+        case_with(
+            self.ed,
+            [
+                {"value": "203.0.113.9", "group": "g01_ip", "gi": 0, "earliest": "-7d", "latest": "now", "done": True},
+                {"value": "198.51.100.7", "group": "g02_inc", "gi": 0, "earliest": "-7d", "latest": "now"},
+            ],
+            found((SHORT, "in clear")),
+        )
+        self.assertEqual(cred_seeds.incomplete(self.ed), ["198.51.100.7"])
+        self.assertEqual(self.loop(self.fake(report_adds=None)), 0)
+        self.assertEqual([c[3] for c in self.calls], ["seeds", "report"])
+        self.assertIn("--incomplete", self.calls[0])
+        self.assertNotIn("--credentials", self.calls[0])
+
 
 class SeedSearchTest(unittest.TestCase):
     """Y1, Y2: pivot_graph seeds --credentials reads the values from the report's file, maps them as credentials,
