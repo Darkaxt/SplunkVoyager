@@ -71,7 +71,7 @@ RULE_PHASE = {"web.sqli": "access", "web.traversal": "access", "web.xss": "acces
 ENTRY = ("probing", "valid", "access", "execution", "persistence")
 # the report's format: raised when a release changes what the report says, so opening an investigation writes its
 # report again once (L6); not the app version, so an unrelated update rewrites nothing
-REPORT_VERSION = 22                       # Release 18.0: entity-to-entity severity-colored event links, User<->Password hard links, clickable edge inspector
+REPORT_VERSION = 23                       # Release 18.0: entity-to-entity severity-colored event links, User<->Password hard links, clickable edge inspector
 SEV_ORDER = {"high": 0, "medium": 1, "low": 2}
 
 _KEY = re.compile(r"(-----BEGIN [A-Z ]*PRIVATE KEY-{0,5})(.*?)(-----END [A-Z ]*PRIVATE KEY-----|$)", re.S)
@@ -1488,7 +1488,8 @@ def export_page(title, body, marked, snap=None, creds=None):
             <button data-tab="chain" role="tab">Attack Chain</button>
             <button data-tab="events" role="tab">Key Events</button>
             <button data-tab="http" role="tab">HTTP &amp; Network</button>
-            <button data-tab="entities" role="tab">Entities &amp; Creds</button>
+            <button data-tab="creds" role="tab">Credentials</button>
+            <button data-tab="entities" role="tab">Entities</button>
           </div>
           <div class="ws-dock-meta">
             <span id="ws-graph-stats" class="ws-stats"></span>

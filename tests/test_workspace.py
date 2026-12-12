@@ -151,17 +151,19 @@ class StoreTest(unittest.TestCase):
     def test_semantic_relations_and_user_password_hard_links(self):
         rels = self.snap.get("relations") or []
         self.assertTrue(rels)
-        # Direct entity-to-entity links carry severity, episodes & sources (no E#/H# abstract node endpoints)
+        # Direct entity-to-entity links carry severity, episodes & sources (no E#/H#/K# abstract node endpoints)
         for r in rels:
             self.assertIn(r["sev"], ("high", "medium", "low"))
-            self.assertNotIn(r["from_typ"], ("episode", "http"))
-            self.assertNotIn(r["to_typ"], ("episode", "http"))
-        # Exfil / detection / credential links present directly between concrete entities
+            self.assertNotIn(r["from_typ"], ("episode", "http", "cred"))
+            self.assertNotIn(r["to_typ"], ("episode", "http", "cred"))
+            self.assertNotRegex(r["label"], r"\bK\d+\b")
+        # Exfil / detection / HTTP links present directly between concrete entities
         self.assertTrue(any(r["cat"] in ("detection", "exfil", "http") and r["sev"] == "high" for r in rels))
-        self.assertTrue(any(r["cat"] == "cred" and r["to_typ"] == "cred" for r in rels))
         # Unmapped clear-text secret NEVER leaks into snap["relations"]
         self.assertNotIn(SECRET, json.dumps(rels))
-        # User <-> Password hard identity link (both unmapped K# and mapped cred_key)
+        # User <-> Password hard identity link:
+        # - unmapped: NEVER emits a K# node; links Host -> Account directly when both exist
+        # - mapped: emits hard Account -> mapped password key link labeled "password" (no K#)
         from voyager.analyzers.incident import creds as cr
         sample_creds = [{
             "n": "K1", "value": "S3cr3t!Pass99", "verdict": cr.CLEAR, "account": "jdoe",
@@ -169,16 +171,18 @@ class StoreTest(unittest.TestCase):
             "steps": [{"n": "E4"}],
         }]
         r_unmapped = workspace._build_relations([], sample_creds, {}, [], {}, ["web-01"])
-        hard_un = [r for r in r_unmapped if r["hard"] and r["cat"] == "user_cred"]
-        self.assertEqual(len(hard_un), 1)
-        self.assertEqual((hard_un[0]["from_val"], hard_un[0]["to_typ"], hard_un[0]["to_val"]), ("jdoe", "cred", "K1"))
-        self.assertEqual(hard_un[0]["episodes"], ["E4"])
+        self.assertFalse(any(r["to_typ"] == "cred" or r["from_typ"] == "cred" for r in r_unmapped))
+        host_acc = [r for r in r_unmapped if r["cat"] == "cred"]
+        self.assertEqual(len(host_acc), 1)
+        self.assertEqual((host_acc[0]["from_val"], host_acc[0]["to_typ"], host_acc[0]["to_val"]),
+                         ("web-01", "account", "jdoe"))
+        self.assertEqual(host_acc[0]["episodes"], ["E4"])
         r_mapped = workspace._build_relations([], sample_creds, {"s3cr3t!pass99": "S3cr3t!Pass99"}, [], {},
                                               ["web-01", "S3cr3t!Pass99"])
         hard_mp = [r for r in r_mapped if r["hard"] and r["cat"] == "user_cred"]
         self.assertEqual(len(hard_mp), 1)
-        self.assertEqual((hard_mp[0]["from_val"], hard_mp[0]["to_typ"], hard_mp[0]["to_val"]),
-                         ("jdoe", "cred_key", "S3cr3t!Pass99"))
+        self.assertEqual((hard_mp[0]["from_val"], hard_mp[0]["to_typ"], hard_mp[0]["to_val"], hard_mp[0]["label"]),
+                         ("jdoe", "cred_key", "S3cr3t!Pass99", "password"))
 
     def test_a_mark_as_baseline_is_kept_across_analyses_and_reversible(self):
         key = self.eps["E10"]["key"]
@@ -294,6 +298,7 @@ class RouteTest(unittest.TestCase):
         page = r.get_data(as_text=True)
         for pane in ('id="ws-canvas"', 'id="ws-graph"', 'id="ws-palette"', 'id="ws-inspector"',
                      'id="ws-report"', 'id="ws-timeline"', 'id="ws-dock-tabs"', 'id="ws-export-pdf"',
+                     'data-tab="creds"', 'data-tab="entities"',
                      'name="darkreader-lock"', "js/workspace.js", "css/workspace.css"):
             self.assertIn(pane, page)
         self.assertEqual(self.client().get("/investigations/nosuch/workspace").status_code, 404)

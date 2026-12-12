@@ -434,7 +434,7 @@ body:has(#ws) .container, body:has(#ws) main { max-width: none !important; margi
   color: var(--ws-muted);
   border: 0;
   border-bottom: 2px solid transparent;
-  padding: 0 11px;
+  padding: 0 9px;
   font-size: 12px;
   font-weight: 500;
   cursor: pointer;

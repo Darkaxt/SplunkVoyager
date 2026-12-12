@@ -708,35 +708,50 @@ def _build_relations(out_eps, raw_creds, cred_key_map, logon_rows, http_analysis
         if end_t is not None:
             r["t1"] = end_t if r["t1"] is None else max(r["t1"], end_t)
 
-    # 1. User <-> Password HARD links + Host -> Credential disclosure links
+    # 1. User <-> Password HARD links (only when password is a mapped key entity; ZERO K## nodes on the graph!)
+    #    For unmapped clear credentials with a named account + host, link Host -> Account directly without any K## node.
     from voyager.analyzers.incident import creds as cr
     for r in raw_creds or []:
         is_clear = r.get("verdict") == cr.CLEAR
         val = str(r.get("value") or "").strip()
         mapped_key = cred_key_map.get(val.lower())
-        to_typ = "cred_key" if mapped_key else "cred"
-        to_val = mapped_key if mapped_key else r["n"]
         acc = (r.get("account") or "").strip()
+        has_acc = bool(acc and acc.lower() != "not named")
         eps = list(dict.fromkeys(str(s["n"]) for s in (r.get("steps") or []) if "n" in s))
         srcs = list(r.get("sources") or [])
-        if acc and acc.lower() != "not named":
-            add_rel("account", acc, to_typ, to_val, f"password ({r['n']})", "user_cred",
-                    "high" if is_clear else "low", hard=True, relevant=is_clear,
-                    ep_ids=eps, sources=srcs,
-                    count=r.get("events", 1), t0=r.get("t0"), t1=r.get("t1"),
-                    summary=f"Hard credential link: {r['n']} ({r['verdict']}) belongs to account {acc}")
-        for host in sorted(r.get("hosts") or ()):
-            add_rel("host", host, to_typ, to_val, "Credential in clear" if is_clear else f"Credential ({r['verdict']})",
-                    "cred", "high" if is_clear else "low", relevant=is_clear,
-                    ep_ids=eps, sources=srcs,
-                    count=r.get("events", 1), t0=r.get("t0"), t1=r.get("t1"),
-                    summary=f"{r['n']} ({r['verdict']}) disclosed on {host}")
-        if not (r.get("hosts") or ()) and srcs:
-            add_rel("source", srcs[0], to_typ, to_val, "Credential in clear" if is_clear else f"Credential ({r['verdict']})",
-                    "cred", "high" if is_clear else "low", relevant=is_clear,
-                    ep_ids=eps, sources=srcs,
-                    count=r.get("events", 1), t0=r.get("t0"), t1=r.get("t1"),
-                    summary=f"{r['n']} ({r['verdict']}) seen in {srcs[0]}")
+        hosts = sorted(r.get("hosts") or ())
+        if mapped_key:
+            if has_acc:
+                add_rel("account", acc, "cred_key", mapped_key, "password", "user_cred",
+                        "high" if is_clear else "low", hard=True, relevant=is_clear,
+                        ep_ids=eps, sources=srcs,
+                        count=r.get("events", 1), t0=r.get("t0"), t1=r.get("t1"),
+                        summary=f"Hard credential link: mapped password belongs to account {acc}")
+            for host in hosts:
+                add_rel("host", host, "cred_key", mapped_key,
+                        "Credential in clear" if is_clear else f"Credential ({r['verdict']})",
+                        "cred", "high" if is_clear else "low", relevant=is_clear,
+                        ep_ids=eps, sources=srcs,
+                        count=r.get("events", 1), t0=r.get("t0"), t1=r.get("t1"),
+                        summary=f"Disclosed credential ({r['verdict']}) seen on {host}")
+            if not hosts and srcs:
+                add_rel("source", srcs[0], "cred_key", mapped_key,
+                        "Credential in clear" if is_clear else f"Credential ({r['verdict']})",
+                        "cred", "high" if is_clear else "low", relevant=is_clear,
+                        ep_ids=eps, sources=srcs,
+                        count=r.get("events", 1), t0=r.get("t0"), t1=r.get("t1"),
+                        summary=f"Disclosed credential ({r['verdict']}) seen in {srcs[0]}")
+        elif is_clear and has_acc:
+            for host in hosts:
+                add_rel("host", host, "account", acc, "Credential in clear", "cred", "high",
+                        relevant=True, ep_ids=eps, sources=srcs,
+                        count=r.get("events", 1), t0=r.get("t0"), t1=r.get("t1"),
+                        summary=f"Clear-text credential for account {acc} disclosed on {host}")
+            if not hosts and srcs:
+                add_rel("source", srcs[0], "account", acc, "Credential in clear", "cred", "high",
+                        relevant=True, ep_ids=eps, sources=srcs,
+                        count=r.get("events", 1), t0=r.get("t0"), t1=r.get("t1"),
+                        summary=f"Clear-text credential for account {acc} disclosed in {srcs[0]}")
 
     # 2. HTTP & Network Payload Analyzer attack links (Source IP -> Target Site)
     for it in (http_analysis or {}).get("items") or []:

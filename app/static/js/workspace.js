@@ -231,7 +231,7 @@
     expandedNodes: new Set(),
     foldedCount: 0,
     search: "",
-    layers: { key: true, entity: true, cred: true, source: true },
+    layers: { key: true, entity: true, source: true },
     cats: { user_cred: true, http: true, detection: true, exfil: true, cred: true, logon: true, change: true, source: true },
     sevs: { high: true, medium: true, low: true },
     showEdgeLabels: true,
@@ -239,6 +239,7 @@
     activeTab: "timeline",
     evFilter: { q: "", sev: "all" },
     httpFilter: { q: "", stage: "all", cat: "all" },
+    credFilter: { q: "", mode: "all" },
     entSubTab: "indicators",
     cam: { x: 0, y: 0, z: 1 },
     // Timeline NLE state
@@ -382,13 +383,11 @@
 
     for (const c of snap.cred_nodes || []) {
       const isClear = c.verdict === "in clear" || c.verdict === "clear";
-      if (c.account && c.account !== "not named") {
-        pushRel("account", c.account, "cred", c.ref, "password (" + c.ref + ")", "user_cred",
-          isClear ? "high" : "low", { hard: true, relevant: isClear, episodes: c.episodes, sources: c.sources, count: c.events, t0: c.t0, t1: c.t1 });
-      }
-      for (const h of c.hosts || []) {
-        pushRel("host", h, "cred", c.ref, isClear ? "Credential in clear" : ("Credential (" + c.verdict + ")"), "cred",
-          isClear ? "high" : "low", { relevant: isClear, episodes: c.episodes, sources: c.sources, count: c.events, t0: c.t0, t1: c.t1 });
+      if (isClear && c.account && c.account !== "not named") {
+        for (const h of c.hosts || []) {
+          pushRel("host", h, "account", c.account, "Credential in clear", "cred",
+            "high", { relevant: true, episodes: c.episodes, sources: c.sources, count: c.events, t0: c.t0, t1: c.t1 });
+        }
       }
     }
     for (const it of ((snap.http_analysis || {}).items || [])) {
@@ -504,29 +503,8 @@
       }
 
       if (typ === "cred") {
-        const id = "cred:" + raw;
-        if (!nodeMap.has(id)) {
-          const cm = credMetaByRef.get(raw) || { ref: raw, label: raw, verdict: "in clear", account: "not named", channels: [], sources: [], hosts: [], events: 1, episodes: [] };
-          const isClear = cm.verdict === "in clear" || cm.verdict === "clear";
-          addNode({
-            id,
-            layer: "cred",
-            kind: "cred",
-            icon: "cred",
-            label: cm.label || raw,
-            sublabel: cm.verdict + (cm.events ? (" · " + cm.events + " ev") : ""),
-            color: TYPE_COLOR.cred,
-            sev: isClear ? "high" : "low",
-            relevant: Boolean(relFlag || isClear),
-            t0: cm.t0 ?? t0,
-            t1: cm.t1 ?? t1,
-            weight: isClear ? 5 : 2,
-            data: cm,
-          });
-        } else {
-          mergeNodeMeta(nodeMap.get(id), sev, t0, t1, relFlag);
-        }
-        return id;
+        // Never draw abstract K## credential placeholders on the graph (kept exclusively in Credentials tab)
+        return null;
       }
 
       if (typ === "source") {
@@ -585,6 +563,7 @@
     // 2. Semantic Relations -> Direct Severity-Colored Links between Concrete Entities
     const relations = synthRelations(snap);
     for (const r of relations) {
+      if (r.from_typ === "cred" || r.to_typ === "cred") continue;
       const from = ensureNode(r.from_typ, r.from_val, r.sev, r.t0, r.t1, r.relevant || r.hard);
       const to = ensureNode(r.to_typ, r.to_val, r.sev, r.t0, r.t1, r.relevant || r.hard);
       if (!from || !to || from === to) continue;
@@ -593,12 +572,13 @@
       const epObjs = eps.map((eid) => epMap.get(eid)).filter(Boolean);
       const isBase = epObjs.length > 0 && epObjs.every((e) => e.state === "base" || e.marked);
       const inChain = epObjs.some((e) => e.state === "chain");
+      const cleanLbl = String(r.label || r.cat || "linked").replace(/\s*\(K\d+\)\s*$/i, "").trim() || "password";
 
       const edge = {
         id: r.id || ("E:" + from + "->" + to + ":" + edges.length),
         from,
         to,
-        label: r.label || r.cat || "linked",
+        label: cleanLbl,
         cat: r.cat || "detection",
         sev: r.sev || "low",
         hard: Boolean(r.hard),
@@ -1205,7 +1185,6 @@
     const stats = $("#ws-graph-stats");
     if (stats) {
       let txt = activeIds.size + " entities · " + visEdges.length + " links";
-      if (S.foldedCount > 0) txt += " (" + S.foldedCount + " low-signal hidden)";
       if (S.selectedEdgeId) txt += " · 1 link selected";
       else if (S.selected.size) txt += " · " + S.selected.size + " selected";
       stats.textContent = txt;
@@ -2117,7 +2096,6 @@
     const layerDefs = [
       ["key", "Key Entities", TYPE_COLOR.key],
       ["entity", "Affected Entities", TYPE_COLOR.ip],
-      ["cred", "Credentials (K#)", TYPE_COLOR.cred],
       ["source", "Log Source Anomalies", TYPE_COLOR.source],
     ];
     for (const [key, label, col] of layerDefs) {
@@ -2469,6 +2447,8 @@
     const sigEps = (snap.episodes || []).filter((e) => e.state !== "base" && !e.marked).length;
     const httpCnt = ((snap.http_analysis || {}).stats || {}).matched_payloads || 0;
     const credCnt = (S.creds || []).length;
+    const clearCredCnt = (S.creds || []).filter((c) => c.verdict === "in clear" || c.verdict === "clear").length;
+    const entCnt = (snap.indicators || []).length + ((snap.logons || {}).rows || []).length;
     const evCnt = (snap.episodes || []).reduce((acc, e) => acc + Math.max(1, (e.events || []).length), 0);
 
     const setTab = (name, label, cnt, alert) => {
@@ -2484,7 +2464,8 @@
     setTab("chain", "Attack Chain", sigEps, sigEps > 0);
     setTab("events", "Key Events", evCnt, false);
     setTab("http", "HTTP & Network", httpCnt, httpCnt > 0);
-    setTab("entities", "Entities & Creds", credCnt || (snap.indicators || []).length, credCnt > 0);
+    setTab("creds", "Credentials", credCnt, clearCredCnt > 0);
+    setTab("entities", "Entities", entCnt, false);
   }
 
   function renderDock() {
@@ -2494,6 +2475,7 @@
     if (S.activeTab === "chain") renderAttackChain(host);
     else if (S.activeTab === "events") renderKeyEvents(host);
     else if (S.activeTab === "http") renderHttpTab(host);
+    else if (S.activeTab === "creds") renderCredsTab(host);
     else if (S.activeTab === "entities") renderEntitiesTab(host);
   }
 
@@ -2548,7 +2530,12 @@
             el("span", { class: "mono", text: utc(ep.t, true) + (ep.t1 && ep.t1 !== ep.t ? " → " + utc(ep.t1, true) : "") }),
             ep.hosts && ep.hosts.length ? el("span", { text: "Hosts: " + ep.hosts.join(", ") }) : null,
             ep.link ? el("span", { text: "Linked to " + ep.link.to + " via " + (ep.link.via ? ep.link.via.value : "") }) : null,
-            ep.creds && ep.creds.length ? el("span", { class: "badge b-cred", text: "Creds: " + ep.creds.join(", ") }) : null));
+            ep.creds && ep.creds.length ? el("button", {
+              class: "badge b-cred", style: { cursor: "pointer" },
+              text: "Creds (" + ep.creds.length + ") →",
+              title: "Open Credentials tab (" + ep.creds.join(", ") + ")",
+              onclick: (ev) => { ev.stopPropagation(); switchTab("creds"); },
+            }) : null));
         host.appendChild(card);
       }
     }
@@ -2744,12 +2731,170 @@
     host.appendChild(tbl);
   }
 
+  function renderCredsTab(host) {
+    const all = S.creds || [];
+    const isClearRow = (c) => c.verdict === "in clear" || c.verdict === "clear";
+    const hasUser = (c) => Boolean(c.account && String(c.account).trim() && String(c.account).toLowerCase() !== "not named");
+    const clearCnt = all.filter(isClearRow).length;
+    const userCnt = all.filter(hasUser).length;
+    const otherCnt = all.length - clearCnt;
+
+    const tb = el("div", { class: "dk-toolbar" },
+      el("input", {
+        type: "search", placeholder: "Search user, password, ref (K#), host, source…", value: S.credFilter.q,
+        oninput: (ev) => { S.credFilter.q = ev.target.value; renderDock(); },
+      }));
+    const modes = [
+      ["all", "All (" + all.length + ")"],
+      ["clear", "In clear (" + clearCnt + ")"],
+      ["named", "User ↔ Password (" + userCnt + ")"],
+      ["other", "Other (" + otherCnt + ")"],
+    ];
+    for (const [m, label] of modes) {
+      tb.appendChild(el("button", {
+        class: "dk-pill" + (S.credFilter.mode === m ? " on" : ""),
+        text: label,
+        onclick: () => { S.credFilter.mode = m; renderDock(); },
+      }));
+    }
+    host.appendChild(tb);
+
+    if (!all.length) {
+      host.appendChild(el("div", { class: "dk-empty", text: "No credentials found in this investigation." }));
+      return;
+    }
+
+    const q = S.credFilter.q.trim().toLowerCase();
+    const rows = all.filter((c) => {
+      if (S.credFilter.mode === "clear" && !isClearRow(c)) return false;
+      if (S.credFilter.mode === "named" && !hasUser(c)) return false;
+      if (S.credFilter.mode === "other" && isClearRow(c)) return false;
+      if (q) {
+        const hay = [c.ref, c.account, c.value, c.verdict, c.why, (c.hosts || []).join(" "),
+          (c.sources || []).join(" "), (c.channels || []).join(" "), (c.steps || []).join(" ")].join(" ").toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+
+    if (!rows.length) {
+      host.appendChild(el("div", { class: "dk-empty", text: "No credential rows match the active filter." }));
+      return;
+    }
+
+    const tbl = el("table", { class: "dk-table" },
+      el("thead", null, el("tr", null,
+        el("th", { text: "Ref" }),
+        el("th", { text: "User / Account" }),
+        el("th", { text: "Password / Secret" }),
+        el("th", { text: "Verdict" }),
+        el("th", { text: "Where Seen" }),
+        el("th", { text: "Action" }))));
+    const tbody = el("tbody");
+
+    for (const c of rows) {
+      const isClear = isClearRow(c);
+      const named = hasUser(c);
+      const accLow = named ? String(c.account).toLowerCase() : "";
+      const accNode = named ? S.nodes.find((n) => n.label.toLowerCase() === accLow) : null;
+      const keyNid = c.value ? ("key:" + String(c.value).toLowerCase()) : "";
+      const isMapped = Boolean(keyNid && S.nodeMap.has(keyNid));
+      const hardEdge = isMapped
+        ? S.edges.find((e) => e.hard && (e.to === keyNid || e.from === keyNid))
+        : null;
+      const canExpand = !OFFLINE && isClear && c.value && !isMapped;
+
+      const userCell = el("td");
+      if (named) {
+        if (accNode) {
+          userCell.appendChild(el("button", {
+            class: "ins-node-chip", title: "Jump to account " + c.account + " on graph",
+            onclick: (ev) => { ev.stopPropagation(); selectNode(accNode.id, false); panToNode(accNode.id); },
+          }, el("span", { class: "pal-dot", style: { background: accNode.color } }), c.account));
+        } else {
+          userCell.appendChild(el("span", { class: "mono", style: { fontWeight: 600, color: "#f9a8d4" }, text: c.account }));
+        }
+      } else {
+        userCell.appendChild(el("span", { class: "ins-k", text: "not named" }));
+      }
+
+      const valCell = el("td");
+      if (c.value) {
+        const valRow = el("div", { style: { display: "flex", alignItems: "center", gap: "6px", flexWrap: "wrap" } },
+          el("span", { class: "code-snip", style: { padding: "2px 6px", maxHeight: "none" }, text: c.value }),
+          el("button", {
+            class: "ev-raw-btn", style: { marginTop: 0 }, text: "Copy",
+            onclick: (ev) => { ev.stopPropagation(); copyText(c.value); },
+          }));
+        valCell.appendChild(valRow);
+      } else {
+        valCell.appendChild(el("span", { class: "ins-k", text: "—" }));
+      }
+
+      const whereCell = el("td");
+      const metaBits = [];
+      if ((c.hosts || []).length) metaBits.push((c.hosts || []).join(", "));
+      if ((c.channels || []).length) metaBits.push((c.channels || []).join(" · "));
+      if ((c.sources || []).length) metaBits.push((c.sources || []).join(", "));
+      whereCell.appendChild(el("div", { class: "mono", style: { fontSize: "11px" }, text: metaBits.join(" · ") || "—" }));
+      if ((c.steps || []).length) {
+        const epBar = el("div", { class: "ev-chips" });
+        for (const eid of c.steps.slice(0, 6)) {
+          epBar.appendChild(el("button", {
+            class: "ev-raw-btn", style: { marginTop: 0 }, text: eid,
+            title: "Highlight " + eid + " on the graph",
+            onclick: (ev) => { ev.stopPropagation(); selectEpisode(eid); },
+          }));
+        }
+        whereCell.appendChild(epBar);
+      }
+
+      const actCell = el("td");
+      if (isMapped) {
+        actCell.appendChild(el("button", {
+          class: "badge b-hard", style: { cursor: "pointer" }, text: "🔑 Mapped",
+          title: "Jump to mapped password entity on the graph",
+          onclick: (ev) => {
+            ev.stopPropagation();
+            if (hardEdge) { selectEdge(hardEdge.id, false); panToEdge(hardEdge.id); }
+            else { selectNode(keyNid, false); panToNode(keyNid); }
+          },
+        }));
+      } else if (canExpand) {
+        actCell.appendChild(el("button", {
+          class: "dk-btn", text: "⚡ Expand",
+          title: "Search & map this leaked password across Splunk",
+          onclick: (ev) => { ev.stopPropagation(); expandEntityInSplunk(c.value); },
+        }));
+      } else {
+        actCell.appendChild(el("span", { class: "ins-k", text: c.why || "—" }));
+      }
+
+      tbody.appendChild(el("tr", {
+        onclick: () => {
+          if (hardEdge) { selectEdge(hardEdge.id, false); panToEdge(hardEdge.id); }
+          else if (isMapped) { selectNode(keyNid, false); panToNode(keyNid); }
+          else if (accNode) { selectNode(accNode.id, false); panToNode(accNode.id); }
+          else if ((c.steps || [])[0]) selectEpisode(c.steps[0]);
+        },
+      },
+        el("td", { class: "mono", text: c.ref }),
+        userCell,
+        valCell,
+        el("td", null, el("span", { class: "badge " + (isClear ? "b-high" : "b-low"), text: c.verdict })),
+        whereCell,
+        actCell));
+    }
+    tbl.appendChild(tbody);
+    host.appendChild(tbl);
+  }
+
   function renderEntitiesTab(host) {
     const snap = S.snap;
+    if (S.entSubTab === "creds") S.entSubTab = "indicators";
     const tb = el("div", { class: "dk-toolbar" });
     const subs = [
       ["indicators", "Signal Indicators (" + (snap.indicators || []).length + ")"],
-      ["creds", "Credentials Found (" + (S.creds || []).length + ")"],
       ["logons", "Logons (" + ((snap.logons || {}).rows || []).length + ")"],
     ];
     for (const [k, label] of subs) {
@@ -2761,44 +2906,7 @@
     }
     host.appendChild(tb);
 
-    if (S.entSubTab === "creds") {
-      if (!S.creds.length) {
-        host.appendChild(el("div", { class: "dk-empty", text: "No credentials found in this investigation." }));
-        return;
-      }
-      const tbl = el("table", { class: "dk-table" },
-        el("thead", null, el("tr", null,
-          el("th", { text: "Ref" }), el("th", { text: "Verdict" }), el("th", { text: "Account" }),
-          el("th", { text: "Value" }), el("th", { text: "Hosts" }), el("th", { text: "Action" }))));
-      const tbody = el("tbody");
-      for (const c of S.creds) {
-        const isClear = c.verdict === "in clear" || c.verdict === "clear";
-        const keyNid = c.value ? ("key:" + String(c.value).toLowerCase()) : "";
-        const nid = (keyNid && S.nodeMap.has(keyNid)) ? keyNid : ("cred:" + c.ref);
-        const canExpand = !OFFLINE && isClear && c.value;
-        tbody.appendChild(el("tr", {
-          onclick: () => {
-            if (S.nodeMap.has(nid)) { selectNode(nid, false); panToNode(nid); }
-            else {
-              const he = S.edges.find((e) => e.hard && e.label.includes(c.ref));
-              if (he) { selectEdge(he.id, false); panToEdge(he.id); }
-            }
-          },
-        },
-          el("td", { class: "mono", text: c.ref }),
-          el("td", null, el("span", { class: "badge " + (isClear ? "b-high" : "b-low"), text: c.verdict })),
-          el("td", { class: "mono", text: c.account || "not named" }),
-          el("td", { class: "mono", text: c.value || "—" }),
-          el("td", { class: "mono", text: (c.hosts || []).join(", ") || "—" }),
-          el("td", null,
-            canExpand ? el("button", {
-              class: "dk-btn", text: "⚡ Expand",
-              onclick: (ev) => { ev.stopPropagation(); expandEntityInSplunk(c.value); },
-            }) : el("span", { class: "ins-k", text: c.why || "—" }))));
-      }
-      tbl.appendChild(tbody);
-      host.appendChild(tbl);
-    } else if (S.entSubTab === "logons") {
+    if (S.entSubTab === "logons") {
       const lg = snap.logons || {};
       if (lg.summary) host.appendChild(el("div", { class: "dk-ans-txt", style: { marginBottom: "8px" }, text: lg.summary }));
       const rows = lg.rows || [];

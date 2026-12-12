@@ -1,5 +1,10 @@
 # Release notes
 
+## Release 18.1 (2026-12-12): remove K## placeholders from graph & add dedicated Credentials tab
+
+- **No `K##` references on the graph:** Removed all abstract `K##` credential placeholder nodes and `(K#)` suffixes from graph links (`workspace.py` & `workspace.js`). When a leaked password is mapped as a key entity, the hard violet identity link connects `Account ══[🔑 password]══▶ <password>` directly; unmapped clear credentials with a named user link `Host ──[Credential in clear]──▶ Account` without cluttering the canvas with `K##` labels.
+- **Dedicated `Credentials` dock tab (User ↔ Password references):** Split `Entities & Creds` into a dedicated top-level **`Credentials`** tab and **`Entities`** (indicators & logons). The **`Credentials`** tab puts **`User / Account`** ↔ **`Password / Secret`** side-by-side with `K#` references, one-click `Copy`, filter pills (`All`, `In clear`, `User ↔ Password`, `Other`), clickable Account/Episode jump buttons, and **`🔑 Mapped`** / **`⚡ Expand`** actions.
+
 ## Release 18.0 (2026-12-12): severity-colored event links, User ↔ Password hard links & pure entity graph
 
 - **Detected events are now severity-colored links between affected entities (not extra graph nodes):**
