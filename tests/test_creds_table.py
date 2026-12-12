@@ -117,6 +117,29 @@ class VerdictTest(unittest.TestCase):
         self.assertEqual(creds._clean_account("pass`"), "")
         self.assertEqual(creds._clean_account(r"\\\\\\"), "")
 
+    def test_auth_schemes_pipe_tokens_and_plain_words_are_never_auto_searched(self):
+        """Issue #1 (#7657862169) regression: ApiKey, |passin, program, and |ELDAP|ERR|Exception|ENDDEC
+        must never be classified as clear passwords or auto-searched as credential seeds."""
+        from voyager import cred_seeds
+        from voyager.analyzers.incident import creds
+        for bad in ("ApiKey", "Bearer", "Basic", "|passin", "|ELDAP|ERR|Exception|ENDDEC"):
+            with self.subTest(bad):
+                self.assertEqual(creds.verdict(bad)[0], creds.PLACEHOLDER)
+                self.assertFalse(cred_seeds.is_password(bad))
+        # Plain single-case English dictionary words like "program" must never auto-pivot across all of Splunk
+        for word in ("program", "service", "failed", "Password", "EXCEPTION"):
+            with self.subTest(word):
+                self.assertFalse(cred_seeds.is_password(word))
+        # Authorization: ApiKey <masked> skips ApiKey scheme word; pipe-delimited logs stop before '|'
+        self.assertEqual([c["value"] for c in creds.collect("Authorization: ApiKey ********")
+                          if creds.verdict(c["value"])[0] == creds.CLEAR], [])
+        self.assertEqual([c["value"] for c in creds.collect("log pass=|ELDAP|ERR|Exception|ENDDEC|done")
+                          if creds.verdict(c["value"])[0] == creds.CLEAR], [])
+        # Real passwords (mixed classes / passphrases) still qualify
+        for good in ("S3cretValue1", "Zq7!mPw2xL", "correct-horse-battery-staple"):
+            with self.subTest(good):
+                self.assertTrue(cred_seeds.is_password(good))
+
 
 class ReportSectionTest(unittest.TestCase):
     @classmethod

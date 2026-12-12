@@ -67,6 +67,75 @@
     return str.length > n ? str.slice(0, n - 1) + "…" : str;
   }
 
+  function truncMid(s, n) {
+    const str = String(s || "");
+    if (str.length <= n) return str;
+    const sep = str.indexOf(" · ");
+    if (sep > 0 && sep < str.length - 3) {
+      const idx = str.slice(0, sep), st = str.slice(sep + 3);
+      const half = Math.floor((n - 3) / 2);
+      return trunc(idx, Math.max(8, half)) + " · " + trunc(st, Math.max(10, n - 3 - Math.min(idx.length, Math.max(8, half))));
+    }
+    const head = Math.ceil((n - 1) * 0.55);
+    const tail = n - 1 - head;
+    return str.slice(0, head) + "…" + str.slice(str.length - tail);
+  }
+
+  const WIN_EV_NAMES = {
+    "4624": "Windows logon succeeded", "4625": "Windows logon failed", "4634": "Windows logoff",
+    "4648": "Explicit credential logon", "4672": "Special privileges assigned at logon",
+    "4688": "Process created", "4697": "Service installed", "4698": "Scheduled task created",
+    "4720": "User account created", "4728": "Added to global security group",
+    "4732": "Added to local security group", "4756": "Added to universal security group",
+    "4768": "Kerberos TGT requested", "4769": "Kerberos service ticket requested",
+    "4776": "NTLM credential validation", "7045": "Windows service installed",
+    "1": "Sysmon process created", "3": "Sysmon network connection",
+  };
+
+  function clientInterpretEvent(raw, ep) {
+    const s = String(raw || "").trim();
+    if (!s) return { summary: (ep && (ep.summary || ep.headline)) || "", fields: {} };
+    const fields = {};
+    const grab = (rx) => { const m = rx.exec(s); return m ? m[1].trim() : ""; };
+
+    // Windows XmlWinEventLog / EventID key-value logs
+    const eid = grab(/\b(?:EventID|EventCode)[="']+\s*(\d{1,5})\b/i);
+    if (eid) {
+      fields.event_id = eid;
+      const subj = grab(/\bSubjectUserName[="']+\s*([^"'\s,;<>]+)/i);
+      const tgt = grab(/\bTargetUserName[="']+\s*([^"'\s,;<>]+)/i);
+      const proc = grab(/\b(?:NewProcessName|ProcessName|Image)[="']+\s*([^"'\r\n]+)/i);
+      const ip = grab(/\b(?:IpAddress|SourceNetworkAddress|ClientAddress)[="']+\s*([0-9a-fA-F.:]+)/i);
+      const targetSrv = grab(/\bTargetServerName[="']+\s*([^"'\s,;<>]+)/i);
+      const title = WIN_EV_NAMES[eid] || ("Windows Event " + eid);
+      const parts = [title + " (Event " + eid + ")"];
+      if (subj && subj !== "-") fields.subject_account = subj;
+      if (tgt && tgt !== "-") fields.target_account = tgt;
+      if (subj && tgt && subj !== "-" && tgt !== "-" && subj.toLowerCase() !== tgt.toLowerCase()) parts.push(subj + " → " + tgt);
+      else if (tgt && tgt !== "-") parts.push("account " + tgt);
+      else if (subj && subj !== "-") parts.push("account " + subj);
+      if (targetSrv && targetSrv !== "-" && targetSrv !== "localhost") { fields.target_server = targetSrv; parts.push("on " + targetSrv); }
+      if (proc && proc !== "-") {
+        const shortP = proc.replace(/\\/g, "/").split("/").pop();
+        fields.process = shortP;
+        parts.push("via " + shortP);
+      }
+      if (ip && ip !== "-" && ip !== "::1") { fields.src_ip = ip; parts.push("from " + ip); }
+      return { summary: parts.join(" · "), fields };
+    }
+
+    // HTTP request line
+    const hm = /\b(GET|POST|PUT|DELETE|HEAD|OPTIONS|PATCH)\s+(\S+)\s+HTTP\/\d(?:\.\d+)?"?\s*(\d{3})?/.exec(s);
+    if (hm) {
+      fields.method = hm[1];
+      if (hm[3]) fields.status = hm[3];
+      return { summary: hm[1] + " " + trunc(hm[2], 140) + (hm[3] ? (" · HTTP " + hm[3]) : ""), fields };
+    }
+
+    const head = ep && (ep.headline || ep.what);
+    return { summary: head ? (head + " · " + trunc(s.replace(/\s+/g, " "), 140)) : trunc(s.replace(/\s+/g, " "), 180), fields };
+  }
+
   function copyText(text) {
     if (navigator.clipboard && navigator.clipboard.writeText) {
       navigator.clipboard.writeText(String(text || "")).catch(() => {});
@@ -139,6 +208,10 @@
     layout: "sources",
     focusMode: 0, // 0=off, 1=1-hop, 2=2-hop
     showBase: false,
+    showAllNodes: false,
+    chainOnly: false,
+    expandedNodes: new Set(),
+    foldedCount: 0,
     search: "",
     layers: { key: true, source: true, entity: true, episode: true, cred: true, http: true },
     sevs: { high: true, medium: true, low: true },
@@ -508,12 +581,13 @@
     S.edges = edges;
     S.adj = adj;
 
-    // Preserve existing positions where present; lay out new nodes cleanly
-    const needsLayout = nodes.some((n) => !S.pos.has(n.id));
+    // Preserve existing positions where present; lay out visible nodes cleanly
+    const { vis } = getVisibleSet();
+    const needsLayout = Array.from(vis).some((id) => !S.pos.has(id));
     if (needsLayout) runLayout(S.layout, false);
   }
 
-  // ── Visibility & Focus Filtering ───────────────────────────────────────────
+  // ── Visibility & Focus Filtering (Progressive Disclosure for 1000+ node cases) ─
   function nodeInTime(n) {
     const ph = S.tl.playhead;
     if (ph === null) return true;
@@ -526,16 +600,70 @@
   }
 
   function getVisibleSet() {
-    const vis = new Set();
+    const eligible = [];
     const q = S.search.trim().toLowerCase();
     for (const n of S.nodes) {
       if (S.hidden.has(n.id)) continue;
       if (!S.layers[n.layer]) continue;
       if (n.layer === "episode" && n.isBase && !S.showBase) continue;
       if (n.layer === "episode" && !S.sevs[n.sev || "low"]) continue;
+      if (S.chainOnly && n.layer === "episode" && n.data && n.data.state !== "chain") continue;
       if (!nodeInTime(n)) continue;
-      vis.add(n.id);
+      eligible.push(n);
     }
+
+    const vis = new Set();
+    const budgetActive = !S.showAllNodes && !q && eligible.length > 90;
+    if (!budgetActive) {
+      for (const n of eligible) vis.add(n.id);
+      S.foldedCount = 0;
+    } else {
+      // Progressive disclosure: show Keys, Log Sources, HTTP Clusters, High/Chain Episodes,
+      // Bridge Entities (deg >= 2), top Credentials, plus anything connected to expanded/selected nodes
+      const mustKeep = new Set();
+      for (const id of S.expandedNodes) {
+        mustKeep.add(id);
+        for (const nb of S.adj.get(id) || []) mustKeep.add(nb);
+      }
+      for (const id of S.selected) {
+        mustKeep.add(id);
+        for (const nb of S.adj.get(id) || []) mustKeep.add(nb);
+      }
+      const sevRank = { high: 0, medium: 1, low: 2 };
+      const byLayer = { key: [], source: [], http: [], episode: [], entity: [], cred: [] };
+      for (const n of eligible) {
+        if (mustKeep.has(n.id) || n.layer === "key" || n.layer === "source" || n.layer === "http") {
+          vis.add(n.id);
+        } else if (byLayer[n.layer]) {
+          byLayer[n.layer].push(n);
+        }
+      }
+      // Episodes: keep chain + high first, up to 45
+      byLayer.episode.sort((a, b) =>
+        ((a.data && a.data.state === "chain") ? 0 : 1) - ((b.data && b.data.state === "chain") ? 0 : 1) ||
+        (sevRank[a.sev] ?? 2) - (sevRank[b.sev] ?? 2) ||
+        b.deg - a.deg
+      );
+      byLayer.episode.slice(0, 45).forEach((n) => vis.add(n.id));
+
+      // Signal Entities: prioritize bridge entities (deg >= 2) and highest severity/degree, up to 35
+      byLayer.entity.sort((a, b) =>
+        (b.deg >= 2 ? 1 : 0) - (a.deg >= 2 ? 1 : 0) ||
+        b.deg - a.deg ||
+        (sevRank[a.sev] ?? 2) - (sevRank[b.sev] ?? 2)
+      );
+      byLayer.entity.slice(0, 35).forEach((n) => vis.add(n.id));
+
+      // Credentials: prioritize clear / highest-event creds, up to 18
+      byLayer.cred.sort((a, b) =>
+        (sevRank[a.sev] ?? 2) - (sevRank[b.sev] ?? 2) ||
+        ((b.data && b.data.events) || 0) - ((a.data && a.data.events) || 0)
+      );
+      byLayer.cred.slice(0, 18).forEach((n) => vis.add(n.id));
+
+      S.foldedCount = Math.max(0, eligible.length - vis.size);
+    }
+
     // Search highlights/filters
     let focusSet = null;
     if (S.focusMode > 0 && S.selected.size > 0) {
@@ -566,11 +694,12 @@
 
   // ── Pure-JS Graph Layout Engine (5 OGI-inspired presets) ───────────────────
   function runLayout(preset, animateFit) {
-    S.layout = preset || "force";
+    S.layout = preset || "sources";
     const sel = $("#ws-layout");
     if (sel && sel.value !== S.layout) sel.value = S.layout;
 
-    const active = S.nodes.filter((n) => !S.hidden.has(n.id));
+    const { vis } = getVisibleSet();
+    const active = S.nodes.filter((n) => vis.has(n.id));
     if (!active.length) return;
 
     const GOLDEN = Math.PI * (3 - Math.sqrt(5));
@@ -580,22 +709,38 @@
     };
 
     if (S.layout === "sources") {
-      // Concentric Log Source Hub: Keys -> Log Sources -> Entities & HTTP -> Episodes & Creds
-      const rings = [
-        active.filter((n) => n.layer === "key"),
-        active.filter((n) => n.layer === "source"),
-        active.filter((n) => n.layer === "entity" || n.layer === "http"),
-        active.filter((n) => n.layer === "episode" || n.layer === "cred"),
-      ];
-      const radii = [0, 185, 355, 510];
-      rings.forEach((group, ri) => {
-        if (!group.length) return;
-        const r = ri === 0 ? (group.length === 1 ? 0 : 75) : Math.max(radii[ri], group.length * 14);
-        group.forEach((n, i) => {
-          const a = (i / group.length) * Math.PI * 2 - Math.PI / 2;
-          setP(n.id, Math.cos(a) * r, Math.sin(a) * r);
-        });
-      });
+      // Balanced Concentric Log Source Hub (scales cleanly from 5 to 1000+ nodes without crushing inner ring)
+      const gKey = active.filter((n) => n.layer === "key");
+      const gSrc = active.filter((n) => n.layer === "source");
+      const gMid = active.filter((n) => n.layer === "entity" || n.layer === "http");
+      const gOut = active.filter((n) => n.layer === "episode" || n.layer === "cred");
+
+      const placeRing = (group, baseR, maxPerRing) => {
+        if (!group.length) return baseR;
+        const per = maxPerRing || 44;
+        const subRings = Math.max(1, Math.ceil(group.length / per));
+        let maxR = baseR;
+        for (let sr = 0; sr < subRings; sr++) {
+          const slice = group.slice(sr * per, (sr + 1) * per);
+          const r = baseR + sr * 82;
+          maxR = Math.max(maxR, r);
+          const offset = (sr % 2) * (Math.PI / Math.max(1, slice.length));
+          slice.forEach((n, i) => {
+            const a = (i / slice.length) * Math.PI * 2 - Math.PI / 2 + offset;
+            setP(n.id, Math.cos(a) * r, Math.sin(a) * r);
+          });
+        }
+        return maxR;
+      };
+
+      const r0 = gKey.length <= 1 ? 0 : Math.max(60, Math.min(130, gKey.length * 24));
+      placeRing(gKey, r0, 16);
+      const r1Start = Math.max(r0 + 165, Math.min(420, gSrc.length * 24));
+      const r1End = placeRing(gSrc, r1Start, 24);
+      const r2Start = r1End + 165;
+      const r2End = placeRing(gMid, r2Start, 42);
+      const r3Start = r2End + 155;
+      placeRing(gOut, r3Start, 52);
     } else if (S.layout === "flow") {
       // Chronological left-to-right Attack Flow (Layered)
       const byTime = [...active].sort((a, b) => (a.t0 || 0) - (b.t0 || 0));
@@ -889,18 +1034,22 @@
       activeIds.add(id);
     }
 
-    // Update bottom dock stats
+    // Update bottom dock stats & floating density bar
     const visEdges = S.edges.filter((e) => vis.has(e.from) && vis.has(e.to));
     const stats = $("#ws-graph-stats");
     if (stats) {
-      let txt = activeIds.size + " nodes · " + visEdges.length + " edges";
+      let txt = activeIds.size + " shown";
+      if (S.foldedCount > 0) txt += " (" + (activeIds.size + S.foldedCount) + " total)";
+      txt += " · " + visEdges.length + " edges";
       if (S.selected.size) txt += " · " + S.selected.size + " selected";
       stats.textContent = txt;
     }
+    renderDensityBar(activeIds.size);
     const resetBtn = $("#ws-reset-view");
-    if (resetBtn) resetBtn.hidden = !(S.focusMode > 0 || S.search || S.tl.playhead !== null || S.hidden.size > 0);
+    if (resetBtn) resetBtn.hidden = !(S.focusMode > 0 || S.search || S.tl.playhead !== null || S.hidden.size > 0 || S.chainOnly || S.expandedNodes.size > 0);
 
-    // 1. Draw Edges
+    // 1. Draw Edges (adaptive ambient alpha prevents hairball cobwebs on dense cases)
+    const dense = visEdges.length > 140;
     ctx.save();
     for (const e of visEdges) {
       const pu = S.pos.get(e.from), pv = S.pos.get(e.to);
@@ -910,9 +1059,9 @@
 
       const inFocus = !focusSet || (focusSet.has(e.from) && focusSet.has(e.to));
       const touched = S.selected.has(e.from) || S.selected.has(e.to) || S.hoverId === e.from || S.hoverId === e.to;
-      let alpha = 0.42;
-      if (!inFocus) alpha = 0.05;
-      else if (selHighlight && !touched) alpha = 0.1;
+      let alpha = dense ? 0.13 : 0.42;
+      if (!inFocus) alpha = 0.03;
+      else if (selHighlight && !touched) alpha = dense ? 0.035 : 0.09;
       else if (touched) alpha = 0.92;
 
       const strokeCol = e.kind === "http" ? "#fb7185" :
@@ -966,8 +1115,9 @@
     }
     ctx.restore();
 
-    // 2. Draw Nodes
+    // 2. Draw Nodes + Collision-Free Labels
     let hoveredNode = null;
+    const labelQueue = [];
     for (const n of S.nodes) {
       if (!vis.has(n.id)) continue;
       const p = S.pos.get(n.id);
@@ -1028,20 +1178,33 @@
         ctx.stroke();
       }
 
-      // Node label (shown for keys, sources, selected, or when zoomed in)
       const showLbl = isSel || n.layer === "key" || n.layer === "source" ||
-        (S.cam.z >= 0.65 && (n.sev === "high" || n.deg >= 3)) || S.cam.z >= 0.92;
+        (S.cam.z >= 0.7 && (n.sev === "high" || n.deg >= 3)) || S.cam.z >= 0.95;
       if (showLbl && !isHov && !dim) {
-        ctx.font = (n.layer === "key" || isSel ? "600 " : "500 ") + "11.5px system-ui, -apple-system, sans-serif";
-        const lbl = trunc(n.label, 30);
-        const lx = sp.x + r + 6, ly = sp.y + 4;
-        ctx.fillStyle = "rgba(11, 14, 23, 0.72)";
-        const tw = ctx.measureText(lbl).width;
-        ctx.fillRect(lx - 3, ly - 11, tw + 6, 15);
-        ctx.fillStyle = isSel ? "#ffffff" : (n.layer === "key" ? "#67e8f9" : "#dbe4f3");
-        ctx.fillText(lbl, lx, ly);
+        const prio = isSel ? 0 : (n.layer === "key" ? 1 : (n.layer === "source" ? 2 : (n.sev === "high" ? 3 : 4)));
+        labelQueue.push({ n, sp, r, isSel, prio });
       }
       ctx.restore();
+    }
+
+    // 2b. Collision-free label pass (highest priority first so labels never mash together)
+    labelQueue.sort((a, b) => a.prio - b.prio || b.n.deg - a.n.deg);
+    const placed = [];
+    for (const item of labelQueue) {
+      const { n, sp, r, isSel } = item;
+      ctx.font = (n.layer === "key" || isSel ? "600 " : "500 ") + "11.5px system-ui, -apple-system, sans-serif";
+      const lbl = truncMid(n.label, 28);
+      const tw = ctx.measureText(lbl).width;
+      const lx = sp.x + r + 6, ly = sp.y + 4;
+      const box = { x0: lx - 4, y0: ly - 12, x1: lx + tw + 4, y1: ly + 4 };
+      if (!isSel && placed.some((b) => !(box.x1 < b.x0 || box.x0 > b.x1 || box.y1 < b.y0 || box.y0 > b.y1))) {
+        continue;
+      }
+      placed.push(box);
+      ctx.fillStyle = "rgba(11, 14, 23, 0.82)";
+      ctx.fillRect(box.x0, box.y0, box.x1 - box.x0, box.y1 - box.y0);
+      ctx.fillStyle = isSel ? "#ffffff" : (n.layer === "key" ? "#67e8f9" : "#dbe4f3");
+      ctx.fillText(lbl, lx, ly);
     }
 
     // 3. Draw Hover Pill on top of everything
@@ -1377,6 +1540,14 @@
     const sep = () => m.appendChild(el("div", { class: "m-sep" }));
 
     m.appendChild(el("div", { class: "m-hdr", text: n.label }));
+    if (S.foldedCount > 0 || S.expandedNodes.has(n.id)) {
+      const nbs = (S.adj.get(n.id) || new Set()).size;
+      const isExp = S.expandedNodes.has(n.id);
+      addBtn(isExp ? "Collapse connected nodes" : ("+ Expand connected nodes (" + nbs + ")"), () => {
+        if (isExp) S.expandedNodes.delete(n.id); else S.expandedNodes.add(n.id);
+        runLayout(S.layout, true);
+      });
+    }
     if (!OFFLINE && (n.layer === "entity" || n.layer === "key")) {
       addBtn("⚡ Search & Expand in Splunk", () => expandEntityInSplunk(n.data.value || n.label));
       sep();
@@ -1559,6 +1730,36 @@
   }
 
   // ── Floating Graph Filters Popover (OGI-style) ─────────────────────────────
+  function renderDensityBar(shownCount) {
+    let bar = $("#ws-density");
+    const stage = $("#ws-canvas");
+    if (!stage) return;
+    if (!bar) {
+      bar = el("div", { class: "ws-density", id: "ws-density", hidden: true });
+      stage.appendChild(bar);
+    }
+    if (S.foldedCount <= 0 && !S.showAllNodes && !S.chainOnly) {
+      bar.hidden = true;
+      return;
+    }
+    clearEl(bar);
+    const msg = S.foldedCount > 0
+      ? ("Focused graph: " + shownCount + " core nodes (" + S.foldedCount + " peripheral folded)")
+      : ("Showing all " + shownCount + " nodes");
+    bar.appendChild(el("span", { text: msg }));
+    bar.appendChild(el("button", {
+      class: S.showAllNodes ? "on" : "",
+      text: S.showAllNodes ? "Focus core" : "Show all",
+      onclick: () => { S.showAllNodes = !S.showAllNodes; runLayout(S.layout, true); },
+    }));
+    bar.appendChild(el("button", {
+      class: S.chainOnly ? "on" : "",
+      text: S.chainOnly ? "All episodes" : "Chain only",
+      onclick: () => { S.chainOnly = !S.chainOnly; runLayout(S.layout, true); },
+    }));
+    bar.hidden = false;
+  }
+
   function renderFiltersPop() {
     const pop = $("#ws-filters-pop");
     if (!pop) return;
@@ -1597,6 +1798,12 @@
     }
 
     pop.appendChild(el("div", { class: "flt-sec", text: "Display" }));
+    pop.appendChild(el("label", { class: "flt-row" },
+      el("input", { type: "checkbox", checked: S.showAllNodes, onchange: (ev) => { S.showAllNodes = ev.target.checked; runLayout(S.layout, true); } }),
+      el("span", { text: "Show all peripheral nodes" })));
+    pop.appendChild(el("label", { class: "flt-row" },
+      el("input", { type: "checkbox", checked: S.chainOnly, onchange: (ev) => { S.chainOnly = ev.target.checked; runLayout(S.layout, true); } }),
+      el("span", { text: "Attack chain episodes only" })));
     pop.appendChild(el("label", { class: "flt-row" },
       el("input", { type: "checkbox", checked: S.showEdgeLabels, onchange: (ev) => { S.showEdgeLabels = ev.target.checked; renderCanvas(); } }),
       el("span", { text: "Edge labels" })));
@@ -1875,7 +2082,7 @@
   function renderKeyEvents(host) {
     const tb = el("div", { class: "dk-toolbar" },
       el("input", {
-        type: "search", placeholder: "Search events, hosts, sources, raw logs…", value: S.evFilter.q,
+        type: "search", placeholder: "Search interpreted events, users, hosts, sources…", value: S.evFilter.q,
         oninput: (ev) => { S.evFilter.q = ev.target.value; renderDock(); },
       }));
     for (const sev of ["all", "high", "medium", "low"]) {
@@ -1892,15 +2099,23 @@
     for (const ep of filteredEpisodes()) {
       if (S.evFilter.sev !== "all" && ep.sev !== S.evFilter.sev) continue;
       if (ep.events && ep.events.length) {
-        for (const [t, h, raw] of ep.events.slice(0, 60)) {
-          const hay = (ep.id + " " + ep.source + " " + h + " " + ep.headline + " " + raw).toLowerCase();
+        for (const evRow of ep.events.slice(0, 60)) {
+          const t = evRow[0], h = evRow[1], raw = evRow[2];
+          let summary = evRow[3], fields = evRow[4];
+          if (!summary) {
+            const ci = clientInterpretEvent(raw, ep);
+            summary = ci.summary;
+            fields = ci.fields;
+          }
+          const fieldTxt = fields ? Object.entries(fields).map(([k, v]) => k + "=" + v).join(" ") : "";
+          const hay = (ep.id + " " + ep.source + " " + h + " " + ep.headline + " " + summary + " " + fieldTxt + " " + raw).toLowerCase();
           if (q && !hay.includes(q)) continue;
-          rows.push({ ep, t: t || ep.t, host: h || (ep.hosts || [])[0] || "—", text: raw, isRaw: true });
+          rows.push({ ep, t: t || ep.t, host: h || (ep.hosts || [])[0] || "—", summary, fields: fields || {}, raw });
         }
       } else {
         const hay = (ep.id + " " + ep.source + " " + (ep.hosts || []).join(" ") + " " + ep.headline + " " + ep.summary).toLowerCase();
         if (q && !hay.includes(q)) continue;
-        rows.push({ ep, t: ep.t, host: (ep.hosts || [])[0] || "—", text: ep.summary || ep.headline, isRaw: false });
+        rows.push({ ep, t: ep.t, host: (ep.hosts || [])[0] || "—", summary: ep.summary || ep.headline, fields: {}, raw: "" });
       }
     }
     rows.sort((a, b) => (a.t || 0) - (b.t || 0));
@@ -1913,10 +2128,33 @@
     const tbl = el("table", { class: "dk-table" },
       el("thead", null, el("tr", null,
         el("th", { text: "Time (UTC)" }), el("th", { text: "Ep" }), el("th", { text: "Sev" }),
-        el("th", { text: "Log Source" }), el("th", { text: "Host" }), el("th", { text: "Event / Evidence" }))));
+        el("th", { text: "Log Source" }), el("th", { text: "Host" }), el("th", { text: "Interpreted Event" }))));
     const tbody = el("tbody");
     for (const r of rows.slice(0, 300)) {
       const nid = "ep:" + r.ep.id;
+      const cell = el("td");
+      cell.appendChild(el("div", { class: "ev-interp", text: r.summary }));
+      const fEntries = Object.entries(r.fields || {}).slice(0, 7);
+      if (fEntries.length) {
+        const chips = el("div", { class: "ev-chips" });
+        for (const [k, v] of fEntries) {
+          chips.appendChild(el("span", { class: "ev-chip" }, el("b", { text: k + "=" }), String(v)));
+        }
+        cell.appendChild(chips);
+      }
+      if (r.raw) {
+        const rawBox = el("div", { class: "code-snip ev-raw-box", hidden: true, text: r.raw });
+        const rawBtn = el("button", {
+          class: "ev-raw-btn", text: "Raw log ▸",
+          onclick: (ev) => {
+            ev.stopPropagation();
+            rawBox.hidden = !rawBox.hidden;
+            rawBtn.textContent = rawBox.hidden ? "Raw log ▸" : "Hide raw ▾";
+          },
+        });
+        cell.appendChild(rawBtn);
+        cell.appendChild(rawBox);
+      }
       tbody.appendChild(el("tr", {
         class: S.selected.has(nid) ? "on" : "",
         onclick: () => { selectNode(nid, false); panToNode(nid); },
@@ -1926,7 +2164,7 @@
         el("td", null, el("span", { class: "badge b-" + (r.ep.sev || "low"), text: (r.ep.sev || "low").toUpperCase() })),
         el("td", { class: "mono", text: r.ep.source || "—" }),
         el("td", { class: "mono", text: r.host }),
-        el("td", null, el("div", { class: r.isRaw ? "code-snip" : "", text: trunc(r.text, 340) }))));
+        cell));
     }
     tbl.appendChild(tbody);
     host.appendChild(tbl);
@@ -2152,11 +2390,29 @@
     clearEl(svg);
 
     const W = Math.max(480, wrap.clientWidth || 720);
-    const LBL_W = 175, PAD_R = 16, AXIS_H = 22, LANE_H = 30;
+    const LBL_W = 240, PAD_R = 16, AXIS_H = 22, LANE_H = 30;
+    const epsBySrc = new Map();
+    const sevRank = { high: 0, medium: 1, low: 2 };
+    for (const e of S.snap.episodes || []) {
+      if (!S.showBase && (e.state === "base" || e.marked)) continue;
+      if (!epsBySrc.has(e.source)) epsBySrc.set(e.source, []);
+      epsBySrc.get(e.source).push(e);
+    }
     const sources = Object.keys(S.snap.series || {});
     for (const e of S.snap.episodes || []) {
       if (e.source && !sources.includes(e.source)) sources.push(e.source);
     }
+    // Sort tracks by signal priority: High-severity episodes first, then Medium, then episode count, then volume
+    sources.sort((a, b) => {
+      const ea = epsBySrc.get(a) || [], eb = epsBySrc.get(b) || [];
+      const sa = ea.length ? Math.min(...ea.map((x) => sevRank[x.sev] ?? 2)) : 3;
+      const sb = eb.length ? Math.min(...eb.map((x) => sevRank[x.sev] ?? 2)) : 3;
+      if (sa !== sb) return sa - sb;
+      if (eb.length !== ea.length) return eb.length - ea.length;
+      const va = ((S.snap.series || {})[a] || []).reduce((acc, p) => acc + p[1], 0);
+      const vb = ((S.snap.series || {})[b] || []).reduce((acc, p) => acc + p[1], 0);
+      return vb - va || a.localeCompare(b);
+    });
     const H = AXIS_H + Math.max(1, sources.length) * LANE_H + 10;
     svg.setAttribute("viewBox", "0 0 " + W + " " + H);
     svg.setAttribute("height", String(H));
@@ -2175,20 +2431,13 @@
       svg.appendChild(svgEl("text", { x: x + 3, y: 14, fill: "#8b97b4", "font-size": 10, "font-family": "ui-monospace, monospace" }, utc(t).slice(5)));
     }
 
-    const epsBySrc = new Map();
-    for (const e of S.snap.episodes || []) {
-      if (!S.showBase && (e.state === "base" || e.marked)) continue;
-      if (!epsBySrc.has(e.source)) epsBySrc.set(e.source, []);
-      epsBySrc.get(e.source).push(e);
-    }
-
     const tip = $("#tl-tip");
     const showTip = (ev, txt) => {
       if (!tip) return;
       tip.textContent = txt;
       tip.hidden = false;
       const r = wrap.getBoundingClientRect();
-      tip.style.left = Math.min(r.width - 280, Math.max(8, ev.clientX - r.left + 12)) + "px";
+      tip.style.left = Math.min(r.width - 300, Math.max(8, ev.clientX - r.left + 12)) + "px";
       tip.style.top = Math.max(4, ev.clientY - r.top - 26) + "px";
     };
     const hideTip = () => { if (tip) tip.hidden = true; };
@@ -2197,45 +2446,59 @@
       const y = AXIS_H + i * LANE_H;
       const srcNid = "src:" + src;
       const srcSel = S.selected.has(srcNid);
+      const trackEps = epsBySrc.get(src) || [];
+      const topSev = trackEps.length ? Math.min(...trackEps.map((x) => sevRank[x.sev] ?? 2)) : 3;
       svg.appendChild(svgEl("rect", {
         x: 0, y, width: W, height: LANE_H,
-        fill: srcSel ? "rgba(34,211,238,0.08)" : (i % 2 ? "#0f1422" : "#0b0e17"),
+        fill: srcSel ? "rgba(34,211,238,0.09)" : (i % 2 ? "#0f1422" : "#0b0e17"),
       }));
       svg.appendChild(svgEl("line", { x1: 0, y1: y + LANE_H, x2: W, y2: y + LANE_H, stroke: "#1a2136" }));
+      svg.appendChild(svgEl("circle", {
+        cx: 10, cy: y + LANE_H / 2, r: 3.2,
+        fill: topSev === 0 ? TYPE_COLOR.high : (topSev === 1 ? TYPE_COLOR.med : TYPE_COLOR.source),
+      }));
 
       const lbl = svgEl("text", {
-        x: 8, y: y + LANE_H / 2 + 4, fill: srcSel ? "#22d3ee" : "#94a3b8",
+        x: 19, y: y + LANE_H / 2 + 3.5, fill: srcSel ? "#22d3ee" : "#cbd5e1",
         "font-size": 10.5, "font-family": "ui-monospace, monospace", style: "cursor:pointer",
-      }, trunc(src, 24));
+      }, truncMid(src, 31));
+      lbl.addEventListener("mouseenter", (ev) => showTip(ev, src + " (" + trackEps.length + " signal episodes)"));
+      lbl.addEventListener("mouseleave", hideTip);
       lbl.addEventListener("click", () => { if (S.nodeMap.has(srcNid)) { selectNode(srcNid, false); panToNode(srcNid); } });
       svg.appendChild(lbl);
 
-      // Volume sparkline bars
+      // Log-scaled sparkline bars (makes both 1-event hits and 10k spikes legible)
       const pts = (S.snap.series || {})[src] || [];
-      const maxV = Math.max(1, ...pts.map((p) => p[1]));
+      const maxLog = Math.max(0.5, Math.log10(1 + Math.max(1, ...pts.map((p) => p[1]))));
       for (const [t, n] of pts) {
         if (t < z0 || t > z1 || !n) continue;
         const x = xOf(t);
-        const bh = Math.max(2, (n / maxV) * (LANE_H - 8));
-        svg.appendChild(svgEl("rect", {
-          x: x - 1.5, y: y + LANE_H - 3 - bh, width: 3, height: bh,
-          fill: "#38bdf8", opacity: 0.45,
-        }));
+        const bh = Math.max(3, (Math.log10(1 + n) / maxLog) * (LANE_H - 7));
+        const bar = svgEl("rect", {
+          x: x - 1.5, y: y + LANE_H - 3 - bh, width: 3.2, height: bh, rx: 1,
+          fill: "#38bdf8", opacity: 0.55,
+        });
+        bar.addEventListener("mouseenter", (ev) => showTip(ev, src + " · " + fmtNum(n) + " events @ " + utc(t)));
+        bar.addEventListener("mouseleave", hideTip);
+        svg.appendChild(bar);
       }
 
-      // Episode blocks on this track
-      for (const ep of epsBySrc.get(src) || []) {
+      // Episode blocks on this track (draw longer spans behind shorter acute detections)
+      const sortedEps = [...trackEps].sort((a, b) => ((b.t1 || b.t) - b.t) - ((a.t1 || a.t) - a.t));
+      for (const ep of sortedEps) {
         if (ep.t === null || ep.t === undefined) continue;
         const e0 = ep.t, e1 = ep.t1 || ep.t;
         if (e1 < z0 || e0 > z1) continue;
         const x0 = Math.max(LBL_W, xOf(e0));
-        const x1 = Math.min(W - PAD_R, Math.max(x0 + 9, xOf(e1)));
+        const x1 = Math.min(W - PAD_R, Math.max(x0 + 8, xOf(e1)));
+        const bw = Math.max(8, x1 - x0);
+        const isWide = bw > 140;
         const col = TYPE_COLOR[ep.sev] || TYPE_COLOR.low;
         const sel = S.selected.has("ep:" + ep.id);
         const rect = svgEl("rect", {
-          x: x0, y: y + 4, width: Math.max(9, x1 - x0), height: LANE_H - 8, rx: 4,
-          fill: col, opacity: sel ? 0.98 : 0.78,
-          stroke: sel ? "#ffffff" : "#0b0e17", "stroke-width": sel ? 2 : 1,
+          x: x0, y: y + 4, width: bw, height: LANE_H - 8, rx: 4,
+          fill: col, opacity: sel ? 0.95 : (isWide ? 0.34 : 0.82),
+          stroke: sel ? "#ffffff" : col, "stroke-width": sel ? 2 : 1,
           style: "cursor:pointer",
         });
         rect.addEventListener("mouseenter", (ev) => showTip(ev, ep.id + " · " + ep.headline + " (" + utc(ep.t) + ")"));
@@ -2246,11 +2509,11 @@
           panToNode("ep:" + ep.id);
         });
         svg.appendChild(rect);
-        if (x1 - x0 >= 24) {
+        if (bw >= 24) {
           svg.appendChild(svgEl("text", {
-            x: x0 + 4, y: y + LANE_H / 2 + 3.5, fill: "#0b0e17", "font-size": 9.5, "font-weight": 700,
-            "pointer-events": "none",
-          }, ep.id));
+            x: x0 + 5, y: y + LANE_H / 2 + 3.5, fill: isWide ? "#f8fafc" : "#0b0e17",
+            "font-size": 9.5, "font-weight": 700, "pointer-events": "none",
+          }, bw >= 120 ? (ep.id + " · " + trunc(ep.headline || ep.what, 24)) : ep.id));
         }
       }
     });
@@ -2462,9 +2725,9 @@
     onClick("#ws-marked", toggleMarkedDrawer);
     onClick("#ws-hidden-btn", restoreHidden);
     onClick("#ws-reset-view", () => {
-      S.focusMode = 0; S.search = ""; S.tl.playhead = null; S.hidden.clear();
+      S.focusMode = 0; S.search = ""; S.tl.playhead = null; S.hidden.clear(); S.chainOnly = false; S.expandedNodes.clear();
       const f = $("#ws-filter"); if (f) f.value = "";
-      syncFocusBtn(); syncHiddenBtn(); renderCanvas(); renderTimeline(); renderDock();
+      syncFocusBtn(); syncHiddenBtn(); runLayout(S.layout, true); renderTimeline(); renderDock();
     });
 
     const laySel = $("#ws-layout");

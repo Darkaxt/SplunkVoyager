@@ -97,6 +97,145 @@ def keys_named(value, low_keys):
             if v in low_keys]
 
 
+_WIN_EVENTS = {
+    "4624": "Windows logon succeeded",
+    "4625": "Windows logon failed",
+    "4634": "Windows logoff",
+    "4648": "Explicit credential logon",
+    "4672": "Special privileges assigned at logon",
+    "4688": "Process created",
+    "4697": "Service installed",
+    "4698": "Scheduled task created",
+    "4720": "User account created",
+    "4728": "Added to global security group",
+    "4732": "Added to local security group",
+    "4756": "Added to universal security group",
+    "4768": "Kerberos TGT requested",
+    "4769": "Kerberos service ticket requested",
+    "4776": "NTLM credential validation",
+    "7045": "Windows service installed",
+    "1": "Sysmon process created",
+    "3": "Sysmon network connection",
+}
+
+
+def _short_proc(p):
+    s = str(p or "").strip().strip("\"'")
+    if not s:
+        return ""
+    return s.replace("\\", "/").rsplit("/", 1)[-1]
+
+
+def _interpret_event(raw, host="", headline=""):
+    """Turn a raw log record into a human-readable 1-line interpreted summary plus top canonical fields,
+    using voyager.families so analysts never have to decipher raw XmlWinEventLog/JSON headers first."""
+    from voyager import families
+    s = str(raw or "").strip()
+    if not s:
+        return str(headline or ""), {}
+    try:
+        fam, got = families.read({"_raw": s})
+    except Exception:
+        fam, got = None, {}
+    got = {k: str(v).strip() for k, v in (got or {}).items()
+           if v not in (None, "", "-", "N/A", "0x0") and str(v).strip()}
+    name = fam.name if fam is not None else ""
+    fields = {}
+
+    if name == "windows":
+        eid = got.get("event_id", "")
+        title = _WIN_EVENTS.get(eid, f"Windows Event {eid}" if eid else (headline or "Windows event"))
+        subj = got.get("subject_account", "")
+        if subj and got.get("subject_domain"):
+            subj = f"{got['subject_domain']}\\{subj}"
+        tgt = got.get("target_account", "")
+        if tgt and got.get("target_domain"):
+            tgt = f"{got['target_domain']}\\{tgt}"
+        parts = [f"{title} (Event {eid})" if eid else title]
+        if subj and tgt and subj.lower() != tgt.lower():
+            parts.append(f"{subj} → {tgt}")
+        elif tgt or subj:
+            parts.append(f"account {tgt or subj}")
+        if got.get("process"):
+            proc = _short_proc(got["process"])
+            parent = _short_proc(got.get("parent_process"))
+            parts.append(f"via {parent} → {proc}" if parent else f"via {proc}")
+        if got.get("command_line"):
+            cmd = got["command_line"]
+            parts.append(f'cmd: {cmd[:140]}{"…" if len(cmd) > 140 else ""}')
+        if got.get("service"):
+            parts.append(f"service {got['service']}")
+        if got.get("src_ip"):
+            parts.append(f"from {got['src_ip']}")
+        if got.get("workstation"):
+            parts.append(f"workstation {got['workstation']}")
+        if got.get("object"):
+            parts.append(f"object {got['object'][:80]}")
+        for k in ("event_id", "subject_account", "target_account", "logon_type", "src_ip",
+                  "process", "parent_process", "service", "ticket_encryption", "workstation"):
+            if got.get(k):
+                fields[k] = _short_proc(got[k]) if k in ("process", "parent_process") else got[k][:90]
+        return " · ".join(parts), fields
+
+    if name == "http":
+        method = got.get("method", "HTTP")
+        uri = got.get("uri", "/")
+        q = got.get("query", "")
+        full_uri = f"{uri}?{q}" if q else uri
+        status = got.get("status", "")
+        parts = [f"{method} {full_uri[:140]}{'…' if len(full_uri) > 140 else ''}"]
+        if status:
+            parts.append(f"HTTP {status}")
+        if got.get("client_ip"):
+            parts.append(f"from {got['client_ip']}")
+        if got.get("user"):
+            parts.append(f"user {got['user']}")
+        if got.get("host"):
+            parts.append(f"host {got['host']}")
+        if got.get("bytes_out"):
+            parts.append(f"{got['bytes_out']} B")
+        for k in ("method", "status", "client_ip", "host", "user", "bytes_out", "action"):
+            if got.get(k):
+                fields[k] = got[k][:90]
+        return " · ".join(parts), fields
+
+    if name == "unix":
+        prog = got.get("program", "unix")
+        act = got.get("action", "")
+        parts = [f"{prog} {act}".strip()]
+        if got.get("user") or got.get("target_user"):
+            u = got.get("user", "")
+            tu = got.get("target_user", "")
+            parts.append(f"{u} → {tu}" if (u and tu and u != tu) else (u or tu))
+        if got.get("command"):
+            cmd = got["command"]
+            parts.append(f'cmd: {cmd[:140]}{"…" if len(cmd) > 140 else ""}')
+        if got.get("src_ip"):
+            parts.append(f"from {got['src_ip']}")
+        for k in ("program", "action", "user", "target_user", "src_ip", "command"):
+            if got.get(k):
+                fields[k] = got[k][:100]
+        return " · ".join(parts), fields
+
+    if got:
+        act = got.get("action") or got.get("operation") or got.get("op") or headline or name or "Event"
+        parts = [str(act)]
+        for k in ("user", "target_account", "subject_account", "src_ip", "dst_ip", "host", "url", "object",
+                  "process", "command", "status", "signature", "category"):
+            if got.get(k):
+                v = got[k][:100]
+                fields[k] = v
+                if len(parts) < 5:
+                    parts.append(f"{k}={v}")
+        return " · ".join(parts), fields
+
+    # Fallback when no family matched: headline + concise snippet
+    clean = re.sub(r"\s+", " ", s)
+    if headline and headline.lower() not in clean.lower():
+        return f"{headline} · {clean[:150]}{'…' if len(clean) > 150 else ''}", {}
+    return clean[:180] + ("…" if len(clean) > 180 else ""), {}
+
+
 def _ep_headline(e, res):
     """A concise, plain-English headline telling the analyst what actually happened in episode e."""
     from voyager.analyzers.incident import episodes
@@ -572,7 +711,8 @@ def snapshot(res, model, title=None, ed=None):
         lk = e["link"]
         amount = inc._ep_amount(e)
         why = (f"{e['what']}; {inc._context_detail(f)}" if e["kind"] == "change" else str(f.get("criterion") or "")).rstrip("; ")
-        # raw masked events behind this episode's detections
+        # raw + interpreted events behind this episode's detections
+        headline = _ep_headline(e, res)
         raw_events = []
         seen_ev = set()
         for s in steps:
@@ -580,11 +720,12 @@ def snapshot(res, model, title=None, ed=None):
                 ev_key = (t, h, raw)
                 if ev_key not in seen_ev:
                     seen_ev.add(ev_key)
-                    raw_events.append([t, h or "", raw])
+                    interp_sum, interp_fields = _interpret_event(raw, h or "", headline)
+                    raw_events.append([t, h or "", raw, interp_sum, interp_fields])
         raw_events.sort(key=lambda r: (r[0] is None, r[0] or 0))
         out_eps.append({
             "id": e["n"], "key": episode_key(e), "t": e["t"], "t1": e["t1"], "source": e["source"],
-            "kind": e["kind"], "what": e["what"], "headline": _ep_headline(e, res),
+            "kind": e["kind"], "what": e["what"], "headline": headline,
             "summary": _ep_summary(e, res, amount), "amount": amount, "count": int(f.get("count") or 0),
             "sev": e["sev"], "state": e["state"], "cats": e["cats"], "group": group.get(id(e)),
             "hosts": hosts, "why": why, "roles": story.roles_text(e),

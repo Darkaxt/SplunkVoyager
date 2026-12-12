@@ -76,8 +76,8 @@ RULES = (
          "and a value of 4 or more characters that is not masked (***, REDACTED, null), an AWS access key id, or a "
          "user:password given to a command's -u or --user option (not a numeric uid:gid)",
          _r(r"\b(?:[a-z0-9]+_)?(?:password|passwd|pass|pwd(?![\"']?(?:=|:\s*)[\"']?[/~])|secret|api[_-]?key|access[_-]?key|auth[_-]?token"
-            r"|client[_-]?secret)[\"']?(?:=|:\s*)[\"']?(?![*x\u2022]{3}|redacted|masked|null\b|none\b|true\b|false\b|\\+[\"']|\$\{|%s|<)"
-            r"(?:(?!\\+(?:[rnt]|[\"']))[^\s\"'&,;*]){4,}|(?-i:\bAKIA[0-9A-Z]{16}\b)"
+            r"|client[_-]?secret)[\"']?(?:=|:\s*)[\"']?(?![*x\u2022]{3}|redacted|masked|null\b|none\b|true\b|false\b|apikey\b|bearer\b|basic\b|\||\\+[\"']|\$\{|%s|<)"
+            r"(?:(?!\\+(?:[rnt]|[\"']))[^\s\"'&,;*|]){4,}|(?-i:\bAKIA[0-9A-Z]{16}\b)"
             r"|(?<![\w-])(?:-u|--user)(?:\s+|=|,\s*)['\"]?(?!\d+:\d+(?![^\s'\",]))[^\s:'\"]+:"
             r"(?![*x\u2022]{3}|redacted|masked|\$\{|%s|<)[^\s'\",]{4,}")),
     Rule("leak.token", "leak", "high", "Token or Authorization header in clear",

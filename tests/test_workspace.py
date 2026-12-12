@@ -130,6 +130,23 @@ class StoreTest(unittest.TestCase):
         self.assertEqual(workspace.infer_type("evil.example"), "domain")
         self.assertEqual(workspace.infer_type("app-02"), "host")
         self.assertEqual(workspace.infer_type("jdoe"), "account")
+        # Interpreted log events: raw Windows XmlWinEventLog 4648 turns into plain-English summary + canonical fields
+        xml_4648 = ("Name=Microsoft-Windows-Security-Auditing Guid={54849625-5478-4994-a5ba-3e3b0328c30d} "
+                    "EventID=4648 SubjectUserName=alice TargetUserName=svc_backup ProcessName=C:\\Windows\\System32\\runas.exe "
+                    "IpAddress=203.0.113.10")
+        interp_sum, interp_fields = workspace._interpret_event(xml_4648, "dc-01")
+        self.assertIn("Explicit credential logon (Event 4648)", interp_sum)
+        self.assertIn("alice", interp_sum)
+        self.assertIn("svc_backup", interp_sum)
+        self.assertIn("runas.exe", interp_sum)
+        self.assertEqual(interp_fields.get("event_id"), "4648")
+        # Snapshot episode events carry interpreted summary & fields alongside raw text
+        ev_eps = [e for e in self.snap["episodes"] if e.get("events")]
+        self.assertTrue(ev_eps)
+        first_ev = ev_eps[0]["events"][0]
+        self.assertEqual(len(first_ev), 5)
+        self.assertTrue(isinstance(first_ev[3], str) and first_ev[3])
+        self.assertIsInstance(first_ev[4], dict)
 
     def test_a_mark_as_baseline_is_kept_across_analyses_and_reversible(self):
         key = self.eps["E10"]["key"]

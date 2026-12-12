@@ -1,5 +1,16 @@
 # Release notes
 
+## Release 17.1 (2026-12-12): scalable 1000+ node graph & timeline, interpreted Key Events, and strict password seed filtering
+
+- **Scalable Maltego Graph & Timeline (fixes Issue #1 rendering on 1,000+ node / 20+ source cases):**
+  - **Progressive disclosure by default:** Large graphs (>90 nodes) now open cleanly on the core investigative skeleton (Key Entities, Log Sources, HTTP Payloads, Chain/High Episodes, Bridge Entities) with a floating density bar (`Show all` / `Chain only`) and right-click **`+ Expand connected nodes`** on any Log Source or Episode.
+  - **Non-overlapping layouts & labels:** `Log Source Hub` scales inner/outer rings proportionally with staggered sub-rings instead of crushing sources into the center; adaptive edge dimming eliminates cobwebs on dense graphs; screen-space collision avoidance prevents mashed node labels.
+  - **Improved NLE Timeline:** Wider left track column (`240px`) with middle-preserving `index · sourcetype` truncation and full hover tooltips, tracks sorted by signal severity/episodes first, log-scaled sparklines so 1-event hits and massive peaks are both visible, and translucent multi-day episode bars so acute detections inside them stay clickable.
+- **Interpreted log entries in `Key Events`:** Events are parsed through `voyager.families` (e.g., Windows `EventID=4648` renders as `Explicit credential logon (Event 4648) · alice → svc_backup via runas.exe` with canonical field chips) instead of dumping raw `XmlWinEventLog` XML headers. Every row keeps a collapsible **`Raw log ▸`** toggle for forensic verification.
+- **Stricter credential & password auto-search filtering (fixes Issue #1 `ApiKey`, `|passin`, `program`, `|ELDAP|ERR|Exception|ENDDEC`):**
+  - Auth-scheme words (`ApiKey`, `Bearer`, `Basic`, `OAuth`, etc.) and pipe-delimited log tokens (`|passin`, `|ELDAP|ERR|...`) are rejected in `_SECRET`, `leak.secret`, and `creds.verdict()`.
+  - `cred_seeds.is_password()` refuses plain single-case or TitleCase English dictionary words (`program`, `service`, `failed`, `Password`) from auto-pivoting across Splunk, and automatically unmaps previously auto-added garbage seeds when opening an investigation.
+
 ## Release 17.0 (2026-12-12): OGI-style pure-Python Maltego workstation, log-source graph, HTTP Payload Analyzer matching & PDF report export
 
 - **OGI-inspired 4-region Maltego workstation (100% pure Python + zero-dependency HTML5 Canvas 2D, AppLocker-safe):**

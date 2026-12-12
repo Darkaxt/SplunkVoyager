@@ -25,7 +25,12 @@ _REDACT_WORD = (re.compile(r"(?i)^[\[<(]?(?:redacted|masked|hidden|removed|filte
                            r"|protected|not ?shown)[\]>)]?$"), "a redaction word")
 _PLACEHOLDERS = re.compile(r"^(?:\$\{[^}]+\}|\$[A-Z_][A-Z0-9_]*|%[A-Za-z_]\w*%|\{\{[^}]*\}\}|%[sd]"
                            r"|<[A-Za-z_][\w-]*>|\?)$")
-_LITERAL_WORDS = frozenset({"null", "none", "nil", "true", "false", "undefined", "empty", "n/a", "na", "nan", "yes", "no"})
+_LITERAL_WORDS = frozenset({
+    "null", "none", "nil", "true", "false", "undefined", "empty", "n/a", "na", "nan", "yes", "no",
+    "apikey", "api_key", "api-key", "bearer", "basic", "digest", "negotiate", "ntlm", "oauth", "kerberos",
+    "token", "secret", "password", "passwd", "pass", "pwd", "credential", "credentials", "authorization",
+    "anonymous", "unknown", "default", "changeme", "placeholder",
+})
 _KEYID = re.compile(r"^(?:AKIA|ASIA)[0-9A-Z]{16}$")
 # Release 14.2 (owner, 2026-12-11): a long value of an encoding alphabet with letters and digits (base64, hex, a JWT)
 # is a token or key a program sends, not a password a person types; a passphrase of words has no digits
@@ -49,7 +54,9 @@ def verdict(value):
     if _PLACEHOLDERS.match(v):
         return PLACEHOLDER, "a variable or format reference, not a value"
     if v.lower() in _LITERAL_WORDS:
-        return PLACEHOLDER, "a null/boolean literal, not a credential value"
+        return PLACEHOLDER, "a literal or auth-scheme keyword, not a credential value"
+    if v.startswith("|") or v.endswith("|") or v.count("|") >= 2:
+        return PLACEHOLDER, "pipe-delimited log tokens, not a credential value"
     if not any(c.isalnum() for c in v):
         return PLACEHOLDER, "syntax or escape characters only, not a credential value"
     if _JWT.match(v) or _ENCODED.match(v):

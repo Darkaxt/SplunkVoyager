@@ -31,16 +31,22 @@ def tag(value):
 
 
 def is_password(value):
-    """A value searched on its own: in clear, MIN_LEN characters or more, not a token, encoded key, or
-    escaped-JSON/header/syntax artifact."""
+    """A value searched on its own: in clear, MIN_LEN characters or more, not a token, encoded key,
+    escaped-JSON/header/pipe/syntax artifact, or plain single-word dictionary/identifier token."""
     from voyager.analyzers.incident import creds
     v = str(value).strip()
     if len(v) < MIN_LEN or creds.verdict(v)[0] != creds.CLEAR:
         return False
     if re.search(r"\\+[rnt\"']|`", v):
         return False
-    if v.startswith("\\") or v.endswith("\\") or "\\\\" in v:
+    if v.startswith(("\\", "|")) or v.endswith(("\\", "|")) or "\\\\" in v or v.count("|") >= 2:
         return False
+    # Never auto-pivot a plain single-case ASCII word (e.g. "program", "failed", "service") or single TitleCase
+    # word (e.g. "Password", "Exception") across the entire Splunk cluster: real leaked passwords have either
+    # digits/symbols, multiple words/separators, or mixed non-TitleCase casing.
+    if v.isascii() and v.isalpha():
+        if v.islower() or v.isupper() or (v[0].isupper() and v[1:].islower()):
+            return False
     return True
 
 
