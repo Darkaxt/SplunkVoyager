@@ -14,12 +14,23 @@ import sqlite3
 from pathlib import Path
 
 
+_CACHE: dict = {}    # (path_str, mtime_ns, size) -> result list
+
+
 def _runs(db: Path):
     """[(run, created, [summary, ...])] of one graph.db, read-only; [] when it cannot be read."""
-    if not Path(db).is_file():
+    db = Path(db)
+    if not db.is_file():
         return []
     try:
-        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+        st_info = db.stat()
+        ck = ("graph", str(db), st_info.st_mtime_ns, st_info.st_size)
+        if ck in _CACHE:
+            return _CACHE[ck]
+    except OSError:
+        return []
+    try:
+        con = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True, timeout=1.0)
         try:
             created = dict(con.execute("SELECT id, created FROM runs"))
             per: dict = {}
@@ -32,37 +43,54 @@ def _runs(db: Path):
             con.close()
     except sqlite3.Error:
         return []
-    return [(run, float(created.get(run) or 0), ws) for run, ws in per.items()]
+    res = [(run, float(created.get(run) or 0), ws) for run, ws in per.items()]
+    _CACHE[ck] = res
+    return res
 
 
 def mapper_runs(db: Path):
     """[("mapper", modified, [summary])] of one investigation's mapper.db, read-only: its pulls' events per
     sourcetype (the kinds counted) and those a family reads (kind_fam). [] when it cannot be read or has no kinds."""
+    db = Path(db)
+    if not db.is_file():
+        return []
+    try:
+        st_info = db.stat()
+        ck = ("mapper", str(db), st_info.st_mtime_ns, st_info.st_size)
+        if ck in _CACHE:
+            return _CACHE[ck]
+    except OSError:
+        return []
     sts: dict = {}
     parsed: dict = {}
     try:
-        con = sqlite3.connect(f"file:{Path(db).as_posix()}?mode=ro", uri=True)
+        con = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True, timeout=1.0)
         try:
             have = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
             if "kind" not in have:
+                _CACHE[ck] = []
                 return []
             src = {}
             if "anom_run" in have:
                 src = {run: st for run, _, st in con.execute("SELECT run, idx, st FROM anom_run")}
-            read = "kind_fam" in have
-            q = ("SELECT k.run, sum(k.n), sum(CASE WHEN f.sig IS NULL THEN 0 ELSE k.n END) FROM kind k "
-                 "LEFT JOIN kind_fam f ON f.run = k.run AND f.tag = k.tag AND f.sig = k.sig GROUP BY k.run") if read \
-                else "SELECT run, sum(n), 0 FROM kind GROUP BY run"
-            rows = con.execute(q).fetchall()
+            totals = dict(con.execute("SELECT run, sum(n) FROM kind GROUP BY run").fetchall())
+            parsed_by_run = {}
+            if "kind_fam" in have and totals:
+                parsed_by_run = dict(con.execute(
+                    "SELECT f.run, sum(k.n) FROM kind_fam f "
+                    "JOIN kind k ON k.run = f.run AND k.tag = f.tag AND k.sig = f.sig "
+                    "GROUP BY f.run"
+                ).fetchall())
         finally:
             con.close()
     except sqlite3.Error:
         return []
-    for run, n, p in rows:
+    for run, n in totals.items():
+        p = parsed_by_run.get(run, 0)
         st = src.get(run)
         if st is None:
             try:
-                st = json.loads((Path(db).parent / run / "node.json").read_text(encoding="utf-8")).get("sourcetype")
+                st = json.loads((db.parent / run / "node.json").read_text(encoding="utf-8")).get("sourcetype")
             except (OSError, ValueError):
                 st = None
         st = str(st or "unknown")
@@ -70,10 +98,13 @@ def mapper_runs(db: Path):
         if p:
             parsed[st] = parsed.get(st, 0) + int(p)
     if not sts:
+        _CACHE[ck] = []
         return []
     e, p = sum(sts.values()), sum(parsed.values())
-    return [("mapper", Path(db).stat().st_mtime, [{"events": e, "parsed": p, "unparsed": e - p, "sourcetypes": sts,
-                                                    "parsed_sourcetypes": parsed}])]
+    res = [("mapper", st_info.st_mtime, [{"events": e, "parsed": p, "unparsed": e - p, "sourcetypes": sts,
+                                          "parsed_sourcetypes": parsed}])]
+    _CACHE[ck] = res
+    return res
 
 
 def all_runs(root):

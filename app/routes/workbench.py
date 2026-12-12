@@ -674,11 +674,15 @@ def sources_page():
 def coverage_page():
     """Q6: parser coverage per transform run and rolling, and the sourcetypes left to parse."""
     from voyager.sources.coverage import coverage
-    st = _sources()
+    names = {}
     try:
-        names = {n["name"]: n["pseudonym"] for n in st.names() if n["kind"] == "sourcetype"}
-    finally:
-        st.close()
+        st = _sources()
+        try:
+            names = {n["name"]: n["pseudonym"] for n in st.names() if n["kind"] == "sourcetype"}
+        finally:
+            st.close()
+    except Exception:
+        names = {}
     target = int(voyager_settings.load().get("coverage_target") or 70)
     return render_template("coverage.html", current_user=g.user,
                            c=coverage(wb.INV_ROOT, target=target, pseudonyms=names))

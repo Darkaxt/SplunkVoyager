@@ -1,5 +1,11 @@
 # Release notes
 
+## Release 18.10 (2026-12-12): fast, lock-resilient Parser Coverage tab (`/coverage`)
+
+- **Fixed `/coverage` stalling or failing during active runs:**
+  - `voyager/sources/coverage.py` now caches per-database coverage summaries by `(path, mtime_ns, size)`, uses a fast `kind_fam`-driven join + short `1.0s` read-only SQLite timeout so an investigation currently writing to `mapper.db` never hangs the page, and normalizes `graph.db` URI paths with `.as_posix()` on Windows.
+  - `coverage_page()` in `app/routes/workbench.py` now degrades gracefully if `sources.db` is temporarily busy or unavailable instead of raising a 500 error.
+
 ## Release 18.9 (2026-12-12): auto-stop active Splunk searches on newly-invalidated credential noise & clean shared groups
 
 - **Immediately halt searches burning Splunk time on invalid auto-added seeds:**
