@@ -1466,7 +1466,7 @@ def export_page(title, body, marked, snap=None, creds=None):
 </div>"""
     return "\n".join([
         "<!DOCTYPE html>",
-        '<html lang="en"><head><meta charset="utf-8"><meta name="color-scheme" content="dark">',
+        '<html lang="en"><head><meta charset="utf-8"><meta name="color-scheme" content="dark"><meta name="darkreader-lock">',
         f'<meta name="voyager-report" content="{REPORT_VERSION}">',
         f"<title>{_e(title)} · Voyager Report</title>",
         f"<style>body{{margin:0;padding:0;background:#0f172a}}.ws.ws-offline{{height:100vh}}{ws_css}</style>",

@@ -237,7 +237,7 @@ class RouteTest(unittest.TestCase):
         self.assertEqual(r.status_code, 200)
         page = r.get_data(as_text=True)
         for pane in ('id="ws-canvas"', 'id="ws-palette"', 'id="ws-report"', 'id="ws-timeline"',
-                     "js/workspace.js", "css/workspace.css"):
+                     'name="darkreader-lock"', "js/workspace.js", "css/workspace.css"):
             self.assertIn(pane, page)
         self.assertEqual(self.client().get("/investigations/nosuch/workspace").status_code, 404)
 
@@ -256,7 +256,7 @@ class RouteTest(unittest.TestCase):
         self.assertTrue(r.headers["Content-Disposition"].rstrip('"').endswith(".html"))
         page = r.get_data(as_text=True)
         self.assertTrue(page.startswith("<!DOCTYPE html>"))
-        for part in ("<style>", "<script>", 'id="ws-canvas"', 'id="ws-report"', 'id="ws-timeline"',
+        for part in ("<style>", "<script>", 'name="darkreader-lock"', 'id="ws-canvas"', 'id="ws-report"', 'id="ws-timeline"',
                      'id="ws-snap"', 'id="ws-creds"', 'id="ws-marks"', '"offline": true', "@media print"):
             self.assertIn(part, page)
         self.assertIn('"E10"', page[page.index('id="ws-marks"'):page.index('id="ws-snap"')])
