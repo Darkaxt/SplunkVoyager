@@ -126,13 +126,209 @@ def _short_proc(p):
     return s.replace("\\", "/").rsplit("/", 1)[-1]
 
 
+_LINUX_SYSCALLS = {
+    "2": "open", "42": "connect", "49": "bind", "56": "clone", "59": "execve", "62": "kill",
+    "82": "rename", "87": "unlink", "90": "chmod", "92": "chown", "101": "ptrace",
+    "257": "openat", "263": "unlinkat", "322": "execveat",
+}
+
+
+def _decode_audit_hex(val):
+    """Decode Linux auditd hex-encoded proctitle/argv (e.g. '2F62696E2F62617368002D6300...') to readable text."""
+    s = str(val or "").strip().strip("\"'")
+    if len(s) >= 4 and len(s) % 2 == 0 and re.fullmatch(r"[0-9A-Fa-f]+", s):
+        try:
+            raw = bytes.fromhex(s).decode("utf-8", errors="replace")
+            cleaned = re.sub(r"[\x00-\x1f]+", " ", raw).strip()
+            if cleaned and sum(c.isprintable() for c in cleaned) >= len(cleaned) * 0.8:
+                return cleaned
+        except ValueError:
+            pass
+    return s
+
+
+def _audit_cmd_from_execve(ex):
+    """Reconstruct argv command line from Linux auditd EXECVE dict (a0, a1, a2, ... or args/cmdline)."""
+    if not isinstance(ex, dict):
+        return ""
+    if ex.get("cmdline"):
+        return _decode_audit_hex(ex["cmdline"])
+    if isinstance(ex.get("args"), list) and ex["args"]:
+        return " ".join(_decode_audit_hex(x) for x in ex["args"] if x is not None)
+    indexed = []
+    for k, v in ex.items():
+        if re.fullmatch(r"a\d+", str(k)):
+            indexed.append((int(str(k)[1:]), _decode_audit_hex(v)))
+    if indexed:
+        indexed.sort(key=lambda kv: kv[0])
+        return " ".join(v for _, v in indexed if v)
+    return ""
+
+
+def _interpret_json_event(s, host="", headline=""):
+    """Interpret structured JSON logs (Linux auditd JSON, Cloud API cloud audit/cloud audit JSON, generic JSON, even if truncated)
+    into a concise human-readable 1-liner + canonical field chips instead of dumping raw JSON."""
+    idx = s.find("{")
+    if idx < 0:
+        return None
+    blob = s[idx:]
+    obj = None
+    try:
+        parsed = json.loads(blob)
+        if isinstance(parsed, dict):
+            obj = parsed
+    except ValueError:
+        obj = None
+
+    # 1. Linux auditd JSON (complete or truncated: {"ID":..., "SYSCALL":{...}, "EXECVE":{...}, "PROCTITLE":{...}})
+    is_audit = (isinstance(obj, dict) and any(k in obj for k in ("SYSCALL", "EXECVE", "PROCTITLE", "CWD"))) or (
+        obj is None and ('"SYSCALL"' in blob or '"EXECVE"' in blob or '"PROCTITLE"' in blob)
+    )
+    if is_audit:
+        fields = {}
+        sc = (obj.get("SYSCALL") if isinstance(obj, dict) and isinstance(obj.get("SYSCALL"), dict) else {}) or {}
+        ex = (obj.get("EXECVE") if isinstance(obj, dict) and isinstance(obj.get("EXECVE"), dict) else {}) or {}
+        pt = (obj.get("PROCTITLE") if isinstance(obj, dict) and isinstance(obj.get("PROCTITLE"), dict) else {}) or {}
+        cw = (obj.get("CWD") if isinstance(obj, dict) and isinstance(obj.get("CWD"), dict) else {}) or {}
+
+        def grab_raw(key):
+            m = re.search(rf'"{key}"\s*:\s*"?([^",}}\]]+)"?', blob)
+            return m.group(1).strip() if m else ""
+
+        sc_num = str(sc.get("syscall") or grab_raw("syscall") or "")
+        sc_name = _LINUX_SYSCALLS.get(sc_num, f"syscall {sc_num}" if sc_num else "syscall")
+        exe = str(sc.get("exe") or grab_raw("exe") or "").strip("\"'")
+        comm = str(sc.get("comm") or grab_raw("comm") or "").strip("\"'")
+        cmd = _audit_cmd_from_execve(ex)
+        if not cmd and pt.get("proctitle"):
+            cmd = _decode_audit_hex(pt["proctitle"])
+        if not cmd and obj is None:
+            a_hits = sorted(((int(m.group(1)), _decode_audit_hex(m.group(2)))
+                             for m in re.finditer(r'"a(\d+)"\s*:\s*"([^"]*)"', blob)), key=lambda kv: kv[0])
+            if a_hits:
+                cmd = " ".join(v for _, v in a_hits if v)
+            elif grab_raw("proctitle"):
+                cmd = _decode_audit_hex(grab_raw("proctitle"))
+        uid = str(sc.get("uid") if sc.get("uid") is not None else grab_raw("uid"))
+        auid = str(sc.get("auid") if sc.get("auid") is not None else grab_raw("auid"))
+        pid = str(sc.get("pid") if sc.get("pid") is not None else grab_raw("pid"))
+        ppid = str(sc.get("ppid") if sc.get("ppid") is not None else grab_raw("ppid"))
+        cwd = str(cw.get("cwd") or grab_raw("cwd") or "").strip("\"'")
+        ok = str(sc.get("success") or grab_raw("success") or "")
+
+        is_exec = sc_name in ("execve", "execveat") or bool(cmd)
+        title = f"Process executed ({sc_name})" if is_exec else f"Linux audit ({sc_name})"
+        parts = [title]
+        if cmd:
+            parts.append(f"{cmd[:150]}{'…' if len(cmd) > 150 else ''}")
+        elif exe:
+            parts.append(exe)
+        elif comm:
+            parts.append(comm)
+        if exe and (not cmd or _short_proc(exe) not in cmd[:40]):
+            parts.append(f"exe={_short_proc(exe)}")
+        if uid or auid:
+            u_txt = f"uid={uid}" if uid else ""
+            if auid and auid not in ("4294967295", "-1", uid):
+                u_txt = f"{u_txt} (auid={auid})".strip()
+            if u_txt:
+                parts.append(u_txt)
+        if cwd:
+            parts.append(f"cwd={cwd[:60]}")
+        for k, v in (("syscall", sc_name), ("exe", exe[:90]), ("comm", comm[:60]), ("uid", uid),
+                     ("auid", "" if auid in ("4294967295", "-1") else auid), ("pid", pid), ("ppid", ppid),
+                     ("cwd", cwd[:80]), ("success", ok)):
+            if v:
+                fields[k] = v
+        return " · ".join(parts), fields
+
+    if not isinstance(obj, dict):
+        return None
+
+    # 2. Cloud API cloud audit / Cloud API cloud audit (OCSF / cloud audit) JSON
+    ev_name = obj.get("eventName") or (obj.get("api") or {}).get("operation") if isinstance(obj.get("api"), dict) else obj.get("eventName")
+    if ev_name or obj.get("eventSource") or obj.get("userIdentity"):
+        fields = {}
+        ev_src = str(obj.get("eventSource") or ((obj.get("api") or {}).get("service") or {}).get("name") or "")
+        ui = obj.get("userIdentity") if isinstance(obj.get("userIdentity"), dict) else {}
+        actor = obj.get("actor") if isinstance(obj.get("actor"), dict) else {}
+        actor_u = actor.get("user") if isinstance(actor.get("user"), dict) else {}
+        user = str(ui.get("userName") or actor_u.get("name") or ui.get("arn") or ui.get("principalId") or "").strip()
+        if user.startswith("arn:") and "/" in user:
+            user = user.rsplit("/", 1)[-1]
+        src_ep = obj.get("src_endpoint") if isinstance(obj.get("src_endpoint"), dict) else {}
+        src_ip = str(obj.get("sourceIPAddress") or src_ep.get("ip") or "").strip()
+        region = str(obj.get("cloudRegion") or ((obj.get("cloud") or {}).get("region") if isinstance(obj.get("cloud"), dict) else "") or "").strip()
+        err = str(obj.get("errorCode") or obj.get("status_code") or "").strip()
+        parts = [f"Cloud API {ev_name}" + (f" ({ev_src.replace('.cloud.example', '')})" if ev_src else "")]
+        if user:
+            parts.append(f"user {user[:70]}")
+        if src_ip:
+            parts.append(f"from {src_ip}")
+        if region:
+            parts.append(region)
+        if err:
+            parts.append(f"error={err}")
+        for k, v in (("event", str(ev_name or "")), ("service", ev_src.replace(".cloud.example", "")),
+                     ("user", user[:80]), ("src_ip", src_ip), ("region", region), ("error", err[:60])):
+            if v:
+                fields[k] = v
+        return " · ".join(parts), fields
+
+    # 3. Generic JSON log: extract semantic keys instead of dumping raw JSON braces
+    flat = {}
+    for k, v in obj.items():
+        if isinstance(v, (str, int, float, bool)) and str(v).strip():
+            flat[str(k).lower()] = str(v).strip()
+        elif isinstance(v, dict):
+            for sk, sv in v.items():
+                if isinstance(sv, (str, int, float, bool)) and str(sv).strip():
+                    flat.setdefault(str(sk).lower(), str(sv).strip())
+    pick = lambda *ks: next((flat[k] for k in ks if flat.get(k)), "")
+    cmd = pick("command", "cmd", "cmdline", "command_line", "commandline", "exe")
+    msg = pick("message", "msg", "summary", "description", "detail")
+    act = pick("action", "event", "operation", "event_type", "eventname", "type", "method")
+    uri = pick("uri", "url", "path", "endpoint", "target")
+    user = pick("user", "username", "user_name", "account", "actor", "principal")
+    ip = pick("src_ip", "client_ip", "remote_addr", "source_ip", "ip")
+    status = pick("status", "status_code", "http_status", "result", "level", "severity")
+    parts, fields = [], {}
+    if act and uri:
+        parts.append(f"{act} {uri[:110]}")
+    elif act:
+        parts.append(act[:80])
+    elif headline:
+        parts.append(headline)
+    if cmd:
+        parts.append(f"cmd: {cmd[:130]}{'…' if len(cmd) > 130 else ''}")
+    elif msg:
+        parts.append(f"{msg[:130]}{'…' if len(msg) > 130 else ''}")
+    if user:
+        parts.append(f"user {user[:60]}")
+    if ip:
+        parts.append(f"from {ip}")
+    if status:
+        parts.append(f"status={status[:30]}")
+    for k, v in (("action", act), ("command", cmd[:90]), ("uri", uri[:90]), ("user", user[:70]),
+                 ("src_ip", ip), ("status", status[:30])):
+        if v:
+            fields[k] = v
+    if parts:
+        return " · ".join(parts), fields
+    return None
+
+
 def _interpret_event(raw, host="", headline=""):
     """Turn a raw log record into a human-readable 1-line interpreted summary plus top canonical fields,
-    using voyager.families so analysts never have to decipher raw XmlWinEventLog/JSON headers first."""
+    using voyager.families and structured JSON interpreters so analysts never have to decipher raw XML/JSON first."""
     from voyager import families
     s = str(raw or "").strip()
     if not s:
         return str(headline or ""), {}
+    if "{" in s:
+        jres = _interpret_json_event(s, host=host, headline=headline)
+        if jres is not None:
+            return jres
     try:
         fam, got = families.read({"_raw": s})
     except Exception:
@@ -481,9 +677,27 @@ def _structured_actions(model):
     return out
 
 
+def _short_list(items, limit=3):
+    items = [str(x) for x in (items or ()) if x]
+    if not items:
+        return ""
+    head = ", ".join(items[:limit])
+    return f"{head} (+{len(items) - limit} more)" if len(items) > limit else head
+
+
+def _fmt_utc_short(t):
+    if t is None:
+        return ""
+    from voyager.analyzers.anomalies.report import utc
+    return str(utc(t))[:16] + " UTC"
+
+
 def _structured_answers(res, model, ep):
-    """Structured Forest-level executive answers (How it started, Commands, Credentials, Logons, Exfil, IDS)."""
+    """Structured Forest-level executive answers (How it started, Commands, Credentials, Logons, Exfil, IDS):
+    carries both the legacy plain-text summary (`text`) and scannable card fields (`headline`, `metrics`, `bullets`,
+    `episodes`, `extra_episodes`) so analysts never face walls of FQDNs or 20-ID lists."""
     from voyager.analyzers import incident as inc
+    from voyager.analyzers.incident import creds as cr
     steps = model["steps"]
     lg = res.get("logons")
     ids = [x for x in steps if x["f"]["rule"] == "ids.alert"]
@@ -510,12 +724,140 @@ def _structured_answers(res, model, ep):
         "Not seen": "muted",
         "Result": "muted",
     }
+
+    def build_card(label, text):
+        if label == "How it started":
+            s = ep.get("start")
+            if s is None:
+                rest = [e for e in ep["all"] if e["t"] is not None and e["state"] != "base"] or \
+                    [e for e in ep["all"] if e["t"] is not None]
+                if not rest:
+                    return {"headline": "Initial access not established", "metrics": [], "bullets": [{"k": "Status", "v": "No timestamped episodes"}]}
+                r0 = rest[0]
+                return {
+                    "headline": f"Earliest signal: {r0['n']} — {_ep_headline(r0, res)}",
+                    "metrics": [_fmt_utc_short(r0["t"]), "Unlinked", r0.get("source") or ""],
+                    "bullets": [{"k": "Initial access", "v": "Not established — no episodes share a linking entity"}],
+                }
+            after = [e for e in ep["groups"][0] if e is not s and e["t"] is not None and e["t"] >= s["t"]]
+            entry = next((x for x in ([s["obj"]] if s["kind"] == "detection" else []) + s["inside"]
+                          if inc.phase_of(x["f"]) in inc.ENTRY), None)
+            metrics = [x for x in (_fmt_utc_short(s["t"]), s.get("source") or "") if x]
+            bullets = []
+            if entry is not None:
+                metrics.append(f"Probable entry · +{len(after)} follow-up")
+                if entry is not s["obj"]:
+                    bullets.append({"k": "Entry detection", "v": f"{inc.mask(entry['f']['title'])} at {_fmt_utc_short(entry['f']['t0'])}"})
+            else:
+                metrics.append("Initial access: Not established")
+                bullets.append({"k": "Initial access", "v": f"No prior attack detection links into {s['n']}"})
+            drvs = [s["ents"][k] for k in sorted(s.get("drivers") or ()) if k in s.get("ents", {})]
+            if not drvs:
+                drvs = [v for k, v in sorted(s.get("ents", {}).items()) if k in s.get("linkable", ())]
+            if drvs:
+                bullets.append({"k": f"Key drivers ({len(drvs)})", "v": _short_list(drvs, 3)})
+            extra = [e["n"] for e in (ep.get("threads") or ())]
+            if extra:
+                metrics.append(f"{len(extra)} other chain(s)")
+            return {
+                "headline": f"First signal: {s['n']} — {_ep_headline(s, res)}",
+                "metrics": metrics,
+                "bullets": bullets,
+                "extra_episodes": extra,
+            }
+
+        if label == "Commands" and cmds:
+            hosts = sorted({h for s in cmds for h in s["hosts"]})
+            titles = ", ".join(dict.fromkeys(s["f"]["title"] for s in cmds))
+            t0, t1 = inc._span(cmds)
+            by_ch = {"run": [], "req": [], "log": []}
+            for s in cmds:
+                for g in s["patterns"]:
+                    w = g.get("where") or ""
+                    ch = "run" if w == "run as a process" else ("req" if w.startswith(("in ", "outside ")) else "log")
+                    by_ch[ch].append(g)
+            metrics, bullets = [], []
+            for ch, lbl in (("run", "Executed"), ("req", "In HTTP requests"), ("log", "In logs")):
+                gs = by_ch[ch]
+                if not gs:
+                    continue
+                tot = sum(g["count"] for g in gs)
+                metrics.append(f"{tot:,} {lbl.lower()}")
+                top = max(gs, key=lambda g: g["count"])
+                pat = top["items"][0][0] if top.get("distinct", len(top["items"])) == 1 else top["pattern"]
+                pat_s = pat if len(pat) <= 95 else (pat[:94] + "…")
+                more = f" (+{len(gs) - 1} other patterns)" if len(gs) > 1 else ""
+                where_s = f" [{top['where']}]" if ch == "req" and top.get("where") else ""
+                bullets.append({"k": f"{lbl} ({tot:,})", "v": f"{pat_s}{where_s}{more}"})
+            if t0 is not None:
+                metrics.append(_fmt_utc_short(t0)[:10] + (f" → {_fmt_utc_short(t1)[:10]}" if t1 and _fmt_utc_short(t1)[:10] != _fmt_utc_short(t0)[:10] else ""))
+            if hosts:
+                bullets.append({"k": f"Hosts ({len(hosts)})", "v": _short_list(hosts, 3)})
+            scope = f"on {hosts[0]}" if len(hosts) == 1 else (f"across {len(hosts)} hosts" if hosts else "")
+            return {"headline": f"{titles} {scope}".strip(), "metrics": metrics, "bullets": bullets}
+
+        if label == "Credentials in clear" and creds:
+            rows = model.get("creds") or []
+            clear_rows = [r for r in rows if r["verdict"] == cr.CLEAR]
+            non_clear = {}
+            for r in rows:
+                if r["verdict"] != cr.CLEAR:
+                    non_clear[r["verdict"]] = non_clear.get(r["verdict"], 0) + 1
+            hosts = sorted({h for r in clear_rows for h in r["hosts"]}) or sorted({h for s in creds for h in s["hosts"]})
+            accts = list(dict.fromkeys(r["account"] for r in clear_rows if r.get("account")))
+            metrics = [f"{len(clear_rows)} in clear"]
+            for v, n in sorted(non_clear.items(), key=lambda kv: -kv[1])[:3]:
+                metrics.append(f"{n} {v}")
+            bullets = []
+            if accts:
+                bullets.append({"k": f"Accounts ({len(accts)})", "v": _short_list(accts, 4)})
+            if hosts:
+                bullets.append({"k": f"Hosts ({len(hosts)})", "v": _short_list(hosts, 3)})
+            t0, _ = inc._span(creds)
+            if t0 is not None:
+                bullets.append({"k": "First seen", "v": _fmt_utc_short(t0)})
+            return {"headline": f"{len(clear_rows)} clear credential(s) disclosed", "metrics": metrics, "bullets": bullets}
+
+        if label == "Logons" and lg and lg["analysis"]["logons"]:
+            an = lg["analysis"]
+            tot = an["logons"]
+            ok = (an.get("totals") or {}).get("success", 0)
+            fail = max(0, tot - ok)
+            locked = [a["account"] for a in (an.get("accounts") or []) if a.get("locked")]
+            metrics = [f"{tot:,} total", f"{ok:,} OK", f"{fail:,} failed"]
+            if locked:
+                metrics.append(f"{len(locked)} locked")
+            bullets = [{"k": "Summary", "v": text[:220] + ("…" if len(text) > 220 else "")}]
+            if locked:
+                bullets.append({"k": "Locked accounts", "v": _short_list(locked, 4)})
+            return {"headline": f"{tot:,} authentication events ({fail:,} failed)", "metrics": metrics, "bullets": bullets}
+
+        if label == "IDS alerts" and ids:
+            sigs = {}
+            for x in ids:
+                for sig, c in x["sigs"].items():
+                    sigs[sig] = sigs.get(sig, 0) + c
+            ranked = sorted(sigs.items(), key=lambda kv: -kv[1])
+            tot = sum(sigs.values())
+            bullets = [{"k": f"{c:,}x", "v": sig} for sig, c in ranked[:4]]
+            if len(ranked) > 4:
+                bullets.append({"k": "More", "v": f"+{len(ranked) - 4} other signatures"})
+            return {"headline": f"{tot:,} IDS alert(s) across {len(ranked)} signature(s)",
+                    "metrics": [f"{tot:,} alerts", f"{len(ranked)} signatures"], "bullets": bullets}
+
+        return {"headline": "", "metrics": [], "bullets": []}
+
     out = []
     for label, text in inc.summary(res, model):
+        card = build_card(label, text)
         out.append({
             "key": label.lower().replace(" ", "_"),
             "label": label,
             "text": text,
+            "headline": card.get("headline") or "",
+            "metrics": card.get("metrics") or [],
+            "bullets": card.get("bullets") or [],
+            "extra_episodes": card.get("extra_episodes") or [],
             "episodes": ep_map.get(label, []),
             "sev": sev_map.get(label, "info"),
         })

@@ -548,18 +548,23 @@ body:has(#ws) .container, body:has(#ws) main { max-width: none !important; margi
 .dk-pill:hover { color: var(--ws-text); border-color: var(--ws-border-hi); }
 .dk-pill.on { background: rgba(34, 211, 238, .15); color: var(--ws-accent); border-color: var(--ws-accent); }
 
-.dk-grid-ans { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 8px; margin-bottom: 12px; }
+.dk-grid-ans { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 8px; margin-bottom: 12px; }
 .dk-ans {
   background: var(--ws-elev);
   border: 1px solid var(--ws-border);
   border-left: 3px solid var(--ws-accent);
   border-radius: 7px;
-  padding: 8px 10px;
+  padding: 9px 11px;
 }
 .dk-ans.sev-high { border-left-color: var(--ws-high); }
 .dk-ans.sev-warn { border-left-color: var(--ws-med); }
 .dk-ans.sev-muted { border-left-color: var(--ws-dim); }
-.dk-ans-lbl { font-size: 10.5px; font-weight: 700; text-transform: uppercase; letter-spacing: .5px; color: var(--ws-muted); margin-bottom: 3px; }
+.dk-ans-lbl { font-size: 10.5px; font-weight: 700; text-transform: uppercase; letter-spacing: .5px; color: var(--ws-muted); margin-bottom: 4px; }
+.dk-ans-head { font-size: 12.5px; font-weight: 600; color: var(--ws-text); line-height: 1.35; margin-bottom: 5px; }
+.dk-ans-metrics { display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 6px; }
+.dk-ans-list { margin: 0; padding-left: 15px; font-size: 11.5px; color: #cbd5e1; line-height: 1.5; }
+.dk-ans-list li { margin-bottom: 2px; word-break: break-word; }
+.dk-ans-list b { color: var(--ws-text); font-weight: 600; }
 .dk-ans-txt { font-size: 12px; line-height: 1.45; color: var(--ws-text); }
 
 .dk-card {

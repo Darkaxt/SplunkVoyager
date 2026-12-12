@@ -1,5 +1,13 @@
 # Release notes
 
+## Release 18.13 (2026-12-13): scannable structured executive summary cards & Linux auditd / cloud audit / JSON event interpreter
+
+- **Replaced walls of prose in Attack Chain & Overview Inspector with scannable structured cards:**
+  - `workspace._structured_answers()` and `workspace.js` now render **`How it started`**, **`Commands`**, **`Credentials in clear`**, **`Logons`**, and **`IDS alerts`** as crisp cards with a **1-line bold headline**, **metric pills** (e.g. `239 executed`, `34 in HTTP requests`, `117 in logs`), **short bullet lines** (capping hosts/drivers at 3 + `+N more`), and **clickable episode chips** (`+N more ▸` toggle instead of dumping 20+ `E#` IDs inline).
+- **Human-readable interpretation for Linux auditd JSON, Cloud API cloud audit/cloud audit JSON & generic JSON logs in Key Events:**
+  - Both backend `_interpret_event()` (`workspace.py`) and browser `clientInterpretEvent()` (`workspace.js`) now decode **Linux auditd JSON** (`SYSCALL`/`EXECVE`/hex `PROCTITLE`/`CWD`, mapping syscall numbers such as `59` → `execve`, reconstructing `a0..aN` into the actual command line, and surfacing `exe`, `uid`, `auid`, `pid`, `ppid`, `cwd` chips — even when truncated), **Cloud API cloud audit / cloud audit JSON**, and **generic structured JSON logs** instead of dumping raw `{"ID":...,"SYSCALL":...` into the event summary.
+  - Bumped `REPORT_VERSION = 30` so existing investigations automatically rebuild with structured cards and interpreted JSON events.
+
 ## Release 18.12 (2026-12-12): reject ARN splits (`cld:iam::`), code subscripts (`os.environ[`), & signed-request `Credential=` headers
 
 - **Fixed three remaining false-positive credential extractions (issue #1):**

@@ -92,11 +92,110 @@
     "1": "Sysmon process created", "3": "Sysmon network connection",
   };
 
+  const LINUX_SYSCALLS = {
+    "2": "open", "42": "connect", "49": "bind", "56": "clone", "59": "execve", "62": "kill",
+    "82": "rename", "87": "unlink", "90": "chmod", "92": "chown", "101": "ptrace",
+    "257": "openat", "263": "unlinkat", "322": "execveat",
+  };
+
+  function decodeAuditHex(val) {
+    const s = String(val || "").trim().replace(/^["']|["']$/g, "");
+    if (s.length >= 4 && s.length % 2 === 0 && /^[0-9A-Fa-f]+$/.test(s)) {
+      try {
+        let out = "";
+        for (let i = 0; i < s.length; i += 2) {
+          const code = parseInt(s.slice(i, i + 2), 16);
+          out += code >= 32 && code < 127 ? String.fromCharCode(code) : " ";
+        }
+        const cleaned = out.replace(/\s+/g, " ").trim();
+        if (cleaned) return cleaned;
+      } catch (_) {}
+    }
+    return s;
+  }
+
   function clientInterpretEvent(raw, ep) {
     const s = String(raw || "").trim();
     if (!s) return { summary: (ep && (ep.summary || ep.headline)) || "", fields: {} };
     const fields = {};
     const grab = (rx) => { const m = rx.exec(s); return m ? m[1].trim() : ""; };
+
+    // Structured JSON logs (Linux auditd JSON, Cloud API cloud audit/cloud audit JSON, generic JSON — complete or truncated)
+    const jIdx = s.indexOf("{");
+    if (jIdx >= 0) {
+      const blob = s.slice(jIdx);
+      let obj = null;
+      try {
+        const p = JSON.parse(blob);
+        if (p && typeof p === "object" && !Array.isArray(p)) obj = p;
+      } catch (_) {}
+      const isAudit = (obj && (obj.SYSCALL || obj.EXECVE || obj.PROCTITLE || obj.CWD)) ||
+        (!obj && (blob.includes('"SYSCALL"') || blob.includes('"EXECVE"') || blob.includes('"PROCTITLE"')));
+      if (isAudit) {
+        const sc = (obj && typeof obj.SYSCALL === "object" && obj.SYSCALL) || {};
+        const ex = (obj && typeof obj.EXECVE === "object" && obj.EXECVE) || {};
+        const pt = (obj && typeof obj.PROCTITLE === "object" && obj.PROCTITLE) || {};
+        const cw = (obj && typeof obj.CWD === "object" && obj.CWD) || {};
+        const grabJson = (k) => { const m = new RegExp('"' + k + '"\\s*:\\s*"?([^",}\\]]+)"?').exec(blob); return m ? m[1].trim() : ""; };
+        const scNum = String(sc.syscall ?? grabJson("syscall") ?? "");
+        const scName = LINUX_SYSCALLS[scNum] || (scNum ? "syscall " + scNum : "syscall");
+        const exe = String(sc.exe || grabJson("exe") || "").replace(/^["']|["']$/g, "");
+        const comm = String(sc.comm || grabJson("comm") || "").replace(/^["']|["']$/g, "");
+        let cmd = "";
+        if (ex.cmdline) cmd = decodeAuditHex(ex.cmdline);
+        else if (Array.isArray(ex.args) && ex.args.length) cmd = ex.args.map(decodeAuditHex).join(" ");
+        else {
+          const aKeys = Object.keys(ex).filter((k) => /^a\d+$/.test(k)).sort((a, b) => Number(a.slice(1)) - Number(b.slice(1)));
+          if (aKeys.length) cmd = aKeys.map((k) => decodeAuditHex(ex[k])).filter(Boolean).join(" ");
+        }
+        if (!cmd && pt.proctitle) cmd = decodeAuditHex(pt.proctitle);
+        if (!cmd && !obj) {
+          const aHits = [];
+          const reA = /"a(\d+)"\s*:\s*"([^"]*)"/g;
+          let ma;
+          while ((ma = reA.exec(blob)) !== null) aHits.push([Number(ma[1]), decodeAuditHex(ma[2])]);
+          if (aHits.length) cmd = aHits.sort((x, y) => x[0] - y[0]).map((x) => x[1]).filter(Boolean).join(" ");
+          else if (grabJson("proctitle")) cmd = decodeAuditHex(grabJson("proctitle"));
+        }
+        const uid = String(sc.uid ?? grabJson("uid") ?? "");
+        const auid = String(sc.auid ?? grabJson("auid") ?? "");
+        const pid = String(sc.pid ?? grabJson("pid") ?? "");
+        const ppid = String(sc.ppid ?? grabJson("ppid") ?? "");
+        const cwd = String(cw.cwd || grabJson("cwd") || "").replace(/^["']|["']$/g, "");
+        const ok = String(sc.success ?? grabJson("success") ?? "");
+        const parts = [(scName === "execve" || scName === "execveat" || cmd) ? ("Process executed (" + scName + ")") : ("Linux audit (" + scName + ")")];
+        if (cmd) parts.push(trunc(cmd, 150));
+        else if (exe) parts.push(exe);
+        else if (comm) parts.push(comm);
+        if (exe && (!cmd || !cmd.slice(0, 40).includes(exe.split("/").pop()))) parts.push("exe=" + exe.split("/").pop());
+        if (uid || (auid && auid !== "4294967295" && auid !== "-1")) {
+          const uTxt = (uid ? "uid=" + uid : "") + (auid && auid !== "4294967295" && auid !== "-1" && auid !== uid ? " (auid=" + auid + ")" : "");
+          if (uTxt.trim()) parts.push(uTxt.trim());
+        }
+        if (cwd) parts.push("cwd=" + trunc(cwd, 60));
+        for (const [k, v] of [["syscall", scName], ["exe", trunc(exe, 90)], ["comm", comm], ["uid", uid],
+          ["auid", (auid === "4294967295" || auid === "-1") ? "" : auid], ["pid", pid], ["ppid", ppid], ["cwd", cwd], ["success", ok]]) {
+          if (v) fields[k] = v;
+        }
+        return { summary: parts.join(" · "), fields };
+      }
+      if (obj) {
+        const evName = obj.eventName || (obj.api && obj.api.operation) || "";
+        if (evName || obj.eventSource || obj.userIdentity) {
+          const evSrc = String(obj.eventSource || (obj.api && obj.api.service && obj.api.service.name) || "").replace(/\.cloud\.com$/, "");
+          const ui = obj.userIdentity || {};
+          let user = String(ui.userName || (obj.actor && obj.actor.user && obj.actor.user.name) || ui.arn || ui.principalId || "");
+          if (user.startsWith("arn:") && user.includes("/")) user = user.split("/").pop();
+          const srcIp = String(obj.sourceIPAddress || (obj.src_endpoint && obj.src_endpoint.ip) || "");
+          const region = String(obj.cloudRegion || (obj.cloud && obj.cloud.region) || "");
+          const parts = ["Cloud API " + evName + (evSrc ? " (" + evSrc + ")" : "")];
+          if (user) { fields.user = user; parts.push("user " + trunc(user, 70)); }
+          if (srcIp) { fields.src_ip = srcIp; parts.push("from " + srcIp); }
+          if (region) { fields.region = region; parts.push(region); }
+          return { summary: parts.join(" · "), fields };
+        }
+      }
+    }
 
     // Windows XmlWinEventLog / EventID key-value logs
     const eid = grab(/\b(?:EventID|EventCode)[="']+\s*(\d{1,5})\b/i);
@@ -2498,7 +2597,11 @@
         kpiCard(k.logons_total || 0, "Logon Events", ""));
       body.appendChild(grid);
 
-      if (snap.how_it_started) {
+      const startAns = (snap.answers || []).find((a) => a.key === "how_it_started");
+      if (startAns && (startAns.headline || (startAns.bullets || []).length)) {
+        body.appendChild(el("div", { class: "ins-sec", text: "How It Started" }));
+        body.appendChild(renderAnswerCard(startAns, true));
+      } else if (snap.how_it_started) {
         body.appendChild(el("div", { class: "ins-sec", text: "How It Started" }));
         body.appendChild(el("div", { class: "dk-ans-txt", text: snap.how_it_started }));
       }
@@ -2666,16 +2769,63 @@
     });
   }
 
+  function renderAnswerCard(a, compact) {
+    const card = el("div", { class: "dk-ans sev-" + (a.sev || "info") });
+    if (!compact) card.appendChild(el("div", { class: "dk-ans-lbl", text: a.label }));
+    const hasStruct = Boolean(a.headline || (a.metrics && a.metrics.length) || (a.bullets && a.bullets.length));
+    if (!hasStruct) {
+      card.appendChild(el("div", { class: "dk-ans-txt", text: a.text || "" }));
+      return card;
+    }
+    if (a.headline) card.appendChild(el("div", { class: "dk-ans-head", text: a.headline }));
+    if (a.metrics && a.metrics.length) {
+      const mBar = el("div", { class: "dk-ans-metrics" });
+      for (const m of a.metrics) mBar.appendChild(el("span", { class: "ev-chip", text: m }));
+      card.appendChild(mBar);
+    }
+    if (a.bullets && a.bullets.length) {
+      const ul = el("ul", { class: "dk-ans-list" });
+      for (const b of a.bullets) {
+        ul.appendChild(el("li", null,
+          b.k ? el("b", { text: b.k + ": " }) : null,
+          el("span", { text: b.v || "" })));
+      }
+      card.appendChild(ul);
+    }
+    const allEps = [...(a.episodes || []), ...(a.extra_episodes || [])];
+    if (allEps.length) {
+      const epBar = el("div", { class: "ev-chips", style: { marginTop: "6px" } });
+      const maxShow = compact ? 4 : 6;
+      const shown = allEps.slice(0, maxShow);
+      const rest = allEps.slice(maxShow);
+      const mkChip = (eid) => el("button", {
+        class: "ev-raw-btn", style: { marginTop: 0 }, text: eid,
+        title: "Jump to " + eid + " on the graph",
+        onclick: (ev) => { ev.stopPropagation(); selectEpisode(eid); },
+      });
+      for (const eid of shown) epBar.appendChild(mkChip(eid));
+      if (rest.length) {
+        const moreBtn = el("button", {
+          class: "ev-raw-btn", style: { marginTop: 0 }, text: "+" + rest.length + " more ▸",
+          onclick: (ev) => {
+            ev.stopPropagation();
+            moreBtn.remove();
+            for (const eid of rest) epBar.appendChild(mkChip(eid));
+          },
+        });
+        epBar.appendChild(moreBtn);
+      }
+      card.appendChild(epBar);
+    }
+    return card;
+  }
+
   function renderAttackChain(host) {
     const snap = S.snap;
     const answers = snap.answers || [];
     if (answers.length) {
       const g = el("div", { class: "dk-grid-ans" });
-      for (const a of answers) {
-        g.appendChild(el("div", { class: "dk-ans sev-" + (a.sev || "info") },
-          el("div", { class: "dk-ans-lbl", text: a.label }),
-          el("div", { class: "dk-ans-txt", text: a.text })));
-      }
+      for (const a of answers) g.appendChild(renderAnswerCard(a, false));
       host.appendChild(g);
     }
 
@@ -2749,10 +2899,10 @@
         for (const evRow of ep.events.slice(0, 60)) {
           const t = evRow[0], h = evRow[1], raw = evRow[2];
           let summary = evRow[3], fields = evRow[4];
-          if (!summary) {
+          if (!summary || (raw && summary.includes('{"'))) {
             const ci = clientInterpretEvent(raw, ep);
             summary = ci.summary;
-            fields = ci.fields;
+            fields = (fields && Object.keys(fields).length) ? fields : ci.fields;
           }
           const fieldTxt = fields ? Object.entries(fields).map(([k, v]) => k + "=" + v).join(" ") : "";
           const hay = (ep.id + " " + ep.source + " " + h + " " + ep.headline + " " + summary + " " + fieldTxt + " " + raw).toLowerCase();
