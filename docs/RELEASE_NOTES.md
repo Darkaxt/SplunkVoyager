@@ -1,5 +1,17 @@
 # Release notes
 
+## Release 18.0 (2026-12-12): severity-colored event links, User ↔ Password hard links & pure entity graph
+
+- **Detected events are now severity-colored links between affected entities (not extra graph nodes):**
+  - The Maltego canvas now shows **only concrete entities as nodes** (Key Entities, affected IPs, Accounts, Hosts, Domains, URLs, and Credentials; Log Sources appear only when they are a direct anomaly endpoint, or on demand via `⧩ Filters → Show all log-source links`). Abstract `E#` episode and `H#` HTTP cluster nodes are gone.
+  - **Every detection, HTTP payload attack, exfiltration, credential disclosure, notable logon, and behavior change is rendered as a directed link** between its affected entities, **colored by severity** (Red = High, Amber = Medium, Slate = Low) with crisp horizontal pill labels directly on the canvas so no mental map is required.
+  - **Curved parallel arcs & smart bundling:** Multiple distinct events between the same pair of entities fan out into smooth curved Bezier arcs (up to 3 separated arcs; bundled beyond 3 with full sub-link drilldown).
+- **Hard User ↔ Password identity link (`🔑 password (K#)`):**
+  - Accounts and their disclosed passwords are now connected by a thick, glowing **luminous violet hard identity link** (`Account ══[🔑 password (K#)]══▶ Password`), pointing straight to the mapped password key entity if it was expanded in Splunk (or to the masked `K#` credential node otherwise, keeping unmapped secrets isolated).
+- **Clickable links + Link Context Inspector & Timeline Sync:**
+  - Click any colored link (or its label pill) to inspect its `From ──▶ To` entity flow, severity, event count, log sources, linked Episodes (with one-click **`⊘ Baseline`** and **`⏱ Zoom Timeline`**), **Interpreted Events** (with collapsible raw logs), and **Decoded HTTP Payloads** in the Right Context Inspector.
+  - Clicking an episode on the Timeline, Attack Chain, or Key Events highlights and pans directly to its corresponding link(s) on the graph.
+
 ## Release 17.2 (2026-12-12): header version/timestamp badge & prevent duplicate Incident report jobs
 
 - **Running version & last-updated timestamp in the app header:** Every page now displays a compact badge next to `splunk>voyager` (e.g. `v17.2 · <sha> · YYYY-MM-DD HH:MM`, plus `↑N` when updates are waiting) linking straight to Settings, so you can verify at a glance which exact release is running.

@@ -71,7 +71,7 @@ RULE_PHASE = {"web.sqli": "access", "web.traversal": "access", "web.xss": "acces
 ENTRY = ("probing", "valid", "access", "execution", "persistence")
 # the report's format: raised when a release changes what the report says, so opening an investigation writes its
 # report again once (L6); not the app version, so an unrelated update rewrites nothing
-REPORT_VERSION = 21                       # Release 17.1: interpreted log events, scalable 1000+ node graph/timeline, reject auth-scheme/pipe/dictionary-word credential false positives
+REPORT_VERSION = 22                       # Release 18.0: entity-to-entity severity-colored event links, User<->Password hard links, clickable edge inspector
 SEV_ORDER = {"high": 0, "medium": 1, "low": 2}
 
 _KEY = re.compile(r"(-----BEGIN [A-Z ]*PRIVATE KEY-{0,5})(.*?)(-----END [A-Z ]*PRIVATE KEY-----|$)", re.S)
@@ -1449,10 +1449,10 @@ def export_page(title, body, marked, snap=None, creds=None):
     <button id="ws-zoom-in" class="ws-ico" title="Zoom in">+</button>
     <button id="ws-fit" class="ws-ico" title="Fit graph to view">⊡</button>
     <select id="ws-layout" class="ws-sel" title="Graph layout preset">
-      <option value="sources" selected>Log Source Hub</option>
-      <option value="force">Force-directed</option>
+      <option value="force" selected>Force-directed</option>
       <option value="flow">Attack Flow (Layered)</option>
       <option value="concentric">Concentric (by degree)</option>
+      <option value="sources">Log Source Hub</option>
       <option value="types">By Entity Type</option>
     </select>
     <button id="ws-relayout" class="ws-ico" title="Re-run layout">↻</button>

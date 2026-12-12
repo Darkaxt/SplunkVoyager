@@ -148,6 +148,38 @@ class StoreTest(unittest.TestCase):
         self.assertTrue(isinstance(first_ev[3], str) and first_ev[3])
         self.assertIsInstance(first_ev[4], dict)
 
+    def test_semantic_relations_and_user_password_hard_links(self):
+        rels = self.snap.get("relations") or []
+        self.assertTrue(rels)
+        # Direct entity-to-entity links carry severity, episodes & sources (no E#/H# abstract node endpoints)
+        for r in rels:
+            self.assertIn(r["sev"], ("high", "medium", "low"))
+            self.assertNotIn(r["from_typ"], ("episode", "http"))
+            self.assertNotIn(r["to_typ"], ("episode", "http"))
+        # Exfil / detection / credential links present directly between concrete entities
+        self.assertTrue(any(r["cat"] in ("detection", "exfil", "http") and r["sev"] == "high" for r in rels))
+        self.assertTrue(any(r["cat"] == "cred" and r["to_typ"] == "cred" for r in rels))
+        # Unmapped clear-text secret NEVER leaks into snap["relations"]
+        self.assertNotIn(SECRET, json.dumps(rels))
+        # User <-> Password hard identity link (both unmapped K# and mapped cred_key)
+        from voyager.analyzers.incident import creds as cr
+        sample_creds = [{
+            "n": "K1", "value": "S3cr3t!Pass99", "verdict": cr.CLEAR, "account": "jdoe",
+            "hosts": {"web-01"}, "sources": ["app · access"], "events": 3, "t0": 100, "t1": 200,
+            "steps": [{"n": "E4"}],
+        }]
+        r_unmapped = workspace._build_relations([], sample_creds, {}, [], {}, ["web-01"])
+        hard_un = [r for r in r_unmapped if r["hard"] and r["cat"] == "user_cred"]
+        self.assertEqual(len(hard_un), 1)
+        self.assertEqual((hard_un[0]["from_val"], hard_un[0]["to_typ"], hard_un[0]["to_val"]), ("jdoe", "cred", "K1"))
+        self.assertEqual(hard_un[0]["episodes"], ["E4"])
+        r_mapped = workspace._build_relations([], sample_creds, {"s3cr3t!pass99": "S3cr3t!Pass99"}, [], {},
+                                              ["web-01", "S3cr3t!Pass99"])
+        hard_mp = [r for r in r_mapped if r["hard"] and r["cat"] == "user_cred"]
+        self.assertEqual(len(hard_mp), 1)
+        self.assertEqual((hard_mp[0]["from_val"], hard_mp[0]["to_typ"], hard_mp[0]["to_val"]),
+                         ("jdoe", "cred_key", "S3cr3t!Pass99"))
+
     def test_a_mark_as_baseline_is_kept_across_analyses_and_reversible(self):
         key = self.eps["E10"]["key"]
         self.assertFalse(self.eps["E10"]["marked"])

@@ -190,7 +190,18 @@
   const META = JSON.parse(($("#ws-data") || { textContent: "{}" }).textContent || "{}");
   const OFFLINE = Boolean(META.offline);
   const SLUG = META.slug || "";
-  const STORAGE_KEY = "voyager-ws-pos-" + (SLUG || META.name || "offline");
+  const STORAGE_KEY = "voyager-ws-pos-v2-" + (SLUG || META.name || "offline");
+
+  const CAT_LABELS = {
+    user_cred: "Hard User ↔ Password",
+    http: "HTTP Payload Attacks",
+    detection: "Detections",
+    exfil: "Exfiltration / C2",
+    cred: "Credential Disclosures",
+    logon: "Notable Logons",
+    change: "Behavior Changes",
+    source: "Log Source Links",
+  };
 
   const S = {
     snap: null,
@@ -198,22 +209,30 @@
     nodes: [],
     nodeMap: new Map(),
     edges: [],
+    edgeMap: new Map(),
+    epMap: new Map(),
     adj: new Map(),
     pos: new Map(),
     pinned: new Set(),
     hidden: new Set(),
     selected: new Set(),
     primaryId: null,
+    selectedEdgeId: null,
+    selectedEpId: null,
     hoverId: null,
-    layout: "sources",
+    hoverEdgeId: null,
+    renderedEdges: [],
+    layout: "force",
     focusMode: 0, // 0=off, 1=1-hop, 2=2-hop
     showBase: false,
     showAllNodes: false,
+    showLogSourceEdges: false,
     chainOnly: false,
     expandedNodes: new Set(),
     foldedCount: 0,
     search: "",
-    layers: { key: true, source: true, entity: true, episode: true, cred: true, http: true },
+    layers: { key: true, entity: true, cred: true, source: true },
+    cats: { user_cred: true, http: true, detection: true, exfil: true, cred: true, logon: true, change: true, source: true },
     sevs: { high: true, medium: true, low: true },
     showEdgeLabels: true,
     fadeUnselected: true,
@@ -338,13 +357,84 @@
     return Array.from(by.values());
   }
 
+  // ── Semantic Relation Synthesizer (backward-compat fallback for pre-v22 snapshots) ──
+  function synthRelations(snap) {
+    if (Array.isArray(snap.relations) && snap.relations.length) return snap.relations;
+    const rels = [];
+    const keys = snap.keys || [];
+    let idx = 1;
+    const pushRel = (ft, fv, tt, tv, label, cat, sev, opts) => {
+      if (!fv || !tv || String(fv).toLowerCase() === String(tv).toLowerCase()) return;
+      rels.push({
+        id: "SR" + (idx++),
+        from_typ: ft, from_val: String(fv), to_typ: tt, to_val: String(tv),
+        label: String(label || cat), cat, sev: sev || "low",
+        hard: Boolean(opts && opts.hard),
+        relevant: opts && opts.relevant !== undefined ? Boolean(opts.relevant) : true,
+        episodes: (opts && opts.episodes) || [],
+        sources: (opts && opts.sources) || [],
+        count: (opts && opts.count) || 1,
+        t0: (opts && opts.t0) ?? null,
+        t1: (opts && opts.t1) ?? null,
+        summary: (opts && opts.summary) || "",
+      });
+    };
+
+    for (const c of snap.cred_nodes || []) {
+      const isClear = c.verdict === "in clear" || c.verdict === "clear";
+      if (c.account && c.account !== "not named") {
+        pushRel("account", c.account, "cred", c.ref, "password (" + c.ref + ")", "user_cred",
+          isClear ? "high" : "low", { hard: true, relevant: isClear, episodes: c.episodes, sources: c.sources, count: c.events, t0: c.t0, t1: c.t1 });
+      }
+      for (const h of c.hosts || []) {
+        pushRel("host", h, "cred", c.ref, isClear ? "Credential in clear" : ("Credential (" + c.verdict + ")"), "cred",
+          isClear ? "high" : "low", { relevant: isClear, episodes: c.episodes, sources: c.sources, count: c.events, t0: c.t0, t1: c.t1 });
+      }
+    }
+    for (const it of ((snap.http_analysis || {}).items || [])) {
+      const lbl = (it.category_label || it.category || "HTTP attack") + " (" + (it.stage || "probing") + ")";
+      const relFlag = it.stage !== "probing";
+      if (it.site && it.site !== "(unknown host)") {
+        const ips = (it.source_ips || []).length ? it.source_ips : keys.slice(0, 1);
+        for (const ip of ips.slice(0, 4)) {
+          pushRel("ip", ip, "host", it.site, lbl, "http", it.sev || "medium",
+            { relevant: relFlag, episodes: it.episodes || [], sources: it.log_sources || [it.log_source].filter(Boolean), count: it.requests, t0: it.t0, t1: it.t1, summary: it.summary });
+        }
+      }
+    }
+    for (const ep of snap.episodes || []) {
+      const isBase = ep.state === "base" || ep.marked;
+      const isRel = !isBase && (ep.state === "chain" || (ep.group !== null && ep.group !== undefined) || ep.sev === "high" || (ep.creds && ep.creds.length > 0));
+      const lbl = (ep.detections && ep.detections[0]) || ep.headline || ep.what || "Activity";
+      const epKeys = ep.key_entities || keys.slice(0, 1);
+      const hosts = ep.hosts || [];
+      let emitted = 0;
+      for (const k of epKeys.slice(0, 2)) {
+        for (const h of hosts.slice(0, 3)) {
+          pushRel("keyword", k, "host", h, lbl, ep.kind === "change" ? "change" : "detection", ep.sev,
+            { relevant: isRel, episodes: [ep.id], sources: ep.source ? [ep.source] : [], count: ep.count, t0: ep.t, t1: ep.t1, summary: ep.summary });
+          emitted++;
+        }
+      }
+      if (!emitted && ep.source && epKeys[0]) {
+        pushRel("keyword", epKeys[0], "source", ep.source, lbl, ep.kind === "change" ? "change" : "detection", ep.sev,
+          { relevant: isRel, episodes: [ep.id], sources: [ep.source], count: ep.count, t0: ep.t, t1: ep.t1, summary: ep.summary });
+      }
+    }
+    return rels;
+  }
+
   function buildGraph() {
     const snap = S.snap;
     if (!snap) return;
     const nodes = [];
     const nodeMap = new Map();
     const edges = [];
-    const edgeSeen = new Set();
+    const edgeMap = new Map();
+    const epMap = new Map();
+    const sevRank = { high: 0, medium: 1, low: 2 };
+
+    for (const ep of snap.episodes || []) epMap.set(ep.id, ep);
 
     const addNode = (n) => {
       if (nodeMap.has(n.id)) return nodeMap.get(n.id);
@@ -354,256 +444,206 @@
       return n;
     };
 
-    const addEdge = (from, to, rel, label, kind, sev) => {
-      if (!from || !to || from === to || !nodeMap.has(from) || !nodeMap.has(to)) return;
-      const key = from + "->" + to + "|" + rel;
-      if (edgeSeen.has(key)) return;
-      edgeSeen.add(key);
-      edges.push({ id: key, from, to, rel, label: label || rel, kind: kind || "rel", sev: sev || "low" });
-      nodeMap.get(from).deg += 1;
-      nodeMap.get(to).deg += 1;
+    // Index existing snapshot entities, credentials & log sources
+    const entMetaByLow = new Map();
+    const keyIdOf = new Map();
+    const entIdByLow = new Map();
+    const srcMetaByName = new Map();
+    const credMetaByRef = new Map();
+
+    for (const src of synthSources(snap)) srcMetaByName.set(src.name, src);
+    for (const c of snap.cred_nodes || []) credMetaByRef.set(c.ref, c);
+
+    // 1. Mapped Key Entities (always concrete nodes)
+    for (const ent of snap.entities || []) {
+      const low = String(ent.value || "").toLowerCase();
+      if (!low) continue;
+      if (!entMetaByLow.has(low) || ent.key) entMetaByLow.set(low, ent);
+      if (ent.key) {
+        const id = "key:" + low;
+        const subKind = ent.kind || ent.typ || "keyword";
+        const isCredKey = subKind === "cred";
+        addNode({
+          id,
+          layer: "key",
+          kind: subKind,
+          icon: subKind,
+          label: ent.value,
+          sublabel: isCredKey ? "Key · Password" : ("Key · " + subKind),
+          color: isCredKey ? "#c084fc" : TYPE_COLOR.key,
+          sev: ent.sev || "low",
+          relevant: true,
+          t0: ent.first_t,
+          t1: ent.last_t,
+          weight: 8,
+          data: ent,
+        });
+        keyIdOf.set(low, id);
+      }
+    }
+
+    const mergeNodeMeta = (n, sev, t0, t1, relFlag) => {
+      if (sev && (sevRank[sev] ?? 2) < (sevRank[n.sev] ?? 2)) n.sev = sev;
+      if (t0 !== null && t0 !== undefined) n.t0 = (n.t0 === null || n.t0 === undefined) ? t0 : Math.min(n.t0, t0);
+      const endT = t1 !== null && t1 !== undefined ? t1 : t0;
+      if (endT !== null && endT !== undefined) n.t1 = (n.t1 === null || n.t1 === undefined) ? endT : Math.max(n.t1, endT);
+      if (relFlag) n.relevant = true;
     };
 
-    const keyIdOf = new Map();
-    const entIdOf = new Map();
-    const srcIdOf = new Map();
+    const ensureNode = (typ, val, sev, t0, t1, relFlag) => {
+      const raw = String(val || "").trim();
+      if (!raw) return null;
+      const low = raw.toLowerCase();
 
-    // Precompute causal bridge entities (snap.links[].via) and top drivers of high/chain episodes
-    const linkViaLow = new Set();
-    for (const lk of snap.links || []) {
-      if (lk.via && lk.via.value) linkViaLow.add(String(lk.via.value).toLowerCase());
-    }
-    const sigEpIds = new Set();
-    const highChainDrivers = new Set();
-    const relSources = new Set();
-    for (const ep of snap.episodes || []) {
-      const isBase = ep.state === "base" || ep.marked;
-      if (!isBase) sigEpIds.add(ep.id);
-      const isRelEp = !isBase && (ep.state === "chain" || (ep.group !== null && ep.group !== undefined) ||
-        ep.sev === "high" || (ep.creds && ep.creds.length > 0));
-      if (isRelEp && ep.source) relSources.add(ep.source);
-      if (!isBase && (ep.state === "chain" || ep.sev === "high")) {
-        for (const d of (ep.drivers || []).slice(0, 2)) {
-          if (d && d.value) highChainDrivers.add(String(d.value).toLowerCase());
+      if (typ === "cred_key" || (typ !== "source" && typ !== "cred" && keyIdOf.has(low))) {
+        const kid = keyIdOf.get(low);
+        if (kid) {
+          mergeNodeMeta(nodeMap.get(kid), sev, t0, t1, true);
+          return kid;
         }
       }
-    }
-    for (const c of snap.cred_nodes || []) {
-      if (c.verdict === "in clear" || c.verdict === "clear") {
-        for (const s of c.sources || []) relSources.add(s);
-      }
-    }
-    for (const h of ((snap.http_analysis || {}).items || [])) {
-      if (h.stage !== "probing") {
-        for (const s of h.log_sources || [h.log_source]) if (s) relSources.add(s);
-      }
-    }
 
-    // 1. Key Entities & Discovered Signal Entities
-    for (const ent of snap.entities || []) {
-      const isKey = Boolean(ent.key);
-      const lowVal = String(ent.value || "").toLowerCase();
-      const id = (isKey ? "key:" : "ent:" + (ent.typ || "v") + ":") + lowVal;
-      const subKind = ent.kind || ent.typ || "keyword";
-      const sigEps = (ent.episodes || []).filter((eid) => sigEpIds.has(eid));
-      const isRelevant = isKey || linkViaLow.has(lowVal) || sigEps.length >= 2 ||
-        (ent.sources || []).length >= 2 || highChainDrivers.has(lowVal);
+      if (typ === "cred") {
+        const id = "cred:" + raw;
+        if (!nodeMap.has(id)) {
+          const cm = credMetaByRef.get(raw) || { ref: raw, label: raw, verdict: "in clear", account: "not named", channels: [], sources: [], hosts: [], events: 1, episodes: [] };
+          const isClear = cm.verdict === "in clear" || cm.verdict === "clear";
+          addNode({
+            id,
+            layer: "cred",
+            kind: "cred",
+            icon: "cred",
+            label: cm.label || raw,
+            sublabel: cm.verdict + (cm.events ? (" · " + cm.events + " ev") : ""),
+            color: TYPE_COLOR.cred,
+            sev: isClear ? "high" : "low",
+            relevant: Boolean(relFlag || isClear),
+            t0: cm.t0 ?? t0,
+            t1: cm.t1 ?? t1,
+            weight: isClear ? 5 : 2,
+            data: cm,
+          });
+        } else {
+          mergeNodeMeta(nodeMap.get(id), sev, t0, t1, relFlag);
+        }
+        return id;
+      }
+
+      if (typ === "source") {
+        const id = "src:" + raw;
+        if (!nodeMap.has(id)) {
+          const sm = srcMetaByName.get(raw) || { name: raw, events: 0, peak: 0, episodes: [], http_matches: 0, sev: sev || "low", first_t: t0, last_t: t1 };
+          addNode({
+            id,
+            layer: "source",
+            kind: "source",
+            icon: "source",
+            label: sm.name,
+            sublabel: (sm.events ? fmtNum(sm.events) + " ev" : "Log source") + (sm.http_matches ? (" · " + sm.http_matches + " HTTP") : ""),
+            color: TYPE_COLOR.source,
+            sev: sm.sev || sev || "low",
+            relevant: Boolean(relFlag),
+            t0: sm.first_t ?? t0,
+            t1: sm.last_t ?? t1,
+            weight: 4,
+            data: sm,
+          });
+        } else {
+          mergeNodeMeta(nodeMap.get(id), sev, t0, t1, relFlag);
+        }
+        return id;
+      }
+
+      // Concrete entity (ip, account, host, domain, url, email, keyword)
+      if (entIdByLow.has(low)) {
+        const eid = entIdByLow.get(low);
+        mergeNodeMeta(nodeMap.get(eid), sev, t0, t1, relFlag);
+        return eid;
+      }
+      const meta = entMetaByLow.get(low) || { typ: typ || "keyword", kind: typ || "keyword", value: raw, key: false, episodes: [], sources: [], count: 0, sev: sev || "low", first_t: t0, last_t: t1 };
+      const subKind = (typ && typ !== "keyword" && typ !== "v") ? typ : (meta.kind || meta.typ || "keyword");
+      const id = "ent:" + subKind + ":" + low;
       addNode({
         id,
-        layer: isKey ? "key" : "entity",
-        kind: isKey ? "key" : subKind,
+        layer: "entity",
+        kind: subKind,
         icon: subKind,
-        label: ent.value,
-        sublabel: isKey ? ("Key · " + subKind) : subKind,
-        color: isKey ? TYPE_COLOR.key : (TYPE_COLOR[subKind] || TYPE_COLOR.keyword),
-        sev: ent.sev || "low",
-        relevant: isRelevant,
-        t0: ent.first_t,
-        t1: ent.last_t,
-        weight: Math.max(1, sigEps.length * 2 + (isKey ? 6 : 1)),
-        data: ent,
+        label: meta.value || raw,
+        sublabel: subKind,
+        color: TYPE_COLOR[subKind] || TYPE_COLOR.keyword,
+        sev: meta.sev || sev || "low",
+        relevant: Boolean(relFlag),
+        t0: meta.first_t ?? t0,
+        t1: meta.last_t ?? t1,
+        weight: 3,
+        data: meta,
       });
-      if (isKey) keyIdOf.set(lowVal, id);
-      else entIdOf.set(lowVal, id);
-    }
+      entIdByLow.set(low, id);
+      return id;
+    };
 
-    // 2. Log Sources (index · sourcetype)
-    const sources = synthSources(snap);
-    for (const src of sources) {
-      const id = "src:" + src.name;
-      srcIdOf.set(src.name, id);
-      addNode({
-        id,
-        layer: "source",
-        kind: "source",
-        icon: "source",
-        label: src.name,
-        sublabel: fmtNum(src.events) + " ev" + (src.http_matches ? (" · " + src.http_matches + " HTTP") : ""),
-        color: TYPE_COLOR.source,
-        sev: src.sev || "low",
-        relevant: relSources.has(src.name),
-        t0: src.first_t,
-        t1: src.last_t,
-        weight: Math.max(2, Math.log10(Math.max(10, src.events || 10)) * 2 + (src.episodes || []).length),
-        data: src,
-      });
-      for (const kv of src.key_entities || []) {
-        const kid = keyIdOf.get(String(kv).toLowerCase());
-        if (kid) addEdge(kid, id, "seen_in", "seen in", "source", src.sev);
-      }
-      for (const ev of src.entities || []) {
-        const eid = entIdOf.get(String(ev).toLowerCase());
-        if (eid) addEdge(id, eid, "observed", "observed", "entity", src.sev);
-      }
-    }
+    // 2. Semantic Relations -> Direct Severity-Colored Links between Concrete Entities
+    const relations = synthRelations(snap);
+    for (const r of relations) {
+      const from = ensureNode(r.from_typ, r.from_val, r.sev, r.t0, r.t1, r.relevant || r.hard);
+      const to = ensureNode(r.to_typ, r.to_val, r.sev, r.t0, r.t1, r.relevant || r.hard);
+      if (!from || !to || from === to) continue;
 
-    // 3. Episodes
-    const epById = new Map();
-    for (const ep of snap.episodes || []) {
-      epById.set(ep.id, ep);
-      const isBase = ep.state === "base" || ep.marked;
-      const isRelevant = !isBase && (ep.state === "chain" || (ep.group !== null && ep.group !== undefined) ||
-        ep.sev === "high" || (ep.creds && ep.creds.length > 0));
-      const id = "ep:" + ep.id;
-      addNode({
-        id,
-        layer: "episode",
-        kind: "episode",
-        icon: ep.kind === "change" ? "spike" : "alert",
-        label: ep.id + ": " + trunc(ep.headline || ep.what, 36),
-        sublabel: (ep.source || "") + " · " + (ep.amount || ""),
-        color: TYPE_COLOR[ep.sev] || TYPE_COLOR.low,
-        sev: ep.sev || "low",
+      const eps = Array.isArray(r.episodes) ? r.episodes : [];
+      const epObjs = eps.map((eid) => epMap.get(eid)).filter(Boolean);
+      const isBase = epObjs.length > 0 && epObjs.every((e) => e.state === "base" || e.marked);
+      const inChain = epObjs.some((e) => e.state === "chain");
+
+      const edge = {
+        id: r.id || ("E:" + from + "->" + to + ":" + edges.length),
+        from,
+        to,
+        label: r.label || r.cat || "linked",
+        cat: r.cat || "detection",
+        sev: r.sev || "low",
+        hard: Boolean(r.hard),
+        relevant: Boolean(r.relevant || r.hard) && !isBase,
         isBase,
-        relevant: isRelevant,
-        t0: ep.t,
-        t1: ep.t1 || ep.t,
-        weight: ep.sev === "high" ? 5 : (ep.sev === "medium" ? 3.5 : 2),
-        data: ep,
-      });
-      const sid = srcIdOf.get(ep.source);
-      if (sid) {
-        addEdge(sid, id, "ep_in", ep.kind === "change" ? "change" : "detection", "source", ep.sev);
-      } else {
-        for (const kv of ep.key_entities || []) {
+        inChain,
+        episodes: eps,
+        sources: Array.isArray(r.sources) ? r.sources : [],
+        count: Number(r.count || 1),
+        t0: r.t0 ?? null,
+        t1: r.t1 ?? r.t0 ?? null,
+        summary: r.summary || "",
+        data: r,
+      };
+      edges.push(edge);
+      edgeMap.set(edge.id, edge);
+      nodeMap.get(from).deg += 1;
+      nodeMap.get(to).deg += 1;
+    }
+
+    // 3. Optional Log Source Topology links (off by default; toggled via Filters -> "Show all log-source links")
+    if (S.showLogSourceEdges) {
+      for (const src of synthSources(snap)) {
+        const sid = ensureNode("source", src.name, src.sev, src.first_t, src.last_t, false);
+        if (!sid) continue;
+        for (const kv of src.key_entities || []) {
           const kid = keyIdOf.get(String(kv).toLowerCase());
-          if (kid) addEdge(kid, id, "ep_key", "activity", "episode", ep.sev);
+          if (!kid || kid === sid) continue;
+          const id = "src-edge:" + kid + "->" + sid;
+          if (edgeMap.has(id)) continue;
+          const edge = {
+            id, from: kid, to: sid, label: "seen in (" + fmtNum(src.events) + " ev)",
+            cat: "source", sev: src.sev || "low", hard: false, relevant: true, isBase: false, inChain: false,
+            episodes: src.episodes || [], sources: [src.name], count: src.events || 1,
+            t0: src.first_t, t1: src.last_t, summary: kv + " observed in " + src.name, data: src,
+          };
+          edges.push(edge);
+          edgeMap.set(id, edge);
+          nodeMap.get(kid).deg += 1;
+          nodeMap.get(sid).deg += 1;
         }
       }
-      for (const e of ep.ents || []) {
-        if (!e.driver && !e.linkable) continue;
-        const eid = entIdOf.get(String(e.value || "").toLowerCase());
-        if (eid) addEdge(eid, id, e.driver ? "drives" : "links", e.driver ? "drives" : "in", "entity", ep.sev);
-      }
     }
 
-    // 4. Causal & Corroboration Links between Episodes
-    for (const lk of snap.links || []) {
-      const via = lk.via && lk.via.value ? lk.via.value : "";
-      const relLabel = lk.kind === "corr" ? ("confirms" + (via ? " · " + trunc(via, 18) : "")) :
-        (via ? "via " + trunc(via, 20) : "linked");
-      addEdge("ep:" + lk.from, "ep:" + lk.to, lk.kind, relLabel, lk.kind === "link" ? "chain" : "corr",
-        (epById.get(lk.to) || {}).sev || "medium");
-    }
-
-    // 5. Credential Nodes (masked refs only — clear-text stays exclusively in Credentials tab!)
-    for (const c of snap.cred_nodes || []) {
-      const id = "cred:" + c.ref;
-      const isClear = c.verdict === "in clear" || c.verdict === "clear";
-      addNode({
-        id,
-        layer: "cred",
-        kind: "cred",
-        icon: "cred",
-        label: c.label || c.ref,
-        sublabel: c.verdict + (c.events ? (" · " + c.events + " ev") : ""),
-        color: TYPE_COLOR.cred,
-        sev: isClear ? "high" : "low",
-        relevant: isClear,
-        t0: c.t0,
-        t1: c.t1,
-        weight: isClear ? 4 : 2,
-        data: c,
-      });
-      for (const epId of c.episodes || []) addEdge("ep:" + epId, id, "disclosed", "disclosed", "cred", "high");
-      for (const srcName of c.sources || []) {
-        const sid = srcIdOf.get(srcName);
-        if (sid && !(c.episodes || []).length) addEdge(sid, id, "disclosed", "credential", "cred", "high");
-      }
-    }
-
-    // 6. HTTP & Network Payload Analyzer Clusters
-    const httpGroups = new Map();
-    for (const h of ((snap.http_analysis || {}).items || [])) {
-      const gkey = h.category + "|" + h.stage + "|" + (h.site || "");
-      let g = httpGroups.get(gkey);
-      if (!g) {
-        g = {
-          id: "http:" + gkey,
-          category: h.category,
-          category_label: h.category_label,
-          stage: h.stage,
-          sev: h.sev,
-          site: h.site,
-          items: [],
-          requests: 0,
-          source_ips: new Set(),
-          log_sources: new Set(),
-          episodes: new Set(),
-          t0: h.t0,
-          t1: h.t1,
-        };
-        httpGroups.set(gkey, g);
-      }
-      g.items.push(h);
-      g.requests += Number(h.requests || 0);
-      (h.source_ips || []).forEach((ip) => g.source_ips.add(ip));
-      (h.log_sources || [h.log_source]).forEach((s) => s && g.log_sources.add(s));
-      (h.episodes || []).forEach((eid) => g.episodes.add(eid));
-      if (h.t0 !== null && h.t0 !== undefined) g.t0 = g.t0 === null ? h.t0 : Math.min(g.t0, h.t0);
-      if (h.t1 !== null && h.t1 !== undefined) g.t1 = g.t1 === null ? h.t1 : Math.max(g.t1, h.t1);
-    }
-
-    for (const g of httpGroups.values()) {
-      const label = g.category_label + " (" + g.stage + ")" + (g.site && g.site !== "(unknown host)" ? " → " + trunc(g.site, 22) : "");
-      addNode({
-        id: g.id,
-        layer: "http",
-        kind: "http",
-        icon: "http",
-        label,
-        sublabel: g.items.length + " payload" + (g.items.length === 1 ? "" : "s") + " · " + fmtNum(g.requests) + " req",
-        color: TYPE_COLOR.http,
-        sev: g.sev || "medium",
-        relevant: g.stage !== "probing",
-        t0: g.t0,
-        t1: g.t1,
-        weight: g.sev === "high" ? 5 : 3.5,
-        data: {
-          ...g,
-          source_ips: Array.from(g.source_ips),
-          log_sources: Array.from(g.log_sources),
-          episodes: Array.from(g.episodes),
-        },
-      });
-      for (const sName of g.log_sources) {
-        const sid = srcIdOf.get(sName);
-        if (sid) addEdge(sid, g.id, "http_match", g.stage, "http", g.sev);
-      }
-      for (const ip of g.source_ips) {
-        const kid = keyIdOf.get(ip.toLowerCase()) || entIdOf.get(ip.toLowerCase());
-        if (kid) addEdge(kid, g.id, "http_src", "sent " + g.category, "http", g.sev);
-      }
-      for (const epId of g.episodes) {
-        addEdge(g.id, "ep:" + epId, "http_ep", "matches", "http", g.sev);
-      }
-      if (g.site) {
-        const tid = keyIdOf.get(g.site.toLowerCase()) || entIdOf.get(g.site.toLowerCase());
-        if (tid) addEdge(g.id, tid, "http_tgt", "targets", "http", g.sev);
-      }
-    }
-
-    // Build adjacency map for fast focus/neighbor queries
+    // Build adjacency map
     const adj = new Map();
     for (const n of nodes) adj.set(n.id, new Set());
     for (const e of edges) {
@@ -611,110 +651,140 @@
       adj.get(e.to).add(e.from);
     }
 
-    // Compute degree-scaled radii (like OGI's applyDegreeSizing)
+    // Degree-scaled radii
     const maxDeg = Math.max(1, ...nodes.map((n) => n.deg));
     for (const n of nodes) {
-      const base = n.layer === "key" ? 21 : (n.layer === "source" ? 17 : 12);
-      const degBoost = (n.deg / maxDeg) * 11;
+      const base = n.layer === "key" ? 21 : (n.layer === "source" ? 16 : 14);
+      const degBoost = (n.deg / maxDeg) * 9;
       n.r = Math.round(Math.min(30, base + degBoost));
     }
 
     S.nodes = nodes;
     S.nodeMap = nodeMap;
     S.edges = edges;
+    S.edgeMap = edgeMap;
+    S.epMap = epMap;
     S.adj = adj;
 
-    // Preserve existing positions where present; lay out visible nodes cleanly
+    if (S.selectedEdgeId && !edgeMap.has(S.selectedEdgeId)) S.selectedEdgeId = null;
+
     const { vis } = getVisibleSet();
     const needsLayout = Array.from(vis).some((id) => !S.pos.has(id));
     if (needsLayout) runLayout(S.layout, false);
   }
 
-  // ── Visibility & Focus Filtering (Progressive Disclosure for 1000+ node cases) ─
-  function nodeInTime(n) {
+  // ── Visibility, Edge Bundling & Focus Filtering ────────────────────────────
+  function itemInTime(item) {
     const ph = S.tl.playhead;
     if (ph === null) return true;
-    if (n.layer === "key") return true;
-    const t0 = n.t0, t1 = n.t1 !== null && n.t1 !== undefined ? n.t1 : n.t0;
+    if (item.layer === "key" || item.hard) return true;
+    const t0 = item.t0, t1 = (item.t1 !== null && item.t1 !== undefined) ? item.t1 : item.t0;
     if (t0 === null || t0 === undefined) return true;
     if (S.tl.mode === "cum") return t0 <= ph;
     const w0 = ph - S.tl.width;
     return t1 >= w0 && t0 <= ph;
   }
 
+  function prepareParallelEdges(rawEdges) {
+    const sevRank = { high: 0, medium: 1, low: 2 };
+    const groups = new Map();
+    for (const e of rawEdges) {
+      const a = e.from < e.to ? e.from : e.to;
+      const b = e.from < e.to ? e.to : e.from;
+      const pk = a + "|" + b;
+      if (!groups.has(pk)) groups.set(pk, []);
+      groups.get(pk).push(e);
+    }
+    const out = [];
+    for (const grp of groups.values()) {
+      grp.sort((x, y) =>
+        (x.hard ? 0 : 1) - (y.hard ? 0 : 1) ||
+        (sevRank[x.sev] ?? 2) - (sevRank[y.sev] ?? 2) ||
+        (y.count || 0) - (x.count || 0) ||
+        x.label.localeCompare(y.label)
+      );
+      let list = grp;
+      if (grp.length > 3) {
+        const rest = grp.slice(2);
+        const topRest = rest[0];
+        const mergedEps = Array.from(new Set(rest.flatMap((x) => x.episodes || [])));
+        const mergedSrcs = Array.from(new Set(rest.flatMap((x) => x.sources || [])));
+        const totalCount = rest.reduce((acc, x) => acc + (x.count || 1), 0);
+        const bundled = {
+          ...topRest,
+          label: trunc(topRest.label, 22) + " (+" + (rest.length - 1) + " more)",
+          episodes: mergedEps,
+          sources: mergedSrcs,
+          count: totalCount,
+          bundled: rest,
+        };
+        list = [grp[0], grp[1], bundled];
+      }
+      const offsets = list.length === 1 ? [0] : (list.length === 2 ? [-28, 28] : [-38, 0, 38]);
+      list.forEach((e, i) => {
+        const sign = e.from < e.to ? 1 : -1;
+        out.push({ ...e, curveOffset: offsets[i] * sign });
+      });
+    }
+    return out;
+  }
+
   function getVisibleSet() {
-    const eligible = [];
     const q = S.search.trim().toLowerCase();
-    for (const n of S.nodes) {
-      if (S.hidden.has(n.id)) continue;
-      if (!S.layers[n.layer]) continue;
-      if (n.layer === "episode" && n.isBase && !S.showBase) continue;
-      if (n.layer === "episode" && !S.sevs[n.sev || "low"]) continue;
-      if (S.chainOnly && n.layer === "episode" && n.data && n.data.state !== "chain") continue;
-      if (!nodeInTime(n)) continue;
-      eligible.push(n);
+    const eligibleEdges = [];
+    for (const e of S.edges) {
+      const u = S.nodeMap.get(e.from), v = S.nodeMap.get(e.to);
+      if (!u || !v) continue;
+      if (S.hidden.has(e.from) || S.hidden.has(e.to)) continue;
+      if (!S.layers[u.layer] || !S.layers[v.layer]) continue;
+      if (S.cats[e.cat] === false) continue;
+      if (!e.hard && !S.sevs[e.sev || "low"]) continue;
+      if (e.isBase && !S.showBase) continue;
+      if (S.chainOnly && !e.inChain && !e.hard) continue;
+      if (!itemInTime(e)) continue;
+      eligibleEdges.push(e);
+    }
+
+    let keptEdges;
+    if (S.showAllNodes || q) {
+      keptEdges = eligibleEdges;
+      S.foldedCount = 0;
+    } else {
+      const rel = eligibleEdges.filter((e) =>
+        e.relevant || e.hard ||
+        S.expandedNodes.has(e.from) || S.expandedNodes.has(e.to) ||
+        S.selected.has(e.from) || S.selected.has(e.to) ||
+        S.selectedEdgeId === e.id ||
+        (S.selectedEpId && (e.episodes || []).includes(S.selectedEpId))
+      );
+      keptEdges = rel.length ? rel : eligibleEdges;
+      S.foldedCount = Math.max(0, eligibleEdges.length - keptEdges.length);
     }
 
     const vis = new Set();
-    if (S.showAllNodes || q) {
-      for (const n of eligible) vis.add(n.id);
-      S.foldedCount = 0;
-    } else {
-      // Rule of thumb: show ONLY linked nodes & relevant entities by default (never dump unlinked network artifacts).
-      // Selecting or expanding a node pulls in its connected neighbors on demand.
-      const mustKeep = new Set();
-      for (const id of S.expandedNodes) {
-        mustKeep.add(id);
-        for (const nb of S.adj.get(id) || []) mustKeep.add(nb);
-      }
-      for (const id of S.selected) {
-        mustKeep.add(id);
-        const selN = S.nodeMap.get(id);
-        if (selN && selN.layer !== "source") {
-          for (const nb of S.adj.get(id) || []) {
-            const nbn = S.nodeMap.get(nb);
-            if (nbn && (nbn.relevant || S.expandedNodes.has(id))) mustKeep.add(nb);
-          }
-        }
-      }
-
-      const relevantPool = eligible.filter((n) => n.relevant || mustKeep.has(n.id));
-      const hasNonKeyRelevant = relevantPool.some((n) => n.layer !== "key");
-      const pool = hasNonKeyRelevant ? relevantPool : eligible.filter((n) => n.layer === "key" || n.layer === "source" || n.layer === "episode");
-
-      if (pool.length <= 90) {
-        for (const n of pool) vis.add(n.id);
-      } else {
-        // Even among relevant nodes, cap gently on very large incidents so the canvas stays readable
-        const sevRank = { high: 0, medium: 1, low: 2 };
-        const byLayer = { key: [], source: [], http: [], episode: [], entity: [], cred: [] };
-        for (const n of pool) {
-          if (mustKeep.has(n.id) || n.layer === "key" || n.layer === "source" || n.layer === "http") vis.add(n.id);
-          else if (byLayer[n.layer]) byLayer[n.layer].push(n);
-        }
-        byLayer.episode.sort((a, b) =>
-          ((a.data && a.data.state === "chain") ? 0 : 1) - ((b.data && b.data.state === "chain") ? 0 : 1) ||
-          (sevRank[a.sev] ?? 2) - (sevRank[b.sev] ?? 2) || b.deg - a.deg
-        );
-        byLayer.episode.slice(0, 35).forEach((n) => vis.add(n.id));
-        byLayer.entity.sort((a, b) => b.deg - a.deg || (sevRank[a.sev] ?? 2) - (sevRank[b.sev] ?? 2));
-        byLayer.entity.slice(0, 30).forEach((n) => vis.add(n.id));
-        byLayer.cred.sort((a, b) => ((b.data && b.data.events) || 0) - ((a.data && a.data.events) || 0));
-        byLayer.cred.slice(0, 15).forEach((n) => vis.add(n.id));
-      }
-      S.foldedCount = Math.max(0, eligible.length - vis.size);
+    for (const n of S.nodes) {
+      if (S.hidden.has(n.id) || !S.layers[n.layer]) continue;
+      if (n.layer === "key") vis.add(n.id);
+      else if (S.showAllNodes && itemInTime(n)) vis.add(n.id);
+    }
+    for (const e of keptEdges) {
+      vis.add(e.from);
+      vis.add(e.to);
     }
 
-    // Search highlights/filters
+    const visEdges = prepareParallelEdges(keptEdges.filter((e) => vis.has(e.from) && vis.has(e.to)));
+
     let focusSet = null;
+    let focusEdges = null;
     if (S.focusMode > 0 && S.selected.size > 0) {
       focusSet = new Set(S.selected);
       let frontier = new Set(S.selected);
       for (let hop = 0; hop < S.focusMode; hop++) {
         const next = new Set();
         for (const id of frontier) {
-          for (const nb of S.adj.get(id) || []) {
-            if (vis.has(nb) && !focusSet.has(nb)) {
+          for (const e of visEdges) {
+            const nb = e.from === id ? e.to : (e.to === id ? e.from : null);
+            if (nb && vis.has(nb) && !focusSet.has(nb)) {
               focusSet.add(nb);
               next.add(nb);
             }
@@ -724,22 +794,31 @@
       }
     } else if (q) {
       focusSet = new Set();
+      focusEdges = new Set();
       for (const id of vis) {
         const n = S.nodeMap.get(id);
         const hay = (n.label + " " + (n.sublabel || "") + " " + n.kind).toLowerCase();
         if (hay.includes(q)) focusSet.add(id);
       }
+      for (const e of visEdges) {
+        const hay = (e.label + " " + (e.summary || "") + " " + (e.episodes || []).join(" ") + " " + (e.sources || []).join(" ")).toLowerCase();
+        if (hay.includes(q)) {
+          focusEdges.add(e.id);
+          focusSet.add(e.from);
+          focusSet.add(e.to);
+        }
+      }
     }
-    return { vis, focusSet };
+    return { vis, visEdges, focusSet, focusEdges };
   }
 
   // ── Pure-JS Graph Layout Engine (5 OGI-inspired presets) ───────────────────
   function runLayout(preset, animateFit) {
-    S.layout = preset || "sources";
+    S.layout = preset || "force";
     const sel = $("#ws-layout");
     if (sel && sel.value !== S.layout) sel.value = S.layout;
 
-    const { vis } = getVisibleSet();
+    const { vis, visEdges } = getVisibleSet();
     const active = S.nodes.filter((n) => vis.has(n.id));
     if (!active.length) return;
 
@@ -750,20 +829,20 @@
     };
 
     if (S.layout === "sources") {
-      // Balanced Concentric Log Source Hub (scales cleanly from 5 to 1000+ nodes without crushing inner ring)
+      // Balanced Concentric Entity + Log Source Hub
       const gKey = active.filter((n) => n.layer === "key");
       const gSrc = active.filter((n) => n.layer === "source");
-      const gMid = active.filter((n) => n.layer === "entity" || n.layer === "http");
-      const gOut = active.filter((n) => n.layer === "episode" || n.layer === "cred");
+      const gEnt = active.filter((n) => n.layer === "entity");
+      const gCred = active.filter((n) => n.layer === "cred");
 
       const placeRing = (group, baseR, maxPerRing) => {
         if (!group.length) return baseR;
-        const per = maxPerRing || 44;
+        const per = maxPerRing || 36;
         const subRings = Math.max(1, Math.ceil(group.length / per));
         let maxR = baseR;
         for (let sr = 0; sr < subRings; sr++) {
           const slice = group.slice(sr * per, (sr + 1) * per);
-          const r = baseR + sr * 82;
+          const r = baseR + sr * 96;
           maxR = Math.max(maxR, r);
           const offset = (sr % 2) * (Math.PI / Math.max(1, slice.length));
           slice.forEach((n, i) => {
@@ -774,27 +853,25 @@
         return maxR;
       };
 
-      const r0 = gKey.length <= 1 ? 0 : Math.max(60, Math.min(130, gKey.length * 24));
-      placeRing(gKey, r0, 16);
-      const r1Start = Math.max(r0 + 165, Math.min(420, gSrc.length * 24));
-      const r1End = placeRing(gSrc, r1Start, 24);
-      const r2Start = r1End + 165;
-      const r2End = placeRing(gMid, r2Start, 42);
-      const r3Start = r2End + 155;
-      placeRing(gOut, r3Start, 52);
+      const r0 = gKey.length <= 1 ? 0 : Math.max(70, Math.min(140, gKey.length * 32));
+      placeRing(gKey, r0, 14);
+      let rNext = r0 + 210;
+      if (gEnt.length) rNext = placeRing(gEnt, rNext, 24) + 190;
+      if (gCred.length) rNext = placeRing(gCred, rNext, 24) + 170;
+      if (gSrc.length) placeRing(gSrc, rNext, 24);
     } else if (S.layout === "flow") {
       // Chronological left-to-right Attack Flow (Layered)
       const byTime = [...active].sort((a, b) => (a.t0 || 0) - (b.t0 || 0));
-      const cols = Math.max(4, Math.min(10, Math.ceil(Math.sqrt(byTime.length))));
+      const cols = Math.max(3, Math.min(8, Math.ceil(Math.sqrt(byTime.length)) + 1));
       const buckets = Array.from({ length: cols }, () => []);
       byTime.forEach((n, i) => {
         const c = n.layer === "key" ? 0 : Math.min(cols - 1, Math.floor((i / Math.max(1, byTime.length)) * cols));
         buckets[c].push(n);
       });
       buckets.forEach((col, ci) => {
-        const x = (ci - (cols - 1) / 2) * 210;
+        const x = (ci - (cols - 1) / 2) * 270;
         col.forEach((n, ri) => {
-          const y = (ri - (col.length - 1) / 2) * 86;
+          const y = (ri - (col.length - 1) / 2) * 110;
           setP(n.id, x, y);
         });
       });
@@ -803,70 +880,69 @@
       sorted.forEach((n, i) => {
         if (i === 0) { setP(n.id, 0, 0); return; }
         const ring = Math.ceil((Math.sqrt(1 + 4 * i / 3) - 1) / 2);
-        const r = ring * 125;
+        const r = ring * 165;
         const a = i * GOLDEN;
         setP(n.id, Math.cos(a) * r, Math.sin(a) * r);
       });
     } else if (S.layout === "types") {
-      const order = ["key", "source", "entity", "http", "episode", "cred"];
-      const cols = order.map((l) => active.filter((n) => n.layer === l)).filter((g) => g.length);
+      const kindOrder = ["key", "ip", "account", "cred", "host", "domain", "url", "source", "keyword"];
+      const cols = kindOrder.map((k) => active.filter((n) => (k === "key" ? n.layer === "key" : (n.layer !== "key" && (n.kind === k || n.layer === k)))))
+        .filter((g) => g.length);
       cols.forEach((col, ci) => {
-        const x = (ci - (cols.length - 1) / 2) * 230;
+        const x = (ci - (cols.length - 1) / 2) * 280;
         col.forEach((n, ri) => {
-          const y = (ri - (col.length - 1) / 2) * 76;
+          const y = (ri - (col.length - 1) / 2) * 96;
           setP(n.id, x, y);
         });
       });
     } else {
-      // Force-directed (Fruchterman-Reingold with balanced repulsion & centroid centering — OGI default look)
+      // Force-directed (Fruchterman-Reingold tuned for generous edge label legibility & tight User↔Password hard pairs)
       active.forEach((n, i) => {
         if (S.pinned.has(n.id) && S.pos.has(n.id)) return;
-        const r = n.layer === "key" ? 28 * i : 72 * Math.sqrt(i + 1);
+        const r = n.layer === "key" ? 45 * i : 115 * Math.sqrt(i + 1);
         const a = i * GOLDEN;
         S.pos.set(n.id, { x: Math.cos(a) * r, y: Math.sin(a) * r });
       });
       const N = active.length;
-      const area = Math.max(620, Math.sqrt(N) * 195);
-      const k = Math.sqrt((area * area) / Math.max(1, N)) * 0.95;
+      const area = Math.max(760, Math.sqrt(N) * 265);
+      const k = Math.sqrt((area * area) / Math.max(1, N)) * 0.92;
       const disp = new Map();
-      const iters = N > 180 ? 110 : 210;
-      const activeSet = new Set(active.map((n) => n.id));
-      const actEdges = S.edges.filter((e) => activeSet.has(e.from) && activeSet.has(e.to));
+      const iters = N > 180 ? 110 : 220;
+      const actEdges = visEdges.length ? visEdges : S.edges.filter((e) => vis.has(e.from) && vis.has(e.to));
 
       for (let it = 0; it < iters; it++) {
         const temp = (1 - it / iters) * (area * 0.12);
         for (const n of active) disp.set(n.id, { x: 0, y: 0 });
-        // Repulsion
         for (let i = 0; i < N; i++) {
           const u = active[i], pu = S.pos.get(u.id), du = disp.get(u.id);
           for (let j = i + 1; j < N; j++) {
             const v = active[j], pv = S.pos.get(v.id), dv = disp.get(v.id);
             const dx = pu.x - pv.x, dy = pu.y - pv.y;
-            let dist = Math.hypot(dx, dy) || 0.01;
-            const minD = (u.r + v.r) * 2.4;
-            const f = (k * k) / dist * (dist < minD ? 2.1 : 1.0);
+            const dist = Math.hypot(dx, dy) || 0.01;
+            const minD = (u.r + v.r) * 3.4;
+            const f = (k * k) / dist * (dist < minD ? 2.4 : 1.0);
             const fx = (dx / dist) * f, fy = (dy / dist) * f;
             du.x += fx; du.y += fy;
             dv.x -= fx; dv.y -= fy;
           }
         }
-        // Attraction along edges
         for (const e of actEdges) {
           const pu = S.pos.get(e.from), pv = S.pos.get(e.to);
+          if (!pu || !pv) continue;
           const du = disp.get(e.from), dv = disp.get(e.to);
           const dx = pu.x - pv.x, dy = pu.y - pv.y;
           const dist = Math.hypot(dx, dy) || 0.01;
-          const ideal = e.kind === "source" ? k * 1.05 : k * 1.25;
+          const ideal = e.hard ? k * 0.78 : k * 1.05;
           const f = (dist * dist) / ideal;
-          const fx = (dx / dist) * f * 0.28, fy = (dy / dist) * f * 0.28;
+          const strength = e.hard ? 0.42 : 0.28;
+          const fx = (dx / dist) * f * strength, fy = (dy / dist) * f * strength;
           du.x -= fx; du.y -= fy;
           dv.x += fx; dv.y += fy;
         }
-        // Gentle gravity pulling hubs toward origin
         for (const n of active) {
           if (S.pinned.has(n.id)) continue;
           const p = S.pos.get(n.id), d = disp.get(n.id);
-          const grav = n.deg <= 1 ? 0.16 : (n.layer === "key" ? 0.14 : (n.layer === "source" ? 0.07 : 0.035));
+          const grav = n.deg <= 1 ? 0.14 : (n.layer === "key" ? 0.11 : 0.045);
           d.x -= p.x * grav;
           d.y -= p.y * grav;
           const mag = Math.hypot(d.x, d.y) || 0.01;
@@ -875,14 +951,25 @@
           p.y += (d.y / mag) * step;
         }
       }
-      // Recenter unpinned centroid to (0, 0)
       let cx = 0, cy = 0;
       for (const n of active) { const p = S.pos.get(n.id); cx += p.x; cy += p.y; }
       cx /= N; cy /= N;
+      let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
       for (const n of active) {
         if (S.pinned.has(n.id)) continue;
         const p = S.pos.get(n.id);
         p.x -= cx; p.y -= cy;
+        minX = Math.min(minX, p.x); maxX = Math.max(maxX, p.x);
+        minY = Math.min(minY, p.y); maxY = Math.max(maxY, p.y);
+      }
+      // Orient taller-than-wide layouts horizontally so chains fill the widescreen canvas cleanly
+      if (S.pinned.size === 0 && (maxY - minY) > (maxX - minX) * 1.15) {
+        for (const n of active) {
+          const p = S.pos.get(n.id);
+          const ox = p.x;
+          p.x = p.y;
+          p.y = -ox;
+        }
       }
     }
 
@@ -921,16 +1008,16 @@
     for (const n of list) {
       const p = S.pos.get(n.id);
       if (!p) continue;
-      x0 = Math.min(x0, p.x - n.r - 40);
-      x1 = Math.max(x1, p.x + n.r + 40);
-      y0 = Math.min(y0, p.y - n.r - 30);
-      y1 = Math.max(y1, p.y + n.r + 30);
+      x0 = Math.min(x0, p.x - n.r - 68);
+      x1 = Math.max(x1, p.x + n.r + 68);
+      y0 = Math.min(y0, p.y - n.r - 48);
+      y1 = Math.max(y1, p.y + n.r + 68);
     }
     const { w, h } = canvasSize();
-    const bw = Math.max(120, x1 - x0), bh = Math.max(120, y1 - y0);
+    const bw = Math.max(140, x1 - x0), bh = Math.max(140, y1 - y0);
     S.cam.x = (x0 + x1) / 2;
     S.cam.y = (y0 + y1) / 2;
-    S.cam.z = Math.max(0.18, Math.min(1.65, Math.min((w - 80) / bw, (h - 80) / bh)));
+    S.cam.z = Math.max(0.18, Math.min(1.5, Math.min((w - 72) / bw, (h - 72) / bh)));
     renderCanvas();
   }
 
@@ -1033,7 +1120,25 @@
     ctx.restore();
   }
 
-  // ── Main Canvas 2D Render Loop ─────────────────────────────────────────────
+  function edgeColor(e) {
+    if (e.hard || e.cat === "user_cred") return "#c084fc";
+    if (e.sev === "high") return "#ef4444";
+    if (e.sev === "medium") return "#f97316";
+    return "#64748b";
+  }
+
+  function panToEdge(edgeId) {
+    const e = S.edgeMap.get(edgeId) || (S.renderedEdges.find((x) => x.e.id === edgeId) || {}).e;
+    if (!e) return;
+    const pu = S.pos.get(e.from), pv = S.pos.get(e.to);
+    if (!pu || !pv) return;
+    S.cam.x = (pu.x + pv.x) / 2;
+    S.cam.y = (pu.y + pv.y) / 2;
+    if (S.cam.z < 0.72) S.cam.z = 0.92;
+    renderCanvas();
+  }
+
+  // ── Main Canvas 2D Render Loop (Curved Severity Links + Concrete Entity Nodes) ──
   function renderCanvas() {
     const canvas = $("#ws-graph");
     if (!canvas) return;
@@ -1060,12 +1165,34 @@
       }
     }
 
-    const { vis, focusSet } = getVisibleSet();
-    const selHighlight = S.selected.size > 0 && S.fadeUnselected;
-    const selNeighbors = new Set(S.selected);
-    if (selHighlight) {
-      for (const id of S.selected) {
-        for (const nb of S.adj.get(id) || []) selNeighbors.add(nb);
+    const { vis, visEdges, focusSet, focusEdges } = getVisibleSet();
+    const hasEdgeSel = Boolean(S.selectedEdgeId || S.selectedEpId);
+    const selHighlight = (S.selected.size > 0 || hasEdgeSel) && S.fadeUnselected;
+
+    // Determine highlighted nodes & edges
+    const hlNodes = new Set(S.selected);
+    const hlEdges = new Set();
+    if (S.selected.size > 0) {
+      for (const e of visEdges) {
+        if (S.selected.has(e.from) || S.selected.has(e.to)) {
+          hlEdges.add(e.id);
+          hlNodes.add(e.from);
+          hlNodes.add(e.to);
+        }
+      }
+    }
+    if (S.selectedEdgeId) {
+      hlEdges.add(S.selectedEdgeId);
+      const se = visEdges.find((x) => x.id === S.selectedEdgeId) || S.edgeMap.get(S.selectedEdgeId);
+      if (se) { hlNodes.add(se.from); hlNodes.add(se.to); }
+    }
+    if (S.selectedEpId) {
+      for (const e of visEdges) {
+        if ((e.episodes || []).includes(S.selectedEpId)) {
+          hlEdges.add(e.id);
+          hlNodes.add(e.from);
+          hlNodes.add(e.to);
+        }
       }
     }
 
@@ -1075,22 +1202,24 @@
       activeIds.add(id);
     }
 
-    // Update bottom dock stats & floating density bar
-    const visEdges = S.edges.filter((e) => vis.has(e.from) && vis.has(e.to));
     const stats = $("#ws-graph-stats");
     if (stats) {
-      let txt = activeIds.size + " shown";
-      if (S.foldedCount > 0) txt += " (" + (activeIds.size + S.foldedCount) + " total)";
-      txt += " · " + visEdges.length + " edges";
-      if (S.selected.size) txt += " · " + S.selected.size + " selected";
+      let txt = activeIds.size + " entities · " + visEdges.length + " links";
+      if (S.foldedCount > 0) txt += " (" + S.foldedCount + " low-signal hidden)";
+      if (S.selectedEdgeId) txt += " · 1 link selected";
+      else if (S.selected.size) txt += " · " + S.selected.size + " selected";
       stats.textContent = txt;
     }
-    renderDensityBar(activeIds.size);
+    renderDensityBar(activeIds.size, visEdges.length);
     const resetBtn = $("#ws-reset-view");
     if (resetBtn) resetBtn.hidden = !(S.focusMode > 0 || S.search || S.tl.playhead !== null || S.hidden.size > 0 || S.chainOnly || S.expandedNodes.size > 0);
 
-    // 1. Draw Edges (adaptive ambient alpha prevents hairball cobwebs on dense cases)
-    const dense = visEdges.length > 140;
+    // 1. Draw Curved Severity-Colored Semantic Links & Record Geometry for Hit-Testing
+    const dense = visEdges.length > 90;
+    const rendered = [];
+    const edgeLabelQueue = [];
+    let hoveredEdgeGeom = null;
+
     ctx.save();
     for (const e of visEdges) {
       const pu = S.pos.get(e.from), pv = S.pos.get(e.to);
@@ -1098,38 +1227,72 @@
       const a = worldToScreen(pu.x, pu.y), b = worldToScreen(pv.x, pv.y);
       const u = S.nodeMap.get(e.from), v = S.nodeMap.get(e.to);
 
-      const inFocus = !focusSet || (focusSet.has(e.from) && focusSet.has(e.to));
-      const touched = S.selected.has(e.from) || S.selected.has(e.to) || S.hoverId === e.from || S.hoverId === e.to;
-      let alpha = dense ? 0.13 : 0.42;
-      if (!inFocus) alpha = 0.03;
-      else if (selHighlight && !touched) alpha = dense ? 0.035 : 0.09;
-      else if (touched) alpha = 0.92;
-
-      const strokeCol = e.kind === "http" ? "#fb7185" :
-        (e.kind === "chain" ? "#f59e0b" :
-          (e.kind === "cred" ? "#c084fc" :
-            (touched ? "#38bdf8" : "#475569")));
-
-      ctx.strokeStyle = strokeCol;
-      ctx.globalAlpha = alpha;
-      ctx.lineWidth = touched ? 2.1 : (e.kind === "chain" ? 1.7 : 1.15);
-      if (e.kind === "corr") ctx.setLineDash([4, 4]); else ctx.setLineDash([]);
-
       const dx = b.x - a.x, dy = b.y - a.y;
       const dist = Math.hypot(dx, dy) || 1;
       const ru = u.r * S.cam.z + 3, rv = v.r * S.cam.z + 6;
       if (dist <= ru + rv) continue;
-      const sx = a.x + (dx / dist) * ru, sy = a.y + (dy / dist) * ru;
-      const ex = b.x - (dx / dist) * rv, ey = b.y - (dy / dist) * rv;
+
+      const ux = dx / dist, uy = dy / dist;
+      const nx = -uy, ny = ux;
+      const curveScale = Math.min(1.45, Math.max(0.65, S.cam.z));
+      const off = (e.curveOffset || 0) * curveScale;
+      const cx = (a.x + b.x) / 2 + nx * off;
+      const cy = (a.y + b.y) / 2 + ny * off;
+
+      // Clip curve endpoints cleanly to source & target node rims along curve tangents
+      const t0x = cx - a.x, t0y = cy - a.y;
+      const t0d = Math.hypot(t0x, t0y) || 1;
+      const sx = a.x + (t0x / t0d) * ru, sy = a.y + (t0y / t0d) * ru;
+
+      const t1x = b.x - cx, t1y = b.y - cy;
+      const t1d = Math.hypot(t1x, t1y) || 1;
+      const ex = b.x - (t1x / t1d) * rv, ey = b.y - (t1y / t1d) * rv;
+
+      // Quadratic Bezier midpoint at t = 0.5
+      const mx = 0.25 * sx + 0.5 * cx + 0.25 * ex;
+      const my = 0.25 * sy + 0.5 * cy + 0.25 * ey;
+
+      const inFocus = (!focusSet || (focusSet.has(e.from) && focusSet.has(e.to))) && (!focusEdges || focusEdges.has(e.id));
+      const isSelEdge = S.selectedEdgeId === e.id || (S.selectedEpId && (e.episodes || []).includes(S.selectedEpId));
+      const isHovEdge = S.hoverEdgeId === e.id;
+      const touched = isSelEdge || isHovEdge || hlEdges.has(e.id) || S.hoverId === e.from || S.hoverId === e.to;
+
+      let alpha = e.hard ? 0.94 : (e.sev === "high" ? 0.86 : (e.sev === "medium" ? 0.78 : (dense ? 0.26 : 0.52)));
+      if (!inFocus) alpha = 0.05;
+      else if (selHighlight && !touched) alpha = dense ? 0.06 : 0.12;
+      else if (touched) alpha = 1;
+
+      const strokeCol = edgeColor(e);
+      const baseW = e.hard ? 2.8 : (e.sev === "high" ? 2.2 : (e.sev === "medium" ? 1.85 : 1.35));
+      const lw = (isSelEdge || isHovEdge) ? baseW + 1.1 : (touched ? baseW + 0.5 : baseW);
+
+      // Glow halo for hard User↔Password links or selected/hovered links
+      if ((isSelEdge || isHovEdge || e.hard) && alpha > 0.3) {
+        ctx.save();
+        ctx.beginPath();
+        ctx.moveTo(sx, sy);
+        ctx.quadraticCurveTo(cx, cy, ex, ey);
+        ctx.strokeStyle = (isSelEdge || isHovEdge) ? "rgba(34, 211, 238, 0.38)" : "rgba(192, 132, 252, 0.26)";
+        ctx.lineWidth = lw + 4.5;
+        ctx.setLineDash([]);
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      ctx.strokeStyle = strokeCol;
+      ctx.globalAlpha = alpha;
+      ctx.lineWidth = lw;
+      if (!e.hard && (e.cat === "change" || e.cat === "source")) ctx.setLineDash([5, 4]);
+      else ctx.setLineDash([]);
 
       ctx.beginPath();
       ctx.moveTo(sx, sy);
-      ctx.lineTo(ex, ey);
+      ctx.quadraticCurveTo(cx, cy, ex, ey);
       ctx.stroke();
 
-      // Arrowhead
-      const ang = Math.atan2(dy, dx);
-      const al = Math.max(5, Math.min(9, 7 * S.cam.z));
+      // Arrowhead aligned to end tangent
+      const ang = Math.atan2(ey - cy, ex - cx);
+      const al = Math.max(6, Math.min(10, (e.hard ? 8.5 : 7.5) * Math.max(0.8, S.cam.z)));
       ctx.fillStyle = strokeCol;
       ctx.beginPath();
       ctx.moveTo(ex, ey);
@@ -1138,27 +1301,22 @@
       ctx.closePath();
       ctx.fill();
 
-      // Edge label when zoomed or touched
-      if (S.showEdgeLabels && e.label && (touched || (S.cam.z >= 0.82 && inFocus && !selHighlight))) {
-        const mx = (sx + ex) / 2, my = (sy + ey) / 2;
-        ctx.save();
-        ctx.translate(mx, my);
-        let rot = ang;
-        if (rot > Math.PI / 2 || rot < -Math.PI / 2) rot += Math.PI;
-        ctx.rotate(rot);
-        ctx.font = "500 10px system-ui, sans-serif";
-        ctx.fillStyle = touched ? "#e2e8f0" : "#8b97b4";
-        ctx.textAlign = "center";
-        ctx.textBaseline = "bottom";
-        ctx.fillText(trunc(e.label, 24), 0, -3);
-        ctx.restore();
+      const geom = { e, sx, sy, cx, cy, ex, ey, mx, my, box: null };
+      rendered.push(geom);
+      if (isHovEdge) hoveredEdgeGeom = geom;
+
+      if (S.showEdgeLabels && e.label && alpha > 0.25 && (touched || !dense || e.hard || e.sev === "high" || S.cam.z >= 0.72)) {
+        const prio = isSelEdge ? 0 : (isHovEdge ? 1 : (e.hard ? 2 : (e.sev === "high" ? 3 : (e.sev === "medium" ? 4 : 5))));
+        edgeLabelQueue.push({ geom, isSelEdge, isHovEdge, prio, strokeCol });
       }
     }
     ctx.restore();
+    S.renderedEdges = rendered;
 
-    // 2. Draw Nodes + Collision-Free Labels
+    // 2. Draw Concrete Entity Nodes + Record Node Boxes so Labels Never Cover Nodes
     let hoveredNode = null;
-    const labelQueue = [];
+    const nodeLabelQueue = [];
+    const nodeBoxes = [];
     for (const n of S.nodes) {
       if (!vis.has(n.id)) continue;
       const p = S.pos.get(n.id);
@@ -1166,26 +1324,26 @@
       const sp = worldToScreen(p.x, p.y);
       const r = Math.max(5, n.r * S.cam.z);
       if (sp.x < -80 || sp.x > w + 80 || sp.y < -80 || sp.y > h + 80) continue;
+      nodeBoxes.push({ x0: sp.x - r - 3, y0: sp.y - r - 3, x1: sp.x + r + 3, y1: sp.y + r + 3 });
 
       const isSel = S.selected.has(n.id);
       const isHov = S.hoverId === n.id;
       const inFocus = !focusSet || focusSet.has(n.id);
-      const dim = !inFocus || (selHighlight && !selNeighbors.has(n.id));
+      const dim = !inFocus || (selHighlight && !hlNodes.has(n.id));
       if (isHov) hoveredNode = { n, sp, r };
 
       ctx.save();
       ctx.globalAlpha = dim ? 0.14 : 1;
 
-      // Severity halo for high-severity or HTTP attacks
-      if (!dim && (n.sev === "high" || n.layer === "key" || isSel)) {
+      if (!dim && (n.sev === "high" || n.layer === "key" || isSel || (hasEdgeSel && hlNodes.has(n.id)))) {
         ctx.beginPath();
         ctx.arc(sp.x, sp.y, r + (isSel ? 6 : 4), 0, Math.PI * 2);
-        ctx.fillStyle = isSel ? "rgba(34, 211, 238, 0.25)" :
-          (n.layer === "key" ? "rgba(34, 211, 238, 0.18)" : "rgba(239, 68, 68, 0.22)");
+        ctx.fillStyle = isSel ? "rgba(34, 211, 238, 0.28)" :
+          (n.kind === "cred" ? "rgba(192, 132, 252, 0.25)" :
+            (n.layer === "key" ? "rgba(34, 211, 238, 0.18)" : "rgba(239, 68, 68, 0.22)"));
         ctx.fill();
       }
 
-      // Node shape (hexagon for Log Source, circle for others)
       ctx.beginPath();
       if (n.layer === "source") {
         for (let k = 0; k < 6; k++) {
@@ -1200,15 +1358,12 @@
       ctx.fillStyle = n.color;
       ctx.fill();
 
-      // Crisp border ring
-      ctx.lineWidth = isSel ? 2.6 : (isHov ? 2.2 : 1.4);
+      ctx.lineWidth = isSel ? 2.6 : (isHov ? 2.2 : 1.5);
       ctx.strokeStyle = isSel ? "#ffffff" : (isHov ? "#e2e8f0" : "#0b0e17");
       ctx.stroke();
 
-      // Inner vector icon when large enough
       if (r >= 9) drawIcon(ctx, n.icon, sp.x, sp.y, r);
 
-      // Pin dot indicator
       if (S.pinned.has(n.id)) {
         ctx.beginPath();
         ctx.arc(sp.x + r * 0.72, sp.y - r * 0.72, 3.5, 0, Math.PI * 2);
@@ -1219,39 +1374,77 @@
         ctx.stroke();
       }
 
-      const showLbl = isSel || n.layer === "key" || n.layer === "source" ||
-        (S.cam.z >= 0.7 && (n.sev === "high" || n.deg >= 3)) || S.cam.z >= 0.95;
-      if (showLbl && !isHov && !dim) {
-        const prio = isSel ? 0 : (n.layer === "key" ? 1 : (n.layer === "source" ? 2 : (n.sev === "high" ? 3 : 4)));
-        labelQueue.push({ n, sp, r, isSel, prio });
+      if (!isHov && !dim) {
+        const prio = isSel ? 0 : (n.layer === "key" ? 1 : (n.sev === "high" ? 2 : 3));
+        nodeLabelQueue.push({ n, sp, r, isSel, prio });
       }
       ctx.restore();
     }
 
-    // 2b. Collision-free label pass (highest priority first so labels never mash together)
-    labelQueue.sort((a, b) => a.prio - b.prio || b.n.deg - a.n.deg);
+    // 2b. Collision-Free Node Labels (always highest readability)
+    nodeLabelQueue.sort((a, b) => a.prio - b.prio || b.n.deg - a.n.deg);
     const placed = [];
-    for (const item of labelQueue) {
+    const overlaps = (box, arr) => arr.some((b) => !(box.x1 < b.x0 || box.x0 > b.x1 || box.y1 < b.y0 || box.y0 > b.y1));
+    for (const item of nodeLabelQueue) {
       const { n, sp, r, isSel } = item;
-      ctx.font = (n.layer === "key" || isSel ? "600 " : "500 ") + "11.5px system-ui, -apple-system, sans-serif";
-      const lbl = truncMid(n.label, 28);
+      ctx.font = (n.layer === "key" || isSel ? "600 " : "500 ") + "12px system-ui, -apple-system, sans-serif";
+      const lbl = truncMid(n.label, 30);
       const tw = ctx.measureText(lbl).width;
-      const lx = sp.x + r + 6, ly = sp.y + 4;
-      const box = { x0: lx - 4, y0: ly - 12, x1: lx + tw + 4, y1: ly + 4 };
-      if (!isSel && placed.some((b) => !(box.x1 < b.x0 || box.x0 > b.x1 || box.y1 < b.y0 || box.y0 > b.y1))) {
+      // Place centered beneath node so edge labels between nodes have clean horizontal room
+      const bx = sp.x - tw / 2 - 5, by = sp.y + r + 5;
+      const bw = tw + 10, bh = 17;
+      const box = { x0: bx, y0: by, x1: bx + bw, y1: by + bh };
+      if (!isSel && overlaps(box, placed)) continue;
+      placed.push(box);
+      ctx.fillStyle = "rgba(11, 14, 23, 0.88)";
+      ctx.beginPath();
+      ctx.roundRect ? ctx.roundRect(bx, by, bw, bh, 4) : ctx.rect(bx, by, bw, bh);
+      ctx.fill();
+      ctx.fillStyle = isSel ? "#ffffff" : (n.kind === "cred" ? "#e9d5ff" : (n.layer === "key" ? "#67e8f9" : "#e2e8f0"));
+      ctx.textBaseline = "middle";
+      ctx.fillText(lbl, bx + 5, by + bh / 2);
+    }
+
+    // 2c. Crisp Horizontal Severity Pill Labels on Links (collision-checked against nodes & labels)
+    edgeLabelQueue.sort((a, b) => a.prio - b.prio || (b.geom.e.count || 0) - (a.geom.e.count || 0));
+    for (const item of edgeLabelQueue) {
+      const { geom, isSelEdge, isHovEdge, strokeCol } = item;
+      const e = geom.e;
+      const rawLbl = (e.hard ? "🔑 " : "") + trunc(e.label, isSelEdge || isHovEdge ? 42 : 28);
+      ctx.font = (isSelEdge || e.hard ? "600 " : "500 ") + "10.5px system-ui, -apple-system, sans-serif";
+      const tw = ctx.measureText(rawLbl).width;
+      const pw = tw + 12, ph = 18;
+      const bx = geom.mx - pw / 2, by = geom.my - ph / 2;
+      const box = { x0: bx, y0: by, x1: bx + pw, y1: by + ph };
+      if (!isSelEdge && !isHovEdge && (overlaps(box, placed) || overlaps(box, nodeBoxes))) {
         continue;
       }
       placed.push(box);
-      ctx.fillStyle = "rgba(11, 14, 23, 0.82)";
-      ctx.fillRect(box.x0, box.y0, box.x1 - box.x0, box.y1 - box.y0);
-      ctx.fillStyle = isSel ? "#ffffff" : (n.layer === "key" ? "#67e8f9" : "#dbe4f3");
-      ctx.fillText(lbl, lx, ly);
+      geom.box = box;
+
+      ctx.save();
+      ctx.fillStyle = isSelEdge ? "rgba(14, 116, 144, 0.95)" : (e.hard ? "rgba(46, 16, 101, 0.92)" : "rgba(15, 20, 34, 0.92)");
+      ctx.strokeStyle = (isSelEdge || isHovEdge) ? "#22d3ee" : strokeCol;
+      ctx.lineWidth = (isSelEdge || isHovEdge || e.hard) ? 1.4 : 1;
+      ctx.beginPath();
+      ctx.roundRect ? ctx.roundRect(bx, by, pw, ph, 9) : ctx.rect(bx, by, pw, ph);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = isSelEdge ? "#ffffff" : (e.hard ? "#f3e8ff" : "#f1f5f9");
+      ctx.textBaseline = "middle";
+      ctx.fillText(rawLbl, bx + 6, by + ph / 2);
+      ctx.restore();
     }
 
     // 3. Draw Hover Pill on top of everything
     if (hoveredNode) {
       drawHoverPill(ctx, hoveredNode.n.label + (hoveredNode.n.sublabel ? " · " + hoveredNode.n.sublabel : ""),
         hoveredNode.sp.x, hoveredNode.sp.y, hoveredNode.r);
+    } else if (hoveredEdgeGeom) {
+      const e = hoveredEdgeGeom.e;
+      const epsTxt = (e.episodes || []).length ? (" · " + e.episodes.join(", ")) : "";
+      drawHoverPill(ctx, (e.hard ? "🔑 HARD LINK · " : "") + e.label + " (" + (e.sev || "low").toUpperCase() + epsTxt + ")",
+        hoveredEdgeGeom.mx, hoveredEdgeGeom.my, 8);
     }
 
     // 4. Draw Marquee Box Select
@@ -1283,8 +1476,31 @@
     return null;
   }
 
+  function hitEdge(sx, sy) {
+    // Check label pills first (most intuitive click target), then Bezier curves within 9px
+    for (let i = S.renderedEdges.length - 1; i >= 0; i--) {
+      const g = S.renderedEdges[i];
+      if (g.box && sx >= g.box.x0 - 2 && sx <= g.box.x1 + 2 && sy >= g.box.y0 - 2 && sy <= g.box.y1 + 2) {
+        return g.e;
+      }
+    }
+    let best = null, bestD = 9;
+    for (const g of S.renderedEdges) {
+      for (let s = 1; s < 16; s++) {
+        const t = s / 16, mt = 1 - t;
+        const px = mt * mt * g.sx + 2 * mt * t * g.cx + t * t * g.ex;
+        const py = mt * mt * g.sy + 2 * mt * t * g.cy + t * t * g.ey;
+        const d = Math.hypot(sx - px, sy - py);
+        if (d < bestD) { bestD = d; best = g.e; }
+      }
+    }
+    return best;
+  }
+
   // ── Selection & Cross-Pane Sync ────────────────────────────────────────────
   function selectNode(id, additive) {
+    S.selectedEdgeId = null;
+    S.selectedEpId = null;
     if (!additive) S.selected.clear();
     if (id && S.nodeMap.has(id)) {
       if (additive && S.selected.has(id)) S.selected.delete(id);
@@ -1300,14 +1516,48 @@
     syncTlSelection();
   }
 
-  function clearSelection() {
+  function selectEdge(edgeId, keepEp) {
     S.selected.clear();
     S.primaryId = null;
+    S.selectedEdgeId = edgeId || null;
+    if (!keepEp) {
+      const e = S.edgeMap.get(edgeId) || (S.renderedEdges.find((x) => x.e.id === edgeId) || {}).e;
+      S.selectedEpId = (e && e.episodes && e.episodes.length === 1) ? e.episodes[0] : null;
+    }
     renderCanvas();
     renderInspector();
     renderPalette();
     renderDock();
     syncTlSelection();
+    renderTimeline();
+  }
+
+  function selectEpisode(epId) {
+    S.selected.clear();
+    S.primaryId = null;
+    S.selectedEpId = epId || null;
+    const match = S.edges.find((e) => (e.episodes || []).includes(epId));
+    S.selectedEdgeId = match ? match.id : null;
+    if (match) panToEdge(match.id);
+    else renderCanvas();
+    renderInspector();
+    renderPalette();
+    renderDock();
+    syncTlSelection();
+    renderTimeline();
+  }
+
+  function clearSelection() {
+    S.selected.clear();
+    S.primaryId = null;
+    S.selectedEdgeId = null;
+    S.selectedEpId = null;
+    renderCanvas();
+    renderInspector();
+    renderPalette();
+    renderDock();
+    syncTlSelection();
+    renderTimeline();
   }
 
   // ── Canvas Pointer / Wheel / ContextMenu Interactions ──────────────────────
@@ -1335,7 +1585,8 @@
       } else if (ev.shiftKey) {
         S.marquee = { x0: pt.x, y0: pt.y, x1: pt.x, y1: pt.y };
       } else {
-        S.drag = { type: "pan", start: pt, cam0: { ...S.cam }, moved: false };
+        const eHit = hitEdge(pt.x, pt.y);
+        S.drag = { type: "pan", start: pt, cam0: { ...S.cam }, moved: false, edgeHit: eHit ? eHit.id : null };
         canvas.classList.add("panning");
       }
     });
@@ -1366,9 +1617,11 @@
       if (ev.target === canvas) {
         const hit = hitNode(pt.x, pt.y);
         const hid = hit ? hit.id : null;
-        if (hid !== S.hoverId) {
+        const ehid = hid ? null : ((hitEdge(pt.x, pt.y) || {}).id || null);
+        if (hid !== S.hoverId || ehid !== S.hoverEdgeId) {
           S.hoverId = hid;
-          canvas.classList.toggle("pointer", Boolean(hid));
+          S.hoverEdgeId = ehid;
+          canvas.classList.toggle("pointer", Boolean(hid || ehid));
           renderCanvas();
         }
       }
@@ -1382,6 +1635,8 @@
         const y0 = Math.min(m.y0, m.y1), y1 = Math.max(m.y0, m.y1);
         const { vis } = getVisibleSet();
         if (!ev.ctrlKey && !ev.metaKey) S.selected.clear();
+        S.selectedEdgeId = null;
+        S.selectedEpId = null;
         for (const n of S.nodes) {
           if (!vis.has(n.id)) continue;
           const p = S.pos.get(n.id);
@@ -1409,7 +1664,8 @@
         savePositions();
         renderCanvas();
       } else if (d.type === "pan" && !d.moved) {
-        clearSelection();
+        if (d.edgeHit) selectEdge(d.edgeHit, false);
+        else clearSelection();
       }
     });
 
@@ -1736,11 +1992,26 @@
       for (const s of filtSrc) {
         const nid = "src:" + s.name;
         const active = S.selected.has(nid);
-        const sevCol = s.sev === "high" ? TYPE_COLOR.high : (s.sev === "medium" ? TYPE_COLOR.med : TYPE_COLOR.source);
+        const sevCol = s.sev === "high" ? TYPE_COLOR.high : (s.sev === "medium" ? TYPE_COLOR.medium : TYPE_COLOR.source);
         const row = el("div", {
           class: "pal-src" + (active ? " on" : ""),
           title: s.name + " · " + s.events + " events · " + (s.episodes || []).length + " episodes",
-          onclick: () => { selectNode(nid, false); panToNode(nid); },
+          onclick: () => {
+            if (S.nodeMap.has(nid)) {
+              selectNode(nid, false);
+              panToNode(nid);
+            } else {
+              // Highlight first episode/link from this log source
+              const epId = (s.episodes || [])[0];
+              if (epId) selectEpisode(epId);
+              else {
+                S.showLogSourceEdges = true;
+                buildGraph();
+                runLayout(S.layout, true);
+                if (S.nodeMap.has(nid)) { selectNode(nid, false); panToNode(nid); }
+              }
+            }
+          },
         },
           el("span", { class: "pal-sev", style: { background: sevCol } }),
           el("span", { class: "pal-src-name", text: s.name }),
@@ -1762,7 +2033,7 @@
           title: k.label + " (" + k.sublabel + ")",
           onclick: () => { selectNode(k.id, false); panToNode(k.id); },
         },
-          el("span", { class: "pal-dot", style: { background: TYPE_COLOR.key } }),
+          el("span", { class: "pal-dot", style: { background: k.color } }),
           el("span", { class: "pal-src-name", text: k.label }),
           el("span", { class: "pal-badge", text: String(k.deg) })));
       }
@@ -1771,7 +2042,7 @@
   }
 
   // ── Floating Graph Filters Popover (OGI-style) ─────────────────────────────
-  function renderDensityBar(shownCount) {
+  function renderDensityBar(shownNodes, shownEdges) {
     let bar = $("#ws-density");
     const stage = $("#ws-canvas");
     if (!stage) return;
@@ -1779,23 +2050,23 @@
       bar = el("div", { class: "ws-density", id: "ws-density", hidden: true });
       stage.appendChild(bar);
     }
-    if (S.foldedCount <= 0 && !S.showAllNodes && !S.chainOnly) {
+    if (S.foldedCount <= 0 && !S.showAllNodes && !S.chainOnly && !S.showLogSourceEdges) {
       bar.hidden = true;
       return;
     }
     clearEl(bar);
     const msg = S.foldedCount > 0
-      ? ("Linked & relevant: " + shownCount + " nodes (" + S.foldedCount + " unlinked artifacts hidden)")
-      : ("Showing all " + shownCount + " nodes");
+      ? ("Relevant graph: " + shownNodes + " entities · " + (shownEdges || 0) + " links (" + S.foldedCount + " low-signal hidden)")
+      : ("Showing all " + shownNodes + " entities · " + (shownEdges || 0) + " links");
     bar.appendChild(el("span", { text: msg }));
     bar.appendChild(el("button", {
       class: S.showAllNodes ? "on" : "",
-      text: S.showAllNodes ? "Linked & relevant only" : "Show all",
+      text: S.showAllNodes ? "Relevant only" : "Show all",
       onclick: () => { S.showAllNodes = !S.showAllNodes; runLayout(S.layout, true); },
     }));
     bar.appendChild(el("button", {
       class: S.chainOnly ? "on" : "",
-      text: S.chainOnly ? "All episodes" : "Chain only",
+      text: S.chainOnly ? "All links" : "Chain only",
       onclick: () => { S.chainOnly = !S.chainOnly; runLayout(S.layout, true); },
     }));
     bar.hidden = false;
@@ -1806,15 +2077,49 @@
     if (!pop) return;
     clearEl(pop);
 
+    pop.appendChild(el("div", { class: "flt-sec", text: "Link Severity" }));
+    for (const sev of ["high", "medium", "low"]) {
+      const cnt = S.edges.filter((e) => !e.hard && e.sev === sev).length;
+      const cb = el("input", {
+        type: "checkbox", checked: S.sevs[sev],
+        onchange: (ev) => { S.sevs[sev] = ev.target.checked; renderCanvas(); },
+      });
+      pop.appendChild(el("label", { class: "flt-row" }, cb,
+        el("span", { class: "pal-dot", style: { background: TYPE_COLOR[sev] } }),
+        el("span", { text: sev.toUpperCase() }),
+        el("span", { class: "flt-cnt", text: String(cnt) })));
+    }
+
+    pop.appendChild(el("div", { class: "flt-sec", text: "Link Types" }));
+    const catDefs = [
+      ["user_cred", "Hard User ↔ Password", "#c084fc"],
+      ["http", "HTTP Payload Attacks", TYPE_COLOR.high],
+      ["detection", "Detections", TYPE_COLOR.medium],
+      ["exfil", "Exfiltration / C2", TYPE_COLOR.high],
+      ["cred", "Credential Disclosures", TYPE_COLOR.cred],
+      ["logon", "Notable Logons", TYPE_COLOR.account],
+      ["change", "Behavior Changes", TYPE_COLOR.low],
+    ];
+    for (const [cat, label, col] of catDefs) {
+      const cnt = S.edges.filter((e) => e.cat === cat).length;
+      if (!cnt && cat !== "user_cred") continue;
+      const cb = el("input", {
+        type: "checkbox", checked: S.cats[cat] !== false,
+        onchange: (ev) => { S.cats[cat] = ev.target.checked; renderCanvas(); },
+      });
+      pop.appendChild(el("label", { class: "flt-row" }, cb,
+        el("span", { class: "pal-dot", style: { background: col } }),
+        el("span", { text: label }),
+        el("span", { class: "flt-cnt", text: String(cnt) })));
+    }
+
+    pop.appendChild(el("div", { class: "flt-sec", text: "Entity Nodes" }));
     const layerDefs = [
       ["key", "Key Entities", TYPE_COLOR.key],
-      ["source", "Log Sources", TYPE_COLOR.source],
-      ["entity", "Signal Entities", TYPE_COLOR.ip],
-      ["episode", "Attack Episodes", TYPE_COLOR.high],
-      ["http", "HTTP Payloads", TYPE_COLOR.http],
-      ["cred", "Credentials", TYPE_COLOR.cred],
+      ["entity", "Affected Entities", TYPE_COLOR.ip],
+      ["cred", "Credentials (K#)", TYPE_COLOR.cred],
+      ["source", "Log Source Anomalies", TYPE_COLOR.source],
     ];
-    pop.appendChild(el("div", { class: "flt-sec", text: "Graph Layers" }));
     for (const [key, label, col] of layerDefs) {
       const cnt = S.nodes.filter((n) => n.layer === key).length;
       const cb = el("input", {
@@ -1827,39 +2132,203 @@
         el("span", { class: "flt-cnt", text: String(cnt) })));
     }
 
-    pop.appendChild(el("div", { class: "flt-sec", text: "Episode Severity" }));
-    for (const sev of ["high", "medium", "low"]) {
-      const cb = el("input", {
-        type: "checkbox", checked: S.sevs[sev],
-        onchange: (ev) => { S.sevs[sev] = ev.target.checked; renderCanvas(); },
-      });
-      pop.appendChild(el("label", { class: "flt-row" }, cb,
-        el("span", { class: "pal-dot", style: { background: TYPE_COLOR[sev] } }),
-        el("span", { text: sev.toUpperCase() })));
-    }
-
     pop.appendChild(el("div", { class: "flt-sec", text: "Display" }));
     pop.appendChild(el("label", { class: "flt-row" },
+      el("input", {
+        type: "checkbox", checked: S.showLogSourceEdges,
+        onchange: (ev) => { S.showLogSourceEdges = ev.target.checked; buildGraph(); runLayout(S.layout, true); },
+      }),
+      el("span", { text: "Show all log-source links" })));
+    pop.appendChild(el("label", { class: "flt-row" },
       el("input", { type: "checkbox", checked: S.showAllNodes, onchange: (ev) => { S.showAllNodes = ev.target.checked; runLayout(S.layout, true); } }),
-      el("span", { text: "Include unlinked artifacts" })));
+      el("span", { text: "Include low-signal links" })));
     pop.appendChild(el("label", { class: "flt-row" },
       el("input", { type: "checkbox", checked: S.chainOnly, onchange: (ev) => { S.chainOnly = ev.target.checked; runLayout(S.layout, true); } }),
-      el("span", { text: "Attack chain episodes only" })));
+      el("span", { text: "Attack chain links only" })));
     pop.appendChild(el("label", { class: "flt-row" },
       el("input", { type: "checkbox", checked: S.showEdgeLabels, onchange: (ev) => { S.showEdgeLabels = ev.target.checked; renderCanvas(); } }),
-      el("span", { text: "Edge labels" })));
+      el("span", { text: "Link labels" })));
     pop.appendChild(el("label", { class: "flt-row" },
       el("input", { type: "checkbox", checked: S.fadeUnselected, onchange: (ev) => { S.fadeUnselected = ev.target.checked; renderCanvas(); } }),
       el("span", { text: "Fade unselected" })));
   }
 
-  // ── Right Sidebar: Context Inspector (OGI-style) ───────────────────────────
+  // ── Right Sidebar: Context Inspector (Link Inspector + Node Inspector + Overview) ─
+  function renderEpisodeCardForInspector(ep) {
+    return el("div", { class: "ins-ep-card sev-" + (ep.sev || "low") },
+      el("div", { class: "ins-ep-card-top" },
+        el("span", { class: "badge b-" + (ep.sev || "low"), text: ep.id + " · " + (ep.sev || "low").toUpperCase() }),
+        ep.state === "chain" ? el("span", { class: "badge b-chain", text: "CHAIN" }) : null,
+        ep.source ? el("span", { class: "badge b-src", text: truncMid(ep.source, 26) }) : null),
+      el("div", { class: "dk-card-title", style: { fontSize: "12px", marginBottom: "3px" }, text: ep.headline || ep.what }),
+      ep.summary ? el("div", { class: "ins-k", style: { lineHeight: "1.4", marginBottom: "5px" }, text: ep.summary }) : null,
+      el("div", { class: "ins-actions" },
+        el("button", {
+          text: ep.marked ? "↺ Restore" : "⊘ Baseline",
+          onclick: () => toggleBaselineMark(ep),
+        }),
+        el("button", { text: "⏱ Zoom Timeline", onclick: () => zoomTimelineToEpisode(ep) })));
+  }
+
+  function renderEdgeInspector(host, e) {
+    const u = S.nodeMap.get(e.from);
+    const v = S.nodeMap.get(e.to);
+    const col = edgeColor(e);
+    const epObjs = (e.episodes || []).map((id) => S.epMap.get(id)).filter(Boolean);
+    if (S.selectedEpId && !epObjs.some((x) => x.id === S.selectedEpId)) {
+      const selEp = S.epMap.get(S.selectedEpId);
+      if (selEp) epObjs.unshift(selEp);
+    }
+
+    const headBadges = el("div", { class: "ins-type" },
+      el("span", { class: "pal-dot", style: { background: col } }),
+      e.hard ? el("span", { class: "badge b-hard", text: "🔑 HARD LINK" }) : el("span", { class: "badge b-" + (e.sev || "low"), text: (e.sev || "low").toUpperCase() }),
+      el("span", { text: CAT_LABELS[e.cat] || e.cat.toUpperCase() }));
+
+    const flow = el("div", { class: "ins-edge-flow" },
+      u ? el("button", {
+        class: "ins-node-chip", title: "Jump to source entity " + u.label,
+        onclick: () => { selectNode(u.id, false); panToNode(u.id); },
+      }, el("span", { class: "pal-dot", style: { background: u.color } }), truncMid(u.label, 22)) : null,
+      el("span", { class: "ins-edge-arrow", text: e.hard ? "══▶" : "──▶" }),
+      v ? el("button", {
+        class: "ins-node-chip", title: "Jump to target entity " + v.label,
+        onclick: () => { selectNode(v.id, false); panToNode(v.id); },
+      }, el("span", { class: "pal-dot", style: { background: v.color } }), truncMid(v.label, 22)) : null);
+
+    host.appendChild(el("div", { class: "ins-head" },
+      headBadges,
+      el("div", { class: "ins-val", text: e.label }),
+      flow));
+
+    const body = el("div", { class: "ins-body" });
+    body.appendChild(el("div", { class: "ins-sec", text: "Link Properties" }));
+    const kv = el("div", { class: "ins-kv" });
+    addKv(kv, "Severity", e.hard ? "HARD IDENTITY (" + (e.sev || "high").toUpperCase() + ")" : (e.sev || "low").toUpperCase());
+    addKv(kv, "Events / Reqs", fmtNum(e.count || 1));
+    addKv(kv, "First seen", utc(e.t0, true));
+    addKv(kv, "Last seen", utc(e.t1, true));
+    addKv(kv, "Log sources", (e.sources || []).join(", ") || "—");
+    body.appendChild(kv);
+
+    if (e.summary) {
+      body.appendChild(el("div", { class: "ins-sec", text: "Summary" }));
+      body.appendChild(el("div", { class: "dk-ans-txt", text: e.summary }));
+    }
+
+    // If this edge is a bundled parallel link, list every constituent link clearly
+    if (Array.isArray(e.bundled) && e.bundled.length > 1) {
+      body.appendChild(el("div", { class: "ins-sec", text: "Bundled Events (" + e.bundled.length + ")" }));
+      for (const sub of e.bundled) {
+        body.appendChild(el("div", {
+          class: "ins-conn",
+          onclick: () => selectEdge(sub.id, false),
+        },
+          el("span", { class: "ins-conn-rel" },
+            el("span", { class: "pal-dot", style: { background: edgeColor(sub) } }),
+            (sub.sev || "low").toUpperCase() + " · " + fmtNum(sub.count) + " ev"),
+          el("span", { class: "ins-conn-tgt", text: sub.label })));
+      }
+    }
+
+    // Linked Episodes with Baseline & Zoom Timeline actions
+    if (epObjs.length) {
+      body.appendChild(el("div", { class: "ins-sec", text: "Episodes (" + epObjs.length + ")" }));
+      for (const ep of epObjs) body.appendChild(renderEpisodeCardForInspector(ep));
+    }
+
+    // Matching HTTP Payloads when this is an HTTP link or shares episodes/endpoints
+    const httpItems = ((S.snap.http_analysis || {}).items || []).filter((it) => {
+      if (e.cat === "http") {
+        const siteMatch = v && it.site && it.site.toLowerCase() === v.label.toLowerCase();
+        const ipMatch = u && (it.source_ips || []).some((ip) => ip.toLowerCase() === u.label.toLowerCase());
+        if (siteMatch && (ipMatch || !(it.source_ips || []).length)) return true;
+      }
+      return (e.episodes || []).some((eid) => (it.episodes || []).includes(eid));
+    });
+    if (httpItems.length) {
+      body.appendChild(el("div", { class: "ins-sec", text: "Decoded HTTP Payloads (" + httpItems.length + ")" }));
+      for (const p of httpItems.slice(0, 6)) {
+        body.appendChild(el("div", { class: "code-snip", style: { marginBottom: "5px" }, text: (p.param ? p.param + "=" : "") + p.decoded }));
+      }
+      body.appendChild(el("button", {
+        class: "dk-btn", text: "Open in HTTP & Network tab →",
+        onclick: () => switchTab("http"),
+      }));
+    }
+
+    // Interpreted Events from linked episodes
+    const evRows = [];
+    for (const ep of epObjs) {
+      for (const evRow of (ep.events || []).slice(0, 6)) {
+        const t = evRow[0], h = evRow[1], raw = evRow[2];
+        let summary = evRow[3], fields = evRow[4];
+        if (!summary) {
+          const ci = clientInterpretEvent(raw, ep);
+          summary = ci.summary;
+          fields = ci.fields;
+        }
+        evRows.push({ ep, t: t || ep.t, host: h, summary, fields: fields || {}, raw });
+      }
+    }
+    if (evRows.length) {
+      body.appendChild(el("div", { class: "ins-sec", text: "Interpreted Events (" + evRows.length + ")" }));
+      for (const r of evRows.slice(0, 8)) {
+        const box = el("div", { class: "ins-ev-row" },
+          el("div", { class: "mono", style: { fontSize: "10px", color: "#8b97b4", marginBottom: "2px" }, text: utc(r.t, true) + (r.host ? (" · " + r.host) : "") }),
+          el("div", { class: "ev-interp", style: { fontSize: "11.5px" }, text: r.summary }));
+        if (r.raw) {
+          const rawBox = el("div", { class: "code-snip ev-raw-box", hidden: true, text: r.raw });
+          const rawBtn = el("button", {
+            class: "ev-raw-btn", text: "Raw log ▸",
+            onclick: () => { rawBox.hidden = !rawBox.hidden; rawBtn.textContent = rawBox.hidden ? "Raw log ▸" : "Hide raw ▾"; },
+          });
+          box.appendChild(rawBtn);
+          box.appendChild(rawBox);
+        }
+        body.appendChild(box);
+      }
+      body.appendChild(el("button", {
+        class: "dk-btn", text: "Open all in Key Events →",
+        onclick: () => switchTab("events"),
+      }));
+    }
+
+    host.appendChild(body);
+  }
+
   function renderInspector() {
     const host = $("#ws-inspector");
     if (!host) return;
     clearEl(host);
     const snap = S.snap;
     if (!snap) return;
+
+    // 1. Selected Link Inspector
+    if (S.selectedEdgeId) {
+      const ren = S.renderedEdges.find((x) => x.e.id === S.selectedEdgeId);
+      const edge = (ren && ren.e) || S.edgeMap.get(S.selectedEdgeId);
+      if (edge) {
+        renderEdgeInspector(host, edge);
+        return;
+      }
+    }
+
+    // 2. Selected Episode without a visible edge (e.g. baseline/filtered episode clicked from Timeline/Chain)
+    if (S.selectedEpId && !S.primaryId) {
+      const ep = S.epMap.get(S.selectedEpId);
+      if (ep) {
+        host.appendChild(el("div", { class: "ins-head" },
+          el("div", { class: "ins-type" },
+            el("span", { class: "badge b-" + (ep.sev || "low"), text: ep.id + " · " + (ep.sev || "low").toUpperCase() }),
+            el("span", { text: ep.source || "Episode" })),
+          el("div", { class: "ins-val", text: ep.headline || ep.what })));
+        const body = el("div", { class: "ins-body" });
+        body.appendChild(renderEpisodeCardForInspector(ep));
+        host.appendChild(body);
+        return;
+      }
+    }
 
     const n = S.primaryId ? S.nodeMap.get(S.primaryId) : null;
     if (!n) {
@@ -1891,23 +2360,24 @@
       addKv(kv, "Baseline", (k.episodes_baseline || 0) + " hidden");
       body.appendChild(kv);
 
+      body.appendChild(el("div", { class: "ins-sec", text: "Link Legend" }));
+      const leg = el("div", { class: "ins-kv" });
+      addKv(leg, "Red link", "High-severity detection / exploit / exfil");
+      addKv(leg, "Amber link", "Medium-severity detection / logon anomaly");
+      addKv(leg, "Violet link", "Hard identity link (User ══▶ Password)");
+      addKv(leg, "Slate link", "Low-severity context / behavior change");
+      body.appendChild(leg);
+
       body.appendChild(el("div", { class: "ins-sec", text: "Tips" }));
-      body.appendChild(el("div", { class: "ins-k", text: "Click any node to inspect properties & connections. Right-click a node to run Splunk transforms, focus 1-hop/2-hop, pin, or mark baseline. Shift+drag selects multiple nodes." }));
+      body.appendChild(el("div", { class: "ins-k", text: "Click any colored link to inspect its events, episodes, HTTP payloads, and baseline actions. Click any entity node to inspect its connections or right-click to expand in Splunk." }));
       host.appendChild(body);
       return;
     }
 
-    // Selected Node Header
+    // 3. Selected Entity Node Inspector
     const actions = el("div", { class: "ins-actions" });
     if (!OFFLINE && (n.layer === "entity" || n.layer === "key")) {
       actions.appendChild(el("button", { class: "primary", text: "⚡ Expand in Splunk", onclick: () => expandEntityInSplunk(n.data.value || n.label) }));
-    }
-    if (n.layer === "episode") {
-      actions.appendChild(el("button", {
-        text: n.data.marked ? "↺ Restore" : "⊘ Baseline",
-        onclick: () => toggleBaselineMark(n.data),
-      }));
-      actions.appendChild(el("button", { text: "⏱ Peak", onclick: () => zoomTimelineToEpisode(n.data) }));
     }
     actions.appendChild(el("button", {
       text: S.focusMode === 1 ? "✕ Unfocus" : "◎ 1-hop",
@@ -1934,18 +2404,6 @@
       addKv(kv, "Peak / bin", fmtNum(n.data.peak));
       addKv(kv, "Episodes", String((n.data.episodes || []).length));
       addKv(kv, "HTTP hits", String(n.data.http_matches || 0));
-    } else if (n.layer === "episode") {
-      addKv(kv, "Source", n.data.source || "—");
-      addKv(kv, "State", n.data.state + (n.data.marked ? " (marked baseline)" : ""));
-      addKv(kv, "Amount", n.data.amount || "—");
-      addKv(kv, "Hosts", (n.data.hosts || []).join(", ") || "—");
-      addKv(kv, "Why", n.data.why || "—");
-    } else if (n.layer === "http") {
-      addKv(kv, "Category", n.data.category_label);
-      addKv(kv, "Stage", n.data.stage);
-      addKv(kv, "Target", n.data.site || "—");
-      addKv(kv, "Requests", fmtNum(n.data.requests));
-      addKv(kv, "Source IPs", (n.data.source_ips || []).join(", ") || "—");
     } else if (n.layer === "cred") {
       addKv(kv, "Ref", n.data.ref);
       addKv(kv, "Verdict", n.data.verdict);
@@ -1959,27 +2417,11 @@
     }
     body.appendChild(kv);
 
-    // Episode summary or HTTP payload samples
-    if (n.layer === "episode" && n.data.summary) {
-      body.appendChild(el("div", { class: "ins-sec", text: "Summary" }));
-      body.appendChild(el("div", { class: "dk-ans-txt", text: n.data.summary }));
-    }
-    if (n.layer === "http" && (n.data.items || []).length) {
-      body.appendChild(el("div", { class: "ins-sec", text: "Decoded Payloads (" + n.data.items.length + ")" }));
-      for (const p of n.data.items.slice(0, 6)) {
-        body.appendChild(el("div", { class: "code-snip", style: { marginBottom: "5px" }, text: (p.param ? p.param + "=" : "") + p.decoded }));
-      }
-      body.appendChild(el("button", {
-        class: "dk-btn", text: "Open in HTTP & Network tab →",
-        onclick: () => switchTab("http"),
-      }));
-    }
-
-    // Connections list (OGI style)
+    // Connections list: shows severity-colored semantic links (click to inspect link details!)
     const conns = S.edges.filter((e) => e.from === n.id || e.to === n.id);
-    body.appendChild(el("div", { class: "ins-sec", text: "Connections (" + conns.length + ")" }));
+    body.appendChild(el("div", { class: "ins-sec", text: "Event Links (" + conns.length + ")" }));
     if (!conns.length) {
-      body.appendChild(el("div", { class: "ins-k", text: "No visible connections." }));
+      body.appendChild(el("div", { class: "ins-k", text: "No visible event links." }));
     } else {
       for (const e of conns.slice(0, 60)) {
         const out = e.from === n.id;
@@ -1987,9 +2429,12 @@
         if (!other) continue;
         body.appendChild(el("div", {
           class: "ins-conn",
-          onclick: () => { selectNode(other.id, false); panToNode(other.id); },
+          title: "Click to inspect this link's events & episodes",
+          onclick: () => { selectEdge(e.id, false); panToEdge(e.id); },
         },
-          el("span", { class: "ins-conn-rel", text: (out ? (e.label + " →") : ("← " + e.label)) }),
+          el("span", { class: "ins-conn-rel" },
+            el("span", { class: "pal-dot", style: { background: edgeColor(e) } }),
+            (e.hard ? "🔑 " : "") + (out ? (e.label + " →") : ("← " + e.label))),
           el("span", { class: "ins-conn-tgt", text: other.label })));
       }
     }
@@ -2058,7 +2503,7 @@
     const selN = S.primaryId ? S.nodeMap.get(S.primaryId) : null;
     return (snap.episodes || []).filter((e) => {
       if (!S.showBase && (e.state === "base" || e.marked)) return false;
-      if (S.tl.playhead !== null && !nodeInTime({ t0: e.t, t1: e.t1 || e.t, layer: "episode" })) return false;
+      if (S.tl.playhead !== null && !itemInTime({ t0: e.t, t1: e.t1 || e.t, layer: "entity" })) return false;
       if (selN && selN.layer === "source" && e.source !== selN.data.name) return false;
       return true;
     });
@@ -2083,11 +2528,10 @@
       host.appendChild(el("div", { class: "dk-empty", text: "No signal episodes match the current filters or playhead window." }));
     } else {
       for (const ep of eps) {
-        const nid = "ep:" + ep.id;
-        const on = S.selected.has(nid);
+        const on = S.selectedEpId === ep.id;
         const card = el("div", {
           class: "dk-card sev-" + (ep.sev || "low") + (on ? " on" : "") + (ep.marked ? " marked" : ""),
-          onclick: () => { selectNode(nid, false); panToNode(nid); },
+          onclick: () => selectEpisode(ep.id),
         },
           el("div", { class: "dk-card-top" },
             el("span", { class: "badge b-" + (ep.sev || "low"), text: ep.id + " · " + (ep.sev || "low").toUpperCase() }),
@@ -2197,8 +2641,8 @@
         cell.appendChild(rawBox);
       }
       tbody.appendChild(el("tr", {
-        class: S.selected.has(nid) ? "on" : "",
-        onclick: () => { selectNode(nid, false); panToNode(nid); },
+        class: S.selectedEpId === r.ep.id ? "on" : "",
+        onclick: () => selectEpisode(r.ep.id),
       },
         el("td", { class: "mono", style: { whiteSpace: "nowrap" }, text: utc(r.t, true) }),
         el("td", { class: "mono", text: r.ep.id }),
@@ -2277,10 +2721,15 @@
         el("th", { text: "Source IPs" }), el("th", { text: "Status" }), el("th", { text: "Reqs" }))));
     const tbody = el("tbody");
     for (const it of rows.slice(0, 250)) {
-      const nid = "http:" + it.category + "|" + it.stage + "|" + (it.site || "");
+      const matchEdge = S.edges.find((e) => e.cat === "http" &&
+        ((it.episodes || []).some((eid) => (e.episodes || []).includes(eid)) ||
+          (it.site && (S.nodeMap.get(e.to) || {}).label && S.nodeMap.get(e.to).label.toLowerCase() === it.site.toLowerCase())));
       tbody.appendChild(el("tr", {
-        class: S.selected.has(nid) ? "on" : "",
-        onclick: () => { if (S.nodeMap.has(nid)) { selectNode(nid, false); panToNode(nid); } },
+        class: matchEdge && S.selectedEdgeId === matchEdge.id ? "on" : "",
+        onclick: () => {
+          if (matchEdge) { selectEdge(matchEdge.id, false); panToEdge(matchEdge.id); }
+          else if ((it.episodes || [])[0]) selectEpisode(it.episodes[0]);
+        },
       },
         el("td", null, el("span", { class: "badge b-" + (it.sev || "low"), text: it.stage.toUpperCase() })),
         el("td", null, el("span", { class: "badge b-http", text: it.category_label })),
@@ -2323,13 +2772,21 @@
           el("th", { text: "Value" }), el("th", { text: "Hosts" }), el("th", { text: "Action" }))));
       const tbody = el("tbody");
       for (const c of S.creds) {
-        const nid = "cred:" + c.ref;
-        const canExpand = !OFFLINE && c.verdict === "clear" && c.value;
+        const isClear = c.verdict === "in clear" || c.verdict === "clear";
+        const keyNid = c.value ? ("key:" + String(c.value).toLowerCase()) : "";
+        const nid = (keyNid && S.nodeMap.has(keyNid)) ? keyNid : ("cred:" + c.ref);
+        const canExpand = !OFFLINE && isClear && c.value;
         tbody.appendChild(el("tr", {
-          onclick: () => { if (S.nodeMap.has(nid)) { selectNode(nid, false); panToNode(nid); } },
+          onclick: () => {
+            if (S.nodeMap.has(nid)) { selectNode(nid, false); panToNode(nid); }
+            else {
+              const he = S.edges.find((e) => e.hard && e.label.includes(c.ref));
+              if (he) { selectEdge(he.id, false); panToEdge(he.id); }
+            }
+          },
         },
           el("td", { class: "mono", text: c.ref }),
-          el("td", null, el("span", { class: "badge " + (c.verdict === "clear" ? "b-high" : "b-low"), text: c.verdict })),
+          el("td", null, el("span", { class: "badge " + (isClear ? "b-high" : "b-low"), text: c.verdict })),
           el("td", { class: "mono", text: c.account || "not named" }),
           el("td", { class: "mono", text: c.value || "—" }),
           el("td", { class: "mono", text: (c.hosts || []).join(", ") || "—" }),
@@ -2355,7 +2812,12 @@
           el("th", { text: "Fail" }), el("th", { text: "Lock" }), el("th", { text: "Sources" }))));
       const tbody = el("tbody");
       for (const r of rows) {
-        tbody.appendChild(el("tr", null,
+        const matchEdge = S.edges.find((e) => e.cat === "logon" &&
+          (S.nodeMap.get(e.from) || {}).label && S.nodeMap.get(e.from).label.toLowerCase() === String(r.account || "").toLowerCase() &&
+          (S.nodeMap.get(e.to) || {}).label && S.nodeMap.get(e.to).label.toLowerCase() === String(r.host || "").toLowerCase());
+        tbody.appendChild(el("tr", {
+          onclick: () => { if (matchEdge) { selectEdge(matchEdge.id, false); panToEdge(matchEdge.id); } },
+        },
           el("td", { class: "mono", text: r.account }),
           el("td", { class: "mono", text: r.host }),
           el("td", { class: "mono", text: String(r.ok) }),
@@ -2380,8 +2842,10 @@
         const firstVal = (r.values || [])[0] || "";
         tbody.appendChild(el("tr", {
           onclick: () => {
-            const nid = "ent:" + r.typ + ":" + firstVal.toLowerCase();
-            if (S.nodeMap.has(nid)) { selectNode(nid, false); panToNode(nid); }
+            const low = firstVal.toLowerCase();
+            const matchN = S.nodes.find((n) => n.label.toLowerCase() === low);
+            if (matchN) { selectNode(matchN.id, false); panToNode(matchN.id); }
+            else if ((r.episodes || [])[0]) selectEpisode(r.episodes[0]);
           },
         },
           el("td", null, el("span", { class: "badge b-src", text: r.typ })),
@@ -2496,7 +2960,7 @@
       svg.appendChild(svgEl("line", { x1: 0, y1: y + LANE_H, x2: W, y2: y + LANE_H, stroke: "#1a2136" }));
       svg.appendChild(svgEl("circle", {
         cx: 10, cy: y + LANE_H / 2, r: 3.2,
-        fill: topSev === 0 ? TYPE_COLOR.high : (topSev === 1 ? TYPE_COLOR.med : TYPE_COLOR.source),
+        fill: topSev === 0 ? TYPE_COLOR.high : (topSev === 1 ? TYPE_COLOR.medium : TYPE_COLOR.source),
       }));
 
       const lbl = svgEl("text", {
@@ -2535,7 +2999,7 @@
         const bw = Math.max(8, x1 - x0);
         const isWide = bw > 140;
         const col = TYPE_COLOR[ep.sev] || TYPE_COLOR.low;
-        const sel = S.selected.has("ep:" + ep.id);
+        const sel = S.selectedEpId === ep.id || (S.selectedEdgeId && ((S.edgeMap.get(S.selectedEdgeId) || {}).episodes || []).includes(ep.id));
         const rect = svgEl("rect", {
           x: x0, y: y + 4, width: bw, height: LANE_H - 8, rx: 4,
           fill: col, opacity: sel ? 0.95 : (isWide ? 0.34 : 0.82),
@@ -2546,8 +3010,7 @@
         rect.addEventListener("mouseleave", hideTip);
         rect.addEventListener("click", (ev) => {
           ev.stopPropagation();
-          selectNode("ep:" + ep.id, false);
-          panToNode("ep:" + ep.id);
+          selectEpisode(ep.id);
         });
         svg.appendChild(rect);
         if (bw >= 24) {
@@ -2604,22 +3067,30 @@
     switchTab("timeline");
   }
 
+  function selectedEpisodeObj() {
+    if (S.selectedEpId && S.epMap.has(S.selectedEpId)) return S.epMap.get(S.selectedEpId);
+    if (S.selectedEdgeId) {
+      const e = S.edgeMap.get(S.selectedEdgeId);
+      const eid = e && (e.episodes || [])[0];
+      if (eid && S.epMap.has(eid)) return S.epMap.get(eid);
+    }
+    return null;
+  }
+
   function syncTlSelection() {
     const btn = $("#tl-peak");
     if (!btn) return;
-    const n = S.primaryId ? S.nodeMap.get(S.primaryId) : null;
-    btn.disabled = !(n && n.layer === "episode");
+    btn.disabled = !selectedEpisodeObj();
   }
 
   function stepEpisode(dir) {
     const eps = (S.snap.episodes || []).filter((e) => S.showBase || (e.state !== "base" && !e.marked));
     if (!eps.length) return;
-    const curN = S.primaryId ? S.nodeMap.get(S.primaryId) : null;
-    let idx = curN && curN.layer === "episode" ? eps.findIndex((e) => e.id === curN.data.id) : (dir > 0 ? -1 : eps.length);
+    const curEp = selectedEpisodeObj();
+    let idx = curEp ? eps.findIndex((e) => e.id === curEp.id) : (dir > 0 ? -1 : eps.length);
     idx = (idx + dir + eps.length) % eps.length;
     const ep = eps[idx];
-    selectNode("ep:" + ep.id, false);
-    panToNode("ep:" + ep.id);
+    selectEpisode(ep.id);
     setPlayhead(ep.t1 || ep.t);
   }
 
@@ -2659,7 +3130,7 @@
       el("strong", { text: "Marked as Baseline (" + marked.length + ")" }),
       el("button", { class: "dk-btn", text: "Close", onclick: () => { d.hidden = true; } })));
     if (!marked.length) {
-      d.appendChild(el("div", { class: "ins-k", text: "No episodes marked as baseline yet. Right-click any episode node or click Baseline on an Attack Chain card." }));
+      d.appendChild(el("div", { class: "ins-k", text: "No episodes marked as baseline yet. Click any link on the graph and click Baseline, or click Baseline on an Attack Chain card." }));
     } else {
       for (const ep of marked) {
         d.appendChild(el("div", { class: "dk-card" },
@@ -2804,8 +3275,8 @@
     onClick("#tl-step", () => stepEpisode(1));
     onClick("#tl-play", togglePlay);
     onClick("#tl-peak", () => {
-      const n = S.primaryId ? S.nodeMap.get(S.primaryId) : null;
-      if (n && n.layer === "episode") zoomTimelineToEpisode(n.data);
+      const ep = selectedEpisodeObj();
+      if (ep) zoomTimelineToEpisode(ep);
     });
     onClick("#tl-all", () => { S.tl.z0 = S.tl.t0; S.tl.z1 = S.tl.t1; renderTimeline(); });
     onClick("#tl-live", () => { S.tl.playing = false; setPlayhead(null); });

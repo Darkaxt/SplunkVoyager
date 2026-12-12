@@ -642,6 +642,260 @@ def _sources_graph(res, out_eps, ents, http_analysis):
     return rows
 
 
+def _build_relations(out_eps, raw_creds, cred_key_map, logon_rows, http_analysis, keys):
+    """Build direct semantic Entity -> Entity links (with severity, episodes, sources, and User <-> Password
+    hard identity links) so detected events render as severity-colored links rather than extra graph nodes."""
+    sev_rank = {"high": 0, "medium": 1, "low": 2}
+    key_low = {k.lower(): k for k in (keys or ())}
+    by_key = {}
+
+    def norm_typ(t, val):
+        t = str(t or "").strip().lower()
+        if t in ("key", ""):
+            return infer_type(val)
+        if t in ("user", "username", "acct"):
+            return "account"
+        if t in ("ip_address", "client_ip", "src_ip"):
+            return "ip"
+        if t in ("site", "computer", "server"):
+            return "host"
+        return t
+
+    def add_rel(ft, fv, tt, tv, label, cat, sev="low", *, hard=False, relevant=True,
+                ep_id=None, ep_ids=None, source=None, sources=None, count=1, t0=None, t1=None, summary=""):
+        fv, tv = str(fv or "").strip(), str(tv or "").strip()
+        if not fv or not tv or fv.lower() == tv.lower():
+            return
+        if fv in ("(unknown host)", "not named", "-") or tv in ("(unknown host)", "not named", "-"):
+            return
+        ft = "cred_key" if ft == "cred_key" else norm_typ(ft, fv)
+        tt = "cred_key" if tt == "cred_key" else norm_typ(tt, tv)
+        # Canonicalize mapped key entity casing
+        if ft != "source" and ft != "cred" and fv.lower() in key_low:
+            fv = key_low[fv.lower()]
+        if tt != "source" and tt != "cred" and tv.lower() in key_low:
+            tv = key_low[tv.lower()]
+        # Merge identical (from, to, cat, short_label) links across episodes
+        short_lbl = str(label or cat).strip()[:64]
+        k = (ft, fv.lower(), tt, tv.lower(), cat, short_lbl.lower())
+        r = by_key.get(k)
+        if r is None:
+            r = by_key[k] = {
+                "from_typ": ft, "from_val": fv, "to_typ": tt, "to_val": tv,
+                "label": short_lbl, "cat": cat, "sev": sev, "hard": bool(hard),
+                "relevant": bool(relevant), "episodes": [], "sources": [],
+                "count": 0, "t0": None, "t1": None, "summary": str(summary or ""),
+            }
+        else:
+            if sev_rank.get(sev, 2) < sev_rank.get(r["sev"], 2):
+                r["sev"] = sev
+            if hard:
+                r["hard"] = True
+            if relevant:
+                r["relevant"] = True
+            if summary and not r["summary"]:
+                r["summary"] = str(summary)
+        r["count"] += max(1, int(count or 1))
+        for eid in ([ep_id] if ep_id else []) + list(ep_ids or []):
+            if eid and eid not in r["episodes"]:
+                r["episodes"].append(eid)
+        for src_name in ([source] if source else []) + list(sources or []):
+            if src_name and src_name not in r["sources"]:
+                r["sources"].append(src_name)
+        if t0 is not None:
+            r["t0"] = t0 if r["t0"] is None else min(r["t0"], t0)
+        end_t = t1 if t1 is not None else t0
+        if end_t is not None:
+            r["t1"] = end_t if r["t1"] is None else max(r["t1"], end_t)
+
+    # 1. User <-> Password HARD links + Host -> Credential disclosure links
+    from voyager.analyzers.incident import creds as cr
+    for r in raw_creds or []:
+        is_clear = r.get("verdict") == cr.CLEAR
+        val = str(r.get("value") or "").strip()
+        mapped_key = cred_key_map.get(val.lower())
+        to_typ = "cred_key" if mapped_key else "cred"
+        to_val = mapped_key if mapped_key else r["n"]
+        acc = (r.get("account") or "").strip()
+        eps = list(dict.fromkeys(str(s["n"]) for s in (r.get("steps") or []) if "n" in s))
+        srcs = list(r.get("sources") or [])
+        if acc and acc.lower() != "not named":
+            add_rel("account", acc, to_typ, to_val, f"password ({r['n']})", "user_cred",
+                    "high" if is_clear else "low", hard=True, relevant=is_clear,
+                    ep_ids=eps, sources=srcs,
+                    count=r.get("events", 1), t0=r.get("t0"), t1=r.get("t1"),
+                    summary=f"Hard credential link: {r['n']} ({r['verdict']}) belongs to account {acc}")
+        for host in sorted(r.get("hosts") or ()):
+            add_rel("host", host, to_typ, to_val, "Credential in clear" if is_clear else f"Credential ({r['verdict']})",
+                    "cred", "high" if is_clear else "low", relevant=is_clear,
+                    ep_ids=eps, sources=srcs,
+                    count=r.get("events", 1), t0=r.get("t0"), t1=r.get("t1"),
+                    summary=f"{r['n']} ({r['verdict']}) disclosed on {host}")
+        if not (r.get("hosts") or ()) and srcs:
+            add_rel("source", srcs[0], to_typ, to_val, "Credential in clear" if is_clear else f"Credential ({r['verdict']})",
+                    "cred", "high" if is_clear else "low", relevant=is_clear,
+                    ep_ids=eps, sources=srcs,
+                    count=r.get("events", 1), t0=r.get("t0"), t1=r.get("t1"),
+                    summary=f"{r['n']} ({r['verdict']}) seen in {srcs[0]}")
+
+    # 2. HTTP & Network Payload Analyzer attack links (Source IP -> Target Site)
+    for it in (http_analysis or {}).get("items") or []:
+        stage = it.get("stage") or "probing"
+        cat_lbl = it.get("category_label") or it.get("category") or "HTTP attack"
+        lbl = f"{cat_lbl} ({stage})"
+        rel_flag = stage != "probing"
+        site = (it.get("site") or "").strip()
+        ips = list(it.get("source_ips") or [])
+        if not ips:
+            # Fall back to IP key entity if the HTTP log omitted client_ip
+            ips = [k for k in (keys or ()) if infer_type(k) == "ip"][:1]
+        ep_list = list(it.get("episodes") or [])
+        src_list = list(it.get("log_sources") or ([it.get("log_source")] if it.get("log_source") else []))
+        src0 = src_list[0] if src_list else ""
+        if ips and site and site != "(unknown host)":
+            for ip in ips[:6]:
+                add_rel("ip", ip, "host", site, lbl, "http", it.get("sev") or "medium",
+                        relevant=rel_flag, ep_ids=ep_list, sources=src_list,
+                        count=it.get("requests", 1), t0=it.get("t0"), t1=it.get("t1"),
+                        summary=it.get("summary") or f"{lbl} on {site}{it.get('uri_path') or ''}")
+        elif site and site != "(unknown host)" and src0:
+            add_rel("source", src0, "host", site, lbl, "http", it.get("sev") or "medium",
+                    relevant=rel_flag, ep_ids=ep_list, sources=src_list,
+                    count=it.get("requests", 1), t0=it.get("t0"), t1=it.get("t1"),
+                    summary=it.get("summary") or f"{lbl} on {site}")
+
+    # 3. Detected Episodes -> Direct Entity-to-Entity severity links
+    for ep in out_eps:
+        is_base = ep.get("state") == "base"
+        is_rel = (not is_base) and (ep.get("state") == "chain" or ep.get("group") is not None
+                                    or ep.get("sev") == "high" or bool(ep.get("creds")))
+        eid = ep["id"]
+        src = ep.get("source") or ""
+        sev = ep.get("sev") or "low"
+        # Concise link label (prefer detection title over long headline)
+        dets = ep.get("detections") or []
+        short_lbl = dets[0] if dets else (ep.get("headline") or ep.get("what") or "Activity")
+        if len(dets) > 1:
+            short_lbl = f"{dets[0]} (+{len(dets) - 1})"
+        emitted = 0
+
+        # 3a. Direct semantic pairs from interpreted event fields
+        seen_pairs = set()
+        for ev in (ep.get("events") or [])[:40]:
+            flds = ev[4] if len(ev) > 4 and isinstance(ev[4], dict) else {}
+            ev_host = ev[1] or (ep.get("hosts") or [""])[0]
+            subj = flds.get("subject_account") or flds.get("user") or ""
+            tgt = flds.get("target_account") or flds.get("target_user") or ""
+            sip = flds.get("src_ip") or flds.get("client_ip") or ""
+            if subj and tgt and subj.lower() != tgt.lower():
+                pair = ("account", subj.lower(), "account", tgt.lower())
+                if pair not in seen_pairs:
+                    seen_pairs.add(pair)
+                    add_rel("account", subj, "account", tgt, short_lbl, "detection", sev,
+                            relevant=is_rel, ep_id=eid, source=src, count=1, t0=ev[0] or ep["t"], t1=ep["t1"],
+                            summary=ev[3] if len(ev) > 3 else ep["summary"])
+                    emitted += 1
+            if sip and ev_host and sip.lower() != ev_host.lower():
+                pair = ("ip", sip.lower(), "host", ev_host.lower())
+                if pair not in seen_pairs:
+                    seen_pairs.add(pair)
+                    add_rel("ip", sip, "host", ev_host, short_lbl, "detection", sev,
+                            relevant=is_rel, ep_id=eid, source=src, count=1, t0=ev[0] or ep["t"], t1=ep["t1"],
+                            summary=ev[3] if len(ev) > 3 else ep["summary"])
+                    emitted += 1
+            elif (tgt or subj) and ev_host:
+                acct = tgt or subj
+                pair = ("account", acct.lower(), "host", ev_host.lower())
+                if pair not in seen_pairs:
+                    seen_pairs.add(pair)
+                    add_rel("account", acct, "host", ev_host, short_lbl, "detection", sev,
+                            relevant=is_rel, ep_id=eid, source=src, count=1, t0=ev[0] or ep["t"], t1=ep["t1"],
+                            summary=ev[3] if len(ev) > 3 else ep["summary"])
+                    emitted += 1
+
+        # 3b. Episode-level entity relations (exfil/download, key -> host, key -> driver)
+        ep_keys = list(ep.get("key_entities") or [])
+        ep_hosts = list(ep.get("hosts") or [])
+        ep_ents = [x for x in (ep.get("ents") or []) if x.get("linkable") or x.get("driver")]
+        is_outbound = any(d.get("phase") in ("exfil", "c2") for d in (ep.get("det_items") or [])) or \
+            any(w in short_lbl.lower() for w in ("upload", "exfil", "download", "dump", "archive", "reverse shell"))
+
+        if is_outbound and ep_hosts:
+            remote_ents = [x for x in ep_ents if x.get("typ") in ("ip", "url", "domain")
+                           and x["value"].lower() not in {h.lower() for h in ep_hosts}][:4]
+            for h in ep_hosts[:3]:
+                for re_ent in remote_ents:
+                    add_rel("host", h, re_ent["typ"], re_ent["value"], short_lbl, "exfil", sev,
+                            relevant=is_rel, ep_id=eid, source=src, count=ep.get("count", 1),
+                            t0=ep["t"], t1=ep["t1"], summary=ep.get("summary") or "")
+                    emitted += 1
+
+        ep_cat = "detection" if dets else ("change" if ep["kind"] == "change" else "detection")
+        if emitted == 0 and ep_keys and ep_hosts:
+            for k in ep_keys[:2]:
+                for h in ep_hosts[:4]:
+                    if k.lower() != h.lower():
+                        add_rel(infer_type(k), k, "host", h, short_lbl,
+                                ep_cat, sev,
+                                relevant=is_rel, ep_id=eid, source=src, count=ep.get("count", 1),
+                                t0=ep["t"], t1=ep["t1"], summary=ep.get("summary") or "")
+                        emitted += 1
+
+        if emitted == 0 and ep_keys and ep_ents:
+            for k in ep_keys[:2]:
+                for ent in ep_ents[:3]:
+                    if k.lower() != ent["value"].lower():
+                        add_rel(infer_type(k), k, ent["typ"], ent["value"], short_lbl,
+                                ep_cat, sev,
+                                relevant=is_rel, ep_id=eid, source=src, count=ep.get("count", 1),
+                                t0=ep["t"], t1=ep["t1"], summary=ep.get("summary") or "")
+                        emitted += 1
+
+        # 3c. Source-level change fallback (spike / new source on one entity -> Log Source node)
+        if emitted == 0 and not ep.get("creds") and src:
+            actor_t, actor_v = None, None
+            if ep_keys:
+                actor_t, actor_v = infer_type(ep_keys[0]), ep_keys[0]
+            elif ep_hosts:
+                actor_t, actor_v = "host", ep_hosts[0]
+            elif ep_ents:
+                actor_t, actor_v = ep_ents[0]["typ"], ep_ents[0]["value"]
+            if actor_v:
+                add_rel(actor_t, actor_v, "source", src, short_lbl,
+                        ep_cat, sev,
+                        relevant=is_rel, ep_id=eid, source=src, count=ep.get("count", 1),
+                        t0=ep["t"], t1=ep["t1"], summary=ep.get("summary") or "")
+
+    # 4. Structured Logons (Account -> Host when notable)
+    for row in logon_rows or []:
+        acc, host = row.get("account") or "", row.get("host") or ""
+        ok, bad, lk = int(row.get("ok") or 0), int(row.get("bad") or 0), int(row.get("locked") or 0)
+        if not acc or not host:
+            continue
+        notable = bad >= 3 or lk > 0 or bool(row.get("after_lock")) or (ok > 0 and bad > 0)
+        if not notable:
+            continue
+        sev = "high" if (row.get("after_lock") or (ok > 0 and bad >= 5)) else ("medium" if bad >= 3 else "low")
+        bits = []
+        if bad:
+            bits.append(f"{bad} failed")
+        if ok:
+            bits.append(f"{ok} OK")
+        if lk:
+            bits.append("locked")
+        add_rel("account", acc, "host", host, "Logon (" + ", ".join(bits) + ")", "logon", sev,
+                relevant=(sev in ("high", "medium")), source=row.get("sources") or "",
+                count=ok + bad, t0=row.get("t0"), t1=row.get("t1"),
+                summary=f"{acc} on {host}: {', '.join(bits)}")
+
+    rows = sorted(by_key.values(), key=lambda x: (
+        not x["hard"], sev_rank.get(x["sev"], 2), not x["relevant"], -x["count"], x["t0"] is None, x["t0"] or 0
+    ))
+    for i, r in enumerate(rows, 1):
+        r["id"] = f"R{i}"
+    return rows
+
+
 def snapshot(res, model, title=None, ed=None):
     """The workspace's complete structured data of one analysis (not yet masked; save() masks every string)."""
     from voyager.analyzers import incident as inc
@@ -808,6 +1062,8 @@ def snapshot(res, model, title=None, ed=None):
         from voyager.analyzers.incident import http_match
         http_analysis = http_match.match_http_logs(ed, out_eps)
     sources_graph = _sources_graph(res, out_eps, ents, http_analysis)
+    cred_key_map = {k.lower(): k for k in keys if k.lower() in cred_seed_low}
+    relations = _build_relations(out_eps, model.get("creds") or [], cred_key_map, logon_rows, http_analysis, keys)
 
     kpis = {
         "keys": keys,
@@ -838,6 +1094,7 @@ def snapshot(res, model, title=None, ed=None):
         "period": list((res.get("period") or [None, None])[:2]),
         "series": {s: [[int(t), int(n)] for t, n in v] for s, v in (res.get("series") or {}).items()},
         "sources_graph": sources_graph,
+        "relations": relations,
         "http_analysis": http_analysis,
         "kpis": kpis,
         "how_it_started": inc.how_it_started(ep),
@@ -867,6 +1124,11 @@ def save(ed, res, model, report_html=None, title=None):
     raw_snap = snapshot(res, model, title=title, ed=ed)
     orig_keys = list(raw_snap["keys"])
     orig_key_vals = [e["value"] for e in raw_snap["entities"] if e.get("key")]
+    orig_rel_endpoints = [
+        (r["from_val"] if r["from_typ"] == "cred_key" else None,
+         r["to_val"] if r["to_typ"] == "cred_key" else None)
+        for r in raw_snap.get("relations") or []
+    ]
     snap = cred_seeds.mask_data(raw_snap, lambda s: hide(cmask(mask(s))))
     # Keep explicitly mapped key entities (including auto-mapped passwords) as their real string on the canvas
     snap["keys"] = orig_keys
@@ -877,6 +1139,11 @@ def save(ed, res, model, report_html=None, title=None):
         if e.get("key") and ki < len(orig_key_vals):
             e["value"] = orig_key_vals[ki]
             ki += 1
+    for r, (fv, tv) in zip(snap.get("relations") or [], orig_rel_endpoints):
+        if fv is not None:
+            r["from_val"] = fv
+        if tv is not None:
+            r["to_val"] = tv
     snap["written"] = time.time()
     creds_clear = creds_payload(model)
     con = _connect(ed, create=True)
