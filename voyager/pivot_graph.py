@@ -558,11 +558,43 @@ def cmd_seeds(args):
         sys.exit(1)
 
 
+def _manifest_state(out_dir, query):
+    """Return ('missing' | 'done' | 'same' | 'changed') for an export directory's manifest.json."""
+    mp = Path(out_dir) / "manifest.json"
+    if not mp.is_file():
+        return "missing"
+    try:
+        data = json.loads(mp.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return "changed"
+    ws = data.get("windows") or []
+    if ws and all(w.get("state") == "done" for w in ws):
+        return "done"
+    from voyager import splunk_export
+    same = (splunk_export.query_hash(query) == data["query_sha256"]) if data.get("query_sha256") \
+        else (query.strip() == (data.get("query") or "").strip())
+    return "same" if same else "changed"
+
+
+def _reset_export_dir(case_dir, out_dir):
+    """Remove an unfinished export folder whose group membership changed and drop its rows from mapper.db."""
+    shutil.rmtree(out_dir, ignore_errors=True)
+    try:
+        from voyager import mapper_store
+        rel = Path(out_dir).resolve().relative_to(Path(case_dir).resolve()).as_posix()
+        mapper_store.drop(case_dir, rel)
+    except Exception:
+        pass
+
+
 def run_group(args, gid):
     progress.stage(f"Searching group {gid}")
     case = case_load(args.case)
     g = case["groups"][gid]
     members = sorted((s for s in case["seeds"] if s.get("group") == gid), key=lambda s: s["gi"])
+    if not members:
+        return 0
+    by_gi = {sd["gi"]: sd for sd in members}
     gdir = Path(args.case) / "groups" / gid
     var = {}
     for sd in members:
@@ -580,8 +612,16 @@ def run_group(args, gid):
     sums = " ".join(f"sum(s{i}) as s{i}" for i in sorted(terms))
     base = args.base_search or "index=*"
     q1 = f"{base} {any_terms} | eval {marks} | bin _time span=1h | stats count {sums} by index sourcetype _time"
-    rc = run_export(args, q1, gdir / "stage1", g["earliest"], g["latest"], args.chunk_stage1, "jsonl", masks,
-                    sink=lambda: _sinks().stage1_sink(args.case, gdir / "stage1"))
+    st1 = _manifest_state(gdir / "stage1", q1)
+    if st1 == "done":
+        rc = 0
+        print("  -> stage 1 already complete for this group; reusing existing counts.")
+    else:
+        if st1 == "changed":
+            print("  -> resetting unfinished stage 1 (group members changed)")
+            _reset_export_dir(args.case, gdir / "stage1")
+        rc = run_export(args, q1, gdir / "stage1", g["earliest"], g["latest"], args.chunk_stage1, "jsonl", masks,
+                        sink=lambda: _sinks().stage1_sink(args.case, gdir / "stage1"))
     if rc != 0:
         print(f"  !! stage 1 did not finish (exit {rc}). Rerun the same command to resume.")
         return 1
@@ -599,7 +639,8 @@ def run_group(args, gid):
         forced = any(f.lower() in f"{idx}/{st}".lower() for f in args.include)
         take = [i for i in sorted(per) if (idx, st) in per[i] and not args.stage1_only
                 and (per[i][(idx, st)]["count"] <= args.max_events or forced)]
-        counts = ", ".join(f"{_shown(members[i])[:30]} {per[i][(idx, st)]['count']:,}" for i in sorted(per) if (idx, st) in per[i])
+        counts = ", ".join(f"{_shown(by_gi[i])[:30]} {per[i][(idx, st)]['count']:,}"
+                           for i in sorted(per) if (idx, st) in per[i] and i in by_gi)
         print(f"  {'PULL ' if take else 'skip '} {idx} / {st}: {counts}")
         if not take:
             continue
@@ -620,6 +661,13 @@ def run_group(args, gid):
               + " | fields - _bkt _cd _si _serial _indextime _sourcetype _subsecond")
         out = gdir / "raw" / slug(f"{idx}__{st}", 90)
         meta = {"index": idx, "sourcetype": st, "seeds": [str(i) for i in take]}
+        st2 = _manifest_state(out, q2)
+        if st2 == "done" and (out / "node.json").is_file():
+            print(f"         already complete; keeping existing pull.")
+            continue
+        if st2 == "changed":
+            print(f"         resetting unfinished raw pull for {idx}/{st} (group members changed)")
+            _reset_export_dir(args.case, out)
         rc = run_export(args, q2, out, g["earliest"], g["latest"], None, "jsonl", masks, windows=rngs,
                         sink=lambda: _sinks().raw_sink(args.case, out, meta))
         if rc != 0:

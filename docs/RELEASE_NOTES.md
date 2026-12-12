@@ -1,5 +1,11 @@
 # Release notes
 
+## Release 18.14 (2026-12-13): self-heal group resumption after member removal (fix `IndexError` & `manifest.json` query mismatch)
+
+- **Fixed `pivot_graph.run_group()` crash & query-mismatch error when a noisy member is removed from an already-started group:**
+  - Fixed `members[i]` (`IndexError: list index out of range` when `gi` indices are sparse after removing a member from a shared group) by indexing via `by_gi = {sd["gi"]: sd for sd in members}`.
+  - Added `_manifest_state()` and `_reset_export_dir()` in `voyager/pivot_graph.py`: completed Stage-1 and completed raw pulls are reused directly without hitting `"manifest.json belongs to a different query"`, while any *unfinished* Stage-1 or raw pull whose stored query hash no longer matches the cleaned group membership is automatically reset and re-run cleanly for only the remaining valid values.
+
 ## Release 18.13 (2026-12-13): scannable structured executive summary cards & Linux auditd / cloud audit / JSON event interpreter
 
 - **Replaced walls of prose in Attack Chain & Overview Inspector with scannable structured cards:**

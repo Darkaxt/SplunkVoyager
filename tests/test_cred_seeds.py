@@ -219,6 +219,57 @@ class SeedSearchTest(unittest.TestCase):
             for p in ed.rglob("*"):
                 self.assertNotIn(CLEAR, p.name)
 
+    def test_run_group_handles_sparse_gi_and_resets_stale_manifest_after_member_removed(self):
+        """Release 18.14 (issue #1): removing a noisy member from an already-started group leaves sparse gi
+        indices (e.g. {0, 2}) and an unfinished raw manifest.json from the old query; run_group() must look up
+        by gi (never IndexError on members[i]), reuse completed Stage 1, and reset the stale unfinished raw pull."""
+        from voyager import pivot_graph
+        with tempfile.TemporaryDirectory() as t:
+            ed = Path(t) / "inv" / "entities"
+            gid = "g03_sparse"
+            write(ed / "case.json", {
+                "seeds": [
+                    {"value": "203.0.113.9", "slug": "01_ip", "group": gid, "gi": 0, "earliest": "-7d", "latest": "now"},
+                    {"value": "198.51.100.7", "slug": "03_ip2", "group": gid, "gi": 2, "earliest": "-7d", "latest": "now"},
+                ],
+                "groups": {gid: {"values": ["203.0.113.9", "198.51.100.7"], "earliest": "-7d", "latest": "now"}},
+            })
+            # Stage 1 already finished with columns s0 and s2 (old query hash)
+            s1 = ed / "groups" / gid / "stage1"
+            s1.mkdir(parents=True)
+            write(s1 / "manifest.json", {"query_sha256": "old-s1-hash", "windows": [{"state": "done"}]})
+            (s1 / "part-0001.jsonl").write_text(
+                json.dumps({"index": "net", "sourcetype": "proxy", "_time": "2026-11-16T10:00:00Z", "s0": "5", "s2": "8"}) + "\n",
+                encoding="utf-8",
+            )
+            # Raw pull for net/proxy was interrupted with a different (old) query_sha256
+            raw_dir = ed / "groups" / gid / "raw" / "net__proxy"
+            raw_dir.mkdir(parents=True)
+            write(raw_dir / "manifest.json", {"query_sha256": "old-raw-hash", "windows": [{"state": "running"}]})
+            seen = []
+
+            def fake_export(args, query, out_dir, earliest, latest, chunk, fmt, masks=(), **kw):
+                seen.append((str(out_dir), (Path(out_dir) / "manifest.json").exists()))
+                Path(out_dir).mkdir(parents=True, exist_ok=True)
+                return 0
+
+            ns = pivot_graph.argparse.Namespace(
+                case=str(ed), base_search="", earliest="-7d", latest="now", chunk_stage1="1d",
+                no_variants=True, dry_run=False, stage1_only=False, include=[], max_events=500000,
+                min_window_events=1, max_window_events=50000, gap_hours=4,
+            )
+            out = io.StringIO()
+            with mock.patch.object(pivot_graph, "run_export", fake_export), \
+                    contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+                rc = pivot_graph.run_group(ns, gid)
+            self.assertEqual(rc, 0, out.getvalue())
+            # Stage 1 was reused (not re-exported); raw pull had its stale manifest.json reset before export
+            self.assertEqual(len(seen), 1)
+            self.assertTrue(seen[0][0].endswith("net__proxy"))
+            self.assertFalse(seen[0][1])
+            case = json.loads((ed / "case.json").read_text())
+            self.assertTrue(all(s.get("done") for s in case["seeds"]))
+
 
 class WorkbenchTest(unittest.TestCase):
     """Y1, Y2: the step ends the entities jobs; the page names a credential by its tag; unmapping works by it."""
