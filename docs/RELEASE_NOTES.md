@@ -1,5 +1,17 @@
 # Release notes
 
+## Release 16.1 (2026-12-12): proactive background report refresh after updates & per-entity search transparency
+
+- **Proactive background report refresh on startup/update:** Right after an auto-update restarts Voyager, a background
+  `report-refresher` thread sequentially regenerates stale investigation reports from local disk (`include_creds=False`,
+  no surprise Splunk queries) so investigations open instantaneously when you connect later. Opening `/workspace`
+  directly also triggers a fallback refresh if needed.
+- **Per-entity Splunk counts in `MAPPED SO FAR`:** Each mapped entity pill now displays its own Stage-1 Splunk event
+  and source counts (`N ev · M src`, or `searching…` while running), confirming directly that every newly added entity
+  ran its own Splunk search.
+- **Multi-entity detection attribution:** `detect.py` now aggregates all pulls (`group_concat(DISTINCT run)`) that
+  matched a shared `anom_hit` event instead of attributing it solely to `min(run)` (the earliest mapped entity).
+
 ## Release 16.0.2 (2026-12-12): show mapped password entities as their actual strings locally
 
 - **Direct string display for mapped passwords:** Mapped credential seeds now show as their actual string value in

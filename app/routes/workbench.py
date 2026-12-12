@@ -78,6 +78,10 @@ def workspace_page(slug):
         inv = wb.get_investigation(slug)
     except (FileNotFoundError, ValueError):
         abort(404)
+    try:
+        wb.refresh_report(slug)
+    except (OSError, ValueError, RuntimeError) as e:
+        current_app.logger.warning("report refresh of %s not queued: %s", slug, e)
     data = {"slug": inv["slug"], "name": inv.get("name") or inv["slug"]}
     return render_template("workspace.html", current_user=g.user, inv=inv, page_data=json_for_script(data))
 

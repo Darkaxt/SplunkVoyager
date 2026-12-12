@@ -616,8 +616,10 @@ def analyse(ed):
                                                f"source's median response about {med:,} bytes"})
 
         if "anom_hit" in have:
-            for h, t, idx, st, host, rl, raw, run in con.execute(
-                    "SELECT h, min(t), idx, st, host, rules, raw, min(run) FROM anom_hit GROUP BY h ORDER BY 2, h"):
+            for h, t, idx, st, host, rl, raw, run_list in con.execute(
+                    "SELECT h, min(t), idx, st, host, rules, raw, group_concat(DISTINCT run) FROM anom_hit GROUP BY h ORDER BY 2, h"):
+                runs_h = [r for r in (run_list or "").split(",") if r]
+                run = runs_h[0] if runs_h else ""
                 ids, alert, _ = rules.scan(raw)        # the current rules judge what an earlier pull kept
                 if alert is not None:
                     ids = ids + [rules.IDS_RULE.id]
@@ -625,8 +627,8 @@ def analyse(ed):
                     continue
                 if not (idx or st):
                     idx, st = source(run)
-                hits.append({"t": t, "idx": idx, "st": st, "host": host, "run": run, "rules": ids,
-                             "raw": raw})
+                hits.append({"t": t, "idx": idx, "st": st, "host": host, "run": run, "runs": runs_h,
+                             "rules": ids, "raw": raw})
     finally:
         if con is not None:
             con.close()
@@ -666,7 +668,7 @@ def analyse(ed):
             idx, st = key[1], key[2]
             f = {"cat": r.cat, "sev": r.sev, "rule": r.id, "title": r.title, "criterion": r.criterion,
                  "detail": "hosts: " + ", ".join(sorted({hits[i]["host"] for i in idxs if hits[i]["host"]}))}
-        runs = sorted({hits[i]["run"] for i in idxs})
+        runs = sorted({r for i in idxs for r in (hits[i].get("runs") or [hits[i]["run"]]) if r})
         held = _held([hits[i]["raw"] for i in idxs], values)
         value = " | ".join(held) if held else " | ".join(sorted({_value_of(x, case) for x in runs} - {""}))
         f.update({"idx": idx, "st": st, "value": value,

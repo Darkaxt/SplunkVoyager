@@ -292,6 +292,18 @@ def start_application(open_browser=True):
             if q:
                 logger.info(f"{q} investigation digest(s) queued")
     threading.Thread(target=beacon, daemon=True, name="beacon").start()
+
+    def report_refresher():
+        """Proactively regenerate stale investigation reports after startup / auto-update so the analyst never waits
+        when opening an investigation later."""
+        from app.services import workbench as _wb
+        if RESTART.wait(5):
+            return
+        try:
+            _wb.refresh_stale_reports(wait=True, stop_event=RESTART, log=logger.info)
+        except Exception as e:
+            logger.error(f"Background report refresh failed: {e}")
+    threading.Thread(target=report_refresher, daemon=True, name="report-refresher").start()
     try:
         from voyager import updater
         from voyager import voyager_settings

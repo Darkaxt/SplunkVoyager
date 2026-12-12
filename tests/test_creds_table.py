@@ -281,6 +281,43 @@ class SelfUpdatingReportTest(unittest.TestCase):
         page = src[a:src.find("\ndef ", a + 1)]
         self.assertIn("refresh_report(slug)", page)
 
+    def test_background_refresh_stale_reports_updates_older_only_and_is_local_only(self):
+        from voyager.analyzers import incident
+        (self.d / "entities" / "incident_report.html").write_text("<!DOCTYPE html><html><head></head></html>")
+        fresh = self.d.parent / "fresh"
+        (fresh / "jobs").mkdir(parents=True)
+        (fresh / "entities").mkdir()
+        (fresh / "investigation.json").write_text(json.dumps({"slug": "fresh", "name": "Fresh"}))
+        (fresh / "entities" / "case.json").write_text(json.dumps({"seeds": [{"value": "198.51.100.7"}]}))
+        res = {"period": [None, None], "hits": [], "findings": []}
+        (fresh / "entities" / "incident_report.html").write_text(
+            incident.render_html("Fresh", res, incident.build(res, set())), encoding="utf-8")
+        started = self.wb.refresh_stale_reports(wait=False)
+        self.assertEqual([slug for slug, _ in started], ["case"])
+        steps = json.loads((self.d / "jobs" / started[0][1] / "job.json").read_text())["steps"]
+        self.assertEqual([s["name"] for s in steps], ["Incident report"])      # local disk only, no Splunk search
+
+    def test_page_seed_reports_stage1_event_and_source_counts(self):
+        import sqlite3
+        from voyager import mapper_store
+        ed = self.d / "entities"
+        (ed / "case.json").write_text(json.dumps({"seeds": [
+            {"value": "203.0.113.9", "group": "g01_a", "gi": 0, "done": True},
+            {"value": "198.51.100.77", "group": "g02_b", "gi": 0, "done": True},
+        ]}))
+        con = sqlite3.connect(ed / "mapper.db")
+        con.executescript(mapper_store.SCHEMA)
+        con.executemany("INSERT INTO s1 VALUES (?,?,?,?,?,?)", [
+            ("groups/g01_a/stage1", "web", "access", 1000, "s0", 120),
+            ("groups/g01_a/stage1", "os", "shell", 1000, "s0", 30),
+            ("groups/g02_b/stage1", "vault", "audit", 2000, "s0", 40),
+        ])
+        con.commit()
+        con.close()
+        seeds = {s["value"]: s for s in self.wb.get_investigation("case")["entities"]["seeds"]}
+        self.assertEqual((seeds["203.0.113.9"]["events"], seeds["203.0.113.9"]["sources"]), (150, 2))
+        self.assertEqual((seeds["198.51.100.77"]["events"], seeds["198.51.100.77"]["sources"]), (40, 1))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -344,7 +344,9 @@ def get_investigation(slug):
     inv["report"] = (ed / "incident_report.html").is_file() and "entities/incident_report.html"     # K1
     inv["workbook"] = (ed / "incident_events.xlsx").is_file() and "entities/incident_events.xlsx"
     case = _read(ed / "case.json", {"seeds": []})
-    inv["entities"] = {"seeds": [_page_seed(s, ed) for s in case.get("seeds", [])],
+    seeds = case.get("seeds", [])
+    stats = _seed_stats(ed, seeds)
+    inv["entities"] = {"seeds": [_page_seed(s, ed, stats) for s in seeds],
                        "analyzers": [{k: v for k, v in a.items() if k != "outputs"} for a in _analyzer_list(ed)]}
     return inv
 
@@ -402,10 +404,50 @@ def _searches(d, jid):
     return n
 
 
-def _page_seed(s, ed):
+def _seed_stats(ed, seeds):
+    """{seed_value: (events, sources)} from mapper.db's stage-1 table in one read-only query."""
+    import sqlite3
+    db = Path(ed) / "mapper.db"
+    if not seeds or not db.is_file():
+        return {}
+    by_key = {}
+    for s in seeds:
+        v = s.get("value")
+        if not v:
+            continue
+        if s.get("group") and s.get("gi") is not None:
+            by_key[(f"groups/{s['group']}/stage1", f"s{s['gi']}")] = v
+        elif s.get("slug"):
+            by_key[(f"seeds/{s['slug']}/stage1", "count")] = v
+    if not by_key:
+        return {}
+    out = {}
+    try:
+        con = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True)
+        try:
+            if not con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='s1'").fetchone():
+                return {}
+            for run, col, evs, srcs in con.execute(
+                    "SELECT run, col, sum(n), count(DISTINCT idx || char(0) || st) FROM s1 GROUP BY run, col"):
+                v = by_key.get((run, col))
+                if v is not None:
+                    out[v] = (int(evs or 0), int(srcs or 0))
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return {}
+    return out
+
+
+def _page_seed(s, ed, stats=None):
     """A mapped value as the page shows it: always its actual string entity so the analyst can see and drop
-    exactly what is mapped. For auto-mapped credential seeds, keep its Credentials-found context in `note`."""
-    out = {"value": s["value"], "earliest": s.get("earliest"), "latest": s.get("latest")}
+    exactly what is mapped, with its own stage-1 Splunk event/source counts."""
+    out = {"value": s["value"], "earliest": s.get("earliest"), "latest": s.get("latest"),
+           "done": bool(s.get("done"))}
+    if stats and s["value"] in stats:
+        out["events"], out["sources"] = stats[s["value"]]
+    elif s.get("done"):
+        out["events"], out["sources"] = 0, 0
     if s.get("kind") == "credential":
         from voyager import cred_seeds
         out.update(credential=True, note=cred_seeds.label(s["value"], ed))
@@ -1451,13 +1493,14 @@ def delete_entities(slug, values=None):
     return _report_job(d)
 
 
-def _report_job(d, meta=None):
+def _report_job(d, meta=None, include_creds=True):
     """K1: the report written again on its own, when nothing else is rebuilt; only when there is something left to
     tell (mapped values or a network run)."""
     if not _has_report_input(d):
         _drop_report(d)                     # nothing left to tell: no report of what is gone
         return None
-    jid = _new_job(d, "entities", "Incident report", _with_creds(d, [_report_step(d)]), lock="entities", meta=meta)
+    steps = _with_creds(d, [_report_step(d)]) if include_creds else [_report_step(d)]
+    jid = _new_job(d, "entities", "Incident report", steps, lock="entities", meta=meta)
     _spawn(d / "jobs" / jid)
     return jid
 
@@ -1470,12 +1513,10 @@ def _has_report_input(d):
 _STAMP = re.compile(r'<meta name="voyager-report" content="(\d+)">')
 
 
-def refresh_report(slug):
-    """L6 (owner, 2026-12-11: no button to find): opening an investigation whose report is missing or was written by
-    an older report format queues one report job, from the results already on disk (no search, no remap). Not when
-    there is nothing to tell, not while an entities job is queued or running (it writes the report as it ends), and
-    once per report format: a job already queued for this format, finished or failed, is not queued again. Returns
-    the job id, or None."""
+def refresh_report(slug, include_creds=True):
+    """L6: regenerate an investigation's report when missing or written by an older report format, from the results
+    already on disk (no remap). Runs proactively in the background after startup/updates (refresh_stale_reports) and
+    as a fallback on page open. Returns the job id, or None."""
     from voyager import cred_seeds
     from voyager.analyzers import incident
     d = inv_dir(slug)
@@ -1493,7 +1534,7 @@ def refresh_report(slug):
     if gone and not _entities_busy(d):
         return delete_entities(slug, [v for _, v in gone])
     # Y1: a password in clear not searched yet (a network run found it, or a search stopped) is searched once
-    pend = sorted(cred_seeds.tag(v) for v in cred_seeds.pending_all(d / "entities"))
+    pend = sorted(cred_seeds.tag(v) for v in cred_seeds.pending_all(d / "entities")) if include_creds else []
     if current and (not pend or _cred_step(d) is None):
         return None
     jobs = d / "jobs"
@@ -1505,7 +1546,43 @@ def refresh_report(slug):
         if job.get("lock") == "entities" and job.get("status") in ("queued", "running", "waiting") and \
                 job_status(d, jd.name, tail=0)["status"] in ("queued", "running", "waiting"):
             return None
-    return _report_job(d, meta={"report": incident.REPORT_VERSION, "creds": pend})
+    return _report_job(d, meta={"report": incident.REPORT_VERSION, "creds": pend}, include_creds=include_creds)
+
+
+def refresh_stale_reports(wait=True, stop_event=None, log=None):
+    """Regenerate every investigation whose report is older than REPORT_VERSION in the background (local disk only,
+    no Splunk queries), one at a time so CPU stays light. Called shortly after startup/auto-update so investigations
+    open instantaneously when the analyst connects later."""
+    if not INV_ROOT.is_dir():
+        return []
+    started = []
+    for p in sorted(INV_ROOT.iterdir()):
+        if stop_event is not None and stop_event.is_set():
+            break
+        if not (p.is_dir() and (p / "investigation.json").is_file()):
+            continue
+        slug = p.name
+        try:
+            jid = refresh_report(slug, include_creds=False)
+        except Exception as e:
+            if log:
+                log(f"Background report refresh of {slug} skipped: {e}")
+            continue
+        if not jid:
+            continue
+        started.append((slug, jid))
+        if log:
+            log(f"Background report refresh started for {slug}: {jid}")
+        if wait:
+            while not (stop_event is not None and stop_event.is_set()):
+                try:
+                    st = job_status(p, jid, tail=0)["status"]
+                except Exception:
+                    break
+                if st not in ("queued", "running", "waiting"):
+                    break
+                time.sleep(2)
+    return started
 
 
 def _drop_report(d):
