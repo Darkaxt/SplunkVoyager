@@ -184,6 +184,64 @@ class StoreTest(unittest.TestCase):
         self.assertEqual((hard_mp[0]["from_val"], hard_mp[0]["to_typ"], hard_mp[0]["to_val"], hard_mp[0]["label"]),
                          ("jdoe", "cred_key", "S3cr3t!Pass99", "password"))
 
+    def test_mapped_password_key_resolves_detect_label_to_real_password_and_hard_link(self):
+        """Release 18.5 (issue #1): detect.py stores mapped credential seeds in res['keys'] as
+        'password of <user> (K##)' / 'password K##'. workspace.snapshot() + save() must resolve those back to
+        the real mapped password string with a hard Account -> Password link and ZERO 'password of ... (K##)' nodes."""
+        from voyager.analyzers import incident
+        from voyager.analyzers.incident import creds as cr
+        pw = "Zq7!mPw2xL"
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        ed = tmp / "entities"
+        ed.mkdir()
+        (ed / "case.json").write_text(json.dumps({"seeds": [
+            {"value": "203.0.113.9", "slug": "01_ip"},
+            {"value": pw, "kind": "credential", "slug": "02_cred-deadbeef"},
+        ]}), encoding="utf-8")
+        res = {
+            "period": [100, 1000],
+            "keys": ["203.0.113.9", "password of jdoe (K1)"],
+            "series": {},
+            "hits": [{"t": 200, "host": "web-01", "raw": f"login user=jdoe password={pw} ok", "idx": "os", "st": "app"}],
+            "findings": [{
+                "id": "d1", "rule": "leak.secret", "cat": "leak", "title": "Credential in clear",
+                "source": "os · app", "idx": "os", "st": "app", "t0": 200, "t1": 200,
+                "count": 1, "sev": "high", "criterion": "", "detail": "", "hits": [0],
+                "value": "password of jdoe (K1)",
+            }],
+        }
+        model = incident.build(res, {"203.0.113.9", pw})
+        model["cred_seeds"] = [pw]
+        workspace.save(ed, res, model, title="Case")
+        snap = workspace.read(ed)
+        # Keys and key entities hold the real mapped password, never "password of jdoe (K1)"
+        self.assertIn(pw, snap["keys"])
+        self.assertFalse(any("password of" in k.lower() or "(k1)" in k.lower() for k in snap["keys"]))
+        cred_ent = next(e for e in snap["entities"] if e.get("key") and e["value"] == pw)
+        self.assertEqual(cred_ent["kind"], "cred")
+        # Hard violet Account -> Password link is emitted with no K## anywhere
+        hard = [r for r in snap["relations"] if r.get("hard") and r.get("cat") == "user_cred"]
+        self.assertEqual(len(hard), 1)
+        self.assertEqual((hard[0]["from_typ"], hard[0]["from_val"], hard[0]["to_typ"], hard[0]["to_val"]),
+                         ("account", "jdoe", "cred_key", pw))
+        for r in snap["relations"]:
+            self.assertNotIn("password of", r["from_val"].lower())
+            self.assertNotIn("password of", r["to_val"].lower())
+            self.assertNotRegex(r["label"], r"\bK\d+\b")
+        # Masked account names like "pass**" are rejected by _clean_account
+        self.assertEqual(cr._clean_account("pass**"), "")
+
+    def test_workspace_js_has_compact_layout_deep_zoom_stable_poll_and_timeline_gating(self):
+        """Release 18.5 (issue #1): verify zoom-out floor (0.02), camera preservation on live poll,
+        component-aware force packing, and strict timeline playhead gating."""
+        js = (ROOT / "app" / "static" / "js" / "workspace.js").read_text(encoding="utf-8")
+        self.assertIn("Math.max(0.02,", js)
+        self.assertIn("userMovedCam", js)
+        self.assertIn("snapshotDataSig", js)
+        self.assertIn("const components = []", js)
+        self.assertNotIn('if (item.layer === "key" || item.hard) return true;', js)
+
     def test_a_mark_as_baseline_is_kept_across_analyses_and_reversible(self):
         key = self.eps["E10"]["key"]
         self.assertFalse(self.eps["E10"]["marked"])

@@ -1,5 +1,20 @@
 # Release notes
 
+## Release 18.5 (2026-12-12): real password nodes with hard User↔Password links, stable camera, compact layout, deep zoom & timeline node gating
+
+- **Eliminated remaining `password of ... (K##)` / `password K##` graph nodes & restored hard User↔Password links:**
+  - `workspace.snapshot()` and `workspace.save()` now resolve the report-safe `password of <user> (K##)` / `password K##` key labels produced by `detect.py` back to the actual mapped password entities on the canvas, linking `Account ══[🔑 password]══▶ <password>` with glowing violet hard links while keeping unmapped secrets and raw log text 100% masked.
+  - `creds._clean_account()` now rejects masked `*` tokens such as `pass**`.
+  - Bumped `REPORT_VERSION = 25` so existing investigations automatically rebuild their workspace snapshot cleanly on open.
+- **No more graph glitching or auto-centering while interacting:**
+  - Live polling (`fetchLive()`) now skips re-rendering and camera resets whenever the snapshot data signature is unchanged, updating only the running-job status indicator.
+  - Even when new data arrives mid-investigation, existing node coordinates, timeline zoom, and your current camera pan/zoom (`userMovedCam`) are preserved instead of snapping back to `fitGraph()`.
+- **Compact component-aware Force layout + deep zoom-out (`0.02`):**
+  - Force-directed layout now lays out each connected component tightly and packs components onto balanced 2D shelves (with any isolated nodes neatly aligned underneath instead of being repelled thousands of pixels apart).
+  - Lowered minimum zoom-out from `0.14`/`0.18` to **`0.02`** (max `4.0`) across mouse wheel, toolbar buttons, and `Fit`.
+- **Timeline-gated node visibility:**
+  - Removed the `key` / `hard` bypass in `itemInTime()` and `getVisibleSet()`: while scrubbing, stepping, or playing the NLE timeline, nodes and hard User↔Password links stay hidden until the timeline progress actually reaches their events.
+
 ## Release 18.4 (2026-12-12): fully automatic incomplete-entity search & clean deduplicated Credentials table
 
 - **Zero-click automatic completion for incomplete entities:**

@@ -114,7 +114,7 @@ _NON_ACCOUNTS = frozenset({
     "ldap", "ldaps", "null", "none", "nil", "true", "false", "undefined", "unknown", "empty", "n/a",
     "na", "nan", "redacted", "masked", "hidden", "anonymous",
 })
-_BAD_ACCT_CHARS = re.compile(r"""[`"'{}[\]()<>\s]""")
+_BAD_ACCT_CHARS = re.compile(r"""[`"'{}[\]()<>\s*]""")
 
 
 def _clean_account(raw):

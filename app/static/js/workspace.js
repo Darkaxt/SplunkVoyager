@@ -190,7 +190,7 @@
   const META = JSON.parse(($("#ws-data") || { textContent: "{}" }).textContent || "{}");
   const OFFLINE = Boolean(META.offline);
   const SLUG = META.slug || "";
-  const STORAGE_KEY = "voyager-ws-pos-v2-" + (SLUG || META.name || "offline");
+  const STORAGE_KEY = "voyager-ws-pos-v3-" + (SLUG || META.name || "offline");
 
   const CAT_LABELS = {
     user_cred: "Hard User ↔ Password",
@@ -242,6 +242,9 @@
     credFilter: { q: "", mode: "all" },
     entSubTab: "indicators",
     cam: { x: 0, y: 0, z: 1 },
+    hasCamera: false,
+    userMovedCam: false,
+    lastDataSig: "",
     // Timeline NLE state
     tl: { t0: 0, t1: 1, z0: 0, z1: 1, playhead: null, mode: "cum", width: 21600, speed: 20, playing: false, raf: null },
     // Undo / Redo stack
@@ -423,7 +426,7 @@
     return rels;
   }
 
-  function buildGraph() {
+  function buildGraph(isRefresh) {
     const snap = S.snap;
     if (!snap) return;
     const nodes = [];
@@ -648,18 +651,42 @@
 
     if (S.selectedEdgeId && !edgeMap.has(S.selectedEdgeId)) S.selectedEdgeId = null;
 
-    const { vis } = getVisibleSet();
-    const needsLayout = Array.from(vis).some((id) => !S.pos.has(id));
-    if (needsLayout) runLayout(S.layout, false);
+    const { vis } = getVisibleSet({ ignoreTime: true });
+    const missing = Array.from(vis).filter((id) => !S.pos.has(id));
+    if (missing.length) {
+      if (isRefresh && S.pos.size > 0 && missing.length < vis.size) {
+        // Place only newly arrived nodes near their connected neighbor (or in a tight ring) without moving existing nodes
+        let cx = 0, cy = 0, cnt = 0;
+        for (const p of S.pos.values()) { cx += p.x; cy += p.y; cnt++; }
+        if (cnt) { cx /= cnt; cy /= cnt; }
+        missing.forEach((id, idx) => {
+          const nbs = Array.from(adj.get(id) || []).filter((nb) => S.pos.has(nb));
+          if (nbs.length) {
+            let ax = 0, ay = 0;
+            for (const nb of nbs) { const p = S.pos.get(nb); ax += p.x; ay += p.y; }
+            ax /= nbs.length; ay /= nbs.length;
+            const a = idx * 2.39996;
+            S.pos.set(id, { x: ax + Math.cos(a) * 110, y: ay + Math.sin(a) * 110 });
+          } else {
+            const a = idx * 2.39996;
+            const r = 130 + Math.sqrt(idx + 1) * 45;
+            S.pos.set(id, { x: cx + Math.cos(a) * r, y: cy + Math.sin(a) * r });
+          }
+        });
+        savePositions();
+      } else {
+        runLayout(S.layout, false, true);
+      }
+    }
   }
 
   // ── Visibility, Edge Bundling & Focus Filtering ────────────────────────────
   function itemInTime(item) {
     const ph = S.tl.playhead;
     if (ph === null) return true;
-    if (item.layer === "key" || item.hard) return true;
-    const t0 = item.t0, t1 = (item.t1 !== null && item.t1 !== undefined) ? item.t1 : item.t0;
-    if (t0 === null || t0 === undefined) return true;
+    const t0 = item.t0;
+    if (t0 === null || t0 === undefined) return false;
+    const t1 = (item.t1 !== null && item.t1 !== undefined) ? item.t1 : t0;
     if (S.tl.mode === "cum") return t0 <= ph;
     const w0 = ph - S.tl.width;
     return t1 >= w0 && t0 <= ph;
@@ -709,7 +736,9 @@
     return out;
   }
 
-  function getVisibleSet() {
+  function getVisibleSet(opts) {
+    const ignoreTime = Boolean(opts && opts.ignoreTime);
+    const hasPlayhead = !ignoreTime && S.tl.playhead !== null;
     const q = S.search.trim().toLowerCase();
     const eligibleEdges = [];
     for (const e of S.edges) {
@@ -721,7 +750,7 @@
       if (!e.hard && !S.sevs[e.sev || "low"]) continue;
       if (e.isBase && !S.showBase) continue;
       if (S.chainOnly && !e.inChain && !e.hard) continue;
-      if (!itemInTime(e)) continue;
+      if (!ignoreTime && !itemInTime(e)) continue;
       eligibleEdges.push(e);
     }
 
@@ -742,14 +771,18 @@
     }
 
     const vis = new Set();
-    for (const n of S.nodes) {
-      if (S.hidden.has(n.id) || !S.layers[n.layer]) continue;
-      if (n.layer === "key") vis.add(n.id);
-      else if (S.showAllNodes && itemInTime(n)) vis.add(n.id);
-    }
     for (const e of keptEdges) {
       vis.add(e.from);
       vis.add(e.to);
+    }
+    for (const n of S.nodes) {
+      if (S.hidden.has(n.id) || !S.layers[n.layer]) continue;
+      if (n.layer === "key") {
+        // Never show a node before timeline progress has made it relevant
+        if (!hasPlayhead || (n.deg === 0 && itemInTime(n))) vis.add(n.id);
+      } else if (S.showAllNodes && (!hasPlayhead || (n.deg === 0 && itemInTime(n)))) {
+        vis.add(n.id);
+      }
     }
 
     const visEdges = prepareParallelEdges(keptEdges.filter((e) => vis.has(e.from) && vis.has(e.to)));
@@ -793,12 +826,12 @@
   }
 
   // ── Pure-JS Graph Layout Engine (5 OGI-inspired presets) ───────────────────
-  function runLayout(preset, animateFit) {
+  function runLayout(preset, animateFit, ignoreTime) {
     S.layout = preset || "force";
     const sel = $("#ws-layout");
     if (sel && sel.value !== S.layout) sel.value = S.layout;
 
-    const { vis, visEdges } = getVisibleSet();
+    const { vis, visEdges } = getVisibleSet({ ignoreTime: Boolean(ignoreTime) });
     const active = S.nodes.filter((n) => vis.has(n.id));
     if (!active.length) return;
 
@@ -876,80 +909,170 @@
         });
       });
     } else {
-      // Force-directed (Fruchterman-Reingold tuned for generous edge label legibility & tight User↔Password hard pairs)
-      active.forEach((n, i) => {
-        if (S.pinned.has(n.id) && S.pos.has(n.id)) return;
-        const r = n.layer === "key" ? 45 * i : 115 * Math.sqrt(i + 1);
-        const a = i * GOLDEN;
-        S.pos.set(n.id, { x: Math.cos(a) * r, y: Math.sin(a) * r });
-      });
-      const N = active.length;
-      const area = Math.max(760, Math.sqrt(N) * 265);
-      const k = Math.sqrt((area * area) / Math.max(1, N)) * 0.92;
-      const disp = new Map();
-      const iters = N > 180 ? 110 : 220;
+      // Component-aware compact Force-directed layout:
+      // lays out each connected component tightly so nodes never scatter across empty space,
+      // then packs components in a balanced 2D shelf with any isolated nodes neatly aligned underneath.
       const actEdges = visEdges.length ? visEdges : S.edges.filter((e) => vis.has(e.from) && vis.has(e.to));
-
-      for (let it = 0; it < iters; it++) {
-        const temp = (1 - it / iters) * (area * 0.12);
-        for (const n of active) disp.set(n.id, { x: 0, y: 0 });
-        for (let i = 0; i < N; i++) {
-          const u = active[i], pu = S.pos.get(u.id), du = disp.get(u.id);
-          for (let j = i + 1; j < N; j++) {
-            const v = active[j], pv = S.pos.get(v.id), dv = disp.get(v.id);
-            const dx = pu.x - pv.x, dy = pu.y - pv.y;
-            const dist = Math.hypot(dx, dy) || 0.01;
-            const minD = (u.r + v.r) * 3.4;
-            const f = (k * k) / dist * (dist < minD ? 2.4 : 1.0);
-            const fx = (dx / dist) * f, fy = (dy / dist) * f;
-            du.x += fx; du.y += fy;
-            dv.x -= fx; dv.y -= fy;
-          }
-        }
-        for (const e of actEdges) {
-          const pu = S.pos.get(e.from), pv = S.pos.get(e.to);
-          if (!pu || !pv) continue;
-          const du = disp.get(e.from), dv = disp.get(e.to);
-          const dx = pu.x - pv.x, dy = pu.y - pv.y;
-          const dist = Math.hypot(dx, dy) || 0.01;
-          const ideal = e.hard ? k * 0.78 : k * 1.05;
-          const f = (dist * dist) / ideal;
-          const strength = e.hard ? 0.42 : 0.28;
-          const fx = (dx / dist) * f * strength, fy = (dy / dist) * f * strength;
-          du.x -= fx; du.y -= fy;
-          dv.x += fx; dv.y += fy;
-        }
-        for (const n of active) {
-          if (S.pinned.has(n.id)) continue;
-          const p = S.pos.get(n.id), d = disp.get(n.id);
-          const grav = n.deg <= 1 ? 0.14 : (n.layer === "key" ? 0.11 : 0.045);
-          d.x -= p.x * grav;
-          d.y -= p.y * grav;
-          const mag = Math.hypot(d.x, d.y) || 0.01;
-          const step = Math.min(mag, temp);
-          p.x += (d.x / mag) * step;
-          p.y += (d.y / mag) * step;
+      const compAdj = new Map();
+      for (const n of active) compAdj.set(n.id, new Set());
+      for (const e of actEdges) {
+        if (compAdj.has(e.from) && compAdj.has(e.to)) {
+          compAdj.get(e.from).add(e.to);
+          compAdj.get(e.to).add(e.from);
         }
       }
-      let cx = 0, cy = 0;
-      for (const n of active) { const p = S.pos.get(n.id); cx += p.x; cy += p.y; }
-      cx /= N; cy /= N;
-      let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+      const seenComp = new Set();
+      const components = [];
+      const isolated = [];
+      for (const n of active) {
+        if (seenComp.has(n.id)) continue;
+        if (!compAdj.get(n.id).size) {
+          seenComp.add(n.id);
+          isolated.push(n);
+          continue;
+        }
+        const comp = [];
+        const qComp = [n.id];
+        seenComp.add(n.id);
+        while (qComp.length) {
+          const cur = qComp.shift();
+          comp.push(S.nodeMap.get(cur));
+          for (const nb of compAdj.get(cur)) {
+            if (!seenComp.has(nb)) { seenComp.add(nb); qComp.push(nb); }
+          }
+        }
+        components.push(comp);
+      }
+      components.sort((a, b) => b.length - a.length);
+
+      const packed = [];
+      for (const comp of components) {
+        const M = comp.length;
+        const compIds = new Set(comp.map((n) => n.id));
+        const cEdges = actEdges.filter((e) => compIds.has(e.from) && compIds.has(e.to));
+        const local = new Map();
+        comp.forEach((n, i) => {
+          const r = M <= 2 ? (i === 0 ? -75 : 75) : (55 * Math.sqrt(i + 1));
+          const a = M <= 2 ? 0 : (i * GOLDEN);
+          local.set(n.id, { x: M <= 2 ? r : Math.cos(a) * r, y: M <= 2 ? 0 : Math.sin(a) * r });
+        });
+
+        const k = Math.max(105, Math.min(170, 105 + Math.sqrt(M) * 14));
+        const maxR = Math.max(220, Math.sqrt(M) * k * 1.15);
+        const iters = M <= 2 ? 40 : (M > 140 ? 100 : 180);
+        const disp = new Map();
+
+        for (let it = 0; it < iters; it++) {
+          const temp = (1 - it / iters) * (k * 0.65);
+          for (const n of comp) disp.set(n.id, { x: 0, y: 0 });
+          for (let i = 0; i < M; i++) {
+            const u = comp[i], pu = local.get(u.id), du = disp.get(u.id);
+            for (let j = i + 1; j < M; j++) {
+              const v = comp[j], pv = local.get(v.id), dv = disp.get(v.id);
+              const dx = pu.x - pv.x, dy = pu.y - pv.y;
+              const dist = Math.hypot(dx, dy) || 0.01;
+              const minD = (u.r + v.r) * 2.8;
+              const f = (k * k) / dist * (dist < minD ? 2.0 : 0.72);
+              const fx = (dx / dist) * f, fy = (dy / dist) * f;
+              du.x += fx; du.y += fy;
+              dv.x -= fx; dv.y -= fy;
+            }
+          }
+          for (const e of cEdges) {
+            const pu = local.get(e.from), pv = local.get(e.to);
+            if (!pu || !pv) continue;
+            const du = disp.get(e.from), dv = disp.get(e.to);
+            const dx = pu.x - pv.x, dy = pu.y - pv.y;
+            const dist = Math.hypot(dx, dy) || 0.01;
+            const ideal = e.hard ? k * 0.62 : k * 0.88;
+            const f = (dist * dist) / ideal;
+            const strength = e.hard ? 0.65 : 0.42;
+            const fx = (dx / dist) * f * strength, fy = (dy / dist) * f * strength;
+            du.x -= fx; du.y -= fy;
+            dv.x += fx; dv.y += fy;
+          }
+          for (const n of comp) {
+            const p = local.get(n.id), d = disp.get(n.id);
+            const grav = n.layer === "key" ? 0.16 : 0.10;
+            d.x -= p.x * grav;
+            d.y -= p.y * grav;
+            const mag = Math.hypot(d.x, d.y) || 0.01;
+            const step = Math.min(mag, temp);
+            p.x += (d.x / mag) * step;
+            p.y += (d.y / mag) * step;
+            const rad = Math.hypot(p.x, p.y);
+            if (rad > maxR) { p.x = (p.x / rad) * maxR; p.y = (p.y / rad) * maxR; }
+          }
+        }
+
+        // Normalize component bounding box & orient horizontally
+        let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+        for (const n of comp) {
+          const p = local.get(n.id);
+          minX = Math.min(minX, p.x); maxX = Math.max(maxX, p.x);
+          minY = Math.min(minY, p.y); maxY = Math.max(maxY, p.y);
+        }
+        if ((maxY - minY) > (maxX - minX) * 1.15) {
+          minX = Infinity; maxX = -Infinity; minY = Infinity; maxY = -Infinity;
+          for (const n of comp) {
+            const p = local.get(n.id);
+            const ox = p.x; p.x = p.y; p.y = -ox;
+            minX = Math.min(minX, p.x); maxX = Math.max(maxX, p.x);
+            minY = Math.min(minY, p.y); maxY = Math.max(maxY, p.y);
+          }
+        }
+        const bw = Math.max(120, (maxX - minX) + 120);
+        const bh = Math.max(100, (maxY - minY) + 100);
+        for (const n of comp) {
+          const p = local.get(n.id);
+          p.x -= minX - 60;
+          p.y -= minY - 50;
+        }
+        packed.push({ comp, local, w: bw, h: bh });
+      }
+
+      // Pack multi-node components on horizontal shelves with compact gaps
+      const gap = 95;
+      const totalArea = packed.reduce((acc, b) => acc + b.w * b.h, 0);
+      const rowTarget = Math.max(820, Math.sqrt(totalArea) * 1.45);
+      let rx = 0, ry = 0, rowH = 0;
+      for (const box of packed) {
+        if (rx > 0 && rx + box.w > rowTarget) {
+          rx = 0;
+          ry += rowH + gap;
+          rowH = 0;
+        }
+        for (const n of box.comp) {
+          const p = box.local.get(n.id);
+          setP(n.id, rx + p.x, ry + p.y);
+        }
+        rx += box.w + gap;
+        rowH = Math.max(rowH, box.h);
+      }
+
+      // Place any isolated (degree-0) nodes neatly in a tight grid underneath (never blasted into space)
+      if (isolated.length) {
+        const cols = Math.min(6, Math.max(2, Math.ceil(Math.sqrt(isolated.length * 1.5))));
+        const startY = packed.length ? (ry + rowH + gap) : 0;
+        isolated.forEach((n, i) => {
+          const ci = i % cols, ri = Math.floor(i / cols);
+          setP(n.id, ci * 150, startY + ri * 105);
+        });
+      }
+
+      // Center whole active graph around (0, 0)
+      let gMinX = Infinity, gMaxX = -Infinity, gMinY = Infinity, gMaxY = -Infinity;
+      for (const n of active) {
+        const p = S.pos.get(n.id);
+        if (!p) continue;
+        gMinX = Math.min(gMinX, p.x); gMaxX = Math.max(gMaxX, p.x);
+        gMinY = Math.min(gMinY, p.y); gMaxY = Math.max(gMaxY, p.y);
+      }
+      const gcx = (gMinX + gMaxX) / 2, gcy = (gMinY + gMaxY) / 2;
       for (const n of active) {
         if (S.pinned.has(n.id)) continue;
         const p = S.pos.get(n.id);
-        p.x -= cx; p.y -= cy;
-        minX = Math.min(minX, p.x); maxX = Math.max(maxX, p.x);
-        minY = Math.min(minY, p.y); maxY = Math.max(maxY, p.y);
-      }
-      // Orient taller-than-wide layouts horizontally so chains fill the widescreen canvas cleanly
-      if (S.pinned.size === 0 && (maxY - minY) > (maxX - minX) * 1.15) {
-        for (const n of active) {
-          const p = S.pos.get(n.id);
-          const ox = p.x;
-          p.x = p.y;
-          p.y = -ox;
-        }
+        if (p) { p.x -= gcx; p.y -= gcy; }
       }
     }
 
@@ -997,7 +1120,8 @@
     const bw = Math.max(140, x1 - x0), bh = Math.max(140, y1 - y0);
     S.cam.x = (x0 + x1) / 2;
     S.cam.y = (y0 + y1) / 2;
-    S.cam.z = Math.max(0.18, Math.min(1.5, Math.min((w - 72) / bw, (h - 72) / bh)));
+    S.cam.z = Math.max(0.02, Math.min(1.5, Math.min((w - 72) / bw, (h - 72) / bh)));
+    S.hasCamera = true;
     renderCanvas();
   }
 
@@ -1582,10 +1706,12 @@
         const d = S.drag;
         if (Math.hypot(pt.x - d.start.x, pt.y - d.start.y) > 3) d.moved = true;
         if (d.type === "pan") {
+          S.userMovedCam = true;
           S.cam.x = d.cam0.x - (pt.x - d.start.x) / S.cam.z;
           S.cam.y = d.cam0.y - (pt.y - d.start.y) / S.cam.z;
           renderCanvas();
         } else if (d.type === "node" && d.moved) {
+          S.userMovedCam = true;
           const w1 = screenToWorld(pt.x, pt.y);
           const dx = w1.x - d.w0.x, dy = w1.y - d.w0.y;
           for (const [id, p0] of d.before) S.pos.set(id, { x: p0.x + dx, y: p0.y + dy });
@@ -1663,10 +1789,11 @@
 
     canvas.addEventListener("wheel", (ev) => {
       ev.preventDefault();
+      S.userMovedCam = true;
       const pt = relPos(ev);
       const before = screenToWorld(pt.x, pt.y);
       const factor = ev.deltaY < 0 ? 1.15 : 1 / 1.15;
-      S.cam.z = Math.max(0.14, Math.min(3.5, S.cam.z * factor));
+      S.cam.z = Math.max(0.02, Math.min(4.0, S.cam.z * factor));
       const after = screenToWorld(pt.x, pt.y);
       S.cam.x += before.x - after.x;
       S.cam.y += before.y - after.y;
@@ -3016,9 +3143,11 @@
   }
 
   // ── Multi-Lane NLE Video-Editor Timeline (SVG inside Timeline Tab) ─────────
-  function initTimelineRange() {
+  function initTimelineRange(preserveView) {
     const snap = S.snap;
     if (!snap) return;
+    const prevT0 = S.tl.t0, prevT1 = S.tl.t1;
+    const hadCustomZoom = preserveView && (S.tl.z0 > prevT0 || S.tl.z1 < prevT1);
     let a = (snap.period || [])[0], b = (snap.period || [])[1];
     for (const pts of Object.values(snap.series || {})) {
       for (const [t] of pts || []) {
@@ -3037,8 +3166,13 @@
     if (b <= a) b = a + 3600;
     S.tl.t0 = a;
     S.tl.t1 = b;
-    S.tl.z0 = a;
-    S.tl.z1 = b;
+    if (!hadCustomZoom) {
+      S.tl.z0 = a;
+      S.tl.z1 = b;
+    } else {
+      S.tl.z0 = Math.max(a, Math.min(b - 1, S.tl.z0));
+      S.tl.z1 = Math.max(S.tl.z0 + 1, Math.min(b, S.tl.z1));
+    }
   }
 
   function renderTimeline() {
@@ -3382,10 +3516,10 @@
     const onClick = (id, fn) => { const b = $(id); if (b) b.addEventListener("click", fn); };
     onClick("#ws-undo", doUndo);
     onClick("#ws-redo", doRedo);
-    onClick("#ws-zoom-in", () => { S.cam.z = Math.min(3.5, S.cam.z * 1.25); renderCanvas(); });
-    onClick("#ws-zoom-out", () => { S.cam.z = Math.max(0.14, S.cam.z / 1.25); renderCanvas(); });
-    onClick("#ws-fit", fitGraph);
-    onClick("#ws-relayout", () => { S.pinned.clear(); runLayout(S.layout, true); });
+    onClick("#ws-zoom-in", () => { S.userMovedCam = true; S.cam.z = Math.min(4.0, S.cam.z * 1.25); renderCanvas(); });
+    onClick("#ws-zoom-out", () => { S.userMovedCam = true; S.cam.z = Math.max(0.02, S.cam.z / 1.25); renderCanvas(); });
+    onClick("#ws-fit", () => { S.userMovedCam = false; fitGraph(); });
+    onClick("#ws-relayout", () => { S.pinned.clear(); S.userMovedCam = false; runLayout(S.layout, true); });
     onClick("#ws-focus", () => { S.focusMode = (S.focusMode + 1) % 3; syncFocusBtn(); renderCanvas(); });
     onClick("#ws-marked", toggleMarkedDrawer);
     onClick("#ws-hidden-btn", restoreHidden);
@@ -3471,31 +3605,51 @@
   }
 
   // ── Data Loading & Live Polling ────────────────────────────────────────────
-  function applySnapshot(snap, creds) {
+  function snapshotDataSig(snap, creds) {
+    if (!snap) return "";
+    const marked = (snap.episodes || []).filter((e) => e.marked).map((e) => e.id).join(",");
+    return [
+      snap.written || 0,
+      (snap.episodes || []).length,
+      (snap.relations || []).length,
+      (snap.keys || []).length,
+      (creds || []).length,
+      marked,
+    ].join("|");
+  }
+
+  function syncJobStatus(jobsRunning) {
+    if (jobsRunning > 0) {
+      setStatus(jobsRunning + " Splunk job" + (jobsRunning === 1 ? "" : "s") + " running…", true);
+      startPolling();
+    } else {
+      setStatus("", false);
+      stopPolling();
+    }
+  }
+
+  function applySnapshot(snap, creds, opts) {
+    const isRefresh = Boolean(opts && opts.isRefresh);
     S.snap = snap;
     S.creds = Array.isArray(creds) ? creds : [];
+    S.lastDataSig = snapshotDataSig(snap, S.creds);
     const emp = $("#ws-empty");
     if (emp) emp.hidden = true;
 
-    initTimelineRange();
-    buildGraph();
+    initTimelineRange(isRefresh);
+    buildGraph(isRefresh);
     syncMarkedBtn();
     syncHiddenBtn();
     syncFocusBtn();
     updateTabBadges();
     renderPalette();
     renderInspector();
-    fitGraph();
+    if (!S.hasCamera || (!isRefresh && !S.userMovedCam)) fitGraph();
+    else renderCanvas();
     if (S.activeTab === "timeline") renderTimeline();
     else renderDock();
 
-    if (snap.jobs_running > 0) {
-      setStatus(snap.jobs_running + " Splunk job" + (snap.jobs_running === 1 ? "" : "s") + " running…", true);
-      startPolling();
-    } else {
-      setStatus("", false);
-      stopPolling();
-    }
+    syncJobStatus(snap.jobs_running || 0);
   }
 
   function showEmpty(msg) {
@@ -3521,6 +3675,16 @@
         return;
       }
       let creds = S.creds;
+      // Avoid redundant report fetch & full redraw while polling an unchanged snapshot
+      if (S.snap && (d.written || 0) === (S.snap.written || 0) &&
+          (d.episodes || []).length === (S.snap.episodes || []).length &&
+          (d.relations || []).length === (S.snap.relations || []).length &&
+          (d.keys || []).length === (S.snap.keys || []).length &&
+          snapshotDataSig(d, S.creds) === S.lastDataSig) {
+        S.snap.jobs_running = d.jobs_running || 0;
+        syncJobStatus(S.snap.jobs_running);
+        return;
+      }
       try {
         const cr = await fetch("/api/inv/" + encodeURIComponent(SLUG) + "/workspace/report");
         if (cr.ok) {
@@ -3528,7 +3692,12 @@
           creds = cd.creds || [];
         }
       } catch (_) { /* ignore */ }
-      applySnapshot(d, creds);
+      if (S.snap && snapshotDataSig(d, creds) === S.lastDataSig) {
+        S.snap.jobs_running = d.jobs_running || 0;
+        syncJobStatus(S.snap.jobs_running);
+        return;
+      }
+      applySnapshot(d, creds, { isRefresh: Boolean(S.snap) });
     } catch (e) {
       setStatus("Offline or unreachable: " + e.message, false);
     }

@@ -642,11 +642,13 @@ def _sources_graph(res, out_eps, ents, http_analysis):
     return rows
 
 
-def _build_relations(out_eps, raw_creds, cred_key_map, logon_rows, http_analysis, keys):
+def _build_relations(out_eps, raw_creds, cred_key_map, logon_rows, http_analysis, keys, label_to_cred=None):
     """Build direct semantic Entity -> Entity links (with severity, episodes, sources, and User <-> Password
     hard identity links) so detected events render as severity-colored links rather than extra graph nodes."""
     sev_rank = {"high": 0, "medium": 1, "low": 2}
     key_low = {k.lower(): k for k in (keys or ())}
+    cred_key_map = cred_key_map or {}
+    label_to_cred = label_to_cred or {}
     by_key = {}
 
     def norm_typ(t, val):
@@ -668,12 +670,26 @@ def _build_relations(out_eps, raw_creds, cred_key_map, logon_rows, http_analysis
             return
         if fv in ("(unknown host)", "not named", "-") or tv in ("(unknown host)", "not named", "-"):
             return
+        if ft != "source" and fv.lower() in label_to_cred:
+            fv = label_to_cred[fv.lower()]
+            ft = "cred_key"
+        if tt != "source" and tv.lower() in label_to_cred:
+            tv = label_to_cred[tv.lower()]
+            tt = "cred_key"
+        if ft != "source" and fv.lower() in cred_key_map:
+            fv = cred_key_map[fv.lower()]
+            ft = "cred_key"
+        if tt != "source" and tv.lower() in cred_key_map:
+            tv = cred_key_map[tv.lower()]
+            tt = "cred_key"
         ft = "cred_key" if ft == "cred_key" else norm_typ(ft, fv)
         tt = "cred_key" if tt == "cred_key" else norm_typ(tt, tv)
+        if fv.lower() == tv.lower():
+            return
         # Canonicalize mapped key entity casing
-        if ft != "source" and ft != "cred" and fv.lower() in key_low:
+        if ft not in ("source", "cred", "cred_key") and fv.lower() in key_low:
             fv = key_low[fv.lower()]
-        if tt != "source" and tt != "cred" and tv.lower() in key_low:
+        if tt not in ("source", "cred", "cred_key") and tv.lower() in key_low:
             tv = key_low[tv.lower()]
         # Merge identical (from, to, cat, short_label) links across episodes
         short_lbl = str(label or cat).strip()[:64]
@@ -913,19 +929,61 @@ def _build_relations(out_eps, raw_creds, cred_key_map, logon_rows, http_analysis
 
 def snapshot(res, model, title=None, ed=None):
     """The workspace's complete structured data of one analysis (not yet masked; save() masks every string)."""
+    from voyager import cred_seeds
     from voyager.analyzers import incident as inc
     from voyager.analyzers.incident import creds as cr, episodes, story
     ep = inc.episodes_of(res, model)
     group = {id(e): i for i, g in enumerate(ep["groups"]) for e in g}
     out_eps, links, ents = [], [], {}
-    keys = [str(k) for k in (res.get("keys") or model.get("keys") or ())]
-    cred_seed_low = {str(v).lower() for v in (model.get("cred_seeds") or ())}
+    cred_seed_vals = [str(v).strip() for v in (model.get("cred_seeds") or ()) if str(v).strip()]
+    cred_seed_low = {v.lower(): v for v in cred_seed_vals}
+    # detect.py replaces mapped credential seeds in res["keys"] with "password of <user> (K##)" / "password K##"
+    # for the standalone report; resolve them back to the real mapped password strings for the Maltego canvas so
+    # they render as concrete password entities with hard User <-> Password links instead of K## placeholders.
+    label_to_cred = {}
+    for v in cred_seed_vals:
+        if ed is not None:
+            lbl_ed = cred_seeds.label(v, ed).lower()
+            if lbl_ed != "a password found in clear":
+                label_to_cred[lbl_ed] = v
+    for r in model.get("creds") or []:
+        rv = str(r.get("value") or "").strip()
+        real_v = cred_seed_low.get(rv.lower())
+        if not real_v:
+            continue
+        acc = (r.get("account") or "").strip()
+        ref = (r.get("n") or "").strip()
+        if acc and ref:
+            label_to_cred[f"password of {acc} ({ref})".lower()] = real_v
+        if acc:
+            label_to_cred[f"password of {acc}".lower()] = real_v
+        if ref:
+            label_to_cred[f"password {ref}".lower()] = real_v
+
+    keys, seen_keys = [], set()
+    for raw_k in (res.get("keys") or model.get("keys") or ()):
+        ks = str(raw_k).strip()
+        if not ks or ks.lower() == "a password found in clear":
+            continue
+        real = label_to_cred.get(ks.lower(), ks)
+        if real.lower() not in seen_keys:
+            seen_keys.add(real.lower())
+            keys.append(real)
+    for v in cred_seed_vals:
+        if v.lower() not in seen_keys:
+            seen_keys.add(v.lower())
+            keys.append(v)
+
     for k in keys:
         ents[("key", k.lower())] = {
             "typ": "key", "kind": "cred" if k.lower() in cred_seed_low else infer_type(k), "value": k, "key": True,
             "episodes": [], "drivers": [], "sources": [], "first_t": None, "last_t": None, "sev": "low", "count": 0,
         }
-    low_keys = {k.lower() for k in keys}
+    key_lookup = {k.lower(): k.lower() for k in keys}
+    for lbl, real_v in label_to_cred.items():
+        if real_v.lower() in key_lookup:
+            key_lookup[lbl] = real_v.lower()
+    low_keys = set(key_lookup)
     sev_rank = {"high": 0, "medium": 1, "low": 2}
 
     def touch_ent(x, e, count_add=0):
@@ -966,14 +1024,15 @@ def snapshot(res, model, title=None, ed=None):
             sf = s["f"]
             for v in [sf.get("value"), *(sf.get("accounts") or ())]:
                 for k in keys_named(v, low_keys):
-                    x = ents[("key", k)]
+                    x = ents[("key", key_lookup[k])]
                     touch_ent(x, e, sf.get("count", 1))
                     if x["value"] not in ep_keys:
                         ep_keys.append(x["value"])
         if e["kind"] == "change":
-            for k in keys:
-                x = ents[("key", k.lower())]
-                if k.lower() in str(f.get("value") or "").lower():
+            fval_low = str(f.get("value") or "").lower()
+            for match_k, target_low in key_lookup.items():
+                if match_k and match_k in fval_low:
+                    x = ents[("key", target_low)]
                     touch_ent(x, e, f.get("count", 1))
                     if x["value"] not in ep_keys:
                         ep_keys.append(x["value"])
@@ -1078,7 +1137,8 @@ def snapshot(res, model, title=None, ed=None):
         http_analysis = http_match.match_http_logs(ed, out_eps)
     sources_graph = _sources_graph(res, out_eps, ents, http_analysis)
     cred_key_map = {k.lower(): k for k in keys if k.lower() in cred_seed_low}
-    relations = _build_relations(out_eps, model.get("creds") or [], cred_key_map, logon_rows, http_analysis, keys)
+    relations = _build_relations(out_eps, model.get("creds") or [], cred_key_map, logon_rows, http_analysis, keys,
+                                 label_to_cred=label_to_cred)
 
     kpis = {
         "keys": keys,
@@ -1144,6 +1204,8 @@ def save(ed, res, model, report_html=None, title=None):
          r["to_val"] if r["to_typ"] == "cred_key" else None)
         for r in raw_snap.get("relations") or []
     ]
+    orig_ep_keys = [list(e.get("key_entities") or []) for e in raw_snap.get("episodes") or []]
+    orig_src_keys = [list(s.get("key_entities") or []) for s in raw_snap.get("sources_graph") or []]
     snap = cred_seeds.mask_data(raw_snap, lambda s: hide(cmask(mask(s))))
     # Keep explicitly mapped key entities (including auto-mapped passwords) as their real string on the canvas
     snap["keys"] = orig_keys
@@ -1159,6 +1221,10 @@ def save(ed, res, model, report_html=None, title=None):
             r["from_val"] = fv
         if tv is not None:
             r["to_val"] = tv
+    for ep_obj, ek in zip(snap.get("episodes") or [], orig_ep_keys):
+        ep_obj["key_entities"] = ek
+    for src_obj, sk in zip(snap.get("sources_graph") or [], orig_src_keys):
+        src_obj["key_entities"] = sk
     snap["written"] = time.time()
     creds_clear = creds_payload(model)
     con = _connect(ed, create=True)
