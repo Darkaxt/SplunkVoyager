@@ -1,0 +1,153 @@
+"""Spec R8 (stage B1): one store for the investigation workspace. The incident analyzer keeps a snapshot of what the
+report is built on (key entities, episodes, the entities that link or drive them, the links, each source's series) in
+the investigation's mapper.db; the workspace and the export read only it. Marks of an episode as baseline are kept
+per investigation in the same store and survive a new analysis. Invented fixtures only (documentation addresses)."""
+import json
+import shutil
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "tests"))
+
+from test_anomalies import IP  # noqa: E402
+from test_incident_report import SECRET  # noqa: E402
+from test_mapper_stream import stream_copy  # noqa: E402
+from test_one_report import DRV, STEADY, build_one  # noqa: E402
+
+from voyager import analyzers  # noqa: E402
+from voyager.analyzers.incident import workspace  # noqa: E402
+
+
+def analyze(ed, out):
+    an = analyzers.discover(None)["incident"]
+    an.analyze(an.events(ed), out, {"title": "Case", "entities_dir": str(ed)})
+
+
+class StoreTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp()
+        src = Path(cls.tmp) / "src"
+        build_one(src)
+        cls.ed = Path(cls.tmp) / "case"
+        stream_copy(src, cls.ed)
+        cls.out = Path(cls.tmp) / "out"
+        cls.out.mkdir()
+        analyze(cls.ed, cls.out)
+        cls.snap = workspace.read(cls.ed)
+        cls.eps = {e["id"]: e for e in cls.snap["episodes"]}
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def test_the_episodes_are_the_reports(self):
+        md = (self.out / "incident_report.md").read_text(encoding="utf-8")
+        self.assertEqual(sorted(self.eps, key=lambda n: int(n[1:])), [f"E{i}" for i in range(1, len(self.eps) + 1)])
+        for n, e in self.eps.items():
+            self.assertIn(f"### {n}: ", md)
+        self.assertEqual(self.eps["E4"]["state"], "chain")
+        self.assertEqual(self.eps["E4"]["group"], 0)                     # the most likely scenario
+        self.assertEqual(self.eps["E9"]["group"], 1)                     # another linked group
+        self.assertEqual(self.eps["E7"]["state"], "unlinked")
+        self.assertIsNone(self.eps["E7"]["group"])
+        self.assertEqual(self.eps["E5"]["creds"], ["K1"])
+        self.assertEqual(self.eps["E1"]["kind"], "change")
+        self.assertIn("SQL injection", self.eps["E1"]["detections"])
+
+    def test_links_name_their_entity(self):
+        links = {(x["from"], x["to"], x["kind"]): x["via"] for x in self.snap["links"]}
+        self.assertEqual(links[("E4", "E6", "link")], {"typ": "ip", "value": "203.0.113.9"})
+        self.assertIn(("E5", "E4", "corr"), {(x["from"], x["to"], x["kind"]) for x in self.snap["links"]}
+                      | {(x["to"], x["from"], x["kind"]) for x in self.snap["links"]})
+        self.assertEqual(self.eps["E6"]["link"], {"to": "E4", "via": {"typ": "ip", "value": "203.0.113.9"}})
+
+    def test_entities_are_the_signal_not_every_value(self):
+        ents = {e["value"]: e for e in self.snap["entities"]}
+        self.assertTrue(ents[IP]["key"])
+        self.assertIn("E1", ents[DRV]["drivers"])
+        self.assertIn("E1", ents[DRV]["episodes"])
+        self.assertNotIn(STEADY, ents)                   # steady in its source: it links and drives nothing
+        self.assertFalse(ents["203.0.113.9"]["key"])
+
+    def test_each_source_has_its_series(self):
+        web = dict(map(tuple, self.snap["series"]["web · access"]))
+        self.assertEqual(max(web.values()), 80)                         # the spike hour, as the report says
+        self.assertEqual(self.snap["keys"], [IP])
+        self.assertEqual(len(self.snap["period"]), 2)
+
+    def test_no_credential_value_in_the_store(self):
+        self.assertNotIn(SECRET, json.dumps(self.snap))
+
+    def test_a_mark_as_baseline_is_kept_across_analyses_and_reversible(self):
+        key = self.eps["E10"]["key"]
+        self.assertFalse(self.eps["E10"]["marked"])
+        workspace.mark(self.ed, key, True)
+        analyze(self.ed, self.out)                         # a new job writes the snapshot again
+        got = {e["id"]: e for e in workspace.read(self.ed)["episodes"]}
+        self.assertTrue(got["E10"]["marked"])
+        self.assertFalse(got["E4"]["marked"])
+        workspace.mark(self.ed, key, False)
+        self.assertFalse({e["id"]: e for e in workspace.read(self.ed)["episodes"]}["E10"]["marked"])
+
+    def test_nothing_before_the_first_analysis(self):
+        empty = Path(self.tmp) / "empty"
+        empty.mkdir()
+        self.assertIsNone(workspace.read(empty))
+
+
+class RouteTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        from app import create_app
+        from app.models import database as _db
+        from app.services import session as _sess
+        from app.services import workbench as wb
+        cls._paths = (_db.DB_PATH, _sess.COOKIE_DIR)
+        cls.wb, cls._inv_root = wb, wb.INV_ROOT
+        wb.INV_ROOT = Path(cls.tmp.name) / "investigations"
+        cls.app = create_app(data_dir=cls.tmp.name)
+        cls.token = cls.app.config["VOYAGER_TOKEN"]
+        d = wb.INV_ROOT / "case"
+        src = Path(cls.tmp.name) / "src"
+        build_one(src)
+        stream_copy(src, d / "entities")
+        (d / "investigation.json").write_text(json.dumps({"slug": "case", "name": "Case"}))
+        out = d / "reports"
+        out.mkdir()
+        analyze(d / "entities", out)
+
+    @classmethod
+    def tearDownClass(cls):
+        from app.models import database as _db
+        from app.services import session as _sess
+        _db.DB_PATH, _sess.COOKIE_DIR = cls._paths
+        cls.wb.INV_ROOT = cls._inv_root
+        cls.tmp.cleanup()
+
+    def client(self):
+        c = self.app.test_client()
+        c.environ_base["HTTP_X_VOYAGER_TOKEN"] = self.token
+        return c
+
+    def test_the_workspace_is_served_and_marks_go_back_to_the_store(self):
+        got = self.client().get("/api/inv/case/workspace").get_json()
+        e10 = next(e for e in got["episodes"] if e["id"] == "E10")
+        r = self.client().post("/api/inv/case/workspace/baseline", json={"key": e10["key"], "on": True})
+        self.assertEqual(r.status_code, 200)
+        got = self.client().get("/api/inv/case/workspace").get_json()
+        self.assertTrue(next(e for e in got["episodes"] if e["id"] == "E10")["marked"])
+        r = self.client().post("/api/inv/case/workspace/baseline", json={"key": "no such episode", "on": True})
+        self.assertEqual(r.status_code, 404)
+
+    def test_no_workspace_before_an_analysis(self):
+        self.assertEqual(self.client().get("/api/inv/nosuch/workspace").status_code, 404)
+
+
+if __name__ == "__main__":
+    unittest.main()

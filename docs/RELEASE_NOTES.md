@@ -1,5 +1,20 @@
 # Release notes
 
+## Release 15.3 (2026-12-12): the workspace's store; What happened is clickable
+
+The first part of the workspace stage (spec R, stage B1).
+
+- Each analysis keeps one snapshot of what the report is built on in the investigation's store: the key entities,
+  the period, each source's series, every episode (time, source, state, its group, entities, detections,
+  credentials by reference) and the links between episodes, with the entities that link or drive them (never a value
+  steady in its source). The workspace and the export will read only this; it is served at
+  /api/inv/<id>/workspace. No credential value is kept.
+- An episode can be marked as baseline/expected for this investigation only (POST /api/inv/<id>/workspace/baseline);
+  the mark survives a new analysis and can be cleared.
+- What happened links every episode and credential it names to its card and its row, as the table and the cards
+  already did; each of its lines carries its episode for the workspace's selection.
+- Stored investigations rewrite their report once (report format 14).
+
 ## Release 15.2 (2026-12-12): one report built on episodes
 
 The third stage of the investigation-workspace refactor (spec R, stage A3). The report is rebuilt on one model:

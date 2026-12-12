@@ -183,6 +183,18 @@ class OneReportTest(unittest.TestCase):
                            .split("\n### ")[0], re.M))
         self.assertIn(f"the probable entry point: {n - 1} later episodes of the scenario follow it", start)
 
+    def test_what_happened_links_its_episodes_and_credentials(self):
+        # the external review (stage A): level 1 is clickable like levels 2 and 3, and each line carries its
+        # episode for the workspace's selection
+        a = self.html_raw.index("<h2>What happened</h2>")
+        top = self.html_raw[a:self.html_raw.index("<h2>", a + 4)]
+        self.assertIn('<li data-ep="E4"><a href="#E4">E4</a> · ', top)          # the scenario
+        self.assertIn('<li data-ep="E9"><a href="#E9">E9</a> · ', top)          # another linked group
+        self.assertIn('<li data-ep="E7"><a href="#E7">E7</a> · ', top)          # not linked
+        self.assertIn('follows <a href="#E4">E4</a>', top)
+        self.assertIn('credentials <a href="#cred-K1">K1</a>', top)
+        self.assertNotIn("data-ep", self.md)
+
     # J4
     def test_a_spike_names_its_drivers_and_the_steps_inside_it(self):
         for name, text in self.both():

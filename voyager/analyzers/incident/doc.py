@@ -4,7 +4,7 @@ to_html write the same blocks, so the Markdown report, the HTML report (and its 
 Blocks:
   ("h", level, text, anchor or None)
   ("p", inlines)
-  ("ul", [item]) / ("ol", [item])      item: inlines, or (inlines, [blocks under it])
+  ("ul", [item]) / ("ol", [item])      item: inlines, or (inlines, [blocks under it], {attrs} optional)
   ("table", head, rows, attrs)         rows: [[cell inlines]]; attrs: [{"class", "data-ep"}] per row, or None
   ("details", summary text, [blocks], open)
   ("card", anchor, classes, [blocks])  one episode's card: a box with an anchor in HTML, its blocks in Markdown
@@ -63,8 +63,11 @@ def inline_html(inl):
 
 
 def _item(it):
-    """(inlines, blocks under it) of a list item: an item is inlines (a str or a list), or that pair as a tuple."""
-    return it if isinstance(it, tuple) else (it, [])
+    """(inlines, blocks under it, attrs) of a list item: an item is inlines (a str or a list), or a tuple of them,
+    the blocks under it and optionally its HTML attributes ({"data-ep": "E4"})."""
+    if not isinstance(it, tuple):
+        return it, [], {}
+    return it[0], it[1], it[2] if len(it) > 2 else {}
 
 
 def to_markdown(blocks):
@@ -82,7 +85,7 @@ def _md(blocks, L, ind):
             L += [ind + inline_md(b[1]), ""]
         elif k in ("ul", "ol"):
             for n, it in enumerate(b[1], 1):
-                inl, sub = _item(it)
+                inl, sub, _ = _item(it)
                 L.append(f"{ind}{f'{n}.' if k == 'ol' else '-'} {inline_md(inl)}")
                 if sub:
                     sl = []
@@ -121,8 +124,9 @@ def _html(blocks, H):
         elif k in ("ul", "ol"):
             H.append(f"<{k}>")
             for it in b[1]:
-                inl, sub = _item(it)
-                H.append(f"<li>{inline_html(inl)}")
+                inl, sub, at = _item(it)
+                H.append(f"<li{''.join(f' {k2}={chr(34)}{_e(v)}{chr(34)}' for k2, v in at.items())}>"
+                         f"{inline_html(inl)}")
                 if sub:
                     _html(sub, H)
                 H.append("</li>")

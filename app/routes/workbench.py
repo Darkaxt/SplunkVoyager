@@ -564,6 +564,36 @@ def _graph(slug, fn):
         st.close()
 
 
+@workbench_bp.route("/api/inv/<slug>/workspace")
+def api_workspace(slug):
+    """Spec R8: the investigation workspace's one store (episodes, links, entities, series, baseline marks)."""
+    from voyager.analyzers.incident import workspace
+    try:
+        snap = workspace.read(wb.inv_dir(slug) / "entities")
+    except (FileNotFoundError, ValueError):
+        abort(404)
+    if snap is None:
+        return _err("no analysis of this investigation yet", 404)
+    return jsonify(snap)
+
+
+@workbench_bp.route("/api/inv/<slug>/workspace/baseline", methods=["POST"])
+def api_workspace_baseline(slug):
+    """Mark an episode as baseline/expected in this investigation, or clear the mark ({"key", "on"})."""
+    from voyager.analyzers.incident import workspace
+    body = _json()
+    try:
+        ed = wb.inv_dir(slug) / "entities"
+    except (FileNotFoundError, ValueError):
+        abort(404)
+    snap = workspace.read(ed)
+    key = str(body.get("key") or "")
+    if snap is None or key not in {e["key"] for e in snap["episodes"]}:
+        return _err("no such episode", 404)
+    workspace.mark(ed, key, bool(body.get("on")))
+    return jsonify({"status": "ok", "key": key, "on": bool(body.get("on"))})
+
+
 @workbench_bp.route("/api/inv/<slug>/graph")
 def api_graph(slug):
     from voyager.graph import legacy, view

@@ -83,6 +83,7 @@ class IncidentReportTest(unittest.TestCase):
         j = self.html_raw.find("<h2>", i + 4)
         part = re.sub(r"<(?:/?(?:li|p|h\d|tr|div|ol|ul|section|details|summary|table)\b[^>]*|br\s*/?)>", "\n",
                       self.html_raw[i:j if j >= 0 else None])          # a line per block, as in the markdown
+        part = re.sub(r"</?(?:a|b|code|span)\b[^>]*>", "", part)      # inline tags join their text
         return re.sub(r"[ \t]+", " ", html.unescape(re.sub(r"<[^>]+>", " ", part)))
 
     def test_discovered_with_its_outputs(self):

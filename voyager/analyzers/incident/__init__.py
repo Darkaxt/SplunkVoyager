@@ -74,7 +74,7 @@ RULE_PHASE = {"web.sqli": "access", "web.traversal": "access", "web.xss": "acces
 ENTRY = ("probing", "valid", "access", "execution", "persistence")
 # the report's format: raised when a release changes what the report says, so opening an investigation writes its
 # report again once (L6); not the app version, so an unrelated update rewrites nothing
-REPORT_VERSION = 13                       # Release 15.2: one episode model, one renderer (A3)
+REPORT_VERSION = 14                       # Release 15.3: What happened linked; the workspace store (B1)
 SEV_ORDER = {"high": 0, "medium": 1, "low": 2}
 
 _KEY = re.compile(r"(-----BEGIN [A-Z ]*PRIVATE KEY-{0,5})(.*?)(-----END [A-Z ]*PRIVATE KEY-----|$)", re.S)
@@ -1020,30 +1020,43 @@ def _confirms(e):
     return [ok for i, ok in dict((id(o), (o, k)) for o, k in e["corr"]).items() if i not in linked]
 
 
-def _line(e, inside=True):
-    """An episode in one line (the scenario, the lists): id, time, source, what, the detections in it, its
-    credentials, the key entity's role, the entities that link it, how it is linked and what confirms it."""
+def _ref(n, cred=False):
+    return ("a", f"#cred-{n}" if cred else f"#{n}", n)
+
+
+def _id_links(items, cred=False):
+    """Inlines: the ids (with what follows each) as links, comma separated."""
+    out = []
+    for i, (n, after) in enumerate(items):
+        out += ([", "] if i else []) + [_ref(n, cred)] + ([after] if after else [])
+    return out
+
+
+def _line(e, inside=True, tail=""):
+    """An episode in one line (the scenario, the lists) as a list item carrying its episode: id, time, source, what,
+    the detections in it, its credentials, the key entity's role, the entities that link it, how it is linked and
+    what confirms it; every episode and credential id a link (level 1 is clickable like the table and the cards)."""
     from voyager.analyzers.incident import episodes, story
-    text = f"{e['n']} · {when(e['t'])} · {e['source']}: {mask(e['what'])}"
+    out = [_ref(e["n"]), f" · {when(e['t'])} · {e['source']}: {mask(e['what'])}"]
     steps = [s for s in episodes.steps_of(e) if s is not e["obj"]]
     if inside and steps:
-        text += "; detections in it: " + ", ".join(dict.fromkeys(s["f"]["title"] for s in steps))
+        out.append("; detections in it: " + ", ".join(dict.fromkeys(s["f"]["title"] for s in steps)))
     if e["creds"]:
-        text += "; credentials " + ", ".join(r["n"] for r in e["creds"])
+        out += ["; credentials "] + _id_links([(r["n"], "") for r in e["creds"]], cred=True)
     rl = story.roles_text(e)
     if rl:
-        text += f"; {rl}"
+        out.append(f"; {rl}")
     ents = _ent_text(e, _named(e))
     if ents:
-        text += f"; with {ents}"
+        out.append(f"; with {ents}")
     if e["link"]:
         to = e["link"]["to"]
-        text += f"; follows {to['n']}, shown via {mask(to['ents'][e['link']['via'][0]])}"
+        out += ["; follows ", _ref(to["n"]), f", shown via {mask(to['ents'][e['link']['via'][0]])}"]
     elif e["led"]:                               # what follows it, through what (each episode's line says once)
-        text += "; followed by " + ", ".join(f"{o['n']} via {mask(e['ents'][_via(o, e)])}" for o in e["led"])
+        out += ["; followed by "] + _id_links([(o["n"], f" via {mask(e['ents'][_via(o, e)])}") for o in e["led"]])
     for o, k in _confirms(e):
-        text += f"; confirmed by {o['n']} in {o['source']} via {mask(o['ents'][k])}"
-    return text + "."
+        out += ["; confirmed by ", _ref(o["n"]), f" in {o['source']} via {mask(o['ents'][k])}"]
+    return (out + [tail + "."], [], {"data-ep": e["n"]})
 
 
 def _key_figures(res, model, ep):
@@ -1088,12 +1101,13 @@ def _forest(res, model, ep):
     if ep["unlinked"]:
         B += [("h", 3, "Not linked to the scenario", None),
               ("p", "Episodes no other episode shares an entity with; a high-severity one first."),
-              ("ul", [_line(e)[:-1] + f" ({_sev_word(e)})." for e in ep["unlinked"]])]
+              ("ul", [_line(e, tail=f" ({_sev_word(e)})") for e in ep["unlinked"]])]
     if ep["baseline"]:
         B.append(("details", f"Baseline: {_plural(len(ep['baseline']), 'episode')} recurring over the period or "
                              f"before the scenario began, sharing no entity with it",
-                  [("ul", [f"{e['n']} · {e['source']}: {mask(e['what'])} ({_ep_amount(e)} from "
-                           f"{when(e['t'])} to {when(e['t1'])})" for e in ep["baseline"]])], False))
+                  [("ul", [([_ref(e["n"]), f" · {e['source']}: {mask(e['what'])} ({_ep_amount(e)} from "
+                                     f"{when(e['t'])} to {when(e['t1'])})"], [], {"data-ep": e["n"]})
+                           for e in ep["baseline"]])], False))
     return B
 
 
@@ -1387,6 +1401,8 @@ class Incident(Analyzer):
                                                       "<h2", cmask))
         write_workbook(out / "incident_events.xlsx", res, wins, ed)
         write_facts(out, res, lg)
+        from voyager.analyzers.incident import workspace
+        workspace.save(ed, res, model)                  # spec R8: the workspace's one store
         ep = model["episodes"]
         return {"steps": len(model["steps"]), "episodes": len(ep["all"]),
                 "start": ep["start"]["obj"]["f"]["id"] if ep["start"] else None,
