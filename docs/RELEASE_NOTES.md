@@ -1,5 +1,14 @@
 # Release notes
 
+## Release 16.0.2 (2026-12-12): show mapped password entities as their actual strings locally
+
+- **Direct string display for mapped passwords:** Mapped credential seeds now show as their actual string value in
+  **MAPPED SO FAR** (with the `Credentials found` row context in the hover tooltip) and as their actual string on the
+  Maltego workspace canvas (`KEY · CRED`), instead of opaque `password K56` / `password of ... (K19)` placeholders.
+  Dropping a mapped password key entity from the canvas now matches and unmaps it directly.
+- **External digests stay anonymized:** GitHub shape digests (`voyager/sources/digest.py`) continue replacing every
+  seed and secret with `SEED_N` / `SECRET_N` placeholders.
+
 ## Release 16.0.1 (2026-12-12): stop escaped JSON/headers and syntax noise from becoming credential seeds
 
 - **Credential and account extraction hardening** (fixes issue #1): `_SECRET`, `_USER_SECRET`, `_USER_FIELD`,

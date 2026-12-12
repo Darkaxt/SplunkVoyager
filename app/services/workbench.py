@@ -403,12 +403,12 @@ def _searches(d, jid):
 
 
 def _page_seed(s, ed):
-    """A mapped value as the page shows it; a credential (Y2) by its tag (what unmapping sends back), its row in
-    the report's Credentials found and its shape, never its value."""
+    """A mapped value as the page shows it: always its actual string entity so the analyst can see and drop
+    exactly what is mapped. For auto-mapped credential seeds, keep its Credentials-found context in `note`."""
     out = {"value": s["value"], "earliest": s.get("earliest"), "latest": s.get("latest")}
     if s.get("kind") == "credential":
         from voyager import cred_seeds
-        out.update(value=cred_seeds.tag(s["value"]), credential=True, label=cred_seeds.label(s["value"], ed))
+        out.update(credential=True, note=cred_seeds.label(s["value"], ed))
     return out
 
 
@@ -491,7 +491,7 @@ def impact(slug, action, jid=None, values=None, earliest=None, latest=None):
                          "longer until the value that stays is searched again (its authentication events stay).")
         lines.append("Getting them back means searching Splunk again. This cannot be undone.")
         if values is not None:
-            lines.append("The values: " + ", ".join(_page_seed(s, ed).get("label") or s["value"] for s in gone))
+            lines.append("The values: " + ", ".join(s["value"] for s in gone))
         return {"title": f"Remove {len(gone)} mapped value(s) and their results?", "type": "delete", "token": "delete",
                 "label": "Remove", "lines": lines}
     if action == "reset_range":

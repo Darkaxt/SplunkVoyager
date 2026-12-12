@@ -418,9 +418,10 @@ def snapshot(res, model, title=None):
     group = {id(e): i for i, g in enumerate(ep["groups"]) for e in g}
     out_eps, links, ents = [], [], {}
     keys = [str(k) for k in (res.get("keys") or model.get("keys") or ())]
+    cred_seed_low = {str(v).lower() for v in (model.get("cred_seeds") or ())}
     for k in keys:
         ents[("key", k.lower())] = {
-            "typ": "key", "kind": infer_type(k), "value": k, "key": True,
+            "typ": "key", "kind": "cred" if k.lower() in cred_seed_low else infer_type(k), "value": k, "key": True,
             "episodes": [], "drivers": [], "sources": [], "first_t": None, "last_t": None, "sev": "low", "count": 0,
         }
     low_keys = {k.lower() for k in keys}
@@ -610,13 +611,26 @@ def snapshot(res, model, title=None):
 
 
 def save(ed, res, model, report_html=None, title=None):
-    """Keep the snapshot of this analysis in the investigation's store, every text through the report's masks
-    (no clear-text credentials), the dedicated Credentials found table, and the report's body."""
+    """Keep the snapshot of this analysis in the investigation's store, every narrative/log text through the report's
+    masks while keeping mapped key entities as their actual strings (so analysts can see and drop them on the canvas),
+    the dedicated Credentials found table, and the report's body."""
     from voyager import cred_seeds
     from voyager.analyzers.incident import _hider, mask
     cmask = cred_seeds.masker(model.get("cred_seeds"), ed)
     hide = _hider(model.get("steps") or [])
-    snap = cred_seeds.mask_data(snapshot(res, model, title=title), lambda s: hide(cmask(mask(s))))
+    raw_snap = snapshot(res, model, title=title)
+    orig_keys = list(raw_snap["keys"])
+    orig_key_vals = [e["value"] for e in raw_snap["entities"] if e.get("key")]
+    snap = cred_seeds.mask_data(raw_snap, lambda s: hide(cmask(mask(s))))
+    # Keep explicitly mapped key entities (including auto-mapped passwords) as their real string on the canvas
+    snap["keys"] = orig_keys
+    if snap.get("kpis"):
+        snap["kpis"]["keys"] = orig_keys
+    ki = 0
+    for e in snap["entities"]:
+        if e.get("key") and ki < len(orig_key_vals):
+            e["value"] = orig_key_vals[ki]
+            ki += 1
     snap["written"] = time.time()
     creds_clear = creds_payload(model)
     con = _connect(ed, create=True)

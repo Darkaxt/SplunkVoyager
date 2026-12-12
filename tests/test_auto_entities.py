@@ -88,11 +88,12 @@ class OpeningTest(unittest.TestCase):
         from voyager import cred_seeds
         self.assertEqual(cred_seeds.pending_all(self.ed), [])
 
-    def test_the_page_names_a_password_by_whose_it_is(self):
+    def test_the_page_shows_the_password_string_with_context_note(self):
         self.wb.refresh_report("case")
         seeds = self.wb.get_investigation("case")["entities"]["seeds"]
         cred = next(s for s in seeds if s.get("credential"))
-        self.assertEqual(cred["label"], "password of jdoe (K2)")
+        self.assertEqual(cred["value"], PASSWORD)
+        self.assertEqual(cred["note"], "password of jdoe (K2)")
 
     def test_garbage_credential_seeds_and_bad_accounts_are_cleaned_up(self):
         """Issue #1: previously auto-mapped backslash/escape garbage seeds are unmapped automatically,

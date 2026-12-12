@@ -230,22 +230,21 @@ class WorkbenchTest(unittest.TestCase):
         with mock.patch.object(self.wb, "_common_export_args", side_effect=ValueError("no instance")):
             self.assertEqual(self.steps(self.wb._report_job(self.d))[-1]["name"], "Incident report")
 
-    def test_page_names_the_tag(self):
+    def test_page_shows_the_mapped_password_string_directly(self):
         inv = self.wb.get_investigation("case")
         seeds = inv["entities"]["seeds"]
         cred = next(s for s in seeds if s.get("credential"))
-        self.assertEqual(cred["value"], TAG)
-        self.assertEqual(cred["label"], "password K2")
-        self.assertNotIn(CLEAR, json.dumps(inv))
+        self.assertEqual(cred["value"], CLEAR)
+        self.assertEqual(cred["note"], "password K2")
         js = (ROOT / "app" / "static" / "js" / "workbench.js").read_text(encoding="utf-8")
-        self.assertIn("s.label || s.value", js)
+        self.assertIn("esc(s.value)", js)
 
-    def test_unmap_by_tag(self):
+    def test_unmap_by_value_or_legacy_tag(self):
         from voyager import cred_seeds
-        asked = self.wb.impact("case", "delete_entities", values=[TAG])
+        asked = self.wb.impact("case", "delete_entities", values=[CLEAR])
         self.assertIsNotNone(asked)
-        self.assertNotIn(CLEAR, json.dumps(asked))                     # review of 13.3: the confirmation named it
-        self.wb.delete_entities("case", [TAG])
+        self.assertIn(CLEAR, json.dumps(asked))
+        self.wb.delete_entities("case", [CLEAR])
         case = json.loads((self.ed / "case.json").read_text())
         self.assertEqual([s["value"] for s in case["seeds"]], ["203.0.113.9"])
         self.assertEqual(cred_seeds.pending(self.ed), [])           # unmapped: not searched again
