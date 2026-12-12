@@ -2906,23 +2906,55 @@
     host.appendChild(tbl);
   }
 
+  function inferCredType(c) {
+    if (c && c.cred_type) return c.cred_type;
+    const v = String((c && c.verdict) || "").toLowerCase();
+    const val = String((c && c.value) || "");
+    const fl = ((c && c.fields) || []).join(" ").toLowerCase();
+    if (v === "private key" || val.startsWith("-----BEGIN")) return "Private Key";
+    if (v === "key id" || /^(?:AKIA|ASIA)[0-9A-Z]{16}$/.test(val)) return "API Key ID";
+    if (v === "hashed") return "Password Hash";
+    if (v === "redacted") return "Redacted";
+    if (v === "placeholder") return "Placeholder";
+    if (/^(?:IQoJb3JpZ2lu|FwoGZXIvYXdz)/.test(val) || /x-amz-(?:signature|expires|security-token)/i.test(val) ||
+        fl.includes("security_token") || fl.includes("session_token")) return "Session Token";
+    if (/^eyJ[\w-]+\.[\w-]+\.[\w-]*$/.test(val)) return "JWT";
+    if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(val)) return "UUID / ID";
+    if (/api[_-]?key|access[_-]?key|client[_-]?secret/.test(fl)) return "API Key";
+    if (v === "token" || fl.includes("authorization") || fl.includes("bearer") || fl.includes("token")) return "Token";
+    return "Password";
+  }
+
+  function credTypeBadgeClass(t) {
+    if (t === "Password" || t === "Private Key") return "b-high";
+    if (t === "API Key" || t === "API Key ID") return "b-medium";
+    if (t === "Session Token" || t === "JWT" || t === "Token") return "b-src";
+    return "b-low";
+  }
+
   function renderCredsTab(host) {
     const all = S.creds || [];
     const isClearRow = (c) => c.verdict === "in clear" || c.verdict === "clear";
     const hasUser = (c) => Boolean(c.account && String(c.account).trim() && String(c.account).toLowerCase() !== "not named");
+    const isPasswordRow = (c) => inferCredType(c) === "Password" && isClearRow(c);
+    const isTokenRow = (c) => ["Session Token", "JWT", "Token", "API Key", "API Key ID", "UUID / ID"].includes(inferCredType(c));
+    const pwCnt = all.filter(isPasswordRow).length;
     const clearCnt = all.filter(isClearRow).length;
     const userCnt = all.filter(hasUser).length;
+    const tokCnt = all.filter(isTokenRow).length;
     const otherCnt = all.length - clearCnt;
 
     const tb = el("div", { class: "dk-toolbar" },
       el("input", {
-        type: "search", placeholder: "Search user, password, ref (K#), host, source…", value: S.credFilter.q,
+        type: "search", placeholder: "Search type, user, password, ref (K#), host, source…", value: S.credFilter.q,
         oninput: (ev) => { S.credFilter.q = ev.target.value; renderDock(); },
       }));
     const modes = [
       ["all", "All (" + all.length + ")"],
-      ["clear", "In clear (" + clearCnt + ")"],
+      ["passwords", "Passwords (" + pwCnt + ")"],
       ["named", "User ↔ Password (" + userCnt + ")"],
+      ["clear", "In clear (" + clearCnt + ")"],
+      ["tokens", "Tokens & Keys (" + tokCnt + ")"],
       ["other", "Other (" + otherCnt + ")"],
     ];
     for (const [m, label] of modes) {
@@ -2941,11 +2973,14 @@
 
     const q = S.credFilter.q.trim().toLowerCase();
     const rows = all.filter((c) => {
+      const ct = inferCredType(c);
+      if (S.credFilter.mode === "passwords" && !isPasswordRow(c)) return false;
       if (S.credFilter.mode === "clear" && !isClearRow(c)) return false;
       if (S.credFilter.mode === "named" && !hasUser(c)) return false;
+      if (S.credFilter.mode === "tokens" && !isTokenRow(c)) return false;
       if (S.credFilter.mode === "other" && isClearRow(c)) return false;
       if (q) {
-        const hay = [c.ref, c.account, c.value, c.verdict, c.why, (c.hosts || []).join(" "),
+        const hay = [c.ref, ct, c.account, c.value, c.verdict, c.why, (c.hosts || []).join(" "),
           (c.sources || []).join(" "), (c.channels || []).join(" "), (c.steps || []).join(" ")].join(" ").toLowerCase();
         if (!hay.includes(q)) return false;
       }
@@ -2960,6 +2995,7 @@
     const tbl = el("table", { class: "dk-table" },
       el("thead", null, el("tr", null,
         el("th", { text: "Ref" }),
+        el("th", { text: "Type" }),
         el("th", { text: "User / Account" }),
         el("th", { text: "Password / Secret" }),
         el("th", { text: "Verdict" }),
@@ -2968,6 +3004,7 @@
     const tbody = el("tbody");
 
     for (const c of rows) {
+      const cType = inferCredType(c);
       const isClear = isClearRow(c);
       const named = hasUser(c);
       const accLow = named ? String(c.account).toLowerCase() : "";
@@ -3087,6 +3124,7 @@
         },
       },
         el("td", { class: "mono", text: c.ref }),
+        el("td", null, el("span", { class: "badge " + credTypeBadgeClass(cType), text: cType })),
         userCell,
         valCell,
         el("td", null, el("span", { class: "badge " + (isClear ? "b-high" : "b-low"), text: c.verdict })),

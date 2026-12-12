@@ -32,11 +32,11 @@ def tag(value):
 
 
 def is_password(value):
-    """A value searched on its own: in clear, MIN_LEN characters or more, not a token, encoded key,
+    """A value searched on its own: in clear, MIN_LEN..80 characters, not a token, encoded key,
     escaped-JSON/header/pipe/syntax artifact, or plain single-word dictionary/identifier token."""
     from voyager.analyzers.incident import creds
     v = str(value).strip()
-    if len(v) < MIN_LEN or creds.verdict(v)[0] != creds.CLEAR:
+    if len(v) < MIN_LEN or len(v) > 80 or creds.verdict(v)[0] != creds.CLEAR:
         return False
     if re.search(r"\\+[rnt\"']|`", v):
         return False

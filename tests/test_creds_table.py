@@ -139,6 +139,36 @@ class VerdictTest(unittest.TestCase):
                  "SignedHeaders=host;x-cld-date, Signature=abcdef0123456789")
         self.assertEqual([c["value"] for c in creds.collect(signed_request)
                           if creds.verdict(c["value"])[0] == creds.CLEAR], [])
+        # Release 18.11 (issue #1): NOT_LOGGING_PARAMETER, os.getenv(...), and Cloud API session token presigned URL with \u0026
+        for bad_const in ("NOT_LOGGING_PARAMETER", "DO_NOT_LOG", "VALUE_REDACTED", "os.getenv", "process.env.DB_PASS"):
+            with self.subTest(bad_const):
+                self.assertEqual(creds.verdict(bad_const)[0], creds.PLACEHOLDER)
+                self.assertTrue(creds.is_noise_placeholder(bad_const))
+                self.assertFalse(cred_seeds.is_password(bad_const))
+        self.assertEqual(creds._clean_account("os.getenv"), "")
+        self.assertEqual(creds._clean_account("NOT_LOGGING_PARAMETER"), "")
+        # Code call user=os.getenv("DB_USER") password=os.getenv("DB_PASS") yields no account and no clear password
+        code_log = 'connect(user=os.getenv("DB_USER"), password=os.getenv("DB_PASS"))'
+        self.assertEqual([c for c in creds.collect(code_log) if not creds.is_noise_placeholder(c["value"])], [])
+        self.assertEqual(creds._account_near(code_log), "")
+        # Structured identity fields attach to real passwords
+        win_log = f'TargetUserName=svc_deploy password={CLEAR} ok'
+        got_win = creds.collect(win_log)
+        self.assertEqual([(c["value"], c["account"]) for c in got_win], [(CLEAR, "svc_deploy")])
+        # Cloud API session token session token inside JSON-escaped \u0026 presigned URL stops at \u0026 and is classified as Session Token (not clear!)
+        sts_tok = "IQoJb3JpZ2luEXAMPLETOKEN0123456789abcdefghijklmnopqrstuvwxyzABCDEFGH"
+        sts_log = (f'{{"url":"wss://msg.eu-west-1.cloud.example/v1/data-channel?X-Cld-Security-Token={sts_tok}'
+                   r'\u0026X-Cld-Credential=ASIA123/20261116/eu-west-1/ssmmessages/cld4_request\u0026X-Cld-Expires=60'
+                   r'\u0026X-Cld-Signature=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}}')
+        got_sts = creds.collect(sts_log)
+        self.assertTrue(any(c["value"] == sts_tok for c in got_sts))
+        self.assertFalse(any(r"\u0026" in c["value"] for c in got_sts))
+        self.assertEqual(creds.verdict(sts_tok)[0], creds.TOKEN)
+        self.assertEqual(creds.cred_type(sts_tok, ["X-Cld-Security-Token"], creds.TOKEN), "Session Token")
+        self.assertFalse(cred_seeds.is_password(sts_tok))
+        self.assertEqual(creds.cred_type(CLEAR, ["password field"], creds.CLEAR), "Password")
+        self.assertEqual(creds.cred_type("eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig", ["Authorization header"], creds.TOKEN), "JWT")
+        self.assertEqual(creds.cred_type(KEYID, ["access key ID"], creds.KEY_ID), "API Key ID")
         # Plain single-case English dictionary words like "program" must never auto-pivot or enter Credentials found
         for word in ("program", "service", "failed", "Password", "EXCEPTION"):
             with self.subTest(word):

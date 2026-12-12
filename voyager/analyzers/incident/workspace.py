@@ -541,6 +541,7 @@ def _cred_excerpt(raw, value, limit=280):
 def creds_payload(model, res=None):
     """Structured Credentials found rows (the ONLY payload that carries clear-text credential values)."""
     from voyager.analyzers import incident as inc
+    from voyager.analyzers.incident import creds as cr
     hits = (res or {}).get("hits") or []
     out = []
     for r in model.get("creds") or []:
@@ -560,6 +561,7 @@ def creds_payload(model, res=None):
             samples.append([h.get("t"), h.get("host") or "", src, snip])
         out.append({
             "ref": r["n"],
+            "cred_type": cr.cred_type(r.get("value") or "", r.get("fields") or (), r.get("verdict") or ""),
             "value": val,
             "verdict": r["verdict"],
             "why": r["why"],

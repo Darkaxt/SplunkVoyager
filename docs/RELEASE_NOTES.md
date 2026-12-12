@@ -1,5 +1,17 @@
 # Release notes
 
+## Release 18.11 (2026-12-12): Credential `Type` column, JSON `\u0026` boundaries, Cloud API session token tokens & code/constant noise filtering
+
+- **New `Type` column & filters in the Workspace `Credentials` tab:**
+  - Every row in `creds_clear` now carries a semantic `cred_type` (`Password`, `API Key`, `API Key ID`, `Session Token`, `JWT`, `Token`, `Private Key`, `Password Hash`, `UUID / ID`, `Redacted`, `Placeholder`) rendered as a color-coded **`Type`** column alongside new **`Passwords`** and **`Tokens & Keys`** filter pills.
+- **Stop swallowing JSON-escaped URLs & classify ephemeral Cloud API session token session tokens as `Session Token`:**
+  - `_SECRET`, `_USER_SECRET`, and `_USER_FIELD` now stop cleanly at JSON `\u00xx` delimiters (`\u0026`, `\u0022`, `\u0027`, `\u0020`, `\u003c`, `\u003e`, `\u000a`, `\u000d`, `\u0009`).
+  - Cloud API session token tokens (`IQoJb3JpZ2lu...`, `FwoGZXIvYXdz...`), presigned URLs (`X-Cld-Expires` / `X-Cld-Signature`), and >80-character non-whitespace blobs are classified as **`token`** / **`Session Token`** (never `in clear`, never auto-pivoted).
+- **Reject framework constants & code calls (`NOT_LOGGING_PARAMETER`, `os.getenv`):**
+  - Pure `UPPER_SNAKE_CASE` symbolic constants (`NOT_LOGGING_PARAMETER`, `DO_NOT_LOG`, `VALUE_REDACTED`) and code expressions/function calls (`os.getenv(...)`, `process.env.*`, `self.*`, `this.*`) are rejected from both credentials and extracted accounts.
+  - Broadened `_USER_FIELD` to associate structured enterprise identity fields (`TargetUserName`, `SubjectUserName`, `principalId`, `upn`, `actor`, `email`) so real user-associated leaks don't show up as `not named`.
+  - Bumped `REPORT_VERSION = 28` so existing investigations automatically clean up these false positives and populate the `Type` column.
+
 ## Release 18.10 (2026-12-12): fast, lock-resilient Parser Coverage tab (`/coverage`)
 
 - **Fixed `/coverage` stalling or failing during active runs:**
