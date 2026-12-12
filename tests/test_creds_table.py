@@ -122,10 +122,19 @@ class VerdictTest(unittest.TestCase):
         must never be classified as clear passwords or auto-searched as credential seeds."""
         from voyager import cred_seeds
         from voyager.analyzers.incident import creds
-        for bad in ("ApiKey", "Bearer", "Basic", "|passin", "|ELDAP|ERR|Exception|ENDDEC"):
+        for bad in ("ApiKey", "Bearer", "Basic", "|passin", "|ELDAP|ERR|Exception|ENDDEC",
+                    "CLD4-HMAC-SHA256", "CLD4-ECDSA-P256-SHA256", "HMAC-SHA256", "SCRAM-SHA-256", "DPoP",
+                    "Credential=AKIAIOSFODNN7EXAMPLE/20261212/us-east-1/s3/cld4_request"):
             with self.subTest(bad):
                 self.assertEqual(creds.verdict(bad)[0], creds.PLACEHOLDER)
+                self.assertTrue(creds.is_noise_placeholder(bad))
                 self.assertFalse(cred_seeds.is_password(bad))
+        # Cloud API signed-request Authorization header must never emit CLD4-HMAC-SHA256 or Credential=... as clear passwords
+        signed_request = ("Authorization: CLD4-HMAC-SHA256 "
+                 "Credential=AKIAIOSFODNN7EXAMPLE/20261212/us-east-1/s3/cld4_request, "
+                 "SignedHeaders=host;x-cld-date, Signature=abcdef0123456789")
+        self.assertEqual([c["value"] for c in creds.collect(signed_request)
+                          if creds.verdict(c["value"])[0] == creds.CLEAR], [])
         # Plain single-case English dictionary words like "program" must never auto-pivot or enter Credentials found
         for word in ("program", "service", "failed", "Password", "EXCEPTION"):
             with self.subTest(word):

@@ -31,6 +31,11 @@ _LITERAL_WORDS = frozenset({
     "token", "secret", "password", "passwd", "pass", "pwd", "credential", "credentials", "authorization",
     "anonymous", "unknown", "default", "changeme", "placeholder",
 })
+_AUTH_SCHEME_OR_ALG = re.compile(
+    r"(?i)^(?:cloud4-[a-z0-9-]+|cloud|hmac-?sha-?\d+|scram-?sha-?\d+(?:-plus)?|pbkdf2(?:-hmac-sha\d+)?"
+    r"|(?:rs|hs|es|ps)(?:256|384|512)|sha-?(?:1|224|256|384|512)|md5|ed25519|ecdsa|dpop|vapid|hoba|mutual|s3v4)$"
+)
+_SIGNED_HDR_CRED = re.compile(r"(?i)^credential=[^/\s]+/\d{8}/[^/\s]+/[^/\s]+/cld4_request$")
 _KEYID = re.compile(r"^(?:AKIA|ASIA)[0-9A-Z]{16}$")
 # Release 14.2 (owner, 2026-12-11): a long value of an encoding alphabet with letters and digits (base64, hex, a JWT)
 # is a token or key a program sends, not a password a person types; a passphrase of words has no digits
@@ -58,7 +63,7 @@ def is_noise_placeholder(value):
     for rx, _ in (*_HASH, _REDACTED, _REDACT_WORD):
         if rx.match(v):
             return False
-    if v.lower() in _LITERAL_WORDS:
+    if v.lower() in _LITERAL_WORDS or _AUTH_SCHEME_OR_ALG.match(v) or _SIGNED_HDR_CRED.match(v):
         return True
     if v.startswith("|") or v.endswith("|") or v.count("|") >= 2:
         return True
@@ -82,8 +87,8 @@ def verdict(value, *, for_account=False):
             return REDACTED, why
     if _PLACEHOLDERS.match(v):
         return PLACEHOLDER, "a variable or format reference, not a value"
-    if v.lower() in _LITERAL_WORDS:
-        return PLACEHOLDER, "a literal or auth-scheme keyword, not a credential value"
+    if v.lower() in _LITERAL_WORDS or _AUTH_SCHEME_OR_ALG.match(v) or _SIGNED_HDR_CRED.match(v):
+        return PLACEHOLDER, "a literal, auth-scheme or algorithm identifier, not a credential value"
     if v.startswith("|") or v.endswith("|") or v.count("|") >= 2:
         return PLACEHOLDER, "pipe-delimited log tokens, not a credential value"
     if not any(c.isalnum() for c in v):

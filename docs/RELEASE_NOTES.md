@@ -1,5 +1,11 @@
 # Release notes
 
+## Release 18.7 (2026-12-12): ignore Cloud API signed-request & standard auth-scheme/algorithm identifiers (`CLD4-HMAC-SHA256`)
+
+- **No more false credential detections on Cloud API signed-request or standard auth schemes:**
+  - Added `CLD4-*` (e.g. `CLD4-HMAC-SHA256`, `CLD4-ECDSA-P256-SHA256`), `HMAC-SHA*`, `SCRAM-SHA-*`, `DPoP`, `VAPID`, `HOBA`, `Mutual`, and Cloud API signed-request `Credential=<key>/<date>/<region>/<service>/cld4_request` headers to the auth-scheme skip list in `_SECRET` and noise placeholder classifier in `creds.py`.
+  - Bumped `REPORT_VERSION = 26` so existing investigations automatically drop `CLD4-HMAC-SHA256` from `Credentials found` and prune it if it was previously auto-mapped.
+
 ## Release 18.6 (2026-12-12): SplunkVoyager-managed Splunk keep-alive tab (survives SSO & Splunk Web links)
 
 - **No more manual `#voyager` URL fragments:**
