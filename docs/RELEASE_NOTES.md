@@ -1,5 +1,15 @@
 # Release notes
 
+## Release 18.15 (2026-12-13): filter wildcard/glob patterns (`hvs.*``) & deduplicate Logons lockouts with forensic drilldown
+
+- **Reject wildcard/glob credential patterns (issue #1):**
+  - `creds._WILDCARD`, `creds.verdict()`, `creds.is_noise_placeholder()`, and `creds._clean_value()` now strip backticks (`` ` ``) and classify regex/glob patterns such as `hvs.*``, `hvs\..*`, `AKIA*`, and `pass*` as `placeholder` noise (never `in clear`, never auto-pivoted) while preserving real mixed-character passwords that happen to end in `*` or `?` (e.g., `Winter2026*`).
+  - Bumped `REPORT_VERSION = 31` so existing investigations automatically clean up these seeds and rebuild the Logons card.
+- **Deduplicated Logons executive card & enriched Logons forensic drilldown (issue #1):**
+  - Fixed the `Logons` structured executive card repeating the same locked account once per target host (`X, X, X, X`): locked accounts are now deduplicated (`1 locked account`), showing the total lockout event count + affected hosts, any `Succeeded after failure` events, and the **Top failure targets** (`account@host: N failed [code]`).
+  - Added direct **`Inspect Logons Table →`** and **`Open Credentials Tab →`** buttons to the executive answer cards in `workspace.js`.
+  - Upgraded the **`Entities → Logons`** table to sort highest-risk rows first (`after_lock`, `locked`, `bad`, `ok`), badge failures/lockouts (`· OK after`), and display **`Via`** and **`Failure Codes`** alongside **`Sources`**.
+
 ## Release 18.14 (2026-12-13): self-heal group resumption after member removal (fix `IndexError` & `manifest.json` query mismatch)
 
 - **Fixed `pivot_graph.run_group()` crash & query-mismatch error when a noisy member is removed from an already-started group:**

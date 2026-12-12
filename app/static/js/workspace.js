@@ -2793,8 +2793,20 @@
       card.appendChild(ul);
     }
     const allEps = [...(a.episodes || []), ...(a.extra_episodes || [])];
-    if (allEps.length) {
+    const hasQuickJump = a.key === "logons" || a.key === "credentials_in_clear";
+    if (allEps.length || hasQuickJump) {
       const epBar = el("div", { class: "ev-chips", style: { marginTop: "6px" } });
+      if (a.key === "logons") {
+        epBar.appendChild(el("button", {
+          class: "ev-raw-btn", style: { marginTop: 0, color: "#67e8f9" }, text: "Inspect Logons Table →",
+          onclick: (ev) => { ev.stopPropagation(); S.entSubTab = "logons"; switchTab("entities"); },
+        }));
+      } else if (a.key === "credentials_in_clear") {
+        epBar.appendChild(el("button", {
+          class: "ev-raw-btn", style: { marginTop: 0, color: "#e9d5ff" }, text: "Open Credentials Tab →",
+          onclick: (ev) => { ev.stopPropagation(); switchTab("creds"); },
+        }));
+      }
       const maxShow = compact ? 4 : 6;
       const shown = allEps.slice(0, maxShow);
       const rest = allEps.slice(maxShow);
@@ -3305,7 +3317,11 @@
     if (S.entSubTab === "logons") {
       const lg = snap.logons || {};
       if (lg.summary) host.appendChild(el("div", { class: "dk-ans-txt", style: { marginBottom: "8px" }, text: lg.summary }));
-      const rows = lg.rows || [];
+      const rows = [...(lg.rows || [])].sort((a, b) =>
+        (b.after_lock ? 1 : 0) - (a.after_lock ? 1 : 0) ||
+        (Number(b.locked || 0) - Number(a.locked || 0)) ||
+        (Number(b.bad || 0) - Number(a.bad || 0)) ||
+        (Number(b.ok || 0) - Number(a.ok || 0)));
       if (!rows.length) {
         host.appendChild(el("div", { class: "dk-empty", text: "No logon summary rows recorded." }));
         return;
@@ -3313,21 +3329,39 @@
       const tbl = el("table", { class: "dk-table" },
         el("thead", null, el("tr", null,
           el("th", { text: "Account" }), el("th", { text: "Host" }), el("th", { text: "OK" }),
-          el("th", { text: "Fail" }), el("th", { text: "Lock" }), el("th", { text: "Sources" }))));
+          el("th", { text: "Fail" }), el("th", { text: "Lock" }), el("th", { text: "Via" }),
+          el("th", { text: "Failure Codes" }), el("th", { text: "Sources" }))));
       const tbody = el("tbody");
       for (const r of rows) {
         const matchEdge = S.edges.find((e) => e.cat === "logon" &&
           (S.nodeMap.get(e.from) || {}).label && S.nodeMap.get(e.from).label.toLowerCase() === String(r.account || "").toLowerCase() &&
           (S.nodeMap.get(e.to) || {}).label && S.nodeMap.get(e.to).label.toLowerCase() === String(r.host || "").toLowerCase());
+        const lockCell = el("td", { class: "mono" });
+        if (Number(r.locked || 0) > 0) {
+          lockCell.appendChild(el("span", {
+            class: "badge " + (r.after_lock ? "b-high" : "b-med"),
+            text: String(r.locked) + (r.after_lock ? " · OK after" : ""),
+          }));
+        } else {
+          lockCell.textContent = "0";
+        }
+        const failCell = el("td", { class: "mono" });
+        if (Number(r.bad || 0) > 0) {
+          failCell.appendChild(el("span", { class: "badge b-high", text: fmtNum(r.bad) }));
+        } else {
+          failCell.textContent = "0";
+        }
         tbody.appendChild(el("tr", {
           onclick: () => { if (matchEdge) { selectEdge(matchEdge.id, false); panToEdge(matchEdge.id); } },
         },
-          el("td", { class: "mono", text: r.account }),
+          el("td", { class: "mono", style: { fontWeight: r.locked ? 600 : 400 }, text: r.account }),
           el("td", { class: "mono", text: r.host }),
-          el("td", { class: "mono", text: String(r.ok) }),
-          el("td", { class: "mono", text: String(r.bad) }),
-          el("td", { class: "mono", text: String(r.locked) }),
-          el("td", { class: "mono", text: r.sources })));
+          el("td", { class: "mono", text: fmtNum(r.ok) }),
+          failCell,
+          lockCell,
+          el("td", { class: "mono", style: { fontSize: "11px" }, text: r.via || "—" }),
+          el("td", { class: "mono", style: { fontSize: "11px" }, text: r.codes || "—" }),
+          el("td", { class: "mono", style: { fontSize: "11px" }, text: r.sources || "—" })));
       }
       tbl.appendChild(tbody);
       host.appendChild(tbl);

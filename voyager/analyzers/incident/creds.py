@@ -40,6 +40,7 @@ _AUTH_SCHEME_OR_ALG = re.compile(
 )
 _SIGNED_HDR_CRED = re.compile(r"(?i)^(?:credential|signedheaders|x-cld-[a-z-]+)=")
 _ARN_OR_URI = re.compile(r"(?i)^(?:arn:|cloud:[a-z0-9-]+:|urn:|https?://|ftps?://|ldaps?://|ssh://|mailto:)")
+_WILDCARD = re.compile(r"^(?:[A-Za-z0-9_.:\\-]{2,}\.[*+][?]?\$?|(?:[a-z_.-]{2,}|[A-Z_.-]{2,})[*?]+)$")
 _UPPER_SNAKE = re.compile(r"^[A-Z]{2,}(?:_[A-Z]+)+$")
 _CODE_EXPR = re.compile(
     r"(?i)^(?:os|sys|env|process\.env|system|config|settings|secrets?|vault|this|self|cls|ctx|req|request|args|kwargs|params|props)\.[a-z_][\w.]*[\(\[]?$"
@@ -71,10 +72,10 @@ def _is_code_or_const(v):
 
 def is_noise_placeholder(value):
     """True for non-credential log-field noise (literals, auth schemes, plain single-case words, UPPER_SNAKE_CASE
-    constants, code expressions, pipe tokens, syntax garbage) that should never clutter the Credentials found table —
-    while preserving verifiable redactions (********, REDACTED), hashes, key IDs, variable references (${DB_PASS}),
-    tokens, and clear passwords."""
-    v = str(value).strip("\"'")
+    constants, wildcard/glob patterns, code expressions, pipe tokens, syntax garbage) that should never clutter the
+    Credentials found table — while preserving verifiable redactions (********, REDACTED), hashes, key IDs, variable
+    references (${DB_PASS}), tokens, and clear passwords."""
+    v = str(value).strip("\"'`")
     if not v:
         return True
     if v.startswith("-----BEGIN") or _KEYID.match(v) or _PLACEHOLDERS.match(v):
@@ -82,7 +83,7 @@ def is_noise_placeholder(value):
     for rx, _ in (*_HASH, _REDACTED, _REDACT_WORD):
         if rx.match(v):
             return False
-    if v.lower() in _LITERAL_WORDS or _AUTH_SCHEME_OR_ALG.match(v) or _SIGNED_HDR_CRED.match(v) or _ARN_OR_URI.match(v):
+    if v.lower() in _LITERAL_WORDS or _AUTH_SCHEME_OR_ALG.match(v) or _SIGNED_HDR_CRED.match(v) or _ARN_OR_URI.match(v) or _WILDCARD.match(v):
         return True
     if _is_code_or_const(v):
         return True
@@ -95,7 +96,7 @@ def is_noise_placeholder(value):
 
 def verdict(value, *, for_account=False):
     """(verdict, why) of a credential value as found."""
-    v = str(value).strip("\"'")
+    v = str(value).strip("\"'`")
     if v.startswith("-----BEGIN"):
         return PRIVATE_KEY, "private key material"
     if _KEYID.match(v):
@@ -108,8 +109,8 @@ def verdict(value, *, for_account=False):
             return REDACTED, why
     if _PLACEHOLDERS.match(v):
         return PLACEHOLDER, "a variable or format reference, not a value"
-    if v.lower() in _LITERAL_WORDS or _AUTH_SCHEME_OR_ALG.match(v) or _SIGNED_HDR_CRED.match(v) or _ARN_OR_URI.match(v):
-        return PLACEHOLDER, "a literal, auth-scheme, ARN/URI, or signed-request header parameter, not a credential value"
+    if v.lower() in _LITERAL_WORDS or _AUTH_SCHEME_OR_ALG.match(v) or _SIGNED_HDR_CRED.match(v) or _ARN_OR_URI.match(v) or _WILDCARD.match(v):
+        return PLACEHOLDER, "a literal, auth-scheme, wildcard pattern, ARN/URI, or signed-request header parameter, not a credential value"
     if not for_account and _is_code_or_const(v):
         return PLACEHOLDER, "a code expression or symbolic constant (e.g. NOT_LOGGING_PARAMETER), not a credential value"
     if v.startswith("|") or v.endswith("|") or v.count("|") >= 2:
@@ -195,11 +196,12 @@ def _clean_account(raw):
 
 
 def _clean_value(raw, next_ch=""):
-    """Trim JSON-escaped line breaks, escape backslashes immediately preceding a quote, and unbalanced trailing
-    JSON closers (}, ]) from an extracted credential candidate."""
+    """Trim JSON-escaped line breaks, trailing backticks, escape backslashes immediately preceding a quote,
+    and unbalanced trailing JSON closers (}, ]) from an extracted credential candidate."""
     v = _ESC_BREAK.split(str(raw or ""), 1)[0]
     if next_ch in ('"', "'"):
         v = v.rstrip("\\")
+    v = v.strip("`")
     while v and ((v.endswith("}") and v.count("}") > v.count("{"))
                  or (v.endswith("]") and v.count("]") > v.count("["))):
         v = v[:-1]

@@ -139,17 +139,24 @@ class VerdictTest(unittest.TestCase):
                  "SignedHeaders=host;x-cld-date, Signature=abcdef0123456789")
         self.assertEqual([c["value"] for c in creds.collect(signed_request)
                           if creds.verdict(c["value"])[0] == creds.CLEAR], [])
-        # Release 18.11 / 18.12 (issue #1): NOT_LOGGING_PARAMETER, os.getenv(...), os.environ[, ARN splits, & Credential=
+        # Release 18.11 / 18.12 / 18.15 (issue #1): NOT_LOGGING_PARAMETER, os.getenv(...), os.environ[, ARN splits, Credential=, & wildcards
         for bad_const in ("NOT_LOGGING_PARAMETER", "DO_NOT_LOG", "VALUE_REDACTED",
                           "os.getenv", "os.environ[", "process.env.DB_PASS",
                           "cld:iam::123456789012:user/svc-demo",
                           "res:cld:iam::123456789012:user/svc-demo",
                           "Credential=AKIAIOSFODNN7EXAMPLE",
-                          "Credential=AKIAIOSFODNN7EXAMPLE%2F20261212%2Fus-east-1%2Fs3%2Fcld4_request"):
+                          "Credential=AKIAIOSFODNN7EXAMPLE%2F20261212%2Fus-east-1%2Fs3%2Fcld4_request",
+                          "hvs.*`", "hvs.*", "hvs\\..*", "AKIA*", "pass*"):
             with self.subTest(bad_const):
                 self.assertEqual(creds.verdict(bad_const)[0], creds.PLACEHOLDER)
                 self.assertTrue(creds.is_noise_placeholder(bad_const))
                 self.assertFalse(cred_seeds.is_password(bad_const))
+        # Real mixed passwords ending in '*' or '?' must NOT be treated as wildcards
+        for good_star in ("Winter2026*", "P@ssword1?"):
+            with self.subTest(good_star):
+                self.assertEqual(creds.verdict(good_star)[0], creds.CLEAR)
+                self.assertFalse(creds.is_noise_placeholder(good_star))
+                self.assertTrue(cred_seeds.is_password(good_star))
         self.assertEqual(creds._clean_account("os.getenv"), "")
         self.assertEqual(creds._clean_account("NOT_LOGGING_PARAMETER"), "")
         # Code calls/subscripts & Cloud API ARN user fields yield no clear passwords

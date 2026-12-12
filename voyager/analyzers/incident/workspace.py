@@ -823,13 +823,49 @@ def _structured_answers(res, model, ep):
             tot = an["logons"]
             ok = (an.get("totals") or {}).get("success", 0)
             fail = max(0, tot - ok)
-            locked = [a["account"] for a in (an.get("accounts") or []) if a.get("locked")]
+            accts_list = an.get("accounts") or []
+            locked_accts = sorted({a["account"] for a in accts_list if a.get("locked")})
+            locked_hosts = sorted({(a.get("target_host") or a.get("target") or "") for a in accts_list
+                                   if a.get("locked") and (a.get("target_host") or a.get("target"))})
+            locked_ev_cnt = sum(int(a.get("locked") or 0) for a in accts_list)
+            after_list = lg.get("after") or []
             metrics = [f"{tot:,} total", f"{ok:,} OK", f"{fail:,} failed"]
-            if locked:
-                metrics.append(f"{len(locked)} locked")
-            bullets = [{"k": "Summary", "v": text[:220] + ("…" if len(text) > 220 else "")}]
-            if locked:
-                bullets.append({"k": "Locked accounts", "v": _short_list(locked, 4)})
+            if locked_accts:
+                metrics.append(f"{len(locked_accts)} locked account" + ("" if len(locked_accts) == 1 else "s"))
+            if after_list:
+                metrics.append(f"{len(after_list)} logon(s) after failure")
+            bullets = []
+            if locked_accts:
+                lk_detail = _short_list(locked_accts, 3)
+                if locked_hosts:
+                    lk_detail += f" ({locked_ev_cnt:,} lockout event(s) on {_short_list(locked_hosts, 3)})"
+                elif locked_ev_cnt:
+                    lk_detail += f" ({locked_ev_cnt:,} lockout event(s))"
+                bullets.append({"k": "Locked", "v": lk_detail})
+            if after_list:
+                a0 = after_list[0]
+                more_a = f" (+{len(after_list) - 1} more)" if len(after_list) > 1 else ""
+                bullets.append({
+                    "k": "Succeeded after failure",
+                    "v": f"{a0['account']} on {a0.get('host') or 'unknown'} from {a0.get('src') or '?'} "
+                         f"after {a0.get('failed', 0):,} failed ({_fmt_utc_short(a0.get('t'))}){more_a}",
+                })
+            # Top failing (account @ host) rows with failure codes & auth protocol for fast digging
+            from voyager.analyzers.incident import logons as _lg_mod
+            failing = sorted((a for a in accts_list if _lg_mod.failed(a) > 0),
+                             key=lambda a: (-(1 if a.get("locked") else 0), -_lg_mod.failed(a)))
+            if failing:
+                top_bits = []
+                for a in failing[:3]:
+                    h = a.get("target_host") or a.get("target") or "?"
+                    codes = _lg_mod._failure_codes(a)
+                    code_s = f" [{codes[0][0]}]" if codes else ""
+                    top_bits.append(f"{a['account']}@{h}: {_lg_mod.failed(a):,} failed{code_s}")
+                if len(failing) > 3:
+                    top_bits.append(f"+{len(failing) - 3} more")
+                bullets.append({"k": "Top failure targets", "v": "; ".join(top_bits)})
+            if not bullets:
+                bullets.append({"k": "Summary", "v": text[:220] + ("…" if len(text) > 220 else "")})
             return {"headline": f"{tot:,} authentication events ({fail:,} failed)", "metrics": metrics, "bullets": bullets}
 
         if label == "IDS alerts" and ids:

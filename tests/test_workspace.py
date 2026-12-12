@@ -275,6 +275,59 @@ class StoreTest(unittest.TestCase):
         self.assertIn("const components = []", js)
         self.assertNotIn('if (item.layer === "key" || item.hard) return true;', js)
 
+    def test_logons_executive_card_deduplicates_locked_accounts_and_shows_failure_targets(self):
+        """Release 18.15 (issue #1): an account locked across multiple hosts is counted ONCE in
+        the Logons executive card (with host/event breakdown and top failure targets), never repeated N times."""
+        from voyager.analyzers import incident
+        from voyager.analyzers.incident import workspace as ws_mod
+        res = {
+            "period": [1000, 2000],
+            "hits": [],
+            "findings": [],
+            "logons": {
+                "analysis": {
+                    "logons": 184174,
+                    "totals": {"success": 183965, "failure": 205, "locked": 4},
+                    "sources": {"10.0.0.5": 209},
+                    "accounts": [
+                        {"account": "svc_app", "target_host": "dc-01", "target": "dc-01",
+                         "attempts": 50, "success": 0, "locked": 1, "via": [], "os_users": [], "sources": [],
+                         "first_failure": 1000, "last_failure": 1100, "first_success": None, "last_success": None,
+                         "success_after_lock": False,
+                         "groups": [{"result": "locked", "code": "0xc0000234", "meaning": "account locked", "count": 50}]},
+                        {"account": "svc_app", "target_host": "dc-02", "target": "dc-02",
+                         "attempts": 40, "success": 0, "locked": 1, "via": [], "os_users": [], "sources": [],
+                         "first_failure": 1010, "last_failure": 1110, "first_success": None, "last_success": None,
+                         "success_after_lock": False,
+                         "groups": [{"result": "locked", "code": "0xc0000234", "meaning": "account locked", "count": 40}]},
+                        {"account": "svc_app", "target_host": "dc-03", "target": "dc-03",
+                         "attempts": 30, "success": 0, "locked": 1, "via": [], "os_users": [], "sources": [],
+                         "first_failure": 1020, "last_failure": 1120, "first_success": None, "last_success": None,
+                         "success_after_lock": False,
+                         "groups": [{"result": "locked", "code": "0xc0000234", "meaning": "account locked", "count": 30}]},
+                        {"account": "svc_app", "target_host": "dc-04", "target": "dc-04",
+                         "attempts": 89, "success": 0, "locked": 1, "via": [], "os_users": [], "sources": [],
+                         "first_failure": 1030, "last_failure": 1130, "first_success": None, "last_success": None,
+                         "success_after_lock": False,
+                         "groups": [{"result": "locked", "code": "0xc0000234", "meaning": "account locked", "count": 89}]},
+                    ],
+                },
+                "after": [],
+                "rows": [],
+            },
+        }
+        model = incident.build(res, set())
+        cards = ws_mod._structured_answers(res, model, incident.episodes_of(res, model))
+        lg_card = next(c for c in cards if c["label"] == "Logons")
+        self.assertIn("1 locked account", lg_card["metrics"])
+        self.assertNotIn("4 locked", lg_card["metrics"])
+        locked_b = next(b for b in lg_card["bullets"] if b["k"] == "Locked")
+        self.assertEqual(locked_b["v"].count("svc_app"), 1)
+        self.assertIn("4 lockout event(s)", locked_b["v"])
+        top_b = next(b for b in lg_card["bullets"] if b["k"] == "Top failure targets")
+        self.assertIn("svc_app@dc-04: 89 failed", top_b["v"])
+        self.assertIn("0xc0000234", top_b["v"])
+
     def test_a_mark_as_baseline_is_kept_across_analyses_and_reversible(self):
         key = self.eps["E10"]["key"]
         self.assertFalse(self.eps["E10"]["marked"])
