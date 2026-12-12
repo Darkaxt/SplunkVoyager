@@ -17,8 +17,11 @@ _HASH = (
     # the body a digest is written as: hex, or base64 (a short or mixed word after "md5-" is a password)
     (re.compile(r"(?i)^(?:hmac-)?(?:md5|sha-?1|sha-?224|sha-?256|sha-?384|sha-?512|sha3-\d+|blake2\w*)[:$=-]"
                 r"(?:[0-9a-f]{16,}|[A-Za-z0-9+/]{20,}={0,2})$"), "an algorithm-prefixed digest"),
-    (re.compile(r"^\$(?:1|2[abxy]?|5|6|y|7|gy|argon2(?:id|i|d)|pbkdf2[\w-]*|scrypt|sha1|md5)\$"), "a crypt string"),
+    (re.compile(r"^\$(?:1|2[abxy]?|5|6|y|7|gy|argon2(?:id|i|d)|pbkdf2[\w-]*|scrypt|sha1|md5|[PH])\$"), "a crypt string"),
     (re.compile(r"(?i)^\{(?:SSHA\d*|SHA\d*|SMD5|MD5|CRYPT|PBKDF2[^}]*|ARGON2)\}\S+$"), "an LDAP-style hashed value"),
+    (re.compile(r"(?i)^(?:[0-9a-f]{32}|[0-9a-f]{40}|[0-9a-f]{64}|[0-9a-f]{128})$"), "a bare hex digest (MD5/SHA)"),
+    (re.compile(r"^(?:[A-Za-z0-9+/]{22}==|[A-Za-z0-9+/]{27}=|[A-Za-z0-9+/]{43}=|[A-Za-z0-9+/]{86}==)$"),
+     "a Base64-encoded digest (MD5/SHA)"),
 )
 _REDACTED = (re.compile(r"^(?:\*+|•+|#+|x{3,}|X{3,})$"), "only mask characters")
 _REDACT_WORD = (re.compile(r"(?i)^[\[<(]?(?:redacted|masked|hidden|removed|filtered|obfuscated|sanitized|censored"
@@ -40,6 +43,7 @@ _KEYID = re.compile(r"^(?:AKIA|ASIA)[0-9A-Z]{16}$")
 # Release 14.2 (owner, 2026-12-11): a long value of an encoding alphabet with letters and digits (base64, hex, a JWT)
 # is a token or key a program sends, not a password a person types; a passphrase of words has no digits
 _JWT = re.compile(r"^eyJ[\w-]+\.[\w-]+\.[\w-]*$")
+_UUID = re.compile(r"(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 _ENCODED = re.compile(r"^(?=.*\d)(?=.*[A-Za-z])[A-Za-z0-9+/=_.~-]{32,}$")
 
 
@@ -93,9 +97,8 @@ def verdict(value, *, for_account=False):
         return PLACEHOLDER, "pipe-delimited log tokens, not a credential value"
     if not any(c.isalnum() for c in v):
         return PLACEHOLDER, "syntax or escape characters only, not a credential value"
-    if _JWT.match(v) or _ENCODED.match(v):
-        return TOKEN, "a token or encoded key (a long value of letters and digits in an encoding alphabet), readable " \
-                      "as written; not a password, so not searched on its own"
+    if _JWT.match(v) or _UUID.match(v) or _ENCODED.match(v):
+        return TOKEN, "a token, UUID, or encoded key, readable as written; not a password, so not searched on its own"
     if not for_account and _is_plain_word(v):
         return PLACEHOLDER, "a plain single-case word, not a verifiable credential value"
     return CLEAR, "readable as written: not a hash, a mask, a redaction word or a reference"

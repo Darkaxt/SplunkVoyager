@@ -56,7 +56,11 @@ class VerdictTest(unittest.TestCase):
         for value, want in ((CLEAR, "in clear"), (HMAC, "hashed"), ("$2b$12$" + "a" * 53, "hashed"),
                             ("{SSHA}c2VjcmV0c2FsdA==", "hashed"), ("********", "redacted"), ("REDACTED", "redacted"),
                             ("${DB_PASS}", "placeholder"), ("%DB_PASS%", "placeholder"), ("%s", "placeholder"),
-                            (KEYID, "key ID")):
+                            (KEYID, "key ID"),
+                            ("d41d8cd98f00b204e9800998ecf8427e", "hashed"),
+                            ("1B2M2Y8AsgTpgAmY7PhCfg==", "hashed"),
+                            ("2jmj7l5rSw0yVb/vlWAYkK/YBwk=", "hashed"),
+                            ("00000000-0000-0000-0000-000000000000", "token")):
             with self.subTest(value):
                 verdict, why = creds.verdict(value)
                 self.assertEqual(verdict, want)

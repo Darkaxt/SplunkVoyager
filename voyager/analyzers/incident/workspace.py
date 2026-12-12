@@ -522,16 +522,45 @@ def _structured_answers(res, model, ep):
     return out
 
 
-def creds_payload(model):
+def _cred_excerpt(raw, value, limit=280):
+    """Focused single-line snippet centered around value in raw so analysts can verify why it was matched."""
+    s = re.sub(r"\s+", " ", str(raw or "")).strip()
+    if len(s) <= limit:
+        return s
+    pos = s.find(value) if value else -1
+    if pos < 0 and value:
+        pos = s.lower().find(value.lower())
+    if pos < 0:
+        return s[:limit - 1] + "…"
+    half = max(40, (limit - len(value)) // 2)
+    a = max(0, pos - half)
+    b = min(len(s), pos + len(value) + half)
+    return ("…" if a > 0 else "") + s[a:b] + ("…" if b < len(s) else "")
+
+
+def creds_payload(model, res=None):
     """Structured Credentials found rows (the ONLY payload that carries clear-text credential values)."""
     from voyager.analyzers import incident as inc
+    hits = (res or {}).get("hits") or []
     out = []
     for r in model.get("creds") or []:
         raw_ref = "; ".join(x for x in [inc._rows_text(r["hits"])] +
                             [f"network run {j} (credentials.jsonl)" for j in r["runs"]] if x)
+        samples, seen_snip = [], set()
+        val = inc.cred_value(r)
+        for idx in sorted(r.get("hits") or ()):
+            if len(samples) >= 5 or not (0 <= idx < len(hits)):
+                continue
+            h = hits[idx]
+            snip = _cred_excerpt(h.get("raw") or "", r.get("value") or "")
+            if not snip or snip in seen_snip:
+                continue
+            seen_snip.add(snip)
+            src = " · ".join(x for x in (h.get("idx"), h.get("st")) if x)
+            samples.append([h.get("t"), h.get("host") or "", src, snip])
         out.append({
             "ref": r["n"],
-            "value": inc.cred_value(r),
+            "value": val,
             "verdict": r["verdict"],
             "why": r["why"],
             "shape": r["shape"],
@@ -545,6 +574,7 @@ def creds_payload(model):
             "events": int(r["events"]),
             "steps": list(dict.fromkeys(str(s["n"]) for s in r["steps"] if "n" in s)),
             "raw": raw_ref,
+            "samples": samples,
         })
     return out
 
@@ -1226,7 +1256,7 @@ def save(ed, res, model, report_html=None, title=None):
     for src_obj, sk in zip(snap.get("sources_graph") or [], orig_src_keys):
         src_obj["key_entities"] = sk
     snap["written"] = time.time()
-    creds_clear = creds_payload(model)
+    creds_clear = creds_payload(model, res)
     con = _connect(ed, create=True)
     try:
         with con:

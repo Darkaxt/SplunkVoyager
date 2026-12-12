@@ -100,7 +100,10 @@ class StoreTest(unittest.TestCase):
     def test_no_credential_value_in_the_store(self):
         self.assertNotIn(SECRET, json.dumps(self.snap))
         creds = workspace.read_creds(self.ed)
-        self.assertTrue(any(SECRET in c["value"] for c in creds))
+        row = next(c for c in creds if SECRET in c["value"])
+        # Release 18.8: each credential row carries inline log excerpts (samples) so analysts can verify it directly
+        self.assertTrue(row.get("samples"))
+        self.assertIn(SECRET, row["samples"][0][3])
 
     def test_v2_structured_report_and_maltego_metadata(self):
         self.assertEqual(self.snap["version"], 2)

@@ -1,5 +1,14 @@
 # Release notes
 
+## Release 18.8 (2026-12-12): inline log validation samples in Credentials tab & bare hash/UUID classification
+
+- **Validate any credential directly inside the Workspace `Credentials` tab:**
+  - `workspace.creds_payload()` now includes up to 5 real timestamped sample log excerpts (`samples`) centered on each matched credential value (stored solely in the isolated `creds_clear` table, never in `ws-snap`).
+  - Every row in the **`Credentials`** tab now has a **`Logs (N) ▸`** toggle showing the surrounding log lines (`UTC · host · source` + raw excerpt) right inline, plus a **`✕`** remove/blacklist button beside **`🔑 Mapped`** so false positives can be verified and cleared in one place.
+- **Stop bare hashes & UUIDs from auto-pivoting across millions of events:**
+  - `creds.verdict()` now classifies bare 32/40/64/128-character hex digests (MD5/SHA-1/SHA-256/SHA-512), padded Base64 MD5/SHA-1/SHA-256/SHA-512 digests (`22==`, `27=`, `43=`, `86==`), and `$P$`/`$H$` crypt hashes as **`hashed`**, and standard UUIDs (`8-4-4-4-12`) as **`token`** (never auto-searched as clear passwords).
+  - Bumped `REPORT_VERSION = 27` so existing investigations automatically populate inline log samples and prune reclassified hash seeds.
+
 ## Release 18.7 (2026-12-12): ignore Cloud API signed-request & standard auth-scheme/algorithm identifiers (`CLD4-HMAC-SHA256`)
 
 - **No more false credential detections on Cloud API signed-request or standard auth schemes:**

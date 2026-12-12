@@ -3012,29 +3012,62 @@
       if ((c.channels || []).length) metaBits.push((c.channels || []).join(" · "));
       if ((c.sources || []).length) metaBits.push((c.sources || []).join(", "));
       whereCell.appendChild(el("div", { class: "mono", style: { fontSize: "11px" }, text: metaBits.join(" · ") || "—" }));
-      if ((c.steps || []).length) {
-        const epBar = el("div", { class: "ev-chips" });
-        for (const eid of c.steps.slice(0, 6)) {
-          epBar.appendChild(el("button", {
-            class: "ev-raw-btn", style: { marginTop: 0 }, text: eid,
-            title: "Highlight " + eid + " on the graph",
-            onclick: (ev) => { ev.stopPropagation(); selectEpisode(eid); },
-          }));
-        }
-        whereCell.appendChild(epBar);
+      const chipBar = el("div", { class: "ev-chips" });
+      for (const eid of (c.steps || []).slice(0, 6)) {
+        chipBar.appendChild(el("button", {
+          class: "ev-raw-btn", style: { marginTop: 0 }, text: eid,
+          title: "Highlight " + eid + " on the graph",
+          onclick: (ev) => { ev.stopPropagation(); selectEpisode(eid); },
+        }));
       }
+      const samples = Array.isArray(c.samples) ? c.samples : [];
+      let logBox = null;
+      if (samples.length) {
+        logBox = el("div", { hidden: true, style: { marginTop: "6px", display: "flex", flexDirection: "column", gap: "4px" } });
+        logBox.style.display = "none";
+        for (const smp of samples) {
+          const [st, sh, ssrc, sraw] = smp;
+          const hdr = [utc(st, true), sh, ssrc].filter(Boolean).join(" · ");
+          logBox.appendChild(el("div", { class: "code-snip", style: { maxHeight: "none", padding: "5px 7px" } },
+            el("div", { class: "ins-k", style: { marginBottom: "2px" }, text: hdr }),
+            el("div", { style: { whiteSpace: "pre-wrap", wordBreak: "break-all" }, text: sraw })));
+        }
+        const logBtn = el("button", {
+          class: "ev-raw-btn", style: { marginTop: 0 }, text: "Logs (" + samples.length + ") ▸",
+          title: "Inspect sample log lines where this value appeared",
+          onclick: (ev) => {
+            ev.stopPropagation();
+            const open = logBox.hidden;
+            logBox.hidden = !open;
+            logBox.style.display = open ? "flex" : "none";
+            logBtn.textContent = open ? ("Hide logs ▾") : ("Logs (" + samples.length + ") ▸");
+          },
+        });
+        chipBar.appendChild(logBtn);
+      }
+      if (chipBar.childNodes.length) whereCell.appendChild(chipBar);
+      if (logBox) whereCell.appendChild(logBox);
 
       const actCell = el("td");
       if (isMapped) {
-        actCell.appendChild(el("button", {
-          class: "badge b-hard", style: { cursor: "pointer" }, text: "🔑 Mapped",
-          title: "Jump to mapped password entity on the graph",
-          onclick: (ev) => {
-            ev.stopPropagation();
-            if (hardEdge) { selectEdge(hardEdge.id, false); panToEdge(hardEdge.id); }
-            else { selectNode(keyNid, false); panToNode(keyNid); }
-          },
-        }));
+        const actWrap = el("div", { style: { display: "flex", alignItems: "center", gap: "5px" } },
+          el("button", {
+            class: "badge b-hard", style: { cursor: "pointer" }, text: "🔑 Mapped",
+            title: "Jump to mapped password entity on the graph",
+            onclick: (ev) => {
+              ev.stopPropagation();
+              if (hardEdge) { selectEdge(hardEdge.id, false); panToEdge(hardEdge.id); }
+              else { selectNode(keyNid, false); panToNode(keyNid); }
+            },
+          }));
+        if (!OFFLINE) {
+          actWrap.appendChild(el("button", {
+            class: "ev-raw-btn", style: { marginTop: 0, color: "#fca5a5" }, text: "✕",
+            title: "Remove (or blacklist) this mapped value from the investigation",
+            onclick: (ev) => { ev.stopPropagation(); removeEntityFromInvestigation(c.value); },
+          }));
+        }
+        actCell.appendChild(actWrap);
       } else if (canExpand) {
         actCell.appendChild(el("button", {
           class: "dk-btn", text: "⚡ Expand",
