@@ -82,6 +82,15 @@ class StoreTest(unittest.TestCase):
             self.assertIn(n, ents[IP]["episodes"])
         self.assertNotIn("E8", ents[IP]["episodes"])
 
+    def test_a_detection_on_two_key_entities_belongs_to_both(self):
+        """A detection on several mapped values names them joined (" | " for a shared finding, " + " for a grouped
+        pull): each key entity among them is linked to it, a value merely containing one is not."""
+        keys = {"203.0.113.7", "jdoe"}
+        self.assertEqual(workspace.keys_named("203.0.113.7 | JDOE", keys), ["203.0.113.7", "jdoe"])
+        self.assertEqual(workspace.keys_named("jdoe + 203.0.113.7", keys), ["jdoe", "203.0.113.7"])
+        self.assertEqual(workspace.keys_named("203.0.113.70", keys), [])
+        self.assertEqual(workspace.keys_named(None, keys), [])
+
     def test_each_source_has_its_series(self):
         web = dict(map(tuple, self.snap["series"]["web · access"]))
         self.assertEqual(max(web.values()), 80)                         # the spike hour, as the report says

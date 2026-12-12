@@ -1,5 +1,10 @@
 # Release notes
 
+## Release 15.5.1 (2026-12-12): a detection on two key entities
+
+When one detection is on two mapped values (a finding they share, or a grouped pull), the workspace now links it to
+both key entities; before, neither got the link. Stored reports are written again when opened.
+
 ## Release 15.5 (2026-12-12): export, and the old graph retired
 
 The last part of the workspace stage (spec R, stage B3).

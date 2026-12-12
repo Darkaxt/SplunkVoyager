@@ -44,6 +44,13 @@ def _ent(k, shown):
     return {"typ": k[0], "value": shown}
 
 
+def keys_named(value, low_keys):
+    """The key entities a detection's value names: one value, or several joined (" | " for a finding shared by
+    mapped values, " + " for a grouped pull), each compared whole."""
+    return [v for v in (x.strip().lower() for x in str(value or "").replace(" + ", " | ").split(" | "))
+            if v in low_keys]
+
+
 def snapshot(res, model):
     """The workspace's data of one analysis (see the module's docstring), not yet masked."""
     from voyager.analyzers.incident import episodes
@@ -67,8 +74,8 @@ def snapshot(res, model):
         for s in episodes.steps_of(e):          # the key entities' episodes: the value its detections are on
             f = s["f"]
             for v in [f.get("value"), *(f.get("accounts") or ())]:
-                if str(v or "").lower() in low_keys:
-                    x = ents[("key", str(v).lower())]
+                for k in keys_named(v, low_keys):
+                    x = ents[("key", k)]
                     if e["n"] not in x["episodes"]:
                         x["episodes"].append(e["n"])
         if e["kind"] == "change":
