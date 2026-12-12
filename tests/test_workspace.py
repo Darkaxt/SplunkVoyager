@@ -327,6 +327,92 @@ class StoreTest(unittest.TestCase):
         top_b = next(b for b in lg_card["bullets"] if b["k"] == "Top failure targets")
         self.assertIn("svc_app@dc-04: 89 failed", top_b["v"])
         self.assertIn("0xc0000234", top_b["v"])
+        acc_b = next(b for b in lg_card["bullets"] if b["k"] == "What svc_app accessed")
+        self.assertIn("4 target(s)", acc_b["v"])
+
+    def test_account_profiles_consolidate_targets_and_extract_cross_log_activity_from_mapper_db(self):
+        """Release 18.16: one unified profile per unique account with targets, programs, hourly rates,
+        listener connections, and cross-log actions/sources/co-entities queried from mapper.db (secrets masked)."""
+        import sqlite3
+        from voyager import mapper_store
+        from voyager.analyzers import incident
+        from voyager.analyzers.auth import report as auth_report
+        from voyager.analyzers.incident import workspace as ws_mod
+
+        ev_list = [
+            {"kind": "logon", "t": 1700000000, "account": "svc_app", "target": "CORPDB", "target_host": "db-01",
+             "result": "success", "code": "0", "meaning": "success", "src_ip": "10.0.0.5", "src_host": "app-01",
+             "os_user": "tomcat", "program": "JDBC Thin Client", "privilege": "", "auth": "DATABASE",
+             "via": "", "sourcetype": "corp:db:audit",
+             "raw": 'ACTION_NAME="LOGON" USERNAME="svc_app" password=S3cretValue1! OK'},
+            {"kind": "logon", "t": 1700000060, "account": "svc_app", "target": "CORPDB", "target_host": "db-01",
+             "result": "success", "code": "0", "meaning": "success", "src_ip": "10.0.0.5", "src_host": "app-01",
+             "os_user": "tomcat", "program": "JDBC Thin Client", "privilege": "", "auth": "DATABASE",
+             "via": "", "sourcetype": "corp:db:audit",
+             "raw": 'ACTION_NAME="LOGON" USERNAME="svc_app" OK'},
+            {"kind": "logon", "t": 1700003600, "account": "svc_app", "target": "FINDB", "target_host": "db-02",
+             "result": "locked", "code": "28000", "meaning": "account locked", "src_ip": "10.0.0.9", "src_host": "jump-01",
+             "os_user": "root", "program": "sqlplus", "privilege": "SYSDBA", "auth": "DATABASE",
+             "via": "", "sourcetype": "corp:db:audit",
+             "raw": 'ACTION_NAME="LOGON" USERNAME="svc_app" RETURNCODE="28000"'},
+            {"kind": "connection", "t": 1700000010, "account": "tomcat", "target": "CORPDB", "target_host": "db-01",
+             "result": "success", "code": "0", "meaning": "connection established", "src_ip": "10.0.0.5",
+             "src_host": "app-01", "os_user": "tomcat", "program": "JDBC Thin Client", "privilege": "",
+             "auth": "", "via": "establish", "sourcetype": "corp:db:listener", "raw": "listener ok"},
+        ]
+        an = auth_report.analyse(ev_list)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ed = Path(tmp)
+            (ed / "case.json").write_text(json.dumps({
+                "seeds": [{"value": "svc_app", "slug": "01_svc_app"}]
+            }), encoding="utf-8")
+            con = sqlite3.connect(ed / "mapper.db")
+            con.executescript(mapper_store.SCHEMA)
+            con.execute("CREATE TABLE anom_run (run TEXT PRIMARY KEY, idx TEXT, st TEXT)")
+            con.execute("INSERT INTO anom_run VALUES ('seeds/01_svc_app/raw/db__audit', 'db', 'corp:db:audit')")
+            con.execute("INSERT INTO anom_run VALUES ('seeds/01_svc_app/raw/web__api', 'web', 'http:access')")
+            con.execute("INSERT INTO sample_ev (id, h, t, raw) VALUES (1, X'01', 1700000100, ?)",
+                        ('ACTION_NAME="SELECT" USERNAME="svc_app" OBJ_NAME="CUSTOMERS_PII" password=S3cretValue1!',))
+            con.execute("INSERT INTO sample_ev (id, h, t, raw) VALUES (2, X'02', 1700000200, ?)",
+                        ('GET /api/v1/customers?user=svc_app HTTP/1.1 200',))
+            con.execute("INSERT INTO ent VALUES ('seeds/01_svc_app/raw/web__api', '', 'user', 'svc_app', 'svc_app', 42, 1700000100, 1700000900)")
+            con.execute("INSERT INTO ent VALUES ('seeds/01_svc_app/raw/web__api', '', 'url', '/api/v1/customers', '/api/v1/customers', 42, 1700000100, 1700000900)")
+            con.execute("INSERT INTO ent_sample VALUES ('seeds/01_svc_app/raw/web__api', '', 'user', 'svc_app', 0, 2)")
+            con.execute("INSERT INTO kind VALUES ('seeds/01_svc_app/raw/db__audit', '', 'sig_sel', 350, 1700000100, 1700000900, 1)")
+            con.execute("INSERT INTO kind VALUES ('seeds/01_svc_app/raw/db__audit', '', 'sig_log', 10000, 1700000000, 1700003600, 1)")
+            con.execute("INSERT INTO kind_fam VALUES ('seeds/01_svc_app/raw/db__audit', '', 'sig_sel', 'app', 'user', 'SELECT', ?)",
+                        (json.dumps({"user": "svc_app", "object": "CUSTOMERS_PII", "action": "SELECT"}),))
+            con.execute("INSERT INTO kind_fam VALUES ('seeds/01_svc_app/raw/db__audit', '', 'sig_log', 'app', 'user', 'LOGON', ?)",
+                        (json.dumps({"user": "svc_app", "action": "LOGON"}),))
+            con.commit()
+            con.close()
+
+            res = {"period": [1700000000, 1700003600], "hits": [], "findings": [],
+                   "logons": {"analysis": an, "after": [], "rows": []}}
+            model = incident.build(res, set())
+            profs = ws_mod._account_profiles(res, model, ed=ed)
+            self.assertEqual(len(profs), 1)
+            p = profs[0]
+            self.assertEqual(p["account"], "svc_app")
+            self.assertTrue(p["is_compromised"])
+            self.assertEqual((p["ok"], p["bad"], p["locked"]), (2, 1, 1))
+            self.assertEqual(len(p["targets"]), 2)
+            self.assertEqual(p["top_programs"][0][0], "JDBC Thin Client")
+            self.assertEqual(p["hourly_summary"]["active_hours"], 2)
+            self.assertEqual(len(p["connections"]), 1)
+            # Non-logon action SELECT is ranked BEFORE pure LOGON!
+            self.assertEqual(p["actions"][0]["action"], "SELECT")
+            self.assertIn("object=CUSTOMERS_PII", p["actions"][0]["objects"])
+            # Cross-log source & co-occurring URL extracted
+            self.assertTrue(any(s["source"] == "web · http:access" and s["events"] == 42 for s in p["activity_sources"]))
+            self.assertTrue(any(ce["value"] == "/api/v1/customers" for ce in p["co_entities"]))
+            # Secret never leaks in any profile sample raw text
+            self.assertNotIn("S3cretValue1!", json.dumps(p))
+            # Executive Logons card surfaces both target access & cross-log activity
+            cards = ws_mod._structured_answers(res, model, incident.episodes_of(res, model), account_profiles=profs)
+            lg_card = next(c for c in cards if c["label"] == "Logons")
+            self.assertTrue(any(b["k"] == "Cross-log activity" and "SELECT" in b["v"] for b in lg_card["bullets"]))
 
     def test_a_mark_as_baseline_is_kept_across_analyses_and_reversible(self):
         key = self.eps["E10"]["key"]

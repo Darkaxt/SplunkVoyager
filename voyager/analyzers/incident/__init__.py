@@ -71,7 +71,7 @@ RULE_PHASE = {"web.sqli": "access", "web.traversal": "access", "web.xss": "acces
 ENTRY = ("probing", "valid", "access", "execution", "persistence")
 # the report's format: raised when a release changes what the report says, so opening an investigation writes its
 # report again once (L6); not the app version, so an unrelated update rewrites nothing
-REPORT_VERSION = 31                       # Release 18.15: reject wildcard/glob secret patterns (hvs.*`), deduplicate locked accounts & enrich Logons drilldown
+REPORT_VERSION = 32                       # Release 18.15: reject wildcard/glob secret patterns (hvs.*`), deduplicate locked accounts & enrich Logons drilldown
 SEV_ORDER = {"high": 0, "medium": 1, "low": 2}
 
 _KEY = re.compile(r"(-----BEGIN [A-Z ]*PRIVATE KEY-{0,5})(.*?)(-----END [A-Z ]*PRIVATE KEY-----|$)", re.S)
@@ -1666,15 +1666,30 @@ def prepare(ed, res=None):
     if p0 is None:                                  # no mapped values: the period the network runs cover (K5)
         ts = [t for f in res["findings"] for t in (f["t0"], f["t1"]) if t is not None]
         res["period"] = [min(ts), max(ts)] if ts else [None, None]
-    # the logons the auth analyzer kept at pull time
-    lg = [e for e in store.events(ed) if e["kind"] == "logon"]
+    # the logons & listener connections the auth analyzer kept at pull time
+    all_auth = list(store.events(ed))
+    lg = [e for e in all_auth if e["kind"] == "logon"]
     for i, f in enumerate(logons.steps(lg)):
         f["id"] = f"l{i + 1}"
         res["findings"].append(f)
     res["findings"].sort(key=lambda f: (f["t0"] if f["t0"] is not None else float("inf"),
                                         SEV_ORDER.get(f["sev"], 2), f["cat"], f["source"]))
-    an = logons.analysis(lg)
+    an = logons.analysis(all_auth)
+    acct_hr = {}
+    for e in lg:
+        if e.get("t") is not None and e.get("account"):
+            ak = str(e["account"]).strip().lower()
+            hr = int(e["t"] // 3600) * 3600
+            hc = acct_hr.setdefault(ak, {}).setdefault(hr, [0, 0, 0])
+            if e["result"] == "success":
+                hc[0] += 1
+            elif e["result"] == "locked":
+                hc[1] += 1
+                hc[2] += 1
+            else:
+                hc[1] += 1
     res["logons"] = {"analysis": an, "after": logons.after_failures(lg), "rows": logons.account_rows(an),
+                     "acct_hourly": {k: [[h, c[0], c[1], c[2]] for h, c in sorted(v.items())] for k, v in acct_hr.items()},
                      "times": sorted((e["t"], e["result"], e.get("sourcetype") or "") for e in lg
                                      if e["t"] is not None),
                      # the named sources (a parser may file a name as the address): the digest's placeholders

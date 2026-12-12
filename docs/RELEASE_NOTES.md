@@ -1,5 +1,19 @@
 # Release notes
 
+## Release 18.16 (2026-12-13): Compromised Account Activity & Logon Drilldown ("What did this account check?")
+
+- **Consolidated per-account forensic profiles across auth & non-auth logs (`voyager/analyzers/incident/workspace.py`, `voyager/analyzers/incident/__init__.py`):**
+  - Updated `incident.prepare()` to include listener `connections`, `outbound` failures, `alert_logons`, and per-account hourly counts (`acct_hourly`) alongside logon events (while keeping `auth_report.py` golden output unchanged).
+  - Added `_account_profiles()` and `_query_account_activity()` to merge every target/host for the same account into ONE unified profile enriched with:
+    - **What the account checked / accessed across logs (`mapper.db`):** parsed `kind` / `kind_fam` actions (prioritizing non-logon actions such as DB `SELECT`/`ALTER`/`GRANT`, Windows `4672`/`4688`/`4663`/`5140`, HTTP requests, auditd syscalls, with extracted objects & masked sample raw logs), every log source mentioning the account with sample logs, and top co-occurring hosts/IPs/URLs/domains.
+    - **Targets & Services logged into:** per-`(host, target/DB/domain)` OK/Fail/Lock breakdown, sources, programs, OS users, auth/via/privileges, failure codes, and expandable grouped raw logon samples.
+    - **Rate & hourly profile:** active hours, average logons/hr vs peak hour (distinguishing steady background polling from acute bursts) + correlated listener connections.
+  - Upgraded the **`Logons` executive summary card** to highlight **`What <account> accessed`** (targets, sources, client programs, peak vs avg rate) and **`Cross-log activity`**.
+- **Interactive Account Drilldown in `Entities → Accounts & Logons` and Account Node Inspector (`app/static/js/workspace.js`):**
+  - Grouped the Logons table by unique account (no longer scattering the same account across duplicate rows) with live search filtering, `⚠` compromise badges, and an inline expandable forensic drilldown drawer showing cross-log actions, targets/services with raw samples, listener connections, and busiest UTC hours.
+  - Clicking an account node on the Maltego canvas now shows its **Account Logon & Access Profile** in the right-hand Inspector with a 1-click **`Inspect Full Account Activity →`** jump.
+  - Bumped `REPORT_VERSION = 32` so existing investigations automatically rebuild with full per-account activity profiles.
+
 ## Release 18.15 (2026-12-13): filter wildcard/glob patterns (`hvs.*``) & deduplicate Logons lockouts with forensic drilldown
 
 - **Reject wildcard/glob credential patterns (issue #1):**
