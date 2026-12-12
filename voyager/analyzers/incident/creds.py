@@ -38,12 +38,13 @@ _AUTH_SCHEME_OR_ALG = re.compile(
     r"(?i)^(?:cloud4-[a-z0-9-]+|cloud|hmac-?sha-?\d+|scram-?sha-?\d+(?:-plus)?|pbkdf2(?:-hmac-sha\d+)?"
     r"|(?:rs|hs|es|ps)(?:256|384|512)|sha-?(?:1|224|256|384|512)|md5|ed25519|ecdsa|dpop|vapid|hoba|mutual|s3v4)$"
 )
-_SIGNED_HDR_CRED = re.compile(r"(?i)^credential=[^/\s]+/\d{8}/[^/\s]+/[^/\s]+/cld4_request$")
+_SIGNED_HDR_CRED = re.compile(r"(?i)^(?:credential|signedheaders|x-cld-[a-z-]+)=")
+_ARN_OR_URI = re.compile(r"(?i)^(?:arn:|cloud:[a-z0-9-]+:|urn:|https?://|ftps?://|ldaps?://|ssh://|mailto:)")
 _UPPER_SNAKE = re.compile(r"^[A-Z]{2,}(?:_[A-Z]+)+$")
 _CODE_EXPR = re.compile(
-    r"(?i)^(?:os|sys|env|process\.env|system|config|settings|secrets?|vault|this|self|cls|ctx|req|request|args|kwargs|params|props)\.[a-z_][\w.]*\(?$"
+    r"(?i)^(?:os|sys|env|process\.env|system|config|settings|secrets?|vault|this|self|cls|ctx|req|request|args|kwargs|params|props)\.[a-z_][\w.]*[\(\[]?$"
 )
-_FUNC_CALL = re.compile(r"^[A-Za-z_][\w.]*\($")
+_FUNC_CALL = re.compile(r"^[A-Za-z_][\w.]*[\(\[]$")
 _CLOUD_SESSION_TOKEN = re.compile(r"^(?:IQoJb3JpZ2lu|FwoGZXIvYXdz)[A-Za-z0-9+/=_-]{20,}")
 _PRESIGNED = re.compile(r"(?i)(?:X-Cld-Signature|X-Cld-Expires|X-Cld-Credential|X-Cld-Security-Token|cld4_request)")
 _KEYID = re.compile(r"^(?:AKIA|ASIA)[0-9A-Z]{16}$")
@@ -81,7 +82,7 @@ def is_noise_placeholder(value):
     for rx, _ in (*_HASH, _REDACTED, _REDACT_WORD):
         if rx.match(v):
             return False
-    if v.lower() in _LITERAL_WORDS or _AUTH_SCHEME_OR_ALG.match(v) or _SIGNED_HDR_CRED.match(v):
+    if v.lower() in _LITERAL_WORDS or _AUTH_SCHEME_OR_ALG.match(v) or _SIGNED_HDR_CRED.match(v) or _ARN_OR_URI.match(v):
         return True
     if _is_code_or_const(v):
         return True
@@ -107,8 +108,8 @@ def verdict(value, *, for_account=False):
             return REDACTED, why
     if _PLACEHOLDERS.match(v):
         return PLACEHOLDER, "a variable or format reference, not a value"
-    if v.lower() in _LITERAL_WORDS or _AUTH_SCHEME_OR_ALG.match(v) or _SIGNED_HDR_CRED.match(v):
-        return PLACEHOLDER, "a literal, auth-scheme or algorithm identifier, not a credential value"
+    if v.lower() in _LITERAL_WORDS or _AUTH_SCHEME_OR_ALG.match(v) or _SIGNED_HDR_CRED.match(v) or _ARN_OR_URI.match(v):
+        return PLACEHOLDER, "a literal, auth-scheme, ARN/URI, or signed-request header parameter, not a credential value"
     if not for_account and _is_code_or_const(v):
         return PLACEHOLDER, "a code expression or symbolic constant (e.g. NOT_LOGGING_PARAMETER), not a credential value"
     if v.startswith("|") or v.endswith("|") or v.count("|") >= 2:
@@ -208,7 +209,7 @@ def _clean_value(raw, next_ch=""):
 def _account_near(text):
     """The account a record's user field names, unless that field holds no readable account (a hash, code call, or noise)."""
     for m in _USER_FIELD.finditer(text):
-        if text[m.end(1):m.end(1) + 1] == "(":           # e.g. user=os.getenv(...) is a function call, not an account
+        if text[m.end(1):m.end(1) + 1] in ("(", "["):    # e.g. user=os.getenv(...) or os.environ[...] is code
             continue
         v = m.group(1)
         if verdict(v, for_account=True)[0] != CLEAR:
@@ -233,7 +234,7 @@ def collect(text):
     def add(a, b, value, account, field, clean=True):
         if clean:
             nxt = text[b:b + 1] if b < len(text) else ""
-            if nxt == "(":                               # e.g. password=get_secret(...) is a function call
+            if nxt in ("(", "["):                        # e.g. password=get_secret(...) or os.environ[...] is code
                 return
             value = _clean_value(value, nxt)
         account = _clean_account(account) if account else ""
@@ -260,7 +261,7 @@ def collect(text):
         raw_acct = re.sub(r"""(?i)^\b(?:user(?:_?name)?|login|account)["']?\s*[=:]\s*["']?""", "", head)[:-1]
         val = _clean_value(m.group(2), text[m.end(2):m.end(2) + 1])
         whole = raw_acct + ":" + val
-        if verdict(whole)[0] != CLEAR:         # "username":"hmac-sha256:<hex>" is a hashed account name, no secret
+        if _ARN_OR_URI.match(whole) or verdict(whole)[0] != CLEAR:   # ARN/URI ("res:cld:iam::...") or hashed username
             taken.append((m.start(1) + len(head) - len(raw_acct) - 1, m.end(2)))
         else:
             acct = _clean_account(raw_acct)

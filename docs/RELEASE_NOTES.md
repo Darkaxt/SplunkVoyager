@@ -1,5 +1,13 @@
 # Release notes
 
+## Release 18.12 (2026-12-12): reject ARN splits (`cld:iam::`), code subscripts (`os.environ[`), & signed-request `Credential=` headers
+
+- **Fixed three remaining false-positive credential extractions (issue #1):**
+  - `_USER_SECRET` and `creds.verdict()` no longer split Cloud API ARNs or URIs (`res:cld:iam::...`, `cld:iam::...`, `https://...`, `urn:...`) on the first `:` as `user:password`.
+  - Code-expression and bracket checks now reject subscript indexing (`os.environ[`, `config[`, `params[`) in addition to function calls (`os.getenv(`).
+  - Expanded `_SIGNED_HDR_CRED` to reject any `Credential=...`, `SignedHeaders=...`, or `X-Cld-...=...` signed-request header parameter (including URL-encoded `%2F` and truncated forms).
+  - Bumped `REPORT_VERSION = 29` so existing investigations automatically stop/prune these three seeds on update.
+
 ## Release 18.11 (2026-12-12): Credential `Type` column, JSON `\u0026` boundaries, Cloud API session token tokens & code/constant noise filtering
 
 - **New `Type` column & filters in the Workspace `Credentials` tab:**
