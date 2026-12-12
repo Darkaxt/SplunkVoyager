@@ -368,11 +368,46 @@
     const entIdOf = new Map();
     const srcIdOf = new Map();
 
+    // Precompute causal bridge entities (snap.links[].via) and top drivers of high/chain episodes
+    const linkViaLow = new Set();
+    for (const lk of snap.links || []) {
+      if (lk.via && lk.via.value) linkViaLow.add(String(lk.via.value).toLowerCase());
+    }
+    const sigEpIds = new Set();
+    const highChainDrivers = new Set();
+    const relSources = new Set();
+    for (const ep of snap.episodes || []) {
+      const isBase = ep.state === "base" || ep.marked;
+      if (!isBase) sigEpIds.add(ep.id);
+      const isRelEp = !isBase && (ep.state === "chain" || (ep.group !== null && ep.group !== undefined) ||
+        ep.sev === "high" || (ep.creds && ep.creds.length > 0));
+      if (isRelEp && ep.source) relSources.add(ep.source);
+      if (!isBase && (ep.state === "chain" || ep.sev === "high")) {
+        for (const d of (ep.drivers || []).slice(0, 2)) {
+          if (d && d.value) highChainDrivers.add(String(d.value).toLowerCase());
+        }
+      }
+    }
+    for (const c of snap.cred_nodes || []) {
+      if (c.verdict === "in clear" || c.verdict === "clear") {
+        for (const s of c.sources || []) relSources.add(s);
+      }
+    }
+    for (const h of ((snap.http_analysis || {}).items || [])) {
+      if (h.stage !== "probing") {
+        for (const s of h.log_sources || [h.log_source]) if (s) relSources.add(s);
+      }
+    }
+
     // 1. Key Entities & Discovered Signal Entities
     for (const ent of snap.entities || []) {
       const isKey = Boolean(ent.key);
-      const id = (isKey ? "key:" : "ent:" + (ent.typ || "v") + ":") + String(ent.value || "").toLowerCase();
+      const lowVal = String(ent.value || "").toLowerCase();
+      const id = (isKey ? "key:" : "ent:" + (ent.typ || "v") + ":") + lowVal;
       const subKind = ent.kind || ent.typ || "keyword";
+      const sigEps = (ent.episodes || []).filter((eid) => sigEpIds.has(eid));
+      const isRelevant = isKey || linkViaLow.has(lowVal) || sigEps.length >= 2 ||
+        (ent.sources || []).length >= 2 || highChainDrivers.has(lowVal);
       addNode({
         id,
         layer: isKey ? "key" : "entity",
@@ -382,13 +417,14 @@
         sublabel: isKey ? ("Key · " + subKind) : subKind,
         color: isKey ? TYPE_COLOR.key : (TYPE_COLOR[subKind] || TYPE_COLOR.keyword),
         sev: ent.sev || "low",
+        relevant: isRelevant,
         t0: ent.first_t,
         t1: ent.last_t,
-        weight: Math.max(1, (ent.episodes || []).length * 2 + (isKey ? 6 : 1)),
+        weight: Math.max(1, sigEps.length * 2 + (isKey ? 6 : 1)),
         data: ent,
       });
-      if (isKey) keyIdOf.set(String(ent.value || "").toLowerCase(), id);
-      else entIdOf.set(String(ent.value || "").toLowerCase(), id);
+      if (isKey) keyIdOf.set(lowVal, id);
+      else entIdOf.set(lowVal, id);
     }
 
     // 2. Log Sources (index · sourcetype)
@@ -405,6 +441,7 @@
         sublabel: fmtNum(src.events) + " ev" + (src.http_matches ? (" · " + src.http_matches + " HTTP") : ""),
         color: TYPE_COLOR.source,
         sev: src.sev || "low",
+        relevant: relSources.has(src.name),
         t0: src.first_t,
         t1: src.last_t,
         weight: Math.max(2, Math.log10(Math.max(10, src.events || 10)) * 2 + (src.episodes || []).length),
@@ -425,6 +462,8 @@
     for (const ep of snap.episodes || []) {
       epById.set(ep.id, ep);
       const isBase = ep.state === "base" || ep.marked;
+      const isRelevant = !isBase && (ep.state === "chain" || (ep.group !== null && ep.group !== undefined) ||
+        ep.sev === "high" || (ep.creds && ep.creds.length > 0));
       const id = "ep:" + ep.id;
       addNode({
         id,
@@ -436,6 +475,7 @@
         color: TYPE_COLOR[ep.sev] || TYPE_COLOR.low,
         sev: ep.sev || "low",
         isBase,
+        relevant: isRelevant,
         t0: ep.t,
         t1: ep.t1 || ep.t,
         weight: ep.sev === "high" ? 5 : (ep.sev === "medium" ? 3.5 : 2),
@@ -469,6 +509,7 @@
     // 5. Credential Nodes (masked refs only — clear-text stays exclusively in Credentials tab!)
     for (const c of snap.cred_nodes || []) {
       const id = "cred:" + c.ref;
+      const isClear = c.verdict === "in clear" || c.verdict === "clear";
       addNode({
         id,
         layer: "cred",
@@ -477,10 +518,11 @@
         label: c.label || c.ref,
         sublabel: c.verdict + (c.events ? (" · " + c.events + " ev") : ""),
         color: TYPE_COLOR.cred,
-        sev: c.verdict === "clear" ? "high" : "medium",
+        sev: isClear ? "high" : "low",
+        relevant: isClear,
         t0: c.t0,
         t1: c.t1,
-        weight: 3.5,
+        weight: isClear ? 4 : 2,
         data: c,
       });
       for (const epId of c.episodes || []) addEdge("ep:" + epId, id, "disclosed", "disclosed", "cred", "high");
@@ -533,6 +575,7 @@
         sublabel: g.items.length + " payload" + (g.items.length === 1 ? "" : "s") + " · " + fmtNum(g.requests) + " req",
         color: TYPE_COLOR.http,
         sev: g.sev || "medium",
+        relevant: g.stage !== "probing",
         t0: g.t0,
         t1: g.t1,
         weight: g.sev === "high" ? 5 : 3.5,
@@ -613,13 +656,12 @@
     }
 
     const vis = new Set();
-    const budgetActive = !S.showAllNodes && !q && eligible.length > 90;
-    if (!budgetActive) {
+    if (S.showAllNodes || q) {
       for (const n of eligible) vis.add(n.id);
       S.foldedCount = 0;
     } else {
-      // Progressive disclosure: show Keys, Log Sources, HTTP Clusters, High/Chain Episodes,
-      // Bridge Entities (deg >= 2), top Credentials, plus anything connected to expanded/selected nodes
+      // Rule of thumb: show ONLY linked nodes & relevant entities by default (never dump unlinked network artifacts).
+      // Selecting or expanding a node pulls in its connected neighbors on demand.
       const mustKeep = new Set();
       for (const id of S.expandedNodes) {
         mustKeep.add(id);
@@ -627,40 +669,39 @@
       }
       for (const id of S.selected) {
         mustKeep.add(id);
-        for (const nb of S.adj.get(id) || []) mustKeep.add(nb);
-      }
-      const sevRank = { high: 0, medium: 1, low: 2 };
-      const byLayer = { key: [], source: [], http: [], episode: [], entity: [], cred: [] };
-      for (const n of eligible) {
-        if (mustKeep.has(n.id) || n.layer === "key" || n.layer === "source" || n.layer === "http") {
-          vis.add(n.id);
-        } else if (byLayer[n.layer]) {
-          byLayer[n.layer].push(n);
+        const selN = S.nodeMap.get(id);
+        if (selN && selN.layer !== "source") {
+          for (const nb of S.adj.get(id) || []) {
+            const nbn = S.nodeMap.get(nb);
+            if (nbn && (nbn.relevant || S.expandedNodes.has(id))) mustKeep.add(nb);
+          }
         }
       }
-      // Episodes: keep chain + high first, up to 45
-      byLayer.episode.sort((a, b) =>
-        ((a.data && a.data.state === "chain") ? 0 : 1) - ((b.data && b.data.state === "chain") ? 0 : 1) ||
-        (sevRank[a.sev] ?? 2) - (sevRank[b.sev] ?? 2) ||
-        b.deg - a.deg
-      );
-      byLayer.episode.slice(0, 45).forEach((n) => vis.add(n.id));
 
-      // Signal Entities: prioritize bridge entities (deg >= 2) and highest severity/degree, up to 35
-      byLayer.entity.sort((a, b) =>
-        (b.deg >= 2 ? 1 : 0) - (a.deg >= 2 ? 1 : 0) ||
-        b.deg - a.deg ||
-        (sevRank[a.sev] ?? 2) - (sevRank[b.sev] ?? 2)
-      );
-      byLayer.entity.slice(0, 35).forEach((n) => vis.add(n.id));
+      const relevantPool = eligible.filter((n) => n.relevant || mustKeep.has(n.id));
+      const hasNonKeyRelevant = relevantPool.some((n) => n.layer !== "key");
+      const pool = hasNonKeyRelevant ? relevantPool : eligible.filter((n) => n.layer === "key" || n.layer === "source" || n.layer === "episode");
 
-      // Credentials: prioritize clear / highest-event creds, up to 18
-      byLayer.cred.sort((a, b) =>
-        (sevRank[a.sev] ?? 2) - (sevRank[b.sev] ?? 2) ||
-        ((b.data && b.data.events) || 0) - ((a.data && a.data.events) || 0)
-      );
-      byLayer.cred.slice(0, 18).forEach((n) => vis.add(n.id));
-
+      if (pool.length <= 90) {
+        for (const n of pool) vis.add(n.id);
+      } else {
+        // Even among relevant nodes, cap gently on very large incidents so the canvas stays readable
+        const sevRank = { high: 0, medium: 1, low: 2 };
+        const byLayer = { key: [], source: [], http: [], episode: [], entity: [], cred: [] };
+        for (const n of pool) {
+          if (mustKeep.has(n.id) || n.layer === "key" || n.layer === "source" || n.layer === "http") vis.add(n.id);
+          else if (byLayer[n.layer]) byLayer[n.layer].push(n);
+        }
+        byLayer.episode.sort((a, b) =>
+          ((a.data && a.data.state === "chain") ? 0 : 1) - ((b.data && b.data.state === "chain") ? 0 : 1) ||
+          (sevRank[a.sev] ?? 2) - (sevRank[b.sev] ?? 2) || b.deg - a.deg
+        );
+        byLayer.episode.slice(0, 35).forEach((n) => vis.add(n.id));
+        byLayer.entity.sort((a, b) => b.deg - a.deg || (sevRank[a.sev] ?? 2) - (sevRank[b.sev] ?? 2));
+        byLayer.entity.slice(0, 30).forEach((n) => vis.add(n.id));
+        byLayer.cred.sort((a, b) => ((b.data && b.data.events) || 0) - ((a.data && a.data.events) || 0));
+        byLayer.cred.slice(0, 15).forEach((n) => vis.add(n.id));
+      }
       S.foldedCount = Math.max(0, eligible.length - vis.size);
     }
 
@@ -1744,12 +1785,12 @@
     }
     clearEl(bar);
     const msg = S.foldedCount > 0
-      ? ("Focused graph: " + shownCount + " core nodes (" + S.foldedCount + " peripheral folded)")
+      ? ("Linked & relevant: " + shownCount + " nodes (" + S.foldedCount + " unlinked artifacts hidden)")
       : ("Showing all " + shownCount + " nodes");
     bar.appendChild(el("span", { text: msg }));
     bar.appendChild(el("button", {
       class: S.showAllNodes ? "on" : "",
-      text: S.showAllNodes ? "Focus core" : "Show all",
+      text: S.showAllNodes ? "Linked & relevant only" : "Show all",
       onclick: () => { S.showAllNodes = !S.showAllNodes; runLayout(S.layout, true); },
     }));
     bar.appendChild(el("button", {
@@ -1800,7 +1841,7 @@
     pop.appendChild(el("div", { class: "flt-sec", text: "Display" }));
     pop.appendChild(el("label", { class: "flt-row" },
       el("input", { type: "checkbox", checked: S.showAllNodes, onchange: (ev) => { S.showAllNodes = ev.target.checked; runLayout(S.layout, true); } }),
-      el("span", { text: "Show all peripheral nodes" })));
+      el("span", { text: "Include unlinked artifacts" })));
     pop.appendChild(el("label", { class: "flt-row" },
       el("input", { type: "checkbox", checked: S.chainOnly, onchange: (ev) => { S.chainOnly = ev.target.checked; runLayout(S.layout, true); } }),
       el("span", { text: "Attack chain episodes only" })));
