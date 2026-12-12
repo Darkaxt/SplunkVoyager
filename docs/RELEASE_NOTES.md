@@ -1,5 +1,12 @@
 # Release notes
 
+## Release 18.9 (2026-12-12): auto-stop active Splunk searches on newly-invalidated credential noise & clean shared groups
+
+- **Immediately halt searches burning Splunk time on invalid auto-added seeds:**
+  - When an update rules an already-mapped auto-added credential seed unconditionally invalid (such as `CLD4-HMAC-SHA256`, bare hex/Base64 hashes, UUIDs, or `"program"`), `refresh_report()` and live investigation polling (`GET /api/inv/<slug>`) now **automatically stop the active `entities` job**, cancel its running Splunk SIDs on the Splunk server (`stop_job`), remove & blacklist the invalid seed(s), and immediately rebuild + resume only the valid remaining seeds.
+- **Cleanly detach valid peers from poisoned unfinished groups:**
+  - When deleting or pruning an invalid seed that shared an unfinished combined Splunk group (`groups/g##_...`) with valid entities, `delete_entities()` and `cred_seeds.prune()` now detach the remaining valid peers and delete the poisoned group folder so the invalid term is completely removed from the combined Splunk OR query on resume (while preserving completed groups that already have `done` peers).
+
 ## Release 18.8 (2026-12-12): inline log validation samples in Credentials tab & bare hash/UUID classification
 
 - **Validate any credential directly inside the Workspace `Credentials` tab:**

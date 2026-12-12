@@ -559,7 +559,7 @@ def impact(slug, action, jid=None, values=None, earliest=None, latest=None):
                 "lines": ["Its log is removed. Mapped values, their search results and the graph stay."]}
     if action == "delete_entities":
         ed = d / "entities"
-        case, gone, stay, dirs, kept = _entities_plan(d, None if values is None else set(values))
+        case, gone, stay, dirs, kept, _ = _entities_plan(d, None if values is None else set(values))
         if not gone and values is not None:
             return None
         if values is None:
@@ -1527,29 +1527,46 @@ def entity_outputs():
                                          if f not in LEGACY_ENTITY_OUTPUTS and Path(f).name == f and f not in (".", ".."))
 
 
+def _group_has_data(ed, gid):
+    """True when group gid already holds pulled part-*.jsonl files or completed Stage-1 windows on disk."""
+    g = Path(ed) / "groups" / gid
+    if not g.is_dir():
+        return False
+    if any(g.rglob("part-*.jsonl")):
+        return True
+    m = _read(g / "stage1" / "manifest.json", {}) or {}
+    return any(w.get("state") == "done" for w in (m.get("windows") or []))
+
+
 def _entities_plan(d, values=None):
     """What removing mapped values takes away: (values removed, folders removed, folders kept because values that
     stay share them, everything when values is None)."""
     ed = d / "entities"
     case = _read(ed / "case.json", {"seeds": []})
     seeds = case.get("seeds", [])
-    if values is not None and any(s.get("kind") == "credential" for s in seeds):
+    if values is not None and any(s.get("kind") == "credential" or "_cred-" in str(s.get("slug") or "") for s in seeds):
         from voyager import cred_seeds                 # Y2: the page sends a credential's tag, not its value
-        values = set(values) | {s["value"] for s in seeds if s.get("kind") == "credential"
+        values = set(values) | {s["value"] for s in seeds
+                                if (s.get("kind") == "credential" or "_cred-" in str(s.get("slug") or ""))
                                 and cred_seeds.tag(s["value"]) in values}
     gone = [s for s in seeds if values is None or s["value"] in values]
     stay = [s for s in seeds if s not in gone]
-    dirs, kept = [], []
+    dirs, kept, detach_groups = [], [], set()
     for s in gone:
         if s.get("group"):
-            g = ed / "groups" / s["group"]
-            if any(o.get("group") == s["group"] for o in stay):
+            gid = s["group"]
+            g = ed / "groups" / gid
+            peers = [o for o in stay if o.get("group") == gid]
+            if peers and (any(o.get("done") for o in peers) or _group_has_data(ed, gid)):
                 kept.append(g)
-            elif g not in dirs:
-                dirs.append(g)
+            else:
+                if peers:
+                    detach_groups.add(gid)
+                if g not in dirs:
+                    dirs.append(g)
         else:
             dirs.append(ed / "seeds" / s.get("slug", "-"))
-    return case, gone, stay, dirs, kept
+    return case, gone, stay, dirs, kept, detach_groups
 
 
 def _entities_busy(d):
@@ -1570,7 +1587,7 @@ def delete_entities(slug, values=None, include_creds=True, blacklist=None):
         raise RuntimeError("An entity job is running: stop it first.")
     ed = d / "entities"
     from voyager import cred_seeds
-    case, gone, stay, dirs, _ = _entities_plan(d, None if values is None else set(values))
+    case, gone, stay, dirs, _, detach_groups = _entities_plan(d, None if values is None else set(values))
     if blacklist is True:
         cred_seeds.dismiss(ed, [s["value"] for s in gone])
     elif blacklist is False:
@@ -1586,9 +1603,22 @@ def delete_entities(slug, values=None, include_creds=True, blacklist=None):
     for p in dirs:
         shutil.rmtree(p, ignore_errors=True)
         mapper_store.drop(ed, p.relative_to(ed).as_posix())     # what their pulls kept (Stage 4.3)
+    for o in stay:
+        if o.get("group") in detach_groups:
+            o.pop("group", None)
+            o.pop("gi", None)
     case["seeds"] = stay
-    used = {s.get("group") for s in stay}
-    case["groups"] = {g: v for g, v in (case.get("groups") or {}).items() if g in used}
+    used = {s.get("group") for s in stay if s.get("group")}
+    drop_vals = {s["value"] for s in gone}
+    cleaned_groups = {}
+    for g, v in (case.get("groups") or {}).items():
+        if g not in used:
+            continue
+        gv = dict(v) if isinstance(v, dict) else v
+        if isinstance(gv, dict) and isinstance(gv.get("values"), list):
+            gv["values"] = [x for x in gv["values"] if x not in drop_vals]
+        cleaned_groups[g] = gv
+    case["groups"] = cleaned_groups
     _write(ed / "case.json", case)
     for f in entity_outputs():
         (ed / f).unlink(missing_ok=True)
@@ -1634,7 +1664,17 @@ def refresh_report(slug, include_creds=True):
             current = bool(m and int(m.group(1)) >= incident.REPORT_VERSION)
         except FileNotFoundError:
             pass
-        # Release 14.2 / 16.0.1 / 17.1: unmap auto-added seeds no longer considered valid passwords (or dropped by a current report)
+        # Release 18.9: if an update just ruled one or more auto-added credential seeds unconditionally invalid
+        # (e.g. CLD4-HMAC-SHA256, bare hashes, "program"), stop any active entity search wasting Splunk time on
+        # them, cancel its Splunk SIDs, prune/blacklist the invalid seeds, and immediately resume the valid ones.
+        invalid_now = cred_seeds.auto_added(d / "entities", prune_stale=False)
+        if invalid_now:
+            busy = _entities_busy(d)
+            for jd in busy:
+                logger.info(f"Stopping entity job {jd.name} to remove {len(invalid_now)} invalid auto-added seed(s)")
+                stop_job(slug, jd.name)
+            return delete_entities(slug, [v for _, v in invalid_now], include_creds=include_creds, blacklist=True)
+        # Release 14.2 / 16.0.1 / 17.1: unmap stale auto-added seeds dropped by a current report once idle
         gone = cred_seeds.auto_added(d / "entities", prune_stale=current)
         if gone and not _entities_busy(d):
             return delete_entities(slug, [v for _, v in gone], include_creds=include_creds)

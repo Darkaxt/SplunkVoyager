@@ -326,6 +326,45 @@ class WorkbenchTest(unittest.TestCase):
         self.check_last(jid)
         self.assertIsNone(self.wb.refresh_report("case"))
 
+    def test_invalid_auto_seed_stops_running_job_detaches_shared_group_and_blacklists(self):
+        """Release 18.9: when an update rules an auto-added seed invalid (e.g. CLD4-HMAC-SHA256), refresh_report()
+        stops any running entity search wasting Splunk time on it, detaches valid unfinished peers from the shared
+        group, removes & blacklists the invalid seed, and queues a clean rebuild without looping."""
+        from voyager import cred_seeds
+        # Shared unfinished group containing BOTH a valid password and newly-invalid CLD4-HMAC-SHA256
+        write(self.ed / "case.json", {
+            "seeds": [
+                {"value": "203.0.113.9", "slug": "01_ip", "done": True},
+                {"value": CLEAR, "kind": "credential", "slug": "02_cred_valid", "group": "g01_mix", "gi": 0,
+                 "earliest": "-7d", "latest": "now"},
+                {"value": "CLD4-HMAC-SHA256", "kind": "credential", "slug": "03_cred_cloud", "group": "g01_mix", "gi": 1,
+                 "earliest": "-7d", "latest": "now"},
+            ],
+            "groups": {"g01_mix": {"values": [CLEAR, "CLD4-HMAC-SHA256"], "earliest": "-7d", "latest": "now"}},
+        })
+        (self.ed / "groups" / "g01_mix" / "stage1").mkdir(parents=True)
+        # Simulate an active entities job currently searching that poisoned group
+        running_jd = self.d / "jobs" / "entities-busy"
+        running_jd.mkdir(parents=True)
+        write(running_jd / "job.json", {
+            "id": "entities-busy", "kind": "entities", "title": "Search", "status": "queued",
+            "lock": "entities", "created": self.wb._now(), "steps": [], "step": 0,
+        })
+        jid = self.wb.refresh_report("case")
+        self.assertIsNotNone(jid)
+        self.assertNotEqual(jid, "entities-busy")
+        # Old running job was stopped
+        self.assertEqual(json.loads((running_jd / "job.json").read_text())["status"], "stopped")
+        # CLD4-HMAC-SHA256 was removed & blacklisted; valid peer CLEAR stayed and was detached from poisoned g01_mix
+        case = json.loads((self.ed / "case.json").read_text())
+        self.assertEqual([s["value"] for s in case["seeds"]], ["203.0.113.9", CLEAR])
+        clear_seed = next(s for s in case["seeds"] if s["value"] == CLEAR)
+        self.assertNotIn("group", clear_seed)
+        self.assertFalse((self.ed / "groups" / "g01_mix").exists())
+        self.assertIn(cred_seeds.tag("CLD4-HMAC-SHA256"), cred_seeds.unmapped(self.ed))
+        # Second call does not loop (no invalid seeds left and new rebuild job is queued)
+        self.assertIsNone(self.wb.refresh_report("case"))
+
 
 class OutputsTest(unittest.TestCase):
     """Y2, Y3: entity list and report of an investigation with a credential mapped value; the value is only in the

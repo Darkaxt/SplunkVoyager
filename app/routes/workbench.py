@@ -372,8 +372,12 @@ def api_investigation(slug):
             r.headers["Cache-Control"] = "no-store"
             return r
         payload = wb.get_investigation(slug)
-        # If an earlier job just finished leaving incomplete entities, auto-start one combined search immediately
-        if any(s.get("status") == "incomplete" for s in (payload.get("entities") or {}).get("seeds") or ()):
+        # Auto-prune newly invalidated auto-added seeds (stopping any search burning Splunk time on them)
+        # or auto-start one combined search if an earlier job finished leaving incomplete entities.
+        from voyager import cred_seeds
+        has_invalid = bool(cred_seeds.auto_added(wb.inv_dir(slug) / "entities", prune_stale=False))
+        has_incomplete = any(s.get("status") == "incomplete" for s in (payload.get("entities") or {}).get("seeds") or ())
+        if has_invalid or has_incomplete:
             try:
                 if wb.refresh_report(slug):
                     payload = wb.get_investigation(slug)

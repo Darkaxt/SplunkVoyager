@@ -193,12 +193,17 @@ def prune(ed):
     drop_vals = {s["value"] for s, _ in gone}
     stay = [s for s in seeds if not (isinstance(s, dict) and s.get("value") in drop_vals)]
     dismiss(ed, sorted(drop_vals))
-    dirs = []
+    dirs, detach_groups = [], set()
     for s, _ in gone:
         if s.get("group"):
-            g = ed / "groups" / s["group"]
-            if not any(o.get("group") == s["group"] for o in stay) and g not in dirs:
-                dirs.append(g)
+            gid = s["group"]
+            g = ed / "groups" / gid
+            peers = [o for o in stay if o.get("group") == gid]
+            if not peers or not any(o.get("done") for o in peers):
+                if peers:
+                    detach_groups.add(gid)
+                if g not in dirs:
+                    dirs.append(g)
         else:
             dirs.append(ed / "seeds" / s.get("slug", "-"))
     from voyager import mapper_store
@@ -208,9 +213,21 @@ def prune(ed):
             mapper_store.drop(ed, p.relative_to(ed).as_posix())
         except Exception:
             pass
+    for o in stay:
+        if o.get("group") in detach_groups:
+            o.pop("group", None)
+            o.pop("gi", None)
     case["seeds"] = stay
-    used = {s.get("group") for s in stay if isinstance(s, dict)}
-    case["groups"] = {g: v for g, v in (case.get("groups") or {}).items() if g in used}
+    used = {s.get("group") for s in stay if isinstance(s, dict) and s.get("group")}
+    cleaned_groups = {}
+    for g, v in (case.get("groups") or {}).items():
+        if g not in used:
+            continue
+        gv = dict(v) if isinstance(v, dict) else v
+        if isinstance(gv, dict) and isinstance(gv.get("values"), list):
+            gv["values"] = [x for x in gv["values"] if x not in drop_vals]
+        cleaned_groups[g] = gv
+    case["groups"] = cleaned_groups
     (ed / "case.json").write_text(json.dumps(case, indent=2), encoding="utf-8")
     return sorted(drop_vals)
 
