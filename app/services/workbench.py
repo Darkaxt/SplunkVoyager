@@ -347,7 +347,8 @@ def get_investigation(slug):
     case = _read(ed / "case.json", {"seeds": []})
     seeds = case.get("seeds", [])
     stats = _seed_stats(ed, seeds)
-    inv["entities"] = {"seeds": [_page_seed(s, ed, stats) for s in seeds],
+    searching = _entity_search_running(d, jobs)
+    inv["entities"] = {"seeds": [_page_seed(s, ed, stats, searching=searching) for s in seeds],
                        "analyzers": [{k: v for k, v in a.items() if k != "outputs"} for a in _analyzer_list(ed)]}
     return inv
 
@@ -440,15 +441,49 @@ def _seed_stats(ed, seeds):
     return out
 
 
-def _page_seed(s, ed, stats=None):
+def _entity_search_running(d, jobs):
+    """True only when an entity job's active step is actually searching Splunk (not merely rebuilding Incident report)."""
+    for j in jobs or ():
+        if j.get("kind") != "entities" or j.get("status") not in ("running", "waiting", "queued"):
+            continue
+        job = _read(d / "jobs" / j["id"] / "job.json", {}) or {}
+        steps = job.get("steps") or []
+        idx = int(j.get("step") or 0)
+        cur = steps[idx] if 0 <= idx < len(steps) else None
+        if cur is None:
+            continue
+        argv = cur.get("argv") or []
+        if _searches_splunk(argv) or "voyager.cred_seeds" in argv:
+            return True
+    return False
+
+
+def _stage1_done(ed, s):
+    """True when the seed's Stage-1 Splunk export manifest completed all windows (even if a later raw pull stopped)."""
+    if s.get("group"):
+        m = Path(ed) / "groups" / s["group"] / "stage1" / "manifest.json"
+    elif s.get("slug"):
+        m = Path(ed) / "seeds" / s["slug"] / "stage1" / "manifest.json"
+    else:
+        return False
+    ws = (_read(m, {}) or {}).get("windows") or []
+    return bool(ws) and all(w.get("state") == "done" for w in ws)
+
+
+def _page_seed(s, ed, stats=None, searching=False):
     """A mapped value as the page shows it: always its actual string entity so the analyst can see and drop
-    exactly what is mapped, with its own stage-1 Splunk event/source counts."""
+    exactly what is mapped, with its own stage-1 Splunk event/source counts and truthful status."""
+    done = bool(s.get("done")) or _stage1_done(ed, s)
     out = {"value": s["value"], "earliest": s.get("earliest"), "latest": s.get("latest"),
-           "done": bool(s.get("done"))}
+           "done": done}
     if stats and s["value"] in stats:
         out["events"], out["sources"] = stats[s["value"]]
-    elif s.get("done"):
+        out["status"] = "mapped"
+    elif done:
         out["events"], out["sources"] = 0, 0
+        out["status"] = "mapped"
+    else:
+        out["status"] = "searching" if searching else "incomplete"
     if s.get("kind") == "credential":
         from voyager import cred_seeds
         out.update(credential=True, note=cred_seeds.label(s["value"], ed))

@@ -173,6 +173,44 @@ class WebAppTest(unittest.TestCase):
             wb.delete_entities("rm-case")
             self.assertFalse(ed.exists())
 
+    def test_seed_status_never_shows_searching_when_only_report_runs(self):
+        from app.services import workbench as wb
+        root = Path(self.tmp.name) / "invs_status"
+        d = root / "st-case"
+        ed = d / "entities"
+        (d / "jobs" / "entities-rep").mkdir(parents=True)
+        (d / "investigation.json").write_text(json.dumps({"slug": "st-case", "name": "Status", "earliest": "-1d", "latest": "now", "version": 1}))
+        # Seed A: Stage-1 manifest completed (0 hits), done flag not set; Seed B: Stage-1 never finished
+        (ed / "seeds" / "01_a" / "stage1").mkdir(parents=True)
+        (ed / "seeds" / "01_a" / "stage1" / "manifest.json").write_text(json.dumps({"windows": [{"state": "done"}]}))
+        (ed / "seeds" / "02_b").mkdir(parents=True)
+        (ed / "case.json").write_text(json.dumps({"seeds": [
+            {"value": "a", "slug": "01_a"},
+            {"value": "b", "slug": "02_b"},
+        ]}))
+        now = wb._now()
+        # Active job is ONLY Incident report (no Splunk search running)
+        (d / "jobs" / "entities-rep" / "job.json").write_text(json.dumps({
+            "id": "entities-rep", "kind": "entities", "title": "Incident report",
+            "status": "queued", "step": 0, "created": now,
+            "steps": [{"name": "Incident report", "argv": ["python", "-m", "voyager.analyzers.run", "incident", str(d)]}],
+        }))
+        with unittest.mock.patch.object(wb, "INV_ROOT", root):
+            inv = wb.get_investigation("st-case")
+            by_v = {s["value"]: s for s in inv["entities"]["seeds"]}
+            self.assertEqual((by_v["a"]["events"], by_v["a"]["status"]), (0, "mapped"))
+            self.assertEqual(by_v["b"]["status"], "incomplete")
+            self.assertIsNone(by_v["b"].get("events"))
+            # When a Splunk search step IS active, unfinished seed shows "searching"
+            (d / "jobs" / "entities-rep" / "job.json").write_text(json.dumps({
+                "id": "entities-rep", "kind": "entities", "title": "Map b",
+                "status": "queued", "step": 0, "created": now,
+                "steps": [{"name": "Search b", "argv": ["python", "-m", "voyager.pivot_graph", "seeds", str(ed), "--base", "https://splunk.example"]}],
+            }))
+            inv2 = wb.get_investigation("st-case")
+            by_v2 = {s["value"]: s for s in inv2["entities"]["seeds"]}
+            self.assertEqual(by_v2["b"]["status"], "searching")
+
     def test_several_instances(self):
         self.vs.SETTINGS_PATH.write_text(json.dumps({"splunk_base": "https://old.example.com", "splunk_locale": "en-GB"}))
         s = self.vs.load()                                   # single-URL settings convert to one instance

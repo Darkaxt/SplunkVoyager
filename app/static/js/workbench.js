@@ -496,8 +496,8 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
     function entityHtml(inv) {
       const e = inv.entities;
       const seedInfo = s => s.events != null
-        ? `${Number(s.events).toLocaleString()} ev · ${Number(s.sources || 0).toLocaleString()} src`
-        : (s.done ? '0 ev' : 'searching…');
+        ? (Number(s.events) === 0 ? '0 ev' : `${Number(s.events).toLocaleString()} ev · ${Number(s.sources || 0).toLocaleString()} src`)
+        : (s.done ? '0 ev' : (s.status === 'searching' ? 'searching…' : 'incomplete'));
       let h = e.seeds.length ? e.seeds.map(s => `<span class="pill mono" title="searched ${esc(s.earliest)} → ${esc(s.latest || 'now')} · ${esc(seedInfo(s))}${s.note ? ' · ' + esc(s.note) : ''}">${esc(s.value)}
         <span class="muted">${esc(seedInfo(s))} · ${esc(s.earliest)} → ${esc(s.latest || 'now')}</span>
         <button class="x" data-unmap="${esc(s.value)}" title="Remove this value and its Splunk results">×</button></span>`).join('') : '<div class="empty">Nothing yet.</div>';

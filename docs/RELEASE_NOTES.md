@@ -7,6 +7,7 @@
   - **Clear and blacklist:** Remove its Splunk results and add it to the investigation's blacklist (`credentials_unmapped.json`) so auto-collection never adds it again — including for manually mapped passwords.
 - **Smart default & manual override:** The dialog defaults to **Clear and blacklist** when removing auto-collected credentials and **Clear only** for ordinary entities. Explicitly re-searching a previously blacklisted value via **Search and map** / **`⚡ Expand`** automatically removes it from the blacklist.
 - **Fail fast when an entity job is running & automatic asset cache-busting:** `DELETE /api/inv/<slug>/entities` now checks `_entities_busy()` *before* opening the confirmation dialog (instead of rejecting after typing `"delete"`), `_confirm()` forwards `choice` to the browser, and static JS/CSS links include `?v=<sha>` so browsers load updated scripts immediately after auto-updates.
+- **Accurate `MAPPED SO FAR` status (no false `searching…`):** `_page_seed()` now checks whether the seed's Stage-1 manifest actually finished (`0 ev`) and whether an active entity job is actually running a Splunk search step (`--base` / `cred_seeds`). Seeds whose earlier search stopped before Stage-1 completed now show `incomplete` instead of `searching…` when only `Incident report` is running.
 
 ## Release 18.1 (2026-12-12): remove K## placeholders from graph & add dedicated Credentials tab
 
