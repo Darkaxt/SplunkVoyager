@@ -1,5 +1,25 @@
 # Release notes
 
+## Release 16.0 (2026-12-12): Maltego-style entity canvas, native focused attack report, and interactive offline export
+
+- **Maltego-style entity canvas (left 50%).** Drag or click entity types (`Account`, `IP Address`, `Host`, `Domain`,
+  `URL`, `Email`, `Keyword`) from the top palette bar onto the canvas to drop a node and watch it expand live in
+  Splunk. Entities render as icon nodes linked via typed semantic edges (`via`, `confirmed`, `driver`, credentials) in
+  a balanced radial entity graph, with an **Attack Flow** toggle, smooth node dragging, neighborhood focus, double-click
+  Splunk expansion, and right-click triage actions.
+- **Native focused attack report (right 50%).** Replaced the Shadow-DOM HTML dump with a native structured report pane
+  built directly from the workspace store (`Attack Summary`, `Credentials`, `Logons`, `Indicators & Actions`). Baseline
+  and analyst-marked noise are excluded from the storyline, indicators and recommended actions by default (accessible
+  under a collapsed drawer). Episode cards present plain-English headlines, contextual summaries, blind-spot callouts,
+  expandable semantic event kinds, decoded payloads, and paged raw masked events.
+- **Dark NLE video-editor timeline (bottom).** Pinned **Attack Scenario** master track with causal arcs, per-source
+  swimlanes, collapsible quiet sources, hover tooltips, `Prev / Play / Next` transport, and live 3-way playhead sync.
+- **Unified self-contained offline HTML export.** **Export HTML** writes one offline HTML file containing the full
+  interactive 3-pane Maltego workspace, timeline, focused report, and baseline marks (zero external links, XSS-safe
+  `json_for_script` embedding, clear-text credentials isolated strictly to the Credentials tab, print-clean PDF view).
+- **Fixes.** Change-episode drivers are now included in Indicators, and `ids.alert` falls back to its finding signature
+  instead of `(unreadable)`. Stored investigations auto-refresh to `REPORT_VERSION 18` when opened.
+
 ## Release 15.5.1 (2026-12-12): a detection on two key entities
 
 When one detection is on two mapped values (a finding they share, or a grouped pull), the workspace now links it to

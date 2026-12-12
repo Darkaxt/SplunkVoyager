@@ -71,7 +71,7 @@ RULE_PHASE = {"web.sqli": "access", "web.traversal": "access", "web.xss": "acces
 ENTRY = ("probing", "valid", "access", "execution", "persistence")
 # the report's format: raised when a release changes what the report says, so opening an investigation writes its
 # report again once (L6); not the app version, so an unrelated update rewrites nothing
-REPORT_VERSION = 17                       # Release 15.5.1: a detection on two key entities links both
+REPORT_VERSION = 18                       # Release 16.0: Maltego workspace, native focused report, interactive offline export
 SEV_ORDER = {"high": 0, "medium": 1, "low": 2}
 
 _KEY = re.compile(r"(-----BEGIN [A-Z ]*PRIVATE KEY-{0,5})(.*?)(-----END [A-Z ]*PRIVATE KEY-----|$)", re.S)
@@ -304,7 +304,7 @@ def build(res, seeds):
                 hosts.add(h["host"])
             if f["rule"] == "ids.alert":
                 a = rules.ids_alert(h["raw"]) or {}
-                sig = a.get("signature") or "(unreadable)"
+                sig = a.get("signature") or f.get("signature") or "(unreadable)"
                 sigs[sig] = sigs.get(sig, 0) + 1
                 p = (sig + (f" ({a['category']})" if a.get("category") else "")
                      + f": {a.get('src') or '?'} -> {a.get('dst') or '?'}", "")
@@ -1326,20 +1326,27 @@ def markdown(title, res, model, secret=None, examples=True):
 
 
 # ---------------------------------------------------------------- html
-CSS = """body{font:14px/1.5 system-ui,Segoe UI,Arial,sans-serif;color:#1d2430;max-width:1100px;margin:24px auto;padding:0 16px}
-h1{font-size:22px}h2{font-size:18px;border-bottom:2px solid #d6dbe3;padding-bottom:4px;margin-top:28px}
-h3{font-size:15px;margin:18px 0 4px}.sev-high{color:#b4232a;font-weight:600}
-.card{border:1px solid #d6dbe3;border-radius:6px;padding:4px 14px 10px;margin:10px 0}
-.card.chain{border-left:4px solid #b4232a}.card.unlinked{border-left:4px solid #a35c00}.card.base{opacity:.8}
-code,pre{font:12px/1.4 Consolas,monospace;white-space:pre-wrap;word-break:break-all}
-pre{background:#f6f7f9;padding:6px;margin:4px 0}table{border-collapse:collapse;width:100%}
-td,th{border:1px solid #d6dbe3;padding:3px 6px;text-align:left;vertical-align:top;font-size:13px}
-tr.chain td:first-child{border-left:4px solid #b4232a}tr.unlinked td:first-child{border-left:4px solid #a35c00}
-.filters button{font:inherit;border:1px solid #b8c0cc;background:#fff;border-radius:12px;padding:1px 10px;margin:0 4px 4px 0;cursor:pointer}
-.filters button.on{background:#1d2430;color:#fff}
-summary{cursor:pointer}
-@media print{details{display:block}details>*{display:block}body{margin:0}.events,.filters,.tl-ctl{display:none}
-tr,div.card{display:revert!important}.card{break-inside:avoid}}"""
+CSS = """body{font:14px/1.55 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;color:#1b2432;background:#f7f9fc;max-width:1120px;margin:24px auto;padding:0 20px 48px}
+h1{font-size:24px;font-weight:700;letter-spacing:-.02em;color:#0f172a;margin:0 0 12px}
+h2{font-size:17px;font-weight:700;color:#0f172a;border-bottom:2px solid #dbe2ec;padding-bottom:6px;margin-top:30px}
+h3{font-size:14.5px;font-weight:600;color:#1e293b;margin:16px 0 6px}.sev-high{color:#b4232a;font-weight:600}
+a{color:#2557d6;text-decoration:none}a:hover{text-decoration:underline}
+div.card{background:#fff;border:1px solid #dbe2ec;border-radius:10px;padding:10px 16px 12px;margin:12px 0;box-shadow:0 1px 2px rgba(15,23,42,.04)}
+div.card.chain{border-left:4px solid #dc2626}div.card.unlinked{border-left:4px solid #d97706}div.card.base{opacity:.75;border-left:4px solid #94a3b8}
+code,pre{font:12px/1.45 ui-monospace,SFMono-Regular,Consolas,monospace;white-space:pre-wrap;word-break:break-word}
+code{background:#eef2f7;color:#0f172a;padding:1px 5px;border-radius:4px}
+pre{background:#f1f5f9;border:1px solid #e2e8f0;border-radius:6px;padding:8px 10px;margin:6px 0}
+table{border-collapse:collapse;width:100%;background:#fff;border-radius:8px;overflow:hidden;box-shadow:0 1px 2px rgba(15,23,42,.04)}
+td,th{border:1px solid #e2e8f0;padding:6px 9px;text-align:left;vertical-align:top;font-size:13px}
+th{background:#f1f5f9;font-weight:600;color:#334155}
+tr.chain td:first-child{border-left:4px solid #dc2626}tr.unlinked td:first-child{border-left:4px solid #d97706}
+.filters button{font:inherit;font-size:12.5px;border:1px solid #cbd5e1;background:#fff;border-radius:999px;padding:3px 12px;margin:0 5px 6px 0;cursor:pointer;color:#334155}
+.filters button:hover{border-color:#2557d6;color:#2557d6}
+.filters button.on{background:#0f172a;color:#fff;border-color:#0f172a}
+details{background:#fff;border:1px solid #e2e8f0;border-radius:8px;padding:8px 12px;margin:8px 0}
+summary{cursor:pointer;font-weight:600;color:#334155}
+@media print{body{background:#fff;margin:0;max-width:none}details{display:block;border:none;padding:0}details>*{display:block}.events,.filters,.tl-ctl{display:none}
+tr,div.card{display:revert!important}div.card{break-inside:avoid;box-shadow:none}}"""
 
 
 def _e(s):
@@ -1367,18 +1374,109 @@ MARKED_JS = ("(function(){var m=JSON.parse(document.getElementById('ws-marks').t
              "if(m.indexOf(el.getAttribute('data-ep'))>=0)el.classList.add('ws-marked');});})();")
 
 
-def export_page(title, body, marked):
-    """Spec R12: the investigation's report as one self-contained file, as the workspace shows it: the report the
-    last analysis wrote (the same body), the episodes the analyst marked as baseline/expected dimmed and named."""
+def _asset(rel):
+    """Read a workspace static asset for offline self-contained HTML export."""
+    root = Path(__file__).resolve().parents[3]
+    p = root / "app" / "static" / rel
+    return p.read_text(encoding="utf-8") if p.is_file() else ""
+
+
+def export_page(title, body, marked, snap=None, creds=None):
+    """One self-contained offline HTML export of the investigation workspace (Maltego entity canvas,
+    video-editor timeline, and focused attack report pane), with all analyst baseline marks preserved
+    and zero external dependencies. Falls back to the standalone document when called without snap."""
+    from voyager.htmlsafe import json_for_script
     marked = list(marked)
-    if marked:
-        note = (f'<p class="ws-marks-note">Marked as baseline/expected in this investigation: '
-                f'{_e(", ".join(marked))} (dimmed below).</p>')
-        at = body.find("</h1>")
-        body = body[:at + 5] + note + body[at + 5:] if at >= 0 else note + body
-    data = json.dumps(marked).replace("<", "\\u003c")
-    tail = f'<script type="application/json" id="ws-marks">{data}</script><script>{MARKED_JS}</script>'
-    return page_of(title, body, MARKED_CSS, tail)
+    if snap is None:
+        if marked:
+            note = (f'<p class="ws-marks-note">Marked as baseline/expected in this investigation: '
+                    f'{_e(", ".join(marked))} (dimmed below).</p>')
+            at = body.find("</h1>")
+            body = body[:at + 5] + note + body[at + 5:] if at >= 0 else note + body
+        data = json_for_script(marked)
+        tail = f'<script type="application/json" id="ws-marks">{data}</script><script>{MARKED_JS}</script>'
+        return page_of(title, body, MARKED_CSS, tail)
+
+    ws_css = _asset("css/workspace.css")
+    ws_js = _asset("js/workspace.js").replace("</script", "<\\/script")
+    meta = {"slug": "", "name": str(title), "offline": True}
+    shell = f"""<div class="ws ws-offline" id="ws">
+  <div class="ws-bar">
+    <span class="ws-brand">splunk&gt;<b>voyager</b></span>
+    <span class="ws-crumb"><strong id="ws-inv"></strong> · Offline Investigation Export</span>
+    <span class="ws-sep"></span>
+    <div class="ws-seg" role="group" aria-label="Graph layout">
+      <button id="ws-mode-maltego" class="on" title="Maltego-style entity expansion graph">Entity Graph</button>
+      <button id="ws-mode-flow" title="Chronological attack flow">Attack Flow</button>
+    </div>
+    <input type="search" id="ws-filter" placeholder="Filter entities or episodes…" spellcheck="false">
+    <span class="ws-sep"></span>
+    <label class="ws-chk"><input type="checkbox" id="ws-show-base"> Show baseline</label>
+    <button id="ws-fit" title="Fit graph to view">Fit</button>
+    <button id="ws-relayout" title="Reset automatic layout">Relayout</button>
+    <button id="ws-marked" title="Episodes marked as baseline/expected in this investigation">Baseline (0)</button>
+    <span id="ws-status" class="ws-status"></span>
+  </div>
+  <div class="ws-grid" id="ws-grid">
+    <section class="ws-pane" id="ws-canvas" aria-label="Maltego entity canvas">
+      <div class="ws-palette" id="ws-palette" hidden></div>
+      <div class="ws-canvas-tools">
+        <button id="ws-zoom-in" title="Zoom in">+</button>
+        <button id="ws-zoom-out" title="Zoom out">−</button>
+        <button id="ws-zoom-fit" title="Fit to screen">⊡</button>
+      </div>
+      <svg id="ws-svg"></svg>
+      <div class="ws-legend" id="ws-legend"></div>
+      <div class="ws-inspector" id="ws-inspector" hidden></div>
+      <div class="ws-empty" id="ws-empty" hidden></div>
+    </section>
+    <div class="ws-vsplit" id="ws-vsplit" role="separator" aria-orientation="vertical" title="Drag to resize"></div>
+    <section class="ws-pane" id="ws-report" aria-label="Attack report"></section>
+    <div class="ws-hsplit" id="ws-hsplit" role="separator" aria-orientation="horizontal" title="Drag to resize"></div>
+    <section class="ws-tl" id="ws-timeline" aria-label="Timeline">
+      <div class="ws-tl-bar">
+        <button id="tl-prev" title="Previous episode">⏮</button>
+        <button id="tl-play" title="Play through time">▶ Play</button>
+        <button id="tl-step" title="Next episode">⏭</button>
+        <select id="tl-mode" title="Playhead mode">
+          <option value="cum">Cumulative</option>
+          <option value="win">Sliding window</option>
+        </select>
+        <select id="tl-width" title="Sliding window width" disabled>
+          <option value="900">15 min</option><option value="3600">1 hour</option>
+          <option value="21600" selected>6 hours</option><option value="86400">1 day</option>
+          <option value="604800">7 days</option>
+        </select>
+        <select id="tl-speed" title="Playback speed">
+          <option value="60">0.5×</option><option value="20" selected>1×</option><option value="6">3×</option>
+        </select>
+        <span class="ws-sep"></span>
+        <button id="tl-peak" title="Zoom to selected episode" disabled>Zoom to peak</button>
+        <button id="tl-all" title="Full time range">Whole period</button>
+        <button id="tl-live" title="Disable playhead filter">Playhead off</button>
+        <span id="tl-at" class="ws-status"></span>
+      </div>
+      <div id="tl-wrap"><svg id="tl-svg"></svg><div id="tl-tip" class="tl-tip" hidden></div></div>
+    </section>
+  </div>
+  <div class="ws-menu" id="ws-menu" hidden></div>
+  <div class="ws-drawer" id="ws-drawer" hidden></div>
+</div>"""
+    return "\n".join([
+        "<!DOCTYPE html>",
+        '<html lang="en"><head><meta charset="utf-8"><meta name="color-scheme" content="dark">',
+        f'<meta name="voyager-report" content="{REPORT_VERSION}">',
+        f"<title>{_e(title)} · Voyager Report</title>",
+        f"<style>body{{margin:0;padding:0;background:#0f172a}}.ws.ws-offline{{height:100vh}}{ws_css}</style>",
+        "</head><body>",
+        shell,
+        f'<script type="application/json" id="ws-data">{json_for_script(meta)}</script>',
+        f'<script type="application/json" id="ws-marks">{json_for_script(marked)}</script>',
+        f'<script type="application/json" id="ws-snap">{json_for_script(snap)}</script>',
+        f'<script type="application/json" id="ws-creds">{json_for_script(list(creds or []))}</script>',
+        f"<script>{ws_js}</script>",
+        "</body></html>",
+    ]) + "\n"
 
 
 def _write(path, text):
@@ -1425,7 +1523,7 @@ class Incident(Analyzer):
         write_workbook(out / "incident_events.xlsx", res, wins, ed, cmask)
         write_facts(out, res, lg)
         from voyager.analyzers.incident import workspace
-        workspace.save(ed, res, model, body_of(page))   # spec R8: the workspace's one store, its live report
+        workspace.save(ed, res, model, body_of(page), title=title)   # spec R8: the workspace's one store, its live report
         ep = model["episodes"]
         return {"steps": len(model["steps"]), "episodes": len(ep["all"]),
                 "start": ep["start"]["obj"]["f"]["id"] if ep["start"] else None,

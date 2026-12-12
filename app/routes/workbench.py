@@ -547,21 +547,22 @@ def api_workspace(slug):
 
 @workbench_bp.route("/api/inv/<slug>/workspace/report")
 def api_workspace_report(slug):
-    """The live report pane: the report's body as the last analysis wrote it, and the report's style."""
+    """The live report's credentials table (clear values only here) plus legacy report body/CSS."""
     from voyager.analyzers import incident
     from voyager.analyzers.incident import workspace
     try:
-        body = workspace.read_report(wb.inv_dir(slug) / "entities")
+        ed = wb.inv_dir(slug) / "entities"
+        body = workspace.read_report(ed)
     except (FileNotFoundError, ValueError):
         abort(404)
     if body is None:
         return _err("no analysis of this investigation yet", 404)
-    return jsonify({"html": body, "css": incident.CSS})
+    return jsonify({"html": body, "css": incident.CSS, "creds": workspace.read_creds(ed)})
 
 
 @workbench_bp.route("/api/inv/<slug>/workspace/export")
 def api_workspace_export(slug):
-    """Spec R12: the report as one self-contained HTML file (?what=workbook: the Excel workbook beside it)."""
+    """Spec R12: the interactive workspace & report as one self-contained offline HTML file (?what=workbook: Excel)."""
     from voyager.analyzers import incident
     from voyager.analyzers.incident import workspace
     try:
@@ -578,7 +579,8 @@ def api_workspace_export(slug):
     if body is None or snap is None:
         return _err("no analysis of this investigation yet", 404)
     name = (wb.get_investigation_meta(slug) or {}).get("name") or slug
-    page = incident.export_page(name, body, [e["id"] for e in snap["episodes"] if e.get("marked")])
+    page = incident.export_page(name, body, [e["id"] for e in snap["episodes"] if e.get("marked")],
+                                snap=snap, creds=workspace.read_creds(ed))
     return Response(page, mimetype="text/html",
                     headers={"Content-Disposition": f'attachment; filename="{slug}-incident-report.html"'})
 

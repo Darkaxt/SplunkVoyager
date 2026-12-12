@@ -1,23 +1,43 @@
-"""Spec R8 (stage B1): the one store of the investigation workspace. Each analysis keeps a snapshot of what the
-report is built on in the investigation's mapper.db: the key entities, the period, each source's series, every
-episode (its id, time, source, state, group, entities, detections, credentials by reference), the entities that link
-or drive episodes (never a value steady in its source), and the links between episodes. The workspace and the export
-read only this. An analyst's marks of an episode as baseline are kept per investigation in the same store, by a key
-that survives a new analysis (the rule, the source and the start), and are reversible.
+"""The investigation workspace store (v2): one structured snapshot of the analysis in mapper.db feeding the
+Maltego-style entity canvas, the video-editor timeline, the native focused attack report pane, and the
+self-contained offline HTML export.
 
-No credential value is kept in the snapshot: every text goes through the report's masks; credentials are their K
-references. The live report pane's body is kept beside it exactly as the report file has it (one renderer), so its
-Credentials found table holds the values in clear as the local report does, and nothing else does."""
+Security invariant (Y2/L2): no clear-text credential value is ever stored in the main snapshot ('snapshot').
+Every string in 'snapshot' passes through mask(), cred_seeds.masker(), and _hider(). Clear-text credential
+values live solely in the dedicated 'creds_clear' entry (rendered exclusively inside Credentials found) and
+in the standalone report's Credentials found table.
+
+Analyst marks of episodes as baseline/expected are stored per investigation in ws_baseline by a stable key
+(rule|source|t0) that survives re-analysis and are reversible.
+"""
+import ipaddress
 import json
+import re
 import sqlite3
 import time
 from pathlib import Path
 
-VERSION = 1
+VERSION = 2
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS ws_snapshot (k TEXT PRIMARY KEY, v TEXT);
 CREATE TABLE IF NOT EXISTS ws_baseline (key TEXT PRIMARY KEY, at REAL);
 """
+
+_DOMAIN_RE = re.compile(r"^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}$", re.I)
+_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+_HOST_RE = re.compile(r"^(?:[a-z][a-z0-9]*[-_]\d+|[a-z]{2,8}\d{1,3}|(?:srv|web|app|db|dc|mx|fw|gw|proxy|portal|sensor|vault|mail|backup|bastion|jump|node|host|vm)[a-z0-9_-]*)$", re.I)
+
+_CHANGE_TRIGGER = {
+    "timeline.new": "New source",
+    "timeline.back": "Return after silence",
+    "timeline.busy": "Busy window",
+    "timeline.spike": "Activity spike",
+    "timeline.volume": "Volume spike",
+    "timeline.offhours": "Off-hours activity",
+    "timeline.http": "HTTP error burst",
+    "timeline.secret": "Secret-read spike",
+    "timeline.size": "Oversized responses",
+}
 
 
 def _db(ed):
@@ -44,6 +64,32 @@ def _ent(k, shown):
     return {"typ": k[0], "value": shown}
 
 
+def infer_type(value):
+    """Infer a Maltego-style entity icon category for a free-text key entity value."""
+    v = str(value or "").strip()
+    if not v:
+        return "keyword"
+    try:
+        ipaddress.ip_address(v)
+        return "ip"
+    except ValueError:
+        pass
+    low = v.lower()
+    if low.startswith(("http://", "https://", "ftp://")) or ("/" in v and not v.startswith("\\")):
+        return "url"
+    if _EMAIL_RE.match(v):
+        return "email"
+    if "\\" in v:
+        return "account"
+    if _DOMAIN_RE.match(v):
+        return "domain"
+    if _HOST_RE.match(v):
+        return "host"
+    if " " in v or len(v) > 48:
+        return "keyword"
+    return "account"
+
+
 def keys_named(value, low_keys):
     """The key entities a detection's value names: one value, or several joined (" | " for a finding shared by
     mapped values, " + " for a grouped pull), each compared whole."""
@@ -51,47 +97,421 @@ def keys_named(value, low_keys):
             if v in low_keys]
 
 
-def snapshot(res, model):
-    """The workspace's data of one analysis (see the module's docstring), not yet masked."""
+def _ep_headline(e, res):
+    """A concise, plain-English headline telling the analyst what actually happened in episode e."""
     from voyager.analyzers.incident import episodes
-    ep = model["episodes"]
+    f = e["obj"]["f"]
+    steps = episodes.steps_of(e)
+    hosts = sorted({h for s in steps for h in s["hosts"]})
+    if e["kind"] == "detection":
+        title = f.get("title") or f.get("rule") or "Detection"
+        if f.get("rule") == "ids.alert":
+            sigs = [sig for sig in (e["obj"].get("sigs") or {}) if sig and sig != "(unreadable)"]
+            sig = sigs[0] if sigs else (f.get("signature") or "")
+            if sig:
+                return f"IDS alert: {sig}"
+        if e["creds"]:
+            parts = []
+            for r in e["creds"][:2]:
+                acc = (r.get("account") or "").strip()
+                parts.append(f"{r['n']} ({acc})" if acc else r["n"])
+            more = f" +{len(e['creds']) - 2}" if len(e["creds"]) > 2 else ""
+            return f"{title} — {', '.join(parts)}{more}"
+        if hosts:
+            more = f" +{len(hosts) - 1}" if len(hosts) > 1 else ""
+            return f"{title} on {hosts[0]}{more}"
+        return title
+
+    trigger = _CHANGE_TRIGGER.get(f.get("rule"), f.get("title") or "Behaviour change")
+    if f.get("rule") == "timeline.new" and "spike" in (f.get("title") or "").lower():
+        trigger = "New source + spike"
+    if e["inside"]:
+        det_titles = list(dict.fromkeys(s["f"]["title"] for s in e["inside"]))
+        shown = ", ".join(det_titles[:2]) + (f" +{len(det_titles) - 2}" if len(det_titles) > 2 else "")
+        return f"{trigger} + {shown}"
+    if isinstance(e.get("kinds"), list) and e["kinds"]:
+        top = e["kinds"][0]
+        fam = " · ".join(x for x in (top.get("fam"), top.get("action")) if x)
+        if fam:
+            return f"{trigger}: {fam}"
+    c = (res.get("windows") or {}).get(f.get("id"))
+    if c and c.get("drivers"):
+        top_drv = c["drivers"][0]["value"]
+        more = f" (+{len(c['drivers']) - 1})" if len(c["drivers"]) > 1 else ""
+        return f"{trigger} driven by {top_drv}{more}"
+    return f"{trigger} in {e['source']}"
+
+
+def _ep_summary(e, res, amount_text):
+    """A single crisp plain-English sentence contextualizing what occurred in episode e."""
+    from voyager.analyzers.incident import episodes, story
+    f = e["obj"]["f"]
+    steps = episodes.steps_of(e)
+    hosts = sorted({h for s in steps for h in s["hosts"]})
+    if e["kind"] == "change":
+        who = story._who(f)
+        c = (res.get("windows") or {}).get(f.get("id"))
+        bits = [f"{amount_text} for {who} in {e['source']}"]
+        if f.get("rule") == "timeline.new":
+            bits[0] += " (first time seen in this source)"
+        elif f.get("rule") == "timeline.back":
+            bits[0] += " (returned after silence)"
+        elif f.get("rule") == "timeline.offhours":
+            bits[0] += " (unusual hours of day)"
+        elif f.get("rule") in ("timeline.spike", "timeline.volume"):
+            bits[0] += " (sharp activity peak)"
+        if isinstance(e.get("kinds"), list) and e["kinds"]:
+            top = e["kinds"][0]
+            fam = " · ".join(x for x in (top.get("fam"), top.get("action")) if x)
+            flds = ", ".join(f"{k}={v}" for k, v in sorted((top.get("fields") or {}).items())[:3])
+            if fam:
+                bits.append(f"top activity {fam}" + (f" ({flds})" if flds else ""))
+        if c and c.get("drivers"):
+            drvs = ", ".join(f"{d['value']} ({d['inn']} in window)" for d in c["drivers"][:2])
+            bits.append(f"driven by {drvs}")
+        if e["inside"]:
+            bits.append("includes " + ", ".join(dict.fromkeys(s["f"]["title"] for s in e["inside"])))
+        return "; ".join(bits) + "."
+
+    parts = [f"{amount_text} in {e['source']}"]
+    if hosts:
+        parts.append("on " + ", ".join(hosts[:3]) + (f" (+{len(hosts) - 3})" if len(hosts) > 3 else ""))
+    if e["obj"]["patterns"]:
+        g = e["obj"]["patterns"][0]
+        n = g.get("distinct", len(g["items"]))
+        sample = g["items"][0][0] if n == 1 else g["pattern"]
+        where = f" {g['where']}" if g.get("where") else ""
+        parts.append(f"matched {sample}{where}")
+    elif f.get("detail"):
+        parts.append(str(f["detail"]))
+    return " · ".join(parts)
+
+
+def _structured_kinds(e):
+    """Structured semantic event kinds for an episode (or {'old': ...} for legacy pulls)."""
+    if not e.get("kinds"):
+        return []
+    if isinstance(e["kinds"], dict):
+        return {"old": [[t, raw] for t, raw in (e["kinds"].get("old") or [])]}
+    out = []
+    for k in e["kinds"]:
+        early = k.get("t") is not None and e.get("t") is not None and k["t"] < e["t"]
+        out.append({
+            "n": int(k.get("n") or 0),
+            "first": k.get("first"),
+            "last": k.get("last"),
+            "sig": str(k.get("sig") or ""),
+            "fam": str(k.get("fam") or ""),
+            "action": str(k.get("action") or ""),
+            "role": str(k.get("role") or ""),
+            "fields": {str(fk): str(fv) for fk, fv in sorted((k.get("fields") or {}).items())},
+            "raw": str(k.get("raw") or ""),
+            "t": k.get("t"),
+            "early": bool(early),
+        })
+    return out
+
+
+def _structured_detections(e):
+    """Structured detections inside an episode (deduplicated recurring rules, keeping full pattern evidence)."""
+    from voyager.analyzers import incident as inc
+    from voyager.analyzers.incident import episodes
+    steps = episodes.steps_of(e)
+    seen = {}
+    for s in steps:
+        seen.setdefault((s["f"]["rule"], s["f"]["source"]), []).append(s)
+    out = []
+    for same in seen.values():
+        s0 = same[0]
+        f = s0["f"]
+        pats = []
+        for g in s0["patterns"]:
+            n = g.get("distinct", len(g["items"]))
+            pats.append({
+                "pattern": g["pattern"],
+                "where": g.get("where") or "",
+                "count": int(g["count"]),
+                "first": g.get("first"),
+                "distinct": int(n),
+                "example": bool(g.get("example")),
+                "items": [[p, int(c), t] for p, c, t in g["items"]],
+            })
+        rec = None
+        if len(same) > 1:
+            rec = {
+                "more": len(same) - 1,
+                "t0": same[1]["f"]["t0"],
+                "t1": max(x["f"]["t1"] or x["f"]["t0"] for x in same),
+                "events": sum(int(x["f"]["count"]) for x in same[1:]),
+            }
+        out.append({
+            "id": f.get("id") or "",
+            "rule": f["rule"],
+            "title": f["title"],
+            "phase": s0["phase"],
+            "phase_label": inc._phase(s0),
+            "sev": f.get("sev") or "low",
+            "amount": inc._amount(f),
+            "t0": f.get("t0"),
+            "t1": f.get("t1"),
+            "hosts": list(s0["hosts"]),
+            "detail": str(f.get("detail") or ""),
+            "map_href": inc._map_href(f) if inc._has_map(s0) else "",
+            "payloads_count": int(s0.get("payloads") or 0),
+            "patterns": pats,
+            "recurring": rec,
+        })
+    return out
+
+
+def _all_indicators(res, model, ep):
+    """Indicators from BOTH detections and change episodes (drivers & first-seen values), grouped by
+    (episodes, type), so change-only pivots (like vault · audit) are never omitted."""
+    from voyager.analyzers import incident as inc
+    by = {}
+
+    def add(typ, val, ep_id, t0, t1):
+        k = (typ, str(val))
+        d = by.setdefault(k, {"eps": set(), "ts": []})
+        d["eps"].add(ep_id)
+        for t in (t0, t1):
+            if t is not None:
+                d["ts"].append(t)
+
+    for s in model["steps"]:
+        en = s.get("n")
+        if not en:
+            continue
+        for (typ, val), ts in s["ents"].items():
+            for t in ts or [s["f"].get("t0")]:
+                add(typ, val, en, t, None)
+    for e in ep["all"]:
+        if e["kind"] != "change":
+            continue
+        for k, shown in e["ents"].items():
+            if k in e["linkable"] or k in e["drivers"]:
+                add(k[0], shown, e["n"], e["t"], e["t1"])
+
+    groups = {}
+    for (typ, v), d in by.items():
+        eps = tuple(sorted(d["eps"], key=inc._natural))
+        g = groups.setdefault((eps, typ), [None, None, []])
+        for t in d["ts"]:
+            g[0] = t if g[0] is None or t < g[0] else g[0]
+            g[1] = t if g[1] is None or t > g[1] else g[1]
+        g[2].append(v)
+    rows = []
+    for (eps, typ), (a, b, vs) in groups.items():
+        rows.append({
+            "episodes": list(eps),
+            "typ": typ,
+            "first": a,
+            "last": b,
+            "values": sorted(vs, key=inc._natural),
+        })
+    return sorted(rows, key=lambda r: (r["first"] is None, r["first"] or 0, r["episodes"], r["typ"]))
+
+
+def _structured_actions(model):
+    """Kill-chain ordered recommended actions with explicit episode IDs and hosts so the UI can filter out
+    baseline/marked noise dynamically."""
+    from voyager.analyzers import incident as inc
+    out = []
+    for p in model["phases"]:
+        eps = list(dict.fromkeys(str(s["n"]) for s in p["steps"] if "n" in s))
+        hosts = sorted({h for s in p["steps"] for h in s["hosts"]})
+        out.append({
+            "phase": p["key"],
+            "label": p["label"],
+            "tech": p["tech"],
+            "episodes": eps,
+            "hosts": hosts,
+            "text": p["action"],
+        })
+    if model["context"]:
+        eps = list(dict.fromkeys(str(s["n"]) for s in model["context"] if "n" in s))
+        out.append({
+            "phase": "follow",
+            "label": inc.PHASE["follow"][1],
+            "tech": "",
+            "episodes": eps,
+            "hosts": [],
+            "text": (inc.PHASE["follow"][3].replace("the steps above", "the detections above")
+                     if model["steps"] else "Confirm whether they are expected changes."),
+        })
+    return out
+
+
+def _structured_answers(res, model, ep):
+    """Structured Forest-level executive answers (How it started, Commands, Credentials, Logons, Exfil, IDS)."""
+    from voyager.analyzers import incident as inc
+    steps = model["steps"]
+    lg = res.get("logons")
+    ids = [x for x in steps if x["f"]["rule"] == "ids.alert"]
+    found = [x for x in steps if x not in ids]
+    cmds = [x for x in found if x["phase"] in ("execution", "persistence")]
+    creds = [x for x in found if x["phase"] == "credentials" or inc.cred_kinds([x])]
+    exfil = [x for x in found if x["phase"] == "exfil"]
+
+    ep_map = {
+        "How it started": [ep["start"]["n"]] if ep.get("start") else [],
+        "Commands": list(dict.fromkeys(s["n"] for s in cmds if "n" in s)),
+        "Credentials in clear": list(dict.fromkeys(s["n"] for s in creds if "n" in s)),
+        "Logons": list(dict.fromkeys(s["n"] for s in steps if s["f"].get("cat") == "logon" and "n" in s)),
+        "Data taken out": list(dict.fromkeys(s["n"] for s in exfil if "n" in s)),
+        "IDS alerts": list(dict.fromkeys(s["n"] for s in ids if "n" in s)),
+    }
+    sev_map = {
+        "How it started": "info",
+        "Commands": "high",
+        "Credentials in clear": "high",
+        "Logons": "warn" if (lg and lg.get("after")) else "info",
+        "Data taken out": "high",
+        "IDS alerts": "warn",
+        "Not seen": "muted",
+        "Result": "muted",
+    }
+    out = []
+    for label, text in inc.summary(res, model):
+        out.append({
+            "key": label.lower().replace(" ", "_"),
+            "label": label,
+            "text": text,
+            "episodes": ep_map.get(label, []),
+            "sev": sev_map.get(label, "info"),
+        })
+    return out
+
+
+def creds_payload(model):
+    """Structured Credentials found rows (the ONLY payload that carries clear-text credential values)."""
+    from voyager.analyzers import incident as inc
+    out = []
+    for r in model.get("creds") or []:
+        raw_ref = "; ".join(x for x in [inc._rows_text(r["hits"])] +
+                            [f"network run {j} (credentials.jsonl)" for j in r["runs"]] if x)
+        out.append({
+            "ref": r["n"],
+            "value": inc.cred_value(r),
+            "verdict": r["verdict"],
+            "why": r["why"],
+            "shape": r["shape"],
+            "account": r["account"] or "not named",
+            "fields": list(r["fields"]),
+            "channels": [inc._DISCLOSED_CELL[c] for c in r["channels"]],
+            "sources": list(r["sources"]),
+            "hosts": sorted(r["hosts"]),
+            "t0": r["t0"],
+            "t1": r["t1"],
+            "events": int(r["events"]),
+            "steps": list(dict.fromkeys(str(s["n"]) for s in r["steps"] if "n" in s)),
+            "raw": raw_ref,
+        })
+    return out
+
+
+def snapshot(res, model, title=None):
+    """The workspace's complete structured data of one analysis (not yet masked; save() masks every string)."""
+    from voyager.analyzers import incident as inc
+    from voyager.analyzers.incident import creds as cr, episodes, story
+    ep = inc.episodes_of(res, model)
     group = {id(e): i for i, g in enumerate(ep["groups"]) for e in g}
     out_eps, links, ents = [], [], {}
     keys = [str(k) for k in (res.get("keys") or model.get("keys") or ())]
     for k in keys:
-        ents[("key", k.lower())] = {"typ": "key", "value": k, "key": True, "episodes": [], "drivers": []}
+        ents[("key", k.lower())] = {
+            "typ": "key", "kind": infer_type(k), "value": k, "key": True,
+            "episodes": [], "drivers": [], "sources": [], "first_t": None, "last_t": None, "sev": "low", "count": 0,
+        }
     low_keys = {k.lower() for k in keys}
+    sev_rank = {"high": 0, "medium": 1, "low": 2}
+
+    def touch_ent(x, e, count_add=0):
+        if e["n"] not in x["episodes"]:
+            x["episodes"].append(e["n"])
+        if e["source"] and e["source"] not in x["sources"]:
+            x["sources"].append(e["source"])
+        if e["t"] is not None:
+            x["first_t"] = e["t"] if x["first_t"] is None else min(x["first_t"], e["t"])
+        t1 = e["t1"] if e["t1"] is not None else e["t"]
+        if t1 is not None:
+            x["last_t"] = t1 if x["last_t"] is None else max(x["last_t"], t1)
+        if sev_rank.get(e["sev"], 2) < sev_rank.get(x["sev"], 2):
+            x["sev"] = e["sev"]
+        x["count"] += int(count_add or 0)
+
     for e in ep["all"]:
+        f = e["obj"]["f"]
+        steps = episodes.steps_of(e)
+        hosts = sorted({h for s in steps for h in s["hosts"]})
         mine = []
+        c = (res.get("windows") or {}).get(f.get("id")) if e["kind"] == "change" else None
+        drv_counts = {(v["typ"], str(v["value"]).lower()): v["inn"] for v in (c or {}).get("values") or []}
         for k, shown in sorted(e["ents"].items()):
             linkable, driver = k in e["linkable"], k in e["drivers"]
             mine.append(dict(_ent(k, shown), note=e["notes"].get(k, ""), driver=driver, linkable=linkable))
             if linkable or driver:              # the signal: what links or drives, never a steady value
-                x = ents.setdefault(k, {"typ": k[0], "value": shown, "key": False, "episodes": [], "drivers": []})
-                x["episodes"].append(e["n"])
-                if driver:
+                x = ents.setdefault(k, {
+                    "typ": k[0], "kind": k[0], "value": shown, "key": False,
+                    "episodes": [], "drivers": [], "sources": [], "first_t": None, "last_t": None,
+                    "sev": "low", "count": 0,
+                })
+                touch_ent(x, e, drv_counts.get(k, f.get("count", 1)))
+                if driver and e["n"] not in x["drivers"]:
                     x["drivers"].append(e["n"])
-        for s in episodes.steps_of(e):          # the key entities' episodes: the value its detections are on
-            f = s["f"]
-            for v in [f.get("value"), *(f.get("accounts") or ())]:
+        ep_keys = []
+        for s in steps:                         # the key entities' episodes: the value its detections are on
+            sf = s["f"]
+            for v in [sf.get("value"), *(sf.get("accounts") or ())]:
                 for k in keys_named(v, low_keys):
                     x = ents[("key", k)]
-                    if e["n"] not in x["episodes"]:
-                        x["episodes"].append(e["n"])
+                    touch_ent(x, e, sf.get("count", 1))
+                    if x["value"] not in ep_keys:
+                        ep_keys.append(x["value"])
         if e["kind"] == "change":
             for k in keys:
                 x = ents[("key", k.lower())]
-                if k.lower() in str(e["obj"]["f"].get("value") or "").lower() and e["n"] not in x["episodes"]:
-                    x["episodes"].append(e["n"])
+                if k.lower() in str(f.get("value") or "").lower():
+                    touch_ent(x, e, f.get("count", 1))
+                    if x["value"] not in ep_keys:
+                        ep_keys.append(x["value"])
         lk = e["link"]
+        amount = inc._ep_amount(e)
+        why = (f"{e['what']}; {inc._context_detail(f)}" if e["kind"] == "change" else str(f.get("criterion") or "")).rstrip("; ")
+        # raw masked events behind this episode's detections
+        raw_events = []
+        seen_ev = set()
+        for s in steps:
+            for t, h, raw in s["events"]:
+                ev_key = (t, h, raw)
+                if ev_key not in seen_ev:
+                    seen_ev.add(ev_key)
+                    raw_events.append([t, h or "", raw])
+        raw_events.sort(key=lambda r: (r[0] is None, r[0] or 0))
         out_eps.append({
             "id": e["n"], "key": episode_key(e), "t": e["t"], "t1": e["t1"], "source": e["source"],
-            "kind": e["kind"], "what": e["what"], "sev": e["sev"], "state": e["state"], "cats": e["cats"],
-            "group": group.get(id(e)), "creds": [r["n"] for r in e["creds"]],
-            "detections": list(dict.fromkeys(s["f"]["title"] for s in episodes.steps_of(e))),
+            "kind": e["kind"], "what": e["what"], "headline": _ep_headline(e, res),
+            "summary": _ep_summary(e, res, amount), "amount": amount, "count": int(f.get("count") or 0),
+            "sev": e["sev"], "state": e["state"], "cats": e["cats"], "group": group.get(id(e)),
+            "hosts": hosts, "why": why, "roles": story.roles_text(e),
+            "creds": [r["n"] for r in e["creds"]],
+            "detections": list(dict.fromkeys(s["f"]["title"] for s in steps)),
+            "det_items": _structured_detections(e),
+            "drivers": [
+                {"typ": v["typ"], "value": v["value"], "inn": int(v["inn"]), "out": int(v["out"]),
+                 "out_hours": int(v["out_hours"]), "new": bool(v["new"])}
+                for v in ((c or {}).get("drivers") or [])
+            ],
+            "others_text": inc.others_text(c) if e["kind"] == "change" else "",
+            "logons_in": inc._logons_in(res, f) if e["kind"] == "change" else "",
+            "kinds": _structured_kinds(e),
+            "events": raw_events,
             "ents": mine,
+            "key_entities": ep_keys,
             "link": {"to": lk["to"]["n"], "via": _ent(lk["via"][0], lk["to"]["ents"][lk["via"][0]])} if lk else None,
             "also": [{"to": a["to"]["n"], "via": _ent(a["via"][0], a["to"]["ents"][a["via"][0]])} for a in e["also"]],
+            "confirms": [{"to": o["n"], "source": o["source"], "via": _ent(k, o["ents"][k])}
+                         for o, k in inc._confirms(e)],
         })
         if lk:
             links.append({"from": lk["to"]["n"], "to": e["n"], "kind": "link",
@@ -104,24 +524,106 @@ def snapshot(res, model):
         for o, k in e["corr"]:                  # each pair once, the earlier first
             if order[o["n"]] > order[e["n"]]:
                 links.append({"from": e["n"], "to": o["n"], "kind": "corr", "via": _ent(k, e["ents"][k])})
-    return {"version": VERSION, "keys": keys, "period": list((res.get("period") or [None, None])[:2]),
-            "series": {s: [[int(t), int(n)] for t, n in v] for s, v in (res.get("series") or {}).items()},
-            "episodes": out_eps, "links": links,
-            "entities": sorted(ents.values(), key=lambda x: (not x["key"], x["typ"], str(x["value"]).lower()))}
+
+    # Masked credential nodes for Maltego canvas & episode chips (NO clear-text values!)
+    cred_nodes = []
+    for r in model.get("creds") or []:
+        acc = (r.get("account") or "").strip()
+        label = f"{r['n']} · {acc}" if acc else f"{r['n']} · {r['verdict']}"
+        cred_nodes.append({
+            "ref": r["n"],
+            "label": label,
+            "verdict": r["verdict"],
+            "why": r["why"],
+            "shape": r["shape"],
+            "account": acc or "not named",
+            "channels": [inc._DISCLOSED_CELL[ch] for ch in r["channels"]],
+            "sources": list(r["sources"]),
+            "hosts": sorted(r["hosts"]),
+            "t0": r["t0"],
+            "t1": r["t1"],
+            "events": int(r["events"]),
+            "episodes": list(dict.fromkeys(str(s["n"]) for s in r["steps"] if "n" in s)),
+        })
+
+    # Structured logons
+    lg = res.get("logons") or {}
+    an = lg.get("analysis") or {}
+    ok_logons = int((an.get("totals") or {}).get("success", 0))
+    total_logons = int(an.get("logons") or 0)
+    locked_accounts = sorted({a["account"] for a in (an.get("accounts") or []) if a.get("locked")})
+    logon_rows = [
+        {
+            "account": a, "host": h, "ok": int(ok), "bad": int(bad), "locked": int(lk),
+            "via": via, "os_users": osu, "codes": codes, "after_lock": lock,
+            "sources": src, "t0": t0, "t1": t1,
+        }
+        for a, h, ok, bad, lk, via, osu, codes, lock, src, t0, t1 in (lg.get("rows") or [])
+    ]
+
+    read_sources = sorted(inc._sources_read(res, model))
+    unpulled = sorted(inc._unpulled(res, model))
+    clear_creds_count = sum(1 for r in model.get("creds") or [] if r["verdict"] == cr.CLEAR)
+
+    kpis = {
+        "keys": keys,
+        "period": list((res.get("period") or [None, None])[:2]),
+        "sources_read": len(read_sources),
+        "sources_unpulled": len(unpulled),
+        "unpulled": unpulled,
+        "episodes_total": len(ep["all"]),
+        "episodes_signal": sum(1 for e in ep["all"] if e["state"] != "base"),
+        "episodes_baseline": len(ep["baseline"]),
+        "scenario_count": len(ep["groups"][0]) if ep["groups"] else 0,
+        "other_groups_count": max(0, len(ep["groups"]) - 1),
+        "unlinked_count": len(ep["unlinked"]),
+        "high_sev_count": sum(1 for e in ep["all"] if e["sev"] == "high" and e["state"] != "base"),
+        "clear_creds_count": clear_creds_count,
+        "creds_total": len(model.get("creds") or []),
+        "logons_total": total_logons,
+        "logons_ok": ok_logons,
+        "logons_fail": max(0, total_logons - ok_logons),
+        "logons_locked": locked_accounts,
+    }
+
+    return {
+        "version": VERSION,
+        "title": str(title or "Incident report"),
+        "keys": keys,
+        "period": list((res.get("period") or [None, None])[:2]),
+        "series": {s: [[int(t), int(n)] for t, n in v] for s, v in (res.get("series") or {}).items()},
+        "kpis": kpis,
+        "how_it_started": inc.how_it_started(ep),
+        "answers": _structured_answers(res, model, ep),
+        "episodes": out_eps,
+        "links": links,
+        "entities": sorted(ents.values(), key=lambda x: (not x["key"], x["typ"], str(x["value"]).lower())),
+        "cred_nodes": cred_nodes,
+        "logons": {
+            "summary": inc.logon_line(lg, model["steps"]) if (lg and total_logons) else "",
+            "rows": logon_rows,
+        },
+        "indicators": _all_indicators(res, model, ep),
+        "actions": _structured_actions(model),
+        "scope": [{"label": k, "text": v} for k, v in inc.scope(res, model)],
+    }
 
 
-def save(ed, res, model, report_html=None):
-    """Keep the snapshot of this analysis in the investigation's store, every text through the report's masks, and
-    the report's body (report_html, as written to the report file) for the workspace's live report."""
+def save(ed, res, model, report_html=None, title=None):
+    """Keep the snapshot of this analysis in the investigation's store, every text through the report's masks
+    (no clear-text credentials), the dedicated Credentials found table, and the report's body."""
     from voyager import cred_seeds
-    from voyager.analyzers.incident import mask
+    from voyager.analyzers.incident import _hider, mask
     cmask = cred_seeds.masker(model.get("cred_seeds"), ed)
-    snap = cred_seeds.mask_data(snapshot(res, model), lambda s: cmask(mask(s)))
+    hide = _hider(model.get("steps") or [])
+    snap = cred_seeds.mask_data(snapshot(res, model, title=title), lambda s: hide(cmask(mask(s))))
     snap["written"] = time.time()
+    creds_clear = creds_payload(model)
     con = _connect(ed, create=True)
     try:
         with con:
             con.execute("INSERT OR REPLACE INTO ws_snapshot VALUES ('snapshot', ?)", (json.dumps(snap),))
+            con.execute("INSERT OR REPLACE INTO ws_snapshot VALUES ('creds_clear', ?)", (json.dumps(creds_clear),))
             if report_html is not None:
                 con.execute("INSERT OR REPLACE INTO ws_snapshot VALUES ('report_html', ?)", (report_html,))
     finally:
@@ -146,6 +648,20 @@ def read(ed):
     for e in snap["episodes"]:
         e["marked"] = e["key"] in marked
     return snap
+
+
+def read_creds(ed):
+    """The verifiable Credentials found rows (clear values only here); [] for older pre-v2 stores."""
+    if not Path(ed).is_dir():
+        return []
+    con = _connect(ed)
+    if con is None:
+        return []
+    try:
+        row = con.execute("SELECT v FROM ws_snapshot WHERE k = 'creds_clear'").fetchone()
+    finally:
+        con.close()
+    return json.loads(row[0]) if row else []
 
 
 def read_report(ed):

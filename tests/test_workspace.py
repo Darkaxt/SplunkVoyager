@@ -99,6 +99,30 @@ class StoreTest(unittest.TestCase):
 
     def test_no_credential_value_in_the_store(self):
         self.assertNotIn(SECRET, json.dumps(self.snap))
+        creds = workspace.read_creds(self.ed)
+        self.assertTrue(any(SECRET in c["value"] for c in creds))
+
+    def test_v2_structured_report_and_maltego_metadata(self):
+        self.assertEqual(self.snap["version"], 2)
+        self.assertIn("kpis", self.snap)
+        self.assertIn("answers", self.snap)
+        self.assertIn("indicators", self.snap)
+        self.assertIn("actions", self.snap)
+        self.assertIn("cred_nodes", self.snap)
+        self.assertTrue(all("headline" in e and "summary" in e for e in self.snap["episodes"]))
+        # Change-episode drivers appear in indicators as well as detections
+        ind_vals = {v for r in self.snap["indicators"] for v in r["values"]}
+        self.assertIn(DRV, ind_vals)
+        # Key entity carries an inferred Maltego icon kind
+        key_ent = next(e for e in self.snap["entities"] if e["key"])
+        self.assertEqual(key_ent["kind"], "ip")
+        # infer_type classifies common analyst entity types cleanly
+        self.assertEqual(workspace.infer_type("198.51.100.77"), "ip")
+        self.assertEqual(workspace.infer_type("jdoe@example.com"), "email")
+        self.assertEqual(workspace.infer_type("https://portal.example/x"), "url")
+        self.assertEqual(workspace.infer_type("evil.example"), "domain")
+        self.assertEqual(workspace.infer_type("app-02"), "host")
+        self.assertEqual(workspace.infer_type("jdoe"), "account")
 
     def test_a_mark_as_baseline_is_kept_across_analyses_and_reversible(self):
         key = self.eps["E10"]["key"]
@@ -206,17 +230,20 @@ class RouteTest(unittest.TestCase):
         self.assertIn('data-ep="E4"', got["html"])
         self.assertIn("div.card", got["css"])
         self.assertNotIn(SECRET, got["html"][:got["html"].index("<h2>Credentials found</h2>")])
+        self.assertTrue(any(SECRET in c["value"] for c in got["creds"]))
 
     def test_the_workspace_page_has_its_three_panes(self):
         r = self.client().get("/investigations/case/workspace")
         self.assertEqual(r.status_code, 200)
         page = r.get_data(as_text=True)
-        for pane in ('id="ws-canvas"', 'id="ws-report"', 'id="ws-timeline"', "js/workspace.js", "css/workspace.css"):
+        for pane in ('id="ws-canvas"', 'id="ws-palette"', 'id="ws-report"', 'id="ws-timeline"',
+                     "js/workspace.js", "css/workspace.css"):
             self.assertIn(pane, page)
         self.assertEqual(self.client().get("/investigations/nosuch/workspace").status_code, 404)
 
     def test_the_export_is_one_self_contained_report_with_the_marks(self):
-        """R12: one HTML file holding its style, script and data, nothing fetched: it opens offline."""
+        """R12: one HTML file holding the interactive Maltego workspace, timeline, focused report and marks,
+        nothing fetched: it opens offline and never uses unsafe HTML sinks."""
         got = self.client().get("/api/inv/case/workspace").get_json()
         e10 = next(e for e in got["episodes"] if e["id"] == "E10")
         self.client().post("/api/inv/case/workspace/baseline", json={"key": e10["key"], "on": True})
@@ -229,12 +256,29 @@ class RouteTest(unittest.TestCase):
         self.assertTrue(r.headers["Content-Disposition"].rstrip('"').endswith(".html"))
         page = r.get_data(as_text=True)
         self.assertTrue(page.startswith("<!DOCTYPE html>"))
-        for part in ("<style>", "<script>", 'data-ep="E4"', 'class="tl-box"', "ws-marked"):
+        for part in ("<style>", "<script>", 'id="ws-canvas"', 'id="ws-report"', 'id="ws-timeline"',
+                     'id="ws-snap"', 'id="ws-creds"', 'id="ws-marks"', '"offline": true', "@media print"):
             self.assertIn(part, page)
-        self.assertIn('"E10"', page[page.index('id="ws-marks"'):])
+        self.assertIn('"E10"', page[page.index('id="ws-marks"'):page.index('id="ws-snap"')])
+        # Secret appears ONLY in ws-creds, NEVER in ws-snap
+        snap_block = page[page.index('id="ws-snap"'):page.index('id="ws-creds"')]
+        creds_block = page[page.index('id="ws-creds"'):]
+        self.assertNotIn(SECRET, snap_block)
+        self.assertIn(SECRET, creds_block)
+        for bad in ("inner" + "HTML", "outer" + "HTML", "insertAdjacent" + "HTML", "document." + "write"):
+            self.assertNotIn(bad, page)
         for remote in ('src="http', "src='http", "<link", "@import", "url(http"):
             self.assertNotIn(remote, page)
         self.assertEqual(self.client().get("/api/inv/nosuch/workspace/export").status_code, 404)
+
+    def test_export_escapes_hostile_xss_strings(self):
+        from voyager.analyzers import incident
+        hostile = '</script><script>alert(1)</script><img src=x onerror=alert(1)>'
+        snap = dict(self.client().get("/api/inv/case/workspace").get_json(), title=hostile)
+        page = incident.export_page(hostile, "", [], snap=snap, creds=[{"ref": "K1", "value": hostile}])
+        self.assertNotIn(hostile, page)
+        self.assertIn("&lt;/script&gt;", page)
+        self.assertIn("\\u003c/script\\u003e", page)
 
     def test_the_workbook_is_exported_beside_it(self):
         r = self.client().get("/api/inv/case/workspace/export?what=workbook")

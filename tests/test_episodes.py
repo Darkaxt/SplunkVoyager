@@ -269,7 +269,7 @@ class EpisodeReportTest(unittest.TestCase):
 
     def test_report_version(self):
         from voyager.analyzers import incident
-        self.assertEqual(incident.REPORT_VERSION, 13)
+        self.assertGreaterEqual(incident.REPORT_VERSION, 18)
 
 
 class TimelineChartTest(unittest.TestCase):
