@@ -82,6 +82,19 @@ def dismiss(ed, values):
     p.write_text(json.dumps(tags), encoding="utf-8")
 
 
+def undismiss(ed, values):
+    """Allow these values to be searched again (e.g. cleared without blacklisting or manually re-mapped)."""
+    if not values:
+        return
+    p = Path(ed).parent / UNMAPPED
+    if not p.is_file():
+        return
+    cur = unmapped(ed)
+    nxt = cur - {tag(v) for v in values}
+    if nxt != cur:
+        p.write_text(json.dumps(sorted(nxt)), encoding="utf-8")
+
+
 def found(ed):
     """The report's rows (ref, value, verdict, shape), [] before the first report."""
     rows = _read(Path(ed) / FOUND, [])

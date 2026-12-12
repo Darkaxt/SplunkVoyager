@@ -1777,6 +1777,45 @@
     }
   }
 
+  async function removeEntityFromInvestigation(value) {
+    if (OFFLINE || !SLUG) return;
+    const v = String(value || "").trim();
+    if (!v) return;
+    const url = "/api/inv/" + encodeURIComponent(SLUG) + "/entities";
+    try {
+      const r1 = await fetch(url, {
+        method: "DELETE",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ values: [v] }),
+      });
+      const d1 = await r1.json();
+      if (r1.status === 409 && d1 && d1.confirm) {
+        const vc = window.Voyager && window.Voyager.vConfirm;
+        if (!vc) { setStatus(d1.message || "Confirmation dialog unavailable", false); return; }
+        const res = await vc(d1.confirm);
+        if (!res) return;
+        const extra = (res && typeof res === "object") ? res : {};
+        const tok = (res && typeof res === "object") ? res.confirm : res;
+        const payload = { values: [v], ...extra, confirm: d1.confirm.type ? tok : d1.confirm.token };
+        const r2 = await fetch(url, {
+          method: "DELETE",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        const d2 = await r2.json();
+        if (!r2.ok) { setStatus(d2.message || "Could not remove entity", false); return; }
+        setStatus((payload.blacklist ? "Cleared & blacklisted " : "Cleared ") + v + "…", true);
+        startPolling();
+        return;
+      }
+      if (!r1.ok) { setStatus((d1 && d1.message) || "Could not remove entity", false); return; }
+      setStatus("Removed " + v + "…", true);
+      startPolling();
+    } catch (e) {
+      setStatus("Request failed: " + e.message, false);
+    }
+  }
+
   async function toggleBaselineMark(ep) {
     if (!ep) return;
     const next = !ep.marked;
@@ -1826,6 +1865,9 @@
     }
     if (!OFFLINE && (n.layer === "entity" || n.layer === "key")) {
       addBtn("⚡ Search & Expand in Splunk", () => expandEntityInSplunk(n.data.value || n.label));
+      if (n.layer === "key") {
+        addBtn("✕ Remove from investigation…", () => removeEntityFromInvestigation(n.data.value || n.label));
+      }
       sep();
     }
     if (n.layer === "episode") {
@@ -2356,6 +2398,9 @@
     const actions = el("div", { class: "ins-actions" });
     if (!OFFLINE && (n.layer === "entity" || n.layer === "key")) {
       actions.appendChild(el("button", { class: "primary", text: "⚡ Expand in Splunk", onclick: () => expandEntityInSplunk(n.data.value || n.label) }));
+      if (n.layer === "key") {
+        actions.appendChild(el("button", { text: "✕ Remove…", onclick: () => removeEntityFromInvestigation(n.data.value || n.label) }));
+      }
     }
     actions.appendChild(el("button", {
       text: S.focusMode === 1 ? "✕ Unfocus" : "◎ 1-hop",

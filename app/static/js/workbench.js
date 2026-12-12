@@ -20,7 +20,9 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
       if (e.status !== 409 || !e.data || !e.data.confirm) throw e;
       const c = e.data.confirm, r = await vConfirm(c);
       if (!r) return null;
-      return api(url, {...body, confirm: c.type ? r : c.token}, method);
+      const extra = (r && typeof r === 'object') ? r : {};
+      const tok = (r && typeof r === 'object') ? r.confirm : r;
+      return api(url, {...body, ...extra, confirm: c.type ? tok : c.token}, method);
     }
   }
   // One notice line at the top of the page instead of alert(): errors of actions, and the connection state.

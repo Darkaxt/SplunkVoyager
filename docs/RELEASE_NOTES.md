@@ -1,5 +1,12 @@
 # Release notes
 
+## Release 18.2 (2026-12-12): ask whether to Clear only or Clear & Blacklist when removing entities
+
+- **Clear only vs. Clear and blacklist prompt:** Deleting any mapped entity (from **`MAPPED SO FAR`** on the investigation page, **`Delete all`**, or right-clicking / inspecting a mapped Key Entity on the Maltego workspace) now asks whether you want to:
+  - **Clear only:** Remove its Splunk results now without blacklisting it (skipping immediate re-collection during the delete job, while still allowing it to be collected again later), or
+  - **Clear and blacklist:** Remove its Splunk results and add it to the investigation's blacklist (`credentials_unmapped.json`) so auto-collection never adds it again — including for manually mapped passwords.
+- **Smart default & manual override:** The dialog defaults to **Clear and blacklist** when removing auto-collected credentials and **Clear only** for ordinary entities. Explicitly re-searching a previously blacklisted value via **Search and map** / **`⚡ Expand`** automatically removes it from the blacklist.
+
 ## Release 18.1 (2026-12-12): remove K## placeholders from graph & add dedicated Credentials tab
 
 - **No `K##` references on the graph:** Removed all abstract `K##` credential placeholder nodes and `(K#)` suffixes from graph links (`workspace.py` & `workspace.js`). When a leaked password is mapped as a key entity, the hard violet identity link connects `Account ══[🔑 password]══▶ <password>` directly; unmapped clear credentials with a named user link `Host ──[Credential in clear]──▶ Account` without cluttering the canvas with `K##` labels.

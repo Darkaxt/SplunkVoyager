@@ -258,10 +258,44 @@ class WorkbenchTest(unittest.TestCase):
         asked = self.wb.impact("case", "delete_entities", values=[CLEAR])
         self.assertIsNotNone(asked)
         self.assertIn(CLEAR, json.dumps(asked))
+        # Confirm dialog asks the user whether to clear only or also blacklist (defaulting True for auto-collected creds)
+        self.assertEqual(asked["choice"]["key"], "blacklist")
+        self.assertTrue(asked["choice"]["default"])
+        self.assertEqual([o["value"] for o in asked["choice"]["options"]], [False, True])
+        # Ordinary entity defaults to Clear only (blacklist=False)
+        asked_ip = self.wb.impact("case", "delete_entities", values=["203.0.113.9"])
+        self.assertFalse(asked_ip["choice"]["default"])
         self.wb.delete_entities("case", [CLEAR])
         case = json.loads((self.ed / "case.json").read_text())
         self.assertEqual([s["value"] for s in case["seeds"]], ["203.0.113.9"])
         self.assertEqual(cred_seeds.pending(self.ed), [])           # unmapped: not searched again
+
+    def test_delete_clear_only_vs_blacklist(self):
+        from voyager import cred_seeds
+        # 1. Clear only (blacklist=False): clears the seed without blacklisting it and skips immediate cred re-pull
+        jid = self.wb.delete_entities("case", [CLEAR], blacklist=False)
+        self.assertIsNotNone(jid)
+        self.assertEqual(self.steps(jid)[-1]["name"], "Incident report")
+        self.assertNotIn(cred_seeds.tag(CLEAR), cred_seeds.unmapped(self.ed))
+        self.assertEqual(cred_seeds.pending(self.ed), [CLEAR])      # still eligible to be collected again later
+
+        # 2. Blacklist=True on a manually-added seed (kind != "credential"): still blacklists it
+        jpath = self.d / "jobs" / jid / "job.json"
+        jdata = json.loads(jpath.read_text(encoding="utf-8"))
+        jdata["status"] = "done"
+        jpath.write_text(json.dumps(jdata), encoding="utf-8")
+        write(self.ed / "case.json", {"seeds": [
+            {"value": "203.0.113.9", "slug": "01_ip"},
+            {"value": CLEAR, "slug": "02_manual"},
+        ]})
+        self.wb.delete_entities("case", [CLEAR], blacklist=True)
+        self.assertIn(cred_seeds.tag(CLEAR), cred_seeds.unmapped(self.ed))
+        self.assertEqual(cred_seeds.pending(self.ed), [])           # blacklisted: never auto-collected again
+
+        # 3. undismiss() clears the blacklist (called automatically when manually re-mapping)
+        cred_seeds.undismiss(self.ed, [CLEAR])
+        self.assertNotIn(cred_seeds.tag(CLEAR), cred_seeds.unmapped(self.ed))
+        self.assertEqual(cred_seeds.pending(self.ed), [CLEAR])
 
     def test_opening_queues_a_pending_search_once(self):
         from voyager.analyzers import incident

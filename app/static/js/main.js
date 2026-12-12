@@ -25,26 +25,62 @@ dialog.vconfirm input { width:100%; box-sizing:border-box; background:#111214; b
 dialog.vconfirm .vc-a { flex:none; display:flex; justify-content:flex-end; gap:8px; padding:12px 20px 16px; }
 dialog.vconfirm button { border-radius:5px; padding:6px 14px; font-size:13px; cursor:pointer; border:1px solid #3a3d44; background:#2a2c31; color:#e6edf3; }
 dialog.vconfirm button.vc-ok { background:#8e2b26; border-color:#b8433c; color:#fff; font-weight:600; }
-dialog.vconfirm button.vc-ok:disabled { opacity:.4; cursor:not-allowed; }`;
+dialog.vconfirm button.vc-ok:disabled { opacity:.4; cursor:not-allowed; }
+dialog.vconfirm .vc-choice { display:flex; flex-direction:column; gap:6px; margin:10px 0 4px; }
+dialog.vconfirm label.vc-opt { display:flex; align-items:flex-start; gap:8px; margin:0; padding:8px 10px; border:1px solid #3a3d44; border-radius:6px; background:#14161a; cursor:pointer; color:#e6edf3; }
+dialog.vconfirm label.vc-opt:hover { border-color:#5b6270; }
+dialog.vconfirm label.vc-opt:has(input:checked) { border-color:#b8433c; background:#24191a; }
+dialog.vconfirm label.vc-opt input[type=radio] { width:auto; margin:3px 0 0; accent-color:#d9534f; flex:none; }
+dialog.vconfirm .vc-opt-title { font-weight:600; font-size:13px; color:#e6edf3; }
+dialog.vconfirm .vc-opt-detail { font-size:12px; color:#9aa4b2; margin-top:2px; line-height:1.4; }`;
         document.head.appendChild(st);
     }
     const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
+    const ch = o.choice && Array.isArray(o.choice.options) && o.choice.options.length ? o.choice : null;
+    const choiceHtml = ch ? `<div class="vc-choice">${ch.options.map((opt, idx) => {
+        const chk = opt.value === ch.default || (ch.default === undefined && idx === 0);
+        return `<label class="vc-opt"><input type="radio" name="vc-choice" value="${idx}"${chk ? ' checked' : ''}>`
+            + `<div><div class="vc-opt-title">${esc(opt.label)}</div>`
+            + (opt.detail ? `<div class="vc-opt-detail">${esc(opt.detail)}</div>` : '')
+            + `</div></label>`;
+    }).join('')}</div>` : '';
     const dlg = document.createElement('dialog');
     dlg.className = 'vconfirm';
     dlg.innerHTML = `<div class="vc-b"><h3>${esc(o.title || 'Are you sure?')}</h3>
         ${(o.lines || []).length ? `<ul>${o.lines.map(l => `<li>${esc(l)}</li>`).join('')}</ul>` : ''}
+        ${choiceHtml}
         ${o.type ? `<label>Type <b>${esc(o.type)}</b> to confirm</label><input type="text" autocomplete="off" spellcheck="false">` : ''}</div>
       <div class="vc-a"><button type="button" class="vc-no">Cancel</button><button type="button" class="vc-ok">${esc(o.label || 'Confirm')}</button></div>`;
     document.body.appendChild(dlg);
-    const ok = dlg.querySelector('.vc-ok'), no = dlg.querySelector('.vc-no'), inp = dlg.querySelector('input');
+    const ok = dlg.querySelector('.vc-ok'), no = dlg.querySelector('.vc-no'), inp = dlg.querySelector('input[type="text"]');
+    const radios = ch ? Array.from(dlg.querySelectorAll('input[type="radio"]')) : [];
+    const selectedOpt = () => {
+        if (!ch) return null;
+        const checked = radios.find(r => r.checked) || radios[0];
+        return ch.options[Number(checked ? checked.value : 0)] || ch.options[0];
+    };
+    if (ch) {
+        const syncBtn = () => {
+            const opt = selectedOpt();
+            if (opt && opt.button) ok.textContent = opt.button;
+        };
+        radios.forEach(r => r.addEventListener('change', syncBtn));
+        syncBtn();
+    }
+    const resultVal = () => {
+        const base = inp ? inp.value : true;
+        if (!ch) return base;
+        const opt = selectedOpt();
+        return {confirm: base, [ch.key]: opt ? opt.value : ch.default};
+    };
     return new Promise(resolve => {
         const done = v => { dlg.close(); dlg.remove(); resolve(v); };
         if (inp) {
             ok.disabled = true;
             inp.addEventListener('input', () => { ok.disabled = inp.value !== o.type; });
-            inp.addEventListener('keydown', e => { if (e.key === 'Enter' && !ok.disabled) done(inp.value); });
+            inp.addEventListener('keydown', e => { if (e.key === 'Enter' && !ok.disabled) done(resultVal()); });
         }
-        ok.onclick = () => done(inp ? inp.value : true);
+        ok.onclick = () => done(resultVal());
         no.onclick = () => done(false);
         dlg.addEventListener('cancel', e => { e.preventDefault(); done(false); });
         dlg.addEventListener('click', e => { if (e.target === dlg) done(false); });

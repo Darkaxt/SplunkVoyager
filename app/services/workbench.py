@@ -535,8 +535,21 @@ def impact(slug, action, jid=None, values=None, earliest=None, latest=None):
         lines.append("Getting them back means searching Splunk again. This cannot be undone.")
         if values is not None:
             lines.append("The values: " + ", ".join(s["value"] for s in gone))
+        has_auto = any(s.get("kind") == "credential" or s.get("expanded") for s in gone)
         return {"title": f"Remove {len(gone)} mapped value(s) and their results?", "type": "delete", "token": "delete",
-                "label": "Remove", "lines": lines}
+                "label": "Clear & Blacklist" if has_auto else "Clear", "lines": lines,
+                "choice": {
+                    "key": "blacklist",
+                    "default": bool(has_auto),
+                    "options": [
+                        {"value": False, "label": "Clear only",
+                         "detail": "Remove the mapped results now; the value can still be collected again later.",
+                         "button": "Clear"},
+                        {"value": True, "label": "Clear and blacklist",
+                         "detail": "Remove the mapped results and never auto-collect it again in this investigation.",
+                         "button": "Clear & Blacklist"},
+                    ],
+                }}
     if action == "reset_range":
         earliest, latest = earliest or inv.get("earliest"), latest or inv.get("latest") or "now"
         ed = d / "entities"
@@ -1117,6 +1130,8 @@ def start_entities(slug, values, earliest=None, latest=None, include="", max_eve
     earliest, latest = earliest or inv["earliest"], latest or inv.get("latest") or "now"
     ed = d / "entities"
     ed.mkdir(parents=True, exist_ok=True)
+    from voyager import cred_seeds
+    cred_seeds.undismiss(ed, values)
     common = _common_export_args(d)
     # all the values in one search (and one raw pull per index/sourcetype), each event tagged in Splunk with
     # the values it matches and stored once
@@ -1469,17 +1484,26 @@ def _entities_busy(d):
             and job_status(d, j.name, tail=0)["status"] in ("running", "waiting", "queued")]
 
 
-def delete_entities(slug, values=None, include_creds=True):
+def delete_entities(slug, values=None, include_creds=True, blacklist=None):
     """Remove mapped values with their search results (all of them when values is None). The graph and the auth
-    report are removed too (they describe the values that were there); the graph is rebuilt when values remain."""
+    report are removed too (they describe the values that were there); the graph is rebuilt when values remain.
+    blacklist=True blacklists every removed value so auto-collection never re-adds it; blacklist=False clears
+    without blacklisting (and skips immediate auto-collection on this delete rebuild); blacklist=None keeps the
+    default behavior (dismissing auto-collected credential/expanded seeds)."""
     d = inv_dir(slug)
     if _entities_busy(d):
         raise RuntimeError("An entity job is running: stop it first.")
     ed = d / "entities"
     from voyager import cred_seeds
     case, gone, stay, dirs, _ = _entities_plan(d, None if values is None else set(values))
-    cred_seeds.dismiss(ed, [s["value"] for s in gone if s.get("kind") == "credential" or s.get("expanded")])
-    # (a password or an entity the report expanded to, Z3: not searched again)
+    if blacklist is True:
+        cred_seeds.dismiss(ed, [s["value"] for s in gone])
+    elif blacklist is False:
+        cred_seeds.undismiss(ed, [s["value"] for s in gone])
+        include_creds = False
+    else:
+        cred_seeds.dismiss(ed, [s["value"] for s in gone if s.get("kind") == "credential" or s.get("expanded")])
+    # (a password or an entity the report expanded to, Z3: not searched again unless cleared without blacklisting)
     if values is None:
         shutil.rmtree(ed, ignore_errors=True)
         return _report_job(d, include_creds=include_creds)
