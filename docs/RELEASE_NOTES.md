@@ -1,5 +1,11 @@
 # Release notes
 
+## Release 18.3 (2026-12-12): auto-resume incomplete entities in one combined URL-encoded Splunk search
+
+- **Automatic combined search for incomplete entities:** Opening an investigation when no entity job is running now automatically detects any `incomplete` mapped entities (whose Stage-1 search hasn't completed yet) and launches **one combined Splunk search** (`pivot_graph.py seeds --incomplete`) with full URL-encoding / form-encoding / double-encoding variant matching (`pivot_graph.variants`).
+- **Automatic merging of zero-progress groups:** `cmd_seeds()` now merges unfinished seeds sitting in separate zero-progress groups (same time range, up to 40 per group) into a single combined Splunk OR search instead of running N sequential searches, while preserving completed Stage-1 windows for groups that already made progress.
+- **One-click manual trigger & empty-input fallback:** Added a **`▶ Search N incomplete value(s) together`** button right inside **`MAPPED SO FAR`** whenever incomplete entities exist, and clicking **`Search and map`** with an empty text box now automatically searches all incomplete entities instead of failing with `"no values to map"`.
+
 ## Release 18.2 (2026-12-12): ask whether to Clear only or Clear & Blacklist when removing entities
 
 - **Clear only vs. Clear and blacklist prompt:** Deleting any mapped entity (from **`MAPPED SO FAR`** on the investigation page, **`Delete all`**, or right-clicking / inspecting a mapped Key Entity on the Maltego workspace) now asks whether you want to:

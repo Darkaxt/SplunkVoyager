@@ -329,6 +329,8 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
     }
     $('#em-clear').onclick = () => unmap(null, $('#em-clear'));
     $('#em-state').addEventListener('click', e => {
+      const r = e.target.closest('[data-resume-inc]');
+      if (r) { mapValues([], r); return; }
       const b = e.target.closest('[data-unmap]');
       if (b) unmap([b.dataset.unmap], b);
     });
@@ -498,7 +500,11 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
       const seedInfo = s => s.events != null
         ? (Number(s.events) === 0 ? '0 ev' : `${Number(s.events).toLocaleString()} ev · ${Number(s.sources || 0).toLocaleString()} src`)
         : (s.done ? '0 ev' : (s.status === 'searching' ? 'searching…' : 'incomplete'));
-      let h = e.seeds.length ? e.seeds.map(s => `<span class="pill mono" title="searched ${esc(s.earliest)} → ${esc(s.latest || 'now')} · ${esc(seedInfo(s))}${s.note ? ' · ' + esc(s.note) : ''}">${esc(s.value)}
+      const inc = e.seeds.filter(s => s.status === 'incomplete');
+      const incBar = inc.length
+        ? `<div class="actions" style="margin:0 0 8px"><button class="primary" data-resume-inc="1" title="Run one combined Splunk search (with URL-encoding variants) for all incomplete entities">▶ Search ${inc.length} incomplete value${inc.length === 1 ? '' : 's'} together</button></div>`
+        : '';
+      let h = e.seeds.length ? incBar + e.seeds.map(s => `<span class="pill mono" title="searched ${esc(s.earliest)} → ${esc(s.latest || 'now')} · ${esc(seedInfo(s))}${s.note ? ' · ' + esc(s.note) : ''}">${esc(s.value)}
         <span class="muted">${esc(seedInfo(s))} · ${esc(s.earliest)} → ${esc(s.latest || 'now')}</span>
         <button class="x" data-unmap="${esc(s.value)}" title="Remove this value and its Splunk results">×</button></span>`).join('') : '<div class="empty">Nothing yet.</div>';
       // O3: what the page opens is the toolbar's Report and Workbook (and each run's attack map)

@@ -211,6 +211,67 @@ class WebAppTest(unittest.TestCase):
             by_v2 = {s["value"]: s for s in inv2["entities"]["seeds"]}
             self.assertEqual(by_v2["b"]["status"], "searching")
 
+    def test_incomplete_seeds_auto_resume_and_combine_with_url_variants(self):
+        import argparse
+        from app.services import workbench as wb
+        from voyager import pivot_graph as pg
+        root = Path(self.tmp.name) / "invs_inc"
+        d = root / "inc-case"
+        ed = d / "entities"
+        (d / "jobs").mkdir(parents=True)
+        ed.mkdir(parents=True)
+        (d / "investigation.json").write_text(json.dumps({
+            "slug": "inc-case", "name": "Inc", "earliest": "-7d", "latest": "now", "version": 1,
+        }))
+        # Two incomplete seeds sitting in separate zero-progress groups
+        (ed / "case.json").write_text(json.dumps({
+            "seeds": [
+                {"value": "p@ss/w+1", "slug": "01_a", "earliest": "-7d", "latest": "now", "group": "g01_old", "gi": 0},
+                {"value": "user/admin", "slug": "02_b", "earliest": "-7d", "latest": "now", "group": "g02_old", "gi": 0},
+            ],
+            "groups": {
+                "g01_old": {"values": ["p@ss/w+1"], "earliest": "-7d", "latest": "now"},
+                "g02_old": {"values": ["user/admin"], "earliest": "-7d", "latest": "now"},
+            },
+        }))
+        inst = {"base": "https://splunk.example", "locale": "en-US"}
+        with unittest.mock.patch.object(wb, "INV_ROOT", root), \
+             unittest.mock.patch.object(wb, "_spawn", lambda jd: None), \
+             unittest.mock.patch.object(wb, "_instance", lambda _d: inst), \
+             unittest.mock.patch.object(wb, "_common_export_args", lambda _d: ["--base", inst["base"]]):
+            # 1. refresh_report automatically queues ONE combined --incomplete search job (once)
+            jid = wb.refresh_report("inc-case")
+            self.assertIsNotNone(jid)
+            job = json.loads((d / "jobs" / jid / "job.json").read_text(encoding="utf-8"))
+            self.assertIn("--incomplete", job["steps"][0]["argv"])
+            self.assertIsNone(wb.refresh_report("inc-case"))  # never double-queues
+            # 2. Clicking "Search and map" with empty values launches combined --incomplete search
+            job["status"] = "done"
+            (d / "jobs" / jid / "job.json").write_text(json.dumps(job), encoding="utf-8")
+            jid2 = wb.start_entities("inc-case", [])
+            job2 = json.loads((d / "jobs" / jid2 / "job.json").read_text(encoding="utf-8"))
+            self.assertIn("--incomplete", job2["steps"][0]["argv"])
+        # 3. cmd_seeds --incomplete merges both zero-progress groups into ONE combined group with URL-encoding variants
+        args = argparse.Namespace(
+            case=str(ed), iocs=[], incomplete=True, credentials=False,
+            earliest="-7d", latest="now", reset_range=False, no_variants=False,
+            max_events=500000, include=[], stage1_only=False, base_search=None,
+            chunk_stage1="1d", chunk_raw="6h", min_window_events=1000,
+            max_window_events=50000, gap_hours=2, max_jobs=2, app=None,
+            exporter=str(pg.EXPORTER), base=None, locale=None, db=None,
+            cookies=None, poll=None, dry_run=True,
+        )
+        pg.cmd_seeds(args)
+        case_after = json.loads((ed / "case.json").read_text(encoding="utf-8"))
+        self.assertEqual(len(case_after["groups"]), 1)
+        gids = {s["group"] for s in case_after["seeds"]}
+        self.assertEqual(len(gids), 1)
+        # URL-encoding variants recorded & generated for special characters
+        for s in case_after["seeds"]:
+            self.assertIn("url-encoded", s["variants"])
+        vs = {v for _, v in pg.variants("p@ss/w+1")}
+        self.assertIn("p%40ss%2Fw%2B1", vs)
+
     def test_several_instances(self):
         self.vs.SETTINGS_PATH.write_text(json.dumps({"splunk_base": "https://old.example.com", "splunk_locale": "en-GB"}))
         s = self.vs.load()                                   # single-URL settings convert to one instance

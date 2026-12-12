@@ -426,6 +426,25 @@ def _shown(sd):
     return sd["value"]
 
 
+def _group_has_progress(case_dir, gid):
+    """True if group gid already has completed Stage-1 windows, legacy parts, or raw pulls on disk."""
+    gdir = Path(case_dir) / "groups" / gid
+    if not gdir.is_dir():
+        return False
+    s1 = gdir / "stage1"
+    if (s1 / "manifest.json").is_file():
+        try:
+            m = json.loads((s1 / "manifest.json").read_text(encoding="utf-8"))
+            if any(w.get("state") == "done" for w in (m.get("windows") or [])):
+                return True
+        except (OSError, ValueError):
+            pass
+    if any(s1.glob("part-*.jsonl")) or (s1 / "export.zip").is_file():
+        return True
+    raw = gdir / "raw"
+    return raw.is_dir() and any(raw.iterdir())
+
+
 def cmd_seeds(args):
     """Several values: one stage-1 search and one raw pull per index/sourcetype for all of them, each event
     tagged in Splunk (searchmatch) with the values it matches, and stored once. With --credentials, the passwords
@@ -434,6 +453,11 @@ def cmd_seeds(args):
     case = case_load(args.case)
     vals = list(dict.fromkeys(v.strip() for v in args.iocs if v and v.strip()))
     creds = set()
+    if getattr(args, "incomplete", False):
+        for s in case["seeds"]:
+            v = (s.get("value") or "").strip()
+            if v and not s.get("done") and v not in vals:
+                vals.append(v)
     if getattr(args, "credentials", False):
         from voyager import cred_seeds
         creds = set(cred_seeds.pending(args.case))
@@ -470,7 +494,19 @@ def cmd_seeds(args):
             print(f"{name(v)!r}: already searched ({sd['earliest']} -> {sd['latest']}).")
             continue
         if sd and sd.get("group"):
-            resume.add(sd["group"])                    # searched with others, unfinished: resume that search
+            # If the unfinished group has zero Stage-1 progress on disk and no done members, detach so all
+            # incomplete seeds combine into ONE single Splunk OR search with full URL-encoding variants.
+            gid0 = sd["group"]
+            peers = [s for s in case["seeds"] if s.get("group") == gid0]
+            if not _group_has_progress(args.case, gid0) and not any(p.get("done") for p in peers):
+                for p in peers:
+                    p.pop("group", None)
+                    p.pop("gi", None)
+                (case.get("groups") or {}).pop(gid0, None)
+                shutil.rmtree(Path(args.case) / "groups" / gid0, ignore_errors=True)
+                new.append(sd)
+            else:
+                resume.add(gid0)                       # searched with others with progress: resume that search
         elif sd and (Path(args.case) / "seeds" / sd["slug"] / "stage1").is_dir():
             legacy.append(v)                           # started alone by an earlier version: resume it alone
         else:
@@ -483,7 +519,8 @@ def cmd_seeds(args):
                     sd.update(kind="credential", slug=f"{len(case['seeds']) + 1:02d}_{cred_seeds.tag(v)}")
                 case["seeds"].append(sd)
                 by_val[v] = sd
-            new.append(sd)
+            if sd not in new:
+                new.append(sd)
     groups = case.setdefault("groups", {})
     by_range = defaultdict(list)
     for sd in new:
@@ -491,7 +528,12 @@ def cmd_seeds(args):
     for (e, l), sds in by_range.items():
         for k in range(0, len(sds), GROUP_MAX):
             part = sds[k:k + GROUP_MAX]
-            gid = f"g{len(groups) + 1:02d}_" + hashlib.sha1("\n".join(s["value"] for s in part).encode()).hexdigest()[:8]
+            n_gid = len(groups) + 1
+            while True:
+                gid = f"g{n_gid:02d}_" + hashlib.sha1("\n".join(s["value"] for s in part).encode()).hexdigest()[:8]
+                if gid not in groups and not (Path(args.case) / "groups" / gid).exists():
+                    break
+                n_gid += 1
             groups[gid] = {"values": [s["value"] for s in part], "earliest": e, "latest": l,
                            "added": datetime.now().isoformat(timespec="seconds")}
             for i, sd in enumerate(part):
@@ -796,6 +838,8 @@ def main():
                                       "and tagged in Splunk with the values it matches (resumable)")
     ss.add_argument("case", help="case folder (created if missing)")
     ss.add_argument("iocs", nargs="*", help="IOCs to search for")
+    ss.add_argument("--incomplete", action="store_true",
+                    help="also search every unfinished seed already in case.json together in one combined search")
     ss.add_argument("--credentials", action="store_true",
                     help="also search the passwords the incident report found in clear (6 characters or more, not "
                          "mapped or unmapped yet), read from the case folder's credentials_found.json")

@@ -470,6 +470,21 @@ def _stage1_done(ed, s):
     return bool(ws) and all(w.get("state") == "done" for w in ws)
 
 
+def _incomplete_seeds(ed):
+    """Mapped values in case.json whose Stage-1 search has not completed yet (no done flag, no Stage-1 rows,
+    and no completed Stage-1 manifest)."""
+    case = _read(Path(ed) / "case.json", {"seeds": []})
+    seeds = case.get("seeds") or []
+    stats = _seed_stats(ed, seeds)
+    out = []
+    for s in seeds:
+        v = (s.get("value") or "").strip()
+        if not v or s.get("done") or v in stats or _stage1_done(ed, s):
+            continue
+        out.append(v)
+    return out
+
+
 def _page_seed(s, ed, stats=None, searching=False):
     """A mapped value as the page shows it: always its actual string entity so the analyst can see and drop
     exactly what is mapped, with its own stage-1 Splunk event/source counts and truthful status."""
@@ -1156,36 +1171,51 @@ def _with_creds(d, steps):
 
 
 def start_entities(slug, values, earliest=None, latest=None, include="", max_events=500000, title="",
-                   reset_range=False):
+                   reset_range=False, include_incomplete=False, extra_meta=None):
     d = inv_dir(slug)
     inv = _read(d / "investigation.json", {})
-    values = [v.strip() for v in values if v and v.strip()]
-    if not values:
-        raise ValueError("no values to map")
-    earliest, latest = earliest or inv["earliest"], latest or inv.get("latest") or "now"
+    values = [v.strip() for v in (values or ()) if v and v.strip()]
     ed = d / "entities"
     ed.mkdir(parents=True, exist_ok=True)
+    inc = _incomplete_seeds(ed) if (include_incomplete or not values) else []
+    if not values and not inc:
+        raise ValueError("no values to map")
+    if not values and inc:
+        include_incomplete = True
+    earliest, latest = earliest or inv["earliest"], latest or inv.get("latest") or "now"
     from voyager import cred_seeds
-    cred_seeds.undismiss(ed, values)
+    if values:
+        cred_seeds.undismiss(ed, values)
     common = _common_export_args(d)
     # all the values in one search (and one raw pull per index/sourcetype), each event tagged in Splunk with
-    # the values it matches and stored once
+    # the values it matches and stored once (with URL-encoding variants via pivot_graph.variants)
     argv = [PY, "-m", "voyager.pivot_graph", "seeds", str(ed), f"--earliest={earliest}", f"--latest={latest}",
             "--max-events", str(int(max_events))] + common
     if include.strip():
         argv += [f"--include={include.strip()}"]
     if reset_range:
         argv.append("--reset-range")   # a value already mapped with another range is searched again
+    if include_incomplete:
+        argv.append("--incomplete")
     # values come from the logs: after "--" a value such as "--base-search=... | delete" stays a value
-    argv += ["--", *values]
-    name = f"Search {values[0][:60]}" if len(values) == 1 else f"Search {len(values)} values together"
+    if values:
+        argv += ["--", *values]
+    if values:
+        name = f"Search {values[0][:60]}" if len(values) == 1 else f"Search {len(values)} values together"
+    else:
+        name = f"Search {len(inc)} incomplete value(s) together"
     steps = [{"name": name, "argv": argv,
               "progress": [str(ed / sub / "*" / "stage1" / "manifest.json") for sub in ("seeds", "groups")]
                           + [str(ed / sub / "*" / "raw" / "*" / "manifest.json") for sub in ("seeds", "groups")]}]
     steps = _with_creds(d, steps + [_report_step(d)])
-    title = title.strip() or ("Map " + ", ".join(values))[:100]
-    jid = _new_job(d, "entities", title, steps, lock="entities",
-                   meta={"values": values, "earliest": earliest, "latest": latest})
+    if not title.strip():
+        title = ("Map " + ", ".join(values))[:100] if values else f"Search {len(inc)} incomplete value(s)"
+    else:
+        title = title.strip()
+    meta = {"values": values, "earliest": earliest, "latest": latest}
+    if extra_meta:
+        meta.update(extra_meta)
+    jid = _new_job(d, "entities", title, steps, lock="entities", meta=meta)
     _spawn(d / "jobs" / jid)
     return jid
 
@@ -1600,18 +1630,32 @@ def refresh_report(slug, include_creds=True):
             return delete_entities(slug, [v for _, v in gone], include_creds=include_creds)
         # Y1: a password in clear not searched yet (a network run found it, or a search stopped) is searched once
         pend = sorted(cred_seeds.tag(v) for v in cred_seeds.pending_all(d / "entities")) if include_creds else []
-        if current and (not pend or _cred_step(d) is None):
-            return None
+        # Auto-resume any incomplete seeds in ONE combined Splunk search (with URL-encoding variants) once per set
+        inc = _incomplete_seeds(d / "entities") if (include_creds and _cred_step(d) is not None) else []
+        inc_tags = sorted(cred_seeds.tag(v) for v in inc)
         if _entities_busy(d):
             return None
         jobs = d / "jobs"
+        inc_tried = False
+        for jd in (sorted(p for p in jobs.iterdir() if p.is_dir()) if jobs.is_dir() else ()):
+            job = _read(jd / "job.json", {}) or {}
+            meta = job.get("meta") or {}
+            if inc_tags and meta.get("resume_incomplete") == inc_tags:
+                inc_tried = True
+            if job.get("lock") == "entities" and job.get("status") in ("queued", "running", "waiting") and \
+                    job_status(d, jd.name, tail=0)["status"] in ("queued", "running", "waiting"):
+                return None
+        if inc_tags and not inc_tried:
+            return start_entities(slug, [], include_incomplete=True,
+                                  title=f"Search {len(inc)} incomplete value(s)",
+                                  extra_meta={"resume_incomplete": inc_tags,
+                                              "report": incident.REPORT_VERSION, "creds": pend})
+        if current and (not pend or _cred_step(d) is None):
+            return None
         for jd in (sorted(p for p in jobs.iterdir() if p.is_dir()) if jobs.is_dir() else ()):
             job = _read(jd / "job.json", {}) or {}
             meta = job.get("meta") or {}
             if (current or meta.get("report") == incident.REPORT_VERSION) and meta.get("creds", []) == pend:
-                return None
-            if job.get("lock") == "entities" and job.get("status") in ("queued", "running", "waiting") and \
-                    job_status(d, jd.name, tail=0)["status"] in ("queued", "running", "waiting"):
                 return None
         return _report_job(d, meta={"report": incident.REPORT_VERSION, "creds": pend}, include_creds=include_creds)
 
