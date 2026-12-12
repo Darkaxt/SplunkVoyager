@@ -1469,7 +1469,7 @@ def _entities_busy(d):
             and job_status(d, j.name, tail=0)["status"] in ("running", "waiting", "queued")]
 
 
-def delete_entities(slug, values=None):
+def delete_entities(slug, values=None, include_creds=True):
     """Remove mapped values with their search results (all of them when values is None). The graph and the auth
     report are removed too (they describe the values that were there); the graph is rebuilt when values remain."""
     d = inv_dir(slug)
@@ -1482,7 +1482,7 @@ def delete_entities(slug, values=None):
     # (a password or an entity the report expanded to, Z3: not searched again)
     if values is None:
         shutil.rmtree(ed, ignore_errors=True)
-        return _report_job(d)
+        return _report_job(d, include_creds=include_creds)
     from voyager import mapper_store
     for p in dirs:
         shutil.rmtree(p, ignore_errors=True)
@@ -1494,7 +1494,7 @@ def delete_entities(slug, values=None):
     for f in entity_outputs():
         (ed / f).unlink(missing_ok=True)
     from voyager.analyzers import incident
-    return _report_job(d, meta={"report": incident.REPORT_VERSION})
+    return _report_job(d, meta={"report": incident.REPORT_VERSION}, include_creds=include_creds)
 
 
 def _report_job(d, meta=None, include_creds=True):
@@ -1538,7 +1538,7 @@ def refresh_report(slug, include_creds=True):
         # Release 14.2 / 16.0.1 / 17.1: unmap auto-added seeds no longer considered valid passwords (or dropped by a current report)
         gone = cred_seeds.auto_added(d / "entities", prune_stale=current)
         if gone and not _entities_busy(d):
-            return delete_entities(slug, [v for _, v in gone])
+            return delete_entities(slug, [v for _, v in gone], include_creds=include_creds)
         # Y1: a password in clear not searched yet (a network run found it, or a search stopped) is searched once
         pend = sorted(cred_seeds.tag(v) for v in cred_seeds.pending_all(d / "entities")) if include_creds else []
         if current and (not pend or _cred_step(d) is None):
@@ -1590,6 +1590,24 @@ def refresh_stale_reports(wait=True, stop_event=None, log=None):
                 if st not in ("queued", "running", "waiting"):
                     break
                 time.sleep(2)
+            # If the newly written current report dropped stale auto-added credential seeds, prune and rewrite immediately
+            if not (stop_event is not None and stop_event.is_set()):
+                try:
+                    jid2 = refresh_report(slug, include_creds=False)
+                except Exception:
+                    jid2 = None
+                if jid2:
+                    started.append((slug, jid2))
+                    if log:
+                        log(f"Background stale-seed prune + rewrite started for {slug}: {jid2}")
+                    while not (stop_event is not None and stop_event.is_set()):
+                        try:
+                            st = job_status(p, jid2, tail=0)["status"]
+                        except Exception:
+                            break
+                        if st not in ("queued", "running", "waiting"):
+                            break
+                        time.sleep(2)
     return started
 
 

@@ -156,6 +156,20 @@ class LoopTest(unittest.TestCase):
         self.assertNotEqual(self.loop(self.fake(add=False, report_adds=None)), 0)
         self.assertEqual([c[3] for c in self.calls], ["seeds"])
 
+    def test_stale_auto_added_seeds_are_pruned_and_report_rewritten_immediately(self):
+        """Issue #1 (#7658863179): when a newly written report drops a previously auto-mapped credential seed,
+        loop() prunes it from case.json and rewrites the report right away without waiting for another page open."""
+        case_with(
+            self.ed,
+            [{"value": "203.0.113.9"}, {"value": "OldPass99!", "kind": "credential", "slug": "02_cred-deadbeef"}],
+            found((CLEAR, "in clear")),
+        )
+        self.assertEqual(self.loop(self.fake(report_adds=None)), 0)
+        stay = [s["value"] for s in json.loads((self.ed / "case.json").read_text())["seeds"]]
+        self.assertNotIn("OldPass99!", stay)
+        self.assertIn(CLEAR, stay)
+        self.assertEqual([c[3] for c in self.calls], ["report", "seeds", "report"])
+
 
 class SeedSearchTest(unittest.TestCase):
     """Y1, Y2: pivot_graph seeds --credentials reads the values from the report's file, maps them as credentials,

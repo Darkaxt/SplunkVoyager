@@ -4,6 +4,7 @@
 
 - **Running version & last-updated timestamp in the app header:** Every page now displays a compact badge next to `splunk>voyager` (e.g. `v17.2 · <sha> · YYYY-MM-DD HH:MM`, plus `↑N` when updates are waiting) linking straight to Settings, so you can verify at a glance which exact release is running.
 - **No duplicate `Incident report` jobs on concurrent reloads:** Serialized `refresh_report()` with `_REFRESH_LOCK`, added an `_entities_busy()` guard inside `_report_job()`, and tagged `delete_entities()`'s follow-up report job with `REPORT_VERSION` so two reports can never start simultaneously.
+- **Immediate post-report stale seed pruning (no second page open required):** `cred_seeds.loop()` now calls `cred_seeds.prune()` right after the report step writes `credentials_found.json` (and `refresh_stale_reports()` follows up immediately after a background refresh finishes), removing auto-mapped credential seeds no longer found in clear and rewriting the report in one pass.
 - **Immediate cleanup before page render:** `investigation_page()` now runs `refresh_report()` (which unmaps invalid auto-added credential seeds, including legacy `_cred-` slugs) *before* reading `get_investigation()`, so cleaned entities disappear on the very first load once no entity job is running.
 
 ## Release 17.1 (2026-12-12): scalable 1000+ node graph & timeline, interpreted Key Events, and strict password seed filtering

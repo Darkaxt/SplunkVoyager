@@ -16,6 +16,7 @@ import hashlib
 import html
 import json
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -166,10 +167,53 @@ def mask_data(obj, mask):
     return obj
 
 
+def prune(ed):
+    """Remove stale or invalid auto-added seeds (and their stored runs/folders) right after a current report
+    writes credentials_found.json, so stale seeds vanish immediately without waiting for a second page open.
+    Returns the list of removed seed values."""
+    ed = Path(ed)
+    gone = auto_added(ed, prune_stale=True)
+    if not gone:
+        return []
+    case = _read(ed / "case.json", {})
+    seeds = case.get("seeds", [])
+    drop_vals = {s["value"] for s, _ in gone}
+    stay = [s for s in seeds if not (isinstance(s, dict) and s.get("value") in drop_vals)]
+    dismiss(ed, sorted(drop_vals))
+    dirs = []
+    for s, _ in gone:
+        if s.get("group"):
+            g = ed / "groups" / s["group"]
+            if not any(o.get("group") == s["group"] for o in stay) and g not in dirs:
+                dirs.append(g)
+        else:
+            dirs.append(ed / "seeds" / s.get("slug", "-"))
+    from voyager import mapper_store
+    for p in dirs:
+        shutil.rmtree(p, ignore_errors=True)
+        try:
+            mapper_store.drop(ed, p.relative_to(ed).as_posix())
+        except Exception:
+            pass
+    case["seeds"] = stay
+    used = {s.get("group") for s in stay if isinstance(s, dict)}
+    case["groups"] = {g: v for g, v in (case.get("groups") or {}).items() if g in used}
+    (ed / "case.json").write_text(json.dumps(case, indent=2), encoding="utf-8")
+    return sorted(drop_vals)
+
+
 def loop(ed, seeds, report, run=None):
-    """Search what is pending, write the report again, until nothing new is pending. Returns 0, the
-    failed step's exit code, or 1 when a search mapped none of its values (it would loop)."""
+    """Prune any stale auto-added seeds dropped by the just-written report, then search what is pending and
+    write the report again until nothing new is pending. Returns 0, the failed step's exit code, or 1 when a
+    search mapped none of its values (it would loop)."""
     run = run or (lambda argv: subprocess.call(argv))
+    pruned = prune(ed)
+    if pruned:
+        print(f"Removed {len(pruned)} stale auto-mapped seed(s) no longer found in clear; rewriting report.",
+              flush=True)
+        rc = run([sys.executable if a == "{python}" else a for a in report])
+        if rc:
+            return rc
     rounds = 0
     while True:
         todo = pending_all(ed)
