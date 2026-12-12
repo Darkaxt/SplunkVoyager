@@ -373,7 +373,8 @@ def create_app(data_dir=None, host=HOST):
     @app.context_processor
     def _inject_version():
         from voyager import updater
-        return {"voyager_version": updater.running_version()}
+        return {"voyager_version": updater.running_version(),
+                "voyager_keepalive_url": voyager_settings.keepalive_url()}
 
     with app.app_context():
         try:

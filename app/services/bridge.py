@@ -6,7 +6,7 @@ Nothing here is a secret: cookies are never kept, only when and how they arrived
 import threading
 import time
 
-USERSCRIPT_VERSION = "0.7"
+USERSCRIPT_VERSION = "0.8"
 CONNECTED_S = 90                        # the script posts every 30 s: three missed posts mean no tab
 COOKIE_APIS = ("gm", "gm-no-httponly", "document")
 
@@ -66,18 +66,21 @@ def state(origins, now=None, max_age=CONNECTED_S):
     with _lock:
         seen_now = {o: dict(e) for o, e in _seen.items()}
         refused_t = _refused[0]
+    from voyager import voyager_settings
     out = []
     for o in origins:
+        ka_url = voyager_settings.keepalive_url(o) or f"{o}/en-US/app/launcher/home?voyager_keepalive=1#voyager"
         e = seen_now.get(o)
         if e is None:
             out.append({"origin": o, "connected": False, "last_seen": None, "version": None, "version_ok": False,
-                        "matches_ok": False, "cookie_api": None, "keepalive": False})
+                        "matches_ok": False, "cookie_api": None, "keepalive": False, "keepalive_url": ka_url})
             continue
         out.append({"origin": o, "connected": now - e["t"] <= max_age, "last_seen": e["t"], "version": e["version"],
                     "version_ok": e["version"] == USERSCRIPT_VERSION,
                     "matches_ok": e["matches"] is None or want <= e["matches"],   # unknown (older script): it posts
                     "cookie_api": e["cookie_api"],
-                    "keepalive": e["keepalive_t"] is not None and now - e["keepalive_t"] <= max_age})
+                    "keepalive": e["keepalive_t"] is not None and now - e["keepalive_t"] <= max_age,
+                    "keepalive_url": ka_url})
     return {"script_version": USERSCRIPT_VERSION, "instances": out,
             "reinstall": any(i["last_seen"] is not None and not i["matches_ok"] for i in out)
             or (refused_t is not None and now - refused_t <= max_age),

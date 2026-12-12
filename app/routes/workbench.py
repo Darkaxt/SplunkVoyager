@@ -554,13 +554,16 @@ def api_workspace(slug):
     """Spec R8: the investigation workspace's one store (episodes, links, entities, series, baseline marks)."""
     from voyager.analyzers.incident import workspace
     try:
-        snap = workspace.read(wb.inv_dir(slug) / "entities")
+        d = wb.inv_dir(slug)
+        snap = workspace.read(d / "entities")
     except (FileNotFoundError, ValueError):
         abort(404)
     if snap is None:
         return jsonify({"status": "error", "message": "no analysis of this investigation yet",
                         "jobs_running": wb.jobs_running(slug)}), 404
     snap["jobs_running"] = wb.jobs_running(slug)        # the workspace polls while jobs expand it
+    snap["keepalive"] = wb._keepalive(d)
+    snap["keepalive_url"] = wb._keepalive_url(d)
     return jsonify(snap)
 
 

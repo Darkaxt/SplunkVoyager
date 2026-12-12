@@ -1885,6 +1885,9 @@
     if (OFFLINE || !SLUG) return;
     const v = String(value || "").trim();
     if (!v) return;
+    if (S.snap && S.snap.keepalive === false && S.snap.keepalive_url && window.Voyager && window.Voyager.openKeepalive) {
+      window.Voyager.openKeepalive(S.snap.keepalive_url, { auto: true });
+    }
     setStatus("Queueing Splunk search for " + v + "…", true);
     try {
       const r = await fetch("/api/inv/" + encodeURIComponent(SLUG) + "/entities/run", {

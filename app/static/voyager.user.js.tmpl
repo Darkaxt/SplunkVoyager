@@ -1,10 +1,10 @@
 // ==UserScript==
 // @name         Voyager session bridge
 // @namespace    http://splunkvoyager.local/
-// @version      0.7
+// @version      0.8
 // @updateURL    __BACKEND__/voyager.user.js
 // @downloadURL  __BACKEND__/voyager.user.js
-// @description  Extract Splunk cookies (including HTTP-only) and send to local backend; keep-alive tab reloads on request
+// @description  Extract Splunk cookies (including HTTP-only) and send to local backend; keep-alive tab managed by SplunkVoyager (window.name survives SSO & Splunk links)
 // @author       SplunkVoyager
 // @match        __MATCH__
 // @grant        GM.cookie
@@ -24,14 +24,63 @@ console.log("SplunkVoyager: Script initialized");
     const SCRIPT = __SCRIPT__;
     let cookieApi = 'document';        // "gm" when the GM cookie API listed HTTP-only cookies, "gm-no-httponly"
 
-    // Keep-alive tab: open any Splunk page with #voyager at the end of the URL once. The mark is kept in
-    // sessionStorage, so it survives reloads and SSO redirects in that tab. Only that tab is ever reloaded.
+    // Keep-alive tab: opened directly by SplunkVoyager via window.open(url, 'splunkvoyager-keepalive').
+    // window.name survives HTTP redirects, SSO (SAML/OIDC) bounces, Splunk Web links, and reloads.
+    // Also honors ?voyager_keepalive=1, #voyager (including hashchange), or clicking the bottom-right dot.
     const KEY = 'splunkVoyagerKeepalive';
-    try {
-        if (location.hash.toLowerCase().includes('voyager')) sessionStorage.setItem(KEY, '1');
-    } catch (e) {}
-    const isKeepalive = () => { try { return sessionStorage.getItem(KEY) === '1'; } catch (e) { return false; } };
-    if (isKeepalive()) document.title = '[keep-alive] ' + document.title;
+    const WIN_NAME = 'splunkvoyager-keepalive';
+
+    function setKeepalive(on) {
+        try {
+            if (on) {
+                sessionStorage.setItem(KEY, '1');
+                if (window.name !== WIN_NAME) window.name = WIN_NAME;
+            } else {
+                sessionStorage.removeItem(KEY);
+                if (window.name === WIN_NAME) window.name = '';
+            }
+        } catch (e) {}
+        syncKeepaliveTitle();
+    }
+
+    function detectKeepalive() {
+        try {
+            const hasName = (window.name || '').toLowerCase() === WIN_NAME;
+            const hasQuery = /[?&]voyager_keepalive=1(?:&|$)/i.test(location.search || '');
+            const hasHash = (location.hash || '').toLowerCase().includes('voyager');
+            if (hasName || hasQuery || hasHash) {
+                setKeepalive(true);
+                if (hasQuery && history && history.replaceState) {
+                    const u = new URL(location.href);
+                    u.searchParams.delete('voyager_keepalive');
+                    if (hasHash) u.hash = '';
+                    history.replaceState(null, '', u.toString());
+                }
+            }
+        } catch (e) {}
+    }
+
+    const isKeepalive = () => {
+        try {
+            return sessionStorage.getItem(KEY) === '1' || (window.name || '').toLowerCase() === WIN_NAME;
+        } catch (e) {
+            return (window.name || '').toLowerCase() === WIN_NAME;
+        }
+    };
+
+    function syncKeepaliveTitle() {
+        try {
+            const prefix = '[keep-alive] ';
+            if (isKeepalive()) {
+                if (document.title && !document.title.startsWith(prefix)) document.title = prefix + document.title;
+            } else if (document.title && document.title.startsWith(prefix)) {
+                document.title = document.title.slice(prefix.length);
+            }
+        } catch (e) {}
+    }
+
+    detectKeepalive();
+    window.addEventListener('hashchange', () => { detectKeepalive(); if (isKeepalive()) sendDataToBackend(); });
 
     // Function to get all cookies using GM_cookie or GM.cookie (supporting HTTP-only cookies)
     async function getAllCookies() {
@@ -152,11 +201,12 @@ console.log("SplunkVoyager: Script initialized");
             // Update indicator if it exists
             const indicator = document.getElementById('splunk-voyager-indicator');
             if (indicator) {
-                indicator.style.backgroundColor = 'green';
+                indicator.style.backgroundColor = isKeepalive() ? '#7b2fd3' : 'green';
                 indicator.title = `SplunkVoyager Active - ${Object.keys(cookies).length} cookies extracted` +
-                    (isKeepalive() ? ' (keep-alive tab)' : '');
-                if (isKeepalive()) indicator.style.outline = '2px solid #7b2fd3';
+                    (isKeepalive() ? ' (keep-alive tab — click to turn off)' : ' (click to make this the keep-alive tab)');
+                indicator.style.outline = isKeepalive() ? '2px solid #c084fc' : 'none';
             }
+            syncKeepaliveTitle();
 
         } catch (error) {
             console.error(`SplunkVoyager: Error sending data:`, error);
@@ -188,8 +238,16 @@ console.log("SplunkVoyager: Script initialized");
         indicator.style.backgroundColor = 'orange'; // Start with orange (in progress)
         indicator.style.opacity = '0.7';
         indicator.style.zIndex = '9999';
-        indicator.title = 'SplunkVoyager Initializing...';
+        indicator.style.cursor = 'pointer';
+        indicator.title = isKeepalive()
+            ? 'SplunkVoyager keep-alive tab (click to turn off)'
+            : 'SplunkVoyager Initializing… (click to make this the keep-alive tab)';
+        indicator.addEventListener('click', () => {
+            setKeepalive(!isKeepalive());
+            sendDataToBackend();
+        });
         document.body.appendChild(indicator);
+        syncKeepaliveTitle();
     }
 
     // Run initially with slight delay to ensure everything is loaded

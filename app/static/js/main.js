@@ -539,5 +539,28 @@ document.addEventListener('DOMContentLoaded', () => {
     document.head.appendChild(style);
 })();
 
-Object.assign(Voyager, {apiRequest, showError, showSuccess, escapeHTML, formatDate, formatJSON, exportData, copyToClipboard, getCookie, vConfirm, updateUserDropdown});
+function openKeepalive(url, opts) {
+    if (!url) return null;
+    const auto = Boolean(opts && opts.auto);
+    const key = 'voyager-ka-opened:' + url.split('/').slice(0, 3).join('/').toLowerCase();
+    if (auto) {
+        try {
+            const last = Number(sessionStorage.getItem(key) || '0');
+            if (Date.now() - last < 60000) return null;
+        } catch (e) {}
+    }
+    try { sessionStorage.setItem(key, String(Date.now())); } catch (e) {}
+    // Named window sets window.name = 'splunkvoyager-keepalive' on the Splunk tab, which survives SSO & Splunk redirects
+    return window.open(url, 'splunkvoyager-keepalive');
+}
+
+document.addEventListener('click', (ev) => {
+    const btn = ev.target && ev.target.closest ? ev.target.closest('[data-open-keepalive]') : null;
+    if (!btn) return;
+    ev.preventDefault();
+    const url = btn.getAttribute('data-open-keepalive');
+    if (url) openKeepalive(url);
+});
+
+Object.assign(Voyager, {apiRequest, showError, showSuccess, escapeHTML, formatDate, formatJSON, exportData, copyToClipboard, getCookie, vConfirm, updateUserDropdown, openKeepalive});
 })();

@@ -274,3 +274,16 @@ def origins():
             if o not in out:
                 out.append(o)
     return out
+
+
+def keepalive_url(ref=None):
+    """Direct Splunk Web landing URL for SplunkVoyager's managed keep-alive tab.
+    Targets /{locale}/app/launcher/home directly so Splunk skips root redirects, carries ?voyager_keepalive=1
+    and #voyager (backward-compatible with v0.7), while window.open(..., 'splunkvoyager-keepalive') sets
+    window.name which survives SSO and Splunk Web redirects."""
+    i = instance(ref)
+    base = (i.get("base") or "").rstrip("/")
+    if not base:
+        return ""
+    locale = (i.get("locale") or "en-US").strip("/") or "en-US"
+    return f"{base}/{locale}/app/launcher/home?voyager_keepalive=1#voyager"

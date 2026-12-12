@@ -162,7 +162,17 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
         cell(tr, i.connected ? `connected (${ago(i.last_seen)})` : i.last_seen ? `no tab (last ${ago(i.last_seen)})` : 'never seen', i.connected ? '' : 'muted');
         cell(tr, i.last_seen == null ? '' : `${i.version == null ? 'older (no version)' : i.version}${i.version_ok ? '' : ` (${b.script_version} available, optional)`}${i.matches_ok ? '' : '; not installed for every instance: reinstall'}`);
         cell(tr, i.cookie_api ? API[i.cookie_api] || i.cookie_api : '');
-        cell(tr, i.keepalive ? 'open' : '');
+        const kaTd = document.createElement('td');
+        if (i.keepalive) {
+          kaTd.textContent = 'open';
+        } else if (i.keepalive_url) {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.textContent = 'Open keep-alive tab';
+          btn.setAttribute('data-open-keepalive', i.keepalive_url);
+          kaTd.appendChild(btn);
+        }
+        tr.appendChild(kaTd);
         tbl.appendChild(tr);
       });
       box.appendChild(tbl);
@@ -285,9 +295,23 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
     }, 250); };
     ['#na-base', '#na-extract'].forEach(s => $(s).addEventListener('input', preview));
     document.querySelectorAll('.na-f').forEach(i => i.addEventListener('input', preview));
+    const ensureKeepalive = () => {
+      if (last && last.keepalive === false && last.keepalive_url && window.Voyager && window.Voyager.openKeepalive) {
+        window.Voyager.openKeepalive(last.keepalive_url, {auto: true});
+      }
+    };
+    const kaOpenBtn = $('#keepalive-open');
+    if (kaOpenBtn) {
+      kaOpenBtn.onclick = () => {
+        const u = last && last.keepalive_url;
+        if (u && window.Voyager && window.Voyager.openKeepalive) window.Voyager.openKeepalive(u);
+      };
+    }
+
     $('#na-run').onclick = async () => {
       $('#na-err').textContent = '';
       $('#na-run').disabled = true;
+      ensureKeepalive();
       try { await api(`${base}/network`, naBody()); refresh(); }
       catch (e) { $('#na-err').textContent = e.message; }
       finally { $('#na-run').disabled = false; }
@@ -299,6 +323,7 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
     async function mapValues(values, btn) {
       $('#em-err').textContent = '';
       if (btn) btn.disabled = true;
+      ensureKeepalive();
       try {
         if (!await apiC(`${base}/entities`, {values, ...emOpts()})) { if (btn) btn.disabled = false; return false; }
         refresh(); if (btn) btn.textContent = 'queued';

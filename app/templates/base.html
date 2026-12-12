@@ -44,6 +44,9 @@
 								<!-- Session links will be inserted here by JS -->
 							</div>
 							<div class="dropdown-divider"></div>
+							{% if voyager_keepalive_url %}
+							<a href="{{ voyager_keepalive_url }}" data-open-keepalive="{{ voyager_keepalive_url }}">Open Splunk keep-alive tab</a>
+							{% endif %}
 							<a href="{{ url_for('views.session_detail', session_id=current_user.session_id) }}" id="user-dropdown-session-details-link">Session Details</a> {# Added ID #}
 						</div>
 						{% else %}
@@ -56,6 +59,9 @@
 								No active sessions available. Your Splunk session may have expired.
 							</div>
 							<div class="dropdown-divider"></div>
+							{% if voyager_keepalive_url %}
+							<a href="{{ voyager_keepalive_url }}" data-open-keepalive="{{ voyager_keepalive_url }}">Open Splunk keep-alive tab</a>
+							{% endif %}
 							<a href="{{ url_for('views.sessions') }}">Manage Sessions</a>
 						</div>
 						{% endif %}

@@ -1,5 +1,15 @@
 # Release notes
 
+## Release 18.6 (2026-12-12): SplunkVoyager-managed Splunk keep-alive tab (survives SSO & Splunk Web links)
+
+- **No more manual `#voyager` URL fragments:**
+  - SplunkVoyager now opens and manages a dedicated Splunk keep-alive tab directly via `window.open(url, 'splunkvoyager-keepalive')` pointing at `/{locale}/app/launcher/home?voyager_keepalive=1#voyager`.
+  - Upgraded the browser session userscript (`voyager.user.js` **v0.8**) to detect keep-alive via **`window.name === 'splunkvoyager-keepalive'`** (which browsers preserve across every HTTP 302 redirect, SAML/OIDC SSO bounce, Splunk Web link click, and `location.reload()`), as well as `?voyager_keepalive=1`, `#voyager` (including `hashchange`), and a **clickable bottom-right indicator dot** on any Splunk tab to toggle keep-alive on/off directly.
+  - Still appends `#voyager` on the direct `/app/launcher/home` path so even users still on userscript v0.7 benefit immediately without root-redirect stripping.
+- **Automatic & one-click launch from SplunkVoyager:**
+  - Starting any Splunk search (**`Search and map`**, **`Search N incomplete`**, **`Run network analysis`**, or Maltego **`⚡ Expand`**) automatically opens (or reuses) the single `splunkvoyager-keepalive` tab when no keep-alive tab is currently active (with a 60-second cooldown so rapid clicks never spam focus).
+  - Added one-click **`Open Splunk keep-alive tab`** buttons in the top header session dropdown, the **Settings → Browser session bridge** table, and the Investigation page's keep-alive warning banner.
+
 ## Release 18.5 (2026-12-12): real password nodes with hard User↔Password links, stable camera, compact layout, deep zoom & timeline node gating
 
 - **Eliminated remaining `password of ... (K##)` / `password K##` graph nodes & restored hard User↔Password links:**

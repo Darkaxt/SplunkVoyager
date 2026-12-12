@@ -320,6 +320,7 @@ def get_investigation(slug):
     jobs.sort(key=lambda j: (j.get("created") or "", j["id"]), reverse=True)   # newest first
     inv["jobs"] = jobs
     inv["keepalive"] = _keepalive(d)
+    inv["keepalive_url"] = _keepalive_url(d)
     from voyager import blocklist
     bl = blocklist.from_settings()
     net = []
@@ -961,6 +962,15 @@ def _keepalive(d):
     except ValueError:
         return bridge.keepalive_open()
     return bridge.keepalive_open(f"{u.scheme}://{u.netloc}".lower())
+
+
+def _keepalive_url(d):
+    """Managed keep-alive landing URL for this investigation's Splunk instance (empty if none configured)."""
+    try:
+        inst = _instance(d)
+    except ValueError:
+        return voyager_settings.keepalive_url()
+    return voyager_settings.keepalive_url(inst.get("name") or inst.get("base"))
 
 
 def _instance(d):

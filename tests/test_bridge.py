@@ -97,6 +97,17 @@ class BridgeStateTest(unittest.TestCase):
     def test_template_version_is_the_servers(self):
         tmpl = (ROOT / "app" / "static" / "voyager.user.js.tmpl").read_text(encoding="utf-8")
         self.assertEqual(re.search(r"// @version\s+(\S+)", tmpl).group(1), bridge.USERSCRIPT_VERSION)
+        # Release 18.6: keep-alive survives SSO & Splunk Web redirects via window.name + query + clickable toggle
+        self.assertIn("splunkvoyager-keepalive", tmpl)
+        self.assertIn("voyager_keepalive=1", tmpl)
+        self.assertIn("hashchange", tmpl)
+
+    def test_bridge_state_includes_keepalive_url(self):
+        st = bridge.state([A, B], now=NOW)
+        for inst in st["instances"]:
+            self.assertIn("keepalive_url", inst)
+            self.assertIn("voyager_keepalive=1", inst["keepalive_url"])
+            self.assertTrue(inst["keepalive_url"].startswith(inst["origin"] + "/"))
 
 
 class BridgeRoutesTest(unittest.TestCase):
