@@ -410,7 +410,100 @@ def creds_payload(model):
     return out
 
 
-def snapshot(res, model, title=None):
+def _sources_graph(res, out_eps, ents, http_analysis):
+    """Build first-class Log Source nodes (index · sourcetype) and their exact relationships to key entities,
+    discovered signal entities, episodes, and HTTP payload matches so the Maltego canvas can represent the
+    full log-source topology."""
+    sev_rank = {"high": 0, "medium": 1, "low": 2}
+    by = {}
+
+    def ensure(name):
+        s = str(name or "").strip()
+        if not s:
+            return None
+        d = by.get(s)
+        if d is None:
+            idx, sep, st = s.partition(" · ")
+            d = by[s] = {
+                "name": s,
+                "index": idx if sep else "",
+                "sourcetype": st if sep else s,
+                "events": 0,
+                "peak": 0,
+                "key_entities": [],
+                "entities": [],
+                "episodes": [],
+                "sev": "low",
+                "http_matches": 0,
+                "first_t": None,
+                "last_t": None,
+            }
+        return d
+
+    for src, pts in (res.get("series") or {}).items():
+        d = ensure(src)
+        if d is None:
+            continue
+        for t, n in pts or []:
+            ni = int(n or 0)
+            d["events"] += ni
+            if ni > d["peak"]:
+                d["peak"] = ni
+            if ni > 0 and t is not None:
+                ti = int(t)
+                d["first_t"] = ti if d["first_t"] is None else min(d["first_t"], ti)
+                d["last_t"] = ti if d["last_t"] is None else max(d["last_t"], ti)
+
+    for e in out_eps:
+        d = ensure(e.get("source"))
+        if d is None:
+            continue
+        if e["id"] not in d["episodes"]:
+            d["episodes"].append(e["id"])
+        if d["events"] == 0 and e.get("count"):
+            d["events"] += int(e["count"])
+        if sev_rank.get(e.get("sev"), 2) < sev_rank.get(d["sev"], 2):
+            d["sev"] = e["sev"]
+        for k in e.get("key_entities") or []:
+            if k not in d["key_entities"]:
+                d["key_entities"].append(k)
+        for ent in e.get("ents") or []:
+            v = ent.get("value")
+            if v and (ent.get("linkable") or ent.get("driver")) and v not in d["entities"]:
+                d["entities"].append(v)
+        if e.get("t") is not None:
+            d["first_t"] = e["t"] if d["first_t"] is None else min(d["first_t"], e["t"])
+        t1 = e.get("t1") if e.get("t1") is not None else e.get("t")
+        if t1 is not None:
+            d["last_t"] = t1 if d["last_t"] is None else max(d["last_t"], t1)
+
+    for ent in ents.values():
+        for src in ent.get("sources") or []:
+            d = ensure(src)
+            if d is None:
+                continue
+            target_list = d["key_entities"] if ent.get("key") else d["entities"]
+            if ent["value"] not in target_list:
+                target_list.append(ent["value"])
+
+    for hit in (http_analysis or {}).get("items") or []:
+        for src in hit.get("log_sources") or [hit.get("log_source")]:
+            d = ensure(src)
+            if d is None:
+                continue
+            d["http_matches"] += 1
+            if sev_rank.get(hit.get("sev"), 2) < sev_rank.get(d["sev"], 2):
+                d["sev"] = hit["sev"]
+
+    rows = sorted(by.values(), key=lambda x: (
+        sev_rank.get(x["sev"], 2), -len(x["episodes"]), -x["http_matches"], -x["events"], x["name"]
+    ))
+    for i, r in enumerate(rows, 1):
+        r["id"] = f"S{i}"
+    return rows
+
+
+def snapshot(res, model, title=None, ed=None):
     """The workspace's complete structured data of one analysis (not yet masked; save() masks every string)."""
     from voyager.analyzers import incident as inc
     from voyager.analyzers.incident import creds as cr, episodes, story
@@ -566,6 +659,15 @@ def snapshot(res, model, title=None):
     unpulled = sorted(inc._unpulled(res, model))
     clear_creds_count = sum(1 for r in model.get("creds") or [] if r["verdict"] == cr.CLEAR)
 
+    http_analysis = {"stats": {"total_http_events": 0, "matched_payloads": 0, "from_http_logs": 0,
+                               "from_network_runs": 0, "stages": {"exploitation": 0, "extraction": 0,
+                               "enumeration": 0, "probing": 0}, "categories": {}, "sites": [], "source_ips": []},
+                     "items": []}
+    if ed is not None:
+        from voyager.analyzers.incident import http_match
+        http_analysis = http_match.match_http_logs(ed, out_eps)
+    sources_graph = _sources_graph(res, out_eps, ents, http_analysis)
+
     kpis = {
         "keys": keys,
         "period": list((res.get("period") or [None, None])[:2]),
@@ -581,6 +683,7 @@ def snapshot(res, model, title=None):
         "high_sev_count": sum(1 for e in ep["all"] if e["sev"] == "high" and e["state"] != "base"),
         "clear_creds_count": clear_creds_count,
         "creds_total": len(model.get("creds") or []),
+        "http_matches_count": http_analysis["stats"]["matched_payloads"],
         "logons_total": total_logons,
         "logons_ok": ok_logons,
         "logons_fail": max(0, total_logons - ok_logons),
@@ -593,6 +696,8 @@ def snapshot(res, model, title=None):
         "keys": keys,
         "period": list((res.get("period") or [None, None])[:2]),
         "series": {s: [[int(t), int(n)] for t, n in v] for s, v in (res.get("series") or {}).items()},
+        "sources_graph": sources_graph,
+        "http_analysis": http_analysis,
         "kpis": kpis,
         "how_it_started": inc.how_it_started(ep),
         "answers": _structured_answers(res, model, ep),
@@ -618,7 +723,7 @@ def save(ed, res, model, report_html=None, title=None):
     from voyager.analyzers.incident import _hider, mask
     cmask = cred_seeds.masker(model.get("cred_seeds"), ed)
     hide = _hider(model.get("steps") or [])
-    raw_snap = snapshot(res, model, title=title)
+    raw_snap = snapshot(res, model, title=title, ed=ed)
     orig_keys = list(raw_snap["keys"])
     orig_key_vals = [e["value"] for e in raw_snap["entities"] if e.get("key")]
     snap = cred_seeds.mask_data(raw_snap, lambda s: hide(cmask(mask(s))))

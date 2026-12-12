@@ -5,73 +5,109 @@
 {% block content %}
 <div class="ws" id="ws">
   <div class="ws-bar">
-    <span class="ws-crumb"><a href="{{ url_for('workbench.investigations_page') }}">Investigations</a> /
-      <a href="{{ url_for('workbench.investigation_page', slug=inv.slug) }}" id="ws-inv"></a> / <strong>Workspace</strong></span>
+    <span class="ws-crumb"><a href="{{ url_for('workbench.investigations_page') }}">Cases</a> /
+      <a href="{{ url_for('workbench.investigation_page', slug=inv.slug) }}" id="ws-inv"></a></span>
     <span class="ws-sep"></span>
     <div class="ws-add-wrap">
-      <input type="search" id="ws-add-value" placeholder="Drop / add key entity (account, IP, host, domain…)" spellcheck="false">
-      <button id="ws-add" class="primary" title="Add entity to canvas and expand in Splunk">+ Drop &amp; Expand</button>
+      <input type="search" id="ws-add-value" placeholder="Drop entity (IP, user, host…)" spellcheck="false">
+      <button id="ws-add" class="primary" title="Add entity to canvas and search/expand in Splunk">+ Expand</button>
     </div>
     <span class="ws-sep"></span>
-    <div class="ws-seg" role="group" aria-label="Graph layout">
-      <button id="ws-mode-maltego" class="on" title="Maltego-style entity expansion graph">Entity Graph</button>
-      <button id="ws-mode-flow" title="Chronological attack chain flow">Attack Flow</button>
-    </div>
-    <input type="search" id="ws-filter" placeholder="Filter graph…" spellcheck="false">
+    <button id="ws-undo" class="ws-ico" title="Undo (Ctrl+Z)" disabled>↶</button>
+    <button id="ws-redo" class="ws-ico" title="Redo (Ctrl+Y)" disabled>↷</button>
+    <button id="ws-zoom-out" class="ws-ico" title="Zoom out">−</button>
+    <button id="ws-zoom-in" class="ws-ico" title="Zoom in">+</button>
+    <button id="ws-fit" class="ws-ico" title="Fit graph to view">⊡</button>
+    <select id="ws-layout" class="ws-sel" title="Graph layout preset">
+      <option value="sources" selected>Log Source Hub</option>
+      <option value="force">Force-directed</option>
+      <option value="flow">Attack Flow (Layered)</option>
+      <option value="concentric">Concentric (by degree)</option>
+      <option value="types">By Entity Type</option>
+    </select>
+    <button id="ws-relayout" class="ws-ico" title="Re-run automatic layout">↻</button>
     <span class="ws-sep"></span>
-    <label class="ws-chk"><input type="checkbox" id="ws-show-base"> Show baseline</label>
-    <button id="ws-fit" title="Fit graph to view">Fit</button>
-    <button id="ws-relayout" title="Reset automatic layout">Relayout</button>
-    <button id="ws-marked" title="Episodes marked as baseline/expected in this investigation">Baseline (0)</button>
-    <span class="ws-sep"></span>
-    <a class="ws-btn" id="ws-export" title="Export interactive Maltego workspace &amp; report as one self-contained offline HTML file" download>Export HTML</a>
-    <a class="ws-btn" id="ws-export-book" title="Download the full events Excel workbook" download>Workbook</a>
+    <button id="ws-focus" title="Cycle focus mode (Off / 1-hop / 2-hop)">◎ Focus</button>
+    <label class="ws-chk" title="Include low-signal baseline episodes"><input type="checkbox" id="ws-show-base"> Base</label>
+    <button id="ws-marked" title="Episodes marked as baseline/expected in this investigation">Marked (0)</button>
+    <button id="ws-hidden-btn" title="Restore hidden nodes" hidden>Hidden (0)</button>
+    <span class="ws-spacer"></span>
+    <a class="ws-btn ws-btn-pdf" id="ws-export-pdf" target="_blank" rel="noopener" title="Open clean printable executive report (Save as PDF)">PDF Report</a>
+    <a class="ws-btn" id="ws-export" title="Export interactive workstation as one self-contained offline HTML file" download>HTML</a>
+    <a class="ws-btn" id="ws-export-book" title="Download full events Excel workbook" download>XLSX</a>
     <span id="ws-status" class="ws-status"></span>
   </div>
-  <div class="ws-grid" id="ws-grid">
-    <section class="ws-pane" id="ws-canvas" aria-label="Maltego entity canvas">
-      <div class="ws-palette" id="ws-palette" title="Drag an entity onto the canvas or click to drop and expand in Splunk"></div>
-      <div class="ws-canvas-tools">
-        <button id="ws-zoom-in" title="Zoom in">+</button>
-        <button id="ws-zoom-out" title="Zoom out">−</button>
-        <button id="ws-zoom-fit" title="Fit graph to view">⊡</button>
-      </div>
-      <svg id="ws-svg"></svg>
-      <div class="ws-drop-hint" id="ws-drop-hint" hidden>Drop entity here to expand in Splunk</div>
-      <div class="ws-drop-pop" id="ws-drop-pop" hidden></div>
-      <div class="ws-legend" id="ws-legend"></div>
-      <div class="ws-inspector" id="ws-inspector" hidden></div>
-      <div class="ws-empty" id="ws-empty" hidden></div>
-    </section>
-    <div class="ws-vsplit" id="ws-vsplit" role="separator" aria-orientation="vertical" title="Drag to resize"></div>
-    <section class="ws-pane" id="ws-report" aria-label="Focused attack report"></section>
-    <div class="ws-hsplit" id="ws-hsplit" role="separator" aria-orientation="horizontal" title="Drag to resize"></div>
-    <section class="ws-tl" id="ws-timeline" aria-label="Video-editor timeline">
-      <div class="ws-tl-bar">
-        <button id="tl-prev" title="Jump to previous signal episode">⏮</button>
-        <button id="tl-play" title="Play investigation through time">▶ Play</button>
-        <button id="tl-step" title="Jump to next signal episode">⏭</button>
-        <select id="tl-mode" title="Playhead visibility mode">
-          <option value="cum">Cumulative (up to playhead)</option>
-          <option value="win">Sliding window</option>
-        </select>
-        <select id="tl-width" title="Sliding window width" disabled>
-          <option value="900">15 min</option><option value="3600">1 hour</option>
-          <option value="21600" selected>6 hours</option><option value="86400">1 day</option>
-          <option value="604800">7 days</option>
-        </select>
-        <select id="tl-speed" title="Playback speed">
-          <option value="60">0.5×</option><option value="20" selected>1×</option><option value="6">3×</option>
-        </select>
-        <span class="ws-sep"></span>
-        <button id="tl-peak" title="Zoom timeline to selected episode peak" disabled>Zoom to peak</button>
-        <button id="tl-all" title="Show full investigation period">Whole period</button>
-        <button id="tl-live" title="Turn playhead filter off">Playhead off</button>
-        <span id="tl-at" class="ws-status"></span>
-      </div>
-      <div id="tl-wrap"><svg id="tl-svg"></svg><div id="tl-tip" class="tl-tip" hidden></div></div>
-    </section>
+
+  <div class="ws-shell" id="ws-grid">
+    <aside class="ws-left" id="ws-palette" aria-label="Entities and log sources"></aside>
+    <div class="ws-vsplit" id="ws-vsplit-l" role="separator" aria-orientation="vertical" title="Drag to resize palette"></div>
+
+    <div class="ws-center" id="ws-center">
+      <section class="ws-pane ws-stage" id="ws-canvas" aria-label="Maltego graph canvas">
+        <canvas id="ws-graph"></canvas>
+        <div class="ws-overlay-tl">
+          <button id="ws-filters-btn" class="ws-pill-btn" title="Filter graph layers and severities">⧩ Filters</button>
+          <div id="ws-filters-pop" class="ws-filters-pop" hidden></div>
+        </div>
+        <div class="ws-overlay-tc">
+          <input type="search" id="ws-filter" placeholder="Search graph nodes (Ctrl+F)…" spellcheck="false">
+        </div>
+        <div class="ws-drop-hint" id="ws-drop-hint" hidden>Drop entity here to expand in Splunk</div>
+        <div class="ws-drop-pop" id="ws-drop-pop" hidden></div>
+        <div class="ws-empty" id="ws-empty" hidden></div>
+      </section>
+
+      <div class="ws-hsplit" id="ws-hsplit" role="separator" aria-orientation="horizontal" title="Drag to resize dock"></div>
+
+      <section class="ws-dock" id="ws-dock" aria-label="Investigation dock">
+        <div class="ws-dock-bar">
+          <div class="ws-dock-tabs" id="ws-dock-tabs" role="tablist">
+            <button data-tab="timeline" class="on" role="tab">Timeline</button>
+            <button data-tab="chain" role="tab">Attack Chain</button>
+            <button data-tab="events" role="tab">Key Events</button>
+            <button data-tab="http" role="tab">HTTP &amp; Network</button>
+            <button data-tab="entities" role="tab">Entities &amp; Creds</button>
+          </div>
+          <div class="ws-dock-meta">
+            <span id="ws-graph-stats" class="ws-stats"></span>
+            <button id="ws-reset-view" class="ws-mini-btn" hidden>Reset Filter</button>
+          </div>
+        </div>
+        <div class="ws-dock-body">
+          <div class="ws-tl" id="ws-timeline" data-panel="timeline">
+            <div class="ws-tl-bar">
+              <button id="tl-prev" title="Jump to previous signal episode">⏮</button>
+              <button id="tl-play" title="Play investigation through time">▶ Play</button>
+              <button id="tl-step" title="Jump to next signal episode">⏭</button>
+              <select id="tl-mode" title="Playhead visibility mode">
+                <option value="cum">Cumulative (up to playhead)</option>
+                <option value="win">Sliding window</option>
+              </select>
+              <select id="tl-width" title="Sliding window width" disabled>
+                <option value="900">15 min</option><option value="3600">1 hour</option>
+                <option value="21600" selected>6 hours</option><option value="86400">1 day</option>
+                <option value="604800">7 days</option>
+              </select>
+              <select id="tl-speed" title="Playback speed">
+                <option value="60">0.5×</option><option value="20" selected>1×</option><option value="6">3×</option>
+              </select>
+              <span class="ws-sep"></span>
+              <button id="tl-peak" title="Zoom timeline to selected episode peak" disabled>Zoom to peak</button>
+              <button id="tl-all" title="Show full investigation period">Whole period</button>
+              <button id="tl-live" title="Turn playhead filter off">Playhead off</button>
+              <span id="tl-at" class="ws-status"></span>
+            </div>
+            <div id="tl-wrap"><svg id="tl-svg"></svg><div id="tl-tip" class="tl-tip" hidden></div></div>
+          </div>
+          <div class="ws-report-host" id="ws-report" data-panel="report" hidden></div>
+        </div>
+      </section>
+    </div>
+
+    <div class="ws-vsplit" id="ws-vsplit" role="separator" aria-orientation="vertical" title="Drag to resize inspector"></div>
+    <aside class="ws-right" id="ws-inspector" aria-label="Context inspector"></aside>
   </div>
+
   <div class="ws-menu" id="ws-menu" hidden></div>
   <div class="ws-drawer" id="ws-drawer" hidden></div>
 </div>

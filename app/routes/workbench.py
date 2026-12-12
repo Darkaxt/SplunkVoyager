@@ -566,7 +566,8 @@ def api_workspace_report(slug):
 
 @workbench_bp.route("/api/inv/<slug>/workspace/export")
 def api_workspace_export(slug):
-    """Spec R12: the interactive workspace & report as one self-contained offline HTML file (?what=workbook: Excel)."""
+    """Spec R12: the interactive workspace as one self-contained offline HTML file (?what=workbook: Excel;
+    ?what=pdf: printable PDF-ready executive incident report)."""
     from voyager.analyzers import incident
     from voyager.analyzers.incident import workspace
     try:
@@ -574,7 +575,8 @@ def api_workspace_export(slug):
     except (FileNotFoundError, ValueError):
         abort(404)
     ed = d / "entities"
-    if request.args.get("what") == "workbook":
+    what = request.args.get("what")
+    if what == "workbook":
         if not (ed / "incident_events.xlsx").is_file():
             return _err("no workbook of this investigation yet", 404)
         return send_from_directory(str(ed), "incident_events.xlsx", as_attachment=True,
@@ -583,8 +585,11 @@ def api_workspace_export(slug):
     if body is None or snap is None:
         return _err("no analysis of this investigation yet", 404)
     name = (wb.get_investigation_meta(slug) or {}).get("name") or slug
-    page = incident.export_page(name, body, [e["id"] for e in snap["episodes"] if e.get("marked")],
-                                snap=snap, creds=workspace.read_creds(ed))
+    marked = [e["id"] for e in snap["episodes"] if e.get("marked")]
+    if what in ("pdf", "print"):
+        page = incident.print_report_page(name, body, marked)
+        return Response(page, mimetype="text/html")
+    page = incident.export_page(name, body, marked, snap=snap, creds=workspace.read_creds(ed))
     return Response(page, mimetype="text/html",
                     headers={"Content-Disposition": f'attachment; filename="{slug}-incident-report.html"'})
 

@@ -71,7 +71,7 @@ RULE_PHASE = {"web.sqli": "access", "web.traversal": "access", "web.xss": "acces
 ENTRY = ("probing", "valid", "access", "execution", "persistence")
 # the report's format: raised when a release changes what the report says, so opening an investigation writes its
 # report again once (L6); not the app version, so an unrelated update rewrites nothing
-REPORT_VERSION = 19                       # Release 16.0.1: reject escaped-JSON/header/syntax noise in credential & account extraction
+REPORT_VERSION = 20                       # Release 17.0: OGI-style Canvas 2D workstation, log-source graph, HTTP Payload Analyzer matching & PDF export
 SEV_ORDER = {"high": 0, "medium": 1, "low": 2}
 
 _KEY = re.compile(r"(-----BEGIN [A-Z ]*PRIVATE KEY-{0,5})(.*?)(-----END [A-Z ]*PRIVATE KEY-----|$)", re.S)
@@ -1383,10 +1383,48 @@ def _asset(rel):
     return p.read_text(encoding="utf-8") if p.is_file() else ""
 
 
+PRINT_CSS = (
+    "\n.ws-print-bar{position:sticky;top:0;z-index:99;display:flex;align-items:center;justify-content:space-between;"
+    "gap:12px;padding:10px 18px;margin:-24px -24px 22px -24px;background:#0f172a;color:#e2e8f0;"
+    "border-bottom:1px solid #334155;font-family:system-ui,-apple-system,sans-serif;font-size:13px}"
+    "\n.ws-print-bar button{background:#38bdf8;color:#0f172a;border:0;border-radius:6px;padding:6px 14px;"
+    "font-weight:600;cursor:pointer;font-size:13px}"
+    "\n.ws-print-bar button:hover{background:#7dd3fc}"
+    "\n@media print{.ws-print-bar{display:none!important}body{margin:0;padding:0;max-width:none}"
+    "div.card,table,pre{break-inside:avoid}h1,h2,h3{break-after:avoid}}"
+)
+PRINT_JS = ("(function(){var b=document.getElementById('ws-do-print');"
+            "if(b)b.addEventListener('click',function(){window.print();});})();")
+
+
+def print_report_page(title, body, marked):
+    """PDF-ready executive incident report (printable via browser Save as PDF), built from the single report renderer
+    with analyst baseline marks preserved."""
+    from voyager.htmlsafe import json_for_script
+    marked = list(marked)
+    bar = (
+        '<div class="ws-print-bar">'
+        f'<span><strong>SplunkVoyager Executive Report</strong> · {_e(title)}</span>'
+        '<button type="button" id="ws-do-print">Print / Save as PDF</button>'
+        '</div>'
+    )
+    if marked:
+        note = (f'<p class="ws-marks-note">Marked as baseline/expected in this investigation: '
+                f'{_e(", ".join(marked))} (dimmed below).</p>')
+        at = body.find("</h1>")
+        body = body[:at + 5] + note + body[at + 5:] if at >= 0 else note + body
+    body = bar + body
+    data = json_for_script(marked)
+    tail = f'<script type="application/json" id="ws-marks">{data}</script><script>{MARKED_JS}{PRINT_JS}</script>'
+    page = page_of(f"{title} · Executive PDF Report", body, MARKED_CSS + PRINT_CSS, tail)
+    return page.replace('<meta charset="utf-8">',
+                        '<meta charset="utf-8"><meta name="color-scheme" content="light"><meta name="darkreader-lock">', 1)
+
+
 def export_page(title, body, marked, snap=None, creds=None):
-    """One self-contained offline HTML export of the investigation workspace (Maltego entity canvas,
-    video-editor timeline, and focused attack report pane), with all analyst baseline marks preserved
-    and zero external dependencies. Falls back to the standalone document when called without snap."""
+    """One self-contained offline HTML export of the investigation workspace (OGI-style Maltego entity & log-source
+    canvas, multi-tab investigation dock with NLE timeline, attack chain, key events, HTTP & Network analyzer,
+    and context inspector), with all analyst baseline marks preserved and zero external dependencies."""
     from voyager.htmlsafe import json_for_script
     marked = list(marked)
     if snap is None:
@@ -1402,64 +1440,93 @@ def export_page(title, body, marked, snap=None, creds=None):
     ws_css = _asset("css/workspace.css")
     ws_js = _asset("js/workspace.js").replace("</script", "<\\/script")
     meta = {"slug": "", "name": str(title), "offline": True}
-    shell = f"""<div class="ws ws-offline" id="ws">
+    shell = """<div class="ws ws-offline" id="ws">
   <div class="ws-bar">
     <span class="ws-brand">splunk&gt;<b>voyager</b></span>
-    <span class="ws-crumb"><strong id="ws-inv"></strong> · Offline Investigation Export</span>
+    <span class="ws-crumb"><strong id="ws-inv"></strong> · Offline Investigation Workstation</span>
     <span class="ws-sep"></span>
-    <div class="ws-seg" role="group" aria-label="Graph layout">
-      <button id="ws-mode-maltego" class="on" title="Maltego-style entity expansion graph">Entity Graph</button>
-      <button id="ws-mode-flow" title="Chronological attack flow">Attack Flow</button>
-    </div>
-    <input type="search" id="ws-filter" placeholder="Filter entities or episodes…" spellcheck="false">
+    <button id="ws-zoom-out" class="ws-ico" title="Zoom out">−</button>
+    <button id="ws-zoom-in" class="ws-ico" title="Zoom in">+</button>
+    <button id="ws-fit" class="ws-ico" title="Fit graph to view">⊡</button>
+    <select id="ws-layout" class="ws-sel" title="Graph layout preset">
+      <option value="sources" selected>Log Source Hub</option>
+      <option value="force">Force-directed</option>
+      <option value="flow">Attack Flow (Layered)</option>
+      <option value="concentric">Concentric (by degree)</option>
+      <option value="types">By Entity Type</option>
+    </select>
+    <button id="ws-relayout" class="ws-ico" title="Re-run layout">↻</button>
     <span class="ws-sep"></span>
-    <label class="ws-chk"><input type="checkbox" id="ws-show-base"> Show baseline</label>
-    <button id="ws-fit" title="Fit graph to view">Fit</button>
-    <button id="ws-relayout" title="Reset automatic layout">Relayout</button>
-    <button id="ws-marked" title="Episodes marked as baseline/expected in this investigation">Baseline (0)</button>
+    <button id="ws-focus" title="Cycle focus mode (Off / 1-hop / 2-hop)">◎ Focus: Off</button>
+    <label class="ws-chk"><input type="checkbox" id="ws-show-base"> Baseline</label>
+    <button id="ws-marked" title="Episodes marked as baseline/expected">Marked (0)</button>
+    <button id="ws-hidden-btn" title="Restore hidden nodes" hidden>Hidden (0)</button>
     <span id="ws-status" class="ws-status"></span>
   </div>
-  <div class="ws-grid" id="ws-grid">
-    <section class="ws-pane" id="ws-canvas" aria-label="Maltego entity canvas">
-      <div class="ws-palette" id="ws-palette" hidden></div>
-      <div class="ws-canvas-tools">
-        <button id="ws-zoom-in" title="Zoom in">+</button>
-        <button id="ws-zoom-out" title="Zoom out">−</button>
-        <button id="ws-zoom-fit" title="Fit to screen">⊡</button>
-      </div>
-      <svg id="ws-svg"></svg>
-      <div class="ws-legend" id="ws-legend"></div>
-      <div class="ws-inspector" id="ws-inspector" hidden></div>
-      <div class="ws-empty" id="ws-empty" hidden></div>
-    </section>
+  <div class="ws-shell" id="ws-grid">
+    <aside class="ws-left" id="ws-palette" aria-label="Entities and log sources"></aside>
+    <div class="ws-vsplit" id="ws-vsplit-l" role="separator" aria-orientation="vertical" title="Drag to resize"></div>
+    <div class="ws-center" id="ws-center">
+      <section class="ws-pane ws-stage" id="ws-canvas" aria-label="Maltego graph canvas">
+        <canvas id="ws-graph"></canvas>
+        <div class="ws-overlay-tl">
+          <button id="ws-filters-btn" class="ws-pill-btn" title="Filter graph layers and severities">⧩ Filters</button>
+          <div id="ws-filters-pop" class="ws-filters-pop" hidden></div>
+        </div>
+        <div class="ws-overlay-tc">
+          <input type="search" id="ws-filter" placeholder="Search graph nodes (Ctrl+F)…" spellcheck="false">
+        </div>
+        <div class="ws-drop-hint" id="ws-drop-hint" hidden>Drop entity here to expand in Splunk</div>
+        <div class="ws-drop-pop" id="ws-drop-pop" hidden></div>
+        <div class="ws-empty" id="ws-empty" hidden></div>
+      </section>
+      <div class="ws-hsplit" id="ws-hsplit" role="separator" aria-orientation="horizontal" title="Drag to resize"></div>
+      <section class="ws-dock" id="ws-dock" aria-label="Investigation dock">
+        <div class="ws-dock-bar">
+          <div class="ws-dock-tabs" id="ws-dock-tabs" role="tablist">
+            <button data-tab="timeline" class="on" role="tab">Timeline</button>
+            <button data-tab="chain" role="tab">Attack Chain</button>
+            <button data-tab="events" role="tab">Key Events</button>
+            <button data-tab="http" role="tab">HTTP &amp; Network</button>
+            <button data-tab="entities" role="tab">Entities &amp; Creds</button>
+          </div>
+          <div class="ws-dock-meta">
+            <span id="ws-graph-stats" class="ws-stats"></span>
+            <button id="ws-reset-view" class="ws-mini-btn" hidden>Reset Filter</button>
+          </div>
+        </div>
+        <div class="ws-dock-body">
+          <div class="ws-tl" id="ws-timeline" data-panel="timeline">
+            <div class="ws-tl-bar">
+              <button id="tl-prev" title="Previous signal episode">⏮</button>
+              <button id="tl-play" title="Play through time">▶ Play</button>
+              <button id="tl-step" title="Next signal episode">⏭</button>
+              <select id="tl-mode" title="Playhead mode">
+                <option value="cum">Cumulative</option>
+                <option value="win">Sliding window</option>
+              </select>
+              <select id="tl-width" title="Sliding window width" disabled>
+                <option value="900">15 min</option><option value="3600">1 hour</option>
+                <option value="21600" selected>6 hours</option><option value="86400">1 day</option>
+                <option value="604800">7 days</option>
+              </select>
+              <select id="tl-speed" title="Playback speed">
+                <option value="60">0.5×</option><option value="20" selected>1×</option><option value="6">3×</option>
+              </select>
+              <span class="ws-sep"></span>
+              <button id="tl-peak" title="Zoom to selected episode" disabled>Zoom to peak</button>
+              <button id="tl-all" title="Full time range">Whole period</button>
+              <button id="tl-live" title="Turn playhead filter off">Playhead off</button>
+              <span id="tl-at" class="ws-status"></span>
+            </div>
+            <div id="tl-wrap"><svg id="tl-svg"></svg><div id="tl-tip" class="tl-tip" hidden></div></div>
+          </div>
+          <div class="ws-report-host" id="ws-report" data-panel="report" hidden></div>
+        </div>
+      </section>
+    </div>
     <div class="ws-vsplit" id="ws-vsplit" role="separator" aria-orientation="vertical" title="Drag to resize"></div>
-    <section class="ws-pane" id="ws-report" aria-label="Attack report"></section>
-    <div class="ws-hsplit" id="ws-hsplit" role="separator" aria-orientation="horizontal" title="Drag to resize"></div>
-    <section class="ws-tl" id="ws-timeline" aria-label="Timeline">
-      <div class="ws-tl-bar">
-        <button id="tl-prev" title="Previous episode">⏮</button>
-        <button id="tl-play" title="Play through time">▶ Play</button>
-        <button id="tl-step" title="Next episode">⏭</button>
-        <select id="tl-mode" title="Playhead mode">
-          <option value="cum">Cumulative</option>
-          <option value="win">Sliding window</option>
-        </select>
-        <select id="tl-width" title="Sliding window width" disabled>
-          <option value="900">15 min</option><option value="3600">1 hour</option>
-          <option value="21600" selected>6 hours</option><option value="86400">1 day</option>
-          <option value="604800">7 days</option>
-        </select>
-        <select id="tl-speed" title="Playback speed">
-          <option value="60">0.5×</option><option value="20" selected>1×</option><option value="6">3×</option>
-        </select>
-        <span class="ws-sep"></span>
-        <button id="tl-peak" title="Zoom to selected episode" disabled>Zoom to peak</button>
-        <button id="tl-all" title="Full time range">Whole period</button>
-        <button id="tl-live" title="Disable playhead filter">Playhead off</button>
-        <span id="tl-at" class="ws-status"></span>
-      </div>
-      <div id="tl-wrap"><svg id="tl-svg"></svg><div id="tl-tip" class="tl-tip" hidden></div></div>
-    </section>
+    <aside class="ws-right" id="ws-inspector" aria-label="Node inspector"></aside>
   </div>
   <div class="ws-menu" id="ws-menu" hidden></div>
   <div class="ws-drawer" id="ws-drawer" hidden></div>
@@ -1468,8 +1535,8 @@ def export_page(title, body, marked, snap=None, creds=None):
         "<!DOCTYPE html>",
         '<html lang="en"><head><meta charset="utf-8"><meta name="color-scheme" content="dark"><meta name="darkreader-lock">',
         f'<meta name="voyager-report" content="{REPORT_VERSION}">',
-        f"<title>{_e(title)} · Voyager Report</title>",
-        f"<style>body{{margin:0;padding:0;background:#0f172a}}.ws.ws-offline{{height:100vh}}{ws_css}</style>",
+        f"<title>{_e(title)} · Voyager Workstation</title>",
+        f"<style>body{{margin:0;padding:0;background:#0b0e17}}.ws.ws-offline{{height:100vh}}{ws_css}</style>",
         "</head><body>",
         shell,
         f'<script type="application/json" id="ws-data">{json_for_script(meta)}</script>',

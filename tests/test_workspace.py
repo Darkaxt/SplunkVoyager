@@ -109,6 +109,13 @@ class StoreTest(unittest.TestCase):
         self.assertIn("indicators", self.snap)
         self.assertIn("actions", self.snap)
         self.assertIn("cred_nodes", self.snap)
+        self.assertIn("sources_graph", self.snap)
+        self.assertIn("http_analysis", self.snap)
+        self.assertTrue(any(s["name"] == "web · access" and s["events"] > 0 for s in self.snap["sources_graph"]))
+        self.assertGreaterEqual(self.snap["http_analysis"]["stats"]["total_http_events"], 1)
+        self.assertGreaterEqual(self.snap["http_analysis"]["stats"]["matched_payloads"], 1)
+        self.assertTrue(any(it["origin"] == "http_logs" and it["category"] == "sqli"
+                            for it in self.snap["http_analysis"]["items"]))
         self.assertTrue(all("headline" in e and "summary" in e for e in self.snap["episodes"]))
         # Change-episode drivers appear in indicators as well as detections
         ind_vals = {v for r in self.snap["indicators"] for v in r["values"]}
@@ -236,10 +243,20 @@ class RouteTest(unittest.TestCase):
         r = self.client().get("/investigations/case/workspace")
         self.assertEqual(r.status_code, 200)
         page = r.get_data(as_text=True)
-        for pane in ('id="ws-canvas"', 'id="ws-palette"', 'id="ws-report"', 'id="ws-timeline"',
+        for pane in ('id="ws-canvas"', 'id="ws-graph"', 'id="ws-palette"', 'id="ws-inspector"',
+                     'id="ws-report"', 'id="ws-timeline"', 'id="ws-dock-tabs"', 'id="ws-export-pdf"',
                      'name="darkreader-lock"', "js/workspace.js", "css/workspace.css"):
             self.assertIn(pane, page)
         self.assertEqual(self.client().get("/investigations/nosuch/workspace").status_code, 404)
+
+    def test_the_pdf_print_report_export_is_served_with_marks(self):
+        r = self.client().get("/api/inv/case/workspace/export?what=pdf")
+        self.assertEqual(r.status_code, 200)
+        page = r.get_data(as_text=True)
+        self.assertIn("ws-do-print", page)
+        self.assertIn("@media print", page)
+        self.assertIn('data-ep="E4"', page)
+        self.assertNotIn(SECRET, page[:page.index("<h2>Credentials found</h2>")])
 
     def test_the_export_is_one_self_contained_report_with_the_marks(self):
         """R12: one HTML file holding the interactive Maltego workspace, timeline, focused report and marks,

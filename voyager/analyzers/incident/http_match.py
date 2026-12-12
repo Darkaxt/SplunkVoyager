@@ -1,0 +1,440 @@
+"""Pure-Python HTTP log matcher: applies Payload Analyzer's network analysis logic directly against HTTP events
+stored in an investigation's mapper.db (anom_hit, kind_ex, sample_ev) and merges with any dedicated network/*/attack.db
+runs so the Workspace can inspect HTTP attacks, stages, targets, and source IPs in one place.
+"""
+import hashlib
+import json
+import re
+import sqlite3
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from voyager import families, vendored
+
+DEPTH = 4
+MAX_RAW_SCAN = 25000
+MAX_GROUPS = 4000
+STAGE_RANK = {"exploitation": 0, "extraction": 1, "enumeration": 2, "probing": 3}
+STAGE_SEV = {"exploitation": "high", "extraction": "high", "enumeration": "medium", "probing": "low"}
+_REQ_LINE = re.compile(
+    r'\b(GET|POST|PUT|DELETE|HEAD|OPTIONS|PATCH|PROPFIND|TRACE)\s+(\S+)\s+HTTP/\d(?:\.\d+)?'
+)
+_HTTP_HINTS = ("http/", "get ", "post ", "put ", "delete ", "head ", "patch ", "uri=", "url=", "cs_uri",
+               "request_uri", "uri_path", "uri_query", "|get|", "|post|", "\tget\t", "\tpost\t")
+
+
+def _extract_http(raw, host_fallback=""):
+    """Extract (site, uri_path, uri_query, client_ip, status, method) from a raw log event, or None."""
+    s = str(raw or "")
+    if not s:
+        return None
+    low = s.lower()
+    if not any(h in low for h in _HTTP_HINTS):
+        return None
+
+    fam, got = families.read({"_raw": s})
+    got = got or {}
+    uri = ""
+    query = ""
+    site = ""
+    client_ip = ""
+    status = ""
+    method = ""
+
+    if fam is not None and fam.name == "http":
+        uri = str(got.get("uri") or "").strip()
+        query = str(got.get("query") or "").strip()
+        site = str(got.get("host") or host_fallback or "").strip()
+        client_ip = str(got.get("client_ip") or "").strip()
+        status = str(got.get("status") or "").strip()
+        method = str(got.get("method") or "").strip()
+    else:
+        m = _REQ_LINE.search(s)
+        if not m:
+            return None
+        method, full_uri = m.group(1), m.group(2)
+        uri, _, query = full_uri.partition("?")
+        site = str(host_fallback or "").strip()
+
+    if not uri and not query:
+        return None
+
+    # Handle full URLs in uri (e.g. proxy logs: http://host/path?q=1)
+    if "://" in uri:
+        try:
+            sp = urlsplit(uri)
+            if sp.hostname and not site:
+                site = sp.hostname
+            uri = sp.path or "/"
+            if sp.query and not query:
+                query = sp.query
+        except ValueError:
+            pass
+    elif "?" in uri and not query:
+        uri, _, query = uri.partition("?")
+
+    if not uri:
+        uri = "/"
+    if not site:
+        site = "(unknown host)"
+    return site, uri, query, client_ip, status, method
+
+
+def _iter_mapper_http_events(ed):
+    """Yield (source_label, t, host, raw) from mapper.db tables without loading huge tables into memory."""
+    from voyager import mapper_store
+    p = mapper_store.path(ed)
+    if not p.is_file():
+        return
+    con = sqlite3.connect(f"file:{Path(p).as_posix()}?mode=ro", uri=True)
+    try:
+        have = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        seen = set()
+        scanned = 0
+
+        # 1. anom_hit has explicit idx, st, host, t, raw (highest-signal events first)
+        if "anom_hit" in have:
+            cur = con.execute("SELECT idx, st, min(t), host, raw FROM anom_hit GROUP BY h ORDER BY 3")
+            for idx, st, t, host, raw in cur:
+                if scanned >= MAX_RAW_SCAN:
+                    return
+                if not raw:
+                    continue
+                h = hashlib.sha1(raw.encode("utf-8", "replace")).digest()
+                if h in seen:
+                    continue
+                seen.add(h)
+                scanned += 1
+                src = " · ".join(x for x in (idx, st) if x) or "http"
+                yield src, t, host or "", raw
+
+        # 2. kind_ex + kind_fam joined with sample_ev (covers hourly representative HTTP events)
+        if {"sample_ev", "kind_ex"}.issubset(have):
+            q = ("SELECT DISTINCT k.run, e.t, e.raw FROM kind_ex k JOIN sample_ev e ON e.id = k.ev "
+                 "ORDER BY e.t LIMIT ?")
+            for run, t, raw in con.execute(q, (MAX_RAW_SCAN,)):
+                if scanned >= MAX_RAW_SCAN:
+                    return
+                if not raw:
+                    continue
+                h = hashlib.sha1(raw.encode("utf-8", "replace")).digest()
+                if h in seen:
+                    continue
+                seen.add(h)
+                scanned += 1
+                yield _run_source(run), t, "", raw
+
+        # 3. Remaining sample_ev rows
+        if "sample_ev" in have and scanned < MAX_RAW_SCAN:
+            for t, raw in con.execute("SELECT t, raw FROM sample_ev ORDER BY t LIMIT ?", (MAX_RAW_SCAN - scanned,)):
+                if not raw:
+                    continue
+                h = hashlib.sha1(raw.encode("utf-8", "replace")).digest()
+                if h in seen:
+                    continue
+                seen.add(h)
+                scanned += 1
+                yield "mapped logs", t, "", raw
+    except sqlite3.Error:
+        return
+    finally:
+        con.close()
+
+
+def _run_source(run):
+    """Turn a mapper.db run path like groups/g01/raw/web__access into 'web · access'."""
+    s = str(run or "").strip()
+    if "/raw/" in s:
+        tail = s.split("/raw/", 1)[1]
+        if "__" in tail:
+            a, b = tail.split("__", 1)
+            return f"{a} · {b}"
+        return tail
+    return s or "mapped logs"
+
+
+def _analyze_http_logs(ed):
+    """Run Payload Analyzer's assessor + analyzer against HTTP events in mapper.db."""
+    try:
+        ass = vendored.module("payload_assessor")
+        pan = vendored.module("payload_analyzer")
+        rb = vendored.module("report_builder")
+        from voyager import attack_store
+    except Exception:
+        return [], 0
+
+    groups = {}
+    total_http = 0
+    for log_src, t, host, raw in _iter_mapper_http_events(ed):
+        parsed = _extract_http(raw, host_fallback=host)
+        if parsed is None:
+            continue
+        total_http += 1
+        site, uri, query, cip, status, method = parsed
+        key = (site, uri, query)
+        g = groups.get(key)
+        if g is None:
+            if len(groups) >= MAX_GROUPS:
+                continue
+            g = groups[key] = {
+                "count": 0, "et": None, "lt": None, "src": set(), "status": set(),
+                "action": set(), "log_sources": set(), "methods": set(),
+            }
+        g["count"] += 1
+        if t is not None:
+            g["et"] = t if g["et"] is None or t < g["et"] else g["et"]
+            g["lt"] = t if g["lt"] is None or t > g["lt"] else g["lt"]
+        if cip and cip != "-":
+            g["src"].add(cip)
+        if status and status != "-":
+            g["status"].add(status)
+        if method:
+            g["methods"].add(method)
+        if log_src:
+            g["log_sources"].add(log_src)
+
+    if not groups:
+        return [], total_http
+
+    # Feed normalized records into Payload Analyzer's assessor -> analyzer pipeline
+    key_meta = {}
+    items = []
+    digest = hashlib.sha256()
+    for idx, (key, g) in enumerate(groups.items(), 1):
+        site, uri, query = key
+        rec = {
+            "site": site,
+            "uri_path": uri,
+            "uri_query": query,
+            "count": str(g["count"]),
+            "et": str(g["et"]) if g["et"] is not None else "",
+            "lt": str(g["lt"]) if g["lt"] is not None else "",
+            "src": sorted(g["src"]),
+            "status": sorted(g["status"]),
+            "action": sorted(g["methods"]) or ["allowed"],
+        }
+        try:
+            assessed = list(ass.analyze_record(rec, idx, DEPTH))
+        except Exception:
+            continue
+        if not assessed:
+            continue
+        digest.update(f"{site}|{uri}|{query}".encode("utf-8", "replace"))
+        key_meta[(site, uri)] = g
+        items.extend(assessed)
+
+    if not items:
+        return [], total_http
+
+    try:
+        report = pan.build_report(items, "mapper_http_logs", digest.hexdigest())
+    except Exception:
+        return [], total_http
+
+    labels = getattr(rb, "LABELS", {}) or {}
+    attack_cats = getattr(rb, "ATTACK", set()) or set()
+    out = []
+    for u in report.get("units") or []:
+        cat = str(u.get("effective_category") or "").strip()
+        if not cat or (attack_cats and cat not in attack_cats):
+            continue
+        an = u.get("analysis") or {}
+        rules = list(an.get("rule_ids") or [])
+        decoded = str(u.get("final_decoded_value") or u.get("raw_value") or "")
+        phase, lane, _primary = attack_store._phase((cat, rules, an, decoded))
+        if not phase:
+            phase = "probing"
+
+        sites, paths, ips, statuses, log_sources = set(), set(), set(), set(), set()
+        reqs = 0
+        t0, t1 = None, None
+        for occ in u.get("occurrences") or []:
+            tgt = occ.get("target") or {}
+            act = occ.get("activity") or {}
+            s_site = str(tgt.get("site") or "").strip()
+            s_path = str(tgt.get("uri_path") or "").strip()
+            if s_site:
+                sites.add(s_site)
+            if s_path:
+                paths.add(s_path)
+            meta = key_meta.get((s_site, s_path))
+            if meta:
+                log_sources.update(meta["log_sources"])
+                if meta["et"] is not None:
+                    t0 = meta["et"] if t0 is None or meta["et"] < t0 else t0
+                if meta["lt"] is not None:
+                    t1 = meta["lt"] if t1 is None or meta["lt"] > t1 else t1
+            for ip in act.get("source_ips") or []:
+                if ip:
+                    ips.add(str(ip))
+            for st in act.get("statuses") or []:
+                if st:
+                    statuses.add(str(st))
+            reqs += int(act.get("request_count") or 0)
+
+        out.append({
+            "origin": "http_logs",
+            "log_source": sorted(log_sources)[0] if log_sources else "http logs",
+            "log_sources": sorted(log_sources),
+            "category": cat,
+            "category_label": labels.get(cat) or cat.replace("_", " ").capitalize(),
+            "stage": phase,
+            "lane": str(lane or ""),
+            "sev": STAGE_SEV.get(phase, "low"),
+            "site": sorted(sites)[0] if sites else "",
+            "sites": sorted(sites),
+            "uri_path": sorted(paths)[0] if paths else "",
+            "param": str(u.get("parameter_name") or ""),
+            "decoded": decoded[:420],
+            "summary": str(an.get("summary") or ""),
+            "techniques": list(an.get("techniques") or []),
+            "rules": rules[:6],
+            "source_ips": sorted(ips),
+            "statuses": sorted(statuses),
+            "requests": max(1, reqs),
+            "t0": t0,
+            "t1": t1,
+        })
+    return out, total_http
+
+
+def _read_network_runs(inv_dir):
+    """Read classified payloads from any dedicated network/*/attack.db runs of the investigation."""
+    from voyager.analyzers.incident import network as net_mod
+    labels = net_mod._labels()
+    out = []
+    for jid, title, nd in net_mod.runs(inv_dir):
+        db = nd / "attack.db"
+        if not db.is_file():
+            continue
+        con = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True)
+        try:
+            q = ",".join("?" * len(net_mod.STAGES))
+            rows = con.execute(
+                "SELECT p.id, p.cat, p.phase, p.lane, p.rules, p.param, coalesce(p.value, p.raw, ''), "
+                "t.site, t.path, min(g.t), max(coalesce(g.t_last, g.t)), sum(g.requests) "
+                "FROM payload p JOIN target t ON t.id = p.target JOIN grp g ON g.payload = p.id "
+                f"WHERE p.phase IN ({q}) GROUP BY p.id ORDER BY sum(g.requests) DESC LIMIT 400",
+                net_mod.STAGES,
+            ).fetchall()
+            for pid, cat, phase, lane, rules_s, param, val, site, path, t0, t1, reqs in rows:
+                ips = [r[0] for r in con.execute(
+                    "SELECT DISTINCT a.ip FROM grp g JOIN srcset_ip x ON x.srcset = g.srcset "
+                    "JOIN ip a ON a.id = x.ip WHERE g.payload = ? LIMIT 25", (pid,)
+                )]
+                st_set = set()
+                for (st_raw,) in con.execute("SELECT statuses FROM grp WHERE payload = ? LIMIT 40", (pid,)):
+                    if not st_raw:
+                        continue
+                    try:
+                        parsed = json.loads(st_raw)
+                        if isinstance(parsed, list):
+                            st_set.update(str(x) for x in parsed if x)
+                    except ValueError:
+                        st_set.add(str(st_raw))
+                rules = []
+                if rules_s:
+                    try:
+                        parsed_r = json.loads(rules_s)
+                        if isinstance(parsed_r, list):
+                            rules = [str(x) for x in parsed_r]
+                    except ValueError:
+                        rules = [str(rules_s)]
+                out.append({
+                    "origin": "network_run",
+                    "run_id": jid,
+                    "log_source": f"network analysis · {title}",
+                    "log_sources": [f"network analysis · {title}"],
+                    "category": cat,
+                    "category_label": labels.get(cat) or cat.replace("_", " ").capitalize(),
+                    "stage": phase,
+                    "lane": str(lane or ""),
+                    "sev": STAGE_SEV.get(phase, "low"),
+                    "site": str(site or ""),
+                    "sites": [str(site)] if site else [],
+                    "uri_path": str(path or ""),
+                    "param": str(param or ""),
+                    "decoded": str(val or "")[:420],
+                    "summary": f"{labels.get(cat) or cat} ({phase}) via {param or 'request'}",
+                    "techniques": [],
+                    "rules": rules[:6],
+                    "source_ips": sorted(ips),
+                    "statuses": sorted(st_set),
+                    "requests": int(reqs or 0),
+                    "t0": t0,
+                    "t1": t1,
+                })
+        except sqlite3.Error:
+            continue
+        finally:
+            con.close()
+    return out
+
+
+def match_http_logs(ed, episodes=None):
+    """Build the unified http_analysis structure for workspace.snapshot():
+    combines Payload Analyzer matches from mapper.db HTTP logs and any network/*/attack.db runs,
+    cross-linked with investigation episodes."""
+    ed = Path(ed)
+    http_items, total_http = _analyze_http_logs(ed)
+    net_items = _read_network_runs(ed.parent)
+    combined = http_items + net_items
+
+    # Cross-link with episodes sharing source or overlapping time + target/IP
+    eps = list(episodes or [])
+    for it in combined:
+        linked_eps = []
+        it_sources = set(it.get("log_sources") or [])
+        it_ips = set(it.get("source_ips") or [])
+        it_site = (it.get("site") or "").lower()
+        t0, t1 = it.get("t0"), it.get("t1")
+        for ep in eps:
+            ep_src = ep.get("source") or ""
+            ep_hosts = {str(h).lower() for h in (ep.get("hosts") or [])}
+            ep_ents = {str(x.get("value") or "") for x in (ep.get("ents") or [])}
+            overlap_time = True
+            if t0 is not None and ep.get("t") is not None:
+                et0 = ep["t"]
+                et1 = ep.get("t1") if ep.get("t1") is not None else et0
+                it_end = t1 if t1 is not None else t0
+                overlap_time = not (it_end < et0 - 3600 or t0 > et1 + 3600)
+            if not overlap_time:
+                continue
+            if (ep_src and ep_src in it_sources) or (it_site and it_site in ep_hosts) or (it_ips & ep_ents):
+                linked_eps.append(ep["id"])
+        it["episodes"] = linked_eps[:12]
+
+    combined.sort(key=lambda x: (
+        STAGE_RANK.get(x["stage"], 9),
+        -int(x.get("requests") or 0),
+        x.get("t0") is None,
+        x.get("t0") or 0,
+        x.get("site") or "",
+    ))
+    for i, it in enumerate(combined, 1):
+        it["id"] = f"H{i}"
+
+    cats = {}
+    stages = {"exploitation": 0, "extraction": 0, "enumeration": 0, "probing": 0}
+    all_sites, all_ips = set(), set()
+    for it in combined:
+        c = it["category_label"]
+        cats[c] = cats.get(c, 0) + 1
+        if it["stage"] in stages:
+            stages[it["stage"]] += 1
+        all_sites.update(it.get("sites") or [])
+        all_ips.update(it.get("source_ips") or [])
+
+    return {
+        "stats": {
+            "total_http_events": total_http,
+            "matched_payloads": len(combined),
+            "from_http_logs": len(http_items),
+            "from_network_runs": len(net_items),
+            "stages": stages,
+            "categories": cats,
+            "sites": sorted(all_sites),
+            "source_ips": sorted(all_ips),
+        },
+        "items": combined[:500],
+    }

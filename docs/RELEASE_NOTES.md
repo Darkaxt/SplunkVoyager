@@ -1,5 +1,15 @@
 # Release notes
 
+## Release 17.0 (2026-12-12): OGI-style pure-Python Maltego workstation, log-source graph, HTTP Payload Analyzer matching & PDF report export
+
+- **OGI-inspired 4-region Maltego workstation (100% pure Python + zero-dependency HTML5 Canvas 2D, AppLocker-safe):**
+  - **Left Entity & Log Source Palette:** Draggable SOC entity types (`Account`, `IP`, `Host`, `Domain`, `URL`, `Email`, `Password/Secret`, `Command/Keyword`) to drop & expand directly in Splunk, plus a live searchable **Log Sources (`index · sourcetype`)** list with event volume and severity dots.
+  - **Interactive HiDPI Canvas 2D Graph:** Models exact relationships across **Key Entities ↔ Log Sources ↔ Discovered Signal Entities ↔ Attack Episodes ↔ HTTP Payloads ↔ Credentials** with 5 layout presets (`Force-directed`, `Log Source Hub`, `Attack Flow (Layered)`, `Concentric`, `By Entity Type`), floating `Filters` & `Ctrl+F` search overlays, marquee multi-select (`Shift+Drag`), Undo/Redo, persisted node positions, and right-click Maltego context menu (*Search & Expand in Splunk*, *1-hop / 2-hop Focus*, *Pin / Hide*, *Mark Baseline*).
+  - **Right Context Inspector:** Shows full properties, clickable **Connections** (pan/focus on click), inline evidence/payload previews, and one-click Splunk expansion for any selected node.
+  - **Multi-Tab Bottom Investigation Dock:** Unifies **`Timeline`** (multi-lane NLE video-editor timeline synced live to the graph), **`Attack Chain`** (Forest-to-Trees answers, ordered episodes & actions), **`Key Events`** (searchable raw/episode log table), **`HTTP & Network`** (Payload Analyzer matches), and **`Entities & Creds`** (indicators, logons & clear credentials).
+- **HTTP logs matched against Payload Analyzer logic (`voyager/analyzers/incident/http_match.py`):** Automatically parses HTTP log events stored in `mapper.db`, runs SplunkVoyager's pure-Python `payload_assessor` + `payload_analyzer` classification (`exploitation`, `extraction`, `enumeration`, `probing` across SQLi, RCE, LFI, XSS, etc.), merges them with any dedicated `network/*/attack.db` runs, links them to graph nodes & episodes, and surfaces them in the **`HTTP & Network`** tab.
+- **PDF-ready Executive Report export (`?what=pdf`):** The printable PDF-like executive report is now a dedicated one-click **`PDF Report`** capability in the workspace toolbar (alongside self-contained offline **`Export HTML`** and **`Workbook`** `.xlsx`).
+
 ## Release 16.1 (2026-12-12): proactive background report refresh after updates & per-entity search transparency
 
 - **Proactive background report refresh on startup/update:** Right after an auto-update restarts Voyager, a background
