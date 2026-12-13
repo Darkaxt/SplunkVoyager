@@ -759,6 +759,89 @@ class RouteTest(unittest.TestCase):
         self.assertNotIn("1599", page)
         self.assertNotIn("password K121", page)
 
+    def test_cloud_ocsf_execute_command_parsed_masked_and_pdf_graph_compacts_outliers_with_source_areas(self):
+        """Release 18.22 (issue #1): truncated Cloud API cloud audit OCSF ExecuteCommand JSON extracts the
+        inner shell command with Cloud API session token secrets masked, and the PDF graph docks far-away disconnected
+        islands tightly beside the main graph while drawing shaded Log Source Area hulls."""
+        from voyager.analyzers.incident import pdf_report, workspace as ws_mod
+
+        akid = "ASIA000000000EXAMPLE"
+        secret = "Hyp8aBcDeFgHiJkLmNoPqRsTuVwXyZ012345+/AB"
+        token = "IQoJb3JpZ2luX2VjEJ3//////////wEaCWV1LXdlc3QtMSJHMEUCIQD1234567890abcdef"
+        # Truncated Cloud API cloud audit OCSF ExecuteCommand JSON (matches real Splunk E21 screenshot)
+        cloud_raw = (
+            '{"actor":{"invoked_by":"Cloud API Internal","session":{"uid":"AROAEXAMPLE:alice.ops"}},"api":{"operation":"ExecuteCommand",'
+            '"request":{"data":"{\\"cluster\\":\\"res:cld:ecs:eu-west-1:111:cluster/web-prod\\",\\"container\\":\\"php\\",'
+            '\\"command\\":\\"/bin/bash -c \'CLOUD_ACCESS_KEY_ID=' + akid + ' CLOUD_SECRET_ACCESS_KEY=' + secret +
+            ' CLOUD_SESSION_TOKEN=' + token + ' /bin/bash\'\\"}"},"service":{"name":"ecs.cloud.example"}},'
+            '"category_name":"Application Activity","cloud":{"region":"eu-west-1"},"src_endpoint":{"ip":"198.51.100.44"},'
+            '"unmapped":{"userIdentity.sessionContext.sessionIssuer.userName":"ReservedSSO_Admin_12345"'
+        )  # deliberately truncated!
+
+        summary, fields = ws_mod._interpret_event(cloud_raw)
+        self.assertIn("Cloud API ExecuteCommand", summary)
+        self.assertEqual(fields.get("container"), "php")
+        self.assertIn("web-prod", fields.get("cluster", ""))
+        self.assertIn("/bin/bash -c", fields.get("command", ""))
+        self.assertEqual(fields.get("user"), "ReservedSSO_Admin_12345")
+        # All 3 Cloud API secrets MUST be masked in both summary and fields['command']
+        for sec in (akid, secret, token):
+            self.assertNotIn(sec, summary)
+            self.assertNotIn(sec, fields.get("command", ""))
+        self.assertIn("ASIA****", fields["command"])
+        self.assertIn("CLOUD_SECRET_ACCESS_KEY=****", fields["command"])
+        self.assertIn("CLOUD_SESSION_TOKEN=****", fields["command"])
+
+        # Verify PDF graph draws Log Source Areas (`pdf-src-area`) and compacts a far-away 2-node island
+        nodes = [
+            {"id": "key:a", "layer": "key", "typ": "host", "label": "app-01", "sev": "high", "is_key": True, "deg": 2,
+             "src": "corp_sec · auditd", "x": 0.0, "y": 0.0},
+            {"id": "ent:ip:1", "layer": "entity", "typ": "ip", "label": "10.0.0.1", "sev": "high", "is_key": False, "deg": 1,
+             "src": "corp_sec · auditd", "x": 120.0, "y": 40.0},
+            {"id": "ent:ip:2", "layer": "entity", "typ": "ip", "label": "10.0.0.2", "sev": "medium", "is_key": False, "deg": 1,
+             "src": "corp_sec · auditd", "x": 60.0, "y": 130.0},
+            # Stray disconnected 2-node island sitting way out at (2400, -1800)
+            {"id": "ent:host:far1", "layer": "entity", "typ": "host", "label": "ecs-php", "sev": "high", "is_key": False, "deg": 1,
+             "src": "corp_sec · cloud:audit", "x": 2400.0, "y": -1800.0},
+            {"id": "ent:account:far2", "layer": "entity", "typ": "account", "label": "alice.ops", "sev": "high", "is_key": False, "deg": 1,
+             "src": "corp_sec · cloud:audit", "x": 2520.0, "y": -1760.0},
+        ]
+        edges = [
+            {"from": "key:a", "to": "ent:ip:1", "sev": "high", "hard": False, "cat": "detection", "label": "curl POST", "count": 1},
+            {"from": "key:a", "to": "ent:ip:2", "sev": "medium", "hard": False, "cat": "ids_cmd", "label": "Suricata alert", "count": 1},
+            {"from": "ent:host:far1", "to": "ent:account:far2", "sev": "high", "hard": False, "cat": "detection", "label": "ExecuteCommand", "count": 1},
+        ]
+        svg = pdf_report._render_graph_svg({"nodes": nodes, "edges": edges})
+        # 1. Shaded Log Source Areas emitted for BOTH log sources
+        self.assertIn('class="pdf-src-area"', svg)
+        self.assertIn('data-source="corp_sec · auditd"', svg)
+        self.assertIn('data-source="corp_sec · cloud:audit"', svg)
+        # 2. ViewBox width & height stay compact (NOT stretched to 2500+ px by the far-away island!)
+        import re as _re
+        m_vb = _re.search(r'viewBox="([^"]+)"', svg)
+        self.assertIsNotNone(m_vb)
+        _vx0, _vy0, vw, vh = [float(x) for x in m_vb.group(1).split()]
+        self.assertLess(vw, 950.0)
+        self.assertLess(vh, 650.0)
+
+        # 3. Full PDF rendering of the truncated Cloud API ExecuteCommand event masks secrets & shows CMD box
+        snap = {
+            "title": "Cloud API Exec Case", "keys": ["ecs-php"], "period": [1700000000, 1700003600], "written": 1700003600,
+            "kpis": {"episodes_signal": 1, "high_sev_count": 1}, "answers": [], "series": {},
+            "episodes": [{
+                "id": "E21", "t": 1700001000, "t1": 1700001000, "source": "corp_sec · cloud:audit",
+                "kind": "detection", "what": "Secret", "headline": "Secret", "summary": "raw", "sev": "high", "state": "chain",
+                "hosts": ["ecs-php"], "det_items": [], "ents": [], "kinds": [],
+                "events": [[1700001000, "ecs-php", cloud_raw, "raw json", {}]],
+            }],
+            "relations": [], "entities": [], "logons": {}, "http_analysis": {}, "indicators": [], "actions": [], "scope": [],
+        }
+        page = pdf_report.render_pdf_report("Cloud API Exec Case", snap, creds=[], marked=[])
+        self.assertIn('<span class="pdf-cmd-lbl">CMD</span>', page)
+        self.assertIn("Cloud API ExecuteCommand", page)
+        for sec in (akid, secret, token):
+            self.assertNotIn(sec, page)
+
     def test_the_export_is_one_self_contained_report_with_the_marks(self):
         """R12: one HTML file holding the interactive Maltego workspace, timeline, focused report and marks,
         nothing fetched: it opens offline and never uses unsafe HTML sinks."""

@@ -290,16 +290,66 @@
         }
         return { summary: parts.join(" · "), fields };
       }
-      if (obj) {
-        const evName = obj.eventName || (obj.api && obj.api.operation) || "";
-        if (evName || obj.eventSource || obj.userIdentity) {
-          const evSrc = String(obj.eventSource || (obj.api && obj.api.service && obj.api.service.name) || "").replace(/\.cloud\.com$/, "");
-          const ui = obj.userIdentity || {};
-          let user = String(ui.userName || (obj.actor && obj.actor.user && obj.actor.user.name) || ui.arn || ui.principalId || "");
-          if (user.startsWith("arn:") && user.includes("/")) user = user.split("/").pop();
-          const srcIp = String(obj.sourceIPAddress || (obj.src_endpoint && obj.src_endpoint.ip) || "");
-          const region = String(obj.cloudRegion || (obj.cloud && obj.cloud.region) || "");
-          const parts = ["Cloud API " + evName + (evSrc ? " (" + evSrc + ")" : "")];
+      // 2. Cloud API cloud audit / Cloud API cloud audit (OCSF / cloud audit) JSON (complete OR truncated)
+      const isCloudJson = (obj && (obj.eventName || obj.eventSource || obj.userIdentity || (obj.api && obj.api.operation) || obj.category_name)) ||
+        (!obj && (blob.includes('"eventName"') || blob.includes('"eventSource"') || blob.includes('"userIdentity"') ||
+          blob.includes('"ExecuteCommand"') || blob.includes('"category_name"') || blob.includes('"api"')));
+      if (isCloudJson) {
+        const maskCloudSecrets = (txt) => String(txt || "")
+          .replace(/\b((?:AKIA|ASIA)[0-9A-Z]{16})\b/g, (_, k) => k.slice(0, 4) + "****")
+          .replace(/((?:[A-Za-z0-9]+[_-]){0,3}(?:password|passwd|pass|pwd|secret|token|api[_-]?key|access[_-]?key|auth[_-]?token|client[_-]?secret|authorization)["']?\s*[=:]\s*["']?)([^\s"'&,;\\]+)/gi, "$1****");
+        const grabStr = (k) => { const m = new RegExp('"' + k + '"\\s*:\\s*"([^"]+)"').exec(blob); return m ? m[1] : ""; };
+        const apiObj = (obj && obj.api && typeof obj.api === "object") ? obj.api : {};
+        const svcObj = (apiObj.service && typeof apiObj.service === "object") ? apiObj.service : {};
+        const reqObj = (apiObj.request && typeof apiObj.request === "object") ? apiObj.request : {};
+        const evName = String((obj && obj.eventName) || apiObj.operation || grabStr("operation") || grabStr("eventName") || "");
+        const evSrc = String((obj && obj.eventSource) || svcObj.name || grabStr("eventSource") || "").replace(/\.cloud\.com$/, "");
+        const ui = (obj && obj.userIdentity && typeof obj.userIdentity === "object") ? obj.userIdentity : {};
+        const actor = (obj && obj.actor && typeof obj.actor === "object") ? obj.actor : {};
+        const actUser = (actor.user && typeof actor.user === "object") ? actor.user : {};
+        const unmap = (obj && obj.unmapped && typeof obj.unmapped === "object") ? obj.unmapped : {};
+        let user = String(ui.userName || actUser.name || ui.arn || ui.principalId || "");
+        if (!user) {
+          const iss = unmap["userIdentity.sessionContext.sessionIssuer.userName"] || grabStr("userIdentity\\.sessionContext\\.sessionIssuer\\.userName");
+          const sess = (actor.session && actor.session.uid) || "";
+          user = String(iss || sess || "");
+        }
+        if (user.startsWith("arn:") && user.includes("/")) user = user.split("/").pop();
+        const srcIp = String((obj && obj.sourceIPAddress) || (obj && obj.src_endpoint && obj.src_endpoint.ip) || grabStr("ip") || grabStr("sourceIPAddress") || "");
+        const region = String((obj && obj.cloudRegion) || (obj && obj.cloud && obj.cloud.region) || grabStr("region") || grabStr("cloudRegion") || "");
+
+        let reqData = (obj && obj.requestParameters) || reqObj.data || null;
+        if (typeof reqData === "string" && reqData.trim().startsWith("{")) {
+          const parsedReq = parseRelaxed(reqData);
+          if (parsedReq) reqData = parsedReq;
+        }
+        let cmd = "", container = "", cluster = "";
+        if (reqData && typeof reqData === "object") {
+          cmd = String(reqData.command || reqData.cmd || "");
+          container = String(reqData.container || reqData.containerName || "");
+          cluster = String(reqData.cluster || reqData.task || "");
+        }
+        if (!cmd) {
+          const mCmd = /\\?"command\\?"\s*:\s*\\?"((?:[^"\\]|\\\\|\\[^"])*)/i.exec(blob);
+          if (mCmd) {
+            cmd = mCmd[1].replace(/\\+"/g, '"').replace(/\\\\/g, "\\").replace(/\\n/g, " ").replace(/\\t/g, " ").trim();
+          }
+        }
+        if (!container) {
+          const mCtr = /\\?"container\\?"\s*:\s*\\?"((?:[^"\\]|\\\\|\\[^"])+)/i.exec(blob);
+          if (mCtr) container = mCtr[1].trim();
+        }
+        if (!cluster) {
+          const mCl = /\\?"cluster\\?"\s*:\s*\\?"((?:[^"\\]|\\\\|\\[^"])+)/i.exec(blob);
+          if (mCl) cluster = mCl[1].trim();
+        }
+        if (cmd) cmd = maskCloudSecrets(cmd);
+
+        if (evName || evSrc || cmd || user) {
+          const parts = ["Cloud API " + (evName || "API") + (evSrc ? " (" + evSrc + ")" : "")];
+          if (container) { fields.container = container; parts.push("container=" + container); }
+          if (cluster) { fields.cluster = trunc(cluster, 80); parts.push("cluster=" + trunc(cluster, 50)); }
+          if (cmd) { fields.command = cmd.slice(0, 4000); parts.push("cmd=" + trunc(cmd, 140)); }
           if (user) { fields.user = user; parts.push("user " + trunc(user, 70)); }
           if (srcIp) { fields.src_ip = srcIp; parts.push("from " + srcIp); }
           if (region) { fields.region = region; parts.push(region); }
@@ -446,6 +496,7 @@
     cats: { user_cred: true, ids_cmd: true, http: true, detection: true, exfil: true, cred: true, logon: true, change: true, source: true },
     sevs: { high: true, medium: true, low: true },
     showEdgeLabels: true,
+    showSourceAreas: true,
     fadeUnselected: true,
     activeTab: "timeline",
     evFilter: { q: "", sev: "all" },
@@ -841,6 +892,41 @@
       }
     }
 
+    // Assign each node its primary log source (for Log Source Areas shading & gentle cohesion)
+    const srcWeights = new Map();
+    const bumpSrc = (nid, srcs, w) => {
+      if (!nid || !Array.isArray(srcs) || !srcs.length) return;
+      let m = srcWeights.get(nid);
+      if (!m) { m = new Map(); srcWeights.set(nid, m); }
+      const wt = Math.max(1, Math.min(10, Number(w || 1)));
+      for (const s of srcs) {
+        const ss = String(s || "").trim();
+        if (ss) m.set(ss, (m.get(ss) || 0) + wt);
+      }
+    };
+    for (const n of nodes) {
+      if (n.layer === "source") bumpSrc(n.id, [n.label], 5);
+      else if (n.data && Array.isArray(n.data.sources)) bumpSrc(n.id, n.data.sources, 1);
+    }
+    for (const e of edges) {
+      if (e.sources && e.sources.length) {
+        bumpSrc(e.from, e.sources, e.count || 1);
+        bumpSrc(e.to, e.sources, e.count || 1);
+      }
+    }
+    for (const n of nodes) {
+      const m = srcWeights.get(n.id);
+      if (m && m.size) {
+        let bestS = "", bestW = -1;
+        for (const [s, w] of m.entries()) {
+          if (w > bestW || (w === bestW && s < bestS)) { bestS = s; bestW = w; }
+        }
+        n.primarySource = bestS;
+      } else {
+        n.primarySource = "";
+      }
+    }
+
     // Build adjacency map
     const adj = new Map();
     for (const n of nodes) adj.set(n.id, new Set());
@@ -1191,6 +1277,12 @@
               const fx = (dx / dist) * f, fy = (dy / dist) * f;
               du.x += fx; du.y += fy;
               dv.x -= fx; dv.y -= fy;
+              // Gentle same-source cohesion so entities from the same log source form tidy zones
+              if (u.primarySource && u.primarySource === v.primarySource && dist > k * 0.9) {
+                const pull = (dist - k * 0.9) * 0.12;
+                du.x -= (dx / dist) * pull; du.y -= (dy / dist) * pull;
+                dv.x += (dx / dist) * pull; dv.y += (dy / dist) * pull;
+              }
             }
           }
           for (const e of cEdges) {
@@ -1246,10 +1338,10 @@
         packed.push({ comp, local, w: bw, h: bh });
       }
 
-      // Pack multi-node components on horizontal shelves with compact gaps
-      const gap = 95;
+      // Pack multi-node components tightly beside the main component (no wasted empty corners)
+      const gap = 64;
       const totalArea = packed.reduce((acc, b) => acc + b.w * b.h, 0);
-      const rowTarget = Math.max(820, Math.sqrt(totalArea) * 1.45);
+      const rowTarget = Math.max(760, Math.sqrt(totalArea) * 1.48);
       let rx = 0, ry = 0, rowH = 0;
       for (const box of packed) {
         if (rx > 0 && rx + box.w > rowTarget) {
@@ -1457,6 +1549,153 @@
     renderCanvas();
   }
 
+  const SRC_AREA_PAL = [
+    [56, 189, 248],  // sky
+    [167, 139, 250], // violet
+    [52, 211, 153],  // emerald
+    [251, 191, 36],  // amber
+    [244, 114, 182], // pink
+    [129, 140, 248], // indigo
+    [34, 211, 238],  // cyan
+    [251, 146, 60],  // orange
+  ];
+
+  function srcAreaRgb(srcName) {
+    const s = String(srcName || "");
+    let h = 0;
+    for (let i = 0; i < s.length; i++) h = ((h * 33) + s.charCodeAt(i)) >>> 0;
+    return SRC_AREA_PAL[h % SRC_AREA_PAL.length];
+  }
+
+  function convexHullPts(pts) {
+    const sorted = pts.slice().sort((a, b) => (a.x - b.x) || (a.y - b.y));
+    if (sorted.length <= 2) return sorted;
+    const cross = (o, a, b) => (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
+    const lo = [], hi = [];
+    for (let i = 0; i < sorted.length; i++) {
+      while (lo.length >= 2 && cross(lo[lo.length - 2], lo[lo.length - 1], sorted[i]) <= 0) lo.pop();
+      lo.push(sorted[i]);
+    }
+    for (let j = sorted.length - 1; j >= 0; j--) {
+      while (hi.length >= 2 && cross(hi[hi.length - 2], hi[hi.length - 1], sorted[j]) <= 0) hi.pop();
+      hi.push(sorted[j]);
+    }
+    lo.pop(); hi.pop();
+    return lo.concat(hi);
+  }
+
+  function drawSourceAreas(ctx, vis, focusSet) {
+    if (!S.showSourceAreas) return;
+    const bySrc = new Map();
+    for (const n of S.nodes) {
+      if (!vis.has(n.id) || (focusSet && !focusSet.has(n.id))) continue;
+      const src = (n.primarySource || "").trim();
+      if (!src) continue;
+      const p = S.pos.get(n.id);
+      if (!p) continue;
+      if (!bySrc.has(src)) bySrc.set(src, []);
+      bySrc.get(src).push({ n, p, sp: worldToScreen(p.x, p.y) });
+    }
+    const maxWorldDist = 360;
+    const clusters = [];
+    const covered = new Set();
+    const entries = Array.from(bySrc.entries()).sort((a, b) => b[1].length - a[1].length || a[0].localeCompare(b[0]));
+    for (const [src, items] of entries) {
+      let rem = items.slice();
+      while (rem.length) {
+        const cl = [rem.shift()];
+        let changed = true;
+        while (changed) {
+          changed = false;
+          const still = [];
+          for (const cand of rem) {
+            if (cl.some((m) => Math.hypot(cand.p.x - m.p.x, cand.p.y - m.p.y) <= maxWorldDist)) {
+              cl.push(cand); changed = true;
+            } else still.push(cand);
+          }
+          rem = still;
+        }
+        if (cl.length >= 2) { clusters.push({ src, items: cl }); covered.add(src); }
+      }
+      if (!covered.has(src) && items.length === 1) clusters.push({ src, items });
+    }
+
+    const pad = Math.max(24, Math.min(54, 38 * S.cam.z));
+    ctx.save();
+    for (const { src, items } of clusters) {
+      const [r, g, b] = srcAreaRgb(src);
+      const spts = items.map((x) => x.sp);
+      let lx = 0, ly = 0;
+      ctx.beginPath();
+      if (spts.length === 1) {
+        const p = spts[0];
+        ctx.arc(p.x, p.y, pad, 0, Math.PI * 2);
+        lx = p.x - pad + 4; ly = p.y - pad - 10;
+      } else if (spts.length === 2) {
+        const p1 = spts[0], p2 = spts[1];
+        const dx = p2.x - p1.x, dy = p2.y - p1.y, dist = Math.hypot(dx, dy);
+        if (dist < 1) {
+          ctx.arc(p1.x, p1.y, pad, 0, Math.PI * 2);
+        } else {
+          const ang = Math.atan2(dy, dx);
+          ctx.arc(p1.x, p1.y, pad, ang + Math.PI / 2, ang + Math.PI * 1.5);
+          ctx.arc(p2.x, p2.y, pad, ang - Math.PI / 2, ang + Math.PI / 2);
+          ctx.closePath();
+        }
+        lx = Math.min(p1.x, p2.x) - pad * 0.5; ly = Math.min(p1.y, p2.y) - pad - 10;
+      } else {
+        const hull = convexHullPts(spts);
+        if (hull.length < 3) continue;
+        let cx = 0, cy = 0;
+        for (const p of hull) { cx += p.x; cy += p.y; }
+        cx /= hull.length; cy /= hull.length;
+        const exp = hull.map((p) => {
+          const ddx = p.x - cx, ddy = p.y - cy, dl = Math.max(1, Math.hypot(ddx, ddy));
+          return { x: p.x + (ddx / dl) * pad, y: p.y + (ddy / dl) * pad };
+        });
+        const k = exp.length;
+        const mids = exp.map((p, i) => {
+          const nx = exp[(i + 1) % k];
+          return { x: (p.x + nx.x) / 2, y: (p.y + nx.y) / 2 };
+        });
+        ctx.moveTo(mids[k - 1].x, mids[k - 1].y);
+        let minX = Infinity, minY = Infinity;
+        for (let i = 0; i < k; i++) {
+          ctx.quadraticCurveTo(exp[i].x, exp[i].y, mids[i].x, mids[i].y);
+          if (exp[i].x < minX) minX = exp[i].x;
+          if (exp[i].y < minY) minY = exp[i].y;
+        }
+        ctx.closePath();
+        lx = minX + 10; ly = minY - 8;
+      }
+      ctx.fillStyle = "rgba(" + r + "," + g + "," + b + ",0.09)";
+      ctx.fill();
+      ctx.strokeStyle = "rgba(" + r + "," + g + "," + b + ",0.46)";
+      ctx.lineWidth = 1.25;
+      ctx.setLineDash([6, 4]);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      // Source label pill at top-left of area
+      const lbl = truncMid(src, 34);
+      ctx.font = "600 10px ui-monospace, SFMono-Regular, Menlo, monospace";
+      const tw = ctx.measureText(lbl).width;
+      const pw = tw + 12, ph = 16;
+      const bx = lx, by = ly - ph / 2;
+      ctx.fillStyle = "rgba(11, 14, 23, 0.90)";
+      ctx.strokeStyle = "rgba(" + r + "," + g + "," + b + ",0.72)";
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.roundRect ? ctx.roundRect(bx, by, pw, ph, 4) : ctx.rect(bx, by, pw, ph);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = "rgb(" + r + "," + g + "," + b + ")";
+      ctx.textBaseline = "middle";
+      ctx.fillText(lbl, bx + 6, by + ph / 2);
+    }
+    ctx.restore();
+  }
+
   // ── Main Canvas 2D Render Loop (Curved Severity Links + Concrete Entity Nodes) ──
   function renderCanvas() {
     const canvas = $("#ws-graph");
@@ -1531,6 +1770,9 @@
     renderDensityBar(activeIds.size, visEdges.length);
     const resetBtn = $("#ws-reset-view");
     if (resetBtn) resetBtn.hidden = !(S.focusMode > 0 || S.search || S.tl.playhead !== null || S.hidden.size > 0 || S.chainOnly || S.expandedNodes.size > 0);
+
+    // 0. Draw Log Source Areas behind edges & nodes
+    drawSourceAreas(ctx, vis, focusSet);
 
     // 1. Draw Curved Severity-Colored Semantic Links & Record Geometry for Hit-Testing
     const dense = visEdges.length > 90;
@@ -2515,6 +2757,9 @@
       el("input", { type: "checkbox", checked: S.showEdgeLabels, onchange: (ev) => { S.showEdgeLabels = ev.target.checked; renderCanvas(); } }),
       el("span", { text: "Link labels" })));
     pop.appendChild(el("label", { class: "flt-row" },
+      el("input", { type: "checkbox", checked: S.showSourceAreas, onchange: (ev) => { S.showSourceAreas = ev.target.checked; renderCanvas(); } }),
+      el("span", { text: "Log source areas" })));
+    pop.appendChild(el("label", { class: "flt-row" },
       el("input", { type: "checkbox", checked: S.fadeUnselected, onchange: (ev) => { S.fadeUnselected = ev.target.checked; renderCanvas(); } }),
       el("span", { text: "Fade unselected" })));
   }
@@ -3125,7 +3370,7 @@
           const t = evRow[0], h = evRow[1], raw = evRow[2];
           let summary = evRow[3], fields = evRow[4] ? { ...evRow[4] } : {};
           const isPtrCmd = fields.command && /^(?:0x[0-9a-fA-F]{4,}\s*)+$/.test(String(fields.command).trim());
-          const needsReinterp = !summary || isPtrCmd || (raw && (summary.includes('{"') || (!fields.command && (raw.includes('"EXECVE"') || raw.includes('"PROCTITLE"') || raw.includes('"SYSCALL"') || raw.includes('"event_type":"alert"') || raw.includes('"event_type": "alert"')))));
+          const needsReinterp = !summary || isPtrCmd || (raw && (summary.includes('{"') || (!fields.command && (raw.includes('"EXECVE"') || raw.includes('"PROCTITLE"') || raw.includes('"SYSCALL"') || raw.includes('"event_type":"alert"') || raw.includes('"event_type": "alert"') || raw.includes('ExecuteCommand') || raw.includes('"category_name"') || (raw.includes('"api"') && raw.includes('command'))))));
           if (needsReinterp) {
             const ci = clientInterpretEvent(raw, ep);
             if (ci.summary) summary = ci.summary;

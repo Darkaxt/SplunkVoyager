@@ -1,5 +1,16 @@
 # Release notes
 
+## Release 18.22 (2026-12-13): Cloud API OCSF `ExecuteCommand` parsing & session token secret masking/extraction + compact graphs with shaded Log Source Areas
+
+- **Cloud API session token credential extraction & masking (`voyager/analyzers/incident/__init__.py`, `creds.py`, issue #1):**
+  - Broadened `_SECRET` multi-prefix matching (`(?:[a-z0-9]+[_-]){0,3}`) and `_AKID` (`AKIA|ASIA`) so **`CLOUD_ACCESS_KEY_ID=ASIA...`**, **`CLOUD_SECRET_ACCESS_KEY=...`**, **`CLOUD_SESSION_TOKEN=IQoJb3Jp...`**, and **`X-Cld-Security-Token=...`** embedded inside shell commands or JSON payloads are all extracted into the Credentials ledger (classified cleanly as `API Key ID`, `API Key`, and `Session Token`) and masked (`ASIA****`, `CLOUD_SECRET_ACCESS_KEY=****`, `CLOUD_SESSION_TOKEN=****`) everywhere outside `Credentials found`.
+- **Cloud API cloud audit / OCSF & cloud audit `ExecuteCommand` interpreter (`workspace.py`, `workspace.js`, `pdf_report.py`, issue #1):**
+  - Upgraded the Cloud API JSON event interpreter to parse **both complete and truncated** Cloud API OCSF / cloud audit events, unwrap double-encoded `api.request.data` / `requestParameters` JSON, extract `command` (masked), `container`, `cluster`, `operation`, `service`, and IAM/SSO issuer user (`unmapped["userIdentity.sessionContext.sessionIssuer.userName"]`), and auto-heal cached snapshots on the fly in both the Workspace Key Events tab and PDF Section 6.
+- **Compact Graph Framing & Shaded Log Source Areas (Web Maltego Canvas + PDF Vector SVG, issue #1):**
+  - Added automatic **disconnected-component docking** (`_compact_components_py` and `compactComponentsJS`) so stray isolated islands never force 70% empty whitespace margins into the graph `viewBox` — keeping the entire graph tightly zoomed and crisp even when syncing older saved `localStorage` positions.
+  - Added shaded **Log Source Areas** (smooth padded convex-hull zones with soft color fills, dashed borders, and compact monospace source label pills behind edges & nodes) plus gentle same-source layout cohesion in **both** the PDF Vector SVG (`Light` & `Dark`) and the live Web Maltego Canvas (toggleable via `Filters → Log source areas`).
+  - Bumped `REPORT_VERSION = 37`.
+
 ## Release 18.21 (2026-12-13): Aggregate identical events & correlations, dig into / filter unexplained activity spikes, and compact giant debug token-ID blobs
 
 - **Aggregated identical correlation badges & repeated Key Events (Workspace + PDF, issue #1):**

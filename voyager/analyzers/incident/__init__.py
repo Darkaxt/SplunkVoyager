@@ -71,20 +71,20 @@ RULE_PHASE = {"web.sqli": "access", "web.traversal": "access", "web.xss": "acces
 ENTRY = ("probing", "valid", "access", "execution", "persistence")
 # the report's format: raised when a release changes what the report says, so opening an investigation writes its
 # report again once (L6); not the app version, so an unrelated update rewrites nothing
-REPORT_VERSION = 36                       # Release 18.15: reject wildcard/glob secret patterns (hvs.*`), deduplicate locked accounts & enrich Logons drilldown
+REPORT_VERSION = 37                       # Release 18.15: reject wildcard/glob secret patterns (hvs.*`), deduplicate locked accounts & enrich Logons drilldown
 SEV_ORDER = {"high": 0, "medium": 1, "low": 2}
 
 _KEY = re.compile(r"(-----BEGIN [A-Z ]*PRIVATE KEY-{0,5})(.*?)(-----END [A-Z ]*PRIVATE KEY-----|$)", re.S)
-_SECRET = re.compile(r"(?i)((?:\b|(?<=\\[rnt]))(?:[a-z0-9]+_)?(?:password|passwd|pass|pwd|secret|token|api[_-]?key|access[_-]?key"
+_SECRET = re.compile(r"(?i)((?:\b|(?<=\\[rnt]))(?:[a-z0-9]+[_-]){0,3}(?:password|passwd|pass|pwd|secret|token|api[_-]?key|access[_-]?key"
                      r"|auth[_-]?token|client[_-]?secret|authorization)[\"']?\s*[=:]\s*[\"']?"
                      r"(?:(?:basic|bearer|digest|negotiate|ntlm|token|apikey|api[_-]?key|oauth|hawk|kerberos|wsse|cloud4-[a-z0-9-]+|cloud|hmac-?sha-?\d+|scram-?sha-?\d+(?:-plus)?|dpop|vapid|hoba|mutual)\s+)?)((?:(?!\\+(?:[rnt]|[\"']|u00(?:26|22|27|20|3[ce]|0[ad]|09)))[^\s\"'&,;|])+)")
 # an auth scheme and its credential anywhere (field digest, 2026-12-10: "Authorization: Basic <credential>" kept it)
 _SCHEME = re.compile(r"(?i)(\b(?:basic|bearer)\s+)([A-Za-z0-9+/._~-]{12,}=*)")
-_AKID = re.compile(r"\bAKIA[0-9A-Z]{16}\b")
+_AKID = re.compile(r"\b((?:AKIA|ASIA)[0-9A-Z]{16})\b")
 # an Authorization header with any scheme word (field digest v6: "Authorization: ApiKey <credential>" kept it), and
 # a long token right after a mask, whatever masked the word before it
 _AUTHZ = re.compile(r"(?i)(\bauthorization[\"']?\s*[=:]\s*[\"']?[A-Za-z][\w-]*\s+)([A-Za-z0-9+/._~-]{12,}=*)")
-_AFTER_MASK = re.compile(r"(\*{4}\s+)([A-Za-z0-9+/._~-]{16,}=*)")
+_AFTER_MASK = re.compile(r"(\*{4}\s+)(?![A-Za-z0-9_.-]+[=:])([A-Za-z0-9+/._~-]{16,}=*)")
 # a secret joined to the account in a user field, "username":"<account>:<secret>" (field digest 23 kept it)
 # stops at escaped line breaks (\r, \n, \t), escaped quotes (\"), JSON \u00xx delimiters, backticks, and JSON/code brackets
 _USER_SECRET = re.compile(r"(?i)(\b(?:user(?:_?name)?|login|account)[\"']?\s*[=:]\s*[\"']?"
@@ -104,7 +104,7 @@ def mask(text):
     text = _SCHEME.sub(lambda m: m.group(1) + "****", text)
     text = _AFTER_MASK.sub(lambda m: m.group(1) + "****", text)
     text = _USER_SECRET.sub(lambda m: m.group(1) + "****", text)
-    return _AKID.sub("AKIA****", text)
+    return _AKID.sub(lambda m: m.group(1)[:4] + "****", text)
 
 
 def isolate(raw, rule):

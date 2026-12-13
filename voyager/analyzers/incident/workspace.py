@@ -393,25 +393,99 @@ def _interpret_json_event(s, host="", headline=""):
                 fields[k] = v
         return " · ".join(parts), fields
 
-    if not isinstance(obj, dict):
-        return None
-
-    # 2. Cloud API cloud audit / Cloud API cloud audit (OCSF / cloud audit) JSON
-    ev_name = obj.get("eventName") or (obj.get("api") or {}).get("operation") if isinstance(obj.get("api"), dict) else obj.get("eventName")
-    if ev_name or obj.get("eventSource") or obj.get("userIdentity"):
+    # 2. Cloud API cloud audit / Cloud API cloud audit (OCSF / cloud audit) JSON (complete OR truncated!)
+    is_cloud = (
+        isinstance(obj, dict) and (
+            obj.get("eventName") or obj.get("eventSource") or obj.get("userIdentity")
+            or (isinstance(obj.get("api"), dict) and (obj["api"].get("operation") or obj["api"].get("request")))
+        )
+    ) or (
+        obj is None and any(k in blob for k in ('"eventName"', '"eventSource"', '"userIdentity', '"category_name"', '"api":{"request"', '"operation":"'))
+    )
+    if is_cloud:
+        from voyager.analyzers import incident as _inc
         fields = {}
-        ev_src = str(obj.get("eventSource") or ((obj.get("api") or {}).get("service") or {}).get("name") or "")
-        ui = obj.get("userIdentity") if isinstance(obj.get("userIdentity"), dict) else {}
-        actor = obj.get("actor") if isinstance(obj.get("actor"), dict) else {}
-        actor_u = actor.get("user") if isinstance(actor.get("user"), dict) else {}
-        user = str(ui.get("userName") or actor_u.get("name") or ui.get("arn") or ui.get("principalId") or "").strip()
+
+        def _grab_cloud(k):
+            m = re.search(rf'"{k}"\s*:\s*"([^"]+)"', blob)
+            return m.group(1).strip() if m else ""
+
+        def _grab_escaped(k):
+            # Matches keys inside double-encoded JSON strings like api.request.data: \"command\":\"/bin/bash -c ...\"
+            m = re.search(rf'\\"{k}\\"\s*:\s*\\"((?:[^\\"]|\\\\|\\[^"])*)\\"', blob)
+            if not m:
+                return ""
+            val = m.group(1)
+            return val.replace('\\"', '"').replace('\\\\', '\\').replace('\\n', '\n').replace('\\t', '\t').strip()
+
+        api = (obj.get("api") if isinstance(obj, dict) and isinstance(obj.get("api"), dict) else {}) or {}
+        ev_name = str((obj.get("eventName") if isinstance(obj, dict) else "") or api.get("operation") or _grab_cloud("eventName") or _grab_cloud("operation") or "").strip()
+        svc_obj = api.get("service") if isinstance(api.get("service"), dict) else {}
+        ev_src = str((obj.get("eventSource") if isinstance(obj, dict) else "") or svc_obj.get("name") or _grab_cloud("eventSource") or "").strip()
+        if not ev_src:
+            m_svc = re.search(r'"([a-z0-9-]+\.cloud\.com)"', blob)
+            if m_svc:
+                ev_src = m_svc.group(1)
+        ui = (obj.get("userIdentity") if isinstance(obj, dict) and isinstance(obj.get("userIdentity"), dict) else {}) or {}
+        actor = (obj.get("actor") if isinstance(obj, dict) and isinstance(obj.get("actor"), dict) else {}) or {}
+        actor_u = (actor.get("user") if isinstance(actor.get("user"), dict) else {}) or {}
+        unmapped = {}
+        if isinstance(obj, dict) and isinstance(obj.get("unmapped"), dict):
+            for uk, uv in obj["unmapped"].items():
+                if uv not in (None, ""):
+                    unmapped[str(uk)] = str(uv)
+        elif isinstance(obj, dict) and isinstance(obj.get("unmapped"), list):
+            for it in obj["unmapped"]:
+                if isinstance(it, dict) and it.get("key") and it.get("value") not in (None, ""):
+                    unmapped[str(it["key"])] = str(it["value"])
+        elif obj is None:
+            for m_u in re.finditer(r'"key"\s*:\s*"([^"]+)"\s*,\s*"value"\s*:\s*"([^"]+)"', blob):
+                unmapped.setdefault(m_u.group(1), m_u.group(2))
+            for uk in ("userIdentity.sessionContext.sessionIssuer.userName", "userIdentity.userName", "userIdentity.principalId"):
+                if uk not in unmapped:
+                    val_u = _grab_cloud(re.escape(uk))
+                    if val_u:
+                        unmapped[uk] = val_u
+        user = str(
+            ui.get("userName") or actor_u.get("name")
+            or unmapped.get("userIdentity.sessionContext.sessionIssuer.userName")
+            or unmapped.get("userIdentity.userName")
+            or unmapped.get("userIdentity.principalId")
+            or ui.get("arn") or ui.get("principalId") or ""
+        ).strip()
         if user.startswith("arn:") and "/" in user:
             user = user.rsplit("/", 1)[-1]
-        src_ep = obj.get("src_endpoint") if isinstance(obj.get("src_endpoint"), dict) else {}
-        src_ip = str(obj.get("sourceIPAddress") or src_ep.get("ip") or "").strip()
-        region = str(obj.get("cloudRegion") or ((obj.get("cloud") or {}).get("region") if isinstance(obj.get("cloud"), dict) else "") or "").strip()
-        err = str(obj.get("errorCode") or obj.get("status_code") or "").strip()
-        parts = [f"Cloud API {ev_name}" + (f" ({ev_src.replace('.cloud.example', '')})" if ev_src else "")]
+
+        # Unwrap double-encoded api.request.data or cloud audit requestParameters (e.g. ECS ExecuteCommand)
+        req_data = {}
+        req_obj = api.get("request") if isinstance(api.get("request"), dict) else {}
+        raw_req = req_obj.get("data") if req_obj else (obj.get("requestParameters") if isinstance(obj, dict) else None)
+        if isinstance(raw_req, dict):
+            req_data = raw_req
+        elif isinstance(raw_req, str) and "{" in raw_req:
+            try:
+                p_req = json.loads(raw_req, strict=False)
+                if isinstance(p_req, dict):
+                    req_data = p_req
+            except ValueError:
+                pass
+        cmd_raw = str(req_data.get("command") or _grab_escaped("command") or "").strip()
+        cmd = _inc.mask(cmd_raw)[:4000] if cmd_raw else ""
+        container = str(req_data.get("container") or _grab_escaped("container") or "").strip()
+        cluster = str(req_data.get("cluster") or _grab_escaped("cluster") or "").strip()
+        if cluster.startswith("arn:") and "/" in cluster:
+            cluster = cluster.rsplit("/", 1)[-1]
+        src_ep = (obj.get("src_endpoint") if isinstance(obj, dict) and isinstance(obj.get("src_endpoint"), dict) else {}) or {}
+        src_ip = str((obj.get("sourceIPAddress") if isinstance(obj, dict) else "") or src_ep.get("ip") or _grab_cloud("sourceIPAddress") or "").strip()
+        cloud_obj = (obj.get("cloud") if isinstance(obj, dict) and isinstance(obj.get("cloud"), dict) else {}) or {}
+        region = str((obj.get("cloudRegion") if isinstance(obj, dict) else "") or cloud_obj.get("region") or _grab_cloud("cloudRegion") or "").strip()
+        err = str((obj.get("errorCode") if isinstance(obj, dict) else "") or (obj.get("status_code") if isinstance(obj, dict) else "") or "").strip()
+
+        parts = [f"Cloud API {ev_name or 'API Activity'}" + (f" ({ev_src.replace('.cloud.example', '')})" if ev_src else "")]
+        if container:
+            parts.append(f"container={container}")
+        if cluster:
+            parts.append(f"cluster={cluster[:60]}")
         if user:
             parts.append(f"user {user[:70]}")
         if src_ip:
@@ -420,11 +494,15 @@ def _interpret_json_event(s, host="", headline=""):
             parts.append(region)
         if err:
             parts.append(f"error={err}")
-        for k, v in (("event", str(ev_name or "")), ("service", ev_src.replace(".cloud.example", "")),
-                     ("user", user[:80]), ("src_ip", src_ip), ("region", region), ("error", err[:60])):
+        for k, v in (("command", cmd), ("event", ev_name), ("service", ev_src.replace(".cloud.example", "")),
+                     ("container", container[:60]), ("cluster", cluster[:80]), ("user", user[:80]),
+                     ("src_ip", src_ip), ("region", region), ("error", err[:60])):
             if v:
                 fields[k] = v
         return " · ".join(parts), fields
+
+    if not isinstance(obj, dict):
+        return None
 
     # 3. Generic JSON log: extract semantic keys instead of dumping raw JSON braces
     flat = {}

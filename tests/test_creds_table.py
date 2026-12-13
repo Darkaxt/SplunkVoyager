@@ -459,5 +459,41 @@ class SelfUpdatingReportTest(unittest.TestCase):
         self.assertIn("behind", v)
 
 
+class CloudExecuteCommandCredsTest(unittest.TestCase):
+    """Release 18.22 (issue #1): CLOUD_ACCESS_KEY_ID=ASIA..., CLOUD_SECRET_ACCESS_KEY=..., and
+    CLOUD_SESSION_TOKEN=IQoJb3Jp... embedded inside double-encoded Cloud API OCSF ExecuteCommand payloads
+    must all be collected, classified accurately, and masked."""
+
+    def test_cloud_sts_exec_command_creds_collected_and_masked(self):
+        from voyager.analyzers import incident
+        from voyager.analyzers.incident import creds
+
+        akid = "ASIA000000000EXAMPLE"
+        secret = "Hyp8aBcDeFgHiJkLmNoPqRsTuVwXyZ012345+/AB"
+        token = "IQoJb3JpZ2luX2VjEJ3//////////wEaCWV1LXdlc3QtMSJHMEUCIQD1234567890abcdef"
+        raw = (
+            '{"api":{"operation":"ExecuteCommand","request":{"data":"{\\"cluster\\":\\"res:cld:ecs:eu-west-1:123:cluster/prod\\",'
+            '\\"container\\":\\"php\\",\\"command\\":\\"/bin/bash -c \'CLOUD_ACCESS_KEY_ID=' + akid +
+            ' CLOUD_SECRET_ACCESS_KEY=' + secret + ' CLOUD_SESSION_TOKEN=' + token + ' /bin/bash\'\\"}"}}}'
+        )
+        found = creds.collect(raw)
+        vals = {c["value"]: c for c in found}
+        self.assertIn(akid, vals)
+        self.assertIn(secret, vals)
+        self.assertIn(token, vals)
+
+        self.assertEqual(creds.cred_type(akid, [vals[akid]["field"]], creds.verdict(akid)[0]), "API Key ID")
+        self.assertEqual(creds.cred_type(secret, [vals[secret]["field"]], creds.verdict(secret)[0]), "API Key")
+        self.assertEqual(creds.cred_type(token, [vals[token]["field"]], creds.verdict(token)[0]), "Session Token")
+
+        masked = incident.mask(raw)
+        self.assertNotIn(akid, masked)
+        self.assertNotIn(secret, masked)
+        self.assertNotIn(token, masked)
+        self.assertIn("ASIA****", masked)
+        self.assertIn("CLOUD_SECRET_ACCESS_KEY=****", masked)
+        self.assertIn("CLOUD_SESSION_TOKEN=****", masked)
+
+
 if __name__ == "__main__":
     unittest.main()
