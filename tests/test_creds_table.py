@@ -235,6 +235,27 @@ class VerdictTest(unittest.TestCase):
         # Only finding d2 produced a leak.secret step; d1 ("program") was dropped completely
         self.assertEqual([s["f"]["id"] for s in model["steps"] if s["f"]["rule"] == "leak.secret"], ["d2"])
 
+    def test_password_quality_flags_word_plus_digits_and_rates_strength(self):
+        from voyager.analyzers.incident import creds
+        # Lowercase English word + digits -> flagged distinctly as Word+Digits (identifier_like)
+        for sample in ("server1", "node02", "test123", "worker42", "admin9"):
+            pq = creds.password_quality(sample)
+            self.assertEqual(pq["code"], "identifier_like", sample)
+            self.assertEqual(pq["label"], "Word+Digits", sample)
+        # Predictable / short / single-class -> weak
+        for sample in ("Password1", "ab12!", "1234567890", "aAaAaAaA1"):
+            pq = creds.password_quality(sample)
+            self.assertEqual(pq["code"], "weak", sample)
+            self.assertEqual(pq["label"], "Weak", sample)
+        # Moderate & Strong real passwords
+        self.assertEqual(creds.password_quality("MyPass99")["code"], "moderate")
+        self.assertEqual(creds.password_quality("Tr0ub4dor&3")["code"], "moderate")
+        self.assertEqual(creds.password_quality("S3cr3t!Pass99")["code"], "strong")
+        # Non-password / non-clear rows receive empty quality
+        self.assertEqual(creds.password_quality(HMAC)["code"], "")
+        self.assertEqual(creds.password_quality(KEYID)["code"], "")
+        self.assertEqual(creds.password_quality("********")["code"], "")
+
 
 class ReportSectionTest(unittest.TestCase):
     @classmethod

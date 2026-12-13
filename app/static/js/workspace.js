@@ -4222,6 +4222,14 @@
     return "b-low";
   }
 
+  function qualityBadgeInfo(code, label) {
+    if (code === "strong") return { cls: "b-hard", text: label || "Strong" };
+    if (code === "moderate") return { cls: "b-medium", text: label || "Moderate" };
+    if (code === "weak") return { cls: "b-low", text: label || "Weak" };
+    if (code === "identifier_like") return { cls: "b-base", text: label || "Word+Digits" };
+    return null;
+  }
+
   function renderCredsTab(host) {
     const all = S.creds || [];
     const assessByRef = new Map();
@@ -4230,14 +4238,19 @@
     }
     const getTier = (c) => (c.tier || (assessByRef.get(c.ref) || {}).tier || "");
     const getAssess = (c) => (c.tier ? c : (assessByRef.get(c.ref) || {}));
+    const getQuality = (c) => (c.quality || (assessByRef.get(c.ref) || {}).quality || "");
     const isClearRow = (c) => c.verdict === "in clear" || c.verdict === "clear";
     const hasUser = (c) => Boolean(c.account && String(c.account).trim() && String(c.account).toLowerCase() !== "not named");
     const isPasswordRow = (c) => inferCredType(c) === "Password" && isClearRow(c);
+    const isWordDigitsRow = (c) => isPasswordRow(c) && getQuality(c) === "identifier_like";
+    const isRealPasswordRow = (c) => isPasswordRow(c) && getQuality(c) !== "identifier_like";
     const isTokenRow = (c) => ["Session Token", "JWT", "Token", "API Key", "API Key ID", "UUID / ID"].includes(inferCredType(c));
     const compCnt = all.filter((c) => getTier(c) === "compromise").length;
     const riskCnt = all.filter((c) => getTier(c) === "at_risk").length;
     const leakCnt = all.filter((c) => getTier(c) === "log_leak").length;
     const pwCnt = all.filter(isPasswordRow).length;
+    const realPwCnt = all.filter(isRealPasswordRow).length;
+    const wdCnt = all.filter(isWordDigitsRow).length;
     const clearCnt = all.filter(isClearRow).length;
     const userCnt = all.filter(hasUser).length;
     const tokCnt = all.filter(isTokenRow).length;
@@ -4245,7 +4258,7 @@
 
     const tb = el("div", { class: "dk-toolbar" },
       el("input", {
-        type: "search", placeholder: "Search type, assessment, user, password, ref (K#), host, source…", value: S.credFilter.q,
+        type: "search", placeholder: "Search type, quality, assessment, user, password, ref (K#), host, source…", value: S.credFilter.q,
         oninput: (ev) => { S.credFilter.q = ev.target.value; renderDock(); },
       }));
     const modes = [
@@ -4254,6 +4267,7 @@
       ...(riskCnt ? [["at_risk", "At Risk (" + riskCnt + ")"]] : []),
       ...(leakCnt ? [["log_leak", "Log Leaks (" + leakCnt + ")"]] : []),
       ["passwords", "Passwords (" + pwCnt + ")"],
+      ...(wdCnt ? [["real_pw", "Real Passwords (" + realPwCnt + ")"], ["word_digits", "Word+Digits (" + wdCnt + ")"]] : []),
       ["named", "User ↔ Password (" + userCnt + ")"],
       ["clear", "In clear (" + clearCnt + ")"],
       ["tokens", "Tokens & Keys (" + tokCnt + ")"],
@@ -4282,12 +4296,15 @@
       if (S.credFilter.mode === "at_risk" && tier !== "at_risk") return false;
       if (S.credFilter.mode === "log_leak" && tier !== "log_leak") return false;
       if (S.credFilter.mode === "passwords" && !isPasswordRow(c)) return false;
+      if (S.credFilter.mode === "real_pw" && !isRealPasswordRow(c)) return false;
+      if (S.credFilter.mode === "word_digits" && !isWordDigitsRow(c)) return false;
       if (S.credFilter.mode === "clear" && !isClearRow(c)) return false;
       if (S.credFilter.mode === "named" && !hasUser(c)) return false;
       if (S.credFilter.mode === "tokens" && !isTokenRow(c)) return false;
       if (S.credFilter.mode === "other" && isClearRow(c)) return false;
       if (q) {
-        const hay = [c.ref, ct, tier, a.tier_label, a.exposure_vector, (a.risk_reasons || []).join(" "),
+        const hay = [c.ref, ct, c.quality, c.quality_label, c.quality_detail, a.quality, a.quality_label,
+          tier, a.tier_label, a.exposure_vector, (a.risk_reasons || []).join(" "),
           c.account, c.value, c.verdict, c.why, (c.hosts || []).join(" "),
           (c.sources || []).join(" "), (c.channels || []).join(" "), (c.steps || []).join(" ")].join(" ").toLowerCase();
         if (!hay.includes(q)) return false;
@@ -4440,6 +4457,15 @@
         aInfo.exposure_vector ? el("div", { class: "assess-reason", text: aInfo.exposure_vector }) : null,
         reasonTxt ? el("div", { class: "assess-reason", style: { color: aTier === "compromise" ? "#fca5a5" : undefined }, text: reasonTxt }) : null);
 
+      const qCode = c.quality || aInfo.quality || "";
+      const qLabel = c.quality_label || aInfo.quality_label || "";
+      const qDetail = c.quality_detail || aInfo.quality_detail || "";
+      const qi = qualityBadgeInfo(qCode, qLabel);
+      const typeCell = el("td", null,
+        el("div", { style: { display: "flex", flexDirection: "column", gap: "4px", alignItems: "flex-start" } },
+          el("span", { class: "badge " + credTypeBadgeClass(cType), text: cType }),
+          qi ? el("span", { class: "badge " + qi.cls, text: qi.text, title: qDetail }) : null));
+
       tbody.appendChild(el("tr", {
         onclick: () => {
           if (hardEdge) { selectEdge(hardEdge.id, false); panToEdge(hardEdge.id); }
@@ -4449,7 +4475,7 @@
         },
       },
         el("td", { class: "mono", text: c.ref }),
-        el("td", null, el("span", { class: "badge " + credTypeBadgeClass(cType), text: cType })),
+        typeCell,
         assessCell,
         userCell,
         valCell,

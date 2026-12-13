@@ -325,6 +325,40 @@ class PostTest(unittest.TestCase):
         self.assertEqual(len(issue["comments"]), 1)
         self.assertIn("incident_report.html", issue["comments"][0])
 
+    def test_issue_only_token_falls_back_inline_without_comment_flood(self):
+        """A token with Issues: write only (403 on /contents) still publishes a clean 1-page sanitized
+        investigation report directly in the issue body instead of failing or flooding continuation comments."""
+        ps = self.st.pseudonym("investigation", "case-e")
+        mock_github.STATE["fail_contents"] = 403
+        self.st.queue(ps, "investigation", self.digest_body(ps), "h6", "pending", "", {}, "investigation")
+        gh = github.GitHub("owner/shapes", TOKEN, base=self.base, sleep=lambda s: None)
+        self.assertEqual(github.post_pending(self.st, gh, pause_s=0)["posted"], 1)
+        self.assertEqual(mock_github.STATE["files"], {})
+        (issue,) = mock_github.STATE["issues"].values()
+        self.assertEqual(issue["comments"], [])
+        self.assertLess(len(issue["body"]), 65536)
+        self.assertIn("How it started", issue["body"])
+        self.assertIn("Issues: write only", issue["body"])
+        self.assertNotIn("line 3 ", issue["body"])
+
+    def test_closed_or_archived_investigation_issue_opens_fresh_issue(self):
+        """When a legacy investigation issue (e.g. #153) is archived/closed on GitHub, the next post forgets
+        the old issue number and opens a fresh clean issue automatically."""
+        ps = self.st.pseudonym("investigation", "case-f")
+        gh = github.GitHub("owner/shapes", TOKEN, base=self.base, sleep=lambda s: None)
+        self.st.queue(ps, "investigation", self.digest_body(ps), "h7", "pending", "", {}, "investigation")
+        github.post_pending(self.st, gh, pause_s=0)
+        old_num = self.st.issue_of(ps)
+        # Archive & close the old issue (stripping the marker, just like #153)
+        mock_github.STATE["issues"][old_num]["state"] = "closed"
+        mock_github.STATE["issues"][old_num]["body"] = "Archived legacy dump."
+        self.st.queue(ps, "investigation", self.digest_body(ps, word="q"), "h8", "pending", "", {}, "investigation")
+        self.assertEqual(github.post_pending(self.st, gh, pause_s=0)["posted"], 1)
+        new_num = self.st.issue_of(ps)
+        self.assertNotEqual(new_num, old_num)
+        self.assertEqual(mock_github.STATE["issues"][old_num]["comments"], [])
+        self.assertIn(f"<!-- splunktego:{ps} -->", mock_github.STATE["issues"][new_num]["body"])
+
 
 class TickTest(unittest.TestCase):
     """F5: the hourly check digests each investigation, again only when it or a version changed."""

@@ -19,7 +19,7 @@ from voyager import families
 from voyager.sources.anonymise import ValueSet, _checked_names, _found, key_ok
 from voyager.sources.shape import KEEP_CLOSE, KEEP_OPEN, keywords, normalize, pieces, segments, token
 
-VERSION = 27                                      # Release 13.1: credentials as placeholders and shapes
+VERSION = 28                                      # Release 18.27: workspace triage, compromise chains, password quality & clean issue publishing
 
 
 def _rules_version() -> str:
@@ -376,6 +376,139 @@ def _firm(creds, common):
     return firm
 
 
+def _workspace_triage(ed, res, model, secrets):
+    """Build a compact, strictly sanitized Workspace Triage & Compromise Assessment section for LLM
+    evaluation and self-improvement: exposure vs. compromise counts, password quality distribution,
+    time-consistent compromise chains, blast radius, and verification blind spots.
+    Returns (lines, extra_hosts, extra_accounts, extra_ents)."""
+    from voyager.analyzers.incident import workspace as ws_mod
+    try:
+        snap = ws_mod.snapshot(res, model, ed=ed)
+    except Exception:                                    # noqa: BLE001 - digest proceeds without workspace triage
+        return [], set(), set(), {}
+    assess = snap.get("assessment") or {}
+    summary = assess.get("summary") or {}
+    creds_assess = assess.get("credentials") or []
+    chains = assess.get("chains") or {}
+    blast = assess.get("blast_radius") or []
+    blind = assess.get("blind_spots") or []
+    if not creds_assess and not blast and not blind and not chains.get("paths"):
+        return [], set(), set(), {}
+
+    ref_to_secret = {}
+    val_to_secret = {}
+    for r in (model.get("creds") or []):
+        ph = secrets.setdefault(r["value"], f"SECRET_{len(secrets) + 1}")
+        ref_to_secret[r["n"]] = ph
+        if r.get("value"):
+            val_to_secret[str(r["value"]).lower()] = ph
+
+    def _scrub_secret(txt):
+        s = str(txt or "").strip()
+        if not s:
+            return ""
+        low = s.lower()
+        if low in val_to_secret:
+            return val_to_secret[low]
+        for v_low, ph in sorted(val_to_secret.items(), key=lambda kv: -len(kv[0])):
+            if len(v_low) >= 4 and v_low in low:
+                s = re.sub(re.escape(v_low), ph, s, flags=re.I)
+                low = s.lower()
+        return s
+
+    extra_hosts, extra_accounts, extra_ents = set(), set(), {}
+
+    def _track_ent(val, typ=""):
+        v = _scrub_secret(val)
+        if not v or v.lower() in ("not named", "unknown", "-") or v.startswith("SECRET_"):
+            return v
+        t = (typ or "").lower()
+        if t == "host":
+            extra_hosts.add(v)
+        elif t == "account":
+            extra_accounts.add(v.lower())
+        elif t in ("ip", "domain", "url"):
+            extra_ents.setdefault(v.lower(), t)
+        return v
+
+    lines = ["#### Workspace Triage & Compromise Assessment", ""]
+    comp_n = int(summary.get("compromise_count") or 0)
+    risk_n = int(summary.get("at_risk_count") or 0)
+    leak_n = int(summary.get("log_leak_count") or 0)
+    non_n = int(summary.get("non_secret_creds") or 0)
+    lines.append(
+        f"- **Exposure vs. Compromise**: {comp_n} likely compromise · {risk_n} at risk · "
+        f"{leak_n} passive log leak(s) · {non_n} non-secret verification row(s)."
+    )
+    anchor = _track_ent(chains.get("anchor") or "", chains.get("anchor_type") or "")
+    if anchor:
+        cands = chains.get("candidates") or []
+        lines.append(f"- **Main anchor**: {anchor} ({len(cands)} anchor candidate(s)).")
+    qc = summary.get("quality_counts") or {}
+    if any(qc.values()):
+        lines.append(
+            f"- **Clear password quality**: Strong {int(qc.get('strong') or 0)} · "
+            f"Moderate {int(qc.get('moderate') or 0)} · Weak {int(qc.get('weak') or 0)} · "
+            f"Word+Digits (verify) {int(qc.get('identifier_like') or 0)}."
+        )
+
+    if creds_assess:
+        lines += ["", "##### Credential Triage & Password Quality", "",
+                  "| Secret | Type | Quality | Tier | Chain | Account |",
+                  "| --- | --- | --- | --- | --- | --- |"]
+        for c in creds_assess[:30]:
+            sec_ph = ref_to_secret.get(c.get("ref"), c.get("ref") or "-")
+            acct = _track_ent(c.get("account") or "not named", "account") or "not named"
+            for h in c.get("hosts") or []:
+                extra_hosts.add(h)
+            qual = c.get("quality_label") or "-"
+            tier_lbl = c.get("tier_label") or c.get("tier") or "-"
+            chain_lbl = c.get("chain_label") or "-"
+            lines.append(
+                f"| {sec_ph} | {c.get('cred_type') or 'Credential'} | {qual} | {tier_lbl} | {chain_lbl} | {acct} |"
+            )
+
+    paths = chains.get("paths") or []
+    if paths:
+        lines += ["", "##### Time-Consistent Compromise Chains", "",
+                  "| Target | Tier | Likelihood | Trail |",
+                  "| --- | --- | --- | --- |"]
+        for p in paths[:15]:
+            tgt = _track_ent(p.get("target") or "", p.get("target_type") or "")
+            hops = p.get("hops") or []
+            trail_parts = []
+            for i, h in enumerate(hops):
+                fr = _track_ent(h.get("from") or "", h.get("from_type") or "")
+                to = _track_ent(h.get("to") or "", h.get("to_type") or "")
+                if i == 0 and fr:
+                    trail_parts.append(fr)
+                if to:
+                    trail_parts.append(to)
+            trail = " -> ".join(trail_parts) if trail_parts else (p.get("blocked") or "-")
+            lines.append(
+                f"| {tgt or '-'} | {p.get('tier_label') or p.get('tier') or '-'} | "
+                f"{p.get('label') or p.get('likelihood') or '-'} | {trail} |"
+            )
+
+    if blast:
+        lines += ["", "##### Blast Radius", ""]
+        for b in blast[:10]:
+            kind = str(b.get("kind") or "Asset")
+            asset = _track_ent(b.get("asset") or "", "account" if "account" in kind.lower() else "host")
+            reason = _scrub_secret(b.get("reason") or "")
+            post_use = _scrub_secret(b.get("post_use") or "")
+            tail = f" · post-exposure: {post_use}" if post_use else ""
+            lines.append(f"- **{b.get('tier_label') or b.get('tier') or 'At Risk'}** · {kind} {asset}: {reason}{tail}")
+
+    if blind:
+        lines += ["", "##### Verification Blind Spots", ""]
+        for bs in blind[:6]:
+            lines.append(f"- {_scrub_secret(bs)}")
+
+    lines.append("")
+    return lines, extra_hosts, extra_accounts, extra_ents
+
+
 def _incident(ed, res, masker, src_name, base, con):
     """Release 11.3 (owner: feed the generated report back, sanitised, to judge how it reads): the incident report
     as the app writes it, its sources as pseudonyms, the entity map's values, its hosts and anything else that
@@ -392,20 +525,21 @@ def _incident(ed, res, masker, src_name, base, con):
                                examples=False)          # Z2: a raw example's own times and values stay out
     except Exception:                                    # noqa: BLE001 - the digest goes on without the report
         return ["", "### Incident report", "", "(the report could not be written for this investigation)"]
+    ws_lines, ws_hosts, ws_accounts, ws_extra = _workspace_triage(ed, res, model, secrets)
     labels = {}
     for f in res["findings"]:
         labels[f["source"]] = src_name((f["idx"], f["st"])).replace(" | ", " (") + ")"
     for lab in res.get("series") or {}:
         idx, _, st = lab.partition(" · ")
         labels.setdefault(lab, src_name((idx, st)).replace(" | ", " (") + ")")
-    hosts = {h for s in model["steps"] for h in s["hosts"]}
+    hosts = {h for s in model["steps"] for h in s["hosts"]} | ws_hosts
     # Release 12: the logons' hosts and accounts, and every value an anomalous window names, as placeholders too
     hosts |= {r[1] for r in res["logons"]["rows"] if r[1]} | set(res["logons"].get("src_hosts") or ())
-    accounts = {r[0].lower() for r in res["logons"]["rows"] if r[0]}
+    accounts = {r[0].lower() for r in res["logons"]["rows"] if r[0]} | ws_accounts
     from voyager.sources.shape import STOPWORDS, keywords
     common = keywords() | STOPWORDS | _report_words()    # a word, not a value (as _known)
     firm = _firm(model.get("creds") or [], common)
-    extra = {}
+    extra = dict(ws_extra)
     for c in (res.get("windows") or {}).values():
         extra.update({v["value"].lower(): v["typ"] for v in c["drivers"]})
     for e in (model.get("episodes") or {}).get("all") or []:      # spec R6: every entity an episode line names
@@ -423,7 +557,7 @@ def _incident(ed, res, masker, src_name, base, con):
     lines = ["", "### Incident report", "", "The incident report this investigation's analyzers write, as it reads: "
              "sources as pseudonyms, values as the placeholders above, times as offsets.", ""]
     body = []
-    for line in md.splitlines()[1:]:
+    for line in ws_lines + md.splitlines()[1:]:
         if line.startswith("## "):
             line = "#### " + line[3:]
         elif line.startswith("### "):

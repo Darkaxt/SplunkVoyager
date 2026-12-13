@@ -1386,14 +1386,16 @@ def _sec_credentials(creds, snap=None):
     pw_rows = [c for c in rows if _cred_priority_group(c) == "passwords"]
     tok_rows = [c for c in rows if _cred_priority_group(c) == "tokens"]
     oth_rows = [c for c in rows if _cred_priority_group(c) == "other"]
+    wd_cnt = sum(1 for c in pw_rows if (c.get("quality") or (assess_by_ref.get(c.get("ref")) or {}).get("quality")) == "identifier_like")
 
     out = ['<section class="pdf-sec pdf-break" id="sec-creds"><h2>Credentials found</h2>']
     out.append(
         '<div class="pdf-chips" style="margin-bottom:10px">'
         f'<span class="pdf-badge b-high">{len(pw_rows)} Clear Password(s)</span>'
-        f'<span class="pdf-badge b-medium">{len(tok_rows)} API Key(s) / Token(s) / JWT(s)</span>'
-        f'<span class="pdf-badge b-low">{len(oth_rows)} Hash(es) / Redacted / Other</span>'
-        '</div>'
+        + (f'<span class="pdf-badge b-low">{wd_cnt} Word+Digits (verify)</span>' if wd_cnt else '')
+        + f'<span class="pdf-badge b-medium">{len(tok_rows)} API Key(s) / Token(s) / JWT(s)</span>'
+        + f'<span class="pdf-badge b-low">{len(oth_rows)} Hash(es) / Redacted / Other</span>'
+        + '</div>'
     )
     if not rows:
         out.append('<div class="pdf-empty">No credentials or secret patterns were extracted in this investigation.</div></section>')
@@ -1439,10 +1441,14 @@ def _sec_credentials(creds, snap=None):
                 st, sh, ssrc, sraw = c["samples"][0]
                 smp_html = (f'<div class="pdf-raw-snip"><span class="pdf-muted">{_e(_utc(st, True))} · {_e(sh)}</span> '
                             f'<code>{_e(sraw)}</code></div>')
+            q_code = c.get("quality") or a_info.get("quality") or ""
+            q_lbl = c.get("quality_label") or a_info.get("quality_label") or ""
+            q_cls = {"strong": "b-high", "moderate": "b-medium", "weak": "b-low", "identifier_like": "b-low"}.get(q_code, "b-low")
+            q_badge = f'<div style="margin-top:3px"><span class="pdf-badge {q_cls}">{_e(q_lbl)}</span></div>' if q_lbl else ""
             t.append(
                 '<tr>'
                 f'<td class="mono">{_e(c.get("ref"))}</td>'
-                f'<td><span class="pdf-badge b-src">{_e(c.get("cred_type") or "Credential")}</span></td>'
+                f'<td><span class="pdf-badge b-src">{_e(c.get("cred_type") or "Credential")}</span>{q_badge}</td>'
                 f'<td class="small">{assess_html}</td>'
                 f'<td class="mono"><strong>{_e(c.get("account") or "not named")}</strong></td>'
                 f'<td>{val_html}{smp_html}</td>'

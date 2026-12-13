@@ -1,5 +1,17 @@
 # Release notes
 
+## Release 18.27 (2026-12-13): Password Quality (`Word+Digits`) Assessment & Clean Sanitized Investigation Reporting
+
+- **Password Quality & `<word><digits>` Assessment (`voyager/analyzers/incident/creds.py`, `workspace.py`, `workspace.js`, `pdf_report.py`):**
+  - Added `password_quality()` to classify every clear-text password candidate into **`Strong`**, **`Moderate`**, **`Weak`**, or **`Word+Digits`** (`identifier_like`, matching lowercase `<word><digits>` strings like `server1`, `node02`, `test123`).
+  - Integrated `Word+Digits` into `_assess_exposure_and_compromise()`: lowercase `<word><digits>` entries with no active attack/network exposure are demoted to **`Log Leak (Hygiene)`** with an explicit mitigating note (`"Lowercase word + digits pattern — verify whether real password or non-secret identifier"`), while entries corroborated by direct abuse or a strong time-consistent chain still escalate properly.
+  - Added **Password Quality badges** (`Strong`, `Moderate`, `Weak`, `Word+Digits`) and quick **`Real Passwords`** / **`Word+Digits`** filter pills to the Workspace **Credentials** tab and **PDF Section 4 (`Credentials found`)**.
+  - Bumped `REPORT_VERSION = 41`.
+- **Rewired Sanitized Investigation Reporting for LLM Evaluation (`voyager/sources/digest.py`, `voyager/sources/github.py`):**
+  - Upgraded the sanitized investigation digest (`VERSION = 28`) to include a compact, strictly leak-checked **`Workspace Triage & Compromise Assessment`** section (Exposure vs. Compromise counts, Clear Password Quality distribution, Credential Triage table with `SECRET_N` placeholders, Time-Consistent Compromise Chains, Blast Radius, and Verification Blind Spots).
+  - Updated `publish_investigation()` to publish `Workspace Triage & Compromise Assessment`, `What happened`, and `Credentials found` (shapes/quality/verdicts only, zero clear values) in ONE clean issue body — and gracefully fall back to inline single-issue publishing when the GitHub token lacks `Contents: write` (fixing silent `403` failures without ever flooding continuation comments).
+  - Updated `post_pending()` so closed/archived legacy investigation issues (such as the retired `#153` with 1,467 legacy comments) are automatically forgotten and replaced with a fresh, clean investigation issue on the next sync.
+
 ## Release 18.26 (2026-12-13): Highlight full path to the Main Entity on node click
 
 - **Clicked Node → Main Entity Path Highlighting (`app/static/js/workspace.js`):**

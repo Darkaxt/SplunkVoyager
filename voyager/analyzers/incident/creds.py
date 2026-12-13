@@ -54,6 +54,8 @@ _KEYID = re.compile(r"^(?:AKIA|ASIA)[0-9A-Z]{16}$")
 _JWT = re.compile(r"^eyJ[\w-]+\.[\w-]+\.[\w-]*$")
 _UUID = re.compile(r"(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 _ENCODED = re.compile(r"^(?=.*\d)(?=.*[A-Za-z])[A-Za-z0-9+/=_.~-]{32,}$")
+_WORD_DIGITS = re.compile(r"^[a-z]{2,16}\d{1,4}$")
+_TITLE_WORD_DIGITS = re.compile(r"^[A-Z][a-z]{2,16}\d{1,4}$")
 
 
 def _is_plain_word(v):
@@ -162,6 +164,47 @@ def shape(value):
                            ("digits", any(c.isdigit() for c in v)),
                            ("symbols", any(not c.isalnum() for c in v))) if ok]
     return f"{len(v)} character{'' if len(v) == 1 else 's'}: {', '.join(cls) or 'none'}"
+
+
+def password_quality(value, verd="", ctype=""):
+    """Assess password strength/pattern for clear-text password candidates.
+    Flags lowercase `<word><digits>` strings (e.g. `server1`, `node02`, `test123`) distinctly as
+    `identifier_like` (`Word+Digits`) so analysts can quickly separate likely host/config identifiers
+    or trivial weak passwords from real high-entropy secrets."""
+    v = str(value or "").strip("\"'`")
+    if not v:
+        return {"code": "", "label": "", "detail": ""}
+    eff_verd = verd or verdict(v)[0]
+    eff_type = ctype or cred_type(v, (), eff_verd)
+    if eff_verd != CLEAR or eff_type != "Password":
+        return {"code": "", "label": "", "detail": ""}
+    if _WORD_DIGITS.match(v):
+        return {
+            "code": "identifier_like",
+            "label": "Word+Digits",
+            "detail": "Lowercase word followed by digits — verify if real weak password or non-secret identifier",
+        }
+    classes = sum((
+        any(c.islower() for c in v),
+        any(c.isupper() for c in v),
+        any(c.isdigit() for c in v),
+        any(not c.isalnum() for c in v),
+    ))
+    uniq = len(set(v.lower()))
+    if len(v) < 8:
+        return {"code": "weak", "label": "Weak",
+                "detail": f"Short ({len(v)} chars, {classes} class{'es' if classes != 1 else ''})"}
+    if classes <= 1:
+        return {"code": "weak", "label": "Weak", "detail": f"Single character class ({len(v)} chars)"}
+    if uniq <= 3:
+        return {"code": "weak", "label": "Weak", "detail": f"Repetitive characters ({len(v)} chars)"}
+    if _TITLE_WORD_DIGITS.match(v):
+        return {"code": "weak", "label": "Weak", "detail": "Capitalized word + digits (predictable pattern)"}
+    if len(v) < 10 and classes <= 2:
+        return {"code": "weak", "label": "Weak", "detail": f"{len(v)} chars with only {classes} character classes"}
+    if ((len(v) >= 12 and classes >= 3) or (len(v) >= 16 and classes >= 2)) and len(set(v)) >= 6:
+        return {"code": "strong", "label": "Strong", "detail": f"{len(v)} chars, {classes} character classes"}
+    return {"code": "moderate", "label": "Moderate", "detail": f"{len(v)} chars, {classes} character classes"}
 
 
 _USER_FIELD = re.compile(

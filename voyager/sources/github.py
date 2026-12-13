@@ -156,9 +156,11 @@ class GitHub:
     def edit_issue(self, number: int, body: str):
         self._call("PATCH", f"/repos/{self.repo}/issues/{int(number)}", json={"body": body})
 
+    def issue_info(self, number: int) -> dict:
+        return self._call("GET", f"/repos/{self.repo}/issues/{int(number)}") or {}
+
     def labels(self, number: int) -> list:
-        return [str(x.get("name")) for x in (self._call("GET", f"/repos/{self.repo}/issues/{int(number)}") or {})
-                .get("labels") or [] if isinstance(x, dict)]
+        return [str(x.get("name")) for x in self.issue_info(number).get("labels") or [] if isinstance(x, dict)]
 
     def add_labels(self, number: int, names: list):
         self._call("POST", f"/repos/{self.repo}/issues/{int(number)}/labels", json={"labels": list(names)})
@@ -267,35 +269,59 @@ REPORT_FILES = ("incident_report.html", "incident_report.md", "digest.md")
 
 
 def publish_investigation(gh: GitHub, ps: str, body: str) -> tuple:
-    """Owner, 2026-12-11: an investigation's digest goes out as files in the repository (its anonymised report as
-    HTML and Markdown, and the whole digest), overwritten each run (the history keeps every run), instead of ~50
-    comments per run. Returns (the issue's short body, the one-line note of an update)."""
+    """Owner, 2026-12-11 & 2026-12-13: an investigation's sanitized copy is published cleanly in ONE issue
+    (and as files in the repository when the token allows Contents: write) for LLM evaluation and
+    self-improvement — never flooded across dozens of continuation comments.
+    Returns (the issue's concise sanitized body, the one-line note of an update)."""
     from voyager.sources import digest
     md = digest.report_markdown(body, ps)
     texts = {"incident_report.html": digest.report_html(md) if md else "", "incident_report.md": md,
              "digest.md": body}
-    sha = ""
+    sha, files_ok = "", True
     for name in REPORT_FILES:
         if texts[name]:
-            sha = gh.put_file(f"investigations/{ps}/{name}", texts[name], f"{ps}: {name}") or sha
+            try:
+                sha = gh.put_file(f"investigations/{ps}/{name}", texts[name], f"{ps}: {name}") or sha
+            except PostError as x:
+                if x.status in (403, 404):
+                    files_ok = False
+                    sha = ""
+                    break
+                raise
     link = {n: f"https://github.com/{gh.repo}/blob/HEAD/investigations/{ps}/{n}" for n in REPORT_FILES}
     names = {"incident_report.html": "report (HTML, download to read)", "incident_report.md": "report",
              "digest.md": "whole digest (sources, samples, templates)"}
     files = ", ".join(f"[{names[n]}]({link[n]})" for n in REPORT_FILES if texts[n])
     head = body.split("\n", 2)
-    short = [head[0], head[1] if len(head) > 1 else f"## Investigation {ps}", "",
-             f"Published as files in this repository{f' (commit {sha[:7]})' if sha else ''}: {files}.", ""]
+    intro = (
+        f"Published as files in this repository{f' (commit {sha[:7]})' if sha else ''}: {files}."
+        if files_ok else
+        "Sanitized investigation report published directly in this issue "
+        "(token has Issues: write only; repository files skipped)."
+    )
+    short = [head[0], head[1] if len(head) > 1 else f"## Investigation {ps}", "", intro, ""]
+    want_sections = (
+        "## Workspace Triage & Compromise Assessment",
+        "## What happened",
+        "## Credentials found",
+    ) + (() if files_ok else ("## Timeline and episodes",))
     keep = []
-    for want in ("## What happened",):           # the scenario and its answers, readable in place
+    for want in want_sections:                   # compact sanitized triage, scenario, credentials & timeline
         a = md.find("\n" + want + "\n")
         if a >= 0:
             b = md.find("\n## ", a + 1)
             keep.append("#" + md[a + 1:b + 1 if b >= 0 else len(md)].strip())
+    text = "\n".join(short).rstrip() + "\n"
     for k in range(len(keep), -1, -1):                        # what fits in one issue body, whole sections only
-        text = "\n".join(short + ["\n\n".join(keep[:k])]).rstrip() + "\n"
-        if len(text) <= PART_CHARS:
+        cand = "\n".join(short + ["\n\n".join(keep[:k])]).rstrip() + "\n"
+        if len(cand) <= PART_CHARS:
+            text = cand
             break
-    note = f"New run{f' (commit {sha[:7]})' if sha else ''}: {files}."
+    note = (
+        f"New run{f' (commit {sha[:7]})' if sha else ''}: {files}."
+        if files_ok else
+        f"Updated sanitized investigation report in issue body above ({len(text):,} chars)."
+    )
     return text, note
 
 
@@ -328,11 +354,24 @@ def post_pending(store, gh: GitHub, pause_s: float = 10, log=None) -> dict:
             if number is not None:
                 try:
                     if inv:
-                        gh.edit_issue(number, short)
-                        gh.comment(number, note)
+                        info = gh.issue_info(number)
+                        retired = (
+                            info.get("state") == "closed"
+                            or ("body" in info and f"<!-- splunktego:{ps} -->" not in (info.get("body") or ""))
+                        )
+                        if retired:
+                            store.forget_issue(ps, number)
+                            if known is not None:
+                                known.pop(ps, None)
+                            log(f"{ps}: issue #{number} was closed/archived; making a new issue")
+                            number = None
+                        else:
+                            gh.edit_issue(number, short)
+                            gh.comment(number, note)
+                            parts = parts[1:]
                     else:
                         gh.comment(number, parts[0])
-                    parts = parts[1:]
+                        parts = parts[1:]
                 except PostError as x:
                     if x.status not in (404, 410):
                         raise

@@ -17,7 +17,7 @@ STATE = {}
 def reset(proxy_auth=None):
     """proxy_auth: (user, password) the proxy demands, or None for no proxy check."""
     STATE.clear()
-    STATE.update(issues={}, files={}, commits=0, requests=[], proxy_auth=proxy_auth, rate_limit=[], bare_limit=0, fail=None, fail_comments=None, fail_labels=None, next=1)
+    STATE.update(issues={}, files={}, commits=0, requests=[], proxy_auth=proxy_auth, rate_limit=[], bare_limit=0, fail=None, fail_comments=None, fail_labels=None, fail_contents=None, next=1)
 
 
 def add_issue(title, body):
@@ -105,7 +105,12 @@ class H(BaseHTTPRequestHandler):
                 issue["body"] = body["body"]
                 return self.reply(200, {"number": issue["number"]})
             if method == "GET" and not m.group(2):
-                return self.reply(200, {"number": issue["number"], "labels": [{"name": n} for n in issue["labels"]]})
+                return self.reply(200, {
+                    "number": issue["number"],
+                    "state": issue.get("state", "open"),
+                    "body": issue["body"],
+                    "labels": [{"name": n} for n in issue["labels"]],
+                })
             if method == "POST" and m.group(2) and not m.group(3):
                 issue["labels"] += [n for n in body["labels"] if n not in issue["labels"]]
                 return self.reply(200, [{"name": n} for n in issue["labels"]])
@@ -117,6 +122,8 @@ class H(BaseHTTPRequestHandler):
                 return self.reply(200, [{"name": n} for n in issue["labels"]])
         m = re.fullmatch(r"/repos/[^/]+/[^/]+/contents/(.+)", path)
         if m:                                      # the contents API: one file, its blob sha, one commit per write
+            if STATE["fail_contents"]:
+                return self.reply(STATE["fail_contents"], {"message": "Resource not accessible by personal access token"})
             import hashlib
             name = unquote(m.group(1))
             have = STATE["files"].get(name)

@@ -1117,6 +1117,50 @@ class RouteTest(unittest.TestCase):
             if c["tier"] == "compromise":
                 self.assertNotIn(c["chain_likelihood"], ("unlinked", "weak"))
 
+    def test_password_quality_word_digits_triage_and_pdf_badges(self):
+        """Release 18.27: Lowercase `<word><digits>` clear passwords are tagged `Word+Digits` and treated
+        as hygiene `log_leak` when no attack/network signal exists, while strong passwords stay `at_risk`
+        and both quality badges render in creds_payload and PDF Section 4."""
+        from voyager.analyzers.incident import creds as cr, pdf_report, workspace as ws_mod
+        res = {
+            "period": [1700000000, 1700003600],
+            "hits": [
+                {"t": 1700001000, "host": "app-01", "idx": "app", "st": "log", "raw": "user=svc_id password=server12 ok"},
+                {"t": 1700002000, "host": "app-02", "idx": "app", "st": "log", "raw": "user=svc_real password=S3cr3t!Pass99 ok"},
+            ],
+            "findings": [], "series": {}, "logons": {"rows": [], "accounts": {}},
+        }
+        model = {
+            "steps": [],
+            "creds": [
+                {"n": "K1", "value": "server12", "verdict": cr.CLEAR, "why": "clear", "shape": cr.shape("server12"),
+                 "account": "svc_id", "fields": ["password field"], "channels": ["log"], "sources": ["app · log"],
+                 "hosts": {"app-01"}, "t0": 1700001000, "t1": 1700001000, "events": 1, "steps": [], "hits": [0], "runs": []},
+                {"n": "K2", "value": "S3cr3t!Pass99", "verdict": cr.CLEAR, "why": "clear", "shape": cr.shape("S3cr3t!Pass99"),
+                 "account": "svc_real", "fields": ["password field"], "channels": ["log"], "sources": ["app · log"],
+                 "hosts": {"app-02"}, "t0": 1700002000, "t1": 1700002000, "events": 1, "steps": [], "hits": [1], "runs": []},
+            ],
+        }
+        assess = ws_mod._assess_exposure_and_compromise(res, model, [], [], {"items": []}, [], [])
+        self.assertEqual(assess["by_ref"]["K1"]["quality"], "identifier_like")
+        self.assertEqual(assess["by_ref"]["K1"]["quality_label"], "Word+Digits")
+        self.assertEqual(assess["by_ref"]["K1"]["tier"], "log_leak")
+        self.assertEqual(assess["by_ref"]["K2"]["quality"], "strong")
+        self.assertEqual(assess["by_ref"]["K2"]["tier"], "at_risk")
+        self.assertEqual(assess["summary"]["quality_counts"]["identifier_like"], 1)
+        self.assertEqual(assess["summary"]["quality_counts"]["strong"], 1)
+
+        creds_rows = ws_mod.creds_payload(model, res=res, assessment=assess)
+        self.assertEqual(creds_rows[0]["quality_label"], "Word+Digits")
+        self.assertEqual(creds_rows[1]["quality_label"], "Strong")
+        snap = {"title": "Quality test", "keys": [], "period": res["period"], "series": {}, "kpis": {},
+                "how_it_started": "", "answers": [], "episodes": [], "links": [], "entities": [], "relations": [],
+                "sources_graph": [], "http_analysis": {"items": [], "stats": {}}, "assessment": assess,
+                "logons": {"summary": "", "rows": [], "accounts": []}, "indicators": [], "actions": [], "scope": []}
+        page = pdf_report.render_pdf_report("Quality test", snap, creds=creds_rows, marked=[])
+        self.assertIn("Word+Digits", page)
+        self.assertIn("Strong", page)
+
     def test_the_export_is_one_self_contained_report_with_the_marks(self):
         """R12: one HTML file holding the interactive Maltego workspace, timeline, focused report and marks,
         nothing fetched: it opens offline and never uses unsafe HTML sinks."""

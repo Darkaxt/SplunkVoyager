@@ -1988,6 +1988,7 @@ def _assess_exposure_and_compromise(res, model, out_eps, account_profiles, http_
         ref = r["n"]
         verd = str(r.get("verdict") or "")
         ctype = cr.cred_type(r.get("value") or "", r.get("fields") or (), verd)
+        pq = cr.password_quality(r.get("value") or "", verd=verd, ctype=ctype)
         acc = str(r.get("account") or "").strip()
         has_acc = bool(acc and acc.lower() != "not named")
         hosts = sorted(r.get("hosts") or ())
@@ -2029,6 +2030,7 @@ def _assess_exposure_and_compromise(res, model, out_eps, account_profiles, http_
                 "ref": ref, "cred_type": ctype, "verdict": verd, "account": acc or "not named",
                 "hosts": hosts, "sources": srcs, "episodes": eps,
                 "tier": "non_secret", "tier_label": _TIER_LABELS["non_secret"],
+                "quality": "", "quality_label": "", "quality_detail": "",
                 "exposure_vector": exp_vec, "who_could_see": who_see,
                 "risk_reasons": [], "mitigating": [f"Value is {verd} ({r.get('why') or 'not a usable clear secret'})"],
                 "blast_radius": [], "blind_spots": [],
@@ -2119,6 +2121,8 @@ def _assess_exposure_and_compromise(res, model, out_eps, account_profiles, http_
             risk_reasons.append("Cloud API session token credentials injected via interactive ECS ExecuteCommand shell")
 
         # Mitigating / passive log-hygiene factors
+        if pq["code"] == "identifier_like":
+            mitigating.append("Lowercase word + digits pattern — verify whether real password or non-secret identifier")
         if is_debug_log:
             mitigating.append("Logged inside DEBUG application output")
         if is_auto_script and not active_compromise_signal:
@@ -2136,7 +2140,7 @@ def _assess_exposure_and_compromise(res, model, out_eps, account_profiles, http_
         if active_compromise_signal:
             tier = "compromise"
         elif is_reusable and (medium_risk_signal or not is_debug_log):
-            if (is_debug_log or is_auto_script) and not medium_risk_signal and not is_network_exposed:
+            if (is_debug_log or is_auto_script or pq["code"] == "identifier_like") and not medium_risk_signal and not is_network_exposed:
                 tier = "log_leak"
             else:
                 tier = "at_risk"
@@ -2154,8 +2158,9 @@ def _assess_exposure_and_compromise(res, model, out_eps, account_profiles, http_
             "ref": ref, "cred_type": ctype, "verdict": verd, "account": acc or "not named",
             "hosts": hosts, "sources": srcs, "episodes": eps,
             "tier": tier, "tier_label": _TIER_LABELS[tier],
+            "quality": pq["code"], "quality_label": pq["label"], "quality_detail": pq["detail"],
             "direct_abuse": bool(direct_abuse),
-            "is_hygiene_ctx": bool(is_debug_log or is_auto_script or is_ephemeral),
+            "is_hygiene_ctx": bool(is_debug_log or is_auto_script or is_ephemeral or (pq["code"] == "identifier_like" and not direct_abuse)),
             "exposure_vector": exp_vec, "who_could_see": who_see,
             "risk_reasons": list(dict.fromkeys(risk_reasons))[:5],
             "mitigating": list(dict.fromkeys(mitigating))[:4],
@@ -2282,6 +2287,12 @@ def _assess_exposure_and_compromise(res, model, out_eps, account_profiles, http_
             "compromise_creds": n_comp_creds,
             "at_risk_creds": n_risk_creds,
             "non_secret_creds": sum(1 for c in cred_assessments if c["tier"] == "non_secret"),
+            "quality_counts": {
+                "strong": sum(1 for c in cred_assessments if c.get("quality") == "strong"),
+                "moderate": sum(1 for c in cred_assessments if c.get("quality") == "moderate"),
+                "weak": sum(1 for c in cred_assessments if c.get("quality") == "weak"),
+                "identifier_like": sum(1 for c in cred_assessments if c.get("quality") == "identifier_like"),
+            },
         },
         "blast_radius": blast_radius[:40],
         "credentials": cred_assessments,
@@ -2890,9 +2901,14 @@ def creds_payload(model, res=None, assessment=None):
             src = " · ".join(x for x in (h.get("idx"), h.get("st")) if x)
             samples.append([h.get("t"), h.get("host") or "", src, snip])
         a = by_ref.get(r["n"]) or {}
+        ctype = cr.cred_type(r.get("value") or "", r.get("fields") or (), r.get("verdict") or "")
+        pq = cr.password_quality(r.get("value") or "", verd=r.get("verdict") or "", ctype=ctype)
         out.append({
             "ref": r["n"],
-            "cred_type": cr.cred_type(r.get("value") or "", r.get("fields") or (), r.get("verdict") or ""),
+            "cred_type": ctype,
+            "quality": a.get("quality") or pq["code"],
+            "quality_label": a.get("quality_label") or pq["label"],
+            "quality_detail": a.get("quality_detail") or pq["detail"],
             "value": val,
             "verdict": r["verdict"],
             "why": r["why"],
