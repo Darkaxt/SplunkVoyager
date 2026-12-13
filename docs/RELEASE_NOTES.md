@@ -1,5 +1,17 @@
 # Release notes
 
+## Release 18.25 (2026-12-13): Two-way Compromise ↔ Chain reconciliation (eliminates `Likely Compromise` + `Out of time order`/`Weak` conflicts) & overlap-aware time windows
+
+- **Eliminated conflicting `Likely Compromise` + `Out of time order` / `Weak` badges (`workspace.py`, `workspace.js`, `pdf_report.py`):**
+  - Separated **direct independent account abuse** (logon after lockout/failure, external-IP logon) from host-proximity signals (e.g., generic Suricata `curl` alerts or detections on the same host are now rated **`At Risk`** until corroborated by a time-consistent chain, rather than auto-stamping every secret ever seen on that host as `Likely Compromise`).
+  - Added **two-way reconciliation** in `_compute_compromise_chains()`:
+    - Any `compromise` credential/asset with **no direct account abuse** whose time-consistent chain from the Main Anchor is **`Out of time order`**, **`Unlinked`**, or **`Weak (< 35%)`** is cleanly demoted to **`Log Leak (Hygiene)`** (if out of time order or debug/automation/ephemeral) or **`At Risk — Verify`** — guaranteeing zero `Likely Compromise` + `Out of time order` / `Weak` contradictions!
+    - Any credential/account with **direct independent abuse** (lockout/failure/external IP) that didn't come via the Main Anchor keeps `Likely Compromise` and is explicitly labeled **`⚡ Independent abuse (not via <anchor>)`**.
+  - Rebuilt graph `relations` from final reconciled assessment tiers so graph link colors, Blast Radius, Credentials, and Executive KPIs agree 100%.
+- **Fixed overlap-aware temporal gap in Compromise Chains (`workspace.py` & `workspace.js`):**
+  - Tracked full arrival activity windows `(t_min, t_max)` instead of a single start timestamp `t_min`, so a continuous multi-day session `[day 1..day 10]` on a host overlapping a day-5 credential leak on that same host scores **`dt = 0`** (instead of falsely applying a `> 72h` decay penalty that crushed valid chains down to `Weak`).
+  - Bumped `REPORT_VERSION = 40`.
+
 ## Release 18.24 (2026-12-13): Time-Consistent Chained Compromise Paths & Link-Strength Scoring
 
 - **Strictly Time-Consistent Attack-Chain Path Engine (`voyager/analyzers/incident/workspace.py`):**

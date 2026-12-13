@@ -1938,7 +1938,7 @@ def _assess_exposure_and_compromise(res, model, out_eps, account_profiles, http_
     by_ref = {}
     blast_by_key = {}       # (kind, asset_low) -> dict
 
-    def upsert_blast(kind, asset, tier, exposure_vector, reason, touched=(), episodes=(), sources=(), post_use=""):
+    def upsert_blast(kind, asset, tier, exposure_vector, reason, touched=(), episodes=(), sources=(), post_use="", direct_abuse=False):
         asset_s = str(asset or "").strip()
         if not asset_s or asset_s.lower() in ("not named", "(unknown host)", "—"):
             return
@@ -1957,11 +1957,14 @@ def _assess_exposure_and_compromise(res, model, out_eps, account_profiles, http_
                 "episodes": [],
                 "sources": [],
                 "post_use": post_use,
+                "direct_abuse": bool(direct_abuse),
             }
         else:
             if tier_rank.get(tier, 3) < tier_rank.get(cur["tier"], 3):
                 cur["tier"] = tier
                 cur["tier_label"] = _TIER_LABELS.get(tier, tier)
+            if direct_abuse:
+                cur["direct_abuse"] = True
             if exposure_vector and not cur["exposure_vector"]:
                 cur["exposure_vector"] = exposure_vector
             if post_use and not cur["post_use"]:
@@ -2046,18 +2049,22 @@ def _assess_exposure_and_compromise(res, model, out_eps, account_profiles, http_
 
         # Check Account Profile correlation (abuse / post-exposure logons / blast radius)
         prof = (prof_by_low.get(acc.lower()) or prof_by_bare.get(_bare_acct(acc))) if has_acc else None
+        direct_abuse = False
         active_compromise_signal = False
         medium_risk_signal = False
 
         if prof:
             if prof.get("after_lock"):
+                direct_abuse = True
                 active_compromise_signal = True
                 risk_reasons.append(f"Account {prof['account']} succeeded logging on AFTER lockout")
             elif prof.get("after_failures"):
+                direct_abuse = True
                 active_compromise_signal = True
                 risk_reasons.append(f"Account {prof['account']} succeeded logging on after repeated failures")
             ext_ips = [s.split(" ", 1)[0] for s, _ in (prof.get("top_sources") or []) if _is_external_ip(s)]
             if ext_ips:
+                direct_abuse = True
                 active_compromise_signal = True
                 risk_reasons.append(f"Account {prof['account']} logged on from external IP(s): {', '.join(ext_ips[:3])}")
             if prof.get("locked") and not prof.get("after_lock"):
@@ -2087,26 +2094,26 @@ def _assess_exposure_and_compromise(res, model, out_eps, account_profiles, http_
             elif not has_acc and is_reusable:
                 blind_spots.append(f"{ref} ({ctype}) has no named account in the log — check which service/user owns it")
 
-        # Check Host & Episode active-attack correlation
+        # Check Host & Episode active-attack correlation:
+        # Only direct HTTP exploitation/extraction or direct episode-level IDS correlation marks compromise on its own;
+        # host-only IDS/detection proximity (e.g. generic curl Suricata alert on same host) is At-Risk until
+        # confirmed by a time-consistent compromise chain from the Main Anchor!
         for h in hosts_low:
             if h in exploit_hosts:
                 active_compromise_signal = True
                 risk_reasons.append(f"Host {h} had active {exploit_hosts[h][0]}")
             if h in attack_hosts:
-                active_compromise_signal = True
+                medium_risk_signal = True
                 risk_reasons.append(f"Host {h} had attack detection ({attack_hosts[h][0]})")
             if h in ids_hosts:
-                active_compromise_signal = True
-                risk_reasons.append(f"Correlated Suricata/IDS alert on {h} ({', '.join(sorted(ids_hosts[h])[:3])})")
+                medium_risk_signal = True
+                risk_reasons.append(f"Suricata/IDS alert on same host {h} ({', '.join(sorted(ids_hosts[h])[:3])})")
         if any(eid in ids_eps for eid in eps):
-            active_compromise_signal = True
+            medium_risk_signal = True
             risk_reasons.append("Directly correlated with Suricata/IDS alert episode")
         if is_network_exposed and is_reusable:
             risk_reasons.append("Reusable secret transmitted over HTTP URL / network channel")
-            if prof and prof.get("ok"):
-                active_compromise_signal = True
-            else:
-                medium_risk_signal = True
+            medium_risk_signal = True
         if is_cloud_exec:
             medium_risk_signal = True
             risk_reasons.append("Cloud API session token credentials injected via interactive ECS ExecuteCommand shell")
@@ -2125,7 +2132,7 @@ def _assess_exposure_and_compromise(res, model, out_eps, account_profiles, http_
         if prof and not prof.get("after_lock") and not prof.get("after_failures") and not prof.get("locked") and not active_compromise_signal:
             mitigating.append(f"No failed-then-OK, lockout, or external-IP logon anomalies seen for {prof['account']}")
 
-        # Final deterministic Tier assignment
+        # Final deterministic Tier assignment (will be reconciled with Time-Consistent Chains next!)
         if active_compromise_signal:
             tier = "compromise"
         elif is_reusable and (medium_risk_signal or not is_debug_log):
@@ -2147,6 +2154,8 @@ def _assess_exposure_and_compromise(res, model, out_eps, account_profiles, http_
             "ref": ref, "cred_type": ctype, "verdict": verd, "account": acc or "not named",
             "hosts": hosts, "sources": srcs, "episodes": eps,
             "tier": tier, "tier_label": _TIER_LABELS[tier],
+            "direct_abuse": bool(direct_abuse),
+            "is_hygiene_ctx": bool(is_debug_log or is_auto_script or is_ephemeral),
             "exposure_vector": exp_vec, "who_could_see": who_see,
             "risk_reasons": list(dict.fromkeys(risk_reasons))[:5],
             "mitigating": list(dict.fromkeys(mitigating))[:4],
@@ -2162,12 +2171,14 @@ def _assess_exposure_and_compromise(res, model, out_eps, account_profiles, http_
                     "Account", acc, tier, exp_vec,
                     (risk_reasons[0] if risk_reasons else f"{ctype} exposed ({ref})"),
                     touched=touched, episodes=eps, sources=srcs, post_use=post_use,
+                    direct_abuse=direct_abuse,
                 )
             elif hosts:
                 upsert_blast(
                     "Host / Service", hosts[0], tier, exp_vec,
                     (risk_reasons[0] if risk_reasons else f"Unnamed {ctype} exposed ({ref})"),
                     touched=touched, episodes=eps, sources=srcs, post_use=post_use,
+                    direct_abuse=direct_abuse,
                 )
 
     # 2. Add non-credential compromised/at-risk Accounts (from logon anomalies even without a clear password)
@@ -2208,6 +2219,7 @@ def _assess_exposure_and_compromise(res, model, out_eps, account_profiles, http_
                 "Account", acct, acc_tier, "Authentication / logon telemetry",
                 acc_reasons[0], touched=touched,
                 sources=[s for s, _ in (p.get("top_sourcetypes") or [])[:3]],
+                direct_abuse=(acc_tier == "compromise"),
             )
 
     # 3. Add compromised/at-risk Hosts from HTTP exploitation, attack detections, or correlated IDS
@@ -2216,12 +2228,14 @@ def _assess_exposure_and_compromise(res, model, out_eps, account_profiles, http_
             "Host / Web App", h_low, "compromise", "External / HTTP attack traffic",
             rlist[0], touched=[f"Exploited endpoint on {h_low}"],
             episodes=sorted(exploit_host_eps.get(h_low, ())),
+            direct_abuse=True,
         )
     for h_low, rlist in attack_hosts.items():
         upsert_blast(
             "Host", h_low, "compromise", "Host execution / persistence / exfil detection",
             rlist[0], touched=[f"Compromised/targeted host: {h_low}"],
             episodes=sorted(attack_host_eps.get(h_low, ())),
+            direct_abuse=True,
         )
     for h_low, eids in ids_hosts.items():
         if h_low not in exploit_hosts and h_low not in attack_hosts:
@@ -2551,19 +2565,21 @@ def _compute_compromise_chains(res, model, relations, account_profiles, assessme
     anchor_t0 = anchor_node.get("t0")
 
     # 5. Strictly Time-Consistent Max-Strength Dijkstra from anchor_id
-    #    State: (-strength, hops, t_arr, nid, path_hops)
-    #    Keep Pareto-non-dominated states per node: we allow visiting `v` again ONLY if we arrive with
-    #    strictly higher strength OR strictly earlier time than previously seen states at `v`.
-    best_by_node = {}        # nid -> (strength, t_arr, path_hops)
-    frontier = {}            # nid -> list of (strength, t_arr) Pareto states
-    pq = [(-1.0, 0, anchor_t0 if anchor_t0 is not None else -1e18, anchor_id, [])]
+    #    Tracks arrival window `(t_min, t_max)`:
+    #      - Causality check: hop MUST NOT have strictly ended before `t_min - 300s` (`et1 < t_min - SKEW` rejected!)
+    #      - Overlap-aware gap: if hop overlaps the arrival activity window (`et0 <= t_max`), `dt = 0` (no false
+    #        multi-day decay when a continuous session on a host overlaps a credential exposure on that host!).
+    best_by_node = {}        # nid -> (strength, t_min, path_hops)
+    frontier = {}            # nid -> list of (strength, t_min) Pareto states
+    pq = [(-1.0, 0, anchor_t0 if anchor_t0 is not None else -1e18, anchor_t0 if anchor_t0 is not None else -1e18, anchor_id, [])]
     frontier[anchor_id] = [(1.0, anchor_t0)]
     best_by_node[anchor_id] = (1.0, anchor_t0, [])
 
     while pq:
-        neg_s, hops, t_sort, u, path = heapq.heappop(pq)
+        neg_s, hops, t_min_s, t_max_s, u, path = heapq.heappop(pq)
         cur_s = -neg_s
-        t_arr = None if t_sort <= -1e17 else t_sort
+        t_min = None if t_min_s <= -1e17 else t_min_s
+        t_max = None if t_max_s <= -1e17 else t_max_s
         if hops >= _CHAIN_MAX_HOPS:
             continue
         visited_in_path = {anchor_id} | {h["to_id"] for h in path}
@@ -2572,17 +2588,25 @@ def _compute_compromise_chains(res, model, relations, account_profiles, assessme
             if v in visited_in_path:
                 continue
             # STRICT TIME CONSISTENCY CHECK:
-            # Hop must NOT have strictly ended before we arrived at `u` (minus 5m clock skew)
+            # Hop must NOT have strictly ended before we ever arrived at `u` (minus 5m clock skew)
             et0, et1 = e["t0"], e["t1"]
-            if not e["timeless"] and t_arr is not None and et1 is not None:
-                if et1 < (t_arr - _CHAIN_SKEW_S):
+            if not e["timeless"] and t_min is not None and et1 is not None:
+                if et1 < (t_min - _CHAIN_SKEW_S):
                     continue  # Rejected: violates forward temporal causality!
             if e["timeless"] or et0 is None:
-                next_t = t_arr
+                next_t_min, next_t_max = t_min, t_max
                 tfac = 1.0 if e["timeless"] else 0.90
             else:
-                next_t = max(t_arr, et0) if t_arr is not None else et0
-                tfac = _temporal_factor(t_arr, next_t)
+                next_t_min = max(t_min, et0) if t_min is not None else et0
+                next_t_max = max(next_t_min, et1 if et1 is not None else et0)
+                if t_min is None:
+                    tfac = 1.0
+                elif t_max is not None and et0 <= (t_max + _CHAIN_SKEW_S):
+                    # Overlapping activity window -> zero temporal gap!
+                    tfac = 1.05
+                else:
+                    ref_prev = t_max if t_max is not None else t_min
+                    tfac = _temporal_factor(ref_prev, next_t_min)
 
             hop_decay = 1.0 if hops == 0 else 0.88
             hub_pen = 0.72 if (u != anchor_id and acct_deg.get(u, 0) > 6) else 1.0
@@ -2594,13 +2618,13 @@ def _compute_compromise_chains(res, model, relations, account_profiles, assessme
             # Pareto dominance pruning at `v`
             dom = False
             for ps, pt in frontier.get(v, ()):
-                earlier_or_eq = (pt is None) or (next_t is not None and pt <= next_t)
+                earlier_or_eq = (pt is None) or (next_t_min is not None and pt <= next_t_min)
                 if ps >= next_s - 1e-6 and earlier_or_eq:
                     dom = True
                     break
             if dom:
                 continue
-            frontier.setdefault(v, []).append((next_s, next_t))
+            frontier.setdefault(v, []).append((next_s, next_t_min))
             if len(frontier[v]) > 12:
                 frontier[v].sort(key=lambda x: (-x[0], x[1] if x[1] is not None else -1e18))
                 frontier[v] = frontier[v][:12]
@@ -2616,8 +2640,13 @@ def _compute_compromise_chains(res, model, relations, account_profiles, assessme
             new_path = path + [hop_rec]
             prev_best = best_by_node.get(v)
             if prev_best is None or next_s > prev_best[0] or (abs(next_s - prev_best[0]) < 1e-6 and len(new_path) < len(prev_best[2])):
-                best_by_node[v] = (next_s, next_t, new_path)
-            heapq.heappush(pq, (-next_s, hops + 1, next_t if next_t is not None else -1e18, v, new_path))
+                best_by_node[v] = (next_s, next_t_min, new_path)
+            heapq.heappush(pq, (
+                -next_s, hops + 1,
+                next_t_min if next_t_min is not None else -1e18,
+                next_t_max if next_t_max is not None else -1e18,
+                v, new_path,
+            ))
 
     # Undirected BFS reachability (ignoring time) so we can explicitly distinguish
     # "Out of time order" from "Disconnected"!
@@ -2693,8 +2722,9 @@ def _compute_compromise_chains(res, model, relations, account_profiles, assessme
             rec["cred_refs"].append(cred_ref)
         return rec
 
-    # Evaluate every credential & feed chain strength back into assessment
-    promoted_any = False
+    # Evaluate every credential & reconcile tier TWO-WAY with time-consistent chain strength
+    # (Eliminates contradictory 'Likely Compromise' + 'Out of time order' / 'Weak' badges!)
+    changed_any = False
     for c in (assessment or {}).get("credentials") or []:
         if c.get("tier") == "non_secret":
             c.update(chain_pct=0, chain_likelihood="none", chain_label="", chain_hops=[], chain_blocked="")
@@ -2707,6 +2737,8 @@ def _compute_compromise_chains(res, model, relations, account_profiles, assessme
             t_nid = resolve_nid(c["hosts"][0], "host")
         rec = eval_target(t_nid, acc if (acc and acc.lower() != "not named") else ((c.get("hosts") or [""])[0]),
                           "Account" if (acc and acc.lower() != "not named") else "Host", cred_ref=c["ref"])
+        direct_ab = bool(c.get("direct_abuse"))
+        hygiene_ctx = bool(c.get("is_hygiene_ctx"))
         if rec:
             c["chain_pct"] = rec["pct"]
             c["chain_likelihood"] = rec["likelihood"]
@@ -2714,12 +2746,36 @@ def _compute_compromise_chains(res, model, relations, account_profiles, assessme
             c["chain_hops"] = rec["hops"]
             c["chain_blocked"] = rec["blocked_reason"]
             if rec["likelihood"] == "high" and c["tier"] == "at_risk":
+                # Strong forward-in-time chain from Main Anchor -> promote to Likely Compromise
                 c["tier"] = "compromise"
                 c["tier_label"] = _TIER_LABELS["compromise"]
                 msg = f"Time-consistent chain from {anchor_node['label']} ({rec['pct']}% · {rec['hop_count']} hop{'s' if rec['hop_count'] != 1 else ''})"
                 if msg not in c["risk_reasons"]:
                     c["risk_reasons"].insert(0, msg)
-                promoted_any = True
+                changed_any = True
+            elif c["tier"] == "compromise" and rec["likelihood"] in ("unlinked", "weak"):
+                if direct_ab:
+                    # Has independent account abuse (lockout/failure/external IP) -> keep Compromise, clarify chain badge!
+                    c["chain_likelihood"] = "independent"
+                    c["chain_label"] = f"Independent abuse (not via {anchor_node['label']})"
+                else:
+                    # No direct account abuse AND no credible chain from Main Anchor -> demote cleanly!
+                    is_ooo = str(rec.get("blocked_reason") or "").startswith("Out of time order")
+                    new_tier = "log_leak" if (hygiene_ctx or is_ooo) else "at_risk"
+                    c["tier"] = new_tier
+                    c["tier_label"] = _TIER_LABELS[new_tier]
+                    why_d = rec["blocked_reason"] or f"only weak chain ({rec['pct']}%) from {anchor_node['label']}"
+                    note = f"Not rated Likely Compromise: no direct account abuse and {why_d}"
+                    if note not in c["mitigating"]:
+                        c["mitigating"].insert(0, note)
+                    changed_any = True
+            elif c["tier"] == "at_risk" and not direct_ab and str(rec.get("blocked_reason") or "").startswith("Out of time order"):
+                if hygiene_ctx:
+                    c["tier"] = "log_leak"
+                    c["tier_label"] = _TIER_LABELS["log_leak"]
+                    changed_any = True
+                if rec["blocked_reason"] not in c["mitigating"]:
+                    c["mitigating"].append(rec["blocked_reason"])
             elif rec["likelihood"] == "unlinked" and rec["blocked_reason"]:
                 if rec["blocked_reason"] not in c["mitigating"]:
                     c["mitigating"].append(rec["blocked_reason"])
@@ -2727,11 +2783,18 @@ def _compute_compromise_chains(res, model, relations, account_profiles, assessme
             c.update(chain_pct=0, chain_likelihood="unlinked",
                      chain_label=f"Unlinked to {anchor_node['label']}", chain_hops=[],
                      chain_blocked=f"Unlinked to {anchor_node['label']}")
+            if c["tier"] == "compromise" and not direct_ab:
+                new_tier = "log_leak" if hygiene_ctx else "at_risk"
+                c["tier"] = new_tier
+                c["tier_label"] = _TIER_LABELS[new_tier]
+                changed_any = True
 
-    # Evaluate every blast-radius asset
+    # Evaluate every blast-radius asset with the same two-way reconciliation
+    kept_blast = []
     for b in (assessment or {}).get("blast_radius") or []:
         t_nid = resolve_nid(b.get("asset"), b.get("kind") or "")
         rec = eval_target(t_nid, b.get("asset"), b.get("kind") or "Asset")
+        direct_ab = bool(b.get("direct_abuse"))
         if rec:
             b["chain_pct"] = rec["pct"]
             b["chain_likelihood"] = rec["likelihood"]
@@ -2744,23 +2807,46 @@ def _compute_compromise_chains(res, model, relations, account_profiles, assessme
                 msg = f"Time-consistent chain from {anchor_node['label']} ({rec['pct']}% · {rec['hop_count']} hop{'s' if rec['hop_count'] != 1 else ''})"
                 if msg not in b["reasons"]:
                     b["reasons"].insert(0, msg)
-                promoted_any = True
+                changed_any = True
+            elif b["tier"] == "compromise" and rec["likelihood"] in ("unlinked", "weak"):
+                if direct_ab:
+                    b["chain_likelihood"] = "independent"
+                    b["chain_label"] = f"Independent abuse (not via {anchor_node['label']})"
+                else:
+                    is_ooo = str(rec.get("blocked_reason") or "").startswith("Out of time order")
+                    if is_ooo:
+                        b["tier"] = "log_leak"
+                        b["tier_label"] = _TIER_LABELS["log_leak"]
+                        changed_any = True
+                        continue  # Demoted to passive log leak -> remove from primary Blast Radius table!
+                    b["tier"] = "at_risk"
+                    b["tier_label"] = _TIER_LABELS["at_risk"]
+                    changed_any = True
         else:
             b.update(chain_pct=0, chain_likelihood="unlinked",
                      chain_label=f"Unlinked to {anchor_node['label']}", chain_hops=[],
                      chain_blocked=f"Unlinked to {anchor_node['label']}")
+            if b["tier"] == "compromise" and not direct_ab:
+                b["tier"] = "at_risk"
+                b["tier_label"] = _TIER_LABELS["at_risk"]
+                changed_any = True
+        kept_blast.append(b)
+    if assessment is not None:
+        assessment["blast_radius"] = kept_blast
 
-    # Refresh summary counts if any at-risk item was promoted by a strong time-consistent chain
-    if promoted_any and assessment:
+    # Refresh summary counts & sorting whenever any item was promoted or demoted
+    if changed_any and assessment:
         creds_list = assessment.get("credentials") or []
         br_list = assessment.get("blast_radius") or []
         sm = assessment["summary"]
         sm["compromise_creds"] = sum(1 for c in creds_list if c["tier"] == "compromise")
         sm["at_risk_creds"] = sum(1 for c in creds_list if c["tier"] == "at_risk")
+        sm["log_leak_count"] = sum(1 for c in creds_list if c["tier"] == "log_leak")
         sm["compromise_count"] = max(sm["compromise_creds"], sum(1 for b in br_list if b["tier"] == "compromise"))
         sm["at_risk_count"] = max(sm["at_risk_creds"], sum(1 for b in br_list if b["tier"] == "at_risk"))
         tier_ord = {"compromise": 0, "at_risk": 1, "log_leak": 2, "non_secret": 3}
         br_list.sort(key=lambda x: (tier_ord.get(x["tier"], 3), -(x.get("chain_pct") or 0), x["asset"].lower()))
+        creds_list.sort(key=lambda x: (tier_ord.get(x["tier"], 3), -(x.get("chain_pct") or 0), x["ref"]))
 
     paths_out = sorted(
         (p for p in paths_by_target.values() if p["target_id"] != anchor_id),
@@ -3667,11 +3753,14 @@ def snapshot(res, model, title=None, ed=None):
         res, model, out_eps, account_profiles, http_analysis, cmd_ids_links, unpulled,
     )
     cred_key_map = {k.lower(): k for k in keys if k.lower() in cred_seed_low}
-    relations = _build_relations(out_eps, model.get("creds") or [], cred_key_map, logon_rows, http_analysis, keys,
+    init_rels = _build_relations(out_eps, model.get("creds") or [], cred_key_map, logon_rows, http_analysis, keys,
                                  label_to_cred=label_to_cred, cmd_ids_links=cmd_ids_links, assessment=assessment)
     assessment["chains"] = _compute_compromise_chains(
-        res, model, relations, account_profiles, assessment, keys, cred_key_map=cred_key_map,
+        res, model, init_rels, account_profiles, assessment, keys, cred_key_map=cred_key_map,
     )
+    # Rebuild relations with final reconciled assessment tiers so graph link colors match Credentials/Blast-Radius 100%
+    relations = _build_relations(out_eps, model.get("creds") or [], cred_key_map, logon_rows, http_analysis, keys,
+                                 label_to_cred=label_to_cred, cmd_ids_links=cmd_ids_links, assessment=assessment)
 
     kpis = {
         "keys": keys,

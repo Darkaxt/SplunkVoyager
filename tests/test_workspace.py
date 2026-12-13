@@ -1039,6 +1039,84 @@ class RouteTest(unittest.TestCase):
         for sec in (pw_fwd, pw_old, pw_far):
             self.assertNotIn(sec, before_creds)
 
+    def test_reconciliation_prevents_likely_compromise_plus_out_of_time_order_or_weak_conflict(self):
+        """Release 18.25: Reconciles Exposure Assessment with Time-Consistent Chains so a credential with
+        host-only proximity (no direct account abuse) is NEVER labeled both 'Likely Compromise' AND
+        'Out of time order' / 'Weak'; overlapping multi-day sessions score High (dt=0); and accounts
+        with independent abuse are labeled 'Independent abuse' instead of conflicting."""
+        from voyager.analyzers.incident import workspace as ws_mod
+
+        day = 86400
+        t_anchor = 1700000000
+        res = {
+            "hits": [
+                # K1: host-only exploit/IDS on web-01, but K1 leaked 2 days BEFORE alice -> must demote!
+                {"t": t_anchor - 2 * day, "host": "web-01", "idx": "app", "st": "log", "raw": "user=old_svc password=OldHostLeak1!"},
+                # K2: overlaps alice's 10-day continuous session on web-01 at day 5 -> dt=0 -> High chain!
+                {"t": t_anchor + 5 * day, "host": "web-01", "idx": "app", "st": "log", "raw": "user=mid_svc password=MidOverlap2!"},
+                # K3: direct independent account abuse (lockout-then-OK) 2 days BEFORE alice -> stays compromise + 'independent'!
+                {"t": t_anchor - 2 * day, "host": "db-02", "idx": "app", "st": "log", "raw": "user=indep_usr password=IndepAbuse3!"},
+            ],
+            "logons": {"analysis": {"logons": 50}},
+        }
+        model = {
+            "creds": [
+                {"n": "K1", "value": "OldHostLeak1!", "verdict": "in clear", "why": "readable", "shape": "13 chars",
+                 "account": "old_svc", "fields": ["password field"], "channels": ["log"], "sources": ["app · log"],
+                 "hosts": ["web-01"], "t0": t_anchor - 2 * day, "t1": t_anchor - 2 * day, "events": 1, "steps": [{"n": "E1"}], "hits": [0], "runs": []},
+                {"n": "K2", "value": "MidOverlap2!", "verdict": "in clear", "why": "readable", "shape": "12 chars",
+                 "account": "mid_svc", "fields": ["password field"], "channels": ["log"], "sources": ["app · log"],
+                 "hosts": ["web-01"], "t0": t_anchor + 5 * day, "t1": t_anchor + 5 * day, "events": 1, "steps": [{"n": "E2"}], "hits": [1], "runs": []},
+                {"n": "K3", "value": "IndepAbuse3!", "verdict": "in clear", "why": "readable", "shape": "12 chars",
+                 "account": "indep_usr", "fields": ["password field"], "channels": ["log"], "sources": ["app · log"],
+                 "hosts": ["db-02"], "t0": t_anchor - 2 * day, "t1": t_anchor - 2 * day, "events": 1, "steps": [{"n": "E3"}], "hits": [2], "runs": []},
+            ],
+            "steps": [],
+            "context": [],
+        }
+        account_profiles = [
+            {"account": "alice", "ok": 40, "bad": 10, "locked": 1, "after_lock": True, "after_failures": [],
+             "first_t": t_anchor, "last_t": t_anchor + 10 * day,
+             "top_sources": [["198.51.100.77", 40]], "top_sourcetypes": [["XmlWinEventLog", 50]],
+             "targets": [{"host": "web-01", "target": "web-01", "label": "web-01", "ok": 40, "bad": 10,
+                          "after_lock": True, "t0": t_anchor, "t1": t_anchor + 10 * day}],
+             "actions": [], "is_compromised": True, "compromise_reasons": ["logon after lockout"]},
+            {"account": "indep_usr", "ok": 5, "bad": 25, "locked": 1, "after_lock": True, "after_failures": [],
+             "first_t": t_anchor - 2 * day, "last_t": t_anchor - 2 * day + 60,
+             "top_sources": [["203.0.113.55", 5]], "top_sourcetypes": [["XmlWinEventLog", 30]],
+             "targets": [{"host": "db-02", "target": "db-02", "label": "db-02", "ok": 5, "bad": 25,
+                          "after_lock": True, "t0": t_anchor - 2 * day, "t1": t_anchor - 2 * day + 60}],
+             "actions": [], "is_compromised": True, "compromise_reasons": ["logon after lockout"]},
+        ]
+        # web-01 has an HTTP exploit, so BEFORE reconciliation K1 gets initial tier='compromise' (host-only, no direct_abuse)
+        http_analysis = {"items": [{"stage": "exploitation", "category_label": "SQLi", "site": "web-01", "episodes": ["E9"]}]}
+        assess = ws_mod._assess_exposure_and_compromise(res, model, [], account_profiles, http_analysis, [], [])
+        rels = ws_mod._build_relations([], model["creds"], {}, [], http_analysis, ["alice"], assessment=assess)
+        ws_mod._compute_compromise_chains(res, model, rels, account_profiles, assess, ["alice"], cred_key_map={})
+
+        # 1. K1 (old_svc, 2 days BEFORE alice, no direct abuse): demoted out of 'compromise' -> NO conflict!
+        k1 = assess["by_ref"]["K1"]
+        self.assertNotEqual(k1["tier"], "compromise")
+        self.assertEqual(k1["tier"], "log_leak")
+        self.assertIn("Out of time order", k1["chain_blocked"])
+
+        # 2. K2 (mid_svc, day 5 overlapping alice's [day 0..10] on web-01): dt=0 -> High chain (>= 65%) & compromise!
+        k2 = assess["by_ref"]["K2"]
+        self.assertEqual(k2["tier"], "compromise")
+        self.assertGreaterEqual(k2["chain_pct"], 65)
+        self.assertEqual(k2["chain_likelihood"], "high")
+
+        # 3. K3 (indep_usr, own lockout-then-OK + external IP before alice): stays 'compromise' + 'independent' (no conflict!)
+        k3 = assess["by_ref"]["K3"]
+        self.assertEqual(k3["tier"], "compromise")
+        self.assertEqual(k3["chain_likelihood"], "independent")
+        self.assertIn("Independent abuse", k3["chain_label"])
+
+        # 4. Global invariant: ZERO credentials anywhere can be 'compromise' while 'unlinked' or 'weak'!
+        for c in assess["credentials"]:
+            if c["tier"] == "compromise":
+                self.assertNotIn(c["chain_likelihood"], ("unlinked", "weak"))
+
     def test_the_export_is_one_self_contained_report_with_the_marks(self):
         """R12: one HTML file holding the interactive Maltego workspace, timeline, focused report and marks,
         nothing fetched: it opens offline and never uses unsafe HTML sinks."""

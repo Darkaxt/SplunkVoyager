@@ -1766,7 +1766,7 @@
     const anchorT0 = (anchorN.t0 !== null && anchorN.t0 !== undefined) ? Number(anchorN.t0) : null;
     const best = new Map([[anchorNodeId, { s: 1.0, t: anchorT0, path: [] }]]);
     const frontier = new Map([[anchorNodeId, [{ s: 1.0, t: anchorT0 }]]]);
-    const q = [{ s: 1.0, hops: 0, t: anchorT0, u: anchorNodeId, path: [] }];
+    const q = [{ s: 1.0, hops: 0, tMin: anchorT0, tMax: anchorT0, u: anchorNodeId, path: [] }];
 
     while (q.length) {
       q.sort((a, b) => b.s - a.s || a.hops - b.hops);
@@ -1775,17 +1775,22 @@
       const seenP = new Set([anchorNodeId, ...cur.path.map((x) => x.to_id)]);
       for (const e of (adj.get(cur.u) || [])) {
         if (seenP.has(e.to)) continue;
-        if (cur.t !== null && e.t1 !== null && e.t1 < cur.t - SKEW) continue;
-        const nextT = e.t0 === null ? cur.t : (cur.t !== null ? Math.max(cur.t, e.t0) : e.t0);
-        const tf = tempFac(cur.t, nextT);
+        if (cur.tMin !== null && e.t1 !== null && e.t1 < cur.tMin - SKEW) continue;
+        const nextTMin = e.t0 === null ? cur.tMin : (cur.tMin !== null ? Math.max(cur.tMin, e.t0) : e.t0);
+        const nextTMax = e.t0 === null ? cur.tMax : Math.max(nextTMin, e.t1 !== null ? e.t1 : e.t0);
+        let tf;
+        if (e.t0 === null) tf = 0.90;
+        else if (cur.tMin === null) tf = 1.0;
+        else if (cur.tMax !== null && e.t0 <= cur.tMax + SKEW) tf = 1.05;
+        else tf = tempFac(cur.tMax !== null ? cur.tMax : cur.tMin, nextTMin);
         const decay = cur.hops === 0 ? 1.0 : 0.88;
         const hubPen = (cur.u !== anchorNodeId && (acctDeg.get(cur.u) || 0) > 6) ? 0.72 : 1.0;
         const effW = Math.min(0.98, e.weight * tf * hubPen);
         const nextS = Math.round(cur.s * effW * decay * 10000) / 10000;
         if (nextS < 0.12) continue;
         const fl = frontier.get(e.to) || [];
-        if (fl.some((st) => st.s >= nextS - 1e-6 && (st.t === null || (nextT !== null && st.t <= nextT)))) continue;
-        fl.push({ s: nextS, t: nextT });
+        if (fl.some((st) => st.s >= nextS - 1e-6 && (st.t === null || (nextTMin !== null && st.t <= nextTMin)))) continue;
+        fl.push({ s: nextS, t: nextTMin });
         frontier.set(e.to, fl.slice(0, 12));
         const un = S.nodeMap.get(cur.u), vn = S.nodeMap.get(e.to);
         const hop = {
@@ -1796,9 +1801,9 @@
         const np = [...cur.path, hop];
         const pb = best.get(e.to);
         if (!pb || nextS > pb.s || (Math.abs(nextS - pb.s) < 1e-6 && np.length < pb.path.length)) {
-          best.set(e.to, { s: nextS, t: nextT, path: np });
+          best.set(e.to, { s: nextS, t: nextTMin, path: np });
         }
-        q.push({ s: nextS, hops: cur.hops + 1, t: nextT, u: e.to, path: np });
+        q.push({ s: nextS, hops: cur.hops + 1, tMin: nextTMin, tMax: nextTMax, u: e.to, path: np });
       }
     }
     const undir = new Set([anchorNodeId]);
@@ -3590,6 +3595,7 @@
 
   function chainBadgeInfo(lk, label) {
     if (lk === "anchor") return { cls: "b-chain", text: "★ Main Anchor" };
+    if (lk === "independent") return { cls: "b-medium", text: "⚡ " + (label || "Independent abuse") };
     if (lk === "high") return { cls: "b-high", text: "⛓ " + (label || "High") };
     if (lk === "moderate") return { cls: "b-medium", text: "⛓ " + (label || "Plausible") };
     if (lk === "weak") return { cls: "b-low", text: "⛓ " + (label || "Weak") };

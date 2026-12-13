@@ -987,6 +987,8 @@ def _chain_badge_pdf(lk, label):
     t = str(lk or "").lower()
     if t == "anchor":
         return "b-chain", "★ Main Anchor"
+    if t == "independent":
+        return "b-medium", f"⚡ {label or 'Independent abuse'}"
     if t == "high":
         return "b-high", f"⛓ {label or 'High'}"
     if t == "moderate":
