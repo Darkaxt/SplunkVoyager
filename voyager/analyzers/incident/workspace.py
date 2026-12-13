@@ -148,8 +148,20 @@ def _decode_audit_hex(val):
     return s
 
 
+_PTR_TOKEN_RE = re.compile(r"^0x[0-9a-fA-F]{4,}$")
+
+
+def _is_ptr_argv(seq):
+    """True when an ARGV list consists solely of raw syscall register pointer addresses (e.g. SYSCALL.ARGV
+    ['0x55bf18b1bae0', ...]) rather than actual decoded command arguments."""
+    toks = [str(x).strip() for x in (seq or ()) if x is not None and str(x).strip()]
+    return bool(toks) and all(_PTR_TOKEN_RE.match(t) for t in toks)
+
+
 def _format_argv(seq):
     """Join decoded auditd argv tokens into a readable shell command, quoting args containing whitespace."""
+    if _is_ptr_argv(seq):
+        return ""
     parts = []
     for x in seq:
         if x is None:
@@ -215,13 +227,42 @@ def _interpret_json_event(s, host="", headline=""):
     blob = s[idx:]
     obj = None
     try:
-        parsed = json.loads(blob)
+        # strict=False allows literal newlines/tabs inside multi-line `-d "{...}"` JSON payloads in auditd/Splunk logs
+        parsed = json.loads(blob, strict=False)
         if isinstance(parsed, dict):
             obj = parsed
     except ValueError:
         obj = None
 
-    # 1. Linux auditd JSON (complete or truncated: {"ID":..., "SYSCALL":{...}, "EXECVE":{...}, "PROCTITLE":{...}})
+    # 0. Suricata EVE Alert JSON
+    if isinstance(obj, dict) and obj.get("event_type") == "alert":
+        from voyager.analyzers.anomalies import rules as _rules
+        a = _rules.ids_alert(s) or {}
+        sig = a.get("signature") or "(no signature)"
+        cat = a.get("category") or ""
+        src_ip = a.get("src") or ""
+        dst_ip = a.get("dst") or ""
+        http_host = a.get("http_host") or ""
+        http_url = a.get("http_url") or ""
+        http_method = a.get("http_method") or ""
+        ua = a.get("user_agent") or ""
+        parts = [f"Suricata: {sig}" + (f" ({cat})" if cat else "")]
+        if src_ip or dst_ip:
+            parts.append(f"{src_ip or '?'} → {dst_ip or '?'}" + (f":{a['dest_port']}" if a.get("dest_port") else ""))
+        if http_host or http_url:
+            m_s = f"{http_method} " if http_method else ""
+            parts.append(f"{m_s}{http_host}{http_url}")
+        if ua:
+            parts.append(f"UA={ua[:80]}")
+        fields = {}
+        for k, v in (("signature", sig[:120]), ("category", cat[:80]), ("src_ip", src_ip), ("dst_ip", dst_ip),
+                     ("http_host", http_host[:100]), ("http_url", http_url[:200]), ("method", http_method),
+                     ("user_agent", ua[:100])):
+            if v:
+                fields[k] = v
+        return " · ".join(parts), fields
+
+    # 1. Linux auditd / auditd JSON (complete or truncated: {"ID":..., "SYSCALL":{...}, "EXECVE":{...}, "PROCTITLE":{...}})
     is_audit = (isinstance(obj, dict) and any(k in obj for k in ("SYSCALL", "EXECVE", "PROCTITLE", "CWD"))) or (
         obj is None and ('"SYSCALL"' in blob or '"EXECVE"' in blob or '"PROCTITLE"' in blob)
     )
@@ -244,21 +285,49 @@ def _interpret_json_event(s, host="", headline=""):
             m = re.search(rf'"{key}"\s*:\s*"?([^",}}\]]+)"?', blob)
             return m.group(1).strip() if m else ""
 
+        def grab_section_argv(sec_name):
+            m_sec = re.search(rf'"{sec_name}"\s*:\s*\{{', blob)
+            if not m_sec:
+                return ""
+            tail = blob[m_sec.end():]
+            m_arr = re.search(r'"(?:ARGV|argv|args)"\s*:\s*\[', tail)
+            if not m_arr:
+                return ""
+            # Scan JSON string elements inside [...] (allowing unescaped newlines) until closing ]
+            pos = m_arr.end()
+            toks = []
+            while pos < len(tail):
+                while pos < len(tail) and tail[pos] in " \t\r\n,":
+                    pos += 1
+                if pos >= len(tail) or tail[pos] == "]":
+                    break
+                if tail[pos] != '"':
+                    break
+                pos += 1
+                buf = []
+                while pos < len(tail):
+                    ch = tail[pos]
+                    if ch == "\\" and pos + 1 < len(tail):
+                        nxt = tail[pos + 1]
+                        buf.append({"n": "\n", "r": "\r", "t": "\t", '"': '"', "\\": "\\", "/": "/"}.get(nxt, nxt))
+                        pos += 2
+                        continue
+                    if ch == '"':
+                        pos += 1
+                        break
+                    buf.append(ch)
+                    pos += 1
+                toks.append("".join(buf))
+            return _format_argv(toks) if toks else ""
+
         sc_num = str(sc.get("syscall") or grab_raw("syscall") or "")
         sc_name = _LINUX_SYSCALLS.get(sc_num, f"syscall {sc_num}" if sc_num else "syscall")
         exe = str(sc.get("exe") or grab_raw("exe") or "").strip("\"'")
         comm = str(sc.get("comm") or grab_raw("comm") or "").strip("\"'")
+        # ALWAYS prefer EXECVE (full args) -> PROCTITLE; NEVER read SYSCALL.ARGV pointer registers!
         cmd = _audit_cmd_from_execve(ex) or _audit_cmd_from_execve(pt)
-        if not cmd and isinstance(obj, dict):
-            # Fallback: scan top-level keys if ARGV/a0/proctitle live directly on root
-            cmd = _audit_cmd_from_execve(obj)
         if not cmd and obj is None:
-            # Even when raw JSON is truncated mid-line, recover ARGV array, a0..aN, or proctitle
-            m_argv = re.search(r'"(?:ARGV|argv|args)"\s*:\s*\[([^\]]*)', blob)
-            if m_argv:
-                toks = [m.group(1) for m in re.finditer(r'"((?:[^"\\]|\\.)*)"', m_argv.group(1))]
-                if toks:
-                    cmd = _format_argv([t.replace('\\"', '"').replace('\\\\', '\\') for t in toks])
+            cmd = grab_section_argv("EXECVE") or grab_section_argv("PROCTITLE")
             if not cmd:
                 a_hits = sorted(((int(m.group(1)), _decode_audit_hex(m.group(2)))
                                  for m in re.finditer(r'"a(\d+)"\s*:\s*"([^"]*)"', blob)), key=lambda kv: kv[0])
@@ -266,6 +335,26 @@ def _interpret_json_event(s, host="", headline=""):
                     cmd = _format_argv([v for _, v in a_hits if v])
             if not cmd and grab_raw("proctitle"):
                 cmd = _decode_audit_hex(grab_raw("proctitle"))
+        # Human username (auditd uppercase AUID/UID like 'svc_ops') + numeric uid/auid + SPAWNED_BY parent script
+        user_name = ""
+        for uk in ("AUID", "UID", "EUID", "acct"):
+            uv = str(sc.get(uk) or "").strip()
+            if uv and uv.lower() not in ("unset", "none", "unknown", "-1", "4294967295"):
+                user_name = uv
+                break
+        if not user_name:
+            for uk in ("AUID", "UID"):
+                uv = grab_raw(uk).strip("\"'")
+                if uv and uv.lower() not in ("unset", "none", "unknown", "-1", "4294967295") and not uv.isdigit():
+                    user_name = uv
+                    break
+        spawn = sc.get("SPAWNED_BY") if isinstance(sc.get("SPAWNED_BY"), dict) else {}
+        parent_comm = str(spawn.get("comm") or "").strip("\"'")
+        parent_exe = str(spawn.get("exe") or "").strip("\"'")
+        if not parent_comm:
+            m_sp = re.search(r'"SPAWNED_BY"\s*:\s*\{[^}]*"comm"\s*:\s*"([^"]+)"', blob)
+            if m_sp:
+                parent_comm = m_sp.group(1).strip()
         uid = str(sc.get("uid") if sc.get("uid") is not None else grab_raw("uid"))
         auid = str(sc.get("auid") if sc.get("auid") is not None else grab_raw("auid"))
         pid = str(sc.get("pid") if sc.get("pid") is not None else grab_raw("pid"))
@@ -277,22 +366,27 @@ def _interpret_json_event(s, host="", headline=""):
         title = f"Process executed ({sc_name})" if is_exec else f"Linux audit ({sc_name})"
         parts = [title]
         if cmd:
-            parts.append(cmd[:2000])
+            parts.append(cmd[:4000])
         elif exe:
             parts.append(exe)
         elif comm:
             parts.append(comm)
         if exe and (not cmd or _short_proc(exe) not in cmd[:80]):
             parts.append(f"exe={_short_proc(exe)}")
-        if uid or auid:
+        if user_name:
+            parts.append(f"user={user_name}")
+        elif uid or auid:
             u_txt = f"uid={uid}" if uid else ""
             if auid and auid not in ("4294967295", "-1", uid):
                 u_txt = f"{u_txt} (auid={auid})".strip()
             if u_txt:
                 parts.append(u_txt)
+        if parent_comm:
+            parts.append(f"parent={parent_comm}")
         if cwd:
             parts.append(f"cwd={cwd[:120]}")
-        for k, v in (("command", cmd[:2000]), ("syscall", sc_name), ("exe", exe[:140]), ("comm", comm[:60]),
+        for k, v in (("command", cmd[:4000]), ("user", user_name[:60]), ("parent", parent_comm[:80]),
+                     ("parent_exe", parent_exe[:100]), ("syscall", sc_name), ("exe", exe[:140]), ("comm", comm[:60]),
                      ("uid", uid), ("auid", "" if auid in ("4294967295", "-1") else auid),
                      ("pid", pid), ("ppid", ppid), ("cwd", cwd[:120]), ("success", ok)):
             if v:
@@ -556,7 +650,17 @@ def _ep_summary(e, res, amount_text):
         if isinstance(e.get("kinds"), list) and e["kinds"]:
             top = e["kinds"][0]
             fam = " · ".join(x for x in (top.get("fam"), top.get("action")) if x)
-            flds = ", ".join(f"{k}={v}" for k, v in sorted((top.get("fields") or {}).items())[:3])
+            top_fields = dict(top.get("fields") or {})
+            # Upgrade older PROCTITLE-truncated commands in auditd/auditd kinds from the raw EXECVE record
+            if top.get("raw") and ('"EXECVE"' in str(top["raw"]) or '"SYSCALL"' in str(top["raw"])):
+                j_res = _interpret_json_event(str(top["raw"]))
+                if j_res and j_res[1].get("command"):
+                    top_fields["command"] = j_res[1]["command"]
+                    if j_res[1].get("user"):
+                        top_fields.setdefault("user", j_res[1]["user"])
+                    if j_res[1].get("parent"):
+                        top_fields.setdefault("parent", j_res[1]["parent"])
+            flds = ", ".join(f"{k}={v}" for k, v in sorted(top_fields.items())[:4])
             if fam:
                 bits.append(f"top activity {fam}" + (f" ({flds})" if flds else ""))
         if c and c.get("drivers"):
@@ -750,7 +854,7 @@ def _fmt_utc_short(t):
     return str(utc(t))[:16] + " UTC"
 
 
-def _structured_answers(res, model, ep, account_profiles=None):
+def _structured_answers(res, model, ep, account_profiles=None, cmd_ids_links=None):
     """Structured Forest-level executive answers (How it started, Commands, Credentials, Logons, Exfil, IDS):
     carries both the legacy plain-text summary (`text`) and scannable card fields (`headline`, `metrics`, `bullets`,
     `episodes`, `extra_episodes`) so analysts never face walls of FQDNs or 20-ID lists."""
@@ -851,6 +955,11 @@ def _structured_answers(res, model, ep, account_profiles=None):
                 metrics.append(_fmt_utc_short(t0)[:10] + (f" → {_fmt_utc_short(t1)[:10]}" if t1 and _fmt_utc_short(t1)[:10] != _fmt_utc_short(t0)[:10] else ""))
             if hosts:
                 bullets.append({"k": f"Hosts ({len(hosts)})", "v": _short_list(hosts, 3)})
+            if cmd_ids_links:
+                c_bits = [f"{lk['cmd_ep']} ({lk['binary']}) ↔ {lk['ids_ep']} ({lk['via']})" for lk in cmd_ids_links[:3]]
+                if len(cmd_ids_links) > 3:
+                    c_bits.append(f"+{len(cmd_ids_links) - 3} more")
+                bullets.append({"k": "Correlated with Suricata", "v": "; ".join(c_bits)})
             scope = f"on {hosts[0]}" if len(hosts) == 1 else (f"across {len(hosts)} hosts" if hosts else "")
             return {"headline": f"{titles} {scope}".strip(), "metrics": metrics, "bullets": bullets}
 
@@ -968,6 +1077,11 @@ def _structured_answers(res, model, ep, account_profiles=None):
             bullets = [{"k": f"{c:,}x", "v": sig} for sig, c in ranked[:4]]
             if len(ranked) > 4:
                 bullets.append({"k": "More", "v": f"+{len(ranked) - 4} other signatures"})
+            if cmd_ids_links:
+                c_bits = [f"{lk['ids_ep']} ↔ {lk['cmd_ep']} ({lk['binary']} via {lk['via']})" for lk in cmd_ids_links[:3]]
+                if len(cmd_ids_links) > 3:
+                    c_bits.append(f"+{len(cmd_ids_links) - 3} more")
+                bullets.append({"k": "Matched process commands", "v": "; ".join(c_bits)})
             return {"headline": f"{tot:,} IDS alert(s) across {len(ranked)} signature(s)",
                     "metrics": [f"{tot:,} alerts", f"{len(ranked)} signatures"], "bullets": bullets}
 
@@ -1653,7 +1767,206 @@ def _sources_graph(res, out_eps, ents, http_analysis):
     return rows
 
 
-def _build_relations(out_eps, raw_creds, cred_key_map, logon_rows, http_analysis, keys, label_to_cred=None):
+_CMD_URL_RE = re.compile(r"https?://([^\s\"'<>|;)]+)", re.I)
+_CMD_BIN_RE = re.compile(r"^(?:[\w./\\-]*/)?(curl|wget|fetch|http|python[23]?|perl|ruby|php|bash|sh|nc|ncat|ssh|scp|sftp|powershell|pwsh|invoke-webrequest|iwr)\b", re.I)
+_CMD_METHOD_RE = re.compile(r"(?:^|\s)-X\s*([A-Z]{3,10})\b|\b(GET|POST|PUT|DELETE|PATCH|HEAD)\b")
+
+
+def _extract_cmd_targets(cmd):
+    """Extract binary, target hostnames/IPs, URL paths, and HTTP method from a rebuilt shell command."""
+    s = str(cmd or "").strip()
+    if not s:
+        return None
+    m_bin = _CMD_BIN_RE.match(s)
+    binary = m_bin.group(1).lower() if m_bin else _short_proc(s.split()[0]).lower()
+    hosts, paths, urls = set(), set(), []
+    for m in _CMD_URL_RE.finditer(s):
+        full = m.group(0).rstrip(".,;\"'")
+        rest = m.group(1).rstrip(".,;\"'")
+        host_port, sep, path_part = rest.partition("/")
+        host_only = host_port.split("@")[-1].split(":")[0].strip().lower()
+        if host_only and len(host_only) >= 3:
+            hosts.add(host_only)
+        if sep and path_part:
+            p_clean = "/" + path_part.split("?", 1)[0].split("#", 1)[0].strip()
+            if len(p_clean) >= 4:
+                paths.add(p_clean.lower())
+        if full not in urls:
+            urls.append(full)
+    m_meth = _CMD_METHOD_RE.search(s)
+    method = (m_meth.group(1) or m_meth.group(2) or "").upper() if m_meth else ""
+    return {"binary": binary, "cmd": s, "hosts": hosts, "paths": paths, "urls": urls, "method": method}
+
+
+def _correlate_commands_and_ids(out_eps):
+    """Directly link process-execution command episodes (e.g. auditd curl/wget) with Suricata/IDS alert
+    episodes via shared URL path, destination hostname/IP, user-agent + tight time overlap, or shared host/IP
+    within 15 minutes. Mutates episodes in-place with `ids_matches` and `cmd_matches` and returns matched link
+    descriptors for `_build_relations()` and `_structured_answers()`."""
+    from voyager.analyzers.anomalies import rules as _rules
+
+    cmd_eps = []
+    ids_eps = []
+    for ep in out_eps:
+        # Collect rebuilt commands from interpreted events & episode kinds
+        cmds = []
+        seen_cmd = set()
+        for ev in (ep.get("events") or []):
+            t_ev = ev[0] if len(ev) > 0 else ep.get("t")
+            h_ev = ev[1] if len(ev) > 1 else ""
+            raw_ev = ev[2] if len(ev) > 2 else ""
+            flds = ev[4] if len(ev) > 4 and isinstance(ev[4], dict) else {}
+            c_txt = str(flds.get("command") or "").strip()
+            if c_txt and c_txt not in seen_cmd:
+                seen_cmd.add(c_txt)
+                info = _extract_cmd_targets(c_txt)
+                if info:
+                    info.update(t=t_ev, host=h_ev, user=flds.get("user") or "", parent=flds.get("parent") or "")
+                    cmds.append(info)
+        for k in (ep.get("kinds") if isinstance(ep.get("kinds"), list) else ()):
+            kf = k.get("fields") or {}
+            c_txt = str(kf.get("command") or "").strip()
+            if k.get("raw") and ('"EXECVE"' in str(k["raw"]) or '"SYSCALL"' in str(k["raw"])):
+                j_res = _interpret_json_event(str(k["raw"]))
+                if j_res and j_res[1].get("command"):
+                    c_txt = j_res[1]["command"]
+            if c_txt and c_txt not in seen_cmd:
+                seen_cmd.add(c_txt)
+                info = _extract_cmd_targets(c_txt)
+                if info:
+                    info.update(t=k.get("t") or ep.get("t"), host=(ep.get("hosts") or [""])[0],
+                                user=kf.get("user") or "", parent=kf.get("parent") or "")
+                    cmds.append(info)
+        if cmds:
+            ep_hosts = {str(h).lower() for h in (ep.get("hosts") or ()) if h}
+            ep_ents = {str(x.get("value") or "").lower() for x in (ep.get("ents") or ()) if x.get("value")}
+            cmd_eps.append({"ep": ep, "cmds": cmds, "hosts": ep_hosts, "ents": ep_ents})
+
+        # Collect Suricata / IDS alert metadata from episode detections & raw events
+        is_ids = any(d.get("rule") == "ids.alert" for d in (ep.get("det_items") or ())) or (
+            "suricata" in str(ep.get("source") or "").lower() or "ids" in str(ep.get("cats") or ())
+        )
+        if is_ids:
+            sigs, src_ips, dst_ips, http_hosts, http_paths, uas = [], set(), set(), set(), set(), set()
+            for ev in (ep.get("events") or []):
+                raw_ev = ev[2] if len(ev) > 2 else ""
+                a = _rules.ids_alert(raw_ev)
+                if a:
+                    if a.get("signature") and a["signature"] not in sigs:
+                        sigs.append(a["signature"])
+                    if a.get("src"):
+                        src_ips.add(a["src"].lower())
+                    if a.get("dst"):
+                        dst_ips.add(a["dst"].lower())
+                    if a.get("http_host"):
+                        http_hosts.add(a["http_host"].lower())
+                    if a.get("http_url"):
+                        p_clean = a["http_url"].split("?", 1)[0].split("#", 1)[0].strip().lower()
+                        if len(p_clean) >= 4:
+                            http_paths.add(p_clean)
+                    if a.get("user_agent"):
+                        uas.add(a["user_agent"].lower())
+            # Also collect entities attached to the IDS episode (IPs, domains, hosts, URLs)
+            for x in (ep.get("ents") or ()):
+                vl = str(x.get("value") or "").strip().lower()
+                if not vl:
+                    continue
+                if x.get("typ") == "ip":
+                    dst_ips.add(vl)
+                elif x.get("typ") in ("domain", "host"):
+                    http_hosts.add(vl)
+                elif x.get("typ") == "url":
+                    if "/" in vl:
+                        http_paths.add("/" + vl.split("/", 1)[1].split("?", 1)[0])
+            ep_hosts = {str(h).lower() for h in (ep.get("hosts") or ()) if h}
+            if not sigs:
+                sigs = [ep.get("headline") or ep.get("what") or "IDS alert"]
+            ids_eps.append({
+                "ep": ep, "sigs": sigs, "src_ips": src_ips, "dst_ips": dst_ips,
+                "http_hosts": http_hosts, "http_paths": http_paths, "uas": uas, "hosts": ep_hosts,
+            })
+
+    def _window_delta(ep_a, ep_b):
+        a0, a1 = ep_a.get("t"), ep_a.get("t1") if ep_a.get("t1") is not None else ep_a.get("t")
+        b0, b1 = ep_b.get("t"), ep_b.get("t1") if ep_b.get("t1") is not None else ep_b.get("t")
+        if a0 is None or b0 is None:
+            return None
+        if a1 < b0:
+            return int(b0 - a1)
+        if b1 < a0:
+            return int(a0 - b1)
+        return 0
+
+    links_out = []
+    for ce in cmd_eps:
+        ep_c = ce["ep"]
+        for ie in ids_eps:
+            ep_i = ie["ep"]
+            if ep_c["id"] == ep_i["id"]:
+                continue
+            delta = _window_delta(ep_c, ep_i)
+            best = None
+            for c in ce["cmds"]:
+                reasons = []
+                score = 0
+                target_hit = ""
+                # 1. Exact URI path match (strongest signal)
+                shared_paths = sorted(p for p in c["paths"] if p in ie["http_paths"]
+                                      or any(ip_p in p or p in ip_p for ip_p in ie["http_paths"] if len(ip_p) >= 6))
+                if shared_paths:
+                    score += 5
+                    target_hit = shared_paths[0]
+                    reasons.append(f"URL path {shared_paths[0]}")
+                # 2. Target hostname / domain / IP in command URL matches Suricata http.hostname / tls.sni / dst_ip
+                ids_all_targets = ie["http_hosts"] | ie["dst_ips"] | ie["src_ips"] | ie["hosts"]
+                shared_hosts = sorted(h for h in c["hosts"] if h in ids_all_targets
+                                      or any(h.split(".")[0] == ih.split(".")[0] and len(h.split(".")[0]) >= 4
+                                             for ih in ids_all_targets if not re.fullmatch(r"[\d.]+", h)))
+                if shared_hosts:
+                    score += 4
+                    target_hit = target_hit or shared_hosts[0]
+                    reasons.append(f"target {shared_hosts[0]}")
+                # 3. User-Agent matches command binary (e.g. curl/7.x) within 15 minutes
+                ua_match = any(c["binary"] in ua for ua in ie["uas"] if len(c["binary"]) >= 3)
+                if ua_match and (delta is None or delta <= 900):
+                    score += 3
+                    reasons.append(f"UA matches {c['binary']}")
+                # 4. Shared source/sensor host or IP entity between command episode and IDS episode within 15 min
+                shared_ep_ent = sorted((ce["hosts"] | ce["ents"]) & (ie["hosts"] | ie["src_ips"] | ie["dst_ips"]))
+                if shared_ep_ent and (delta is None or delta <= 900):
+                    score += 2
+                    target_hit = target_hit or shared_ep_ent[0]
+                    reasons.append(f"shared {shared_ep_ent[0]}")
+                if score >= 3 and (delta is None or delta <= 3600 or score >= 5):
+                    cand = (score, -(delta or 0), c, ", ".join(reasons), target_hit or (c["urls"][0] if c["urls"] else c["binary"]))
+                    if best is None or cand[:2] > best[:2]:
+                        best = cand
+            if best is None:
+                continue
+            _, _, c_win, via_txt, tgt_s = best
+            ep_c.setdefault("ids_matches", []).append({
+                "ep": ep_i["id"], "signature": ie["sigs"][0], "via": via_txt,
+                "delta_s": delta, "target": tgt_s, "binary": c_win["binary"],
+            })
+            ep_i.setdefault("cmd_matches", []).append({
+                "ep": ep_c["id"], "binary": c_win["binary"], "cmd": c_win["cmd"],
+                "user": c_win.get("user") or "", "parent": c_win.get("parent") or "",
+                "via": via_txt, "delta_s": delta, "target": tgt_s,
+            })
+            links_out.append({
+                "cmd_ep": ep_c["id"], "ids_ep": ep_i["id"],
+                "binary": c_win["binary"], "cmd": c_win["cmd"],
+                "signature": ie["sigs"][0], "via": via_txt, "target": tgt_s,
+                "src_host": c_win.get("host") or (ep_c.get("hosts") or [""])[0],
+                "dst": next(iter(c_win["hosts"]), "") or next(iter(ie["http_hosts"] | ie["dst_ips"]), ""),
+                "t0": min(x for x in (ep_c.get("t"), ep_i.get("t")) if x is not None) if (ep_c.get("t") or ep_i.get("t")) else None,
+                "t1": max(x for x in (ep_c.get("t1") or ep_c.get("t"), ep_i.get("t1") or ep_i.get("t")) if x is not None) if (ep_c.get("t") or ep_i.get("t")) else None,
+                "sev": "high" if ("high" in (ep_c.get("sev"), ep_i.get("sev"))) else "medium",
+            })
+    return links_out
+
+
+def _build_relations(out_eps, raw_creds, cred_key_map, logon_rows, http_analysis, keys, label_to_cred=None, cmd_ids_links=None):
     """Build direct semantic Entity -> Entity links (with severity, episodes, sources, and User <-> Password
     hard identity links) so detected events render as severity-colored links rather than extra graph nodes."""
     sev_rank = {"high": 0, "medium": 1, "low": 2}
@@ -1930,6 +2243,17 @@ def _build_relations(out_eps, raw_creds, cred_key_map, logon_rows, http_analysis
                 count=ok + bad, t0=row.get("t0"), t1=row.get("t1"),
                 summary=f"{acc} on {host}: {', '.join(bits)}")
 
+    # 5. Direct Process-Command <-> Suricata/IDS correlation links
+    for lk in (cmd_ids_links or ()):
+        src_h = lk.get("src_host") or ""
+        dst_t = lk.get("dst") or ""
+        if src_h and dst_t and src_h.lower() != dst_t.lower():
+            add_rel("host", src_h, infer_type(dst_t), dst_t,
+                    f"{lk['binary']} → IDS ({lk['ids_ep']})", "ids_cmd", lk.get("sev") or "high",
+                    relevant=True, ep_ids=[lk["cmd_ep"], lk["ids_ep"]],
+                    summary=f"{lk['cmd_ep']} ({lk['binary']}) correlated with {lk['ids_ep']} ({lk['signature']}) via {lk['via']}",
+                    t0=lk.get("t0"), t1=lk.get("t1"))
+
     rows = sorted(by_key.values(), key=lambda x: (
         not x["hard"], sev_rank.get(x["sev"], 2), not x["relevant"], -x["count"], x["t0"] is None, x["t0"] or 0
     ))
@@ -2146,10 +2470,11 @@ def snapshot(res, model, title=None, ed=None):
     if ed is not None:
         from voyager.analyzers.incident import http_match
         http_analysis = http_match.match_http_logs(ed, out_eps)
+    cmd_ids_links = _correlate_commands_and_ids(out_eps)
     sources_graph = _sources_graph(res, out_eps, ents, http_analysis)
     cred_key_map = {k.lower(): k for k in keys if k.lower() in cred_seed_low}
     relations = _build_relations(out_eps, model.get("creds") or [], cred_key_map, logon_rows, http_analysis, keys,
-                                 label_to_cred=label_to_cred)
+                                 label_to_cred=label_to_cred, cmd_ids_links=cmd_ids_links)
 
     kpis = {
         "keys": keys,
@@ -2186,7 +2511,7 @@ def snapshot(res, model, title=None, ed=None):
         "http_analysis": http_analysis,
         "kpis": kpis,
         "how_it_started": inc.how_it_started(ep),
-        "answers": _structured_answers(res, model, ep, account_profiles=account_profiles),
+        "answers": _structured_answers(res, model, ep, account_profiles=account_profiles, cmd_ids_links=cmd_ids_links),
         "episodes": out_eps,
         "links": links,
         "entities": sorted(ents.values(), key=lambda x: (not x["key"], x["typ"], str(x["value"]).lower())),

@@ -599,6 +599,94 @@ class RouteTest(unittest.TestCase):
         self.assertIn("endmarker_xyz_999", page)
         self.assertIn("/tmp/staging", page)
 
+    def test_auditd_multiline_execve_ignores_syscall_pointers_and_correlates_with_suricata(self):
+        """Release 18.19 (issue #1): auditd JSON with literal newlines inside -d '{...}' and SYSCALL.ARGV pointer
+        addresses (0x55bf...) rebuilds the full EXECVE curl command (not pointers, not PROCTITLE truncation),
+        surfaces user/parent, and directly correlates with matching Suricata EVE alerts in Workspace & PDF."""
+        from voyager import families
+        from voyager.analyzers.anomalies import rules
+        from voyager.analyzers.incident import pdf_report, workspace as ws_mod
+
+        # Exact shape from issue #1 screenshot: SYSCALL.ARGV has 4 hex pointers, EXECVE.ARGV has literal \n inside -d
+        audit_raw = (
+            '{"ID":"1700000100.001:10001","SYSCALL":{"syscall":59,"success":"yes","pid":989643,"ppid":989634,'
+            '"uid":25865,"auid":25865,"comm":"curl","exe":"/usr/bin/curl",'
+            '"ARGV":["0x55bf18b1bae0","0x55bf18b17dc0","0x55bf18b12e20","0x7ffd9f43ace0"],'
+            '"UID":"svc_ops","AUID":"svc_ops","SPAWNED_BY":{"pid":989634,"comm":"deploy.sh","exe":"/usr/bin/bash"}},'
+            '"EXECVE":{"argc":14,"ARGV":["curl","-v","-i","-u","svc:masked","-k","--noproxy","*",'
+            '"-H","Content-Type: application/json","-XPOST",'
+            '"https://app.example.org/api/deploy","-d","{\n'
+            '  \\"operation\\": \\"DEPLOY_APPLICATION\\",\n'
+            '  \\"artifactId\\": \\"sample-service-pkg\\"\n'
+            '}"]},'
+            '"PROCTITLE":{"ARGV":["curl","-v","-i","-u","svc:masked","-k","https://app.example.org/j"]}}'
+        )
+        suricata_raw = json.dumps({
+            "timestamp": "2026-11-19T10:00:02.000000+0000", "event_type": "alert",
+            "src_ip": "198.51.100.40", "dest_ip": "198.51.100.99", "dest_port": 443,
+            "alert": {"signature": "ET POLICY Curl HTTP POST to App Server Manage API", "signature_id": 2099001,
+                      "category": "Potentially Bad Traffic", "severity": 2},
+            "http": {"hostname": "app.example.org", "url": "/api/deploy",
+                     "http_method": "POST", "http_user_agent": "curl/7.76.1"},
+        })
+
+        # 1. unix family prefers EXECVE.ARGV over truncated PROCTITLE.ARGV and parses literal newlines cleanly
+        fam, got = families.read({"_raw": audit_raw})
+        self.assertIsNotNone(fam)
+        self.assertIn("/api/deploy", got["command"])
+        self.assertNotIn("0x55bf18b1bae0", got["command"])
+
+        # 2. workspace._interpret_event reconstructs the full curl command + user=svc_ops + parent=deploy.sh
+        summary, fields = ws_mod._interpret_event(audit_raw)
+        self.assertNotIn("0x55bf18b1bae0", summary)
+        self.assertNotIn("0x55bf18b1bae0", fields["command"])
+        self.assertIn("curl -v -i", fields["command"])
+        self.assertIn("/api/deploy", fields["command"])
+        self.assertIn("DEPLOY_APPLICATION", fields["command"])
+        self.assertEqual(fields["user"], "svc_ops")
+        self.assertEqual(fields["parent"], "deploy.sh")
+
+        # 3. rules.ids_alert preserves Suricata HTTP/TLS metadata
+        ids_info = rules.ids_alert(suricata_raw)
+        self.assertEqual(ids_info["http_host"], "app.example.org")
+        self.assertEqual(ids_info["http_url"], "/api/deploy")
+        self.assertEqual(ids_info["user_agent"], "curl/7.76.1")
+
+        # 4. Command <-> Suricata correlation links both episodes, emits direct graph relation, and renders in PDF
+        out_eps = [
+            {"id": "E1", "t": 1700000100, "t1": 1700000100, "source": "corp_sec · auditd", "kind": "detection",
+             "what": "Shell command", "headline": "Shell command", "summary": "curl", "sev": "high", "state": "chain",
+             "hosts": ["app-01"], "det_items": [{"rule": "proc.shell"}], "ents": [], "kinds": [],
+             # Deliberately seed stale pointer command to verify PDF auto-heals it from raw!
+             "events": [[1700000100, "app-01", audit_raw, "Process executed (execve) · 0x55bf18b1bae0",
+                         {"command": "0x55bf18b1bae0 0x55bf18b17dc0"}]]},
+            {"id": "E2", "t": 1794697665, "t1": 1794697665, "source": "ids · suricata", "kind": "detection",
+             "what": "IDS alert", "headline": "ET POLICY Curl HTTP POST", "summary": "suricata", "sev": "medium",
+             "state": "chain", "hosts": ["sensor-01"], "det_items": [{"rule": "ids.alert"}], "ents": [], "kinds": [],
+             "events": [[1794697665, "sensor-01", suricata_raw, "Suricata alert", {}]]},
+        ]
+        # Refresh E1 event fields via _interpret_event before correlation (as snapshot() does)
+        out_eps[0]["events"][0][3], out_eps[0]["events"][0][4] = summary, fields
+        links = ws_mod._correlate_commands_and_ids(out_eps)
+        self.assertEqual(len(links), 1)
+        self.assertEqual((links[0]["cmd_ep"], links[0]["ids_ep"]), ("E1", "E2"))
+        self.assertTrue(out_eps[0].get("ids_matches"))
+        self.assertTrue(out_eps[1].get("cmd_matches"))
+        rels = ws_mod._build_relations(out_eps, [], {}, [], {"items": []}, [], cmd_ids_links=links)
+        self.assertTrue(any(r["cat"] == "ids_cmd" and "E1" in r["episodes"] and "E2" in r["episodes"] for r in rels))
+
+        # Verify PDF renders correlation hyperlinks AND heals stale 0x55bf pointer command
+        out_eps[0]["events"][0][4] = {"command": "0x55bf18b1bae0 0x55bf18b17dc0"}
+        snap = {"title": "Corr Case", "keys": ["app-01"], "period": [1794697600, 1794697700], "written": 1794697700,
+                "kpis": {"episodes_signal": 2, "high_sev_count": 1}, "answers": [], "episodes": out_eps,
+                "series": {}, "relations": rels, "entities": [], "logons": {}, "http_analysis": {},
+                "indicators": [], "actions": [], "scope": []}
+        page = pdf_report.render_pdf_report("Corr Case", snap, creds=[], marked=[])
+        self.assertIn("⚡ Suricata E2", page)
+        self.assertIn("⚡ Command E1", page)
+        self.assertIn("/api/deploy", page)
+        self.assertNotIn('<span class="pdf-cmd-lbl">CMD</span><code>0x55bf18b1bae0', page)
+
     def test_the_export_is_one_self_contained_report_with_the_marks(self):
         """R12: one HTML file holding the interactive Maltego workspace, timeline, focused report and marks,
         nothing fetched: it opens offline and never uses unsafe HTML sinks."""

@@ -613,6 +613,15 @@ def _sec_forest_to_trees(snap, marked_set, scrub):
             )
             in_txt = (f'<div class="pdf-spike-meta"><strong>Detections inside window:</strong> '
                       f'{_ep_links(inside)}</div>' if inside else "")
+            ids_m = ep.get("ids_matches") or []
+            cmd_m = ep.get("cmd_matches") or []
+            corr_html = ""
+            if ids_m:
+                ibits = [_ep_link(m["ep"], cls="pdf-badge b-high", label=f"⚡ {m['ep']} ({m['via']})") for m in ids_m]
+                corr_html += '<div class="pdf-spike-meta"><strong>Correlated Suricata alerts:</strong> ' + " ".join(ibits) + '</div>'
+            if cmd_m:
+                cbits = [_ep_link(m["ep"], cls="pdf-badge b-chain", label=f"⚡ {m['ep']} ({m['binary']} · {m['via']})") for m in cmd_m]
+                corr_html += '<div class="pdf-spike-meta"><strong>Triggered by command:</strong> ' + " ".join(cbits) + '</div>'
             ep_id = ep["id"]
             ep_badge = _ep_link(ep_id, cls=f"pdf-badge b-{sev}", label=f"{ep_id} · {sev.upper()}")
             out.append(
@@ -629,6 +638,7 @@ def _sec_forest_to_trees(snap, marked_set, scrub):
                 f'<div class="pdf-spike-sum">{_e(scrub(ep.get("summary") or ep.get("why") or ""))}</div>'
                 + (f'<div class="pdf-chips"><span class="pdf-muted">Drivers:</span> {d_chips}</div>' if d_chips else "")
                 + in_txt
+                + corr_html
                 + '</div></div>'
             )
         out.append('</div>')
@@ -652,6 +662,13 @@ def _sec_attack_chain(snap, marked_set, scrub):
             lk = ep.get("link") or {}
             lk_s = (f'Linked to {_ep_link(lk["to"])} via {_e(scrub((lk.get("via") or {}).get("value") or ""))}'
                     if lk.get("to") else "")
+            corr_bits = []
+            for m in (ep.get("ids_matches") or []):
+                m_ep, m_via = m["ep"], m["via"]
+                corr_bits.append(_ep_link(m_ep, cls="pdf-badge b-high", label=f"⚡ Suricata {m_ep} ({m_via})"))
+            for m in (ep.get("cmd_matches") or []):
+                m_ep, m_bin, m_via = m["ep"], m["binary"], m["via"]
+                corr_bits.append(_ep_link(m_ep, cls="pdf-badge b-chain", label=f"⚡ Command {m_ep} ({m_bin} · {m_via})"))
             out.append(
                 f'<div class="card pdf-ep sev-{_e(sev)}" id="ep-{_e(ep["id"])}" data-ep="{_e(ep["id"])}">'
                 '<div class="pdf-card-top">'
@@ -666,6 +683,7 @@ def _sec_attack_chain(snap, marked_set, scrub):
                 + (f'<span><strong>Hosts:</strong> {_e(hosts)}</span>' if hosts else "")
                 + (f'<span>{lk_s}</span>' if lk_s else "")
                 + (f'<span><strong>Events:</strong> {_e(_num(ep.get("count")))}</span>' if ep.get("count") else "")
+                + (" ".join(corr_bits) if corr_bits else "")
                 + '</div></div>'
             )
     if base:
@@ -891,17 +909,22 @@ def _sec_key_events(snap, marked_set):
             raw = ev[2] if len(ev) > 2 else ""
             summary = ev[3] if len(ev) > 3 else ""
             fields = dict(ev[4]) if len(ev) > 4 and isinstance(ev[4], dict) else {}
-            # Re-interpret raw JSON/auditd/command events on the fly when older snapshots lacked full `command`
-            if raw and (not fields.get("command")) and (
-                '"EXECVE"' in raw or '"PROCTITLE"' in raw or '"SYSCALL"' in raw or "CommandLine" in raw
+            # Re-interpret raw JSON/auditd/Suricata events on the fly when older snapshots lacked full `command`
+            # or stored SYSCALL.ARGV pointer addresses (`0x55bf...`)
+            is_ptr_cmd = bool(fields.get("command") and re.fullmatch(r"(?:0x[0-9a-fA-F]{4,}\s*)+", str(fields["command"]).strip()))
+            if raw and (is_ptr_cmd or not fields.get("command")) and (
+                '"EXECVE"' in raw or '"PROCTITLE"' in raw or '"SYSCALL"' in raw or '"event_type"' in raw or "CommandLine" in raw
             ):
                 new_sum, new_f = ws_mod._interpret_event(raw, h or "", ep.get("headline") or "")
                 if new_sum:
                     summary = new_sum
                 if new_f:
                     fields = {**fields, **new_f}
+                if is_ptr_cmd and not (new_f and new_f.get("command")):
+                    fields.pop("command", None)
             rows.append((t or 0, ep["id"], ep.get("sev") or "low", ep.get("source") or "", h or "—",
-                         summary or ep.get("headline") or "", fields, raw))
+                         summary or ep.get("headline") or "", fields, raw,
+                         ep.get("ids_matches") or [], ep.get("cmd_matches") or []))
     if not rows:
         return "", 0
     rows.sort(key=lambda r: r[0])
@@ -911,15 +934,21 @@ def _sec_key_events(snap, marked_set):
            '<table class="pdf-tbl"><thead><tr>'
            '<th>Time (UTC)</th><th>Ep</th><th>Sev</th><th>Log Source</th><th>Host</th><th>Interpreted Event &amp; Full Command</th>'
            '</tr></thead><tbody>']
-    for t, eid, sev, src, host, summary, fields, raw in shown:
+    for t, eid, sev, src, host, summary, fields, raw, ids_m, cmd_m in shown:
         cmd_val = str(fields.get("command") or "").strip()
         cmd_html = (f'<div class="pdf-cmd-box"><span class="pdf-cmd-lbl">CMD</span><code>{_e(cmd_val)}</code></div>'
                     if cmd_val else "")
+        corr_chips = "".join(
+            _ep_link(m["ep"], cls="pdf-badge b-high", label=f"⚡ Suricata {m['ep']} ({m['via']})") for m in ids_m
+        ) + "".join(
+            _ep_link(m["ep"], cls="pdf-badge b-chain", label=f"⚡ Command {m['ep']} ({m['binary']} · {m['via']})") for m in cmd_m
+        )
         f_chips = "".join(
             f'<span class="pdf-chip"><b>{_e(k)}=</b>{_e(v)}</span>'
             for k, v in list(fields.items())
             if k != "command"
         )
+        all_chips = corr_chips + f_chips
         # Never truncate raw log excerpts — keep the full raw record with clean print wrapping
         raw_html = (f'<div class="pdf-raw-snip"><code>{_e(raw)}</code></div>' if raw else "")
         out.append(
@@ -930,7 +959,7 @@ def _sec_key_events(snap, marked_set):
             f'<td class="mono small">{_e(host)}</td>'
             f'<td><div class="pdf-ev-sum">{_e(summary)}</div>'
             + cmd_html
-            + (f'<div class="pdf-chips">{f_chips}</div>' if f_chips else "")
+            + (f'<div class="pdf-chips">{all_chips}</div>' if all_chips else "")
             + raw_html + '</td></tr>'
         )
     out.append('</tbody></table></section>')

@@ -120,23 +120,64 @@
     const fields = {};
     const grab = (rx) => { const m = rx.exec(s); return m ? m[1].trim() : ""; };
 
-    // Structured JSON logs (Linux auditd JSON, Cloud API cloud audit/cloud audit JSON, generic JSON — complete or truncated)
+    // Structured JSON logs (Suricata EVE, Linux auditd/auditd JSON, Cloud API cloud audit/cloud audit JSON — complete or multi-line)
     const jIdx = s.indexOf("{");
     if (jIdx >= 0) {
       const blob = s.slice(jIdx);
       let obj = null;
-      try {
-        const p = JSON.parse(blob);
-        if (p && typeof p === "object" && !Array.isArray(p)) obj = p;
-      } catch (_) {}
+      const parseRelaxed = (txt) => {
+        try { const p = JSON.parse(txt); return (p && typeof p === "object" && !Array.isArray(p)) ? p : null; } catch (_) {}
+        // Escape raw literal control chars (\n, \r, \t) inside JSON string values (e.g. multi-line curl -d "{...}")
+        let fixed = "", inStr = false, esc = false;
+        for (let i = 0; i < txt.length; i++) {
+          const ch = txt[i];
+          if (esc) { fixed += ch; esc = false; continue; }
+          if (ch === "\\" && inStr) { fixed += ch; esc = true; continue; }
+          if (ch === '"') { inStr = !inStr; fixed += ch; continue; }
+          if (inStr && ch === "\n") { fixed += "\\n"; continue; }
+          if (inStr && ch === "\r") { fixed += "\\r"; continue; }
+          if (inStr && ch === "\t") { fixed += "\\t"; continue; }
+          fixed += ch;
+        }
+        try { const p = JSON.parse(fixed); return (p && typeof p === "object" && !Array.isArray(p)) ? p : null; } catch (_) { return null; }
+      };
+      obj = parseRelaxed(blob);
+
+      // 0. Suricata EVE Alert JSON
+      if (obj && obj.event_type === "alert") {
+        const a = (obj.alert && typeof obj.alert === "object") ? obj.alert : {};
+        const hp = (obj.http && typeof obj.http === "object") ? obj.http : {};
+        const tls = (obj.tls && typeof obj.tls === "object") ? obj.tls : {};
+        const dns = (obj.dns && typeof obj.dns === "object") ? obj.dns : {};
+        const sig = String(a.signature || "(no signature)");
+        const cat = String(a.category || "");
+        const srcIp = String(obj.src_ip || ""), dstIp = String(obj.dest_ip || "");
+        const hHost = String(hp.hostname || tls.sni || dns.rrname || "");
+        const hUrl = String(hp.url || ""), hMeth = String(hp.http_method || ""), ua = String(hp.http_user_agent || "");
+        const parts = ["Suricata: " + sig + (cat ? (" (" + cat + ")") : "")];
+        if (srcIp || dstIp) parts.push((srcIp || "?") + " → " + (dstIp || "?") + (obj.dest_port ? (":" + obj.dest_port) : ""));
+        if (hHost || hUrl) parts.push((hMeth ? hMeth + " " : "") + hHost + hUrl);
+        if (ua) parts.push("UA=" + trunc(ua, 80));
+        for (const [k, v] of [["signature", trunc(sig, 120)], ["category", cat], ["src_ip", srcIp], ["dst_ip", dstIp],
+          ["http_host", hHost], ["http_url", hUrl], ["method", hMeth], ["user_agent", ua]]) {
+          if (v) fields[k] = v;
+        }
+        return { summary: parts.join(" · "), fields };
+      }
+
       const isAudit = (obj && (obj.SYSCALL || obj.EXECVE || obj.PROCTITLE || obj.CWD)) ||
         (!obj && (blob.includes('"SYSCALL"') || blob.includes('"EXECVE"') || blob.includes('"PROCTITLE"')));
       if (isAudit) {
         const unwrapDict = (v) => (v && typeof v === "object" && !Array.isArray(v)) ? v : (Array.isArray(v) && v[0] && typeof v[0] === "object" ? v[0] : {});
-        const fmtArgv = (arr) => arr.filter((x) => x !== null && x !== undefined).map((x) => {
-          const t = decodeAuditHex(x);
-          return /\s/.test(t) && !/^["'].*["']$/.test(t) ? ('"' + t.replace(/"/g, '\\"') + '"') : t;
-        }).filter(Boolean).join(" ");
+        const isPtrArgv = (arr) => arr.length > 0 && arr.every((x) => /^0x[0-9a-fA-F]{4,}$/.test(String(x || "").trim()));
+        const fmtArgv = (arr) => {
+          const clean = arr.filter((x) => x !== null && x !== undefined).map((x) => String(x));
+          if (isPtrArgv(clean)) return "";
+          return clean.map((x) => {
+            const t = decodeAuditHex(x);
+            return /\s/.test(t) && !/^["'].*["']$/.test(t) ? ('"' + t.replace(/"/g, '\\"') + '"') : t;
+          }).filter(Boolean).join(" ");
+        };
         const extractAuditCmd = (rec) => {
           if (!rec) return "";
           if (typeof rec === "string") return decodeAuditHex(rec);
@@ -168,6 +209,35 @@
           }
           return "";
         };
+        const grabSectionArgv = (secName) => {
+          const mSec = new RegExp('"' + secName + '"\\s*:\\s*\\{').exec(blob);
+          if (!mSec) return "";
+          const tail = blob.slice(mSec.index + mSec[0].length);
+          const mArr = /"(?:ARGV|argv|args)"\s*:\s*\[/.exec(tail);
+          if (!mArr) return "";
+          let pos = mArr.index + mArr[0].length;
+          const toks = [];
+          while (pos < tail.length) {
+            while (pos < tail.length && /[\s,]/.test(tail[pos])) pos++;
+            if (pos >= tail.length || tail[pos] === "]" || tail[pos] !== '"') break;
+            pos++;
+            let buf = "";
+            while (pos < tail.length) {
+              const ch = tail[pos];
+              if (ch === "\\" && pos + 1 < tail.length) {
+                const nxt = tail[pos + 1];
+                buf += ({ n: "\n", r: "\r", t: "\t", '"': '"', "\\": "\\", "/": "/" }[nxt] || nxt);
+                pos += 2;
+                continue;
+              }
+              if (ch === '"') { pos++; break; }
+              buf += ch;
+              pos++;
+            }
+            toks.push(buf);
+          }
+          return fmtArgv(toks);
+        };
         const sc = unwrapDict(obj && obj.SYSCALL);
         const cw = unwrapDict(obj && obj.CWD);
         const grabJson = (k) => { const m = new RegExp('"' + k + '"\\s*:\\s*"?([^",}\\]]+)"?').exec(blob); return m ? m[1].trim() : ""; };
@@ -175,16 +245,10 @@
         const scName = LINUX_SYSCALLS[scNum] || (scNum ? "syscall " + scNum : "syscall");
         const exe = String(sc.exe || grabJson("exe") || "").replace(/^["']|["']$/g, "");
         const comm = String(sc.comm || grabJson("comm") || "").replace(/^["']|["']$/g, "");
-        let cmd = extractAuditCmd(obj && obj.EXECVE) || extractAuditCmd(obj && obj.PROCTITLE) || extractAuditCmd(obj);
+        // ALWAYS prefer EXECVE -> PROCTITLE; NEVER read SYSCALL.ARGV pointer registers!
+        let cmd = extractAuditCmd(obj && obj.EXECVE) || extractAuditCmd(obj && obj.PROCTITLE);
         if (!cmd && !obj) {
-          const mArgv = /"(?:ARGV|argv|args)"\s*:\s*\[([^\]]*)/.exec(blob);
-          if (mArgv) {
-            const toks = [];
-            const reT = /"((?:[^"\\]|\\.)*)"/g;
-            let mt;
-            while ((mt = reT.exec(mArgv[1])) !== null) toks.push(mt[1].replace(/\\"/g, '"').replace(/\\\\/g, "\\"));
-            if (toks.length) cmd = fmtArgv(toks);
-          }
+          cmd = grabSectionArgv("EXECVE") || grabSectionArgv("PROCTITLE");
           if (!cmd) {
             const aHits = [];
             const reA = /"a(\d+)"\s*:\s*"([^"]*)"/g;
@@ -194,6 +258,13 @@
             else if (grabJson("proctitle")) cmd = decodeAuditHex(grabJson("proctitle"));
           }
         }
+        let userName = "";
+        for (const uk of ["AUID", "UID", "EUID", "acct"]) {
+          const uv = String(sc[uk] || "").trim();
+          if (uv && !["unset", "none", "unknown", "-1", "4294967295"].includes(uv.toLowerCase())) { userName = uv; break; }
+        }
+        const spawn = (sc.SPAWNED_BY && typeof sc.SPAWNED_BY === "object") ? sc.SPAWNED_BY : {};
+        const parentComm = String(spawn.comm || "").replace(/^["']|["']$/g, "");
         const uid = String(sc.uid ?? grabJson("uid") ?? "");
         const auid = String(sc.auid ?? grabJson("auid") ?? "");
         const pid = String(sc.pid ?? grabJson("pid") ?? "");
@@ -201,16 +272,19 @@
         const cwd = String(cw.cwd || grabJson("cwd") || "").replace(/^["']|["']$/g, "");
         const ok = String(sc.success ?? grabJson("success") ?? "");
         const parts = [(scName === "execve" || scName === "execveat" || cmd) ? ("Process executed (" + scName + ")") : ("Linux audit (" + scName + ")")];
-        if (cmd) parts.push(cmd.slice(0, 2000));
+        if (cmd) parts.push(cmd.slice(0, 4000));
         else if (exe) parts.push(exe);
         else if (comm) parts.push(comm);
         if (exe && (!cmd || !cmd.slice(0, 80).includes(exe.split("/").pop()))) parts.push("exe=" + exe.split("/").pop());
-        if (uid || (auid && auid !== "4294967295" && auid !== "-1")) {
+        if (userName) parts.push("user=" + userName);
+        else if (uid || (auid && auid !== "4294967295" && auid !== "-1")) {
           const uTxt = (uid ? "uid=" + uid : "") + (auid && auid !== "4294967295" && auid !== "-1" && auid !== uid ? " (auid=" + auid + ")" : "");
           if (uTxt.trim()) parts.push(uTxt.trim());
         }
+        if (parentComm) parts.push("parent=" + parentComm);
         if (cwd) parts.push("cwd=" + trunc(cwd, 100));
-        for (const [k, v] of [["command", cmd.slice(0, 2000)], ["syscall", scName], ["exe", trunc(exe, 120)], ["comm", comm], ["uid", uid],
+        for (const [k, v] of [["command", cmd.slice(0, 4000)], ["user", userName], ["parent", parentComm],
+          ["syscall", scName], ["exe", trunc(exe, 120)], ["comm", comm], ["uid", uid],
           ["auid", (auid === "4294967295" || auid === "-1") ? "" : auid], ["pid", pid], ["ppid", ppid], ["cwd", cwd], ["success", ok]]) {
           if (v) fields[k] = v;
         }
@@ -330,6 +404,7 @@
 
   const CAT_LABELS = {
     user_cred: "Hard User ↔ Password",
+    ids_cmd: "Command ↔ Suricata Alerts",
     http: "HTTP Payload Attacks",
     detection: "Detections",
     exfil: "Exfiltration / C2",
@@ -368,7 +443,7 @@
     foldedCount: 0,
     search: "",
     layers: { key: true, entity: true, source: true },
-    cats: { user_cred: true, http: true, detection: true, exfil: true, cred: true, logon: true, change: true, source: true },
+    cats: { user_cred: true, ids_cmd: true, http: true, detection: true, exfil: true, cred: true, logon: true, change: true, source: true },
     sevs: { high: true, medium: true, low: true },
     showEdgeLabels: true,
     fadeUnselected: true,
@@ -2382,6 +2457,7 @@
     pop.appendChild(el("div", { class: "flt-sec", text: "Link Types" }));
     const catDefs = [
       ["user_cred", "Hard User ↔ Password", "#c084fc"],
+      ["ids_cmd", "Command ↔ Suricata Alerts", TYPE_COLOR.high],
       ["http", "HTTP Payload Attacks", TYPE_COLOR.high],
       ["detection", "Detections", TYPE_COLOR.medium],
       ["exfil", "Exfiltration / C2", TYPE_COLOR.high],
@@ -2443,6 +2519,23 @@
 
   // ── Right Sidebar: Context Inspector (Link Inspector + Node Inspector + Overview) ─
   function renderEpisodeCardForInspector(ep) {
+    const corrBar = el("div", { class: "ev-chips", style: { marginBottom: "5px" } });
+    for (const m of (ep.ids_matches || [])) {
+      corrBar.appendChild(el("button", {
+        class: "ev-raw-btn", style: { marginTop: 0, color: "#fca5a5", borderColor: "rgba(239,68,68,.5)" },
+        text: "⚡ Suricata " + m.ep + " (" + m.via + ")",
+        title: m.signature,
+        onclick: () => selectEpisode(m.ep),
+      }));
+    }
+    for (const m of (ep.cmd_matches || [])) {
+      corrBar.appendChild(el("button", {
+        class: "ev-raw-btn", style: { marginTop: 0, color: "#93c5fd", borderColor: "rgba(56,189,248,.5)" },
+        text: "⚡ Command " + m.ep + " (" + m.binary + " · " + m.via + ")",
+        title: m.cmd,
+        onclick: () => selectEpisode(m.ep),
+      }));
+    }
     return el("div", { class: "ins-ep-card sev-" + (ep.sev || "low") },
       el("div", { class: "ins-ep-card-top" },
         el("span", { class: "badge b-" + (ep.sev || "low"), text: ep.id + " · " + (ep.sev || "low").toUpperCase() }),
@@ -2450,6 +2543,7 @@
         ep.source ? el("span", { class: "badge b-src", text: truncMid(ep.source, 26) }) : null),
       el("div", { class: "dk-card-title", style: { fontSize: "12px", marginBottom: "3px" }, text: ep.headline || ep.what }),
       ep.summary ? el("div", { class: "ins-k", style: { lineHeight: "1.4", marginBottom: "5px" }, text: ep.summary }) : null,
+      corrBar.childNodes.length ? corrBar : null,
       el("div", { class: "ins-actions" },
         el("button", {
           text: ep.marked ? "↺ Restore" : "⊘ Baseline",
@@ -2938,7 +3032,19 @@
               text: "Creds (" + ep.creds.length + ") →",
               title: "Open Credentials tab (" + ep.creds.join(", ") + ")",
               onclick: (ev) => { ev.stopPropagation(); switchTab("creds"); },
-            }) : null));
+            }) : null,
+            ...(ep.ids_matches || []).map((m) => el("button", {
+              class: "badge b-high", style: { cursor: "pointer" },
+              text: "⚡ Suricata " + m.ep + " (" + m.via + ")",
+              title: "Correlated Suricata alert: " + m.signature,
+              onclick: (ev) => { ev.stopPropagation(); selectEpisode(m.ep); },
+            })),
+            ...(ep.cmd_matches || []).map((m) => el("button", {
+              class: "badge b-chain", style: { cursor: "pointer" },
+              text: "⚡ Command " + m.ep + " (" + m.binary + " · " + m.via + ")",
+              title: m.cmd,
+              onclick: (ev) => { ev.stopPropagation(); selectEpisode(m.ep); },
+            }))));
         host.appendChild(card);
       }
     }
@@ -2977,11 +3083,13 @@
         for (const evRow of ep.events.slice(0, 60)) {
           const t = evRow[0], h = evRow[1], raw = evRow[2];
           let summary = evRow[3], fields = evRow[4] ? { ...evRow[4] } : {};
-          const needsReinterp = !summary || (raw && (summary.includes('{"') || (!fields.command && (raw.includes('"EXECVE"') || raw.includes('"PROCTITLE"') || raw.includes('"SYSCALL"')))));
+          const isPtrCmd = fields.command && /^(?:0x[0-9a-fA-F]{4,}\s*)+$/.test(String(fields.command).trim());
+          const needsReinterp = !summary || isPtrCmd || (raw && (summary.includes('{"') || (!fields.command && (raw.includes('"EXECVE"') || raw.includes('"PROCTITLE"') || raw.includes('"SYSCALL"') || raw.includes('"event_type":"alert"') || raw.includes('"event_type": "alert"')))));
           if (needsReinterp) {
             const ci = clientInterpretEvent(raw, ep);
             if (ci.summary) summary = ci.summary;
             fields = { ...fields, ...(ci.fields || {}) };
+            if (isPtrCmd && !(ci.fields && ci.fields.command)) delete fields.command;
           }
           const fieldTxt = fields ? Object.entries(fields).map(([k, v]) => k + "=" + v).join(" ") : "";
           const hay = (ep.id + " " + ep.source + " " + h + " " + ep.headline + " " + summary + " " + fieldTxt + " " + raw).toLowerCase();
@@ -3017,9 +3125,27 @@
           text: r.fields.command,
         }));
       }
-      const fEntries = Object.entries(r.fields || {}).filter(([k]) => k !== "command").slice(0, 7);
-      if (fEntries.length) {
+      const fEntries = Object.entries(r.fields || {}).filter(([k]) => k !== "command").slice(0, 9);
+      const corrIds = r.ep.ids_matches || [];
+      const corrCmds = r.ep.cmd_matches || [];
+      if (fEntries.length || corrIds.length || corrCmds.length) {
         const chips = el("div", { class: "ev-chips" });
+        for (const m of corrIds) {
+          chips.appendChild(el("button", {
+            class: "ev-raw-btn", style: { marginTop: 0, color: "#fca5a5", borderColor: "rgba(239,68,68,.5)" },
+            text: "⚡ Suricata " + m.ep + " (" + m.via + ")",
+            title: m.signature,
+            onclick: (ev) => { ev.stopPropagation(); selectEpisode(m.ep); },
+          }));
+        }
+        for (const m of corrCmds) {
+          chips.appendChild(el("button", {
+            class: "ev-raw-btn", style: { marginTop: 0, color: "#93c5fd", borderColor: "rgba(56,189,248,.5)" },
+            text: "⚡ Command " + m.ep + " (" + m.binary + " · " + m.via + ")",
+            title: m.cmd,
+            onclick: (ev) => { ev.stopPropagation(); selectEpisode(m.ep); },
+          }));
+        }
         for (const [k, v] of fEntries) {
           chips.appendChild(el("span", { class: "ev-chip" }, el("b", { text: k + "=" }), String(v)));
         }

@@ -1,5 +1,17 @@
 # Release notes
 
+## Release 18.19 (2026-12-13): Fix auditd multi-line `EXECVE` command rebuilding (no `SYSCALL.ARGV` pointers / no `PROCTITLE` truncation) & direct Command ↔ Suricata Alert correlation
+
+- **Fixed auditd/auditd command rebuilding across `unix.py`, `workspace.py`, `workspace.js`, and `pdf_report.py` (issue #1):**
+  - Enabled relaxed JSON parsing (`strict=False` in Python; control-char escaping inside JSON strings in JS) so multi-line payloads such as `curl -d "{\n ... }"` parse cleanly instead of falling back to regex.
+  - Always prefer **`EXECVE.ARGV`** (complete command with all arguments) over **`PROCTITLE.ARGV`** (kernel-truncated at ~128 bytes) and guard against **`SYSCALL.ARGV`** register pointer arrays (`0x55bf...`) so raw memory pointers are never mistaken for commands.
+  - Surfaced human auditd usernames (`AUID`/`UID`, e.g. `svc_ops`) and parent scripts (`SPAWNED_BY.comm`, e.g. `deploy.sh`) alongside the rebuilt command, and upgraded `E##` change-episode summaries (`_ep_summary`) + PDF Key Events to auto-heal stale pointer/truncated entries on the fly.
+- **Direct Process-Command ↔ Suricata Alert correlation in both Workspace & PDF (issue #1):**
+  - Enriched `rules.ids_alert()` to extract Suricata EVE `http.hostname`, `http.url`, `http.http_method`, `http.http_user_agent`, `tls.sni`, `dns.rrname`, and `dest_port`, and added a Suricata EVE interpreter to Key Events.
+  - Added `_correlate_commands_and_ids()` in `workspace.py` matching process commands (`curl`, `wget`, etc.) to Suricata alerts via shared URI path, destination host/domain/IP, User-Agent + tight time overlap, or shared host/IP within 15 minutes.
+  - Surfaced direct **`Command ↔ Suricata Alerts`** links (`cat="ids_cmd"`) on the Maltego graph, **`Correlated with Suricata`** / **`Matched process commands`** bullets on executive cards, clickable **`⚡ Suricata E##`** / **`⚡ Command E##`** badges in the Workspace (Attack Chain, Key Events, Inspector), and clickable internal **`E##`** hyperlinks in the PDF report (Spike cards, Attack Chain, Key Events).
+  - Bumped `REPORT_VERSION = 34`.
+
 ## Release 18.18 (2026-12-13): PDF Cover & Index, per-section page breaks, hyperlinked uncollapsed `E##` badges, and full `curl` / `EXECVE` command & raw rendering
 
 - **PDF Report polish (`voyager/analyzers/incident/pdf_report.py`):**

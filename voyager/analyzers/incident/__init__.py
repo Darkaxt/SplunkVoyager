@@ -71,7 +71,7 @@ RULE_PHASE = {"web.sqli": "access", "web.traversal": "access", "web.xss": "acces
 ENTRY = ("probing", "valid", "access", "execution", "persistence")
 # the report's format: raised when a release changes what the report says, so opening an investigation writes its
 # report again once (L6); not the app version, so an unrelated update rewrites nothing
-REPORT_VERSION = 33                       # Release 18.15: reject wildcard/glob secret patterns (hvs.*`), deduplicate locked accounts & enrich Logons drilldown
+REPORT_VERSION = 34                       # Release 18.15: reject wildcard/glob secret patterns (hvs.*`), deduplicate locked accounts & enrich Logons drilldown
 SEV_ORDER = {"high": 0, "medium": 1, "low": 2}
 
 _KEY = re.compile(r"(-----BEGIN [A-Z ]*PRIVATE KEY-{0,5})(.*?)(-----END [A-Z ]*PRIVATE KEY-----|$)", re.S)
@@ -311,8 +311,16 @@ def build(res, seeds):
                 a = rules.ids_alert(h["raw"]) or {}
                 sig = a.get("signature") or f.get("signature") or "(unreadable)"
                 sigs[sig] = sigs.get(sig, 0) + 1
+                http_ctx = ""
+                if a.get("http_host") or a.get("http_url"):
+                    m_s = f"{a['http_method']} " if a.get("http_method") else ""
+                    http_ctx = f" [{m_s}{a.get('http_host') or ''}{a.get('http_url') or ''}]"
                 p = (sig + (f" ({a['category']})" if a.get("category") else "")
-                     + f": {a.get('src') or '?'} -> {a.get('dst') or '?'}", "")
+                     + f": {a.get('src') or '?'} -> {a.get('dst') or '?'}{http_ctx}", "")
+                if a.get("http_host"):
+                    ents.setdefault(("domain" if "." in a["http_host"] else "host", a["http_host"]), []).append(h["t"])
+                if a.get("http_url") and a.get("http_host"):
+                    ents.setdefault(("url", f"{a['http_host']}{a['http_url']}"), []).append(h["t"])
             else:
                 p = isolate(str(h["raw"] or ""), f["rule"])
             for c in cr.collect(rules._text(str(h["raw"] or ""))):

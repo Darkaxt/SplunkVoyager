@@ -154,19 +154,43 @@ def _sev(p):
 
 
 def ids_alert(raw):
-    """{signature, sid, category, sev, src, dst} of an IDS alert event, else None."""
+    """{signature, sid, category, sev, src, dst, ...} of an IDS alert event (preserving HTTP/TLS/DNS context
+    from Suricata EVE JSON for Command <-> Suricata correlation), else None."""
     raw = str(raw or "")
     if '"event_type"' in raw and _EVE.search(raw):
         i = raw.find("{")
         try:
-            o = json.loads(raw[i:]) if i >= 0 else None
+            o = json.loads(raw[i:], strict=False) if i >= 0 else None
         except ValueError:
             o = None
         if isinstance(o, dict) and o.get("event_type") == "alert":
             a = o.get("alert") if isinstance(o.get("alert"), dict) else {}
-            return {"signature": str(a.get("signature") or "(no signature)"), "sid": str(a.get("signature_id") or ""),
-                    "category": str(a.get("category") or ""), "sev": _sev(a.get("severity")),
-                    "src": str(o.get("src_ip") or ""), "dst": str(o.get("dest_ip") or "")}
+            http = o.get("http") if isinstance(o.get("http"), dict) else {}
+            tls = o.get("tls") if isinstance(o.get("tls"), dict) else {}
+            dns = o.get("dns") if isinstance(o.get("dns"), dict) else {}
+            out = {
+                "signature": str(a.get("signature") or "(no signature)"),
+                "sid": str(a.get("signature_id") or ""),
+                "category": str(a.get("category") or ""),
+                "sev": _sev(a.get("severity")),
+                "src": str(o.get("src_ip") or ""),
+                "dst": str(o.get("dest_ip") or ""),
+            }
+            host = str(http.get("hostname") or tls.get("sni") or dns.get("rrname") or "").strip()
+            url = str(http.get("url") or "").strip()
+            method = str(http.get("http_method") or "").strip()
+            ua = str(http.get("http_user_agent") or "").strip()
+            if host:
+                out["http_host"] = host
+            if url:
+                out["http_url"] = url
+            if method:
+                out["http_method"] = method
+            if ua:
+                out["user_agent"] = ua
+            if o.get("dest_port"):
+                out["dest_port"] = str(o["dest_port"])
+            return out
     if "[**]" in raw:
         m = _FAST.search(raw)
         if m:

@@ -138,9 +138,10 @@ class Unix(Family):
             yield "action", m[1]
 
     def text_fields(self, raw, fmt):
+        if m := _AUDIT_JSON.match(raw):
+            yield from self._audit_json(raw, m[1])
+            return
         if fmt == "json":
-            if m := _AUDIT_JSON.match(raw):
-                yield from self._audit_json(raw, m[1])
             return
         if fmt not in ("text", "syslog", "kv"):
             return
@@ -185,7 +186,7 @@ class Unix(Family):
     @staticmethod
     def _audit_json(raw, when):
         try:
-            ev = json.loads(raw)
+            ev = json.loads(raw, strict=False)
         except ValueError:
             return
         if not isinstance(ev, dict):
@@ -195,9 +196,10 @@ class Unix(Family):
             return
         kind = "SYSCALL" if "SYSCALL" in kinds else kinds[0]
         rec = ev[kind]
-        title, execve = ev.get("PROCTITLE"), ev.get("EXECVE")
-        argv = (title.get("ARGV") if isinstance(title, dict) else None) or (
-            execve.get("ARGV") if isinstance(execve, dict) else None)
+        execve, title = ev.get("EXECVE"), ev.get("PROCTITLE")
+        # Prefer EXECVE.ARGV (complete command with all arguments) over PROCTITLE.ARGV (kernel-truncated at ~128 bytes)
+        argv = (execve.get("ARGV") if isinstance(execve, dict) and execve.get("ARGV") else None) or (
+            title.get("ARGV") if isinstance(title, dict) and title.get("ARGV") else None)
         command = " ".join(str(a) for a in argv) if isinstance(argv, list) else rec.get("cmd")
         user = next((str(rec[k]) for k in ("AUID", "UID", "acct") if str(rec.get(k, "")) not in _UNSET), None)
         uid = rec.get("uid", rec.get("auid"))
