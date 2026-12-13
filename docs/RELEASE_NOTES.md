@@ -1,5 +1,17 @@
 # Release notes
 
+## Release 18.21 (2026-12-13): Aggregate identical events & correlations, dig into / filter unexplained activity spikes, and compact giant debug token-ID blobs
+
+- **Aggregated identical correlation badges & repeated Key Events (Workspace + PDF, issue #1):**
+  - Identical Command ↔ Suricata correlation matches (e.g., 9 `curl` episodes hitting the exact same target URL/path) now group into **one compact badge** (`⚡ 9× curl (URL path ..., target ...)`) carrying all clickable `E##` jump links side-by-side instead of repeating 9 full-width rows.
+  - Identical repeated rows in **Key Interpreted Events** (same episode, host, summary, and command) now aggregate into one row with an explicit **`N×`** count badge and `first → last` UTC span in both the Workspace and PDF report.
+- **Explained Activity Spikes & omitted bare volume drifts from primary PDF (issue #1):**
+  - Upgraded `_ep_summary()` in `workspace.py` to dig into spikes by surfacing `logons_in` (successful/failed logons in that window), humanizing Windows Event IDs (`Event 4769 Kerberos service ticket requested (N×)`), prioritizing HTTP `method/uri/status` over cache `action=MISS`/`bytes_in`, and stripping synthetic `password K##` phrasing.
+  - Pure low-context volume/source drift episodes (`kind == "change"`) with no detections, no logon breakdown, no correlated alerts, and no meaningful parsed activity are automatically moved out of the primary PDF Spike Breakdown & Attack Chain into the optional `Include baseline` drawer.
+- **Prevented giant `DEBUG` / LLM token-ID blobs (`E127`) from sprawling across pages (issue #1):**
+  - `_ep_summary()` and `pdf_report.py` now compact long numeric arrays (`prompt_token_ids=[...]`) to `[…numeric array…]` and cap multi-KB `message=` debug fields in episode summaries while keeping real `curl` / `EXECVE` commands and raw records intact.
+  - Bumped `REPORT_VERSION = 36`.
+
 ## Release 18.20 (2026-12-13): Eliminate all `K##` references from Web & PDF graphs and sync PDF graph 1-to-1 with the Web Maltego graph
 
 - **Eliminated `K##` references from BOTH the Web and PDF graphs permanently:**

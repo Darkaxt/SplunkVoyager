@@ -2520,24 +2520,74 @@
   }
 
   // ── Right Sidebar: Context Inspector (Link Inspector + Node Inspector + Overview) ─
+  function buildGroupedCorrNodes(idsMatches, cmdMatches) {
+    const out = [];
+    if (idsMatches && idsMatches.length) {
+      const by = new Map();
+      for (const m of idsMatches) {
+        const k = (m.via || "") + "|" + (m.signature || "");
+        if (!by.has(k)) by.set(k, { via: m.via || "", sig: m.signature || "", eps: [] });
+        if (!by.get(k).eps.includes(m.ep)) by.get(k).eps.push(m.ep);
+      }
+      for (const g of by.values()) {
+        if (g.eps.length === 1) {
+          out.push(el("button", {
+            class: "badge b-high", style: { cursor: "pointer" },
+            text: "⚡ Suricata " + g.eps[0] + " (" + g.via + ")",
+            title: g.sig,
+            onclick: (ev) => { ev.stopPropagation(); selectEpisode(g.eps[0]); },
+          }));
+        } else {
+          const wrap = el("span", {
+            class: "ev-chips", style: { display: "inline-flex", alignItems: "center", gap: "4px", marginTop: 0 },
+          },
+            el("span", { class: "badge b-high", text: "⚡ " + g.eps.length + "× Suricata (" + g.via + ")" }));
+          for (const eid of g.eps) {
+            wrap.appendChild(el("button", {
+              class: "ev-raw-btn", style: { marginTop: 0, color: "#fca5a5" }, text: eid,
+              onclick: (ev) => { ev.stopPropagation(); selectEpisode(eid); },
+            }));
+          }
+          out.push(wrap);
+        }
+      }
+    }
+    if (cmdMatches && cmdMatches.length) {
+      const by = new Map();
+      for (const m of cmdMatches) {
+        const k = (m.binary || "cmd") + "|" + (m.via || "");
+        if (!by.has(k)) by.set(k, { binary: m.binary || "cmd", via: m.via || "", cmd: m.cmd || "", eps: [] });
+        if (!by.get(k).eps.includes(m.ep)) by.get(k).eps.push(m.ep);
+      }
+      for (const g of by.values()) {
+        if (g.eps.length === 1) {
+          out.push(el("button", {
+            class: "badge b-chain", style: { cursor: "pointer" },
+            text: "⚡ Command " + g.eps[0] + " (" + g.binary + " · " + g.via + ")",
+            title: g.cmd,
+            onclick: (ev) => { ev.stopPropagation(); selectEpisode(g.eps[0]); },
+          }));
+        } else {
+          const wrap = el("span", {
+            class: "ev-chips", style: { display: "inline-flex", alignItems: "center", gap: "4px", marginTop: 0 },
+          },
+            el("span", { class: "badge b-chain", text: "⚡ " + g.eps.length + "× " + g.binary + " (" + g.via + ")" }));
+          for (const eid of g.eps) {
+            wrap.appendChild(el("button", {
+              class: "ev-raw-btn", style: { marginTop: 0, color: "#93c5fd" }, text: eid,
+              onclick: (ev) => { ev.stopPropagation(); selectEpisode(eid); },
+            }));
+          }
+          out.push(wrap);
+        }
+      }
+    }
+    return out;
+  }
+
   function renderEpisodeCardForInspector(ep) {
-    const corrBar = el("div", { class: "ev-chips", style: { marginBottom: "5px" } });
-    for (const m of (ep.ids_matches || [])) {
-      corrBar.appendChild(el("button", {
-        class: "ev-raw-btn", style: { marginTop: 0, color: "#fca5a5", borderColor: "rgba(239,68,68,.5)" },
-        text: "⚡ Suricata " + m.ep + " (" + m.via + ")",
-        title: m.signature,
-        onclick: () => selectEpisode(m.ep),
-      }));
-    }
-    for (const m of (ep.cmd_matches || [])) {
-      corrBar.appendChild(el("button", {
-        class: "ev-raw-btn", style: { marginTop: 0, color: "#93c5fd", borderColor: "rgba(56,189,248,.5)" },
-        text: "⚡ Command " + m.ep + " (" + m.binary + " · " + m.via + ")",
-        title: m.cmd,
-        onclick: () => selectEpisode(m.ep),
-      }));
-    }
+    const corrNodes = buildGroupedCorrNodes(ep.ids_matches, ep.cmd_matches);
+    const corrBar = corrNodes.length ? el("div", { class: "ev-chips", style: { marginBottom: "5px" } }, ...corrNodes) : null;
     return el("div", { class: "ins-ep-card sev-" + (ep.sev || "low") },
       el("div", { class: "ins-ep-card-top" },
         el("span", { class: "badge b-" + (ep.sev || "low"), text: ep.id + " · " + (ep.sev || "low").toUpperCase() }),
@@ -2545,7 +2595,7 @@
         ep.source ? el("span", { class: "badge b-src", text: truncMid(ep.source, 26) }) : null),
       el("div", { class: "dk-card-title", style: { fontSize: "12px", marginBottom: "3px" }, text: ep.headline || ep.what }),
       ep.summary ? el("div", { class: "ins-k", style: { lineHeight: "1.4", marginBottom: "5px" }, text: ep.summary }) : null,
-      corrBar.childNodes.length ? corrBar : null,
+      corrBar,
       el("div", { class: "ins-actions" },
         el("button", {
           text: ep.marked ? "↺ Restore" : "⊘ Baseline",
@@ -3035,18 +3085,7 @@
               title: "Open Credentials tab (" + ep.creds.join(", ") + ")",
               onclick: (ev) => { ev.stopPropagation(); switchTab("creds"); },
             }) : null,
-            ...(ep.ids_matches || []).map((m) => el("button", {
-              class: "badge b-high", style: { cursor: "pointer" },
-              text: "⚡ Suricata " + m.ep + " (" + m.via + ")",
-              title: "Correlated Suricata alert: " + m.signature,
-              onclick: (ev) => { ev.stopPropagation(); selectEpisode(m.ep); },
-            })),
-            ...(ep.cmd_matches || []).map((m) => el("button", {
-              class: "badge b-chain", style: { cursor: "pointer" },
-              text: "⚡ Command " + m.ep + " (" + m.binary + " · " + m.via + ")",
-              title: m.cmd,
-              onclick: (ev) => { ev.stopPropagation(); selectEpisode(m.ep); },
-            }))));
+            ...buildGroupedCorrNodes(ep.ids_matches, ep.cmd_matches)));
         host.appendChild(card);
       }
     }
@@ -3106,7 +3145,25 @@
     }
     rows.sort((a, b) => (a.t || 0) - (b.t || 0));
 
-    if (!rows.length) {
+    // Aggregate identical repeated events (same episode, host, interpreted summary, and command)
+    const aggMap = new Map();
+    const aggRows = [];
+    for (const r of rows) {
+      const cmdK = (r.fields && r.fields.command) ? String(r.fields.command).trim() : "";
+      const ak = r.ep.id + "|" + r.host + "|" + r.summary + "|" + cmdK;
+      const cur = aggMap.get(ak);
+      if (!cur) {
+        const item = { ...r, t0: r.t, t1: r.t, count: 1 };
+        aggMap.set(ak, item);
+        aggRows.push(item);
+      } else {
+        cur.count += 1;
+        if (r.t && (!cur.t0 || r.t < cur.t0)) cur.t0 = r.t;
+        if (r.t && r.t > (cur.t1 || 0)) cur.t1 = r.t;
+      }
+    }
+
+    if (!aggRows.length) {
       host.appendChild(el("div", { class: "dk-empty", text: "No key events match the current filter." }));
       return;
     }
@@ -3116,8 +3173,7 @@
         el("th", { text: "Time (UTC)" }), el("th", { text: "Ep" }), el("th", { text: "Sev" }),
         el("th", { text: "Log Source" }), el("th", { text: "Host" }), el("th", { text: "Interpreted Event" }))));
     const tbody = el("tbody");
-    for (const r of rows.slice(0, 300)) {
-      const nid = "ep:" + r.ep.id;
+    for (const r of aggRows.slice(0, 300)) {
       const cell = el("td");
       cell.appendChild(el("div", { class: "ev-interp", text: r.summary }));
       if (r.fields && r.fields.command) {
@@ -3128,26 +3184,9 @@
         }));
       }
       const fEntries = Object.entries(r.fields || {}).filter(([k]) => k !== "command").slice(0, 9);
-      const corrIds = r.ep.ids_matches || [];
-      const corrCmds = r.ep.cmd_matches || [];
-      if (fEntries.length || corrIds.length || corrCmds.length) {
-        const chips = el("div", { class: "ev-chips" });
-        for (const m of corrIds) {
-          chips.appendChild(el("button", {
-            class: "ev-raw-btn", style: { marginTop: 0, color: "#fca5a5", borderColor: "rgba(239,68,68,.5)" },
-            text: "⚡ Suricata " + m.ep + " (" + m.via + ")",
-            title: m.signature,
-            onclick: (ev) => { ev.stopPropagation(); selectEpisode(m.ep); },
-          }));
-        }
-        for (const m of corrCmds) {
-          chips.appendChild(el("button", {
-            class: "ev-raw-btn", style: { marginTop: 0, color: "#93c5fd", borderColor: "rgba(56,189,248,.5)" },
-            text: "⚡ Command " + m.ep + " (" + m.binary + " · " + m.via + ")",
-            title: m.cmd,
-            onclick: (ev) => { ev.stopPropagation(); selectEpisode(m.ep); },
-          }));
-        }
+      const corrNodes = buildGroupedCorrNodes(r.ep.ids_matches, r.ep.cmd_matches);
+      if (fEntries.length || corrNodes.length) {
+        const chips = el("div", { class: "ev-chips" }, ...corrNodes);
         for (const [k, v] of fEntries) {
           chips.appendChild(el("span", { class: "ev-chip" }, el("b", { text: k + "=" }), String(v)));
         }
@@ -3166,13 +3205,19 @@
         cell.appendChild(rawBtn);
         cell.appendChild(rawBox);
       }
+      const timeCell = el("td", { class: "mono", style: { whiteSpace: "nowrap" } },
+        el("div", { text: utc(r.t0, true) }),
+        r.count > 1 && r.t1 && r.t1 !== r.t0 ? el("div", { class: "ins-k", text: "→ " + utc(r.t1, true) }) : null);
+      const sevCell = el("td", null,
+        el("span", { class: "badge b-" + (r.ep.sev || "low"), text: (r.ep.sev || "low").toUpperCase() }),
+        r.count > 1 ? el("span", { class: "badge b-chain", style: { marginLeft: "4px" }, text: fmtNum(r.count) + "×" }) : null);
       tbody.appendChild(el("tr", {
         class: S.selectedEpId === r.ep.id ? "on" : "",
         onclick: () => selectEpisode(r.ep.id),
       },
-        el("td", { class: "mono", style: { whiteSpace: "nowrap" }, text: utc(r.t, true) }),
+        timeCell,
         el("td", { class: "mono", text: r.ep.id }),
-        el("td", null, el("span", { class: "badge b-" + (r.ep.sev || "low"), text: (r.ep.sev || "low").toUpperCase() })),
+        sevCell,
         el("td", { class: "mono", text: r.ep.source || "—" }),
         el("td", { class: "mono", text: r.host }),
         cell));

@@ -697,6 +697,68 @@ class RouteTest(unittest.TestCase):
         self.assertIn("/api/deploy", page)
         self.assertNotIn('<span class="pdf-cmd-lbl">CMD</span><code>0x55bf18b1bae0', page)
 
+    def test_pdf_aggregates_identical_corr_and_events_omits_unexplained_spikes_and_compacts_huge_debug_blobs(self):
+        """Release 18.21 (issue #1): identical correlation matches & repeated key events aggregate cleanly with counts,
+        unexplained volume spikes are omitted from primary PDF, and giant LLM token-ID debug logs never sprawl."""
+        from voyager.analyzers.incident import pdf_report
+
+        huge_tokens = "[" + ", ".join(str(1000 + i) for i in range(600)) + "]"
+        huge_summary = (
+            "2 events for password K121 in corp_ops · app:server (first time seen); "
+            f"top activity app (component=inference-srv, level=DEBUG, message=Request chatcmpl prompt_token_ids={huge_tokens})"
+        )
+        snap = {
+            "title": "Agg Case", "keys": ["srv-01"], "period": [1700000000, 1700007200], "written": 1700007200,
+            "kpis": {"episodes_signal": 4, "high_sev_count": 1}, "answers": [],
+            "series": {"corp_dc · XmlWinEventLog": [[1700000000, 10], [1700003600, 16007]]},
+            "episodes": [
+                # E1: Suricata alert correlated with 4 identical curl episodes -> aggregated into 1 group pill!
+                {"id": "E1", "t": 1700001000, "t1": 1700001000, "source": "ids · suricata", "kind": "detection",
+                 "what": "IDS alert", "headline": "IDS alert", "summary": "86 events", "sev": "high", "state": "chain",
+                 "hosts": ["sensor-1"], "det_items": [{"rule": "ids.alert"}], "ents": [], "kinds": [],
+                 "cmd_matches": [
+                     {"ep": f"E{i}", "binary": "curl", "via": "URL path /api/deploy, target app.example.org", "cmd": "curl ..."}
+                     for i in (2, 3, 4, 5)
+                 ],
+                 "events": [
+                     [1700001000 + k, "sensor-1", '{"event_type":"alert"}', "Suricata: Curl POST", {}]
+                     for k in range(5)
+                 ]},
+                # E66: Unexplained medium Windows volume spike (no detections, no logons_in, no event_id) -> omitted from primary!
+                {"id": "E66", "t": 1700003600, "t1": 1700003600, "source": "corp_dc · XmlWinEventLog",
+                 "kind": "change", "what": "Activity spike", "headline": "Activity spike driven by host1",
+                 "summary": "16,007 events (sharp activity peak)", "sev": "medium", "state": "chain",
+                 "hosts": [], "det_items": [], "ents": [], "kinds": [], "events": []},
+                # E67: Explained Windows spike (has logons_in!) -> stays in primary PDF!
+                {"id": "E67", "t": 1700003600, "t1": 1700003600, "source": "corp_dc · XmlWinEventLog",
+                 "kind": "change", "what": "Activity spike", "headline": "Activity spike driven by dc1",
+                 "summary": "16,007 events; logons in window: 15,900 successful and 107 failed logons.",
+                 "logons_in": "15,900 successful and 107 failed logons",
+                 "sev": "medium", "state": "chain", "hosts": [], "det_items": [], "ents": [], "kinds": [], "events": []},
+                # E127: Huge vllm DEBUG log with 600 prompt_token_ids & 'password K121'
+                {"id": "E127", "t": 1700005000, "t1": 1700005000, "source": "corp_ops · app:server",
+                 "kind": "detection", "what": "App debug", "headline": "New source: app",
+                 "summary": huge_summary, "sev": "medium", "state": "chain", "hosts": [], "det_items": [],
+                 "ents": [], "kinds": [], "events": []},
+            ],
+            "relations": [], "entities": [], "logons": {}, "http_analysis": {}, "indicators": [], "actions": [], "scope": [],
+        }
+        page = pdf_report.render_pdf_report("Agg Case", snap, creds=[], marked=[])
+        # 1. 4 identical curl correlation badges aggregated into ONE "⚡ 4× curl" pill with all 4 clickable hyperlinks!
+        self.assertIn("⚡ 4× curl", page)
+        for eid in ("E2", "E3", "E4", "E5"):
+            self.assertIn(f'href="#ep-{eid}"', page)
+        # 2. 5 identical Suricata Key Events aggregated into ONE row with "5×" badge!
+        self.assertIn("5×", page)
+        # 3. Unexplained E66 omitted from primary Attack Chain (moved to hidden baseline wrap), while explained E67 stays!
+        primary_chain = page[page.index('id="sec-chain"'):page.index('id="pdf-baseline-wrap"')]
+        self.assertNotIn('id="ep-E66"', primary_chain)
+        self.assertIn('id="ep-E67"', primary_chain)
+        # 4. Giant 600-integer prompt_token_ids array compacted & "password K121" scrubbed!
+        self.assertIn("[…numeric array…]", page)
+        self.assertNotIn("1599", page)
+        self.assertNotIn("password K121", page)
+
     def test_the_export_is_one_self_contained_report_with_the_marks(self):
         """R12: one HTML file holding the interactive Maltego workspace, timeline, focused report and marks,
         nothing fetched: it opens offline and never uses unsafe HTML sinks."""

@@ -629,14 +629,39 @@ def _ep_headline(e, res):
     return f"{trigger} in {e['source']}"
 
 
+_NUM_ARRAY_RE = re.compile(r"\[(?:\s*-?\d+(?:\.\d+)?\s*,){12,}[^\]]*\]")
+_SUMMARY_FIELD_PRIO = (
+    "command", "user", "parent", "event_id", "method", "uri", "url", "status", "host",
+    "client_ip", "src_ip", "target_account", "subject_account", "process", "object",
+    "component", "level", "message",
+)
+
+
+def _compact_field_val(k, v):
+    s = re.sub(r"\s+", " ", str(v or "")).strip()
+    if not s:
+        return ""
+    s = _NUM_ARRAY_RE.sub("[…numeric array…]", s)
+    limit = 260 if k == "command" else 140
+    return (s[:limit - 1] + "…") if len(s) > limit else s
+
+
+def _clean_who_text(who):
+    """Strip synthetic K## references from narrative 'who' phrases (e.g. 'password K121' -> 'mapped password')."""
+    s = re.sub(r"\bpassword\s+of\s+([^,(]+?)\s*\(\s*K\d+\s*\)", r"password of \1", str(who or ""), flags=re.I)
+    s = re.sub(r"\bpassword\s+K\d+\b", "mapped password", s, flags=re.I)
+    return s
+
+
 def _ep_summary(e, res, amount_text):
-    """A single crisp plain-English sentence contextualizing what occurred in episode e."""
+    """A crisp plain-English sentence contextualizing what occurred in episode e (never dumping multi-KB debug blobs)."""
+    from voyager.analyzers import incident as inc
     from voyager.analyzers.incident import episodes, story
     f = e["obj"]["f"]
     steps = episodes.steps_of(e)
     hosts = sorted({h for s in steps for h in s["hosts"]})
     if e["kind"] == "change":
-        who = story._who(f)
+        who = _clean_who_text(story._who(f))
         c = (res.get("windows") or {}).get(f.get("id"))
         bits = [f"{amount_text} for {who} in {e['source']}"]
         if f.get("rule") == "timeline.new":
@@ -649,6 +674,7 @@ def _ep_summary(e, res, amount_text):
             bits[0] += " (sharp activity peak)"
         if isinstance(e.get("kinds"), list) and e["kinds"]:
             top = e["kinds"][0]
+            fam_name = str(top.get("fam") or "").lower()
             fam = " · ".join(x for x in (top.get("fam"), top.get("action")) if x)
             top_fields = dict(top.get("fields") or {})
             # Upgrade older PROCTITLE-truncated commands in auditd/auditd kinds from the raw EXECVE record
@@ -660,11 +686,40 @@ def _ep_summary(e, res, amount_text):
                         top_fields.setdefault("user", j_res[1]["user"])
                     if j_res[1].get("parent"):
                         top_fields.setdefault("parent", j_res[1]["parent"])
-            flds = ", ".join(f"{k}={v}" for k, v in sorted(top_fields.items())[:4])
-            if fam:
-                bits.append(f"top activity {fam}" + (f" ({flds})" if flds else ""))
+            if fam_name == "windows" or top_fields.get("event_id"):
+                ev_bits = []
+                for k_item in e["kinds"][:3]:
+                    kf = k_item.get("fields") or {}
+                    eid = str(kf.get("event_id") or k_item.get("action") or "").strip()
+                    if not eid:
+                        continue
+                    ename = _WIN_EVENTS.get(eid, f"Event {eid}")
+                    ev_bits.append(f"Event {eid} {ename} ({int(k_item.get('n') or 0):,}×)")
+                if ev_bits:
+                    bits.append("top Windows events: " + ", ".join(ev_bits))
+            elif fam_name == "http":
+                meth = top_fields.get("method") or top.get("action") or "HTTP"
+                uri = top_fields.get("uri") or top_fields.get("url") or ""
+                st = top_fields.get("status") or ""
+                ip = top_fields.get("client_ip") or top_fields.get("src_ip") or ""
+                h_bits = [f"{meth} {_compact_field_val('uri', uri)}".strip()]
+                if st:
+                    h_bits.append(f"HTTP {st}")
+                if ip:
+                    h_bits.append(f"from {ip}")
+                bits.append("top activity " + " · ".join(x for x in h_bits if x))
+            else:
+                prio_keys = [k for k in _SUMMARY_FIELD_PRIO if top_fields.get(k)]
+                other_keys = [k for k in sorted(top_fields) if k not in prio_keys and k not in ("bytes_in", "bytes_out") and top_fields.get(k)]
+                chosen = (prio_keys + other_keys)[:4]
+                flds = ", ".join(f"{k}={_compact_field_val(k, top_fields[k])}" for k in chosen if _compact_field_val(k, top_fields[k]))
+                if fam:
+                    bits.append(f"top activity {fam}" + (f" ({flds})" if flds else ""))
+        lg_in = inc._logons_in(res, f)
+        if lg_in:
+            bits.append(f"logons in window: {lg_in}")
         if c and c.get("drivers"):
-            drvs = ", ".join(f"{d['value']} ({d['inn']} in window)" for d in c["drivers"][:2])
+            drvs = ", ".join(f"{d['value']} ({d['inn']} in window)" for d in c["drivers"][:3])
             bits.append(f"driven by {drvs}")
         if e["inside"]:
             bits.append("includes " + ", ".join(dict.fromkeys(s["f"]["title"] for s in e["inside"])))
