@@ -1966,6 +1966,14 @@ def _correlate_commands_and_ids(out_eps):
     return links_out
 
 
+_K_PLACEHOLDER_RE = re.compile(r"^(?:password(?:\s+of\s+.+?)?\s*\(?K\d+\)?|K\d+(?:\s*[·:-].*)?)$", re.I)
+_K_IN_LABEL_RE = re.compile(r"\s*\(?\bK\d+\b\)?")
+
+
+def _is_k_placeholder(val):
+    return bool(_K_PLACEHOLDER_RE.match(str(val or "").strip()))
+
+
 def _build_relations(out_eps, raw_creds, cred_key_map, logon_rows, http_analysis, keys, label_to_cred=None, cmd_ids_links=None):
     """Build direct semantic Entity -> Entity links (with severity, episodes, sources, and User <-> Password
     hard identity links) so detected events render as severity-colored links rather than extra graph nodes."""
@@ -2006,6 +2014,11 @@ def _build_relations(out_eps, raw_creds, cred_key_map, logon_rows, http_analysis
         if tt != "source" and tv.lower() in cred_key_map:
             tv = cred_key_map[tv.lower()]
             tt = "cred_key"
+        # Never allow abstract K## placeholder nodes onto the graph
+        if ft != "source" and _is_k_placeholder(fv):
+            return
+        if tt != "source" and _is_k_placeholder(tv):
+            return
         ft = "cred_key" if ft == "cred_key" else norm_typ(ft, fv)
         tt = "cred_key" if tt == "cred_key" else norm_typ(tt, tv)
         if fv.lower() == tv.lower():
@@ -2015,8 +2028,8 @@ def _build_relations(out_eps, raw_creds, cred_key_map, logon_rows, http_analysis
             fv = key_low[fv.lower()]
         if tt not in ("source", "cred", "cred_key") and tv.lower() in key_low:
             tv = key_low[tv.lower()]
-        # Merge identical (from, to, cat, short_label) links across episodes
-        short_lbl = str(label or cat).strip()[:64]
+        # Merge identical (from, to, cat, short_label) links across episodes; strip any K## tokens from labels
+        short_lbl = _K_IN_LABEL_RE.sub("", str(label or cat)).strip()[:64] or str(cat)
         k = (ft, fv.lower(), tt, tv.lower(), cat, short_lbl.lower())
         r = by_key.get(k)
         if r is None:
@@ -2301,6 +2314,9 @@ def snapshot(res, model, title=None, ed=None):
         if not ks or ks.lower() == "a password found in clear":
             continue
         real = label_to_cred.get(ks.lower(), ks)
+        # Never emit unresolved "password of X (K##)" / "password K##" / "K##" placeholders as graph key entities
+        if _is_k_placeholder(real):
+            continue
         if real.lower() not in seen_keys:
             seen_keys.add(real.lower())
             keys.append(real)
@@ -2345,7 +2361,7 @@ def snapshot(res, model, title=None, ed=None):
         for k, shown in sorted(e["ents"].items()):
             linkable, driver = k in e["linkable"], k in e["drivers"]
             mine.append(dict(_ent(k, shown), note=e["notes"].get(k, ""), driver=driver, linkable=linkable))
-            if linkable or driver:              # the signal: what links or drives, never a steady value
+            if (linkable or driver) and not _is_k_placeholder(shown):  # the signal: what links or drives, never a K## placeholder
                 x = ents.setdefault(k, {
                     "typ": k[0], "kind": k[0], "value": shown, "key": False,
                     "episodes": [], "drivers": [], "sources": [], "first_t": None, "last_t": None,

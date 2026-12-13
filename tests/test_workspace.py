@@ -547,6 +547,16 @@ class RouteTest(unittest.TestCase):
             "pdf-svg", "pdf-mini-svg", "pdf-chk-mask", "pdf-toggle-shot", "break-before: page",
         ):
             self.assertIn(part, page)
+        self.assertIn("pdf-svg", page)
+        self.assertIn('id="pdf-graph-data"', page)
+        self.assertIn("voyager-ws-pos-v3-", page)
+        # ZERO K## references anywhere in the graph SVG or graph JSON payload (Release 18.20)
+        vec_block = page[page.index('id="pdf-vec-graph"'):page.index("2.2 Multi-Lane")]
+        self.assertNotRegex(vec_block, r"\bK\d+\b")
+        gdata_start = page.index('id="pdf-graph-data">') + len('id="pdf-graph-data">')
+        gdata_block = page[gdata_start:page.index("</script>", gdata_start)]
+        self.assertNotRegex(gdata_block, r"\bK\d+\b")
+        self.assertNotIn("SOURCES / EXTERNAL", vec_block)  # Force-directed graph, never 3-column table!
         self.assertNotIn(SECRET, page[:page.index("<h2>Credentials found</h2>")])
         self.assertIn(SECRET, page[page.index("<h2>Credentials found</h2>"):])
         for bad in ("inner" + "HTML", "outer" + "HTML", "insertAdjacent" + "HTML", "document." + "write"):

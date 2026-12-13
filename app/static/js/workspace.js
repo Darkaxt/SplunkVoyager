@@ -669,10 +669,12 @@
     for (const src of synthSources(snap)) srcMetaByName.set(src.name, src);
     for (const c of snap.cred_nodes || []) credMetaByRef.set(c.ref, c);
 
-    // 1. Mapped Key Entities (always concrete nodes)
+    const isKPlaceholder = (v) => /^(?:password(?:\s+of\s+.+?)?\s*\(?K\d+\)?|K\d+(?:\s*[·:-].*)?)$/i.test(String(v || "").trim());
+
+    // 1. Mapped Key Entities (always concrete nodes; never K## placeholders)
     for (const ent of snap.entities || []) {
       const low = String(ent.value || "").toLowerCase();
-      if (!low) continue;
+      if (!low || isKPlaceholder(ent.value)) continue;
       if (!entMetaByLow.has(low) || ent.key) entMetaByLow.set(low, ent);
       if (ent.key) {
         const id = "key:" + low;
@@ -718,7 +720,7 @@
         }
       }
 
-      if (typ === "cred") {
+      if (typ === "cred" || isKPlaceholder(raw)) {
         // Never draw abstract K## credential placeholders on the graph (kept exclusively in Credentials tab)
         return null;
       }
@@ -4266,6 +4268,8 @@
         pdf.href = base + "?what=pdf";
         pdf.addEventListener("click", () => {
           try {
+            // Persist exact current node layout so the PDF Vector SVG reproduces the exact web graph arrangement
+            savePositions();
             const cv = $("#ws-graph");
             if (cv && cv.width && cv.height) {
               localStorage.setItem("voyager-pdf-snap-" + SLUG, JSON.stringify({

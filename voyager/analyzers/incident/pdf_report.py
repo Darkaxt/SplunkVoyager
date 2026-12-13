@@ -18,7 +18,7 @@ Credentials payload (`creds`):
 
 Security invariant (Y2/L2): clear-text credential values NEVER appear anywhere before
 `<h2>Credentials found</h2>`. Any mapped password key appearing in earlier sections or diagrams
-is scrubbed to its safe ref label (`K# · password (<account>)`).
+is scrubbed to a clean descriptive label (`password (<account>)`, never `K##` references on the graph).
 """
 from datetime import datetime, timezone
 import html
@@ -82,17 +82,24 @@ def _ep_links(eids, cls="pdf-ep-chip"):
     return "".join(out)
 
 
+_K_PLACEHOLDER_RE = re.compile(r"^(?:password(?:\s+of\s+.+?)?\s*\(?K\d+\)?|K\d+(?:\s*[·:-].*)?)$", re.I)
+_K_IN_LABEL_RE = re.compile(r"\s*\(?\bK\d+\b\)?")
+
+
+def _is_k_placeholder(val):
+    return bool(_K_PLACEHOLDER_RE.match(str(val or "").strip()))
+
+
 def _make_scrubber(creds):
-    """Return a function that replaces any clear-text credential value with its safe ref label
-    for all sections appearing BEFORE `<h2>Credentials found</h2>`."""
+    """Return a function that replaces any clear-text credential value with a clean descriptive label
+    (NEVER a K## placeholder!) for all sections appearing BEFORE `<h2>Credentials found</h2>`."""
     pairs = []
     for c in (creds or []):
         v = str(c.get("value") or "")
         if not v or c.get("verdict") != "in clear":
             continue
         acc = str(c.get("account") or "").strip()
-        ref = str(c.get("ref") or "K?")
-        lbl = f"{ref} · password ({acc})" if acc and acc.lower() != "not named" else f"{ref} · clear credential"
+        lbl = f"password ({acc})" if acc and acc.lower() != "not named" else "leaked password"
         pairs.append((v, lbl))
     pairs.sort(key=lambda kv: -len(kv[0]))
     if not pairs:
@@ -127,149 +134,275 @@ _NODE_COL = {
 _SEV_COL = {"high": "#dc2626", "medium": "#d97706", "low": "#64748b", "hard": "#7c3aed"}
 
 
-def _render_graph_svg(snap, scrub):
-    """Render a clean, uncluttered light-theme Vector SVG of the relevant entities and
-    severity-colored semantic links (mirrors the Workspace Maltego canvas without noise)."""
-    rels = [r for r in (snap.get("relations") or []) if r.get("relevant") or r.get("hard") or r.get("sev") in ("high", "medium")]
-    if not rels:
-        rels = list(snap.get("relations") or [])[:20]
-
+def _build_pdf_graph_data(snap, scrub):
+    """Build the exact same graph nodes & edges as `workspace.js:buildGraph()` (with identical node IDs so
+    saved `voyager-ws-pos-v3-<slug>` coordinates match 1-to-1), scrubbing clear secrets and NEVER emitting
+    any K## placeholder nodes or labels."""
+    sev_ord = {"high": 0, "medium": 1, "low": 2}
     nodes = {}
+    key_id_of = {}
 
-    def add_node(typ, val, is_key=False, sev="low"):
-        t = str(typ or "other").lower()
-        v = str(val or "").strip()
-        if not v:
+    def add_node(nid, layer, typ, label, sev="low", is_key=False):
+        if not label or _is_k_placeholder(label):
             return None
-        nid = f"{t}:{v.lower()}"
-        safe_v = scrub(v)
+        safe_lbl = _K_IN_LABEL_RE.sub("", scrub(label)).strip()
+        if not safe_lbl or _is_k_placeholder(safe_lbl):
+            return None
         cur = nodes.get(nid)
         if cur is None:
             nodes[nid] = {
-                "id": nid, "typ": "cred" if t == "cred_key" else t, "label": safe_v,
-                "is_key": is_key, "sev": sev, "deg": 0,
+                "id": nid, "layer": layer, "typ": typ, "label": safe_lbl,
+                "sev": sev or "low", "is_key": bool(is_key), "deg": 0,
             }
         else:
-            cur["is_key"] = cur["is_key"] or is_key
-            if {"high": 0, "medium": 1, "low": 2}.get(sev, 2) < {"high": 0, "medium": 1, "low": 2}.get(cur["sev"], 2):
+            cur["is_key"] = cur["is_key"] or bool(is_key)
+            if sev_ord.get(sev, 2) < sev_ord.get(cur["sev"], 2):
                 cur["sev"] = sev
         return nid
 
-    key_lows = {str(k).lower() for k in (snap.get("keys") or [])}
+    # 1. Mapped Key Entities (exact same IDs: "key:" + low)
     for e in (snap.get("entities") or []):
-        if e.get("key"):
-            add_node(e.get("kind") or "key", e.get("value"), is_key=True, sev=e.get("sev") or "low")
+        if not e.get("key"):
+            continue
+        raw_v = str(e.get("value") or "").strip()
+        if not raw_v or _is_k_placeholder(raw_v):
+            continue
+        low = raw_v.lower()
+        nid = "key:" + low
+        typ = str(e.get("kind") or e.get("typ") or "key").lower()
+        if add_node(nid, "key", typ, raw_v, sev=e.get("sev") or "low", is_key=True):
+            key_id_of[low] = nid
+
+    def ensure_node(typ, val, sev="low"):
+        raw = str(val or "").strip()
+        if not raw or _is_k_placeholder(raw):
+            return None
+        t = str(typ or "other").lower()
+        if t == "cred":
+            return None
+        low = raw.lower()
+        if t == "cred_key" or (t != "source" and low in key_id_of):
+            kid = key_id_of.get(low)
+            if kid and kid in nodes:
+                if sev_ord.get(sev, 2) < sev_ord.get(nodes[kid]["sev"], 2):
+                    nodes[kid]["sev"] = sev
+                return kid
+            # If cred_key wasn't in key_id_of (e.g. legacy), still create concrete cred node without K##
+            return add_node("key:" + low, "key", "cred", raw, sev=sev, is_key=True)
+        if t == "source":
+            return add_node("src:" + raw, "source", "source", raw, sev=sev, is_key=False)
+        return add_node("ent:" + t + ":" + low, "entity", t, raw, sev=sev, is_key=False)
+
+    # 2. Relevant semantic relations (exact same priority as workspace.js)
+    rels = [r for r in (snap.get("relations") or []) if r.get("relevant") or r.get("hard") or r.get("sev") in ("high", "medium")]
+    if not rels:
+        rels = list(snap.get("relations") or [])[:30]
 
     edges = []
+    seen_e = set()
     for r in rels:
-        a = add_node(r.get("from_typ"), r.get("from_val"),
-                     is_key=str(r.get("from_val") or "").lower() in key_lows, sev=r.get("sev") or "low")
-        b = add_node(r.get("to_typ"), r.get("to_val"),
-                     is_key=str(r.get("to_val") or "").lower() in key_lows, sev=r.get("sev") or "low")
-        if a and b and a != b:
-            nodes[a]["deg"] += 1
-            nodes[b]["deg"] += 1
-            edges.append({
-                "from": a, "to": b, "sev": "hard" if r.get("hard") else (r.get("sev") or "low"),
-                "hard": bool(r.get("hard")), "label": scrub(r.get("label") or ""),
-                "count": int(r.get("count") or 0),
-            })
+        a = ensure_node(r.get("from_typ"), r.get("from_val"), sev=r.get("sev") or "low")
+        b = ensure_node(r.get("to_typ"), r.get("to_val"), sev=r.get("sev") or "low")
+        if not a or not b or a == b:
+            continue
+        lbl = _K_IN_LABEL_RE.sub("", scrub(r.get("label") or "")).strip()
+        sev = "hard" if r.get("hard") else (r.get("sev") or "low")
+        ek = (a, b, sev, lbl.lower())
+        if ek in seen_e:
+            continue
+        seen_e.add(ek)
+        nodes[a]["deg"] += 1
+        nodes[b]["deg"] += 1
+        edges.append({
+            "from": a, "to": b, "sev": sev, "hard": bool(r.get("hard")),
+            "cat": str(r.get("cat") or ""), "label": lbl, "count": int(r.get("count") or 1),
+        })
 
+    # Keep up to 48 highest-signal nodes (matches web workspace density cleanly)
+    keep_list = sorted(nodes.values(), key=lambda n: (not n["is_key"], sev_ord.get(n["sev"], 2), -n["deg"], n["label"]))[:48]
+    keep_ids = {n["id"] for n in keep_list}
+    edges = [e for e in edges if e["from"] in keep_ids and e["to"] in keep_ids][:80]
+    py_pos = _layout_force_py(keep_list, edges)
+    for n in keep_list:
+        px, py = py_pos.get(n["id"], (0.0, 0.0))
+        n["x"], n["y"] = round(px, 1), round(py, 1)
+    return {"nodes": keep_list, "edges": edges}
+
+
+def _layout_force_py(nodes, edges):
+    """Deterministic component-aware Force-Directed layout matching workspace.js:runLayout('force')
+    for server-rendered SVG fallback (never a 3-column grid!)."""
+    if not nodes:
+        return {}
+    adj = {n["id"]: set() for n in nodes}
+    for e in edges:
+        if e["from"] in adj and e["to"] in adj:
+            adj[e["from"]].add(e["to"])
+            adj[e["to"]].add(e["from"])
+    seen, comps = set(), []
+    for n in nodes:
+        if n["id"] in seen:
+            continue
+        comp, q = [], [n["id"]]
+        seen.add(n["id"])
+        while q:
+            u = q.pop(0)
+            comp.append(u)
+            for v in sorted(adj.get(u, ())):
+                if v not in seen:
+                    seen.add(v)
+                    q.append(v)
+        comps.append(comp)
+    comps.sort(key=lambda c: -len(c))
+    by_id = {n["id"]: n for n in nodes}
+
+    pos = {}
+    cols = max(1, math.ceil(math.sqrt(len(comps))))
+    cell_x, cell_y = 0.0, 0.0
+    row_h = 0.0
+    for ci, comp in enumerate(comps):
+        k = len(comp)
+        rad = max(55.0, min(190.0, k * 18.0))
+        local = {}
+        # Place key/highest-degree node at center, rest on ring
+        comp_sorted = sorted(comp, key=lambda nid: (not by_id[nid]["is_key"], -by_id[nid]["deg"], nid))
+        for i, nid in enumerate(comp_sorted):
+            if i == 0 and k > 2:
+                local[nid] = [0.0, 0.0]
+            else:
+                ang = (2.0 * math.pi * i) / max(1, k - (1 if k > 2 else 0))
+                local[nid] = [rad * math.cos(ang), rad * math.sin(ang)]
+        # Lightweight force iterations inside this component
+        if k > 1:
+            comp_edges = [e for e in edges if e["from"] in local and e["to"] in local]
+            ideal = 115.0
+            for it in range(55):
+                disp = {nid: [0.0, 0.0] for nid in comp}
+                for i in range(k):
+                    u = comp[i]
+                    ux, uy = local[u]
+                    for j in range(i + 1, k):
+                        v = comp[j]
+                        dx, dy = ux - local[v][0], uy - local[v][1]
+                        d = max(12.0, math.hypot(dx, dy))
+                        rep = (ideal * ideal) / d
+                        fx, fy = (dx / d) * rep, (dy / d) * rep
+                        disp[u][0] += fx
+                        disp[u][1] += fy
+                        disp[v][0] -= fx
+                        disp[v][1] -= fy
+                for e in comp_edges:
+                    u, v = e["from"], e["to"]
+                    dx, dy = local[v][0] - local[u][0], local[v][1] - local[u][1]
+                    d = max(12.0, math.hypot(dx, dy))
+                    att = (d * d) / ideal * 0.45
+                    fx, fy = (dx / d) * att, (dy / d) * att
+                    disp[u][0] += fx
+                    disp[u][1] += fy
+                    disp[v][0] -= fx
+                    disp[v][1] -= fy
+                temp = max(4.0, 42.0 * (1.0 - it / 55.0))
+                for nid in comp:
+                    dx, dy = disp[nid]
+                    d = max(1.0, math.hypot(dx, dy))
+                    step = min(d, temp)
+                    local[nid][0] += (dx / d) * step * 0.6
+                    local[nid][1] += (dy / d) * step * 0.6
+        xs = [p[0] for p in local.values()]
+        ys = [p[1] for p in local.values()]
+        min_x, max_x = min(xs), max(xs)
+        min_y, max_y = min(ys), max(ys)
+        cw = max(140.0, (max_x - min_x) + 120.0)
+        ch = max(120.0, (max_y - min_y) + 95.0)
+        if ci > 0 and ci % cols == 0:
+            cell_x = 0.0
+            cell_y += row_h + 36.0
+            row_h = 0.0
+        for nid, (lx, ly) in local.items():
+            pos[nid] = (cell_x + (lx - min_x) + 60.0, cell_y + (ly - min_y) + 48.0)
+        cell_x += cw + 36.0
+        row_h = max(row_h, ch)
+    return pos
+
+
+def _render_graph_svg(graph_data):
+    """Render a crisp Force-Directed Maltego Vector SVG directly from `graph_data` (ZERO K## nodes,
+    organic cluster topology matching the live web Workspace)."""
+    nodes = graph_data.get("nodes") or []
+    edges = graph_data.get("edges") or []
     if not nodes:
         return '<div class="pdf-empty">No linked entity graph relationships recorded for this investigation.</div>'
 
-    sev_ord = {"high": 0, "medium": 1, "low": 2}
-    keep_list = sorted(nodes.values(), key=lambda n: (not n["is_key"], sev_ord.get(n["sev"], 2), -n["deg"], n["label"]))[:22]
-    keep_ids = {n["id"] for n in keep_list}
-    edges = [e for e in edges if e["from"] in keep_ids and e["to"] in keep_ids][:40]
-
-    cols = [[], [], []]
-    for n in keep_list:
-        t = n["typ"]
-        if t in ("ip", "domain", "url"):
-            cols[0].append(n)
-        elif n["is_key"] or t in ("account", "key"):
-            cols[1].append(n)
-        else:
-            cols[2].append(n)
-    non_empty = [c for c in cols if c]
-    if len(non_empty) == 1 and len(non_empty[0]) >= 4:
-        all_n = non_empty[0]
-        half = (len(all_n) + 1) // 2
-        cols = [all_n[:half], [], all_n[half:]]
-
-    W = 920
-    max_rows = max(len(c) for c in cols)
-    H = max(250, min(520, 74 + max_rows * 56))
-    col_xs = [160, 460, 760]
-    pos = {}
-    for ci, col in enumerate(cols):
-        if not col:
-            continue
-        step = (H - 76) / max(1, len(col))
-        for ri, n in enumerate(col):
-            y = 48 + step * (ri + 0.5)
-            x = col_xs[ci] + ((-22 if ri % 2 else 22) if len(col) >= 5 else 0)
-            pos[n["id"]] = (x, y)
+    pos = _layout_force_py(nodes, edges)
+    xs = [p[0] for p in pos.values()]
+    ys = [p[1] for p in pos.values()]
+    pad_x, pad_y = 95.0, 56.0
+    vx0, vy0 = min(xs) - pad_x, min(ys) - pad_y
+    vw = max(560.0, (max(xs) - min(xs)) + pad_x * 2)
+    vh = max(280.0, (max(ys) - min(ys)) + pad_y * 2)
 
     parts = [
-        f'<svg class="pdf-svg" viewBox="0 0 {W} {H}" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Entity Relationship Graph">',
+        f'<svg class="pdf-svg" viewBox="{vx0:.1f} {vy0:.1f} {vw:.1f} {vh:.1f}" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Entity Relationship Graph">',
         '<defs>',
         '<marker id="arr-high" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#dc2626"/></marker>',
         '<marker id="arr-medium" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#d97706"/></marker>',
         '<marker id="arr-hard" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#7c3aed"/></marker>',
         '<marker id="arr-low" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#94a3b8"/></marker>',
         '</defs>',
-        f'<rect x="0" y="0" width="{W}" height="{H}" rx="8" fill="#f8fafc" stroke="#cbd5e1"/>',
+        f'<rect x="{vx0:.1f}" y="{vy0:.1f}" width="{vw:.1f}" height="{vh:.1f}" rx="10" fill="#f8fafc" stroke="#cbd5e1"/>',
     ]
 
-    for ci, hdr in enumerate(("Sources / External", "Key Entities & Accounts", "Hosts / Targets / Credentials")):
-        if cols[ci]:
-            parts.append(f'<text x="{col_xs[ci]}" y="22" text-anchor="middle" font-size="10" font-weight="700" '
-                         f'fill="#64748b" letter-spacing="0.6">{_e(hdr.upper())}</text>')
-
-    for idx_e, e in enumerate(edges):
+    # Bundle parallel edges between same unordered pair with gentle curve offsets
+    pair_cnt = {}
+    for e in edges:
+        pk = tuple(sorted((e["from"], e["to"])))
+        pair_cnt[pk] = pair_cnt.get(pk, 0) + 1
+    pair_seen = {}
+    for e in edges:
         x1, y1 = pos[e["from"]]
         x2, y2 = pos[e["to"]]
         dx, dy = x2 - x1, y2 - y1
         dist = max(1.0, math.hypot(dx, dy))
-        pad = 22.0
+        pad = 20.0
         sx, sy = x1 + (dx / dist) * pad, y1 + (dy / dist) * pad
         tx, ty = x2 - (dx / dist) * pad, y2 - (dy / dist) * pad
-        mx, my = (sx + tx) / 2, (sy + ty) / 2
-        if abs(dx) < 60:
-            curve_off = -34 if (idx_e % 2 == 0) else 34
-            cx, cy = mx + curve_off, my
-        else:
-            cx, cy = mx, my - 10
+        pk = tuple(sorted((e["from"], e["to"])))
+        idx_p = pair_seen.get(pk, 0)
+        pair_seen[pk] = idx_p + 1
+        tot_p = pair_cnt[pk]
+        off = (idx_p - (tot_p - 1) / 2.0) * 28.0 if tot_p > 1 else 0.0
+        nx, ny = -dy / dist, dx / dist
+        cx, cy = (sx + tx) / 2.0 + nx * off, (sy + ty) / 2.0 + ny * off
         sev = e["sev"]
         col = _SEV_COL.get(sev, "#94a3b8")
-        sw = 2.4 if sev in ("high", "hard") else (1.8 if sev == "medium" else 1.2)
+        sw = 2.6 if sev in ("high", "hard") else (1.8 if sev == "medium" else 1.2)
         dash = ' stroke-dasharray="5,3"' if sev == "low" else ""
-        mk = f' marker-end="url(#arr-{sev})"' if sev in ("high", "medium", "hard", "low") else ""
+        mk = f' marker-end="url(#arr-{sev})"'
         parts.append(f'<path d="M {sx:.1f} {sy:.1f} Q {cx:.1f} {cy:.1f} {tx:.1f} {ty:.1f}" '
                      f'fill="none" stroke="{col}" stroke-width="{sw}" opacity="0.88"{dash}{mk}/>')
         if e["label"] and sev in ("high", "hard", "medium"):
-            lx, ly = (sx + 2 * cx + tx) / 4, (sy + 2 * cy + ty) / 4
+            lx, ly = (sx + 2 * cx + tx) / 4.0, (sy + 2 * cy + ty) / 4.0
             lbl = _trunc(e["label"], 28)
             tw = min(155, max(44, len(lbl) * 5.2 + 10))
             parts.append(f'<rect x="{lx - tw/2:.1f}" y="{ly - 8:.1f}" width="{tw:.1f}" height="15" rx="3" '
-                         f'fill="#ffffff" stroke="{col}" stroke-width="0.7" opacity="0.95"/>')
+                         f'fill="#ffffff" stroke="{col}" stroke-width="0.7" opacity="0.96"/>')
             parts.append(f'<text x="{lx:.1f}" y="{ly + 2.5:.1f}" text-anchor="middle" font-size="8.5" '
                          f'font-weight="600" fill="{col}">{_e(lbl)}</text>')
 
-    for n in keep_list:
+    for n in nodes:
         x, y = pos[n["id"]]
         fill = _NODE_COL.get(n["typ"], "#475569")
-        r = 14 if n["is_key"] else 11
+        r = 15 if n["is_key"] else 11
         ring = _SEV_COL.get(n["sev"], fill) if n["sev"] in ("high", "medium") else "#ffffff"
+        if n["is_key"]:
+            parts.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="{r + 4}" fill="none" stroke="{fill}" stroke-width="1.2" opacity="0.45"/>')
         parts.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="{r}" fill="{fill}" stroke="{ring}" '
                      f'stroke-width="{2.5 if n["is_key"] else 1.8}"/>')
-        badge_txt = {"account": "U", "host": "H", "ip": "IP", "domain": "D", "cred": "K", "key": "★"}.get(n["typ"], "E")
+        badge_txt = {"account": "U", "host": "H", "ip": "IP", "domain": "D", "cred": "🔑", "key": "★", "source": "S"}.get(n["typ"], "E")
         parts.append(f'<text x="{x:.1f}" y="{y + 3.5:.1f}" text-anchor="middle" font-size="9" font-weight="700" '
                      f'fill="#ffffff">{badge_txt}</text>')
         lbl = _trunc(n["label"], 30)
-        parts.append(f'<text x="{x:.1f}" y="{y + r + 13:.1f}" text-anchor="middle" font-size="10" '
+        parts.append(f'<text x="{x:.1f}" y="{y + r + 14:.1f}" text-anchor="middle" font-size="10" '
                      f'font-weight="{"700" if n["is_key"] else "600"}" fill="#0f172a">{_e(lbl)}</text>')
 
     parts.append("</svg>")
@@ -560,7 +693,7 @@ def _sec_executive(snap, scrub):
     return "\n".join(out)
 
 
-def _sec_forest_to_trees(snap, marked_set, scrub):
+def _sec_forest_to_trees(snap, marked_set, scrub, graph_data):
     out = ['<section class="pdf-sec pdf-break" id="sec-forest">'
            '<h2>2. Forest to Trees: Topology, Timeline &amp; Activity Spikes</h2>']
 
@@ -575,9 +708,9 @@ def _sec_forest_to_trees(snap, marked_set, scrub):
         '</div></div>'
         '<div id="pdf-live-shot" class="pdf-live-shot" hidden>'
         '<img id="pdf-live-img" alt="Live Workspace Graph Snapshot">'
-        '<div class="pdf-caption">Captured directly from the active Workspace Maltego canvas.</div>'
+        '<div class="pdf-caption">Exact viewport captured directly from the active Workspace Maltego canvas.</div>'
         '</div>'
-        f'<div id="pdf-vec-graph">{_render_graph_svg(snap, scrub)}</div>'
+        f'<div id="pdf-vec-graph">{_render_graph_svg(graph_data)}</div>'
         '</div>'
     )
 
@@ -1267,35 +1400,161 @@ PDF_JS = """(function(){
       });
     });
   }
+  // Reproduce the exact Workspace graph arrangement (using saved voyager-ws-pos-v3-<slug> coordinates!)
+  // in razor-sharp Vector SVG (Light or Dark theme), plus optional toggle to exact Live Canvas PNG screenshot
   var shotBtn = document.getElementById('pdf-toggle-shot');
   var liveBox = document.getElementById('pdf-live-shot');
   var liveImg = document.getElementById('pdf-live-img');
   var vecBox = document.getElementById('pdf-vec-graph');
+  var gData = null;
+  try { gData = JSON.parse(document.getElementById('pdf-graph-data').textContent || 'null'); } catch (e) {}
+
+  function renderSyncedVectorGraph(dark) {
+    if (!vecBox || !gData || !gData.nodes || !gData.nodes.length) return;
+    var saved = null;
+    if (meta.slug) {
+      try {
+        var rawPos = localStorage.getItem('voyager-ws-pos-v3-' + meta.slug);
+        if (rawPos) saved = JSON.parse(rawPos);
+      } catch (e) {}
+    }
+    var matched = 0;
+    var pos = {};
+    if (saved) {
+      gData.nodes.forEach(function(n){
+        var p = saved[n.id];
+        if (p && typeof p.x === 'number' && typeof p.y === 'number') {
+          pos[n.id] = { x: p.x, y: p.y };
+          matched++;
+        }
+      });
+    }
+    var useSaved = matched >= Math.max(1, Math.floor(gData.nodes.length * 0.5));
+    if (!useSaved) {
+      pos = {};
+      gData.nodes.forEach(function(n){ pos[n.id] = { x: Number(n.x || 0), y: Number(n.y || 0) }; });
+    } else {
+      var cx0 = 0, cy0 = 0, cnt0 = 0;
+      Object.keys(pos).forEach(function(k){ cx0 += pos[k].x; cy0 += pos[k].y; cnt0++; });
+      cx0 = cnt0 ? cx0 / cnt0 : 0; cy0 = cnt0 ? cy0 / cnt0 : 0;
+      var miss = 0;
+      gData.nodes.forEach(function(n){
+        if (!pos[n.id]) {
+          var ang = miss * 1.1;
+          pos[n.id] = { x: cx0 + 130 * Math.cos(ang), y: cy0 + 130 * Math.sin(ang) };
+          miss++;
+        }
+      });
+    }
+    var minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+    gData.nodes.forEach(function(n){
+      var p = pos[n.id];
+      if (p.x < minX) minX = p.x; if (p.x > maxX) maxX = p.x;
+      if (p.y < minY) minY = p.y; if (p.y > maxY) maxY = p.y;
+    });
+    var padX = 110, padY = 64;
+    var vx0 = minX - padX, vy0 = minY - padY;
+    var vw = Math.max(540, (maxX - minX) + padX * 2), vh = Math.max(280, (maxY - minY) + padY * 2);
+    var NS = 'http://www.w3.org/2000/svg';
+    var mk = function(tag, attrs, txt) {
+      var el = document.createElementNS(NS, tag);
+      if (attrs) Object.keys(attrs).forEach(function(k){ el.setAttribute(k, String(attrs[k])); });
+      if (txt !== undefined && txt !== null) el.textContent = String(txt);
+      return el;
+    };
+    var bg = dark ? '#0b0e17' : '#f8fafc';
+    var brd = dark ? '#1e293b' : '#cbd5e1';
+    var txtCol = dark ? '#e2e8f0' : '#0f172a';
+    var pillBg = dark ? '#111524' : '#ffffff';
+    var sevCol = { high: '#dc2626', medium: '#d97706', hard: '#8b5cf6', low: dark ? '#64748b' : '#94a3b8' };
+    var nodeCol = { key: '#0284c7', account: '#db2777', host: '#0f766e', ip: '#2563eb', domain: '#4f46e5', url: '#7c3aed', cred: '#9333ea', source: '#475569', other: '#64748b' };
+    var svg = mk('svg', { 'class': 'pdf-svg', viewBox: vx0.toFixed(1) + ' ' + vy0.toFixed(1) + ' ' + vw.toFixed(1) + ' ' + vh.toFixed(1), role: 'img' });
+    var defs = mk('defs');
+    Object.keys(sevCol).forEach(function(k){
+      var m = mk('marker', { id: 'sarr-' + k, viewBox: '0 0 10 10', refX: 10, refY: 5, markerWidth: 6, markerHeight: 6, orient: 'auto-start-reverse' });
+      m.appendChild(mk('path', { d: 'M 0 1 L 10 5 L 0 9 z', fill: sevCol[k] }));
+      defs.appendChild(m);
+    });
+    svg.appendChild(defs);
+    svg.appendChild(mk('rect', { x: vx0.toFixed(1), y: vy0.toFixed(1), width: vw.toFixed(1), height: vh.toFixed(1), rx: 10, fill: bg, stroke: brd }));
+    var pairCnt = {}, pairSeen = {};
+    (gData.edges || []).forEach(function(e){
+      var pk = e.from < e.to ? (e.from + '|' + e.to) : (e.to + '|' + e.from);
+      pairCnt[pk] = (pairCnt[pk] || 0) + 1;
+    });
+    (gData.edges || []).forEach(function(e){
+      var p1 = pos[e.from], p2 = pos[e.to];
+      if (!p1 || !p2) return;
+      var dx = p2.x - p1.x, dy = p2.y - p1.y, d = Math.max(1, Math.hypot(dx, dy));
+      var pad = 20, sx = p1.x + (dx / d) * pad, sy = p1.y + (dy / d) * pad, tx = p2.x - (dx / d) * pad, ty = p2.y - (dy / d) * pad;
+      var pk = e.from < e.to ? (e.from + '|' + e.to) : (e.to + '|' + e.from);
+      var idxP = pairSeen[pk] || 0; pairSeen[pk] = idxP + 1;
+      var totP = pairCnt[pk] || 1;
+      var off = totP > 1 ? (idxP - (totP - 1) / 2) * 28 : 0;
+      var cx = (sx + tx) / 2 + (-dy / d) * off, cy = (sy + ty) / 2 + (dx / d) * off;
+      var sev = e.sev || 'low', col = sevCol[sev] || sevCol.low;
+      var attrs = { d: 'M ' + sx.toFixed(1) + ' ' + sy.toFixed(1) + ' Q ' + cx.toFixed(1) + ' ' + cy.toFixed(1) + ' ' + tx.toFixed(1) + ' ' + ty.toFixed(1),
+                    fill: 'none', stroke: col, 'stroke-width': (sev === 'high' || sev === 'hard') ? 2.6 : (sev === 'medium' ? 1.8 : 1.2),
+                    opacity: 0.9, 'marker-end': 'url(#sarr-' + sev + ')' };
+      if (sev === 'low') attrs['stroke-dasharray'] = '5,3';
+      svg.appendChild(mk('path', attrs));
+      if (e.label && (sev === 'high' || sev === 'hard' || sev === 'medium')) {
+        var lx = (sx + 2 * cx + tx) / 4, ly = (sy + 2 * cy + ty) / 4;
+        var lbl = e.label.length > 28 ? e.label.slice(0, 27) + '…' : e.label;
+        var tw = Math.min(155, Math.max(44, lbl.length * 5.2 + 10));
+        svg.appendChild(mk('rect', { x: (lx - tw / 2).toFixed(1), y: (ly - 8).toFixed(1), width: tw.toFixed(1), height: 15, rx: 3, fill: pillBg, stroke: col, 'stroke-width': 0.8, opacity: 0.95 }));
+        svg.appendChild(mk('text', { x: lx.toFixed(1), y: (ly + 2.5).toFixed(1), 'text-anchor': 'middle', 'font-size': 8.5, 'font-weight': 600, fill: col }, lbl));
+      }
+    });
+    var glyphs = { account: 'U', host: 'H', ip: 'IP', domain: 'D', cred: '🔑', key: '★', source: 'S' };
+    gData.nodes.forEach(function(n){
+      var p = pos[n.id], fill = nodeCol[n.typ] || '#475569', r = n.is_key ? 15 : 11;
+      var ring = (n.sev === 'high' || n.sev === 'medium') ? sevCol[n.sev] : (dark ? '#0b0e17' : '#ffffff');
+      if (n.is_key) svg.appendChild(mk('circle', { cx: p.x.toFixed(1), cy: p.y.toFixed(1), r: r + 4, fill: 'none', stroke: fill, 'stroke-width': 1.2, opacity: 0.5 }));
+      svg.appendChild(mk('circle', { cx: p.x.toFixed(1), cy: p.y.toFixed(1), r: r, fill: fill, stroke: ring, 'stroke-width': n.is_key ? 2.5 : 1.8 }));
+      svg.appendChild(mk('text', { x: p.x.toFixed(1), y: (p.y + 3.5).toFixed(1), 'text-anchor': 'middle', 'font-size': 9, 'font-weight': 700, fill: '#ffffff' }, glyphs[n.typ] || 'E'));
+      var lbl = n.label.length > 30 ? n.label.slice(0, 29) + '…' : n.label;
+      svg.appendChild(mk('text', { x: p.x.toFixed(1), y: (p.y + r + 14).toFixed(1), 'text-anchor': 'middle', 'font-size': 10, 'font-weight': n.is_key ? 700 : 600, fill: txtCol }, lbl));
+    });
+    while (vecBox.firstChild) vecBox.removeChild(vecBox.firstChild);
+    vecBox.appendChild(svg);
+  }
+
+  // Default to synced Vector SVG matching exact Workspace layout (Light theme for crisp white-paper PDFs)
+  renderSyncedVectorGraph(false);
+
+  var hasLiveShot = false;
   if (meta.slug && liveBox && liveImg && vecBox) {
     try {
       var key = 'voyager-pdf-snap-' + meta.slug;
       var raw = localStorage.getItem(key);
       if (raw) {
         var obj = JSON.parse(raw);
-        if (obj && obj.img && obj.img.indexOf('data:image/png;base64,') === 0 && (Date.now() - (obj.at || 0)) < 120000) {
+        if (obj && obj.img && obj.img.indexOf('data:image/png;base64,') === 0 && (Date.now() - (obj.at || 0)) < 300000) {
           liveImg.src = obj.img;
-          if (shotBtn) {
-            shotBtn.hidden = false;
-            var useLive = true;
-            liveBox.hidden = false;
-            vecBox.hidden = true;
-            shotBtn.textContent = 'Graph: Live Canvas (Switch to Vector)';
-            shotBtn.addEventListener('click', function(){
-              useLive = !useLive;
-              liveBox.hidden = !useLive;
-              vecBox.hidden = useLive;
-              shotBtn.textContent = useLive ? 'Graph: Live Canvas (Switch to Vector)' : 'Graph: Vector SVG (Switch to Live Canvas)';
-            });
-          }
+          hasLiveShot = true;
         }
-        localStorage.removeItem(key);
       }
     } catch (e) {}
+  }
+  if (shotBtn && vecBox) {
+    var modes = hasLiveShot ? ['vec-light', 'vec-dark', 'live'] : ['vec-light', 'vec-dark'];
+    var modeIdx = 0;
+    var modeLbl = { 'vec-light': 'Graph: Vector Light', 'vec-dark': 'Graph: Vector Dark', 'live': 'Graph: Live Canvas PNG' };
+    shotBtn.hidden = false;
+    shotBtn.textContent = modeLbl[modes[0]];
+    shotBtn.addEventListener('click', function(){
+      modeIdx = (modeIdx + 1) % modes.length;
+      var m = modes[modeIdx];
+      shotBtn.textContent = modeLbl[m];
+      if (m === 'live' && liveBox) {
+        liveBox.hidden = false; vecBox.hidden = true;
+      } else {
+        if (liveBox) liveBox.hidden = true;
+        vecBox.hidden = false;
+        renderSyncedVectorGraph(m === 'vec-dark');
+      }
+    });
   }
 })();"""
 
@@ -1319,9 +1578,10 @@ def render_pdf_report(title, snap, creds=None, marked=None, slug="", report_vers
         '</div></div>'
     )
 
+    graph_data = _build_pdf_graph_data(snap, scrub)
     sec_cover = _sec_cover(title, snap, marked_list, scrub)
     sec_exec = _sec_executive(snap, scrub)
-    sec_forest, n_spikes = _sec_forest_to_trees(snap, marked_set, scrub)
+    sec_forest, n_spikes = _sec_forest_to_trees(snap, marked_set, scrub, graph_data)
     sec_chain, n_sig, n_base = _sec_attack_chain(snap, marked_set, scrub)
     sec_creds, (n_pw, n_tok, n_oth) = _sec_credentials(creds)
     sec_logons, n_accts = _sec_logons_and_activity(snap)
@@ -1377,6 +1637,7 @@ def render_pdf_report(title, snap, creds=None, marked=None, slug="", report_vers
 
     meta_json = json_for_script({"slug": slug, "title": str(title)})
     marks_json = json_for_script(marked_list)
+    graph_json = json_for_script(graph_data)
     return "\n".join([
         "<!DOCTYPE html>",
         '<html lang="en"><head><meta charset="utf-8">',
@@ -1390,6 +1651,7 @@ def render_pdf_report(title, snap, creds=None, marked=None, slug="", report_vers
         "\n".join(s for s in sections if s),
         "</main>",
         f'<script type="application/json" id="pdf-meta">{meta_json}</script>',
+        f'<script type="application/json" id="pdf-graph-data">{graph_json}</script>',
         f'<script type="application/json" id="ws-marks">{marks_json}</script>',
         f"<script>{PDF_JS}</script>",
         "</body></html>",

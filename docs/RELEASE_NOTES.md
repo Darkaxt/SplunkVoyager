@@ -1,5 +1,15 @@
 # Release notes
 
+## Release 18.20 (2026-12-13): Eliminate all `K##` references from Web & PDF graphs and sync PDF graph 1-to-1 with the Web Maltego graph
+
+- **Eliminated `K##` references from BOTH the Web and PDF graphs permanently:**
+  - `workspace.py` (`_is_k_placeholder()`, `_build_relations()`, `snapshot()`) and `workspace.js` (`buildGraph()`) now block any unresolved `"password of X (K##)"`, `"password K##"`, or bare `K##` placeholder from entering graph keys, entities, or relation labels.
+  - `pdf_report.py` (`_make_scrubber()`, `_build_pdf_graph_data()`) no longer emits `K# · password (...)` on the graph or before `<h2>Credentials found</h2>` (using clean `password (<account>)` labels when scrubbing clear secrets before Section 4; `K##` stays strictly in the `Credentials found` table's `Ref` column).
+- **Replaced the PDF's old 3-column static SVG with the exact Web Maltego Force-Directed graph:**
+  - `pdf_report.py` now constructs the exact same nodes/edges/IDs (`key:`, `ent:`, `src:`) as `workspace.js:buildGraph()` and lays them out with the same component-aware **Force-Directed** algorithm (`_layout_force_py`), AND syncs directly with the user's saved Web node positions (`voyager-ws-pos-v3-<slug>`) when opened in the browser (persisted automatically on **PDF Report** click in `workspace.js`).
+  - Added a 1-click **`Graph: Vector Light / Vector Dark / Live Canvas PNG`** cycle button in the PDF print toolbar (keeping the live canvas capture available across refreshes).
+  - Bumped `REPORT_VERSION = 35`.
+
 ## Release 18.19 (2026-12-13): Fix auditd multi-line `EXECVE` command rebuilding (no `SYSCALL.ARGV` pointers / no `PROCTITLE` truncation) & direct Command ↔ Suricata Alert correlation
 
 - **Fixed auditd/auditd command rebuilding across `unix.py`, `workspace.py`, `workspace.js`, and `pdf_report.py` (issue #1):**
