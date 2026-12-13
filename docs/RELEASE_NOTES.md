@@ -1,5 +1,12 @@
 # Release notes
 
+## Release 18.26 (2026-12-13): Highlight full path to the Main Entity on node click
+
+- **Clicked Node → Main Entity Path Highlighting (`app/static/js/workspace.js`):**
+  - Clicking any node on the Maltego canvas now automatically highlights **both the clicked node and its full path back to the Main Entity / Anchor** (keeping the anchor, every intermediate node, and every connecting link bright while unrelated nodes fade out).
+  - Prefers the **time-consistent forward compromise chain** (drawn with glowing rose/amber numbered step arrows `1, 2, ...` and `⛓ XX% · Nh` pill); if no forward-in-time path exists, displays the shortest structural path in dashed cyan (`↔ Nh · out of order`) so the analyst sees both *how* the node connects and whether the timing is causal.
+  - Added a clickable **`Path from Main Entity (<anchor>)`** hop-by-hop section inside the Right Node Inspector.
+
 ## Release 18.25 (2026-12-13): Two-way Compromise ↔ Chain reconciliation (eliminates `Likely Compromise` + `Out of time order`/`Weak` conflicts) & overlap-aware time windows
 
 - **Eliminated conflicting `Likely Compromise` + `Out of time order` / `Weak` badges (`workspace.py`, `workspace.js`, `pdf_report.py`):**

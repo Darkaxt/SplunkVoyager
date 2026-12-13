@@ -1862,18 +1862,139 @@
     return null;
   }
 
-  function drawCompromiseChains(ctx, vis) {
-    if (!S.showCompromiseChains) return;
+  function findPathToMainAnchor(nodeId) {
+    const tgtN = S.nodeMap.get(nodeId);
+    if (!tgtN) return null;
     const chains = getActiveChains();
-    if (!chains || !chains.anchor) return;
-    const reached = (chains.paths || []).filter((p) => p.pct > 0 && Array.isArray(p.hops) && p.hops.length > 0);
-    const activePaths = S.selectedChainTarget
-      ? reached.filter((p) => p.target_id === S.selectedChainTarget || p.target.toLowerCase() === String(S.selectedChainTarget).toLowerCase())
-      : reached.filter((p) => p.pct >= 35).slice(0, 8);
+    let anchor = chains && chains.anchor ? chains.anchor : null;
+    if (!anchor) {
+      const kNode = S.nodes.find((n) => n.layer === "key" && n.kind !== "cred") || S.nodes[0];
+      if (kNode) anchor = { id: kNode.id, label: kNode.label, typ: kNode.kind, t0: kNode.t0 };
+    }
+    if (!anchor) return null;
+    const ancRes = resolveChainNodePos(anchor.id, anchor.label);
+    const ancId = ancRes ? ancRes.id : anchor.id;
+    const ancNode = (ancRes && ancRes.n) || S.nodeMap.get(ancId);
+    if (nodeId === ancId || String(tgtN.label || "").toLowerCase() === String(anchor.label || "").toLowerCase()) {
+      return { anchor: { ...anchor, id: ancId }, kind: "anchor", pct: 100, hop_count: 0, hops: [], label: "Main Anchor" };
+    }
+
+    // 1. Check precomputed time-consistent compromise chains first
+    const tLow = String(tgtN.label || "").toLowerCase();
+    const hit = ((chains && chains.paths) || []).find(
+      (p) => (p.target_id === nodeId || String(p.target || "").toLowerCase() === tLow) && p.pct > 0 && Array.isArray(p.hops) && p.hops.length > 0
+    );
+    if (hit) {
+      return {
+        anchor: { ...anchor, id: ancId }, kind: "chain", pct: hit.pct, hop_count: hit.hop_count,
+        hops: hit.hops, label: hit.likelihood_label || (hit.pct + "% · " + hit.hop_count + "h"),
+        target_id: nodeId, target: tgtN.label,
+      };
+    }
+
+    // 2. Compute path on the active graph (S.edges): prefer forward time-consistent path, else shortest BFS structural path
+    const adj = new Map();
+    for (const n of S.nodes) adj.set(n.id, []);
+    for (const e of S.edges) {
+      if (!adj.has(e.from) || !adj.has(e.to) || e.from === e.to) continue;
+      const et0 = (e.t0 !== null && e.t0 !== undefined) ? Number(e.t0) : null;
+      const et1 = (e.t1 !== null && e.t1 !== undefined) ? Math.max(et0 ?? Number(e.t1), Number(e.t1)) : et0;
+      const w = (e.hard || e.cat === "user_cred") ? 0.95 : (e.sev === "high" ? 0.85 : (e.sev === "medium" ? 0.68 : 0.45));
+      adj.get(e.from).push({ to: e.to, edgeId: e.id, label: e.label || e.cat || "linked", weight: w, t0: et0, t1: et1, episodes: e.episodes || [] });
+      adj.get(e.to).push({ to: e.from, edgeId: e.id, label: e.label || e.cat || "linked", weight: w, t0: et0, t1: et1, episodes: e.episodes || [] });
+    }
+    if (!adj.has(ancId) || !adj.has(nodeId)) return null;
+
+    // 2a. Time-consistent forward search (up to 6 hops)
+    const SKEW = 300;
+    const ancT0 = (anchor.t0 !== null && anchor.t0 !== undefined) ? Number(anchor.t0) : ((ancNode && ancNode.t0 !== null && ancNode.t0 !== undefined) ? Number(ancNode.t0) : null);
+    const pq = [{ s: 1.0, hops: 0, tMin: ancT0, tMax: ancT0, u: ancId, path: [] }];
+    const bestS = new Map([[ancId, 1.0]]);
+    let bestHit = null;
+    while (pq.length) {
+      pq.sort((a, b) => b.s - a.s || a.hops - b.hops);
+      const cur = pq.shift();
+      if (cur.u === nodeId) { bestHit = cur; break; }
+      if (cur.hops >= 6) continue;
+      const seen = new Set([ancId, ...cur.path.map((h) => h.to_id)]);
+      for (const e of (adj.get(cur.u) || [])) {
+        if (seen.has(e.to)) continue;
+        if (cur.tMin !== null && e.t1 !== null && e.t1 < cur.tMin - SKEW) continue;
+        const nextTMin = e.t0 === null ? cur.tMin : (cur.tMin !== null ? Math.max(cur.tMin, e.t0) : e.t0);
+        const nextTMax = e.t0 === null ? cur.tMax : Math.max(nextTMin, e.t1 !== null ? e.t1 : e.t0);
+        const nextS = Math.round(cur.s * e.weight * (cur.hops === 0 ? 1.0 : 0.88) * 1000) / 1000;
+        if (bestS.has(e.to) && bestS.get(e.to) >= nextS) continue;
+        bestS.set(e.to, nextS);
+        const un = S.nodeMap.get(cur.u), vn = S.nodeMap.get(e.to);
+        pq.push({
+          s: nextS, hops: cur.hops + 1, tMin: nextTMin, tMax: nextTMax, u: e.to,
+          path: [...cur.path, {
+            from_id: cur.u, from: un ? un.label : cur.u, to_id: e.to, to: vn ? vn.label : e.to,
+            label: e.label, weight: e.weight, t0: e.t0, t1: e.t1, episodes: e.episodes, edgeId: e.edgeId,
+          }],
+        });
+      }
+    }
+    if (bestHit && bestHit.path.length) {
+      const pct = Math.round(Math.min(0.99, bestHit.s) * 100);
+      return {
+        anchor: { ...anchor, id: ancId }, kind: "chain", pct, hop_count: bestHit.path.length,
+        hops: bestHit.path, label: pct + "% · " + bestHit.path.length + " hop" + (bestHit.path.length === 1 ? "" : "s"),
+        target_id: nodeId, target: tgtN.label,
+      };
+    }
+
+    // 2b. Shortest undirected BFS path (structural / out-of-time-order connection to Main Anchor)
+    const seenB = new Set([ancId]);
+    const qB = [{ u: ancId, path: [] }];
+    while (qB.length) {
+      const cur = qB.shift();
+      if (cur.u === nodeId && cur.path.length) {
+        const hasTimes = ancT0 !== null && cur.path.some((h) => h.t1 !== null);
+        return {
+          anchor: { ...anchor, id: ancId }, kind: "structural", pct: 0, hop_count: cur.path.length,
+          hops: cur.path, outOfTimeOrder: hasTimes,
+          label: cur.path.length + " hop" + (cur.path.length === 1 ? "" : "s") + (hasTimes ? " · out of time order" : ""),
+          target_id: nodeId, target: tgtN.label,
+        };
+      }
+      if (cur.path.length >= 6) continue;
+      for (const e of (adj.get(cur.u) || [])) {
+        if (seenB.has(e.to)) continue;
+        seenB.add(e.to);
+        const un = S.nodeMap.get(cur.u), vn = S.nodeMap.get(e.to);
+        qB.push({
+          u: e.to,
+          path: [...cur.path, {
+            from_id: cur.u, from: un ? un.label : cur.u, to_id: e.to, to: vn ? vn.label : e.to,
+            label: e.label, weight: e.weight, t0: e.t0, t1: e.t1, episodes: e.episodes, edgeId: e.edgeId,
+          }],
+        });
+      }
+    }
+    return { anchor: { ...anchor, id: ancId }, kind: "unlinked", pct: 0, hop_count: 0, hops: [], label: "No path from " + anchor.label };
+  }
+
+  function drawCompromiseChains(ctx, vis, selPath) {
+    const hasSelPath = Boolean(selPath && selPath.hops && selPath.hops.length);
+    if (!S.showCompromiseChains && !hasSelPath) return;
+    const chains = getActiveChains();
+    const anchor = (selPath && selPath.anchor) || (chains && chains.anchor);
+    if (!anchor) return;
+
+    let activePaths = [];
+    if (hasSelPath) {
+      activePaths = [selPath];
+    } else if (S.showCompromiseChains && chains) {
+      const reached = (chains.paths || []).filter((p) => p.pct > 0 && Array.isArray(p.hops) && p.hops.length > 0);
+      activePaths = S.selectedChainTarget
+        ? reached.filter((p) => p.target_id === S.selectedChainTarget || p.target.toLowerCase() === String(S.selectedChainTarget).toLowerCase())
+        : reached.filter((p) => p.pct >= 35).slice(0, 8);
+    }
     if (!activePaths.length && !S.selectedChainTarget) return;
 
     ctx.save();
-    const anc = resolveChainNodePos(chains.anchor.id, chains.anchor.label);
+    const anc = resolveChainNodePos(anchor.id, anchor.label);
     if (anc && vis.has(anc.id)) {
       const sp = worldToScreen(anc.p.x, anc.p.y);
       const r = Math.max(8, (anc.n ? anc.n.r : 16) * S.cam.z) + 9;
@@ -1902,9 +2023,10 @@
 
     const drawnHops = new Set();
     for (const p of activePaths) {
-      const isHi = p.pct >= 65;
-      const col = isHi ? "#f43f5e" : "#f59e0b";
-      const glow = isHi ? "rgba(244, 63, 94, 0.34)" : "rgba(245, 158, 11, 0.28)";
+      const isStruct = p.kind === "structural";
+      const isHi = !isStruct && (p.pct || 0) >= 65;
+      const col = isStruct ? "#38bdf8" : (isHi ? "#f43f5e" : "#f59e0b");
+      const glow = isStruct ? "rgba(56, 189, 248, 0.34)" : (isHi ? "rgba(244, 63, 94, 0.36)" : "rgba(245, 158, 11, 0.30)");
       p.hops.forEach((h, idx) => {
         const u = resolveChainNodePos(h.from_id, h.from);
         const v = resolveChainNodePos(h.to_id, h.to);
@@ -1926,11 +2048,11 @@
 
         ctx.beginPath();
         ctx.moveTo(sx, sy); ctx.quadraticCurveTo(cx, cy, ex, ey);
-        ctx.strokeStyle = glow; ctx.lineWidth = 7; ctx.setLineDash([]); ctx.stroke();
+        ctx.strokeStyle = glow; ctx.lineWidth = hasSelPath ? 8 : 7; ctx.setLineDash([]); ctx.stroke();
 
         ctx.beginPath();
         ctx.moveTo(sx, sy); ctx.quadraticCurveTo(cx, cy, ex, ey);
-        ctx.strokeStyle = col; ctx.lineWidth = 2.6; ctx.setLineDash([7, 4]); ctx.stroke();
+        ctx.strokeStyle = col; ctx.lineWidth = hasSelPath ? 3.0 : 2.6; ctx.setLineDash([7, 4]); ctx.stroke();
         ctx.setLineDash([]);
 
         const ang = Math.atan2(ey - cy, ex - cx);
@@ -1959,11 +2081,13 @@
       if (tgt && vis.has(tgt.id)) {
         const sp = worldToScreen(tgt.p.x, tgt.p.y);
         const r = Math.max(7, (tgt.n ? tgt.n.r : 14) * S.cam.z);
-        const pill = "⛓ " + p.pct + "% · " + p.hop_count + "h";
+        const pill = isStruct
+          ? ("↔ " + p.hop_count + "h" + (p.outOfTimeOrder ? " · out of order" : ""))
+          : ("⛓ " + p.pct + "% · " + p.hop_count + "h");
         ctx.font = "700 9.5px ui-monospace, SFMono-Regular, Menlo, monospace";
         const tw = ctx.measureText(pill).width + 10;
         const bx = sp.x - tw / 2, by = sp.y - r - 20;
-        ctx.fillStyle = isHi ? "rgba(136, 19, 55, 0.94)" : "rgba(120, 53, 15, 0.94)";
+        ctx.fillStyle = isStruct ? "rgba(12, 74, 110, 0.94)" : (isHi ? "rgba(136, 19, 55, 0.94)" : "rgba(120, 53, 15, 0.94)");
         ctx.strokeStyle = col;
         ctx.lineWidth = 1.1;
         ctx.beginPath();
@@ -2009,9 +2133,10 @@
     const hasEdgeSel = Boolean(S.selectedEdgeId || S.selectedEpId);
     const selHighlight = (S.selected.size > 0 || hasEdgeSel) && S.fadeUnselected;
 
-    // Determine highlighted nodes & edges
+    // Determine highlighted nodes & edges (including full path back to the Main Anchor when a node is clicked!)
     const hlNodes = new Set(S.selected);
     const hlEdges = new Set();
+    const selPath = (S.primaryId && S.selected.size === 1) ? findPathToMainAnchor(S.primaryId) : null;
     if (S.selected.size > 0) {
       for (const e of visEdges) {
         if (S.selected.has(e.from) || S.selected.has(e.to)) {
@@ -2019,6 +2144,22 @@
           hlNodes.add(e.from);
           hlNodes.add(e.to);
         }
+      }
+    }
+    if (selPath && selPath.hops && selPath.hops.length) {
+      const hopPairs = new Set();
+      for (const h of selPath.hops) {
+        const u = resolveChainNodePos(h.from_id, h.from);
+        const v = resolveChainNodePos(h.to_id, h.to);
+        if (u) hlNodes.add(u.id);
+        if (v) hlNodes.add(v.id);
+        if (u && v) {
+          hopPairs.add(u.id + "|" + v.id);
+          hopPairs.add(v.id + "|" + u.id);
+        }
+      }
+      for (const e of visEdges) {
+        if (hopPairs.has(e.from + "|" + e.to)) hlEdges.add(e.id);
       }
     }
     if (S.selectedEdgeId) {
@@ -2155,8 +2296,8 @@
     ctx.restore();
     S.renderedEdges = rendered;
 
-    // 1b. Draw Time-Consistent Compromise Chain Overlay (Main Anchor -> Reached Compromised Targets)
-    drawCompromiseChains(ctx, vis);
+    // 1b. Draw Time-Consistent Compromise Chain Overlay (or Selected Node -> Main Anchor Path!)
+    drawCompromiseChains(ctx, vis, selPath);
 
     // 2. Draw Concrete Entity Nodes + Record Node Boxes so Labels Never Cover Nodes
     let hoveredNode = null;
@@ -3399,6 +3540,29 @@
       addKv(kv, "Sources", (n.data.sources || []).join(", ") || "—");
     }
     body.appendChild(kv);
+
+    // Path from Main Entity / Anchor (highlighted live on the graph when this node is selected)
+    const nodePath = findPathToMainAnchor(n.id);
+    if (nodePath && nodePath.anchor && nodePath.kind !== "anchor") {
+      body.appendChild(el("div", { class: "ins-sec", text: "Path from Main Entity (" + nodePath.anchor.label + ")" }));
+      const pBadge = nodePath.kind === "chain"
+        ? el("span", { class: "badge " + (nodePath.pct >= 65 ? "b-high" : (nodePath.pct >= 35 ? "b-medium" : "b-low")), text: "⛓ " + nodePath.label })
+        : (nodePath.kind === "structural"
+          ? el("span", { class: "badge b-leak", text: "↔ " + nodePath.label })
+          : el("span", { class: "badge b-low", text: nodePath.label }));
+      body.appendChild(el("div", { style: { marginBottom: "6px" } }, pBadge));
+      if (nodePath.hops && nodePath.hops.length) {
+        nodePath.hops.forEach((h, idx) => {
+          const nextNode = resolveChainNodePos(h.to_id, h.to);
+          body.appendChild(el("div", {
+            class: "ins-conn",
+            onclick: () => { if (nextNode) { selectNode(nextNode.id, false); panToNode(nextNode.id); } },
+          },
+            el("div", { class: "ins-conn-rel", text: (idx + 1) + ". " + h.label + (h.t0 ? (" · " + utc(h.t0).slice(5, 16)) : "") }),
+            el("div", { class: "ins-conn-tgt", text: h.from + " → " + h.to })));
+        });
+      }
+    }
 
     // Logon & Cross-Log Access Profile when inspecting an account node
     const acctProfs = (snap.logons && Array.isArray(snap.logons.accounts)) ? snap.logons.accounts : [];
