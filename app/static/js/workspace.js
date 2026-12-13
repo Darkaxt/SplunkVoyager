@@ -132,30 +132,67 @@
       const isAudit = (obj && (obj.SYSCALL || obj.EXECVE || obj.PROCTITLE || obj.CWD)) ||
         (!obj && (blob.includes('"SYSCALL"') || blob.includes('"EXECVE"') || blob.includes('"PROCTITLE"')));
       if (isAudit) {
-        const sc = (obj && typeof obj.SYSCALL === "object" && obj.SYSCALL) || {};
-        const ex = (obj && typeof obj.EXECVE === "object" && obj.EXECVE) || {};
-        const pt = (obj && typeof obj.PROCTITLE === "object" && obj.PROCTITLE) || {};
-        const cw = (obj && typeof obj.CWD === "object" && obj.CWD) || {};
+        const unwrapDict = (v) => (v && typeof v === "object" && !Array.isArray(v)) ? v : (Array.isArray(v) && v[0] && typeof v[0] === "object" ? v[0] : {});
+        const fmtArgv = (arr) => arr.filter((x) => x !== null && x !== undefined).map((x) => {
+          const t = decodeAuditHex(x);
+          return /\s/.test(t) && !/^["'].*["']$/.test(t) ? ('"' + t.replace(/"/g, '\\"') + '"') : t;
+        }).filter(Boolean).join(" ");
+        const extractAuditCmd = (rec) => {
+          if (!rec) return "";
+          if (typeof rec === "string") return decodeAuditHex(rec);
+          if (Array.isArray(rec)) {
+            if (rec.length && rec.every((x) => typeof x === "string" || typeof x === "number")) return fmtArgv(rec);
+            for (const it of rec) { const g = extractAuditCmd(it); if (g) return g; }
+            return "";
+          }
+          if (typeof rec !== "object") return "";
+          for (const k of ["ARGV", "argv", "args", "ARGS"]) {
+            if (Array.isArray(rec[k]) && rec[k].length) { const g = fmtArgv(rec[k]); if (g) return g; }
+            else if (typeof rec[k] === "string" && rec[k].trim()) return decodeAuditHex(rec[k]);
+          }
+          for (const k of ["ARGV_STR", "argv_str", "cmdline", "CMDLINE", "proctitle", "PROCTITLE", "command", "cmd"]) {
+            if (typeof rec[k] === "string" && rec[k].trim()) return decodeAuditHex(rec[k]);
+          }
+          const aKeys = Object.keys(rec).filter((k) => /^a\d+(?:\[\d+\])?$/.test(k));
+          if (aKeys.length) {
+            const byA = new Map();
+            aKeys.sort((a, b) => {
+              const ma = /^a(\d+)(?:\[(\d+)\])?$/.exec(a), mb = /^a(\d+)(?:\[(\d+)\])?$/.exec(b);
+              return (Number(ma[1]) - Number(mb[1])) || (Number(ma[2] || 0) - Number(mb[2] || 0));
+            });
+            for (const k of aKeys) {
+              const idxA = Number(/^a(\d+)/.exec(k)[1]);
+              byA.set(idxA, (byA.get(idxA) || "") + decodeAuditHex(rec[k]));
+            }
+            return fmtArgv([...byA.entries()].sort((x, y) => x[0] - y[0]).map((x) => x[1]));
+          }
+          return "";
+        };
+        const sc = unwrapDict(obj && obj.SYSCALL);
+        const cw = unwrapDict(obj && obj.CWD);
         const grabJson = (k) => { const m = new RegExp('"' + k + '"\\s*:\\s*"?([^",}\\]]+)"?').exec(blob); return m ? m[1].trim() : ""; };
         const scNum = String(sc.syscall ?? grabJson("syscall") ?? "");
         const scName = LINUX_SYSCALLS[scNum] || (scNum ? "syscall " + scNum : "syscall");
         const exe = String(sc.exe || grabJson("exe") || "").replace(/^["']|["']$/g, "");
         const comm = String(sc.comm || grabJson("comm") || "").replace(/^["']|["']$/g, "");
-        let cmd = "";
-        if (ex.cmdline) cmd = decodeAuditHex(ex.cmdline);
-        else if (Array.isArray(ex.args) && ex.args.length) cmd = ex.args.map(decodeAuditHex).join(" ");
-        else {
-          const aKeys = Object.keys(ex).filter((k) => /^a\d+$/.test(k)).sort((a, b) => Number(a.slice(1)) - Number(b.slice(1)));
-          if (aKeys.length) cmd = aKeys.map((k) => decodeAuditHex(ex[k])).filter(Boolean).join(" ");
-        }
-        if (!cmd && pt.proctitle) cmd = decodeAuditHex(pt.proctitle);
+        let cmd = extractAuditCmd(obj && obj.EXECVE) || extractAuditCmd(obj && obj.PROCTITLE) || extractAuditCmd(obj);
         if (!cmd && !obj) {
-          const aHits = [];
-          const reA = /"a(\d+)"\s*:\s*"([^"]*)"/g;
-          let ma;
-          while ((ma = reA.exec(blob)) !== null) aHits.push([Number(ma[1]), decodeAuditHex(ma[2])]);
-          if (aHits.length) cmd = aHits.sort((x, y) => x[0] - y[0]).map((x) => x[1]).filter(Boolean).join(" ");
-          else if (grabJson("proctitle")) cmd = decodeAuditHex(grabJson("proctitle"));
+          const mArgv = /"(?:ARGV|argv|args)"\s*:\s*\[([^\]]*)/.exec(blob);
+          if (mArgv) {
+            const toks = [];
+            const reT = /"((?:[^"\\]|\\.)*)"/g;
+            let mt;
+            while ((mt = reT.exec(mArgv[1])) !== null) toks.push(mt[1].replace(/\\"/g, '"').replace(/\\\\/g, "\\"));
+            if (toks.length) cmd = fmtArgv(toks);
+          }
+          if (!cmd) {
+            const aHits = [];
+            const reA = /"a(\d+)"\s*:\s*"([^"]*)"/g;
+            let ma;
+            while ((ma = reA.exec(blob)) !== null) aHits.push([Number(ma[1]), decodeAuditHex(ma[2])]);
+            if (aHits.length) cmd = fmtArgv(aHits.sort((x, y) => x[0] - y[0]).map((x) => x[1]));
+            else if (grabJson("proctitle")) cmd = decodeAuditHex(grabJson("proctitle"));
+          }
         }
         const uid = String(sc.uid ?? grabJson("uid") ?? "");
         const auid = String(sc.auid ?? grabJson("auid") ?? "");
@@ -164,16 +201,16 @@
         const cwd = String(cw.cwd || grabJson("cwd") || "").replace(/^["']|["']$/g, "");
         const ok = String(sc.success ?? grabJson("success") ?? "");
         const parts = [(scName === "execve" || scName === "execveat" || cmd) ? ("Process executed (" + scName + ")") : ("Linux audit (" + scName + ")")];
-        if (cmd) parts.push(trunc(cmd, 150));
+        if (cmd) parts.push(cmd.slice(0, 2000));
         else if (exe) parts.push(exe);
         else if (comm) parts.push(comm);
-        if (exe && (!cmd || !cmd.slice(0, 40).includes(exe.split("/").pop()))) parts.push("exe=" + exe.split("/").pop());
+        if (exe && (!cmd || !cmd.slice(0, 80).includes(exe.split("/").pop()))) parts.push("exe=" + exe.split("/").pop());
         if (uid || (auid && auid !== "4294967295" && auid !== "-1")) {
           const uTxt = (uid ? "uid=" + uid : "") + (auid && auid !== "4294967295" && auid !== "-1" && auid !== uid ? " (auid=" + auid + ")" : "");
           if (uTxt.trim()) parts.push(uTxt.trim());
         }
-        if (cwd) parts.push("cwd=" + trunc(cwd, 60));
-        for (const [k, v] of [["syscall", scName], ["exe", trunc(exe, 90)], ["comm", comm], ["uid", uid],
+        if (cwd) parts.push("cwd=" + trunc(cwd, 100));
+        for (const [k, v] of [["command", cmd.slice(0, 2000)], ["syscall", scName], ["exe", trunc(exe, 120)], ["comm", comm], ["uid", uid],
           ["auid", (auid === "4294967295" || auid === "-1") ? "" : auid], ["pid", pid], ["ppid", ppid], ["cwd", cwd], ["success", ok]]) {
           if (v) fields[k] = v;
         }
@@ -2939,11 +2976,12 @@
       if (ep.events && ep.events.length) {
         for (const evRow of ep.events.slice(0, 60)) {
           const t = evRow[0], h = evRow[1], raw = evRow[2];
-          let summary = evRow[3], fields = evRow[4];
-          if (!summary || (raw && summary.includes('{"'))) {
+          let summary = evRow[3], fields = evRow[4] ? { ...evRow[4] } : {};
+          const needsReinterp = !summary || (raw && (summary.includes('{"') || (!fields.command && (raw.includes('"EXECVE"') || raw.includes('"PROCTITLE"') || raw.includes('"SYSCALL"')))));
+          if (needsReinterp) {
             const ci = clientInterpretEvent(raw, ep);
-            summary = ci.summary;
-            fields = (fields && Object.keys(fields).length) ? fields : ci.fields;
+            if (ci.summary) summary = ci.summary;
+            fields = { ...fields, ...(ci.fields || {}) };
           }
           const fieldTxt = fields ? Object.entries(fields).map(([k, v]) => k + "=" + v).join(" ") : "";
           const hay = (ep.id + " " + ep.source + " " + h + " " + ep.headline + " " + summary + " " + fieldTxt + " " + raw).toLowerCase();
@@ -2972,7 +3010,14 @@
       const nid = "ep:" + r.ep.id;
       const cell = el("td");
       cell.appendChild(el("div", { class: "ev-interp", text: r.summary }));
-      const fEntries = Object.entries(r.fields || {}).slice(0, 7);
+      if (r.fields && r.fields.command) {
+        cell.appendChild(el("div", {
+          class: "code-snip",
+          style: { maxHeight: "none", marginTop: "4px", whiteSpace: "pre-wrap", wordBreak: "break-word", color: "#93c5fd" },
+          text: r.fields.command,
+        }));
+      }
+      const fEntries = Object.entries(r.fields || {}).filter(([k]) => k !== "command").slice(0, 7);
       if (fEntries.length) {
         const chips = el("div", { class: "ev-chips" });
         for (const [k, v] of fEntries) {

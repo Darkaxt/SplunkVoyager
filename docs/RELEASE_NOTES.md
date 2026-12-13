@@ -1,5 +1,17 @@
 # Release notes
 
+## Release 18.18 (2026-12-13): PDF Cover & Index, per-section page breaks, hyperlinked uncollapsed `E##` badges, and full `curl` / `EXECVE` command & raw rendering
+
+- **PDF Report polish (`voyager/analyzers/incident/pdf_report.py`):**
+  - Added a dedicated **Cover Page** (title, investigation period, generated timestamp, mapped key entities, executive KPI tiles) and a dedicated **Table of Contents / Index** with clickable section anchors and live counts.
+  - Enforced a clean **page break before every new section** (`Index` and `Sections 1–8`).
+  - Removed `E##` collapsing (`+N more`) across the PDF and turned every `E##` reference (Executive cards, Priority Actions, Spike cards, Attack Chain links, Credentials `Where Seen`, Key Events, and Signal Indicators) into a clickable internal hyperlink (`href="#ep-E##"`) jumping straight to the corresponding episode card (auto-revealing baseline episodes when clicked).
+  - Removed arbitrary truncation on raw event records (`_trunc(..., 240/220/200/180)`) in Key Events, Credentials samples, Account Activity samples, and HTTP/Network patterns so full evidence wraps cleanly without clipping.
+- **Full `curl` / `EXECVE` / `PROCTITLE` command reconstruction with all arguments (`workspace.py` & `workspace.js`):**
+  - Fixed Linux auditd / auditd JSON command extraction to read `EXECVE.ARGV`, `PROCTITLE.ARGV`, `ARGV_STR`, `argv`, `args`, `a0..aN` (including chunked `a0[0]` and list-wrapped dicts) and stopped truncating reconstructed commands at 150 characters.
+  - Surfaced the complete executed command (`fields.command`) in a dedicated monospace command block in both the PDF **Key Interpreted Events** section and the live Workspace **Key Events** tab (including on-the-fly re-interpretation for existing snapshots).
+  - Bumped `REPORT_VERSION = 33`.
+
 ## Release 18.17 (2026-12-13): Workspace-powered Executive & Technical PDF Report with Vector/Live Visuals, Spike Mini-Charts & Prioritized Sections
 
 - **Replaced the old monolithic text-blurb PDF export (`?what=pdf`) with a structured, multi-section executive & technical report built directly from the Workspace data (`voyager/analyzers/incident/pdf_report.py`):**

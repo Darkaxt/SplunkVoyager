@@ -148,21 +148,61 @@ def _decode_audit_hex(val):
     return s
 
 
+def _format_argv(seq):
+    """Join decoded auditd argv tokens into a readable shell command, quoting args containing whitespace."""
+    parts = []
+    for x in seq:
+        if x is None:
+            continue
+        t = _decode_audit_hex(x)
+        if not t:
+            continue
+        if any(ch.isspace() for ch in t) and not (len(t) >= 2 and t[0] == t[-1] and t[0] in ("'", '"')):
+            parts.append('"' + t.replace('"', '\\"') + '"')
+        else:
+            parts.append(t)
+    return " ".join(parts)
+
+
 def _audit_cmd_from_execve(ex):
-    """Reconstruct argv command line from Linux auditd EXECVE dict (a0, a1, a2, ... or args/cmdline)."""
+    """Reconstruct full argv command line from Linux auditd EXECVE or PROCTITLE records:
+    supports auditd JSON (`ARGV`, `ARGV_STR`), auditbeat/go-audit (`args`, `argv`, `cmdline`, `proctitle`),
+    classic auditd (`a0`, `a1`, ..., `a0[0]`), and list-wrapped dicts."""
+    if isinstance(ex, str):
+        return _decode_audit_hex(ex)
+    if isinstance(ex, list):
+        if ex and all(isinstance(x, (str, int, float)) for x in ex):
+            return _format_argv(ex)
+        for item in ex:
+            got = _audit_cmd_from_execve(item)
+            if got:
+                return got
+        return ""
     if not isinstance(ex, dict):
         return ""
-    if ex.get("cmdline"):
-        return _decode_audit_hex(ex["cmdline"])
-    if isinstance(ex.get("args"), list) and ex["args"]:
-        return " ".join(_decode_audit_hex(x) for x in ex["args"] if x is not None)
+    for k in ("ARGV", "argv", "args", "ARGS"):
+        v = ex.get(k)
+        if isinstance(v, list) and v:
+            got = _format_argv(v)
+            if got:
+                return got
+        elif isinstance(v, str) and v.strip():
+            return _decode_audit_hex(v)
+    for k in ("ARGV_STR", "argv_str", "cmdline", "CMDLINE", "proctitle", "PROCTITLE", "command", "cmd"):
+        v = ex.get(k)
+        if isinstance(v, str) and v.strip():
+            return _decode_audit_hex(v)
     indexed = []
     for k, v in ex.items():
-        if re.fullmatch(r"a\d+", str(k)):
-            indexed.append((int(str(k)[1:]), _decode_audit_hex(v)))
+        m = re.fullmatch(r"a(\d+)(?:\[(\d+)\])?", str(k))
+        if m:
+            indexed.append((int(m.group(1)), int(m.group(2) or 0), _decode_audit_hex(v)))
     if indexed:
-        indexed.sort(key=lambda kv: kv[0])
-        return " ".join(v for _, v in indexed if v)
+        indexed.sort(key=lambda kv: (kv[0], kv[1]))
+        by_arg = {}
+        for idx_a, _, val in indexed:
+            by_arg[idx_a] = by_arg.get(idx_a, "") + val
+        return _format_argv([by_arg[i] for i in sorted(by_arg)])
     return ""
 
 
@@ -187,10 +227,18 @@ def _interpret_json_event(s, host="", headline=""):
     )
     if is_audit:
         fields = {}
-        sc = (obj.get("SYSCALL") if isinstance(obj, dict) and isinstance(obj.get("SYSCALL"), dict) else {}) or {}
-        ex = (obj.get("EXECVE") if isinstance(obj, dict) and isinstance(obj.get("EXECVE"), dict) else {}) or {}
-        pt = (obj.get("PROCTITLE") if isinstance(obj, dict) and isinstance(obj.get("PROCTITLE"), dict) else {}) or {}
-        cw = (obj.get("CWD") if isinstance(obj, dict) and isinstance(obj.get("CWD"), dict) else {}) or {}
+
+        def _unwrap_dict(val):
+            if isinstance(val, dict):
+                return val
+            if isinstance(val, list) and val and isinstance(val[0], dict):
+                return val[0]
+            return {}
+
+        sc = _unwrap_dict(obj.get("SYSCALL")) if isinstance(obj, dict) else {}
+        ex = obj.get("EXECVE") if isinstance(obj, dict) else None
+        pt = obj.get("PROCTITLE") if isinstance(obj, dict) else None
+        cw = _unwrap_dict(obj.get("CWD")) if isinstance(obj, dict) else {}
 
         def grab_raw(key):
             m = re.search(rf'"{key}"\s*:\s*"?([^",}}\]]+)"?', blob)
@@ -200,15 +248,23 @@ def _interpret_json_event(s, host="", headline=""):
         sc_name = _LINUX_SYSCALLS.get(sc_num, f"syscall {sc_num}" if sc_num else "syscall")
         exe = str(sc.get("exe") or grab_raw("exe") or "").strip("\"'")
         comm = str(sc.get("comm") or grab_raw("comm") or "").strip("\"'")
-        cmd = _audit_cmd_from_execve(ex)
-        if not cmd and pt.get("proctitle"):
-            cmd = _decode_audit_hex(pt["proctitle"])
+        cmd = _audit_cmd_from_execve(ex) or _audit_cmd_from_execve(pt)
+        if not cmd and isinstance(obj, dict):
+            # Fallback: scan top-level keys if ARGV/a0/proctitle live directly on root
+            cmd = _audit_cmd_from_execve(obj)
         if not cmd and obj is None:
-            a_hits = sorted(((int(m.group(1)), _decode_audit_hex(m.group(2)))
-                             for m in re.finditer(r'"a(\d+)"\s*:\s*"([^"]*)"', blob)), key=lambda kv: kv[0])
-            if a_hits:
-                cmd = " ".join(v for _, v in a_hits if v)
-            elif grab_raw("proctitle"):
+            # Even when raw JSON is truncated mid-line, recover ARGV array, a0..aN, or proctitle
+            m_argv = re.search(r'"(?:ARGV|argv|args)"\s*:\s*\[([^\]]*)', blob)
+            if m_argv:
+                toks = [m.group(1) for m in re.finditer(r'"((?:[^"\\]|\\.)*)"', m_argv.group(1))]
+                if toks:
+                    cmd = _format_argv([t.replace('\\"', '"').replace('\\\\', '\\') for t in toks])
+            if not cmd:
+                a_hits = sorted(((int(m.group(1)), _decode_audit_hex(m.group(2)))
+                                 for m in re.finditer(r'"a(\d+)"\s*:\s*"([^"]*)"', blob)), key=lambda kv: kv[0])
+                if a_hits:
+                    cmd = _format_argv([v for _, v in a_hits if v])
+            if not cmd and grab_raw("proctitle"):
                 cmd = _decode_audit_hex(grab_raw("proctitle"))
         uid = str(sc.get("uid") if sc.get("uid") is not None else grab_raw("uid"))
         auid = str(sc.get("auid") if sc.get("auid") is not None else grab_raw("auid"))
@@ -221,12 +277,12 @@ def _interpret_json_event(s, host="", headline=""):
         title = f"Process executed ({sc_name})" if is_exec else f"Linux audit ({sc_name})"
         parts = [title]
         if cmd:
-            parts.append(f"{cmd[:150]}{'…' if len(cmd) > 150 else ''}")
+            parts.append(cmd[:2000])
         elif exe:
             parts.append(exe)
         elif comm:
             parts.append(comm)
-        if exe and (not cmd or _short_proc(exe) not in cmd[:40]):
+        if exe and (not cmd or _short_proc(exe) not in cmd[:80]):
             parts.append(f"exe={_short_proc(exe)}")
         if uid or auid:
             u_txt = f"uid={uid}" if uid else ""
@@ -235,10 +291,10 @@ def _interpret_json_event(s, host="", headline=""):
             if u_txt:
                 parts.append(u_txt)
         if cwd:
-            parts.append(f"cwd={cwd[:60]}")
-        for k, v in (("syscall", sc_name), ("exe", exe[:90]), ("comm", comm[:60]), ("uid", uid),
-                     ("auid", "" if auid in ("4294967295", "-1") else auid), ("pid", pid), ("ppid", ppid),
-                     ("cwd", cwd[:80]), ("success", ok)):
+            parts.append(f"cwd={cwd[:120]}")
+        for k, v in (("command", cmd[:2000]), ("syscall", sc_name), ("exe", exe[:140]), ("comm", comm[:60]),
+                     ("uid", uid), ("auid", "" if auid in ("4294967295", "-1") else auid),
+                     ("pid", pid), ("ppid", ppid), ("cwd", cwd[:120]), ("success", ok)):
             if v:
                 fields[k] = v
         return " · ".join(parts), fields
@@ -359,7 +415,8 @@ def _interpret_event(raw, host="", headline=""):
             parts.append(f"via {parent} → {proc}" if parent else f"via {proc}")
         if got.get("command_line"):
             cmd = got["command_line"]
-            parts.append(f'cmd: {cmd[:140]}{"…" if len(cmd) > 140 else ""}')
+            parts.append(f"cmd: {cmd[:2000]}")
+            fields["command"] = cmd[:2000]
         if got.get("service"):
             parts.append(f"service {got['service']}")
         if got.get("src_ip"):
@@ -406,12 +463,12 @@ def _interpret_event(raw, host="", headline=""):
             parts.append(f"{u} → {tu}" if (u and tu and u != tu) else (u or tu))
         if got.get("command"):
             cmd = got["command"]
-            parts.append(f'cmd: {cmd[:140]}{"…" if len(cmd) > 140 else ""}')
+            parts.append(f"cmd: {cmd[:2000]}")
         if got.get("src_ip"):
             parts.append(f"from {got['src_ip']}")
         for k in ("program", "action", "user", "target_user", "src_ip", "command"):
             if got.get(k):
-                fields[k] = got[k][:100]
+                fields[k] = got[k][:2000] if k == "command" else got[k][:100]
         return " · ".join(parts), fields
 
     if got:

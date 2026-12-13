@@ -1,18 +1,20 @@
-"""Workspace-powered printable Executive & Technical PDF Report (Release 18.17).
+"""Workspace-powered printable Executive & Technical PDF Report (Release 18.18).
 
 Builds a structured, print-ready HTML report (opened via browser Print / Save as PDF, 100% pure Python +
 inline vector SVGs, zero external dependencies) directly from the Workspace snapshot (`snap`) and
 Credentials payload (`creds`):
 
-  1. Executive Summary — KPIs, Attack Chain structured answer cards as protagonist, priority actions
+  Cover — Executive title block, period, key entities, KPI tiles, baseline notice
+  Index — Clickable Table of Contents with live section item counts (new page)
+  1. Executive Summary — Attack Chain structured answer cards as protagonist, priority actions (new page)
   2. Forest to Trees — Vector Entity/Attack Topology SVG (+ optional Live Workspace Canvas capture),
-     Multi-Lane Activity Timeline SVG, and Focused Spike & Sudden-Source Mini-Charts with explanations
-  3. Attack Chain & Signal Episodes — Chronological cards with baseline marks preserved (`data-ep`)
-  4. Credentials found — Prioritized by type (Clear Passwords → API Keys/Tokens/JWTs → Hashes/Redacted)
-  5. Suspicious Logon & Compromised Account Activity — Per-account cross-log actions, targets, rates
-  6. Key Interpreted Events — Human-readable auditd/cloud audit/JSON/Windows/HTTP event ledger
-  7. HTTP & Network Payload Analysis — Stage breakdown and matched attack payloads
-  8. Signal Indicators & Investigation Scope — Audit trail of indicators, sources, and criteria
+     Multi-Lane Activity Timeline SVG, and Focused Spike & Sudden-Source Mini-Charts with explanations (new page)
+  3. Attack Chain & Signal Episodes — Chronological cards with `#ep-E##` anchors & baseline marks (new page)
+  4. Credentials found — Prioritized by type (Clear Passwords → API Keys/Tokens/JWTs → Hashes/Redacted) (new page)
+  5. Suspicious Logon & Compromised Account Activity — Per-account cross-log actions, targets, rates (new page)
+  6. Key Interpreted Events — Full commands with arguments (e.g. curl/execve) + untruncated raw events (new page)
+  7. HTTP & Network Payload Analysis — Stage breakdown and matched attack payloads (new page)
+  8. Signal Indicators & Investigation Scope — Audit trail of indicators, sources, and criteria (new page)
 
 Security invariant (Y2/L2): clear-text credential values NEVER appear anywhere before
 `<h2>Credentials found</h2>`. Any mapped password key appearing in earlier sections or diagrams
@@ -59,6 +61,25 @@ def _num(n):
 def _trunc(s, n=80):
     s = str(s or "")
     return (s[:n - 1] + "…") if len(s) > n else s
+
+
+def _ep_link(eid, cls="pdf-ep-chip", label=None):
+    """Clickable internal hyperlink to episode E## in Section 3."""
+    e = str(eid or "").strip()
+    if not e:
+        return ""
+    return f'<a class="{cls}" href="#ep-{_e(e)}">{_e(label or e)}</a>'
+
+
+def _ep_links(eids, cls="pdf-ep-chip"):
+    """Render ALL episode references uncollapsed as clickable hyperlinks (deduplicated in order)."""
+    seen, out = set(), []
+    for eid in (eids or ()):
+        s = str(eid or "").strip()
+        if s and s not in seen:
+            seen.add(s)
+            out.append(_ep_link(s, cls=cls))
+    return "".join(out)
 
 
 def _make_scrubber(creds):
@@ -113,7 +134,6 @@ def _render_graph_svg(snap, scrub):
     if not rels:
         rels = list(snap.get("relations") or [])[:20]
 
-    # Collect nodes from key entities + top relevant relations (capped at 22 for legibility)
     nodes = {}
 
     def add_node(typ, val, is_key=False, sev="low"):
@@ -158,14 +178,11 @@ def _render_graph_svg(snap, scrub):
     if not nodes:
         return '<div class="pdf-empty">No linked entity graph relationships recorded for this investigation.</div>'
 
-    # Keep top 22 most-important nodes
     sev_ord = {"high": 0, "medium": 1, "low": 2}
     keep_list = sorted(nodes.values(), key=lambda n: (not n["is_key"], sev_ord.get(n["sev"], 2), -n["deg"], n["label"]))[:22]
     keep_ids = {n["id"] for n in keep_list}
     edges = [e for e in edges if e["from"] in keep_ids and e["to"] in keep_ids][:40]
 
-    # Deterministic layered column layout by forensic role:
-    # Col 0: External/Source IPs & Domains | Col 1: Key Entities & Accounts | Col 2: Hosts / Creds / Targets
     cols = [[], [], []]
     for n in keep_list:
         t = n["typ"]
@@ -175,7 +192,6 @@ def _render_graph_svg(snap, scrub):
             cols[1].append(n)
         else:
             cols[2].append(n)
-    # Rebalance if one column is empty and another is crowded
     non_empty = [c for c in cols if c]
     if len(non_empty) == 1 and len(non_empty[0]) >= 4:
         all_n = non_empty[0]
@@ -193,7 +209,6 @@ def _render_graph_svg(snap, scrub):
         step = (H - 76) / max(1, len(col))
         for ri, n in enumerate(col):
             y = 48 + step * (ri + 0.5)
-            # Slight alternating x-jitter inside dense columns so intra-column edges stay readable
             x = col_xs[ci] + ((-22 if ri % 2 else 22) if len(col) >= 5 else 0)
             pos[n["id"]] = (x, y)
 
@@ -208,13 +223,11 @@ def _render_graph_svg(snap, scrub):
         f'<rect x="0" y="0" width="{W}" height="{H}" rx="8" fill="#f8fafc" stroke="#cbd5e1"/>',
     ]
 
-    # Column headers
     for ci, hdr in enumerate(("Sources / External", "Key Entities & Accounts", "Hosts / Targets / Credentials")):
         if cols[ci]:
             parts.append(f'<text x="{col_xs[ci]}" y="22" text-anchor="middle" font-size="10" font-weight="700" '
                          f'fill="#64748b" letter-spacing="0.6">{_e(hdr.upper())}</text>')
 
-    # Draw edges first
     for idx_e, e in enumerate(edges):
         x1, y1 = pos[e["from"]]
         x2, y2 = pos[e["to"]]
@@ -223,7 +236,6 @@ def _render_graph_svg(snap, scrub):
         pad = 22.0
         sx, sy = x1 + (dx / dist) * pad, y1 + (dy / dist) * pad
         tx, ty = x2 - (dx / dist) * pad, y2 - (dy / dist) * pad
-        # Gentle arc for same-column edges
         mx, my = (sx + tx) / 2, (sy + ty) / 2
         if abs(dx) < 60:
             curve_off = -34 if (idx_e % 2 == 0) else 34
@@ -246,7 +258,6 @@ def _render_graph_svg(snap, scrub):
             parts.append(f'<text x="{lx:.1f}" y="{ly + 2.5:.1f}" text-anchor="middle" font-size="8.5" '
                          f'font-weight="600" fill="{col}">{_e(lbl)}</text>')
 
-    # Draw nodes
     for n in keep_list:
         x, y = pos[n["id"]]
         fill = _NODE_COL.get(n["typ"], "#475569")
@@ -378,7 +389,6 @@ def _render_spike_chart_svg(pts, ep):
     s_pts = sorted(pts, key=lambda p: p[0])
     e0 = ep.get("t")
     e1 = ep.get("t1") or e0
-    # Zoom window around spike if series is very long (>96 bins), preserving context before & after
     if len(s_pts) > 96 and e0 is not None:
         span = max(86400, (e1 - e0) * 4)
         win = [p for p in s_pts if e0 - span <= p[0] <= e1 + span]
@@ -399,13 +409,11 @@ def _render_spike_chart_svg(pts, ep):
         f'<svg class="pdf-mini-svg" viewBox="0 0 {W} {H}" xmlns="http://www.w3.org/2000/svg">',
         f'<rect x="0" y="0" width="{W}" height="{H}" rx="6" fill="#f8fafc" stroke="#cbd5e1"/>',
     ]
-    # Highlight spike window background band
     if e0 is not None:
         bx0 = max(PAD_L, x_of(e0))
         bx1 = min(W - PAD_R, max(bx0 + 6, x_of(e1)))
         parts.append(f'<rect x="{bx0:.1f}" y="{PAD_T}" width="{bx1 - bx0:.1f}" height="{plot_h}" '
                      f'fill="{col_hi}" opacity="0.14"/>')
-    # Y-axis max & baseline lines
     parts.append(f'<line x1="{PAD_L}" y1="{PAD_T}" x2="{W - PAD_R}" y2="{PAD_T}" stroke="#e2e8f0" stroke-dasharray="2,2"/>')
     parts.append(f'<line x1="{PAD_L}" y1="{H - PAD_B}" x2="{W - PAD_R}" y2="{H - PAD_B}" stroke="#94a3b8"/>')
     parts.append(f'<text x="{PAD_L - 4}" y="{PAD_T + 4}" text-anchor="end" font-size="8.5" fill="#475569">{_e(_num(max_n))}</text>')
@@ -429,29 +437,14 @@ def _render_spike_chart_svg(pts, ep):
     return "\n".join(parts)
 
 
-# ── Section Builders ───────────────────────────────────────────────────────────
+# ── Cover, Index & Section Builders ────────────────────────────────────────────
 
-def _sec_executive(title, snap, marked, scrub):
+def _sec_cover(title, snap, marked, scrub):
     k = snap.get("kpis") or {}
     p0, p1 = (snap.get("period") or [None, None])[:2]
     keys = [scrub(x) for x in (snap.get("keys") or [])]
-    out = ['<section class="pdf-sec pdf-cover">']
-    out.append(
-        '<div class="pdf-hero">'
-        '<div class="pdf-eyebrow">SPLUNKVOYAGER SECURITY INCIDENT REPORT</div>'
-        f'<h1>{_e(title)}</h1>'
-        f'<div class="pdf-meta">'
-        f'<span><strong>Period:</strong> {_e(_utc(p0))} → {_e(_utc(p1))}</span>'
-        f'<span><strong>Generated:</strong> {_e(_utc(snap.get("written")))}</span>'
-        f'<span><strong>Key Entities:</strong> {_e(", ".join(keys) or "—")}</span>'
-        '</div>'
-        '</div>'
-    )
-    if marked:
-        out.append(
-            f'<p class="ws-marks-note">Marked as baseline/expected in this investigation: '
-            f'{_e(", ".join(marked))} (dimmed/excluded from primary attack chain).</p>'
-        )
+    start_ans = next((a for a in (snap.get("answers") or []) if a.get("key") == "how_it_started"), None)
+    cover_blurb = scrub((start_ans or {}).get("headline") or snap.get("how_it_started") or "")
 
     kpis = [
         (_num(k.get("episodes_signal", 0)), "Signal Episodes", "hi" if k.get("high_sev_count") else "ac"),
@@ -461,15 +454,69 @@ def _sec_executive(title, snap, marked, scrub):
         (_num(k.get("http_matches_count", 0)), "HTTP Payloads", "hi" if k.get("http_matches_count") else ""),
         (_num(k.get("logons_total", 0)), "Logon Events", ""),
     ]
-    out.append('<div class="pdf-kpi-grid">' + "".join(
+    kpi_html = '<div class="pdf-kpi-grid">' + "".join(
         f'<div class="pdf-kpi {cls}"><div class="pdf-kpi-v">{v}</div><div class="pdf-kpi-l">{lbl}</div></div>'
         for v, lbl, cls in kpis
-    ) + '</div>')
+    ) + '</div>'
 
-    # Protagonist Executive Answer Cards (from Attack Chain tab)
+    keys_html = "".join(f'<span class="pdf-chip">{_e(x)}</span>' for x in keys) or '<span class="pdf-muted">—</span>'
+    marks_html = (
+        f'<p class="ws-marks-note">Marked as baseline/expected in this investigation: '
+        f'{_ep_links(marked)} (dimmed/excluded from primary attack chain).</p>'
+        if marked else ""
+    )
+
+    return (
+        '<section class="pdf-sec pdf-cover-page" id="sec-cover">'
+        '<div class="pdf-cover-top">'
+        '<div class="pdf-brand">splunk&gt;<b>voyager</b></div>'
+        '<div class="pdf-eyebrow">SECURITY INCIDENT INVESTIGATION REPORT</div>'
+        f'<h1 class="pdf-cover-title">{_e(title)}</h1>'
+        + (f'<p class="pdf-cover-lead">{_e(cover_blurb)}</p>' if cover_blurb else "")
+        + '</div>'
+        '<div class="pdf-cover-meta-grid">'
+        f'<div class="pdf-cover-meta-card"><div class="pdf-meta-k">Investigation Period</div>'
+        f'<div class="pdf-meta-v mono">{_e(_utc(p0))} → {_e(_utc(p1))}</div></div>'
+        f'<div class="pdf-cover-meta-card"><div class="pdf-meta-k">Report Generated</div>'
+        f'<div class="pdf-meta-v mono">{_e(_utc(snap.get("written")))}</div></div>'
+        f'<div class="pdf-cover-meta-card pdf-span-2"><div class="pdf-meta-k">Mapped Key Entities ({len(keys)})</div>'
+        f'<div class="pdf-chips">{keys_html}</div></div>'
+        '</div>'
+        + kpi_html
+        + marks_html
+        + '<div class="pdf-cover-foot">CONFIDENTIAL — FOR INCIDENT RESPONSE &amp; SECURITY OPERATIONS USE</div>'
+        '</section>'
+    )
+
+
+def _sec_index(toc_entries):
+    rows = []
+    for num, anchor, title_txt, desc, count_badge in toc_entries:
+        rows.append(
+            f'<li class="pdf-toc-item">'
+            f'<a class="pdf-toc-link" href="#{_e(anchor)}">'
+            f'<span class="pdf-toc-num">{_e(num)}</span>'
+            f'<span class="pdf-toc-main"><strong>{_e(title_txt)}</strong>'
+            f'<span class="pdf-toc-desc">{_e(desc)}</span></span>'
+            f'<span class="pdf-toc-badge">{_e(count_badge)}</span>'
+            '</a></li>'
+        )
+    return (
+        '<section class="pdf-sec pdf-break" id="sec-index">'
+        '<div class="pdf-sec-kicker">NAVIGATION</div>'
+        '<h2>Table of Contents</h2>'
+        '<p class="pdf-muted" style="margin-top:0">Click any section below or any <code>E##</code> episode badge '
+        'throughout this report to jump directly to its forensic detail.</p>'
+        '<ol class="pdf-toc">' + "".join(rows) + '</ol>'
+        '</section>'
+    )
+
+
+def _sec_executive(snap, scrub):
     answers = snap.get("answers") or []
+    actions = snap.get("actions") or []
+    out = ['<section class="pdf-sec pdf-break" id="sec-exec"><h2>1. Executive Summary</h2>']
     if answers:
-        out.append('<h2>1. Executive Summary</h2>')
         out.append('<div class="pdf-ans-grid">')
         for a in answers:
             sev = a.get("sev") or "info"
@@ -477,8 +524,8 @@ def _sec_executive(title, snap, marked, scrub):
             head = _e(scrub(a.get("headline") or ""))
             metrics = a.get("metrics") or []
             bullets = a.get("bullets") or []
-            eps = list(a.get("episodes") or [])[:8]
-            extra = len(a.get("extra_episodes") or [])
+            # Never collapse E## references: include ALL episodes + extra_episodes as clickable hyperlinks
+            all_eps = list(a.get("episodes") or []) + list(a.get("extra_episodes") or [])
             card = [f'<div class="pdf-ans sev-{_e(sev)}">', f'<div class="pdf-ans-lbl">{lbl}</div>']
             if head:
                 card.append(f'<div class="pdf-ans-head">{head}</div>')
@@ -493,22 +540,20 @@ def _sec_executive(title, snap, marked, scrub):
                 ) + '</ul>')
             elif not head:
                 card.append(f'<p class="pdf-txt">{_e(scrub(a.get("text") or ""))}</p>')
-            if eps:
-                card.append('<div class="pdf-chips">' + "".join(
-                    f'<span class="pdf-ep-chip">{_e(eid)}</span>' for eid in eps
-                ) + (f'<span class="pdf-ep-chip">+{extra} more</span>' if extra else "") + '</div>')
+            if all_eps:
+                card.append('<div class="pdf-chips">' + _ep_links(all_eps) + '</div>')
             card.append('</div>')
             out.append("".join(card))
         out.append('</div>')
+    else:
+        out.append('<div class="pdf-empty">No executive summary cards recorded.</div>')
 
-    # Priority Actions
-    actions = snap.get("actions") or []
     if actions:
         out.append('<h3>Priority Response Actions</h3><ol class="pdf-act-list">')
         for act in actions:
             tech = f' <span class="pdf-chip">{_e(act["tech"])}</span>' if act.get("tech") else ""
-            eps_s = f' <span class="pdf-muted">({_e(", ".join(act.get("episodes") or []))})</span>' if act.get("episodes") else ""
-            out.append(f'<li><strong>{_e(scrub(act.get("label") or ""))}</strong>{tech}{eps_s} — '
+            eps_html = f' {_ep_links(act.get("episodes") or [])}' if act.get("episodes") else ""
+            out.append(f'<li><strong>{_e(scrub(act.get("label") or ""))}</strong>{tech}{eps_html} — '
                        f'{_e(scrub(act.get("text") or ""))}</li>')
         out.append('</ol>')
     out.append('</section>')
@@ -516,9 +561,9 @@ def _sec_executive(title, snap, marked, scrub):
 
 
 def _sec_forest_to_trees(snap, marked_set, scrub):
-    out = ['<section class="pdf-sec pdf-break"><h2>2. Forest to Trees: Topology, Timeline &amp; Activity Spikes</h2>']
+    out = ['<section class="pdf-sec pdf-break" id="sec-forest">'
+           '<h2>2. Forest to Trees: Topology, Timeline &amp; Activity Spikes</h2>']
 
-    # 2.1 Entity & Attack Relationship Visual (+ live canvas screenshot slot)
     out.append(
         '<div class="pdf-vis-block">'
         '<div class="pdf-vis-hdr"><h3>2.1 Entity &amp; Attack Relationship Map</h3>'
@@ -536,7 +581,6 @@ def _sec_forest_to_trees(snap, marked_set, scrub):
         '</div>'
     )
 
-    # 2.2 Multi-Lane Timeline
     out.append(
         '<div class="pdf-vis-block">'
         '<h3>2.2 Multi-Lane Activity &amp; Episode Timeline</h3>'
@@ -544,7 +588,6 @@ def _sec_forest_to_trees(snap, marked_set, scrub):
         '</div>'
     )
 
-    # 2.3 Focused Spike & Sudden-Source Breakdown
     series = snap.get("series") or {}
     all_eps = [e for e in (snap.get("episodes") or []) if e.get("state") != "base" and e.get("id") not in marked_set]
     spikes = [e for e in all_eps if e.get("kind") == "change" or str(e.get("rule") or "").startswith("timeline.")]
@@ -566,15 +609,18 @@ def _sec_forest_to_trees(snap, marked_set, scrub):
             d_chips = "".join(
                 f'<span class="pdf-chip{" is-new" if d.get("new") else ""}">'
                 f'{_e(scrub(d.get("value") or ""))} ({_e(_num(d.get("inn")))}{" NEW" if d.get("new") else ""})</span>'
-                for d in drivers[:5]
+                for d in drivers[:6]
             )
-            in_txt = f'<div class="pdf-spike-meta"><strong>Detections inside window:</strong> {_e(", ".join(inside[:6]))}</div>' if inside else ""
+            in_txt = (f'<div class="pdf-spike-meta"><strong>Detections inside window:</strong> '
+                      f'{_ep_links(inside)}</div>' if inside else "")
+            ep_id = ep["id"]
+            ep_badge = _ep_link(ep_id, cls=f"pdf-badge b-{sev}", label=f"{ep_id} · {sev.upper()}")
             out.append(
-                f'<div class="pdf-spike-card sev-{_e(sev)}" data-ep="{_e(ep["id"])}">'
+                f'<div class="pdf-spike-card sev-{_e(sev)}" data-spike-ep="{_e(ep_id)}">'
                 f'<div class="pdf-spike-chart">{_render_spike_chart_svg(pts, ep)}</div>'
                 '<div class="pdf-spike-body">'
                 f'<div class="pdf-card-top">'
-                f'<span class="pdf-badge b-{_e(sev)}">{_e(ep["id"])} · {_e(sev.upper())}</span>'
+                f'{ep_badge}'
                 f'<span class="pdf-badge b-src">{_e(ep.get("source") or "—")}</span>'
                 f'</div>'
                 f'<div class="pdf-spike-title">{_e(scrub(ep.get("headline") or ep.get("what") or ""))}</div>'
@@ -588,14 +634,14 @@ def _sec_forest_to_trees(snap, marked_set, scrub):
         out.append('</div>')
 
     out.append('</section>')
-    return "\n".join(out)
+    return "\n".join(out), len(spikes)
 
 
 def _sec_attack_chain(snap, marked_set, scrub):
     eps = snap.get("episodes") or []
     sig = [e for e in eps if e.get("state") != "base" and e.get("id") not in marked_set]
     base = [e for e in eps if e.get("state") == "base" or e.get("id") in marked_set]
-    out = [f'<section class="pdf-sec pdf-break"><h2>3. Attack Chain &amp; Signal Episodes ({len(sig)})</h2>']
+    out = [f'<section class="pdf-sec pdf-break" id="sec-chain"><h2>3. Attack Chain &amp; Signal Episodes ({len(sig)})</h2>']
     if not sig:
         out.append('<div class="pdf-empty">No non-baseline signal episodes recorded.</div>')
     else:
@@ -604,10 +650,10 @@ def _sec_attack_chain(snap, marked_set, scrub):
             chain_b = '<span class="pdf-badge b-chain">CHAIN</span>' if ep.get("state") == "chain" else ""
             hosts = ", ".join(ep.get("hosts") or [])
             lk = ep.get("link") or {}
-            lk_s = (f'Linked to <strong>{_e(lk["to"])}</strong> via {_e(scrub((lk.get("via") or {}).get("value") or ""))}'
+            lk_s = (f'Linked to {_ep_link(lk["to"])} via {_e(scrub((lk.get("via") or {}).get("value") or ""))}'
                     if lk.get("to") else "")
             out.append(
-                f'<div class="card pdf-ep sev-{_e(sev)}" data-ep="{_e(ep["id"])}">'
+                f'<div class="card pdf-ep sev-{_e(sev)}" id="ep-{_e(ep["id"])}" data-ep="{_e(ep["id"])}">'
                 '<div class="pdf-card-top">'
                 f'<span class="pdf-badge b-{_e(sev)}">{_e(ep["id"])} · {_e(sev.upper())}</span>'
                 f'{chain_b}'
@@ -627,7 +673,7 @@ def _sec_attack_chain(snap, marked_set, scrub):
                    f'<h3>Baseline / Analyst-Marked Episodes ({len(base)})</h3>')
         for ep in base:
             out.append(
-                f'<div class="card pdf-ep ws-marked" data-ep="{_e(ep["id"])}">'
+                f'<div class="card pdf-ep ws-marked" id="ep-{_e(ep["id"])}" data-ep="{_e(ep["id"])}">'
                 f'<div class="pdf-card-top"><span class="pdf-badge b-low">{_e(ep["id"])}</span>'
                 f'<span class="pdf-badge b-src">{_e(ep.get("source") or "—")}</span>'
                 f'<span class="pdf-ep-title">{_e(scrub(ep.get("headline") or ep.get("what") or ""))}</span>'
@@ -636,7 +682,7 @@ def _sec_attack_chain(snap, marked_set, scrub):
             )
         out.append('</div>')
     out.append('</section>')
-    return "\n".join(out)
+    return "\n".join(out), len(sig), len(base)
 
 
 def _cred_priority_group(c):
@@ -659,7 +705,7 @@ def _sec_credentials(creds):
     tok_rows = [c for c in rows if _cred_priority_group(c) == "tokens"]
     oth_rows = [c for c in rows if _cred_priority_group(c) == "other"]
 
-    out = ['<section class="pdf-sec pdf-break"><h2>Credentials found</h2>']
+    out = ['<section class="pdf-sec pdf-break" id="sec-creds"><h2>Credentials found</h2>']
     out.append(
         '<div class="pdf-chips" style="margin-bottom:10px">'
         f'<span class="pdf-badge b-high">{len(pw_rows)} Clear Password(s)</span>'
@@ -669,30 +715,30 @@ def _sec_credentials(creds):
     )
     if not rows:
         out.append('<div class="pdf-empty">No credentials or secret patterns were extracted in this investigation.</div></section>')
-        return "\n".join(out)
+        return "\n".join(out), (0, 0, 0)
 
     def render_table(title_txt, badge_cls, items, show_samples=True):
         if not items:
             return ""
         t = [f'<div class="pdf-subsec"><h3 class="pdf-cred-hdr {badge_cls}">{_e(title_txt)} ({len(items)})</h3>',
              '<table class="pdf-tbl"><thead><tr>'
-             '<th>Ref</th><th>Type</th><th>Account</th><th>Value</th><th>Verdict</th><th>Where Seen</th>'
+             '<th>Ref</th><th>Type</th><th>Account</th><th>Value</th><th>Verdict</th><th>Where Seen &amp; Episodes</th>'
              '</tr></thead><tbody>']
         for c in items:
             is_clear = c.get("verdict") == "in clear"
             val_html = (f'<code class="cred-secret" data-ref="{_e(c.get("ref"))}">{_e(c.get("value"))}</code>'
-                        if is_clear else f'<code class="pdf-code">{_e(_trunc(c.get("value") or "—", 90))}</code>')
+                        if is_clear else f'<code class="pdf-code">{_e(c.get("value") or "—")}</code>')
             where = " · ".join(x for x in [
                 ", ".join(c.get("hosts") or []),
                 ", ".join(c.get("channels") or []),
                 ", ".join(c.get("sources") or []),
             ] if x) or "—"
-            steps_s = (" · " + ", ".join(c.get("steps") or [])) if c.get("steps") else ""
+            ep_chips = f'<div class="pdf-chips">{_ep_links(c.get("steps") or [])}</div>' if c.get("steps") else ""
             smp_html = ""
             if show_samples and (c.get("samples") or []):
                 st, sh, ssrc, sraw = c["samples"][0]
                 smp_html = (f'<div class="pdf-raw-snip"><span class="pdf-muted">{_e(_utc(st, True))} · {_e(sh)}</span> '
-                            f'<code>{_e(_trunc(sraw, 220))}</code></div>')
+                            f'<code>{_e(sraw)}</code></div>')
             t.append(
                 '<tr>'
                 f'<td class="mono">{_e(c.get("ref"))}</td>'
@@ -700,7 +746,7 @@ def _sec_credentials(creds):
                 f'<td class="mono"><strong>{_e(c.get("account") or "not named")}</strong></td>'
                 f'<td>{val_html}{smp_html}</td>'
                 f'<td><span class="pdf-badge {"b-high" if is_clear else "b-low"}">{_e(c.get("verdict"))}</span></td>'
-                f'<td class="mono small">{_e(where)}{_e(steps_s)}</td>'
+                f'<td class="mono small">{_e(where)}{ep_chips}</td>'
                 '</tr>'
             )
         t.append('</tbody></table></div>')
@@ -710,7 +756,7 @@ def _sec_credentials(creds):
     out.append(render_table("4.2 API Keys, Session Tokens, JWTs & Private Keys", "hdr-med", tok_rows, show_samples=False))
     out.append(render_table("4.3 Password Hashes, Redacted & Placeholders (Verification Ledger)", "hdr-low", oth_rows, show_samples=False))
     out.append('</section>')
-    return "\n".join(out)
+    return "\n".join(out), (len(pw_rows), len(tok_rows), len(oth_rows))
 
 
 def _sec_logons_and_activity(snap):
@@ -719,9 +765,9 @@ def _sec_logons_and_activity(snap):
     profs = lg.get("accounts") or []
     rows = lg.get("rows") or []
     if not profs and not rows and not lg.get("summary"):
-        return ""
+        return "", 0
 
-    out = ['<section class="pdf-sec pdf-break"><h2>5. Suspicious Logon &amp; Compromised Account Activity</h2>']
+    out = ['<section class="pdf-sec pdf-break" id="sec-logons"><h2>5. Suspicious Logon &amp; Compromised Account Activity</h2>']
     if lg.get("summary"):
         out.append(f'<p class="pdf-callout">{_e(lg["summary"])}</p>')
 
@@ -744,7 +790,6 @@ def _sec_logons_and_activity(snap):
                 + '</div></div>'
             )
 
-            # 5a. What this account checked / accessed across logs
             acts = p.get("actions") or []
             asrcs = p.get("activity_sources") or []
             if acts:
@@ -755,7 +800,7 @@ def _sec_logons_and_activity(snap):
                 for a in acts[:12]:
                     objs = " · ".join(a.get("objects") or [])
                     desc = " — ".join(x for x in [a.get("summary") or "", objs] if x) or (a.get("sig") or "—")
-                    smp = (f'<div class="pdf-raw-snip"><code>{_e(_trunc(a["sample_raw"], 200))}</code></div>'
+                    smp = (f'<div class="pdf-raw-snip"><code>{_e(a["sample_raw"])}</code></div>'
                            if a.get("sample_raw") else "")
                     out.append(
                         f'<tr><td class="mono small">{_e(a.get("source"))}</td>'
@@ -773,7 +818,7 @@ def _sec_logons_and_activity(snap):
                     smp_s = ""
                     if s.get("samples"):
                         st, ssum, sraw = s["samples"][0]
-                        smp_s = _e(ssum or _trunc(sraw, 160))
+                        smp_s = _e(ssum or sraw)
                     out.append(
                         f'<tr><td class="mono small">{_e(s.get("source"))}</td>'
                         f'<td class="mono">{_num(s.get("events"))}</td>'
@@ -782,7 +827,6 @@ def _sec_logons_and_activity(snap):
                     )
                 out.append('</tbody></table>')
 
-            # 5b. Targets & services logged into
             tgts = p.get("targets") or []
             if tgts:
                 out.append(f'<h4>Targets &amp; Services Logged Into ({len(tgts)})</h4>'
@@ -805,11 +849,10 @@ def _sec_logons_and_activity(snap):
                     )
                 out.append('</tbody></table>')
 
-            # 5c. Co-occurring entities & Peak hours
             co = p.get("co_entities") or []
             if co:
                 out.append('<div class="pdf-chips" style="margin-top:6px"><span class="pdf-muted">Co-occurring entities:</span> ' + "".join(
-                    f'<span class="pdf-chip">{_e(c["typ"])}: {_e(_trunc(c["value"], 42))} ({_num(c["count"])})</span>'
+                    f'<span class="pdf-chip">{_e(c["typ"])}: {_e(c["value"])} ({_num(c["count"])})</span>'
                     for c in co[:10]
                 ) + '</div>')
             if hs.get("top_hours"):
@@ -833,10 +876,11 @@ def _sec_logons_and_activity(snap):
         out.append('</tbody></table>')
 
     out.append('</section>')
-    return "\n".join(out)
+    return "\n".join(out), (len(profs) or len(rows))
 
 
 def _sec_key_events(snap, marked_set):
+    from voyager.analyzers.incident import workspace as ws_mod
     rows = []
     for ep in (snap.get("episodes") or []):
         if ep.get("state") == "base" or ep.get("id") in marked_set:
@@ -846,44 +890,61 @@ def _sec_key_events(snap, marked_set):
             h = ev[1] if len(ev) > 1 else ""
             raw = ev[2] if len(ev) > 2 else ""
             summary = ev[3] if len(ev) > 3 else ""
-            fields = ev[4] if len(ev) > 4 and isinstance(ev[4], dict) else {}
+            fields = dict(ev[4]) if len(ev) > 4 and isinstance(ev[4], dict) else {}
+            # Re-interpret raw JSON/auditd/command events on the fly when older snapshots lacked full `command`
+            if raw and (not fields.get("command")) and (
+                '"EXECVE"' in raw or '"PROCTITLE"' in raw or '"SYSCALL"' in raw or "CommandLine" in raw
+            ):
+                new_sum, new_f = ws_mod._interpret_event(raw, h or "", ep.get("headline") or "")
+                if new_sum:
+                    summary = new_sum
+                if new_f:
+                    fields = {**fields, **new_f}
             rows.append((t or 0, ep["id"], ep.get("sev") or "low", ep.get("source") or "", h or "—",
                          summary or ep.get("headline") or "", fields, raw))
     if not rows:
-        return ""
+        return "", 0
     rows.sort(key=lambda r: r[0])
     shown = rows[:80]
-    out = [f'<section class="pdf-sec pdf-break"><h2>6. Key Interpreted Events ({len(shown)}'
+    out = [f'<section class="pdf-sec pdf-break" id="sec-events"><h2>6. Key Interpreted Events ({len(shown)}'
            f'{f" of {len(rows):,}" if len(rows) > len(shown) else ""})</h2>',
            '<table class="pdf-tbl"><thead><tr>'
-           '<th>Time (UTC)</th><th>Ep</th><th>Sev</th><th>Log Source</th><th>Host</th><th>Interpreted Event</th>'
+           '<th>Time (UTC)</th><th>Ep</th><th>Sev</th><th>Log Source</th><th>Host</th><th>Interpreted Event &amp; Full Command</th>'
            '</tr></thead><tbody>']
     for t, eid, sev, src, host, summary, fields, raw in shown:
-        f_chips = "".join(f'<span class="pdf-chip"><b>{_e(k)}=</b>{_e(_trunc(v, 48))}</span>'
-                          for k, v in list(fields.items())[:5])
-        raw_html = (f'<div class="pdf-raw-snip"><code>{_e(_trunc(raw, 240))}</code></div>' if raw else "")
+        cmd_val = str(fields.get("command") or "").strip()
+        cmd_html = (f'<div class="pdf-cmd-box"><span class="pdf-cmd-lbl">CMD</span><code>{_e(cmd_val)}</code></div>'
+                    if cmd_val else "")
+        f_chips = "".join(
+            f'<span class="pdf-chip"><b>{_e(k)}=</b>{_e(v)}</span>'
+            for k, v in list(fields.items())
+            if k != "command"
+        )
+        # Never truncate raw log excerpts — keep the full raw record with clean print wrapping
+        raw_html = (f'<div class="pdf-raw-snip"><code>{_e(raw)}</code></div>' if raw else "")
         out.append(
             f'<tr><td class="mono small">{_e(_utc(t, True))}</td>'
-            f'<td class="mono">{_e(eid)}</td>'
+            f'<td class="mono">{_ep_link(eid)}</td>'
             f'<td><span class="pdf-badge b-{_e(sev)}">{_e(sev.upper())}</span></td>'
             f'<td class="mono small">{_e(_trunc(src, 28))}</td>'
             f'<td class="mono small">{_e(host)}</td>'
             f'<td><div class="pdf-ev-sum">{_e(summary)}</div>'
+            + cmd_html
             + (f'<div class="pdf-chips">{f_chips}</div>' if f_chips else "")
             + raw_html + '</td></tr>'
         )
     out.append('</tbody></table></section>')
-    return "\n".join(out)
+    return "\n".join(out), len(rows)
 
 
 def _sec_http_network(snap):
     ha = snap.get("http_analysis") or {}
     items = ha.get("items") or []
     if not items:
-        return ""
+        return "", 0
     st = ha.get("stats") or {}
     stages = st.get("stages") or {}
-    out = [f'<section class="pdf-sec pdf-break"><h2>7. HTTP &amp; Network Payload Analysis ({len(items)})</h2>',
+    out = [f'<section class="pdf-sec pdf-break" id="sec-http"><h2>7. HTTP &amp; Network Payload Analysis ({len(items)})</h2>',
            '<div class="pdf-chips" style="margin-bottom:10px">'
            f'<span class="pdf-badge b-high">Exploitation: {_num(stages.get("exploitation", 0))}</span>'
            f'<span class="pdf-badge b-high">Extraction: {_num(stages.get("extraction", 0))}</span>'
@@ -901,22 +962,22 @@ def _sec_http_network(snap):
             f'<tr><td><span class="pdf-badge b-src">{_e(it.get("stage") or "—")}</span></td>'
             f'<td><span class="pdf-badge b-{_e(sev)}">{_e(sev.upper())}</span></td>'
             f'<td class="mono small">{_e(it.get("category") or "—")}</td>'
-            f'<td class="mono small"><strong>{_e(_trunc(tgt, 64))}</strong>'
-            + (f'<div class="pdf-raw-snip"><code>{_e(_trunc(pat, 180))}</code></div>' if pat else "")
+            f'<td class="mono small"><strong>{_e(tgt)}</strong>'
+            + (f'<div class="pdf-raw-snip"><code>{_e(pat)}</code></div>' if pat else "")
             + '</td>'
             f'<td class="mono small">{_e(it.get("src_ip") or "—")}</td>'
             f'<td class="mono">{_num(it.get("count") or 1)}</td></tr>'
         )
     out.append('</tbody></table></section>')
-    return "\n".join(out)
+    return "\n".join(out), len(items)
 
 
 def _sec_indicators_and_scope(snap):
     inds = snap.get("indicators") or []
     scope = snap.get("scope") or []
     if not inds and not scope:
-        return ""
-    out = ['<section class="pdf-sec pdf-break"><h2>8. Signal Indicators &amp; Investigation Scope</h2>']
+        return "", 0
+    out = ['<section class="pdf-sec pdf-break" id="sec-scope"><h2>8. Signal Indicators &amp; Investigation Scope</h2>']
     if inds:
         out.append(f'<h3>Signal Indicators ({len(inds)})</h3>'
                    '<table class="pdf-tbl"><thead><tr>'
@@ -926,7 +987,7 @@ def _sec_indicators_and_scope(snap):
             out.append(
                 f'<tr><td><span class="pdf-badge b-src">{_e(r.get("typ"))}</span></td>'
                 f'<td class="mono small">{_e(", ".join(r.get("values") or []))}</td>'
-                f'<td class="mono small">{_e(", ".join(r.get("episodes") or []))}</td>'
+                f'<td class="mono small"><div class="pdf-chips">{_ep_links(r.get("episodes") or [])}</div></td>'
                 f'<td class="mono small">{_e(_utc(r.get("first")))}</td></tr>'
             )
         out.append('</tbody></table>')
@@ -937,7 +998,7 @@ def _sec_indicators_and_scope(snap):
                        f'<td class="small">{_e(s.get("text"))}</td></tr>')
         out.append('</tbody></table>')
     out.append('</section>')
-    return "\n".join(out)
+    return "\n".join(out), len(inds)
 
 
 # ── Page Shell (CSS + Minimal Print Toolbar JS) ───────────────────────────────
@@ -945,6 +1006,7 @@ def _sec_indicators_and_scope(snap):
 PDF_CSS = """
 @page { size: A4; margin: 14mm 12mm; }
 * { box-sizing: border-box; }
+html { scroll-behavior: smooth; }
 body {
   margin: 0; padding: 0 24px 36px; background: #f1f5f9; color: #0f172a;
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
@@ -965,20 +1027,57 @@ body {
 .ws-print-bar button.sec { background: #1e293b; border: 1px solid #475569; color: #e2e8f0; padding: 5px 10px; font-size: 12px; }
 .ws-print-bar button:hover { filter: brightness(1.12); }
 
-.pdf-hero { border-bottom: 2px solid #0f172a; padding-bottom: 12px; margin-bottom: 14px; }
-.pdf-eyebrow { font-size: 10px; font-weight: 800; letter-spacing: .12em; color: #0284c7; }
+/* Cover Page */
+.pdf-cover-page {
+  min-height: 760px; display: flex; flex-direction: column; justify-content: space-between;
+  padding: 22px 6px 12px; border-top: 6px solid #0f172a;
+}
+.pdf-brand { font-family: ui-monospace, monospace; font-size: 14px; color: #475569; margin-bottom: 18px; }
+.pdf-brand b { color: #0284c7; }
+.pdf-eyebrow, .pdf-sec-kicker { font-size: 10.5px; font-weight: 800; letter-spacing: .14em; color: #0284c7; }
+.pdf-cover-title { margin: 8px 0 12px; font-size: 30px; line-height: 1.18; color: #0f172a; }
+.pdf-cover-lead { font-size: 14px; color: #334155; max-width: 780px; margin: 0 0 18px; padding-left: 12px; border-left: 3px solid #0284c7; }
+.pdf-cover-meta-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; margin: 14px 0; }
+.pdf-cover-meta-card { background: #f8fafc; border: 1px solid #cbd5e1; border-radius: 7px; padding: 10px 12px; }
+.pdf-cover-meta-card.pdf-span-2 { grid-column: 1 / -1; }
+.pdf-meta-k { font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: .06em; color: #64748b; margin-bottom: 4px; }
+.pdf-meta-v { font-size: 12.5px; font-weight: 600; color: #0f172a; }
+.pdf-cover-foot {
+  margin-top: 24px; padding-top: 12px; border-top: 1px solid #cbd5e1;
+  font-size: 10px; font-weight: 700; letter-spacing: .12em; color: #64748b; text-align: center;
+}
+
+/* Table of Contents / Index */
+.pdf-toc { list-style: none; margin: 12px 0 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.pdf-toc-link {
+  display: flex; align-items: center; gap: 12px; text-decoration: none; color: inherit;
+  padding: 10px 14px; background: #f8fafc; border: 1px solid #cbd5e1; border-radius: 7px;
+}
+.pdf-toc-link:hover { border-color: #0284c7; background: #f0f9ff; }
+.pdf-toc-num {
+  flex: 0 0 32px; height: 32px; border-radius: 6px; background: #0f172a; color: #ffffff;
+  font-family: ui-monospace, monospace; font-weight: 800; font-size: 13px;
+  display: inline-flex; align-items: center; justify-content: center;
+}
+.pdf-toc-main { flex: 1; display: flex; flex-direction: column; gap: 2px; }
+.pdf-toc-main strong { font-size: 13.5px; color: #0f172a; }
+.pdf-toc-desc { font-size: 11.2px; color: #475569; }
+.pdf-toc-badge {
+  font-family: ui-monospace, monospace; font-size: 10.5px; font-weight: 700;
+  background: #e2e8f0; color: #1e293b; border-radius: 5px; padding: 3px 8px; white-space: nowrap;
+}
+
 h1 { margin: 4px 0 8px; font-size: 22px; color: #0f172a; }
-h2 { margin: 22px 0 10px; padding-bottom: 5px; border-bottom: 1.5px solid #cbd5e1; font-size: 16px; color: #0f172a; break-after: avoid; }
+h2 { margin: 16px 0 10px; padding-bottom: 5px; border-bottom: 1.5px solid #cbd5e1; font-size: 17px; color: #0f172a; break-after: avoid; }
 h3 { margin: 14px 0 7px; font-size: 13.5px; color: #1e293b; break-after: avoid; }
 h4 { margin: 10px 0 5px; font-size: 11.5px; text-transform: uppercase; letter-spacing: .05em; color: #0284c7; break-after: avoid; }
-.pdf-meta { display: flex; flex-wrap: wrap; gap: 14px; font-size: 11.5px; color: #475569; }
 .ws-marks-note { font-style: italic; color: #64748b; font-size: 11.5px; margin: 6px 0 10px; }
 
 .pdf-kpi-grid { display: grid; grid-template-columns: repeat(6, 1fr); gap: 8px; margin: 12px 0 16px; }
-.pdf-kpi { background: #f8fafc; border: 1px solid #cbd5e1; border-radius: 7px; padding: 8px 10px; text-align: center; }
+.pdf-kpi { background: #f8fafc; border: 1px solid #cbd5e1; border-radius: 7px; padding: 10px 8px; text-align: center; }
 .pdf-kpi.hi { border-color: #fca5a5; background: #fef2f2; }
 .pdf-kpi.ac { border-color: #7dd3fc; background: #f0f9ff; }
-.pdf-kpi-v { font-size: 18px; font-weight: 800; font-family: ui-monospace, monospace; color: #0f172a; }
+.pdf-kpi-v { font-size: 19px; font-weight: 800; font-family: ui-monospace, monospace; color: #0f172a; }
 .pdf-kpi.hi .pdf-kpi-v { color: #b91c1c; }
 .pdf-kpi.ac .pdf-kpi-v { color: #0369a1; }
 .pdf-kpi-l { font-size: 10px; color: #475569; text-transform: uppercase; letter-spacing: .04em; margin-top: 2px; }
@@ -1017,20 +1116,21 @@ h4 { margin: 10px 0 5px; font-size: 11.5px; text-transform: uppercase; letter-sp
 .pdf-spike-title { font-size: 13px; font-weight: 700; color: #0f172a; margin: 4px 0 2px; }
 .pdf-spike-time { font-family: ui-monospace, monospace; font-size: 10.5px; color: #475569; margin-bottom: 4px; }
 .pdf-spike-sum { font-size: 11.8px; color: #1e293b; margin-bottom: 5px; }
-.pdf-spike-meta { font-size: 11px; color: #334155; margin-top: 4px; }
+.pdf-spike-meta { font-size: 11px; color: #334155; margin-top: 4px; display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
 
 .pdf-ep {
   background: #ffffff; border: 1px solid #cbd5e1; border-left: 4px solid #64748b;
-  border-radius: 6px; padding: 8px 10px; margin-bottom: 7px; break-inside: avoid;
+  border-radius: 6px; padding: 8px 10px; margin-bottom: 7px; break-inside: avoid; scroll-margin-top: 58px;
 }
+.pdf-ep:target { outline: 2px solid #0284c7; background: #f0f9ff; }
 .pdf-ep.sev-high { border-left-color: #dc2626; }
 .pdf-ep.sev-medium { border-left-color: #d97706; }
-.pdf-ep.ws-marked { opacity: .5; }
+.pdf-ep.ws-marked { opacity: .55; }
 .pdf-card-top { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .pdf-ep-title { font-weight: 700; color: #0f172a; font-size: 12.5px; }
 .pdf-ep-time { margin-left: auto; font-family: ui-monospace, monospace; font-size: 10.5px; color: #64748b; }
 .pdf-ep-sum { font-size: 11.8px; color: #334155; margin-top: 4px; }
-.pdf-ep-foot { display: flex; flex-wrap: wrap; gap: 12px; font-size: 11px; color: #475569; margin-top: 4px; }
+.pdf-ep-foot { display: flex; flex-wrap: wrap; gap: 12px; font-size: 11px; color: #475569; margin-top: 4px; align-items: center; }
 
 .pdf-cred-hdr { padding: 5px 9px; border-radius: 5px; font-size: 12.5px; }
 .pdf-cred-hdr.hdr-high { background: #fef2f2; color: #991b1b; border-left: 4px solid #dc2626; }
@@ -1051,14 +1151,32 @@ h4 { margin: 10px 0 5px; font-size: 11.5px; text-transform: uppercase; letter-sp
 .pdf-tbl th, .pdf-tbl td { border: 1px solid #cbd5e1; padding: 5px 7px; text-align: left; vertical-align: top; }
 .pdf-tbl th { background: #f1f5f9; color: #1e293b; font-weight: 700; font-size: 10.5px; text-transform: uppercase; letter-spacing: .03em; }
 .pdf-tbl tr { break-inside: avoid; }
-.pdf-raw-snip { margin-top: 4px; padding: 3px 6px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 4px; font-size: 10px; word-break: break-all; color: #334155; }
+.pdf-cmd-box {
+  margin-top: 4px; padding: 5px 8px; background: #0f172a; color: #e2e8f0;
+  border-radius: 5px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10.8px;
+  white-space: pre-wrap; word-break: break-word;
+}
+.pdf-cmd-lbl {
+  display: inline-block; background: #0284c7; color: #ffffff; font-size: 9px; font-weight: 800;
+  padding: 0 4px; border-radius: 3px; margin-right: 6px; vertical-align: 1px;
+}
+.pdf-raw-snip {
+  margin-top: 4px; padding: 4px 6px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 4px;
+  font-size: 9.8px; white-space: pre-wrap; word-break: break-word; color: #334155;
+}
 body.hide-raw .pdf-raw-snip { display: none; }
-.pdf-ev-sum { font-weight: 600; color: #0f172a; }
+.pdf-ev-sum { font-weight: 600; color: #0f172a; word-break: break-word; }
 
 .pdf-chips { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; margin-top: 4px; }
 .pdf-chip { display: inline-block; font-family: ui-monospace, monospace; font-size: 10px; background: #e2e8f0; color: #1e293b; border-radius: 4px; padding: 1px 6px; }
 .pdf-chip.is-new { background: #fef3c7; color: #92400e; border: 1px solid #f59e0b; }
-.pdf-ep-chip { display: inline-block; font-family: ui-monospace, monospace; font-size: 10px; background: #0f172a; color: #f8fafc; border-radius: 4px; padding: 1px 5px; font-weight: 700; }
+a.pdf-ep-chip, .pdf-ep-chip {
+  display: inline-block; font-family: ui-monospace, monospace; font-size: 10px; background: #0f172a; color: #f8fafc;
+  border-radius: 4px; padding: 1px 6px; font-weight: 700; text-decoration: none;
+}
+a.pdf-ep-chip:hover { background: #0284c7; color: #ffffff; }
+a.pdf-badge { text-decoration: none; }
+a.pdf-badge:hover { filter: brightness(0.94); }
 .pdf-badge { display: inline-block; font-size: 10px; font-weight: 700; border-radius: 4px; padding: 1px 6px; font-family: ui-monospace, monospace; }
 .b-high { background: #fee2e2; color: #991b1b; }
 .b-medium { background: #fef3c7; color: #92400e; }
@@ -1070,11 +1188,15 @@ body.hide-raw .pdf-raw-snip { display: none; }
 .pdf-muted { color: #64748b; font-size: 11px; }
 .pdf-empty { padding: 10px; color: #64748b; font-style: italic; background: #f8fafc; border: 1px dashed #cbd5e1; border-radius: 6px; }
 
+.pdf-sec { scroll-margin-top: 56px; }
+.pdf-sec.pdf-break { margin-top: 28px; padding-top: 10px; border-top: 2px dashed #e2e8f0; }
+
 @media print {
   body { background: #ffffff !important; padding: 0 !important; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
   .pdf-page { max-width: none !important; box-shadow: none !important; padding: 0 !important; }
   .ws-print-bar { display: none !important; }
-  .pdf-break { break-before: page; page-break-before: always; }
+  .pdf-cover-page { min-height: 255mm; }
+  .pdf-sec.pdf-break { margin-top: 0 !important; padding-top: 0 !important; border-top: 0 !important; break-before: page; page-break-before: always; }
   .pdf-ans, .pdf-ep, .pdf-spike-card, .pdf-vis-block, .pdf-acct-card { break-inside: avoid; }
   h1, h2, h3, h4 { break-after: avoid; }
 }
@@ -1091,6 +1213,17 @@ PDF_JS = """(function(){
   if (baseChk && baseWrap) {
     baseChk.addEventListener('change', function(){ baseWrap.hidden = !baseChk.checked; });
   }
+  // Clicking an #ep-E## link pointing to a hidden baseline episode reveals it before jumping
+  document.addEventListener('click', function(ev){
+    var a = ev.target && ev.target.closest ? ev.target.closest('a[href^="#ep-"]') : null;
+    if (!a || !baseWrap || !baseWrap.hidden) return;
+    var tgt = document.getElementById(a.getAttribute('href').slice(1));
+    if (tgt && baseWrap.contains(tgt)) {
+      baseWrap.hidden = false;
+      if (baseChk) baseChk.checked = true;
+    }
+  });
+
   var rawChk = document.getElementById('pdf-chk-raw');
   if (rawChk) {
     rawChk.addEventListener('change', function(){ document.body.classList.toggle('hide-raw', !rawChk.checked); });
@@ -1105,7 +1238,6 @@ PDF_JS = """(function(){
       });
     });
   }
-  // Optional live Workspace canvas screenshot handoff (captured when clicking PDF Report in Workspace)
   var shotBtn = document.getElementById('pdf-toggle-shot');
   var liveBox = document.getElementById('pdf-live-shot');
   var liveImg = document.getElementById('pdf-live-img');
@@ -1139,8 +1271,9 @@ PDF_JS = """(function(){
 })();"""
 
 
-def render_pdf_report(title, snap, creds=None, marked=None, slug="", report_version=32):
-    """Build the complete Workspace-powered printable PDF report HTML."""
+def render_pdf_report(title, snap, creds=None, marked=None, slug="", report_version=33):
+    """Build the complete Workspace-powered printable PDF report HTML with Cover, Index,
+    per-section page breaks, hyperlinked uncollapsed E## references, and full command/raw detail."""
     marked_list = list(marked or [])
     marked_set = set(marked_list)
     scrub = _make_scrubber(creds)
@@ -1157,15 +1290,60 @@ def render_pdf_report(title, snap, creds=None, marked=None, slug="", report_vers
         '</div></div>'
     )
 
+    sec_cover = _sec_cover(title, snap, marked_list, scrub)
+    sec_exec = _sec_executive(snap, scrub)
+    sec_forest, n_spikes = _sec_forest_to_trees(snap, marked_set, scrub)
+    sec_chain, n_sig, n_base = _sec_attack_chain(snap, marked_set, scrub)
+    sec_creds, (n_pw, n_tok, n_oth) = _sec_credentials(creds)
+    sec_logons, n_accts = _sec_logons_and_activity(snap)
+    sec_events, n_events = _sec_key_events(snap, marked_set)
+    sec_http, n_http = _sec_http_network(snap)
+    sec_scope, n_inds = _sec_indicators_and_scope(snap)
+
+    toc = [
+        ("1", "sec-exec", "Executive Summary",
+         "Attack Chain executive cards (How it started, Commands, Credentials, Logons, IDS) & priority response actions.",
+         f"{len(snap.get('answers') or [])} summary cards"),
+        ("2", "sec-forest", "Forest to Trees: Topology, Timeline & Activity Spikes",
+         "Entity & attack relationship diagram, multi-lane activity timeline, and focused spike mini-charts.",
+         f"{n_spikes} spike(s) / peaks"),
+        ("3", "sec-chain", "Attack Chain & Signal Episodes",
+         "Chronological investigation storyline with linked detections, hosts, and baseline annotations.",
+         f"{n_sig} signal" + (f" · {n_base} baseline" if n_base else "")),
+        ("4", "sec-creds", "Credentials found",
+         "Exposed secrets prioritized by type: clear-text passwords first, then API keys/tokens/JWTs, then hashes.",
+         f"{n_pw} password(s) · {n_tok} token(s)"),
+    ]
+    if sec_logons:
+        toc.append(("5", "sec-logons", "Suspicious Logon & Compromised Account Activity",
+                    "Consolidated per-account logon targets, cross-log actions checked, client programs, and hourly rates.",
+                    f"{n_accts} account(s)"))
+    if sec_events:
+        toc.append(("6", "sec-events", "Key Interpreted Events",
+                    "Chronological human-readable events with full executed commands (arguments intact) and raw records.",
+                    f"{n_events:,} event(s)"))
+    if sec_http:
+        toc.append(("7", "sec-http", "HTTP & Network Payload Analysis",
+                    "Attack-stage classification and matched web/network payloads across targeted sites.",
+                    f"{n_http} match(es)"))
+    if sec_scope:
+        toc.append(("8", "sec-scope", "Signal Indicators & Investigation Scope",
+                    "Extracted signal indicators, log sources read/unpulled, and detection criteria.",
+                    f"{n_inds} indicator group(s)"))
+
+    sec_index = _sec_index(toc)
+
     sections = [
-        _sec_executive(title, snap, marked_list, scrub),
-        _sec_forest_to_trees(snap, marked_set, scrub),
-        _sec_attack_chain(snap, marked_set, scrub),
-        _sec_credentials(creds),
-        _sec_logons_and_activity(snap),
-        _sec_key_events(snap, marked_set),
-        _sec_http_network(snap),
-        _sec_indicators_and_scope(snap),
+        sec_cover,
+        sec_index,
+        sec_exec,
+        sec_forest,
+        sec_chain,
+        sec_creds,
+        sec_logons,
+        sec_events,
+        sec_http,
+        sec_scope,
     ]
 
     meta_json = json_for_script({"slug": slug, "title": str(title)})
