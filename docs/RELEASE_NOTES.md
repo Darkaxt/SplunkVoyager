@@ -1,5 +1,19 @@
 # Release notes
 
+## Release 18.24 (2026-12-13): Time-Consistent Chained Compromise Paths & Link-Strength Scoring
+
+- **Strictly Time-Consistent Attack-Chain Path Engine (`voyager/analyzers/incident/workspace.py`):**
+  - Added `_compute_compromise_chains()` running a Pareto-pruned, forward-in-time max-strength path search (`_CHAIN_MAX_HOPS = 4`, 5-minute clock-skew tolerance) from the **Main Anchor** (primary investigated account / earliest compromised account / first key entity) to every compromised or at-risk account, credential, and host.
+  - Strictly enforces **temporal causality**: hops that ended before the anchor/arrival timestamp (`t1 < t_arr - 300s`) are rejected and explicitly labeled **`Out of time order (ended before <anchor>)`** (never allowing backward-in-time causal links!).
+  - Weights each hop by forensic evidence strength (`user_cred`, `ids_cmd`, HTTP `exploitation/extraction`, logon after lockout/failure, credential exposure, shared host/IP), tight temporal proximity (`≤ 15m` boost vs. multi-day decay), hop decay (`× 0.88`), and noisy hub penalties (`> 6` accounts on one host).
+  - Feeds chain strength directly back into Compromise vs. Log-Leak triage: strong forward-in-time chains (`≥ 65%`) promote at-risk accounts/credentials to **Likely Compromise** with the exact hop trail as evidence, while unlinked / out-of-time-order credentials are flagged as likely unrelated log leaks.
+  - Strictly preserves security invariant `Y2/L2`: `cred_key` bridges are collapsed into clean `account ↔ host` edges so clear-text passwords never enter `snap["assessment"]["chains"]`.
+- **Interactive Workspace & PDF Graph Chain Overlay (`workspace.js`, `workspace.css`, `pdf_report.py`):**
+  - Added a glowing directional **Compromise Chain Overlay** on both the live Maltego `<canvas>` (toggleable via `Filters → Compromise chains`) and the **PDF Vector SVG** (`Light` & `Dark`), marking the **`★ MAIN ANCHOR`**, numbered step circles (`1`, `2`, ...), and compact **`⛓ XX% · Nh`** likelihood pills on reached targets.
+  - Added a **`Main Anchor:` dropdown** in the Attack Chain Triage panel plus **right-click node → `⛓ Set as Main Anchor (Recompute Chains)`** so analysts can pivot the starting account live in the browser, and click any Blast-Radius row to isolate its exact hop-by-hop chain on the canvas.
+  - Added the **`Chain from <anchor>`** column (badge + time-stamped hop trail) to Workspace Attack Chain / Credentials and PDF Sections 1.1 & 4.
+  - Bumped `REPORT_VERSION = 39`.
+
 ## Release 18.23 (2026-12-13): Compromise vs. Passive Log Leaks Triage & Blast-Radius Assessment
 
 - **Exposure & Compromise Triage Engine (`voyager/analyzers/incident/workspace.py`):**

@@ -941,6 +941,104 @@ class RouteTest(unittest.TestCase):
         for sec in (pw_comp, pw_risk, pw_leak):
             self.assertNotIn(sec, before_creds)
 
+    def test_compromise_chains_enforce_time_consistency_and_link_strength(self):
+        """Release 18.24: Time-consistent Chained Compromise Paths compute forward-in-time link strength from
+        the Main Anchor, promote strongly chained at-risk accounts, strictly reject backward-in-time hops
+        ('Out of time order'), and render the chain overlay in the PDF Vector SVG without leaking secrets."""
+        from voyager.analyzers.incident import pdf_report, workspace as ws_mod
+
+        pw_fwd = "FwdSecret11!"
+        pw_old = "OldSecret22!"
+        pw_far = "FarSecret33!"
+
+        res = {
+            "hits": [
+                {"t": 1700001300, "host": "app-01", "idx": "app", "st": "log", "raw": f"user=svc_db password={pw_fwd}"},
+                {"t": 1700000100, "host": "app-01", "idx": "app", "st": "log", "raw": f"user=svc_old password={pw_old}"},
+                {"t": 1700001400, "host": "other-09", "idx": "app", "st": "log", "raw": f"user=svc_far password={pw_far}"},
+            ],
+            "logons": {"analysis": {"logons": 20}},
+        }
+        model = {
+            "creds": [
+                # K1: exposed on app-01 at t=1700001300 (5 min AFTER alice compromised app-01 at 1700001000!)
+                {"n": "K1", "value": pw_fwd, "verdict": "in clear", "why": "readable", "shape": "12 chars",
+                 "account": "svc_db", "fields": ["password field"], "channels": ["log"], "sources": ["app · log"],
+                 "hosts": ["app-01"], "t0": 1700001300, "t1": 1700001300, "events": 1, "steps": [{"n": "E2"}], "hits": [0], "runs": []},
+                # K2: exposed on app-01 at t=1700000100 (15 min BEFORE alice ever touched app-01 -> out of time order!)
+                {"n": "K2", "value": pw_old, "verdict": "in clear", "why": "readable", "shape": "12 chars",
+                 "account": "svc_old", "fields": ["password field"], "channels": ["log"], "sources": ["app · log"],
+                 "hosts": ["app-01"], "t0": 1700000100, "t1": 1700000100, "events": 1, "steps": [{"n": "E3"}], "hits": [1], "runs": []},
+                # K3: on completely disconnected host other-09
+                {"n": "K3", "value": pw_far, "verdict": "in clear", "why": "readable", "shape": "12 chars",
+                 "account": "svc_far", "fields": ["password field"], "channels": ["log"], "sources": ["app · log"],
+                 "hosts": ["other-09"], "t0": 1700001400, "t1": 1700001400, "events": 1, "steps": [{"n": "E4"}], "hits": [2], "runs": []},
+            ],
+            "steps": [],
+            "context": [],
+        }
+        account_profiles = [
+            {"account": "alice", "ok": 5, "bad": 30, "locked": 1, "after_lock": True, "after_failures": [],
+             "first_t": 1700001000, "last_t": 1700001200,
+             "top_sources": [["198.51.100.77", 5]], "top_sourcetypes": [["XmlWinEventLog", 35]],
+             "targets": [{"host": "app-01", "target": "app-01", "label": "app-01", "ok": 5, "bad": 30,
+                          "after_lock": True, "t0": 1700001000, "t1": 1700001100}],
+             "actions": [], "is_compromised": True, "compromise_reasons": ["logon after lockout"]},
+        ]
+        assess = ws_mod._assess_exposure_and_compromise(res, model, [], account_profiles, {"items": []}, [], [])
+        rels = ws_mod._build_relations([], model["creds"], {}, [], {"items": []}, ["alice"], assessment=assess)
+        # Add direct alice -> app-01 relation at t=1700001000 so graph SVG also contains both endpoints
+        rels.append({
+            "from_typ": "account", "from_val": "alice", "to_typ": "host", "to_val": "app-01",
+            "label": "Logon after lockout", "cat": "logon", "sev": "high", "hard": False, "relevant": True,
+            "episodes": ["E1"], "sources": ["win · sec"], "count": 5, "t0": 1700001000, "t1": 1700001100, "summary": "",
+        })
+        chains = ws_mod._compute_compromise_chains(res, model, rels, account_profiles, assess, ["alice"], cred_key_map={})
+        assess["chains"] = chains
+
+        self.assertEqual(chains["anchor"]["label"], "alice")
+        by_tgt = {p["target"]: p for p in chains["paths"]}
+
+        # 1. Forward-in-time svc_db: alice -> app-01 (1700001000) -> svc_db (1700001300) = High strength (>= 65%) & promoted!
+        self.assertGreaterEqual(by_tgt["svc_db"]["pct"], 65)
+        self.assertEqual(by_tgt["svc_db"]["likelihood"], "high")
+        self.assertEqual(by_tgt["svc_db"]["hop_count"], 2)
+        self.assertEqual(assess["by_ref"]["K1"]["tier"], "compromise")
+
+        # 2. Backward-in-time svc_old (t=1700000100 < alice's 1700001000 - 300s): REJECTED as Out of time order!
+        self.assertEqual(by_tgt["svc_old"]["pct"], 0)
+        self.assertEqual(by_tgt["svc_old"]["likelihood"], "unlinked")
+        self.assertIn("Out of time order", by_tgt["svc_old"]["blocked_reason"])
+
+        # 3. Disconnected svc_far: Unlinked!
+        self.assertEqual(by_tgt["svc_far"]["pct"], 0)
+        self.assertEqual(by_tgt["svc_far"]["likelihood"], "unlinked")
+        self.assertIn("Unlinked", by_tgt["svc_far"]["blocked_reason"])
+
+        # 4. Zero clear-text secrets inside chains payload
+        chains_json = json.dumps(chains)
+        for sec in (pw_fwd, pw_old, pw_far):
+            self.assertNotIn(sec, chains_json)
+
+        # 5. PDF Vector SVG renders compromise chain overlay, anchor badge & Section 1.1 chain column
+        creds_rows = ws_mod.creds_payload(model, res, assessment=assess)
+        snap = {
+            "title": "Chain Case", "keys": ["alice"], "period": [1700000000, 1700002000], "written": 1700002000,
+            "kpis": {"episodes_signal": 2, "high_sev_count": 1}, "answers": [], "series": {},
+            "assessment": {k: v for k, v in assess.items() if k != "by_ref"},
+            "episodes": [], "relations": rels,
+            "entities": [{"value": "alice", "typ": "account", "kind": "account", "key": True, "sev": "high", "sources": ["win · sec"]}],
+            "logons": {}, "http_analysis": {}, "indicators": [], "actions": [], "scope": [],
+        }
+        page = pdf_report.render_pdf_report("Chain Case", snap, creds=creds_rows, marked=[])
+        self.assertIn('class="pdf-chain-overlay"', page)
+        self.assertIn("★ MAIN ANCHOR", page)
+        self.assertIn("Chain from alice", page)
+        self.assertIn("Out of time order", page)
+        before_creds = page[:page.index("<h2>Credentials found</h2>")]
+        for sec in (pw_fwd, pw_old, pw_far):
+            self.assertNotIn(sec, before_creds)
+
     def test_the_export_is_one_self_contained_report_with_the_marks(self):
         """R12: one HTML file holding the interactive Maltego workspace, timeline, focused report and marks,
         nothing fetched: it opens offline and never uses unsafe HTML sinks."""

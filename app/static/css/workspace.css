@@ -878,6 +878,14 @@ body:has(#ws) .container, body:has(#ws) main { max-width: none !important; margi
 }
 .assess-gaps ul { margin: 4px 0 0; padding-left: 16px; }
 .assess-reason { font-size: 11px; color: var(--ws-muted); margin-top: 3px; line-height: 1.35; }
+.assess-hdr { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
+.assess-anchor-ctl { display: inline-flex; align-items: center; gap: 6px; font-size: 11.5px; color: var(--ws-muted); }
+.assess-anchor-ctl select {
+  background: var(--ws-bg); color: var(--ws-text); border: 1px solid var(--ws-border-hi);
+  border-radius: 5px; padding: 3px 7px; font-size: 11.5px; font-family: var(--ws-mono);
+}
+.chain-trail { font-family: var(--ws-mono); font-size: 10.5px; color: #cbd5e1; margin-top: 3px; line-height: 1.35; }
+.chain-row-on { background: rgba(244, 63, 94, .12) !important; outline: 1px solid rgba(244, 63, 94, .45); }
 
 @media print {
   body, .ws, .ws-shell, .ws-center, .ws-dock, .ws-report-host {

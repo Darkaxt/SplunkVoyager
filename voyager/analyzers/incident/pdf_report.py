@@ -452,7 +452,16 @@ def _build_pdf_graph_data(snap, scrub):
     for n in keep_list:
         px, py = py_pos.get(n["id"], (0.0, 0.0))
         n["x"], n["y"] = round(px, 1), round(py, 1)
-    return {"nodes": keep_list, "edges": edges}
+    raw_chains = (snap.get("assessment") or {}).get("chains") or {}
+    graph_chains = {
+        "anchor": raw_chains.get("anchor"),
+        "paths": [
+            {k: v for k, v in p.items() if k != "cred_refs"}
+            for p in (raw_chains.get("paths") or [])
+            if (p.get("pct") or 0) >= 35 and (p.get("hops") or [])
+        ][:12],
+    } if raw_chains.get("anchor") else {}
+    return {"nodes": keep_list, "edges": edges, "chains": graph_chains}
 
 
 def _layout_force_py(nodes, edges):
@@ -667,6 +676,72 @@ def _render_graph_svg(graph_data):
         lbl = _trunc(n["label"], 30)
         parts.append(f'<text x="{x:.1f}" y="{y + r + 13.5 * sc:.1f}" text-anchor="middle" font-size="{10.0 * sc:.1f}" '
                      f'font-weight="{"700" if n["is_key"] else "600"}" fill="#0f172a">{_e(lbl)}</text>')
+
+    # 4. Time-Consistent Compromise Chain Overlay (Main Anchor -> Reached Compromised/At-Risk Targets)
+    chains = graph_data.get("chains") or {}
+    anchor = chains.get("anchor") or {}
+    reached = [p for p in (chains.get("paths") or []) if (p.get("pct") or 0) >= 35 and (p.get("hops") or [])]
+    if anchor and reached:
+        pos_by_low = {str(n["label"]).lower(): pos[n["id"]] for n in nodes if n["id"] in pos}
+
+        def _cpos(nid, lbl):
+            if nid in pos:
+                return pos[nid]
+            return pos_by_low.get(str(lbl or "").lower())
+
+        parts.append('<g class="pdf-chain-overlay">')
+        apos = _cpos(anchor.get("id"), anchor.get("label"))
+        if apos:
+            ax, ay = apos
+            ar = 22.0 * sc
+            parts.append(f'<circle cx="{ax:.1f}" cy="{ay:.1f}" r="{ar:.1f}" fill="none" stroke="#e11d48" '
+                         f'stroke-width="{2.0 * sc:.2f}" stroke-dasharray="{4 * sc:.1f},{3 * sc:.1f}"/>')
+            aw = 76.0 * sc
+            ah = 13.5 * sc
+            parts.append(f'<rect x="{ax - aw/2:.1f}" y="{ay - ar - ah - 3 * sc:.1f}" width="{aw:.1f}" height="{ah:.1f}" '
+                         f'rx="{3.5 * sc:.1f}" fill="#881337" stroke="#fb7185" stroke-width="{0.8 * sc:.2f}"/>')
+            parts.append(f'<text x="{ax:.1f}" y="{ay - ar - ah * 0.28 - 3 * sc:.1f}" text-anchor="middle" '
+                         f'font-size="{7.8 * sc:.1f}" font-family="ui-monospace,monospace" font-weight="700" fill="#ffe4e6">★ MAIN ANCHOR</text>')
+        seen_hops = set()
+        for cp in reached[:8]:
+            is_hi = (cp.get("pct") or 0) >= 65
+            col = "#e11d48" if is_hi else "#d97706"
+            for idx_h, h in enumerate(cp.get("hops") or [], 1):
+                u_p = _cpos(h.get("from_id"), h.get("from"))
+                v_p = _cpos(h.get("to_id"), h.get("to"))
+                if not u_p or not v_p:
+                    continue
+                hk = (round(u_p[0], 1), round(u_p[1], 1), round(v_p[0], 1), round(v_p[1], 1))
+                if hk in seen_hops:
+                    continue
+                seen_hops.add(hk)
+                x1, y1 = u_p
+                x2, y2 = v_p
+                dx, dy = x2 - x1, y2 - y1
+                dist = max(1.0, math.hypot(dx, dy))
+                pad = 19.0 * sc
+                sx, sy = x1 + (dx / dist) * pad, y1 + (dy / dist) * pad
+                tx, ty = x2 - (dx / dist) * pad, y2 - (dy / dist) * pad
+                off = 22.0 * sc
+                cx, cy = (sx + tx) / 2.0 + (-dy / dist) * off, (sy + ty) / 2.0 + (dx / dist) * off
+                parts.append(f'<path d="M {sx:.1f} {sy:.1f} Q {cx:.1f} {cy:.1f} {tx:.1f} {ty:.1f}" fill="none" '
+                             f'stroke="{col}" stroke-width="{2.6 * sc:.2f}" stroke-dasharray="{7 * sc:.1f},{4 * sc:.1f}" '
+                             f'opacity="0.92" marker-end="url(#arr-{"high" if is_hi else "medium"})"/>')
+                mx, my = (sx + 2 * cx + tx) / 4.0, (sy + 2 * cy + ty) / 4.0
+                parts.append(f'<circle cx="{mx:.1f}" cy="{my:.1f}" r="{7.2 * sc:.1f}" fill="{col}" stroke="#ffffff" stroke-width="{1.2 * sc:.2f}"/>')
+                parts.append(f'<text x="{mx:.1f}" y="{my + 2.8 * sc:.1f}" text-anchor="middle" font-size="{8.2 * sc:.1f}" '
+                             f'font-family="ui-monospace,monospace" font-weight="700" fill="#ffffff">{idx_h}</text>')
+            t_p = _cpos(cp.get("target_id"), cp.get("target"))
+            if t_p:
+                tx, ty = t_p
+                pill = f'⛓ {int(cp["pct"])}% · {int(cp["hop_count"])}h'
+                pw = max(48.0 * sc, len(pill) * 5.0 * sc + 10.0 * sc)
+                ph = 13.5 * sc
+                parts.append(f'<rect x="{tx - pw/2:.1f}" y="{ty - 22 * sc - ph:.1f}" width="{pw:.1f}" height="{ph:.1f}" '
+                             f'rx="{3.5 * sc:.1f}" fill="{"#9f1239" if is_hi else "#92400e"}" stroke="{col}" stroke-width="{0.9 * sc:.2f}"/>')
+                parts.append(f'<text x="{tx:.1f}" y="{ty - 22 * sc - ph * 0.28:.1f}" text-anchor="middle" '
+                             f'font-size="{7.8 * sc:.1f}" font-family="ui-monospace,monospace" font-weight="700" fill="#ffffff">{_e(pill)}</text>')
+        parts.append('</g>')
 
     parts.append("</svg>")
     return "\n".join(parts)
@@ -908,6 +983,29 @@ def _sec_index(toc_entries):
     )
 
 
+def _chain_badge_pdf(lk, label):
+    t = str(lk or "").lower()
+    if t == "anchor":
+        return "b-chain", "★ Main Anchor"
+    if t == "high":
+        return "b-high", f"⛓ {label or 'High'}"
+    if t == "moderate":
+        return "b-medium", f"⛓ {label or 'Plausible'}"
+    if t == "weak":
+        return "b-low", f"⛓ {label or 'Weak'}"
+    return "b-low", label or "Unlinked"
+
+
+def _chain_trail_pdf(hops, scrub):
+    if not hops:
+        return ""
+    parts = [scrub(hops[0].get("from") or "")]
+    for h in hops:
+        t_s = f" @{_utc_short(h.get('t0'))}" if h.get("t0") else ""
+        parts.append(f"→ [{_trunc(scrub(h.get('label') or ''), 22)}{t_s}] → {scrub(h.get('to') or '')}")
+    return " ".join(parts)
+
+
 def _tier_badge_pdf(tier):
     t = str(tier or "").lower()
     if t == "compromise":
@@ -971,15 +1069,24 @@ def _sec_executive(snap, scrub):
             '</div>'
         )
         if br:
+            anc_lbl = ((assess.get("chains") or {}).get("anchor") or {}).get("label") or ""
+            chain_hdr = f"Chain from {_e(_trunc(anc_lbl, 18))}" if anc_lbl else "Compromise Chain"
             out.append(
                 '<h4>What Could Have Been Compromised (Blast Radius)</h4>'
                 '<table class="pdf-tbl"><thead><tr>'
-                '<th>Asset</th><th>Assessment</th><th>Exposure Vector</th><th>Evidence &amp; Touched Targets</th><th>Episodes</th>'
+                f'<th>Asset</th><th>Assessment</th><th>{chain_hdr}</th><th>Exposure &amp; Evidence</th><th>Episodes</th>'
                 '</tr></thead><tbody>'
             )
             for b in br[:16]:
                 bcls, btxt = _tier_badge_pdf(b.get("tier"))
+                ccls, ctxt = _chain_badge_pdf(b.get("chain_likelihood"), b.get("chain_label"))
+                trail_s = _chain_trail_pdf(b.get("chain_hops") or [], scrub)
+                chain_html = (
+                    f'<span class="pdf-badge {ccls}">{_e(ctxt)}</span>'
+                    + (f'<div class="pdf-assess-sub mono">{_e(trail_s)}</div>' if trail_s else "")
+                )
                 reasons_s = " · ".join(scrub(r) for r in (b.get("reasons") or []))
+                exp_s = f'<div class="pdf-muted">{_e(b.get("exposure_vector"))}</div>' if b.get("exposure_vector") else ""
                 post_s = (f'<div class="pdf-assess-sub" style="color:#b45309"><b>Post-exposure:</b> {_e(scrub(b["post_use"]))}</div>'
                           if b.get("post_use") else "")
                 touched_html = (
@@ -994,8 +1101,8 @@ def _sec_executive(snap, scrub):
                     f'<td class="mono"><strong>{_e(scrub(b.get("asset") or ""))}</strong>'
                     f'<div class="pdf-muted">{_e(b.get("kind") or "")}</div></td>'
                     f'<td><span class="pdf-badge {bcls}">{_e(btxt)}</span></td>'
-                    f'<td class="small">{_e(b.get("exposure_vector") or "—")}</td>'
-                    f'<td class="small"><div>{_e(reasons_s or "—")}</div>{post_s}{touched_html}</td>'
+                    f'<td class="small">{chain_html}</td>'
+                    f'<td class="small">{exp_s}<div>{_e(reasons_s or "—")}</div>{post_s}{touched_html}</td>'
                     f'<td class="mono small"><div class="pdf-chips">{ep_html}</div></td>'
                     '</tr>'
                 )
@@ -1122,6 +1229,7 @@ def _sec_forest_to_trees(snap, marked_set, scrub, graph_data):
         '<span><i style="background:#7c3aed"></i>User ↔ Password</span>'
         '<span><i style="background:#64748b"></i>Context</span>'
         '<span><i style="background:rgba(2,132,199,.18);border:1px dashed #0284c7"></i>Log source area</span>'
+        '<span><i style="background:#e11d48;border:1px dashed #881337"></i>Time-ordered chain</span>'
         '</div></div>'
         '<div id="pdf-live-shot" class="pdf-live-shot" hidden>'
         '<img id="pdf-live-img" alt="Live Workspace Graph Snapshot">'
@@ -1303,8 +1411,16 @@ def _sec_credentials(creds, snap=None):
             tcls, ttxt = _tier_badge_pdf(a_tier)
             a_reason = ((a_info.get("risk_reasons") or [])[:1] or (a_info.get("mitigating") or [])[:1] or [""])[0]
             a_vec = a_info.get("exposure_vector") or ""
+            c_lk = a_info.get("chain_likelihood") or ""
+            c_lbl = a_info.get("chain_label") or ""
+            c_trail = _chain_trail_pdf(a_info.get("chain_hops") or [], lambda x: str(x or ""))
+            c_badge_html = ""
+            if c_lk and c_lk != "none":
+                cc, ct = _chain_badge_pdf(c_lk, c_lbl)
+                c_badge_html = f' <span class="pdf-badge {cc}">{_e(ct)}</span>'
             assess_html = (
-                f'<span class="pdf-badge {tcls}">{_e(ttxt)}</span>'
+                f'<span class="pdf-badge {tcls}">{_e(ttxt)}</span>{c_badge_html}'
+                + (f'<div class="pdf-assess-sub mono">{_e(c_trail)}</div>' if c_trail else "")
                 + (f'<div class="pdf-assess-sub">{_e(a_vec)}</div>' if a_vec else "")
                 + (f'<div class="pdf-assess-sub">{_e(a_reason)}</div>' if a_reason else "")
             )
@@ -2174,6 +2290,50 @@ PDF_JS = """(function(){
       var lbl = n.label.length > 30 ? n.label.slice(0, 29) + '…' : n.label;
       svg.appendChild(mk('text', { x: p.x.toFixed(1), y: (p.y + r + 13.5 * sc).toFixed(1), 'text-anchor': 'middle', 'font-size': (10 * sc).toFixed(1), 'font-weight': n.is_key ? 700 : 600, fill: txtCol }, lbl));
     });
+
+    // 4. Time-Consistent Compromise Chain Overlay (Main Anchor -> Reached Compromised Targets)
+    var chains = gData.chains || {};
+    var anchor = chains.anchor || null;
+    var reached = (chains.paths || []).filter(function(cp){ return (cp.pct || 0) >= 35 && cp.hops && cp.hops.length; });
+    if (anchor && reached.length) {
+      var posByLow = {};
+      gData.nodes.forEach(function(n){ if (pos[n.id]) posByLow[String(n.label || '').toLowerCase()] = pos[n.id]; });
+      var cpos = function(nid, lbl){ return pos[nid] || posByLow[String(lbl || '').toLowerCase()] || null; };
+      var gC = mk('g', { 'class': 'pdf-chain-overlay' });
+      var ap = cpos(anchor.id, anchor.label);
+      if (ap) {
+        var ar = 22 * sc, aw = 76 * sc, ah = 13.5 * sc;
+        gC.appendChild(mk('circle', { cx: ap.x.toFixed(1), cy: ap.y.toFixed(1), r: ar.toFixed(1), fill: 'none', stroke: '#e11d48', 'stroke-width': (2 * sc).toFixed(2), 'stroke-dasharray': (4 * sc).toFixed(1) + ',' + (3 * sc).toFixed(1) }));
+        gC.appendChild(mk('rect', { x: (ap.x - aw / 2).toFixed(1), y: (ap.y - ar - ah - 3 * sc).toFixed(1), width: aw.toFixed(1), height: ah.toFixed(1), rx: (3.5 * sc).toFixed(1), fill: '#881337', stroke: '#fb7185', 'stroke-width': (0.8 * sc).toFixed(2) }));
+        gC.appendChild(mk('text', { x: ap.x.toFixed(1), y: (ap.y - ar - ah * 0.28 - 3 * sc).toFixed(1), 'text-anchor': 'middle', 'font-size': (7.8 * sc).toFixed(1), 'font-family': 'ui-monospace,monospace', 'font-weight': 700, fill: '#ffe4e6' }, '★ MAIN ANCHOR'));
+      }
+      var seenH = {};
+      reached.slice(0, 8).forEach(function(cp){
+        var isHi = (cp.pct || 0) >= 65, col = isHi ? '#e11d48' : '#d97706';
+        cp.hops.forEach(function(h, idx){
+          var u = cpos(h.from_id, h.from), v = cpos(h.to_id, h.to);
+          if (!u || !v) return;
+          var hk = u.x.toFixed(1) + ',' + u.y.toFixed(1) + '->' + v.x.toFixed(1) + ',' + v.y.toFixed(1);
+          if (seenH[hk]) return; seenH[hk] = 1;
+          var dx = v.x - u.x, dy = v.y - u.y, dist = Math.max(1, Math.hypot(dx, dy));
+          var pad = 19 * sc, sx = u.x + (dx / dist) * pad, sy = u.y + (dy / dist) * pad, tx = v.x - (dx / dist) * pad, ty = v.y - (dy / dist) * pad;
+          var off = 22 * sc, cx = (sx + tx) / 2 + (-dy / dist) * off, cy = (sy + ty) / 2 + (dx / dist) * off;
+          gC.appendChild(mk('path', { d: 'M ' + sx.toFixed(1) + ' ' + sy.toFixed(1) + ' Q ' + cx.toFixed(1) + ' ' + cy.toFixed(1) + ' ' + tx.toFixed(1) + ' ' + ty.toFixed(1), fill: 'none', stroke: col, 'stroke-width': (2.6 * sc).toFixed(2), 'stroke-dasharray': (7 * sc).toFixed(1) + ',' + (4 * sc).toFixed(1), opacity: 0.92, 'marker-end': 'url(#sarr-' + (isHi ? 'high' : 'medium') + ')' }));
+          var mx = (sx + 2 * cx + tx) / 4, my = (sy + 2 * cy + ty) / 4;
+          gC.appendChild(mk('circle', { cx: mx.toFixed(1), cy: my.toFixed(1), r: (7.2 * sc).toFixed(1), fill: col, stroke: dark ? '#0b0e17' : '#ffffff', 'stroke-width': (1.2 * sc).toFixed(2) }));
+          gC.appendChild(mk('text', { x: mx.toFixed(1), y: (my + 2.8 * sc).toFixed(1), 'text-anchor': 'middle', 'font-size': (8.2 * sc).toFixed(1), 'font-family': 'ui-monospace,monospace', 'font-weight': 700, fill: '#ffffff' }, String(idx + 1)));
+        });
+        var tp = cpos(cp.target_id, cp.target);
+        if (tp) {
+          var pill = '⛓ ' + cp.pct + '% · ' + cp.hop_count + 'h';
+          var pw = Math.max(48 * sc, pill.length * 5 * sc + 10 * sc), ph = 13.5 * sc;
+          gC.appendChild(mk('rect', { x: (tp.x - pw / 2).toFixed(1), y: (tp.y - 22 * sc - ph).toFixed(1), width: pw.toFixed(1), height: ph.toFixed(1), rx: (3.5 * sc).toFixed(1), fill: isHi ? '#9f1239' : '#92400e', stroke: col, 'stroke-width': (0.9 * sc).toFixed(2) }));
+          gC.appendChild(mk('text', { x: tp.x.toFixed(1), y: (tp.y - 22 * sc - ph * 0.28).toFixed(1), 'text-anchor': 'middle', 'font-size': (7.8 * sc).toFixed(1), 'font-family': 'ui-monospace,monospace', 'font-weight': 700, fill: '#ffffff' }, pill));
+        }
+      });
+      svg.appendChild(gC);
+    }
+
     while (vecBox.firstChild) vecBox.removeChild(vecBox.firstChild);
     vecBox.appendChild(svg);
   }

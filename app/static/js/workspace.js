@@ -497,6 +497,9 @@
     sevs: { high: true, medium: true, low: true },
     showEdgeLabels: true,
     showSourceAreas: true,
+    showCompromiseChains: true,
+    chainAnchorOverride: null,
+    selectedChainTarget: null,
     fadeUnselected: true,
     activeTab: "timeline",
     evFilter: { q: "", sev: "all" },
@@ -1696,6 +1699,280 @@
     ctx.restore();
   }
 
+  // ── Time-Consistent Compromise Chain Computation & Canvas Overlay (Release 18.24) ──
+  function getActiveChains() {
+    if (S.chainAnchorOverride) return computeClientChains(S.chainAnchorOverride);
+    const serverChains = S.snap && S.snap.assessment && S.snap.assessment.chains;
+    if (serverChains && serverChains.anchor) return serverChains;
+    return null;
+  }
+
+  function computeClientChains(anchorNodeId) {
+    const anchorN = S.nodeMap.get(anchorNodeId);
+    if (!anchorN) return null;
+    const SKEW = 300, MAX_HOPS = 4;
+    const adj = new Map();
+    const byLow = new Map();
+    for (const n of S.nodes) {
+      if (n.layer === "source" || n.kind === "cred") continue;
+      adj.set(n.id, []);
+      byLow.set(String(n.label || "").toLowerCase(), n.id);
+    }
+    const edgeWeight = (e) => {
+      if (e.hard || e.cat === "user_cred") return 0.95;
+      if (e.cat === "ids_cmd") return 0.90;
+      if (e.cat === "http") return /exploitation|extraction/i.test(e.label || "") ? 0.90 : (/enumeration/i.test(e.label || "") ? 0.65 : 0.35);
+      if (e.cat === "exfil") return 0.88;
+      if (e.cat === "logon") return e.sev === "high" ? 0.90 : (e.sev === "medium" ? 0.68 : 0.48);
+      if (e.cat === "cred") return e.sev === "high" ? 0.85 : (e.sev === "medium" ? 0.70 : 0.30);
+      if (e.cat === "detection") return e.sev === "high" ? 0.85 : (e.sev === "medium" ? 0.65 : 0.38);
+      return 0.35;
+    };
+    const pushBidir = (u, v, label, w, t0, t1, episodes) => {
+      if (!adj.has(u) || !adj.has(v) || u === v) return;
+      const et0 = (t0 !== null && t0 !== undefined) ? Number(t0) : null;
+      const et1 = (t1 !== null && t1 !== undefined) ? Math.max(et0 ?? Number(t1), Number(t1)) : et0;
+      const eps = Array.isArray(episodes) ? episodes : [];
+      adj.get(u).push({ to: v, label, weight: w, t0: et0, t1: et1, episodes: eps });
+      adj.get(v).push({ to: u, label, weight: w, t0: et0, t1: et1, episodes: eps });
+    };
+    for (const e of S.edges) {
+      pushBidir(e.from, e.to, e.label || e.cat || "linked", edgeWeight(e), e.t0, e.t1, e.episodes);
+    }
+    for (const p of ((S.snap && S.snap.logons && S.snap.logons.accounts) || [])) {
+      const aId = byLow.get(String(p.account || "").toLowerCase());
+      if (!aId) continue;
+      for (const t of (p.targets || [])) {
+        const hId = byLow.get(String(t.host || t.target || "").toLowerCase());
+        if (hId) pushBidir(aId, hId, t.after_lock ? "Logon after lockout" : ("Logged onto (" + (t.ok || 0) + " OK)"), t.after_lock ? 0.92 : 0.72, t.t0, t.t1, []);
+      }
+    }
+    const acctDeg = new Map();
+    for (const [id, list] of adj.entries()) {
+      const s = new Set();
+      for (const h of list) { const tn = S.nodeMap.get(h.to); if (tn && tn.kind === "account") s.add(h.to); }
+      acctDeg.set(id, s.size);
+    }
+    const tempFac = (tp, tn) => {
+      if (tp === null || tn === null) return 0.90;
+      const dt = Math.max(0, tn - tp);
+      if (dt <= 900) return 1.05;
+      if (dt <= 7200) return 1.00;
+      if (dt <= 86400) return 0.85;
+      if (dt <= 259200) return 0.70;
+      return 0.55;
+    };
+
+    const anchorT0 = (anchorN.t0 !== null && anchorN.t0 !== undefined) ? Number(anchorN.t0) : null;
+    const best = new Map([[anchorNodeId, { s: 1.0, t: anchorT0, path: [] }]]);
+    const frontier = new Map([[anchorNodeId, [{ s: 1.0, t: anchorT0 }]]]);
+    const q = [{ s: 1.0, hops: 0, t: anchorT0, u: anchorNodeId, path: [] }];
+
+    while (q.length) {
+      q.sort((a, b) => b.s - a.s || a.hops - b.hops);
+      const cur = q.shift();
+      if (cur.hops >= MAX_HOPS) continue;
+      const seenP = new Set([anchorNodeId, ...cur.path.map((x) => x.to_id)]);
+      for (const e of (adj.get(cur.u) || [])) {
+        if (seenP.has(e.to)) continue;
+        if (cur.t !== null && e.t1 !== null && e.t1 < cur.t - SKEW) continue;
+        const nextT = e.t0 === null ? cur.t : (cur.t !== null ? Math.max(cur.t, e.t0) : e.t0);
+        const tf = tempFac(cur.t, nextT);
+        const decay = cur.hops === 0 ? 1.0 : 0.88;
+        const hubPen = (cur.u !== anchorNodeId && (acctDeg.get(cur.u) || 0) > 6) ? 0.72 : 1.0;
+        const effW = Math.min(0.98, e.weight * tf * hubPen);
+        const nextS = Math.round(cur.s * effW * decay * 10000) / 10000;
+        if (nextS < 0.12) continue;
+        const fl = frontier.get(e.to) || [];
+        if (fl.some((st) => st.s >= nextS - 1e-6 && (st.t === null || (nextT !== null && st.t <= nextT)))) continue;
+        fl.push({ s: nextS, t: nextT });
+        frontier.set(e.to, fl.slice(0, 12));
+        const un = S.nodeMap.get(cur.u), vn = S.nodeMap.get(e.to);
+        const hop = {
+          from_id: cur.u, from: un ? un.label : cur.u, from_typ: un ? un.kind : "",
+          to_id: e.to, to: vn ? vn.label : e.to, to_typ: vn ? vn.kind : "",
+          label: e.label, weight: Math.round(effW * 100) / 100, t0: e.t0, t1: e.t1, episodes: e.episodes,
+        };
+        const np = [...cur.path, hop];
+        const pb = best.get(e.to);
+        if (!pb || nextS > pb.s || (Math.abs(nextS - pb.s) < 1e-6 && np.length < pb.path.length)) {
+          best.set(e.to, { s: nextS, t: nextT, path: np });
+        }
+        q.push({ s: nextS, hops: cur.hops + 1, t: nextT, u: e.to, path: np });
+      }
+    }
+    const undir = new Set([anchorNodeId]);
+    const uq = [anchorNodeId];
+    while (uq.length) {
+      const cu = uq.shift();
+      for (const e of (adj.get(cu) || [])) if (!undir.has(e.to)) { undir.add(e.to); uq.push(e.to); }
+    }
+
+    const targets = new Map();
+    for (const b of (((S.snap && S.snap.assessment) || {}).blast_radius || [])) {
+      const nid = byLow.get(String(b.asset || "").toLowerCase());
+      if (nid && nid !== anchorNodeId) targets.set(nid, { label: b.asset, kind: b.kind || "Asset" });
+    }
+    for (const n of S.nodes) {
+      if (n.id !== anchorNodeId && (n.kind === "account" || n.sev === "high") && adj.has(n.id) && !targets.has(n.id)) {
+        targets.set(n.id, { label: n.label, kind: n.kind === "account" ? "Account" : "Host" });
+      }
+    }
+    const paths = [];
+    for (const [tid, info] of targets.entries()) {
+      const g = best.get(tid);
+      if (g) {
+        const pct = Math.round(Math.min(0.99, g.s) * 100);
+        const lk = pct >= 65 ? "high" : (pct >= 35 ? "moderate" : "weak");
+        const lbl = (lk === "high" ? "High" : (lk === "moderate" ? "Plausible" : "Weak")) + " (" + pct + "% · " + g.path.length + " hop" + (g.path.length === 1 ? "" : "s") + ")";
+        paths.push({
+          target_id: tid, target: info.label, target_kind: info.kind, cred_refs: [],
+          strength: g.s, pct, likelihood: lk, likelihood_label: lbl,
+          hop_count: g.path.length, t_start: g.path[0] ? g.path[0].t0 : anchorT0, t_end: g.t,
+          hops: g.path, blocked_reason: "",
+        });
+      } else {
+        const blocked = undir.has(tid) ? ("Out of time order (ended before " + anchorN.label + ")") : ("Unlinked to " + anchorN.label);
+        paths.push({
+          target_id: tid, target: info.label, target_kind: info.kind, cred_refs: [],
+          strength: 0, pct: 0, likelihood: "unlinked", likelihood_label: blocked,
+          hop_count: 0, t_start: null, t_end: null, hops: [], blocked_reason: blocked,
+        });
+      }
+    }
+    paths.sort((a, b) => b.pct - a.pct || a.hop_count - b.hop_count || a.target.localeCompare(b.target));
+    const baseCands = (((S.snap && S.snap.assessment && S.snap.assessment.chains) || {}).candidates || []).slice();
+    if (!baseCands.some((c) => c.id === anchorNodeId)) {
+      baseCands.unshift({ id: anchorNodeId, label: anchorN.label, typ: anchorN.kind, t0: anchorT0 });
+    }
+    return { anchor: { id: anchorNodeId, label: anchorN.label, typ: anchorN.kind, t0: anchorT0 }, candidates: baseCands, paths };
+  }
+
+  function resolveChainNodePos(nid, label) {
+    if (nid && S.pos.has(nid)) return { id: nid, p: S.pos.get(nid), n: S.nodeMap.get(nid) };
+    const low = String(label || "").toLowerCase();
+    for (const n of S.nodes) {
+      if (String(n.label || "").toLowerCase() === low && S.pos.has(n.id)) return { id: n.id, p: S.pos.get(n.id), n };
+    }
+    return null;
+  }
+
+  function drawCompromiseChains(ctx, vis) {
+    if (!S.showCompromiseChains) return;
+    const chains = getActiveChains();
+    if (!chains || !chains.anchor) return;
+    const reached = (chains.paths || []).filter((p) => p.pct > 0 && Array.isArray(p.hops) && p.hops.length > 0);
+    const activePaths = S.selectedChainTarget
+      ? reached.filter((p) => p.target_id === S.selectedChainTarget || p.target.toLowerCase() === String(S.selectedChainTarget).toLowerCase())
+      : reached.filter((p) => p.pct >= 35).slice(0, 8);
+    if (!activePaths.length && !S.selectedChainTarget) return;
+
+    ctx.save();
+    const anc = resolveChainNodePos(chains.anchor.id, chains.anchor.label);
+    if (anc && vis.has(anc.id)) {
+      const sp = worldToScreen(anc.p.x, anc.p.y);
+      const r = Math.max(8, (anc.n ? anc.n.r : 16) * S.cam.z) + 9;
+      ctx.beginPath();
+      ctx.arc(sp.x, sp.y, r, 0, Math.PI * 2);
+      ctx.strokeStyle = "#f43f5e";
+      ctx.lineWidth = 2.2;
+      ctx.setLineDash([4, 3]);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      const lbl = "★ MAIN ANCHOR";
+      ctx.font = "700 9.5px ui-monospace, SFMono-Regular, Menlo, monospace";
+      const tw = ctx.measureText(lbl).width + 10;
+      const bx = sp.x - tw / 2, by = sp.y - r - 18;
+      ctx.fillStyle = "rgba(136, 19, 55, 0.94)";
+      ctx.strokeStyle = "#fb7185";
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.roundRect ? ctx.roundRect(bx, by, tw, 15, 4) : ctx.rect(bx, by, tw, 15);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = "#ffe4e6";
+      ctx.textBaseline = "middle";
+      ctx.fillText(lbl, bx + 5, by + 7.5);
+    }
+
+    const drawnHops = new Set();
+    for (const p of activePaths) {
+      const isHi = p.pct >= 65;
+      const col = isHi ? "#f43f5e" : "#f59e0b";
+      const glow = isHi ? "rgba(244, 63, 94, 0.34)" : "rgba(245, 158, 11, 0.28)";
+      p.hops.forEach((h, idx) => {
+        const u = resolveChainNodePos(h.from_id, h.from);
+        const v = resolveChainNodePos(h.to_id, h.to);
+        if (!u || !v || !vis.has(u.id) || !vis.has(v.id)) return;
+        const hk = u.id + "->" + v.id;
+        if (drawnHops.has(hk)) return;
+        drawnHops.add(hk);
+        const a = worldToScreen(u.p.x, u.p.y), b = worldToScreen(v.p.x, v.p.y);
+        const dx = b.x - a.x, dy = b.y - a.y, d = Math.hypot(dx, dy) || 1;
+        const ru = ((u.n ? u.n.r : 14) * S.cam.z) + 4, rv = ((v.n ? v.n.r : 14) * S.cam.z) + 7;
+        if (d <= ru + rv) return;
+        const nx = -dy / d, ny = dx / d;
+        const off = 22 * Math.min(1.2, Math.max(0.7, S.cam.z));
+        const cx = (a.x + b.x) / 2 + nx * off, cy = (a.y + b.y) / 2 + ny * off;
+        const sx = a.x + ((cx - a.x) / (Math.hypot(cx - a.x, cy - a.y) || 1)) * ru;
+        const sy = a.y + ((cy - a.y) / (Math.hypot(cx - a.x, cy - a.y) || 1)) * ru;
+        const ex = b.x - ((b.x - cx) / (Math.hypot(b.x - cx, b.y - cy) || 1)) * rv;
+        const ey = b.y - ((b.y - cy) / (Math.hypot(b.x - cx, b.y - cy) || 1)) * rv;
+
+        ctx.beginPath();
+        ctx.moveTo(sx, sy); ctx.quadraticCurveTo(cx, cy, ex, ey);
+        ctx.strokeStyle = glow; ctx.lineWidth = 7; ctx.setLineDash([]); ctx.stroke();
+
+        ctx.beginPath();
+        ctx.moveTo(sx, sy); ctx.quadraticCurveTo(cx, cy, ex, ey);
+        ctx.strokeStyle = col; ctx.lineWidth = 2.6; ctx.setLineDash([7, 4]); ctx.stroke();
+        ctx.setLineDash([]);
+
+        const ang = Math.atan2(ey - cy, ex - cx);
+        ctx.fillStyle = col;
+        ctx.beginPath();
+        ctx.moveTo(ex, ey);
+        ctx.lineTo(ex - 9 * Math.cos(ang - 0.42), ey - 9 * Math.sin(ang - 0.42));
+        ctx.lineTo(ex - 9 * Math.cos(ang + 0.42), ey - 9 * Math.sin(ang + 0.42));
+        ctx.closePath();
+        ctx.fill();
+
+        const mx = 0.25 * sx + 0.5 * cx + 0.25 * ex;
+        const my = 0.25 * sy + 0.5 * cy + 0.25 * ey;
+        ctx.beginPath();
+        ctx.arc(mx, my, 8, 0, Math.PI * 2);
+        ctx.fillStyle = col; ctx.fill();
+        ctx.strokeStyle = "#0b0e17"; ctx.lineWidth = 1.4; ctx.stroke();
+        ctx.fillStyle = "#ffffff";
+        ctx.font = "700 9.5px ui-monospace, SFMono-Regular, Menlo, monospace";
+        ctx.textAlign = "center"; ctx.textBaseline = "middle";
+        ctx.fillText(String(idx + 1), mx, my + 0.5);
+        ctx.textAlign = "left";
+      });
+
+      const tgt = resolveChainNodePos(p.target_id, p.target);
+      if (tgt && vis.has(tgt.id)) {
+        const sp = worldToScreen(tgt.p.x, tgt.p.y);
+        const r = Math.max(7, (tgt.n ? tgt.n.r : 14) * S.cam.z);
+        const pill = "⛓ " + p.pct + "% · " + p.hop_count + "h";
+        ctx.font = "700 9.5px ui-monospace, SFMono-Regular, Menlo, monospace";
+        const tw = ctx.measureText(pill).width + 10;
+        const bx = sp.x - tw / 2, by = sp.y - r - 20;
+        ctx.fillStyle = isHi ? "rgba(136, 19, 55, 0.94)" : "rgba(120, 53, 15, 0.94)";
+        ctx.strokeStyle = col;
+        ctx.lineWidth = 1.1;
+        ctx.beginPath();
+        ctx.roundRect ? ctx.roundRect(bx, by, tw, 15, 4) : ctx.rect(bx, by, tw, 15);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = "#ffffff";
+        ctx.textBaseline = "middle";
+        ctx.fillText(pill, bx + 5, by + 7.5);
+      }
+    }
+    ctx.restore();
+  }
+
   // ── Main Canvas 2D Render Loop (Curved Severity Links + Concrete Entity Nodes) ──
   function renderCanvas() {
     const canvas = $("#ws-graph");
@@ -1872,6 +2149,9 @@
     }
     ctx.restore();
     S.renderedEdges = rendered;
+
+    // 1b. Draw Time-Consistent Compromise Chain Overlay (Main Anchor -> Reached Compromised Targets)
+    drawCompromiseChains(ctx, vis);
 
     // 2. Draw Concrete Entity Nodes + Record Node Boxes so Labels Never Cover Nodes
     let hoveredNode = null;
@@ -2465,6 +2745,15 @@
     addBtn("◎ Focus 1-hop Neighbors", () => { S.focusMode = 1; syncFocusBtn(); renderCanvas(); });
     addBtn("◎ Focus 2-hop Neighbors", () => { S.focusMode = 2; syncFocusBtn(); renderCanvas(); });
     if (S.focusMode > 0) addBtn("✕ Reset Focus", () => { S.focusMode = 0; syncFocusBtn(); renderCanvas(); });
+    if (n.layer !== "source" && n.kind !== "cred") {
+      addBtn("⛓ Set as Main Anchor (Recompute Chains)", () => {
+        S.chainAnchorOverride = n.id;
+        S.selectedChainTarget = null;
+        S.showCompromiseChains = true;
+        renderCanvas();
+        renderDock();
+      });
+    }
     sep();
     const isPin = S.pinned.has(n.id);
     addBtn(isPin ? "Unpin Position" : "Pin Position", () => {
@@ -2759,6 +3048,9 @@
     pop.appendChild(el("label", { class: "flt-row" },
       el("input", { type: "checkbox", checked: S.showSourceAreas, onchange: (ev) => { S.showSourceAreas = ev.target.checked; renderCanvas(); } }),
       el("span", { text: "Log source areas" })));
+    pop.appendChild(el("label", { class: "flt-row" },
+      el("input", { type: "checkbox", checked: S.showCompromiseChains, onchange: (ev) => { S.showCompromiseChains = ev.target.checked; renderCanvas(); } }),
+      el("span", { text: "Compromise chains" })));
     pop.appendChild(el("label", { class: "flt-row" },
       el("input", { type: "checkbox", checked: S.fadeUnselected, onchange: (ev) => { S.fadeUnselected = ev.target.checked; renderCanvas(); } }),
       el("span", { text: "Fade unselected" })));
@@ -3296,15 +3588,68 @@
     return { cls: "b-low", text: "Verification Only" };
   }
 
+  function chainBadgeInfo(lk, label) {
+    if (lk === "anchor") return { cls: "b-chain", text: "★ Main Anchor" };
+    if (lk === "high") return { cls: "b-high", text: "⛓ " + (label || "High") };
+    if (lk === "moderate") return { cls: "b-medium", text: "⛓ " + (label || "Plausible") };
+    if (lk === "weak") return { cls: "b-low", text: "⛓ " + (label || "Weak") };
+    return { cls: "b-low", text: label || "Unlinked" };
+  }
+
+  function formatChainTrail(hops) {
+    if (!Array.isArray(hops) || !hops.length) return "";
+    const parts = [hops[0].from];
+    for (const h of hops) {
+      const tTxt = h.t0 ? (" @" + utc(h.t0).slice(5, 16)) : "";
+      parts.push("→ [" + trunc(h.label, 22) + tTxt + "] → " + h.to);
+    }
+    return parts.join(" ");
+  }
+
   function renderAssessmentPanel(host, snap) {
     const assess = snap && snap.assessment;
     if (!assess || !(assess.summary && assess.summary.has_findings)) return;
     const sm = assess.summary;
     const br = assess.blast_radius || [];
     const gaps = assess.blind_spots || [];
+    const chains = getActiveChains();
+    const chainByTarget = new Map();
+    if (chains && Array.isArray(chains.paths)) {
+      for (const cp of chains.paths) chainByTarget.set(String(cp.target || "").toLowerCase(), cp);
+    }
+    const anchorLbl = chains && chains.anchor ? chains.anchor.label : "";
 
     const panel = el("div", { class: "assess-panel" });
-    panel.appendChild(el("div", { class: "dk-sec-title", style: { margin: 0 }, text: "Compromise vs. Log Leaks — Exposure & Blast-Radius Triage" }));
+    const hdr = el("div", { class: "assess-hdr" },
+      el("div", { class: "dk-sec-title", style: { margin: 0 }, text: "Compromise vs. Log Leaks — Exposure, Time-Consistent Chains & Blast Radius" }));
+
+    if (chains && chains.anchor && (chains.candidates || []).length) {
+      const sel = el("select", {
+        title: "Choose the Main Anchor account/entity to compute forward-in-time compromise chains from",
+        onchange: (ev) => {
+          const val = ev.target.value;
+          const defId = (snap.assessment.chains && snap.assessment.chains.anchor) ? snap.assessment.chains.anchor.id : null;
+          S.chainAnchorOverride = (val && val !== defId) ? val : null;
+          S.selectedChainTarget = null;
+          renderCanvas();
+          renderDock();
+        },
+      });
+      for (const c of chains.candidates) {
+        const opt = el("option", { value: c.id, text: c.label + (c.typ ? (" (" + c.typ + ")") : "") });
+        if (c.id === chains.anchor.id) opt.selected = true;
+        sel.appendChild(opt);
+      }
+      const ctl = el("div", { class: "assess-anchor-ctl" }, el("span", { text: "Main Anchor:" }), sel);
+      if (S.selectedChainTarget) {
+        ctl.appendChild(el("button", {
+          class: "ev-raw-btn", style: { marginTop: 0 }, text: "Show all chains",
+          onclick: () => { S.selectedChainTarget = null; renderCanvas(); renderDock(); },
+        }));
+      }
+      hdr.appendChild(ctl);
+    }
+    panel.appendChild(hdr);
 
     const jumpCreds = (mode) => { S.credFilter.mode = mode; switchTab("creds"); };
     const strip = el("div", { class: "assess-strip" },
@@ -3325,15 +3670,29 @@
         el("thead", null, el("tr", null,
           el("th", { text: "Asset" }),
           el("th", { text: "Assessment" }),
-          el("th", { text: "Exposure Vector" }),
-          el("th", { text: "Evidence & Touched Targets" }),
+          el("th", { text: anchorLbl ? ("Chain from " + trunc(anchorLbl, 18)) : "Compromise Chain" }),
+          el("th", { text: "Exposure & Evidence" }),
           el("th", { text: "Episodes" }))));
       const tb = el("tbody");
       for (const b of br.slice(0, 15)) {
         const bi = tierBadgeInfo(b.tier);
         const assetLow = String(b.asset || "").toLowerCase();
+        const isAnchor = chains && chains.anchor && chains.anchor.label.toLowerCase() === assetLow;
+        const dynChain = chainByTarget.get(assetLow);
+        const cLk = isAnchor ? "anchor" : (dynChain ? dynChain.likelihood : (b.chain_likelihood || "unlinked"));
+        const cLbl = isAnchor ? "Main Anchor" : (dynChain ? dynChain.likelihood_label : (b.chain_label || "Unlinked"));
+        const cHops = isAnchor ? [] : (dynChain ? dynChain.hops : (b.chain_hops || []));
+        const ci = chainBadgeInfo(cLk, cLbl);
+        const trail = formatChainTrail(cHops);
+        const isChainSel = S.selectedChainTarget && (S.selectedChainTarget === (dynChain && dynChain.target_id) || String(S.selectedChainTarget).toLowerCase() === assetLow);
+        const chainCell = el("td", null,
+          el("span", { class: "badge " + ci.cls, text: ci.text }),
+          trail ? el("div", { class: "chain-trail", text: trail }) : null);
         const nodeHit = S.nodes.find((n) => n.label.toLowerCase() === assetLow);
         const evCell = el("td");
+        if (b.exposure_vector) {
+          evCell.appendChild(el("div", { class: "ins-k", style: { marginBottom: "2px" }, text: b.exposure_vector }));
+        }
         if ((b.reasons || []).length) {
           evCell.appendChild(el("div", { class: "ev-interp", style: { fontSize: "11.5px" }, text: b.reasons.join(" · ") }));
         }
@@ -3357,14 +3716,29 @@
         epCell.appendChild(ec);
 
         tb.appendChild(el("tr", {
-          style: { cursor: nodeHit ? "pointer" : "default" },
-          onclick: () => { if (nodeHit) { selectNode(nodeHit.id, false); panToNode(nodeHit.id); } else if (b.kind === "Account") openAccountDrilldown(b.asset); },
+          class: isChainSel ? "chain-row-on" : "",
+          style: { cursor: "pointer" },
+          title: cHops.length ? "Click to highlight this time-consistent chain on the graph" : "Click to inspect on graph",
+          onclick: () => {
+            if (cHops.length) {
+              const tid = (dynChain && dynChain.target_id) || assetLow;
+              S.selectedChainTarget = (S.selectedChainTarget === tid) ? null : tid;
+              S.showCompromiseChains = true;
+              renderCanvas();
+              renderDock();
+              if (nodeHit) panToNode(nodeHit.id);
+            } else if (nodeHit) {
+              selectNode(nodeHit.id, false); panToNode(nodeHit.id);
+            } else if (b.kind === "Account") {
+              openAccountDrilldown(b.asset);
+            }
+          },
         },
           el("td", null,
             el("div", { class: "mono", style: { fontWeight: 600 }, text: b.asset }),
             el("div", { class: "ins-k", text: b.kind })),
           el("td", null, el("span", { class: "badge " + bi.cls, text: bi.text })),
-          el("td", { class: "ins-k", text: b.exposure_vector || "—" }),
+          chainCell,
           evCell,
           epCell));
       }
@@ -3884,8 +4258,15 @@
       const aTier = getTier(c) || (isClear ? "at_risk" : "non_secret");
       const bi = tierBadgeInfo(aTier);
       const reasonTxt = (aInfo.risk_reasons && aInfo.risk_reasons[0]) || (aInfo.mitigating && aInfo.mitigating[0]) || "";
+      const cLk = aInfo.chain_likelihood || "";
+      const cLbl = aInfo.chain_label || "";
+      const cTrail = formatChainTrail(aInfo.chain_hops || []);
+      const ci = cLk && cLk !== "none" ? chainBadgeInfo(cLk, cLbl) : null;
       const assessCell = el("td", { title: (aInfo.who_could_see ? ("Who could see: " + aInfo.who_could_see) : "") },
-        el("span", { class: "badge " + bi.cls, text: bi.text }),
+        el("div", { style: { display: "flex", flexWrap: "wrap", gap: "4px", alignItems: "center" } },
+          el("span", { class: "badge " + bi.cls, text: bi.text }),
+          ci ? el("span", { class: "badge " + ci.cls, text: ci.text }) : null),
+        cTrail ? el("div", { class: "chain-trail", text: cTrail }) : null,
         aInfo.exposure_vector ? el("div", { class: "assess-reason", text: aInfo.exposure_vector }) : null,
         reasonTxt ? el("div", { class: "assess-reason", style: { color: aTier === "compromise" ? "#fca5a5" : undefined }, text: reasonTxt }) : null);
 
