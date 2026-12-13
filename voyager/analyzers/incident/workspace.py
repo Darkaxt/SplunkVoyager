@@ -987,10 +987,10 @@ def _fmt_utc_short(t):
     return str(utc(t))[:16] + " UTC"
 
 
-def _structured_answers(res, model, ep, account_profiles=None, cmd_ids_links=None):
-    """Structured Forest-level executive answers (How it started, Commands, Credentials, Logons, Exfil, IDS):
-    carries both the legacy plain-text summary (`text`) and scannable card fields (`headline`, `metrics`, `bullets`,
-    `episodes`, `extra_episodes`) so analysts never face walls of FQDNs or 20-ID lists."""
+def _structured_answers(res, model, ep, account_profiles=None, cmd_ids_links=None, assessment=None):
+    """Structured Forest-level executive answers (Compromise vs. Log Leaks, How it started, Commands, Credentials,
+    Logons, Exfil, IDS): carries both the legacy plain-text summary (`text`) and scannable card fields
+    (`headline`, `metrics`, `bullets`, `episodes`, `extra_episodes`) so analysts never face walls of FQDNs."""
     from voyager.analyzers import incident as inc
     from voyager.analyzers.incident import creds as cr
     steps = model["steps"]
@@ -1221,6 +1221,82 @@ def _structured_answers(res, model, ep, account_profiles=None, cmd_ids_links=Non
         return {"headline": "", "metrics": [], "bullets": []}
 
     out = []
+    # 0. Lead Executive Card: Compromise vs. Passive Log Leaks & Blast Radius (Release 18.23)
+    if assessment and (assessment.get("summary") or {}).get("has_findings"):
+        sm = assessment["summary"]
+        n_comp = int(sm.get("compromise_count") or 0)
+        n_risk = int(sm.get("at_risk_count") or 0)
+        n_leak = int(sm.get("log_leak_count") or 0)
+        n_br = len(assessment.get("blast_radius") or [])
+        a_sev = "high" if n_comp else ("medium" if n_risk else "info")
+        if n_comp:
+            a_head = (
+                f"{n_comp} likely compromise indicator(s)"
+                + (f" · {n_risk} at-risk" if n_risk else "")
+                + (f" · {n_leak} passive log leak(s)" if n_leak else "")
+            )
+        elif n_risk:
+            a_head = (
+                f"No confirmed compromise · {n_risk} at-risk exposure(s) to verify"
+                + (f" · {n_leak} passive log leak(s)" if n_leak else "")
+            )
+        else:
+            a_head = f"No active compromise seen · {n_leak} passive log hygiene leak(s)"
+        a_metrics = []
+        if n_comp:
+            a_metrics.append(f"{n_comp} likely compromise")
+        if n_risk:
+            a_metrics.append(f"{n_risk} at-risk")
+        if n_leak:
+            a_metrics.append(f"{n_leak} log hygiene leak(s)")
+        if n_br:
+            a_metrics.append(f"{n_br} asset(s) in blast radius")
+        a_bullets = []
+        comp_items = [b for b in (assessment.get("blast_radius") or []) if b.get("tier") == "compromise"]
+        risk_items = [b for b in (assessment.get("blast_radius") or []) if b.get("tier") == "at_risk"]
+        if comp_items:
+            a_bullets.append({
+                "k": "Likely compromised",
+                "v": _short_list([
+                    f"{b['asset']} ({b['kind']}: {b['reasons'][0]})" if b.get("reasons") else b["asset"]
+                    for b in comp_items
+                ], 3),
+            })
+        if risk_items:
+            a_bullets.append({
+                "k": "At risk (verify)",
+                "v": _short_list([
+                    f"{b['asset']} ({b['reasons'][0]})" if b.get("reasons") else b["asset"]
+                    for b in risk_items
+                ], 3),
+            })
+        if n_leak:
+            leak_srcs = list(dict.fromkeys(
+                s for c in (assessment.get("credentials") or [])
+                if c.get("tier") == "log_leak" for s in (c.get("sources") or [])
+            ))
+            a_bullets.append({
+                "k": "Log hygiene only",
+                "v": f"{n_leak} secret(s)/token(s) in internal telemetry with no observed abuse"
+                     + (f" ({_short_list(leak_srcs, 2)})" if leak_srcs else ""),
+            })
+        gaps = assessment.get("blind_spots") or []
+        if gaps:
+            a_bullets.append({"k": "Verification gap", "v": gaps[0]})
+        a_eps = list(dict.fromkeys(
+            e for b in (assessment.get("blast_radius") or []) for e in (b.get("episodes") or [])
+        ))[:8]
+        out.append({
+            "key": "assessment",
+            "label": "Compromise vs. Log Leaks",
+            "sev": a_sev,
+            "text": a_head,
+            "headline": a_head,
+            "metrics": a_metrics,
+            "bullets": a_bullets,
+            "episodes": a_eps,
+            "extra_episodes": [],
+        })
     for label, text in inc.summary(res, model):
         card = build_card(label, text)
         out.append({
@@ -1764,11 +1840,448 @@ def _cred_excerpt(raw, value, limit=280):
     return ("…" if a > 0 else "") + s[a:b] + ("…" if b < len(s) else "")
 
 
-def creds_payload(model, res=None):
+_TIER_LABELS = {
+    "compromise": "Likely Compromise",
+    "at_risk": "At Risk — Verify",
+    "log_leak": "Log Leak (Hygiene)",
+    "non_secret": "Verification Only",
+}
+_ACTIVE_ATTACK_RULES = frozenset({
+    "web.cmd", "web.shell", "web.sqli", "web.traversal", "web.injection",
+    "unix.revshell", "unix.tmpexec", "win.webshell", "win.account", "win.group",
+    "win.task", "win.service", "leak.tool", "ocsf.finding",
+    "net.access", "net.execution",
+})
+_AUTH_SRC_HINT = re.compile(r"(?i)(?:win|dc|ad|ldap|idp|okta|entra|azuread|sso|cloud_audit|auth|pam|ssh|kerberos|radius|vpn)")
+_AUTO_PARENT_HINT = re.compile(r"(?i)(?:deploy|ansible|jenkins|gitlab|github|runner|puppet|chef|cron|systemd|terraform|packer|backup)")
+
+
+def _is_external_ip(val):
+    import ipaddress
+    s = str(val or "").strip().split(" ", 1)[0].split(":", 1)[0]
+    if not s or not any(ch.isdigit() for ch in s):
+        return False
+    try:
+        ip = ipaddress.ip_address(s)
+        return ip.is_global and not (ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast)
+    except ValueError:
+        return False
+
+
+def _assess_exposure_and_compromise(res, model, out_eps, account_profiles, http_analysis, cmd_ids_links, unpulled):
+    """Release 18.23: Separate passive information leaks in logs (hygiene) from suspected/active compromise
+    and build a concrete, auditable Blast-Radius ledger ("what could have been compromised").
+
+    Security invariant (Y2/L2): NEVER puts clear-text credential values into this structure — only refs (K##),
+    credential types, accounts, hosts, sources, episodes, and evidence reasons."""
+    from voyager.analyzers import incident as inc
+    from voyager.analyzers.incident import creds as cr
+
+    hits = (res or {}).get("hits") or []
+    read_sources = sorted(inc._sources_read(
+        res or {},
+        {"steps": (model or {}).get("steps") or [], "context": (model or {}).get("context") or []},
+    ))
+    has_auth_logs = bool((res or {}).get("logons", {}).get("analysis", {}).get("logons")) or any(
+        _AUTH_SRC_HINT.search(s) for s in read_sources
+    )
+    unpulled_auth = [s for s in (unpulled or []) if _AUTH_SRC_HINT.search(str(s))]
+
+    # Index account profiles by exact lowercase and bare username
+    prof_by_low = {}
+    prof_by_bare = {}
+    for p in (account_profiles or []):
+        low = str(p.get("account") or "").strip().lower()
+        if low:
+            prof_by_low[low] = p
+            prof_by_bare.setdefault(_bare_acct(low), p)
+
+    # Index active-attack / IDS / HTTP-exploit evidence by host and episode ID
+    exploit_hosts = {}      # host_low -> [reason, ...]
+    exploit_host_eps = {}   # host_low -> set(ep_ids)
+    for it in (http_analysis or {}).get("items") or []:
+        stage = str(it.get("stage") or "").lower()
+        if stage in ("exploitation", "extraction"):
+            site = str(it.get("site") or "").strip().lower()
+            if site and site != "(unknown host)":
+                cat_l = it.get("category_label") or it.get("category") or "HTTP attack"
+                exploit_hosts.setdefault(site, []).append(f"HTTP {stage}: {cat_l}")
+                exploit_host_eps.setdefault(site, set()).update(it.get("episodes") or [])
+
+    ids_eps = set()
+    ids_hosts = {}          # host_low -> set(ep_ids)
+    for lk in (cmd_ids_links or []):
+        for k in ("cmd_ep", "ids_ep"):
+            if lk.get(k):
+                ids_eps.add(lk[k])
+    attack_hosts = {}       # host_low -> [title, ...]
+    attack_host_eps = {}    # host_low -> set(ep_ids)
+    for e in (out_eps or []):
+        if e.get("state") == "base":
+            continue
+        eid = e["id"]
+        ehosts = [str(h).strip().lower() for h in (e.get("hosts") or []) if str(h or "").strip()]
+        dets = e.get("det_items") or []
+        is_ids = any(d.get("rule") == "ids.alert" for d in dets) or bool(e.get("ids_matches")) or bool(e.get("cmd_matches"))
+        if is_ids:
+            ids_eps.add(eid)
+            for h in ehosts:
+                ids_hosts.setdefault(h, set()).add(eid)
+        for d in dets:
+            rule = str(d.get("rule") or "")
+            if rule in _ACTIVE_ATTACK_RULES:
+                for h in ehosts:
+                    attack_hosts.setdefault(h, []).append(d.get("title") or rule)
+                    attack_host_eps.setdefault(h, set()).add(eid)
+
+    cred_assessments = []
+    by_ref = {}
+    blast_by_key = {}       # (kind, asset_low) -> dict
+
+    def upsert_blast(kind, asset, tier, exposure_vector, reason, touched=(), episodes=(), sources=(), post_use=""):
+        asset_s = str(asset or "").strip()
+        if not asset_s or asset_s.lower() in ("not named", "(unknown host)", "—"):
+            return
+        tier_rank = {"compromise": 0, "at_risk": 1, "log_leak": 2, "non_secret": 3}
+        k = (kind, asset_s.lower())
+        cur = blast_by_key.get(k)
+        if cur is None:
+            cur = blast_by_key[k] = {
+                "kind": kind,
+                "asset": asset_s,
+                "tier": tier,
+                "tier_label": _TIER_LABELS.get(tier, tier),
+                "exposure_vector": exposure_vector,
+                "reasons": [],
+                "touched": [],
+                "episodes": [],
+                "sources": [],
+                "post_use": post_use,
+            }
+        else:
+            if tier_rank.get(tier, 3) < tier_rank.get(cur["tier"], 3):
+                cur["tier"] = tier
+                cur["tier_label"] = _TIER_LABELS.get(tier, tier)
+            if exposure_vector and not cur["exposure_vector"]:
+                cur["exposure_vector"] = exposure_vector
+            if post_use and not cur["post_use"]:
+                cur["post_use"] = post_use
+        if reason and reason not in cur["reasons"]:
+            cur["reasons"].append(reason)
+        for t_item in (touched or ()):
+            ts = str(t_item or "").strip()
+            if ts and ts not in cur["touched"]:
+                cur["touched"].append(ts)
+        for eid in (episodes or ()):
+            if eid and eid not in cur["episodes"]:
+                cur["episodes"].append(eid)
+        for src in (sources or ()):
+            if src and src not in cur["sources"]:
+                cur["sources"].append(src)
+
+    # 1. Assess every credential row
+    raw_creds = list((model or {}).get("creds") or [])
+    for r in raw_creds:
+        ref = r["n"]
+        verd = str(r.get("verdict") or "")
+        ctype = cr.cred_type(r.get("value") or "", r.get("fields") or (), verd)
+        acc = str(r.get("account") or "").strip()
+        has_acc = bool(acc and acc.lower() != "not named")
+        hosts = sorted(r.get("hosts") or ())
+        hosts_low = [h.lower() for h in hosts]
+        srcs = list(r.get("sources") or ())
+        eps = list(dict.fromkeys(str(s["n"]) for s in (r.get("steps") or []) if "n" in s))
+        channels = [inc._DISCLOSED_CELL[c] for c in (r.get("channels") or ())]
+        t_leak = r.get("t0")
+
+        # Inspect sample raw records for DEBUG / automation / SSO / ExecuteCommand context
+        raw_samples = []
+        for idx in sorted(r.get("hits") or ())[:5]:
+            if 0 <= idx < len(hits):
+                raw_samples.append(str(hits[idx].get("raw") or ""))
+        joined_raw = " ".join(raw_samples)
+        is_debug_log = bool(re.search(r'(?i)(?:\blevel[=:]\s*["\']?debug\b|"level"\s*:\s*"debug"|\bdebug\b.*\bprompt_token_ids\b)', joined_raw))
+        is_auto_script = bool(_AUTO_PARENT_HINT.search(joined_raw))
+        is_cloud_exec = "ExecuteCommand" in joined_raw
+        is_cloud_sso = "ReservedSSO_" in joined_raw
+
+        # Determine Exposure Vector & Who Could Have Seen It
+        ch_low = " ".join(channels).lower()
+        fld_low = " ".join(str(f).lower() for f in (r.get("fields") or ()))
+        is_network_exposed = any(k in ch_low for k in ("request url", "url user", "http", "network", "header")) or "url" in fld_low
+        is_cmdline_exposed = any(k in ch_low for k in ("command", "-u", "process")) or "-u" in fld_low or is_cloud_exec
+        if is_network_exposed:
+            exp_vec = "Transmitted in HTTP URL / network request"
+            who_see = "Network path, proxies, remote server, and log readers"
+        elif is_cmdline_exposed:
+            exp_vec = "Passed on command line / container exec"
+            who_see = "Host/container process table, auditd/cloud audit, and Splunk log readers"
+        else:
+            exp_vec = "Logged in internal application / telemetry log"
+            who_see = "Internal log storage and Splunk readers only"
+
+        # Non-secret verification rows (hashes, redacted masks, placeholders, bare key IDs)
+        if verd in (cr.HASHED, cr.REDACTED, cr.PLACEHOLDER, cr.KEY_ID):
+            item = {
+                "ref": ref, "cred_type": ctype, "verdict": verd, "account": acc or "not named",
+                "hosts": hosts, "sources": srcs, "episodes": eps,
+                "tier": "non_secret", "tier_label": _TIER_LABELS["non_secret"],
+                "exposure_vector": exp_vec, "who_could_see": who_see,
+                "risk_reasons": [], "mitigating": [f"Value is {verd} ({r.get('why') or 'not a usable clear secret'})"],
+                "blast_radius": [], "blind_spots": [],
+            }
+            cred_assessments.append(item)
+            by_ref[ref] = item
+            continue
+
+        # Live secret (clear password, private key, API key, session token, JWT)
+        is_reusable = ctype in ("Password", "Private Key", "API Key") or verd == cr.PRIVATE_KEY
+        is_ephemeral = ctype in ("Session Token", "JWT", "Token", "UUID / ID")
+
+        risk_reasons = []
+        mitigating = []
+        blind_spots = []
+        touched = []
+        post_use = ""
+
+        # Check Account Profile correlation (abuse / post-exposure logons / blast radius)
+        prof = (prof_by_low.get(acc.lower()) or prof_by_bare.get(_bare_acct(acc))) if has_acc else None
+        active_compromise_signal = False
+        medium_risk_signal = False
+
+        if prof:
+            if prof.get("after_lock"):
+                active_compromise_signal = True
+                risk_reasons.append(f"Account {prof['account']} succeeded logging on AFTER lockout")
+            elif prof.get("after_failures"):
+                active_compromise_signal = True
+                risk_reasons.append(f"Account {prof['account']} succeeded logging on after repeated failures")
+            ext_ips = [s.split(" ", 1)[0] for s, _ in (prof.get("top_sources") or []) if _is_external_ip(s)]
+            if ext_ips:
+                active_compromise_signal = True
+                risk_reasons.append(f"Account {prof['account']} logged on from external IP(s): {', '.join(ext_ips[:3])}")
+            if prof.get("locked") and not prof.get("after_lock"):
+                medium_risk_signal = True
+                risk_reasons.append(f"Account {prof['account']} had {prof['locked']} lockout event(s)")
+            # Post-exposure target / activity check
+            if t_leak is not None:
+                post_targets = [t["label"] for t in (prof.get("targets") or []) if t.get("t0") is not None and t["t0"] >= t_leak]
+                seen_after = any((t.get("t1") or 0) >= t_leak for t in (prof.get("targets") or []))
+                if post_targets:
+                    post_use = f"{len(post_targets)} new target(s) accessed at/after exposure ({_short_list(post_targets, 3)})"
+                    medium_risk_signal = True
+                    risk_reasons.append(f"New target(s) accessed after first exposure: {_short_list(post_targets, 2)}")
+                elif seen_after:
+                    post_use = f"Ongoing logons after exposure ({prof['ok']:,} OK across {len(prof.get('targets') or [])} target(s))"
+            for t in (prof.get("targets") or [])[:6]:
+                touched.append(f"Target: {t['label']} ({t['ok']:,} OK)")
+            for act in (prof.get("actions") or [])[:4]:
+                obj_s = ", ".join((act.get("objects") or [])[:2])
+                touched.append(f"{act.get('action') or 'action'}: {obj_s or act.get('summary') or act.get('source')}")
+        else:
+            if has_acc and is_reusable:
+                if not has_auth_logs:
+                    blind_spots.append(f"No logon/auth logs pulled to verify whether {acc} was used after exposure")
+                elif unpulled_auth:
+                    blind_spots.append(f"Unpulled auth source(s) ({_short_list(unpulled_auth, 2)}) may hold usage of {acc}")
+            elif not has_acc and is_reusable:
+                blind_spots.append(f"{ref} ({ctype}) has no named account in the log — check which service/user owns it")
+
+        # Check Host & Episode active-attack correlation
+        for h in hosts_low:
+            if h in exploit_hosts:
+                active_compromise_signal = True
+                risk_reasons.append(f"Host {h} had active {exploit_hosts[h][0]}")
+            if h in attack_hosts:
+                active_compromise_signal = True
+                risk_reasons.append(f"Host {h} had attack detection ({attack_hosts[h][0]})")
+            if h in ids_hosts:
+                active_compromise_signal = True
+                risk_reasons.append(f"Correlated Suricata/IDS alert on {h} ({', '.join(sorted(ids_hosts[h])[:3])})")
+        if any(eid in ids_eps for eid in eps):
+            active_compromise_signal = True
+            risk_reasons.append("Directly correlated with Suricata/IDS alert episode")
+        if is_network_exposed and is_reusable:
+            risk_reasons.append("Reusable secret transmitted over HTTP URL / network channel")
+            if prof and prof.get("ok"):
+                active_compromise_signal = True
+            else:
+                medium_risk_signal = True
+        if is_cloud_exec:
+            medium_risk_signal = True
+            risk_reasons.append("Cloud API session token credentials injected via interactive ECS ExecuteCommand shell")
+
+        # Mitigating / passive log-hygiene factors
+        if is_debug_log:
+            mitigating.append("Logged inside DEBUG application output")
+        if is_auto_script and not active_compromise_signal:
+            mitigating.append("Appeared inside an internal automation/deployment script")
+        if is_ephemeral:
+            mitigating.append(f"Short-lived / non-human {ctype} (not a reusable user password)")
+        if is_cloud_sso and not active_compromise_signal:
+            mitigating.append("Initiated by an Cloud API SSO role session (verify if authorized admin work)")
+        if not is_network_exposed and not active_compromise_signal:
+            mitigating.append("Observed in internal logs only (no external exposure or attack correlation seen)")
+        if prof and not prof.get("after_lock") and not prof.get("after_failures") and not prof.get("locked") and not active_compromise_signal:
+            mitigating.append(f"No failed-then-OK, lockout, or external-IP logon anomalies seen for {prof['account']}")
+
+        # Final deterministic Tier assignment
+        if active_compromise_signal:
+            tier = "compromise"
+        elif is_reusable and (medium_risk_signal or not is_debug_log):
+            if (is_debug_log or is_auto_script) and not medium_risk_signal and not is_network_exposed:
+                tier = "log_leak"
+            else:
+                tier = "at_risk"
+                if not risk_reasons:
+                    risk_reasons.append(f"Reusable {ctype} exposed in clear text; verify account activity and rotate")
+        elif medium_risk_signal:
+            tier = "at_risk"
+        else:
+            tier = "log_leak"
+
+        if not touched:
+            touched = [f"Host: {h}" for h in hosts[:5]] or [f"Source: {s}" for s in srcs[:3]]
+
+        item = {
+            "ref": ref, "cred_type": ctype, "verdict": verd, "account": acc or "not named",
+            "hosts": hosts, "sources": srcs, "episodes": eps,
+            "tier": tier, "tier_label": _TIER_LABELS[tier],
+            "exposure_vector": exp_vec, "who_could_see": who_see,
+            "risk_reasons": list(dict.fromkeys(risk_reasons))[:5],
+            "mitigating": list(dict.fromkeys(mitigating))[:4],
+            "blast_radius": touched[:8],
+            "blind_spots": blind_spots[:3],
+        }
+        cred_assessments.append(item)
+        by_ref[ref] = item
+
+        if tier in ("compromise", "at_risk"):
+            if has_acc:
+                upsert_blast(
+                    "Account", acc, tier, exp_vec,
+                    (risk_reasons[0] if risk_reasons else f"{ctype} exposed ({ref})"),
+                    touched=touched, episodes=eps, sources=srcs, post_use=post_use,
+                )
+            elif hosts:
+                upsert_blast(
+                    "Host / Service", hosts[0], tier, exp_vec,
+                    (risk_reasons[0] if risk_reasons else f"Unnamed {ctype} exposed ({ref})"),
+                    touched=touched, episodes=eps, sources=srcs, post_use=post_use,
+                )
+
+    # 2. Add non-credential compromised/at-risk Accounts (from logon anomalies even without a clear password)
+    for p in (account_profiles or []):
+        acct = p.get("account") or ""
+        if not acct:
+            continue
+        ext_ips = [s.split(" ", 1)[0] for s, _ in (p.get("top_sources") or []) if _is_external_ip(s)]
+        acc_reasons = []
+        acc_tier = "baseline"
+        if p.get("after_lock"):
+            acc_tier = "compromise"
+            acc_reasons.append("Successful logon after account lockout")
+        elif p.get("after_failures"):
+            acc_tier = "compromise"
+            acc_reasons.append(f"Successful logon after repeated failures ({p['bad']:,} failed)")
+        elif ext_ips:
+            acc_tier = "compromise"
+            acc_reasons.append(f"Logons from external IP(s): {', '.join(ext_ips[:3])}")
+        elif p.get("locked"):
+            acc_tier = "at_risk"
+            acc_reasons.append(f"Account locked out ({p['locked']:,} event(s))")
+        acct_creds = [c for c in cred_assessments if c["account"].lower() == acct.lower() or _bare_acct(c["account"]) == _bare_acct(acct)]
+        if any(c["tier"] == "compromise" for c in acct_creds):
+            acc_tier = "compromise"
+        elif acc_tier == "baseline" and any(c["tier"] == "at_risk" for c in acct_creds):
+            acc_tier = "at_risk"
+        elif acc_tier == "baseline" and any(c["tier"] == "log_leak" for c in acct_creds):
+            acc_tier = "log_leak"
+        p["compromise_tier"] = acc_tier
+        p["is_compromised"] = acc_tier in ("compromise", "at_risk")
+        if acc_tier in ("compromise", "at_risk") and acc_reasons:
+            touched = [f"Target: {t['label']} ({t['ok']:,} OK)" for t in (p.get("targets") or [])[:6]]
+            for act in (p.get("actions") or [])[:4]:
+                obj_s = ", ".join((act.get("objects") or [])[:2])
+                touched.append(f"{act.get('action') or 'action'}: {obj_s or act.get('summary') or act.get('source')}")
+            upsert_blast(
+                "Account", acct, acc_tier, "Authentication / logon telemetry",
+                acc_reasons[0], touched=touched,
+                sources=[s for s, _ in (p.get("top_sourcetypes") or [])[:3]],
+            )
+
+    # 3. Add compromised/at-risk Hosts from HTTP exploitation, attack detections, or correlated IDS
+    for h_low, rlist in exploit_hosts.items():
+        upsert_blast(
+            "Host / Web App", h_low, "compromise", "External / HTTP attack traffic",
+            rlist[0], touched=[f"Exploited endpoint on {h_low}"],
+            episodes=sorted(exploit_host_eps.get(h_low, ())),
+        )
+    for h_low, rlist in attack_hosts.items():
+        upsert_blast(
+            "Host", h_low, "compromise", "Host execution / persistence / exfil detection",
+            rlist[0], touched=[f"Compromised/targeted host: {h_low}"],
+            episodes=sorted(attack_host_eps.get(h_low, ())),
+        )
+    for h_low, eids in ids_hosts.items():
+        if h_low not in exploit_hosts and h_low not in attack_hosts:
+            upsert_blast(
+                "Host", h_low, "at_risk", "Suricata / IDS network alert",
+                f"Correlated IDS alert(s) on {h_low}", touched=[f"Flagged host: {h_low}"],
+                episodes=sorted(eids),
+            )
+
+    # Aggregate overall verification blind spots
+    global_blind_spots = []
+    if unpulled_auth:
+        global_blind_spots.append(
+            f"Unpulled auth/identity log source(s) could confirm or rule out credential abuse: {_short_list(unpulled_auth, 4)}"
+        )
+    if any(c["tier"] in ("compromise", "at_risk") for c in cred_assessments) and not has_auth_logs:
+        global_blind_spots.append(
+            "No Windows/Linux/IdP logon telemetry was found in pulled sources — check authentication logs for exposed accounts."
+        )
+    unnamed_reusable = sum(
+        1 for c in cred_assessments if c["account"] == "not named" and c["tier"] in ("compromise", "at_risk")
+    )
+    if unnamed_reusable:
+        global_blind_spots.append(
+            f"{unnamed_reusable} exposed reusable secret(s) have no account name in the log line — verify owning service/user."
+        )
+
+    tier_ord = {"compromise": 0, "at_risk": 1, "log_leak": 2, "non_secret": 3}
+    blast_radius = sorted(blast_by_key.values(), key=lambda b: (tier_ord.get(b["tier"], 3), b["kind"], b["asset"].lower()))
+    cred_assessments.sort(key=lambda c: (tier_ord.get(c["tier"], 3), c["ref"]))
+
+    n_comp_creds = sum(1 for c in cred_assessments if c["tier"] == "compromise")
+    n_risk_creds = sum(1 for c in cred_assessments if c["tier"] == "at_risk")
+    n_leak_creds = sum(1 for c in cred_assessments if c["tier"] == "log_leak")
+    n_comp_total = max(n_comp_creds, sum(1 for b in blast_radius if b["tier"] == "compromise"))
+    n_risk_total = max(n_risk_creds, sum(1 for b in blast_radius if b["tier"] == "at_risk"))
+
+    return {
+        "summary": {
+            "has_findings": bool(n_comp_total or n_risk_total or n_leak_creds),
+            "compromise_count": n_comp_total,
+            "at_risk_count": n_risk_total,
+            "log_leak_count": n_leak_creds,
+            "compromise_creds": n_comp_creds,
+            "at_risk_creds": n_risk_creds,
+            "non_secret_creds": sum(1 for c in cred_assessments if c["tier"] == "non_secret"),
+        },
+        "blast_radius": blast_radius[:40],
+        "credentials": cred_assessments,
+        "by_ref": by_ref,
+        "blind_spots": global_blind_spots[:5],
+    }
+
+
+def creds_payload(model, res=None, assessment=None):
     """Structured Credentials found rows (the ONLY payload that carries clear-text credential values)."""
     from voyager.analyzers import incident as inc
     from voyager.analyzers.incident import creds as cr
     hits = (res or {}).get("hits") or []
+    by_ref = (assessment or {}).get("by_ref") or {}
     out = []
     for r in model.get("creds") or []:
         raw_ref = "; ".join(x for x in [inc._rows_text(r["hits"])] +
@@ -1785,6 +2298,7 @@ def creds_payload(model, res=None):
             seen_snip.add(snip)
             src = " · ".join(x for x in (h.get("idx"), h.get("st")) if x)
             samples.append([h.get("t"), h.get("host") or "", src, snip])
+        a = by_ref.get(r["n"]) or {}
         out.append({
             "ref": r["n"],
             "cred_type": cr.cred_type(r.get("value") or "", r.get("fields") or (), r.get("verdict") or ""),
@@ -1803,6 +2317,14 @@ def creds_payload(model, res=None):
             "steps": list(dict.fromkeys(str(s["n"]) for s in r["steps"] if "n" in s)),
             "raw": raw_ref,
             "samples": samples,
+            "tier": a.get("tier") or "",
+            "tier_label": a.get("tier_label") or "",
+            "exposure_vector": a.get("exposure_vector") or "",
+            "who_could_see": a.get("who_could_see") or "",
+            "risk_reasons": list(a.get("risk_reasons") or []),
+            "mitigating": list(a.get("mitigating") or []),
+            "blast_radius": list(a.get("blast_radius") or []),
+            "blind_spots": list(a.get("blind_spots") or []),
         })
     return out
 
@@ -2107,7 +2629,7 @@ def _is_k_placeholder(val):
     return bool(_K_PLACEHOLDER_RE.match(str(val or "").strip()))
 
 
-def _build_relations(out_eps, raw_creds, cred_key_map, logon_rows, http_analysis, keys, label_to_cred=None, cmd_ids_links=None):
+def _build_relations(out_eps, raw_creds, cred_key_map, logon_rows, http_analysis, keys, label_to_cred=None, cmd_ids_links=None, assessment=None):
     """Build direct semantic Entity -> Entity links (with severity, episodes, sources, and User <-> Password
     hard identity links) so detected events render as severity-colored links rather than extra graph nodes."""
     sev_rank = {"high": 0, "medium": 1, "low": 2}
@@ -2196,9 +2718,20 @@ def _build_relations(out_eps, raw_creds, cred_key_map, logon_rows, http_analysis
 
     # 1. User <-> Password HARD links (only when password is a mapped key entity; ZERO K## nodes on the graph!)
     #    For unmapped clear credentials with a named account + host, link Host -> Account directly without any K## node.
+    #    Demote pure passive log-hygiene leaks (tier == "log_leak") to low/background so red links stay high-signal.
     from voyager.analyzers.incident import creds as cr
+    assess_by_ref = (assessment or {}).get("by_ref") or {}
     for r in raw_creds or []:
         is_clear = r.get("verdict") == cr.CLEAR
+        a_info = assess_by_ref.get(r.get("n")) or {}
+        a_tier = a_info.get("tier") or ("compromise" if is_clear else "non_secret")
+        c_sev = "high" if a_tier == "compromise" else ("medium" if a_tier == "at_risk" else "low")
+        c_rel = a_tier in ("compromise", "at_risk")
+        c_lbl = (
+            "Compromised credential" if a_tier == "compromise"
+            else ("Credential at risk" if a_tier == "at_risk"
+                  else ("Log leak (hygiene)" if a_tier == "log_leak" else f"Credential ({r['verdict']})"))
+        )
         val = str(r.get("value") or "").strip()
         mapped_key = cred_key_map.get(val.lower())
         acc = (r.get("account") or "").strip()
@@ -2209,35 +2742,33 @@ def _build_relations(out_eps, raw_creds, cred_key_map, logon_rows, http_analysis
         if mapped_key:
             if has_acc:
                 add_rel("account", acc, "cred_key", mapped_key, "password", "user_cred",
-                        "high" if is_clear else "low", hard=True, relevant=is_clear,
+                        c_sev if is_clear else "low", hard=True, relevant=is_clear,
                         ep_ids=eps, sources=srcs,
                         count=r.get("events", 1), t0=r.get("t0"), t1=r.get("t1"),
-                        summary=f"Hard credential link: mapped password belongs to account {acc}")
+                        summary=f"Hard credential link ({a_info.get('tier_label') or r['verdict']}): mapped password belongs to account {acc}")
             for host in hosts:
-                add_rel("host", host, "cred_key", mapped_key,
-                        "Credential in clear" if is_clear else f"Credential ({r['verdict']})",
-                        "cred", "high" if is_clear else "low", relevant=is_clear,
+                add_rel("host", host, "cred_key", mapped_key, c_lbl,
+                        "cred", c_sev if is_clear else "low", relevant=c_rel,
                         ep_ids=eps, sources=srcs,
                         count=r.get("events", 1), t0=r.get("t0"), t1=r.get("t1"),
-                        summary=f"Disclosed credential ({r['verdict']}) seen on {host}")
+                        summary=f"{c_lbl} ({r['verdict']}) seen on {host}")
             if not hosts and srcs:
-                add_rel("source", srcs[0], "cred_key", mapped_key,
-                        "Credential in clear" if is_clear else f"Credential ({r['verdict']})",
-                        "cred", "high" if is_clear else "low", relevant=is_clear,
+                add_rel("source", srcs[0], "cred_key", mapped_key, c_lbl,
+                        "cred", c_sev if is_clear else "low", relevant=c_rel,
                         ep_ids=eps, sources=srcs,
                         count=r.get("events", 1), t0=r.get("t0"), t1=r.get("t1"),
-                        summary=f"Disclosed credential ({r['verdict']}) seen in {srcs[0]}")
+                        summary=f"{c_lbl} ({r['verdict']}) seen in {srcs[0]}")
         elif is_clear and has_acc:
             for host in hosts:
-                add_rel("host", host, "account", acc, "Credential in clear", "cred", "high",
-                        relevant=True, ep_ids=eps, sources=srcs,
+                add_rel("host", host, "account", acc, c_lbl, "cred", c_sev,
+                        relevant=c_rel, ep_ids=eps, sources=srcs,
                         count=r.get("events", 1), t0=r.get("t0"), t1=r.get("t1"),
-                        summary=f"Clear-text credential for account {acc} disclosed on {host}")
+                        summary=f"{c_lbl} for account {acc} on {host}")
             if not hosts and srcs:
-                add_rel("source", srcs[0], "account", acc, "Credential in clear", "cred", "high",
-                        relevant=True, ep_ids=eps, sources=srcs,
+                add_rel("source", srcs[0], "account", acc, c_lbl, "cred", c_sev,
+                        relevant=c_rel, ep_ids=eps, sources=srcs,
                         count=r.get("events", 1), t0=r.get("t0"), t1=r.get("t1"),
-                        summary=f"Clear-text credential for account {acc} disclosed in {srcs[0]}")
+                        summary=f"{c_lbl} for account {acc} in {srcs[0]}")
 
     # 2. HTTP & Network Payload Analyzer attack links (Source IP -> Target Site)
     for it in (http_analysis or {}).get("items") or []:
@@ -2621,9 +3152,13 @@ def snapshot(res, model, title=None, ed=None):
         http_analysis = http_match.match_http_logs(ed, out_eps)
     cmd_ids_links = _correlate_commands_and_ids(out_eps)
     sources_graph = _sources_graph(res, out_eps, ents, http_analysis)
+    account_profiles = _account_profiles(res, model, ed=ed)
+    assessment = _assess_exposure_and_compromise(
+        res, model, out_eps, account_profiles, http_analysis, cmd_ids_links, unpulled,
+    )
     cred_key_map = {k.lower(): k for k in keys if k.lower() in cred_seed_low}
     relations = _build_relations(out_eps, model.get("creds") or [], cred_key_map, logon_rows, http_analysis, keys,
-                                 label_to_cred=label_to_cred, cmd_ids_links=cmd_ids_links)
+                                 label_to_cred=label_to_cred, cmd_ids_links=cmd_ids_links, assessment=assessment)
 
     kpis = {
         "keys": keys,
@@ -2640,14 +3175,15 @@ def snapshot(res, model, title=None, ed=None):
         "high_sev_count": sum(1 for e in ep["all"] if e["sev"] == "high" and e["state"] != "base"),
         "clear_creds_count": clear_creds_count,
         "creds_total": len(model.get("creds") or []),
+        "compromise_count": assessment["summary"]["compromise_count"],
+        "at_risk_count": assessment["summary"]["at_risk_count"],
+        "log_leak_count": assessment["summary"]["log_leak_count"],
         "http_matches_count": http_analysis["stats"]["matched_payloads"],
         "logons_total": total_logons,
         "logons_ok": ok_logons,
         "logons_fail": max(0, total_logons - ok_logons),
         "logons_locked": locked_accounts,
     }
-
-    account_profiles = _account_profiles(res, model, ed=ed)
 
     return {
         "version": VERSION,
@@ -2658,9 +3194,11 @@ def snapshot(res, model, title=None, ed=None):
         "sources_graph": sources_graph,
         "relations": relations,
         "http_analysis": http_analysis,
+        "assessment": {k: v for k, v in assessment.items() if k != "by_ref"},
         "kpis": kpis,
         "how_it_started": inc.how_it_started(ep),
-        "answers": _structured_answers(res, model, ep, account_profiles=account_profiles, cmd_ids_links=cmd_ids_links),
+        "answers": _structured_answers(res, model, ep, account_profiles=account_profiles,
+                                       cmd_ids_links=cmd_ids_links, assessment=assessment),
         "episodes": out_eps,
         "links": links,
         "entities": sorted(ents.values(), key=lambda x: (not x["key"], x["typ"], str(x["value"]).lower())),
@@ -2714,7 +3252,8 @@ def save(ed, res, model, report_html=None, title=None):
     for src_obj, sk in zip(snap.get("sources_graph") or [], orig_src_keys):
         src_obj["key_entities"] = sk
     snap["written"] = time.time()
-    creds_clear = creds_payload(model, res)
+    assess_for_creds = {"by_ref": {c["ref"]: c for c in ((raw_snap.get("assessment") or {}).get("credentials") or [])}}
+    creds_clear = creds_payload(model, res, assessment=assess_for_creds)
     con = _connect(ed, create=True)
     try:
         with con:

@@ -1,5 +1,17 @@
 # Release notes
 
+## Release 18.23 (2026-12-13): Compromise vs. Passive Log Leaks Triage & Blast-Radius Assessment
+
+- **Exposure & Compromise Triage Engine (`voyager/analyzers/incident/workspace.py`):**
+  - Added `_assess_exposure_and_compromise()` to classify every credential/secret disclosure into **Likely Compromise**, **At Risk — Verify**, **Log Leak (Hygiene)**, or **Verification Only** using explicit, auditable cross-log evidence (logon after lockout/failure, external-IP logons, post-exposure new targets, HTTP exploitation/extraction, host attack detections, correlated Suricata/IDS alerts, network vs. internal-only exposure vector, `DEBUG` log / automation-script / ephemeral-token mitigating context).
+  - Built a concrete **Blast-Radius Ledger ("What Could Have Been Compromised")** listing compromised/at-risk accounts, hosts, and services alongside their exposure vector, post-exposure usage, touched targets/cross-log actions, and clickable `E##` episodes — plus an explicit **Verification Blind Spots** list flagging unpulled auth/identity sources or unnamed secret accounts.
+  - Refined `_account_profiles()` so pure passive log-hygiene leaks are no longer falsely stamped `is_compromised`, and demoted pure `log_leak` credential links on the Maltego graph to `low` / background so red links reflect actual compromise / at-risk exposure.
+  - Strictly preserved security invariant `Y2/L2`: `snap["assessment"]` never contains clear-text credential values.
+- **Workspace & PDF Report Integration (`workspace.js`, `workspace.css`, `pdf_report.py`):**
+  - Added lead Executive Answer card **`Compromise vs. Log Leaks`** and an interactive **Exposure & Blast-Radius Triage** panel (with 1-click jump buttons to filter the Credentials tab by `Likely Compromise` / `At Risk` / `Log Leaks`) in the **Attack Chain** tab and **PDF Section 1.1**.
+  - Added an **Assessment** column (badge + exposure vector + top reason) and quick tier filter pills (`Likely Compromise`, `At Risk`, `Log Leaks`) to both the Workspace **Credentials** tab and **PDF Section 4 (`Credentials found`)**.
+  - Bumped `REPORT_VERSION = 38`.
+
 ## Release 18.22 (2026-12-13): Cloud API OCSF `ExecuteCommand` parsing & session token secret masking/extraction + compact graphs with shaded Log Source Areas
 
 - **Cloud API session token credential extraction & masking (`voyager/analyzers/incident/__init__.py`, `creds.py`, issue #1):**

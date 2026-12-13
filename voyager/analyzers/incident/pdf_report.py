@@ -908,6 +908,17 @@ def _sec_index(toc_entries):
     )
 
 
+def _tier_badge_pdf(tier):
+    t = str(tier or "").lower()
+    if t == "compromise":
+        return "b-high", "Likely Compromise"
+    if t == "at_risk":
+        return "b-medium", "At Risk — Verify"
+    if t == "log_leak":
+        return "b-leak", "Log Leak (Hygiene)"
+    return "b-low", "Verification Only"
+
+
 def _sec_executive(snap, scrub):
     answers = snap.get("answers") or []
     actions = snap.get("actions") or []
@@ -943,6 +954,67 @@ def _sec_executive(snap, scrub):
         out.append('</div>')
     else:
         out.append('<div class="pdf-empty">No executive summary cards recorded.</div>')
+
+    # 1.1 Compromise vs. Passive Log Leaks & Blast-Radius Ledger (Release 18.23)
+    assess = snap.get("assessment") or {}
+    sm = assess.get("summary") or {}
+    if sm.get("has_findings"):
+        br = assess.get("blast_radius") or []
+        gaps = assess.get("blind_spots") or []
+        leaks = [c for c in (assess.get("credentials") or []) if c.get("tier") == "log_leak"]
+        out.append('<h3>1.1 Compromise vs. Passive Log Leaks &amp; Blast-Radius Assessment</h3>')
+        out.append(
+            '<div class="pdf-chips" style="margin-bottom:8px">'
+            f'<span class="pdf-badge b-high">{int(sm.get("compromise_count") or 0)} Likely Compromise</span>'
+            f'<span class="pdf-badge b-medium">{int(sm.get("at_risk_count") or 0)} At Risk — Verify</span>'
+            f'<span class="pdf-badge b-leak">{int(sm.get("log_leak_count") or 0)} Passive Log Hygiene Leak(s)</span>'
+            '</div>'
+        )
+        if br:
+            out.append(
+                '<h4>What Could Have Been Compromised (Blast Radius)</h4>'
+                '<table class="pdf-tbl"><thead><tr>'
+                '<th>Asset</th><th>Assessment</th><th>Exposure Vector</th><th>Evidence &amp; Touched Targets</th><th>Episodes</th>'
+                '</tr></thead><tbody>'
+            )
+            for b in br[:16]:
+                bcls, btxt = _tier_badge_pdf(b.get("tier"))
+                reasons_s = " · ".join(scrub(r) for r in (b.get("reasons") or []))
+                post_s = (f'<div class="pdf-assess-sub" style="color:#b45309"><b>Post-exposure:</b> {_e(scrub(b["post_use"]))}</div>'
+                          if b.get("post_use") else "")
+                touched_html = (
+                    '<div class="pdf-chips">' + "".join(
+                        f'<span class="pdf-chip">{_e(scrub(t))}</span>' for t in (b.get("touched") or [])[:5]
+                    ) + '</div>'
+                    if b.get("touched") else ""
+                )
+                ep_html = _ep_links(b.get("episodes") or []) or '<span class="pdf-muted">—</span>'
+                out.append(
+                    '<tr>'
+                    f'<td class="mono"><strong>{_e(scrub(b.get("asset") or ""))}</strong>'
+                    f'<div class="pdf-muted">{_e(b.get("kind") or "")}</div></td>'
+                    f'<td><span class="pdf-badge {bcls}">{_e(btxt)}</span></td>'
+                    f'<td class="small">{_e(b.get("exposure_vector") or "—")}</td>'
+                    f'<td class="small"><div>{_e(reasons_s or "—")}</div>{post_s}{touched_html}</td>'
+                    f'<td class="mono small"><div class="pdf-chips">{ep_html}</div></td>'
+                    '</tr>'
+                )
+            out.append('</tbody></table>')
+        if leaks:
+            leak_srcs = list(dict.fromkeys(s for c in leaks for s in (c.get("sources") or [])))
+            leak_refs = ", ".join(c.get("ref") or "" for c in leaks[:10] if c.get("ref"))
+            more_l = f" (+{len(leaks) - 10} more)" if len(leaks) > 10 else ""
+            out.append(
+                f'<p class="pdf-callout"><strong>Passive Information Leaks in Logs (Hygiene Only):</strong> '
+                f'{len(leaks)} secret(s)/token(s) ({_e(leak_refs)}{more_l}) appeared in internal telemetry'
+                + (f' ({_e(", ".join(leak_srcs[:4]))})' if leak_srcs else '')
+                + ' with no correlated attack, external exposure, or logon abuse seen. Remediate logging/redaction and rotate as routine hygiene.</p>'
+            )
+        if gaps:
+            out.append(
+                '<div class="pdf-gap-box"><strong>Verification Blind Spots (cannot fully confirm or rule out compromise without these):</strong>'
+                '<ul>' + "".join(f'<li>{_e(scrub(g))}</li>' for g in gaps) + '</ul></div>'
+            )
 
     if actions:
         out.append('<h3>Priority Response Actions</h3><ol class="pdf-act-list">')
@@ -1191,12 +1263,16 @@ def _cred_priority_group(c):
     return "other"
 
 
-def _sec_credentials(creds):
+def _sec_credentials(creds, snap=None):
     """Section 4: ALWAYS uses exact `<h2>Credentials found</h2>` heading and groups by priority:
       4.1 Clear-Text Passwords (highest risk)
       4.2 API Keys, Session Tokens, JWTs & Private Keys
       4.3 Password Hashes, Redacted & Placeholders (verification ledger)"""
     rows = list(creds or [])
+    assess_by_ref = {
+        c["ref"]: c for c in (((snap or {}).get("assessment") or {}).get("credentials") or [])
+        if isinstance(c, dict) and c.get("ref")
+    }
     pw_rows = [c for c in rows if _cred_priority_group(c) == "passwords"]
     tok_rows = [c for c in rows if _cred_priority_group(c) == "tokens"]
     oth_rows = [c for c in rows if _cred_priority_group(c) == "other"]
@@ -1218,10 +1294,20 @@ def _sec_credentials(creds):
             return ""
         t = [f'<div class="pdf-subsec"><h3 class="pdf-cred-hdr {badge_cls}">{_e(title_txt)} ({len(items)})</h3>',
              '<table class="pdf-tbl"><thead><tr>'
-             '<th>Ref</th><th>Type</th><th>Account</th><th>Value</th><th>Verdict</th><th>Where Seen &amp; Episodes</th>'
+             '<th>Ref</th><th>Type</th><th>Assessment</th><th>Account</th><th>Value</th><th>Verdict</th><th>Where Seen &amp; Episodes</th>'
              '</tr></thead><tbody>']
         for c in items:
             is_clear = c.get("verdict") == "in clear"
+            a_info = c if c.get("tier") else (assess_by_ref.get(c.get("ref")) or {})
+            a_tier = a_info.get("tier") or ("at_risk" if is_clear else "non_secret")
+            tcls, ttxt = _tier_badge_pdf(a_tier)
+            a_reason = ((a_info.get("risk_reasons") or [])[:1] or (a_info.get("mitigating") or [])[:1] or [""])[0]
+            a_vec = a_info.get("exposure_vector") or ""
+            assess_html = (
+                f'<span class="pdf-badge {tcls}">{_e(ttxt)}</span>'
+                + (f'<div class="pdf-assess-sub">{_e(a_vec)}</div>' if a_vec else "")
+                + (f'<div class="pdf-assess-sub">{_e(a_reason)}</div>' if a_reason else "")
+            )
             val_html = (f'<code class="cred-secret" data-ref="{_e(c.get("ref"))}">{_e(c.get("value"))}</code>'
                         if is_clear else f'<code class="pdf-code">{_e(c.get("value") or "—")}</code>')
             where = " · ".join(x for x in [
@@ -1239,6 +1325,7 @@ def _sec_credentials(creds):
                 '<tr>'
                 f'<td class="mono">{_e(c.get("ref"))}</td>'
                 f'<td><span class="pdf-badge b-src">{_e(c.get("cred_type") or "Credential")}</span></td>'
+                f'<td class="small">{assess_html}</td>'
                 f'<td class="mono"><strong>{_e(c.get("account") or "not named")}</strong></td>'
                 f'<td>{val_html}{smp_html}</td>'
                 f'<td><span class="pdf-badge {"b-high" if is_clear else "b-low"}">{_e(c.get("verdict"))}</span></td>'
@@ -1721,7 +1808,14 @@ a.pdf-badge:hover { filter: brightness(0.94); }
 .b-medium { background: #fef3c7; color: #92400e; }
 .b-low { background: #e2e8f0; color: #334155; }
 .b-chain { background: #dbeafe; color: #1e40af; }
+.b-leak { background: #e0f2fe; color: #0369a1; border: 1px solid #bae6fd; }
 .b-src { background: #f1f5f9; color: #0f172a; border: 1px solid #cbd5e1; }
+.pdf-assess-sub { font-size: 9.8px; color: #475569; margin-top: 2px; line-height: 1.3; }
+.pdf-gap-box {
+  margin: 8px 0 12px; padding: 8px 11px; border-radius: 6px;
+  background: #fffbeb; border: 1px solid #fcd34d; color: #78350f; font-size: 11.2px;
+}
+.pdf-gap-box ul { margin: 4px 0 0; padding-left: 16px; }
 .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
 .small { font-size: 10.5px; }
 .pdf-muted { color: #64748b; font-size: 11px; }
@@ -2147,7 +2241,7 @@ def render_pdf_report(title, snap, creds=None, marked=None, slug="", report_vers
     sec_exec = _sec_executive(snap, scrub)
     sec_forest, n_spikes = _sec_forest_to_trees(snap, marked_set, scrub, graph_data)
     sec_chain, n_sig, n_base = _sec_attack_chain(snap, marked_set, scrub)
-    sec_creds, (n_pw, n_tok, n_oth) = _sec_credentials(creds)
+    sec_creds, (n_pw, n_tok, n_oth) = _sec_credentials(creds, snap=snap)
     sec_logons, n_accts = _sec_logons_and_activity(snap)
     sec_events, n_events = _sec_key_events(snap, marked_set)
     sec_http, n_http = _sec_http_network(snap)

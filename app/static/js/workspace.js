@@ -3250,7 +3250,7 @@
       card.appendChild(ul);
     }
     const allEps = [...(a.episodes || []), ...(a.extra_episodes || [])];
-    const hasQuickJump = a.key === "logons" || a.key === "credentials_in_clear";
+    const hasQuickJump = a.key === "logons" || a.key === "credentials_in_clear" || a.key === "assessment";
     if (allEps.length || hasQuickJump) {
       const epBar = el("div", { class: "ev-chips", style: { marginTop: "6px" } });
       if (a.key === "logons") {
@@ -3258,9 +3258,9 @@
           class: "ev-raw-btn", style: { marginTop: 0, color: "#67e8f9" }, text: "Inspect Account Activity & Logons →",
           onclick: (ev) => { ev.stopPropagation(); openAccountDrilldown(); },
         }));
-      } else if (a.key === "credentials_in_clear") {
+      } else if (a.key === "credentials_in_clear" || a.key === "assessment") {
         epBar.appendChild(el("button", {
-          class: "ev-raw-btn", style: { marginTop: 0, color: "#e9d5ff" }, text: "Open Credentials Tab →",
+          class: "ev-raw-btn", style: { marginTop: 0, color: "#e9d5ff" }, text: "Open Credentials Triage →",
           onclick: (ev) => { ev.stopPropagation(); switchTab("creds"); },
         }));
       }
@@ -3289,6 +3289,97 @@
     return card;
   }
 
+  function tierBadgeInfo(tier) {
+    if (tier === "compromise") return { cls: "b-high", text: "Likely Compromise" };
+    if (tier === "at_risk") return { cls: "b-medium", text: "At Risk — Verify" };
+    if (tier === "log_leak") return { cls: "b-leak", text: "Log Leak (Hygiene)" };
+    return { cls: "b-low", text: "Verification Only" };
+  }
+
+  function renderAssessmentPanel(host, snap) {
+    const assess = snap && snap.assessment;
+    if (!assess || !(assess.summary && assess.summary.has_findings)) return;
+    const sm = assess.summary;
+    const br = assess.blast_radius || [];
+    const gaps = assess.blind_spots || [];
+
+    const panel = el("div", { class: "assess-panel" });
+    panel.appendChild(el("div", { class: "dk-sec-title", style: { margin: 0 }, text: "Compromise vs. Log Leaks — Exposure & Blast-Radius Triage" }));
+
+    const jumpCreds = (mode) => { S.credFilter.mode = mode; switchTab("creds"); };
+    const strip = el("div", { class: "assess-strip" },
+      el("button", { class: "assess-tile t-comp", onclick: () => jumpCreds("compromise"), title: "Filter Credentials tab to Likely Compromise" },
+        el("b", { style: { color: "#fca5a5" }, text: String(sm.compromise_count || 0) }),
+        el("span", { text: "Likely Compromise" })),
+      el("button", { class: "assess-tile t-risk", onclick: () => jumpCreds("at_risk"), title: "Filter Credentials tab to At Risk — Verify" },
+        el("b", { style: { color: "#fdba74" }, text: String(sm.at_risk_count || 0) }),
+        el("span", { text: "At Risk — Verify" })),
+      el("button", { class: "assess-tile t-leak", onclick: () => jumpCreds("log_leak"), title: "Filter Credentials tab to Passive Log Hygiene Leaks" },
+        el("b", { style: { color: "#7dd3fc" }, text: String(sm.log_leak_count || 0) }),
+        el("span", { text: "Log Leaks (Hygiene Only)" })));
+    panel.appendChild(strip);
+
+    if (br.length) {
+      panel.appendChild(el("div", { class: "acct-sec-title", style: { marginTop: "2px" }, text: "What Could Have Been Compromised (Blast Radius — " + br.length + " asset" + (br.length === 1 ? "" : "s") + ")" }));
+      const tbl = el("table", { class: "dk-table acct-subtbl" },
+        el("thead", null, el("tr", null,
+          el("th", { text: "Asset" }),
+          el("th", { text: "Assessment" }),
+          el("th", { text: "Exposure Vector" }),
+          el("th", { text: "Evidence & Touched Targets" }),
+          el("th", { text: "Episodes" }))));
+      const tb = el("tbody");
+      for (const b of br.slice(0, 15)) {
+        const bi = tierBadgeInfo(b.tier);
+        const assetLow = String(b.asset || "").toLowerCase();
+        const nodeHit = S.nodes.find((n) => n.label.toLowerCase() === assetLow);
+        const evCell = el("td");
+        if ((b.reasons || []).length) {
+          evCell.appendChild(el("div", { class: "ev-interp", style: { fontSize: "11.5px" }, text: b.reasons.join(" · ") }));
+        }
+        if (b.post_use) {
+          evCell.appendChild(el("div", { class: "assess-reason", style: { color: "#fdba74" }, text: "Post-exposure: " + b.post_use }));
+        }
+        if ((b.touched || []).length) {
+          const tc = el("div", { class: "ev-chips", style: { marginTop: "4px" } });
+          for (const t of b.touched.slice(0, 5)) tc.appendChild(el("span", { class: "ev-chip", text: t }));
+          evCell.appendChild(tc);
+        }
+        const epCell = el("td");
+        const ec = el("div", { class: "ev-chips" });
+        for (const eid of (b.episodes || []).slice(0, 6)) {
+          ec.appendChild(el("button", {
+            class: "ev-raw-btn", style: { marginTop: 0 }, text: eid,
+            onclick: (ev) => { ev.stopPropagation(); selectEpisode(eid); },
+          }));
+        }
+        if (!ec.childNodes.length) ec.appendChild(el("span", { class: "ins-k", text: "—" }));
+        epCell.appendChild(ec);
+
+        tb.appendChild(el("tr", {
+          style: { cursor: nodeHit ? "pointer" : "default" },
+          onclick: () => { if (nodeHit) { selectNode(nodeHit.id, false); panToNode(nodeHit.id); } else if (b.kind === "Account") openAccountDrilldown(b.asset); },
+        },
+          el("td", null,
+            el("div", { class: "mono", style: { fontWeight: 600 }, text: b.asset }),
+            el("div", { class: "ins-k", text: b.kind })),
+          el("td", null, el("span", { class: "badge " + bi.cls, text: bi.text })),
+          el("td", { class: "ins-k", text: b.exposure_vector || "—" }),
+          evCell,
+          epCell));
+      }
+      tbl.appendChild(tb);
+      panel.appendChild(tbl);
+    }
+
+    if (gaps.length) {
+      const ul = el("ul");
+      for (const g of gaps) ul.appendChild(el("li", { text: g }));
+      panel.appendChild(el("div", { class: "assess-gaps" }, el("strong", { text: "Verification Blind Spots (cannot fully confirm/rule out without these):" }), ul));
+    }
+    host.appendChild(panel);
+  }
+
   function renderAttackChain(host) {
     const snap = S.snap;
     const answers = snap.answers || [];
@@ -3297,6 +3388,7 @@
       for (const a of answers) g.appendChild(renderAnswerCard(a, false));
       host.appendChild(g);
     }
+    renderAssessmentPanel(host, snap);
 
     const eps = filteredEpisodes();
     host.appendChild(el("div", { class: "dk-sec-title", text: "Attack Chain & Signal Episodes (" + eps.length + ")" }));
@@ -3588,10 +3680,19 @@
 
   function renderCredsTab(host) {
     const all = S.creds || [];
+    const assessByRef = new Map();
+    for (const a of (((S.snap && S.snap.assessment) || {}).credentials || [])) {
+      if (a && a.ref) assessByRef.set(a.ref, a);
+    }
+    const getTier = (c) => (c.tier || (assessByRef.get(c.ref) || {}).tier || "");
+    const getAssess = (c) => (c.tier ? c : (assessByRef.get(c.ref) || {}));
     const isClearRow = (c) => c.verdict === "in clear" || c.verdict === "clear";
     const hasUser = (c) => Boolean(c.account && String(c.account).trim() && String(c.account).toLowerCase() !== "not named");
     const isPasswordRow = (c) => inferCredType(c) === "Password" && isClearRow(c);
     const isTokenRow = (c) => ["Session Token", "JWT", "Token", "API Key", "API Key ID", "UUID / ID"].includes(inferCredType(c));
+    const compCnt = all.filter((c) => getTier(c) === "compromise").length;
+    const riskCnt = all.filter((c) => getTier(c) === "at_risk").length;
+    const leakCnt = all.filter((c) => getTier(c) === "log_leak").length;
     const pwCnt = all.filter(isPasswordRow).length;
     const clearCnt = all.filter(isClearRow).length;
     const userCnt = all.filter(hasUser).length;
@@ -3600,11 +3701,14 @@
 
     const tb = el("div", { class: "dk-toolbar" },
       el("input", {
-        type: "search", placeholder: "Search type, user, password, ref (K#), host, source…", value: S.credFilter.q,
+        type: "search", placeholder: "Search type, assessment, user, password, ref (K#), host, source…", value: S.credFilter.q,
         oninput: (ev) => { S.credFilter.q = ev.target.value; renderDock(); },
       }));
     const modes = [
       ["all", "All (" + all.length + ")"],
+      ...(compCnt ? [["compromise", "Likely Compromise (" + compCnt + ")"]] : []),
+      ...(riskCnt ? [["at_risk", "At Risk (" + riskCnt + ")"]] : []),
+      ...(leakCnt ? [["log_leak", "Log Leaks (" + leakCnt + ")"]] : []),
       ["passwords", "Passwords (" + pwCnt + ")"],
       ["named", "User ↔ Password (" + userCnt + ")"],
       ["clear", "In clear (" + clearCnt + ")"],
@@ -3628,13 +3732,19 @@
     const q = S.credFilter.q.trim().toLowerCase();
     const rows = all.filter((c) => {
       const ct = inferCredType(c);
+      const tier = getTier(c);
+      const a = getAssess(c);
+      if (S.credFilter.mode === "compromise" && tier !== "compromise") return false;
+      if (S.credFilter.mode === "at_risk" && tier !== "at_risk") return false;
+      if (S.credFilter.mode === "log_leak" && tier !== "log_leak") return false;
       if (S.credFilter.mode === "passwords" && !isPasswordRow(c)) return false;
       if (S.credFilter.mode === "clear" && !isClearRow(c)) return false;
       if (S.credFilter.mode === "named" && !hasUser(c)) return false;
       if (S.credFilter.mode === "tokens" && !isTokenRow(c)) return false;
       if (S.credFilter.mode === "other" && isClearRow(c)) return false;
       if (q) {
-        const hay = [c.ref, ct, c.account, c.value, c.verdict, c.why, (c.hosts || []).join(" "),
+        const hay = [c.ref, ct, tier, a.tier_label, a.exposure_vector, (a.risk_reasons || []).join(" "),
+          c.account, c.value, c.verdict, c.why, (c.hosts || []).join(" "),
           (c.sources || []).join(" "), (c.channels || []).join(" "), (c.steps || []).join(" ")].join(" ").toLowerCase();
         if (!hay.includes(q)) return false;
       }
@@ -3650,6 +3760,7 @@
       el("thead", null, el("tr", null,
         el("th", { text: "Ref" }),
         el("th", { text: "Type" }),
+        el("th", { text: "Assessment" }),
         el("th", { text: "User / Account" }),
         el("th", { text: "Password / Secret" }),
         el("th", { text: "Verdict" }),
@@ -3769,6 +3880,15 @@
         actCell.appendChild(el("span", { class: "ins-k", text: c.why || "—" }));
       }
 
+      const aInfo = getAssess(c);
+      const aTier = getTier(c) || (isClear ? "at_risk" : "non_secret");
+      const bi = tierBadgeInfo(aTier);
+      const reasonTxt = (aInfo.risk_reasons && aInfo.risk_reasons[0]) || (aInfo.mitigating && aInfo.mitigating[0]) || "";
+      const assessCell = el("td", { title: (aInfo.who_could_see ? ("Who could see: " + aInfo.who_could_see) : "") },
+        el("span", { class: "badge " + bi.cls, text: bi.text }),
+        aInfo.exposure_vector ? el("div", { class: "assess-reason", text: aInfo.exposure_vector }) : null,
+        reasonTxt ? el("div", { class: "assess-reason", style: { color: aTier === "compromise" ? "#fca5a5" : undefined }, text: reasonTxt }) : null);
+
       tbody.appendChild(el("tr", {
         onclick: () => {
           if (hardEdge) { selectEdge(hardEdge.id, false); panToEdge(hardEdge.id); }
@@ -3779,6 +3899,7 @@
       },
         el("td", { class: "mono", text: c.ref }),
         el("td", null, el("span", { class: "badge " + credTypeBadgeClass(cType), text: cType })),
+        assessCell,
         userCell,
         valCell,
         el("td", null, el("span", { class: "badge " + (isClear ? "b-high" : "b-low"), text: c.verdict })),

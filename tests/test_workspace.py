@@ -842,6 +842,105 @@ class RouteTest(unittest.TestCase):
         for sec in (akid, secret, token):
             self.assertNotIn(sec, page)
 
+    def test_exposure_assessment_separates_compromise_at_risk_and_passive_log_leaks(self):
+        """Release 18.23: Exposure & Compromise Triage separates Likely Compromise, At Risk, and passive Log Leaks
+        (hygiene), builds a Blast-Radius ledger + Blind Spots, demotes pure hygiene links on the graph, and
+        NEVER puts clear-text secrets into `snap['assessment']` or before `<h2>Credentials found</h2>`."""
+        from voyager.analyzers.incident import pdf_report, workspace as ws_mod
+
+        pw_comp = "CompSecret99!"
+        pw_risk = "RiskSecret88!"
+        pw_leak = "DebugLeak77!"
+        tok_leak = "IQoJb3JpZ2luX2VjEJ3//////////wEaCWV1LXdlc3QtMSJHMEUCIQD1234567890abcdef"
+
+        res = {
+            "hits": [
+                {"t": 1700001000, "host": "web-prod", "idx": "web", "st": "access", "raw": f"GET /login?user=alice&password={pw_comp}"},
+                {"t": 1700002000, "host": "app-02", "idx": "app", "st": "log", "raw": f"user=bob password={pw_risk}"},
+                {"t": 1700003000, "host": "ai-01", "idx": "corp_ops", "st": "app:server", "raw": f"level=DEBUG user=svc_ai password={pw_leak}"},
+                {"t": 1700004000, "host": "ecs-01", "idx": "cloud", "st": "cloud_audit", "raw": f"X-Cld-Security-Token={tok_leak}"},
+            ],
+            "logons": {"analysis": {"logons": 50}},
+        }
+        model = {
+            "creds": [
+                {"n": "K1", "value": pw_comp, "verdict": "in clear", "why": "readable", "shape": "13 chars",
+                 "account": "alice", "fields": ["password field"], "channels": ["url"], "sources": ["web · access"],
+                 "hosts": ["web-prod"], "t0": 1700001000, "t1": 1700001000, "events": 2, "steps": [{"n": "E1"}], "hits": [0], "runs": []},
+                {"n": "K2", "value": pw_risk, "verdict": "in clear", "why": "readable", "shape": "13 chars",
+                 "account": "bob", "fields": ["password field"], "channels": ["log"], "sources": ["app · log"],
+                 "hosts": ["app-02"], "t0": 1700002000, "t1": 1700002000, "events": 1, "steps": [{"n": "E2"}], "hits": [1], "runs": []},
+                {"n": "K3", "value": pw_leak, "verdict": "in clear", "why": "readable", "shape": "12 chars",
+                 "account": "svc_ai", "fields": ["password field"], "channels": ["log"], "sources": ["corp_ops · app:server"],
+                 "hosts": ["ai-01"], "t0": 1700003000, "t1": 1700003000, "events": 4, "steps": [{"n": "E3"}], "hits": [2], "runs": []},
+                {"n": "K4", "value": tok_leak, "verdict": "token", "why": "ephemeral", "shape": "70 chars",
+                 "account": "", "fields": ["x-cld-security-token field"], "channels": ["log"], "sources": ["cloud · cloud_audit"],
+                 "hosts": ["ecs-01"], "t0": 1700004000, "t1": 1700004000, "events": 1, "steps": [{"n": "E4"}], "hits": [3], "runs": []},
+            ],
+            "steps": [],
+        }
+        account_profiles = [
+            {"account": "alice", "ok": 12, "bad": 40, "locked": 2, "after_lock": True, "after_failures": [],
+             "top_sources": [["198.51.100.77", 12]], "top_sourcetypes": [["XmlWinEventLog", 52]],
+             "targets": [{"label": "dc01 / finance-db", "ok": 12, "bad": 0, "t0": 1700001500, "t1": 1700001900}],
+             "actions": [{"action": "query", "objects": ["payroll_tbl"], "summary": "SELECT payroll", "source": "db · audit"}],
+             "is_compromised": True, "compromise_reasons": ["logon after lockout"]},
+            {"account": "svc_ai", "ok": 100, "bad": 0, "locked": 0, "after_lock": False, "after_failures": [],
+             "top_sources": [["192.0.2.5", 100]], "top_sourcetypes": [["linux:auth", 100]],
+             "targets": [{"label": "ai-01", "ok": 100, "bad": 0, "t0": 1699990000, "t1": 1700005000}],
+             "actions": [], "is_compromised": True, "compromise_reasons": ["clear credential"]},
+        ]
+        http_analysis = {"items": [{"stage": "exploitation", "category_label": "SQLi", "site": "web-prod", "episodes": ["E1"]}]}
+        assess = ws_mod._assess_exposure_and_compromise(
+            res, model, [], account_profiles, http_analysis, [], unpulled=["corp_ad · XmlWinEventLog"],
+        )
+
+        # 1. Exact tier separation
+        self.assertEqual(assess["by_ref"]["K1"]["tier"], "compromise")
+        self.assertEqual(assess["by_ref"]["K2"]["tier"], "at_risk")
+        self.assertEqual(assess["by_ref"]["K3"]["tier"], "log_leak")
+        self.assertEqual(assess["by_ref"]["K4"]["tier"], "log_leak")
+
+        # 2. Pure log-leak account is NOT stamped is_compromised; compromised account IS + has Blast Radius!
+        self.assertTrue(account_profiles[0]["is_compromised"])
+        self.assertEqual(account_profiles[0]["compromise_tier"], "compromise")
+        self.assertFalse(account_profiles[1]["is_compromised"])
+        self.assertEqual(account_profiles[1]["compromise_tier"], "log_leak")
+        self.assertTrue(any(b["asset"] == "alice" and b["tier"] == "compromise" for b in assess["blast_radius"]))
+        self.assertTrue(any("corp_ad · XmlWinEventLog" in g for g in assess["blind_spots"]))
+
+        # 3. Security invariant (Y2/L2): NO clear-text secrets inside `assess`!
+        assess_json = json.dumps({k: v for k, v in assess.items() if k != "by_ref"})
+        for sec in (pw_comp, pw_risk, pw_leak, tok_leak):
+            self.assertNotIn(sec, assess_json)
+
+        # 4. Graph demotes pure log-leak K3 to low / relevant=False, while K1 stays high / relevant=True
+        rels = ws_mod._build_relations([], model["creds"], {}, [], {"items": []}, [], assessment=assess)
+        r_alice = next(r for r in rels if r["to_val"] == "alice")
+        r_svc = next(r for r in rels if r["to_val"] == "svc_ai")
+        self.assertEqual((r_alice["sev"], r_alice["relevant"]), ("high", True))
+        self.assertEqual((r_svc["sev"], r_svc["relevant"]), ("low", False))
+
+        # 5. PDF report renders 1.1 Blast-Radius table, Hygiene summary, Blind Spots & Section 4 Assessment column
+        creds_rows = ws_mod.creds_payload(model, res, assessment=assess)
+        snap = {
+            "title": "Triage Case", "keys": ["web-prod"], "period": [1700000000, 1700005000], "written": 1700005000,
+            "kpis": {"episodes_signal": 2, "high_sev_count": 1}, "answers": [], "series": {},
+            "assessment": {k: v for k, v in assess.items() if k != "by_ref"},
+            "episodes": [], "relations": rels, "entities": [], "logons": {}, "http_analysis": {},
+            "indicators": [], "actions": [], "scope": [],
+        }
+        page = pdf_report.render_pdf_report("Triage Case", snap, creds=creds_rows, marked=[])
+        self.assertIn("1.1 Compromise vs. Passive Log Leaks &amp; Blast-Radius Assessment", page)
+        self.assertIn("What Could Have Been Compromised (Blast Radius)", page)
+        self.assertIn("Passive Information Leaks in Logs (Hygiene Only)", page)
+        self.assertIn("Verification Blind Spots", page)
+        self.assertIn("Likely Compromise", page)
+        self.assertIn("Log Leak (Hygiene)", page)
+        before_creds = page[:page.index("<h2>Credentials found</h2>")]
+        for sec in (pw_comp, pw_risk, pw_leak):
+            self.assertNotIn(sec, before_creds)
+
     def test_the_export_is_one_self_contained_report_with_the_marks(self):
         """R12: one HTML file holding the interactive Maltego workspace, timeline, focused report and marks,
         nothing fetched: it opens offline and never uses unsafe HTML sinks."""
