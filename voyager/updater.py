@@ -23,7 +23,7 @@ STATE = HERE / "data" / "update_state.json"     # last applied update (for rollb
 RESTART_CODE = 42                               # exit code of the server asking its supervisor to restart it
 
 status = {"enabled": False, "checked": None, "behind": 0, "current": None, "upstream": None, "error": None,
-          "blocked": None, "applying": False, "log": []}
+          "blocked": None, "can_force": False, "missing": 0, "applying": False, "log": []}
 _lock = threading.Lock()
 _version_cache = None
 _REL_RE = re.compile(r"\bRelease\s+([0-9]+(?:\.[0-9]+)*)\b", re.I)
@@ -53,7 +53,7 @@ def running_version(refresh=False):
     return {**_version_cache, "behind": int(status.get("behind") or 0), "checked": status.get("checked") or ""}
 
 
-def _git(*args, timeout=60):
+def _git(*args, timeout=60, strip=True):
     kw = {}
     if os.name == "nt":
         kw["creationflags"] = 0x08000000        # CREATE_NO_WINDOW
@@ -62,7 +62,25 @@ def _git(*args, timeout=60):
     if r.returncode != 0:
         raise RuntimeError((r.stderr or r.stdout).strip().splitlines()[-1] if (r.stderr or r.stdout).strip()
                            else f"git {args[0]} failed")
-    return r.stdout.strip()
+    return r.stdout.strip() if strip else r.stdout
+
+
+def _dirty_state():
+    """Classify tracked working-tree changes as (missing_only_paths, other_dirty_lines).
+
+    An unstaged deletion (` D <path>`) with zero modifications or staged changes happens when host AV
+    quarantines or removes a tracked file; it is not a local edit by the user.
+    """
+    raw = _git("status", "--porcelain", "--untracked-files=no", strip=False)
+    missing, other = [], []
+    for line in raw.splitlines():
+        if not line:
+            continue
+        if len(line) >= 3 and line[:3] == " D ":
+            missing.append(line[3:].strip())
+        else:
+            other.append(line)
+    return missing, other
 
 
 def _note(msg, log=None):
@@ -93,6 +111,8 @@ def check(fetch=True):
     """Refresh `status`. Returns the number of commits the checkout is behind (0 if it can't tell)."""
     with _lock:
         status["error"] = status["blocked"] = None
+        status["can_force"] = False
+        status["missing"] = 0
         status["checked"] = datetime.now().isoformat(timespec="seconds")
         if not is_checkout():
             status["error"] = "not a git checkout (installed from a zip?): updating needs `git clone`"
@@ -109,10 +129,14 @@ def check(fetch=True):
             behind = int(_git("rev-list", "--count", "HEAD..@{u}") or 0)
             ahead = int(_git("rev-list", "--count", "@{u}..HEAD") or 0)
             status["behind"] = behind
+            missing, other = _dirty_state() if behind else ([], [])
+            status["missing"] = len(missing)
             if behind and ahead:
                 status["blocked"] = f"local commits not on GitHub ({ahead}): update by hand"
-            elif behind and _git("status", "--porcelain", "--untracked-files=no"):
+                status["can_force"] = True
+            elif behind and other:
                 status["blocked"] = "files of the app were edited locally: update by hand (git stash / git pull)"
+                status["can_force"] = True
             elif behind and _git("rev-parse", "@{u}") in read_state().get("skip", []):
                 status["blocked"] = "this version failed to start before and was rolled back"
             return behind
@@ -139,10 +163,14 @@ def _require_signed():
         return False
 
 
-def apply(log=print, require_signed=None):
-    """Fast-forward to upstream. Returns True when the code changed (the server must restart).
+def apply(log=print, require_signed=None, force=False):
+    """Fast-forward to upstream (or reset tracked files when force=True on explicit user request).
+    Returns True when the code changed (the server must restart).
     require_signed: None reads the update_require_signed setting."""
-    if not check(fetch=False) or status["blocked"]:
+    behind = check(fetch=False)
+    if not behind:
+        return False
+    if status["blocked"] and not (force and status.get("can_force")):
         return False
     if require_signed is None:
         require_signed = _require_signed()
@@ -156,11 +184,25 @@ def apply(log=print, require_signed=None):
                     _git("verify-commit", new)
                 except RuntimeError as e:
                     status["blocked"] = f"the new version {new[:7]} is not signed by a trusted key"
+                    status["can_force"] = False
                     _note(f"update to {new[:7]} refused: update_require_signed is on and git verify-commit "
                           f"does not accept it ({e})", log)
                     return False
-            _git("merge", "--ff-only", "--quiet", "@{u}")
-            _note(f"updated {old[:7]} -> {new[:7]}", log)
+            missing, other = _dirty_state()
+            if force:
+                _git("reset", "--hard", "--quiet", "@{u}")
+                _note(f"reset and updated {old[:7]} -> {new[:7]}", log)
+            elif other:
+                status["blocked"] = "files of the app were edited locally: update by hand (git stash / git pull)"
+                status["can_force"] = True
+                return False
+            elif missing:
+                _git("merge-base", "--is-ancestor", "HEAD", "@{u}")
+                _git("reset", "--hard", "--quiet", "@{u}")
+                _note(f"updated {old[:7]} -> {new[:7]} (restored {len(missing)} missing tracked file(s))", log)
+            else:
+                _git("merge", "--ff-only", "--quiet", "@{u}")
+                _note(f"updated {old[:7]} -> {new[:7]}", log)
             if _req_hash() != req:
                 _note("requirements.lock changed: installing", log)
                 r = subprocess.run([sys.executable, "-m", "pip", "install", "-q", "--require-hashes",
@@ -171,6 +213,10 @@ def apply(log=print, require_signed=None):
                     _note(f"pip install failed, back to {old[:7]}: {(r.stderr or r.stdout).strip()[-300:]}", log)
                     return False
             write_state(previous=old, applied=new, applied_at=time.time())
+            status["behind"] = 0
+            status["blocked"] = None
+            status["can_force"] = False
+            status["missing"] = 0
             running_version(refresh=True)
             return True
         except (RuntimeError, OSError, subprocess.TimeoutExpired) as e:

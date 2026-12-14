@@ -325,14 +325,16 @@ def api_update_action(action):
     if action == "check":
         updater.check()
         return api_update_status()
-    if action == "apply":
+    if action in ("apply", "force"):
+        force = action == "force"
         if voyager_settings.env("VOYAGER_CHILD") != "1":
             return _err("Voyager was started with --no-supervisor: update with git pull and restart it yourself")
-        if not updater.check() or updater.status["blocked"]:
+        behind = updater.check()
+        if not behind or (updater.status["blocked"] and not (force and updater.status.get("can_force"))):
             return _err(updater.status["blocked"] or updater.status["error"] or "already up to date")
 
         def go():
-            if updater.apply(logger.info) and getattr(updater, "restart_hook", None):
+            if updater.apply(logger.info, force=force) and getattr(updater, "restart_hook", None):
                 updater.restart_hook()
         threading.Thread(target=go, daemon=True).start()
         return jsonify({"status": "updating"})

@@ -98,10 +98,12 @@
         <select id="u-mode"><option value="apply">install it and restart Voyager</option><option value="check">only tell me here</option><option value="off">don't check</option></select></div>
       <div><label class="f">Check every (minutes)</label><input type="number" id="u-int" min="5" max="1440" value="{{ settings.update_interval }}"></div>
     </div>
-    <div class="hint">Restarting doesn't interrupt running jobs. Only a clean clone is updated: if you edited the app's files, update by hand.
+    <div class="hint">Restarting doesn't interrupt running jobs. Auto-updates only fast-forward a clean clone (or restore missing tracked files).
+      If local edits or diverged history block an update, Reset &amp; update realigns tracked app files without touching your data/ folder.
       An update that fails to start is rolled back.</div>
     <div class="actions"><button class="primary" id="u-save">Save</button><button id="u-check">Check now</button>
-      <button id="u-apply" style="display:none">Update now</button><span class="sub" id="u-msg"></span></div>
+      <button id="u-apply" style="display:none">Update now</button>
+      <button id="u-force" style="display:none">Reset &amp; update</button><span class="sub" id="u-msg"></span></div>
     <pre class="log" id="u-log" style="display:none;max-height:160px"></pre>
   </div>
 </div>

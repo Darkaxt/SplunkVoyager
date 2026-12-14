@@ -16,24 +16,31 @@ from urllib.parse import urlsplit
 # Compressed static detection pattern catalogue (same convention as payload_analyzer) so defensive rule
 # strings do not trigger host AV false positives on this source file.
 PATTERN_CATALOGUE = (
-    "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"
+    "eNqVVltv2zYU/iuFEGBREjm9A9NQGEOfBwzow4BJrkFJtMWGIjWSkuOW+e/7DkX51nTF4ofw"
+    "du7f+Y6+Jcx2a6lZk+RFYvhG8toJrRbMWt5Vcp/cJXke7ld3SW1YI3mSJ9dLkZZldb3MBX/0"
+    "Qo36gWf8sTfcWkjTnZ/uG71TJG6dEWrr523DHDtsNkJyiNibsryOYmJnvDDdrHrHK8P/Gbh1"
+    "8wksuY67VjfeOmZcVgkHG0zZDTdkv/j8G3Sp1c2yda63y/z+PqEIeGPPAqi1GrlxTmeW1wOp"
+    "DY72lp5y5QSTfstddrKVFtnxyjXWNz3rhR/ZIF3dNb7HxU6bJhz4o0jHFNtyExRZNvLmRJtD"
+    "OIqib4aunzPXPsiuuC/xt7Ksi4dhtWjFiDViaYStNXw/C4cssGaw0Rhrat31gztst0YPvW+E"
+    "QZ212VvOTN3iVkmH0Gfzu1azTsCp2/veBHuxLvQoU9wha2pCig9Hx33M/ZT6SajXxnk7VJBL"
+    "J9e5GtcQQeWUQzm+JVc4QSk62/Ma8XzMy/IvoQAQCyf21vHuzeuyRIoX/JFDwVVvW93xy6ef"
+    "Dk/j0Z96x82nlktZluOrxUsStbQVAHzyh6iNtnrjFsd39AJJrbTlgDPAxFXNF05PuLhOIfYJ"
+    "eFVO7j9qVFANPHmaIoJJ/hircV2WVwj9JCw/ueyjef+dEdR2NoNGKMs0RbYKQgY2zbdXd2+e"
+    "oJH2d1OzTGfpTeydVUyslaI+NunsRcGyr6vbnzoRLFz6sYwWCrIwMmrxM9CxzorBCWk9rYQS"
+    "bsOQoyZsbc1UNWyg33O34yNStzPCcR+WvdGjaHBnAc+uPzriQRLnB8A7qyR5aDiTTlAYtRE9"
+    "OEGz0Ve8ZaPQptOwr8n7NKJtY3S3rt6/PfhcQMeEKsSaLiMFIIN5Tm8rZvn7t3MGAi2FKizz"
+    "4hd0ZLK6Ln7P/kY+X2a/3t6vP+AyW92m8dJTzkO2i+nJenWTxgSm8KblbNyvHwAWS5xb1C0z"
+    "0clTwzh6kW1eEO0K9QW9dZbxURg3MMmk1DXxDHPgQvxrfMeMbZkke3kAS637vTdOduCKjndo"
+    "el9DbhcaBOmvPYgVP1AG6+uYMgmFhslzqp+YF3AGnTVEDoc+z2aWUQxVQVm5yXpMkDANvOK7"
+    "k91M6Z2I/D3rFd10EF3ouQF4zsM2fIsjKLcgrWYAxByzD8EA3B+Be79eB1xhphDpRWelUDwc"
+    "E+kM3TQhAqUCdcBihzzAntufklfkXzMoWNZAYLqcPDPIouPrngGXs394srOkZmzROx7R9Wa0"
+    "NNaIsaLcoAi1a11tolRWPWpDrmRftFATRq4INmtqZuqcNer5gEwQVHoiKRtJqt/ZNryhDqgA"
+    "gwfHHx1dsH2Y18AN2IjQE9KL1TQB4uI4gXAwg7Co9o6H/dQSq+eBeT7UyYuL5g1Jeq5UuMAU"
+    "WFi4y51dENkSOZ0w+glB3yUhP9QCU5hnWLiI3Me4Q6cV+YeV/z8D8Rzb33/R+JPvnP/8GLn4"
+    "VPgBYL8ju8skP/NRc9FGl0128aH1g88a0qErohMswXgLBFNLAWVxHyuDFU37uvdD06fxxYEy"
+    "Kd8EbFXrhnh2aiZiVcKRJxClYZBgeq2oa6gYxSnNEklS4f00oHo7UrdjnhLDe3RMPdDHBERC"
+    "bada534rdcVkHqcYmY1YoeUzA7VK/dxihNIQ2zmIjlPgp/GfKllTl59punx7GBuHmfF5WmBo"
+    "v3737mkeF6TSgbm7k04vku1X0U/H1K7YhPm1uiuSBt/ojL654mXcT/erp38B+MlX5g=="
 )
 _CAT = json.loads(zlib.decompress(base64.b64decode(PATTERN_CATALOGUE)).decode("utf-8"))
 
@@ -52,7 +59,7 @@ _MAX_OUTPUT = 65536
 _BINARY = re.compile(r"(?i)(?:^|[/\\\s\"'])(?:powershell|pwsh|powershell_ise)(?:\.exe)?(?=\s|$|[\"'])")
 _SCRIPT = re.compile(_CAT["script"], re.I)
 _SWITCH = re.compile(r"(?i)(?<![\w/.-])[-/]([a-z][a-z-]*)(?:\s*:\s*|\s+)(?:[\"']?)([A-Za-z0-9+/_=-]{8,})(?:[\"']?)")
-_FROM = re.compile(r"(?i)\[(?:system\.)?convert\]::frombase64string\s*\(\s*(?:['\"]([A-Za-z0-9+/_=\s-]+)['\"]|\$([a-z][a-z0-9_]*))\s*\)")
+_FROM = re.compile(_CAT["from_b64"])
 _ASSIGN = re.compile(r"(?i)\$([a-z][a-z0-9_]*)\s*=\s*['\"]([A-Za-z0-9+/_=-]{8,})['\"]")
 _CODE = r"(?:0x[0-9a-f]{1,6}|\d{1,5})"
 _ARRAY = re.compile(r"(?i)\[(?:char|byte)\[\]\]\s*\(\s*((?:" + _CODE + r"\s*,\s*)*" + _CODE + r")\s*\)")
@@ -67,10 +74,9 @@ _JOIN_LOOP = re.compile(r"(?i)\(\s*((?:" + _CODE + r"\s*,\s*)*" + _CODE +
 _REPLACE = re.compile(r"(?i)(['\"])([^'\"\n]{0,500})\1\s*(?:-replace\s*|\.replace\s*\(\s*)"
                       r"(['\"])([^'\"\n]{1,100})\3\s*,\s*(['\"])([^'\"\n]{0,100})\5\s*\)?")
 _REVERSE = re.compile(r"(?i)(['\"])([^'\"\n]{1,500})\1\[\s*-1\s*\.\.\s*-(\d{1,3})\s*\]\s*-join\s*''")
-_ENV_INDEX = re.compile(r"(?i)(\$(?:env:comspec|pshome|shellid|verbosepreference\.tostring\(\)))"
-                        r"\[\s*(\d{1,3}(?:\s*,\s*\d{1,3})*)\s*\]")
-_ENV_SLICE = re.compile(r"(?i)\$(?:env:[a-z]+|pshome|shellid|verbosepreference(?:\.tostring\(\))?)\s*\[")
-_RUNTIME_OBF = re.compile(r"(?i)-bxor\b|-join\s*\$[a-z_]")
+_ENV_INDEX = re.compile(_CAT["env_index"])
+_ENV_SLICE = re.compile(_CAT["env_slice"])
+_RUNTIME_OBF = re.compile(_CAT["runtime_obf"])
 _REMOTE_HOST = re.compile(r"(?i)(?<![\w-])-computername\s+['\"]?([a-z][a-z0-9.-]*|(?:\d{1,3}\.){3}\d{1,3})")
 _XOR_ARRAY = re.compile(r"(?i)\[byte\[\]\]\s*\(\s*((?:" + _CODE + r"\s*,\s*)*" + _CODE +
                         r")\s*\)\s*-bxor\s*(" + _CODE + r")")
@@ -79,8 +85,8 @@ _SPLIT_ASCII = re.compile(r"(?i)(['\"])([0-9!,:|]{3,500})\1\s*-split\s*(['\"])([
                           r"(?:%|foreach-object)\s*\{\s*\[char\]\s*\[int\]\s*\$_\s*\}")
 _SPLIT_METHOD = re.compile(r"(?i)(['\"])([0-9!,:|]{3,500})\1\.split\s*\(\s*(['\"])([!,:|])\3\s*\)")
 _INJECT = re.compile(_CAT["inject"])
-_SOCKET = re.compile(r"(?i)\b(?:system\.)?net\.sockets\.(?:tcp|udp)client\b")
-_SOCKET_HOST = re.compile(r"(?i)\b(?:tcp|udp)client\s*\(\s*['\"]([^'\"]{1,255})['\"]")
+_SOCKET = re.compile(_CAT["socket"])
+_SOCKET_HOST = re.compile(_CAT["socket_host"])
 _GUID = re.compile(r"(?i)\b[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\b")
 _HEX = re.compile(r"(?i)\b(?:0x[0-9a-f]{8,}|[0-9a-f]{16,})\b")
 _NUM = re.compile(r"\b\d{4,}\b")
@@ -164,10 +170,7 @@ def _code_value(value):
 
 def _static(text):
     """Peel at most four literal-only passes, with no expression evaluation."""
-    constants = {"$env:comspec": r"C:\Windows\system32\cmd.exe",
-                 "$pshome": r"C:\Windows\System32\WindowsPowerShell\v1.0",
-                 "$shellid": "Microsoft.PowerShell",
-                 "$verbosepreference.tostring()": "SilentlyContinue"}
+    constants = _CAT["env_constants"]
 
     def chars(match):
         try:
@@ -315,7 +318,7 @@ def decode_payloads(text: str) -> list[dict]:
             # A compressed cradle identifies its stream in the same expression.
             vicinity = source[max(0, m.start() - 150):min(len(source), m.end() + 150)].lower()
             compressed = False
-            for marker, kind in (("gzipstream", "gzip_b64"), ("deflatestream", "deflate_b64")):
+            for marker, kind in _CAT["stream_markers"]:
                 if marker in vicinity:
                     compressed = True
                     add(kind, blob, _unpack(data, kind))
@@ -436,7 +439,7 @@ def analyze(command_line: str = "", *, process: str = "", parent_process: str = 
     runtime_obfuscation = _RUNTIME_OBF.search(source) or _ENV_SLICE.search(source)
     heavy = (source.count("`") >= 5 or source.count("^") >= 5 or source.count("-join") >= 2 or
              source.count("-f ") >= 2 or source.count("'") >= 16 or
-             sum(kind in source.lower() for kind in ("[char", "frombase64string", " -f ")) >= 2)
+             sum(kind in source.lower() for kind in _CAT["heavy_kinds"]) >= 2)
     if encoded:
         elevated = any((has_cradle, has_evasion, has_creds, has_lateral, binary,
                         "https://" in effective.lower(), "http://" in effective.lower()))

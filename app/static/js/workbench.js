@@ -86,6 +86,7 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
       if (!u.supervised) parts.push('started with --no-supervisor: no automatic restart');
       $('#u-state').textContent = parts.join(' · ');
       $('#u-apply').style.display = u.behind && !u.blocked && u.supervised && !u.applying ? '' : 'none';
+      if ($('#u-force')) $('#u-force').style.display = u.behind && u.blocked && u.can_force && u.supervised && !u.applying ? '' : 'none';
       $('#u-log').style.display = (u.log || []).length ? '' : 'none';
       $('#u-log').textContent = (u.log || []).join('\n');
     };
@@ -127,10 +128,10 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
       try { show(await api('/api/update/check', {})); $('#u-msg').textContent = ''; }
       catch (e) { $('#u-msg').textContent = e.message; }
     };
-    $('#u-apply').onclick = async () => {
+    const runUpdate = async (endpoint) => {
       $('#u-msg').textContent = 'Updating; Voyager restarts and this page reloads...';
       try {
-        await api('/api/update/apply', {});
+        await api(endpoint, {});
         const t0 = Date.now();
         await new Promise(r => setTimeout(r, 4000));
         while (Date.now() - t0 < 120000) {            // wait for the restarted server
@@ -138,6 +139,20 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
         }
       } catch (e) { $('#u-msg').textContent = e.message; }
     };
+    $('#u-apply').onclick = () => runUpdate('/api/update/apply');
+    if ($('#u-force')) {
+      $('#u-force').onclick = async () => {
+        const ok = await vConfirm({
+          title: 'Reset tracked app files and update?',
+          label: 'Reset & update',
+          lines: [
+            'This discards local edits or local commits on tracked app files and resets to the latest GitHub version.',
+            'Your data/ folder, settings and investigations are not touched.',
+          ],
+        });
+        if (ok) runUpdate('/api/update/force');
+      };
+    }
   }
 
   // T2: what the userscript reports from each instance (built with DOM methods; refreshed every 30 s)
