@@ -23,7 +23,7 @@ _PG_LEVELS = {"LOG": "INFO", "PANIC": "FATAL", "DEBUG1": "DEBUG", "DEBUG2": "DEB
               "DEBUG3": "DEBUG", "DEBUG4": "DEBUG", "DEBUG5": "DEBUG"}
 _BRACKET_LEVEL = rf"\[[ \t]*(?P<level>{_LEVEL}|VRB|DBG|INF|WRN|ERR|FTL)[ \t]*\]"
 _DATE = r"(?:\d{4}[-/.]\d{2}[-/.]\d{2}|\d{2}[-/.]\d{2}[-/.]\d{4}|\d{2}-[A-Za-z]{3}-\d{4}|\d{4}-[A-Za-z]{3}-\d{2})"
-_CLOCK = r"\d{2}:\d{2}:\d{2}(?:[.,]\d{1,9})?(?:Z|UTC|GMT|CET|CEST|EST|EDT|CST|CDT|MST|MDT|PST|PDT| ?[+-]\d{2}:?\d{2})?(?:,\d{1,9})?"
+_CLOCK = r"\d{2}:\d{2}:\d{2}(?:[.,:]\d{1,9})?(?:Z|[A-Z]{2,5}(?:[+-]\d{2}(?::?\d{2})?)?| ?[+-]\d{2}(?::?\d{2})?)?(?:,\d{1,9})?"
 _TIME = rf"{_DATE}(?:[T _-]|;[ \t]+){_CLOCK}"
 _TIMESTAMP = re.compile(rf"^(?P<time>{_TIME})[ \t]+")
 _STAMP_BRACKET = re.compile(rf"^<?\[[ \t]*(?P<time>{_TIME})[ \t]*\][ \t]+")
@@ -55,6 +55,7 @@ _BRACKET_COMP = re.compile(r"^\[[ \t]*(?P<component>[^\[\]\r\n]{1,160}?)[ \t]*\]
 _BRACE_COMP = re.compile(r"^\{[ \t]*(?P<component>[^}\r\n]{1,160}?)[ \t]*\}(?:[ \t]+-[ \t]+|[ \t]+|$)")
 _TAG_PREFIX = re.compile(r"^[A-Z][A-Za-z0-9_.-]{1,30}:[ \t]+(?=\[)")
 _HOST_BEFORE_BRACKET = re.compile(r"^(?P<component>[\w.$@/-]{1,80})[ \t]+(?=\[)")
+_HOST_BEFORE_TIME = re.compile(rf"^(?P<component>[\w.$@/-]{{1,80}})[ \t]+(?P<time>{_TIME})[ \t]+")
 # [time] app - pid [thread] .... LEVEL --- message; and a letter, then [time #pid] [tags] LEVEL -- progname: message.
 _BRACKET_TIME = re.compile(rf"^\[(?P<time>{_TIME})\][ \t]+(?P<component>[\w.-]{{1,80}})[ \t]+-[ \t]+\d{{1,10}}[ \t]+"
                            rf"\[(?P<thread>[^\]\r\n]{{1,200}})\][ \t]+\.{{2,4}}[ \t]+(?P<level>{_LEVEL})[ \t]+---[ \t]+")
@@ -98,10 +99,16 @@ _ERROR = re.compile(r"(?<![\w.])([\w.]{0,160}(?:Exception|Error))(?=[:\s(]|$)")
 def _header(line):
     """Consume only level slots, never an arbitrary severity word in the message."""
     out = {}
+    lead_host = ""
     stamp = _TIMESTAMP.match(line)
     if stamp:
         out.update(stamp.groupdict())
         line = line[stamp.end():]
+    elif (hstamp := _HOST_BEFORE_TIME.match(line)) and hstamp["component"].upper() not in _LEVELS:
+        lead_host = hstamp["component"]
+        out["time"] = hstamp["time"]
+        stamp = hstamp
+        line = line[hstamp.end():]
     for reader in _STAMPED if stamp else _READERS:
         m = reader.match(line)
         if m:
@@ -196,6 +203,8 @@ def _header(line):
         elif (bcomp := _BRACKET_COMP.match(rest) or _BRACE_COMP.match(rest)) and (comp := bcomp["component"].strip()):
             out["component"] = comp
             rest = rest[bcomp.end():]
+        elif lead_host:
+            out["component"] = lead_host
     if stamp and "\t" in line and "thread" not in out:
         ident, sep, body = rest.partition("\t")
         if sep and ident.isdecimal():
@@ -233,7 +242,7 @@ class App(Family):
         '(?i)\\w*(?:event|operation|action|category)(?:_?type|_?name)?\\"\\s*:\\s*\\"[A-Za-z][\\w.-]*\\".*\\"\\w*(?:client|remote|source|src)\\w*\\"\\s*:\\s*\\"[0-9a-f:]',
         '(?i)\\"\\w*(?:client|remote|source|src)\\w*\\"\\s*:\\s*\\"[0-9a-f:].*\\w*(?:event|operation|action|category)(?:_?type|_?name)?\\"\\s*:\\s*\\"[A-Za-z]',
     )
-    version = 10                # 9: pg jsonlog/state-queue/action-audit; 10: level:id: syslog, TAG: [ctx] [ts] LEVEL {logger}, container unwrap
+    version = 11                # 10: level:id:, TAG: [ctx] [ts] LEVEL {logger}; 11: colon-ms/2-digit/named TZ & host-before-time headers
     fields = ("time", "level", "thread", "component", "message", "user", "client_ip", "url", "session", "error",
               "action", "object")
     aliases = {
