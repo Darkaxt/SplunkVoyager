@@ -20,7 +20,78 @@ from voyager import families
 from voyager.sources.anonymise import ValueSet, _checked_names, _found, key_ok
 from voyager.sources.shape import KEEP_CLOSE, KEEP_OPEN, keywords, normalize, pieces, segments, token
 
-VERSION = 31                                      # Release 18.35: Kerberos & Windows Auth deep analysis (4768/4769/4770/4771/4648/4624)
+VERSION = 32                                      # Release 18.52: Public-only IDS rule names, template-word host guard, password-only triage table, collapsed payload repeats
+
+# Fixed OS, protocol and report-template words that must never be replaced as a host/entity placeholder.
+_TEMPLATE_WORDS = frozenset({
+    "windows", "linux", "unix", "macos", "kerberos", "authentication", "authorization", "summary",
+    "powershell", "suricata", "splunk", "ntlm", "ldap", "http", "https", "dns", "ssh", "smb", "rdp",
+    "ftp", "smtp", "tls", "ssl", "auditd", "sysmon", "active", "directory", "domain", "controller",
+    "localhost", "unknown", "triage", "compromise", "assessment", "workspace", "baseline", "scenario",
+    "episode", "episodes", "credential", "credentials", "password", "passwords", "token", "tokens",
+    "secret", "secrets", "alert", "alerts", "rule", "rules", "custom", "blast", "radius", "blind",
+    "spots", "telemetry", "findings", "finding", "overview", "system", "network", "security",
+})
+
+# Publicly known IDS ruleset prefixes whose rule names carry no organisation-private information.
+# ETPRO is generalized to ET so the commercial feed tier is not disclosed; any non-public rule is withheld.
+_PUBLIC_IDS_PREFIX_RE = re.compile(
+    r"^(?:ETPRO|ET|GPL|SURICATA|SNORT|SERVER-[A-Z]+|EXPLOIT-[A-Z]+|MALWARE-[A-Z]+|INDICATOR-[A-Z]+|"
+    r"OS-[A-Z]+|BROWSER-[A-Z]+|FILE-[A-Z]+|PROTOCOL-[A-Z]+|POLICY-[A-Z]+|PUA-[A-Z]+|APP-DETECT|"
+    r"ATTACK-RESPONSES|BAD-TRAFFIC|BOTCC|CIARMY|COMPROMISED|DROP|DSHIELD|TOR|SCAN|SHELLCODE|"
+    r"TROJAN|USER_AGENTS|WORM|WEB-[A-Z]+|CVE-\d{4}-\d+)\b",
+    re.I,
+)
+_ETPRO_RE = re.compile(r"(?i)\bETPRO\b")
+_IDS_ANSWER_RE = re.compile(r"^(\s*-\s+\*\*IDS alerts\*\*:\s*)(.+?)(\s*\([^)]*\)\.)\s*$")
+_IDS_ITEM_RE = re.compile(r"^(.*?):\s*([\d,]+)\s+alerts?$", re.I)
+_CRED_OF_RE = re.compile(
+    r"\b(?:password|[A-Za-z0-9_.-]*(?:pass|pwd|secret|token|key)[A-Za-z0-9_.-]*)\s+of\s+([A-Za-z0-9_.@$\\-]{2,64})(?=$|[\s,;.)])",
+    re.I,
+)
+_CRED_OF_STOP = frozenset({
+    "not", "named", "the", "a", "an", "this", "that", "one", "all", "any", "each", "some",
+    "user", "users", "account", "accounts", "host", "hosts", "server", "client", "key", "keys",
+    "clear", "plain", "text", "value", "values",
+})
+
+
+def _sanitize_ids_signature(sig: str) -> str:
+    """Keep publicly known ruleset names (generalising ETPRO -> ET); withhold custom/private rule names."""
+    s = str(sig or "").strip()
+    if not s:
+        return "a custom rule"
+    if _PUBLIC_IDS_PREFIX_RE.match(s):
+        return _ETPRO_RE.sub("ET", s)
+    return "a custom rule"
+
+
+def _sanitize_ids_answer_line(line: str) -> str:
+    """Sanitise `- **IDS alerts**: sig1: N alerts; sig2: M alerts (E#).` and merge withheld custom rules."""
+    m = _IDS_ANSWER_RE.match(line)
+    if not m:
+        return line
+    prefix, body, suffix = m.group(1), m.group(2), m.group(3)
+    merged = {}
+    custom_rules = 0
+    for chunk in body.split("; "):
+        im = _IDS_ITEM_RE.match(chunk.strip())
+        if not im:
+            clean = _sanitize_ids_signature(chunk.strip())
+            merged[clean] = merged.get(clean, 0) + 1
+            if clean == "a custom rule":
+                custom_rules += 1
+            continue
+        raw_sig, cnt = im.group(1).strip(), int(im.group(2).replace(",", ""))
+        clean = _sanitize_ids_signature(raw_sig)
+        if clean == "a custom rule":
+            custom_rules += 1
+        merged[clean] = merged.get(clean, 0) + cnt
+    parts = []
+    for sig, cnt in sorted(merged.items(), key=lambda kv: (-kv[1], kv[0])):
+        lbl = f"a custom rule ({custom_rules} custom rules)" if (sig == "a custom rule" and custom_rules > 1) else sig
+        parts.append(f"{lbl}: {cnt:,} alert{'s' if cnt != 1 else ''}")
+    return f"{prefix}{'; '.join(parts)}{suffix}"
 
 
 def _rules_version() -> str:
@@ -119,12 +190,13 @@ class _Masker:
             if len(low) >= min_len and not low.isdigit() and low in low_text and low not in repl:
                 repl[low] = self.placeholder(typ, low)
                 soft.add(low)
+        words = _report_words() | _TEMPLATE_WORDS  # "user:password" & template headings ("Windows") stay prose
         for h in hosts:
             hl = str(h or "").strip().lower()
-            if len(hl) >= 3 and not hl.isdigit() and any(c.isalpha() for c in hl) and hl in low_text and hl not in repl:
+            if (len(hl) >= 3 and not hl.isdigit() and any(c.isalpha() for c in hl)
+                    and hl not in words and hl in low_text and hl not in repl):
                 repl[hl] = self.placeholder("host", hl)
                 soft.add(hl)
-        words = _report_words()                  # "user:password" in a criterion is prose (field digest v12)
         for typ, val in sorted(pg.extract(pg.redact(text))):
             vl = val.lower()
             if len(vl) >= 3 and not vl.isdigit() and vl not in repl and vl not in words:
@@ -298,7 +370,15 @@ def build(ed, pseudonym, inv_ps: str):
             hits = res.get("hits") or []
             for f in res["findings"]:
                 k = (f.get("idx", ""), f.get("st", ""))
-                out += [f"#### {f.get('id', '')} · {f['sev']} · {f.get('rule', f['cat'])} · {f['title']}", "",
+                f_title = f["title"]
+                if f.get("rule") == "ids.alert" or f.get("cat") == "ids":
+                    # Preserve generic title prefix ("IDS alert: ...") while withholding custom rule names
+                    if ":" in f_title:
+                        head_t, _, sig_t = f_title.partition(":")
+                        f_title = f"{head_t}: {_sanitize_ids_signature(sig_t)}"
+                    else:
+                        f_title = _ETPRO_RE.sub("ET", f_title)
+                out += [f"#### {f.get('id', '')} · {f['sev']} · {f.get('rule', f['cat'])} · {f_title}", "",
                         f"Category {f['cat']}. Criterion: {f['criterion']}.",
                         f"Source {src_name(k).replace(' | ', ' (')}); {f['count']} "
                         f"{'bytes' if f['cat'] == 'volume' else 'event(s)'}, "
@@ -337,9 +417,10 @@ def _report_words():
     the tokenizer splits f-strings into other tokens from 3.12 on and missed "may" there."""
     import ast
     from voyager.analyzers import incident
+    from voyager.analyzers.incident import kerberos, workspace
     from voyager.analyzers.anomalies import detect, rules
-    words = set()
-    for mod in (incident, rules, detect):
+    words = set(_TEMPLATE_WORDS)
+    for mod in (incident, rules, detect, workspace, kerberos):
         with open(mod.__file__, encoding="utf-8") as f:
             tree = ast.parse(f.read())
         # a docstring is not text the report writes: its examples ("password of jdoe") would keep a value as prose
@@ -466,16 +547,24 @@ def _workspace_triage(ed, res, model, secrets):
             f"Word+Digits (verify) {int(qc.get('identifier_like') or 0)}."
         )
 
-    # Bug #6 (Less is better): keep Credential Triage table strictly to rows referenced by the scenario
-    # (when a scenario exists); summarize all other rows concisely as counts.
+    # Keep front Credential Triage table strictly to passwords and private keys that matter
+    # (tokens/JWTs/API keys get their own concise verdict summary below — never flood the front table).
     ep_info = model.get("episodes") or {}
     scen_eps = {e["n"] for e in ((ep_info.get("groups") or [[]])[0] if ep_info.get("groups") else ())}
+
+    def _is_front_password(c):
+        if c.get("tier") == "non_secret":
+            return False
+        ct = str(c.get("cred_type") or "")
+        vd = str(c.get("verdict") or "")
+        return (ct in ("Password", "Private Key") and vd in ("in clear", "private key"))
+
+    cand_pw = [c for c in creds_assess if _is_front_password(c)]
     if scen_eps:
-        pri_creds = [c for c in creds_assess if set(c.get("episodes") or ()) & scen_eps
-                     and c.get("tier") != "non_secret"]
+        pri_creds = [c for c in cand_pw if (set(c.get("episodes") or ()) & scen_eps)
+                     or c.get("tier") in ("compromise", "at_risk")]
     else:
-        pri_creds = [c for c in creds_assess if c.get("tier") == "compromise"
-                     or (c.get("tier") == "at_risk" and c.get("cred_type") == "Password")]
+        pri_creds = [c for c in cand_pw if c.get("tier") in ("compromise", "at_risk")]
     pri_refs = {c.get("ref") for c in pri_creds}
     other_creds = [c for c in creds_assess if c.get("ref") not in pri_refs]
     passive_pw = sum(1 for c in other_creds if c.get("cred_type") == "Password" and c.get("verdict") == "in clear")
@@ -483,31 +572,55 @@ def _workspace_triage(ed, res, model, secrets):
     passive_toks = sum(1 for c in other_creds if c.get("cred_type") in ("Token", "Session Token", "JWT", "UUID / ID") or c.get("verdict") == "token")
     passive_other = max(0, len(other_creds) - passive_pw - passive_api - passive_toks)
     if pri_creds:
-        lines += ["", "##### Credential Triage & Password Quality (Scenario-Referenced)", "",
-                  "| Secret | Type | Quality | Tier | Chain | Account |",
-                  "| --- | --- | --- | --- | --- | --- |"]
+        # Deduplicate rows sharing the same SECRET placeholder across multiple accounts into ONE row.
+        tier_ord = {"compromise": 0, "at_risk": 1, "log_leak": 2, "non_secret": 3}
+        grouped = {}
+        order_keys = []
         for c in pri_creds:
             sec_ph = ref_to_secret.get(c.get("ref"), c.get("ref") or "-")
             acct = _track_ent(c.get("account") or "not named", "account") or "not named"
             for h in c.get("hosts") or []:
                 extra_hosts.add(h)
-            qual = c.get("quality_label") or "-"
-            tier_lbl = c.get("tier_label") or c.get("tier") or "-"
-            chain_lbl = c.get("chain_label") or "-"
+            g = grouped.get(sec_ph)
+            if g is None:
+                order_keys.append(sec_ph)
+                grouped[sec_ph] = {
+                    "sec": sec_ph,
+                    "cred_type": c.get("cred_type") or "Password",
+                    "qual": c.get("quality_label") or "-",
+                    "tier": c.get("tier") or "log_leak",
+                    "tier_label": c.get("tier_label") or c.get("tier") or "-",
+                    "chain_label": c.get("chain_label") or "-",
+                    "accounts": [acct],
+                }
+            else:
+                if acct not in g["accounts"]:
+                    g["accounts"].append(acct)
+                if tier_ord.get(c.get("tier"), 3) < tier_ord.get(g["tier"], 3):
+                    g["tier"] = c.get("tier") or g["tier"]
+                    g["tier_label"] = c.get("tier_label") or g["tier_label"]
+                    g["chain_label"] = c.get("chain_label") or g["chain_label"]
+        lines += ["", "##### Credential Triage & Password Quality", "",
+                  "| Secret | Type | Quality | Tier | Chain | Account(s) |",
+                  "| --- | --- | --- | --- | --- | --- |"]
+        for k in order_keys:
+            g = grouped[k]
+            accts_clean = [a for a in g["accounts"] if a != "not named"] or ["not named"]
+            accts_s = ", ".join(accts_clean)
             lines.append(
-                f"| {sec_ph} | {c.get('cred_type') or 'Credential'} | {qual} | {tier_lbl} | {chain_lbl} | {acct} |"
+                f"| {g['sec']} | {g['cred_type']} | {g['qual']} | {g['tier_label']} | {g['chain_label']} | {accts_s} |"
             )
     if other_creds:
         bits = []
-        if passive_pw:
-            bits.append(f"{passive_pw} password(s)")
+        if passive_toks:
+            bits.append(f"{passive_toks} token/JWT/session row(s) (token verdict, not expanded)")
         if passive_api:
             bits.append(f"{passive_api} API key(s)")
-        if passive_toks:
-            bits.append(f"{passive_toks} token/session row(s)")
+        if passive_pw:
+            bits.append(f"{passive_pw} passive/outside-scenario password(s)")
         if passive_other:
             bits.append(f"{passive_other} hash/redacted/placeholder row(s)")
-        lines.append("\n- **Other credential rows (outside scenario / not expanded)**: " + " · ".join(bits) + ".")
+        lines.append("\n- **Tokens, keys & other credential rows**: " + " · ".join(bits) + ".")
 
     paths = chains.get("paths") or []
     if paths:
@@ -525,8 +638,28 @@ def _workspace_triage(ed, res, model, secrets):
                     trail_parts.append(fr)
                 if to:
                     trail_parts.append(to)
-            trail = " -> ".join(trail_parts) if trail_parts else (p.get("blocked_reason") or p.get("blocked") or "-")
-            lk_lbl = p.get("likelihood_label") or p.get("label") or p.get("likelihood") or "-"
+            raw_blocked = str(p.get("blocked_reason") or p.get("blocked") or "").strip()
+            lk_lbl = str(p.get("likelihood_label") or p.get("label") or p.get("likelihood") or "-").strip()
+            if lk_lbl.lower().startswith("out of time order"):
+                lk_lbl = "Out of time order"
+            elif lk_lbl.lower().startswith("unlinked to "):
+                lk_lbl = "Unlinked"
+            elif lk_lbl.lower().startswith("independent abuse"):
+                lk_lbl = "Independent abuse"
+            if trail_parts:
+                trail = " -> ".join(trail_parts)
+            elif raw_blocked:
+                # Never repeat Likelihood text word for word in Trail
+                m_par = re.match(r"^(?:Out of time order|Unlinked)\s*\((.+)\)$", raw_blocked, re.I)
+                if m_par:
+                    trail = m_par.group(1).strip()
+                    trail = trail[0].upper() + trail[1:] if trail else "-"
+                elif raw_blocked.lower() == lk_lbl.lower():
+                    trail = "-"
+                else:
+                    trail = raw_blocked
+            else:
+                trail = "-"
             lines.append(
                 f"| {tgt or '-'} | {p.get('tier_label') or p.get('tier') or '-'} | "
                 f"{lk_lbl} | {trail} |"
@@ -637,6 +770,13 @@ def _mask_cmd_payloads(line, masker=None):
         out_line = _mask_json_literals(out_line)
         out_line = re.sub(r'(?:%7[bB]|\{)(?:[^\s`]{12,})(?:%7[dD]|\})', '{<masked-json>}', out_line)
         out_line = re.sub(r'\S*%0[aA]\S*', '<masked-multiline-payload>', out_line)
+    # Collapse consecutive repeated <masked-multiline-payload> tokens into a single counted token
+    if "<masked-multiline-payload>" in out_line:
+        out_line = re.sub(
+            r'<masked-multiline-payload>(?:[\s,;]+<masked-multiline-payload>)+',
+            lambda m: f"<masked-multiline-payload> (x{m.group(0).count('<masked-multiline-payload>')})",
+            out_line,
+        )
     return out_line
 
 
@@ -668,15 +808,43 @@ def _incident(ed, res, masker, src_name, base, con):
     hosts |= {r[1] for r in res["logons"]["rows"] if r[1]} | set(res["logons"].get("src_hosts") or ())
     accounts = {r[0].lower() for r in res["logons"]["rows"] if r[0]} | ws_accounts
     from voyager.sources.shape import STOPWORDS, keywords
-    common = keywords() | STOPWORDS | _report_words()    # a word, not a value (as _known)
+    common = keywords() | STOPWORDS | _report_words() | _TEMPLATE_WORDS  # a word, not a value (as _known)
+    hosts = {h for h in hosts if str(h or "").strip().lower() not in common}
     firm = _firm(model.get("creds") or [], common)
+    # Harvest any account named as "<cred_field> of <account>" in cred_kinds (e.g. "j_password of <account>")
+    for ck in incident.cred_kinds(model.get("steps") or []):
+        for cm in _CRED_OF_RE.finditer(ck):
+            acc_l = cm.group(1).strip().lower()
+            if acc_l and acc_l not in _CRED_OF_STOP and acc_l not in STOPWORDS:
+                firm[acc_l] = "account"
+                for p in re.split(r"[\\/@:]", acc_l):
+                    if len(p) >= 2 and p not in _CRED_OF_STOP and p not in STOPWORDS:
+                        firm[p] = "account"
+
+    # Collect raw non-public IDS rule names from steps/findings so they are withheld everywhere in the report
+    ids_custom_sigs = set()
+    for s in model.get("steps") or []:
+        if s["f"].get("rule") == "ids.alert":
+            for raw_sig in (s.get("sigs") or ()):
+                if _sanitize_ids_signature(raw_sig) == "a custom rule":
+                    ids_custom_sigs.add(raw_sig)
+    for f in res.get("findings") or []:
+        if f.get("rule") == "ids.alert" or f.get("cat") == "ids":
+            t_f = str(f.get("title") or "")
+            if ":" in t_f:
+                sig_t = t_f.partition(":")[2].strip()
+                if sig_t and _sanitize_ids_signature(sig_t) == "a custom rule":
+                    ids_custom_sigs.add(sig_t)
+    ids_custom_sorted = sorted(ids_custom_sigs, key=len, reverse=True)
+
     extra = dict(ws_extra)
     for c in (res.get("windows") or {}).values():
         extra.update({v["value"].lower(): v["typ"] for v in c["drivers"]})
     for e in (model.get("episodes") or {}).get("all") or []:      # spec R6: every entity an episode line names
         for (typ, low), shown in e["ents"].items():
             if typ == "host":
-                hosts.add(shown)
+                if str(shown or "").strip().lower() not in common:
+                    hosts.add(shown)
             elif typ == "account":
                 accounts.add(low)
             else:
@@ -688,7 +856,7 @@ def _incident(ed, res, masker, src_name, base, con):
     lines = ["", "### Incident report", "", "The incident report this investigation's analyzers write, as it reads: "
              "sources as pseudonyms, values as the placeholders above, times as offsets.", ""]
 
-    # Bug #6: Incident report opens with `What happened` & the scenario; Workspace Triage tables sit BELOW!
+    # Incident report opens with `What happened` & the scenario; Workspace Triage tables sit BELOW!
     md_lines = md.splitlines()[1:]
     insert_at = len(md_lines)
     for idx_ln, ln in enumerate(md_lines):
@@ -705,6 +873,23 @@ def _incident(ed, res, masker, src_name, base, con):
             line = "##### " + line[4:]
         for lab in sorted(labels, key=len, reverse=True):
             line = line.replace(lab, labels[lab])
+        if "**IDS alerts**:" in line:
+            line = _sanitize_ids_answer_line(line)
+        else:
+            for raw_sig in ids_custom_sorted:
+                if raw_sig in line:
+                    line = line.replace(raw_sig, "a custom rule")
+            if "ETPRO" in line or "etpro" in line.lower():
+                line = _ETPRO_RE.sub("ET", line)
+        # Also catch any "<cred_field> of <account>" inside rendered prose lines (e.g. Answers > Credentials in clear)
+        if " of " in line:
+            for cm in _CRED_OF_RE.finditer(line):
+                acc_l = cm.group(1).strip().lower()
+                if acc_l and acc_l not in _CRED_OF_STOP and acc_l not in STOPWORDS:
+                    firm.setdefault(acc_l, "account")
+                    for p in re.split(r"[\\/@:]", acc_l):
+                        if len(p) >= 2 and p not in _CRED_OF_STOP and p not in STOPWORDS:
+                            firm.setdefault(p, "account")
         line = _mask_cmd_payloads(line, masker)
         body.append(_WHEN.sub(offset, line))
     # a logon's account is a value whatever its length ("jd"); only a word of the report's own stays

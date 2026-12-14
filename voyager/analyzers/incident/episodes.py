@@ -262,11 +262,20 @@ def build(res, model, keys=None):
     # Real offensive attack phases (SQLi, CMD/RCE, PowerShell, web shells, persistence, exfil, IDS alerts).
     # Routine logon/privilege checks ("valid"), passive log leaks ("credentials"), and drift spikes ("follow")
     # must NEVER outrank a real attack chain for opening "Most likely scenario" / "How it started".
-    _REAL_ATTACK_PHASES = {"access", "execution", "persistence", "exfil", "c2", "network"}
+    # A linked chain that OPENS with an actual attack detection (e.g. SQLi -> CMD -> creds) always beats a group
+    # whose opening episode is a bare drift with no attack detection inside it.
+    _CORE_ATTACK_PHASES = {"access", "execution", "persistence", "exfil", "c2"}
+    _REAL_ATTACK_PHASES = _CORE_ATTACK_PHASES | {"network"}
+    _OPEN_ATTACK_PHASES = _CORE_ATTACK_PHASES | {"probing"}
     _SEC_PHASES = _REAL_ATTACK_PHASES | {"credentials", "guessing", "valid"}
 
     def _group_rank(g):
         g_steps = [s for e in g for s in steps_of(e)]
+        first_steps = steps_of(g[0])
+        opens_with_attack = any(s.get("phase") in _OPEN_ATTACK_PHASES for s in first_steps)
+        opens_with_any_det = any(s.get("phase") in (_OPEN_ATTACK_PHASES | {"network", "credentials", "guessing", "valid"})
+                                 for s in first_steps)
+        n_core_steps = sum(1 for s in g_steps if s.get("phase") in _CORE_ATTACK_PHASES)
         n_real_steps = sum(1 for s in g_steps if s.get("phase") in _REAL_ATTACK_PHASES)
         n_real_high = sum(1 for s in g_steps if s.get("phase") in _REAL_ATTACK_PHASES and s["f"].get("sev") == "high")
         n_real_phases = len({s.get("phase") for s in g_steps if s.get("phase") in _REAL_ATTACK_PHASES})
@@ -274,7 +283,10 @@ def build(res, model, keys=None):
         n_det = sum(1 for e in g if steps_of(e))
         return (
             n_real_steps == 0,
+            not opens_with_attack,
+            n_core_steps == 0,
             n_real_high == 0,
+            not opens_with_any_det,
             -n_real_phases,
             -n_real_high,
             -n_sec_high,

@@ -488,7 +488,112 @@ class Release1834DigestMaskingAndOrderTest(unittest.TestCase):
         self.assertGreaterEqual(i_what, 0)
         if i_ws >= 0:
             self.assertLess(i_what, i_ws)
-        self.assertGreaterEqual(digest.VERSION, 30)
+        self.assertGreaterEqual(digest.VERSION, 32)
+
+
+class Release1852DigestReviewFixesTest(unittest.TestCase):
+    """Isolated synthetic tests for Release 18.52 digest masking, triage hygiene, and flood collapses."""
+
+    def test_ids_rule_sanitization_withholds_custom_and_generalizes_etpro(self):
+        line = (
+            "- **IDS alerts**: SOC-Team-Internal-Rule-TKT9981: 7 alerts; "
+            "Custom-Org-Alert-Alpha: 3 alerts; "
+            "ETPRO HUNTING Possible Web Shell Activity: 5 alerts; "
+            "ET EXPLOIT SQL Injection Attempt: 4 alerts (E12)."
+        )
+        out = digest._sanitize_ids_answer_line(line)
+        self.assertIn("a custom rule (2 custom rules): 10 alerts", out)
+        self.assertIn("ET HUNTING Possible Web Shell Activity: 5 alerts", out)
+        self.assertIn("ET EXPLOIT SQL Injection Attempt: 4 alerts", out)
+        for leak in ("SOC-Team", "TKT9981", "Custom-Org", "Alpha", "ETPRO"):
+            self.assertNotIn(leak, out)
+
+    def test_windows_heading_never_masked_as_host_and_cred_of_account_masked(self):
+        from voyager.sources.anonymise import ValueSet
+        vals = ValueSet()
+        try:
+            masker = digest._Masker({}, digest._Banned(vals, set()), set())
+            heading = "##### Kerberos & Windows Authentication Summary"
+            masked_h = masker.values(heading, hosts={"Windows", "srv-app-01"}, known={}, firm={})
+            self.assertEqual(masked_h, heading)
+            self.assertNotIn("{HOST_", masked_h)
+
+            ans = "- **Credentials in clear**: j_password of svc_portal_ops on srv-app-01."
+            firm = {}
+            for cm in digest._CRED_OF_RE.finditer(ans):
+                firm[cm.group(1).lower()] = "account"
+            masked_a = masker.values(ans, hosts={"srv-app-01"}, known={}, firm=firm)
+            self.assertNotIn("svc_portal_ops", masked_a)
+            self.assertIn("{ACCOUNT_", masked_a)
+            self.assertIn("{HOST_", masked_a)
+        finally:
+            vals.close()
+
+    def test_multiline_payload_repeats_collapsed(self):
+        toks = " ".join(f"line{i}%0adata{i}" for i in range(14))
+        line = f'- **Commands**: 9 events · most common "{toks}"'
+        out = digest._mask_cmd_payloads(line)
+        self.assertNotIn("line0", out)
+        self.assertLessEqual(out.count("<masked-multiline-payload>"), 1)
+        raw_line = f"- detail: {toks}"
+        out2 = digest._mask_cmd_payloads(raw_line)
+        self.assertIn("<masked-multiline-payload> (x14)", out2)
+        self.assertEqual(out2.count("<masked-multiline-payload>"), 1)
+
+    def test_triage_passwords_only_dedupes_secrets_and_no_likelihood_trail_duplication(self):
+        from unittest import mock
+        fake_snap = {
+            "assessment": {
+                "summary": {"compromise_count": 1, "at_risk_count": 1, "log_leak_count": 5, "non_secret_creds": 0},
+                "credentials": [
+                    {"ref": "K1", "cred_type": "Password", "verdict": "in clear", "quality_label": "Weak",
+                     "tier": "at_risk", "tier_label": "At Risk", "chain_label": "Out of time order",
+                     "account": "alice", "hosts": ["srv01"], "episodes": ["E1"]},
+                    {"ref": "K2", "cred_type": "Password", "verdict": "in clear", "quality_label": "Weak",
+                     "tier": "at_risk", "tier_label": "At Risk", "chain_label": "Out of time order",
+                     "account": "bob", "hosts": ["srv01"], "episodes": ["E1"]},
+                    {"ref": "K3", "cred_type": "Password", "verdict": "in clear", "quality_label": "Weak",
+                     "tier": "at_risk", "tier_label": "At Risk", "chain_label": "Out of time order",
+                     "account": "carol", "hosts": ["srv01"], "episodes": ["E1"]},
+                    {"ref": "K4", "cred_type": "JWT", "verdict": "token", "quality_label": "-",
+                     "tier": "log_leak", "tier_label": "Log Leak (Hygiene)", "chain_label": "Unlinked",
+                     "account": "dave", "hosts": ["srv01"], "episodes": ["E1"]},
+                ],
+                "chains": {
+                    "anchor": {"label": "main_acct", "typ": "account"},
+                    "candidates": [{"label": "main_acct"}],
+                    "paths": [
+                        {"target": "alice", "target_kind": "Account", "tier": "at_risk", "tier_label": "At Risk",
+                         "likelihood": "unlinked", "likelihood_label": "Out of time order (ended before main_acct)",
+                         "hops": [], "blocked_reason": "Out of time order (ended before main_acct)"},
+                    ],
+                },
+                "blast_radius": [],
+                "blind_spots": [],
+            },
+            "kerberos_analysis": {"stats": {}},
+        }
+        fake_model = {
+            "creds": [
+                {"n": "K1", "value": "SharedPass99!"},
+                {"n": "K2", "value": "SharedPass99!"},
+                {"n": "K3", "value": "SharedPass99!"},
+                {"n": "K4", "value": "eyJhbGciOiJIUzI1NiJ9.payload.sig"},
+            ],
+            "episodes": {"groups": [[{"n": "E1"}]]},
+        }
+        secrets = {}
+        with mock.patch("voyager.analyzers.incident.workspace.snapshot", return_value=fake_snap):
+            ws_lines, _, _, _ = digest._workspace_triage(Path("."), {}, fake_model, secrets)
+        text = "\n".join(ws_lines)
+        # Same SECRET_1 across 3 accounts appears ONCE with all 3 accounts combined
+        self.assertEqual(text.count("| SECRET_1 |"), 1)
+        self.assertIn("alice, bob, carol", text)
+        # JWT token is NOT in the front table, summarized on the tokens line instead
+        self.assertNotIn("| SECRET_2 |", text)
+        self.assertIn("token/JWT/session row(s)", text)
+        # Likelihood & Trail never repeat word for word
+        self.assertIn("| alice | At Risk | Out of time order | Ended before main_acct |", text)
 
 
 if __name__ == "__main__":

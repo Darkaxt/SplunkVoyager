@@ -748,7 +748,10 @@ PROSE = {"an", "and", "or", "not", "no", "of", "to", "in", "on", "at", "by", "as
          "move", "stop", "wait", "exit", "fail", "failed", "failure", "success", "allow", "allowed", "deny",
          "denied", "block", "blocked", "start", "started", "end", "ended", "get", "set", "put", "add", "del",
          "run", "new", "old", "next", "last", "back", "down", "into", "onto", "over", "for", "yes", "off", "out",
-         "per", "via"}
+         "per", "via", "privilege", "privileges", "permission", "permissions", "credential", "credentials",
+         "authentication", "authorization", "principal", "principals", "subject", "subjects", "logon", "login",
+         "logout", "logoff", "policy", "policies", "security", "context", "access", "identity", "identities",
+         "certificate", "signature", "unspecified", "everyone"}
 KNOWN_SYSTEM_ACCOUNTS = frozenset({
     "root", "admin", "administrator", "system", "guest", "nobody", "daemon", "postgres", "mysql",
     "nginx", "apache", "www-data", "ubuntu", "centos", "ec2-user", "operator", "backup", "service",

@@ -246,5 +246,94 @@ class OldPullTest(unittest.TestCase):
         self.assertTrue(any("sample event" in s and "COMMAND=/usr/bin/curl" in s for s in subs[head + 1:]), subs)
 
 
+class Release1852ScenarioFloodAndEntityTest(unittest.TestCase):
+    """Isolated tests for attack-opening scenario ranking, credential/driver flood summaries, and junk entities."""
+
+    def test_privilege_rejected_as_account_entity(self):
+        from voyager import pivot_graph as pg
+        self.assertFalse(pg.valid_entity("account", "privilege"))
+        self.assertFalse(pg.valid_entity("account", "privileges"))
+        self.assertFalse(pg.valid_entity("account", "permission"))
+        self.assertNotIn(("account", "privilege"), pg.extract("user=privilege action=check"))
+
+    def test_attack_opening_chain_outranks_later_drift_group(self):
+        from voyager.analyzers import incident
+        from voyager.analyzers.incident import episodes
+
+        t_base = 1700000000.0
+        # Group 1 (starts early with real attack chain: SQLi -> CMD -> creds)
+        s_sqli = {"f": {"id": "f1", "rule": "web.sqli", "cat": "web", "title": "SQL injection", "sev": "high",
+                        "source": "web · access", "t0": t_base + 39 * 3600, "t1": t_base + 39 * 3600,
+                        "count": 4, "criterion": "sqli"},
+                  "phase": "access", "hosts": ["web01"], "ents": [("ip", "198.51.100.10")], "hits": {1}, "creds": []}
+        s_cmd = {"f": {"id": "f2", "rule": "web.cmd", "cat": "web", "title": "Command injection", "sev": "high",
+                       "source": "web · access", "t0": t_base + 84 * 3600, "t1": t_base + 84 * 3600,
+                       "count": 2, "criterion": "cmd"},
+                 "phase": "execution", "hosts": ["web01"], "ents": [("ip", "198.51.100.10"), ("host", "app01")],
+                 "hits": {2}, "creds": []}
+        s_cred = {"f": {"id": "f3", "rule": "leak.secret", "cat": "creds", "title": "Credentials in clear", "sev": "high",
+                        "source": "app · log", "t0": t_base + 90 * 3600, "t1": t_base + 90 * 3600,
+                        "count": 1, "criterion": "cred"},
+                  "phase": "credentials", "hosts": ["app01"], "ents": [("host", "app01")], "hits": {3}, "creds": []}
+
+        # Group 2 (starts much later with a drift "first events" + linked IDS/volume noise)
+        w_drift = {"f": {"id": "w1", "rule": "timeline.new", "cat": "timeline", "title": "New source", "sev": "low",
+                         "source": "net · proxy", "t0": t_base + 299 * 3600, "t1": t_base + 300 * 3600,
+                         "count": 50, "criterion": "new", "value": "alice"},
+                   "phase": "follow", "hosts": [], "ents": [], "hits": set(), "creds": []}
+        s_ids = {"f": {"id": "f4", "rule": "ids.alert", "cat": "ids", "title": "IDS alert", "sev": "high",
+                       "source": "net · ids", "t0": t_base + 301 * 3600, "t1": t_base + 301 * 3600,
+                       "count": 3, "criterion": "ids"},
+                 "phase": "network", "hosts": ["sensor01"], "ents": [("ip", "203.0.113.55")], "hits": {4}, "creds": []}
+        s_exf = {"f": {"id": "f5", "rule": "leak.tool", "cat": "exfil", "title": "Data transfer tool", "sev": "high",
+                       "source": "sys · audit", "t0": t_base + 302 * 3600, "t1": t_base + 302 * 3600,
+                       "count": 2, "criterion": "tool"},
+                 "phase": "exfil", "hosts": ["srv02"], "ents": [("ip", "203.0.113.55")], "hits": {5}, "creds": []}
+
+        res = {
+            "period": [t_base, t_base + 310 * 3600],
+            "windows": {
+                "w1": {"values": [{"typ": "ip", "value": "203.0.113.55", "new": True, "driver": True}],
+                       "drivers": [{"typ": "ip", "value": "203.0.113.55", "inn": 10, "out": 0, "out_hours": 0, "new": True}],
+                       "others": 0, "new": 0},
+            },
+            "kinds": {},
+        }
+        model = {"keys": ["alice"], "steps": [s_sqli, s_cmd, s_cred, s_ids, s_exf], "context": [w_drift], "wide": []}
+        ep = episodes.build(res, model)
+        self.assertEqual(ep["start"]["obj"], s_sqli)
+        how = incident.how_it_started(ep)
+        self.assertIn("probable entry point", how)
+        self.assertNotIn("no attack detection opens the scenario", how)
+
+    def test_episode_credential_and_driver_floods_summarized(self):
+        from voyager.analyzers import incident
+        from voyager.analyzers.incident import doc
+
+        many_creds = [{"n": f"K{i}", "verdict": "in clear" if i <= 5 else "token"} for i in range(1, 401)]
+        drivers = {("url", f"http://example.invalid/p{i}") for i in range(25)} | {("ip", f"198.51.100.{i}") for i in range(1, 16)}
+        ents = {k: k[1] for k in drivers}
+        ents[("host", "shared-app")] = "shared-app"
+        drivers.add(("host", "shared-app"))
+        target_ep = {"n": "E2", "ents": {("host", "shared-app"): "shared-app"}}
+        ep = {
+            "n": "E1", "t": 1700000000.0, "t1": 1700000600.0, "source": "web · access",
+            "kind": "change", "what": "a spike in this source",
+            "obj": {"f": {"rule": "timeline.spike", "title": "Spike", "t0": 1700000000.0, "t1": 1700000600.0, "count": 500}},
+            "inside": [], "creds": many_creds, "kinds": False,
+            "ents": ents, "drivers": drivers, "notes": {k: "driver" for k in drivers},
+            "link": {"to": target_ep, "via": [("host", "shared-app")]}, "led": [], "also": [], "corr": [],
+        }
+        line_md = doc.to_markdown([("ul", [incident._line(ep)])])
+        self.assertIn("400 (", line_md)
+        self.assertIn("K1", line_md)
+        self.assertIn("K400", line_md)
+        self.assertNotIn("K200", line_md)
+        self.assertIn("shared-app", line_md)
+        self.assertIn("25 URLs", line_md)
+        self.assertIn("15 IPs", line_md)
+        self.assertNotIn("example.invalid/p10", line_md)
+
+
 if __name__ == "__main__":
     unittest.main()

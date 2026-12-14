@@ -2494,7 +2494,10 @@ def _chain_likelihood_label(pct, hops, blocked=""):
     if pct > 0:
         return "weak", f"Weak ({pct}% · {hops} hop{'s' if hops != 1 else ''})"
     if blocked:
-        return "unlinked", blocked
+        low = str(blocked).lower()
+        if low.startswith("out of time order"):
+            return "unlinked", "Out of time order"
+        return "unlinked", "Unlinked"
     return "unlinked", "Unlinked"
 
 
@@ -2903,8 +2906,8 @@ def _compute_compromise_chains(res, model, relations, account_profiles, assessme
     def _mark_independent(rec, item):
         """When a target has direct abuse independent of the main anchor, clear any weak anchor trail and
         replace any 'Out of time order' note so the badge and trail never contradict each other."""
-        ind_lbl = f"Independent abuse (not via {anchor_node['label']})"
-        ind_reason = f"Direct abuse on target (independent of {anchor_node['label']})"
+        ind_lbl = "Independent abuse"
+        ind_reason = f"Direct abuse on target (not via {anchor_node['label']})"
         rec["likelihood"] = "independent"
         rec["likelihood_label"] = ind_lbl
         rec["hops"] = []
@@ -3027,11 +3030,20 @@ def _compute_compromise_chains(res, model, relations, account_profiles, assessme
                     b["tier"] = "at_risk"
                     b["tier_label"] = _TIER_LABELS["at_risk"]
                     changed_any = True
-            rec["tier"] = b["tier"]
-            rec["tier_label"] = b["tier_label"]
+            elif b["tier"] == "at_risk" and not direct_ab and str(rec.get("blocked_reason") or "").startswith("Out of time order"):
+                # Keep blast_radius and chain path consistent when every credential on this target was demoted to log_leak
+                if rec.get("tier") == "log_leak":
+                    b["tier"] = "log_leak"
+                    b["tier_label"] = _TIER_LABELS["log_leak"]
+                    changed_any = True
+                    continue
+            _tord = {"compromise": 0, "at_risk": 1, "log_leak": 2, "non_secret": 3}
+            if _tord.get(b["tier"], 3) < _tord.get(rec.get("tier", "non_secret"), 3):
+                rec["tier"] = b["tier"]
+                rec["tier_label"] = b["tier_label"]
         else:
             b.update(chain_pct=0, chain_likelihood="unlinked",
-                     chain_label=f"Unlinked to {anchor_node['label']}", chain_hops=[],
+                     chain_label="Unlinked", chain_hops=[],
                      chain_blocked=f"Unlinked to {anchor_node['label']}")
             if b["tier"] == "compromise" and not direct_ab:
                 b["tier"] = "at_risk"
@@ -3043,6 +3055,7 @@ def _compute_compromise_chains(res, model, relations, account_profiles, assessme
         assessment["blast_radius"] = kept_blast
 
     # Final consistency pass: guarantee zero contradictions between Tier, Likelihood, and Trail across all tables
+    _tord_final = {"compromise": 0, "at_risk": 1, "log_leak": 2, "non_secret": 3}
     for rec in paths_by_target.values():
         if rec.get("likelihood") == "independent":
             rec["hops"] = []
@@ -3050,7 +3063,7 @@ def _compute_compromise_chains(res, model, relations, account_profiles, assessme
             rec["pct"] = 0
             rec["strength"] = 0.0
             if not rec.get("blocked_reason") or str(rec.get("blocked_reason")).startswith("Out of time order"):
-                rec["blocked_reason"] = f"Direct abuse on target (independent of {anchor_node['label']})"
+                rec["blocked_reason"] = f"Direct abuse on target (not via {anchor_node['label']})"
         elif rec.get("tier") == "compromise" and str(rec.get("blocked_reason") or "").startswith("Out of time order"):
             rec["tier"] = "log_leak"
             rec["tier_label"] = _TIER_LABELS["log_leak"]
@@ -3072,6 +3085,22 @@ def _compute_compromise_chains(res, model, relations, account_profiles, assessme
                 item["tier"] = "log_leak"
                 item["tier_label"] = _TIER_LABELS["log_leak"]
                 changed_any = True
+    # Recompute each target chain's canonical tier from its reconciled credentials & blast-radius rows
+    # so the same account NEVER shows one tier in Credential Triage and a different tier in Chains.
+    target_best_tier = {}
+    for item, t_nid in (*cred_target_nids, *blast_target_nids):
+        if not t_nid:
+            continue
+        t_val = item.get("tier")
+        if t_val in _tord_final:
+            prev = target_best_tier.get(t_nid)
+            if prev is None or _tord_final[t_val] < _tord_final[prev]:
+                target_best_tier[t_nid] = t_val
+    for t_nid, best_t in target_best_tier.items():
+        rec = paths_by_target.get(t_nid)
+        if rec is not None and rec.get("tier") != best_t:
+            rec["tier"] = best_t
+            rec["tier_label"] = _TIER_LABELS.get(best_t, best_t)
 
     # Refresh summary counts & sorting whenever any item was promoted or demoted
     if changed_any and assessment:

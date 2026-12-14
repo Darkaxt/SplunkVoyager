@@ -77,7 +77,7 @@ RULE_PHASE = {"web.sqli": "access", "web.traversal": "access", "web.xss": "acces
 ENTRY = ("probing", "valid", "access", "execution", "persistence")
 # the report's format: raised when a release changes what the report says, so opening an investigation writes its
 # report again once (L6); not the app version, so an unrelated update rewrites nothing
-REPORT_VERSION = 47                       # Release 18.36: Privileged SID/RID decoding, ATT&CK T1558 tags, and $krb5tgs$/$krb5asrep$ hash detection & masking
+REPORT_VERSION = 48                       # Release 18.52: Attack-opening scenario ranking, range/count summaries for credential & driver floods
 SEV_ORDER = {"high": 0, "medium": 1, "low": 2}
 
 _KEY = re.compile(r"(-----BEGIN [A-Z ]*PRIVATE KEY-{0,5})(.*?)(-----END [A-Z ]*PRIVATE KEY-----|$)", re.S)
@@ -709,9 +709,91 @@ def episodes_of(res, model):
     return model["episodes"]
 
 
+def _linking_ents(e):
+    """The entities that actually link episode e to other episodes (link, also, led, corr)."""
+    out = set()
+    for lk in ([e["link"]] if e.get("link") else []) + list(e.get("also") or ()):
+        if lk and lk.get("via"):
+            out.add(lk["via"][0])
+    for o in (e.get("led") or ()):
+        for lk in ([o["link"]] if o.get("link") else []) + list(o.get("also") or ()):
+            if lk and lk.get("to") is e and lk.get("via"):
+                out.add(lk["via"][0])
+    for _, k in (e.get("corr") or ()):
+        out.add(k)
+    return out
+
+
+_KIND_PLURAL = {"ip": "IPs", "url": "URLs", "domain": "domains", "host": "hosts",
+                "account": "accounts", "email": "emails", "file": "files"}
+
+
+def _kind_counts_text(keys):
+    """Summarise a collection of (typ, low) entity keys by kind with counts (no numeric top-N caps)."""
+    by = {}
+    for typ, _ in keys:
+        by[typ] = by.get(typ, 0) + 1
+    parts = []
+    for typ, n in sorted(by.items(), key=lambda kv: (-kv[1], kv[0])):
+        lbl = _KIND_PLURAL.get(typ, f"{typ}s") if n != 1 else (typ.upper() if typ in ("ip", "url") else typ)
+        parts.append(f"{n:,} {lbl}")
+    return ", ".join(parts)
+
+
 def _ent_text(e, keys):
+    """Render episode entities inline: when an episode has many driver entities (>5), name only the shared/linking
+    entities and summarise the remaining non-linking drivers by kind with counts."""
+    keys = [k for k in sorted(keys) if k in e["ents"]]
+    if not keys:
+        return ""
+    drivers = e.get("drivers") or set()
+    if len(drivers) > 5:
+        linking = _linking_ents(e)
+        named_keys = [k for k in keys if k in linking]
+        rest_drivers = [k for k in keys if k not in linking]
+        parts = [f"{mask(e['ents'][k])} ({k[0]}" + (f", {e['notes'][k]}" if e["notes"].get(k) else "") + ")"
+                 for k in named_keys]
+        if rest_drivers:
+            summary_s = f"{_kind_counts_text(rest_drivers)} as window drivers"
+            parts.append(f"plus {summary_s}" if parts else summary_s)
+        return ", ".join(parts)
     return ", ".join(f"{mask(e['ents'][k])} ({k[0]}" + (f", {e['notes'][k]}" if e["notes"].get(k) else "") + ")"
-                     for k in sorted(keys) if k in e["ents"])
+                     for k in keys)
+
+
+def _cred_refs_inline(cred_list):
+    """Render credential references for an episode line/card: list up to 3 directly, otherwise summarise as a
+    range/count pointing to the Credentials found table (never dump hundreds of K-tags inline)."""
+    ordered = sorted(cred_list, key=lambda r: _natural(r.get("n") or ""))
+    if not ordered:
+        return []
+    clear_c = [r for r in ordered if r.get("verdict") == "in clear"]
+    non_clear = [r for r in ordered if r.get("verdict") != "in clear"]
+    if len(ordered) <= 3:
+        return _id_links([(r["n"], "") for r in ordered], cred=True)
+    first_n, last_n = ordered[0]["n"], ordered[-1]["n"]
+    bits = []
+    if clear_c:
+        bits.append(f"{len(clear_c):,} in clear")
+    if non_clear:
+        by_v = {}
+        for r in non_clear:
+            v = str(r.get("verdict") or "other")
+            by_v[v] = by_v.get(v, 0) + 1
+        bits.append(", ".join(f"{n:,} {v}" for v, n in sorted(by_v.items(), key=lambda kv: (-kv[1], kv[0]))))
+    detail = f": {', '.join(bits)}" if bits else ""
+    return [f"{len(ordered):,} (", _ref(first_n, cred=True), "–", _ref(last_n, cred=True),
+            f"{detail}; see Credentials found)"]
+
+
+def _cred_refs_text(refs):
+    """Plain-text range/count summary of credential refs (for Answers > Credentials in clear)."""
+    ordered = sorted(refs, key=_natural)
+    if not ordered:
+        return ""
+    if len(ordered) <= 3:
+        return ", ".join(ordered)
+    return f"{ordered[0]}–{ordered[-1]} ({len(ordered):,} total)"
 
 
 def _named(e):
@@ -800,7 +882,7 @@ def summary(res, model):
                          if t0 < c0 else f"; they appeared {gap(t0 - c0)} after the first command")
         clear = [r["n"] for r in model.get("creds") or [] if r["verdict"] == "in clear"]
         if clear:
-            text += f"; values in Credentials found {', '.join(clear)}"
+            text += f"; values in Credentials found {_cred_refs_text(clear)}"
         rest = {}
         for r in model.get("creds") or []:
             if r["verdict"] != "in clear":
@@ -1106,7 +1188,7 @@ def _line(e, inside=True, tail=""):
     if inside and steps:
         out.append("; detections in it: " + ", ".join(dict.fromkeys(s["f"]["title"] for s in steps)))
     if e["creds"]:
-        out += ["; credentials "] + _id_links([(r["n"], "") for r in e["creds"]], cred=True)
+        out += ["; credentials "] + _cred_refs_inline(e["creds"])
     rl = story.roles_text(e)
     if rl:
         out.append(f"; {rl}")
@@ -1294,13 +1376,18 @@ def _card(res, e, examples):
     for o, k in _confirms(e):
         it.append(["confirmed by ", ("a", f"#{o['n']}", o["n"]), f" in {o['source']} via {mask(o['ents'][k])}"])
     if e["creds"]:
-        # Criterion-based display (no numeric cap): show every clear credential driving the episode inline;
-        # summarize non-clear verification rows (tokens/hashes/redacted/key IDs) cleanly by verdict.
+        # Criterion-based display (no numeric cap): list small sets inline; summarise larger sets as a
+        # range/count pointing to Credentials found so an episode never floods with hundreds of inline tags.
         clear_creds = [r for r in e["creds"] if r.get("verdict") == "in clear"]
         non_clear = [r for r in e["creds"] if r.get("verdict") != "in clear"]
         if clear_creds:
-            items = [x for i, r in enumerate(clear_creds)
-                     for x in ([", "] if i else []) + [("a", f"#cred-{r['n']}", r["n"])]]
+            if len(clear_creds) <= 3:
+                items = [x for i, r in enumerate(clear_creds)
+                         for x in ([", "] if i else []) + [("a", f"#cred-{r['n']}", r["n"])]]
+            else:
+                ordered_c = sorted(clear_creds, key=lambda r: _natural(r.get("n") or ""))
+                items = [f"{len(ordered_c):,} in clear (", _ref(ordered_c[0]["n"], cred=True), "–",
+                         _ref(ordered_c[-1]["n"], cred=True), ")"]
             if non_clear:
                 by_v = {}
                 for r in non_clear:
@@ -1323,10 +1410,24 @@ def _card(res, e, examples):
         it.append(f"role: {rl}")
     c = (res.get("windows") or {}).get(f.get("id")) if e["kind"] == "change" else None
     if c is not None:
-        it.append(["drivers: "] + ([x for i, v in enumerate(c["drivers"])
-                                    for x in (["; "] if i else []) + [("code", mask(v["value"])),
-                                                                     driver_text(v)[len(v["value"]):]]]
-                                   or ["none met the criterion"]))
+        drvs = c["drivers"]
+        if len(drvs) > 5:
+            linking = _linking_ents(e)
+            shown_drvs = [v for v in drvs if (v["typ"], str(v["value"]).lower()) in linking]
+            other_drvs = [(v["typ"], str(v["value"]).lower()) for v in drvs
+                          if (v["typ"], str(v["value"]).lower()) not in linking]
+            drv_inlines = [x for i, v in enumerate(shown_drvs)
+                           for x in (["; "] if i else []) + [("code", mask(v["value"])),
+                                                            driver_text(v)[len(v["value"]):]]]
+            if other_drvs:
+                summary_s = f"{_kind_counts_text(other_drvs)} (all listed in workbook sheet Anomalous windows)"
+                drv_inlines.append((f"; plus {summary_s}") if drv_inlines else summary_s)
+            it.append(["drivers: "] + (drv_inlines or ["none met the criterion"]))
+        else:
+            it.append(["drivers: "] + ([x for i, v in enumerate(drvs)
+                                        for x in (["; "] if i else []) + [("code", mask(v["value"])),
+                                                                         driver_text(v)[len(v["value"]):]]]
+                                       or ["none met the criterion"]))
         it.append(f"other values: {others_text(c)}")
     elif e["kind"] == "change":
         it.append(f"other values: {others_text(None)}")
