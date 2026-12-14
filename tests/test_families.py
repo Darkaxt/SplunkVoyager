@@ -463,6 +463,71 @@ class ParserBacklogShapesTest(unittest.TestCase):
         bus_raw = 'source="0123456789abcdef0123456789abcdef",state="ready",queue="jobs"'
         self.assertFalse(any(_re.search(sig, bus_raw) for sig in Network.signature))
 
+    def test_json_security_event_numeric_severity_app(self):
+        runtime = json.dumps({
+            "id": "a" * 32, "type": "policy", "timestamp": 1797261925000000000,
+            "originator": "agent", "category": "runtime", "engine": "sec-engine",
+            "description": "Unexpected read of credential file", "severity": 4,
+            "content": {
+                "ruleName": "Read credential file",
+                "output": "Credential file read by non-trusted process",
+                "fields": {"user.name": "alice", "proc.cmdline": "cat /etc/example.conf"},
+            },
+        })
+        fam, got = families.read({"_raw": runtime})
+        self.assertEqual(fam.name, "app")
+        self.assertEqual((got["level"], got["user"], got["object"]), ("WARNING", "alice", "cat /etc/example.conf"))
+        self.assertTrue(got.get("component") and got.get("message"))
+
+        k8s = json.dumps({
+            "id": "b" * 32, "type": "policy", "timestamp": 1797261925000000000,
+            "engine": "sec-engine", "description": "Exec into container", "severity": 3,
+            "content": {
+                "ruleName": "Container exec",
+                "output": "Interactive shell opened in pod",
+                "fields": {"ka.user.name": "bob@example.org", "ka.target.name": "web-01"},
+            },
+        })
+        fam2, got2 = families.read({"_raw": k8s})
+        self.assertEqual(fam2.name, "app")
+        self.assertEqual((got2["level"], got2["user"], got2["object"]), ("ERROR", "bob@example.org", "web-01"))
+
+        # Numeric severity alone without component + message must NOT false-match app
+        fam_bare, _ = families.read({"_raw": json.dumps({"severity": 4, "count": 9})})
+        self.assertIsNone(fam_bare)
+
+    def test_timestamped_lowercase_level_app_log(self):
+        raw = "2026-12-14 15:37:43.123 debug In com.example.Runner run task [12] [tid '123456'] (source: /opt/app/run.cpp)"
+        fam, got = families.read({"_raw": raw})
+        self.assertEqual(fam.name, "app")
+        self.assertEqual((got["time"], got["level"]), ("2026-12-14 15:37:43.123", "DEBUG"))
+        self.assertIn("task [12]", got["message"])
+
+        raw_thread = "2026-12-14_15:37:43.123 worker-01 warn Retrying batch job 42"
+        fam2, got2 = families.read({"_raw": raw_thread})
+        self.assertEqual(fam2.name, "app")
+        self.assertEqual((got2["level"], got2["thread"]), ("WARN", "worker-01"))
+
+        # Unstamped prose starting with lowercase level or bare stderr must NOT false-match app
+        self.assertIsNone(families.read({"_raw": "debug mode is disabled for this host"})[0])
+        self.assertIsNone(families.read({"_raw": "cannot open file /var/data/item.dat: Permission denied"})[0])
+
+    def test_angle_bracketed_timestamp_header_app_log(self):
+        h1 = "<[2026-12-14T15:46:36,123] [ 123456] [INFO ] [         AuthService]"
+        h2 = "<[2026-12-14T15:46:36,123] [       ] [INFO ] [         AuthService]"
+        fam1, got1 = families.read({"_raw": h1})
+        fam2, got2 = families.read({"_raw": h2})
+        self.assertEqual(fam1.name, "app")
+        self.assertEqual((got1["time"], got1["thread"], got1["level"], got1["component"]),
+                         ("2026-12-14T15:46:36,123", "123456", "INFO", "AuthService"))
+        self.assertEqual(fam2.name, "app")
+        self.assertEqual((got2["time"], got2["level"], got2["component"]),
+                         ("2026-12-14T15:46:36,123", "INFO", "AuthService"))
+        self.assertNotIn("thread", got2)
+        # Split body continuation line without timestamp/level stays unrecognised
+        body = "[com.example.AuthService] ctx req[cache value into key Token for duration 3600 ms[end]>"
+        self.assertIsNone(families.read({"_raw": body})[0])
+
 
 if __name__ == "__main__":
     unittest.main()

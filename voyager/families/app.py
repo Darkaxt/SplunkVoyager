@@ -15,17 +15,22 @@ _JUL = "FINE|FINER|FINEST|CONFIG"
 _LEVELS = frozenset(_LEVEL.split("|")) | _SHORT.keys()
 # OCSF severity_id as a log level (1 Informational ... 6 Fatal; 0 Unknown and 99 Other are none)
 _OCSF_SEVERITY = {"1": "INFO", "2": "NOTICE", "3": "WARNING", "4": "ERROR", "5": "CRITICAL", "6": "FATAL"}
+# RFC 5424 numeric syslog/security-event severity (0 Emergency .. 7 Debug)
+_SYSLOG_SEVERITY = {"0": "FATAL", "1": "CRITICAL", "2": "CRITICAL", "3": "ERROR",
+                    "4": "WARNING", "5": "NOTICE", "6": "INFO", "7": "DEBUG"}
 _BRACKET_LEVEL = rf"\[[ \t]*(?P<level>{_LEVEL}|VRB|DBG|INF|WRN|ERR|FTL)[ \t]*\]"
-_DATE = r"(?:\d{4}[-/.]\d{2}[-/.]\d{2}|\d{2}[-/.]\d{2}[-/.]\d{4}|\d{2}-[A-Za-z]{3}-\d{4})"
-_CLOCK = r"\d{2}:\d{2}:\d{2}(?:[.,]\d{1,9})?(?:Z| ?[+-]\d{2}:?\d{2})?(?:,\d{1,9})?"
-_TIME = rf"{_DATE}(?:[T ]|;[ \t]+){_CLOCK}"
+_DATE = r"(?:\d{4}[-/.]\d{2}[-/.]\d{2}|\d{2}[-/.]\d{2}[-/.]\d{4}|\d{2}-[A-Za-z]{3}-\d{4}|\d{4}-[A-Za-z]{3}-\d{2})"
+_CLOCK = r"\d{2}:\d{2}:\d{2}(?:[.,]\d{1,9})?(?:Z|UTC|GMT|CET|CEST|EST|EDT|CST|CDT|MST|MDT|PST|PDT| ?[+-]\d{2}:?\d{2})?(?:,\d{1,9})?"
+_TIME = rf"{_DATE}(?:[T _-]|;[ \t]+){_CLOCK}"
 _TIMESTAMP = re.compile(rf"^(?P<time>{_TIME})[ \t]+")
+_STAMP_BRACKET = re.compile(rf"^<?\[[ \t]*(?P<time>{_TIME})[ \t]*\][ \t]+")
 _COMPONENT = r"[\w.$+/-]{1,160}"
 _PYTHON = re.compile(rf"^(?P<level>{_LEVEL}):(?P<component>{_COMPONENT}):[ \t]*")
 _PYTHON_TIMED = re.compile(rf"^-[ \t]+(?P<component>{_COMPONENT})[ \t]+-[ \t]+(?P<level>{_LEVEL})[ \t]+-[ \t]+")
 _COMPONENT_FIRST = re.compile(rf"^:?[ \t]*(?P<component>{_COMPONENT}):[ \t]+{_BRACKET_LEVEL}[ \t]*:?[ \t]*")
 _BRACKET_ONLY = re.compile(rf"^{_BRACKET_LEVEL}[ \t]+")
 _LEVEL_FIRST = re.compile(rf"^(?P<level>{_LEVEL})[ \t]+")
+_LEVEL_FIRST_CI = re.compile(rf"^(?P<level>(?i:{_LEVEL}))[ \t]+")
 # Java java.util.logging (JUL/JULI) uppercase levels after a timestamp, followed by [thread] or dotted logger.
 _JUL_FIRST = re.compile(rf"^(?P<level>{_JUL})[ \t]+(?=\[|[A-Za-z_$][\w$]*\.)")
 # After a time only: | LEVEL | thread | logger | [context |] message; level prog[pid]; thread LEVEL (a thread
@@ -37,8 +42,9 @@ _CODES = {"Db": "DEBUG", "In": "INFO", "No": "NOTICE", "Wa": "WARNING", "Er": "E
           "Al": "CRITICAL", "Em": "CRITICAL"}
 _PROC_LEVEL = re.compile(rf"^(?P<level>(?i:{_LEVEL})|(?:{'|'.join(_CODES)})\(\d{{1,3}}\))[ \t]+"
                          rf"(?P<component>[\w.-]{{1,80}})\[(?P<thread>\d{{1,10}})\]:?[ \t]+")
-_THREAD_LEVEL = re.compile(rf"^(?P<thread>(?=[\w.$@/-]*[\d_.@/-])[\w.$@/-]{{1,160}})[ \t]+(?P<level>{_LEVEL})[ \t]+")
+_THREAD_LEVEL = re.compile(rf"^(?P<thread>(?=[\w.$@/-]*[\d_.@/-])[\w.$@/-]{{1,160}})[ \t]+(?P<level>(?i:{_LEVEL}))[ \t]+")
 _DOTTED = re.compile(r"^(?P<component>[A-Za-z_$][\w$]*(?:\.[\w$]+)+)[ \t]+")
+_BRACKET_COMP = re.compile(r"^\[[ \t]*(?P<component>[^\[\]\r\n]{1,160}?)[ \t]*\](?:[ \t]+|$)")
 # [time] app - pid [thread] .... LEVEL --- message; and a letter, then [time #pid] [tags] LEVEL -- progname: message.
 _BRACKET_TIME = re.compile(rf"^\[(?P<time>{_TIME})\][ \t]+(?P<component>[\w.-]{{1,80}})[ \t]+-[ \t]+\d{{1,10}}[ \t]+"
                            rf"\[(?P<thread>[^\]\r\n]{{1,200}})\][ \t]+\.{{2,4}}[ \t]+(?P<level>{_LEVEL})[ \t]+---[ \t]+")
@@ -46,7 +52,7 @@ _LETTER = re.compile(rf"^[DIWEFAU], \[(?P<time>{_TIME})[ \t]+#(?P<thread>\d{{1,1
                      rf"(?P<level>{_LEVEL})[ \t]+--[ \t]+(?P<component>[^:\r\n]{{0,80}}):[ \t]*")
 _READERS = (_PYTHON, _BRACKET_ONLY, _LEVEL_FIRST, _PYTHON_TIMED, _COMPONENT_FIRST, _PROC_LEVEL, _BRACKET_TIME,
             _LETTER)
-_STAMPED = _READERS + (_JUL_FIRST, _PIPES, _THREAD_LEVEL)
+_STAMPED = _READERS + (_LEVEL_FIRST_CI, _JUL_FIRST, _PIPES, _THREAD_LEVEL)
 _CONTEXT = re.compile(r"^\[(?P<thread>[^\[\]\r\n]{0,200})\][ \t]+")
 _QUEUE = re.compile(r"^\[\[(?P<thread>[^\]\r\n]{1,300})\]\][ \t]+")
 # An application server's [[STATE] thread name]: the thread is the name after its state.
@@ -97,30 +103,51 @@ def _header(line):
                 rest = rest[logger.end():]
             break
     else:
-        # Java diagnostic context can precede the level, ending in a double-bracketed thread.
-        prefix = line
-        context = []
-        for _ in range(5):
-            if _BRACKET_ONLY.match(prefix):
-                break
-            m = _CONTEXT.match(prefix)
-            if not m:
-                break
-            context.append(m["thread"])
-            prefix = prefix[m.end():]
-        queue = _QUEUE.match(prefix) or _STATE_QUEUE.match(prefix)
-        if queue:
-            prefix = prefix[queue.end():]
-        if not (queue or context) or not (m := _LEVEL_FIRST.match(prefix) or _BRACKET_ONLY.match(prefix) or _JUL_FIRST.match(prefix)):
-            return {}
-        out.update(m.groupdict())
-        out["thread"] = next((v for v in context if v and "@" not in v), queue["thread"] if queue else "")
-        if user := next((v for v in context if "@" in v), ""):
-            out["user"] = user
-        rest = prefix[m.end():]
-        if queue and (logger := _LOGGER.match(rest) or _QUEUE_LOGGER.match(rest)):
-            out["component"] = logger["component"]
-            rest = rest[logger.end():]
+        # Bracketed or angle-bracketed timestamps (`<[time] [tid] [LEVEL] [component]`) after _BRACKET_TIME fails.
+        if not stamp and (bstamp := _STAMP_BRACKET.match(line)):
+            out.update(bstamp.groupdict())
+            stamp = bstamp
+            line = line[bstamp.end():]
+            for reader in _STAMPED:
+                m = reader.match(line)
+                if m:
+                    out.update(m.groupdict())
+                    rest = line[m.end():]
+                    if reader is _PROC_LEVEL and "(" in out["level"]:
+                        out["level"] = _CODES[out["level"][:2]]
+                    elif reader is _THREAD_LEVEL and (logger := _DOTTED.match(rest)):
+                        out["component"] = logger["component"]
+                        rest = rest[logger.end():]
+                    break
+            else:
+                m = None
+        else:
+            m = None
+        if m is None:
+            # Java diagnostic context can precede the level, ending in a double-bracketed thread.
+            prefix = line
+            context = []
+            for _ in range(5):
+                if _BRACKET_ONLY.match(prefix):
+                    break
+                mc = _CONTEXT.match(prefix)
+                if not mc:
+                    break
+                context.append(mc["thread"])
+                prefix = prefix[mc.end():]
+            queue = _QUEUE.match(prefix) or _STATE_QUEUE.match(prefix)
+            if queue:
+                prefix = prefix[queue.end():]
+            if not (queue or context) or not (m := _LEVEL_FIRST.match(prefix) or _BRACKET_ONLY.match(prefix) or _JUL_FIRST.match(prefix)):
+                return {}
+            out.update(m.groupdict())
+            out["thread"] = next((v.strip() for v in context if v.strip() and "@" not in v), queue["thread"] if queue else "")
+            if user := next((v.strip() for v in context if "@" in v), ""):
+                out["user"] = user
+            rest = prefix[m.end():]
+            if queue and (logger := _LOGGER.match(rest) or _QUEUE_LOGGER.match(rest)):
+                out["component"] = logger["component"]
+                rest = rest[logger.end():]
     if "thread" not in out:
         m = _CONTEXT.match(rest) or _BRACES.match(rest)
         if m:
@@ -132,9 +159,13 @@ def _header(line):
             if m:
                 out["thread"] = m["thread"]
                 rest = rest[m.end():]
-    if "component" not in out and (logger := _LOGGER.match(rest) or _DOTTED.match(rest)):
-        out["component"] = logger["component"]
-        rest = rest[logger.end():]
+    if "component" not in out:
+        if logger := _LOGGER.match(rest) or _DOTTED.match(rest):
+            out["component"] = logger["component"]
+            rest = rest[logger.end():]
+        elif (bcomp := _BRACKET_COMP.match(rest)) and (comp := bcomp["component"].strip()):
+            out["component"] = comp
+            rest = rest[bcomp.end():]
     if stamp and "\t" in line and "thread" not in out:
         ident, sep, body = rest.partition("\t")
         if sep and ident.isdecimal():
@@ -170,7 +201,7 @@ class App(Family):
         '(?i)\\w*(?:event|operation|action|category)(?:_?type|_?name)?\\"\\s*:\\s*\\"[A-Za-z][\\w.-]*\\".*\\"\\w*(?:client|remote|source|src)\\w*\\"\\s*:\\s*\\"[0-9a-f:]',
         '(?i)\\"\\w*(?:client|remote|source|src)\\w*\\"\\s*:\\s*\\"[0-9a-f:].*\\w*(?:event|operation|action|category)(?:_?type|_?name)?\\"\\s*:\\s*\\"[A-Za-z]',
     )
-    version = 7                 # 6: logback-style keys; 7: non-ISO dates, JUL levels, GraphQL/JSON & semicolon/operation audits
+    version = 8                 # 7: non-ISO dates, JUL, GraphQL/audit; 8: numeric severity JSON alerts, stamped lowercase levels, <[time] headers
     fields = ("time", "level", "thread", "component", "message", "user", "client_ip", "url", "session", "error",
               "action", "object")
     aliases = {
@@ -178,14 +209,16 @@ class App(Family):
         "level": ("level", "levelname", "severity", "log.level", "@l", "msg@level", "event@level"),
         "thread": ("thread", "thread_id", "threadid", "thread_name", "threadname", "msg@pid", "event@thread"),
         "component": ("logger", "logger_name", "loggername", "component", "sourcecontext", "log.logger",
-                      "event@logger", "caller_id", "meta.caller_id"),
+                      "event@logger", "caller_id", "meta.caller_id", "content.ruleName", "ruleName", "engine"),
         "message": ("message", "msg", "@m", "renderedmessage", "formattedmessage", "msg.txt",
-                    "operation_name", "query_string"),
-        "user": ("user", "username", "user_name", "user.name", "useridentifier", "mdc.useridentifier"),
+                    "operation_name", "query_string", "content.output", "description"),
+        "user": ("user", "username", "user_name", "user.name", "useridentifier", "mdc.useridentifier",
+                 "content.fields.user.name", "content.fields.ka.user.name", "content.fields.user.loginname"),
         "client_ip": ("ip", "client_ip", "clientip", "client.ip", "remote_addr", "remote_address", "remote_ip"),
         "url": ("url", "url.original", "request_uri"),
         "session": ("session", "session_id", "sessionid", "session.id"),
         "error": ("exception", "exception.type", "error", "error.type", "@x"),
+        "object": ("content.fields.proc.cmdline", "content.fields.fd.name", "content.fields.ka.target.name"),
     }
     text_labels = frozenset({"log header", "message context", "exception class", "trace row", "audit record"})
 
@@ -252,6 +285,8 @@ class App(Family):
                     if not f.get(canon) and d.get(key):
                         f[canon], src[canon] = str(d[key]), key
         level = f.get("level", "").upper()
+        if level in _SYSLOG_SEVERITY and src.get("level") == "severity" and f.get("component") and f.get("message"):
+            level = _SYSLOG_SEVERITY[level]
         if level not in _LEVELS:
             f.pop("level", None)
             src.pop("level", None)
