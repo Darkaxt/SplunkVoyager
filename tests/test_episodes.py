@@ -385,6 +385,12 @@ class ReviewItemsTest(unittest.TestCase):
         # 2. Real attack chain (a3 -> c2 -> a4 -> c3) remains Most likely scenario and How it started!
         self.assertEqual(ep["start"]["obj"]["f"]["id"], "a3")
         self.assertEqual([e["obj"]["f"]["id"] for e in ep["groups"][0]], ["a3", "c2", "a4", "c3"])
+        # 3. Every folded context finding carries the kept baseline episode's E# so markdown/actions never raise KeyError('n')
+        from voyager.analyzers import incident
+        for c in model["context"]:
+            self.assertRegex(c["n"], r"^E\d+$")
+        md = incident.markdown("Daily Spike Report", res, model)
+        self.assertIn("## Recommended actions", md)
 
 
 if __name__ == "__main__":

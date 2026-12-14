@@ -162,6 +162,7 @@ def build(res, model, keys=None):
                 and e["obj"]["f"].get("rule") in _RECUR_DRIFT_RULES):
             drift_buckets.setdefault((e["source"], e["obj"]["f"].get("rule")), []).append(e)
     folded_ids = set()
+    folded_into = {}
     recurring_ids = set()
     for grp in drift_buckets.values():
         if len(grp) < 3:
@@ -178,6 +179,7 @@ def build(res, model, keys=None):
             keep["recurring_count"] = len(grp)
             keep["what"] = f"{keep['what']} (recurring {len(grp)}x baseline rhythm)"
             recurring_ids.add(id(keep))
+            folded_into[id(keep)] = list(grp[1:])
             for dup in grp[1:]:
                 folded_ids.add(id(dup))
     if folded_ids:
@@ -186,6 +188,9 @@ def build(res, model, keys=None):
     for n, e in enumerate(eps, 1):
         e["n"] = f"E{n}"
         e["obj"]["n"] = e["n"]
+        for dup in folded_into.get(id(e), ()):
+            dup["n"] = e["n"]
+            dup["obj"]["n"] = e["n"]
         mine = [e["obj"]] + e["inside"]
         for s in e["inside"]:
             s["n"] = e["n"]

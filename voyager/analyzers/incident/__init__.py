@@ -447,7 +447,7 @@ def _hosts_of(s):
 
 def _nums(steps):
     """The episodes holding these detections or changes: "E2, E5"."""
-    return ", ".join(dict.fromkeys(str(s["n"]) for s in steps))
+    return ", ".join(dict.fromkeys(str(s["n"]) for s in steps if s.get("n")))
 
 
 def _span(steps):

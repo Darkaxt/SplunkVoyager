@@ -1,5 +1,10 @@
 # Release notes
 
+## Release 18.32 (2026-12-14): Fix `KeyError: 'n'` When Folding Recurring Daily Drift Spikes
+
+- **Fixed Incident Report Crash (`voyager/analyzers/incident/episodes.py`, `incident/__init__.py`):**
+  - Assigned the kept baseline episode's `E#` ID onto every folded recurring drift duplicate in `model["context"]` so `actions(model)` / `_nums()` never raises `KeyError: 'n'` during report generation.
+
 ## Release 18.31 (2026-12-14): Scrub Vendor/Sourcetype Terms, Documentation-Only Fixture IPs & Criterion-Based Selection
 
 - **Public-Repo Hygiene & Generic Nomenclature (`workspace.py`, `workspace.js`, `creds.py`, `pdf_report.py`, `tests/`, `RELEASE_NOTES.md`):**
