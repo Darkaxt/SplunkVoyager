@@ -301,12 +301,12 @@ def publish_investigation(gh: GitHub, ps: str, body: str) -> tuple:
     )
     short = [head[0], head[1] if len(head) > 1 else f"## Investigation {ps}", "", intro, ""]
     want_sections = (
-        "## Workspace Triage & Compromise Assessment",
         "## What happened",
+        "## Workspace Triage & Compromise Assessment",
         "## Credentials found",
     ) + (() if files_ok else ("## Timeline and episodes",))
     keep = []
-    for want in want_sections:                   # compact sanitized triage, scenario, credentials & timeline
+    for want in want_sections:                   # scenario first, then concise non-repeating triage, credentials & timeline
         a = md.find("\n" + want + "\n")
         if a >= 0:
             b = md.find("\n## ", a + 1)

@@ -20,7 +20,7 @@ from voyager import families
 from voyager.sources.anonymise import ValueSet, _checked_names, _found, key_ok
 from voyager.sources.shape import KEEP_CLOSE, KEEP_OPEN, keywords, normalize, pieces, segments, token
 
-VERSION = 32                                      # Release 18.52: Public-only IDS rule names, template-word host guard, password-only triage table, collapsed payload repeats
+VERSION = 33                                      # Release 18.53: publish_investigation opens with What happened; deduplicate Blast Radius vs Chains
 
 # Fixed OS, protocol and report-template words that must never be replaced as a host/entity placeholder.
 _TEMPLATE_WORDS = frozenset({
@@ -665,6 +665,7 @@ def _workspace_triage(ed, res, model, secrets):
                 f"{lk_lbl} | {trail} |"
             )
 
+    chain_targets = {str(p.get("target") or "").strip().lower() for p in paths if p.get("target")}
     verifiable_blast = []
     for b in blast:
         reasons = [r for r in (b.get("reasons") or ([b["reason"]] if b.get("reason") else [])) if r]
@@ -672,16 +673,23 @@ def _workspace_triage(ed, res, model, secrets):
             continue
         if b.get("tier") == "compromise" and b.get("chain_likelihood") in ("weak", "unlinked") and not b.get("direct_abuse"):
             continue
-        verifiable_blast.append((b, reasons))
+        asset_low = str(b.get("asset") or "").strip().lower()
+        if asset_low in chain_targets:
+            # Drop reasons that only repeat the Time-Consistent Compromise Chains table above
+            reasons = [r for r in reasons if not str(r).lower().startswith("time-consistent chain from ")]
+        post_use = _scrub_secret(b.get("post_use") or "")
+        if not reasons and not post_use:
+            continue
+        verifiable_blast.append((b, reasons, post_use))
     if verifiable_blast:
         lines += ["", "##### Blast Radius", ""]
-        for b, reasons in verifiable_blast:
+        for b, reasons, post_use in verifiable_blast:
             kind = str(b.get("kind") or "Asset")
             asset = _track_ent(b.get("asset") or "", "account" if "account" in kind.lower() else "host")
             reason_s = _scrub_secret("; ".join(reasons[:2]))
-            post_use = _scrub_secret(b.get("post_use") or "")
             tail = f" · post-exposure: {post_use}" if post_use else ""
-            lines.append(f"- **{b.get('tier_label') or b.get('tier') or 'At Risk'}** · {kind} {asset}: {reason_s}{tail}")
+            detail = f"{reason_s}{tail}" if reason_s else f"post-exposure: {post_use}"
+            lines.append(f"- **{b.get('tier_label') or b.get('tier') or 'At Risk'}** · {kind} {asset}: {detail}")
 
     ka = snap.get("kerberos_analysis") or {}
     kst = ka.get("stats") or {}

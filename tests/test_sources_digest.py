@@ -595,6 +595,91 @@ class Release1852DigestReviewFixesTest(unittest.TestCase):
         # Likelihood & Trail never repeat word for word
         self.assertIn("| alice | At Risk | Out of time order | Ended before main_acct |", text)
 
+    def test_publish_investigation_opens_with_what_happened_before_triage(self):
+        from voyager.sources import github
+
+        class FakeGH:
+            repo = "example/shapes"
+
+            def __init__(self, fail_files=True):
+                self.fail_files = fail_files
+
+            def put_file(self, path, text, message):
+                if self.fail_files:
+                    raise github.PostError("forbidden", status=403)
+                return "abcdef1234567"
+
+        sample_digest = "\n".join([
+            "<!-- splunktego:inv-0123456789 -->",
+            "## Investigation inv-0123456789",
+            "",
+            "### Incident report",
+            "",
+            "#### What happened",
+            "",
+            "**Key figures**: 1 high-severity episode.",
+            "",
+            "#### Workspace Triage & Compromise Assessment",
+            "",
+            "- **Exposure vs. Compromise**: 1 likely compromise.",
+            "",
+            "#### Credentials found",
+            "",
+            "| Ref | Value |",
+            "| --- | --- |",
+            "| K1 | SECRET_1 |",
+            "",
+            "#### Timeline and episodes",
+            "",
+            "| Episode | When |",
+            "| --- | --- |",
+            "| E1 | +0h00m |",
+            "",
+        ])
+
+        for fail_files in (True, False):
+            short, _ = github.publish_investigation(FakeGH(fail_files=fail_files), "inv-0123456789", sample_digest)
+            i_what = short.find("### What happened")
+            i_triage = short.find("### Workspace Triage & Compromise Assessment")
+            i_creds = short.find("### Credentials found")
+            self.assertGreater(i_what, 0)
+            self.assertGreater(i_triage, i_what, "What happened must appear before Workspace Triage")
+            self.assertGreater(i_creds, i_triage)
+
+    def test_blast_radius_does_not_repeat_chain_only_reason(self):
+        from unittest import mock
+        fake_snap = {
+            "assessment": {
+                "summary": {"compromise_count": 1, "at_risk_count": 0, "log_leak_count": 0, "non_secret_creds": 0},
+                "credentials": [],
+                "chains": {
+                    "anchor": {"label": "main_acct", "typ": "account"},
+                    "candidates": [{"label": "main_acct"}],
+                    "paths": [
+                        {"target": "srv01", "target_kind": "Host", "tier": "compromise",
+                         "tier_label": "Likely Compromise", "likelihood": "high",
+                         "likelihood_label": "High (85% · 1 hop)",
+                         "hops": [{"from": "main_acct", "from_type": "account", "to": "srv01", "to_type": "host"}],
+                         "blocked_reason": ""},
+                    ],
+                },
+                "blast_radius": [
+                    {"asset": "srv01", "kind": "Host", "tier": "compromise", "tier_label": "Likely Compromise",
+                     "reasons": ["Time-consistent chain from main_acct (85% · 1 hop)"], "post_use": ""},
+                    {"asset": "srv02", "kind": "Host", "tier": "at_risk", "tier_label": "At Risk",
+                     "reasons": ["Shared clear credential exposure"], "post_use": "2 logons after exposure"},
+                ],
+                "blind_spots": [],
+            },
+            "kerberos_analysis": {"stats": {}},
+        }
+        with mock.patch("voyager.analyzers.incident.workspace.snapshot", return_value=fake_snap):
+            ws_lines, _, _, _ = digest._workspace_triage(Path("."), {}, {"creds": [], "episodes": {}}, {})
+        text = "\n".join(ws_lines)
+        self.assertIn("##### Blast Radius", text)
+        self.assertNotIn("Host srv01: Time-consistent chain", text)
+        self.assertIn("Host srv02: Shared clear credential exposure", text)
+
 
 if __name__ == "__main__":
     unittest.main()
