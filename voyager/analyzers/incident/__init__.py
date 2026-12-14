@@ -63,6 +63,9 @@ RULE_PHASE = {"web.sqli": "access", "web.traversal": "access", "web.xss": "acces
               "win.group": "persistence", "win.rc4": "credentials", "win.task": "persistence",
               "win.service": "persistence", "win.webshell": "execution", "unix.sudo": "execution",
               "unix.revshell": "execution", "unix.tmpexec": "execution", "leak.token": "credentials",
+              "ps.encoded": "execution", "ps.cradle": "execution", "ps.evasion": "execution",
+              "ps.creds": "credentials", "ps.lateral": "execution", "ps.persistence": "persistence",
+              "ps.discovery": "follow",
               "ocsf.finding": "access",
               "auth.guessing": "guessing", "auth.valid": "valid",
               # K3: a network analysis run's payloads by category and stage, and its credentials in URLs
@@ -71,7 +74,7 @@ RULE_PHASE = {"web.sqli": "access", "web.traversal": "access", "web.xss": "acces
 ENTRY = ("probing", "valid", "access", "execution", "persistence")
 # the report's format: raised when a release changes what the report says, so opening an investigation writes its
 # report again once (L6); not the app version, so an unrelated update rewrites nothing
-REPORT_VERSION = 43                       # Release 18.31: Generic vendor-free nomenclature, criterion-based selection (no numeric caps) & clean fixtures
+REPORT_VERSION = 44                       # Release 18.33: Single-quoted KV fix, PowerShell payload deobfuscator & Windows LogonId chains
 SEV_ORDER = {"high": 0, "medium": 1, "low": 2}
 
 _KEY = re.compile(r"(-----BEGIN [A-Z ]*PRIVATE KEY-{0,5})(.*?)(-----END [A-Z ]*PRIVATE KEY-----|$)", re.S)

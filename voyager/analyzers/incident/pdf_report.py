@@ -1807,6 +1807,69 @@ def _sec_http_network(snap):
     return "\n".join(out), len(items)
 
 
+def _sec_windows_powershell(snap, scrub):
+    wa = snap.get("windows_analysis") or {}
+    groups = wa.get("powershell_groups") or []
+    chains = wa.get("logon_chains") or []
+    al_rows = wa.get("applocker") or []
+    if not groups and not chains and not al_rows:
+        return "", 0
+    st = wa.get("stats") or {}
+    out = ['<section class="pdf-sec pdf-break" id="sec-powershell">'
+           '<h2>PowerShell &amp; Windows Execution Analysis</h2>']
+    out.append(
+        f'<p class="ws-marks-note">Scanned {int(st.get("total_windows_events") or 0):,} Windows events · '
+        f'{int(st.get("ps_events") or 0):,} PowerShell events grouped into {len(groups):,} templates · '
+        f'{int(st.get("decoded_payloads") or 0):,} decoded · '
+        f'{len(chains):,} LogonId → execution chains ({int(st.get("remote_ps_sessions") or 0):,} remote) · '
+        f'{int(st.get("applocker_blocked") or 0):,} AppLocker blocked/audit.</p>'
+    )
+    if groups:
+        out.append('<h3>PowerShell Payloads (Deduplicated by Template · Signal First)</h3>')
+        out.append('<table class="pdf-tbl"><thead><tr>'
+                   '<th>Sev</th><th>Runs</th><th>Intent &amp; Summary</th>'
+                   '<th>Decoded / Effective Payload</th><th>Accounts &amp; Hosts</th></tr></thead><tbody>')
+        for g in groups:
+            sev = str(g.get("severity") or "info")
+            cats = ", ".join(c.replace("_", " ") for c in (g.get("categories") or []))
+            summ = scrub(g.get("summary") or "PowerShell execution")
+            eff = scrub((g.get("effective_text") or g.get("sample_cmd") or "")[:900])
+            dec_tag = f' <strong>[DECODED ×{len(g.get("decoded") or [])}]</strong>' if g.get("decoded") else ""
+            al_tag = ' <strong>[APPLOCKER BLOCK]</strong>' if g.get("applocker_blocked") else ""
+            accts_hosts = scrub(", ".join(g.get("accounts") or []) or "—") + "<br>" + scrub(", ".join(g.get("hosts") or []) or "—")
+            out.append(
+                f'<tr><td><span class="pdf-b {sev}">{_e(sev.upper())}</span></td>'
+                f'<td class="mono">{int(g.get("count") or 1)}×</td>'
+                f'<td>{_e(cats)}{dec_tag}{al_tag}<br>{_e(summ)}</td>'
+                f'<td class="mono" style="word-break:break-all">{_e(eff)}</td>'
+                f'<td class="mono">{accts_hosts}</td></tr>'
+            )
+        out.append('</tbody></table>')
+    if chains:
+        out.append('<h3>Logon → Execution Chains (Correlated by LogonId)</h3>')
+        out.append('<table class="pdf-tbl"><thead><tr>'
+                   '<th>Sev</th><th>Account &amp; Host</th><th>Logon Origin</th><th>Commands Executed</th></tr></thead><tbody>')
+        for ch in chains:
+            sev = str(ch.get("max_sev") or "info")
+            origin = scrub(ch.get("src_ip") or "local")
+            if ch.get("logon_type_label"):
+                origin += f" ({_e(ch['logon_type_label'])})"
+            cmds_html = "<br>".join(
+                _e(scrub((ex.get("effective_text") or ex.get("command") or "")[:360]))
+                for ex in (ch.get("executions") or [])
+            )
+            out.append(
+                f'<tr><td><span class="pdf-b {sev}">{_e(sev.upper())}</span></td>'
+                f'<td class="mono">{_e(scrub(ch.get("account") or "—"))} @ {_e(scrub(ch.get("host") or "—"))}<br>'
+                f'LogonId {_e(ch.get("logon_id") or "—")}</td>'
+                f'<td class="mono">{origin}</td>'
+                f'<td class="mono" style="word-break:break-all">{cmds_html}</td></tr>'
+            )
+        out.append('</tbody></table>')
+    out.append('</section>')
+    return "\n".join(out), len(groups) + len(chains)
+
+
 def _sec_indicators_and_scope(snap):
     inds = snap.get("indicators") or []
     scope = snap.get("scope") or []
@@ -2551,6 +2614,7 @@ def render_pdf_report(title, snap, creds=None, marked=None, slug="", report_vers
     sec_logons, n_accts = _sec_logons_and_activity(snap)
     sec_events, n_events = _sec_key_events(snap, marked_set)
     sec_http, n_http = _sec_http_network(snap)
+    sec_ps, n_ps = _sec_windows_powershell(snap, scrub)
     sec_scope, n_inds = _sec_indicators_and_scope(snap)
 
     toc = [
@@ -2579,8 +2643,12 @@ def render_pdf_report(title, snap, creds=None, marked=None, slug="", report_vers
         toc.append(("7", "sec-http", "HTTP & Network Payload Analysis",
                     "Attack-stage classification and matched web/network payloads across targeted sites.",
                     f"{n_http} match(es)"))
+    if sec_ps:
+        toc.append(("8" if sec_http else "7", "sec-powershell", "PowerShell & Windows Execution Analysis",
+                    "Deduplicated PowerShell payloads with Base64/obfuscation decoding, intent classification, and LogonId chains.",
+                    f"{n_ps} item(s)"))
     if sec_scope:
-        toc.append(("8", "sec-scope", "Signal Indicators & Investigation Scope",
+        toc.append((str(len(toc) + 1), "sec-scope", "Signal Indicators & Investigation Scope",
                     "Extracted signal indicators, log sources read/unpulled, and detection criteria.",
                     f"{n_inds} indicator group(s)"))
 
@@ -2596,12 +2664,14 @@ def render_pdf_report(title, snap, creds=None, marked=None, slug="", report_vers
         sec_logons,
         sec_events,
         sec_http,
+        sec_ps,
         sec_scope,
     ]
 
     meta_json = json_for_script({"slug": slug, "title": str(title)})
     marks_json = json_for_script(marked_list)
     graph_json = json_for_script(graph_data)
+    body_cls = "" if show_raw else ' class="hide-raw"'
     return "\n".join([
         "<!DOCTYPE html>",
         '<html lang="en"><head><meta charset="utf-8">',
@@ -2609,7 +2679,7 @@ def render_pdf_report(title, snap, creds=None, marked=None, slug="", report_vers
         f'<meta name="voyager-report" content="{int(report_version)}">',
         f"<title>{_e(title)} · Executive PDF Report</title>",
         f"<style>{PDF_CSS}</style>",
-        f'</head><body{"" if show_raw else " class=\"hide-raw\""}>',
+        f"</head><body{body_cls}>",
         bar,
         '<main class="pdf-page">',
         "\n".join(s for s in sections if s),

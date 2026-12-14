@@ -101,8 +101,57 @@ def token(value: str) -> str:
 
 
 _KV = re.compile(r'(\w[\w.\-]*)=("[^"]*"|\S*)')
+_KV_START = re.compile(r'(\w[\w.\-]*)=')
+_KV_BOUNDARY = re.compile(r'(?:\s+\w[\w.\-]*=|\s*[,;\]]|\s*(?:\r?\n|$))')
 _SYSLOG = re.compile(r"(<\d{1,3}>)?(?:\d+ )?([A-Z][a-z]{2} [ \d]\d \d{2}:\d{2}:\d{2}|\d{4}-\d{2}-\d{2}T\S+)"
                      r"\s+(\S+)\s+([^:\s]+?)(\[\d+\])?:\s?(.*)", re.S)
+
+
+def _kv_spans(s: str) -> list[tuple[int, int, str, str]]:
+    """Linear-time key=value scanner supporting double-quoted, single-quoted
+    (including embedded quotes such as flattened Windows CommandLine='...'),
+    and bare values."""
+    spans: list[tuple[int, int, str, str]] = []
+    n = len(s)
+    pos = 0
+    while pos < n:
+        m = _KV_START.search(s, pos)
+        if not m:
+            break
+        k = m.group(1)
+        v_start = m.end()
+        if v_start < n and s[v_start] == '"':
+            end_q = s.find('"', v_start + 1)
+            if end_q != -1:
+                spans.append((m.start(), end_q + 1, k, s[v_start + 1:end_q]))
+                pos = end_q + 1
+                continue
+        elif v_start < n and s[v_start] == "'":
+            line_end = s.find("\n", v_start + 1)
+            limit = n if line_end == -1 else line_end
+            first_q = s.find("'", v_start + 1, limit)
+            if first_q != -1:
+                chosen = -1
+                q = first_q
+                while q != -1:
+                    if q + 1 < limit and s[q + 1] == "'":
+                        q = s.find("'", q + 2, limit)
+                        continue
+                    if _KV_BOUNDARY.match(s, q + 1):
+                        chosen = q
+                        break
+                    q = s.find("'", q + 1, limit)
+                if chosen == -1:
+                    chosen = first_q
+                spans.append((m.start(), chosen + 1, k, s[v_start + 1:chosen]))
+                pos = chosen + 1
+                continue
+        v_end = v_start
+        while v_end < n and not s[v_end].isspace():
+            v_end += 1
+        spans.append((m.start(), v_end, k, s[v_start:v_end]))
+        pos = v_end
+    return spans
 
 
 def detect_format(raw: str) -> str:
@@ -115,9 +164,9 @@ def detect_format(raw: str) -> str:
             pass
     if s[:1] == "<" and s[1:2].isalpha():
         return "xml"
-    if _SYSLOG.match(s):
+    if (s[:1] == "<" or s[:1].isalpha() or (len(s) > 4 and s[4] == "-")) and _SYSLOG.match(s):
         return "syslog"
-    if len(_KV.findall(s)) >= 2:
+    if "=" in s and len(_KV.findall(s)) >= 2:
         return "kv"
     if s.count(",") >= 3 and s.count(",") >= s.count(" "):
         return "csv"
@@ -163,7 +212,10 @@ def fields(raw: str, fmt: str) -> list[tuple[str, str]]:
         except ValueError:
             pass
     elif fmt == "kv":
-        out = [(k, v[1:-1] if v.startswith('"') and v.endswith('"') and len(v) > 1 else v) for k, v in _KV.findall(s)]
+        if "='" in s:
+            out = [(k, v) for _, _, k, v in _kv_spans(s)]
+        else:
+            out = [(k, v[1:-1] if v.startswith('"') and v.endswith('"') and len(v) > 1 else v) for k, v in _KV.findall(s)]
     elif fmt == "csv":
         try:                                          # the first record; a quoted line break stays data
             row = next(csv.reader(io.StringIO(s, newline="")), [])
@@ -225,7 +277,7 @@ def generic_word(w: str) -> bool:
 
 # K3: a raw event as pieces [kind, text]. "p" punctuation or whitespace, "w" a generic word (kept), "k" a key, "t" a
 # shape token. Values and other words never become pieces as themselves: only generic words, keys and tokens do.
-_PIECE = re.compile(r'(?P<kv>(?P<k>[A-Za-z_@][\w.\-@]*)=(?P<v>"[^"]*"|[^\s,;|&"]*))'
+_PIECE = re.compile(r'(?P<kv>(?P<k>[A-Za-z_@][\w.\-@]*)=(?P<v>"[^"]*"|\'(?:\'\'|[^\'])*\'|[^\s,;|&"]*))'
                     r'|(?P<qk>"(?:[^"\\]|\\.)*")(?=\s*:)'
                     r'|(?P<q>"(?:[^"\\]|\\.)*")'
                     r'|(?P<sp>\s+)'
@@ -242,8 +294,9 @@ def _key(x: str) -> list:
 
 
 def _quoted(q: str, inner) -> list:
+    quote = q[0]
     body = q[1:-1]
-    return [["p", '"'], *(inner(body) if body else []), ["p", '"']]
+    return [["p", quote], *(inner(body) if body else []), ["p", quote]]
 
 
 KEEP_OPEN, KEEP_CLOSE = "\ue000", "\ue001"     # around the index of a `keep` placeholder in the raw text
@@ -272,7 +325,10 @@ def pieces(raw: str, xml: bool = False, keep: list | None = None) -> list:
         if m.group("kv"):
             v = m.group("v")
             out += [["k", m.group("k")], ["p", "="]]
-            out += _quoted(v, _word_) if v.startswith('"') and len(v) > 1 else (_word_(v) if v else [])
+            if v and v[0] in ('"', "'") and v[-1] == v[0] and len(v) > 1:
+                out += _quoted(v, _word_)
+            else:
+                out += _word_(v) if v else []
         elif m.group("qk"):
             out += _quoted(m.group("qk"), _key)
         elif m.group("q"):
@@ -362,7 +418,17 @@ def _parse_state(s: str, fmt: str) -> str:
             return "template only"
     elif fmt != "kv":
         return "template only"
-    return "whole" if not any(c.isalnum() for c in _KV.sub("", s)) else "with text outside key=value"
+    if "='" in s:
+        spans = _kv_spans(s)
+        chunks, last = [], 0
+        for a, b, _, _ in spans:
+            chunks.append(s[last:a])
+            last = b
+        chunks.append(s[last:])
+        rem = "".join(chunks)
+    else:
+        rem = _KV.sub("", s)
+    return "whole" if not any(c.isalnum() for c in rem) else "with text outside key=value"
 
 
 class Profile:

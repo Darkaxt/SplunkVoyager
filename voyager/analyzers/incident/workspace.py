@@ -115,6 +115,20 @@ _WIN_EVENTS = {
     "4769": "Kerberos service ticket requested",
     "4776": "NTLM credential validation",
     "7045": "Windows service installed",
+    "4103": "PowerShell module execution",
+    "4104": "PowerShell script block",
+    "400": "PowerShell engine started",
+    "800": "PowerShell pipeline execution",
+    "8002": "AppLocker EXE/DLL allowed",
+    "8003": "AppLocker EXE/DLL would block",
+    "8004": "AppLocker EXE/DLL blocked",
+    "8005": "AppLocker script/MSI allowed",
+    "8006": "AppLocker script/MSI would block",
+    "8007": "AppLocker script/MSI blocked",
+    "100": "Scheduled task started",
+    "102": "Scheduled task completed",
+    "200": "Scheduled task action started",
+    "201": "Scheduled task action completed",
     "1": "Sysmon process created",
     "3": "Sysmon network connection",
 }
@@ -556,6 +570,36 @@ def _interpret_json_event(s, host="", headline=""):
     return None
 
 
+_SHELL_B64_RE = re.compile(
+    r"(?i)(?:echo(?:\s+-[neE]+)*|printf)\s+['\"]?([A-Za-z0-9+/_-]{12,}={0,2})['\"]?\s*\|\s*(?:openssl\s+(?:enc\s+-)?base64|base64)\s+(?:-[dD]|--decode)\b"
+    r"|b64decode\s*\(\s*b?['\"]([A-Za-z0-9+/_-]{12,}={0,2})['\"]\s*\)"
+)
+
+
+def _decode_shell_b64(cmd):
+    """Safely decode bounded Base64 payloads embedded in shell/Python commands (echo ... | base64 -d, b64decode)."""
+    s = str(cmd or "")
+    if not s or ("base64" not in s.lower() and "b64decode" not in s.lower()):
+        return ""
+    import base64 as _b64
+    out = []
+    for m in _SHELL_B64_RE.finditer(s):
+        blob = (m.group(1) or m.group(2) or "").strip()
+        if not blob or len(blob) > 87384:
+            continue
+        try:
+            norm = blob.replace("-", "+").replace("_", "/")
+            raw_b = _b64.b64decode(norm + "=" * (-len(norm) % 4), validate=True)
+            txt = raw_b[:65536].decode("utf-8")
+        except Exception:
+            continue
+        if txt and "\x00" not in txt and any(c.isalpha() for c in txt):
+            printable = sum(1 for c in txt if c.isprintable() or c in "\r\n\t")
+            if printable / len(txt) >= 0.9 and txt not in out:
+                out.append(txt.strip())
+    return " | ".join(out)
+
+
 def _interpret_event(raw, host="", headline=""):
     """Turn a raw log record into a human-readable 1-line interpreted summary plus top canonical fields,
     using voyager.families and structured JSON interpreters so analysts never have to decipher raw XML/JSON first."""
@@ -598,6 +642,54 @@ def _interpret_event(raw, host="", headline=""):
             cmd = got["command_line"]
             parts.append(f"cmd: {cmd[:2000]}")
             fields["command"] = cmd[:2000]
+        if got.get("script_block"):
+            sb = got["script_block"]
+            parts.append(f"script: {sb[:2000]}")
+            fields["script_block"] = sb[:2000]
+            if not fields.get("command"):
+                fields["command"] = sb[:2000]
+        if got.get("command_line") or got.get("script_block"):
+            try:
+                from voyager.analyzers.anomalies import powershell as _ps_mod
+                if hasattr(_ps_mod, "is_powershell") and _ps_mod.is_powershell(
+                    got.get("command_line") or got.get("script_block") or "", got.get("process") or ""
+                ):
+                    pa = _ps_mod.analyze(
+                        got.get("command_line") or "",
+                        process=got.get("process") or "",
+                        parent_process=got.get("parent_process") or "",
+                        script_block=got.get("script_block") or "",
+                    )
+                    if pa.get("summary"):
+                        parts.append(f"PS: {pa['summary'][:300]}")
+                        fields["ps_summary"] = pa["summary"][:300]
+                    if pa.get("decoded"):
+                        dec_txt = " | ".join(d.get("decoded") or "" for d in pa["decoded"] if d.get("decoded"))
+                        if dec_txt:
+                            parts.append(f"decoded: {dec_txt[:1500]}")
+                            fields["ps_decoded"] = dec_txt[:1500]
+                    if pa.get("severity") and pa["severity"] != "info":
+                        fields["ps_severity"] = pa["severity"]
+                    if pa.get("categories"):
+                        fields["ps_categories"] = ", ".join(pa["categories"])
+            except Exception:
+                pass
+        if got.get("file_path"):
+            fp = got["file_path"]
+            pol = got.get("policy_name") or ""
+            parts.append(f"{pol + ' ' if pol else ''}file {fp[:180]}")
+            fields["file_path"] = fp[:240]
+            if got.get("rule_name"):
+                fields["rule_name"] = got["rule_name"][:120]
+            if got.get("file_hash"):
+                fields["file_hash"] = got["file_hash"][:80]
+        if got.get("task_name"):
+            tn = got["task_name"]
+            an = got.get("action_name") or ""
+            parts.append(f"task {tn[:120]}" + (f" ({an[:100]})" if an else ""))
+            fields["task_name"] = tn[:120]
+            if an:
+                fields["action_name"] = an[:120]
         if got.get("service"):
             parts.append(f"service {got['service']}")
         if got.get("src_ip"):
@@ -606,8 +698,8 @@ def _interpret_event(raw, host="", headline=""):
             parts.append(f"workstation {got['workstation']}")
         if got.get("object"):
             parts.append(f"object {got['object'][:80]}")
-        for k in ("event_id", "subject_account", "target_account", "logon_type", "src_ip",
-                  "process", "parent_process", "service", "ticket_encryption", "workstation"):
+        for k in ("event_id", "subject_account", "target_account", "subject_logon_id", "target_logon_id",
+                  "logon_type", "src_ip", "process", "parent_process", "service", "ticket_encryption", "workstation"):
             if got.get(k):
                 fields[k] = _short_proc(got[k]) if k in ("process", "parent_process") else got[k][:90]
         return " · ".join(parts), fields
@@ -645,6 +737,10 @@ def _interpret_event(raw, host="", headline=""):
         if got.get("command"):
             cmd = got["command"]
             parts.append(f"cmd: {cmd[:2000]}")
+            dec = _decode_shell_b64(cmd)
+            if dec:
+                parts.append(f"decoded: {dec[:1500]}")
+                fields["decoded_command"] = dec[:1500]
         if got.get("src_ip"):
             parts.append(f"from {got['src_ip']}")
         for k in ("program", "action", "user", "target_user", "src_ip", "command"):
@@ -1859,6 +1955,7 @@ _ACTIVE_ATTACK_RULES = frozenset({
     "web.cmd", "web.shell", "web.sqli", "web.traversal", "web.injection",
     "unix.revshell", "unix.tmpexec", "win.webshell", "win.account", "win.group",
     "win.task", "win.service", "leak.tool", "ocsf.finding",
+    "ps.encoded", "ps.cradle", "ps.evasion", "ps.creds", "ps.lateral", "ps.persistence",
     "net.access", "net.execution",
 })
 _AUTH_SRC_HINT = re.compile(r"(?i)(?:win|dc|ad|ldap|idp|okta|entra|azuread|sso|cloud_audit|ocsf|auth|pam|ssh|kerberos|radius|vpn)")
@@ -2359,7 +2456,6 @@ def _compute_compromise_chains(res, model, relations, account_profiles, assessme
       Password/cred_key strings NEVER appear in chain node IDs or labels — any `account <-> cred_key <-> host`
       bridge is collapsed into a clean `account <-> host` edge (`Shared mapped credential`)."""
     import heapq
-    from voyager.analyzers.incident import creds as cr
 
     cred_key_low = set((cred_key_map or {}).keys())
     key_low_map = {str(k).lower(): str(k) for k in (keys or ()) if str(k).lower() not in cred_key_low}
@@ -3109,7 +3205,7 @@ def _correlate_commands_and_ids(out_eps):
             h_ev = ev[1] if len(ev) > 1 else ""
             raw_ev = ev[2] if len(ev) > 2 else ""
             flds = ev[4] if len(ev) > 4 and isinstance(ev[4], dict) else {}
-            c_txt = str(flds.get("command") or "").strip()
+            c_txt = str(flds.get("ps_decoded") or flds.get("decoded_command") or flds.get("command") or "").strip()
             if c_txt and c_txt not in seen_cmd:
                 seen_cmd.add(c_txt)
                 info = _extract_cmd_targets(c_txt)
@@ -3267,7 +3363,7 @@ def _is_k_placeholder(val):
     return bool(_K_PLACEHOLDER_RE.match(str(val or "").strip()))
 
 
-def _build_relations(out_eps, raw_creds, cred_key_map, logon_rows, http_analysis, keys, label_to_cred=None, cmd_ids_links=None, assessment=None):
+def _build_relations(out_eps, raw_creds, cred_key_map, logon_rows, http_analysis, keys, label_to_cred=None, cmd_ids_links=None, assessment=None, windows_analysis=None):
     """Build direct semantic Entity -> Entity links (with severity, episodes, sources, and User <-> Password
     hard identity links) so detected events render as severity-colored links rather than extra graph nodes."""
     sev_rank = {"high": 0, "medium": 1, "low": 2}
@@ -3569,6 +3665,41 @@ def _build_relations(out_eps, raw_creds, cred_key_map, logon_rows, http_analysis
                     summary=f"{lk['cmd_ep']} ({lk['binary']}) correlated with {lk['ids_ep']} ({lk['signature']}) via {lk['via']}",
                     t0=lk.get("t0"), t1=lk.get("t1"))
 
+    # 6. High/Medium PowerShell payloads & correlated Logon -> PowerShell sessions
+    win_an = windows_analysis or {}
+    for g in (win_an.get("powershell_groups") or ()):
+        gsev = g.get("severity") or "info"
+        if gsev not in ("high", "medium") and not g.get("applocker_blocked"):
+            continue
+        rsev = "high" if gsev == "high" else "medium"
+        lbl = "PowerShell: " + ((g.get("categories") or ["payload"])[0].replace("_", " "))
+        summ = g.get("summary") or lbl
+        g_hosts = g.get("hosts") or []
+        g_accts = g.get("accounts") or []
+        g_eps = g.get("episodes") or []
+        for h in g_hosts:
+            for a in g_accts:
+                add_rel("account", a, "host", h, lbl, "detection", rsev,
+                        relevant=True, ep_ids=g_eps, count=g.get("count", 1),
+                        t0=g.get("t0"), t1=g.get("t1"), summary=summ)
+            iocs = g.get("iocs") or {}
+            for tgt_val in (iocs.get("urls") or []) + (iocs.get("hosts") or []) + (iocs.get("ips") or []):
+                if tgt_val and tgt_val.lower() != h.lower():
+                    add_rel("host", h, infer_type(tgt_val), tgt_val, lbl, "exfil", rsev,
+                            relevant=True, ep_ids=g_eps, count=g.get("count", 1),
+                            t0=g.get("t0"), t1=g.get("t1"), summary=summ)
+    for ch in (win_an.get("logon_chains") or ()):
+        csev = ch.get("max_sev") or "info"
+        if not ch.get("remote") and csev not in ("high", "medium"):
+            continue
+        rsev = csev if csev in ("high", "medium") else "low"
+        if ch.get("src_ip") and ch.get("host"):
+            lbl = f"Logon → PowerShell ({ch.get('execution_count', 1)}×)"
+            add_rel("ip", ch["src_ip"], "host", ch["host"], lbl, "logon", rsev,
+                    relevant=(rsev in ("high", "medium")), ep_ids=ch.get("episodes") or [],
+                    count=ch.get("execution_count", 1), t0=ch.get("t_logon"), t1=ch.get("t_logon"),
+                    summary=f"{ch.get('account') or 'account'} from {ch['src_ip']} ({ch.get('logon_type_label') or ch.get('logon_type')}) on {ch['host']}")
+
     rows = sorted(by_key.values(), key=lambda x: (
         not x["hard"], sev_rank.get(x["sev"], 2), not x["relevant"], -x["count"], x["t0"] is None, x["t0"] or 0
     ))
@@ -3788,6 +3919,8 @@ def snapshot(res, model, title=None, ed=None):
     if ed is not None:
         from voyager.analyzers.incident import http_match
         http_analysis = http_match.match_http_logs(ed, out_eps)
+    from voyager.analyzers.incident import win_match
+    windows_analysis = win_match.match_windows_logs(ed, out_eps)
     cmd_ids_links = _correlate_commands_and_ids(out_eps)
     sources_graph = _sources_graph(res, out_eps, ents, http_analysis)
     account_profiles = _account_profiles(res, model, ed=ed)
@@ -3796,13 +3929,15 @@ def snapshot(res, model, title=None, ed=None):
     )
     cred_key_map = {k.lower(): k for k in keys if k.lower() in cred_seed_low}
     init_rels = _build_relations(out_eps, model.get("creds") or [], cred_key_map, logon_rows, http_analysis, keys,
-                                 label_to_cred=label_to_cred, cmd_ids_links=cmd_ids_links, assessment=assessment)
+                                 label_to_cred=label_to_cred, cmd_ids_links=cmd_ids_links, assessment=assessment,
+                                 windows_analysis=windows_analysis)
     assessment["chains"] = _compute_compromise_chains(
         res, model, init_rels, account_profiles, assessment, keys, cred_key_map=cred_key_map,
     )
     # Rebuild relations with final reconciled assessment tiers so graph link colors match Credentials/Blast-Radius 100%
     relations = _build_relations(out_eps, model.get("creds") or [], cred_key_map, logon_rows, http_analysis, keys,
-                                 label_to_cred=label_to_cred, cmd_ids_links=cmd_ids_links, assessment=assessment)
+                                 label_to_cred=label_to_cred, cmd_ids_links=cmd_ids_links, assessment=assessment,
+                                 windows_analysis=windows_analysis)
 
     kpis = {
         "keys": keys,
@@ -3823,6 +3958,11 @@ def snapshot(res, model, title=None, ed=None):
         "at_risk_count": assessment["summary"]["at_risk_count"],
         "log_leak_count": assessment["summary"]["log_leak_count"],
         "http_matches_count": http_analysis["stats"]["matched_payloads"],
+        "ps_groups_count": windows_analysis["stats"]["ps_groups"],
+        "ps_high_count": windows_analysis["stats"]["ps_high"],
+        "ps_decoded_count": windows_analysis["stats"]["decoded_payloads"],
+        "logon_ps_chains_count": windows_analysis["stats"]["logon_sessions_joined"],
+        "applocker_blocked_count": windows_analysis["stats"]["applocker_blocked"],
         "logons_total": total_logons,
         "logons_ok": ok_logons,
         "logons_fail": max(0, total_logons - ok_logons),
@@ -3838,6 +3978,7 @@ def snapshot(res, model, title=None, ed=None):
         "sources_graph": sources_graph,
         "relations": relations,
         "http_analysis": http_analysis,
+        "windows_analysis": windows_analysis,
         "assessment": {k: v for k, v in assessment.items() if k != "by_ref"},
         "kpis": kpis,
         "how_it_started": inc.how_it_started(ep),

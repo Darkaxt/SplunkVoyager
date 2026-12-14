@@ -506,6 +506,7 @@
     activeTab: "timeline",
     evFilter: { q: "", sev: "all" },
     httpFilter: { q: "", stage: "all", cat: "all" },
+    psFilter: { q: "", sev: "all", mode: "all" },
     credFilter: { q: "", mode: "all" },
     entSubTab: "indicators",
     logonFilter: "",
@@ -3644,6 +3645,9 @@
     if (!snap) return;
     const sigEps = (snap.episodes || []).filter((e) => e.state !== "base" && !e.marked).length;
     const httpCnt = ((snap.http_analysis || {}).stats || {}).matched_payloads || 0;
+    const winSt = (snap.windows_analysis || {}).stats || {};
+    const psCnt = winSt.ps_groups || 0;
+    const psAlert = (winSt.ps_high || 0) > 0 || (winSt.decoded_payloads || 0) > 0 || (winSt.applocker_blocked || 0) > 0;
     const credCnt = (S.creds || []).length;
     const clearCredCnt = (S.creds || []).filter((c) => c.verdict === "in clear" || c.verdict === "clear").length;
     const entCnt = (snap.indicators || []).length + ((snap.logons || {}).rows || []).length;
@@ -3662,6 +3666,7 @@
     setTab("chain", "Attack Chain", sigEps, sigEps > 0);
     setTab("events", "Key Events", evCnt, false);
     setTab("http", "HTTP & Network", httpCnt, httpCnt > 0);
+    setTab("powershell", "PowerShell & Win", psCnt, psAlert);
     setTab("creds", "Credentials", credCnt, clearCredCnt > 0);
     setTab("entities", "Entities", entCnt, false);
   }
@@ -3673,6 +3678,7 @@
     if (S.activeTab === "chain") renderAttackChain(host);
     else if (S.activeTab === "events") renderKeyEvents(host);
     else if (S.activeTab === "http") renderHttpTab(host);
+    else if (S.activeTab === "powershell") renderPowershellTab(host);
     else if (S.activeTab === "creds") renderCredsTab(host);
     else if (S.activeTab === "entities") renderEntitiesTab(host);
   }
@@ -4196,6 +4202,191 @@
     }
     tbl.appendChild(tbody);
     host.appendChild(tbl);
+  }
+
+  function renderPowershellTab(host) {
+    const wa = S.snap.windows_analysis || { stats: {}, powershell_groups: [], logon_chains: [], applocker: [] };
+    const st = wa.stats || {};
+    const groups = wa.powershell_groups || [];
+    const chains = wa.logon_chains || [];
+    const alRows = wa.applocker || [];
+
+    const tb = el("div", { class: "dk-toolbar" },
+      el("input", {
+        type: "search", placeholder: "Filter PowerShell payloads, decoded commands, hosts, accounts, IOCs…",
+        value: S.psFilter.q,
+        oninput: (ev) => { S.psFilter.q = ev.target.value; renderDock(); },
+      }));
+    for (const sv of ["all", "high", "medium", "low", "info"]) {
+      const cnt = sv === "all" ? groups.length : groups.filter((g) => (g.severity || "info") === sv).length;
+      if (sv !== "all" && cnt === 0) continue;
+      tb.appendChild(el("button", {
+        class: "dk-pill" + (S.psFilter.sev === sv ? " on" : ""),
+        text: (sv === "all" ? "All" : sv.toUpperCase()) + " (" + cnt + ")",
+        onclick: () => { S.psFilter.sev = sv; renderDock(); },
+      }));
+    }
+    for (const [m, lbl] of [["all", "All payloads"], ["decoded", "Decoded only"], ["rare", "Rare (≤3×)"], ["remote", "Post-remote logon"]]) {
+      tb.appendChild(el("button", {
+        class: "dk-pill" + (S.psFilter.mode === m ? " on" : ""),
+        text: lbl,
+        onclick: () => { S.psFilter.mode = m; renderDock(); },
+      }));
+    }
+    host.appendChild(tb);
+
+    const metaLine = "Scanned " + fmtNum(st.total_windows_events || 0) + " Windows events · " +
+      fmtNum(st.ps_events || 0) + " PowerShell events collapsed into " + fmtNum(st.ps_groups || 0) + " distinct templates · " +
+      fmtNum(st.decoded_payloads || 0) + " decoded · " +
+      fmtNum(st.logon_sessions_joined || 0) + " LogonId → PS chains (" + fmtNum(st.remote_ps_sessions || 0) + " remote) · " +
+      fmtNum(st.applocker_blocked || 0) + " AppLocker blocked/audit";
+    host.appendChild(el("div", { class: "ins-k", style: { marginBottom: "8px" }, text: metaLine }));
+
+    const q = S.psFilter.q.trim().toLowerCase();
+    const filtered = groups.filter((g) => {
+      if (S.psFilter.sev !== "all" && (g.severity || "info") !== S.psFilter.sev) return false;
+      if (S.psFilter.mode === "decoded" && !(g.decoded && g.decoded.length)) return false;
+      if (S.psFilter.mode === "rare" && !g.rare) return false;
+      if (S.psFilter.mode === "remote" && !g.remote_logon) return false;
+      if (q) {
+        const hay = [
+          g.summary, g.sample_cmd, g.effective_text, g.script_path,
+          ...(g.categories || []), ...(g.hosts || []), ...(g.accounts || []),
+          ...(g.parents || []), ...((g.iocs || {}).urls || []), ...((g.iocs || {}).ips || []),
+          ...((g.iocs || {}).hosts || []), ...(g.applocker_files || []),
+        ].join(" ").toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+
+    if (!filtered.length && !chains.length && !alRows.length) {
+      host.appendChild(el("div", {
+        class: "dk-empty",
+        text: groups.length
+          ? "No PowerShell payloads match the active filter."
+          : "No PowerShell executions, correlated Windows logon chains, or AppLocker script records found in this investigation.",
+      }));
+      return;
+    }
+
+    if (filtered.length) {
+      host.appendChild(el("h4", { class: "dk-subhead", text: "PowerShell Payloads (Grouped by Template · Signal First)" }));
+      const tbl = el("table", { class: "dk-table" },
+        el("thead", null, el("tr", null,
+          el("th", { text: "Sev" }), el("th", { text: "Runs" }), el("th", { text: "Intent & Summary" }),
+          el("th", { text: "Decoded / Effective Payload" }), el("th", { text: "Accounts & Hosts" }),
+          el("th", { text: "Logon & AppLocker Context" }))));
+      const tbody = el("tbody");
+      for (const g of filtered) {
+        const catsWrap = el("div", { class: "ev-chips", style: { marginBottom: "4px" } });
+        for (const c of (g.categories || [])) {
+          catsWrap.appendChild(el("span", { class: "badge b-http", text: c.replace(/_/g, " ") }));
+        }
+        if (g.decoded && g.decoded.length) {
+          catsWrap.appendChild(el("span", { class: "badge b-high", text: "DECODED (" + g.decoded.length + ")" }));
+        }
+        if (g.applocker_blocked) {
+          catsWrap.appendChild(el("span", { class: "badge b-medium", text: "APPLOCKER BLOCK" }));
+        }
+        if (g.remote_logon) {
+          catsWrap.appendChild(el("span", { class: "badge b-src", text: "REMOTE LOGON" }));
+        }
+        const intentCell = el("td", null, catsWrap, el("div", { text: g.summary || "PowerShell execution" }));
+        const payloadBox = el("td", null);
+        if (g.decoded && g.decoded.length) {
+          for (const d of g.decoded) {
+            payloadBox.appendChild(el("div", { class: "ins-k", text: "Decoded (" + (d.encoding || "b64") + "):" }));
+            payloadBox.appendChild(el("div", { class: "code-snip", text: (d.decoded || "").slice(0, 800) }));
+          }
+          const rawDet = el("details", { style: { marginTop: "4px" } },
+            el("summary", { class: "ins-k", text: "Raw command line" }),
+            el("div", { class: "code-snip", text: (g.sample_cmd || "").slice(0, 800) }));
+          payloadBox.appendChild(rawDet);
+        } else {
+          payloadBox.appendChild(el("div", { class: "code-snip", text: (g.effective_text || g.sample_cmd || "").slice(0, 800) }));
+        }
+        const iocList = [...((g.iocs || {}).urls || []), ...((g.iocs || {}).ips || []), ...((g.iocs || {}).hosts || [])];
+        if (iocList.length) {
+          payloadBox.appendChild(el("div", { class: "ins-k", style: { marginTop: "4px" }, text: "IOCs: " + iocList.join(" · ") }));
+        }
+
+        const ctxLines = [];
+        for (const ls of (g.logon_sessions || [])) {
+          ctxLines.push((ls.account || "?") + (ls.src_ip ? " ← " + ls.src_ip : "") +
+            (ls.logon_type_label ? " (" + ls.logon_type_label + ")" : "") +
+            (ls.elevated ? " [Admin]" : ""));
+        }
+        for (const af of (g.applocker_files || [])) {
+          ctxLines.push("AppLocker: " + af);
+        }
+        if ((g.parents || []).length) {
+          ctxLines.push("Parent: " + g.parents.join(", "));
+        }
+        const tr = el("tr", {
+          onclick: () => { if ((g.episodes || [])[0]) selectEpisode(g.episodes[0]); },
+        },
+          el("td", null, el("span", { class: "badge b-" + (g.severity || "low"), text: (g.severity || "info").toUpperCase() })),
+          el("td", { class: "mono", text: String(g.count || 1) + (g.rare ? "× rare" : "×") }),
+          intentCell,
+          payloadBox,
+          el("td", { class: "mono", text: ((g.accounts || []).join(", ") || "—") + "\n" + ((g.hosts || []).join(", ") || "—") }),
+          el("td", { class: "mono", text: ctxLines.join("\n") || "—" }));
+        tbody.appendChild(tr);
+      }
+      tbl.appendChild(tbody);
+      host.appendChild(tbl);
+    }
+
+    if (chains.length) {
+      host.appendChild(el("h4", { class: "dk-subhead", style: { marginTop: "14px" }, text: "Logon → Execution Chains (Joined by LogonId)" }));
+      const ctbl = el("table", { class: "dk-table" },
+        el("thead", null, el("tr", null,
+          el("th", { text: "Sev" }), el("th", { text: "Logon Session" }), el("th", { text: "Origin" }),
+          el("th", { text: "Commands / Scripts Executed in Session" }))));
+      const ctbody = el("tbody");
+      for (const ch of chains) {
+        const execWrap = el("td", null);
+        for (const ex of (ch.executions || [])) {
+          execWrap.appendChild(el("div", {
+            class: "code-snip", style: { marginBottom: "4px" },
+            text: "[" + (ex.severity || "info").toUpperCase() + "] " +
+              (ex.parent ? ex.parent + " → " : "") + (ex.process || "powershell") +
+              (ex.summary ? " · " + ex.summary : "") + "\n" + (ex.effective_text || ex.command || "").slice(0, 400),
+          }));
+        }
+        ctbody.appendChild(el("tr", {
+          onclick: () => { if ((ch.episodes || [])[0]) selectEpisode(ch.episodes[0]); },
+        },
+          el("td", null, el("span", { class: "badge b-" + (ch.max_sev || "low"), text: (ch.max_sev || "info").toUpperCase() })),
+          el("td", { class: "mono", text: (ch.account || "—") + " @ " + (ch.host || "—") + "\nLogonId " + (ch.logon_id || "—") + (ch.elevated ? " · Elevated" : "") }),
+          el("td", { class: "mono", text: (ch.src_ip || "local") + (ch.logon_type_label ? "\n" + ch.logon_type_label : "") + (ch.workstation ? "\n" + ch.workstation : "") }),
+          execWrap));
+      }
+      ctbl.appendChild(ctbody);
+      host.appendChild(ctbl);
+    }
+
+    if (alRows.length) {
+      host.appendChild(el("h4", { class: "dk-subhead", style: { marginTop: "14px" }, text: "AppLocker Script & Blocked Executions" }));
+      const atbl = el("table", { class: "dk-table" },
+        el("thead", null, el("tr", null,
+          el("th", { text: "Verdict" }), el("th", { text: "Policy" }), el("th", { text: "File Path" }),
+          el("th", { text: "Rule" }), el("th", { text: "SHA-256" }), el("th", { text: "Count" }))));
+      const atbody = el("tbody");
+      for (const r of alRows) {
+        const bCls = r.verdict === "blocked" ? "b-high" : (r.verdict === "would_block" ? "b-medium" : "b-low");
+        atbody.appendChild(el("tr", null,
+          el("td", null, el("span", { class: "badge " + bCls, text: (r.verdict || "").toUpperCase() })),
+          el("td", { class: "mono", text: r.policy || "—" }),
+          el("td", { class: "mono", text: r.file_path || "—" }),
+          el("td", { text: r.rule || "—" }),
+          el("td", { class: "mono", text: r.file_hash ? r.file_hash.slice(0, 16) + "…" : "—" }),
+          el("td", { class: "mono", text: String(r.count || 1) })));
+      }
+      atbl.appendChild(atbody);
+      host.appendChild(atbl);
+    }
   }
 
   function inferCredType(c) {

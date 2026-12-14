@@ -13,8 +13,10 @@ _ID = re.compile(r"^\d{1,5}$")
 _CLASSIC = {
     ("Subject", "Account Name"): "subject_account",
     ("Subject", "Account Domain"): "subject_domain",
+    ("Subject", "Logon ID"): "subject_logon_id",
     ("New Logon", "Account Name"): "target_account",
     ("New Logon", "Account Domain"): "target_domain",
+    ("New Logon", "Logon ID"): "target_logon_id",
     ("Account For Which Logon Failed", "Account Name"): "target_account",
     ("Account For Which Logon Failed", "Account Domain"): "target_domain",
     ("Account Information", "Account Name"): "target_account",
@@ -24,9 +26,13 @@ _CLASSIC = {
     (None, "Workstation Name"): "workstation",
     (None, "Source Network Address"): "src_ip",
     (None, "Client Address"): "src_ip",
+    (None, "New Process ID"): "new_process_id",
+    (None, "Creator Process ID"): "process_id",
     (None, "New Process Name"): "process",
     (None, "Creator Process Name"): "parent_process",
     (None, "Process Command Line"): "command_line",
+    (None, "Script Block Text"): "script_block",
+    (None, "Host Application"): "script_block",
     (None, "Service Name"): "service",
     (None, "Ticket Encryption Type"): "ticket_encryption",
     (None, "Object Name"): "object",
@@ -48,31 +54,46 @@ class Windows(Family):
         '<EventID[^>]*>\\d{1,5}<',
         '\\bMicrosoft-Windows-[A-Za-z-]+',
     )
-    version = 3
+    version = 4
     fields = ("event_id", "computer", "channel", "target_account", "target_domain", "subject_account",
-              "subject_domain", "logon_type", "auth_package", "src_ip", "workstation", "process", "parent_process",
-              "command_line", "service", "ticket_encryption", "object")
+              "subject_domain", "subject_logon_id", "target_logon_id", "logon_type", "auth_package",
+              "src_ip", "workstation", "process_id", "new_process_id", "process", "parent_process",
+              "command_line", "script_block", "script_block_id", "file_path", "file_hash", "policy_name",
+              "rule_name", "task_name", "action_name", "service", "ticket_encryption", "object")
     aliases = {
         "event_id": ["eventid", "eventcode", "event_id", "event.code", "winlog.event_id"],
         "computer": ["computer", "computername", "winlog.computer_name"],
         "channel": ["channel", "logname", "winlog.channel"],
         "target_account": ["targetusername", "target_user_name"],
         "target_domain": ["targetdomainname"],
-        "subject_account": ["subjectusername"],
+        "subject_account": ["subjectusername", "usercontext"],
         "subject_domain": ["subjectdomainname"],
+        "subject_logon_id": ["subjectlogonid"],
+        "target_logon_id": ["targetlogonid"],
         "logon_type": ["logontype", "logon_type"],
         "auth_package": ["authenticationpackagename", "authenticationpackage"],
         "src_ip": ["ipaddress", "clientaddress", "sourcenetworkaddress"],
         "workstation": ["workstationname", "workstation"],
-        "process": ["newprocessname", "processname", "image"],
+        "process_id": ["processid", "targetprocessid", "callerprocessid", "clientprocessid"],
+        "new_process_id": ["newprocessid"],
+        "process": ["newprocessname", "processname", "image", "callerimagename"],
         "parent_process": ["parentprocessname", "parentimage"],
         "command_line": ["commandline", "processcommandline"],
+        "script_block": ["scriptblocktext", "payload", "hostapplication"],
+        "script_block_id": ["scriptblockid"],
+        "file_path": ["fullfilepath", "filepath"],
+        "file_hash": ["filehash", "hashes"],
+        "policy_name": ["policyname"],
+        "rule_name": ["rulename"],
+        "task_name": ["taskname"],
+        "action_name": ["actionname"],
         "service": ["servicename"],
         "ticket_encryption": ["ticketencryptiontype"],
         "object": ["objectname", "objectdn", "sharename"],
     }
     text_labels = frozenset({f"{s} / {lab}" for s, lab in _CLASSIC if s} | set(_ANY_SECTION))
-    _CORE = ("computer", "channel", "target_account", "subject_account", "logon_type", "process", "service")
+    _CORE = ("computer", "channel", "target_account", "subject_account", "logon_type", "process",
+             "service", "file_path", "task_name", "script_block")
 
     def text_fields(self, raw, fmt):
         if "\n\t" not in raw:
@@ -120,6 +141,8 @@ class Windows(Family):
                 out.append(("ip", ip, "logged-on-as", "account", target))
         if f.get("process") and f.get("parent_process"):
             out.append(("process", f["parent_process"].lower(), "started", "process", f["process"].lower()))
+        if eid in ("4688", "1") and subject and f.get("process"):
+            out.append(("account", subject, "ran", "process", f["process"].lower()))
         if f.get("service") and target:
             out.append(("account", target, "requested-ticket-for", "service", f["service"]))
         if f.get("object") and subject:

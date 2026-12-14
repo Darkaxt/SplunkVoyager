@@ -219,7 +219,8 @@ def bytes_of(raw):
 
 
 # a host's own command record: its semantic rule tells it, it is no injection into a request
-HOST_COMMAND = {"unix.sudo", "unix.revshell", "unix.tmpexec", "win.webshell"}
+HOST_COMMAND = {"unix.sudo", "unix.revshell", "unix.tmpexec", "win.webshell",
+                "ps.encoded", "ps.cradle", "ps.evasion", "ps.creds", "ps.lateral", "ps.persistence", "ps.discovery"}
 
 
 def scan(raw, sem=None):
@@ -228,7 +229,12 @@ def scan(raw, sem=None):
     raw = str(raw or "")
     alert = ids_alert(raw) if ('"event_type"' in raw or "[**]" in raw) else None
     ids = _match(_text(raw))
-    s = (sem if sem is not None else semantic.read(raw))["rules"]
-    if HOST_COMMAND & set(s) and "web.cmd" in ids:
-        ids.remove("web.cmd")
-    return ids + [r for r in s if r not in ids], alert, bytes_of(raw)
+    sem_res = sem if sem is not None else semantic.read(raw)
+    s = sem_res["rules"]
+    if s and ids:
+        if "web.cmd" in ids and (HOST_COMMAND & set(s)):
+            ids.remove("web.cmd")
+        if "exec.download" in ids and "ps.cradle" in s:
+            ids.remove("exec.download")
+    nb = sem_res["bytes"] if (sem_res["bytes"] is not None and "yte" not in raw and "YTE" not in raw) else bytes_of(raw)
+    return ids + [r for r in s if r not in ids], alert, nb

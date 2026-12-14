@@ -10,6 +10,7 @@ import re
 from collections import namedtuple
 
 from voyager import families
+from voyager.analyzers.anomalies import powershell as _ps
 
 Rule = namedtuple("Rule", "id cat sev title criterion rx")
 
@@ -53,13 +54,16 @@ RULES = (
          "an OCSF Security or Detection Finding (class_uid 2001 or 2004) with severity_id 4 (High) or more", None),
 )
 BY_ID = {r.id: r for r in RULES}
+BY_ID.update(_ps.BY_ID)
 
-KEYWORDS = ("4648", "4672", "4720", "4728", "4732", "4756", "4769", "4698", "7045", "4697", "4688", "eventid",
+KEYWORDS = ("http/", "status", "eventid", "eventcode", "event_id", "4688", "4648", "4672", "4104", "4103",
+            "powershell", "pwsh", "scriptblocktext", "frombase64string", "downloadstring",
+            "4720", "4728", "4732", "4756", "4769", "4698", "7045", "4697",
             "sudo", "/dev/tcp", "/dev/udp", "nc ", "ncat", "netcat", "socat", "mkfifo", "pty.spawn", "/tmp/",
-            "/dev/shm/", "/var/tmp/", "class_uid", "operation", "http/", "status",
-            # vault reads (op=read, "action": "read", secret paths), Sysmon process events, HTTP records without a
+            "/dev/shm/", "/var/tmp/", "class_uid", "operation",
+            # vault reads (op=read, secret paths), Sysmon process events, HTTP records without a
             # request line or a status word (pipe-separated, proxy result codes, JSON responseCode)
-            "op=", "secret", "action", "sysmon", "eventcode", "event_id", "get ", "post ", "put ", "|get|", "|post|",
+            "op=", "secret", "sysmon", "get ", "post ", "put ", "|get|", "|post|",
             "responsecode", "tcp_", "sc-status", "\"code\"")
 _REV = re.compile(r"/dev/(?:tcp|udp)/[\w.:-]+/\d+|\b(?:nc|ncat|netcat)\b[^\n;|&]*\s-[ce]\s"
                   r"|\bmkfifo\b.*\|\s*(?:nc|ncat|netcat)\b|\bsocat\b[^\n]*\bexec:|\bpty\.spawn\(", re.I)
@@ -93,6 +97,17 @@ def _windows(got, ids):
     if (eid == "4688" or (eid == "1" and "sysmon" in str(got.get("channel") or "").lower())) \
             and _base(got.get("parent_process")) in WEB_PROCESSES and _base(got.get("process")) in SHELLS:
         ids.append("win.webshell")
+    if got.get("command_line") or got.get("script_block") or _base(got.get("process")) in ("powershell", "pwsh", "powershell_ise"):
+        ps_ids, _ = _ps.scan(
+            "",
+            process=str(got.get("process") or ""),
+            parent_process=str(got.get("parent_process") or ""),
+            command_line=str(got.get("command_line") or ""),
+            script_block=str(got.get("script_block") or ""),
+        )
+        for pid in ps_ids:
+            if pid not in ids:
+                ids.append(pid)
 
 
 def _commands(got):
