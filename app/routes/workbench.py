@@ -586,12 +586,12 @@ def api_workspace_report(slug):
     return jsonify({"html": body, "css": incident.CSS, "creds": workspace.read_creds(ed)})
 
 
-@workbench_bp.route("/api/inv/<slug>/workspace/export")
+@workbench_bp.route("/api/inv/<slug>/workspace/export", methods=["GET", "POST"])
 def api_workspace_export(slug):
     """Spec R12: the interactive workspace as one self-contained offline HTML file (?what=workbook: Excel;
-    ?what=pdf: printable PDF-ready executive incident report)."""
+    ?what=pdf / ?what=print: printable executive HTML preview; ?what=pdf-file: direct binary .pdf download)."""
     from voyager.analyzers import incident
-    from voyager.analyzers.incident import workspace
+    from voyager.analyzers.incident import pdf_binary, workspace
     try:
         d = wb.inv_dir(slug)
     except (FileNotFoundError, ValueError):
@@ -609,6 +609,27 @@ def api_workspace_export(slug):
     name = (wb.get_investigation_meta(slug) or {}).get("name") or slug
     marked = [e["id"] for e in snap["episodes"] if e.get("marked")]
     creds = workspace.read_creds(ed)
+    if what == "pdf-file":
+        payload = (request.get_json(silent=True) or {}) if request.method == "POST" else {}
+        positions = payload.get("positions") if isinstance(payload.get("positions"), dict) else None
+        options = {
+            "show_raw": bool(payload.get("show_raw", True)),
+            "mask_creds": bool(payload.get("mask_creds", False)),
+            "include_base": bool(payload.get("include_base", False)),
+        }
+        pdf_bytes, engine = pdf_binary.generate_pdf_report(
+            name, snap, creds=creds, marked=marked, slug=slug,
+            report_version=incident.REPORT_VERSION, positions=positions, options=options,
+        )
+        return Response(
+            pdf_bytes,
+            mimetype="application/pdf",
+            headers={
+                "Content-Disposition": f'attachment; filename="{slug}-executive-report.pdf"',
+                "X-Voyager-PDF-Engine": engine,
+                "Cache-Control": "no-store",
+            },
+        )
     if what in ("pdf", "print"):
         page = incident.print_report_page(name, body, marked, snap=snap, creds=creds, slug=slug)
         return Response(page, mimetype="text/html")

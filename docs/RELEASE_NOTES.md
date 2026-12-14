@@ -1,5 +1,16 @@
 # Release notes
 
+## Release 18.28 (2026-12-14): Direct Binary PDF Report Generation & Download (No Browser Print Dialog)
+
+- **Server-Side Binary PDF Generator (`voyager/analyzers/incident/pdf_binary.py`):**
+  - Replaced reliance on the flaky interactive browser Print Preview dialog (`window.print()`) with direct server-side `.pdf` generation.
+  - **Primary engine:** Silently invokes installed system Chromium/Edge (`msedge.exe` / `chrome.exe` with `CREATE_NO_WINDOW`, isolated temp profile, `--headless --print-to-pdf --no-pdf-header-footer`) to render the full HTML/SVG/CSS Executive Report (Cover, Index, Executive Cards, synced Vector SVG Graph, Multi-Lane Timeline, Spike Charts, Attack Chain, Credentials, Logons, Key Events, HTTP & Scope) directly to a crisp native `.pdf`.
+  - **Automatic zero-dependency fallback:** Built-in pure-Python PDF 1.4 generator (`zlib` + standard Helvetica/Courier fonts) automatically takes over if no Chromium/Edge binary is found or headless printing is restricted, guaranteeing PDF generation never fails.
+- **Direct Download Endpoint & Workspace Layout Sync (`app/routes/workbench.py`, `pdf_report.py`, `workspace.html`, `workspace.js`):**
+  - Added `GET` & `POST /api/inv/<slug>/workspace/export?what=pdf-file` returning `application/pdf` with `Content-Disposition: attachment; filename="<slug>-executive-report.pdf"`.
+  - Rewired the **`PDF Report`** button in the Workspace toolbar to POST the user's exact live canvas node coordinates (`positions`) and baseline toggle (`S.showBase`) directly to `?what=pdf-file`, display `"Generating PDF…"` feedback, and immediately offer the browser Save/Download dialog for the finished `.pdf` file.
+  - Kept `?what=pdf` / `?what=print` available as an HTML preview and added a **`Download .PDF`** button directly on its toolbar as well.
+
 ## Release 18.27 (2026-12-13): Password Quality (`Word+Digits`) Assessment & Clean Sanitized Investigation Reporting
 
 - **Password Quality & `<word><digits>` Assessment (`voyager/analyzers/incident/creds.py`, `workspace.py`, `workspace.js`, `pdf_report.py`):**

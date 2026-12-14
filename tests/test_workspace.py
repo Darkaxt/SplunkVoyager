@@ -1161,6 +1161,52 @@ class RouteTest(unittest.TestCase):
         self.assertIn("Word+Digits", page)
         self.assertIn("Strong", page)
 
+    def test_direct_binary_pdf_download_and_pure_python_fallback(self):
+        """Release 18.28: ?what=pdf-file (GET & POST with live graph positions) directly returns a valid
+        binary application/pdf attachment, and the zero-dependency pure-Python fallback produces a valid
+        multi-page PDF respecting mask_creds and Y2/L2 credential isolation."""
+        from voyager.analyzers.incident import pdf_binary
+
+        # 1. Pure-Python fallback produces valid %PDF-1.4 with %%EOF and respects mask_creds
+        got = self.client().get("/api/inv/case/workspace").get_json()
+        creds = [{"ref": "K1", "cred_type": "Password", "quality_label": "Strong", "tier_label": "Likely Compromise",
+                  "account": "alice", "value": SECRET, "verdict": "in clear", "hosts": ["web-01"]}]
+        raw_pdf, eng = pdf_binary.generate_pdf_report("Binary Test", got, creds=creds, marked=[], allow_browser=False)
+        self.assertEqual(eng, "pure-python")
+        self.assertTrue(raw_pdf.startswith(b"%PDF-1.4"))
+        self.assertIn(b"%%EOF", raw_pdf[-64:])
+        self.assertGreater(len(raw_pdf), 1000)
+
+        masked_pdf, _ = pdf_binary.generate_pdf_report(
+            "Masked Test", got, creds=creds, marked=[], options={"mask_creds": True}, allow_browser=False,
+        )
+        self.assertTrue(masked_pdf.startswith(b"%PDF-1.4"))
+        # Decompress streams to confirm secret is completely absent when mask_creds=True
+        import re as _re, zlib as _zlib
+        streams = b"\n".join(
+            _zlib.decompress(m.group(1))
+            for m in _re.finditer(rb"stream\n(.*?)\nendstream", masked_pdf, _re.S)
+        )
+        self.assertNotIn(SECRET.encode("latin-1"), streams)
+        self.assertIn(b"REDACTED - K1", streams)
+
+        # 2. HTTP endpoint POST & GET ?what=pdf-file returns application/pdf attachment directly
+        r_post = self.client().post(
+            "/api/inv/case/workspace/export?what=pdf-file",
+            json={"positions": {"key:203.0.113.9": {"x": 120.5, "y": -45.0}}, "include_base": False, "show_raw": True},
+        )
+        self.assertEqual(r_post.status_code, 200)
+        self.assertEqual(r_post.mimetype, "application/pdf")
+        self.assertIn("attachment", r_post.headers.get("Content-Disposition", ""))
+        self.assertIn("case-executive-report.pdf", r_post.headers.get("Content-Disposition", ""))
+        self.assertTrue(r_post.data.startswith(b"%PDF-"))
+        self.assertIn(b"%%EOF", r_post.data[-128:])
+
+        r_get = self.client().get("/api/inv/case/workspace/export?what=pdf-file")
+        self.assertEqual(r_get.status_code, 200)
+        self.assertEqual(r_get.mimetype, "application/pdf")
+        self.assertTrue(r_get.data.startswith(b"%PDF-"))
+
     def test_the_export_is_one_self_contained_report_with_the_marks(self):
         """R12: one HTML file holding the interactive Maltego workspace, timeline, focused report and marks,
         nothing fetched: it opens offline and never uses unsafe HTML sinks."""

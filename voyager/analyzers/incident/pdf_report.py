@@ -330,7 +330,7 @@ def _compact_components_py(nodes, edges, pos, gap=64.0):
     return out
 
 
-def _build_pdf_graph_data(snap, scrub):
+def _build_pdf_graph_data(snap, scrub, positions=None):
     """Build the exact same graph nodes & edges as `workspace.js:buildGraph()` (with identical node IDs so
     saved `voyager-ws-pos-v3-<slug>` coordinates match 1-to-1), scrubbing clear secrets and NEVER emitting
     any K## placeholder nodes or labels."""
@@ -449,6 +449,30 @@ def _build_pdf_graph_data(snap, scrub):
     keep_ids = {n["id"] for n in keep_list}
     edges = [e for e in edges if e["from"] in keep_ids and e["to"] in keep_ids][:80]
     py_pos = _layout_force_py(keep_list, edges)
+    if isinstance(positions, dict) and positions:
+        matched = {}
+        for n in keep_list:
+            p = positions.get(n["id"])
+            if isinstance(p, dict):
+                try:
+                    x, y = float(p.get("x")), float(p.get("y"))
+                    if math.isfinite(x) and math.isfinite(y):
+                        matched[n["id"]] = (x, y)
+                except (TypeError, ValueError):
+                    pass
+        if len(matched) >= max(1, len(keep_list) // 2):
+            cx0 = sum(p[0] for p in matched.values()) / len(matched)
+            cy0 = sum(p[1] for p in matched.values()) / len(matched)
+            miss = 0
+            merged = {}
+            for n in keep_list:
+                if n["id"] in matched:
+                    merged[n["id"]] = matched[n["id"]]
+                else:
+                    ang = miss * 1.1
+                    merged[n["id"]] = (cx0 + 120.0 * math.cos(ang), cy0 + 120.0 * math.sin(ang))
+                    miss += 1
+            py_pos = _compact_components_py(keep_list, edges, merged, gap=62.0)
     for n in keep_list:
         px, py = py_pos.get(n["id"], (0.0, 0.0))
         n["x"], n["y"] = round(px, 1), round(py, 1)
@@ -1307,7 +1331,7 @@ def _sec_forest_to_trees(snap, marked_set, scrub, graph_data):
     return "\n".join(out), len(spikes)
 
 
-def _sec_attack_chain(snap, marked_set, scrub):
+def _sec_attack_chain(snap, marked_set, scrub, include_base=False):
     eps = snap.get("episodes") or []
     sig_all = [e for e in eps if e.get("state") != "base" and e.get("id") not in marked_set]
     sig = [e for e in sig_all if _is_explainable_change(e)]
@@ -1347,7 +1371,7 @@ def _sec_attack_chain(snap, marked_set, scrub):
                 + '</div>'
             )
     if base:
-        out.append(f'<div class="pdf-baseline-wrap" id="pdf-baseline-wrap" hidden>'
+        out.append(f'<div class="pdf-baseline-wrap" id="pdf-baseline-wrap"{"" if include_base else " hidden"}>'
                    f'<h3>Baseline, Analyst-Marked &amp; Low-Context Drift Episodes ({len(base)})</h3>')
         for ep in base:
             out.append(
@@ -1373,7 +1397,7 @@ def _cred_priority_group(c):
     return "other"
 
 
-def _sec_credentials(creds, snap=None):
+def _sec_credentials(creds, snap=None, mask_creds=False):
     """Section 4: ALWAYS uses exact `<h2>Credentials found</h2>` heading and groups by priority:
       4.1 Clear-Text Passwords (highest risk)
       4.2 API Keys, Session Tokens, JWTs & Private Keys
@@ -1428,7 +1452,8 @@ def _sec_credentials(creds, snap=None):
                 + (f'<div class="pdf-assess-sub">{_e(a_vec)}</div>' if a_vec else "")
                 + (f'<div class="pdf-assess-sub">{_e(a_reason)}</div>' if a_reason else "")
             )
-            val_html = (f'<code class="cred-secret" data-ref="{_e(c.get("ref"))}">{_e(c.get("value"))}</code>'
+            shown_val = (f'[REDACTED — {c.get("ref") or "secret"}]' if (mask_creds and is_clear) else c.get("value"))
+            val_html = (f'<code class="cred-secret" data-ref="{_e(c.get("ref"))}">{_e(shown_val)}</code>'
                         if is_clear else f'<code class="pdf-code">{_e(c.get("value") or "—")}</code>')
             where = " · ".join(x for x in [
                 ", ".join(c.get("hosts") or []),
@@ -1964,6 +1989,48 @@ PDF_JS = """(function(){
   try { meta = JSON.parse(document.getElementById('pdf-meta').textContent || '{}'); } catch (e) {}
   var btn = document.getElementById('ws-do-print');
   if (btn) btn.addEventListener('click', function(){ window.print(); });
+  var dlBtn = document.getElementById('ws-download-pdf');
+  if (dlBtn && meta.slug) {
+    dlBtn.addEventListener('click', function(){
+      if (dlBtn.disabled) return;
+      var origTxt = dlBtn.textContent;
+      dlBtn.disabled = true;
+      dlBtn.textContent = 'Generating PDF…';
+      var savedPos = null;
+      try {
+        var rawPos = localStorage.getItem('voyager-ws-pos-v3-' + meta.slug);
+        if (rawPos) savedPos = JSON.parse(rawPos);
+      } catch (e) {}
+      var payload = {
+        positions: savedPos || {},
+        show_raw: rawChk ? Boolean(rawChk.checked) : true,
+        mask_creds: maskChk ? Boolean(maskChk.checked) : false,
+        include_base: baseChk ? Boolean(baseChk.checked) : false
+      };
+      fetch('/api/inv/' + encodeURIComponent(meta.slug) + '/workspace/export?what=pdf-file', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      }).then(function(r){
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+        return r.blob();
+      }).then(function(blob){
+        var url = URL.createObjectURL(blob);
+        var a = document.createElement('a');
+        a.href = url;
+        a.download = meta.slug + '-executive-report.pdf';
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(function(){ URL.revokeObjectURL(url); }, 30000);
+      }).catch(function(err){
+        alert('Direct PDF download failed: ' + (err && err.message ? err.message : err));
+      }).finally(function(){
+        dlBtn.disabled = false;
+        dlBtn.textContent = origTxt;
+      });
+    });
+  }
 
   var baseChk = document.getElementById('pdf-chk-base');
   var baseWrap = document.getElementById('pdf-baseline-wrap');
@@ -2385,31 +2452,36 @@ PDF_JS = """(function(){
 })();"""
 
 
-def render_pdf_report(title, snap, creds=None, marked=None, slug="", report_version=33):
+def render_pdf_report(title, snap, creds=None, marked=None, slug="", report_version=33, positions=None, options=None):
     """Build the complete Workspace-powered printable PDF report HTML with Cover, Index,
     per-section page breaks, hyperlinked uncollapsed E## references, and full command/raw detail."""
     marked_list = list(marked or [])
     marked_set = set(marked_list)
     scrub = _make_scrubber(creds)
+    opts = options or {}
+    show_raw = bool(opts.get("show_raw", True))
+    mask_creds = bool(opts.get("mask_creds", False))
+    include_base = bool(opts.get("include_base", False))
 
     bar = (
         '<div class="ws-print-bar">'
         f'<span><strong>SplunkVoyager Executive &amp; Technical Report</strong> · {_e(title)}</span>'
         '<div class="ws-print-ctrls">'
         '<button type="button" id="pdf-toggle-shot" class="sec" hidden>Graph: Vector SVG</button>'
-        '<label><input type="checkbox" id="pdf-chk-raw" checked> Raw excerpts</label>'
-        '<label><input type="checkbox" id="pdf-chk-mask"> Redact clear creds</label>'
-        '<label><input type="checkbox" id="pdf-chk-base"> Include baseline</label>'
-        '<button type="button" id="ws-do-print">Print / Save as PDF</button>'
+        f'<label><input type="checkbox" id="pdf-chk-raw"{" checked" if show_raw else ""}> Raw excerpts</label>'
+        f'<label><input type="checkbox" id="pdf-chk-mask"{" checked" if mask_creds else ""}> Redact clear creds</label>'
+        f'<label><input type="checkbox" id="pdf-chk-base"{" checked" if include_base else ""}> Include baseline</label>'
+        '<button type="button" id="ws-download-pdf">Download .PDF</button>'
+        '<button type="button" id="ws-do-print" class="sec">Browser Print</button>'
         '</div></div>'
     )
 
-    graph_data = _build_pdf_graph_data(snap, scrub)
+    graph_data = _build_pdf_graph_data(snap, scrub, positions=positions)
     sec_cover = _sec_cover(title, snap, marked_list, scrub)
     sec_exec = _sec_executive(snap, scrub)
     sec_forest, n_spikes = _sec_forest_to_trees(snap, marked_set, scrub, graph_data)
-    sec_chain, n_sig, n_base = _sec_attack_chain(snap, marked_set, scrub)
-    sec_creds, (n_pw, n_tok, n_oth) = _sec_credentials(creds, snap=snap)
+    sec_chain, n_sig, n_base = _sec_attack_chain(snap, marked_set, scrub, include_base=include_base)
+    sec_creds, (n_pw, n_tok, n_oth) = _sec_credentials(creds, snap=snap, mask_creds=mask_creds)
     sec_logons, n_accts = _sec_logons_and_activity(snap)
     sec_events, n_events = _sec_key_events(snap, marked_set)
     sec_http, n_http = _sec_http_network(snap)
@@ -2471,7 +2543,7 @@ def render_pdf_report(title, snap, creds=None, marked=None, slug="", report_vers
         f'<meta name="voyager-report" content="{int(report_version)}">',
         f"<title>{_e(title)} · Executive PDF Report</title>",
         f"<style>{PDF_CSS}</style>",
-        "</head><body>",
+        f'</head><body{"" if show_raw else " class=\"hide-raw\""}>',
         bar,
         '<main class="pdf-page">',
         "\n".join(s for s in sections if s),

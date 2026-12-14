@@ -5253,18 +5253,56 @@
       const base = "/api/inv/" + encodeURIComponent(SLUG) + "/workspace/export";
       const pdf = $("#ws-export-pdf");
       if (pdf) {
-        pdf.href = base + "?what=pdf";
-        pdf.addEventListener("click", () => {
+        const pdfUrl = base + "?what=pdf-file";
+        const pdfFile = SLUG + "-executive-report.pdf";
+        pdf.href = pdfUrl;
+        pdf.setAttribute("download", pdfFile);
+        pdf.addEventListener("click", async (ev) => {
+          ev.preventDefault();
+          if (pdf.dataset.busy === "1") return;
+          pdf.dataset.busy = "1";
+          const origTxt = pdf.textContent;
+          pdf.textContent = "Generating PDF…";
+          pdf.classList.add("is-busy");
+          const st = $("#ws-status");
+          if (st) st.textContent = "Generating PDF report…";
           try {
-            // Persist exact current node layout so the PDF Vector SVG reproduces the exact web graph arrangement
             savePositions();
-            const cv = $("#ws-graph");
-            if (cv && cv.width && cv.height) {
-              localStorage.setItem("voyager-pdf-snap-" + SLUG, JSON.stringify({
-                at: Date.now(), img: cv.toDataURL("image/png"),
-              }));
+            const positions = {};
+            for (const n of (S.nodes || [])) {
+              if (n && n.id && Number.isFinite(n.x) && Number.isFinite(n.y)) {
+                positions[n.id] = { x: Math.round(n.x * 10) / 10, y: Math.round(n.y * 10) / 10 };
+              }
             }
-          } catch (_) { /* ignore storage quota / tainted canvas errors */ }
+            const r = await fetch(pdfUrl, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                positions,
+                include_base: Boolean(S.showBase),
+                show_raw: true,
+                mask_creds: false,
+              }),
+            });
+            if (!r.ok) throw new Error("HTTP " + r.status);
+            const blob = await r.blob();
+            const eng = r.headers.get("X-Voyager-PDF-Engine") || "pdf";
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement("a");
+            a.href = url;
+            a.download = pdfFile;
+            document.body.appendChild(a);
+            a.click();
+            a.remove();
+            setTimeout(() => URL.revokeObjectURL(url), 30000);
+            if (st) st.textContent = "PDF ready (" + Math.max(1, Math.round(blob.size / 1024)) + " KB · " + eng + ")";
+          } catch (err) {
+            if (st) st.textContent = "PDF export failed: " + (err && err.message ? err.message : err);
+          } finally {
+            delete pdf.dataset.busy;
+            pdf.textContent = origTxt;
+            pdf.classList.remove("is-busy");
+          }
         });
       }
       const exp = $("#ws-export"); if (exp) exp.href = base;
