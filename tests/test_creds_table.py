@@ -457,6 +457,47 @@ class SelfUpdatingReportTest(unittest.TestCase):
         self.assertEqual((seeds["203.0.113.9"]["events"], seeds["203.0.113.9"]["sources"]), (150, 2))
         self.assertEqual((seeds["198.51.100.77"]["events"], seeds["198.51.100.77"]["sources"]), (40, 1))
 
+    def test_legacy_stage1_and_pt_fallback_and_reset_range_all_mapped(self):
+        import sqlite3
+        from voyager import mapper_store
+        ed = self.d / "entities"
+        (ed / "case.json").write_text(json.dumps({"seeds": [
+            {"value": "203.0.113.10", "slug": "01_legacy", "earliest": "2026-01-01", "latest": "now", "done": True},
+            {"value": "198.51.100.20", "group": "g01_pt", "gi": 0, "earliest": "2026-01-01", "latest": "now", "done": True},
+        ]}))
+        # Pre-4.3 legacy stage-1 JSONL part file (not in mapper.db s1 yet)
+        s1_dir = ed / "seeds" / "01_legacy" / "stage1"
+        s1_dir.mkdir(parents=True)
+        (s1_dir / "part-0001.jsonl").write_text(
+            json.dumps({"_time": "2026-02-01T10:00:00Z", "index": "web", "sourcetype": "access", "count": "25"}) + "\n" +
+            json.dumps({"_time": "2026-02-01T11:00:00Z", "index": "os", "sourcetype": "auth", "count": "15"}) + "\n",
+            encoding="utf-8",
+        )
+        # Seed 2 has only raw pulls in mapper.db pt (s1 empty)
+        con = sqlite3.connect(ed / "mapper.db")
+        con.executescript(mapper_store.SCHEMA)
+        con.execute("INSERT INTO pt VALUES (?,?,?,?,?)", ("groups/g01_pt/raw/web__access", "0", 88, 1000.0, 2000.0))
+        con.commit()
+        con.close()
+        seeds = {s["value"]: s for s in self.wb.get_investigation("case")["entities"]["seeds"]}
+        self.assertEqual((seeds["203.0.113.10"]["events"], seeds["203.0.113.10"]["sources"]), (40, 2))
+        self.assertEqual((seeds["198.51.100.20"]["events"], seeds["198.51.100.20"]["sources"]), (88, 1))
+        # ingest_legacy also populates s1 idempotently without modifying the legacy file
+        self.assertEqual(mapper_store.ingest_legacy(ed), 1)
+        self.assertEqual(mapper_store.ingest_legacy(ed), 0)
+        con = sqlite3.connect(ed / "mapper.db")
+        try:
+            total = con.execute("SELECT sum(n) FROM s1 WHERE run = 'seeds/01_legacy/stage1' AND col = 'count'").fetchone()[0]
+        finally:
+            con.close()
+        self.assertEqual(total, 40)
+        # reset_range with empty values targets all currently mapped seeds; unchanged range returns None
+        imp = self.wb.impact("case", "reset_range", values=[], earliest="2026-10-15", latest="2026-11-20")
+        self.assertIsNotNone(imp)
+        self.assertEqual(len(imp["lines"]), 2)
+        self.assertIsNone(self.wb.impact("case", "reset_range", values=["203.0.113.10"],
+                                         earliest="2026-01-01", latest="now"))
+
     def test_concurrent_refresh_report_never_starts_two_incident_reports(self):
         """Issue #1 (#7658863179): concurrent page loads / startup refresher never spawn two Incident report jobs."""
         import threading

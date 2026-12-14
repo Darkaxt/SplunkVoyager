@@ -407,38 +407,88 @@ def _searches(d, jid):
     return n
 
 
+_legacy_s1_cache = {}
+
+
+def _legacy_stage1_counts(stage_dir, col):
+    """Cached (events, sources) from pre-4.3 stage-1 part files (JSONL or CSV), else None."""
+    from voyager import exportfiles, pivot_graph as pg
+    stage_dir = Path(stage_dir)
+    if not stage_dir.is_dir():
+        return None
+    parts = exportfiles.parts(stage_dir, "jsonl") or exportfiles.parts(stage_dir, "csv")
+    if not parts:
+        return None
+    sig = tuple((p.key, p.size) for p in parts)
+    key = (str(stage_dir), col)
+    hit = _legacy_s1_cache.get(key)
+    if hit and hit[0] == sig:
+        return hit[1]
+    nodes = pg.stage1_nodes(stage_dir, col)
+    res = (sum(int(d.get("count") or 0) for d in nodes.values()), len(nodes))
+    if len(_legacy_s1_cache) > 512:
+        _legacy_s1_cache.clear()
+    _legacy_s1_cache[key] = (sig, res)
+    return res
+
+
 def _seed_stats(ed, seeds):
-    """{seed_value: (events, sources)} from mapper.db's stage-1 table in one read-only query."""
+    """{seed_value: (events, sources)} from mapper.db's stage-1 table, falling back to pre-4.3 legacy
+    stage-1 part files and mapper.db's raw-pull table (pt) so pre-overhaul investigations show real counts."""
     import sqlite3
-    db = Path(ed) / "mapper.db"
-    if not seeds or not db.is_file():
+    ed = Path(ed)
+    if not seeds:
         return {}
     by_key = {}
+    seed_meta = {}
     for s in seeds:
         v = s.get("value")
         if not v:
             continue
         if s.get("group") and s.get("gi") is not None:
-            by_key[(f"groups/{s['group']}/stage1", f"s{s['gi']}")] = v
+            run, col = f"groups/{s['group']}/stage1", f"s{s['gi']}"
+            by_key[(run, col)] = v
+            seed_meta[v] = (ed / "groups" / s["group"] / "stage1", col, f"groups/{s['group']}/raw/", str(s["gi"]))
         elif s.get("slug"):
-            by_key[(f"seeds/{s['slug']}/stage1", "count")] = v
+            run, col = f"seeds/{s['slug']}/stage1", "count"
+            by_key[(run, col)] = v
+            seed_meta[v] = (ed / "seeds" / s["slug"] / "stage1", col, f"seeds/{s['slug']}/raw/", "")
     if not by_key:
         return {}
     out = {}
-    try:
-        con = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True)
+    db = ed / "mapper.db"
+    pt_rows = None
+    if db.is_file():
         try:
-            if not con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='s1'").fetchone():
-                return {}
-            for run, col, evs, srcs in con.execute(
-                    "SELECT run, col, sum(n), count(DISTINCT idx || char(0) || st) FROM s1 GROUP BY run, col"):
-                v = by_key.get((run, col))
-                if v is not None:
-                    out[v] = (int(evs or 0), int(srcs or 0))
-        finally:
-            con.close()
-    except sqlite3.Error:
-        return {}
+            con = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True)
+            try:
+                tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                if "s1" in tables:
+                    for run, col, evs, srcs in con.execute(
+                            "SELECT run, col, sum(n), count(DISTINCT idx || char(0) || st) FROM s1 GROUP BY run, col"):
+                        v = by_key.get((str(run).replace("\\", "/"), col))
+                        if v is not None:
+                            out[v] = (int(evs or 0), int(srcs or 0))
+                if any(v not in out for v in seed_meta) and "pt" in tables:
+                    pt_rows = [(str(run).replace("\\", "/"), str(tag or ""), int(nev or 0))
+                               for run, tag, nev in con.execute("SELECT run, tag, nev FROM pt")]
+            finally:
+                con.close()
+        except sqlite3.Error:
+            pass
+    # Fallback 1: pre-4.3 legacy stage-1 part files (JSONL/CSV/zip)
+    for v, (stage_dir, col, _, _) in seed_meta.items():
+        if v not in out:
+            got = _legacy_stage1_counts(stage_dir, col)
+            if got is not None and got[0] > 0:
+                out[v] = got
+    # Fallback 2: mapper.db raw-pull table (pt) if stage-1 rows and legacy stage-1 files are absent
+    if pt_rows:
+        for v, (_, _, raw_prefix, want_tag) in seed_meta.items():
+            if v not in out:
+                matched = [nev for run, tag, nev in pt_rows if run.startswith(raw_prefix) and tag == want_tag and nev > 0]
+                if matched:
+                    out[v] = (sum(matched), len(matched))
     return out
 
 
@@ -604,8 +654,10 @@ def impact(slug, action, jid=None, values=None, earliest=None, latest=None):
     if action == "reset_range":
         earliest, latest = earliest or inv.get("earliest"), latest or inv.get("latest") or "now"
         ed = d / "entities"
-        seeds = {s["value"]: s for s in _read(ed / "case.json", {"seeds": []}).get("seeds", [])}
-        hit = [seeds[v] for v in values or [] if v in seeds and (seeds[v].get("earliest"), seeds[v].get("latest")) != (earliest, latest)]
+        case_seeds = _read(ed / "case.json", {"seeds": []}).get("seeds", [])
+        seeds = {s["value"]: s for s in case_seeds if s.get("value")}
+        targets = [v for v in (values or []) if v] or list(seeds)
+        hit = [seeds[v] for v in targets if v in seeds and (seeds[v].get("earliest"), seeds[v].get("latest")) != (earliest, latest)]
         if not hit:
             return None
         lines = []
@@ -1187,6 +1239,9 @@ def start_entities(slug, values, earliest=None, latest=None, include="", max_eve
     values = [v.strip() for v in (values or ()) if v and v.strip()]
     ed = d / "entities"
     ed.mkdir(parents=True, exist_ok=True)
+    if not values and reset_range:
+        values = [s["value"].strip() for s in _read(ed / "case.json", {"seeds": []}).get("seeds", [])
+                  if isinstance(s, dict) and (s.get("value") or "").strip()]
     inc = _incomplete_seeds(ed) if (include_incomplete or not values) else []
     if not values and not inc:
         raise ValueError("no values to map")

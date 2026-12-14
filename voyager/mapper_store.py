@@ -477,8 +477,13 @@ def raw_folders(cdir):
     return sorted(p for sub in ("seeds", "groups") for p in (cdir / sub).glob("*/raw/*") if p.is_dir())
 
 
+def stage1_folders(cdir):
+    cdir = Path(cdir)
+    return sorted(p for sub in ("seeds", "groups") for p in (cdir / sub).glob("*/stage1") if p.is_dir())
+
+
 def has_pulls(cdir):
-    return path(cdir).is_file() or bool(raw_folders(cdir))
+    return path(cdir).is_file() or bool(raw_folders(cdir)) or bool(stage1_folders(cdir))
 
 
 def _part_rows(folder):
@@ -501,7 +506,7 @@ def ingest_legacy(cdir, log=None):
     cdir = Path(cdir)
     todo = [f for f in raw_folders(cdir) if legacy_parts(f)]
     if not todo:
-        return 0
+        return _ingest_legacy_stage1(cdir, log=log)
     case = pg.case_load(cdir) if (cdir / "case.json").is_file() else {"seeds": []}
     n = 0
     for at, f in enumerate(todo):
@@ -531,6 +536,55 @@ def ingest_legacy(cdir, log=None):
                             sink.begin(w)
                     if w is None:
                         continue                  # committed by a read that stopped later
+                    batch.append(r)
+                    if len(batch) >= 5000:
+                        sink.rows(batch)
+                        rec, batch = rec + len(batch), []
+                if w is not None:
+                    sink.rows(batch)
+                    sink.commit(w, rec + len(batch))
+                w = {"n": 0, "earliest": None, "latest": None}
+                sink.begin(w)
+                sink.commit(w, 0)
+            except BaseException:
+                if w is not None:
+                    sink.abort(w)
+                raise
+            n += 1
+        finally:
+            sink.close()
+    n += _ingest_legacy_stage1(cdir, log=log)
+    return n
+
+
+def _ingest_legacy_stage1(cdir, log=None):
+    """Populate s1 in mapper.db from pre-4.3 stage1 part files (JSONL or CSV) once, leaving legacy files untouched."""
+    cdir = Path(cdir)
+    todo = [f for f in stage1_folders(cdir) if legacy_parts(f)]
+    if not todo:
+        return 0
+    n = 0
+    for f in todo:
+        sink = Stage1Sink(cdir, f)
+        try:
+            if sink.done(0):
+                continue
+            if log:
+                log(f"Reading the earlier version's stage-1 counts {sink.run}")
+            fmt = "jsonl" if exportfiles.parts(f, "jsonl") else "csv"
+            w, rec, batch, k = None, 0, [], 0
+            try:
+                for i, r in enumerate(pg.read_parts(f, fmt)):
+                    if i % LEGACY_CHUNK == 0:
+                        if w is not None:
+                            sink.rows(batch)
+                            sink.commit(w, rec + len(batch))
+                        k, w, rec, batch = k + 1, None, 0, []
+                        if not sink.done(-k):
+                            w = {"n": -k, "earliest": None, "latest": None}
+                            sink.begin(w)
+                    if w is None:
+                        continue
                     batch.append(r)
                     if len(batch) >= 5000:
                         sink.rows(batch)
