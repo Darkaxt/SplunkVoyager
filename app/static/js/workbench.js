@@ -370,6 +370,18 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
     $('#em-clear').onclick = () => unmap(null, $('#em-clear'));
     const sugSelected = new Set();
     let sugItems = [];
+    let sugOpen = false;       // collapsed by default
+    let sugQuery = '';
+    let sugType = 'all';
+    function sugFiltered() {
+      const q = sugQuery.trim().toLowerCase();
+      return sugItems.filter(s => {
+        if (sugType !== 'all' && s.kind !== sugType) return false;
+        if (!q) return true;
+        const hay = `${s.value || ''} ${s.meta || ''} ${s.kind_label || s.kind || ''} ${(s.sources || []).join(' ')}`.toLowerCase();
+        return hay.includes(q);
+      });
+    }
     $('#em-state').addEventListener('click', e => {
       const r = e.target.closest('[data-resume-inc]');
       if (r) { mapValues([], r); return; }
@@ -378,29 +390,32 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
     });
     const sugHost = $('#em-suggested');
     if (sugHost) {
+      sugHost.addEventListener('input', e => {
+        const inp = e.target.closest('input[data-sug-search]');
+        if (!inp) return;
+        sugQuery = inp.value;
+        if (last) renderSuggested(last, true);
+      });
       sugHost.addEventListener('change', e => {
         const cb = e.target.closest('input[data-sug-val]');
         if (!cb) return;
         if (cb.checked) sugSelected.add(cb.dataset.sugVal);
         else sugSelected.delete(cb.dataset.sugVal);
-        const btn = sugHost.querySelector('[data-sug-map]');
-        if (btn) {
-          const n = sugSelected.size;
-          btn.disabled = n === 0;
-          btn.textContent = `Search selected (${n})`;
-        }
-        const allBtn = sugHost.querySelector('[data-sug-all]');
-        if (allBtn) allBtn.textContent = sugSelected.size === sugItems.length ? 'Select none' : 'Select all';
+        if (last) renderSuggested(last, true);
       });
       sugHost.addEventListener('click', async e => {
+        const typeBtn = e.target.closest('[data-sug-type]');
+        if (typeBtn) {
+          sugType = typeBtn.dataset.sugType || 'all';
+          if (last) renderSuggested(last, true);
+          return;
+        }
         const allBtn = e.target.closest('[data-sug-all]');
         if (allBtn) {
-          const selectAll = sugSelected.size < sugItems.length;
-          sugSelected.clear();
-          if (selectAll) sugItems.forEach(s => sugSelected.add(s.value));
-          force = true;
-          if (last) setHtml(sugHost, suggestedHtml(last));
-          force = false;
+          const vis = sugFiltered();
+          const allChecked = vis.length > 0 && vis.every(s => sugSelected.has(s.value));
+          vis.forEach(s => { if (allChecked) sugSelected.delete(s.value); else sugSelected.add(s.value); });
+          if (last) renderSuggested(last, true);
           return;
         }
         const mapBtn = e.target.closest('[data-sug-map]');
@@ -421,6 +436,12 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
             force = true;
             refresh();
           } catch (err) { notice(err.message); disc.disabled = false; }
+          return;
+        }
+        const head = e.target.closest('[data-sug-toggle]');
+        if (head) {
+          sugOpen = !sugOpen;
+          if (last) renderSuggested(last, true);
         }
       });
     }
@@ -584,16 +605,105 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
       }
     });
 
-    // suggested entities awaiting manual toggle confirmation
-    function suggestedHtml(inv) {
+    // suggested entities awaiting manual toggle confirmation (collapsible, collapsed by default, searchable & filterable)
+    function renderSuggested(inv, forceList = false) {
+      if (!sugHost) return;
       const list = ((inv.entities || {}).suggested) || [];
       sugItems = list;
       const valid = new Set(list.map(s => s.value));
       for (const v of [...sugSelected]) if (!valid.has(v)) sugSelected.delete(v);
-      if (!list.length) return '';
+      if (!list.length) {
+        if (sugHost.innerHTML) sugHost.innerHTML = '';
+        return;
+      }
+      // Count per entity kind so the collapsed header and type-filter pills stay informative
+      const kindCounts = new Map();
+      const kindLabels = new Map();
+      for (const s of list) {
+        const k = s.kind || 'other';
+        kindCounts.set(k, (kindCounts.get(k) || 0) + 1);
+        if (!kindLabels.has(k)) kindLabels.set(k, s.kind_label || k);
+      }
+      if (sugType !== 'all' && !kindCounts.has(sugType)) sugType = 'all';
+
+      // Create the persistent shell once so typing in the search box never loses focus on 3s refreshes
+      if (!sugHost.querySelector('.sug-box')) {
+        sugHost.innerHTML = `<div class="sug-box">
+          <div class="sug-head" data-sug-toggle="1" role="button" tabindex="0" aria-expanded="false">
+            <div class="sug-head-l">
+              <span class="sug-chev" data-sug-chev="1">▸</span>
+              <h3 data-sug-title="1"></h3>
+              <span class="muted" style="font-size:12px" data-sug-summary="1"></span>
+            </div>
+            <span class="muted" style="font-size:11.5px" data-sug-hint="1"></span>
+          </div>
+          <div class="sug-body" data-sug-body="1" hidden>
+            <div class="sug-controls">
+              <div class="sug-filters">
+                <input type="search" class="sug-search" data-sug-search="1" placeholder="Filter detected entities…" autocomplete="off" spellcheck="false">
+                <div class="sug-types" data-sug-types="1"></div>
+              </div>
+              <div class="sug-actions">
+                <button type="button" class="ghost" data-sug-all="1">Select visible</button>
+                <button type="button" class="primary" data-sug-map="1" disabled>Search selected (0)</button>
+              </div>
+            </div>
+            <div class="sug-list" data-sug-list="1"></div>
+          </div>
+        </div>`;
+        const headEl = sugHost.querySelector('[data-sug-toggle]');
+        if (headEl) {
+          headEl.addEventListener('keydown', ev => {
+            if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); sugOpen = !sugOpen; if (last) renderSuggested(last, true); }
+          });
+        }
+      }
+
       const nSel = sugSelected.size;
-      const allLabel = nSel === list.length ? 'Select none' : 'Select all';
-      const rows = list.map(s => {
+      const headEl = sugHost.querySelector('[data-sug-toggle]');
+      const chevEl = sugHost.querySelector('[data-sug-chev]');
+      const titleEl = sugHost.querySelector('[data-sug-title]');
+      const sumEl = sugHost.querySelector('[data-sug-summary]');
+      const hintEl = sugHost.querySelector('[data-sug-hint]');
+      const bodyEl = sugHost.querySelector('[data-sug-body]');
+      const searchEl = sugHost.querySelector('input[data-sug-search]');
+      const typesEl = sugHost.querySelector('[data-sug-types]');
+      const allBtn = sugHost.querySelector('[data-sug-all]');
+      const mapBtn = sugHost.querySelector('[data-sug-map]');
+      const listEl = sugHost.querySelector('[data-sug-list]');
+
+      if (headEl) headEl.setAttribute('aria-expanded', sugOpen ? 'true' : 'false');
+      if (chevEl) chevEl.textContent = sugOpen ? '▾' : '▸';
+      if (titleEl) titleEl.textContent = `Detected entities (${list.length})`;
+      if (sumEl) {
+        const parts = [...kindCounts.entries()].map(([k, n]) => `${n} ${kindLabels.get(k)}${n === 1 ? '' : 's'}`);
+        if (nSel) parts.push(`${nSel} selected`);
+        sumEl.textContent = '· ' + parts.join(' · ');
+      }
+      if (hintEl) hintEl.textContent = sugOpen ? 'Click to collapse' : 'Click to review & confirm';
+      if (bodyEl) bodyEl.hidden = !sugOpen;
+      if (searchEl && document.activeElement !== searchEl && searchEl.value !== sugQuery) searchEl.value = sugQuery;
+
+      if (!sugOpen) return;
+
+      const pillsHtml = [`<button type="button" class="sug-pill${sugType === 'all' ? ' on' : ''}" data-sug-type="all">All (${list.length})</button>`]
+        .concat([...kindCounts.entries()].map(([k, n]) =>
+          `<button type="button" class="sug-pill${sugType === k ? ' on' : ''}" data-sug-type="${esc(k)}">${esc(kindLabels.get(k))} (${n})</button>`
+        )).join('');
+      if (typesEl && typesEl._html !== pillsHtml) { typesEl._html = pillsHtml; typesEl.innerHTML = pillsHtml; }
+
+      const vis = sugFiltered();
+      const allVisChecked = vis.length > 0 && vis.every(s => sugSelected.has(s.value));
+      if (allBtn) {
+        allBtn.disabled = vis.length === 0;
+        allBtn.textContent = allVisChecked ? 'Deselect visible' : (vis.length === list.length ? 'Select all' : `Select visible (${vis.length})`);
+      }
+      if (mapBtn) {
+        mapBtn.disabled = nSel === 0;
+        mapBtn.textContent = `Search selected (${nSel})`;
+      }
+
+      const rowsHtml = vis.length ? vis.map(s => {
         const checked = sugSelected.has(s.value) ? ' checked' : '';
         const bCls = s.kind === 'credential' ? 'cred' : 'atk';
         return `<div class="sug-row">
@@ -602,19 +712,14 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
             <span class="sug-val">${esc(s.value)}</span>
             <span class="sug-meta">— ${esc(s.meta || '')}</span>
           </label>
-          <button class="ghost" data-sug-discard="${esc(s.value)}" title="Discard and never suggest again in this investigation">Discard</button>
+          <button type="button" class="ghost" data-sug-discard="${esc(s.value)}" title="Discard and never suggest again in this investigation">Discard</button>
         </div>`;
-      }).join('');
-      return `<div class="sug-box">
-        <div class="sug-head">
-          <h3>Detected entities (${list.length}) <span class="muted" style="font-weight:400;text-transform:none;letter-spacing:0">· toggle to confirm before searching</span></h3>
-          <div style="display:flex;gap:6px;align-items:center">
-            <button class="ghost" data-sug-all="1">${allLabel}</button>
-            <button class="primary" data-sug-map="1"${nSel ? '' : ' disabled'}>Search selected (${nSel})</button>
-          </div>
-        </div>
-        <div class="sug-list">${rows}</div>
-      </div>`;
+      }).join('') : `<div class="empty">No detected entities match the current filter.</div>`;
+
+      if (listEl && (listEl._html !== rowsHtml || forceList) && !selecting(listEl)) {
+        listEl._html = rowsHtml;
+        listEl.innerHTML = rowsHtml;
+      }
     }
 
     // entity state
@@ -739,7 +844,7 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
     function render(inv) {
       if (!inv) return;
       last = inv;
-      if (sugHost) setHtml(sugHost, suggestedHtml(inv));
+      renderSuggested(inv, force);
       setHtml($('#em-state'), entityHtml(inv));
       const sel = new Set([...document.querySelectorAll('#nf .sel:checked')].map(c => c.value));
       setHtml($('#nf'), findingsHtml(inv));

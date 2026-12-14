@@ -75,10 +75,23 @@
 .wb textarea.mono { font-family:Consolas, monospace; font-size:12.5px; }
 .wb .pill button.x { border:0; background:none; padding:0 0 0 6px; margin:0; color:var(--muted); cursor:pointer; font-size:13px; line-height:1; }
 .wb .pill button.x:hover { color:var(--bad); }
-.wb .sug-box { margin-top:14px; padding:10px 12px; background:var(--bg); border:1px solid var(--line); border-radius:6px; }
-.wb .sug-head { display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:8px; }
-.wb .sug-head h3 { margin:0; }
-.wb .sug-list { display:flex; flex-direction:column; gap:6px; }
+.wb .sug-box { margin-top:14px; background:var(--bg); border:1px solid var(--line); border-radius:6px; overflow:hidden; }
+.wb .sug-head { display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; padding:8px 12px; cursor:pointer; user-select:none; }
+.wb .sug-head:hover { background:rgba(255,255,255,.03); }
+.wb .sug-head-l { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+.wb .sug-head h3 { margin:0; font-size:13px; }
+.wb .sug-chev { display:inline-block; width:14px; color:var(--muted); font-size:12px; text-align:center; }
+.wb .sug-body { border-top:1px solid var(--line); padding:10px 12px; }
+.wb .sug-controls { display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; margin-bottom:8px; }
+.wb .sug-filters { display:flex; align-items:center; gap:6px; flex-wrap:wrap; flex:1; min-width:220px; }
+.wb .sug-search { flex:1; min-width:160px; max-width:320px; padding:4px 8px; font-size:12.5px; background:var(--panel); color:var(--text); border:1px solid var(--line); border-radius:5px; }
+.wb .sug-search:focus { outline:none; border-color:var(--accent); }
+.wb .sug-types { display:flex; gap:4px; flex-wrap:wrap; }
+.wb button.sug-pill { background:var(--panel); border:1px solid var(--line); color:var(--muted); padding:3px 9px; font-size:12px; border-radius:999px; cursor:pointer; }
+.wb button.sug-pill:hover { color:var(--text); border-color:#555b66; }
+.wb button.sug-pill.on { background:var(--accent); color:#0b1220; border-color:var(--accent); font-weight:600; }
+.wb .sug-actions { display:flex; gap:6px; align-items:center; flex-wrap:wrap; }
+.wb .sug-list { display:flex; flex-direction:column; gap:6px; max-height:360px; overflow-y:auto; }
 .wb .sug-row { display:flex; align-items:center; gap:8px; padding:6px 8px; background:var(--panel); border:1px solid var(--line); border-radius:5px; flex-wrap:wrap; }
 .wb .sug-row label { display:flex; align-items:center; gap:8px; flex:1; min-width:200px; cursor:pointer; margin:0; }
 .wb .sug-row input[type=checkbox] { margin:0; flex:0 0 auto; cursor:pointer; }
