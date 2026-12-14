@@ -107,11 +107,28 @@ class TerminalLogHandler(logging.Handler):
 _TOKEN = {}    # the access token of the running app (set in start_application)
 
 
+def _probe_host():
+    """Loopback IP/host to reach this server locally without proxy or IPv6/IPv4 mismatch."""
+    if HOST in ("0.0.0.0", "127.0.0.1", "localhost"):
+        return "127.0.0.1"
+    if HOST in ("::", "::1"):
+        return "[::1]"
+    return HOST
+
+
+def _direct_urlopen(req, timeout=3):
+    """Open a local URL bypassing system/environment HTTP proxies (corporate proxies return 403 on localhost)."""
+    import urllib.request
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    return opener.open(req, timeout=timeout)
+
+
 def _probe(host):
     """Raise unless the web interface answers an authenticated API request."""
     import urllib.request
     req = urllib.request.Request(f"http://{host}:{PORT}/api/settings", headers={"X-Voyager-Token": _TOKEN["value"]})
-    urllib.request.urlopen(req, timeout=2).read()
+    with _direct_urlopen(req, timeout=2) as resp:
+        resp.read()
 
 
 def open_browser_when_ready():
@@ -119,13 +136,14 @@ def open_browser_when_ready():
     import webbrowser
     from voyager import voyager_settings
     host = "localhost" if HOST in ("0.0.0.0", "127.0.0.1", "::") else HOST
+    probe_host = _probe_host()
     page = "investigations" if voyager_settings.load()["instances"] else "settings"
     url = f"http://{host}:{PORT}/{page}"
     if HOST not in LOOPBACK_HOSTS:
         url += f"?token={_TOKEN['value']}"     # pages need the token off loopback; this sets its cookie
     for _ in range(60):
         try:
-            _probe(host)
+            _probe(probe_host)
             webbrowser.open(url)
             logger.info(f"Opened {url}")
             return
@@ -148,7 +166,7 @@ def request_restart():
 def confirm_when_ready():
     """Once the web interface answers, an update that was just installed counts as good."""
     from voyager import updater
-    host = "localhost" if HOST in ("0.0.0.0", "127.0.0.1", "::") else HOST
+    host = _probe_host()
     for _ in range(120):
         try:
             _probe(host)
@@ -199,11 +217,12 @@ WAITRESS_THREADS = 24
 
 
 def _probe_health(host, timeout=3):
-    """Lightweight authenticated GET /api/health; returns latency in ms or raises."""
+    """Lightweight authenticated GET /api/health (bypassing any system proxy); returns latency in ms or raises."""
     import urllib.request
     t0 = time.monotonic()
     req = urllib.request.Request(f"http://{host}:{PORT}/api/health", headers={"X-Voyager-Token": _TOKEN["value"]})
-    urllib.request.urlopen(req, timeout=timeout).read()
+    with _direct_urlopen(req, timeout=timeout) as resp:
+        resp.read()
     return (time.monotonic() - t0) * 1000.0
 
 
@@ -261,7 +280,7 @@ def start_application(open_browser=True):
     def stability_watchdog():
         """Periodically self-probe the local web server so hangs, thread starvation or thread death surface
         immediately on the main console panel."""
-        host = "localhost" if HOST in ("0.0.0.0", "127.0.0.1", "::") else HOST
+        host = _probe_host()
         if RESTART.wait(3):
             return
         while not RESTART.is_set():

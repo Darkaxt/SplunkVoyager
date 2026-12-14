@@ -334,6 +334,38 @@ class StabilityMonitorTest(unittest.TestCase):
         self.assertIn("DB locks: 3", rendered)
         self.assertIn("SQLite busy on mapper.db", rendered)
 
+    def test_direct_urlopen_bypasses_system_proxy(self):
+        import urllib.request
+        import run as run_mod
+
+        handlers_seen = []
+        orig_build = urllib.request.build_opener
+
+        class FakeResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self):
+                return b"{}"
+
+        class FakeOpener:
+            def open(self, req, timeout=3):
+                return FakeResp()
+
+        def capture_build(*handlers):
+            handlers_seen.extend(handlers)
+            return FakeOpener()
+
+        with mock.patch("urllib.request.build_opener", side_effect=capture_build):
+            run_mod._TOKEN["value"] = "test-tok"
+            ms = run_mod._probe_health("127.0.0.1", timeout=2)
+        self.assertGreaterEqual(ms, 0.0)
+        self.assertTrue(any(isinstance(h, urllib.request.ProxyHandler) and h.proxies == {} for h in handlers_seen))
+        self.assertEqual(run_mod._probe_host(), "127.0.0.1")
+
 
 if __name__ == "__main__":
     unittest.main()
