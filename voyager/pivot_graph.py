@@ -759,6 +759,13 @@ def domain_ok(full, tld, text, end):
     return True
 
 
+def _valid_host(h):
+    """Reject 1-2 char tokens, pure numbers ('10'), or non-hostname garbage ('s', 'X') as extracted hosts."""
+    s = str(h or "").strip()
+    return (len(s) >= 3 and not s.isdigit() and any(c.isalpha() for c in s)
+            and bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{1,}[A-Za-z0-9]", s)))
+
+
 def extract(raw, host_field=None):
     """Return set of (type, value) found in one redacted event."""
     ents = set()
@@ -775,7 +782,7 @@ def extract(raw, host_field=None):
                     ents.add(("ip", h))
             elif "." in h:
                 ents.add(("domain", h.lower()))
-            else:
+            elif _valid_host(h):
                 ents.add(("host", h.lower()))
     text_nourl = RE_URL.sub(" ", text)
     for m in RE_EMAIL.finditer(text_nourl):
@@ -794,7 +801,7 @@ def extract(raw, host_field=None):
         h = m.group(1) or m.group(2)
         if RE_IP.fullmatch(h):
             ents.add(("ip", h))
-        else:
+        elif _valid_host(h):
             ents.add(("host", h.lower()))
     for rx in (RE_ACCOUNT, RE_ACCOUNT2, RE_SFTP):
         for m in rx.finditer(text):
@@ -803,7 +810,7 @@ def extract(raw, host_field=None):
                     or not re.search(r"[A-Za-z0-9]", v)):
                 continue
             ents.add(("account", v.lower()))
-    if host_field:
+    if host_field and _valid_host(host_field):
         ents.add(("host", str(host_field).lower()))
     return ents
 

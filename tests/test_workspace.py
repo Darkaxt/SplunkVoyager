@@ -1250,6 +1250,37 @@ class RouteTest(unittest.TestCase):
         self.assertIn("[redacted password]", out2)
         self.assertIn("&id=1", out2)
 
+    def test_ephemeral_tokens_stay_log_leak_and_word_digits_or_hex_not_auto_pivoted(self):
+        """Release 18.30 (Findings C3 & D4): ephemeral tokens/JWTs stay log_leak even on hosts with
+        medium detections, hex trace IDs are tokens, and Word+Digits strings are not auto-expanded."""
+        from voyager import cred_seeds
+        from voyager.analyzers.incident import creds as cr, workspace as ws_mod
+        # 16+ char hex trace IDs are tokens, not clear passwords; Word+Digits are not auto-pivoted
+        self.assertEqual(cr.verdict("0f9a2b3c4d5e6f7a")[0], cr.TOKEN)
+        self.assertFalse(cred_seeds.is_password("server12"))
+        self.assertFalse(cred_seeds.is_password("0f9a2b3c4d5e6f7a"))
+        self.assertTrue(cred_seeds.is_password("S3cr3t!Pass99"))
+        # Ephemeral JWT/session token on a host with a medium detection stays log_leak (NOT at_risk!)
+        jwt_v = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1MSJ9.abc123def456"
+        res = {
+            "period": [1700000000, 1700003600],
+            "hits": [{"t": 1700001000, "host": "api-01", "idx": "api", "st": "access",
+                      "raw": f"Authorization: Bearer {jwt_v}"}],
+            "findings": [{"id": "d1", "rule": "ids.alert", "cat": "ids", "sev": "medium",
+                          "title": "IDS alert", "source": "ids · alerts", "idx": "ids", "st": "alerts",
+                          "t0": 1700001000, "t1": 1700001000, "count": 1, "hits": [0]}],
+            "series": {}, "logons": {"rows": [], "accounts": {}},
+        }
+        model = {
+            "steps": [],
+            "creds": [{"n": "K1", "value": jwt_v, "verdict": cr.TOKEN, "why": "token", "shape": cr.shape(jwt_v),
+                       "account": "", "fields": ["Authorization header"], "channels": ["url"],
+                       "sources": ["api · access"], "hosts": {"api-01"}, "t0": 1700001000, "t1": 1700001000,
+                       "events": 1, "steps": [], "hits": [0], "runs": []}],
+        }
+        assess = ws_mod._assess_exposure_and_compromise(res, model, [], [], {"items": []}, [], [])
+        self.assertEqual(assess["by_ref"]["K1"]["tier"], "log_leak")
+
     def test_the_export_is_one_self_contained_report_with_the_marks(self):
         """R12: one HTML file holding the interactive Maltego workspace, timeline, focused report and marks,
         nothing fetched: it opens offline and never uses unsafe HTML sinks."""

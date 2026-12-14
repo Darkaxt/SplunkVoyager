@@ -2139,6 +2139,10 @@ def _assess_exposure_and_compromise(res, model, out_eps, account_profiles, http_
         # Final deterministic Tier assignment (will be reconciled with Time-Consistent Chains next!)
         if active_compromise_signal:
             tier = "compromise"
+        elif is_ephemeral or verd == cr.TOKEN:
+            # Tokens/JWTs/session tokens are a verdict of their own and are not expanded or promoted to
+            # At Risk on host-proximity alone; keep in passive log_leak unless direct abuse/exploit occurred.
+            tier = "log_leak"
         elif is_reusable and (medium_risk_signal or not is_debug_log):
             if (is_debug_log or is_auto_script or pq["code"] == "identifier_like") and not medium_risk_signal and not is_network_exposed:
                 tier = "log_leak"
@@ -2769,6 +2773,8 @@ def _compute_compromise_chains(res, model, relations, account_profiles, assessme
                     # Has independent account abuse (lockout/failure/external IP) -> keep Compromise, clarify chain badge!
                     c["chain_likelihood"] = "independent"
                     c["chain_label"] = f"Independent abuse (not via {anchor_node['label']})"
+                    rec["likelihood"] = "independent"
+                    rec["likelihood_label"] = c["chain_label"]
                 else:
                     # No direct account abuse AND no credible chain from Main Anchor -> demote cleanly!
                     is_ooo = str(rec.get("blocked_reason") or "").startswith("Out of time order")
@@ -2790,6 +2796,11 @@ def _compute_compromise_chains(res, model, relations, account_profiles, assessme
             elif rec["likelihood"] == "unlinked" and rec["blocked_reason"]:
                 if rec["blocked_reason"] not in c["mitigating"]:
                     c["mitigating"].append(rec["blocked_reason"])
+            # Keep target path tier synced with final credential tier (highest severity wins)
+            _tord = {"compromise": 0, "at_risk": 1, "log_leak": 2, "non_secret": 3}
+            if _tord.get(c["tier"], 3) < _tord.get(rec.get("tier", "non_secret"), 3):
+                rec["tier"] = c["tier"]
+                rec["tier_label"] = c["tier_label"]
         else:
             c.update(chain_pct=0, chain_likelihood="unlinked",
                      chain_label=f"Unlinked to {anchor_node['label']}", chain_hops=[],
@@ -2823,16 +2834,22 @@ def _compute_compromise_chains(res, model, relations, account_profiles, assessme
                 if direct_ab:
                     b["chain_likelihood"] = "independent"
                     b["chain_label"] = f"Independent abuse (not via {anchor_node['label']})"
+                    rec["likelihood"] = "independent"
+                    rec["likelihood_label"] = b["chain_label"]
                 else:
                     is_ooo = str(rec.get("blocked_reason") or "").startswith("Out of time order")
                     if is_ooo:
                         b["tier"] = "log_leak"
                         b["tier_label"] = _TIER_LABELS["log_leak"]
+                        rec["tier"] = "log_leak"
+                        rec["tier_label"] = _TIER_LABELS["log_leak"]
                         changed_any = True
                         continue  # Demoted to passive log leak -> remove from primary Blast Radius table!
                     b["tier"] = "at_risk"
                     b["tier_label"] = _TIER_LABELS["at_risk"]
                     changed_any = True
+            rec["tier"] = b["tier"]
+            rec["tier_label"] = b["tier_label"]
         else:
             b.update(chain_pct=0, chain_likelihood="unlinked",
                      chain_label=f"Unlinked to {anchor_node['label']}", chain_hops=[],

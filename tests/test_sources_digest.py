@@ -230,6 +230,28 @@ class MaskerTest(unittest.TestCase):
         text = self.masker().template(r"from web1_backup to EXAMPLE\web1 in /srv/web1")[0]
         self.assertEqual(text.count("{SEED_1}"), 3, text)
 
+    def test_short_junk_hosts_and_numbers_never_become_placeholders(self):
+        """Release 18.30 (Finding B): hosts named 's', '10', 'X' are rejected by pivot_graph.extract and
+        _Masker.values never replaces <3 char tokens or pure numbers inside '(s)', '10 alerts', or 'X-Amz'."""
+        from voyager import pivot_graph as pg
+        extracted = pg.extract(r"\\s\share \\10\c$ https://x/path", host_field="s")
+        self.assertFalse(any(t == "host" and v in ("s", "10", "x") for t, v in extracted), extracted)
+        m = self.masker()
+        out = m.values("10. 10 alerts (s) X-Amz-Signature on web1", hosts={"s", "10", "X", "db-01"})
+        self.assertEqual(out, "10. 10 alerts (s) X-Amz-Signature on {SEED_1}")
+
+    def test_url_encoded_values_caught_by_withhold_leak_check(self):
+        """Release 18.30 (Finding A): percent-encoded entity values (%22value%22 / %0a) cannot bypass withhold()."""
+        from voyager.sources.anonymise import ValueSet
+        vals = ValueSet()
+        try:
+            vals.add("cluster-alpha-01")
+            out = digest.withhold(["### Incident report", "- **Commands**: curl -d %7B%22cluster%22%3A%22cluster-alpha-01%22%0A%7D"],
+                                  vals, {"cluster-alpha-01"})
+            self.assertIn("(withheld)", out)
+        finally:
+            vals.close()
+
 
 class PostTest(unittest.TestCase):
     @classmethod

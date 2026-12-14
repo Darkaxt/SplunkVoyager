@@ -71,7 +71,7 @@ RULE_PHASE = {"web.sqli": "access", "web.traversal": "access", "web.xss": "acces
 ENTRY = ("probing", "valid", "access", "execution", "persistence")
 # the report's format: raised when a release changes what the report says, so opening an investigation writes its
 # report again once (L6); not the app version, so an unrelated update rewrites nothing
-REPORT_VERSION = 41                       # Release 18.27: Password quality & <word><digits> assessment + rewired sanitized digest
+REPORT_VERSION = 42                       # Release 18.30: Daily-spike baseline folding, attack-first scenario ranking, token triage, E## cred cap & digest hardening
 SEV_ORDER = {"high": 0, "medium": 1, "low": 2}
 
 _KEY = re.compile(r"(-----BEGIN [A-Z ]*PRIVATE KEY-{0,5})(.*?)(-----END [A-Z ]*PRIVATE KEY-----|$)", re.S)
@@ -1278,9 +1278,14 @@ def _card(res, e, examples):
     for o, k in _confirms(e):
         it.append(["confirmed by ", ("a", f"#{o['n']}", o["n"]), f" in {o['source']} via {mask(o['ents'][k])}"])
     if e["creds"]:
-        it.append(["credentials: "] + [x for i, r in enumerate(e["creds"])
+        # Finding C4: show up to 10 prioritized credentials inline (clear passwords first), never 300 tags inline
+        ordered_creds = sorted(e["creds"], key=lambda r: (r.get("verdict") != "in clear", r.get("n") or ""))
+        shown_creds = ordered_creds[:10]
+        extra_n = len(ordered_creds) - len(shown_creds)
+        tail = (f" and {extra_n:,} more (values in Credentials found)" if extra_n else " (values in Credentials found)")
+        it.append(["credentials: "] + [x for i, r in enumerate(shown_creds)
                                        for x in ([", "] if i else []) + [("a", f"#cred-{r['n']}", r["n"])]]
-                  + [" (values in Credentials found)"])
+                  + [tail])
     rl = story.roles_text(e)
     if rl:
         it.append(f"role: {rl}")

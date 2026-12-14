@@ -53,6 +53,7 @@ _KEYID = re.compile(r"^(?:AKIA|ASIA)[0-9A-Z]{16}$")
 # is a token or key a program sends, not a password a person types; a passphrase of words has no digits
 _JWT = re.compile(r"^eyJ[\w-]+\.[\w-]+\.[\w-]*$")
 _UUID = re.compile(r"(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+_HEX_ID = re.compile(r"(?i)^[0-9a-f]{16,}$")
 _ENCODED = re.compile(r"^(?=.*\d)(?=.*[A-Za-z])[A-Za-z0-9+/=_.~-]{32,}$")
 _WORD_DIGITS = re.compile(r"^[a-z]{2,16}\d{1,4}$")
 _TITLE_WORD_DIGITS = re.compile(r"^[A-Z][a-z]{2,16}\d{1,4}$")
@@ -121,8 +122,8 @@ def verdict(value, *, for_account=False):
         return PLACEHOLDER, "syntax or escape characters only, not a credential value"
     if _CLOUD_SESSION_TOKEN.match(v) or _PRESIGNED.search(v):
         return TOKEN, "an ephemeral Cloud API session token / presigned session token; not a reusable human password"
-    if _JWT.match(v) or _UUID.match(v) or _ENCODED.match(v):
-        return TOKEN, "a token, UUID, or encoded key, readable as written; not a password, so not searched on its own"
+    if _JWT.match(v) or _UUID.match(v) or _HEX_ID.match(v) or _ENCODED.match(v):
+        return TOKEN, "a token, hex/trace ID, UUID, or encoded key, readable as written; not a password, so not searched on its own"
     if not for_account and len(v) > 80 and " " not in v:
         return TOKEN, "a long encoded token or session blob (>80 chars); not a human password"
     if not for_account and _is_plain_word(v):

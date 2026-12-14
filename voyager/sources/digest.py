@@ -14,12 +14,13 @@ import re
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import unquote_plus
 
 from voyager import families
 from voyager.sources.anonymise import ValueSet, _checked_names, _found, key_ok
 from voyager.sources.shape import KEEP_CLOSE, KEEP_OPEN, keywords, normalize, pieces, segments, token
 
-VERSION = 28                                      # Release 18.27: workspace triage, compromise chains, password quality & clean issue publishing
+VERSION = 29                                      # Release 18.30: command-body masking, clean hosts/placeholders, reconciled triage & daily-spike baseline folding
 
 
 def _rules_version() -> str:
@@ -48,7 +49,11 @@ def withhold(lines: list, values, names: set, own=()) -> list:
         checked = line
         for t in own:
             checked = checked.replace(t, " ")
-        if checked.strip() and _found(checked, values, nms, words if part == "incident report" else frozenset()):
+        # Also inspect URL-decoded form so percent-encoded JSON/query bodies (%0a, %22) cannot evade leak checks
+        dec = unquote_plus(checked) if "%" in checked else ""
+        words_arg = words if part == "incident report" else frozenset()
+        if (checked.strip() and _found(checked, values, nms, words_arg)) or (
+                dec and dec != checked and _found(dec, values, nms, words_arg)):
             where[part] += 1
             line = "(withheld)"
         out.append(line)
@@ -102,24 +107,29 @@ class _Masker:
         stays: a path segment is not a host (field digest, 2026-12-10); a UNC host (`\\\\host`) is still replaced."""
         from voyager import pivot_graph as pg
         low_text = text.lower()
-        repl = {low: ph for low, ph in self.seed_of.items() if low and low in low_text}
+        repl = {low: ph for low, ph in self.seed_of.items()
+                if low and len(low) >= 3 and not low.isdigit() and low in low_text}
         soft = set()
         for low, typ in (firm or {}).items():
-            if low in low_text and low not in repl:
+            min_len = 2 if typ == "account" else 3
+            if len(low) >= min_len and not low.isdigit() and low in low_text and low not in repl:
                 repl[low] = self.placeholder(typ, low)
         for low, typ in (known or {}).items():
-            if low in low_text and low not in repl:
+            min_len = 2 if typ == "account" else 3
+            if len(low) >= min_len and not low.isdigit() and low in low_text and low not in repl:
                 repl[low] = self.placeholder(typ, low)
                 soft.add(low)
         for h in hosts:
-            if h and h.lower() in low_text and h.lower() not in repl:
-                repl[h.lower()] = self.placeholder("host", h.lower())
-                soft.add(h.lower())
+            hl = str(h or "").strip().lower()
+            if len(hl) >= 3 and not hl.isdigit() and any(c.isalpha() for c in hl) and hl in low_text and hl not in repl:
+                repl[hl] = self.placeholder("host", hl)
+                soft.add(hl)
         words = _report_words()                  # "user:password" in a criterion is prose (field digest v12)
         for typ, val in sorted(pg.extract(pg.redact(text))):
-            if val.lower() not in repl and val.lower() not in words:
-                repl[val.lower()] = self.placeholder(typ, val.lower())
-                soft.discard(val.lower())
+            vl = val.lower()
+            if len(vl) >= 3 and not vl.isdigit() and vl not in repl and vl not in words:
+                repl[vl] = self.placeholder(typ, vl)
+                soft.discard(vl)
         if not repl:
             return text
         rx = re.compile("(?<![A-Za-z0-9])(?:" + "|".join(re.escape(v) for v in sorted(repl, key=lambda v: (-len(v), v)))
@@ -440,7 +450,11 @@ def _workspace_triage(ed, res, model, secrets):
         f"- **Exposure vs. Compromise**: {comp_n} likely compromise · {risk_n} at risk · "
         f"{leak_n} passive log leak(s) · {non_n} non-secret verification row(s)."
     )
-    anchor = _track_ent(chains.get("anchor") or "", chains.get("anchor_type") or "")
+    anchor_obj = chains.get("anchor")
+    if isinstance(anchor_obj, dict):
+        anchor = _track_ent(anchor_obj.get("label") or "", anchor_obj.get("typ") or "")
+    else:
+        anchor = _track_ent(anchor_obj or "", chains.get("anchor_type") or "")
     if anchor:
         cands = chains.get("candidates") or []
         lines.append(f"- **Main anchor**: {anchor} ({len(cands)} anchor candidate(s)).")
@@ -452,11 +466,16 @@ def _workspace_triage(ed, res, model, secrets):
             f"Word+Digits (verify) {int(qc.get('identifier_like') or 0)}."
         )
 
-    if creds_assess:
+    # Show prioritized passwords & active compromise/at-risk rows; summarize passive tokens/non-secrets concisely
+    pri_creds = [c for c in creds_assess if c.get("tier") in ("compromise", "at_risk")
+                 or (c.get("cred_type") == "Password" and c.get("verdict") == "in clear")]
+    passive_toks = sum(1 for c in creds_assess if c not in pri_creds and c.get("verdict") == "token")
+    passive_other = len(creds_assess) - len(pri_creds) - passive_toks
+    if pri_creds:
         lines += ["", "##### Credential Triage & Password Quality", "",
                   "| Secret | Type | Quality | Tier | Chain | Account |",
                   "| --- | --- | --- | --- | --- | --- |"]
-        for c in creds_assess[:30]:
+        for c in pri_creds[:25]:
             sec_ph = ref_to_secret.get(c.get("ref"), c.get("ref") or "-")
             acct = _track_ent(c.get("account") or "not named", "account") or "not named"
             for h in c.get("hosts") or []:
@@ -467,6 +486,9 @@ def _workspace_triage(ed, res, model, secrets):
             lines.append(
                 f"| {sec_ph} | {c.get('cred_type') or 'Credential'} | {qual} | {tier_lbl} | {chain_lbl} | {acct} |"
             )
+    if passive_toks or passive_other:
+        lines.append(f"\n- **Other credential rows (not expanded)**: {passive_toks} token/session row(s) · "
+                     f"{passive_other} hash/redacted/placeholder row(s).")
 
     paths = chains.get("paths") or []
     if paths:
@@ -474,7 +496,7 @@ def _workspace_triage(ed, res, model, secrets):
                   "| Target | Tier | Likelihood | Trail |",
                   "| --- | --- | --- | --- |"]
         for p in paths[:15]:
-            tgt = _track_ent(p.get("target") or "", p.get("target_type") or "")
+            tgt = _track_ent(p.get("target") or "", p.get("target_kind") or p.get("target_type") or "")
             hops = p.get("hops") or []
             trail_parts = []
             for i, h in enumerate(hops):
@@ -484,21 +506,30 @@ def _workspace_triage(ed, res, model, secrets):
                     trail_parts.append(fr)
                 if to:
                     trail_parts.append(to)
-            trail = " -> ".join(trail_parts) if trail_parts else (p.get("blocked") or "-")
+            trail = " -> ".join(trail_parts) if trail_parts else (p.get("blocked_reason") or p.get("blocked") or "-")
+            lk_lbl = p.get("likelihood_label") or p.get("label") or p.get("likelihood") or "-"
             lines.append(
                 f"| {tgt or '-'} | {p.get('tier_label') or p.get('tier') or '-'} | "
-                f"{p.get('label') or p.get('likelihood') or '-'} | {trail} |"
+                f"{lk_lbl} | {trail} |"
             )
 
-    if blast:
+    verifiable_blast = []
+    for b in blast[:15]:
+        reasons = [r for r in (b.get("reasons") or ([b["reason"]] if b.get("reason") else [])) if r]
+        if not reasons:
+            continue
+        if b.get("tier") == "compromise" and b.get("chain_likelihood") in ("weak", "unlinked") and not b.get("direct_abuse"):
+            continue
+        verifiable_blast.append((b, reasons))
+    if verifiable_blast:
         lines += ["", "##### Blast Radius", ""]
-        for b in blast[:10]:
+        for b, reasons in verifiable_blast[:10]:
             kind = str(b.get("kind") or "Asset")
             asset = _track_ent(b.get("asset") or "", "account" if "account" in kind.lower() else "host")
-            reason = _scrub_secret(b.get("reason") or "")
+            reason_s = _scrub_secret("; ".join(reasons[:2]))
             post_use = _scrub_secret(b.get("post_use") or "")
             tail = f" · post-exposure: {post_use}" if post_use else ""
-            lines.append(f"- **{b.get('tier_label') or b.get('tier') or 'At Risk'}** · {kind} {asset}: {reason}{tail}")
+            lines.append(f"- **{b.get('tier_label') or b.get('tier') or 'At Risk'}** · {kind} {asset}: {reason_s}{tail}")
 
     if blind:
         lines += ["", "##### Verification Blind Spots", ""]
@@ -556,6 +587,32 @@ def _incident(ed, res, masker, src_name, base, con):
         return _offset(t, base)
     lines = ["", "### Incident report", "", "The incident report this investigation's analyzers write, as it reads: "
              "sources as pseudonyms, values as the placeholders above, times as offsets.", ""]
+    def _mask_cmd_payloads(line):
+        """Finding A: never leak raw URL-encoded JSON/data bodies or command arguments (LDAP users, server/cluster
+        names, internal package IDs) inside Answers > Commands or episode command patterns."""
+        if not any(tok in line for tok in ("**Commands**:", "most common \"", "%0a", "%0A", "%22", "--data", " -d ")):
+            return line
+        # Mask any quoted pattern inside Answers > Commands through masker.template() so every argument value
+        # (including %0a-encoded JSON bodies) is masked field-by-field into safe shape tokens!
+        if line.lstrip().startswith("- **Commands**:"):
+            def _sub_quoted(m):
+                raw_cmd = unquote_plus(m.group(1))
+                # Strip inline JSON bodies / -d payloads before templating so no JSON string values leak
+                raw_cmd = re.sub(r'(?i)(--data(?:-(?:raw|binary|urlencode|ascii))?|-d)\s+(?:"[^"]*"|\'[^\']*\'|\S+)',
+                                 r'\1 <masked-body>', raw_cmd)
+                raw_cmd = re.sub(r'\{[^{}]{8,}\}', '{<masked-json>}', raw_cmd)
+                masked_cmd, _, _ = masker.template(raw_cmd)
+                return f'"{masked_cmd}"'
+            return re.sub(r'"([^"]{6,})"', _sub_quoted, line)
+        # Anywhere else in the incident report: mask percent-encoded multiline/JSON bodies and curl -d bodies
+        out_line = line
+        if "%0a" in out_line.lower() or "%7b" in out_line.lower():
+            out_line = re.sub(r'(?i)(--data(?:-(?:raw|binary|urlencode|ascii))?|-d)\s+(?:"[^"]*"|\'[^\']*\'|\S+)',
+                              r'\1 <masked-body>', out_line)
+            out_line = re.sub(r'(?:%7[bB]|\{)(?:[^\s`]{12,})(?:%7[dD]|\})', '{<masked-json>}', out_line)
+            out_line = re.sub(r'\S*%0[aA]\S*', '<masked-multiline-payload>', out_line)
+        return out_line
+
     body = []
     for line in ws_lines + md.splitlines()[1:]:
         if line.startswith("## "):
@@ -564,6 +621,7 @@ def _incident(ed, res, masker, src_name, base, con):
             line = "##### " + line[4:]
         for lab in sorted(labels, key=len, reverse=True):
             line = line.replace(lab, labels[lab])
+        line = _mask_cmd_payloads(line)
         body.append(_WHEN.sub(offset, line))
     # a logon's account is a value whatever its length ("jd"); only a word of the report's own stays
     known = {**{k: t for k, t in extra.items() if len(k) >= 3 and k not in common},

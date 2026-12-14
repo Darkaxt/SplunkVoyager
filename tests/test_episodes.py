@@ -363,6 +363,29 @@ class ReviewItemsTest(unittest.TestCase):
         self.assertIn("command=/usr/bin/id", card)
         self.assertIn("the key entity as actor", card)
 
+    def test_daily_recurring_spikes_fold_to_baseline_and_attack_chain_wins(self):
+        """Release 18.30 (Finding D): daily recurring timeline.spike episodes in one source fold into
+        one baseline rhythm episode and NEVER hijack Most likely scenario or How it started from real
+        attack detections (SQLi + command execution + IDS)."""
+        res = case()
+        # Inject 10 daily recurring spikes 24h apart in one source sharing an IP driver
+        for day in range(1, 11):
+            t = P0 + (day * 24 + 5) * H
+            fid = f"sp{day}"
+            res["findings"].append(_change(fid, "cron · job", t, t + H, cat="spike"))
+            res["windows"][fid] = _window("192.0.2.99")
+        res["findings"].sort(key=lambda f: f["t0"])
+        model = model_of(res)
+        ep = model["episodes"]
+        # 1. All 10 daily spikes folded into ONE baseline episode, none in the attack chain!
+        cron_eps = [e for e in ep["all"] if e["source"] == "cron · job"]
+        self.assertEqual(len(cron_eps), 1)
+        self.assertEqual(cron_eps[0]["state"], "base")
+        self.assertEqual(cron_eps[0].get("recurring_count"), 10)
+        # 2. Real attack chain (a3 -> c2 -> a4 -> c3) remains Most likely scenario and How it started!
+        self.assertEqual(ep["start"]["obj"]["f"]["id"], "a3")
+        self.assertEqual([e["obj"]["f"]["id"] for e in ep["groups"][0]], ["a3", "c2", "a4", "c3"])
+
 
 if __name__ == "__main__":
     unittest.main()

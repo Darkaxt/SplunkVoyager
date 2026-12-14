@@ -1,5 +1,21 @@
 # Release notes
 
+## Release 18.30 (2026-12-14): Digest Field-Audit Hardening, Daily-Spike Baseline Folding & Triage Precision
+
+- **Digest Masking & Entity Sanitiser Hardening (`voyager/sources/digest.py`, `voyager/pivot_graph.py`):**
+  - Masked quoted command arguments and `%0a`/URL-encoded JSON/data bodies in `Answers > Commands` and incident report lines through `masker.template()`, and extended `withhold()` to inspect URL-decoded payloads so percent-encoded values can never leak.
+  - Added `_valid_host()` in `pivot_graph.extract()` and strict `len >= 3`, non-numeric filtering in `_Masker.values()` so 1–2 char tokens and bare numbers (`"s"`, `"10"`, `"X"`) are never extracted as hosts or substituted into `(s)`, `10 alerts`, or `X-Amz-*`.
+  - Bumped digest `VERSION = 29`.
+- **Triage Section & Readability Fixes (`voyager/sources/digest.py`, `voyager/analyzers/incident/workspace.py`, `voyager/analyzers/incident/__init__.py`):**
+  - Fixed `Main anchor` printing a raw Python dict in the digest (now prints the sanitized anchor entity label cleanly).
+  - Synced final reconciled tiers/likelihoods onto `chains["paths"]`, populated Blast Radius `reasons` (plural) in the digest, and excluded unverifiable `Likely Compromise` rows whose chains are `weak`/`unlinked` without direct abuse.
+  - Kept ephemeral tokens/JWTs/session tokens (`verdict == "token"`) out of `At Risk — Verify` on host-proximity alone (only escalated on direct account abuse or active exploit) and summarized passive token rows cleanly in the digest.
+  - Capped inline `credentials:` tags on episode cards to the top 10 prioritized rows (clear passwords first) plus `and N more (values in Credentials found)`.
+- **Attack-First Scenario Logic & High-Volume Password Seed Guard (`voyager/analyzers/incident/episodes.py`, `voyager/analyzers/incident/creds.py`, `voyager/cred_seeds.py`):**
+  - Applied `_same_pattern` to drift changes as well as detections, folded periodic/daily recurring drift spikes (`≥ 3` occurrences spanning `≥` half the period or repeating on a ~24h rhythm) into ONE baseline episode, and ranked linked scenario groups by real attack/high-severity detections ahead of pure drift groups so SQLi/CMD/RCE chains always open `Most likely scenario` and `How it started`.
+  - Classified 16+ char hex trace/span IDs as `TOKEN`, excluded lowercase `Word+Digits` (`identifier_like`) strings from automatic Splunk seed pivoting, and auto-pruned noisy credential seeds matching `> 50,000` Stage-1 events (`MAX_CRED_EVENTS`).
+  - Bumped `REPORT_VERSION = 42`.
+
 ## Release 18.29 (2026-12-14): Fix `"leaked password"` Scrubber Infecting Endpoints, Hostnames & Usernames
 
 - **Root Cause Fixed (`voyager/analyzers/incident/pdf_report.py`, `pdf_binary.py`):**

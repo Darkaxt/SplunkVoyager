@@ -98,7 +98,9 @@ def _shared(a, b, spread):
 
 
 def _same_pattern(a, b):
-    return (a["kind"] == b["kind"] == "detection" and a["source"] == b["source"]
+    """Two episodes of one rule in one source (whether recurring detections or recurring drift spikes)
+    never link to each other."""
+    return (a["kind"] == b["kind"] and a["source"] == b["source"]
             and a["obj"]["f"]["rule"] == b["obj"]["f"]["rule"])
 
 
@@ -147,6 +149,40 @@ def build(res, model, keys=None):
         e.update(inside=[], t=f["t0"], t1=f["t1"] if f["t1"] is not None else f["t0"], source=f["source"])
         eps.append(e)
     eps.sort(key=lambda e: (e["t"] is None, e["t"] or 0, e["kind"] != "change", e["source"]))
+
+    # Finding D1 (14.4 rule applied to drift spikes/busy windows): fold periodic/daily recurring drift
+    # changes (>= 3 occurrences of the same rule in one source with no inside detections, spanning >= half
+    # the investigation period OR repeating on a ~24h daily rhythm) into ONE baseline episode so daily
+    # rhythms never hijack the attack scenario.
+    p0, p1 = (res.get("period") or [None, None])[:2]
+    _RECUR_DRIFT_RULES = ("timeline.spike", "timeline.busy", "timeline.volume", "timeline.offhours")
+    drift_buckets = {}
+    for e in eps:
+        if (e["kind"] == "change" and not e["inside"] and e["t"] is not None
+                and e["obj"]["f"].get("rule") in _RECUR_DRIFT_RULES):
+            drift_buckets.setdefault((e["source"], e["obj"]["f"].get("rule")), []).append(e)
+    folded_ids = set()
+    recurring_ids = set()
+    for grp in drift_buckets.values():
+        if len(grp) < 3:
+            continue
+        ts = sorted(e["t"] for e in grp)
+        span_s = ts[-1] - ts[0]
+        half_period = (p0 is not None and p1 is not None and p1 > p0 and 2 * span_s >= (p1 - p0))
+        gaps = [ts[i + 1] - ts[i] for i in range(len(ts) - 1)]
+        med_gap = sorted(gaps)[len(gaps) // 2] if gaps else 0
+        daily_rhythm = (20 * 3600 <= med_gap <= 28 * 3600)
+        if half_period or daily_rhythm:
+            keep = grp[0]
+            keep["t1"] = max((e["t1"] if e["t1"] is not None else e["t"]) for e in grp)
+            keep["recurring_count"] = len(grp)
+            keep["what"] = f"{keep['what']} (recurring {len(grp)}x baseline rhythm)"
+            recurring_ids.add(id(keep))
+            for dup in grp[1:]:
+                folded_ids.add(id(dup))
+    if folded_ids:
+        eps = [e for e in eps if id(e) not in folded_ids]
+
     for n, e in enumerate(eps, 1):
         e["n"] = f"E{n}"
         e["obj"]["n"] = e["n"]
@@ -158,11 +194,14 @@ def build(res, model, keys=None):
         e["link"], e["led"], e["corr"], e["also"] = None, [], [], []
 
     # the one linker: through the most specific shared entity, never through time alone
+    # (periodic baseline drift rhythms do not link into the attack chain)
     spread = {}
     for e in eps:
+        if id(e) in recurring_ids:
+            continue
         for k in e["linkable"]:
             spread[k] = spread.get(k, 0) + 1
-    timed = [e for e in eps if e["t"] is not None]
+    timed = [e for e in eps if e["t"] is not None and id(e) not in recurring_ids]
     for j, e in enumerate(timed):
         best = None
         for o in reversed(timed[:j]):
@@ -213,11 +252,25 @@ def build(res, model, keys=None):
     for e in eps:
         if e["link"] or e["led"] or e["also"]:
             groups.setdefault(id(find(e)), []).append(e)
-    chains = sorted(groups.values(), key=lambda g: (-len(g), g[0]["t"]))
+    _ATTACK_PHASES = {"access", "execution", "persistence", "exfil", "c2", "valid", "guessing", "network", "credentials"}
+
+    def _group_rank(g):
+        """Finding D2/D3: rank groups holding real attack detections/high-severity signals ahead of
+        pure drift-only groups so real SQLi/CMD/RCE chains always open the Most likely scenario."""
+        g_steps = [s for e in g for s in steps_of(e)]
+        n_high = sum(1 for e in g if e["sev"] == "high")
+        n_attack = sum(1 for s in g_steps if s.get("phase") in _ATTACK_PHASES)
+        n_phases = len({s.get("phase") for s in g_steps if s.get("phase") in _ATTACK_PHASES})
+        n_det = sum(1 for e in g if steps_of(e))
+        return (n_attack == 0 and n_high == 0, -n_phases, -n_high, -n_det, -len(g), g[0]["t"] or 0)
+
+    chains = sorted(groups.values(), key=_group_rank)
     first = min((g[0]["t"] for g in chains), default=None)
     scenario = {id(e) for e in (chains[0] if chains else [])}
     for e in eps:
-        if e["link"] or e["led"] or e["also"]:
+        if id(e) in recurring_ids:
+            e["state"] = "base"
+        elif e["link"] or e["led"] or e["also"]:
             e["state"] = "chain"
         elif e["t"] is None:
             e["state"] = "unlinked"

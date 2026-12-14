@@ -22,6 +22,7 @@ import sys
 from pathlib import Path
 
 MIN_LEN = 6
+MAX_CRED_EVENTS = 50_000                    # a candidate matching >50k Splunk events is noise/common token, not a leaked password
 FOUND = "credentials_found.json"            # written by the report: ref, value, verdict, shape of each row
 UNMAPPED = "credentials_unmapped.json"      # in the investigation folder: tags the user unmapped (kept on "delete all")
 KIND = "credential"
@@ -48,6 +49,10 @@ def is_password(value):
     if v.isascii() and v.isalpha():
         if v.islower() or v.isupper() or (v[0].isupper() and v[1:].islower()):
             return False
+    # Never auto-pivot lowercase <word><digits> identifiers (e.g. server1, node02, test123) across Splunk:
+    # analysts can still click Expand manually if they want to pivot on one.
+    if creds.password_quality(v, verd=creds.CLEAR).get("code") == "identifier_like":
+        return False
     return True
 
 
@@ -121,9 +126,20 @@ def pending_all(ed):
     return pending(ed)
 
 
+def _stage1_total(ed, seed):
+    """Total Stage-1 Splunk events recorded for one seed (0 if unknown)."""
+    try:
+        from voyager import pivot_graph as pg
+        s1 = pg.seed_stage1(Path(ed), seed)
+        return sum(int((d or {}).get("count") or 0) for d in (s1 or {}).values())
+    except Exception:                                    # noqa: BLE001 - best-effort check
+        return 0
+
+
 def auto_added(ed, prune_stale=False):
     """What earlier releases mapped on their own and this one no longer would: the entities the report expanded to
-    (Z3, removed in 14.2), credentials that are not passwords (tokens, encoded keys, syntax/escape garbage), and
+    (Z3, removed in 14.2), credentials that are not passwords (tokens, encoded keys, Word+Digits identifiers,
+    syntax/escape garbage), high-volume noise seeds (> MAX_CRED_EVENTS, e.g. 40M-event common tokens), and
     (when prune_stale is set after a current report) auto-mapped credential seeds no longer found in clear."""
     from voyager.analyzers.incident import creds
     case = _read(Path(ed) / "case.json", {})
@@ -140,6 +156,7 @@ def auto_added(ed, prune_stale=False):
             out.append((s, s["value"]))
         elif (s.get("kind") == KIND or "_cred-" in str(s.get("slug") or "")) and (
                 not is_password(s["value"])
+                or _stage1_total(ed, s) > MAX_CRED_EVENTS
                 or (found_clear is not None and s["value"].strip() not in found_clear)):
             out.append((s, tag(s["value"])))
     return out
