@@ -120,7 +120,7 @@
     const fields = {};
     const grab = (rx) => { const m = rx.exec(s); return m ? m[1].trim() : ""; };
 
-    // Structured JSON logs (Suricata EVE, Linux auditd/auditd JSON, Cloud API cloud audit/cloud audit JSON — complete or multi-line)
+    // Structured JSON logs (Suricata EVE, Linux auditd JSON, Cloud API / OCSF JSON — complete or multi-line)
     const jIdx = s.indexOf("{");
     if (jIdx >= 0) {
       const blob = s.slice(jIdx);
@@ -290,7 +290,7 @@
         }
         return { summary: parts.join(" · "), fields };
       }
-      // 2. Cloud API cloud audit / Cloud API cloud audit (OCSF / cloud audit) JSON (complete OR truncated)
+      // 2. Cloud API / OCSF audit JSON (complete OR truncated)
       const isCloudJson = (obj && (obj.eventName || obj.eventSource || obj.userIdentity || (obj.api && obj.api.operation) || obj.category_name)) ||
         (!obj && (blob.includes('"eventName"') || blob.includes('"eventSource"') || blob.includes('"userIdentity"') ||
           blob.includes('"ExecuteCommand"') || blob.includes('"category_name"') || blob.includes('"api"')));
@@ -303,20 +303,22 @@
         const svcObj = (apiObj.service && typeof apiObj.service === "object") ? apiObj.service : {};
         const reqObj = (apiObj.request && typeof apiObj.request === "object") ? apiObj.request : {};
         const evName = String((obj && obj.eventName) || apiObj.operation || grabStr("operation") || grabStr("eventName") || "");
-        const evSrc = String((obj && obj.eventSource) || svcObj.name || grabStr("eventSource") || "").replace(/\.cloud\.com$/, "");
+        const evSrcRaw = String((obj && obj.eventSource) || svcObj.name || grabStr("eventSource") || "");
+        const evSrc = evSrcRaw ? evSrcRaw.split(".")[0] : "";
         const ui = (obj && obj.userIdentity && typeof obj.userIdentity === "object") ? obj.userIdentity : {};
         const actor = (obj && obj.actor && typeof obj.actor === "object") ? obj.actor : {};
         const actUser = (actor.user && typeof actor.user === "object") ? actor.user : {};
         const unmap = (obj && obj.unmapped && typeof obj.unmapped === "object") ? obj.unmapped : {};
-        let user = String(ui.userName || actUser.name || ui.arn || ui.principalId || "");
+        let user = String(ui.userName || actUser.name || ui.principalId || "");
         if (!user) {
           const iss = unmap["userIdentity.sessionContext.sessionIssuer.userName"] || grabStr("userIdentity\\.sessionContext\\.sessionIssuer\\.userName");
           const sess = (actor.session && actor.session.uid) || "";
           user = String(iss || sess || "");
         }
-        if (user.startsWith("arn:") && user.includes("/")) user = user.split("/").pop();
+        if (user.includes("::") && user.includes("/")) user = user.split("/").pop();
         const srcIp = String((obj && obj.sourceIPAddress) || (obj && obj.src_endpoint && obj.src_endpoint.ip) || grabStr("ip") || grabStr("sourceIPAddress") || "");
-        const region = String((obj && obj.cloudRegion) || (obj && obj.cloud && obj.cloud.region) || grabStr("region") || grabStr("cloudRegion") || "");
+        const regEntry = obj ? Object.entries(obj).find(([k, v]) => /region$/i.test(k) && typeof v === "string" && v) : null;
+        const region = String((regEntry && regEntry[1]) || (obj && obj.cloud && obj.cloud.region) || grabStr("[A-Za-z]*[Rr]egion") || "");
 
         let reqData = (obj && obj.requestParameters) || reqObj.data || null;
         if (typeof reqData === "string" && reqData.trim().startsWith("{")) {
@@ -346,7 +348,7 @@
         if (cmd) cmd = maskCloudSecrets(cmd);
 
         if (evName || evSrc || cmd || user) {
-          const parts = ["Cloud API " + (evName || "API") + (evSrc ? " (" + evSrc + ")" : "")];
+          const parts = ["Cloud API " + (evName || "Event") + (evSrc ? " (" + evSrc + ")" : "")];
           if (container) { fields.container = container; parts.push("container=" + container); }
           if (cluster) { fields.cluster = trunc(cluster, 80); parts.push("cluster=" + trunc(cluster, 50)); }
           if (cmd) { fields.command = cmd.slice(0, 4000); parts.push("cmd=" + trunc(cmd, 140)); }

@@ -1201,7 +1201,7 @@ def _sec_executive(snap, scrub):
             out.append('</tbody></table>')
         if leaks:
             leak_srcs = list(dict.fromkeys(s for c in leaks for s in (c.get("sources") or [])))
-            leak_refs = ", ".join(c.get("ref") or "" for c in leaks[:10] if c.get("ref"))
+            leak_refs = ", ".join(c.get("ref") or "" for c in leaks if c.get("ref"))
             more_l = f" (+{len(leaks) - 10} more)" if len(leaks) > 10 else ""
             out.append(
                 f'<p class="pdf-callout"><strong>Passive Information Leaks in Logs (Hygiene Only):</strong> '
@@ -1570,7 +1570,7 @@ def _sec_logons_and_activity(snap):
         out.append(f'<p class="pdf-callout">{_e(lg["summary"])}</p>')
 
     if profs:
-        for p in profs[:15]:
+        for p in profs:
             hs = p.get("hourly_summary") or {}
             reasons = "".join(f'<span class="pdf-badge b-high">{_e(r)}</span>' for r in (p.get("compromise_reasons") or []))
             rate_s = (f'avg {_num(hs["avg_per_hour"])}/hr · peak {_num(hs["peak_total"])}/hr @ {_utc(hs.get("peak_hour"))}'
@@ -1612,7 +1612,7 @@ def _sec_logons_and_activity(snap):
                            '<table class="pdf-tbl"><thead><tr>'
                            '<th>Log Source</th><th>Events</th><th>Span (UTC)</th><th>Sample</th>'
                            '</tr></thead><tbody>')
-                for s in asrcs[:10]:
+                for s in asrcs:
                     smp_s = ""
                     if s.get("samples"):
                         st, ssum, sraw = s["samples"][0]
@@ -1651,7 +1651,7 @@ def _sec_logons_and_activity(snap):
             if co:
                 out.append('<div class="pdf-chips" style="margin-top:6px"><span class="pdf-muted">Co-occurring entities:</span> ' + "".join(
                     f'<span class="pdf-chip">{_e(c["typ"])}: {_e(c["value"])} ({_num(c["count"])})</span>'
-                    for c in co[:10]
+                    for c in co
                 ) + '</div>')
             if hs.get("top_hours"):
                 out.append('<div class="pdf-chips" style="margin-top:5px"><span class="pdf-muted">Busiest hours (UTC):</span> ' + "".join(
@@ -1690,7 +1690,7 @@ def _sec_key_events(snap, marked_set):
             raw = ev[2] if len(ev) > 2 else ""
             summary = ev[3] if len(ev) > 3 else ""
             fields = dict(ev[4]) if len(ev) > 4 and isinstance(ev[4], dict) else {}
-            # Re-interpret raw JSON/auditd/Suricata/Cloud API OCSF events on the fly when older snapshots lacked
+            # Re-interpret raw JSON/auditd/Suricata/Cloud OCSF events on the fly when older snapshots lacked
             # full `command` or stored SYSCALL.ARGV pointer addresses (`0x55bf...`)
             is_ptr_cmd = bool(fields.get("command") and re.fullmatch(r"(?:0x[0-9a-fA-F]{4,}\s*)+", str(fields["command"]).strip()))
             if raw and (is_ptr_cmd or not fields.get("command")) and (

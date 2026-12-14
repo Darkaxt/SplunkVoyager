@@ -475,7 +475,7 @@ def _workspace_triage(ed, res, model, secrets):
         lines += ["", "##### Credential Triage & Password Quality", "",
                   "| Secret | Type | Quality | Tier | Chain | Account |",
                   "| --- | --- | --- | --- | --- | --- |"]
-        for c in pri_creds[:25]:
+        for c in pri_creds:
             sec_ph = ref_to_secret.get(c.get("ref"), c.get("ref") or "-")
             acct = _track_ent(c.get("account") or "not named", "account") or "not named"
             for h in c.get("hosts") or []:
@@ -495,7 +495,7 @@ def _workspace_triage(ed, res, model, secrets):
         lines += ["", "##### Time-Consistent Compromise Chains", "",
                   "| Target | Tier | Likelihood | Trail |",
                   "| --- | --- | --- | --- |"]
-        for p in paths[:15]:
+        for p in paths:
             tgt = _track_ent(p.get("target") or "", p.get("target_kind") or p.get("target_type") or "")
             hops = p.get("hops") or []
             trail_parts = []
@@ -514,7 +514,7 @@ def _workspace_triage(ed, res, model, secrets):
             )
 
     verifiable_blast = []
-    for b in blast[:15]:
+    for b in blast:
         reasons = [r for r in (b.get("reasons") or ([b["reason"]] if b.get("reason") else [])) if r]
         if not reasons:
             continue
@@ -523,7 +523,7 @@ def _workspace_triage(ed, res, model, secrets):
         verifiable_blast.append((b, reasons))
     if verifiable_blast:
         lines += ["", "##### Blast Radius", ""]
-        for b, reasons in verifiable_blast[:10]:
+        for b, reasons in verifiable_blast:
             kind = str(b.get("kind") or "Asset")
             asset = _track_ent(b.get("asset") or "", "account" if "account" in kind.lower() else "host")
             reason_s = _scrub_secret("; ".join(reasons[:2]))
@@ -533,7 +533,7 @@ def _workspace_triage(ed, res, model, secrets):
 
     if blind:
         lines += ["", "##### Verification Blind Spots", ""]
-        for bs in blind[:6]:
+        for bs in blind:
             lines.append(f"- {_scrub_secret(bs)}")
 
     lines.append("")

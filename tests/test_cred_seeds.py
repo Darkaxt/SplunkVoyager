@@ -388,7 +388,7 @@ class WorkbenchTest(unittest.TestCase):
                 {"value": "203.0.113.9", "slug": "01_ip", "done": True},
                 {"value": CLEAR, "kind": "credential", "slug": "02_cred_valid", "group": "g01_mix", "gi": 0,
                  "earliest": "-7d", "latest": "now"},
-                {"value": "CLD4-HMAC-SHA256", "kind": "credential", "slug": "03_cred_cloud", "group": "g01_mix", "gi": 1,
+                {"value": "CLD4-HMAC-SHA256", "kind": "credential", "slug": "03_cred_hdr", "group": "g01_mix", "gi": 1,
                  "earliest": "-7d", "latest": "now"},
             ],
             "groups": {"g01_mix": {"values": [CLEAR, "CLD4-HMAC-SHA256"], "earliest": "-7d", "latest": "now"}},

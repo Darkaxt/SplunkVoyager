@@ -178,7 +178,7 @@ def _format_argv(seq):
 
 def _audit_cmd_from_execve(ex):
     """Reconstruct full argv command line from Linux auditd EXECVE or PROCTITLE records:
-    supports auditd JSON (`ARGV`, `ARGV_STR`), auditbeat/go-audit (`args`, `argv`, `cmdline`, `proctitle`),
+    supports structured audit JSON (`ARGV`, `ARGV_STR`), auditbeat/go-audit (`args`, `argv`, `cmdline`, `proctitle`),
     classic auditd (`a0`, `a1`, ..., `a0[0]`), and list-wrapped dicts."""
     if isinstance(ex, str):
         return _decode_audit_hex(ex)
@@ -219,7 +219,7 @@ def _audit_cmd_from_execve(ex):
 
 
 def _interpret_json_event(s, host="", headline=""):
-    """Interpret structured JSON logs (Linux auditd JSON, Cloud API cloud audit/cloud audit JSON, generic JSON, even if truncated)
+    """Interpret structured JSON logs (Linux auditd JSON, Cloud API / OCSF JSON, generic JSON, even if truncated)
     into a concise human-readable 1-liner + canonical field chips instead of dumping raw JSON."""
     idx = s.find("{")
     if idx < 0:
@@ -262,7 +262,7 @@ def _interpret_json_event(s, host="", headline=""):
                 fields[k] = v
         return " · ".join(parts), fields
 
-    # 1. Linux auditd / auditd JSON (complete or truncated: {"ID":..., "SYSCALL":{...}, "EXECVE":{...}, "PROCTITLE":{...}})
+    # 1. Linux auditd JSON (complete or truncated: {"ID":..., "SYSCALL":{...}, "EXECVE":{...}, "PROCTITLE":{...}})
     is_audit = (isinstance(obj, dict) and any(k in obj for k in ("SYSCALL", "EXECVE", "PROCTITLE", "CWD"))) or (
         obj is None and ('"SYSCALL"' in blob or '"EXECVE"' in blob or '"PROCTITLE"' in blob)
     )
@@ -335,7 +335,7 @@ def _interpret_json_event(s, host="", headline=""):
                     cmd = _format_argv([v for _, v in a_hits if v])
             if not cmd and grab_raw("proctitle"):
                 cmd = _decode_audit_hex(grab_raw("proctitle"))
-        # Human username (auditd uppercase AUID/UID like 'svc_ops') + numeric uid/auid + SPAWNED_BY parent script
+        # Human username (structured auditd uppercase AUID/UID like 'svc_ops') + numeric uid/auid + SPAWNED_BY parent script
         user_name = ""
         for uk in ("AUID", "UID", "EUID", "acct"):
             uv = str(sc.get(uk) or "").strip()
@@ -393,8 +393,8 @@ def _interpret_json_event(s, host="", headline=""):
                 fields[k] = v
         return " · ".join(parts), fields
 
-    # 2. Cloud API cloud audit / Cloud API cloud audit (OCSF / cloud audit) JSON (complete OR truncated!)
-    is_cloud = (
+    # 2. Cloud API / OCSF audit JSON (complete OR truncated!)
+    is_cloud_api = (
         isinstance(obj, dict) and (
             obj.get("eventName") or obj.get("eventSource") or obj.get("userIdentity")
             or (isinstance(obj.get("api"), dict) and (obj["api"].get("operation") or obj["api"].get("request")))
@@ -402,7 +402,7 @@ def _interpret_json_event(s, host="", headline=""):
     ) or (
         obj is None and any(k in blob for k in ('"eventName"', '"eventSource"', '"userIdentity', '"category_name"', '"api":{"request"', '"operation":"'))
     )
-    if is_cloud:
+    if is_cloud_api:
         from voyager.analyzers import incident as _inc
         fields = {}
 
@@ -423,9 +423,10 @@ def _interpret_json_event(s, host="", headline=""):
         svc_obj = api.get("service") if isinstance(api.get("service"), dict) else {}
         ev_src = str((obj.get("eventSource") if isinstance(obj, dict) else "") or svc_obj.get("name") or _grab_cloud("eventSource") or "").strip()
         if not ev_src:
-            m_svc = re.search(r'"([a-z0-9-]+\.cloud\.com)"', blob)
+            m_svc = re.search(r'"service"\s*:\s*\{[^}]*"name"\s*:\s*"([^"]+)"', blob)
             if m_svc:
                 ev_src = m_svc.group(1)
+        svc_short = ev_src.split(".", 1)[0] if ev_src else ""
         ui = (obj.get("userIdentity") if isinstance(obj, dict) and isinstance(obj.get("userIdentity"), dict) else {}) or {}
         actor = (obj.get("actor") if isinstance(obj, dict) and isinstance(obj.get("actor"), dict) else {}) or {}
         actor_u = (actor.get("user") if isinstance(actor.get("user"), dict) else {}) or {}
@@ -451,12 +452,17 @@ def _interpret_json_event(s, host="", headline=""):
             or unmapped.get("userIdentity.sessionContext.sessionIssuer.userName")
             or unmapped.get("userIdentity.userName")
             or unmapped.get("userIdentity.principalId")
-            or ui.get("arn") or ui.get("principalId") or ""
+            or ui.get("principalId") or ""
         ).strip()
-        if user.startswith("arn:") and "/" in user:
+        if not user and isinstance(ui, dict):
+            for k_ui, v_ui in ui.items():
+                if isinstance(v_ui, str) and "::" in v_ui and "/" in v_ui:
+                    user = v_ui
+                    break
+        if "::" in user and "/" in user:
             user = user.rsplit("/", 1)[-1]
 
-        # Unwrap double-encoded api.request.data or cloud audit requestParameters (e.g. ECS ExecuteCommand)
+        # Unwrap double-encoded api.request.data or requestParameters (e.g. container ExecuteCommand)
         req_data = {}
         req_obj = api.get("request") if isinstance(api.get("request"), dict) else {}
         raw_req = req_obj.get("data") if req_obj else (obj.get("requestParameters") if isinstance(obj, dict) else None)
@@ -473,15 +479,18 @@ def _interpret_json_event(s, host="", headline=""):
         cmd = _inc.mask(cmd_raw)[:4000] if cmd_raw else ""
         container = str(req_data.get("container") or _grab_escaped("container") or "").strip()
         cluster = str(req_data.get("cluster") or _grab_escaped("cluster") or "").strip()
-        if cluster.startswith("arn:") and "/" in cluster:
+        if "::" in cluster and "/" in cluster:
             cluster = cluster.rsplit("/", 1)[-1]
         src_ep = (obj.get("src_endpoint") if isinstance(obj, dict) and isinstance(obj.get("src_endpoint"), dict) else {}) or {}
         src_ip = str((obj.get("sourceIPAddress") if isinstance(obj, dict) else "") or src_ep.get("ip") or _grab_cloud("sourceIPAddress") or "").strip()
         cloud_obj = (obj.get("cloud") if isinstance(obj, dict) and isinstance(obj.get("cloud"), dict) else {}) or {}
-        region = str((obj.get("cloudRegion") if isinstance(obj, dict) else "") or cloud_obj.get("region") or _grab_cloud("cloudRegion") or "").strip()
+        reg_val = ""
+        if isinstance(obj, dict):
+            reg_val = next((v for k, v in obj.items() if k.lower().endswith("region") and isinstance(v, str) and v), "")
+        region = str(reg_val or cloud_obj.get("region") or _grab_cloud(r"[A-Za-z]*[Rr]egion") or "").strip()
         err = str((obj.get("errorCode") if isinstance(obj, dict) else "") or (obj.get("status_code") if isinstance(obj, dict) else "") or "").strip()
 
-        parts = [f"Cloud API {ev_name or 'API Activity'}" + (f" ({ev_src.replace('.cloud.example', '')})" if ev_src else "")]
+        parts = [f"Cloud API {ev_name or 'Event'}" + (f" ({svc_short})" if svc_short else "")]
         if container:
             parts.append(f"container={container}")
         if cluster:
@@ -494,7 +503,7 @@ def _interpret_json_event(s, host="", headline=""):
             parts.append(region)
         if err:
             parts.append(f"error={err}")
-        for k, v in (("command", cmd), ("event", ev_name), ("service", ev_src.replace(".cloud.example", "")),
+        for k, v in (("command", cmd), ("event", ev_name), ("service", svc_short),
                      ("container", container[:60]), ("cluster", cluster[:80]), ("user", user[:80]),
                      ("src_ip", src_ip), ("region", region), ("error", err[:60])):
             if v:
@@ -755,7 +764,7 @@ def _ep_summary(e, res, amount_text):
             fam_name = str(top.get("fam") or "").lower()
             fam = " · ".join(x for x in (top.get("fam"), top.get("action")) if x)
             top_fields = dict(top.get("fields") or {})
-            # Upgrade older PROCTITLE-truncated commands in auditd/auditd kinds from the raw EXECVE record
+            # Upgrade older PROCTITLE-truncated commands in auditd JSON kinds from the raw EXECVE record
             if top.get("raw") and ('"EXECVE"' in str(top["raw"]) or '"SYSCALL"' in str(top["raw"])):
                 j_res = _interpret_json_event(str(top["raw"]))
                 if j_res and j_res[1].get("command"):
@@ -1594,7 +1603,7 @@ def _query_account_activity(ed, profiles_by_low):
                             co_agg[ck] = {"typ": typ, "value": vl, "count": int(n or 0)}
                         else:
                             cur["count"] += int(n or 0)
-                prof["co_entities"] = sorted(co_agg.values(), key=lambda x: (-x["count"], x["typ"], x["value"]))[:15]
+                prof["co_entities"] = sorted(co_agg.values(), key=lambda x: (-x["count"], x["typ"], x["value"]))
     except sqlite3.Error:
         pass
     finally:
@@ -1852,7 +1861,7 @@ _ACTIVE_ATTACK_RULES = frozenset({
     "win.task", "win.service", "leak.tool", "ocsf.finding",
     "net.access", "net.execution",
 })
-_AUTH_SRC_HINT = re.compile(r"(?i)(?:win|dc|ad|ldap|idp|okta|entra|azuread|sso|cloud_audit|auth|pam|ssh|kerberos|radius|vpn)")
+_AUTH_SRC_HINT = re.compile(r"(?i)(?:win|dc|ad|ldap|idp|okta|entra|azuread|sso|cloud_audit|ocsf|auth|pam|ssh|kerberos|radius|vpn)")
 _AUTO_PARENT_HINT = re.compile(r"(?i)(?:deploy|ansible|jenkins|gitlab|github|runner|puppet|chef|cron|systemd|terraform|packer|backup)")
 
 
@@ -2019,7 +2028,7 @@ def _assess_exposure_and_compromise(res, model, out_eps, account_profiles, http_
             who_see = "Network path, proxies, remote server, and log readers"
         elif is_cmdline_exposed:
             exp_vec = "Passed on command line / container exec"
-            who_see = "Host/container process table, auditd/cloud audit, and Splunk log readers"
+            who_see = "Host/container process table, audit logs, and Splunk log readers"
         else:
             exp_vec = "Logged in internal application / telemetry log"
             who_see = "Internal log storage and Splunk readers only"
@@ -2118,7 +2127,7 @@ def _assess_exposure_and_compromise(res, model, out_eps, account_profiles, http_
             medium_risk_signal = True
         if is_cloud_exec:
             medium_risk_signal = True
-            risk_reasons.append("Cloud API session token credentials injected via interactive ECS ExecuteCommand shell")
+            risk_reasons.append("Temporary cloud session credentials injected via interactive container ExecuteCommand shell")
 
         # Mitigating / passive log-hygiene factors
         if pq["code"] == "identifier_like":
@@ -2130,7 +2139,7 @@ def _assess_exposure_and_compromise(res, model, out_eps, account_profiles, http_
         if is_ephemeral:
             mitigating.append(f"Short-lived / non-human {ctype} (not a reusable user password)")
         if is_cloud_sso and not active_compromise_signal:
-            mitigating.append("Initiated by an Cloud API SSO role session (verify if authorized admin work)")
+            mitigating.append("Initiated by a federated SSO role session (verify if authorized admin work)")
         if not is_network_exposed and not active_compromise_signal:
             mitigating.append("Observed in internal logs only (no external exposure or attack correlation seen)")
         if prof and not prof.get("after_lock") and not prof.get("after_failures") and not prof.get("locked") and not active_compromise_signal:
@@ -2298,10 +2307,10 @@ def _assess_exposure_and_compromise(res, model, out_eps, account_profiles, http_
                 "identifier_like": sum(1 for c in cred_assessments if c.get("quality") == "identifier_like"),
             },
         },
-        "blast_radius": blast_radius[:40],
+        "blast_radius": blast_radius,
         "credentials": cred_assessments,
         "by_ref": by_ref,
-        "blind_spots": global_blind_spots[:5],
+        "blind_spots": global_blind_spots,
     }
 
 
@@ -2891,7 +2900,7 @@ def _compute_compromise_chains(res, model, relations, account_profiles, assessme
             "t0": int(anchor_t0) if anchor_t0 is not None else None,
         },
         "candidates": cand_out,
-        "paths": paths_out[:30],
+        "paths": paths_out,
     }
 
 

@@ -144,7 +144,7 @@ class StoreTest(unittest.TestCase):
         self.assertIn("svc_backup", interp_sum)
         self.assertIn("runas.exe", interp_sum)
         self.assertEqual(interp_fields.get("event_id"), "4648")
-        # Release 18.13 (issue #1): Linux auditd JSON & Cloud API cloud audit JSON render as human-readable summaries (never raw JSON)
+        # Release 18.13: Linux auditd JSON & Cloud API audit JSON render as human-readable summaries (never raw JSON)
         audit_json = json.dumps({
             "ID": "1700000200.001:10002",
             "SYSCALL": {"arch": "0xc000003e", "syscall": 59, "success": "yes", "exit": 0, "ppid": 336171,
@@ -161,7 +161,7 @@ class StoreTest(unittest.TestCase):
         self.assertEqual(aud_f.get("cwd"), "/tmp")
         ct_json = json.dumps({
             "eventName": "CreateAccessKey", "eventSource": "iam.cloud.example",
-            "userIdentity": {"userName": "deploy-bot"}, "sourceIPAddress": "203.0.113.9", "cloudRegion": "eu-west-1",
+            "userIdentity": {"userName": "deploy-bot"}, "sourceIPAddress": "203.0.113.9", "region": "eu-west-1",
         })
         ct_sum, ct_f = workspace._interpret_event(ct_json, "cloud")
         self.assertIn("Cloud API CreateAccessKey (iam)", ct_sum)
@@ -341,22 +341,22 @@ class StoreTest(unittest.TestCase):
 
         ev_list = [
             {"kind": "logon", "t": 1700000000, "account": "svc_app", "target": "CORPDB", "target_host": "db-01",
-             "result": "success", "code": "0", "meaning": "success", "src_ip": "10.0.0.5", "src_host": "app-01",
+             "result": "success", "code": "0", "meaning": "success", "src_ip": "192.0.2.5", "src_host": "app-01",
              "os_user": "tomcat", "program": "JDBC Thin Client", "privilege": "", "auth": "DATABASE",
              "via": "", "sourcetype": "corp:db:audit",
              "raw": 'ACTION_NAME="LOGON" USERNAME="svc_app" password=S3cretValue1! OK'},
             {"kind": "logon", "t": 1700000060, "account": "svc_app", "target": "CORPDB", "target_host": "db-01",
-             "result": "success", "code": "0", "meaning": "success", "src_ip": "10.0.0.5", "src_host": "app-01",
+             "result": "success", "code": "0", "meaning": "success", "src_ip": "192.0.2.5", "src_host": "app-01",
              "os_user": "tomcat", "program": "JDBC Thin Client", "privilege": "", "auth": "DATABASE",
              "via": "", "sourcetype": "corp:db:audit",
              "raw": 'ACTION_NAME="LOGON" USERNAME="svc_app" OK'},
             {"kind": "logon", "t": 1700003600, "account": "svc_app", "target": "FINDB", "target_host": "db-02",
-             "result": "locked", "code": "28000", "meaning": "account locked", "src_ip": "10.0.0.9", "src_host": "jump-01",
-             "os_user": "root", "program": "sqlplus", "privilege": "SYSDBA", "auth": "DATABASE",
+             "result": "locked", "code": "28000", "meaning": "account locked", "src_ip": "192.0.2.9", "src_host": "jump-01",
+             "os_user": "root", "program": "dbcli", "privilege": "DBA", "auth": "DATABASE",
              "via": "", "sourcetype": "corp:db:audit",
              "raw": 'ACTION_NAME="LOGON" USERNAME="svc_app" RETURNCODE="28000"'},
             {"kind": "connection", "t": 1700000010, "account": "tomcat", "target": "CORPDB", "target_host": "db-01",
-             "result": "success", "code": "0", "meaning": "connection established", "src_ip": "10.0.0.5",
+             "result": "success", "code": "0", "meaning": "connection established", "src_ip": "192.0.2.5",
              "src_host": "app-01", "os_user": "tomcat", "program": "JDBC Thin Client", "privilege": "",
              "auth": "", "via": "establish", "sourcetype": "corp:db:listener", "raw": "listener ok"},
         ]
@@ -563,7 +563,7 @@ class RouteTest(unittest.TestCase):
             self.assertNotIn(bad, page)
 
     def test_pdf_renders_full_curl_execve_argv_untruncated_raw_and_uncollapsed_ep_hyperlinks(self):
-        """Release 18.18: auditd/auditd EXECVE ARGV reconstructs the full curl command with all arguments,
+        """Release 18.18: auditd EXECVE ARGV reconstructs the full curl command with all arguments,
         PDF keeps raw events untruncated, and ALL E## references stay uncollapsed with #ep-E## hyperlinks."""
         from voyager.analyzers.incident import pdf_report, workspace as ws_mod
         curl_raw = json.dumps({
@@ -610,14 +610,14 @@ class RouteTest(unittest.TestCase):
         self.assertIn("/tmp/staging", page)
 
     def test_auditd_multiline_execve_ignores_syscall_pointers_and_correlates_with_suricata(self):
-        """Release 18.19 (issue #1): auditd JSON with literal newlines inside -d '{...}' and SYSCALL.ARGV pointer
+        """Release 18.19: auditd JSON with literal newlines inside -d '{...}' and SYSCALL.ARGV pointer
         addresses (0x55bf...) rebuilds the full EXECVE curl command (not pointers, not PROCTITLE truncation),
         surfaces user/parent, and directly correlates with matching Suricata EVE alerts in Workspace & PDF."""
         from voyager import families
         from voyager.analyzers.anomalies import rules
         from voyager.analyzers.incident import pdf_report, workspace as ws_mod
 
-        # Exact shape from issue #1 screenshot: SYSCALL.ARGV has 4 hex pointers, EXECVE.ARGV has literal \n inside -d
+        # Invented auditd JSON fixture: SYSCALL.ARGV has 4 hex pointers, EXECVE.ARGV has literal \n inside -d
         audit_raw = (
             '{"ID":"1700000100.001:10001","SYSCALL":{"syscall":59,"success":"yes","pid":989643,"ppid":989634,'
             '"uid":25865,"auid":25865,"comm":"curl","exe":"/usr/bin/curl",'
@@ -629,12 +629,12 @@ class RouteTest(unittest.TestCase):
             '  \\"operation\\": \\"DEPLOY_APPLICATION\\",\n'
             '  \\"artifactId\\": \\"sample-service-pkg\\"\n'
             '}"]},'
-            '"PROCTITLE":{"ARGV":["curl","-v","-i","-u","svc:masked","-k","https://app.example.org/j"]}}'
+            '"PROCTITLE":{"ARGV":["curl","-v","-i","-u","svc:masked","-k","https://app.example.org/a"]}}'
         )
         suricata_raw = json.dumps({
             "timestamp": "2026-11-19T10:00:02.000000+0000", "event_type": "alert",
             "src_ip": "198.51.100.40", "dest_ip": "198.51.100.99", "dest_port": 443,
-            "alert": {"signature": "ET POLICY Curl HTTP POST to App Server Manage API", "signature_id": 2099001,
+            "alert": {"signature": "ET POLICY Curl HTTP POST to App Manage API", "signature_id": 2099001,
                       "category": "Potentially Bad Traffic", "severity": 2},
             "http": {"hostname": "app.example.org", "url": "/api/deploy",
                      "http_method": "POST", "http_user_agent": "curl/7.76.1"},
@@ -698,7 +698,7 @@ class RouteTest(unittest.TestCase):
         self.assertNotIn('<span class="pdf-cmd-lbl">CMD</span><code>0x55bf18b1bae0', page)
 
     def test_pdf_aggregates_identical_corr_and_events_omits_unexplained_spikes_and_compacts_huge_debug_blobs(self):
-        """Release 18.21 (issue #1): identical correlation matches & repeated key events aggregate cleanly with counts,
+        """Release 18.21: identical correlation matches & repeated key events aggregate cleanly with counts,
         unexplained volume spikes are omitted from primary PDF, and giant LLM token-ID debug logs never sprawl."""
         from voyager.analyzers.incident import pdf_report
 
@@ -735,7 +735,7 @@ class RouteTest(unittest.TestCase):
                  "summary": "16,007 events; logons in window: 15,900 successful and 107 failed logons.",
                  "logons_in": "15,900 successful and 107 failed logons",
                  "sev": "medium", "state": "chain", "hosts": [], "det_items": [], "ents": [], "kinds": [], "events": []},
-                # E127: Huge vllm DEBUG log with 600 prompt_token_ids & 'password K121'
+                # E127: Huge DEBUG log with 600 prompt_token_ids & 'password K121'
                 {"id": "E127", "t": 1700005000, "t1": 1700005000, "source": "corp_ops · app:server",
                  "kind": "detection", "what": "App debug", "headline": "New source: app",
                  "summary": huge_summary, "sev": "medium", "state": "chain", "hosts": [], "det_items": [],
@@ -760,17 +760,16 @@ class RouteTest(unittest.TestCase):
         self.assertNotIn("password K121", page)
 
     def test_cloud_ocsf_execute_command_parsed_masked_and_pdf_graph_compacts_outliers_with_source_areas(self):
-        """Release 18.22 (issue #1): truncated Cloud API cloud audit OCSF ExecuteCommand JSON extracts the
-        inner shell command with Cloud API session token secrets masked, and the PDF graph docks far-away disconnected
-        islands tightly beside the main graph while drawing shaded Log Source Area hulls."""
+        """Release 18.22: truncated Cloud OCSF ExecuteCommand JSON extracts the inner shell command with
+        temporary session secrets masked, and the PDF graph docks far-away disconnected islands tightly
+        beside the main graph while drawing shaded Log Source Area hulls."""
         from voyager.analyzers.incident import pdf_report, workspace as ws_mod
 
         akid = "ASIA000000000EXAMPLE"
         secret = "Hyp8aBcDeFgHiJkLmNoPqRsTuVwXyZ012345+/AB"
         token = "IQoJb3JpZ2luX2VjEJ3//////////wEaCWV1LXdlc3QtMSJHMEUCIQD1234567890abcdef"
-        # Truncated Cloud API cloud audit OCSF ExecuteCommand JSON (matches real Splunk E21 screenshot)
         cloud_raw = (
-            '{"actor":{"invoked_by":"Cloud API Internal","session":{"uid":"AROAEXAMPLE:alice.ops"}},"api":{"operation":"ExecuteCommand",'
+            '{"actor":{"invoked_by":"Cloud Internal","session":{"uid":"AROAEXAMPLE:alice.ops"}},"api":{"operation":"ExecuteCommand",'
             '"request":{"data":"{\\"cluster\\":\\"res:cld:ecs:eu-west-1:111:cluster/web-prod\\",\\"container\\":\\"php\\",'
             '\\"command\\":\\"/bin/bash -c \'CLOUD_ACCESS_KEY_ID=' + akid + ' CLOUD_SECRET_ACCESS_KEY=' + secret +
             ' CLOUD_SESSION_TOKEN=' + token + ' /bin/bash\'\\"}"},"service":{"name":"ecs.cloud.example"}},'
@@ -784,7 +783,7 @@ class RouteTest(unittest.TestCase):
         self.assertIn("web-prod", fields.get("cluster", ""))
         self.assertIn("/bin/bash -c", fields.get("command", ""))
         self.assertEqual(fields.get("user"), "ReservedSSO_Admin_12345")
-        # All 3 Cloud API secrets MUST be masked in both summary and fields['command']
+        # All 3 secrets MUST be masked in both summary and fields['command']
         for sec in (akid, secret, token):
             self.assertNotIn(sec, summary)
             self.assertNotIn(sec, fields.get("command", ""))
@@ -796,9 +795,9 @@ class RouteTest(unittest.TestCase):
         nodes = [
             {"id": "key:a", "layer": "key", "typ": "host", "label": "app-01", "sev": "high", "is_key": True, "deg": 2,
              "src": "corp_sec · auditd", "x": 0.0, "y": 0.0},
-            {"id": "ent:ip:1", "layer": "entity", "typ": "ip", "label": "10.0.0.1", "sev": "high", "is_key": False, "deg": 1,
+            {"id": "ent:ip:1", "layer": "entity", "typ": "ip", "label": "192.0.2.1", "sev": "high", "is_key": False, "deg": 1,
              "src": "corp_sec · auditd", "x": 120.0, "y": 40.0},
-            {"id": "ent:ip:2", "layer": "entity", "typ": "ip", "label": "10.0.0.2", "sev": "medium", "is_key": False, "deg": 1,
+            {"id": "ent:ip:2", "layer": "entity", "typ": "ip", "label": "192.0.2.2", "sev": "medium", "is_key": False, "deg": 1,
              "src": "corp_sec · auditd", "x": 60.0, "y": 130.0},
             # Stray disconnected 2-node island sitting way out at (2400, -1800)
             {"id": "ent:host:far1", "layer": "entity", "typ": "host", "label": "ecs-php", "sev": "high", "is_key": False, "deg": 1,
@@ -824,9 +823,9 @@ class RouteTest(unittest.TestCase):
         self.assertLess(vw, 950.0)
         self.assertLess(vh, 650.0)
 
-        # 3. Full PDF rendering of the truncated Cloud API ExecuteCommand event masks secrets & shows CMD box
+        # 3. Full PDF rendering of the truncated ExecuteCommand event masks secrets & shows CMD box
         snap = {
-            "title": "Cloud API Exec Case", "keys": ["ecs-php"], "period": [1700000000, 1700003600], "written": 1700003600,
+            "title": "Cloud Exec Case", "keys": ["ecs-php"], "period": [1700000000, 1700003600], "written": 1700003600,
             "kpis": {"episodes_signal": 1, "high_sev_count": 1}, "answers": [], "series": {},
             "episodes": [{
                 "id": "E21", "t": 1700001000, "t1": 1700001000, "source": "corp_sec · cloud:audit",
@@ -836,7 +835,7 @@ class RouteTest(unittest.TestCase):
             }],
             "relations": [], "entities": [], "logons": {}, "http_analysis": {}, "indicators": [], "actions": [], "scope": [],
         }
-        page = pdf_report.render_pdf_report("Cloud API Exec Case", snap, creds=[], marked=[])
+        page = pdf_report.render_pdf_report("Cloud Exec Case", snap, creds=[], marked=[])
         self.assertIn('<span class="pdf-cmd-lbl">CMD</span>', page)
         self.assertIn("Cloud API ExecuteCommand", page)
         for sec in (akid, secret, token):
@@ -858,7 +857,7 @@ class RouteTest(unittest.TestCase):
                 {"t": 1700001000, "host": "web-prod", "idx": "web", "st": "access", "raw": f"GET /login?user=alice&password={pw_comp}"},
                 {"t": 1700002000, "host": "app-02", "idx": "app", "st": "log", "raw": f"user=bob password={pw_risk}"},
                 {"t": 1700003000, "host": "ai-01", "idx": "corp_ops", "st": "app:server", "raw": f"level=DEBUG user=svc_ai password={pw_leak}"},
-                {"t": 1700004000, "host": "ecs-01", "idx": "cloud", "st": "cloud_audit", "raw": f"X-Cld-Security-Token={tok_leak}"},
+                {"t": 1700004000, "host": "ecs-01", "idx": "corp_cloud", "st": "cloud:audit", "raw": f"X-Cld-Security-Token={tok_leak}"},
             ],
             "logons": {"analysis": {"logons": 50}},
         }
@@ -874,7 +873,7 @@ class RouteTest(unittest.TestCase):
                  "account": "svc_ai", "fields": ["password field"], "channels": ["log"], "sources": ["corp_ops · app:server"],
                  "hosts": ["ai-01"], "t0": 1700003000, "t1": 1700003000, "events": 4, "steps": [{"n": "E3"}], "hits": [2], "runs": []},
                 {"n": "K4", "value": tok_leak, "verdict": "token", "why": "ephemeral", "shape": "70 chars",
-                 "account": "", "fields": ["x-cld-security-token field"], "channels": ["log"], "sources": ["cloud · cloud_audit"],
+                 "account": "", "fields": ["x-cld-security-token field"], "channels": ["log"], "sources": ["corp_cloud · cloud:audit"],
                  "hosts": ["ecs-01"], "t0": 1700004000, "t1": 1700004000, "events": 1, "steps": [{"n": "E4"}], "hits": [3], "runs": []},
             ],
             "steps": [],

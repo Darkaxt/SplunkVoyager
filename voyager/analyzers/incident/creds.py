@@ -35,11 +35,11 @@ _LITERAL_WORDS = frozenset({
     "anonymous", "unknown", "default", "changeme", "placeholder",
 })
 _AUTH_SCHEME_OR_ALG = re.compile(
-    r"(?i)^(?:cloud4-[a-z0-9-]+|cloud|hmac-?sha-?\d+|scram-?sha-?\d+(?:-plus)?|pbkdf2(?:-hmac-sha\d+)?"
+    r"(?i)^(?:[a-z]{2,6}4-[a-z0-9-]+|hmac-?sha-?\d+|scram-?sha-?\d+(?:-plus)?|pbkdf2(?:-hmac-sha\d+)?"
     r"|(?:rs|hs|es|ps)(?:256|384|512)|sha-?(?:1|224|256|384|512)|md5|ed25519|ecdsa|dpop|vapid|hoba|mutual|s3v4)$"
 )
-_SIGNED_HDR_CRED = re.compile(r"(?i)^(?:credential|signedheaders|x-cld-[a-z-]+)=")
-_ARN_OR_URI = re.compile(r"(?i)^(?:arn:|cloud:[a-z0-9-]+:|urn:|https?://|ftps?://|ldaps?://|ssh://|mailto:)")
+_SIGNED_HDR_CRED = re.compile(r"(?i)^(?:credential|signedheaders|x-[a-z]{2,6}-[a-z-]+)=")
+_RESOURCE_URI = re.compile(r"(?i)^(?:[a-z]{2,6}:[a-z0-9-]+:(?:[a-z0-9-]*:){1,3}\S+|urn:|https?://|ftps?://|ldaps?://|ssh://|mailto:)")
 _WILDCARD = re.compile(r"^(?:[A-Za-z0-9_.:\\-]{2,}\.[*+][?]?\$?|(?:[a-z_.-]{2,}|[A-Z_.-]{2,})[*?]+)$")
 _UPPER_SNAKE = re.compile(r"^[A-Z]{2,}(?:_[A-Z]+)+$")
 _CODE_EXPR = re.compile(
@@ -47,7 +47,7 @@ _CODE_EXPR = re.compile(
 )
 _FUNC_CALL = re.compile(r"^[A-Za-z_][\w.]*[\(\[]$")
 _CLOUD_SESSION_TOKEN = re.compile(r"^(?:IQoJb3JpZ2lu|FwoGZXIvYXdz)[A-Za-z0-9+/=_-]{20,}")
-_PRESIGNED = re.compile(r"(?i)(?:X-Cld-Signature|X-Cld-Expires|X-Cld-Credential|X-Cld-Security-Token|cld4_request)")
+_PRESIGNED = re.compile(r"(?i)(?:X-[A-Za-z]{2,6}-(?:Signature|Expires|Credential|Security-Token)|[a-z]{2,6}4_request)")
 _KEYID = re.compile(r"^(?:AKIA|ASIA)[0-9A-Z]{16}$")
 # Release 14.2 (owner, 2026-12-11): a long value of an encoding alphabet with letters and digits (base64, hex, a JWT)
 # is a token or key a program sends, not a password a person types; a passphrase of words has no digits
@@ -86,7 +86,7 @@ def is_noise_placeholder(value):
     for rx, _ in (*_HASH, _REDACTED, _REDACT_WORD):
         if rx.match(v):
             return False
-    if v.lower() in _LITERAL_WORDS or _AUTH_SCHEME_OR_ALG.match(v) or _SIGNED_HDR_CRED.match(v) or _ARN_OR_URI.match(v) or _WILDCARD.match(v):
+    if v.lower() in _LITERAL_WORDS or _AUTH_SCHEME_OR_ALG.match(v) or _SIGNED_HDR_CRED.match(v) or _RESOURCE_URI.match(v) or _WILDCARD.match(v):
         return True
     if _is_code_or_const(v):
         return True
@@ -112,8 +112,8 @@ def verdict(value, *, for_account=False):
             return REDACTED, why
     if _PLACEHOLDERS.match(v):
         return PLACEHOLDER, "a variable or format reference, not a value"
-    if v.lower() in _LITERAL_WORDS or _AUTH_SCHEME_OR_ALG.match(v) or _SIGNED_HDR_CRED.match(v) or _ARN_OR_URI.match(v) or _WILDCARD.match(v):
-        return PLACEHOLDER, "a literal, auth-scheme, wildcard pattern, ARN/URI, or signed-request header parameter, not a credential value"
+    if v.lower() in _LITERAL_WORDS or _AUTH_SCHEME_OR_ALG.match(v) or _SIGNED_HDR_CRED.match(v) or _RESOURCE_URI.match(v) or _WILDCARD.match(v):
+        return PLACEHOLDER, "a literal, auth-scheme, wildcard pattern, resource URI, or signed-header parameter, not a credential value"
     if not for_account and _is_code_or_const(v):
         return PLACEHOLDER, "a code expression or symbolic constant (e.g. NOT_LOGGING_PARAMETER), not a credential value"
     if v.startswith("|") or v.endswith("|") or v.count("|") >= 2:
@@ -121,7 +121,7 @@ def verdict(value, *, for_account=False):
     if not any(c.isalnum() for c in v):
         return PLACEHOLDER, "syntax or escape characters only, not a credential value"
     if _CLOUD_SESSION_TOKEN.match(v) or _PRESIGNED.search(v):
-        return TOKEN, "an ephemeral Cloud API session token / presigned session token; not a reusable human password"
+        return TOKEN, "an ephemeral cloud / presigned session token; not a reusable human password"
     if _JWT.match(v) or _UUID.match(v) or _HEX_ID.match(v) or _ENCODED.match(v):
         return TOKEN, "a token, hex/trace ID, UUID, or encoded key, readable as written; not a password, so not searched on its own"
     if not for_account and len(v) > 80 and " " not in v:
@@ -307,7 +307,7 @@ def collect(text):
         raw_acct = re.sub(r"""(?i)^\b(?:user(?:_?name)?|login|account)["']?\s*[=:]\s*["']?""", "", head)[:-1]
         val = _clean_value(m.group(2), text[m.end(2):m.end(2) + 1])
         whole = raw_acct + ":" + val
-        if _ARN_OR_URI.match(whole) or verdict(whole)[0] != CLEAR:   # ARN/URI ("res:cld:iam::...") or hashed username
+        if _RESOURCE_URI.match(whole) or verdict(whole)[0] != CLEAR:   # cloud resource URI or hashed username
             taken.append((m.start(1) + len(head) - len(raw_acct) - 1, m.end(2)))
         else:
             acct = _clean_account(raw_acct)

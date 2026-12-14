@@ -22,7 +22,6 @@ import sys
 from pathlib import Path
 
 MIN_LEN = 6
-MAX_CRED_EVENTS = 50_000                    # a candidate matching >50k Splunk events is noise/common token, not a leaked password
 FOUND = "credentials_found.json"            # written by the report: ref, value, verdict, shape of each row
 UNMAPPED = "credentials_unmapped.json"      # in the investigation folder: tags the user unmapped (kept on "delete all")
 KIND = "credential"
@@ -136,10 +135,27 @@ def _stage1_total(ed, seed):
         return 0
 
 
+def _is_volume_outlier(ed, seed, case):
+    """Criterion-based check (no fixed event count cap): a candidate password whose Stage-1 event volume
+    is >100x the largest non-credential key entity's Stage-1 volume in the same investigation is a noisy
+    generic log token rather than that investigation's leaked password."""
+    cand_n = _stage1_total(ed, seed)
+    if cand_n <= 0:
+        return False
+    base_counts = [
+        _stage1_total(ed, s)
+        for s in (case.get("seeds") or [])
+        if isinstance(s, dict) and s.get("value")
+        and s.get("kind") != KIND and "_cred-" not in str(s.get("slug") or "")
+    ]
+    base_max = max((n for n in base_counts if n > 0), default=0)
+    return bool(base_max > 0 and cand_n > base_max * 100)
+
+
 def auto_added(ed, prune_stale=False):
     """What earlier releases mapped on their own and this one no longer would: the entities the report expanded to
     (Z3, removed in 14.2), credentials that are not passwords (tokens, encoded keys, Word+Digits identifiers,
-    syntax/escape garbage), high-volume noise seeds (> MAX_CRED_EVENTS, e.g. 40M-event common tokens), and
+    syntax/escape garbage), extreme volume outliers (>100x investigated key entities), and
     (when prune_stale is set after a current report) auto-mapped credential seeds no longer found in clear."""
     from voyager.analyzers.incident import creds
     case = _read(Path(ed) / "case.json", {})
@@ -156,7 +172,7 @@ def auto_added(ed, prune_stale=False):
             out.append((s, s["value"]))
         elif (s.get("kind") == KIND or "_cred-" in str(s.get("slug") or "")) and (
                 not is_password(s["value"])
-                or _stage1_total(ed, s) > MAX_CRED_EVENTS
+                or _is_volume_outlier(ed, s, case)
                 or (found_clear is not None and s["value"].strip() not in found_clear)):
             out.append((s, tag(s["value"])))
     return out

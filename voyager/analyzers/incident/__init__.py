@@ -71,13 +71,13 @@ RULE_PHASE = {"web.sqli": "access", "web.traversal": "access", "web.xss": "acces
 ENTRY = ("probing", "valid", "access", "execution", "persistence")
 # the report's format: raised when a release changes what the report says, so opening an investigation writes its
 # report again once (L6); not the app version, so an unrelated update rewrites nothing
-REPORT_VERSION = 42                       # Release 18.30: Daily-spike baseline folding, attack-first scenario ranking, token triage, E## cred cap & digest hardening
+REPORT_VERSION = 43                       # Release 18.31: Generic vendor-free nomenclature, criterion-based selection (no numeric caps) & clean fixtures
 SEV_ORDER = {"high": 0, "medium": 1, "low": 2}
 
 _KEY = re.compile(r"(-----BEGIN [A-Z ]*PRIVATE KEY-{0,5})(.*?)(-----END [A-Z ]*PRIVATE KEY-----|$)", re.S)
 _SECRET = re.compile(r"(?i)((?:\b|(?<=\\[rnt]))(?:[a-z0-9]+[_-]){0,3}(?:password|passwd|pass|pwd|secret|token|api[_-]?key|access[_-]?key"
                      r"|auth[_-]?token|client[_-]?secret|authorization)[\"']?\s*[=:]\s*[\"']?"
-                     r"(?:(?:basic|bearer|digest|negotiate|ntlm|token|apikey|api[_-]?key|oauth|hawk|kerberos|wsse|cloud4-[a-z0-9-]+|cloud|hmac-?sha-?\d+|scram-?sha-?\d+(?:-plus)?|dpop|vapid|hoba|mutual)\s+)?)((?:(?!\\+(?:[rnt]|[\"']|u00(?:26|22|27|20|3[ce]|0[ad]|09)))[^\s\"'&,;|])+)")
+                     r"(?:(?:basic|bearer|digest|negotiate|ntlm|token|apikey|api[_-]?key|oauth|hawk|kerberos|wsse|[a-z]{2,6}4-[a-z0-9-]+|hmac-?sha-?\d+|scram-?sha-?\d+(?:-plus)?|dpop|vapid|hoba|mutual)\s+)?)((?:(?!\\+(?:[rnt]|[\"']|u00(?:26|22|27|20|3[ce]|0[ad]|09)))[^\s\"'&,;|])+)")
 # an auth scheme and its credential anywhere (field digest, 2026-12-10: "Authorization: Basic <credential>" kept it)
 _SCHEME = re.compile(r"(?i)(\b(?:basic|bearer)\s+)([A-Za-z0-9+/._~-]{12,}=*)")
 _AKID = re.compile(r"\b((?:AKIA|ASIA)[0-9A-Z]{16})\b")
@@ -1278,14 +1278,30 @@ def _card(res, e, examples):
     for o, k in _confirms(e):
         it.append(["confirmed by ", ("a", f"#{o['n']}", o["n"]), f" in {o['source']} via {mask(o['ents'][k])}"])
     if e["creds"]:
-        # Finding C4: show up to 10 prioritized credentials inline (clear passwords first), never 300 tags inline
-        ordered_creds = sorted(e["creds"], key=lambda r: (r.get("verdict") != "in clear", r.get("n") or ""))
-        shown_creds = ordered_creds[:10]
-        extra_n = len(ordered_creds) - len(shown_creds)
-        tail = (f" and {extra_n:,} more (values in Credentials found)" if extra_n else " (values in Credentials found)")
-        it.append(["credentials: "] + [x for i, r in enumerate(shown_creds)
-                                       for x in ([", "] if i else []) + [("a", f"#cred-{r['n']}", r["n"])]]
-                  + [tail])
+        # Criterion-based display (no numeric cap): show every clear credential driving the episode inline;
+        # summarize non-clear verification rows (tokens/hashes/redacted/key IDs) cleanly by verdict.
+        clear_creds = [r for r in e["creds"] if r.get("verdict") == "in clear"]
+        non_clear = [r for r in e["creds"] if r.get("verdict") != "in clear"]
+        if clear_creds:
+            items = [x for i, r in enumerate(clear_creds)
+                     for x in ([", "] if i else []) + [("a", f"#cred-{r['n']}", r["n"])]]
+            if non_clear:
+                by_v = {}
+                for r in non_clear:
+                    v = str(r.get("verdict") or "other")
+                    by_v[v] = by_v.get(v, 0) + 1
+                extra_s = ", ".join(f"{n:,} {v}" for v, n in sorted(by_v.items()))
+                items.append(f"; plus {extra_s} (values in Credentials found)")
+            else:
+                items.append(" (values in Credentials found)")
+            it.append(["credentials: "] + items)
+        else:
+            by_v = {}
+            for r in non_clear:
+                v = str(r.get("verdict") or "other")
+                by_v[v] = by_v.get(v, 0) + 1
+            extra_s = ", ".join(f"{n:,} {v}" for v, n in sorted(by_v.items()))
+            it.append(f"credentials: {extra_s} (no clear secrets; see Credentials found)")
     rl = story.roles_text(e)
     if rl:
         it.append(f"role: {rl}")

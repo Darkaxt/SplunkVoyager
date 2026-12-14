@@ -423,7 +423,7 @@ def build_pure_python_pdf(title: str, snap: dict, creds=None, marked=None,
     # Section 1: Executive Summary & Compromise Triage
     doc.new_page()
     doc.heading("1. Executive Summary & Compromise Triage", kicker="Section 1")
-    for ans in (snap.get("answers") or [])[:10]:
+    for ans in (snap.get("answers") or []):
         doc.bullet(scrub(ans.get("title") or ans.get("key") or "Summary"), scrub(ans.get("headline") or ""))
 
     assess = snap.get("assessment") or {}
@@ -444,13 +444,13 @@ def build_pure_python_pdf(title: str, snap: dict, creds=None, marked=None,
             [[b.get("tier_label") or b.get("tier") or "-",
               f"{b.get('kind', '')} {scrub(b.get('asset', ''))}".strip(),
               b.get("chain_label") or "-",
-              scrub(b.get("reason") or "")] for b in blast[:20]],
+              scrub("; ".join(b.get("reasons") or ([b["reason"]] if b.get("reason") else [])))] for b in blast],
             [1.3, 2.0, 1.5, 3.2],
         )
     blind = assess.get("blind_spots") or []
     if blind:
         doc.subheading("Verification Blind Spots")
-        for bs in blind[:8]:
+        for bs in blind:
             doc.bullet(scrub(bs))
 
     # Section 2: Attack Chain & Signal Episodes
@@ -463,7 +463,7 @@ def build_pure_python_pdf(title: str, snap: dict, creds=None, marked=None,
             ["Ref", "When (UTC)", "Sev", "Summary", "Hosts"],
             [[e.get("id") or "-", _utc_str(e.get("t0")), (e.get("sev") or "low").upper(),
               scrub(e.get("headline") or e.get("title") or ""),
-              ", ".join(scrub(h) for h in (e.get("hosts") or [])[:4]) or "-"] for e in eps[:80]],
+              ", ".join(scrub(h) for h in (e.get("hosts") or [])) or "-"] for e in eps],
             [0.7, 1.5, 0.7, 3.8, 1.5],
         )
     else:
@@ -475,7 +475,7 @@ def build_pure_python_pdf(title: str, snap: dict, creds=None, marked=None,
     c_rows = list(creds or [])
     if c_rows:
         trows = []
-        for c in c_rows[:120]:
+        for c in c_rows:
             is_clear = c.get("verdict") == "in clear"
             val_txt = (f"[REDACTED - {c.get('ref')}]" if (mask_creds and is_clear) else str(c.get("value") or "-"))
             typ_q = str(c.get("cred_type") or "Credential")
@@ -502,7 +502,7 @@ def build_pure_python_pdf(title: str, snap: dict, creds=None, marked=None,
         doc.table(
             ["Account", "OK", "Failed", "Locked", "Reasons"],
             [[scrub(p.get("account") or "-"), str(p.get("ok") or 0), str(p.get("bad") or 0),
-              str(p.get("locked") or 0), ", ".join(p.get("compromise_reasons") or []) or "-"] for p in profs[:25]],
+              str(p.get("locked") or 0), ", ".join(p.get("compromise_reasons") or []) or "-"] for p in profs],
             [1.8, 0.8, 0.8, 0.8, 3.8],
         )
 

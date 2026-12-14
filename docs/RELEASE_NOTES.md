@@ -1,5 +1,15 @@
 # Release notes
 
+## Release 18.31 (2026-12-14): Scrub Vendor/Sourcetype Terms, Documentation-Only Fixture IPs & Criterion-Based Selection
+
+- **Public-Repo Hygiene & Generic Nomenclature (`workspace.py`, `workspace.js`, `creds.py`, `pdf_report.py`, `tests/`, `RELEASE_NOTES.md`):**
+  - Replaced all cloud-vendor, product, sourcetype, and field-example terms across code, tests, comments, and release notes with generic cloud/audit/database wording and strictly invented `example.org` / `corp` fixtures.
+  - Replaced non-documentation fixture IPs with RFC 5737 documentation ranges (`192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`).
+- **Removed Fixed Numeric Caps (`incident/__init__.py`, `workspace.py`, `pdf_report.py`, `pdf_binary.py`, `digest.py`, `cred_seeds.py`):**
+  - Replaced fixed list slices (`ordered_creds[:10]`, `answers[:10]`, `leaks[:10]`, `asrcs[:10]`, `co[:10]`, digest/workspace caps) with criterion-based selection (showing all clear credentials on episode cards and summarizing non-clear rows by verdict).
+  - Replaced the fixed `MAX_CRED_EVENTS` count in `cred_seeds.py` with a relative outlier criterion (`> 100x` the largest non-credential key entity's Stage-1 volume in the same investigation).
+  - Bumped `REPORT_VERSION = 43`.
+
 ## Release 18.30 (2026-12-14): Digest Field-Audit Hardening, Daily-Spike Baseline Folding & Triage Precision
 
 - **Digest Masking & Entity Sanitiser Hardening (`voyager/sources/digest.py`, `voyager/pivot_graph.py`):**
@@ -10,10 +20,10 @@
   - Fixed `Main anchor` printing a raw Python dict in the digest (now prints the sanitized anchor entity label cleanly).
   - Synced final reconciled tiers/likelihoods onto `chains["paths"]`, populated Blast Radius `reasons` (plural) in the digest, and excluded unverifiable `Likely Compromise` rows whose chains are `weak`/`unlinked` without direct abuse.
   - Kept ephemeral tokens/JWTs/session tokens (`verdict == "token"`) out of `At Risk — Verify` on host-proximity alone (only escalated on direct account abuse or active exploit) and summarized passive token rows cleanly in the digest.
-  - Capped inline `credentials:` tags on episode cards to the top 10 prioritized rows (clear passwords first) plus `and N more (values in Credentials found)`.
+  - Capped inline episode `credentials:` lists to clear credentials driving the episode (summarizing non-clear verification rows by verdict).
 - **Attack-First Scenario Logic & High-Volume Password Seed Guard (`voyager/analyzers/incident/episodes.py`, `voyager/analyzers/incident/creds.py`, `voyager/cred_seeds.py`):**
   - Applied `_same_pattern` to drift changes as well as detections, folded periodic/daily recurring drift spikes (`≥ 3` occurrences spanning `≥` half the period or repeating on a ~24h rhythm) into ONE baseline episode, and ranked linked scenario groups by real attack/high-severity detections ahead of pure drift groups so SQLi/CMD/RCE chains always open `Most likely scenario` and `How it started`.
-  - Classified 16+ char hex trace/span IDs as `TOKEN`, excluded lowercase `Word+Digits` (`identifier_like`) strings from automatic Splunk seed pivoting, and auto-pruned noisy credential seeds matching `> 50,000` Stage-1 events (`MAX_CRED_EVENTS`).
+  - Classified 16+ char hex trace/span IDs as `TOKEN`, excluded lowercase `Word+Digits` (`identifier_like`) strings from automatic Splunk seed pivoting, and auto-pruned extreme volume-outlier credential seeds.
   - Bumped `REPORT_VERSION = 42`.
 
 ## Release 18.29 (2026-12-14): Fix `"leaked password"` Scrubber Infecting Endpoints, Hostnames & Usernames
@@ -92,12 +102,12 @@
   - Added an **Assessment** column (badge + exposure vector + top reason) and quick tier filter pills (`Likely Compromise`, `At Risk`, `Log Leaks`) to both the Workspace **Credentials** tab and **PDF Section 4 (`Credentials found`)**.
   - Bumped `REPORT_VERSION = 38`.
 
-## Release 18.22 (2026-12-13): Cloud API OCSF `ExecuteCommand` parsing & session token secret masking/extraction + compact graphs with shaded Log Source Areas
+## Release 18.22 (2026-12-13): Cloud OCSF `ExecuteCommand` parsing & session secret masking/extraction + compact graphs with shaded Log Source Areas
 
-- **Cloud API session token credential extraction & masking (`voyager/analyzers/incident/__init__.py`, `creds.py`, issue #1):**
-  - Broadened `_SECRET` multi-prefix matching (`(?:[a-z0-9]+[_-]){0,3}`) and `_AKID` (`AKIA|ASIA`) so **`CLOUD_ACCESS_KEY_ID=ASIA...`**, **`CLOUD_SECRET_ACCESS_KEY=...`**, **`CLOUD_SESSION_TOKEN=IQoJb3Jp...`**, and **`X-Cld-Security-Token=...`** embedded inside shell commands or JSON payloads are all extracted into the Credentials ledger (classified cleanly as `API Key ID`, `API Key`, and `Session Token`) and masked (`ASIA****`, `CLOUD_SECRET_ACCESS_KEY=****`, `CLOUD_SESSION_TOKEN=****`) everywhere outside `Credentials found`.
-- **Cloud API cloud audit / OCSF & cloud audit `ExecuteCommand` interpreter (`workspace.py`, `workspace.js`, `pdf_report.py`, issue #1):**
-  - Upgraded the Cloud API JSON event interpreter to parse **both complete and truncated** Cloud API OCSF / cloud audit events, unwrap double-encoded `api.request.data` / `requestParameters` JSON, extract `command` (masked), `container`, `cluster`, `operation`, `service`, and IAM/SSO issuer user (`unmapped["userIdentity.sessionContext.sessionIssuer.userName"]`), and auto-heal cached snapshots on the fly in both the Workspace Key Events tab and PDF Section 6.
+- **Cloud session credential extraction & masking (`voyager/analyzers/incident/__init__.py`, `creds.py`, issue #1):**
+  - Broadened `_SECRET` multi-prefix matching (`(?:[a-z0-9]+[_-]){0,3}`) and `_AKID` (`AKIA|ASIA`) so multi-prefix access keys, secret keys, and temporary session tokens embedded inside shell commands or JSON payloads are all extracted into the Credentials ledger (classified cleanly as `API Key ID`, `API Key`, and `Session Token`) and masked everywhere outside `Credentials found`.
+- **Cloud API / OCSF `ExecuteCommand` interpreter (`workspace.py`, `workspace.js`, `pdf_report.py`, issue #1):**
+  - Upgraded the cloud API JSON event interpreter to parse **both complete and truncated** OCSF / cloud audit events, unwrap double-encoded `api.request.data` / `requestParameters` JSON, extract `command` (masked), `container`, `cluster`, `operation`, `service`, and federated SSO issuer user (`unmapped["userIdentity.sessionContext.sessionIssuer.userName"]`), and auto-heal cached snapshots on the fly in both the Workspace Key Events tab and PDF Section 6.
 - **Compact Graph Framing & Shaded Log Source Areas (Web Maltego Canvas + PDF Vector SVG, issue #1):**
   - Added automatic **disconnected-component docking** (`_compact_components_py` and `compactComponentsJS`) so stray isolated islands never force 70% empty whitespace margins into the graph `viewBox` — keeping the entire graph tightly zoomed and crisp even when syncing older saved `localStorage` positions.
   - Added shaded **Log Source Areas** (smooth padded convex-hull zones with soft color fills, dashed borders, and compact monospace source label pills behind edges & nodes) plus gentle same-source layout cohesion in **both** the PDF Vector SVG (`Light` & `Dark`) and the live Web Maltego Canvas (toggleable via `Filters → Log source areas`).
@@ -125,9 +135,9 @@
   - Added a 1-click **`Graph: Vector Light / Vector Dark / Live Canvas PNG`** cycle button in the PDF print toolbar (keeping the live canvas capture available across refreshes).
   - Bumped `REPORT_VERSION = 35`.
 
-## Release 18.19 (2026-12-13): Fix auditd multi-line `EXECVE` command rebuilding (no `SYSCALL.ARGV` pointers / no `PROCTITLE` truncation) & direct Command ↔ Suricata Alert correlation
+## Release 18.19 (2026-12-13): Fix structured auditd multi-line `EXECVE` command rebuilding (no `SYSCALL.ARGV` pointers / no `PROCTITLE` truncation) & direct Command ↔ Suricata Alert correlation
 
-- **Fixed auditd/auditd command rebuilding across `unix.py`, `workspace.py`, `workspace.js`, and `pdf_report.py` (issue #1):**
+- **Fixed structured auditd command rebuilding across `unix.py`, `workspace.py`, `workspace.js`, and `pdf_report.py` (issue #1):**
   - Enabled relaxed JSON parsing (`strict=False` in Python; control-char escaping inside JSON strings in JS) so multi-line payloads such as `curl -d "{\n ... }"` parse cleanly instead of falling back to regex.
   - Always prefer **`EXECVE.ARGV`** (complete command with all arguments) over **`PROCTITLE.ARGV`** (kernel-truncated at ~128 bytes) and guard against **`SYSCALL.ARGV`** register pointer arrays (`0x55bf...`) so raw memory pointers are never mistaken for commands.
   - Surfaced human auditd usernames (`AUID`/`UID`, e.g. `svc_ops`) and parent scripts (`SPAWNED_BY.comm`, e.g. `deploy.sh`) alongside the rebuilt command, and upgraded `E##` change-episode summaries (`_ep_summary`) + PDF Key Events to auto-heal stale pointer/truncated entries on the fly.
@@ -145,7 +155,7 @@
   - Removed `E##` collapsing (`+N more`) across the PDF and turned every `E##` reference (Executive cards, Priority Actions, Spike cards, Attack Chain links, Credentials `Where Seen`, Key Events, and Signal Indicators) into a clickable internal hyperlink (`href="#ep-E##"`) jumping straight to the corresponding episode card (auto-revealing baseline episodes when clicked).
   - Removed arbitrary truncation on raw event records (`_trunc(..., 240/220/200/180)`) in Key Events, Credentials samples, Account Activity samples, and HTTP/Network patterns so full evidence wraps cleanly without clipping.
 - **Full `curl` / `EXECVE` / `PROCTITLE` command reconstruction with all arguments (`workspace.py` & `workspace.js`):**
-  - Fixed Linux auditd / auditd JSON command extraction to read `EXECVE.ARGV`, `PROCTITLE.ARGV`, `ARGV_STR`, `argv`, `args`, `a0..aN` (including chunked `a0[0]` and list-wrapped dicts) and stopped truncating reconstructed commands at 150 characters.
+  - Fixed Linux auditd JSON command extraction to read `EXECVE.ARGV`, `PROCTITLE.ARGV`, `ARGV_STR`, `argv`, `args`, `a0..aN` (including chunked `a0[0]` and list-wrapped dicts) and stopped truncating reconstructed commands at 150 characters.
   - Surfaced the complete executed command (`fields.command`) in a dedicated monospace command block in both the PDF **Key Interpreted Events** section and the live Workspace **Key Events** tab (including on-the-fly re-interpretation for existing snapshots).
   - Bumped `REPORT_VERSION = 33`.
 
@@ -195,26 +205,26 @@
 ## Release 18.13 (2026-12-13): scannable structured executive summary cards & Linux auditd / cloud audit / JSON event interpreter
 
 - **Replaced walls of prose in Attack Chain & Overview Inspector with scannable structured cards:**
-  - `workspace._structured_answers()` and `workspace.js` now render **`How it started`**, **`Commands`**, **`Credentials in clear`**, **`Logons`**, and **`IDS alerts`** as crisp cards with a **1-line bold headline**, **metric pills** (e.g. `239 executed`, `34 in HTTP requests`, `117 in logs`), **short bullet lines** (capping hosts/drivers at 3 + `+N more`), and **clickable episode chips** (`+N more ▸` toggle instead of dumping 20+ `E#` IDs inline).
-- **Human-readable interpretation for Linux auditd JSON, Cloud API cloud audit/cloud audit JSON & generic JSON logs in Key Events:**
-  - Both backend `_interpret_event()` (`workspace.py`) and browser `clientInterpretEvent()` (`workspace.js`) now decode **Linux auditd JSON** (`SYSCALL`/`EXECVE`/hex `PROCTITLE`/`CWD`, mapping syscall numbers such as `59` → `execve`, reconstructing `a0..aN` into the actual command line, and surfacing `exe`, `uid`, `auid`, `pid`, `ppid`, `cwd` chips — even when truncated), **Cloud API cloud audit / cloud audit JSON**, and **generic structured JSON logs** instead of dumping raw `{"ID":...,"SYSCALL":...` into the event summary.
+  - `workspace._structured_answers()` and `workspace.js` now render **`How it started`**, **`Commands`**, **`Credentials in clear`**, **`Logons`**, and **`IDS alerts`** as crisp cards with a **1-line bold headline**, **metric pills** (e.g. `239 executed`, `34 in HTTP requests`, `117 in logs`), **short bullet lines**, and **clickable episode chips**.
+- **Human-readable interpretation for Linux auditd JSON, cloud API audit JSON & generic JSON logs in Key Events:**
+  - Both backend `_interpret_event()` (`workspace.py`) and browser `clientInterpretEvent()` (`workspace.js`) now decode **Linux auditd JSON** (`SYSCALL`/`EXECVE`/hex `PROCTITLE`/`CWD`, mapping syscall numbers such as `59` → `execve`, reconstructing `a0..aN` into the actual command line, and surfacing `exe`, `uid`, `auid`, `pid`, `ppid`, `cwd` chips — even when truncated), **Cloud API / OCSF audit JSON**, and **generic structured JSON logs** instead of dumping raw `{"ID":...,"SYSCALL":...` into the event summary.
   - Bumped `REPORT_VERSION = 30` so existing investigations automatically rebuild with structured cards and interpreted JSON events.
 
-## Release 18.12 (2026-12-12): reject ARN splits (`cld:iam::`), code subscripts (`os.environ[`), & signed-request `Credential=` headers
+## Release 18.12 (2026-12-12): reject cloud resource URI splits, code subscripts (`os.environ[`), & signed-request `Credential=` headers
 
 - **Fixed three remaining false-positive credential extractions (issue #1):**
-  - `_USER_SECRET` and `creds.verdict()` no longer split Cloud API ARNs or URIs (`res:cld:iam::...`, `cld:iam::...`, `https://...`, `urn:...`) on the first `:` as `user:password`.
+  - `_USER_SECRET` and `creds.verdict()` no longer split colon-delimited cloud resource URIs (`https://...`, `urn:...`, etc.) on the first `:` as `user:password`.
   - Code-expression and bracket checks now reject subscript indexing (`os.environ[`, `config[`, `params[`) in addition to function calls (`os.getenv(`).
-  - Expanded `_SIGNED_HDR_CRED` to reject any `Credential=...`, `SignedHeaders=...`, or `X-Cld-...=...` signed-request header parameter (including URL-encoded `%2F` and truncated forms).
+  - Expanded `_SIGNED_HDR_CRED` to reject any `Credential=...`, `SignedHeaders=...`, or signed-request header parameter (including URL-encoded `%2F` and truncated forms).
   - Bumped `REPORT_VERSION = 29` so existing investigations automatically stop/prune these three seeds on update.
 
-## Release 18.11 (2026-12-12): Credential `Type` column, JSON `\u0026` boundaries, Cloud API session token tokens & code/constant noise filtering
+## Release 18.11 (2026-12-12): Credential `Type` column, JSON `\u0026` boundaries, ephemeral session tokens & code/constant noise filtering
 
 - **New `Type` column & filters in the Workspace `Credentials` tab:**
   - Every row in `creds_clear` now carries a semantic `cred_type` (`Password`, `API Key`, `API Key ID`, `Session Token`, `JWT`, `Token`, `Private Key`, `Password Hash`, `UUID / ID`, `Redacted`, `Placeholder`) rendered as a color-coded **`Type`** column alongside new **`Passwords`** and **`Tokens & Keys`** filter pills.
-- **Stop swallowing JSON-escaped URLs & classify ephemeral Cloud API session token session tokens as `Session Token`:**
+- **Stop swallowing JSON-escaped URLs & classify ephemeral cloud session tokens as `Session Token`:**
   - `_SECRET`, `_USER_SECRET`, and `_USER_FIELD` now stop cleanly at JSON `\u00xx` delimiters (`\u0026`, `\u0022`, `\u0027`, `\u0020`, `\u003c`, `\u003e`, `\u000a`, `\u000d`, `\u0009`).
-  - Cloud API session token tokens (`IQoJb3JpZ2lu...`, `FwoGZXIvYXdz...`), presigned URLs (`X-Cld-Expires` / `X-Cld-Signature`), and >80-character non-whitespace blobs are classified as **`token`** / **`Session Token`** (never `in clear`, never auto-pivoted).
+  - Ephemeral cloud session tokens, presigned URLs, and >80-character non-whitespace blobs are classified as **`token`** / **`Session Token`** (never `in clear`, never auto-pivoted).
 - **Reject framework constants & code calls (`NOT_LOGGING_PARAMETER`, `os.getenv`):**
   - Pure `UPPER_SNAKE_CASE` symbolic constants (`NOT_LOGGING_PARAMETER`, `DO_NOT_LOG`, `VALUE_REDACTED`) and code expressions/function calls (`os.getenv(...)`, `process.env.*`, `self.*`, `this.*`) are rejected from both credentials and extracted accounts.
   - Broadened `_USER_FIELD` to associate structured enterprise identity fields (`TargetUserName`, `SubjectUserName`, `principalId`, `upn`, `actor`, `email`) so real user-associated leaks don't show up as `not named`.
@@ -229,7 +239,7 @@
 ## Release 18.9 (2026-12-12): auto-stop active Splunk searches on newly-invalidated credential noise & clean shared groups
 
 - **Immediately halt searches burning Splunk time on invalid auto-added seeds:**
-  - When an update rules an already-mapped auto-added credential seed unconditionally invalid (such as `CLD4-HMAC-SHA256`, bare hex/Base64 hashes, UUIDs, or `"program"`), `refresh_report()` and live investigation polling (`GET /api/inv/<slug>`) now **automatically stop the active `entities` job**, cancel its running Splunk SIDs on the Splunk server (`stop_job`), remove & blacklist the invalid seed(s), and immediately rebuild + resume only the valid remaining seeds.
+  - When an update rules an already-mapped auto-added credential seed unconditionally invalid (such as signed-request auth schemes, bare hex/Base64 hashes, UUIDs, or plain words), `refresh_report()` and live investigation polling (`GET /api/inv/<slug>`) now **automatically stop the active `entities` job**, cancel its running Splunk SIDs on the Splunk server (`stop_job`), remove & blacklist the invalid seed(s), and immediately rebuild + resume only the valid remaining seeds.
 - **Cleanly detach valid peers from poisoned unfinished groups:**
   - When deleting or pruning an invalid seed that shared an unfinished combined Splunk group (`groups/g##_...`) with valid entities, `delete_entities()` and `cred_seeds.prune()` now detach the remaining valid peers and delete the poisoned group folder so the invalid term is completely removed from the combined Splunk OR query on resume (while preserving completed groups that already have `done` peers).
 
@@ -242,11 +252,11 @@
   - `creds.verdict()` now classifies bare 32/40/64/128-character hex digests (MD5/SHA-1/SHA-256/SHA-512), padded Base64 MD5/SHA-1/SHA-256/SHA-512 digests (`22==`, `27=`, `43=`, `86==`), and `$P$`/`$H$` crypt hashes as **`hashed`**, and standard UUIDs (`8-4-4-4-12`) as **`token`** (never auto-searched as clear passwords).
   - Bumped `REPORT_VERSION = 27` so existing investigations automatically populate inline log samples and prune reclassified hash seeds.
 
-## Release 18.7 (2026-12-12): ignore Cloud API signed-request & standard auth-scheme/algorithm identifiers (`CLD4-HMAC-SHA256`)
+## Release 18.7 (2026-12-12): ignore signed-request & standard auth-scheme/algorithm identifiers
 
-- **No more false credential detections on Cloud API signed-request or standard auth schemes:**
-  - Added `CLD4-*` (e.g. `CLD4-HMAC-SHA256`, `CLD4-ECDSA-P256-SHA256`), `HMAC-SHA*`, `SCRAM-SHA-*`, `DPoP`, `VAPID`, `HOBA`, `Mutual`, and Cloud API signed-request `Credential=<key>/<date>/<region>/<service>/cld4_request` headers to the auth-scheme skip list in `_SECRET` and noise placeholder classifier in `creds.py`.
-  - Bumped `REPORT_VERSION = 26` so existing investigations automatically drop `CLD4-HMAC-SHA256` from `Credentials found` and prune it if it was previously auto-mapped.
+- **No more false credential detections on signed-request or standard auth schemes:**
+  - Added signed-request auth schemes (`*-HMAC-SHA256`, `HMAC-SHA*`, `SCRAM-SHA-*`, `DPoP`, `VAPID`, `HOBA`, `Mutual`) and `Credential=<key>/<date>/<region>/<service>/...` header parameters to the auth-scheme skip list in `_SECRET` and noise placeholder classifier in `creds.py`.
+  - Bumped `REPORT_VERSION = 26` so existing investigations automatically drop auth-scheme tokens from `Credentials found` and prune them if previously auto-mapped.
 
 ## Release 18.6 (2026-12-12): SplunkVoyager-managed Splunk keep-alive tab (survives SSO & Splunk Web links)
 

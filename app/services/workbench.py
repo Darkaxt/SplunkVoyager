@@ -1665,7 +1665,7 @@ def refresh_report(slug, include_creds=True):
         except FileNotFoundError:
             pass
         # Release 18.9: if an update just ruled one or more auto-added credential seeds unconditionally invalid
-        # (e.g. CLD4-HMAC-SHA256, bare hashes, "program"), stop any active entity search wasting Splunk time on
+        # (e.g. auth-scheme tokens, bare hashes, plain words), stop any active entity search wasting Splunk time on
         # them, cancel its Splunk SIDs, prune/blacklist the invalid seeds, and immediately resume the valid ones.
         invalid_now = cred_seeds.auto_added(d / "entities", prune_stale=False)
         if invalid_now:
