@@ -60,7 +60,9 @@ RULE_PHASE = {"web.sqli": "access", "web.traversal": "access", "web.xss": "acces
               "timeline.size": "follow",
               # spec R3: detections read through the families
               "win.explicit": "valid", "win.privileges": "valid", "win.account": "persistence",
-              "win.group": "persistence", "win.rc4": "credentials", "win.task": "persistence",
+              "win.group": "persistence", "win.rc4": "credentials", "win.kerb.asrep": "credentials",
+              "win.kerb.delegation": "access", "win.kerb.ntlmv1": "credentials",
+              "win.task": "persistence",
               "win.service": "persistence", "win.webshell": "execution", "unix.sudo": "execution",
               "unix.revshell": "execution", "unix.tmpexec": "execution", "leak.token": "credentials",
               "ps.encoded": "execution", "ps.cradle": "execution", "ps.evasion": "execution",
@@ -74,7 +76,7 @@ RULE_PHASE = {"web.sqli": "access", "web.traversal": "access", "web.xss": "acces
 ENTRY = ("probing", "valid", "access", "execution", "persistence")
 # the report's format: raised when a release changes what the report says, so opening an investigation writes its
 # report again once (L6); not the app version, so an unrelated update rewrites nothing
-REPORT_VERSION = 45                       # Release 18.34: Digest JSON masking & order, attack-first scenario, entity validity, unified secret classifier & triage consistency
+REPORT_VERSION = 46                       # Release 18.35: Kerberos & Windows Auth deep analysis (4768/4769/4770/4771/4648/4624)
 SEV_ORDER = {"high": 0, "medium": 1, "low": 2}
 
 _KEY = re.compile(r"(-----BEGIN [A-Z ]*PRIVATE KEY-{0,5})(.*?)(-----END [A-Z ]*PRIVATE KEY-----|$)", re.S)

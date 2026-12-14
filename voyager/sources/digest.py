@@ -20,7 +20,7 @@ from voyager import families
 from voyager.sources.anonymise import ValueSet, _checked_names, _found, key_ok
 from voyager.sources.shape import KEEP_CLOSE, KEEP_OPEN, keywords, normalize, pieces, segments, token
 
-VERSION = 30                                      # Release 18.34: withhold JSON/percent-encoded cmd bodies, attack-first scenarios, shared entity/API-key filters & reconciled triage order
+VERSION = 31                                      # Release 18.35: Kerberos & Windows Auth deep analysis (4768/4769/4770/4771/4648/4624)
 
 
 def _rules_version() -> str:
@@ -549,6 +549,32 @@ def _workspace_triage(ed, res, model, secrets):
             post_use = _scrub_secret(b.get("post_use") or "")
             tail = f" · post-exposure: {post_use}" if post_use else ""
             lines.append(f"- **{b.get('tier_label') or b.get('tier') or 'At Risk'}** · {kind} {asset}: {reason_s}{tail}")
+
+    ka = snap.get("kerberos_analysis") or {}
+    kst = ka.get("stats") or {}
+    if kst.get("total_auth_events"):
+        lines += ["", "##### Kerberos & Windows Authentication Summary", ""]
+        lines.append(
+            f"- **Telemetry**: {int(kst.get('total_auth_events') or 0):,} auth events · "
+            f"TGT (4768): {int(kst.get('tgt_requests') or 0):,} · "
+            f"TGS (4769): {int(kst.get('tgs_requests') or 0):,} · "
+            f"Renewals (4770): {int(kst.get('ticket_renewals') or 0):,} · "
+            f"Pre-Auth Fail (4771): {int(kst.get('preauth_failures') or 0):,} · "
+            f"RC4: {int(kst.get('rc4_tickets') or 0):,} · AES: {int(kst.get('aes_tickets') or 0):,} · "
+            f"Kerberos logons: {int(kst.get('kerb_logons') or 0):,} · "
+            f"NTLM logons: {int(kst.get('ntlm_logons') or 0):,} · "
+            f"Explicit 4648: {int(kst.get('explicit_4648') or 0):,} · "
+            f"Elevated: {int(kst.get('elevated_logons') or 0):,} · "
+            f"Distinct SPNs: {int(kst.get('distinct_spns') or 0):,} · "
+            f"Explicit targets: {int(kst.get('distinct_explicit_targets') or 0):,}."
+        )
+        for kf in (ka.get("findings") or []):
+            lines.append(
+                f"- **Kerberos finding ({str(kf.get('severity') or 'medium').upper()})** · "
+                f"`{kf.get('rule')}` ({int(kf.get('count') or 0):,} event(s)): {kf.get('title') or ''}"
+            )
+        for kbs in (ka.get("blind_spots") or []):
+            lines.append(f"- **Kerberos visibility note**: {kbs}")
 
     if blind:
         lines += ["", "##### Verification Blind Spots", ""]

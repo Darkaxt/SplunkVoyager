@@ -1980,7 +1980,8 @@ _TIER_LABELS = {
 _ACTIVE_ATTACK_RULES = frozenset({
     "web.cmd", "web.shell", "web.sqli", "web.traversal", "web.injection",
     "unix.revshell", "unix.tmpexec", "win.webshell", "win.account", "win.group",
-    "win.task", "win.service", "leak.tool", "ocsf.finding",
+    "win.task", "win.service", "win.rc4", "win.kerb.asrep", "win.kerb.delegation",
+    "win.kerb.ntlmv1", "leak.tool", "ocsf.finding",
     "ps.encoded", "ps.cradle", "ps.evasion", "ps.creds", "ps.lateral", "ps.persistence",
     "net.access", "net.execution",
 })
@@ -4014,6 +4015,20 @@ def snapshot(res, model, title=None, ed=None):
         http_analysis = http_match.match_http_logs(ed, out_eps)
     from voyager.analyzers.incident import win_match
     windows_analysis = win_match.match_windows_logs(ed, out_eps)
+    kerberos_analysis = {"stats": {"total_auth_events": 0, "kerberos_ticket_events": 0, "tgt_requests": 0,
+                                   "tgs_requests": 0, "ticket_renewals": 0, "preauth_failures": 0,
+                                   "rc4_tickets": 0, "aes_tickets": 0, "des_tickets": 0,
+                                   "kerb_logons": 0, "ntlm_logons": 0, "negotiate_logons": 0,
+                                   "elevated_logons": 0, "distinct_spns": 0, "distinct_explicit_targets": 0,
+                                   "findings_high": 0, "findings_medium": 0, "has_ticket_telemetry": False},
+                         "blind_spots": [], "findings": [], "encryption_breakdown": [], "spn_targets": [],
+                         "explicit_targets": [], "kerb_failures": [], "auth_packages": [], "logon_types": [],
+                         "account_summary": []}
+    try:
+        from voyager.analyzers.incident import kerberos as _kerb
+        kerberos_analysis = _kerb.analyze_kerberos(ed, out_eps)
+    except ImportError:
+        pass
     cmd_ids_links = _correlate_commands_and_ids(out_eps)
     sources_graph = _sources_graph(res, out_eps, ents, http_analysis)
     account_profiles = _account_profiles(res, model, ed=ed)
@@ -4056,6 +4071,11 @@ def snapshot(res, model, title=None, ed=None):
         "ps_decoded_count": windows_analysis["stats"]["decoded_payloads"],
         "logon_ps_chains_count": windows_analysis["stats"]["logon_sessions_joined"],
         "applocker_blocked_count": windows_analysis["stats"]["applocker_blocked"],
+        "kerb_auth_events": (kerberos_analysis.get("stats") or {}).get("total_auth_events", 0),
+        "kerb_ticket_events": (kerberos_analysis.get("stats") or {}).get("kerberos_ticket_events", 0),
+        "kerb_rc4_tickets": (kerberos_analysis.get("stats") or {}).get("rc4_tickets", 0),
+        "kerb_findings_high": (kerberos_analysis.get("stats") or {}).get("findings_high", 0),
+        "kerb_findings_medium": (kerberos_analysis.get("stats") or {}).get("findings_medium", 0),
         "logons_total": total_logons,
         "logons_ok": ok_logons,
         "logons_fail": max(0, total_logons - ok_logons),
@@ -4072,6 +4092,7 @@ def snapshot(res, model, title=None, ed=None):
         "relations": relations,
         "http_analysis": http_analysis,
         "windows_analysis": windows_analysis,
+        "kerberos_analysis": kerberos_analysis,
         "assessment": {k: v for k, v in assessment.items() if k != "by_ref"},
         "kpis": kpis,
         "how_it_started": inc.how_it_started(ep),

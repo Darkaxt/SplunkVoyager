@@ -42,7 +42,7 @@ def flows(events):
     f = defaultdict(lambda: {"n": Counter(), "accounts": Counter(), "first": None, "last": None, "kinds": Counter(),
                              "codes": Counter()})
     for e in events:
-        if e["kind"] == "alert logon":
+        if e["kind"] in ("alert logon", "kerberos"):
             continue
         x = f[(src_label(e), dst_label(e))]
         x["n"][e["result"]] += 1

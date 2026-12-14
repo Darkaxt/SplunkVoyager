@@ -35,6 +35,15 @@ RULES = (
     Rule("win.rc4", "auth", "high", "Kerberos service ticket with RC4",
          "a Windows event 4769 whose ticket encryption type is RC4 (0x17 or 0x18): the ticket a Kerberoasting tool "
          "asks for", None),
+    Rule("win.kerb.asrep", "auth", "high", "Kerberos TGT without pre-authentication (AS-REP)",
+         "a Windows event 4768 with PreAuthType 0: TGT issued without Kerberos pre-authentication (AS-REP roasting)",
+         None),
+    Rule("win.kerb.delegation", "auth", "high", "Kerberos S4U / service ticket delegation",
+         "a Windows event 4769 with TransmittedServices populated: Kerberos S4U / delegation ticket request",
+         None),
+    Rule("win.kerb.ntlmv1", "auth", "high", "NTLMv1 / LM authentication downgrade",
+         "a Windows event 4624 authenticated with LM or NTLM V1 (weak legacy authentication downgrade)",
+         None),
     Rule("win.task", "exec", "medium", "Scheduled task created", "a Windows event 4698: a scheduled task was created",
          None),
     Rule("win.service", "exec", "medium", "Service installed",
@@ -58,7 +67,7 @@ BY_ID.update(_ps.BY_ID)
 
 KEYWORDS = ("http/", "status", "eventid", "eventcode", "event_id", "4688", "4648", "4672", "4104", "4103",
             "powershell", "pwsh", "scriptblocktext", "frombase64string", "downloadstring",
-            "4720", "4728", "4732", "4756", "4769", "4698", "7045", "4697",
+            "4720", "4728", "4732", "4756", "4768", "4769", "4770", "4698", "7045", "4697", "ntlm v1",
             "sudo", "/dev/tcp", "/dev/udp", "nc ", "ncat", "netcat", "socat", "mkfifo", "pty.spawn", "/tmp/",
             "/dev/shm/", "/var/tmp/", "class_uid", "operation",
             # vault reads (op=read, secret paths), Sysmon process events, HTTP records without a
@@ -68,7 +77,7 @@ KEYWORDS = ("http/", "status", "eventid", "eventcode", "event_id", "4688", "4648
 _NON_HTTP_KW = (
     "eventid", "eventcode", "event_id", "4688", "4648", "4672", "4104", "4103",
     "powershell", "pwsh", "scriptblocktext", "frombase64string", "downloadstring",
-    "4720", "4728", "4732", "4756", "4769", "4698", "7045", "4697",
+    "4720", "4728", "4732", "4756", "4768", "4769", "4770", "4698", "7045", "4697", "ntlm v1",
     "sudo", "/dev/tcp", "/dev/udp", "nc ", "ncat", "netcat", "socat", "mkfifo", "pty.spawn",
     "/tmp/", "/dev/shm/", "/var/tmp/", "class_uid", "operation", "op=", "secret", "sysmon",
 )
@@ -105,6 +114,15 @@ def _windows(got, ids):
         ids.append(rid)
     if eid == "4769" and str(got.get("ticket_encryption") or "").lower() in RC4:
         ids.append("win.rc4")
+    if eid == "4768" and str(got.get("preauth_type") or "").strip() == "0" \
+            and str(got.get("status_code") or "0x0").strip().lower() in ("", "0x0", "0"):
+        ids.append("win.kerb.asrep")
+    ts = str(got.get("transmitted_services") or "").strip()
+    if eid == "4769" and ts and ts != "-":
+        ids.append("win.kerb.delegation")
+    lm = str(got.get("lm_package") or "").strip().lower()
+    if eid == "4624" and lm and ("ntlm v1" in lm or lm == "lm"):
+        ids.append("win.kerb.ntlmv1")
     if (eid == "4688" or (eid == "1" and "sysmon" in str(got.get("channel") or "").lower())) \
             and _base(got.get("parent_process")) in WEB_PROCESSES and _base(got.get("process")) in SHELLS:
         ids.append("win.webshell")

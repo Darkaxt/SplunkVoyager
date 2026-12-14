@@ -3646,8 +3646,11 @@
     const sigEps = (snap.episodes || []).filter((e) => e.state !== "base" && !e.marked).length;
     const httpCnt = ((snap.http_analysis || {}).stats || {}).matched_payloads || 0;
     const winSt = (snap.windows_analysis || {}).stats || {};
-    const psCnt = winSt.ps_groups || 0;
-    const psAlert = (winSt.ps_high || 0) > 0 || (winSt.decoded_payloads || 0) > 0 || (winSt.applocker_blocked || 0) > 0;
+    const kerbSt = (snap.kerberos_analysis || {}).stats || {};
+    const kerbCnt = (kerbSt.findings_high || 0) + (kerbSt.findings_medium || 0) + (kerbSt.kerberos_ticket_events ? 1 : 0);
+    const psCnt = (winSt.ps_groups || 0) + (kerbSt.findings_high || 0) + (kerbSt.findings_medium || 0);
+    const psAlert = (winSt.ps_high || 0) > 0 || (winSt.decoded_payloads || 0) > 0 || (winSt.applocker_blocked || 0) > 0 ||
+      (kerbSt.findings_high || 0) > 0 || (kerbSt.rc4_tickets || 0) > 0;
     const credCnt = (S.creds || []).length;
     const clearCredCnt = (S.creds || []).filter((c) => c.verdict === "in clear" || c.verdict === "clear").length;
     const entCnt = (snap.indicators || []).length + ((snap.logons || {}).rows || []).length;
@@ -3666,7 +3669,7 @@
     setTab("chain", "Attack Chain", sigEps, sigEps > 0);
     setTab("events", "Key Events", evCnt, false);
     setTab("http", "HTTP & Network", httpCnt, httpCnt > 0);
-    setTab("powershell", "PowerShell & Win", psCnt, psAlert);
+    setTab("powershell", "Win · PS & Kerberos", psCnt || (kerbCnt > 0 ? kerbCnt : (kerbSt.total_auth_events ? 1 : 0)), psAlert);
     setTab("creds", "Credentials", credCnt, clearCredCnt > 0);
     setTab("entities", "Entities", entCnt, false);
   }
@@ -4260,12 +4263,17 @@
       return true;
     });
 
-    if (!filtered.length && !chains.length && !alRows.length) {
+    const ka = S.snap.kerberos_analysis || { stats: {}, blind_spots: [], findings: [], encryption_breakdown: [], spn_targets: [], explicit_targets: [], kerb_failures: [], auth_packages: [], logon_types: [], account_summary: [] };
+    const hasKerb = Boolean((ka.stats && ka.stats.total_auth_events) || (ka.findings && ka.findings.length) ||
+      (ka.spn_targets && ka.spn_targets.length) || (ka.explicit_targets && ka.explicit_targets.length) ||
+      (ka.kerb_failures && ka.kerb_failures.length));
+
+    if (!filtered.length && !chains.length && !alRows.length && !hasKerb) {
       host.appendChild(el("div", {
         class: "dk-empty",
         text: groups.length
           ? "No PowerShell payloads match the active filter."
-          : "No PowerShell executions, correlated Windows logon chains, or AppLocker script records found in this investigation.",
+          : "No PowerShell executions, Kerberos/Windows auth telemetry, correlated logon chains, or AppLocker script records found in this investigation.",
       }));
       return;
     }
@@ -4387,6 +4395,212 @@
       atbl.appendChild(atbody);
       host.appendChild(atbl);
     }
+
+    if (hasKerb) {
+      renderKerberosSection(host, ka, q);
+    }
+  }
+
+  function renderKerberosSection(host, ka, q) {
+    const kst = ka.stats || {};
+    const wrap = el("div", { id: "ws-kerb-section", style: { marginTop: "18px", paddingTop: "12px", borderTop: "1px solid var(--b)" } });
+    wrap.appendChild(el("h4", { class: "dk-subhead", text: "Kerberos & Windows Authentication Deep Analysis" }));
+    const summaryLine = "Analyzed " + fmtNum(kst.total_auth_events || 0) + " Windows auth events · " +
+      "TGT (4768): " + fmtNum(kst.tgt_requests || 0) + " · " +
+      "TGS (4769): " + fmtNum(kst.tgs_requests || 0) + " · " +
+      "Renewals (4770): " + fmtNum(kst.ticket_renewals || 0) + " · " +
+      "Pre-Auth Fail (4771): " + fmtNum(kst.preauth_failures || 0) + " · " +
+      "RC4: " + fmtNum(kst.rc4_tickets || 0) + " · AES: " + fmtNum(kst.aes_tickets || 0) + " · " +
+      "Kerberos logons: " + fmtNum(kst.kerb_logons || 0) + " · NTLM: " + fmtNum(kst.ntlm_logons || 0) + " · " +
+      "Explicit 4648: " + fmtNum(kst.explicit_4648 || 0) + " · Elevated: " + fmtNum(kst.elevated_logons || 0);
+    wrap.appendChild(el("div", { class: "ins-k", style: { marginBottom: "8px" }, text: summaryLine }));
+
+    for (const bs of (ka.blind_spots || [])) {
+      wrap.appendChild(el("div", {
+        style: {
+          marginBottom: "8px", padding: "8px 10px", borderRadius: "6px",
+          background: "rgba(251, 191, 36, 0.10)", border: "1px solid rgba(251, 191, 36, 0.35)",
+          fontSize: "12px", color: "#fde68a",
+        },
+        text: "Visibility note: " + bs,
+      }));
+    }
+
+    const matchQ = (parts) => !q || parts.filter(Boolean).join(" ").toLowerCase().includes(q);
+
+    // 1. Kerberos & Auth Attack Findings
+    const findings = (ka.findings || []).filter((f) => matchQ([
+      f.rule, f.title, f.summary, ...(f.accounts || []), ...(f.hosts || []), ...(f.src_ips || []), ...(f.services || []),
+    ]));
+    if (findings.length) {
+      wrap.appendChild(el("h5", { class: "dk-subhead", text: "Kerberos & Auth Findings (" + findings.length + ")" }));
+      const ftbl = el("table", { class: "dk-table" },
+        el("thead", null, el("tr", null,
+          el("th", { text: "Sev" }), el("th", { text: "Finding" }), el("th", { text: "Count" }),
+          el("th", { text: "Summary" }), el("th", { text: "Accounts & Source IPs" }),
+          el("th", { text: "Services / Targets" }))));
+      const ftbody = el("tbody");
+      for (const f of findings) {
+        const sv = String(f.severity || "medium").toLowerCase();
+        ftbody.appendChild(el("tr", null,
+          el("td", null, el("span", { class: "badge b-" + (sv === "high" ? "high" : (sv === "medium" ? "med" : "low")), text: sv.toUpperCase() })),
+          el("td", { style: { fontWeight: 600 }, text: (f.title || f.rule || "") + "\n" + (f.rule || "") }),
+          el("td", { class: "mono", text: fmtNum(f.count || 0) }),
+          el("td", { text: f.summary || "" }),
+          el("td", { class: "mono", style: { fontSize: "11px" }, text: ((f.accounts || []).join(", ") || "—") + "\n" + ((f.src_ips || []).join(", ") || "—") }),
+          el("td", { class: "mono", style: { fontSize: "11px" }, text: ((f.services || []).join(", ") || (f.hosts || []).join(", ") || "—") })));
+      }
+      ftbl.appendChild(ftbody);
+      wrap.appendChild(ftbl);
+    }
+
+    // 2. Auth Packages & Logon Types (4624/4625 breakdown)
+    const pkgs = ka.auth_packages || [];
+    const ltypes = ka.logon_types || [];
+    if (pkgs.length || ltypes.length) {
+      const grid = el("div", { style: { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(300px, 1fr))", gap: "12px", marginTop: "10px" } });
+      if (pkgs.length) {
+        const pBox = el("div", null, el("h5", { class: "dk-subhead", text: "Authentication Packages (4624 / 4625)" }));
+        const ptbl = el("table", { class: "dk-table" },
+          el("thead", null, el("tr", null, el("th", { text: "Package" }), el("th", { text: "OK" }), el("th", { text: "Fail" }), el("th", { text: "Share" }))));
+        const ptb = el("tbody");
+        for (const r of pkgs) {
+          ptb.appendChild(el("tr", null,
+            el("td", { class: "mono", style: { fontWeight: 600 }, text: r.package || "—" }),
+            el("td", { class: "mono", text: fmtNum(r.ok || 0) }),
+            el("td", { class: "mono", text: fmtNum(r.fail || 0) }),
+            el("td", { class: "mono", text: (r.pct !== undefined ? r.pct + "%" : "—") })));
+        }
+        ptbl.appendChild(ptb);
+        pBox.appendChild(ptbl);
+        grid.appendChild(pBox);
+      }
+      if (ltypes.length) {
+        const lBox = el("div", null, el("h5", { class: "dk-subhead", text: "Logon Types & Elevation" }));
+        const ltbl = el("table", { class: "dk-table" },
+          el("thead", null, el("tr", null,
+            el("th", { text: "Type" }), el("th", { text: "OK" }), el("th", { text: "Fail" }),
+            el("th", { text: "Kerberos" }), el("th", { text: "NTLM" }), el("th", { text: "Elevated" }))));
+        const ltb = el("tbody");
+        for (const r of ltypes) {
+          ltb.appendChild(el("tr", null,
+            el("td", { class: "mono", text: (r.code || "?") + " · " + (r.label || "Other") }),
+            el("td", { class: "mono", text: fmtNum(r.ok || 0) }),
+            el("td", { class: "mono", text: fmtNum(r.fail || 0) }),
+            el("td", { class: "mono", text: fmtNum(r.kerberos || 0) }),
+            el("td", { class: "mono", text: fmtNum(r.ntlm || 0) }),
+            el("td", { class: "mono", text: fmtNum(r.elevated || 0) })));
+        }
+        ltbl.appendChild(ltb);
+        lBox.appendChild(ltbl);
+        grid.appendChild(lBox);
+      }
+      wrap.appendChild(grid);
+    }
+
+    // 3. Encryption Type Breakdown (4768/4769)
+    const encs = ka.encryption_breakdown || [];
+    if (encs.length) {
+      wrap.appendChild(el("h5", { class: "dk-subhead", style: { marginTop: "12px" }, text: "Kerberos Ticket Encryption Profile (4768 / 4769)" }));
+      const etbl = el("table", { class: "dk-table" },
+        el("thead", null, el("tr", null,
+          el("th", { text: "Code" }), el("th", { text: "Algorithm" }), el("th", { text: "Risk" }),
+          el("th", { text: "TGT (4768)" }), el("th", { text: "TGS (4769)" }), el("th", { text: "Total" }))));
+      const etb = el("tbody");
+      for (const r of encs) {
+        const rk = String(r.risk || "unknown");
+        const bCls = rk === "critical" || rk === "weak" ? "b-high" : (rk === "strong" ? "b-low" : "b-src");
+        etb.appendChild(el("tr", null,
+          el("td", { class: "mono", text: r.code || "—" }),
+          el("td", { class: "mono", text: r.label || "—" }),
+          el("td", null, el("span", { class: "badge " + bCls, text: rk.toUpperCase() })),
+          el("td", { class: "mono", text: fmtNum(r.tgt || 0) }),
+          el("td", { class: "mono", text: fmtNum(r.tgs || 0) }),
+          el("td", { class: "mono", text: fmtNum(r.total || 0) })));
+      }
+      etbl.appendChild(etb);
+      wrap.appendChild(etbl);
+    }
+
+    // 4. Service Tickets / SPNs Accessed (4769)
+    const spns = (ka.spn_targets || []).filter((r) => matchQ([
+      r.service, r.account, ...(r.src_ips || []), ...(r.dcs || []), ...(r.transmitted_services || []),
+    ]));
+    if (spns.length) {
+      wrap.appendChild(el("h5", { class: "dk-subhead", style: { marginTop: "12px" }, text: "Kerberos Service Tickets / SPNs Accessed (4769 · " + spns.length + ")" }));
+      const stbl = el("table", { class: "dk-table" },
+        el("thead", null, el("tr", null,
+          el("th", { text: "Service / SPN" }), el("th", { text: "Account" }), el("th", { text: "Count" }),
+          el("th", { text: "Encryption" }), el("th", { text: "Source IPs" }), el("th", { text: "DCs / Delegation" }))));
+      const stb = el("tbody");
+      for (const r of spns) {
+        const encCell = el("td", { class: "mono" });
+        if (r.rc4_count > 0) encCell.appendChild(el("span", { class: "badge b-high", style: { marginRight: "4px" }, text: "RC4 " + r.rc4_count }));
+        if (r.aes_count > 0) encCell.appendChild(el("span", { class: "badge b-low", style: { marginRight: "4px" }, text: "AES " + r.aes_count }));
+        if (!r.rc4_count && !r.aes_count) encCell.appendChild(document.createTextNode((r.enc_types || []).join(", ") || "—"));
+        const dcInfo = [(r.dcs || []).join(", "), (r.transmitted_services || []).length ? ("Delegated: " + r.transmitted_services.join(", ")) : ""].filter(Boolean).join("\n") || "—";
+        stb.appendChild(el("tr", null,
+          el("td", { class: "mono", style: { fontWeight: 600 }, text: r.service || "—" }),
+          el("td", { class: "mono", text: r.account || "—" }),
+          el("td", { class: "mono", text: fmtNum(r.count || 0) }),
+          encCell,
+          el("td", { class: "mono", style: { fontSize: "11px" }, text: (r.src_ips || []).join(", ") || "—" }),
+          el("td", { class: "mono", style: { fontSize: "11px" }, text: dcInfo })));
+      }
+      stbl.appendChild(stb);
+      wrap.appendChild(stbl);
+    }
+
+    // 5. Explicit Credential Targets (4648)
+    const exps = (ka.explicit_targets || []).filter((r) => matchQ([
+      r.target_server, r.target_info, r.subject_account, r.target_account, r.process, ...(r.hosts || []), ...(r.src_ips || []),
+    ]));
+    if (exps.length) {
+      wrap.appendChild(el("h5", { class: "dk-subhead", style: { marginTop: "12px" }, text: "Explicit Credential Destinations (Event 4648 · " + exps.length + ")" }));
+      const xtbl = el("table", { class: "dk-table" },
+        el("thead", null, el("tr", null,
+          el("th", { text: "Target Server / SPN" }), el("th", { text: "Process" }),
+          el("th", { text: "Subject → Target Account" }), el("th", { text: "Hosts & Source IPs" }),
+          el("th", { text: "Count" }))));
+      const xtb = el("tbody");
+      for (const r of exps) {
+        const tgt = r.target_server + (r.target_info && r.target_info !== r.target_server ? ("\n" + r.target_info) : "");
+        xtb.appendChild(el("tr", null,
+          el("td", { class: "mono", style: { fontWeight: 600 }, text: tgt || "—" }),
+          el("td", { class: "mono", style: { fontSize: "11px" }, text: r.process || "—" }),
+          el("td", { class: "mono", style: { fontSize: "11px" }, text: (r.subject_account || "—") + " → " + (r.target_account || "—") }),
+          el("td", { class: "mono", style: { fontSize: "11px" }, text: [(r.hosts || []).join(", "), (r.src_ips || []).join(", ")].filter(Boolean).join("\n") || "—" }),
+          el("td", { class: "mono", text: fmtNum(r.count || 0) })));
+      }
+      xtbl.appendChild(xtb);
+      wrap.appendChild(xtbl);
+    }
+
+    // 6. Decoded Kerberos Failures (4771 / 4768 / 4769)
+    const fails = (ka.kerb_failures || []).filter((r) => matchQ([
+      r.event_id, r.status_code, r.status_name, r.meaning, r.account, ...(r.src_ips || []), ...(r.dcs || []), ...(r.services || []),
+    ]));
+    if (fails.length) {
+      wrap.appendChild(el("h5", { class: "dk-subhead", style: { marginTop: "12px" }, text: "Decoded Kerberos Failures (4771 / 4768 / 4769 · " + fails.length + ")" }));
+      const ktbl = el("table", { class: "dk-table" },
+        el("thead", null, el("tr", null,
+          el("th", { text: "Event" }), el("th", { text: "Status & Meaning" }), el("th", { text: "Account" }),
+          el("th", { text: "Source IPs" }), el("th", { text: "DCs / Services" }), el("th", { text: "Count" }))));
+      const ktb = el("tbody");
+      for (const r of fails) {
+        ktb.appendChild(el("tr", null,
+          el("td", { class: "mono", text: r.event_id || "—" }),
+          el("td", { class: "mono", style: { fontSize: "11px" }, text: (r.status_code || "") + " · " + (r.status_name || "") + "\n" + (r.meaning || "") }),
+          el("td", { class: "mono", text: r.account || "—" }),
+          el("td", { class: "mono", style: { fontSize: "11px" }, text: (r.src_ips || []).join(", ") || "—" }),
+          el("td", { class: "mono", style: { fontSize: "11px" }, text: [(r.dcs || []).join(", "), (r.services || []).join(", ")].filter(Boolean).join("\n") || "—" }),
+          el("td", { class: "mono", text: fmtNum(r.count || 0) })));
+      }
+      ktbl.appendChild(ktb);
+      wrap.appendChild(ktbl);
+    }
+
+    host.appendChild(wrap);
   }
 
   function inferCredType(c) {
@@ -4980,6 +5194,22 @@
             el("span", { style: { marginRight: "5px", color: "#67e8f9" }, text: isOpen ? "▾" : "▸" }),
             el("span", { text: p.account }),
             p.is_compromised ? el("span", { class: "badge b-high", style: { marginLeft: "6px" }, text: "⚠" }) : null);
+          const paCell = el("td", { class: "mono", style: { fontSize: "11px" } }, el("span", { text: paList }));
+          const hasKerbData = Boolean(((S.snap.kerberos_analysis || {}).stats || {}).total_auth_events);
+          if (hasKerbData && (paList.toLowerCase().includes("kerberos") || (p.top_auth || []).some(([s]) => String(s || "").toLowerCase().includes("kerberos")))) {
+            paCell.appendChild(el("button", {
+              class: "dk-pill",
+              style: { marginLeft: "6px", padding: "1px 6px", fontSize: "10px" },
+              text: "Kerberos analysis →",
+              onclick: (ev) => {
+                ev.stopPropagation();
+                S.psFilter.q = String(p.account || "");
+                setActiveTab("powershell");
+                const sec = $("#ws-kerb-section");
+                if (sec) sec.scrollIntoView({ behavior: "smooth", block: "start" });
+              },
+            }));
+          }
           tbody.appendChild(el("tr", {
             style: { cursor: "pointer" },
             onclick: () => {
@@ -4994,7 +5224,7 @@
             el("td", { class: "mono" }, p.bad ? el("span", { class: "badge b-high", text: fmtNum(p.bad) }) : "0"),
             el("td", { class: "mono" }, p.locked ? el("span", { class: "badge " + (p.after_lock ? "b-high" : "b-med"), text: String(p.locked) + (p.after_lock ? " · OK after" : "") }) : "0"),
             el("td", { class: "mono", style: { fontSize: "11px" }, text: srcList }),
-            el("td", { class: "mono", style: { fontSize: "11px" }, text: paList }),
+            paCell,
             el("td", { class: "mono", style: { fontSize: "11px", color: "#93c5fd" }, text: actList })));
           if (isOpen) {
             tbody.appendChild(el("tr", { class: "acct-drill-row" },

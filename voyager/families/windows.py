@@ -35,6 +35,20 @@ _CLASSIC = {
     (None, "Host Application"): "script_block",
     (None, "Service Name"): "service",
     (None, "Ticket Encryption Type"): "ticket_encryption",
+    (None, "Ticket Options"): "ticket_options",
+    (None, "Pre-Authentication Type"): "preauth_type",
+    (None, "Transmitted Services"): "transmitted_services",
+    (None, "Failure Code"): "status_code",
+    (None, "Result Code"): "status_code",
+    (None, "Status"): "status_code",
+    (None, "Sub Status"): "sub_status",
+    (None, "Target Server Name"): "target_server",
+    (None, "Additional Information"): "target_info",
+    (None, "Package Name (NTLM only)"): "lm_package",
+    (None, "Key Length"): "key_length",
+    (None, "Elevated Token"): "elevated_token",
+    (None, "Impersonation Level"): "impersonation_level",
+    (None, "Logon Process"): "logon_process",
     (None, "Object Name"): "object",
     (None, "Share Name"): "object",
     (None, "Authentication Package"): "auth_package",
@@ -54,12 +68,15 @@ class Windows(Family):
         '<EventID[^>]*>\\d{1,5}<',
         '\\bMicrosoft-Windows-[A-Za-z-]+',
     )
-    version = 4
+    version = 5
     fields = ("event_id", "computer", "channel", "target_account", "target_domain", "subject_account",
               "subject_domain", "subject_logon_id", "target_logon_id", "logon_type", "auth_package",
-              "src_ip", "workstation", "process_id", "new_process_id", "process", "parent_process",
-              "command_line", "script_block", "script_block_id", "file_path", "file_hash", "policy_name",
-              "rule_name", "task_name", "action_name", "service", "ticket_encryption", "object")
+              "logon_process", "lm_package", "key_length", "elevated_token", "impersonation_level",
+              "src_ip", "workstation", "target_server", "target_info", "process_id", "new_process_id",
+              "process", "parent_process", "command_line", "script_block", "script_block_id",
+              "file_path", "file_hash", "policy_name", "rule_name", "task_name", "action_name",
+              "service", "ticket_encryption", "ticket_options", "preauth_type", "transmitted_services",
+              "status_code", "sub_status", "object")
     aliases = {
         "event_id": ["eventid", "eventcode", "event_id", "event.code", "winlog.event_id"],
         "computer": ["computer", "computername", "winlog.computer_name"],
@@ -72,8 +89,15 @@ class Windows(Family):
         "target_logon_id": ["targetlogonid"],
         "logon_type": ["logontype", "logon_type"],
         "auth_package": ["authenticationpackagename", "authenticationpackage"],
+        "logon_process": ["logonprocessname", "logonprocess"],
+        "lm_package": ["lmpackagename"],
+        "key_length": ["keylength"],
+        "elevated_token": ["elevatedtoken"],
+        "impersonation_level": ["impersonationlevel"],
         "src_ip": ["ipaddress", "clientaddress", "sourcenetworkaddress"],
         "workstation": ["workstationname", "workstation"],
+        "target_server": ["targetservername"],
+        "target_info": ["targetinfo"],
         "process_id": ["processid", "targetprocessid", "callerprocessid", "clientprocessid"],
         "new_process_id": ["newprocessid"],
         "process": ["newprocessname", "processname", "image", "callerimagename"],
@@ -89,6 +113,11 @@ class Windows(Family):
         "action_name": ["actionname"],
         "service": ["servicename"],
         "ticket_encryption": ["ticketencryptiontype"],
+        "ticket_options": ["ticketoptions"],
+        "preauth_type": ["preauthtype"],
+        "transmitted_services": ["transmittedservices"],
+        "status_code": ["status", "failurecode", "resultcode"],
+        "sub_status": ["substatus"],
         "object": ["objectname", "objectdn", "sharename"],
     }
     text_labels = frozenset({f"{s} / {lab}" for s, lab in _CLASSIC if s} | set(_ANY_SECTION))
@@ -143,6 +172,8 @@ class Windows(Family):
             out.append(("process", f["parent_process"].lower(), "started", "process", f["process"].lower()))
         if eid in ("4688", "1") and subject and f.get("process"):
             out.append(("account", subject, "ran", "process", f["process"].lower()))
+        if eid == "4648" and target and f.get("target_server") and f["target_server"] != "-":
+            out.append(("account", target, "explicit-auth-to", "host", f["target_server"].lower()))
         if f.get("service") and target:
             out.append(("account", target, "requested-ticket-for", "service", f["service"]))
         if f.get("object") and subject:

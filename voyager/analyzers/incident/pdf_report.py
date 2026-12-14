@@ -1870,6 +1870,130 @@ def _sec_windows_powershell(snap, scrub):
     return "\n".join(out), len(groups) + len(chains)
 
 
+def _sec_kerberos_auth(snap, scrub):
+    ka = snap.get("kerberos_analysis") or {}
+    st = ka.get("stats") or {}
+    findings = ka.get("findings") or []
+    spns = ka.get("spn_targets") or []
+    exps = ka.get("explicit_targets") or []
+    fails = ka.get("kerb_failures") or []
+    pkgs = ka.get("auth_packages") or []
+    ltypes = ka.get("logon_types") or []
+    encs = ka.get("encryption_breakdown") or []
+    if not st.get("total_auth_events") and not findings and not spns and not exps and not fails:
+        return "", 0
+    out = ['<section class="pdf-sec pdf-break" id="sec-kerberos">'
+           '<h2>Kerberos &amp; Windows Authentication Analysis</h2>']
+    out.append(
+        f'<p class="ws-marks-note">Analyzed {int(st.get("total_auth_events") or 0):,} Windows auth events · '
+        f'TGT (4768): {int(st.get("tgt_requests") or 0):,} · TGS (4769): {int(st.get("tgs_requests") or 0):,} · '
+        f'Renewals (4770): {int(st.get("ticket_renewals") or 0):,} · '
+        f'Pre-Auth Fail (4771): {int(st.get("preauth_failures") or 0):,} · '
+        f'RC4: {int(st.get("rc4_tickets") or 0):,} · AES: {int(st.get("aes_tickets") or 0):,} · '
+        f'Kerberos logons: {int(st.get("kerb_logons") or 0):,} · NTLM: {int(st.get("ntlm_logons") or 0):,} · '
+        f'Explicit 4648: {int(st.get("explicit_4648") or 0):,} · Elevated: {int(st.get("elevated_logons") or 0):,}.</p>'
+    )
+    for bs in (ka.get("blind_spots") or []):
+        out.append(f'<p class="pdf-note"><strong>Visibility note:</strong> {_e(scrub(bs))}</p>')
+    if findings:
+        out.append(f'<h3>Kerberos &amp; Auth Attack Findings ({len(findings)})</h3>')
+        out.append('<table class="pdf-tbl"><thead><tr>'
+                   '<th>Sev</th><th>Finding</th><th>Count</th><th>Summary</th><th>Accounts &amp; IPs</th><th>Services / Targets</th>'
+                   '</tr></thead><tbody>')
+        for f in findings:
+            sev = str(f.get("severity") or "medium").lower()
+            accts_ips = _e(scrub(", ".join(f.get("accounts") or []) or "—")) + "<br>" + _e(scrub(", ".join(f.get("src_ips") or []) or "—"))
+            svcs = _e(scrub(", ".join(f.get("services") or f.get("hosts") or []) or "—"))
+            out.append(
+                f'<tr><td><span class="pdf-b {sev}">{_e(sev.upper())}</span></td>'
+                f'<td><strong>{_e(f.get("title") or f.get("rule") or "")}</strong><br><span class="mono">{_e(f.get("rule") or "")}</span></td>'
+                f'<td class="mono">{int(f.get("count") or 0):,}</td>'
+                f'<td>{_e(scrub(f.get("summary") or ""))}</td>'
+                f'<td class="mono">{accts_ips}</td><td class="mono">{svcs}</td></tr>'
+            )
+        out.append('</tbody></table>')
+    if pkgs or ltypes:
+        if pkgs:
+            out.append('<h3>Authentication Packages (4624 / 4625)</h3>')
+            out.append('<table class="pdf-tbl"><thead><tr><th>Package</th><th>OK</th><th>Fail</th><th>Share</th></tr></thead><tbody>')
+            for r in pkgs:
+                out.append(
+                    f'<tr><td class="mono">{_e(r.get("package") or "—")}</td>'
+                    f'<td class="mono">{int(r.get("ok") or 0):,}</td>'
+                    f'<td class="mono">{int(r.get("fail") or 0):,}</td>'
+                    f'<td class="mono">{_e(str(r.get("pct")) + "%" if r.get("pct") is not None else "—")}</td></tr>'
+                )
+            out.append('</tbody></table>')
+        if ltypes:
+            out.append('<h3>Logon Types &amp; Elevation</h3>')
+            out.append('<table class="pdf-tbl"><thead><tr><th>Type</th><th>OK</th><th>Fail</th><th>Kerberos</th><th>NTLM</th><th>Elevated</th></tr></thead><tbody>')
+            for r in ltypes:
+                out.append(
+                    f'<tr><td class="mono">{_e(str(r.get("code") or "?"))} · {_e(r.get("label") or "Other")}</td>'
+                    f'<td class="mono">{int(r.get("ok") or 0):,}</td>'
+                    f'<td class="mono">{int(r.get("fail") or 0):,}</td>'
+                    f'<td class="mono">{int(r.get("kerberos") or 0):,}</td>'
+                    f'<td class="mono">{int(r.get("ntlm") or 0):,}</td>'
+                    f'<td class="mono">{int(r.get("elevated") or 0):,}</td></tr>'
+                )
+            out.append('</tbody></table>')
+    if encs:
+        out.append('<h3>Kerberos Ticket Encryption Profile (4768 / 4769)</h3>')
+        out.append('<table class="pdf-tbl"><thead><tr><th>Code</th><th>Algorithm</th><th>Risk</th><th>TGT</th><th>TGS</th><th>Total</th></tr></thead><tbody>')
+        for r in encs:
+            rk = str(r.get("risk") or "unknown")
+            bcls = "high" if rk in ("critical", "weak") else "low"
+            out.append(
+                f'<tr><td class="mono">{_e(r.get("code") or "—")}</td>'
+                f'<td class="mono">{_e(r.get("label") or "—")}</td>'
+                f'<td><span class="pdf-b {bcls}">{_e(rk.upper())}</span></td>'
+                f'<td class="mono">{int(r.get("tgt") or 0):,}</td>'
+                f'<td class="mono">{int(r.get("tgs") or 0):,}</td>'
+                f'<td class="mono">{int(r.get("total") or 0):,}</td></tr>'
+            )
+        out.append('</tbody></table>')
+    if spns:
+        out.append(f'<h3>Kerberos Service Tickets / SPNs Accessed (4769 · {len(spns)})</h3>')
+        out.append('<table class="pdf-tbl"><thead><tr><th>SPN / Service</th><th>Account</th><th>Count</th><th>RC4</th><th>AES</th><th>Source IPs</th></tr></thead><tbody>')
+        for r in spns:
+            out.append(
+                f'<tr><td class="mono">{_e(scrub(r.get("service") or "—"))}</td>'
+                f'<td class="mono">{_e(scrub(r.get("account") or "—"))}</td>'
+                f'<td class="mono">{int(r.get("count") or 0):,}</td>'
+                f'<td class="mono">{int(r.get("rc4_count") or 0):,}</td>'
+                f'<td class="mono">{int(r.get("aes_count") or 0):,}</td>'
+                f'<td class="mono">{_e(scrub(", ".join(r.get("src_ips") or []) or "—"))}</td></tr>'
+            )
+        out.append('</tbody></table>')
+    if exps:
+        out.append(f'<h3>Explicit Credential Destinations (Event 4648 · {len(exps)})</h3>')
+        out.append('<table class="pdf-tbl"><thead><tr><th>Target Server</th><th>Process</th><th>Subject → Target</th><th>Count</th></tr></thead><tbody>')
+        for r in exps:
+            who = _e(scrub(r.get("subject_account") or "—")) + " → " + _e(scrub(r.get("target_account") or "—"))
+            out.append(
+                f'<tr><td class="mono">{_e(scrub(r.get("target_server") or "—"))}</td>'
+                f'<td class="mono">{_e(scrub(r.get("process") or "—"))}</td>'
+                f'<td class="mono">{who}</td>'
+                f'<td class="mono">{int(r.get("count") or 0):,}</td></tr>'
+            )
+        out.append('</tbody></table>')
+    if fails:
+        out.append(f'<h3>Decoded Kerberos Failures (4771 / 4768 / 4769 · {len(fails)})</h3>')
+        out.append('<table class="pdf-tbl"><thead><tr><th>Event</th><th>Status &amp; Meaning</th><th>Account</th><th>Source IPs</th><th>Count</th></tr></thead><tbody>')
+        for r in fails:
+            st_lbl = _e(str(r.get("status_code") or "")) + " · " + _e(str(r.get("status_name") or "")) + "<br>" + _e(str(r.get("meaning") or ""))
+            out.append(
+                f'<tr><td class="mono">{_e(str(r.get("event_id") or "—"))}</td>'
+                f'<td class="mono">{st_lbl}</td>'
+                f'<td class="mono">{_e(scrub(r.get("account") or "—"))}</td>'
+                f'<td class="mono">{_e(scrub(", ".join(r.get("src_ips") or []) or "—"))}</td>'
+                f'<td class="mono">{int(r.get("count") or 0):,}</td></tr>'
+            )
+        out.append('</tbody></table>')
+    out.append('</section>')
+    return "\n".join(out), len(findings) + len(spns) + len(exps)
+
+
 def _sec_indicators_and_scope(snap):
     inds = snap.get("indicators") or []
     scope = snap.get("scope") or []
@@ -2615,6 +2739,7 @@ def render_pdf_report(title, snap, creds=None, marked=None, slug="", report_vers
     sec_events, n_events = _sec_key_events(snap, marked_set)
     sec_http, n_http = _sec_http_network(snap)
     sec_ps, n_ps = _sec_windows_powershell(snap, scrub)
+    sec_kerb, n_kerb = _sec_kerberos_auth(snap, scrub)
     sec_scope, n_inds = _sec_indicators_and_scope(snap)
 
     toc = [
@@ -2644,9 +2769,13 @@ def render_pdf_report(title, snap, creds=None, marked=None, slug="", report_vers
                     "Attack-stage classification and matched web/network payloads across targeted sites.",
                     f"{n_http} match(es)"))
     if sec_ps:
-        toc.append(("8" if sec_http else "7", "sec-powershell", "PowerShell & Windows Execution Analysis",
+        toc.append((str(len(toc) + 1), "sec-powershell", "PowerShell & Windows Execution Analysis",
                     "Deduplicated PowerShell payloads with Base64/obfuscation decoding, intent classification, and LogonId chains.",
                     f"{n_ps} item(s)"))
+    if sec_kerb:
+        toc.append((str(len(toc) + 1), "sec-kerberos", "Kerberos & Windows Authentication Analysis",
+                    "TGT/TGS ticket profile, RC4/AES encryption, SPNs accessed, 4648 explicit credential destinations, decoded 4771 failures, and protocol/logon-type breakdown.",
+                    f"{n_kerb} item(s)"))
     if sec_scope:
         toc.append((str(len(toc) + 1), "sec-scope", "Signal Indicators & Investigation Scope",
                     "Extracted signal indicators, log sources read/unpulled, and detection criteria.",
@@ -2665,6 +2794,7 @@ def render_pdf_report(title, snap, creds=None, marked=None, slug="", report_vers
         sec_events,
         sec_http,
         sec_ps,
+        sec_kerb,
         sec_scope,
     ]
 
