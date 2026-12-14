@@ -31,28 +31,12 @@ def tag(value):
     return "cred-" + hashlib.sha256(value.encode("utf-8")).hexdigest()[:8]
 
 
-def is_password(value):
-    """A value searched on its own: in clear, MIN_LEN..80 characters, not a token, encoded key,
-    escaped-JSON/header/pipe/syntax artifact, or plain single-word dictionary/identifier token."""
+def is_password(value, fields=(), verd=""):
+    """Single source of truth shared with credential triage (creds.is_expandable_password):
+    True ONLY for genuine clear passwords (never API keys, cloud secret-access-keys, tokens,
+    escaped-JSON/header/pipe/syntax artifacts, plain single-case words, or Word+Digits identifiers)."""
     from voyager.analyzers.incident import creds
-    v = str(value).strip()
-    if len(v) < MIN_LEN or len(v) > 80 or creds.verdict(v)[0] != creds.CLEAR:
-        return False
-    if re.search(r"\\+[rnt\"']|`", v):
-        return False
-    if v.startswith(("\\", "|")) or v.endswith(("\\", "|")) or "\\\\" in v or v.count("|") >= 2:
-        return False
-    # Never auto-pivot a plain single-case ASCII word (e.g. "program", "failed", "service") or single TitleCase
-    # word (e.g. "Password", "Exception") across the entire Splunk cluster: real leaked passwords have either
-    # digits/symbols, multiple words/separators, or mixed non-TitleCase casing.
-    if v.isascii() and v.isalpha():
-        if v.islower() or v.isupper() or (v[0].isupper() and v[1:].islower()):
-            return False
-    # Never auto-pivot lowercase <word><digits> identifiers (e.g. server1, node02, test123) across Splunk:
-    # analysts can still click Expand manually if they want to pivot on one.
-    if creds.password_quality(v, verd=creds.CLEAR).get("code") == "identifier_like":
-        return False
-    return True
+    return creds.is_expandable_password(value, fields=fields, verd=verd, min_len=MIN_LEN)
 
 
 def label(value, ed=None):
@@ -106,7 +90,8 @@ def found(ed):
 
 
 def pending(ed):
-    """The values to search: in clear, MIN_LEN or more, not mapped, not unmapped; in the report's order."""
+    """The values to search: genuine clear passwords (never API keys/tokens), MIN_LEN or more,
+    not mapped, not unmapped; in the report's order."""
     from voyager.analyzers.incident import creds
     case = _read(Path(ed) / "case.json", {})
     have = {s.get("value") for s in case.get("seeds", []) if isinstance(s, dict)}
@@ -114,8 +99,13 @@ def pending(ed):
     out = []
     for r in found(ed):
         v = (r.get("value") or "").strip()            # as the search maps it
-        if r.get("verdict") == creds.CLEAR and is_password(v) and v not in have and tag(v) not in gone \
-                and v not in out:
+        fields = r.get("fields") or ()
+        verd = r.get("verdict") or ""
+        ctype = r.get("cred_type") or ""
+        if ctype and ctype != "Password":
+            continue
+        if verd == creds.CLEAR and is_password(v, fields=fields, verd=verd) and v not in have \
+                and tag(v) not in gone and v not in out:
             out.append(v)
     return out
 
@@ -154,27 +144,45 @@ def _is_volume_outlier(ed, seed, case):
 
 def auto_added(ed, prune_stale=False):
     """What earlier releases mapped on their own and this one no longer would: the entities the report expanded to
-    (Z3, removed in 14.2), credentials that are not passwords (tokens, encoded keys, Word+Digits identifiers,
-    syntax/escape garbage), extreme volume outliers (>100x investigated key entities), and
-    (when prune_stale is set after a current report) auto-mapped credential seeds no longer found in clear."""
+    (Z3, removed in 14.2), credentials that are not passwords (API keys, secret access keys, tokens, encoded keys,
+    Word+Digits identifiers, syntax/escape garbage), extreme volume outliers (>100x investigated key entities), and
+    (when prune_stale is set after a current report) auto-mapped credential seeds no longer found as expandable
+    clear passwords."""
     from voyager.analyzers.incident import creds
     case = _read(Path(ed) / "case.json", {})
     found_path = Path(ed) / FOUND
+    found_rows = found(ed) if found_path.is_file() else []
+    by_val_fields = {}
+    by_val_non_pw = set()
+    for r in found_rows:
+        rv = str(r.get("value") or "").strip()
+        if not rv:
+            continue
+        by_val_fields.setdefault(rv, set()).update(r.get("fields") or ())
+        if (r.get("cred_type") and r.get("cred_type") != "Password") or (
+                r.get("verdict") and r.get("verdict") != creds.CLEAR):
+            by_val_non_pw.add(rv)
     found_clear = None
     if prune_stale and found_path.is_file():
-        found_clear = {str(r.get("value") or "").strip() for r in found(ed)
-                       if r.get("verdict") == creds.CLEAR}
+        found_clear = {str(r.get("value") or "").strip() for r in found_rows
+                       if r.get("verdict") == creds.CLEAR
+                       and (not r.get("cred_type") or r.get("cred_type") == "Password")
+                       and is_password(str(r.get("value") or "").strip(),
+                                       fields=r.get("fields") or (), verd=r.get("verdict") or "")}
     out = []
     for s in case.get("seeds", []):
         if not isinstance(s, dict) or not s.get("value"):
             continue
         if s.get("expanded"):
             out.append((s, s["value"]))
-        elif (s.get("kind") == KIND or "_cred-" in str(s.get("slug") or "")) and (
-                not is_password(s["value"])
-                or _is_volume_outlier(ed, s, case)
-                or (found_clear is not None and s["value"].strip() not in found_clear)):
-            out.append((s, tag(s["value"])))
+        elif (s.get("kind") == KIND or "_cred-" in str(s.get("slug") or "")):
+            sv = s["value"].strip()
+            s_fields = tuple(by_val_fields.get(sv, ()))
+            if (sv in by_val_non_pw
+                    or not is_password(sv, fields=s_fields)
+                    or _is_volume_outlier(ed, s, case)
+                    or (found_clear is not None and sv not in found_clear)):
+                out.append((s, tag(s["value"])))
     return out
 
 

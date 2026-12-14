@@ -137,10 +137,11 @@ def contents(ed, windows, seeds):
                           FROM (SELECT typ, low, b, max(n) AS n FROM ent_bin WHERE run IN ({marks})
                                 GROUP BY run, typ, low, b)
                           GROUP BY typ, low HAVING inn > 0) AS w""", (t0, t1, *runs)).fetchall()
+            from voyager import pivot_graph as _pg
             hours = (t1 - t0 + 1) / HOUR
             vals = []
             for typ, low, inn, outn, outh, first, val in rows:
-                if low in seeds:
+                if low in seeds or not _pg.valid_entity(typ, val or low):
                     continue
                 vals.append({"typ": typ, "value": val or low, "inn": inn, "out": outn,
                              "out_hours": outh, "first": first, "new": first >= t0,

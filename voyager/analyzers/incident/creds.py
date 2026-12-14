@@ -97,7 +97,15 @@ def is_noise_placeholder(value):
     return _is_plain_word(v)
 
 
-def verdict(value, *, for_account=False):
+_NON_PASSWORD_FIELD = re.compile(
+    r"(?i)(?:api[_-]?key|apikey|access[_-]?key|secret[_-]?access[_-]?key|secretaccesskey|"
+    r"secret[_-]?key|secretkey|signing[_-]?key|client[_-]?secret|"
+    r"session[_-]?token|security[_-]?token|auth[_-]?token|access[_-]?token|refresh[_-]?token|"
+    r"id[_-]?token|authorization|bearer)"
+)
+
+
+def verdict(value, *, for_account=False, fields=()):
     """(verdict, why) of a credential value as found."""
     v = str(value).strip("\"'`")
     if v.startswith("-----BEGIN"):
@@ -128,6 +136,10 @@ def verdict(value, *, for_account=False):
         return TOKEN, "a long encoded token or session blob (>80 chars); not a human password"
     if not for_account and _is_plain_word(v):
         return PLACEHOLDER, "a plain single-case word, not a verifiable credential value"
+    if not for_account and fields:
+        fl = " ".join(str(f or "") for f in fields)
+        if _NON_PASSWORD_FIELD.search(fl):
+            return TOKEN, "an API key, access secret or token (not a human password, so not searched on its own)"
     return CLEAR, "readable as written: not a hash, a mask, a redaction word or a reference"
 
 
@@ -145,17 +157,45 @@ def cred_type(value, fields=(), verd=""):
         return "Redacted"
     if verd == PLACEHOLDER:
         return "Placeholder"
-    if _CLOUD_SESSION_TOKEN.match(v) or _PRESIGNED.search(v) or "security_token" in fl or "session_token" in fl:
+    if (_CLOUD_SESSION_TOKEN.match(v) or _PRESIGNED.search(v)
+            or any(k in fl for k in ("security_token", "session_token", "access_token", "refresh_token", "id_token"))):
         return "Session Token"
     if _JWT.match(v):
         return "JWT"
     if _UUID.match(v):
         return "UUID / ID"
-    if any(k in fl for k in ("api_key", "api-key", "apikey", "access_key", "client_secret")):
+    if any(k in fl for k in ("api_key", "api-key", "apikey", "access_key", "secret_access_key",
+                             "secretaccesskey", "secret_key", "secretkey", "signing_key", "client_secret")):
         return "API Key"
     if verd == TOKEN or any(k in fl for k in ("authorization", "bearer", "token")):
         return "Token"
     return "Password"
+
+
+def is_expandable_password(value, fields=(), verd="", *, min_len=6):
+    """Single source of truth shared by cred_seeds and credential triage:
+    True ONLY for genuine leaked human/service passwords (never API keys, cloud secret-access-keys,
+    session tokens, plain single-case words, Word+Digits identifiers, or syntax garbage)."""
+    v = str(value or "").strip()
+    if len(v) < min_len or len(v) > 80:
+        return False
+    effective_verd = verd or verdict(v, fields=fields)[0]
+    if effective_verd != CLEAR:
+        return False
+    if verdict(v, fields=fields)[0] != CLEAR:
+        return False
+    if cred_type(v, fields=fields, verd=effective_verd) != "Password":
+        return False
+    if re.search(r"\\+[rnt\"']|`", v):
+        return False
+    if v.startswith(("\\", "|")) or v.endswith(("\\", "|")) or "\\\\" in v or v.count("|") >= 2:
+        return False
+    if v.isascii() and v.isalpha():
+        if v.islower() or v.isupper() or (v[0].isupper() and v[1:].islower()):
+            return False
+    if password_quality(v, verd=CLEAR, ctype="Password").get("code") == "identifier_like":
+        return False
+    return True
 
 
 def shape(value):
@@ -233,6 +273,8 @@ def _clean_account(raw):
     if not v or not any(c.isalnum() for c in v) or _BAD_ACCT_CHARS.search(v):
         return ""
     if v.lower() in _NON_ACCOUNTS or _CODE_EXPR.match(v) or _UPPER_SNAKE.match(v):
+        return ""
+    if not pivot_graph.valid_entity("account", v):
         return ""
     if verdict(v, for_account=True)[0] != CLEAR:
         return ""

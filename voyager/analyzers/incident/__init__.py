@@ -74,7 +74,7 @@ RULE_PHASE = {"web.sqli": "access", "web.traversal": "access", "web.xss": "acces
 ENTRY = ("probing", "valid", "access", "execution", "persistence")
 # the report's format: raised when a release changes what the report says, so opening an investigation writes its
 # report again once (L6); not the app version, so an unrelated update rewrites nothing
-REPORT_VERSION = 44                       # Release 18.33: Single-quoted KV fix, PowerShell payload deobfuscator & Windows LogonId chains
+REPORT_VERSION = 45                       # Release 18.34: Digest JSON masking & order, attack-first scenario, entity validity, unified secret classifier & triage consistency
 SEV_ORDER = {"high": 0, "medium": 1, "low": 2}
 
 _KEY = re.compile(r"(-----BEGIN [A-Z ]*PRIVATE KEY-{0,5})(.*?)(-----END [A-Z ]*PRIVATE KEY-----|$)", re.S)
@@ -273,11 +273,15 @@ def build(res, seeds):
         k = (c["value"], (c.get("account") or "").lower())
         r = found.get(k)
         if r is None:
-            v, why = cr.verdict(c["value"])
+            v, why = cr.verdict(c["value"], fields=(c["field"],))
             found[k] = r = {"value": c["value"], "account": c.get("account") or "", "verdict": v, "why": why,
                             "shape": cr.shape(c["value"]), "fields": {}, "channels": {}, "sources": {}, "hosts": set(),
                             "t0": None, "t1": None, "events": 0, "steps": [], "hits": set(), "runs": {}}
         r["fields"][c["field"]] = None
+        if r["verdict"] == cr.CLEAR:
+            v2, why2 = cr.verdict(c["value"], fields=tuple(r["fields"]))
+            if v2 != r["verdict"]:
+                r["verdict"], r["why"] = v2, why2
         r["channels"][channel] = None
         r["sources"][f["source"]] = None
         for x in ([host] if isinstance(host, str) else host or []):
@@ -352,7 +356,7 @@ def build(res, seeds):
             if a.lower() not in seeds:
                 ents.setdefault(("ip", a), []).append(f["t0"])
         for a in f.get("accounts") or []:              # a logon step's accounts
-            if a.lower() not in seeds:
+            if a.lower() not in seeds and pivot_graph.valid_entity("account", a):
                 ents.setdefault(("account", a), []).append(f["t0"])
         hosts.update(f.get("hosts") or [])
         if f["rule"].startswith("net."):             # a network step's sites: the host its link can share (K3)
@@ -388,6 +392,10 @@ def build(res, seeds):
             for u in unnamed:
                 tgt["fields"].update(u["fields"])
                 tgt["channels"].update(u["channels"])
+                if tgt["verdict"] == cr.CLEAR:
+                    v2, why2 = cr.verdict(tgt["value"], fields=tuple(tgt["fields"]))
+                    if v2 != tgt["verdict"]:
+                        tgt["verdict"], tgt["why"] = v2, why2
                 tgt["sources"].update(u["sources"])
                 tgt["hosts"].update(u["hosts"])
                 tgt["hits"].update(u["hits"])
@@ -1660,9 +1668,12 @@ class Incident(Analyzer):
         title = options.get("title") or self.title
         out = Path(out_dir)
         from voyager import cred_seeds
+        from voyager.analyzers.incident import creds as cr
         # Y1: the rows the next step searches; Y2: a value mapped as a credential is in clear only in its row
         _write(ed / cred_seeds.FOUND, json.dumps([{"ref": r["n"], "value": r["value"], "verdict": r["verdict"],
-                                                    "shape": r["shape"], "account": r["account"]}
+                                                    "shape": r["shape"], "account": r["account"],
+                                                    "fields": list(r.get("fields") or ()),
+                                                    "cred_type": cr.cred_type(r["value"], r.get("fields") or (), r["verdict"])}
                                                    for r in model.get("creds") or []]))
         cmask = cred_seeds.masker(model["cred_seeds"], ed)
         _write(out / "incident_report.md", _outside(markdown(title, res, model), "\n## Credentials found", "\n## ",

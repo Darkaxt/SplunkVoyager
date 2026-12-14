@@ -1334,6 +1334,132 @@ class RouteTest(unittest.TestCase):
         page = (ROOT / "app" / "templates" / "investigation.html").read_text(encoding="utf-8")
         self.assertIn("url_for('workbench.workspace_page', slug=inv.slug)", page)
 
+    def test_triage_contradictions_eliminated_and_junk_entities_blocked(self):
+        """Release 18.34 (Bugs #3 & #5):
+        - Independent abuse NEVER displays a '<key> -> ...' trail.
+        - Likely Compromise NEVER coexists with 'Out of time order'.
+        - Blast Radius for one account NEVER cites a different account's lockout.
+        - Junk accounts ('the', 'files', 'and') and junk hosts ('n') never enter Blast Radius or chains."""
+        from voyager.analyzers.incident import workspace as ws_mod
+
+        # 1. Cross-domain accounts with the same bare name must NOT cross-match profiles;
+        #    same-account DOMAIN\user + user merges cleanly without citing a different account spelling.
+        self.assertFalse(ws_mod._same_acct("alice@alpha.example", "alice@beta.example"))
+        self.assertFalse(ws_mod._same_acct("DOM1\\alice", "DOM2\\alice"))
+        self.assertFalse(ws_mod._same_acct("admin@alpha.example", "admin"))
+        self.assertTrue(ws_mod._same_acct("CORP\\jsmith", "jsmith"))
+
+        res = {
+            "hits": [
+                {"t": 1700001000, "host": "app-01", "idx": "app", "st": "log", "raw": "user=alice@beta.example password=BetaPass99!"},
+                {"t": 1700001100, "host": "app-01", "idx": "app", "st": "log", "raw": "user=CORP\\jsmith password=SmithPass99!"},
+                {"t": 1700001200, "host": "n", "idx": "app", "st": "log", "raw": "user=the password=JunkPass99!"},
+            ],
+            "logons": {"analysis": {"logons": 20}},
+        }
+        model = {
+            "creds": [
+                {"n": "K1", "value": "BetaPass99!", "verdict": "in clear", "why": "readable", "shape": "11 chars",
+                 "account": "alice@beta.example", "fields": ["password field"], "channels": ["log"],
+                 "sources": ["app · log"], "hosts": ["app-01"], "t0": 1700001000, "t1": 1700001000,
+                 "events": 1, "steps": [{"n": "E1"}], "hits": [0], "runs": []},
+                {"n": "K2", "value": "SmithPass99!", "verdict": "in clear", "why": "readable", "shape": "12 chars",
+                 "account": "CORP\\jsmith", "fields": ["password field"], "channels": ["log"],
+                 "sources": ["app · log"], "hosts": ["app-01"], "t0": 1700001100, "t1": 1700001100,
+                 "events": 1, "steps": [{"n": "E2"}], "hits": [1], "runs": []},
+                {"n": "K3", "value": "JunkPass99!", "verdict": "in clear", "why": "readable", "shape": "11 chars",
+                 "account": "the", "fields": ["password field"], "channels": ["log"],
+                 "sources": ["app · log"], "hosts": ["n"], "t0": 1700001200, "t1": 1700001200,
+                 "events": 1, "steps": [{"n": "E3"}], "hits": [2], "runs": []},
+            ],
+            "steps": [],
+        }
+        profs = [
+            {"account": "alice@alpha.example", "ok": 5, "bad": 15, "locked": 2, "after_lock": True, "after_failures": [],
+             "top_sources": [["192.0.2.10", 5]], "top_sourcetypes": [["win", 20]], "targets": [], "actions": []},
+            {"account": "jsmith", "ok": 3, "bad": 10, "locked": 1, "after_lock": True, "after_failures": [],
+             "top_sources": [["192.0.2.11", 3]], "top_sourcetypes": [["win", 13]], "targets": [], "actions": []},
+        ]
+        assess = ws_mod._assess_exposure_and_compromise(res, model, [], profs, {"items": []}, [], [])
+        # alice@beta.example must NOT inherit alice@alpha.example's lockout!
+        self.assertNotEqual(assess["by_ref"]["K1"]["tier"], "compromise")
+        self.assertFalse(any("alice@alpha.example" in r for r in assess["by_ref"]["K1"]["risk_reasons"]))
+        # CORP\jsmith merges with jsmith cleanly without citing a mismatched account name
+        br_assets = {b["asset"].lower(): b for b in assess["blast_radius"]}
+        self.assertNotIn("the", br_assets)
+        self.assertNotIn("n", br_assets)
+        self.assertNotIn("corp\\jsmith", br_assets)
+        self.assertIn("jsmith", br_assets)
+        self.assertNotIn("Account ", " ".join(br_assets["jsmith"]["reasons"]))
+
+        # 2. Compromise chain invariants:
+        #    (a) Weak link + direct_abuse -> Independent abuse with EMPTY hops (no anchor trail!)
+        #    (b) Out-of-time-order link + direct_abuse -> Independent abuse WITHOUT 'Out of time order'
+        #    (c) Out-of-time-order link + NO direct_abuse -> never Likely Compromise
+        #    (d) Junk node 'the' -> excluded from paths
+        relations = [
+            # Anchor -> weak 2-hop chain -> target_weak (strength = 0.35 * 0.35 * 0.9 < 0.35 -> weak)
+            {"from_typ": "account", "from_val": "anchor_user", "to_typ": "host", "to_val": "hop-1",
+             "cat": "change", "sev": "low", "label": "seen on", "t0": 1700001000, "t1": 1700001000},
+            {"from_typ": "host", "from_val": "hop-1", "to_typ": "account", "to_val": "target_weak",
+             "cat": "change", "sev": "low", "label": "seen on", "t0": 1700001100, "t1": 1700001100},
+            # hop-1 -> out-of-time-order edges (ended BEFORE anchor reached hop-1 at 1700001000)
+            {"from_typ": "host", "from_val": "hop-1", "to_typ": "account", "to_val": "target_ooo_direct",
+             "cat": "logon", "sev": "high", "label": "logon", "t0": 1699900000, "t1": 1699900100},
+            {"from_typ": "host", "from_val": "hop-1", "to_typ": "account", "to_val": "target_ooo_passive",
+             "cat": "logon", "sev": "high", "label": "logon", "t0": 1699900000, "t1": 1699900100},
+            # Junk account 'the'
+            {"from_typ": "account", "from_val": "anchor_user", "to_typ": "account", "to_val": "the",
+             "cat": "logon", "sev": "high", "label": "logon", "t0": 1700001200, "t1": 1700001200},
+        ]
+        synth_assess = {
+            "summary": {"compromise_creds": 3, "at_risk_creds": 0, "log_leak_count": 0, "compromise_count": 3, "at_risk_count": 0},
+            "credentials": [
+                {"ref": "K10", "account": "target_weak", "hosts": ["hop-1"], "tier": "compromise",
+                 "tier_label": "Likely Compromise", "direct_abuse": True, "is_hygiene_ctx": False,
+                 "risk_reasons": ["Succeeded logging on AFTER lockout"], "mitigating": []},
+                {"ref": "K11", "account": "target_ooo_direct", "hosts": [], "tier": "compromise",
+                 "tier_label": "Likely Compromise", "direct_abuse": True, "is_hygiene_ctx": False,
+                 "risk_reasons": ["Succeeded logging on AFTER lockout"], "mitigating": []},
+                {"ref": "K12", "account": "target_ooo_passive", "hosts": [], "tier": "compromise",
+                 "tier_label": "Likely Compromise", "direct_abuse": False, "is_hygiene_ctx": False,
+                 "risk_reasons": [], "mitigating": []},
+            ],
+            "blast_radius": [
+                {"kind": "Account", "asset": "target_weak", "tier": "compromise", "tier_label": "Likely Compromise",
+                 "direct_abuse": True, "reasons": ["Succeeded logging on AFTER lockout"]},
+                {"kind": "Account", "asset": "target_ooo_direct", "tier": "compromise", "tier_label": "Likely Compromise",
+                 "direct_abuse": True, "reasons": ["Succeeded logging on AFTER lockout"]},
+                {"kind": "Account", "asset": "target_ooo_passive", "tier": "compromise", "tier_label": "Likely Compromise",
+                 "direct_abuse": False, "reasons": ["Exposed"]},
+            ],
+        }
+        chains = ws_mod._compute_compromise_chains(
+            res={}, model={}, relations=relations,
+            account_profiles=[{"account": "anchor_user", "after_lock": True, "first": 1700001000}],
+            assessment=synth_assess, keys=["anchor_user"], cred_key_map={},
+        )
+        by_tgt = {p["target"]: p for p in chains["paths"]}
+        self.assertNotIn("the", by_tgt)
+        # (a) Independent abuse has EMPTY hops (never '<key> -> ...')
+        self.assertEqual(by_tgt["target_weak"]["likelihood"], "independent")
+        self.assertEqual(by_tgt["target_weak"]["hops"], [])
+        self.assertEqual(synth_assess["credentials"][0]["chain_hops"], [])
+        # (b) Independent abuse NEVER carries 'Out of time order'
+        self.assertEqual(by_tgt["target_ooo_direct"]["likelihood"], "independent")
+        self.assertEqual(by_tgt["target_ooo_direct"]["hops"], [])
+        self.assertNotIn("Out of time order", by_tgt["target_ooo_direct"]["blocked_reason"])
+        # (c) Out-of-time-order without direct abuse is demoted out of Likely Compromise
+        for p in chains["paths"]:
+            if p.get("tier") == "compromise":
+                self.assertFalse(str(p.get("blocked_reason") or "").startswith("Out of time order"))
+        for c in synth_assess["credentials"]:
+            if c.get("tier") == "compromise":
+                self.assertFalse(str(c.get("chain_blocked") or "").startswith("Out of time order"))
+        for b in synth_assess["blast_radius"]:
+            if b.get("tier") == "compromise":
+                self.assertFalse(str(b.get("chain_blocked") or "").startswith("Out of time order"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -721,7 +721,29 @@ PROSE = {"an", "and", "or", "not", "no", "of", "to", "in", "on", "at", "by", "as
          "who", "when", "will", "would", "can", "could", "should", "may", "must", "did", "does", "do", "been",
          "being", "but", "so", "all", "any", "each", "some", "message", "messages", "name", "names", "account",
          "accounts", "user", "users", "group", "groups", "profile", "data", "info", "information", "details",
-         "request", "requests", "session", "sessions", "password", "id"}
+         "request", "requests", "session", "sessions", "password", "pass", "passed", "passing", "file", "files",
+         "id", "error", "errors", "warn", "warning", "debug", "trace", "level", "status", "state", "value", "values",
+         "field", "fields", "event", "events", "source", "sources", "target", "targets", "object", "objects",
+         "server", "client", "host", "hosts", "domain", "port", "path", "paths", "body", "head", "header", "headers",
+         "line", "lines", "text", "word", "words", "token", "tokens", "secret", "secrets", "key", "keys", "code",
+         "type", "kind", "mode", "list", "item", "items", "node", "nodes", "rule", "rules", "task", "tasks",
+         "step", "steps", "time", "date", "size", "count", "total", "result", "results", "output", "input",
+         "index", "query", "search", "table", "check", "valid", "invalid", "empty", "default", "normal", "local",
+         "remote", "public", "private", "global", "shared", "first", "second", "third", "other", "another",
+         "every", "never", "always", "still", "using", "found", "shown", "given", "taken", "known", "about",
+         "after", "before", "under", "above", "below", "between", "through", "during", "within", "because",
+         "there", "their", "where", "while", "these", "those", "them", "they", "your", "more", "most", "very",
+         "just", "also", "only", "here", "both", "make", "made", "done", "need", "want", "keep", "open", "close",
+         "read", "write", "send", "sent", "post", "save", "load", "find", "show", "view", "edit", "drop", "copy",
+         "move", "stop", "wait", "exit", "fail", "failed", "failure", "success", "allow", "allowed", "deny",
+         "denied", "block", "blocked", "start", "started", "end", "ended", "get", "set", "put", "add", "del",
+         "run", "new", "old", "next", "last", "back", "down", "into", "onto", "over", "for", "yes", "off", "out",
+         "per", "via"}
+KNOWN_SYSTEM_ACCOUNTS = frozenset({
+    "root", "admin", "administrator", "system", "guest", "nobody", "daemon", "postgres", "mysql",
+    "nginx", "apache", "www-data", "ubuntu", "centos", "ec2-user", "operator", "backup", "service",
+})
+JUNK_ENTITY_WORDS = frozenset((NOT_ACCOUNTS | PROSE) - KNOWN_SYSTEM_ACCOUNTS)
 STACK_LINE = re.compile(r"^\s*(?:at\s+[\w$.]+\(|\.\.\.\s*\d+\s+more|Caused by:)")
 # a user:password given to a command's -u/--user option (curl, field digest v9); a numeric uid:gid is not one.
 # Group 1 is the option and the user, group 2 the password.
@@ -760,10 +782,46 @@ def domain_ok(full, tld, text, end):
 
 
 def _valid_host(h):
-    """Reject 1-2 char tokens, pure numbers ('10'), or non-hostname garbage ('s', 'X') as extracted hosts."""
+    """Reject 1-char tokens, 2-char non-numbered tokens, pure numbers ('10'), stop-words, or non-hostname garbage ('s', 'n', 'X')."""
     s = str(h or "").strip()
-    return (len(s) >= 3 and not s.isdigit() and any(c.isalpha() for c in s)
-            and bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{1,}[A-Za-z0-9]", s)))
+    low = s.lower()
+    if low in JUNK_ENTITY_WORDS or len(s) < 2 or s.isdigit() or not any(c.isalpha() for c in s):
+        return False
+    if len(s) == 2 and not any(c.isdigit() for c in s):
+        return False
+    return bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*[A-Za-z0-9]", s))
+
+
+def valid_entity(typ, val):
+    """One shared validity rule across every entity kind (applied at extraction, drivers, credentials, and chains).
+    Rejects stop-words, plain English prose words, 1-2 char junk hosts, pure numbers, and syntax artifacts while
+    preserving real OS/service accounts and 2-char logon IDs."""
+    t = str(typ or "").strip().lower()
+    s = str(val or "").strip()
+    if not s or "REDACTED" in s:
+        return False
+    low = s.lower()
+    if t == "host":
+        return _valid_host(s)
+    if t == "account":
+        if len(s) < 2 or s.isdigit() or not re.search(r"[A-Za-z0-9]", s):
+            return False
+        if low in KNOWN_SYSTEM_ACCOUNTS:
+            return True
+        if low in JUNK_ENTITY_WORDS:
+            return False
+        # Check bare part after DOMAIN\ or before @domain too
+        bare = low.rsplit("\\", 1)[-1].split("@", 1)[0].strip()
+        if not bare or (bare in JUNK_ENTITY_WORDS and "\\" not in low and "@" not in low):
+            return False
+        return True
+    if t == "domain":
+        return "." in s and len(s) >= 4 and low not in JUNK_ENTITY_WORDS
+    if t == "ip":
+        return bool(RE_IP.fullmatch(s)) and valid_ip(s)
+    if t == "email":
+        return "@" in s and "." in s.split("@", 1)[-1]
+    return len(s) >= 2 and low not in JUNK_ENTITY_WORDS
 
 
 def extract(raw, host_field=None):
@@ -806,11 +864,10 @@ def extract(raw, host_field=None):
     for rx in (RE_ACCOUNT, RE_ACCOUNT2, RE_SFTP):
         for m in rx.finditer(text):
             v = m.group(1).strip(".,;:'\"")
-            if (v.lower() in NOT_ACCOUNTS or v.lower() in PROSE or len(v) < 2 or v.isdigit() or "REDACTED" in v
-                    or not re.search(r"[A-Za-z0-9]", v)):
+            if not valid_entity("account", v):
                 continue
             ents.add(("account", v.lower()))
-    if host_field and _valid_host(host_field):
+    if host_field and valid_entity("host", host_field):
         ents.add(("host", str(host_field).lower()))
     return ents
 

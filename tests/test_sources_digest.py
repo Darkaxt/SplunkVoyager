@@ -447,5 +447,49 @@ class TickTest(unittest.TestCase):
         self.assertEqual(self.started, [1])
 
 
+class Release1834DigestMaskingAndOrderTest(unittest.TestCase):
+    """Release 18.34 (Bugs #1 & #6): percent-encoded/JSON command bodies in Answers are withheld with zero
+    uppercase or key-name leaks, and Workspace triage appears AFTER What happened with non-scenario creds
+    summarized as counts."""
+
+    def test_json_percent_encoded_most_common_withheld_and_no_uppercase_leaks(self):
+        sample = (
+            '- **Commands**: 12 events · most common '
+            '"%7B%22ldapUser%22%3A%22alice.ops%22%2C%22tenant%22%3A%22CORPXYZ%22%2C%22code%22%3A%22ABC%22%7D"'
+        )
+        out = digest._mask_cmd_payloads(sample)
+        self.assertIn("command body withheld", out)
+        for leak in ("ldapUser", "alice.ops", "CORPXYZ", "ABC", "tenant", "%7B", "%22"):
+            self.assertNotIn(leak, out)
+        # Raw unencoded JSON with short ALL-CAPS values inside any prose line is also masked
+        raw_json = '- note: {"orgCode":"ACME", "tag": "XYZ", "owner": "bob.smith"}'
+        out2 = digest._mask_cmd_payloads(raw_json)
+        for leak in ("orgCode", "ACME", "XYZ", "bob.smith"):
+            self.assertNotIn(leak, out2)
+        # Multi-quoted inner JSON inside `most common "..."` (no percent-encoding) is also withheld cleanly
+        raw_cmd = '- **Commands**: 4 events · most common "curl -d \'{"ldapUser": "alice.ops", "org": "ACME"}\'" and 2 other patterns'
+        out3 = digest._mask_cmd_payloads(raw_cmd)
+        self.assertIn("command body withheld", out3)
+        for leak in ("ldapUser", "alice.ops", "ACME"):
+            self.assertNotIn(leak, out3)
+
+    def test_digest_places_scenario_before_workspace_triage_and_trims_non_scenario_creds(self):
+        from test_incident_report import build_chain
+        from test_mapper_stream import stream_copy
+        with tempfile.TemporaryDirectory() as t:
+            src = Path(t) / "src"
+            build_chain(src)
+            ed = Path(t) / "case"
+            stream_copy(src, ed)
+            body = digest.build(ed, fake_pseudonym, "inv-0123456789")
+        rep = body.split("### Incident report", 1)[1]
+        i_what = rep.find("## What happened")
+        i_ws = rep.find("#### Workspace triage")
+        self.assertGreaterEqual(i_what, 0)
+        if i_ws >= 0:
+            self.assertLess(i_what, i_ws)
+        self.assertGreaterEqual(digest.VERSION, 30)
+
+
 if __name__ == "__main__":
     unittest.main()

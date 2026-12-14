@@ -20,7 +20,7 @@ from voyager import families
 from voyager.sources.anonymise import ValueSet, _checked_names, _found, key_ok
 from voyager.sources.shape import KEEP_CLOSE, KEEP_OPEN, keywords, normalize, pieces, segments, token
 
-VERSION = 29                                      # Release 18.30: command-body masking, clean hosts/placeholders, reconciled triage & daily-spike baseline folding
+VERSION = 30                                      # Release 18.34: withhold JSON/percent-encoded cmd bodies, attack-first scenarios, shared entity/API-key filters & reconciled triage order
 
 
 def _rules_version() -> str:
@@ -466,13 +466,24 @@ def _workspace_triage(ed, res, model, secrets):
             f"Word+Digits (verify) {int(qc.get('identifier_like') or 0)}."
         )
 
-    # Show prioritized passwords & active compromise/at-risk rows; summarize passive tokens/non-secrets concisely
-    pri_creds = [c for c in creds_assess if c.get("tier") in ("compromise", "at_risk")
-                 or (c.get("cred_type") == "Password" and c.get("verdict") == "in clear")]
-    passive_toks = sum(1 for c in creds_assess if c not in pri_creds and c.get("verdict") == "token")
-    passive_other = len(creds_assess) - len(pri_creds) - passive_toks
+    # Bug #6 (Less is better): keep Credential Triage table strictly to rows referenced by the scenario
+    # (when a scenario exists); summarize all other rows concisely as counts.
+    ep_info = model.get("episodes") or {}
+    scen_eps = {e["n"] for e in ((ep_info.get("groups") or [[]])[0] if ep_info.get("groups") else ())}
+    if scen_eps:
+        pri_creds = [c for c in creds_assess if set(c.get("episodes") or ()) & scen_eps
+                     and c.get("tier") != "non_secret"]
+    else:
+        pri_creds = [c for c in creds_assess if c.get("tier") == "compromise"
+                     or (c.get("tier") == "at_risk" and c.get("cred_type") == "Password")]
+    pri_refs = {c.get("ref") for c in pri_creds}
+    other_creds = [c for c in creds_assess if c.get("ref") not in pri_refs]
+    passive_pw = sum(1 for c in other_creds if c.get("cred_type") == "Password" and c.get("verdict") == "in clear")
+    passive_api = sum(1 for c in other_creds if c.get("cred_type") in ("API Key", "API Key ID"))
+    passive_toks = sum(1 for c in other_creds if c.get("cred_type") in ("Token", "Session Token", "JWT", "UUID / ID") or c.get("verdict") == "token")
+    passive_other = max(0, len(other_creds) - passive_pw - passive_api - passive_toks)
     if pri_creds:
-        lines += ["", "##### Credential Triage & Password Quality", "",
+        lines += ["", "##### Credential Triage & Password Quality (Scenario-Referenced)", "",
                   "| Secret | Type | Quality | Tier | Chain | Account |",
                   "| --- | --- | --- | --- | --- | --- |"]
         for c in pri_creds:
@@ -486,9 +497,17 @@ def _workspace_triage(ed, res, model, secrets):
             lines.append(
                 f"| {sec_ph} | {c.get('cred_type') or 'Credential'} | {qual} | {tier_lbl} | {chain_lbl} | {acct} |"
             )
-    if passive_toks or passive_other:
-        lines.append(f"\n- **Other credential rows (not expanded)**: {passive_toks} token/session row(s) · "
-                     f"{passive_other} hash/redacted/placeholder row(s).")
+    if other_creds:
+        bits = []
+        if passive_pw:
+            bits.append(f"{passive_pw} password(s)")
+        if passive_api:
+            bits.append(f"{passive_api} API key(s)")
+        if passive_toks:
+            bits.append(f"{passive_toks} token/session row(s)")
+        if passive_other:
+            bits.append(f"{passive_other} hash/redacted/placeholder row(s)")
+        lines.append("\n- **Other credential rows (outside scenario / not expanded)**: " + " · ".join(bits) + ".")
 
     paths = chains.get("paths") or []
     if paths:
@@ -540,6 +559,61 @@ def _workspace_triage(ed, res, model, secrets):
     return lines, extra_hosts, extra_accounts, extra_ents
 
 
+_JSON_KV_RE = re.compile(r'"[^"\n]{1,120}"\s*:\s*(?:"[^"\n]*"|\[[^\]\n]*\]|\{[^}\n]*\}|-?\d+(?:\.\d+)?|true|false|null)', re.I)
+_MOST_COMMON_RE = re.compile(
+    r'(most common\s+)"(.+?)"(?=(?:\s+and\s+\d+\s+other\s+pattern|\s+outside\s+the\s+URL|[;.,]|$))'
+)
+
+
+def _is_json_or_encoded_body(s):
+    low = s.lower()
+    if any(tok in low for tok in ("%0a", "%7b", "%7d", "%22")):
+        return True
+    if len(_JSON_KV_RE.findall(s)) >= 2:
+        return True
+    if re.search(r'(?i)(?:--data(?:-(?:raw|binary|urlencode|ascii))?|-d)\s*[\'"]?\s*(?:\{|%7b)', s):
+        return True
+    return False
+
+
+def _mask_json_literals(s):
+    # Mask every quoted JSON key/value pair regardless of case or length (e.g. ALL-CAPS short org/product tokens)
+    s = re.sub(r'"[^"\n]{1,120}"\s*:\s*"[^"\n]*"', '"<key>": "<val>"', s)
+    s = re.sub(r'"[^"\n]{1,120}"\s*:\s*\[[^\]\n]*\]', '"<key>": [<val>]', s)
+    s = re.sub(r'"[^"\n]{1,120}"\s*:\s*(?:true|false|null|-?\d+(?:\.\d+)?)', '"<key>": <val>', s, flags=re.I)
+    return s
+
+
+def _mask_cmd_payloads(line, masker=None):
+    """Never leak raw JSON/percent-encoded command bodies, JSON key names, or short ALL-CAPS JSON values
+    inside Answers > Commands or anywhere else in the incident digest."""
+    if not any(tok in line for tok in ("**Commands**:", 'most common "', "%0a", "%0A", "%22", "%7b", "%7B",
+                                       "--data", " -d ", '":')):
+        return line
+    out_line = line
+    if 'most common "' in out_line:
+        def _sub_most_common(m):
+            prefix, raw_cmd = m.group(1), m.group(2)
+            if _is_json_or_encoded_body(raw_cmd) or _is_json_or_encoded_body(unquote_plus(raw_cmd)):
+                return f'{prefix}"command body withheld"'
+            dec_cmd = unquote_plus(raw_cmd)
+            dec_cmd = re.sub(r'(?i)(--data(?:-(?:raw|binary|urlencode|ascii))?|-d)\s+(?:"[^"]*"|\'[^\']*\'|\S+)',
+                             r'\1 <masked-body>', dec_cmd)
+            dec_cmd = _mask_json_literals(dec_cmd)
+            dec_cmd = re.sub(r'\{[^{}]{8,}\}', '{<masked-json>}', dec_cmd)
+            masked_cmd = masker.template(dec_cmd)[0] if masker is not None else dec_cmd
+            return f'{prefix}"{masked_cmd}"'
+        out_line = _MOST_COMMON_RE.sub(_sub_most_common, out_line)
+    # Catch any remaining percent-encoded or JSON bodies outside `most common "..."`
+    if any(tok in out_line.lower() for tok in ("%0a", "%7b", "%22")) or '":' in out_line:
+        out_line = re.sub(r'(?i)(--data(?:-(?:raw|binary|urlencode|ascii))?|-d)\s+(?:"[^"]*"|\'[^\']*\'|\S+)',
+                          r'\1 <masked-body>', out_line)
+        out_line = _mask_json_literals(out_line)
+        out_line = re.sub(r'(?:%7[bB]|\{)(?:[^\s`]{12,})(?:%7[dD]|\})', '{<masked-json>}', out_line)
+        out_line = re.sub(r'\S*%0[aA]\S*', '<masked-multiline-payload>', out_line)
+    return out_line
+
+
 def _incident(ed, res, masker, src_name, base, con):
     """Release 11.3 (owner: feed the generated report back, sanitised, to judge how it reads): the incident report
     as the app writes it, its sources as pseudonyms, the entity map's values, its hosts and anything else that
@@ -587,41 +661,25 @@ def _incident(ed, res, masker, src_name, base, con):
         return _offset(t, base)
     lines = ["", "### Incident report", "", "The incident report this investigation's analyzers write, as it reads: "
              "sources as pseudonyms, values as the placeholders above, times as offsets.", ""]
-    def _mask_cmd_payloads(line):
-        """Finding A: never leak raw URL-encoded JSON/data bodies or command arguments (LDAP users, server/cluster
-        names, internal package IDs) inside Answers > Commands or episode command patterns."""
-        if not any(tok in line for tok in ("**Commands**:", "most common \"", "%0a", "%0A", "%22", "--data", " -d ")):
-            return line
-        # Mask any quoted pattern inside Answers > Commands through masker.template() so every argument value
-        # (including %0a-encoded JSON bodies) is masked field-by-field into safe shape tokens!
-        if line.lstrip().startswith("- **Commands**:"):
-            def _sub_quoted(m):
-                raw_cmd = unquote_plus(m.group(1))
-                # Strip inline JSON bodies / -d payloads before templating so no JSON string values leak
-                raw_cmd = re.sub(r'(?i)(--data(?:-(?:raw|binary|urlencode|ascii))?|-d)\s+(?:"[^"]*"|\'[^\']*\'|\S+)',
-                                 r'\1 <masked-body>', raw_cmd)
-                raw_cmd = re.sub(r'\{[^{}]{8,}\}', '{<masked-json>}', raw_cmd)
-                masked_cmd, _, _ = masker.template(raw_cmd)
-                return f'"{masked_cmd}"'
-            return re.sub(r'"([^"]{6,})"', _sub_quoted, line)
-        # Anywhere else in the incident report: mask percent-encoded multiline/JSON bodies and curl -d bodies
-        out_line = line
-        if "%0a" in out_line.lower() or "%7b" in out_line.lower():
-            out_line = re.sub(r'(?i)(--data(?:-(?:raw|binary|urlencode|ascii))?|-d)\s+(?:"[^"]*"|\'[^\']*\'|\S+)',
-                              r'\1 <masked-body>', out_line)
-            out_line = re.sub(r'(?:%7[bB]|\{)(?:[^\s`]{12,})(?:%7[dD]|\})', '{<masked-json>}', out_line)
-            out_line = re.sub(r'\S*%0[aA]\S*', '<masked-multiline-payload>', out_line)
-        return out_line
+
+    # Bug #6: Incident report opens with `What happened` & the scenario; Workspace Triage tables sit BELOW!
+    md_lines = md.splitlines()[1:]
+    insert_at = len(md_lines)
+    for idx_ln, ln in enumerate(md_lines):
+        if ln.startswith("## Credentials found") or ln.startswith("## Scope"):
+            insert_at = idx_ln
+            break
+    ordered_lines = md_lines[:insert_at] + ([""] + ws_lines if ws_lines else []) + md_lines[insert_at:]
 
     body = []
-    for line in ws_lines + md.splitlines()[1:]:
+    for line in ordered_lines:
         if line.startswith("## "):
             line = "#### " + line[3:]
         elif line.startswith("### "):
             line = "##### " + line[4:]
         for lab in sorted(labels, key=len, reverse=True):
             line = line.replace(lab, labels[lab])
-        line = _mask_cmd_payloads(line)
+        line = _mask_cmd_payloads(line, masker)
         body.append(_WHEN.sub(offset, line))
     # a logon's account is a value whatever its length ("jd"); only a word of the report's own stays
     known = {**{k: t for k, t in extra.items() if len(k) >= 3 and k not in common},

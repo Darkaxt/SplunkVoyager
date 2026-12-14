@@ -74,6 +74,35 @@ class PendingTest(unittest.TestCase):
         (self.ed / "credentials_found.json").unlink()
         self.assertEqual(cred_seeds.pending(self.ed), [])
 
+    def test_cloud_secret_access_keys_never_auto_seeded_and_previously_seeded_ones_pruned(self):
+        """Release 18.34 (Bug #4): API keys / secret_access_keys share one classifier between triage and
+        cred_seeds — never auto-seeded as passwords, and previously auto-seeded ones are pruned."""
+        from voyager import cred_seeds
+        from voyager.analyzers.incident import creds
+        api_sec = "K9mP!xQ2wR7#vN4zL8"   # short enough to look password-like without field context
+        self.assertEqual(creds.verdict(api_sec, fields=("secret_access_key",))[0], creds.TOKEN)
+        self.assertEqual(creds.cred_type(api_sec, ("secret_access_key",), creds.TOKEN), "API Key")
+        self.assertFalse(cred_seeds.is_password(api_sec, fields=("secret_access_key",)))
+        self.assertFalse(cred_seeds.is_password(api_sec, fields=("api_key",)))
+        self.assertFalse(cred_seeds.is_password(api_sec, fields=("client_secret",)))
+        # Even if an old credentials_found.json wrote verdict="in clear" with fields/cred_type, pending() skips it
+        case_with(
+            self.ed,
+            [
+                {"value": "203.0.113.9"},
+                {"value": api_sec, "kind": "credential", "slug": "02_cred-oldkey"},
+            ],
+            [
+                {"ref": "K1", "value": CLEAR, "verdict": "in clear", "shape": "x",
+                 "fields": ["password field"], "cred_type": "Password"},
+                {"ref": "K2", "value": api_sec, "verdict": "token", "shape": "x",
+                 "fields": ["secret_access_key field"], "cred_type": "API Key"},
+            ],
+        )
+        self.assertEqual(cred_seeds.pending(self.ed), [CLEAR])
+        pruned_vals = [s["value"] for s, _ in cred_seeds.auto_added(self.ed)]
+        self.assertIn(api_sec, pruned_vals)
+
     def test_tag_and_label(self):
         from voyager import cred_seeds
         self.assertEqual(cred_seeds.tag(CLEAR), TAG)

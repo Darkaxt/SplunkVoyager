@@ -515,6 +515,24 @@ class CloudExecuteCommandCredsTest(unittest.TestCase):
         self.assertIn("CLOUD_SECRET_ACCESS_KEY=****", masked)
         self.assertIn("CLOUD_SESSION_TOKEN=****", masked)
 
+    def test_junk_entities_rejected_uniformly_across_accounts_and_hosts(self):
+        """Release 18.34 (Bug #3): one shared validity rule rejects stop-words and 1-char junk hosts."""
+        from voyager import pivot_graph
+        from voyager.analyzers.incident import creds
+        for bad_acc in ("the", "and", "can", "files", "pass", "message", "a", "123"):
+            with self.subTest(account=bad_acc):
+                self.assertFalse(pivot_graph.valid_entity("account", bad_acc))
+                self.assertEqual(creds._clean_account(bad_acc), "")
+        for good_acc in ("jdoe", "svc_backup", "CORP\\jdoe", "alice@example.com", "root", "admin"):
+            with self.subTest(good_account=good_acc):
+                self.assertTrue(pivot_graph.valid_entity("account", good_acc))
+        for bad_host in ("n", "s", "X", "ok", "10", "the"):
+            with self.subTest(host=bad_host):
+                self.assertFalse(pivot_graph.valid_entity("host", bad_host))
+        for good_host in ("web-01", "dc01.example.com", "h1"):
+            with self.subTest(good_host=good_host):
+                self.assertTrue(pivot_graph.valid_entity("host", good_host))
+
 
 if __name__ == "__main__":
     unittest.main()

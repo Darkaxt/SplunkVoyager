@@ -392,6 +392,33 @@ class ReviewItemsTest(unittest.TestCase):
         md = incident.markdown("Daily Spike Report", res, model)
         self.assertIn("## Recommended actions", md)
 
+    def test_real_attack_chain_outranks_larger_drift_and_logon_group(self):
+        """Release 18.34 (Bug #2): a real multi-phase attack chain (SQLi + command execution) opens
+        Most likely scenario / How it started ahead of a larger drift+logon group."""
+        res = {"period": [P0, P0 + 500 * H], "hits": [], "windows": {}, "kinds": {},
+               "findings": [
+                   # Smaller 2-episode real attack chain (SQLi + command injection sharing ATTACKER)
+                   _finding("atk1", "web.sqli", WEB, P0 + 10 * H, P0 + 10 * H + 60,
+                            title="SQL injection", sev="high", hosts=["app-09"], addresses=[ATTACKER]),
+                   _finding("atk2", "web.cmd", WEB, P0 + 10 * H + 120, P0 + 10 * H + 180,
+                            title="Command injection", sev="high", hosts=["app-09"], addresses=[ATTACKER]),
+                   # Larger 5-episode drift + explicit-credential logon group sharing 192.0.2.88
+                   _change("dr1", "dc · win", P0 + 250 * H, P0 + 251 * H, cat="new"),
+                   _change("dr2", "dc · win", P0 + 260 * H, P0 + 261 * H, cat="spike"),
+                   _change("dr3", "app · log", P0 + 270 * H, P0 + 271 * H, cat="new"),
+                   _change("dr4", "app · log", P0 + 280 * H, P0 + 281 * H, cat="spike"),
+                   _finding("lg1", "win.explicit", "dc · win", P0 + 285 * H, P0 + 285 * H + 60,
+                            title="Explicit credential logon", sev="medium", hosts=["dc-01"],
+                            addresses=["192.0.2.88"], accounts=["svc_dc"]),
+               ]}
+        for fid in ("dr1", "dr2", "dr3", "dr4"):
+            res["windows"][fid] = _window("192.0.2.88")
+        model = model_of(res)
+        ep = model["episodes"]
+        self.assertEqual(len(ep["groups"]), 2)
+        self.assertEqual(ep["start"]["obj"]["f"]["id"], "atk1")
+        self.assertEqual([e["obj"]["f"]["id"] for e in ep["groups"][0]], ["atk1", "atk2"])
+
 
 if __name__ == "__main__":
     unittest.main()

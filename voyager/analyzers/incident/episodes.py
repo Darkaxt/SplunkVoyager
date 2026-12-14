@@ -56,8 +56,10 @@ def is_change(s):
 
 
 def _change(w, cont, kinds, keys):
+    from voyager import pivot_graph as _pg
     f = w["f"]
-    vals = [v for v in ((cont.get(f.get("id")) or {}).get("values") or []) if str(v["value"]).lower() not in keys]
+    vals = [v for v in ((cont.get(f.get("id")) or {}).get("values") or [])
+            if str(v["value"]).lower() not in keys and _pg.valid_entity(v.get("typ"), v.get("value"))]
     fs = f.get("first_seen")                     # A1: first seen with its key entity; older results: in the source
     seen = {_key(e["typ"], e["value"]) for e in fs} if fs is not None else None
     label = "first seen with the key entity" if fs is not None else "first seen here"
@@ -257,17 +259,29 @@ def build(res, model, keys=None):
     for e in eps:
         if e["link"] or e["led"] or e["also"]:
             groups.setdefault(id(find(e)), []).append(e)
-    _ATTACK_PHASES = {"access", "execution", "persistence", "exfil", "c2", "valid", "guessing", "network", "credentials"}
+    # Real offensive attack phases (SQLi, CMD/RCE, PowerShell, web shells, persistence, exfil, IDS alerts).
+    # Routine logon/privilege checks ("valid"), passive log leaks ("credentials"), and drift spikes ("follow")
+    # must NEVER outrank a real attack chain for opening "Most likely scenario" / "How it started".
+    _REAL_ATTACK_PHASES = {"access", "execution", "persistence", "exfil", "c2", "network"}
+    _SEC_PHASES = _REAL_ATTACK_PHASES | {"credentials", "guessing", "valid"}
 
     def _group_rank(g):
-        """Finding D2/D3: rank groups holding real attack detections/high-severity signals ahead of
-        pure drift-only groups so real SQLi/CMD/RCE chains always open the Most likely scenario."""
         g_steps = [s for e in g for s in steps_of(e)]
-        n_high = sum(1 for e in g if e["sev"] == "high")
-        n_attack = sum(1 for s in g_steps if s.get("phase") in _ATTACK_PHASES)
-        n_phases = len({s.get("phase") for s in g_steps if s.get("phase") in _ATTACK_PHASES})
+        n_real_steps = sum(1 for s in g_steps if s.get("phase") in _REAL_ATTACK_PHASES)
+        n_real_high = sum(1 for s in g_steps if s.get("phase") in _REAL_ATTACK_PHASES and s["f"].get("sev") == "high")
+        n_real_phases = len({s.get("phase") for s in g_steps if s.get("phase") in _REAL_ATTACK_PHASES})
+        n_sec_high = sum(1 for s in g_steps if s.get("phase") in _SEC_PHASES and s["f"].get("sev") == "high")
         n_det = sum(1 for e in g if steps_of(e))
-        return (n_attack == 0 and n_high == 0, -n_phases, -n_high, -n_det, -len(g), g[0]["t"] or 0)
+        return (
+            n_real_steps == 0,
+            n_real_high == 0,
+            -n_real_phases,
+            -n_real_high,
+            -n_sec_high,
+            -n_det,
+            -len(g),
+            g[0]["t"] or 0,
+        )
 
     chains = sorted(groups.values(), key=_group_rank)
     first = min((g[0]["t"] for g in chains), default=None)

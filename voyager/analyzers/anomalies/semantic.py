@@ -65,6 +65,17 @@ KEYWORDS = ("http/", "status", "eventid", "eventcode", "event_id", "4688", "4648
             # request line or a status word (pipe-separated, proxy result codes, JSON responseCode)
             "op=", "secret", "sysmon", "get ", "post ", "put ", "|get|", "|post|",
             "responsecode", "tcp_", "sc-status", "\"code\"")
+_NON_HTTP_KW = (
+    "eventid", "eventcode", "event_id", "4688", "4648", "4672", "4104", "4103",
+    "powershell", "pwsh", "scriptblocktext", "frombase64string", "downloadstring",
+    "4720", "4728", "4732", "4756", "4769", "4698", "7045", "4697",
+    "sudo", "/dev/tcp", "/dev/udp", "nc ", "ncat", "netcat", "socat", "mkfifo", "pty.spawn",
+    "/tmp/", "/dev/shm/", "/var/tmp/", "class_uid", "operation", "op=", "secret", "sysmon",
+)
+_CLF_FAST = re.compile(
+    r'\[\d{1,2}/[A-Za-z]{3}/\d{4}:\d\d:\d\d:\d\d [+-]\d{4}\]\s+'
+    r'"(?:GET|POST|PUT|DELETE|HEAD|OPTIONS|PATCH|PROPFIND|CONNECT|TRACE)\s+\S+\s+HTTP/\d(?:\.\d)?"\s+([1-5]\d\d)\s+(\d+|-)(?=\s|$)'
+)
 _REV = re.compile(r"/dev/(?:tcp|udp)/[\w.:-]+/\d+|\b(?:nc|ncat|netcat)\b[^\n;|&]*\s-[ce]\s"
                   r"|\bmkfifo\b.*\|\s*(?:nc|ncat|netcat)\b|\bsocat\b[^\n]*\bexec:|\bpty\.spawn\(", re.I)
 _INTERP = re.compile(r"^(?:\S*/)?(?:sh|bash|dash|zsh|python[\d.]*|perl|ruby|php)$")
@@ -122,6 +133,13 @@ def read(raw):
     low = raw.lower()
     if not any(k in low for k in KEYWORDS):
         return out
+    if " http/" in low and '"' in raw and "{" not in raw and not any(k in low for k in _NON_HTTP_KW):
+        m = _CLF_FAST.search(raw)
+        if m:
+            st = int(m.group(1))
+            out["status"] = st // 100 if 100 <= st < 600 else None
+            out["bytes"] = int(m.group(2)) if m.group(2) != "-" else None
+            return out
     fam, got = families.read({"_raw": raw})
     got = got or {}
     name = fam.name if fam is not None else None

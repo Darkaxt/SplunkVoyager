@@ -754,9 +754,9 @@ def _cross_check(ed, findings, hits):
         f["related"] = sorted(rel.values(), key=lambda r: (-r["count"], r["source"]))
         det = {}
         for o in findings:
-            if o["cat"] in ("ids", "new", "spike", "volume", "back", "busy", "offhours"):
+            if o["cat"] in ("ids", "new", "spike", "volume", "back", "busy", "offhours", "http", "size", "secret"):
                 continue
-            for i in o["hits"]:
+            for i in o.get("hits") or ():
                 h = hits[i]
                 if h["t"] is None or not near(h["t"]) or not any(a in h["raw"] for a in f["addresses"]):
                     continue
