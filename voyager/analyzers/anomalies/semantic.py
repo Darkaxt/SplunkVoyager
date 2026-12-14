@@ -6,11 +6,16 @@ family parsers only when a keyword is there. It returns the rules the event matc
 next to every finding.
 """
 import json
+import logging
 import re
 from collections import namedtuple
 
 from voyager import families
-from voyager.analyzers.anomalies import powershell as _ps
+try:
+    from voyager.analyzers.anomalies import powershell as _ps
+except (OSError, ImportError) as _ps_err:
+    logging.getLogger(__name__).warning("PowerShell payload analyzer unavailable (%s); continuing without it", _ps_err)
+    _ps = None
 
 Rule = namedtuple("Rule", "id cat sev title criterion rx")
 
@@ -63,7 +68,8 @@ RULES = (
          "an OCSF Security or Detection Finding (class_uid 2001 or 2004) with severity_id 4 (High) or more", None),
 )
 BY_ID = {r.id: r for r in RULES}
-BY_ID.update(_ps.BY_ID)
+if _ps is not None:
+    BY_ID.update(_ps.BY_ID)
 
 KEYWORDS = ("http/", "status", "eventid", "eventcode", "event_id", "4688", "4648", "4672", "4104", "4103",
             "powershell", "pwsh", "scriptblocktext", "frombase64string", "downloadstring",
@@ -126,7 +132,7 @@ def _windows(got, ids):
     if (eid == "4688" or (eid == "1" and "sysmon" in str(got.get("channel") or "").lower())) \
             and _base(got.get("parent_process")) in WEB_PROCESSES and _base(got.get("process")) in SHELLS:
         ids.append("win.webshell")
-    if got.get("command_line") or got.get("script_block") or _base(got.get("process")) in ("powershell", "pwsh", "powershell_ise"):
+    if _ps is not None and (got.get("command_line") or got.get("script_block") or _base(got.get("process")) in ("powershell", "pwsh", "powershell_ise")):
         ps_ids, _ = _ps.scan(
             "",
             process=str(got.get("process") or ""),

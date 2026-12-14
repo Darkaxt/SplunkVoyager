@@ -220,6 +220,14 @@ class HttpAndSecretTimelineTest(unittest.TestCase):
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
+    def test_missing_powershell_module_degrades_gracefully(self):
+        from unittest import mock
+        raw = win(4688, SubjectUserName=USER, NewProcessName=r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+                  CommandLine="powershell.exe -NoProfile -Command Get-Date")
+        with mock.patch.object(semantic, "_ps", None):
+            out = semantic.read(raw)
+        self.assertEqual(out["rules"], [])
+
 
 if __name__ == "__main__":
     unittest.main()
