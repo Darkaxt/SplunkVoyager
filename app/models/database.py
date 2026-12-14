@@ -72,8 +72,19 @@ def _write(fn, what):
         except sqlite3.OperationalError as e:
             if "locked" in str(e).lower() and attempt < WRITE_ATTEMPTS:
                 logger.warning(f"Database locked during {what} (attempt {attempt}); retrying")
+                try:
+                    from voyager import health
+                    health.tracker.record_db_lock("voyager.db", f"{what} retry {attempt}")
+                except Exception:
+                    pass
                 time.sleep(0.2 * attempt)
                 continue
+            if "locked" in str(e).lower():
+                try:
+                    from voyager import health
+                    health.tracker.record_db_lock("voyager.db", f"{what} failed")
+                except Exception:
+                    pass
             logger.error(f"Database write failed ({what}): {e}")
             raise
         except sqlite3.IntegrityError:

@@ -752,13 +752,21 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
       force = false;
     }
     let busy = false;
+    let failStreak = 0;
     async function refresh() {
       if (busy) return;
       busy = true;
+      const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const timer = ctrl ? setTimeout(() => ctrl.abort(), 15000) : null;
       try {
         // ask with the tag of the last answer (none after an action: its result is wanted at once)
-        const r = await fetch(base, {cache: 'no-store', headers: etag && !force ? {'If-None-Match': etag} : {}});
+        const r = await fetch(base, {
+          cache: 'no-store',
+          headers: etag && !force ? {'If-None-Match': etag} : {},
+          signal: ctrl ? ctrl.signal : undefined,
+        });
         if (r.status === 304) {        // nothing changed: the page already shows it
+          failStreak = 0;
           lastOk = new Date();
           notice(null, 'conn');
           return;
@@ -771,15 +779,25 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
         // full logs for the open ones
         await Promise.all(inv.jobs.filter(j => openLogs.has(j.id)).map(async j => { j.log = await api(`${base}/jobs/${j.id}/log?tail=400`); }));
         render(inv);
+        failStreak = 0;
         lastOk = new Date();
         notice(null, 'conn');
       } catch (e) {
+        failStreak += 1;
+        // Brief restarts (e.g. auto-update) drop one poll; retry quickly once before flagging unreachable.
+        if (!e.status && failStreak === 1 && lastOk) {
+          setTimeout(() => { if (!document.hidden) refresh(); }, 1500);
+          return;
+        }
         // keep the last view, but say it is no longer current
         const when = lastOk ? ` (last update ${lastOk.toLocaleTimeString()})` : '';
         notice(e.status ? `Voyager answered ${e.message}${when}; retrying.` :
                `Voyager can't be reached${when}; is it still running? Retrying.`, 'conn');
       }
-      finally { busy = false; }
+      finally {
+        if (timer) clearTimeout(timer);
+        busy = false;
+      }
     }
     let lastOk = null;
     // Every refresh reads each job's state on the server: often while something runs, rarely when nothing

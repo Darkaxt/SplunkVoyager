@@ -10,7 +10,15 @@ from app.routes.views import load_preferred_user
 from app.services import workbench as wb
 
 workbench_bp = Blueprint("workbench", __name__)
-workbench_bp.before_request(load_preferred_user)
+
+
+@workbench_bp.before_request
+def _load_user_for_pages():
+    """Skip per-request voyager.db user lookup on JSON/API polling endpoints that never render g.user."""
+    if request.path.startswith("/api/"):
+        g.user = None
+        return None
+    return load_preferred_user()
 
 
 @workbench_bp.url_value_preprocessor
@@ -222,6 +230,13 @@ def userscript():
 
 
 # ------------------------------------------------------------------ API
+@workbench_bp.route("/api/health")
+def api_health():
+    """Lightweight in-memory server stability & worker health snapshot (touches zero databases)."""
+    from voyager import health
+    return jsonify(health.tracker.snapshot())
+
+
 @workbench_bp.route("/api/debug/stacks")
 def api_debug_stacks():
     """What every thread of the web server is doing right now, plus its CPU time per thread where the platform
@@ -572,6 +587,15 @@ def api_workspace(slug):
     from voyager.analyzers.incident import workspace
     try:
         d = wb.inv_dir(slug)
+        tag = wb.workspace_etag(slug)
+    except (FileNotFoundError, ValueError):
+        abort(404)
+    if tag and tag in request.if_none_match:
+        r = Response(status=304)
+        r.set_etag(tag)
+        r.headers["Cache-Control"] = "no-store"
+        return r
+    try:
         snap = workspace.read(d / "entities")
     except (FileNotFoundError, ValueError):
         abort(404)
@@ -581,7 +605,11 @@ def api_workspace(slug):
     snap["jobs_running"] = wb.jobs_running(slug)        # the workspace polls while jobs expand it
     snap["keepalive"] = wb._keepalive(d)
     snap["keepalive_url"] = wb._keepalive_url(d)
-    return jsonify(snap)
+    r = jsonify(snap)
+    r.headers["Cache-Control"] = "no-store"
+    if tag and wb.workspace_etag(slug) == tag:
+        r.set_etag(tag)
+    return r
 
 
 @workbench_bp.route("/api/inv/<slug>/workspace/report")
@@ -665,6 +693,7 @@ def api_workspace_baseline(slug):
     if snap is None or key not in {e["key"] for e in snap["episodes"]}:
         return _err("no such episode", 404)
     workspace.mark(ed, key, bool(body.get("on")))
+    wb.bump_workspace_rev(slug)
     return jsonify({"status": "ok", "key": key, "on": bool(body.get("on"))})
 
 

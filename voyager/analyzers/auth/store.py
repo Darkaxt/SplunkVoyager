@@ -9,6 +9,7 @@
 import hashlib
 import heapq
 import json
+import sqlite3
 import zlib
 from collections import Counter, defaultdict
 
@@ -197,7 +198,12 @@ def events(cdir):
                                 for k, v in e.items()}
 
     try:
-        blocks = con.execute("SELECT id, tmin FROM auth_block WHERE tmin IS NOT NULL ORDER BY tmin, id").fetchall()
+        try:
+            blocks = con.execute("SELECT id, tmin FROM auth_block WHERE tmin IS NOT NULL ORDER BY tmin, id").fetchall()
+        except sqlite3.OperationalError as e:
+            if "no such table" in str(e).lower():
+                return
+            raise
         heap, i = [], 0
         while True:
             while i < len(blocks) and (not heap or blocks[i][1] <= heap[0][0]):
@@ -223,11 +229,19 @@ def stats(cdir):
     con = _connect(cdir)
     if con is not None:
         try:
-            for k, n in con.execute("SELECT k, sum(n) FROM auth_stat GROUP BY k"):
-                if n:
-                    stats[k] = n
-            for st, ok, no in con.execute("SELECT st, sum(ok), sum(no) FROM auth_cov GROUP BY st"):
-                cov[st] = [ok, no]
+            try:
+                for k, n in con.execute("SELECT k, sum(n) FROM auth_stat GROUP BY k"):
+                    if n:
+                        stats[k] = n
+            except sqlite3.OperationalError as e:
+                if "no such table" not in str(e).lower():
+                    raise
+            try:
+                for st, ok, no in con.execute("SELECT st, sum(ok), sum(no) FROM auth_cov GROUP BY st"):
+                    cov[st] = [ok, no]
+            except sqlite3.OperationalError as e:
+                if "no such table" not in str(e).lower():
+                    raise
         finally:
             con.close()
     stats["coverage"] = {k: v for k, v in sorted(cov.items())}
@@ -241,9 +255,19 @@ def samples(cdir):
         return [], []
     try:
         name = lambda run: run.rsplit("/", 1)[-1]
-        samples = [(name(r), st, k, sh, host, t, raw) for r, st, k, sh, host, t, raw in con.execute(
-            "SELECT run, st, kind, shape, host, t, raw FROM auth_sample ORDER BY run, id")]
-        kinds = [(name(r), st, k, n) for r, st, k, n in con.execute("SELECT run, st, kind, n FROM auth_kind ORDER BY run")]
+        try:
+            samples = [(name(r), st, k, sh, host, t, raw) for r, st, k, sh, host, t, raw in con.execute(
+                "SELECT run, st, kind, shape, host, t, raw FROM auth_sample ORDER BY run, id")]
+        except sqlite3.OperationalError as e:
+            if "no such table" not in str(e).lower():
+                raise
+            samples = []
+        try:
+            kinds = [(name(r), st, k, n) for r, st, k, n in con.execute("SELECT run, st, kind, n FROM auth_kind ORDER BY run")]
+        except sqlite3.OperationalError as e:
+            if "no such table" not in str(e).lower():
+                raise
+            kinds = []
         return samples, kinds
     finally:
         con.close()

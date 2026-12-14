@@ -195,10 +195,41 @@ def supervise(argv):
         return rc
 
 
+WAITRESS_THREADS = 24
+
+
+def _probe_health(host, timeout=3):
+    """Lightweight authenticated GET /api/health; returns latency in ms or raises."""
+    import urllib.request
+    t0 = time.monotonic()
+    req = urllib.request.Request(f"http://{host}:{PORT}/api/health", headers={"X-Voyager-Token": _TOKEN["value"]})
+    urllib.request.urlopen(req, timeout=timeout).read()
+    return (time.monotonic() - t0) * 1000.0
+
+
+def _console_wait_loop():
+    """Keep serving in console-only fallback mode until Ctrl+C or an update restart, printing new stability issues."""
+    from voyager import health
+    seen_at = 0.0
+    try:
+        while not RESTART.is_set():
+            snap = health.tracker.snapshot()
+            fresh = [i for i in reversed(snap.get("issues") or ()) if i.get("at", 0) > seen_at]
+            for item in fresh:
+                seen_at = max(seen_at, item.get("at", 0))
+                print(f"[stability {item['time']}] {item['severity'].upper()} ({item['category']}): {item['message']}",
+                      flush=True)
+            time.sleep(1)
+    except KeyboardInterrupt:
+        pass
+
+
 def start_application(open_browser=True):
     """
     Start the application with the terminal UI
     """
+    from voyager import health
+    health.tracker.reset(max_threads=WAITRESS_THREADS)
     # --- FIX for NameError: Ensure this is defined before use ---
     # Create a log handler for terminal UI
     terminal_log_handler = TerminalLogHandler()
@@ -208,7 +239,7 @@ def start_application(open_browser=True):
     logger.addHandler(terminal_log_handler)
 
     # Start the web app using Waitress in a background thread
-    app = create_app()
+    app = create_app(async_startup=True)
     _TOKEN["value"] = app.config["VOYAGER_TOKEN"]
     if HOST not in LOOPBACK_HOSTS:
         logger.info(f"VOYAGER_HOST={HOST} is not loopback: every request needs the access token. Open "
@@ -218,13 +249,33 @@ def start_application(open_browser=True):
             app,
             host=HOST,
             port=PORT,
-            threads=8
+            threads=WAITRESS_THREADS,
+            channel_timeout=60,
         ),
         # --- FIX for Shutdown: Make thread daemon ---
         daemon=True
     )
     web_thread.start()
     logger.info(f"Started SplunkVoyager web interface with Waitress on {HOST}:{PORT}")
+
+    def stability_watchdog():
+        """Periodically self-probe the local web server so hangs, thread starvation or thread death surface
+        immediately on the main console panel."""
+        host = "localhost" if HOST in ("0.0.0.0", "127.0.0.1", "::") else HOST
+        if RESTART.wait(3):
+            return
+        while not RESTART.is_set():
+            alive = web_thread.is_alive()
+            try:
+                ms = _probe_health(host, timeout=3)
+                health.tracker.record_probe(True, latency_ms=ms, web_alive=alive)
+            except Exception as e:
+                err = "web thread stopped" if not alive else f"{type(e).__name__}: {e}"
+                health.tracker.record_probe(False, error=err, web_alive=alive)
+                logger.warning(f"Local stability probe failed: {err}")
+            if RESTART.wait(15):
+                return
+    threading.Thread(target=stability_watchdog, daemon=True, name="stability-watchdog").start()
     if open_browser:
         threading.Thread(target=open_browser_when_ready, daemon=True).start()
     threading.Thread(target=confirm_when_ready, daemon=True).start()
@@ -257,6 +308,7 @@ def start_application(open_browser=True):
                     exportfiles.sweep(INV_ROOT, logger.info, job_log)
             except Exception as e:
                 logger.error(f"Compressing finished export windows: {e}")
+                health.tracker.record_issue("packer", f"Export packer error: {type(e).__name__}", severity="warn")
             _t.sleep(600)            # every 10 min: walking every investigation folder is not free
     threading.Thread(target=compress_finished_windows, daemon=True, name="packer").start()
 
@@ -274,6 +326,7 @@ def start_application(open_browser=True):
                     logger.info(f"Source profiler started: {jid}")
             except Exception as e:
                 logger.error(f"Source profiler check: {e}")
+                health.tracker.record_issue("profiler", f"Profiler check failed: {type(e).__name__}", severity="warn")
     threading.Thread(target=source_profiler, daemon=True, name="profiler").start()
 
     def beacon():
@@ -303,6 +356,8 @@ def start_application(open_browser=True):
             _wb.refresh_stale_reports(wait=True, stop_event=RESTART, log=logger.info)
         except Exception as e:
             logger.error(f"Background report refresh failed: {e}")
+            health.tracker.record_issue("report-refresher", f"Background report refresh error: {type(e).__name__}",
+                                        severity="warn")
     threading.Thread(target=report_refresher, daemon=True, name="report-refresher").start()
     try:
         from voyager import updater
@@ -315,6 +370,7 @@ def start_application(open_browser=True):
                                    s.get("update_interval", 30))).start()
     except Exception as e:
         logger.error(f"Updater not started: {e}")
+        health.tracker.record_issue("updater", f"Updater failed to start: {type(e).__name__}", severity="warn")
 
     tui_running = False
     try:
@@ -337,21 +393,13 @@ def start_application(open_browser=True):
         logger.error(f"Terminal UI components not found: {e}. Falling back to console output.")
         print(f"Error: Terminal UI components not found: {e}")
         print(f"Running with console output only.")
-        try:
-            while not RESTART.is_set():
-                time.sleep(1)
-        except KeyboardInterrupt:
-            pass
+        _console_wait_loop()
     except Exception as e:
         # This will catch the NameError if terminal_log_handler wasn't defined
         logger.error(f"Error starting terminal UI: {e}", exc_info=True) # Add exc_info for more details
         print(f"Error starting terminal UI: {e}")
         print(f"Running with console output only.")
-        try:
-            while not RESTART.is_set():     # keep serving until Ctrl+C or an update restart
-                time.sleep(1)
-        except KeyboardInterrupt:
-            pass
+        _console_wait_loop()
     finally:
         # --- FIX for Shutdown: Remove the join for daemon thread ---
         if tui_running:

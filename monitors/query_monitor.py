@@ -6,8 +6,14 @@ import os
 import sqlite3
 import json
 from datetime import datetime
+from pathlib import Path
 
 from monitors.config import log
+
+
+def _connect_ro(db_path):
+    """Open the monitored SQLite database read-only with a short busy timeout."""
+    return sqlite3.connect(f"file:{Path(db_path).resolve().as_posix()}?mode=ro", uri=True, timeout=2.0)
 
 class QueryMonitor:
     """Class to monitor Splunk query-related metrics"""
@@ -35,11 +41,12 @@ class QueryMonitor:
     
     def update(self):
         """Update query statistics"""
+        conn = None
         try:
             if not os.path.exists(self.db_path):
                 return
                 
-            conn = sqlite3.connect(self.db_path)
+            conn = _connect_ro(self.db_path)
             conn.row_factory = sqlite3.Row
             cursor = conn.cursor()
             
@@ -58,11 +65,11 @@ class QueryMonitor:
             # Update performance statistics
             self._update_performance_stats(cursor)
             
-            # Close connection
-            conn.close()
-            
         except Exception as e:
             log.error(f"Error updating query stats: {e}")
+        finally:
+            if conn is not None:
+                conn.close()
     
     def _update_query_counts(self, cursor):
         """Update query counts by status"""

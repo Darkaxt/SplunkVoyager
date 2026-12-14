@@ -5,8 +5,14 @@ Session monitor for SplunkVoyager Terminal Monitor
 import os
 import sqlite3
 from datetime import datetime
+from pathlib import Path
 
 from monitors.config import log, STANDALONE_MODE
+
+
+def _connect_ro(db_path):
+    """Open the monitored SQLite database read-only with a short busy timeout."""
+    return sqlite3.connect(f"file:{Path(db_path).resolve().as_posix()}?mode=ro", uri=True, timeout=2.0)
 
 class SessionMonitor:
     """Class to monitor session-related metrics"""
@@ -31,11 +37,12 @@ class SessionMonitor:
     
     def update(self):
         """Update session statistics"""
+        conn = None
         try:
             if not os.path.exists(self.db_path):
                 return
                 
-            conn = sqlite3.connect(self.db_path)
+            conn = _connect_ro(self.db_path)
             conn.row_factory = sqlite3.Row
             cursor = conn.cursor()
             
@@ -94,11 +101,11 @@ class SessionMonitor:
             # Update session status with real-time beacon information
             self._update_beacon_status()
             
-            # Close connection
-            conn.close()
-            
         except Exception as e:
             log.error(f"Error updating session stats: {e}")
+        finally:
+            if conn is not None:
+                conn.close()
     
     def _update_beacon_status(self):
         """Update beacon status from the application if available"""

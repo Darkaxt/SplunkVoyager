@@ -65,6 +65,7 @@ class TerminalUI:
         self.screen = None
         self.last_update_time = None
         self.log_handler = log_handler  # Store the log handler
+        self.stability = None
         
         # Track screen dimensions
         self.max_y = 0
@@ -104,6 +105,11 @@ class TerminalUI:
         self.session_monitor.update()
         self.query_monitor.update()
         self.system_monitor.update()
+        try:
+            from voyager import health
+            self.stability = health.tracker.snapshot()
+        except Exception:
+            self.stability = None
         self.last_update_time = datetime.now()
     
     def render_header(self, y, x):
@@ -162,8 +168,64 @@ class TerminalUI:
         
         return y + 5  # Return the next Y position
     
+    def _render_stability(self, y, x):
+        """Render the live server stability & health block at the top of the main console panel."""
+        st = self.stability
+        if st is None:
+            try:
+                from voyager import health
+                st = health.tracker.snapshot()
+            except Exception:
+                return y
+        status = st.get("status", "HEALTHY")
+        badge_color = (
+            COLOR_GREEN if status == "HEALTHY"
+            else (COLOR_YELLOW if status == "DEGRADED" else COLOR_RED)
+        )
+        self.screen.addstr(y, x, "=== SERVER STABILITY ===", curses.A_BOLD)
+        self.screen.addstr(y, x + 26, f"[{status}]", curses.color_pair(badge_color) | curses.A_BOLD)
+
+        if not st.get("web_thread_alive", True):
+            web_txt, web_col = "DOWN (thread stopped)", COLOR_RED
+        elif st.get("probe_ok") is False:
+            web_txt = f"UNREACHABLE ({st.get('probe_failures', 1)} fail)"
+            web_col = COLOR_RED
+        elif st.get("probe_ok") is True:
+            ms = st.get("probe_ms")
+            web_txt = f"OK ({ms:.0f}ms)" if ms is not None else "OK"
+            web_col = COLOR_YELLOW if (ms is not None and ms >= 2000) else COLOR_GREEN
+        else:
+            web_txt, web_col = "STARTING", COLOR_CYAN
+
+        self.screen.addstr(y + 1, x, "Web: ")
+        self.screen.addstr(y + 1, x + 5, web_txt, curses.color_pair(web_col))
+        summary = (
+            f" | Active: {st.get('in_flight', 0)}/{st.get('max_threads', 24)} "
+            f"(peak {st.get('peak_in_flight', 0)})"
+            f" | Slow: {st.get('slow_requests', 0)}"
+            f" | 5xx: {st.get('http_5xx', 0)}"
+            f" | DB locks: {st.get('db_locks', 0)}"
+        )
+        self.screen.addstr(y + 1, x + 5 + len(web_txt), summary)
+
+        issues = st.get("issues") or []
+        row = y + 2
+        if not issues:
+            self.screen.addstr(row, x, "No stability issues recorded.", curses.color_pair(COLOR_GREEN))
+            return row + 2
+
+        max_w = max(20, (self.max_x or 100) - x - 2)
+        for item in issues[:2]:
+            col = COLOR_RED if item.get("severity") == "error" else COLOR_YELLOW
+            line = truncate_text(f"[{item.get('time', '')}] {item.get('message', '')}", max_w)
+            self.screen.addstr(row, x, line, curses.color_pair(col))
+            row += 1
+        return row + 1
+
     def render_main_view(self, y, x):
         """Render the main overview screen"""
+        y = self._render_stability(y, x)
+
         # Database statistics
         self.screen.addstr(y, x, "=== DATABASE STATISTICS ===", curses.A_BOLD)
         

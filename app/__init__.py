@@ -1,7 +1,7 @@
 import hmac
 import os
 import secrets
-from flask import Flask, request, jsonify, redirect
+from flask import Flask, request, jsonify, redirect, g
 from urllib.parse import urlsplit, urlencode
 from voyager import voyager_settings
 import threading
@@ -343,7 +343,7 @@ def install_access_token(app, token, host=HOST):
         return resp
 
 
-def create_app(data_dir=None, host=HOST):
+def create_app(data_dir=None, host=HOST, async_startup=False):
     """
     Create and configure the Flask application
     """
@@ -365,6 +365,31 @@ def create_app(data_dir=None, host=HOST):
     app.config['VOYAGER_TOKEN'] = token
     install_access_token(app, token, host)
 
+    from voyager import health as _health
+
+    @app.before_request
+    def _health_start():
+        if request.path.startswith("/static/") or request.path == "/api/health":
+            return None
+        g._health_t0 = _health.tracker.request_start()
+        g._health_done = False
+        return None
+
+    @app.after_request
+    def _health_after(resp):
+        t0 = getattr(g, "_health_t0", None)
+        if t0 is not None and not getattr(g, "_health_done", False):
+            g._health_done = True
+            _health.tracker.request_end(t0, request.path, resp.status_code)
+        return resp
+
+    @app.teardown_request
+    def _health_teardown(exc):
+        t0 = getattr(g, "_health_t0", None)
+        if t0 is not None and not getattr(g, "_health_done", False):
+            g._health_done = True
+            _health.tracker.request_end(t0, request.path, 500 if exc is not None else None)
+
     init_db()
     app.register_blueprint(api_bp)
     app.register_blueprint(views_bp)
@@ -376,15 +401,25 @@ def create_app(data_dir=None, host=HOST):
         return {"voyager_version": updater.running_version(),
                 "voyager_keepalive_url": voyager_settings.keepalive_url()}
 
+    def _startup_recovery():
+        with app.app_context():
+            try:
+                logger.info("Restoring active sessions...")
+                restore_active_sessions()
+                logger.info("Recovering running queries...")
+                recover_running_jobs()  # Calls the updated recovery logic
+            except Exception as e:
+                logger.error(f"Error during application initialization: {str(e)}")
+
     with app.app_context():
         try:
             secure_cookie_files()
-            logger.info("Restoring active sessions...")
-            restore_active_sessions()
-            logger.info("Recovering running queries...")
-            recover_running_jobs() # Calls the updated recovery logic
         except Exception as e:
-            logger.error(f"Error during application initialization: {str(e)}")
+            logger.error(f"Error securing cookie files: {str(e)}")
+    if async_startup:
+        threading.Thread(target=_startup_recovery, daemon=True, name="startup-recovery").start()
+    else:
+        _startup_recovery()
 
     logger.info("Application initialized")
     return app

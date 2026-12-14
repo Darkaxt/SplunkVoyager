@@ -5,8 +5,14 @@ Database monitor for SplunkVoyager Terminal Monitor
 import os
 import sqlite3
 from datetime import datetime
+from pathlib import Path
 
 from monitors.config import log
+
+
+def _connect_ro(db_path):
+    """Open the monitored SQLite database read-only with a short busy timeout."""
+    return sqlite3.connect(f"file:{Path(db_path).resolve().as_posix()}?mode=ro", uri=True, timeout=2.0)
 
 class DatabaseMonitor:
     """Class to collect database statistics"""
@@ -62,8 +68,9 @@ class DatabaseMonitor:
     
     def _update_db_stats(self):
         """Update statistics from database tables"""
+        conn = None
         try:
-            conn = sqlite3.connect(self.db_path)
+            conn = _connect_ro(self.db_path)
             conn.row_factory = sqlite3.Row
             cursor = conn.cursor()
             
@@ -121,11 +128,11 @@ class DatabaseMonitor:
                     'sql': idx['sql']
                 })
             
-            # Close connection
-            conn.close()
-            
         except Exception as e:
             log.error(f"Error updating database stats: {e}")
+        finally:
+            if conn is not None:
+                conn.close()
     
     def vacuum_database(self):
         """Run VACUUM on the database to optimize storage"""

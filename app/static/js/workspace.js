@@ -5952,12 +5952,31 @@
     emp.hidden = false;
   }
 
+  let wsFetchBusy = false;
+  let wsEtag = null;
+  let wsFailStreak = 0;
+
   async function fetchLive() {
-    if (OFFLINE || !SLUG) return;
+    if (OFFLINE || !SLUG || wsFetchBusy) return;
+    if (document.hidden && S.snap) return;
+    wsFetchBusy = true;
+    const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+    const timer = ctrl ? setTimeout(() => ctrl.abort(), 15000) : null;
     try {
-      const r = await fetch("/api/inv/" + encodeURIComponent(SLUG) + "/workspace");
+      const headers = wsEtag ? { "If-None-Match": wsEtag } : {};
+      const r = await fetch("/api/inv/" + encodeURIComponent(SLUG) + "/workspace", {
+        cache: "no-store",
+        headers,
+        signal: ctrl ? ctrl.signal : undefined,
+      });
+      if (r.status === 304) {
+        wsFailStreak = 0;
+        if (S.snap) syncJobStatus(S.snap.jobs_running || 0);
+        return;
+      }
       const d = await r.json();
       if (!r.ok) {
+        wsFailStreak = 0;
         showEmpty(d.jobs_running ? ("Analysis running (" + d.jobs_running + " job)…") : d.message);
         if (d.jobs_running > 0) {
           setStatus(d.jobs_running + " job running…", true);
@@ -5965,6 +5984,8 @@
         }
         return;
       }
+      wsFailStreak = 0;
+      wsEtag = r.headers.get("ETag") || null;
       let creds = S.creds;
       // Avoid redundant report fetch & full redraw while polling an unchanged snapshot
       if (S.snap && (d.written || 0) === (S.snap.written || 0) &&
@@ -5977,7 +5998,10 @@
         return;
       }
       try {
-        const cr = await fetch("/api/inv/" + encodeURIComponent(SLUG) + "/workspace/report");
+        const cr = await fetch("/api/inv/" + encodeURIComponent(SLUG) + "/workspace/report", {
+          cache: "no-store",
+          signal: ctrl ? ctrl.signal : undefined,
+        });
         if (cr.ok) {
           const cd = await cr.json();
           creds = cd.creds || [];
@@ -5990,7 +6014,13 @@
       }
       applySnapshot(d, creds, { isRefresh: Boolean(S.snap) });
     } catch (e) {
-      setStatus("Offline or unreachable: " + e.message, false);
+      wsFailStreak += 1;
+      if (wsFailStreak >= 2 || !S.snap) {
+        setStatus("Offline or unreachable: " + e.message, false);
+      }
+    } finally {
+      if (timer) clearTimeout(timer);
+      wsFetchBusy = false;
     }
   }
 
@@ -6001,6 +6031,12 @@
 
   function stopPolling() {
     if (S.pollTimer) { clearInterval(S.pollTimer); S.pollTimer = null; }
+  }
+
+  if (!OFFLINE) {
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden && S.pollTimer) fetchLive();
+    });
   }
 
   // ── Boot ───────────────────────────────────────────────────────────────────

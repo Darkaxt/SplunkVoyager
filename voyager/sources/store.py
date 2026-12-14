@@ -43,24 +43,39 @@ CREATE TABLE IF NOT EXISTS reports (pseudonym TEXT PRIMARY KEY, issue INTEGER, p
 class SourcesStore:
     def __init__(self, path: Path):
         self.path = path
-        self.db = sqlite3.connect(str(path))
-        self.db.executescript(_SCHEMA)
+        self.db = sqlite3.connect(str(path), timeout=30)
+        try:
+            mode = self.db.execute("PRAGMA journal_mode").fetchone()
+            if not mode or str(mode[0]).lower() != "wal":
+                self.db.execute("PRAGMA journal_mode=WAL")
+            self.db.execute("PRAGMA synchronous=NORMAL")
+        except sqlite3.OperationalError:
+            pass
+        tables = {r[0] for r in self.db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        need_init = not {"meta", "names", "profiles", "outbox", "reports"} <= tables
+        if need_init:
+            self.db.executescript(_SCHEMA)
         row = self.db.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
+        changed = False
         if row is None:
             self.db.execute("INSERT INTO meta VALUES ('schema_version', ?)", (str(SCHEMA_VERSION),))
+            changed = True
         elif int(row[0]) > SCHEMA_VERSION:
             self.db.close()
             raise RuntimeError(f"sources.db schema {row[0]} is newer than this version understands")
         elif int(row[0]) < 2:
             self._migrate_v1()
+            changed = True
         row = self.db.execute("SELECT value FROM meta WHERE key='pseudonym_key'").fetchone()
         if row is None:
             secret = base64.b64encode(os.urandom(32)).decode("ascii")
             self.db.execute("INSERT INTO meta VALUES ('pseudonym_key', ?)", (cookie_crypt.protect(secret),))
             self._key = base64.b64decode(secret)
+            changed = True
         else:
             self._key = base64.b64decode(cookie_crypt.unprotect(row[0]))
-        self.db.commit()
+        if changed or need_init:
+            self.db.commit()
 
     def close(self):
         self.db.close()

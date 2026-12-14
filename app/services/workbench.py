@@ -409,6 +409,18 @@ def _searches(d, jid):
 
 
 _legacy_s1_cache = {}
+_seed_stats_cache = {}          # str(ed) -> (fingerprint, dict)
+_suggested_cache = {}           # str(d)  -> (fingerprint, list)
+_DB_CACHE_LOCK = threading.Lock()
+
+
+def _file_sig(path):
+    """Cheap (mtime_ns, size) signature of a file, or None when absent."""
+    try:
+        st = os.stat(path)
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
 
 
 def _legacy_stage1_counts(stage_dir, col):
@@ -435,7 +447,10 @@ def _legacy_stage1_counts(stage_dir, col):
 
 def _seed_stats(ed, seeds):
     """{seed_value: (events, sources)} from mapper.db's stage-1 table, falling back to pre-4.3 legacy
-    stage-1 part files and mapper.db's raw-pull table (pt) so pre-overhaul investigations show real counts."""
+    stage-1 part files and mapper.db's raw-pull table (pt) so pre-overhaul investigations show real counts.
+
+    Cached by mapper.db / WAL / seed signatures so frequent /api/inv/<slug> polling avoids repeated SQLite reads
+    and gracefully reuses the last result if a writer briefly locks a legacy non-WAL database."""
     import sqlite3
     ed = Path(ed)
     if not seeds:
@@ -456,12 +471,23 @@ def _seed_stats(ed, seeds):
             seed_meta[v] = (ed / "seeds" / s["slug"] / "stage1", col, f"seeds/{s['slug']}/raw/", "")
     if not by_key:
         return {}
-    out = {}
     db = ed / "mapper.db"
+    sig = (
+        tuple(sorted(by_key.items())),
+        _file_sig(db),
+        _file_sig(ed / "mapper.db-wal"),
+    )
+    ck = str(ed)
+    with _DB_CACHE_LOCK:
+        hit = _seed_stats_cache.get(ck)
+    if hit and hit[0] == sig:
+        return dict(hit[1])
+    out = {}
     pt_rows = None
+    locked = False
     if db.is_file():
         try:
-            con = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True)
+            con = sqlite3.connect(f"file:{db.resolve().as_posix()}?mode=ro", uri=True, timeout=1.0)
             try:
                 tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
                 if "s1" in tables:
@@ -475,8 +501,15 @@ def _seed_stats(ed, seeds):
                                for run, tag, nev in con.execute("SELECT run, tag, nev FROM pt")]
             finally:
                 con.close()
+        except sqlite3.OperationalError as e:
+            if "locked" in str(e).lower() or "busy" in str(e).lower():
+                locked = True
+                from voyager import health
+                health.tracker.record_db_lock("mapper.db", "seed_stats busy")
         except sqlite3.Error:
             pass
+    if locked and hit:
+        return dict(hit[1])
     # Fallback 1: pre-4.3 legacy stage-1 part files (JSONL/CSV/zip)
     for v, (stage_dir, col, _, _) in seed_meta.items():
         if v not in out:
@@ -490,6 +523,11 @@ def _seed_stats(ed, seeds):
                 matched = [nev for run, tag, nev in pt_rows if run.startswith(raw_prefix) and tag == want_tag and nev > 0]
                 if matched:
                     out[v] = (sum(matched), len(matched))
+    if not locked:
+        with _DB_CACHE_LOCK:
+            if len(_seed_stats_cache) > 128:
+                _seed_stats_cache.clear()
+            _seed_stats_cache[ck] = (sig, dict(out))
     return out
 
 
@@ -573,20 +611,54 @@ def _valid_ip(val):
     return str(ip)
 
 
+def _suggested_sig(d, bl):
+    """Cheap stat fingerprint of every file suggested_entities() reads."""
+    ed = d / "entities"
+    net_sigs = []
+    nd_root = d / "network"
+    if nd_root.is_dir():
+        try:
+            for nd in sorted(p for p in nd_root.iterdir() if p.is_dir()):
+                net_sigs.append((nd.name, _file_sig(nd / "attack.db"), _file_sig(nd / "attack.db-wal")))
+        except OSError:
+            pass
+    bl_sig = (getattr(bl, "single_label", None), tuple(r[2] for r in getattr(bl, "rules", ()))) if bl else None
+    return (
+        _file_sig(ed / "case.json"),
+        _file_sig(ed / "credentials_found.json"),
+        _file_sig(ed / "credentials_unmapped.json"),
+        _file_sig(ed / "mapper.db"),
+        _file_sig(ed / "mapper.db-wal"),
+        _file_sig(ed / "workspace.json"),
+        tuple(net_sigs),
+        bl_sig,
+    )
+
+
 def suggested_entities(d, bl=None):
     """Detected candidate entities (clear-text passwords and high-signal malicious IPs) awaiting explicit user
-    confirmation before being searched in Splunk. Excludes already-mapped seeds, discarded values, and blocklisted IPs."""
+    confirmation before being searched in Splunk. Excludes already-mapped seeds, discarded values, and blocklisted IPs.
+
+    Cached by file fingerprints so frequent /api/inv/<slug> polling avoids re-parsing multi-MB workspace snapshots
+    and gracefully returns the last cached result if a database is briefly locked."""
     import sqlite3
     from voyager import cred_seeds
     d = Path(d)
     ed = d / "entities"
+    if bl is None:
+        from voyager import blocklist
+        bl = blocklist.from_settings()
+    ck = str(d)
+    sig = _suggested_sig(d, bl)
+    with _DB_CACHE_LOCK:
+        hit = _suggested_cache.get(ck)
+    if hit and hit[0] == sig:
+        return [dict(item) for item in hit[1]]
+
     case = _read(ed / "case.json", {"seeds": []}) or {}
     mapped = {str(s.get("value") or "").strip() for s in (case.get("seeds") or []) if isinstance(s, dict)}
     mapped_low = {v.lower() for v in mapped}
     dismissed = cred_seeds.unmapped(ed)
-    if bl is None:
-        from voyager import blocklist
-        bl = blocklist.from_settings()
 
     out = []
     # 1. Plain-text passwords from credentials_found.json (same strict filter as cred_seeds.pending)
@@ -616,6 +688,7 @@ def suggested_entities(d, bl=None):
     # 2. High-signal malicious IPs: exploitation/extraction HTTP attackers (network runs + HTTP logs),
     # high-severity IDS alert sources, and Kerberos/Windows auth attack source IPs.
     ip_info = {}
+    locked = False
 
     def add_ip(raw_ip, source, reason, sev="high", rank=1, count=0):
         ip = _valid_ip(raw_ip)
@@ -643,7 +716,7 @@ def suggested_entities(d, bl=None):
             if not adb.is_file():
                 continue
             try:
-                con = sqlite3.connect(f"file:{adb.as_posix()}?mode=ro", uri=True)
+                con = sqlite3.connect(f"file:{adb.resolve().as_posix()}?mode=ro", uri=True, timeout=1.0)
                 try:
                     by_ip = {}
                     for ip, phase, cat, site, reqs in con.execute(
@@ -672,6 +745,11 @@ def suggested_entities(d, bl=None):
                                rank=4 if stage == "Exploitation" else 3, count=e["reqs"])
                 finally:
                     con.close()
+            except sqlite3.OperationalError as e:
+                if "locked" in str(e).lower() or "busy" in str(e).lower():
+                    locked = True
+                    from voyager import health
+                    health.tracker.record_db_lock("attack.db", "suggested_entities busy")
             except sqlite3.Error:
                 pass
 
@@ -679,7 +757,13 @@ def suggested_entities(d, bl=None):
     ws = None
     try:
         from voyager.analyzers.incident import workspace as _ws_mod
-        ws = _ws_mod.read(ed)
+        ws = _ws_mod.read(ed, timeout=1.0)
+    except sqlite3.OperationalError as e:
+        if "locked" in str(e).lower() or "busy" in str(e).lower():
+            locked = True
+            from voyager import health
+            health.tracker.record_db_lock("mapper.db", "workspace read busy")
+        ws = None
     except Exception:
         ws = None
     if not isinstance(ws, dict):
@@ -705,13 +789,13 @@ def suggested_entities(d, bl=None):
             is_ids = ep.get("cat") == "ids" or "ids.alert" in rules
             if not is_ids or str(ep.get("sev") or "").lower() != "high":
                 continue
-            sig = str(ep.get("title") or ep.get("summary") or "High IDS alert")[:80]
+            sig_lbl = str(ep.get("title") or ep.get("summary") or "High IDS alert")[:80]
             ips = list(ep.get("addresses") or ())
             for ev in (ep.get("events") or ()):
                 if isinstance(ev, dict) and ev.get("src"):
                     ips.append(ev["src"])
             for ip in ips:
-                add_ip(ip, "IDS alert", sig, sev="high", rank=3, count=int(ep.get("count") or 1))
+                add_ip(ip, "IDS alert", sig_lbl, sev="high", rank=3, count=int(ep.get("count") or 1))
 
         # 2d. Kerberos & Windows auth attack source IPs (high/medium findings)
         for f in ((ws.get("kerberos_analysis") or {}).get("findings") or ()):
@@ -726,6 +810,9 @@ def suggested_entities(d, bl=None):
                 add_ip(ip, "Kerberos", f"{title} ({cnt:,}×)", sev=sev,
                        rank=3 if sev == "high" else 2, count=cnt)
 
+    if locked and hit:
+        return [dict(item) for item in hit[1]]
+
     ip_rows = []
     for ip, rec in sorted(ip_info.items(), key=lambda kv: (-kv[1]["rank"], -kv[1]["count"], kv[0])):
         meta = " · ".join(rec["reasons"][:2])
@@ -739,7 +826,13 @@ def suggested_entities(d, bl=None):
             "severity": rec["sev"],
             "sources": rec["sources"],
         })
-    return out + ip_rows
+    result = out + ip_rows
+    if not locked:
+        with _DB_CACHE_LOCK:
+            if len(_suggested_cache) > 128:
+                _suggested_cache.clear()
+            _suggested_cache[ck] = (sig, [dict(item) for item in result])
+    return result
 
 
 def discard_suggested(slug, values):
@@ -751,6 +844,8 @@ def discard_suggested(slug, values):
     clean = [str(v).strip() for v in (values or ()) if v and str(v).strip()]
     if clean:
         cred_seeds.dismiss(ed, clean)
+    with _DB_CACHE_LOCK:
+        _suggested_cache.pop(str(d), None)
     return suggested_entities(d)
 
 
@@ -1106,6 +1201,42 @@ def investigation_etag(slug):
     ap = (voyager_settings.load().get("analyzer_path") or "").strip()
     if ap:
         _entries_into(h, ap)
+    return h.hexdigest()
+
+
+_ws_rev = {}
+
+
+def bump_workspace_rev(slug):
+    """Bump per-investigation workspace revision so workspace_etag invalidates even on coarse timestamps."""
+    with _DB_CACHE_LOCK:
+        _ws_rev[slug] = _ws_rev.get(slug, 0) + 1
+
+
+def _stat_wal_into(h, p):
+    """Hash a SQLite -wal file only when non-empty (0-byte -wal has zero frames, same as absent)."""
+    try:
+        st = os.stat(p)
+        if st.st_size > 0:
+            h.update(f"{p}|{st.st_mtime_ns}|{st.st_size}\n".encode())
+            return
+    except OSError:
+        pass
+    h.update(f"{p}|-\n".encode())
+
+
+def workspace_etag(slug):
+    """Cheap stat-only ETag for /api/inv/<slug>/workspace so polling an unchanged snapshot returns 304
+    without opening mapper.db or re-serializing multi-MB workspace JSON."""
+    d = inv_dir(slug)
+    ed = d / "entities"
+    h = hashlib.sha1(_BOOT.encode())
+    _stat_into(h, ed / "mapper.db")
+    _stat_wal_into(h, ed / "mapper.db-wal")
+    _stat_into(h, d / "investigation.json")
+    with _DB_CACHE_LOCK:
+        rev = _ws_rev.get(slug, 0)
+    h.update(f"running|{jobs_running(slug)}|ka|{_keepalive(d)}|rev|{rev}\n".encode())
     return h.hexdigest()
 
 

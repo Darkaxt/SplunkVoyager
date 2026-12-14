@@ -51,8 +51,20 @@ def _connect(ed, create=False):
     if not create and not p.is_file():
         return None
     con = sqlite3.connect(p, timeout=60)
+    try:
+        con.execute("PRAGMA journal_mode=WAL")
+    except sqlite3.OperationalError:
+        pass
     con.executescript(SCHEMA)
     return con
+
+
+def _connect_ro(ed, timeout=5.0):
+    """Open mapper.db strictly read-only without running DDL (never acquires a SQLite write lock)."""
+    p = _db(ed)
+    if not p.is_file():
+        return None
+    return sqlite3.connect(f"file:{p.resolve().as_posix()}?mode=ro", uri=True, timeout=timeout)
 
 
 def episode_key(e):
@@ -4193,16 +4205,27 @@ def save(ed, res, model, report_html=None, title=None, log=None):
     plog.emit(f"Workspace: saved snapshot ({len(snap_json):,} bytes) in {plog.elapsed(t_save)}")
 
 
-def read(ed):
+def read(ed, timeout=5.0):
     """The last snapshot with each episode's baseline mark ("marked"), None before the first analysis."""
     if not Path(ed).is_dir():
         return None
-    con = _connect(ed)
+    con = _connect_ro(ed, timeout=timeout)
     if con is None:
         return None
     try:
-        row = con.execute("SELECT v FROM ws_snapshot WHERE k = 'snapshot'").fetchone()
-        marked = {k for (k,) in con.execute("SELECT key FROM ws_baseline")}
+        try:
+            row = con.execute("SELECT v FROM ws_snapshot WHERE k = 'snapshot'").fetchone()
+        except sqlite3.OperationalError as e:
+            if "no such table" in str(e).lower():
+                return None
+            raise
+        try:
+            marked = {k for (k,) in con.execute("SELECT key FROM ws_baseline")}
+        except sqlite3.OperationalError as e:
+            if "no such table" in str(e).lower():
+                marked = set()
+            else:
+                raise
     finally:
         con.close()
     if row is None:
@@ -4213,29 +4236,39 @@ def read(ed):
     return snap
 
 
-def read_creds(ed):
+def read_creds(ed, timeout=5.0):
     """The verifiable Credentials found rows (clear values only here); [] for older pre-v2 stores."""
     if not Path(ed).is_dir():
         return []
-    con = _connect(ed)
+    con = _connect_ro(ed, timeout=timeout)
     if con is None:
         return []
     try:
-        row = con.execute("SELECT v FROM ws_snapshot WHERE k = 'creds_clear'").fetchone()
+        try:
+            row = con.execute("SELECT v FROM ws_snapshot WHERE k = 'creds_clear'").fetchone()
+        except sqlite3.OperationalError as e:
+            if "no such table" in str(e).lower():
+                return []
+            raise
     finally:
         con.close()
     return json.loads(row[0]) if row else []
 
 
-def read_report(ed):
+def read_report(ed, timeout=5.0):
     """The report's body as the last analysis wrote it, None before the first analysis."""
     if not Path(ed).is_dir():
         return None
-    con = _connect(ed)
+    con = _connect_ro(ed, timeout=timeout)
     if con is None:
         return None
     try:
-        row = con.execute("SELECT v FROM ws_snapshot WHERE k = 'report_html'").fetchone()
+        try:
+            row = con.execute("SELECT v FROM ws_snapshot WHERE k = 'report_html'").fetchone()
+        except sqlite3.OperationalError as e:
+            if "no such table" in str(e).lower():
+                return None
+            raise
     finally:
         con.close()
     return row[0] if row else None
