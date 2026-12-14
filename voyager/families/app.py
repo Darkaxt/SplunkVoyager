@@ -18,6 +18,9 @@ _OCSF_SEVERITY = {"1": "INFO", "2": "NOTICE", "3": "WARNING", "4": "ERROR", "5":
 # RFC 5424 numeric syslog/security-event severity (0 Emergency .. 7 Debug)
 _SYSLOG_SEVERITY = {"0": "FATAL", "1": "CRITICAL", "2": "CRITICAL", "3": "ERROR",
                     "4": "WARNING", "5": "NOTICE", "6": "INFO", "7": "DEBUG"}
+# PostgreSQL jsonlog error_severity values outside standard log levels
+_PG_LEVELS = {"LOG": "INFO", "PANIC": "FATAL", "DEBUG1": "DEBUG", "DEBUG2": "DEBUG",
+              "DEBUG3": "DEBUG", "DEBUG4": "DEBUG", "DEBUG5": "DEBUG"}
 _BRACKET_LEVEL = rf"\[[ \t]*(?P<level>{_LEVEL}|VRB|DBG|INF|WRN|ERR|FTL)[ \t]*\]"
 _DATE = r"(?:\d{4}[-/.]\d{2}[-/.]\d{2}|\d{2}[-/.]\d{2}[-/.]\d{4}|\d{2}-[A-Za-z]{3}-\d{4}|\d{4}-[A-Za-z]{3}-\d{2})"
 _CLOCK = r"\d{2}:\d{2}:\d{2}(?:[.,]\d{1,9})?(?:Z|UTC|GMT|CET|CEST|EST|EDT|CST|CDT|MST|MDT|PST|PDT| ?[+-]\d{2}:?\d{2})?(?:,\d{1,9})?"
@@ -30,7 +33,10 @@ _PYTHON_TIMED = re.compile(rf"^-[ \t]+(?P<component>{_COMPONENT})[ \t]+-[ \t]+(?
 _COMPONENT_FIRST = re.compile(rf"^:?[ \t]*(?P<component>{_COMPONENT}):[ \t]+{_BRACKET_LEVEL}[ \t]*:?[ \t]*")
 _BRACKET_ONLY = re.compile(rf"^{_BRACKET_LEVEL}[ \t]+")
 _LEVEL_FIRST = re.compile(rf"^(?P<level>{_LEVEL})[ \t]+")
-_LEVEL_FIRST_CI = re.compile(rf"^(?P<level>(?i:{_LEVEL}))[ \t]+")
+# Lowercase/mixed-case levels strictly after a timestamp: prose-ambiguous words (info/notice/warning/error)
+# require a structural cue (`[`, capitalized token, or dotted logger) so "2026-12-09 10:00:00 error opening file" stays unread.
+_LOWER_LEVEL = re.compile(r"^(?P<level>(?i:trace|debug|warn|fatal|critical|severe|verbose))[ \t]+")
+_LOWER_LEVEL_STRUCT = re.compile(r"^(?P<level>(?i:info|information|notice|warning|error))[ \t]+(?=\[|[A-Z]|[A-Za-z_$][\w$]*\.)")
 # Java java.util.logging (JUL/JULI) uppercase levels after a timestamp, followed by [thread] or dotted logger.
 _JUL_FIRST = re.compile(rf"^(?P<level>{_JUL})[ \t]+(?=\[|[A-Za-z_$][\w$]*\.)")
 # After a time only: | LEVEL | thread | logger | [context |] message; level prog[pid]; thread LEVEL (a thread
@@ -45,6 +51,7 @@ _PROC_LEVEL = re.compile(rf"^(?P<level>(?i:{_LEVEL})|(?:{'|'.join(_CODES)})\(\d{
 _THREAD_LEVEL = re.compile(rf"^(?P<thread>(?=[\w.$@/-]*[\d_.@/-])[\w.$@/-]{{1,160}})[ \t]+(?P<level>(?i:{_LEVEL}))[ \t]+")
 _DOTTED = re.compile(r"^(?P<component>[A-Za-z_$][\w$]*(?:\.[\w$]+)+)[ \t]+")
 _BRACKET_COMP = re.compile(r"^\[[ \t]*(?P<component>[^\[\]\r\n]{1,160}?)[ \t]*\](?:[ \t]+|$)")
+_HOST_BEFORE_BRACKET = re.compile(r"^(?P<component>[\w.$@/-]{1,80})[ \t]+(?=\[)")
 # [time] app - pid [thread] .... LEVEL --- message; and a letter, then [time #pid] [tags] LEVEL -- progname: message.
 _BRACKET_TIME = re.compile(rf"^\[(?P<time>{_TIME})\][ \t]+(?P<component>[\w.-]{{1,80}})[ \t]+-[ \t]+\d{{1,10}}[ \t]+"
                            rf"\[(?P<thread>[^\]\r\n]{{1,200}})\][ \t]+\.{{2,4}}[ \t]+(?P<level>{_LEVEL})[ \t]+---[ \t]+")
@@ -52,7 +59,7 @@ _LETTER = re.compile(rf"^[DIWEFAU], \[(?P<time>{_TIME})[ \t]+#(?P<thread>\d{{1,1
                      rf"(?P<level>{_LEVEL})[ \t]+--[ \t]+(?P<component>[^:\r\n]{{0,80}}):[ \t]*")
 _READERS = (_PYTHON, _BRACKET_ONLY, _LEVEL_FIRST, _PYTHON_TIMED, _COMPONENT_FIRST, _PROC_LEVEL, _BRACKET_TIME,
             _LETTER)
-_STAMPED = _READERS + (_LEVEL_FIRST_CI, _JUL_FIRST, _PIPES, _THREAD_LEVEL)
+_STAMPED = _READERS + (_LOWER_LEVEL, _LOWER_LEVEL_STRUCT, _JUL_FIRST, _PIPES, _THREAD_LEVEL)
 _CONTEXT = re.compile(r"^\[(?P<thread>[^\[\]\r\n]{0,200})\][ \t]+")
 _QUEUE = re.compile(r"^\[\[(?P<thread>[^\]\r\n]{1,300})\]\][ \t]+")
 # An application server's [[STATE] thread name]: the thread is the name after its state.
@@ -69,6 +76,7 @@ _DETAIL = re.compile(
     r"[ \t]*[=:][ \t]*(?:\"([^\"\r\n]+)\"|'([^'\r\n]+)'|([^\s,;<>\[\]\"']+))", re.I
 )
 _USER_UID = re.compile(r'\b(?:user[ \t]+)?uid[ \t]+"([^"\r\n]+)"', re.I)
+_IP_ADDR_PHRASE = re.compile(r'\bIP[ \t]+address[ \t]+["\']?([0-9a-fA-F:.]{3,45})["\']?', re.I)
 _URL = re.compile(r"https?://[^\s<>\"'\]\)]+", re.I)
 # A tracing service's tab-separated rows: time, process (id), thread, area, category, event id, level, message,
 # correlation id; its levels are named words, read by position only.
@@ -126,6 +134,10 @@ def _header(line):
         if m is None:
             # Java diagnostic context can precede the level, ending in a double-bracketed thread.
             prefix = line
+            lead_comp = ""
+            if stamp and not prefix.startswith("[") and (hm := _HOST_BEFORE_BRACKET.match(prefix)):
+                lead_comp = hm["component"]
+                prefix = prefix[hm.end():]
             context = []
             for _ in range(5):
                 if _BRACKET_ONLY.match(prefix):
@@ -135,17 +147,26 @@ def _header(line):
                     break
                 context.append(mc["thread"])
                 prefix = prefix[mc.end():]
-            queue = _QUEUE.match(prefix) or _STATE_QUEUE.match(prefix)
+            state_queue = _STATE_QUEUE.match(prefix)
+            queue = _QUEUE.match(prefix) or state_queue
             if queue:
                 prefix = prefix[queue.end():]
-            if not (queue or context) or not (m := _LEVEL_FIRST.match(prefix) or _BRACKET_ONLY.match(prefix) or _JUL_FIRST.match(prefix)):
+            m = (_LEVEL_FIRST.match(prefix) or _BRACKET_ONLY.match(prefix) or _JUL_FIRST.match(prefix)) if (queue or context or lead_comp) else None
+            if m:
+                out.update(m.groupdict())
+                rest = prefix[m.end():]
+            elif stamp and state_queue and "queue:" in state_queue["thread"].lower() and prefix.strip():
+                # Timestamped application-server thread-pool queue header (`[[ACTIVE] ... queue: '...'] msg`) with no level column.
+                out["level"] = "INFO"
+                rest = prefix
+            else:
                 return {}
-            out.update(m.groupdict())
             out["thread"] = next((v.strip() for v in context if v.strip() and "@" not in v), queue["thread"] if queue else "")
             if user := next((v.strip() for v in context if "@" in v), ""):
                 out["user"] = user
-            rest = prefix[m.end():]
-            if queue and (logger := _LOGGER.match(rest) or _QUEUE_LOGGER.match(rest)):
+            if lead_comp:
+                out["component"] = lead_comp
+            if queue and "component" not in out and (logger := _LOGGER.match(rest) or _QUEUE_LOGGER.match(rest)):
                 out["component"] = logger["component"]
                 rest = rest[logger.end():]
     if "thread" not in out:
@@ -191,9 +212,11 @@ class App(Family):
         '\\[(?:VRB|DBG|INF|WRN|ERR|FTL)\\]',
         '\\b(?:FINE|FINER|FINEST|CONFIG)\\b\\s+\\[',
         '\\b(?:Db|In|No|Wa|Er|Cr|Al|Em)\\(\\d+\\)',
-        '(?i)[\\"\'](?:level|@l|severity|log\\.level)[\\"\']\\s*:',
+        '(?i)[\\"\'](?:level|@l|severity|error_severity|log\\.level)[\\"\']\\s*:',
         '[\\"\']class_uid[\\"\']\\s*:\\s*\\d.*[\\"\']operation[\\"\']\\s*:|[\\"\']operation[\\"\']\\s*:.*[\\"\']class_uid[\\"\']\\s*:\\s*\\d',
         '\\bACTION\\s*:\\s*\\[\\d+\\]|\\bACTION_NAME=|\\bOPERATION_TYPE=\\"',
+        '\\[\\[(?:ACTIVE|STANDBY|STUCK|HOGGING)\\]\\s+[^\\]]*queue:',
+        '\\]\\s+action\\s+\\"[^\\"]+\\".*\\bIP=',
         '[\\"\']type[\\"\']\\s*:\\s*[\\"\'](?:request|response)[\\"\']',
         '\\t(?:Medium|High|Unexpected|Monitorable|Verbose|VerboseEx|Critical)\\s*\\t',
         '\\btablename=\\"[^\\"]+\\".*\\bfieldname=\\"|\\bfieldname=\\"[^\\"]+\\".*\\btablename=\\"',
@@ -201,20 +224,22 @@ class App(Family):
         '(?i)\\w*(?:event|operation|action|category)(?:_?type|_?name)?\\"\\s*:\\s*\\"[A-Za-z][\\w.-]*\\".*\\"\\w*(?:client|remote|source|src)\\w*\\"\\s*:\\s*\\"[0-9a-f:]',
         '(?i)\\"\\w*(?:client|remote|source|src)\\w*\\"\\s*:\\s*\\"[0-9a-f:].*\\w*(?:event|operation|action|category)(?:_?type|_?name)?\\"\\s*:\\s*\\"[A-Za-z]',
     )
-    version = 8                 # 7: non-ISO dates, JUL, GraphQL/audit; 8: numeric severity JSON alerts, stamped lowercase levels, <[time] headers
+    version = 9                 # 8: numeric severity JSON, stamped lowercase, <[time]; 9: pg jsonlog, state-queue, action-audit, record overshoot
     fields = ("time", "level", "thread", "component", "message", "user", "client_ip", "url", "session", "error",
               "action", "object")
     aliases = {
         "time": ("time", "timestamp", "@timestamp", "@t", "msg@time", "event@timestamp", "ts", "timestamp_iso"),
-        "level": ("level", "levelname", "severity", "log.level", "@l", "msg@level", "event@level"),
-        "thread": ("thread", "thread_id", "threadid", "thread_name", "threadname", "msg@pid", "event@thread"),
+        "level": ("level", "levelname", "severity", "error_severity", "log.level", "@l", "msg@level", "event@level"),
+        "thread": ("thread", "thread_id", "threadid", "thread_name", "threadname", "msg@pid", "event@thread", "pid"),
         "component": ("logger", "logger_name", "loggername", "component", "sourcecontext", "log.logger",
-                      "event@logger", "caller_id", "meta.caller_id", "content.ruleName", "ruleName", "engine"),
+                      "event@logger", "caller_id", "meta.caller_id", "content.ruleName", "ruleName", "engine",
+                      "dbname", "application_name"),
         "message": ("message", "msg", "@m", "renderedmessage", "formattedmessage", "msg.txt",
                     "operation_name", "query_string", "content.output", "description"),
         "user": ("user", "username", "user_name", "user.name", "useridentifier", "mdc.useridentifier",
                  "content.fields.user.name", "content.fields.ka.user.name", "content.fields.user.loginname"),
-        "client_ip": ("ip", "client_ip", "clientip", "client.ip", "remote_addr", "remote_address", "remote_ip"),
+        "client_ip": ("ip", "client_ip", "clientip", "client.ip", "remote_addr", "remote_address", "remote_ip",
+                      "remote_host", "RemoteIpAddress"),
         "url": ("url", "url.original", "request_uri"),
         "session": ("session", "session_id", "sessionid", "session.id"),
         "error": ("exception", "exception.type", "error", "error.type", "@x"),
@@ -257,6 +282,9 @@ class App(Family):
                 return
             if first.count(";") >= 2 and (semi := _semi_audit(first)):
                 yield from semi
+                return
+            if 'action "' in first and (act := _action_audit(first)):
+                yield from act
 
     def parse(self, raw, fmt, pairs):
         f, src, unmapped = super().parse(raw, fmt, pairs)
@@ -266,7 +294,7 @@ class App(Family):
             payload, pfmt, _, _ = unwrap(raw, fmt, pairs)
             # The record's own reading, never a key inside its request or response data or a "/" user column.
             own = (_json_audit(payload) if pfmt == "json"
-                   else (_audit_trail(payload) or _op_audit(payload)) if pfmt == "kv"
+                   else (_audit_trail(payload) or _op_audit(payload) or _action_audit(payload.lstrip().partition("\n")[0].rstrip("\r"))) if pfmt == "kv"
                    else ())
             for _, k, v in own:
                 f[k], src[k] = v, "text: audit record"
@@ -285,6 +313,8 @@ class App(Family):
                     if not f.get(canon) and d.get(key):
                         f[canon], src[canon] = str(d[key]), key
         level = f.get("level", "").upper()
+        if level in _PG_LEVELS and src.get("level") == "error_severity":
+            level = _PG_LEVELS[level]
         if level in _SYSLOG_SEVERITY and src.get("level") == "severity" and f.get("component") and f.get("message"):
             level = _SYSLOG_SEVERITY[level]
         if level not in _LEVELS:
@@ -301,6 +331,11 @@ class App(Family):
         if "user" not in f and '"' in message and (m := _USER_UID.search(message)):
             if (v := clean(m[1])).lower() not in SKIP:
                 f["user"], src["user"] = v, "text: message context"
+        if "client_ip" not in f and "address" in message.lower() and (m := _IP_ADDR_PHRASE.search(message)):
+            try:
+                f["client_ip"], src["client_ip"] = str(ip_address(m[1])), "text: message context"
+            except ValueError:
+                pass
         if "url" not in f and (m := _URL.search(message)):
             f["url"], src["url"] = m[0].rstrip(".,;"), "text: message context"
         # Structured exceptions may contain a full stack; text stacks are outside the header message.
@@ -344,17 +379,27 @@ def _record(raw):
     out, pos = {}, 0
     while (m := _RECORD_FIELD.search(rest, pos)) is not None:
         end = m.end() + int(m[2])
+        if end >= len(rest) or rest[end:end + 1] != "'":
+            nxt = _RECORD_FIELD.search(rest, m.end())
+            close = rest.rfind("'", m.end(), nxt.start() if nxt else len(rest))
+            if close != -1:
+                end = close
         out.setdefault(m[1].strip(), rest[m.end():end])
         pos = end
     action = out.get("ACTION", "").strip()
     if not action:
         return None
     db_user, client = out.get("DATABASE USER", "").strip(), out.get("CLIENT USER", "").strip()
+    priv = out.get("PRIVILEGE", "").strip()
+    user = client if db_user in ("", "/") else db_user
+    if not user and db_user == "/":
+        user = priv if (priv and priv.upper() != "NONE") else "/"
     host = _RECORD_HOST.search(out.get("CLIENT ADDRESS", ""))
     status = out.get("STATUS", "").strip()
     return [("audit record", k, v) for k, v in (
-        ("time", when.strip()), ("action", action), ("user", client if db_user == "/" else db_user),
-        ("client_ip", host[1] if host else ""), ("error", f"status {status}" if status not in ("", "0") else ""))
+        ("time", when.strip()), ("action", action), ("user", user),
+        ("client_ip", host[1] if host else ""), ("session", out.get("SESSIONID", "").strip()),
+        ("error", f"status {status}" if status not in ("", "0") else ""))
         if v]
 
 
@@ -376,6 +421,11 @@ def _audit_trail(raw):
 
 
 _OP_PAIR = re.compile(r'\b(OPERATION_TYPE|OPERATION_USER|OPERATION_TIMESTAMP|TABLE_ALIAS|TABLE_NAME|RECORD_KEY)="([^"]*)"')
+_ACTION_AUDIT_RE = re.compile(
+    rf"^(?P<time>{_TIME})[ \t]+(?:\[[^\]\r\n]{{0,120}}\][ \t]+){{1,3}}action[ \t]+\"(?P<action>[^\"\r\n]{{1,200}})\""
+)
+_IP_KV = re.compile(r"(?<!\w)IP[ \t]*=[ \t]*([0-9a-fA-F:.]{3,45})\b")
+_CAUSE_ERR = re.compile(r'\bcause[ \t]*=[ \t]*"([^"\r\n]+)"', re.I)
 _SEMI_AUDIT_RE = re.compile(
     rf"^(?P<time>{_TIME})[ \t]+"
     r"(?:(?P<client_ip>(?:\d{1,3}\.){3}\d{1,3}|[0-9a-fA-F:]{3,39})[ \t]+)?"
@@ -420,6 +470,37 @@ def _semi_audit(line):
         ("time", g["time"]), ("client_ip", ip), ("url", g.get("url") or ""), ("user", user),
         ("component", (g.get("component") or "").strip()), ("action", (g.get("action") or "").strip()),
         ("message", (g.get("message") or "").strip())) if v)
+
+
+@lru_cache(maxsize=8)
+def _action_audit(line):
+    """Timestamped bracket-tagged action audit row: `<time> [ctx] [TAG] action "<action>", ..., user uid "<u", IP=<ip>`."""
+    m = _ACTION_AUDIT_RE.match(line)
+    if not m:
+        return ()
+    rest = line[m.end():]
+    ip = ""
+    if ipm := _IP_KV.search(rest):
+        try:
+            ip = str(ip_address(ipm[1]))
+        except ValueError:
+            ip = ""
+    user = ""
+    if um := _USER_UID.search(rest):
+        u = clean(um[1])
+        if u.lower() not in SKIP:
+            user = u
+    if not (ip or user):
+        return ()
+    action = m["action"].strip()
+    err = ""
+    if cm := _CAUSE_ERR.search(rest):
+        err = cm[1].strip()
+    elif _FAILED.search(action):
+        err = action
+    return tuple(("audit record", k, v) for k, v in (
+        ("time", m["time"]), ("action", action), ("user", user), ("client_ip", ip),
+        ("error", err), ("message", rest.lstrip(", \t"))) if v)
 
 
 _CHANGE_PAIR = re.compile(r'(?<![\w.])(tablename|fieldname|user)="([^"]*)"')

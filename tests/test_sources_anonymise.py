@@ -87,7 +87,7 @@ class AnonymiseTest(unittest.TestCase):
         self.assertFalse(key_ok("jdoe_id", set(), set()))
         self.assertTrue(key_ok("jdoe_id", set(), {"jdoe"}))
         self.assertFalse(key_ok("user", {"user"}, set()))            # a key that is also a value
-        self.assertFalse(key_ok("10.0.0.1", set(), set()))
+        self.assertFalse(key_ok("192.0.2.1", set(), set()))
         self.assertFalse(key_ok("port123", set(), set()))            # more than 2 digits
         self.assertFalse(key_ok("x" * 41, set(), {"x" * 41}))
 
@@ -112,6 +112,28 @@ class AnonymiseTest(unittest.TestCase):
         self.assertNotIn("jdoe", body.lower())
         self.assertIn("withheld (key table", body)
         self.assertIn("`action`", body)
+
+    def test_parser_metrics_not_withheld_for_family_or_template_words(self):
+        """Regression: family names ('directory'), text labels ('exception'), fixed levels ('WARN'), and
+        template percentages ('100%') in sample values or names must not withhold Parser metrics lines."""
+        from voyager import families
+        p, values = Profile(), {"directory", "warn", "exception", "100%", "1,000"}
+        for i in range(4):
+            raw = f"2026-12-14 15:59:0{i},123 [WARN] [com.example.Svc] - directory lookup hitRate=100% count=1,000"
+            for _, v in p.add({"_raw": raw, "_time": "2026-12-14T15:59:00Z"}):
+                values.add(v)
+        prof = p.to_dict()
+        families.bind(prof, None)
+        prof["signatures"] = {
+            "window": "newest 100,000 events of the last 24 hours", "events": 100000,
+            "families": {"app": 100000, "directory": 0, "http": 0, "mail": 0, "network": 0, "unix": 0, "windows": 0},
+        }
+        body = anonymised_body("st-0123456789", prof, None, values, NAMES | {"directory"}, set())
+        self.assertIn("Splunk-side signatures over", body)
+        self.assertIn("Family: app", body)
+        self.assertIn("Readings:", body)
+        self.assertIn("| WARN | 4 |", body)
+        self.assertNotIn("(withheld)", body)
 
     def test_pseudonym_stable(self):
         with tempfile.TemporaryDirectory() as a, tempfile.TemporaryDirectory() as b:

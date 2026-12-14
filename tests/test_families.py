@@ -528,6 +528,63 @@ class ParserBacklogShapesTest(unittest.TestCase):
         body = "[com.example.AuthService] ctx req[cache value into key Token for duration 3600 ms[end]>"
         self.assertIsNone(families.read({"_raw": body})[0])
 
+    def test_stamped_host_before_bracket_level_or_thread(self):
+        r1 = "2026-12-14T15:59:00,123Z geo-srv-01 [DEBUG] [com.example.GeoSvc] - request client=198.51.100.10 user=alice"
+        r2 = "2026-12-14T16:08:46,123Z auth-srv-01 [12345] INFO  com.example.Filter - GET /api/v1/items"
+        fam1, g1 = families.read({"_raw": r1})
+        fam2, g2 = families.read({"_raw": r2})
+        self.assertEqual((fam1.name, g1["level"], g1["component"], g1["user"]), ("app", "DEBUG", "geo-srv-01", "alice"))
+        self.assertEqual((fam2.name, g2["level"], g2["component"], g2["thread"]), ("app", "INFO", "auth-srv-01", "12345"))
+
+    def test_state_queue_header_without_level_and_ip_address_phrase(self):
+        raw = ("2026-12-14 16:11:46,123 [[ACTIVE] ExecuteThread: '1' for queue: 'app.kernel.Default (self-tuning)'] "
+               'Blocking IP address "198.51.100.25" rejected by rate policy')
+        fam, got = families.read({"_raw": raw})
+        self.assertEqual(fam.name, "app")
+        self.assertEqual((got["level"], got["client_ip"]), ("INFO", "198.51.100.25"))
+        self.assertIn("ExecuteThread", got["thread"])
+
+    def test_postgresql_jsonlog_app(self):
+        raw = json.dumps({
+            "timestamp": "2026-12-14 16:21:00.123 UTC", "user": "appuser", "dbname": "ordersdb",
+            "pid": 1234567, "remote_host": "198.51.100.30", "remote_port": 54321,
+            "session_id": "675da1b0.12d687", "error_severity": "LOG", "message": "statement: SELECT 1",
+        })
+        fam, got = families.read({"_raw": raw})
+        self.assertEqual(fam.name, "app")
+        self.assertEqual((got["level"], got["component"], got["user"], got["client_ip"], got["session"], got["thread"]),
+                         ("INFO", "ordersdb", "appuser", "198.51.100.30", "675da1b0.12d687", "1234567"))
+
+    def test_multiline_audit_record_overshoot_and_empty_client_user(self):
+        overshoot = (
+            "Mon Dec 14 16:45:31 2026 +00:00\nLENGTH : '350'\n"
+            "ACTION :[80] 'SELECT col1\nFROM tbl1\nWHERE id = 1'\n"
+            "DATABASE USER:[1] '/'\nPRIVILEGE :[6] 'SYSDBA'\nCLIENT USER:[7] 'dbadmin'\n"
+            "STATUS:[1] '0'\nSESSIONID:[6] '987654'\nCLIENT ADDRESS:[0] ''\nACTION NUMBER:[1] '3'"
+        )
+        empty_client = (
+            "Mon Dec 14 16:45:31 2026 +00:00\nLENGTH : '280'\nACTION :[6] 'COMMIT'\n"
+            "DATABASE USER:[1] '/'\nPRIVILEGE :[6] 'SYSDBA'\nCLIENT USER:[0] ''\n"
+            "STATUS:[1] '0'\nCLIENT ADDRESS:[0] ''\nACTION NUMBER:[1] '44'"
+        )
+        fam1, g1 = families.read({"_raw": overshoot})
+        fam2, g2 = families.read({"_raw": empty_client})
+        self.assertEqual((fam1.name, g1["user"], g1["session"]), ("app", "dbadmin", "987654"))
+        self.assertEqual((fam2.name, g2["action"], g2["user"]), ("app", "COMMIT", "SYSDBA"))
+
+    def test_tab_separated_action_audit_log_app(self):
+        ok_raw = ('2026-12-14 16:49:02,123\t[]\t[AUDIT] action "LOGIN", user domain "internal", '
+                  'user type "staff", user uid "alice", IP=198.51.100.40 [BE], proxy=192.0.2.5, networkOrigin=external')
+        fail_raw = ('2026-12-14 16:49:03,123\t[]\t[AUDIT] action "LOGIN", user uid "alice", '
+                    'IP=198.51.100.40 [BE], proxy=192.0.2.5, cause = "invalid credentials"')
+        fam1, g1 = families.read({"_raw": ok_raw})
+        fam2, g2 = families.read({"_raw": fail_raw})
+        self.assertEqual((fam1.name, g1["action"], g1["user"], g1["client_ip"]),
+                         ("app", "LOGIN", "alice", "198.51.100.40"))
+        self.assertEqual(fam1.facts(g1), [("ip", "198.51.100.40", "logged-on-as", "account", "alice")])
+        self.assertEqual((fam2.name, g2["error"]), ("app", "invalid credentials"))
+        self.assertEqual(fam2.facts(g2), [])
+
 
 if __name__ == "__main__":
     unittest.main()

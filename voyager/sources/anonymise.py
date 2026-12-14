@@ -48,22 +48,30 @@ word words none up to kept are traffic counts
 parsed whole with outside template templates only first each free replaced by their lengths dropped masked
 joined its number samples withheld leak check found in it more shown body would pass github character limit
 other past counted header after
-parser metrics family families recognised partly read chosen detection owner bound scores mapped filled from
+parser metrics family families recognised unrecognised partly read chosen detection owner bound scores mapped filled from
 time ms reading readings combined log request iis http windows network id not keys
+unknown least half signatures side newest hours window over parse envelope
 """.split()) | STOPWORDS
 
 
 def _family_words() -> frozenset:
-    """The families' own vocabulary (field names, text-reading labels): code constants, never data."""
+    """The families' own vocabulary (family names, field names, text-reading labels, fixed event types): code
+    constants, never data."""
     from voyager import families
-    from voyager.families import windows
+    from voyager.families import app, mail, unix, windows
     words = set()
     for fam in families.FAMILIES:
+        words.add(fam.name.lower())
         for f in fam.fields:
             words.update(segments(f))
+        for label in fam.text_labels:
+            words.update(w.lower() for w in re.findall(r"[A-Za-z]+", label))
     for sec, label in windows._CLASSIC:
         for part in (sec or "", label):
             words.update(w.lower() for w in re.findall(r"[A-Za-z]+", part))
+    words.update(w.lower() for w in app._LEVELS)
+    words.update(w.lower() for w in mail.EVENTS)
+    words.update(unix._ACTIONS.values())
     return frozenset(words)
 
 
@@ -402,14 +410,17 @@ def _checked_names(names) -> set:
 
 
 _LETTERS = re.compile(r"[^\W\d_]+")
+# Pure percentages (`0%`, `100%`, `(54%)`) and comma-formatted counts (`100,000`, `1,000`) written by the template.
+_TEMPLATE_NUM = re.compile(r"^[^\w]*(?:\d{1,3}%|\d{1,3}(?:,\d{3})+)[^\w]*$")
 
 
 def _vocabulary(c: str) -> bool:
-    """The body's own text: no digit, and every run of letters a word the template writes or a generic key word
-    (`---`, `<!--`, `limit.`, `(lengths`). Such a run tells nothing about a source even when a sample holds it as
-    a value or a name; a run with any other letter (`ñoño`) or a digit is still looked for."""
+    """The body's own text: no digit (except template percentages/counts), and every run of letters a word the
+    template writes or a generic key word (`---`, `<!--`, `limit.`, `(lengths`). Such a run tells nothing about a
+    source even when a sample holds it as a value or a name; a run with any other letter (`ñoño`) or a digit is
+    still looked for."""
     if any(ch.isdigit() for ch in c):
-        return False
+        return bool(_TEMPLATE_NUM.fullmatch(c))
     return all(w in TEMPLATE_WORDS or w in keywords() for w in _LETTERS.findall(c))
 
 
