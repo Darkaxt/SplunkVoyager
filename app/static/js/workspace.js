@@ -3644,11 +3644,16 @@
     const snap = S.snap;
     if (!snap) return;
     const sigEps = (snap.episodes || []).filter((e) => e.state !== "base" && !e.marked).length;
-    const httpCnt = ((snap.http_analysis || {}).stats || {}).matched_payloads || 0;
+    const httpItems = (snap.http_analysis || {}).items || [];
+    const httpCnt = ((snap.http_analysis || {}).stats || {}).matched_payloads || httpItems.length || 0;
+    const hasHttp = httpCnt > 0 || httpItems.length > 0;
     const winSt = (snap.windows_analysis || {}).stats || {};
     const kerbSt = (snap.kerberos_analysis || {}).stats || {};
     const kerbCnt = (kerbSt.findings_high || 0) + (kerbSt.findings_medium || 0) + (kerbSt.kerberos_ticket_events ? 1 : 0);
     const psCnt = (winSt.ps_groups || 0) + (kerbSt.findings_high || 0) + (kerbSt.findings_medium || 0);
+    const hasWinOrKerb = (winSt.ps_groups || 0) > 0 || (winSt.logon_sessions_joined || 0) > 0 ||
+      (winSt.applocker_blocked || 0) > 0 || (kerbSt.total_auth_events || 0) > 0 ||
+      (kerbSt.findings_high || 0) > 0 || (kerbSt.findings_medium || 0) > 0;
     const psAlert = (winSt.ps_high || 0) > 0 || (winSt.decoded_payloads || 0) > 0 || (winSt.applocker_blocked || 0) > 0 ||
       (kerbSt.findings_high || 0) > 0 || (kerbSt.rc4_tickets || 0) > 0;
     const credCnt = (S.creds || []).length;
@@ -3656,9 +3661,10 @@
     const entCnt = (snap.indicators || []).length + ((snap.logons || {}).rows || []).length;
     const evCnt = (snap.episodes || []).reduce((acc, e) => acc + Math.max(1, (e.events || []).length), 0);
 
-    const setTab = (name, label, cnt, alert) => {
+    const setTab = (name, label, cnt, alert, visible = true) => {
       const b = $("#ws-dock-tabs button[data-tab='" + name + "']");
       if (!b) return;
+      b.hidden = !visible;
       clearEl(b);
       b.appendChild(document.createTextNode(label));
       if (cnt !== null && cnt !== undefined) {
@@ -3668,10 +3674,13 @@
     setTab("timeline", "Timeline", Object.keys(snap.series || {}).length || null, false);
     setTab("chain", "Attack Chain", sigEps, sigEps > 0);
     setTab("events", "Key Events", evCnt, false);
-    setTab("http", "HTTP & Network", httpCnt, httpCnt > 0);
-    setTab("powershell", "Win · PS & Kerberos", psCnt || (kerbCnt > 0 ? kerbCnt : (kerbSt.total_auth_events ? 1 : 0)), psAlert);
+    setTab("http", "HTTP & Network", httpCnt, httpCnt > 0, hasHttp);
+    setTab("powershell", "Win · PS & Kerberos", psCnt || (kerbCnt > 0 ? kerbCnt : (kerbSt.total_auth_events ? 1 : 0)), psAlert, hasWinOrKerb);
     setTab("creds", "Credentials", credCnt, clearCredCnt > 0);
     setTab("entities", "Entities", entCnt, false);
+    if ((!hasHttp && S.activeTab === "http") || (!hasWinOrKerb && S.activeTab === "powershell")) {
+      switchTab("timeline");
+    }
   }
 
   function renderDock() {
