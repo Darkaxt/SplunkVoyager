@@ -46,8 +46,8 @@ keys seen value values shapes shape splunk says not trusted field fields count d
 json kv csv syslog xml text empty ipv4 ipv6 int float hex uuid ts iso8601 epoch email url domain path win unix
 word words none up to kept are traffic counts
 parsed whole with outside template templates only first each free replaced by their lengths dropped masked
-joined its number samples withheld leak check found in it more shown body would pass github character limit
-other past counted header after
+joined its number samples withheld leak check found in it them more shown body would pass github character limit
+other past counted header after before table notes without yet still every when that this has have been report reports
 parser metrics family families recognised unrecognised partly read chosen detection owner bound scores mapped filled from
 time ms reading readings combined log request iis http windows network id not keys
 unknown least half signatures side newest hours window over parse envelope

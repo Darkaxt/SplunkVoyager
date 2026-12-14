@@ -31,6 +31,7 @@ _COMPONENT = r"[\w.$+/-]{1,160}"
 _PYTHON = re.compile(rf"^(?P<level>{_LEVEL}):(?P<component>{_COMPONENT}):[ \t]*")
 _PYTHON_TIMED = re.compile(rf"^-[ \t]+(?P<component>{_COMPONENT})[ \t]+-[ \t]+(?P<level>{_LEVEL})[ \t]+-[ \t]+")
 _COMPONENT_FIRST = re.compile(rf"^:?[ \t]*(?P<component>{_COMPONENT}):[ \t]+{_BRACKET_LEVEL}[ \t]*:?[ \t]*")
+_LEVEL_COLON_ID = re.compile(rf"^(?P<level>(?i:{_LEVEL}))[ \t]*:[ \t]*(?P<thread>\d{{1,10}})[ \t]*:[ \t]+")
 _BRACKET_ONLY = re.compile(rf"^{_BRACKET_LEVEL}[ \t]+")
 _LEVEL_FIRST = re.compile(rf"^(?P<level>{_LEVEL})[ \t]+")
 # Lowercase/mixed-case levels strictly after a timestamp: prose-ambiguous words (info/notice/warning/error)
@@ -51,14 +52,16 @@ _PROC_LEVEL = re.compile(rf"^(?P<level>(?i:{_LEVEL})|(?:{'|'.join(_CODES)})\(\d{
 _THREAD_LEVEL = re.compile(rf"^(?P<thread>(?=[\w.$@/-]*[\d_.@/-])[\w.$@/-]{{1,160}})[ \t]+(?P<level>(?i:{_LEVEL}))[ \t]+")
 _DOTTED = re.compile(r"^(?P<component>[A-Za-z_$][\w$]*(?:\.[\w$]+)+)[ \t]+")
 _BRACKET_COMP = re.compile(r"^\[[ \t]*(?P<component>[^\[\]\r\n]{1,160}?)[ \t]*\](?:[ \t]+|$)")
+_BRACE_COMP = re.compile(r"^\{[ \t]*(?P<component>[^}\r\n]{1,160}?)[ \t]*\}(?:[ \t]+-[ \t]+|[ \t]+|$)")
+_TAG_PREFIX = re.compile(r"^[A-Z][A-Za-z0-9_.-]{1,30}:[ \t]+(?=\[)")
 _HOST_BEFORE_BRACKET = re.compile(r"^(?P<component>[\w.$@/-]{1,80})[ \t]+(?=\[)")
 # [time] app - pid [thread] .... LEVEL --- message; and a letter, then [time #pid] [tags] LEVEL -- progname: message.
 _BRACKET_TIME = re.compile(rf"^\[(?P<time>{_TIME})\][ \t]+(?P<component>[\w.-]{{1,80}})[ \t]+-[ \t]+\d{{1,10}}[ \t]+"
                            rf"\[(?P<thread>[^\]\r\n]{{1,200}})\][ \t]+\.{{2,4}}[ \t]+(?P<level>{_LEVEL})[ \t]+---[ \t]+")
 _LETTER = re.compile(rf"^[DIWEFAU], \[(?P<time>{_TIME})[ \t]+#(?P<thread>\d{{1,10}})\][ \t]+(?:\[[^\]\r\n]{{0,80}}\][ \t]+)?"
                      rf"(?P<level>{_LEVEL})[ \t]+--[ \t]+(?P<component>[^:\r\n]{{0,80}}):[ \t]*")
-_READERS = (_PYTHON, _BRACKET_ONLY, _LEVEL_FIRST, _PYTHON_TIMED, _COMPONENT_FIRST, _PROC_LEVEL, _BRACKET_TIME,
-            _LETTER)
+_READERS = (_PYTHON, _BRACKET_ONLY, _LEVEL_FIRST, _LEVEL_COLON_ID, _PYTHON_TIMED, _COMPONENT_FIRST, _PROC_LEVEL,
+            _BRACKET_TIME, _LETTER)
 _STAMPED = _READERS + (_LOWER_LEVEL, _LOWER_LEVEL_STRUCT, _JUL_FIRST, _PIPES, _THREAD_LEVEL)
 _CONTEXT = re.compile(r"^\[(?P<thread>[^\[\]\r\n]{0,200})\][ \t]+")
 _QUEUE = re.compile(r"^\[\[(?P<thread>[^\]\r\n]{1,300})\]\][ \t]+")
@@ -138,6 +141,8 @@ def _header(line):
             if stamp and not prefix.startswith("[") and (hm := _HOST_BEFORE_BRACKET.match(prefix)):
                 lead_comp = hm["component"]
                 prefix = prefix[hm.end():]
+            elif not stamp and (tm := _TAG_PREFIX.match(prefix)):
+                prefix = prefix[tm.end():]
             context = []
             for _ in range(5):
                 if _BRACKET_ONLY.match(prefix):
@@ -145,7 +150,11 @@ def _header(line):
                 mc = _CONTEXT.match(prefix)
                 if not mc:
                     break
-                context.append(mc["thread"])
+                cv = mc["thread"].strip()
+                if cv and "time" not in out and _TIMESTAMP.fullmatch(cv + " "):
+                    out["time"] = cv
+                else:
+                    context.append(mc["thread"])
                 prefix = prefix[mc.end():]
             state_queue = _STATE_QUEUE.match(prefix)
             queue = _QUEUE.match(prefix) or state_queue
@@ -184,7 +193,7 @@ def _header(line):
         if logger := _LOGGER.match(rest) or _DOTTED.match(rest):
             out["component"] = logger["component"]
             rest = rest[logger.end():]
-        elif (bcomp := _BRACKET_COMP.match(rest)) and (comp := bcomp["component"].strip()):
+        elif (bcomp := _BRACKET_COMP.match(rest) or _BRACE_COMP.match(rest)) and (comp := bcomp["component"].strip()):
             out["component"] = comp
             rest = rest[bcomp.end():]
     if stamp and "\t" in line and "thread" not in out:
@@ -224,7 +233,7 @@ class App(Family):
         '(?i)\\w*(?:event|operation|action|category)(?:_?type|_?name)?\\"\\s*:\\s*\\"[A-Za-z][\\w.-]*\\".*\\"\\w*(?:client|remote|source|src)\\w*\\"\\s*:\\s*\\"[0-9a-f:]',
         '(?i)\\"\\w*(?:client|remote|source|src)\\w*\\"\\s*:\\s*\\"[0-9a-f:].*\\w*(?:event|operation|action|category)(?:_?type|_?name)?\\"\\s*:\\s*\\"[A-Za-z]',
     )
-    version = 9                 # 8: numeric severity JSON, stamped lowercase, <[time]; 9: pg jsonlog, state-queue, action-audit, record overshoot
+    version = 10                # 9: pg jsonlog/state-queue/action-audit; 10: level:id: syslog, TAG: [ctx] [ts] LEVEL {logger}, container unwrap
     fields = ("time", "level", "thread", "component", "message", "user", "client_ip", "url", "session", "error",
               "action", "object")
     aliases = {

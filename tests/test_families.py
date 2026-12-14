@@ -585,6 +585,40 @@ class ParserBacklogShapesTest(unittest.TestCase):
         self.assertEqual((fam2.name, g2["error"]), ("app", "invalid credentials"))
         self.assertEqual(fam2.facts(g2), [])
 
+    def test_syslog_colon_level_id_and_tag_bracket_ts_app(self):
+        r1 = '<134>Dec 14 17:02:12 host.example.org DAEMON[1234]: info : 1 : CONN Client "client-01" instance main'
+        fam1, g1 = families.read({"_raw": r1})
+        self.assertEqual((fam1.name, g1["level"], g1["thread"]), ("app", "INFO", "1"))
+
+        r2 = "TID: [1234] [] [2026-12-14 17:05:10,123]  INFO {com.example.Mediator} - STATUS = Message sent"
+        fam2, g2 = families.read({"_raw": r2})
+        self.assertEqual((fam2.name, g2["time"], g2["thread"], g2["level"], g2["component"]),
+                         ("app", "2026-12-14 17:05:10,123", "1234", "INFO", "com.example.Mediator"))
+
+    def test_container_json_envelope_without_stream(self):
+        raw = json.dumps({
+            "log": "2026-12-14T17:21:11.123Z INFO com.example.App - Request processed\n",
+            "kubernetes": {"host": "node01.example.org", "container_name": "api-srv",
+                           "container_image": "registry.example.org/api:1.0"},
+        })
+        fam, got = families.read({"_raw": raw})
+        self.assertEqual((fam.name, got["level"], got["component"]), ("app", "INFO", "com.example.App"))
+
+    def test_directory_json_user_object_record_and_non_family_guards(self):
+        user_raw = json.dumps({
+            "displayName": "Alice Smith", "givenName": "Alice", "jobTitle": "Engineer",
+            "mail": "alice@example.org", "preferredLanguage": "en", "surname": "Smith",
+            "userPrincipalName": "alice@example.org", "id": "11111111-2222-3333-4444-555555555555",
+        })
+        fam, got = families.read({"_raw": user_raw})
+        self.assertEqual(fam.name, "directory")
+        self.assertEqual((got["operation"], got["object_class"], got["account"], got["dn"], got["sid"]),
+                         ("object record", "user", "alice@example.org", "Alice Smith",
+                          "11111111-2222-3333-4444-555555555555"))
+        # Non-family guards: free-text 5424 without level and 11-column pipe metrics stay unrecognised
+        self.assertIsNone(families.read({"_raw": 'Dec 14 17:24:09 192.0.2.1 1 2026-12-14T17:24:09Z host.example.org svc 1234567 - [meta id="11111111-2222-3333-4444-555555555555"] Item worker : job created in 1234 ms'})[0])
+        self.assertIsNone(families.read({"_raw": "1797269438|svc-node-01|queue-name|read|ok|1|1|1|12345|0|0"})[0])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -226,16 +226,68 @@ def _job(j) -> dict:
             "finished": j.get("ended"), "at": at}
 
 
+def _updater_summary() -> dict:
+    """Fixed-word summary of updater state (never raw error strings or paths)."""
+    try:
+        from voyager import updater
+        info = updater.running_version()
+        st = updater.status
+        blk = str(st.get("blocked") or "").lower()
+        blocked_kind = None
+        if blk:
+            if "local commits" in blk:
+                blocked_kind = "diverged"
+            elif "edited locally" in blk:
+                blocked_kind = "local edits"
+            elif "rolled back" in blk:
+                blocked_kind = "rollback"
+            elif "signed" in blk:
+                blocked_kind = "unsigned"
+            elif "upstream" in blk:
+                blocked_kind = "no upstream"
+            else:
+                blocked_kind = "blocked"
+        return {"sha": str(info.get("sha") or "")[:12], "behind": int(st.get("behind") or 0),
+                "blocked": blocked_kind, "enabled": bool(st.get("enabled"))}
+    except Exception:
+        return {"sha": "", "behind": 0, "blocked": None, "enabled": False}
+
+
+def _running_profiler_parsers(store, profiler) -> dict | None:
+    """The parser versions actually running inside the active profiler process (if any)."""
+    if not profiler or profiler.get("status") not in ("running", "waiting"):
+        return None
+    try:
+        raw = store.get_meta("profiler_running")
+        if raw:
+            rec = json.loads(raw)
+            if isinstance(rec, dict) and isinstance(rec.get("parsers"), dict):
+                pid = rec.get("pid")
+                from voyager.jobrun import pid_alive
+                if not pid or pid_alive(pid):
+                    return rec["parsers"]
+    except (ValueError, TypeError):
+        pass
+    meta = profiler.get("meta") or {}
+    pv = meta.get("parser_versions")
+    return pv if isinstance(pv, dict) else None
+
+
 def snapshot(store, data_dir, profiler=None, poster=None, session=None, stale_parsers=None, now=None) -> dict:
     from voyager import families
+    cur_parsers = families.versions()
     queue = {}
     for (status, n) in store.db.execute("SELECT status, COUNT(*) FROM outbox GROUP BY status"):
         queue[status] = n
+    pending_stale = sum(1 for e in store.outbox(["pending"]) if store.stale(e["pseudonym"], cur_parsers))
     reported = store.db.execute("SELECT COUNT(*) FROM reports WHERE issue IS NOT NULL").fetchone()[0]
-    return {"at": now or time.time(), "version": version(), "parsers": families.versions(),
+    upd = _updater_summary()
+    return {"at": now or time.time(), "version": version(), "code_sha": upd["sha"], "updater": upd,
+            "parsers": cur_parsers, "profiler_parsers": _running_profiler_parsers(store, profiler),
             "resources": resources(data_dir), "session": session, "profiler": _job(profiler),
             "poster": _job(poster), "inventory_at": float(store.get_meta("inventory_at") or 0),
-            "stale_parsers": stale_parsers, "queue": queue, "reported": reported, "coverage": coverage(store)}
+            "stale_parsers": stale_parsers, "queue": queue, "pending_stale": pending_stale,
+            "reported": reported, "coverage": coverage(store)}
 
 
 def _num(v, fmt="{:,.0f}"):
@@ -263,8 +315,10 @@ def _yes(v):
 def render(snap: dict) -> str:
     now, r, c, q = snap["at"], snap["resources"], snap["coverage"], snap["queue"]
     total = c["read"] + len(c["under"]) + len(c["no_family"]) + c["no_metrics"]
+    sha = snap.get("code_sha") or ""
+    ver_label = f"{snap['version']} ({sha})" if sha else snap["version"]
     lines = [MARKER, f"## {TITLE}", "",
-             f"Updated {time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime(now))} by Voyager {snap['version']}. "
+             f"Updated {time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime(now))} by Voyager {ver_label}. "
              "The app rewrites this issue every hour while posting is on.", "",
              "### Resources", "", "| Measure | Value |", "| --- | --- |",
              f"| App memory | {_num(r['app_rss_mb'], '{:,.0f} MB')} |",
@@ -282,11 +336,29 @@ def render(snap: dict) -> str:
             + (f", finished {_age(j['finished'], now)}" if j.get("finished") else "")
             + (f", at {j['at']}" if j.get("at") and j["status"] == "running" else ""))
         lines.append(f"| {name.capitalize()} | {state} |")
+    pending_stale = int(snap.get("pending_stale") or 0)
+    outbox_parts = []
+    for s, n in sorted(q.items()):
+        part = f"{n} {s}"
+        if s == "pending" and pending_stale:
+            part += f" ({pending_stale} waiting for re-profile)"
+        outbox_parts.append(part)
+    fmt_p = lambda d: ", ".join(f"{k} v{v}" for k, v in sorted(d.items()))
+    parsers_str = fmt_p(snap["parsers"])
+    prof_p = snap.get("profiler_parsers")
+    if isinstance(prof_p, dict) and prof_p != snap["parsers"]:
+        parsers_str += f" (running profiler: {fmt_p(prof_p)})"
     lines += [f"| Last inventory | {_age(snap['inventory_at'], now)} |",
               f"| Parsers changed since the last run | {_yes(snap['stale_parsers'])} |",
-              f"| Outbox | {', '.join(f'{n} {s}' for s, n in sorted(q.items())) or 'empty'} |",
+              f"| Outbox | {', '.join(outbox_parts) or 'empty'} |",
               f"| Sources with an issue | {snap['reported']} |",
-              f"| Parsers | {', '.join(f'{k} v{v}' for k, v in sorted(snap['parsers'].items()))} |", ""]
+              f"| Parsers | {parsers_str} |"]
+    upd = snap.get("updater") or {}
+    if upd.get("blocked"):
+        lines.append(f"| Updater | blocked ({upd['blocked']}) |")
+    elif upd.get("behind"):
+        lines.append(f"| Updater | {upd['behind']} commit(s) behind |")
+    lines.append("")
     if r.get("jobs"):
         lines += ["### Job processes", "", "| Program | CPU since it started | Memory | Started |",
                   "| --- | --- | --- | --- |"]

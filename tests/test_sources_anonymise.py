@@ -135,6 +135,15 @@ class AnonymiseTest(unittest.TestCase):
         self.assertIn("| WARN | 4 |", body)
         self.assertNotIn("(withheld)", body)
 
+    def test_withhold_footer_words_never_cause_blocked(self):
+        """Regression: _withhold() writes 'them', 'key table', and 'notes' into its footer; having those words in
+        sample values must not cause anonymised_body() to raise Blocked."""
+        prof, values = profile_of("json_data_keys.log")
+        values = values | {"jdoe", "them", "table", "notes"}
+        body = anonymised_body("st-0123456789", prof, None, values, NAMES, {"jdoe", "logins"})
+        self.assertIn("withheld (key table", body)
+        self.assertNotIn("jdoe", body.lower())
+
     def test_pseudonym_stable(self):
         with tempfile.TemporaryDirectory() as a, tempfile.TemporaryDirectory() as b:
             sa, sb = open_sources(Path(a)), open_sources(Path(b))

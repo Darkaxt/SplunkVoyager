@@ -14,12 +14,15 @@ Order: sourcetypes whose report the leak check blocked (Release 10.2), then thos
 events first), then by inventory count. A sourcetype profiled less than `--refresh-days` ago is skipped.
 """
 import argparse
+import hashlib
 import json
+import os
 import shutil
 import sys
 import time
 from pathlib import Path
 
+from voyager import common
 from voyager import progress
 from voyager import pull
 from voyager.common import spl_quote
@@ -32,6 +35,100 @@ from voyager.sources.store import open_sources, shape_hash
 EARLIEST = "-24h"
 INVENTORY_SPL = "index=* | stats count by index, sourcetype"
 NAME_FIELDS = ("index", "sourcetype", "source", "host")
+RELOAD_EXIT_CODE = 42
+_ROOT = Path(__file__).resolve().parents[2]
+_CHECKPOINT_TTL_S = 24 * 3600
+
+
+def code_fingerprint(root: Path | None = None) -> str:
+    """Fast digest of on-disk family/source parser code + updater state, so a long-running profiler detects updates
+    at the next sourcetype boundary without requiring git."""
+    base = Path(root) if root is not None else _ROOT
+    h = hashlib.sha256()
+    for sub in ("voyager/families", "voyager/sources"):
+        d = base / sub
+        if not d.is_dir():
+            continue
+        for p in sorted(d.glob("*.py")):
+            try:
+                st = p.stat()
+                h.update(f"{sub}/{p.name}:{st.st_mtime_ns}:{st.st_size}\n".encode("utf-8"))
+            except OSError:
+                continue
+    state_p = base / "data" / "update_state.json"
+    try:
+        st = state_p.stat()
+        h.update(f"update_state:{st.st_mtime_ns}:{st.st_size}\n".encode("utf-8"))
+    except OSError:
+        pass
+    return h.hexdigest()
+
+
+def _running_sha() -> str:
+    try:
+        from voyager import updater
+        return str(updater.running_version().get("sha") or "")
+    except Exception:
+        return ""
+
+
+def _sync_job_meta(parsers: dict, code_sha: str) -> None:
+    """Record the actually running parser versions and code SHA in job.json (when launched under jobrun)."""
+    try:
+        from voyager import jobrun, voyager_settings
+        from voyager.sources.beacon import version
+        stage_file = voyager_settings.env(progress.ENV)
+        if not stage_file:
+            return
+        jf = Path(stage_file).parent / "job.json"
+        if not jf.is_file():
+            return
+
+        def _upd(d):
+            meta = dict(d.get("meta") or {})
+            meta.update(parser_versions=parsers, app_version=version(), code_sha=code_sha, supports_reload=True)
+            d["meta"] = meta
+
+        jobrun.modify(jf, _upd)
+    except Exception:
+        pass
+
+
+def _checkpoint_path(data_dir) -> Path:
+    return Path(data_dir) / "sources" / "inventory_checkpoint.json"
+
+
+def _save_checkpoint(data_dir, inventory: dict, names: set, created_at: float, reloading: bool = True) -> None:
+    p = _checkpoint_path(data_dir)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    common.write_json_atomic(p, {
+        "inventory": inventory,
+        "names": sorted(names),
+        "created_at": float(created_at),
+        "reloading": bool(reloading),
+    })
+
+
+def _load_reload_checkpoint(data_dir, now: float | None = None):
+    """Consume a fresh reload checkpoint saved right before a code-update reload; returns (inventory, names, created_at)
+    or None if no active reload checkpoint exists."""
+    p = _checkpoint_path(data_dir)
+    try:
+        d = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(d, dict) or not d.get("reloading"):
+        return None
+    created = float(d.get("created_at") or 0)
+    if (now or time.time()) - created > _CHECKPOINT_TTL_S:
+        return None
+    inv = d.get("inventory")
+    if not isinstance(inv, dict) or not inv:
+        return None
+    names = {str(x) for x in (d.get("names") or []) if x}
+    # Clear the reloading flag so an unrelated future run still refreshes the inventory.
+    _save_checkpoint(data_dir, inv, names, created, reloading=False)
+    return {str(k): int(v) for k, v in inv.items()}, names, created
 
 
 def sample_spl(sourcetype) -> str:
@@ -190,8 +287,13 @@ def main(argv=None, log=print):
     a = parse(argv)
     extra = set(a.key_words.lower().split())
     work = Path(a.data_dir) / "sources" / "work"
+    start_stamp = code_fingerprint()
+    parsers = families.versions()
+    code_sha = _running_sha()
+    _sync_job_meta(parsers, code_sha)
     inventory: dict = {}
     names: set = set()
+    inventory_at = 0.0
 
     def take_inventory(rows):
         for r in rows:
@@ -202,19 +304,30 @@ def main(argv=None, log=print):
                 if r.get("index"):
                     names.add(str(r["index"]))
 
-    progress.stage("Inventory of sourcetypes")
-    log("Inventory: sourcetypes of the last 24 hours")
-    if not search(a, work, INVENTORY_SPL, take_inventory, log):
-        return 1
+    resumed = _load_reload_checkpoint(a.data_dir) if a.refresh_days > 0 else None
+    if resumed is not None:
+        inventory, names, inventory_at = resumed
+        log(f"Resumed inventory checkpoint after update ({len(inventory)} sourcetypes)")
+    else:
+        progress.stage("Inventory of sourcetypes")
+        log("Inventory: sourcetypes of the last 24 hours")
+        if not search(a, work, INVENTORY_SPL, take_inventory, log):
+            return 1
+        inventory_at = time.time()
+
     store = open_sources(a.data_dir)
+    reloading = False
     try:
-        store.set_meta("inventory_at", str(time.time()))
+        store.set_meta("inventory_at", str(inventory_at))
+        store.set_meta("profiler_running", json.dumps({
+            "pid": os.getpid(), "parsers": parsers, "code_sha": code_sha, "started_at": time.time(),
+        }))
         unparsed = unparsed_sourcetypes(a.inv_root)
         blocked = {r[0] for r in store.db.execute("SELECT pseudonym FROM outbox WHERE status='blocked'")}
         # Release 10.2: blocked reports are made again first, then sources investigations could not parse
         order = sorted(inventory, key=lambda s: (store.pseudonym("sourcetype", s) not in blocked, s not in unparsed,
                                                  -unparsed.get(s, 0), -inventory[s], s))
-        recent = store.profiled_since(time.time() - a.refresh_days * 86400, families.versions())
+        recent = store.profiled_since(time.time() - a.refresh_days * 86400, parsers)
         todo = [s for s in order if store.pseudonym("sourcetype", s) not in recent]
         log(f"{len(inventory)} sourcetypes, {len(inventory) - len(todo)} profiled recently, {len(todo)} to profile")
         counts: dict = {}
@@ -225,10 +338,25 @@ def main(argv=None, log=print):
             counts[r] = counts.get(r, 0) + 1
             if r == "pending":                  # each report leaves as soon as it is made, not after the whole run
                 github.post_after_job(a, log)
-        store.set_meta("parser_versions", json.dumps(families.versions()))   # M2: this run used these parsers
+            if i < len(todo) and code_fingerprint() != start_stamp:
+                _save_checkpoint(a.data_dir, inventory, names, inventory_at, reloading=True)
+                log("Code updated on disk; checkpointed progress and reloading profiler on the new version")
+                reloading = True
+                return RELOAD_EXIT_CODE
+        store.set_meta("parser_versions", json.dumps(parsers))   # M2: this run used these parsers
+        try:
+            _checkpoint_path(a.data_dir).unlink(missing_ok=True)
+        except OSError:
+            pass
         log("outbox: " + (", ".join(f"{n} {k}" for k, n in sorted(counts.items())) or "nothing new")
             + ("." if a.post else ". Nothing was sent: see the Sources page."))
     finally:
+        if not reloading:
+            try:
+                store.db.execute("DELETE FROM meta WHERE key='profiler_running'")
+                store.db.commit()
+            except Exception:
+                pass
         store.close()
         shutil.rmtree(work, ignore_errors=True)
     github.post_after_job(a, log)

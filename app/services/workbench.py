@@ -1317,12 +1317,14 @@ def start_profiler():
         argv += ["--app", inst["app"]]
     d = _profiler_dir()
     d.mkdir(parents=True, exist_ok=True)
-    from voyager import families
+    from voyager import families, updater
     from voyager.sources.beacon import version
     jid = _new_job(d, "profiler", "Profile Splunk sources" + ("" if "--post" in argv else " (nothing is sent)"),
                    [{"name": "Profile sources", "argv": argv}], lock="profiler",
                    meta={"parser_versions": families.versions(),       # M2: the parsers this run reads with
-                         "app_version": version()})                    # and the code it runs
+                         "app_version": version(),                     # and the code it runs
+                         "code_sha": updater.running_version().get("sha") or "",
+                         "supports_reload": True})
     _spawn(d / "jobs" / jid)
     return jid
 
@@ -1339,7 +1341,13 @@ def profiler_tick(active=None):
     if not active:
         return None
     d = sources_data_dir()
-    if time.time() - last_inventory(d) < DISCOVERY_HOURS * 3600 and not parsers_changed(d):
+    due = time.time() - last_inventory(d) >= DISCOVERY_HOURS * 3600 or parsers_changed(d)
+    if not due:
+        if _stop_stale_profiler():
+            try:
+                return start_profiler()
+            except (RuntimeError, ValueError):
+                return None
         return None
     try:
         return start_profiler()
@@ -1379,13 +1387,28 @@ def beacon_tick(active=None, gh=None, log=None):
             active = bool(Session.get_all_active())
         jobs, posts = profiler_jobs(limit=1), profiler_jobs(kind="poster", limit=1)
         st = open_sources(d)
+        kick_poster = False
         try:
             snap = beacon.snapshot(st, d, profiler=jobs[0] if jobs else None, poster=posts[0] if posts else None,
                                    session=active, stale_parsers=parsers_changed(d))
             snap["threads"], snap["hot"] = beacon.threads(), beacon.hot_frames()   # Release 10.1: what uses the CPU
-            return beacon.send(st, gh, beacon.render(snap), log)
+            res = beacon.send(st, gh, beacon.render(snap), log)
+            # If non-stale pending reports have been sitting in the outbox (e.g. after a transient error or lock
+            # contention), kick the poster so they do not stay stranded for hours.
+            from voyager import families
+            cur_v = families.versions()
+            kick_poster = any(
+                (e.get("size") or 0) > 0 and not st.stale(e["pseudonym"], cur_v)
+                for e in st.outbox(["pending"])
+            )
         finally:
             st.close()
+        if kick_poster and post_args(s):
+            try:
+                start_poster()
+            except RuntimeError:
+                pass
+        return res
     except github.PostError as x:
         log(f"Beacon not sent ({x.category})")
     except Exception as e:                                 # noqa: BLE001 - the category only, never the text
@@ -1451,21 +1474,30 @@ def digest_tick(log=None):
 
 
 def _stop_stale_profiler() -> bool:
-    """M2: stop the profiler runs started by other parser versions or another app version (or before runs
-    recorded them). A job outlives the app's restart after an update and goes on with the code it started with,
-    and while it runs no other can start; the next run skips the sources the current parsers already profiled.
-    True when one was stopped."""
-    from voyager import families
+    """M2: stop the profiler runs started by other parser versions, another app version or another commit (or before
+    runs recorded them). A reload-capable run reloads cleanly at the next sourcetype boundary on its own; older runs
+    (or one still stale >30 min after an update) are stopped so a fresh run on current code can start. True when one
+    was stopped."""
+    from voyager import families, updater
     from voyager.sources.beacon import version
     stopped = False
-    current = (families.versions(), version())
+    running_sha = updater.running_version().get("sha") or ""
+    applied_at = float(updater.read_state().get("applied_at") or 0)
+    current = (families.versions(), version(), running_sha)
     for j in profiler_jobs():
         busy = j.get("status") in ("queued", "waiting", "running")
         meta = j.get("meta") or {}
-        if busy and (meta.get("parser_versions"), meta.get("app_version")) != current:
-            logger.info(f"Stopping {j['id']}: started by other parsers or code than this version's")
-            stop_job(None, j["id"], d=_profiler_dir())
-            stopped = True
+        if not busy:
+            continue
+        job_sig = (meta.get("parser_versions"), meta.get("app_version"), meta.get("code_sha") or "")
+        if job_sig == current:
+            continue
+        if meta.get("supports_reload") and applied_at and (time.time() - applied_at) < 1800:
+            # Give a reload-capable profiler up to 30 min to finish its current sourcetype and self-reload cleanly.
+            continue
+        logger.info(f"Stopping {j['id']}: started by other parsers or code than this version's")
+        stop_job(None, j["id"], d=_profiler_dir())
+        stopped = True
     return stopped
 
 

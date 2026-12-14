@@ -17,6 +17,7 @@ from pathlib import Path
 from voyager import common
 
 HERE = Path(__file__).resolve().parents[1]          # the repository root
+RELOAD_CODE = 42                                    # step exit code asking jobrun to respawn the step on updated code
 
 
 def now():
@@ -224,10 +225,22 @@ class Job:
                 env["VOYAGER_STAGE_FILE"] = str(self.dir / "stage.json")
                 self.update(step=i, step_started=time.time())
                 self.say(f"== step {i + 1}/{len(d['steps'])}: {st['name']}")
-                argv = _modern([sys.executable if a == "{python}" else a for a in st["argv"]])
-                self.child = subprocess.Popen(argv, cwd=st.get("cwd") or str(HERE), stdout=self.log,
-                                              stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, env=env)
-                rc = self.child.wait()
+                reloads, last_reload = 0, 0.0
+                while True:
+                    argv = _modern([sys.executable if a == "{python}" else a for a in st["argv"]])
+                    self.child = subprocess.Popen(argv, cwd=st.get("cwd") or str(HERE), stdout=self.log,
+                                                  stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, env=env)
+                    rc = self.child.wait()
+                    if rc == RELOAD_CODE:
+                        reloads += 1
+                        now_t = time.time()
+                        if now_t - last_reload < 2.0 and reloads > 5:
+                            self.say(f"Step '{st['name']}' stopped after {reloads} rapid reloads.")
+                            break
+                        last_reload = now_t
+                        self.say(f"Step '{st['name']}' reloading on updated code (#{reloads}).")
+                        continue
+                    break
                 if rc != 0:
                     self.say(f"Step '{st['name']}' failed (exit {rc}).")
                     self.update(status="failed", rc=rc, ended=now(), pid=None,

@@ -65,9 +65,11 @@ def _text(v):
 
 
 def _container(s: str):
-    """A container runtime's JSON record (`log`, `stream`, `time`, and the orchestrator's metadata a log shipper
-    adds): its `log` string is the event."""
-    if '"log"' not in s or not _STREAM.search(s):
+    """A container runtime's JSON record (`log`, `stream` or orchestrator container metadata such as `kubernetes` /
+    `container_name` / `container_image`): its `log` string is the event."""
+    if '"log"' not in s:
+        return None
+    if not (_STREAM.search(s) or '"container_name"' in s or '"container_image"' in s or '"kubernetes"' in s):
         return None
     try:
         ev = json.loads(s)
@@ -77,8 +79,15 @@ def _container(s: str):
     if not isinstance(log, str) or not log.strip():
         return None
     meta = ev.get("kubernetes") if isinstance(ev.get("kubernetes"), dict) else {}
-    return log.rstrip("\r\n"), {"time": _text(ev.get("time")), "host": _text(meta.get("host")),
-                                 "program": _text(meta.get("container_name")), "pid": None}
+    if not meta:
+        for v in ev.values():
+            if isinstance(v, dict) and any(k in v for k in ("container_name", "container_image", "host")):
+                meta = v
+                break
+    return log.rstrip("\r\n"), {"time": _text(ev.get("time")),
+                                 "host": _text(meta.get("host")) or _text(ev.get("host")),
+                                 "program": _text(meta.get("container_name")) or _text(ev.get("container_name")),
+                                 "pid": None}
 
 
 def _once(s: str):

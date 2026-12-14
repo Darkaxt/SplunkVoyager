@@ -1,6 +1,7 @@
 """LDAP access logs and keyed Active Directory search diagnostics (V5)."""
 from __future__ import annotations
 
+import json
 import re
 from socket import AF_INET, AF_INET6, inet_pton
 
@@ -41,8 +42,9 @@ class Directory(Family):
         '\\bconn=\\d+\\s+(?:op=\\d+|fd=\\d+|slot=\\d+|ACCEPT\\b|connection\\b)',
         '\\bEventCode=1644\\b|Data\\[StartingNode\\]|<EventID>1644<|[\\"\'][Ee]vent_?[Ii][Dd][\\"\']\\s*:\\s*1644\\b',
         '(?i)\\b(?:admonEventType|distinguishedName|objectSid)=',
+        '[\\"\']userPrincipalName[\\"\']\\s*:',
     )
-    version = 1
+    version = 2
     fields = ("time", "conn", "op", "operation", "dn", "base", "scope", "filter", "attrs", "result", "entries",
               "elapsed", "client_ip", "server_ip", "account", "sid", "object_class", "server")
     aliases = {
@@ -85,6 +87,9 @@ class Directory(Family):
         return super().map_key(key)
 
     def text_fields(self, raw, fmt):
+        if fmt == "json" and '"userPrincipalName"' in raw:
+            yield from _json_user_record(raw)
+            return
         if fmt == "kv" and "\n" in raw and "bjectCategory=" in raw:
             yield from _object_record(raw)
             return
@@ -181,3 +186,27 @@ def _object_record(raw):
             yield "object record", canon, v
     if "object_class" in seen:
         yield "object record", "operation", "object " + (change.lower() or "record")
+
+
+def _json_user_record(raw):
+    """JSON directory user-profile object record (e.g. Graph/Entra user snapshot with userPrincipalName)."""
+    try:
+        ev = json.loads(raw)
+    except ValueError:
+        return
+    if not isinstance(ev, dict):
+        return
+    upn = ev.get("userPrincipalName")
+    if not isinstance(upn, str) or not upn.strip():
+        return
+    dn = ev.get("displayName") if isinstance(ev.get("displayName"), str) else ""
+    uid = ev.get("id") if isinstance(ev.get("id"), str) else ""
+    if not (dn.strip() or uid.strip()):
+        return
+    yield "object record", "operation", "object record"
+    yield "object record", "object_class", "user"
+    yield "object record", "account", upn.strip()
+    if dn.strip():
+        yield "object record", "dn", dn.strip()
+    if uid.strip():
+        yield "object record", "sid", uid.strip()

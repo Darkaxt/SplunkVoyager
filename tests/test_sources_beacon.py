@@ -242,6 +242,32 @@ class BeaconTickTest(_MockGitHub):
         n = self.wb.beacon_tick(active=False, gh=self.gh())
         self.assertIn("| Splunk session | none |", mock_github.STATE["issues"][n]["body"])
 
+    def test_beacon_reports_running_profiler_parsers_and_pending_stale(self):
+        import json
+        from voyager import families
+        old_versions = {**families.versions(), "app": 6}
+        self.st.set_meta("profiler_running", json.dumps({"parsers": old_versions}))
+        self.profile("stale_src", {"v": 3, "family": {"name": "app", "version": 6, "versions": old_versions},
+                                   "families": {"app": {"events": 10, "recognised": 10}}})
+        snap = beacon.snapshot(self.st, self.data, profiler={"status": "running", "started": time.time() - 600})
+        body = beacon.render(snap)
+        self.assertIn("(running profiler:", body)
+        self.assertIn("app v6", body)
+        self.assertIn("1 waiting for re-profile", body)
+
+    def test_beacon_tick_kicks_poster_for_non_stale_pending(self):
+        import unittest.mock
+        from voyager import families, secret_store
+        self.vs.save({"posting_enabled": True, "source_repo": "owner/shapes"})
+        secret_store.set_secret(self.data, "github_token", TOKEN)
+        self.profile("ready_src", {"v": 3, "family": {"name": "app", "version": families.versions()["app"],
+                                                      "versions": families.versions()},
+                                   "families": {"app": {"events": 10, "recognised": 10}}})
+        with unittest.mock.patch.object(self.wb, "start_poster") as kick:
+            n = self.wb.beacon_tick(active=True, gh=self.gh())
+        self.assertTrue(n)
+        kick.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -212,6 +212,59 @@ class ProfilerTest(unittest.TestCase):
         finally:
             st.close()
 
+    def test_code_change_checkpoints_and_reloads_without_losing_progress(self):
+        """An on-disk update triggers a clean reload at the next sourcetype boundary; the resumed run reuses the
+        inventory checkpoint and skips sourcetypes already profiled."""
+        stamps = iter(["v1", "v2", "v2", "v2", "v2", "v2", "v2", "v2", "v2", "v2"])
+        before1 = len(mock_splunk.JOBS)
+        with unittest.mock.patch.object(profiler, "code_fingerprint", side_effect=lambda *a, **kw: next(stamps)):
+            rc1 = profiler.main(self.argv(), log=lambda m: None)
+        self.assertEqual(rc1, profiler.RELOAD_EXIT_CODE)
+        searches1 = [j["search"] for j in list(mock_splunk.JOBS.values())[before1:]]
+        first_done = sample_sourcetypes(searches1)
+        self.assertEqual(len(first_done), 1)
+        self.assertTrue(profiler._checkpoint_path(self.data).is_file())
+
+        # Second run resumes from the checkpoint (no second inventory search) and skips the first sourcetype.
+        before2 = len(mock_splunk.JOBS)
+        with unittest.mock.patch.object(profiler, "code_fingerprint", return_value="v2"):
+            rc2 = profiler.main(self.argv(), log=lambda m: None)
+        self.assertEqual(rc2, 0)
+        searches2 = [j["search"] for j in list(mock_splunk.JOBS.values())[before2:]]
+        self.assertEqual(sum("| stats count by index, sourcetype" in s for s in searches2), 0)
+        rest_done = sample_sourcetypes(searches2)
+        self.assertNotIn(first_done[0], rest_done)
+        self.assertEqual(set(first_done + rest_done), set(self.counts().keys()))
+        self.assertFalse(profiler._checkpoint_path(self.data).is_file())
+
+    def test_jobrun_respawns_step_on_reload_exit_code(self):
+        from voyager import jobrun
+        marker = self.data / "runs.txt"
+        script = self.data / "reload_step.py"
+        script.write_text(
+            "import pathlib, sys\n"
+            "p = pathlib.Path(sys.argv[1])\n"
+            "n = int(p.read_text()) if p.exists() else 0\n"
+            "p.write_text(str(n + 1))\n"
+            "sys.exit(42 if n == 0 else 0)\n",
+            encoding="utf-8",
+        )
+        jd = self.data / "sources" / "jobs" / "profiler-reload-test"
+        jd.mkdir(parents=True)
+        (jd / "job.json").write_text(json.dumps({
+            "id": "profiler-reload-test", "kind": "profiler", "status": "queued", "step": 0,
+            "steps": [{"name": "Profile sources", "argv": ["{python}", str(script), str(marker)]}],
+        }), encoding="utf-8")
+        j = jobrun.Job(jd)
+        try:
+            rc = j.run()
+        finally:
+            j.log.close()
+        self.assertEqual(rc, 0)
+        self.assertEqual(marker.read_text(), "2")
+        self.assertEqual(json.loads((jd / "job.json").read_text())["status"], "done")
+        self.assertIn("reloading on updated code (#1)", (jd / "log.txt").read_text(encoding="utf-8"))
+
 
 class ProfilerScheduleTest(unittest.TestCase):
     """The app starts the profiler when the last inventory is over a week old and a Splunk session is active."""
