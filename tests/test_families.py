@@ -574,9 +574,9 @@ class ParserBacklogShapesTest(unittest.TestCase):
 
     def test_tab_separated_action_audit_log_app(self):
         ok_raw = ('2026-12-14 16:49:02,123\t[]\t[AUDIT] action "LOGIN", user domain "internal", '
-                  'user type "staff", user uid "alice", IP=198.51.100.40 [BE], proxy=192.0.2.5, networkOrigin=external')
+                  'user type "staff", user uid "alice", IP=198.51.100.40 [direct], proxy=192.0.2.5, origin=external')
         fail_raw = ('2026-12-14 16:49:03,123\t[]\t[AUDIT] action "LOGIN", user uid "alice", '
-                    'IP=198.51.100.40 [BE], proxy=192.0.2.5, cause = "invalid credentials"')
+                    'IP=198.51.100.40 [direct], proxy=192.0.2.5, cause = "invalid credentials"')
         fam1, g1 = families.read({"_raw": ok_raw})
         fam2, g2 = families.read({"_raw": fail_raw})
         self.assertEqual((fam1.name, g1["action"], g1["user"], g1["client_ip"]),
