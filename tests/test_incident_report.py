@@ -769,8 +769,15 @@ class NoLinkTest(unittest.TestCase):
         out = Path(tmp) / "out"
         out.mkdir()
         an = analyzers.discover(None)["incident"]
-        an.analyze(an.events(ed), out, {"entities_dir": str(ed)})
+        lines = []
+        an.analyze(an.events(ed), out, {"entities_dir": str(ed), "log": lines.append})
         self.assertIn("No detections", (out / "incident_report.md").read_text(encoding="utf-8"))
+        joined = "\n".join(lines)
+        for marker in ("Stage 1/7", "Stage 2/7", "Stage 3/7", "Stage 4/7", "Stage 5/7",
+                       "Stage 6/7", "Workbook sheet 'Logon events'", "Stage 7/7",
+                       "Workspace: PowerShell & Win", "Workspace: Kerberos & Auth",
+                       "Incident report complete"):
+            self.assertIn(marker, joined)
 
 
 if __name__ == "__main__":

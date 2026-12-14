@@ -15,6 +15,7 @@ import json
 import html
 import os
 import re
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -1646,6 +1647,57 @@ def _write(path, text):
     tmp.replace(path)
 
 
+class _ProgressLog:
+    """Rate-limited timestamped progress logger + live stage updater for long Incident report runs.
+    Emits only counts, stage names, sheet names and timings (never raw values or credentials)."""
+
+    def __init__(self, log=None):
+        self.log = log
+        self.t0 = time.perf_counter()
+        self._last_pulse = 0.0
+
+    def _stamp(self):
+        return time.strftime("%H:%M:%S")
+
+    def emit(self, msg, stage=None, done=None, total=None):
+        from voyager import progress
+        if stage is not None:
+            progress.stage(stage, done, total)
+        if self.log:
+            self.log(f"[{self._stamp()}] [incident] {msg}")
+
+    def pulse(self, stage, msg, done=None, total=None, every_sec=5.0):
+        from voyager import progress
+        progress.stage(stage, done, total)
+        now = time.perf_counter()
+        if self.log and now - self._last_pulse >= every_sec:
+            self._last_pulse = now
+            self.log(f"[{self._stamp()}] [incident] {msg}")
+
+    def elapsed(self, since=None):
+        return f"{time.perf_counter() - (self.t0 if since is None else since):.1f}s"
+
+    def wrap_rows(self, sheet, rows, every_rows=25000, every_sec=5.0):
+        t0 = time.perf_counter()
+        last = t0
+        n = 0
+        self.emit(f"Workbook sheet '{sheet}': streaming rows...", stage=f"Incident report: workbook · {sheet}")
+        for row in rows:
+            n += 1
+            if n % every_rows == 0:
+                now = time.perf_counter()
+                if now - last >= every_sec:
+                    last = now
+                    self.emit(f"Workbook sheet '{sheet}': {n:,} rows written ({now - t0:.1f}s)...",
+                              stage=f"Incident report: workbook · {sheet} ({n:,} rows)")
+            yield row
+        self.emit(f"Workbook sheet '{sheet}': {n:,} rows ({time.perf_counter() - t0:.1f}s)")
+
+
+def _make_plog(log):
+    return log if isinstance(log, _ProgressLog) else _ProgressLog(log)
+
+
 class Incident(Analyzer):
     name = "incident"
     title = "Incident report"
@@ -1668,11 +1720,17 @@ class Incident(Analyzer):
 
     def analyze(self, events, out_dir, options):
         ed = Path(options["entities_dir"])
-        res, model, wins, lg = prepare(ed)
+        plog = _make_plog(options.get("log"))
+        plog.emit("Starting incident report generation...", stage="Incident report: starting")
+        res, model, wins, lg = prepare(ed, log=plog)
         title = options.get("title") or self.title
         out = Path(out_dir)
         from voyager import cred_seeds
         from voyager.analyzers.incident import creds as cr
+        t_ren = time.perf_counter()
+        plog.emit(f"Stage 5/7: rendering Markdown & HTML reports ({len(model['steps'])} steps, "
+                  f"{len(model.get('creds') or [])} credentials)...",
+                  stage="Incident report: rendering HTML/MD")
         # Y1: the rows the next step searches; Y2: a value mapped as a credential is in clear only in its row
         _write(ed / cred_seeds.FOUND, json.dumps([{"ref": r["n"], "value": r["value"], "verdict": r["verdict"],
                                                     "shape": r["shape"], "account": r["account"],
@@ -1684,11 +1742,25 @@ class Incident(Analyzer):
                                                     cmask))
         page = _outside(render_html(title, res, model), "<h2>Credentials found</h2>", "<h2", cmask)
         _write(out / "incident_report.html", page)
-        write_workbook(out / "incident_events.xlsx", res, wins, ed, cmask)
+        plog.emit(f"Stage 5/7 done in {plog.elapsed(t_ren)} (HTML {len(page):,} bytes)")
+
+        t_wb = time.perf_counter()
+        plog.emit("Stage 6/7: writing Excel workbook (incident_events.xlsx)...",
+                  stage="Incident report: writing workbook")
+        write_workbook(out / "incident_events.xlsx", res, wins, ed, cmask, log=plog)
         write_facts(out, res, lg)
+        plog.emit(f"Stage 6/7 done in {plog.elapsed(t_wb)}")
+
+        t_ws = time.perf_counter()
+        plog.emit("Stage 7/7: running workspace deep analyzers & saving workspace...",
+                  stage="Incident report: workspace analyzers")
         from voyager.analyzers.incident import workspace
-        workspace.save(ed, res, model, body_of(page), title=title)   # spec R8: the workspace's one store, its live report
+        workspace.save(ed, res, model, body_of(page), title=title, log=plog)   # spec R8: the workspace's one store, its live report
         ep = model["episodes"]
+        plog.emit(f"Incident report complete in {plog.elapsed()} "
+                  f"({len(model['steps'])} steps, {len(ep['all'])} episodes, {len(wins)} windows, "
+                  f"{res['logons']['analysis']['logons']:,} logons)",
+                  stage="Incident report: done")
         return {"steps": len(model["steps"]), "episodes": len(ep["all"]),
                 "start": ep["start"]["obj"]["f"]["id"] if ep["start"] else None,
                 "indicators": len(model["indicators"]),
@@ -1710,7 +1782,7 @@ def _outside(text, start, end, mask):
     return mask(text[:a]) + text[a:b] + mask(text[b:])
 
 
-def prepare(ed, res=None):
+def prepare(ed, res=None, log=None):
     """(res, model, windows, logon events) of the investigation whose entities folder is ed: the anomalies'
     detections (res, when given, is not changed), the logon steps among them in time order (J5), the model, and what
     each anomalous window holds (J4). Only the logon events are held; the workbook streams the rest."""
@@ -1718,14 +1790,28 @@ def prepare(ed, res=None):
     from voyager.analyzers.auth import store
     from voyager.analyzers.incident import logons, network, window
     ed = Path(ed)
+    plog = _make_plog(log)
+    t1 = time.perf_counter()
+    plog.emit("Stage 1/7: scanning anomalies & timeline series...", stage="Incident report: anomalies & timeline")
     res = dict(res or detect.analyse(ed))
-    res["findings"] = list(res["findings"]) + network.findings(ed.parent)      # K3: the network analysis runs
+    net_f = network.findings(ed.parent)
+    res["findings"] = list(res["findings"]) + net_f      # K3: the network analysis runs
+    plog.emit(f"Stage 1/7 done in {plog.elapsed(t1)}: {len(res['findings']):,} findings "
+              f"({len(net_f):,} from network runs), {len(res.get('hits') or []):,} matched hits, "
+              f"{len(res.get('series') or {}):,} timeline sources")
     p0, p1 = (res.get("period") or [None, None])[:2]
     if p0 is None:                                  # no mapped values: the period the network runs cover (K5)
         ts = [t for f in res["findings"] for t in (f["t0"], f["t1"]) if t is not None]
         res["period"] = [min(ts), max(ts)] if ts else [None, None]
     # the logons & listener connections the auth analyzer kept at pull time
-    all_auth = list(store.events(ed))
+    t2 = time.perf_counter()
+    plog.emit("Stage 2/7: loading authentication & logon events...", stage="Incident report: reading auth events")
+    all_auth = []
+    for n_ev, ev in enumerate(store.events(ed), 1):
+        all_auth.append(ev)
+        if n_ev % 50000 == 0:
+            plog.pulse("Incident report: reading auth events",
+                       f"Stage 2/7: {n_ev:,} auth events loaded ({plog.elapsed(t2)})...", done=n_ev)
     lg = [e for e in all_auth if e["kind"] == "logon"]
     for i, f in enumerate(logons.steps(lg)):
         f["id"] = f"l{i + 1}"
@@ -1753,17 +1839,42 @@ def prepare(ed, res=None):
                      # the named sources (a parser may file a name as the address): the digest's placeholders
                      "src_hosts": sorted({v for e in lg for v in (e.get("src_host"), e.get("src_ip"))
                                           if v and not re.fullmatch(r"[0-9.]+|.*:.*", v)})}
+    plog.emit(f"Stage 2/7 done in {plog.elapsed(t2)}: {len(all_auth):,} auth events ({len(lg):,} logons, "
+              f"{len(res['logons']['rows']):,} account/host rows)")
+
+    t3 = time.perf_counter()
+    plog.emit("Stage 3/7: building attack model & extracting credentials...", stage="Incident report: model & credentials")
     seeds = _seed_values(ed)
     model = build(res, seeds)
     from voyager import cred_seeds
     model["cred_seeds"] = cred_seeds.credential_values(ed)                   # Y2, Y3
     wins = model["context"]
-    res["windows"] = window.contents(ed, [(w["f"]["id"], w["f"]["idx"], w["f"]["st"], w["f"]["t0"], w["f"]["t1"])
-                                         for w in wins], seeds)
-    res["kinds"] = window.kinds(ed, [(w["f"]["id"], w["f"]["idx"], w["f"]["st"], w["f"]["t0"], w["f"]["t1"])
-                                     for w in wins])                           # Z2
+    plog.emit(f"Stage 3/7 done in {plog.elapsed(t3)}: {len(model['steps']):,} steps, "
+              f"{len(model.get('creds') or []):,} credentials, {len(wins):,} anomalous windows")
+
+    t4 = time.perf_counter()
+    win_specs = [(w["f"]["id"], w["f"]["idx"], w["f"]["st"], w["f"]["t0"], w["f"]["t1"]) for w in wins]
+    plog.emit(f"Stage 4/7: querying window drivers & event kinds across {len(win_specs):,} window(s)...",
+              stage="Incident report: window drivers", done=0, total=len(win_specs))
+    res["windows"] = window.contents(
+        ed, win_specs, seeds,
+        on_progress=lambda done, total: plog.pulse(
+            "Incident report: window drivers",
+            f"Stage 4/7: window drivers {done}/{total} ({plog.elapsed(t4)})...",
+            done=done, total=total,
+        ),
+    )
+    res["kinds"] = window.kinds(
+        ed, win_specs,
+        on_progress=lambda done, total: plog.pulse(
+            "Incident report: window event kinds",
+            f"Stage 4/7: window event kinds {done}/{total} ({plog.elapsed(t4)})...",
+            done=done, total=total,
+        ),
+    )                                                                          # Z2
     from voyager.analyzers.incident import episodes
     model["episodes"] = episodes.build(res, model, seeds)                      # spec R5, R6: one episode model
+    plog.emit(f"Stage 4/7 done in {plog.elapsed(t4)}: {len(model['episodes']['all']):,} episodes built")
     return res, model, wins, lg
 
 
@@ -1809,28 +1920,30 @@ def _entity_rows(ed, cmask):
 ENTITY_COLS = ["type", "value", "events", "first_utc", "last_utc", "sources"]
 
 
-def write_workbook(path, res, wins, ed, cmask=None):
+def write_workbook(path, res, wins, ed, cmask=None, log=None):
     """J2: one workbook: every finding, every matched event, every value of every anomalous window, every
     authentication event (streamed from the auth analyzer's store of the entities folder ed); O2: every entity the
     entity mapper pulled (spec R13) and every network run's findings."""
     from voyager.analyzers.auth import store
     from voyager.analyzers.anomalies import report as an_report
     from voyager.analyzers.auth import report as auth_report
-    from voyager import xlsx
     from voyager.xlsx import write_xlsx
     from voyager.analyzers.incident import network
     from voyager.analyzers.anomalies import rules
-    rows = _entity_rows(ed, xlsx)
-    write_xlsx(path, [("Findings", an_report.FINDING_COLS, an_report._finding_rows(res["findings"])),
-                      ("Events", an_report.EVENT_COLS, an_report._event_rows(res)),
-                      ("Anomalous windows", WINDOW_COLS, _window_rows(res, wins)),
-                      # every authentication event with its raw text, masked (spec R4)
-                      ("Logon events", auth_report.EVENT_COLS + ["raw"],
-                       (auth_report.event_row(e) + [mask(rules._text(str(e.get("raw") or "")))]
-                        for e in store.events(ed))),
-                      # O2: the entities the mapper pulled (spec R13) and the network runs
-                      ("Entities", ENTITY_COLS, _entity_rows(ed, cmask or (lambda s: s))),
-                      ("Network findings", network.FINDING_COLS, network.finding_rows(ed.parent))])
+    plog = _make_plog(log)
+    sheets = [
+        ("Findings", an_report.FINDING_COLS, an_report._finding_rows(res["findings"])),
+        ("Events", an_report.EVENT_COLS, an_report._event_rows(res)),
+        ("Anomalous windows", WINDOW_COLS, _window_rows(res, wins)),
+        # every authentication event with its raw text, masked (spec R4)
+        ("Logon events", auth_report.EVENT_COLS + ["raw"],
+         (auth_report.event_row(e) + [mask(rules._text(str(e.get("raw") or "")))]
+          for e in store.events(ed))),
+        # O2: the entities the mapper pulled (spec R13) and the network runs
+        ("Entities", ENTITY_COLS, _entity_rows(ed, cmask or (lambda s: s))),
+        ("Network findings", network.FINDING_COLS, network.finding_rows(ed.parent)),
+    ]
+    write_xlsx(path, [(name, cols, plog.wrap_rows(name, gen)) for name, cols, gen in sheets])
 
 
 def write_facts(out, res, lg):

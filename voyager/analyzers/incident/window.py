@@ -42,7 +42,7 @@ def is_driver(inn, hours, out, out_hours):
     return inn / max(hours, 1) >= DRIVER_RATIO * out / max(out_hours, 1)
 
 
-def kinds(ed, windows):
+def kinds(ed, windows, on_progress=None):
     """Z2: {key: [{sig, n, first, last, t, raw}]} for windows [(key, idx, st, t0, t1)]: the kinds of the key
     entities' events the pulls of the window's source counted in it (in time order), each with its first event as
     the example (t, raw): its first event inside the window (see _example). A window whose investigation was pulled before kinds were counted gets {"old": [(t, raw)]}:
@@ -55,7 +55,10 @@ def kinds(ed, windows):
     try:
         have = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
         src = _sources(con, ed) if "ent" in have else {}
-        for key, idx, st, t0, t1 in windows:
+        total = len(windows)
+        for pos, (key, idx, st, t0, t1) in enumerate(windows, 1):
+            if on_progress:
+                on_progress(pos, total)
             runs = sorted(r for r, s in src.items() if s == (idx, st))
             if t0 is None or t1 is None:
                 continue
@@ -105,7 +108,7 @@ def _example(con, have, runs, sig, t0, t1):
     return {"t": row[0], "raw": row[1]} if row else {"t": None, "raw": None}
 
 
-def contents(ed, windows, seeds):
+def contents(ed, windows, seeds, on_progress=None):
     """{key: {"values": [{typ, value, inn, out, out_hours, first, driver, new}], "drivers": [...], "others": n,
     "new": n}} for windows [(key, idx, st, t0, t1)]. Values in time order of their first event, drivers first."""
     db = Path(ed) / "mapper.db"
@@ -118,7 +121,10 @@ def contents(ed, windows, seeds):
         if not {"ent", "ent_bin"} <= have:
             return out
         src = _sources(con, ed)
-        for key, idx, st, t0, t1 in windows:
+        total = len(windows)
+        for pos, (key, idx, st, t0, t1) in enumerate(windows, 1):
+            if on_progress:
+                on_progress(pos, total)
             runs = sorted(r for r, s in src.items() if s == (idx, st))
             if not runs or t0 is None or t1 is None:
                 continue

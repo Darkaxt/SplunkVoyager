@@ -675,8 +675,15 @@ def suggested_entities(d, bl=None):
             except sqlite3.Error:
                 pass
 
-    # 2b-2d. Workspace snapshot (HTTP logs, high IDS alerts, Kerberos attack findings)
-    ws = _read(ed / "workspace.json", {}) or {}
+    # 2b-2d. Workspace snapshot (stored in mapper.db ws_snapshot, with optional workspace.json fallback)
+    ws = None
+    try:
+        from voyager.analyzers.incident import workspace as _ws_mod
+        ws = _ws_mod.read(ed)
+    except Exception:
+        ws = None
+    if not isinstance(ws, dict):
+        ws = _read(ed / "workspace.json", {}) or {}
     if isinstance(ws, dict):
         # 2b. HTTP payload analysis (exploitation & extraction from HTTP logs / network runs)
         for it in ((ws.get("http_analysis") or {}).get("items") or ()):

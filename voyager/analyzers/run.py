@@ -46,7 +46,7 @@ def main(argv=None):
     out = Path(a.output) if a.output else ed
     out.mkdir(parents=True, exist_ok=True)
     progress.stage(f"Analyzer: {an.title}")
-    summary = an.analyze(an.events(ed), out, {"title": a.title or an.title, "entities_dir": str(ed)})
+    summary = an.analyze(an.events(ed), out, {"title": a.title or an.title, "entities_dir": str(ed), "log": log})
     log(f"{an.title}: {summary}")
 
 

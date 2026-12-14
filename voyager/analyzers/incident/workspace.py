@@ -3802,7 +3802,7 @@ def _build_relations(out_eps, raw_creds, cred_key_map, logon_rows, http_analysis
     return rows
 
 
-def snapshot(res, model, title=None, ed=None):
+def snapshot(res, model, title=None, ed=None, log=None):
     """The workspace's complete structured data of one analysis (not yet masked; save() masks every string)."""
     from voyager import cred_seeds
     from voyager.analyzers import incident as inc
@@ -4006,15 +4006,28 @@ def snapshot(res, model, title=None, ed=None):
     unpulled = sorted(inc._unpulled(res, model))
     clear_creds_count = sum(1 for r in model.get("creds") or [] if r["verdict"] == cr.CLEAR)
 
+    from voyager.analyzers.incident import _make_plog
+    plog = _make_plog(log)
     http_analysis = {"stats": {"total_http_events": 0, "matched_payloads": 0, "from_http_logs": 0,
                                "from_network_runs": 0, "stages": {"exploitation": 0, "extraction": 0,
                                "enumeration": 0, "probing": 0}, "categories": {}, "sites": [], "source_ips": []},
                      "items": []}
     if ed is not None:
+        t_sub = time.perf_counter()
+        plog.emit("Workspace: matching HTTP & network payloads...", stage="Incident report: HTTP payloads")
         from voyager.analyzers.incident import http_match
         http_analysis = http_match.match_http_logs(ed, out_eps)
+        hs = http_analysis.get("stats") or {}
+        plog.emit(f"Workspace: HTTP payload match done in {plog.elapsed(t_sub)} "
+                  f"({hs.get('total_http_events', 0):,} events, {hs.get('matched_payloads', 0):,} matched)")
+    t_sub = time.perf_counter()
+    plog.emit("Workspace: analyzing PowerShell & Windows execution logs...", stage="Incident report: PowerShell & Win")
     from voyager.analyzers.incident import win_match
     windows_analysis = win_match.match_windows_logs(ed, out_eps)
+    ws_st = windows_analysis.get("stats") or {}
+    plog.emit(f"Workspace: PowerShell & Win done in {plog.elapsed(t_sub)} "
+              f"({ws_st.get('total_windows_events', 0):,} Win events, {ws_st.get('ps_groups', 0):,} PS templates, "
+              f"{ws_st.get('decoded_payloads', 0):,} decoded)")
     kerberos_analysis = {"stats": {"total_auth_events": 0, "kerberos_ticket_events": 0, "tgt_requests": 0,
                                    "tgs_requests": 0, "ticket_renewals": 0, "preauth_failures": 0,
                                    "rc4_tickets": 0, "aes_tickets": 0, "des_tickets": 0,
@@ -4025,10 +4038,19 @@ def snapshot(res, model, title=None, ed=None):
                          "explicit_targets": [], "kerb_failures": [], "auth_packages": [], "logon_types": [],
                          "account_summary": []}
     try:
+        t_sub = time.perf_counter()
+        plog.emit("Workspace: analyzing Kerberos & Windows authentication...", stage="Incident report: Kerberos & Auth")
         from voyager.analyzers.incident import kerberos as _kerb
         kerberos_analysis = _kerb.analyze_kerberos(ed, out_eps)
+        ks = kerberos_analysis.get("stats") or {}
+        plog.emit(f"Workspace: Kerberos & Auth done in {plog.elapsed(t_sub)} "
+                  f"({ks.get('total_auth_events', 0):,} auth events, {ks.get('kerberos_ticket_events', 0):,} tickets, "
+                  f"{len(kerberos_analysis.get('findings') or []):,} findings)")
     except ImportError:
         pass
+    t_sub = time.perf_counter()
+    plog.emit("Workspace: building account profiles, exposure assessment & compromise chains...",
+              stage="Incident report: accounts & graph")
     cmd_ids_links = _correlate_commands_and_ids(out_eps)
     sources_graph = _sources_graph(res, out_eps, ents, http_analysis)
     account_profiles = _account_profiles(res, model, ed=ed)
@@ -4046,6 +4068,8 @@ def snapshot(res, model, title=None, ed=None):
     relations = _build_relations(out_eps, model.get("creds") or [], cred_key_map, logon_rows, http_analysis, keys,
                                  label_to_cred=label_to_cred, cmd_ids_links=cmd_ids_links, assessment=assessment,
                                  windows_analysis=windows_analysis)
+    plog.emit(f"Workspace: graph & profiles done in {plog.elapsed(t_sub)} "
+              f"({len(account_profiles):,} accounts, {len(relations):,} relations)")
 
     kpis = {
         "keys": keys,
@@ -4113,15 +4137,16 @@ def snapshot(res, model, title=None, ed=None):
     }
 
 
-def save(ed, res, model, report_html=None, title=None):
+def save(ed, res, model, report_html=None, title=None, log=None):
     """Keep the snapshot of this analysis in the investigation's store, every narrative/log text through the report's
     masks while keeping mapped key entities as their actual strings (so analysts can see and drop them on the canvas),
     the dedicated Credentials found table, and the report's body."""
     from voyager import cred_seeds
-    from voyager.analyzers.incident import _hider, mask
+    from voyager.analyzers.incident import _hider, _make_plog, mask
+    plog = _make_plog(log)
     cmask = cred_seeds.masker(model.get("cred_seeds"), ed)
     hide = _hider(model.get("steps") or [])
-    raw_snap = snapshot(res, model, title=title, ed=ed)
+    raw_snap = snapshot(res, model, title=title, ed=ed, log=plog)
     orig_keys = list(raw_snap["keys"])
     orig_key_vals = [e["value"] for e in raw_snap["entities"] if e.get("key")]
     orig_rel_endpoints = [
@@ -4131,6 +4156,8 @@ def save(ed, res, model, report_html=None, title=None):
     ]
     orig_ep_keys = [list(e.get("key_entities") or []) for e in raw_snap.get("episodes") or []]
     orig_src_keys = [list(s.get("key_entities") or []) for s in raw_snap.get("sources_graph") or []]
+    t_save = time.perf_counter()
+    plog.emit("Workspace: masking & saving snapshot to mapper.db...", stage="Incident report: saving workspace")
     snap = cred_seeds.mask_data(raw_snap, lambda s: hide(cmask(mask(s))))
     # Keep explicitly mapped key entities (including auto-mapped passwords) as their real string on the canvas
     snap["keys"] = orig_keys
@@ -4153,15 +4180,17 @@ def save(ed, res, model, report_html=None, title=None):
     snap["written"] = time.time()
     assess_for_creds = {"by_ref": {c["ref"]: c for c in ((raw_snap.get("assessment") or {}).get("credentials") or [])}}
     creds_clear = creds_payload(model, res, assessment=assess_for_creds)
+    snap_json = json.dumps(snap)
     con = _connect(ed, create=True)
     try:
         with con:
-            con.execute("INSERT OR REPLACE INTO ws_snapshot VALUES ('snapshot', ?)", (json.dumps(snap),))
+            con.execute("INSERT OR REPLACE INTO ws_snapshot VALUES ('snapshot', ?)", (snap_json,))
             con.execute("INSERT OR REPLACE INTO ws_snapshot VALUES ('creds_clear', ?)", (json.dumps(creds_clear),))
             if report_html is not None:
                 con.execute("INSERT OR REPLACE INTO ws_snapshot VALUES ('report_html', ?)", (report_html,))
     finally:
         con.close()
+    plog.emit(f"Workspace: saved snapshot ({len(snap_json):,} bytes) in {plog.elapsed(t_save)}")
 
 
 def read(ed):
