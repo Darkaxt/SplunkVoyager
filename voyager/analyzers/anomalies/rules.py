@@ -62,6 +62,9 @@ RULES = (
     Rule("leak.key", "leak", "high", "Private key in a log",
          "a -----BEGIN ... PRIVATE KEY header",
          _r(r"-----BEGIN (?:RSA |DSA |EC |OPENSSH |ENCRYPTED |PGP )?PRIVATE KEY")),
+    Rule("leak.kerb_hash", "leak", "high", "Kerberos ticket hash dump ($krb5tgs$/$krb5asrep$)",
+         "a Kerberoast ($krb5tgs$) or AS-REP roast ($krb5asrep$) crackable ticket hash blob in a log",
+         _r(r"\$krb5(?:tgs|asrep)\$\d+\$[^\s\"'<>|;]{16,}")),
     # Z2 (owner, 2026-12-11): a command a host logged (not chained into a request: web.cmd tells that one)
     Rule("exec.download", "exec", "high", "Download of a script or program",
          "curl, wget, Invoke-WebRequest (iwr), Invoke-RestMethod (irm) or Start-BitsTransfer fetching an http(s) or "
@@ -111,7 +114,7 @@ KEYWORDS = ("union", "sleep", "benchmark", "waitfor", "information_schema", "xp_
             "classloader", ".php", ".jsp", ".asp", ".cgi", "eval", "private key", "pass", "pwd", "secret", "api",
             "access", "auth", "client", "akia", "dump", "ntdsutil", "vssadmin", "rclone", "tar ", "7z", "rar ",
             "zip ", "scp ", "-u ", "-u,", "--user", "iwr", "irm", "invoke-", "start-bitstransfer", "basic", "bearer", "eyj", "ghp_", "gho_",
-            "ghs_", "ghu_", "ghr_", "github_pat_", "xox")
+            "ghs_", "ghu_", "ghr_", "github_pat_", "xox", "$krb5")
 _PCT = re.compile(r"%[0-9a-fA-F]{2}")
 
 

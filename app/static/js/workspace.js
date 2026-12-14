@@ -4442,9 +4442,15 @@
       const ftbody = el("tbody");
       for (const f of findings) {
         const sv = String(f.severity || "medium").toLowerCase();
+        const findCell = el("td", { style: { fontWeight: 600 } },
+          el("div", { text: f.title || f.rule || "" }),
+          el("div", { class: "ev-chips", style: { marginTop: "3px" } },
+            el("span", { class: "badge b-src", text: f.rule || "" }),
+            f.attack_id ? el("span", { class: "badge b-http", text: f.attack_id }) : null,
+            ...(f.priv_rids || []).map((pr) => el("span", { class: "badge b-high", text: pr }))));
         ftbody.appendChild(el("tr", null,
           el("td", null, el("span", { class: "badge b-" + (sv === "high" ? "high" : (sv === "medium" ? "med" : "low")), text: sv.toUpperCase() })),
-          el("td", { style: { fontWeight: 600 }, text: (f.title || f.rule || "") + "\n" + (f.rule || "") }),
+          findCell,
           el("td", { class: "mono", text: fmtNum(f.count || 0) }),
           el("td", { text: f.summary || "" }),
           el("td", { class: "mono", style: { fontSize: "11px" }, text: ((f.accounts || []).join(", ") || "—") + "\n" + ((f.src_ips || []).join(", ") || "—") }),

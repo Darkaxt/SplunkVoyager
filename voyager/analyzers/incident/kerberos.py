@@ -47,8 +47,38 @@ LOGON_TYPES = {
     "7": "Unlock", "8": "NetworkCleartext", "9": "NewCredentials",
     "10": "RemoteInteractive (RDP)", "11": "CachedInteractive",
 }
+PRIVILEGED_RIDS = {
+    "500": "Built-in Administrator (RID 500)",
+    "502": "krbtgt (RID 502)",
+    "512": "Domain Admins (RID 512)",
+    "516": "Domain Controllers (RID 516)",
+    "518": "Schema Admins (RID 518)",
+    "519": "Enterprise Admins (RID 519)",
+    "526": "Key Admins (RID 526)",
+    "527": "Enterprise Key Admins (RID 527)",
+}
+WELL_KNOWN_PRIV_SIDS = {
+    "s-1-5-32-544": "Builtin Administrators (S-1-5-32-544)",
+    "s-1-5-32-548": "Account Operators (S-1-5-32-548)",
+    "s-1-5-32-549": "Server Operators (S-1-5-32-549)",
+    "s-1-5-32-551": "Backup Operators (S-1-5-32-551)",
+}
+ATTACK_MAP = {
+    "kerb.kerberoast": ("T1558.003", "Kerberoasting"),
+    "kerb.asrep_roast": ("T1558.004", "AS-REP Roasting"),
+    "kerb.rc4_downgrade": ("T1550.002", "Overpass-the-Hash / Pass-the-Key"),
+    "kerb.delegation": ("T1558", "Kerberos Delegation / S4U"),
+    "kerb.ticketless": ("T1558.001 / T1550.003", "Golden/Silver Ticket or Pass-the-Ticket"),
+    "kerb.preauth_burst": ("T1110.003", "Password Spraying / Brute Force"),
+    "kerb.ntlmv1_downgrade": ("T1557 / T1187", "NTLMv1 Downgrade"),
+    "kerb.explicit_remote": ("T1078 / T1021", "Explicit Credentials Remote Access"),
+    "kerb.privileged_sid": ("T1078.002", "Domain Privileged Account Activity"),
+    "kerb.hash_dump": ("T1558.003 / T1558.004", "Kerberos Ticket Hash Material in Logs"),
+}
+_DOM_SID_RE = re.compile(r"^S-1-5-21-\d+-\d+-\d+-(\d+)$", re.I)
+_KRB5_HASH_RE = re.compile(r"\$krb5(tgs|asrep)\$(\d+)\$([^\s\"'<>|;]{16,})", re.I)
 EVENT_IDS = {"4624", "4625", "4648", "4740", "4768", "4769", "4770", "4771", "4776"}
-_EVENT_HINT = re.compile(r"4624|4625|4648|4740|4768|4769|4770|4771|4776")
+_EVENT_HINT = re.compile(r"4624|4625|4648|4740|4768|4769|4770|4771|4776|\$krb5(?:tgs|asrep)\$", re.I)
 WEAK = {"0x17", "0x18", "0x1", "0x3"}
 AES = {"0x11", "0x12"}
 NOISE = {"anonymous logon", "system", "local service", "network service"}
@@ -80,6 +110,9 @@ _FIELDS = {
     "key_length": ("keylength", "key length"),
     "elevated_token": ("elevatedtoken", "elevated token"),
     "impersonation_level": ("impersonationlevel", "impersonation level"),
+    "target_sid": ("targetusersid", "targetsid", "security id"),
+    "subject_sid": ("subjectusersid",),
+    "service_sid": ("servicesid", "service id"),
 }
 _FIELD_INDEX = {alias.lower().replace(" ", ""): key for key, aliases in _FIELDS.items() for alias in aliases}
 _XML = re.compile(r"<Data\s+Name\s*=\s*['\"]([^'\"]+)['\"]\s*>([^<]*)</Data>|<(?P<tag>EventID|Computer)(?:\s+[^>]*)?>(?P<value>[^<]*)</(?P=tag)>", re.I)
@@ -106,6 +139,44 @@ def decode_kerb_status(code: str) -> tuple[str, str]:
 def decode_enc_type(code: str) -> tuple[str, str]:
     norm = _code(code)
     return ENC_TYPES.get(norm, (norm or "unknown", "unknown"))
+
+
+def decode_privileged_sid(sid: str) -> str:
+    """Return a human label when a Windows SID represents a high-value privileged RID/group, else ''."""
+    s = str(sid or "").strip()
+    if not s:
+        return ""
+    wk = WELL_KNOWN_PRIV_SIDS.get(s.lower())
+    if wk:
+        return wk
+    m = _DOM_SID_RE.match(s)
+    if m:
+        return PRIVILEGED_RIDS.get(m.group(1), "")
+    return ""
+
+
+def extract_krb5_hashes(raw: str) -> list[dict]:
+    """Detect leaked $krb5tgs$ / $krb5asrep$ ticket hash blobs in log text without retaining raw hash bytes."""
+    if "$krb5" not in str(raw or "").lower():
+        return []
+    out = []
+    for m in _KRB5_HASH_RE.finditer(str(raw)):
+        kind = m.group(1).lower()
+        etype_num = m.group(2)
+        body = m.group(3)
+        enc_label, risk = decode_enc_type(etype_num)
+        # Extract optional principal/SPN hint from *user$realm$spn*$ prefix when present (never hash hex)
+        hint = ""
+        if body.startswith("*"):
+            star_end = body.find("*$", 1)
+            if star_end > 1:
+                hint = body[1:star_end][:120]
+        elif "$" in body:
+            first_seg = body.split("$", 1)[0]
+            if "@" in first_seg and len(first_seg) <= 120:
+                hint = first_seg
+        out.append({"kind": kind, "etype": _code(etype_num), "enc_label": enc_label, "risk": risk, "hint": hint})
+    return out
 
 
 def extract_fields(raw: str) -> dict:
@@ -194,26 +265,32 @@ def analyze_kerberos(ed=None, out_eps=None, *, raw_events=None, max_events=25000
     spns, targets, failures, accounts = {}, {}, {}, {}
     packages, types = defaultdict(Counter), defaultdict(Counter)
     observations = []
+    hash_dumps = []
     acct_ok_max_t = {}
     seen = set()
     stream = raw_events if raw_events is not None else _iter_sources(ed, out_eps)
     for src, t, host, raw, ep_id in stream:
         if len(seen) >= max_events:
             break
-        if not raw or not _EVENT_HINT.search(str(raw)):
+        raw_s = str(raw or "")
+        if not raw_s or not _EVENT_HINT.search(raw_s):
             continue
-        digest = hashlib.sha1(str(raw).encode("utf-8", "replace")).digest()
+        digest = hashlib.sha1(raw_s.encode("utf-8", "replace")).digest()
         if digest in seen:
             continue
         seen.add(digest)
-        f = extract_fields(str(raw))
+        try:
+            t_num = float(t) if t is not None else None
+        except (ValueError, TypeError):
+            t_num = None
+        if "$krb5" in raw_s.lower():
+            for hd in extract_krb5_hashes(raw_s):
+                hash_dumps.append((hd, t_num, str(host or ""), src, ep_id))
+        f = extract_fields(raw_s)
         eid = f["event_id"]
         if eid not in EVENT_IDS:
             continue
-        try:
-            t = float(t) if t is not None else None
-        except (ValueError, TypeError):
-            t = None
+        t = t_num
         acct = f["target_account"] or f["subject_account"]
         ip = f["src_ip"]
         machine = f["computer"] or str(host or "")
@@ -258,9 +335,13 @@ def analyze_kerberos(ed=None, out_eps=None, *, raw_events=None, max_events=25000
         if acct:
             a = accounts.setdefault(acct, {"account": acct, "kerb_ok": 0, "ntlm_ok": 0, "fail": 0,
                 "lockouts": 0, "tgt": 0, "tgs": 0, "rc4": 0, "aes": 0, "preauth_fail": 0,
-                "explicit_4648": 0, "elevated": 0, "top_spns": Counter(), "top_explicit_targets": Counter(),
-                "src_ips": set(), "t0": None, "t1": None})
+                "explicit_4648": 0, "elevated": 0, "priv_rids": set(), "top_spns": Counter(),
+                "top_explicit_targets": Counter(), "src_ips": set(), "t0": None, "t1": None})
             _span(a, t)
+            for sid_key in ("target_sid", "subject_sid", "service_sid"):
+                plbl = decode_privileged_sid(f.get(sid_key, ""))
+                if plbl:
+                    a["priv_rids"].add(plbl)
             if ip:
                 a["src_ips"].add(ip)
             for code, key in (("4768", "tgt"), ("4769", "tgs"), ("4740", "lockouts"), ("4648", "explicit_4648")):
@@ -328,8 +409,11 @@ def analyze_kerberos(ed=None, out_eps=None, *, raw_events=None, max_events=25000
     def add(rule, severity, title, rows, summary):
         if not rows:
             return
+        full_rule = "kerb." + rule
+        atk_id, atk_name = ATTACK_MAP.get(full_rule, ("", ""))
         ts = [r[1] for r in rows if r[1] is not None]
         evidence = {}
+        privs = set()
         for r in rows:
             key = (r[0], r[8], r[9], r[2], r[5]["service_name"], r[3])
             item = evidence.setdefault(key, {"event_id": r[0], "t": r[1], "t1": r[1],
@@ -339,10 +423,16 @@ def analyze_kerberos(ed=None, out_eps=None, *, raw_events=None, max_events=25000
             if r[1] is not None:
                 item["t"] = r[1] if item["t"] is None else min(item["t"], r[1])
                 item["t1"] = r[1] if item["t1"] is None else max(item["t1"], r[1])
-        findings.append({"rule": "kerb." + rule, "severity": severity, "title": title, "summary": summary,
+            for sid_key in ("target_sid", "subject_sid", "service_sid"):
+                plbl = decode_privileged_sid(r[5].get(sid_key, ""))
+                if plbl:
+                    privs.add(plbl)
+        findings.append({"rule": full_rule, "attack_id": atk_id, "attack_name": atk_name,
+            "severity": severity, "title": title, "summary": summary,
             "accounts": sorted({r[2] for r in rows if r[2]}), "hosts": sorted({r[4] for r in rows if r[4]}),
             "src_ips": sorted({r[3] for r in rows if r[3]}),
             "services": sorted({r[5]["service_name"] for r in rows if r[5]["service_name"]}),
+            "priv_rids": sorted(privs),
             "count": len(rows), "t0": min(ts) if ts else None, "t1": max(ts) if ts else None,
             "evidence": list(evidence.values())})
 
@@ -375,6 +465,10 @@ def analyze_kerberos(ed=None, out_eps=None, *, raw_events=None, max_events=25000
                 grouped[("explicit", acct, ip)].append(r)
         if eid in {"4769", "4624"} and status in ("", "0x0") and _remote(ip) and (eid == "4769" or "kerberos" in f["auth_package"].lower()):
             grouped[("ticket_use", acct, ip)].append(r)
+        priv_labels = [decode_privileged_sid(f.get(k, "")) for k in ("target_sid", "subject_sid", "service_sid")]
+        if any(priv_labels):
+            if _remote(ip) or eid in {"4625", "4740", "4771", "4648"} or enc in WEAK:
+                grouped[("priv_sid", acct, ip)].append(r)
 
     for (kind, acct, ip), rows in grouped.items():
         if kind == "spn":
@@ -408,6 +502,30 @@ def analyze_kerberos(ed=None, out_eps=None, *, raw_events=None, max_events=25000
         elif kind == "explicit":
             add("explicit_remote", "medium", "Explicit credentials to remote target", rows,
                 "A shell or remote administration process supplied credentials to another server.")
+        elif kind == "priv_sid":
+            has_hi = any(r[0] in {"4625", "4740", "4771", "4648"} or r[7] in WEAK for r in rows)
+            add("privileged_sid", "high" if has_hi else "medium",
+                "High-privilege Windows SID/RID activity", rows,
+                "A high-privilege built-in or domain SID/RID (e.g. RID 500/502/512/518/519) appeared in remote, failed, RC4, or explicit-credential auth events.")
+
+    if hash_dumps:
+        atk_id, atk_name = ATTACK_MAP["kerb.hash_dump"]
+        ts_hd = [x[1] for x in hash_dumps if x[1] is not None]
+        kinds = sorted({x[0]["kind"].upper() for x in hash_dumps})
+        algs = sorted({x[0]["enc_label"] for x in hash_dumps})
+        hints = sorted({x[0]["hint"] for x in hash_dumps if x[0]["hint"]})
+        findings.append({
+            "rule": "kerb.hash_dump", "attack_id": atk_id, "attack_name": atk_name,
+            "severity": "high",
+            "title": "Kerberos ticket hash dump detected in logs",
+            "summary": f"Detected {len(hash_dumps)} leaked $krb5{'/'.join(k.lower() for k in kinds)}$ ticket hash blob(s) ({', '.join(algs)}).",
+            "accounts": [], "hosts": sorted({x[2] for x in hash_dumps if x[2]}),
+            "src_ips": [], "services": hints, "priv_rids": [],
+            "count": len(hash_dumps), "t0": min(ts_hd) if ts_hd else None, "t1": max(ts_hd) if ts_hd else None,
+            "evidence": [{"event_id": "hash", "t": x[1], "t1": x[1], "source": x[3], "episode": x[4],
+                          "account": "", "service": x[0]["hint"] or x[0]["enc_label"], "src_ip": "", "count": 1}
+                         for x in hash_dumps],
+        })
 
     tgt_times = [r[1] for r in observations if r[0] == "4768" and r[1] is not None]
     if stats["tgt_requests"] and tgt_times:
@@ -447,7 +565,7 @@ def analyze_kerberos(ed=None, out_eps=None, *, raw_events=None, max_events=25000
     target_rows.sort(key=lambda x: (-x["count"], x["target_server"], x["target_account"]))
     failure_rows = finish(list(failures.values()), ("src_ips", "dcs", "services"))
     failure_rows.sort(key=lambda x: (-x["count"], x["status_code"], x["account"]))
-    account_rows = finish(list(accounts.values()), ("src_ips",))
+    account_rows = finish(list(accounts.values()), ("src_ips", "priv_rids"))
     for row in account_rows:
         row["top_spns"] = [name for name, _ in row["top_spns"].most_common()]
         row["top_explicit_targets"] = [name for name, _ in row["top_explicit_targets"].most_common()]

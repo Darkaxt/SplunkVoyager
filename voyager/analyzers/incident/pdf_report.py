@@ -1904,9 +1904,12 @@ def _sec_kerberos_auth(snap, scrub):
             sev = str(f.get("severity") or "medium").lower()
             accts_ips = _e(scrub(", ".join(f.get("accounts") or []) or "—")) + "<br>" + _e(scrub(", ".join(f.get("src_ips") or []) or "—"))
             svcs = _e(scrub(", ".join(f.get("services") or f.get("hosts") or []) or "—"))
+            atk_tag = f' · <span class="mono">{_e(f["attack_id"])}</span>' if f.get("attack_id") else ""
+            priv_tag = ("<br><strong>" + _e(", ".join(f["priv_rids"])) + "</strong>") if f.get("priv_rids") else ""
             out.append(
                 f'<tr><td><span class="pdf-b {sev}">{_e(sev.upper())}</span></td>'
-                f'<td><strong>{_e(f.get("title") or f.get("rule") or "")}</strong><br><span class="mono">{_e(f.get("rule") or "")}</span></td>'
+                f'<td><strong>{_e(f.get("title") or f.get("rule") or "")}</strong><br>'
+                f'<span class="mono">{_e(f.get("rule") or "")}</span>{atk_tag}{priv_tag}</td>'
                 f'<td class="mono">{int(f.get("count") or 0):,}</td>'
                 f'<td>{_e(scrub(f.get("summary") or ""))}</td>'
                 f'<td class="mono">{accts_ips}</td><td class="mono">{svcs}</td></tr>'

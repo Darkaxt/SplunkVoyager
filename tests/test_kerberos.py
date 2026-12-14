@@ -212,6 +212,51 @@ class KerberosIntegrationTests(unittest.TestCase):
         self.assertIn("MSSQLSvc/sql01.example", html)
         self.assertIn("sql01.example", html)
         self.assertIn("KDC_ERR_PREAUTH_FAILED", html)
+        self.assertIn("T1558.003", html)
+
+    def test_privileged_sid_decoding_attack_tags_and_krb5_hash_detection_and_masking(self):
+        from voyager.analyzers import incident
+        from voyager.analyzers.anomalies import rules as anom_rules
+        from voyager.analyzers.incident.kerberos import decode_privileged_sid, extract_krb5_hashes
+
+        # 1. Privileged SID/RID decoding
+        self.assertIn("RID 500", decode_privileged_sid("S-1-5-21-100-200-300-500"))
+        self.assertIn("RID 502", decode_privileged_sid("S-1-5-21-100-200-300-502"))
+        self.assertIn("RID 512", decode_privileged_sid("S-1-5-21-100-200-300-512"))
+        self.assertIn("S-1-5-32-544", decode_privileged_sid("S-1-5-32-544"))
+        self.assertEqual(decode_privileged_sid("S-1-5-21-100-200-300-1105"), "")
+
+        # 2. Synthetic $krb5tgs$ & $krb5asrep$ hash detection + masking (never keeps raw hash bytes)
+        tgs_blob = "$krb5tgs$23$*svc_sql$CORP.EXAMPLE$MSSQLSvc/sql01.example*$0123456789abcdef0123456789abcdef$deadbeefcafebabe0011223344556677"
+        asrep_blob = "$krb5asrep$23$alice@CORP.EXAMPLE:0123456789abcdef0123456789abcdef$aabbccddeeff00112233445566778899"
+        found_h = extract_krb5_hashes(f"stdout: {tgs_blob} and {asrep_blob}")
+        self.assertEqual(len(found_h), 2)
+        self.assertEqual(found_h[0]["kind"], "tgs")
+        self.assertEqual(found_h[0]["enc_label"], "RC4-HMAC")
+        self.assertIn("svc_sql", found_h[0]["hint"])
+        self.assertIn("leak.kerb_hash", anom_rules.match(f"output {tgs_blob}"))
+        masked = incident.mask(f"dumped {tgs_blob} and {asrep_blob}")
+        self.assertNotIn("deadbeefcafebabe", masked)
+        self.assertNotIn("aabbccddeeff", masked)
+        self.assertIn("$krb5tgs$23$[ticket hash removed]", masked)
+        self.assertIn("$krb5asrep$23$[ticket hash removed]", masked)
+
+        # 3. End-to-end analyze_kerberos emits kerb.privileged_sid + kerb.hash_dump with ATT&CK IDs
+        res = analyze_kerberos(raw_events=[
+            event(4625, 10, TargetUserName="admin_builtin", TargetUserSid="S-1-5-21-100-200-300-500",
+                  IpAddress="198.51.100.55", Status="0xc000006a"),
+            ("os · ps", 20, "ws01.example", f"powershell output: {tgs_blob}", "E2"),
+        ])
+        priv_f = rules(res, "privileged_sid")
+        self.assertEqual(len(priv_f), 1)
+        self.assertEqual(priv_f[0]["severity"], "high")
+        self.assertEqual(priv_f[0]["attack_id"], "T1078.002")
+        self.assertTrue(any("RID 500" in x for x in priv_f[0]["priv_rids"]))
+        hash_f = rules(res, "hash_dump")
+        self.assertEqual(len(hash_f), 1)
+        self.assertEqual(hash_f[0]["severity"], "high")
+        self.assertIn("T1558.003", hash_f[0]["attack_id"])
+        self.assertNotIn("deadbeefcafebabe", str(hash_f[0]))
 
 
 if __name__ == "__main__":

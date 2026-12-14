@@ -54,7 +54,7 @@ PHASE = {p[0]: p for p in PHASES}
 ORDER = {p[0]: i for i, p in enumerate(PHASES)}
 RULE_PHASE = {"web.sqli": "access", "web.traversal": "access", "web.xss": "access", "web.injection": "access",
               "web.cmd": "execution", "exec.download": "execution", "web.shell": "persistence", "leak.secret": "credentials",
-              "leak.key": "credentials", "leak.tool": "exfil", "timeline.volume": "follow",    # a byte spike is not data taken out
+              "leak.key": "credentials", "leak.kerb_hash": "credentials", "leak.tool": "exfil", "timeline.volume": "follow",    # a byte spike is not data taken out
               "timeline.new": "follow", "timeline.spike": "follow", "timeline.back": "follow", "timeline.busy": "follow",
               "timeline.offhours": "follow", "timeline.http": "follow", "timeline.secret": "follow",
               "timeline.size": "follow",
@@ -76,10 +76,11 @@ RULE_PHASE = {"web.sqli": "access", "web.traversal": "access", "web.xss": "acces
 ENTRY = ("probing", "valid", "access", "execution", "persistence")
 # the report's format: raised when a release changes what the report says, so opening an investigation writes its
 # report again once (L6); not the app version, so an unrelated update rewrites nothing
-REPORT_VERSION = 46                       # Release 18.35: Kerberos & Windows Auth deep analysis (4768/4769/4770/4771/4648/4624)
+REPORT_VERSION = 47                       # Release 18.36: Privileged SID/RID decoding, ATT&CK T1558 tags, and $krb5tgs$/$krb5asrep$ hash detection & masking
 SEV_ORDER = {"high": 0, "medium": 1, "low": 2}
 
 _KEY = re.compile(r"(-----BEGIN [A-Z ]*PRIVATE KEY-{0,5})(.*?)(-----END [A-Z ]*PRIVATE KEY-----|$)", re.S)
+_KRB5_HASH = re.compile(r"(\$krb5(?:tgs|asrep)\$\d+\$)([^\s\"'<>|;]{16,})", re.I)
 _SECRET = re.compile(r"(?i)((?:\b|(?<=\\[rnt]))(?:[a-z0-9]+[_-]){0,3}(?:password|passwd|pass|pwd|secret|token|api[_-]?key|access[_-]?key"
                      r"|auth[_-]?token|client[_-]?secret|authorization)[\"']?\s*[=:]\s*[\"']?"
                      r"(?:(?:basic|bearer|digest|negotiate|ntlm|token|apikey|api[_-]?key|oauth|hawk|kerberos|wsse|[a-z]{2,6}4-[a-z0-9-]+|hmac-?sha-?\d+|scram-?sha-?\d+(?:-plus)?|dpop|vapid|hoba|mutual)\s+)?)((?:(?!\\+(?:[rnt]|[\"']|u00(?:26|22|27|20|3[ce]|0[ad]|09)))[^\s\"'&,;|])+)")
@@ -104,6 +105,7 @@ def mask(text):
     text = pivot_graph.RE_USEROPT.sub(lambda m: m.group(1) + "****", text)
     text = pivot_graph.redact(text)
     text = _KEY.sub(lambda m: f"{m.group(1)} [key material removed] {m.group(3)}".rstrip(), text)
+    text = _KRB5_HASH.sub(lambda m: f"{m.group(1)}[ticket hash removed]", text)
     text = _AUTHZ.sub(lambda m: m.group(1) + "****", text)
     text = _SECRET.sub(lambda m: m.group(1) + "****", text)
     text = _SCHEME.sub(lambda m: m.group(1) + "****", text)

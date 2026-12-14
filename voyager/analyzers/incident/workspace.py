@@ -1981,7 +1981,7 @@ _ACTIVE_ATTACK_RULES = frozenset({
     "web.cmd", "web.shell", "web.sqli", "web.traversal", "web.injection",
     "unix.revshell", "unix.tmpexec", "win.webshell", "win.account", "win.group",
     "win.task", "win.service", "win.rc4", "win.kerb.asrep", "win.kerb.delegation",
-    "win.kerb.ntlmv1", "leak.tool", "ocsf.finding",
+    "win.kerb.ntlmv1", "leak.kerb_hash", "leak.tool", "ocsf.finding",
     "ps.encoded", "ps.cradle", "ps.evasion", "ps.creds", "ps.lateral", "ps.persistence",
     "net.access", "net.execution",
 })
