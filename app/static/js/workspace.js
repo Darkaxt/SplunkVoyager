@@ -507,6 +507,7 @@
     evFilter: { q: "", sev: "all" },
     httpFilter: { q: "", stage: "all", cat: "all" },
     psFilter: { q: "", sev: "all", mode: "all" },
+    kerbFilter: { q: "", sev: "all" },
     credFilter: { q: "", mode: "all" },
     entSubTab: "indicators",
     logonFilter: "",
@@ -3647,15 +3648,27 @@
     const httpItems = (snap.http_analysis || {}).items || [];
     const httpCnt = ((snap.http_analysis || {}).stats || {}).matched_payloads || httpItems.length || 0;
     const hasHttp = httpCnt > 0 || httpItems.length > 0;
-    const winSt = (snap.windows_analysis || {}).stats || {};
-    const kerbSt = (snap.kerberos_analysis || {}).stats || {};
-    const kerbCnt = (kerbSt.findings_high || 0) + (kerbSt.findings_medium || 0) + (kerbSt.kerberos_ticket_events ? 1 : 0);
-    const psCnt = (winSt.ps_groups || 0) + (kerbSt.findings_high || 0) + (kerbSt.findings_medium || 0);
-    const hasWinOrKerb = (winSt.ps_groups || 0) > 0 || (winSt.logon_sessions_joined || 0) > 0 ||
-      (winSt.applocker_blocked || 0) > 0 || (kerbSt.total_auth_events || 0) > 0 ||
-      (kerbSt.findings_high || 0) > 0 || (kerbSt.findings_medium || 0) > 0;
-    const psAlert = (winSt.ps_high || 0) > 0 || (winSt.decoded_payloads || 0) > 0 || (winSt.applocker_blocked || 0) > 0 ||
-      (kerbSt.findings_high || 0) > 0 || (kerbSt.rc4_tickets || 0) > 0;
+    const winAn = snap.windows_analysis || {};
+    const winSt = winAn.stats || {};
+    const psGroups = winAn.powershell_groups || [];
+    const psChains = winAn.logon_chains || [];
+    const psAppLocker = winAn.applocker || [];
+    const psCnt = (winSt.ps_groups || psGroups.length || 0) ||
+      ((winSt.logon_sessions_joined || psChains.length || 0) + (winSt.applocker_blocked || psAppLocker.length || 0));
+    const hasPs = psCnt > 0 || psGroups.length > 0 || psChains.length > 0 || psAppLocker.length > 0;
+    const psAlert = (winSt.ps_high || 0) > 0 || (winSt.decoded_payloads || 0) > 0 || (winSt.applocker_blocked || 0) > 0;
+
+    const ka = snap.kerberos_analysis || {};
+    const kerbSt = ka.stats || {};
+    const kerbFindings = ka.findings || [];
+    const kerbFindCnt = (kerbSt.findings_high || 0) + (kerbSt.findings_medium || 0) +
+      kerbFindings.filter((f) => String(f.severity || "").toLowerCase() === "low").length;
+    const hasKerb = Boolean((kerbSt.total_auth_events || 0) > 0 || kerbFindings.length ||
+      (ka.spn_targets && ka.spn_targets.length) || (ka.explicit_targets && ka.explicit_targets.length) ||
+      (ka.kerb_failures && ka.kerb_failures.length));
+    const kerbCnt = kerbFindCnt || (kerbSt.kerberos_ticket_events || kerbSt.total_auth_events || 0);
+    const kerbAlert = (kerbSt.findings_high || 0) > 0 || (kerbSt.rc4_tickets || 0) > 0;
+
     const credCnt = (S.creds || []).length;
     const clearCredCnt = (S.creds || []).filter((c) => c.verdict === "in clear" || c.verdict === "clear").length;
     const entCnt = (snap.indicators || []).length + ((snap.logons || {}).rows || []).length;
@@ -3675,10 +3688,12 @@
     setTab("chain", "Attack Chain", sigEps, sigEps > 0);
     setTab("events", "Key Events", evCnt, false);
     setTab("http", "HTTP & Network", httpCnt, httpCnt > 0, hasHttp);
-    setTab("powershell", "Win · PS & Kerberos", psCnt || (kerbCnt > 0 ? kerbCnt : (kerbSt.total_auth_events ? 1 : 0)), psAlert, hasWinOrKerb);
+    setTab("powershell", "PowerShell & Win", psCnt, psAlert, hasPs);
+    setTab("kerberos", "Kerberos & Auth", kerbCnt, kerbAlert, hasKerb);
     setTab("creds", "Credentials", credCnt, clearCredCnt > 0);
     setTab("entities", "Entities", entCnt, false);
-    if ((!hasHttp && S.activeTab === "http") || (!hasWinOrKerb && S.activeTab === "powershell")) {
+    if ((!hasHttp && S.activeTab === "http") || (!hasPs && S.activeTab === "powershell") ||
+        (!hasKerb && S.activeTab === "kerberos")) {
       switchTab("timeline");
     }
   }
@@ -3691,6 +3706,7 @@
     else if (S.activeTab === "events") renderKeyEvents(host);
     else if (S.activeTab === "http") renderHttpTab(host);
     else if (S.activeTab === "powershell") renderPowershellTab(host);
+    else if (S.activeTab === "kerberos") renderKerberosTab(host);
     else if (S.activeTab === "creds") renderCredsTab(host);
     else if (S.activeTab === "entities") renderEntitiesTab(host);
   }
@@ -4272,17 +4288,12 @@
       return true;
     });
 
-    const ka = S.snap.kerberos_analysis || { stats: {}, blind_spots: [], findings: [], encryption_breakdown: [], spn_targets: [], explicit_targets: [], kerb_failures: [], auth_packages: [], logon_types: [], account_summary: [] };
-    const hasKerb = Boolean((ka.stats && ka.stats.total_auth_events) || (ka.findings && ka.findings.length) ||
-      (ka.spn_targets && ka.spn_targets.length) || (ka.explicit_targets && ka.explicit_targets.length) ||
-      (ka.kerb_failures && ka.kerb_failures.length));
-
-    if (!filtered.length && !chains.length && !alRows.length && !hasKerb) {
+    if (!filtered.length && !chains.length && !alRows.length) {
       host.appendChild(el("div", {
         class: "dk-empty",
         text: groups.length
           ? "No PowerShell payloads match the active filter."
-          : "No PowerShell executions, Kerberos/Windows auth telemetry, correlated logon chains, or AppLocker script records found in this investigation.",
+          : "No PowerShell executions, correlated logon chains, or AppLocker script records found in this investigation.",
       }));
       return;
     }
@@ -4404,15 +4415,49 @@
       atbl.appendChild(atbody);
       host.appendChild(atbl);
     }
-
-    if (hasKerb) {
-      renderKerberosSection(host, ka, q);
-    }
   }
 
-  function renderKerberosSection(host, ka, q) {
+  function renderKerberosTab(host) {
+    const ka = S.snap.kerberos_analysis || {
+      stats: {}, blind_spots: [], findings: [], encryption_breakdown: [],
+      spn_targets: [], explicit_targets: [], kerb_failures: [],
+      auth_packages: [], logon_types: [], account_summary: [],
+    };
+    const hasKerb = Boolean((ka.stats && ka.stats.total_auth_events) || (ka.findings && ka.findings.length) ||
+      (ka.spn_targets && ka.spn_targets.length) || (ka.explicit_targets && ka.explicit_targets.length) ||
+      (ka.kerb_failures && ka.kerb_failures.length));
+
+    const tb = el("div", { class: "dk-toolbar" },
+      el("input", {
+        type: "search", placeholder: "Filter Kerberos accounts, SPNs, hosts, source IPs, rules…",
+        value: S.kerbFilter.q,
+        oninput: (ev) => { S.kerbFilter.q = ev.target.value; renderDock(); },
+      }));
+    const allFindings = ka.findings || [];
+    for (const sv of ["all", "high", "medium", "low"]) {
+      const cnt = sv === "all" ? allFindings.length : allFindings.filter((f) => String(f.severity || "medium").toLowerCase() === sv).length;
+      if (sv !== "all" && cnt === 0) continue;
+      tb.appendChild(el("button", {
+        class: "dk-pill" + (S.kerbFilter.sev === sv ? " on" : ""),
+        text: (sv === "all" ? "All findings" : sv.toUpperCase()) + " (" + cnt + ")",
+        onclick: () => { S.kerbFilter.sev = sv; renderDock(); },
+      }));
+    }
+    host.appendChild(tb);
+
+    if (!hasKerb) {
+      host.appendChild(el("div", {
+        class: "dk-empty",
+        text: "No Kerberos or Windows authentication telemetry found in this investigation.",
+      }));
+      return;
+    }
+    renderKerberosSection(host, ka, S.kerbFilter.q.trim().toLowerCase(), S.kerbFilter.sev);
+  }
+
+  function renderKerberosSection(host, ka, q, sevFilter = "all") {
     const kst = ka.stats || {};
-    const wrap = el("div", { id: "ws-kerb-section", style: { marginTop: "18px", paddingTop: "12px", borderTop: "1px solid var(--b)" } });
+    const wrap = el("div", { id: "ws-kerb-section" });
     wrap.appendChild(el("h4", { class: "dk-subhead", text: "Kerberos & Windows Authentication Deep Analysis" }));
     const summaryLine = "Analyzed " + fmtNum(kst.total_auth_events || 0) + " Windows auth events · " +
       "TGT (4768): " + fmtNum(kst.tgt_requests || 0) + " · " +
@@ -4438,9 +4483,10 @@
     const matchQ = (parts) => !q || parts.filter(Boolean).join(" ").toLowerCase().includes(q);
 
     // 1. Kerberos & Auth Attack Findings
-    const findings = (ka.findings || []).filter((f) => matchQ([
-      f.rule, f.title, f.summary, ...(f.accounts || []), ...(f.hosts || []), ...(f.src_ips || []), ...(f.services || []),
-    ]));
+    const findings = (ka.findings || []).filter((f) => (
+      (sevFilter === "all" || String(f.severity || "medium").toLowerCase() === sevFilter) &&
+      matchQ([f.rule, f.title, f.summary, ...(f.accounts || []), ...(f.hosts || []), ...(f.src_ips || []), ...(f.services || [])])
+    ));
     if (findings.length) {
       wrap.appendChild(el("h5", { class: "dk-subhead", text: "Kerberos & Auth Findings (" + findings.length + ")" }));
       const ftbl = el("table", { class: "dk-table" },
@@ -5218,10 +5264,9 @@
               text: "Kerberos analysis →",
               onclick: (ev) => {
                 ev.stopPropagation();
-                S.psFilter.q = String(p.account || "");
-                setActiveTab("powershell");
-                const sec = $("#ws-kerb-section");
-                if (sec) sec.scrollIntoView({ behavior: "smooth", block: "start" });
+                S.kerbFilter.q = String(p.account || "");
+                S.kerbFilter.sev = "all";
+                switchTab("kerberos");
               },
             }));
           }

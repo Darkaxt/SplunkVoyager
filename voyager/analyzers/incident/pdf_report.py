@@ -2760,15 +2760,15 @@ def render_pdf_report(title, snap, creds=None, marked=None, slug="", report_vers
          f"{n_pw} password(s) · {n_tok} token(s)"),
     ]
     if sec_logons:
-        toc.append(("5", "sec-logons", "Suspicious Logon & Compromised Account Activity",
+        toc.append((str(len(toc) + 1), "sec-logons", "Suspicious Logon & Compromised Account Activity",
                     "Consolidated per-account logon targets, cross-log actions checked, client programs, and hourly rates.",
                     f"{n_accts} account(s)"))
     if sec_events:
-        toc.append(("6", "sec-events", "Key Interpreted Events",
+        toc.append((str(len(toc) + 1), "sec-events", "Key Interpreted Events",
                     "Chronological human-readable events with full executed commands (arguments intact) and raw records.",
                     f"{n_events:,} event(s)"))
     if sec_http:
-        toc.append(("7", "sec-http", "HTTP & Network Payload Analysis",
+        toc.append((str(len(toc) + 1), "sec-http", "HTTP & Network Payload Analysis",
                     "Attack-stage classification and matched web/network payloads across targeted sites.",
                     f"{n_http} match(es)"))
     if sec_ps:
