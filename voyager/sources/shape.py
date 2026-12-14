@@ -168,7 +168,7 @@ def detect_format(raw: str) -> str:
         return "syslog"
     if "=" in s and len(_KV.findall(s)) >= 2:
         return "kv"
-    if s.count(",") >= 3 and s.count(",") >= s.count(" "):
+    if s.count(",") >= 3 and s.count(",") >= s.count(" ") and s.count(",") >= s.count("|"):
         return "csv"
     return "text"
 

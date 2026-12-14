@@ -10,12 +10,15 @@ from voyager.families.base import SKIP, Family, clean, unwrap
 
 _LEVEL = "TRACE|DEBUG|INFO|INFORMATION|NOTICE|WARN|WARNING|ERROR|SEVERE|FATAL|CRITICAL|VERBOSE"
 _SHORT = {"VRB": "VERBOSE", "DBG": "DEBUG", "INF": "INFO", "WRN": "WARNING", "ERR": "ERROR", "FTL": "FATAL",
-          "INFORMATION": "INFO"}
+          "INFORMATION": "INFO", "FINE": "DEBUG", "FINER": "TRACE", "FINEST": "TRACE", "CONFIG": "INFO"}
+_JUL = "FINE|FINER|FINEST|CONFIG"
 _LEVELS = frozenset(_LEVEL.split("|")) | _SHORT.keys()
 # OCSF severity_id as a log level (1 Informational ... 6 Fatal; 0 Unknown and 99 Other are none)
 _OCSF_SEVERITY = {"1": "INFO", "2": "NOTICE", "3": "WARNING", "4": "ERROR", "5": "CRITICAL", "6": "FATAL"}
 _BRACKET_LEVEL = rf"\[[ \t]*(?P<level>{_LEVEL}|VRB|DBG|INF|WRN|ERR|FTL)[ \t]*\]"
-_TIME = r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d{1,9})?(?:Z| ?[+-]\d{2}:?\d{2})?(?:,\d{1,9})?"
+_DATE = r"(?:\d{4}[-/.]\d{2}[-/.]\d{2}|\d{2}[-/.]\d{2}[-/.]\d{4}|\d{2}-[A-Za-z]{3}-\d{4})"
+_CLOCK = r"\d{2}:\d{2}:\d{2}(?:[.,]\d{1,9})?(?:Z| ?[+-]\d{2}:?\d{2})?(?:,\d{1,9})?"
+_TIME = rf"{_DATE}(?:[T ]|;[ \t]+){_CLOCK}"
 _TIMESTAMP = re.compile(rf"^(?P<time>{_TIME})[ \t]+")
 _COMPONENT = r"[\w.$+/-]{1,160}"
 _PYTHON = re.compile(rf"^(?P<level>{_LEVEL}):(?P<component>{_COMPONENT}):[ \t]*")
@@ -23,6 +26,8 @@ _PYTHON_TIMED = re.compile(rf"^-[ \t]+(?P<component>{_COMPONENT})[ \t]+-[ \t]+(?
 _COMPONENT_FIRST = re.compile(rf"^:?[ \t]*(?P<component>{_COMPONENT}):[ \t]+{_BRACKET_LEVEL}[ \t]*:?[ \t]*")
 _BRACKET_ONLY = re.compile(rf"^{_BRACKET_LEVEL}[ \t]+")
 _LEVEL_FIRST = re.compile(rf"^(?P<level>{_LEVEL})[ \t]+")
+# Java java.util.logging (JUL/JULI) uppercase levels after a timestamp, followed by [thread] or dotted logger.
+_JUL_FIRST = re.compile(rf"^(?P<level>{_JUL})[ \t]+(?=\[|[A-Za-z_$][\w$]*\.)")
 # After a time only: | LEVEL | thread | logger | [context |] message; level prog[pid]; thread LEVEL (a thread
 # name holds a digit or punctuation, so a plain word before a level stays message text).
 _PIPES = re.compile(rf"^\|[ \t]*(?P<level>{_LEVEL})[ \t]*\|[ \t]*(?P<thread>[^|\r\n]{{0,200}}?)[ \t]*\|"
@@ -41,7 +46,7 @@ _LETTER = re.compile(rf"^[DIWEFAU], \[(?P<time>{_TIME})[ \t]+#(?P<thread>\d{{1,1
                      rf"(?P<level>{_LEVEL})[ \t]+--[ \t]+(?P<component>[^:\r\n]{{0,80}}):[ \t]*")
 _READERS = (_PYTHON, _BRACKET_ONLY, _LEVEL_FIRST, _PYTHON_TIMED, _COMPONENT_FIRST, _PROC_LEVEL, _BRACKET_TIME,
             _LETTER)
-_STAMPED = _READERS + (_PIPES, _THREAD_LEVEL)
+_STAMPED = _READERS + (_JUL_FIRST, _PIPES, _THREAD_LEVEL)
 _CONTEXT = re.compile(r"^\[(?P<thread>[^\[\]\r\n]{0,200})\][ \t]+")
 _QUEUE = re.compile(r"^\[\[(?P<thread>[^\]\r\n]{1,300})\]\][ \t]+")
 # An application server's [[STATE] thread name]: the thread is the name after its state.
@@ -106,7 +111,7 @@ def _header(line):
         queue = _QUEUE.match(prefix) or _STATE_QUEUE.match(prefix)
         if queue:
             prefix = prefix[queue.end():]
-        if not (queue or context) or not (m := _LEVEL_FIRST.match(prefix) or _BRACKET_ONLY.match(prefix)):
+        if not (queue or context) or not (m := _LEVEL_FIRST.match(prefix) or _BRACKET_ONLY.match(prefix) or _JUL_FIRST.match(prefix)):
             return {}
         out.update(m.groupdict())
         out["thread"] = next((v for v in context if v and "@" not in v), queue["thread"] if queue else "")
@@ -127,7 +132,7 @@ def _header(line):
             if m:
                 out["thread"] = m["thread"]
                 rest = rest[m.end():]
-    if "component" not in out and (logger := _LOGGER.match(rest)):
+    if "component" not in out and (logger := _LOGGER.match(rest) or _DOTTED.match(rest)):
         out["component"] = logger["component"]
         rest = rest[logger.end():]
     if stamp and "\t" in line and "thread" not in out:
@@ -151,12 +156,13 @@ def _header(line):
 class App(Family):
     name = "app"
     signature = (
-        '(?i)(?:^|[\\s|\\[<,:])(?:TRACE|DEBUG|INFO|INFORMATION|NOTICE|WARN|WARNING|ERROR|SEVERE|FATAL|CRITICAL|VERBOSE)(?:[\\s|\\]>:,]|$)',
+        '(?i)(?:^|[\\s|\\[\\]<,:])(?:TRACE|DEBUG|INFO|INFORMATION|NOTICE|WARN|WARNING|ERROR|SEVERE|FATAL|CRITICAL|VERBOSE)(?:[\\s|\\]>:,]|$)',
         '\\[(?:VRB|DBG|INF|WRN|ERR|FTL)\\]',
+        '\\b(?:FINE|FINER|FINEST|CONFIG)\\b\\s+\\[',
         '\\b(?:Db|In|No|Wa|Er|Cr|Al|Em)\\(\\d+\\)',
         '(?i)[\\"\'](?:level|@l|severity|log\\.level)[\\"\']\\s*:',
         '[\\"\']class_uid[\\"\']\\s*:\\s*\\d.*[\\"\']operation[\\"\']\\s*:|[\\"\']operation[\\"\']\\s*:.*[\\"\']class_uid[\\"\']\\s*:\\s*\\d',
-        '\\bACTION\\s*:\\s*\\[\\d+\\]|\\bACTION_NAME=',
+        '\\bACTION\\s*:\\s*\\[\\d+\\]|\\bACTION_NAME=|\\bOPERATION_TYPE=\\"',
         '[\\"\']type[\\"\']\\s*:\\s*[\\"\'](?:request|response)[\\"\']',
         '\\t(?:Medium|High|Unexpected|Monitorable|Verbose|VerboseEx|Critical)\\s*\\t',
         '\\btablename=\\"[^\\"]+\\".*\\bfieldname=\\"|\\bfieldname=\\"[^\\"]+\\".*\\btablename=\\"',
@@ -164,7 +170,7 @@ class App(Family):
         '(?i)\\w*(?:event|operation|action|category)(?:_?type|_?name)?\\"\\s*:\\s*\\"[A-Za-z][\\w.-]*\\".*\\"\\w*(?:client|remote|source|src)\\w*\\"\\s*:\\s*\\"[0-9a-f:]',
         '(?i)\\"\\w*(?:client|remote|source|src)\\w*\\"\\s*:\\s*\\"[0-9a-f:].*\\w*(?:event|operation|action|category)(?:_?type|_?name)?\\"\\s*:\\s*\\"[A-Za-z]',
     )
-    version = 6                 # 5: findings in the OCSF schema; 6: logback-style key names
+    version = 7                 # 6: logback-style keys; 7: non-ISO dates, JUL levels, GraphQL/JSON & semicolon/operation audits
     fields = ("time", "level", "thread", "component", "message", "user", "client_ip", "url", "session", "error",
               "action", "object")
     aliases = {
@@ -172,10 +178,11 @@ class App(Family):
         "level": ("level", "levelname", "severity", "log.level", "@l", "msg@level", "event@level"),
         "thread": ("thread", "thread_id", "threadid", "thread_name", "threadname", "msg@pid", "event@thread"),
         "component": ("logger", "logger_name", "loggername", "component", "sourcecontext", "log.logger",
-                      "event@logger"),
-        "message": ("message", "msg", "@m", "renderedmessage", "formattedmessage", "msg.txt"),
+                      "event@logger", "caller_id", "meta.caller_id"),
+        "message": ("message", "msg", "@m", "renderedmessage", "formattedmessage", "msg.txt",
+                    "operation_name", "query_string"),
         "user": ("user", "username", "user_name", "user.name", "useridentifier", "mdc.useridentifier"),
-        "client_ip": ("ip", "client_ip", "clientip", "client.ip", "remote_addr", "remote_address"),
+        "client_ip": ("ip", "client_ip", "clientip", "client.ip", "remote_addr", "remote_address", "remote_ip"),
         "url": ("url", "url.original", "request_uri"),
         "session": ("session", "session_id", "sessionid", "session.id"),
         "error": ("exception", "exception.type", "error", "error.type", "@x"),
@@ -197,6 +204,9 @@ class App(Family):
             if fmt == "kv" and 'ACTION_NAME="' in raw and (trail := _audit_trail(raw)):
                 yield from trail
                 return
+            if fmt == "kv" and 'OPERATION_TYPE="' in raw and (op := _op_audit(raw)):
+                yield from op
+                return
             if fmt == "kv" and 'tablename="' in raw and 'fieldname="' in raw and (change := _record_change(raw)):
                 yield from change
                 return
@@ -207,8 +217,13 @@ class App(Family):
             if first.count("\t") >= 7 and (trace := _trace(first)):
                 yield from trace
                 return
-            for k, v in _header(first).items():
-                yield "log header", k, v
+            hdr = _header(first)
+            if hdr:
+                for k, v in hdr.items():
+                    yield "log header", k, v
+                return
+            if first.count(";") >= 2 and (semi := _semi_audit(first)):
+                yield from semi
 
     def parse(self, raw, fmt, pairs):
         f, src, unmapped = super().parse(raw, fmt, pairs)
@@ -217,7 +232,9 @@ class App(Family):
             src.pop("level", None)
             payload, pfmt, _, _ = unwrap(raw, fmt, pairs)
             # The record's own reading, never a key inside its request or response data or a "/" user column.
-            own = _json_audit(payload) if pfmt == "json" else _audit_trail(payload) if pfmt == "kv" else ()
+            own = (_json_audit(payload) if pfmt == "json"
+                   else (_audit_trail(payload) or _op_audit(payload)) if pfmt == "kv"
+                   else ())
             for _, k, v in own:
                 f[k], src[k] = v, "text: audit record"
             for k in ("user", "client_ip") if pfmt == "json" else ():   # who and from where: the record's reading
@@ -321,6 +338,53 @@ def _audit_trail(raw):
         ("time", cols.get("PRECISE_TIMESTAMP", "")), ("action", action), ("user", user),
         ("client_ip", host[1] if host else ""), ("session", cols.get("SESSIONID", "")),
         ("error", f"status {code}" if code not in ("", "0") else "")) if v)
+
+
+_OP_PAIR = re.compile(r'\b(OPERATION_TYPE|OPERATION_USER|OPERATION_TIMESTAMP|TABLE_ALIAS|TABLE_NAME|RECORD_KEY)="([^"]*)"')
+_SEMI_AUDIT_RE = re.compile(
+    rf"^(?P<time>{_TIME})[ \t]+"
+    r"(?:(?P<client_ip>(?:\d{1,3}\.){3}\d{1,3}|[0-9a-fA-F:]{3,39})[ \t]+)?"
+    r"(?:(?P<url>/\S+)[ \t]+)?"
+    r"(?P<user>[^\s;\[\]]{1,80})[ \t]+"
+    r"(?P<component>[^;\r\n]{1,80});(?P<action>[^;\r\n]{1,80});(?P<message>.*)$"
+)
+
+
+@lru_cache(maxsize=8)
+def _op_audit(raw):
+    """Generic key="value" table-operation audit record (OPERATION_TYPE, OPERATION_USER, TABLE_ALIAS/TABLE_NAME)."""
+    cols = {}
+    for k, v in _OP_PAIR.findall(raw):
+        cols.setdefault(k, v.strip())
+    action, user = cols.get("OPERATION_TYPE", ""), cols.get("OPERATION_USER", "")
+    if not (action and user):
+        return ()
+    tbl = cols.get("TABLE_ALIAS") or cols.get("TABLE_NAME") or ""
+    rkey = cols.get("RECORD_KEY") or ""
+    obj = f"{tbl}:{rkey}" if (tbl and rkey) else (tbl or rkey)
+    return tuple(("audit record", k, v) for k, v in (
+        ("time", cols.get("OPERATION_TIMESTAMP", "")), ("action", action), ("user", user), ("object", obj)) if v)
+
+
+def _semi_audit(line):
+    """Timestamped semicolon-delimited application audit row: `<time> [ip] [/path] <user> <component>;<action>;<msg>`."""
+    m = _SEMI_AUDIT_RE.match(line)
+    if not m:
+        return ()
+    g = m.groupdict()
+    ip = g.get("client_ip") or ""
+    if ip:
+        try:
+            ip_address(ip)
+        except ValueError:
+            return ()
+    user = (g.get("user") or "").strip()
+    if not user or user.lower() in SKIP or user.upper() in _LEVELS:
+        return ()
+    return tuple(("audit record", k, v) for k, v in (
+        ("time", g["time"]), ("client_ip", ip), ("url", g.get("url") or ""), ("user", user),
+        ("component", (g.get("component") or "").strip()), ("action", (g.get("action") or "").strip()),
+        ("message", (g.get("message") or "").strip())) if v)
 
 
 _CHANGE_PAIR = re.compile(r'(?<![\w.])(tablename|fieldname|user)="([^"]*)"')

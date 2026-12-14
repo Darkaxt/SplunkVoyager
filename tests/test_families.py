@@ -353,5 +353,116 @@ class CoverageTest(unittest.TestCase):
         self.assertEqual((s["events"], s["parsed"]), (1, 0))
 
 
+class ParserBacklogShapesTest(unittest.TestCase):
+    """Release 18.37: generic family parser coverage for structured JSON app/GraphQL logs, non-ISO/semicolon
+    timestamps, Java JULI levels, semicolon audit rows, pipe-delimited HTTP lines with commas, bracketed-pid
+    syslog levels, bare OpenSSH sshd lines, JSON Sendmail/MTA records, KV table-operation audits, and Linux
+    kernel martian-packet drops. Strictly invented RFC 5737 / RFC 2606 fixtures."""
+
+    def test_structured_graphql_json_app_log(self):
+        raw = json.dumps({
+            "severity": "INFO", "time": "2026-12-14T10:15:22.123Z", "correlation_id": "a" * 32,
+            "meta.caller_id": "GraphqlController#execute", "meta.remote_ip": "198.51.100.14",
+            "meta.user": "alice", "operation_name": "getProject", "query_string": "query { project { id } }",
+        })
+        fam, got = families.read({"_raw": raw})
+        self.assertEqual(fam.name, "app")
+        self.assertEqual(got["level"], "INFO")
+        self.assertEqual(got["component"], "GraphqlController#execute")
+        self.assertEqual(got["client_ip"], "198.51.100.14")
+        self.assertEqual(got["user"], "alice")
+
+    def test_semicolon_date_time_and_state_queue_app_log(self):
+        raw = ("14-12-2026; 10:15:22.123 [[ACTIVE] WorkerThread: '1' for queue: 'app.kernel.Default (auto)'] "
+               "ERROR com.example.UploadSvc SYSTEM_EVENT upload failed")
+        fam, got = families.read({"_raw": raw})
+        self.assertEqual(fam.name, "app")
+        self.assertEqual(got["level"], "ERROR")
+        self.assertEqual(got["component"], "com.example.UploadSvc")
+
+    def test_semicolon_delimited_app_audit_rows(self):
+        r1 = "2026-12-14 10:15:22,123 192.0.2.10 /portal/login alice Auth;Login;[Security Event]"
+        r2 = "2026-12-14 10:15:22,123   alice System;Upload;Description: report,Created By: alice,Filename: r.pdf"
+        for raw in (r1, r2):
+            fam, got = families.read({"_raw": raw})
+            self.assertEqual(fam.name, "app", raw)
+            self.assertEqual(got["user"], "alice")
+            self.assertTrue(got.get("action"))
+
+    def test_pipe_delimited_http_access_with_commas(self):
+        raw = ("Dec 14 10:15:22 192.0.2.1 1 2026-12-14T10:15:22Z host01.example WEB 12345 - - "
+               "2026-12-14 10:15:22,123|198.51.100.22|GET|/api/v1/items|role_a,role_b,role_c|12345|200")
+        fam, got = families.read({"_raw": raw})
+        self.assertEqual(fam.name, "http")
+        self.assertEqual((got["method"], got["uri"], got["client_ip"], got["status"]),
+                         ("GET", "/api/v1/items", "198.51.100.22", "200"))
+
+    def test_syslog_bracket_pid_adjacent_level(self):
+        raw = "Dec 14 10:15:22 proxy01.example worker[4321]INFO     current proxy transaction: req-100"
+        fam, got = families.read({"_raw": raw})
+        self.assertEqual(fam.name, "app")
+        self.assertEqual(got["level"], "INFO")
+        self.assertIn("current proxy transaction", got["message"])
+
+    def test_bare_openssh_lines_recognised_as_unix(self):
+        samples = [
+            'Connection from 198.51.100.30 port 51234 on 192.0.2.5 port 22 rdomain ""',
+            "Disconnected from user alice 198.51.100.30 port 51234",
+            "Received disconnect from 198.51.100.30 port 51234:11: disconnected by user",
+            "Connection closed by 198.51.100.30 port 51234",
+            "Close session: user alice from 198.51.100.30 port 51234 id 0",
+            "User alice is on pid 4321",
+        ]
+        for raw in samples:
+            with self.subTest(raw=raw):
+                fam, got = families.read({"_raw": raw})
+                self.assertEqual(fam.name, "unix")
+                self.assertEqual(got["program"], "sshd")
+
+    def test_json_sendmail_mta_records_recognised_as_mail(self):
+        deliv = json.dumps({
+            "ts": "2026-12-14T10:15:22Z", "id": "m1",
+            "sm": {"qid": "q001", "to": ["bob@example.org"], "dsn": "2.0.0", "stat": "Sent", "mailer": "esmtp"},
+        })
+        recv = json.dumps({
+            "ts": "2026-12-14T10:15:20Z", "id": "m2",
+            "sm": {"qid": "q001", "from": "alice@example.com", "msgid": "<msg1@example.com>",
+                   "sizeBytes": 2048, "nrcpts": 1, "proto": "ESMTPS", "daemon": "MTA"},
+        })
+        fam1, g1 = families.read({"_raw": deliv})
+        fam2, g2 = families.read({"_raw": recv})
+        self.assertEqual((fam1.name, g1["event"]), ("mail", "DELIVER"))
+        self.assertEqual((fam2.name, g2["event"]), ("mail", "RECEIVE"))
+
+    def test_kv_table_operation_audit_record_recognised_as_app(self):
+        raw = ('2026-12-14 10:15:22, OPERATION_TIMESTAMP_NEW="2026-12-14T10:15:22Z", '
+               'TABLE_ALIAS="ORDERS", RECORD_KEY="rec-99", OPERATION_TYPE="UPDATE", '
+               'OPERATION_TIMESTAMP="2026-12-14T10:15:20Z", OPERATION_USER="SVC_SYNC"')
+        fam, got = families.read({"_raw": raw})
+        self.assertEqual(fam.name, "app")
+        self.assertEqual((got["action"], got["user"], got["object"]), ("UPDATE", "SVC_SYNC", "ORDERS:rec-99"))
+
+    def test_tomcat_juli_dd_mmm_yyyy_and_fine_levels(self):
+        raw = "14-Dec-2026 10:15:22.123 FINE [http-nio-8080-exec-1] org.example.Container Next value is 42"
+        fam, got = families.read({"_raw": raw})
+        self.assertEqual(fam.name, "app")
+        self.assertEqual((got["level"], got["thread"], got["component"]),
+                         ("DEBUG", "http-nio-8080-exec-1", "org.example.Container"))
+        # Plain prose containing "fine" must NOT false-match app
+        fam_prose, _ = families.read({"_raw": "everything is fine on this host"})
+        self.assertIsNone(fam_prose)
+
+    def test_kernel_martian_packet_and_network_sig_hex_guard(self):
+        import re as _re
+        raw = "IPv4: martian source 192.0.2.10 from 198.51.100.99, on dev eth0"
+        fam, got = families.read({"_raw": raw})
+        self.assertEqual(fam.name, "network")
+        self.assertEqual((got["src_ip"], got["dest_ip"], got["action"]), ("198.51.100.99", "192.0.2.10", "drop"))
+        # Hex correlation ID in source="..." must NOT false-match Network.signature
+        from voyager.families.network import Network
+        bus_raw = 'source="0123456789abcdef0123456789abcdef",state="ready",queue="jobs"'
+        self.assertFalse(any(_re.search(sig, bus_raw) for sig in Network.signature))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -18,8 +18,13 @@ _APP_KEYS = frozenset({"level", "severity", "logger", "log.level"})
 
 _USER = r"([^\s():;]+)"
 _SSH_AUTH = re.compile(rf"^(Accepted|Failed) \S+ for (?:invalid user )?{_USER} from (\S+) port (\d+)", re.I)
-_SSH_SESSION = re.compile(rf"^Starting session: (command|shell|subsystem)(?: '([^'\n]+)')? for {_USER} from (\S+) port (\d+)")
-_SSH_CLOSED = re.compile(rf"^Connection closed by (?:(?:authenticating|invalid) user )?{_USER} (\S+) port (\d+)")
+_SSH_SESSION = re.compile(rf"^Starting session: (command|shell|subsystem)(?: '([^'\n]+)'| ([^\n]+?))? for {_USER} from (\S+) port (\d+)")
+_SSH_CLOSE_SESS = re.compile(rf"^Close session: user {_USER} from (\S+) port (\d+)")
+_SSH_CONN = re.compile(r"^Connection from (\S+) port (\d+) on (\S+) port (\d+)\b")
+_SSH_DISCONN = re.compile(rf"^Disconnected from (?:(?:authenticating|invalid) )?user {_USER} (\S+) port (\d+)")
+_SSH_RECV_DISCONN = re.compile(r"^Received disconnect from (\S+) port (\d+):")
+_SSH_CLOSED = re.compile(rf"^Connection (?:closed|reset) by (?:(?:authenticating|invalid) user )?{_USER} (\S+) port (\d+)")
+_SSH_CLOSED_IP = re.compile(r"^Connection (?:closed|reset) by (\S+) port (\d+)\b")
 _PAM = re.compile(rf"^pam_[\w]+\(([^:\s)]+):[^)]+\): session (opened|closed) for user {_USER}(?:\(uid=(\d+)\))?")
 _PAM_FAILURE = re.compile(r"^pam_[\w]+\(([^:\s)]+):[^)]+\): authentication failure\b")
 _SUDO = re.compile(r"^\s*([^\s:;]+) *:(?:[^;\n]*;)* *COMMAND=([^\n]+)")
@@ -67,10 +72,13 @@ class Unix(Family):
         '\\b(?:sshd|sshd-session|sudo|su|cron|CRON|crond|systemd-logind|sssd\\w*|auditd|hostd|nodeagent)\\[\\d+\\]:',
         '\\b(?:sshd|sudo|su|cron|crond|systemd-logind|sssd\\w*|auditd|hostd|nodeagent):\\s',
         '\\b(?:sshd|sudo|cron|crond|systemd-logind|sssd\\w*|auditd|hostd|nodeagent)\\s+\\d+\\s+-\\s',
+        '\\bpam_\\w+\\([^)]+\\):',
+        '\\b(?:Connection from|Disconnected from (?:(?:authenticating|invalid) )?user|Received disconnect from|Connection (?:closed|reset) by)\\s+\\S+\\s+port\\s+\\d+',
+        '\\b(?:Starting|Close) session:\\s',
         '\\btype=[A-Z][A-Z0-9_]+ +msg=audit\\(',
         '[\\"\']ID[\\"\']\\s*:\\s*[\\"\']\\d+(?:\\.\\d+)?:\\d+[\\"\']',
     )
-    version = 3
+    version = 4
     fields = ("time", "host", "program", "pid", "user", "src_ip", "src_port", "action", "command", "process",
               "audit_type", "uid")
     aliases = {
@@ -153,12 +161,27 @@ class Unix(Family):
             values = zip(("action", "user", "src_ip", "src_port"), m.groups())
         elif m := _SSH_SESSION.match(raw):
             label, program = "sshd", "sshd"
-            kind, command, user, ip, port = m.groups()
+            kind, qcmd, ucmd, user, ip, port = m.groups()
             values = zip(("action", "command", "user", "src_ip", "src_port"),
-                         ("command" if kind == "command" else "opened", command, user, ip, port))
+                         ("command" if kind == "command" else "opened", qcmd or ucmd, user, ip, port))
+        elif m := _SSH_CLOSE_SESS.match(raw):
+            label, program = "sshd", "sshd"
+            values = [("action", "closed"), *zip(("user", "src_ip", "src_port"), m.groups())]
+        elif m := _SSH_CONN.match(raw):
+            label, program = "sshd", "sshd"
+            values = [("action", "opened"), ("src_ip", m[1]), ("src_port", m[2])]
+        elif m := _SSH_DISCONN.match(raw):
+            label, program = "sshd", "sshd"
+            values = [("action", "closed"), *zip(("user", "src_ip", "src_port"), m.groups())]
+        elif m := _SSH_RECV_DISCONN.match(raw):
+            label, program = "sshd", "sshd"
+            values = [("action", "closed"), ("src_ip", m[1]), ("src_port", m[2])]
         elif m := _SSH_CLOSED.match(raw):
             label, program = "sshd", "sshd"
             values = [("action", "closed"), *zip(("user", "src_ip", "src_port"), m.groups())]
+        elif m := _SSH_CLOSED_IP.match(raw):
+            label, program = "sshd", "sshd"
+            values = [("action", "closed"), ("src_ip", m[1]), ("src_port", m[2])]
         elif m := _PAM.match(raw):
             label, program = "PAM", m[1]
             values = zip(("action", "user", "uid"), m.groups()[1:])
@@ -173,7 +196,7 @@ class Unix(Family):
         elif m := _LOGIND.match(raw):
             label, program, values = "logind", "systemd-logind", [("action", "opened"), ("user", m[1])]
         elif m := _USER_PID.match(raw):
-            label, program, values = "host agent", "", [("user", m[1])]
+            label, program, values = "host agent", "sshd", [("user", m[1])]
         else:
             return
         # Supply a program for distinctive bare payloads, but preserve an explicit header.

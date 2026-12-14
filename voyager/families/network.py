@@ -15,6 +15,7 @@ _PORTS = re.compile(rf"\bsrc\s+({_EP})\s+sport\s+(\d{{1,5}})\s+dst\s+({_EP})\s+d
 _FROM = re.compile(rf"\bfrom\s+({_EP})\s+to\s+({_EP})(?=[\s,;)]|$)", re.I)
 _TO = re.compile(rf"\b({_EP})\s+to\s+({_EP})(?=[\s,;)]|$)", re.I)
 _ACL = re.compile(rf"\bIP\s+({_EP})\s+is\s+in(?:\s+\S+){{1,8}}?\s+is\s+(allowed|denied)\b", re.I)
+_MARTIAN = re.compile(rf"\bmartian source ({_EP}) from ({_EP})(?:, on dev (\S+))?", re.I)
 _BYTES = re.compile(r"\((\d+) bytes?\)", re.I)
 # Firewall session records: "session created|closed <reason>:|denied src/port->dst/port ..." (original flow first).
 _SESSION = re.compile(rf"\bsession (created|closed|denied)\b[^\n>]{{0,80}}?\s({_EP})/(\d{{1,5}})->({_EP})/(\d{{1,5}})\b")
@@ -49,15 +50,16 @@ class Network(Family):
     name = "network"
     signature = (
         '(?i)\\bsrc=\\S+\\s+(?:\\S+\\s+){0,3}dst=\\S+',
-        '(?i)[\\"\']?\\b(?:src|source)[_-]?(?:ip|addr|address)?[\\"\']?\\s*[=:]\\s*[\\"\']?[0-9a-f.:\\[\\]]{3,}',
+        '(?i)[\\"\']?\\b(?:src|source)[_-]?(?:ip|addr|address)?[\\"\']?\\s*[=:]\\s*[\\"\']?[0-9a-f]*[.:][0-9a-f.:\\[\\]]{2,}',
         '\\S+\\[\\d{1,5}\\] to \\S+\\[\\d{1,5}\\]',
         '(?i)\\bsession (?:created|closed|denied)\\b',
         '(?i)\\bfrom\\s+[0-9a-f.:\\[\\]]{3,60}\\s+to\\s+[0-9a-f.:\\[\\]]{3,60}',
         '(?i)\\bsrc\\s+\\S+\\s+sport\\s+\\d+',
         '(?i)\\bclient=\\S+,?\\s+local=',
         '(?i)\\bIP\\s+\\S+\\s+is\\s+in\\b',
+        '(?i)\\bmartian source \\S+ from \\S+',
     )
-    version = 2
+    version = 3
     fields = ("src_ip", "dest_ip", "src_port", "dest_port", "protocol", "action", "bytes", "rule", "user",
               "dns_type", "domain", "request_count", "threat_object_type", "risk_score")
     text_labels = frozenset({"connection endpoints", "address policy", "DNS query", "session flow"})
@@ -120,6 +122,15 @@ class Network(Family):
                                      ("action", _ACTIONS[action[0].lower()] if action else "connect"),
                                      ("bytes", size[1] if size else "")):
                     yield "connection endpoints", canon, value
+                return
+        if "martian source " in lower and (m := _MARTIAN.search(raw)):
+            dst, _ = _endpoint(m[1])
+            src, _ = _endpoint(m[2])
+            if src and dst:
+                yield "connection endpoints", "src_ip", src
+                yield "connection endpoints", "dest_ip", dst
+                yield "connection endpoints", "action", "drop"
+                yield "connection endpoints", "rule", "martian"
                 return
         if " is in " in lower and (m := _ACL.search(raw)) and token(m[1]) in _IP:
             yield "address policy", "src_ip", m[1]

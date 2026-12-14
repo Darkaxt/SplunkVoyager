@@ -49,18 +49,44 @@ class Mail(Family):
         r",(?:" + "|".join(sorted(EVENTS)) + r"),",
         r"(?i)[\"']?\b(?:event[-_]id|sender[-_]address|recipient[-_]address|message[-_]id|network[-_]message[-_]id)[\"']?\s*[=:]",
         r",(?:Incoming|Originating|Outgoing|Undefined),",
+        r'"sm"\s*:\s*\{[^}]*"(?:qid|msgid|mailer|dsn)"',
     )
-    version = 1
+    version = 2
     fields = COLUMNS
-    aliases = {c: [n] for c, n in zip(COLUMNS, (
-        "date-time", "client-ip", "client-hostname", "server-ip", "server-hostname", "source-context", "connector-id",
-        "source", "event-id", "internal-message-id", "message-id", "network-message-id", "recipient-address",
-        "recipient-status", "total-bytes", "recipient-count", "related-recipient-address", "reference",
-        "message-subject", "sender-address", "return-path", "message-info", "directionality", "tenant-id",
-        "original-client-ip", "original-server-ip", "custom-data", "transport-traffic-type", "log-id",
-        "schema-version")) if n not in _GENERIC}
+    aliases = {
+        **{c: [n] for c, n in zip(COLUMNS, (
+            "date-time", "client-ip", "client-hostname", "server-ip", "server-hostname", "source-context", "connector-id",
+            "source", "event-id", "internal-message-id", "message-id", "network-message-id", "recipient-address",
+            "recipient-status", "total-bytes", "recipient-count", "related-recipient-address", "reference",
+            "message-subject", "sender-address", "return-path", "message-info", "directionality", "tenant-id",
+            "original-client-ip", "original-server-ip", "custom-data", "transport-traffic-type", "log-id",
+            "schema-version")) if n not in _GENERIC},
+        "time": ["date-time", "ts", "sm.messageTs"],
+        "message_id": ["message-id", "sm.msgid", "sm.qid", "sm.guid"],
+        "internal_id": ["internal-message-id", "sm.qid"],
+        "sender": ["sender-address", "sm.from"],
+        "recipient": ["recipient-address", "sm.to[]", "sm.to"],
+        "recipient_status": ["recipient-status", "sm.stat", "sm.dsn"],
+        "bytes": ["total-bytes", "sm.sizeBytes"],
+        "recipient_count": ["recipient-count", "sm.nrcpts"],
+        "connector": ["connector-id", "sm.mailer", "sm.daemon"],
+    }
     text_labels = frozenset({TRACKING, TRACKING_TAIL})
     envelope_fields: dict = {}               # a tail's start can look like a syslog header: it is subject text
+
+    def parse(self, raw, fmt, pairs):
+        from voyager.families.base import unwrap
+        f, src, unmapped = super().parse(raw, fmt, pairs)
+        if "event" not in f and (src.get("message_id", "").startswith("sm.") or src.get("internal_id") == "sm.qid"):
+            # Structured JSON SMTP/MTA (Sendmail-style sm.*) record: infer event from delivery vs receive fields.
+            pdict = {k: str(v) for k, v in unwrap(raw, fmt, pairs)[2]}
+            dsn = pdict.get("sm.dsn", "").strip()
+            if any(k in pdict for k in ("sm.to[]", "sm.to", "sm.stat", "sm.dsn")):
+                ev = "FAIL" if dsn.startswith("5.") else ("DEFER" if dsn.startswith("4.") else "DELIVER")
+                f["event"], src["event"] = ev, "sm.dsn" if dsn else "sm.stat"
+            elif any(k in pdict for k in ("sm.from", "sm.msgid", "sm.nrcpts", "sm.sizeBytes")):
+                f["event"], src["event"] = "RECEIVE", "sm.from" if "sm.from" in pdict else "sm.qid"
+        return f, src, unmapped
 
     def text_fields(self, raw, fmt):
         s = raw.split("\n", 1)[0]

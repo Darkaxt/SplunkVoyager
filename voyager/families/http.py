@@ -93,7 +93,7 @@ class Http(Family):
         '\\s[A-Z][A-Z_]+/[1-5]\\d\\d\\s+\\d+\\s+(?:GET|POST|PUT|DELETE|HEAD|OPTIONS|PATCH|CONNECT|PROPFIND|TRACE)\\s',
         '(?i)[\\"\']?\\b(?:cs[_-])?(?:http_|request_|request)?method[\\"\']?\\s*[=:]\\s*[\\"\']?(?:GET|POST|PUT|DELETE|HEAD|OPTIONS|PATCH|CONNECT|PROPFIND|TRACE)\\b',
     )
-    version = 3                 # 3: an application's request record (path; params as key/value pairs)
+    version = 4                 # 3: application request record; 4: pipe-delimited access lines containing commas
     fields = ("time", "client_ip", "user", "method", "host", "uri", "query", "status", "bytes_in", "bytes_out",
               "user_agent", "referrer", "action")
     text_labels = frozenset({"IIS fields", "request line", "combined log", "squid native", "tabular access",
@@ -136,9 +136,13 @@ class Http(Family):
         return f, src, unmapped
 
     def text_fields(self, raw, fmt):
-        if fmt not in ("text", "syslog", "kv"):
+        if fmt not in ("text", "syslog", "kv", "csv"):
             return
         s = raw.strip()
+        if fmt == "csv":
+            if s.count("|") >= 5 and (got := _pipe(s.split("|"))):
+                yield from got
+            return
         m = _IIS.match(s)
         if m and m[3] in _METHODS:
             when, _sip, method, stem, query, _port, user, cip, ua, ref, status, sent, received = m.groups()
