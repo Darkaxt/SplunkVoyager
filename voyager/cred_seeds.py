@@ -163,7 +163,12 @@ def masker(values, ed=None):
             # as searched, and as an HTML page or a Markdown table cell writes it
             for g in (f, html.escape(f), html.escape(f, quote=False), f.replace("\\", "\\\\"), f.replace("|", "\\|")):
                 forms.setdefault(g.lower(), label(v, ed))
-    rx = re.compile("|".join(re.escape(f) for f in sorted(forms, key=len, reverse=True)), re.I)
+    parts = []
+    for f in sorted(forms, key=len, reverse=True):
+        left = r"(?<![A-Za-z0-9_])" if f and f[0].isalnum() else ""
+        right = r"(?![A-Za-z0-9_])" if f and f[-1].isalnum() else ""
+        parts.append(f"{left}{re.escape(f)}{right}")
+    rx = re.compile("|".join(parts), re.I)
     return lambda text: rx.sub(lambda m: forms[m.group(0).lower()], text) if text else text
 
 

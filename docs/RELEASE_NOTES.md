@@ -1,5 +1,13 @@
 # Release notes
 
+## Release 18.29 (2026-12-14): Fix `"leaked password"` Scrubber Infecting Endpoints, Hostnames & Usernames
+
+- **Root Cause Fixed (`voyager/analyzers/incident/pdf_report.py`, `pdf_binary.py`):**
+  - `_make_scrubber()` previously ran a sequential `.replace()` loop with **no minimum length** and **no token boundaries**, replacing every `in clear` credential value (including short log noise like `"1"`, `"id"`, `"api"`, `"dev"`, `"server1"`) with `"leaked password"` right inside URLs (`/api/v1/...`), hostnames (`server1.corp`), usernames (`svc_dev`), and even cascading into prior `"leaked password"` replacements!
+  - Replaced with a **single-pass, boundary-aware compiled regex** (`(?<![A-Za-z0-9_./-])...(?![A-Za-z0-9_/-]|\.[A-Za-z0-9])`), minimum length `>= 4`, automatic protection of all known accounts/hosts/IPs/domains/URLs/sources in `snap`, clean `[redacted password]` / `password (<account>)` labels (zero `"leaked"` word injection), and zero scrubbing of non-credential graph node labels.
+- **Hardened Token Boundaries in Upstream Maskers (`voyager/analyzers/incident/__init__.py`, `voyager/cred_seeds.py`):**
+  - Added matching identifier/token boundaries to `_hider()` and `cred_seeds.masker()` so short clear passwords cannot corrupt substrings inside URL paths, hostnames, or usernames across reports.
+
 ## Release 18.28 (2026-12-14): Direct Binary PDF Report Generation & Download (No Browser Print Dialog)
 
 - **Server-Side Binary PDF Generator (`voyager/analyzers/incident/pdf_binary.py`):**

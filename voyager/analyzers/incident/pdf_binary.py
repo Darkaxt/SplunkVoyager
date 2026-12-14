@@ -391,7 +391,7 @@ def build_pure_python_pdf(title: str, snap: dict, creds=None, marked=None,
     """Zero-dependency pure-Python PDF 1.4 fallback generator preserving Y2/L2 credential isolation
     (clear credential values appear ONLY in Section 3: Credentials found)."""
     from voyager.analyzers.incident import pdf_report
-    scrub = pdf_report._make_scrubber(creds)
+    scrub = pdf_report._make_scrubber(creds, snap=snap)
     doc = _SimplePDF(str(title or "Incident Report"))
     kpis = snap.get("kpis") or {}
     p0, p1 = (snap.get("period") or [None, None])[:2]

@@ -999,7 +999,12 @@ def _hider(steps):
                 names.setdefault(r["value"], f"password of {acc} ({r['n']})" if acc else f"password {r['n']}")
     if not names:
         return lambda text: text
-    rx = re.compile("|".join(re.escape(v) for v in sorted(names, key=len, reverse=True)))
+    parts = []
+    for v in sorted(names, key=len, reverse=True):
+        left = r"(?<![A-Za-z0-9_./-])" if v[0].isalnum() else ""
+        right = r"(?![A-Za-z0-9_/-]|\.[A-Za-z0-9])" if v[-1].isalnum() else ""
+        parts.append(f"{left}{re.escape(v)}{right}")
+    rx = re.compile("|".join(parts))
     return lambda text: rx.sub(lambda m: names[m.group(0)], text) if text else text
 
 

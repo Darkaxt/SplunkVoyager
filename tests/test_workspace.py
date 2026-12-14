@@ -1207,6 +1207,49 @@ class RouteTest(unittest.TestCase):
         self.assertEqual(r_get.mimetype, "application/pdf")
         self.assertTrue(r_get.data.startswith(b"%PDF-"))
 
+    def test_scrubber_never_infects_endpoints_usernames_or_cascades_leaked_word(self):
+        """Release 18.29: _make_scrubber must NEVER inject 'leaked' into endpoints, hostnames, or usernames
+        when creds contain short values ('1', 'id', 'api', 'dev'), Word+Digits ('server1'), account names,
+        or overlapping substrings — while still scrubbing real clear passwords before Credentials found."""
+        from voyager.analyzers.incident import pdf_report
+        snap = {
+            "entities": [
+                {"typ": "account", "kind": "account", "value": "alice1", "key": True},
+                {"typ": "host", "kind": "host", "value": "server1.corp.local", "key": False},
+            ],
+            "logons": {"accounts": [{"account": "jdoe"}], "rows": []},
+            "sources_graph": [{"name": "api · web:access"}],
+        }
+        creds = [
+            {"ref": "K1", "value": "1", "verdict": "in clear", "account": ""},
+            {"ref": "K2", "value": "id", "verdict": "in clear", "account": ""},
+            {"ref": "K3", "value": "api", "verdict": "in clear", "account": ""},
+            {"ref": "K4", "value": "dev", "verdict": "in clear", "account": ""},
+            {"ref": "K5", "value": "server1", "verdict": "in clear", "account": ""},
+            {"ref": "K6", "value": "alice1", "verdict": "in clear", "account": "alice1"},
+            {"ref": "K7", "value": "word", "verdict": "in clear", "account": ""},
+            {"ref": "K8", "value": SECRET, "verdict": "in clear", "account": "jdoe"},
+            {"ref": "K9", "value": "Tr0ub4d0r!99", "verdict": "in clear", "account": ""},
+        ]
+        scrub = pdf_report._make_scrubber(creds, snap=snap)
+        # Endpoints, hostnames, and usernames remain 100% intact (ZERO 'leaked' injection!)
+        self.assertEqual(scrub("https://server1.corp.local/api/v1/dev/id/users"),
+                         "https://server1.corp.local/api/v1/dev/id/users")
+        self.assertEqual(scrub("svc_server1_dev"), "svc_server1_dev")
+        self.assertEqual(scrub("alice1"), "alice1")
+        self.assertEqual(scrub("jdoe"), "jdoe")
+        # Real clear passwords ARE scrubbed cleanly without cascade corruption or 'leaked'
+        out1 = scrub(f"curl -u jdoe:{SECRET} https://server1.corp.local/api/v1/login")
+        self.assertNotIn(SECRET, out1)
+        self.assertNotIn("leaked", out1.lower())
+        self.assertIn("https://server1.corp.local/api/v1/login", out1)
+        self.assertIn("password (jdoe)", out1)
+        out2 = scrub("GET /auth?password=Tr0ub4d0r!99&id=1")
+        self.assertNotIn("Tr0ub4d0r!99", out2)
+        self.assertNotIn("leaked", out2.lower())
+        self.assertIn("[redacted password]", out2)
+        self.assertIn("&id=1", out2)
+
     def test_the_export_is_one_self_contained_report_with_the_marks(self):
         """R12: one HTML file holding the interactive Maltego workspace, timeline, focused report and marks,
         nothing fetched: it opens offline and never uses unsafe HTML sinks."""
