@@ -680,6 +680,129 @@ class Release1852DigestReviewFixesTest(unittest.TestCase):
         self.assertNotIn("Host srv01: Time-consistent chain", text)
         self.assertIn("Host srv02: Shared clear credential exposure", text)
 
+    def test_what_happened_narrative_covers_key_entity_chain_passwords_and_gaps(self):
+        from voyager.analyzers.incident import workspace as ws_mod
+        t0 = 1700000000.0
+        s_sqli = {"n": "E1", "f": {"rule": "web.sqli", "title": "SQL injection", "t0": t0, "t1": t0},
+                  "phase": "access", "hosts": ["web-01"]}
+        s_cmd = {"n": "E2", "f": {"rule": "web.cmd", "title": "Command injection", "t0": t0 + 3600, "t1": t0 + 3600},
+                 "phase": "execution", "hosts": ["web-01"]}
+        ep = {
+            "groups": [[
+                {"n": "E1", "kind": "detection", "obj": s_sqli, "inside": [], "what": "SQL injection",
+                 "ents": {("host", "web-01"): "web-01"}},
+                {"n": "E2", "kind": "detection", "obj": s_cmd, "inside": [], "what": "Command injection",
+                 "ents": {("host", "web-01"): "web-01"}},
+            ]],
+        }
+        snap = {
+            "keys": ["jdoe"],
+            "logons": {"accounts": [{"account": "jdoe", "after_lock": True, "after_failures": False, "locked": 2}]},
+            "kerberos_analysis": {"findings": [{
+                "rule": "kerb.preauth_burst", "severity": "high",
+                "title": "Authentication after pre-authentication failures",
+                "accounts": ["jdoe"], "hosts": ["dc-01"], "src_ips": ["198.51.100.12"], "count": 9,
+            }]},
+            "assessment": {
+                "chains": {
+                    "anchor": {"label": "jdoe", "typ": "account"},
+                    "paths": [{"target": "web-01", "likelihood": "independent", "likelihood_label": "Independent abuse"}],
+                },
+                "blast_radius": [{
+                    "kind": "Account", "asset": "jdoe", "tier": "compromise",
+                    "post_use": "4 new target(s) accessed at/after exposure (app-01, app-02, app-03, app-04)",
+                }],
+                "credentials": [],
+            },
+        }
+        model = {
+            "keys": ["jdoe"],
+            "steps": [s_sqli, s_cmd],
+            "creds": [
+                {"n": "K1", "value": "Str0ngPass!99", "verdict": "in clear", "fields": ["password"],
+                 "account": "svc_app", "channels": ["ran"]},
+                {"n": "K2", "value": "AnotherPass!77", "verdict": "in clear", "fields": ["j_password"],
+                 "account": "portal_user", "channels": ["body"]},
+            ],
+        }
+        para = ws_mod.what_happened_narrative({}, model, snap, ep=ep)
+        self.assertIn("Key entity jdoe showed account lockout followed by a successful logon", para)
+        self.assertIn("Kerberos authentication after pre-authentication failures", para)
+        self.assertIn("4 new target(s) accessed at/after exposure (app-01, app-02, app-03, app-04)", para)
+        self.assertNotIn("(+1 more)", para)
+        self.assertIn("SQL injection -> Command injection (E1–E2)", para)
+        self.assertIn("independent of jdoe", para)
+        self.assertIn("on process command lines (password of svc_app (K1))", para)
+        self.assertIn("in request bodies or headers (password of portal_user (K2))", para)
+        self.assertIn("Not established from the pulled logs:", para)
+        self.assertIn("whether any data was taken out", para)
+
+    def test_kerberos_findings_merged_and_attributed_and_blast_radius_single_row_per_host(self):
+        t_base = 1700000000.0
+        fake_snap = {
+            "assessment": {
+                "summary": {"compromise_count": 1, "at_risk_count": 0, "log_leak_count": 0, "non_secret_creds": 0},
+                "credentials": [],
+                "chains": {
+                    "anchor": {"label": "jdoe", "typ": "account"},
+                    "candidates": [{"label": "jdoe"}],
+                    "paths": [
+                        {"target": "web-01", "target_kind": "Host", "tier": "compromise",
+                         "tier_label": "Likely Compromise", "likelihood": "independent",
+                         "likelihood_label": "Independent abuse", "hops": [],
+                         "blocked_reason": "Direct abuse on target (not via jdoe)"},
+                    ],
+                },
+                "blast_radius": [
+                    {"asset": "web-01", "kind": "Host", "tier": "compromise", "tier_label": "Likely Compromise",
+                     "reasons": ["Shell command"], "post_use": "", "direct_abuse": True},
+                    {"asset": "web-01", "kind": "Host / Service", "tier": "at_risk", "tier_label": "At Risk",
+                     "reasons": ["Host web-01 had attack detection (Shell command)"], "post_use": ""},
+                    {"asset": "jdoe", "kind": "Account", "tier": "compromise", "tier_label": "Likely Compromise",
+                     "reasons": ["Successful logon after account lockout"],
+                     "post_use": "4 new target(s) accessed at/after exposure (srv-a, srv-b, srv-c, srv-d)",
+                     "direct_abuse": True},
+                ],
+                "blind_spots": [],
+            },
+            "kerberos_analysis": {
+                "stats": {"total_auth_events": 25, "preauth_failures": 12},
+                "findings": [
+                    {"rule": "kerb.preauth_burst", "severity": "high",
+                     "title": "Authentication after pre-authentication failures",
+                     "accounts": ["jdoe"], "hosts": ["dc-01"], "src_ips": ["198.51.100.10"],
+                     "count": 5, "t0": t_base + 3600, "t1": t_base + 4200},
+                    {"rule": "kerb.preauth_burst", "severity": "high",
+                     "title": "Authentication after pre-authentication failures",
+                     "accounts": ["jdoe"], "hosts": ["dc-02"], "src_ips": ["198.51.100.11"],
+                     "count": 7, "t0": t_base + 4800, "t1": t_base + 5400},
+                ],
+                "blind_spots": [],
+            },
+        }
+        fake_model = {
+            "keys": ["jdoe"],
+            "creds": [],
+            "steps": [{"f": {"title": "Shell command"}}],
+            "episodes": {},
+        }
+        ws_lines, ws_hosts, ws_accounts, ws_extra = digest._workspace_triage(
+            Path("."), {}, fake_model, {}, snap=fake_snap, base=t_base, seed_keys=["jdoe"]
+        )
+        text = "\n".join(ws_lines)
+        # Two identical HIGH preauth_burst findings on jdoe merged into ONE with 12 events, time offset, key entity tag, hosts, IPs
+        self.assertEqual(text.count("`kerb.preauth_burst`"), 1)
+        self.assertIn("12 event(s), +1h00m to +1h30m", text)
+        self.assertIn("account jdoe (key entity)", text)
+        self.assertIn("on dc-01, dc-02", text)
+        self.assertIn("from 198.51.100.10, 198.51.100.11", text)
+        self.assertIn("dc-01", ws_hosts)
+        self.assertIn("198.51.100.10", ws_extra)
+        # Duplicate web-01 Blast Radius rows that only restate Chains are dropped; jdoe with 4 targets stays with zero (+1 more)
+        self.assertNotIn("web-01", text.split("##### Blast Radius", 1)[1].split("##### Kerberos", 1)[0])
+        self.assertIn("srv-a, srv-b, srv-c, srv-d", text)
+        self.assertNotIn("(+1 more)", text)
+
 
 if __name__ == "__main__":
     unittest.main()

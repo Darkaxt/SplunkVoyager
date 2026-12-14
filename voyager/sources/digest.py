@@ -20,7 +20,7 @@ from voyager import families
 from voyager.sources.anonymise import ValueSet, _checked_names, _found, key_ok
 from voyager.sources.shape import KEEP_CLOSE, KEEP_OPEN, keywords, normalize, pieces, segments, token
 
-VERSION = 33                                      # Release 18.53: publish_investigation opens with What happened; deduplicate Blast Radius vs Chains
+VERSION = 34                                      # Release 18.55: Plain-language What happened narrative, merged attributed Kerberos findings, deduplicated Blast Radius, full target lists
 
 # Fixed OS, protocol and report-template words that must never be replaced as a host/entity placeholder.
 _TEMPLATE_WORDS = frozenset({
@@ -467,23 +467,25 @@ def _firm(creds, common):
     return firm
 
 
-def _workspace_triage(ed, res, model, secrets):
+def _workspace_triage(ed, res, model, secrets, snap=None, base=None, seed_keys=None):
     """Build a compact, strictly sanitized Workspace Triage & Compromise Assessment section for LLM
     evaluation and self-improvement: exposure vs. compromise counts, password quality distribution,
     time-consistent compromise chains, blast radius, and verification blind spots.
     Returns (lines, extra_hosts, extra_accounts, extra_ents)."""
     from voyager.analyzers.incident import workspace as ws_mod
-    try:
-        snap = ws_mod.snapshot(res, model, ed=ed)
-    except Exception:                                    # noqa: BLE001 - digest proceeds without workspace triage
-        return [], set(), set(), {}
+    if snap is None:
+        try:
+            snap = ws_mod.snapshot(res, model, ed=ed)
+        except Exception:                                    # noqa: BLE001 - digest proceeds without workspace triage
+            return [], set(), set(), {}
     assess = snap.get("assessment") or {}
     summary = assess.get("summary") or {}
     creds_assess = assess.get("credentials") or []
     chains = assess.get("chains") or {}
     blast = assess.get("blast_radius") or []
     blind = assess.get("blind_spots") or []
-    if not creds_assess and not blast and not blind and not chains.get("paths"):
+    ka_chk = (snap.get("kerberos_analysis") or {}).get("stats") or {}
+    if not creds_assess and not blast and not blind and not chains.get("paths") and not ka_chk.get("total_auth_events"):
         return [], set(), set(), {}
 
     ref_to_secret = {}
@@ -508,6 +510,13 @@ def _workspace_triage(ed, res, model, secrets):
         return s
 
     extra_hosts, extra_accounts, extra_ents = set(), set(), {}
+    for p_acc in ((snap.get("logons") or {}).get("accounts") or ()):
+        if p_acc.get("account"):
+            extra_accounts.add(str(p_acc["account"]).strip().lower())
+        for tgt_o in (p_acc.get("targets") or ()):
+            for fld in ("label", "host", "target"):
+                if tgt_o.get(fld):
+                    extra_hosts.add(str(tgt_o[fld]).strip())
 
     def _track_ent(val, typ=""):
         v = _scrub_secret(val)
@@ -666,30 +675,76 @@ def _workspace_triage(ed, res, model, secrets):
             )
 
     chain_targets = {str(p.get("target") or "").strip().lower() for p in paths if p.get("target")}
-    verifiable_blast = []
+    step_titles_low = {str(s["f"].get("title") or "").strip().lower() for s in (model.get("steps") or []) if s.get("f")}
+    # Deduplicate Blast Radius by canonical asset (one row per asset, highest tier wins)
+    br_tier_ord = {"compromise": 0, "at_risk": 1, "log_leak": 2, "non_secret": 3}
+    merged_blast = {}
+    merged_blast_order = []
     for b in blast:
         reasons = [r for r in (b.get("reasons") or ([b["reason"]] if b.get("reason") else [])) if r]
         if not reasons:
             continue
         if b.get("tier") == "compromise" and b.get("chain_likelihood") in ("weak", "unlinked") and not b.get("direct_abuse"):
             continue
-        asset_low = str(b.get("asset") or "").strip().lower()
-        if asset_low in chain_targets:
-            # Drop reasons that only repeat the Time-Consistent Compromise Chains table above
-            reasons = [r for r in reasons if not str(r).lower().startswith("time-consistent chain from ")]
+        kind = str(b.get("kind") or "Asset")
+        asset_s = str(b.get("asset") or "").strip()
+        if not asset_s:
+            continue
+        canon_k = ("account" if "account" in kind.lower() else "host", asset_s.lower())
         post_use = _scrub_secret(b.get("post_use") or "")
+        cur = merged_blast.get(canon_k)
+        if cur is None:
+            merged_blast_order.append(canon_k)
+            merged_blast[canon_k] = {
+                "kind": kind,
+                "asset": asset_s,
+                "tier": b.get("tier") or "at_risk",
+                "tier_label": b.get("tier_label") or b.get("tier") or "At Risk",
+                "reasons": list(dict.fromkeys(reasons)),
+                "post_use": post_use,
+            }
+        else:
+            if br_tier_ord.get(b.get("tier"), 3) < br_tier_ord.get(cur["tier"], 3):
+                cur["tier"] = b.get("tier") or cur["tier"]
+                cur["tier_label"] = b.get("tier_label") or cur["tier_label"]
+                cur["kind"] = kind
+            for r_it in reasons:
+                if r_it not in cur["reasons"]:
+                    cur["reasons"].append(r_it)
+            if post_use and not cur["post_use"]:
+                cur["post_use"] = post_use
+
+    def _is_chain_restatement(canon_kind, reason_txt):
+        low = str(reason_txt or "").strip().lower()
+        if low.startswith("time-consistent chain from "):
+            return True
+        if canon_kind == "host":
+            if re.match(r"^host\s+\S+\s+had\s+(?:active\s+|attack detection\s*\()", low):
+                return True
+            if low in step_titles_low or low in ("shell command", "command injection", "sql injection", "web shell"):
+                return True
+        return False
+
+    verifiable_blast = []
+    for ck in merged_blast_order:
+        b = merged_blast[ck]
+        canon_kind, asset_low = ck
+        reasons = list(b["reasons"])
+        if asset_low in chain_targets:
+            reasons = [r for r in reasons if not _is_chain_restatement(canon_kind, r)]
+        post_use = b["post_use"]
         if not reasons and not post_use:
             continue
         verifiable_blast.append((b, reasons, post_use))
     if verifiable_blast:
         lines += ["", "##### Blast Radius", ""]
         for b, reasons, post_use in verifiable_blast:
-            kind = str(b.get("kind") or "Asset")
-            asset = _track_ent(b.get("asset") or "", "account" if "account" in kind.lower() else "host")
+            kind = str(b["kind"])
+            asset = _track_ent(b["asset"], "account" if "account" in kind.lower() else "host")
             reason_s = _scrub_secret("; ".join(reasons[:2]))
             tail = f" · post-exposure: {post_use}" if post_use else ""
             detail = f"{reason_s}{tail}" if reason_s else f"post-exposure: {post_use}"
-            lines.append(f"- **{b.get('tier_label') or b.get('tier') or 'At Risk'}** · {kind} {asset}: {detail}")
+            lines.append(f"- **{b['tier_label']}** · {kind} {asset}: {detail}")
 
     ka = snap.get("kerberos_analysis") or {}
     kst = ka.get("stats") or {}
@@ -709,10 +764,69 @@ def _workspace_triage(ed, res, model, secrets):
             f"Distinct SPNs: {int(kst.get('distinct_spns') or 0):,} · "
             f"Explicit targets: {int(kst.get('distinct_explicit_targets') or 0):,}."
         )
+        # Merge identical Kerberos findings on the same account(s) and attribute account, host, IP, and time offset
+        key_set = {str(k).lower() for k in (seed_keys or (model.get("keys") or ()))}
+        key_bare = {k.rsplit("\\", 1)[-1].split("@", 1)[0] for k in key_set}
+        kf_merged = {}
+        kf_order = []
         for kf in (ka.get("findings") or []):
+            rule_k = str(kf.get("rule") or "")
+            sev_k = str(kf.get("severity") or "medium").lower()
+            title_k = str(kf.get("title") or "")
+            accts_raw = [str(a).strip() for a in (kf.get("accounts") or ()) if str(a).strip()]
+            accts_key = tuple(sorted(a.lower() for a in accts_raw))
+            mk = (rule_k, sev_k, title_k.lower(), accts_key)
+            rec = kf_merged.get(mk)
+            if rec is None:
+                kf_order.append(mk)
+                rec = kf_merged[mk] = {
+                    "rule": rule_k, "severity": sev_k, "title": title_k,
+                    "count": 0, "accounts": [], "hosts": [], "src_ips": [],
+                    "t0": None, "t1": None,
+                }
+            rec["count"] += int(kf.get("count") or 0)
+            for a in accts_raw:
+                if a.lower() not in {x.lower() for x in rec["accounts"]}:
+                    rec["accounts"].append(a)
+            for h in (kf.get("hosts") or ()):
+                hs = str(h).strip()
+                if hs and hs.lower() not in {x.lower() for x in rec["hosts"]}:
+                    rec["hosts"].append(hs)
+            for ip in (kf.get("src_ips") or ()):
+                ips = str(ip).strip()
+                if ips and ips not in rec["src_ips"]:
+                    rec["src_ips"].append(ips)
+            for t_val in (kf.get("t0"), kf.get("t1")):
+                if t_val is not None:
+                    rec["t0"] = t_val if rec["t0"] is None else min(rec["t0"], t_val)
+                    rec["t1"] = t_val if rec["t1"] is None else max(rec["t1"], t_val)
+        for mk in kf_order:
+            rec = kf_merged[mk]
+            acct_parts = []
+            for a in rec["accounts"]:
+                al = a.lower()
+                a_bare = al.rsplit("\\", 1)[-1].split("@", 1)[0]
+                is_key = al in key_set or a_bare in key_bare
+                tracked = _track_ent(a, "account")
+                acct_parts.append(f"{tracked} (key entity)" if is_key else tracked)
+            host_parts = [_track_ent(h, "host") for h in rec["hosts"]]
+            ip_parts = [_track_ent(ip, "ip") for ip in rec["src_ips"]]
+            when_s = ""
+            if rec["t0"] is not None:
+                off0 = _offset(rec["t0"], base)
+                off1 = _offset(rec["t1"], base) if rec["t1"] is not None else off0
+                when_s = f", {off0}" if off0 == off1 else f", {off0} to {off1}"
+            who_bits = []
+            if acct_parts:
+                who_bits.append(f"account{'s' if len(acct_parts) != 1 else ''} {', '.join(acct_parts)}")
+            if host_parts:
+                who_bits.append(f"on {', '.join(host_parts)}")
+            if ip_parts:
+                who_bits.append(f"from {', '.join(ip_parts)}")
+            who_s = f" — {' '.join(who_bits)}" if who_bits else ""
             lines.append(
-                f"- **Kerberos finding ({str(kf.get('severity') or 'medium').upper()})** · "
-                f"`{kf.get('rule')}` ({int(kf.get('count') or 0):,} event(s)): {kf.get('title') or ''}"
+                f"- **Kerberos finding ({rec['severity'].upper()})** · "
+                f"`{rec['rule']}` ({rec['count']:,} event(s){when_s}): {rec['title']}{who_s}."
             )
         for kbs in (ka.get("blind_spots") or []):
             lines.append(f"- **Kerberos visibility note**: {kbs}")
@@ -804,7 +918,20 @@ def _incident(ed, res, masker, src_name, base, con):
                                examples=False)          # Z2: a raw example's own times and values stay out
     except Exception:                                    # noqa: BLE001 - the digest goes on without the report
         return ["", "### Incident report", "", "(the report could not be written for this investigation)"]
-    ws_lines, ws_hosts, ws_accounts, ws_extra = _workspace_triage(ed, res, model, secrets)
+    from voyager.analyzers.incident import workspace as ws_mod
+    try:
+        snap = ws_mod.snapshot(res, model, ed=ed)
+    except Exception:                                    # noqa: BLE001 - digest proceeds without workspace snapshot
+        snap = None
+    ws_lines, ws_hosts, ws_accounts, ws_extra = _workspace_triage(
+        ed, res, model, secrets, snap=snap, base=base, seed_keys=model.get("keys") or ()
+    )
+    narrative = ""
+    if snap is not None:
+        try:
+            narrative = ws_mod.what_happened_narrative(res, model, snap, model.get("episodes"))
+        except Exception:                                # noqa: BLE001 - narrative is optional
+            narrative = ""
     labels = {}
     for f in res["findings"]:
         labels[f["source"]] = src_name((f["idx"], f["st"])).replace(" | ", " (") + ")"
@@ -864,8 +991,13 @@ def _incident(ed, res, masker, src_name, base, con):
     lines = ["", "### Incident report", "", "The incident report this investigation's analyzers write, as it reads: "
              "sources as pseudonyms, values as the placeholders above, times as offsets.", ""]
 
-    # Incident report opens with `What happened` & the scenario; Workspace Triage tables sit BELOW!
+    # Incident report opens with `What happened` (narrative + Key figures + scenario); Workspace Triage sits BELOW!
     md_lines = md.splitlines()[1:]
+    if narrative:
+        for idx_w, ln in enumerate(md_lines):
+            if ln.strip() == "## What happened":
+                md_lines = md_lines[:idx_w + 1] + ["", narrative] + md_lines[idx_w + 1:]
+                break
     insert_at = len(md_lines)
     for idx_ln, ln in enumerate(md_lines):
         if ln.startswith("## Credentials found") or ln.startswith("## Scope"):
