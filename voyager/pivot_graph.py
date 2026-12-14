@@ -462,6 +462,16 @@ def cmd_seeds(args):
         from voyager import cred_seeds
         creds = set(cred_seeds.pending(args.case))
         vals += [v for v in cred_seeds.pending(args.case) if v not in vals]
+    else:
+        # Preserve credential handling (hashed folder slug & masked logged SPL) when a user explicitly confirms
+        # a detected clear-text password from the suggested-entities queue.
+        try:
+            from voyager import cred_seeds
+            clear_found = {str(r.get("value") or "").strip() for r in cred_seeds.found(args.case)
+                           if r.get("verdict") == "in clear" and (r.get("value") or "").strip()}
+            creds = {v for v in vals if v in clear_found}
+        except Exception:
+            creds = set()
     if not vals:
         print("Nothing to search.")
         return

@@ -327,16 +327,12 @@ class WorkbenchTest(unittest.TestCase):
     def steps(self, jid):
         return json.loads((self.d / "jobs" / jid / "job.json").read_text())["steps"]
 
-    def check_last(self, jid):
-        st = self.steps(jid)
-        self.assertEqual(st[-1]["name"], "Search what the report found")
-        self.assertEqual(st[-1]["argv"][1:3], ["-m", "voyager.cred_seeds"])
-        self.assertEqual(st[-2]["name"], "Incident report")
-        self.assertNotIn(CLEAR, json.dumps(st))
-
-    def test_jobs_end_with_the_step(self):
-        self.check_last(self.wb.start_entities("case", ["198.51.100.7"]))
-        self.check_last(self.wb._report_job(self.d))
+    def test_jobs_do_not_auto_search_credentials_without_confirmation(self):
+        st1 = self.steps(self.wb.start_entities("case", ["198.51.100.7"]))
+        self.assertEqual(st1[-1]["name"], "Incident report")
+        st2 = self.steps(self.wb._report_job(self.d))
+        self.assertEqual(st2[-1]["name"], "Incident report")
+        self.assertNotIn("voyager.cred_seeds", json.dumps(st1 + st2))
 
     def test_no_instance_no_step(self):
         with mock.patch.object(self.wb, "_common_export_args", side_effect=ValueError("no instance")):
@@ -395,16 +391,86 @@ class WorkbenchTest(unittest.TestCase):
         self.assertNotIn(cred_seeds.tag(CLEAR), cred_seeds.unmapped(self.ed))
         self.assertEqual(cred_seeds.pending(self.ed), [CLEAR])
 
-    def test_opening_queues_a_pending_search_once(self):
+    def test_opening_queues_suggested_credentials_instead_of_auto_searching(self):
         from voyager.analyzers import incident
         res = {"period": [None, None], "hits": [], "findings": []}
         (self.ed / "incident_report.html").write_text(
             incident.render_html("Case", res, incident.build(res, set())), encoding="utf-8")
-        write(self.ed / "case.json", {"seeds": [{"value": "203.0.113.9", "slug": "01_ip"}]})
-        jid = self.wb.refresh_report("case")
-        self.assertIsNotNone(jid)
-        self.check_last(jid)
+        write(self.ed / "case.json", {"seeds": [{"value": "203.0.113.9", "slug": "01_ip", "done": True}]})
+        # Current report + pending password does NOT auto-trigger a Splunk search
         self.assertIsNone(self.wb.refresh_report("case"))
+        sug = self.wb.get_investigation("case")["entities"]["suggested"]
+        self.assertEqual([(s["kind"], s["value"]) for s in sug], [("credential", CLEAR)])
+        # Discarding removes it permanently from suggested entities
+        rem = self.wb.discard_suggested("case", [CLEAR])
+        self.assertEqual(rem, [])
+        self.assertEqual(self.wb.get_investigation("case")["entities"]["suggested"], [])
+
+    def test_suggested_entities_aggregates_high_signal_ips_and_excludes_low_signal_and_blocklisted(self):
+        import sqlite3
+        from voyager import attack_store, blocklist
+        write(self.ed / "case.json", {"seeds": [{"value": "203.0.113.9", "slug": "01_ip", "done": True}]})
+        # 1. Network run attack.db: exploitation IP included, probing-only IP excluded, already-mapped IP excluded
+        nd = self.d / "network" / "network-20261214-01"
+        nd.mkdir(parents=True)
+        con = sqlite3.connect(nd / "attack.db")
+        con.executescript(attack_store.SCHEMA)
+        con.executemany("INSERT INTO target VALUES (?,?,?)", [(1, "shop.example.org", "/login")])
+        con.executemany("INSERT INTO ip VALUES (?,?)", [
+            (1, "198.51.100.11"), (2, "198.51.100.12"), (3, "203.0.113.9"), (4, "192.0.2.99"),
+        ])
+        con.executemany("INSERT INTO srcset VALUES (?,?)", [(1, 1), (2, 1), (3, 1), (4, 1)])
+        con.executemany("INSERT INTO srcset_ip VALUES (?,?)", [(1, 1), (2, 2), (3, 3), (4, 4)])
+        con.executemany("INSERT INTO payload VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", [
+            (1, "u1", "sqli", 1, "exploitation", "", "", "", 1, "id", "1", "1", 1, 2, 12, 1, 1, 1, 0, 0, 0, 0, ""),
+            (2, "u2", "xss", 1, "probing", "", "", "", 1, "q", "x", "x", 1, 2, 99, 1, 1, 1, 0, 0, 0, 0, ""),
+            (3, "u3", "rce", 1, "extraction", "", "", "", 1, "c", "id", "id", 1, 2, 5, 1, 1, 1, 0, 0, 0, 0, ""),
+            (4, "u4", "rce", 1, "exploitation", "", "", "", 1, "c", "id", "id", 1, 2, 7, 1, 1, 1, 0, 0, 0, 0, ""),
+        ])
+        con.executemany("INSERT INTO grp VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", [
+            (1, 1, 1, 1, 2, 12, 1, 0, 0, 0, 0, 0, 0, "", ""),
+            (2, 2, 1, 1, 2, 99, 2, 0, 0, 0, 0, 0, 0, "", ""),
+            (3, 3, 1, 1, 2, 5, 3, 0, 0, 0, 0, 0, 0, "", ""),
+            (4, 4, 1, 1, 2, 7, 4, 0, 0, 0, 0, 0, 0, "", ""),
+        ])
+        con.commit()
+        con.close()
+        # 2. workspace.json: HTTP extraction IP, high IDS IP, Kerberos attack IP (and low-sev / probing excluded)
+        write(self.ed / "workspace.json", {
+            "http_analysis": {"items": [
+                {"stage": "extraction", "category_label": "File Access", "origin": "http_logs", "requests": 4,
+                 "source_ips": ["198.51.100.21"]},
+                {"stage": "enumeration", "category_label": "SQLi", "origin": "http_logs", "requests": 10,
+                 "source_ips": ["198.51.100.22"]},
+            ]},
+            "episodes": [
+                {"cat": "ids", "rules": ["ids.alert"], "sev": "high", "title": "ET EXPLOIT Alert", "count": 2,
+                 "addresses": ["198.51.100.31"]},
+                {"cat": "ids", "rules": ["ids.alert"], "sev": "low", "title": "ET INFO Scan", "count": 5,
+                 "addresses": ["198.51.100.32"]},
+            ],
+            "kerberos_analysis": {"findings": [
+                {"rule": "kerb.kerberoast", "severity": "high", "title": "Kerberoasting (RC4)", "count": 3,
+                 "src_ips": ["198.51.100.41"]},
+            ]},
+        })
+        bl = blocklist.Blocklist("192.0.2.99")
+        sug = self.wb.suggested_entities(self.d, bl=bl)
+        vals = {s["value"]: s for s in sug}
+        self.assertIn(CLEAR, vals)
+        self.assertEqual(vals[CLEAR]["kind"], "credential")
+        self.assertIn("198.51.100.11", vals)   # network exploitation
+        self.assertIn("198.51.100.21", vals)   # HTTP log extraction
+        self.assertIn("198.51.100.31", vals)   # high IDS alert
+        self.assertIn("198.51.100.41", vals)   # Kerberos attack
+        self.assertNotIn("198.51.100.12", vals)  # probing excluded
+        self.assertNotIn("198.51.100.22", vals)  # enumeration excluded
+        self.assertNotIn("198.51.100.32", vals)  # low IDS excluded
+        self.assertNotIn("203.0.113.9", vals)    # already mapped
+        self.assertNotIn("192.0.2.99", vals)     # blocklisted
+        # Discarding an attacker IP removes it from future suggestions
+        self.wb.discard_suggested("case", ["198.51.100.11"])
+        self.assertNotIn("198.51.100.11", {s["value"] for s in self.wb.suggested_entities(self.d, bl=bl)})
 
     def test_invalid_auto_seed_stops_running_job_detaches_shared_group_and_blacklists(self):
         """Release 18.9: when an update rules an auto-added seed invalid (e.g. CLD4-HMAC-SHA256), refresh_report()

@@ -368,12 +368,62 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
       if (btn) btn.disabled = false;
     }
     $('#em-clear').onclick = () => unmap(null, $('#em-clear'));
+    const sugSelected = new Set();
+    let sugItems = [];
     $('#em-state').addEventListener('click', e => {
       const r = e.target.closest('[data-resume-inc]');
       if (r) { mapValues([], r); return; }
       const b = e.target.closest('[data-unmap]');
       if (b) unmap([b.dataset.unmap], b);
     });
+    const sugHost = $('#em-suggested');
+    if (sugHost) {
+      sugHost.addEventListener('change', e => {
+        const cb = e.target.closest('input[data-sug-val]');
+        if (!cb) return;
+        if (cb.checked) sugSelected.add(cb.dataset.sugVal);
+        else sugSelected.delete(cb.dataset.sugVal);
+        const btn = sugHost.querySelector('[data-sug-map]');
+        if (btn) {
+          const n = sugSelected.size;
+          btn.disabled = n === 0;
+          btn.textContent = `Search selected (${n})`;
+        }
+        const allBtn = sugHost.querySelector('[data-sug-all]');
+        if (allBtn) allBtn.textContent = sugSelected.size === sugItems.length ? 'Select none' : 'Select all';
+      });
+      sugHost.addEventListener('click', async e => {
+        const allBtn = e.target.closest('[data-sug-all]');
+        if (allBtn) {
+          const selectAll = sugSelected.size < sugItems.length;
+          sugSelected.clear();
+          if (selectAll) sugItems.forEach(s => sugSelected.add(s.value));
+          force = true;
+          if (last) setHtml(sugHost, suggestedHtml(last));
+          force = false;
+          return;
+        }
+        const mapBtn = e.target.closest('[data-sug-map]');
+        if (mapBtn) {
+          const vals = sugItems.map(s => s.value).filter(v => sugSelected.has(v));
+          if (!vals.length) return;
+          const ok = await mapValues(vals, mapBtn);
+          if (ok) vals.forEach(v => sugSelected.delete(v));
+          return;
+        }
+        const disc = e.target.closest('[data-sug-discard]');
+        if (disc) {
+          const val = disc.dataset.sugDiscard;
+          disc.disabled = true;
+          try {
+            await api(`${base}/entities/suggested/discard`, {values: [val]});
+            sugSelected.delete(val);
+            force = true;
+            refresh();
+          } catch (err) { notice(err.message); disc.disabled = false; }
+        }
+      });
+    }
 
     // findings
     const TOP = 50, PAGE = 500;
@@ -534,6 +584,39 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
       }
     });
 
+    // suggested entities awaiting manual toggle confirmation
+    function suggestedHtml(inv) {
+      const list = ((inv.entities || {}).suggested) || [];
+      sugItems = list;
+      const valid = new Set(list.map(s => s.value));
+      for (const v of [...sugSelected]) if (!valid.has(v)) sugSelected.delete(v);
+      if (!list.length) return '';
+      const nSel = sugSelected.size;
+      const allLabel = nSel === list.length ? 'Select none' : 'Select all';
+      const rows = list.map(s => {
+        const checked = sugSelected.has(s.value) ? ' checked' : '';
+        const bCls = s.kind === 'credential' ? 'cred' : 'atk';
+        return `<div class="sug-row">
+          <label><input type="checkbox" data-sug-val="${esc(s.value)}"${checked}>
+            <span class="badge ${bCls}">${esc(s.kind_label || s.kind)}</span>
+            <span class="sug-val">${esc(s.value)}</span>
+            <span class="sug-meta">— ${esc(s.meta || '')}</span>
+          </label>
+          <button class="ghost" data-sug-discard="${esc(s.value)}" title="Discard and never suggest again in this investigation">Discard</button>
+        </div>`;
+      }).join('');
+      return `<div class="sug-box">
+        <div class="sug-head">
+          <h3>Detected entities (${list.length}) <span class="muted" style="font-weight:400;text-transform:none;letter-spacing:0">· toggle to confirm before searching</span></h3>
+          <div style="display:flex;gap:6px;align-items:center">
+            <button class="ghost" data-sug-all="1">${allLabel}</button>
+            <button class="primary" data-sug-map="1"${nSel ? '' : ' disabled'}>Search selected (${nSel})</button>
+          </div>
+        </div>
+        <div class="sug-list">${rows}</div>
+      </div>`;
+    }
+
     // entity state
     function entityHtml(inv) {
       const e = inv.entities;
@@ -656,6 +739,7 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
     function render(inv) {
       if (!inv) return;
       last = inv;
+      if (sugHost) setHtml(sugHost, suggestedHtml(inv));
       setHtml($('#em-state'), entityHtml(inv));
       const sel = new Set([...document.querySelectorAll('#nf .sel:checked')].map(c => c.value));
       setHtml($('#nf'), findingsHtml(inv));

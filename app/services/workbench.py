@@ -350,6 +350,7 @@ def get_investigation(slug):
     stats = _seed_stats(ed, seeds)
     searching = _entity_search_running(d, jobs)
     inv["entities"] = {"seeds": [_page_seed(s, ed, stats, searching=searching) for s in seeds],
+                       "suggested": suggested_entities(d, bl),
                        "analyzers": [{k: v for k, v in a.items() if k != "outputs"} for a in _analyzer_list(ed)]}
     return inv
 
@@ -554,6 +555,196 @@ def _page_seed(s, ed, stats=None, searching=False):
         from voyager import cred_seeds
         out.update(credential=True, note=cred_seeds.label(s["value"], ed))
     return out
+
+
+def _valid_ip(val):
+    import ipaddress
+    s = str(val or "").strip()
+    if not s or ("." not in s and ":" not in s):
+        return ""
+    if s.lower().startswith("::ffff:"):
+        s = s[7:]
+    try:
+        ip = ipaddress.ip_address(s)
+    except ValueError:
+        return ""
+    if ip.is_unspecified or ip.is_loopback or ip.is_multicast:
+        return ""
+    return str(ip)
+
+
+def suggested_entities(d, bl=None):
+    """Detected candidate entities (clear-text passwords and high-signal malicious IPs) awaiting explicit user
+    confirmation before being searched in Splunk. Excludes already-mapped seeds, discarded values, and blocklisted IPs."""
+    import sqlite3
+    from voyager import cred_seeds
+    d = Path(d)
+    ed = d / "entities"
+    case = _read(ed / "case.json", {"seeds": []}) or {}
+    mapped = {str(s.get("value") or "").strip() for s in (case.get("seeds") or []) if isinstance(s, dict)}
+    mapped_low = {v.lower() for v in mapped}
+    dismissed = cred_seeds.unmapped(ed)
+    if bl is None:
+        from voyager import blocklist
+        bl = blocklist.from_settings()
+
+    out = []
+    # 1. Plain-text passwords from credentials_found.json (same strict filter as cred_seeds.pending)
+    found_rows = {str(r.get("value") or "").strip(): r for r in cred_seeds.found(ed)
+                  if isinstance(r, dict) and (r.get("value") or "").strip()}
+    for val in cred_seeds.pending(ed):
+        r = found_rows.get(val) or {}
+        bits = []
+        if r.get("ref"):
+            bits.append(str(r["ref"]))
+        acct = str(r.get("account") or "").strip()
+        if acct and acct.lower() != "not named":
+            bits.append(f"account {acct}")
+        if r.get("shape"):
+            bits.append(str(r["shape"]))
+        elif r.get("fields"):
+            bits.append(", ".join(str(x) for x in list(r["fields"])[:2]))
+        out.append({
+            "kind": "credential",
+            "kind_label": "Credential",
+            "value": val,
+            "meta": " · ".join(bits) if bits else "clear-text password",
+            "severity": "high",
+            "sources": ["Credentials"],
+        })
+
+    # 2. High-signal malicious IPs: exploitation/extraction HTTP attackers (network runs + HTTP logs),
+    # high-severity IDS alert sources, and Kerberos/Windows auth attack source IPs.
+    ip_info = {}
+
+    def add_ip(raw_ip, source, reason, sev="high", rank=1, count=0):
+        ip = _valid_ip(raw_ip)
+        if not ip or ip in mapped or ip.lower() in mapped_low:
+            return
+        if cred_seeds.tag(ip) in dismissed:
+            return
+        if bl and bl.match(ip):
+            return
+        rec = ip_info.setdefault(ip, {"reasons": [], "sources": [], "sev": sev, "rank": rank, "count": 0})
+        if reason and reason not in rec["reasons"]:
+            rec["reasons"].append(reason)
+        if source and source not in rec["sources"]:
+            rec["sources"].append(source)
+        if sev == "high":
+            rec["sev"] = "high"
+        rec["rank"] = max(rec["rank"], rank)
+        rec["count"] += int(count or 0)
+
+    # 2a. Dedicated Network Analysis runs (attack.db: exploitation & extraction only)
+    nd_root = d / "network"
+    if nd_root.is_dir():
+        for nd in sorted(p for p in nd_root.iterdir() if p.is_dir()):
+            adb = nd / "attack.db"
+            if not adb.is_file():
+                continue
+            try:
+                con = sqlite3.connect(f"file:{adb.as_posix()}?mode=ro", uri=True)
+                try:
+                    by_ip = {}
+                    for ip, phase, cat, site, reqs in con.execute(
+                            "SELECT i.ip, p.phase, p.cat, coalesce(t.site, ''), sum(g.requests) "
+                            "FROM payload p JOIN grp g ON g.payload = p.id "
+                            "JOIN srcset_ip si ON si.srcset = g.srcset "
+                            "JOIN ip i ON i.id = si.ip LEFT JOIN target t ON t.id = g.target "
+                            "WHERE p.phase IN ('exploitation', 'extraction') "
+                            "GROUP BY i.ip, p.phase, p.cat, t.site"):
+                        e = by_ip.setdefault(ip, {"phases": set(), "cats": set(), "sites": set(), "reqs": 0})
+                        e["phases"].add(str(phase or ""))
+                        if cat:
+                            e["cats"].add(str(cat).upper())
+                        if site:
+                            e["sites"].add(str(site))
+                        e["reqs"] += int(reqs or 0)
+                    for ip, e in by_ip.items():
+                        stage = "Exploitation" if "exploitation" in e["phases"] else "Extraction"
+                        cats = ", ".join(sorted(e["cats"])[:3])
+                        msg = f"{stage} ({cats})" if cats else stage
+                        if e["reqs"]:
+                            msg += f" · {e['reqs']:,} req"
+                        if e["sites"]:
+                            msg += f" · {len(e['sites'])} site(s)"
+                        add_ip(ip, "Network run", msg, sev="high",
+                               rank=4 if stage == "Exploitation" else 3, count=e["reqs"])
+                finally:
+                    con.close()
+            except sqlite3.Error:
+                pass
+
+    # 2b-2d. Workspace snapshot (HTTP logs, high IDS alerts, Kerberos attack findings)
+    ws = _read(ed / "workspace.json", {}) or {}
+    if isinstance(ws, dict):
+        # 2b. HTTP payload analysis (exploitation & extraction from HTTP logs / network runs)
+        for it in ((ws.get("http_analysis") or {}).get("items") or ()):
+            stage = str(it.get("stage") or "").lower()
+            if stage not in ("exploitation", "extraction"):
+                continue
+            cat = str(it.get("category_label") or it.get("category") or "HTTP attack")
+            reqs = int(it.get("requests") or 1)
+            src_lbl = "Network run" if it.get("origin") == "network_run" else "HTTP logs"
+            for ip in (it.get("source_ips") or ()):
+                add_ip(ip, src_lbl, f"{stage.capitalize()} ({cat})", sev="high",
+                       rank=4 if stage == "exploitation" else 3, count=reqs)
+
+        # 2c. High-severity IDS / Suricata alert source IPs
+        for ep in (ws.get("episodes") or ()):
+            if not isinstance(ep, dict):
+                continue
+            rules = set(ep.get("rules") or ())
+            is_ids = ep.get("cat") == "ids" or "ids.alert" in rules
+            if not is_ids or str(ep.get("sev") or "").lower() != "high":
+                continue
+            sig = str(ep.get("title") or ep.get("summary") or "High IDS alert")[:80]
+            ips = list(ep.get("addresses") or ())
+            for ev in (ep.get("events") or ()):
+                if isinstance(ev, dict) and ev.get("src"):
+                    ips.append(ev["src"])
+            for ip in ips:
+                add_ip(ip, "IDS alert", sig, sev="high", rank=3, count=int(ep.get("count") or 1))
+
+        # 2d. Kerberos & Windows auth attack source IPs (high/medium findings)
+        for f in ((ws.get("kerberos_analysis") or {}).get("findings") or ()):
+            if not isinstance(f, dict):
+                continue
+            sev = str(f.get("severity") or "").lower()
+            if sev not in ("high", "medium"):
+                continue
+            title = str(f.get("title") or f.get("rule") or "Kerberos finding")
+            cnt = int(f.get("count") or 1)
+            for ip in (f.get("src_ips") or ()):
+                add_ip(ip, "Kerberos", f"{title} ({cnt:,}×)", sev=sev,
+                       rank=3 if sev == "high" else 2, count=cnt)
+
+    ip_rows = []
+    for ip, rec in sorted(ip_info.items(), key=lambda kv: (-kv[1]["rank"], -kv[1]["count"], kv[0])):
+        meta = " · ".join(rec["reasons"][:2])
+        if rec["sources"]:
+            meta = f"{meta} [{', '.join(rec['sources'][:2])}]" if meta else ", ".join(rec["sources"][:2])
+        ip_rows.append({
+            "kind": "attacker_ip",
+            "kind_label": "Attacker IP",
+            "value": ip,
+            "meta": meta or "High-signal attacker IP",
+            "severity": rec["sev"],
+            "sources": rec["sources"],
+        })
+    return out + ip_rows
+
+
+def discard_suggested(slug, values):
+    """Dismiss/blacklist suggested candidate values so they are not suggested again for this investigation."""
+    from voyager import cred_seeds
+    d = inv_dir(slug)
+    ed = d / "entities"
+    ed.mkdir(parents=True, exist_ok=True)
+    clean = [str(v).strip() for v in (values or ()) if v and str(v).strip()]
+    if clean:
+        cred_seeds.dismiss(ed, clean)
+    return suggested_entities(d)
 
 
 def impact(slug, action, jid=None, values=None, earliest=None, latest=None):
@@ -1271,8 +1462,8 @@ def start_entities(slug, values, earliest=None, latest=None, include="", max_eve
         name = f"Search {len(inc)} incomplete value(s) together"
     steps = [{"name": name, "argv": argv,
               "progress": [str(ed / sub / "*" / "stage1" / "manifest.json") for sub in ("seeds", "groups")]
-                          + [str(ed / sub / "*" / "raw" / "*" / "manifest.json") for sub in ("seeds", "groups")]}]
-    steps = _with_creds(d, steps + [_report_step(d)])
+                          + [str(ed / sub / "*" / "raw" / "*" / "manifest.json") for sub in ("seeds", "groups")]},
+             _report_step(d)]
     if not title.strip():
         title = ("Map " + ", ".join(values))[:100] if values else f"Search {len(inc)} incomplete value(s)"
     else:
@@ -1719,7 +1910,7 @@ def _report_job(d, meta=None, include_creds=True):
     if not _has_report_input(d):
         _drop_report(d)                     # nothing left to tell: no report of what is gone
         return None
-    steps = _with_creds(d, [_report_step(d)]) if include_creds else [_report_step(d)]
+    steps = [_report_step(d)]
     jid = _new_job(d, "entities", "Incident report", steps, lock="entities", meta=meta)
     _spawn(d / "jobs" / jid)
     return jid
@@ -1765,9 +1956,9 @@ def refresh_report(slug, include_creds=True):
         gone = cred_seeds.auto_added(d / "entities", prune_stale=current)
         if gone and not _entities_busy(d):
             return delete_entities(slug, [v for _, v in gone], include_creds=include_creds)
-        # Y1: a password in clear not searched yet (a network run found it, or a search stopped) is searched once
-        pend = sorted(cred_seeds.tag(v) for v in cred_seeds.pending_all(d / "entities")) if include_creds else []
-        # Auto-resume any incomplete seeds in ONE combined Splunk search (with URL-encoding variants) once per set
+        # Release 18.48: detected clear passwords and high-signal attacker IPs wait in the Suggested Entities
+        # confirmation queue instead of triggering automatic Splunk searches.
+        # Auto-resume any already-mapped incomplete seeds in ONE combined Splunk search once per set.
         inc = _incomplete_seeds(d / "entities") if (include_creds and _cred_step(d) is not None) else []
         inc_tags = sorted(cred_seeds.tag(v) for v in inc)
         if _entities_busy(d):
@@ -1786,15 +1977,15 @@ def refresh_report(slug, include_creds=True):
             return start_entities(slug, [], include_incomplete=True,
                                   title=f"Search {len(inc)} incomplete value(s)",
                                   extra_meta={"resume_incomplete": inc_tags,
-                                              "report": incident.REPORT_VERSION, "creds": pend})
-        if current and (not pend or _cred_step(d) is None):
+                                              "report": incident.REPORT_VERSION})
+        if current:
             return None
         for jd in (sorted(p for p in jobs.iterdir() if p.is_dir()) if jobs.is_dir() else ()):
             job = _read(jd / "job.json", {}) or {}
             meta = job.get("meta") or {}
-            if (current or meta.get("report") == incident.REPORT_VERSION) and meta.get("creds", []) == pend:
+            if meta.get("report") == incident.REPORT_VERSION:
                 return None
-        return _report_job(d, meta={"report": incident.REPORT_VERSION, "creds": pend}, include_creds=include_creds)
+        return _report_job(d, meta={"report": incident.REPORT_VERSION}, include_creds=False)
 
 
 def refresh_stale_reports(wait=True, stop_event=None, log=None):

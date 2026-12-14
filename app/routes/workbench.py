@@ -477,6 +477,17 @@ def api_entities_delete(slug):
         return _err(e, 409)
 
 
+@workbench_bp.route("/api/inv/<slug>/entities/suggested/discard", methods=["POST"])
+def api_entities_suggested_discard(slug):
+    d = _json()
+    try:
+        vals = d.get("values") or ([d["value"]] if d.get("value") else [])
+        suggested = wb.discard_suggested(slug, vals)
+        return jsonify({"status": "discarded", "suggested": suggested})
+    except (ValueError, FileNotFoundError) as e:
+        return _err(e)
+
+
 @workbench_bp.route("/api/inv/<slug>/network/<jid>/findings/convert", methods=["POST"])
 def api_findings_convert(slug, jid):
     _json()
