@@ -1952,8 +1952,19 @@ def _account_profiles(res, model, ed=None):
         p["is_compromised"] = bool(reasons)
         p["compromise_reasons"] = reasons
         p["targets"].sort(key=lambda t: (not t["after_lock"], -t["locked"], -t["bad"], -t["ok"], t["label"]))
+        t_total = len(p["targets"])
         p["targets"] = p["targets"][:25]
-        p["top_sources"] = [[k, n] for k, n in p.pop("_sources").most_common(10)]
+        t_omit = max(0, t_total - len(p["targets"]))
+        p["targets_total"] = t_total
+        p["targets_omitted"] = t_omit
+        p["targets_more_label"] = f"+{t_omit} more" if t_omit else ""
+        src_ctr = p.pop("_sources")
+        s_total = len(src_ctr)
+        p["top_sources"] = [[k, n] for k, n in src_ctr.most_common(10)]
+        s_omit = max(0, s_total - len(p["top_sources"]))
+        p["sources_total"] = s_total
+        p["sources_omitted"] = s_omit
+        p["sources_more_label"] = f"+{s_omit} more" if s_omit else ""
         p["top_programs"] = [[k, n] for k, n in p.pop("_programs").most_common(8)]
         p["top_os_users"] = [[k, n] for k, n in p.pop("_os_users").most_common(8)]
         p["top_via"] = [[k, n] for k, n in p.pop("_via").most_common(8)]
@@ -2596,6 +2607,7 @@ def _compute_compromise_chains(
         links=ev_in["links"],
         aliases=ev_in["aliases"],
         compromised_hosts=ev_in["compromised_hosts"],
+        witness_resolver=ev_in.get("witness_resolver"),
     )
     if ev_cov is not None:
         ev_model["coverage"] = ev_cov
@@ -2663,64 +2675,82 @@ def _compute_compromise_chains(
             return nid_by_bare_acct[_bare_acct(low)]
         return None
 
-    # Item A: Derive post-reset alerts from the evidence itself (`ev_model["inference"]["post_reset_uses"]`)
-    # PLUS any `used_after_reset` hypotheses, independent of Dijkstra hop status (so recurring logons
-    # before + after a reset keep `confirmed`/`plausible` AND surface the post-reset warning!).
-    post_reset_principals = set()
-    post_reset_accts = set()
-    post_reset_target_nids = set()
-    post_reset_target_lows = set()
+    # Finding 4 (18.87): Scope post-reset alerts strictly to canonical account principals (NEVER by host!),
+    # and always name the affected account explicitly in every badge/alert so one account's post-reset use
+    # on a shared host can NEVER bleed onto another account's chain or credential row.
+    post_reset_by_principal = {}    # canonical_principal_low -> display account label
+    post_reset_by_label = {}        # raw_account_low -> display account label
     post_reset_alerts = []
+
+    def _reg_post_reset(prin_val: str, disp_val: str):
+        pl = str(prin_val or "").strip().lower()
+        dl = str(disp_val or prin_val or "").strip()
+        if pl and pl not in post_reset_by_principal:
+            post_reset_by_principal[pl] = dl or pl
+        if dl:
+            post_reset_by_label.setdefault(dl.lower(), dl)
+            if dl not in post_reset_alerts:
+                post_reset_alerts.append(dl)
+
     for pru in ((ev_model.get("inference") or {}).get("post_reset_uses") or ()):
-        pr_p = str(pru.get("principal") or "").strip().lower()
-        pr_a = str(pru.get("account") or pr_p).strip()
-        if pr_p:
-            post_reset_principals.add(pr_p)
-            post_reset_accts.add(pr_p)
-        if pr_a:
-            post_reset_accts.add(pr_a.lower())
-            if pr_a not in post_reset_alerts:
-                post_reset_alerts.append(pr_a)
-        for th in (pru.get("target_hosts") or ()):
-            if th:
-                post_reset_target_lows.add(str(th).lower())
-        l_oid = pru.get("logon_obs_id")
-        if l_oid and l_oid in obs_entity_meta:
-            tn = obs_entity_meta[l_oid].get("to_nid")
-            if tn:
-                post_reset_target_nids.add(tn)
+        _reg_post_reset(pru.get("principal") or "", pru.get("account") or pru.get("principal") or "")
     for oid_h, h_val in hyps.items():
         if h_val.get("status") == "used_after_reset":
             o_h = obs_by_id.get(oid_h) or {}
+            m_h = obs_entity_meta.get(oid_h) or {}
+            for k_nid in (m_h.get("from_nid"), m_h.get("to_nid")):
+                nd_k = nodes.get(k_nid) or {}
+                if nd_k.get("typ") == "account":
+                    _reg_post_reset(nd_k.get("principal") or nd_k.get("label") or "", nd_k.get("label") or "")
             if str(o_h.get("subject_typ") or "").lower() in ("account", "user") and o_h.get("subject_val"):
-                sv = str(o_h["subject_val"])
-                post_reset_accts.add(sv.lower())
-                if sv not in post_reset_alerts:
-                    post_reset_alerts.append(sv)
+                _reg_post_reset(str(o_h["subject_val"]), str(o_h["subject_val"]))
             if str(o_h.get("target_typ") or "").lower() in ("account", "user") and o_h.get("target_val"):
-                tv = str(o_h["target_val"])
-                post_reset_accts.add(tv.lower())
-                if tv not in post_reset_alerts:
-                    post_reset_alerts.append(tv)
-            tn = (obs_entity_meta.get(oid_h) or {}).get("to_nid")
-            if tn:
-                post_reset_target_nids.add(tn)
+                _reg_post_reset(str(o_h["target_val"]), str(o_h["target_val"]))
     if post_reset_alerts and isinstance(res, dict):
         res["post_reset_alerts"] = list(post_reset_alerts)
 
-    def _target_has_post_reset(target_nid: str) -> bool:
+    def _post_reset_label_for_node(nid: str | None) -> str:
+        if not nid or not post_reset_alerts:
+            return ""
+        nd = nodes.get(nid) or {}
+        if nd.get("typ") != "account":
+            return ""
+        prin_l = str(nd.get("principal") or "").strip().lower()
+        if prin_l and prin_l in post_reset_by_principal:
+            return post_reset_by_principal[prin_l]
+        lbl_l = str(nd.get("label") or "").strip().lower()
+        if lbl_l and lbl_l in post_reset_by_label:
+            return post_reset_by_label[lbl_l]
+        return ""
+
+    def _chain_post_reset_accounts(target_nid: str, hops_list: list[dict], win_oid: str) -> list[str]:
+        """Return ONLY the post-reset account(s) that ARE the target principal or are actually traversed
+        by this winning chain (`hops_list` / `win_oid`). Never matches unrelated accounts on a shared host."""
         if not post_reset_alerts:
-            return False
-        if target_nid in post_reset_target_nids:
-            return True
-        nd = nodes.get(target_nid) or {}
-        lbl_l = str(nd.get("label") or "").lower()
-        prin_l = str(nd.get("principal") or "").lower()
-        return (
-            lbl_l in post_reset_target_lows
-            or lbl_l in post_reset_accts
-            or prin_l in post_reset_principals
-        )
+            return []
+        found: list[str] = []
+
+        def _add_nid(nid: str | None):
+            lbl = _post_reset_label_for_node(nid)
+            if lbl and lbl not in found:
+                found.append(lbl)
+
+        _add_nid(target_nid)
+        for hp in (hops_list or ()):
+            _add_nid(hp.get("from_id"))
+            _add_nid(hp.get("to_id"))
+        if win_oid:
+            m_w = obs_entity_meta.get(win_oid) or {}
+            _add_nid(m_w.get("from_nid"))
+            _add_nid(m_w.get("to_nid"))
+        return found
+
+    def _format_post_reset_badge(accts: list[str]) -> str:
+        uar_txt = temporal.STATUS_TEXT["used_after_reset"]
+        clean = [a for a in (accts or ()) if a]
+        if clean:
+            return f"{', '.join(clean)}: {uar_txt}"
+        return uar_txt
 
     # Project `ev_model["inference"]["hypotheses"]` directly to each evaluated target entity
     paths_by_target = {}
@@ -2769,16 +2799,21 @@ def _compute_compromise_chains(
                     t_end = hops_list[-1]["t0"] if hops_list and hops_list[-1]["t0"] is not None else t_start
                     t_span = int(max(0, (t_end - t_start))) if (t_end is not None and t_start is not None) else None
                     lk, lk_lbl = _chain_status_label(st_key)
-                    has_pru = (st_key == "used_after_reset") or _target_has_post_reset(target_nid)
-                    uar_txt = temporal.STATUS_TEXT["used_after_reset"]
-                    if has_pru and uar_txt not in lk_lbl:
-                        lk_lbl = f"{lk_lbl} · {uar_txt}"
+                    pru_accts = _chain_post_reset_accounts(target_nid, hops_list, win_oid)
+                    has_pru = (st_key == "used_after_reset") or bool(pru_accts)
+                    uar_txt = _format_post_reset_badge(pru_accts) if has_pru else ""
+                    if has_pru and uar_txt:
+                        if st_key == "used_after_reset":
+                            lk_lbl = uar_txt
+                        elif temporal.STATUS_TEXT["used_after_reset"] not in lk_lbl:
+                            lk_lbl = f"{lk_lbl} · {uar_txt}"
                     rec = {
                         "target_id": target_nid, "target": nodes[target_nid]["label"], "target_kind": target_kind,
                         "cred_refs": [],
                         "status": st_key, "status_text": temporal.STATUS_TEXT[st_key],
                         "likelihood": lk, "likelihood_label": lk_lbl,
                         "used_after_reset": bool(has_pru),
+                        "post_reset_accounts": list(pru_accts),
                         "post_reset_note": uar_txt if has_pru else "",
                         "hop_count": len(hops_list),
                         "t_start": int(t_start) if t_start is not None else None,
@@ -2861,12 +2896,15 @@ def _compute_compromise_chains(
         cred_target_nids.append((c, t_nid))
         direct_ab = bool(c.get("direct_abuse"))
         hygiene_ctx = bool(c.get("is_hygiene_ctx"))
-        has_acct_pru = bool(
-            (acc and acc.lower() in post_reset_accts)
-            or (t_nid and _target_has_post_reset(t_nid))
-        )
-        if has_acct_pru:
-            uar_msg = temporal.STATUS_TEXT["used_after_reset"]
+        cred_pru_lbl = ""
+        if acc and acc.lower() != "not named":
+            cred_pru_lbl = (
+                post_reset_by_label.get(acc.lower())
+                or post_reset_by_principal.get(acc.lower())
+                or _post_reset_label_for_node(t_nid)
+            )
+        if cred_pru_lbl:
+            uar_msg = _format_post_reset_badge([cred_pru_lbl])
             c["used_after_reset"] = True
             if uar_msg not in c["risk_reasons"]:
                 c["risk_reasons"].insert(0, uar_msg)
@@ -2879,7 +2917,7 @@ def _compute_compromise_chains(
             c["chain_blocked"] = rec["blocked_reason"]
             if rec.get("used_after_reset") or rec["status"] == "used_after_reset":
                 c["used_after_reset"] = True
-                uar_msg = temporal.STATUS_TEXT["used_after_reset"]
+                uar_msg = rec.get("post_reset_note") or _format_post_reset_badge(rec.get("post_reset_accounts") or ([cred_pru_lbl] if cred_pru_lbl else []))
                 if uar_msg not in c["risk_reasons"]:
                     c["risk_reasons"].insert(0, uar_msg)
             if rec["status"] == "confirmed" and c["tier"] == "at_risk":
@@ -2942,7 +2980,7 @@ def _compute_compromise_chains(
             b["chain_blocked"] = rec["blocked_reason"]
             if rec.get("used_after_reset") or rec["status"] == "used_after_reset":
                 b["used_after_reset"] = True
-                uar_msg = temporal.STATUS_TEXT["used_after_reset"]
+                uar_msg = rec.get("post_reset_note") or _format_post_reset_badge(rec.get("post_reset_accounts") or [])
                 if uar_msg not in b["reasons"]:
                     b["reasons"].insert(0, uar_msg)
                 if not b.get("post_use"):

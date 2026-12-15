@@ -30,6 +30,7 @@ Core invariants:
 """
 from __future__ import annotations
 
+import hashlib
 import heapq
 import json
 import re
@@ -64,6 +65,7 @@ CREATE TABLE IF NOT EXISTS ev_obs_occ (
     count INTEGER NOT NULL DEFAULT 1,
     source TEXT NOT NULL DEFAULT '',
     session_id TEXT NOT NULL DEFAULT '',
+    proof_ref TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (obs_id, t, source, session_id)
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS ev_alias (
@@ -482,9 +484,18 @@ def observations_from_step(step: dict) -> list[dict]:
     }]
 
 
+def _stable_obs_id(prefix: str, *parts) -> str:
+    """Deterministic, order-independent observation ID derived strictly from scoped content & proof lineage
+    (never from enumerate ordinals, so inserting/reordering unrelated observations never shifts IDs)."""
+    raw = "|".join(str(p or "").strip().lower() for p in parts)
+    digest = hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
+    return f"{prefix}:{digest}"
+
+
 def compact_occurrences(timestamps, bucket_s: float = 60.0) -> list[tuple[float, float, int]]:
-    """Compact raw timestamps into sorted (t_start, t_end, count) occurrence spans within `bucket_s`
-    so recurring observations stay compact at 1.6M events without collapsing across real time gaps."""
+    """Compact raw timestamps into sorted fixed-boundary (non-chaining) `(t_start, t_end, count)` buckets.
+    Never chains adjacent windows: events every 59s over an hour stay as discrete <60s buckets,
+    never collapsing into one continuous hour-long span."""
     pts = []
     for item in (timestamps or ()):
         if isinstance(item, (list, tuple)):
@@ -501,19 +512,24 @@ def compact_occurrences(timestamps, bucket_s: float = 60.0) -> list[tuple[float,
             pts.append((t0, t0, 1))
     if not pts:
         return []
-    pts.sort(key=lambda x: (x[0], x[1]))
-    out: list[tuple[float, float, int]] = []
-    cur_t0, cur_t1, cur_n = pts[0]
-    for t0, t1, n in pts[1:]:
-        if bucket_s > 0 and t0 <= cur_t1 + bucket_s:
-            if t1 > cur_t1:
-                cur_t1 = t1
-            cur_n += n
+    if bucket_s <= 0:
+        by_exact: dict[float, int] = {}
+        for t0, _t1, n in pts:
+            by_exact[t0] = by_exact.get(t0, 0) + n
+        return [(t, t, cnt) for t, cnt in sorted(by_exact.items())]
+    buckets: dict[int, list] = {}
+    for t0, t1, n in pts:
+        bid = int(t0 // bucket_s)
+        cur = buckets.get(bid)
+        if cur is None:
+            buckets[bid] = [t0, t1, n]
         else:
-            out.append((cur_t0, cur_t1, cur_n))
-            cur_t0, cur_t1, cur_n = t0, t1, n
-    out.append((cur_t0, cur_t1, cur_n))
-    return out
+            if t0 < cur[0]:
+                cur[0] = t0
+            if t1 > cur[1]:
+                cur[1] = t1
+            cur[2] += n
+    return [(b[0], b[1], b[2]) for b in sorted(buckets.values(), key=lambda x: (x[0], x[1]))]
 
 
 _LOCAL_DOMAIN_MARKERS = frozenset({".", "local", "localhost", "localmachine", "builtin"})
@@ -871,7 +887,7 @@ def _obs_hosts(obs: dict, alias_map: dict[tuple[str, str], str]) -> set[str]:
     return out
 
 
-def _obs_occurrences(obs: dict) -> list[tuple[float, float, int]]:
+def _obs_occurrences_with_proof(obs: dict) -> list[tuple[float, float, int, str]]:
     occs = obs.get("occurrences")
     if occs:
         out = []
@@ -880,9 +896,10 @@ def _obs_occurrences(obs: dict) -> list[tuple[float, float, int]]:
                 t0 = float(it[0])
                 t1 = float(it[1]) if it[1] is not None else t0
                 cnt = int(it[2]) if len(it) >= 3 and it[2] is not None else 1
-                out.append((t0, max(t0, t1), max(1, cnt)))
+                pref = str(it[3]) if len(it) >= 4 and it[3] is not None else ""
+                out.append((t0, max(t0, t1), max(1, cnt), pref))
             elif isinstance(it, (int, float)):
-                out.append((float(it), float(it), 1))
+                out.append((float(it), float(it), 1, ""))
         if out:
             out.sort(key=lambda x: (x[0], x[1]))
             return out
@@ -891,7 +908,13 @@ def _obs_occurrences(obs: dict) -> list[tuple[float, float, int]]:
         return []
     ft0 = float(t0)
     ft1 = float(obs["t1"]) if obs.get("t1") is not None else ft0
-    return [(ft0, max(ft0, ft1), 1)]
+    prefs = obs.get("proof_refs") or ()
+    p0 = str(prefs[0]) if prefs else ""
+    return [(ft0, max(ft0, ft1), 1, p0)]
+
+
+def _obs_occurrences(obs: dict) -> list[tuple[float, float, int]]:
+    return [(t0, t1, cnt) for t0, t1, cnt, _ in _obs_occurrences_with_proof(obs)]
 
 
 def _pair_clock_skew(u: dict, v: dict) -> tuple[float, float, float]:
@@ -1022,14 +1045,16 @@ def _eval_hop_time(
     *,
     anchor_link: bool = False,
     rev_ctx: dict | None = None,
+    witness_resolver=None,
 ) -> tuple[str, float | None]:
     """Evaluate forward temporal validity of moving from `u` (arrived at `u_arr`) to `v`.
-    Returns `(state, next_arr)` where state is one of:
-      - 'ok': strictly ordered forward transition with earliest valid arrival time `next_arr`
-      - 'used_after_reset': same principal succeeded logging on after its password was reset
-      - 'ambiguous': unknown timestamp OR cross-source clock uncertainty intervals overlap
-      - 'revoked': `u` expired or was invalidated before `v`
-      - 'before': `v` strictly ended before `u_arr - comb_skew`
+
+    Strict witness invariant (Finding 3):
+      - A hop may ONLY land on an ACTUAL observed witness timestamp at or after arrival (`u_arr`).
+      - NEVER invents an arrival inside a span `(o0, o1)` where nothing was observed.
+      - Revocation is ALWAYS checked at the exact landing witness timestamp `t_w` (not at an earlier `o0`).
+      - Legacy first-last spans (`o0 < o1`) are NEVER treated as continuous access (evaluated ONLY at
+        concrete observed endpoints `[o0, o1]`, or exact store witnesses via `witness_resolver` when `count > 2`).
     """
     u_skew, v_skew, comb_skew = (0.0, 0.0, 0.0) if anchor_link else _pair_clock_skew(u, v)
 
@@ -1037,29 +1062,61 @@ def _eval_hop_time(
     if v_kind == "unknown" or (v.get("t0") is None and not v.get("occurrences")):
         return "ambiguous", None
 
+    def _eval_witnesses(witness_times: list[float]) -> tuple[str, float | None, bool, bool, float | None, bool]:
+        saw_ambig = False
+        saw_uar = False
+        uar_t: float | None = None
+        saw_rev = False
+        for t_w in witness_times:
+            if t_w < u_arr - comb_skew:
+                continue
+            if comb_skew > 0 and t_w <= u_arr + comb_skew:
+                saw_ambig = True
+                continue
+            rev_st = _check_revocation_at(u, v, t_w, u_skew, v_skew, rev_ctx)
+            if rev_st == "used_after_reset":
+                saw_uar = True
+                if uar_t is None or t_w < uar_t:
+                    uar_t = t_w
+                continue
+            if rev_st == "revoked":
+                saw_rev = True
+                continue
+            return "ok", t_w, saw_ambig, saw_uar, uar_t, saw_rev
+        return "", None, saw_ambig, saw_uar, uar_t, saw_rev
+
     if v_kind == "recurring":
         occs = _obs_occurrences(v)
         if not occs:
             return "ambiguous", None
         saw_ambig = False
         saw_used_after_reset = False
+        uar_best_t: float | None = None
         saw_revoked = False
-        for o0, o1, _ in occs:
-            rev_st = _check_revocation_at(u, v, o0, u_skew, v_skew, rev_ctx)
-            if rev_st == "used_after_reset":
-                saw_used_after_reset = True
-                continue
-            if rev_st == "revoked":
-                saw_revoked = True
-                continue
+        for o0, o1, cnt in occs:
             if o1 < u_arr - comb_skew:
                 continue
-            if comb_skew > 0 and o1 < u_arr + comb_skew and o0 <= u_arr + comb_skew:
+            if o0 == o1:
+                w_times = [o0]
+            elif cnt > 2 and o0 < u_arr + comb_skew and witness_resolver is not None:
+                resolved = witness_resolver(v, o0, o1)
+                w_times = sorted(set(resolved)) if resolved else [o0, o1]
+            else:
+                # Concrete observed endpoints only — NEVER invent an unobserved interior point!
+                w_times = [o0, o1]
+            st_w, land_t, amb, uar, ut, rev = _eval_witnesses(w_times)
+            if st_w == "ok":
+                return "ok", land_t
+            if amb:
                 saw_ambig = True
-                continue
-            return "ok", max(u_arr, o0)
+            if uar:
+                saw_used_after_reset = True
+                if ut is not None and (uar_best_t is None or ut < uar_best_t):
+                    uar_best_t = ut
+            if rev:
+                saw_revoked = True
         if saw_used_after_reset:
-            return "used_after_reset", occs[-1][0]
+            return "used_after_reset", uar_best_t if uar_best_t is not None else occs[-1][1]
         if saw_ambig:
             return "ambiguous", None
         if saw_revoked:
@@ -1070,22 +1127,18 @@ def _eval_hop_time(
     v1 = float(v["t1"]) if v.get("t1") is not None else v0
     if v1 < v0:
         v1 = v0
-
-    rev_st = _check_revocation_at(u, v, v0, u_skew, v_skew, rev_ctx)
-    if rev_st == "used_after_reset":
-        return "used_after_reset", v0
-    if rev_st == "revoked":
-        return "revoked", None
-
-    if v1 < u_arr - comb_skew:
-        return "before", None
-
-    # Cross-source symmetric clock overlap: if `v` is a point/short window whose entire span lies
-    # within `u_arr ± comb_skew`, the true temporal order between the two sources cannot be established!
-    if comb_skew > 0 and v0 < u_arr + comb_skew and v1 <= u_arr + comb_skew:
+    # Legacy first-last spans on `point` are also NEVER continuous access: only concrete endpoints `[v0, v1]`!
+    w_pts = [v0] if v0 == v1 else [v0, v1]
+    st_w, land_t, saw_ambig, saw_uar, uar_t, saw_rev = _eval_witnesses(w_pts)
+    if st_w == "ok":
+        return "ok", land_t
+    if saw_uar:
+        return "used_after_reset", uar_t if uar_t is not None else v1
+    if saw_ambig:
         return "ambiguous", None
-
-    return "ok", max(u_arr, v0)
+    if saw_rev:
+        return "revoked", None
+    return "before", None
 
 
 def _link_scope(lk: dict, alias_map: dict[tuple[str, str], str]) -> tuple[str, str]:
@@ -1112,6 +1165,7 @@ def build_temporal_model(
     shared_infra: set[str] | tuple[str, ...] | list[str] = (),
     compromised_hosts: dict[str, float] | None = None,
     max_expansions: int | None = None,
+    witness_resolver=None,
 ) -> dict:
     """Build dual-projection temporal evidence model (canvas + strictly directed causal inference).
 
@@ -1354,7 +1408,10 @@ def build_temporal_model(
                     continue
                 v = obs_by_id[v_id]
                 is_anc_link = bool(lk.get("anchor_entry"))
-                st, nxt_t = _eval_hop_time(u, arr_t, v, anchor_link=is_anc_link, rev_ctx=rev_ctx)
+                st, nxt_t = _eval_hop_time(
+                    u, arr_t, v, anchor_link=is_anc_link, rev_ctx=rev_ctx,
+                    witness_resolver=witness_resolver,
+                )
                 if st == "used_after_reset":
                     ek = str(lk.get("edge_kind") or "").lower()
                     hop_rec = {
@@ -1574,7 +1631,22 @@ def build_temporal_model(
     }
 
 
-def _extract_rev_from_raw(t_v, h_v, src_v: str, raw_v, out_list: list[dict], fam_mod_ref: list):
+def _norm_session_id(val) -> str:
+    s = str(val or "").strip()
+    if not s or s.lower() in ("-", "0x0", "0x00000000", "(null)", "none"):
+        return ""
+    return s
+
+
+def _extract_rev_from_raw(
+    t_v,
+    h_v,
+    src_v: str,
+    raw_v,
+    out_list: list[dict],
+    fam_mod_ref: list,
+    proof_ref: str = "",
+):
     """Streaming inline precheck + generic family parse for a single raw log line.
     Uses zero-allocation regex precheck so non-matching rows keep O(1) memory."""
     if not raw_v or t_v is None:
@@ -1602,9 +1674,9 @@ def _extract_rev_from_raw(t_v, h_v, src_v: str, raw_v, out_list: list[dict], fam
         return
     host_v = str(flds.get("computer") or flds.get("host") or h_v or "").strip()
     sid_v = str(flds.get("target_sid") or flds.get("subject_sid") or flds.get("sid") or "").strip()
-    sess_v = str(
+    sess_v = _norm_session_id(
         flds.get("target_logon_id") or flds.get("subject_logon_id") or flds.get("session_id") or ""
-    ).strip()
+    )
     out_list.append({
         "raw_account": acct,
         "domain": dom,
@@ -1615,6 +1687,7 @@ def _extract_rev_from_raw(t_v, h_v, src_v: str, raw_v, out_list: list[dict], fam
         "source": src_v or fam_name or "audit",
         "session_id": sess_v,
         "summary": f"{rev_k} ({acct})",
+        "proof_ref": str(proof_ref or ""),
     })
 
 
@@ -1622,16 +1695,23 @@ def _scan_mapper_db_ro(ed: str | Path | None) -> dict:
     """Read-only streaming scan of stored mapper.db rows (`auth_block`, `anom_hit`, `kind_ex` + `sample_ev`)
     using `?mode=ro` (ZERO DDL, ZERO writes).
 
-    Memory bound:
-      - Streams every SQLite cursor inline with `_REV_PRECHECK_RE` so non-matching rows are discarded
-        immediately (never accumulated in a raw list).
-      - Compacts recurring auth occurrences into 60s spans per `(account, domain, host, source, outcome)`.
-    Coverage integrity:
+    Memory bound & invariants (Findings 1, 2, 3):
+      - Streams every SQLite cursor inline so non-matching rows are discarded immediately (O(1) per row).
+      - Uses uncapped per-event facts from `auth_block` (every host, every source IP, per-event outcome,
+        scoped by SID, session_id, event kind, and outcome).
+      - Compacts recurring occurrences into FIXED non-chaining 60s buckets (`int(t // 60)`) with
+        order-independent `[min_t, max_t, count, min_proof_ref, max_proof_ref]` tuples.
       - Records any SQLite or decompression failure in `out["errors"]` (NEVER silently swallowed).
     """
     out = {
-        "auth_recurring": {},   # (acct_low, dom_low, host_low, source, outcome) -> [t0, t1, cur_w0, cur_w1, cur_n, occs, raw_acct, raw_dom, raw_host, kind, sid]
-        "revocations": [],      # [{raw_account, domain, host, sid, t, kind, source, session_id, summary}]
+        # (acct_l, dom_l, sid_l, host_l, st_name, sess_l, ev_kind_l, ev_out) ->
+        #   [buckets_dict, raw_acct, raw_dom, raw_host, ev_kind_l, sid_raw, sess_raw]
+        "auth_host": {},
+        # (sip_l, acct_l, dom_l, sid_l, st_name, sess_l, ev_kind_l, ev_out) ->
+        #   [buckets_dict, raw_sip, raw_acct, raw_dom, ev_kind_l, sid_raw, sess_raw]
+        "auth_src": {},
+        "has_auth_block": False,
+        "revocations": [],      # [{raw_account, domain, host, sid, t, kind, source, session_id, summary, proof_ref}]
         "errors": [],           # explicit read/decompress errors surfaced to coverage ("Not fully checked")
         "eligible": 0,
         "scanned": 0,
@@ -1643,19 +1723,24 @@ def _scan_mapper_db_ro(ed: str | Path | None) -> dict:
         return out
     con = None
     fam_mod_ref: list = []
+    _rev_eids = frozenset({"4722", "4723", "4724", "4725", "4726", "4740", "4767", "4634", "4647"})
     try:
         con = sqlite3.connect(f"file:{dbp.as_posix()}?mode=ro", uri=True, timeout=5.0)
         tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
 
         if "auth_block" in tables:
             out["eligible"] += 1
-            rec_map = out["auth_recurring"]
+            host_map = out["auth_host"]
+            src_map = out["auth_src"]
+            revs = out["revocations"]
             auth_err = False
-            for (blob,) in con.execute("SELECT data FROM auth_block ORDER BY tmin, id"):
+            loads = json.loads
+            decompress = zlib.decompress
+            for blk_id, blob in con.execute("SELECT id, data FROM auth_block ORDER BY tmin, id"):
                 if not blob:
                     continue
                 try:
-                    lines = zlib.decompress(blob).decode("utf-8", errors="replace").splitlines()
+                    lines = decompress(blob).decode("utf-8", errors="replace").splitlines()
                 except (zlib.error, OSError, ValueError) as exc:
                     if not auth_err:
                         out["errors"].append(f"stored evidence could not be fully read (auth_block: {type(exc).__name__})")
@@ -1665,14 +1750,15 @@ def _scan_mapper_db_ro(ed: str | Path | None) -> dict:
                     if not ln:
                         continue
                     try:
-                        item = json.loads(ln)
+                        item = loads(ln)
                         if not isinstance(item, list) or len(item) < 3:
                             continue
-                        t_val, _, ev = item[0], item[1], item[2]
+                        t_val, ev_key, ev = item[0], item[1], item[2]
                         if not isinstance(ev, dict):
                             continue
                     except ValueError:
                         continue
+                    out["has_auth_block"] = True
                     t = float(t_val) if t_val is not None else None
                     acct_raw = str(ev.get("account") or "").strip()
                     dom_raw = str(ev.get("target") or ev.get("domain") or "").strip()
@@ -1682,68 +1768,101 @@ def _scan_mapper_db_ro(ed: str | Path | None) -> dict:
                     host_raw = str(ev.get("target_host") or ev.get("host") or "").strip()
                     host_l = host_raw.lower()
                     sid_raw = str(ev.get("sid") or ev.get("target_sid") or ev.get("subject_sid") or "").strip()
+                    sid_l = sid_raw.lower()
                     st_name = str(ev.get("sourcetype") or "auth").strip()
                     res_l = str(ev.get("result") or "").strip().lower()
                     code_s = str(ev.get("code") or "").strip()
                     eid = code_s.split(" ", 1)[0] if code_s else ""
-                    ev_kind = str(ev.get("kind") or "logon")
-                    if res_l != "success" or eid in (
-                        "4722", "4723", "4724", "4725", "4726", "4740", "4767", "4634", "4647",
-                    ) or ev_kind not in ("logon", "kerberos"):
+                    ev_kind_l = str(ev.get("kind") or "logon").strip().lower()
+                    sess_raw = _norm_session_id(ev.get("logon_id") or ev.get("session_id"))
+                    sess_l = sess_raw.lower()
+                    pref = f"auth:{ev_key}" if ev_key else f"auth_block:{blk_id}:{t_val}"
+                    rev_k = ""
+                    if res_l != "success" or eid in _rev_eids or ev_kind_l not in ("logon", "kerberos"):
                         rev_k = revocation_kind_from_fields(
                             "windows_security" if eid.isdigit() else st_name,
-                            {"event_id": eid, "result": res_l, "meaning": ev.get("meaning") or "", "action": ev_kind},
+                            {"event_id": eid, "result": res_l, "meaning": ev.get("meaning") or "", "action": ev_kind_l},
                         )
                         if rev_k and t is not None:
-                            out["revocations"].append({
+                            revs.append({
                                 "raw_account": acct_raw, "domain": dom_raw, "host": host_raw, "sid": sid_raw,
                                 "t": t, "kind": rev_k, "source": st_name,
-                                "session_id": str(ev.get("logon_id") or ev.get("session_id") or ""),
+                                "session_id": sess_raw,
                                 "summary": str(ev.get("meaning") or rev_k),
+                                "proof_ref": pref,
                             })
-                    if t is None or not host_l:
+                    if t is None:
+                        continue
+                    # Non-logon account-change events (e.g. 4724 password reset) are already recorded as revocations
+                    if rev_k and ev_kind_l not in ("logon", "kerberos"):
                         continue
                     ev_out = OUTCOME_EFFECT if res_l == "success" else OUTCOME_FAILED
-                    key = (acct_raw.lower(), dom_raw.lower(), host_l, st_name, ev_out)
-                    st = rec_map.get(key)
-                    if st is None:
-                        rec_map[key] = [t, t, t, t, 1, [], acct_raw, dom_raw, host_raw, ev_kind, sid_raw]
-                    else:
-                        if t < st[0]:
-                            st[0] = t
-                        if t > st[1]:
-                            st[1] = t
-                        if t <= st[3] + 60.0 and t >= st[2] - 60.0:
-                            if t > st[3]:
-                                st[3] = t
-                            if t < st[2]:
-                                st[2] = t
-                            st[4] += 1
+                    bid = int(t // 60)
+                    acct_l = acct_raw.lower()
+                    dom_l = dom_raw.lower()
+                    if host_l:
+                        hkey = (acct_l, dom_l, sid_l, host_l, st_name, sess_l, ev_kind_l, ev_out)
+                        hst = host_map.get(hkey)
+                        if hst is None:
+                            host_map[hkey] = [{bid: [t, t, 1, pref, pref]}, acct_raw, dom_raw, host_raw, ev_kind_l, sid_raw, sess_raw]
                         else:
-                            st[5].append((st[2], st[3], st[4]))
-                            st[2] = t
-                            st[3] = t
-                            st[4] = 1
+                            bmap = hst[0]
+                            b = bmap.get(bid)
+                            if b is None:
+                                bmap[bid] = [t, t, 1, pref, pref]
+                            else:
+                                b[2] += 1
+                                if t < b[0] or (t == b[0] and pref < b[3]):
+                                    b[0] = t
+                                    b[3] = pref
+                                if t > b[1] or (t == b[1] and pref < b[4]):
+                                    b[1] = t
+                                    b[4] = pref
+                    sip_raw = str(ev.get("ip") or ev.get("src_ip") or "").strip()
+                    if sip_raw and sip_raw not in ("-", "::", "0.0.0.0") and any(ch.isdigit() for ch in sip_raw):
+                        skey = (sip_raw.lower(), acct_l, dom_l, sid_l, st_name, sess_l, ev_kind_l, ev_out)
+                        sst = src_map.get(skey)
+                        if sst is None:
+                            src_map[skey] = [{bid: [t, t, 1, pref, pref]}, sip_raw, acct_raw, dom_raw, ev_kind_l, sid_raw, sess_raw]
+                        else:
+                            bmap = sst[0]
+                            b = bmap.get(bid)
+                            if b is None:
+                                bmap[bid] = [t, t, 1, pref, pref]
+                            else:
+                                b[2] += 1
+                                if t < b[0] or (t == b[0] and pref < b[3]):
+                                    b[0] = t
+                                    b[3] = pref
+                                if t > b[1] or (t == b[1] and pref < b[4]):
+                                    b[1] = t
+                                    b[4] = pref
             if not auth_err:
                 out["scanned"] += 1
 
         # Stream stored anom_hit + kind_ex/sample_ev inline (ZERO raw_candidates buffering!)
         if "anom_hit" in tables:
             out["eligible"] += 1
-            for t_v, h_v, idx_v, st_v, raw_v in con.execute(
-                "SELECT t, host, idx, st, raw FROM anom_hit WHERE raw IS NOT NULL"
+            for rid, t_v, h_v, idx_v, st_v, raw_v in con.execute(
+                "SELECT rowid, t, host, idx, st, raw FROM anom_hit WHERE raw IS NOT NULL"
             ):
                 if raw_v and t_v is not None and _has_rev_token(raw_v if isinstance(raw_v, str) else str(raw_v)):
                     src_s = f"{idx_v} · {st_v}" if idx_v else str(st_v or "")
-                    _extract_rev_from_raw(t_v, h_v, src_s, raw_v, out["revocations"], fam_mod_ref)
+                    _extract_rev_from_raw(
+                        t_v, h_v, src_s, raw_v, out["revocations"], fam_mod_ref,
+                        proof_ref=f"anom_hit:{rid}",
+                    )
             out["scanned"] += 1
         if {"kind_ex", "sample_ev"} <= tables:
             out["eligible"] += 1
-            for t_v, raw_v in con.execute(
-                "SELECT DISTINCT e.t, e.raw FROM kind_ex x JOIN sample_ev e ON e.id = x.ev WHERE e.raw IS NOT NULL"
+            for eid_v, t_v, raw_v in con.execute(
+                "SELECT DISTINCT e.id, e.t, e.raw FROM kind_ex x JOIN sample_ev e ON e.id = x.ev WHERE e.raw IS NOT NULL"
             ):
                 if raw_v and t_v is not None and _has_rev_token(raw_v if isinstance(raw_v, str) else str(raw_v)):
-                    _extract_rev_from_raw(t_v, "", "", raw_v, out["revocations"], fam_mod_ref)
+                    _extract_rev_from_raw(
+                        t_v, "", "", raw_v, out["revocations"], fam_mod_ref,
+                        proof_ref=f"sample_ev:{eid_v}",
+                    )
             out["scanned"] += 1
     except sqlite3.Error as exc:
         out["errors"].append(f"stored evidence could not be fully read ({type(exc).__name__}: {exc})")
@@ -1751,6 +1870,106 @@ def _scan_mapper_db_ro(ed: str | Path | None) -> dict:
         if con is not None:
             con.close()
     return out
+
+
+def _make_auth_witness_resolver(ed: str | Path | None, resolver: PrincipalResolver):
+    """Build a lazy, cached, read-only exact-timestamp witness resolver over `auth_block`
+    for fixed 60s buckets with `count > 2` when an arrival falls strictly inside `(o0, o1)`."""
+    if not ed:
+        return None
+    dbp = Path(ed) / "mapper.db"
+    if not dbp.is_file():
+        return None
+    cache: dict[tuple[str, float, float], list[float]] = {}
+
+    def _resolve(obs: dict, o0: float, o1: float) -> list[float]:
+        oid = str(obs.get("obs_id") or "")
+        ck = (oid, float(o0), float(o1))
+        if ck in cache:
+            return cache[ck]
+        obs_kind = str(obs.get("kind") or "").lower()
+        obs_out = str(obs.get("outcome") or "").lower()
+        obs_src = str(obs.get("source") or "").strip()
+        obs_sess = _norm_session_id(obs.get("session_id")).lower()
+        obs_sid = str(obs.get("sid") or "").strip().lower()
+        obs_dom = str(obs.get("domain") or "").strip()
+        obs_host = str(
+            obs.get("host") or (obs.get("target_val") if obs.get("target_typ") == "host" else "") or ""
+        ).strip().lower()
+        is_src_obs = (obs_kind == "logon_source")
+        want_ip = str(obs.get("subject_val") or "").strip().lower() if is_src_obs else ""
+        acct_raw = str(obs.get("target_val") if is_src_obs else obs.get("subject_val") or "").strip()
+        want_prin = resolver.resolve(acct_raw, domain=obs_dom, host=obs_host, sid=obs_sid)
+        times: list[float] = []
+        con = None
+        try:
+            con = sqlite3.connect(f"file:{dbp.as_posix()}?mode=ro", uri=True, timeout=5.0)
+            for (blob,) in con.execute(
+                "SELECT data FROM auth_block WHERE tmax >= ? AND tmin <= ? ORDER BY tmin, id",
+                (float(o0), float(o1)),
+            ):
+                if not blob:
+                    continue
+                try:
+                    lines = zlib.decompress(blob).decode("utf-8", errors="replace").splitlines()
+                except (zlib.error, OSError, ValueError):
+                    continue
+                for ln in lines:
+                    if not ln:
+                        continue
+                    try:
+                        item = json.loads(ln)
+                        if not isinstance(item, list) or len(item) < 3 or not isinstance(item[2], dict):
+                            continue
+                        t_v, ev = item[0], item[2]
+                    except ValueError:
+                        continue
+                    if t_v is None:
+                        continue
+                    ft = float(t_v)
+                    if ft < o0 or ft > o1:
+                        continue
+                    st_n = str(ev.get("sourcetype") or "auth").strip()
+                    if obs_src and st_n != obs_src:
+                        continue
+                    res_l = str(ev.get("result") or "").strip().lower()
+                    ev_out = OUTCOME_EFFECT if res_l == "success" else OUTCOME_FAILED
+                    if obs_out and ev_out != obs_out:
+                        continue
+                    if _norm_session_id(ev.get("logon_id") or ev.get("session_id")).lower() != obs_sess:
+                        continue
+                    ev_k = str(ev.get("kind") or "logon").strip().lower()
+                    if not is_src_obs:
+                        if obs_kind == "kerberos" and ev_k != "kerberos":
+                            continue
+                        if obs_kind in ("logon", "compromise_logon") and ev_k == "kerberos":
+                            continue
+                        h_v = str(ev.get("target_host") or ev.get("host") or "").strip().lower()
+                        if obs_host and h_v != obs_host:
+                            continue
+                    else:
+                        ip_v = str(ev.get("ip") or ev.get("src_ip") or "").strip().lower()
+                        if want_ip and ip_v != want_ip:
+                            continue
+                    ev_sid = str(ev.get("sid") or ev.get("target_sid") or ev.get("subject_sid") or "").strip()
+                    if obs_sid and ev_sid.lower() != obs_sid:
+                        continue
+                    ev_acct = str(ev.get("account") or "").strip()
+                    ev_dom = str(ev.get("target") or ev.get("domain") or "").strip()
+                    ev_h = str(ev.get("target_host") or ev.get("host") or "").strip()
+                    if want_prin and resolver.resolve(ev_acct, domain=ev_dom, host=ev_h, sid=ev_sid) != want_prin:
+                        continue
+                    times.append(ft)
+        except sqlite3.Error:
+            pass
+        finally:
+            if con is not None:
+                con.close()
+        res_ts = sorted(set(times))
+        cache[ck] = res_ts
+        return res_ts
+
+    return _resolve
 
 
 def extract_production_evidence(
@@ -1793,13 +2012,13 @@ def extract_production_evidence(
             "temporal_evidence",
             eligible=int(db_scan.get("eligible") or 0),
             scanned=int(db_scan.get("scanned") or 0),
-            found=len(db_scan["auth_recurring"]) + len(revocations),
+            found=len(db_scan.get("auth_host") or ()) + len(db_scan.get("auth_src") or ()) + len(revocations),
         )
 
     # Stream res["hits"] inline with zero-allocation regex precheck (no intermediate raw list!)
     if isinstance(res, dict) and res.get("hits"):
         fam_mod_ref: list = []
-        for h in res.get("hits") or ():
+        for h_idx, h in enumerate(res.get("hits") or ()):
             if not isinstance(h, dict):
                 continue
             raw_v = h.get("raw")
@@ -1810,7 +2029,8 @@ def extract_production_evidence(
             if not _has_rev_token(raw_s):
                 continue
             src_h = f"{h.get('idx')} · {h.get('st')}" if h.get("idx") else str(h.get("st") or "audit")
-            _extract_rev_from_raw(t_v, h.get("host") or "", src_h, raw_s, revocations, fam_mod_ref)
+            h_ref = str(h.get("id") or f"hit:{h_idx}")
+            _extract_rev_from_raw(t_v, h.get("host") or "", src_h, raw_s, revocations, fam_mod_ref, proof_ref=h_ref)
 
     # Pre-convert model["steps"] once so Pass 1 (PrincipalResolver) and Pass 2 share exact step observations
     step_obs_pairs: list[tuple[dict, list[dict]]] = []
@@ -1835,8 +2055,10 @@ def extract_production_evidence(
 
     # Pass 1: Build evidence-backed PrincipalResolver across ALL investigation identities & hosts
     resolver = PrincipalResolver()
-    for (_al, _dl, _hl, _sn, _eo), st in db_scan["auth_recurring"].items():
-        resolver.observe(st[6], domain=st[7], host=st[8], sid=st[10], scope="auth_block")
+    for st in (db_scan.get("auth_host") or {}).values():
+        resolver.observe(st[1], domain=st[2], host=st[3], sid=st[5], scope="auth_block")
+    for sst in (db_scan.get("auth_src") or {}).values():
+        resolver.observe(sst[2], domain=sst[3], sid=sst[5], scope="auth_block")
     for rv in revocations:
         resolver.observe(
             rv.get("raw_account"), domain=rv.get("domain") or "", host=rv.get("host") or "",
@@ -2015,6 +2237,7 @@ def extract_production_evidence(
 
     # 2. Real revocation & reactivation observations persisted into ev_obs + indexed by CANONICAL PRINCIPAL ONLY!
     rev_by_principal: dict[str, list[dict]] = {}
+    earliest_lock_by_principal: dict[str, float] = {}
     seen_rev = set()
     resolved_revs = []
     for rv in revocations:
@@ -2027,20 +2250,32 @@ def extract_production_evidence(
         if not canon_p:
             continue
         resolved_revs.append((canon_p, rv))
-    for idx_r, (canon_p, rv) in enumerate(sorted(resolved_revs, key=lambda x: (x[1]["t"], x[0], x[1]["kind"]))):
+    for canon_p, rv in sorted(
+        resolved_revs,
+        key=lambda x: (x[1]["t"], x[0], x[1]["kind"], str(x[1].get("proof_ref") or "")),
+    ):
         rk = (canon_p, round(rv["t"], 2), rv["kind"], _host_short(rv.get("host")))
         if rk in seen_rev:
             continue
         seen_rev.add(rk)
         rev_by_principal.setdefault(canon_p, []).append(rv)
+        if rv["kind"] == "account_lockout":
+            if canon_p not in earliest_lock_by_principal or rv["t"] < earliest_lock_by_principal[canon_p]:
+                earliest_lock_by_principal[canon_p] = float(rv["t"])
         is_react = rv["kind"] in _REACTIVATION_KINDS
         a_nid = reg_node(
             "account", rv["raw_account"], t0=rv["t"],
             domain=rv.get("domain") or "", host=rv.get("host") or "", sid=rv.get("sid") or "",
         )
         h_nid = reg_node("host", rv["host"], t0=rv["t"]) if rv.get("host") else None
+        rv_pref = str(rv.get("proof_ref") or "")
+        rv_oid = _stable_obs_id(
+            "REACT" if is_react else "REV",
+            canon_p, rv["kind"], rv.get("host"), rv.get("source"),
+            rv.get("session_id"), f"{float(rv['t']):.3f}", rv_pref,
+        )
         _add_obs({
-            "obs_id": f"{'REACT' if is_react else 'REV'}:{idx_r + 1}:{canon_p}",
+            "obs_id": rv_oid,
             "kind": "reactivation" if is_react else "revocation",
             "revocation_kind": rv["kind"],
             "subject_typ": "account", "subject_val": canon_p,
@@ -2050,7 +2285,8 @@ def extract_production_evidence(
             "sid": rv.get("sid") or "",
             "source": rv.get("source") or "audit",
             "time_kind": "point", "t0": rv["t"], "t1": rv["t"],
-            "occurrences": [(rv["t"], rv["t"], 1)],
+            "occurrences": [(rv["t"], rv["t"], 1, rv_pref)],
+            "proof_refs": [rv_pref] if rv_pref else [],
             "clock_skew_s": source_clock_skew_s(rv.get("source")),
             "session_id": rv.get("session_id") or "",
             "outcome": OUTCOME_EFFECT,
@@ -2092,134 +2328,303 @@ def extract_production_evidence(
                     return rv["t"], rk
         return None, ""
 
-    # 3. Recurring logon observations from auth_block (when present) OR account_profiles -> ev_obs_occ!
-    seen_logon_pairs: set[tuple[str, str]] = set()
-    auth_rec = db_scan["auth_recurring"]
-    for idx_ar, ((_acct_l, _dom_l, host_l, st_name, ev_out), st) in enumerate(sorted(auth_rec.items())):
-        occs = list(st[5])
-        occs.append((st[2], st[3], st[4]))
-        acct_raw, dom_raw, host_raw, ev_kind, sid_raw = st[6], st[7], st[8], st[9], st[10]
+    # 3. Uncapped, scoped per-event auth observations from `auth_block` (Findings 1, 2, 3), OR fallback
+    #    to `account_profiles` ONLY when `auth_block` is absent (unit fixtures without stored mapper.db).
+    has_auth_block = bool(db_scan.get("has_auth_block"))
+    witness_resolver = _make_auth_witness_resolver(ed, resolver) if has_auth_block else None
+
+    def _merge_buckets(dst: dict[int, list], src: dict[int, list]):
+        for bid, b in src.items():
+            cur = dst.get(bid)
+            if cur is None:
+                dst[bid] = [b[0], b[1], b[2], b[3], b[4]]
+            else:
+                cur[2] += b[2]
+                if b[0] < cur[0] or (b[0] == cur[0] and b[3] < cur[3]):
+                    cur[0] = b[0]
+                    cur[3] = b[3]
+                if b[1] > cur[1] or (b[1] == cur[1] and b[4] < cur[4]):
+                    cur[1] = b[1]
+                    cur[4] = b[4]
+
+    def _proof_refs_from_occs(occ_rows: list[tuple[float, float, int, str]]) -> tuple[list[str], str]:
+        prefs = sorted({o[3] for o in occ_rows if len(o) >= 4 and o[3]})
+        return prefs[:16], (prefs[0] if prefs else "")
+
+    # 3a. Merge `auth_host` streams by canonical principal + SID + host + source + session + kind + outcome
+    merged_host: dict[tuple, list] = {}
+    for (_acct_l, _dom_l, sid_l, host_l, st_name, sess_l, ev_kind_l, ev_out), st in (db_scan.get("auth_host") or {}).items():
+        bmap, acct_raw, dom_raw, host_raw, ev_k, sid_raw, sess_raw = st
         canon_p = resolver.resolve(acct_raw, domain=dom_raw, host=host_raw, sid=sid_raw)
-        a_nid = reg_node("account", acct_raw, t0=st[0], domain=dom_raw, host=host_raw, sid=sid_raw)
-        h_nid = reg_node("host", host_raw, t0=st[0])
-        if not a_nid or not h_nid or not canon_p:
+        if not canon_p:
             continue
-        seen_logon_pairs.add((canon_p, host_l))
-        is_comp_logon = False
-        for p in (account_profiles or ()):
-            p_canon = resolver.resolve(p.get("account"), host=host_raw, sid=str(p.get("sid") or ""))
-            if p_canon == canon_p and (p.get("after_lock") or p.get("is_compromised")):
-                for tgt in (p.get("targets") or ()):
-                    if str(tgt.get("host") or tgt.get("target") or "").strip().lower() == host_l and (
-                        tgt.get("after_lock") or p.get("after_lock")
-                    ):
-                        is_comp_logon = True
-                        break
-        if is_comp_logon and ev_out == OUTCOME_EFFECT:
-            _mark_host_comp(host_raw, st[0])
+        mkey = (canon_p, sid_l, host_l, st_name, sess_l, ev_kind_l, ev_out)
+        cur = merged_host.get(mkey)
+        if cur is None:
+            nb: dict[int, list] = {}
+            _merge_buckets(nb, bmap)
+            merged_host[mkey] = [nb, acct_raw, dom_raw, host_raw, ev_k, sid_raw, sess_raw]
+        else:
+            _merge_buckets(cur[0], bmap)
+            # Prefer qualified spelling deterministically (order-independent)
+            if ("\\" in acct_raw and "\\" not in cur[1]) or (
+                ("\\" in acct_raw) == ("\\" in cur[1]) and acct_raw < cur[1]
+            ):
+                cur[1] = acct_raw
+
+    for (canon_p, sid_l, host_l, st_name, sess_l, ev_kind_l, ev_out), st in sorted(merged_host.items()):
+        bmap, acct_raw, dom_raw, host_raw, ev_k, sid_raw, sess_raw = st
+        ordered_b = sorted(bmap.values(), key=lambda x: (x[0], x[1]))
+        if not ordered_b:
+            continue
+        t_first = ordered_b[0][0]
+        a_nid = reg_node("account", acct_raw, t0=t_first, domain=dom_raw, host=host_raw, sid=sid_raw)
+        h_nid = reg_node("host", host_raw, t0=t_first)
+        if not a_nid or not h_nid:
+            continue
+        t_lock = earliest_lock_by_principal.get(canon_p) if ev_out == OUTCOME_EFFECT else None
+        pre_occs: list[tuple[float, float, int, str]] = []
+        post_occs: list[tuple[float, float, int, str]] = []
+        if t_lock is not None:
+            for b0, b1, bcnt, pmin, pmax in ordered_b:
+                if b1 <= t_lock:
+                    pre_occs.append((b0, b1, bcnt, pmin))
+                elif b0 > t_lock:
+                    post_occs.append((b0, b1, bcnt, pmin))
+                else:
+                    # Bucket straddles t_lock: keep pre-lockout and exact post-lockout witness strictly separated
+                    pre_occs.append((b0, min(b1, t_lock), 1, pmin))
+                    post_start = b1
+                    if bcnt > 2 and witness_resolver is not None:
+                        w_probe = {
+                            "obs_id": f"STRADDLE:{canon_p}:{host_l}:{sess_l}:{b0}",
+                            "kind": "kerberos" if ev_k == "kerberos" else "logon",
+                            "outcome": ev_out, "source": st_name, "session_id": sess_raw,
+                            "sid": sid_raw, "domain": dom_raw, "host": host_raw,
+                            "subject_typ": "account", "subject_val": acct_raw,
+                            "target_typ": "host", "target_val": host_raw,
+                        }
+                        exact_after = [w for w in witness_resolver(w_probe, b0, b1) if w > t_lock]
+                        if exact_after:
+                            post_start = exact_after[0]
+                    post_occs.append((post_start, b1, max(1, bcnt - 1), pmax or pmin))
+        else:
+            pre_occs = [(b0, b1, bcnt, pmin) for b0, b1, bcnt, pmin, _pmax in ordered_b]
+
+        base_kind = "kerberos" if ev_k == "kerberos" else "logon"
+        if pre_occs:
+            prefs, min_pref = _proof_refs_from_occs(pre_occs)
+            oid_pre = _stable_obs_id(
+                "AUTH", canon_p, sid_l, host_l, st_name, sess_l, ev_kind_l, ev_out, base_kind, min_pref,
+            )
+            _add_obs({
+                "obs_id": oid_pre,
+                "kind": base_kind,
+                "subject_typ": "account", "subject_val": nodes[a_nid]["label"],
+                "target_typ": "host", "target_val": host_raw,
+                "domain": dom_raw, "host": host_raw, "sid": sid_raw,
+                "source": st_name,
+                "time_kind": "recurring",
+                "t0": pre_occs[0][0], "t1": pre_occs[-1][1],
+                "occurrences": pre_occs,
+                "proof_refs": prefs,
+                "clock_skew_s": source_clock_skew_s(st_name),
+                "session_id": sess_raw,
+                "outcome": ev_out,
+                "summary": f"Logged onto {host_raw}" if ev_out == OUTCOME_EFFECT else f"Failed logon on {host_raw}",
+            }, from_nid=a_nid, to_nid=h_nid)
+        if post_occs:
+            # Mark ONLY this specific host compromised at its ACTUAL post-lockout success timestamp!
+            _mark_host_comp(host_raw, post_occs[0][0])
+            prefs, min_pref = _proof_refs_from_occs(post_occs)
+            oid_post = _stable_obs_id(
+                "AUTH", canon_p, sid_l, host_l, st_name, sess_l, ev_kind_l, ev_out, "compromise_logon", min_pref,
+            )
+            _add_obs({
+                "obs_id": oid_post,
+                "kind": "compromise_logon",
+                "subject_typ": "account", "subject_val": nodes[a_nid]["label"],
+                "target_typ": "host", "target_val": host_raw,
+                "domain": dom_raw, "host": host_raw, "sid": sid_raw,
+                "source": st_name,
+                "time_kind": "recurring",
+                "t0": post_occs[0][0], "t1": post_occs[-1][1],
+                "occurrences": post_occs,
+                "proof_refs": prefs,
+                "clock_skew_s": source_clock_skew_s(st_name),
+                "session_id": sess_raw,
+                "outcome": ev_out,
+                "summary": "Logon after lockout",
+            }, from_nid=a_nid, to_nid=h_nid)
+
+    # 3b. Uncapped per-IP `auth_src` streams (NEVER capped at top_sources[:10], exact per-IP outcome!)
+    merged_src: dict[tuple, list] = {}
+    for (sip_l, _acct_l, _dom_l, sid_l, st_name, sess_l, ev_kind_l, ev_out), sst in (db_scan.get("auth_src") or {}).items():
+        bmap, sip_raw, acct_raw, dom_raw, ev_k, sid_raw, sess_raw = sst
+        canon_p = resolver.resolve(acct_raw, domain=dom_raw, sid=sid_raw)
+        if not canon_p:
+            continue
+        mkey = (sip_l, canon_p, sid_l, st_name, sess_l, ev_kind_l, ev_out)
+        cur = merged_src.get(mkey)
+        if cur is None:
+            nb = {}
+            _merge_buckets(nb, bmap)
+            merged_src[mkey] = [nb, sip_raw, acct_raw, dom_raw, ev_k, sid_raw, sess_raw]
+        else:
+            _merge_buckets(cur[0], bmap)
+            if ("\\" in acct_raw and "\\" not in cur[2]) or (
+                ("\\" in acct_raw) == ("\\" in cur[2]) and acct_raw < cur[2]
+            ):
+                cur[2] = acct_raw
+
+    for (sip_l, canon_p, sid_l, st_name, sess_l, ev_kind_l, ev_out), sst in sorted(merged_src.items()):
+        bmap, sip_raw, acct_raw, dom_raw, ev_k, sid_raw, sess_raw = sst
+        ordered_b = sorted(bmap.values(), key=lambda x: (x[0], x[1]))
+        if not ordered_b:
+            continue
+        t_first = ordered_b[0][0]
+        ip_nid = reg_node("ip", sip_raw, t0=t_first)
+        a_nid = reg_node("account", acct_raw, t0=t_first, domain=dom_raw, sid=sid_raw)
+        if not ip_nid or not a_nid:
+            continue
+        src_occs = [(b0, b1, bcnt, pmin) for b0, b1, bcnt, pmin, _pmax in ordered_b]
+        total_cnt = sum(b[2] for b in src_occs)
+        prefs, min_pref = _proof_refs_from_occs(src_occs)
+        oid_src = _stable_obs_id(
+            "AUTH_SRC", sip_l, canon_p, sid_l, st_name, sess_l, ev_kind_l, ev_out, min_pref,
+        )
         _add_obs({
-            "obs_id": f"AUTH:{idx_ar + 1}:{canon_p}@{host_l}",
-            "kind": "compromise_logon" if is_comp_logon else ("kerberos" if ev_kind == "kerberos" else "logon"),
-            "subject_typ": "account", "subject_val": nodes[a_nid]["label"],
-            "target_typ": "host", "target_val": host_raw,
-            "domain": dom_raw, "host": host_raw, "sid": sid_raw,
+            "obs_id": oid_src,
+            "kind": "logon_source",
+            "subject_typ": "ip", "subject_val": sip_raw,
+            "target_typ": "account", "target_val": nodes[a_nid]["label"],
+            "domain": dom_raw, "host": "", "sid": sid_raw,
             "source": st_name,
             "time_kind": "recurring",
-            "t0": st[0], "t1": st[1],
-            "occurrences": occs,
+            "t0": src_occs[0][0], "t1": src_occs[-1][1],
+            "occurrences": src_occs,
+            "proof_refs": prefs,
             "clock_skew_s": source_clock_skew_s(st_name),
-            "session_id": "",
+            "session_id": sess_raw,
             "outcome": ev_out,
-            "summary": "Logon after lockout" if is_comp_logon else f"Logged onto {host_raw}",
-        }, from_nid=a_nid, to_nid=h_nid)
+            "summary": f"Logon source IP ({total_cnt}×)" if ev_out == OUTCOME_EFFECT else f"Failed logon source IP ({total_cnt}×)",
+        }, from_nid=ip_nid, to_nid=a_nid)
 
-    for idx_p, p in enumerate(account_profiles or ()):
-        acct = str(p.get("account") or "").strip()
-        p_doms = [str(d).strip() for d in (p.get("domains") or ()) if str(d or "").strip()]
-        p_dom = p_doms[0] if len(p_doms) == 1 else ""
-        p_sid = str(p.get("sid") or "").strip()
-        first_t = p.get("first_t") if p.get("first_t") is not None else p.get("first")
-        last_t = p.get("last_t") if p.get("last_t") is not None else first_t
-        src_p = ""
-        tsts = p.get("top_sourcetypes") or ()
-        if tsts and isinstance(tsts[0], (list, tuple)) and tsts[0]:
-            src_p = str(tsts[0][0])
-        src_p = src_p or "auth · log"
-        p_tgts = list(p.get("targets") or ())
-        p_default_host = str(p_tgts[0].get("host") or p_tgts[0].get("target") or "").strip() if len(p_tgts) == 1 else ""
-        a_nid_default = reg_node("account", acct, t0=first_t, domain=p_dom, host=p_default_host, sid=p_sid)
-        for idx_t, t in enumerate(p_tgts):
-            host = str(t.get("host") or t.get("target") or "").strip()
-            if not host:
-                continue
-            a_nid = reg_node("account", acct, t0=t.get("t0") if t.get("t0") is not None else first_t,
-                             domain=p_dom, host=host, sid=p_sid)
-            h_nid = reg_node("host", host, t0=t.get("t0"))
-            if not a_nid or not h_nid:
-                continue
-            canon_p = nodes[a_nid]["principal"]
-            if (canon_p, host.lower()) in seen_logon_pairs:
-                continue
-            ok_n = int(t.get("ok") or 0)
-            after_lk = bool(t.get("after_lock"))
-            ev_out = OUTCOME_EFFECT if (ok_n > 0 or after_lk) else OUTCOME_FAILED
-            is_comp = bool(after_lk or (p.get("is_compromised") and ok_n > 0))
-            t0_v = float(t["t0"]) if t.get("t0") is not None else (float(first_t) if first_t is not None else None)
-            t1_v = float(t["t1"]) if t.get("t1") is not None else t0_v
-            if is_comp and ev_out == OUTCOME_EFFECT and t0_v is not None:
-                _mark_host_comp(host, t0_v)
-            lbl_l = ("Logon after lockout" if after_lk else
-                     (f"Logon ({ok_n} OK, {t.get('bad', 0)} fail)" if (t.get("locked") or t.get("bad"))
-                      else f"Logged onto ({ok_n} OK)"))
-            occs = list(t.get("occurrences") or ())
-            if not occs and t0_v is not None:
-                occs = [(t0_v, t1_v if t1_v is not None else t0_v, max(1, ok_n))]
-            _add_obs({
-                "obs_id": f"PROF_LOGON:{idx_p + 1}:{idx_t + 1}:{canon_p}@{host.lower()}",
-                "kind": "compromise_logon" if is_comp else "logon",
-                "subject_typ": "account", "subject_val": nodes[a_nid]["label"],
-                "target_typ": "host", "target_val": host,
-                "domain": p_dom, "host": host, "sid": p_sid,
-                "source": str(t.get("source") or src_p),
-                "time_kind": "recurring" if len(occs) > 1 else ("point" if t0_v is not None else "unknown"),
-                "t0": t0_v, "t1": t1_v,
-                "occurrences": occs,
-                "clock_skew_s": float(t["clock_skew_s"]) if t.get("clock_skew_s") is not None else source_clock_skew_s(t.get("source") or src_p),
-                "session_id": str(t.get("session_id") or ""),
-                "outcome": ev_out,
-                "summary": lbl_l,
-            }, from_nid=a_nid, to_nid=h_nid)
-        # All top_sources (NO [:8] cap!) as IP -> Account logon-source observations
-        if a_nid_default:
-            canon_d = nodes[a_nid_default]["principal"]
-            for idx_s, src_pair in enumerate(p.get("top_sources") or ()):
-                src_s = src_pair[0] if isinstance(src_pair, (list, tuple)) else src_pair
-                cnt = src_pair[1] if isinstance(src_pair, (list, tuple)) and len(src_pair) > 1 else 1
-                sip = str(src_s or "").split(" ", 1)[0].strip()
-                if sip and any(ch.isdigit() for ch in sip):
-                    ip_nid = reg_node("ip", sip, t0=first_t)
-                    if ip_nid:
-                        ft0 = float(first_t) if first_t is not None else None
-                        ft1 = float(last_t) if last_t is not None else ft0
-                        _add_obs({
-                            "obs_id": f"PROF_SRC:{idx_p + 1}:{idx_s + 1}:{sip}->{canon_d}",
-                            "kind": "logon_source",
-                            "subject_typ": "ip", "subject_val": sip,
-                            "target_typ": "account", "target_val": nodes[a_nid_default]["label"],
-                            "domain": p_dom, "host": p_default_host, "sid": p_sid,
-                            "source": src_p,
-                            "time_kind": "point" if ft0 is not None else "unknown",
-                            "t0": ft0, "t1": ft1,
-                            "occurrences": [(ft0, ft1, int(cnt or 1))] if ft0 is not None else [],
-                            "clock_skew_s": source_clock_skew_s(src_p),
-                            "session_id": "",
-                            "outcome": OUTCOME_EFFECT if (p.get("ok") or p.get("after_lock")) else OUTCOME_INFO,
-                            "summary": f"Logon source IP ({cnt}×)",
-                        }, from_nid=ip_nid, to_nid=a_nid_default)
+    # 3c. Fallback ONLY when `auth_block` is absent (summary fixtures without mapper.db):
+    #     NEVER promote profile-wide flags (`p.after_lock`, `p.is_compromised`) onto unrelated targets,
+    #     and NEVER invent timestamps/outcomes for summary-only `top_sources` or undated targets!
+    if not has_auth_block:
+        for p in (account_profiles or ()):
+            acct = str(p.get("account") or "").strip()
+            p_doms = [str(d).strip() for d in (p.get("domains") or ()) if str(d or "").strip()]
+            p_dom = p_doms[0] if len(p_doms) == 1 else ""
+            p_sid = str(p.get("sid") or "").strip()
+            first_t = p.get("first_t") if p.get("first_t") is not None else p.get("first")
+            src_p = ""
+            tsts = p.get("top_sourcetypes") or ()
+            if tsts and isinstance(tsts[0], (list, tuple)) and tsts[0]:
+                src_p = str(tsts[0][0])
+            src_p = src_p or "auth · log"
+            p_tgts = list(p.get("targets") or ())
+            p_default_host = str(p_tgts[0].get("host") or p_tgts[0].get("target") or "").strip() if len(p_tgts) == 1 else ""
+            a_nid_default = reg_node("account", acct, t0=first_t, domain=p_dom, host=p_default_host, sid=p_sid)
+            for t in p_tgts:
+                host = str(t.get("host") or t.get("target") or "").strip()
+                if not host:
+                    continue
+                t_raw_t0 = t.get("t0")
+                a_nid = reg_node("account", acct, t0=t_raw_t0 if t_raw_t0 is not None else first_t,
+                                 domain=p_dom, host=host, sid=p_sid)
+                h_nid = reg_node("host", host, t0=t_raw_t0)
+                if not a_nid or not h_nid:
+                    continue
+                canon_p = nodes[a_nid]["principal"]
+                ok_n = int(t.get("ok") or 0)
+                after_lk = bool(t.get("after_lock"))
+                t_src = str(t.get("source") or src_p)
+                t_sess = _norm_session_id(t.get("session_id"))
+                if t_raw_t0 is None and not t.get("occurrences"):
+                    # Summary-only item with unknown time -> canvas context only (never enables/orders!)
+                    oid_pl = _stable_obs_id("PROF_LOGON", canon_p, host.lower(), t_src, t_sess, "context", "unknown")
+                    _add_obs({
+                        "obs_id": oid_pl,
+                        "kind": "context",
+                        "subject_typ": "account", "subject_val": nodes[a_nid]["label"],
+                        "target_typ": "host", "target_val": host,
+                        "domain": p_dom, "host": host, "sid": p_sid,
+                        "source": t_src,
+                        "time_kind": "unknown",
+                        "t0": None, "t1": None,
+                        "occurrences": [],
+                        "proof_refs": [],
+                        "clock_skew_s": float(t["clock_skew_s"]) if t.get("clock_skew_s") is not None else source_clock_skew_s(t_src),
+                        "session_id": t_sess,
+                        "outcome": OUTCOME_INFO,
+                        "summary": f"Summary target ({ok_n} OK)",
+                    }, from_nid=a_nid, to_nid=h_nid)
+                    continue
+                ev_out = OUTCOME_EFFECT if (ok_n > 0 or after_lk) else OUTCOME_FAILED
+                # Per-target `after_lock` ONLY — never bleed profile-wide `p.after_lock` or `p.is_compromised`!
+                is_comp = bool(after_lk and ev_out == OUTCOME_EFFECT)
+                occs = list(t.get("occurrences") or ())
+                t0_v = float(t_raw_t0) if t_raw_t0 is not None else float(occs[0][0])
+                t1_v = float(t["t1"]) if t.get("t1") is not None else (float(occs[-1][1]) if occs else t0_v)
+                if is_comp:
+                    _mark_host_comp(host, t0_v)
+                lbl_l = ("Logon after lockout" if after_lk else
+                         (f"Logon ({ok_n} OK, {t.get('bad', 0)} fail)" if (t.get("locked") or t.get("bad"))
+                          else f"Logged onto ({ok_n} OK)"))
+                if not occs:
+                    occs = [(t0_v, t1_v, max(1, ok_n))]
+                obs_k = "compromise_logon" if is_comp else "logon"
+                oid_pl = _stable_obs_id("PROF_LOGON", canon_p, host.lower(), t_src, t_sess, obs_k, ev_out, f"{t0_v:.3f}")
+                _add_obs({
+                    "obs_id": oid_pl,
+                    "kind": obs_k,
+                    "subject_typ": "account", "subject_val": nodes[a_nid]["label"],
+                    "target_typ": "host", "target_val": host,
+                    "domain": p_dom, "host": host, "sid": p_sid,
+                    "source": t_src,
+                    "time_kind": "recurring" if len(occs) > 1 else "point",
+                    "t0": t0_v, "t1": t1_v,
+                    "occurrences": occs,
+                    "proof_refs": [],
+                    "clock_skew_s": float(t["clock_skew_s"]) if t.get("clock_skew_s") is not None else source_clock_skew_s(t_src),
+                    "session_id": t_sess,
+                    "outcome": ev_out,
+                    "summary": lbl_l,
+                }, from_nid=a_nid, to_nid=h_nid)
+            # Summary-only `top_sources` (no per-IP timestamp or per-IP outcome): ALWAYS context / unknown / info!
+            if a_nid_default:
+                canon_d = nodes[a_nid_default]["principal"]
+                for src_pair in (p.get("top_sources") or ()):
+                    src_s = src_pair[0] if isinstance(src_pair, (list, tuple)) else src_pair
+                    cnt = src_pair[1] if isinstance(src_pair, (list, tuple)) and len(src_pair) > 1 else 1
+                    sip = str(src_s or "").split(" ", 1)[0].strip()
+                    if sip and any(ch.isdigit() for ch in sip):
+                        ip_nid = reg_node("ip", sip)
+                        if ip_nid:
+                            oid_ps = _stable_obs_id("PROF_SRC", sip.lower(), canon_d, src_p)
+                            _add_obs({
+                                "obs_id": oid_ps,
+                                "kind": "context",
+                                "subject_typ": "ip", "subject_val": sip,
+                                "target_typ": "account", "target_val": nodes[a_nid_default]["label"],
+                                "domain": p_dom, "host": p_default_host, "sid": p_sid,
+                                "source": src_p,
+                                "time_kind": "unknown",
+                                "t0": None, "t1": None,
+                                "occurrences": [],
+                                "proof_refs": [],
+                                "clock_skew_s": source_clock_skew_s(src_p),
+                                "session_id": "",
+                                "outcome": OUTCOME_INFO,
+                                "summary": f"Logon source IP summary ({cnt}×)",
+                            }, from_nid=ip_nid, to_nid=a_nid_default)
 
     # 4. Credential exposure observations from model["creds"] (time_kind="valid_interval" + canonical principal revocation!)
     by_ref = (assessment or {}).get("by_ref") or {}
-    for idx_c, r in enumerate((model or {}).get("creds") or ()):
+    for r in (model or {}).get("creds") or ():
         ref = r.get("n")
         a_info = by_ref.get(ref) or {}
         tier = a_info.get("tier") or ""
@@ -2243,13 +2648,14 @@ def extract_production_evidence(
         )
         c_dom = str(r.get("domain") or "").strip()
         c_sid = str(r.get("sid") or "").strip()
-        c_sess = str(r.get("session_id") or "").strip()
+        c_sess = _norm_session_id(r.get("session_id"))
         eps = list(dict.fromkeys(str(s["n"]) for s in (r.get("steps") or ()) if isinstance(s, dict) and "n" in s))
         srcs_c = list(r.get("sources") or ())
         src_c = str(srcs_c[0]) if srcs_c else "cred · log"
         lbl_c = f"Credential exposed ({a_info.get('cred_type') or 'secret'})"
         hosts_c = list(r.get("hosts") or ()) or [""]
-        for idx_h, h in enumerate(hosts_c):
+        c_pref = f"cred:{ref}" if ref else ""
+        for h in hosts_c:
             a_nid = reg_node("account", acc, t0=ct0, domain=c_dom, host=h, sid=c_sid)
             if not a_nid:
                 continue
@@ -2263,8 +2669,11 @@ def extract_production_evidence(
             if h and ct0 is not None and tier in ("compromise", "at_risk"):
                 _mark_host_comp(h, ct0)
             canon_a = nodes[a_nid]["principal"]
+            oid_cred = _stable_obs_id(
+                "CRED", ref or "", canon_a, h, c_dom, c_sid, c_sess, src_c, f"{ct0:.3f}" if ct0 is not None else "",
+            )
             _add_obs({
-                "obs_id": f"CRED:{ref or idx_c}:{idx_h + 1}:{canon_a}",
+                "obs_id": oid_cred,
                 "kind": "cred_exposed",
                 "cred_kind": cred_kind,
                 "subject_typ": "host" if h_nid else "account", "subject_val": h if h_nid else nodes[a_nid]["label"],
@@ -2276,7 +2685,8 @@ def extract_production_evidence(
                 "t1": ct1_exp if (ct1_exp is not None or rev_at is not None) else (float(r["t1"]) if r.get("t1") is not None else ct0),
                 "revoked_at": rev_at,
                 "revoked_kind": rev_k,
-                "occurrences": [(ct0, ct0, int(r.get("events") or 1))] if ct0 is not None else [],
+                "occurrences": [(ct0, ct0, int(r.get("events") or 1), c_pref)] if ct0 is not None else [],
+                "proof_refs": [c_pref] if c_pref else [],
                 "clock_skew_s": float(r["clock_skew_s"]) if r.get("clock_skew_s") is not None else source_clock_skew_s(src_c),
                 "session_id": c_sess,
                 "outcome": OUTCOME_EFFECT if tier in ("compromise", "at_risk") else OUTCOME_INFO,
@@ -2287,7 +2697,7 @@ def extract_production_evidence(
     # 5. Relations from _build_relations (HTTP exploitation, exfil, cred_key bridges, detections; change/context -> canvas ONLY)
     cred_key_accounts: dict[str, list[tuple]] = {}
     cred_key_hosts: dict[str, list[tuple]] = {}
-    for idx_rel, r in enumerate(relations or ()):
+    for r in (relations or ()):
         cat = str(r.get("cat") or "").lower()
         sev = str(r.get("sev") or "low").lower()
         lbl = str(r.get("label") or cat or "linked")
@@ -2342,11 +2752,18 @@ def extract_production_evidence(
             if nodes[u_nid]["typ"] == "host" and t0_r is not None and obs_out == OUTCOME_EFFECT:
                 _mark_host_comp(nodes[u_nid]["label"], t0_r)
         elif cat == "logon":
-            is_comp_l = ("after lockout" in lbl_l or sev == "high")
-            obs_k = "compromise_logon" if is_comp_l else "logon"
-            obs_out = OUTCOME_EFFECT
-            if is_comp_l and nodes[v_nid]["typ"] == "host" and t0_r is not None:
-                _mark_host_comp(nodes[v_nid]["label"], t0_r)
+            if has_auth_block and nodes[u_nid]["typ"] == "account" and nodes[v_nid]["typ"] == "host":
+                # Uncapped per-event auth_block rows already supply exact causal logon facts;
+                # never let summary logon_rows promote or duplicate causal logons!
+                obs_k, obs_out = "context", OUTCOME_INFO
+            elif t0_r is None:
+                obs_k, obs_out = "context", OUTCOME_INFO
+            else:
+                is_comp_l = ("after lockout" in lbl_l)
+                obs_k = "compromise_logon" if is_comp_l else "logon"
+                obs_out = OUTCOME_EFFECT
+                if is_comp_l and nodes[v_nid]["typ"] == "host":
+                    _mark_host_comp(nodes[v_nid]["label"], t0_r)
         elif cat in ("exfil", "ids_cmd"):
             obs_k, obs_out = "execution", OUTCOME_EFFECT
         elif cat == "detection" and sev == "high":
@@ -2355,15 +2772,20 @@ def extract_production_evidence(
             obs_k, obs_out = "context", OUTCOME_INFO
 
         rel_ck = "token" if any(w in lbl_l for w in ("token", "jwt", "session", "cookie", "bearer")) else "password"
+        rel_sess = _norm_session_id(r.get("session_id"))
         if obs_k == "cred_exposed" and nodes[v_nid]["typ"] == "account":
             rev_c, rev_ck = _revoked_info_for(
                 nodes[v_nid]["label"], t0_r, host=rel_host, cred_kind=rel_ck,
-                session_id=str(r.get("session_id") or ""),
+                session_id=rel_sess,
             )
         else:
             rev_c, rev_ck = None, ""
+        oid_rel = _stable_obs_id(
+            "REL", u_nid, v_nid, cat, lbl, src_r, rel_sess, obs_k, obs_out, f"{t0_r:.3f}" if t0_r is not None else "",
+        )
+        rel_pref = f"ep:{eps_r[0]}" if eps_r else ""
         _add_obs({
-            "obs_id": f"REL:{idx_rel + 1}:{u_nid}->{v_nid}",
+            "obs_id": oid_rel,
             "kind": obs_k,
             "cred_kind": rel_ck if obs_k == "cred_exposed" else "",
             "subject_typ": nodes[u_nid]["typ"], "subject_val": nodes[u_nid]["label"],
@@ -2373,23 +2795,25 @@ def extract_production_evidence(
             "time_kind": "valid_interval" if rev_c is not None else ("point" if t0_r is not None else "unknown"),
             "t0": t0_r, "t1": None if rev_c is not None else t1_r,
             "revoked_at": rev_c, "revoked_kind": rev_ck,
-            "occurrences": [(t0_r, t1_r if t1_r is not None else t0_r, int(r.get("count") or 1))] if t0_r is not None else [],
+            "occurrences": [(t0_r, t1_r if t1_r is not None else t0_r, int(r.get("count") or 1), rel_pref)] if t0_r is not None else [],
+            "proof_refs": [rel_pref] if rel_pref else [],
             "clock_skew_s": float(r["clock_skew_s"]) if r.get("clock_skew_s") is not None else source_clock_skew_s(src_r),
-            "session_id": str(r.get("session_id") or ""),
+            "session_id": rel_sess,
             "outcome": obs_out,
             "summary": lbl,
         }, from_nid=u_nid, to_nid=v_nid, episodes=eps_r)
 
-    for ck, accts in cred_key_accounts.items():
-        for idx_a, (a_nid, a_val, at0, at1, aeps, asrc) in enumerate(accts):
-            for idx_h, (h_nid, h_val, ht0, ht1, heps, hlbl, hsrc) in enumerate(cred_key_hosts.get(ck, ())):
+    for ck, accts in sorted(cred_key_accounts.items()):
+        for a_nid, a_val, at0, at1, aeps, asrc in accts:
+            for h_nid, h_val, ht0, ht1, heps, hlbl, hsrc in cred_key_hosts.get(ck, ()):
                 ct0 = ht0 if ht0 is not None else at0
                 ct1 = ht1 if ht1 is not None else at1
                 rev_c, rev_ck = _revoked_info_for(a_val, ct0, host=h_val, cred_kind="password")
                 if ct0 is not None:
                     _mark_host_comp(h_val, ct0)
+                oid_ck = _stable_obs_id("CK", ck, a_nid, h_nid, hlbl, f"{ct0:.3f}" if ct0 is not None else "")
                 _add_obs({
-                    "obs_id": f"CK:{ck[:8]}:{idx_a}:{idx_h}",
+                    "obs_id": oid_ck,
                     "kind": "cred_exposed",
                     "cred_kind": "password",
                     "subject_typ": "host", "subject_val": h_val,
@@ -2398,7 +2822,8 @@ def extract_production_evidence(
                     "source": hsrc or asrc or "cred",
                     "time_kind": "valid_interval" if rev_c is not None else ("point" if ct0 is not None else "unknown"),
                     "t0": ct0, "t1": None if rev_c is not None else ct1, "revoked_at": rev_c, "revoked_kind": rev_ck,
-                    "occurrences": [(ct0, ct1 if ct1 is not None else ct0, 1)] if ct0 is not None else [],
+                    "occurrences": [(ct0, ct1 if ct1 is not None else ct0, 1, "")] if ct0 is not None else [],
+                    "proof_refs": [],
                     "clock_skew_s": source_clock_skew_s(hsrc or asrc),
                     "session_id": "",
                     "outcome": OUTCOME_EFFECT,
@@ -2475,6 +2900,7 @@ def extract_production_evidence(
             "observations": observations, "links": links, "aliases": aliases_list,
             "obs_by_entity": obs_by_entity, "obs_entity_meta": obs_entity_meta,
             "compromised_hosts": compromised_hosts, "coverage": ev_cov,
+            "witness_resolver": witness_resolver,
         }
 
     # Build anchor root observation
@@ -2516,21 +2942,18 @@ def extract_production_evidence(
         if fn and fn in nodes:
             by_from_entity.setdefault(_node_key(fn), []).append(o)
 
-    link_seq = 0
     seen_link_pairs = set()
 
     def _emit_link(u_id: str, v_id: str, ek: str, scope_kind: str, shared_ent: str, reason: str,
                    t0=None, t1=None, anchor_entry: bool = False):
-        nonlocal link_seq
         if u_id == v_id:
             return
         k_pair = (u_id, v_id, ek)
         if k_pair in seen_link_pairs:
             return
         seen_link_pairs.add(k_pair)
-        link_seq += 1
         links.append({
-            "link_id": f"EL{link_seq}",
+            "link_id": _stable_obs_id("EL", u_id, v_id, ek, scope_kind, shared_ent),
             "from_obs": u_id, "to_obs": v_id,
             "edge_kind": ek,
             "scope_kind": scope_kind,
@@ -2634,6 +3057,7 @@ def extract_production_evidence(
         "obs_entity_meta": obs_entity_meta,
         "compromised_hosts": compromised_hosts,
         "coverage": ev_cov,
+        "witness_resolver": witness_resolver,
     }
 
 
@@ -2644,6 +3068,9 @@ def persist_evidence(db_path: str | Path, result: dict) -> dict:
     con = sqlite3.connect(str(dbp), timeout=30.0)
     try:
         con.executescript(EV_SCHEMA)
+        occ_cols = {r[1] for r in con.execute("PRAGMA table_info(ev_obs_occ)")}
+        if "proof_ref" not in occ_cols:
+            con.execute("ALTER TABLE ev_obs_occ ADD COLUMN proof_ref TEXT NOT NULL DEFAULT ''")
         obs_list = result.get("observations") or []
         alias_list = result.get("aliases") or []
         link_list = result.get("links") or []
@@ -2674,14 +3101,14 @@ def persist_evidence(db_path: str | Path, result: dict) -> dict:
                     sess, str(o.get("outcome") or OUTCOME_INFO),
                     str(o.get("summary") or ""), json.dumps(meta) if meta else "",
                 ))
-                for ot0, ot1, ocnt in _obs_occurrences(o):
-                    occ_rows.append((oid, float(ot0), float(ot1), int(ocnt), src, sess))
+                for ot0, ot1, ocnt, opref in _obs_occurrences_with_proof(o):
+                    occ_rows.append((oid, float(ot0), float(ot1), int(ocnt), src, sess, str(opref or "")))
             con.executemany(
                 "INSERT OR REPLACE INTO ev_obs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 obs_rows,
             )
             con.executemany(
-                "INSERT OR REPLACE INTO ev_obs_occ VALUES (?, ?, ?, ?, ?, ?)",
+                "INSERT OR REPLACE INTO ev_obs_occ VALUES (?, ?, ?, ?, ?, ?, ?)",
                 occ_rows,
             )
             occ_count = len(occ_rows)
@@ -2692,7 +3119,9 @@ def persist_evidence(db_path: str | Path, result: dict) -> dict:
             )
             link_rows = []
             for idx, lk in enumerate(link_list):
-                lid = str(lk.get("link_id") or f"L{idx + 1}")
+                lid = str(lk.get("link_id") or _stable_obs_id(
+                    "EL", lk.get("from_obs"), lk.get("to_obs"), lk.get("edge_kind"), lk.get("shared_entity"), idx,
+                ))
                 meta = {k: v for k, v in lk.items() if k not in (
                     "link_id", "from_obs", "to_obs", "edge_kind", "reason", "shared_entity", "t0", "t1",
                 )}
@@ -2741,9 +3170,20 @@ def read_evidence_ro(db_path: str | Path) -> dict | None:
              "source", "time_kind", "t0", "t1", "clock_skew_s", "session_id", "outcome", "summary", "meta_json"),
             r,
         )) for r in con.execute("SELECT * FROM ev_obs")]
-        occ_by_obs: dict[str, list[tuple[float, float, int]]] = {}
-        for oid, t, end_t, cnt in con.execute("SELECT obs_id, t, end_t, count FROM ev_obs_occ ORDER BY obs_id, t"):
-            occ_by_obs.setdefault(oid, []).append((float(t), float(end_t if end_t is not None else t), int(cnt)))
+        occ_cols = {r[1] for r in con.execute("PRAGMA table_info(ev_obs_occ)")}
+        occ_by_obs: dict[str, list[tuple[float, float, int, str]]] = {}
+        if "proof_ref" in occ_cols:
+            for oid, t, end_t, cnt, pref in con.execute(
+                "SELECT obs_id, t, end_t, count, proof_ref FROM ev_obs_occ ORDER BY obs_id, t"
+            ):
+                occ_by_obs.setdefault(oid, []).append(
+                    (float(t), float(end_t if end_t is not None else t), int(cnt), str(pref or ""))
+                )
+        else:
+            for oid, t, end_t, cnt in con.execute("SELECT obs_id, t, end_t, count FROM ev_obs_occ ORDER BY obs_id, t"):
+                occ_by_obs.setdefault(oid, []).append(
+                    (float(t), float(end_t if end_t is not None else t), int(cnt), "")
+                )
         for o in obs:
             o["occurrences"] = occ_by_obs.get(o["obs_id"], [])
         aliases = [tuple(r) for r in con.execute("SELECT * FROM ev_alias")]

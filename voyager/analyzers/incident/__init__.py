@@ -87,7 +87,7 @@ _UNVERIFIED_BURST_RULES = frozenset({
 })
 # the report's format: raised when a release changes what the report says, so opening an investigation writes its
 # report again once (L6); not the app version, so an unrelated update rewrites nothing
-REPORT_VERSION = 58                       # Release 18.86: Evidence-derived post-reset alerts on confirmed chains, bounded lockout lift, SID-scoped bare resolution, explicit report_html error coverage
+REPORT_VERSION = 59                       # Release 18.87: Uncapped per-event auth_block inference, content-addressed obs_ids with proof lineage, non-chaining exact-witness buckets, principal-scoped post-reset badges
 SEV_ORDER = {"high": 0, "medium": 1, "low": 2}
 
 _KEY = re.compile(r"(-----BEGIN [A-Z ]*PRIVATE KEY-{0,5})(.*?)(-----END [A-Z ]*PRIVATE KEY-----|$)", re.S)

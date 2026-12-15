@@ -1714,12 +1714,16 @@ def _sec_logons_and_activity(snap):
 
             tgts = p.get("targets") or []
             if tgts:
-                out.append(f'<h4>Targets &amp; Services Logged Into ({len(tgts)})</h4>'
+                t_tot = max(len(tgts), int(p.get("targets_total") or len(tgts)))
+                shown_tgts = tgts[:12]
+                t_more = max(0, t_tot - len(shown_tgts))
+                more_s = f' <span class="pdf-muted">(+{t_more} more)</span>' if t_more else ""
+                out.append(f'<h4>Targets &amp; Services Logged Into ({t_tot}){more_s}</h4>'
                            '<table class="pdf-tbl"><thead><tr>'
                            '<th>Target / Host</th><th>OK</th><th>Fail</th><th>Lock</th>'
                            '<th>Sources</th><th>Program / OS User</th><th>Auth / Via / Failure Codes</th>'
                            '</tr></thead><tbody>')
-                for t in tgts[:12]:
+                for t in shown_tgts:
                     prog_s = " · ".join(x for x in [t.get("programs"), ("OS: " + t["os_users"]) if t.get("os_users") else ""] if x) or "—"
                     det_s = " · ".join(x for x in [t.get("auth"), t.get("via"), t.get("privileges"),
                                                    ("fail: " + t["codes"]) if t.get("codes") else ""] if x) or "—"
