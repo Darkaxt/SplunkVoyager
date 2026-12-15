@@ -1131,6 +1131,8 @@ def _chain_badge_pdf(lk, label):
         return "b-medium", f"⛓ {label or 'possible'}"
     if t == "ambiguous":
         return "b-low", f"⛓ {label or 'order unclear (clocks overlap)'}"
+    if t == "used_after_reset":
+        return "b-high", label or "the account was used after its password was reset"
     if t in ("impossible_before", "impossible_revoked"):
         return "b-low", label or "not possible: happened before"
     if t == "search_incomplete":

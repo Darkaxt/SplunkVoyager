@@ -415,29 +415,29 @@ class TemporalEvidenceModelTests(unittest.TestCase):
         after = _dump_ev()
         self.assertEqual(after, before, "storage_compact must NEVER prune, rewrite, or drop ev_* tables!")
 
-    def test_12_report_version_bumped_for_stage_c_and_regenerates_stored_v55(self):
+    def test_12_report_version_bumped_for_stage_c_and_regenerates_stored_v56(self):
         from voyager.analyzers import incident
         from app.services import workbench as wb
 
-        self.assertGreaterEqual(incident.REPORT_VERSION, 56)
+        self.assertGreaterEqual(incident.REPORT_VERSION, 57)
         tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, tmp, True)
-        inv = Path(tmp) / "stored-v55"
+        inv = Path(tmp) / "stored-v56"
         ed = inv / "entities"
         ed.mkdir(parents=True)
-        (inv / "investigation.json").write_text('{"slug":"stored-v55","name":"Stored v55"}', encoding="utf-8")
+        (inv / "investigation.json").write_text('{"slug":"stored-v56","name":"Stored v56"}', encoding="utf-8")
         (ed / "case.json").write_text('{"seeds":[{"value":"acct_a"}]}', encoding="utf-8")
         (ed / "mapper.db").write_bytes(b"")
         (ed / "incident_report.html").write_text(
-            '<!doctype html><meta name="voyager-report" content="55"><title>Old v55</title>' + (" " * 600) + "</html>",
+            '<!doctype html><meta name="voyager-report" content="56"><title>Old v56</title>' + (" " * 600) + "</html>",
             encoding="utf-8",
         )
         self.assertFalse(wb._report_is_valid_current(inv, incident.REPORT_VERSION),
-                         "stored v55 report must NOT be treated as current after Stage C REPORT_VERSION=56 bump!")
+                         "stored v56 report must NOT be treated as current after Stage C REPORT_VERSION=57 bump!")
         with mock.patch.object(wb, "inv_dir", return_value=inv), \
                 mock.patch.object(wb, "_spawn") as m_spawn:
-            jid = wb.refresh_report("stored-v55")
-        self.assertTrue(jid, "refresh_report must queue regeneration for stored v55 case")
+            jid = wb.refresh_report("stored-v56")
+        self.assertTrue(jid, "refresh_report must queue regeneration for stored v56 case")
         m_spawn.assert_called_once()
         jmeta = json.loads((inv / "jobs" / jid / "job.json").read_text(encoding="utf-8")).get("meta") or {}
         self.assertEqual(jmeta.get("report"), incident.REPORT_VERSION)
@@ -634,10 +634,10 @@ class TemporalEvidenceModelTests(unittest.TestCase):
         self.assertTrue(auth_obs, "auth_block logons must become ev_obs rows!")
         self.assertEqual(len(auth_obs[0]["occurrences"]), 2,
                          "two separated 1h bursts must yield 2 compacted ev_obs_occ spans!")
-        # Evidence-backed alias for CORP\alice -> alice
+        # Evidence-backed alias: canonical principal is domain-qualified corp\alice (NOT bare alice!)
         self.assertTrue(
-            any(a[0] == "account" and a[1] == "alice" and a[3] == "corp\\alice" for a in ev["aliases"]),
-            f"expected evidence-backed CORP\\alice alias in ev_alias, got {ev['aliases']}",
+            any(a[0] == "account" and a[1] == "corp\\alice" and a[3] == "alice" for a in ev["aliases"]),
+            f"expected canonical corp\\alice alias for unambiguous bare alice in ev_alias, got {ev['aliases']}",
         )
         # Verify persisted ev_hypothesis came from the exact same build_temporal_model run as ws_snapshot
         snap = workspace.read(ed)
@@ -700,11 +700,31 @@ class TemporalEvidenceModelTests(unittest.TestCase):
             res, model, rels, account_profiles, assess, ["alice"], cred_key_map={}, ev_out=ev_holder,
         )
         by_tgt = {p["target"]: p for p in chains["paths"]}
-        # db-09 use at t=3000 happened AFTER EventID=4724 password reset at t=2000 -> impossible_revoked!
-        self.assertEqual(by_tgt["db-09"]["status"], "impossible_revoked")
-        self.assertEqual(by_tgt["db-09"]["status_text"], "credential was reset/expired before use")
+        # db-09 successful logon at t=3000 happened AFTER EventID=4724 password reset at t=2000 ->
+        # MUST surface attacker persistence wording ("the account was used after its password was reset"),
+        # NOT silently mark it "not linked"!
+        self.assertEqual(by_tgt["db-09"]["status"], "used_after_reset")
+        self.assertEqual(by_tgt["db-09"]["status_text"], "the account was used after its password was reset")
         # Also verify the revocation observation itself is present in ev_model!
         self.assertTrue(any(o["kind"] == "revocation" for o in ev_holder["ev_model"]["observations"]))
+
+        # Contrast: when post-reset logon FAILED (ok=0, bad=2), status is impossible_revoked!
+        profs_fail = [
+            account_profiles[0],
+            dict(account_profiles[1], ok=0, bad=2, targets=[
+                {"host": "db-09", "label": "db-09", "ok": 0, "bad": 2, "t0": 1700003000.0, "t1": 1700003050.0},
+            ]),
+        ]
+        assess_f = ws_mod._assess_exposure_and_compromise(res, model, [], profs_fail, {"items": []}, [], [])
+        assess_f["blast_radius"].append({
+            "kind": "Host", "asset": "db-09", "tier": "at_risk", "tier_label": "At Risk — Verify",
+            "direct_abuse": False, "reasons": ["Post-exposure target"],
+        })
+        rels_f = ws_mod._build_relations([], model["creds"], {}, [], {"items": []}, ["alice"], assessment=assess_f)
+        chains_f = ws_mod._compute_compromise_chains(res, model, rels_f, profs_fail, assess_f, ["alice"], cred_key_map={})
+        by_f = {p["target"]: p for p in chains_f["paths"]}
+        self.assertEqual(by_f["db-09"]["status"], "impossible_revoked")
+        self.assertEqual(by_f["db-09"]["status_text"], "credential was reset/expired before use")
 
     def test_18_production_path_cross_source_clock_overlap_yields_order_unclear(self):
         """Finding 4: Two different log sources whose timestamps fall within their combined per-source
@@ -843,6 +863,401 @@ class TemporalEvidenceModelTests(unittest.TestCase):
             all(lk["edge_kind"] == "context" for lk in ev_holder["ev_model"]["canvas"]["links"]),
             "unscoped co-occurrence links must be typed as context!",
         )
+
+    def test_21_two_domains_same_username_stay_separate_in_chains_and_revocation(self):
+        """Gap 1: CORP\\alice and OTHER\\alice must NEVER merge into bare 'alice' in chains or revocation."""
+        from voyager.analyzers.incident import workspace as ws_mod
+
+        reset_other_raw = (
+            "<Event><System><EventID>4724</EventID><Computer>dc02.other.example</Computer>"
+            "<Channel>Security</Channel></System>"
+            "<EventData><Data Name='TargetUserName'>alice</Data>"
+            "<Data Name='TargetDomainName'>OTHER</Data>"
+            "<Data Name='SubjectUserName'>admin_other</Data></EventData></Event>"
+        )
+        res = {
+            "hits": [
+                {"t": 1700001300.0, "host": "app-01", "idx": "app", "st": "log",
+                 "raw": "user=CORP\\alice password=CorpPass99!"},
+                {"t": 1700002000.0, "host": "dc02.other.example", "idx": "win", "st": "XmlWinEventLog:Security",
+                 "raw": reset_other_raw},
+            ],
+            "logons": {"analysis": {"logons": 6}},
+        }
+        model = {
+            "creds": [{
+                "n": "K1", "value": "CorpPass99!", "verdict": "in clear", "why": "readable", "shape": "11 chars",
+                "account": "CORP\\alice", "fields": ["password field"], "channels": ["log"],
+                "sources": ["app · log"], "hosts": ["app-01"],
+                "t0": 1700001300.0, "t1": 1700001300.0, "events": 1, "steps": [], "hits": [0], "runs": [],
+            }],
+            "steps": [], "context": [],
+        }
+        profiles = [
+            {"account": "CORP\\seed_a", "ok": 2, "bad": 10, "locked": 1, "after_lock": True, "after_failures": [],
+             "first_t": 1700001000.0, "last_t": 1700001050.0, "top_sources": [], "top_sourcetypes": [["win · sec", 12]],
+             "targets": [{"host": "app-01", "label": "app-01", "ok": 2, "bad": 10, "after_lock": True,
+                          "t0": 1700001000.0, "t1": 1700001050.0}],
+             "is_compromised": True, "compromise_reasons": ["logon after lockout"]},
+            # CORP\alice logs onto db-corp AFTER OTHER\alice was reset -> MUST still be confirmed!
+            {"account": "CORP\\alice", "ok": 2, "bad": 0, "locked": 0, "after_lock": False, "after_failures": [],
+             "first_t": 1700003000.0, "last_t": 1700003050.0, "top_sources": [], "top_sourcetypes": [["win · sec", 2]],
+             "targets": [{"host": "db-corp", "label": "db-corp", "ok": 2, "bad": 0,
+                          "t0": 1700003000.0, "t1": 1700003050.0}],
+             "is_compromised": False, "compromise_reasons": []},
+            # OTHER\alice logs onto db-other -> MUST remain unlinked from CORP\alice!
+            {"account": "OTHER\\alice", "ok": 2, "bad": 0, "locked": 0, "after_lock": False, "after_failures": [],
+             "first_t": 1700003100.0, "last_t": 1700003150.0, "top_sources": [], "top_sourcetypes": [["win · sec", 2]],
+             "targets": [{"host": "db-other", "label": "db-other", "ok": 2, "bad": 0,
+                          "t0": 1700003100.0, "t1": 1700003150.0}],
+             "is_compromised": False, "compromise_reasons": []},
+        ]
+        assess = ws_mod._assess_exposure_and_compromise(res, model, [], profiles, {"items": []}, [], [])
+        for h_name in ("db-corp", "db-other"):
+            assess["blast_radius"].append({
+                "kind": "Host", "asset": h_name, "tier": "at_risk", "tier_label": "At Risk — Verify",
+                "direct_abuse": False, "reasons": [],
+            })
+        rels = ws_mod._build_relations([], model["creds"], {}, [], {"items": []}, ["CORP\\seed_a"], assessment=assess)
+        ev_holder = {}
+        chains = ws_mod._compute_compromise_chains(
+            res, model, rels, profiles, assess, ["CORP\\seed_a"], cred_key_map={}, ev_out=ev_holder,
+        )
+        by_tgt = {p["target"]: p for p in chains["paths"]}
+        # Reset of OTHER\alice MUST NOT revoke CORP\alice!
+        self.assertEqual(by_tgt["db-corp"]["status"], "confirmed",
+                         "reset of OTHER\\alice must NEVER revoke CORP\\alice!")
+        # Exposure of CORP\alice MUST NOT chain to OTHER\alice's host db-other!
+        self.assertEqual(by_tgt["db-other"]["status"], "unlinked",
+                         "CORP\\alice must NEVER bridge to OTHER\\alice!")
+        # Ambiguous bare 'alice' must NOT be emitted as a global alias
+        self.assertFalse(
+            any(a[3] == "alice" for a in ev_holder["ev_model"]["aliases"]),
+            f"ambiguous bare 'alice' must NOT be emitted in ev_alias: {ev_holder['ev_model']['aliases']}",
+        )
+
+    def test_22_local_admin_on_two_hosts_stays_separate_in_chains_and_revocation(self):
+        """Gap 1: Local Administrator on HOST1 and HOST2 must stay strictly host-scoped in chains & revocation."""
+        from voyager.analyzers.incident import workspace as ws_mod
+
+        reset_host2_raw = (
+            "<Event><System><EventID>4724</EventID><Computer>HOST2</Computer>"
+            "<Channel>Security</Channel></System>"
+            "<EventData><Data Name='TargetUserName'>Administrator</Data>"
+            "<Data Name='TargetDomainName'>HOST2</Data>"
+            "<Data Name='SubjectUserName'>ops_local</Data></EventData></Event>"
+        )
+        res = {
+            "hits": [
+                {"t": 1700001300.0, "host": "HOST1", "idx": "app", "st": "log",
+                 "raw": "user=HOST1\\Administrator password=LocalPass11!"},
+                {"t": 1700002000.0, "host": "HOST2", "idx": "win", "st": "XmlWinEventLog:Security",
+                 "raw": reset_host2_raw},
+            ],
+            "logons": {"analysis": {"logons": 6}},
+        }
+        model = {
+            "creds": [{
+                "n": "K1", "value": "LocalPass11!", "verdict": "in clear", "why": "readable", "shape": "12 chars",
+                "account": "HOST1\\Administrator", "fields": ["password field"], "channels": ["log"],
+                "sources": ["app · log"], "hosts": ["HOST1"],
+                "t0": 1700001300.0, "t1": 1700001300.0, "events": 1, "steps": [], "hits": [0], "runs": [],
+            }],
+            "steps": [], "context": [],
+        }
+        profiles = [
+            {"account": "CORP\\seed_b", "ok": 2, "bad": 10, "locked": 1, "after_lock": True, "after_failures": [],
+             "first_t": 1700001000.0, "last_t": 1700001050.0, "top_sources": [], "top_sourcetypes": [["win · sec", 12]],
+             "targets": [{"host": "HOST1", "label": "HOST1", "ok": 2, "bad": 10, "after_lock": True,
+                          "t0": 1700001000.0, "t1": 1700001050.0}],
+             "is_compromised": True, "compromise_reasons": ["logon after lockout"]},
+            # HOST1\Administrator logs onto svc-h1 AFTER HOST2\Administrator was reset -> MUST still be confirmed!
+            {"account": "HOST1\\Administrator", "ok": 2, "bad": 0, "locked": 0, "after_lock": False, "after_failures": [],
+             "first_t": 1700003000.0, "last_t": 1700003050.0, "top_sources": [], "top_sourcetypes": [["win · sec", 2]],
+             "targets": [{"host": "svc-h1", "label": "svc-h1", "ok": 2, "bad": 0,
+                          "t0": 1700003000.0, "t1": 1700003050.0}],
+             "is_compromised": False, "compromise_reasons": []},
+            # HOST2\Administrator logs onto svc-h2 -> MUST stay unlinked from HOST1\Administrator!
+            {"account": "HOST2\\Administrator", "ok": 2, "bad": 0, "locked": 0, "after_lock": False, "after_failures": [],
+             "first_t": 1700003100.0, "last_t": 1700003150.0, "top_sources": [], "top_sourcetypes": [["win · sec", 2]],
+             "targets": [{"host": "svc-h2", "label": "svc-h2", "ok": 2, "bad": 0,
+                          "t0": 1700003100.0, "t1": 1700003150.0}],
+             "is_compromised": False, "compromise_reasons": []},
+        ]
+        assess = ws_mod._assess_exposure_and_compromise(res, model, [], profiles, {"items": []}, [], [])
+        for h_name in ("svc-h1", "svc-h2"):
+            assess["blast_radius"].append({
+                "kind": "Host", "asset": h_name, "tier": "at_risk", "tier_label": "At Risk — Verify",
+                "direct_abuse": False, "reasons": [],
+            })
+        rels = ws_mod._build_relations([], model["creds"], {}, [], {"items": []}, ["CORP\\seed_b"], assessment=assess)
+        chains = ws_mod._compute_compromise_chains(res, model, rels, profiles, assess, ["CORP\\seed_b"], cred_key_map={})
+        by_tgt = {p["target"]: p for p in chains["paths"]}
+        self.assertEqual(by_tgt["svc-h1"]["status"], "confirmed",
+                         "reset of HOST2\\Administrator must NEVER revoke HOST1\\Administrator!")
+        self.assertEqual(by_tgt["svc-h2"]["status"], "unlinked",
+                         "HOST1\\Administrator must NEVER bridge to HOST2\\Administrator!")
+
+    def test_23_matching_domain_and_upn_join_in_chains_and_revocation(self):
+        """Gap 1: DOMAIN\\u and u@domain.example with matching domain/realm join automatically."""
+        from voyager.analyzers.incident import workspace as ws_mod
+
+        res = {"hits": [], "logons": {"analysis": {"logons": 4}}}
+        model = {
+            "creds": [{
+                "n": "K1", "value": "DomainPass77!", "verdict": "in clear", "why": "readable", "shape": "13 chars",
+                "account": "CORP\\jdoe", "fields": ["password field"], "channels": ["log"],
+                "sources": ["app · log"], "hosts": ["app-01"],
+                "t0": 1700001300.0, "t1": 1700001300.0, "events": 1, "steps": [], "hits": [], "runs": [],
+            }],
+            "steps": [], "context": [],
+        }
+        profiles = [
+            {"account": "CORP\\seed_c", "ok": 2, "bad": 10, "locked": 1, "after_lock": True, "after_failures": [],
+             "first_t": 1700001000.0, "last_t": 1700001050.0, "top_sources": [], "top_sourcetypes": [["win · sec", 12]],
+             "targets": [{"host": "app-01", "label": "app-01", "ok": 2, "bad": 10, "after_lock": True,
+                          "t0": 1700001000.0, "t1": 1700001050.0}],
+             "is_compromised": True, "compromise_reasons": ["logon after lockout"]},
+            # UPN spelling jdoe@corp.example logs onto db-05 -> MUST join CORP\jdoe!
+            {"account": "jdoe@corp.example", "ok": 2, "bad": 0, "locked": 0, "after_lock": False, "after_failures": [],
+             "first_t": 1700002000.0, "last_t": 1700002050.0, "top_sources": [], "top_sourcetypes": [["win · sec", 2]],
+             "targets": [{"host": "db-05", "label": "db-05", "ok": 2, "bad": 0,
+                          "t0": 1700002000.0, "t1": 1700002050.0}],
+             "is_compromised": False, "compromise_reasons": []},
+        ]
+        assess = ws_mod._assess_exposure_and_compromise(res, model, [], profiles, {"items": []}, [], [])
+        assess["blast_radius"].append({
+            "kind": "Host", "asset": "db-05", "tier": "at_risk", "tier_label": "At Risk — Verify",
+            "direct_abuse": False, "reasons": [],
+        })
+        rels = ws_mod._build_relations([], model["creds"], {}, [], {"items": []}, ["CORP\\seed_c"], assessment=assess)
+        ev_holder = {}
+        chains = ws_mod._compute_compromise_chains(
+            res, model, rels, profiles, assess, ["CORP\\seed_c"], cred_key_map={}, ev_out=ev_holder,
+        )
+        by_tgt = {p["target"]: p for p in chains["paths"]}
+        self.assertEqual(by_tgt["db-05"]["status"], "confirmed",
+                         "CORP\\jdoe and jdoe@corp.example with matching domain must join!")
+        self.assertTrue(
+            any(a[1] == "corp\\jdoe" and a[3] == "jdoe@corp.example" for a in ev_holder["ev_model"]["aliases"]),
+            f"expected matching-domain UPN alias in ev_alias, got {ev_holder['ev_model']['aliases']}",
+        )
+
+    def test_24_lockout_and_disable_are_temporary_and_token_revoke_never_blocks_password(self):
+        """Gap 2:
+          (a) Lockout (4740) then later successful logon -> linked (confirmed).
+          (b) Disable (4725) with later enable (4722) -> linked (confirmed).
+          (c) Token/session revoke (4634 / token_revoked) NEVER blocks a password hop -> linked (confirmed).
+          (d) Token/session revoke DOES block a token credential -> impossible_revoked."""
+        from voyager.analyzers.incident import temporal
+
+        base_exp = {
+            "obs_id": "O_EXP", "kind": "cred_exposed", "cred_kind": "password",
+            "subject_typ": "account", "subject_val": "CORP\\bob",
+            "target_typ": "host", "target_val": "app01.example", "source": "app · log",
+            "time_kind": "point", "t0": 1000.0, "t1": 1000.0, "clock_skew_s": 0.0, "outcome": "effect",
+        }
+        base_use = {
+            "obs_id": "O_USE", "kind": "logon",
+            "subject_typ": "account", "subject_val": "CORP\\bob",
+            "target_typ": "host", "target_val": "db01.example", "source": "win · sec",
+            "time_kind": "point", "t0": 2000.0, "t1": 2000.0, "clock_skew_s": 0.0, "outcome": "effect",
+        }
+        links = [{"link_id": "L1", "from_obs": "O_EXP", "to_obs": "O_USE", "edge_kind": "enables",
+                  "scope_kind": "credential", "shared_entity": "account:corp\\bob"}]
+
+        # (a) Lockout at t=1500 then later successful logon at t=2000 -> LINKED!
+        lock_obs = {
+            "obs_id": "REV_LOCK", "kind": "revocation", "revocation_kind": "account_lockout",
+            "subject_typ": "account", "subject_val": "CORP\\bob", "target_typ": "host", "target_val": "dc01.example",
+            "source": "win · sec", "time_kind": "point", "t0": 1500.0, "t1": 1500.0, "clock_skew_s": 0.0, "outcome": "effect",
+        }
+        res_lock = temporal.build_temporal_model("O_EXP", [base_exp, lock_obs, base_use], links=links)
+        self.assertEqual(res_lock["inference"]["hypotheses"]["O_USE"]["status"], "confirmed",
+                         "lockout followed by later successful logon must remain linked!")
+
+        # (b) Disable (4725) at t=1500 + Enable (4722) at t=1700 + execution/use at t=2000 -> LINKED!
+        dis_obs = {
+            "obs_id": "REV_DIS", "kind": "revocation", "revocation_kind": "account_disabled",
+            "subject_typ": "account", "subject_val": "CORP\\bob", "target_typ": "host", "target_val": "dc01.example",
+            "source": "win · sec", "time_kind": "point", "t0": 1500.0, "t1": 1500.0, "clock_skew_s": 0.0, "outcome": "effect",
+        }
+        en_obs = {
+            "obs_id": "REACT_EN", "kind": "reactivation", "revocation_kind": "account_enabled",
+            "subject_typ": "account", "subject_val": "CORP\\bob", "target_typ": "host", "target_val": "dc01.example",
+            "source": "win · sec", "time_kind": "point", "t0": 1700.0, "t1": 1700.0, "clock_skew_s": 0.0, "outcome": "effect",
+        }
+        exec_use = dict(base_use, kind="execution")
+        res_dis_en = temporal.build_temporal_model("O_EXP", [base_exp, dis_obs, en_obs, exec_use], links=links)
+        self.assertEqual(res_dis_en["inference"]["hypotheses"]["O_USE"]["status"], "confirmed",
+                         "disable followed by enable must allow later use to link!")
+
+        # (c) Token/session revoke NEVER blocks a password hop -> LINKED!
+        tok_rev_obs = {
+            "obs_id": "REV_TOK", "kind": "revocation", "revocation_kind": "token_revoked",
+            "subject_typ": "account", "subject_val": "CORP\\bob", "target_typ": "host", "target_val": "idp.example",
+            "source": "idp · audit", "time_kind": "point", "t0": 1500.0, "t1": 1500.0, "clock_skew_s": 0.0, "outcome": "effect",
+        }
+        res_tok_pw = temporal.build_temporal_model("O_EXP", [base_exp, tok_rev_obs, base_use], links=links)
+        self.assertEqual(res_tok_pw["inference"]["hypotheses"]["O_USE"]["status"], "confirmed",
+                         "token revoke must NEVER block a password hop!")
+
+        # (d) Contrast: token revoke DOES block a token credential!
+        tok_exp = dict(base_exp, cred_kind="token")
+        res_tok_tok = temporal.build_temporal_model("O_EXP", [tok_exp, tok_rev_obs, base_use], links=links)
+        self.assertEqual(res_tok_tok["inference"]["hypotheses"]["O_USE"]["status"], "impossible_revoked",
+                         "token revoke must block reuse of that token credential!")
+
+    def test_25_reset_then_later_success_surfaces_used_after_reset_in_report(self):
+        """Gap 2: Successful logon of the same principal after password reset must say plainly
+        'the account was used after its password was reset' in chains, PDF, Markdown, and HTML reports."""
+        from voyager.analyzers import incident
+        from voyager.analyzers.incident import pdf_report, workspace as ws_mod
+
+        reset_raw = (
+            "<Event><System><EventID>4724</EventID><Computer>dc01.example</Computer>"
+            "<Channel>Security</Channel></System>"
+            "<EventData><Data Name='TargetUserName'>svc_persist</Data>"
+            "<Data Name='TargetDomainName'>CORP</Data>"
+            "<Data Name='SubjectUserName'>admin_ops</Data></EventData></Event>"
+        )
+        res = {
+            "hits": [
+                {"t": 1700001300.0, "host": "app-01", "idx": "app", "st": "log",
+                 "raw": "user=CORP\\svc_persist password=PersistPass88!"},
+                {"t": 1700002000.0, "host": "dc01.example", "idx": "win", "st": "XmlWinEventLog:Security",
+                 "raw": reset_raw},
+            ],
+            "period": [1700000000.0, 1700004000.0],
+            "windows": {}, "kinds": {},
+            "logons": {"rows": [], "analysis": {"logons": 0, "totals": {}, "findings": [], "by_account": {}, "rows": []}},
+        }
+        model = {
+            "keys": ["CORP\\alice"],
+            "creds": [{
+                "n": "K1", "value": "PersistPass88!", "verdict": "in clear", "why": "readable", "shape": "14 chars",
+                "account": "CORP\\svc_persist", "fields": ["password field"], "channels": ["log"],
+                "sources": ["app · log"], "hosts": ["app-01"],
+                "t0": 1700001300.0, "t1": 1700001300.0, "events": 1, "steps": [], "hits": [0], "runs": [],
+            }],
+            "steps": [], "context": [], "wide": [], "indicators": [], "phases": [],
+        }
+        profiles = [
+            {"account": "CORP\\alice", "ok": 2, "bad": 10, "locked": 1, "after_lock": True, "after_failures": [],
+             "first_t": 1700001000.0, "last_t": 1700001050.0, "top_sources": [], "top_sourcetypes": [["win · sec", 12]],
+             "targets": [{"host": "app-01", "label": "app-01", "ok": 2, "bad": 10, "after_lock": True,
+                          "t0": 1700001000.0, "t1": 1700001050.0}],
+             "is_compromised": True, "compromise_reasons": ["logon after lockout"]},
+            {"account": "CORP\\svc_persist", "ok": 2, "bad": 0, "locked": 0, "after_lock": False, "after_failures": [],
+             "first_t": 1700003000.0, "last_t": 1700003050.0, "top_sources": [], "top_sourcetypes": [["win · sec", 2]],
+             "targets": [{"host": "db-09", "label": "db-09", "ok": 2, "bad": 0,
+                          "t0": 1700003000.0, "t1": 1700003050.0}],
+             "is_compromised": False, "compromise_reasons": []},
+        ]
+        assess = ws_mod._assess_exposure_and_compromise(res, model, [], profiles, {"items": []}, [], [])
+        assess["blast_radius"].append({
+            "kind": "Host", "asset": "db-09", "tier": "at_risk", "tier_label": "At Risk — Verify",
+            "direct_abuse": False, "reasons": [],
+        })
+        rels = ws_mod._build_relations([], model["creds"], {}, [], {"items": []}, ["CORP\\alice"], assessment=assess)
+        chains = ws_mod._compute_compromise_chains(res, model, rels, profiles, assess, ["CORP\\alice"], cred_key_map={})
+        assess["chains"] = chains
+        by_tgt = {p["target"]: p for p in chains["paths"]}
+        self.assertEqual(by_tgt["db-09"]["status"], "used_after_reset")
+        self.assertEqual(by_tgt["db-09"]["status_text"], "the account was used after its password was reset")
+        self.assertNotEqual(by_tgt["db-09"]["likelihood"], "unlinked")
+
+        # Verify PDF report, Markdown, and HTML all state it plainly!
+        snap = {
+            "title": "Post-Reset Case", "keys": ["CORP\\alice"], "period": [1700000000, 1700004000],
+            "written": 1700004000, "kpis": {"episodes_signal": 1, "high_sev_count": 1},
+            "answers": [], "series": {}, "assessment": {k: v for k, v in assess.items() if k != "by_ref"},
+            "episodes": [], "relations": rels, "entities": [], "logons": {}, "http_analysis": {},
+            "indicators": [], "actions": [], "scope": [],
+        }
+        pdf_html = pdf_report.render_pdf_report("Post-Reset Case", snap)
+        self.assertIn("the account was used after its password was reset", pdf_html)
+        md = incident.markdown("Post-Reset Case", res, model)
+        html_txt = incident.render_html("Post-Reset Case", res, model)
+        self.assertIn("the account was used after its password was reset", md)
+        self.assertIn("the account was used after its password was reset", html_txt)
+
+    def test_26_scan_and_persist_failures_surface_in_coverage_and_not_fully_checked(self):
+        """Gap 4: SQLite read error in _scan_mapper_db_ro AND persist_evidence failure in workspace.save
+        must NEVER be swallowed silently; both must surface in coverage and 'Not fully checked'."""
+        from voyager import analyzers
+        from voyager.analyzers.incident import pdf_report, temporal, workspace
+        from tests.test_anomalies import build_case
+        from tests.test_mapper_stream import stream_copy
+
+        # (a) Corrupt mapper.db triggers sqlite3.Error in _scan_mapper_db_ro -> explicit coverage failure
+        tmp_a = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp_a, True)
+        ed_bad = Path(tmp_a) / "entities"
+        ed_bad.mkdir()
+        (ed_bad / "mapper.db").write_bytes(b"NOT A VALID SQLITE DATABASE HEADER" * 10)
+        scan_res = temporal._scan_mapper_db_ro(ed_bad)
+        self.assertTrue(scan_res["errors"], "sqlite3.Error in _scan_mapper_db_ro must NEVER be silently swallowed!")
+        self.assertTrue(any("stored evidence could not be fully read" in e for e in scan_res["errors"]))
+        ev_in = temporal.extract_production_evidence(ed_bad, {}, {"creds": [], "steps": []}, [], [], {}, [])
+        self.assertEqual(ev_in["coverage"]["status"], "failed")
+        self.assertIn("stored evidence could not be fully read", ev_in["coverage"]["reason"])
+
+        # (b) Real incident analysis where persist_evidence fails -> "Not fully checked" in MD, HTML, snapshot, PDF!
+        tmp_b = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp_b, True)
+        src = Path(tmp_b) / "src"
+        build_case(src)
+        ed = Path(tmp_b) / "case" / "entities"
+        stream_copy(src, ed)
+        out = Path(tmp_b) / "out"
+        out.mkdir()
+        an = analyzers.discover(None)["incident"]
+        with mock.patch.object(temporal, "persist_evidence", side_effect=sqlite3.OperationalError("disk I/O error")):
+            an.analyze(an.events(ed), out, {"entities_dir": str(ed)})
+
+        md = (out / "incident_report.md").read_text(encoding="utf-8")
+        html_txt = (out / "incident_report.html").read_text(encoding="utf-8")
+        snap = workspace.read(ed)
+        self.assertIsNotNone(snap)
+        self.assertEqual((snap.get("coverage") or {}).get("temporal_evidence", {}).get("status"), "failed")
+        self.assertIn("stored evidence could not be saved",
+                      (snap.get("coverage") or {}).get("temporal_evidence", {}).get("reason", ""))
+        self.assertIn("Not fully checked", md)
+        self.assertIn("stored evidence could not be saved", md)
+        self.assertIn("Not fully checked", html_txt)
+        self.assertIn("stored evidence could not be saved", html_txt)
+        pdf_html = pdf_report.render_pdf_report("Coverage Failure Test", snap)
+        self.assertIn("Not fully checked", pdf_html)
+        self.assertIn("stored evidence could not be saved", pdf_html)
+
+        # (c) Real incident analysis where _scan_mapper_db_ro encounters a DB read error ->
+        #     "Not fully checked" + "stored evidence could not be fully read" reaches MD, HTML, snapshot, PDF!
+        tmp_c = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp_c, True)
+        src_c = Path(tmp_c) / "src"
+        build_case(src_c)
+        ed_c = Path(tmp_c) / "case" / "entities"
+        stream_copy(src_c, ed_c)
+        out_c = Path(tmp_c) / "out"
+        out_c.mkdir()
+        err_scan = {
+            "auth_recurring": {}, "revocations": [],
+            "errors": ["stored evidence could not be fully read (DatabaseError: malformed)"],
+            "eligible": 1, "scanned": 0,
+        }
+        with mock.patch.object(temporal, "_scan_mapper_db_ro", return_value=err_scan):
+            an.analyze(an.events(ed_c), out_c, {"entities_dir": str(ed_c)})
+        md_c = (out_c / "incident_report.md").read_text(encoding="utf-8")
+        html_c = (out_c / "incident_report.html").read_text(encoding="utf-8")
+        snap_c = workspace.read(ed_c)
+        self.assertIn("Not fully checked", md_c)
+        self.assertIn("stored evidence could not be fully read", md_c)
+        self.assertIn("Not fully checked", html_c)
+        self.assertIn("stored evidence could not be fully read", html_c)
+        pdf_c = pdf_report.render_pdf_report("Read Error Case", snap_c)
+        self.assertIn("Not fully checked", pdf_c)
+        self.assertIn("stored evidence could not be fully read", pdf_c)
 
 
 if __name__ == "__main__":

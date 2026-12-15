@@ -1503,11 +1503,13 @@ def _same_acct(a, b):
     ba, bb = _bare_acct(sa), _bare_acct(sb)
     if not ba or ba != bb or len(ba) < 3 or ba in _GENERIC_BARE_ACCTS:
         return False
-    # Never match two distinct qualified domains (DOM1\u vs DOM2\u or u@a.com vs u@b.com)
+    # Never match two distinct qualified domains (DOM1\u vs DOM2\u or u@a.com vs u@b.com);
+    # allow NetBIOS DOMAIN\u <-> UPN u@domain.example when domain root matches.
     da = sa.rsplit("\\", 1)[0] if "\\" in sa else (sa.split("@", 1)[1] if "@" in sa else "")
     db = sb.rsplit("\\", 1)[0] if "\\" in sb else (sb.split("@", 1)[1] if "@" in sb else "")
     if da and db and da != db:
-        return False
+        if ("." in da and "." in db) or da.split(".", 1)[0] != db.split(".", 1)[0]:
+            return False
     return True
 
 
@@ -2541,6 +2543,8 @@ def _chain_status_label(status, blocked=""):
         return "high", temporal.STATUS_TEXT["confirmed"]
     if st == "plausible":
         return "possible", temporal.STATUS_TEXT["plausible"]
+    if st == "used_after_reset":
+        return "used_after_reset", temporal.STATUS_TEXT["used_after_reset"]
     if st == "ambiguous":
         return "ambiguous", temporal.STATUS_TEXT["ambiguous"]
     if st == "impossible_revoked":
@@ -2583,6 +2587,8 @@ def _compute_compromise_chains(
     candidates = ev_in["candidates"]
     nid_by_low = ev_in["nid_by_low"]
     nid_by_bare_acct = ev_in["nid_by_bare_acct"]
+    nids_by_principal = ev_in.get("nids_by_principal") or {}
+    ev_cov = ev_in.get("coverage")
 
     ev_model = temporal.build_temporal_model(
         ev_in["anchor_obs_id"],
@@ -2591,11 +2597,15 @@ def _compute_compromise_chains(
         aliases=ev_in["aliases"],
         compromised_hosts=ev_in["compromised_hosts"],
     )
+    if ev_cov is not None:
+        ev_model["coverage"] = ev_cov
     if isinstance(ev_out, dict):
         ev_out["ev_model"] = ev_model
+        if ev_cov is not None:
+            ev_out["coverage"] = ev_cov
 
     if anchor_node is None:
-        return {"anchor": None, "candidates": [], "candidates_omitted": 0, "candidates_more_label": "", "paths": []}
+        return {"anchor": None, "candidates": [], "candidates_omitted": 0, "candidates_more_label": "", "paths": [], "post_reset_alerts": []}
 
     anchor_id = anchor_node["id"]
     anchor_t0 = anchor_node.get("t0")
@@ -2605,8 +2615,8 @@ def _compute_compromise_chains(
     obs_entity_meta = ev_in["obs_entity_meta"]
 
     _hyp_prio = {
-        "confirmed": 0, "plausible": 1, "ambiguous": 2, "impossible_revoked": 3,
-        "impossible_before": 4, "search_incomplete": 5, "unlinked": 6,
+        "confirmed": 0, "plausible": 1, "used_after_reset": 2, "ambiguous": 3, "impossible_revoked": 4,
+        "impossible_before": 5, "search_incomplete": 6, "unlinked": 7,
     }
 
     def _obs_path_to_entity_hops(win_oid: str, hyp: dict) -> list[dict]:
@@ -2670,7 +2680,19 @@ def _compute_compromise_chains(
             }
         rec = paths_by_target.get(target_nid)
         if rec is None:
-            cand_oids = [oid for oid in (obs_by_entity.get(target_nid) or ()) if oid in hyps]
+            cand_nids = [target_nid]
+            t_node = nodes.get(target_nid) or {}
+            if t_node.get("typ") == "account" and t_node.get("principal"):
+                for alt_nid in nids_by_principal.get(t_node["principal"], ()):
+                    if alt_nid not in cand_nids:
+                        cand_nids.append(alt_nid)
+            cand_oids = []
+            seen_oid = set()
+            for cn in cand_nids:
+                for oid in (obs_by_entity.get(cn) or ()):
+                    if oid in hyps and oid not in seen_oid:
+                        seen_oid.add(oid)
+                        cand_oids.append(oid)
             # Pick best hypothesis from the single temporal model result
             best_pair = None
             for oid in cand_oids:
@@ -2682,7 +2704,7 @@ def _compute_compromise_chains(
             if best_pair is not None:
                 _, win_oid, h = best_pair
                 st_key = str(h.get("status") or "unlinked")
-                if st_key in ("confirmed", "plausible"):
+                if st_key in ("confirmed", "plausible", "used_after_reset"):
                     hops_list = _obs_path_to_entity_hops(win_oid, h)
                     t_start = hops_list[0]["t0"] if hops_list and hops_list[0]["t0"] is not None else anchor_t0
                     t_end = hops_list[-1]["t0"] if hops_list and hops_list[-1]["t0"] is not None else t_start
@@ -2698,7 +2720,7 @@ def _compute_compromise_chains(
                         "t_end": int(t_end) if t_end is not None else None,
                         "time_span_s": t_span,
                         "hops": hops_list,
-                        "blocked_reason": "",
+                        "blocked_reason": temporal.STATUS_TEXT["used_after_reset"] if st_key == "used_after_reset" else "",
                     }
                 else:
                     if st_key == "impossible_before":
@@ -2756,6 +2778,25 @@ def _compute_compromise_chains(
         br = str(rec_or_item.get("blocked_reason") or rec_or_item.get("chain_blocked") or "").lower()
         return st in ("impossible_before", "impossible_revoked") or "happened before" in br or br.startswith("out of time order")
 
+    # Identify any accounts/targets that succeeded logging on AFTER their password was reset
+    post_reset_accts = set()
+    post_reset_alerts = []
+    for oid_h, h_val in hyps.items():
+        if h_val.get("status") == "used_after_reset":
+            o_h = obs_by_id.get(oid_h) or {}
+            if str(o_h.get("subject_typ") or "").lower() in ("account", "user") and o_h.get("subject_val"):
+                sv = str(o_h["subject_val"])
+                post_reset_accts.add(sv.lower())
+                if sv not in post_reset_alerts:
+                    post_reset_alerts.append(sv)
+            if str(o_h.get("target_typ") or "").lower() in ("account", "user") and o_h.get("target_val"):
+                tv = str(o_h["target_val"])
+                post_reset_accts.add(tv.lower())
+                if tv not in post_reset_alerts:
+                    post_reset_alerts.append(tv)
+    if post_reset_alerts and isinstance(res, dict):
+        res["post_reset_alerts"] = list(post_reset_alerts)
+
     changed_any = False
     cred_target_nids = []
     for c in (assessment or {}).get("credentials") or []:
@@ -2774,6 +2815,10 @@ def _compute_compromise_chains(
         cred_target_nids.append((c, t_nid))
         direct_ab = bool(c.get("direct_abuse"))
         hygiene_ctx = bool(c.get("is_hygiene_ctx"))
+        if acc and (acc.lower() in post_reset_accts or (t_nid and nodes.get(t_nid, {}).get("label", "").lower() in post_reset_accts)):
+            uar_msg = temporal.STATUS_TEXT["used_after_reset"]
+            if uar_msg not in c["risk_reasons"]:
+                c["risk_reasons"].insert(0, uar_msg)
         if rec:
             c["chain_status"] = rec["status"]
             c["chain_status_text"] = rec["status_text"]
@@ -2781,7 +2826,11 @@ def _compute_compromise_chains(
             c["chain_label"] = rec["likelihood_label"]
             c["chain_hops"] = rec["hops"]
             c["chain_blocked"] = rec["blocked_reason"]
-            if rec["status"] == "confirmed" and c["tier"] == "at_risk":
+            if rec["status"] == "used_after_reset":
+                uar_msg = temporal.STATUS_TEXT["used_after_reset"]
+                if uar_msg not in c["risk_reasons"]:
+                    c["risk_reasons"].insert(0, uar_msg)
+            elif rec["status"] == "confirmed" and c["tier"] == "at_risk":
                 c["tier"] = "compromise"
                 c["tier_label"] = _TIER_LABELS["compromise"]
                 msg = (f"Forward-in-time chain from {anchor_node['label']} "
@@ -2839,7 +2888,13 @@ def _compute_compromise_chains(
             b["chain_label"] = rec["likelihood_label"]
             b["chain_hops"] = rec["hops"]
             b["chain_blocked"] = rec["blocked_reason"]
-            if rec["status"] == "confirmed" and b["tier"] == "at_risk":
+            if rec["status"] == "used_after_reset":
+                uar_msg = temporal.STATUS_TEXT["used_after_reset"]
+                if uar_msg not in b["reasons"]:
+                    b["reasons"].insert(0, uar_msg)
+                if not b.get("post_use"):
+                    b["post_use"] = uar_msg
+            elif rec["status"] == "confirmed" and b["tier"] == "at_risk":
                 b["tier"] = "compromise"
                 b["tier_label"] = _TIER_LABELS["compromise"]
                 msg = (f"Forward-in-time chain from {anchor_node['label']} "
@@ -2936,14 +2991,14 @@ def _compute_compromise_chains(
             rec["tier_label"] = _TIER_LABELS.get(best_t, best_t)
     direct_by_nid = {t_nid for item, t_nid in (*cred_target_nids, *blast_target_nids) if t_nid and item.get("direct_abuse")}
     for t_nid, rec in paths_by_target.items():
-        if rec.get("tier") == "compromise" and rec.get("status") not in ("confirmed", "anchor", "independent"):
+        if rec.get("tier") == "compromise" and rec.get("status") not in ("confirmed", "anchor", "independent", "used_after_reset"):
             if t_nid not in direct_by_nid or nodes.get(t_nid, {}).get("typ") == "domain":
                 rec["tier"] = "at_risk"
                 rec["tier_label"] = _TIER_LABELS["at_risk"]
                 changed_any = True
 
-    _st_ord = {"confirmed": 0, "plausible": 1, "independent": 2, "ambiguous": 3,
-               "impossible_revoked": 4, "impossible_before": 5, "search_incomplete": 6, "unlinked": 7}
+    _st_ord = {"confirmed": 0, "plausible": 1, "used_after_reset": 2, "independent": 3, "ambiguous": 4,
+               "impossible_revoked": 5, "impossible_before": 6, "search_incomplete": 7, "unlinked": 8}
     if changed_any and assessment:
         creds_list = assessment.get("credentials") or []
         br_list = assessment.get("blast_radius") or []
@@ -2979,6 +3034,7 @@ def _compute_compromise_chains(
         "candidates_omitted": cand_omitted,
         "candidates_more_label": f"+{cand_omitted} more" if cand_omitted else "",
         "paths": paths_out,
+        "post_reset_alerts": post_reset_alerts,
     }
 
 
@@ -3992,11 +4048,17 @@ def snapshot(res, model, title=None, ed=None, log=None, ev_out=None):
     init_rels = _build_relations(out_eps, model.get("creds") or [], cred_key_map, logon_rows, http_analysis, keys,
                                  label_to_cred=label_to_cred, cmd_ids_links=cmd_ids_links, assessment=assessment,
                                  windows_analysis=windows_analysis)
+    ev_holder_snap = ev_out if isinstance(ev_out, dict) else {}
     assessment["chains"] = _compute_compromise_chains(
         res, model, init_rels, account_profiles, assessment, keys, cred_key_map=cred_key_map,
         ed=ed, http_analysis=http_analysis, windows_analysis=windows_analysis,
-        kerberos_analysis=kerberos_analysis, ev_out=ev_out,
+        kerberos_analysis=kerberos_analysis, ev_out=ev_holder_snap,
     )
+    ev_cov = ev_holder_snap.get("coverage")
+    if isinstance(ev_cov, dict):
+        cov_map["temporal_evidence"] = ev_cov
+        if isinstance(res, dict):
+            res.setdefault("coverage", {})["temporal_evidence"] = ev_cov
     # Rebuild relations with final reconciled assessment tiers so graph link colors match Credentials/Blast-Radius 100%
     relations = _build_relations(out_eps, model.get("creds") or [], cred_key_map, logon_rows, http_analysis, keys,
                                  label_to_cred=label_to_cred, cmd_ids_links=cmd_ids_links, assessment=assessment,
@@ -4272,6 +4334,18 @@ def what_happened_narrative(res, model, snap, ep=None):
         if chan_parts:
             sentences.append("Clear passwords were exposed " + "; ".join(chan_parts) + ".")
 
+    post_reset = list(chains.get("post_reset_alerts") or ())
+    if not post_reset:
+        post_reset = [
+            str(p.get("target") or "") for p in (chains.get("paths") or ())
+            if p.get("status") == "used_after_reset" and p.get("target")
+        ]
+    if post_reset:
+        sentences.append(
+            f"Persistence warning ({', '.join(dict.fromkeys(post_reset))}): "
+            "the account was used after its password was reset."
+        )
+
     # (d) What is not established
     gaps = []
     if not scen_has_entry:
@@ -4352,14 +4426,81 @@ def save(ed, res, model, report_html=None, title=None, log=None):
     finally:
         con.close()
     # Persist the EXACT unified `temporal.build_temporal_model` result into ev_* on write path ONLY.
+    # Never swallow persistence errors silently: surface them as coverage -> "Not fully checked".
+    persist_err = None
     try:
         from voyager.analyzers.incident import temporal
         ev_model = ev_holder.get("ev_model")
         if isinstance(ev_model, dict):
             temporal.persist_evidence(Path(ed) / "mapper.db", ev_model)
     except Exception as exc:
-        plog.emit(f"Workspace: temporal evidence persistence skipped ({exc})")
+        persist_err = exc
+        plog.emit(f"Workspace: temporal evidence persistence failed ({type(exc).__name__}: {exc})")
+    if persist_err is not None:
+        from voyager.analyzers.incident import coverage as _cov
+        prev_te = (snap.get("coverage") or {}).get("temporal_evidence") or {}
+        prev_reason = str(prev_te.get("reason") or "").strip()
+        save_reason = "stored evidence could not be saved"
+        full_reason = f"{prev_reason}; {save_reason}" if (prev_reason and save_reason not in prev_reason) else save_reason
+        fail_cov = _cov.make(
+            "temporal_evidence",
+            eligible=max(1, int(prev_te.get("eligible") or 1)),
+            scanned=int(prev_te.get("scanned") or 0),
+            failed=int(prev_te.get("failed") or 0) + 1,
+            status="failed",
+            reason=full_reason,
+        )
+        if isinstance(res, dict):
+            res.setdefault("coverage", {})["temporal_evidence"] = fail_cov
+        snap.setdefault("coverage", {})["temporal_evidence"] = fail_cov
+        # Update snap["answers"] so "Not fully checked" reaches workspace UI & PDF immediately
+        from voyager.analyzers import incident as _inc
+        unpulled_s = sorted(_inc._unpulled(res, model)) if isinstance(res, dict) else []
+        read_n_s = len(_inc._sources_read(res, model)) if isinstance(res, dict) else None
+        lims = _cov.limitation_reasons(snap.get("coverage"), unpulled=unpulled_s, sources_read=read_n_s)
+        ans_list = list(snap.get("answers") or [])
+        updated_nfc = False
+        for ans in ans_list:
+            if ans.get("label") == "Not fully checked":
+                if save_reason not in str(ans.get("text") or ""):
+                    ans["text"] = str(ans.get("text") or "").rstrip(".") + "; " + "; ".join(lims) + "."
+                updated_nfc = True
+                break
+        if not updated_nfc:
+            ans_list = [a for a in ans_list if a.get("label") != "Not seen"]
+            ans_list.append({
+                "label": "Not fully checked",
+                "text": "coverage incomplete: " + "; ".join(lims) + ".",
+                "tone": "warn",
+            })
+        snap["answers"] = ans_list
+        snap["scope"] = [{"label": k, "text": v} for k, v in _inc.scope(res, model)] if isinstance(res, dict) else snap.get("scope", [])
+        snap_json = json.dumps(snap)
+        try:
+            con2 = _connect(ed, create=True)
+            try:
+                with con2:
+                    con2.execute("INSERT OR REPLACE INTO ws_snapshot VALUES ('snapshot', ?)", (snap_json,))
+            finally:
+                con2.close()
+        except sqlite3.Error as exc2:
+            plog.emit(f"Workspace: snapshot coverage update failed ({type(exc2).__name__}: {exc2})")
     plog.emit(f"Workspace: saved snapshot ({len(snap_json):,} bytes) in {plog.elapsed(t_save)}")
+
+
+def update_report_html(ed, report_html):
+    """Update the stored live report body in ws_snapshot after post-save re-rendering (e.g. coverage failure)."""
+    if report_html is None:
+        return
+    try:
+        con = _connect(ed, create=True)
+        try:
+            with con:
+                con.execute("INSERT OR REPLACE INTO ws_snapshot VALUES ('report_html', ?)", (report_html,))
+        finally:
+            con.close()
+    except sqlite3.Error:
+        pass
 
 
 def read(ed, timeout=5.0):

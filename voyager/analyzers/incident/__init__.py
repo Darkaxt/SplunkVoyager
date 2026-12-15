@@ -87,7 +87,7 @@ _UNVERIFIED_BURST_RULES = frozenset({
 })
 # the report's format: raised when a release changes what the report says, so opening an investigation writes its
 # report again once (L6); not the app version, so an unrelated update rewrites nothing
-REPORT_VERSION = 56                       # Release 18.84: Unified production temporal evidence engine (real ev_obs/occ/alias/revocation/clock-overlap/compromise-gated shared hosts)
+REPORT_VERSION = 57                       # Release 18.85: Principal-scoped aliases, revocation/persistence semantics, streaming DB scan, explicit evidence coverage
 SEV_ORDER = {"high": 0, "medium": 1, "low": 2}
 
 _KEY = re.compile(r"(-----BEGIN [A-Z ]*PRIVATE KEY-{0,5})(.*?)(-----END [A-Z ]*PRIVATE KEY-----|$)", re.S)
@@ -1121,8 +1121,22 @@ def summary(res, model):
     lg = res.get("logons")
     if not steps and not context and not (lg and lg["analysis"]["logons"]):
         p0, p1 = (res.get("period") or [None, None])[:2]
-        return [("Result", f"No detections were found in the period from {when(p0)} to {when(p1)}: no attack "
-                           f"pattern, IDS alert, new source or spike met the criteria listed under scope and limits.")]
+        out_empty = [("Result", f"No detections were found in the period from {when(p0)} to {when(p1)}: no attack "
+                                f"pattern, IDS alert, new source or spike met the criteria listed under scope and limits.")]
+        if res.get("post_reset_alerts"):
+            alerts_s = ", ".join(dict.fromkeys(str(a) for a in res["post_reset_alerts"] if a))
+            if alerts_s:
+                out_empty.append(("Post-reset account activity",
+                                  f"{alerts_s}: the account was used after its password was reset."))
+        from voyager.analyzers.incident import coverage
+        cov_map = res.get("coverage") or {}
+        if any(isinstance(c, dict) and str(c.get("status") or "") in coverage.INCOMPLETE_STATES for c in cov_map.values()):
+            unpulled = sorted(_unpulled(res, model))
+            read_n = len(_sources_read(res, model))
+            lims = coverage.limitation_reasons(cov_map, unpulled=unpulled, sources_read=read_n)
+            if lims:
+                out_empty.append(("Not fully checked", "coverage incomplete: " + "; ".join(lims) + "."))
+        return out_empty
     ep = episodes_of(res, model)
     out = [("How it started", how_it_started(ep))]
     ids = [x for x in steps if x["f"]["rule"] == "ids.alert"]          # their own line, whatever their phase
@@ -1180,16 +1194,26 @@ def summary(res, model):
         out.append(("IDS alerts", "; ".join(f"{sig}: {_plural(c, 'alert')}"
                                             for sig, c in sorted(sigs.items(), key=lambda kv: -kv[1]))
                     + f" ({_nums(ids)})."))
+    if res.get("post_reset_alerts"):
+        alerts_s = ", ".join(dict.fromkeys(str(a) for a in res["post_reset_alerts"] if a))
+        if alerts_s:
+            out.append(("Post-reset account activity", f"{alerts_s}: the account was used after its password was reset."))
     unseen = [label for label, xs in (("commands", cmds), ("credentials in clear", creds),
                                       ("data taken out", exfil), ("IDS alerts", ids)) if not xs]
-    if unseen and steps:
-        from voyager.analyzers.incident import coverage
+    from voyager.analyzers.incident import coverage
+    cov_map = res.get("coverage") or {}
+    has_incomplete_mod = any(
+        isinstance(c, dict) and str(c.get("status") or "") in coverage.INCOMPLETE_STATES
+        for c in cov_map.values()
+    )
+    if (unseen and steps) or has_incomplete_mod:
         unpulled = sorted(_unpulled(res, model))
         read_n = len(_sources_read(res, model))
-        lims = coverage.limitation_reasons(res.get("coverage"), unpulled=unpulled, sources_read=read_n)
+        lims = coverage.limitation_reasons(cov_map, unpulled=unpulled, sources_read=read_n)
         if lims:
-            out.append(("Not fully checked", ", ".join(unseen) + " — coverage incomplete: " + "; ".join(lims) + "."))
-        else:
+            prefix = (", ".join(unseen) + " — ") if (unseen and steps) else ""
+            out.append(("Not fully checked", prefix + "coverage incomplete: " + "; ".join(lims) + "."))
+        elif unseen and steps:
             out.append(("Not seen", ", ".join(unseen) + "."))
     return out
 
@@ -1228,7 +1252,7 @@ def scope(res, model):
     cov_map = res.get("coverage") or {}
     if cov_map:
         from voyager.analyzers.incident import coverage
-        for mod_key in ("splunk_export", "logons", "kerberos", "http", "windows"):
+        for mod_key in ("splunk_export", "logons", "kerberos", "http", "windows", "temporal_evidence"):
             cov = cov_map.get(mod_key)
             if isinstance(cov, dict):
                 out.append((f"Coverage: {coverage.MODULE_LABELS.get(mod_key, mod_key)}",
@@ -2151,8 +2175,15 @@ class Incident(Analyzer):
         t_ws = time.perf_counter()
         plog.emit("Stage 7/7: running workspace deep analyzers & saving workspace...",
                   stage="Incident report: workspace analyzers")
-        from voyager.analyzers.incident import workspace
+        from voyager.analyzers.incident import coverage, workspace
         workspace.save(ed, res, model, body_of(page), title=title, log=plog)   # spec R8: the workspace's one store, its live report
+        te_cov = (res.get("coverage") or {}).get("temporal_evidence") or {}
+        if te_cov.get("status") in coverage.INCOMPLETE_STATES or res.get("post_reset_alerts"):
+            _write(out / "incident_report.md", _outside(markdown(title, res, model), "\n## Credentials found", "\n## ",
+                                                        cmask))
+            page = _outside(render_html(title, res, model), "<h2>Credentials found</h2>", "<h2", cmask)
+            _write(out / "incident_report.html", page)
+            workspace.update_report_html(ed, body_of(page))
         write_facts(out, res, lg)
         ep = model["episodes"]
         plog.emit(f"Incident report complete in {plog.elapsed()} "
