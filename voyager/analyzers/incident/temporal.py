@@ -2741,9 +2741,12 @@ def extract_production_evidence(
                     cur[1] = b[1]
                     cur[4] = b[4]
 
-    def _proof_refs_from_occs(occ_rows: list[tuple[float, float, int, str]]) -> tuple[list[str], str]:
+    def _proof_refs_from_occs(occ_rows: list[tuple[float, float, int, str]]) -> tuple[dict, str]:
+        """A preview of the proofs plus how many there are; every one stays enumerable in ev_obs_occ by obs_id."""
         prefs = sorted({o[3] for o in occ_rows if len(o) >= 4 and o[3]})
-        return prefs[:16], (prefs[0] if prefs else "")
+        shown = prefs[:16]
+        return ({"proof_refs": shown, "proof_total": len(prefs), "proof_omitted": len(prefs) - len(shown)},
+                prefs[0] if prefs else "")
 
     # 3a. Merge `auth_host` streams by canonical principal + SID + host + source + session + kind + outcome
     merged_host: dict[tuple, list] = {}
@@ -2892,7 +2895,7 @@ def extract_production_evidence(
                 "time_kind": "recurring",
                 "t0": pre_occs[0][0], "t1": pre_occs[-1][1],
                 "occurrences": pre_occs,
-                "proof_refs": prefs,
+                **prefs,
                 "clock_skew_s": source_clock_skew_s(st_name),
                 "session_id": sess_raw,
                 "outcome": ev_out,
@@ -2929,7 +2932,7 @@ def extract_production_evidence(
                 "time_kind": "recurring",
                 "t0": post_occs[0][0], "t1": post_occs[-1][1],
                 "occurrences": post_occs,
-                "proof_refs": prefs,
+                **prefs,
                 "clock_skew_s": source_clock_skew_s(st_name),
                 "session_id": sess_raw,
                 "outcome": ev_out,
@@ -2983,7 +2986,7 @@ def extract_production_evidence(
             "time_kind": "recurring",
             "t0": src_occs[0][0], "t1": src_occs[-1][1],
             "occurrences": src_occs,
-            "proof_refs": prefs,
+            **prefs,
             "clock_skew_s": source_clock_skew_s(st_name),
             "session_id": sess_raw,
             "outcome": ev_out,
