@@ -2609,6 +2609,19 @@ def _compute_compromise_chains(
         compromised_hosts=ev_in["compromised_hosts"],
         witness_resolver=ev_in.get("witness_resolver"),
     )
+    w_errs = list(((ev_model.get("inference") or {}).get("witness_errors") or ()))
+    if w_errs:
+        from voyager.analyzers.incident import coverage as _cov
+        ev_cov = _cov.make(
+            "temporal_evidence",
+            eligible=max(1, int((ev_cov or {}).get("eligible") or 1)),
+            scanned=int((ev_cov or {}).get("scanned") or 0),
+            failed=max(1, int((ev_cov or {}).get("failed") or 0) + len(w_errs)),
+            status="failed",
+            reason="stored evidence could not be fully read",
+        )
+        if isinstance(res, dict):
+            res.setdefault("coverage", {})["temporal_evidence"] = ev_cov
     if ev_cov is not None:
         ev_model["coverage"] = ev_cov
     if isinstance(ev_out, dict):

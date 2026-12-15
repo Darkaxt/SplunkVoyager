@@ -1858,6 +1858,384 @@ class TemporalEvidenceModelTests(unittest.TestCase):
             f"expected CORP\\svc_other in post_reset_alerts, got {chains.get('post_reset_alerts')}",
         )
 
+    def test_35_production_straddling_lockout_partitions_by_actual_witnesses_never_fabricates_t_lock(self):
+        """Auditor 18.88 Blocker 1 (real mapper.db/auth_block -> extract_production_evidence + build_temporal_model):
+          Same-minute successes at t=0, 10 and 50 (same principal, host, source, session), lockout at 30,
+          arrival at 20.
+          Expected:
+            - pre part ends at 10 with count 2 (NEVER fabricates an endpoint at t_lock=30);
+            - arrival at 20 does NOT land at 30 on the pre part;
+            - post part begins at 50 with count 1; compromise_logon is at 50."""
+        import zlib
+        from voyager.analyzers.auth import store as auth_store
+        from voyager.analyzers.incident import temporal
+
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        ed = Path(tmp) / "entities"
+        ed.mkdir(parents=True)
+        dbp = ed / "mapper.db"
+        con = sqlite3.connect(dbp)
+        auth_store.create(con)
+
+        # Pick base_t aligned to a 60s boundary so t=0, 10, 30, 50 are all inside ONE fixed 60s bucket!
+        base_t = 1700040000.0
+        rows = [
+            (base_t + 0.0, "s_ok_0", {
+                "t": base_t + 0.0, "sourcetype": "win · sec", "host": "app01.example",
+                "target_host": "app01.example", "kind": "logon", "account": "CORP\\svc_strad",
+                "target": "CORP", "code": "4624 0x0", "result": "success", "meaning": "logon type 3",
+                "ip": "198.51.100.61", "src_ip": "198.51.100.61", "logon_id": "0x601", "raw": "",
+            }),
+            (base_t + 10.0, "s_ok_10", {
+                "t": base_t + 10.0, "sourcetype": "win · sec", "host": "app01.example",
+                "target_host": "app01.example", "kind": "logon", "account": "CORP\\svc_strad",
+                "target": "CORP", "code": "4624 0x0", "result": "success", "meaning": "logon type 3",
+                "ip": "198.51.100.61", "src_ip": "198.51.100.61", "logon_id": "0x601", "raw": "",
+            }),
+            (base_t + 30.0, "s_lock_30", {
+                "t": base_t + 30.0, "sourcetype": "win · sec", "host": "dc01.example",
+                "target_host": "dc01.example", "kind": "logon", "account": "CORP\\svc_strad",
+                "target": "CORP", "code": "4740 0x0", "result": "locked", "meaning": "account locked out",
+                "ip": "198.51.100.61", "src_ip": "198.51.100.61", "logon_id": "", "raw": "",
+            }),
+            (base_t + 50.0, "s_ok_50", {
+                "t": base_t + 50.0, "sourcetype": "win · sec", "host": "app01.example",
+                "target_host": "app01.example", "kind": "logon", "account": "CORP\\svc_strad",
+                "target": "CORP", "code": "4624 0x0", "result": "success", "meaning": "logon type 3",
+                "ip": "198.51.100.61", "src_ip": "198.51.100.61", "logon_id": "0x601", "raw": "",
+            }),
+        ]
+        blob = zlib.compress("\n".join(json.dumps([t, k, e]) for t, k, e in rows).encode("utf-8"))
+        con.execute("INSERT INTO auth_block (run, tmin, tmax, n, data) VALUES (?, ?, ?, ?, ?)",
+                    ("seeds/01_s/raw/win__sec", base_t, base_t + 50.0, len(rows), blob))
+        con.commit()
+        con.close()
+
+        # Credential exposed at base_t + 20.0 (same source win · sec -> skew 0)
+        model = {
+            "creds": [{
+                "n": "K1", "value": "StradPass99!", "verdict": "in clear", "why": "readable", "shape": "12 chars",
+                "account": "CORP\\svc_strad", "fields": ["password field"], "channels": ["log"],
+                "sources": ["win · sec"], "hosts": ["web01.example"],
+                "t0": base_t + 20.0, "t1": base_t + 20.0, "events": 1, "steps": [], "hits": [], "runs": [],
+            }],
+            "steps": [], "context": [],
+        }
+        assess = {"by_ref": {"K1": {"tier": "compromise", "cred_type": "Password"}}, "credentials": [], "blast_radius": []}
+        ev_in = temporal.extract_production_evidence(
+            ed, {}, model, [], [], assess, ["web01.example"], anchor_override="web01.example",
+        )
+        ev_model = temporal.build_temporal_model(
+            ev_in["anchor_obs_id"], ev_in["observations"], links=ev_in["links"],
+            aliases=ev_in["aliases"], compromised_hosts=ev_in["compromised_hosts"],
+            witness_resolver=ev_in["witness_resolver"],
+        )
+
+        pre_obs = [o for o in ev_model["observations"]
+                   if o["kind"] == "logon" and str(o.get("target_val") or "").lower() == "app01.example"
+                   and o["outcome"] == temporal.OUTCOME_EFFECT]
+        post_obs = [o for o in ev_model["observations"]
+                    if o["kind"] == "compromise_logon" and str(o.get("target_val") or "").lower() == "app01.example"]
+        self.assertEqual(len(pre_obs), 1)
+        self.assertEqual(len(post_obs), 1)
+
+        # Pre part MUST end at actual observed t=10 with count 2 (NEVER fabricated t_lock=30!)
+        self.assertEqual(pre_obs[0]["t0"], base_t + 0.0)
+        self.assertEqual(pre_obs[0]["t1"], base_t + 10.0,
+                         f"pre_occs must end at real observed t=10, NOT fabricated t_lock=30! got {pre_obs[0]}")
+        self.assertEqual(pre_obs[0]["occurrences"][0][:3], (base_t + 0.0, base_t + 10.0, 2))
+
+        # Arrival at t=20 MUST NOT land on pre_obs (ended at 10; nothing observed at 30!)
+        hyp_pre = ev_model["inference"]["hypotheses"][pre_obs[0]["obs_id"]]
+        self.assertEqual(hyp_pre["status"], "impossible_before",
+                         f"arrival at t=20 must NOT land on pre_obs (ended at 10); got {hyp_pre}")
+
+        # Post part MUST start at actual observed t=50 with count 1!
+        self.assertEqual(post_obs[0]["t0"], base_t + 50.0)
+        self.assertEqual(post_obs[0]["t1"], base_t + 50.0)
+        self.assertEqual(post_obs[0]["occurrences"][0][:3], (base_t + 50.0, base_t + 50.0, 1))
+        hyp_post = ev_model["inference"]["hypotheses"][post_obs[0]["obs_id"]]
+        self.assertEqual(hyp_post["status"], "confirmed")
+        self.assertEqual(hyp_post["hops"][-1]["t0"], base_t + 50.0)
+
+        # Unreadable straddling bucket (corrupt overlapping auth_block): MUST NOT guess pre/post spans,
+        # marks temporal_evidence coverage failed, and keeps the straddling bucket out of enabling hops!
+        con = sqlite3.connect(dbp)
+        con.execute("INSERT INTO auth_block (run, tmin, tmax, n, data) VALUES (?, ?, ?, ?, ?)",
+                    ("seeds/01_s/raw/win__sec", base_t + 5.0, base_t + 45.0, 2, b"CORRUPT_STRADDLE_BLOB"))
+        con.commit()
+        con.close()
+        ev_in_bad = temporal.extract_production_evidence(
+            ed, {}, model, [], [], assess, ["web01.example"], anchor_override="web01.example",
+        )
+        self.assertEqual((ev_in_bad.get("coverage") or {}).get("status"), "failed")
+        self.assertIn("stored evidence could not be fully read", str((ev_in_bad.get("coverage") or {}).get("reason") or ""))
+        self.assertFalse(
+            any(
+                o["kind"] in ("logon", "compromise_logon")
+                and str(o.get("target_val") or "").lower() == "app01.example"
+                for o in ev_in_bad["observations"]
+            ),
+            "unreadable straddling bucket must be kept out of enabling hops rather than guessed!",
+        )
+
+    def test_36_production_witness_resolver_exact_next_event_and_strict_scoping(self):
+        """Auditor 18.88 Blocker 2 (real mapper.db/auth_block -> extract_production_evidence + real witness_resolver):
+          An arrival inside a bucket with >2 events lands on the exact next event time via the real
+          production `_make_auth_witness_resolver`. The resolver MUST strictly respect original event kind,
+          session, SID, outcome, and source — including for `logon_source` (IP) observations."""
+        import zlib
+        from voyager.analyzers.auth import store as auth_store
+        from voyager.analyzers.incident import temporal
+
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        ed = Path(tmp) / "entities"
+        ed.mkdir(parents=True)
+        dbp = ed / "mapper.db"
+        con = sqlite3.connect(dbp)
+        auth_store.create(con)
+
+        base_t = 1700040600.0
+        sid_1 = "S-1-5-21-9000-1001"
+        sid_2 = "S-1-5-21-9000-2002"
+        rows = [
+            # Target stream: logon, session 0x111, sid_1, IP 198.51.100.41 -> 3 events at t=0, 25, 50
+            (base_t + 0.0, "t_l_0", {
+                "t": base_t + 0.0, "sourcetype": "win · sec", "host": "db01.example",
+                "target_host": "db01.example", "kind": "logon", "account": "CORP\\svc_scope",
+                "target": "CORP", "sid": sid_1, "code": "4624 0x0", "result": "success",
+                "meaning": "logon type 3", "ip": "198.51.100.41", "src_ip": "198.51.100.41",
+                "logon_id": "0x111", "raw": "",
+            }),
+            (base_t + 25.0, "t_l_25", {
+                "t": base_t + 25.0, "sourcetype": "win · sec", "host": "db01.example",
+                "target_host": "db01.example", "kind": "logon", "account": "CORP\\svc_scope",
+                "target": "CORP", "sid": sid_1, "code": "4624 0x0", "result": "success",
+                "meaning": "logon type 3", "ip": "198.51.100.41", "src_ip": "198.51.100.41",
+                "logon_id": "0x111", "raw": "",
+            }),
+            (base_t + 50.0, "t_l_50", {
+                "t": base_t + 50.0, "sourcetype": "win · sec", "host": "db01.example",
+                "target_host": "db01.example", "kind": "logon", "account": "CORP\\svc_scope",
+                "target": "CORP", "sid": sid_1, "code": "4624 0x0", "result": "success",
+                "meaning": "logon type 3", "ip": "198.51.100.41", "src_ip": "198.51.100.41",
+                "logon_id": "0x111", "raw": "",
+            }),
+            # Distractor 1: kerberos (different event kind!) in same bucket at t=21, same session 0x111, same sid_1, same IP
+            (base_t + 21.0, "d_kerb_21", {
+                "t": base_t + 21.0, "sourcetype": "win · sec", "host": "db01.example",
+                "target_host": "db01.example", "kind": "kerberos", "account": "CORP\\svc_scope",
+                "target": "CORP", "sid": sid_1, "code": "4769 0x0", "result": "success",
+                "meaning": "TGS", "ip": "198.51.100.41", "src_ip": "198.51.100.41",
+                "logon_id": "0x111", "raw": "",
+            }),
+            # Distractor 2: different session 0x222 in same bucket at t=22
+            (base_t + 22.0, "d_sess_22", {
+                "t": base_t + 22.0, "sourcetype": "win · sec", "host": "db01.example",
+                "target_host": "db01.example", "kind": "logon", "account": "CORP\\svc_scope",
+                "target": "CORP", "sid": sid_1, "code": "4624 0x0", "result": "success",
+                "meaning": "logon type 3", "ip": "198.51.100.41", "src_ip": "198.51.100.41",
+                "logon_id": "0x222", "raw": "",
+            }),
+            # Distractor 3: different SID sid_2 in same bucket at t=23, same session 0x111
+            (base_t + 23.0, "d_sid_23", {
+                "t": base_t + 23.0, "sourcetype": "win · sec", "host": "db01.example",
+                "target_host": "db01.example", "kind": "logon", "account": "CORP\\svc_scope",
+                "target": "CORP", "sid": sid_2, "code": "4624 0x0", "result": "success",
+                "meaning": "logon type 3", "ip": "198.51.100.41", "src_ip": "198.51.100.41",
+                "logon_id": "0x111", "raw": "",
+            }),
+            # Distractor 4: SID-less stream (sid="") at t=0 and t=50 so we verify empty obs_sid never matches sid_1!
+            (base_t + 0.0, "d_nosid_0", {
+                "t": base_t + 0.0, "sourcetype": "win · sec", "host": "db01.example",
+                "target_host": "db01.example", "kind": "logon", "account": "CORP\\svc_scope",
+                "target": "CORP", "sid": "", "code": "4624 0x0", "result": "success",
+                "meaning": "logon type 3", "ip": "198.51.100.41", "src_ip": "198.51.100.41",
+                "logon_id": "0x111", "raw": "",
+            }),
+            (base_t + 50.0, "d_nosid_50", {
+                "t": base_t + 50.0, "sourcetype": "win · sec", "host": "db01.example",
+                "target_host": "db01.example", "kind": "logon", "account": "CORP\\svc_scope",
+                "target": "CORP", "sid": "", "code": "4624 0x0", "result": "success",
+                "meaning": "logon type 3", "ip": "198.51.100.41", "src_ip": "198.51.100.41",
+                "logon_id": "0x111", "raw": "",
+            }),
+            # Password reset at t=30 (so landing on exact t=25 is confirmed, whereas falling back to t=50 would be used_after_reset!)
+            (base_t + 30.0, "t_res_30", {
+                "t": base_t + 30.0, "sourcetype": "win · sec", "host": "dc01.example",
+                "target_host": "dc01.example", "kind": "account", "account": "CORP\\svc_scope",
+                "target": "CORP", "sid": sid_1, "code": "4724 0x0", "result": "success",
+                "meaning": "password reset", "ip": "", "src_ip": "", "logon_id": "", "raw": "",
+            }),
+        ]
+        blob = zlib.compress("\n".join(json.dumps([t, k, e]) for t, k, e in rows).encode("utf-8"))
+        con.execute("INSERT INTO auth_block (run, tmin, tmax, n, data) VALUES (?, ?, ?, ?, ?)",
+                    ("seeds/01_sc/raw/win__sec", base_t, base_t + 50.0, len(rows), blob))
+        con.commit()
+        con.close()
+
+        model = {
+            "creds": [{
+                "n": "K1", "value": "ScopePass99!", "verdict": "in clear", "why": "readable", "shape": "12 chars",
+                "account": "CORP\\svc_scope", "sid": sid_1, "session_id": "0x111",
+                "fields": ["password field"], "channels": ["log"],
+                "sources": ["win · sec"], "hosts": ["web01.example"],
+                "t0": base_t + 20.0, "t1": base_t + 20.0, "events": 1, "steps": [], "hits": [], "runs": [],
+            }],
+            "steps": [], "context": [],
+        }
+        assess = {"by_ref": {"K1": {"tier": "compromise", "cred_type": "Password"}}, "credentials": [], "blast_radius": []}
+        ev_in = temporal.extract_production_evidence(
+            ed, {}, model, [], [], assess, ["web01.example"], anchor_override="web01.example",
+        )
+        wres = ev_in["witness_resolver"]
+        self.assertIsNotNone(wres)
+        ev_model = temporal.build_temporal_model(
+            ev_in["anchor_obs_id"], ev_in["observations"], links=ev_in["links"],
+            aliases=ev_in["aliases"], compromised_hosts=ev_in["compromised_hosts"],
+            witness_resolver=wres,
+        )
+
+        # 1. Production hop lands on EXACT interior witness t=25 (before reset at 30 -> confirmed at 25!)
+        tgt_logon = [
+            o for o in ev_model["observations"]
+            if o["kind"] == "logon" and str(o.get("target_val") or "").lower() == "db01.example"
+            and o.get("session_id") == "0x111" and o.get("sid") == sid_1
+        ]
+        self.assertEqual(len(tgt_logon), 1)
+        hyp_l = ev_model["inference"]["hypotheses"][tgt_logon[0]["obs_id"]]
+        self.assertEqual(hyp_l["status"], "confirmed")
+        self.assertEqual(hyp_l["hops"][-1]["t0"], base_t + 25.0,
+                         f"must land on exact next logon witness t=25, not distractor 21/22/23; got {hyp_l}")
+
+        # 2. Direct resolver check on `logon_source` (IP) obs MUST respect original event_kind (no kerberos t=21!)
+        src_logon = [
+            o for o in ev_model["observations"]
+            if o["kind"] == "logon_source" and str(o.get("subject_val") or "") == "198.51.100.41"
+            and o.get("session_id") == "0x111" and o.get("sid") == sid_1
+            and o.get("occurrences") and o["occurrences"][0][2] == 3
+        ]
+        self.assertEqual(len(src_logon), 1)
+        src_w = wres(src_logon[0], base_t, base_t + 50.0)
+        src_times = src_w["times"] if isinstance(src_w, dict) else src_w
+        self.assertEqual(src_times, [base_t + 0.0, base_t + 25.0, base_t + 50.0],
+                         f"logon_source resolver leaked kerberos/other-session/other-SID timestamps: {src_times}")
+
+        # 3. Empty-SID obs MUST NOT receive events bearing sid_1 (t=25)!
+        nosid_logon = [
+            o for o in ev_model["observations"]
+            if o["kind"] == "logon" and str(o.get("target_val") or "").lower() == "db01.example"
+            and o.get("session_id") == "0x111" and not o.get("sid")
+        ]
+        self.assertEqual(len(nosid_logon), 1)
+        nosid_w = wres(nosid_logon[0], base_t, base_t + 50.0)
+        nosid_times = nosid_w["times"] if isinstance(nosid_w, dict) else nosid_w
+        self.assertEqual(nosid_times, [base_t + 0.0, base_t + 50.0],
+                         f"empty-SID resolver leaked sid_1 event t=25: {nosid_times}")
+
+    def test_37_production_witness_resolver_corrupt_auth_block_marks_incomplete_never_ok(self):
+        """Auditor 18.88 Blocker 3 (real mapper.db/auth_block -> extract_production_evidence + build_temporal_model
+        + workspace._compute_compromise_chains):
+          A corrupt `auth_block` blob inside the queried witness range MUST NOT be silently skipped;
+          the evaluation MUST mark coverage incomplete and make the hop not-finished/ambiguous rather than ok."""
+        import zlib
+        from voyager.analyzers.auth import store as auth_store
+        from voyager.analyzers.incident import temporal, workspace as ws_mod
+
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        ed = Path(tmp) / "entities"
+        ed.mkdir(parents=True)
+        dbp = ed / "mapper.db"
+        con = sqlite3.connect(dbp)
+        auth_store.create(con)
+
+        base_t = 1700041200.0
+        rows = [
+            (base_t + 0.0, "c_ok_0", {
+                "t": base_t + 0.0, "sourcetype": "win · sec", "host": "db02.example",
+                "target_host": "db02.example", "kind": "logon", "account": "CORP\\svc_cor",
+                "target": "CORP", "code": "4624 0x0", "result": "success", "meaning": "logon type 3",
+                "ip": "198.51.100.81", "src_ip": "198.51.100.81", "logon_id": "0x801", "raw": "",
+            }),
+            (base_t + 25.0, "c_ok_25", {
+                "t": base_t + 25.0, "sourcetype": "win · sec", "host": "db02.example",
+                "target_host": "db02.example", "kind": "logon", "account": "CORP\\svc_cor",
+                "target": "CORP", "code": "4624 0x0", "result": "success", "meaning": "logon type 3",
+                "ip": "198.51.100.81", "src_ip": "198.51.100.81", "logon_id": "0x801", "raw": "",
+            }),
+            (base_t + 50.0, "c_ok_50", {
+                "t": base_t + 50.0, "sourcetype": "win · sec", "host": "db02.example",
+                "target_host": "db02.example", "kind": "logon", "account": "CORP\\svc_cor",
+                "target": "CORP", "code": "4624 0x0", "result": "success", "meaning": "logon type 3",
+                "ip": "198.51.100.81", "src_ip": "198.51.100.81", "logon_id": "0x801", "raw": "",
+            }),
+        ]
+        blob = zlib.compress("\n".join(json.dumps([t, k, e]) for t, k, e in rows).encode("utf-8"))
+        con.execute("INSERT INTO auth_block (run, tmin, tmax, n, data) VALUES (?, ?, ?, ?, ?)",
+                    ("seeds/01_c/raw/win__sec", base_t, base_t + 50.0, len(rows), blob))
+        con.commit()
+        con.close()
+
+        model = {
+            "creds": [{
+                "n": "K1", "value": "CorPass99!", "verdict": "in clear", "why": "readable", "shape": "10 chars",
+                "account": "CORP\\svc_cor", "session_id": "0x801",
+                "fields": ["password field"], "channels": ["log"],
+                "sources": ["win · sec"], "hosts": ["web02.example"],
+                "t0": base_t + 20.0, "t1": base_t + 20.0, "events": 1, "steps": [], "hits": [], "runs": [],
+            }],
+            "steps": [], "context": [],
+        }
+        assess = {"by_ref": {"K1": {"tier": "compromise", "cred_type": "Password"}}, "credentials": [], "blast_radius": []}
+
+        # Extract cleanly first, THEN insert a corrupt auth_block inside [base_t, base_t+50] so the error
+        # comes strictly from the witness resolver during build_temporal_model (zero silent skip!).
+        ev_in = temporal.extract_production_evidence(
+            ed, {}, model, [], [], assess, ["web02.example"], anchor_override="web02.example",
+        )
+        con = sqlite3.connect(dbp)
+        con.execute("INSERT INTO auth_block (run, tmin, tmax, n, data) VALUES (?, ?, ?, ?, ?)",
+                    ("seeds/01_c/raw/win__sec", base_t + 10.0, base_t + 40.0, 2, b"CORRUPT_NOT_ZLIB_PAYLOAD"))
+        con.commit()
+        con.close()
+
+        ev_model = temporal.build_temporal_model(
+            ev_in["anchor_obs_id"], ev_in["observations"], links=ev_in["links"],
+            aliases=ev_in["aliases"], compromised_hosts=ev_in["compromised_hosts"],
+            witness_resolver=ev_in["witness_resolver"],
+        )
+        cor_obs = [
+            o for o in ev_model["observations"]
+            if o["kind"] == "logon" and str(o.get("target_val") or "").lower() == "db02.example"
+        ]
+        self.assertEqual(len(cor_obs), 1)
+        hyp = ev_model["inference"]["hypotheses"][cor_obs[0]["obs_id"]]
+        self.assertIn(hyp["status"], ("search_incomplete", "ambiguous"),
+                      f"corrupt auth_block in queried witness range must NOT yield confirmed/ok! got {hyp}")
+        self.assertTrue(ev_model["inference"].get("search_incomplete"),
+                        f"evaluation must be marked incomplete on corrupt witness blob: {ev_model['inference']}")
+        self.assertTrue(ev_model["inference"].get("witness_errors"),
+                        "witness_errors must record the corrupt auth_block read failure!")
+
+        # Also verify workspace._compute_compromise_chains surfaces coverage failure ("stored evidence could not be fully read")
+        res = {"hits": [], "logons": {"analysis": {"logons": 3}}}
+        assess2 = ws_mod._assess_exposure_and_compromise(res, model, [], [], {"items": []}, [], [])
+        assess2["blast_radius"].append({
+            "kind": "Host", "asset": "db02.example", "tier": "at_risk", "tier_label": "At Risk — Verify",
+            "direct_abuse": False, "reasons": [],
+        })
+        ev_out = {}
+        ws_mod._compute_compromise_chains(
+            res, model, [], [], assess2, ["web02.example"], cred_key_map={},
+            anchor_override="web02.example", ed=ed, ev_out=ev_out,
+        )
+        cov = ev_out.get("coverage") or {}
+        self.assertEqual(cov.get("status"), "failed")
+        self.assertIn("stored evidence could not be fully read", str(cov.get("reason") or ""))
+
 
 if __name__ == "__main__":
     unittest.main()

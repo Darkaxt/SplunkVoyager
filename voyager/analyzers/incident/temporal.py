@@ -1093,6 +1093,7 @@ def _eval_hop_time(
         saw_used_after_reset = False
         uar_best_t: float | None = None
         saw_revoked = False
+        saw_incomplete = False
         for o0, o1, cnt in occs:
             if o1 < u_arr - comb_skew:
                 continue
@@ -1100,7 +1101,14 @@ def _eval_hop_time(
                 w_times = [o0]
             elif cnt > 2 and o0 < u_arr + comb_skew and witness_resolver is not None:
                 resolved = witness_resolver(v, o0, o1)
-                w_times = sorted(set(resolved)) if resolved else [o0, o1]
+                if isinstance(resolved, dict):
+                    if resolved.get("incomplete"):
+                        saw_incomplete = True
+                        continue
+                    r_ts = resolved.get("times") or ()
+                    w_times = sorted(set(r_ts)) if r_ts else [o0, o1]
+                else:
+                    w_times = sorted(set(resolved)) if resolved else [o0, o1]
             else:
                 # Concrete observed endpoints only — NEVER invent an unobserved interior point!
                 w_times = [o0, o1]
@@ -1115,6 +1123,8 @@ def _eval_hop_time(
                     uar_best_t = ut
             if rev:
                 saw_revoked = True
+        if saw_incomplete:
+            return "incomplete", None
         if saw_used_after_reset:
             return "used_after_reset", uar_best_t if uar_best_t is not None else occs[-1][1]
         if saw_ambig:
@@ -1381,6 +1391,7 @@ def build_temporal_model(
 
     best_state: dict[str, tuple[float, int, int, list[dict]]] = {}
     used_after_reset_nodes: dict[str, tuple[int, list[dict]]] = {}
+    incomplete_nodes: dict[str, str] = {}
     ambiguous_nodes: dict[str, str] = {}
     revoked_nodes: dict[str, str] = {}
     before_nodes: dict[str, str] = {}
@@ -1428,6 +1439,13 @@ def build_temporal_model(
                     nxt_hops = hops + (0 if is_anc_link else 1)
                     if v_id not in used_after_reset_nodes or nxt_hops < used_after_reset_nodes[v_id][0]:
                         used_after_reset_nodes[v_id] = (nxt_hops, nxt_path)
+                    continue
+                if st == "incomplete":
+                    search_incomplete = True
+                    w_errs = list(getattr(witness_resolver, "errors", ()) or ())
+                    w_reason = w_errs[0] if w_errs else "stored evidence could not be fully read"
+                    incomplete_reason = w_reason
+                    incomplete_nodes.setdefault(v_id, w_reason)
                     continue
                 if st == "ambiguous":
                     ambiguous_nodes.setdefault(v_id, STATUS_TEXT["ambiguous"])
@@ -1492,6 +1510,18 @@ def build_temporal_model(
                 "incomplete": bool(search_incomplete),
             }
             paths_out.append(hyp)
+        elif oid in incomplete_nodes:
+            hyp = {
+                "hyp_id": f"{anc_id}->{oid}",
+                "anchor_id": anc_id,
+                "target_id": oid,
+                "status": "search_incomplete",
+                "status_text": STATUS_TEXT["search_incomplete"],
+                "hop_count": 0,
+                "hops": [],
+                "blocked_reason": incomplete_nodes[oid],
+                "incomplete": True,
+            }
         elif oid in used_after_reset_nodes:
             u_hops, u_path = used_after_reset_nodes[oid]
             hyp = {
@@ -1614,6 +1644,11 @@ def build_temporal_model(
                     "message": STATUS_TEXT["used_after_reset"],
                 })
 
+    witness_errors = list(getattr(witness_resolver, "errors", ()) or ())
+    if witness_errors and not search_incomplete:
+        search_incomplete = True
+        incomplete_reason = witness_errors[0]
+
     return {
         "anchor_id": anc_id,
         "observations": list(obs_by_id.values()),
@@ -1627,6 +1662,7 @@ def build_temporal_model(
             "post_reset_uses": post_reset_uses,
             "search_incomplete": bool(search_incomplete),
             "incomplete_reason": incomplete_reason,
+            "witness_errors": witness_errors,
         },
     }
 
@@ -1872,23 +1908,41 @@ def _scan_mapper_db_ro(ed: str | Path | None) -> dict:
     return out
 
 
-def _make_auth_witness_resolver(ed: str | Path | None, resolver: PrincipalResolver):
-    """Build a lazy, cached, read-only exact-timestamp witness resolver over `auth_block`
-    for fixed 60s buckets with `count > 2` when an arrival falls strictly inside `(o0, o1)`."""
-    if not ed:
-        return None
-    dbp = Path(ed) / "mapper.db"
-    if not dbp.is_file():
-        return None
-    cache: dict[tuple[str, float, float], list[float]] = {}
+class _AuthWitnessResolver:
+    """Lazy, cached, strictly read-only exact-witness resolver over `auth_block`.
 
-    def _resolve(obs: dict, o0: float, o1: float) -> list[float]:
+    Invariants (18.88):
+      - Respects original event kind (`event_kind`), session_id, SID (including empty), outcome,
+        source, canonical principal, and host or source IP (`logon_source`).
+      - NEVER silently skips corrupt/unreadable blocks or SQLite errors: marks the lookup
+        `incomplete=True` and appends to `self.errors` so callers surface coverage failure and
+        never treat an unreadable bucket as `ok`.
+    """
+
+    def __init__(self, db_path: Path, resolver: PrincipalResolver):
+        self.db_path = db_path
+        self.resolver = resolver
+        self.errors: list[str] = []
+        self._cache: dict[tuple[str, float, float], dict] = {}
+
+    def _record_error(self, msg: str) -> str:
+        if msg not in self.errors:
+            self.errors.append(msg)
+        return msg
+
+    def resolve_events(self, obs: dict, o0: float, o1: float) -> dict:
         oid = str(obs.get("obs_id") or "")
         ck = (oid, float(o0), float(o1))
-        if ck in cache:
-            return cache[ck]
-        obs_kind = str(obs.get("kind") or "").lower()
-        obs_out = str(obs.get("outcome") or "").lower()
+        if ck in self._cache:
+            return self._cache[ck]
+        obs_kind = str(obs.get("kind") or "").strip().lower()
+        obs_ev_kind = str(obs.get("event_kind") or "").strip().lower()
+        if not obs_ev_kind:
+            if obs_kind == "kerberos":
+                obs_ev_kind = "kerberos"
+            elif obs_kind in ("logon", "compromise_logon"):
+                obs_ev_kind = "logon"
+        obs_out = str(obs.get("outcome") or "").strip().lower()
         obs_src = str(obs.get("source") or "").strip()
         obs_sess = _norm_session_id(obs.get("session_id")).lower()
         obs_sid = str(obs.get("sid") or "").strip().lower()
@@ -1899,20 +1953,28 @@ def _make_auth_witness_resolver(ed: str | Path | None, resolver: PrincipalResolv
         is_src_obs = (obs_kind == "logon_source")
         want_ip = str(obs.get("subject_val") or "").strip().lower() if is_src_obs else ""
         acct_raw = str(obs.get("target_val") if is_src_obs else obs.get("subject_val") or "").strip()
-        want_prin = resolver.resolve(acct_raw, domain=obs_dom, host=obs_host, sid=obs_sid)
-        times: list[float] = []
+        want_prin = self.resolver.resolve(acct_raw, domain=obs_dom, host=obs_host, sid=obs_sid)
+        _rev_eids = frozenset({"4722", "4723", "4724", "4725", "4726", "4740", "4767", "4634", "4647"})
+
+        events: list[tuple[float, str]] = []
+        incomplete = False
+        err_msg = ""
         con = None
         try:
-            con = sqlite3.connect(f"file:{dbp.as_posix()}?mode=ro", uri=True, timeout=5.0)
-            for (blob,) in con.execute(
-                "SELECT data FROM auth_block WHERE tmax >= ? AND tmin <= ? ORDER BY tmin, id",
+            con = sqlite3.connect(f"file:{self.db_path.as_posix()}?mode=ro", uri=True, timeout=5.0)
+            for blk_id, blob in con.execute(
+                "SELECT id, data FROM auth_block WHERE tmax >= ? AND tmin <= ? ORDER BY tmin, id",
                 (float(o0), float(o1)),
             ):
                 if not blob:
                     continue
                 try:
                     lines = zlib.decompress(blob).decode("utf-8", errors="replace").splitlines()
-                except (zlib.error, OSError, ValueError):
+                except (zlib.error, OSError, ValueError) as exc:
+                    incomplete = True
+                    err_msg = self._record_error(
+                        f"stored evidence could not be fully read (auth_block witness: {type(exc).__name__})"
+                    )
                     continue
                 for ln in lines:
                     if not ln:
@@ -1921,8 +1983,12 @@ def _make_auth_witness_resolver(ed: str | Path | None, resolver: PrincipalResolv
                         item = json.loads(ln)
                         if not isinstance(item, list) or len(item) < 3 or not isinstance(item[2], dict):
                             continue
-                        t_v, ev = item[0], item[2]
-                    except ValueError:
+                        t_v, ev_key, ev = item[0], item[1], item[2]
+                    except ValueError as exc:
+                        incomplete = True
+                        err_msg = self._record_error(
+                            f"stored evidence could not be fully read (auth_block witness JSON: {type(exc).__name__})"
+                        )
                         continue
                     if t_v is None:
                         continue
@@ -1933,17 +1999,27 @@ def _make_auth_witness_resolver(ed: str | Path | None, resolver: PrincipalResolv
                     if obs_src and st_n != obs_src:
                         continue
                     res_l = str(ev.get("result") or "").strip().lower()
+                    code_s = str(ev.get("code") or "").strip()
+                    eid = code_s.split(" ", 1)[0] if code_s else ""
+                    ev_k = str(ev.get("kind") or "logon").strip().lower()
+                    if res_l != "success" or eid in _rev_eids or ev_k not in ("logon", "kerberos"):
+                        rev_k = revocation_kind_from_fields(
+                            "windows_security" if eid.isdigit() else st_n,
+                            {"event_id": eid, "result": res_l, "meaning": ev.get("meaning") or "", "action": ev_k},
+                        )
+                        if rev_k and ev_k not in ("logon", "kerberos"):
+                            continue
+                    if obs_ev_kind and ev_k != obs_ev_kind:
+                        continue
                     ev_out = OUTCOME_EFFECT if res_l == "success" else OUTCOME_FAILED
                     if obs_out and ev_out != obs_out:
                         continue
                     if _norm_session_id(ev.get("logon_id") or ev.get("session_id")).lower() != obs_sess:
                         continue
-                    ev_k = str(ev.get("kind") or "logon").strip().lower()
+                    ev_sid = str(ev.get("sid") or ev.get("target_sid") or ev.get("subject_sid") or "").strip()
+                    if ev_sid.lower() != obs_sid:
+                        continue
                     if not is_src_obs:
-                        if obs_kind == "kerberos" and ev_k != "kerberos":
-                            continue
-                        if obs_kind in ("logon", "compromise_logon") and ev_k == "kerberos":
-                            continue
                         h_v = str(ev.get("target_host") or ev.get("host") or "").strip().lower()
                         if obs_host and h_v != obs_host:
                             continue
@@ -1951,25 +2027,44 @@ def _make_auth_witness_resolver(ed: str | Path | None, resolver: PrincipalResolv
                         ip_v = str(ev.get("ip") or ev.get("src_ip") or "").strip().lower()
                         if want_ip and ip_v != want_ip:
                             continue
-                    ev_sid = str(ev.get("sid") or ev.get("target_sid") or ev.get("subject_sid") or "").strip()
-                    if obs_sid and ev_sid.lower() != obs_sid:
-                        continue
                     ev_acct = str(ev.get("account") or "").strip()
                     ev_dom = str(ev.get("target") or ev.get("domain") or "").strip()
                     ev_h = str(ev.get("target_host") or ev.get("host") or "").strip()
-                    if want_prin and resolver.resolve(ev_acct, domain=ev_dom, host=ev_h, sid=ev_sid) != want_prin:
+                    if want_prin and self.resolver.resolve(ev_acct, domain=ev_dom, host=ev_h, sid=ev_sid) != want_prin:
                         continue
-                    times.append(ft)
-        except sqlite3.Error:
-            pass
+                    pref = f"auth:{ev_key}" if ev_key else f"auth_block:{blk_id}:{t_v}"
+                    events.append((ft, pref))
+        except sqlite3.Error as exc:
+            incomplete = True
+            err_msg = self._record_error(
+                f"stored evidence could not be fully read (auth_block witness: {type(exc).__name__})"
+            )
         finally:
             if con is not None:
                 con.close()
-        res_ts = sorted(set(times))
-        cache[ck] = res_ts
-        return res_ts
+        events.sort(key=lambda x: (x[0], x[1]))
+        res = {
+            "events": events,
+            "times": sorted({t for t, _ in events}),
+            "incomplete": incomplete,
+            "error": err_msg,
+        }
+        self._cache[ck] = res
+        return res
 
-    return _resolve
+    def __call__(self, obs: dict, o0: float, o1: float) -> dict:
+        return self.resolve_events(obs, o0, o1)
+
+
+def _make_auth_witness_resolver(ed: str | Path | None, resolver: PrincipalResolver):
+    """Build a lazy, cached, read-only exact-timestamp witness resolver over `auth_block`
+    for fixed 60s buckets with `count > 2` when an arrival falls strictly inside `(o0, o1)`."""
+    if not ed:
+        return None
+    dbp = Path(ed) / "mapper.db"
+    if not dbp.is_file():
+        return None
+    return _AuthWitnessResolver(dbp, resolver)
 
 
 def extract_production_evidence(
@@ -2392,22 +2487,49 @@ def extract_production_evidence(
                 elif b0 > t_lock:
                     post_occs.append((b0, b1, bcnt, pmin))
                 else:
-                    # Bucket straddles t_lock: keep pre-lockout and exact post-lockout witness strictly separated
-                    pre_occs.append((b0, min(b1, t_lock), 1, pmin))
-                    post_start = b1
-                    if bcnt > 2 and witness_resolver is not None:
-                        w_probe = {
-                            "obs_id": f"STRADDLE:{canon_p}:{host_l}:{sess_l}:{b0}",
-                            "kind": "kerberos" if ev_k == "kerberos" else "logon",
-                            "outcome": ev_out, "source": st_name, "session_id": sess_raw,
-                            "sid": sid_raw, "domain": dom_raw, "host": host_raw,
-                            "subject_typ": "account", "subject_val": acct_raw,
-                            "target_typ": "host", "target_val": host_raw,
-                        }
-                        exact_after = [w for w in witness_resolver(w_probe, b0, b1) if w > t_lock]
-                        if exact_after:
-                            post_start = exact_after[0]
-                    post_occs.append((post_start, b1, max(1, bcnt - 1), pmax or pmin))
+                    # Bucket straddles t_lock: partition strictly by ACTUAL observed witnesses (NEVER fabricate t_lock!)
+                    if bcnt == 2:
+                        pre_occs.append((b0, b0, 1, pmin))
+                        post_occs.append((b1, b1, 1, pmax or pmin))
+                    else:
+                        w_res = None
+                        if witness_resolver is not None:
+                            w_probe = {
+                                "obs_id": f"STRADDLE:{canon_p}:{sid_l}:{host_l}:{st_name}:{sess_l}:{ev_k}:{b0}",
+                                "kind": "kerberos" if ev_k == "kerberos" else "logon",
+                                "event_kind": ev_k,
+                                "outcome": ev_out, "source": st_name, "session_id": sess_raw,
+                                "sid": sid_raw, "domain": dom_raw, "host": host_raw,
+                                "subject_typ": "account", "subject_val": acct_raw,
+                                "target_typ": "host", "target_val": host_raw,
+                            }
+                            w_res = witness_resolver.resolve_events(w_probe, b0, b1)
+                        if w_res is None or w_res.get("incomplete") or not w_res.get("events"):
+                            # Cannot read exact witnesses -> NEVER guess; mark coverage failed & keep out of enabling hops!
+                            scan_errors.append(
+                                (w_res or {}).get("error")
+                                or "stored evidence could not be fully read (straddling lockout bucket)"
+                            )
+                            ev_cov = _cov.make(
+                                "temporal_evidence",
+                                eligible=max(1, int(db_scan.get("eligible") or 1)),
+                                scanned=int(db_scan.get("scanned") or 0),
+                                failed=len(scan_errors),
+                                status="failed",
+                                reason="stored evidence could not be fully read",
+                            )
+                            continue
+                        evs = w_res["events"]
+                        pre_ev = [(et, epf) for et, epf in evs if et <= t_lock]
+                        post_ev = [(et, epf) for et, epf in evs if et > t_lock]
+                        if pre_ev:
+                            p0, p1 = pre_ev[0][0], pre_ev[-1][0]
+                            p_ref = min(epf for et, epf in pre_ev if et == p0)
+                            pre_occs.append((p0, p1, len(pre_ev), p_ref))
+                        if post_ev:
+                            q0, q1 = post_ev[0][0], post_ev[-1][0]
+                            q_ref = min(epf for et, epf in post_ev if et == q0)
+                            post_occs.append((q0, q1, len(post_ev), q_ref))
         else:
             pre_occs = [(b0, b1, bcnt, pmin) for b0, b1, bcnt, pmin, _pmax in ordered_b]
 
@@ -2420,6 +2542,7 @@ def extract_production_evidence(
             _add_obs({
                 "obs_id": oid_pre,
                 "kind": base_kind,
+                "event_kind": ev_k,
                 "subject_typ": "account", "subject_val": nodes[a_nid]["label"],
                 "target_typ": "host", "target_val": host_raw,
                 "domain": dom_raw, "host": host_raw, "sid": sid_raw,
@@ -2443,6 +2566,7 @@ def extract_production_evidence(
             _add_obs({
                 "obs_id": oid_post,
                 "kind": "compromise_logon",
+                "event_kind": ev_k,
                 "subject_typ": "account", "subject_val": nodes[a_nid]["label"],
                 "target_typ": "host", "target_val": host_raw,
                 "domain": dom_raw, "host": host_raw, "sid": sid_raw,
@@ -2496,6 +2620,7 @@ def extract_production_evidence(
         _add_obs({
             "obs_id": oid_src,
             "kind": "logon_source",
+            "event_kind": ev_k,
             "subject_typ": "ip", "subject_val": sip_raw,
             "target_typ": "account", "target_val": nodes[a_nid]["label"],
             "domain": dom_raw, "host": "", "sid": sid_raw,
