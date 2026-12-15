@@ -453,6 +453,29 @@ class ProfilerScheduleTest(unittest.TestCase):
         self.assertIn("Nothing has been pulled yet", html)
         self.assertIn("70%", html)                                                  # the default target
 
+    def test_profiler_main_holds_and_releases_keep_awake(self):
+        from voyager import splunk_export
+        from voyager.sources import profiler
+
+        for outcome, side_effect in (
+            ("normal", lambda _argv, _log: 0),
+            ("reload42", lambda _argv, _log: profiler.RELOAD_EXIT_CODE),
+            ("error", RuntimeError("boom")),
+        ):
+            with self.subTest(outcome=outcome):
+                calls = []
+                with (
+                    unittest.mock.patch.object(splunk_export, "keep_awake", side_effect=calls.append),
+                    unittest.mock.patch.object(profiler, "_main", side_effect=side_effect),
+                ):
+                    if isinstance(side_effect, Exception):
+                        with self.assertRaises(RuntimeError):
+                            profiler.main([], log=lambda *_: None)
+                    else:
+                        rc = profiler.main([], log=lambda *_: None)
+                        self.assertEqual(rc, 0 if outcome == "normal" else profiler.RELOAD_EXIT_CODE)
+                self.assertEqual(calls, [True, False])
+
 
 if __name__ == "__main__":
     unittest.main()

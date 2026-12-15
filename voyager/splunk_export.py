@@ -664,13 +664,14 @@ def plan(args, sp):
 
 
 def keep_awake(on):
-    """Windows: stop idle sleep while a run is active (closing the lid or a forced policy still wins)."""
-    if os.name != "nt":
-        return
+    """Windows: keep the host awake while a run is active (closing the lid or a forced policy still wins)."""
     try:
-        import ctypes
-        ES_CONTINUOUS, ES_SYSTEM_REQUIRED = 0x80000000, 0x00000001
-        ctypes.windll.kernel32.SetThreadExecutionState(ES_CONTINUOUS | (ES_SYSTEM_REQUIRED if on else 0))
+        from voyager import keep_awake as _ka
+        if on:
+            if _ka.is_enabled():
+                _ka.acquire(display=True)
+        else:
+            _ka.release()
     except Exception as e:
         log(f"(could not change sleep setting: {e})")
 

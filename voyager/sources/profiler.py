@@ -284,6 +284,15 @@ def profile_one(a, work, store, sourcetype, names, extra, log):
 
 
 def main(argv=None, log=print):
+    from voyager import splunk_export
+    splunk_export.keep_awake(True)
+    try:
+        return _main(argv, log)
+    finally:
+        splunk_export.keep_awake(False)
+
+
+def _main(argv=None, log=print):
     a = parse(argv)
     extra = set(a.key_words.lower().split())
     work = Path(a.data_dir) / "sources" / "work"

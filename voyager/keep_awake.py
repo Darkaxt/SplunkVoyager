@@ -33,6 +33,11 @@ _ACTIVE_STATES = frozenset(("running", "waiting", "queued"))
 
 _tasks_lock = threading.Lock()
 _active_tasks: dict[str, int] = {}
+_tls = threading.local()
+
+
+def _depth() -> int:
+    return int(getattr(_tls, "depth", 0))
 
 
 def is_supported() -> bool:
@@ -57,13 +62,21 @@ def set_execution_state(flags: int) -> bool:
 
 
 def acquire(display: bool = True) -> bool:
-    """Assert awake state on the calling thread (system + optionally display)."""
-    return set_execution_state(ACTIVE_FLAGS if display else SYSTEM_ONLY_FLAGS)
+    """Assert awake state on the calling thread (refcounted per thread so nested holds stay active)."""
+    depth = _depth()
+    ok = set_execution_state(ACTIVE_FLAGS if display else SYSTEM_ONLY_FLAGS)
+    _tls.depth = depth + 1
+    return ok
 
 
-def release() -> bool:
-    """Clear continuous awake flags on the calling thread so normal idle/sleep resumes."""
-    return set_execution_state(IDLE_FLAGS)
+def release(force: bool = False) -> bool:
+    """Release one awake hold on the calling thread; clears OS state when depth reaches 0 (or force=True)."""
+    depth = _depth()
+    if force or depth <= 1:
+        _tls.depth = 0
+        return set_execution_state(IDLE_FLAGS)
+    _tls.depth = depth - 1
+    return True
 
 
 def is_enabled() -> bool:
@@ -81,11 +94,15 @@ def hold(display: bool = True, enabled: bool | None = None):
     Safe to call on every platform; releases automatically on normal exit or exception.
     """
     want = is_enabled() if enabled is None else bool(enabled)
-    held = acquire(display=display) if want else False
+    entered = False
+    held = False
+    if want:
+        held = acquire(display=display)
+        entered = True
     try:
         yield held
     finally:
-        if held:
+        if entered:
             release()
 
 
@@ -225,7 +242,7 @@ class KeepAwakeMonitor:
         want = enabled and counts["total"] > 0
 
         if want:
-            ok = acquire(display=True)
+            ok = set_execution_state(ACTIVE_FLAGS)
             if not self.active:
                 self.active = True
                 if self.log:
@@ -237,7 +254,7 @@ class KeepAwakeMonitor:
                     )
         else:
             if self.active:
-                release()
+                set_execution_state(IDLE_FLAGS)
                 self.active = False
                 if self.log:
                     why = "disabled in settings" if not enabled else "no active jobs"
@@ -269,7 +286,7 @@ class KeepAwakeMonitor:
                     break
         finally:
             if self.active:
-                release()
+                set_execution_state(IDLE_FLAGS)
                 self.active = False
                 if self.health_tracker is not None:
                     self.health_tracker.record_keep_awake({

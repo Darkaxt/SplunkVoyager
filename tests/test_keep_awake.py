@@ -35,6 +35,20 @@ class KeepAwakeUnitTest(unittest.TestCase):
                 self.assertFalse(held)
             self.assertEqual(calls, [])
 
+    def test_nested_splunk_export_release_does_not_drop_outer_hold(self):
+        from voyager import splunk_export
+        calls = []
+        with (
+            mock.patch.object(keep_awake, "is_enabled", return_value=True),
+            mock.patch.object(keep_awake, "set_execution_state", side_effect=lambda f: calls.append(f) or True),
+        ):
+            splunk_export.keep_awake(True)       # outer (e.g. profiler.main)
+            splunk_export.keep_awake(True)       # inner (e.g. splunk_export.run)
+            splunk_export.keep_awake(False)      # inner finishes: must NOT clear OS state yet
+            self.assertNotIn(keep_awake.IDLE_FLAGS, calls)
+            splunk_export.keep_awake(False)      # outer finishes: now clears OS state
+            self.assertEqual(calls[-1], keep_awake.IDLE_FLAGS)
+
     def test_count_active_jobs_across_investigations_profiler_db_and_tasks(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

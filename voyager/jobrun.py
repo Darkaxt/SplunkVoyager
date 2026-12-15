@@ -202,7 +202,7 @@ class Job:
         self.say("Stopped.")
         try:
             from voyager import keep_awake
-            keep_awake.release()
+            keep_awake.release(force=True)
         except Exception:
             pass
         self.release()
@@ -219,7 +219,8 @@ class Job:
         held_awake = False
         try:
             if keep_awake.is_enabled():
-                held_awake = keep_awake.acquire(display=True)
+                keep_awake.acquire(display=True)
+                held_awake = True
             if d.get("lock"):
                 self.acquire(d["lock"])
                 self.update(status="running")
@@ -228,7 +229,11 @@ class Job:
             for i in range(d.get("step", 0), len(d["steps"])):
                 st = d["steps"][i]
                 if keep_awake.is_enabled():
-                    held_awake = keep_awake.acquire(display=True) or held_awake
+                    if not held_awake:
+                        keep_awake.acquire(display=True)
+                        held_awake = True
+                    else:
+                        keep_awake.set_execution_state(keep_awake.ACTIVE_FLAGS)
                 elif held_awake:
                     keep_awake.release()
                     held_awake = False
