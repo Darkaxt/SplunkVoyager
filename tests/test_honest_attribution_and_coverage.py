@@ -110,12 +110,15 @@ class EpisodeAttributionTests(unittest.TestCase):
 
 class HonestInitialAccessTests(unittest.TestCase):
     def _build_two_step_ep(self, first_rule, first_phase, first_title, second_rule="timeline.new",
-                           second_phase="follow", second_src="app · audit", second_host="app01.example"):
+                           second_phase="follow", second_src="app · audit", second_host="app01.example",
+                           second_patterns=None):
         from voyager.analyzers.incident import episodes
         f1 = _finding("f1", first_rule, "win · sec", 1000, 1060, sev="high", title=first_title)
         s1 = _step(f1, first_phase, ents=[("ip", "198.51.100.42")], hosts=["dc01.example"], hits={1})
         f2 = _finding("f2", second_rule, second_src, 1200, 1260, sev="high", title="Follow-up activity")
         s2 = _step(f2, second_phase, ents=[("ip", "198.51.100.42")], hosts=[second_host], hits={2})
+        if second_patterns is not None:
+            s2["patterns"] = second_patterns
         res = {"period": [0, 10000], "windows": {}, "kinds": {}}
         model = {"keys": ["alice"], "steps": [s1, s2], "context": [], "wide": []}
         return res, model, episodes.build(res, model, {"alice"})
@@ -161,11 +164,12 @@ class HonestInitialAccessTests(unittest.TestCase):
         )
         self.assertNotIn("probable entry", incident.how_it_started(ep_pre).lower())
 
-        # 5. Genuine entry mechanism (SQL injection) WITH independent follow-on execution on same host -> probable entry
+        # 5. Genuine entry mechanism (SQL injection) WITH observed follow-on process execution on same host -> probable entry
         _, _, ep_ok = self._build_two_step_ep(
             "web.sqli", "access", "SQL injection",
             second_rule="web.cmd", second_phase="execution", second_src="os · shell",
             second_host="dc01.example",
+            second_patterns=[{"where": "run as a process", "count": 1, "pattern": "id", "items": [("id", 1, 1200)]}],
         )
         self.assertIn("the probable entry point", incident.how_it_started(ep_ok))
 
@@ -805,7 +809,7 @@ class StreamingCoverageAndHonestReportingTests(unittest.TestCase):
         self.assertTrue(incident.entry_assessment(ep_same_acct)["verified"])
         self.assertIn("probable entry", incident.how_it_started(ep_same_acct).lower())
 
-        # (d) Later execution by the same account on the mechanism's host -> verified!
+        # (d) Later observed execution by the same account on the mechanism's host -> verified!
         d1_mech = _step(_finding("d1", "web.sqli", "web · access", 1000, 1000, sev="high", title="SQL injection",
                                  accounts=["acct_a"]),
                         "access", ents=[("account", "acct_a"), ("host", "host1.example")],
@@ -814,6 +818,8 @@ class StreamingCoverageAndHonestReportingTests(unittest.TestCase):
                                       accounts=["acct_a"]),
                              "execution", ents=[("account", "acct_a"), ("host", "host1.example")],
                              hosts=["host1.example"], hits={2})
+        d2_same_exec["patterns"] = [{"where": "run as a process", "count": 1,
+                                     "pattern": "id", "items": [("id", 1, 1200)]}]
         ep_same_exec = _build([d1_mech, d2_same_exec])
         self.assertTrue(incident.entry_assessment(ep_same_exec)["verified"])
         self.assertIn("probable entry", incident.how_it_started(ep_same_exec).lower())
@@ -862,6 +868,121 @@ class StreamingCoverageAndHonestReportingTests(unittest.TestCase):
                 mock.patch.object(wb, "_spawn") as m_spawn:
             jid = wb.refresh_report("stored-v52")
         self.assertTrue(jid, "refresh_report must queue regeneration for stored v52 case")
+        m_spawn.assert_called_once()
+        jmeta = json.loads((inv / "jobs" / jid / "job.json").read_text(encoding="utf-8")).get("meta") or {}
+        self.assertEqual(jmeta.get("report"), incident.REPORT_VERSION)
+
+    def test_entry_verification_requires_observed_effect_not_sent_request_or_2xx(self):
+        """(18.82) Entry verification requires an OBSERVED success or effect (process that actually ran,
+        same-account successful logon, or explicit success outcome recording an effect). Request-only
+        web.cmd (sent), log-only web.cmd, bare phase labels, and HTTP 2xx without an observed effect
+        never verify probable entry. REPORT_VERSION bumped to 54 so stored v53 reports regenerate."""
+        from voyager.analyzers import incident
+        from voyager.analyzers.incident import episodes
+        from app.services import workbench as wb
+
+        def _build(steps):
+            return episodes.build(
+                {"period": [0, 10000], "windows": {}, "kinds": {}},
+                {"keys": ["seedval"], "steps": steps, "context": [], "wide": []},
+                {"seedval"},
+            )
+
+        def _mech():
+            return _step(
+                _finding("m1", "web.sqli", "web · access", 1000, 1000, sev="high",
+                         title="SQL injection", accounts=["acct_a"]),
+                "access", ents=[("account", "acct_a"), ("host", "web01.example"), ("ip", "198.51.100.45")],
+                hosts=["web01.example"], hits={1},
+            )
+
+        # (a) Later request-only web.cmd (sent in a request, not shown to have run) on host H -> suspected!
+        s_sent = _step(
+            _finding("f_sent", "web.cmd", "web · access", 1200, 1200, sev="high",
+                     title="Command injection", accounts=["acct_a"]),
+            "execution", ents=[("account", "acct_a"), ("host", "web01.example")],
+            hosts=["web01.example"], hits={2},
+        )
+        s_sent["patterns"] = [{"where": "in parameter q of /cgi-bin/x.cgi", "count": 1,
+                               "pattern": "a;id", "items": [("a;id", 1, 1200)]}]
+        ep_sent = _build([_mech(), s_sent])
+        self.assertFalse(incident.entry_assessment(ep_sent)["verified"],
+                         "request-only web.cmd (sent) must NOT verify entry!")
+        self.assertIn("suspected", incident.how_it_started(ep_sent).lower())
+        self.assertNotIn("probable entry", incident.how_it_started(ep_sent).lower())
+
+        # Also: bare web.cmd with no patterns (bare phase label) and log-only web.cmd -> suspected!
+        s_bare = _step(
+            _finding("f_bare", "web.cmd", "os · log", 1200, 1200, sev="high",
+                     title="Command injection", accounts=["acct_a"]),
+            "execution", ents=[("account", "acct_a"), ("host", "web01.example")],
+            hosts=["web01.example"], hits={2},
+        )
+        self.assertFalse(incident.entry_assessment(_build([_mech(), s_bare]))["verified"],
+                         "bare web.cmd phase without observed process execution must NOT verify entry!")
+        s_log = dict(s_bare, patterns=[{"where": "in log", "count": 1, "pattern": "id", "items": [("id", 1, 1200)]}])
+        self.assertFalse(incident.entry_assessment(_build([_mech(), s_log]))["verified"],
+                         "log-only web.cmd must NOT verify entry!")
+
+        # (b) Later HTTP 2xx on host H with no application effect -> suspected!
+        s_200 = _step(
+            _finding("f_200", "net.access", "app · proxy", 1200, 1200, sev="medium",
+                     title="HTTP request", status=200),
+            "access", ents=[("host", "web01.example"), ("ip", "198.51.100.45")],
+            hosts=["web01.example"], hits={2},
+        )
+        ep_200 = _build([_mech(), s_200])
+        self.assertFalse(incident.entry_assessment(ep_200)["verified"],
+                         "HTTP 200 without an observed application effect must NOT verify entry!")
+        self.assertIn("suspected", incident.how_it_started(ep_200).lower())
+        self.assertNotIn("probable entry", incident.how_it_started(ep_200).lower())
+
+        # (c) Positive control: genuine later host process-creation record on H (same account/host/session) -> verified!
+        s_proc = _step(
+            _finding("f_proc", "unix.sudo", "os · audit", 1200, 1200, sev="high",
+                     title="Process execution", event_id="4688", accounts=["acct_a"]),
+            "execution", ents=[("account", "acct_a"), ("host", "web01.example")],
+            hosts=["web01.example"], hits={2},
+        )
+        ep_proc = _build([_mech(), s_proc])
+        self.assertTrue(incident.entry_assessment(ep_proc)["verified"],
+                        "genuine later host process record on H must verify entry!")
+        self.assertIn("probable entry", incident.how_it_started(ep_proc).lower())
+
+        # (d) web.cmd whose evidence is ALL "run as a process" on H -> verified!
+        s_ran = _step(
+            _finding("f_ran", "web.cmd", "os · shell", 1200, 1200, sev="high",
+                     title="Shell command", accounts=["acct_a"]),
+            "execution", ents=[("account", "acct_a"), ("host", "web01.example")],
+            hosts=["web01.example"], hits={2},
+        )
+        s_ran["patterns"] = [{"where": "run as a process", "count": 1,
+                              "pattern": "whoami", "items": [("whoami", 1, 1200)]}]
+        ep_ran = _build([_mech(), s_ran])
+        self.assertTrue(incident.entry_assessment(ep_ran)["verified"],
+                        'web.cmd with evidence "run as a process" on H must verify entry!')
+        self.assertIn("probable entry", incident.how_it_started(ep_ran).lower())
+
+        # (e) REPORT_VERSION bumped to 54 and regenerates stored v53 report
+        self.assertGreaterEqual(incident.REPORT_VERSION, 54)
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        inv = Path(tmp) / "stored-v53"
+        ed = inv / "entities"
+        ed.mkdir(parents=True)
+        (inv / "investigation.json").write_text('{"slug":"stored-v53","name":"Stored v53"}', encoding="utf-8")
+        (ed / "case.json").write_text('{"seeds":[{"value":"acct_a"}]}', encoding="utf-8")
+        (ed / "mapper.db").write_bytes(b"")
+        (ed / "incident_report.html").write_text(
+            '<!doctype html><meta name="voyager-report" content="53"><title>Old v53</title>' + (" " * 600) + "</html>",
+            encoding="utf-8",
+        )
+        self.assertFalse(wb._report_is_valid_current(inv, incident.REPORT_VERSION),
+                         "stored v53 report must NOT be treated as current after REPORT_VERSION=54 bump!")
+        with mock.patch.object(wb, "inv_dir", return_value=inv), \
+                mock.patch.object(wb, "_spawn") as m_spawn:
+            jid = wb.refresh_report("stored-v53")
+        self.assertTrue(jid, "refresh_report must queue regeneration for stored v53 case")
         m_spawn.assert_called_once()
         jmeta = json.loads((inv / "jobs" / jid / "job.json").read_text(encoding="utf-8")).get("meta") or {}
         self.assertEqual(jmeta.get("report"), incident.REPORT_VERSION)

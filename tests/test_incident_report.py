@@ -118,7 +118,9 @@ class IncidentReportTest(unittest.TestCase):
                 self.assertIn("SQL injection", line)
                 self.assertIn("web-01", line)
                 self.assertIn("begins with E3", line)
-                self.assertIn("the probable entry point", line)
+                # The command injection in build_chain was only sent in a request ("not shown to have run"),
+                # so SQL injection is named as the suspected opening mechanism without claiming verified entry.
+                self.assertIn("suspected mechanism", line)
                 self.assertNotIn("06:00", line)
 
     def test_summary_answers_what_ran_leaked_and_left(self):

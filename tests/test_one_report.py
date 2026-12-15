@@ -177,11 +177,36 @@ class OneReportTest(unittest.TestCase):
         self.assertIn("| in another linked group |", rows["E9"])         # the guessing, not linked to the scenario
 
     def test_how_it_started_counts_the_scenario_only(self):
+        from voyager.analyzers import incident
+        from voyager.analyzers.incident import episodes
         start = next(x for x in self.part("md", "What happened").splitlines() if "How it started" in x)
         self.assertIn("SQL injection", start)
-        n = len(re.findall(r"^\d+\. ", self.part("md", "What happened").split("### Most likely scenario")[1]
-                           .split("\n### ")[0], re.M))
-        self.assertIn(f"the probable entry point: {n - 1} later episodes of the scenario follow it", start)
+        # In build_one, the command injection was sent in a request (not shown to have run), so entry stays suspected.
+        self.assertIn("suspected mechanism", start)
+        # When an observed host process execution follows the entry mechanism, how_it_started counts ONLY the
+        # scenario's own later episodes (excluding other linked groups).
+        s1 = {"f": {"id": "m1", "rule": "web.sqli", "cat": "web", "title": "SQL injection", "sev": "high",
+                    "source": "web · access", "t0": 1000.0, "t1": 1000.0, "count": 1, "criterion": "sqli"},
+              "phase": "access", "hosts": ["web-01"], "ents": [("host", "web-01")], "hits": {1}, "creds": []}
+        s2 = {"f": {"id": "m2", "rule": "web.cmd", "cat": "web", "title": "Shell command", "sev": "high",
+                    "source": "os · shell", "t0": 1200.0, "t1": 1200.0, "count": 1, "criterion": "cmd"},
+              "phase": "execution", "hosts": ["web-01"], "ents": [("host", "web-01")],
+              "patterns": [{"where": "run as a process", "count": 1, "pattern": "id", "items": [("id", 1, 1200)]}],
+              "hits": {2}, "creds": []}
+        s3 = {"f": {"id": "m3", "rule": "leak.tool", "cat": "exfil", "title": "Archive", "sev": "high",
+                    "source": "os · shell", "t0": 1400.0, "t1": 1400.0, "count": 1, "criterion": "tool"},
+              "phase": "exfil", "hosts": ["web-01"], "ents": [("host", "web-01")], "hits": {3}, "creds": []}
+        # Separate unrelated linked group that must NOT be counted in the scenario's follow count
+        o1 = {"f": {"id": "o1", "rule": "auth.guessing", "cat": "logon", "title": "Guessing", "sev": "medium",
+                    "source": "os · ssh", "t0": 2000.0, "t1": 2000.0, "count": 5, "criterion": "guess"},
+              "phase": "guessing", "hosts": ["bastion-1"], "ents": [("ip", "198.51.100.77")], "hits": {4}, "creds": []}
+        o2 = {"f": {"id": "o2", "rule": "auth.valid", "cat": "logon", "title": "Logon", "sev": "medium",
+                    "source": "os · ssh", "t0": 2100.0, "t1": 2100.0, "count": 1, "criterion": "ok"},
+              "phase": "valid", "hosts": ["bastion-1"], "ents": [("ip", "198.51.100.77")], "hits": {5}, "creds": []}
+        ep_scen = episodes.build({"period": [0, 5000], "windows": {}, "kinds": {}},
+                                 {"keys": ["seed"], "steps": [s1, s2, s3, o1, o2], "context": [], "wide": []}, {"seed"})
+        self.assertIn("the probable entry point: 2 later episodes of the scenario follow it",
+                      incident.how_it_started(ep_scen))
 
     def test_what_happened_links_its_episodes_and_credentials(self):
         # the external review (stage A): level 1 is clickable like levels 2 and 3, and each line carries its

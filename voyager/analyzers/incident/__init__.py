@@ -87,7 +87,7 @@ _UNVERIFIED_BURST_RULES = frozenset({
 })
 # the report's format: raised when a release changes what the report says, so opening an investigation writes its
 # report again once (L6); not the app version, so an unrelated update rewrites nothing
-REPORT_VERSION = 53                       # Release 18.81: Direct entity match and start-episode follow-on checks in entry_assessment
+REPORT_VERSION = 54                       # Release 18.82: Require observed effect (process ran / logon ok / explicit outcome) in entry_assessment
 SEV_ORDER = {"high": 0, "medium": 1, "low": 2}
 
 _KEY = re.compile(r"(-----BEGIN [A-Z ]*PRIVATE KEY-{0,5})(.*?)(-----END [A-Z ]*PRIVATE KEY-----|$)", re.S)
@@ -930,11 +930,40 @@ def _step_entities(step):
     return {"accounts": accounts, "hosts": hosts, "ips": ips, "sessions": sessions}
 
 
+_HOST_PROCESS_RULES = frozenset({
+    "unix.sudo", "unix.revshell", "unix.tmpexec",
+    "ps.encoded", "ps.cradle", "ps.evasion", "ps.lateral", "ps.persistence",
+    "win.webshell", "win.task", "win.service", "win.account", "win.group",
+})
+_PROCESS_EVENT_IDS = frozenset({"4688", "1", "4104", "4697", "4698", "4720", "4728", "7045"})
+_PROCESS_CATS = frozenset({"process", "proc_create", "process_creation", "auditd_execve"})
+
+
+def _is_observed_execution(step):
+    """Return True iff `step` records an OBSERVED host process/execution effect — never a bare phase label,
+    never a command merely sent in a request (`seen == "sent"`), and never seen only in a log (`seen == "log"`)."""
+    if not isinstance(step, dict):
+        return False
+    f = step.get("f") or {}
+    pats = step.get("patterns") or ()
+    if pats:
+        # If evidence patterns are present, EVERY pattern must be "run as a process" (seen == "ran").
+        return all(_seen(str(g.get("where") or "")) == "ran" for g in pats)
+    if str(f.get("seen") or "").strip().lower() == "ran":
+        return True
+    if str(f.get("event_id") or "").strip() in _PROCESS_EVENT_IDS:
+        return True
+    if str(f.get("cat") or "").strip().lower() in _PROCESS_CATS:
+        return True
+    rule = str(f.get("rule") or "").strip().lower()
+    return rule in _HOST_PROCESS_RULES
+
+
 def _is_positive_follow_on(step, mech_src, mech_ents):
-    """Return True iff `step` represents a positive follow-on outcome (successful logon, process/command
-    execution, persistence/exfil/C2, or explicit positive access outcome) that shares a concrete entity
-    DIRECTLY with the mechanism (never transitive group membership alone) and is tied to an independent
-    source or explicit outcome field."""
+    """Return True iff `step` represents an OBSERVED positive follow-on effect (a process/command that
+    actually ran, a successful logon of the same account, or an explicit success outcome recording an
+    effect) that shares a concrete entity DIRECTLY with the mechanism. Never accepts a bare phase label,
+    request-only command (`sent`), log-only command (`log`), bare HTTP 2xx, or source change."""
     f = (step or {}).get("f") or {}
     if not f or not mech_ents:
         return False
@@ -967,16 +996,13 @@ def _is_positive_follow_on(step, mech_src, mech_ents):
             or "4624" in rule or "4624" in title_l or "succeeded" in title_l or "successful logon" in title_l
         )
         return positive_logon and same_account and (independent or outcome == "success" or ok_n > 0)
-    if ph in ("execution", "persistence", "exfil", "c2"):
-        return (same_account or same_host or same_session) and (independent or outcome == "success" or ph == "execution")
-    try:
-        st_code = int(f.get("status") or 0)
-        if 200 <= st_code < 300 and independent and (same_host or same_ip):
-            return True
-    except (TypeError, ValueError):
-        pass
-    if outcome == "success" and (same_account or same_host or same_session or same_ip):
-        return True
+    if _is_observed_execution(step):
+        return same_account or same_host or same_session
+    if outcome == "success":
+        pats = step.get("patterns") or ()
+        if pats and any(_seen(str(g.get("where") or "")) == "sent" for g in pats):
+            return False
+        return same_account or same_host or same_session or same_ip
     return False
 
 
