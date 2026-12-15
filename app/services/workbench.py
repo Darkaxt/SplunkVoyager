@@ -21,7 +21,7 @@ import sys
 import threading
 import time
 from collections import OrderedDict
-from datetime import datetime
+from datetime import datetime, timezone
 from urllib.parse import urlsplit
 from pathlib import Path
 
@@ -361,7 +361,7 @@ def get_investigation(slug):
     seeds = case.get("seeds", [])
     stats = _seed_stats(ed, seeds)
     searching = _entity_search_running(d, jobs)
-    inv["entities"] = {"seeds": [_page_seed(s, ed, stats, searching=searching) for s in seeds],
+    inv["entities"] = {"seeds": [_page_seed(s, ed, stats, searching=searching, case=case) for s in seeds],
                        "recreate": recreate_info(ed, case),
                        "extend": extend_info(ed, case),
                        "suggested": suggested_entities(d, bl),
@@ -613,12 +613,19 @@ def _incomplete_seeds(ed):
     return out
 
 
-def _page_seed(s, ed, stats=None, searching=False):
+def _page_seed(s, ed, stats=None, searching=False, case=None):
     """A mapped value as the page shows it: always its actual string entity so the analyst can see and drop
-    exactly what is mapped, with its own stage-1 Splunk event/source counts and truthful status."""
+    exactly what is mapped, with its own stage-1 Splunk event/source counts and truthful status. `covered` is the
+    absolute interval its finished searches cover (epoch seconds), apart from the range it was asked for."""
     done = bool(s.get("done")) or _stage1_done(ed, s)
     out = {"value": s["value"], "earliest": s.get("earliest"), "latest": s.get("latest"),
            "done": done}
+    if case is not None and done:
+        from voyager import pivot_graph as pg
+        try:
+            out["covered"] = pg.search_bounds(ed, case, s)
+        except (OSError, ValueError, KeyError, TypeError):
+            out["covered"] = None
     if stats and s["value"] in stats:
         out["events"], out["sources"] = stats[s["value"]]
         out["status"] = "mapped"
@@ -2502,6 +2509,7 @@ def extend_info(ed, case=None):
                 "values": [m["value"] for m in team],
                 "earliest": int(eg["earliest"]),
                 "latest": int(eg["latest"]),
+                "direction": "later" if pg.is_later(eg) else "earlier",
             })
     return {
         "pending": pending or None,
@@ -2542,10 +2550,12 @@ def start_recreate(slug, values):
     return jid
 
 
-def extend_entities(slug, earliest=None, values=None, update_meta=False):
-    """Extend existing entity searches backwards to an earlier start time (or resume unfinished backfills when
+def extend_entities(slug, earliest=None, values=None, update_meta=False, to_now=False):
+    """Extend existing entity searches backwards to an earlier start time (or resume unfinished extensions when
     `earliest` is omitted), pulling ONLY the missing earlier interval while keeping existing results, the original
-    end bound, original filters/options, and original search membership."""
+    end bound, original filters/options, and original search membership. `to_now`: the owner's manual "Extend to
+    now": one end time is read here, once, and every search pulls only [its own verified end, that time); while an
+    extension is unfinished it is finished first, with the end it recorded, instead."""
     from voyager import pivot_graph as pg, storage_compact
     d = inv_dir(slug)
     ed = d / "entities"
@@ -2565,7 +2575,10 @@ def extend_entities(slug, earliest=None, values=None, update_meta=False):
     sub = {**case, "seeds": seeds}
     target_seeds = [s for s in seeds if not vals or s["value"] in set(vals)]
     pend_slices = [eg for s in target_seeds for eg in pg.seed_pending_backfills(s)]
-    if not want_spec and not pend_slices:
+    if to_now and want_spec:
+        raise ValueError("Extend either to an earlier start or to now, not both at once.")
+    want_hi = int(time.time()) if to_now and not pend_slices else None
+    if not want_spec and not pend_slices and want_hi is None:
         raise ValueError("Provide an earlier start time to extend backwards.")
     want_lo = None
     if want_spec:
@@ -2583,29 +2596,36 @@ def extend_entities(slug, earliest=None, values=None, update_meta=False):
     argv = [PY, "-m", "voyager.pivot_graph", "extend", str(ed)]
     if want_spec:
         argv += ["--earliest", want_spec]
-    if update_meta and not vals:
+    if want_hi is not None:
+        argv += ["--latest", str(want_hi)]
+    if update_meta and not vals and want_hi is None:
         argv.append("--update-inv-earliest")
     argv += [*_common_export_args(d)]
     if vals:
         argv += ["--", *vals]
+    to_iso = (datetime.fromtimestamp(want_hi, timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+              if want_hi is not None else "")
     title = (f"Extend {len(vals)} search value(s) backwards to {want_spec}" if vals and want_spec
              else f"Extend searches backwards to {want_spec}" if want_spec
-             else "Finish earlier-range backfill")
+             else f"Extend {len(vals)} search value(s) to {to_iso}" if vals and want_hi is not None
+             else f"Extend searches to {to_iso}" if want_hi is not None
+             else "Finish extending searches")
     steps = [{"name": title,
               "argv": argv,
               "progress": [str(ed / sub_d / "*" / "stage1" / "manifest.json") for sub_d in ("seeds", "groups")]
                           + [str(ed / sub_d / "*" / "raw" / "*" / "manifest.json") for sub_d in ("seeds", "groups")]},
              _report_step(d)]
     jid = _new_job(d, "entities", title, steps, lock="entities",
-                   meta={"values": vals, "extend_earliest": want_spec or None})
+                   meta={"values": vals, "extend_earliest": want_spec or None, "extend_latest": want_hi})
     _spawn(d / "jobs" / jid)
     return jid
 
 
-def extend_network(slug, jid, earliest=None):
+def extend_network(slug, jid, earliest=None, to_now=False):
     """Extend a finished streamed network run backwards ONLY over [new_lo, cur_lo), keeping existing done
-    windows, stream.db data, and original end bound. When `earliest` is omitted, resumes any pending backfill
-    recorded in `pull/manifest.json` on disk (survives app restart)."""
+    windows, stream.db data, and original end bound. When `earliest` is omitted, resumes any pending extension
+    recorded in `pull/manifest.json` on disk (survives app restart). `to_now`: the owner's manual "Extend to now",
+    ONLY over [cur_hi, the time read here once); an unfinished one is resumed with its own recorded end."""
     from voyager import splunk_export, storage_compact
     d = inv_dir(slug)
     nd = d / "network" / jid
@@ -2627,14 +2647,20 @@ def extend_network(slug, jid, earliest=None):
             raise RuntimeError("Wait until the active job for this network run finishes.")
     meta = orig_job.get("meta") or {}
     chunk = meta.get("chunk")
+    if to_now and earliest:
+        raise ValueError("Extend either to an earlier start or to now, not both at once.")
     try:
-        res = splunk_export.extend_manifest_backwards(nd / "pull", earliest=earliest, chunk=chunk)
+        if to_now:
+            res = splunk_export.extend_manifest_forward(nd / "pull", int(time.time()), chunk=chunk)
+        else:
+            res = splunk_export.extend_manifest_backwards(nd / "pull", earliest=earliest, chunk=chunk)
     except SystemExit as e:
         raise ValueError(str(e)) from e
     if res.get("already_covered"):
-        raise ValueError("This network run already covers that start time; nothing earlier to backfill.")
+        raise ValueError("This network run already covers that time; nothing to pull.")
+    later = res.get("direction") == "later"
     mdata = _read(mp, {}) or {}
-    orig_latest = str(int(mdata["latest"]))
+    orig_latest = str(int(res["latest"] if later else mdata["latest"]))
     common_args = _common_export_args(d)
     stream_argv = [
         PY, "-m", "voyager.network_feed", "stream", str(nd),
@@ -2644,15 +2670,19 @@ def extend_network(slug, jid, earliest=None):
     if chunk:
         stream_argv += ["--chunk", str(chunk)]
     stream_argv += common_args
-    title = (f"Finish earlier backfill: {job_title(slug, jid)}" if res.get("resumed")
+    to_iso = datetime.fromtimestamp(int(res["latest"]), timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    title = (f"Finish extending to {to_iso}: {job_title(slug, jid)}" if later and res.get("resumed")
+             else f"Extend to {to_iso}: {job_title(slug, jid)}" if later
+             else f"Finish earlier backfill: {job_title(slug, jid)}" if res.get("resumed")
              else f"Extend backwards ({earliest}): {job_title(slug, jid)}")
     steps = [
-        {"name": "Backfill earlier network windows", "argv": stream_argv,
+        {"name": "Pull newer network windows" if later else "Backfill earlier network windows", "argv": stream_argv,
          "progress": [str(mp)]},
         _report_step(d),
     ]
     jid2 = _new_job(d, "reanalysis", title, steps, lock=f"network:{jid}",
-                    meta={"target": jid, "extend_network": True, "earliest": res["earliest"]})
+                    meta={"target": jid, "extend_network": True, "earliest": res["earliest"],
+                          "latest": res["latest"] if later else None})
     _spawn(d / "jobs" / jid2)
     return jid2
 

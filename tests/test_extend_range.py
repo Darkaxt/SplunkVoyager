@@ -765,7 +765,8 @@ class ExtendBackwardsTests(unittest.TestCase):
                 self.assertEqual(m_mid["windows"][1]["outcome"], "complete")
                 self.assertEqual(m_mid["windows"][2]["state"], "failed")
                 pb = splunk_export.pending_backfill_state(pull)
-                self.assertEqual(pb, {"earliest": T_NOV01, "latest": T_DEC01, "remaining": 1, "total": 2})
+                self.assertEqual(pb, {"earliest": T_NOV01, "latest": T_DEC01, "remaining": 1, "total": 2,
+                                      "direction": "earlier"})
                 with self.assertRaises(RuntimeError):
                     splunk_export.extend_manifest_backwards(pull, earliest=str(T_OCT15))
 

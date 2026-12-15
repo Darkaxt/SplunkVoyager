@@ -100,6 +100,7 @@
       <div class="actions">
         <button class="primary" id="em-run">Search and map</button>
         <button id="em-extend" {% if not inv.entities.seeds %}disabled{% endif %} title="Extend existing searches backwards to an earlier start date, pulling only the missing earlier interval">Extend earlier…</button>
+        <button id="em-extend-now" {% if not inv.entities.seeds %}disabled{% endif %} title="Pull only what is newer than each finished search's own end, up to the time of this click (fixed once, shown as a date). Nothing is searched again.">Extend to now</button>
         <span id="em-analyzers">{% for a in inv.entities.analyzers %}{% if a.listed is sameas false %}{% elif a.broken %}<span class="pill" title="This analyzer cannot load: {{ a.error }}">{{ a.name }}: cannot load</span>{% else %}<button data-analyzer="{{ a.name }}" {% if not inv.entities.seeds %}disabled{% endif %} title="{{ a.description }}">{{ a.title }}</button>{% endif %}{% endfor %}</span>
         <button id="em-clear" class="danger" {% if not inv.entities.seeds %}disabled{% endif %} title="Remove every mapped value with its Splunk results and the analyzers' outputs">Remove all</button>
         <span class="err" id="em-err"></span>

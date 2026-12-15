@@ -627,6 +627,15 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
     }
     const emExtBtn = $('#em-extend');
     if (emExtBtn) emExtBtn.onclick = () => askExtend(null);
+    const emNowBtn = $('#em-extend-now');
+    if (emNowBtn) emNowBtn.onclick = async () => {
+      $('#em-err').textContent = '';
+      emNowBtn.disabled = true;
+      ensureKeepalive();
+      try { await api(`${base}/entities/extend`, {to_now: true}); force = true; refresh(); }
+      catch (err) { $('#em-err').textContent = err.message; }
+      finally { emNowBtn.disabled = false; }
+    };
     $('#em-clear').onclick = () => unmap(null, $('#em-clear'));
     const sugSelected = new Set();
     let sugItems = [];
@@ -796,10 +805,11 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
             <div>${n.map_url ? `<a class="b" target="_blank" href="${esc(n.map_url)}">Open attack map</a>` : n.map ? `<a class="b" target="_blank" href="/inv/${slug}/files/${esc(n.map)}">Open attack map</a>` : ''}
               ${n.can_reanalyse ? `<button data-reanalyse="${esc(n.job)}" title="Run Payload Analyzer again on what this run kept (after updating it). Splunk isn't queried.">Re-analyse</button>` : ''}
               ${n.can_extend && !n.extend_pending ? `<button data-ext-net="${esc(n.job)}" title="Extend this network run backwards to an earlier start time, keeping existing windows and end bound.">Extend earlier…</button>` : ''}
+              ${n.can_extend && !n.extend_pending ? `<button data-ext-net-now="${esc(n.job)}" title="Pull only the windows newer than this run's end (${esc(n.range ? rcRange(n.range) : '')}), up to the time of this click (fixed once).">Extend to now</button>` : ''}
               ${n.can_search_again ? `<button data-search-again="${esc(n.job)}" title="Query Splunk again with this run's search and range, as a new run (this one stays).">Search again</button>` : ''}
               ${f.layout === 'legacy' && n.status !== 'reanalysing' ? `<button data-convert="${esc(n.job)}" title="Write this run's findings in the current layout (one file per list), so its lists are read page by page instead of whole. The old findings.json is kept as findings.json.bak.">Convert findings</button>` : ''}
               <button class="map-sel">Map selected</button></div></div>
-          ${n.extend_pending ? `<div class="note warn" style="margin:6px 0">Earlier-range backfill did not finish (${esc(rcRange([n.extend_pending.earliest, n.extend_pending.latest]))}, ${n.extend_pending.remaining}/${n.extend_pending.total} window(s) remaining). <button class="primary" data-ext-net-finish="${esc(n.job)}">Finish the earlier backfill</button></div>` : ''}
+          ${n.extend_pending ? `<div class="note warn" style="margin:6px 0">${n.extend_pending.direction === 'later' ? 'Extension to a later end' : 'Earlier-range backfill'} did not finish (${esc(rcRange([n.extend_pending.earliest, n.extend_pending.latest]))}, ${n.extend_pending.remaining}/${n.extend_pending.total} window(s) remaining). <button class="primary" data-ext-net-finish="${esc(n.job)}">${n.extend_pending.direction === 'later' ? 'Finish extending this run' : 'Finish the earlier backfill'}</button></div>` : ''}
           ${f.credentials_total ? `<div class="note warn" style="margin:6px 0">${f.credentials_total.toLocaleString()} credential(s) seen in request URLs
             (${(f.credential_sites || []).slice(0, 5).map(esc).join(', ')}${(f.credential_sites || []).length > 5 ? ', …' : ''}).
             ${inv.report ? `See Credentials in request URLs in the <a target="_blank" href="/inv/${slug}/files/${esc(inv.report)}">incident report</a> (masked).` : ''}
@@ -861,6 +871,14 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
         ensureKeepalive();
         try { await api(`${base}/network/${jid}/extend`, {earliest: val.trim()}); force = true; refresh(); }
         catch (err) { notice(err.message); exn.disabled = false; }
+        return;
+      }
+      const exnow = e.target.closest('[data-ext-net-now]');
+      if (exnow) {
+        exnow.disabled = true;
+        ensureKeepalive();
+        try { await api(`${base}/network/${exnow.dataset.extNetNow}/extend`, {to_now: true}); force = true; refresh(); }
+        catch (err) { notice(err.message); exnow.disabled = false; }
         return;
       }
       const exnf = e.target.closest('[data-ext-net-finish]');
@@ -1031,13 +1049,14 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
         : '';
       const rcSkip = Object.entries(rcs.skipped || {}).map(([v, why]) =>
         `<div class="muted" style="margin:0 0 4px">Not searched again: ${esc(v)}. ${esc(why)} were not recorded, so its search can't be made again exactly; its results stay.</div>`).join('');
+      const extLater = exs.pending && exs.pending.some(p => p.direction === 'later');
       const extPend = exs.pending && exs.pending.length
-        ? `<div class="actions" style="margin:0 0 8px"><span class="muted">Earlier-range backfill did not finish: ${esc(exs.pending.map(p => `${(p.values || []).join(', ')} (${rcRange([p.earliest, p.latest])})`).join(' · '))}</span> <button class="primary" data-extend-finish="1">Finish the earlier backfill</button></div>`
+        ? `<div class="actions" style="margin:0 0 8px"><span class="muted">${extLater ? 'Extension of the searches did not finish' : 'Earlier-range backfill did not finish'}: ${esc(exs.pending.map(p => `${(p.values || []).join(', ')} (${rcRange([p.earliest, p.latest])})`).join(' · '))}</span> <button class="primary" data-extend-finish="1">${extLater ? 'Finish extending the searches' : 'Finish the earlier backfill'}</button></div>`
         : '';
       const extSkip = Object.entries(exs.skipped || {}).map(([v, why]) =>
         `<div class="muted" style="margin:0 0 4px">Not extended backwards: ${esc(v)} (${esc(why)}).</div>`).join('');
-      let h = e.seeds.length ? rcPend + rcSkip + extPend + extSkip + incBar + e.seeds.map(s => `<span class="pill mono" title="searched ${esc(s.earliest)} → ${esc(s.latest || 'now')} · ${esc(seedInfo(s))}${s.note ? ' · ' + esc(s.note) : ''}">${esc(s.value)}
-        <span class="muted">${esc(seedInfo(s))} · ${esc(s.earliest)} → ${esc(s.latest || 'now')}</span>
+      let h = e.seeds.length ? rcPend + rcSkip + extPend + extSkip + incBar + e.seeds.map(s => `<span class="pill mono" title="asked for ${esc(s.earliest)} → ${esc(s.latest || 'now')}${s.covered ? ' · covers ' + esc(rcRange(s.covered)) : ''} · ${esc(seedInfo(s))}${s.note ? ' · ' + esc(s.note) : ''}">${esc(s.value)}
+        <span class="muted">${esc(seedInfo(s))} · ${s.covered ? esc(rcRange(s.covered)) : `${esc(s.earliest)} → ${esc(s.latest || 'now')}`}</span>
         <button class="x" data-extend="${esc(s.value)}" title="Extend this search backwards…">⇤</button>
         <button class="x" data-recreate="${esc(s.value)}" title="Discard and search again…">↻</button>
         <button class="x" data-unmap="${esc(s.value)}" title="Remove this value and its Splunk results">×</button></span>`).join('') : '<div class="empty">Nothing yet.</div>';

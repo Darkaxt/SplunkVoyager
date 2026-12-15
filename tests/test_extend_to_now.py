@@ -1,0 +1,276 @@
+"""Extend to now: a finished search (entity or streamed network run) is brought up to one end time fixed when the
+owner asks, by pulling only the newer interval [where its verified coverage ends, that fixed end). Existing results,
+the original start, settings and search membership are kept; a stopped extension resumes its own recorded interval
+(no gap, no overlap, no new end); coverage advances only after success; searching again remakes each slice on its
+own bounds; the page shows the absolute coverage apart from the configured "now". Synthetic data only, no Splunk.
+Invented values only."""
+import argparse
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from app.services import workbench as wb
+from tests.test_extend_range import (T_DEC01, T_DEC05, T_DEC15, T_NOV01, T_OCT15, _exec_args, _FakeSplunk,
+                                     _sample_events, _seed_args)
+from voyager import pivot_graph as pg
+from voyager import splunk_export
+
+IP, USER = "198.51.100.41", "alice.example"
+
+
+def _later(cdir, latest=None, iocs=()):
+    a = _exec_args(cdir, iocs=iocs)
+    a.latest = str(latest) if latest is not None else None
+    return a
+
+
+def _ended(inv, jid):
+    """The job the test started (its process is never spawned) as it is once it stopped with an error."""
+    p = inv / "jobs" / jid / "job.json"
+    j = json.loads(p.read_text(encoding="utf-8"))
+    j["status"] = "failed"
+    p.write_text(json.dumps(j), encoding="utf-8")
+
+
+def _inv(tmp, name="inv-now"):
+    invs = Path(tmp) / "invs"
+    inv = invs / name
+    inv.mkdir(parents=True)
+    (inv / "investigation.json").write_text(json.dumps({"id": name, "name": "Now", "earliest": "-30d",
+                                                        "latest": "now"}), encoding="utf-8")
+    return invs, inv, inv / "entities"
+
+
+class EntityExtendToNowTests(unittest.TestCase):
+    def test_only_the_newer_interval_is_pulled_once_with_the_team_and_settings_kept(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ed = Path(tmp) / "entities"
+            fake = _FakeSplunk(_sample_events())
+            with mock.patch.object(pg, "run_export", side_effect=fake):
+                pg.cmd_seeds(_seed_args(ed, [IP, USER], T_NOV01, T_DEC01, max_events=777))
+                case0 = pg.case_load(ed)
+                prim = case0["seeds"][0]["group"]
+                prim_def = dict(case0["groups"][prim]["search"])
+                fake.calls.clear()
+                pg.cmd_extend(_later(ed, T_DEC15, iocs=[IP]))      # naming one value extends its whole search
+
+            self.assertTrue(fake.calls)
+            for c in fake.calls:
+                self.assertEqual((c["lo"], c["hi"]), (T_DEC01, T_DEC15), c)
+            case1 = pg.case_load(ed)
+            by_v = {s["value"]: s for s in case1["seeds"]}
+            eg = by_v[IP]["extra_groups"][0]
+            self.assertEqual(eg["direction"], "later")
+            g = case1["groups"][eg["group"]]
+            self.assertEqual(g["values"], [IP, USER])                        # one slice for the whole search
+            self.assertEqual({k: v for k, v in g["search"].items() if k not in ("earliest", "latest")},
+                             {k: v for k, v in prim_def.items() if k not in ("earliest", "latest")})
+            self.assertEqual(case1["groups"][prim]["search"], prim_def)      # the original search is untouched
+            for v in (IP, USER):
+                self.assertEqual(pg.search_bounds(ed, case1, by_v[v]), [T_NOV01, T_DEC15])
+                self.assertEqual(by_v[v]["search"]["latest"], T_DEC15)
+                self.assertEqual(by_v[v]["latest"], str(T_DEC15))         # an absolute end, not a moving label
+            # the event exactly on Dec 1 00:00Z is counted once (in the newer slice only)
+            s1 = pg.seed_stage1(ed, by_v[IP])
+            self.assertEqual(s1[("net", "fw:traffic")]["bins"].get(T_DEC01), 1)
+            self.assertEqual(s1[("net", "fw:traffic")]["count"], 5)
+
+            fake.calls.clear()
+            with mock.patch.object(pg, "run_export", side_effect=fake):
+                pg.cmd_extend(_later(ed, T_DEC05))                   # already covered: nothing is queried
+                pg.cmd_extend(_later(ed, T_DEC15))
+            self.assertEqual(fake.calls, [])
+
+    def test_a_stopped_extension_resumes_its_own_interval_and_coverage_moves_only_after_success(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ed = Path(tmp) / "entities"
+            fail = {"on": True}
+            fake = _FakeSplunk(_sample_events(), fail_if=lambda r: fail["on"] and not r["stage1"] and r["lo"] == T_DEC01)
+            with mock.patch.object(pg, "run_export", side_effect=fake):
+                pg.cmd_seeds(_seed_args(ed, [IP], T_NOV01, T_DEC01))
+                with self.assertRaises(SystemExit) as cm:
+                    pg.cmd_extend(_later(ed, T_DEC15))
+            self.assertEqual(cm.exception.code, 1)
+            case1 = pg.case_load(ed)
+            sd = case1["seeds"][0]
+            gid = sd["extra_groups"][0]["group"]
+            self.assertEqual(pg.search_bounds(ed, case1, sd), [T_NOV01, T_DEC01])   # not advanced
+            self.assertEqual(sd["search"]["latest"], T_DEC01)
+            info = wb.extend_info(ed)
+            self.assertEqual([(p["earliest"], p["latest"], p["direction"]) for p in info["pending"]],
+                             [(T_DEC01, T_DEC15, "later")])
+
+            # a later end, or an earlier start, is refused while that interval is unfinished
+            fake.calls.clear()
+            with mock.patch.object(pg, "run_export", side_effect=fake):
+                pg.cmd_extend(_later(ed, T_DEC15 + 86400))
+                pg.cmd_extend(_exec_args(ed, earliest=T_OCT15))
+            self.assertEqual(fake.calls, [])
+            self.assertIn("unfinished", pg.case_load(ed)["extend_skipped"][IP])
+
+            # resume (a restart: nothing but case.json) pulls the same recorded interval, stage 1 kept
+            fail["on"] = False
+            fake.calls.clear()
+            with mock.patch.object(pg, "run_export", side_effect=fake):
+                pg.cmd_extend(_later(ed))
+            self.assertTrue(fake.calls)
+            self.assertFalse(any(c["stage1"] for c in fake.calls))
+            self.assertTrue(all((c["lo"], c["hi"]) == (T_DEC01, T_DEC15) for c in fake.calls))
+            case2 = pg.case_load(ed)
+            sd2 = case2["seeds"][0]
+            self.assertEqual([e["group"] for e in sd2["extra_groups"]], [gid])
+            self.assertEqual(pg.search_bounds(ed, case2, sd2), [T_NOV01, T_DEC15])
+            self.assertIsNone(wb.extend_info(ed, case2)["pending"])
+
+    def test_earlier_and_newer_extensions_join_and_recreate_remakes_each_slice(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ed = Path(tmp) / "entities"
+            fake = _FakeSplunk(_sample_events())
+            with mock.patch.object(pg, "run_export", side_effect=fake):
+                pg.cmd_seeds(_seed_args(ed, [IP], T_NOV01 + 86400 * 14, T_DEC05, max_events=10))
+                pg.cmd_extend(_exec_args(ed, earliest=T_NOV01))
+                pg.cmd_extend(_later(ed, T_DEC15))
+            case1 = pg.case_load(ed)
+            sd = case1["seeds"][0]
+            self.assertEqual(pg.search_bounds(ed, case1, sd), [T_NOV01, T_DEC15])
+            before = pg.seed_stage1(ed, sd)[("net", "fw:traffic")]["count"]
+
+            fake.calls.clear()
+            with mock.patch.object(pg, "run_export", side_effect=fake):
+                pg.cmd_recreate(argparse.Namespace(**{**vars(_exec_args(ed)), "iocs": [IP]}))
+            s1_calls = sorted((c["lo"], c["hi"]) for c in fake.calls if c["stage1"])
+            self.assertEqual(s1_calls, [(T_NOV01, T_NOV01 + 86400 * 14), (T_NOV01 + 86400 * 14, T_DEC05),
+                                        (T_DEC05, T_DEC15)])                 # each slice on its own bounds
+            case2 = pg.case_load(ed)
+            sd2 = case2["seeds"][0]
+            self.assertEqual(pg.search_bounds(ed, case2, sd2), [T_NOV01, T_DEC15])
+            self.assertEqual(pg.seed_stage1(ed, sd2)[("net", "fw:traffic")]["count"], before)
+            for g in case2["groups"].values():
+                self.assertEqual(g["search"]["max_events"], 10)
+
+    def test_recreate_waits_for_an_unfinished_newer_slice(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ed = Path(tmp) / "entities"
+            fake = _FakeSplunk(_sample_events(), fail_if=lambda r: not r["stage1"] and r["lo"] == T_DEC01)
+            with mock.patch.object(pg, "run_export", side_effect=fake):
+                pg.cmd_seeds(_seed_args(ed, [IP], T_NOV01, T_DEC01))
+                with self.assertRaises(SystemExit):
+                    pg.cmd_extend(_later(ed, T_DEC15))
+                fake.calls.clear()
+                pg.cmd_recreate(argparse.Namespace(**{**vars(_exec_args(ed)), "iocs": [IP]}))
+            self.assertEqual(fake.calls, [])
+            self.assertIn(IP, pg.case_load(ed).get("recreate_skipped") or {})
+
+
+class WorkbenchExtendToNowTests(unittest.TestCase):
+    def test_one_fixed_end_per_action_and_a_resume_keeps_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            invs, inv, ed = _inv(tmp)
+            fail = {"on": True}
+            fake = _FakeSplunk(_sample_events(), fail_if=lambda r: fail["on"] and not r["stage1"] and r["lo"] == T_DEC01)
+            with mock.patch.object(pg, "run_export", side_effect=fake):
+                pg.cmd_seeds(_seed_args(ed, [IP], T_NOV01, T_DEC01))
+            spawned = []
+            with mock.patch.object(wb, "INV_ROOT", invs), \
+                 mock.patch.object(wb, "_common_export_args", return_value=[]), \
+                 mock.patch.object(wb, "_spawn", side_effect=spawned.append), \
+                 mock.patch.object(wb.time, "time", return_value=T_DEC15 + 0.7):
+                jid = wb.extend_entities("inv-now", to_now=True)
+            steps = json.loads((inv / "jobs" / jid / "job.json").read_text(encoding="utf-8"))["steps"]
+            self.assertEqual(steps[-1]["name"], "Incident report")          # the report is written again locally
+            argv = steps[0]["argv"]
+            self.assertEqual(argv[argv.index("--latest") + 1], str(T_DEC15))
+            self.assertNotIn("--earliest", argv)
+            with mock.patch.object(pg, "run_export", side_effect=fake), self.assertRaises(SystemExit):
+                pg.cmd_extend(_later(ed, T_DEC15))
+            _ended(inv, jid)
+
+            # the clock moved on; "Extend to now" again first finishes the recorded interval, with no new end
+            with mock.patch.object(wb, "INV_ROOT", invs), \
+                 mock.patch.object(wb, "_common_export_args", return_value=[]), \
+                 mock.patch.object(wb, "_spawn", side_effect=spawned.append), \
+                 mock.patch.object(wb.time, "time", return_value=T_DEC15 + 9 * 86400):
+                jid2 = wb.extend_entities("inv-now", to_now=True)
+                page = wb.get_investigation("inv-now")
+            argv2 = json.loads((inv / "jobs" / jid2 / "job.json").read_text(encoding="utf-8"))["steps"][0]["argv"]
+            self.assertNotIn("--latest", argv2)
+            self.assertIn("extend", argv2)
+            seed = page["entities"]["seeds"][0]
+            self.assertEqual(seed["covered"], [T_NOV01, T_DEC01])          # absolute, not "now"
+            self.assertEqual(page["entities"]["extend"]["pending"][0]["direction"], "later")
+
+    def test_network_run_extends_to_one_fixed_end_and_resumes_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            invs, inv, _ed = _inv(tmp, "inv-net-now")
+            jid = "network-20261201-010101"
+            nd = inv / "network" / jid
+            pull = nd / "pull"
+            pull.mkdir(parents=True)
+            (inv / "jobs" / jid).mkdir(parents=True)
+            (inv / "jobs" / jid / "job.json").write_text(json.dumps({
+                "id": jid, "kind": "network", "title": "Shop", "status": "done", "steps": [],
+                "meta": {"base": "index=web", "chunk": "1d", "earliest": "-30d", "latest": "now"}}), encoding="utf-8")
+            (nd / "query.spl").write_text("index=web", encoding="utf-8")
+            (nd / "stream.db").write_bytes(b"")
+            orig = [{"n": 1, "earliest": T_NOV01 + 86400 * 15, "latest": T_DEC01, "state": "done"},
+                    {"n": 2, "earliest": T_NOV01, "latest": T_NOV01 + 86400 * 15, "state": "done"}]
+            (pull / "manifest.json").write_text(json.dumps({"query": "index=web", "earliest": T_NOV01,
+                                                            "latest": T_DEC01, "chunk": "1d", "windows": orig}),
+                                                encoding="utf-8")
+            spawned = []
+            with mock.patch.object(wb, "INV_ROOT", invs), \
+                 mock.patch.object(wb, "_common_export_args", return_value=[]), \
+                 mock.patch.object(wb, "_spawn", side_effect=spawned.append), \
+                 mock.patch.object(wb.time, "time", return_value=T_DEC05 + 0.4):
+                j2 = wb.extend_network("inv-net-now", jid, to_now=True)
+            m = json.loads((pull / "manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(m["windows"][:2], orig)
+            added = m["windows"][2:]
+            self.assertEqual([(w["earliest"], w["latest"]) for w in added],
+                             [(T_DEC01 + 86400 * i, T_DEC01 + 86400 * (i + 1)) for i in range(4)])  # oldest first
+            self.assertEqual((m["earliest"], m["latest"]), (T_NOV01, T_DEC01))     # not advanced yet
+            steps = json.loads((inv / "jobs" / j2 / "job.json").read_text(encoding="utf-8"))["steps"]
+            self.assertEqual(steps[-1]["name"], "Incident report")
+            argv = steps[0]["argv"]
+            self.assertIn(f"--earliest={T_DEC01}", argv)
+            self.assertIn(f"--latest={T_DEC05}", argv)
+            _ended(inv, j2)
+
+            # a later "now" while those windows are unfinished resumes them; no window is added
+            with mock.patch.object(wb, "INV_ROOT", invs), \
+                 mock.patch.object(wb, "_common_export_args", return_value=[]), \
+                 mock.patch.object(wb, "_spawn", side_effect=spawned.append), \
+                 mock.patch.object(wb.time, "time", return_value=T_DEC15):
+                wb.extend_network("inv-net-now", jid, to_now=True)
+                page = wb.get_investigation("inv-net-now")
+            self.assertEqual(len(json.loads((pull / "manifest.json").read_text(encoding="utf-8"))["windows"]), 6)
+            n = page["network"][0]
+            self.assertEqual((n["extend_pending"]["earliest"], n["extend_pending"]["latest"],
+                              n["extend_pending"]["direction"]), (T_DEC01, T_DEC05, "later"))
+            self.assertEqual(n["range"], [T_NOV01, T_DEC01])
+            with self.assertRaises(RuntimeError):                              # no earlier start meanwhile
+                splunk_export.extend_manifest_backwards(pull, earliest=str(T_OCT15))
+
+            m2 = json.loads((pull / "manifest.json").read_text(encoding="utf-8"))
+            for w in m2["windows"]:
+                w["state"] = "done"
+            (pull / "manifest.json").write_text(json.dumps(m2), encoding="utf-8")
+            self.assertTrue(splunk_export.finalize_backfill(pull))
+            m3 = json.loads((pull / "manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual((m3["earliest"], m3["latest"]), (T_NOV01, T_DEC05))
+            self.assertIsNone(splunk_export.pending_backfill_state(pull))
+
+    def test_the_page_offers_extend_to_now_and_shows_absolute_coverage(self):
+        root = Path(__file__).resolve().parent.parent
+        js = (root / "app" / "static" / "js" / "workbench.js").read_text(encoding="utf-8")
+        tpl = (root / "app" / "templates" / "investigation.html").read_text(encoding="utf-8")
+        self.assertIn('id="em-extend-now"', tpl)
+        self.assertIn("data-ext-net-now", js)
+        self.assertIn("to_now: true", js)
+        self.assertIn("rcRange(s.covered)", js)
+
+
+if __name__ == "__main__":
+    unittest.main()

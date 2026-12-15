@@ -408,11 +408,19 @@ def seed_all_groups(sd):
     return [gid for gid, _ in seed_group_refs(sd)]
 
 
+def is_later(eg):
+    """True for a slice that extends a search towards now (after its end), False for an earlier backfill."""
+    return isinstance(eg, dict) and eg.get("direction") == "later"
+
+
 def seed_pending_backfills(sd):
-    """Unfinished backfill entries in `sd['extra_groups']`, ordered closest-to-original first (latest descending)."""
+    """Unfinished extension slices in `sd['extra_groups']`, each direction ordered closest-to-original first:
+    earlier backfills by latest descending, then newer slices by earliest ascending."""
     egs = [eg for eg in (sd.get("extra_groups") or ()) if isinstance(eg, dict) and eg.get("group") and not eg.get("done")]
-    egs.sort(key=lambda eg: (int(eg.get("latest") or 0), int(eg.get("earliest") or 0)), reverse=True)
-    return egs
+    back = sorted((eg for eg in egs if not is_later(eg)),
+                  key=lambda eg: (int(eg.get("latest") or 0), int(eg.get("earliest") or 0)), reverse=True)
+    fwd = sorted((eg for eg in egs if is_later(eg)), key=lambda eg: (int(eg.get("earliest") or 0), int(eg.get("latest") or 0)))
+    return back + fwd
 
 
 def _merge_stage1(dst, src):
@@ -548,7 +556,7 @@ def cmd_seeds(args):
                     _drop_runs(args.case, f"seeds/{sd['slug']}")
                     print(f"Range of {name(v)!r} reset to {args.earliest} -> {args.latest}; its earlier results were removed.",
                           file=sys.stderr)
-                for k in ("group", "gi", "done", "variants", "search", "extra_groups", "base_earliest"):
+                for k in ("group", "gi", "done", "variants", "search", "extra_groups", "base_earliest", "base_latest"):
                     sd.pop(k, None)
                 sd.update(earliest=args.earliest, latest=args.latest)
             else:
@@ -747,7 +755,8 @@ def _seed_base_bounds(cdir, case, sd):
     s = sd.get("search") or {}
     if s.get("earliest") is not None and s.get("latest") is not None:
         lo = int(sd["base_earliest"]) if sd.get("base_earliest") is not None else int(s["earliest"])
-        return lo, int(s["latest"])
+        hi = int(sd["base_latest"]) if sd.get("base_latest") is not None else int(s["latest"])
+        return lo, hi
     return None
 
 
@@ -773,14 +782,32 @@ def _contiguous_lo(base_lo, extra_groups, *, include_pending=False):
     return cur
 
 
+def _contiguous_hi(base_hi, extra_groups, *, include_pending=False):
+    """Walk forwards contiguously from `base_hi` through adjacent newer slices; like `_contiguous_lo`, only
+    finished slices count unless `include_pending`."""
+    cur = int(base_hi)
+    slices = [(int(eg["earliest"]), int(eg["latest"])) for eg in (extra_groups or ())
+              if isinstance(eg, dict) and eg.get("earliest") is not None and eg.get("latest") is not None
+              and (include_pending or eg.get("done"))]
+    changed = True
+    while changed:
+        changed = False
+        for lo, hi in slices:
+            if lo <= cur < hi:
+                cur = hi
+                changed = True
+    return cur
+
+
 def seed_covered_bounds(cdir, case, sd, *, include_pending=False):
-    """[lo, hi] contiguous epoch-second coverage of `sd` (primary + contiguous backfills), or None."""
+    """[lo, hi] contiguous epoch-second coverage of `sd` (primary + contiguous earlier and newer slices), or None."""
     base = _seed_base_bounds(cdir, case, sd)
     if base is None:
         return None
     base_lo, base_hi = base
     cov_lo = _contiguous_lo(base_lo, sd.get("extra_groups"), include_pending=include_pending)
-    return [cov_lo, base_hi]
+    cov_hi = _contiguous_hi(base_hi, sd.get("extra_groups"), include_pending=include_pending)
+    return [cov_lo, cov_hi]
 
 
 def search_bounds(cdir, case, sd):
@@ -819,7 +846,7 @@ def _team_definition(cdir, case, team):
 
 
 def _add_backfill_group(cdir, case, team, orig_def, gap_lo, gap_hi, *, earliest_label=None, update_inv_earliest=False,
-                        avoid=()):
+                        avoid=(), later=False):
     """Allocate ONE new backfill group for THIS exact original search `team` over half-open [gap_lo, gap_hi).
     Never buckets across separate searches. Persists recovered legacy definitions in a dedicated save BEFORE
     creating the backfill or ever changing any seed's earliest bound."""
@@ -835,9 +862,12 @@ def _add_backfill_group(cdir, case, team, orig_def, gap_lo, gap_hi, *, earliest_
         if not s.get("search"):
             s["search"] = dict(orig_def)
             persisted_legacy = True
-        if s.get("base_earliest") is None:
+        if s.get("base_earliest") is None or s.get("base_latest") is None:
             base = _seed_base_bounds(cdir, case, s)
-            s["base_earliest"] = int(base[0]) if base else int(orig_def["earliest"])
+            if s.get("base_earliest") is None:
+                s["base_earliest"] = int(base[0]) if base else int(orig_def["earliest"])
+            if s.get("base_latest") is None:
+                s["base_latest"] = int(base[1]) if base else int(orig_def["latest"])
             persisted_legacy = True
     if persisted_legacy:
         case_save(cdir, case)
@@ -864,6 +894,8 @@ def _add_backfill_group(cdir, case, team, orig_def, gap_lo, gap_hi, *, earliest_
         entry_base["earliest_label"] = str(earliest_label)
     if update_inv_earliest:
         entry_base["update_inv_earliest"] = True
+    if later:
+        entry_base["direction"] = "later"
     for i, s in enumerate(team):
         s.setdefault("extra_groups", []).append({**entry_base, "gi": i})
     return gid
@@ -889,6 +921,8 @@ def _recreate_slices(case, team, d):
     elif sd.get("base_earliest") is not None:
         base = dict(d)
         base["earliest"] = int(sd["base_earliest"])
+        if sd.get("base_latest") is not None:
+            base["latest"] = int(sd["base_latest"])
     else:
         return None, None, "the bounds of its original search (before it was extended)"
     slices = []
@@ -896,7 +930,7 @@ def _recreate_slices(case, team, d):
         gs = (groups.get((eg or {}).get("group") or "") or {}).get("search") if isinstance(eg, dict) else None
         if not bounded(gs):
             return None, None, "the settings of an earlier interval it was extended over"
-        slices.append({"search": dict(gs), "earliest_label": eg.get("earliest_label")})
+        slices.append({"search": dict(gs), "earliest_label": eg.get("earliest_label"), "later": is_later(eg)})
     slices.sort(key=lambda x: -int(x["search"]["latest"]))                 # closest to the original first
     return base, slices, None
 
@@ -921,7 +955,7 @@ def _recreate_plan(cdir, case, defs):
                 drops.append(f"groups/{eg['group']}")
                 groups.pop(eg["group"], None)
         for s in team:
-            for k in ("group", "gi", "done", "variants", "extra_groups", "base_earliest"):
+            for k in ("group", "gi", "done", "variants", "extra_groups", "base_earliest", "base_latest"):
                 s.pop(k, None)
             s["search"] = dict(base)
             sel.append(s)
@@ -961,10 +995,11 @@ def _recreate_finish(args):
             members = sorted(sds, key=lambda s: s.get("gi", 0))
             for s in members:
                 s["base_earliest"] = int(s["search"]["earliest"])     # set here, so nothing is saved half way
+                s["base_latest"] = int(s["search"]["latest"])
             for x in extra:
                 gid = _add_backfill_group(cdir, case, members, x["search"], x["search"]["earliest"],
                                           x["search"]["latest"], earliest_label=x.get("earliest_label"),
-                                          avoid=avoid)
+                                          avoid=avoid, later=bool(x.get("later")))
                 mark["groups"].append(gid)
         case_save(cdir, case)
     failed = sum(run_group(args, gid) for gid in mark["groups"])
@@ -1045,8 +1080,9 @@ def cmd_recreate(args):
 
 
 def cmd_extend(args):
-    """Extend existing searches backwards to an earlier start time by pulling ONLY the missing half-open
-    [new_lo, old_lo) interval, keeping existing results, the original end bound, the original filters/options,
+    """Extend existing searches backwards to an earlier start time (--earliest), or towards a later fixed end time
+    (--latest, "Extend to now": the newer half-open [old_hi, new_hi) from each search's own verified end), by
+    pulling ONLY the missing half-open [new_lo, old_lo) interval, keeping existing results, the original end bound, the original filters/options,
     and each original search's exact membership (one backfill group per original search, never merged across
     searches). If --earliest is omitted, resumes any unfinished backfill slices; if a backfill is already
     pending and a different start time is requested, refuses with a clear reason so no hole or overlap can occur."""
@@ -1077,6 +1113,11 @@ def cmd_extend(args):
         return
     want_spec = (getattr(args, "earliest", None) or "").strip()
     want_lo = _parse_epoch(want_spec) if want_spec else None
+    hi_spec = (getattr(args, "latest", None) or "").strip()
+    want_hi = _parse_epoch(hi_spec) if hi_spec else None         # read once: every search ends at the same time
+    if want_lo is not None and want_hi is not None:
+        print("Extend either to an earlier start or to a later end, not both at once.", file=sys.stderr)
+        sys.exit(2)
     skipped, teams_to_process, seen = {}, [], set()
     for v in vals:
         sd = next((s for s in case["seeds"] if s["value"] == v), None)
@@ -1097,9 +1138,11 @@ def cmd_extend(args):
             print(f"  {_shown(sd)}: skipped; {missing} were not recorded, so it cannot be extended safely.")
             continue
         pending = seed_pending_backfills(team[0])
-        if pending and want_lo is not None and not any(int(eg["earliest"]) == want_lo for eg in pending):
+        same = ((want_lo is not None and any(not is_later(eg) and int(eg["earliest"]) == want_lo for eg in pending))
+                or (want_hi is not None and any(is_later(eg) and int(eg["latest"]) == want_hi for eg in pending)))
+        if pending and (want_lo is not None or want_hi is not None) and not same:
             eg0 = pending[0]
-            why = (f"an earlier backfill ({eg0['earliest']} -> {eg0['latest']}) is still unfinished; "
+            why = (f"an extension of its search ({eg0['earliest']} -> {eg0['latest']}) is still unfinished; "
                    f"finish it before extending further")
             for s in team:
                 skipped[s["value"]] = why
@@ -1137,12 +1180,13 @@ def cmd_extend(args):
                 team_failed = True
                 break
             extended_count += 1
-            if not raw_iocs and (want_update_meta or eg.get("update_inv_earliest")):
+            if not raw_iocs and not is_later(eg) and (want_update_meta or eg.get("update_inv_earliest")):
                 meta_candidates.append((int(eg["earliest"]), eg.get("earliest_label") or str(int(eg["earliest"]))))
         if team_failed:
             continue
-        # 2) After contiguous pending slices succeed, compute remaining backward gap [want_lo, cov_lo).
-        if want_lo is None:
+        # 2) After contiguous pending slices succeed, compute the remaining gap: [want_lo, cov_lo) backwards or
+        #    [cov_hi, want_hi) towards the fixed end.
+        if want_lo is None and want_hi is None:
             continue
         case = case_load(args.case)
         team = [next(s for s in case["seeds"] if s["value"] == v) for v in team_vals]
@@ -1150,6 +1194,21 @@ def cmd_extend(args):
         if cov is None:
             continue
         cov_lo, cov_hi = cov
+        if want_hi is not None:
+            if want_hi <= cov_hi:
+                print(f"  {_shown(team[0])}: already covers {cov_lo} -> {cov_hi}; nothing newer to pull.")
+                continue
+            gid = _add_backfill_group(args.case, case, team, orig_def, cov_hi, want_hi, later=True)
+            case_save(args.case, case)
+            ran_any = True
+            print(f"  {_shown(team[0])}: pulling the newer interval {cov_hi} -> {want_hi} "
+                  f"(keeping {cov_lo} -> {cov_hi})"
+                  + (f", with {len(team) - 1} other value(s) of its search" if len(team) > 1 else ""))
+            if run_group(args, gid) != 0:
+                failed += 1
+            else:
+                extended_count += 1
+            continue
         if want_lo >= cov_lo:
             print(f"  {_shown(team[0])}: already covers {cov_lo} -> {cov_hi}; nothing earlier to backfill.")
             continue
@@ -1352,6 +1411,9 @@ def run_group(args, gid):
                                         if isinstance(e, dict) and e.get("done")
                                         and int(e.get("earliest", -1)) == int(cov[0]) and e.get("earliest_label")), None)
                             sd["earliest"] = lbl or str(int(cov[0]))
+                        if cov[1] > int(sd["search"]["latest"]):
+                            sd["search"]["latest"] = int(cov[1])
+                            sd["latest"] = str(int(cov[1]))          # an absolute end, never a moving "now"
         case_save(args.case, case)
     return 1 if failed else 0
 
@@ -1651,6 +1713,8 @@ def main():
                                        "the missing earlier interval while keeping existing results and end bound")
     ex.add_argument("case")
     ex.add_argument("--earliest", default=None, help="new earlier start time (omit to resume unfinished backfills)")
+    ex.add_argument("--latest", default=None,
+                    help="a later end time (epoch or ISO; read once) to extend towards, pulling only the newer interval")
     ex.add_argument("--update-inv-earliest", action="store_true",
                     help="update parent investigation.json earliest only after >=1 backfill completes cleanly")
     ex.add_argument("iocs", nargs="*", help="optional values (or password tags) to extend (default: all searches)")

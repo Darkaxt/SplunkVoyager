@@ -660,7 +660,7 @@ def pending_backfill_state(out_dir):
     if rem <= 0:
         return None
     return {"earliest": int(pb["earliest"]), "latest": int(pb["latest"]),
-            "remaining": rem, "total": len(ws)}
+            "remaining": rem, "total": len(ws), "direction": pb.get("direction") or "earlier"}
 
 
 def finalize_backfill(out_dir):
@@ -680,7 +680,10 @@ def finalize_backfill(out_dir):
     ws = [w for w in (data.get("windows") or ()) if w.get("n") in ns]
     if not ws or any(w.get("state") != "done" for w in ws):
         return False
-    data["earliest"] = min(int(data["earliest"]), int(pb["earliest"]))
+    if pb.get("direction") == "later":
+        data["latest"] = max(int(data["latest"]), int(pb["latest"]))
+    else:
+        data["earliest"] = min(int(data["earliest"]), int(pb["earliest"]))
     data.pop("pending_backfill", None)
     man.save()
     return True
@@ -690,6 +693,79 @@ def _new_window(n, earliest, latest):
     """Normal pending window dict shape shared by `plan` and `extend_manifest_backwards`."""
     return {"n": int(n), "earliest": int(earliest), "latest": int(latest), "state": "pending",
             "sid": None, "attempts": 0, "records": 0, "file": None, "notes": []}
+
+
+def _resume_pending(man, data, pb):
+    """The pending extension's own windows, failed ones set back to pending so run_pull retries them cleanly."""
+    changed = False
+    ns = set((data.get("pending_backfill") or {}).get("window_ns") or ())
+    for w in data.get("windows") or ():
+        if w.get("n") in ns:
+            if not isinstance(w.get("notes"), list):
+                w["notes"] = []
+                changed = True
+            if "file" not in w:
+                w["file"] = None
+                changed = True
+            if w.get("state") == "failed":
+                w["state"] = "pending"
+                w["sid"] = None
+                w["marker"] = None
+                w["attempts"] = 0
+                w.pop("error", None)
+                changed = True
+    if changed:
+        man.save()
+    return {"resumed": True, "added": 0, "earliest": pb["earliest"], "latest": pb["latest"],
+            "remaining": pb["remaining"], "direction": pb["direction"]}
+
+
+def _chunk_seconds(data, chunk):
+    if chunk:
+        return parse_chunk(chunk)
+    if data.get("chunk"):
+        return parse_chunk(data["chunk"])
+    ws = data.get("windows") or []
+    return max(60, int(ws[0]["latest"]) - int(ws[0]["earliest"])) if ws else UNIT_S["d"]
+
+
+def extend_manifest_forward(out_dir, latest, chunk=None):
+    """Extend a finished network export manifest towards one fixed end time ("Extend to now"), ONLY over half-open
+    [cur_hi, latest): the windows already done, their `n` IDs and `earliest` stay. An unfinished extension towards
+    now is resumed as it was recorded (its own end, never a new one); an unfinished earlier backfill refuses.
+    `latest` moves only when every new window is done (finalize_backfill)."""
+    man = Manifest(out_dir)
+    if not man.exists():
+        raise FileNotFoundError(f"No manifest.json in {out_dir}")
+    finalize_backfill(out_dir)
+    data = man.load()
+    cur_lo, cur_hi = int(data["earliest"]), int(data["latest"])
+    pb = pending_backfill_state(out_dir)
+    if pb is not None:
+        if pb["direction"] == "later":
+            return _resume_pending(man, data, pb)
+        raise RuntimeError(f"An earlier backfill ({pb['earliest']} -> {pb['latest']}) is still unfinished; "
+                           f"finish it before extending further.")
+    ws = data.setdefault("windows", [])
+    if not ws or any(w.get("state") != "done" for w in ws):
+        raise RuntimeError("This network run has unfinished windows; finish the original run before extending it.")
+    want_hi = int(latest)
+    if want_hi <= cur_hi:
+        return {"resumed": False, "added": 0, "earliest": cur_lo, "latest": cur_hi, "already_covered": True}
+    step = _chunk_seconds(data, chunk)
+    max_n = max((int(w.get("n", 0)) for w in ws), default=0)
+    added, lo = [], cur_hi
+    while lo < want_hi:
+        hi = min(want_hi, lo + step)
+        max_n += 1
+        w = _new_window(max_n, lo, hi)
+        ws.append(w)
+        added.append(w)
+        lo = hi
+    data["pending_backfill"] = {"earliest": cur_hi, "latest": want_hi, "window_ns": [w["n"] for w in added],
+                                "direction": "later"}
+    man.save()
+    return {"resumed": False, "added": len(added), "earliest": cur_hi, "latest": want_hi, "direction": "later"}
 
 
 def extend_manifest_backwards(out_dir, earliest=None, chunk=None):
@@ -712,30 +788,9 @@ def extend_manifest_backwards(out_dir, earliest=None, chunk=None):
     want_lo = _parse_epoch_strict(want_spec) if want_spec else None
 
     if pb is not None:
-        if want_lo is None or want_lo == pb["earliest"]:
-            # Reset failed backfill windows back to pending so run_pull retries them cleanly
-            changed = False
-            ns = set((data.get("pending_backfill") or {}).get("window_ns") or ())
-            for w in data.get("windows") or ():
-                if w.get("n") in ns:
-                    if not isinstance(w.get("notes"), list):
-                        w["notes"] = []
-                        changed = True
-                    if "file" not in w:
-                        w["file"] = None
-                        changed = True
-                    if w.get("state") == "failed":
-                        w["state"] = "pending"
-                        w["sid"] = None
-                        w["marker"] = None
-                        w["attempts"] = 0
-                        w.pop("error", None)
-                        changed = True
-            if changed:
-                man.save()
-            return {"resumed": True, "added": 0, "earliest": pb["earliest"], "latest": pb["latest"],
-                    "remaining": pb["remaining"]}
-        raise RuntimeError(f"An earlier backfill ({pb['earliest']} -> {pb['latest']}) is still unfinished; "
+        if want_lo is None or (want_lo == pb["earliest"] and pb["direction"] != "later"):
+            return _resume_pending(man, data, pb)
+        raise RuntimeError(f"An extension of this run ({pb['earliest']} -> {pb['latest']}) is still unfinished; "
                            f"finish it before extending further.")
 
     ws = data.get("windows") or []

@@ -516,7 +516,7 @@ def api_network_extend(slug, jid):
     """Extend a finished streamed network run backwards to an earlier start time (or resume its pending backfill)."""
     body = _json()
     try:
-        j2 = wb.extend_network(slug, jid, earliest=body.get("earliest"))
+        j2 = wb.extend_network(slug, jid, earliest=body.get("earliest"), to_now=bool(body.get("to_now")))
         return jsonify({"status": "started", "job": j2})
     except (ValueError, FileNotFoundError) as e:
         return _err(e)
@@ -537,6 +537,7 @@ def api_entities_extend(slug):
             earliest=body.get("earliest"),
             values=vals,
             update_meta=bool(body.get("update_meta")),
+            to_now=bool(body.get("to_now")),
         )
         return jsonify({"status": "started", "job": jid})
     except (ValueError, FileNotFoundError) as e:
