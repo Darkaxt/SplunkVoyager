@@ -526,10 +526,10 @@ def _scan_bins_ro(
                     runs_with_kind_bin.add(r_s)
                     all_prior_runs.add(r_s)
 
+        by_ent_run: dict[tuple[str, str], dict[int, set[str]]] = defaultdict(lambda: defaultdict(set))
         if "ent_kind_bin" in tables:
             # Per-entity, same-source ordered kind transitions strictly for b < max_cut!
             # Only buffer rows for entities in `active_lows` (flat memory on dense tables!).
-            by_ent_run: dict[tuple[str, str], dict[int, set[str]]] = defaultdict(lambda: defaultdict(set))
             for run_v, low_v, sig_v, b_v, n_v in con.execute(
                 "SELECT run, low, sig, b, n FROM ent_kind_bin WHERE b < ?", (max_cut,)
             ):
@@ -541,6 +541,30 @@ def _scan_bins_ro(
                 ll = str(low_v).strip().lower()
                 if ll in active_lows:
                     by_ent_run[(ll, r_s)][int(b_v)].add(str(sig_v))
+        if "seq_bin" in tables:
+            # the same rows written since Stage E (d), the pull, entity and kind as ids: only the entities asked
+            # about are named, the kinds looked up once each
+            pair_run = {i: str(r or "") for i, r in con.execute("SELECT id, run FROM seq_pair")}
+            low_ok, low_ask = set(), {}
+            for i, lv in con.execute("SELECT id, low FROM seq_low"):
+                if lv:
+                    low_ok.add(i)
+                    ll = str(lv).strip().lower()
+                    if ll in active_lows:
+                        low_ask[i] = ll
+            sig_of = {i: str(s) for i, s in con.execute("SELECT id, sig FROM seq_sig") if s}
+            for p_v, lo_v, s_v, b_v, n_v in con.execute(
+                "SELECT pair, low, sig, b, n FROM seq_bin WHERE b < ?", (max_cut,)
+            ):
+                if lo_v not in low_ok or s_v not in sig_of or int(n_v or 0) <= 0:
+                    continue
+                r_s = pair_run.get(p_v, "")
+                if r_s:
+                    runs_with_ent_kind.add(r_s)
+                ll = low_ask.get(lo_v)
+                if ll:
+                    by_ent_run[(ll, r_s)][int(b_v)].add(sig_of[s_v])
+        if by_ent_run:
 
             ek_first = out["ent_kind_first_trans"]
             ek_last = out["ent_kind_last_sigs"]

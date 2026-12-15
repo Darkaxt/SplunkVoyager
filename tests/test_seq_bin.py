@@ -1,0 +1,122 @@
+"""Stage E (d): the per-entity kind sequence is stored with its run/tag, entity and kind named once each (seq_bin and
+its dictionaries) instead of repeating the three strings on every 60-second row. Stores written before keep their
+`ent_kind_bin` rows and read the same; a pull removed takes its rows with it. Invented data."""
+import shutil
+import sqlite3
+import tempfile
+import unittest
+from pathlib import Path
+
+from voyager import mapper_store
+from voyager.analyzers.incident import behaviour
+
+B = 1_700_000_000 // 60 * 60
+RUN_A = "seeds/01_k/raw/os__audit"
+RUN_B = "seeds/02_k/raw/web__access"
+ROWS = [  # run, tag, low, sig, b, n
+    (RUN_A, "", "srv01.example", "sig_A", B - 600, 2), (RUN_A, "", "srv01.example", "sig_B", B - 300, 1),
+    (RUN_A, "", "srv01.example", "sig_A", B - 120, 3), (RUN_A, "", "srv01.example", "sig_B", B - 120, 1),
+    (RUN_A, "w", "srv01.example", "sig_C", B - 60, 1), (RUN_A, "", "jdoe", "sig_A", B - 600, 4),
+    (RUN_B, "", "srv01.example", "sig_D", B - 900, 1), (RUN_B, "", "srv01.example", "sig_A", B - 30, 5),
+    (RUN_A, "", "srv01.example", "sig_B", B, 7),                      # at the cut: never read
+]
+SEQ_KEYS = ("ent_kind_first_trans", "ent_kind_last_sigs", "ent_kind_trans_cnt", "ent_kind_runs_by_ent",
+            "unmeasured_seq_sources")
+
+
+def _case(test):
+    tmp = tempfile.mkdtemp()
+    test.addCleanup(shutil.rmtree, tmp, True)
+    ed = Path(tmp) / "entities"
+    ed.mkdir(parents=True)
+    con = sqlite3.connect(ed / "mapper.db")
+    con.executescript(mapper_store.SCHEMA)
+    return ed, con
+
+
+def _seq(ed):
+    got = behaviour._scan_bins_ro(ed, {"srv01.example", "jdoe"}, [B - 100, B])
+    return {k: (dict(got[k]) if isinstance(got[k], dict) else got[k]) for k in SEQ_KEYS}
+
+
+def _decoded(con):
+    return sorted(con.execute("SELECT p.run, p.tag, l.low, s.sig, x.b, x.n FROM seq_bin x "
+                              "JOIN seq_pair p ON p.id = x.pair JOIN seq_low l ON l.id = x.low "
+                              "JOIN seq_sig s ON s.id = x.sig"))
+
+
+class SeqBinTest(unittest.TestCase):
+    def test_an_older_store_and_the_compact_one_read_the_same(self):
+        old, con = _case(self)
+        with con:
+            con.executemany("INSERT INTO ent_kind_bin VALUES (?,?,?,?,?,?)", ROWS)
+        con.close()
+        new, con = _case(self)
+        with con:
+            for run in (RUN_A, RUN_B):
+                mapper_store.write_seq(con, run, [r[1:] for r in ROWS if r[0] == run])
+        self.assertEqual(con.execute("SELECT count(*) FROM ent_kind_bin").fetchone()[0], 0)
+        self.assertEqual(_decoded(con), sorted(ROWS))
+        con.close()
+        mixed, con = _case(self)            # an older store a later pull added to
+        with con:
+            con.executemany("INSERT INTO ent_kind_bin VALUES (?,?,?,?,?,?)", ROWS[:4])
+            mapper_store.write_seq(con, RUN_A, [r[1:] for r in ROWS[4:] if r[0] == RUN_A])
+            mapper_store.write_seq(con, RUN_B, [r[1:] for r in ROWS if r[0] == RUN_B])
+        con.close()
+        want = _seq(old)
+        self.assertTrue(want["ent_kind_first_trans"])
+        self.assertEqual(_seq(new), want)
+        self.assertEqual(_seq(mixed), want)
+
+    def test_a_second_write_of_the_same_bin_adds_to_it(self):
+        _, con = _case(self)
+        with con:
+            mapper_store.write_seq(con, RUN_A, [("", "jdoe", "sig_A", B, 2)])
+            mapper_store.write_seq(con, RUN_A, [("", "jdoe", "sig_A", B, 3), ("", "jdoe", "sig_B", B, 1)])
+        self.assertEqual(_decoded(con), [(RUN_A, "", "jdoe", "sig_A", B, 5), (RUN_A, "", "jdoe", "sig_B", B, 1)])
+
+    def test_a_pull_written_now_uses_the_compact_table(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        ed = Path(tmp) / "entities"
+        raw_dir = ed / "seeds" / "01_o" / "raw" / "net__fw"
+        raw_dir.mkdir(parents=True)
+        (ed / "case.json").write_text('{"seeds":[{"value":"198.51.100.10","slug":"01_o"}]}', encoding="utf-8")
+        sink = mapper_store.RawSink(ed, raw_dir, {"index": "net", "sourcetype": "fw:traffic"})
+        t0 = 1700340000.0
+        w = {"n": 1, "earliest": int(t0 - 60), "latest": int(t0 + 120)}
+        try:
+            sink.begin(w)
+            sink.rows([{"_time": t0 + i * 60, "host": "wkstn01.example", "index": "net", "sourcetype": "fw:traffic",
+                        "_raw": f"src_ip=198.51.100.10 dest_ip=203.0.113.50 dst_port=443 action=allow bytes={i}"}
+                       for i in range(2)])
+            sink.commit(w, 2)
+        finally:
+            sink.close()
+        con = sqlite3.connect(ed / "mapper.db")
+        self.assertEqual(con.execute("SELECT count(*) FROM ent_kind_bin").fetchone()[0], 0)
+        got = _decoded(con)
+        con.close()
+        lows = {r[2] for r in got}
+        self.assertIn("198.51.100.10", lows)
+        self.assertEqual(sum(r[5] for r in got if r[2] == "198.51.100.10"), 2)
+        self.assertEqual({r[0] for r in got}, {"seeds/01_o/raw/net__fw"})
+
+    def test_removing_a_pull_removes_its_rows_only(self):
+        ed, con = _case(self)
+        with con:
+            con.executemany("INSERT INTO ent_kind_bin VALUES (?,?,?,?,?,?)", ROWS[:2])
+            for run in (RUN_A, RUN_B):
+                mapper_store.write_seq(con, run, [r[1:] for r in ROWS if r[0] == run])
+        con.close()
+        mapper_store.drop(ed, "seeds/01_k", batch=2)
+        con = sqlite3.connect(ed / "mapper.db")
+        self.assertEqual(_decoded(con), sorted(r for r in ROWS if r[0] == RUN_B))
+        self.assertEqual(con.execute("SELECT count(*) FROM ent_kind_bin").fetchone()[0], 0)
+        self.assertEqual([r[0] for r in con.execute("SELECT run FROM seq_pair")], [RUN_B])
+        con.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

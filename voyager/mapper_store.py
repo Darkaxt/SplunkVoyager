@@ -78,6 +78,13 @@ CREATE TABLE IF NOT EXISTS dir_stats (run TEXT NOT NULL, tag TEXT NOT NULL DEFAU
 CREATE TABLE IF NOT EXISTS ent_kind_bin (run TEXT NOT NULL, tag TEXT NOT NULL DEFAULT '', low TEXT NOT NULL,
                                          sig TEXT NOT NULL, b INTEGER NOT NULL, n INTEGER NOT NULL,
                                          PRIMARY KEY (run, tag, low, sig, b)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS seq_pair (id INTEGER PRIMARY KEY, run TEXT NOT NULL, tag TEXT NOT NULL DEFAULT '',
+                                     UNIQUE (run, tag));
+CREATE TABLE IF NOT EXISTS seq_low (id INTEGER PRIMARY KEY, low TEXT NOT NULL UNIQUE);
+CREATE TABLE IF NOT EXISTS seq_sig (id INTEGER PRIMARY KEY, sig TEXT NOT NULL UNIQUE);
+CREATE TABLE IF NOT EXISTS seq_bin (pair INTEGER NOT NULL, low INTEGER NOT NULL, b INTEGER NOT NULL,
+                                    sig INTEGER NOT NULL, n INTEGER NOT NULL,
+                                    PRIMARY KEY (pair, low, b, sig)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS co_seen (a TEXT, b TEXT, h BLOB, run TEXT, PRIMARY KEY (a, b, h)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS co_sample (a TEXT, b TEXT, i INTEGER, run TEXT, t REAL, ev INTEGER, idx TEXT, st TEXT,
                                       PRIMARY KEY (a, b, i)) WITHOUT ROWID;
@@ -96,12 +103,15 @@ CREATE TABLE IF NOT EXISTS window_parsers (run TEXT NOT NULL, n INTEGER NOT NULL
 CREATE TABLE IF NOT EXISTS legacy_import (run TEXT PRIMARY KEY, good INTEGER NOT NULL, bad INTEGER NOT NULL,
                                           parts_sig TEXT NOT NULL, imported_at REAL NOT NULL);
 """
+# ent_kind_bin: what each key entity did per pull, per 60-second bin, as stores before Stage E wrote it; seq_bin holds
+# the same with the pull, entity and kind named once each in seq_pair, seq_low and seq_sig (about a tenth of the
+# size). New pulls write seq_bin only; readers take both, so older stores read as before.
 # kind, kind_bin (Z2): the kinds of the key entities' events (voyager.kinds) per pull, in 60-second bins, with the
 # first event of each as its example; kind_ex: its first event of every active hour, so a window has its own example;
 # kind_fam (spec R2): the family that reads the kind's example, the canonical field naming the key entity (its role),
 # its action and its canonical fields
 RUN_TABLES = ("s1", "pt", "pt_bin", "pt_var", "seen", "ent", "ent_bin", "ent_sample", "co", "co_bin", "dir_bin",
-              "dir_stats", "ent_kind_bin", "co_seen", "co_sample", "kind", "kind_bin", "kind_ex", "kind_fam",
+              "dir_stats", "ent_kind_bin", "seq_pair", "co_seen", "co_sample", "kind", "kind_bin", "kind_ex", "kind_fam",
               "pull_window", "run_parsers", "window_parsers", "legacy_import")
 # the canonical fields that say what an event does, first found first
 ACTION_FIELDS = ("event_id", "method", "operation", "action", "program", "op", "audit_type")
@@ -661,11 +671,7 @@ class RawSink(_Sink):
                 [(run, tg, s[0], s[1], s[2], s[3], s[4]) for tg, s in self.dir_stats.items()],
             )
         if self.ent_kind_bin:
-            con.executemany(
-                "INSERT INTO ent_kind_bin VALUES (?,?,?,?,?,?) ON CONFLICT (run, tag, low, sig, b) "
-                "DO UPDATE SET n = n + excluded.n",
-                [(run, tg, lv, sig, b, n) for (tg, lv, sig, b), n in self.ent_kind_bin.items()],
-            )
+            write_seq(con, run, ((tg, lv, sig, b, n) for (tg, lv, sig, b), n in self.ent_kind_bin.items()))
         for (a, c), lst in self.co_cand.items():
             # numbered after the highest kept: a removed pull leaves gaps, so the count is not the next number
             have, nxt = con.execute("SELECT count(*), coalesce(max(i) + 1, 0) FROM co_sample WHERE a = ? AND b = ?",
@@ -747,6 +753,28 @@ _DROP_HOOK = None               # tests: called with the database path after eve
 CHECKPOINT_WAIT_MS = 30000      # how long emptying the log waits for readers before the drop stops
 
 
+def _seq_ids(con, table, col, values):
+    con.executemany(f"INSERT OR IGNORE INTO {table} ({col}) VALUES (?)", [(v,) for v in values])
+    return {v: con.execute(f"SELECT id FROM {table} WHERE {col} = ?", (v,)).fetchone()[0] for v in values}
+
+
+def write_seq(con, run, rows):
+    """Add (tag, entity, kind, bin, count) rows of one pull to seq_bin: a bin already there adds the count (a
+    pull extended writes into the same run)."""
+    rows = list(rows)
+    if not rows:
+        return
+    pairs = {}
+    for tg in {r[0] for r in rows}:
+        con.execute("INSERT OR IGNORE INTO seq_pair (run, tag) VALUES (?, ?)", (run, tg))
+        pairs[tg] = con.execute("SELECT id FROM seq_pair WHERE run = ? AND tag = ?", (run, tg)).fetchone()[0]
+    lows = _seq_ids(con, "seq_low", "low", {r[1] for r in rows})
+    sigs = _seq_ids(con, "seq_sig", "sig", {r[2] for r in rows})
+    con.executemany("INSERT INTO seq_bin VALUES (?,?,?,?,?) ON CONFLICT (pair, low, b, sig) "
+                    "DO UPDATE SET n = n + excluded.n",
+                    [(pairs[tg], lows[lv], b, sigs[sig], n) for tg, lv, sig, b, n in rows])
+
+
 class DropBusy(RuntimeError):
     """A reader kept the log from being emptied: the drop stopped where it was, and is finished when run again."""
 # examples (sample_ev ids) the dropped rows pointed to: kept in the database, so a stopped drop finishes them
@@ -823,8 +851,11 @@ def drop(cdir, prefix, batch=None):
                     break
         cond = "run >= ? AND run < ? AND (run = ? OR substr(run, 1, ?) = ?)"
         cargs = [pre, pre + "0", pre, len(pre) + 1, pre + "/"]
-        for t, key in _drop_tables(con):
-            where, args = cond, list(cargs)
+        # seq_bin names its pull through seq_pair: emptied first, so a drop stopped between them leaves no row
+        # without its pull
+        seq = [("seq_bin", ["pair", "low", "b", "sig"], f"pair IN (SELECT id FROM seq_pair WHERE {cond})")]
+        for t, key, where in seq + [(t, key, cond) for t, key in _drop_tables(con)]:
+            args = list(cargs)
             ref = dict(_SAMPLE_REFS).get(t)
             kc = ", ".join(key)
             cur = None
