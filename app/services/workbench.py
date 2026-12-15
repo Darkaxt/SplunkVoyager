@@ -2348,7 +2348,7 @@ def storage_info(slug):
     from voyager import storage_compact
     d = inv_dir(slug)
     info = storage_compact.inspect_investigation(d)
-    info["busy"] = _inv_busy(d) or _COMPACT_LOCK.locked()
+    info["busy"] = _inv_busy(d) or _COMPACT_LOCK.locked() or storage_compact.is_compaction_locked(d / "entities")
     info["report_status"] = report_status(slug)
     return info
 
@@ -2389,6 +2389,8 @@ def start_compact(slug):
     rec_pending, rec_reason = storage_compact._recovery_status(d / "entities")
     if rec_pending:
         raise RuntimeError(f"Compaction blocked: {rec_reason}")
+    if storage_compact.is_compaction_locked(d / "entities"):
+        raise RuntimeError("Compaction is already running on this investigation.")
     if _inv_busy(d) or _COMPACT_LOCK.locked():
         raise RuntimeError("Wait until active jobs finish before compacting storage.")
     jid = _new_job(d, "compact", "Compact storage & convert legacy runs",

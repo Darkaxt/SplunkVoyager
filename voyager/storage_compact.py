@@ -58,6 +58,126 @@ import zlib
 from pathlib import Path
 
 COMPACT_VERSION = 2
+_INV_LOCKS_GUARD = threading.Lock()
+_INV_HELD_BY_THREAD: dict[str, int] = {}
+_INV_HELD_DEPTH: dict[str, int] = {}
+
+
+class _InvCompactLock:
+    """Per-investigation exclusive non-blocking OS lock (`entities/compact.lock`).
+    - Held across the whole compaction call; the OS automatically releases the lock if the process dies.
+    - Non-blocking: another thread or another process holding the lock returns False immediately
+      (no waiting, no stealing).
+    - Reentrant within the same thread (e.g., `compact_investigation` calling `compact_mapper_db`)."""
+
+    def __init__(self, lock_path: Path):
+        self.path = Path(lock_path)
+        self._key = ""
+        self._fd: int | None = None
+        self._acquired = False
+        self._reentrant = False
+
+    def acquire(self) -> bool:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._key = str(self.path.resolve())
+        tid = threading.get_ident()
+        with _INV_LOCKS_GUARD:
+            owner = _INV_HELD_BY_THREAD.get(self._key)
+            if owner == tid:
+                _INV_HELD_DEPTH[self._key] = _INV_HELD_DEPTH.get(self._key, 0) + 1
+                self._acquired = True
+                self._reentrant = True
+                return True
+            if owner is not None:
+                return False
+            _INV_HELD_BY_THREAD[self._key] = tid
+            _INV_HELD_DEPTH[self._key] = 1
+
+        fd = None
+        try:
+            fd = os.open(str(self.path), os.O_CREAT | os.O_RDWR, 0o600)
+            os.lseek(fd, 0, os.SEEK_SET)
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self._fd = fd
+            self._acquired = True
+            return True
+        except OSError:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            with _INV_LOCKS_GUARD:
+                if _INV_HELD_BY_THREAD.get(self._key) == tid:
+                    _INV_HELD_BY_THREAD.pop(self._key, None)
+                    _INV_HELD_DEPTH.pop(self._key, None)
+            return False
+
+    def release(self):
+        if not self._acquired:
+            return
+        self._acquired = False
+        tid = threading.get_ident()
+        if self._reentrant:
+            self._reentrant = False
+            with _INV_LOCKS_GUARD:
+                if _INV_HELD_BY_THREAD.get(self._key) == tid:
+                    d = _INV_HELD_DEPTH.get(self._key, 1) - 1
+                    if d > 0:
+                        _INV_HELD_DEPTH[self._key] = d
+                    else:
+                        _INV_HELD_DEPTH.pop(self._key, None)
+                        _INV_HELD_BY_THREAD.pop(self._key, None)
+            return
+        fd = self._fd
+        self._fd = None
+        if fd is not None:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            finally:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        with _INV_LOCKS_GUARD:
+            if _INV_HELD_BY_THREAD.get(self._key) == tid:
+                _INV_HELD_DEPTH.pop(self._key, None)
+                _INV_HELD_BY_THREAD.pop(self._key, None)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        self.release()
+
+
+def _lock_path_for(ed: Path) -> Path:
+    return Path(ed) / "compact.lock"
+
+
+def is_compaction_locked(ed: Path) -> bool:
+    """Non-blocking probe: returns True if another thread or process holds `entities/compact.lock`."""
+    lp = _lock_path_for(ed)
+    if not lp.parent.is_dir():
+        return False
+    lock = _InvCompactLock(lp)
+    if not lock.acquire():
+        return True
+    lock.release()
+    return False
 HOUR = 3600
 BUSY_TIMEOUT_S = 300             # 5 min SQLite busy wait so writers serialize cleanly across large VACUUMs
 MAX_KIND_EX_PER_SIG = 8          # compacted routine hourly examples per (run, tag, sig)
@@ -870,6 +990,35 @@ def compact_network_run(nd: Path, log=None) -> dict:
     NEVER deletes raw files unless derived artifacts exist, are non-empty, and verifiably cover them."""
     log = log or (lambda _m: None)
     nd = Path(nd)
+    inv_ed = nd.parent.parent / "entities" if nd.parent.name == "network" else None
+    lock = _InvCompactLock(_lock_path_for(inv_ed)) if (inv_ed is not None and inv_ed.is_dir()) else None
+    if lock is not None:
+        if not lock.acquire():
+            before = _dir_size(nd)
+            return {
+                "converted": False, "removed_files": [], "bytes_before": before, "bytes_after": before,
+                "reclaimed_bytes": 0, "aborted": True, "failed": True, "busy": True,
+                "skipped": "compaction already running on this investigation",
+            }
+    try:
+        if inv_ed is not None and inv_ed.is_dir():
+            rec_pending, rec_reason = _recovery_status(inv_ed)
+            if rec_pending:
+                before = _dir_size(nd)
+                return {
+                    "converted": False, "removed_files": [], "bytes_before": before, "bytes_after": before,
+                    "reclaimed_bytes": 0, "aborted": True, "failed": True, "recovery_pending": True,
+                    "skipped": rec_reason,
+                }
+        return _compact_network_run_locked(nd, log=log)
+    finally:
+        if lock is not None:
+            lock.release()
+
+
+def _compact_network_run_locked(nd: Path, log=None) -> dict:
+    log = log or (lambda _m: None)
+    nd = Path(nd)
     before = _dir_size(nd)
     converted = False
     removed = []
@@ -958,6 +1107,27 @@ def compact_network_run(nd: Path, log=None) -> dict:
 def compact_legacy_entity_parts(ed: Path, log=None) -> dict:
     """Ingest any remaining pre-4.3 entity part files into mapper.db, verify window 0 committed,
     then delete the raw part files while keeping manifest.json and node.json."""
+    log = log or (lambda _m: None)
+    ed = Path(ed)
+    if not ed.is_dir():
+        return {"ingested": 0, "removed_files": 0, "reclaimed_bytes": 0}
+    lock = _InvCompactLock(_lock_path_for(ed))
+    if not lock.acquire():
+        return {"ingested": 0, "removed_files": 0, "reclaimed_bytes": 0,
+                "aborted": True, "failed": True, "busy": True,
+                "reason": "compaction already running on this investigation"}
+    try:
+        rec_pending, rec_reason = _recovery_status(ed)
+        if rec_pending:
+            return {"ingested": 0, "removed_files": 0, "reclaimed_bytes": 0,
+                    "aborted": True, "failed": True, "recovery_pending": True,
+                    "reason": rec_reason}
+        return _compact_legacy_entity_parts_locked(ed, log=log)
+    finally:
+        lock.release()
+
+
+def _compact_legacy_entity_parts_locked(ed: Path, log=None) -> dict:
     log = log or (lambda _m: None)
     ed = Path(ed)
     from voyager import mapper_store as ms
@@ -1377,13 +1547,30 @@ def _report_parity_digest(ed: Path) -> tuple[str, list] | None:
 
 def _backup_sqlite(src_con: sqlite3.Connection, dst_path: Path) -> bool:
     """Create a read-only safety snapshot of mapper.db using SQLite's online backup API.
+    Never overwrites or unlinks an existing `dst_path`: creates a unique temp file exclusively
+    (`O_CREAT | O_EXCL`) and publishes to `dst_path` with a no-replace hard link (`os.link`).
     When `src_con` already holds BEGIN IMMEDIATE (no writes yet), backs up through a separate
     read-only connection to avoid self-deadlocking SQLite's backup API while keeping writers locked out.
     For manual owner-initiated inspection/restore only; NEVER auto-restored over live data."""
-    dst_path.unlink(missing_ok=True)
-    bcon = sqlite3.connect(str(dst_path), timeout=15)
+    dst_path = Path(dst_path)
+    if dst_path.exists():
+        return False
+    tmp_path = dst_path.parent / f".{dst_path.name}.{os.getpid()}.{threading.get_ident()}.{time.time_ns()}.tmp"
+    fd = None
+    try:
+        fd = os.open(str(tmp_path), os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+    except OSError:
+        return False
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    bcon = None
     rcon = None
     try:
+        bcon = sqlite3.connect(str(tmp_path), timeout=15)
         if src_con.in_transaction:
             row = src_con.execute("PRAGMA database_list").fetchone()
             src_file = Path(row[2]) if row and row[2] else None
@@ -1395,56 +1582,100 @@ def _backup_sqlite(src_con: sqlite3.Connection, dst_path: Path) -> bool:
         else:
             src_con.backup(bcon)
         chk = bcon.execute("PRAGMA quick_check").fetchone()
-        return bool(chk and str(chk[0]).lower() == "ok")
+        if not chk or str(chk[0]).lower() != "ok":
+            return False
+        bcon.close()
+        bcon = None
+        if rcon is not None:
+            rcon.close()
+            rcon = None
+        # Atomic no-replace publish: raises FileExistsError if dst_path already exists.
+        try:
+            os.link(str(tmp_path), str(dst_path))
+        except FileExistsError:
+            return False
+        except OSError:
+            if dst_path.exists():
+                return False
+            os.rename(str(tmp_path), str(dst_path))
+            return True
+        return True
     except sqlite3.Error:
-        dst_path.unlink(missing_ok=True)
         return False
     finally:
         if rcon is not None:
             rcon.close()
-        bcon.close()
+        if bcon is not None:
+            bcon.close()
+        tmp_path.unlink(missing_ok=True)
 
 
 def compact_mapper_db(ed: Path, *, pre_swap_check=None, swap_lock=None, log=None) -> dict:
     """Compact entities/mapper.db safely in place using SQLite's own ACID transactions:
-    - Requires enough disk space and a verified read-only `mapper.backup.db` safety copy BEFORE pruning
-      (no space for backup means do not prune; never auto-restored over live database files).
+    - Holds the per-investigation exclusive OS lock (`entities/compact.lock`, released automatically
+      if the process dies); overlapping callers get an immediate `busy` refusal with no stealing.
+    - Refuses compaction if `mapper.backup.db` already exists (even when `mapper.db` is absent).
+    - Requires enough disk space and an exclusively created `mapper.backup.db` safety copy BEFORE pruning
+      (no space for backup means do not prune; never overwrites an existing copy; never auto-restored).
     - Recomputes `_anomalous_context` INSIDE `BEGIN IMMEDIATE` so no concurrent writer can slip a new
       anomalous hit between context analysis and pruning.
     - Verifies table invariants AND exact protected proof parity (kind_ex examples + auth_block raw)
       inside the transaction before `COMMIT` (SQLite `ROLLBACK` on any mismatch).
     - Keeps `mapper.backup.db` unless post-VACUUM `PRAGMA quick_check`, protected proof parity, AND
-      end-to-end report + Credentials found parity all pass cleanly with zero uncertainty."""
+      end-to-end report + Credentials found parity all pass cleanly; only the call that created a copy
+      may ever remove it."""
     log = log or (lambda _m: None)
     ed = Path(ed)
     db_path = ed / "mapper.db"
     backup_path = ed / "mapper.backup.db"
     reason_path = ed / "mapper.backup.reason.txt"
-    if not db_path.is_file():
+    if not ed.is_dir():
         return {"bytes_before": 0, "bytes_after": 0, "reclaimed_bytes": 0,
-                "vacuumed": False, "aborted": False, "failed": False, "rolled_back": False,
-                "backup_removed": False, "recovery_pending": backup_path.is_file(), "reason": ""}
+                "vacuumed": False, "aborted": False, "failed": False, "busy": False,
+                "rolled_back": False, "backup_removed": False, "recovery_pending": False, "reason": ""}
 
-    # Never overwrite or unlink a retained recovery backup from an earlier parity failure or interruption.
-    rec_pending, rec_reason = _recovery_status(ed)
-    if rec_pending:
-        before = _dir_size(db_path) + _dir_size(Path(str(db_path) + "-wal"))
-        log(f"Refusing mapper.db compaction: {rec_reason}")
+    lock = _InvCompactLock(_lock_path_for(ed))
+    if not lock.acquire():
+        before = _dir_size(db_path) + _dir_size(Path(str(db_path) + "-wal")) if db_path.is_file() else 0
+        msg = "compaction already running on this investigation"
+        log(f"Skipping mapper.db compaction: {msg}")
         return {
-            "bytes_before": before,
-            "bytes_after": before,
-            "reclaimed_bytes": 0,
-            "kind_ex_dropped": 0,
-            "auth_raw_stripped": 0,
-            "vacuumed": False,
-            "aborted": True,
-            "failed": True,
-            "rolled_back": False,
-            "backup_removed": False,
-            "recovery_pending": True,
-            "reason": rec_reason,
+            "bytes_before": before, "bytes_after": before, "reclaimed_bytes": 0,
+            "kind_ex_dropped": 0, "auth_raw_stripped": 0,
+            "vacuumed": False, "aborted": True, "failed": True, "busy": True,
+            "rolled_back": False, "backup_removed": False,
+            "recovery_pending": backup_path.is_file(), "reason": msg,
         }
+    try:
+        # Under the lock: check for an outstanding recovery copy even when mapper.db is absent.
+        rec_pending, rec_reason = _recovery_status(ed)
+        if rec_pending:
+            before = _dir_size(db_path) + _dir_size(Path(str(db_path) + "-wal")) if db_path.is_file() else 0
+            log(f"Refusing mapper.db compaction: {rec_reason}")
+            return {
+                "bytes_before": before, "bytes_after": before, "reclaimed_bytes": 0,
+                "kind_ex_dropped": 0, "auth_raw_stripped": 0,
+                "vacuumed": False, "aborted": True, "failed": True, "busy": False,
+                "rolled_back": False, "backup_removed": False,
+                "recovery_pending": True, "reason": rec_reason,
+            }
+        if not db_path.is_file():
+            return {"bytes_before": 0, "bytes_after": 0, "reclaimed_bytes": 0,
+                    "vacuumed": False, "aborted": False, "failed": False, "busy": False,
+                    "rolled_back": False, "backup_removed": False, "recovery_pending": False, "reason": ""}
+        return _compact_mapper_db_locked(
+            ed, db_path, backup_path, reason_path,
+            pre_swap_check=pre_swap_check, swap_lock=swap_lock, log=log,
+        )
+    finally:
+        lock.release()
 
+
+def _compact_mapper_db_locked(
+    ed: Path, db_path: Path, backup_path: Path, reason_path: Path, *,
+    pre_swap_check=None, swap_lock=None, log=None,
+) -> dict:
+    log = log or (lambda _m: None)
     before = _dir_size(db_path) + _dir_size(Path(str(db_path) + "-wal"))
     con = sqlite3.connect(str(db_path), isolation_level=None, timeout=BUSY_TIMEOUT_S)
     aborted = False
@@ -1478,47 +1709,56 @@ def compact_mapper_db(ed: Path, *, pre_swap_check=None, swap_lock=None, log=None
 
         if not aborted:
             # 2. Single BEGIN IMMEDIATE transaction serializes with all other writers cleanly;
-            #    take mandatory safety backup, pre-prune parity digest, AND _anomalous_context INSIDE the write lock.
+            #    re-check recovery status, compute _anomalous_context, take exclusive safety backup,
+            #    and compute pre-prune parity digest INSIDE the write lock.
             try:
                 con.execute("BEGIN IMMEDIATE")
-                tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-                anom_hours, anom_windows, anom_ok = _anomalous_context(ed, con, tables)
-                if not anom_ok:
+                rec_now, rec_now_reason = _recovery_status(ed)
+                if rec_now:
                     con.execute("ROLLBACK")
-                    reason = "anomaly analysis unavailable (fail-closed protection)"
+                    reason = rec_now_reason
                     aborted = True
                     failed = True
-                    log(f"Skipping mapper.db pruning: {reason}")
+                    log(f"Refusing mapper.db compaction: {reason}")
                 else:
-                    if before > 0:
-                        made_backup = _backup_sqlite(con, backup_path)
-                        if not made_backup:
-                            con.execute("ROLLBACK")
-                            reason = "failed to create mandatory safety backup"
-                            log(f"Skipping mapper.db pruning: {reason}")
-                            aborted = True
-                            failed = True
-                    if not aborted:
-                        parity_before = _report_parity_digest(ed)
-                        inv_before = _invariant_counts(con, tables)
-                        proof_before = _protected_proof_snapshot(con, tables, anom_hours, anom_windows)
-                        kind_ex_dropped = _compact_kind_ex(con, tables, anom_hours, anom_windows)
-                        auth_raw_stripped = _compact_auth_blocks(con, tables, anom_hours)
-                        _mapper_meta_set(con, "compacted_version", str(COMPACT_VERSION))
-                        _mapper_meta_set(con, "compacted_at", str(time.time()))
-                        inv_after = _invariant_counts(con, tables)
-                        proof_ok, proof_err = _verify_protected_proof(con, tables, proof_before)
-                        if inv_after != inv_before or not proof_ok:
-                            con.execute("ROLLBACK")
-                            kind_ex_dropped = 0
-                            auth_raw_stripped = 0
-                            aborted = True
-                            failed = True
-                            rolled_back = True
-                            reason = proof_err or f"invariant mismatch (before={inv_before}, after={inv_after})"
-                            log(f"Aborted mapper.db prune via SQLite ROLLBACK: {reason}")
-                        else:
-                            con.execute("COMMIT")
+                    tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                    anom_hours, anom_windows, anom_ok = _anomalous_context(ed, con, tables)
+                    if not anom_ok:
+                        con.execute("ROLLBACK")
+                        reason = "anomaly analysis unavailable (fail-closed protection)"
+                        aborted = True
+                        failed = True
+                        log(f"Skipping mapper.db pruning: {reason}")
+                    else:
+                        if before > 0:
+                            made_backup = _backup_sqlite(con, backup_path)
+                            if not made_backup:
+                                con.execute("ROLLBACK")
+                                reason = "failed to create mandatory safety backup"
+                                log(f"Skipping mapper.db pruning: {reason}")
+                                aborted = True
+                                failed = True
+                        if not aborted:
+                            parity_before = _report_parity_digest(ed)
+                            inv_before = _invariant_counts(con, tables)
+                            proof_before = _protected_proof_snapshot(con, tables, anom_hours, anom_windows)
+                            kind_ex_dropped = _compact_kind_ex(con, tables, anom_hours, anom_windows)
+                            auth_raw_stripped = _compact_auth_blocks(con, tables, anom_hours)
+                            _mapper_meta_set(con, "compacted_version", str(COMPACT_VERSION))
+                            _mapper_meta_set(con, "compacted_at", str(time.time()))
+                            inv_after = _invariant_counts(con, tables)
+                            proof_ok, proof_err = _verify_protected_proof(con, tables, proof_before)
+                            if inv_after != inv_before or not proof_ok:
+                                con.execute("ROLLBACK")
+                                kind_ex_dropped = 0
+                                auth_raw_stripped = 0
+                                aborted = True
+                                failed = True
+                                rolled_back = True
+                                reason = proof_err or f"invariant mismatch (before={inv_before}, after={inv_after})"
+                                log(f"Aborted mapper.db prune via SQLite ROLLBACK: {reason}")
+                            else:
+                                con.execute("COMMIT")
             except BaseException as exc:
                 if con.in_transaction:
                     try:
@@ -1558,6 +1798,7 @@ def compact_mapper_db(ed: Path, *, pre_swap_check=None, swap_lock=None, log=None
                 parity_after = _report_parity_digest(ed) if (qc_ok and post_proof_ok and not aborted) else None
                 parity_ok = bool(parity_before is not None and parity_after is not None and parity_after == parity_before)
                 if made_backup and qc_ok and post_proof_ok and parity_ok and not aborted:
+                    # Strictly only the call that created backup_path may remove it.
                     backup_path.unlink(missing_ok=True)
                     reason_path.unlink(missing_ok=True)
                     backup_removed = True
@@ -1607,6 +1848,7 @@ def compact_mapper_db(ed: Path, *, pre_swap_check=None, swap_lock=None, log=None
         "vacuumed": vacuumed,
         "aborted": aborted,
         "failed": failed,
+        "busy": False,
         "rolled_back": rolled_back,
         "backup_removed": backup_removed,
         "recovery_pending": backup_path.is_file(),
@@ -1615,44 +1857,91 @@ def compact_mapper_db(ed: Path, *, pre_swap_check=None, swap_lock=None, log=None
 
 
 def compact_investigation(inv_dir, *, busy_runs=None, pre_swap_check=None, swap_lock=None, log=None) -> dict:
-    """Run all three proof-preserving compaction passes on one investigation."""
+    """Run all three proof-preserving compaction passes on one investigation.
+    Acquires the per-investigation exclusive OS lock (`entities/compact.lock`) FIRST and refuses
+    the ENTIRE investigation (before network, legacy-part, or mapper passes) if another compactor
+    holds the lock or if an outstanding `mapper.backup.db` recovery copy exists (even when
+    `mapper.db` is absent)."""
     log = log or (lambda _m: None)
     inv = Path(inv_dir)
+    ed = inv / "entities"
     busy = set(busy_runs or ())
     before = _dir_size(inv)
 
-    net_results = []
-    nd_root = inv / "network"
-    if nd_root.is_dir():
-        for d in sorted(p for p in nd_root.iterdir() if p.is_dir()):
-            if d.name in busy:
-                continue
-            if _legacy_net_bytes(d) > 0:
-                net_results.append({"run": d.name, **compact_network_run(d, log=log)})
+    lock = _InvCompactLock(_lock_path_for(ed))
+    if not lock.acquire():
+        msg = "compaction already running on this investigation"
+        log(f"Skipping compaction of {inv.name}: {msg}")
+        return {
+            "slug": inv.name,
+            "bytes_before": before,
+            "bytes_after": before,
+            "reclaimed_bytes": 0,
+            "failed": True,
+            "aborted": True,
+            "busy": True,
+            "recovery_pending": (ed / "mapper.backup.db").is_file(),
+            "reason": msg,
+            "network": [],
+            "legacy_parts": {"ingested": 0, "removed_files": 0, "reclaimed_bytes": 0},
+            "mapper": {"reclaimed_bytes": 0, "vacuumed": False, "aborted": True, "failed": True,
+                       "busy": True, "recovery_pending": (ed / "mapper.backup.db").is_file(), "reason": msg},
+        }
+    try:
+        # Guard the WHOLE investigation before any pass runs (even if mapper.db is absent).
+        rec_pending, rec_reason = _recovery_status(ed)
+        if rec_pending:
+            log(f"Refusing compaction of {inv.name}: {rec_reason}")
+            return {
+                "slug": inv.name,
+                "bytes_before": before,
+                "bytes_after": before,
+                "reclaimed_bytes": 0,
+                "failed": True,
+                "aborted": True,
+                "busy": False,
+                "recovery_pending": True,
+                "reason": rec_reason,
+                "network": [],
+                "legacy_parts": {"ingested": 0, "removed_files": 0, "reclaimed_bytes": 0},
+                "mapper": {"reclaimed_bytes": 0, "vacuumed": False, "aborted": True, "failed": True,
+                           "busy": False, "recovery_pending": True, "reason": rec_reason},
+            }
 
-    ed = inv / "entities"
-    parts_res = compact_legacy_entity_parts(ed, log=log) if ed.is_dir() else {"reclaimed_bytes": 0}
-    mapper_res = (
-        compact_mapper_db(ed, pre_swap_check=pre_swap_check, swap_lock=swap_lock, log=log)
-        if (ed / "mapper.db").is_file()
-        else {"reclaimed_bytes": 0, "vacuumed": False, "aborted": False, "failed": False,
-              "recovery_pending": (ed / "mapper.backup.db").is_file(), "reason": ""}
-    )
+        net_results = []
+        nd_root = inv / "network"
+        if nd_root.is_dir():
+            for d in sorted(p for p in nd_root.iterdir() if p.is_dir()):
+                if d.name in busy:
+                    continue
+                if _legacy_net_bytes(d) > 0:
+                    net_results.append({"run": d.name, **compact_network_run(d, log=log)})
 
-    after = _dir_size(inv)
-    return {
-        "slug": inv.name,
-        "bytes_before": before,
-        "bytes_after": after,
-        "reclaimed_bytes": max(0, before - after),
-        "failed": bool(mapper_res.get("failed")),
-        "aborted": bool(mapper_res.get("aborted")),
-        "recovery_pending": bool(mapper_res.get("recovery_pending")),
-        "reason": str(mapper_res.get("reason") or ""),
-        "network": net_results,
-        "legacy_parts": parts_res,
-        "mapper": mapper_res,
-    }
+        parts_res = compact_legacy_entity_parts(ed, log=log) if ed.is_dir() else {"ingested": 0, "removed_files": 0, "reclaimed_bytes": 0}
+        mapper_res = (
+            compact_mapper_db(ed, pre_swap_check=pre_swap_check, swap_lock=swap_lock, log=log)
+            if (ed / "mapper.db").is_file()
+            else {"reclaimed_bytes": 0, "vacuumed": False, "aborted": False, "failed": False, "busy": False,
+                  "recovery_pending": (ed / "mapper.backup.db").is_file(), "reason": ""}
+        )
+
+        after = _dir_size(inv)
+        return {
+            "slug": inv.name,
+            "bytes_before": before,
+            "bytes_after": after,
+            "reclaimed_bytes": max(0, before - after),
+            "failed": bool(mapper_res.get("failed")),
+            "aborted": bool(mapper_res.get("aborted")),
+            "busy": bool(mapper_res.get("busy")),
+            "recovery_pending": bool(mapper_res.get("recovery_pending")),
+            "reason": str(mapper_res.get("reason") or ""),
+            "network": net_results,
+            "legacy_parts": parts_res,
+            "mapper": mapper_res,
+        }
+    finally:
+        lock.release()
 
 
 def main(argv=None) -> int:

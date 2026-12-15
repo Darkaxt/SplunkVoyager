@@ -1582,6 +1582,163 @@ class StorageCompactTest(unittest.TestCase):
         self.assertTrue((nd / "export" / "extra-unlisted.jsonl").is_file(), "unlisted export part was deleted!")
         self.assertTrue((nd / "export" / "part-0001.jsonl").is_file(), "changed export part was deleted!")
 
+    def test_overlapping_compaction_calls_preserve_first_backup_and_block_second(self):
+        """Two overlapping compaction calls (same process threads AND second OS process) must never
+        let the second call clobber the first call's backup: the second returns busy/blocked immediately
+        and the first call's backup survives byte-for-byte."""
+        import subprocess
+        import threading
+        from voyager import mapper_store as ms
+        from voyager.analyzers.auth import store as auth_store
+
+        inv = self.root / "case-overlap"
+        ed = inv / "entities"
+        run = "seeds/01_alice/raw/app__log"
+        (ed / run).mkdir(parents=True)
+        (ed / run / "node.json").write_text('{"index": "app", "sourcetype": "app:log"}', encoding="utf-8")
+        db = ed / "mapper.db"
+        con = sqlite3.connect(str(db))
+        try:
+            con.executescript(ms.SCHEMA + auth_store.SCHEMA + ANOM_SCHEMA)
+            base_hr = (1765000800 // 3600) * 3600
+            for i in range(40):
+                hr = base_hr + i * 3600
+                raw = f"2026-12-10 00:00:00 heartbeat ok seq={i} " + ("x" * 150)
+                h = hashlib.sha1(raw.encode()).digest()
+                con.execute("INSERT INTO sample_ev (h, t, raw) VALUES (?,?,?)", (h, hr + 1, raw))
+                ev_id = con.execute("SELECT id FROM sample_ev WHERE h = ?", (h,)).fetchone()[0]
+                if i == 0:
+                    con.execute("INSERT INTO kind VALUES (?,?,?,?,?,?,?)", (run, "", "sig-ov", 40, hr, hr + 40 * 3600, ev_id))
+                con.execute("INSERT INTO kind_ex VALUES (?,?,?,?,?)", (run, "", "sig-ov", hr, ev_id))
+            con.commit()
+        finally:
+            con.close()
+
+        call1_ready = threading.Event()
+        allow_call1_finish = threading.Event()
+        first_sha_holder = []
+        res1_holder = []
+        real_vac = sc._vacuum_in_place
+
+        def _paused_vac(db_path, conn, **kw):
+            bkp = ed / "mapper.backup.db"
+            if bkp.is_file():
+                first_sha_holder.append(hashlib.sha256(bkp.read_bytes()).hexdigest())
+            call1_ready.set()
+            allow_call1_finish.wait(timeout=15)
+            return real_vac(db_path, conn, **kw)
+
+        def _run_call1():
+            with mock.patch.object(sc, "_vacuum_in_place", side_effect=_paused_vac), \
+                    mock.patch.object(sc, "_report_parity_digest", side_effect=[("sha-a", []), ("sha-b-diff", [])]):
+                res1_holder.append(sc.compact_mapper_db(ed))
+
+        t1 = threading.Thread(target=_run_call1)
+        t1.start()
+        self.assertTrue(call1_ready.wait(timeout=10), "call 1 did not reach barrier")
+        self.assertEqual(len(first_sha_holder), 1, "call 1 did not create mapper.backup.db before VACUUM")
+        sha_first = first_sha_holder[0]
+
+        try:
+            # Overlapping call 2a (in-process thread via direct compact_mapper_db) -> busy/blocked immediately
+            res2 = sc.compact_mapper_db(ed)
+            self.assertTrue(res2["aborted"], "overlapping compact_mapper_db must abort")
+            self.assertTrue(res2.get("failed"), "overlapping compact_mapper_db must report failed=True")
+            self.assertTrue(res2.get("busy"), "overlapping compact_mapper_db must report busy=True")
+            self.assertEqual(hashlib.sha256((ed / "mapper.backup.db").read_bytes()).hexdigest(), sha_first,
+                             "overlapping in-process call altered call 1's backup!")
+
+            # Overlapping call 2b (separate OS process via CLI) -> busy/blocked immediately via OS file lock
+            proc = subprocess.run(
+                [sys.executable, "-m", "voyager.storage_compact", "compact", str(inv)],
+                capture_output=True, text=True, timeout=15,
+            )
+            self.assertNotEqual(proc.returncode, 0, "overlapping CLI process must exit non-zero when lock is held")
+            cli_res = json.loads(proc.stdout)
+            self.assertTrue(cli_res.get("aborted"))
+            self.assertTrue(cli_res.get("failed"))
+            self.assertTrue(cli_res.get("busy"), f"expected busy=True from OS lock, got: {cli_res}")
+            self.assertEqual(hashlib.sha256((ed / "mapper.backup.db").read_bytes()).hexdigest(), sha_first,
+                             "overlapping OS process altered call 1's backup!")
+        finally:
+            allow_call1_finish.set()
+            t1.join(timeout=15)
+
+        self.assertEqual(len(res1_holder), 1)
+        self.assertTrue(res1_holder[0]["aborted"])
+        self.assertTrue(res1_holder[0]["failed"])
+        self.assertTrue((ed / "mapper.backup.db").is_file())
+        self.assertEqual(hashlib.sha256((ed / "mapper.backup.db").read_bytes()).hexdigest(), sha_first,
+                         "first call's backup did not survive byte-for-byte!")
+
+        # Direct _backup_sqlite must ALSO refuse to clobber an existing backup file
+        con_ro = sqlite3.connect(str(db))
+        try:
+            self.assertFalse(sc._backup_sqlite(con_ro, ed / "mapper.backup.db"),
+                             "_backup_sqlite must refuse to clobber an existing backup file!")
+        finally:
+            con_ro.close()
+        self.assertEqual(hashlib.sha256((ed / "mapper.backup.db").read_bytes()).hexdigest(), sha_first)
+
+    def test_blocked_retry_on_mixed_investigation_preserves_entire_tree(self):
+        """A blocked retry when mapper.backup.db exists MUST refuse the WHOLE investigation before
+        network or legacy-part compaction runs (both when mapper.db exists AND when mapper.db is absent),
+        leaving every single file in the investigation tree byte-for-byte unchanged."""
+        from voyager import mapper_store as ms
+
+        def _tree_hashes(root: Path) -> dict[str, str]:
+            out = {}
+            for p in sorted(root.rglob("*")):
+                if p.is_file() and p.name != "compact.lock":
+                    out[p.relative_to(root).as_posix()] = hashlib.sha256(p.read_bytes()).hexdigest()
+            return out
+
+        for case_name, include_mapper_db in (("case-mixed-with-db", True), ("case-mixed-no-db", False)):
+            inv = self.root / case_name
+            ed = inv / "entities"
+            nd = inv / "network" / "net-01"
+            raw_dir = ed / "seeds" / "01_alice" / "raw" / "app__log"
+            nd.mkdir(parents=True)
+            raw_dir.mkdir(parents=True)
+
+            # 1. Verified network run that WOULD delete requests.jsonl if network pass ran
+            req_bytes = b'{"site":"app.example.test","uri_path":"/login","count":5}\n' * 10
+            req_sha = hashlib.sha256(req_bytes).hexdigest()
+            (nd / "requests.jsonl").write_bytes(req_bytes)
+            _make_valid_net_derived(nd, source_sha256=req_sha)
+
+            # 2. Legacy entity part file that WOULD be ingested & deleted if legacy pass ran
+            (raw_dir / "node.json").write_text('{"index": "app", "sourcetype": "app:log"}', encoding="utf-8")
+            (raw_dir / "manifest.json").write_text(json.dumps({
+                "version": 1, "windows": [{"n": 1, "state": "done", "records": 2}],
+            }), encoding="utf-8")
+            (raw_dir / "part-0001.jsonl").write_text(
+                '{"_time":"1765000800","_raw":"2026-12-10 00:00:00 ok user=alice"}\n'
+                '{"_time":"1765000801","_raw":"2026-12-10 00:00:01 ok user=bob"}\n',
+                encoding="utf-8",
+            )
+            if include_mapper_db:
+                ms.ingest_legacy(ed)
+                self.assertTrue((ed / "mapper.db").is_file())
+
+            # 3. Retained recovery backup copy
+            (ed / "mapper.backup.db").write_bytes(b"SQLite retained recovery snapshot payload")
+            (ed / "mapper.backup.reason.txt").write_text("report/credentials parity mismatch", encoding="utf-8")
+
+            before_tree = _tree_hashes(inv)
+            res = sc.compact_investigation(inv)
+            after_tree = _tree_hashes(inv)
+
+            self.assertTrue(res["aborted"], f"{case_name}: must abort whole investigation")
+            self.assertTrue(res["failed"], f"{case_name}: must report failed=True")
+            self.assertTrue(res["recovery_pending"], f"{case_name}: must report recovery_pending=True")
+            self.assertIn("recovery copy", str(res.get("reason") or "").lower())
+            self.assertEqual(res.get("network"), [], f"{case_name}: network pass must not run while blocked")
+            self.assertEqual((res.get("legacy_parts") or {}).get("removed_files", 0), 0,
+                             f"{case_name}: legacy parts pass must not run while blocked")
+            self.assertEqual(after_tree, before_tree,
+                             f"{case_name}: blocked retry mutated files in the investigation tree!")
+
 
 if __name__ == "__main__":
     unittest.main()
