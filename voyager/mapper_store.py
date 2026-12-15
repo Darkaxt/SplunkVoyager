@@ -393,10 +393,6 @@ class RawSink(_Sink):
         self.name = Path(folder).name
         self.tags = pull_tags(cdir, folder, meta, case) if meta else {}
         self.alone = list(self.tags) == [""]
-        parts = self.run.split("/")
-        grp = (case.get("groups") or {}).get(parts[1]) if len(parts) == 4 and parts[0] == "groups" else None
-        # a value searched again (pivot_graph recreate): the events the group it left kept become this pull's
-        self.replaces = tuple(r.rstrip("/") + "/" for r in ((grp or {}).get("replaces") or []))
         values = [s["value"] for s in case.get("seeds", []) if isinstance(s, dict) and s.get("value")]
         self.key = {v: pg.ent_key_for_seed(v) for v in values}
         self.terms = {v: [(lbl, var.lower()) for lbl, var in pg.variants(v)] for v in values}
@@ -561,8 +557,7 @@ class RawSink(_Sink):
                 if ov == v or not any(var in low for _, var in oterms):
                     continue
                 a, c = sorted((sk, self.key[ov]))
-                if self.con.execute("INSERT OR IGNORE INTO co_seen VALUES (?,?,?,?)", (a, c, h, self.run)).rowcount != 1 \
-                        and not self._take("co_seen", "a = ? AND b = ? AND h = ?", (a, c, h)):
+                if self.con.execute("INSERT OR IGNORE INTO co_seen VALUES (?,?,?,?)", (a, c, h, self.run)).rowcount != 1:
                     continue
                 x = self.co.get((a, c, tg))
                 if x is None:
@@ -575,8 +570,7 @@ class RawSink(_Sink):
                     cl.append((h, t))
                     self.texts[h] = (t, raw)
             if self.con.execute("INSERT OR IGNORE INTO seen VALUES (?,?,?,?)",
-                                (self.idx, self.st, h, self.run)).rowcount != 1 \
-                    and not self._take("seen", "idx = ? AND st = ? AND h = ?", (self.idx, self.st, h)):
+                                (self.idx, self.st, h, self.run)).rowcount != 1:
                 continue                         # pulled before (another value, another pull): counted there
             p[4] += 1
             sig = _kinds.template(raw, None, self.kpat)                   # Z2: the event's kind
@@ -612,16 +606,6 @@ class RawSink(_Sink):
                 if len(cl) < SAMPLES and h not in cl:
                     cl.append(h)
                     self.texts[h] = (t, raw)
-
-    def _take(self, table, where, args):
-        """An event the group this value left kept: this pull owns it from now on (and counts it)."""
-        if not self.replaces:
-            return False
-        row = self.con.execute(f"SELECT run FROM {table} WHERE {where}", args).fetchone()
-        if not row or not row[0].startswith(self.replaces):
-            return False
-        self.con.execute(f"UPDATE {table} SET run = ? WHERE {where}", (self.run, *args))
-        return True
 
     def _ev(self, h):
         t, raw = self.texts[h]
@@ -760,12 +744,17 @@ def raw_sink(cdir, folder, meta, case=None):
 DROP_BATCH = 2000               # rows deleted per transaction: the log stays small however large the search was
 DROP_BYTES = 1 << 20            # examples (sample_ev) removed per transaction, by size
 _DROP_HOOK = None               # tests: called with the database path after every committed batch
+CHECKPOINT_WAIT_MS = 30000      # how long emptying the log waits for readers before the drop stops
+
+
+class DropBusy(RuntimeError):
+    """A reader kept the log from being emptied: the drop stopped where it was, and is finished when run again."""
 # examples (sample_ev ids) the dropped rows pointed to: kept in the database, so a stopped drop finishes them
 _SAMPLE_REFS = (("ent_sample", "ev"), ("co_sample", "ev"), ("kind", "ev"), ("kind_ex", "ev"))
 
 
 def _drop_tables(con):
-    """(table, key columns, has tag) for every table holding rows per run."""
+    """(table, key columns) for every table holding rows per run."""
     from voyager.analyzers.anomalies import TABLES as an_tables
     from voyager.analyzers.auth.store import TABLES as auth_tables
     out = []
@@ -777,25 +766,32 @@ def _drop_tables(con):
         rowid = not con.execute("SELECT 1 FROM sqlite_master WHERE name = ? AND sql LIKE '%WITHOUT ROWID%'",
                                 (t,)).fetchone()
         key = ["rowid"] if rowid else [r[1] for r in sorted((r for r in info if r[5]), key=lambda r: r[5])]
-        out.append((t, key, "tag" in cols))
+        out.append((t, key))
     return out
 
 
 def _batches(con, db):
-    """Commit, let tests look at the log, and empty it so the next batch starts from nothing."""
+    """Commit, let tests look at the log, and empty it so the next batch starts from nothing. When a reader keeps
+    it from being emptied, stop (DropBusy) rather than let the log grow batch after batch; what was committed stays
+    removed and the next run goes on from there."""
     con.execute("COMMIT")
     if _DROP_HOOK:
         _DROP_HOOK(db)
+    con.execute(f"PRAGMA busy_timeout={int(CHECKPOINT_WAIT_MS)}")
     try:
-        con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-    except sqlite3.OperationalError:
-        pass
+        busy, log, _ = con.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+    except sqlite3.OperationalError as e:
+        raise DropBusy(f"the database log could not be emptied ({e}); run the removal again") from e
+    finally:
+        con.execute("PRAGMA busy_timeout=300000")
+    if busy or log > 0:                     # TRUNCATE leaves an empty log (-1: not in WAL mode)
+        raise DropBusy("another program is reading the database, so its log could not be emptied; the removal "
+                       "stopped and goes on when run again")
 
 
-def drop(cdir, prefix, batch=None, tag=None):
+def drop(cdir, prefix, batch=None):
     """Forget what the runs at or under `prefix` (a folder relative to the case) kept: called when that folder is
-    removed (pulled again, new range, value removed, search discarded). With `tag`, only that value's share of a
-    search made for several values goes (pivot_graph recreate); the rows of the others stay.
+    removed (pulled again, new range, value removed, search discarded).
 
     Rows go in small committed batches (DROP_BATCH), so throwing a large search away never needs a log the size
     of the search; a drop stopped half way is finished by the next one. The examples the removed rows pointed to
@@ -817,22 +813,18 @@ def drop(cdir, prefix, batch=None, tag=None):
                     "latest REAL, records INTEGER, finished TEXT, PRIMARY KEY (run, n))")
         con.execute("CREATE TABLE IF NOT EXISTS drop_cand (ev INTEGER PRIMARY KEY)")
         found = _open_analyzers(con)
-        if tag is None and con.execute("SELECT 1 FROM sqlite_master WHERE name = 'auth_seen'").fetchone():
+        if con.execute("SELECT 1 FROM sqlite_master WHERE name = 'auth_seen'").fetchone():
             from voyager.analyzers.auth.store import _rehome_auth
-            con.execute("BEGIN IMMEDIATE")              # the events another, staying run also read move to it first
-            _rehome_auth(con, pre)
-            _batches(con, p)
+            while True:                                 # the events another, staying run also read move to it first
+                con.execute("BEGIN IMMEDIATE")
+                moved = _rehome_auth(con, pre, limit=batch)
+                _batches(con, p)
+                if not moved:
+                    break
         cond = "run >= ? AND run < ? AND (run = ? OR substr(run, 1, ?) = ?)"
         cargs = [pre, pre + "0", pre, len(pre) + 1, pre + "/"]
-        for t, key, tagged in _drop_tables(con):
+        for t, key in _drop_tables(con):
             where, args = cond, list(cargs)
-            if tag is not None:
-                if tagged:
-                    where, args = where + " AND tag = ?", args + [str(tag)]
-                elif t == "s1":
-                    where, args = where + " AND col = ?", args + [f"s{tag}"]
-                else:
-                    continue                            # kept for the whole search: stays with the values that stay
             ref = dict(_SAMPLE_REFS).get(t)
             kc = ", ".join(key)
             cur = None
@@ -852,16 +844,15 @@ def drop(cdir, prefix, batch=None, tag=None):
                                 [r[:n] for r in rows])
                 cur = rows[-1][:n]
                 _batches(con, p)
-        if tag is None:
-            con.execute("BEGIN IMMEDIATE")
-            for a in found:                              # what each analyzer keeps elsewhere (normally nothing left)
-                try:
-                    a.drop(con, pre)
-                except Exception as e:
-                    con.execute("ROLLBACK")
-                    raise RuntimeError(f"analyzer {a.name}: drop failed ({type(e).__name__}: {e}); run the removal "
-                                       f"again once it is fixed") from e
-            _batches(con, p)
+        con.execute("BEGIN IMMEDIATE")
+        for a in found:                                  # what each analyzer keeps elsewhere (normally nothing left)
+            try:
+                a.drop(con, pre)
+            except Exception as e:
+                con.execute("ROLLBACK")
+                raise RuntimeError(f"analyzer {a.name}: drop failed ({type(e).__name__}: {e}); run the removal "
+                                   f"again once it is fixed") from e
+        _batches(con, p)
         _drop_samples(con, p, batch)
     finally:
         con.close()

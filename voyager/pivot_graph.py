@@ -571,10 +571,9 @@ def search_definition(args, earliest, latest):
             "gap_hours": int(getattr(args, "gap_hours", 2))}
 
 
-def _add_groups(cdir, case, sds, avoid=(), replaces=None):
+def _add_groups(cdir, case, sds, avoid=()):
     """Put seeds without a group into new groups, one per search definition (at most GROUP_MAX values each).
-    `avoid`: group ids just discarded, never reused; `replaces`: {value: folder of the group it was searched in
-    before}, so the new search takes over the events that group's pulls kept. Returns the new group ids."""
+    `avoid`: group ids just discarded, never reused. Returns the new group ids."""
     groups = case.setdefault("groups", {})
     by_def = defaultdict(list)
     for sd in sds:
@@ -591,9 +590,6 @@ def _add_groups(cdir, case, sds, avoid=(), replaces=None):
                 n_gid += 1
             g = {"values": [s["value"] for s in part], "earliest": part[0]["earliest"], "latest": part[0]["latest"],
                  "search": part[0]["search"], "added": datetime.now().isoformat(timespec="seconds")}
-            rep = sorted({(replaces or {}).get(s["value"]) for s in part} - {None})
-            if rep:
-                g["replaces"] = rep
             groups[gid] = g
             for i, sd in enumerate(part):
                 sd["group"], sd["gi"] = gid, i
@@ -601,31 +597,43 @@ def _add_groups(cdir, case, sds, avoid=(), replaces=None):
     return made
 
 
-def _job_options(cdir, value):
-    """The options of the newest workbench job that searched `value` (for searches made before definitions were
-    kept), or None."""
-    jobs = sorted(Path(cdir).resolve().parent.glob("jobs/entities-*/job.json"), reverse=True)
-    for jp in jobs:
+def _job_options(cdir, sd):
+    """(options, None) of the workbench jobs that made the search of seed `sd`, for searches made before
+    definitions were kept: "seeds" jobs naming the value after "--" over the seed's own range (a recreate job or
+    one made for another range is no record of it). (None, why) when there is none, none of them finished, or
+    they disagree on what the search was."""
+    found, finished = {}, False
+    for jp in sorted(Path(cdir).resolve().parent.glob("jobs/entities-*/job.json")):
         try:
-            steps = json.loads(jp.read_text(encoding="utf-8")).get("steps") or []
+            job = json.loads(jp.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
-        for st in steps:
+        for st in job.get("steps") or []:
             argv = [str(a) for a in (st.get("argv") or [])]
             if "voyager.pivot_graph" not in argv or "--" not in argv:
                 continue
-            cut = argv.index("--")
-            if value not in argv[cut + 1:]:
+            i = argv.index("voyager.pivot_graph") + 1
+            stop = argv.index("--")
+            if argv[i:i + 1] != ["seeds"] or sd["value"] not in argv[stop + 1:]:
                 continue
-            i = argv.index("voyager.pivot_graph") + 3            # past the command and the case folder
             ap = argparse.ArgumentParser(add_help=False, exit_on_error=False)
             _seed_options(ap)
             try:
-                ns, _ = ap.parse_known_args(["--earliest", "now", "--latest", "now"] + argv[i:cut])
+                ns, _ = ap.parse_known_args(argv[i + 2:stop])
             except (argparse.ArgumentError, SystemExit, ValueError):
-                continue
-            return ns
-    return None
+                return None, "the options it was searched with (a job that searched it can't be read)"
+            if (ns.earliest, ns.latest) != (sd.get("earliest"), sd.get("latest")):
+                continue                                           # another range: not this search
+            d = search_definition(ns, None, None)
+            found[json.dumps(d, sort_keys=True)] = ns
+            finished = finished or job.get("status") == "done"
+    if not found:
+        return None, "the options it was searched with"
+    if len(found) > 1:
+        return None, "the options it was searched with (the jobs that searched it disagree)"
+    if not finished:
+        return None, "the options it was searched with (no job that searched it finished)"
+    return next(iter(found.values())), None
 
 
 def legacy_definition(cdir, case, sd):
@@ -644,8 +652,8 @@ def legacy_definition(cdir, case, sd):
         bounds = (int(m["earliest"]), int(m["latest"]))
     except (OSError, ValueError, KeyError, TypeError):
         pass
-    ns = _job_options(cdir, sd["value"])
-    missing = ([] if bounds else ["the bounds it was searched over"]) + ([] if ns else ["the options it was searched with"])
+    ns, why = _job_options(cdir, sd)
+    missing = ([] if bounds else ["the bounds it was searched over"]) + ([why] if why else [])
     if missing:
         return None, " and ".join(missing)
     out = search_definition(ns, None, None)
@@ -653,34 +661,47 @@ def legacy_definition(cdir, case, sd):
     return out, None
 
 
+def search_bounds(cdir, case, sd):
+    """[earliest, latest] (epoch seconds) a seed's search covers, or None when that was not recorded."""
+    for o in (sd.get("search"), ((case.get("groups") or {}).get(sd.get("group") or "") or {}).get("search")):
+        if o and o.get("earliest") is not None:
+            return [o["earliest"], o["latest"]]
+    d = Path(cdir) / ("groups" if sd.get("group") else "seeds") / (sd.get("group") or sd.get("slug", "")) / "stage1"
+    try:
+        m = json.loads((d / "manifest.json").read_text(encoding="utf-8"))
+        return [int(m["earliest"]), int(m["latest"])]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def search_peers(case, sd):
+    """The other values searched in the same search as `sd` (a recreate makes them again with it)."""
+    g = sd.get("group")
+    return [s["value"] for s in case["seeds"] if g and s.get("group") == g and s is not sd]
+
+
 def _recreate_plan(cdir, case, defs):
-    """Detach the selected seeds from their searches and record what is to be discarded, in one save: a group
-    all selected goes whole; a seed searched with others that stay leaves only its own share there."""
+    """Detach the searches of the selected seeds and record what is to be discarded, in one save. A seed
+    searched with others makes their whole search again (same definition, same members): what a search kept
+    can't be split between its values, so making it again whole is the only way nothing is counted twice and
+    nothing it no longer finds stays."""
     groups = case.setdefault("groups", {})
-    by_val = {s["value"]: s for s in case["seeds"]}
-    vals = list(defs)
-    sel = [by_val[v] for v in vals]
-    drops, purges, replaces = [], [], {}
-    for gid in sorted({sd["group"] for sd in sel if sd.get("group")}):
-        members = [s for s in case["seeds"] if s.get("group") == gid]
-        chosen = [s for s in members if s["value"] in defs]
-        if len(chosen) == len(members):
-            drops.append(f"groups/{gid}")
-            groups.pop(gid, None)
-        else:
-            for s in chosen:
-                purges.append([f"groups/{gid}", str(s["gi"])])
-                replaces[s["value"]] = f"groups/{gid}"
-            if gid in groups:
-                groups[gid]["values"] = [v for v in groups[gid].get("values", []) if v not in defs]
-    for sd in sel:
-        if not sd.get("group"):
-            drops.append(f"seeds/{sd['slug']}")
-        for k in ("group", "gi", "done", "variants"):
-            sd.pop(k, None)
-        sd["search"] = defs[sd["value"]]
-    case["recreate"] = {"values": list(vals), "drops": drops, "purges": purges, "replaces": replaces,
-                        "phase": "discard", "started": datetime.now().isoformat(timespec="seconds")}
+    drops, sel = [], []
+    for v, d in defs.items():
+        sd = next(s for s in case["seeds"] if s["value"] == v)
+        if sd in sel:
+            continue
+        team = [s for s in case["seeds"] if sd.get("group") and s.get("group") == sd["group"]] or [sd]
+        team.sort(key=lambda s: s.get("gi", 0))
+        drops.append(f"groups/{sd['group']}" if sd.get("group") else f"seeds/{sd['slug']}")
+        groups.pop(sd.get("group") or "", None)
+        for s in team:
+            for k in ("group", "gi", "done", "variants"):
+                s.pop(k, None)
+            s["search"] = d
+            sel.append(s)
+    case["recreate"] = {"values": [s["value"] for s in sel], "drops": drops, "phase": "discard",
+                        "started": datetime.now().isoformat(timespec="seconds")}
     case_save(cdir, case)
 
 
@@ -692,17 +713,15 @@ def _recreate_finish(args):
         for pre in mark["drops"]:
             _sinks().drop(cdir, pre)
             shutil.rmtree(Path(cdir) / pre, ignore_errors=True)
-        for pre, tag in mark["purges"]:
-            _sinks().drop(cdir, pre, tag=tag)
         case = case_load(cdir)
         case["recreate"]["phase"] = "search"
         case_save(cdir, case)
     case = case_load(cdir)
     mark = case["recreate"]
     if mark.get("groups") is None:
-        sds = [s for s in case["seeds"] if s["value"] in mark["values"] and not s.get("group")]
+        sds = [s for v in mark["values"] for s in case["seeds"] if s["value"] == v and not s.get("group")]
         avoid = {p.split("/", 1)[1] for p in mark["drops"] if p.startswith("groups/")}
-        mark["groups"] = _add_groups(cdir, case, sds, avoid, mark.get("replaces"))
+        mark["groups"] = _add_groups(cdir, case, sds, avoid)
         case_save(cdir, case)
     failed = sum(run_group(args, gid) for gid in mark["groups"])
     if failed:
@@ -715,8 +734,9 @@ def _recreate_finish(args):
 
 def cmd_recreate(args):
     """The selected values' searches are discarded and run again with the definition each was made with (bounds,
-    filters, limits), never today's defaults. Values searched together with them that are not selected keep
-    their results. A run stopped half way is finished by the next one, with or without values."""
+    filters, limits), never today's defaults; a search made for several values is made again whole, with the same
+    values. A search whose definition was not recorded is left as it is (recreate_skipped says why). A run stopped
+    half way is finished by the next one, with or without values."""
     progress.stage("Searching the selected values again")
     case = case_load(args.case)
     from voyager import cred_seeds
@@ -739,17 +759,25 @@ def cmd_recreate(args):
     if not vals:
         return
     case = case_load(args.case)
-    defs = {}
+    defs, skipped = {}, {}
     for v in vals:
         sd = next(s for s in case["seeds"] if s["value"] == v)
         d, missing = legacy_definition(args.case, case, sd)
         if d is None:
-            print(f"  {_shown(sd)}: left as it is. {missing[0].upper() + missing[1:]} were not recorded, so it "
-                  f"cannot be searched again exactly; its results stay.")
+            skipped[v] = missing
+            print(f"  {_shown(sd)}: left as it is. {missing[0].upper() + missing[1:]} were not recorded, so its "
+                  f"search can't be made again exactly; its results stay.")
             continue
         defs[v] = d
-        print(f"  {_shown(sd)}: discarded and searched again")
+        peers = search_peers(case, sd)
+        print(f"  {_shown(sd)}: discarded and searched again"
+              + (f", with the {len(peers)} other value(s) of its search" if peers else ""))
+    if skipped:
+        case["recreate_skipped"] = skipped
+    else:
+        case.pop("recreate_skipped", None)
     if not defs:
+        case_save(args.case, case)
         return
     _recreate_plan(args.case, case, defs)
     _recreate_finish(args)

@@ -399,7 +399,11 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
                   try { await api(`${base}/parsers/refresh`, {values: chosen}); refresh(); }
                   catch (e) { notice(e.message); go.disabled = false; }
                 };
-                pvBox.append(list, go);
+                const warn = document.createElement('div');
+                warn.className = 'muted';
+                warn.textContent = 'Deletes everything the searches of the selected values found (with the other values of '
+                  + 'the same search) and runs those searches again in Splunk with their own range and settings.';
+                pvBox.append(list, warn, go);
               } catch (e) { notice(e.message); }
               finally { pvBtn.disabled = false; }
             };
@@ -505,8 +509,33 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
     async function recreate(values, btn) {
       $('#em-err').textContent = '';
       if (btn) btn.disabled = true;
-      try { await api(`${base}/parsers/refresh`, {values}); force = true; refresh(); }
+      try { await api(`${base}/parsers/refresh`, {values}); force = true; closeRecreate(); refresh(); }
       catch (err) { $('#em-err').textContent = err.message; if (btn) btn.disabled = false; }
+    }
+    // "discard and search again" says what it destroys before it does: the values of that search and its range
+    const rcRange = r => r ? r.map(t => new Date(t * 1000).toISOString().slice(0, 16).replace('T', ' ')).join(' → ') + ' UTC'
+                           : 'not recorded';
+    function closeRecreate() { const b = document.getElementById('em-rc-box'); if (b) b.remove(); }
+    function askRecreate(value) {
+      closeRecreate();
+      const info = ((last && last.entities && last.entities.recreate) || {}).searches || {};
+      const one = info[value] || {with: [], range: null};
+      const box = document.createElement('div');
+      box.id = 'em-rc-box'; box.className = 'card'; box.style.margin = '8px 0';
+      const head = document.createElement('div');
+      head.className = 'acct-sec-title';
+      head.textContent = 'Discard and search again';
+      const what = document.createElement('div');
+      what.textContent = 'This deletes everything this search found and runs it again in Splunk with its own '
+        + 'settings. Values in this search: ' + [value, ...one.with].join(', ') + '. Range: ' + rcRange(one.range) + '.';
+      const go = document.createElement('button');
+      go.type = 'button'; go.className = 'primary'; go.textContent = 'Discard and search again';
+      go.onclick = () => recreate([value], go);
+      const no = document.createElement('button');
+      no.type = 'button'; no.textContent = 'Cancel'; no.onclick = closeRecreate;
+      const acts = document.createElement('div'); acts.className = 'actions'; acts.append(go, no);
+      box.append(head, what, acts);
+      $('#em-state').after(box);
     }
     $('#em-clear').onclick = () => unmap(null, $('#em-clear'));
     const sugSelected = new Set();
@@ -527,7 +556,9 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
       const r = e.target.closest('[data-resume-inc]');
       if (r) { mapValues([], r); return; }
       const rc = e.target.closest('[data-recreate]');
-      if (rc) { recreate([rc.dataset.recreate], rc); return; }
+      if (rc) { askRecreate(rc.dataset.recreate); return; }
+      const rf = e.target.closest('[data-recreate-finish]');
+      if (rf) { recreate([], rf); return; }
       const b = e.target.closest('[data-unmap]');
       if (b) unmap([b.dataset.unmap], b);
     });
@@ -875,9 +906,15 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
       const incBar = inc.length
         ? `<div class="actions" style="margin:0 0 8px"><button class="primary" data-resume-inc="1" title="Run one combined Splunk search (with URL-encoding variants) for all incomplete entities">▶ Search ${inc.length} incomplete value${inc.length === 1 ? '' : 's'} together</button></div>`
         : '';
-      let h = e.seeds.length ? incBar + e.seeds.map(s => `<span class="pill mono" title="searched ${esc(s.earliest)} → ${esc(s.latest || 'now')} · ${esc(seedInfo(s))}${s.note ? ' · ' + esc(s.note) : ''}">${esc(s.value)}
+      const rcs = e.recreate || {};
+      const rcPend = rcs.pending
+        ? `<div class="actions" style="margin:0 0 8px"><span class="muted">Discard and search again did not finish (${esc(rcs.pending.phase)}): ${esc((rcs.pending.values || []).join(', '))}</span> <button class="primary" data-recreate-finish="1">Finish it</button></div>`
+        : '';
+      const rcSkip = Object.entries(rcs.skipped || {}).map(([v, why]) =>
+        `<div class="muted" style="margin:0 0 4px">Not searched again: ${esc(v)}. ${esc(why)} were not recorded, so its search can't be made again exactly; its results stay.</div>`).join('');
+      let h = e.seeds.length ? rcPend + rcSkip + incBar + e.seeds.map(s => `<span class="pill mono" title="searched ${esc(s.earliest)} → ${esc(s.latest || 'now')} · ${esc(seedInfo(s))}${s.note ? ' · ' + esc(s.note) : ''}">${esc(s.value)}
         <span class="muted">${esc(seedInfo(s))} · ${esc(s.earliest)} → ${esc(s.latest || 'now')}</span>
-        <button class="x" data-recreate="${esc(s.value)}" title="Discard this value's search and run it again as it was made (same range, filters and limits)">↻</button>
+        <button class="x" data-recreate="${esc(s.value)}" title="Discard and search again…">↻</button>
         <button class="x" data-unmap="${esc(s.value)}" title="Remove this value and its Splunk results">×</button></span>`).join('') : '<div class="empty">Nothing yet.</div>';
       // O3: what the page opens is the toolbar's Report and Workbook (and each run's attack map)
       for (const [id, file] of [['#inv-report', inv.report], ['#inv-workbook', inv.workbook]]) {

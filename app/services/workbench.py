@@ -350,6 +350,7 @@ def get_investigation(slug):
     stats = _seed_stats(ed, seeds)
     searching = _entity_search_running(d, jobs)
     inv["entities"] = {"seeds": [_page_seed(s, ed, stats, searching=searching) for s in seeds],
+                       "recreate": recreate_info(ed, case),
                        "suggested": suggested_entities(d, bl),
                        "analyzers": [{k: v for k, v in a.items() if k != "outputs"} for a in _analyzer_list(ed)]}
     return inv
@@ -2371,6 +2372,21 @@ def parser_refresh_preview(slug):
     }
 
 
+def recreate_info(ed, case=None):
+    """What the page shows for "discard and search again": for each value, the other values its search holds and
+    the range it covers (None when not recorded); a discard or search that did not finish; the values left as
+    they were, with why."""
+    from voyager import pivot_graph as pg
+    case = case if case is not None else (_read(Path(ed) / "case.json", {"seeds": []}) or {"seeds": []})
+    seeds = [s for s in case.get("seeds", []) if isinstance(s, dict) and s.get("value")]
+    case = {**case, "seeds": seeds}
+    mark = case.get("recreate") or None
+    return {"searches": {s["value"]: {"with": pg.search_peers(case, s), "range": pg.search_bounds(ed, case, s)}
+                         for s in seeds},
+            "pending": mark and {"values": mark.get("values", []), "phase": mark.get("phase")},
+            "skipped": case.get("recreate_skipped") or {}}
+
+
 def start_selective_parser_refresh(slug, values):
     """The selected values only: their searches are discarded and run again as they were made."""
     vals = [str(v).strip() for v in (values or ()) if str(v).strip()]
@@ -2385,22 +2401,23 @@ def start_recreate(slug, values):
     selected keep their results. The owner's explicit selection only."""
     from voyager import storage_compact
     vals = list(dict.fromkeys(str(v).strip() for v in (values or ()) if str(v).strip()))
-    if not vals:
-        raise ValueError("Select at least one value to search again.")
     d = inv_dir(slug)
     ed = d / "entities"
+    if not vals and not (_read(ed / "case.json", {}) or {}).get("recreate"):
+        raise ValueError("Select at least one value to search again.")
     if _inv_busy(d) or _COMPACT_LOCK.locked() or storage_compact.is_compaction_locked_in_process(d):
         raise RuntimeError("Wait until the running jobs finish before searching again.")
     pending, reason = storage_compact._recovery_status(ed)
     if pending:
         raise RuntimeError(f"Searching again is blocked: {reason}")
-    argv = [PY, "-m", "voyager.pivot_graph", "recreate", str(ed), *_common_export_args(d), "--", *vals]
+    argv = [PY, "-m", "voyager.pivot_graph", "recreate", str(ed), *_common_export_args(d)] + (["--", *vals] if vals else [])
     steps = [{"name": f"Search {len(vals)} value(s) again",
               "argv": argv,
               "progress": [str(ed / sub / "*" / "stage1" / "manifest.json") for sub in ("seeds", "groups")]
                           + [str(ed / sub / "*" / "raw" / "*" / "manifest.json") for sub in ("seeds", "groups")]},
              _report_step(d)]
-    jid = _new_job(d, "entities", f"Discard and search again ({len(vals)} value(s))", steps, lock="entities",
+    title = f"Discard and search again ({len(vals)} value(s))" if vals else "Finish discarding and searching again"
+    jid = _new_job(d, "entities", title, steps, lock="entities",
                    meta={"values": vals, "recreate": True})
     _spawn(d / "jobs" / jid)
     return jid

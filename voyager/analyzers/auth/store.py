@@ -123,20 +123,22 @@ def _auth_blocks(con, run, lines):
                         (run, lo, hi, len(blk), zlib.compress("\n".join(d for _, d in blk).encode(), 6)))
 
 
-def _rehome_auth(con, pre):
+def _rehome_auth(con, pre, limit=None):
     """Authentication events are kept once, by the run that read them first; the others only count them as
     duplicates (auth_dup). Before the runs at or under `pre` go, the events another, staying run also read move
-    to that run, with its counts, so removing one value never loses another value's events."""
+    to that run, with its counts, so removing one value never loses another value's events. With `limit`, at most
+    that many events move (call again until it returns 0: each call is one small transaction). Returns how many
+    moved."""
     gone = "(run = :p OR substr(run, 1, :n) = :q)"
-    arg = {"p": pre, "n": len(pre) + 1, "q": pre + "/"}
+    arg = {"p": pre, "n": len(pre) + 1, "q": pre + "/", "lim": -1 if limit is None else int(limit)}
     moves = {}
     for key, owner, to in con.execute(
             f"SELECT s.key, s.run, min(d.run) FROM auth_seen s JOIN auth_dup d ON d.key = s.key "
             f"WHERE (s.run = :p OR substr(s.run, 1, :n) = :q) AND NOT (d.run = :p OR substr(d.run, 1, :n) = :q) "
-            f"GROUP BY s.key", arg):
+            f"GROUP BY s.key ORDER BY s.key LIMIT :lim", arg):
         moves[key.hex()] = to
     if not moves:
-        return
+        return 0
     out, kinds, cov = defaultdict(list), Counter(), Counter()
     for (data,) in con.execute(f"SELECT data FROM auth_block WHERE {gone} ORDER BY id", arg):
         for line in zlib.decompress(data).split(b"\n"):
@@ -164,6 +166,7 @@ def _rehome_auth(con, pre):
                     [(to, k, n) for (to, k), n in kinds.items()])
     con.executemany("INSERT INTO auth_cov VALUES (?,?,?,0) ON CONFLICT (run, st) DO UPDATE SET ok = ok + excluded.ok",
                     [(k[0], k[1], n) for k, n in cov.items() if isinstance(k, tuple)])
+    return len(moves)
 
 
 def drop(con, pre):

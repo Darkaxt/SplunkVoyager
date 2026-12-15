@@ -5,11 +5,13 @@ bounds, filters, limits), never the investigation's defaults; values searched to
 results; a stopped discard or search goes on where it stopped; and throwing a large search away keeps the database
 log small. Splunk is replaced by an in-process export that serves invented events."""
 import json
+import os
 import re
 import sqlite3
 import sys
 import tempfile
 import unittest
+import zlib
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
@@ -21,7 +23,7 @@ from voyager import mapper_store as ms  # noqa: E402
 from voyager import pivot_graph as pg  # noqa: E402
 from voyager import splunk_export  # noqa: E402
 
-A, B = "198.51.100.23", "jdoe"
+A, B, C = "198.51.100.23", "jdoe", "ws-01"
 DAY = datetime(2026, 10, 21, tzinfo=timezone.utc)
 E0 = int(DAY.timestamp())
 NARROW = (E0, E0 + 12 * 3600)            # the first twelve hours only
@@ -47,7 +49,7 @@ class FakeSplunk:
     leaves a finished manifest. Every call is recorded; fail(out_dir) makes one return 1 (a stopped pull)."""
 
     def __init__(self):
-        self.calls, self.fail = [], None
+        self.calls, self.fail, self.gone = [], None, set()
 
     def __call__(self, args, query, out_dir, earliest, latest, chunk, fmt, masks=(), windows=None, sink=None):
         out_dir = Path(out_dir)
@@ -58,7 +60,7 @@ class FakeSplunk:
         gdir = out_dir.parent if out_dir.name == "stage1" else out_dir.parent.parent
         case = json.loads((gdir.parent.parent / "case.json").read_text(encoding="utf-8"))
         members = {str(s["gi"]): s["value"] for s in case["seeds"] if s.get("group") == gdir.name}
-        evs = [e for e in UNIVERSE if lo <= epoch(e) < hi]
+        evs = [e for e in UNIVERSE if lo <= epoch(e) < hi and e["_raw"] not in self.gone]
         if out_dir.name == "stage1":
             acc = {}
             for e in evs:
@@ -128,6 +130,37 @@ def run_rows(cdir, prefix, tag=None):
     return out
 
 
+def all_rows(cdir, prefix):
+    """Every row any table keeps for the runs under prefix."""
+    out = {}
+    for (t,) in table(cdir, "SELECT name FROM sqlite_master WHERE type = 'table'"):
+        if "run" in [r[1] for r in table(cdir, f"PRAGMA table_info({t})")]:
+            n = table(cdir, f"SELECT count(*) FROM {t} WHERE run = ? OR substr(run, 1, ?) = ?",
+                      prefix, len(prefix) + 1, prefix + "/")[0][0]
+            if n:
+                out[t] = n
+    return out
+
+
+def agg(cdir):
+    """What the case tells of each value, whatever search holds it: events per kind, entities, events tagged,
+    stage-1 counts, value pairs."""
+    case = json.loads((Path(cdir) / "case.json").read_text(encoding="utf-8"))
+    out = {}
+    for sd in case["seeds"]:
+        pre, tag = f"groups/{sd['group']}/", str(sd["gi"])
+        q = lambda sql: table(cdir, sql, len(pre), pre, tag)[0][0] or 0      # noqa: E731
+        out[sd["value"]] = (q("SELECT sum(n) FROM kind WHERE substr(run, 1, ?) = ? AND tag = ?"),
+                            q("SELECT sum(n) FROM ent WHERE substr(run, 1, ?) = ? AND tag = ?"),
+                            q("SELECT count(*) FROM ent_sample WHERE substr(run, 1, ?) = ? AND tag = ?"),
+                            q("SELECT sum(nev) FROM pt WHERE substr(run, 1, ?) = ? AND tag = ?"),
+                            q("SELECT count(*) FROM kind_ex WHERE substr(run, 1, ?) = ? AND tag = ?"),
+                            q("SELECT sum(n) FROM co WHERE substr(run, 1, ?) = ? AND tag = ?"),
+                            table(cdir, "SELECT sum(n) FROM s1 WHERE substr(run, 1, ?) = ? AND col = ?",
+                                  len(pre), pre, f"s{tag}")[0][0])
+    return out
+
+
 def orphans(cdir):
     return table(cdir, "SELECT id FROM sample_ev WHERE id NOT IN (SELECT ev FROM ent_sample UNION SELECT ev FROM "
                        "co_sample UNION SELECT ev FROM kind WHERE ev IS NOT NULL UNION SELECT ev FROM kind_ex)")
@@ -146,6 +179,9 @@ class RecreateTest(unittest.TestCase):
         p = mock.patch.object(pg, "run_export", self.splunk)
         p.start()
         self.addCleanup(p.stop)
+        # C searched first, alone, over the whole day: another search, which owns events B's search finds too
+        run(self.case, "seeds", "--earliest", str(E0), "--latest", str(E0 + 86400), "--", C)
+        self.splunk.calls.clear()
         # A and B searched together over the narrow bounds; a source over 2 events is pulled only when forced
         run(self.case, "seeds", "--earliest", str(NARROW[0]), "--latest", str(NARROW[1]), "--max-events", "2",
             "--include", "fw:traffic", "--include", "linux:secure", "--", A, B)
@@ -158,32 +194,40 @@ class RecreateTest(unittest.TestCase):
     def case_json(self):
         return json.loads((self.case / "case.json").read_text(encoding="utf-8"))
 
-    def test_one_seed_of_a_shared_group_is_searched_again_and_its_peer_keeps_its_results(self):
+    def test_one_seed_of_a_shared_search_recreates_that_search_with_the_same_results(self):
         old = self.seeds()
-        g, gi_a = old[A]["group"], str(old[A]["gi"])
-        gi_b = str(old[B]["gi"])
-        peer_before = run_rows(self.case, f"groups/{g}", gi_b)
-        self.assertTrue(peer_before["kind"] and peer_before["ent"])
-        self.assertTrue(run_rows(self.case, f"groups/{g}", gi_a)["kind"])
+        g = old[A]["group"]
+        c_rows = run_rows(self.case, f"groups/{old[C]['group']}")
+        before = agg(self.case)
+        self.assertTrue(before[A][0] and before[B][0])
         run(self.case, "recreate", "--", A)
         new = self.seeds()
-        self.assertEqual(new[B], old[B])                                       # the peer: untouched
+        # the search A was part of is made again whole, with the same definition and members: unchanged input
+        # gives the same counts for every value, nothing counted twice
+        self.assertEqual(agg(self.case), before)
         self.assertNotEqual(new[A]["group"], g)
-        self.assertTrue(new[A]["done"])
-        self.assertEqual(run_rows(self.case, f"groups/{g}", gi_b), peer_before)  # its results: all still there
-        self.assertEqual({k: v for k, v in run_rows(self.case, f"groups/{g}", gi_a).items() if v}, {})  # A's: gone
-        # A searched again over its own bounds, its forced source pulled, its kinds and entities kept afresh
-        self.assertTrue(self.splunk.calls)
+        self.assertEqual(new[A]["group"], new[B]["group"])
+        for k in ("value", "slug", "earliest", "latest", "search"):
+            self.assertEqual(new[B].get(k), old[B].get(k))
+        self.assertEqual(new[C], old[C])                                      # another search: untouched
+        self.assertEqual(run_rows(self.case, f"groups/{old[C]['group']}"), c_rows)
+        self.assertEqual(all_rows(self.case, f"groups/{g}"), {})              # nothing left of the old search
         self.assertEqual({(c["earliest"], c["latest"]) for c in self.splunk.calls},
                          {(str(NARROW[0]), str(NARROW[1]))})
-        fresh = run_rows(self.case, f"groups/{new[A]['group']}", str(new[A]["gi"]))
-        self.assertTrue(fresh["kind"] and fresh["ent"] and fresh["pt"])
-        kinds_a = table(self.case, "SELECT sum(n) FROM kind WHERE run LIKE ? AND tag = ?",
-                        f"groups/{new[A]['group']}/%", str(new[A]["gi"]))[0][0]
-        self.assertEqual(kinds_a, 12)                    # all twelve events of A in the bounds, shared ones too
         self.assertEqual(orphans(self.case), [])
         self.assertNotIn("recreate", self.case_json())
         self.assertEqual(json.loads((self.inv / "investigation.json").read_text(encoding="utf-8")), self.inv_json)
+
+    def test_events_splunk_no_longer_returns_are_gone_after_the_search_is_made_again(self):
+        before = agg(self.case)
+        g = self.seeds()[A]["group"]
+        self.splunk.gone = {e["_raw"] for e in UNIVERSE if "dport=443" in e["_raw"] and epoch(e) < E0 + 4 * 3600}
+        self.assertEqual(len(self.splunk.gone), 3)
+        run(self.case, "recreate", "--", A)
+        after = agg(self.case)
+        self.assertEqual(after[A][0], before[A][0] - 3)                      # no stale evidence of them stays
+        self.assertEqual(after[B], before[B])
+        self.assertEqual(all_rows(self.case, f"groups/{g}"), {})
 
     def test_a_narrower_search_keeps_its_own_bounds_and_options_not_the_investigations(self):
         run(self.case, "recreate", "--", A, B)           # the whole group: discarded and searched again
@@ -198,7 +242,7 @@ class RecreateTest(unittest.TestCase):
         self.assertTrue(any("fw_traffic" in r for r in raw))      # forced by --include over --max-events 2
         late = table(self.case, "SELECT count(*) FROM kind WHERE tmax >= ?", NARROW[1])[0][0]
         self.assertEqual(late, 0)                                 # nothing from outside the bounds
-        self.assertEqual(len([p for p in (self.case / "groups").iterdir()]), 1)   # the old group's folder: gone
+        self.assertEqual(len([p for p in (self.case / "groups").iterdir()]), 2)   # the old folder gone; C's stays
         self.assertEqual(orphans(self.case), [])
 
     def test_a_search_from_an_earlier_version_is_recreated_from_its_own_manifest_and_job(self):
@@ -211,13 +255,29 @@ class RecreateTest(unittest.TestCase):
         (self.case / "case.json").write_text(json.dumps(case), encoding="utf-8")
         job = self.inv / "jobs" / "entities-20261021-000000"
         job.mkdir()
-        job.joinpath("job.json").write_text(json.dumps({"steps": [{"argv": [
+        job.joinpath("job.json").write_text(json.dumps({"status": "done", "steps": [{"argv": [
             "python", "-m", "voyager.pivot_graph", "seeds", str(self.case), "--earliest=-90d", "--latest=now",
             "--max-events", "2", "--include=fw:traffic", "--include", "linux:secure", "--", A, B]}]}), encoding="utf-8")
+        self._recreate_job()
         run(self.case, "recreate", "--", A, B)
         st1 = [c for c in self.splunk.calls if c["dir"].name == "stage1"]
         self.assertEqual((st1[0]["earliest"], st1[0]["latest"]), (str(NARROW[0]), str(NARROW[1])))
         self.assertTrue(any("fw_traffic" in c["dir"].name for c in self.splunk.calls))
+
+    def _recreate_job(self):
+        """The job the workbench writes before it starts a recreate: newer, and without search options."""
+        jd = self.inv / "jobs" / "entities-20261216-000000"
+        jd.mkdir()
+        jd.joinpath("job.json").write_text(json.dumps({"status": "failed", "steps": [{"argv": [
+            "python", "-m", "voyager.pivot_graph", "recreate", str(self.case), "--base", "https://splunk.example",
+            "--", A]}]}), encoding="utf-8")
+
+    def _seeds_job(self, name, *opts, status="done"):
+        jd = self.inv / "jobs" / name
+        jd.mkdir()
+        jd.joinpath("job.json").write_text(json.dumps({"status": status, "steps": [{"argv": [
+            "python", "-m", "voyager.pivot_graph", "seeds", str(self.case), f"--earliest={NARROW[0]}",
+            f"--latest={NARROW[1]}", *opts, "--", A, B]}]}), encoding="utf-8")
 
     def _legacy(self, job=True, manifest=True):
         case = self.case_json()
@@ -227,22 +287,21 @@ class RecreateTest(unittest.TestCase):
             g.pop("search", None)
         (self.case / "case.json").write_text(json.dumps(case), encoding="utf-8")
         if job:
-            jd = self.inv / "jobs" / "entities-20261021-000000"
-            jd.mkdir()
-            jd.joinpath("job.json").write_text(json.dumps({"steps": [{"argv": [
-                "python", "-m", "voyager.pivot_graph", "seeds", str(self.case), "--max-events", "2", "--", A, B]}]}),
-                encoding="utf-8")
+            self._seeds_job("entities-20261021-000000", "--max-events", "2")
+        self._recreate_job()
         if not manifest:
             for m in (self.case / "groups").glob("*/stage1/manifest.json"):
                 m.unlink()
         return case
 
     def assert_untouched(self, before):
-        g = before["seeds"][0]["group"]
+        g = next(s for s in before["seeds"] if s["value"] == A)["group"]
         rows = run_rows(self.case, f"groups/{g}")
         run(self.case, "recreate", "--", A)
         self.assertEqual(self.splunk.calls, [])
-        self.assertEqual(self.case_json(), before)                     # nothing detached, no marker
+        after = self.case_json()
+        self.assertTrue(after.pop("recreate_skipped").get(A))             # told why, on the page too
+        self.assertEqual(after, before)                                   # nothing detached, no marker
         self.assertEqual(run_rows(self.case, f"groups/{g}"), rows)       # nothing discarded
 
     def test_a_search_whose_options_were_not_recorded_is_left_untouched(self):
@@ -250,6 +309,11 @@ class RecreateTest(unittest.TestCase):
 
     def test_a_search_whose_bounds_were_not_recorded_is_left_untouched(self):
         self.assert_untouched(self._legacy(manifest=False))
+
+    def test_a_search_whose_jobs_disagree_is_left_untouched(self):
+        before = self._legacy()
+        self._seeds_job("entities-20261022-000000", "--max-events", "500")     # same range, other options
+        self.assert_untouched(before)
 
     def test_a_stopped_search_goes_on_with_the_same_definition(self):
         self.splunk.fail = lambda d: d.name != "stage1"
@@ -327,6 +391,49 @@ class BoundedDiscardTest(unittest.TestCase):
         self.assertEqual(table(self.cdir, "SELECT count(*) FROM ent_bin WHERE run = ?", self.peer), [(1,)])
         self.assertEqual(table(self.cdir, "SELECT id FROM sample_ev"), [(7,)])    # the peer's example stays
 
+    def test_a_reader_holding_the_log_stops_the_discard_and_a_rerun_finishes_it(self):
+        reader = sqlite3.connect(self.cdir / "mapper.db")
+        self.addCleanup(reader.close)
+        reader.execute("BEGIN")
+        reader.execute("SELECT count(*) FROM ent_bin").fetchone()          # pins the log: it can't be emptied
+        with mock.patch.object(ms, "CHECKPOINT_WAIT_MS", 0):
+            with self.assertRaisesRegex(ms.DropBusy, "again"):
+                ms.drop(self.cdir, "groups/g01_big")
+        reader.rollback()
+        reader.close()
+        ms.drop(self.cdir, "groups/g01_big")
+        self.assertEqual(table(self.cdir, "SELECT count(*) FROM ent_bin WHERE run = ?", self.big), [(0,)])
+        self.assertEqual(table(self.cdir, "SELECT id FROM sample_ev"), [(7,)])
+
+    def test_moving_shared_sign_in_events_to_the_staying_search_is_batched_too(self):
+        from voyager.analyzers.auth import store as auth
+        big, peer = "groups/g01_big/raw/os__auth", "groups/g02_peer/raw/os__auth"
+        con = sqlite3.connect(self.cdir / "mapper.db")
+        auth.create(con)
+        lines, keys = [], []
+        for i in range(6000):
+            k = i.to_bytes(12, "big")
+            keys.append(k)
+            lines.append((E0 + i, json.dumps([E0 + i, k.hex(), {"sourcetype": "linux:secure", "kind": "logon",
+                                                                 "user": f"u{i}", "pad": os.urandom(150).hex()}])))
+        con.executemany("INSERT INTO auth_seen VALUES (?,?)", [(k, big) for k in keys])
+        con.executemany("INSERT INTO auth_dup VALUES (?,?)", [(k, peer) for k in keys])
+        for i in range(0, len(lines), auth.AUTH_BLOCK):
+            auth._auth_blocks(con, big, lines[i:i + auth.AUTH_BLOCK])
+        con.commit()
+        con.close()
+        wal = []
+        with mock.patch.object(ms, "DROP_BATCH", 500), \
+                mock.patch.object(ms, "_DROP_HOOK", lambda db: wal.append(Path(str(db) + "-wal").stat().st_size)):
+            ms.drop(self.cdir, "groups/g01_big")
+        self.assertEqual(table(self.cdir, "SELECT count(*), min(run) FROM auth_seen"), [(6000, peer)])
+        moved = 0
+        for (data,) in table(self.cdir, "SELECT data FROM auth_block WHERE run = ?", peer):
+            moved += len(zlib.decompress(data).split(b"\n"))
+        self.assertEqual(moved, 6000)
+        self.assertGreaterEqual(len(wal), 12)
+        self.assertLess(max(wal), 512 << 10)                # all 6000 at once would take about 1.4 MB
+
 
 class WorkbenchRecreateTest(unittest.TestCase):
     def setUp(self):
@@ -351,6 +458,31 @@ class WorkbenchRecreateTest(unittest.TestCase):
         self.assertEqual(argv[argv.index("voyager.pivot_graph") + 1], "recreate")
         self.assertFalse([a for a in argv if a.startswith("--earliest") or a.startswith("--latest")])
         self.assertEqual(argv[-2:], ["--", A])
+
+    def test_the_page_shows_what_a_recreate_would_discard_and_what_did_not_finish(self):
+        (self.d / "entities" / "case.json").write_text(json.dumps({
+            "seeds": [{"value": A, "slug": "01_a", "group": "g01_x", "gi": 0, "earliest": "-7d", "latest": "now",
+                       "search": {"earliest": NARROW[0], "latest": NARROW[1]}},
+                      {"value": B, "slug": "02_b", "group": "g01_x", "gi": 1, "earliest": "-7d", "latest": "now",
+                       "search": {"earliest": NARROW[0], "latest": NARROW[1]}},
+                      {"value": C, "slug": "03_c", "earliest": "-7d", "latest": "now"}],
+            "groups": {"g01_x": {"values": [A, B], "search": {"earliest": NARROW[0], "latest": NARROW[1]}}},
+            "recreate": {"values": [B], "phase": "search"},
+            "recreate_skipped": {C: "the options it was searched with"}}))
+        info = self.wb.recreate_info(self.d / "entities")
+        self.assertEqual(info["searches"][A]["with"], [B])
+        self.assertEqual(info["searches"][A]["range"], [NARROW[0], NARROW[1]])
+        self.assertIsNone(info["searches"][C]["range"])
+        self.assertEqual(info["pending"], {"values": [B], "phase": "search"})
+        self.assertEqual(info["skipped"], {C: "the options it was searched with"})
+
+    def test_an_unfinished_recreate_is_finished_without_naming_values(self):
+        (self.d / "entities" / "case.json").write_text(json.dumps({"seeds": [{"value": A, "slug": "01_a"}],
+                                                                   "recreate": {"values": [A], "phase": "search"}}))
+        jid = self.wb.start_recreate("case", [])
+        argv = json.loads((self.d / "jobs" / jid / "job.json").read_text())["steps"][0]["argv"]
+        self.assertEqual(argv[argv.index("voyager.pivot_graph") + 1], "recreate")
+        self.assertNotIn("--", argv)
 
 
 if __name__ == "__main__":
