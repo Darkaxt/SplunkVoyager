@@ -136,6 +136,7 @@ CREATE TABLE IF NOT EXISTS ev_explanation (
 
 def scope_criteria() -> list[tuple[str, str]]:
     """Plain-language behavioural threshold criteria and the single calibration note for Scope and limits."""
+    from voyager.mapper_store import ROLE_PROBE_EARLY_STOP_MISSES
     span_hr = BASELINE_MIN_PRIOR_SPAN_S // 3600
     jitter_pct = int(round(PERIODIC_JITTER_FRACTION * 100))
     return [
@@ -149,8 +150,10 @@ def scope_criteria() -> list[tuple[str, str]]:
             f"{PERIODIC_MIN_OCCURRENCES} earlier occurrences within plus or minus {jitter_pct} percent of the "
             f"median interval; shared hosts with at least {HUB_MIN_PRIOR_NEIGHBOURS} prior neighbours are not "
             f"treated as routine shared infrastructure if they already showed an earlier compromise; role changes "
-            f"require at least {ROLE_CHANGE_MIN_PRIOR_EVENTS} earlier directed observations; novel sequences require "
-            f"at least {SEQUENCE_MIN_PRIOR_TRANSITIONS} earlier ordered transitions; relationship rate changes compare "
+            f"require at least {ROLE_CHANGE_MIN_PRIOR_EVENTS} earlier directed observations; role probing stops "
+            f"early per source tag after {ROLE_PROBE_EARLY_STOP_MISSES} consecutive unrecognised events and reports "
+            f"early stops and read errors in coverage; novel sequences require at least "
+            f"{SEQUENCE_MIN_PRIOR_TRANSITIONS} earlier ordered transitions; relationship rate changes compare "
             f"against at least {RATE_MIN_PRIOR_WINDOWS} earlier same-length windows and flag jumps above the median "
             f"plus {RATE_MAD_MULTIPLIER:g} median absolute deviations. "
             f"These criteria only choose descriptive labels and never remove evidence from inference.",
@@ -336,6 +339,7 @@ def _scan_bins_ro(
         "ent_kind_trans_cnt": {},
         "ent_kind_runs_by_ent": defaultdict(set),
         "run_source_labels": {},
+        "dir_stats_rows": [],
         "unmeasured_role_sources": [],
         "unmeasured_seq_sources": [],
         "errors": [],
@@ -564,7 +568,31 @@ def _scan_bins_ro(
 
         run_labels = {r_s: _run_friendly(r_s, anom_map) for r_s in (all_prior_runs | runs_with_dir | runs_with_ent_kind)}
         out["run_source_labels"] = run_labels
-        unm_role = sorted({run_labels[r_s] for r_s in all_prior_runs if r_s not in runs_with_dir})
+        dir_stats_runs: set[str] = set()
+        if "dir_stats" in tables:
+            for r_v, tg_v, m_v, nr_v, pe_v, se_v, sk_v in con.execute(
+                "SELECT run, tag, measured, no_role, parse_errors, stopped_early, skipped_after_stop FROM dir_stats"
+            ):
+                r_s = str(r_v or "")
+                if not r_s or (all_prior_runs and r_s not in all_prior_runs and r_s not in runs_with_dir):
+                    continue
+                dir_stats_runs.add(r_s)
+                lbl_s = run_labels.get(r_s) or _run_friendly(r_s, anom_map)
+                out["dir_stats_rows"].append({
+                    "run": r_s,
+                    "tag": str(tg_v or ""),
+                    "label": lbl_s,
+                    "measured": int(m_v or 0),
+                    "no_role": int(nr_v or 0),
+                    "parse_errors": int(pe_v or 0),
+                    "stopped_early": int(se_v or 0),
+                    "skipped_after_stop": int(sk_v or 0),
+                })
+        # Legacy runs without dir_stats that have prior events and zero dir_bin rows
+        unm_role = sorted({
+            run_labels[r_s] for r_s in all_prior_runs
+            if r_s not in runs_with_dir and r_s not in dir_stats_runs
+        })
         # Report sequence unmeasured when a prior run has global kind_bin (or events) without per-entity ent_kind_bin
         unm_seq = sorted({
             run_labels[r_s] for r_s in (runs_with_kind_bin | all_prior_runs)
@@ -1928,6 +1956,22 @@ def build_behaviour_and_hypotheses(
         cov_incomplete = True
 
     coverage_notes: list[str] = []
+    from voyager.mapper_store import ROLE_PROBE_EARLY_STOP_MISSES
+    for ds in (bin_scan.get("dir_stats_rows") or ()):
+        lbl_d = ds["label"] + (f" [tag {ds['tag']}]" if ds["tag"] else "")
+        if ds["stopped_early"]:
+            coverage_notes.append(
+                f"role probing stopped early for {lbl_d} after {ROLE_PROBE_EARLY_STOP_MISSES} unrecognised events "
+                f"({ds['skipped_after_stop']} skipped, {ds['no_role']} without role fields, {ds['parse_errors']} could not be read)"
+            )
+        elif ds["measured"] == 0:
+            coverage_notes.append(
+                f"role not measured for {lbl_d}: {ds['no_role']} events without role fields, {ds['parse_errors']} could not be read"
+            )
+        elif ds["parse_errors"] > 0:
+            coverage_notes.append(
+                f"role partially measured for {lbl_d}: {ds['parse_errors']} event(s) could not be read ({ds['no_role']} without role fields)"
+            )
     if unmeasured_role_sources:
         r_disp = _fmt_list_display(unmeasured_role_sources, limit=8, sep=", ")
         coverage_notes.append(f"role not measured for {r_disp} (no canonical source/destination role fields)")

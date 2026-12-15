@@ -27,6 +27,7 @@ import re
 import sqlite3
 import sys
 import time
+import xml.etree.ElementTree as ET
 from collections import Counter, defaultdict
 from pathlib import Path
 
@@ -46,6 +47,7 @@ CO_SAMPLES = 5              # per pair of values
 SAMPLE_ENTS = 20000         # entities of a pull that keep samples (the graph's default --table-limit)
 LEGACY_CHUNK = 50000        # events of an earlier version's pull per window as it is read (bounds the memory)
 BIN = 60
+ROLE_PROBE_EARLY_STOP_MISSES = 50   # consecutive unrecognised events per (run, tag) before stopping role probing early (listed in Scope)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS s1 (run TEXT, idx TEXT, st TEXT, t INTEGER, col TEXT, n INTEGER,
@@ -68,6 +70,11 @@ CREATE TABLE IF NOT EXISTS co_bin (a TEXT, b TEXT, run TEXT, tag TEXT, bin INTEG
 CREATE TABLE IF NOT EXISTS dir_bin (src TEXT NOT NULL, dst TEXT NOT NULL, role TEXT NOT NULL DEFAULT '',
                                     run TEXT NOT NULL, tag TEXT NOT NULL DEFAULT '', b INTEGER NOT NULL, n INTEGER NOT NULL,
                                     PRIMARY KEY (src, dst, role, run, tag, b)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS dir_stats (run TEXT NOT NULL, tag TEXT NOT NULL DEFAULT '',
+                                      measured INTEGER NOT NULL DEFAULT 0, no_role INTEGER NOT NULL DEFAULT 0,
+                                      parse_errors INTEGER NOT NULL DEFAULT 0, stopped_early INTEGER NOT NULL DEFAULT 0,
+                                      skipped_after_stop INTEGER NOT NULL DEFAULT 0,
+                                      PRIMARY KEY (run, tag)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS ent_kind_bin (run TEXT NOT NULL, tag TEXT NOT NULL DEFAULT '', low TEXT NOT NULL,
                                          sig TEXT NOT NULL, b INTEGER NOT NULL, n INTEGER NOT NULL,
                                          PRIMARY KEY (run, tag, low, sig, b)) WITHOUT ROWID;
@@ -94,15 +101,61 @@ CREATE TABLE IF NOT EXISTS legacy_import (run TEXT PRIMARY KEY, good INTEGER NOT
 # kind_fam (spec R2): the family that reads the kind's example, the canonical field naming the key entity (its role),
 # its action and its canonical fields
 RUN_TABLES = ("s1", "pt", "pt_bin", "pt_var", "seen", "ent", "ent_bin", "ent_sample", "co", "co_bin", "dir_bin",
-              "ent_kind_bin", "co_seen", "co_sample", "kind", "kind_bin", "kind_ex", "kind_fam", "pull_window",
-              "run_parsers", "window_parsers", "legacy_import")
+              "dir_stats", "ent_kind_bin", "co_seen", "co_sample", "kind", "kind_bin", "kind_ex", "kind_fam",
+              "pull_window", "run_parsers", "window_parsers", "legacy_import")
 # the canonical fields that say what an event does, first found first
 ACTION_FIELDS = ("event_id", "method", "operation", "action", "program", "op", "audit_type")
 
-# Generic canonical role field tuples across all source families (never uses Splunk's reporting host)
-_CANON_SRC_ADDR_FIELDS = ("src_ip", "client_ip", "client_host", "src_host", "workstation", "original_client_ip")
-_CANON_DST_ADDR_FIELDS = ("dest_ip", "dst_ip", "server_ip", "server_host", "dst_host", "dest_host",
-                          "target_server", "server", "computer", "host", "domain", "original_server_ip")
+# Generic canonical role field tuples across all source families (never uses Splunk's reporting host or account domain).
+# One address pair per event: first explicit source -> first explicit destination; falls back to writer host/computer
+# ONLY when an explicit source address exists AND no explicit destination exists (inbound event).
+_CANON_SRC_ADDR_FIELDS = ("workstation", "client_host", "src_host", "src_ip", "client_ip", "original_client_ip")
+_CANON_EXPLICIT_DST_FIELDS = ("dest_ip", "dst_ip", "server_ip", "server_host", "dst_host", "dest_host",
+                              "target_server", "server", "original_server_ip")
+_CANON_INBOUND_DST_FIELDS = ("computer", "host")
+_CANON_ALL_DST_FIELDS = _CANON_EXPLICIT_DST_FIELDS + _CANON_INBOUND_DST_FIELDS
+
+
+def _family_has_role_fields(fam) -> bool:
+    """True when a family's canonical field schema can ever produce a canonical direction pair."""
+    flds = set(getattr(fam, "fields", ()) or ())
+    has_addr = any(k in flds for k in _CANON_SRC_ADDR_FIELDS) and any(k in flds for k in _CANON_ALL_DST_FIELDS)
+    has_acct = ("subject_account" in flds and "target_account" in flds)
+    has_mail = ("sender" in flds and "recipient" in flds)
+    return has_addr or has_acct or has_mail
+
+
+def _kv_key_regex(raw_key: str) -> re.Pattern:
+    return re.compile(rf'(?i)(?:^|[\s,;]){re.escape(raw_key)}=(?:"([^"\n]*)"|\'([^\'\n]*)\'|([^\s,;]+))')
+
+
+def _kv_extract_val(pat: re.Pattern, text: str) -> str:
+    m = pat.search(text)
+    if not m:
+        return ""
+    return (m.group(1) or m.group(2) or m.group(3) or "").strip().lower()
+
+
+def _learn_kv_role_plan(pairs, dirs: list[tuple[str, str, str]]) -> list[tuple[re.Pattern, re.Pattern, str]] | None:
+    """From one family-parsed KV event, map each emitted `(src, dst, role)` pair back to its exact
+    raw key names so subsequent events with the same `(tag, sig)` can extract those exact fields
+    without re-running full format detection, tokenization, and all-field normalization."""
+    if not pairs or not dirs:
+        return None
+    val_to_keys: dict[str, list[str]] = defaultdict(list)
+    for k, v in pairs:
+        if k and v not in (None, ""):
+            vl = str(v).strip().lower()
+            if vl:
+                val_to_keys[vl].append(str(k))
+    plan: list[tuple[re.Pattern, re.Pattern, str]] = []
+    for s_v, d_v, role_k in dirs:
+        s_ks = val_to_keys.get(s_v)
+        d_ks = val_to_keys.get(d_v)
+        if not s_ks or not d_ks:
+            return None
+        plan.append((_kv_key_regex(s_ks[0]), _kv_key_regex(d_ks[0]), role_k))
+    return plan if plan else None
 
 
 def _qual_acct(acct: str, domain: str) -> str:
@@ -115,9 +168,21 @@ def _qual_acct(acct: str, domain: str) -> str:
     return a.lower()
 
 
+def _first_canon_val(got: dict, field_names: tuple[str, ...]) -> str:
+    for k in field_names:
+        v = got.get(k)
+        if v not in (None, ""):
+            s = str(v).strip().lower()
+            if s and s not in ("-", "none", "null"):
+                return s
+    return ""
+
+
 def canonical_directions(got: dict | None) -> list[tuple[str, str, str]]:
-    """Derive `(src_low, dst_low, role)` pairs strictly from a family parser's canonical role fields
-    (source vs destination host/address, subject vs target account, sender vs recipient).
+    """Derive `(src_low, dst_low, role)` pairs strictly from a family parser's canonical role fields:
+      - At most ONE address pair: first explicit source -> first explicit destination (falling back to
+        `computer`/`host` ONLY when no explicit destination exists, i.e. inbound event; never `domain`).
+      - Plus `subject_account -> target_account` and `sender -> recipient` when both sides exist.
     Returns [] when the parsed event has no canonical role pair; NEVER uses Splunk's reporting host."""
     if not isinstance(got, dict) or not got:
         return []
@@ -134,11 +199,13 @@ def canonical_directions(got: dict | None) -> list[tuple[str, str, str]]:
             seen.add(k)
             out.append(k)
 
-    srcs = [str(got[k]).strip() for k in _CANON_SRC_ADDR_FIELDS if got.get(k) not in (None, "")]
-    dsts = [str(got[k]).strip() for k in _CANON_DST_ADDR_FIELDS if got.get(k) not in (None, "")]
-    for sv in srcs:
-        for dv in dsts:
-            _add(sv, dv, "src_to_dst")
+    src_v = _first_canon_val(got, _CANON_SRC_ADDR_FIELDS)
+    if src_v:
+        dst_v = _first_canon_val(got, _CANON_EXPLICIT_DST_FIELDS)
+        if not dst_v:
+            dst_v = _first_canon_val(got, _CANON_INBOUND_DST_FIELDS)
+        if dst_v:
+            _add(src_v, dst_v, "src_to_dst")
 
     sa = _qual_acct(got.get("subject_account", ""), got.get("subject_domain", ""))
     ta = _qual_acct(got.get("target_account", ""), got.get("target_domain", ""))
@@ -151,6 +218,24 @@ def canonical_directions(got: dict | None) -> list[tuple[str, str, str]]:
         _add(snd, rcp, "sender_to_recipient")
 
     return out
+
+
+def _is_malformed_structured(text: str) -> bool:
+    """True when `text` looks like JSON or XML that failed to parse structurally."""
+    if not text:
+        return False
+    c0 = text[0]
+    if c0 == "{":
+        try:
+            json.loads(text)
+        except ValueError:
+            return True
+    elif c0 == "<":
+        try:
+            ET.fromstring(text)
+        except ET.ParseError:
+            return True
+    return False
 
 
 def kind_family(raw, terms):
@@ -315,40 +400,119 @@ class RawSink(_Sink):
         self.nsampled = self.con.execute("SELECT count(*) FROM (SELECT DISTINCT tag, typ, low FROM ent_sample "
                                          "WHERE run = ?)", (self.run,)).fetchone()[0]
         self._meta_stamped = False
-        self._role_fam = None
-        self._role_fam_misses = 0
+        self._role_fam_by_tag = {}
+        self._role_misses_by_tag = {}
+        self._role_stopped_by_tag = set()
+        self._role_plan_by_sig = {}   # (tg, sig) -> ("no_role_fam",) | ("kv", [(src_pat, dst_pat, role), ...])
 
     def on_begin(self, w):
         self.pt, self.ent, self.cand, self.co, self.co_cand, self.texts = {}, {}, {}, {}, {}, {}
         self.dir_bin = Counter()
+        self.dir_stats = {}
         self.ent_kind_bin = Counter()
         self.kind, self.kex = {}, {}
         self._each("begin", self.con, self.run)
 
-    def _extract_directions(self, raw: str) -> list[tuple[str, str, str]]:
-        """Parse canonical direction pairs via the families module (caching the matched family per run)."""
+    def _dir_stat(self, tg: str) -> list[int]:
+        st = self.dir_stats.get(tg)
+        if st is None:
+            # [measured, no_role, parse_errors, stopped_early, skipped_after_stop]
+            st = self.dir_stats[tg] = [0, 0, 0, 1 if tg in self._role_stopped_by_tag else 0, 0]
+        return st
+
+    def _extract_directions(self, raw: str, tg: str, sig: str = "") -> list[tuple[str, str, str]]:
+        """Parse canonical direction pairs per (run, tag) via the families module, reusing a
+        per-(tag, sig) fast extraction plan learned from the family parser on first occurrence.
+        Counts measured, no-role, parse errors, and per-tag early stops explicitly (never silent)."""
         from voyager import families
+        st = self._dir_stat(tg)
+        if tg in self._role_stopped_by_tag:
+            st[3] = 1
+            st[4] += 1
+            return []
         text = str(raw or "").strip()
         if not text:
+            st[1] += 1
             return []
         try:
-            if self._role_fam is not None:
+            # Fast path learned per (tag, sig) from the real family parser (never bypasses malformed JSON/XML!)
+            c0 = text[0]
+            if sig and c0 not in ("{", "<"):
+                plan = self._role_plan_by_sig.get((tg, sig))
+                if plan is not None:
+                    if plan[0] == "no_role_fam":
+                        st[1] += 1
+                        return []
+                    if plan[0] == "kv":
+                        out_kv: list[tuple[str, str, str]] = []
+                        ok_kv = True
+                        for s_pat, d_pat, role_k in plan[1]:
+                            sv = _kv_extract_val(s_pat, text)
+                            dv = _kv_extract_val(d_pat, text)
+                            if not sv or not dv or sv == dv or sv in ("-", "none", "null") or dv in ("-", "none", "null"):
+                                ok_kv = False
+                                break
+                            out_kv.append((sv, dv, role_k))
+                        if ok_kv and out_kv:
+                            st[0] += 1
+                            return out_kv
+
+            cached = self._role_fam_by_tag.get(tg)
+            if cached is not None:
                 fmt = families.detect_format(text)
                 pairs = families.fields(text, fmt)
-                got = self._role_fam.parse(text, fmt, pairs)[0]
-                if self._role_fam.recognised(got):
-                    return canonical_directions(got)
-            if self._role_fam is None and self._role_fam_misses >= 50:
-                return []
+                got = cached.parse(text, fmt, pairs)[0]
+                if cached.recognised(got):
+                    if not _family_has_role_fields(cached):
+                        if sig and c0 not in ("{", "<"):
+                            self._role_plan_by_sig[(tg, sig)] = ("no_role_fam",)
+                        st[1] += 1
+                        return []
+                    dirs = canonical_directions(got)
+                    if dirs:
+                        if sig and fmt == "kv" and c0 not in ("{", "<") and (tg, sig) not in self._role_plan_by_sig:
+                            kv_p = _learn_kv_role_plan(pairs, dirs)
+                            if kv_p:
+                                self._role_plan_by_sig[(tg, sig)] = ("kv", kv_p)
+                        st[0] += 1
+                        return dirs
+                    st[1] += 1
+                    return []
             fam, got = families.read({"_raw": text})
             if fam is not None:
-                if self._role_fam is None:
-                    self._role_fam = fam
-                return canonical_directions(got)
-            self._role_fam_misses += 1
-        except Exception:
+                if tg not in self._role_fam_by_tag:
+                    self._role_fam_by_tag[tg] = fam
+                if not _family_has_role_fields(fam):
+                    if sig and c0 not in ("{", "<"):
+                        self._role_plan_by_sig[(tg, sig)] = ("no_role_fam",)
+                    st[1] += 1
+                    return []
+                dirs = canonical_directions(got)
+                if dirs:
+                    if sig and c0 not in ("{", "<") and (tg, sig) not in self._role_plan_by_sig:
+                        fmt = families.detect_format(text)
+                        if fmt == "kv":
+                            kv_p = _learn_kv_role_plan(families.fields(text, fmt), dirs)
+                            if kv_p:
+                                self._role_plan_by_sig[(tg, sig)] = ("kv", kv_p)
+                    st[0] += 1
+                    return dirs
+                st[1] += 1
+                return []
+            if _is_malformed_structured(text):
+                st[2] += 1
+                return []
+            if tg not in self._role_fam_by_tag:
+                misses = self._role_misses_by_tag.get(tg, 0) + 1
+                self._role_misses_by_tag[tg] = misses
+                if misses >= ROLE_PROBE_EARLY_STOP_MISSES:
+                    self._role_stopped_by_tag.add(tg)
+                    st[3] = 1
+            st[1] += 1
             return []
-        return []
+        except Exception:
+            st[2] += 1
+            return []
 
     def on_rows(self, rows):
         for r in rows:
@@ -426,7 +590,7 @@ class RawSink(_Sink):
                 self.kex[(tg, sig, hr)] = (t, h)
                 self.texts[h] = (t, raw)
             red = red or pg.redact(raw)
-            dir_pairs = self._extract_directions(raw)
+            dir_pairs = self._extract_directions(raw, tg, sig)
             for s_low, d_low, role_k in dir_pairs:
                 self.dir_bin[(s_low, d_low, role_k, tg, b)] += 1
             for typ, val in sorted(pg.extract(red, r.get("host"))):
@@ -486,6 +650,15 @@ class RawSink(_Sink):
                 "INSERT INTO dir_bin VALUES (?,?,?,?,?,?,?) ON CONFLICT (src, dst, role, run, tag, b) "
                 "DO UPDATE SET n = n + excluded.n",
                 [(s, d, rl, run, tg, b, n) for (s, d, rl, tg, b), n in self.dir_bin.items()],
+            )
+        if self.dir_stats:
+            con.executemany(
+                "INSERT INTO dir_stats VALUES (?,?,?,?,?,?,?) ON CONFLICT (run, tag) DO UPDATE SET "
+                "measured = measured + excluded.measured, no_role = no_role + excluded.no_role, "
+                "parse_errors = parse_errors + excluded.parse_errors, "
+                "stopped_early = max(stopped_early, excluded.stopped_early), "
+                "skipped_after_stop = skipped_after_stop + excluded.skipped_after_stop",
+                [(run, tg, s[0], s[1], s[2], s[3], s[4]) for tg, s in self.dir_stats.items()],
             )
         if self.ent_kind_bin:
             con.executemany(

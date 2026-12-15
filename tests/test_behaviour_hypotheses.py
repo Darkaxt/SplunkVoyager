@@ -2299,6 +2299,248 @@ class StageDBehaviourAndHypothesesTests(unittest.TestCase):
         )
         self.assertFalse(wb._report_is_valid_current(inv_v64, incident.REPORT_VERSION))
 
+    def test_32_1895o_outbound_event_gives_single_src_to_dest_no_computer_or_domain(self):
+        """18.95 (1o): An outbound event with src_ip, dest_ip, computer and domain MUST give
+        EXACTLY ONE address pair (src -> dest) and NO pair to computer or domain.
+        Account (subject->target) and mail (sender->recipient) pairs remain intact."""
+        from voyager import mapper_store
+
+        # 1. Direct canonical_directions check: no cross-product, no domain, no computer when dest_ip exists
+        got_out = {
+            "src_ip": "198.51.100.10",
+            "client_ip": "198.51.100.11",
+            "dest_ip": "203.0.113.50",
+            "computer": "wkstn01.example",
+            "host": "wkstn01.example",
+            "domain": "CORP",
+        }
+        pairs = mapper_store.canonical_directions(got_out)
+        addr_pairs = [p for p in pairs if p[2] == "src_to_dst"]
+        self.assertEqual(
+            addr_pairs, [("198.51.100.10", "203.0.113.50", "src_to_dst")],
+            f"outbound event must give exactly one src->dest address pair (no computer, no domain, no cross-product): {pairs}",
+        )
+
+        # Account & mail pairs still emitted cleanly
+        got_acct = {
+            "src_ip": "198.51.100.10", "dest_ip": "203.0.113.50",
+            "subject_account": "admin_a", "subject_domain": "CORP",
+            "target_account": "user_b", "target_domain": "CORP",
+            "sender": "alice@example", "recipient": "bob@example",
+        }
+        pairs_a = mapper_store.canonical_directions(got_acct)
+        self.assertIn(("corp\\admin_a", "corp\\user_b", "subject_to_target"), pairs_a)
+        self.assertIn(("alice@example", "bob@example", "sender_to_recipient"), pairs_a)
+        self.assertEqual([p for p in pairs_a if p[2] == "src_to_dst"],
+                         [("198.51.100.10", "203.0.113.50", "src_to_dst")])
+
+        # 2. Real RawSink ingest of an outbound network event carrying domain=CORP and reporting host=wkstn01.example
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        ed = Path(tmp) / "entities"
+        raw_dir = ed / "seeds" / "01_o" / "raw" / "net__fw"
+        raw_dir.mkdir(parents=True)
+        (ed / "case.json").write_text('{"seeds":[{"value":"198.51.100.10","slug":"01_o"}]}', encoding="utf-8")
+        sink = mapper_store.RawSink(ed, raw_dir, {"index": "net", "sourcetype": "fw:traffic"})
+        try:
+            t0 = 1700340000.0
+            sink.begin({"n": 1, "earliest": int(t0 - 60), "latest": int(t0 + 60)})
+            sink.rows([{
+                "_time": t0,
+                "host": "wkstn01.example",
+                "index": "net",
+                "sourcetype": "fw:traffic",
+                "_raw": "src_ip=198.51.100.10 dest_ip=203.0.113.50 domain=CORP dst_port=443 proto=tcp action=allow bytes=512",
+            }])
+            sink.commit({"n": 1, "earliest": int(t0 - 60), "latest": int(t0 + 60)}, 1)
+        finally:
+            sink.close()
+
+        con = sqlite3.connect(ed / "mapper.db")
+        rows = con.execute("SELECT src, dst, role FROM dir_bin").fetchall()
+        con.close()
+        self.assertEqual(rows, [("198.51.100.10", "203.0.113.50", "src_to_dst")],
+                         f"outbound RawSink event must store only src->dest, never domain or computer: {rows}")
+
+    def test_33_1895p_inbound_logon_client_and_computer_only_gives_client_to_computer(self):
+        """18.95 (1p): An inbound logon with a client address and computer only (no explicit dest)
+        MUST give exactly one pair: client -> computer. A local event with computer only gives none."""
+        from voyager import mapper_store
+
+        # Direct canonical_directions check
+        self.assertEqual(
+            mapper_store.canonical_directions({"client_ip": "198.51.100.20", "computer": "srv01.example"}),
+            [("198.51.100.20", "srv01.example", "src_to_dst")],
+        )
+        self.assertEqual(
+            mapper_store.canonical_directions({"computer": "srv01.example", "target_account": "user_p"}),
+            [],
+        )
+
+        # Real RawSink ingest of an inbound Windows 4624 logon (src_ip + computer, no explicit dest)
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        ed = Path(tmp) / "entities"
+        raw_dir = ed / "seeds" / "01_p" / "raw" / "win__sec"
+        raw_dir.mkdir(parents=True)
+        (ed / "case.json").write_text('{"seeds":[{"value":"srv01.example","slug":"01_p"}]}', encoding="utf-8")
+        sink = mapper_store.RawSink(ed, raw_dir, {"index": "win", "sourcetype": "XmlWinEventLog:Security"})
+        try:
+            t0 = 1700345000.0
+            sink.begin({"n": 1, "earliest": int(t0 - 60), "latest": int(t0 + 60)})
+            sink.rows([{
+                "_time": t0,
+                "host": "collector02.example",
+                "index": "win",
+                "sourcetype": "XmlWinEventLog:Security",
+                "_raw": "EventCode=4624 ComputerName=srv01.example IpAddress=198.51.100.20 TargetUserName=user_p LogonType=3",
+            }])
+            sink.commit({"n": 1, "earliest": int(t0 - 60), "latest": int(t0 + 60)}, 1)
+        finally:
+            sink.close()
+
+        con = sqlite3.connect(ed / "mapper.db")
+        rows = con.execute("SELECT src, dst, role FROM dir_bin").fetchall()
+        con.close()
+        self.assertEqual(rows, [("198.51.100.20", "srv01.example", "src_to_dst")],
+                         f"inbound logon must store exactly client_ip -> computer: {rows}")
+
+    def test_34_1895q_malformed_event_counted_and_per_tag_early_stop_reported_v66(self):
+        """18.95 (2q + Scope + REPORT_VERSION 66):
+          - A malformed event (or parser error) inside a source with role fields is counted in dir_stats
+            and reported in coverage (never silently swallowed).
+          - Early stop is per (run, tag), NOT per run; its named threshold is listed in Scope;
+            a tag that hits early stop is reported as stopped early (never silently treated as 'no role fields').
+          - REPORT_VERSION >= 66 rejects stored v65."""
+        from voyager import mapper_store
+        from voyager.analyzers import incident
+        from voyager.analyzers.incident import behaviour, temporal
+        from app.services import workbench as wb
+
+        # 1. Named early-stop threshold must exist and be listed in Scope
+        self.assertTrue(hasattr(mapper_store, "ROLE_PROBE_EARLY_STOP_MISSES"),
+                        "early-stop threshold must have a named label ROLE_PROBE_EARLY_STOP_MISSES")
+        early_n = int(mapper_store.ROLE_PROBE_EARLY_STOP_MISSES)
+        scope_items = incident.scope({"period": [1700350000.0, 1700360000.0], "series": {}}, {"steps": [], "context": [], "creds": []})
+        scope_txt = " ".join(f"{k} {v}" for k, v in scope_items).lower()
+        self.assertIn(str(early_n), scope_txt, f"Scope must list ROLE_PROBE_EARLY_STOP_MISSES ({early_n}): {scope_items}")
+        self.assertIn("early", scope_txt)
+
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        ed = Path(tmp) / "entities"
+        win_dir = ed / "seeds" / "01_a" / "raw" / "win__sec"
+        grp_dir = ed / "groups" / "g01_ab" / "raw" / "mix__log"
+        win_dir.mkdir(parents=True)
+        grp_dir.mkdir(parents=True)
+        case_obj = {
+            "seeds": [
+                {"value": "srv01.example", "slug": "01_a", "group": "g01_ab", "gi": 0},
+                {"value": "srv02.example", "slug": "02_b", "group": "g01_ab", "gi": 1},
+            ]
+        }
+        (ed / "case.json").write_text(json.dumps(case_obj), encoding="utf-8")
+
+        t_cut = 1700355000.0
+        # 2. Source WITH role fields containing 2 valid events + 2 malformed events (broken JSON & broken XML)
+        ws = mapper_store.RawSink(ed, win_dir, {"index": "win", "sourcetype": "XmlWinEventLog:Security"}, case=case_obj)
+        try:
+            ws.begin({"n": 1, "earliest": int(t_cut - 3600), "latest": int(t_cut)})
+            w_rows = [
+                {"_time": t_cut - 1800.0, "host": "col01.example", "index": "win", "sourcetype": "XmlWinEventLog:Security",
+                 "_raw": "EventCode=4624 ComputerName=srv01.example IpAddress=198.51.100.31 TargetUserName=user_q LogonType=3 seq=1"},
+                {"_time": t_cut - 1500.0, "host": "col01.example", "index": "win", "sourcetype": "XmlWinEventLog:Security",
+                 "_raw": '{"EventCode": 4624, "ComputerName": "srv01.example", "broken_truncated'},
+                {"_time": t_cut - 1200.0, "host": "col01.example", "index": "win", "sourcetype": "XmlWinEventLog:Security",
+                 "_raw": "<Event><System><EventID>4624</EventID><Computer>srv01.example"},
+                {"_time": t_cut - 900.0, "host": "col01.example", "index": "win", "sourcetype": "XmlWinEventLog:Security",
+                 "_raw": "EventCode=4624 ComputerName=srv01.example IpAddress=198.51.100.31 TargetUserName=user_q LogonType=3 seq=2"},
+            ]
+            ws.rows(w_rows)
+            ws.commit({"n": 1, "earliest": int(t_cut - 3600), "latest": int(t_cut)}, len(w_rows))
+        finally:
+            ws.close()
+
+        # 3. Group pull with TWO tags in the SAME run:
+        #    - tag "0" gets early_n + 10 unrecognised plain lines -> hits early stop for tag "0"
+        #    - tag "1" gets 3 valid Windows events AFTER tag "0" stopped -> tag "1" MUST STILL be measured!
+        gs = mapper_store.RawSink(ed, grp_dir, {"index": "mix", "sourcetype": "mix:log", "seeds": [0, 1]}, case=case_obj)
+        try:
+            gs.begin({"n": 1, "earliest": int(t_cut - 3600), "latest": int(t_cut)})
+            g_rows = [
+                {"_time": t_cut - 3000.0 + i * 10.0, "host": "mix01.example", "index": "mix", "sourcetype": "mix:log",
+                 "voyager_seeds": "0", "_raw": f"opaque unstructured telemetry blob #{i} for srv01.example"}
+                for i in range(early_n + 10)
+            ] + [
+                {"_time": t_cut - 600.0 + j * 60.0, "host": "col02.example", "index": "mix", "sourcetype": "mix:log",
+                 "voyager_seeds": "1",
+                 "_raw": f"EventCode=4624 ComputerName=srv02.example IpAddress=198.51.100.32 TargetUserName=user_q2 LogonType=3 seq={j}"}
+                for j in range(3)
+            ]
+            gs.rows(g_rows)
+            gs.commit({"n": 1, "earliest": int(t_cut - 3600), "latest": int(t_cut)}, len(g_rows))
+        finally:
+            gs.close()
+
+        con = sqlite3.connect(ed / "mapper.db")
+        stats_rows = {
+            (r, tg): (m, nr, pe, se, sk)
+            for r, tg, m, nr, pe, se, sk in con.execute(
+                "SELECT run, tag, measured, no_role, parse_errors, stopped_early, skipped_after_stop FROM dir_stats"
+            )
+        }
+        grp_tag1_dirs = con.execute(
+            "SELECT src, dst FROM dir_bin WHERE run = 'groups/g01_ab/raw/mix__log' AND tag = '1'"
+        ).fetchall()
+        con.close()
+
+        # Verify win__sec counted 2 measured and 2 parse_errors (NOT swallowed!)
+        w_st = stats_rows.get(("seeds/01_a/raw/win__sec", ""))
+        self.assertIsNotNone(w_st, f"dir_stats must record win__sec: {stats_rows}")
+        self.assertEqual(w_st[0], 2, f"win__sec must count 2 measured events: {w_st}")
+        self.assertEqual(w_st[2], 2, f"win__sec must count 2 malformed parse_errors: {w_st}")
+
+        # Verify group run stopped early on tag "0" ONLY, while tag "1" was still measured!
+        g0 = stats_rows.get(("groups/g01_ab/raw/mix__log", "0"))
+        g1 = stats_rows.get(("groups/g01_ab/raw/mix__log", "1"))
+        self.assertIsNotNone(g0)
+        self.assertEqual(g0[3], 1, f"tag '0' must be marked stopped_early=1: {g0}")
+        self.assertEqual(g0[4], 10, f"tag '0' must count 10 skipped_after_stop: {g0}")
+        self.assertIsNotNone(g1)
+        self.assertEqual(g1[0], 3, f"tag '1' must still be measured (early stop is per tag, not per run): {g1}")
+        self.assertEqual(g1[3], 0, f"tag '1' must NOT be stopped early: {g1}")
+        self.assertTrue(grp_tag1_dirs, "tag '1' must have dir_bin rows even after tag '0' stopped early")
+
+        # Verify coverage surfaces BOTH the malformed read failures AND the early stop!
+        ev_m = {
+            "anchor_id": "Q1",
+            "observations": [
+                {"obs_id": "Q1", "kind": "logon", "subject_typ": "host", "subject_val": "srv01.example",
+                 "target_typ": "host", "target_val": "dc01.example", "host": "dc01.example",
+                 "source": "win · XmlWinEventLog:Security", "time_kind": "point", "t0": t_cut, "t1": t_cut,
+                 "outcome": temporal.OUTCOME_EFFECT, "summary": "logon"},
+            ],
+            "aliases": [], "links": [],
+            "inference": {"hypotheses": {}, "paths": [], "post_reset_uses": [], "search_incomplete": False},
+        }
+        out = behaviour.build_behaviour_and_hypotheses(ed, {}, {"steps": [], "context": [], "creds": []}, ev_m, {})
+        cov_txt = (out.get("status_line", "") + " " + " ".join(out.get("coverage_notes") or ())).lower()
+        self.assertIn("could not be read", cov_txt, f"malformed events must be reported in coverage: {out}")
+        self.assertIn("stopped early", cov_txt, f"early-stopped tag must be reported as stopped early in coverage: {out}")
+
+        # REPORT_VERSION >= 66 rejects stored v65
+        self.assertGreaterEqual(incident.REPORT_VERSION, 66)
+        tmp_v65 = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp_v65, True)
+        inv_v65 = Path(tmp_v65) / "v65"
+        ed_v65 = inv_v65 / "entities"
+        ed_v65.mkdir(parents=True)
+        (ed_v65 / "incident_report.html").write_text(
+            '<!doctype html><meta name="voyager-report" content="65"><title>Old</title>' + (" " * 600) + "</html>",
+            encoding="utf-8",
+        )
+        self.assertFalse(wb._report_is_valid_current(inv_v65, incident.REPORT_VERSION))
+
 
 if __name__ == "__main__":
     unittest.main()
