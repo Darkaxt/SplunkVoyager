@@ -364,6 +364,7 @@ def _scan_raw_requests(rq: Path) -> dict | None:
     import gzip
     h = hashlib.sha256()
     lines = 0
+    total_reqs = 0
     targets: set[tuple[str, str]] = set()
     reqs_by_target: dict[tuple[str, str], int] = {}
     try:
@@ -387,9 +388,11 @@ def _scan_raw_requests(rq: Path) -> dict | None:
                 if cnt < 0:
                     return None
                 lines += 1
+                rc = max(1, cnt)
+                total_reqs += rc
                 key = (site, path)
                 targets.add(key)
-                reqs_by_target[key] = reqs_by_target.get(key, 0) + max(1, cnt)
+                reqs_by_target[key] = reqs_by_target.get(key, 0) + rc
     except (OSError, ValueError, UnicodeDecodeError):
         return None
     if lines <= 0:
@@ -397,76 +400,146 @@ def _scan_raw_requests(rq: Path) -> dict | None:
     return {
         "sha256": h.hexdigest().lower(),
         "lines": lines,
+        "total_requests": total_reqs,
         "targets": targets,
         "reqs_by_target": reqs_by_target,
     }
 
 
-def _network_derived_covers_raw(nd: Path) -> bool:
-    """Strict fail-closed gate: every derived proof artifact must exist, reconcile internally,
-    carry a verified source_sha256 matching EVERY present raw requests sibling (.gz and plain),
-    and reconcile attack.db targets/counts against the raw requests."""
+def _analysis_json_covered(p: Path, adb: dict, want_sha: str) -> bool:
+    """Prove that an analysis.json(.gz) file matches the source recorded by attack.db (never delete
+    unverified analysis.json(.gz))."""
+    import gzip
+    if not p.is_file() or p.stat().st_size == 0:
+        return False
+    store_meta = adb.get("store") or {}
+    want_analysis_sha = str(store_meta.get("analysis_sha256") or "").strip().lower()
+    if not want_sha and not want_analysis_sha:
+        return False
+    try:
+        opener = gzip.open if p.name.endswith(".gz") else open
+        with opener(p, "rb") as fh:
+            raw = fh.read()
+        got_file_sha = hashlib.sha256(raw).hexdigest().lower()
+        data = json.loads(raw.decode("utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    units = data.get("units")
+    meta = data.get("meta")
+    if not isinstance(units, list) or not isinstance(meta, dict):
+        return False
+    if want_analysis_sha:
+        if got_file_sha != want_analysis_sha:
+            return False
+    else:
+        got_src_sha = str(meta.get("source_sha256") or "").strip().lower()
+        if not got_src_sha or got_src_sha != want_sha:
+            return False
+    if len(units) != adb["payloads"]:
+        return False
+    return True
+
+
+def _network_removable_inputs(nd: Path) -> tuple[set[str], set[str]]:
+    """Return (removable_files, removable_dirs) for a network run, verifying EVERY input individually.
+    Any input whose coverage cannot be cryptographically & quantitatively proven is kept."""
     adb = _attack_db_info(nd / "attack.db")
     if adb is None:
-        return False
+        return set(), set()
     if not (_view_valid(nd) and _findings_valid(nd) and _report_valid(nd)):
-        return False
+        return set(), set()
 
     # Reconcile analysis.view.json metadata with attack.db
     try:
         vdata = json.loads((nd / "analysis.view.json").read_text(encoding="utf-8"))
         vv = (vdata.get("meta") or {}).get("voyager_view") or {}
         if len(vdata.get("units") or []) > adb["payloads"]:
-            return False
+            return set(), set()
         if int(vv.get("attack_units") or 0) > adb["payloads"]:
-            return False
+            return set(), set()
         view_sha = str((vdata.get("meta") or {}).get("source_sha256") or "").strip().lower()
     except (OSError, ValueError, TypeError, AttributeError):
-        return False
-
-    # If export/manifest.json exists, every planned window must be cleanly done (never unfinished/failed).
-    exp_man = nd / "export" / "manifest.json"
-    if exp_man.is_file():
-        try:
-            mdata = json.loads(exp_man.read_text(encoding="utf-8"))
-            wins = mdata.get("windows") if isinstance(mdata, dict) else None
-            if isinstance(wins, list) and any(
-                not isinstance(w, dict) or str(w.get("state") or "").lower() != "done" or w.get("truncated")
-                for w in wins
-            ):
-                return False
-        except (OSError, ValueError):
-            return False
+        return set(), set()
 
     ameta = adb.get("analysis_meta") or {}
     want_sha = str(ameta.get("source_sha256") or "").strip().lower()
     if view_sha and want_sha and view_sha != want_sha:
-        return False
+        return set(), set()
 
+    rem_files: set[str] = set()
+    rem_dirs: set[str] = set()
+    stream = _is_stream_run(nd)
+
+    # 1. Verify ALL present raw requests.jsonl(.gz) siblings together (fail closed if missing SHA or any sibling diverges).
     raw_files = [nd / n for n in ("requests.jsonl.gz", "requests.jsonl") if (nd / n).is_file()]
+    req_info = None
+    requests_verified = False
     if raw_files:
-        # Fail closed when source_sha256 is missing for any present raw requests file.
         if not want_sha:
-            return False
+            return set(), set()
         for rq in raw_files:
             if rq.stat().st_size == 0:
-                return False
+                return set(), set()
             rinfo = _scan_raw_requests(rq)
             if rinfo is None or rinfo["sha256"] != want_sha:
-                return False
-            # Reconcile attack.db targets and counts against the raw requests file.
+                return set(), set()
             if adb["targets"] > len(rinfo["targets"]):
-                return False
+                return set(), set()
             if not adb["db_targets"].issubset(rinfo["targets"]):
-                return False
+                return set(), set()
             for tkey, max_reqs in adb["db_max_grp_reqs"].items():
                 if max_reqs > rinfo["reqs_by_target"].get(tkey, 0):
-                    return False
+                    return set(), set()
             for rec_k in ("input_records", "total_records", "records"):
                 rec_v = ameta.get(rec_k)
                 if isinstance(rec_v, int) and rec_v > 0 and rec_v != rinfo["lines"]:
-                    return False
-    return True
+                    return set(), set()
+            req_info = rinfo
+        requests_verified = True
+        for rq in raw_files:
+            rem_files.add(rq.name)
+
+    # 2. export/ and slices/ are removable ONLY when a verified requests file with matching SHA was merged from them.
+    if requests_verified and req_info is not None:
+        exp_dir = nd / "export"
+        if exp_dir.is_dir():
+            exp_man = exp_dir / "manifest.json"
+            if exp_man.is_file():
+                try:
+                    mdata = json.loads(exp_man.read_text(encoding="utf-8"))
+                    wins = mdata.get("windows") if isinstance(mdata, dict) else None
+                    if isinstance(wins, list) and wins and all(
+                        isinstance(w, dict) and str(w.get("state") or "").lower() == "done" and not w.get("truncated")
+                        for w in wins
+                    ):
+                        expected_rows = sum(int(w.get("records") or 0) for w in wins)
+                        if expected_rows > 0 and expected_rows in (req_info["lines"], req_info["total_requests"]):
+                            rem_dirs.add("export")
+                except (OSError, ValueError, TypeError):
+                    pass
+        if (nd / "slices").is_dir():
+            rem_dirs.add("slices")
+
+    # 3. analysis.json(.gz) is removable ONLY when its own source hash/unit count matches attack.db.
+    for fn in ("analysis.json.gz", "analysis.json"):
+        p = nd / fn
+        if not p.is_file():
+            continue
+        if stream and fn == "analysis.json.gz" and p.stat().st_size < 10_000_000:
+            continue
+        if _analysis_json_covered(p, adb, want_sha):
+            rem_files.add(fn)
+
+    return rem_files, rem_dirs
+
+
+def _network_derived_covers_raw(nd: Path) -> bool:
+    """Strict fail-closed gate: returns True only when derived artifacts exist, reconcile cleanly,
+    and at least one obsolete raw/intermediate input is individually proven covered."""
+    rem_files, rem_dirs = _network_removable_inputs(nd)
+    return bool(rem_files or rem_dirs)
 
 
 def _is_stream_run(nd: Path) -> bool:
@@ -827,8 +900,9 @@ def compact_network_run(nd: Path, log=None) -> dict:
             else:
                 rtmp.unlink(missing_ok=True)
 
-    # Iron rule: NEVER remove raw files unless derived proof artifacts are non-empty & verifiably cover them.
-    if not _network_derived_covers_raw(nd):
+    # Iron rule: NEVER remove any raw/intermediate input unless it is individually proven covered.
+    rem_files, rem_dirs = _network_removable_inputs(nd)
+    if not rem_files and not rem_dirs:
         after = _dir_size(nd)
         return {
             "converted": converted,
@@ -836,21 +910,22 @@ def compact_network_run(nd: Path, log=None) -> dict:
             "bytes_before": before,
             "bytes_after": after,
             "reclaimed_bytes": max(0, before - after),
-            "skipped": "derived proof artifacts missing, empty, or do not cover raw requests",
+            "skipped": "derived proof artifacts missing, empty, or do not cover raw inputs",
         }
 
-    stream = _is_stream_run(nd)
     for fn in _LEGACY_NET_FILES:
+        if fn not in rem_files:
+            continue
         p = nd / fn
         if p.is_file():
             try:
-                if stream and fn == "analysis.json.gz" and p.stat().st_size < 10_000_000:
-                    continue
                 p.unlink()
                 removed.append(fn)
             except OSError:
                 pass
     for dn in _LEGACY_NET_DIRS:
+        if dn not in rem_dirs:
+            continue
         p = nd / dn
         if p.is_dir():
             try:
@@ -1293,17 +1368,31 @@ def _report_parity_digest(ed: Path) -> tuple[str, list] | None:
 
 def _backup_sqlite(src_con: sqlite3.Connection, dst_path: Path) -> bool:
     """Create a read-only safety snapshot of mapper.db using SQLite's online backup API.
+    When `src_con` already holds BEGIN IMMEDIATE (no writes yet), backs up through a separate
+    read-only connection to avoid self-deadlocking SQLite's backup API while keeping writers locked out.
     For manual owner-initiated inspection/restore only; NEVER auto-restored over live data."""
     dst_path.unlink(missing_ok=True)
-    bcon = sqlite3.connect(str(dst_path), timeout=30)
+    bcon = sqlite3.connect(str(dst_path), timeout=15)
+    rcon = None
     try:
-        src_con.backup(bcon)
+        if src_con.in_transaction:
+            row = src_con.execute("PRAGMA database_list").fetchone()
+            src_file = Path(row[2]) if row and row[2] else None
+            if src_file is not None and src_file.is_file():
+                rcon = sqlite3.connect(f"file:{src_file.as_posix()}?mode=ro", uri=True, timeout=15)
+                rcon.backup(bcon)
+            else:
+                src_con.backup(bcon)
+        else:
+            src_con.backup(bcon)
         chk = bcon.execute("PRAGMA quick_check").fetchone()
         return bool(chk and str(chk[0]).lower() == "ok")
     except sqlite3.Error:
         dst_path.unlink(missing_ok=True)
         return False
     finally:
+        if rcon is not None:
+            rcon.close()
         bcon.close()
 
 
@@ -1336,7 +1425,7 @@ def compact_mapper_db(ed: Path, *, pre_swap_check=None, swap_lock=None, log=None
     backup_removed = False
     try:
         con.execute(f"PRAGMA busy_timeout={BUSY_TIMEOUT_S * 1000}")
-        # 1. Mandatory safety backup BEFORE pruning: no room or failed backup -> abort without touching DB.
+        # 1. Check disk space for mandatory safety backup before starting; backup itself runs INSIDE BEGIN IMMEDIATE.
         try:
             free = shutil.disk_usage(str(db_path.parent)).free
         except OSError:
@@ -1347,11 +1436,6 @@ def compact_mapper_db(ed: Path, *, pre_swap_check=None, swap_lock=None, log=None
                 log(f"Skipping mapper.db pruning: only {free / 2**20:,.1f} MB free "
                     f"(need {needed / 2**20:,.1f} MB for mandatory safety backup)")
                 aborted = True
-            else:
-                made_backup = _backup_sqlite(con, backup_path)
-                if not made_backup:
-                    log("Skipping mapper.db pruning: failed to create mandatory safety backup")
-                    aborted = True
 
         parity_before = _report_parity_digest(ed) if not aborted else None
         proof_before = None
@@ -1359,34 +1443,41 @@ def compact_mapper_db(ed: Path, *, pre_swap_check=None, swap_lock=None, log=None
 
         if not aborted:
             # 2. Single BEGIN IMMEDIATE transaction serializes with all other writers cleanly;
-            #    recompute _anomalous_context INSIDE the reserved write lock so no hit lands in the gap.
+            #    take mandatory safety backup AND recompute _anomalous_context INSIDE the reserved write lock.
             try:
                 con.execute("BEGIN IMMEDIATE")
-                tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-                anom_hours, anom_windows, anom_ok = _anomalous_context(ed, con, tables)
-                if not anom_ok:
-                    con.execute("ROLLBACK")
-                    aborted = True
-                    log("Skipping mapper.db pruning: anomaly analysis unavailable (fail-closed protection)")
-                else:
-                    inv_before = _invariant_counts(con, tables)
-                    proof_before = _protected_proof_snapshot(con, tables, anom_hours, anom_windows)
-                    kind_ex_dropped = _compact_kind_ex(con, tables, anom_hours, anom_windows)
-                    auth_raw_stripped = _compact_auth_blocks(con, tables, anom_hours)
-                    _mapper_meta_set(con, "compacted_version", str(COMPACT_VERSION))
-                    _mapper_meta_set(con, "compacted_at", str(time.time()))
-                    inv_after = _invariant_counts(con, tables)
-                    proof_ok, proof_err = _verify_protected_proof(con, tables, proof_before)
-                    if inv_after != inv_before or not proof_ok:
+                if before > 0:
+                    made_backup = _backup_sqlite(con, backup_path)
+                    if not made_backup:
                         con.execute("ROLLBACK")
-                        kind_ex_dropped = 0
-                        auth_raw_stripped = 0
+                        log("Skipping mapper.db pruning: failed to create mandatory safety backup")
                         aborted = True
-                        rolled_back = True
-                        log(f"Aborted mapper.db prune via SQLite ROLLBACK: "
-                            f"{proof_err or f'invariant mismatch (before={inv_before}, after={inv_after})'}")
+                if not aborted:
+                    tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                    anom_hours, anom_windows, anom_ok = _anomalous_context(ed, con, tables)
+                    if not anom_ok:
+                        con.execute("ROLLBACK")
+                        aborted = True
+                        log("Skipping mapper.db pruning: anomaly analysis unavailable (fail-closed protection)")
                     else:
-                        con.execute("COMMIT")
+                        inv_before = _invariant_counts(con, tables)
+                        proof_before = _protected_proof_snapshot(con, tables, anom_hours, anom_windows)
+                        kind_ex_dropped = _compact_kind_ex(con, tables, anom_hours, anom_windows)
+                        auth_raw_stripped = _compact_auth_blocks(con, tables, anom_hours)
+                        _mapper_meta_set(con, "compacted_version", str(COMPACT_VERSION))
+                        _mapper_meta_set(con, "compacted_at", str(time.time()))
+                        inv_after = _invariant_counts(con, tables)
+                        proof_ok, proof_err = _verify_protected_proof(con, tables, proof_before)
+                        if inv_after != inv_before or not proof_ok:
+                            con.execute("ROLLBACK")
+                            kind_ex_dropped = 0
+                            auth_raw_stripped = 0
+                            aborted = True
+                            rolled_back = True
+                            log(f"Aborted mapper.db prune via SQLite ROLLBACK: "
+                                f"{proof_err or f'invariant mismatch (before={inv_before}, after={inv_after})'}")
+                        else:
+                            con.execute("COMMIT")
             except BaseException as exc:
                 if con.in_transaction:
                     try:

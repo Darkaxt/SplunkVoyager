@@ -226,7 +226,8 @@ class StorageCompactTest(unittest.TestCase):
         _make_attack_db(nd_partial / "attack.db", populated=True, full_schema=False)
         (nd_partial / "requests.jsonl").write_text('{"site":"p.test"}\n' * 50, encoding="utf-8")
 
-        # 3. Valid non-empty derived files covering requests.jsonl
+        # 3. Valid non-empty derived files covering requests.jsonl, export/manifest.json, and analysis.json.gz
+        import gzip
         nd_ok = inv / "network" / "net-ok"
         (nd_ok / "export").mkdir(parents=True)
         (nd_ok / "slices").mkdir(parents=True)
@@ -235,8 +236,15 @@ class StorageCompactTest(unittest.TestCase):
         req_sha = hashlib.sha256(req_bytes).hexdigest()
         _make_valid_net_derived(nd_ok, source_sha256=req_sha)
         (nd_ok / "export" / "part-0001.jsonl").write_text("x" * 10000, encoding="utf-8")
+        (nd_ok / "export" / "manifest.json").write_text(json.dumps({
+            "version": 1, "windows": [{"n": 1, "state": "done", "records": 500}],
+        }), encoding="utf-8")
         (nd_ok / "slices" / "s0001.jsonl").write_text("y" * 5000, encoding="utf-8")
-        (nd_ok / "analysis.json.gz").write_bytes(b"g" * 10000)
+        with gzip.open(nd_ok / "analysis.json.gz", "wb") as gz:
+            gz.write(json.dumps({
+                "meta": {"source_sha256": req_sha},
+                "units": [{"unit_id": "u1", "effective_category": "sqli"}],
+            }).encode("utf-8"))
 
         # 4. Valid derived files whose source_sha256 mismatches requests.jsonl
         nd_mismatch = inv / "network" / "net-mismatch"
@@ -954,22 +962,25 @@ class StorageCompactTest(unittest.TestCase):
                 c2.close()
             return real_vac(db_path, conn, **kw)
 
-        real_backup = sc._backup_sqlite
+        real_parity = sc._report_parity_digest
+        raced = []
 
-        def _commit_after_backup(src_con, dst_path):
-            ok = real_backup(src_con, dst_path)
-            c2 = sqlite3.connect(str(db), timeout=30)
-            try:
-                c2.execute(
-                    "INSERT INTO anom_hit (h, run, t, idx, st, host, rules, raw) VALUES (?,?,?,?,?,?,?,?)",
-                    (b"peer_after_backup", run, 1765999800.0, "app", "app:log", "SRV01", "web.sqli", "peer commit after backup"),
-                )
-                c2.commit()
-            finally:
-                c2.close()
-            return ok
+        def _commit_before_tx(ed_arg):
+            got = real_parity(ed_arg)
+            if not raced:
+                raced.append(True)
+                c2 = sqlite3.connect(str(db), timeout=30)
+                try:
+                    c2.execute(
+                        "INSERT INTO anom_hit (h, run, t, idx, st, host, rules, raw) VALUES (?,?,?,?,?,?,?,?)",
+                        (b"peer_after_backup", run, 1765999800.0, "app", "app:log", "SRV01", "web.sqli", "peer commit after backup"),
+                    )
+                    c2.commit()
+                finally:
+                    c2.close()
+            return got
 
-        with mock.patch.object(sc, "_backup_sqlite", side_effect=_commit_after_backup), \
+        with mock.patch.object(sc, "_report_parity_digest", side_effect=_commit_before_tx), \
                 mock.patch.object(sc, "_vacuum_in_place", side_effect=_commit_before_vac):
             res = sc.compact_mapper_db(ed)
 
@@ -1191,23 +1202,26 @@ class StorageCompactTest(unittest.TestCase):
         finally:
             con.close()
 
-        # Commit a new anom_hit right during _backup_sqlite (before BEGIN IMMEDIATE acquires the write lock)
-        real_backup = sc._backup_sqlite
+        # Commit a new anom_hit right during pre-tx _report_parity_digest (just before BEGIN IMMEDIATE acquires lock)
+        real_parity = sc._report_parity_digest
+        raced = []
 
-        def _backup_then_race_hit(src_con, dst_path):
-            ok = real_backup(src_con, dst_path)
-            c2 = sqlite3.connect(str(db), timeout=10)
-            try:
-                c2.execute(
-                    "INSERT INTO anom_hit (h, run, t, idx, st, host, rules, raw) VALUES (?,?,?,?,?,?,?,?)",
-                    (b"race_hit_25", run, race_hr + 60, "app", "app:log", "SRV01", "web.sqli", "late anomaly hit"),
-                )
-                c2.commit()
-            finally:
-                c2.close()
-            return ok
+        def _parity_then_race_hit(ed_arg):
+            got = real_parity(ed_arg)
+            if not raced:
+                raced.append(True)
+                c2 = sqlite3.connect(str(db), timeout=10)
+                try:
+                    c2.execute(
+                        "INSERT INTO anom_hit (h, run, t, idx, st, host, rules, raw) VALUES (?,?,?,?,?,?,?,?)",
+                        (b"race_hit_25", run, race_hr + 60, "app", "app:log", "SRV01", "web.sqli", "late anomaly hit"),
+                    )
+                    c2.commit()
+                finally:
+                    c2.close()
+            return got
 
-        with mock.patch.object(sc, "_backup_sqlite", side_effect=_backup_then_race_hit):
+        with mock.patch.object(sc, "_report_parity_digest", side_effect=_parity_then_race_hit):
             res = sc.compact_mapper_db(ed)
         self.assertFalse(res["aborted"])
         con = sqlite3.connect(str(db))
@@ -1334,6 +1348,92 @@ class StorageCompactTest(unittest.TestCase):
         self.assertEqual(row["status"], "stale")
         self.assertIn(1, row.get("stale_windows") or [])
         self.assertNotIn(2, row.get("stale_windows") or [])
+
+    def test_network_no_requests_keeps_export_parts_and_unverified_analysis_json(self):
+        """Every deleted network input must be proven covered: without a verified requests.jsonl(.gz),
+        export/ parts and unverified analysis.json(.gz) MUST survive; mismatched export manifest counts
+        must keep export/."""
+        import gzip
+        inv = self.root / "case-net-item5"
+
+        # 5a. No requests file + export parts -> export/ MUST survive
+        nd_exp = inv / "network" / "net-noreq-exp"
+        (nd_exp / "export").mkdir(parents=True)
+        (nd_exp / "export" / "part-0001.jsonl").write_text('{"site":"app.example.test","uri_path":"/login"}\n', encoding="utf-8")
+        (nd_exp / "export" / "manifest.json").write_text(json.dumps({
+            "version": 1, "windows": [{"n": 1, "state": "done", "records": 1}],
+        }), encoding="utf-8")
+        _make_valid_net_derived(nd_exp, source_sha256="a" * 64)
+        sc.compact_network_run(nd_exp)
+        self.assertTrue((nd_exp / "export" / "part-0001.jsonl").is_file(),
+                        "export/ deleted when no requests file was present!")
+
+        # 5b. No requests file + analysis.json(.gz) with no recorded source hash -> MUST survive
+        nd_ana = inv / "network" / "net-noreq-ana"
+        nd_ana.mkdir(parents=True)
+        ana_payload = json.dumps({"meta": {}, "units": [{"unit_id": "u1"}]}).encode("utf-8")
+        (nd_ana / "analysis.json").write_bytes(ana_payload)
+        with gzip.open(nd_ana / "analysis.json.gz", "wb") as gz:
+            gz.write(ana_payload)
+        _make_valid_net_derived(nd_ana, source_sha256=None)
+        sc.compact_network_run(nd_ana)
+        self.assertTrue((nd_ana / "analysis.json").is_file(),
+                        "analysis.json deleted without recorded source hash!")
+        self.assertTrue((nd_ana / "analysis.json.gz").is_file(),
+                        "analysis.json.gz deleted without recorded source hash!")
+
+        # 5c. Present requests file with matching SHA, but export/manifest.json record count disagrees -> keep export/
+        nd_badman = inv / "network" / "net-badman"
+        (nd_badman / "export").mkdir(parents=True)
+        req_bytes = b'{"site":"app.example.test","uri_path":"/login","count":5}\n' * 10
+        req_sha = hashlib.sha256(req_bytes).hexdigest()
+        (nd_badman / "requests.jsonl").write_bytes(req_bytes)
+        (nd_badman / "export" / "part-0001.jsonl").write_text('{"_raw":"req"}\n', encoding="utf-8")
+        (nd_badman / "export" / "manifest.json").write_text(json.dumps({
+            "version": 1, "windows": [{"n": 1, "state": "done", "records": 999}],
+        }), encoding="utf-8")
+        _make_valid_net_derived(nd_badman, source_sha256=req_sha)
+        sc.compact_network_run(nd_badman)
+        self.assertTrue((nd_badman / "export" / "part-0001.jsonl").is_file(),
+                        "export/ deleted despite manifest record count mismatch!")
+
+    def test_backup_taken_inside_begin_immediate_transaction(self):
+        """Safety backup must be taken AFTER BEGIN IMMEDIATE so no routine example committed
+        in the pre-transaction gap can be pruned without being captured in mapper.backup.db."""
+        inv = self.root / "case-bkp-tx"
+        ed = inv / "entities"
+        run = "seeds/01_alice/raw/app__log"
+        (ed / run).mkdir(parents=True)
+        (ed / run / "node.json").write_text('{"index": "app", "sourcetype": "app:log"}', encoding="utf-8")
+        db = ed / "mapper.db"
+        base_hr = (1765000800 // 3600) * 3600
+        con = sqlite3.connect(str(db))
+        try:
+            con.executescript(ms.SCHEMA + auth_store.SCHEMA + ANOM_SCHEMA)
+            for i in range(20):
+                hr = base_hr + i * 3600
+                raw = f"2026-12-10 00:00:00 routine seq={i} " + ("m" * 100)
+                h = hashlib.sha1(raw.encode()).digest()
+                con.execute("INSERT INTO sample_ev (h, t, raw) VALUES (?,?,?)", (h, hr + 5, raw))
+                ev_id = con.execute("SELECT id FROM sample_ev WHERE h = ?", (h,)).fetchone()[0]
+                if i == 0:
+                    con.execute("INSERT INTO kind VALUES (?,?,?,?,?,?,?)", (run, "", "sig-b", 20, hr, hr + 20 * 3600, ev_id))
+                con.execute("INSERT INTO kind_ex VALUES (?,?,?,?,?)", (run, "", "sig-b", hr, ev_id))
+            con.commit()
+        finally:
+            con.close()
+
+        in_tx_seen = []
+        real_backup = sc._backup_sqlite
+
+        def _spy_backup(src_con, dst_path, **kw):
+            in_tx_seen.append(bool(src_con.in_transaction))
+            return real_backup(src_con, dst_path, **kw)
+
+        with mock.patch.object(sc, "_backup_sqlite", side_effect=_spy_backup):
+            res = sc.compact_mapper_db(ed)
+        self.assertFalse(res["aborted"])
+        self.assertEqual(in_tx_seen, [True], "safety backup was taken outside BEGIN IMMEDIATE!")
 
 
 if __name__ == "__main__":
