@@ -87,7 +87,7 @@ _UNVERIFIED_BURST_RULES = frozenset({
 })
 # the report's format: raised when a release changes what the report says, so opening an investigation writes its
 # report again once (L6); not the app version, so an unrelated update rewrites nothing
-REPORT_VERSION = 61                       # Release 18.90: Stage D unlock-at-source B1, canonical independent sources B2, exact effect citations B3, benign contradiction & credible alternatives B4, concrete lead lines B5, minors 1-3
+REPORT_VERSION = 62                       # Release 18.91: unified PrincipalResolver lockout/unlock decision across Stage C, auth/report.analyse, logons.after_failures, and workspace
 SEV_ORDER = {"high": 0, "medium": 1, "low": 2}
 
 _KEY = re.compile(r"(-----BEGIN [A-Z ]*PRIVATE KEY-{0,5})(.*?)(-----END [A-Z ]*PRIVATE KEY-----|$)", re.S)
@@ -2276,9 +2276,11 @@ def prepare(ed, res=None, log=None):
     except Exception as exc:                             # noqa: BLE001 - record explicit failure, never silent zero
         auth_failed = 1
         auth_err = f"Auth event read failed ({type(exc).__name__})"
+    from voyager.analyzers.incident import temporal as _temporal
+    lk_ctx = _temporal.build_auth_lockout_context(all_auth)
     lg = [e for e in all_auth if e["kind"] == "logon"]
     seeds = _seed_values(ed)
-    logon_steps = logons.steps(lg, seeds=seeds, all_events=all_auth)
+    logon_steps = logons.steps(lg, seeds=seeds, all_events=all_auth, lockout_ctx=lk_ctx)
     for i, f in enumerate(logon_steps):
         f["id"] = f"l{i + 1}"
         res["findings"].append(f)
@@ -2308,7 +2310,7 @@ def prepare(ed, res=None, log=None):
     }
     res["findings"].sort(key=lambda f: (f["t0"] if f["t0"] is not None else float("inf"),
                                         SEV_ORDER.get(f["sev"], 2), f["cat"], f["source"]))
-    an = logons.analysis(all_auth)
+    an = logons.analysis(all_auth, lockout_ctx=lk_ctx)
     acct_hr = {}
     for e in lg:
         if e.get("t") is not None and e.get("account"):
@@ -2322,7 +2324,7 @@ def prepare(ed, res=None, log=None):
                 hc[2] += 1
             else:
                 hc[1] += 1
-    res["logons"] = {"analysis": an, "after": logons.after_failures(lg, all_events=all_auth), "rows": logons.account_rows(an),
+    res["logons"] = {"analysis": an, "after": logons.after_failures(lg, all_events=all_auth, lockout_ctx=lk_ctx), "rows": logons.account_rows(an),
                      "acct_hourly": {k: [[h, c[0], c[1], c[2]] for h, c in sorted(v.items())] for k, v in acct_hr.items()},
                      "times": sorted((e["t"], e["result"], e.get("sourcetype") or "") for e in lg
                                      if e["t"] is not None),

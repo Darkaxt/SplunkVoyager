@@ -62,27 +62,13 @@ def _src(e):
     return e["src_ip"] or e["src_host"] or "(unknown)"
 
 
-def _is_reactivation_event(e):
-    """True when an auth/account event represents a legitimate account unlock or re-enable."""
-    code0 = str(e.get("code") or "").strip().split(" ", 1)[0]
-    if code0 in ("4767", "4722"):
-        return True
-    meaning = str(e.get("meaning") or "").lower()
-    if "unlock" in meaning or "account enabled" in meaning or "user enabled" in meaning:
-        return True
-    return False
-
-
-def analyse(events):
+def analyse(events, lockout_ctx=None):
+    from voyager.analyzers.incident import temporal
     logons = [e for e in events if e["kind"] == "logon"]
-    react_by_acct = defaultdict(list)
-    for e in events:
-        if e.get("t") is not None and _is_reactivation_event(e):
-            ak = str(e.get("account") or "").strip().lower()
-            if ak:
-                react_by_acct[ak].append(float(e["t"]))
-    for ak in react_by_acct:
-        react_by_acct[ak].sort()
+    lk_ctx = lockout_ctx if lockout_ctx is not None else temporal.build_auth_lockout_context(events)
+    resolve_ev = lk_ctx["resolve_event"]
+    lks_by_p = lk_ctx["lockouts_by_principal"]
+    reacts_by_p = lk_ctx["reacts_by_principal"]
 
     acc = defaultdict(lambda: {"n": Counter(), "first": {}, "last": {}, "src": Counter(), "programs": Counter(),
                                "os_users": Counter(), "via": Counter(), "codes": Counter(), "seq": []})
@@ -104,25 +90,29 @@ def analyse(events):
         fails = [x for x in a["seq"] if x["result"] != "success"]
         succ_after = next((x for x in a["seq"] if x["result"] == "success" and fails and x["t"] >= fails[0]["t"]), None)
         locked_t = a["first"].get("locked")
-        ak = str(account or "").strip().lower()
-        reacts = react_by_acct.get(ak) or ()
-        lock_ts = sorted(float(x["t"]) for x in a["seq"] if x["result"] == "locked" and x["t"] is not None)
         succ_after_lock = None
-        if lock_ts:
-            for x in a["seq"]:
-                if x["result"] != "success" or x.get("t") is None:
-                    continue
-                xt = float(x["t"])
-                prior_lks = [tl for tl in lock_ts if tl < xt]
-                if not prior_lks:
-                    continue
-                t_lk = prior_lks[-1]
-                if not any(t_lk <= tr <= xt for tr in reacts):
-                    succ_after_lock = x["t"]
-                    break
-        unlocked_after_lock = bool(
-            lock_ts and any(tr >= lock_ts[-1] for tr in reacts) and succ_after_lock is None
-        )
+        for x in a["seq"]:
+            if x["result"] != "success" or x.get("t") is None:
+                continue
+            cp = resolve_ev(x)
+            if cp and temporal.classify_lockout_at(cp, float(x["t"]), lks_by_p, reacts_by_p)[0] == "compromise":
+                succ_after_lock = x["t"]
+                break
+        lock_evs = [x for x in a["seq"] if x["result"] == "locked" and x.get("t") is not None]
+        unlocked_after_lock = False
+        if lock_evs and succ_after_lock is None:
+            lock_ts_by_cp = defaultdict(list)
+            for lx in lock_evs:
+                lcp = resolve_ev(lx)
+                if lcp:
+                    lock_ts_by_cp[lcp].append(float(lx["t"]))
+            if lock_ts_by_cp:
+                for lcp in lock_ts_by_cp:
+                    lock_ts_by_cp[lcp].sort()
+                unlocked_after_lock = all(
+                    temporal.classify_lockout_at(lcp, float("inf"), lock_ts_by_cp, reacts_by_p)[0] == "unlocked"
+                    for lcp in lock_ts_by_cp
+                )
         accounts.append({"account": account, "target": target, "target_host": th,
                          **{r: a["n"][r] for r in RESULTS}, "attempts": sum(a["n"].values()),
                          "first_failure": fails[0]["t"] if fails else None, "last_failure": fails[-1]["t"] if fails else None,

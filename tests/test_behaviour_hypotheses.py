@@ -1073,6 +1073,141 @@ class StageDBehaviourAndHypothesesTests(unittest.TestCase):
             digest._incident(ed, {}, lambda s: s, lambda k: "S1", 0.0, None)
         self.assertEqual(m_snap.call_count, 1, f"digest._incident called workspace.snapshot {m_snap.call_count} times (must be <= 1!)")
 
+    def test_16_1891_unified_principal_unlock_decision_and_cross_domain_counter_case(self):
+        """18.91 (REPORT_VERSION 62): ONE unlock decision, ONE PrincipalResolver identity across
+        temporal.extract_production_evidence, auth.report.analyse, logons.after_failures/steps,
+        workspace._account_profiles/_assess_exposure_and_compromise, and behaviour/markdown.
+          - Same principal named differently on 4767 (bare user_x + domain CORP, or user_x@corp.example):
+            NO compromise_logon, logons row NOT after_lock, NO 'after a lockout' in auth.valid,
+            at_risk_count == 0, compromise_count == 0, lead cites unlock.
+          - Counter-case: 4767 unlock for a DIFFERENT domain (OTHER\\user_x / user_x@other.example):
+            MUST stay compromise everywhere (compromise_logon, after_lock, auth.valid 'after a lockout',
+            compromise_count >= 1, compromise lead without unlock)."""
+        from voyager import mapper_store
+        from voyager.analyzers import anomalies as anom_mod, incident
+        from voyager.analyzers.auth import store as auth_store
+        from voyager.analyzers.incident import temporal, workspace
+        from app.services import workbench as wb
+
+        def _mk_ev(t, host, account, target, code, result, meaning, ip, logon_id, kind="logon"):
+            return {
+                "t": t, "sourcetype": "XmlWinEventLog:Security", "host": host, "target_host": host,
+                "kind": kind, "account": account, "target": target, "code": code, "result": result,
+                "meaning": meaning, "ip": ip, "src_ip": ip, "src_host": "", "os_user": "",
+                "via": "NTLM", "logon_id": logon_id, "raw": "",
+            }
+
+        def _run_case(slug, rows):
+            tmp = tempfile.mkdtemp()
+            self.addCleanup(shutil.rmtree, tmp, True)
+            inv = Path(tmp) / slug
+            ed = inv / "entities"
+            ed.mkdir(parents=True)
+            (inv / "investigation.json").write_text(json.dumps({"slug": slug, "name": slug}), encoding="utf-8")
+            (ed / "case.json").write_text('{"seeds":[{"value":"CORP\\\\user_x"}]}', encoding="utf-8")
+
+            dbp = ed / "mapper.db"
+            con = sqlite3.connect(dbp)
+            con.executescript(mapper_store.SCHEMA)
+            auth_store.create(con)
+            con.executescript(anom_mod.SCHEMA)
+            blob = zlib.compress("\n".join(json.dumps([t, k, e]) for t, k, e in rows).encode("utf-8"))
+            with con:
+                con.execute("INSERT INTO auth_block (run, tmin, tmax, n, data) VALUES (?, ?, ?, ?, ?)",
+                            ("seeds/01_x/raw/win__sec", min(r[0] for r in rows), max(r[0] for r in rows), len(rows), blob))
+                con.execute("INSERT INTO pt VALUES (?, '', ?, ?, ?)",
+                            ("seeds/01_x/raw/win__sec", len(rows), min(r[0] for r in rows), max(r[0] for r in rows)))
+            con.close()
+            res, model, _, _ = incident.prepare(ed)
+            workspace.save(ed, res, model, title=slug)
+            ev = temporal.read_evidence_ro(dbp)
+            snap = workspace.read(ed)
+            md = incident.markdown(slug, res, model)
+            return res, ev, snap, md
+
+        t0 = 1700170000.0
+
+        # Case A1: 4740 CORP\user_x (app01) -> 4767 bare 'user_x' with domain CORP (dc01) -> 4624 CORP\user_x (app01)
+        # Case A2: 4740 CORP\user_x (app01) -> 4767 UPN 'user_x@corp.example' (dc01) -> 4624 CORP\user_x (app01)
+        # Case A3: cross-host 4740 CORP\user_x (dc01) -> 4767 bare 'user_x' + domain CORP (dc01) -> 4624 (app01)
+        same_principal_variants = [
+            ("a1_bare_dom", "app01.example", "user_x", "CORP"),
+            ("a2_upn", "app01.example", "user_x@corp.example", ""),
+            ("a3_cross_host_bare_dom", "dc01.example", "user_x", "CORP"),
+        ]
+        for label, lock_host, unlk_acct, unlk_dom in same_principal_variants:
+            rows_a = [
+                (t0, f"{label}_lk", _mk_ev(t0, lock_host, "CORP\\user_x", "CORP", "4740 0x0", "locked", "account locked out", "198.51.100.61", "")),
+                (t0 + 120.0, f"{label}_unlk", _mk_ev(t0 + 120.0, "dc01.example", unlk_acct, unlk_dom, "4767 0x0", "success", "account unlocked", "", "", kind="account")),
+                (t0 + 300.0, f"{label}_ok", _mk_ev(t0 + 300.0, "app01.example", "CORP\\user_x", "CORP", "4624 0x0", "success", "logon type 3", "198.51.100.61", "0xd01")),
+            ]
+            res_a, ev_a, snap_a, md_a = _run_case(label, rows_a)
+            self.assertFalse(
+                any(o["kind"] == "compromise_logon" for o in ev_a["observations"]),
+                f"[{label}] unlocked same principal must NOT emit compromise_logon: {ev_a['observations']}",
+            )
+            for lr in ((snap_a.get("logons") or {}).get("rows") or ()):
+                self.assertFalse(lr.get("after_lock"), f"[{label}] logons row must NOT be after_lock: {lr}")
+            for ap in ((snap_a.get("logons") or {}).get("accounts") or ()):
+                self.assertFalse(ap.get("after_lock"), f"[{label}] account profile must NOT be after_lock: {ap}")
+            auth_valid = [f for f in (res_a.get("findings") or ()) if f.get("rule") == "auth.valid"]
+            for fv in auth_valid:
+                self.assertNotIn("after a lockout", str(fv.get("detail") or "").lower(),
+                                 f"[{label}] auth.valid must NOT claim 'after a lockout': {fv}")
+            sm_a = (snap_a.get("assessment") or {}).get("summary") or {}
+            self.assertEqual(sm_a.get("at_risk_count", 0), 0, f"[{label}] expected at_risk_count 0: {sm_a}")
+            self.assertEqual(sm_a.get("compromise_count", 0), 0, f"[{label}] expected compromise_count 0: {sm_a}")
+            beh_a = snap_a.get("behaviour") or {}
+            self.assertIn("unlock", str(beh_a.get("lead_line") or "").lower(),
+                          f"[{label}] lead line must cite the unlock: {beh_a}")
+            self.assertIn("unlock", md_a.lower())
+
+        # Counter-case B: 4767 unlock is for a DIFFERENT domain's user_x (OTHER\user_x & user_x@other.example)
+        for label, other_acct, other_dom in (
+            ("b_other_nt", "OTHER\\user_x", "OTHER"),
+            ("b_other_upn", "user_x@other.example", ""),
+        ):
+            rows_b = [
+                (t0, f"{label}_lk", _mk_ev(t0, "app01.example", "CORP\\user_x", "CORP", "4740 0x0", "locked", "account locked out", "198.51.100.62", "")),
+                (t0 + 120.0, f"{label}_unlk", _mk_ev(t0 + 120.0, "dc02.example", other_acct, other_dom, "4767 0x0", "success", "account unlocked", "", "", kind="account")),
+                (t0 + 300.0, f"{label}_ok", _mk_ev(t0 + 300.0, "app01.example", "CORP\\user_x", "CORP", "4624 0x0", "success", "logon type 3", "198.51.100.62", "0xd02")),
+            ]
+            res_b, ev_b, snap_b, _ = _run_case(label, rows_b)
+            self.assertTrue(
+                any(o["kind"] == "compromise_logon" for o in ev_b["observations"]),
+                f"[{label}] different-domain unlock must NOT cancel compromise_logon!",
+            )
+            self.assertTrue(
+                any(lr.get("after_lock") for lr in ((snap_b.get("logons") or {}).get("rows") or ())),
+                f"[{label}] different-domain unlock must keep logons row after_lock=True!",
+            )
+            auth_valid_b = [f for f in (res_b.get("findings") or ()) if f.get("rule") == "auth.valid"]
+            self.assertTrue(
+                any("after a lockout" in str(f.get("detail") or "").lower() for f in auth_valid_b),
+                f"[{label}] different-domain unlock must keep 'after a lockout' in auth.valid: {auth_valid_b}",
+            )
+            sm_b = (snap_b.get("assessment") or {}).get("summary") or {}
+            self.assertGreaterEqual(sm_b.get("compromise_count", 0), 1,
+                                    f"[{label}] different-domain unlock must keep compromise_count >= 1: {sm_b}")
+            beh_b = snap_b.get("behaviour") or {}
+            self.assertEqual(beh_b.get("verdict"), "lead")
+            self.assertEqual((beh_b.get("lead") or {}).get("kind"), "compromise")
+            self.assertIn("no unlock", str(beh_b.get("lead_line") or "").lower(),
+                          f"[{label}] different-domain unlock lead must still state no unlock: {beh_b}")
+
+        # Verify REPORT_VERSION bumped to >= 62 so stored v61 reports regenerate
+        self.assertGreaterEqual(incident.REPORT_VERSION, 62)
+        tmp_v61 = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp_v61, True)
+        inv_v61 = Path(tmp_v61) / "v61"
+        ed_v61 = inv_v61 / "entities"
+        ed_v61.mkdir(parents=True)
+        (ed_v61 / "incident_report.html").write_text(
+            '<!doctype html><meta name="voyager-report" content="61"><title>Old</title>' + (" " * 600) + "</html>",
+            encoding="utf-8",
+        )
+        self.assertFalse(wb._report_is_valid_current(inv_v61, incident.REPORT_VERSION))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -71,7 +71,7 @@ def _finding(rule, title, sev, criterion, evs, t0, t1, count, detail, accounts, 
             "raw_events": [(e["t"], e.get("host") or e.get("target_host") or "", e.get("raw") or "") for e in evs]}
 
 
-def steps(logons, seeds=None, all_events=None):
+def steps(logons, seeds=None, all_events=None, lockout_ctx=None):
     """Finding dicts for the logon steps, in time order."""
     out = []
     by_src = {}
@@ -100,7 +100,7 @@ def steps(logons, seeds=None, all_events=None):
                             f"{peak:,} failed logons within {GUESS_WINDOW // 60} minutes from "
                             f"{auth_report.utc(burst[0]['t'])} UTC, from {name}; accounts: {', '.join(accts)}{rest}",
                             accts, [src] if src != "(unknown)" else []))
-    for a in after_failures(logons, all_events=all_events):
+    for a in after_failures(logons, all_events=all_events, lockout_ctx=lockout_ctx):
         out.append(_finding("auth.valid", "Logon after failed attempts", "high", VALID_CRITERION, a["events"], a["t"],
                             a["t"], 1, f"{a['account']} on {a['host'] or 'an unnamed host'} from {a['src']} after "
                                        f"{_plural(a['failed'], 'failed attempt')}"
@@ -132,18 +132,19 @@ def steps(logons, seeds=None, all_events=None):
     return sorted(out, key=lambda f: f["t0"])
 
 
-def after_failures(logons, all_events=None):
+def after_failures(logons, all_events=None, lockout_ctx=None):
     """Each account's first successful logon after failed ones, and every later one from a source that had not
     logged the account on before: {account, host, t, src, failed, events}.
-    Lockouts that were explicitly unlocked/re-enabled before the success are excluded."""
-    react_by_acct = {}
-    for e in (all_events or ()):
-        if e.get("t") is not None and auth_report._is_reactivation_event(e):
-            ak = str(e.get("account") or "").strip().lower()
-            if ak:
-                react_by_acct.setdefault(ak, []).append(float(e["t"]))
-    for ak in react_by_acct:
-        react_by_acct[ak].sort()
+    Uses Stage C's canonical PrincipalResolver + classify_lockout_at so lockouts that were legitimately
+    unlocked/re-enabled before the success are excluded with ONE unified identity rule."""
+    from voyager.analyzers.incident import temporal
+    lk_ctx = (
+        lockout_ctx
+        if lockout_ctx is not None
+        else temporal.build_auth_lockout_context(all_events if all_events is not None else logons)
+    )
+    resolve_ev = lk_ctx["resolve_event"]
+    reacts_by_p = lk_ctx["reacts_by_principal"]
 
     seq = {}
     for e in logons:
@@ -152,7 +153,6 @@ def after_failures(logons, all_events=None):
     out = []
     for (acct, host), evs in sorted(seq.items()):
         evs.sort(key=lambda e: e["t"])
-        reacts = react_by_acct.get(str(acct or "").strip().lower()) or ()
         fails, known = [], set()
         for e in evs:
             if e["result"] != "success":
@@ -160,10 +160,13 @@ def after_failures(logons, all_events=None):
                 continue
             if fails and (not known or _src(e) not in known):
                 et = float(e["t"])
-                active_fails = [
-                    fe for fe in fails
-                    if fe["result"] != "locked" or not any(float(fe["t"]) <= tr <= et for tr in reacts)
-                ]
+                active_fails = []
+                for fe in fails:
+                    if fe["result"] == "locked":
+                        fcp = resolve_ev(fe)
+                        if fcp and temporal.classify_lockout_at(fcp, et, {fcp: [float(fe["t"])]}, reacts_by_p)[0] == "unlocked":
+                            continue
+                    active_fails.append(fe)
                 if active_fails:
                     out.append({
                         "account": acct, "host": host, "t": e["t"], "src": _src(e),
@@ -175,9 +178,9 @@ def after_failures(logons, all_events=None):
     return out
 
 
-def analysis(events):
+def analysis(events, lockout_ctx=None):
     """The auth analyzer's analysis of the logon events (accounts, sources, totals)."""
-    return auth_report.analyse(events)
+    return auth_report.analyse(events, lockout_ctx=lockout_ctx)
 
 
 def failed(a):

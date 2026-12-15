@@ -809,6 +809,102 @@ class PrincipalResolver:
         return sorted(out)
 
 
+def auth_event_revocation_kind(e: dict) -> str:
+    """Classify an auth store event dict using the canonical revocation/reactivation rules."""
+    res_l = str(e.get("result") or "").strip().lower()
+    code_s = str(e.get("code") or "").strip()
+    eid = code_s.split(" ", 1)[0] if code_s else ""
+    ev_kind_l = str(e.get("kind") or "logon").strip().lower()
+    st_name = str(e.get("sourcetype") or "auth").strip()
+    return revocation_kind_from_fields(
+        "windows_security" if eid.isdigit() else st_name,
+        {"event_id": eid, "result": res_l, "meaning": e.get("meaning") or "", "action": ev_kind_l},
+    )
+
+
+def classify_lockout_at(
+    canon_p: str,
+    t_ev: float,
+    lockouts_by_principal: dict[str, list[float]],
+    reacts_by_principal: dict[str, list[tuple[float, str, str]]],
+) -> tuple[str, float | None, tuple[float, str, str] | None]:
+    """Single canonical per-witness lockout-vs-reactivation classifier shared across Stage C,
+    auth/report.analyse, and logons.after_failures:
+      - 'normal':     no account_lockout strictly before `t_ev`
+      - 'unlocked':   latest account_lockout < `t_ev` has an intervening reactivation in `[t_lk, t_ev]`
+      - 'compromise': latest account_lockout < `t_ev` has NO reactivation in `[t_lk, t_ev]`
+    """
+    lks = lockouts_by_principal.get(canon_p)
+    if not lks:
+        return "normal", None, None
+    idx = bisect.bisect_left(lks, t_ev)
+    if idx <= 0:
+        return "normal", None, None
+    t_lk = lks[idx - 1]
+    reacts = reacts_by_principal.get(canon_p)
+    if reacts:
+        intervening = [r for r in reacts if t_lk <= r[0] <= t_ev]
+        if intervening:
+            return "unlocked", t_lk, intervening[-1]
+    return "compromise", t_lk, None
+
+
+def build_auth_lockout_context(events) -> dict:
+    """Build ONE PrincipalResolver + canonical lockout/reactivation tables over auth store events
+    so `auth/report.analyse` and `logons.after_failures` use the exact same identity and unlock
+    decision as `temporal.extract_production_evidence` (zero duplicate exact-string matching)."""
+    resolver = PrincipalResolver()
+    evs_list = list(events or ())
+    for e in evs_list:
+        acct = str(e.get("account") or "").strip()
+        dom = str(e.get("target") or e.get("domain") or "").strip()
+        host = str(e.get("target_host") or e.get("host") or "").strip()
+        sid = str(e.get("sid") or e.get("target_sid") or e.get("subject_sid") or "").strip()
+        if host:
+            resolver.register_host(host)
+        if acct:
+            resolver.observe(acct, domain=dom, host=host, sid=sid, scope=str(e.get("sourcetype") or "auth"))
+    resolver.finalize()
+
+    lockouts_by_principal: dict[str, list[float]] = {}
+    reacts_by_principal: dict[str, list[tuple[float, str, str]]] = {}
+
+    def resolve_event(e: dict) -> str:
+        return resolver.resolve(
+            str(e.get("account") or "").strip(),
+            domain=str(e.get("target") or e.get("domain") or "").strip(),
+            host=str(e.get("target_host") or e.get("host") or "").strip(),
+            sid=str(e.get("sid") or e.get("target_sid") or e.get("subject_sid") or "").strip(),
+        )
+
+    for e in evs_list:
+        if e.get("t") is None:
+            continue
+        canon_p = resolve_event(e)
+        if not canon_p:
+            continue
+        ft = float(e["t"])
+        if e.get("kind") == "logon" and str(e.get("result") or "").strip().lower() == "locked":
+            lockouts_by_principal.setdefault(canon_p, []).append(ft)
+            continue
+        rev_k = auth_event_revocation_kind(e)
+        if rev_k == "account_lockout":
+            lockouts_by_principal.setdefault(canon_p, []).append(ft)
+        elif rev_k in _REACTIVATION_KINDS:
+            reacts_by_principal.setdefault(canon_p, []).append((ft, rev_k, ""))
+    for cp in lockouts_by_principal:
+        lockouts_by_principal[cp].sort()
+    for cp in reacts_by_principal:
+        reacts_by_principal[cp].sort(key=lambda x: x[0])
+
+    return {
+        "resolver": resolver,
+        "resolve_event": resolve_event,
+        "lockouts_by_principal": lockouts_by_principal,
+        "reacts_by_principal": reacts_by_principal,
+    }
+
+
 def _canon_ent_str(val: str, alias_map: dict[tuple[str, str], str]) -> str:
     raw = str(val or "").strip()
     if not raw:
@@ -2487,24 +2583,7 @@ def extract_production_evidence(
     unlocked_post_lockout: list[dict] = []
 
     def _classify_lockout_at(canon_p: str, t_ev: float):
-        """Return `(cls, t_lk, react_info)` for an observed success of canonical principal `canon_p` at `t_ev`.
-          - 'normal':     no account_lockout strictly before `t_ev`
-          - 'unlocked':   latest account_lockout < `t_ev` has an intervening reactivation in `[t_lk, t_ev]`
-          - 'compromise': latest account_lockout < `t_ev` has NO reactivation in `[t_lk, t_ev]`
-        """
-        lks = lockouts_by_principal.get(canon_p)
-        if not lks:
-            return "normal", None, None
-        idx = bisect.bisect_left(lks, t_ev)
-        if idx <= 0:
-            return "normal", None, None
-        t_lk = lks[idx - 1]
-        reacts = reacts_by_principal.get(canon_p)
-        if reacts:
-            intervening = [r for r in reacts if t_lk <= r[0] <= t_ev]
-            if intervening:
-                return "unlocked", t_lk, intervening[-1]
-        return "compromise", t_lk, None
+        return classify_lockout_at(canon_p, t_ev, lockouts_by_principal, reacts_by_principal)
 
     def _has_change_point_in(canon_p: str, b0: float, b1: float) -> bool:
         pts = _change_pts_by_principal.get(canon_p)
@@ -2970,7 +3049,20 @@ def extract_production_evidence(
         elif cat in ("exfil", "ids_cmd"):
             obs_k, obs_out = "execution", OUTCOME_EFFECT
         elif cat == "detection" and sev == "high":
-            obs_k, obs_out = "execution", OUTCOME_EFFECT
+            is_logon_det = (
+                src_r.lower().startswith("logons ·")
+                or "logon" in lbl_l
+                or "password guessing" in lbl_l
+            )
+            if is_logon_det:
+                if has_auth_block:
+                    obs_k, obs_out = "context", OUTCOME_INFO
+                else:
+                    is_comp_l = ("after lockout" in lbl_l or "after a lockout" in lbl_l)
+                    obs_k = "compromise_logon" if is_comp_l else "logon"
+                    obs_out = OUTCOME_EFFECT
+            else:
+                obs_k, obs_out = "execution", OUTCOME_EFFECT
         else:
             obs_k, obs_out = "context", OUTCOME_INFO
 

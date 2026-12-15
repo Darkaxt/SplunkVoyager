@@ -169,7 +169,10 @@ def _split_source(source: str | None) -> tuple[str, str]:
         return "", ""
     if " · " in s:
         idx, st = s.split(" · ", 1)
-        return idx.strip(), st.strip()
+        idx_s, st_s = idx.strip(), st.strip()
+        if idx_s.lower() == "logons" and st_s:
+            return "", st_s
+        return idx_s, st_s
     if " | " in s:
         idx, st = s.split(" | ", 1)
         return idx.strip(), st.strip()
