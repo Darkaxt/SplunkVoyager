@@ -275,6 +275,15 @@ class CaseTest(unittest.TestCase):
     def test_no_note_for_a_current_store(self):
         self.assertEqual(self.res["notes"], [])
 
+    def test_the_detections_say_what_they_read(self):
+        """The report's checks are told by the analysis that makes them: every timeline and every raw pull read."""
+        cov = self.res["coverage"]["detections"]
+        self.assertGreater(cov["eligible"], 0)
+        self.assertEqual((cov["scanned"], cov["skipped"], cov["failed"]), (cov["eligible"], 0, 0))
+        self.assertIn(cov["status"], ("complete", "verified_zero"))
+        from voyager.analyzers import incident
+        self.assertEqual(incident.prepare(self.ed)[0]["coverage"]["detections"], cov)
+
     def test_report_workbook_and_facts(self):
         out = Path(self.tmp) / "out"
         out.mkdir(exist_ok=True)
@@ -316,6 +325,9 @@ class CaseTest(unittest.TestCase):
         self.assertTrue({"spike", "new"} <= cats)
         self.assertFalse(cats & {"web", "ids", "volume"})
         self.assertTrue(any("Release 9" in n for n in res["notes"]))
+        cov = res["coverage"]["detections"]
+        self.assertEqual(cov["status"], "incomplete")                # raw pulls not checked: no all-clear
+        self.assertGreater(cov["skipped"], 0)
 
 
 class GroupTest(unittest.TestCase):

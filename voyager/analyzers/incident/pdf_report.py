@@ -1047,10 +1047,11 @@ def _render_spike_chart_svg(pts, ep):
 # ── Cover, Index & Section Builders ────────────────────────────────────────────
 
 # One check per kind of finding: its section, and the coverage records that say whether its logs were collected
-# AND analysed (a complete export alone says nothing about the analysis that reads it)
-_EV = ("splunk_export", "temporal_evidence")
+# AND analysed by the analysis that makes that finding (a complete export alone says nothing about it): the
+# detections read the timelines and raw pulls; the chain is then built from them by the temporal evidence
+_EV = ("splunk_export", "detections")
 CHECKS = (
-    ("episodes", "Attack chain & signal episodes", "sec-chain", _EV),
+    ("episodes", "Attack chain & signal episodes", "sec-chain", _EV + ("temporal_evidence",)),
     ("spikes", "Activity spikes & sudden sources", "sec-forest", _EV),
     ("creds", "Credentials in logs", "sec-creds", _EV),
     ("logons", "Logons & account activity", "sec-logons", ("splunk_export", "logons")),

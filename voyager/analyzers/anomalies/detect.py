@@ -434,13 +434,16 @@ def analyse(ed):
 
     # ---------------------------------------------------------------- timeline, per key entity (spec R1)
     per_seed = []                                    # (seed, its name, {(idx, st): {hour: n}})
+    read = {"timelines": 0, "unread_timelines": 0, "raw": 0, "unchecked_raw": 0}    # what the checks rest on
     for sd in case.get("seeds", []):
         if not sd.get("value"):
             continue
         try:
             s1 = pg.seed_stage1(ed, sd)
-        except Exception:                            # a seed whose stage 1 never ran
+            read["timelines"] += 1
+        except Exception:                            # stage-1 counts that can't be read: no timeline for it
             s1 = {}
+            read["unread_timelines"] += 1
         per_seed.append((sd, _name(ed, sd), {k: {h: n for h, n in d["bins"].items() if n} for k, d in s1.items()}))
     series = defaultdict(lambda: defaultdict(int))   # (idx, st) -> hour -> events, every value together (the lanes)
     for _, _, srcs in per_seed:
@@ -539,6 +542,7 @@ def analyse(ed):
         else:
             src_of = {}
         old = sorted(raw_runs - set(src_of))
+        read["raw"], read["unchecked_raw"] = len(raw_runs), len(old)
         if old:
             notes.append(f"Pattern, IDS and volume detections need pulls made by Release 9 or later: {len(old)} of "
                          f"the {len(raw_runs)} raw pulls here were made earlier and are not checked (pull the value "
@@ -686,7 +690,16 @@ def analyse(ed):
                                  f["cat"], f["source"]))
     for i, f in enumerate(findings):
         f["id"] = f"d{i + 1}"
-    return {"findings": findings, "hits": hits, "notes": notes, "period": period,
+    from voyager.analyzers.incident import coverage
+    n_all = read["timelines"] + read["unread_timelines"] + read["raw"]
+    det_cov = coverage.make(
+        "detections", eligible=n_all, scanned=read["timelines"] + read["raw"] - read["unchecked_raw"],
+        skipped=read["unchecked_raw"], failed=read["unread_timelines"], found=len(findings) + len(hits),
+        reason=", ".join(p for p in (
+            f"{read['unread_timelines']:,} timeline(s) could not be read" if read["unread_timelines"] else "",
+            f"{read['unchecked_raw']:,} raw pull(s) made before Release 9 not checked" if read["unchecked_raw"] else "")
+            if p))
+    return {"findings": findings, "hits": hits, "notes": notes, "period": period, "coverage": {"detections": det_cov},
             "series": {_label(*k): sorted(v.items()) for k, v in sorted(series.items())},
             # spec R7: the sources holding pulled events, and the key entities as the report names them
             "pulled": sorted({_label(*src) for v in pulls.values() for _, _, src in v}),

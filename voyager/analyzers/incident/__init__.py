@@ -87,7 +87,7 @@ _UNVERIFIED_BURST_RULES = frozenset({
 })
 # the report's format: raised when a release changes what the report says, so opening an investigation writes its
 # report again once (L6); not the app version, so an unrelated update rewrites nothing
-REPORT_VERSION = 71                       # Release 19.6: PDF checks read collection and analysis; routine activity is no section
+REPORT_VERSION = 72                       # Release 19.8: each PDF check is told by the analysis that makes its findings
 SEV_ORDER = {"high": 0, "medium": 1, "low": 2}
 
 _KEY = re.compile(r"(-----BEGIN [A-Z ]*PRIVATE KEY-{0,5})(.*?)(-----END [A-Z ]*PRIVATE KEY-----|$)", re.S)
@@ -2321,10 +2321,12 @@ def prepare(ed, res=None, log=None):
     except Exception as exc:                             # noqa: BLE001 - surface explicit failure, never silent zero
         ka = _kerb.failed_result(exc)
         res["kerberos_analysis"] = ka
+    det_cov = (res.get("coverage") or {}).get("detections")
     res["coverage"] = {
         "splunk_export": splunk_cov,
         "logons": logon_cov,
         "kerberos": ka.get("coverage") or coverage.make("kerberos", status="unobserved"),
+        **({"detections": det_cov} if isinstance(det_cov, dict) else {}),
     }
     res["findings"].sort(key=lambda f: (f["t0"] if f["t0"] is not None else float("inf"),
                                         SEV_ORDER.get(f["sev"], 2), f["cat"], f["source"]))

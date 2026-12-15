@@ -20,7 +20,7 @@ def cov(status, module="m"):
     return coverage.make(module, eligible=4, scanned=4 if status != "incomplete" else 2, status=status)
 
 
-MODULES = ("splunk_export", "temporal_evidence", "logons", "kerberos", "http", "windows")
+MODULES = ("splunk_export", "detections", "temporal_evidence", "logons", "kerberos", "http", "windows")
 
 
 def snap(status="verified_zero", modules=MODULES, episodes=(),
@@ -108,6 +108,21 @@ class PdfSectionsTest(unittest.TestCase):
         s["coverage"].pop("temporal_evidence")          # collected, but no record that it was analysed
         page = pdf_report.render_pdf_report("Case", s, creds=[])
         self.assertEqual(checks_of(page)["Attack chain & signal episodes"], "UNKNOWN")
+
+    def test_each_check_is_told_by_the_analysis_that_makes_it(self):
+        """Spikes, credentials, events and indicators come from the detections; the chain also from the temporal
+        evidence. A failed detection pass fails those checks even when the chain analysis ran."""
+        s = snap()
+        s["coverage"]["detections"] = cov("failed", "detections")
+        states = checks_of(pdf_report.render_pdf_report("Case", s, creds=[]))
+        for label in ("Attack chain & signal episodes", "Activity spikes & sudden sources", "Credentials in logs",
+                      "Key interpreted events", "Signal indicators"):
+            self.assertEqual(states[label], "FAILED", label)
+        self.assertEqual(states["Logons & account activity"], "CHECKED")
+        s["coverage"].pop("detections")
+        states = checks_of(pdf_report.render_pdf_report("Case", s, creds=[]))
+        self.assertEqual(states["Activity spikes & sudden sources"], "UNKNOWN")
+        self.assertEqual(states["HTTP & network payloads"], "CHECKED")
 
     def test_a_negative_answer_is_not_told_next_to_findings(self):
         s = snap(episodes=[episode("E1")])

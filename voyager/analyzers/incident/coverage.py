@@ -323,6 +323,7 @@ class DiskBackedMultiMap:
 
 MODULE_LABELS = {
     "splunk_export": "Splunk export windows",
+    "detections": "Detections & timeline changes",
     "logons": "Logons",
     "kerberos": "Kerberos & auth",
     "http": "HTTP & network payloads",
@@ -458,7 +459,7 @@ def splunk_export_coverage(ed) -> dict:
 def limitation_reasons(coverage_map: dict | None, unpulled=(), *, sources_read: int | None = None) -> list[str]:
     """Return human-readable reasons why coverage is incomplete, failed, skipped, or overall unobserved."""
     reasons = []
-    for mod_key in ("splunk_export", "logons", "kerberos", "http", "windows", "temporal_evidence"):
+    for mod_key in ("splunk_export", "detections", "logons", "kerberos", "http", "windows", "temporal_evidence"):
         cov = (coverage_map or {}).get(mod_key)
         if not isinstance(cov, dict):
             continue
