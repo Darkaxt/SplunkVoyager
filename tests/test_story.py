@@ -270,7 +270,7 @@ class Release1852ScenarioFloodAndEntityTest(unittest.TestCase):
                        "source": "os · shell", "t0": t_base + 84 * 3600, "t1": t_base + 84 * 3600,
                        "count": 2, "criterion": "cmd"},
                  "phase": "execution", "hosts": ["web01"], "ents": [("ip", "198.51.100.10"), ("host", "app01")],
-                 "patterns": [{"where": "run as a process", "count": 2, "pattern": "id", "items": [("id", 2, 0)]}],
+                 "patterns": [{"where": "run as a process", "count": 2, "pattern": "id", "items": [("id", 2, t_base + 84 * 3600)]}],
                  "hits": {2}, "creds": []}
         s_cred = {"f": {"id": "f3", "rule": "leak.secret", "cat": "creds", "title": "Credentials in clear", "sev": "high",
                         "source": "app · log", "t0": t_base + 90 * 3600, "t1": t_base + 90 * 3600,

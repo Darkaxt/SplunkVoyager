@@ -2532,55 +2532,53 @@ def _assess_exposure_and_compromise(res, model, out_eps, account_profiles, http_
 
 
 _CHAIN_SKEW_S = 300        # 5-minute clock-drift tolerance between Splunk log sources
-_CHAIN_MAX_HOPS = 4
 
 
-def _temporal_factor(t_prev, t_next):
-    """Confidence multiplier based on forward time gap between consecutive chain hops."""
-    if t_prev is None or t_next is None:
-        return 0.90
-    dt = max(0.0, float(t_next) - float(t_prev))
-    if dt <= 900:          # <= 15 min: immediate causal follow-up
-        return 1.05
-    if dt <= 7200:         # <= 2 hours: same session
-        return 1.00
-    if dt <= 86400:        # <= 24 hours: same-day pivot
-        return 0.85
-    if dt <= 259200:       # <= 72 hours: multi-day pivot
-        return 0.70
-    return 0.55            # > 3 days: distant in time
-
-
-def _chain_likelihood_label(pct, hops, blocked=""):
-    if pct >= 65:
-        return "high", f"High ({pct}% · {hops} hop{'s' if hops != 1 else ''})"
-    if pct >= 50:
-        return "moderate", f"Plausible ({pct}% · {hops} hop{'s' if hops != 1 else ''})"
-    if pct >= 35:
-        return "possible", f"Possible ({pct}% · {hops} hop{'s' if hops != 1 else ''})"
-    if pct > 0:
-        return "weak", f"Weak ({pct}% · {hops} hop{'s' if hops != 1 else ''})"
+def _chain_status_label(status, blocked=""):
+    """Plain-words analyst status label (no percentages, probabilities, or numeric scores)."""
+    from voyager.analyzers.incident import temporal
+    st = str(status or "unlinked").strip().lower()
+    if st == "anchor":
+        return "anchor", temporal.STATUS_TEXT["anchor"]
+    if st == "confirmed":
+        return "high", temporal.STATUS_TEXT["confirmed"]
+    if st == "plausible":
+        return "possible", temporal.STATUS_TEXT["plausible"]
+    if st == "ambiguous":
+        return "ambiguous", temporal.STATUS_TEXT["ambiguous"]
+    if st == "impossible_revoked":
+        return "unlinked", temporal.STATUS_TEXT["impossible_revoked"]
+    if st == "impossible_before":
+        return "unlinked", temporal.STATUS_TEXT["impossible_before"]
+    if st == "independent":
+        return "independent", temporal.STATUS_TEXT["independent"]
+    if st == "search_incomplete":
+        return "search_incomplete", temporal.STATUS_TEXT["search_incomplete"]
     if blocked:
         low = str(blocked).lower()
-        if low.startswith("out of time order"):
-            return "unlinked", "Out of time order"
-        return "unlinked", "Unlinked"
-    return "unlinked", "Unlinked"
+        if "happened before" in low or low.startswith("out of time order"):
+            return "unlinked", temporal.STATUS_TEXT["impossible_before"]
+        if "reset" in low or "expired" in low:
+            return "unlinked", temporal.STATUS_TEXT["impossible_revoked"]
+    return "unlinked", temporal.STATUS_TEXT["unlinked"]
 
 
 def _compute_compromise_chains(res, model, relations, account_profiles, assessment, keys, cred_key_map=None, anchor_override=None):
-    """Release 18.24: Compute strictly time-consistent chained attack/propagation paths from the Main Anchor
-    (primary investigated account / key entity) to every compromised or at-risk account, credential, and host.
+    """Stage C: Compute strictly directed, time-consistent causal paths from the Main Anchor to every
+    compromised or at-risk account, credential, and host using exact earliest-arrival search.
 
-    Time consistency invariant:
-      A hop `u -> v` occurring over `[e_t0, e_t1]` is ONLY valid after arriving at `u` at time `t_arr` when
-      `e_end >= t_arr - 300s` (5-minute clock-skew tolerance), advancing arrival time to `max(t_arr, e_t0)`.
-      Hops that strictly ended before `t_arr - 300s` are rejected (no backward-in-time causality!).
-
-    Security invariant (Y2/L2):
-      Password/cred_key strings NEVER appear in chain node IDs or labels — any `account <-> cred_key <-> host`
-      bridge is collapsed into a clean `account <-> host` edge (`Shared mapped credential`)."""
+    Causal inference invariants:
+      - Directed causal edges only (`enables` and scoped `precedes`); never `change`, `context`,
+        `mention`, or reverse edges (`add_bidir` removed).
+      - No arbitrary hop cap (`_CHAIN_MAX_HOPS` removed), no frontier cap (`frontier[:12]` removed),
+        and no numeric score floor (`next_s < 0.12` removed).
+      - Shared-infrastructure hubs (`acct_deg > 6`) do not transitively bridge unrelated accounts.
+      - Plain-words analyst statuses (`shown by the logs`, `possible`, `order unclear (clocks overlap)`,
+        `not possible: happened before`, `credential was reset/expired before use`, `not linked`);
+        zero percentages, probabilities, or numeric scores in report labels.
+      - Security invariant (Y2/L2): clear password / cred_key strings NEVER appear in chain node IDs or labels."""
     import heapq
+    from voyager.analyzers.incident import temporal
 
     cred_key_low = set((cred_key_map or {}).keys())
     key_low_map = {str(k).lower(): str(k) for k in (keys or ()) if str(k).lower() not in cred_key_low}
@@ -2607,8 +2605,7 @@ def _compute_compromise_chains(res, model, relations, account_profiles, assessme
         return f"ent:{t}:{low}", raw, t
 
     nodes = {}          # nid -> {id, label, typ, t0}
-    adj = {}            # nid -> list of directed hop dicts
-    # Also map lowercase entity name -> canonical nid (for matching accounts/hosts regardless of key vs ent prefix)
+    adj = {}            # nid -> list of strictly directed causal hop dicts
     nid_by_low = {}
     nid_by_bare_acct = {}
 
@@ -2627,58 +2624,39 @@ def _compute_compromise_chains(res, model, relations, account_profiles, assessme
             nid_by_bare_acct.setdefault(_bare_acct(lbl), nid)
         return nid
 
-    def add_hop(u, v, label, weight, t0=None, t1=None, episodes=(), timeless=False):
+    def add_hop(u, v, label, edge_kind="enables", t0=None, t1=None, episodes=(), revoked_at=None):
         if not u or not v or u == v:
+            return
+        if edge_kind not in temporal.INFERENCE_EDGE_KINDS:
             return
         et0 = float(t0) if t0 is not None else None
         et1 = float(t1) if t1 is not None else et0
         if et0 is not None and et1 is not None and et1 < et0:
             et1 = et0
         adj[u].append({
-            "to": v, "label": str(label or "linked")[:64], "weight": float(weight),
-            "t0": et0, "t1": et1, "episodes": list(dict.fromkeys(episodes or ()))[:6],
-            "timeless": bool(timeless),
+            "to": v, "label": str(label or "linked")[:64], "edge_kind": edge_kind,
+            "t0": et0, "t1": et1, "episodes": list(dict.fromkeys(episodes or ())),
+            "revoked_at": float(revoked_at) if revoked_at is not None else None,
         })
 
-    def add_bidir(u, v, label, weight, t0=None, t1=None, episodes=(), timeless=False):
-        add_hop(u, v, label, weight, t0=t0, t1=t1, episodes=episodes, timeless=timeless)
-        add_hop(v, u, label, weight, t0=t0, t1=t1, episodes=episodes, timeless=timeless)
-
-    # 1. Collapse any cred_key hubs in `relations` into direct Account <-> Host bridges (keeps clear passwords out!)
+    # 1. Collapse cred_key hubs into strictly directed Host -> Account credential-exposure bridges
     cred_key_accounts = {}   # cred_key_low -> [(acct_nid, t0, t1, eps)]
-    cred_key_hosts = {}      # cred_key_low -> [(host_nid, t0, t1, eps, lbl, w)]
-
-    def rel_weight(r):
-        cat = str(r.get("cat") or "").lower()
-        sev = str(r.get("sev") or "low").lower()
-        lbl = str(r.get("label") or "").lower()
-        if r.get("hard") or cat == "user_cred":
-            return 0.95
-        if cat == "ids_cmd":
-            return 0.90
-        if cat == "http":
-            if "exploitation" in lbl or "extraction" in lbl:
-                return 0.90
-            return 0.65 if "enumeration" in lbl else 0.35
-        if cat == "exfil":
-            return 0.88
-        if cat == "logon":
-            return 0.90 if sev == "high" else (0.68 if sev == "medium" else 0.48)
-        if cat == "cred":
-            return 0.85 if sev == "high" else (0.70 if sev == "medium" else 0.30)
-        if cat == "detection":
-            return 0.85 if sev == "high" else (0.65 if sev == "medium" else 0.38)
-        if cat == "change":
-            return 0.35
-        return 0.25
+    cred_key_hosts = {}      # cred_key_low -> [(host_nid, t0, t1, eps, lbl)]
 
     for r in (relations or []):
+        cat = str(r.get("cat") or "").lower()
+        sev = str(r.get("sev") or "low").lower()
+        lbl = r.get("label") or cat or "linked"
+        lbl_l = str(lbl).lower()
+        # Non-causal categories (change, context, mention) stay on the canvas, never in causal inference!
+        if cat in ("change", "context", "mention"):
+            continue
+        if cat == "http" and ("probing" in lbl_l or "enumeration" in lbl_l):
+            continue
         ft, fv = r.get("from_typ"), r.get("from_val")
         tt, tv = r.get("to_typ"), r.get("to_val")
         t0, t1 = r.get("t0"), r.get("t1")
         eps = r.get("episodes") or []
-        w = rel_weight(r)
-        lbl = r.get("label") or r.get("cat") or "linked"
         if ft == "cred_key" or str(fv or "").lower() in cred_key_low:
             ck = str(fv or "").lower()
             other = reg_node(tt, tv, t0=t0)
@@ -2686,7 +2664,7 @@ def _compute_compromise_chains(res, model, relations, account_profiles, assessme
                 if nodes[other]["typ"] == "account":
                     cred_key_accounts.setdefault(ck, []).append((other, t0, t1, eps))
                 else:
-                    cred_key_hosts.setdefault(ck, []).append((other, t0, t1, eps, lbl, w))
+                    cred_key_hosts.setdefault(ck, []).append((other, t0, t1, eps, lbl))
             continue
         if tt == "cred_key" or str(tv or "").lower() in cred_key_low:
             ck = str(tv or "").lower()
@@ -2695,21 +2673,23 @@ def _compute_compromise_chains(res, model, relations, account_profiles, assessme
                 if nodes[other]["typ"] == "account":
                     cred_key_accounts.setdefault(ck, []).append((other, t0, t1, eps))
                 else:
-                    cred_key_hosts.setdefault(ck, []).append((other, t0, t1, eps, lbl, w))
+                    cred_key_hosts.setdefault(ck, []).append((other, t0, t1, eps, lbl))
             continue
         u = reg_node(ft, fv, t0=t0)
         v = reg_node(tt, tv, t0=t0)
         if u and v:
-            add_bidir(u, v, lbl, w, t0=t0, t1=t1, episodes=eps)
+            ek = "enables" if (r.get("hard") or cat in ("http", "exfil", "ids_cmd", "user_cred") or
+                               (cat in ("logon", "cred", "detection") and sev in ("high", "medium"))) else "precedes"
+            add_hop(u, v, lbl, edge_kind=ek, t0=t0, t1=t1, episodes=eps)
 
     for ck, accts in cred_key_accounts.items():
         for a_nid, at0, at1, aeps in accts:
-            for h_nid, ht0, ht1, heps, hlbl, hw in cred_key_hosts.get(ck, ()):
-                add_bidir(a_nid, h_nid, f"Mapped credential ({hlbl})", max(0.80, hw),
-                          t0=ht0 if ht0 is not None else at0, t1=ht1 if ht1 is not None else at1,
-                          episodes=list(heps) + list(aeps))
+            for h_nid, ht0, ht1, heps, hlbl in cred_key_hosts.get(ck, ()):
+                add_hop(h_nid, a_nid, f"Mapped credential ({hlbl})", edge_kind="enables",
+                        t0=ht0 if ht0 is not None else at0, t1=ht1 if ht1 is not None else at1,
+                        episodes=list(heps) + list(aeps))
 
-    # 2. Enrich from account_profiles (Account <-> Target Host & Account <-> Source IP with exact timestamps)
+    # 2. Enrich from account_profiles (directed Account -> Target Host and Source IP -> Account; no top_sources[:8] cap!)
     for p in (account_profiles or []):
         acct = p.get("account") or ""
         a_nid = reg_node("account", acct, t0=p.get("first_t"))
@@ -2723,21 +2703,24 @@ def _compute_compromise_chains(res, model, relations, account_profiles, assessme
             if not h_nid:
                 continue
             if t.get("after_lock"):
-                w_l, lbl_l = 0.92, "Logon after lockout"
-            elif t.get("locked") or t.get("bad"):
-                w_l, lbl_l = 0.78, f"Logon ({t.get('ok', 0)} OK, {t.get('bad', 0)} fail)"
+                ek_l, lbl_l = "enables", "Logon after lockout"
+            elif int(t.get("ok") or 0) > 0:
+                ek_l, lbl_l = "enables", (f"Logon ({t.get('ok', 0)} OK, {t.get('bad', 0)} fail)"
+                                          if (t.get("locked") or t.get("bad"))
+                                          else f"Logged onto ({t.get('ok', 0)} OK)")
             else:
-                w_l, lbl_l = 0.72, f"Logged onto ({t.get('ok', 0)} OK)"
-            add_bidir(a_nid, h_nid, lbl_l, w_l, t0=t.get("t0"), t1=t.get("t1"))
-        for src_s, cnt in (p.get("top_sources") or [])[:8]:
+                # Failed-only logons never enable downstream compromise!
+                continue
+            add_hop(a_nid, h_nid, lbl_l, edge_kind=ek_l, t0=t.get("t0"), t1=t.get("t1"))
+        for src_s, cnt in (p.get("top_sources") or ()):
             sip = str(src_s or "").split(" ", 1)[0].strip()
             if sip and any(ch.isdigit() for ch in sip):
                 ip_nid = reg_node("ip", sip, t0=p.get("first_t"))
                 if ip_nid:
-                    w_ip = 0.85 if _is_external_ip(sip) else 0.68
-                    add_bidir(a_nid, ip_nid, f"Logon source IP ({cnt}×)", w_ip, t0=p.get("first_t"), t1=p.get("last_t"))
+                    add_hop(ip_nid, a_nid, f"Logon source IP ({cnt}×)", edge_kind="precedes",
+                            t0=p.get("first_t"), t1=p.get("last_t"))
 
-    # 3. Enrich from credentials (Host <-> Account at credential exposure time [t0, t1])
+    # 3. Enrich from credentials (directed Host -> Account at credential exposure time [t0, t1])
     by_ref = (assessment or {}).get("by_ref") or {}
     for r in (model or {}).get("creds") or []:
         ref = r.get("n")
@@ -2752,18 +2735,31 @@ def _compute_compromise_chains(res, model, relations, account_profiles, assessme
         if not a_nid:
             continue
         eps = list(dict.fromkeys(str(s["n"]) for s in (r.get("steps") or []) if "n" in s))
-        w_c = 0.88 if tier == "compromise" else (0.78 if tier == "at_risk" else 0.35)
+        ek_c = "enables" if tier in ("compromise", "at_risk") else "precedes"
         lbl_c = f"Credential exposed ({a_info.get('cred_type') or 'secret'})"
         for h in (r.get("hosts") or ()):
             h_nid = reg_node("host", h, t0=r.get("t0"))
             if h_nid:
-                add_bidir(h_nid, a_nid, lbl_c, w_c, t0=r.get("t0"), t1=r.get("t1"), episodes=eps)
+                add_hop(h_nid, a_nid, lbl_c, edge_kind=ek_c, t0=r.get("t0"), t1=r.get("t1"),
+                        episodes=eps, revoked_at=r.get("revoked_at"))
 
-    # Count distinct account neighbors per intermediate node to apply a hub penalty on shared DCs/proxies
+    # 3b. Register assessment targets as nodes (without adding non-causal edges) so targets whose only
+    # canvas relation was `change`/`context` still receive explicit independent/unlinked hypotheses.
+    for c in (assessment or {}).get("credentials") or []:
+        acc = (c.get("account") or "").strip()
+        if acc and acc.lower() != "not named":
+            reg_node("account", acc)
+        for h in (c.get("hosts") or ()):
+            reg_node("host", h)
+    for b in (assessment or {}).get("blast_radius") or []:
+        reg_node(b.get("kind") or "account", b.get("asset"))
+
+    # Count distinct account neighbors per intermediate non-account node to gate shared infrastructure (DCs/proxies)
     acct_deg = {}
     for nid, edges_list in adj.items():
         if nodes[nid]["typ"] != "account":
-            acct_deg[nid] = len({e["to"] for e in edges_list if nodes[e["to"]]["typ"] == "account"})
+            out_accts = {e["to"] for e in edges_list if nodes[e["to"]]["typ"] == "account"}
+            acct_deg[nid] = len(out_accts)
 
     # 4. Select Main Anchor (primary investigated account / earliest compromised account / first key entity)
     candidates = []
@@ -2775,22 +2771,18 @@ def _compute_compromise_chains(res, model, relations, account_profiles, assessme
             n = nodes[nid]
             candidates.append((prio, n["t0"] if n["t0"] is not None else float("inf"), n["label"].lower(), n))
 
-    # Priority 0: explicit key entity that is an account
     for k in (keys or ()):
         nid = nid_by_low.get(str(k).lower())
         if nid and nodes[nid]["typ"] == "account":
             push_cand(nid, 0)
-    # Priority 1: compromised account from account_profiles (preferring highest activity / earliest)
     for p in (account_profiles or []):
         nid = nid_by_low.get(str(p.get("account") or "").lower()) or nid_by_bare_acct.get(_bare_acct(p.get("account") or ""))
         if nid:
             push_cand(nid, 1 if p.get("compromise_tier") == "compromise" else (2 if p.get("compromise_tier") == "at_risk" else 3))
-    # Priority 2: any non-cred key entity (host, IP, etc.)
     for k in (keys or ()):
         nid = nid_by_low.get(str(k).lower())
         if nid:
             push_cand(nid, 2)
-    # Priority 4: any account in blast radius
     for b in (assessment or {}).get("blast_radius") or []:
         nid = nid_by_low.get(str(b.get("asset") or "").lower())
         if nid:
@@ -2807,105 +2799,83 @@ def _compute_compromise_chains(res, model, relations, account_profiles, assessme
         anchor_node = candidates[0][3]
 
     if anchor_node is None:
-        return {"anchor": None, "candidates": [], "paths": []}
+        return {"anchor": None, "candidates": [], "candidates_omitted": 0, "candidates_more_label": "", "paths": []}
 
     anchor_id = anchor_node["id"]
     anchor_t0 = anchor_node.get("t0")
 
-    # 5. Strictly Time-Consistent Max-Strength Dijkstra from anchor_id
-    #    Tracks arrival window `(t_min, t_max)`:
-    #      - Causality check: hop MUST NOT have strictly ended before `t_min - 300s` (`et1 < t_min - SKEW` rejected!)
-    #      - Overlap-aware gap: if hop overlaps the arrival activity window (`et0 <= t_max`), `dt = 0` (no false
-    #        multi-day decay when a continuous session on a host overlaps a credential exposure on that host!).
-    best_by_node = {}        # nid -> (strength, t_min, path_hops)
-    frontier = {}            # nid -> list of (strength, t_min) Pareto states
-    pq = [(-1.0, 0, anchor_t0 if anchor_t0 is not None else -1e18, anchor_t0 if anchor_t0 is not None else -1e18, anchor_id, [])]
-    frontier[anchor_id] = [(1.0, anchor_t0)]
-    best_by_node[anchor_id] = (1.0, anchor_t0, [])
+    # 5. Exact Earliest-Arrival Directed Causal Search from anchor_id
+    #    - NO _CHAIN_MAX_HOPS cap, NO frontier[:12] cap, NO next_s < 0.12 score cutoff!
+    #    - Shared-infrastructure gating: non-anchor hubs linked to >6 accounts do not transitively bridge unrelated accounts.
+    #    - Tracks (earliest_t_min, rank [0=all enables -> confirmed, 1=includes precedes -> plausible], hop_count, path_hops).
+    best_by_node = {}        # nid -> (t_min, rank, hop_count, path_hops)
+    ambiguous_by_node = set()
+    revoked_by_node = set()
+    start_t = float(anchor_t0) if anchor_t0 is not None else None
+    best_by_node[anchor_id] = (start_t if start_t is not None else -1e18, 0, 0, [])
+    pq = [(start_t if start_t is not None else -1e18, 0, 0, anchor_id, [])]
 
     while pq:
-        neg_s, hops, t_min_s, t_max_s, u, path = heapq.heappop(pq)
-        cur_s = -neg_s
-        t_min = None if t_min_s <= -1e17 else t_min_s
-        t_max = None if t_max_s <= -1e17 else t_max_s
-        if hops >= _CHAIN_MAX_HOPS:
+        t_min_s, rank, hops, u, path = heapq.heappop(pq)
+        cur_best = best_by_node.get(u)
+        if cur_best is not None and (t_min_s, rank, hops) > (cur_best[0], cur_best[1], cur_best[2]):
             continue
+        t_min = None if t_min_s <= -1e17 else t_min_s
         visited_in_path = {anchor_id} | {h["to_id"] for h in path}
+        is_shared_hub = (u != anchor_id and nodes[u]["typ"] != "account" and acct_deg.get(u, 0) > 6)
         for e in adj.get(u, ()):
             v = e["to"]
             if v in visited_in_path:
                 continue
-            # STRICT TIME CONSISTENCY CHECK:
-            # Hop must NOT have strictly ended before we ever arrived at `u` (minus 5m clock skew)
+            if is_shared_hub and nodes[v]["typ"] == "account":
+                # Shared-infrastructure gate: do not transitively bridge to unrelated accounts via a shared DC/proxy
+                continue
             et0, et1 = e["t0"], e["t1"]
-            if not e["timeless"] and t_min is not None and et1 is not None:
+            if et0 is None and et1 is None:
+                ambiguous_by_node.add(v)
+                continue
+            if e.get("revoked_at") is not None and et0 is not None and et0 > e["revoked_at"] + _CHAIN_SKEW_S:
+                revoked_by_node.add(v)
+                continue
+            if t_min is not None and et1 is not None:
                 if et1 < (t_min - _CHAIN_SKEW_S):
-                    continue  # Rejected: violates forward temporal causality!
-            if e["timeless"] or et0 is None:
-                next_t_min, next_t_max = t_min, t_max
-                tfac = 1.0 if e["timeless"] else 0.90
+                    continue  # Strictly before arrival -> not possible: happened before
+            if et0 is None:
+                next_t_min = t_min
             else:
                 next_t_min = max(t_min, et0) if t_min is not None else et0
-                next_t_max = max(next_t_min, et1 if et1 is not None else et0)
-                if t_min is None:
-                    tfac = 1.0
-                elif t_max is not None and et0 <= (t_max + _CHAIN_SKEW_S):
-                    # Overlapping activity window -> zero temporal gap!
-                    tfac = 1.05
-                else:
-                    ref_prev = t_max if t_max is not None else t_min
-                    tfac = _temporal_factor(ref_prev, next_t_min)
-
-            hop_decay = 1.0 if hops == 0 else 0.88
-            hub_pen = 0.72 if (u != anchor_id and acct_deg.get(u, 0) > 6) else 1.0
-            eff_w = min(0.98, e["weight"] * tfac * hub_pen)
-            next_s = round(cur_s * eff_w * hop_decay, 4)
-            if next_s < 0.12:
+            next_t_s = next_t_min if next_t_min is not None else -1e18
+            next_rank = rank if e.get("edge_kind") == "enables" else 1
+            next_hops = hops + 1
+            prev_best = best_by_node.get(v)
+            if prev_best is not None and (prev_best[0], prev_best[1], prev_best[2]) <= (next_t_s, next_rank, next_hops):
                 continue
-
-            # Pareto dominance pruning at `v`
-            dom = False
-            for ps, pt in frontier.get(v, ()):
-                earlier_or_eq = (pt is None) or (next_t_min is not None and pt <= next_t_min)
-                if ps >= next_s - 1e-6 and earlier_or_eq:
-                    dom = True
-                    break
-            if dom:
-                continue
-            frontier.setdefault(v, []).append((next_s, next_t_min))
-            if len(frontier[v]) > 12:
-                frontier[v].sort(key=lambda x: (-x[0], x[1] if x[1] is not None else -1e18))
-                frontier[v] = frontier[v][:12]
 
             hop_rec = {
                 "from_id": u, "from": nodes[u]["label"], "from_typ": nodes[u]["typ"],
                 "to_id": v, "to": nodes[v]["label"], "to_typ": nodes[v]["typ"],
-                "label": e["label"], "weight": round(eff_w, 2),
+                "label": e["label"], "edge_kind": e.get("edge_kind") or "enables",
                 "t0": int(et0) if et0 is not None else None,
                 "t1": int(et1) if et1 is not None else None,
                 "episodes": e["episodes"],
             }
             new_path = path + [hop_rec]
-            prev_best = best_by_node.get(v)
-            if prev_best is None or next_s > prev_best[0] or (abs(next_s - prev_best[0]) < 1e-6 and len(new_path) < len(prev_best[2])):
-                best_by_node[v] = (next_s, next_t_min, new_path)
-            heapq.heappush(pq, (
-                -next_s, hops + 1,
-                next_t_min if next_t_min is not None else -1e18,
-                next_t_max if next_t_max is not None else -1e18,
-                v, new_path,
-            ))
+            best_by_node[v] = (next_t_s, next_rank, next_hops, new_path)
+            heapq.heappush(pq, (next_t_s, next_rank, next_hops, v, new_path))
 
-    # Undirected BFS reachability (ignoring time) so we can explicitly distinguish
-    # "Out of time order" from "Disconnected"!
-    undir_reach = {anchor_id}
+    # Directed reachability (ignoring time) so we distinguish "not possible: happened before" from "not linked"
+    dir_reach = {anchor_id}
     q_u = [anchor_id]
     while q_u:
         cur_u = q_u.pop(0)
+        is_hub_u = (cur_u != anchor_id and nodes[cur_u]["typ"] != "account" and acct_deg.get(cur_u, 0) > 6)
         for e in adj.get(cur_u, ()):
-            if e["to"] not in undir_reach:
-                undir_reach.add(e["to"])
-                q_u.append(e["to"])
+            nxt_v = e["to"]
+            if is_hub_u and nodes[nxt_v]["typ"] == "account":
+                continue
+            if nxt_v not in dir_reach:
+                dir_reach.add(nxt_v)
+                q_u.append(nxt_v)
 
     def resolve_nid(asset_name, kind=""):
         low = str(asset_name or "").strip().lower()
@@ -2926,7 +2896,8 @@ def _compute_compromise_chains(res, model, relations, account_profiles, assessme
         if target_nid == anchor_id:
             return {
                 "target_id": target_nid, "target": nodes[target_nid]["label"], "target_kind": target_kind,
-                "cred_refs": [cred_ref] if cred_ref else [], "strength": 1.0, "pct": 100,
+                "cred_refs": [cred_ref] if cred_ref else [],
+                "status": "anchor", "status_text": temporal.STATUS_TEXT["anchor"],
                 "likelihood": "anchor", "likelihood_label": "Main Anchor",
                 "hop_count": 0, "t_start": anchor_t0, "t_end": anchor_t0, "time_span_s": 0,
                 "hops": [], "blocked_reason": "",
@@ -2935,16 +2906,18 @@ def _compute_compromise_chains(res, model, relations, account_profiles, assessme
         if rec is None:
             got = best_by_node.get(target_nid)
             if got:
-                s_val, t_end, hops_list = got
-                pct = int(round(min(0.99, s_val) * 100))
+                t_end_s, rank_val, hop_n, hops_list = got
+                t_end = None if t_end_s <= -1e17 else t_end_s
                 t_start = hops_list[0]["t0"] if hops_list and hops_list[0]["t0"] is not None else anchor_t0
                 t_span = int(max(0, (t_end - t_start))) if (t_end is not None and t_start is not None) else None
-                lk, lk_lbl = _chain_likelihood_label(pct, len(hops_list))
+                st_key = "confirmed" if rank_val == 0 else "plausible"
+                lk, lk_lbl = _chain_status_label(st_key)
                 rec = {
                     "target_id": target_nid, "target": nodes[target_nid]["label"], "target_kind": target_kind,
-                    "cred_refs": [], "strength": round(s_val, 3), "pct": pct,
+                    "cred_refs": [],
+                    "status": st_key, "status_text": temporal.STATUS_TEXT[st_key],
                     "likelihood": lk, "likelihood_label": lk_lbl,
-                    "hop_count": len(hops_list),
+                    "hop_count": hop_n,
                     "t_start": int(t_start) if t_start is not None else None,
                     "t_end": int(t_end) if t_end is not None else None,
                     "time_span_s": t_span,
@@ -2952,15 +2925,23 @@ def _compute_compromise_chains(res, model, relations, account_profiles, assessme
                     "blocked_reason": "",
                 }
             else:
-                blocked = (
-                    f"Out of time order (ended before {anchor_node['label']})"
-                    if target_nid in undir_reach
-                    else f"Unlinked to {anchor_node['label']}"
-                )
-                lk, lk_lbl = _chain_likelihood_label(0, 0, blocked=blocked)
+                if target_nid in revoked_by_node:
+                    st_key = "impossible_revoked"
+                    blocked = temporal.STATUS_TEXT[st_key]
+                elif target_nid in ambiguous_by_node:
+                    st_key = "ambiguous"
+                    blocked = temporal.STATUS_TEXT[st_key]
+                elif target_nid in dir_reach:
+                    st_key = "impossible_before"
+                    blocked = f"{temporal.STATUS_TEXT[st_key]} (ended before {anchor_node['label']})"
+                else:
+                    st_key = "unlinked"
+                    blocked = f"{temporal.STATUS_TEXT[st_key]} (no path from {anchor_node['label']})"
+                lk, lk_lbl = _chain_status_label(st_key, blocked=blocked)
                 rec = {
                     "target_id": target_nid, "target": nodes[target_nid]["label"], "target_kind": target_kind,
-                    "cred_refs": [], "strength": 0.0, "pct": 0,
+                    "cred_refs": [],
+                    "status": st_key, "status_text": temporal.STATUS_TEXT[st_key],
                     "likelihood": lk, "likelihood_label": lk_lbl,
                     "hop_count": 0, "t_start": None, "t_end": None, "time_span_s": None,
                     "hops": [], "blocked_reason": blocked,
@@ -2971,31 +2952,34 @@ def _compute_compromise_chains(res, model, relations, account_profiles, assessme
         return rec
 
     def _mark_independent(rec, item):
-        """When a target has direct abuse independent of the main anchor, clear any weak anchor trail and
-        replace any 'Out of time order' note so the badge and trail never contradict each other."""
-        ind_lbl = "Independent abuse"
-        ind_reason = f"Direct abuse on target (not via {anchor_node['label']})"
+        ind_lbl = temporal.STATUS_TEXT["independent"]
+        ind_reason = f"Direct activity on target (not via {anchor_node['label']})"
+        rec["status"] = "independent"
+        rec["status_text"] = ind_lbl
         rec["likelihood"] = "independent"
         rec["likelihood_label"] = ind_lbl
         rec["hops"] = []
         rec["hop_count"] = 0
-        rec["pct"] = 0
-        rec["strength"] = 0.0
         rec["blocked_reason"] = ind_reason
         if item is not None:
+            item["chain_status"] = "independent"
+            item["chain_status_text"] = ind_lbl
             item["chain_likelihood"] = "independent"
             item["chain_label"] = ind_lbl
             item["chain_hops"] = []
-            item["chain_pct"] = 0
             item["chain_blocked"] = ind_reason
 
-    # Evaluate every credential & reconcile tier TWO-WAY with time-consistent chain strength
-    # (Eliminates contradictory 'Likely Compromise' + 'Out of time order' / 'Weak' / 'Independent + anchor trail' badges!)
+    def _is_before_blocked(rec_or_item):
+        st = str(rec_or_item.get("status") or rec_or_item.get("chain_status") or "").lower()
+        br = str(rec_or_item.get("blocked_reason") or rec_or_item.get("chain_blocked") or "").lower()
+        return st in ("impossible_before", "impossible_revoked") or "happened before" in br or br.startswith("out of time order")
+
     changed_any = False
     cred_target_nids = []
     for c in (assessment or {}).get("credentials") or []:
         if c.get("tier") == "non_secret":
-            c.update(chain_pct=0, chain_likelihood="none", chain_label="", chain_hops=[], chain_blocked="")
+            c.update(chain_status="none", chain_status_text="", chain_likelihood="none",
+                     chain_label="", chain_hops=[], chain_blocked="")
             continue
         acc = c.get("account") or ""
         t_nid = None
@@ -3009,35 +2993,34 @@ def _compute_compromise_chains(res, model, relations, account_profiles, assessme
         direct_ab = bool(c.get("direct_abuse"))
         hygiene_ctx = bool(c.get("is_hygiene_ctx"))
         if rec:
-            c["chain_pct"] = rec["pct"]
+            c["chain_status"] = rec["status"]
+            c["chain_status_text"] = rec["status_text"]
             c["chain_likelihood"] = rec["likelihood"]
             c["chain_label"] = rec["likelihood_label"]
             c["chain_hops"] = rec["hops"]
             c["chain_blocked"] = rec["blocked_reason"]
-            if rec["likelihood"] == "high" and c["tier"] == "at_risk":
-                # Strong forward-in-time chain from Main Anchor -> promote to Likely Compromise
+            if rec["status"] == "confirmed" and c["tier"] == "at_risk":
                 c["tier"] = "compromise"
                 c["tier_label"] = _TIER_LABELS["compromise"]
-                msg = f"Time-consistent chain from {anchor_node['label']} ({rec['pct']}% · {rec['hop_count']} hop{'s' if rec['hop_count'] != 1 else ''})"
+                msg = (f"Forward-in-time chain from {anchor_node['label']} "
+                       f"({rec['hop_count']} hop{'s' if rec['hop_count'] != 1 else ''}, {rec['status_text']})")
                 if msg not in c["risk_reasons"]:
                     c["risk_reasons"].insert(0, msg)
                 changed_any = True
-            elif c["tier"] == "compromise" and rec["likelihood"] in ("unlinked", "weak", "independent"):
+            elif c["tier"] == "compromise" and rec["likelihood"] in ("unlinked", "weak", "independent", "ambiguous"):
                 if direct_ab or rec["likelihood"] == "independent":
-                    # Has independent account abuse (lockout/failure/external IP) -> keep Compromise, clear weak/OOO trail!
                     _mark_independent(rec, c)
                 else:
-                    # No direct account abuse AND no credible chain from Main Anchor -> demote cleanly!
-                    is_ooo = str(rec.get("blocked_reason") or "").startswith("Out of time order")
+                    is_ooo = _is_before_blocked(rec)
                     new_tier = "log_leak" if (hygiene_ctx or is_ooo) else "at_risk"
                     c["tier"] = new_tier
                     c["tier_label"] = _TIER_LABELS[new_tier]
-                    why_d = rec["blocked_reason"] or f"only weak chain ({rec['pct']}%) from {anchor_node['label']}"
+                    why_d = rec["blocked_reason"] or f"{rec['status_text']} from {anchor_node['label']}"
                     note = f"Not rated Likely Compromise: no direct account abuse and {why_d}"
                     if note not in c["mitigating"]:
                         c["mitigating"].insert(0, note)
                     changed_any = True
-            elif c["tier"] == "at_risk" and not direct_ab and str(rec.get("blocked_reason") or "").startswith("Out of time order"):
+            elif c["tier"] == "at_risk" and not direct_ab and _is_before_blocked(rec):
                 if hygiene_ctx:
                     c["tier"] = "log_leak"
                     c["tier_label"] = _TIER_LABELS["log_leak"]
@@ -3047,22 +3030,20 @@ def _compute_compromise_chains(res, model, relations, account_profiles, assessme
             elif rec["likelihood"] == "unlinked" and rec["blocked_reason"]:
                 if rec["blocked_reason"] not in c["mitigating"]:
                     c["mitigating"].append(rec["blocked_reason"])
-            # Keep target path tier synced with final credential tier (highest severity wins)
             _tord = {"compromise": 0, "at_risk": 1, "log_leak": 2, "non_secret": 3}
             if _tord.get(c["tier"], 3) < _tord.get(rec.get("tier", "non_secret"), 3):
                 rec["tier"] = c["tier"]
                 rec["tier_label"] = c["tier_label"]
         else:
-            c.update(chain_pct=0, chain_likelihood="unlinked",
-                     chain_label=f"Unlinked to {anchor_node['label']}", chain_hops=[],
-                     chain_blocked=f"Unlinked to {anchor_node['label']}")
+            unlk = temporal.STATUS_TEXT["unlinked"]
+            c.update(chain_status="unlinked", chain_status_text=unlk, chain_likelihood="unlinked",
+                     chain_label=unlk, chain_hops=[], chain_blocked=f"{unlk} (no path from {anchor_node['label']})")
             if c["tier"] == "compromise" and not direct_ab:
                 new_tier = "log_leak" if hygiene_ctx else "at_risk"
                 c["tier"] = new_tier
                 c["tier_label"] = _TIER_LABELS[new_tier]
                 changed_any = True
 
-    # Evaluate every blast-radius asset with the same two-way reconciliation
     kept_blast = []
     blast_target_nids = []
     for b in (assessment or {}).get("blast_radius") or []:
@@ -3070,42 +3051,41 @@ def _compute_compromise_chains(res, model, relations, account_profiles, assessme
         rec = eval_target(t_nid, b.get("asset"), b.get("kind") or "Asset")
         direct_ab = bool(b.get("direct_abuse"))
         if rec:
-            b["chain_pct"] = rec["pct"]
+            b["chain_status"] = rec["status"]
+            b["chain_status_text"] = rec["status_text"]
             b["chain_likelihood"] = rec["likelihood"]
             b["chain_label"] = rec["likelihood_label"]
             b["chain_hops"] = rec["hops"]
             b["chain_blocked"] = rec["blocked_reason"]
-            if rec["likelihood"] == "high" and b["tier"] == "at_risk":
+            if rec["status"] == "confirmed" and b["tier"] == "at_risk":
                 b["tier"] = "compromise"
                 b["tier_label"] = _TIER_LABELS["compromise"]
-                msg = f"Time-consistent chain from {anchor_node['label']} ({rec['pct']}% · {rec['hop_count']} hop{'s' if rec['hop_count'] != 1 else ''})"
+                msg = (f"Forward-in-time chain from {anchor_node['label']} "
+                       f"({rec['hop_count']} hop{'s' if rec['hop_count'] != 1 else ''}, {rec['status_text']})")
                 if msg not in b["reasons"]:
                     b["reasons"].insert(0, msg)
                 changed_any = True
-            elif b["tier"] == "compromise" and rec["likelihood"] in ("unlinked", "weak", "independent"):
+            elif b["tier"] == "compromise" and rec["likelihood"] in ("unlinked", "weak", "independent", "ambiguous"):
                 if direct_ab or rec["likelihood"] == "independent":
                     _mark_independent(rec, b)
                 else:
-                    is_ooo = str(rec.get("blocked_reason") or "").startswith("Out of time order")
-                    if is_ooo:
+                    if _is_before_blocked(rec):
                         b["tier"] = "log_leak"
                         b["tier_label"] = _TIER_LABELS["log_leak"]
                         rec["tier"] = "log_leak"
                         rec["tier_label"] = _TIER_LABELS["log_leak"]
                         changed_any = True
-                        continue  # Demoted to passive log leak -> remove from primary Blast Radius table!
+                        continue
                     b["tier"] = "at_risk"
                     b["tier_label"] = _TIER_LABELS["at_risk"]
                     changed_any = True
             elif b["tier"] == "compromise" and rec["likelihood"] == "possible" and (
                 not direct_ab or nodes.get(t_nid, {}).get("typ") == "domain"
             ):
-                # Tier must not exceed likelihood: <50% ('Possible') cannot claim Likely Compromise without direct abuse
                 b["tier"] = "at_risk"
                 b["tier_label"] = _TIER_LABELS["at_risk"]
                 changed_any = True
-            elif b["tier"] == "at_risk" and not direct_ab and str(rec.get("blocked_reason") or "").startswith("Out of time order"):
-                # Keep blast_radius and chain path consistent when every credential on this target was demoted to log_leak
+            elif b["tier"] == "at_risk" and not direct_ab and _is_before_blocked(rec):
                 if rec.get("tier") == "log_leak":
                     b["tier"] = "log_leak"
                     b["tier_label"] = _TIER_LABELS["log_leak"]
@@ -3116,9 +3096,9 @@ def _compute_compromise_chains(res, model, relations, account_profiles, assessme
                 rec["tier"] = b["tier"]
                 rec["tier_label"] = b["tier_label"]
         else:
-            b.update(chain_pct=0, chain_likelihood="unlinked",
-                     chain_label="Unlinked", chain_hops=[],
-                     chain_blocked=f"Unlinked to {anchor_node['label']}")
+            unlk = temporal.STATUS_TEXT["unlinked"]
+            b.update(chain_status="unlinked", chain_status_text=unlk, chain_likelihood="unlinked",
+                     chain_label=unlk, chain_hops=[], chain_blocked=f"{unlk} (no path from {anchor_node['label']})")
             if b["tier"] == "compromise" and not direct_ab:
                 b["tier"] = "at_risk"
                 b["tier_label"] = _TIER_LABELS["at_risk"]
@@ -3128,17 +3108,15 @@ def _compute_compromise_chains(res, model, relations, account_profiles, assessme
     if assessment is not None:
         assessment["blast_radius"] = kept_blast
 
-    # Final consistency pass: guarantee zero contradictions between Tier, Likelihood, and Trail across all tables
+    # Final consistency pass: zero contradictions between Tier, Status, and Trail
     _tord_final = {"compromise": 0, "at_risk": 1, "log_leak": 2, "non_secret": 3}
     for rec in paths_by_target.values():
         if rec.get("likelihood") == "independent":
             rec["hops"] = []
             rec["hop_count"] = 0
-            rec["pct"] = 0
-            rec["strength"] = 0.0
-            if not rec.get("blocked_reason") or str(rec.get("blocked_reason")).startswith("Out of time order"):
-                rec["blocked_reason"] = f"Direct abuse on target (not via {anchor_node['label']})"
-        elif rec.get("tier") == "compromise" and str(rec.get("blocked_reason") or "").startswith("Out of time order"):
+            if not rec.get("blocked_reason") or _is_before_blocked(rec):
+                rec["blocked_reason"] = f"Direct activity on target (not via {anchor_node['label']})"
+        elif rec.get("tier") == "compromise" and _is_before_blocked(rec):
             rec["tier"] = "log_leak"
             rec["tier_label"] = _TIER_LABELS["log_leak"]
             changed_any = True
@@ -3147,20 +3125,19 @@ def _compute_compromise_chains(res, model, relations, account_profiles, assessme
         if rec is None:
             continue
         if rec.get("likelihood") == "independent":
+            item["chain_status"] = "independent"
+            item["chain_status_text"] = rec["status_text"]
             item["chain_likelihood"] = "independent"
             item["chain_label"] = rec["likelihood_label"]
             item["chain_hops"] = []
-            item["chain_pct"] = 0
             item["chain_blocked"] = rec["blocked_reason"]
-        elif item.get("tier") == "compromise" and str(item.get("chain_blocked") or "").startswith("Out of time order"):
+        elif item.get("tier") == "compromise" and _is_before_blocked(item):
             if item.get("direct_abuse"):
                 _mark_independent(rec, item)
             else:
                 item["tier"] = "log_leak"
                 item["tier_label"] = _TIER_LABELS["log_leak"]
                 changed_any = True
-    # Recompute each target chain's canonical tier from its reconciled credentials & blast-radius rows
-    # so the same account NEVER shows one tier in Credential Triage and a different tier in Chains.
     target_best_tier = {}
     for item, t_nid in (*cred_target_nids, *blast_target_nids):
         if not t_nid:
@@ -3175,17 +3152,16 @@ def _compute_compromise_chains(res, model, relations, account_profiles, assessme
         if rec is not None and rec.get("tier") != best_t:
             rec["tier"] = best_t
             rec["tier_label"] = _TIER_LABELS.get(best_t, best_t)
-    # Tier must never exceed likelihood on Time-Consistent chains: <50% ('Possible' / 'Weak') stays at most At Risk
-    # unless direct abuse on the target itself is established; pure domain nodes without direct exploit never claim Compromise.
     direct_by_nid = {t_nid for item, t_nid in (*cred_target_nids, *blast_target_nids) if t_nid and item.get("direct_abuse")}
     for t_nid, rec in paths_by_target.items():
-        if rec.get("tier") == "compromise" and 0 < int(rec.get("pct") or 0) < 50:
+        if rec.get("tier") == "compromise" and rec.get("status") not in ("confirmed", "anchor", "independent"):
             if t_nid not in direct_by_nid or nodes.get(t_nid, {}).get("typ") == "domain":
                 rec["tier"] = "at_risk"
                 rec["tier_label"] = _TIER_LABELS["at_risk"]
                 changed_any = True
 
-    # Refresh summary counts & sorting whenever any item was promoted or demoted
+    _st_ord = {"confirmed": 0, "plausible": 1, "independent": 2, "ambiguous": 3,
+               "impossible_revoked": 4, "impossible_before": 5, "search_incomplete": 6, "unlinked": 7}
     if changed_any and assessment:
         creds_list = assessment.get("credentials") or []
         br_list = assessment.get("blast_radius") or []
@@ -3196,17 +3172,21 @@ def _compute_compromise_chains(res, model, relations, account_profiles, assessme
         sm["compromise_count"] = max(sm["compromise_creds"], sum(1 for b in br_list if b["tier"] == "compromise"))
         sm["at_risk_count"] = max(sm["at_risk_creds"], sum(1 for b in br_list if b["tier"] == "at_risk"))
         tier_ord = {"compromise": 0, "at_risk": 1, "log_leak": 2, "non_secret": 3}
-        br_list.sort(key=lambda x: (tier_ord.get(x["tier"], 3), -(x.get("chain_pct") or 0), x["asset"].lower()))
-        creds_list.sort(key=lambda x: (tier_ord.get(x["tier"], 3), -(x.get("chain_pct") or 0), x["ref"]))
+        br_list.sort(key=lambda x: (tier_ord.get(x["tier"], 3), _st_ord.get(x.get("chain_status"), 7), x["asset"].lower()))
+        creds_list.sort(key=lambda x: (tier_ord.get(x["tier"], 3), _st_ord.get(x.get("chain_status"), 7), x["ref"]))
 
     paths_out = sorted(
         (p for p in paths_by_target.values() if p["target_id"] != anchor_id),
-        key=lambda p: (-p["pct"], p["hop_count"], p["target"].lower()),
+        key=lambda p: (_st_ord.get(p.get("status"), 7), p["hop_count"], p["target"].lower()),
     )
+    # Selection by stated criteria (compromise > at_risk > key entity > earliest first seen); show "+N more" if trimmed.
+    _cand_display_cap = 12
+    cand_shown = candidates[:_cand_display_cap]
+    cand_omitted = max(0, len(candidates) - len(cand_shown))
     cand_out = [
         {"id": n["id"], "label": n["label"], "typ": n["typ"],
          "t0": int(n["t0"]) if n.get("t0") is not None else None}
-        for _, _, _, n in candidates[:12]
+        for _, _, _, n in cand_shown
     ]
     return {
         "anchor": {
@@ -3214,6 +3194,8 @@ def _compute_compromise_chains(res, model, relations, account_profiles, assessme
             "t0": int(anchor_t0) if anchor_t0 is not None else None,
         },
         "candidates": cand_out,
+        "candidates_omitted": cand_omitted,
+        "candidates_more_label": f"+{cand_omitted} more" if cand_omitted else "",
         "paths": paths_out,
     }
 
@@ -3272,7 +3254,8 @@ def creds_payload(model, res=None, assessment=None):
             "mitigating": list(a.get("mitigating") or []),
             "blast_radius": list(a.get("blast_radius") or []),
             "blind_spots": list(a.get("blind_spots") or []),
-            "chain_pct": int(a.get("chain_pct") or 0),
+            "chain_status": a.get("chain_status") or "",
+            "chain_status_text": a.get("chain_status_text") or "",
             "chain_likelihood": a.get("chain_likelihood") or "",
             "chain_label": a.get("chain_label") or "",
             "chain_hops": list(a.get("chain_hops") or []),
@@ -3737,7 +3720,7 @@ def _build_relations(out_eps, raw_creds, cred_key_map, logon_rows, http_analysis
         src_list = list(it.get("log_sources") or ([it.get("log_source")] if it.get("log_source") else []))
         src0 = src_list[0] if src_list else ""
         if ips and site and site != "(unknown host)":
-            for ip in ips[:6]:
+            for ip in ips:
                 add_rel("ip", ip, "host", site, lbl, "http", it.get("sev") or "medium",
                         relevant=rel_flag, ep_ids=ep_list, sources=src_list,
                         count=it.get("requests", 1), t0=it.get("t0"), t1=it.get("t1"),
@@ -3763,9 +3746,9 @@ def _build_relations(out_eps, raw_creds, cred_key_map, logon_rows, http_analysis
             short_lbl = f"{dets[0]} (+{len(dets) - 1})"
         emitted = 0
 
-        # 3a. Direct semantic pairs from interpreted event fields
+        # 3a. Direct semantic pairs from interpreted event fields (no silent events[:40] cap)
         seen_pairs = set()
-        for ev in (ep.get("events") or [])[:40]:
+        for ev in (ep.get("events") or ()):
             flds = ev[4] if len(ev) > 4 and isinstance(ev[4], dict) else {}
             ev_host = ev[1] or (ep.get("hosts") or [""])[0]
             subj = flds.get("subject_account") or flds.get("user") or ""
@@ -3806,8 +3789,8 @@ def _build_relations(out_eps, raw_creds, cred_key_map, logon_rows, http_analysis
 
         if is_outbound and ep_hosts:
             remote_ents = [x for x in ep_ents if x.get("typ") in ("ip", "url", "domain")
-                           and x["value"].lower() not in {h.lower() for h in ep_hosts}][:4]
-            for h in ep_hosts[:3]:
+                           and x["value"].lower() not in {h.lower() for h in ep_hosts}]
+            for h in ep_hosts:
                 for re_ent in remote_ents:
                     add_rel("host", h, re_ent["typ"], re_ent["value"], short_lbl, "exfil", sev,
                             relevant=is_rel, ep_id=eid, source=src, count=ep.get("count", 1),
@@ -3816,8 +3799,8 @@ def _build_relations(out_eps, raw_creds, cred_key_map, logon_rows, http_analysis
 
         ep_cat = "detection" if dets else ("change" if ep["kind"] == "change" else "detection")
         if emitted == 0 and ep_keys and ep_hosts:
-            for k in ep_keys[:2]:
-                for h in ep_hosts[:4]:
+            for k in ep_keys:
+                for h in ep_hosts:
                     if k.lower() != h.lower():
                         add_rel(infer_type(k), k, "host", h, short_lbl,
                                 ep_cat, sev,
@@ -3826,8 +3809,8 @@ def _build_relations(out_eps, raw_creds, cred_key_map, logon_rows, http_analysis
                         emitted += 1
 
         if emitted == 0 and ep_keys and ep_ents:
-            for k in ep_keys[:2]:
-                for ent in ep_ents[:3]:
+            for k in ep_keys:
+                for ent in ep_ents:
                     if k.lower() != ent["value"].lower():
                         add_rel(infer_type(k), k, ent["typ"], ent["value"], short_lbl,
                                 ep_cat, sev,
@@ -4583,6 +4566,55 @@ def save(ed, res, model, report_html=None, title=None, log=None):
                 con.execute("INSERT OR REPLACE INTO ws_snapshot VALUES ('report_html', ?)", (report_html,))
     finally:
         con.close()
+    # Persist temporal evidence (ev_obs, ev_obs_occ, ev_alias, ev_link, ev_hypothesis) on write path ONLY.
+    try:
+        from voyager.analyzers.incident import temporal
+        ev_obs = []
+        for st in (model.get("steps") or ()):
+            ev_obs.extend(temporal.observations_from_step(st))
+        chains_obj = (raw_snap.get("assessment") or {}).get("chains") or {}
+        anc_obj = chains_obj.get("anchor") or {}
+        anc_id = str(anc_obj.get("id") or (ev_obs[0]["obs_id"] if ev_obs else "anchor"))
+        ev_links = []
+        for idx, rel in enumerate(snap.get("relations") or ()):
+            cat_l = str(rel.get("cat") or "").lower()
+            ek = "enables" if cat_l in ("http", "exfil", "cred", "logon", "detection", "ids_cmd", "user_cred") else (
+                "change" if cat_l == "change" else "context"
+            )
+            ev_links.append({
+                "link_id": f"R{idx + 1}",
+                "from_obs": f"{rel.get('from_typ')}:{rel.get('from_val')}",
+                "to_obs": f"{rel.get('to_typ')}:{rel.get('to_val')}",
+                "edge_kind": ek,
+                "reason": str(rel.get("label") or ""),
+                "shared_entity": "",
+                "t0": rel.get("t0"),
+                "t1": rel.get("t1"),
+            })
+        ev_hyps = {}
+        for p in (chains_obj.get("paths") or ()):
+            tid = str(p.get("target_id") or p.get("target") or "")
+            if not tid:
+                continue
+            ev_hyps[tid] = {
+                "hyp_id": f"{anc_id}->{tid}",
+                "anchor_id": anc_id,
+                "target_id": tid,
+                "status": str(p.get("status") or "unlinked"),
+                "status_text": str(p.get("status_text") or p.get("likelihood_label") or temporal.STATUS_TEXT["unlinked"]),
+                "hop_count": int(p.get("hop_count") or 0),
+                "hops": p.get("hops") or [],
+                "blocked_reason": str(p.get("blocked_reason") or ""),
+                "incomplete": False,
+            }
+        temporal.persist_evidence(Path(ed) / "mapper.db", {
+            "observations": ev_obs,
+            "aliases": [],
+            "links": ev_links,
+            "inference": {"hypotheses": ev_hyps},
+        })
+    except Exception as exc:
+        plog.emit(f"Workspace: temporal evidence persistence skipped ({exc})")
     plog.emit(f"Workspace: saved snapshot ({len(snap_json):,} bytes) in {plog.elapsed(t_save)}")
 
 

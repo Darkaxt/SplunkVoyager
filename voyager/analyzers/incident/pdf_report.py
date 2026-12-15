@@ -594,7 +594,7 @@ def _build_pdf_graph_data(snap, scrub, positions=None):
         "paths": [
             {k: v for k, v in p.items() if k != "cred_refs"}
             for p in (raw_chains.get("paths") or [])
-            if (p.get("pct") or 0) >= 35 and (p.get("hops") or [])
+            if p.get("status") in ("confirmed", "plausible") and (p.get("hops") or [])
         ][:12],
     } if raw_chains.get("anchor") else {}
     return {"nodes": keep_list, "edges": edges, "chains": graph_chains}
@@ -816,7 +816,7 @@ def _render_graph_svg(graph_data):
     # 4. Time-Consistent Compromise Chain Overlay (Main Anchor -> Reached Compromised/At-Risk Targets)
     chains = graph_data.get("chains") or {}
     anchor = chains.get("anchor") or {}
-    reached = [p for p in (chains.get("paths") or []) if (p.get("pct") or 0) >= 35 and (p.get("hops") or [])]
+    reached = [p for p in (chains.get("paths") or []) if p.get("status") in ("confirmed", "plausible") and (p.get("hops") or [])]
     if anchor and reached:
         pos_by_low = {str(n["label"]).lower(): pos[n["id"]] for n in nodes if n["id"] in pos}
 
@@ -840,7 +840,7 @@ def _render_graph_svg(graph_data):
                          f'font-size="{7.8 * sc:.1f}" font-family="ui-monospace,monospace" font-weight="700" fill="#ffe4e6">★ MAIN ANCHOR</text>')
         seen_hops = set()
         for cp in reached[:8]:
-            is_hi = (cp.get("pct") or 0) >= 65
+            is_hi = cp.get("status") == "confirmed" or cp.get("likelihood") == "high"
             col = "#e11d48" if is_hi else "#d97706"
             for idx_h, h in enumerate(cp.get("hops") or [], 1):
                 u_p = _cpos(h.get("from_id"), h.get("from"))
@@ -870,7 +870,7 @@ def _render_graph_svg(graph_data):
             t_p = _cpos(cp.get("target_id"), cp.get("target"))
             if t_p:
                 tx, ty = t_p
-                pill = f'⛓ {int(cp["pct"])}% · {int(cp["hop_count"])}h'
+                pill = f'⛓ {int(cp.get("hop_count") or len(cp.get("hops") or ()))}h · {cp.get("status_text") or "linked"}'
                 pw = max(48.0 * sc, len(pill) * 5.0 * sc + 10.0 * sc)
                 ph = 13.5 * sc
                 parts.append(f'<rect x="{tx - pw/2:.1f}" y="{ty - 22 * sc - ph:.1f}" width="{pw:.1f}" height="{ph:.1f}" '
@@ -1124,16 +1124,20 @@ def _chain_badge_pdf(lk, label):
     if t == "anchor":
         return "b-chain", "★ Main Anchor"
     if t == "independent":
-        return "b-medium", f"⚡ {label or 'Independent abuse'}"
-    if t == "high":
-        return "b-high", f"⛓ {label or 'High'}"
-    if t == "moderate":
-        return "b-medium", f"⛓ {label or 'Plausible'}"
-    if t == "possible":
-        return "b-low", f"⛓ {label or 'Possible'}"
+        return "b-medium", f"⚡ {label or 'independent activity'}"
+    if t in ("high", "confirmed"):
+        return "b-high", f"⛓ {label or 'shown by the logs'}"
+    if t in ("moderate", "possible", "plausible"):
+        return "b-medium", f"⛓ {label or 'possible'}"
+    if t == "ambiguous":
+        return "b-low", f"⛓ {label or 'order unclear (clocks overlap)'}"
+    if t in ("impossible_before", "impossible_revoked"):
+        return "b-low", label or "not possible: happened before"
+    if t == "search_incomplete":
+        return "b-low", label or "chain search was not finished"
     if t == "weak":
-        return "b-low", f"⛓ {label or 'Weak'}"
-    return "b-low", label or "Unlinked"
+        return "b-low", f"⛓ {label or 'possible'}"
+    return "b-low", label or "not linked"
 
 
 def _chain_trail_pdf(hops, scrub):
@@ -1244,11 +1248,16 @@ def _sec_executive(snap, scrub, creds=None):
                 exp_s = f'<div class="pdf-muted">{_e(b.get("exposure_vector"))}</div>' if b.get("exposure_vector") else ""
                 post_s = (f'<div class="pdf-assess-sub" style="color:#b45309"><b>Post-exposure:</b> {_e(scrub(b["post_use"]))}</div>'
                           if b.get("post_use") else "")
+                touched_list = list(b.get("touched") or [])
+                touched_more = (
+                    f'<span class="pdf-chip">+{len(touched_list) - 5} more</span>'
+                    if len(touched_list) > 5 else ""
+                )
                 touched_html = (
                     '<div class="pdf-chips">' + "".join(
-                        f'<span class="pdf-chip">{_e(scrub(t))}</span>' for t in (b.get("touched") or [])[:5]
-                    ) + '</div>'
-                    if b.get("touched") else ""
+                        f'<span class="pdf-chip">{_e(scrub(t))}</span>' for t in touched_list[:5]
+                    ) + touched_more + '</div>'
+                    if touched_list else ""
                 )
                 ep_html = _ep_links(b.get("episodes") or []) or '<span class="pdf-muted">—</span>'
                 out.append(
@@ -1260,6 +1269,10 @@ def _sec_executive(snap, scrub, creds=None):
                     f'<td class="small">{exp_s}<div>{_e(reasons_s or "—")}</div>{post_s}{touched_html}</td>'
                     f'<td class="mono small"><div class="pdf-chips">{ep_html}</div></td>'
                     '</tr>'
+                )
+            if len(br) > 16:
+                out.append(
+                    f'<tr><td colspan="5" class="small pdf-muted">+{len(br) - 16} more asset(s) in workspace</td></tr>'
                 )
             out.append('</tbody></table>')
         if leaks:
@@ -2739,7 +2752,7 @@ PDF_JS = """(function(){
     // 4. Time-Consistent Compromise Chain Overlay (Main Anchor -> Reached Compromised Targets)
     var chains = gData.chains || {};
     var anchor = chains.anchor || null;
-    var reached = (chains.paths || []).filter(function(cp){ return (cp.pct || 0) >= 35 && cp.hops && cp.hops.length; });
+    var reached = (chains.paths || []).filter(function(cp){ return (cp.status === 'confirmed' || cp.status === 'plausible') && cp.hops && cp.hops.length; });
     if (anchor && reached.length) {
       var posByLow = {};
       gData.nodes.forEach(function(n){ if (pos[n.id]) posByLow[String(n.label || '').toLowerCase()] = pos[n.id]; });
@@ -2754,7 +2767,7 @@ PDF_JS = """(function(){
       }
       var seenH = {};
       reached.slice(0, 8).forEach(function(cp){
-        var isHi = (cp.pct || 0) >= 65, col = isHi ? '#e11d48' : '#d97706';
+        var isHi = (cp.status === 'confirmed' || cp.likelihood === 'high'), col = isHi ? '#e11d48' : '#d97706';
         cp.hops.forEach(function(h, idx){
           var u = cpos(h.from_id, h.from), v = cpos(h.to_id, h.to);
           if (!u || !v) return;
@@ -2770,7 +2783,7 @@ PDF_JS = """(function(){
         });
         var tp = cpos(cp.target_id, cp.target);
         if (tp) {
-          var pill = '⛓ ' + cp.pct + '% · ' + cp.hop_count + 'h';
+          var pill = '⛓ ' + (cp.hop_count || cp.hops.length) + 'h · ' + (cp.status_text || 'linked');
           var pw = Math.max(48 * sc, pill.length * 5 * sc + 10 * sc), ph = 13.5 * sc;
           gC.appendChild(mk('rect', { x: (tp.x - pw / 2).toFixed(1), y: (tp.y - 22 * sc - ph).toFixed(1), width: pw.toFixed(1), height: ph.toFixed(1), rx: (3.5 * sc).toFixed(1), fill: isHi ? '#9f1239' : '#92400e', stroke: col, 'stroke-width': (0.9 * sc).toFixed(2) }));
           gC.appendChild(mk('text', { x: tp.x.toFixed(1), y: (tp.y - 22 * sc - ph * 0.28).toFixed(1), 'text-anchor': 'middle', 'font-size': (7.8 * sc).toFixed(1), 'font-family': 'ui-monospace,monospace', 'font-weight': 700, fill: '#ffffff' }, pill));

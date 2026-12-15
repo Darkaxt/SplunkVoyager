@@ -1405,9 +1405,10 @@ def _vacuum_in_place(db_path: Path, con: sqlite3.Connection, *,
 
 def _invariant_counts(con: sqlite3.Connection, tables: set[str]) -> dict:
     """Invariants that MUST remain 100% identical across compaction (zero lost detections,
-    dedup keys, kinds, or auth event rows)."""
+    dedup keys, kinds, auth event rows, or temporal evidence ev_* tables)."""
     out = {}
-    for tbl in ("anom_hit", "seen", "co_seen", "kind", "ent", "pt"):
+    for tbl in ("anom_hit", "seen", "co_seen", "kind", "ent", "pt",
+                "ev_obs", "ev_obs_occ", "ev_alias", "ev_link", "ev_hypothesis"):
         if tbl in tables:
             out[tbl] = int(con.execute(f"SELECT count(*) FROM {tbl}").fetchone()[0] or 0)
     if "auth_block" in tables:

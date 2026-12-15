@@ -998,21 +998,25 @@ class RouteTest(unittest.TestCase):
         self.assertEqual(chains["anchor"]["label"], "alice")
         by_tgt = {p["target"]: p for p in chains["paths"]}
 
-        # 1. Forward-in-time svc_db: alice -> app-01 (1700001000) -> svc_db (1700001300) = High strength (>= 65%) & promoted!
-        self.assertGreaterEqual(by_tgt["svc_db"]["pct"], 65)
+        # 1. Forward-in-time svc_db: alice -> app-01 (1700001000) -> svc_db (1700001300) = confirmed ("shown by the logs") & promoted!
+        self.assertEqual(by_tgt["svc_db"]["status"], "confirmed")
+        self.assertEqual(by_tgt["svc_db"]["status_text"], "shown by the logs")
+        self.assertNotIn("%", by_tgt["svc_db"]["likelihood_label"])
         self.assertEqual(by_tgt["svc_db"]["likelihood"], "high")
         self.assertEqual(by_tgt["svc_db"]["hop_count"], 2)
         self.assertEqual(assess["by_ref"]["K1"]["tier"], "compromise")
 
-        # 2. Backward-in-time svc_old (t=1700000100 < alice's 1700001000 - 300s): REJECTED as Out of time order!
-        self.assertEqual(by_tgt["svc_old"]["pct"], 0)
+        # 2. Backward-in-time svc_old (t=1700000100 < alice's 1700001000 - 300s): REJECTED as not possible: happened before!
+        self.assertEqual(by_tgt["svc_old"]["status"], "impossible_before")
+        self.assertEqual(by_tgt["svc_old"]["status_text"], "not possible: happened before")
         self.assertEqual(by_tgt["svc_old"]["likelihood"], "unlinked")
-        self.assertIn("Out of time order", by_tgt["svc_old"]["blocked_reason"])
+        self.assertIn("not possible: happened before", by_tgt["svc_old"]["blocked_reason"])
 
-        # 3. Disconnected svc_far: Unlinked!
-        self.assertEqual(by_tgt["svc_far"]["pct"], 0)
+        # 3. Disconnected svc_far: not linked!
+        self.assertEqual(by_tgt["svc_far"]["status"], "unlinked")
+        self.assertEqual(by_tgt["svc_far"]["status_text"], "not linked")
         self.assertEqual(by_tgt["svc_far"]["likelihood"], "unlinked")
-        self.assertIn("Unlinked", by_tgt["svc_far"]["blocked_reason"])
+        self.assertIn("not linked", by_tgt["svc_far"]["blocked_reason"])
 
         # 4. Zero clear-text secrets inside chains payload
         chains_json = json.dumps(chains)
@@ -1033,7 +1037,8 @@ class RouteTest(unittest.TestCase):
         self.assertIn('class="pdf-chain-overlay"', page)
         self.assertIn("★ MAIN ANCHOR", page)
         self.assertIn("Chain from alice", page)
-        self.assertIn("Out of time order", page)
+        self.assertIn("not possible: happened before", page)
+        self.assertIn("shown by the logs", page)
         before_creds = page[:page.index("<h2>Credentials found</h2>")]
         for sec in (pw_fwd, pw_old, pw_far):
             self.assertNotIn(sec, before_creds)
@@ -1097,19 +1102,20 @@ class RouteTest(unittest.TestCase):
         k1 = assess["by_ref"]["K1"]
         self.assertNotEqual(k1["tier"], "compromise")
         self.assertEqual(k1["tier"], "log_leak")
-        self.assertIn("Out of time order", k1["chain_blocked"])
+        self.assertIn("not possible: happened before", k1["chain_blocked"])
 
-        # 2. K2 (mid_svc, day 5 overlapping alice's [day 0..10] on web-01): dt=0 -> High chain (>= 65%) & compromise!
+        # 2. K2 (mid_svc, day 5 overlapping alice's [day 0..10] on web-01): confirmed forward chain & compromise!
         k2 = assess["by_ref"]["K2"]
         self.assertEqual(k2["tier"], "compromise")
-        self.assertGreaterEqual(k2["chain_pct"], 65)
+        self.assertEqual(k2["chain_status"], "confirmed")
+        self.assertEqual(k2["chain_status_text"], "shown by the logs")
         self.assertEqual(k2["chain_likelihood"], "high")
 
         # 3. K3 (indep_usr, own lockout-then-OK + external IP before alice): stays 'compromise' + 'independent' (no conflict!)
         k3 = assess["by_ref"]["K3"]
         self.assertEqual(k3["tier"], "compromise")
         self.assertEqual(k3["chain_likelihood"], "independent")
-        self.assertIn("Independent abuse", k3["chain_label"])
+        self.assertIn("independent activity", k3["chain_label"].lower())
 
         # 4. Global invariant: ZERO credentials anywhere can be 'compromise' while 'unlinked' or 'weak'!
         for c in assess["credentials"]:

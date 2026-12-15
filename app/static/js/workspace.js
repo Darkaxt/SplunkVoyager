@@ -1858,25 +1858,27 @@
     for (const [tid, info] of targets.entries()) {
       const g = best.get(tid);
       if (g) {
-        const pct = Math.round(Math.min(0.99, g.s) * 100);
-        const lk = pct >= 65 ? "high" : (pct >= 35 ? "moderate" : "weak");
-        const lbl = (lk === "high" ? "High" : (lk === "moderate" ? "Plausible" : "Weak")) + " (" + pct + "% · " + g.path.length + " hop" + (g.path.length === 1 ? "" : "s") + ")";
+        const lk = g.s >= 0.65 ? "high" : "possible";
+        const stText = lk === "high" ? "shown by the logs" : "possible";
         paths.push({
           target_id: tid, target: info.label, target_kind: info.kind, cred_refs: [],
-          strength: g.s, pct, likelihood: lk, likelihood_label: lbl,
+          status: lk === "high" ? "confirmed" : "plausible", status_text: stText,
+          likelihood: lk, likelihood_label: stText,
           hop_count: g.path.length, t_start: g.path[0] ? g.path[0].t0 : anchorT0, t_end: g.t,
           hops: g.path, blocked_reason: "",
         });
       } else {
-        const blocked = undir.has(tid) ? ("Out of time order (ended before " + anchorN.label + ")") : ("Unlinked to " + anchorN.label);
+        const blocked = undir.has(tid) ? ("not possible: happened before (" + anchorN.label + ")") : ("not linked (" + anchorN.label + ")");
+        const stText = undir.has(tid) ? "not possible: happened before" : "not linked";
         paths.push({
           target_id: tid, target: info.label, target_kind: info.kind, cred_refs: [],
-          strength: 0, pct: 0, likelihood: "unlinked", likelihood_label: blocked,
+          status: undir.has(tid) ? "impossible_before" : "unlinked", status_text: stText,
+          likelihood: "unlinked", likelihood_label: stText,
           hop_count: 0, t_start: null, t_end: null, hops: [], blocked_reason: blocked,
         });
       }
     }
-    paths.sort((a, b) => b.pct - a.pct || a.hop_count - b.hop_count || a.target.localeCompare(b.target));
+    paths.sort((a, b) => (a.status === "confirmed" ? 0 : (a.status === "plausible" ? 1 : 2)) - (b.status === "confirmed" ? 0 : (b.status === "plausible" ? 1 : 2)) || a.hop_count - b.hop_count || a.target.localeCompare(b.target));
     const baseCands = (((S.snap && S.snap.assessment && S.snap.assessment.chains) || {}).candidates || []).slice();
     if (!baseCands.some((c) => c.id === anchorNodeId)) {
       baseCands.unshift({ id: anchorNodeId, label: anchorN.label, typ: anchorN.kind, t0: anchorT0 });
@@ -1913,12 +1915,12 @@
     // 1. Check precomputed time-consistent compromise chains first
     const tLow = String(tgtN.label || "").toLowerCase();
     const hit = ((chains && chains.paths) || []).find(
-      (p) => (p.target_id === nodeId || String(p.target || "").toLowerCase() === tLow) && p.pct > 0 && Array.isArray(p.hops) && p.hops.length > 0
+      (p) => (p.target_id === nodeId || String(p.target || "").toLowerCase() === tLow) && Array.isArray(p.hops) && p.hops.length > 0
     );
     if (hit) {
       return {
-        anchor: { ...anchor, id: ancId }, kind: "chain", pct: hit.pct, hop_count: hit.hop_count,
-        hops: hit.hops, label: hit.likelihood_label || (hit.pct + "% · " + hit.hop_count + "h"),
+        anchor: { ...anchor, id: ancId }, kind: "chain", hop_count: hit.hop_count,
+        hops: hit.hops, label: hit.status_text || hit.likelihood_label || (hit.hop_count + " hop" + (hit.hop_count === 1 ? "" : "s")),
         target_id: nodeId, target: tgtN.label,
       };
     }

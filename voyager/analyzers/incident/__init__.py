@@ -87,7 +87,7 @@ _UNVERIFIED_BURST_RULES = frozenset({
 })
 # the report's format: raised when a release changes what the report says, so opening an investigation writes its
 # report again once (L6); not the app version, so an unrelated update rewrites nothing
-REPORT_VERSION = 54                       # Release 18.82: Require observed effect (process ran / logon ok / explicit outcome) in entry_assessment
+REPORT_VERSION = 55                       # Release 18.83: Stage C temporal evidence model, scoped event IDs, mixed sent/ran observations, plain-words chains
 SEV_ORDER = {"high": 0, "medium": 1, "low": 2}
 
 _KEY = re.compile(r"(-----BEGIN [A-Z ]*PRIVATE KEY-{0,5})(.*?)(-----END [A-Z ]*PRIVATE KEY-----|$)", re.S)
@@ -935,35 +935,27 @@ _HOST_PROCESS_RULES = frozenset({
     "ps.encoded", "ps.cradle", "ps.evasion", "ps.lateral", "ps.persistence",
     "win.webshell", "win.task", "win.service", "win.account", "win.group",
 })
-_PROCESS_EVENT_IDS = frozenset({"4688", "1", "4104", "4697", "4698", "4720", "4728", "7045"})
 _PROCESS_CATS = frozenset({"process", "proc_create", "process_creation", "auditd_execve"})
 
 
 def _is_observed_execution(step):
-    """Return True iff `step` records an OBSERVED host process/execution effect — never a bare phase label,
-    never a command merely sent in a request (`seen == "sent"`), and never seen only in a log (`seen == "log"`)."""
+    """Return True iff `step` records at least one OBSERVED host process/execution effect — scoped by
+    `(provider/family, event_id)` (never ambiguous bare IDs such as '1'), never a bare phase label,
+    never a command merely sent in a request (`seen == "sent"`), and never seen only in a log."""
+    from voyager.analyzers.incident import temporal
     if not isinstance(step, dict):
         return False
-    f = step.get("f") or {}
-    pats = step.get("patterns") or ()
-    if pats:
-        # If evidence patterns are present, EVERY pattern must be "run as a process" (seen == "ran").
-        return all(_seen(str(g.get("where") or "")) == "ran" for g in pats)
-    if str(f.get("seen") or "").strip().lower() == "ran":
-        return True
-    if str(f.get("event_id") or "").strip() in _PROCESS_EVENT_IDS:
-        return True
-    if str(f.get("cat") or "").strip().lower() in _PROCESS_CATS:
-        return True
-    rule = str(f.get("rule") or "").strip().lower()
-    return rule in _HOST_PROCESS_RULES
+    obs_list = temporal.observations_from_step(step)
+    return any(o.get("seen") == "ran" and o.get("outcome") == temporal.OUTCOME_EFFECT for o in obs_list)
 
 
-def _is_positive_follow_on(step, mech_src, mech_ents):
-    """Return True iff `step` represents an OBSERVED positive follow-on effect (a process/command that
-    actually ran, a successful logon of the same account, or an explicit success outcome recording an
-    effect) that shares a concrete entity DIRECTLY with the mechanism. Never accepts a bare phase label,
-    request-only command (`sent`), log-only command (`log`), bare HTTP 2xx, or source change."""
+def _is_positive_follow_on(step, mech_src, mech_ents, mech_t=None, fallback_t=None):
+    """Return True iff `step` contains at least one strictly-later (when `mech_t` is given) OBSERVED
+    positive follow-on observation (a process/command that actually ran, a successful logon of the
+    same account, or an explicit success outcome recording an effect) that shares a concrete entity
+    DIRECTLY with the mechanism. Mixed sent/ran steps are split into separate observations so the
+    ran observation can verify when strictly later while the sent observation never verifies."""
+    from voyager.analyzers.incident import temporal
     f = (step or {}).get("f") or {}
     if not f or not mech_ents:
         return False
@@ -986,30 +978,41 @@ def _is_positive_follow_on(step, mech_src, mech_ents):
     independent = bool(st_src and mech_src and st_src != mech_src)
     cat = str(f.get("cat") or "").strip().lower()
     title_l = str(f.get("title") or "").lower()
-    if cat == "logon" or ph == "valid":
-        ok_n = int(f.get("ok") or 0)
-        bad_n = int(f.get("bad") or 0)
-        if ok_n == 0 and bad_n > 0:
-            return False
-        positive_logon = (
-            ok_n > 0 or bool(f.get("after_lock")) or outcome == "success"
-            or "4624" in rule or "4624" in title_l or "succeeded" in title_l or "successful logon" in title_l
-        )
-        return positive_logon and same_account and (independent or outcome == "success" or ok_n > 0)
-    if _is_observed_execution(step):
-        return same_account or same_host or same_session
-    if outcome == "success":
-        pats = step.get("patterns") or ()
-        if pats and any(_seen(str(g.get("where") or "")) == "sent" for g in pats):
-            return False
-        return same_account or same_host or same_session or same_ip
+
+    obs_list = temporal.observations_from_step(step)
+    for obs in obs_list:
+        obs_t = obs.get("t0") if obs.get("t0") is not None else fallback_t
+        if mech_t is not None and (obs_t is None or obs_t <= mech_t):
+            continue
+        o_out = obs.get("outcome")
+        if o_out in (temporal.OUTCOME_TRANSPORT_SUCCESS, temporal.OUTCOME_ATTEMPT_SENT, temporal.OUTCOME_FAILED):
+            continue
+        if cat == "logon" or ph == "valid":
+            ok_n = int(f.get("ok") or 0)
+            bad_n = int(f.get("bad") or 0)
+            if ok_n == 0 and bad_n > 0:
+                continue
+            positive_logon = (
+                ok_n > 0 or bool(f.get("after_lock")) or outcome == "success"
+                or "4624" in rule or "4624" in title_l or "succeeded" in title_l or "successful logon" in title_l
+            )
+            if positive_logon and same_account and (independent or outcome == "success" or ok_n > 0):
+                return True
+            continue
+        if obs.get("seen") == "ran" and o_out == temporal.OUTCOME_EFFECT:
+            if same_account or same_host or same_session:
+                return True
+        if outcome in ("success", temporal.OUTCOME_EFFECT) and o_out == temporal.OUTCOME_EFFECT:
+            if same_account or same_host or same_session or same_ip:
+                return True
     return False
 
 
 def entry_assessment(ep):
     """Separate first observation, suspected entry mechanism, and direct positive follow-on proof.
     Probing, persistence, unverified bursts, failed attempts, bare cross-source drift, transitive-only
-    group neighbors, and equal-timestamp events never verify probable entry."""
+    group neighbors, request-only commands, bare HTTP 2xx, and equal-timestamp events never verify
+    probable entry."""
     groups = [g for g in ((ep or {}).get("groups") or ()) if g]
     s = (ep or {}).get("start") or (groups[0][0] if groups else None)
     if s is None:
@@ -1031,23 +1034,23 @@ def entry_assessment(ep):
     mech_ents = _step_entities(mechanism) if mechanism is not None else None
     after = [e for e in scen if e is not s and e.get("t") is not None and mech_t is not None and e["t"] > mech_t]
     inside_after = []
-    # Positive compatible outcome sharing a concrete entity directly with the mechanism, strictly later:
+    # Positive compatible observation sharing a concrete entity directly with the mechanism, strictly later:
     # check both later steps inside the start episode itself and later episodes in the scenario.
     if mechanism is not None and mech_t is not None:
         for st in open_steps:
             if st is mechanism:
                 continue
-            st_t = _step_time(st)
-            if st_t is not None and st_t > mech_t and _is_positive_follow_on(st, mech_src, mech_ents):
+            if _is_positive_follow_on(st, mech_src, mech_ents, mech_t=mech_t, fallback_t=_step_time(st)):
                 inside_after.append(st)
     verified = bool(inside_after)
     if mechanism is not None and mech_t is not None and not verified:
         for e in after:
             e_steps = ([e["obj"]] if e.get("kind") == "detection" and e.get("obj") else []) + list(e.get("inside") or ())
             for st in e_steps:
-                st_t = _step_time(st)
-                eff_t = st_t if st_t is not None else e.get("t")
-                if eff_t is not None and eff_t > mech_t and _is_positive_follow_on(st, mech_src, mech_ents):
+                eff_t = _step_time(st)
+                if eff_t is None:
+                    eff_t = e.get("t")
+                if _is_positive_follow_on(st, mech_src, mech_ents, mech_t=mech_t, fallback_t=eff_t):
                     verified = True
                     break
             if verified:
