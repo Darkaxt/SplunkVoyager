@@ -436,6 +436,21 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
         $(s).placeholder = i % 2 ? inv.latest : inv.earliest);
       $('#range-editor').style.display = 'none';
     };
+    const rExtBtn = $('#r-save-extend');
+    if (rExtBtn) {
+      rExtBtn.onclick = async () => {
+        const want = $('#r-earliest').value.trim();
+        if (!want) { notice('Enter an earlier start time first.'); return; }
+        rExtBtn.disabled = true;
+        ensureKeepalive();
+        try {
+          await api(`${base}/entities/extend`, {earliest: want, update_meta: true});
+          $('#range-editor').style.display = 'none';
+          force = true; refresh();
+        } catch (err) { notice(err.message); }
+        finally { rExtBtn.disabled = false; }
+      };
+    }
 
     // network analysis form
     const naFields = () => Object.fromEntries([...document.querySelectorAll('.na-f')].map(i => [i.dataset.k, i.value.trim()]));
@@ -538,6 +553,54 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
       box.append(head, what, acts);
       $('#em-state').after(box);
     }
+    async function extendBack(values, earliest, btn) {
+      $('#em-err').textContent = '';
+      if (btn) btn.disabled = true;
+      ensureKeepalive();
+      try {
+        const body = {};
+        if (earliest) body.earliest = earliest;
+        if (values && values.length) body.values = values;
+        await api(`${base}/entities/extend`, body);
+        force = true; closeExtend(); refresh();
+      } catch (err) { $('#em-err').textContent = err.message; if (btn) btn.disabled = false; }
+    }
+    function closeExtend() { const b = document.getElementById('em-ext-box'); if (b) b.remove(); }
+    function askExtend(value) {
+      closeRecreate(); closeExtend();
+      const info = ((last && last.entities && last.entities.recreate) || {}).searches || {};
+      const one = value ? (info[value] || {with: [], range: null}) : null;
+      const box = document.createElement('div');
+      box.id = 'em-ext-box'; box.className = 'card'; box.style.margin = '8px 0';
+      const head = document.createElement('div');
+      head.className = 'acct-sec-title';
+      head.textContent = value ? 'Extend search backwards' : 'Extend all searches backwards';
+      const what = document.createElement('div');
+      what.textContent = value
+        ? 'Only the missing earlier interval will be searched in Splunk; existing results, the end bound, and original settings are kept. Values in this search: '
+          + [value, ...one.with].join(', ') + '. Current range: ' + rcRange(one.range) + '.'
+        : 'Only the missing earlier interval will be searched in Splunk for each existing search; existing results, end bounds, original memberships, and original settings are kept.';
+      const inp = document.createElement('input');
+      inp.type = 'text'; inp.id = 'em-ext-earliest';
+      inp.placeholder = 'Earlier start time (e.g. 2026-11-01 or -30d)';
+      inp.value = ($('#em-earliest') && $('#em-earliest').value.trim()) || '';
+      inp.style.margin = '6px 0';
+      const go = document.createElement('button');
+      go.type = 'button'; go.className = 'primary'; go.textContent = 'Extend backwards';
+      go.onclick = () => {
+        const e = inp.value.trim();
+        if (!e) { $('#em-err').textContent = 'Enter an earlier start time.'; return; }
+        extendBack(value ? [value] : [], e, go);
+      };
+      const no = document.createElement('button');
+      no.type = 'button'; no.textContent = 'Cancel'; no.onclick = closeExtend;
+      const acts = document.createElement('div'); acts.className = 'actions'; acts.append(go, no);
+      box.append(head, what, inp, acts);
+      $('#em-state').after(box);
+      inp.focus();
+    }
+    const emExtBtn = $('#em-extend');
+    if (emExtBtn) emExtBtn.onclick = () => askExtend(null);
     $('#em-clear').onclick = () => unmap(null, $('#em-clear'));
     const sugSelected = new Set();
     let sugItems = [];
@@ -556,6 +619,10 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
     $('#em-state').addEventListener('click', e => {
       const r = e.target.closest('[data-resume-inc]');
       if (r) { mapValues([], r); return; }
+      const ex = e.target.closest('[data-extend]');
+      if (ex) { askExtend(ex.dataset.extend); return; }
+      const exf = e.target.closest('[data-extend-finish]');
+      if (exf) { extendBack([], '', exf); return; }
       const rc = e.target.closest('[data-recreate]');
       if (rc) { askRecreate(rc.dataset.recreate); return; }
       const rf = e.target.closest('[data-recreate-finish]');
@@ -702,9 +769,11 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
             ${cats.map(([k, v]) => `<span class="badge cat">${esc(k)} ${v}</span>`).join('')}</div>
             <div>${n.map_url ? `<a class="b" target="_blank" href="${esc(n.map_url)}">Open attack map</a>` : n.map ? `<a class="b" target="_blank" href="/inv/${slug}/files/${esc(n.map)}">Open attack map</a>` : ''}
               ${n.can_reanalyse ? `<button data-reanalyse="${esc(n.job)}" title="Run Payload Analyzer again on what this run kept (after updating it). Splunk isn't queried.">Re-analyse</button>` : ''}
+              ${n.can_extend && !n.extend_pending ? `<button data-ext-net="${esc(n.job)}" title="Extend this network run backwards to an earlier start time, keeping existing windows and end bound.">Extend earlier…</button>` : ''}
               ${n.can_search_again ? `<button data-search-again="${esc(n.job)}" title="Query Splunk again with this run's search and range, as a new run (this one stays).">Search again</button>` : ''}
               ${f.layout === 'legacy' && n.status !== 'reanalysing' ? `<button data-convert="${esc(n.job)}" title="Write this run's findings in the current layout (one file per list), so its lists are read page by page instead of whole. The old findings.json is kept as findings.json.bak.">Convert findings</button>` : ''}
               <button class="map-sel">Map selected</button></div></div>
+          ${n.extend_pending ? `<div class="note warn" style="margin:6px 0">Earlier-range backfill did not finish (${esc(rcRange([n.extend_pending.earliest, n.extend_pending.latest]))}, ${n.extend_pending.remaining}/${n.extend_pending.total} window(s) remaining). <button class="primary" data-ext-net-finish="${esc(n.job)}">Finish the earlier backfill</button></div>` : ''}
           ${f.credentials_total ? `<div class="note warn" style="margin:6px 0">${f.credentials_total.toLocaleString()} credential(s) seen in request URLs
             (${(f.credential_sites || []).slice(0, 5).map(esc).join(', ')}${(f.credential_sites || []).length > 5 ? ', …' : ''}).
             ${inv.report ? `See Credentials in request URLs in the <a target="_blank" href="/inv/${slug}/files/${esc(inv.report)}">incident report</a> (masked).` : ''}
@@ -753,6 +822,28 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
           `  example.org = the domain and its subdomains · 1.2.3.0/24 = addresses · =value = this exact value`, entry);
         if (!v || !v.trim()) return;
         try { await api('/api/blocklist/add', {entry: v.trim()}); force = true; refresh(); reloadPaged(); } catch (err) { notice(err.message); }
+        return;
+      }
+      const exn = e.target.closest('[data-ext-net]');
+      if (exn) {
+        const jid = exn.dataset.extNet;
+        const runObj = ((last && last.network) || []).find(x => x.job === jid);
+        const cur = runObj && runObj.range ? rcRange(runObj.range) : 'current range';
+        const val = prompt(`Extend "${runObj ? runObj.title : jid}" backwards.\nCurrent range: ${cur}\n\nEnter an earlier start time (e.g. 2026-11-01 or -30d).\nOnly the missing earlier windows will be searched; existing results and end bound stay untouched:`);
+        if (!val || !val.trim()) return;
+        exn.disabled = true;
+        ensureKeepalive();
+        try { await api(`${base}/network/${jid}/extend`, {earliest: val.trim()}); force = true; refresh(); }
+        catch (err) { notice(err.message); exn.disabled = false; }
+        return;
+      }
+      const exnf = e.target.closest('[data-ext-net-finish]');
+      if (exnf) {
+        const jid = exnf.dataset.extNetFinish;
+        exnf.disabled = true;
+        ensureKeepalive();
+        try { await api(`${base}/network/${jid}/extend`, {}); force = true; refresh(); }
+        catch (err) { notice(err.message); exnf.disabled = false; }
         return;
       }
       const sa = e.target.closest('[data-search-again]');
@@ -908,13 +999,20 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
         ? `<div class="actions" style="margin:0 0 8px"><button class="primary" data-resume-inc="1" title="Run one combined Splunk search (with URL-encoding variants) for all incomplete entities">▶ Search ${inc.length} incomplete value${inc.length === 1 ? '' : 's'} together</button></div>`
         : '';
       const rcs = e.recreate || {};
+      const exs = e.extend || {};
       const rcPend = rcs.pending
         ? `<div class="actions" style="margin:0 0 8px"><span class="muted">Discard and search again did not finish (${esc(rcs.pending.phase)}): ${esc((rcs.pending.values || []).join(', '))}</span> <button class="primary" data-recreate-finish="1">Finish it</button></div>`
         : '';
       const rcSkip = Object.entries(rcs.skipped || {}).map(([v, why]) =>
         `<div class="muted" style="margin:0 0 4px">Not searched again: ${esc(v)}. ${esc(why)} were not recorded, so its search can't be made again exactly; its results stay.</div>`).join('');
-      let h = e.seeds.length ? rcPend + rcSkip + incBar + e.seeds.map(s => `<span class="pill mono" title="searched ${esc(s.earliest)} → ${esc(s.latest || 'now')} · ${esc(seedInfo(s))}${s.note ? ' · ' + esc(s.note) : ''}">${esc(s.value)}
+      const extPend = exs.pending && exs.pending.length
+        ? `<div class="actions" style="margin:0 0 8px"><span class="muted">Earlier-range backfill did not finish: ${esc(exs.pending.map(p => `${(p.values || []).join(', ')} (${rcRange([p.earliest, p.latest])})`).join(' · '))}</span> <button class="primary" data-extend-finish="1">Finish the earlier backfill</button></div>`
+        : '';
+      const extSkip = Object.entries(exs.skipped || {}).map(([v, why]) =>
+        `<div class="muted" style="margin:0 0 4px">Not extended backwards: ${esc(v)} (${esc(why)}).</div>`).join('');
+      let h = e.seeds.length ? rcPend + rcSkip + extPend + extSkip + incBar + e.seeds.map(s => `<span class="pill mono" title="searched ${esc(s.earliest)} → ${esc(s.latest || 'now')} · ${esc(seedInfo(s))}${s.note ? ' · ' + esc(s.note) : ''}">${esc(s.value)}
         <span class="muted">${esc(seedInfo(s))} · ${esc(s.earliest)} → ${esc(s.latest || 'now')}</span>
+        <button class="x" data-extend="${esc(s.value)}" title="Extend this search backwards…">⇤</button>
         <button class="x" data-recreate="${esc(s.value)}" title="Discard and search again…">↻</button>
         <button class="x" data-unmap="${esc(s.value)}" title="Remove this value and its Splunk results">×</button></span>`).join('') : '<div class="empty">Nothing yet.</div>';
       // O3: what the page opens is the toolbar's Report and Workbook (and each run's attack map)
@@ -924,6 +1022,7 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
       }
       document.querySelectorAll('#em-analyzers [data-analyzer]').forEach(b => { b.disabled = !e.seeds.length; });
       $('#em-structure').disabled = !e.seeds.length;
+      if ($('#em-extend')) $('#em-extend').disabled = !e.seeds.length;
       $('#em-clear').disabled = !e.seeds.length;
       return h;
     }

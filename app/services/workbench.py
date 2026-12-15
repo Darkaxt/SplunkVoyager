@@ -321,7 +321,7 @@ def get_investigation(slug):
     inv["jobs"] = jobs
     inv["keepalive"] = _keepalive(d)
     inv["keepalive_url"] = _keepalive_url(d)
-    from voyager import blocklist
+    from voyager import blocklist, splunk_export
     bl = blocklist.from_settings()
     net = []
     for j in jobs:
@@ -330,11 +330,23 @@ def get_investigation(slug):
         nd = d / "network" / j["id"]
         busy = any(x["kind"] == "reanalysis" and (x.get("meta") or {}).get("target") == j["id"]
                    and x["status"] in ("running", "waiting", "queued") for x in jobs)
+        mp = nd / "pull" / "manifest.json"
+        mdata = _read(mp, {}) if mp.is_file() else {}
+        net_range = ([int(mdata["earliest"]), int(mdata["latest"])]
+                     if isinstance(mdata, dict) and mdata.get("earliest") is not None and mdata.get("latest") is not None
+                     else None)
+        ext_pend = splunk_export.pending_backfill_state(nd / "pull") if mp.is_file() else None
+        m_wins = (mdata.get("windows") or []) if isinstance(mdata, dict) else []
+        all_done = bool(m_wins) and all(w.get("state") == "done" for w in m_wins)
         net.append({"job": j["id"], "title": j["title"], "status": "reanalysing" if busy else j["status"],
                     "can_reanalyse": (_requests_path(nd).is_file() or (nd / "stream.db").is_file()) and not busy
                                      and j["status"] not in ("running", "waiting", "queued"),
                     "can_search_again": bool((_read(d / "jobs" / j["id"] / "job.json", {}).get("meta") or {}).get("base"))
                                         and j["status"] not in ("running", "waiting", "queued"),
+                    "can_extend": mp.is_file() and (nd / "stream.db").is_file() and (all_done or bool(ext_pend))
+                                  and not busy and j["status"] not in ("running", "waiting", "queued"),
+                    "extend_pending": ext_pend,
+                    "range": net_range,
                     "map": (nd / "attack_map.html").is_file() and f"network/{j['id']}/attack_map.html",
                     "map_url": ((nd / "attack.db").is_file() or (nd / "analysis.json").is_file()
                                 or (nd / "analysis.json.gz").is_file()) and f"/inv/{slug}/network/{j['id']}/map",
@@ -351,6 +363,7 @@ def get_investigation(slug):
     searching = _entity_search_running(d, jobs)
     inv["entities"] = {"seeds": [_page_seed(s, ed, stats, searching=searching) for s in seeds],
                        "recreate": recreate_info(ed, case),
+                       "extend": extend_info(ed, case),
                        "suggested": suggested_entities(d, bl),
                        "analyzers": [{k: v for k, v in a.items() if k != "outputs"} for a in _analyzer_list(ed)]}
     return inv
@@ -457,20 +470,24 @@ def _seed_stats(ed, seeds):
     ed = Path(ed)
     if not seeds:
         return {}
+    from voyager import pivot_graph as pg
     by_key = {}
-    seed_meta = {}
+    seed_slices = {}
     for s in seeds:
         v = s.get("value")
         if not v:
             continue
-        if s.get("group") and s.get("gi") is not None:
-            run, col = f"groups/{s['group']}/stage1", f"s{s['gi']}"
-            by_key[(run, col)] = v
-            seed_meta[v] = (ed / "groups" / s["group"] / "stage1", col, f"groups/{s['group']}/raw/", str(s["gi"]))
-        elif s.get("slug"):
+        slices = []
+        if not s.get("group") and s.get("slug"):
             run, col = f"seeds/{s['slug']}/stage1", "count"
             by_key[(run, col)] = v
-            seed_meta[v] = (ed / "seeds" / s["slug"] / "stage1", col, f"seeds/{s['slug']}/raw/", "")
+            slices.append((ed / "seeds" / s["slug"] / "stage1", col, f"seeds/{s['slug']}/raw/", ""))
+        for gid, gi in pg.seed_group_refs(s):
+            run, col = f"groups/{gid}/stage1", f"s{gi}"
+            by_key[(run, col)] = v
+            slices.append((ed / "groups" / gid / "stage1", col, f"groups/{gid}/raw/", str(gi)))
+        if slices:
+            seed_slices[v] = slices
     if not by_key:
         return {}
     db = ed / "mapper.db"
@@ -500,12 +517,17 @@ def _seed_stats(ed, seeds):
             try:
                 tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
                 if "s1" in tables:
-                    for run, col, evs, srcs in con.execute(
-                            "SELECT run, col, sum(n), count(DISTINCT idx || char(0) || st) FROM s1 GROUP BY run, col"):
+                    ev_sum = {}
+                    src_sets = {}
+                    for run, col, idx, st, evs in con.execute(
+                            "SELECT run, col, idx, st, sum(n) FROM s1 GROUP BY run, col, idx, st"):
                         v = by_key.get((str(run).replace("\\", "/"), col))
                         if v is not None:
-                            out[v] = (int(evs or 0), int(srcs or 0))
-                if any(v not in out for v in seed_meta) and "pt" in tables:
+                            ev_sum[v] = ev_sum.get(v, 0) + int(evs or 0)
+                            src_sets.setdefault(v, set()).add((idx, st))
+                    for v, total in ev_sum.items():
+                        out[v] = (total, len(src_sets.get(v, ())))
+                if any(v not in out for v in seed_slices) and "pt" in tables:
                     pt_rows = [(str(run).replace("\\", "/"), str(tag or ""), int(nev or 0))
                                for run, tag, nev in con.execute("SELECT run, tag, nev FROM pt")]
             finally:
@@ -520,16 +542,23 @@ def _seed_stats(ed, seeds):
     if locked and hit:
         return dict(hit[3])
     # Fallback 1: pre-4.3 legacy stage-1 part files (JSONL/CSV/zip)
-    for v, (stage_dir, col, _, _) in seed_meta.items():
+    for v, slices in seed_slices.items():
         if v not in out:
-            got = _legacy_stage1_counts(stage_dir, col)
-            if got is not None and got[0] > 0:
-                out[v] = got
+            tot_ev, tot_src = 0, 0
+            for stage_dir, col, _, _ in slices:
+                got = _legacy_stage1_counts(stage_dir, col)
+                if got is not None and got[0] > 0:
+                    tot_ev += got[0]
+                    tot_src += got[1]
+            if tot_ev > 0:
+                out[v] = (tot_ev, tot_src)
     # Fallback 2: mapper.db raw-pull table (pt) if stage-1 rows and legacy stage-1 files are absent
     if pt_rows:
-        for v, (_, _, raw_prefix, want_tag) in seed_meta.items():
+        for v, slices in seed_slices.items():
             if v not in out:
-                matched = [nev for run, tag, nev in pt_rows if run.startswith(raw_prefix) and tag == want_tag and nev > 0]
+                matched = [nev for _, _, raw_prefix, want_tag in slices
+                           for run, tag, nev in pt_rows
+                           if run.startswith(raw_prefix) and tag == want_tag and nev > 0]
                 if matched:
                     out[v] = (sum(matched), len(matched))
     if not locked:
@@ -1984,21 +2013,24 @@ def _entities_plan(d, values=None):
                                 and cred_seeds.tag(s["value"]) in values}
     gone = [s for s in seeds if values is None or s["value"] in values]
     stay = [s for s in seeds if s not in gone]
+    from voyager import pivot_graph as pg
     dirs, kept, detach_groups = [], [], set()
     for s in gone:
-        if s.get("group"):
-            gid = s["group"]
+        if not s.get("group") and s.get("slug"):
+            p = ed / "seeds" / s.get("slug", "-")
+            if p not in dirs:
+                dirs.append(p)
+        for gid in pg.seed_all_groups(s):
             g = ed / "groups" / gid
-            peers = [o for o in stay if o.get("group") == gid]
+            peers = [o for o in stay if gid in pg.seed_all_groups(o)]
             if peers and (any(o.get("done") for o in peers) or _group_has_data(ed, gid)):
-                kept.append(g)
+                if g not in kept:
+                    kept.append(g)
             else:
                 if peers:
                     detach_groups.add(gid)
                 if g not in dirs:
                     dirs.append(g)
-        else:
-            dirs.append(ed / "seeds" / s.get("slug", "-"))
     return case, gone, stay, dirs, kept, detach_groups
 
 
@@ -2032,7 +2064,7 @@ def delete_entities(slug, values=None, include_creds=True, blacklist=None):
     if values is None:
         shutil.rmtree(ed, ignore_errors=True)
         return _report_job(d, include_creds=include_creds)
-    from voyager import mapper_store
+    from voyager import mapper_store, pivot_graph as pg
     for p in dirs:
         shutil.rmtree(p, ignore_errors=True)
         mapper_store.drop(ed, p.relative_to(ed).as_posix())     # what their pulls kept (Stage 4.3)
@@ -2040,8 +2072,15 @@ def delete_entities(slug, values=None, include_creds=True, blacklist=None):
         if o.get("group") in detach_groups:
             o.pop("group", None)
             o.pop("gi", None)
+        if o.get("extra_groups"):
+            kept_eg = [eg for eg in o["extra_groups"]
+                       if not (isinstance(eg, dict) and eg.get("group") in detach_groups)]
+            if kept_eg:
+                o["extra_groups"] = kept_eg
+            else:
+                o.pop("extra_groups", None)
     case["seeds"] = stay
-    used = {s.get("group") for s in stay if s.get("group")}
+    used = {gid for s in stay for gid in pg.seed_all_groups(s)}
     drop_vals = {s["value"] for s in gone}
     cleaned_groups = {}
     for g, v in (case.get("groups") or {}).items():
@@ -2405,6 +2444,33 @@ def recreate_info(ed, case=None):
             "skipped": case.get("recreate_skipped") or {}}
 
 
+def extend_info(ed, case=None):
+    """What the page shows for "extend backwards": read directly from case.json on disk (survives app restart).
+    Lists any unfinished backfill slices (group, values, earliest, latest) and any values refused/skipped."""
+    from voyager import pivot_graph as pg
+    case = case if case is not None else (_read(Path(ed) / "case.json", {"seeds": []}) or {"seeds": []})
+    seeds = [s for s in case.get("seeds", []) if isinstance(s, dict) and s.get("value")]
+    sub = {**case, "seeds": seeds}
+    pending, seen_g = [], set()
+    for s in seeds:
+        for eg in pg.seed_pending_backfills(s):
+            gid = eg["group"]
+            if gid in seen_g:
+                continue
+            seen_g.add(gid)
+            team = pg.search_team(sub, s)
+            pending.append({
+                "group": gid,
+                "values": [m["value"] for m in team],
+                "earliest": int(eg["earliest"]),
+                "latest": int(eg["latest"]),
+            })
+    return {
+        "pending": pending or None,
+        "skipped": case.get("extend_skipped") or {},
+    }
+
+
 def start_selective_parser_refresh(slug, values):
     """The selected values only: their searches are discarded and run again as they were made."""
     return start_recreate(slug, values)
@@ -2436,6 +2502,121 @@ def start_recreate(slug, values):
                    meta={"values": vals, "recreate": True})
     _spawn(d / "jobs" / jid)
     return jid
+
+
+def extend_entities(slug, earliest=None, values=None, update_meta=False):
+    """Extend existing entity searches backwards to an earlier start time (or resume unfinished backfills when
+    `earliest` is omitted), pulling ONLY the missing earlier interval while keeping existing results, the original
+    end bound, original filters/options, and original search membership."""
+    from voyager import pivot_graph as pg, storage_compact
+    d = inv_dir(slug)
+    ed = d / "entities"
+    case = _read(ed / "case.json", {}) or {}
+    seeds = [s for s in case.get("seeds", []) if isinstance(s, dict) and s.get("value")]
+    if not seeds:
+        raise ValueError("No mapped values in this investigation yet.")
+    if case.get("recreate"):
+        raise RuntimeError("Finish the pending discard-and-search-again run before extending searches backwards.")
+    if _inv_busy(d) or _COMPACT_LOCK.locked() or storage_compact.is_compaction_locked_in_process(d):
+        raise RuntimeError("Wait until the running jobs finish before extending searches backwards.")
+    pending, reason = storage_compact._recovery_status(ed)
+    if pending:
+        raise RuntimeError(f"Extending searches is blocked: {reason}")
+    vals = list(dict.fromkeys(str(v).strip() for v in (values or ()) if str(v).strip()))
+    want_spec = str(earliest).strip() if earliest is not None else ""
+    sub = {**case, "seeds": seeds}
+    target_seeds = [s for s in seeds if not vals or s["value"] in set(vals)]
+    pend_slices = [eg for s in target_seeds for eg in pg.seed_pending_backfills(s)]
+    if not want_spec and not pend_slices:
+        raise ValueError("Provide an earlier start time to extend backwards.")
+    want_lo = None
+    if want_spec:
+        try:
+            want_lo = pg._parse_epoch(want_spec)
+        except SystemExit as e:
+            raise ValueError(str(e)) from e
+        # Refuse a new different earlier extension while a backfill is pending for any targeted team
+        conflict = next((eg for eg in pend_slices if int(eg["earliest"]) != want_lo), None)
+        if conflict is not None:
+            raise RuntimeError(
+                f"An earlier backfill ({conflict['earliest']} → {conflict['latest']}) is still unfinished; "
+                f"finish it before extending further."
+            )
+    argv = [PY, "-m", "voyager.pivot_graph", "extend", str(ed)]
+    if want_spec:
+        argv += ["--earliest", want_spec]
+    if update_meta and not vals:
+        argv.append("--update-inv-earliest")
+    argv += [*_common_export_args(d)]
+    if vals:
+        argv += ["--", *vals]
+    title = (f"Extend {len(vals)} search value(s) backwards to {want_spec}" if vals and want_spec
+             else f"Extend searches backwards to {want_spec}" if want_spec
+             else "Finish earlier-range backfill")
+    steps = [{"name": title,
+              "argv": argv,
+              "progress": [str(ed / sub_d / "*" / "stage1" / "manifest.json") for sub_d in ("seeds", "groups")]
+                          + [str(ed / sub_d / "*" / "raw" / "*" / "manifest.json") for sub_d in ("seeds", "groups")]},
+             _report_step(d)]
+    jid = _new_job(d, "entities", title, steps, lock="entities",
+                   meta={"values": vals, "extend_earliest": want_spec or None})
+    _spawn(d / "jobs" / jid)
+    return jid
+
+
+def extend_network(slug, jid, earliest=None):
+    """Extend a finished streamed network run backwards ONLY over [new_lo, cur_lo), keeping existing done
+    windows, stream.db data, and original end bound. When `earliest` is omitted, resumes any pending backfill
+    recorded in `pull/manifest.json` on disk (survives app restart)."""
+    from voyager import splunk_export, storage_compact
+    d = inv_dir(slug)
+    nd = d / "network" / jid
+    mp = nd / "pull" / "manifest.json"
+    if not mp.is_file() or not (nd / "stream.db").is_file():
+        raise ValueError("This network run has no streamed pull manifest to extend backwards.")
+    if not (nd / "query.spl").is_file():
+        raise ValueError("This network run has no saved query.spl to extend.")
+    if _COMPACT_LOCK.locked() or storage_compact.is_compaction_locked_in_process(d):
+        raise RuntimeError("Wait until storage compaction finishes before extending this network run.")
+    orig_job = _read(d / "jobs" / jid / "job.json", {}) or {}
+    if orig_job.get("status") in ("running", "waiting", "queued"):
+        raise RuntimeError("Wait until this network run finishes before extending it backwards.")
+    for jp in (d / "jobs").glob("*"):
+        if not jp.is_dir():
+            continue
+        jj = _read(jp / "job.json", {}) or {}
+        if (jj.get("meta") or {}).get("target") == jid and job_status(d, jp.name, tail=0)["status"] in ("running", "waiting", "queued"):
+            raise RuntimeError("Wait until the active job for this network run finishes.")
+    meta = orig_job.get("meta") or {}
+    chunk = meta.get("chunk")
+    try:
+        res = splunk_export.extend_manifest_backwards(nd / "pull", earliest=earliest, chunk=chunk)
+    except SystemExit as e:
+        raise ValueError(str(e)) from e
+    if res.get("already_covered"):
+        raise ValueError("This network run already covers that start time; nothing earlier to backfill.")
+    mdata = _read(mp, {}) or {}
+    orig_latest = str(int(mdata["latest"]))
+    common_args = _common_export_args(d)
+    stream_argv = [
+        PY, "-m", "voyager.network_feed", "stream", str(nd),
+        "--query", "@" + str(nd / "query.spl"),
+        f"--earliest={res['earliest']}", f"--latest={orig_latest}",
+    ]
+    if chunk:
+        stream_argv += ["--chunk", str(chunk)]
+    stream_argv += common_args
+    title = (f"Finish earlier backfill: {job_title(slug, jid)}" if res.get("resumed")
+             else f"Extend backwards ({earliest}): {job_title(slug, jid)}")
+    steps = [
+        {"name": "Backfill earlier network windows", "argv": stream_argv,
+         "progress": [str(mp)]},
+        _report_step(d),
+    ]
+    jid2 = _new_job(d, "reanalysis", title, steps, lock=f"network:{jid}",
+                    meta={"target": jid, "extend_network": True, "earliest": res["earliest"]})
+    _spawn(d / "jobs" / jid2)
+    return jid2
 
 
 def start_compact(slug):

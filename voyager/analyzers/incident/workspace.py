@@ -1553,11 +1553,15 @@ def _query_account_activity(ed, profiles_by_low):
             if not matched_keys:
                 continue
             grp, gi, slug = sd.get("group"), sd.get("gi"), sd.get("slug")
+            extra_g = [(eg.get("group"), eg.get("gi")) for eg in (sd.get("extra_groups") or ())
+                       if isinstance(eg, dict) and eg.get("group") and eg.get("gi") is not None]
             for mk in matched_keys:
                 if grp and gi is not None:
                     seed_scopes.setdefault(mk, []).append((f"groups/{grp}/raw/", str(gi)))
                 elif slug:
                     seed_scopes.setdefault(mk, []).append((f"seeds/{slug}/raw/", ""))
+                for eg_id, eg_i in extra_g:
+                    seed_scopes.setdefault(mk, []).append((f"groups/{eg_id}/raw/", str(eg_i)))
 
     con = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True, timeout=1.0)
     try:

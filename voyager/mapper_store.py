@@ -372,7 +372,7 @@ def pull_tags(cdir, folder, meta, case=None):
         case = pg.case_load(cdir) if (Path(cdir) / "case.json").is_file() else {"seeds": []}
     seeds = [s for s in case.get("seeds", []) if isinstance(s, dict) and s.get("value")]
     if len(parts) == 4 and parts[0] == "groups":
-        members = {str(s.get("gi")): s["value"] for s in seeds if s.get("group") == parts[1]}
+        members = {str(gi): s["value"] for s in seeds for gid, gi in pg.seed_group_refs(s) if gid == parts[1]}
         return {str(t): members[str(t)] for t in sorted(meta.get("seeds") or [], key=lambda x: int(x))
                 if str(t) in members}
     if len(parts) == 4 and parts[0] == "seeds":

@@ -762,6 +762,9 @@ def _parsers_status(ed: Path) -> dict:
                     seed_by_slug[str(s["slug"])] = str(s["value"])
                 if s.get("group"):
                     group_seeds.setdefault(str(s["group"]), []).append(str(s["value"]))
+                for eg in (s.get("extra_groups") or ()):
+                    if isinstance(eg, dict) and eg.get("group"):
+                        group_seeds.setdefault(str(eg["group"]), []).append(str(s["value"]))
     except (OSError, ValueError, AttributeError):
         pass
     try:

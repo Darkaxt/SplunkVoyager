@@ -337,6 +337,9 @@ def stream(run_dir, query, earliest, latest, chunk=None, *, base=None, locale=No
     try:
         rc = run_pull(session(base, locale), query, nd / "pull", earliest, latest, sink, chunk=chunk, app=app,
                       max_jobs=max_jobs, quota_mb=quota_mb, poll=poll)
+        if rc == 0:
+            from voyager import splunk_export
+            splunk_export.finalize_backfill(nd / "pull")
     finally:
         stop.set()
         t.join()

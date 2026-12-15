@@ -27,8 +27,8 @@
       <div><label class="f">Earliest</label><input type="text" id="r-earliest" value="{{ inv.earliest }}"></div>
       <div><label class="f">Latest</label><input type="text" id="r-latest" value="{{ inv.latest }}"></div>
     </div>
-    <div class="hint">Used as the default for new runs. Runs already started keep their own range.</div>
-    <div class="actions"><button class="primary" id="r-save">Save</button><button id="r-cancel">Cancel</button></div>
+    <div class="hint">Used as the default for new runs. Runs already started keep their own range unless you backfill earlier.</div>
+    <div class="actions"><button class="primary" id="r-save">Save</button><button id="r-save-extend" title="Save the earlier start date and backfill only the missing earlier interval for existing entity searches (keeping existing results and end bounds)">Save &amp; backfill earlier</button><button id="r-cancel">Cancel</button></div>
   </div>
   {% if not settings.instances %}
   <div class="note warn">Add your Splunk instance in <a href="{{ url_for('workbench.settings_page') }}">Settings</a> before starting any analysis.</div>
@@ -99,6 +99,7 @@
       </details>
       <div class="actions">
         <button class="primary" id="em-run">Search and map</button>
+        <button id="em-extend" {% if not inv.entities.seeds %}disabled{% endif %} title="Extend existing searches backwards to an earlier start date, pulling only the missing earlier interval">Extend earlier…</button>
         <span id="em-analyzers">{% for a in inv.entities.analyzers %}{% if a.listed is sameas false %}{% elif a.broken %}<span class="pill" title="This analyzer cannot load: {{ a.error }}">{{ a.name }}: cannot load</span>{% else %}<button data-analyzer="{{ a.name }}" {% if not inv.entities.seeds %}disabled{% endif %} title="{{ a.description }}">{{ a.title }}</button>{% endif %}{% endfor %}</span>
         <button id="em-clear" class="danger" {% if not inv.entities.seeds %}disabled{% endif %} title="Remove every mapped value with its Splunk results and the analyzers' outputs">Remove all</button>
         <span class="err" id="em-err"></span>

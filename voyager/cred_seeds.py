@@ -163,13 +163,14 @@ def _all_stage1_totals(ed, case):
     seeds = [s for s in (case.get("seeds") or []) if isinstance(s, dict) and s.get("value")]
     if not seeds:
         return {}
+    from voyager import pivot_graph as pg
     by_key = {}
     for s in seeds:
         v = s["value"]
-        if s.get("group") and s.get("gi") is not None:
-            by_key[(f"groups/{s['group']}/stage1", f"s{s['gi']}")] = v
-        elif s.get("slug"):
+        if not s.get("group") and s.get("slug"):
             by_key[(f"seeds/{s['slug']}/stage1", "count")] = v
+        for gid, gi in pg.seed_group_refs(s):
+            by_key[(f"groups/{gid}/stage1", f"s{gi}")] = v
     totals = {}
     db = ed / "mapper.db"
     if db.is_file() and by_key:
@@ -181,7 +182,7 @@ def _all_stage1_totals(ed, case):
                 for run, col, evs in con.execute("SELECT run, col, sum(n) FROM s1 GROUP BY run, col"):
                     v = by_key.get((str(run).replace("\\", "/"), col))
                     if v is not None:
-                        totals[v] = int(evs or 0)
+                        totals[v] = totals.get(v, 0) + int(evs or 0)
         except sqlite3.Error:
             pass
         finally:
@@ -346,20 +347,21 @@ def prune(ed):
     drop_vals = {s["value"] for s, _ in gone}
     stay = [s for s in seeds if not (isinstance(s, dict) and s.get("value") in drop_vals)]
     dismiss(ed, sorted(drop_vals))
+    from voyager import mapper_store, pivot_graph as pg
     dirs, detach_groups = [], set()
     for s, _ in gone:
-        if s.get("group"):
-            gid = s["group"]
-            g = ed / "groups" / gid
-            peers = [o for o in stay if o.get("group") == gid]
-            if not peers or not any(o.get("done") for o in peers):
-                if peers:
-                    detach_groups.add(gid)
-                if g not in dirs:
-                    dirs.append(g)
+        gids = pg.seed_all_groups(s)
+        if gids:
+            for gid in gids:
+                g = ed / "groups" / gid
+                peers = [o for o in stay if gid in pg.seed_all_groups(o)]
+                if not peers or not any(o.get("done") for o in peers):
+                    if peers:
+                        detach_groups.add(gid)
+                    if g not in dirs:
+                        dirs.append(g)
         else:
             dirs.append(ed / "seeds" / s.get("slug", "-"))
-    from voyager import mapper_store
     for p in dirs:
         shutil.rmtree(p, ignore_errors=True)
         try:
@@ -370,8 +372,15 @@ def prune(ed):
         if o.get("group") in detach_groups:
             o.pop("group", None)
             o.pop("gi", None)
+        if o.get("extra_groups"):
+            kept_eg = [eg for eg in o["extra_groups"]
+                       if not (isinstance(eg, dict) and eg.get("group") in detach_groups)]
+            if kept_eg:
+                o["extra_groups"] = kept_eg
+            else:
+                o.pop("extra_groups", None)
     case["seeds"] = stay
-    used = {s.get("group") for s in stay if isinstance(s, dict) and s.get("group")}
+    used = {gid for s in stay if isinstance(s, dict) for gid in pg.seed_all_groups(s)}
     cleaned_groups = {}
     for g, v in (case.get("groups") or {}).items():
         if g not in used:

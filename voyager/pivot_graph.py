@@ -389,26 +389,81 @@ def seed_terms(var):
     return spl_quote(var[0][1]) if len(var) == 1 else "(" + " OR ".join(spl_quote(v) for _, v in var) + ")"
 
 
+def seed_group_refs(sd):
+    """All (gid, gi) pairs belonging to seed `sd`: its primary group plus any backward-extension backfill groups."""
+    out, seen = [], set()
+    if sd.get("group") and sd.get("gi") is not None:
+        g = sd["group"]
+        out.append((g, int(sd["gi"])))
+        seen.add(g)
+    for eg in (sd.get("extra_groups") or ()):
+        if isinstance(eg, dict) and eg.get("group") and eg.get("gi") is not None and eg["group"] not in seen:
+            out.append((eg["group"], int(eg["gi"])))
+            seen.add(eg["group"])
+    return out
+
+
+def seed_all_groups(sd):
+    """Every group id referenced by seed `sd` (primary first, then backfill slices)."""
+    return [gid for gid, _ in seed_group_refs(sd)]
+
+
+def seed_pending_backfills(sd):
+    """Unfinished backfill entries in `sd['extra_groups']`, ordered closest-to-original first (latest descending)."""
+    egs = [eg for eg in (sd.get("extra_groups") or ()) if isinstance(eg, dict) and eg.get("group") and not eg.get("done")]
+    egs.sort(key=lambda eg: (int(eg.get("latest") or 0), int(eg.get("earliest") or 0)), reverse=True)
+    return egs
+
+
+def _merge_stage1(dst, src):
+    for key, val in src.items():
+        if key not in dst:
+            dst[key] = {"count": val["count"], "bins": dict(val["bins"])}
+        else:
+            dst[key]["count"] += val["count"]
+            for b, c in val["bins"].items():
+                dst[key]["bins"][b] = dst[key]["bins"].get(b, 0) + c
+
+
 def seed_stage1(cdir, sd):
-    """Stage-1 nodes of one seed, searched alone (seeds/<slug>/stage1) or with others (groups/<g>/stage1)."""
+    """Stage-1 nodes of one seed, merged across its primary search (group or legacy folder) and any backfill groups."""
+    merged = {}
     if sd.get("group"):
         d = Path(cdir) / "groups" / sd["group"] / "stage1"
-        return stage1_nodes(d, f"s{sd['gi']}") if d.is_dir() else {}
-    d = Path(cdir) / "seeds" / sd["slug"] / "stage1"
-    return stage1_nodes(d) if d.is_dir() else {}
+        if d.is_dir():
+            _merge_stage1(merged, stage1_nodes(d, f"s{sd['gi']}"))
+    else:
+        d = Path(cdir) / "seeds" / sd["slug"] / "stage1"
+        if d.is_dir():
+            _merge_stage1(merged, stage1_nodes(d))
+    for eg in (sd.get("extra_groups") or ()):
+        if not isinstance(eg, dict) or not eg.get("group") or eg.get("gi") is None:
+            continue
+        d = Path(cdir) / "groups" / eg["group"] / "stage1"
+        if d.is_dir():
+            _merge_stage1(merged, stage1_nodes(d, f"s{eg['gi']}"))
+    return merged
 
 
 def seed_raw(cdir, sd):
-    """[(node.json path, tag)] of one seed's raw pulls. tag None: every event is the seed's (searched alone);
-    otherwise the event's voyager_seeds field must hold it (a pull shared by the values searched together)."""
+    """[(node.json path, tag)] of one seed's raw pulls across its primary search and any backfill groups.
+    tag None: every event is the seed's (searched alone); otherwise the event's voyager_seeds field must hold it."""
+    out = []
     if sd.get("group"):
-        out = []
         for meta in sorted(glob.glob(str(Path(cdir) / "groups" / sd["group"] / "raw" / "*" / "node.json"))):
             m = json.loads(Path(meta).read_text(encoding="utf-8"))
             if str(sd["gi"]) in [str(x) for x in m.get("seeds", [])]:
                 out.append((meta, str(sd["gi"])))
-        return out
-    return [(m, None) for m in sorted(glob.glob(str(Path(cdir) / "seeds" / sd["slug"] / "raw" / "*" / "node.json")))]
+    else:
+        out.extend((m, None) for m in sorted(glob.glob(str(Path(cdir) / "seeds" / sd["slug"] / "raw" / "*" / "node.json"))))
+    for eg in (sd.get("extra_groups") or ()):
+        if not isinstance(eg, dict) or not eg.get("group") or eg.get("gi") is None:
+            continue
+        for meta in sorted(glob.glob(str(Path(cdir) / "groups" / eg["group"] / "raw" / "*" / "node.json"))):
+            m = json.loads(Path(meta).read_text(encoding="utf-8"))
+            if str(eg["gi"]) in [str(x) for x in m.get("seeds", [])]:
+                out.append((meta, str(eg["gi"])))
+    return out
 
 
 def ev_tags(ev):
@@ -493,7 +548,7 @@ def cmd_seeds(args):
                     _drop_runs(args.case, f"seeds/{sd['slug']}")
                     print(f"Range of {name(v)!r} reset to {args.earliest} -> {args.latest}; its earlier results were removed.",
                           file=sys.stderr)
-                for k in ("group", "gi", "done", "variants", "search"):
+                for k in ("group", "gi", "done", "variants", "search", "extra_groups", "base_earliest"):
                     sd.pop(k, None)
                 sd.update(earliest=args.earliest, latest=args.latest)
             else:
@@ -661,17 +716,82 @@ def legacy_definition(cdir, case, sd):
     return out, None
 
 
-def search_bounds(cdir, case, sd):
-    """[earliest, latest] (epoch seconds) a seed's search covers, or None when that was not recorded."""
-    for o in (sd.get("search"), ((case.get("groups") or {}).get(sd.get("group") or "") or {}).get("search")):
-        if o and o.get("earliest") is not None:
-            return [o["earliest"], o["latest"]]
+def _parse_epoch(spec):
+    """Parse an epoch int/string, ISO-8601 UTC/offset string, or Splunk time spec into exact integer epoch seconds."""
+    if isinstance(spec, (int, float)):
+        return int(spec)
+    s = str(spec).strip()
+    if re.fullmatch(r"\d{9,11}(\.\d+)?", s):
+        return int(float(s))
+    if re.search(r"(?:Z|[+-]\d{2}:?\d{2})$", s):
+        try:
+            return int(datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp())
+        except ValueError:
+            pass
+    from voyager import splunk_export
+    return int(splunk_export.parse_time(s))
+
+
+def _seed_base_bounds(cdir, case, sd):
+    """(base_lo, base_hi) epoch seconds of `sd`'s original primary search (excluding backfill slices), or None."""
+    g = (case.get("groups") or {}).get(sd.get("group") or "") or {}
+    gs = g.get("search") or {}
+    if gs.get("earliest") is not None and gs.get("latest") is not None:
+        return int(gs["earliest"]), int(gs["latest"])
     d = Path(cdir) / ("groups" if sd.get("group") else "seeds") / (sd.get("group") or sd.get("slug", "")) / "stage1"
     try:
         m = json.loads((d / "manifest.json").read_text(encoding="utf-8"))
-        return [int(m["earliest"]), int(m["latest"])]
+        return int(m["earliest"]), int(m["latest"])
     except (OSError, ValueError, KeyError, TypeError):
+        pass
+    s = sd.get("search") or {}
+    if s.get("earliest") is not None and s.get("latest") is not None:
+        lo = int(sd["base_earliest"]) if sd.get("base_earliest") is not None else int(s["earliest"])
+        return lo, int(s["latest"])
+    return None
+
+
+def _contiguous_lo(base_lo, extra_groups, *, include_pending=False):
+    """Walk backwards contiguously from `base_lo` through adjacent backfill slices.
+    When `include_pending` is False, ONLY `done == True` slices extend coverage so a failed/pending hole
+    can never be falsely reported as covered."""
+    cur = int(base_lo)
+    slices = []
+    for eg in (extra_groups or ()):
+        if not isinstance(eg, dict) or eg.get("earliest") is None or eg.get("latest") is None:
+            continue
+        if not include_pending and not eg.get("done"):
+            continue
+        slices.append((int(eg["earliest"]), int(eg["latest"])))
+    changed = True
+    while changed:
+        changed = False
+        for lo, hi in slices:
+            if lo < cur <= hi:
+                cur = lo
+                changed = True
+    return cur
+
+
+def seed_covered_bounds(cdir, case, sd, *, include_pending=False):
+    """[lo, hi] contiguous epoch-second coverage of `sd` (primary + contiguous backfills), or None."""
+    base = _seed_base_bounds(cdir, case, sd)
+    if base is None:
         return None
+    base_lo, base_hi = base
+    cov_lo = _contiguous_lo(base_lo, sd.get("extra_groups"), include_pending=include_pending)
+    return [cov_lo, base_hi]
+
+
+def search_bounds(cdir, case, sd):
+    """[earliest, latest] (epoch seconds) a seed's search contiguously covers, or None when not recorded."""
+    cov = seed_covered_bounds(cdir, case, sd, include_pending=False)
+    if cov is not None:
+        return cov
+    for o in (sd.get("search"), ((case.get("groups") or {}).get(sd.get("group") or "") or {}).get("search")):
+        if o and o.get("earliest") is not None:
+            return [int(o["earliest"]), int(o["latest"])]
+    return None
 
 
 def search_team(case, sd):
@@ -687,30 +807,120 @@ def search_peers(case, sd):
     return [s["value"] for s in case["seeds"] if g and s.get("group") == g and s is not sd]
 
 
+def _team_definition(cdir, case, team):
+    """Resolve the recorded search definition for a whole team (fail closed if any member lacks one or disagrees)."""
+    found = [legacy_definition(cdir, case, s) for s in team]
+    missing = next((m for d, m in found if d is None), None)
+    if missing is None and len({json.dumps(d, sort_keys=True) for d, _ in found}) > 1:
+        missing = "settings its values agree on (their records disagree)"
+    if missing is not None:
+        return None, missing
+    return dict(found[0][0]), None
+
+
+def _add_backfill_group(cdir, case, team, orig_def, gap_lo, gap_hi, *, earliest_label=None, update_inv_earliest=False,
+                        avoid=()):
+    """Allocate ONE new backfill group for THIS exact original search `team` over half-open [gap_lo, gap_hi).
+    Never buckets across separate searches. Persists recovered legacy definitions in a dedicated save BEFORE
+    creating the backfill or ever changing any seed's earliest bound."""
+    groups = case.setdefault("groups", {})
+    # Persist recovered legacy definition on every team member and primary group FIRST (own case_save)
+    # before creating any backfill group or ever changing earliest.
+    primary_gid = team[0].get("group")
+    persisted_legacy = False
+    if primary_gid and primary_gid in groups and not groups[primary_gid].get("search"):
+        groups[primary_gid]["search"] = dict(orig_def)
+        persisted_legacy = True
+    for s in team:
+        if not s.get("search"):
+            s["search"] = dict(orig_def)
+            persisted_legacy = True
+        if s.get("base_earliest") is None:
+            base = _seed_base_bounds(cdir, case, s)
+            s["base_earliest"] = int(base[0]) if base else int(orig_def["earliest"])
+            persisted_legacy = True
+    if persisted_legacy:
+        case_save(cdir, case)
+    # Build the backfill slice definition: exact original filters/options, half-open [gap_lo, gap_hi).
+    slice_def = {k: v for k, v in orig_def.items() if k != "slices"}
+    slice_def["earliest"] = int(gap_lo)
+    slice_def["latest"] = int(gap_hi)
+    n_gid = len(groups) + 1
+    while True:
+        gid = f"g{n_gid:02d}_" + hashlib.sha1("\n".join(s["value"] for s in team).encode()).hexdigest()[:8]
+        if gid not in groups and gid not in avoid and not (Path(cdir) / "groups" / gid).exists():
+            break
+        n_gid += 1
+    groups[gid] = {
+        "values": [s["value"] for s in team],
+        "earliest": str(int(gap_lo)),
+        "latest": str(int(gap_hi)),
+        "search": slice_def,
+        "backfill_of": primary_gid or team[0].get("slug"),
+        "added": datetime.now().isoformat(timespec="seconds"),
+    }
+    entry_base = {"group": gid, "earliest": int(gap_lo), "latest": int(gap_hi), "done": False}
+    if earliest_label:
+        entry_base["earliest_label"] = str(earliest_label)
+    if update_inv_earliest:
+        entry_base["update_inv_earliest"] = True
+    for i, s in enumerate(team):
+        s.setdefault("extra_groups", []).append({**entry_base, "gi": i})
+    return gid
+
+
+def _recreate_slices(case, team, d):
+    """(definition of the original search, [earlier slices]) of a search extended backwards: each slice is made
+    again over its own bounds with its own per-source limits, never as one wider search (a source within the
+    limit in each slice may be over it across both)."""
+    groups = case.get("groups") or {}
+    sd = team[0]
+    g = groups.get(sd.get("group") or "") or {}
+    if g.get("search"):
+        base = dict(g["search"])
+    else:
+        base = dict(d)
+        if sd.get("base_earliest") is not None:
+            base["earliest"] = int(sd["base_earliest"])
+    slices = []
+    for eg in sd.get("extra_groups") or ():
+        gs = (groups.get(eg.get("group") or "") or {}).get("search")
+        if isinstance(eg, dict) and gs:
+            slices.append({"search": dict(gs), "earliest_label": eg.get("earliest_label")})
+    slices.sort(key=lambda x: -int(x["search"]["latest"]))                 # closest to the original first
+    return base, slices
+
+
 def _recreate_plan(cdir, case, defs):
     """Detach the searches of the selected seeds and record what is to be discarded, in one save. A seed
     searched with others makes their whole search again (same definition, same members): what a search kept
     can't be split between its values, so making it again whole is the only way nothing is counted twice and
-    nothing it no longer finds stays."""
+    nothing it no longer finds stays. A search extended backwards is made again slice by slice."""
     groups = case.setdefault("groups", {})
-    drops, sel, teams = [], [], []
+    drops, sel, teams, slices = [], [], [], []
     for v, d in defs.items():
         sd = next(s for s in case["seeds"] if s["value"] == v)
         if sd in sel:
             continue
         team = search_team(case, sd)
+        base, extra = _recreate_slices(case, team, d)
         drops.append(f"groups/{sd['group']}" if sd.get("group") else f"seeds/{sd['slug']}")
         groups.pop(sd.get("group") or "", None)
+        for eg in sd.get("extra_groups") or ():
+            if isinstance(eg, dict) and eg.get("group"):
+                drops.append(f"groups/{eg['group']}")
+                groups.pop(eg["group"], None)
         for s in team:
-            for k in ("group", "gi", "done", "variants"):
+            for k in ("group", "gi", "done", "variants", "extra_groups", "base_earliest"):
                 s.pop(k, None)
-            s["search"] = d
+            s["search"] = dict(base)
             sel.append(s)
         teams.append([s["value"] for s in team])
+        slices.append(extra)
     # each search is made again as itself: two searches that happen to look alike stay two (their own members,
     # their own per-source limits)
-    case["recreate"] = {"values": [s["value"] for s in sel], "teams": teams, "drops": drops, "phase": "discard",
-                        "started": datetime.now().isoformat(timespec="seconds")}
+    case["recreate"] = {"values": [s["value"] for s in sel], "teams": teams, "slices": slices, "drops": drops,
+                        "phase": "discard", "started": datetime.now().isoformat(timespec="seconds")}
     case_save(cdir, case)
 
 
@@ -730,9 +940,22 @@ def _recreate_finish(args):
     if mark.get("groups") is None:
         avoid = {p.split("/", 1)[1] for p in mark["drops"] if p.startswith("groups/")}
         mark["groups"] = []
-        for team in mark.get("teams") or [mark["values"]]:
+        teams = mark.get("teams") or [mark["values"]]
+        all_slices = mark.get("slices") or [[] for _ in teams]
+        for team, extra in zip(teams, all_slices):
             sds = [s for v in team for s in case["seeds"] if s["value"] == v and not s.get("group")]
-            mark["groups"] += _add_groups(cdir, case, sds, avoid)
+            made = _add_groups(cdir, case, sds, avoid)
+            mark["groups"] += made
+            if not extra or not made:
+                continue
+            members = sorted(sds, key=lambda s: s.get("gi", 0))
+            for s in members:
+                s["base_earliest"] = int(s["search"]["earliest"])     # set here, so nothing is saved half way
+            for x in extra:
+                gid = _add_backfill_group(cdir, case, members, x["search"], x["search"]["earliest"],
+                                          x["search"]["latest"], earliest_label=x.get("earliest_label"),
+                                          avoid=avoid)
+                mark["groups"].append(gid)
         case_save(cdir, case)
     failed = sum(run_group(args, gid) for gid in mark["groups"])
     if failed:
@@ -777,6 +1000,12 @@ def cmd_recreate(args):
             continue
         team = search_team(case, sd)
         seen.update(s["value"] for s in team)
+        if any(seed_pending_backfills(s) for s in team):
+            why = "an earlier backfill of its search is unfinished; finish it before searching again"
+            for s in team:
+                skipped[s["value"]] = why
+            print(f"  {_shown(sd)}: left as it is; {why}.")
+            continue
         # one answer for the whole search: every value in it must lead to the same recorded definition
         found = [legacy_definition(args.case, case, s) for s in team]
         missing = next((m for d, m in found if d is None), None)
@@ -800,6 +1029,160 @@ def cmd_recreate(args):
         return
     _recreate_plan(args.case, case, defs)
     _recreate_finish(args)
+    print("\nDone.")
+
+
+def cmd_extend(args):
+    """Extend existing searches backwards to an earlier start time by pulling ONLY the missing half-open
+    [new_lo, old_lo) interval, keeping existing results, the original end bound, the original filters/options,
+    and each original search's exact membership (one backfill group per original search, never merged across
+    searches). If --earliest is omitted, resumes any unfinished backfill slices; if a backfill is already
+    pending and a different start time is requested, refuses with a clear reason so no hole or overlap can occur."""
+    progress.stage("Extending searches backwards")
+    case = case_load(args.case)
+    if case.get("recreate"):
+        print("A discard-and-search-again run has not finished yet. Finish it before extending searches backwards.",
+              file=sys.stderr)
+        sys.exit(1)
+    from voyager import cred_seeds
+    by_ref = {}
+    for s in case["seeds"]:
+        by_ref[s["value"]] = s["value"]
+        if s.get("kind") == "credential":
+            by_ref[cred_seeds.tag(s["value"])] = s["value"]
+    raw_iocs = [x.strip() for x in (getattr(args, "iocs", None) or ()) if x and x.strip()]
+    if raw_iocs:
+        vals = []
+        for v in raw_iocs:
+            if v not in by_ref:
+                print("  A value given is not in this case; skipped.")
+            elif by_ref[v] not in vals:
+                vals.append(by_ref[v])
+    else:
+        vals = [s["value"] for s in case["seeds"]]
+    if not vals:
+        print("No existing values to extend.")
+        return
+    want_spec = (getattr(args, "earliest", None) or "").strip()
+    want_lo = _parse_epoch(want_spec) if want_spec else None
+    skipped, teams_to_process, seen = {}, [], set()
+    for v in vals:
+        sd = next((s for s in case["seeds"] if s["value"] == v), None)
+        if sd is None or v in seen:
+            continue
+        team = search_team(case, sd)
+        seen.update(s["value"] for s in team)
+        if not all(s.get("done") for s in team):
+            why = "its original search has not finished yet (finish it before extending backwards)"
+            for s in team:
+                skipped[s["value"]] = why
+            print(f"  {_shown(sd)}: skipped; {why}.")
+            continue
+        orig_def, missing = _team_definition(args.case, case, team)
+        if missing is not None:
+            for s in team:
+                skipped[s["value"]] = missing
+            print(f"  {_shown(sd)}: skipped; {missing} were not recorded, so it cannot be extended safely.")
+            continue
+        pending = seed_pending_backfills(team[0])
+        if pending and want_lo is not None and not any(int(eg["earliest"]) == want_lo for eg in pending):
+            eg0 = pending[0]
+            why = (f"an earlier backfill ({eg0['earliest']} -> {eg0['latest']}) is still unfinished; "
+                   f"finish it before extending further")
+            for s in team:
+                skipped[s["value"]] = why
+            print(f"  {_shown(sd)}: refused; {why}.")
+            continue
+        teams_to_process.append(([s["value"] for s in team], orig_def))
+    if skipped:
+        case["extend_skipped"] = skipped
+    else:
+        case.pop("extend_skipped", None)
+    case_save(args.case, case)
+    if not teams_to_process:
+        return
+
+    failed = 0
+    ran_any = False
+    extended_count = 0
+    # Investigation-wide intent only: a request naming specific values never sets or inherits update_inv_earliest.
+    want_update_meta = bool(getattr(args, "update_inv_earliest", False)) and not raw_iocs
+    meta_candidates = []
+    for team_vals, orig_def in teams_to_process:
+        case = case_load(args.case)
+        team = [next(s for s in case["seeds"] if s["value"] == v) for v in team_vals]
+        # 1) Resume any unfinished backfill slices for this team first (closest-to-original first).
+        #    Stop this team immediately if an adjacent slice fails so a disjoint hole is never created.
+        pending = seed_pending_backfills(team[0])
+        team_failed = False
+        for eg in pending:
+            ran_any = True
+            print(f"  {_shown(team[0])}: resuming unfinished backfill {eg['earliest']} -> {eg['latest']}"
+                  + (f" (with {len(team) - 1} other value(s))" if len(team) > 1 else ""))
+            rc = run_group(args, eg["group"])
+            if rc != 0:
+                failed += 1
+                team_failed = True
+                break
+            extended_count += 1
+            if not raw_iocs and (want_update_meta or eg.get("update_inv_earliest")):
+                meta_candidates.append((int(eg["earliest"]), eg.get("earliest_label") or str(int(eg["earliest"]))))
+        if team_failed:
+            continue
+        # 2) After contiguous pending slices succeed, compute remaining backward gap [want_lo, cov_lo).
+        if want_lo is None:
+            continue
+        case = case_load(args.case)
+        team = [next(s for s in case["seeds"] if s["value"] == v) for v in team_vals]
+        cov = seed_covered_bounds(args.case, case, team[0], include_pending=False)
+        if cov is None:
+            continue
+        cov_lo, cov_hi = cov
+        if want_lo >= cov_lo:
+            print(f"  {_shown(team[0])}: already covers {cov_lo} -> {cov_hi}; nothing earlier to backfill.")
+            continue
+        label = want_spec if want_spec else str(want_lo)
+        gid = _add_backfill_group(args.case, case, team, orig_def, want_lo, cov_lo,
+                                  earliest_label=label, update_inv_earliest=want_update_meta)
+        case_save(args.case, case)
+        ran_any = True
+        print(f"  {_shown(team[0])}: backfilling earlier gap {want_lo} -> {cov_lo} "
+              f"(keeping {cov_lo} -> {cov_hi})"
+              + (f", with {len(team) - 1} other value(s) of its search" if len(team) > 1 else ""))
+        rc = run_group(args, gid)
+        if rc != 0:
+            failed += 1
+        else:
+            extended_count += 1
+            if want_update_meta:
+                meta_candidates.append((int(want_lo), label))
+
+    if not ran_any:
+        print("Nothing to backfill.")
+        return
+    if failed:
+        print(f"\nDone with {failed} unfinished backfill search(es). Run the same command again to resume.")
+        sys.exit(1)
+    # Only advance investigation.json["earliest"] AFTER an investigation-wide backfill (or its resumed
+    # investigation-wide pending backfill) finishes cleanly with >=1 search extended; never touch latest.
+    if extended_count > 0 and meta_candidates:
+        inv_p = Path(args.case).resolve().parent / "investigation.json"
+        if inv_p.is_file():
+            from voyager import jobrun
+            new_lo, new_lbl = min(meta_candidates, key=lambda pair: pair[0])
+            with jobrun.locked(inv_p):
+                inv = json.loads(inv_p.read_text(encoding="utf-8"))
+                cur_lo = None
+                if inv.get("earliest"):
+                    try:
+                        cur_lo = _parse_epoch(inv["earliest"])
+                    except SystemExit:
+                        cur_lo = None
+                if cur_lo is None or new_lo < cur_lo:
+                    inv["earliest"] = new_lbl
+                    tmp = inv_p.with_suffix(".json.tmp")
+                    tmp.write_text(json.dumps(inv, indent=2), encoding="utf-8")
+                    tmp.replace(inv_p)
     print("\nDone.")
 
 
@@ -832,25 +1215,41 @@ def _reset_export_dir(case_dir, out_dir):
         pass
 
 
+def _group_members(case, gid):
+    """Return [(gi, sd), ...] for every seed belonging to `gid` (either as primary group or as a backfill slice)."""
+    out = []
+    for s in case["seeds"]:
+        if s.get("group") == gid and s.get("gi") is not None:
+            out.append((int(s["gi"]), s))
+            continue
+        for eg in (s.get("extra_groups") or ()):
+            if isinstance(eg, dict) and eg.get("group") == gid and eg.get("gi") is not None:
+                out.append((int(eg["gi"]), s))
+                break
+    out.sort(key=lambda pair: pair[0])
+    return out
+
+
 def run_group(args, gid):
     progress.stage(f"Searching group {gid}")
     case = case_load(args.case)
     g = case["groups"][gid]
-    members = sorted((s for s in case["seeds"] if s.get("group") == gid), key=lambda s: s["gi"])
-    if not members:
+    pairs = _group_members(case, gid)
+    if not pairs:
         return 0
-    by_gi = {sd["gi"]: sd for sd in members}
+    members = [sd for _, sd in pairs]
+    by_gi = {gi: sd for gi, sd in pairs}
     gdir = Path(args.case) / "groups" / gid
     o = g.get("search") or {**search_definition(args, None, None), "earliest": g["earliest"], "latest": g["latest"]}
     var = {}
-    for sd in members:
-        var[sd["gi"]] = [("as given", sd["value"])] if o["no_variants"] else list(variants(sd["value"]))
-        sd["variants"] = [lbl for lbl, _ in var[sd["gi"]]]
+    for gi, sd in pairs:
+        var[gi] = [("as given", sd["value"])] if o["no_variants"] else list(variants(sd["value"]))
+        sd["variants"] = [lbl for lbl, _ in var[gi]]
     case_save(args.case, case)
     terms = {i: seed_terms(v) for i, v in var.items()}
     masks = [sd["value"] for sd in members if sd.get("kind") == "credential"]     # Y2: the logged searches
     print(f"\n=== Searching {len(members)} value(s) together ({g['earliest']} -> {g['latest']}): "
-          + ", ".join(f"{_shown(sd)} ({len(var[sd['gi']])} form(s))" for sd in members))
+          + ", ".join(f"{_shown(sd)} ({len(var[gi])} form(s))" for gi, sd in pairs))
     if any("*" in v for vs in var.values() for _, v in vs):
         print("  NOTE: '*' is a wildcard in Splunk searches, even in quotes; results may include extra matches.")
     any_terms = "(" + " OR ".join(terms[i] for i in sorted(terms)) + ")"
@@ -875,8 +1274,8 @@ def run_group(args, gid):
         return 0
     per = {i: stage1_nodes(gdir / "stage1", f"s{i}") for i in terms}
     keys = sorted({k for n in per.values() for k in n})
-    for sd in members:
-        n = per[sd["gi"]]
+    for gi, sd in pairs:
+        n = per[gi]
         print(f"  {_shown(sd)}: {sum(d['count'] for d in n.values()):,} events in {len(n)} index/sourcetype node(s)")
     if not keys:
         print("\nStage 1 found no events for these values in the range.")
@@ -926,6 +1325,21 @@ def run_group(args, gid):
         for sd in case["seeds"]:
             if sd.get("group") == gid:
                 sd["done"] = True
+            for eg in (sd.get("extra_groups") or ()):
+                if isinstance(eg, dict) and eg.get("group") == gid:
+                    eg["done"] = True
+                    # Only widen sd["search"]["earliest"] and sd["earliest"] across CONTIGUOUS done slices
+                    # connected to the original search (never jumping across a failed/pending gap).
+                    cov = seed_covered_bounds(args.case, case, sd, include_pending=False)
+                    if cov is not None and isinstance(sd.get("search"), dict):
+                        old_lo = int(sd["search"]["earliest"])
+                        if cov[0] < old_lo:
+                            sd["search"]["earliest"] = int(cov[0])
+                            # Pick the label of the slice that reaches cov[0], else exact epoch string.
+                            lbl = next((e.get("earliest_label") for e in (sd.get("extra_groups") or ())
+                                        if isinstance(e, dict) and e.get("done")
+                                        and int(e.get("earliest", -1)) == int(cov[0]) and e.get("earliest_label")), None)
+                            sd["earliest"] = lbl or str(int(cov[0]))
         case_save(args.case, case)
     return 1 if failed else 0
 
@@ -1221,16 +1635,25 @@ def main():
     r.add_argument("iocs", nargs="*", help="values (or a password's tag) already in the case")
     _exec_options(r)
 
+    ex = sub.add_parser("extend", help="extend existing searches backwards to an earlier start time, pulling only "
+                                       "the missing earlier interval while keeping existing results and end bound")
+    ex.add_argument("case")
+    ex.add_argument("--earliest", default=None, help="new earlier start time (omit to resume unfinished backfills)")
+    ex.add_argument("--update-inv-earliest", action="store_true",
+                    help="update parent investigation.json earliest only after >=1 backfill completes cleanly")
+    ex.add_argument("iocs", nargs="*", help="optional values (or password tags) to extend (default: all searches)")
+    _exec_options(ex)
+
     t = sub.add_parser("status", help="show what the case holds")
     t.add_argument("case")
 
     a, rest = ap.parse_known_args()
     if rest:              # "seeds ... -- VALUE": iocs takes none after the options, so values after "--" come back here
-        if a.cmd in ("seeds", "recreate") and rest[0] == "--":
+        if a.cmd in ("seeds", "recreate", "extend") and rest[0] == "--":
             a.iocs = list(a.iocs) + rest[1:]
         else:
             ap.error("unrecognized arguments: " + " ".join(rest))
-    {"seed": cmd_seed, "seeds": cmd_seeds, "recreate": cmd_recreate, "status": cmd_status}[a.cmd](a)
+    {"seed": cmd_seed, "seeds": cmd_seeds, "recreate": cmd_recreate, "extend": cmd_extend, "status": cmd_status}[a.cmd](a)
 
 
 if __name__ == "__main__":

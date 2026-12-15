@@ -624,6 +624,159 @@ def query_hash(q):
     return hashlib.sha256(q.strip().encode("utf-8")).hexdigest()
 
 
+def _parse_epoch_strict(spec):
+    """Parse an int/float epoch, ISO-8601 with explicit UTC/offset, or local Splunk time spec into int epoch."""
+    if isinstance(spec, (int, float)):
+        return int(spec)
+    s = str(spec).strip()
+    if re.fullmatch(r"\d{9,11}(\.\d+)?", s):
+        return int(float(s))
+    if re.search(r"(?:Z|[+-]\d{2}:?\d{2})$", s):
+        try:
+            return int(datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp())
+        except ValueError:
+            pass
+    return int(parse_time(s))
+
+
+def pending_backfill_state(out_dir):
+    """Read pending backward-extension state from `manifest.json` on disk (survives app restart).
+    Returns dict {earliest, latest, remaining, total} if unfinished backfill windows remain, else None."""
+    man = Manifest(out_dir)
+    if not man.exists():
+        return None
+    try:
+        data = man.load()
+    except (OSError, ValueError):
+        return None
+    pb = data.get("pending_backfill")
+    if not isinstance(pb, dict):
+        return None
+    ns = set(pb.get("window_ns") or ())
+    if not ns:
+        return None
+    ws = [w for w in (data.get("windows") or ()) if w.get("n") in ns]
+    rem = sum(1 for w in ws if w.get("state") != "done")
+    if rem <= 0:
+        return None
+    return {"earliest": int(pb["earliest"]), "latest": int(pb["latest"]),
+            "remaining": rem, "total": len(ws)}
+
+
+def finalize_backfill(out_dir):
+    """If a network run's pending backfill windows are all `done`, advance manifest['earliest'] and clear
+    `pending_backfill`. Existing `latest` and `done` windows stay untouched. Returns True if finalized."""
+    man = Manifest(out_dir)
+    if not man.exists():
+        return False
+    try:
+        data = man.load()
+    except (OSError, ValueError):
+        return False
+    pb = data.get("pending_backfill")
+    if not isinstance(pb, dict):
+        return False
+    ns = set(pb.get("window_ns") or ())
+    ws = [w for w in (data.get("windows") or ()) if w.get("n") in ns]
+    if not ws or any(w.get("state") != "done" for w in ws):
+        return False
+    data["earliest"] = min(int(data["earliest"]), int(pb["earliest"]))
+    data.pop("pending_backfill", None)
+    man.save()
+    return True
+
+
+def _new_window(n, earliest, latest):
+    """Normal pending window dict shape shared by `plan` and `extend_manifest_backwards`."""
+    return {"n": int(n), "earliest": int(earliest), "latest": int(latest), "state": "pending",
+            "sid": None, "attempts": 0, "records": 0, "file": None, "notes": []}
+
+
+def extend_manifest_backwards(out_dir, earliest=None, chunk=None):
+    """Extend a finished network export manifest backwards ONLY over half-open [new_lo, cur_lo), preserving all
+    existing `done` windows, their `n` IDs, and `latest`.
+    - Refuses starting a new extension if any existing original window is not `done` (an unfinished original run
+      gets its normal resume, not an extension).
+    - If an earlier backfill is still pending:
+      - with `earliest is None` or matching the pending `earliest`, resumes those exact pending windows (no duplicates);
+      - with a different `earliest`, raises RuntimeError so no hole or overlap can occur.
+    - Never moves `latest` forward."""
+    man = Manifest(out_dir)
+    if not man.exists():
+        raise FileNotFoundError(f"No manifest.json in {out_dir}")
+    finalize_backfill(out_dir)
+    data = man.load()
+    cur_lo, cur_hi = int(data["earliest"]), int(data["latest"])
+    pb = pending_backfill_state(out_dir)
+    want_spec = str(earliest).strip() if earliest is not None else ""
+    want_lo = _parse_epoch_strict(want_spec) if want_spec else None
+
+    if pb is not None:
+        if want_lo is None or want_lo == pb["earliest"]:
+            # Reset failed backfill windows back to pending so run_pull retries them cleanly
+            changed = False
+            ns = set((data.get("pending_backfill") or {}).get("window_ns") or ())
+            for w in data.get("windows") or ():
+                if w.get("n") in ns:
+                    if not isinstance(w.get("notes"), list):
+                        w["notes"] = []
+                        changed = True
+                    if "file" not in w:
+                        w["file"] = None
+                        changed = True
+                    if w.get("state") == "failed":
+                        w["state"] = "pending"
+                        w["sid"] = None
+                        w["marker"] = None
+                        w["attempts"] = 0
+                        w.pop("error", None)
+                        changed = True
+            if changed:
+                man.save()
+            return {"resumed": True, "added": 0, "earliest": pb["earliest"], "latest": pb["latest"],
+                    "remaining": pb["remaining"]}
+        raise RuntimeError(f"An earlier backfill ({pb['earliest']} -> {pb['latest']}) is still unfinished; "
+                           f"finish it before extending further.")
+
+    ws = data.get("windows") or []
+    if not ws or any(w.get("state") != "done" for w in ws):
+        raise RuntimeError("This network run has unfinished windows; finish the original run before extending it backwards.")
+
+    if want_lo is None:
+        raise ValueError("Provide an earlier start time to extend backwards.")
+    if want_lo >= cur_lo:
+        return {"resumed": False, "added": 0, "earliest": cur_lo, "latest": cur_hi, "already_covered": True}
+
+    ws = data.setdefault("windows", [])
+    chunk_s = parse_chunk(chunk) if chunk else None
+    if not chunk_s:
+        # Infer chunk size from existing manifest or default to 1d
+        if data.get("chunk"):
+            chunk_s = parse_chunk(data["chunk"])
+        elif ws:
+            chunk_s = max(60, int(ws[0]["latest"]) - int(ws[0]["earliest"]))
+        else:
+            chunk_s = UNIT_S["d"]
+    max_n = max((int(w.get("n", 0)) for w in ws), default=0)
+    # Newest-first slices covering exact half-open [want_lo, cur_lo), using plan()'s exact window dict shape
+    added = []
+    hi = cur_lo
+    while hi > want_lo:
+        lo = max(want_lo, hi - chunk_s)
+        max_n += 1
+        w = _new_window(max_n, lo, hi)
+        ws.append(w)
+        added.append(w)
+        hi = lo
+    data["pending_backfill"] = {
+        "earliest": int(want_lo),
+        "latest": int(cur_lo),
+        "window_ns": [w["n"] for w in added],
+    }
+    man.save()
+    return {"resumed": False, "added": len(added), "earliest": int(want_lo), "latest": int(cur_lo)}
+
+
 def plan(args, sp):
     q = args.query
     if q.startswith("@"):
@@ -653,8 +806,7 @@ def plan(args, sp):
             t = a if newest else b
             if grow:
                 step = max(step, min(step * 2, max_step))
-    windows = [{"n": i, "earliest": a, "latest": b, "state": "pending", "sid": None, "attempts": 0, "records": 0,
-                "file": None, "notes": []} for i, (a, b) in enumerate(bounds, 1)]
+    windows = [_new_window(i, a, b) for i, (a, b) in enumerate(bounds, 1)]
     fmt = args.format or "jsonl"
     return {
         "version": 1,

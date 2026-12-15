@@ -511,6 +511,40 @@ def api_findings_list(slug, jid, which):
         return jsonify({"error": str(e)}), 400
 
 
+@workbench_bp.route("/api/inv/<slug>/network/<jid>/extend", methods=["POST"])
+def api_network_extend(slug, jid):
+    """Extend a finished streamed network run backwards to an earlier start time (or resume its pending backfill)."""
+    body = _json()
+    try:
+        j2 = wb.extend_network(slug, jid, earliest=body.get("earliest"))
+        return jsonify({"status": "started", "job": j2})
+    except (ValueError, FileNotFoundError) as e:
+        return _err(e)
+    except RuntimeError as e:
+        return _err(e, 409)
+
+
+@workbench_bp.route("/api/inv/<slug>/entities/extend", methods=["POST"])
+def api_entities_extend(slug):
+    """Extend existing entity searches backwards to an earlier start time (keeping existing results and end bound)."""
+    body = _json()
+    try:
+        vals = body.get("values")
+        if isinstance(vals, str):
+            vals = [x.strip() for x in vals.splitlines() if x.strip()]
+        jid = wb.extend_entities(
+            slug,
+            earliest=body.get("earliest"),
+            values=vals,
+            update_meta=bool(body.get("update_meta")),
+        )
+        return jsonify({"status": "started", "job": jid})
+    except (ValueError, FileNotFoundError) as e:
+        return _err(e)
+    except RuntimeError as e:
+        return _err(e, 409)
+
+
 @workbench_bp.route("/api/inv/<slug>/entities/auth", methods=["POST"])
 def api_auth(slug):
     _json()
