@@ -2372,12 +2372,38 @@ def parser_refresh_preview(slug):
 
 
 def start_selective_parser_refresh(slug, values):
-    """Explicit user-confirmed selective re-pull for only the selected seed values (never a blanket
-    re-pull unless the user selects every seed)."""
+    """The selected values only: their searches are discarded and run again as they were made."""
     vals = [str(v).strip() for v in (values or ()) if str(v).strip()]
     if not vals:
         raise ValueError("Select at least one source or seed to refresh.")
-    return start_entities(slug, vals, reset_range=True, title=f"Selective parser refresh ({len(vals)} value(s))")
+    return start_recreate(slug, vals)
+
+
+def start_recreate(slug, values):
+    """Discard the selected values' searches and run them again with the definition each was made with (its own
+    bounds, filters and limits, never the investigation's defaults); the values searched with them that are not
+    selected keep their results. The owner's explicit selection only."""
+    from voyager import storage_compact
+    vals = list(dict.fromkeys(str(v).strip() for v in (values or ()) if str(v).strip()))
+    if not vals:
+        raise ValueError("Select at least one value to search again.")
+    d = inv_dir(slug)
+    ed = d / "entities"
+    if _inv_busy(d) or _COMPACT_LOCK.locked() or storage_compact.is_compaction_locked_in_process(d):
+        raise RuntimeError("Wait until the running jobs finish before searching again.")
+    pending, reason = storage_compact._recovery_status(ed)
+    if pending:
+        raise RuntimeError(f"Searching again is blocked: {reason}")
+    argv = [PY, "-m", "voyager.pivot_graph", "recreate", str(ed), *_common_export_args(d), "--", *vals]
+    steps = [{"name": f"Search {len(vals)} value(s) again",
+              "argv": argv,
+              "progress": [str(ed / sub / "*" / "stage1" / "manifest.json") for sub in ("seeds", "groups")]
+                          + [str(ed / sub / "*" / "raw" / "*" / "manifest.json") for sub in ("seeds", "groups")]},
+             _report_step(d)]
+    jid = _new_job(d, "entities", f"Discard and search again ({len(vals)} value(s))", steps, lock="entities",
+                   meta={"values": vals, "recreate": True})
+    _spawn(d / "jobs" / jid)
+    return jid
 
 
 def start_compact(slug):

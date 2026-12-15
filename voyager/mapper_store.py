@@ -393,6 +393,10 @@ class RawSink(_Sink):
         self.name = Path(folder).name
         self.tags = pull_tags(cdir, folder, meta, case) if meta else {}
         self.alone = list(self.tags) == [""]
+        parts = self.run.split("/")
+        grp = (case.get("groups") or {}).get(parts[1]) if len(parts) == 4 and parts[0] == "groups" else None
+        # a value searched again (pivot_graph recreate): the events the group it left kept become this pull's
+        self.replaces = tuple(r.rstrip("/") + "/" for r in ((grp or {}).get("replaces") or []))
         values = [s["value"] for s in case.get("seeds", []) if isinstance(s, dict) and s.get("value")]
         self.key = {v: pg.ent_key_for_seed(v) for v in values}
         self.terms = {v: [(lbl, var.lower()) for lbl, var in pg.variants(v)] for v in values}
@@ -557,7 +561,8 @@ class RawSink(_Sink):
                 if ov == v or not any(var in low for _, var in oterms):
                     continue
                 a, c = sorted((sk, self.key[ov]))
-                if self.con.execute("INSERT OR IGNORE INTO co_seen VALUES (?,?,?,?)", (a, c, h, self.run)).rowcount != 1:
+                if self.con.execute("INSERT OR IGNORE INTO co_seen VALUES (?,?,?,?)", (a, c, h, self.run)).rowcount != 1 \
+                        and not self._take("co_seen", "a = ? AND b = ? AND h = ?", (a, c, h)):
                     continue
                 x = self.co.get((a, c, tg))
                 if x is None:
@@ -570,7 +575,8 @@ class RawSink(_Sink):
                     cl.append((h, t))
                     self.texts[h] = (t, raw)
             if self.con.execute("INSERT OR IGNORE INTO seen VALUES (?,?,?,?)",
-                                (self.idx, self.st, h, self.run)).rowcount != 1:
+                                (self.idx, self.st, h, self.run)).rowcount != 1 \
+                    and not self._take("seen", "idx = ? AND st = ? AND h = ?", (self.idx, self.st, h)):
                 continue                         # pulled before (another value, another pull): counted there
             p[4] += 1
             sig = _kinds.template(raw, None, self.kpat)                   # Z2: the event's kind
@@ -606,6 +612,16 @@ class RawSink(_Sink):
                 if len(cl) < SAMPLES and h not in cl:
                     cl.append(h)
                     self.texts[h] = (t, raw)
+
+    def _take(self, table, where, args):
+        """An event the group this value left kept: this pull owns it from now on (and counts it)."""
+        if not self.replaces:
+            return False
+        row = self.con.execute(f"SELECT run FROM {table} WHERE {where}", args).fetchone()
+        if not row or not row[0].startswith(self.replaces):
+            return False
+        self.con.execute(f"UPDATE {table} SET run = ? WHERE {where}", (self.run, *args))
+        return True
 
     def _ev(self, h):
         t, raw = self.texts[h]
@@ -741,14 +757,55 @@ def raw_sink(cdir, folder, meta, case=None):
 
 
 # ---------------------------------------------------------------------- runs
-def drop(cdir, prefix):
+DROP_BATCH = 2000               # rows deleted per transaction: the log stays small however large the search was
+DROP_BYTES = 1 << 20            # examples (sample_ev) removed per transaction, by size
+_DROP_HOOK = None               # tests: called with the database path after every committed batch
+# examples (sample_ev ids) the dropped rows pointed to: kept in the database, so a stopped drop finishes them
+_SAMPLE_REFS = (("ent_sample", "ev"), ("co_sample", "ev"), ("kind", "ev"), ("kind_ex", "ev"))
+
+
+def _drop_tables(con):
+    """(table, key columns, has tag) for every table holding rows per run."""
+    from voyager.analyzers.anomalies import TABLES as an_tables
+    from voyager.analyzers.auth.store import TABLES as auth_tables
+    out = []
+    for t in RUN_TABLES + tuple(an_tables) + tuple(auth_tables) + ("an_event",):
+        info = con.execute(f"PRAGMA table_info({t})").fetchall()
+        cols = [r[1] for r in info]
+        if "run" not in cols:
+            continue
+        rowid = not con.execute("SELECT 1 FROM sqlite_master WHERE name = ? AND sql LIKE '%WITHOUT ROWID%'",
+                                (t,)).fetchone()
+        key = ["rowid"] if rowid else [r[1] for r in sorted((r for r in info if r[5]), key=lambda r: r[5])]
+        out.append((t, key, "tag" in cols))
+    return out
+
+
+def _batches(con, db):
+    """Commit, let tests look at the log, and empty it so the next batch starts from nothing."""
+    con.execute("COMMIT")
+    if _DROP_HOOK:
+        _DROP_HOOK(db)
+    try:
+        con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    except sqlite3.OperationalError:
+        pass
+
+
+def drop(cdir, prefix, batch=None, tag=None):
     """Forget what the runs at or under `prefix` (a folder relative to the case) kept: called when that folder is
-    removed (pulled again, new range, value removed)."""
+    removed (pulled again, new range, value removed, search discarded). With `tag`, only that value's share of a
+    search made for several values goes (pivot_graph recreate); the rows of the others stay.
+
+    Rows go in small committed batches (DROP_BATCH), so throwing a large search away never needs a log the size
+    of the search; a drop stopped half way is finished by the next one. The examples the removed rows pointed to
+    are removed last, each batch checked again against every row that may point to it."""
     p = path(cdir)
     if not p.is_file():
         return
+    batch = batch or DROP_BATCH
     pre = prefix.rstrip("/")
-    con = sqlite3.connect(p, timeout=300)
+    con = sqlite3.connect(p, timeout=300, isolation_level=None)
     con.execute("PRAGMA busy_timeout=300000")
     try:
         try:
@@ -758,23 +815,84 @@ def drop(cdir, prefix):
         con.executescript(SCHEMA)
         con.execute("CREATE TABLE IF NOT EXISTS pull_window (run TEXT NOT NULL, n INTEGER NOT NULL, earliest REAL, "
                     "latest REAL, records INTEGER, finished TEXT, PRIMARY KEY (run, n))")
+        con.execute("CREATE TABLE IF NOT EXISTS drop_cand (ev INTEGER PRIMARY KEY)")
         found = _open_analyzers(con)
-        with con:
-            for a in found:                      # a failing drop rolls the whole removal back (as in Release 4)
+        if tag is None and con.execute("SELECT 1 FROM sqlite_master WHERE name = 'auth_seen'").fetchone():
+            from voyager.analyzers.auth.store import _rehome_auth
+            con.execute("BEGIN IMMEDIATE")              # the events another, staying run also read move to it first
+            _rehome_auth(con, pre)
+            _batches(con, p)
+        cond = "run >= ? AND run < ? AND (run = ? OR substr(run, 1, ?) = ?)"
+        cargs = [pre, pre + "0", pre, len(pre) + 1, pre + "/"]
+        for t, key, tagged in _drop_tables(con):
+            where, args = cond, list(cargs)
+            if tag is not None:
+                if tagged:
+                    where, args = where + " AND tag = ?", args + [str(tag)]
+                elif t == "s1":
+                    where, args = where + " AND col = ?", args + [f"s{tag}"]
+                else:
+                    continue                            # kept for the whole search: stays with the values that stay
+            ref = dict(_SAMPLE_REFS).get(t)
+            kc = ", ".join(key)
+            cur = None
+            while True:
+                con.execute("BEGIN IMMEDIATE")
+                after = f" AND ({kc}) > ({', '.join('?' * len(key))})" if cur else ""
+                rows = con.execute(f"SELECT {kc}{', ' + ref if ref else ''} FROM {t} WHERE {where}{after} "
+                                   f"ORDER BY {kc} LIMIT ?", args + list(cur or ()) + [batch]).fetchall()
+                if not rows:
+                    con.execute("COMMIT")
+                    break
+                n = len(key)
+                if ref:
+                    con.executemany("INSERT OR IGNORE INTO drop_cand VALUES (?)", [(r[n],) for r in rows
+                                                                                  if r[n] is not None])
+                con.executemany(f"DELETE FROM {t} WHERE {' AND '.join(k + ' = ?' for k in key)}",
+                                [r[:n] for r in rows])
+                cur = rows[-1][:n]
+                _batches(con, p)
+        if tag is None:
+            con.execute("BEGIN IMMEDIATE")
+            for a in found:                              # what each analyzer keeps elsewhere (normally nothing left)
                 try:
                     a.drop(con, pre)
                 except Exception as e:
-                    raise RuntimeError(f"analyzer {a.name}: drop failed ({type(e).__name__}: {e}); "
-                                       f"nothing was removed") from e
-            try:                                 # what analyzers no longer installed kept goes too
-                con.execute("DELETE FROM an_event WHERE run = ? OR substr(run, 1, ?) = ?", (pre, len(pre) + 1, pre + "/"))
-            except sqlite3.OperationalError:     # no an_event table: nothing was kept there
-                pass
-            for t in RUN_TABLES:
-                con.execute(f"DELETE FROM {t} WHERE run = ? OR substr(run, 1, ?) = ?", (pre, len(pre) + 1, pre + "/"))
-            _orphans(con)
+                    con.execute("ROLLBACK")
+                    raise RuntimeError(f"analyzer {a.name}: drop failed ({type(e).__name__}: {e}); run the removal "
+                                       f"again once it is fixed") from e
+            _batches(con, p)
+        _drop_samples(con, p, batch)
     finally:
         con.close()
+
+
+def _drop_samples(con, db, batch):
+    """Remove the examples no row points to any more, from the candidates the drop collected. Each batch runs
+    while holding the write lock; when another connection has written since the last check (data_version), every
+    candidate is checked again first, so an example someone just pointed to stays."""
+    last = None
+    while True:
+        con.execute("BEGIN IMMEDIATE")
+        con.execute("SELECT count(*) FROM drop_cand WHERE ev < 0").fetchone()
+        dv = con.execute("PRAGMA data_version").fetchone()[0]
+        if dv != last:
+            for t, col in _SAMPLE_REFS:
+                con.execute(f"DELETE FROM drop_cand WHERE ev IN (SELECT {col} FROM {t} WHERE {col} IS NOT NULL)")
+            last = dv
+        ids, size = [], 0
+        for ev, n in con.execute("SELECT c.ev, length(s.raw) FROM drop_cand c LEFT JOIN sample_ev s ON s.id = c.ev "
+                                 "ORDER BY c.ev LIMIT ?", (batch,)):
+            if ids and size + (n or 0) > DROP_BYTES:
+                break
+            ids.append((ev,))
+            size += n or 0
+        if not ids:
+            con.execute("COMMIT")
+            return
+        con.executemany("DELETE FROM sample_ev WHERE id = ?", ids)
+        con.executemany("DELETE FROM drop_cand WHERE ev = ?", ids)
+        _batches(con, db)
 
 
 def raw_folders(cdir):

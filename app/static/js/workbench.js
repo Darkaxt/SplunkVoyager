@@ -391,7 +391,7 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
                   list.appendChild(lbl);
                 });
                 const go = document.createElement('button');
-                go.type = 'button'; go.textContent = 'Re-pull selected from Splunk';
+                go.type = 'button'; go.textContent = 'Discard and search selected again';
                 go.onclick = async () => {
                   const chosen = [...pvBox.querySelectorAll('.pr-seed:checked')].map(c => c.value);
                   if (!chosen.length) return;
@@ -502,6 +502,12 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
       catch (err) { $('#em-err').textContent = err.message; }
       if (btn) btn.disabled = false;
     }
+    async function recreate(values, btn) {
+      $('#em-err').textContent = '';
+      if (btn) btn.disabled = true;
+      try { await api(`${base}/parsers/refresh`, {values}); force = true; refresh(); }
+      catch (err) { $('#em-err').textContent = err.message; if (btn) btn.disabled = false; }
+    }
     $('#em-clear').onclick = () => unmap(null, $('#em-clear'));
     const sugSelected = new Set();
     let sugItems = [];
@@ -520,6 +526,8 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
     $('#em-state').addEventListener('click', e => {
       const r = e.target.closest('[data-resume-inc]');
       if (r) { mapValues([], r); return; }
+      const rc = e.target.closest('[data-recreate]');
+      if (rc) { recreate([rc.dataset.recreate], rc); return; }
       const b = e.target.closest('[data-unmap]');
       if (b) unmap([b.dataset.unmap], b);
     });
@@ -869,6 +877,7 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
         : '';
       let h = e.seeds.length ? incBar + e.seeds.map(s => `<span class="pill mono" title="searched ${esc(s.earliest)} → ${esc(s.latest || 'now')} · ${esc(seedInfo(s))}${s.note ? ' · ' + esc(s.note) : ''}">${esc(s.value)}
         <span class="muted">${esc(seedInfo(s))} · ${esc(s.earliest)} → ${esc(s.latest || 'now')}</span>
+        <button class="x" data-recreate="${esc(s.value)}" title="Discard this value's search and run it again as it was made (same range, filters and limits)">↻</button>
         <button class="x" data-unmap="${esc(s.value)}" title="Remove this value and its Splunk results">×</button></span>`).join('') : '<div class="empty">Nothing yet.</div>';
       // O3: what the page opens is the toolbar's Report and Workbook (and each run's attack map)
       for (const [id, file] of [['#inv-report', inv.report], ['#inv-workbook', inv.workbook]]) {

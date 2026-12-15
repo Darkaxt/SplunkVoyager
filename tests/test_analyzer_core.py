@@ -159,16 +159,19 @@ class KeptOnceTest(unittest.TestCase):
             self.assertEqual(list(analyzers.get("half_test").events(self.ed)), [])
             self.assertEqual(len(list(analyzers.get("count_test").events(self.ed))), 3)
 
-    def test_a_failing_drop_rolls_the_removal_back(self):
+    def test_a_failing_drop_stops_naming_the_analyzer_and_keeps_nothing_of_the_run(self):
+        # Release 19.1: a drop commits in small batches (a large search never needs a log its size), so a failing
+        # analyzer no longer rolls the whole removal back: it stops, names the analyzer, and a rerun finishes it.
+        # Nothing of the removed run is left half there in the tables the store knows.
         pull(self.case, "seed-a", [acme(1), acme(2)])
         with Plugins(self.tmp.name, bad_drop=BAD_DROP_PLUGIN):
             ms.ingest_legacy(self.ed, log=lambda m: None)
-            with self.assertRaisesRegex(RuntimeError, "bad_drop"):
+            with self.assertRaisesRegex(RuntimeError, "bad_drop.*again"):
                 ms.drop(self.ed, "seeds/seed-a")
-            self.assertEqual(len(list(analyzers.get("bad_drop").events(self.ed))), 2)
+            self.assertEqual(len(list(analyzers.get("bad_drop").events(self.ed))), 0)
             con = sqlite3.connect(ms.path(self.ed))
             try:
-                self.assertTrue(con.execute("SELECT count(*) FROM pull_window").fetchone()[0])
+                self.assertFalse(con.execute("SELECT count(*) FROM pull_window").fetchone()[0])
             finally:
                 con.close()
 
