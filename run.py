@@ -413,7 +413,9 @@ def start_application(open_browser=True):
                 logger.error(f"Idle storage compaction failed: {e}")
                 health.tracker.record_issue("storage-compactor", f"Idle compaction error: {type(e).__name__}",
                                             severity="warn")
-    threading.Thread(target=storage_compactor, daemon=True, name="storage-compactor").start()
+    from voyager import voyager_settings as _vs
+    if _vs.load().get("auto_compact"):       # off by default: compaction must not lose stored evidence
+        threading.Thread(target=storage_compactor, daemon=True, name="storage-compactor").start()
     try:
         from voyager import updater
         from voyager import voyager_settings

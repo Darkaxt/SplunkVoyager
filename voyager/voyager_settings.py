@@ -26,6 +26,7 @@ DEFAULTS = {
     "voyager_url": "http://localhost:8080",
     "max_jobs": 2,              # Splunk searches per module running at once
     "keep_awake": True,         # keep host awake and display on (Windows SetThreadExecutionState) while jobs run
+    "auto_compact": False,      # idle storage compaction of stored investigations (off until proven lossless)
     "auto_update": "apply",     # apply: install new versions from GitHub and restart | check: only show them | off
     "update_interval": 30,      # minutes between checks
     "update_require_signed": False,  # only install a new version whose commit `git verify-commit` accepts
