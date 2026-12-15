@@ -415,29 +415,29 @@ class TemporalEvidenceModelTests(unittest.TestCase):
         after = _dump_ev()
         self.assertEqual(after, before, "storage_compact must NEVER prune, rewrite, or drop ev_* tables!")
 
-    def test_12_report_version_bumped_for_stage_c_and_regenerates_stored_v56(self):
+    def test_12_report_version_bumped_for_stage_c_and_regenerates_stored_v57(self):
         from voyager.analyzers import incident
         from app.services import workbench as wb
 
-        self.assertGreaterEqual(incident.REPORT_VERSION, 57)
+        self.assertGreaterEqual(incident.REPORT_VERSION, 58)
         tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, tmp, True)
-        inv = Path(tmp) / "stored-v56"
+        inv = Path(tmp) / "stored-v57"
         ed = inv / "entities"
         ed.mkdir(parents=True)
-        (inv / "investigation.json").write_text('{"slug":"stored-v56","name":"Stored v56"}', encoding="utf-8")
+        (inv / "investigation.json").write_text('{"slug":"stored-v57","name":"Stored v57"}', encoding="utf-8")
         (ed / "case.json").write_text('{"seeds":[{"value":"acct_a"}]}', encoding="utf-8")
         (ed / "mapper.db").write_bytes(b"")
         (ed / "incident_report.html").write_text(
-            '<!doctype html><meta name="voyager-report" content="56"><title>Old v56</title>' + (" " * 600) + "</html>",
+            '<!doctype html><meta name="voyager-report" content="57"><title>Old v57</title>' + (" " * 600) + "</html>",
             encoding="utf-8",
         )
         self.assertFalse(wb._report_is_valid_current(inv, incident.REPORT_VERSION),
-                         "stored v56 report must NOT be treated as current after Stage C REPORT_VERSION=57 bump!")
+                         "stored v57 report must NOT be treated as current after Stage C REPORT_VERSION=58 bump!")
         with mock.patch.object(wb, "inv_dir", return_value=inv), \
                 mock.patch.object(wb, "_spawn") as m_spawn:
-            jid = wb.refresh_report("stored-v56")
-        self.assertTrue(jid, "refresh_report must queue regeneration for stored v56 case")
+            jid = wb.refresh_report("stored-v57")
+        self.assertTrue(jid, "refresh_report must queue regeneration for stored v57 case")
         m_spawn.assert_called_once()
         jmeta = json.loads((inv / "jobs" / jid / "job.json").read_text(encoding="utf-8")).get("meta") or {}
         self.assertEqual(jmeta.get("report"), incident.REPORT_VERSION)
@@ -1258,6 +1258,182 @@ class TemporalEvidenceModelTests(unittest.TestCase):
         pdf_c = pdf_report.render_pdf_report("Read Error Case", snap_c)
         self.assertIn("Not fully checked", pdf_c)
         self.assertIn("stored evidence could not be fully read", pdf_c)
+
+    def test_27_recurring_logon_before_and_after_reset_keeps_confirmed_and_surfaces_used_after_reset(self):
+        """Item A: Exposure at t0; recurring same-principal logons at t0+100 and t0+5000; reset at t0+1000.
+        The chain MUST stay confirmed AND 'the account was used after its password was reset' MUST appear
+        in the report summary line, chain badge, ws_snapshot, and PDF."""
+        from voyager.analyzers import incident
+        from voyager.analyzers.incident import pdf_report, workspace as ws_mod
+
+        t0 = 1700001300.0
+        reset_raw = (
+            "<Event><System><EventID>4724</EventID><Computer>dc01.example</Computer>"
+            "<Channel>Security</Channel></System>"
+            "<EventData><Data Name='TargetUserName'>svc_recur</Data>"
+            "<Data Name='TargetDomainName'>CORP</Data>"
+            "<Data Name='SubjectUserName'>admin_ops</Data></EventData></Event>"
+        )
+        res = {
+            "hits": [
+                {"t": t0, "host": "app-01", "idx": "app", "st": "log",
+                 "raw": "user=CORP\\svc_recur password=RecurPass88!"},
+                {"t": t0 + 1000.0, "host": "dc01.example", "idx": "win", "st": "XmlWinEventLog:Security",
+                 "raw": reset_raw},
+            ],
+            "period": [t0 - 1000.0, t0 + 6000.0],
+            "windows": {}, "kinds": {},
+            "logons": {"rows": [], "analysis": {"logons": 0, "totals": {}, "findings": [], "by_account": {}, "rows": []}},
+        }
+        model = {
+            "keys": ["CORP\\alice"],
+            "creds": [{
+                "n": "K1", "value": "RecurPass88!", "verdict": "in clear", "why": "readable", "shape": "12 chars",
+                "account": "CORP\\svc_recur", "fields": ["password field"], "channels": ["log"],
+                "sources": ["app · log"], "hosts": ["app-01"],
+                "t0": t0, "t1": t0, "events": 1, "steps": [], "hits": [0], "runs": [],
+            }],
+            "steps": [], "context": [], "wide": [], "indicators": [], "phases": [],
+        }
+        profiles = [
+            {"account": "CORP\\alice", "ok": 2, "bad": 10, "locked": 1, "after_lock": True, "after_failures": [],
+             "first_t": t0 - 300.0, "last_t": t0 - 250.0, "top_sources": [], "top_sourcetypes": [["win · sec", 12]],
+             "targets": [{"host": "app-01", "label": "app-01", "ok": 2, "bad": 10, "after_lock": True,
+                          "t0": t0 - 300.0, "t1": t0 - 250.0}],
+             "is_compromised": True, "compromise_reasons": ["logon after lockout"]},
+            # Recurring successful logons of CORP\svc_recur BEFORE reset (t0+100) AND AFTER reset (t0+5000)
+            {"account": "CORP\\svc_recur", "ok": 4, "bad": 0, "locked": 0, "after_lock": False, "after_failures": [],
+             "first_t": t0 + 100.0, "last_t": t0 + 5000.0, "top_sources": [], "top_sourcetypes": [["win · sec", 4]],
+             "targets": [{
+                 "host": "db-09", "label": "db-09", "ok": 4, "bad": 0,
+                 "t0": t0 + 100.0, "t1": t0 + 5000.0,
+                 "occurrences": [(t0 + 100.0, t0 + 100.0, 2), (t0 + 5000.0, t0 + 5000.0, 2)],
+             }],
+             "is_compromised": False, "compromise_reasons": []},
+        ]
+        assess = ws_mod._assess_exposure_and_compromise(res, model, [], profiles, {"items": []}, [], [])
+        assess["blast_radius"].append({
+            "kind": "Host", "asset": "db-09", "tier": "at_risk", "tier_label": "At Risk — Verify",
+            "direct_abuse": False, "reasons": [],
+        })
+        rels = ws_mod._build_relations([], model["creds"], {}, [], {"items": []}, ["CORP\\alice"], assessment=assess)
+        chains = ws_mod._compute_compromise_chains(res, model, rels, profiles, assess, ["CORP\\alice"], cred_key_map={})
+        assess["chains"] = chains
+        by_tgt = {p["target"]: p for p in chains["paths"]}
+
+        # Chain MUST stay confirmed (pre-reset occurrence at t0+100 already validated the hop!)
+        self.assertEqual(by_tgt["db-09"]["status"], "confirmed")
+        # AND post-reset use MUST still be surfaced in chain badge, alerts, summary, MD, HTML, ws_snapshot, and PDF!
+        self.assertIn("the account was used after its password was reset", by_tgt["db-09"]["likelihood_label"])
+        self.assertTrue(chains.get("post_reset_alerts"), "post_reset_alerts must be populated even when hop is confirmed!")
+        self.assertTrue(res.get("post_reset_alerts"), "res['post_reset_alerts'] must reach report summary!")
+
+        snap = {
+            "title": "Recurring Post-Reset Case", "keys": ["CORP\\alice"], "period": [t0 - 1000, t0 + 6000],
+            "written": t0 + 6000, "kpis": {"episodes_signal": 1, "high_sev_count": 1},
+            "answers": [{"label": k, "text": v} for k, v in incident.summary(res, model)],
+            "series": {}, "assessment": {k: v for k, v in assess.items() if k != "by_ref"},
+            "episodes": [], "relations": rels, "entities": [], "logons": {}, "http_analysis": {},
+            "indicators": [], "actions": [], "scope": [],
+        }
+        self.assertIn("the account was used after its password was reset", json.dumps(snap))
+        pdf_html = pdf_report.render_pdf_report("Recurring Post-Reset Case", snap)
+        self.assertIn("the account was used after its password was reset", pdf_html)
+        md = incident.markdown("Recurring Post-Reset Case", res, model)
+        html_txt = incident.render_html("Recurring Post-Reset Case", res, model)
+        self.assertIn("the account was used after its password was reset", md)
+        self.assertIn("the account was used after its password was reset", html_txt)
+
+    def test_28_lockout_is_not_lifted_by_successful_logon_occurring_after_judged_use(self):
+        """Item B: Lockout at T; judged use v at T+100; successful logon only at T+5000.
+        v MUST be blocked (impossible_revoked), NOT lifted by a logon that happened later at T+5000."""
+        from voyager.analyzers.incident import temporal
+
+        t_lock = 2000.0
+        obs = [
+            {"obs_id": "O_EXP", "kind": "cred_exposed", "cred_kind": "password",
+             "subject_typ": "account", "subject_val": "CORP\\carol",
+             "target_typ": "host", "target_val": "app01.example", "source": "app · log",
+             "time_kind": "point", "t0": 1000.0, "t1": 1000.0, "clock_skew_s": 0.0, "outcome": "effect"},
+            {"obs_id": "REV_LOCK", "kind": "revocation", "revocation_kind": "account_lockout",
+             "subject_typ": "account", "subject_val": "CORP\\carol",
+             "target_typ": "host", "target_val": "dc01.example", "source": "win · sec",
+             "time_kind": "point", "t0": t_lock, "t1": t_lock, "clock_skew_s": 0.0, "outcome": "effect"},
+            # Judged use v at T+100 (while still locked; no unlock/enable or successful logon in [T, T+100])
+            {"obs_id": "O_USE_BLOCKED", "kind": "execution",
+             "subject_typ": "account", "subject_val": "CORP\\carol",
+             "target_typ": "host", "target_val": "db01.example", "source": "os · audit",
+             "time_kind": "point", "t0": t_lock + 100.0, "t1": t_lock + 100.0, "clock_skew_s": 0.0, "outcome": "effect"},
+            # Successful logon ONLY much later at T+5000
+            {"obs_id": "O_LATER_OK", "kind": "logon",
+             "subject_typ": "account", "subject_val": "CORP\\carol",
+             "target_typ": "host", "target_val": "db01.example", "source": "win · sec",
+             "time_kind": "point", "t0": t_lock + 5000.0, "t1": t_lock + 5000.0, "clock_skew_s": 0.0, "outcome": "effect"},
+        ]
+        links = [
+            {"link_id": "L1", "from_obs": "O_EXP", "to_obs": "O_USE_BLOCKED", "edge_kind": "enables",
+             "scope_kind": "credential", "shared_entity": "account:corp\\carol"},
+            {"link_id": "L2", "from_obs": "O_EXP", "to_obs": "O_LATER_OK", "edge_kind": "enables",
+             "scope_kind": "credential", "shared_entity": "account:corp\\carol"},
+        ]
+        res = temporal.build_temporal_model("O_EXP", obs, links=links)
+        hyp_v = res["inference"]["hypotheses"]["O_USE_BLOCKED"]
+        self.assertEqual(hyp_v["status"], "impossible_revoked",
+                         "lockout at T must NOT be lifted for use at T+100 by a later successful logon at T+5000!")
+        self.assertEqual(hyp_v["status_text"], "credential was reset/expired before use")
+        # Contrast: the later successful logon at T+5000 itself proves the account works at T+5000 -> confirmed
+        self.assertEqual(res["inference"]["hypotheses"]["O_LATER_OK"]["status"], "confirmed")
+
+    def test_29_bare_name_without_sid_does_not_merge_through_sid_member_map_when_ambiguous(self):
+        """Item C: CORP\\alice with SID S1; one bare 'alice' event with SID S1; OTHER\\alice;
+        then a bare 'alice' event with NO SID. The bare event with no SID MUST NOT resolve to corp\\alice."""
+        from voyager.analyzers.incident import temporal
+
+        sid_s1 = "S-1-5-21-100000000-200000000-300000000-1001"
+        resolver = temporal.PrincipalResolver()
+        resolver.observe("CORP\\alice", host="app01.example", sid=sid_s1, scope="win")
+        resolver.observe("alice", host="app01.example", sid=sid_s1, scope="win")
+        resolver.observe("OTHER\\alice", host="app02.example", scope="win")
+        resolver.observe("alice", host="app03.example", scope="app")
+        resolver.finalize()
+
+        # The bare event WITH SID S1 joins corp\alice
+        self.assertEqual(resolver.resolve("alice", host="app01.example", sid=sid_s1), "corp\\alice")
+        # The bare event WITHOUT a SID must NOT bypass the ambiguity rule to join corp\alice!
+        self.assertNotEqual(
+            resolver.resolve("alice", host="app03.example"), "corp\\alice",
+            "bare 'alice' without a SID must NEVER resolve to corp\\alice when OTHER\\alice also exists!",
+        )
+        self.assertEqual(resolver.resolve("alice", host="app03.example"), "alice")
+        # Global context-free aliases must NOT map bare 'alice' to corp\alice
+        self.assertFalse(
+            any(a[3] == "alice" for a in resolver.context_free_aliases()),
+            f"ambiguous bare 'alice' must not be emitted globally via SID map: {resolver.context_free_aliases()}",
+        )
+
+    def test_30_update_report_html_surfaces_sqlite_error_not_silently(self):
+        """Item D: workspace.update_report_html must NEVER silently swallow sqlite3.Error;
+        it must log and surface a temporal_evidence coverage failure."""
+        from voyager.analyzers.incident import workspace
+
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        ed = Path(tmp) / "entities"
+        ed.mkdir()
+        res = {"coverage": {}}
+        logs = []
+        with mock.patch.object(workspace, "_connect", side_effect=sqlite3.OperationalError("database is locked")):
+            err_cov = workspace.update_report_html(ed, "<p>body</p>", res=res, log=logs.append)
+
+        self.assertIsInstance(err_cov, dict, "update_report_html must return coverage failure dict on sqlite3.Error!")
+        self.assertEqual(err_cov.get("status"), "failed")
+        self.assertEqual((res.get("coverage") or {}).get("temporal_evidence", {}).get("status"), "failed")
+        self.assertTrue(
+            "stored" in str((res.get("coverage") or {}).get("temporal_evidence", {}).get("reason") or "").lower(),
+            f"expected plain-words coverage reason, got {res.get('coverage')}",
+        )
+        self.assertTrue(any("report_html" in m or "failed" in m.lower() for m in logs),
+                        f"expected log message on sqlite3.Error, got {logs}")
 
 
 if __name__ == "__main__":

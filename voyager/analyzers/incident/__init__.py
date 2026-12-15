@@ -87,7 +87,7 @@ _UNVERIFIED_BURST_RULES = frozenset({
 })
 # the report's format: raised when a release changes what the report says, so opening an investigation writes its
 # report again once (L6); not the app version, so an unrelated update rewrites nothing
-REPORT_VERSION = 57                       # Release 18.85: Principal-scoped aliases, revocation/persistence semantics, streaming DB scan, explicit evidence coverage
+REPORT_VERSION = 58                       # Release 18.86: Evidence-derived post-reset alerts on confirmed chains, bounded lockout lift, SID-scoped bare resolution, explicit report_html error coverage
 SEV_ORDER = {"high": 0, "medium": 1, "low": 2}
 
 _KEY = re.compile(r"(-----BEGIN [A-Z ]*PRIVATE KEY-{0,5})(.*?)(-----END [A-Z ]*PRIVATE KEY-----|$)", re.S)
@@ -2183,7 +2183,11 @@ class Incident(Analyzer):
                                                         cmask))
             page = _outside(render_html(title, res, model), "<h2>Credentials found</h2>", "<h2", cmask)
             _write(out / "incident_report.html", page)
-            workspace.update_report_html(ed, body_of(page))
+            if workspace.update_report_html(ed, body_of(page), res=res, log=plog) is not None:
+                _write(out / "incident_report.md", _outside(markdown(title, res, model), "\n## Credentials found", "\n## ",
+                                                            cmask))
+                page = _outside(render_html(title, res, model), "<h2>Credentials found</h2>", "<h2", cmask)
+                _write(out / "incident_report.html", page)
         write_facts(out, res, lg)
         ep = model["episodes"]
         plog.emit(f"Incident report complete in {plog.elapsed()} "

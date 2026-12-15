@@ -682,7 +682,7 @@ class PrincipalResolver:
                 self.domains_for_bare.setdefault(b_name, set()).add(canon)
             if sid_l:
                 self.sid_members.setdefault(sid_l, set()).add(canon)
-                if raw_low and raw_low not in _LOCAL_BARE_ACCTS:
+                if raw_low and ("\\" in raw_low or "@" in raw_low or raw_low.startswith("local:")):
                     self.sid_members[sid_l].add(raw_low)
 
         for sid_l, members in self.sid_members.items():
@@ -693,8 +693,11 @@ class PrincipalResolver:
             )
             chosen = ordered[0]
             self.sid_canonical[sid_l] = chosen
+            # Item C: ONLY qualified spellings join via sid_canonical_by_member; bare names without a SID
+            # MUST still obey is_unambiguous_bare (never bypass the ambiguity rule through one SID event!).
             for m in members:
-                self.sid_canonical_by_member[m] = chosen
+                if "\\" in m or "@" in m or m.startswith("local:"):
+                    self.sid_canonical_by_member[m] = chosen
 
         for bare, doms in self.domains_for_bare.items():
             if len(doms) == 1 and not self.locals_for_bare.get(bare):
@@ -741,8 +744,6 @@ class PrincipalResolver:
             return self.sid_canonical_by_member.get(canon, canon)
         if "\\" in canon:
             return self.sid_canonical_by_member.get(canon, canon)
-        if bare in self.sid_canonical_by_member:
-            return self.sid_canonical_by_member[bare]
         if bare in self.bare_unambiguous:
             return self.bare_unambiguous[bare]
         return bare
@@ -968,7 +969,7 @@ def _check_revocation_at(
                         if any(rev_t <= tr <= v_t0 + v_skew for tr in rev_ctx["reactivations"].get(acct, ())):
                             lifted = True
                             break
-                        if any(tok >= rev_t for tok in rev_ctx["succ_logons"].get(acct, ())):
+                        if any(rev_t <= tok <= v_t0 + v_skew for tok in rev_ctx["succ_logons"].get(acct, ())):
                             lifted = True
                             break
                 if not lifted and not (v_succ_logon and same_principal):
@@ -1001,7 +1002,7 @@ def _check_revocation_at(
             for t_blk in rev_ctx["temp_blocks"].get(acct, ()):
                 if t_blk >= u_t0 and (v_t0 - v_skew) > (t_blk + u_skew):
                     has_react = any(t_blk <= tr <= v_t0 + v_skew for tr in rev_ctx["reactivations"].get(acct, ()))
-                    has_succ = any(tok >= t_blk for tok in rev_ctx["succ_logons"].get(acct, ()))
+                    has_succ = any(t_blk <= tok <= v_t0 + v_skew for tok in rev_ctx["succ_logons"].get(acct, ()))
                     if not has_react and not has_succ:
                         return "revoked"
         else:
@@ -1499,6 +1500,63 @@ def build_temporal_model(
             }
         hypotheses[oid] = hyp
 
+    # Item A: Derive post-reset successful use directly from evidence, independent of Dijkstra hop status
+    # (so recurring logons with occurrences BEFORE and AFTER a password reset keep their confirmed/plausible
+    # hop status AND still surface "the account was used after its password was reset"!).
+    post_reset_uses: list[dict] = []
+    seen_pru: set[tuple[str, str]] = set()
+    for oid_c, o_c in obs_by_id.items():
+        if str(o_c.get("kind") or "").strip().lower() != "cred_exposed":
+            continue
+        if str(o_c.get("cred_kind") or "password").strip().lower() == "token":
+            continue
+        if o_c.get("t0") is None:
+            continue
+        exp_t = float(o_c["t0"])
+        for acct in sorted(accts_by_obs.get(oid_c) or ()):
+            res_times = [tr for tr in rev_ctx["pw_resets"].get(acct, ()) if tr >= exp_t]
+            if (
+                o_c.get("revoked_at") is not None
+                and str(o_c.get("revoked_kind") or "").strip().lower() in _PASSWORD_RESET_KINDS
+                and float(o_c["revoked_at"]) >= exp_t
+            ):
+                res_times.append(float(o_c["revoked_at"]))
+            if not res_times:
+                continue
+            first_res = min(res_times)
+            for oid_v, o_v in obs_by_id.items():
+                if not _is_successful_logon_obs(o_v):
+                    continue
+                if acct not in (accts_by_obs.get(oid_v) or ()):
+                    continue
+                post_ts = [
+                    max(o0, o1)
+                    for o0, o1, _ in _obs_occurrences(o_v)
+                    if o0 > first_res or o1 > first_res
+                ]
+                if not post_ts:
+                    continue
+                pk = (acct, oid_v)
+                if pk in seen_pru:
+                    continue
+                seen_pru.add(pk)
+                acct_lbl = (
+                    str(o_v.get("subject_val") or "")
+                    if str(o_v.get("subject_typ") or "").lower() in ("account", "user")
+                    else str(o_c.get("target_val") or acct)
+                )
+                post_reset_uses.append({
+                    "principal": acct,
+                    "account": acct_lbl or acct,
+                    "cred_obs_id": oid_c,
+                    "logon_obs_id": oid_v,
+                    "exposed_at": exp_t,
+                    "reset_at": first_res,
+                    "used_at": max(post_ts),
+                    "target_hosts": sorted(_obs_hosts(o_v, alias_map)),
+                    "message": STATUS_TEXT["used_after_reset"],
+                })
+
     return {
         "anchor_id": anc_id,
         "observations": list(obs_by_id.values()),
@@ -1509,6 +1567,7 @@ def build_temporal_model(
             "anchor_id": anc_id,
             "hypotheses": hypotheses,
             "paths": paths_out,
+            "post_reset_uses": post_reset_uses,
             "search_incomplete": bool(search_incomplete),
             "incomplete_reason": incomplete_reason,
         },
