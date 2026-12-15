@@ -471,7 +471,14 @@ def download_job(sp, sid, app, content, out, fmt, page_size, start_offset=0, qui
             endpoint = ep
             break
     if endpoint is None:
-        if start_offset == 0 and not sink:
+        expected = counts["results"] if (content.get("reportSearch") or counts["results"]) else counts["events"]
+        if expected > start_offset:
+            short = (f"short download: {start_offset:,} of {expected:,} results "
+                     "(both results and events probes returned empty)")
+            log(f"WARNING {sid}: {short}")
+            if notes is not None:
+                notes.append(short)
+        elif start_offset == 0 and not sink:
             out.write_text("", encoding="utf-8")
         return start_offset
 
@@ -828,22 +835,39 @@ def _run(args, sp, sink=None):
                     retry_or_fail(w, args, f"incomplete: {bad[0][:200]}")
                     man.save()
                     continue
-                for t in truncation_warnings(c):
-                    if t not in warned_trunc:
-                        warned_trunc.add(t)
-                        log(f"WARNING window {w['n']}: {t}  -> results of this window are incomplete; "
-                            f"use smaller --chunk or replace the subsearch with a lookup.")
-                    w["notes"].append(t)
+                trunc = truncation_warnings(c)
+                if trunc:
+                    for t in trunc:
+                        if t not in warned_trunc:
+                            warned_trunc.add(t)
+                            log(f"WARNING window {w['n']}: {t}  -> results of this window are incomplete; "
+                                f"use smaller --chunk or replace the subsearch with a lookup.")
+                        w["notes"].append(t)
+                    if not args.accept_incomplete:
+                        if not args.keep_jobs:
+                            sp.control(w["sid"], "cancel")
+                        retry_or_fail(w, args, f"truncated: {trunc[0][:200]}")
+                        man.save()
+                        continue
                 # 3) download
                 w["state"] = "downloading"
                 w["file"] = None if sink else f"part-{w['n']:04d}.{ext}"
                 man.save()
                 log(f"Window {w['n']}: done ({int(c.get('resultCount', 0)):,} results), downloading...")
+                pre_notes = len(w["notes"])
                 if sink:
                     sink.begin(w)
                     try:
                         w["records"] = download_job(sp, w["sid"], app, c, sink.rows, fmt, args.page_size,
                                                     quiet=True, notes=w["notes"])
+                        short_notes = [n for n in w["notes"][pre_notes:] if n.startswith("short download:")]
+                        if short_notes and not args.accept_incomplete:
+                            sink.abort(w)
+                            if not args.keep_jobs:
+                                sp.control(w["sid"], "cancel")
+                            retry_or_fail(w, args, short_notes[0][:200])
+                            man.save()
+                            continue
                         sink.commit(w, w["records"])
                     except (AuthError, JobGone, requests.exceptions.RequestException):
                         sink.abort(w)       # the window is fetched again from its start
@@ -856,8 +880,17 @@ def _run(args, sp, sink=None):
                         sink.abort(w)       # killed: resumable, the jobs keep their TTL
                         raise
                 else:
-                    w["records"] = download_job(sp, w["sid"], app, c, man.dir / w["file"], fmt, args.page_size,
+                    part_path = man.dir / w["file"]
+                    w["records"] = download_job(sp, w["sid"], app, c, part_path, fmt, args.page_size,
                                                 quiet=True, notes=w["notes"])
+                    short_notes = [n for n in w["notes"][pre_notes:] if n.startswith("short download:")]
+                    if short_notes and not args.accept_incomplete:
+                        part_path.unlink(missing_ok=True)
+                        if not args.keep_jobs:
+                            sp.control(w["sid"], "cancel")
+                        retry_or_fail(w, args, short_notes[0][:200])
+                        man.save()
+                        continue
                 w["state"] = "done"
                 w["finished"] = datetime.now().isoformat(timespec="seconds")
                 man.save()

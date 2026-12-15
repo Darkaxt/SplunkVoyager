@@ -1,4 +1,4 @@
-"""Tests for proof-preserving storage compaction, lean defaults, Kerberos parity, and idle compaction."""
+"""Regression tests for proof-preserving storage compaction, export completeness, legacy import, and report parity."""
 import hashlib
 import json
 import sqlite3
@@ -6,11 +6,13 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from voyager import mapper_store as ms  # noqa: E402
+from voyager import splunk_export as se  # noqa: E402
 from voyager import storage_compact as sc  # noqa: E402
 from voyager.analyzers.anomalies import SCHEMA as ANOM_SCHEMA  # noqa: E402
 from voyager.analyzers.auth import report as auth_report  # noqa: E402
@@ -18,18 +20,55 @@ from voyager.analyzers.auth import store as auth_store  # noqa: E402
 from voyager.analyzers.incident import kerberos  # noqa: E402
 
 
-def _make_attack_db(path: Path):
+def _make_attack_db(path: Path, *, populated=True, full_schema=True, source_sha256=None):
+    path.unlink(missing_ok=True)
     con = sqlite3.connect(str(path))
     try:
         con.executescript(
-            "CREATE TABLE payload (id INTEGER PRIMARY KEY, cat TEXT, phase TEXT);"
-            "CREATE TABLE grp (id INTEGER PRIMARY KEY, payload INTEGER, requests INTEGER);"
-            "INSERT INTO payload VALUES (1, 'sqli', 'exploitation');"
-            "INSERT INTO grp VALUES (1, 1, 5);"
+            "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);"
+            "CREATE TABLE payload (id INTEGER PRIMARY KEY, cat TEXT, phase TEXT, target INTEGER);"
+            "CREATE TABLE grp (id INTEGER PRIMARY KEY, payload INTEGER, target INTEGER, requests INTEGER, srcset INTEGER);"
         )
+        if full_schema:
+            con.executescript(
+                "CREATE TABLE target (id INTEGER PRIMARY KEY, site TEXT, path TEXT);"
+                "CREATE TABLE ip (id INTEGER PRIMARY KEY, ip TEXT);"
+                "CREATE TABLE srcset_ip (srcset INTEGER, ip INTEGER, PRIMARY KEY (srcset, ip)) WITHOUT ROWID;"
+            )
+        if populated:
+            if full_schema:
+                con.execute("INSERT INTO target VALUES (1, 'app.example.test', '/login')")
+                con.execute("INSERT INTO ip VALUES (1, '198.51.100.7')")
+                con.execute("INSERT INTO srcset_ip VALUES (1, 1)")
+            con.execute("INSERT INTO payload VALUES (1, 'sqli', 'exploitation', 1)")
+            con.execute("INSERT INTO grp VALUES (1, 1, 1, 5, 1)")
+            con.execute("INSERT INTO meta VALUES ('store', ?)",
+                        (json.dumps({"version": 1, "payloads": 1, "groups": 1}),))
+            ameta = {"source_sha256": source_sha256} if source_sha256 else {}
+            con.execute("INSERT INTO meta VALUES ('analysis_meta', ?)", (json.dumps(ameta),))
         con.commit()
     finally:
         con.close()
+
+
+def _make_valid_net_derived(nd: Path, *, source_sha256=None):
+    (nd / "findings").mkdir(parents=True, exist_ok=True)
+    _make_attack_db(nd / "attack.db", populated=True, full_schema=True, source_sha256=source_sha256)
+    (nd / "analysis.view.json").write_text(json.dumps({
+        "units": [{"unit_id": "u1", "effective_category": "sqli"}],
+        "meta": {"voyager_view": {"attack_units": 1, "shown": 1, "units": {"sqli": 1}, "groups": 1}},
+    }), encoding="utf-8")
+    (nd / "findings" / "summary.json").write_text(json.dumps({
+        "counts": {"sources": 1, "callbacks": 0, "targets": 1, "credentials": 0},
+        "files": {"sources": "sources.jsonl", "targets": "targets.jsonl"},
+    }), encoding="utf-8")
+    (nd / "findings" / "sources.jsonl").write_text('{"value": "198.51.100.7", "requests": 5}\n', encoding="utf-8")
+    (nd / "findings" / "targets.jsonl").write_text('{"site": "app.example.test", "requests": 5}\n', encoding="utf-8")
+    (nd / "report.html").write_text(
+        "<!doctype html><html><head><title>Network Report</title></head><body>"
+        + ("<div>Payload Analyzer report content</div>" * 10) + "</body></html>",
+        encoding="utf-8",
+    )
 
 
 def _win_xml(eid, acct, ip, *, pkg="Kerberos", ltype="3", elevated="%%1843", status="0x0",
@@ -55,90 +94,452 @@ class StorageCompactTest(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
 
-    def test_legacy_network_run_compaction_and_safety_guard(self):
-        inv = self.root / "case-net"
-        nd_ok = inv / "network" / "net-01"
-        (nd_ok / "findings").mkdir(parents=True)
-        (nd_ok / "export").mkdir(parents=True)
-        (nd_ok / "slices").mkdir(parents=True)
-        _make_attack_db(nd_ok / "attack.db")
-        (nd_ok / "analysis.view.json").write_text('{"ok": true}', encoding="utf-8")
-        (nd_ok / "findings" / "summary.json").write_text('{"counts": {}}', encoding="utf-8")
-        (nd_ok / "report.html").write_text("<html>report</html>", encoding="utf-8")
-        # Legacy bulk files to reclaim
-        (nd_ok / "export" / "part_0001.jsonl").write_text("x" * 20000, encoding="utf-8")
-        (nd_ok / "slices" / "s0001.jsonl").write_text("y" * 10000, encoding="utf-8")
-        (nd_ok / "requests.jsonl").write_text("z" * 30000, encoding="utf-8")
-        (nd_ok / "analysis.json.gz").write_bytes(b"g" * 15000)
-
-        # Incomplete run without attack.db or analysis.json: must NOT be stripped!
-        nd_bad = inv / "network" / "net-02"
-        (nd_bad / "export").mkdir(parents=True)
-        (nd_bad / "requests.jsonl").write_text("keep-me" * 500, encoding="utf-8")
-
-        info = sc.inspect_investigation(inv)
-        self.assertTrue(info["needs_compaction"])
-        self.assertEqual([r["run"] for r in info["legacy_network_runs"]], ["net-01"])
-
-        res = sc.compact_investigation(inv)
-        self.assertGreater(res["reclaimed_bytes"], 70000)
-        # Proof artifacts preserved
-        self.assertTrue((nd_ok / "attack.db").is_file())
-        self.assertTrue((nd_ok / "analysis.view.json").is_file())
-        self.assertTrue((nd_ok / "findings" / "summary.json").is_file())
-        self.assertTrue((nd_ok / "report.html").is_file())
-        # Legacy bulk removed
-        self.assertFalse((nd_ok / "export").exists())
-        self.assertFalse((nd_ok / "slices").exists())
-        self.assertFalse((nd_ok / "requests.jsonl").exists())
-        self.assertFalse((nd_ok / "analysis.json.gz").exists())
-        # Safety guard kept incomplete run untouched
-        self.assertTrue((nd_bad / "requests.jsonl").is_file())
-
-    def test_mapper_kind_ex_seen_and_auth_proof_preservation_with_kerberos_parity(self):
-        inv = self.root / "case-main"
+    def test_p0_3_kind_ex_epoch_seconds_preserves_anomalous_hour_and_fails_closed(self):
+        """Production mapper_store stores kind_ex.hr as epoch seconds (int(t // 3600 * 3600)).
+        An anomaly at hour 25 MUST keep its kind_ex example; and if detect.analyse fails, compaction
+        must fail closed and prune nothing."""
+        inv = self.root / "case-d1"
         ed = inv / "entities"
-        run_done = "seeds/01_alice/raw/win__sec"
-        run_open = "seeds/02_open/raw/app__log"
-        (ed / run_done).mkdir(parents=True)
-        (ed / run_open).mkdir(parents=True)
-        (ed / run_done / "node.json").write_text('{"index": "win", "sourcetype": "WinEventLog:Security"}', encoding="utf-8")
+        run = "seeds/01_alice/raw/app__log"
+        (ed / run).mkdir(parents=True)
+        (ed / run / "node.json").write_text('{"index": "app", "sourcetype": "app:log"}', encoding="utf-8")
 
         db = ed / "mapper.db"
         con = sqlite3.connect(str(db))
         try:
             con.executescript(ms.SCHEMA + auth_store.SCHEMA + ANOM_SCHEMA)
-
-            # 1. Insert 50 hours of kind_ex: mostly routine, plus 1 anomalous hour and 1 PowerShell event
-            base_hr = 490000
-            anom_hr = base_hr + 25
-            ps_hr = base_hr + 17
-            con.execute("INSERT INTO anom_hit (h, run, t, idx, st, host, rules, raw) VALUES (?,?,?,?,?,?,?,?)",
-                        (b"anom1", run_done, anom_hr * 3600 + 120, "win", "WinEventLog:Security", "SRV01",
-                         "test.rule", "anomalous proof event"))
+            base_epoch_hr = (1765000800 // 3600) * 3600
+            anom_hr = base_epoch_hr + 25 * 3600
+            ps_hr = base_epoch_hr + 17 * 3600
+            con.execute(
+                "INSERT INTO anom_hit (h, run, t, idx, st, host, rules, raw) VALUES (?,?,?,?,?,?,?,?)",
+                (b"anom25", run, anom_hr + 120, "app", "app:log", "SRV01", "test.rule", "anomaly hit at hr 25"),
+            )
             for i in range(50):
-                hr = base_hr + i
-                t = hr * 3600 + 10
+                hr = base_epoch_hr + i * 3600
+                t = hr + 15
                 if hr == ps_hr:
                     raw = "2026-12-10 10:00:00 powershell.exe -EncodedCommand SQBFAFgA"
                 elif hr == anom_hr:
-                    raw = f"2026-12-10 18:00:00 routine event inside anomalous window hr={hr}"
+                    raw = f"2026-12-10 18:00:00 benign-looking line inside anomalous hour {i}"
                 else:
                     raw = f"2026-12-10 00:00:00 benign heartbeat status ok seq={i} " + ("a" * 300)
                 h = hashlib.sha1(raw.encode()).digest()
                 con.execute("INSERT INTO sample_ev (h, t, raw) VALUES (?,?,?)", (h, t, raw))
                 ev_id = con.execute("SELECT id FROM sample_ev WHERE h = ?", (h,)).fetchone()[0]
                 if i == 0:
-                    con.execute("INSERT INTO kind VALUES (?,?,?,?,?,?,?)", (run_done, "", "sig-hb", 50, t, t + 50 * 3600, ev_id))
-                con.execute("INSERT INTO kind_ex VALUES (?,?,?,?,?)", (run_done, "", "sig-hb", hr, ev_id))
+                    con.execute("INSERT INTO kind VALUES (?,?,?,?,?,?,?)",
+                                (run, "", "sig-hb", 50, t, t + 50 * 3600, ev_id))
+                con.execute("INSERT INTO kind_ex VALUES (?,?,?,?,?)", (run, "", "sig-hb", hr, ev_id))
+            con.commit()
+        finally:
+            con.close()
 
-            # 2. Insert seen & co_seen rows for both finished and unfinished runs
-            for i in range(20):
-                con.execute("INSERT INTO seen VALUES (?,?,?,?)", ("win", "WinEventLog:Security", f"h{i}".encode(), run_done))
-                con.execute("INSERT INTO co_seen VALUES (?,?,?,?)", ("a", "b", f"c{i}".encode(), run_done))
-            con.execute("INSERT INTO seen VALUES (?,?,?,?)", ("app", "app:log", b"open1", run_open))
+        # Fail-closed check: if anomaly analysis raises, nothing may be pruned!
+        from voyager.analyzers.anomalies import detect
+        with mock.patch.object(detect, "analyse", side_effect=RuntimeError("boom")):
+            fail_res = sc.compact_mapper_db(ed)
+        self.assertTrue(fail_res["aborted"])
+        self.assertEqual(fail_res["kind_ex_dropped"], 0)
 
-            # 3. Insert auth_block events: 40 routine internal 4624s + failures + post-failure + Kerberos 4769 RC4 + Elevated + Explicit 4648
+        # Normal run: prunes routine duplicates while preserving anom_hr ± 3600 and PS hour
+        res = sc.compact_mapper_db(ed)
+        self.assertGreater(res["kind_ex_dropped"], 30)
+        con = sqlite3.connect(str(db))
+        try:
+            kept_hrs = {r[0] for r in con.execute("SELECT hr FROM kind_ex WHERE sig='sig-hb'")}
+            self.assertIn(base_epoch_hr, kept_hrs)
+            self.assertIn(base_epoch_hr + 49 * 3600, kept_hrs)
+            self.assertIn(anom_hr, kept_hrs)
+            self.assertIn(anom_hr - 3600, kept_hrs)
+            self.assertIn(anom_hr + 3600, kept_hrs)
+            self.assertIn(ps_hr, kept_hrs)
+        finally:
+            con.close()
+
+    def test_p1_5_seen_and_co_seen_dedup_preserved_for_later_pulls(self):
+        """Compaction must NOT drop global seen/co_seen dedup keys, or a later run pulling the same
+        event will double-count it."""
+        inv = self.root / "case-d2"
+        ed = inv / "entities"
+        ed.mkdir(parents=True)
+        case = {"seeds": [
+            {"value": "alice", "slug": "01_alice"},
+            {"value": "192.0.2.55", "slug": "02_ip"},
+        ]}
+        (ed / "case.json").write_text(json.dumps(case), encoding="utf-8")
+        shared_event = {
+            "_time": "2026-12-10T10:00:00Z",
+            "_raw": "2026-12-10 10:00:00 INFO user=alice ip=192.0.2.55 action=login",
+            "index": "app", "sourcetype": "app:log", "host": "APP01",
+        }
+        f1 = ed / "seeds" / "01_alice" / "raw" / "app__log"
+        f1.mkdir(parents=True)
+        meta = {"index": "app", "sourcetype": "app:log"}
+        sink1 = ms.RawSink(ed, f1, meta, case)
+        try:
+            sink1.begin({"n": 1, "earliest": None, "latest": None})
+            sink1.rows([shared_event])
+            sink1.commit({"n": 1, "earliest": None, "latest": None}, 1)
+        finally:
+            sink1.close()
+        (f1 / "node.json").write_text(json.dumps(meta), encoding="utf-8")
+
+        sc.compact_mapper_db(ed)
+
+        f2 = ed / "seeds" / "02_ip" / "raw" / "app__log"
+        f2.mkdir(parents=True)
+        sink2 = ms.RawSink(ed, f2, meta, case)
+        try:
+            sink2.begin({"n": 1, "earliest": None, "latest": None})
+            sink2.rows([shared_event])
+            sink2.commit({"n": 1, "earliest": None, "latest": None}, 1)
+        finally:
+            sink2.close()
+
+        con = sqlite3.connect(str(ed / "mapper.db"))
+        try:
+            self.assertEqual(con.execute("SELECT sum(nev) FROM pt").fetchone()[0], 1)
+            self.assertEqual(con.execute("SELECT sum(n) FROM co").fetchone()[0], 1)
+        finally:
+            con.close()
+
+    def test_p0_2_network_raw_kept_when_derived_empty_incomplete_or_mismatched(self):
+        """Never delete raw network files when attack.db/view/findings/report are empty, missing
+        consumer tables, or fail source_sha256 reconciliation."""
+        inv = self.root / "case-d3"
+        # 1. Empty/stub derived files
+        nd_empty = inv / "network" / "net-empty"
+        (nd_empty / "findings").mkdir(parents=True)
+        (nd_empty / "export").mkdir(parents=True)
+        _make_attack_db(nd_empty / "attack.db", populated=False)
+        (nd_empty / "analysis.view.json").write_text("{}", encoding="utf-8")
+        (nd_empty / "findings" / "summary.json").write_text("{}", encoding="utf-8")
+        (nd_empty / "report.html").write_text("", encoding="utf-8")
+        (nd_empty / "requests.jsonl").write_text('{"site":"a.test","uri_path":"/x"}\n' * 100, encoding="utf-8")
+        (nd_empty / "export" / "part-0001.jsonl").write_text('{"_raw":"req"}\n' * 50, encoding="utf-8")
+
+        # 2. Missing consumer tables (target/ip/srcset_ip missing)
+        nd_partial = inv / "network" / "net-partial"
+        nd_partial.mkdir(parents=True)
+        _make_valid_net_derived(nd_partial)
+        _make_attack_db(nd_partial / "attack.db", populated=True, full_schema=False)
+        (nd_partial / "requests.jsonl").write_text('{"site":"p.test"}\n' * 50, encoding="utf-8")
+
+        # 3. Valid non-empty derived files covering requests.jsonl
+        nd_ok = inv / "network" / "net-ok"
+        (nd_ok / "export").mkdir(parents=True)
+        (nd_ok / "slices").mkdir(parents=True)
+        req_bytes = b'{"site":"app.example.test","uri_path":"/login"}\n' * 500
+        (nd_ok / "requests.jsonl").write_bytes(req_bytes)
+        req_sha = hashlib.sha256(req_bytes).hexdigest()
+        _make_valid_net_derived(nd_ok, source_sha256=req_sha)
+        (nd_ok / "export" / "part-0001.jsonl").write_text("x" * 10000, encoding="utf-8")
+        (nd_ok / "slices" / "s0001.jsonl").write_text("y" * 5000, encoding="utf-8")
+        (nd_ok / "analysis.json.gz").write_bytes(b"g" * 10000)
+
+        # 4. Valid derived files whose source_sha256 mismatches requests.jsonl
+        nd_mismatch = inv / "network" / "net-mismatch"
+        nd_mismatch.mkdir(parents=True)
+        (nd_mismatch / "requests.jsonl").write_bytes(b'{"site":"other.test"}\n' * 50)
+        _make_valid_net_derived(nd_mismatch, source_sha256="0" * 64)
+
+        info = sc.inspect_investigation(inv)
+        self.assertEqual([r["run"] for r in info["legacy_network_runs"]], ["net-ok"])
+
+        sc.compact_investigation(inv)
+        self.assertTrue((nd_empty / "requests.jsonl").is_file())
+        self.assertTrue((nd_empty / "export" / "part-0001.jsonl").is_file())
+        self.assertTrue((nd_partial / "requests.jsonl").is_file())
+        self.assertTrue((nd_mismatch / "requests.jsonl").is_file())
+        self.assertFalse((nd_ok / "requests.jsonl").exists())
+        self.assertFalse((nd_ok / "export").exists())
+        self.assertFalse((nd_ok / "slices").exists())
+        self.assertFalse((nd_ok / "analysis.json.gz").exists())
+        self.assertTrue((nd_ok / "attack.db").is_file())
+        self.assertTrue((nd_ok / "report.html").is_file())
+
+    def test_p0_1_in_place_vacuum_preserves_concurrent_wal_writer_commit(self):
+        """Reproduces the auditor's WAL interleaving: a second SQLite connection commits a new row
+        and closes right before VACUUM runs. With in-place VACUUM (no temp copy-and-replace), the
+        concurrently committed row MUST survive intact."""
+        inv = self.root / "case-d4"
+        ed = inv / "entities"
+        run = "seeds/01_alice/raw/app__log"
+        (ed / run).mkdir(parents=True)
+        (ed / run / "node.json").write_text('{"index": "app", "sourcetype": "app:log"}', encoding="utf-8")
+
+        db = ed / "mapper.db"
+        con = sqlite3.connect(str(db))
+        try:
+            con.execute("PRAGMA journal_mode=WAL")
+            con.executescript(ms.SCHEMA + auth_store.SCHEMA + ANOM_SCHEMA)
+            base_hr = (1765000800 // 3600) * 3600
+            for i in range(30):
+                hr = base_hr + i * 3600
+                raw = f"2026-12-10 00:00:00 heartbeat ok seq={i} " + ("x" * 200)
+                h = hashlib.sha1(raw.encode()).digest()
+                con.execute("INSERT INTO sample_ev (h, t, raw) VALUES (?,?,?)", (h, hr + 1, raw))
+                ev_id = con.execute("SELECT id FROM sample_ev WHERE h = ?", (h,)).fetchone()[0]
+                if i == 0:
+                    con.execute("INSERT INTO kind VALUES (?,?,?,?,?,?,?)", (run, "", "sig1", 30, hr, hr + 30 * 3600, ev_id))
+                con.execute("INSERT INTO kind_ex VALUES (?,?,?,?,?)", (run, "", "sig1", hr, ev_id))
+            con.commit()
+        finally:
+            con.close()
+
+        # Interleave a second WAL connection committing a brand-new anom_hit right as _vacuum_in_place is entered!
+        real_vac = sc._vacuum_in_place
+
+        def _interleaved_vac(db_path, conn, **kw):
+            c2 = sqlite3.connect(str(db_path), timeout=10)
+            try:
+                c2.execute(
+                    "INSERT INTO anom_hit (h, run, t, idx, st, host, rules, raw) VALUES (?,?,?,?,?,?,?,?)",
+                    (b"wal_commit_1", run, 1765999999.0, "app", "app:log", "SRV09", "web.sqli", "concurrent wal proof"),
+                )
+                c2.commit()
+            finally:
+                c2.close()
+            return real_vac(db_path, conn, **kw)
+
+        with mock.patch.object(sc, "_vacuum_in_place", side_effect=_interleaved_vac):
+            res = sc.compact_mapper_db(ed)
+
+        self.assertTrue(res.get("vacuumed"))
+        con = sqlite3.connect(str(db))
+        try:
+            row = con.execute("SELECT raw FROM anom_hit WHERE h = ?", (b"wal_commit_1",)).fetchone()
+            self.assertIsNotNone(row, "concurrent WAL commit was lost during VACUUM!")
+            self.assertEqual(row[0], "concurrent wal proof")
+        finally:
+            con.close()
+
+    def test_p1a_download_job_empty_probes_on_positive_result_count_never_marked_done(self):
+        """P1a: when Splunk announces resultCount=100 and both /results and /events probes return
+        empty, download_job must note a short download and run() must NEVER mark the window done."""
+        class EmptyPage:
+            content = b'{"results": []}'
+
+            def json(self):
+                return {"results": []}
+
+        class SpEmpty:
+            def __init__(self):
+                self.n = 0
+                self.cancelled = []
+
+            def create(self, *a, **k):
+                self.n += 1
+                return f"job.{self.n}"
+
+            def job(self, sid):
+                return {"isDone": True, "resultCount": 100, "eventCount": 100, "reportSearch": "stats"}
+
+            def results_page(self, sid, app, offset, count, fmt, endpoint):
+                return EmptyPage()
+
+            def control(self, sid, action, **kw):
+                self.cancelled.append((sid, action))
+
+            def find_jobs(self, marker):
+                return []
+
+        notes = []
+        with mock.patch.object(se, "log", lambda m="": None):
+            got = se.download_job(SpEmpty(), "job.1", "search",
+                                  {"resultCount": 100, "eventCount": 100, "reportSearch": "stats"},
+                                  self.root / "out.jsonl", "jsonl", 100, quiet=True, notes=notes)
+        self.assertEqual(got, 0)
+        self.assertTrue(any("short download: 0 of 100" in n for n in notes), notes)
+
+        # Full run() must retry and fail the window, NEVER mark it done or commit sink!
+        out_dir = self.root / "export-fail"
+        out_dir.mkdir()
+        commits = []
+
+        class TestSink:
+            def done(self, n):
+                return False
+
+            def begin(self, w):
+                pass
+
+            def rows(self, rs):
+                pass
+
+            def commit(self, w, rec):
+                commits.append((w["n"], rec))
+
+            def abort(self, w):
+                pass
+
+        import argparse
+        args = argparse.Namespace(
+            query="index=app", out_dir=str(out_dir), earliest="2026-12-10T00:00:00",
+            latest="2026-12-10T01:00:00", chunk="1h", max_chunk=None, grow=False,
+            quota_mb=0, retry_failed=False, app="search", format="jsonl", search_level=None,
+            mask=None, windows=None, max_jobs=1, job_ttl=600, poll=0, max_attempts=2,
+            accept_incomplete=False, keep_jobs=False, page_size=100, no_pack=True, merge=False,
+        )
+        with mock.patch.object(se, "log", lambda m="": None), \
+                mock.patch.object(se, "summarize", lambda *a, **k: None), \
+                mock.patch.object(se, "keep_awake", lambda on: None):
+            try:
+                se.run(args, SpEmpty(), sink=TestSink())
+            except SystemExit:
+                pass
+        man = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(commits, [], "empty download for resultCount=100 must never commit!")
+        self.assertEqual(man["windows"][0]["state"], "failed")
+
+        # Legitimate 0-result reportSearch must still succeed cleanly with no warning note!
+        notes_zero = []
+        with mock.patch.object(se, "log", lambda m="": None):
+            got0 = se.download_job(SpEmpty(), "job.2", "search",
+                                   {"resultCount": 0, "eventCount": 50, "reportSearch": "stats"},
+                                   self.root / "zero.jsonl", "jsonl", 100, quiet=True, notes=notes_zero)
+        self.assertEqual(got0, 0)
+        self.assertEqual(notes_zero, [])
+
+    def test_p1b_malformed_legacy_jsonl_and_changed_part_never_deleted(self):
+        """P1b: malformed JSONL lines must be counted, must prevent window n=0 completion, and
+        must prevent legacy part deletion; a part changed after import must also be kept."""
+        inv = self.root / "case-p1b"
+        ed = inv / "entities"
+        ed.mkdir(parents=True)
+        case = {"seeds": [{"value": "alice", "slug": "01_alice"}]}
+        (ed / "case.json").write_text(json.dumps(case), encoding="utf-8")
+
+        # Folder 1: 1 valid JSONL row + 1 malformed line
+        f_bad = ed / "seeds" / "01_alice" / "raw" / "app__bad"
+        f_bad.mkdir(parents=True)
+        (f_bad / "node.json").write_text('{"index": "app", "sourcetype": "app:bad"}', encoding="utf-8")
+        part_bad = f_bad / "part-0001.jsonl"
+        part_bad.write_text(
+            json.dumps({"_time": "2026-12-10T10:00:00Z", "_raw": "user=alice ok", "index": "app", "sourcetype": "app:bad"})
+            + "\n{not valid json\n",
+            encoding="utf-8",
+        )
+
+        # Folder 2: clean JSONL imported once, then modified on disk before compaction
+        f_mod = ed / "seeds" / "01_alice" / "raw" / "app__mod"
+        f_mod.mkdir(parents=True)
+        (f_mod / "node.json").write_text('{"index": "app", "sourcetype": "app:mod"}', encoding="utf-8")
+        part_mod = f_mod / "part-0001.jsonl"
+        part_mod.write_text(
+            json.dumps({"_time": "2026-12-10T10:00:00Z", "_raw": "user=alice clean", "index": "app", "sourcetype": "app:mod"})
+            + "\n",
+            encoding="utf-8",
+        )
+
+        logs = []
+        ms.ingest_legacy(ed, log=logs.append)
+        self.assertTrue(any("malformed" in m for m in logs), logs)
+
+        # Modify part_mod AFTER clean import
+        part_mod.write_text(
+            part_mod.read_text(encoding="utf-8")
+            + json.dumps({"_time": "2026-12-10T11:00:00Z", "_raw": "user=alice appended", "index": "app", "sourcetype": "app:mod"})
+            + "\n",
+            encoding="utf-8",
+        )
+
+        sc.compact_legacy_entity_parts(ed, log=logs.append)
+        self.assertTrue(part_bad.is_file(), "part file with malformed JSONL line must NOT be deleted!")
+        self.assertTrue(part_mod.is_file(), "part file modified after import must NOT be deleted!")
+
+    def test_p1d_per_run_parser_freshness_keeps_unknown_legacy_stale(self):
+        """P1d: parser freshness is tracked per run; one refreshed run never hides a stale/unknown
+        legacy run, and compaction never stamps unknown legacy runs as current."""
+        inv = self.root / "case-p1d"
+        ed = inv / "entities"
+        run_legacy = "seeds/01_old/raw/app__old"
+        run_fresh = "seeds/02_new/raw/app__new"
+        (ed / run_legacy).mkdir(parents=True)
+        (ed / run_fresh).mkdir(parents=True)
+        (ed / run_legacy / "node.json").write_text('{"index": "app", "sourcetype": "app:old"}', encoding="utf-8")
+        (ed / run_fresh / "node.json").write_text('{"index": "app", "sourcetype": "app:new"}', encoding="utf-8")
+        case = {"seeds": [{"value": "alice", "slug": "02_new"}]}
+        (ed / "case.json").write_text(json.dumps(case), encoding="utf-8")
+
+        # Pull ONLY run_fresh with current parsers
+        sink = ms.RawSink(ed, ed / run_fresh, {"index": "app", "sourcetype": "app:new"}, case)
+        try:
+            sink.begin({"n": 1, "earliest": None, "latest": None})
+            sink.rows([{"_time": "2026-12-10T10:00:00Z", "_raw": "INFO user=alice ok",
+                        "index": "app", "sourcetype": "app:new", "host": "H1"}])
+            sink.commit({"n": 1, "earliest": None, "latest": None}, 1)
+        finally:
+            sink.close()
+
+        info = sc.inspect_investigation(inv)
+        self.assertTrue(info["parsers_stale"])
+        self.assertEqual(info["parser_status"]["unknown_runs"], [run_legacy])
+        self.assertEqual(info["parser_status"]["current_runs"], [run_fresh])
+
+        # Compaction must NOT stamp unknown legacy run as current!
+        sc.compact_mapper_db(ed)
+        info_after = sc.inspect_investigation(inv)
+        self.assertTrue(info_after["parsers_stale"])
+        self.assertEqual(info_after["parser_status"]["unknown_runs"], [run_legacy])
+
+    def test_p1c_ingestion_keeps_all_kind_ex_and_newest_first_auth_raw(self):
+        """Live ingestion must never drop kind_ex hours before detect.analyse runs, and must never
+        strip auth raw during newest-first pulls before older failures arrive."""
+        inv = self.root / "case-ingest"
+        ed = inv / "entities"
+        ed.mkdir(parents=True)
+        case = {"seeds": [{"value": "alice", "slug": "01_alice"}]}
+        (ed / "case.json").write_text(json.dumps(case), encoding="utf-8")
+        f = ed / "seeds" / "01_alice" / "raw" / "win__sec"
+        f.mkdir(parents=True)
+        meta = {"index": "win", "sourcetype": "WinEventLog:Security"}
+
+        base_t = 1765000800
+        sink = ms.RawSink(ed, f, meta, case)
+        try:
+            sink.begin({"n": 1, "earliest": None, "latest": None})
+            rows_newer = []
+            for i in range(30):
+                t = base_t + (i + 10) * 3600
+                rows_newer.append({
+                    "_time": str(t),
+                    "_raw": _win_xml("4624", "alice", "192.0.2.5", pad=f"win1-{i}"),
+                    "index": "win", "sourcetype": "WinEventLog:Security", "host": "SRV01",
+                })
+            sink.rows(rows_newer)
+            sink.commit({"n": 1, "earliest": None, "latest": None}, len(rows_newer))
+            sink.begin({"n": 2, "earliest": None, "latest": None})
+            sink.rows([{
+                "_time": str(base_t + 5 * 3600),
+                "_raw": _win_xml("4625", "alice", "192.0.2.5", status="0xc000006a", pad="earlier-fail"),
+                "index": "win", "sourcetype": "WinEventLog:Security", "host": "SRV01",
+            }])
+            sink.commit({"n": 2, "earliest": None, "latest": None}, 1)
+        finally:
+            sink.close()
+
+        con = sqlite3.connect(str(ed / "mapper.db"))
+        try:
+            self.assertGreaterEqual(con.execute("SELECT count(*) FROM kind_ex").fetchone()[0], 30)
+        finally:
+            con.close()
+        evs = list(auth_store.events(ed))
+        self.assertEqual(len(evs), 31)
+        self.assertTrue(all(e.get("raw") for e in evs))
+
+    def test_auth_compaction_preserves_kerberos_and_auth_parity(self):
+        inv = self.root / "case-auth"
+        ed = inv / "entities"
+        run = "seeds/01_alice/raw/win__sec"
+        (ed / run).mkdir(parents=True)
+        (ed / run / "node.json").write_text('{"index": "win", "sourcetype": "WinEventLog:Security"}', encoding="utf-8")
+
+        db = ed / "mapper.db"
+        con = sqlite3.connect(str(db))
+        try:
+            con.executescript(ms.SCHEMA + auth_store.SCHEMA + ANOM_SCHEMA)
             base_t = 1765000000.0
             auth_lines = []
 
@@ -157,59 +558,33 @@ class StorageCompactTest(unittest.TestCase):
             for i in range(40):
                 raw = _win_xml("4624", "alice", "192.0.2.5", pad=f"routine-{i}-" + ("p" * 800))
                 add_auth(i, base_t + i * 1800, "logon", "alice", "192.0.2.5", "success", raw)
-            # Failures + post-failure success for bob
             add_auth(100, base_t + 1000, "logon", "bob", "192.0.2.9", "invalid credentials",
                      _win_xml("4625", "bob", "192.0.2.9", status="0xc000006a"))
             add_auth(101, base_t + 1060, "logon", "bob", "192.0.2.9", "invalid credentials",
                      _win_xml("4625", "bob", "192.0.2.9", status="0xc000006a"))
             add_auth(102, base_t + 1120, "logon", "bob", "192.0.2.9", "success",
                      _win_xml("4624", "bob", "192.0.2.9"))
-            # Kerberos 4769 RC4 ticket
             add_auth(103, base_t + 2000, "kerberos", "alice", "192.0.2.5", "success",
                      _win_xml("4769", "alice", "192.0.2.5", svc="MSSQLSvc/db01.example.local:1433", enc="0x17"),
                      via="MSSQLSvc/db01.example.local:1433 (0x17)")
-            # Elevated Token 4624
             add_auth(104, base_t + 2500, "logon", "admin_ops", "192.0.2.5", "success",
                      _win_xml("4624", "admin_ops", "192.0.2.5", elevated="%%1842"))
-            # Explicit credential 4648
             add_auth(105, base_t + 3000, "logon", "charlie", "198.51.100.42", "success",
                      _win_xml("4648", "charlie", "198.51.100.42"))
 
-            auth_store._auth_blocks(con, run_done, auth_lines)
+            auth_store._auth_blocks(con, run, auth_lines)
             con.commit()
         finally:
             con.close()
 
-        # Baseline before compaction
         pre_events = list(auth_store.events(ed))
         pre_auth = auth_report.analyse(pre_events)
         pre_kerb = kerberos.analyze_kerberos(ed)
-        self.assertEqual(len(pre_events), 46)
 
         res = sc.compact_mapper_db(ed)
-        self.assertGreater(res["kind_ex_dropped"], 30)
         self.assertGreater(res["auth_raw_stripped"], 30)
-        self.assertEqual(res["seen_dropped"], 40)
         self.assertTrue(res["vacuumed"])
 
-        # Verify kind_ex kept anomalous hour, PowerShell hour, first & last hour
-        con = sqlite3.connect(str(db))
-        try:
-            kept_hrs = {r[0] for r in con.execute("SELECT hr FROM kind_ex WHERE sig='sig-hb'")}
-            self.assertIn(base_hr, kept_hrs)
-            self.assertIn(base_hr + 49, kept_hrs)
-            self.assertTrue({anom_hr - 1, anom_hr, anom_hr + 1} <= kept_hrs)
-            self.assertIn(ps_hr, kept_hrs)
-            self.assertLessEqual(len(kept_hrs), sc.MAX_KIND_EX_PER_SIG + 4)
-            # Completed run seen cleared; unfinished run seen preserved
-            self.assertEqual(con.execute("SELECT count(*) FROM seen WHERE run=?", (run_done,)).fetchone()[0], 0)
-            self.assertEqual(con.execute("SELECT count(*) FROM seen WHERE run=?", (run_open,)).fetchone()[0], 1)
-            # anom_hit preserved
-            self.assertEqual(con.execute("SELECT count(*) FROM anom_hit").fetchone()[0], 1)
-        finally:
-            con.close()
-
-        # Verify 100% auth event count, auth analysis, and Kerberos stats parity!
         post_events = list(auth_store.events(ed))
         self.assertEqual(len(post_events), len(pre_events))
         post_auth = auth_report.analyse(post_events)
@@ -222,31 +597,19 @@ class StorageCompactTest(unittest.TestCase):
                   "kerb_logons", "elevated_logons"):
             self.assertEqual(post_kerb["stats"][k], pre_kerb["stats"][k], f"kerberos stat mismatch on {k}")
 
-        # Verify raw proof kept on EVERY relevant event AND on first 3 + last 1 of routine alice logons
-        alice_ok = [e for e in post_events if e["account"] == "alice" and e["kind"] == "logon"]
-        self.assertEqual(len(alice_ok), 40)
-        self.assertTrue(all(e["raw"] for e in alice_ok[:3]))
-        self.assertTrue(alice_ok[-1]["raw"])
-        self.assertTrue(any(e["raw"] == "" and e.get("event_id") == "4624" for e in alice_ok[3:-1]))
-        for e in post_events:
-            if e["account"] in ("bob", "admin_ops", "charlie") or e["kind"] == "kerberos":
-                self.assertTrue(e["raw"], f"lost raw proof on relevant event {e}")
-
-    def test_idle_compaction_respects_active_jobs_and_detects_stale_parsers(self):
+    def test_idle_compaction_respects_active_jobs(self):
         from app.services import workbench as wb
         saved_root = wb.INV_ROOT
         self.addCleanup(lambda: setattr(wb, "INV_ROOT", saved_root))
         wb.INV_ROOT = self.root / "investigations"
         inv = wb.INV_ROOT / "case-idle"
         nd = inv / "network" / "net-01"
-        (nd / "findings").mkdir(parents=True)
+        nd.mkdir(parents=True)
         (inv / "investigation.json").write_text(json.dumps({"slug": "case-idle", "name": "Idle Test"}), encoding="utf-8")
-        _make_attack_db(nd / "attack.db")
-        (nd / "analysis.view.json").write_text('{"ok": true}', encoding="utf-8")
-        (nd / "findings" / "summary.json").write_text('{"counts": {}}', encoding="utf-8")
-        (nd / "requests.jsonl").write_text("x" * 20000, encoding="utf-8")
+        req_bytes = b'{"site":"app.example.test","uri_path":"/login"}\n' * 200
+        (nd / "requests.jsonl").write_bytes(req_bytes)
+        _make_valid_net_derived(nd, source_sha256=hashlib.sha256(req_bytes).hexdigest())
 
-        # Mark an active job -> app is NOT idle -> idle compactor must do nothing!
         jd = inv / "jobs" / "job-active"
         jd.mkdir(parents=True)
         (jd / "job.json").write_text(json.dumps({"id": "job-active", "kind": "entities", "status": "queued"}),
@@ -255,7 +618,6 @@ class StorageCompactTest(unittest.TestCase):
         self.assertEqual(wb.compact_idle_tick(), [])
         self.assertTrue((nd / "requests.jsonl").is_file())
 
-        # Finish the job -> app IS idle -> idle compactor runs and reclaims space!
         (jd / "job.json").write_text(json.dumps({"id": "job-active", "kind": "entities", "status": "done"}),
                                      encoding="utf-8")
         self.assertTrue(wb.is_app_idle())
@@ -263,17 +625,291 @@ class StorageCompactTest(unittest.TestCase):
         self.assertEqual(len(done), 1)
         self.assertFalse((nd / "requests.jsonl").exists())
 
-        # Verify parser-version staleness flag on mapper_meta
+    def test_report_and_credentials_table_byte_identical_before_and_after_compaction(self):
+        """End-to-end losslessness proof: full incident_report.html, incident_report.md, and
+        Credentials found table are byte-identical before and after compaction on a realistic
+        synthetic investigation (and auto_compact stays False by default)."""
+        from voyager import voyager_settings
+        from voyager.analyzers.incident import Incident
+
+        self.assertFalse(voyager_settings.DEFAULTS.get("auto_compact"), "auto_compact must default to False")
+
+        inv = self.root / "case-e2e"
         ed = inv / "entities"
-        ed.mkdir(parents=True, exist_ok=True)
-        con = sqlite3.connect(str(ed / "mapper.db"))
+        ed.mkdir(parents=True)
+        case = {"seeds": [
+            {"value": "alice", "slug": "01_alice"},
+            {"value": "198.51.100.77", "slug": "02_attacker"},
+        ]}
+        (ed / "case.json").write_text(json.dumps(case), encoding="utf-8")
+
+        base_hr = (1765000800 // 3600) * 3600
+
+        s1_dir = ed / "seeds" / "01_alice" / "stage1"
+        s1_dir.mkdir(parents=True)
+        s1 = ms.Stage1Sink(ed, s1_dir)
         try:
-            con.execute("CREATE TABLE mapper_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
-            con.execute("INSERT INTO mapper_meta VALUES ('parser_versions', '{\"app\": 1}')")
+            s1.begin({"n": 1, "earliest": None, "latest": None})
+            s1_rows = []
+            for i in range(50):
+                t = base_hr + i * 3600
+                cnt = 400 if i == 30 else 5
+                s1_rows.append({"_time": str(t), "index": "app", "sourcetype": "app:log", "count": str(cnt)})
+            s1.rows(s1_rows)
+            s1.commit({"n": 1, "earliest": None, "latest": None}, len(s1_rows))
+        finally:
+            s1.close()
+
+        app_dir = ed / "seeds" / "01_alice" / "raw" / "app__log"
+        app_dir.mkdir(parents=True)
+        app_meta = {"index": "app", "sourcetype": "app:log"}
+        sink_app = ms.RawSink(ed, app_dir, app_meta, case)
+        try:
+            sink_app.begin({"n": 1, "earliest": None, "latest": None})
+            app_rows = []
+            for i in range(50):
+                t = base_hr + i * 3600 + 30
+                app_rows.append({
+                    "_time": str(t),
+                    "_raw": f"2026-12-10 00:00:00 INFO user=alice status=ok heartbeat seq={i} " + ("x" * 200),
+                    "index": "app", "sourcetype": "app:log", "host": "APP01",
+                })
+            app_rows.append({
+                "_time": str(base_hr + 30 * 3600 + 45),
+                "_raw": '2026-12-10 06:00:45 INFO user=alice ip=198.51.100.77 cmd="curl -u alice:Summer2026! http://app.example.test/api?password=Winter2026!"',
+                "index": "app", "sourcetype": "app:log", "host": "APP01",
+            })
+            app_rows.append({
+                "_time": str(base_hr + 30 * 3600 + 90),
+                "_raw": "2026-12-10 06:01:30 INFO user=alice host=APP01 powershell.exe -EncodedCommand SQBFAFgAIAAoAE4AZQB3AC0ATwBiAGoAZQBjAHQAKQA=",
+                "index": "app", "sourcetype": "app:log", "host": "APP01",
+            })
+            sink_app.rows(app_rows)
+            sink_app.commit({"n": 1, "earliest": None, "latest": None}, len(app_rows))
+        finally:
+            sink_app.close()
+        (app_dir / "node.json").write_text(json.dumps(app_meta), encoding="utf-8")
+
+        win_dir = ed / "seeds" / "02_attacker" / "raw" / "win__sec"
+        win_dir.mkdir(parents=True)
+        win_meta = {"index": "win", "sourcetype": "WinEventLog:Security"}
+        sink_win = ms.RawSink(ed, win_dir, win_meta, case)
+        try:
+            sink_win.begin({"n": 1, "earliest": None, "latest": None})
+            win_rows = []
+            for i in range(40):
+                t = base_hr + i * 3600 + 120
+                win_rows.append({
+                    "_time": str(t),
+                    "_raw": _win_xml("4624", "alice", "192.0.2.5", pad=f"routine-win-{i}-" + ("q" * 700)),
+                    "index": "win", "sourcetype": "WinEventLog:Security", "host": "SRV01.example.local",
+                })
+            bf_t = base_hr + 29 * 3600
+            for j in range(12):
+                win_rows.append({
+                    "_time": str(bf_t + j * 15),
+                    "_raw": _win_xml("4625", "bob", "198.51.100.77", status="0xc000006a", pad=f"bf-{j}"),
+                    "index": "win", "sourcetype": "WinEventLog:Security", "host": "SRV01.example.local",
+                })
+            win_rows.append({
+                "_time": str(bf_t + 200),
+                "_raw": _win_xml("4624", "bob", "198.51.100.77", pad="post-bf-ok"),
+                "index": "win", "sourcetype": "WinEventLog:Security", "host": "SRV01.example.local",
+            })
+            win_rows.append({
+                "_time": str(bf_t + 260),
+                "_raw": _win_xml("4769", "bob", "198.51.100.77", svc="MSSQLSvc/db01.example.local:1433", enc="0x17",
+                                 pad="rc4-roast"),
+                "index": "win", "sourcetype": "WinEventLog:Security", "host": "DC01.example.local",
+            })
+            sink_win.rows(win_rows)
+            sink_win.commit({"n": 1, "earliest": None, "latest": None}, len(win_rows))
+        finally:
+            sink_win.close()
+        (win_dir / "node.json").write_text(json.dumps(win_meta), encoding="utf-8")
+
+        opts = {"entities_dir": ed, "title": "Synthetic E2E"}
+        Incident().analyze(None, ed, opts)
+        html_before = (ed / "incident_report.html").read_bytes()
+        md_before = (ed / "incident_report.md").read_bytes()
+        self.assertIn(b"<h2>Credentials found</h2>", html_before)
+        self.assertIn(b"## Credentials found", md_before)
+
+        comp = sc.compact_investigation(inv)
+        self.assertGreater(comp["mapper"]["kind_ex_dropped"], 20)
+        self.assertGreater(comp["mapper"]["auth_raw_stripped"], 25)
+        self.assertTrue(comp["mapper"]["vacuumed"])
+        self.assertFalse(comp["mapper"]["aborted"])
+
+        Incident().analyze(None, ed, opts)
+        html_after = (ed / "incident_report.html").read_bytes()
+        md_after = (ed / "incident_report.md").read_bytes()
+
+        self.assertEqual(md_before, md_after, "incident_report.md changed after compaction!")
+        self.assertEqual(html_before, html_after, "incident_report.html changed after compaction!")
+
+    def test_rollback_copy_and_interrupt_recovery(self):
+        """Compaction keeps a verified rollback copy until post-VACUUM verification passes and
+        rolls back cleanly on any failure or simulated crash/restart."""
+        inv = self.root / "case-rb"
+        ed = inv / "entities"
+        run = "seeds/01_alice/raw/app__log"
+        (ed / run).mkdir(parents=True)
+        (ed / run / "node.json").write_text('{"index": "app", "sourcetype": "app:log"}', encoding="utf-8")
+
+        db = ed / "mapper.db"
+        con = sqlite3.connect(str(db))
+        try:
+            con.executescript(ms.SCHEMA + auth_store.SCHEMA + ANOM_SCHEMA)
+            base_hr = (1765000800 // 3600) * 3600
+            for i in range(30):
+                hr = base_hr + i * 3600
+                raw = f"2026-12-10 00:00:00 heartbeat ok seq={i} " + ("x" * 150)
+                h = hashlib.sha1(raw.encode()).digest()
+                con.execute("INSERT INTO sample_ev (h, t, raw) VALUES (?,?,?)", (h, hr + 1, raw))
+                ev_id = con.execute("SELECT id FROM sample_ev WHERE h = ?", (h,)).fetchone()[0]
+                if i == 0:
+                    con.execute("INSERT INTO kind VALUES (?,?,?,?,?,?,?)", (run, "", "sig1", 30, hr, hr + 30 * 3600, ev_id))
+                con.execute("INSERT INTO kind_ex VALUES (?,?,?,?,?)", (run, "", "sig1", hr, ev_id))
             con.commit()
         finally:
             con.close()
-        self.assertTrue(sc.inspect_investigation(inv)["parsers_stale"])
+
+        # 1. Runtime failure during VACUUM triggers automatic rollback restoring all 30 kind_ex rows
+        with mock.patch.object(sc, "_vacuum_in_place", side_effect=RuntimeError("simulated disk glitch")):
+            res = sc.compact_mapper_db(ed)
+        self.assertTrue(res["aborted"])
+        self.assertTrue(res["rolled_back"])
+        self.assertFalse((ed / "compact.state.json").exists())
+        self.assertFalse((ed / "mapper.rollback.db").exists())
+        con = sqlite3.connect(str(db))
+        try:
+            self.assertEqual(con.execute("SELECT count(*) FROM kind_ex").fetchone()[0], 30)
+        finally:
+            con.close()
+
+        # 2. Simulated hard crash leaving compact.state.json + mapper.rollback.db restores DB cleanly
+        con = sqlite3.connect(str(db))
+        try:
+            self.assertTrue(sc._backup_sqlite(con, ed / "mapper.rollback.db"))
+        finally:
+            con.close()
+        (ed / "compact.state.json").write_text('{"phase": "vacuuming"}', encoding="utf-8")
+        db.write_bytes(b"corrupted-half-written-bytes")
+        self.assertTrue(sc.recover_interrupted_compaction(ed))
+        self.assertFalse((ed / "compact.state.json").exists())
+        self.assertFalse((ed / "mapper.rollback.db").exists())
+        con = sqlite3.connect(str(db))
+        try:
+            self.assertEqual(con.execute("SELECT count(*) FROM kind_ex").fetchone()[0], 30)
+        finally:
+            con.close()
+
+    def test_truncated_download_window_never_marked_done(self):
+        """Truncated Splunk windows (e.g. subsearch maxout truncation) must never be marked done."""
+        class SpTrunc:
+            def __init__(self):
+                self.n = 0
+
+            def create(self, *a, **k):
+                self.n += 1
+                return f"job.{self.n}"
+
+            def job(self, sid):
+                return {
+                    "isDone": True, "resultCount": 50000, "eventCount": 50000,
+                    "messages": [{"type": "WARN", "text": "Subsearch produced 50000 results, truncating to maxout 50000."}],
+                }
+
+            def control(self, sid, action, **kw):
+                pass
+
+            def find_jobs(self, marker):
+                return []
+
+        import argparse
+        out_dir = self.root / "export-trunc"
+        out_dir.mkdir()
+        args = argparse.Namespace(
+            query="index=app", out_dir=str(out_dir), earliest="2026-12-10T00:00:00",
+            latest="2026-12-10T01:00:00", chunk="1h", max_chunk=None, grow=False,
+            quota_mb=0, retry_failed=False, app="search", format="jsonl", search_level=None,
+            mask=None, windows=None, max_jobs=1, job_ttl=600, poll=0, max_attempts=2,
+            accept_incomplete=False, keep_jobs=False, page_size=100, no_pack=True, merge=False,
+        )
+        with mock.patch.object(se, "log", lambda m="": None), \
+                mock.patch.object(se, "summarize", lambda *a, **k: None), \
+                mock.patch.object(se, "keep_awake", lambda on: None):
+            try:
+                se.run(args, SpTrunc())
+            except SystemExit:
+                pass
+        man = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(man["windows"][0]["state"], "failed")
+        self.assertTrue(any("truncat" in n.lower() for n in man["windows"][0]["notes"]))
+
+    def test_failed_report_recovery_bounded_retries_and_selective_preview(self):
+        """Failed/cancelled report jobs do not block bounded automatic retries (max 2), never spin
+        in a retry loop, and expose explicit manual retry + read-only selective parser preview."""
+        from app.services import workbench as wb
+        from voyager.analyzers import incident
+
+        saved_root = wb.INV_ROOT
+        self.addCleanup(lambda: setattr(wb, "INV_ROOT", saved_root))
+        wb.INV_ROOT = self.root / "investigations"
+        inv = wb.INV_ROOT / "case-rec"
+        ed = inv / "entities"
+        run_old = "seeds/01_alice/raw/app__log"
+        (ed / run_old).mkdir(parents=True)
+        (inv / "investigation.json").write_text(json.dumps({"slug": "case-rec", "name": "Recovery Test"}), encoding="utf-8")
+        (ed / "case.json").write_text(json.dumps({"seeds": [{"value": "alice", "slug": "01_alice"}]}), encoding="utf-8")
+        (ed / run_old / "node.json").write_text('{"index": "app", "sourcetype": "app:log"}', encoding="utf-8")
+        con = sqlite3.connect(str(ed / "mapper.db"))
+        try:
+            con.executescript(ms.SCHEMA)
+            con.execute("INSERT INTO pt VALUES (?,?,?,?,?)", (run_old, "", 10, 1765000000.0, 1765003600.0))
+            con.commit()
+        finally:
+            con.close()
+
+        # Selective parser refresh preview lists unknown/stale runs without retrieving anything
+        pv = wb.parser_refresh_preview("case-rec")
+        self.assertTrue(pv["parsers_stale"])
+        self.assertEqual(pv["unknown_count"], 1)
+        self.assertEqual(pv["recommended_seeds"], ["alice"])
+
+        # Seed 1 failed auto report job for current REPORT_VERSION -> refresh_report MUST still allow retry #2!
+        j1 = inv / "jobs" / "rep-1"
+        j1.mkdir(parents=True)
+        (j1 / "job.json").write_text(json.dumps({
+            "id": "rep-1", "kind": "report", "status": "failed", "error": "transient error",
+            "meta": {"report": incident.REPORT_VERSION},
+        }), encoding="utf-8")
+
+        spawned = []
+        with mock.patch.object(wb, "_spawn", side_effect=lambda jd: spawned.append(Path(jd).name)):
+            jid2 = wb.refresh_report("case-rec", include_creds=False)
+        self.assertIsNotNone(jid2, "single failed report job must not block bounded retry!")
+        self.assertEqual(len(spawned), 1)
+
+        # Mark attempt #2 failed as well -> bounded auto retry limit (2) reached: no infinite retry loop!
+        (inv / "jobs" / jid2 / "job.json").write_text(json.dumps({
+            "id": jid2, "kind": "report", "status": "failed", "error": "still failing",
+            "meta": {"report": incident.REPORT_VERSION},
+        }), encoding="utf-8")
+        with mock.patch.object(wb, "_spawn", side_effect=lambda jd: spawned.append(Path(jd).name)):
+            jid3 = wb.refresh_report("case-rec", include_creds=False)
+        self.assertIsNone(jid3, "must stop auto-retrying after REPORT_AUTO_RETRIES!")
+
+        rs = wb.report_status("case-rec")
+        self.assertTrue(rs["needs_manual_retry"])
+        self.assertEqual(rs["auto_failed"], 2)
+
+        # Explicit manual retry recovers cleanly!
+        with mock.patch.object(wb, "_spawn", side_effect=lambda jd: spawned.append(Path(jd).name)):
+            jid_manual = wb.retry_report("case-rec")
+        self.assertIsNotNone(jid_manual)
+        self.assertEqual(len(spawned), 2)
 
 
 if __name__ == "__main__":

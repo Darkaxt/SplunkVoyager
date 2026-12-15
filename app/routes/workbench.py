@@ -556,6 +556,37 @@ def api_compact(slug):
         return _err(e, 409)
 
 
+@workbench_bp.route("/api/inv/<slug>/parsers/preview")
+def api_parsers_preview(slug):
+    try:
+        return jsonify(wb.parser_refresh_preview(slug))
+    except (ValueError, FileNotFoundError) as e:
+        return _err(e, 404)
+
+
+@workbench_bp.route("/api/inv/<slug>/parsers/refresh", methods=["POST"])
+def api_parsers_refresh(slug):
+    body = _json()
+    try:
+        vals = body.get("values") or []
+        return jsonify({"status": "started", "job": wb.start_selective_parser_refresh(slug, vals)})
+    except (ValueError, FileNotFoundError) as e:
+        return _err(e)
+    except RuntimeError as e:
+        return _err(e, 409)
+
+
+@workbench_bp.route("/api/inv/<slug>/report/retry", methods=["POST"])
+def api_report_retry(slug):
+    _json()
+    try:
+        return jsonify({"status": "started", "job": wb.retry_report(slug)})
+    except (ValueError, FileNotFoundError) as e:
+        return _err(e)
+    except RuntimeError as e:
+        return _err(e, 409)
+
+
 @workbench_bp.route("/api/inv/<slug>/jobs/<jid>/<action>", methods=["POST"])
 def api_job_action(slug, jid, action):
     body = _json()

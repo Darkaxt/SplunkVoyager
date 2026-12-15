@@ -22,9 +22,11 @@ once through the same sinks (ingest_legacy) and never changed (U1, W8).
 """
 import hashlib
 import json
+import os
 import re
 import sqlite3
 import sys
+import time
 from collections import Counter, defaultdict
 from pathlib import Path
 
@@ -75,13 +77,16 @@ CREATE TABLE IF NOT EXISTS kind_ex (run TEXT, tag TEXT, sig TEXT, hr INTEGER, ev
 CREATE TABLE IF NOT EXISTS kind_fam (run TEXT, tag TEXT, sig TEXT, fam TEXT, role TEXT, action TEXT, fields TEXT,
                                      PRIMARY KEY (run, tag, sig)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS mapper_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS run_parsers (run TEXT PRIMARY KEY, versions TEXT NOT NULL, recorded_at REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS legacy_import (run TEXT PRIMARY KEY, good INTEGER NOT NULL, bad INTEGER NOT NULL,
+                                          parts_sig TEXT NOT NULL, imported_at REAL NOT NULL);
 """
 # kind, kind_bin (Z2): the kinds of the key entities' events (voyager.kinds) per pull, in 60-second bins, with the
 # first event of each as its example; kind_ex: its first event of every active hour, so a window has its own example;
 # kind_fam (spec R2): the family that reads the kind's example, the canonical field naming the key entity (its role),
 # its action and its canonical fields
 RUN_TABLES = ("s1", "pt", "pt_bin", "pt_var", "seen", "ent", "ent_bin", "ent_sample", "co", "co_bin", "co_seen",
-              "co_sample", "kind", "kind_bin", "kind_ex", "kind_fam", "pull_window")
+              "co_sample", "kind", "kind_bin", "kind_ex", "kind_fam", "pull_window", "run_parsers", "legacy_import")
 # the canonical fields that say what an event does, first found first
 ACTION_FIELDS = ("event_id", "method", "operation", "action", "program", "op", "audit_type")
 
@@ -404,24 +409,17 @@ class RawSink(_Sink):
                             (n, tmin, tmax, ev, run, tg, sig))
             con.executemany("INSERT INTO kind_bin VALUES (?,?,?,?,?) ON CONFLICT (run, tag, sig, b) "
                             "DO UPDATE SET n = n + excluded.n", [(run, tg, sig, b, x) for b, x in bins.items()])
-        from voyager import storage_compact as _sc
         for (tg, sig, hr), (t, h) in self.kex.items():
             old = con.execute("SELECT e.t FROM kind_ex x JOIN sample_ev e ON e.id = x.ev WHERE x.run = ? AND x.tag = ? "
                               "AND x.sig = ? AND x.hr = ?", (run, tg, sig, hr)).fetchone()
-            if old is None:
-                raw_txt = self.texts[h][1] if h in self.texts else ""
-                if not _sc.is_relevant_raw(raw_txt):
-                    cnt = con.execute("SELECT count(*) FROM kind_ex WHERE run = ? AND tag = ? AND sig = ?",
-                                      (run, tg, sig)).fetchone()[0]
-                    if cnt >= _sc.LIVE_KIND_EX_PER_SIG:
-                        continue
-                con.execute("INSERT OR REPLACE INTO kind_ex VALUES (?,?,?,?,?)", (run, tg, sig, hr, self._ev(h)))
-            elif t < old[0]:
+            if old is None or t < old[0]:
                 con.execute("INSERT OR REPLACE INTO kind_ex VALUES (?,?,?,?,?)", (run, tg, sig, hr, self._ev(h)))
         if not self._meta_stamped:
             from voyager import families
-            con.execute("INSERT OR REPLACE INTO mapper_meta (key, value) VALUES ('parser_versions', ?)",
-                        (json.dumps(families.versions(), sort_keys=True),))
+            con.execute(
+                "INSERT OR REPLACE INTO run_parsers (run, versions, recorded_at) VALUES (?, ?, ?)",
+                (run, json.dumps(families.versions(), sort_keys=True), time.time()),
+            )
             self._meta_stamped = True
         self._each("commit", con, run)
         if self.nsampled > 2 * SAMPLE_ENTS:
@@ -506,23 +504,57 @@ def has_pulls(cdir):
     return path(cdir).is_file() or bool(raw_folders(cdir)) or bool(stage1_folders(cdir))
 
 
+def legacy_part_paths(folder) -> list[Path]:
+    """Actual on-disk part files and part archives of a pre-4.3 pull folder."""
+    seen: dict[str, Path] = {}
+    for ext in ("jsonl", "csv"):
+        for part in exportfiles.parts(folder, ext):
+            p = part._path or part._zip
+            if p and os.path.isfile(p):
+                seen[p] = Path(p)
+    return [seen[k] for k in sorted(seen)]
+
+
+def parts_signature(folder) -> list:
+    """Stable [[name, size, mtime_ns], ...] fingerprint of a legacy folder's part files."""
+    out = []
+    for p in legacy_part_paths(folder):
+        try:
+            st = p.stat()
+            out.append([p.name, st.st_size, st.st_mtime_ns])
+        except OSError:
+            continue
+    return out
+
+
+_LAST_PART_COUNTS: dict = {"good": 0, "bad": 0}
+
+
 def _part_rows(folder):
+    counts = {"good": 0, "bad": 0}
+    _LAST_PART_COUNTS.clear()
+    _LAST_PART_COUNTS.update(counts)
     for part in exportfiles.parts(folder, "jsonl"):
         with part.open() as fh:
             for line in fh:
                 if not line.strip():
                     continue
                 try:
-                    yield json.loads(line)
+                    row = json.loads(line)
                 except ValueError:
+                    counts["bad"] += 1
+                    _LAST_PART_COUNTS["bad"] = counts["bad"]
                     continue
+                counts["good"] += 1
+                _LAST_PART_COUNTS["good"] = counts["good"]
+                yield row
 
 
 def ingest_legacy(cdir, log=None):
     """Pre-4.3 raw pulls (part files) go through the same sink once, in windows of LEGACY_CHUNK events (n -1, -2,
     ... in part order, so a read stopped part way resumes after the windows it committed), then an empty window 0
-    that marks the folder read. Their files are read where they are and never changed. Returns the number of
-    folders read now."""
+    that marks the folder read only when zero malformed lines occurred. Their files are read where they are and
+    never changed. Returns the number of folders read now."""
     cdir = Path(cdir)
     todo = [f for f in raw_folders(cdir) if legacy_parts(f)]
     if not todo:
@@ -537,6 +569,9 @@ def ingest_legacy(cdir, log=None):
                 meta = json.loads((f / "node.json").read_text(encoding="utf-8"))
             except (OSError, ValueError):
                 meta = {}
+        sig_json = json.dumps(parts_signature(f))
+        _LAST_PART_COUNTS.clear()
+        _LAST_PART_COUNTS.update({"good": 0, "bad": 0})
         sink = RawSink(cdir, f, meta, case)
         try:
             if sink.done(0):
@@ -545,7 +580,9 @@ def ingest_legacy(cdir, log=None):
                 log(f"Reading the earlier version's pull {sink.run}")
             w, rec, batch, k = None, 0, [], 0
             try:
+                good_seen = 0
                 for i, r in enumerate(_part_rows(f)):
+                    good_seen += 1
                     if i % LEGACY_CHUNK == 0:
                         if w is not None:
                             sink.rows(batch)
@@ -563,9 +600,23 @@ def ingest_legacy(cdir, log=None):
                 if w is not None:
                     sink.rows(batch)
                     sink.commit(w, rec + len(batch))
-                w = {"n": 0, "earliest": None, "latest": None}
-                sink.begin(w)
-                sink.commit(w, 0)
+                bad_cnt = int(_LAST_PART_COUNTS.get("bad", 0))
+                sink.con.execute(
+                    "INSERT OR REPLACE INTO legacy_import (run, good, bad, parts_sig, imported_at) VALUES (?,?,?,?,?)",
+                    (sink.run, good_seen, bad_cnt, sig_json, time.time()),
+                )
+                sink.con.commit()
+                if bad_cnt > 0:
+                    msg = (f"WARNING {sink.run}: skipped {bad_cnt:,} malformed JSONL line(s) "
+                           f"({good_seen:,} valid); folder not marked fully consumed")
+                    if log:
+                        log(msg)
+                    else:
+                        print(msg, file=sys.stderr)
+                else:
+                    w = {"n": 0, "earliest": None, "latest": None}
+                    sink.begin(w)
+                    sink.commit(w, 0)
             except BaseException:
                 if w is not None:
                     sink.abort(w)
@@ -585,6 +636,9 @@ def _ingest_legacy_stage1(cdir, log=None):
         return 0
     n = 0
     for f in todo:
+        sig_json = json.dumps(parts_signature(f))
+        _LAST_PART_COUNTS.clear()
+        _LAST_PART_COUNTS.update({"good": 0, "bad": 0})
         sink = Stage1Sink(cdir, f)
         try:
             if sink.done(0):
@@ -592,9 +646,12 @@ def _ingest_legacy_stage1(cdir, log=None):
             if log:
                 log(f"Reading the earlier version's stage-1 counts {sink.run}")
             fmt = "jsonl" if exportfiles.parts(f, "jsonl") else "csv"
+            rows_it = _part_rows(f) if fmt == "jsonl" else pg.read_parts(f, fmt)
             w, rec, batch, k = None, 0, [], 0
             try:
-                for i, r in enumerate(pg.read_parts(f, fmt)):
+                good_seen = 0
+                for i, r in enumerate(rows_it):
+                    good_seen += 1
                     if i % LEGACY_CHUNK == 0:
                         if w is not None:
                             sink.rows(batch)
@@ -612,9 +669,23 @@ def _ingest_legacy_stage1(cdir, log=None):
                 if w is not None:
                     sink.rows(batch)
                     sink.commit(w, rec + len(batch))
-                w = {"n": 0, "earliest": None, "latest": None}
-                sink.begin(w)
-                sink.commit(w, 0)
+                bad_cnt = int(_LAST_PART_COUNTS.get("bad", 0)) if fmt == "jsonl" else 0
+                sink.con.execute(
+                    "INSERT OR REPLACE INTO legacy_import (run, good, bad, parts_sig, imported_at) VALUES (?,?,?,?,?)",
+                    (sink.run, good_seen, bad_cnt, sig_json, time.time()),
+                )
+                sink.con.commit()
+                if bad_cnt > 0:
+                    msg = (f"WARNING {sink.run}: skipped {bad_cnt:,} malformed stage-1 JSONL line(s); "
+                           "folder not marked fully consumed")
+                    if log:
+                        log(msg)
+                    else:
+                        print(msg, file=sys.stderr)
+                else:
+                    w = {"n": 0, "earliest": None, "latest": None}
+                    sink.begin(w)
+                    sink.commit(w, 0)
             except BaseException:
                 if w is not None:
                     sink.abort(w)

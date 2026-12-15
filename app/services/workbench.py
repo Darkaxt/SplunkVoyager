@@ -1005,21 +1005,25 @@ def _new_job(d, kind, title, steps, lock=None, meta=None):
     return jid
 
 
+_SPAWN_LOCK = threading.Lock()
+
+
 def _spawn(jd):
-    kw = {"cwd": str(ROOT), "stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL,
-          "close_fds": True}
-    if os.name == "nt":
-        # own process group (Ctrl+C in the run.py console doesn't reach it) and a hidden console for the steps
-        # + BELOW_NORMAL_PRIORITY_CLASS: jobs (and the processes they start) yield the CPU to what you are doing
-        kw["creationflags"] = 0x00000200 | 0x08000000 | 0x00004000
-    else:
-        kw["start_new_session"] = True
-        kw["preexec_fn"] = lambda: os.nice(10)
-    with open(Path(jd) / "log.txt", "ab") as log:          # a runner that cannot start says why in the job log
-        kw["stdout"] = kw["stderr"] = log
-        p = subprocess.Popen([sys.executable, "-m", "voyager.jobrun", str(jd)], **kw)
-    # the runner's process, so a job whose runner died before it started is not "queued" (and in the way) forever
-    _modify_job(Path(jd), lambda job: job.update(runner=p.pid))
+    with _SPAWN_LOCK:
+        kw = {"cwd": str(ROOT), "stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL,
+              "close_fds": True}
+        if os.name == "nt":
+            # own process group (Ctrl+C in the run.py console doesn't reach it) and a hidden console for the steps
+            # + BELOW_NORMAL_PRIORITY_CLASS: jobs (and the processes they start) yield the CPU to what you are doing
+            kw["creationflags"] = 0x00000200 | 0x08000000 | 0x00004000
+        else:
+            kw["start_new_session"] = True
+            kw["preexec_fn"] = lambda: os.nice(10)
+        with open(Path(jd) / "log.txt", "ab") as log:          # a runner that cannot start says why in the job log
+            kw["stdout"] = kw["stderr"] = log
+            p = subprocess.Popen([sys.executable, "-m", "voyager.jobrun", str(jd)], **kw)
+        # the runner's process, so a job whose runner died before it started is not "queued" (and in the way) forever
+        _modify_job(Path(jd), lambda job: job.update(runner=p.pid))
 
 
 def start_job(slug, jid):
@@ -2112,24 +2116,89 @@ def refresh_report_async(slug, include_creds=True):
     return True
 
 
+REPORT_AUTO_RETRIES = 2
+
+
+def _report_is_valid_current(d, target_version):
+    """True only when incident_report.html exists, is stamped >= target_version, and is a complete HTML document."""
+    rp = Path(d) / "entities" / "incident_report.html"
+    try:
+        st = rp.stat()
+        if st.st_size < 500:
+            return False
+        with open(rp, encoding="utf-8", errors="replace") as fh:
+            head = fh.read(4096)
+            m = _STAMP.search(head)
+            if not (m and int(m.group(1)) >= target_version):
+                return False
+            fh.seek(max(0, st.st_size - 512))
+            tail = fh.read().lower()
+            return "</html>" in tail
+    except OSError:
+        return False
+
+
+def report_status(slug):
+    """Report freshness and bounded-retry recovery status for one investigation."""
+    from voyager.analyzers import incident
+    d = inv_dir(slug)
+    has_input = _has_report_input(d)
+    current = _report_is_valid_current(d, incident.REPORT_VERSION) if has_input else False
+    active = False
+    auto_failed = 0
+    last_error = ""
+    jobs = d / "jobs"
+    if jobs.is_dir():
+        for jd in sorted(p for p in jobs.iterdir() if p.is_dir()):
+            job = _read(jd / "job.json", {}) or {}
+            meta = job.get("meta") or {}
+            if meta.get("report") != incident.REPORT_VERSION:
+                continue
+            st_info = job_status(d, jd.name, tail=0)
+            st = st_info.get("status")
+            if st in ("queued", "running", "waiting"):
+                active = True
+            elif st in ("failed", "stopped", "cancelled") or (st == "done" and not current):
+                if not meta.get("manual_retry"):
+                    auto_failed += 1
+                if st_info.get("error"):
+                    last_error = str(st_info["error"])
+    return {
+        "has_input": has_input,
+        "current": current,
+        "active": active,
+        "auto_failed": auto_failed,
+        "max_auto_retries": REPORT_AUTO_RETRIES,
+        "needs_manual_retry": bool(has_input and not current and not active and auto_failed >= REPORT_AUTO_RETRIES),
+        "last_error": last_error,
+    }
+
+
+def retry_report(slug):
+    """Explicit manual recovery action when automatic report regeneration exhausted bounded retries."""
+    from voyager.analyzers import incident
+    with _slug_refresh_lock(slug):
+        d = inv_dir(slug)
+        if not _has_report_input(d):
+            raise ValueError("This investigation has no mapped data to build a report from.")
+        if _entities_busy(d):
+            raise RuntimeError("Wait until active entity jobs finish before retrying the report.")
+        return _report_job(d, meta={"report": incident.REPORT_VERSION, "manual_retry": True}, include_creds=False)
+
+
 def refresh_report(slug, include_creds=True):
     """L6: regenerate an investigation's report when missing or written by an older report format, from the results
     already on disk (no remap). Serialized per slug so concurrent page loads and startup background
     refreshers never spawn duplicate Incident report jobs and different investigations never block each other.
-    Returns the job id, or None."""
+    Distinguishes active, failed/stopped, and successful jobs so failed upgrades recover with bounded retries
+    (up to REPORT_AUTO_RETRIES) and never spin in an infinite loop. Returns the job id, or None."""
     from voyager import cred_seeds
     from voyager.analyzers import incident
     with _slug_refresh_lock(slug):
         d = inv_dir(slug)
         if not _has_report_input(d):
             return None
-        current = False
-        try:
-            with open(d / "entities" / "incident_report.html", encoding="utf-8", errors="replace") as fh:
-                m = _STAMP.search(fh.read(4096))
-            current = bool(m and int(m.group(1)) >= incident.REPORT_VERSION)
-        except FileNotFoundError:
-            pass
+        current = _report_is_valid_current(d, incident.REPORT_VERSION)
         # Release 18.9: if an update just ruled one or more auto-added credential seeds unconditionally invalid
         # (e.g. auth-scheme tokens, bare hashes, plain words), stop any active entity search wasting Splunk time on
         # them, cancel its Splunk SIDs, prune/blacklist the invalid seeds, and immediately resume the valid ones.
@@ -2168,11 +2237,19 @@ def refresh_report(slug, include_creds=True):
                                               "report": incident.REPORT_VERSION})
         if current:
             return None
+        auto_attempts = 0
         for jd in (sorted(p for p in jobs.iterdir() if p.is_dir()) if jobs.is_dir() else ()):
             job = _read(jd / "job.json", {}) or {}
             meta = job.get("meta") or {}
-            if meta.get("report") == incident.REPORT_VERSION:
+            if meta.get("report") != incident.REPORT_VERSION:
+                continue
+            st = job_status(d, jd.name, tail=0)["status"]
+            if st in ("queued", "running", "waiting"):
                 return None
+            if not meta.get("manual_retry"):
+                auto_attempts += 1
+        if auto_attempts >= REPORT_AUTO_RETRIES:
+            return None
         return _report_job(d, meta={"report": incident.REPORT_VERSION}, include_creds=False)
 
 
@@ -2267,12 +2344,40 @@ def is_app_idle():
 
 
 def storage_info(slug):
-    """Read-only storage & compaction status for one investigation."""
+    """Read-only storage, parser freshness, and report-recovery status for one investigation."""
     from voyager import storage_compact
     d = inv_dir(slug)
     info = storage_compact.inspect_investigation(d)
     info["busy"] = _inv_busy(d) or _COMPACT_LOCK.locked()
+    info["report_status"] = report_status(slug)
     return info
+
+
+def parser_refresh_preview(slug):
+    """Read-only selective refresh preview: lists stale/unknown runs, changed families, and affected
+    seeds without retrieving anything from Splunk."""
+    from voyager import storage_compact
+    d = inv_dir(slug)
+    pstatus = storage_compact._parsers_status(d / "entities")
+    actionable = [r for r in pstatus.get("runs") or () if r.get("status") in ("stale", "unknown")]
+    seeds = sorted({s for r in actionable for s in (r.get("seeds") or ()) if s})
+    return {
+        "parsers_stale": pstatus["parsers_stale"],
+        "stale_count": len(pstatus["stale_runs"]),
+        "unknown_count": len(pstatus["unknown_runs"]),
+        "current_count": len(pstatus["current_runs"]),
+        "runs": actionable,
+        "recommended_seeds": seeds,
+    }
+
+
+def start_selective_parser_refresh(slug, values):
+    """Explicit user-confirmed selective re-pull for only the selected seed values (never a blanket
+    re-pull unless the user selects every seed)."""
+    vals = [str(v).strip() for v in (values or ()) if str(v).strip()]
+    if not vals:
+        raise ValueError("Select at least one source or seed to refresh.")
+    return start_entities(slug, vals, reset_range=True, title=f"Selective parser refresh ({len(vals)} value(s))")
 
 
 def start_compact(slug):
@@ -2319,7 +2424,16 @@ def compact_idle_tick(stop_event=None, log=None):
             if not is_app_idle():
                 break
             try:
-                res = storage_compact.compact_investigation(p, log=log)
+                res = storage_compact.compact_investigation(
+                    p,
+                    pre_swap_check=lambda _p=p: (
+                        (stop_event is None or not stop_event.is_set())
+                        and not _inv_busy(_p)
+                        and is_app_idle()
+                    ),
+                    swap_lock=_SPAWN_LOCK,
+                    log=log,
+                )
                 done.append(res)
                 if log and res.get("reclaimed_bytes"):
                     log(f"Idle storage compaction of {p.name}: reclaimed {res['reclaimed_bytes'] / 2**20:,.1f} MB "

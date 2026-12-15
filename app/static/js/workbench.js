@@ -295,7 +295,7 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
       return `${n} B`;
     };
     const loadStorage = async () => {
-      const box = $('#inv-storage'), btn = $('#inv-compact'), pnote = $('#inv-parsers-note');
+      const box = $('#inv-storage'), btn = $('#inv-compact'), pnote = $('#inv-parsers-note'), rrec = $('#inv-report-recovery');
       if (!box) return;
       try {
         const s = await api(`${base}/storage`);
@@ -307,10 +307,80 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
           btn.hidden = !s.needs_compaction;
           btn.disabled = !!s.busy;
         }
+        if (rrec) {
+          const rs = s.report_status || {};
+          if (rs.needs_manual_retry) {
+            rrec.hidden = false;
+            rrec.replaceChildren();
+            const txt = document.createElement('span');
+            txt.textContent = `Report regeneration failed after ${rs.auto_failed} attempt(s) — the current report is missing or stale. `;
+            const rb = document.createElement('button');
+            rb.type = 'button';
+            rb.textContent = 'Retry report generation';
+            rb.onclick = async () => {
+              rb.disabled = true;
+              try { await api(`${base}/report/retry`, {}); refresh(); setTimeout(loadStorage, 1500); }
+              catch (e) { notice(e.message); rb.disabled = false; }
+            };
+            rrec.append(txt, rb);
+          } else {
+            rrec.hidden = true;
+          }
+        }
         if (pnote) {
-          pnote.hidden = !s.parsers_stale;
+          const ps = s.parser_status || {};
+          const staleN = (ps.stale_runs || []).length;
+          const unkN = (ps.unknown_runs || []).length;
           if (s.parsers_stale) {
-            pnote.textContent = "Parsers updated since this investigation's last pull — enable 'New range replaces the earlier search' and re-pull from Splunk if you want to apply the newer parsers.";
+            pnote.hidden = false;
+            pnote.replaceChildren();
+            const parts = [];
+            if (staleN) parts.push(`${staleN} stale`);
+            if (unkN) parts.push(`${unkN} unknown/legacy`);
+            const msg = document.createElement('span');
+            msg.textContent = `Parser freshness: ${parts.join(', ')} source run(s) may benefit from newer parsers. `;
+            const pvBtn = document.createElement('button');
+            pvBtn.type = 'button';
+            pvBtn.textContent = 'Preview selective refresh';
+            const pvBox = document.createElement('div');
+            pvBox.style.marginTop = '6px';
+            pvBtn.onclick = async () => {
+              pvBtn.disabled = true;
+              try {
+                const pv = await api(`${base}/parsers/preview`);
+                pvBox.replaceChildren();
+                const seeds = pv.recommended_seeds || [];
+                if (!seeds.length) {
+                  pvBox.textContent = `${pv.stale_count} stale, ${pv.unknown_count} unknown run(s) (no mapped seed values to re-pull).`;
+                  return;
+                }
+                const list = document.createElement('div');
+                list.style.margin = '4px 0';
+                seeds.forEach(v => {
+                  const lbl = document.createElement('label');
+                  lbl.style.display = 'inline-block';
+                  lbl.style.marginRight = '12px';
+                  const cb = document.createElement('input');
+                  cb.type = 'checkbox'; cb.value = v; cb.checked = true; cb.className = 'pr-seed';
+                  lbl.append(cb, ' ', v);
+                  list.appendChild(lbl);
+                });
+                const go = document.createElement('button');
+                go.type = 'button'; go.textContent = 'Re-pull selected from Splunk';
+                go.onclick = async () => {
+                  const chosen = [...pvBox.querySelectorAll('.pr-seed:checked')].map(c => c.value);
+                  if (!chosen.length) return;
+                  go.disabled = true;
+                  try { await api(`${base}/parsers/refresh`, {values: chosen}); refresh(); }
+                  catch (e) { notice(e.message); go.disabled = false; }
+                };
+                pvBox.append(list, go);
+              } catch (e) { notice(e.message); }
+              finally { pvBtn.disabled = false; }
+            };
+            pnote.append(msg, pvBtn, pvBox);
+          } else {
+            pnote.hidden = true;
           }
         }
       } catch (e) { /* storage inspection is optional */ }

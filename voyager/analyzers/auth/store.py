@@ -43,9 +43,6 @@ class Pull:
         self.con, self.run = con, run
         self.name = run.rsplit("/", 1)[-1]
         self.shapes = set()                      # (sourcetype, kind, shape) offered to auth_sample by this pull
-        self._raw_counts: dict = {}              # routine tuple -> count of events kept with full raw
-        self._seen_acct_src: set = set()         # (account, src) pairs already given raw proof
-        self._failed_accts: set = set()          # accounts that had any non-success event in this pull
         self.begin()
 
     def begin(self):
@@ -92,23 +89,7 @@ class Pull:
             self.astat[f"unparsed {st}"] += 1
             return False
         kh = key.hex()
-        from voyager import storage_compact as _sc
         for e in evs:
-            acct = str(e.get("account") or "").lower()
-            src = str(e.get("src_ip") or e.get("src_host") or "").lower()
-            if e.get("result") != "success":
-                self._failed_accts.add(acct)
-            must_keep = _sc.auth_always_keep_raw(e) or acct in self._failed_accts
-            if (acct, src) not in self._seen_acct_src:
-                self._seen_acct_src.add((acct, src))
-                must_keep = True
-            tup = _sc.auth_tuple_key(e)
-            cnt = self._raw_counts.get(tup, 0)
-            if cnt < _sc.AUTH_RAW_SAMPLES:
-                self._raw_counts[tup] = cnt + 1
-                must_keep = True
-            if not must_keep and e.get("raw"):
-                _sc.compact_auth_event(e)
             self.ablock.append((t, json.dumps([t, kh, e], default=str)))
             self.astat[f"{st}: {e['kind']}"] += 1
         if len(self.ablock) >= AUTH_BLOCK:

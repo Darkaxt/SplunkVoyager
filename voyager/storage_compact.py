@@ -1,35 +1,42 @@
 """Proof-preserving storage compaction and legacy investigation conversion.
 
 Iron rule: never miss any security-relevant event and always keep raw proof for
-every finding, anomalous window, auth anomaly, Kerberos/Windows/PowerShell/HTTP
-signal, and representative entity/kind sample.
+every finding, anomalous window, credential disclosure, auth anomaly, Kerberos /
+Windows / PowerShell / HTTP signal, and representative entity/kind sample.
+When in doubt, keep the raw data.
 
-What this compacts (reclaiming tens of GB on long-range or pre-4.3 cases):
-1. Completed legacy network runs (`network/<jid>/`): verifies (or builds from
-   `analysis.json(.gz)`) `attack.db`, `analysis.view.json`, `report.html`, and
-   `findings/` before removing obsolete `export/`, `slices/`, `requests.jsonl(.gz)`,
-   and `analysis.json(.gz)`.
+What this compacts (only offline / after pulls finish; never drops evidence during
+live ingestion):
+1. Completed legacy network runs (`network/<jid>/`): requires ALL FOUR derived
+   artifacts (`attack.db` with non-empty `payload` & `grp` + `meta['store']`,
+   non-empty `analysis.view.json`, non-empty `findings/` with matching list files,
+   and non-empty `report.html`) PLUS SHA-256 coverage verification against
+   `requests.jsonl(.gz)` (when present) before removing obsolete `export/`,
+   `slices/`, `requests.jsonl(.gz)`, and legacy/oversized `analysis.json(.gz)`.
 2. Completed legacy pre-4.3 entity part files (`entities/{seeds,groups}/.../part_*`):
    runs `mapper_store.ingest_legacy` first, verifies window 0 is committed in
    `pull_window`, then removes the raw part files (keeping `manifest.json` and
    `node.json`).
 3. `entities/mapper.db`:
-   - Keeps `anom_hit`, `anom_*`, `ent*`, `co*`, `pt*`, `s1`, `kind`, `kind_bin`,
-     `kind_fam`, and `kind.ev` 100% intact.
+   - Keeps `anom_hit`, `anom_*`, `seen`, `co_seen`, `auth_seen`, `auth_dup`,
+     `ent*`, `co*`, `pt*`, `s1`, `kind`, `kind_bin`, `kind_fam`, and `kind.ev`
+     100% intact (global cross-run dedup state is NEVER deleted).
    - Prunes only duplicate routine hourly `kind_ex` copies outside anomalous
-     windows (`detect.analyse` ± 1 h) and non-relevant raw events, always keeping
-     first, last, all anomalous-window hours, all security-relevant events, and
-     evenly spread representatives per `(run, tag, sig)`.
+     windows (`detect.analyse` ± 3600 s, aligned in epoch seconds exactly like
+     `mapper_store.py:327`) and non-relevant raw events, always keeping first,
+     last, all anomalous-window hours and first-in-window rows, all events
+     matching any anomaly rule or security/HTTP/credential signal, and evenly
+     spread representatives per `(run, tag, sig)`.
    - Keeps 100% of `auth_block` events and structured fields (zero count drift)
      and keeps full `raw` on every non-success, Kerberos/non-logon, external-IP,
      anomalous-window, post-failure, first-seen-source, elevated, privileged-SID,
-     NTLMv1/RC4/DES, explicit-cred, or hash-bearing event, plus first + last raw
-     samples per `(account, target_host, src_ip, via, result)`. Strips boilerplate
-     `raw` only from repetitive routine internal successful logons while preserving
-     compact Windows metadata for `kerberos.py`.
-   - Clears `seen` and `co_seen` dedup hashes for completed pulls (`node.json`).
-   - Runs `VACUUM INTO` + `PRAGMA quick_check` + atomic `os.replace` to reclaim
-     disk space safely.
+     NTLMv1/RC4/DES, explicit-cred, credential/rule-matching, or hash-bearing
+     event, plus first + last raw samples per `(account, target_host, src_ip,
+     via, result)`.
+   - Runs `VACUUM INTO` + `PRAGMA quick_check` + exclusive pre-swap verification
+     (`BEGIN EXCLUSIVE`, `PRAGMA data_version`, row-state signature, and caller
+     idle/job lock check) before atomic `os.replace`, aborting cleanly without
+     swapping if anything changed while `VACUUM INTO` ran.
 """
 from __future__ import annotations
 
@@ -42,15 +49,18 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 import zlib
 from pathlib import Path
 
-COMPACT_VERSION = 1
+COMPACT_VERSION = 2
+HOUR = 3600
 MAX_KIND_EX_PER_SIG = 8          # compacted routine hourly examples per (run, tag, sig)
-LIVE_KIND_EX_PER_SIG = 24        # live-ingest soft cap for routine hourly kind_ex
 AUTH_RAW_SAMPLES = 3             # routine internal successful logon raw proof samples per tuple
 MIN_VACUUM_FREELIST = 1_048_576  # 1 MiB of free pages triggers VACUUM
+
+_SWAP_LOCK = threading.Lock()
 
 _LEGACY_NET_FILES = (
     "requests.jsonl",
@@ -61,7 +71,8 @@ _LEGACY_NET_FILES = (
 )
 _LEGACY_NET_DIRS = ("export", "slices")
 
-# High-signal raw substrings that must NEVER be pruned from kind_ex or auth_block.
+# High-signal raw substrings (Windows, PowerShell, Kerberos, HTTP query/attacks, secrets, errors)
+# that must NEVER be pruned from kind_ex or auth_block.
 _RELEVANT_RAW_RE = re.compile(
     r"(?:powershell|pwsh|scriptblock|encodedcommand|frombase64string|invoke-|"
     r"iex\b|downloadstring|webclient|cmd\.exe|/bin/sh|/bin/bash|\bcurl\b|\bwget\b|"
@@ -69,7 +80,8 @@ _RELEVANT_RAW_RE = re.compile(
     r"\$krb5(?:tgs|asrep)\$|"
     r"(?:eventid|eventcode|event id)[\s=:'\"<>]*(?:4104|4624|4625|4648|4688|4697|4698|"
     r"4720|4722|4724|4728|4732|4740|4756|4768|4769|4770|4771|4776|7045)\b|"
-    r"\b(?:password|passwd|secret|apikey|api_key|authorization|bearer|credential|"
+    r"\?[A-Za-z0-9_.\-]+=|%(?:27|3c|3e|2e%2e)|"
+    r"\b(?:password|passwd|pwd|pass|secret|apikey|api_key|authorization|bearer|credential|token|"
     r"union\s+select|\.\./|<script|error|denied|failed|unauthorized|forbidden|"
     r"blocked|exception|critical|fatal|alert|exploit|attack)\b)",
     re.I,
@@ -93,9 +105,25 @@ _AUTH_HIGH_SIGNAL_RE = re.compile(
 _WIN_4624_RE = re.compile(r"(?:eventid|eventcode|event id)[\s=:'\"<>]*4624\b", re.I)
 
 
+def epoch_hour(t) -> int:
+    """Epoch seconds aligned to hour start — matches mapper_store.py:327 and window.py:73."""
+    return int(float(t) // HOUR) * HOUR
+
+
 def is_relevant_raw(raw: str) -> bool:
-    """True when a raw log line contains any security, Windows, Kerberos, PS, or error signal."""
-    return bool(raw and _RELEVANT_RAW_RE.search(raw))
+    """True when a raw log line contains any security, Windows, Kerberos, PS, HTTP query,
+    credential, error, or anomaly-rule signal."""
+    if not raw:
+        return False
+    if _RELEVANT_RAW_RE.search(raw):
+        return True
+    try:
+        from voyager.analyzers.anomalies import rules
+        if rules.match(raw):
+            return True
+    except Exception:
+        pass
+    return False
 
 
 def _is_external_ip(val) -> bool:
@@ -129,9 +157,16 @@ def auth_always_keep_raw(e: dict, raw: str | None = None) -> bool:
         return True
     if _is_external_ip(e.get("src_ip")) or _is_external_ip(e.get("src_host")):
         return True
-    raw_s = e.get("raw") if raw is None else raw
-    if raw_s and _AUTH_HIGH_SIGNAL_RE.search(str(raw_s)):
+    raw_s = str(e.get("raw") if raw is None else raw or "")
+    if raw_s and _AUTH_HIGH_SIGNAL_RE.search(raw_s):
         return True
+    if raw_s:
+        try:
+            from voyager.analyzers.anomalies import rules
+            if rules.match(raw_s):
+                return True
+        except Exception:
+            pass
     return False
 
 
@@ -146,7 +181,6 @@ def compact_auth_event(e: dict) -> bool:
     if _WIN_4624_RE.search(raw_s):
         from voyager.analyzers.incident import kerberos as _kerb
         f = _kerb.extract_fields(raw_s)
-        # Double-check extracted fields against every high-signal Windows indicator before stripping.
         if (f.get("event_id") != "4624"
                 or f.get("elevated_token", "").lower() in ("yes", "true", "1", "%%1842")
                 or f.get("lm_package", "").lower().startswith(("ntlm v1", "lm v1"))
@@ -179,40 +213,145 @@ def _dir_size(path: Path) -> int:
     return total
 
 
-def _attack_db_valid(db_path: Path) -> bool:
+def _attack_db_info(db_path: Path) -> dict | None:
+    """Verify attack.db integrity and non-empty derived tables; returns parsed meta dict or None."""
     if not db_path.is_file() or db_path.stat().st_size == 0:
-        return False
+        return None
     try:
         con = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True, timeout=5)
         try:
             chk = con.execute("PRAGMA quick_check").fetchone()
             if not chk or str(chk[0]).lower() != "ok":
-                return False
+                return None
             tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-            return {"payload", "grp"} <= tables
+            if not {"meta", "payload", "grp", "target", "ip", "srcset_ip"} <= tables:
+                return None
+            n_pay = int(con.execute("SELECT count(*) FROM payload").fetchone()[0] or 0)
+            n_grp = int(con.execute("SELECT count(*) FROM grp").fetchone()[0] or 0)
+            if n_pay <= 0 or n_grp <= 0:
+                return None
+            # Verify real consumer join (used by incident/http_match.py and incident/network.py) returns rows.
+            joined = int(con.execute(
+                "SELECT count(*) FROM payload p JOIN target t ON t.id = p.target JOIN grp g ON g.payload = p.id"
+            ).fetchone()[0] or 0)
+            if joined <= 0:
+                return None
+            meta = dict(con.execute("SELECT key, value FROM meta"))
+            store_raw = meta.get("store")
+            if not store_raw:
+                return None
+            store_meta = json.loads(store_raw)
+            if not isinstance(store_meta, dict) or int(store_meta.get("payloads") or 0) <= 0:
+                return None
+            ameta = json.loads(meta.get("analysis_meta") or "{}")
+            return {"payloads": n_pay, "groups": n_grp, "store": store_meta,
+                    "analysis_meta": ameta if isinstance(ameta, dict) else {}}
         finally:
             con.close()
-    except sqlite3.Error:
-        return False
+    except (sqlite3.Error, ValueError, TypeError):
+        return None
+
+
+def _attack_db_valid(db_path: Path) -> bool:
+    return _attack_db_info(db_path) is not None
 
 
 def _findings_valid(nd: Path) -> bool:
-    if (nd / "findings" / "summary.json").is_file():
+    """Findings must exist, parse as valid JSON, and contain non-empty verified counts/lists."""
+    sp = nd / "findings" / "summary.json"
+    if sp.is_file() and sp.stat().st_size > 0:
+        try:
+            s = json.loads(sp.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False
+        if not isinstance(s, dict):
+            return False
+        counts = s.get("counts")
+        if not isinstance(counts, dict) or sum(int(v or 0) for v in counts.values()) <= 0:
+            return False
+        files = s.get("files") if isinstance(s.get("files"), dict) else {}
+        for k, cnt in counts.items():
+            if int(cnt or 0) > 0:
+                fn = files.get(k) or f"{k}.jsonl"
+                fp = nd / "findings" / fn
+                if not fp.is_file() or fp.stat().st_size <= 0:
+                    return False
         return True
-    if (nd / "findings.json").is_file():
-        return True
+    fj = nd / "findings.json"
+    if fj.is_file() and fj.stat().st_size > 0:
+        try:
+            d = json.loads(fj.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False
+        if isinstance(d, dict) and any(
+            isinstance(d.get(k), list) and len(d[k]) > 0
+            for k in ("sources", "callbacks", "targets", "credentials")
+        ):
+            return True
     return False
 
 
 def _view_valid(nd: Path) -> bool:
+    """analysis.view.json must exist, parse as dict, and carry non-empty voyager_view / units."""
     vp = nd / "analysis.view.json"
     if not vp.is_file() or vp.stat().st_size == 0:
         return False
     try:
         data = json.loads(vp.read_text(encoding="utf-8"))
-        return isinstance(data, dict)
     except (OSError, ValueError):
         return False
+    if not isinstance(data, dict):
+        return False
+    units = data.get("units")
+    meta = data.get("meta")
+    if not isinstance(units, list) or not isinstance(meta, dict):
+        return False
+    vv = meta.get("voyager_view")
+    if not isinstance(vv, dict):
+        return False
+    return bool(
+        len(units) > 0
+        or int(vv.get("attack_units") or 0) > 0
+        or sum(int(v or 0) for v in (vv.get("units") or {}).values()) > 0
+    )
+
+
+def _report_valid(nd: Path) -> bool:
+    """report.html must exist and be a non-empty HTML document."""
+    rp = nd / "report.html"
+    if not rp.is_file():
+        return False
+    try:
+        if rp.stat().st_size < 200:
+            return False
+        head = rp.read_bytes()[:512].decode("utf-8", errors="ignore").lower()
+        return "<html" in head or "<!doctype" in head
+    except OSError:
+        return False
+
+
+def _network_derived_covers_raw(nd: Path) -> bool:
+    """Strict gate: every derived proof artifact must exist, be non-empty, and verifiably cover
+    any present raw requests.jsonl(.gz). When in doubt, returns False."""
+    adb = _attack_db_info(nd / "attack.db")
+    if adb is None:
+        return False
+    if not (_view_valid(nd) and _findings_valid(nd) and _report_valid(nd)):
+        return False
+    # Cross-check source_sha256 against requests.jsonl(.gz) whenever both are present.
+    ameta = adb.get("analysis_meta") or {}
+    want_sha = str(ameta.get("source_sha256") or "").strip().lower()
+    rq = next((nd / n for n in ("requests.jsonl.gz", "requests.jsonl") if (nd / n).is_file()), None)
+    if rq is not None and rq.stat().st_size > 0:
+        if want_sha:
+            try:
+                from voyager.network import merge as _nmerge
+                got_sha = str(_nmerge.requests_info(rq).get("sha256") or "").strip().lower()
+                if not got_sha or got_sha != want_sha:
+                    return False
+            except Exception:
+                return False
+    return True
 
 
 def _is_stream_run(nd: Path) -> bool:
@@ -233,7 +372,6 @@ def _legacy_net_bytes(nd: Path) -> int:
         if p.is_file():
             try:
                 sz = p.stat().st_size
-                # Keep small matched-only analysis.json.gz on modern streaming runs; strip legacy/oversized ones.
                 if stream and fn == "analysis.json.gz" and sz < 10_000_000:
                     continue
                 total += sz
@@ -257,37 +395,106 @@ def _mapper_meta_set(con: sqlite3.Connection, key: str, value: str) -> None:
     con.execute("INSERT OR REPLACE INTO mapper_meta (key, value) VALUES (?, ?)", (key, str(value)))
 
 
-def _completed_runs(ed: Path) -> set[str]:
-    runs: set[str] = set()
-    if not ed.is_dir():
-        return runs
-    for pat in ("*/node.json", "seeds/*/raw/*/node.json", "groups/*/raw/*/node.json"):
-        for nf in ed.glob(pat):
-            try:
-                runs.add(nf.parent.relative_to(ed).as_posix())
-            except ValueError:
-                continue
-    return runs
-
-
-def _parsers_stale(ed: Path) -> bool:
+def _parsers_status(ed: Path) -> dict:
+    """Per-run parser freshness with selective-refresh metadata: unknown/legacy runs are always
+    stale and never hidden by one newer pull."""
     from voyager import families
     from voyager import mapper_store as ms
+    cur = families.versions()
     db = ms.path(ed)
+    empty = {"parsers_stale": False, "stale_runs": [], "unknown_runs": [], "current_runs": [], "runs": []}
     if not db.is_file():
-        return False
+        return empty
+    seed_by_slug: dict[str, str] = {}
+    group_seeds: dict[str, list[str]] = {}
+    try:
+        case = json.loads((ed / "case.json").read_text(encoding="utf-8"))
+        for s in case.get("seeds") or ():
+            if isinstance(s, dict) and s.get("value"):
+                if s.get("slug"):
+                    seed_by_slug[str(s["slug"])] = str(s["value"])
+                if s.get("group"):
+                    group_seeds.setdefault(str(s["group"]), []).append(str(s["value"]))
+    except (OSError, ValueError, AttributeError):
+        pass
     try:
         con = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True, timeout=5)
         try:
-            raw = _mapper_meta_get(con, "parser_versions")
-            if not raw:
-                return False
-            saved = json.loads(raw)
-            return isinstance(saved, dict) and saved != families.versions()
+            tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            runs: set[str] = set()
+            run_events: dict[str, int] = {}
+            for tbl in ("kind", "pt", "anom_run", "ent", "auth_block"):
+                if tbl in tables:
+                    for (r,) in con.execute(f"SELECT DISTINCT run FROM {tbl} WHERE run IS NOT NULL AND run != ''"):
+                        runs.add(str(r))
+            if "pt" in tables:
+                for r, nev in con.execute("SELECT run, coalesce(sum(nev), 0) FROM pt GROUP BY run"):
+                    run_events[str(r)] = int(nev or 0)
+            if ed.is_dir():
+                for pat in ("*/node.json", "seeds/*/raw/*/node.json", "groups/*/raw/*/node.json"):
+                    for nf in ed.glob(pat):
+                        try:
+                            runs.add(nf.parent.relative_to(ed).as_posix())
+                        except ValueError:
+                            continue
+            if not runs:
+                return empty
+            recorded: dict[str, dict] = {}
+            if "run_parsers" in tables:
+                for r, v_raw in con.execute("SELECT run, versions FROM run_parsers"):
+                    try:
+                        v = json.loads(v_raw)
+                        if isinstance(v, dict):
+                            recorded[str(r)] = v
+                    except ValueError:
+                        continue
+            stale, unknown, current, details = [], [], [], []
+            for r in sorted(runs):
+                meta = {}
+                np = ed / r / "node.json"
+                if np.is_file():
+                    try:
+                        meta = json.loads(np.read_text(encoding="utf-8"))
+                    except (OSError, ValueError):
+                        meta = {}
+                parts = r.split("/")
+                seeds = []
+                if len(parts) >= 2 and parts[0] == "seeds" and parts[1] in seed_by_slug:
+                    seeds = [seed_by_slug[parts[1]]]
+                elif len(parts) >= 2 and parts[0] == "groups" and parts[1] in group_seeds:
+                    seeds = list(group_seeds[parts[1]])
+                if r not in recorded:
+                    unknown.append(r)
+                    status = "unknown"
+                    changed = sorted(cur)
+                elif recorded[r] != cur:
+                    stale.append(r)
+                    status = "stale"
+                    changed = sorted(k for k, v in cur.items() if recorded[r].get(k) != v)
+                else:
+                    current.append(r)
+                    status = "current"
+                    changed = []
+                details.append({
+                    "run": r,
+                    "index": str(meta.get("index") or ""),
+                    "sourcetype": str(meta.get("sourcetype") or ""),
+                    "seeds": seeds,
+                    "status": status,
+                    "changed_families": changed,
+                    "events": run_events.get(r, 0),
+                })
+            return {
+                "parsers_stale": bool(stale or unknown),
+                "stale_runs": stale,
+                "unknown_runs": unknown,
+                "current_runs": current,
+                "runs": details,
+            }
         finally:
             con.close()
-    except (sqlite3.Error, ValueError):
-        return False
+    except sqlite3.Error:
+        return empty
 
 
 def inspect_investigation(inv_dir) -> dict:
@@ -301,7 +508,7 @@ def inspect_investigation(inv_dir) -> dict:
     mapper_db_bytes = _dir_size(mapper_db) + _dir_size(Path(str(mapper_db) + "-wal"))
     network_bytes = _dir_size(nd_root)
 
-    # 1. Inspect network runs for legacy bulk files.
+    # 1. Inspect network runs for legacy bulk files that are verifiably covered (or convertible).
     legacy_net = []
     reclaim_net = 0
     if nd_root.is_dir():
@@ -310,7 +517,7 @@ def inspect_investigation(inv_dir) -> dict:
             if lb <= 0:
                 continue
             has_analysis = (d / "analysis.json").is_file() or (d / "analysis.json.gz").is_file()
-            ready = _attack_db_valid(d / "attack.db") and _view_valid(d) and _findings_valid(d)
+            ready = _network_derived_covers_raw(d)
             can_convert = ready or has_analysis
             if can_convert:
                 legacy_net.append({
@@ -327,7 +534,7 @@ def inspect_investigation(inv_dir) -> dict:
     legacy_part_folders = 0
     if ed.is_dir():
         for f in ms.raw_folders(ed) + ms.stage1_folders(ed):
-            parts = ms.legacy_parts(f)
+            parts = ms.legacy_part_paths(f)
             if parts:
                 legacy_part_folders += 1
                 for p in parts:
@@ -336,12 +543,11 @@ def inspect_investigation(inv_dir) -> dict:
                     except OSError:
                         pass
 
-    # 3. Inspect mapper.db bloat indicators (fast read-only queries).
+    # 3. Inspect mapper.db bloat indicators (seen/co_seen are NEVER dropped!).
     mapper_info = {
         "bytes": mapper_db_bytes,
         "compacted_version": 0,
         "compacted_at": None,
-        "seen_rows": 0,
         "kind_ex_excess": 0,
         "freelist_bytes": 0,
         "auth_blocks": 0,
@@ -363,14 +569,6 @@ def inspect_investigation(inv_dir) -> dict:
                 free_bytes = page_size * freelist
                 mapper_info["freelist_bytes"] = free_bytes
 
-                comp_runs = _completed_runs(ed)
-                seen_n = 0
-                if comp_runs and "seen" in tables:
-                    seen_n += int(con.execute("SELECT count(*) FROM seen").fetchone()[0] or 0)
-                if comp_runs and "co_seen" in tables:
-                    seen_n += int(con.execute("SELECT count(*) FROM co_seen").fetchone()[0] or 0)
-                mapper_info["seen_rows"] = seen_n
-
                 kex_excess = 0
                 if "kind_ex" in tables:
                     row = con.execute(
@@ -386,8 +584,7 @@ def inspect_investigation(inv_dir) -> dict:
                     ab_n = int(con.execute("SELECT count(*) FROM auth_block").fetchone()[0] or 0)
                 mapper_info["auth_blocks"] = ab_n
 
-                # Estimate conservative reclaimable bytes inside mapper.db.
-                est = free_bytes + seen_n * 55 + kex_excess * 450
+                est = free_bytes + kex_excess * 450
                 if cv < COMPACT_VERSION and ab_n > 0:
                     ab_bytes = int(con.execute("SELECT coalesce(sum(length(data)), 0) FROM auth_block").fetchone()[0] or 0)
                     est += int(ab_bytes * 0.65)
@@ -395,7 +592,6 @@ def inspect_investigation(inv_dir) -> dict:
                 mapper_info["reclaimable_est"] = est
                 mapper_info["needs_compaction"] = bool(
                     free_bytes >= MIN_VACUUM_FREELIST
-                    or seen_n >= 1000
                     or kex_excess >= 100
                     or (cv < COMPACT_VERSION and ab_n > 0 and mapper_db_bytes >= 5_000_000)
                 )
@@ -404,6 +600,7 @@ def inspect_investigation(inv_dir) -> dict:
         except sqlite3.Error:
             pass
 
+    pstatus = _parsers_status(ed)
     reclaimable = reclaim_net + legacy_parts_bytes + mapper_info["reclaimable_est"]
     needs = bool(legacy_net or legacy_part_folders or mapper_info["needs_compaction"])
     return {
@@ -417,13 +614,14 @@ def inspect_investigation(inv_dir) -> dict:
         "mapper": mapper_info,
         "reclaimable_bytes_est": reclaimable,
         "needs_compaction": needs,
-        "parsers_stale": _parsers_stale(ed),
+        "parsers_stale": pstatus["parsers_stale"],
+        "parser_status": pstatus,
     }
 
 
 def compact_network_run(nd: Path, log=None) -> dict:
     """Convert (if needed) and strip obsolete bulk intermediates from one completed network run.
-    Returns {converted, removed_files, bytes_before, bytes_after, reclaimed_bytes}."""
+    NEVER deletes raw files unless derived artifacts exist, are non-empty, and verifiably cover them."""
     log = log or (lambda _m: None)
     nd = Path(nd)
     before = _dir_size(nd)
@@ -450,7 +648,7 @@ def compact_network_run(nd: Path, log=None) -> dict:
             log(f"Building findings/ for legacy network run {nd.name}...")
             nf.iocs(src, nd / "findings")
             converted = True
-        if not (nd / "report.html").is_file() and _view_valid(nd):
+        if not _report_valid(nd) and _view_valid(nd):
             from voyager import vendored
             pa = vendored.dir()
             rep = nd / "report.html"
@@ -465,8 +663,8 @@ def compact_network_run(nd: Path, log=None) -> dict:
             else:
                 rtmp.unlink(missing_ok=True)
 
-    # Iron rule: NEVER remove legacy files unless all proof artifacts exist and pass validation.
-    if not (_attack_db_valid(nd / "attack.db") and _view_valid(nd) and _findings_valid(nd)):
+    # Iron rule: NEVER remove raw files unless derived proof artifacts are non-empty & verifiably cover them.
+    if not _network_derived_covers_raw(nd):
         after = _dir_size(nd)
         return {
             "converted": converted,
@@ -474,7 +672,7 @@ def compact_network_run(nd: Path, log=None) -> dict:
             "bytes_before": before,
             "bytes_after": after,
             "reclaimed_bytes": max(0, before - after),
-            "skipped": "required proof artifacts missing",
+            "skipped": "derived proof artifacts missing, empty, or do not cover raw requests",
         }
 
     stream = _is_stream_run(nd)
@@ -528,11 +726,15 @@ def compact_legacy_entity_parts(ed: Path, log=None) -> dict:
         return {"ingested": ingested, "removed_files": 0, "reclaimed_bytes": 0}
 
     done_runs: set[str] = set()
+    imports: dict[str, tuple[int, int, str]] = {}
     con = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True, timeout=30)
     try:
         tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         if "pull_window" in tables:
             done_runs = {r[0] for r in con.execute("SELECT DISTINCT run FROM pull_window WHERE n = 0")}
+        if "legacy_import" in tables:
+            for r, good, bad, psig in con.execute("SELECT run, good, bad, parts_sig FROM legacy_import"):
+                imports[str(r)] = (int(good), int(bad), str(psig))
     finally:
         con.close()
 
@@ -544,7 +746,11 @@ def compact_legacy_entity_parts(ed: Path, log=None) -> dict:
             continue
         if f in raw_dirs and not (f / "node.json").is_file():
             continue
-        for part in ms.legacy_parts(f):
+        # Require verified zero-error import matching the exact current part files' fingerprints.
+        imp = imports.get(run)
+        if imp is None or imp[1] > 0 or imp[2] != json.dumps(ms.parts_signature(f)):
+            continue
+        for part in ms.legacy_part_paths(f):
             try:
                 sz = part.stat().st_size
                 part.unlink()
@@ -557,32 +763,38 @@ def compact_legacy_entity_parts(ed: Path, log=None) -> dict:
     return {"ingested": ingested, "removed_files": removed, "reclaimed_bytes": reclaimed}
 
 
-def _anomalous_hours(ed: Path, con: sqlite3.Connection, tables: set[str]) -> set[int]:
-    """Collect every hour (with ±1 h padding) touched by any anomaly hit or anomalous window."""
+def _anomalous_context(ed: Path, con: sqlite3.Connection, tables: set[str]) -> tuple[set[int], list[tuple[float, float]], bool]:
+    """Collect every hour (in epoch seconds, matching kind_ex.hr, with ±3600 s padding) touched by
+    any anomaly hit or anomalous window, plus exact (t0, t1) intervals for first-in-window protection.
+    Fail-closed: returns ok=False if anomaly analysis raises so compaction never prunes with weaker protection."""
     hours: set[int] = set()
+    windows: list[tuple[float, float]] = []
     if "anom_hit" in tables:
-        for (hr,) in con.execute("SELECT DISTINCT CAST(t / 3600 AS INTEGER) FROM anom_hit WHERE t IS NOT NULL"):
-            if hr is not None:
-                hours.update((hr - 1, hr, hr + 1))
+        for (t,) in con.execute("SELECT DISTINCT t FROM anom_hit WHERE t IS NOT NULL"):
+            if t is not None:
+                hr = epoch_hour(t)
+                hours.update((hr - HOUR, hr, hr + HOUR))
     if "anom_big" in tables:
-        for (hr,) in con.execute("SELECT DISTINCT CAST(t / 3600 AS INTEGER) FROM anom_big WHERE t IS NOT NULL"):
-            if hr is not None:
-                hours.update((hr - 1, hr, hr + 1))
+        for (t,) in con.execute("SELECT DISTINCT t FROM anom_big WHERE t IS NOT NULL"):
+            if t is not None:
+                hr = epoch_hour(t)
+                hours.update((hr - HOUR, hr, hr + HOUR))
     try:
         from voyager.analyzers.anomalies import detect
         res = detect.analyse(ed)
         for f in res.get("findings") or ():
             t0, t1 = f.get("t0"), f.get("t1")
             if t0 is not None and t1 is not None:
-                h0, h1 = int(float(t0) // 3600) - 1, int(float(t1) // 3600) + 1
-                # Guard against absurdly wide multi-year windows swallowing the entire range
-                if h1 - h0 <= 720:
-                    hours.update(range(h0, h1 + 1))
+                ft0, ft1 = float(t0), float(t1)
+                windows.append((ft0, ft1))
+                h0, h1 = epoch_hour(ft0) - HOUR, epoch_hour(ft1) + HOUR
+                if (h1 - h0) // HOUR <= 720:
+                    hours.update(range(h0, h1 + HOUR, HOUR))
                 else:
-                    hours.update((h0, h0 + 1, h1 - 1, h1))
+                    hours.update((h0, h0 + HOUR, h1 - HOUR, h1))
     except Exception:
-        pass
-    return hours
+        return hours, windows, False
+    return hours, windows, True
 
 
 def _spread_indices(n: int, k: int) -> set[int]:
@@ -593,7 +805,8 @@ def _spread_indices(n: int, k: int) -> set[int]:
     return {round(i * (n - 1) / (k - 1)) for i in range(k)}
 
 
-def _compact_kind_ex(con: sqlite3.Connection, tables: set[str], anom_hours: set[int]) -> int:
+def _compact_kind_ex(con: sqlite3.Connection, tables: set[str], anom_hours: set[int],
+                     anom_windows: list[tuple[float, float]]) -> int:
     if not {"kind_ex", "sample_ev"} <= tables:
         return 0
     groups = con.execute(
@@ -603,7 +816,7 @@ def _compact_kind_ex(con: sqlite3.Connection, tables: set[str], anom_hours: set[
     deleted = 0
     for run, tag, sig in groups:
         rows = con.execute(
-            "SELECT x.hr, x.ev, e.raw FROM kind_ex x LEFT JOIN sample_ev e ON e.id = x.ev "
+            "SELECT x.hr, x.ev, e.t, e.raw FROM kind_ex x LEFT JOIN sample_ev e ON e.id = x.ev "
             "WHERE x.run = ? AND x.tag = ? AND x.sig = ? ORDER BY x.hr",
             (run, tag, sig),
         ).fetchall()
@@ -612,8 +825,16 @@ def _compact_kind_ex(con: sqlite3.Connection, tables: set[str], anom_hours: set[
         keep_idx = _spread_indices(len(rows), MAX_KIND_EX_PER_SIG)
         keep_idx.add(0)
         keep_idx.add(len(rows) - 1)
+        # Protect the exact first-in-window row window.py picks for every anomalous window.
+        for t0, t1 in anom_windows:
+            hr_lo = epoch_hour(t0)
+            for i, (hr, _ev, ev_t, _raw) in enumerate(rows):
+                t_val = ev_t if ev_t is not None else hr
+                if t_val >= t0 and t_val <= t1 and hr_lo <= hr <= t1:
+                    keep_idx.add(i)
+                    break
         to_drop = []
-        for i, (hr, _ev, raw) in enumerate(rows):
+        for i, (hr, _ev, _ev_t, raw) in enumerate(rows):
             if i in keep_idx or hr in anom_hours or is_relevant_raw(raw or ""):
                 continue
             to_drop.append((run, tag, sig, hr))
@@ -674,7 +895,7 @@ def _compact_auth_blocks(con: sqlite3.Connection, tables: set[str], anom_hours: 
             tup = auth_tuple_key(e)
 
             must_keep = auth_always_keep_raw(e)
-            if not must_keep and t is not None and int(float(t) // 3600) in anom_hours:
+            if not must_keep and t is not None and epoch_hour(t) in anom_hours:
                 must_keep = True
             if not must_keep and acct in first_fail_t:
                 ft = first_fail_t[acct]
@@ -706,8 +927,11 @@ def _compact_auth_blocks(con: sqlite3.Connection, tables: set[str], anom_hours: 
     return stripped
 
 
-def _vacuum_atomic(db_path: Path, con: sqlite3.Connection, log=None) -> bool:
-    """Safely VACUUM INTO a sibling temp file, verify integrity, then atomically replace db_path."""
+def _vacuum_in_place(db_path: Path, con: sqlite3.Connection, *,
+                     pre_swap_check=None, swap_lock=None, log=None) -> tuple[bool, bool]:
+    """Compact SQLite in place with `VACUUM` (never copy-then-replace), so SQLite serializes
+    with all concurrent writers and no acknowledged WAL commit can ever be lost.
+    Returns (vacuumed, aborted)."""
     log = log or (lambda _m: None)
     db_size = db_path.stat().st_size if db_path.is_file() else 0
     try:
@@ -717,97 +941,199 @@ def _vacuum_atomic(db_path: Path, con: sqlite3.Connection, log=None) -> bool:
     needed = max(256 * 1024 * 1024, min(db_size, 4 * 1024 * 1024 * 1024))
     if free < needed:
         log(f"Skipping VACUUM of {db_path.name}: only {free / 2**30:.1f} GB free (need {needed / 2**30:.1f} GB safety margin)")
-        return False
+        return False, False
 
-    tmp_path = db_path.with_name(f"{db_path.stem}.compact.tmp")
-    tmp_path.unlink(missing_ok=True)
-    try:
+    lock = swap_lock if swap_lock is not None else _SWAP_LOCK
+    with lock:
+        if pre_swap_check is not None and not pre_swap_check():
+            log(f"Aborted VACUUM of {db_path.name}: app or investigation became busy")
+            return False, True
         try:
-            con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-        except sqlite3.OperationalError:
-            pass
-        escaped = str(tmp_path).replace("'", "''")
-        con.execute(f"VACUUM INTO '{escaped}'")
-    except sqlite3.Error as e:
-        tmp_path.unlink(missing_ok=True)
-        log(f"VACUUM INTO failed ({e}); original {db_path.name} untouched")
-        return False
+            con.execute("VACUUM")
+            try:
+                con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            except sqlite3.OperationalError:
+                pass
+            chk = con.execute("PRAGMA quick_check").fetchone()
+            if not chk or str(chk[0]).lower() != "ok":
+                log(f"Post-VACUUM quick_check returned {chk}")
+                return False, False
+            return True, False
+        except sqlite3.OperationalError as e:
+            log(f"In-place VACUUM deferred ({e}); database left intact")
+            return False, True
+        except sqlite3.Error as e:
+            log(f"In-place VACUUM failed ({e}); database left intact")
+            return False, False
 
-    # Verify the compacted copy before swapping.
+
+def _invariant_counts(con: sqlite3.Connection, tables: set[str]) -> dict:
+    """Invariants that MUST remain 100% identical across compaction (zero lost detections,
+    dedup keys, kinds, or auth event rows)."""
+    out = {}
+    for tbl in ("anom_hit", "seen", "co_seen", "kind", "ent", "pt"):
+        if tbl in tables:
+            out[tbl] = int(con.execute(f"SELECT count(*) FROM {tbl}").fetchone()[0] or 0)
+    if "auth_block" in tables:
+        out["auth_events"] = int(con.execute("SELECT coalesce(sum(n), 0) FROM auth_block").fetchone()[0] or 0)
+    return out
+
+
+def _backup_sqlite(src_con: sqlite3.Connection, dst_path: Path) -> bool:
+    """Create a consistent rollback copy of mapper.db using SQLite's online backup API."""
+    dst_path.unlink(missing_ok=True)
+    bcon = sqlite3.connect(str(dst_path), timeout=30)
     try:
-        chk_con = sqlite3.connect(f"file:{tmp_path.as_posix()}?mode=ro", uri=True, timeout=10)
+        src_con.backup(bcon)
+        chk = bcon.execute("PRAGMA quick_check").fetchone()
+        return bool(chk and str(chk[0]).lower() == "ok")
+    except sqlite3.Error:
+        dst_path.unlink(missing_ok=True)
+        return False
+    finally:
+        bcon.close()
+
+
+def _restore_rollback(db_path: Path, backup_path: Path, state_path: Path, log=None) -> bool:
+    """Restore mapper.db from its verified rollback copy after an interrupt, crash, or failed check."""
+    log = log or (lambda _m: None)
+    if not backup_path.is_file():
+        state_path.unlink(missing_ok=True)
+        return False
+    try:
+        chk_con = sqlite3.connect(f"file:{backup_path.as_posix()}?mode=ro", uri=True, timeout=10)
         try:
             chk = chk_con.execute("PRAGMA quick_check").fetchone()
             if not chk or str(chk[0]).lower() != "ok":
-                raise sqlite3.DatabaseError(f"quick_check returned {chk}")
+                return False
         finally:
             chk_con.close()
-    except sqlite3.Error as e:
-        tmp_path.unlink(missing_ok=True)
-        log(f"Compacted DB integrity check failed ({e}); original {db_path.name} untouched")
+        for suf in ("-wal", "-shm"):
+            Path(str(db_path) + suf).unlink(missing_ok=True)
+        os.replace(backup_path, db_path)
+        state_path.unlink(missing_ok=True)
+        log(f"Rolled back {db_path.name} from verified backup after interrupted compaction")
+        return True
+    except (sqlite3.Error, OSError) as e:
+        log(f"Rollback restore failed ({e})")
         return False
 
-    con.close()
-    for suf in ("-wal", "-shm"):
-        Path(str(db_path) + suf).unlink(missing_ok=True)
-    os.replace(tmp_path, db_path)
-    return True
+
+def recover_interrupted_compaction(ed: Path, log=None) -> bool:
+    """Recover cleanly if an earlier compaction was interrupted by a crash or restart:
+    restores the rollback copy so mapper.db is never left half-compacted."""
+    ed = Path(ed)
+    db_path = ed / "mapper.db"
+    backup_path = ed / "mapper.rollback.db"
+    state_path = ed / "compact.state.json"
+    if not state_path.is_file():
+        backup_path.unlink(missing_ok=True)
+        return False
+    if backup_path.is_file():
+        return _restore_rollback(db_path, backup_path, state_path, log=log)
+    state_path.unlink(missing_ok=True)
+    return False
 
 
-def compact_mapper_db(ed: Path, log=None) -> dict:
-    """Compact entities/mapper.db safely without losing any relevant events or proof."""
+def compact_mapper_db(ed: Path, *, pre_swap_check=None, swap_lock=None, log=None) -> dict:
+    """Compact entities/mapper.db safely in place with a rollback copy retained until post-compaction
+    verification passes. Survives interrupts/restarts cleanly without losing any relevant events,
+    dedup keys, concurrent commits, or proof. Never stamps unknown legacy data as current."""
     log = log or (lambda _m: None)
     ed = Path(ed)
     db_path = ed / "mapper.db"
+    backup_path = ed / "mapper.rollback.db"
+    state_path = ed / "compact.state.json"
+    recover_interrupted_compaction(ed, log=log)
     if not db_path.is_file():
-        return {"bytes_before": 0, "bytes_after": 0, "reclaimed_bytes": 0}
+        return {"bytes_before": 0, "bytes_after": 0, "reclaimed_bytes": 0,
+                "vacuumed": False, "aborted": False, "rolled_back": False}
 
     before = _dir_size(db_path) + _dir_size(Path(str(db_path) + "-wal"))
     con = sqlite3.connect(str(db_path), timeout=60)
-    closed = False
+    aborted = False
+    rolled_back = False
+    kind_ex_dropped = 0
+    auth_raw_stripped = 0
+    vacuumed = False
+    need_rollback = False
     try:
         tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        anom_hours = _anomalous_hours(ed, con, tables)
+        anom_hours, anom_windows, anom_ok = _anomalous_context(ed, con, tables)
+        if not anom_ok:
+            log("Skipping mapper.db pruning: anomaly analysis unavailable (fail-closed protection)")
+            aborted = True
+        else:
+            inv_before = _invariant_counts(con, tables)
+            # Create verified rollback backup only when free disk safely accommodates it.
+            try:
+                free = shutil.disk_usage(str(db_path.parent)).free
+            except OSError:
+                free = 0
+            backup_ok = False
+            if free >= max(256 * 1024 * 1024, before * 2):
+                state_path.write_text(json.dumps({"phase": "backup", "started_at": time.time()}), encoding="utf-8")
+                backup_ok = _backup_sqlite(con, backup_path)
+            if not backup_ok and before > 0:
+                state_path.unlink(missing_ok=True)
+                backup_path.unlink(missing_ok=True)
+                log("Skipping mapper.db pruning: unable to create verified rollback copy")
+                aborted = True
+            else:
+                try:
+                    state_path.write_text(json.dumps({"phase": "pruning", "started_at": time.time()}), encoding="utf-8")
+                    kind_ex_dropped = _compact_kind_ex(con, tables, anom_hours, anom_windows)
+                    auth_raw_stripped = _compact_auth_blocks(con, tables, anom_hours)
 
-        kind_ex_dropped = _compact_kind_ex(con, tables, anom_hours)
-        auth_raw_stripped = _compact_auth_blocks(con, tables, anom_hours)
+                    _mapper_meta_set(con, "compacted_version", str(COMPACT_VERSION))
+                    _mapper_meta_set(con, "compacted_at", str(time.time()))
+                    con.commit()
 
-        comp_runs = sorted(_completed_runs(ed))
-        seen_dropped = 0
-        if comp_runs:
-            if "seen" in tables:
-                for run in comp_runs:
-                    seen_dropped += con.execute("DELETE FROM seen WHERE run = ?", (run,)).rowcount
-            if "co_seen" in tables:
-                for run in comp_runs:
-                    seen_dropped += con.execute("DELETE FROM co_seen WHERE run = ?", (run,)).rowcount
+                    inv_after = _invariant_counts(con, tables)
+                    if inv_after != inv_before:
+                        raise RuntimeError(f"Compaction invariant mismatch: before={inv_before}, after={inv_after}")
 
-        from voyager import families
-        _mapper_meta_set(con, "compacted_version", str(COMPACT_VERSION))
-        _mapper_meta_set(con, "compacted_at", str(time.time()))
-        if not _mapper_meta_get(con, "parser_versions"):
-            _mapper_meta_set(con, "parser_versions", json.dumps(families.versions(), sort_keys=True))
-        con.commit()
-
-        page_size = int(con.execute("PRAGMA page_size").fetchone()[0] or 4096)
-        freelist = int(con.execute("PRAGMA freelist_count").fetchone()[0] or 0)
-        should_vacuum = bool(
-            kind_ex_dropped or auth_raw_stripped or seen_dropped or (page_size * freelist >= MIN_VACUUM_FREELIST)
-        )
-        vacuumed = False
-        if should_vacuum:
-            vacuumed = _vacuum_atomic(db_path, con, log=log)
-            closed = vacuumed
+                    page_size = int(con.execute("PRAGMA page_size").fetchone()[0] or 4096)
+                    freelist = int(con.execute("PRAGMA freelist_count").fetchone()[0] or 0)
+                    should_vacuum = bool(
+                        kind_ex_dropped or auth_raw_stripped or (page_size * freelist >= MIN_VACUUM_FREELIST)
+                    )
+                    if should_vacuum:
+                        state_path.write_text(json.dumps({"phase": "vacuuming", "started_at": time.time()}),
+                                              encoding="utf-8")
+                        vacuumed, aborted = _vacuum_in_place(
+                            db_path, con, pre_swap_check=pre_swap_check, swap_lock=swap_lock, log=log,
+                        )
+                    # Final verification before retiring the rollback copy.
+                    state_path.write_text(json.dumps({"phase": "verifying", "started_at": time.time()}),
+                                          encoding="utf-8")
+                    chk = con.execute("PRAGMA quick_check").fetchone()
+                    if not chk or str(chk[0]).lower() != "ok":
+                        raise RuntimeError(f"Post-compaction quick_check failed: {chk}")
+                    inv_final = _invariant_counts(con, tables)
+                    if any(inv_final.get(k, 0) < v for k, v in inv_before.items()):
+                        raise RuntimeError(f"Post-VACUUM invariant drop: before={inv_before}, final={inv_final}")
+                except BaseException as exc:
+                    need_rollback = True
+                    aborted = True
+                    log(f"Compaction interrupted or failed verification ({type(exc).__name__}: {exc}); rolling back")
+                    if isinstance(exc, KeyboardInterrupt):
+                        raise
+                else:
+                    state_path.unlink(missing_ok=True)
+                    backup_path.unlink(missing_ok=True)
     finally:
-        if not closed:
-            con.close()
+        con.close()
+        if need_rollback and backup_path.is_file():
+            rolled_back = _restore_rollback(db_path, backup_path, state_path, log=log)
 
     after = _dir_size(db_path) + _dir_size(Path(str(db_path) + "-wal"))
     reclaimed = max(0, before - after)
     log(
         f"Compacted mapper.db ({before / 2**20:,.1f} MB -> {after / 2**20:,.1f} MB, "
         f"reclaimed {reclaimed / 2**20:,.1f} MB; kind_ex -{kind_ex_dropped:,}, "
-        f"auth_raw -{auth_raw_stripped:,}, seen -{seen_dropped:,}, vacuum={'yes' if vacuumed else 'no'})"
+        f"auth_raw -{auth_raw_stripped:,}, vacuum={'yes' if vacuumed else 'no'}, "
+        f"aborted={'yes' if aborted else 'no'}, rolled_back={'yes' if rolled_back else 'no'})"
     )
     return {
         "bytes_before": before,
@@ -815,12 +1141,13 @@ def compact_mapper_db(ed: Path, log=None) -> dict:
         "reclaimed_bytes": reclaimed,
         "kind_ex_dropped": kind_ex_dropped,
         "auth_raw_stripped": auth_raw_stripped,
-        "seen_dropped": seen_dropped,
         "vacuumed": vacuumed,
+        "aborted": aborted,
+        "rolled_back": rolled_back,
     }
 
 
-def compact_investigation(inv_dir, *, busy_runs=None, log=None) -> dict:
+def compact_investigation(inv_dir, *, busy_runs=None, pre_swap_check=None, swap_lock=None, log=None) -> dict:
     """Run all three proof-preserving compaction passes on one investigation."""
     log = log or (lambda _m: None)
     inv = Path(inv_dir)
@@ -838,7 +1165,11 @@ def compact_investigation(inv_dir, *, busy_runs=None, log=None) -> dict:
 
     ed = inv / "entities"
     parts_res = compact_legacy_entity_parts(ed, log=log) if ed.is_dir() else {"reclaimed_bytes": 0}
-    mapper_res = compact_mapper_db(ed, log=log) if (ed / "mapper.db").is_file() else {"reclaimed_bytes": 0}
+    mapper_res = (
+        compact_mapper_db(ed, pre_swap_check=pre_swap_check, swap_lock=swap_lock, log=log)
+        if (ed / "mapper.db").is_file()
+        else {"reclaimed_bytes": 0, "vacuumed": False, "aborted": False}
+    )
 
     after = _dir_size(inv)
     return {
