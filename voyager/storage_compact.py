@@ -33,14 +33,17 @@ live ingestion):
      NTLMv1/RC4/DES, explicit-cred, credential/rule-matching, or hash-bearing
      event, plus first + last raw samples per `(account, target_host, src_ip,
      via, result)`.
-   - Runs `VACUUM INTO` + `PRAGMA quick_check` + exclusive pre-swap verification
-     (`BEGIN EXCLUSIVE`, `PRAGMA data_version`, row-state signature, and caller
-     idle/job lock check) before atomic `os.replace`, aborting cleanly without
-     swapping if anything changed while `VACUUM INTO` ran.
+   - Requires a verified mandatory `mapper.backup.db` safety copy before pruning
+     (no disk space means do not prune; never auto-restored), recomputes anomalous
+     protection inside `BEGIN IMMEDIATE`, verifies protected proof parity before
+     `COMMIT` (rolling back on mismatch), runs in-place `VACUUM`, and keeps the
+     backup unless post-VACUUM integrity, proof parity, and report + Credentials
+     found parity all pass cleanly.
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
 import ipaddress
 import json
 import os
@@ -215,7 +218,8 @@ def _dir_size(path: Path) -> int:
 
 
 def _attack_db_info(db_path: Path) -> dict | None:
-    """Verify attack.db integrity and non-empty derived tables; returns parsed meta dict or None."""
+    """Verify attack.db integrity, non-empty derived tables, complete join integrity, and
+    exact reconciliation against stored store_meta counts; returns parsed info dict or None."""
     if not db_path.is_file() or db_path.stat().st_size == 0:
         return None
     try:
@@ -229,24 +233,47 @@ def _attack_db_info(db_path: Path) -> dict | None:
                 return None
             n_pay = int(con.execute("SELECT count(*) FROM payload").fetchone()[0] or 0)
             n_grp = int(con.execute("SELECT count(*) FROM grp").fetchone()[0] or 0)
-            if n_pay <= 0 or n_grp <= 0:
+            n_tgt = int(con.execute("SELECT count(*) FROM target").fetchone()[0] or 0)
+            n_ip = int(con.execute("SELECT count(*) FROM ip").fetchone()[0] or 0)
+            n_sip = int(con.execute("SELECT count(*) FROM srcset_ip").fetchone()[0] or 0)
+            if n_pay <= 0 or n_grp <= 0 or n_tgt <= 0 or n_ip <= 0 or n_sip <= 0:
                 return None
-            # Verify real consumer join (used by incident/http_match.py and incident/network.py) returns rows.
+            # Every group row must join cleanly to valid payload and target rows (zero orphaned groups).
             joined = int(con.execute(
                 "SELECT count(*) FROM payload p JOIN target t ON t.id = p.target JOIN grp g ON g.payload = p.id"
             ).fetchone()[0] or 0)
-            if joined <= 0:
+            if joined != n_grp:
                 return None
             meta = dict(con.execute("SELECT key, value FROM meta"))
             store_raw = meta.get("store")
             if not store_raw:
                 return None
             store_meta = json.loads(store_raw)
-            if not isinstance(store_meta, dict) or int(store_meta.get("payloads") or 0) <= 0:
+            if not isinstance(store_meta, dict):
                 return None
+            if int(store_meta.get("payloads") or 0) != n_pay:
+                return None
+            if int(store_meta.get("groups") or 0) != n_grp:
+                return None
+            if "targets" in store_meta and int(store_meta.get("targets") or 0) != n_tgt:
+                return None
+            if "srcsets" in store_meta and "srcset" in tables:
+                n_ss = int(con.execute("SELECT count(*) FROM srcset").fetchone()[0] or 0)
+                if int(store_meta.get("srcsets") or 0) != n_ss:
+                    return None
+            db_targets = {(str(s or ""), str(p or "")) for s, p in con.execute("SELECT site, path FROM target")}
+            db_max_grp_reqs = {
+                (str(s or ""), str(p or "")): int(mr or 0)
+                for s, p, mr in con.execute(
+                    "SELECT t.site, t.path, max(g.requests) FROM grp g JOIN target t ON t.id = g.target GROUP BY t.id"
+                )
+            }
             ameta = json.loads(meta.get("analysis_meta") or "{}")
-            return {"payloads": n_pay, "groups": n_grp, "store": store_meta,
-                    "analysis_meta": ameta if isinstance(ameta, dict) else {}}
+            return {
+                "payloads": n_pay, "groups": n_grp, "targets": n_tgt, "joined": joined,
+                "db_targets": db_targets, "db_max_grp_reqs": db_max_grp_reqs,
+                "store": store_meta, "analysis_meta": ameta if isinstance(ameta, dict) else {},
+            }
         finally:
             con.close()
     except (sqlite3.Error, ValueError, TypeError):
@@ -331,27 +358,114 @@ def _report_valid(nd: Path) -> bool:
         return False
 
 
+def _scan_raw_requests(rq: Path) -> dict | None:
+    """Stream one raw requests.jsonl(.gz) file directly to compute live uncompressed SHA256 and
+    reconciliation counts (never trusting a cached sidecar)."""
+    import gzip
+    h = hashlib.sha256()
+    lines = 0
+    targets: set[tuple[str, str]] = set()
+    reqs_by_target: dict[tuple[str, str], int] = {}
+    try:
+        opener = gzip.open if rq.name.endswith(".gz") else open
+        with opener(rq, "rb") as fh:
+            for raw_line in fh:
+                h.update(raw_line)
+                stripped = raw_line.strip()
+                if not stripped:
+                    continue
+                obj = json.loads(stripped.decode("utf-8"))
+                if not isinstance(obj, dict):
+                    return None
+                r = obj.get("result", obj) if isinstance(obj.get("result"), dict) else obj
+                site = str(r.get("site") or "")
+                path = str(r.get("uri_path") or r.get("path") or "")
+                try:
+                    cnt = int(float(r.get("count") if r.get("count") is not None else 1))
+                except (TypeError, ValueError):
+                    return None
+                if cnt < 0:
+                    return None
+                lines += 1
+                key = (site, path)
+                targets.add(key)
+                reqs_by_target[key] = reqs_by_target.get(key, 0) + max(1, cnt)
+    except (OSError, ValueError, UnicodeDecodeError):
+        return None
+    if lines <= 0:
+        return None
+    return {
+        "sha256": h.hexdigest().lower(),
+        "lines": lines,
+        "targets": targets,
+        "reqs_by_target": reqs_by_target,
+    }
+
+
 def _network_derived_covers_raw(nd: Path) -> bool:
-    """Strict gate: every derived proof artifact must exist, be non-empty, and verifiably cover
-    any present raw requests.jsonl(.gz). When in doubt, returns False."""
+    """Strict fail-closed gate: every derived proof artifact must exist, reconcile internally,
+    carry a verified source_sha256 matching EVERY present raw requests sibling (.gz and plain),
+    and reconcile attack.db targets/counts against the raw requests."""
     adb = _attack_db_info(nd / "attack.db")
     if adb is None:
         return False
     if not (_view_valid(nd) and _findings_valid(nd) and _report_valid(nd)):
         return False
-    # Cross-check source_sha256 against requests.jsonl(.gz) whenever both are present.
+
+    # Reconcile analysis.view.json metadata with attack.db
+    try:
+        vdata = json.loads((nd / "analysis.view.json").read_text(encoding="utf-8"))
+        vv = (vdata.get("meta") or {}).get("voyager_view") or {}
+        if len(vdata.get("units") or []) > adb["payloads"]:
+            return False
+        if int(vv.get("attack_units") or 0) > adb["payloads"]:
+            return False
+        view_sha = str((vdata.get("meta") or {}).get("source_sha256") or "").strip().lower()
+    except (OSError, ValueError, TypeError, AttributeError):
+        return False
+
+    # If export/manifest.json exists, every planned window must be cleanly done (never unfinished/failed).
+    exp_man = nd / "export" / "manifest.json"
+    if exp_man.is_file():
+        try:
+            mdata = json.loads(exp_man.read_text(encoding="utf-8"))
+            wins = mdata.get("windows") if isinstance(mdata, dict) else None
+            if isinstance(wins, list) and any(
+                not isinstance(w, dict) or str(w.get("state") or "").lower() != "done" or w.get("truncated")
+                for w in wins
+            ):
+                return False
+        except (OSError, ValueError):
+            return False
+
     ameta = adb.get("analysis_meta") or {}
     want_sha = str(ameta.get("source_sha256") or "").strip().lower()
-    rq = next((nd / n for n in ("requests.jsonl.gz", "requests.jsonl") if (nd / n).is_file()), None)
-    if rq is not None and rq.stat().st_size > 0:
-        if want_sha:
-            try:
-                from voyager.network import merge as _nmerge
-                got_sha = str(_nmerge.requests_info(rq).get("sha256") or "").strip().lower()
-                if not got_sha or got_sha != want_sha:
-                    return False
-            except Exception:
+    if view_sha and want_sha and view_sha != want_sha:
+        return False
+
+    raw_files = [nd / n for n in ("requests.jsonl.gz", "requests.jsonl") if (nd / n).is_file()]
+    if raw_files:
+        # Fail closed when source_sha256 is missing for any present raw requests file.
+        if not want_sha:
+            return False
+        for rq in raw_files:
+            if rq.stat().st_size == 0:
                 return False
+            rinfo = _scan_raw_requests(rq)
+            if rinfo is None or rinfo["sha256"] != want_sha:
+                return False
+            # Reconcile attack.db targets and counts against the raw requests file.
+            if adb["targets"] > len(rinfo["targets"]):
+                return False
+            if not adb["db_targets"].issubset(rinfo["targets"]):
+                return False
+            for tkey, max_reqs in adb["db_max_grp_reqs"].items():
+                if max_reqs > rinfo["reqs_by_target"].get(tkey, 0):
+                    return False
+            for rec_k in ("input_records", "total_records", "records"):
+                rec_v = ameta.get(rec_k)
+                if isinstance(rec_v, int) and rec_v > 0 and rec_v != rinfo["lines"]:
+                    return False
     return True
 
 
@@ -449,6 +563,19 @@ def _parsers_status(ed: Path) -> dict:
                             recorded[str(r)] = v
                     except ValueError:
                         continue
+            run_windows: dict[str, set[int]] = {}
+            if "pull_window" in tables:
+                for r, wn in con.execute("SELECT run, n FROM pull_window"):
+                    run_windows.setdefault(str(r), set()).add(int(wn))
+            win_parsers: dict[str, dict[int, dict]] = {}
+            if "window_parsers" in tables:
+                for r, wn, v_raw in con.execute("SELECT run, n, versions FROM window_parsers"):
+                    try:
+                        v = json.loads(v_raw)
+                        if isinstance(v, dict):
+                            win_parsers.setdefault(str(r), {})[int(wn)] = v
+                    except ValueError:
+                        continue
             stale, unknown, current, details = [], [], [], []
             for r in sorted(runs):
                 meta = {}
@@ -464,7 +591,40 @@ def _parsers_status(ed: Path) -> dict:
                     seeds = [seed_by_slug[parts[1]]]
                 elif len(parts) >= 2 and parts[0] == "groups" and parts[1] in group_seeds:
                     seeds = list(group_seeds[parts[1]])
-                if r not in recorded:
+                wins = sorted(run_windows.get(r) or set())
+                wmap = win_parsers.get(r) or {}
+                all_wn = sorted(set(wins) | set(wmap))
+                stale_wins: list[int] = []
+                unknown_wins: list[int] = []
+                current_wins: list[int] = []
+                if all_wn and (wmap or r not in recorded):
+                    for wn in all_wn:
+                        if wn not in wmap:
+                            unknown_wins.append(wn)
+                        elif wmap[wn] != cur:
+                            stale_wins.append(wn)
+                        else:
+                            current_wins.append(wn)
+                    if stale_wins:
+                        stale.append(r)
+                        status = "stale"
+                        changed_set = {k for wn in stale_wins for k, v in cur.items() if wmap[wn].get(k) != v}
+                        if unknown_wins:
+                            changed_set.update(cur)
+                        changed = sorted(changed_set)
+                    elif unknown_wins:
+                        if current_wins:
+                            stale.append(r)
+                            status = "stale"
+                        else:
+                            unknown.append(r)
+                            status = "unknown"
+                        changed = sorted(cur)
+                    else:
+                        current.append(r)
+                        status = "current"
+                        changed = []
+                elif r not in recorded:
                     unknown.append(r)
                     status = "unknown"
                     changed = sorted(cur)
@@ -483,6 +643,9 @@ def _parsers_status(ed: Path) -> dict:
                     "seeds": seeds,
                     "status": status,
                     "changed_families": changed,
+                    "stale_windows": stale_wins,
+                    "unknown_windows": unknown_wins,
+                    "current_windows": current_wins,
                     "events": run_events.get(r, 0),
                 })
             return {
@@ -980,6 +1143,154 @@ def _invariant_counts(con: sqlite3.Connection, tables: set[str]) -> dict:
     return out
 
 
+def _protected_proof_snapshot(
+    con: sqlite3.Connection,
+    tables: set[str],
+    anom_hours: set[int],
+    anom_windows: list[tuple[float, float]],
+) -> dict:
+    """Capture exact content hashes of every protected kind_ex example and every protected auth_block
+    raw event BEFORE pruning so proof parity is verified before COMMIT and before removing backup."""
+    kind_proof: dict[tuple[str, str, str, int], str] = {}
+    if {"kind_ex", "sample_ev"} <= tables:
+        groups = con.execute("SELECT DISTINCT run, tag, sig FROM kind_ex").fetchall()
+        for run, tag, sig in groups:
+            rows = con.execute(
+                "SELECT x.hr, x.ev, e.t, e.raw FROM kind_ex x LEFT JOIN sample_ev e ON e.id = x.ev "
+                "WHERE x.run = ? AND x.tag = ? AND x.sig = ? ORDER BY x.hr",
+                (run, tag, sig),
+            ).fetchall()
+            if not rows:
+                continue
+            keep_idx = _spread_indices(len(rows), MAX_KIND_EX_PER_SIG)
+            keep_idx.add(0)
+            keep_idx.add(len(rows) - 1)
+            for t0, t1 in anom_windows:
+                hr_lo = epoch_hour(t0)
+                for i, (hr, _ev, ev_t, _raw) in enumerate(rows):
+                    t_val = ev_t if ev_t is not None else hr
+                    if t_val >= t0 and t_val <= t1 and hr_lo <= hr <= t1:
+                        keep_idx.add(i)
+                        break
+            for i, (hr, _ev, _ev_t, raw) in enumerate(rows):
+                if len(rows) <= MAX_KIND_EX_PER_SIG or i in keep_idx or hr in anom_hours or is_relevant_raw(raw or ""):
+                    kind_proof[(run, tag, sig, int(hr))] = hashlib.sha256((raw or "").encode("utf-8", "replace")).hexdigest()
+
+    auth_proof: dict[tuple[int, int], str] = {}
+    if "auth_block" in tables:
+        block_ids = [r[0] for r in con.execute("SELECT id FROM auth_block ORDER BY tmin, id")]
+        first_fail_t: dict[str, float | None] = {}
+        last_pos: dict[tuple, tuple[int, int]] = {}
+        for bid in block_ids:
+            data = con.execute("SELECT data FROM auth_block WHERE id = ?", (bid,)).fetchone()[0]
+            for seq, line in enumerate(zlib.decompress(data).split(b"\n")):
+                if not line:
+                    continue
+                x = json.loads(line)
+                t, e = x[0], x[-1]
+                acct = str(e.get("account") or "").lower()
+                if e.get("result") != "success":
+                    prev = first_fail_t.get(acct)
+                    if acct not in first_fail_t or (t is not None and (prev is None or t < prev)):
+                        first_fail_t[acct] = t
+                else:
+                    last_pos[auth_tuple_key(e)] = (bid, seq)
+        seen_counts: dict[tuple, int] = {}
+        seen_acct_src: set[tuple[str, str]] = set()
+        for bid in block_ids:
+            data = con.execute("SELECT data FROM auth_block WHERE id = ?", (bid,)).fetchone()[0]
+            for seq, line in enumerate(zlib.decompress(data).split(b"\n")):
+                if not line:
+                    continue
+                x = json.loads(line)
+                t, e = x[0], x[-1]
+                raw = e.get("raw") or ""
+                if not raw:
+                    continue
+                acct = str(e.get("account") or "").lower()
+                src = str(e.get("src_ip") or e.get("src_host") or "").lower()
+                tup = auth_tuple_key(e)
+                must_keep = auth_always_keep_raw(e)
+                if not must_keep and t is not None and epoch_hour(t) in anom_hours:
+                    must_keep = True
+                if not must_keep and acct in first_fail_t:
+                    ft = first_fail_t[acct]
+                    if ft is None or t is None or t >= ft:
+                        must_keep = True
+                if (acct, src) not in seen_acct_src:
+                    seen_acct_src.add((acct, src))
+                    must_keep = True
+                if not must_keep and last_pos.get(tup) == (bid, seq):
+                    must_keep = True
+                cnt = seen_counts.get(tup, 0)
+                if cnt < AUTH_RAW_SAMPLES:
+                    seen_counts[tup] = cnt + 1
+                    must_keep = True
+                if must_keep:
+                    auth_proof[(int(bid), int(seq))] = hashlib.sha256(str(raw).encode("utf-8", "replace")).hexdigest()
+    return {"kind_ex": kind_proof, "auth_raw": auth_proof}
+
+
+def _verify_protected_proof(con: sqlite3.Connection, tables: set[str], proof: dict) -> tuple[bool, str]:
+    """Verify every protected kind_ex example and auth_block raw row is still present with identical hash."""
+    kind_proof = proof.get("kind_ex") or {}
+    if kind_proof:
+        if not {"kind_ex", "sample_ev"} <= tables:
+            return False, "kind_ex/sample_ev missing"
+        for (run, tag, sig, hr), want_h in kind_proof.items():
+            row = con.execute(
+                "SELECT e.raw FROM kind_ex x JOIN sample_ev e ON e.id = x.ev "
+                "WHERE x.run = ? AND x.tag = ? AND x.sig = ? AND x.hr = ?",
+                (run, tag, sig, hr),
+            ).fetchone()
+            if row is None:
+                return False, f"protected kind_ex missing ({run}, {sig}, hr={hr})"
+            got_h = hashlib.sha256((row[0] or "").encode("utf-8", "replace")).hexdigest()
+            if got_h != want_h:
+                return False, f"protected kind_ex content changed ({run}, {sig}, hr={hr})"
+
+    auth_proof = proof.get("auth_raw") or {}
+    if auth_proof:
+        if "auth_block" not in tables:
+            return False, "auth_block missing"
+        by_bid: dict[int, list[tuple[int, str]]] = {}
+        for (bid, seq), want_h in auth_proof.items():
+            by_bid.setdefault(bid, []).append((seq, want_h))
+        for bid, items in by_bid.items():
+            row = con.execute("SELECT data FROM auth_block WHERE id = ?", (bid,)).fetchone()
+            if row is None:
+                return False, f"protected auth_block missing (id={bid})"
+            lines = [ln for ln in zlib.decompress(row[0]).split(b"\n") if ln]
+            for seq, want_h in items:
+                if seq >= len(lines):
+                    return False, f"protected auth row missing (block={bid}, seq={seq})"
+                e = json.loads(lines[seq])[-1]
+                raw = e.get("raw") or ""
+                if not raw:
+                    return False, f"protected auth raw stripped (block={bid}, seq={seq})"
+                got_h = hashlib.sha256(str(raw).encode("utf-8", "replace")).hexdigest()
+                if got_h != want_h:
+                    return False, f"protected auth raw changed (block={bid}, seq={seq})"
+    return True, ""
+
+
+def _report_parity_digest(ed: Path) -> tuple[str, list] | None:
+    """Compute a deterministic digest of the incident report markdown and Credentials found rows
+    so backup deletion verifies end-to-end report + credential parity (returns None if uncertain)."""
+    try:
+        from voyager.analyzers import incident
+        res, model, _, _ = incident.prepare(ed)
+        md = incident.markdown("Parity check", res, model)
+        md_sha = hashlib.sha256(md.encode("utf-8")).hexdigest()
+        creds_sig = [
+            (str(r.get("n") or ""), str(r.get("value") or ""), str(r.get("verdict") or ""), str(r.get("account") or ""))
+            for r in (model.get("creds") or ())
+        ]
+        return md_sha, creds_sig
+    except Exception:
+        return None
+
+
 def _backup_sqlite(src_con: sqlite3.Connection, dst_path: Path) -> bool:
     """Create a read-only safety snapshot of mapper.db using SQLite's online backup API.
     For manual owner-initiated inspection/restore only; NEVER auto-restored over live data."""
@@ -998,18 +1309,21 @@ def _backup_sqlite(src_con: sqlite3.Connection, dst_path: Path) -> bool:
 
 def compact_mapper_db(ed: Path, *, pre_swap_check=None, swap_lock=None, log=None) -> dict:
     """Compact entities/mapper.db safely in place using SQLite's own ACID transactions:
-    - All pruning runs inside ONE `BEGIN IMMEDIATE` transaction; invariants are checked inside
-      that transaction before `COMMIT` (rolling back via SQLite `ROLLBACK` on any mismatch).
-    - In-place `VACUUM` runs atomically through SQLite's journal with zero file swaps.
-    - An optional read-only `mapper.backup.db` safety copy is kept only until post-VACUUM
-      `PRAGMA quick_check` passes and is NEVER auto-restored over live database files."""
+    - Requires enough disk space and a verified read-only `mapper.backup.db` safety copy BEFORE pruning
+      (no space for backup means do not prune; never auto-restored over live database files).
+    - Recomputes `_anomalous_context` INSIDE `BEGIN IMMEDIATE` so no concurrent writer can slip a new
+      anomalous hit between context analysis and pruning.
+    - Verifies table invariants AND exact protected proof parity (kind_ex examples + auth_block raw)
+      inside the transaction before `COMMIT` (SQLite `ROLLBACK` on any mismatch).
+    - Keeps `mapper.backup.db` unless post-VACUUM `PRAGMA quick_check`, protected proof parity, AND
+      end-to-end report + Credentials found parity all pass cleanly with zero uncertainty."""
     log = log or (lambda _m: None)
     ed = Path(ed)
     db_path = ed / "mapper.db"
     backup_path = ed / "mapper.backup.db"
     if not db_path.is_file():
         return {"bytes_before": 0, "bytes_after": 0, "reclaimed_bytes": 0,
-                "vacuumed": False, "aborted": False, "rolled_back": False}
+                "vacuumed": False, "aborted": False, "rolled_back": False, "backup_removed": False}
 
     before = _dir_size(db_path) + _dir_size(Path(str(db_path) + "-wal"))
     con = sqlite3.connect(str(db_path), isolation_level=None, timeout=BUSY_TIMEOUT_S)
@@ -1018,42 +1332,61 @@ def compact_mapper_db(ed: Path, *, pre_swap_check=None, swap_lock=None, log=None
     kind_ex_dropped = 0
     auth_raw_stripped = 0
     vacuumed = False
+    made_backup = False
+    backup_removed = False
     try:
         con.execute(f"PRAGMA busy_timeout={BUSY_TIMEOUT_S * 1000}")
-        tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        anom_hours, anom_windows, anom_ok = _anomalous_context(ed, con, tables)
-        if not anom_ok:
-            log("Skipping mapper.db pruning: anomaly analysis unavailable (fail-closed protection)")
-            aborted = True
-        else:
-            # Optional read-only safety snapshot (never auto-restored; removed once verified).
-            made_backup = False
-            try:
-                free = shutil.disk_usage(str(db_path.parent)).free
-            except OSError:
-                free = 0
-            if before > 0 and free >= max(256 * 1024 * 1024, before * 2):
+        # 1. Mandatory safety backup BEFORE pruning: no room or failed backup -> abort without touching DB.
+        try:
+            free = shutil.disk_usage(str(db_path.parent)).free
+        except OSError:
+            free = 0
+        if before > 0:
+            needed = max(256 * 1024 * 1024, before * 2)
+            if free < needed:
+                log(f"Skipping mapper.db pruning: only {free / 2**20:,.1f} MB free "
+                    f"(need {needed / 2**20:,.1f} MB for mandatory safety backup)")
+                aborted = True
+            else:
                 made_backup = _backup_sqlite(con, backup_path)
+                if not made_backup:
+                    log("Skipping mapper.db pruning: failed to create mandatory safety backup")
+                    aborted = True
 
-            # Single BEGIN IMMEDIATE transaction serializes with all other writers cleanly.
+        parity_before = _report_parity_digest(ed) if not aborted else None
+        proof_before = None
+        tables: set[str] = set()
+
+        if not aborted:
+            # 2. Single BEGIN IMMEDIATE transaction serializes with all other writers cleanly;
+            #    recompute _anomalous_context INSIDE the reserved write lock so no hit lands in the gap.
             try:
                 con.execute("BEGIN IMMEDIATE")
-                inv_before = _invariant_counts(con, tables)
-                kind_ex_dropped = _compact_kind_ex(con, tables, anom_hours, anom_windows)
-                auth_raw_stripped = _compact_auth_blocks(con, tables, anom_hours)
-                _mapper_meta_set(con, "compacted_version", str(COMPACT_VERSION))
-                _mapper_meta_set(con, "compacted_at", str(time.time()))
-                inv_after = _invariant_counts(con, tables)
-                if inv_after != inv_before:
+                tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                anom_hours, anom_windows, anom_ok = _anomalous_context(ed, con, tables)
+                if not anom_ok:
                     con.execute("ROLLBACK")
-                    kind_ex_dropped = 0
-                    auth_raw_stripped = 0
                     aborted = True
-                    rolled_back = True
-                    log(f"Aborted mapper.db prune via SQLite ROLLBACK: invariant mismatch "
-                        f"(before={inv_before}, after={inv_after})")
+                    log("Skipping mapper.db pruning: anomaly analysis unavailable (fail-closed protection)")
                 else:
-                    con.execute("COMMIT")
+                    inv_before = _invariant_counts(con, tables)
+                    proof_before = _protected_proof_snapshot(con, tables, anom_hours, anom_windows)
+                    kind_ex_dropped = _compact_kind_ex(con, tables, anom_hours, anom_windows)
+                    auth_raw_stripped = _compact_auth_blocks(con, tables, anom_hours)
+                    _mapper_meta_set(con, "compacted_version", str(COMPACT_VERSION))
+                    _mapper_meta_set(con, "compacted_at", str(time.time()))
+                    inv_after = _invariant_counts(con, tables)
+                    proof_ok, proof_err = _verify_protected_proof(con, tables, proof_before)
+                    if inv_after != inv_before or not proof_ok:
+                        con.execute("ROLLBACK")
+                        kind_ex_dropped = 0
+                        auth_raw_stripped = 0
+                        aborted = True
+                        rolled_back = True
+                        log(f"Aborted mapper.db prune via SQLite ROLLBACK: "
+                            f"{proof_err or f'invariant mismatch (before={inv_before}, after={inv_after})'}")
+                    else:
+                        con.execute("COMMIT")
             except BaseException as exc:
                 if con.in_transaction:
                     try:
@@ -1081,8 +1414,20 @@ def compact_mapper_db(ed: Path, *, pre_swap_check=None, swap_lock=None, log=None
                     if vac_aborted:
                         aborted = True
                 chk = con.execute("PRAGMA quick_check").fetchone()
-                if made_backup and chk and str(chk[0]).lower() == "ok" and not aborted:
+                qc_ok = bool(chk and str(chk[0]).lower() == "ok")
+                post_proof_ok, post_proof_err = (
+                    _verify_protected_proof(con, tables, proof_before)
+                    if proof_before is not None else (False, "missing proof snapshot")
+                )
+                parity_after = _report_parity_digest(ed) if (qc_ok and post_proof_ok and not aborted) else None
+                parity_ok = bool(parity_before is not None and parity_after is not None and parity_after == parity_before)
+                if made_backup and qc_ok and post_proof_ok and parity_ok and not aborted:
                     backup_path.unlink(missing_ok=True)
+                    backup_removed = True
+                elif made_backup:
+                    log(f"Keeping {backup_path.name} for safety (quick_check={qc_ok}, "
+                        f"proof_ok={post_proof_ok}{f' [{post_proof_err}]' if post_proof_err else ''}, "
+                        f"report_parity={parity_ok}, aborted={aborted})")
     finally:
         if con.in_transaction:
             try:
@@ -1108,6 +1453,7 @@ def compact_mapper_db(ed: Path, *, pre_swap_check=None, swap_lock=None, log=None
         "vacuumed": vacuumed,
         "aborted": aborted,
         "rolled_back": rolled_back,
+        "backup_removed": backup_removed,
     }
 
 

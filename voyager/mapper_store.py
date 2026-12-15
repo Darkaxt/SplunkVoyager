@@ -78,6 +78,8 @@ CREATE TABLE IF NOT EXISTS kind_fam (run TEXT, tag TEXT, sig TEXT, fam TEXT, rol
                                      PRIMARY KEY (run, tag, sig)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS mapper_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS run_parsers (run TEXT PRIMARY KEY, versions TEXT NOT NULL, recorded_at REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS window_parsers (run TEXT NOT NULL, n INTEGER NOT NULL, versions TEXT NOT NULL,
+                                           recorded_at REAL NOT NULL, PRIMARY KEY (run, n));
 CREATE TABLE IF NOT EXISTS legacy_import (run TEXT PRIMARY KEY, good INTEGER NOT NULL, bad INTEGER NOT NULL,
                                           parts_sig TEXT NOT NULL, imported_at REAL NOT NULL);
 """
@@ -86,7 +88,8 @@ CREATE TABLE IF NOT EXISTS legacy_import (run TEXT PRIMARY KEY, good INTEGER NOT
 # kind_fam (spec R2): the family that reads the kind's example, the canonical field naming the key entity (its role),
 # its action and its canonical fields
 RUN_TABLES = ("s1", "pt", "pt_bin", "pt_var", "seen", "ent", "ent_bin", "ent_sample", "co", "co_bin", "co_seen",
-              "co_sample", "kind", "kind_bin", "kind_ex", "kind_fam", "pull_window", "run_parsers", "legacy_import")
+              "co_sample", "kind", "kind_bin", "kind_ex", "kind_fam", "pull_window", "run_parsers", "window_parsers",
+              "legacy_import")
 # the canonical fields that say what an event does, first found first
 ACTION_FIELDS = ("event_id", "method", "operation", "action", "program", "op", "audit_type")
 
@@ -414,11 +417,17 @@ class RawSink(_Sink):
                               "AND x.sig = ? AND x.hr = ?", (run, tg, sig, hr)).fetchone()
             if old is None or t < old[0]:
                 con.execute("INSERT OR REPLACE INTO kind_ex VALUES (?,?,?,?,?)", (run, tg, sig, hr, self._ev(h)))
+        from voyager import families
+        ver_json = json.dumps(families.versions(), sort_keys=True)
+        now_ts = time.time()
+        con.execute(
+            "INSERT OR REPLACE INTO window_parsers (run, n, versions, recorded_at) VALUES (?, ?, ?, ?)",
+            (run, int(w["n"]), ver_json, now_ts),
+        )
         if not self._meta_stamped:
-            from voyager import families
             con.execute(
-                "INSERT OR REPLACE INTO run_parsers (run, versions, recorded_at) VALUES (?, ?, ?)",
-                (run, json.dumps(families.versions(), sort_keys=True), time.time()),
+                "INSERT OR IGNORE INTO run_parsers (run, versions, recorded_at) VALUES (?, ?, ?)",
+                (run, ver_json, now_ts),
             )
             self._meta_stamped = True
         self._each("commit", con, run)

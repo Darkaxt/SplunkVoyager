@@ -1105,6 +1105,236 @@ class StorageCompactTest(unittest.TestCase):
         finally:
             con.close()
 
+    def test_network_fail_closed_missing_sha_diverging_siblings_and_reconciled_counts(self):
+        """Network compaction must fail closed when source_sha256 is missing, check EVERY present raw
+        sibling (.gz and plain .jsonl), and reconcile attack.db counts/targets against raw requests."""
+        import gzip
+        inv = self.root / "case-net-strict"
+
+        # 1. Otherwise valid derived artifacts, non-empty requests.jsonl, but MISSING source_sha256 -> MUST keep raw!
+        nd_nosha = inv / "network" / "net-nosha"
+        (nd_nosha / "export").mkdir(parents=True)
+        req_bytes = b'{"site":"app.example.test","uri_path":"/login","count":5}\n' * 10
+        (nd_nosha / "requests.jsonl").write_bytes(req_bytes)
+        (nd_nosha / "export" / "part-0001.jsonl").write_text('{"_raw":"req"}\n', encoding="utf-8")
+        _make_valid_net_derived(nd_nosha, source_sha256=None)
+        self.assertFalse(sc._network_derived_covers_raw(nd_nosha))
+        sc.compact_network_run(nd_nosha)
+        self.assertTrue((nd_nosha / "requests.jsonl").is_file(), "raw requests deleted despite missing source_sha256!")
+        self.assertTrue((nd_nosha / "export" / "part-0001.jsonl").is_file())
+
+        # 2. Both requests.jsonl.gz (matching SHA) and requests.jsonl (diverging!) exist -> BOTH must survive!
+        nd_div = inv / "network" / "net-diverge"
+        nd_div.mkdir(parents=True)
+        req_sha = hashlib.sha256(req_bytes).hexdigest()
+        with gzip.open(nd_div / "requests.jsonl.gz", "wb") as gz:
+            gz.write(req_bytes)
+        (nd_div / "requests.jsonl").write_bytes(b'{"site":"different.example.test","uri_path":"/other","count":9}\n')
+        _make_valid_net_derived(nd_div, source_sha256=req_sha)
+        self.assertFalse(sc._network_derived_covers_raw(nd_div))
+        sc.compact_network_run(nd_div)
+        self.assertTrue((nd_div / "requests.jsonl.gz").is_file(), "gz sibling deleted when plain sibling diverged!")
+        self.assertTrue((nd_div / "requests.jsonl").is_file(), "plain sibling deleted when siblings diverged!")
+
+        # 3. Valid SHA, but attack.db store counts / target do NOT reconcile with raw -> raw must survive!
+        nd_badcnt = inv / "network" / "net-badcnt"
+        nd_badcnt.mkdir(parents=True)
+        other_bytes = b'{"site":"unmatched.example.test","uri_path":"/other","count":5}\n'
+        (nd_badcnt / "requests.jsonl").write_bytes(other_bytes)
+        _make_valid_net_derived(nd_badcnt, source_sha256=hashlib.sha256(other_bytes).hexdigest())
+        self.assertFalse(sc._network_derived_covers_raw(nd_badcnt))
+        sc.compact_network_run(nd_badcnt)
+        self.assertTrue((nd_badcnt / "requests.jsonl").is_file(), "raw deleted despite target mismatch with attack.db!")
+
+        # 4. Valid SHA and matching raw target, but attack.db store meta count disagrees with payload table -> reject!
+        nd_badmeta = inv / "network" / "net-badmeta"
+        nd_badmeta.mkdir(parents=True)
+        (nd_badmeta / "requests.jsonl").write_bytes(req_bytes)
+        _make_valid_net_derived(nd_badmeta, source_sha256=req_sha)
+        con = sqlite3.connect(str(nd_badmeta / "attack.db"))
+        try:
+            con.execute("UPDATE meta SET value = ? WHERE key = 'store'",
+                        (json.dumps({"version": 1, "payloads": 99, "groups": 1}),))
+            con.commit()
+        finally:
+            con.close()
+        self.assertFalse(sc._network_derived_covers_raw(nd_badmeta))
+        sc.compact_network_run(nd_badmeta)
+        self.assertTrue((nd_badmeta / "requests.jsonl").is_file())
+
+    def test_anomalous_context_recomputed_inside_begin_immediate_protects_new_hit(self):
+        """A concurrent writer committing a new anom_hit after compaction opens (before BEGIN IMMEDIATE)
+        MUST have its anomalous hour protected when _anomalous_context runs inside BEGIN IMMEDIATE."""
+        inv = self.root / "case-race-ctx"
+        ed = inv / "entities"
+        run = "seeds/01_alice/raw/app__log"
+        (ed / run).mkdir(parents=True)
+        (ed / run / "node.json").write_text('{"index": "app", "sourcetype": "app:log"}', encoding="utf-8")
+
+        db = ed / "mapper.db"
+        base_hr = (1765000800 // 3600) * 3600
+        race_hr = base_hr + 25 * 3600
+        con = sqlite3.connect(str(db))
+        try:
+            con.execute("PRAGMA journal_mode=WAL")
+            con.executescript(ms.SCHEMA + auth_store.SCHEMA + ANOM_SCHEMA)
+            for i in range(40):
+                hr = base_hr + i * 3600
+                raw = f"2026-12-10 00:00:00 routine line seq={i} " + ("z" * 200)
+                h = hashlib.sha1(raw.encode()).digest()
+                con.execute("INSERT INTO sample_ev (h, t, raw) VALUES (?,?,?)", (h, hr + 30, raw))
+                ev_id = con.execute("SELECT id FROM sample_ev WHERE h = ?", (h,)).fetchone()[0]
+                if i == 0:
+                    con.execute("INSERT INTO kind VALUES (?,?,?,?,?,?,?)", (run, "", "sig-race", 40, hr, hr + 40 * 3600, ev_id))
+                con.execute("INSERT INTO kind_ex VALUES (?,?,?,?,?)", (run, "", "sig-race", hr, ev_id))
+            con.commit()
+        finally:
+            con.close()
+
+        # Commit a new anom_hit right during _backup_sqlite (before BEGIN IMMEDIATE acquires the write lock)
+        real_backup = sc._backup_sqlite
+
+        def _backup_then_race_hit(src_con, dst_path):
+            ok = real_backup(src_con, dst_path)
+            c2 = sqlite3.connect(str(db), timeout=10)
+            try:
+                c2.execute(
+                    "INSERT INTO anom_hit (h, run, t, idx, st, host, rules, raw) VALUES (?,?,?,?,?,?,?,?)",
+                    (b"race_hit_25", run, race_hr + 60, "app", "app:log", "SRV01", "web.sqli", "late anomaly hit"),
+                )
+                c2.commit()
+            finally:
+                c2.close()
+            return ok
+
+        with mock.patch.object(sc, "_backup_sqlite", side_effect=_backup_then_race_hit):
+            res = sc.compact_mapper_db(ed)
+        self.assertFalse(res["aborted"])
+        con = sqlite3.connect(str(db))
+        try:
+            kept_hrs = {r[0] for r in con.execute("SELECT hr FROM kind_ex WHERE sig='sig-race'")}
+            self.assertIn(race_hr, kept_hrs, "kind_ex at race_hr was pruned despite anom_hit committed before BEGIN IMMEDIATE!")
+            self.assertIn(race_hr - 3600, kept_hrs)
+            self.assertIn(race_hr + 3600, kept_hrs)
+        finally:
+            con.close()
+
+    def test_proof_parity_mandatory_backup_and_no_space_aborts_prune(self):
+        """Compaction must refuse to prune without room for a mandatory safety backup, roll back via SQLite
+        if any protected kind_ex/auth proof disappears inside the transaction, and keep the backup whenever
+        post-prune report/proof parity is uncertain."""
+        inv = self.root / "case-proof-parity"
+        ed = inv / "entities"
+        run = "seeds/01_alice/raw/app__log"
+        (ed / run).mkdir(parents=True)
+        (ed / run / "node.json").write_text('{"index": "app", "sourcetype": "app:log"}', encoding="utf-8")
+
+        db = ed / "mapper.db"
+        base_hr = (1765000800 // 3600) * 3600
+        anom_hr = base_hr + 20 * 3600
+        con = sqlite3.connect(str(db))
+        try:
+            con.executescript(ms.SCHEMA + auth_store.SCHEMA + ANOM_SCHEMA)
+            con.execute(
+                "INSERT INTO anom_hit (h, run, t, idx, st, host, rules, raw) VALUES (?,?,?,?,?,?,?,?)",
+                (b"anom20", run, anom_hr + 10, "app", "app:log", "SRV01", "web.sqli", "protected anomaly"),
+            )
+            for i in range(40):
+                hr = base_hr + i * 3600
+                raw = f"2026-12-10 00:00:00 heartbeat seq={i} " + ("b" * 200)
+                h = hashlib.sha1(raw.encode()).digest()
+                con.execute("INSERT INTO sample_ev (h, t, raw) VALUES (?,?,?)", (h, hr + 10, raw))
+                ev_id = con.execute("SELECT id FROM sample_ev WHERE h = ?", (h,)).fetchone()[0]
+                if i == 0:
+                    con.execute("INSERT INTO kind VALUES (?,?,?,?,?,?,?)", (run, "", "sig-pp", 40, hr, hr + 40 * 3600, ev_id))
+                con.execute("INSERT INTO kind_ex VALUES (?,?,?,?,?)", (run, "", "sig-pp", hr, ev_id))
+            con.commit()
+        finally:
+            con.close()
+
+        # 1. Insufficient disk space for mandatory safety backup -> MUST abort before pruning anything!
+        low_usage = mock.Mock(total=10**9, used=10**9 - 1024, free=1024)
+        with mock.patch("shutil.disk_usage", return_value=low_usage):
+            r_low = sc.compact_mapper_db(ed)
+        self.assertTrue(r_low["aborted"])
+        self.assertEqual(r_low["kind_ex_dropped"], 0)
+        con = sqlite3.connect(str(db))
+        try:
+            self.assertEqual(con.execute("SELECT count(*) FROM kind_ex").fetchone()[0], 40)
+        finally:
+            con.close()
+
+        # 2. Protected proof row deleted inside transaction (table counts unaffected) -> proof parity rolls back!
+        def _bad_prune(conn, tables, anom_hours, anom_windows):
+            conn.execute("DELETE FROM kind_ex WHERE hr = ?", (anom_hr,))
+            return 1
+
+        with mock.patch.object(sc, "_compact_kind_ex", side_effect=_bad_prune):
+            r_bad = sc.compact_mapper_db(ed)
+        self.assertTrue(r_bad["aborted"])
+        self.assertTrue(r_bad["rolled_back"])
+        self.assertTrue((ed / "mapper.backup.db").is_file(), "backup must be kept when prune aborts/rolls back")
+        con = sqlite3.connect(str(db))
+        try:
+            self.assertEqual(con.execute("SELECT count(*) FROM kind_ex WHERE hr = ?", (anom_hr,)).fetchone()[0], 1)
+        finally:
+            con.close()
+        (ed / "mapper.backup.db").unlink(missing_ok=True)
+
+        # 3. Report/proof parity uncertain after commit -> backup MUST be kept (not deleted on quick_check alone)!
+        with mock.patch.object(sc, "_report_parity_digest", side_effect=[("sha-before", []), ("sha-after-diff", [])]):
+            r_unc = sc.compact_mapper_db(ed)
+        self.assertTrue((ed / "mapper.backup.db").is_file(), "backup was deleted despite report parity mismatch!")
+        self.assertFalse(r_unc.get("backup_removed", True))
+
+    def test_window_parsers_tracks_mixed_parser_versions_across_partial_resume(self):
+        """A resumed run whose earlier windows used an older parser and later windows used the current
+        parser MUST remain marked stale (with the stale windows identified)."""
+        from voyager import families
+        inv = self.root / "case-win-parsers"
+        ed = inv / "entities"
+        ed.mkdir(parents=True)
+        case = {"seeds": [{"value": "alice", "slug": "01_alice"}]}
+        (ed / "case.json").write_text(json.dumps(case), encoding="utf-8")
+        folder = ed / "seeds" / "01_alice" / "raw" / "app__log"
+        folder.mkdir(parents=True)
+        meta = {"index": "app", "sourcetype": "app:log"}
+        (folder / "node.json").write_text(json.dumps(meta), encoding="utf-8")
+
+        cur = families.versions()
+        old = dict(cur)
+        first_fam = sorted(old)[0]
+        old[first_fam] = max(0, int(old[first_fam]) - 1)
+
+        # Window 1 pulled with OLD parser version
+        with mock.patch.object(families, "versions", return_value=old):
+            s1 = ms.RawSink(ed, folder, meta, case)
+            try:
+                s1.begin({"n": 1, "earliest": 1000, "latest": 2000})
+                s1.rows([{"_time": "1500", "_raw": "2026-12-10 00:00:00 user=alice action=login w=1",
+                          "index": "app", "sourcetype": "app:log", "host": "APP01"}])
+                s1.commit({"n": 1, "earliest": 1000, "latest": 2000}, 1)
+            finally:
+                s1.close()
+
+        # Window 2 resumed on the SAME run with CURRENT parser version
+        s2 = ms.RawSink(ed, folder, meta, case)
+        try:
+            s2.begin({"n": 2, "earliest": 2000, "latest": 3000})
+            s2.rows([{"_time": "2500", "_raw": "2026-12-10 01:00:00 user=alice action=login w=2",
+                      "index": "app", "sourcetype": "app:log", "host": "APP01"}])
+            s2.commit({"n": 2, "earliest": 2000, "latest": 3000}, 1)
+        finally:
+            s2.close()
+
+        st = sc._parsers_status(ed)
+        self.assertTrue(st["parsers_stale"], "mixed-version resumed run was falsely marked current!")
+        self.assertIn("seeds/01_alice/raw/app__log", st["stale_runs"])
+        row = next(r for r in st["runs"] if r["run"] == "seeds/01_alice/raw/app__log")
+        self.assertEqual(row["status"], "stale")
+        self.assertIn(1, row.get("stale_windows") or [])
+        self.assertNotIn(2, row.get("stale_windows") or [])
+
 
 if __name__ == "__main__":
     unittest.main()
