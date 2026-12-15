@@ -2363,6 +2363,7 @@ def parser_refresh_preview(slug):
     actionable = [r for r in pstatus.get("runs") or () if r.get("status") in ("stale", "unknown")]
     seeds = sorted({s for r in actionable for s in (r.get("seeds") or ()) if s})
     return {
+        "searches": _whole_searches(d / "entities", seeds),
         "parsers_stale": pstatus["parsers_stale"],
         "stale_count": len(pstatus["stale_runs"]),
         "unknown_count": len(pstatus["unknown_runs"]),
@@ -2370,6 +2371,23 @@ def parser_refresh_preview(slug):
         "runs": actionable,
         "recommended_seeds": seeds,
     }
+
+
+def _whole_searches(ed, values):
+    """The searches holding `values`, each once: all its values and its range. What is offered for discarding is
+    the whole search, never a value alone."""
+    from voyager import pivot_graph as pg
+    case = _read(Path(ed) / "case.json", {"seeds": []}) or {"seeds": []}
+    case = {**case, "seeds": [s for s in case.get("seeds", []) if isinstance(s, dict) and s.get("value")]}
+    out, seen = [], set()
+    for v in values:
+        sd = next((s for s in case["seeds"] if s["value"] == v), None)
+        if sd is None or v in seen:
+            continue
+        team = pg.search_team(case, sd)
+        seen.update(s["value"] for s in team)
+        out.append({"values": [s["value"] for s in team], "range": pg.search_bounds(ed, case, sd)})
+    return out
 
 
 def recreate_info(ed, case=None):
@@ -2389,10 +2407,7 @@ def recreate_info(ed, case=None):
 
 def start_selective_parser_refresh(slug, values):
     """The selected values only: their searches are discarded and run again as they were made."""
-    vals = [str(v).strip() for v in (values or ()) if str(v).strip()]
-    if not vals:
-        raise ValueError("Select at least one source or seed to refresh.")
-    return start_recreate(slug, vals)
+    return start_recreate(slug, values)
 
 
 def start_recreate(slug, values):

@@ -674,6 +674,13 @@ def search_bounds(cdir, case, sd):
         return None
 
 
+def search_team(case, sd):
+    """Every seed searched in the same search as `sd` (itself included), in the search's own order."""
+    g = sd.get("group")
+    team = [s for s in case["seeds"] if g and s.get("group") == g] or [sd]
+    return sorted(team, key=lambda s: s.get("gi", 0))
+
+
 def search_peers(case, sd):
     """The other values searched in the same search as `sd` (a recreate makes them again with it)."""
     g = sd.get("group")
@@ -686,13 +693,12 @@ def _recreate_plan(cdir, case, defs):
     can't be split between its values, so making it again whole is the only way nothing is counted twice and
     nothing it no longer finds stays."""
     groups = case.setdefault("groups", {})
-    drops, sel = [], []
+    drops, sel, teams = [], [], []
     for v, d in defs.items():
         sd = next(s for s in case["seeds"] if s["value"] == v)
         if sd in sel:
             continue
-        team = [s for s in case["seeds"] if sd.get("group") and s.get("group") == sd["group"]] or [sd]
-        team.sort(key=lambda s: s.get("gi", 0))
+        team = search_team(case, sd)
         drops.append(f"groups/{sd['group']}" if sd.get("group") else f"seeds/{sd['slug']}")
         groups.pop(sd.get("group") or "", None)
         for s in team:
@@ -700,7 +706,10 @@ def _recreate_plan(cdir, case, defs):
                 s.pop(k, None)
             s["search"] = d
             sel.append(s)
-    case["recreate"] = {"values": [s["value"] for s in sel], "drops": drops, "phase": "discard",
+        teams.append([s["value"] for s in team])
+    # each search is made again as itself: two searches that happen to look alike stay two (their own members,
+    # their own per-source limits)
+    case["recreate"] = {"values": [s["value"] for s in sel], "teams": teams, "drops": drops, "phase": "discard",
                         "started": datetime.now().isoformat(timespec="seconds")}
     case_save(cdir, case)
 
@@ -719,9 +728,11 @@ def _recreate_finish(args):
     case = case_load(cdir)
     mark = case["recreate"]
     if mark.get("groups") is None:
-        sds = [s for v in mark["values"] for s in case["seeds"] if s["value"] == v and not s.get("group")]
         avoid = {p.split("/", 1)[1] for p in mark["drops"] if p.startswith("groups/")}
-        mark["groups"] = _add_groups(cdir, case, sds, avoid)
+        mark["groups"] = []
+        for team in mark.get("teams") or [mark["values"]]:
+            sds = [s for v in team for s in case["seeds"] if s["value"] == v and not s.get("group")]
+            mark["groups"] += _add_groups(cdir, case, sds, avoid)
         case_save(cdir, case)
     failed = sum(run_group(args, gid) for gid in mark["groups"])
     if failed:
@@ -759,19 +770,27 @@ def cmd_recreate(args):
     if not vals:
         return
     case = case_load(args.case)
-    defs, skipped = {}, {}
+    defs, skipped, seen = {}, {}, set()
     for v in vals:
         sd = next(s for s in case["seeds"] if s["value"] == v)
-        d, missing = legacy_definition(args.case, case, sd)
-        if d is None:
-            skipped[v] = missing
-            print(f"  {_shown(sd)}: left as it is. {missing[0].upper() + missing[1:]} were not recorded, so its "
-                  f"search can't be made again exactly; its results stay.")
+        if v in seen:
             continue
-        defs[v] = d
-        peers = search_peers(case, sd)
+        team = search_team(case, sd)
+        seen.update(s["value"] for s in team)
+        # one answer for the whole search: every value in it must lead to the same recorded definition
+        found = [legacy_definition(args.case, case, s) for s in team]
+        missing = next((m for d, m in found if d is None), None)
+        if missing is None and len({json.dumps(d, sort_keys=True) for d, _ in found}) > 1:
+            missing = "settings its values agree on (their records disagree)"
+        if missing is not None:
+            for s in team:
+                skipped[s["value"]] = missing
+            print(f"  {_shown(sd)}: left as it is, with the other values of its search. {missing[0].upper() + missing[1:]} "
+                  f"were not recorded, so its search can't be made again exactly; its results stay.")
+            continue
+        defs[v] = found[0][0]
         print(f"  {_shown(sd)}: discarded and searched again"
-              + (f", with the {len(peers)} other value(s) of its search" if peers else ""))
+              + (f", with the {len(team) - 1} other value(s) of its search" if len(team) > 1 else ""))
     if skipped:
         case["recreate_skipped"] = skipped
     else:

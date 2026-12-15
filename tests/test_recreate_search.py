@@ -23,7 +23,7 @@ from voyager import mapper_store as ms  # noqa: E402
 from voyager import pivot_graph as pg  # noqa: E402
 from voyager import splunk_export  # noqa: E402
 
-A, B, C = "198.51.100.23", "jdoe", "ws-01"
+A, B, C, D = "198.51.100.23", "jdoe", "ws-01", "ws-02"
 DAY = datetime(2026, 10, 21, tzinfo=timezone.utc)
 E0 = int(DAY.timestamp())
 NARROW = (E0, E0 + 12 * 3600)            # the first twelve hours only
@@ -159,6 +159,11 @@ def agg(cdir):
                             table(cdir, "SELECT sum(n) FROM s1 WHERE substr(run, 1, ?) = ? AND col = ?",
                                   len(pre), pre, f"s{tag}")[0][0])
     return out
+
+
+def pairs(cdir):
+    """Each pair of values met in one event, with how many events, whichever run holds it."""
+    return table(cdir, "SELECT a, b, sum(n) FROM co GROUP BY a, b")
 
 
 def orphans(cdir):
@@ -314,6 +319,50 @@ class RecreateTest(unittest.TestCase):
         before = self._legacy()
         self._seeds_job("entities-20261022-000000", "--max-events", "500")     # same range, other options
         self.assert_untouched(before)
+
+    def test_two_searches_made_alike_and_selected_together_stay_two_searches_across_a_retry(self):
+        # D searched on its own with exactly A and B's settings: another search that happens to look the same
+        run(self.case, "seeds", "--earliest", str(NARROW[0]), "--latest", str(NARROW[1]), "--max-events", "2",
+            "--include", "fw:traffic", "--include", "linux:secure", "--", D)
+        self.splunk.calls.clear()
+        old = self.seeds()
+        self.assertNotEqual(old[A]["group"], old[D]["group"])
+        self.assertEqual(old[A]["search"], old[D]["search"])
+        before = agg(self.case)
+        pairs_before = pairs(self.case)
+        self.splunk.fail = lambda d: d.name != "stage1"
+        with self.assertRaises(SystemExit):
+            run(self.case, "recreate", "--", A, D)
+        self.splunk.fail = None
+        run(self.case, "recreate")
+        new = self.seeds()
+        self.assertEqual(new[A]["group"], new[B]["group"])
+        self.assertNotEqual(new[A]["group"], new[D]["group"])            # not merged into one search
+        groups = self.case_json()["groups"]
+        self.assertEqual(groups[new[A]["group"]]["values"], [A, B])
+        self.assertEqual(groups[new[D]["group"]]["values"], [D])
+        # every count per value is the same; a pair of values is told once, by whichever search now meets it
+        # first (D was not a value yet when A and B were first searched, so its pair with B was D's then)
+        cut = lambda a: {v: t[:5] + t[6:] for v, t in a.items()}                 # noqa: E731
+        self.assertEqual(cut(agg(self.case)), cut(before))
+        self.assertEqual(pairs(self.case), pairs_before)
+        self.assertNotIn("recreate", self.case_json())
+
+    def test_a_search_is_skipped_whole_when_one_of_its_values_lacks_a_record(self):
+        before = self._legacy(job=False)
+        jd = self.inv / "jobs" / "entities-20261021-000000"           # a record of B alone, none of A
+        jd.mkdir()
+        jd.joinpath("job.json").write_text(json.dumps({"status": "done", "steps": [{"argv": [
+            "python", "-m", "voyager.pivot_graph", "seeds", str(self.case), f"--earliest={NARROW[0]}",
+            f"--latest={NARROW[1]}", "--max-events", "2", "--", B]}]}), encoding="utf-8")
+        g = self.seeds()[A]["group"]
+        rows = run_rows(self.case, f"groups/{g}")
+        run(self.case, "recreate", "--", A, B)
+        self.assertEqual(self.splunk.calls, [])
+        after = self.case_json()
+        self.assertEqual(set(after.pop("recreate_skipped")), {A, B})     # both told, neither discarded
+        self.assertEqual(after, before)
+        self.assertEqual(run_rows(self.case, f"groups/{g}"), rows)
 
     def test_a_stopped_search_goes_on_with_the_same_definition(self):
         self.splunk.fail = lambda d: d.name != "stage1"
@@ -475,6 +524,44 @@ class WorkbenchRecreateTest(unittest.TestCase):
         self.assertIsNone(info["searches"][C]["range"])
         self.assertEqual(info["pending"], {"values": [B], "phase": "search"})
         self.assertEqual(info["skipped"], {C: "the options it was searched with"})
+
+    def post_refresh(self, values):
+        from app import create_app
+        from app.models import database as _db
+        from app.services import session as _sess
+        paths = (_db.DB_PATH, _sess.COOKIE_DIR)
+        self.addCleanup(lambda: setattr(_db, "DB_PATH", paths[0]) or setattr(_sess, "COOKIE_DIR", paths[1]))
+        app = create_app(data_dir=self.tmp.name)
+        c = app.test_client()
+        c.environ_base["HTTP_X_VOYAGER_TOKEN"] = app.config["VOYAGER_TOKEN"]
+        return c.post("/api/inv/case/parsers/refresh", json={"values": values})
+
+    def test_finish_it_through_the_page_starts_the_pending_recreate(self):
+        (self.d / "entities" / "case.json").write_text(json.dumps({"seeds": [{"value": A, "slug": "01_a"}],
+                                                                   "recreate": {"values": [A], "phase": "search"}}))
+        r = self.post_refresh([])
+        self.assertEqual(r.status_code, 200, r.get_data(as_text=True))
+        argv = json.loads((self.d / "jobs" / r.get_json()["job"] / "job.json").read_text())["steps"][0]["argv"]
+        self.assertNotIn("--", argv)
+
+    def test_finish_it_with_nothing_pending_is_refused(self):
+        r = self.post_refresh([])
+        self.assertEqual(r.status_code, 400)
+        self.assertFalse(list((self.d / "jobs").iterdir()))
+
+    def test_the_parser_preview_offers_whole_searches_with_their_values_and_range(self):
+        (self.d / "entities" / "case.json").write_text(json.dumps({
+            "seeds": [{"value": A, "slug": "01_a", "group": "g01_x", "gi": 0},
+                      {"value": B, "slug": "02_b", "group": "g01_x", "gi": 1},
+                      {"value": C, "slug": "03_c", "group": "g02_y", "gi": 0}],
+            "groups": {"g01_x": {"values": [A, B], "search": {"earliest": NARROW[0], "latest": NARROW[1]}},
+                       "g02_y": {"values": [C], "search": {"earliest": E0, "latest": E0 + 86400}}}}))
+        from voyager import storage_compact
+        st = {"parsers_stale": True, "stale_runs": ["r"], "unknown_runs": [], "current_runs": [],
+              "runs": [{"status": "stale", "seeds": [A]}]}
+        with mock.patch.object(storage_compact, "_parsers_status", lambda ed: st):
+            pv = self.wb.parser_refresh_preview("case")
+        self.assertEqual(pv["searches"], [{"values": [A, B], "range": [NARROW[0], NARROW[1]]}])
 
     def test_an_unfinished_recreate_is_finished_without_naming_values(self):
         (self.d / "entities" / "case.json").write_text(json.dumps({"seeds": [{"value": A, "slug": "01_a"}],

@@ -374,26 +374,27 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
               try {
                 const pv = await api(`${base}/parsers/preview`);
                 pvBox.replaceChildren();
-                const seeds = pv.recommended_seeds || [];
-                if (!seeds.length) {
+                const searches = pv.searches || [];
+                if (!searches.length) {
                   pvBox.textContent = `${pv.stale_count} stale, ${pv.unknown_count} unknown run(s) (no mapped seed values to re-pull).`;
                   return;
                 }
                 const list = document.createElement('div');
                 list.style.margin = '4px 0';
-                seeds.forEach(v => {
+                // one choice per search: discarding takes the whole search, so its values and range are shown
+                searches.forEach((srch, i) => {
                   const lbl = document.createElement('label');
-                  lbl.style.display = 'inline-block';
-                  lbl.style.marginRight = '12px';
+                  lbl.style.display = 'block';
                   const cb = document.createElement('input');
-                  cb.type = 'checkbox'; cb.value = v; cb.checked = true; cb.className = 'pr-seed';
-                  lbl.append(cb, ' ', v);
+                  cb.type = 'checkbox'; cb.value = String(i); cb.checked = true; cb.className = 'pr-seed';
+                  lbl.append(cb, ' Search of ' + srch.values.join(', ') + ' (range: ' + rcRange(srch.range) + ')');
                   list.appendChild(lbl);
                 });
                 const go = document.createElement('button');
                 go.type = 'button'; go.textContent = 'Discard and search selected again';
                 go.onclick = async () => {
-                  const chosen = [...pvBox.querySelectorAll('.pr-seed:checked')].map(c => c.value);
+                  const chosen = [...pvBox.querySelectorAll('.pr-seed:checked')]
+                    .flatMap(c => searches[Number(c.value)].values);
                   if (!chosen.length) return;
                   go.disabled = true;
                   try { await api(`${base}/parsers/refresh`, {values: chosen}); refresh(); }
@@ -401,8 +402,8 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
                 };
                 const warn = document.createElement('div');
                 warn.className = 'muted';
-                warn.textContent = 'Deletes everything the searches of the selected values found (with the other values of '
-                  + 'the same search) and runs those searches again in Splunk with their own range and settings.';
+                warn.textContent = 'Deletes everything each selected search found, for all the values listed with it, '
+                  + 'and runs it again in Splunk with its own range and settings.';
                 pvBox.append(list, warn, go);
               } catch (e) { notice(e.message); }
               finally { pvBtn.disabled = false; }
