@@ -20,7 +20,7 @@ from voyager import families
 from voyager.sources.anonymise import ValueSet, _checked_names, _found, key_ok
 from voyager.sources.shape import KEEP_CLOSE, KEEP_OPEN, keywords, normalize, pieces, segments, token
 
-VERSION = 35                                      # Release 18.64: Unified SEED_n bare-account placeholders, visible narrative diagnostics, folded passive hygiene chain rows, Kerberos/external-IP linking
+VERSION = 36                                      # Release 18.71: Deterministic episode attribution, honest initial-access reporting, and explicit module coverage accounting
 
 # Fixed OS, protocol and report-template words that must never be replaced as a host/entity placeholder.
 _TEMPLATE_WORDS = frozenset({
@@ -498,7 +498,12 @@ def _workspace_triage(ed, res, model, secrets, snap=None, base=None, seed_keys=N
     blast = assess.get("blast_radius") or []
     blind = assess.get("blind_spots") or []
     ka_chk = (snap.get("kerberos_analysis") or {}).get("stats") or {}
-    if not creds_assess and not blast and not blind and not chains.get("paths") and not ka_chk.get("total_auth_events"):
+    cov_map = snap.get("coverage") or {}
+    has_cov_issue = any(
+        isinstance(c, dict) and str(c.get("status") or "") in ("failed", "incomplete", "skipped")
+        for c in cov_map.values()
+    )
+    if not creds_assess and not blast and not blind and not chains.get("paths") and not ka_chk.get("total_auth_events") and not has_cov_issue:
         return [], set(), set(), {}
 
     ref_to_secret = {}
@@ -859,6 +864,15 @@ def _workspace_triage(ed, res, model, secrets, snap=None, base=None, seed_keys=N
             )
         for kbs in (ka.get("blind_spots") or []):
             lines.append(f"- **Kerberos visibility note**: {kbs}")
+
+    if cov_map:
+        from voyager.analyzers.incident import coverage as _cov_mod
+        lines += ["", "##### Module Coverage", ""]
+        for mod_key in ("splunk_export", "logons", "kerberos", "http", "windows"):
+            cov = cov_map.get(mod_key)
+            if isinstance(cov, dict):
+                lbl = _cov_mod.MODULE_LABELS.get(mod_key, mod_key)
+                lines.append(f"- **{lbl}**: {_cov_mod.format_line(cov)}.")
 
     if blind:
         lines += ["", "##### Verification Blind Spots", ""]

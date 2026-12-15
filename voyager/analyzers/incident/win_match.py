@@ -16,7 +16,6 @@ from pathlib import Path
 
 from voyager import families
 
-MAX_RAW_SCAN = 40000
 SEV_RANK = {"high": 0, "medium": 1, "low": 2, "info": 3}
 
 LOGON_TYPES = {
@@ -112,23 +111,21 @@ def _load_ps_analyzer(ps_analyzer):
     return None
 
 
-def _iter_mapper_windows_events(ed):
-    """Yield (source_label, t, host, raw, ep_id) from mapper.db without unbounded memory growth."""
+def _iter_mapper_windows_events(ed, errors=None):
+    """Stream (source_label, t, host, raw, ep_id) from mapper.db without silent scan caps."""
     from voyager import mapper_store
     p = mapper_store.path(ed)
     if not p.is_file():
         return
-    con = sqlite3.connect(f"file:{Path(p).as_posix()}?mode=ro", uri=True)
+    con = None
     try:
+        con = sqlite3.connect(f"file:{Path(p).as_posix()}?mode=ro", uri=True)
         have = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
         seen = set()
-        scanned = 0
 
         if "anom_hit" in have:
             cur = con.execute("SELECT idx, st, min(t), host, raw FROM anom_hit GROUP BY h ORDER BY 3")
             for idx, st, t, host, raw in cur:
-                if scanned >= MAX_RAW_SCAN:
-                    return
                 if not raw:
                     continue
                 low = raw.lower()
@@ -138,16 +135,12 @@ def _iter_mapper_windows_events(ed):
                 if dg in seen:
                     continue
                 seen.add(dg)
-                scanned += 1
                 src = " · ".join(x for x in (idx, st) if x) or "windows"
                 yield src, t, host or "", raw, ""
 
         if {"sample_ev", "kind_ex"}.issubset(have):
-            q = ("SELECT DISTINCT k.run, e.t, e.raw FROM kind_ex k JOIN sample_ev e ON e.id = k.ev "
-                 "ORDER BY e.t LIMIT ?")
-            for _run, t, raw in con.execute(q, (MAX_RAW_SCAN,)):
-                if scanned >= MAX_RAW_SCAN:
-                    return
+            q = "SELECT DISTINCT k.run, e.t, e.raw FROM kind_ex k JOIN sample_ev e ON e.id = k.ev ORDER BY e.t"
+            for _run, t, raw in con.execute(q):
                 if not raw:
                     continue
                 low = raw.lower()
@@ -157,10 +150,13 @@ def _iter_mapper_windows_events(ed):
                 if dg in seen:
                     continue
                 seen.add(dg)
-                scanned += 1
                 yield "windows", t, "", raw, ""
+    except sqlite3.Error as exc:
+        if errors is not None:
+            errors.append(f"mapper.db read failed ({type(exc).__name__})")
     finally:
-        con.close()
+        if con is not None:
+            con.close()
 
 
 def _iter_episode_windows_events(out_eps):
@@ -199,9 +195,12 @@ def match_windows_logs(ed=None, out_eps=None, *, raw_events=None, ps_analyzer=No
     `raw_events` (optional iterable of `(source, t, host, raw, ep_id)`) lets unit tests invoke
     correlation directly without a mapper.db on disk.
     """
+    from voyager.analyzers.incident import coverage
     ps_mod = _load_ps_analyzer(ps_analyzer)
     seen_raw = set()
     parsed_records = []
+    read_errors = []
+    cov_counts = {"eligible": 0, "scanned": 0, "skipped": 0, "failed": 0}
 
     def _consume(stream):
         for src, t, host, raw, ep_id in stream:
@@ -211,10 +210,15 @@ def match_windows_logs(ed=None, out_eps=None, *, raw_events=None, ps_analyzer=No
             if key in seen_raw:
                 continue
             seen_raw.add(key)
+            cov_counts["eligible"] += 1
             try:
                 fam, got = families.read({"_raw": raw})
-            except Exception:
+            except Exception as exc:
+                cov_counts["failed"] += 1
+                if not read_errors:
+                    read_errors.append(f"Windows event parse failed ({type(exc).__name__})")
                 continue
+            cov_counts["scanned"] += 1
             if fam is None or fam.name != "windows" or not got:
                 continue
             parsed_records.append((src, t, host, raw, ep_id, got))
@@ -225,7 +229,8 @@ def match_windows_logs(ed=None, out_eps=None, *, raw_events=None, ps_analyzer=No
         if out_eps:
             _consume(_iter_episode_windows_events(out_eps))
         if ed is not None:
-            _consume(_iter_mapper_windows_events(ed))
+            _consume(_iter_mapper_windows_events(ed, errors=read_errors))
+    cov_counts["failed"] += sum(1 for e in read_errors if "mapper.db" in e)
 
     # Pass 1: Index logons (4624/4648/4672) and AppLocker events by (host, logon_id) & (host, pid)
     logons: dict[tuple[str, str], dict] = {}
@@ -612,8 +617,19 @@ def match_windows_logs(ed=None, out_eps=None, *, raw_events=None, ps_analyzer=No
         "t1": max(win_ts) if win_ts else None,
     }
 
+    cov = coverage.make(
+        "windows",
+        eligible=cov_counts["eligible"],
+        scanned=cov_counts["scanned"],
+        skipped=cov_counts["skipped"],
+        failed=cov_counts["failed"],
+        found=len(ps_groups) + len(logon_chains) + len(al_summary),
+        reason="; ".join(read_errors),
+    )
+
     return {
         "stats": stats,
+        "coverage": cov,
         "powershell_groups": ps_groups,
         "logon_chains": logon_chains,
         "applocker": al_summary,

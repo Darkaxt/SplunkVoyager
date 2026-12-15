@@ -71,17 +71,23 @@ RULE_PHASE = {"web.sqli": "access", "web.traversal": "access", "web.xss": "acces
               "ps.discovery": "follow",
               "ocsf.finding": "access",
               "auth.guessing": "guessing", "auth.valid": "valid", "auth.external_ip": "access",
-              "kerb.kerberoast": "access", "kerb.asrep_roast": "access", "kerb.delegation": "access",
-              "kerb.ntlmv1_downgrade": "access", "kerb.preauth_burst": "access", "kerb.privileged_sid": "access",
-              "kerb.hash_dump": "access", "kerb.rc4_downgrade": "valid", "kerb.ticketless": "valid",
+              "kerb.kerberoast": "credentials", "kerb.asrep_roast": "credentials", "kerb.delegation": "access",
+              "kerb.ntlmv1_downgrade": "credentials", "kerb.preauth_burst": "guessing", "kerb.privileged_sid": "valid",
+              "kerb.hash_dump": "credentials", "kerb.rc4_downgrade": "credentials", "kerb.ticketless": "credentials",
               "kerb.explicit_remote": "valid",
               # K3: a network analysis run's payloads by category and stage, and its credentials in URLs
               "net.probing": "probing", "net.access": "access", "net.execution": "execution",
               "net.creds": "credentials"}
-ENTRY = ("probing", "valid", "access", "execution", "persistence")
+ENTRY = ("valid", "access", "execution")
+_UNVERIFIED_BURST_RULES = frozenset({
+    "kerb.kerberoast", "kerb.asrep_roast", "kerb.preauth_burst",
+    "kerb.rc4_downgrade", "kerb.ntlmv1_downgrade", "kerb.ticketless",
+    "kerb.privileged_sid", "kerb.hash_dump", "kerb.explicit_remote",
+    "auth.guessing",
+})
 # the report's format: raised when a release changes what the report says, so opening an investigation writes its
 # report again once (L6); not the app version, so an unrelated update rewrites nothing
-REPORT_VERSION = 50                       # Release 18.65: Deduplicated medium Kerberos findings in episodes + app v14 / http v5 quick wins
+REPORT_VERSION = 51                       # Release 18.71: Deterministic episode attribution, honest initial-access reporting, and explicit streaming coverage accounting
 SEV_ORDER = {"high": 0, "medium": 1, "low": 2}
 
 _KEY = re.compile(r"(-----BEGIN [A-Z ]*PRIVATE KEY-{0,5})(.*?)(-----END [A-Z ]*PRIVATE KEY-----|$)", re.S)
@@ -851,10 +857,34 @@ def _ep_short(e):
     return (f"{e['n']}, {mask(e['what'])} in {e['source']} at {when(e['t'])}" + (f", with {ents}" if ents else ""))
 
 
+def entry_assessment(ep):
+    """Separate first observation, suspected entry mechanism, and independent follow-on proof.
+    Probing, persistence, and unverified ticket/auth bursts are never promoted to probable entry."""
+    groups = [g for g in ((ep or {}).get("groups") or ()) if g]
+    s = (ep or {}).get("start") or (groups[0][0] if groups else None)
+    if s is None:
+        return {"start": None, "after": [], "mechanism": None, "verified": False, "open_rules": set()}
+    scen = groups[0] if groups else [s]
+    after = [e for e in scen if e is not s and e.get("t") is not None and s.get("t") is not None and e["t"] >= s["t"]]
+    open_steps = ([s["obj"]] if s.get("kind") == "detection" and s.get("obj") else []) + list(s.get("inside") or ())
+    open_rules = {str((x.get("f") or {}).get("rule") or "") for x in open_steps}
+    mechanism = next((x for x in open_steps
+                      if x.get("f") and phase_of(x["f"]) in ENTRY
+                      and str(x["f"].get("rule") or "") not in _UNVERIFIED_BURST_RULES),
+                     None)
+    # Independent evidence: at least one later episode in the scenario beyond bare same-source drift
+    verified = bool(mechanism is not None and any(
+        e.get("kind") == "detection" or e.get("source") != s.get("source") or bool(e.get("inside"))
+        for e in after
+    ))
+    return {"start": s, "after": after, "mechanism": mechanism, "verified": verified, "open_rules": open_rules}
+
+
 def how_it_started(ep):
-    """The start of the scenario (its first linked episode), and whether it shows how access was gained; without a
-    link, initial access not established and the earliest episode outside the baseline."""
-    s = ep["start"]
+    """The start of the scenario (its first linked episode), separating first observation, suspected mechanism,
+    and whether success is shown by independent follow-on evidence."""
+    info = entry_assessment(ep)
+    s = info["start"]
     if s is None:
         rest = [e for e in ep["all"] if e["t"] is not None and e["state"] != "base"] or \
             [e for e in ep["all"] if e["t"] is not None]
@@ -862,19 +892,27 @@ def how_it_started(ep):
             return "initial access not established: no episode has a time."
         return (f"initial access not established: no episode shares an entity with another; the earliest is "
                 f"{_ep_short(rest[0])}.")
+    after = info["after"]
+    entry = info["mechanism"]
+    if entry is None and "kerb.kerberoast" in info["open_rules"]:
+        text = "The first linked activity was a burst of service-ticket requests; the logs do not establish how access was obtained"
+        if ep["threads"]:
+            text += "; other linked episodes, not linked to it, begin at " + ", ".join(e["n"] for e in ep["threads"])
+        return text + "."
     text = f"the scenario begins with {_ep_short(s)}"
-    after = [e for e in ep["groups"][0] if e is not s and e["t"] is not None and e["t"] >= s["t"]]
-    entry = next((x for x in ([s["obj"]] if s["kind"] == "detection" else []) + s["inside"]
-                  if phase_of(x["f"]) in ENTRY), None)
-    if entry is not None:
+    if entry is not None and info["verified"]:
         follow = f"the probable entry point: {_plural(len(after), 'later episode')} of the scenario follow it"
         if entry is s["obj"]:
             text += ", " + follow
         else:                                       # a change whose window holds the attack detection
             text += f"; inside it, {mask(entry['f']['title'])} at {when(entry['f']['t0'])} is {follow}"
+    elif entry is not None:
+        mech_txt = mask(entry["f"]["title"])
+        text += (f"; {mech_txt} is a suspected mechanism, but initial access success is not established by "
+                 f"independent follow-on evidence")
     else:
         text += ("; how access was first gained is not established: nothing before it shares an entity with it "
-                 "(no attack detection opens the scenario)")
+                 "(the opening observation does not prove initial entry)")
     if ep["threads"]:
         text += "; other linked episodes, not linked to it, begin at " + ", ".join(e["n"] for e in ep["threads"])
     return text + "."
@@ -961,7 +999,14 @@ def summary(res, model):
     unseen = [label for label, xs in (("commands", cmds), ("credentials in clear", creds),
                                       ("data taken out", exfil), ("IDS alerts", ids)) if not xs]
     if unseen and steps:
-        out.append(("Not seen", ", ".join(unseen) + "."))
+        from voyager.analyzers.incident import coverage
+        unpulled = sorted(_unpulled(res, model))
+        read_n = len(_sources_read(res, model))
+        lims = coverage.limitation_reasons(res.get("coverage"), unpulled=unpulled, sources_read=read_n)
+        if lims:
+            out.append(("Not fully checked", ", ".join(unseen) + " — coverage incomplete: " + "; ".join(lims) + "."))
+        else:
+            out.append(("Not seen", ", ".join(unseen) + "."))
     return out
 
 
@@ -996,6 +1041,17 @@ def scope(res, model):
     if unpulled:
         out.append(("Sources not pulled", ", ".join(unpulled) + ": profiled, but no events of them were pulled, so "
                                                                  "nothing in them was read for this report."))
+    cov_map = res.get("coverage") or {}
+    if cov_map:
+        from voyager.analyzers.incident import coverage
+        for mod_key in ("splunk_export", "logons", "kerberos", "http", "windows"):
+            cov = cov_map.get(mod_key)
+            if isinstance(cov, dict):
+                out.append((f"Coverage: {coverage.MODULE_LABELS.get(mod_key, mod_key)}",
+                            coverage.format_line(cov) + "."))
+        for mod_key, cov in sorted(cov_map.items()):
+            if mod_key not in coverage.MODULE_LABELS and isinstance(cov, dict):
+                out.append((f"Coverage: {mod_key}", coverage.format_line(cov) + "."))
     crit = {}                                      # one line per criterion, naming every title it was reported under
     for s in model["steps"] + model["context"]:
         crit.setdefault(s["f"]["criterion"], set()).add(s["f"]["title"])
@@ -1906,7 +1962,6 @@ class Incident(Analyzer):
         plog.emit("Stage 6/7: writing Excel workbook (incident_events.xlsx)...",
                   stage="Incident report: writing workbook")
         write_workbook(out / "incident_events.xlsx", res, wins, ed, cmask, log=plog)
-        write_facts(out, res, lg)
         plog.emit(f"Stage 6/7 done in {plog.elapsed(t_wb)}")
 
         t_ws = time.perf_counter()
@@ -1914,6 +1969,7 @@ class Incident(Analyzer):
                   stage="Incident report: workspace analyzers")
         from voyager.analyzers.incident import workspace
         workspace.save(ed, res, model, body_of(page), title=title, log=plog)   # spec R8: the workspace's one store, its live report
+        write_facts(out, res, lg)
         ep = model["episodes"]
         plog.emit(f"Incident report complete in {plog.elapsed()} "
                   f"({len(model['steps'])} steps, {len(ep['all'])} episodes, {len(wins)} windows, "
@@ -1962,28 +2018,52 @@ def prepare(ed, res=None, log=None):
         ts = [t for f in res["findings"] for t in (f["t0"], f["t1"]) if t is not None]
         res["period"] = [min(ts), max(ts)] if ts else [None, None]
     # the logons & listener connections the auth analyzer kept at pull time
+    from voyager.analyzers.incident import coverage
+    splunk_cov = coverage.splunk_export_coverage(ed)
     t2 = time.perf_counter()
     plog.emit("Stage 2/7: loading authentication & logon events...", stage="Incident report: reading auth events")
     all_auth = []
-    for n_ev, ev in enumerate(store.events(ed), 1):
-        all_auth.append(ev)
-        if n_ev % 50000 == 0:
-            plog.pulse("Incident report: reading auth events",
-                       f"Stage 2/7: {n_ev:,} auth events loaded ({plog.elapsed(t2)})...", done=n_ev)
+    auth_failed = 0
+    auth_err = ""
+    try:
+        for n_ev, ev in enumerate(store.events(ed), 1):
+            all_auth.append(ev)
+            if n_ev % 50000 == 0:
+                plog.pulse("Incident report: reading auth events",
+                           f"Stage 2/7: {n_ev:,} auth events loaded ({plog.elapsed(t2)})...", done=n_ev)
+    except Exception as exc:                             # noqa: BLE001 - record explicit failure, never silent zero
+        auth_failed = 1
+        auth_err = f"Auth event read failed ({type(exc).__name__})"
     lg = [e for e in all_auth if e["kind"] == "logon"]
     seeds = _seed_values(ed)
-    for i, f in enumerate(logons.steps(lg, seeds=seeds)):
+    logon_steps = logons.steps(lg, seeds=seeds)
+    for i, f in enumerate(logon_steps):
         f["id"] = f"l{i + 1}"
         res["findings"].append(f)
+    logon_cov = coverage.make(
+        "logons",
+        eligible=len(all_auth),
+        scanned=len(all_auth),
+        skipped=0,
+        failed=auth_failed,
+        found=len(logon_steps),
+        reason=auth_err,
+    )
+    from voyager.analyzers.incident import kerberos as _kerb
     try:
-        from voyager.analyzers.incident import kerberos as _kerb
         ka = _kerb.analyze_kerberos(ed)
         res["kerberos_analysis"] = ka
         for i, f in enumerate(_kerb.findings_as_steps(ka)):
             f["id"] = f"k{i + 1}"
             res["findings"].append(f)
-    except Exception:                                    # noqa: BLE001 - Kerberos enrichment is optional
-        pass
+    except Exception as exc:                             # noqa: BLE001 - surface explicit failure, never silent zero
+        ka = _kerb.failed_result(exc)
+        res["kerberos_analysis"] = ka
+    res["coverage"] = {
+        "splunk_export": splunk_cov,
+        "logons": logon_cov,
+        "kerberos": ka.get("coverage") or coverage.make("kerberos", status="unobserved"),
+    }
     res["findings"].sort(key=lambda f: (f["t0"] if f["t0"] is not None else float("inf"),
                                         SEV_ORDER.get(f["sev"], 2), f["cat"], f["source"]))
     an = logons.analysis(all_auth)
@@ -2123,7 +2203,8 @@ def write_facts(out, res, lg):
         for e in es:
             ents.setdefault((e["kind"], e["id"]), e)
         rels += [dict(r, evidence="incident_events.xlsx") for r in rs]
-    fx.write_facts(out, "incident", sorted(ents.values(), key=lambda e: (e["kind"], e["id"])), rels)
+    fx.write_facts(out, "incident", sorted(ents.values(), key=lambda e: (e["kind"], e["id"])), rels,
+                   coverage=res.get("coverage"))
 
 
 ANALYZER = Incident()

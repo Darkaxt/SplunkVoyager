@@ -1853,6 +1853,7 @@ def _sec_http_network(snap):
     stages = st.get("stages") or {}
     h_lo, h_hi = (st.get("t0"), st.get("t1")) if (st.get("t0") is not None or st.get("t1") is not None) else _span_bounds(items)
     h_win = f'<p class="ws-marks-note">Activity Window (UTC): {_e(_utc_span(h_lo, h_hi))}</p>' if (h_lo is not None or h_hi is not None) else ""
+    page_note = f'<p class="ws-marks-note">Showing top 50 of {len(items):,} matched payloads (display paging only; all eligible records were scanned).</p>' if len(items) > 50 else ""
     out = [f'<section class="pdf-sec pdf-break" id="sec-http"><h2>7. HTTP &amp; Network Payload Analysis ({len(items)})</h2>',
            '<div class="pdf-chips" style="margin-bottom:10px">'
            f'<span class="pdf-badge b-high">Exploitation: {_num(stages.get("exploitation", 0))}</span>'
@@ -1860,7 +1861,7 @@ def _sec_http_network(snap):
            f'<span class="pdf-badge b-medium">Enumeration: {_num(stages.get("enumeration", 0))}</span>'
            f'<span class="pdf-badge b-low">Probing: {_num(stages.get("probing", 0))}</span>'
            '</div>',
-           h_win,
+           h_win, page_note,
            '<table class="pdf-tbl"><thead><tr>'
            '<th>Stage</th><th>Sev</th><th>Category</th><th>Window (UTC)</th><th>Target / Pattern</th><th>Source IP</th><th>Count</th>'
            '</tr></thead><tbody>']

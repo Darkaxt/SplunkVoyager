@@ -12,8 +12,6 @@ from urllib.parse import urlsplit
 from voyager import families, vendored
 
 DEPTH = 4
-MAX_RAW_SCAN = 25000
-MAX_GROUPS = 4000
 STAGE_RANK = {"exploitation": 0, "extraction": 1, "enumeration": 2, "probing": 3}
 STAGE_SEV = {"exploitation": "high", "extraction": "high", "enumeration": "medium", "probing": "low"}
 _REQ_LINE = re.compile(
@@ -80,65 +78,60 @@ def _extract_http(raw, host_fallback=""):
     return site, uri, query, client_ip, status, method
 
 
-def _iter_mapper_http_events(ed):
-    """Yield (source_label, t, host, raw) from mapper.db tables without loading huge tables into memory."""
+def _iter_mapper_http_events(ed, errors=None):
+    """Stream (source_label, t, host, raw) from mapper.db tables without silent scan caps."""
     from voyager import mapper_store
     p = mapper_store.path(ed)
     if not p.is_file():
         return
-    con = sqlite3.connect(f"file:{Path(p).as_posix()}?mode=ro", uri=True)
+    con = None
     try:
+        con = sqlite3.connect(f"file:{Path(p).as_posix()}?mode=ro", uri=True)
         have = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
         seen = set()
-        scanned = 0
 
         # 1. anom_hit has explicit idx, st, host, t, raw (highest-signal events first)
         if "anom_hit" in have:
             cur = con.execute("SELECT idx, st, min(t), host, raw FROM anom_hit GROUP BY h ORDER BY 3")
             for idx, st, t, host, raw in cur:
-                if scanned >= MAX_RAW_SCAN:
-                    return
                 if not raw:
                     continue
                 h = hashlib.sha1(raw.encode("utf-8", "replace")).digest()
                 if h in seen:
                     continue
                 seen.add(h)
-                scanned += 1
                 src = " · ".join(x for x in (idx, st) if x) or "http"
                 yield src, t, host or "", raw
 
         # 2. kind_ex + kind_fam joined with sample_ev (covers hourly representative HTTP events)
         if {"sample_ev", "kind_ex"}.issubset(have):
-            q = ("SELECT DISTINCT k.run, e.t, e.raw FROM kind_ex k JOIN sample_ev e ON e.id = k.ev "
-                 "ORDER BY e.t LIMIT ?")
-            for run, t, raw in con.execute(q, (MAX_RAW_SCAN,)):
-                if scanned >= MAX_RAW_SCAN:
-                    return
+            q = "SELECT DISTINCT k.run, e.t, e.raw FROM kind_ex k JOIN sample_ev e ON e.id = k.ev ORDER BY e.t"
+            for run, t, raw in con.execute(q):
                 if not raw:
                     continue
                 h = hashlib.sha1(raw.encode("utf-8", "replace")).digest()
                 if h in seen:
                     continue
                 seen.add(h)
-                scanned += 1
                 yield _run_source(run), t, "", raw
 
         # 3. Remaining sample_ev rows
-        if "sample_ev" in have and scanned < MAX_RAW_SCAN:
-            for t, raw in con.execute("SELECT t, raw FROM sample_ev ORDER BY t LIMIT ?", (MAX_RAW_SCAN - scanned,)):
+        if "sample_ev" in have:
+            for t, raw in con.execute("SELECT t, raw FROM sample_ev ORDER BY t"):
                 if not raw:
                     continue
                 h = hashlib.sha1(raw.encode("utf-8", "replace")).digest()
                 if h in seen:
                     continue
                 seen.add(h)
-                scanned += 1
                 yield "mapped logs", t, "", raw
-    except sqlite3.Error:
+    except sqlite3.Error as exc:
+        if errors is not None:
+            errors.append(f"mapper.db read failed ({type(exc).__name__})")
         return
     finally:
-        con.close()
+        if con is not None:
+            con.close()
 
 
 def _run_source(run):
@@ -154,28 +147,37 @@ def _run_source(run):
 
 
 def _analyze_http_logs(ed):
-    """Run Payload Analyzer's assessor + analyzer against HTTP events in mapper.db."""
+    """Run Payload Analyzer's assessor + analyzer against all HTTP events in mapper.db."""
+    cov_meta = {"eligible": 0, "scanned": 0, "skipped": 0, "failed": 0, "skipped_module": False, "reasons": []}
     try:
         ass = vendored.module("payload_assessor")
         pan = vendored.module("payload_analyzer")
         rb = vendored.module("report_builder")
         from voyager import attack_store
-    except Exception:
-        return [], 0
+    except Exception as exc:
+        cov_meta["skipped_module"] = True
+        cov_meta["reasons"].append(f"Payload analyzer unavailable ({type(exc).__name__})")
+        return [], 0, cov_meta
 
     groups = {}
     total_http = 0
-    for log_src, t, host, raw in _iter_mapper_http_events(ed):
-        parsed = _extract_http(raw, host_fallback=host)
+    read_errors = []
+    for log_src, t, host, raw in _iter_mapper_http_events(ed, errors=read_errors):
+        try:
+            parsed = _extract_http(raw, host_fallback=host)
+        except Exception:
+            cov_meta["eligible"] += 1
+            cov_meta["failed"] += 1
+            continue
         if parsed is None:
             continue
         total_http += 1
+        cov_meta["eligible"] += 1
+        cov_meta["scanned"] += 1
         site, uri, query, cip, status, method = parsed
         key = (site, uri, query)
         g = groups.get(key)
         if g is None:
-            if len(groups) >= MAX_GROUPS:
-                continue
             g = groups[key] = {
                 "count": 0, "et": None, "lt": None, "src": set(), "status": set(),
                 "action": set(), "log_sources": set(), "methods": set(),
@@ -193,8 +195,12 @@ def _analyze_http_logs(ed):
         if log_src:
             g["log_sources"].add(log_src)
 
+    if read_errors:
+        cov_meta["failed"] += len(read_errors)
+        cov_meta["reasons"].extend(read_errors)
+
     if not groups:
-        return [], total_http
+        return [], total_http, cov_meta
 
     # Feed normalized records into Payload Analyzer's assessor -> analyzer pipeline
     key_meta = {}
@@ -215,7 +221,10 @@ def _analyze_http_logs(ed):
         }
         try:
             assessed = list(ass.analyze_record(rec, idx, DEPTH))
-        except Exception:
+        except Exception as exc:
+            cov_meta["failed"] += 1
+            if len(cov_meta["reasons"]) < 3:
+                cov_meta["reasons"].append(f"HTTP record assessment failed ({type(exc).__name__})")
             continue
         if not assessed:
             continue
@@ -224,12 +233,14 @@ def _analyze_http_logs(ed):
         items.extend(assessed)
 
     if not items:
-        return [], total_http
+        return [], total_http, cov_meta
 
     try:
         report = pan.build_report(items, "mapper_http_logs", digest.hexdigest())
-    except Exception:
-        return [], total_http
+    except Exception as exc:
+        cov_meta["failed"] += 1
+        cov_meta["reasons"].append(f"HTTP report build failed ({type(exc).__name__})")
+        return [], total_http, cov_meta
 
     labels = getattr(rb, "LABELS", {}) or {}
     attack_cats = getattr(rb, "ATTACK", set()) or set()
@@ -295,35 +306,39 @@ def _analyze_http_logs(ed):
             "t0": t0,
             "t1": t1,
         })
-    return out, total_http
+    return out, total_http, cov_meta
 
 
 def _read_network_runs(inv_dir):
-    """Read classified payloads from any dedicated network/*/attack.db runs of the investigation."""
+    """Stream all classified payloads from any dedicated network/*/attack.db runs of the investigation."""
     from voyager.analyzers.incident import network as net_mod
     labels = net_mod._labels()
     out = []
+    meta = {"eligible": 0, "scanned": 0, "skipped": 0, "failed": 0, "reasons": []}
     for jid, title, nd in net_mod.runs(inv_dir):
         db = nd / "attack.db"
         if not db.is_file():
             continue
-        con = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True)
+        con = None
         try:
+            con = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True)
             q = ",".join("?" * len(net_mod.STAGES))
-            rows = con.execute(
+            cur = con.execute(
                 "SELECT p.id, p.cat, p.phase, p.lane, p.rules, p.param, coalesce(p.value, p.raw, ''), "
                 "t.site, t.path, min(g.t), max(coalesce(g.t_last, g.t)), sum(g.requests) "
                 "FROM payload p JOIN target t ON t.id = p.target JOIN grp g ON g.payload = p.id "
-                f"WHERE p.phase IN ({q}) GROUP BY p.id ORDER BY sum(g.requests) DESC LIMIT 400",
+                f"WHERE p.phase IN ({q}) GROUP BY p.id ORDER BY sum(g.requests) DESC",
                 net_mod.STAGES,
-            ).fetchall()
-            for pid, cat, phase, lane, rules_s, param, val, site, path, t0, t1, reqs in rows:
+            )
+            for pid, cat, phase, lane, rules_s, param, val, site, path, t0, t1, reqs in cur:
+                meta["eligible"] += 1
+                meta["scanned"] += 1
                 ips = [r[0] for r in con.execute(
                     "SELECT DISTINCT a.ip FROM grp g JOIN srcset_ip x ON x.srcset = g.srcset "
-                    "JOIN ip a ON a.id = x.ip WHERE g.payload = ? LIMIT 25", (pid,)
+                    "JOIN ip a ON a.id = x.ip WHERE g.payload = ?", (pid,)
                 )]
                 st_set = set()
-                for (st_raw,) in con.execute("SELECT statuses FROM grp WHERE payload = ? LIMIT 40", (pid,)):
+                for (st_raw,) in con.execute("SELECT statuses FROM grp WHERE payload = ?", (pid,)):
                     if not st_raw:
                         continue
                     try:
@@ -364,20 +379,24 @@ def _read_network_runs(inv_dir):
                     "t0": t0,
                     "t1": t1,
                 })
-        except sqlite3.Error:
+        except sqlite3.Error as exc:
+            meta["failed"] += 1
+            meta["reasons"].append(f"network run read failed ({type(exc).__name__})")
             continue
         finally:
-            con.close()
-    return out
+            if con is not None:
+                con.close()
+    return out, meta
 
 
 def match_http_logs(ed, episodes=None):
     """Build the unified http_analysis structure for workspace.snapshot():
     combines Payload Analyzer matches from mapper.db HTTP logs and any network/*/attack.db runs,
-    cross-linked with investigation episodes."""
+    cross-linked with investigation episodes, with explicit streaming coverage accounting."""
+    from voyager.analyzers.incident import coverage
     ed = Path(ed)
-    http_items, total_http = _analyze_http_logs(ed)
-    net_items = _read_network_runs(ed.parent)
+    http_items, total_http, http_meta = _analyze_http_logs(ed)
+    net_items, net_meta = _read_network_runs(ed.parent)
     combined = http_items + net_items
 
     # Cross-link with episodes sharing source or overlapping time + target/IP
@@ -430,6 +449,23 @@ def match_http_logs(ed, episodes=None):
                 h_t0 = tv if h_t0 is None or tv < h_t0 else h_t0
                 h_t1 = tv if h_t1 is None or tv > h_t1 else h_t1
 
+    eligible = http_meta["eligible"] + net_meta["eligible"]
+    scanned = http_meta["scanned"] + net_meta["scanned"]
+    skipped = http_meta["skipped"] + net_meta["skipped"]
+    failed = http_meta["failed"] + net_meta["failed"]
+    reasons = http_meta["reasons"] + net_meta["reasons"]
+    status = "skipped" if (http_meta["skipped_module"] and eligible == 0 and failed == 0) else None
+    cov = coverage.make(
+        "http",
+        eligible=eligible,
+        scanned=scanned,
+        skipped=skipped,
+        failed=failed,
+        found=len(combined),
+        status=status,
+        reason="; ".join(reasons),
+    )
+
     return {
         "stats": {
             "total_http_events": total_http,
@@ -443,5 +479,6 @@ def match_http_logs(ed, episodes=None):
             "t0": h_t0,
             "t1": h_t1,
         },
-        "items": combined[:500],
+        "coverage": cov,
+        "items": combined,
     }

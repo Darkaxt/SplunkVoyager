@@ -1139,6 +1139,7 @@ def _structured_answers(res, model, ep, account_profiles=None, cmd_ids_links=Non
         "Logons": "warn" if (lg and lg.get("after")) else "info",
         "Data taken out": "high",
         "IDS alerts": "warn",
+        "Not fully checked": "warn",
         "Not seen": "muted",
         "Result": "muted",
     }
@@ -1157,18 +1158,24 @@ def _structured_answers(res, model, ep, account_profiles=None, cmd_ids_links=Non
                     "metrics": [_fmt_utc_short(r0["t"]), "Unlinked", r0.get("source") or ""],
                     "bullets": [{"k": "Initial access", "v": "Not established — no episodes share a linking entity"}],
                 }
-            after = [e for e in ep["groups"][0] if e is not s and e["t"] is not None and e["t"] >= s["t"]]
-            entry = next((x for x in ([s["obj"]] if s["kind"] == "detection" else []) + s["inside"]
-                          if inc.phase_of(x["f"]) in inc.ENTRY), None)
+            info = inc.entry_assessment(ep)
+            after = info["after"]
+            entry = info["mechanism"]
             metrics = [x for x in (_fmt_utc_short(s["t"]), s.get("source") or "") if x]
             bullets = []
-            if entry is not None:
+            if entry is not None and info["verified"]:
                 metrics.append(f"Probable entry · +{len(after)} follow-up")
                 if entry is not s["obj"]:
                     bullets.append({"k": "Entry detection", "v": f"{inc.mask(entry['f']['title'])} at {_fmt_utc_short(entry['f']['t0'])}"})
+            elif entry is not None:
+                metrics.append("Initial access: Unverified mechanism")
+                bullets.append({"k": "Suspected mechanism", "v": f"{inc.mask(entry['f']['title'])} (success not established by independent evidence)"})
             else:
                 metrics.append("Initial access: Not established")
-                bullets.append({"k": "Initial access", "v": f"No prior attack detection links into {s['n']}"})
+                if "kerb.kerberoast" in info["open_rules"]:
+                    bullets.append({"k": "Initial access", "v": "The first linked activity was a burst of service-ticket requests; the logs do not establish how access was obtained."})
+                else:
+                    bullets.append({"k": "Initial access", "v": f"No proven entry detection opens {s['n']}"})
             drvs = [s["ents"][k] for k in sorted(s.get("drivers") or ()) if k in s.get("ents", {})]
             if not drvs:
                 drvs = [v for k, v in sorted(s.get("ents", {}).items()) if k in s.get("linkable", ())]
@@ -4123,24 +4130,43 @@ def snapshot(res, model, title=None, ed=None, log=None):
     unpulled = sorted(inc._unpulled(res, model))
     clear_creds_count = sum(1 for r in model.get("creds") or [] if r["verdict"] == cr.CLEAR)
 
-    from voyager.analyzers.incident import _make_plog
+    from voyager.analyzers.incident import _make_plog, coverage
     plog = _make_plog(log)
     http_analysis = {"stats": {"total_http_events": 0, "matched_payloads": 0, "from_http_logs": 0,
                                "from_network_runs": 0, "stages": {"exploitation": 0, "extraction": 0,
                                "enumeration": 0, "probing": 0}, "categories": {}, "sites": [], "source_ips": []},
+                     "coverage": coverage.make("http", status="skipped" if ed is None else "unobserved",
+                                               reason="No investigation directory" if ed is None else ""),
                      "items": []}
     if ed is not None:
         t_sub = time.perf_counter()
         plog.emit("Workspace: matching HTTP & network payloads...", stage="Incident report: HTTP payloads")
         from voyager.analyzers.incident import http_match
-        http_analysis = http_match.match_http_logs(ed, out_eps)
+        try:
+            http_analysis = http_match.match_http_logs(ed, out_eps)
+        except Exception as exc:                         # noqa: BLE001 - record explicit failure
+            http_analysis["coverage"] = coverage.make(
+                "http", failed=1, status="failed", reason=f"HTTP analysis failed ({type(exc).__name__})",
+            )
         hs = http_analysis.get("stats") or {}
         plog.emit(f"Workspace: HTTP payload match done in {plog.elapsed(t_sub)} "
                   f"({hs.get('total_http_events', 0):,} events, {hs.get('matched_payloads', 0):,} matched)")
     t_sub = time.perf_counter()
     plog.emit("Workspace: analyzing PowerShell & Windows execution logs...", stage="Incident report: PowerShell & Win")
     from voyager.analyzers.incident import win_match
-    windows_analysis = win_match.match_windows_logs(ed, out_eps)
+    try:
+        windows_analysis = win_match.match_windows_logs(ed, out_eps)
+    except Exception as exc:                             # noqa: BLE001 - record explicit failure
+        windows_analysis = {
+            "stats": {"total_windows_events": 0, "process_events": 0, "ps_events": 0, "ps_groups": 0,
+                      "ps_high": 0, "ps_medium": 0, "decoded_payloads": 0, "applocker_events": 0,
+                      "applocker_blocked": 0, "logon_sessions_joined": 0, "remote_ps_sessions": 0,
+                      "categories": {}, "t0": None, "t1": None},
+            "coverage": coverage.make(
+                "windows", failed=1, status="failed", reason=f"Windows analysis failed ({type(exc).__name__})",
+            ),
+            "powershell_groups": [], "logon_chains": [], "applocker": [],
+        }
     ws_st = windows_analysis.get("stats") or {}
     plog.emit(f"Workspace: PowerShell & Win done in {plog.elapsed(t_sub)} "
               f"({ws_st.get('total_windows_events', 0):,} Win events, {ws_st.get('ps_groups', 0):,} PS templates, "
@@ -4151,6 +4177,7 @@ def snapshot(res, model, title=None, ed=None, log=None):
                                    "kerb_logons": 0, "ntlm_logons": 0, "negotiate_logons": 0,
                                    "elevated_logons": 0, "distinct_spns": 0, "distinct_explicit_targets": 0,
                                    "findings_high": 0, "findings_medium": 0, "has_ticket_telemetry": False},
+                         "coverage": coverage.make("kerberos", status="unobserved"),
                          "blind_spots": [], "findings": [], "encryption_breakdown": [], "spn_targets": [],
                          "explicit_targets": [], "kerb_failures": [], "auth_packages": [], "logon_types": [],
                          "account_summary": []}
@@ -4159,13 +4186,34 @@ def snapshot(res, model, title=None, ed=None, log=None):
         plog.emit("Workspace: analyzing Kerberos & Windows authentication...", stage="Incident report: Kerberos & Auth")
         from voyager.analyzers.incident import kerberos as _kerb
         cached_ka = res.get("kerberos_analysis") if isinstance(res, dict) else None
-        kerberos_analysis = cached_ka if (isinstance(cached_ka, dict) and cached_ka.get("stats")) else _kerb.analyze_kerberos(ed, out_eps)
+        if isinstance(cached_ka, dict) and (cached_ka.get("stats") is not None or cached_ka.get("coverage")):
+            kerberos_analysis = cached_ka
+        else:
+            try:
+                kerberos_analysis = _kerb.analyze_kerberos(ed, out_eps)
+            except Exception as exc:                     # noqa: BLE001 - record explicit failure
+                kerberos_analysis = _kerb.failed_result(exc)
         ks = kerberos_analysis.get("stats") or {}
         plog.emit(f"Workspace: Kerberos & Auth done in {plog.elapsed(t_sub)} "
                   f"({ks.get('total_auth_events', 0):,} auth events, {ks.get('kerberos_ticket_events', 0):,} tickets, "
                   f"{len(kerberos_analysis.get('findings') or []):,} findings)")
-    except ImportError:
-        pass
+    except ImportError as exc:
+        kerberos_analysis["coverage"] = coverage.make(
+            "kerberos", status="skipped", reason=f"Kerberos module unavailable ({type(exc).__name__})",
+        )
+
+    cov_map = dict(res.get("coverage") or {}) if isinstance(res, dict) else {}
+    if "splunk_export" not in cov_map:
+        cov_map["splunk_export"] = coverage.splunk_export_coverage(ed)
+    if "logons" not in cov_map:
+        cov_map["logons"] = coverage.make(
+            "logons", eligible=total_logons, scanned=total_logons, found=len(logon_rows),
+        )
+    cov_map["kerberos"] = kerberos_analysis.get("coverage") or cov_map.get("kerberos") or coverage.make("kerberos", status="unobserved")
+    cov_map["http"] = http_analysis.get("coverage") or coverage.make("http", status="unobserved")
+    cov_map["windows"] = windows_analysis.get("coverage") or coverage.make("windows", status="unobserved")
+    if isinstance(res, dict):
+        res["coverage"] = cov_map
     t_sub = time.perf_counter()
     plog.emit("Workspace: building account profiles, exposure assessment & compromise chains...",
               stage="Incident report: accounts & graph")
@@ -4235,6 +4283,7 @@ def snapshot(res, model, title=None, ed=None, log=None):
         "http_analysis": http_analysis,
         "windows_analysis": windows_analysis,
         "kerberos_analysis": kerberos_analysis,
+        "coverage": cov_map,
         "assessment": {k: v for k, v in assessment.items() if k != "by_ref"},
         "kpis": kpis,
         "how_it_started": inc.how_it_started(ep),
@@ -4371,8 +4420,7 @@ def what_happened_narrative(res, model, snap, ep=None):
             for (typ, low) in _iter_ep_ents(e):
                 if typ in ("host", "domain"):
                     scen_hosts.add(low)
-        first_steps = ep_mod.steps_of(scen[0])
-        scen_has_entry = any(inc.phase_of(x["f"]) in inc.ENTRY for x in first_steps if x.get("f"))
+        scen_has_entry = bool(inc.entry_assessment(ep)["verified"])
         span_refs = f"{scen[0]['n']}–{scen[-1]['n']}" if len(scen) > 1 else scen[0]["n"]
         chain_desc = " -> ".join(scen_titles) if scen_titles else inc.mask(scen[0].get("what") or "linked activity")
         link_clause = ""

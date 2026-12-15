@@ -675,8 +675,9 @@ class NoLinkTest(unittest.TestCase):
         sit = md[md.find("## What happened"):md.find("## Timeline")].replace("**", "")
         self.assertIn("How it started: ", sit)                           # Z: the scenario's first episode
         self.assertNotIn("most likely led to", md)
-        # generic: an investigation without commands or credentials says so in one line, no empty answers
-        self.assertIn("Not seen: commands, credentials in clear, data taken out.", sit)
+        # generic: build_case has 2 profiled sources not pulled, so unseen categories report "Not fully checked"
+        self.assertIn("Not fully checked: commands, credentials in clear, data taken out", sit)
+        self.assertNotIn("Not seen:", sit)
         self.assertNotIn("Commands:", sit)
 
     def test_a_detection_spread_over_the_period_is_not_how_it_started(self):

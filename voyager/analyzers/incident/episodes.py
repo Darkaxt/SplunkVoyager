@@ -83,14 +83,97 @@ def _detection(s, keys):
             "drivers": set(), "kinds": False, "linkable": set(ents)}
 
 
+def _split_vals(val):
+    return {v.strip().lower() for v in str(val or "").split(" | ") if v.strip()}
+
+
+def _looks_ip(v):
+    s = str(v or "").strip()
+    return bool(s) and (":" in s or all(c in "0123456789." for c in s) and s.count(".") == 3)
+
+
+def _step_identity(s):
+    """Extract subject values, accounts, typed entities, and all entity values of a detection step (or raw finding)."""
+    f = s["f"] if isinstance(s, dict) and "f" in s else s
+    s_subj = _split_vals(f.get("value"))
+    s_accts = {str(a).strip().lower() for a in (f.get("accounts") or ()) if str(a).strip()}
+    s_addrs = {str(a).strip().lower() for a in (f.get("addresses") or ()) if str(a).strip()}
+    s_typed = set()
+    if isinstance(s, dict) and "f" in s:
+        ents = s.get("ents") or ()
+        for item in (ents.keys() if isinstance(ents, dict) else ents):
+            if isinstance(item, (list, tuple)) and len(item) == 2 and str(item[1]).strip():
+                typ, low = str(item[0]), str(item[1]).strip().lower()
+                s_typed.add((typ, low))
+                if typ == "account":
+                    s_accts.add(low)
+        for h in (s.get("hosts") or ()):
+            hl = str(h or "").strip().lower()
+            if hl:
+                s_typed.add(("host", hl))
+    for h in (f.get("hosts") or ()):
+        hl = str(h or "").strip().lower()
+        if hl:
+            s_typed.add(("host", hl))
+    for a in s_accts:
+        s_typed.add(("account", a))
+    for ip in s_addrs:
+        s_typed.add(("ip", ip))
+    s_vals = s_subj | s_accts | s_addrs | {low for (_t, low) in s_typed}
+    return f, s_subj, s_accts, s_typed, s_vals
+
+
+def _home_score(s, e):
+    """Score attribution of detection s into change episode e (0 = incompatible, 1 = window entity, 2 = subject match).
+    Requires compatible source, compatible time window, and non-conflicting entity/role overlap."""
+    f, s_subj, s_accts, s_typed, s_vals = _step_identity(s)
+    if e["kind"] != "change" or e["t"] is None or f.get("t0") is None:
+        return 0
+    if not (e["t"] <= f["t0"] <= e["t1"]):
+        return 0
+    if f.get("t1") is not None and f["t1"] > e["t1"]:
+        return 0
+    is_logon = (f.get("cat") == "logon")
+    if is_logon:
+        sts = [x.strip() for x in str(f.get("st") or "").split(",") if x.strip()]
+        if e["obj"]["f"].get("st", "") not in sts:
+            return 0
+    elif e["source"] != f["source"]:
+        return 0
+
+    e_subj = _split_vals(e["obj"]["f"].get("value"))
+    e_typed = set(e.get("_base_ents") if "_base_ents" in e else (e.get("ents") or ()))
+    e_ent_vals = {low for (_t, low) in e_typed}
+    e_accts = {low for (typ, low) in e_typed if typ == "account"}
+    e_subj_accts = {v for v in e_subj if not _looks_ip(v)}
+
+    # Reject explicit account or subject conflicts (e.g. bob's event on a shared DC must not join alice's window)
+    if s_accts and e_subj_accts and not (s_accts & (e_subj_accts | e_accts)):
+        return 0
+    if s_subj and e_subj and not (s_subj & e_subj) and not (s_subj & e_ent_vals):
+        return 0
+
+    # Strong match: shares the change's subject key entity (or account role)
+    if e_subj and (e_subj & s_vals):
+        return 2
+    if is_logon:
+        # Logons must share an account or non-host entity with the change window, never sourcetype/host alone
+        if (e_accts & (s_accts | s_subj)):
+            return 2
+        non_host = {k for k in (e_typed & s_typed) if k[0] != "host"}
+        return 1 if non_host else 0
+    if (e_typed & s_typed) or (e_ent_vals & s_vals):
+        return 1
+    # Entity-less legacy/unscoped change window (no key subject and no window entities):
+    # compatible only when unique in source+time (ties still stay separate).
+    if not e_subj and not e_typed:
+        return 1
+    return 0
+
+
 def _home_of(f, e):
-    """Whether detection f sits in change e's window, in e's source; a logon step by its sourcetype (its source is
-    named by the logons it read, without an index)."""
-    if e["kind"] != "change" or e["t"] is None or not e["t"] <= f["t0"] <= e["t1"]:
-        return False
-    if f.get("cat") == "logon":
-        return e["obj"]["f"].get("st", "") in [x.strip() for x in str(f.get("st") or "").split(",")]
-    return e["source"] == f["source"]
+    """Whether detection f (finding or step) sits in change e's window with compatible source, time, and entity."""
+    return _home_score(f, e) > 0
 
 
 def _shared(a, b, spread):
@@ -136,12 +219,23 @@ def build(res, model, keys=None):
     for e in eps:
         f = e["obj"]["f"]
         e["t"], e["t1"], e["source"] = f["t0"], f["t1"] if f["t1"] is not None else f["t0"], f["source"]
+        e["_base_ents"] = set(e["ents"])
+    change_eps = list(eps)
     wide = {id(s) for s in model.get("wide") or []}
     for s in sorted(model["steps"], key=lambda s: (s["f"]["t0"] is None, s["f"]["t0"] or 0)):
         f = s["f"]
         home = None
-        if f["t0"] is not None:                     # in the change whose window holds it, in its own source
-            home = next((e for e in eps if _home_of(f, e)), None)
+        if f["t0"] is not None:                     # unique compatible change window; ambiguous ties stay separate
+            scored = []
+            for e in change_eps:
+                sc = _home_score(s, e)
+                if sc > 0:
+                    scored.append((sc, e))
+            if scored:
+                best_sc = max(sc for sc, _ in scored)
+                winners = [e for sc, e in scored if sc == best_sc]
+                if len(winners) == 1:
+                    home = winners[0]
         if home is None and s["hits"]:              # the same events as an earlier detection: one activity
             home = next((e for e in eps if e["kind"] == "detection" and e["obj"]["hits"] & s["hits"]), None)
         if home is None and id(s) in wide:          # background: one episode of its rule in its source
@@ -158,7 +252,13 @@ def build(res, model, keys=None):
         e = _detection(s, keys)
         e.update(inside=[], t=f["t0"], t1=f["t1"] if f["t1"] is not None else f["t0"], source=f["source"])
         eps.append(e)
-    eps.sort(key=lambda e: (e["t"] is None, e["t"] or 0, e["kind"] != "change", e["source"]))
+    for e in change_eps:
+        e.pop("_base_ents", None)
+    eps.sort(key=lambda e: (
+        e["t"] is None, e["t"] or 0, e["kind"] != "change", e["source"],
+        str(e["obj"]["f"].get("rule") or ""), str(e["obj"]["f"].get("value") or ""),
+        str(e["obj"]["f"].get("id") or ""),
+    ))
 
     # Finding D1 (14.4 rule applied to drift spikes/busy windows): fold periodic/daily recurring drift
     # changes (>= 3 occurrences of the same rule in one source with no inside detections, spanning >= half

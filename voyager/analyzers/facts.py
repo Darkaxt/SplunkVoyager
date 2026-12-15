@@ -39,10 +39,13 @@ def validate(doc):
     return doc
 
 
-def write_facts(out_dir, name, entities, relations):
+def write_facts(out_dir, name, entities, relations, coverage=None):
     """Write <name>_facts.json in out_dir and return its path."""
-    doc = validate({"version": VERSION, "analyzer": name, "entities": list(entities),
-                    "relations": list(relations)})
+    payload = {"version": VERSION, "analyzer": name, "entities": list(entities),
+               "relations": list(relations)}
+    if coverage is not None:
+        payload["coverage"] = coverage
+    doc = validate(payload)
     path = Path(out_dir) / f"{name}_facts.json"
     common.write_json_atomic(path, doc)
     return path

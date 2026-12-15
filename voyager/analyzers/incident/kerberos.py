@@ -221,49 +221,95 @@ def _span(row, t):
         row["t1"] = t if row["t1"] is None else max(row["t1"], t)
 
 
-def _iter_sources(ed, out_eps):
+def _empty_stats():
+    stats = dict.fromkeys(("total_auth_events", "kerberos_ticket_events", "tgt_requests", "tgs_requests",
+                           "ticket_renewals", "preauth_failures", "logon_4624", "logon_4625", "explicit_4648",
+                           "lockout_4740", "ntlm_4776", "rc4_tickets", "aes_tickets", "des_tickets",
+                           "kerb_logons", "ntlm_logons", "negotiate_logons", "elevated_logons",
+                           "distinct_spns", "distinct_explicit_targets", "findings_high", "findings_medium"), 0)
+    stats["has_ticket_telemetry"] = False
+    stats["t0"] = None
+    stats["t1"] = None
+    return stats
+
+
+def failed_result(exc=None, *, reason="") -> dict:
+    """Return an explicit failed Kerberos analysis record (never disguised as verified zero)."""
+    from voyager.analyzers.incident import coverage
+    msg = reason or (f"Kerberos analysis failed ({type(exc).__name__})" if exc is not None else "Kerberos analysis failed")
+    return {
+        "stats": _empty_stats(),
+        "blind_spots": [msg],
+        "findings": [],
+        "encryption_breakdown": [],
+        "spn_targets": [],
+        "explicit_targets": [],
+        "kerb_failures": [],
+        "auth_packages": [],
+        "logon_types": [],
+        "account_summary": [],
+        "coverage": coverage.make("kerberos", failed=1, status="failed", reason=msg),
+    }
+
+
+def _iter_sources(ed, out_eps, errors=None):
+    compacted_auth = []
     if ed is not None:
         from voyager import mapper_store
         from voyager.analyzers.auth.store import events
         db = mapper_store.path(ed)
         if db.is_file():
-            for seq, e in enumerate(events(ed)):
-                raw_ev = e.get("raw") or ""
-                if not raw_ev and str(e.get("event_id") or "") in EVENT_IDS:
-                    # Compacted routine 4624 event: reconstruct structured fields for exact counts & timelines.
-                    parts = [f"EventID={e['event_id']}"]
-                    for k, lbl in (("computer", "Computer"), ("target_account", "TargetUserName"),
-                                   ("subject_account", "SubjectUserName"), ("src_ip", "IpAddress"),
-                                   ("auth_package", "AuthenticationPackageName"), ("logon_type", "LogonType")):
-                        v = str(e.get(k) or "").strip()
-                        if v:
-                            parts.append(f'{lbl}="{v}"')
-                    parts.append(f"_t={e.get('t')}_seq={seq}")
-                    raw_ev = " ".join(parts)
-                yield e.get("sourcetype", ""), e.get("t"), e.get("host", ""), raw_ev, ""
-            con = sqlite3.connect(f"file:{Path(db).as_posix()}?mode=ro", uri=True)
             try:
+                for seq, e in enumerate(events(ed)):
+                    raw_ev = e.get("raw") or ""
+                    if not raw_ev and str(e.get("event_id") or "") in EVENT_IDS:
+                        # Compacted routine 4624 event: defer until after full-raw samples so surviving
+                        # sample copies are not double-counted against compacted auth rows.
+                        parts = [f"EventID={e['event_id']}"]
+                        for k, lbl in (("computer", "Computer"), ("target_account", "TargetUserName"),
+                                       ("subject_account", "SubjectUserName"), ("src_ip", "IpAddress"),
+                                       ("auth_package", "AuthenticationPackageName"), ("logon_type", "LogonType")):
+                            v = str(e.get(k) or "").strip()
+                            if v:
+                                parts.append(f'{lbl}="{v}"')
+                        parts.append(f"_t={e.get('t')}_seq={seq}")
+                        compacted_auth.append((e.get("sourcetype", ""), e.get("t"), e.get("host", ""),
+                                               " ".join(parts), "", True))
+                        continue
+                    yield e.get("sourcetype", ""), e.get("t"), e.get("host", ""), raw_ev, "", False
+            except Exception as exc:
+                if errors is not None:
+                    errors.append(f"auth store read failed ({type(exc).__name__})")
+            con = None
+            try:
+                con = sqlite3.connect(f"file:{Path(db).as_posix()}?mode=ro", uri=True)
                 tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
                 if "anom_hit" in tables:
                     for idx, st, t, host, raw in con.execute("SELECT idx, st, t, host, raw FROM anom_hit"):
-                        yield " · ".join(x for x in (idx, st) if x), t, host, raw, ""
+                        yield " · ".join(x for x in (idx, st) if x), t, host, raw, "", False
                 if {"sample_ev", "kind_ex"} <= tables:
                     for t, raw in con.execute("SELECT DISTINCT e.t, e.raw FROM kind_ex k JOIN sample_ev e ON e.id=k.ev"):
-                        yield "windows", t, "", raw, ""
+                        yield "windows", t, "", raw, "", False
                 if "auth_sample" in tables:
                     for st, t, host, raw in con.execute("SELECT st,t,host,raw FROM auth_sample"):
-                        yield st, t, host, raw, ""
+                        yield st, t, host, raw, "", False
+            except sqlite3.Error as exc:
+                if errors is not None:
+                    errors.append(f"mapper.db read failed ({type(exc).__name__})")
             finally:
-                con.close()
+                if con is not None:
+                    con.close()
+    for row in compacted_auth:
+        yield row
     for ep in out_eps or ():
         src = ep.get("source") or "windows"
         host = (ep.get("hosts") or [""])[0]
         for ev in ep.get("events") or ():
             if len(ev) > 2:
-                yield src, ev[0], ev[1] or host, ev[2], str(ep.get("id") or "")
+                yield src, ev[0], ev[1] or host, ev[2], str(ep.get("id") or ""), False
         for kind in (ep.get("kinds") if isinstance(ep.get("kinds"), list) else ()):
             if isinstance(kind, dict) and kind.get("raw"):
-                yield src, kind.get("t") or ep.get("t"), host, kind["raw"], str(ep.get("id") or "")
+                yield src, kind.get("t") or ep.get("t"), host, kind["raw"], str(ep.get("id") or ""), False
 
 
 POST_FAIL_WINDOW = 3600   # max seconds from pre-auth failure to same-source success for HIGH correlation
@@ -271,13 +317,10 @@ SPRAY_WINDOW = 600        # rolling burst window (10 min) for distinct-account p
 STEP_MERGE_GAP = 3600     # max seconds between medium findings from the same source to collapse presentation
 
 
-def analyze_kerberos(ed=None, out_eps=None, *, raw_events=None, max_events=250000) -> dict:
-    """Aggregate bounded auth telemetry, preserving evidence and coverage limitations."""
-    stats = dict.fromkeys(("total_auth_events", "kerberos_ticket_events", "tgt_requests", "tgs_requests",
-                           "ticket_renewals", "preauth_failures", "logon_4624", "logon_4625", "explicit_4648",
-                           "lockout_4740", "ntlm_4776", "rc4_tickets", "aes_tickets", "des_tickets",
-                           "kerb_logons", "ntlm_logons", "negotiate_logons", "elevated_logons",
-                           "distinct_spns", "distinct_explicit_targets", "findings_high", "findings_medium"), 0)
+def analyze_kerberos(ed=None, out_eps=None, *, raw_events=None, max_events=None) -> dict:
+    """Stream all eligible auth telemetry with explicit coverage accounting (no silent scan cap)."""
+    from voyager.analyzers.incident import coverage
+    stats = _empty_stats()
     encryption = defaultdict(lambda: Counter())
     spns, targets, failures, accounts = {}, {}, {}, {}
     packages, types = defaultdict(Counter), defaultdict(Counter)
@@ -285,10 +328,16 @@ def analyze_kerberos(ed=None, out_eps=None, *, raw_events=None, max_events=25000
     hash_dumps = []
     acct_ok_obs = defaultdict(list)
     seen = set()
-    stream = raw_events if raw_events is not None else _iter_sources(ed, out_eps)
-    for src, t, host, raw, ep_id in stream:
-        if len(seen) >= max_events:
-            break
+    raw_struct_counts = Counter()
+    read_errors = []
+    eligible = scanned = skipped = failed = 0
+    stream = raw_events if raw_events is not None else _iter_sources(ed, out_eps, errors=read_errors)
+    for item in stream:
+        if len(item) == 6:
+            src, t, host, raw, ep_id, is_compacted = item
+        else:
+            src, t, host, raw, ep_id = item
+            is_compacted = False
         raw_s = str(raw or "")
         if not raw_s or not _EVENT_HINT.search(raw_s):
             continue
@@ -296,18 +345,44 @@ def analyze_kerberos(ed=None, out_eps=None, *, raw_events=None, max_events=25000
             t_num = float(t) if t is not None else None
         except (ValueError, TypeError):
             t_num = None
-        f = extract_fields(raw_s)
-        machine = f["computer"] or str(host or "")
-        # Stable event identity: same record read twice across stores counts once; distinct host or time counts separately.
-        raw_hash = hashlib.sha1(raw_s.encode("utf-8", "replace")).digest()
-        ev_key = (raw_hash, machine.strip().lower(), round(t_num, 1) if t_num is not None else None)
-        if ev_key in seen:
+        try:
+            f = extract_fields(raw_s)
+        except Exception:
+            eligible += 1
+            failed += 1
             continue
-        seen.add(ev_key)
-        if "$krb5" in raw_s.lower():
+        has_hash = "$krb5" in raw_s.lower()
+        eid = f["event_id"]
+        if eid not in EVENT_IDS and not has_hash:
+            continue
+        machine = f["computer"] or str(host or "")
+        t_round = round(t_num, 1) if t_num is not None else None
+        struct_key = (
+            eid, machine.strip().lower(), t_round,
+            (f["target_account"] or f["subject_account"] or "").strip().lower(),
+            (f["src_ip"] or "").strip().lower(),
+        )
+        if is_compacted:
+            if raw_struct_counts.get(struct_key, 0) > 0:
+                raw_struct_counts[struct_key] -= 1
+                continue
+        else:
+            # Stable event identity: same record read twice across stores counts once; distinct host or time counts separately.
+            raw_hash = hashlib.sha1(raw_s.encode("utf-8", "replace")).digest()
+            ev_key = (raw_hash, machine.strip().lower(), t_round)
+            if ev_key in seen:
+                continue
+            seen.add(ev_key)
+            if eid in EVENT_IDS:
+                raw_struct_counts[struct_key] += 1
+        eligible += 1
+        if max_events is not None and scanned >= max_events:
+            skipped += 1
+            continue
+        scanned += 1
+        if has_hash:
             for hd in extract_krb5_hashes(raw_s):
                 hash_dumps.append((hd, t_num, str(host or ""), src, ep_id))
-        eid = f["event_id"]
         if eid not in EVENT_IDS:
             continue
         t = t_num
@@ -655,7 +730,22 @@ def analyze_kerberos(ed=None, out_eps=None, *, raw_events=None, max_events=25000
         blind_spots.append("0 Kerberos ticket events (4768/4769/4770) found in pulled logs; 4624/4625/4648/4771 authentication telemetry alone cannot establish ticket activity. Verify DC Kerberos Authentication/Service Ticket auditing or re-pull 4768/4769 logs.")
     if not stats["tgt_requests"] and stats["tgs_requests"]:
         blind_spots.append("4768 TGT auditing was not observed; ticketless/Golden-Ticket correlation cannot be verified.")
-    return {"stats": stats, "blind_spots": blind_spots, "findings": findings,
+    failed += len(read_errors)
+    cov_reasons = list(read_errors)
+    if skipped:
+        msg = f"Stopped after {scanned:,} of {eligible:,} eligible authentication events ({skipped:,} skipped)"
+        cov_reasons.append(msg)
+        blind_spots.append(msg + ".")
+    cov = coverage.make(
+        "kerberos",
+        eligible=eligible,
+        scanned=scanned,
+        skipped=skipped,
+        failed=failed,
+        found=len(findings),
+        reason="; ".join(cov_reasons),
+    )
+    return {"stats": stats, "blind_spots": blind_spots, "findings": findings, "coverage": cov,
         "encryption_breakdown": sorted(({"code": code, "label": decode_enc_type(code)[0],
             "risk": decode_enc_type(code)[1], "tgt": counts["tgt"], "tgs": counts["tgs"],
             "total": counts["tgt"] + counts["tgs"]} for code, counts in encryption.items()),
