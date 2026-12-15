@@ -251,6 +251,7 @@ class App(Family):
     version = 14                # 13: BSD-wrapped & id+code+level syslog headers; 14: adjacent bracket headers & userId/RemoteAddr aliases
     fields = ("time", "level", "thread", "component", "message", "user", "client_ip", "url", "session", "error",
               "action", "object")
+    identity_fields = ("user", "client_ip")
     aliases = {
         "time": ("time", "timestamp", "@timestamp", "@t", "msg@time", "event@timestamp", "ts", "timestamp_iso",
                  "datetime"),

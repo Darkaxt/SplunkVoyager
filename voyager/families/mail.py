@@ -53,6 +53,7 @@ class Mail(Family):
     )
     version = 2
     fields = COLUMNS
+    identity_fields = ("sender", "recipient", "client_ip", "client_host", "server_ip", "server_host")
     aliases = {
         **{c: [n] for c, n in zip(COLUMNS, (
             "date-time", "client-ip", "client-hostname", "server-ip", "server-hostname", "source-context", "connector-id",

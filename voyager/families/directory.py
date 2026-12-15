@@ -47,6 +47,7 @@ class Directory(Family):
     version = 2
     fields = ("time", "conn", "op", "operation", "dn", "base", "scope", "filter", "attrs", "result", "entries",
               "elapsed", "client_ip", "server_ip", "account", "sid", "object_class", "server")
+    identity_fields = ("client_ip", "server_ip", "dn", "account", "server")
     aliases = {
         "time": ["time", "timestamp", "@timestamp", "systemtime", "TimeCreated@SystemTime"],
         "conn": ["conn", "connectionid", "connection_id"],

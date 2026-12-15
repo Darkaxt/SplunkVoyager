@@ -81,6 +81,7 @@ class Unix(Family):
     version = 4
     fields = ("time", "host", "program", "pid", "user", "src_ip", "src_port", "action", "command", "process",
               "audit_type", "uid")
+    identity_fields = ("user", "src_ip", "host")
     aliases = {
         "time": ["time", "timestamp", "@timestamp"],
         "host": ["host", "hostname", "syslog.host"],

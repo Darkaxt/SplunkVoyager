@@ -62,7 +62,7 @@ class _MockGitHub(unittest.TestCase):
 
 class BeaconTest(_MockGitHub):
     def test_body_reports_areas_and_coverage_without_names(self):
-        read = self.profile(REAL, fam("http", 100, 90))
+        read = self.profile(REAL, fam("http", 100, 98))
         under = self.profile("b", fam("app", 100, 20))
         near = self.profile("e", fam("unix", 100, 70))                   # V7: the bar is 80%, not detection's 50%
         none = self.profile("c", {"family": {"name": None, "scores": []}, "families": {"app": {"events": 10}}})
@@ -77,7 +77,8 @@ class BeaconTest(_MockGitHub):
         self.assertIn(f"`{near}` (unix 70%)", body)
         self.assertIn(f"`{under}` (app 20%)", body)
         self.assertIn(f"`{none}`", body)
-        self.assertNotIn(f"`{read}`", body)                              # read sources are only counted
+        self.assertNotIn(f"`{read}`", body)                              # read sources without gaps are only counted
+        self.assertIn("### Coverage gaps\n\nNone", body)
         self.assertIn("| Profiler | running, started 10 min ago |", body)
         self.assertIn("| Poster | done, started 50 min ago, finished 20 min ago |", body)
         self.assertIn("| Splunk session | active |", body)
@@ -198,6 +199,74 @@ class BeaconTest(_MockGitHub):
         self.assertIn("| keepalive | 960 | 4,321 s |", body)
         self.assertLess(body.index("| keepalive |"), body.index("| MainThread |"))
         self.assertIn("`app.services.session:session_beacon` 17", body)
+
+    def test_coverage_gaps_ranking_and_filters(self):
+        import json
+        from voyager import families
+        for fam_obj in families.FAMILIES:
+            self.assertTrue(fam_obj.identity_fields, fam_obj.name)
+            self.assertTrue(set(fam_obj.identity_fields) <= set(fam_obj.fields), fam_obj.name)
+
+        def make(fname, fver, events, rec, partly=0, fill=None, unmapped=None, sig_events=None):
+            d = {
+                "family": {"name": fname, "version": fver},
+                "families": {fname: {
+                    "version": fver, "events": events, "recognised": rec, "partly": partly,
+                    "fill": fill or {}, "unmapped": unmapped or {},
+                }},
+            }
+            if sig_events is not None:
+                d["signatures"] = {"window": "24h", "events": sig_events, "families": {fname: sig_events}}
+            return d
+
+        # G1 unread: 90% recognised, 6% partly, 4% not read (10% unread >= 5%), no unmapped keys
+        ps_g1 = self.profile("inv:app_unread", make("app", 14, 100, 90, partly=6, sig_events=20000))
+        self.st.set_status(self.st.outbox()[0]["id"], "posted", issue=410)
+        # G2 empty identity fields: 100% recognised, user & host < 50%, unmapped max 20% (< 50%, so G2 only)
+        ps_g2 = self.profile("inv:http_idgap", make(
+            "http", 5, 100, 100, partly=0,
+            fill={"client_ip": 100, "user": 10, "host": 0},
+            unmapped={"custom_alpha": 20, "custom_beta": 10},
+            sig_events=50000,
+        ))
+        self.st.set_status(self.st.outbox()[0]["id"], "posted", issue=411)
+        # G3 dominant unmapped key: 100% recognised, all identity fields >= 50%, largest unmapped 80% >= 50%
+        ps_g3 = self.profile("inv:unix_unmapped", make(
+            "unix", 4, 100, 100, partly=0,
+            fill={"user": 100, "src_ip": 90, "host": 100},
+            unmapped={"extra_tag": 80, "extra_flag": 10},
+            sig_events=1000,
+        ))
+        # Passing source without any gap: 98% recognised (2% unread < 5%), all identity filled, max unmapped 5% < 50%
+        ps_clean = self.profile("inv:net_clean", make(
+            "network", 3, 100, 98, partly=2,
+            fill={"src_ip": 98, "dest_ip": 98, "user": 98},
+            unmapped={"minor_note": 5},
+            sig_events=90000,
+        ))
+        # Under-the-bar source (< 80%): must not appear in Coverage gaps
+        ps_under = self.profile("inv:app_under", make("app", 14, 100, 70, partly=10, sig_events=80000))
+
+        # Mark g3 source as pulled by a stored investigation -> must rank #1 despite lower weight
+        nd = self.data / "investigations" / "case-a" / "entities" / "run1"
+        nd.mkdir(parents=True)
+        (nd / "node.json").write_text(json.dumps({"sourcetype": "inv:unix_unmapped"}), encoding="utf-8")
+
+        body = beacon.render(beacon.snapshot(self.st, self.data))
+        self.assertIn("### Parser coverage (sourcetypes)", body)
+        self.assertIn("### Coverage gaps", body)
+        self.assertGreater(body.index("### Coverage gaps"), body.index("### Parser coverage (sourcetypes)"))
+
+        gaps_sec = body.split("### Coverage gaps", 1)[1]
+        self.assertIn(f"| 1 | `{ps_g3}` | - | unix v4 | 100% | 0% | 0% | - | 2 (80%) | yes | 1,000 |", gaps_sec)
+        self.assertIn(f"| 2 | `{ps_g2}` | #411 | http v5 | 100% | 0% | 0% | user, host | 2 (20%) | no | 50,000 |",
+                      gaps_sec)
+        self.assertIn(f"| 3 | `{ps_g1}` | #410 | app v14 | 90% | 6% | 4% | - | 0 (0%) | no | 20,000 |", gaps_sec)
+        self.assertNotIn(ps_clean, gaps_sec)
+        self.assertNotIn(ps_under, gaps_sec)
+        for leak in ("inv:app_unread", "inv:http_idgap", "inv:unix_unmapped", "inv:net_clean", "inv:app_under",
+                     "custom_alpha", "custom_beta", "extra_tag", "extra_flag", "minor_note"):
+            self.assertNotIn(leak, body)
 
     def test_same_issue_rewritten(self):
         n = beacon.send(self.st, self.gh(), beacon.MARKER + "\none\n")

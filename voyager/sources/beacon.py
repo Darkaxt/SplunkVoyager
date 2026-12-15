@@ -214,6 +214,106 @@ def coverage(store) -> dict:
     return out
 
 
+def _investigation_sourcetypes(inv_root) -> set[str]:
+    """Real sourcetype names pulled by any stored investigation (mapper.db, graph.db, or node.json). Local only."""
+    root = Path(inv_root) if inv_root else None
+    if not root or not root.is_dir():
+        return set()
+    from voyager.sources import coverage as cov_mod
+    used: set[str] = set()
+    for _, _, _, ws in cov_mod.all_runs(root):
+        for s in ws:
+            for st, n in (s.get("sourcetypes") or {}).items():
+                if st and st != "unknown" and int(n or 0) > 0:
+                    used.add(str(st))
+    for d in sorted(p for p in root.iterdir() if p.is_dir()):
+        ed = d / "entities"
+        if not ed.is_dir():
+            continue
+        for pat in ("*/node.json", "seeds/*/raw/*/node.json", "groups/*/raw/*/node.json"):
+            for nf in ed.glob(pat):
+                try:
+                    st = json.loads(nf.read_text(encoding="utf-8")).get("sourcetype")
+                except (OSError, ValueError, AttributeError):
+                    continue
+                if isinstance(st, str) and st and st != "unknown":
+                    used.add(st)
+    return used
+
+
+def coverage_gaps(store, inv_root=None) -> list[dict]:
+    """Rank profiled sourcetypes that pass (>= 80% recognised) yet still have coverage gaps:
+    G1 unread (partly + not read >= 5% of events read),
+    G2 empty identity fields (< 50% of recognised events while unmapped keys exist in recognised events),
+    G3 dominant unmapped key (largest unmapped key count >= half of recognised events).
+    Only numbers, fixed words, pseudonyms and canonical field names are returned."""
+    from voyager import families
+    used = _investigation_sourcetypes(inv_root)
+    ps_to_name = dict(store.db.execute("SELECT pseudonym, name FROM names WHERE kind='sourcetype'"))
+    ps_to_issue = {ps: int(i) for ps, i in store.db.execute(
+        "SELECT pseudonym, issue FROM reports WHERE issue IS NOT NULL")}
+    rows: list[dict] = []
+    for ps, raw in store.db.execute("SELECT pseudonym, profile_json FROM profiles WHERE kind='sourcetype'"):
+        try:
+            prof = json.loads(raw)
+        except ValueError:
+            continue
+        fam, fams = prof.get("family"), prof.get("families") or {}
+        if not isinstance(fam, dict) or not fams:
+            continue
+        fname = fam.get("name")
+        fam_obj = families.get(fname) if fname else None
+        m = fams.get(fname) if fam_obj is not None else None
+        if not isinstance(m, dict):
+            continue
+        n, rec = int(m.get("events") or 0), int(m.get("recognised") or 0)
+        if not n or rec < BAR * n:
+            continue
+        unread = max(0, n - rec)
+        partly = min(max(0, int(m.get("partly") or 0)), unread)
+        not_read = unread - partly
+        g1 = unread * 20 >= n
+
+        unmapped = {k: int(v or 0) for k, v in (m.get("unmapped") or {}).items() if int(v or 0) > 0}
+        other_unmapped = max(0, int(m.get("other_unmapped") or 0))
+        has_unmapped = bool(unmapped) or other_unmapped > 0
+        max_unmapped = max(unmapped.values(), default=0)
+
+        id_fields = fam_obj.identity_fields
+        fill = m.get("fill") or {}
+        empty_id = [f for f in id_fields if int(fill.get(f) or 0) * 2 < rec] if rec and has_unmapped else []
+        g2 = bool(empty_id)
+        g3 = rec > 0 and max_unmapped * 2 >= rec
+        if not (g1 or g2 or g3):
+            continue
+
+        sig = prof.get("signatures")
+        splunk_events_raw = int(sig.get("events") or 0) if isinstance(sig, dict) and sig.get("events") is not None else None
+        g1_share = unread / n
+        id_share = (len(empty_id) / len(id_fields)) if id_fields else 0.0
+        weight = (splunk_events_raw or 0) * (g1_share + id_share)
+        in_inv = bool(ps_to_name.get(ps) in used)
+        fver = m.get("version") if m.get("version") is not None else fam.get("version")
+        rows.append({
+            "pseudonym": ps,
+            "issue": ps_to_issue.get(ps),
+            "family": fam_obj.name,
+            "version": int(fver) if fver is not None else None,
+            "recognised_pct": round(100 * rec / n),
+            "partly_pct": round(100 * partly / n),
+            "not_read_pct": round(100 * not_read / n),
+            "empty_identity": empty_id,
+            "unmapped_count": len(unmapped),
+            "other_unmapped": other_unmapped,
+            "unmapped_max_pct": round(100 * max_unmapped / rec) if rec else 0,
+            "in_investigation": in_inv,
+            "splunk_events": splunk_events_raw,
+            "weight": weight,
+        })
+    rows.sort(key=lambda r: (not r["in_investigation"], -r["weight"], r["pseudonym"]))
+    return rows
+
+
 def _job(j) -> dict:
     if not j:
         return {"status": "never"}
@@ -273,7 +373,8 @@ def _running_profiler_parsers(store, profiler) -> dict | None:
     return pv if isinstance(pv, dict) else None
 
 
-def snapshot(store, data_dir, profiler=None, poster=None, session=None, stale_parsers=None, now=None) -> dict:
+def snapshot(store, data_dir, profiler=None, poster=None, session=None, stale_parsers=None, now=None,
+             inv_root=None) -> dict:
     from voyager import families
     cur_parsers = families.versions()
     queue = {}
@@ -282,12 +383,13 @@ def snapshot(store, data_dir, profiler=None, poster=None, session=None, stale_pa
     pending_stale = sum(1 for e in store.outbox(["pending"]) if store.stale(e["pseudonym"], cur_parsers))
     reported = store.db.execute("SELECT COUNT(*) FROM reports WHERE issue IS NOT NULL").fetchone()[0]
     upd = _updater_summary()
+    inv_dir = Path(inv_root) if inv_root is not None else Path(data_dir) / "investigations"
     return {"at": now or time.time(), "version": version(), "code_sha": upd["sha"], "updater": upd,
             "parsers": cur_parsers, "profiler_parsers": _running_profiler_parsers(store, profiler),
             "resources": resources(data_dir), "session": session, "profiler": _job(profiler),
             "poster": _job(poster), "inventory_at": float(store.get_meta("inventory_at") or 0),
             "stale_parsers": stale_parsers, "queue": queue, "pending_stale": pending_stale,
-            "reported": reported, "coverage": coverage(store)}
+            "reported": reported, "coverage": coverage(store), "coverage_gaps": coverage_gaps(store, inv_dir)}
 
 
 def _num(v, fmt="{:,.0f}"):
@@ -381,6 +483,29 @@ def render(snap: dict) -> str:
         lines += ["", "Under the bar: " + ", ".join(f"`{ps}` ({fam} {pct}%)" for ps, fam, pct in sorted(c["under"]))]
     if c["no_family"]:
         lines += ["", "No family: " + ", ".join(f"`{ps}`" for ps in sorted(c["no_family"]))]
+    gaps = snap.get("coverage_gaps") or []
+    lines += ["", "### Coverage gaps", ""]
+    if not gaps:
+        lines.append("None")
+    else:
+        lines += [
+            "| Rank | Source | Issue | Family | Recognised | Partly | Not read | Empty identity fields | "
+            "Unmapped keys | In investigation | Splunk events |",
+            "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+        ]
+        for rank, g in enumerate(gaps, 1):
+            issue_s = f"#{g['issue']}" if g.get("issue") else "-"
+            fam_s = f"{g['family']} v{g['version']}" if g.get("version") is not None else str(g["family"])
+            empty_s = ", ".join(g["empty_identity"]) if g.get("empty_identity") else "-"
+            uc = int(g.get("unmapped_count") or 0)
+            upct = int(g.get("unmapped_max_pct") or 0)
+            unm_s = f"{uc}+ ({upct}%)" if g.get("other_unmapped") else f"{uc} ({upct}%)"
+            inv_s = "yes" if g.get("in_investigation") else "no"
+            ev_s = _num(g.get("splunk_events"))
+            lines.append(
+                f"| {rank} | `{g['pseudonym']}` | {issue_s} | {fam_s} | {g['recognised_pct']}% | "
+                f"{g['partly_pct']}% | {g['not_read_pct']}% | {empty_s} | {unm_s} | {inv_s} | {ev_s} |"
+            )
     return "\n".join(lines) + "\n"
 
 

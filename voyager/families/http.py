@@ -97,6 +97,7 @@ class Http(Family):
     _NOT_HTTP_KEYS = frozenset({"log.file.path", "file.path"})
     fields = ("time", "client_ip", "user", "method", "host", "uri", "query", "status", "bytes_in", "bytes_out",
               "user_agent", "referrer", "action")
+    identity_fields = ("client_ip", "user", "host")
     text_labels = frozenset({"IIS fields", "request line", "combined log", "squid native", "tabular access",
                              "pipe access"})
     aliases = {

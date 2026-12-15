@@ -77,6 +77,7 @@ class Windows(Family):
               "file_path", "file_hash", "policy_name", "rule_name", "task_name", "action_name",
               "service", "ticket_encryption", "ticket_options", "preauth_type", "transmitted_services",
               "status_code", "sub_status", "object")
+    identity_fields = ("computer", "target_account", "subject_account", "src_ip")
     aliases = {
         "event_id": ["eventid", "eventcode", "event_id", "event.code", "winlog.event_id"],
         "computer": ["computer", "computername", "winlog.computer_name"],

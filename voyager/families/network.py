@@ -62,6 +62,7 @@ class Network(Family):
     version = 3
     fields = ("src_ip", "dest_ip", "src_port", "dest_port", "protocol", "action", "bytes", "rule", "user",
               "dns_type", "domain", "request_count", "threat_object_type", "risk_score")
+    identity_fields = ("src_ip", "dest_ip", "user")
     text_labels = frozenset({"connection endpoints", "address policy", "DNS query", "session flow"})
     aliases = {
         "src_ip": ["src_ip", "src", "source_ip", "srcip", "src_addr", "saddr", "source.ip", "id.orig_h",
