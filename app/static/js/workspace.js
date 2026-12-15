@@ -3969,11 +3969,15 @@
         }
         const epCell = el("td");
         const ec = el("div", { class: "ev-chips" });
-        for (const eid of (b.episodes || []).slice(0, 6)) {
+        const epList = b.episodes || [];
+        for (const eid of epList.slice(0, 6)) {
           ec.appendChild(el("button", {
             class: "ev-raw-btn", style: { marginTop: 0 }, text: eid,
             onclick: (ev) => { ev.stopPropagation(); selectEpisode(eid); },
           }));
+        }
+        if (epList.length > 6) {
+          ec.appendChild(el("span", { class: "ins-k", text: `+${epList.length - 6} more` }));
         }
         if (!ec.childNodes.length) ec.appendChild(el("span", { class: "ins-k", text: "—" }));
         epCell.appendChild(ec);

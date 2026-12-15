@@ -893,6 +893,21 @@ def _run(args, sp, sink=None):
                         continue
                 w["state"] = "done"
                 w["finished"] = datetime.now().isoformat(timespec="seconds")
+                if args.accept_incomplete and (trunc or short_notes or bad):
+                    w["outcome"] = "accepted_partial"
+                    if trunc:
+                        w["truncated"] = True
+                elif short_notes:
+                    w["outcome"] = "short"
+                elif trunc:
+                    w["outcome"] = "truncated"
+                    w["truncated"] = True
+                elif int(w.get("attempts") or 1) > 1:
+                    w["outcome"] = "complete after retry"
+                    w.pop("truncated", None)
+                else:
+                    w["outcome"] = "complete"
+                    w.pop("truncated", None)
                 man.save()
                 next_submit = 0  # a slot on Splunk is free again
                 log(f"Window {w['n']}: " + (f"analysed {w['records']:,} records" if sink
@@ -1002,6 +1017,15 @@ def recover_submitting(man, sp):
 
 def retry_or_fail(w, args, why):
     w["notes"].append(why)
+    low = str(why or "").lower()
+    if low.startswith("truncated:"):
+        w["outcome"] = "truncated"
+    elif low.startswith("short download:"):
+        w["outcome"] = "short"
+    elif low.startswith("incomplete:"):
+        w["outcome"] = "incomplete"
+    else:
+        w["outcome"] = "failed"
     if w["attempts"] >= args.max_attempts:
         w["state"] = "failed"
         log(f"Window {w['n']}: giving up after {w['attempts']} attempts")

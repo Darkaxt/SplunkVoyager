@@ -383,6 +383,7 @@ def splunk_export_coverage(ed) -> dict:
     seen_files = set()
     eligible = scanned = skipped = failed = 0
     bad_manifests = 0
+    unfinished = short_or_trunc = unknown_outcome = 0
     for root in roots:
         if not root.is_dir():
             continue
@@ -406,20 +407,37 @@ def splunk_export_coverage(ed) -> dict:
                     continue
                 eligible += 1
                 state = str(w.get("state") or "").strip().lower()
-                if state == "done" and not w.get("truncated"):
-                    scanned += 1
-                elif state == "failed":
+                outcome = str(w.get("outcome") or "").strip().lower()
+                notes_l = [str(n).lower() for n in (w.get("notes") or ())]
+                legacy_partial = bool(w.get("truncated")) or any(
+                    "short download:" in n or "truncat" in n for n in notes_l
+                )
+                if state == "failed":
                     failed += 1
-                else:
+                elif state != "done":
                     skipped += 1
+                    unfinished += 1
+                elif outcome in ("complete", "complete after retry") and not w.get("truncated"):
+                    scanned += 1
+                elif outcome in ("short", "truncated", "accepted_partial") or legacy_partial:
+                    skipped += 1
+                    short_or_trunc += 1
+                else:
+                    # Legacy "done" window without a persisted outcome field -> unknown, never complete.
+                    skipped += 1
+                    unknown_outcome += 1
 
     if eligible == 0 and failed == 0:
         return make("splunk_export", status="unobserved")
     parts = []
     if failed:
         parts.append(f"{failed:,} failed")
-    if skipped:
-        parts.append(f"{skipped:,} unfinished/interrupted")
+    if unfinished:
+        parts.append(f"{unfinished:,} unfinished/interrupted")
+    if short_or_trunc:
+        parts.append(f"{short_or_trunc:,} short/truncated/accepted-partial")
+    if unknown_outcome:
+        parts.append(f"{unknown_outcome:,} legacy unknown-outcome")
     if bad_manifests:
         parts.append(f"{bad_manifests:,} unreadable manifest(s)")
     reason = (", ".join(parts) + " export window(s)") if parts else ""

@@ -419,29 +419,38 @@ def match_http_logs(ed, episodes=None):
     net_items, net_meta = _read_network_runs(ed.parent)
     combined = http_items + net_items
 
-    # Cross-link with episodes sharing source or overlapping time + target/IP
+    # Cross-link with episodes: require known overlapping timestamps AND concrete entity match for attribution;
+    # keep same-source-only overlaps in separate `context_episodes` (never attributed evidence); no slice cap.
     eps = list(episodes or [])
     for it in combined:
-        linked_eps = []
+        linked = []
+        context = []
         it_sources = set(it.get("log_sources") or [])
-        it_ips = set(it.get("source_ips") or [])
-        it_site = (it.get("site") or "").lower()
+        it_ips = {str(ip).strip().lower() for ip in (it.get("source_ips") or []) if str(ip).strip()}
+        it_site = (it.get("site") or "").strip().lower()
         t0, t1 = it.get("t0"), it.get("t1")
-        for ep in eps:
-            ep_src = ep.get("source") or ""
-            ep_hosts = {str(h).lower() for h in (ep.get("hosts") or [])}
-            ep_ents = {str(x.get("value") or "") for x in (ep.get("ents") or [])}
-            overlap_time = True
-            if t0 is not None and ep.get("t") is not None:
-                et0 = ep["t"]
+        if t0 is not None:
+            it_end = t1 if t1 is not None else t0
+            for ep in eps:
+                et0 = ep.get("t")
+                if et0 is None:
+                    continue  # unknown timestamp is never compatible
                 et1 = ep.get("t1") if ep.get("t1") is not None else et0
-                it_end = t1 if t1 is not None else t0
-                overlap_time = not (it_end < et0 - 3600 or t0 > et1 + 3600)
-            if not overlap_time:
-                continue
-            if (ep_src and ep_src in it_sources) or (it_site and it_site in ep_hosts) or (it_ips & ep_ents):
-                linked_eps.append(ep["id"])
-        it["episodes"] = linked_eps[:12]
+                if it_end < et0 - 3600 or t0 > et1 + 3600:
+                    continue
+                ep_src = ep.get("source") or ""
+                ep_hosts = {str(h).strip().lower() for h in (ep.get("hosts") or []) if str(h).strip()}
+                ep_ents = {str(x.get("value") or "").strip().lower() for x in (ep.get("ents") or [])
+                           if str(x.get("value") or "").strip()}
+                entity_match = bool((it_site and it_site in ep_hosts) or (it_ips & ep_ents))
+                if entity_match:
+                    linked.append((float(et0), str(ep["id"])))
+                elif ep_src and ep_src in it_sources:
+                    context.append((float(et0), str(ep["id"])))
+        linked.sort()
+        context.sort()
+        it["episodes"] = list(dict.fromkeys(eid for _, eid in linked))
+        it["context_episodes"] = list(dict.fromkeys(eid for _, eid in context))
 
     combined.sort(key=lambda x: (
         STAGE_RANK.get(x["stage"], 9),

@@ -91,7 +91,9 @@ class PageOutputsTest(unittest.TestCase):
     def page(self):
         c = self.app.test_client()
         c.environ_base["HTTP_X_VOYAGER_TOKEN"] = self.token
-        with mock.patch.object(self.wb, "_spawn", lambda jd: None):      # opening it may queue the report (L6)
+        with mock.patch.object(self.wb, "_spawn", lambda jd: None), \
+                mock.patch.object(self.wb, "refresh_report_async",
+                                  lambda slug, **kw: self.wb.refresh_report(slug, **kw)):  # no leaked thread (L6)
             return c.get("/investigations/case").get_data(as_text=True)
 
     def test_investigation_names_report_and_workbook_only(self):

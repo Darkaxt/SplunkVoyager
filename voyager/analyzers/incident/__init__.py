@@ -87,7 +87,7 @@ _UNVERIFIED_BURST_RULES = frozenset({
 })
 # the report's format: raised when a release changes what the report says, so opening an investigation writes its
 # report again once (L6); not the app version, so an unrelated update rewrites nothing
-REPORT_VERSION = 51                       # Release 18.71: Deterministic episode attribution, honest initial-access reporting, and explicit streaming coverage accounting
+REPORT_VERSION = 52                       # Release 18.80: Per-window export outcomes, strict entity attribution, and positive follow-on entry verification
 SEV_ORDER = {"high": 0, "medium": 1, "low": 2}
 
 _KEY = re.compile(r"(-----BEGIN [A-Z ]*PRIVATE KEY-{0,5})(.*?)(-----END [A-Z ]*PRIVATE KEY-----|$)", re.S)
@@ -857,26 +857,80 @@ def _ep_short(e):
     return (f"{e['n']}, {mask(e['what'])} in {e['source']} at {when(e['t'])}" + (f", with {ents}" if ents else ""))
 
 
+_NEGATIVE_OUTCOMES = frozenset({"fail", "failure", "failed", "denied", "blocked", "error", "locked"})
+_FAILED_AUTH_RULES = frozenset({"auth.failed", "auth.fail", "auth.lockout", "auth.bruteforce", "auth.spray"})
+
+
+def _is_positive_follow_on(step, mech_src):
+    """Return True iff `step` represents a positive follow-on outcome (successful logon, process/command
+    execution, persistence/exfil/C2, or explicit positive access outcome) tied to an independent source
+    or explicit outcome field—never a second failed attempt, probing, or bare drift."""
+    f = (step or {}).get("f") or {}
+    if not f:
+        return False
+    rule = str(f.get("rule") or "").strip().lower()
+    if rule in _UNVERIFIED_BURST_RULES or rule in _FAILED_AUTH_RULES:
+        return False
+    outcome = str(f.get("outcome") or "").strip().lower()
+    if outcome in _NEGATIVE_OUTCOMES:
+        return False
+    ph = step.get("phase") or phase_of(f)
+    if ph in ("guessing", "probing", "follow"):
+        return False
+    st_src = str(f.get("source") or "")
+    independent = bool(st_src and mech_src and st_src != mech_src)
+    cat = str(f.get("cat") or "").strip().lower()
+    title_l = str(f.get("title") or "").lower()
+    if cat == "logon" or ph == "valid":
+        ok_n = int(f.get("ok") or 0)
+        bad_n = int(f.get("bad") or 0)
+        if ok_n == 0 and bad_n > 0:
+            return False
+        positive_logon = (
+            ok_n > 0 or bool(f.get("after_lock")) or outcome == "success"
+            or "4624" in rule or "4624" in title_l or "succeeded" in title_l or "successful logon" in title_l
+        )
+        return positive_logon and (independent or outcome == "success" or ok_n > 0)
+    if ph in ("execution", "persistence", "exfil", "c2"):
+        return independent or outcome == "success" or ph == "execution"
+    if outcome == "success":
+        return True
+    try:
+        st_code = int(f.get("status") or 0)
+        if 200 <= st_code < 300 and independent:
+            return True
+    except (TypeError, ValueError):
+        pass
+    return False
+
+
 def entry_assessment(ep):
-    """Separate first observation, suspected entry mechanism, and independent follow-on proof.
-    Probing, persistence, and unverified ticket/auth bursts are never promoted to probable entry."""
+    """Separate first observation, suspected entry mechanism, and independent positive follow-on proof.
+    Probing, persistence, unverified bursts, failed attempts, bare cross-source drift, and equal-timestamp
+    events never verify probable entry."""
     groups = [g for g in ((ep or {}).get("groups") or ()) if g]
     s = (ep or {}).get("start") or (groups[0][0] if groups else None)
     if s is None:
         return {"start": None, "after": [], "mechanism": None, "verified": False, "open_rules": set()}
     scen = groups[0] if groups else [s]
-    after = [e for e in scen if e is not s and e.get("t") is not None and s.get("t") is not None and e["t"] >= s["t"]]
     open_steps = ([s["obj"]] if s.get("kind") == "detection" and s.get("obj") else []) + list(s.get("inside") or ())
     open_rules = {str((x.get("f") or {}).get("rule") or "") for x in open_steps}
     mechanism = next((x for x in open_steps
                       if x.get("f") and phase_of(x["f"]) in ENTRY
                       and str(x["f"].get("rule") or "") not in _UNVERIFIED_BURST_RULES),
                      None)
-    # Independent evidence: at least one later episode in the scenario beyond bare same-source drift
-    verified = bool(mechanism is not None and any(
-        e.get("kind") == "detection" or e.get("source") != s.get("source") or bool(e.get("inside"))
-        for e in after
-    ))
+    mech_f = (mechanism or {}).get("f") or {}
+    mech_t = mech_f.get("t0") if mech_f.get("t0") is not None else s.get("t")
+    mech_src = str(mech_f.get("source") or s.get("source") or "")
+    after = [e for e in scen if e is not s and e.get("t") is not None and mech_t is not None and e["t"] > mech_t]
+    # Positive compatible outcome strictly after the mechanism (never bare drift, failed attempt, or equal t).
+    verified = False
+    if mechanism is not None:
+        for e in after:
+            e_steps = ([e["obj"]] if e.get("kind") == "detection" and e.get("obj") else []) + list(e.get("inside") or ())
+            if any(_is_positive_follow_on(st, mech_src) for st in e_steps):
+                verified = True
+                break
     return {"start": s, "after": after, "mechanism": mechanism, "verified": verified, "open_rules": open_rules}
 
 
@@ -1059,8 +1113,8 @@ def scope(res, model):
         out.append((f"Criterion: {', '.join(ts)}", c.rstrip(".") + "."))
     out.append(("Criterion: Episodes", "every change of a key entity's behaviour and every detection is an episode, "
                                        "numbered E1..En in time order; a detection inside a change's window in the "
-                                       "same source is part of that change's episode; a detection that matched the "
-                                       "same events as an earlier one is part of its episode."))
+                                       "same source that shares an entity with it is part of that change's episode; "
+                                       "a detection that matched the same events as an earlier one is part of its episode."))
     out.append(("Criterion: Links", episodes.CRITERION_LINK + "; " + episodes.CRITERION_HOST + "."))
     out.append(("Criterion: Confirmed", episodes.CRITERION_CORR + "."))
     out.append(("Criterion: Not linked and baseline", episodes.CRITERION_REST

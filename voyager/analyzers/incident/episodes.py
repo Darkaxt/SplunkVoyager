@@ -164,10 +164,7 @@ def _home_score(s, e):
         return 1 if non_host else 0
     if (e_typed & s_typed) or (e_ent_vals & s_vals):
         return 1
-    # Entity-less legacy/unscoped change window (no key subject and no window entities):
-    # compatible only when unique in source+time (ties still stay separate).
-    if not e_subj and not e_typed:
-        return 1
+    # Entity-less change windows never attribute detections on source+time alone (kept in separate `context`).
     return 0
 
 
@@ -215,6 +212,7 @@ def build(res, model, keys=None):
     for w in model["context"]:
         e = _change(w, cont, kinds, keys)
         e["inside"] = []
+        e["context"] = []
         eps.append(e)
     for e in eps:
         f = e["obj"]["f"]
@@ -236,6 +234,14 @@ def build(res, model, keys=None):
                 winners = [e for sc, e in scored if sc == best_sc]
                 if len(winners) == 1:
                     home = winners[0]
+        if home is None and f["t0"] is not None:
+            # Record entity-less same-source+time overlaps as non-attributed context only.
+            for ce in change_eps:
+                ce_subj = _split_vals(ce["obj"]["f"].get("value"))
+                ce_typed = ce.get("_base_ents") or ()
+                if not ce_subj and not ce_typed and ce["source"] == f["source"] and ce["t"] is not None:
+                    if ce["t"] <= f["t0"] <= ce["t1"] and not (f.get("t1") is not None and f["t1"] > ce["t1"]):
+                        ce["context"].append(s)
         if home is None and s["hits"]:              # the same events as an earlier detection: one activity
             home = next((e for e in eps if e["kind"] == "detection" and e["obj"]["hits"] & s["hits"]), None)
         if home is None and id(s) in wide:          # background: one episode of its rule in its source

@@ -254,7 +254,7 @@ class StreamingCoverageAndHonestReportingTests(unittest.TestCase):
         (exp_dir / "manifest.json").write_text(json.dumps({
             "version": 1,
             "windows": [
-                {"n": 1, "earliest": 100, "latest": 200, "state": "done", "records": 10},
+                {"n": 1, "earliest": 100, "latest": 200, "state": "done", "outcome": "complete", "records": 10},
                 {"n": 2, "earliest": 200, "latest": 300, "state": "failed", "records": 0},
                 {"n": 3, "earliest": 300, "latest": 400, "state": "running", "records": 0},
             ],
@@ -392,6 +392,347 @@ class StreamingCoverageAndHonestReportingTests(unittest.TestCase):
         self.assertEqual(wa["coverage"]["scanned"], 10000)
         self.assertLess(peak_win, 12 * 1024 * 1024,
                         f"match_windows_logs retained too much memory at 10k 4624s: {peak_win / 2**20:.1f} MiB")
+
+    def test_splunk_export_window_outcome_and_legacy_unknown_coverage(self):
+        """(1) Persist per-window final outcome (complete / short / truncated / accepted_partial /
+        complete after retry) and treat legacy windows without an outcome field as unknown (never complete)."""
+        import types
+        from voyager import splunk_export as se
+        from voyager.analyzers.incident import coverage
+
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        root = Path(tmp)
+
+        def _make_args(out_dir, accept_incomplete=False, max_attempts=3):
+            return types.SimpleNamespace(
+                query="index=main", earliest="1700000000", latest="1700003600", chunk="1h",
+                out_dir=str(out_dir), format="jsonl", app="search", search_level="fast",
+                max_jobs=1, job_ttl=600, page_size=100, poll=0.01, max_attempts=max_attempts,
+                accept_incomplete=accept_incomplete, keep_jobs=True, no_pack=True, quota_mb=0,
+                oldest_first=False, grow=False, max_chunk="1d", windows=[(1700000000, 1700003600)],
+                mask=None, merge=False,
+            )
+
+        class _FakeSp:
+            default_app = "search"
+
+            def __init__(self, script):
+                self.script = list(script)
+                self.n = 0
+
+            def create(self, *a, **k):
+                self.n += 1
+                return f"sid.{self.n}"
+
+            def job(self, sid):
+                idx = int(sid.split(".")[1]) - 1
+                return self.script[idx]["job"]
+
+            def control(self, *a, **k):
+                return None
+
+            def results_page(self, sid, app, offset, count, fmt, endpoint):
+                idx = int(sid.split(".")[1]) - 1
+                rows = self.script[idx]["rows"]
+                chunk = rows[offset:offset + count]
+                return types.SimpleNamespace(json=lambda c=chunk: {"results": c})
+
+        # (a) Accepted partial (--accept-incomplete with short download / truncation warning)
+        ed_acc = root / "case_acc" / "entities"
+        out_acc = ed_acc / "seeds" / "01_a" / "raw" / "web__access"
+        sp_acc = _FakeSp([{
+            "job": {"isDone": True, "resultCount": 10, "eventCount": 10,
+                    "messages": [{"type": "WARN", "text": "Subsearch produced 50000 results, truncating to maxout."}]},
+            "rows": [{"_raw": f"line {i}"} for i in range(4)],
+        }])
+        se._run(_make_args(out_acc, accept_incomplete=True), sp_acc)
+        man_acc = json.loads((out_acc / "manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(man_acc["windows"][0]["state"], "done")
+        self.assertEqual(man_acc["windows"][0].get("outcome"), "accepted_partial")
+        cov_acc = coverage.splunk_export_coverage(ed_acc)
+        self.assertEqual(cov_acc["status"], "incomplete")
+        self.assertEqual(cov_acc["scanned"], 0)
+        self.assertEqual(cov_acc["skipped"], 1)
+
+        # (b) Retry after short download -> succeeds on attempt 2 -> "complete after retry" -> complete
+        ed_ret = root / "case_ret" / "entities"
+        out_ret = ed_ret / "seeds" / "01_a" / "raw" / "web__access"
+        sp_ret = _FakeSp([
+            {"job": {"isDone": True, "resultCount": 5, "eventCount": 5, "messages": []},
+             "rows": [{"_raw": "short 1"}, {"_raw": "short 2"}]},
+            {"job": {"isDone": True, "resultCount": 3, "eventCount": 3, "messages": []},
+             "rows": [{"_raw": f"ok {i}"} for i in range(3)]},
+        ])
+        se._run(_make_args(out_ret, accept_incomplete=False, max_attempts=3), sp_ret)
+        man_ret = json.loads((out_ret / "manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(man_ret["windows"][0]["state"], "done")
+        self.assertEqual(man_ret["windows"][0]["attempts"], 2)
+        self.assertEqual(man_ret["windows"][0].get("outcome"), "complete after retry")
+        cov_ret = coverage.splunk_export_coverage(ed_ret)
+        self.assertEqual(cov_ret["status"], "complete")
+        self.assertEqual(cov_ret["scanned"], 1)
+        self.assertEqual(cov_ret["skipped"], 0)
+
+        # (c) Done-but-short manifest (legacy notes or explicit outcome="short") -> incomplete
+        ed_short = root / "case_short" / "entities"
+        m_short = ed_short / "seeds" / "01_a" / "raw" / "win__sec"
+        m_short.mkdir(parents=True)
+        (m_short / "manifest.json").write_text(json.dumps({
+            "version": 1,
+            "windows": [
+                {"n": 1, "state": "done", "records": 4, "outcome": "short",
+                 "notes": ["short download: 4 of 10 results"]},
+                {"n": 2, "state": "done", "records": 4,
+                 "notes": ["short download: 4 of 10 results (Splunk returned an empty page early)"]},
+            ],
+        }), encoding="utf-8")
+        cov_short = coverage.splunk_export_coverage(ed_short)
+        self.assertEqual(cov_short["status"], "incomplete")
+        self.assertEqual(cov_short["scanned"], 0)
+        self.assertEqual(cov_short["skipped"], 2)
+
+        # (d) Legacy window with state=="done" and NO outcome field -> unknown (Not fully checked, never complete)
+        ed_leg = root / "case_leg" / "entities"
+        m_leg = ed_leg / "seeds" / "01_a" / "raw" / "win__sec"
+        m_leg.mkdir(parents=True)
+        (m_leg / "manifest.json").write_text(json.dumps({
+            "version": 1,
+            "windows": [{"n": 1, "state": "done", "records": 50, "notes": []}],
+        }), encoding="utf-8")
+        cov_leg = coverage.splunk_export_coverage(ed_leg)
+        self.assertEqual(cov_leg["status"], "incomplete")
+        self.assertEqual(cov_leg["scanned"], 0)
+        self.assertEqual(cov_leg["skipped"], 1)
+        self.assertIn("unknown", cov_leg["reason"].lower())
+
+        # (e) End-to-end rendered report on a legacy stored case (done window with NO outcome field)
+        # MUST reach "Not fully checked" in md, html, and PDF (never "**Not seen**").
+        from voyager import analyzers
+        from voyager.analyzers.incident import pdf_report, workspace
+        from tests.test_anomalies import build_case
+        from tests.test_mapper_stream import stream_copy
+
+        src_case = root / "src_case"
+        build_case(src_case)
+        # Keep only the pulled sources in stage1 so export-window status is the sole coverage signal.
+        st1_p = src_case / "seeds" / "01_ip" / "stage1" / "part-0001.jsonl"
+        st1_kept = [ln for ln in st1_p.read_text(encoding="utf-8").splitlines()
+                    if json.loads(ln).get("index") in ("web", "ids")]
+        st1_p.write_text("\n".join(st1_kept) + "\n", encoding="utf-8")
+        ed_case = root / "stored_case" / "entities"
+        stream_copy(src_case, ed_case)
+        man_path = ed_case / "seeds" / "01_ip" / "raw" / "win__sec" / "manifest.json"
+        man_path.parent.mkdir(parents=True, exist_ok=True)
+        man_path.write_text(json.dumps({
+            "version": 1,
+            "windows": [{"n": 1, "earliest": 100, "latest": 200, "state": "done", "records": 50, "notes": []}],
+        }), encoding="utf-8")
+
+        out_leg = root / "out_leg"
+        out_leg.mkdir()
+        an = analyzers.discover(None)["incident"]
+        an.analyze(an.events(ed_case), out_leg, {"entities_dir": str(ed_case)})
+        md_leg = (out_leg / "incident_report.md").read_text(encoding="utf-8")
+        html_leg = (out_leg / "incident_report.html").read_text(encoding="utf-8")
+        facts_leg = json.loads((out_leg / "incident_facts.json").read_text(encoding="utf-8"))
+        pdf_leg = pdf_report.render_pdf_report("Legacy Stored Case", workspace.read(ed_case))
+
+        self.assertEqual(facts_leg["coverage"]["splunk_export"]["status"], "incomplete")
+        self.assertIn("unknown", facts_leg["coverage"]["splunk_export"]["reason"].lower())
+        self.assertIn("Not fully checked", md_leg)
+        self.assertNotIn("**Not seen**", md_leg)
+        self.assertIn("Not fully checked", html_leg)
+        self.assertIn("Not fully checked", pdf_leg)
+        self.assertNotIn("Not seen", pdf_leg)
+
+        # (f) Verified successful retry ("complete after retry") on the SAME stored case — EVEN WITH
+        # earlier-attempt short-download & truncation notes still preserved in notes — MUST clear the
+        # earlier limitation so coverage is complete and the rendered report says "Not seen" (checked).
+        man_path.write_text(json.dumps({
+            "version": 1,
+            "windows": [{
+                "n": 1, "earliest": 100, "latest": 200, "state": "done", "attempts": 2,
+                "records": 50, "outcome": "complete after retry",
+                "notes": [
+                    "short download: 2 of 5 results",
+                    "Subsearch produced 50000 results, truncating to maxout.",
+                ],
+            }],
+        }), encoding="utf-8")
+
+        out_retry = root / "out_retry"
+        out_retry.mkdir()
+        an.analyze(an.events(ed_case), out_retry, {"entities_dir": str(ed_case)})
+        md_retry = (out_retry / "incident_report.md").read_text(encoding="utf-8")
+        html_retry = (out_retry / "incident_report.html").read_text(encoding="utf-8")
+        facts_retry = json.loads((out_retry / "incident_facts.json").read_text(encoding="utf-8"))
+        pdf_retry = pdf_report.render_pdf_report("Retried Stored Case", workspace.read(ed_case))
+
+        self.assertEqual(facts_retry["coverage"]["splunk_export"]["status"], "complete")
+        self.assertEqual(facts_retry["coverage"]["splunk_export"]["scanned"], 1)
+        self.assertEqual(facts_retry["coverage"]["splunk_export"]["skipped"], 0)
+        self.assertEqual(facts_retry["coverage"]["splunk_export"]["failed"], 0)
+        self.assertNotIn("Not fully checked", md_retry)
+        self.assertIn("**Not seen**", md_retry)
+        self.assertNotIn("Not fully checked", html_retry)
+        self.assertNotIn("Not fully checked", pdf_retry)
+
+    def test_strict_attribution_context_separation_unknown_time_and_no_http_slice_cap(self):
+        """(2) Entity-less same-source windows go to context (never attributed inside), unknown timestamps
+        are never compatible in HTTP matching, all 13 valid HTTP links are kept (no [:12] cap), and
+        reversed episode order produces identical attribution."""
+        from voyager.analyzers.incident import episodes, http_match
+
+        # (a) Entity-less change window on same source must NOT absorb an unrelated detection
+        w_unscoped = _change("c_empty", "app · log", 1000, 4600, "")
+        f_det = _finding("d_unrel", "web.sqli", "app · log", 1500, 1500, sev="high",
+                         title="SQL injection", value="mallory")
+        s_det = _step(f_det, "access", ents=[("ip", "198.51.100.99")], hosts=["web09.example"], hits={1})
+        ep_res = episodes.build(
+            {"period": [0, 10000], "windows": {}, "kinds": {}},
+            {"keys": ["alice"], "steps": [s_det], "context": [w_unscoped], "wide": []},
+            {"alice"},
+        )
+        ch_ep = next(e for e in ep_res["all"] if e["obj"]["f"]["id"] == "c_empty")
+        self.assertEqual(ch_ep["inside"], [], "entity-less change window must not attribute unrelated detection!")
+        self.assertIn("d_unrel", [s["f"]["id"] for s in ch_ep.get("context") or ()])
+        self.assertTrue(any(e["obj"]["f"]["id"] == "d_unrel" for e in ep_res["all"]),
+                        "unrelated detection must remain its own separate episode")
+
+        # (b, c, d) HTTP matching: same-source-only -> context_episodes, unknown time -> never linked,
+        # 13 valid entity+time links -> ALL 13 kept, reversed order -> identical result!
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        ed = Path(tmp) / "entities"
+        ed.mkdir()
+
+        fake_item = {
+            "stage": "exploitation", "sev": "high", "category": "sqli", "category_label": "SQL Injection",
+            "site": "app.example.test", "sites": ["app.example.test"], "uri_path": "/login",
+            "param": "user", "decoded": "' OR 1=1--", "source_ips": ["198.51.100.77"],
+            "statuses": ["200"], "requests": 5, "log_sources": ["web · access"], "log_source": "web · access",
+            "t0": 2000.0, "t1": 2060.0, "summary": "SQLi on app.example.test/login",
+        }
+        fake_item_unknown_t = dict(fake_item, site="unk.example.test", sites=["unk.example.test"],
+                                   source_ips=["198.51.100.88"], t0=None, t1=None)
+
+        ep_unrelated_same_src = {
+            "id": "E_SAME_SRC", "source": "web · access", "t": 2010.0, "t1": 2020.0,
+            "hosts": ["unrelated.example.test"], "ents": [{"typ": "ip", "value": "192.0.2.200"}],
+        }
+        ep_unknown_t = {
+            "id": "E_UNK_TIME", "source": "web · access", "t": None, "t1": None,
+            "hosts": ["app.example.test"], "ents": [{"typ": "ip", "value": "198.51.100.77"}],
+        }
+        ep_valid_13 = [
+            {"id": f"E{i:02d}", "source": "other · log", "t": 2000.0 + i * 10.0, "t1": 2005.0 + i * 10.0,
+             "hosts": ["app.example.test"], "ents": [{"typ": "ip", "value": "198.51.100.77"}]}
+            for i in range(1, 14)
+        ]
+        ep_for_unk_item = {
+            "id": "E_FOR_UNK_ITEM", "source": "other · log", "t": 2000.0, "t1": 2005.0,
+            "hosts": ["unk.example.test"], "ents": [{"typ": "ip", "value": "198.51.100.88"}],
+        }
+        all_eps = [ep_unrelated_same_src, ep_unknown_t, ep_for_unk_item] + ep_valid_13
+
+        def _run_http(eps_in):
+            items_copy = [dict(fake_item), dict(fake_item_unknown_t)]
+            with mock.patch.object(http_match, "_analyze_http_logs", return_value=(items_copy, 2, {"eligible": 2, "scanned": 2, "skipped": 0, "failed": 0, "skipped_module": False, "reasons": []})), \
+                    mock.patch.object(http_match, "_read_network_runs", return_value=([], {"eligible": 0, "scanned": 0, "skipped": 0, "failed": 0, "reasons": []})):
+                return http_match.match_http_logs(ed, eps_in)
+
+        ha_fwd = _run_http(all_eps)
+        ha_rev = _run_http(list(reversed(all_eps)))
+        it_fwd = next(x for x in ha_fwd["items"] if x["site"] == "app.example.test")
+        it_rev = next(x for x in ha_rev["items"] if x["site"] == "app.example.test")
+        it_unk = next(x for x in ha_fwd["items"] if x["site"] == "unk.example.test")
+
+        self.assertNotIn("E_SAME_SRC", it_fwd["episodes"], "unrelated same-source episode must not be attributed!")
+        self.assertIn("E_SAME_SRC", it_fwd.get("context_episodes") or (),
+                      "same-source-only candidate should be kept in context_episodes")
+        self.assertNotIn("E_UNK_TIME", it_fwd["episodes"], "unknown-timestamp episode must not be attributed!")
+        self.assertEqual(it_unk["episodes"], [], "HTTP item with unknown timestamp must not attribute episodes!")
+        self.assertEqual(len(it_fwd["episodes"]), 13, f"all 13 valid links must be kept (got {len(it_fwd['episodes'])})")
+        self.assertEqual(it_fwd["episodes"], it_rev["episodes"], "reversed episode order changed HTTP attribution!")
+
+    def test_entry_verification_requires_strictly_later_positive_outcome_and_triggers_report_regen(self):
+        """(3) Entry verification requires a strictly later positive compatible outcome (never two failed
+        attempts, never bare cross-source drift, never equal timestamp), and REPORT_VERSION bump triggers
+        stored-case report regeneration."""
+        from voyager.analyzers import incident
+        from voyager.analyzers.incident import episodes
+        from app.services import workbench as wb
+
+        def _build(steps, context=()):
+            res = {"period": [0, 10000],
+                   "windows": {c["f"]["id"]: {"values": [{"typ": "account", "value": "alice", "new": True, "driver": True}],
+                                              "drivers": [], "others": 0, "new": 0}
+                               for c in context},
+                   "kinds": {}}
+            return episodes.build(res, {"keys": ["bob"], "steps": steps, "context": list(context), "wide": []}, {"bob"})
+
+        # (a) Two failed attempts and no execution -> suspected only
+        s1 = _step(_finding("f1", "web.sqli", "web · access", 1000, 1000, sev="high", title="SQL injection",
+                            accounts=["alice"]), "access", ents=[("account", "alice")], hosts=["web01.example"], hits={1})
+        s2_fail = _step(_finding("f2", "auth.failed", "win · sec", 1200, 1200, sev="medium",
+                                 title="Failed logons", cat="logon", ok=0, bad=5, outcome="failure", accounts=["alice"]),
+                        "guessing", ents=[("account", "alice")], hosts=["dc01.example"], hits={2})
+        ep_fail = _build([s1, s2_fail])
+        self.assertFalse(incident.entry_assessment(ep_fail)["verified"])
+        self.assertIn("suspected", incident.how_it_started(ep_fail).lower())
+        self.assertNotIn("probable entry", incident.how_it_started(ep_fail).lower())
+
+        # (b) Cross-source drift alone -> suspected only
+        s1b = _step(_finding("f1b", "web.sqli", "web · access", 1000, 1000, sev="high", title="SQL injection",
+                             accounts=["alice"]), "access", ents=[("account", "alice")], hosts=["web01.example"], hits={1})
+        c_cross = _change("c_cross", "win · sec", 1200, 1800, "bob")
+        ep_drift = _build([s1b], context=[c_cross])
+        self.assertFalse(incident.entry_assessment(ep_drift)["verified"])
+        self.assertIn("suspected", incident.how_it_started(ep_drift).lower())
+
+        # (c) Equal-timestamp follow-up execution -> suspected only (must be strictly later)
+        s1c = _step(_finding("f1c", "web.sqli", "web · access", 1000, 1000, sev="high", title="SQL injection",
+                             accounts=["alice"]), "access", ents=[("account", "alice")], hosts=["web01.example"], hits={1})
+        s2_eq = _step(_finding("f2c", "web.cmd", "os · shell", 1000, 1000, sev="high", title="Shell execution",
+                               accounts=["alice"]), "execution", ents=[("account", "alice")], hosts=["web01.example"], hits={2})
+        ep_eq = _build([s1c, s2_eq])
+        self.assertFalse(incident.entry_assessment(ep_eq)["verified"])
+        self.assertIn("suspected", incident.how_it_started(ep_eq).lower())
+
+        # (d) Strictly later successful logon of the same account -> verified!
+        s1d = _step(_finding("f1d", "web.sqli", "web · access", 1000, 1000, sev="high", title="SQL injection",
+                             accounts=["alice"]), "access", ents=[("account", "alice")], hosts=["web01.example"], hits={1})
+        s2_ok = _step(_finding("f2d", "auth.valid", "win · sec", 1200, 1200, sev="medium",
+                               title="Successful logon after failure", cat="logon", ok=1, bad=0,
+                               outcome="success", accounts=["alice"]),
+                      "valid", ents=[("account", "alice")], hosts=["srv01.example"], hits={2})
+        ep_ok = _build([s1d, s2_ok])
+        self.assertTrue(incident.entry_assessment(ep_ok)["verified"])
+        self.assertIn("probable entry", incident.how_it_started(ep_ok).lower())
+
+        # (e) REPORT_VERSION bumped past 51 AND triggers regeneration on stored 18.71 report
+        self.assertGreaterEqual(incident.REPORT_VERSION, 52)
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        inv = Path(tmp) / "stored-case"
+        ed = inv / "entities"
+        ed.mkdir(parents=True)
+        (inv / "investigation.json").write_text('{"slug":"stored-case","name":"Stored"}', encoding="utf-8")
+        (ed / "case.json").write_text('{"seeds":[{"value":"alice"}]}', encoding="utf-8")
+        (ed / "mapper.db").write_bytes(b"")
+        (ed / "incident_report.html").write_text(
+            '<!doctype html><meta name="voyager-report" content="51"><title>Old</title>', encoding="utf-8"
+        )
+        self.assertFalse(wb._report_is_valid_current(inv, incident.REPORT_VERSION),
+                         "stored v51 report must NOT be treated as current after REPORT_VERSION bump!")
+        with mock.patch.object(wb, "inv_dir", return_value=inv), \
+                mock.patch.object(wb, "_spawn") as m_spawn:
+            jid = wb.refresh_report("stored-case")
+        self.assertTrue(jid, "refresh_report must queue regeneration for stored v51 case")
+        m_spawn.assert_called_once()
+        jmeta = json.loads((inv / "jobs" / jid / "job.json").read_text(encoding="utf-8")).get("meta") or {}
+        self.assertEqual(jmeta.get("report"), incident.REPORT_VERSION)
 
 
 if __name__ == "__main__":
