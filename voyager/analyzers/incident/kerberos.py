@@ -266,6 +266,11 @@ def _iter_sources(ed, out_eps):
                 yield src, kind.get("t") or ep.get("t"), host, kind["raw"], str(ep.get("id") or "")
 
 
+POST_FAIL_WINDOW = 3600   # max seconds from pre-auth failure to same-source success for HIGH correlation
+SPRAY_WINDOW = 600        # rolling burst window (10 min) for distinct-account password spray
+STEP_MERGE_GAP = 3600     # max seconds between medium findings from the same source to collapse presentation
+
+
 def analyze_kerberos(ed=None, out_eps=None, *, raw_events=None, max_events=250000) -> dict:
     """Aggregate bounded auth telemetry, preserving evidence and coverage limitations."""
     stats = dict.fromkeys(("total_auth_events", "kerberos_ticket_events", "tgt_requests", "tgs_requests",
@@ -278,7 +283,7 @@ def analyze_kerberos(ed=None, out_eps=None, *, raw_events=None, max_events=25000
     packages, types = defaultdict(Counter), defaultdict(Counter)
     observations = []
     hash_dumps = []
-    acct_ok_max_t = {}
+    acct_ok_obs = defaultdict(list)
     seen = set()
     stream = raw_events if raw_events is not None else _iter_sources(ed, out_eps)
     for src, t, host, raw, ep_id in stream:
@@ -287,25 +292,27 @@ def analyze_kerberos(ed=None, out_eps=None, *, raw_events=None, max_events=25000
         raw_s = str(raw or "")
         if not raw_s or not _EVENT_HINT.search(raw_s):
             continue
-        digest = hashlib.sha1(raw_s.encode("utf-8", "replace")).digest()
-        if digest in seen:
-            continue
-        seen.add(digest)
         try:
             t_num = float(t) if t is not None else None
         except (ValueError, TypeError):
             t_num = None
+        f = extract_fields(raw_s)
+        machine = f["computer"] or str(host or "")
+        # Stable event identity: same record read twice across stores counts once; distinct host or time counts separately.
+        raw_hash = hashlib.sha1(raw_s.encode("utf-8", "replace")).digest()
+        ev_key = (raw_hash, machine.strip().lower(), round(t_num, 1) if t_num is not None else None)
+        if ev_key in seen:
+            continue
+        seen.add(ev_key)
         if "$krb5" in raw_s.lower():
             for hd in extract_krb5_hashes(raw_s):
                 hash_dumps.append((hd, t_num, str(host or ""), src, ep_id))
-        f = extract_fields(raw_s)
         eid = f["event_id"]
         if eid not in EVENT_IDS:
             continue
         t = t_num
         acct = f["target_account"] or f["subject_account"]
         ip = f["src_ip"]
-        machine = f["computer"] or str(host or "")
         status = _code(f["status"])
         enc = _code(f["ticket_enc"])
         success = status in ("", "0x0")
@@ -342,8 +349,9 @@ def analyze_kerberos(ed=None, out_eps=None, *, raw_events=None, max_events=25000
                 if f["elevated_token"].lower() in ("yes", "true", "1", "%%1842"):
                     stats["elevated_logons"] += 1
                     ty["elevated"] += 1
+        obs = (eid, t, acct, ip, machine, f, status, enc, src, ep_id)
         if acct and t is not None and (eid == "4768" and success or eid == "4624" and "kerberos" in pkg):
-            acct_ok_max_t[acct] = max(t, acct_ok_max_t.get(acct, t))
+            acct_ok_obs[acct].append(obs)
         if acct:
             a = accounts.setdefault(acct, {"account": acct, "kerb_ok": 0, "ntlm_ok": 0, "fail": 0,
                 "lockouts": 0, "tgt": 0, "tgs": 0, "rc4": 0, "aes": 0, "preauth_fail": 0,
@@ -414,7 +422,7 @@ def analyze_kerberos(ed=None, out_eps=None, *, raw_events=None, max_events=25000
                 if value:
                     x[field].add(value)
             _span(x, t)
-        observations.append((eid, t, acct, ip, machine, f, status, enc, src, ep_id))
+        observations.append(obs)
 
     findings = []
 
@@ -484,16 +492,33 @@ def analyze_kerberos(ed=None, out_eps=None, *, raw_events=None, max_events=25000
 
     for (kind, acct, ip), rows in grouped.items():
         if kind == "spn":
+            # O(N) rolling service counter with expiry; emits every disjoint qualifying burst.
             timed = sorted((r for r in rows if r[1] is not None), key=lambda r: r[1])
+            svc_counts = Counter()
             start = 0
-            for end, row in enumerate(timed):
-                while row[1] - timed[start][1] > 600:
+            end = 0
+            n_timed = len(timed)
+            while end < n_timed:
+                row = timed[end]
+                svc_counts[row[5]["service_name"]] += 1
+                while start < end and row[1] - timed[start][1] > 600:
+                    old_svc = timed[start][5]["service_name"]
+                    svc_counts[old_svc] -= 1
+                    if svc_counts[old_svc] <= 0:
+                        del svc_counts[old_svc]
                     start += 1
-                window = timed[start:end + 1]
-                if len({r[5]["service_name"] for r in window}) >= 5:
-                    add("kerberoast", "high", "Distinct service tickets requested in a burst", window,
+                if len(svc_counts) >= 5:
+                    burst_end = end
+                    while burst_end + 1 < n_timed and timed[burst_end + 1][1] - timed[burst_end][1] <= 600:
+                        burst_end += 1
+                    add("kerberoast", "high", "Distinct service tickets requested in a burst",
+                        timed[start:burst_end + 1],
                         "At least five distinct non-machine service tickets were requested within ten minutes.")
-                    break
+                    start = burst_end + 1
+                    end = start
+                    svc_counts.clear()
+                    continue
+                end += 1
         elif kind == "roast":
             add("kerberoast", "high", "Weakly encrypted service ticket", rows,
                 "RC4 or DES service tickets were issued for a non-machine service.")
@@ -553,17 +578,50 @@ def analyze_kerberos(ed=None, out_eps=None, *, raw_events=None, max_events=25000
     for (kind, acct, ip), rows in grouped.items():
         if kind == "preauth":
             by_ip[ip].extend(rows)
-            first_failure = min((x[1] for x in rows if x[1] is not None), default=float("inf"))
-            if acct_ok_max_t.get(acct, float("-inf")) > first_failure:
-                add("preauth_burst", "high", "Authentication after pre-authentication failures", rows,
-                    "The account succeeded after Kerberos pre-authentication failures.")
+            fail_ts = [x[1] for x in rows if x[1] is not None]
+            # Bounded correlation with source IP continuity; include the matching success event in evidence.
+            matched_ok = []
+            if fail_ts:
+                for ok_obs in acct_ok_obs.get(acct, ()):
+                    ok_t, ok_ip = ok_obs[1], ok_obs[3]
+                    if ok_t is None or ok_ip != ip:
+                        continue
+                    if any(0 < (ok_t - ft) <= POST_FAIL_WINDOW for ft in fail_ts):
+                        matched_ok.append(ok_obs)
+            if matched_ok:
+                add("preauth_burst", "high", "Authentication after pre-authentication failures",
+                    rows + matched_ok,
+                    "The account succeeded from the same address shortly after Kerberos pre-authentication failures.")
             elif len(rows) >= 3:
                 add("preauth_burst", "medium", "Repeated pre-authentication failures", rows,
                     "At least three Kerberos pre-authentication failures affected this account.")
     for ip, rows in by_ip.items():
-        if len({r[2] for r in rows}) >= 5:
-            add("preauth_burst", "high", "Kerberos password spray", rows,
-                "At least five distinct accounts failed Kerberos pre-authentication from one address.")
+        # O(N) rolling burst window (10 min) for distinct-account password spray; emits every disjoint burst.
+        timed = sorted((r for r in rows if r[1] is not None), key=lambda r: r[1])
+        acct_counts = Counter()
+        start = 0
+        end = 0
+        n_timed = len(timed)
+        while end < n_timed:
+            row = timed[end]
+            acct_counts[row[2]] += 1
+            while start < end and row[1] - timed[start][1] > SPRAY_WINDOW:
+                old_a = timed[start][2]
+                acct_counts[old_a] -= 1
+                if acct_counts[old_a] <= 0:
+                    del acct_counts[old_a]
+                start += 1
+            if len(acct_counts) >= 5:
+                burst_end = end
+                while burst_end + 1 < n_timed and timed[burst_end + 1][1] - timed[burst_end][1] <= SPRAY_WINDOW:
+                    burst_end += 1
+                add("preauth_burst", "high", "Kerberos password spray", timed[start:burst_end + 1],
+                    "At least five distinct accounts failed Kerberos pre-authentication from one address within ten minutes.")
+                start = burst_end + 1
+                end = start
+                acct_counts.clear()
+                continue
+            end += 1
 
     def finish(rows, set_fields):
         for row in rows:
@@ -615,11 +673,10 @@ def analyze_kerberos(ed=None, out_eps=None, *, raw_events=None, max_events=25000
 
 def findings_as_steps(ka):
     """Convert timed Kerberos findings into standard incident finding dicts so they join episode linking
-    by source + entity + time (accounts, source IPs, DC/target hosts). Medium/low findings of the same
-    rule and account set (e.g. per-IP kerb.ticketless rows) are merged into one step so recurring
-    background ticketless activity never spams dozens of repetitive episodes."""
-    out = []
-    merged_med = {}
+    by source + entity + time (accounts, source IPs, DC/target hosts). Medium/low findings collapse
+    presentation ONLY within the same source, account set, and contiguous time window (<= STEP_MERGE_GAP),
+    preserving distinct source and episode boundaries."""
+    raw_steps = []
     for kf in (ka or {}).get("findings") or ():
         t0 = kf.get("t0")
         if t0 is None:
@@ -638,21 +695,7 @@ def findings_as_steps(ka):
         accts = [str(a).strip() for a in (kf.get("accounts") or ()) if str(a).strip()]
         ips = [str(ip).strip() for ip in (kf.get("src_ips") or ()) if str(ip).strip()]
         hosts = [str(h).strip() for h in (kf.get("hosts") or ()) if str(h).strip()]
-        if sev != "high":
-            mk = (rule, sev, tuple(sorted(a.lower() for a in accts)))
-            cur = merged_med.get(mk)
-            if cur is not None:
-                cur["t0"] = min(cur["t0"], float(t0))
-                cur["t1"] = max(cur["t1"], float(t1))
-                cur["count"] += int(kf.get("count") or 1)
-                for ip in ips:
-                    if ip not in cur["addresses"]:
-                        cur["addresses"].append(ip)
-                for h in hosts:
-                    if h not in cur["hosts"]:
-                        cur["hosts"].append(h)
-                continue
-        step = {
+        raw_steps.append({
             "cat": "kerberos",
             "sev": sev,
             "rule": rule,
@@ -672,8 +715,25 @@ def findings_as_steps(ka):
             "hosts": hosts,
             "related": [],
             "detections": [],
-        }
-        if sev != "high":
-            merged_med[(rule, sev, tuple(sorted(a.lower() for a in accts)))] = step
+        })
+    raw_steps.sort(key=lambda f: (f["t0"], f["rule"], f["source"]))
+    out = []
+    last_med = {}
+    for step in raw_steps:
+        if step["sev"] != "high":
+            mk = (step["rule"], step["sev"], step["source"], tuple(sorted(a.lower() for a in step["accounts"])))
+            cur = last_med.get(mk)
+            if cur is not None and step["t0"] - cur["t1"] <= STEP_MERGE_GAP:
+                cur["t0"] = min(cur["t0"], step["t0"])
+                cur["t1"] = max(cur["t1"], step["t1"])
+                cur["count"] += step["count"]
+                for ip in step["addresses"]:
+                    if ip not in cur["addresses"]:
+                        cur["addresses"].append(ip)
+                for h in step["hosts"]:
+                    if h not in cur["hosts"]:
+                        cur["hosts"].append(h)
+                continue
+            last_med[mk] = step
         out.append(step)
     return sorted(out, key=lambda f: (f["t0"], f["rule"]))

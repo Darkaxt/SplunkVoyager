@@ -280,8 +280,23 @@ def coverage_gaps(store, inv_root=None) -> list[dict]:
         max_unmapped = max(unmapped.values(), default=0)
 
         id_fields = fam_obj.identity_fields
+        id_ev_types = getattr(fam_obj, "identity_field_event_types", None) or {}
+        types_map = {str(k): int(v or 0) for k, v in (m.get("types") or {}).items() if int(v or 0) > 0}
         fill = m.get("fill") or {}
-        empty_id = [f for f in id_fields if int(fill.get(f) or 0) * 2 < rec] if rec and has_unmapped else []
+        empty_id = []
+        eligible_id_fields = 0
+        if rec and has_unmapped:
+            for f in id_fields:
+                elig_types = id_ev_types.get(f)
+                if elig_types and types_map:
+                    denom = sum(cnt for et, cnt in types_map.items() if et in elig_types)
+                    if denom <= 0:
+                        continue
+                else:
+                    denom = rec
+                eligible_id_fields += 1
+                if int(fill.get(f) or 0) * 2 < denom:
+                    empty_id.append(f)
         g2 = bool(empty_id)
         g3 = rec > 0 and max_unmapped * 2 >= rec
         if not (g1 or g2 or g3):
@@ -290,8 +305,9 @@ def coverage_gaps(store, inv_root=None) -> list[dict]:
         sig = prof.get("signatures")
         splunk_events_raw = int(sig.get("events") or 0) if isinstance(sig, dict) and sig.get("events") is not None else None
         g1_share = unread / n
-        id_share = (len(empty_id) / len(id_fields)) if id_fields else 0.0
-        weight = (splunk_events_raw or 0) * (g1_share + id_share)
+        id_share = (len(empty_id) / eligible_id_fields) if eligible_id_fields else 0.0
+        g3_share = (max_unmapped / rec) if g3 else 0.0
+        weight = (splunk_events_raw or 0) * (g1_share + max(id_share, g3_share))
         in_inv = bool(ps_to_name.get(ps) in used)
         fver = m.get("version") if m.get("version") is not None else fam.get("version")
         rows.append({

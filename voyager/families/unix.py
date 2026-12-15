@@ -82,6 +82,10 @@ class Unix(Family):
     fields = ("time", "host", "program", "pid", "user", "src_ip", "src_port", "action", "command", "process",
               "audit_type", "uid")
     identity_fields = ("user", "src_ip", "host")
+    identity_field_event_types = {
+        "src_ip": frozenset({"accepted", "failed", "opened", "closed",
+                             "USER_LOGIN", "USER_AUTH", "USER_START", "USER_END"}),
+    }
     aliases = {
         "time": ["time", "timestamp", "@timestamp"],
         "host": ["host", "hostname", "syslog.host"],

@@ -78,6 +78,13 @@ class Windows(Family):
               "service", "ticket_encryption", "ticket_options", "preauth_type", "transmitted_services",
               "status_code", "sub_status", "object")
     identity_fields = ("computer", "target_account", "subject_account", "src_ip")
+    identity_field_event_types = {
+        "src_ip": frozenset({"4624", "4625", "4648", "4740", "4768", "4769", "4770", "4771", "4776"}),
+        "target_account": frozenset({
+            "4624", "4625", "4648", "4720", "4722", "4724", "4725", "4726", "4728",
+            "4732", "4738", "4740", "4756", "4768", "4769", "4770", "4771", "4776",
+        }),
+    }
     aliases = {
         "event_id": ["eventid", "eventcode", "event_id", "event.code", "winlog.event_id"],
         "computer": ["computer", "computername", "winlog.computer_name"],

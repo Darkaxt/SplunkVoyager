@@ -50,6 +50,7 @@ class Family:
     version = 1
     fields: tuple = ()                   # canonical field names, in report order
     identity_fields: tuple = ()          # canonical fields that name an entity (user, IP, host, account)
+    identity_field_event_types: dict = {}  # optional canonical field -> frozenset of event types carrying it
     aliases: dict = {}                   # canonical -> key names (normalised by norm)
     text_labels: frozenset = frozenset()  # the labels text_fields may give (code constants)
     signature: tuple = ()                # V11: regular expressions (PCRE and Python) selecting the events read

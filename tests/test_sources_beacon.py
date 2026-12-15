@@ -268,6 +268,60 @@ class BeaconTest(_MockGitHub):
                      "custom_alpha", "custom_beta", "extra_tag", "extra_flag", "minor_note"):
             self.assertNotIn(leak, body)
 
+    def test_coverage_gaps_g3_weight_and_eligible_event_types(self):
+        def make(fname, fver, events, rec, fill=None, unmapped=None, types=None, sig_events=None):
+            d = {
+                "family": {"name": fname, "version": fver},
+                "families": {fname: {
+                    "version": fver, "events": events, "recognised": rec, "partly": 0,
+                    "fill": fill or {}, "unmapped": unmapped or {}, "types": types or {},
+                }},
+            }
+            if sig_events is not None:
+                d["signatures"] = {"window": "24h", "events": sig_events, "families": {fname: sig_events}}
+            return d
+
+        # 1. Two G3-only sources (all identities filled, 90% unmapped key): 1M events MUST outrank 100 events
+        ps_a = self.st.pseudonym("sourcetype", "g3:cand_one")
+        ps_b = self.st.pseudonym("sourcetype", "g3:cand_two")
+        small_name, big_name = ("g3:cand_one", "g3:cand_two") if ps_a < ps_b else ("g3:cand_two", "g3:cand_one")
+        ps_small = self.profile(small_name, make(
+            "unix", 4, 100, 100, fill={"user": 100, "src_ip": 100, "host": 100},
+            unmapped={"extra_k": 90}, sig_events=100,
+        ))
+        ps_big = self.profile(big_name, make(
+            "unix", 4, 100, 100, fill={"user": 100, "src_ip": 100, "host": 100},
+            unmapped={"extra_k": 90}, sig_events=1_000_000,
+        ))
+
+        # 2. Windows 4688-only source (process creation: src_ip & target_account NOT applicable) must NOT trigger G2!
+        ps_win_proc = self.profile("win:proc_only", make(
+            "windows", 5, 100, 100,
+            fill={"computer": 100, "subject_account": 100},
+            unmapped={"extra_proc": 10},
+            types={"4688": 100},
+            sig_events=50000,
+        ))
+        # 3. Windows 4624 logon source missing src_ip MUST trigger G2 on src_ip!
+        ps_win_logon = self.profile("win:logon_noip", make(
+            "windows", 5, 100, 100,
+            fill={"computer": 100, "subject_account": 100, "target_account": 100},
+            unmapped={"extra_logon": 10},
+            types={"4624": 100},
+            sig_events=20000,
+        ))
+
+        gaps = beacon.coverage_gaps(self.st)
+        by_ps = {g["pseudonym"]: g for g in gaps}
+        self.assertIn(ps_big, by_ps)
+        self.assertIn(ps_small, by_ps)
+        self.assertGreater(by_ps[ps_big]["weight"], by_ps[ps_small]["weight"])
+        order = [g["pseudonym"] for g in gaps]
+        self.assertLess(order.index(ps_big), order.index(ps_small))
+        self.assertNotIn(ps_win_proc, by_ps, "Windows 4688-only source should not flag missing logon-only src_ip!")
+        self.assertIn(ps_win_logon, by_ps)
+        self.assertEqual(by_ps[ps_win_logon]["empty_identity"], ["src_ip"])
+
     def test_same_issue_rewritten(self):
         n = beacon.send(self.st, self.gh(), beacon.MARKER + "\none\n")
         self.assertEqual(beacon.send(self.st, self.gh(), beacon.MARKER + "\ntwo\n"), n)

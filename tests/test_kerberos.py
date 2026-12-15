@@ -286,6 +286,116 @@ class KerberosIntegrationTests(unittest.TestCase):
         self.assertEqual(sorted(tl["addresses"]), ["198.51.100.2", "198.51.100.3"])
         self.assertEqual(sorted(tl["hosts"]), ["dc01.example", "dc02.example"])
 
+    def test_preauth_correlation_bounded_by_time_source_and_spray_window(self):
+        # 1. Single failure followed 10 days later by success from a DIFFERENT IP must NOT raise HIGH
+        far = [
+            event(4771, 100, TargetUserName="alice", IpAddress="198.51.100.10", FailureCode="0x18"),
+            event(4768, 100 + 10 * 86400, TargetUserName="alice", IpAddress="192.0.2.50", Status="0x0"),
+        ]
+        res_far = analyze_kerberos(raw_events=far)
+        self.assertEqual([f for f in rules(res_far, "preauth_burst") if f["severity"] == "high"], [])
+
+        # 2. Failure followed quickly by success from SAME IP raises HIGH and includes success in evidence
+        near = [
+            event(4771, 100, TargetUserName="alice", IpAddress="198.51.100.10", FailureCode="0x18"),
+            event(4768, 220, TargetUserName="alice", IpAddress="198.51.100.10", Status="0x0"),
+        ]
+        res_near = analyze_kerberos(raw_events=near)
+        hi = [f for f in rules(res_near, "preauth_burst") if f["severity"] == "high"]
+        self.assertEqual(len(hi), 1)
+        self.assertEqual(hi[0]["t0"], 100.0)
+        self.assertEqual(hi[0]["t1"], 220.0)
+        self.assertTrue(any(e["event_id"] == "4768" for e in hi[0]["evidence"]))
+
+        # 3. 5 distinct accounts failing 2 hours apart from same IP must NOT trigger HIGH spray
+        spread = [
+            event(4771, i * 7200, TargetUserName=f"acct{i}", IpAddress="192.0.2.9", FailureCode="0x18")
+            for i in range(5)
+        ]
+        res_spread = analyze_kerberos(raw_events=spread)
+        self.assertEqual([f for f in rules(res_spread, "preauth_burst") if f["severity"] == "high"], [])
+
+    def test_stable_identity_disjoint_bursts_and_episode_boundaries(self):
+        from voyager.analyzers.incident.kerberos import findings_as_steps
+        # 1. Identical raw text at same (host, time) counts once; distinct times or hosts count separately
+        raw_same = event(4769, 100, TargetUserName="alice", ServiceName="HTTP/web01.example",
+                         TicketEncryptionType="0x12", IpAddress="192.0.2.1")[3]
+        dup_and_distinct = [
+            ("sec", 100.0, "dc01.example", raw_same, "E1"),
+            ("sec", 100.0, "dc01.example", raw_same, "E1"),       # exact duplicate -> 1
+            ("sec", 200.0, "dc01.example", raw_same, "E2"),       # distinct time -> 2
+            ("sec", 100.0, "dc02.example", raw_same, "E3"),       # distinct host -> 3
+        ]
+        self.assertEqual(analyze_kerberos(raw_events=dup_and_distinct)["stats"]["tgs_requests"], 3)
+
+        # 2. Two disjoint qualifying SPN bursts 2 hours apart must BOTH be reported
+        b1 = [event(4769, 100 + i * 10, TargetUserName="alice", ServiceName=f"HTTP/app{i}.example",
+                    TicketEncryptionType="0x12", IpAddress="198.51.100.5") for i in range(5)]
+        b2 = [event(4769, 7300 + i * 10, TargetUserName="alice", ServiceName=f"MSSQLSvc/db{i}.example",
+                    TicketEncryptionType="0x12", IpAddress="198.51.100.5") for i in range(5)]
+        bursts = rules(analyze_kerberos(raw_events=b1 + b2), "kerberoast")
+        self.assertEqual(len(bursts), 2, f"expected 2 disjoint bursts, got {len(bursts)}")
+
+        # 3. Medium findings across different sources or large time gaps must stay separate steps
+        ka = {"findings": [
+            {"rule": "kerb.ticketless", "severity": "medium", "title": "Ticket use without observed TGT",
+             "summary": "No TGT", "accounts": ["alice"], "hosts": ["dc01.example"], "src_ips": ["198.51.100.2"],
+             "count": 5, "t0": 100.0, "t1": 200.0, "evidence": [{"source": "sec · win-a"}]},
+            {"rule": "kerb.ticketless", "severity": "medium", "title": "Ticket use without observed TGT",
+             "summary": "No TGT", "accounts": ["alice"], "hosts": ["dc02.example"], "src_ips": ["198.51.100.3"],
+             "count": 5, "t0": 150.0, "t1": 250.0, "evidence": [{"source": "sec · win-b"}]},
+            {"rule": "kerb.ticketless", "severity": "medium", "title": "Ticket use without observed TGT",
+             "summary": "No TGT", "accounts": ["alice"], "hosts": ["dc01.example"], "src_ips": ["198.51.100.4"],
+             "count": 5, "t0": 10000.0, "t1": 10100.0, "evidence": [{"source": "sec · win-a"}]},
+        ]}
+        self.assertEqual(len(findings_as_steps(ka)), 3)
+
+    def test_dense_single_service_ticket_scan_scales_linearly(self):
+        # Repeat dense single-service scaling check (1k vs 4k events within 10 min)
+        def run_n(n):
+            rows = [event(4769, 1000.0 + (i % 500) * 0.5, TargetUserName="svc_busy",
+                          ServiceName="HTTP/only-one.example", TicketEncryptionType="0x12",
+                          IpAddress="192.0.2.8", RecordId=str(i)) for i in range(n)]
+            t0 = time.perf_counter()
+            res = analyze_kerberos(raw_events=rows)
+            dt = time.perf_counter() - t0
+            self.assertEqual(rules(res, "kerberoast"), [])
+            return dt
+
+        t1 = run_n(1000)
+        t4 = run_n(4000)
+        self.assertLess(t4, 2.0, f"4k dense single-service scan too slow: {t4:.3f}s")
+        self.assertLess(t4 / max(t1, 0.01), 9.0, f"superlinear scaling: 1k={t1:.3f}s, 4k={t4:.3f}s")
+
+    def test_reversed_order_multi_account_and_benign_churn(self):
+        # Multiple accounts interleaved + benign single-service churn + disjoint bursts:
+        # reversing input order must produce identical findings and windows.
+        ev = []
+        # alice: 2 disjoint SPN bursts (5 services each) + near pre-auth failure->success
+        for i in range(5):
+            ev.append(event(4769, 100 + i * 10, TargetUserName="alice", ServiceName=f"HTTP/a{i}.example",
+                            TicketEncryptionType="0x12", IpAddress="198.51.100.20"))
+            ev.append(event(4769, 7300 + i * 10, TargetUserName="alice", ServiceName=f"MSSQLSvc/b{i}.example",
+                            TicketEncryptionType="0x12", IpAddress="198.51.100.20"))
+        ev.append(event(4771, 200, TargetUserName="alice", IpAddress="198.51.100.20", FailureCode="0x18"))
+        ev.append(event(4768, 260, TargetUserName="alice", IpAddress="198.51.100.20", Status="0x0"))
+        # bob: benign churn (30 requests to 2 normal services + 1 unrelated failure, no success from same IP)
+        for i in range(30):
+            ev.append(event(4769, 105 + i * 5, TargetUserName="bob",
+                            ServiceName=f"HTTP/normal{i % 2}.example", TicketEncryptionType="0x12",
+                            IpAddress="192.0.2.30", RecordId=f"b{i}"))
+        ev.append(event(4771, 210, TargetUserName="bob", IpAddress="192.0.2.30", FailureCode="0x18"))
+
+        fwd = analyze_kerberos(raw_events=ev)
+        rev = analyze_kerberos(raw_events=list(reversed(ev)))
+        sig = lambda r: sorted((f["rule"], f["severity"], tuple(f["accounts"]), f["count"], f["t0"], f["t1"])
+                               for f in r["findings"])
+        self.assertEqual(sig(fwd), sig(rev))
+        # bob's benign churn and isolated failure must not produce high findings
+        bob_hi = [f for f in fwd["findings"] if "bob" in f["accounts"] and f["severity"] == "high"]
+        self.assertEqual(bob_hi, [])
+        self.assertEqual(len(rules(fwd, "kerberoast")), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

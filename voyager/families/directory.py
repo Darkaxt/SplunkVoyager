@@ -48,6 +48,13 @@ class Directory(Family):
     fields = ("time", "conn", "op", "operation", "dn", "base", "scope", "filter", "attrs", "result", "entries",
               "elapsed", "client_ip", "server_ip", "account", "sid", "object_class", "server")
     identity_fields = ("client_ip", "server_ip", "dn", "account", "server")
+    identity_field_event_types = {
+        "client_ip": frozenset({"BIND", "SRCH", "MOD", "ADD", "DEL", "MODRDN", "CMP", "EXT", "UNBIND", "ABANDON",
+                                "RESULT", "connection"}),
+        "server_ip": frozenset({"connection"}),
+        "account": frozenset({"object record", "object add", "object modify", "object delete",
+                              "object created", "object modified", "object deleted"}),
+    }
     aliases = {
         "time": ["time", "timestamp", "@timestamp", "systemtime", "TimeCreated@SystemTime"],
         "conn": ["conn", "connectionid", "connection_id"],
