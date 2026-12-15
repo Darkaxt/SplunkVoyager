@@ -122,3 +122,32 @@ class HttpNetworkTest(unittest.TestCase):
             with self.subTest(family=name, raw=raw):
                 family = families.get(name)
                 self.assertFalse(family.recognised(read(family, {"_raw": raw})))
+
+    def test_http_ignores_log_file_path_and_maps_response_status_and_time_dt(self):
+        import json
+        http = families.get("http")
+        # Filebeat-wrapped JSON: log.file.path precedes uri and must NEVER hijack uri; numeric response fills status
+        raw_fb = json.dumps({
+            "log": {"file": {"path": "/var/log/proxy/access.log"}},
+            "method": "GET",
+            "uri": "/api/v2/items",
+            "c_ip": "198.51.100.15",
+            "response": 200,
+            "bytes": "512",
+            "time_dt": "2026-12-14T18:00:00Z",
+        })
+        got = read(http, {"_raw": raw_fb})
+        self.assertTrue(http.recognised(got), got)
+        self.assertEqual(got["uri"], "/api/v2/items")
+        self.assertEqual(got["status"], "200")
+        self.assertEqual(got["time"], "2026-12-14T18:00:00Z")
+
+        # response_status alias fills status; non-numeric response text does NOT become status
+        raw_rs = json.dumps({
+            "method": "POST", "uri": "/login", "c_ip": "203.0.113.9",
+            "response_status": "401", "response": "unauthorized",
+        })
+        got2 = read(http, {"_raw": raw_rs})
+        self.assertEqual(got2["status"], "401")
+        raw_txt = json.dumps({"method": "GET", "uri": "/health", "c_ip": "203.0.113.9", "response": "ok"})
+        self.assertNotIn("status", read(http, {"_raw": raw_txt}))

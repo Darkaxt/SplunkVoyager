@@ -34,7 +34,7 @@ _PYTHON = re.compile(rf"^(?P<level>{_LEVEL}):(?P<component>{_COMPONENT}):[ \t]*"
 _PYTHON_TIMED = re.compile(rf"^-[ \t]+(?P<component>{_COMPONENT})[ \t]+-[ \t]+(?P<level>{_LEVEL})[ \t]+-[ \t]+")
 _COMPONENT_FIRST = re.compile(rf"^:?[ \t]*(?P<component>{_COMPONENT}):[ \t]+{_BRACKET_LEVEL}[ \t]*:?[ \t]*")
 _LEVEL_COLON_ID = re.compile(rf"^(?P<level>(?i:{_LEVEL}))[ \t]*:[ \t]*(?P<thread>\d{{1,10}})[ \t]*:[ \t]+")
-_BRACKET_ONLY = re.compile(rf"^{_BRACKET_LEVEL}[ \t]+")
+_BRACKET_ONLY = re.compile(rf"^{_BRACKET_LEVEL}(?:[ \t]+|(?=\[))")
 _LEVEL_FIRST = re.compile(rf"^(?P<level>{_LEVEL})[ \t]+")
 # Lowercase/mixed-case levels strictly after a timestamp: prose-ambiguous words (info/notice/warning/error)
 # require a structural cue (`[`, capitalized token, or dotted logger) so "2026-12-09 10:00:00 error opening file" stays unread.
@@ -55,7 +55,7 @@ _THREAD_LEVEL = re.compile(rf"^(?P<thread>(?=[\w.$@/-]*[\d_.@/-])[\w.$@/-]{{1,16
 # Timestamped appliance/syslog header with sequence id + numeric message code before uppercase level.
 _ID_CODE_LEVEL = re.compile(rf"^(?P<thread>\d{{1,16}})[ \t]+\d{{1,8}}[ \t]+(?P<level>{_LEVEL})[ \t]+")
 _DOTTED = re.compile(r"^(?P<component>[A-Za-z_$][\w$]*(?:\.[\w$]+)+)[ \t]+")
-_BRACKET_COMP = re.compile(r"^\[[ \t]*(?P<component>[^\[\]\r\n]{1,160}?)[ \t]*\](?:[ \t]+|$)")
+_BRACKET_COMP = re.compile(r"^\[[ \t]*(?P<component>[^\[\]\r\n]{1,160}?)[ \t]*\](?:[ \t]+|(?=\[)|$)")
 _BRACE_COMP = re.compile(r"^\{[ \t]*(?P<component>[^}\r\n]{1,160}?)[ \t]*\}(?:[ \t]+-[ \t]+|[ \t]+|$)")
 _TAG_PREFIX = re.compile(r"^[A-Z][A-Za-z0-9_.-]{1,30}:[ \t]+(?=\[)")
 _HOST_BEFORE_BRACKET = re.compile(r"^(?P<component>[\w.$@/-]{1,80})[ \t]+(?=\[)")
@@ -68,7 +68,7 @@ _LETTER = re.compile(rf"^[DIWEFAU], \[(?P<time>{_TIME})[ \t]+#(?P<thread>\d{{1,1
 _READERS = (_PYTHON, _BRACKET_ONLY, _LEVEL_FIRST, _LEVEL_COLON_ID, _PYTHON_TIMED, _COMPONENT_FIRST, _PROC_LEVEL,
             _BRACKET_TIME, _LETTER)
 _STAMPED = _READERS + (_LOWER_LEVEL, _LOWER_LEVEL_STRUCT, _JUL_FIRST, _PIPES, _ID_CODE_LEVEL, _THREAD_LEVEL)
-_CONTEXT = re.compile(r"^\[(?P<thread>[^\[\]\r\n]{0,200})\][ \t]+")
+_CONTEXT = re.compile(r"^\[(?P<thread>[^\[\]\r\n]{0,200})\](?:[ \t]+|(?=\[))")
 _QUEUE = re.compile(r"^\[\[(?P<thread>[^\]\r\n]{1,300})\]\][ \t]+")
 # An application server's [[STATE] thread name]: the thread is the name after its state.
 _STATE_QUEUE = re.compile(r"^\[\[[A-Z][\w-]{0,30}\][ \t]*(?P<thread>[^\[\]\r\n]{1,300})\][ \t]+")
@@ -204,7 +204,9 @@ def _header(line):
         if logger := _LOGGER.match(rest) or _DOTTED.match(rest):
             out["component"] = logger["component"]
             rest = rest[logger.end():]
-        elif (bcomp := _BRACKET_COMP.match(rest) or _BRACE_COMP.match(rest)) and (comp := bcomp["component"].strip()):
+        elif ((bcomp := _BRACKET_COMP.match(rest) or _BRACE_COMP.match(rest))
+              and (comp := bcomp["component"].strip())
+              and (rest[bcomp.end():].strip() or " " not in comp)):
             out["component"] = comp
             rest = rest[bcomp.end():]
         elif lead_host:
@@ -246,7 +248,7 @@ class App(Family):
         '(?i)\\w*(?:event|operation|action|category)(?:_?type|_?name)?\\"\\s*:\\s*\\"[A-Za-z][\\w.-]*\\".*\\"\\w*(?:client|remote|source|src)\\w*\\"\\s*:\\s*\\"[0-9a-f:]',
         '(?i)\\"\\w*(?:client|remote|source|src)\\w*\\"\\s*:\\s*\\"[0-9a-f:].*\\w*(?:event|operation|action|category)(?:_?type|_?name)?\\"\\s*:\\s*\\"[A-Za-z]',
     )
-    version = 13                # 12: PSR-3/Monolog JSON & top-level level precedence; 13: BSD-wrapped & id+code+level syslog headers
+    version = 14                # 13: BSD-wrapped & id+code+level syslog headers; 14: adjacent bracket headers & userId/RemoteAddr aliases
     fields = ("time", "level", "thread", "component", "message", "user", "client_ip", "url", "session", "error",
               "action", "object")
     aliases = {
@@ -260,10 +262,11 @@ class App(Family):
                       "dbname", "application_name", "channel"),
         "message": ("message", "msg", "@m", "renderedmessage", "formattedmessage", "msg.txt",
                     "operation_name", "query_string", "content.output", "description"),
-        "user": ("user", "username", "user_name", "user.name", "useridentifier", "mdc.useridentifier",
-                 "content.fields.user.name", "content.fields.ka.user.name", "content.fields.user.loginname"),
-        "client_ip": ("ip", "client_ip", "clientip", "client.ip", "remote_addr", "remote_address", "remote_ip",
-                      "remote_host", "RemoteIpAddress"),
+        "user": ("user", "username", "user_name", "user.name", "user_id", "userid", "useridentifier",
+                 "mdc.useridentifier", "content.fields.user.name", "content.fields.ka.user.name",
+                 "content.fields.user.loginname"),
+        "client_ip": ("ip", "client_ip", "clientip", "client.ip", "remote_addr", "remoteaddr", "remote_address",
+                      "remote_ip", "remote_host", "RemoteIpAddress"),
         "url": ("url", "url.original", "request_uri"),
         "session": ("session", "session_id", "sessionid", "session.id"),
         "error": ("exception", "exception.type", "error", "error.type", "@x"),

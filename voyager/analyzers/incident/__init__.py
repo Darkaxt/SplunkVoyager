@@ -81,7 +81,7 @@ RULE_PHASE = {"web.sqli": "access", "web.traversal": "access", "web.xss": "acces
 ENTRY = ("probing", "valid", "access", "execution", "persistence")
 # the report's format: raised when a release changes what the report says, so opening an investigation writes its
 # report again once (L6); not the app version, so an unrelated update rewrites nothing
-REPORT_VERSION = 49                       # Release 18.64: Kerberos/external-IP episode linking, non-command Windows events separated, tier/likelihood alignment
+REPORT_VERSION = 50                       # Release 18.65: Deduplicated medium Kerberos findings in episodes + app v14 / http v5 quick wins
 SEV_ORDER = {"high": 0, "medium": 1, "low": 2}
 
 _KEY = re.compile(r"(-----BEGIN [A-Z ]*PRIVATE KEY-{0,5})(.*?)(-----END [A-Z ]*PRIVATE KEY-----|$)", re.S)

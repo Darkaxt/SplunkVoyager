@@ -93,13 +93,14 @@ class Http(Family):
         '\\s[A-Z][A-Z_]+/[1-5]\\d\\d\\s+\\d+\\s+(?:GET|POST|PUT|DELETE|HEAD|OPTIONS|PATCH|CONNECT|PROPFIND|TRACE)\\s',
         '(?i)[\\"\']?\\b(?:cs[_-])?(?:http_|request_|request)?method[\\"\']?\\s*[=:]\\s*[\\"\']?(?:GET|POST|PUT|DELETE|HEAD|OPTIONS|PATCH|CONNECT|PROPFIND|TRACE)\\b',
     )
-    version = 4                 # 3: application request record; 4: pipe-delimited access lines containing commas
+    version = 5                 # 4: pipe-delimited access lines with commas; 5: ignore log.file.path for uri, response_status/time_dt aliases
+    _NOT_HTTP_KEYS = frozenset({"log.file.path", "file.path"})
     fields = ("time", "client_ip", "user", "method", "host", "uri", "query", "status", "bytes_in", "bytes_out",
               "user_agent", "referrer", "action")
     text_labels = frozenset({"IIS fields", "request line", "combined log", "squid native", "tabular access",
                              "pipe access"})
     aliases = {
-        "time": ["time", "timestamp", "@timestamp", "datetime", "date_time", "time_local", "rt"],
+        "time": ["time", "timestamp", "@timestamp", "datetime", "date_time", "time_local", "time_dt", "rt"],
         "client_ip": ["c_ip", "clientip", "client_ip", "remote_addr", "remote_ip", "source_ip", "source.ip",
                       "client.ip", "cip", "remoteAddress", "src_ip"],
         "user": ["user", "cs_username", "username", "remote_user", "user_name", "user.name"],
@@ -108,8 +109,8 @@ class Http(Family):
         "uri": ["uri", "url", "cs_uri_stem", "uri_path", "request_uri", "url.original", "url.path", "requestUri",
                 "r_path", "path"],
         "query": ["uri_query", "cs_uri_query", "query", "query_string", "url.query"],
-        "status": ["status", "sc_status", "http_status", "status_code", "response_code", "responseStatus",
-                   "http.response.status_code"],
+        "status": ["status", "sc_status", "http_status", "status_code", "response_code", "response_status",
+                   "responseStatus", "http.response.status_code"],
         "bytes_in": ["cs_bytes", "bytes_in", "cs_b", "request_size", "http.request.bytes"],
         "bytes_out": ["sc_bytes", "bytes_out", "bytes_sent", "body_bytes_sent", "sc_b", "response_size",
                       "http.response.bytes", "bytes"],
@@ -118,8 +119,19 @@ class Http(Family):
         "action": ["action", "s_action", "disposition"],
     }
 
+    def map_key(self, key: str):
+        if key.lower() in self._NOT_HTTP_KEYS:
+            return None
+        return super().map_key(key)
+
     def parse(self, raw, fmt, pairs):
         f, src, unmapped = super().parse(raw, fmt, pairs)
+        if "status" not in f:
+            payload = unwrap(raw, fmt, pairs)
+            for k, v in payload[2]:
+                if k.lower() == "response" and _STATUS.fullmatch(str(v).strip()):
+                    f["status"], src["status"] = str(v).strip(), k
+                    break
         if ("uri" not in f or ("query" not in f and '"params"' in raw)) and (payload := unwrap(raw, fmt, pairs))[1] == "json":
             kv = []                     # an application's request parameters, [{"key": k, "value": v}]
             for k, v in payload[2]:

@@ -603,13 +603,18 @@ def analyze_kerberos(ed=None, out_eps=None, *, raw_events=None, max_events=25000
 
 def findings_as_steps(ka):
     """Convert timed Kerberos findings into standard incident finding dicts so they join episode linking
-    by source + entity + time (accounts, source IPs, DC/target hosts)."""
+    by source + entity + time (accounts, source IPs, DC/target hosts). Medium/low findings of the same
+    rule and account set (e.g. per-IP kerb.ticketless rows) are merged into one step so recurring
+    background ticketless activity never spams dozens of repetitive episodes."""
     out = []
+    merged_med = {}
     for kf in (ka or {}).get("findings") or ():
         t0 = kf.get("t0")
         if t0 is None:
             continue
         t1 = kf.get("t1") if kf.get("t1") is not None else t0
+        sev = str(kf.get("severity") or "medium").lower()
+        rule = str(kf.get("rule") or "kerb.finding")
         ev_rows = kf.get("evidence") or []
         raw_src = next((str(e.get("source") or "").strip() for e in ev_rows if e.get("source")), "")
         if " · " in raw_src:
@@ -618,11 +623,27 @@ def findings_as_steps(ka):
         else:
             idx, st = "", raw_src
             source = raw_src or "kerberos · auth"
+        accts = [str(a).strip() for a in (kf.get("accounts") or ()) if str(a).strip()]
+        ips = [str(ip).strip() for ip in (kf.get("src_ips") or ()) if str(ip).strip()]
         hosts = [str(h).strip() for h in (kf.get("hosts") or ()) if str(h).strip()]
-        out.append({
+        if sev != "high":
+            mk = (rule, sev, tuple(sorted(a.lower() for a in accts)))
+            cur = merged_med.get(mk)
+            if cur is not None:
+                cur["t0"] = min(cur["t0"], float(t0))
+                cur["t1"] = max(cur["t1"], float(t1))
+                cur["count"] += int(kf.get("count") or 1)
+                for ip in ips:
+                    if ip not in cur["addresses"]:
+                        cur["addresses"].append(ip)
+                for h in hosts:
+                    if h not in cur["hosts"]:
+                        cur["hosts"].append(h)
+                continue
+        step = {
             "cat": "kerberos",
-            "sev": str(kf.get("severity") or "medium").lower(),
-            "rule": str(kf.get("rule") or "kerb.finding"),
+            "sev": sev,
+            "rule": rule,
             "title": str(kf.get("title") or "Kerberos finding"),
             "criterion": str(kf.get("summary") or kf.get("title") or ""),
             "idx": idx,
@@ -634,10 +655,13 @@ def findings_as_steps(ka):
             "count": int(kf.get("count") or 1),
             "detail": str(kf.get("summary") or ""),
             "hits": [],
-            "accounts": [str(a).strip() for a in (kf.get("accounts") or ()) if str(a).strip()],
-            "addresses": [str(ip).strip() for ip in (kf.get("src_ips") or ()) if str(ip).strip()],
+            "accounts": accts,
+            "addresses": ips,
             "hosts": hosts,
             "related": [],
             "detections": [],
-        })
+        }
+        if sev != "high":
+            merged_med[(rule, sev, tuple(sorted(a.lower() for a in accts)))] = step
+        out.append(step)
     return sorted(out, key=lambda f: (f["t0"], f["rule"]))

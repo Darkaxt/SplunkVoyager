@@ -263,6 +263,29 @@ class KerberosIntegrationTests(unittest.TestCase):
         self.assertIn("T1558.003", hash_f[0]["attack_id"])
         self.assertNotIn("deadbeefcafebabe", str(hash_f[0]))
 
+    def test_findings_as_steps_merges_medium_ticketless_across_ips(self):
+        from voyager.analyzers.incident.kerberos import findings_as_steps
+        ka = {
+            "findings": [
+                {"rule": "kerb.kerberoast", "severity": "high", "title": "Distinct service tickets requested in a burst",
+                 "summary": "Burst", "accounts": ["alice"], "hosts": ["dc01.example"], "src_ips": ["198.51.100.1"],
+                 "count": 8, "t0": 100.0, "t1": 160.0, "evidence": [{"source": "sec · win"}]},
+                {"rule": "kerb.ticketless", "severity": "medium", "title": "Ticket use without observed TGT",
+                 "summary": "No TGT", "accounts": ["alice"], "hosts": ["dc01.example"], "src_ips": ["198.51.100.2"],
+                 "count": 10, "t0": 500.0, "t1": 600.0, "evidence": [{"source": "sec · win"}]},
+                {"rule": "kerb.ticketless", "severity": "medium", "title": "Ticket use without observed TGT",
+                 "summary": "No TGT", "accounts": ["alice"], "hosts": ["dc02.example"], "src_ips": ["198.51.100.3"],
+                 "count": 15, "t0": 700.0, "t1": 900.0, "evidence": [{"source": "sec · win"}]},
+            ],
+        }
+        steps = findings_as_steps(ka)
+        self.assertEqual(len(steps), 2)
+        tl = next(s for s in steps if s["rule"] == "kerb.ticketless")
+        self.assertEqual(tl["count"], 25)
+        self.assertEqual((tl["t0"], tl["t1"]), (500.0, 900.0))
+        self.assertEqual(sorted(tl["addresses"]), ["198.51.100.2", "198.51.100.3"])
+        self.assertEqual(sorted(tl["hosts"]), ["dc01.example", "dc02.example"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -376,6 +376,32 @@ class AppTest(unittest.TestCase):
                 self.assertEqual(got["client_ip"], ip)
                 self.assertEqual(families.recognises({"_raw": raw}), "app")
 
+    def test_adjacent_bracket_headers_and_userid_remoteaddr_aliases(self):
+        import json
+        app = families.get("app")
+        line1 = "[INFO ][2026-12-14 10:15:22][AuthSvc][Session created for user=alice]"
+        line2 = "[WARN ][2026-12-14 10:16:05][Portal][[req-9] Redirect to /dashboard]"
+        for raw, lvl, ts in (
+            (line1, "INFO", "2026-12-14 10:15:22"),
+            (line2, "WARN", "2026-12-14 10:16:05"),
+        ):
+            with self.subTest(level=lvl):
+                got = self.parse(raw)
+                self.assertTrue(app.recognised(got), got)
+                self.assertEqual(got["level"], lvl)
+                self.assertEqual(got["time"], ts)
+                self.assertEqual(families.recognises({"_raw": raw}), "app")
+        self.assertEqual(self.parse(line1).get("user"), "alice")
+
+        rec = json.dumps({
+            "level": "INFO", "logger": "api", "message": "request handled",
+            "userId": "u42", "env": {"RemoteAddr": "198.51.100.33"},
+        })
+        got_j = self.parse(rec)
+        self.assertTrue(app.recognised(got_j), got_j)
+        self.assertEqual(got_j["user"], "u42")
+        self.assertEqual(got_j["client_ip"], "198.51.100.33")
+
     def test_level_must_be_valid_and_in_header(self):
         for raw in ('{"level":2,"message":"Some record"}', 'level=INFO',
                     '2026-12-09 10:00:00 words about ERROR here', '2026-12-09 10:00:00 job ERROR here', '2026-12-09 10:00:00 error opening file', '2026-12-09 10:00:00 note: INFO is a word'):
