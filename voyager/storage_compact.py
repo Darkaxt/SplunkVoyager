@@ -916,6 +916,14 @@ _INSPECT_CACHE: dict[str, tuple[str, float, dict]] = {}
 _INSPECT_CACHE_LOCK = threading.Lock()
 
 
+_INSPECT_KEY_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _key_lock(key: str) -> threading.Lock:
+    with _INSPECT_CACHE_LOCK:
+        return _INSPECT_KEY_LOCKS.setdefault(key, threading.Lock())
+
+
 def clear_inspection_cache() -> None:
     with _INSPECT_CACHE_LOCK:
         _INSPECT_CACHE.clear()
@@ -945,11 +953,82 @@ def _tree_digest(root: Path, h, skip: frozenset = frozenset()) -> None:
             h.update(f"{rel}\0{st.st_size}\0{st.st_mtime_ns}\n".encode("utf-8", "surrogatepass"))
 
 
+def _stat_entries(d: Path, root: Path, h) -> list:
+    """Feed the entries directly in d (relative name, size, modification time) into h; returns its sub-folders."""
+    try:
+        entries = sorted(os.scandir(d), key=lambda e: e.name)
+    except OSError:
+        return []
+    subs = []
+    for e in entries:
+        try:
+            if e.is_dir(follow_symlinks=False):      # a folder by name only: NTFS updates its times lazily
+                subs.append(Path(e.path))
+                h.update(f"{os.path.relpath(e.path, root)}\0dir\n".encode("utf-8", "surrogatepass"))
+                continue
+            st = e.stat(follow_symlinks=False)
+        except OSError:
+            continue
+        h.update(f"{os.path.relpath(e.path, root)}\0{st.st_size}\0{st.st_mtime_ns}\n".encode("utf-8", "surrogatepass"))
+    return subs
+
+
 def _generation(inv: Path) -> str:
+    """What the status depends on, from a handful of stats rather than a walk of every pulled file: the
+    investigation's own files, the entity database and its write-ahead log, each network run's files, and every job's
+    record. Pulled folders deep in the tree are written only by jobs (a pull, a backfill) or a compaction, and each
+    updates its record (job.json, compact.last.json) when it ends, so their changes are seen then."""
     from voyager import families
     h = hashlib.sha256(json.dumps(families.versions(), sort_keys=True, default=str).encode())
-    _tree_digest(inv, h)
+    _stat_entries(inv, inv, h)
+    _stat_entries(inv / "entities", inv, h)
+    for run in _stat_entries(inv / "network", inv, h):
+        _stat_entries(run, inv, h)
+    for jd in _stat_entries(inv / "jobs", inv, h):
+        jf = jd / "job.json"
+        try:
+            st = jf.stat()
+        except OSError:
+            continue
+        h.update(f"{jd.name}\0{st.st_size}\0{st.st_mtime_ns}\n".encode("utf-8", "surrogatepass"))
     return h.hexdigest()
+
+
+def _is_legacy_part(rel: tuple, name: str) -> bool:
+    """A pre-4.3 entity part file or archive: entity pulls since then are written into mapper.db, so a part file in
+    a pull folder (seeds|groups/<x>/raw/<y>, or .../stage1) is legacy by its place and name."""
+    if not (len(rel) >= 4 and rel[0] == "entities" and rel[1] in ("seeds", "groups")
+            and ((len(rel) == 5 and rel[3] == "raw") or (len(rel) == 4 and rel[3] == "stage1"))):
+        return False
+    return name == "export.zip" or (name.startswith("part-") and name.endswith((".jsonl", ".csv", ".jsonl.zip",
+                                                                                ".csv.zip")))
+
+
+def _walk_facts(inv: Path) -> dict:
+    """One walk of the investigation: its total size, the network runs' size, and the legacy part files."""
+    total = net = 0
+    legacy: dict[str, int] = {}
+    stack = [(str(inv), ())]
+    while stack:
+        d, rel = stack.pop()
+        try:
+            entries = list(os.scandir(d))
+        except OSError:
+            continue
+        for e in entries:
+            try:
+                if e.is_dir(follow_symlinks=False):
+                    stack.append((e.path, rel + (e.name,)))
+                    continue
+                size = e.stat(follow_symlinks=False).st_size
+            except OSError:
+                continue
+            total += size
+            if rel[:1] == ("network",):
+                net += size
+            if _is_legacy_part(rel, e.name):
+                legacy[d] = legacy.get(d, 0) + size
+    return {"total": total, "network": net, "legacy_folders": len(legacy), "legacy_bytes": sum(legacy.values())}
 
 
 # Proving that a network run's derived files cover its raw inputs takes an integrity check of attack.db and a full
@@ -1025,9 +1104,14 @@ def inspect_investigation(inv_dir, *, verify: bool = True, allow_stale: bool = F
         hit = _INSPECT_CACHE.get(key)
     if hit and hit[0] == gen:
         return _apply_disk_room(json.loads(hit[2]), inv / "entities")
-    info = _inspect_investigation_now(inv, verify)
-    with _INSPECT_CACHE_LOCK:
-        _INSPECT_CACHE[key] = (gen, time.monotonic(), json.dumps(info))
+    with _key_lock(key):                 # a second request for the same investigation waits for this measurement
+        with _INSPECT_CACHE_LOCK:
+            hit = _INSPECT_CACHE.get(key)
+        if hit and hit[0] == gen:
+            return _apply_disk_room(json.loads(hit[2]), inv / "entities")
+        info = _inspect_investigation_now(inv, verify)
+        with _INSPECT_CACHE_LOCK:
+            _INSPECT_CACHE[key] = (gen, time.monotonic(), json.dumps(info))
     return _apply_disk_room(info, inv / "entities")
 
 
@@ -1051,10 +1135,11 @@ def _inspect_investigation_now(inv: Path, verify: bool = True) -> dict:
     ed = inv / "entities"
     nd_root = inv / "network"
 
-    total_bytes = _dir_size(inv)
+    facts = _walk_facts(inv)
+    total_bytes = facts["total"]
     mapper_db = ed / "mapper.db"
     mapper_db_bytes = _dir_size(mapper_db) + _dir_size(Path(str(mapper_db) + "-wal"))
-    network_bytes = _dir_size(nd_root)
+    network_bytes = facts["network"]
 
     # 1. Inspect network runs for legacy bulk files that are verifiably covered (or convertible).
     legacy_net = []
@@ -1082,20 +1167,9 @@ def _inspect_investigation_now(inv: Path, verify: bool = True) -> dict:
             })
             reclaim_net += lb
 
-    # 2. Inspect legacy pre-4.3 entity part files.
-    from voyager import mapper_store as ms
-    legacy_parts_bytes = 0
-    legacy_part_folders = 0
-    if ed.is_dir():
-        for f in ms.raw_folders(ed) + ms.stage1_folders(ed):
-            parts = ms.legacy_part_paths(f)
-            if parts:
-                legacy_part_folders += 1
-                for p in parts:
-                    try:
-                        legacy_parts_bytes += p.stat().st_size
-                    except OSError:
-                        pass
+    # 2. Legacy pre-4.3 entity part files, found in the same walk (Compact reads and verifies them before removing).
+    legacy_parts_bytes = facts["legacy_bytes"]
+    legacy_part_folders = facts["legacy_folders"]
 
     # 3. Inspect mapper.db bloat indicators (seen/co_seen are NEVER dropped!).
     mapper_info = {
