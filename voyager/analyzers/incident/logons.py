@@ -2,6 +2,7 @@
 say. Password guessing: a source with at least GUESS_MIN failed logons within GUESS_WINDOW seconds. Logon after
 failed attempts: an account's first successful logon after failed ones."""
 from collections import Counter
+import ipaddress
 
 from voyager.analyzers.auth import report as auth_report
 
@@ -12,6 +13,28 @@ GUESS_CRITERION = (f"a source with at least {GUESS_MIN} failed logons within {GU
                    f"to any account; failures whose source is not named count per account.")
 VALID_CRITERION = ("an account's first successful logon after failed ones, and each later one from a source that "
                    "had not logged it on before.")
+EXT_IP_CRITERION = "a key entity logged on successfully from a globally routable external IP address."
+
+
+def _is_external_ip(val):
+    s = str(val or "").strip().split(" ", 1)[0].split(":", 1)[0]
+    if not s or not any(ch.isdigit() for ch in s):
+        return False
+    try:
+        ip = ipaddress.ip_address(s)
+        return ip.is_global and not (ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast)
+    except ValueError:
+        return False
+
+
+def _matches_seed(acct, seeds_low, seeds_bare):
+    low = str(acct or "").strip().lower()
+    if not low:
+        return False
+    if low in seeds_low:
+        return True
+    bare = low.rsplit("\\", 1)[-1].split("@", 1)[0]
+    return bool(bare and bare in seeds_bare)
 
 
 def _src(e):
@@ -48,7 +71,7 @@ def _finding(rule, title, sev, criterion, evs, t0, t1, count, detail, accounts, 
             "raw_events": [(e["t"], e.get("host") or e.get("target_host") or "", e.get("raw") or "") for e in evs]}
 
 
-def steps(logons):
+def steps(logons, seeds=None):
     """Finding dicts for the logon steps, in time order."""
     out = []
     by_src = {}
@@ -84,6 +107,28 @@ def steps(logons):
                                        + ("; after a lockout" if any(e["result"] == "locked" for e in a["events"])
                                           else ""), [a["account"]],
                             [a["src"]] if a["src"] != "(unknown)" else []))
+    if seeds:
+        seeds_low = {str(s).strip().lower() for s in seeds if str(s).strip()}
+        seeds_bare = {s.rsplit("\\", 1)[-1].split("@", 1)[0] for s in seeds_low if len(s.rsplit("\\", 1)[-1].split("@", 1)[0]) >= 2}
+        ext_groups = {}
+        for e in logons:
+            if e.get("result") != "success" or e.get("t") is None:
+                continue
+            ip = str(e.get("src_ip") or "").strip()
+            if not ip or not _is_external_ip(ip):
+                continue
+            if not _matches_seed(e.get("account"), seeds_low, seeds_bare):
+                continue
+            ext_groups.setdefault((str(e["account"]).strip().lower(), ip), []).append(e)
+        for (_, ip), evs in sorted(ext_groups.items()):
+            evs.sort(key=lambda x: x["t"])
+            acct_shown = evs[0]["account"]
+            out.append(_finding(
+                "auth.external_ip", "Logon from external IP", "high", EXT_IP_CRITERION, evs,
+                evs[0]["t"], evs[-1]["t"], len(evs),
+                f"{acct_shown} logged on {_plural(len(evs), 'time')} from external IP {ip}",
+                [acct_shown], [ip],
+            ))
     return sorted(out, key=lambda f: f["t0"])
 
 

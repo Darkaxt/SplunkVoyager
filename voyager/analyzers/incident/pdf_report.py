@@ -1129,6 +1129,8 @@ def _chain_badge_pdf(lk, label):
         return "b-high", f"⛓ {label or 'High'}"
     if t == "moderate":
         return "b-medium", f"⛓ {label or 'Plausible'}"
+    if t == "possible":
+        return "b-low", f"⛓ {label or 'Possible'}"
     if t == "weak":
         return "b-low", f"⛓ {label or 'Weak'}"
     return "b-low", label or "Unlinked"

@@ -803,6 +803,184 @@ class Release1852DigestReviewFixesTest(unittest.TestCase):
         self.assertIn("srv-a, srv-b, srv-c, srv-d", text)
         self.assertNotIn("(+1 more)", text)
 
+    def test_narrative_dict_channels_large_case_and_visible_failure_diagnostic(self):
+        """Part B(1)+B(2)+fold: what_happened_narrative handles real model['creds'] dict channels (411 rows),
+        Kerberos findings with no profile match, and dict anchor; digest surfaces failure class+function only;
+        passive Log Leak + Out-of-time-order rows fold into a single counted note."""
+        from unittest import mock
+        from voyager.analyzers.incident import workspace as ws_mod
+        from voyager.sources import digest as dg
+
+        # 1. Real model['creds'] stores channels/fields as dicts ({'log': None}) -> must not KeyError(0)
+        creds_411 = [
+            {"n": f"K{i}", "value": f"PassWord!{i:03d}", "verdict": "in clear", "account": f"user{i}",
+             "fields": {"password field": None}, "channels": {"log": None}, "hosts": ["app01.example.test"]}
+            for i in range(1, 412)
+        ]
+        scen_ep = {
+            "n": "E10", "t": 1700010000.0, "t1": 1700010600.0, "kind": "detection",
+            "obj": {"f": {"title": "Shell command", "rule": "web.cmd"}, "hosts": ["app01.example.test"]},
+            "inside": [], "ents": {("host", "app01.example.test"): "app01.example.test"}, "what": "Shell command",
+        }
+        model = {
+            "keys": ["alice"], "creds": creds_411,
+            "steps": [{"f": {"title": "Shell command", "rule": "web.cmd"}, "phase": "execution", "patterns": []}],
+            "episodes": {"groups": [[scen_ep]]},
+        }
+        snap = {
+            "keys": ["alice"],
+            "assessment": {
+                "summary": {"compromise_count": 1, "at_risk_count": 0, "log_leak_count": 9, "non_secret_creds": 0},
+                "credentials": [],
+                "blast_radius": [],
+                "chains": {
+                    "anchor": {"id": "key:alice", "label": "alice", "typ": "account"},
+                    "candidates": [{"id": "key:alice", "label": "alice", "typ": "account"}],
+                    "paths": [
+                        {"target": "app01.example.test", "target_kind": "Host", "tier": "compromise",
+                         "tier_label": "Likely Compromise", "likelihood": "high", "pct": 80,
+                         "likelihood_label": "High (80% · 1 hop)",
+                         "hops": [{"from": "alice", "from_type": "account", "to": "app01.example.test", "to_type": "host"}]},
+                        *[
+                            {"target": f"svc_{i}", "target_kind": "Account", "tier": "log_leak",
+                             "tier_label": "Log Leak (Hygiene)", "likelihood": "unlinked", "pct": 0,
+                             "likelihood_label": "Out of time order",
+                             "blocked_reason": "Out of time order (ended before alice)", "hops": []}
+                            for i in range(9)
+                        ],
+                    ],
+                },
+            },
+            "kerberos_analysis": {
+                "stats": {"total_auth_events": 120},
+                "findings": [
+                    {"rule": "kerb.kerberoast", "severity": "high", "title": "Distinct service tickets requested in a burst",
+                     "accounts": ["other_acct"], "hosts": ["dc01.example.test"], "src_ips": ["198.51.100.40"],
+                     "count": 8, "t0": 1700001000.0, "t1": 1700001060.0},
+                ],
+            },
+            "logons": {"accounts": []},
+        }
+        narr = ws_mod.what_happened_narrative({}, model, snap, model["episodes"])
+        self.assertIn("411 passwords (K1–K411)", narr)
+        self.assertIn("earlier high-severity Kerberos finding", narr)
+        self.assertIn("precedes the chain and is not linked to it", narr)
+
+        # 2. Folded passive hygiene chain rows in _workspace_triage
+        ws_lines, _, _, _ = dg._workspace_triage(None, {}, model, {}, snap=snap, base=1700000000.0, seed_keys=["alice"])
+        ws_txt = "\n".join(ws_lines)
+        self.assertIn("app01.example.test", ws_txt)
+        self.assertNotIn("svc_0", ws_txt)
+        self.assertIn("9 passive log-leak target(s)", ws_txt)
+
+        # 3. Failure diagnostic writes ONLY exception class + function name, never the exception message
+        secret_msg = "SUPER_SECRET_VALUE_SHOULD_NEVER_APPEAR"
+        fake_res = {"findings": [], "hits": [], "logons": {"rows": [], "analysis": {"logons": 0}}, "windows": {}, "series": {}}
+        fake_model = {"steps": [], "context": [], "creds": [], "keys": ["alice"], "episodes": {"all": [], "groups": []}}
+        masker = dg._Masker({"alice": "SEED_1"}, set(), set(), seed_bare={"alice": "SEED_1"})
+        with mock.patch("voyager.analyzers.incident.prepare", return_value=(fake_res, fake_model, [], [])), \
+             mock.patch("voyager.analyzers.incident.markdown", return_value="# Incident\n\n## What happened\n\n**Key figures**: 0.\n"), \
+             mock.patch("voyager.analyzers.incident.workspace.snapshot", side_effect=RuntimeError(secret_msg)):
+            out_lines = dg._incident(None, fake_res, masker, lambda k: "st-a | ix-a", 1700000000.0, mock.MagicMock())
+        joined = "\n".join(out_lines)
+        self.assertIn("(summary paragraph unavailable: RuntimeError in snapshot)", joined)
+        self.assertNotIn(secret_msg, joined)
+
+    def test_seed_bare_placeholder_unifies_domain_and_realm_forms(self):
+        """Part C(1): Key entity in any case / DOMAIN\\user / user@realm form maps to {SEED_1} everywhere."""
+        from voyager.sources import digest as dg
+        masker = dg._Masker({"alice": "SEED_1"}, set(), set(), seed_bare={"alice": "SEED_1"})
+        known = {
+            "corp\\alice": "account",
+            "alice@corp.example.test": "account",
+            "ALICE@CORP.EXAMPLE.TEST".lower(): "account",
+            "bob": "account",
+        }
+        line = "Kerberos finding: account CORP\\alice (key entity), alice@CORP.EXAMPLE.TEST, and bob."
+        out = masker.values(line, hosts=(), known=known, firm={})
+        self.assertEqual(out.count("{SEED_1}"), 2)
+        self.assertNotIn("{ACCOUNT_1} (key entity)", out)
+        self.assertIn("{ACCOUNT_1}", out)  # bob still gets ACCOUNT_1
+
+    def test_kerberos_external_ip_linking_non_command_windows_and_tier_cap(self):
+        """Part C(2)+C(3)+C(4)+C(5): Kerberos + external-IP logons join episodes and link via shared IP;
+        win.group/win.service are not Commands and never quote XML/KV templates; <50% likelihood is 'Possible'
+        and caps tier below Likely Compromise."""
+        from voyager.analyzers import incident as inc_mod
+        from voyager.analyzers.incident import episodes as ep_mod, kerberos as kerb_mod, logons as lg_mod, workspace as ws_mod
+
+        # C(2): External-IP logon + Kerberos burst link via shared external IP 198.51.100.47
+        from unittest import mock
+        self.assertFalse(lg_mod._is_external_ip("127.0.0.1"))
+        self.assertFalse(lg_mod._is_external_ip("0.0.0.0"))
+        lg_events = [{
+            "kind": "logon", "result": "success", "t": 1700001000.0, "account": "alice",
+            "src_ip": "198.51.100.47", "target_host": "dc01.example.test", "sourcetype": "win:sec", "raw": "4624",
+        }]
+        with mock.patch.object(lg_mod, "_is_external_ip", side_effect=lambda ip: ip == "198.51.100.47"):
+            ext_steps = lg_mod.steps(lg_events, seeds={"alice"})
+        self.assertTrue(any(f["rule"] == "auth.external_ip" for f in ext_steps))
+        ka = {
+            "findings": [{
+                "rule": "kerb.kerberoast", "severity": "high",
+                "title": "Distinct service tickets requested in a burst",
+                "summary": "Burst of TGS requests", "accounts": ["alice"],
+                "hosts": ["dc01.example.test"], "src_ips": ["198.51.100.47"],
+                "count": 8, "t0": 1700001060.0, "t1": 1700001120.0,
+                "evidence": [{"source": "sec · win:sec"}],
+            }],
+        }
+        kerb_steps = kerb_mod.findings_as_steps(ka)
+        self.assertEqual(len(kerb_steps), 1)
+        res = {"findings": ext_steps + kerb_steps, "hits": [], "period": [1700000000.0, 1700090000.0],
+               "logons": {"analysis": {"logons": 1}}, "windows": {}, "kinds": {}}
+        model = inc_mod.build(res, {"alice"})
+        eps = ep_mod.build(res, model, {"alice"})
+        self.assertEqual(len(eps["groups"]), 1)
+        self.assertEqual(len(eps["groups"][0]), 2)
+
+        # C(3)+C(4): Windows win.group / win.service are System / directory changes, NOT Commands, and never quote XML/KV
+        raw_xml_kv = "Name=Microsoft-Windows-Security-Auditing Guid={1} EventID=4728 Channel=Security Computer=dc01.example.test"
+        win_step = {
+            "n": "E10", "phase": "persistence", "hosts": ["dc01.example.test"], "sigs": {},
+            "patterns": [{"pattern": raw_xml_kv, "where": "", "count": 5, "items": [(raw_xml_kv, 5, 1700005000.0)]}],
+            "events": [(1700005000.0, "dc01.example.test", raw_xml_kv)], "creds": [],
+            "f": {"title": "Member added to a security group", "rule": "win.group", "sev": "high",
+                  "t0": 1700005000.0, "t1": 1700005100.0, "count": 5, "source": "sec · win:sec"},
+        }
+        m_win = {"steps": [win_step], "context": [], "creds": [], "keys": ["alice"],
+                 "episodes": {"start": None, "all": [], "chain": [], "threads": [], "groups": []}}
+        summ = dict(inc_mod.summary({}, m_win))
+        self.assertNotIn("Commands", summ)
+        self.assertNotIn("Credentials in clear", summ)
+        self.assertIn("System / directory changes", summ)
+        self.assertIn("Member added to a security group ×5", summ["System / directory changes"])
+        self.assertNotIn("EventID=", summ["System / directory changes"])
+
+        # C(5): 36% likelihood is 'Possible', and tier never exceeds likelihood on domains or <50% indirect targets
+        self.assertEqual(ws_mod._chain_likelihood_label(36, 1), ("possible", "Possible (36% · 1 hop)"))
+        self.assertEqual(ws_mod._chain_likelihood_label(57, 2), ("moderate", "Plausible (57% · 2 hops)"))
+        rels = [{
+            "from_typ": "account", "from_val": "alice", "to_typ": "domain", "to_val": "sub.example.test",
+            "cat": "change", "sev": "low", "label": "seen with", "t0": 1700001000.0, "t1": 1700001000.0,
+        }]
+        assess = {
+            "summary": {"compromise_creds": 0, "at_risk_creds": 0, "log_leak_count": 0, "compromise_count": 1, "at_risk_count": 0},
+            "credentials": [],
+            "blast_radius": [{
+                "kind": "Host", "asset": "sub.example.test", "tier": "compromise",
+                "tier_label": "Likely Compromise", "direct_abuse": False, "reasons": ["Domain seen"],
+            }],
+        }
+        ch = ws_mod._compute_compromise_chains(
+            res={}, model={}, relations=rels,
+            account_profiles=[{"account": "alice", "after_lock": True, "first": 1700001000.0}],
+            assessment=assess, keys=["alice"], cred_key_map={},
+        )
+        p_dom = next(p for p in ch["paths"] if p["target"] == "sub.example.test")
+        self.assertLess(p_dom["pct"], 50)
+        self.assertNotEqual(p_dom["tier"], "compromise")
+
 
 if __name__ == "__main__":
     unittest.main()

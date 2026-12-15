@@ -1114,7 +1114,8 @@ def _structured_answers(res, model, ep, account_profiles=None, cmd_ids_links=Non
     lg = res.get("logons")
     ids = [x for x in steps if x["f"]["rule"] == "ids.alert"]
     found = [x for x in steps if x not in ids]
-    cmds = [x for x in found if x["phase"] in ("execution", "persistence")]
+    cmds = [x for x in found if inc.is_command_step(x)]
+    sys_changes = [x for x in found if x["phase"] in ("execution", "persistence") and not inc.is_command_step(x)]
     creds = [x for x in found if inc.is_cred_disclosure_step(x)]
     if "creds" in model and not any(r.get("verdict") == cr.CLEAR for r in (model.get("creds") or [])):
         creds = []
@@ -1123,6 +1124,7 @@ def _structured_answers(res, model, ep, account_profiles=None, cmd_ids_links=Non
     ep_map = {
         "How it started": [ep["start"]["n"]] if ep.get("start") else [],
         "Commands": list(dict.fromkeys(s["n"] for s in cmds if "n" in s)),
+        "System / directory changes": list(dict.fromkeys(s["n"] for s in sys_changes if "n" in s)),
         "Credentials in clear": list(dict.fromkeys(s["n"] for s in creds if "n" in s)),
         "Logons": list(dict.fromkeys(s["n"] for s in steps if s["f"].get("cat") == "logon" and "n" in s)),
         "Data taken out": list(dict.fromkeys(s["n"] for s in exfil if "n" in s)),
@@ -1131,6 +1133,7 @@ def _structured_answers(res, model, ep, account_profiles=None, cmd_ids_links=Non
     sev_map = {
         "How it started": "info",
         "Commands": "high",
+        "System / directory changes": "high" if any(s["f"].get("sev") == "high" for s in sys_changes) else "warn",
         "Credentials in clear": "high",
         "Logons": "warn" if (lg and lg.get("after")) else "info",
         "Data taken out": "high",
@@ -1199,10 +1202,11 @@ def _structured_answers(res, model, ep, account_profiles=None, cmd_ids_links=Non
                 metrics.append(f"{tot:,} {lbl.lower()}")
                 top = max(gs, key=lambda g: g["count"])
                 pat = top["items"][0][0] if top.get("distinct", len(top["items"])) == 1 else top["pattern"]
-                pat_s = pat if len(pat) <= 95 else (pat[:94] + "…")
-                more = f" (+{len(gs) - 1} other patterns)" if len(gs) > 1 else ""
-                where_s = f" [{top['where']}]" if ch == "req" and top.get("where") else ""
-                bullets.append({"k": f"{lbl} ({tot:,})", "v": f"{pat_s}{where_s}{more}"})
+                if not inc._is_raw_event_template(pat):
+                    pat_s = pat if len(pat) <= 95 else (pat[:94] + "…")
+                    more = f" (+{len(gs) - 1} other patterns)" if len(gs) > 1 else ""
+                    where_s = f" [{top['where']}]" if ch == "req" and top.get("where") else ""
+                    bullets.append({"k": f"{lbl} ({tot:,})", "v": f"{pat_s}{where_s}{more}"})
             if t0 is not None:
                 metrics.append(_fmt_utc_short(t0)[:10] + (f" → {_fmt_utc_short(t1)[:10]}" if t1 and _fmt_utc_short(t1)[:10] != _fmt_utc_short(t0)[:10] else ""))
             if hosts:
@@ -1214,6 +1218,25 @@ def _structured_answers(res, model, ep, account_profiles=None, cmd_ids_links=Non
                 bullets.append({"k": "Correlated with Suricata", "v": "; ".join(c_bits)})
             scope = f"on {hosts[0]}" if len(hosts) == 1 else (f"across {len(hosts)} hosts" if hosts else "")
             return {"headline": f"{titles} {scope}".strip(), "metrics": metrics, "bullets": bullets}
+
+        if label == "System / directory changes" and sys_changes:
+            hosts = sorted({h for s in sys_changes for h in s["hosts"]})
+            by_title = {}
+            for s in sys_changes:
+                ttl = s["f"]["title"]
+                cnt = int(s["f"].get("count") or len(s.get("events") or ()) or 1)
+                by_title[ttl] = by_title.get(ttl, 0) + cnt
+            t0, t1 = inc._span(sys_changes)
+            tot_ev = sum(by_title.values())
+            metrics = [f"{tot_ev:,} event(s)"]
+            if t0 is not None:
+                metrics.append(_fmt_utc_short(t0)[:10] + (f" → {_fmt_utc_short(t1)[:10]}" if t1 and _fmt_utc_short(t1)[:10] != _fmt_utc_short(t0)[:10] else ""))
+            bullets = [{"k": ttl, "v": f"{cnt:,} event(s)"} for ttl, cnt in by_title.items()]
+            if hosts:
+                bullets.append({"k": f"Hosts ({len(hosts)})", "v": _short_list(hosts, 4)})
+            det_head = ", ".join(f"{ttl} ×{cnt:,}" for ttl, cnt in by_title.items())
+            scope = f"on {hosts[0]}" if len(hosts) == 1 else (f"across {len(hosts)} hosts" if hosts else "")
+            return {"headline": f"{det_head} {scope}".strip(), "metrics": metrics, "bullets": bullets}
 
         if label == "Credentials in clear" and creds:
             rows = model.get("creds") or []
@@ -1995,14 +2018,17 @@ _TIER_LABELS = {
     "log_leak": "Log Leak (Hygiene)",
     "non_secret": "Verification Only",
 }
-_ACTIVE_ATTACK_RULES = frozenset({
+_HOST_COMPROMISE_RULES = frozenset({
     "web.cmd", "web.shell", "web.sqli", "web.traversal", "web.injection",
-    "unix.revshell", "unix.tmpexec", "win.webshell", "win.account", "win.group",
-    "win.task", "win.service", "win.rc4", "win.kerb.asrep", "win.kerb.delegation",
-    "win.kerb.ntlmv1", "leak.kerb_hash", "leak.tool", "ocsf.finding",
+    "unix.revshell", "unix.tmpexec", "win.webshell", "leak.tool", "ocsf.finding",
     "ps.encoded", "ps.cradle", "ps.evasion", "ps.creds", "ps.lateral", "ps.persistence",
     "net.access", "net.execution",
 })
+_HOST_AT_RISK_RULES = frozenset({
+    "win.account", "win.group", "win.task", "win.service",
+    "win.rc4", "win.kerb.asrep", "win.kerb.delegation", "win.kerb.ntlmv1", "leak.kerb_hash",
+})
+_ACTIVE_ATTACK_RULES = _HOST_COMPROMISE_RULES | _HOST_AT_RISK_RULES
 _AUTH_SRC_HINT = re.compile(r"(?i)(?:win|dc|ad|ldap|idp|okta|entra|azuread|sso|cloud_audit|ocsf|auth|pam|ssh|kerberos|radius|vpn)")
 _AUTO_PARENT_HINT = re.compile(r"(?i)(?:deploy|ansible|jenkins|gitlab|github|runner|puppet|chef|cron|systemd|terraform|packer|backup)")
 
@@ -2075,8 +2101,16 @@ def _assess_exposure_and_compromise(res, model, out_eps, account_profiles, http_
         for k in ("cmd_ep", "ids_ep"):
             if lk.get(k):
                 ids_eps.add(lk[k])
-    attack_hosts = {}       # host_low -> [title, ...]
+    attack_hosts = {}       # host_low -> [title, ...] (direct host execution / exploitation)
     attack_host_eps = {}    # host_low -> set(ep_ids)
+    admin_hosts = {}        # host_low -> [title, ...] (directory / service / ticket audit events -> at_risk only)
+    admin_host_eps = {}     # host_low -> set(ep_ids)
+    domain_ents = {
+        str(x.get("value") or "").strip().lower()
+        for e in (out_eps or [])
+        for x in (e.get("ents") or [])
+        if x.get("typ") == "domain" and str(x.get("value") or "").strip()
+    }
     for e in (out_eps or []):
         if e.get("state") == "base":
             continue
@@ -2090,10 +2124,16 @@ def _assess_exposure_and_compromise(res, model, out_eps, account_profiles, http_
                 ids_hosts.setdefault(h, set()).add(eid)
         for d in dets:
             rule = str(d.get("rule") or "")
-            if rule in _ACTIVE_ATTACK_RULES:
+            if rule in _HOST_COMPROMISE_RULES:
                 for h in ehosts:
                     attack_hosts.setdefault(h, []).append(d.get("title") or rule)
                     attack_host_eps.setdefault(h, set()).add(eid)
+            elif rule in _HOST_AT_RISK_RULES:
+                for h in ehosts:
+                    if h in domain_ents:
+                        continue
+                    admin_hosts.setdefault(h, []).append(d.get("title") or rule)
+                    admin_host_eps.setdefault(h, set()).add(eid)
 
     cred_assessments = []
     by_ref = {}
@@ -2416,6 +2456,14 @@ def _assess_exposure_and_compromise(res, model, out_eps, account_profiles, http_
             episodes=sorted(attack_host_eps.get(h_low, ())),
             direct_abuse=True,
         )
+    for h_low, rlist in admin_hosts.items():
+        if h_low not in exploit_hosts and h_low not in attack_hosts:
+            upsert_blast(
+                "Host", h_low, "at_risk", "Directory / admin audit event",
+                rlist[0], touched=[f"Audited host: {h_low}"],
+                episodes=sorted(admin_host_eps.get(h_low, ())),
+                direct_abuse=False,
+            )
     for h_low, eids in ids_hosts.items():
         if h_low not in exploit_hosts and h_low not in attack_hosts:
             upsert_blast(
@@ -2498,8 +2546,10 @@ def _temporal_factor(t_prev, t_next):
 def _chain_likelihood_label(pct, hops, blocked=""):
     if pct >= 65:
         return "high", f"High ({pct}% · {hops} hop{'s' if hops != 1 else ''})"
-    if pct >= 35:
+    if pct >= 50:
         return "moderate", f"Plausible ({pct}% · {hops} hop{'s' if hops != 1 else ''})"
+    if pct >= 35:
+        return "possible", f"Possible ({pct}% · {hops} hop{'s' if hops != 1 else ''})"
     if pct > 0:
         return "weak", f"Weak ({pct}% · {hops} hop{'s' if hops != 1 else ''})"
     if blocked:
@@ -3039,6 +3089,13 @@ def _compute_compromise_chains(res, model, relations, account_profiles, assessme
                     b["tier"] = "at_risk"
                     b["tier_label"] = _TIER_LABELS["at_risk"]
                     changed_any = True
+            elif b["tier"] == "compromise" and rec["likelihood"] == "possible" and (
+                not direct_ab or nodes.get(t_nid, {}).get("typ") == "domain"
+            ):
+                # Tier must not exceed likelihood: <50% ('Possible') cannot claim Likely Compromise without direct abuse
+                b["tier"] = "at_risk"
+                b["tier_label"] = _TIER_LABELS["at_risk"]
+                changed_any = True
             elif b["tier"] == "at_risk" and not direct_ab and str(rec.get("blocked_reason") or "").startswith("Out of time order"):
                 # Keep blast_radius and chain path consistent when every credential on this target was demoted to log_leak
                 if rec.get("tier") == "log_leak":
@@ -3110,6 +3167,15 @@ def _compute_compromise_chains(res, model, relations, account_profiles, assessme
         if rec is not None and rec.get("tier") != best_t:
             rec["tier"] = best_t
             rec["tier_label"] = _TIER_LABELS.get(best_t, best_t)
+    # Tier must never exceed likelihood on Time-Consistent chains: <50% ('Possible' / 'Weak') stays at most At Risk
+    # unless direct abuse on the target itself is established; pure domain nodes without direct exploit never claim Compromise.
+    direct_by_nid = {t_nid for item, t_nid in (*cred_target_nids, *blast_target_nids) if t_nid and item.get("direct_abuse")}
+    for t_nid, rec in paths_by_target.items():
+        if rec.get("tier") == "compromise" and 0 < int(rec.get("pct") or 0) < 50:
+            if t_nid not in direct_by_nid or nodes.get(t_nid, {}).get("typ") == "domain":
+                rec["tier"] = "at_risk"
+                rec["tier_label"] = _TIER_LABELS["at_risk"]
+                changed_any = True
 
     # Refresh summary counts & sorting whenever any item was promoted or demoted
     if changed_any and assessment:
@@ -4091,7 +4157,8 @@ def snapshot(res, model, title=None, ed=None, log=None):
         t_sub = time.perf_counter()
         plog.emit("Workspace: analyzing Kerberos & Windows authentication...", stage="Incident report: Kerberos & Auth")
         from voyager.analyzers.incident import kerberos as _kerb
-        kerberos_analysis = _kerb.analyze_kerberos(ed, out_eps)
+        cached_ka = res.get("kerberos_analysis") if isinstance(res, dict) else None
+        kerberos_analysis = cached_ka if (isinstance(cached_ka, dict) and cached_ka.get("stats")) else _kerb.analyze_kerberos(ed, out_eps)
         ks = kerberos_analysis.get("stats") or {}
         plog.emit(f"Workspace: Kerberos & Auth done in {plog.elapsed(t_sub)} "
                   f"({ks.get('total_auth_events', 0):,} auth events, {ks.get('kerberos_ticket_events', 0):,} tickets, "
@@ -4211,11 +4278,24 @@ def what_happened_narrative(res, model, snap, ep=None):
     profiles = logons.get("accounts") or []
 
     anchor_obj = chains.get("anchor")
-    anchor = (anchor_obj.get("label") if isinstance(anchor_obj, dict) else anchor_obj) or ""
+    anchor = str((anchor_obj.get("label") if isinstance(anchor_obj, dict) else anchor_obj) or "").strip()
     if not anchor:
         keys = [str(k) for k in ((snap or {}).get("keys") or (model or {}).get("keys") or ()) if k]
         anchor = keys[0] if keys else ""
     anchor_low = anchor.lower()
+
+    def _iter_ep_ents(e):
+        ents = (e or {}).get("ents") or ()
+        if isinstance(ents, dict):
+            for k in ents:
+                if isinstance(k, tuple) and len(k) == 2:
+                    yield k[0], k[1]
+        elif isinstance(ents, list):
+            for x in ents:
+                if isinstance(x, dict):
+                    yield x.get("typ") or "", str(x.get("value") or "").lower()
+                elif isinstance(x, (list, tuple)) and len(x) >= 2:
+                    yield x[0], str(x[1]).lower()
 
     def _matches_anchor(val):
         s = str(val or "").strip().lower()
@@ -4270,24 +4350,28 @@ def what_happened_narrative(res, model, snap, ep=None):
             sentences.append(f"Key entity {anchor} showed {body_a}.")
 
     # (b) Most likely attack chain and whether it links to the key entity or is independent of it
-    groups = (ep or {}).get("groups") or []
+    groups = [g for g in ((ep or {}).get("groups") or ()) if g]
     scen_has_entry = False
     if groups:
         scen = groups[0]
         scen_titles = []
         scen_hosts = set()
+        scen_rules = set()
         for e in scen:
             for st in ep_mod.steps_of(e):
-                ttl = str(st["f"].get("title") or "").strip()
+                ttl = str((st.get("f") or {}).get("title") or "").strip()
+                rl = str((st.get("f") or {}).get("rule") or "").strip()
+                if rl:
+                    scen_rules.add(rl)
                 if ttl and ttl not in scen_titles:
                     scen_titles.append(ttl)
                 for h in (st.get("hosts") or ()):
                     scen_hosts.add(str(h).lower())
-            for (typ, low) in (e.get("ents") or ()):
-                if typ == "host":
+            for (typ, low) in _iter_ep_ents(e):
+                if typ in ("host", "domain"):
                     scen_hosts.add(low)
         first_steps = ep_mod.steps_of(scen[0])
-        scen_has_entry = any(inc.phase_of(x["f"]) in inc.ENTRY for x in first_steps)
+        scen_has_entry = any(inc.phase_of(x["f"]) in inc.ENTRY for x in first_steps if x.get("f"))
         span_refs = f"{scen[0]['n']}–{scen[-1]['n']}" if len(scen) > 1 else scen[0]["n"]
         chain_desc = " -> ".join(scen_titles) if scen_titles else inc.mask(scen[0].get("what") or "linked activity")
         link_clause = ""
@@ -4303,9 +4387,27 @@ def what_happened_narrative(res, model, snap, ep=None):
             if linked_paths:
                 best_p = max(linked_paths, key=lambda p: int(p.get("pct") or 0))
                 link_clause = f", linked forward in time from {anchor} ({best_p.get('likelihood_label') or 'linked'})"
-            elif indep_paths or not any(_matches_anchor(k_e) for e in scen for (_, k_e) in (e.get("ents") or ())):
+            elif indep_paths or not any(_matches_anchor(k_e) for e in scen for (_, k_e) in _iter_ep_ents(e)):
                 link_clause = f", which appears independent of {anchor} (no time-consistent link from {anchor} to those targets)"
         sentences.append(f"The most likely attack chain is {chain_desc} ({span_refs}){link_clause}.")
+
+        # If a high-severity Kerberos finding precedes the chain's opening episode and is not in it, call it out
+        scen_t0 = scen[0].get("t")
+        if scen_t0 is not None:
+            earlier_kerb = [
+                kf for kf in (ka.get("findings") or [])
+                if str(kf.get("severity") or "").lower() == "high"
+                and kf.get("t0") is not None and float(kf["t0"]) < float(scen_t0)
+                and str(kf.get("rule") or "") not in scen_rules
+            ]
+            if earlier_kerb:
+                ek = min(earlier_kerb, key=lambda x: float(x["t0"]))
+                ek_ttl = str(ek.get("title") or ek.get("rule") or "Kerberos activity").strip()
+                ek_ttl_l = ek_ttl[0].lower() + ek_ttl[1:] if ek_ttl else ek_ttl
+                sentences.append(
+                    f"An earlier high-severity Kerberos finding ({ek_ttl_l}, at {inc.when(ek['t0'])}) "
+                    "precedes the chain and is not linked to it."
+                )
 
     # (c) Clear passwords exposed and how, named for a person ("password of <account> (Kn)")
     raw_creds = (model or {}).get("creds") or []
@@ -4324,7 +4426,17 @@ def what_happened_narrative(res, model, snap, ep=None):
         }
         by_chan = {}
         for r, ctype in clear_pws:
-            ch = (r.get("channels") or ["log"])[0]
+            ch_raw = r.get("channels")
+            if isinstance(ch_raw, dict):
+                ch = next(iter(ch_raw), "log")
+            elif isinstance(ch_raw, (list, tuple, set)):
+                ch = next(iter(ch_raw), "log")
+            elif isinstance(ch_raw, str) and ch_raw:
+                ch = ch_raw
+            else:
+                ch = "log"
+            if ch not in chan_label:
+                ch = "log"
             acc = str(r.get("account") or "").strip()
             has_acc = bool(acc and acc.lower() != "not named")
             kind_w = "private key" if ctype == "Private Key" else "password"
@@ -4351,11 +4463,11 @@ def what_happened_narrative(res, model, snap, ep=None):
     elif anchor and sentences and any("independent of " + anchor in s for s in sentences):
         gaps.append(f"how {anchor} was initially accessed")
     steps = (model or {}).get("steps") or []
-    ids_steps = [x for x in steps if x["f"]["rule"] == "ids.alert"]
+    ids_steps = [x for x in steps if (x.get("f") or {}).get("rule") == "ids.alert"]
     found = [x for x in steps if x not in ids_steps]
-    if not any(x["phase"] == "exfil" for x in found):
+    if not any(x.get("phase") == "exfil" for x in found):
         gaps.append("whether any data was taken out")
-    if not any(x["phase"] in ("execution", "persistence") for x in found):
+    if not any(inc.is_command_step(x) for x in found):
         gaps.append("whether any commands ran")
     if gaps:
         if len(gaps) == 1:

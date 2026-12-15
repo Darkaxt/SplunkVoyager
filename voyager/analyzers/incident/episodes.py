@@ -101,9 +101,17 @@ def _shared(a, b, spread):
 
 def _same_pattern(a, b):
     """Two episodes of one rule in one source (whether recurring detections or recurring drift spikes)
-    never link to each other."""
-    return (a["kind"] == b["kind"] and a["source"] == b["source"]
-            and a["obj"]["f"]["rule"] == b["obj"]["f"]["rule"])
+    never link to each other — unless both are change windows containing high-severity detections
+    (e.g. separate security-group-add spikes that share a concrete non-key entity)."""
+    if not (a["kind"] == b["kind"] and a["source"] == b["source"]
+            and a["obj"]["f"]["rule"] == b["obj"]["f"]["rule"]):
+        return False
+    if a["kind"] == "change" and a.get("inside") and b.get("inside"):
+        a_hi = any(s["f"].get("sev") == "high" for s in a["inside"])
+        b_hi = any(s["f"].get("sev") == "high" for s in b["inside"])
+        if a_hi and b_hi:
+            return False
+    return True
 
 
 def steps_of(e):

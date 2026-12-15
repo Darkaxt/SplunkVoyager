@@ -70,14 +70,18 @@ RULE_PHASE = {"web.sqli": "access", "web.traversal": "access", "web.xss": "acces
               "ps.creds": "credentials", "ps.lateral": "execution", "ps.persistence": "persistence",
               "ps.discovery": "follow",
               "ocsf.finding": "access",
-              "auth.guessing": "guessing", "auth.valid": "valid",
+              "auth.guessing": "guessing", "auth.valid": "valid", "auth.external_ip": "access",
+              "kerb.kerberoast": "access", "kerb.asrep_roast": "access", "kerb.delegation": "access",
+              "kerb.ntlmv1_downgrade": "access", "kerb.preauth_burst": "access", "kerb.privileged_sid": "access",
+              "kerb.hash_dump": "access", "kerb.rc4_downgrade": "valid", "kerb.ticketless": "valid",
+              "kerb.explicit_remote": "valid",
               # K3: a network analysis run's payloads by category and stage, and its credentials in URLs
               "net.probing": "probing", "net.access": "access", "net.execution": "execution",
               "net.creds": "credentials"}
 ENTRY = ("probing", "valid", "access", "execution", "persistence")
 # the report's format: raised when a release changes what the report says, so opening an investigation writes its
 # report again once (L6); not the app version, so an unrelated update rewrites nothing
-REPORT_VERSION = 48                       # Release 18.52: Attack-opening scenario ranking, range/count summaries for credential & driver floods
+REPORT_VERSION = 49                       # Release 18.64: Kerberos/external-IP episode linking, non-command Windows events separated, tier/likelihood alignment
 SEV_ORDER = {"high": 0, "medium": 1, "low": 2}
 
 _KEY = re.compile(r"(-----BEGIN [A-Z ]*PRIVATE KEY-{0,5})(.*?)(-----END [A-Z ]*PRIVATE KEY-----|$)", re.S)
@@ -367,6 +371,10 @@ def build(res, seeds):
         if f["rule"].startswith("net."):             # a network step's sites: the host its link can share (K3)
             for h in f.get("hosts") or []:
                 ents.setdefault(("host", h), []).append(f["t0"])
+        if f.get("cat") == "kerberos":               # DC/target FQDNs can link to change-window domain drivers
+            for h in f.get("hosts") or []:
+                if "." in h and h.lower() not in seeds:
+                    ents.setdefault(("domain", h), []).append(f["t0"])
         if f["rule"] == "web.cmd" and payloads and all(w == "run as a process" for _, w in payloads):
             # process records show a command that ran, not one injected through a request (field digest v13)
             f = dict(f, title="Shell command")
@@ -377,7 +385,7 @@ def build(res, seeds):
              "events": sorted(events, key=lambda e: (e[0] is None, e[0] or 0)), "creds": mine}
         # L3: a credential step whose values are none in clear (a hash, a mask, a reference, a key ID, or dropped noise)
         # is not an attack step; verifiable non-clear values stay in "Credentials found" with their verdicts
-        if f["rule"] in ("leak.secret", "net.creds") and (
+        if f["rule"] in ("leak.secret", "leak.token", "net.creds") and (
                 (saw_cred and not mine) or (mine and all(r["verdict"] not in (cr.CLEAR, cr.TOKEN) for r in mine))):
             continue
         for r in mine:
@@ -494,6 +502,25 @@ def _seen(where):
     return "sent" if where.startswith(("in ", "outside the URL")) else "log"
 
 
+_NON_COMMAND_RULES = frozenset({"win.group", "win.account", "win.service", "win.task"})
+_RAW_EVENT_HDR_RE = re.compile(r"\bEventID\s*=\s*.*\b(?:Channel|SystemTime|EventRecordID)\s*=", re.I)
+
+
+def is_command_step(step):
+    """True only for actual command-line, shell, script, or process execution steps — never Windows
+    Security / directory audit events (group add, account change, service install, task create)."""
+    if step.get("phase") not in ("execution", "persistence"):
+        return False
+    rule = (step.get("f") or {}).get("rule") or ""
+    if rule in _NON_COMMAND_RULES:
+        return any(g.get("where") == "run as a process" for g in (step.get("patterns") or ()))
+    return True
+
+
+def _is_raw_event_template(text):
+    return bool(_RAW_EVENT_HDR_RE.search(str(text or "")))
+
+
 def how_commands_were_seen(steps):
     """The commands of these steps by how they were seen (owner: did commands run, or was the account only used for
     remote calls?): run as processes, sent in requests (injected in a parameter or carried in a body: an attempt),
@@ -509,7 +536,11 @@ def how_commands_were_seen(steps):
         if not gs:
             continue
         n, g, more = sum(x["count"] for x in gs), gs[0], len(gs) - 1
-        text = f"\"{g['items'][0][0] if len(g['items']) == 1 else g['pattern']}\"" + \
+        raw_pat = g["items"][0][0] if len(g["items"]) == 1 else g["pattern"]
+        if _is_raw_event_template(raw_pat):
+            parts.append(f"{_plural(n, 'event')} {one if n == 1 else many}")
+            continue
+        text = f"\"{raw_pat}\"" + \
             (f" {g['where']}" if key == "sent" and g["where"] else "")
         parts.append(f"{_plural(n, 'event')} {one if n == 1 else many}"
                      + (f", most common {text} and {_plural(more, 'other pattern')}" if more else f": {text}"))
@@ -874,7 +905,8 @@ def summary(res, model):
     out = [("How it started", how_it_started(ep))]
     ids = [x for x in steps if x["f"]["rule"] == "ids.alert"]          # their own line, whatever their phase
     found = [x for x in steps if x not in ids]
-    cmds = [x for x in found if x["phase"] in ("execution", "persistence")]
+    cmds = [x for x in found if is_command_step(x)]
+    sys_changes = [x for x in found if x["phase"] in ("execution", "persistence") and not is_command_step(x)]
     # Only steps that actually disclosed credential material (not Kerberos/AD credential-access alerts)
     creds = [x for x in found if is_cred_disclosure_step(x)]
     if "creds" in model and not any(r.get("verdict") == "in clear" for r in (model.get("creds") or [])):
@@ -885,6 +917,16 @@ def summary(res, model):
         titles = ", ".join(dict.fromkeys(x["f"]["title"] for x in cmds))
         span = f"at {when(t0)}" if t1 is None or t1 == t0 else f"from {when(t0)} to {when(t1)}"
         out.append(("Commands", f"{titles} {_where(cmds)} {span} ({_nums(cmds)}): {how_commands_were_seen(cmds)}."))
+    if sys_changes:
+        t0, t1 = _span(sys_changes)
+        by_title = {}
+        for x in sys_changes:
+            ttl = x["f"]["title"]
+            cnt = int(x["f"].get("count") or len(x.get("events") or ()) or 1)
+            by_title[ttl] = by_title.get(ttl, 0) + cnt
+        det_summary = ", ".join(f"{ttl} ×{cnt:,}" for ttl, cnt in by_title.items())
+        span = f"at {when(t0)}" if t1 is None or t1 == t0 else f"from {when(t0)} to {when(t1)}"
+        out.append(("System / directory changes", f"{det_summary} {_where(sys_changes)} {span} ({_nums(sys_changes)})."))
     if creds:
         t0, _ = _span(creds)
         text = f"{creds_by_disclosure(creds)}; first at {when(t0)} ({_nums(creds)})"
@@ -1929,9 +1971,19 @@ def prepare(ed, res=None, log=None):
             plog.pulse("Incident report: reading auth events",
                        f"Stage 2/7: {n_ev:,} auth events loaded ({plog.elapsed(t2)})...", done=n_ev)
     lg = [e for e in all_auth if e["kind"] == "logon"]
-    for i, f in enumerate(logons.steps(lg)):
+    seeds = _seed_values(ed)
+    for i, f in enumerate(logons.steps(lg, seeds=seeds)):
         f["id"] = f"l{i + 1}"
         res["findings"].append(f)
+    try:
+        from voyager.analyzers.incident import kerberos as _kerb
+        ka = _kerb.analyze_kerberos(ed)
+        res["kerberos_analysis"] = ka
+        for i, f in enumerate(_kerb.findings_as_steps(ka)):
+            f["id"] = f"k{i + 1}"
+            res["findings"].append(f)
+    except Exception:                                    # noqa: BLE001 - Kerberos enrichment is optional
+        pass
     res["findings"].sort(key=lambda f: (f["t0"] if f["t0"] is not None else float("inf"),
                                         SEV_ORDER.get(f["sev"], 2), f["cat"], f["source"]))
     an = logons.analysis(all_auth)
@@ -1960,7 +2012,6 @@ def prepare(ed, res=None, log=None):
 
     t3 = time.perf_counter()
     plog.emit("Stage 3/7: building attack model & extracting credentials...", stage="Incident report: model & credentials")
-    seeds = _seed_values(ed)
     model = build(res, seeds)
     from voyager import cred_seeds
     model["cred_seeds"] = cred_seeds.credential_values(ed)                   # Y2, Y3

@@ -52,6 +52,8 @@ _CODES = {"Db": "DEBUG", "In": "INFO", "No": "NOTICE", "Wa": "WARNING", "Er": "E
 _PROC_LEVEL = re.compile(rf"^(?P<level>(?i:{_LEVEL})|(?:{'|'.join(_CODES)})\(\d{{1,3}}\))[ \t]+"
                          rf"(?P<component>[\w.-]{{1,80}})\[(?P<thread>\d{{1,10}})\]:?[ \t]+")
 _THREAD_LEVEL = re.compile(rf"^(?P<thread>(?=[\w.$@/-]*[\d_.@/-])[\w.$@/-]{{1,160}})[ \t]+(?P<level>(?i:{_LEVEL}))[ \t]+")
+# Timestamped appliance/syslog header with sequence id + numeric message code before uppercase level.
+_ID_CODE_LEVEL = re.compile(rf"^(?P<thread>\d{{1,16}})[ \t]+\d{{1,8}}[ \t]+(?P<level>{_LEVEL})[ \t]+")
 _DOTTED = re.compile(r"^(?P<component>[A-Za-z_$][\w$]*(?:\.[\w$]+)+)[ \t]+")
 _BRACKET_COMP = re.compile(r"^\[[ \t]*(?P<component>[^\[\]\r\n]{1,160}?)[ \t]*\](?:[ \t]+|$)")
 _BRACE_COMP = re.compile(r"^\{[ \t]*(?P<component>[^}\r\n]{1,160}?)[ \t]*\}(?:[ \t]+-[ \t]+|[ \t]+|$)")
@@ -65,7 +67,7 @@ _LETTER = re.compile(rf"^[DIWEFAU], \[(?P<time>{_TIME})[ \t]+#(?P<thread>\d{{1,1
                      rf"(?P<level>{_LEVEL})[ \t]+--[ \t]+(?P<component>[^:\r\n]{{0,80}}):[ \t]*")
 _READERS = (_PYTHON, _BRACKET_ONLY, _LEVEL_FIRST, _LEVEL_COLON_ID, _PYTHON_TIMED, _COMPONENT_FIRST, _PROC_LEVEL,
             _BRACKET_TIME, _LETTER)
-_STAMPED = _READERS + (_LOWER_LEVEL, _LOWER_LEVEL_STRUCT, _JUL_FIRST, _PIPES, _THREAD_LEVEL)
+_STAMPED = _READERS + (_LOWER_LEVEL, _LOWER_LEVEL_STRUCT, _JUL_FIRST, _PIPES, _ID_CODE_LEVEL, _THREAD_LEVEL)
 _CONTEXT = re.compile(r"^\[(?P<thread>[^\[\]\r\n]{0,200})\][ \t]+")
 _QUEUE = re.compile(r"^\[\[(?P<thread>[^\]\r\n]{1,300})\]\][ \t]+")
 # An application server's [[STATE] thread name]: the thread is the name after its state.
@@ -82,7 +84,7 @@ _DETAIL = re.compile(
     r"[ \t]*[=:][ \t]*(?:\"([^\"\r\n]+)\"|'([^'\r\n]+)'|([^\s,;<>\[\]\"']+))", re.I
 )
 _USER_UID = re.compile(r'\b(?:user[ \t]+)?uid[ \t]+"([^"\r\n]+)"', re.I)
-_IP_ADDR_PHRASE = re.compile(r'\bIP[ \t]+address[ \t]+["\']?([0-9a-fA-F:.]{3,45})["\']?', re.I)
+_IP_ADDR_PHRASE = re.compile(r'\bIP[ \t]+address(?:[ \t]*=[ \t]*|[ \t]+)["\']?([0-9a-fA-F:.]{3,45})["\']?', re.I)
 _URL = re.compile(r"https?://[^\s<>\"'\]\)]+", re.I)
 # A tracing service's tab-separated rows: time, process (id), thread, area, category, event id, level, message,
 # correlation id; its levels are named words, read by position only.
@@ -244,7 +246,7 @@ class App(Family):
         '(?i)\\w*(?:event|operation|action|category)(?:_?type|_?name)?\\"\\s*:\\s*\\"[A-Za-z][\\w.-]*\\".*\\"\\w*(?:client|remote|source|src)\\w*\\"\\s*:\\s*\\"[0-9a-f:]',
         '(?i)\\"\\w*(?:client|remote|source|src)\\w*\\"\\s*:\\s*\\"[0-9a-f:].*\\w*(?:event|operation|action|category)(?:_?type|_?name)?\\"\\s*:\\s*\\"[A-Za-z]',
     )
-    version = 12                # 11: colon-ms/2-digit/named TZ & host-before-time; 12: PSR-3/Monolog JSON & top-level level precedence
+    version = 13                # 12: PSR-3/Monolog JSON & top-level level precedence; 13: BSD-wrapped & id+code+level syslog headers
     fields = ("time", "level", "thread", "component", "message", "user", "client_ip", "url", "session", "error",
               "action", "object")
     aliases = {
@@ -375,6 +377,9 @@ class App(Family):
             src.pop("level", None)
             return f, src, unmapped
         f["level"] = level
+        for ck in ("user", "client_ip", "session"):
+            if ck in f and f[ck].endswith((",", ";")):
+                f[ck] = f[ck].rstrip(",;")
         message = f.get("message", "")
         for m in _DETAIL.finditer(message):
             canon = "user" if m["user"] else "client_ip" if m["client_ip"] else "session"

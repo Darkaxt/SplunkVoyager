@@ -20,7 +20,7 @@ from voyager import families
 from voyager.sources.anonymise import ValueSet, _checked_names, _found, key_ok
 from voyager.sources.shape import KEEP_CLOSE, KEEP_OPEN, keywords, normalize, pieces, segments, token
 
-VERSION = 34                                      # Release 18.55: Plain-language What happened narrative, merged attributed Kerberos findings, deduplicated Blast Radius, full target lists
+VERSION = 35                                      # Release 18.64: Unified SEED_n bare-account placeholders, visible narrative diagnostics, folded passive hygiene chain rows, Kerberos/external-IP linking
 
 # Fixed OS, protocol and report-template words that must never be replaced as a host/entity placeholder.
 _TEMPLATE_WORDS = frozenset({
@@ -147,8 +147,9 @@ class _Masker:
     """Sample events as templates: the case's values as placeholders where they stood, the rest masked as in the
     shape reports (K3), keys shown only when they are generic field words (K2)."""
 
-    def __init__(self, seed_of: dict, banned, names: set):
+    def __init__(self, seed_of: dict, banned, names: set, seed_bare: dict = None):
         self.seed_of = seed_of                    # lowercased value or variant -> SEED_N
+        self.seed_bare = seed_bare or {}          # unambiguous bare account name -> SEED_N
         self.ent = {}                             # "typ:low" -> TYPE_N, numbered as first shown
         self.n = Counter()
         self.banned = banned
@@ -158,6 +159,10 @@ class _Masker:
     def placeholder(self, typ, low):
         if low in self.seed_of:
             return self.seed_of[low]
+        if typ in ("account", "email"):
+            bare = str(low or "").rsplit("\\", 1)[-1].split("@", 1)[0]
+            if bare and bare in self.seed_bare:
+                return self.seed_bare[bare]
         k = f"{typ}:{low}"
         if k not in self.ent:
             self.n[typ] += 1
@@ -262,13 +267,21 @@ def build(ed, pseudonym, inv_ps: str):
     con = rd.con
     values = ValueSet()
     try:
-        seed_of, seed_key = {}, {}
+        seed_of, seed_key, bare_cands = {}, {}, defaultdict(set)
         for i, sd in enumerate(seeds, 1):
             ph = f"SEED_{i}"
-            seed_key[pg.ent_key_for_seed(sd["value"])] = ph
+            ek = pg.ent_key_for_seed(sd["value"])
+            seed_key[ek] = ph
+            s_typ = ek.split(":", 1)[0]
             for _, var in pg.variants(sd["value"]):
-                seed_of.setdefault(var.lower(), ph)
+                vl = var.lower()
+                seed_of.setdefault(vl, ph)
                 values.add(var)
+                if s_typ not in ("ip", "url", "domain") and sd.get("kind") != "credential":
+                    b = vl.rsplit("\\", 1)[-1].split("@", 1)[0]
+                    if len(b) >= 2 and not b.isdigit():
+                        bare_cands[b].add(ph)
+        seed_bare = {b: next(iter(phs)) for b, phs in bare_cands.items() if len(phs) == 1}
         for (v,) in con.execute("SELECT DISTINCT val FROM ent"):
             values.add(v)
         names, hosts = set(), set()
@@ -300,7 +313,7 @@ def build(ed, pseudonym, inv_ps: str):
         for idx, st in set(stage1) | set(src_runs):
             names.update(x for x in (idx, st) if x)
         names |= hosts
-        masker = _Masker(seed_of, _Banned(values, names), names)
+        masker = _Masker(seed_of, _Banned(values, names), names, seed_bare=seed_bare)
 
         res = None
         try:
@@ -633,9 +646,8 @@ def _workspace_triage(ed, res, model, secrets, snap=None, base=None, seed_keys=N
 
     paths = chains.get("paths") or []
     if paths:
-        lines += ["", "##### Time-Consistent Compromise Chains", "",
-                  "| Target | Tier | Likelihood | Trail |",
-                  "| --- | --- | --- | --- |"]
+        claim_rows = []
+        folded_hygiene = 0
         for p in paths:
             tgt = _track_ent(p.get("target") or "", p.get("target_kind") or p.get("target_type") or "")
             hops = p.get("hops") or []
@@ -648,6 +660,7 @@ def _workspace_triage(ed, res, model, secrets, snap=None, base=None, seed_keys=N
                 if to:
                     trail_parts.append(to)
             raw_blocked = str(p.get("blocked_reason") or p.get("blocked") or "").strip()
+            lk_raw = str(p.get("likelihood") or "").strip().lower()
             lk_lbl = str(p.get("likelihood_label") or p.get("label") or p.get("likelihood") or "-").strip()
             if lk_lbl.lower().startswith("out of time order"):
                 lk_lbl = "Out of time order"
@@ -655,6 +668,15 @@ def _workspace_triage(ed, res, model, secrets, snap=None, base=None, seed_keys=N
                 lk_lbl = "Unlinked"
             elif lk_lbl.lower().startswith("independent abuse"):
                 lk_lbl = "Independent abuse"
+            tier_val = str(p.get("tier") or "").strip().lower()
+            tier_lbl = str(p.get("tier_label") or p.get("tier") or "-").strip()
+            is_passive_hygiene = (
+                (tier_val == "log_leak" or tier_lbl.lower().startswith("log leak"))
+                and (lk_raw in ("unlinked", "weak") or lk_lbl.lower() in ("out of time order", "unlinked"))
+            )
+            if is_passive_hygiene:
+                folded_hygiene += 1
+                continue
             if trail_parts:
                 trail = " -> ".join(trail_parts)
             elif raw_blocked:
@@ -669,10 +691,17 @@ def _workspace_triage(ed, res, model, secrets, snap=None, base=None, seed_keys=N
                     trail = raw_blocked
             else:
                 trail = "-"
-            lines.append(
-                f"| {tgt or '-'} | {p.get('tier_label') or p.get('tier') or '-'} | "
-                f"{lk_lbl} | {trail} |"
-            )
+            claim_rows.append(f"| {tgt or '-'} | {tier_lbl} | {lk_lbl} | {trail} |")
+        if claim_rows or folded_hygiene:
+            lines += ["", "##### Time-Consistent Compromise Chains", ""]
+            if claim_rows:
+                lines += ["| Target | Tier | Likelihood | Trail |",
+                          "| --- | --- | --- | --- |"] + claim_rows
+            if folded_hygiene:
+                lines.append(
+                    f"\n- **Folded passive hygiene rows**: {folded_hygiene} passive log-leak target(s) "
+                    "ended before the key entity or were unlinked (not shown as compromise claims)."
+                )
 
     chain_targets = {str(p.get("target") or "").strip().lower() for p in paths if p.get("target")}
     step_titles_low = {str(s["f"].get("title") or "").strip().lower() for s in (model.get("steps") or []) if s.get("f")}
@@ -919,10 +948,12 @@ def _incident(ed, res, masker, src_name, base, con):
     except Exception:                                    # noqa: BLE001 - the digest goes on without the report
         return ["", "### Incident report", "", "(the report could not be written for this investigation)"]
     from voyager.analyzers.incident import workspace as ws_mod
+    snap_err = ""
     try:
         snap = ws_mod.snapshot(res, model, ed=ed)
-    except Exception:                                    # noqa: BLE001 - digest proceeds without workspace snapshot
+    except Exception as exc:                             # noqa: BLE001 - report class + function only, never message/values
         snap = None
+        snap_err = f"(summary paragraph unavailable: {type(exc).__name__} in snapshot)"
     ws_lines, ws_hosts, ws_accounts, ws_extra = _workspace_triage(
         ed, res, model, secrets, snap=snap, base=base, seed_keys=model.get("keys") or ()
     )
@@ -930,8 +961,10 @@ def _incident(ed, res, masker, src_name, base, con):
     if snap is not None:
         try:
             narrative = ws_mod.what_happened_narrative(res, model, snap, model.get("episodes"))
-        except Exception:                                # noqa: BLE001 - narrative is optional
-            narrative = ""
+        except Exception as exc:                         # noqa: BLE001 - report class + function only, never message/values
+            narrative = f"(summary paragraph unavailable: {type(exc).__name__} in what_happened_narrative)"
+    elif snap_err:
+        narrative = snap_err
     labels = {}
     for f in res["findings"]:
         labels[f["source"]] = src_name((f["idx"], f["st"])).replace(" | ", " (") + ")"

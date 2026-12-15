@@ -349,6 +349,33 @@ class AppTest(unittest.TestCase):
                           "tier": "prod", "os_major": 9, "up": "yes"})
         self.assertFalse(app.recognised(self.parse(inv)))
 
+    def test_bsd_syslog_wrapped_id_code_level_kv_events(self):
+        app = families.get("app")
+        line1 = (
+            "Dec 15 10:20:30 nac01.example.test NAC_Auth 0000123456 1 0 "
+            "2026-12-15 10:20:30.123 +01:00 0000123456 5200 NOTICE "
+            "Auth-Passed: Access granted, Protocol=RADIUS, User-Name=alice@example.test, "
+            "Device IP Address=198.51.100.14, DestinationIPAddress=192.0.2.5, DestinationPort=1812"
+        )
+        line2 = (
+            "Dec 15 10:21:05 nac01.example.test NAC_Auth 0000123457 1 0 "
+            "2026-12-15 10:21:05.456 +00:00 1700000001 5400 WARNING "
+            "Auth-Failed: Access denied, Protocol=RADIUS, User-Name=bob@example.test, "
+            "Device IP Address=203.0.113.22, Status=Failed"
+        )
+        for raw, lvl, comp, usr, ip in (
+            (line1, "NOTICE", "Auth-Passed", "alice@example.test", "198.51.100.14"),
+            (line2, "WARNING", "Auth-Failed", "bob@example.test", "203.0.113.22"),
+        ):
+            with self.subTest(component=comp):
+                got = self.parse(raw)
+                self.assertTrue(app.recognised(got), got)
+                self.assertEqual(got["level"], lvl)
+                self.assertEqual(got["component"], comp)
+                self.assertEqual(got["user"], usr)
+                self.assertEqual(got["client_ip"], ip)
+                self.assertEqual(families.recognises({"_raw": raw}), "app")
+
     def test_level_must_be_valid_and_in_header(self):
         for raw in ('{"level":2,"message":"Some record"}', 'level=INFO',
                     '2026-12-09 10:00:00 words about ERROR here', '2026-12-09 10:00:00 job ERROR here', '2026-12-09 10:00:00 error opening file', '2026-12-09 10:00:00 note: INFO is a word'):

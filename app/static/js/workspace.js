@@ -3843,6 +3843,7 @@
     if (lk === "independent") return { cls: "b-medium", text: "⚡ " + (label || "Independent abuse") };
     if (lk === "high") return { cls: "b-high", text: "⛓ " + (label || "High") };
     if (lk === "moderate") return { cls: "b-medium", text: "⛓ " + (label || "Plausible") };
+    if (lk === "possible") return { cls: "b-low", text: "⛓ " + (label || "Possible") };
     if (lk === "weak") return { cls: "b-low", text: "⛓ " + (label || "Weak") };
     return { cls: "b-low", text: label || "Unlinked" };
   }

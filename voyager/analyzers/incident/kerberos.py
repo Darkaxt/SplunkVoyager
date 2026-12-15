@@ -599,3 +599,45 @@ def analyze_kerberos(ed=None, out_eps=None, *, raw_events=None, max_events=25000
             "ok": c["ok"], "fail": c["fail"], "kerberos": c["kerberos"], "ntlm": c["ntlm"],
             "elevated": c["elevated"]} for code, c in types.items()), key=lambda x: -(x["ok"] + x["fail"])),
         "account_summary": account_rows}
+
+
+def findings_as_steps(ka):
+    """Convert timed Kerberos findings into standard incident finding dicts so they join episode linking
+    by source + entity + time (accounts, source IPs, DC/target hosts)."""
+    out = []
+    for kf in (ka or {}).get("findings") or ():
+        t0 = kf.get("t0")
+        if t0 is None:
+            continue
+        t1 = kf.get("t1") if kf.get("t1") is not None else t0
+        ev_rows = kf.get("evidence") or []
+        raw_src = next((str(e.get("source") or "").strip() for e in ev_rows if e.get("source")), "")
+        if " · " in raw_src:
+            idx, _, st = raw_src.partition(" · ")
+            source = raw_src
+        else:
+            idx, st = "", raw_src
+            source = raw_src or "kerberos · auth"
+        hosts = [str(h).strip() for h in (kf.get("hosts") or ()) if str(h).strip()]
+        out.append({
+            "cat": "kerberos",
+            "sev": str(kf.get("severity") or "medium").lower(),
+            "rule": str(kf.get("rule") or "kerb.finding"),
+            "title": str(kf.get("title") or "Kerberos finding"),
+            "criterion": str(kf.get("summary") or kf.get("title") or ""),
+            "idx": idx,
+            "st": st,
+            "source": source,
+            "value": "",
+            "t0": float(t0),
+            "t1": float(t1),
+            "count": int(kf.get("count") or 1),
+            "detail": str(kf.get("summary") or ""),
+            "hits": [],
+            "accounts": [str(a).strip() for a in (kf.get("accounts") or ()) if str(a).strip()],
+            "addresses": [str(ip).strip() for ip in (kf.get("src_ips") or ()) if str(ip).strip()],
+            "hosts": hosts,
+            "related": [],
+            "detections": [],
+        })
+    return sorted(out, key=lambda f: (f["t0"], f["rule"]))
