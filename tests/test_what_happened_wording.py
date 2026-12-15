@@ -19,12 +19,21 @@ def large_response():
                   "source": "web · access", "t0": T + 7200, "t1": T + 7200}, "hosts": ["web-02.example"], "hits": set()}
 
 
-def narrative(verdict="unknown", lead=None, eps=None):
+INDEP = [{"target": "web-02.example", "likelihood": "independent"}]
+
+
+def detection(n, t, sev="high"):
+    return {"n": n, "t": t, "t1": t + 60, "kind": "detection", "source": "web · access", "what": "SQL injection",
+            "ents": {}, "inside": [], "sev": sev,
+            "obj": {"f": {"title": "SQL injection request", "rule": "web.sqli", "sev": sev, "source": "web · access",
+                          "t0": t, "t1": t}, "hosts": ["web-02.example"], "hits": set()}}
+
+
+def narrative(verdict="unknown", lead=None, eps=None, paths=INDEP):
     eps = eps or [change("E10", T, "timeline.new", KEY),
                   change("E50", T + 7200, "timeline.volume", "", inside=[large_response()])]
     ep = {"groups": [eps], "start": eps[0], "all": eps, "unlinked": [], "baseline": []}
-    snap = {"keys": [KEY], "assessment": {"chains": {"anchor": KEY, "paths": [
-        {"target": "web-02.example", "likelihood": "independent"}]}}}
+    snap = {"keys": [KEY], "assessment": {"chains": {"anchor": KEY, "paths": list(paths)}}}
     res = {"behaviour": {"verdict": verdict, "lead": lead or {}}}
     return workspace.what_happened_narrative(res, {"steps": [], "creds": []}, snap, ep)
 
@@ -46,9 +55,26 @@ class WhatHappenedWordingTest(unittest.TestCase):
                change("E50", T + 7200, "timeline.volume", "", inside=[large_response()])]
         self.assertIn(f"independent of {KEY}", narrative(eps=eps))
 
-    def test_an_established_compromise_is_called_an_attack_chain(self):
-        txt = narrative(verdict="lead", lead={"kind": "compromise"})
+    def test_a_compromise_lead_supported_by_this_activity_is_called_an_attack_chain(self):
+        txt = narrative(verdict="lead", lead={"kind": "compromise", "supporting_eps": ["E10", "E50"]})
         self.assertIn("The most likely attack chain is", txt)
+
+    def test_a_compromise_lead_resting_on_other_episodes_does_not_make_this_an_attack(self):
+        txt = narrative(verdict="lead", lead={"kind": "compromise", "supporting_eps": ["E90"]})
+        self.assertNotIn("attack chain", txt)
+        self.assertIn("linked activity", txt)
+
+    def test_a_high_severity_request_of_unknown_outcome_is_not_an_established_attack(self):
+        eps = [detection("E10", T), change("E50", T + 7200, "timeline.volume", "", inside=[large_response()])]
+        txt = narrative(eps=eps)
+        self.assertNotIn("attack chain", txt)
+
+    def test_without_a_known_link_the_key_entity_is_not_called_independent(self):
+        eps = [change("E10", T, "timeline.new", "bob.example"),
+               change("E50", T + 7200, "timeline.volume", "", inside=[large_response()])]
+        txt = narrative(eps=eps, paths=())
+        self.assertNotIn("independent", txt)
+        self.assertIn(f"no link to {KEY} is established", txt)
 
 
 if __name__ == "__main__":

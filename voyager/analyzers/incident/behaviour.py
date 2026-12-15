@@ -2486,6 +2486,7 @@ def build_behaviour_and_hypotheses(
             "confidence": lead["confidence"], "confidence_reason": lead["confidence_reason"],
             "observed_effects": lead["observed_effects"], "independent_sources": lead["independent_sources"],
             "supporting_facts": list(lead.get("supporting_facts") or ()),
+            "supporting_eps": list(lead.get("supporting_eps") or ()),
         } if lead else None,
         "lead_line": lead_line,
         "status_line": status_line,

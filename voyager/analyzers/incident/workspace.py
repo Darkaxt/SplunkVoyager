@@ -4396,6 +4396,8 @@ def what_happened_narrative(res, model, snap, ep=None):
     # a high-severity detection in it), and whether the key entity takes part in it, links to it or is independent
     groups = [g for g in ((ep or {}).get("groups") or ()) if g]
     scen_has_entry = False
+    anchor_unlinked = False
+    chain_word = "the chain"
     if groups:
         scen = groups[0]
         scen_titles = []
@@ -4418,8 +4420,12 @@ def what_happened_narrative(res, model, snap, ep=None):
         span_refs = f"{scen[0]['n']}–{scen[-1]['n']}" if len(scen) > 1 else scen[0]["n"]
         chain_desc = " -> ".join(scen_titles) if scen_titles else inc.mask(scen[0].get("what") or "linked activity")
         beh = (res or {}).get("behaviour") or {}
-        established = (beh.get("verdict") == "lead" and (beh.get("lead") or {}).get("kind") == "compromise") or any(
-            e.get("kind") == "detection" and str(e.get("sev") or "").lower() in ("high", "critical") for e in scen)
+        # established only by evidence of THIS activity: a compromise lead whose supporting episodes are in it, or an
+        # entry verified here by an observed effect; a lead resting elsewhere or severity alone does not promote it
+        lead_b = beh.get("lead") or {}
+        established = scen_has_entry or (
+            beh.get("verdict") == "lead" and lead_b.get("kind") == "compromise"
+            and bool({str(x) for x in (lead_b.get("supporting_eps") or ())} & {str(e.get("n")) for e in scen}))
         takes_part = any(_matches_anchor(k_e) for e in scen for (_, k_e) in _iter_ep_ents(e)) or any(
             _matches_anchor(v) for e in scen if e.get("kind") == "change"
             for v in ep_mod._split_vals((((e.get("obj") or {}).get("f") or {}).get("value"))))
@@ -4429,14 +4435,23 @@ def what_happened_narrative(res, model, snap, ep=None):
                 p for p in (chains.get("paths") or [])
                 if str(p.get("target") or "").lower() in scen_hosts and p.get("likelihood") in ("high", "moderate")
             ]
+            indep_paths = [
+                p for p in (chains.get("paths") or [])
+                if str(p.get("target") or "").lower() in scen_hosts and p.get("likelihood") in ("independent", "unlinked")
+            ]
             if linked_paths:
                 best_p = max(linked_paths, key=lambda p: int(p.get("pct") or 0))
                 link_clause = f", linked forward in time from {anchor} ({best_p.get('likelihood_label') or 'linked'})"
             elif takes_part:
                 link_clause = f", in which {anchor} itself takes part"
-            else:
+            elif indep_paths:
+                anchor_unlinked = True
                 link_clause = f", which appears independent of {anchor} (no time-consistent link from {anchor} to those targets)"
+            else:
+                anchor_unlinked = True
+                link_clause = f"; no link to {anchor} is established"
         lead_w = "The most likely attack chain is" if established else "The most closely linked activity is"
+        chain_word = "the chain" if established else "this activity"
         sentences.append(f"{lead_w} {chain_desc} ({span_refs}){link_clause}.")
 
         # If a high-severity Kerberos finding precedes the chain's opening episode and is not in it, call it out
@@ -4454,7 +4469,7 @@ def what_happened_narrative(res, model, snap, ep=None):
                 ek_ttl_l = ek_ttl[0].lower() + ek_ttl[1:] if ek_ttl else ek_ttl
                 sentences.append(
                     f"An earlier high-severity Kerberos finding ({ek_ttl_l}, at {inc.when(ek['t0'])}) "
-                    "precedes the chain and is not linked to it."
+                    f"precedes {chain_word} and is not linked to it."
                 )
 
     # (c) Clear passwords exposed and how, named for a person ("password of <account> (Kn)")
@@ -4520,7 +4535,7 @@ def what_happened_narrative(res, model, snap, ep=None):
     gaps = []
     if not scen_has_entry:
         gaps.append("initial access")
-    elif anchor and sentences and any("independent of " + anchor in s for s in sentences):
+    elif anchor and anchor_unlinked:
         gaps.append(f"how {anchor} was initially accessed")
     steps = (model or {}).get("steps") or []
     ids_steps = [x for x in steps if (x.get("f") or {}).get("rule") == "ids.alert"]
