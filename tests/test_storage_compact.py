@@ -636,11 +636,12 @@ class StorageCompactTest(unittest.TestCase):
     def test_report_and_credentials_table_byte_identical_before_and_after_compaction(self):
         """End-to-end losslessness proof: full incident_report.html, incident_report.md, and
         Credentials found table are byte-identical before and after compaction on a realistic
-        synthetic investigation (and auto_compact stays False by default)."""
+        synthetic investigation, with the safety copy removed after the real report check (auto_compact is on by
+        default, the owner's choice)."""
         from voyager import voyager_settings
         from voyager.analyzers.incident import Incident
 
-        self.assertFalse(voyager_settings.DEFAULTS.get("auto_compact"), "auto_compact must default to False")
+        self.assertTrue(voyager_settings.DEFAULTS.get("auto_compact"), "auto_compact defaults to on (owner's choice)")
 
         inv = self.root / "case-e2e"
         ed = inv / "entities"
@@ -748,6 +749,8 @@ class StorageCompactTest(unittest.TestCase):
         self.assertGreater(comp["mapper"]["auth_raw_stripped"], 25)
         self.assertTrue(comp["mapper"]["vacuumed"])
         self.assertFalse(comp["mapper"]["aborted"])
+        self.assertTrue(comp["mapper"]["backup_removed"])
+        self.assertFalse((ed / "mapper.backup.db").exists())
 
         Incident().analyze(None, ed, opts)
         html_after = (ed / "incident_report.html").read_bytes()

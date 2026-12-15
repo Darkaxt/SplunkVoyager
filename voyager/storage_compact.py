@@ -1548,9 +1548,10 @@ def _verify_protected_proof(con: sqlite3.Connection, tables: set[str], proof: di
     return True, ""
 
 
-def _report_parity_digest(ed: Path) -> tuple[str, list] | None:
+def _report_parity_digest(ed: Path, errors: list | None = None) -> tuple[str, list] | None:
     """Compute a deterministic digest of the incident report markdown and Credentials found rows
-    so backup deletion verifies end-to-end report + credential parity (returns None if uncertain)."""
+    so backup deletion verifies end-to-end report + credential parity (returns None if uncertain,
+    appending the error's type name to `errors`)."""
     try:
         from voyager.analyzers import incident
         res, model, _, _ = incident.prepare(ed)
@@ -1561,7 +1562,9 @@ def _report_parity_digest(ed: Path) -> tuple[str, list] | None:
             for r in (model.get("creds") or ())
         ]
         return md_sha, creds_sig
-    except Exception:
+    except Exception as exc:  # any failure only means "could not be checked"; the caller keeps data safe
+        if errors is not None:
+            errors.append(type(exc).__name__)
         return None
 
 
@@ -1759,7 +1762,20 @@ def _compact_mapper_db_locked(
                                 aborted = True
                                 failed = True
                         if not aborted:
-                            parity_before = _report_parity_digest(ed)
+                            parity_errs: list = []
+                            parity_before = _report_parity_digest(ed, parity_errs)
+                            if parity_before is None:
+                                # Nothing pruned yet: undo, drop the identical copy this call made, keep no recovery state.
+                                con.execute("ROLLBACK")
+                                if made_backup:
+                                    backup_path.unlink(missing_ok=True)
+                                    made_backup = False
+                                reason = ("report could not be checked before pruning"
+                                          f" ({', '.join(parity_errs) or 'no report'}); nothing was changed")
+                                aborted = True
+                                failed = True
+                                log(f"Skipping mapper.db pruning: {reason}")
+                        if not aborted:
                             inv_before = _invariant_counts(con, tables)
                             proof_before = _protected_proof_snapshot(con, tables, anom_hours, anom_windows)
                             kind_ex_dropped = _compact_kind_ex(con, tables, anom_hours, anom_windows)
@@ -1815,7 +1831,8 @@ def _compact_mapper_db_locked(
                     _verify_protected_proof(con, tables, proof_before)
                     if proof_before is not None else (False, "missing proof snapshot")
                 )
-                parity_after = _report_parity_digest(ed) if (qc_ok and post_proof_ok and not aborted) else None
+                after_errs: list = []
+                parity_after = _report_parity_digest(ed, after_errs) if (qc_ok and post_proof_ok and not aborted) else None
                 parity_ok = bool(parity_before is not None and parity_after is not None and parity_after == parity_before)
                 if made_backup and qc_ok and post_proof_ok and parity_ok and not aborted:
                     # Strictly only the call that created backup_path may remove it.
@@ -1833,7 +1850,11 @@ def _compact_mapper_db_locked(
                         if not post_proof_ok:
                             fail_parts.append(f"protected proof parity failed ({post_proof_err})")
                         if not parity_ok:
-                            fail_parts.append("report/credentials parity mismatch or uncertain")
+                            if parity_after is None:
+                                fail_parts.append("report could not be checked after compaction"
+                                                  f" ({', '.join(after_errs) or 'not run'})")
+                            else:
+                                fail_parts.append("report/credentials parity mismatch")
                         if reason and reason not in fail_parts:
                             fail_parts.append(reason)
                         reason = "; ".join(fail_parts) or "post-compaction verification failed"
@@ -1874,6 +1895,43 @@ def _compact_mapper_db_locked(
         "recovery_pending": backup_path.is_file(),
         "reason": reason,
     }
+
+
+def resolve_recovery(inv_dir, action: str) -> dict:
+    """Owner-initiated way out of a kept recovery copy (`entities/mapper.backup.db`):
+    - "keep": keep the compacted mapper.db and delete the copy (and its reason file);
+    - "restore": copy the backup back into mapper.db in place with SQLite's backup API (never a file swap),
+      check it, then delete the copy. Rows added since the compaction are lost.
+    Runs under the per-investigation lock; raises RuntimeError when compaction holds it, ValueError for an
+    unknown action or when no copy is kept."""
+    if action not in ("keep", "restore"):
+        raise ValueError("action must be keep or restore")
+    inv = Path(inv_dir)
+    ed = inv / "entities"
+    db_path = ed / "mapper.db"
+    backup_path = ed / "mapper.backup.db"
+    lock = _InvCompactLock(_lock_path_for(inv))
+    if not lock.acquire():
+        raise RuntimeError("Compaction is running on this investigation; try again when it finishes.")
+    try:
+        if not backup_path.is_file():
+            raise ValueError("No recovery copy is kept for this investigation.")
+        if action == "restore":
+            src = sqlite3.connect(f"file:{backup_path.as_posix()}?mode=ro", uri=True, timeout=BUSY_TIMEOUT_S)
+            dst = sqlite3.connect(str(db_path), timeout=BUSY_TIMEOUT_S)
+            try:
+                src.backup(dst)
+                chk = dst.execute("PRAGMA quick_check").fetchone()
+                if not chk or str(chk[0]).lower() != "ok":
+                    raise RuntimeError("The restored database failed its check; the recovery copy was kept.")
+            finally:
+                dst.close()
+                src.close()
+        backup_path.unlink()
+        (ed / "mapper.backup.reason.txt").unlink(missing_ok=True)
+        return {"action": action, "bytes": _dir_size(db_path) if db_path.is_file() else 0}
+    finally:
+        lock.release()
 
 
 def compact_investigation(inv_dir, *, busy_runs=None, pre_swap_check=None, swap_lock=None, log=None) -> dict:

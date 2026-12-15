@@ -245,6 +245,7 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
       try {
         const s = await api('/api/settings', {instances: insts, max_jobs: $('#s-max').value, voyager_url: $('#s-vurl').value,
           keep_awake: $('#s-awake') ? $('#s-awake').checked : true,
+          auto_compact: $('#s-compact') ? $('#s-compact').checked : true,
           default_instance: di >= 0 ? (insts[di].name.trim() || '') : ''});
         // names are filled in from the URL when left empty: pick the default again by position
         if (di >= 0 && !insts[di].name.trim() && s.instances[di])
@@ -301,7 +302,25 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
         const s = await api(`${base}/storage`);
         const rec = Number(s.reclaimable_bytes_est || 0);
         if (s.recovery_pending) {
-          box.textContent = ` · Storage: ${fmtBytes(s.total_bytes)} — Compaction blocked: ${s.recovery_reason || 'recovery copy pending owner review'}`;
+          box.textContent = ` · Storage: ${fmtBytes(s.total_bytes)} — Compaction kept a safety copy: ${s.recovery_reason || 'recovery copy pending owner review'} `;
+          const rb = document.createElement('button');
+          rb.textContent = 'Resolve…';
+          rb.disabled = !!s.busy;
+          rb.onclick = async () => {
+            const r = await vConfirm({title: 'Resolve the kept safety copy?', label: 'Apply', lines: [
+              `Reason it was kept: ${s.recovery_reason || 'not recorded'}.`,
+              'Compaction stays blocked on this investigation until you choose.'],
+              choice: {key: 'action', default: 'keep', options: [
+                {value: 'keep', label: 'Keep the compacted database, delete the copy',
+                 detail: 'Frees the space the copy uses. Events and raw proof were checked before and after pruning.'},
+                {value: 'restore', label: 'Restore the copy, then delete it',
+                 detail: 'Puts the database back as it was before compaction. Anything pulled since then is lost.'}]}});
+            if (!r) return;
+            rb.disabled = true;
+            try { await api(`${base}/compact/recovery`, {action: r.action}); loadStorage(); }
+            catch (e) { notice(e.message); rb.disabled = false; }
+          };
+          box.appendChild(rb);
         } else {
           box.textContent = s.needs_compaction && rec >= 1048576
             ? ` · Storage: ${fmtBytes(s.total_bytes)} (~${fmtBytes(rec)} reclaimable)`

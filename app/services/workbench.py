@@ -2382,9 +2382,7 @@ def start_selective_parser_refresh(slug, values):
 
 def start_compact(slug):
     """Start a background job to convert legacy runs and compact mapper.db for one investigation."""
-    from voyager import storage_compact, voyager_settings
-    if not voyager_settings.load().get("auto_compact"):
-        raise RuntimeError("Storage compaction is switched off until it is fixed: it could lose stored evidence.")
+    from voyager import storage_compact
     d = inv_dir(slug)
     rec_pending, rec_reason = storage_compact._recovery_status(d / "entities")
     if rec_pending:
@@ -2398,6 +2396,19 @@ def start_compact(slug):
                    meta={"compact": True})
     _spawn(d / "jobs" / jid)
     return jid
+
+
+def resolve_compact_recovery(slug, action):
+    """Owner's way out of a kept recovery copy: "keep" the compacted database (delete the copy) or "restore" the
+    copy in place. Refused while jobs or compaction run on the investigation."""
+    from voyager import storage_compact
+    d = inv_dir(slug)
+    if _inv_busy(d) or _COMPACT_LOCK.locked() or storage_compact.is_compaction_locked_in_process(d):
+        raise RuntimeError("Wait until active jobs and compaction finish.")
+    return storage_compact.resolve_recovery(d, action)
+
+
+_IDLE_COMPACT_FAILED: dict[str, int] = {}     # slug -> size when idle compaction last failed (retried once it changes)
 
 
 def compact_idle_tick(stop_event=None, log=None):
@@ -2420,7 +2431,7 @@ def compact_idle_tick(stop_event=None, log=None):
                 info = storage_compact.inspect_investigation(p)
             except Exception:
                 continue
-            if info.get("needs_compaction"):
+            if info.get("needs_compaction") and _IDLE_COMPACT_FAILED.get(p.name) != info.get("total_bytes"):
                 candidates.append((info.get("reclaimable_bytes_est") or 0, info.get("total_bytes") or 0, p))
         candidates.sort(key=lambda x: (-x[0], -x[1], x[2].name))
         for _rec, _tot, p in candidates:
@@ -2440,6 +2451,10 @@ def compact_idle_tick(stop_event=None, log=None):
                     log=log,
                 )
                 done.append(res)
+                if res.get("failed") and not res.get("busy"):
+                    _IDLE_COMPACT_FAILED[p.name] = _tot
+                    if log:
+                        log(f"Idle storage compaction of {p.name} did not complete: {res.get('reason')}")
                 if log and res.get("reclaimed_bytes"):
                     log(f"Idle storage compaction of {p.name}: reclaimed {res['reclaimed_bytes'] / 2**20:,.1f} MB "
                         f"({res['bytes_before'] / 2**20:,.1f} MB -> {res['bytes_after'] / 2**20:,.1f} MB)")

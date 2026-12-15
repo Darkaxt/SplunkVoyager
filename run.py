@@ -405,7 +405,7 @@ def start_application(open_browser=True):
         while not RESTART.wait(delay):
             delay = 900
             try:
-                if not _wb.is_app_idle():
+                if not _vs.load().get("auto_compact") or not _wb.is_app_idle():
                     continue
                 with keep_awake.track_task("storage-compactor"):
                     _wb.compact_idle_tick(stop_event=RESTART, log=logger.info)
@@ -414,8 +414,7 @@ def start_application(open_browser=True):
                 health.tracker.record_issue("storage-compactor", f"Idle compaction error: {type(e).__name__}",
                                             severity="warn")
     from voyager import voyager_settings as _vs
-    if _vs.load().get("auto_compact"):       # off by default: compaction must not lose stored evidence
-        threading.Thread(target=storage_compactor, daemon=True, name="storage-compactor").start()
+    threading.Thread(target=storage_compactor, daemon=True, name="storage-compactor").start()   # obeys Settings each tick
     try:
         from voyager import updater
         from voyager import voyager_settings

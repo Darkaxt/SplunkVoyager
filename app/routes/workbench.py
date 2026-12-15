@@ -556,6 +556,17 @@ def api_compact(slug):
         return _err(e, 409)
 
 
+@workbench_bp.route("/api/inv/<slug>/compact/recovery", methods=["POST"])
+def api_compact_recovery(slug):
+    body = _json()
+    try:
+        return jsonify({"status": "ok", **wb.resolve_compact_recovery(slug, str(body.get("action") or ""))})
+    except (ValueError, FileNotFoundError) as e:
+        return _err(e)
+    except RuntimeError as e:
+        return _err(e, 409)
+
+
 @workbench_bp.route("/api/inv/<slug>/parsers/preview")
 def api_parsers_preview(slug):
     try:

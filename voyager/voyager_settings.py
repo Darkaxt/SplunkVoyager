@@ -26,7 +26,7 @@ DEFAULTS = {
     "voyager_url": "http://localhost:8080",
     "max_jobs": 2,              # Splunk searches per module running at once
     "keep_awake": True,         # keep host awake and display on (Windows SetThreadExecutionState) while jobs run
-    "auto_compact": False,      # idle storage compaction of stored investigations (off until proven lossless)
+    "auto_compact": True,       # idle storage compaction of stored investigations (owner's choice; Settings)
     "auto_update": "apply",     # apply: install new versions from GitHub and restart | check: only show them | off
     "update_interval": 30,      # minutes between checks
     "update_require_signed": False,  # only install a new version whose commit `git verify-commit` accepts
@@ -165,6 +165,8 @@ def save(values):
         s["max_jobs"] = max(1, min(10, int(values["max_jobs"])))
     if "keep_awake" in values:
         s["keep_awake"] = bool(values["keep_awake"])
+    if "auto_compact" in values:
+        s["auto_compact"] = bool(values["auto_compact"])
     if "auto_update" in values:
         if values["auto_update"] not in ("apply", "check", "off"):
             raise ValueError("auto_update must be apply, check or off")
