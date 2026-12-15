@@ -68,17 +68,10 @@ def investigations_page():
 @workbench_bp.route("/investigations/<slug>")
 def investigation_page(slug):
     try:
-        wb.inv_dir(slug)
-    except (FileNotFoundError, ValueError):
-        abort(404)
-    try:
-        wb.refresh_report(slug)             # L6: unmap stale garbage seeds and refresh older reports before rendering
-    except (OSError, ValueError, RuntimeError) as e:
-        current_app.logger.warning("report refresh of %s not queued: %s", slug, e)
-    try:
         inv = wb.get_investigation(slug)
     except (FileNotFoundError, ValueError):
         abort(404)
+    wb.refresh_report_async(slug)           # L6: check/queue report refresh without blocking HTML render
     return render_template("investigation.html", current_user=g.user, inv=inv, settings=voyager_settings.load())
 
 
@@ -90,10 +83,7 @@ def workspace_page(slug):
         inv = wb.get_investigation(slug)
     except (FileNotFoundError, ValueError):
         abort(404)
-    try:
-        wb.refresh_report(slug)
-    except (OSError, ValueError, RuntimeError) as e:
-        current_app.logger.warning("report refresh of %s not queued: %s", slug, e)
+    wb.refresh_report_async(slug)
     data = {"slug": inv["slug"], "name": inv.get("name") or inv["slug"]}
     return render_template("workspace.html", current_user=g.user, inv=inv, page_data=json_for_script(data))
 
@@ -389,18 +379,13 @@ def api_investigation(slug):
             r.headers["Cache-Control"] = "no-store"
             return r
         payload = wb.get_investigation(slug)
-        # Auto-prune newly invalidated auto-added seeds (stopping any search burning Splunk time on them)
-        # or auto-start one combined search if an earlier job finished leaving incomplete entities.
+        # Auto-prune newly invalidated auto-added seeds or resume incomplete entities asynchronously so
+        # frequent /api/inv/<slug> polls never stall behind SQLite cleanup or report-refresh locks.
         from voyager import cred_seeds
         has_invalid = bool(cred_seeds.auto_added(wb.inv_dir(slug) / "entities", prune_stale=False))
         has_incomplete = any(s.get("status") == "incomplete" for s in (payload.get("entities") or {}).get("seeds") or ())
         if has_invalid or has_incomplete:
-            try:
-                if wb.refresh_report(slug):
-                    payload = wb.get_investigation(slug)
-                    tag = None
-            except (OSError, ValueError, RuntimeError):
-                pass
+            wb.refresh_report_async(slug)
         r = jsonify(payload)
         r.headers["Cache-Control"] = "no-store"
         # tagged only when nothing changed while it was built (a findings overview that started loading in the

@@ -409,9 +409,10 @@ def _searches(d, jid):
 
 
 _legacy_s1_cache = {}
-_seed_stats_cache = {}          # str(ed) -> (fingerprint, dict)
+_seed_stats_cache = {}          # str(ed) -> (sig, seed_sig, ts_monotonic, dict)
 _suggested_cache = {}           # str(d)  -> (fingerprint, list)
 _DB_CACHE_LOCK = threading.Lock()
+_SEED_STATS_WAL_TTL_S = 5.0
 
 
 def _file_sig(path):
@@ -472,16 +473,23 @@ def _seed_stats(ed, seeds):
     if not by_key:
         return {}
     db = ed / "mapper.db"
+    seed_sig = tuple(sorted(by_key.items()))
     sig = (
-        tuple(sorted(by_key.items())),
+        seed_sig,
         _file_sig(db),
         _file_sig(ed / "mapper.db-wal"),
     )
     ck = str(ed)
+    now_m = time.monotonic()
     with _DB_CACHE_LOCK:
         hit = _seed_stats_cache.get(ck)
-    if hit and hit[0] == sig:
-        return dict(hit[1])
+    if hit:
+        if hit[0] == sig:
+            return dict(hit[3])
+        # While active Splunk pull jobs write to mapper.db-wal continuously, throttle re-querying
+        # to once every _SEED_STATS_WAL_TTL_S when the seed list itself hasn't changed.
+        if hit[1] == seed_sig and (now_m - hit[2]) < _SEED_STATS_WAL_TTL_S:
+            return dict(hit[3])
     out = {}
     pt_rows = None
     locked = False
@@ -509,7 +517,7 @@ def _seed_stats(ed, seeds):
         except sqlite3.Error:
             pass
     if locked and hit:
-        return dict(hit[1])
+        return dict(hit[3])
     # Fallback 1: pre-4.3 legacy stage-1 part files (JSONL/CSV/zip)
     for v, (stage_dir, col, _, _) in seed_meta.items():
         if v not in out:
@@ -527,7 +535,7 @@ def _seed_stats(ed, seeds):
         with _DB_CACHE_LOCK:
             if len(_seed_stats_cache) > 128:
                 _seed_stats_cache.clear()
-            _seed_stats_cache[ck] = (sig, dict(out))
+            _seed_stats_cache[ck] = (sig, seed_sig, now_m, dict(out))
     return out
 
 
@@ -623,12 +631,16 @@ def _suggested_sig(d, bl):
         except OSError:
             pass
     bl_sig = (getattr(bl, "single_label", None), tuple(r[2] for r in getattr(bl, "rules", ()))) if bl else None
+    rep_sig = _file_sig(ed / "incident_report.html")
+    # ws_snapshot is written alongside incident_report.html; omit mapper.db-wal once a report exists so
+    # active Splunk pull writes do not thrash suggested_entities() on every poll.
+    db_sig = None if rep_sig is not None else (_file_sig(ed / "mapper.db"), _file_sig(ed / "mapper.db-wal"))
     return (
         _file_sig(ed / "case.json"),
         _file_sig(ed / "credentials_found.json"),
-        _file_sig(ed / "credentials_unmapped.json"),
-        _file_sig(ed / "mapper.db"),
-        _file_sig(ed / "mapper.db-wal"),
+        _file_sig(d / "credentials_unmapped.json"),
+        rep_sig,
+        db_sig,
         _file_sig(ed / "workspace.json"),
         tuple(net_sigs),
         bl_sig,
@@ -2060,16 +2072,54 @@ def _has_report_input(d):
 
 
 _STAMP = re.compile(r'<meta name="voyager-report" content="(\d+)">')
-_REFRESH_LOCK = threading.Lock()
+_REFRESH_LOCKS_GUARD = threading.Lock()
+_REFRESH_LOCKS = {}         # slug -> threading.Lock (per-investigation, never blocks other slugs)
+_REFRESH_INFLIGHT = set()   # slugs currently being checked/refreshed asynchronously
+
+
+def _slug_refresh_lock(slug):
+    with _REFRESH_LOCKS_GUARD:
+        lk = _REFRESH_LOCKS.get(slug)
+        if lk is None:
+            lk = threading.Lock()
+            _REFRESH_LOCKS[slug] = lk
+        return lk
+
+
+def refresh_report_async(slug, include_creds=True):
+    """Non-blocking wrapper around refresh_report(slug) for HTTP page/poll handlers.
+
+    Runs at most one background check per slug at a time so opening or polling an investigation
+    never stalls for tens of seconds waiting on disk/SQLite cleanup or another investigation's lock.
+    """
+    with _REFRESH_LOCKS_GUARD:
+        if slug in _REFRESH_INFLIGHT:
+            return False
+        _REFRESH_INFLIGHT.add(slug)
+
+    def _go():
+        try:
+            refresh_report(slug, include_creds=include_creds)
+        except (OSError, ValueError, RuntimeError) as e:
+            logger.warning("background report refresh of %s skipped: %s", slug, e)
+        except Exception as e:
+            logger.error("background report refresh of %s failed: %s", slug, e)
+        finally:
+            with _REFRESH_LOCKS_GUARD:
+                _REFRESH_INFLIGHT.discard(slug)
+
+    threading.Thread(target=_go, daemon=True, name=f"refresh-{slug[:24]}").start()
+    return True
 
 
 def refresh_report(slug, include_creds=True):
     """L6: regenerate an investigation's report when missing or written by an older report format, from the results
-    already on disk (no remap). Serialized with _REFRESH_LOCK so concurrent page loads and startup background
-    refreshers never spawn duplicate Incident report jobs. Returns the job id, or None."""
+    already on disk (no remap). Serialized per slug so concurrent page loads and startup background
+    refreshers never spawn duplicate Incident report jobs and different investigations never block each other.
+    Returns the job id, or None."""
     from voyager import cred_seeds
     from voyager.analyzers import incident
-    with _REFRESH_LOCK:
+    with _slug_refresh_lock(slug):
         d = inv_dir(slug)
         if not _has_report_input(d):
             return None

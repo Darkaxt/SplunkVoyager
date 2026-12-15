@@ -367,5 +367,113 @@ class StabilityMonitorTest(unittest.TestCase):
         self.assertEqual(run_mod._probe_host(), "127.0.0.1")
 
 
+class SlowRequestEliminationTest(unittest.TestCase):
+    def test_investigation_page_never_blocks_on_slow_refresh_and_uses_per_slug_locks(self):
+        from app import create_app
+        from app.models import database as _db
+        from app.services import session as _sess, workbench as wb
+
+        saved = (_db.DB_PATH, _sess.COOKIE_DIR, wb.INV_ROOT)
+        entered = threading.Event()
+        release = threading.Event()
+        done = threading.Event()
+
+        def slow_refresh(slug, include_creds=True):
+            entered.set()
+            release.wait(2.0)
+            done.set()
+            return None
+
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                inv_root = Path(tmp) / "investigations"
+                d = inv_root / "case-fast"
+                (d / "jobs").mkdir(parents=True)
+                from voyager import common
+                (d / "investigation.json").write_text(
+                    json.dumps({"slug": "case-fast", "name": "Fast Case", "earliest": "-24h",
+                                "latest": "now", "version": common.FORMAT_VERSION}),
+                    encoding="utf-8",
+                )
+                wb.INV_ROOT = inv_root
+                wb._REFRESH_INFLIGHT.clear()
+                app = create_app(data_dir=tmp)
+                tok = app.config["VOYAGER_TOKEN"]
+                with mock.patch.object(wb, "refresh_report", side_effect=slow_refresh):
+                    t0 = time.monotonic()
+                    r = app.test_client().get("/investigations/case-fast", headers={"X-Voyager-Token": tok})
+                    elapsed = time.monotonic() - t0
+                    self.assertEqual(r.status_code, 200)
+                    self.assertLess(elapsed, 0.8)
+                    self.assertTrue(entered.wait(1.0))
+                    # Second call while first is in flight is deduplicated
+                    self.assertFalse(wb.refresh_report_async("case-fast"))
+                    release.set()
+                    self.assertTrue(done.wait(2.0))
+                # Distinct slugs get independent locks
+                self.assertIsNot(wb._slug_refresh_lock("case-a"), wb._slug_refresh_lock("case-b"))
+        finally:
+            release.set()
+            _db.DB_PATH, _sess.COOKIE_DIR, wb.INV_ROOT = saved
+
+    def test_wal_churn_does_not_thrash_suggested_entities_seed_stats_or_auto_added(self):
+        from app.services import workbench as wb
+        from voyager import cred_seeds, mapper_store
+        from voyager.analyzers.incident import workspace as ws_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp) / "case-wal"
+            ed = d / "entities"
+            ed.mkdir(parents=True)
+            (ed / "case.json").write_text(json.dumps({
+                "seeds": [
+                    {"value": "alice", "slug": "alice", "done": True},
+                    {"value": "S3cr3t!Pass99", "slug": "k1_cred-1234", "kind": "credential", "done": True},
+                ]
+            }), encoding="utf-8")
+            (ed / "credentials_found.json").write_text(json.dumps([
+                {"ref": "K1", "value": "S3cr3t!Pass99", "verdict": "in clear", "cred_type": "Password", "account": "alice"},
+            ]), encoding="utf-8")
+            con = sqlite3.connect(str(ed / "mapper.db"))
+            con.executescript(mapper_store.SCHEMA)
+            con.executescript(ws_mod.SCHEMA)
+            con.execute("INSERT INTO s1 VALUES ('seeds/alice/stage1', 'main', 'auth', 1700000000, 'count', 10)")
+            con.execute("INSERT INTO s1 VALUES ('seeds/k1_cred-1234/stage1', 'main', 'auth', 1700000000, 'count', 2)")
+            con.execute(
+                "INSERT OR REPLACE INTO ws_snapshot VALUES ('snapshot', ?)",
+                (json.dumps({"episodes": [], "http_analysis": {"items": []}, "kerberos_analysis": {"findings": []}}),),
+            )
+            con.commit()
+            con.close()
+            (ed / "incident_report.html").write_text("<html>report</html>", encoding="utf-8")
+
+            wb._seed_stats_cache.clear()
+            wb._suggested_cache.clear()
+            cred_seeds._AUTO_CACHE.clear()
+            cred_seeds._FOUND_CACHE.clear()
+
+            # Prime caches
+            seeds = json.loads((ed / "case.json").read_text())["seeds"]
+            s1 = wb._seed_stats(ed, seeds)
+            self.assertEqual(s1["alice"][0], 10)
+            wb.suggested_entities(d)
+            self.assertEqual(cred_seeds.auto_added(ed, prune_stale=False), [])
+
+            # Simulate active Splunk pull churning mapper.db-wal
+            (ed / "mapper.db-wal").write_bytes(b"wal-churn-1" * 100)
+
+            with mock.patch.object(ws_mod, "read", side_effect=AssertionError("ws_mod.read should be cached")):
+                wb.suggested_entities(d)
+            with mock.patch("sqlite3.connect", side_effect=AssertionError("SQLite should be throttled/cached")):
+                self.assertEqual(wb._seed_stats(ed, seeds)["alice"][0], 10)
+                self.assertEqual(cred_seeds.auto_added(ed, prune_stale=False), [])
+
+            # Dismissing an entity writes d/credentials_unmapped.json -> invalidates suggested_entities signature
+            sig_before = wb._suggested_sig(d, None)
+            cred_seeds.dismiss(ed, ["198.51.100.7"])
+            sig_after = wb._suggested_sig(d, None)
+            self.assertNotEqual(sig_before, sig_after)
+
+
 if __name__ == "__main__":
     unittest.main()

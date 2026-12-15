@@ -15,11 +15,28 @@ import argparse
 import hashlib
 import html
 import json
+import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
+
+_CACHE_LOCK = threading.Lock()
+_FOUND_CACHE = {}       # str(path) -> (sig, list)
+_AUTO_CACHE = {}        # (str(ed), bool) -> (sig, base_sig, ts, list)
+_AUTO_WAL_TTL_S = 10.0
+
+
+def _file_sig(path):
+    try:
+        st = os.stat(path)
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
 
 MIN_LEN = 6
 FOUND = "credentials_found.json"            # written by the report: ref, value, verdict, shape of each row
@@ -84,9 +101,23 @@ def undismiss(ed, values):
 
 
 def found(ed):
-    """The report's rows (ref, value, verdict, shape), [] before the first report."""
-    rows = _read(Path(ed) / FOUND, [])
-    return rows if isinstance(rows, list) else []
+    """The report's rows (ref, value, verdict, shape), [] before the first report (cached by file signature)."""
+    p = Path(ed) / FOUND
+    sig = _file_sig(p)
+    if sig is None:
+        return []
+    key = str(p)
+    with _CACHE_LOCK:
+        hit = _FOUND_CACHE.get(key)
+    if hit and hit[0] == sig:
+        return hit[1]
+    rows = _read(p, [])
+    rows = rows if isinstance(rows, list) else []
+    with _CACHE_LOCK:
+        if len(_FOUND_CACHE) > 256:
+            _FOUND_CACHE.clear()
+        _FOUND_CACHE[key] = (sig, rows)
+    return rows
 
 
 def pending(ed):
@@ -125,20 +156,68 @@ def _stage1_total(ed, seed):
         return 0
 
 
-def _is_volume_outlier(ed, seed, case):
+def _all_stage1_totals(ed, case):
+    """Compute Stage-1 event totals for every seed in `case` with ONE read-only mapper.db query (avoiding
+    O(N*M) SQLite opens during volume-outlier checks), falling back to legacy stage-1 files only when needed."""
+    ed = Path(ed)
+    seeds = [s for s in (case.get("seeds") or []) if isinstance(s, dict) and s.get("value")]
+    if not seeds:
+        return {}
+    by_key = {}
+    for s in seeds:
+        v = s["value"]
+        if s.get("group") and s.get("gi") is not None:
+            by_key[(f"groups/{s['group']}/stage1", f"s{s['gi']}")] = v
+        elif s.get("slug"):
+            by_key[(f"seeds/{s['slug']}/stage1", "count")] = v
+    totals = {}
+    db = ed / "mapper.db"
+    if db.is_file() and by_key:
+        con = None
+        try:
+            con = sqlite3.connect(f"file:{db.resolve().as_posix()}?mode=ro", uri=True, timeout=1.0)
+            has_s1 = con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='s1'").fetchone()
+            if has_s1:
+                for run, col, evs in con.execute("SELECT run, col, sum(n) FROM s1 GROUP BY run, col"):
+                    v = by_key.get((str(run).replace("\\", "/"), col))
+                    if v is not None:
+                        totals[v] = int(evs or 0)
+        except sqlite3.Error:
+            pass
+        finally:
+            if con is not None:
+                try:
+                    con.close()
+                except sqlite3.Error:
+                    pass
+    # Only fall back to per-seed legacy file reader when mapper.db has no stage-1 rows for a seed
+    for s in seeds:
+        v = s["value"]
+        if v not in totals:
+            if s.get("group") and (ed / "groups" / str(s["group"]) / "stage1").is_dir():
+                totals[v] = _stage1_total(ed, s)
+            elif s.get("slug") and (ed / "seeds" / str(s["slug"]) / "stage1").is_dir():
+                totals[v] = _stage1_total(ed, s)
+            else:
+                totals[v] = 0
+    return totals
+
+
+def _is_volume_outlier(ed, seed, case, totals=None):
     """Criterion-based check (no fixed event count cap): a candidate password whose Stage-1 event volume
     is >100x the largest non-credential key entity's Stage-1 volume in the same investigation is a noisy
     generic log token rather than that investigation's leaked password."""
-    cand_n = _stage1_total(ed, seed)
+    if totals is None:
+        totals = _all_stage1_totals(ed, case)
+    cand_n = int(totals.get(seed.get("value"), 0))
     if cand_n <= 0:
         return False
-    base_counts = [
-        _stage1_total(ed, s)
-        for s in (case.get("seeds") or [])
-        if isinstance(s, dict) and s.get("value")
-        and s.get("kind") != KIND and "_cred-" not in str(s.get("slug") or "")
-    ]
-    base_max = max((n for n in base_counts if n > 0), default=0)
+    base_max = max(
+        (int(totals.get(s.get("value"), 0)) for s in (case.get("seeds") or [])
+         if isinstance(s, dict) and s.get("value")
+         and s.get("kind") != KIND and "_cred-" not in str(s.get("slug") or "")),
+        default=0,
+    )
     return bool(base_max > 0 and cand_n > base_max * 100)
 
 
@@ -147,11 +226,28 @@ def auto_added(ed, prune_stale=False):
     (Z3, removed in 14.2), credentials that are not passwords (API keys, secret access keys, tokens, encoded keys,
     Word+Digits identifiers, syntax/escape garbage), extreme volume outliers (>100x investigated key entities), and
     (when prune_stale is set after a current report) auto-mapped credential seeds no longer found as expandable
-    clear passwords."""
+    clear passwords.
+
+    Cached by file signatures (with a short WAL-churn TTL) so frequent polling never repeats SQLite scans."""
     from voyager.analyzers.incident import creds
-    case = _read(Path(ed) / "case.json", {})
-    found_path = Path(ed) / FOUND
-    found_rows = found(ed) if found_path.is_file() else []
+    ed_p = Path(ed)
+    case_sig = _file_sig(ed_p / "case.json")
+    found_sig = _file_sig(ed_p / FOUND)
+    db_sig = _file_sig(ed_p / "mapper.db")
+    wal_sig = _file_sig(ed_p / "mapper.db-wal")
+    base_sig = (case_sig, found_sig)
+    full_sig = (case_sig, found_sig, db_sig, wal_sig)
+    ck = (str(ed_p), bool(prune_stale))
+    now_m = time.monotonic()
+    with _CACHE_LOCK:
+        hit = _AUTO_CACHE.get(ck)
+    if hit:
+        if hit[0] == full_sig or (hit[1] == base_sig and (now_m - hit[2]) < _AUTO_WAL_TTL_S):
+            return list(hit[3])
+
+    case = _read(ed_p / "case.json", {})
+    found_path = ed_p / FOUND
+    found_rows = found(ed_p) if found_path.is_file() else []
     by_val_fields = {}
     by_val_non_pw = set()
     for r in found_rows:
@@ -169,8 +265,15 @@ def auto_added(ed, prune_stale=False):
                        and (not r.get("cred_type") or r.get("cred_type") == "Password")
                        and is_password(str(r.get("value") or "").strip(),
                                        fields=r.get("fields") or (), verd=r.get("verdict") or "")}
+    seeds = case.get("seeds", [])
+    has_cred_seeds = any(
+        isinstance(s, dict) and s.get("value")
+        and (s.get("kind") == KIND or "_cred-" in str(s.get("slug") or ""))
+        for s in seeds
+    )
+    totals = _all_stage1_totals(ed_p, case) if has_cred_seeds else None
     out = []
-    for s in case.get("seeds", []):
+    for s in seeds:
         if not isinstance(s, dict) or not s.get("value"):
             continue
         if s.get("expanded"):
@@ -180,9 +283,13 @@ def auto_added(ed, prune_stale=False):
             s_fields = tuple(by_val_fields.get(sv, ()))
             if (sv in by_val_non_pw
                     or not is_password(sv, fields=s_fields)
-                    or _is_volume_outlier(ed, s, case)
+                    or _is_volume_outlier(ed_p, s, case, totals=totals)
                     or (found_clear is not None and sv not in found_clear)):
                 out.append((s, tag(s["value"])))
+    with _CACHE_LOCK:
+        if len(_AUTO_CACHE) > 256:
+            _AUTO_CACHE.clear()
+        _AUTO_CACHE[ck] = (full_sig, base_sig, now_m, tuple(out))
     return out
 
 
