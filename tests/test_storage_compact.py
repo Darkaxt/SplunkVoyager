@@ -296,10 +296,10 @@ class StorageCompactTest(unittest.TestCase):
         finally:
             con.close()
 
-        # Interleave a second WAL connection committing a brand-new anom_hit right as _vacuum_in_place is entered!
-        real_vac = sc._vacuum_in_place
+        # Interleave a second WAL connection committing a brand-new anom_hit right as space is returned!
+        real_ret = sc._return_space
 
-        def _interleaved_vac(db_path, conn, **kw):
+        def _interleaved_ret(db_path, budget, **kw):
             c2 = sqlite3.connect(str(db_path), timeout=10)
             try:
                 c2.execute(
@@ -309,12 +309,13 @@ class StorageCompactTest(unittest.TestCase):
                 c2.commit()
             finally:
                 c2.close()
-            return real_vac(db_path, conn, **kw)
+            return real_ret(db_path, budget, **kw)
 
-        with mock.patch.object(sc, "_vacuum_in_place", side_effect=_interleaved_vac):
+        with mock.patch.object(sc, "_return_space", side_effect=_interleaved_ret):
             res = sc.compact_mapper_db(ed)
 
-        self.assertTrue(res.get("vacuumed"))
+        self.assertFalse(res.get("failed"), res.get("reason"))
+        self.assertEqual(res.get("method"), "rewrite")
         con = sqlite3.connect(str(db))
         try:
             row = con.execute("SELECT raw FROM anom_hit WHERE h = ?", (b"wal_commit_1",)).fetchone()
@@ -591,7 +592,7 @@ class StorageCompactTest(unittest.TestCase):
 
         res = sc.compact_mapper_db(ed)
         self.assertGreater(res["auth_raw_stripped"], 30)
-        self.assertTrue(res["vacuumed"])
+        self.assertFalse(res["failed"], res["reason"])
 
         post_events = list(auth_store.events(ed))
         self.assertEqual(len(post_events), len(pre_events))
@@ -747,10 +748,10 @@ class StorageCompactTest(unittest.TestCase):
         comp = sc.compact_investigation(inv)
         self.assertGreater(comp["mapper"]["kind_ex_dropped"], 20)
         self.assertGreater(comp["mapper"]["auth_raw_stripped"], 25)
-        self.assertTrue(comp["mapper"]["vacuumed"])
-        self.assertFalse(comp["mapper"]["aborted"])
-        self.assertTrue(comp["mapper"]["backup_removed"])
-        self.assertFalse((ed / "mapper.backup.db").exists())
+        self.assertFalse(comp["mapper"]["aborted"], comp["mapper"]["reason"])
+        self.assertEqual(comp["mapper"]["method"], "incremental")     # stores pulls create give space back in place
+        self.assertTrue(comp["mapper"]["undo_removed"])
+        self.assertFalse((ed / "mapper.undo.db").exists())
 
         Incident().analyze(None, ed, opts)
         html_after = (ed / "incident_report.html").read_bytes()
@@ -804,24 +805,14 @@ class StorageCompactTest(unittest.TestCase):
         finally:
             con.close()
 
-        # 2. Subsequent compaction refuses while recovery backup exists, preserving it byte-for-byte
-        #    and NEVER auto-restoring the old backup over post_err_hit.
-        bkp = ed / "mapper.backup.db"
-        self.assertTrue(bkp.is_file())
-        bkp_sha = hashlib.sha256(bkp.read_bytes()).hexdigest()
-        res2 = sc.compact_mapper_db(ed)
-        self.assertTrue(res2["aborted"])
-        self.assertTrue(res2["failed"])
-        self.assertIn("recovery copy", str(res2.get("reason") or "").lower())
-        self.assertEqual(hashlib.sha256(bkp.read_bytes()).hexdigest(), bkp_sha)
+        # 2. A rolled-back round leaves nothing to review: its undo file is gone and nothing is pending.
+        self.assertFalse(res["recovery_pending"])
+        self.assertFalse((ed / "mapper.undo.db").exists())
 
-        # 3. Once the owner clears the recovery copy, compaction succeeds and post_err_hit survives.
-        bkp.unlink()
-        (ed / "mapper.backup.reason.txt").unlink(missing_ok=True)
+        # 3. The next compaction succeeds and post_err_hit survives.
         res3 = sc.compact_mapper_db(ed)
-        self.assertFalse(res3["aborted"])
-        self.assertTrue(res3["vacuumed"])
-        self.assertFalse(bkp.exists())
+        self.assertFalse(res3["aborted"], res3["reason"])
+        self.assertFalse((ed / "mapper.undo.db").exists())
         con = sqlite3.connect(str(db))
         try:
             self.assertIsNotNone(con.execute("SELECT 1 FROM anom_hit WHERE h = ?", (b"post_err_hit",)).fetchone())
@@ -964,9 +955,9 @@ class StorageCompactTest(unittest.TestCase):
 
         # Interleave a second connection committing a brand-new anom_hit right after backup/before commit,
         # AND another second connection committing a brand-new anom_hit right before VACUUM.
-        real_vac = sc._vacuum_in_place
+        real_ret = sc._return_space
 
-        def _commit_before_vac(db_path, conn, **kw):
+        def _commit_before_vac(db_path, budget, **kw):
             c2 = sqlite3.connect(str(db_path), timeout=30)
             try:
                 c2.execute(
@@ -976,7 +967,7 @@ class StorageCompactTest(unittest.TestCase):
                 c2.commit()
             finally:
                 c2.close()
-            return real_vac(db_path, conn, **kw)
+            return real_ret(db_path, budget, **kw)
 
         import shutil as _shutil
         real_du = _shutil.disk_usage
@@ -998,12 +989,11 @@ class StorageCompactTest(unittest.TestCase):
             return got
 
         with mock.patch("shutil.disk_usage", side_effect=_commit_before_tx), \
-                mock.patch.object(sc, "_vacuum_in_place", side_effect=_commit_before_vac):
+                mock.patch.object(sc, "_return_space", side_effect=_commit_before_vac):
             res = sc.compact_mapper_db(ed)
 
         self.assertFalse(res.get("rolled_back"), "compaction must never file-rollback over concurrent commits!")
-        self.assertFalse(res.get("aborted"))
-        self.assertTrue(res.get("vacuumed"))
+        self.assertFalse(res.get("aborted"), res.get("reason"))
         con = sqlite3.connect(str(db))
         try:
             hits = {r[0]: r[1] for r in con.execute("SELECT h, raw FROM anom_hit")}
@@ -1084,25 +1074,21 @@ class StorageCompactTest(unittest.TestCase):
         finally:
             con.close()
 
-        # Interrupted child left mapper.backup.db -> retry refuses until owner reviews/removes it
-        self.assertTrue((ed / "mapper.backup.db").is_file())
-        blocked = sc.compact_mapper_db(ed)
-        self.assertTrue(blocked["failed"])
-        self.assertIn("recovery copy", blocked["reason"].lower())
-        (ed / "mapper.backup.db").unlink(missing_ok=True)
-        (ed / "mapper.backup.reason.txt").unlink(missing_ok=True)
+        # The killed round never committed: its undo holds nothing the store lacks, so the next compaction
+        # removes it by itself instead of asking the owner, and is not blocked.
+        self.assertTrue((ed / sc.UNDO_NAME).is_file())
 
-        # 2. Kill child process right during in-place VACUUM (after prune committed)
+        # 2. Kill child process right while space is returned (after prune committed)
         script_vac = (
             "import sys\n"
             f"sys.path.insert(0, {str(ROOT)!r})\n"
             "from pathlib import Path\n"
             "from voyager import storage_compact as sc\n"
-            "orig = sc._vacuum_in_place\n"
+            "orig = sc._copy_back\n"
             "def hook(*a, **k):\n"
             "    print('READY_VACUUM', flush=True)\n"
             "    return orig(*a, **k)\n"
-            "sc._vacuum_in_place = hook\n"
+            "sc._copy_back = hook\n"
             f"sc.compact_mapper_db(Path({str(ed)!r}))\n"
         )
         p2 = subprocess.Popen([sys.executable, "-c", script_vac], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -1130,7 +1116,9 @@ class StorageCompactTest(unittest.TestCase):
             con.close()
 
         # Running compaction again MUST NOT wipe peer_after_prune_kill or peer_after_vac_kill!
-        sc.compact_mapper_db(ed)
+        again = sc.compact_mapper_db(ed)
+        self.assertFalse(again["failed"], again["reason"])
+        self.assertFalse((ed / sc.UNDO_NAME).exists())
         con = sqlite3.connect(str(db), timeout=30)
         try:
             self.assertEqual(con.execute("PRAGMA quick_check").fetchone()[0], "ok")
@@ -1305,27 +1293,33 @@ class StorageCompactTest(unittest.TestCase):
             con.close()
 
         # 2. Protected proof row deleted inside transaction (table counts unaffected) -> proof parity rolls back!
-        def _bad_prune(conn, tables, anom_hours, anom_windows):
+        def _bad_prune(conn, tables, anom_hours, anom_windows, **kw):
             conn.execute("DELETE FROM kind_ex WHERE hr = ?", (anom_hr,))
+            kw["state"]["kind_done"] = kw["state"]["orph_done"] = True
             return 1
 
         with mock.patch.object(sc, "_compact_kind_ex", side_effect=_bad_prune):
             r_bad = sc.compact_mapper_db(ed)
         self.assertTrue(r_bad["aborted"])
         self.assertTrue(r_bad["rolled_back"])
-        self.assertTrue((ed / "mapper.backup.db").is_file(), "backup must be kept when prune aborts/rolls back")
+        self.assertFalse((ed / sc.UNDO_NAME).exists(), "a rolled-back round leaves nothing to review")
         con = sqlite3.connect(str(db))
         try:
             self.assertEqual(con.execute("SELECT count(*) FROM kind_ex WHERE hr = ?", (anom_hr,)).fetchone()[0], 1)
         finally:
             con.close()
-        (ed / "mapper.backup.db").unlink(missing_ok=True)
 
-        # 3. Report/proof parity uncertain after commit -> backup MUST be kept (not deleted on quick_check alone)!
+        # 3. Report parity differs after commit -> the round is undone from its undo file, all 40 rows back.
         with mock.patch.object(sc, "_report_parity_digest", side_effect=[("sha-before", []), ("sha-after-diff", [])]):
             r_unc = sc.compact_mapper_db(ed)
-        self.assertTrue((ed / "mapper.backup.db").is_file(), "backup was deleted despite report parity mismatch!")
-        self.assertFalse(r_unc.get("backup_removed", True))
+        self.assertTrue(r_unc["failed"])
+        self.assertTrue(r_unc["rolled_back"], r_unc["reason"])
+        self.assertIn("parity", r_unc["reason"])
+        con = sqlite3.connect(str(db))
+        try:
+            self.assertEqual(con.execute("SELECT count(*) FROM kind_ex").fetchone()[0], 40)
+        finally:
+            con.close()
 
     def test_window_parsers_tracks_mixed_parser_versions_across_partial_resume(self):
         """A resumed run whose earlier windows used an older parser and later windows used the current
@@ -1450,16 +1444,17 @@ class StorageCompactTest(unittest.TestCase):
             con.close()
 
         in_tx_seen = []
-        real_backup = sc._backup_sqlite
+        real_undo = sc._Undo
 
-        def _spy_backup(src_con, dst_path, **kw):
-            in_tx_seen.append(bool(src_con.in_transaction))
-            return real_backup(src_con, dst_path, **kw)
+        def _spy_undo(path, src, db_id, round_id):
+            in_tx_seen.append(bool(src.in_transaction))
+            return real_undo(path, src, db_id, round_id)
 
-        with mock.patch.object(sc, "_backup_sqlite", side_effect=_spy_backup):
+        with mock.patch.object(sc, "_Undo", side_effect=_spy_undo):
             res = sc.compact_mapper_db(ed)
-        self.assertFalse(res["aborted"])
-        self.assertEqual(in_tx_seen, [True], "safety backup was taken outside BEGIN IMMEDIATE!")
+        self.assertFalse(res["aborted"], res["reason"])
+        self.assertTrue(in_tx_seen)
+        self.assertTrue(all(in_tx_seen), "an undo was started outside BEGIN IMMEDIATE!")
 
     def test_retained_backup_refuses_retry_preserves_sha256_and_surfaces_failure_to_job_and_ui(self):
         """A parity/proof/quick_check failure must set aborted=True & failed=True with a clear reason,
@@ -1493,14 +1488,16 @@ class StorageCompactTest(unittest.TestCase):
         finally:
             con.close()
 
-        # 1. Force report-parity mismatch -> MUST set aborted=True, failed=True, keep backup, and record reason!
-        with mock.patch.object(sc, "_report_parity_digest", side_effect=[("sha-before", []), ("sha-after-diff", [])]):
+        # 1. Force report-parity mismatch whose automatic undo fails -> MUST set aborted=True, failed=True,
+        #    keep the undo file, and record the reason!
+        with mock.patch.object(sc, "_report_parity_digest", side_effect=[("sha-before", []), ("sha-after-diff", [])]), \
+                mock.patch.object(sc, "_apply_undo", side_effect=sqlite3.OperationalError("disk I/O error")):
             r1 = sc.compact_investigation(inv)
         self.assertTrue(r1["mapper"]["aborted"], "parity mismatch must mark mapper aborted=True")
         self.assertTrue(r1["mapper"].get("failed"), "parity mismatch must mark mapper failed=True")
         self.assertTrue(r1.get("failed"), "top-level compact_investigation must surface failed=True")
         self.assertIn("parity", str(r1.get("reason") or "").lower())
-        backup = ed / "mapper.backup.db"
+        backup = ed / sc.UNDO_NAME
         self.assertTrue(backup.is_file())
         sha_before = hashlib.sha256(backup.read_bytes()).hexdigest()
 
@@ -1621,25 +1618,28 @@ class StorageCompactTest(unittest.TestCase):
         allow_call1_finish = threading.Event()
         first_sha_holder = []
         res1_holder = []
-        real_vac = sc._vacuum_in_place
+        undo = ed / sc.UNDO_NAME
+        calls = []
 
-        def _paused_vac(db_path, conn, **kw):
-            bkp = ed / "mapper.backup.db"
-            if bkp.is_file():
-                first_sha_holder.append(hashlib.sha256(bkp.read_bytes()).hexdigest())
+        def _paused_parity(ed_arg, errors=None):
+            calls.append(1)
+            if len(calls) == 1:
+                return ("sha-a", [])
+            # The round has committed with its undo on disk; hold here while the overlapping calls run.
+            if undo.is_file():
+                first_sha_holder.append(hashlib.sha256(undo.read_bytes()).hexdigest())
             call1_ready.set()
             allow_call1_finish.wait(timeout=15)
-            return real_vac(db_path, conn, **kw)
+            return ("sha-b-diff", [])
 
         def _run_call1():
-            with mock.patch.object(sc, "_vacuum_in_place", side_effect=_paused_vac), \
-                    mock.patch.object(sc, "_report_parity_digest", side_effect=[("sha-a", []), ("sha-b-diff", [])]):
+            with mock.patch.object(sc, "_report_parity_digest", side_effect=_paused_parity),                     mock.patch.object(sc, "_apply_undo", side_effect=sqlite3.OperationalError("disk I/O error")):
                 res1_holder.append(sc.compact_mapper_db(ed))
 
         t1 = threading.Thread(target=_run_call1)
         t1.start()
         self.assertTrue(call1_ready.wait(timeout=10), "call 1 did not reach barrier")
-        self.assertEqual(len(first_sha_holder), 1, "call 1 did not create mapper.backup.db before VACUUM")
+        self.assertEqual(len(first_sha_holder), 1, "call 1 did not keep its undo file before checking parity")
         sha_first = first_sha_holder[0]
 
         try:
@@ -1648,8 +1648,8 @@ class StorageCompactTest(unittest.TestCase):
             self.assertTrue(res2["aborted"], "overlapping compact_mapper_db must abort")
             self.assertTrue(res2.get("failed"), "overlapping compact_mapper_db must report failed=True")
             self.assertTrue(res2.get("busy"), "overlapping compact_mapper_db must report busy=True")
-            self.assertEqual(hashlib.sha256((ed / "mapper.backup.db").read_bytes()).hexdigest(), sha_first,
-                             "overlapping in-process call altered call 1's backup!")
+            self.assertEqual(hashlib.sha256(undo.read_bytes()).hexdigest(), sha_first,
+                             "overlapping in-process call altered call 1's undo!")
 
             # Overlapping call 2b (separate OS process via CLI) -> busy/blocked immediately via OS file lock
             proc = subprocess.run(
@@ -1661,8 +1661,8 @@ class StorageCompactTest(unittest.TestCase):
             self.assertTrue(cli_res.get("aborted"))
             self.assertTrue(cli_res.get("failed"))
             self.assertTrue(cli_res.get("busy"), f"expected busy=True from OS lock, got: {cli_res}")
-            self.assertEqual(hashlib.sha256((ed / "mapper.backup.db").read_bytes()).hexdigest(), sha_first,
-                             "overlapping OS process altered call 1's backup!")
+            self.assertEqual(hashlib.sha256(undo.read_bytes()).hexdigest(), sha_first,
+                             "overlapping OS process altered call 1's undo!")
         finally:
             allow_call1_finish.set()
             t1.join(timeout=15)
@@ -1670,18 +1670,18 @@ class StorageCompactTest(unittest.TestCase):
         self.assertEqual(len(res1_holder), 1)
         self.assertTrue(res1_holder[0]["aborted"])
         self.assertTrue(res1_holder[0]["failed"])
-        self.assertTrue((ed / "mapper.backup.db").is_file())
-        self.assertEqual(hashlib.sha256((ed / "mapper.backup.db").read_bytes()).hexdigest(), sha_first,
-                         "first call's backup did not survive byte-for-byte!")
+        self.assertTrue(undo.is_file())
+        self.assertEqual(hashlib.sha256(undo.read_bytes()).hexdigest(), sha_first,
+                         "first call's undo did not survive byte-for-byte!")
 
-        # Direct _backup_sqlite must ALSO refuse to clobber an existing backup file
+        # A new undo must ALSO refuse to clobber an existing undo file
         con_ro = sqlite3.connect(str(db))
         try:
-            self.assertFalse(sc._backup_sqlite(con_ro, ed / "mapper.backup.db"),
-                             "_backup_sqlite must refuse to clobber an existing backup file!")
+            with self.assertRaises(FileExistsError):
+                sc._Undo(undo, con_ro, "id", "round")
         finally:
             con_ro.close()
-        self.assertEqual(hashlib.sha256((ed / "mapper.backup.db").read_bytes()).hexdigest(), sha_first)
+        self.assertEqual(hashlib.sha256(undo.read_bytes()).hexdigest(), sha_first)
 
     def test_blocked_retry_on_mixed_investigation_preserves_entire_tree(self):
         """A blocked retry when mapper.backup.db exists MUST refuse the WHOLE investigation before

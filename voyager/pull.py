@@ -27,6 +27,7 @@ class WindowSink:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.con = sqlite3.connect(self.path, isolation_level=None, check_same_thread=False, timeout=BUSY_TIMEOUT_S)
         self.con.execute(f"PRAGMA busy_timeout={BUSY_TIMEOUT_S * 1000}")
+        self.con.execute("PRAGMA auto_vacuum=INCREMENTAL")       # a new store gives freed space back without a copy
         self.con.execute("PRAGMA journal_mode=WAL")
         self.con.execute("CREATE TABLE IF NOT EXISTS pull_window (run TEXT NOT NULL, n INTEGER NOT NULL, "
                          "earliest REAL, latest REAL, records INTEGER, finished TEXT, PRIMARY KEY (run, n))")

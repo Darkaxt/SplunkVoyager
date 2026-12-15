@@ -313,8 +313,8 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
               choice: {key: 'action', default: 'keep', options: [
                 {value: 'keep', label: 'Keep the compacted database, delete the copy',
                  detail: 'Frees the space the copy uses. Events and raw proof were checked before and after pruning.'},
-                {value: 'restore', label: 'Restore the copy, then delete it',
-                 detail: 'Puts the database back as it was before compaction. Anything pulled since then is lost.'}]}});
+                {value: 'restore', label: 'Put the removed rows back, then delete the copy',
+                 detail: 'Puts back what compaction removed (an older full copy puts the whole database back, and anything pulled since then is lost).'}]}});
             if (!r) return;
             rb.disabled = true;
             try { await api(`${base}/compact/recovery`, {action: r.action}); loadStorage(); }
@@ -322,9 +322,11 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
           };
           box.appendChild(rb);
         } else {
-          box.textContent = s.needs_compaction && rec >= 1048576
+          const reuse = Number((s.mapper || {}).reusable_bytes || 0);
+          box.textContent = (s.needs_compaction && rec >= 1048576
             ? ` · Storage: ${fmtBytes(s.total_bytes)} (~${fmtBytes(rec)} reclaimable)`
-            : ` · Storage: ${fmtBytes(s.total_bytes)}`;
+            : ` · Storage: ${fmtBytes(s.total_bytes)}`)
+            + (reuse >= 1048576 ? `, ${fmtBytes(reuse)} free inside the database for new pulls (not returned to disk)` : '');
         }
         if (btn) {
           btn.hidden = !!s.recovery_pending || !s.needs_compaction;

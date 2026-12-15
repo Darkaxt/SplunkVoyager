@@ -60,9 +60,11 @@ class CompactRecoveryTests(unittest.TestCase):
         self._tmp.cleanup()
 
     def _force_kept_copy(self, inv, after=("sha-after-diff", [])):
-        with mock.patch.object(sc, "_report_parity_digest", side_effect=[("sha-before", []), after]):
+        # A failed report check is undone automatically; only an undo that cannot be applied is kept.
+        with mock.patch.object(sc, "_report_parity_digest", side_effect=[("sha-before", []), after]), \
+                mock.patch.object(sc, "_apply_undo", side_effect=sqlite3.OperationalError("disk I/O error")):
             res = sc.compact_investigation(inv)
-        self.assertTrue((inv / "entities" / "mapper.backup.db").is_file())
+        self.assertTrue((inv / "entities" / "mapper.undo.db").is_file())
         return res
 
     def test_uncertain_report_check_before_pruning_changes_nothing_and_keeps_no_copy(self):
@@ -72,8 +74,8 @@ class CompactRecoveryTests(unittest.TestCase):
         self.assertTrue(res["failed"])
         self.assertFalse(res["recovery_pending"])
         self.assertIn("could not be checked", res["reason"])
-        self.assertFalse((inv / "entities" / "mapper.backup.db").exists())
-        self.assertFalse((inv / "entities" / "mapper.backup.reason.txt").exists())
+        self.assertFalse((inv / "entities" / "mapper.undo.db").exists())
+        self.assertFalse((inv / "entities" / "mapper.undo.reason.txt").exists())
         self.assertEqual(_kind_ex_rows(inv), 40)
         self.assertFalse(sc._recovery_status(inv / "entities")[0])
 
@@ -93,8 +95,8 @@ class CompactRecoveryTests(unittest.TestCase):
         res = sc.resolve_recovery(inv, "keep")
         self.assertEqual(res["action"], "keep")
         ed = inv / "entities"
-        self.assertFalse((ed / "mapper.backup.db").exists())
-        self.assertFalse((ed / "mapper.backup.reason.txt").exists())
+        self.assertFalse((ed / "mapper.undo.db").exists())
+        self.assertFalse((ed / "mapper.undo.reason.txt").exists())
         self.assertFalse(sc._recovery_status(ed)[0])
         self.assertEqual(_kind_ex_rows(inv), pruned)
         again = sc.compact_investigation(inv)
@@ -109,8 +111,8 @@ class CompactRecoveryTests(unittest.TestCase):
         self.assertEqual(res["action"], "restore")
         ed = inv / "entities"
         self.assertEqual(_kind_ex_rows(inv), 40)
-        self.assertFalse((ed / "mapper.backup.db").exists())
-        self.assertFalse((ed / "mapper.backup.reason.txt").exists())
+        self.assertFalse((ed / "mapper.undo.db").exists())
+        self.assertFalse((ed / "mapper.undo.reason.txt").exists())
         con = sqlite3.connect(str(ed / "mapper.db"))
         try:
             self.assertEqual(con.execute("PRAGMA quick_check").fetchone()[0], "ok")
@@ -141,7 +143,7 @@ class CompactRecoveryTests(unittest.TestCase):
             self.assertEqual(len(err), 1)
         finally:
             lock.release()
-        self.assertTrue((inv / "entities" / "mapper.backup.db").is_file())
+        self.assertTrue((inv / "entities" / "mapper.undo.db").is_file())
 
 
 class CompactSettingsAndRouteTests(unittest.TestCase):
@@ -196,9 +198,10 @@ class CompactSettingsAndRouteTests(unittest.TestCase):
         from app.services import session as _sess
         from app.services import workbench as wb
         inv = _make_inv(self.root, "case-route")
-        with mock.patch.object(sc, "_report_parity_digest", side_effect=[("a", []), ("b", [])]):
+        with mock.patch.object(sc, "_report_parity_digest", side_effect=[("a", []), ("b", [])]), \
+                mock.patch.object(sc, "_apply_undo", side_effect=sqlite3.OperationalError("disk I/O error")):
             sc.compact_investigation(inv)
-        backup = inv / "entities" / "mapper.backup.db"
+        backup = inv / "entities" / "mapper.undo.db"
         self.assertTrue(backup.is_file())
         orig = (_db.DB_PATH, _sess.COOKIE_DIR)
         try:

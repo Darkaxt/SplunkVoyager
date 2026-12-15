@@ -54,6 +54,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 import zlib
 from pathlib import Path
 
@@ -202,7 +203,13 @@ HOUR = 3600
 BUSY_TIMEOUT_S = 300             # 5 min SQLite busy wait so writers serialize cleanly across large VACUUMs
 MAX_KIND_EX_PER_SIG = 8          # compacted routine hourly examples per (run, tag, sig)
 AUTH_RAW_SAMPLES = 3             # routine internal successful logon raw proof samples per tuple
-MIN_VACUUM_FREELIST = 1_048_576  # 1 MiB of free pages triggers VACUUM
+MIN_VACUUM_FREELIST = 1_048_576  # 1 MiB of free pages is worth giving back
+FREE_RESERVE = 512 * 2**20       # free disk compaction never eats into
+ROUND_MIN = 64 * 2**20           # smallest extra disk one pruning round may use
+ROUND_MAX = 4 * 2**30            # largest extra disk one pruning round may use
+CACHE_BYTES = 16 * 2**20         # page cache of the pruning connection (its dirty pages spill to the log)
+UNDO_NAME = "mapper.undo.db"
+UNDO_REASON = "mapper.undo.reason.txt"
 
 _SWAP_LOCK = threading.Lock()
 
@@ -691,7 +698,16 @@ def _legacy_net_bytes(nd: Path) -> int:
 
 
 def _recovery_status(ed: Path) -> tuple[bool, str]:
-    """Return (recovery_pending, reason) when a retained mapper.backup.db awaits owner review."""
+    """Return (recovery_pending, reason) when a kept undo (or a legacy mapper.backup.db) awaits owner review."""
+    undo = Path(ed) / UNDO_NAME
+    if undo.is_file():
+        detail = ""
+        try:
+            detail = (Path(ed) / UNDO_REASON).read_text(encoding="utf-8").strip()
+        except OSError:
+            pass
+        base = f"compaction recovery copy pending owner review ({UNDO_NAME} holds the removed rows)"
+        return True, f"{base}: {detail}" if detail else base
     backup_path = Path(ed) / "mapper.backup.db"
     if not backup_path.is_file():
         return False, ""
@@ -933,6 +949,8 @@ def inspect_investigation(inv_dir) -> dict:
         "auth_blocks": 0,
         "needs_compaction": False,
         "reclaimable_est": 0,
+        "reusable_bytes": 0,
+        "incremental": False,
     }
     if mapper_db.is_file():
         try:
@@ -948,6 +966,15 @@ def inspect_investigation(inv_dir) -> dict:
                 freelist = int(con.execute("PRAGMA freelist_count").fetchone()[0] or 0)
                 free_bytes = page_size * freelist
                 mapper_info["freelist_bytes"] = free_bytes
+                incremental = int(con.execute("PRAGMA auto_vacuum").fetchone()[0] or 0) == 2
+                live = int(con.execute("PRAGMA page_count").fetchone()[0] or 0) * page_size - free_bytes
+                # Freed pages go back to the disk only in incremental mode, or by a one-time rewrite when the disk
+                # has room for it; otherwise they stay inside the file for new pulls to reuse.
+                returnable = incremental or _free_bytes(ed) >= 2 * live + FREE_RESERVE
+                mapper_info["incremental"] = incremental
+                mapper_info["reusable_bytes"] = 0 if returnable else free_bytes
+                if not returnable:
+                    free_bytes = 0
 
                 kex_excess = 0
                 if "kind_ex" in tables:
@@ -1241,62 +1268,131 @@ def _spread_indices(n: int, k: int) -> set[int]:
     return {round(i * (n - 1) / (k - 1)) for i in range(k)}
 
 
-def _compact_kind_ex(con: sqlite3.Connection, tables: set[str], anom_hours: set[int],
-                     anom_windows: list[tuple[float, float]]) -> int:
-    if not {"kind_ex", "sample_ev"} <= tables:
-        return 0
-    groups = con.execute(
-        "SELECT run, tag, sig FROM kind_ex GROUP BY run, tag, sig HAVING count(*) > ?",
-        (MAX_KIND_EX_PER_SIG,),
-    ).fetchall()
-    deleted = 0
-    for run, tag, sig in groups:
-        rows = con.execute(
-            "SELECT x.hr, x.ev, e.t, e.raw FROM kind_ex x LEFT JOIN sample_ev e ON e.id = x.ev "
-            "WHERE x.run = ? AND x.tag = ? AND x.sig = ? ORDER BY x.hr",
-            (run, tag, sig),
-        ).fetchall()
-        if len(rows) <= MAX_KIND_EX_PER_SIG:
+def _plan_kind_group(con: sqlite3.Connection, run: str, tag: str, sig: str, anom_hours: set[int],
+                     anom_windows: list[tuple[float, float]]) -> list[int]:
+    """The hours of one (run, tag, sig) group that compaction drops, read row by row (only the hours are kept in
+    memory). Keeps the spread examples, the first and last, the first example inside every anomalous window, the
+    anomalous hours and every relevant raw event."""
+    n = int(con.execute("SELECT count(*) FROM kind_ex WHERE run = ? AND tag = ? AND sig = ?",
+                        (run, tag, sig)).fetchone()[0] or 0)
+    if n <= MAX_KIND_EX_PER_SIG:
+        return []
+    keep_idx = _spread_indices(n, MAX_KIND_EX_PER_SIG)
+    keep_idx.update((0, n - 1))
+    claimed: set[int] = set()
+    drops: list[int] = []
+    rows = con.execute(
+        "SELECT x.hr, e.t, e.raw FROM kind_ex x LEFT JOIN sample_ev e ON e.id = x.ev "
+        "WHERE x.run = ? AND x.tag = ? AND x.sig = ? ORDER BY x.hr", (run, tag, sig))
+    for i, (hr, ev_t, raw) in enumerate(rows):
+        keep = i in keep_idx
+        t_val = ev_t if ev_t is not None else hr
+        for w, (t0, t1) in enumerate(anom_windows):
+            if w not in claimed and t0 <= t_val <= t1 and epoch_hour(t0) <= hr <= t1:
+                claimed.add(w)
+                keep = True
+        if keep or hr in anom_hours or is_relevant_raw(raw or ""):
             continue
-        keep_idx = _spread_indices(len(rows), MAX_KIND_EX_PER_SIG)
-        keep_idx.add(0)
-        keep_idx.add(len(rows) - 1)
-        # Protect the exact first-in-window row window.py picks for every anomalous window.
-        for t0, t1 in anom_windows:
-            hr_lo = epoch_hour(t0)
-            for i, (hr, _ev, ev_t, _raw) in enumerate(rows):
-                t_val = ev_t if ev_t is not None else hr
-                if t_val >= t0 and t_val <= t1 and hr_lo <= hr <= t1:
-                    keep_idx.add(i)
-                    break
-        to_drop = []
-        for i, (hr, _ev, _ev_t, raw) in enumerate(rows):
-            if i in keep_idx or hr in anom_hours or is_relevant_raw(raw or ""):
+        drops.append(int(hr))
+    return drops
+
+
+def _always_room(_est: int) -> bool:
+    return True
+
+
+def _compact_kind_ex(con: sqlite3.Connection, tables: set[str], anom_hours: set[int],
+                     anom_windows: list[tuple[float, float]], *, undo=None, room=None, state=None) -> int:
+    """Drop the routine hourly examples beyond MAX_KIND_EX_PER_SIG per group, then the stored events nothing
+    references any more. Works in slices: `room(estimated_bytes)` says whether one more row fits this round, `undo`
+    keeps every removed row, and `state` carries where the work stopped (group cursor, the rest of an oversized
+    group, the candidates) to the next round. Returns the examples dropped in this call."""
+    st = state if state is not None else {}
+    room = room or _always_room
+    if not {"kind_ex", "sample_ev"} <= tables:
+        st["kind_done"] = st["orph_done"] = True
+        return 0
+    if not st.get("cand_made"):
+        con.execute("CREATE TEMP TABLE IF NOT EXISTS sv_cand (ev INTEGER PRIMARY KEY)")
+        con.execute("DELETE FROM temp.sv_cand")
+        st["cand_made"] = True
+    cols = [r[1] for r in con.execute("PRAGMA table_info(kind_ex)")]
+    ev_i = cols.index("ev")
+    deleted = 0
+    while not st.get("kind_done"):
+        carry = st.get("carry")
+        if carry is None:
+            cur = st.get("cursor")
+            if cur:
+                g = con.execute("SELECT run, tag, sig FROM kind_ex WHERE (run, tag, sig) > (?, ?, ?) "
+                                "GROUP BY run, tag, sig HAVING count(*) > ? ORDER BY run, tag, sig LIMIT 1",
+                                (*cur, MAX_KIND_EX_PER_SIG)).fetchone()
+            else:
+                g = con.execute("SELECT run, tag, sig FROM kind_ex GROUP BY run, tag, sig HAVING count(*) > ? "
+                                "ORDER BY run, tag, sig LIMIT 1", (MAX_KIND_EX_PER_SIG,)).fetchone()
+            if g is None:
+                st["kind_done"] = True
+                break
+            st["cursor"] = tuple(g)
+            drops = _plan_kind_group(con, g[0], g[1], g[2], anom_hours, anom_windows)
+            if not drops:
                 continue
-            to_drop.append((run, tag, sig, hr))
-        if to_drop:
-            con.executemany("DELETE FROM kind_ex WHERE run = ? AND tag = ? AND sig = ? AND hr = ?", to_drop)
-            deleted += len(to_drop)
-    if deleted:
-        from voyager import mapper_store as ms
-        ms._orphans(con)
+            carry = st["carry"] = [tuple(g), drops, 0]
+        (run, tag, sig), drops, i = carry
+        while i < len(drops):
+            key = (run, tag, sig, drops[i])
+            row = con.execute("SELECT * FROM kind_ex WHERE run = ? AND tag = ? AND sig = ? AND hr = ?", key).fetchone()
+            if row is None:
+                i += 1
+                continue
+            if not room(64 + sum(len(str(v)) for v in row)):
+                carry[2] = i
+                return deleted
+            if undo is not None:
+                undo.rows("kind_ex", [row])
+            con.execute("DELETE FROM kind_ex WHERE run = ? AND tag = ? AND sig = ? AND hr = ?", key)
+            if row[ev_i] is not None:
+                con.execute("INSERT OR IGNORE INTO temp.sv_cand VALUES (?)", (row[ev_i],))
+            st.setdefault("touched_groups", set()).add((run, tag, sig))
+            deleted += 1
+            i += 1
+        st["carry"] = None
+    if st.get("kind_done") and not st.get("orph_done"):
+        _drop_orphans(con, tables, undo, room, st)
     return deleted
 
 
-def _compact_auth_blocks(con: sqlite3.Connection, tables: set[str], anom_hours: set[int]) -> int:
-    """Streaming two-pass auth_block raw compaction.
-    Pass 1: find earliest failure timestamp per account and last-seen (bid, seq) per routine tuple.
-    Pass 2: rewrite only blocks containing repetitive routine internal successful logons beyond
-    AUTH_RAW_SAMPLES while preserving 100% of relevant proof and exact event counts."""
-    if "auth_block" not in tables:
-        return 0
-    block_ids = [r[0] for r in con.execute("SELECT id FROM auth_block ORDER BY tmin, id")]
-    if not block_ids:
-        return 0
+def _drop_orphans(con: sqlite3.Connection, tables: set[str], undo, room, st: dict) -> None:
+    """Delete the stored events whose examples were dropped and that nothing else references, in slices."""
+    if not st.get("orph_ready"):
+        # One scan: candidates something still references stay (done again only after another writer committed).
+        refs = [f"SELECT ev FROM {t}" for t in ("ent_sample", "co_sample") if t in tables]
+        if "kind" in tables:
+            refs.append("SELECT ev FROM kind WHERE ev IS NOT NULL")
+        refs.append("SELECT ev FROM kind_ex")
+        con.execute(f"DELETE FROM temp.sv_cand WHERE ev IN ({' UNION '.join(refs)})")
+        st["orph_ready"] = True
+    cols = [r[1] for r in con.execute("PRAGMA table_info(sample_ev)")]
+    raw_i = cols.index("raw")
+    while True:
+        r = con.execute("SELECT ev FROM temp.sv_cand ORDER BY ev LIMIT 1").fetchone()
+        if r is None:
+            st["orph_done"] = True
+            return
+        row = con.execute("SELECT * FROM sample_ev WHERE id = ?", (r[0],)).fetchone()
+        if row is not None:
+            if not room(64 + len(row[raw_i] or "")):
+                return
+            if undo is not None:
+                undo.rows("sample_ev", [row])
+            con.execute("DELETE FROM sample_ev WHERE id = ?", (r[0],))
+            st["orph_deleted"] = st.get("orph_deleted", 0) + 1
+        con.execute("DELETE FROM temp.sv_cand WHERE ev = ?", (r[0],))
 
+
+def _auth_first_pass(con: sqlite3.Connection, block_ids: list[int]) -> tuple[dict, dict]:
     first_fail_t: dict[str, float | None] = {}
     last_pos: dict[tuple, tuple[int, int]] = {}
-
     for bid in block_ids:
         data = con.execute("SELECT data FROM auth_block WHERE id = ?", (bid,)).fetchone()[0]
         for seq, line in enumerate(zlib.decompress(data).split(b"\n")):
@@ -1311,17 +1407,42 @@ def _compact_auth_blocks(con: sqlite3.Connection, tables: set[str], anom_hours: 
                     first_fail_t[acct] = t
             else:
                 last_pos[auth_tuple_key(e)] = (bid, seq)
+    return first_fail_t, last_pos
 
-    seen_counts: dict[tuple, int] = {}
-    seen_acct_src: set[tuple[str, str]] = set()
+
+def _compact_auth_blocks(con: sqlite3.Connection, tables: set[str], anom_hours: set[int], *,
+                         undo=None, room=None, state=None) -> int:
+    """Streaming two-pass auth_block raw compaction.
+    Pass 1: find earliest failure timestamp per account and last-seen (bid, seq) per routine tuple.
+    Pass 2: rewrite only blocks containing repetitive routine internal successful logons beyond
+    AUTH_RAW_SAMPLES while preserving 100% of relevant proof and exact event counts.
+    Works block by block within `room`; `state` keeps the position and the counters for the next round."""
+    st = state if state is not None else {}
+    room = room or _always_room
+    if "auth_block" not in tables:
+        st["auth_done"] = True
+        return 0
+    a = st.get("auth")
+    if a is None:
+        ids = [r[0] for r in con.execute("SELECT id FROM auth_block ORDER BY tmin, id")]
+        fft, last = _auth_first_pass(con, ids)
+        a = st["auth"] = {"ids": ids, "pos": 0, "fft": fft, "last": last, "seen": {}, "seen_as": set()}
+    first_fail_t, last_pos, seen_counts, seen_acct_src = a["fft"], a["last"], a["seen"], a["seen_as"]
+    page = int(con.execute("PRAGMA page_size").fetchone()[0] or 4096)
     stripped = 0
-
-    for bid in block_ids:
+    while a["pos"] < len(a["ids"]):
+        bid = a["ids"][a["pos"]]
+        row = con.execute("SELECT * FROM auth_block WHERE id = ?", (bid,)).fetchone()
+        if row is None:
+            a["pos"] += 1
+            continue
         data = con.execute("SELECT data FROM auth_block WHERE id = ?", (bid,)).fetchone()[0]
-        lines = zlib.decompress(data).split(b"\n")
+        counted: list[tuple] = []
+        added: list[tuple[str, str]] = []
         changed = False
+        n_block = 0
         new_lines = []
-        for seq, line in enumerate(lines):
+        for seq, line in enumerate(zlib.decompress(data).split(b"\n")):
             if not line:
                 continue
             x = json.loads(line)
@@ -1339,6 +1460,7 @@ def _compact_auth_blocks(con: sqlite3.Connection, tables: set[str], anom_hours: 
                     must_keep = True
             if (acct, src) not in seen_acct_src:
                 seen_acct_src.add((acct, src))
+                added.append((acct, src))
                 must_keep = True
             if not must_keep and last_pos.get(tup) == (bid, seq):
                 must_keep = True
@@ -1346,6 +1468,7 @@ def _compact_auth_blocks(con: sqlite3.Connection, tables: set[str], anom_hours: 
             cnt = seen_counts.get(tup, 0)
             if cnt < AUTH_RAW_SAMPLES:
                 seen_counts[tup] = cnt + 1
+                counted.append(tup)
                 must_keep = True
 
             line_changed = False
@@ -1354,53 +1477,28 @@ def _compact_auth_blocks(con: sqlite3.Connection, tables: set[str], anom_hours: 
                     x[-1] = e
                     changed = True
                     line_changed = True
-                    stripped += 1
+                    n_block += 1
             new_lines.append(json.dumps(x, default=str) if line_changed else line.decode("utf-8"))
 
         if changed:
             blob = zlib.compress("\n".join(new_lines).encode("utf-8"), 6)
+            if not room(len(data) + len(blob) + 2 * page):
+                for tup in counted:                      # this block waits for the next round: undo its counting
+                    if seen_counts[tup] <= 1:
+                        seen_counts.pop(tup, None)
+                    else:
+                        seen_counts[tup] -= 1
+                seen_acct_src.difference_update(added)
+                return stripped
+            if undo is not None:
+                undo.rows("auth_block", [row])
+                undo.auth_post(bid, hashlib.sha256(blob).hexdigest())
             con.execute("UPDATE auth_block SET data = ? WHERE id = ?", (blob, bid))
+            st.setdefault("touched_blocks", set()).add(bid)
+            stripped += n_block
+        a["pos"] += 1
+    st["auth_done"] = True
     return stripped
-
-
-def _vacuum_in_place(db_path: Path, con: sqlite3.Connection, *,
-                     pre_swap_check=None, swap_lock=None, log=None) -> tuple[bool, bool]:
-    """Compact SQLite in place with `VACUUM` (never copy-then-replace), so SQLite serializes
-    with all concurrent writers and no acknowledged WAL commit can ever be lost.
-    Returns (vacuumed, aborted)."""
-    log = log or (lambda _m: None)
-    db_size = db_path.stat().st_size if db_path.is_file() else 0
-    try:
-        free = shutil.disk_usage(str(db_path.parent)).free
-    except OSError:
-        free = 0
-    needed = max(256 * 1024 * 1024, min(db_size, 4 * 1024 * 1024 * 1024))
-    if free < needed:
-        log(f"Skipping VACUUM of {db_path.name}: only {free / 2**30:.1f} GB free (need {needed / 2**30:.1f} GB safety margin)")
-        return False, False
-
-    lock = swap_lock if swap_lock is not None else _SWAP_LOCK
-    with lock:
-        if pre_swap_check is not None and not pre_swap_check():
-            log(f"Aborted VACUUM of {db_path.name}: app or investigation became busy")
-            return False, True
-        try:
-            con.execute("VACUUM")
-            try:
-                con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-            except sqlite3.OperationalError:
-                pass
-            chk = con.execute("PRAGMA quick_check").fetchone()
-            if not chk or str(chk[0]).lower() != "ok":
-                log(f"Post-VACUUM quick_check returned {chk}")
-                return False, False
-            return True, False
-        except sqlite3.OperationalError as e:
-            log(f"In-place VACUUM deferred ({e}); database left intact")
-            return False, True
-        except sqlite3.Error as e:
-            log(f"In-place VACUUM failed ({e}); database left intact")
-            return False, False
 
 
 def _invariant_counts(con: sqlite3.Connection, tables: set[str]) -> dict:
@@ -1415,6 +1513,12 @@ def _invariant_counts(con: sqlite3.Connection, tables: set[str]) -> dict:
     if "auth_block" in tables:
         out["auth_events"] = int(con.execute("SELECT coalesce(sum(n), 0) FROM auth_block").fetchone()[0] or 0)
     return out
+
+
+def _pruned_counts(con: sqlite3.Connection, tables: set[str]) -> dict:
+    """Row counts of the tables pruning removes rows from."""
+    return {t: int(con.execute(f"SELECT count(*) FROM {t}").fetchone()[0] or 0)
+            for t in ("kind_ex", "sample_ev") if t in tables}
 
 
 def _protected_proof_snapshot(
@@ -1568,94 +1672,379 @@ def _report_parity_digest(ed: Path, errors: list | None = None) -> tuple[str, li
         return None
 
 
-def _backup_sqlite(src_con: sqlite3.Connection, dst_path: Path) -> bool:
-    """Create a read-only safety snapshot of mapper.db using SQLite's online backup API.
-    Never overwrites or unlinks an existing `dst_path`: creates a unique temp file exclusively
-    (`O_CREAT | O_EXCL`) and publishes to `dst_path` with a no-replace hard link (`os.link`).
-    When `src_con` already holds BEGIN IMMEDIATE (no writes yet), backs up through a separate
-    read-only connection to avoid self-deadlocking SQLite's backup API while keeping writers locked out.
-    For manual owner-initiated inspection/restore only; NEVER auto-restored over live data."""
-    dst_path = Path(dst_path)
-    if dst_path.exists():
-        return False
-    tmp_path = dst_path.parent / f".{dst_path.name}.{os.getpid()}.{threading.get_ident()}.{time.time_ns()}.tmp"
-    fd = None
+def _round_budget(free: int) -> int:
+    """Extra disk one pruning round may use: a sixteenth of the free space, between ROUND_MIN and ROUND_MAX.
+    Never derived from the database size."""
+    return min(ROUND_MAX, max(ROUND_MIN, int(free) // 16))
+
+
+def _free_bytes(p: Path) -> int:
     try:
-        fd = os.open(str(tmp_path), os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+        return int(shutil.disk_usage(str(p)).free)
     except OSError:
-        return False
-    finally:
-        if fd is not None:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-    bcon = None
-    rcon = None
+        return 0
+
+
+def _fsize(p: Path) -> int:
     try:
-        bcon = sqlite3.connect(str(tmp_path), timeout=15)
-        if src_con.in_transaction:
-            row = src_con.execute("PRAGMA database_list").fetchone()
-            src_file = Path(row[2]) if row and row[2] else None
-            if src_file is not None and src_file.is_file():
-                rcon = sqlite3.connect(f"file:{src_file.as_posix()}?mode=ro", uri=True, timeout=15)
-                rcon.backup(bcon)
-            else:
-                src_con.backup(bcon)
-        else:
-            src_con.backup(bcon)
-        chk = bcon.execute("PRAGMA quick_check").fetchone()
-        if not chk or str(chk[0]).lower() != "ok":
-            return False
-        bcon.close()
-        bcon = None
-        if rcon is not None:
-            rcon.close()
-            rcon = None
-        # Atomic no-replace publish: raises FileExistsError if dst_path already exists.
+        return Path(p).stat().st_size
+    except OSError:
+        return 0
+
+
+def _checkpoint(con: sqlite3.Connection) -> tuple[int, int, int]:
+    """PRAGMA wal_checkpoint(TRUNCATE): (busy, log frames, checkpointed frames)."""
+    row = con.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+    return (int(row[0]), int(row[1]), int(row[2])) if row else (1, -1, -1)
+
+
+def _ensure_db_id(con: sqlite3.Connection) -> str:
+    """A persistent identity for this database, so an undo file can never be applied to another one."""
+    con.execute("CREATE TABLE IF NOT EXISTS mapper_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+    have = _mapper_meta_get(con, "db_id")
+    if have:
+        return have
+    con.execute("BEGIN IMMEDIATE")
+    try:
+        have = _mapper_meta_get(con, "db_id")
+        if not have:
+            have = uuid.uuid4().hex
+            _mapper_meta_set(con, "db_id", have)
+        con.execute("COMMIT")
+    except BaseException:
+        con.execute("ROLLBACK")
+        raise
+    return have
+
+
+class _UndoConflict(RuntimeError):
+    """The undo file does not match the database as it is now; nothing was applied."""
+
+
+class _Undo:
+    """The rows one pruning round removes or rewrites, kept in a small rollback-journalled SQLite file next to the
+    store (never a copy of the store). Its whole content is one transaction: it exists, committed, before the
+    store's own COMMIT, so a crash at any point leaves either nothing to undo or a complete undo."""
+
+    def __init__(self, path: Path, src: sqlite3.Connection, db_id: str, round_id: str):
+        self.path = Path(path)
+        fd = os.open(str(self.path), os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)   # never clobbers another undo
+        os.close(fd)
+        self._src = src
+        self._cols: dict[str, list[str]] = {}
+        self.n: dict[str, int] = {}                 # rows kept per table, to check the round removed nothing else
+        self.con = sqlite3.connect(str(self.path), isolation_level=None, timeout=BUSY_TIMEOUT_S)
         try:
-            os.link(str(tmp_path), str(dst_path))
-        except FileExistsError:
-            return False
-        except OSError:
-            if dst_path.exists():
-                return False
-            os.rename(str(tmp_path), str(dst_path))
-            return True
-        return True
-    except sqlite3.Error:
-        return False
+            self.con.execute("PRAGMA journal_mode=DELETE")
+            self.con.execute("PRAGMA synchronous=FULL")
+            self.con.execute("PRAGMA cache_size=-1024")
+            self.con.execute("BEGIN")
+            self.con.execute("CREATE TABLE u_meta_info (k TEXT PRIMARY KEY, v TEXT)")
+            self.con.executemany("INSERT INTO u_meta_info VALUES (?, ?)", (("db_id", db_id), ("round", round_id)))
+            self.con.execute("CREATE TABLE u_auth_post (id INTEGER PRIMARY KEY, sha TEXT)")
+            self.con.execute("CREATE TABLE u_meta (key TEXT PRIMARY KEY, existed INTEGER, old TEXT, new TEXT)")
+        except BaseException:
+            self.remove()
+            raise
+
+    def rows(self, tbl: str, rows) -> None:
+        cols = self._cols.get(tbl)
+        if cols is None:
+            cols = self._cols[tbl] = [r[1] for r in self._src.execute(f"PRAGMA main.table_info({tbl})")]
+            self.con.execute(f"CREATE TABLE u_{tbl} ({', '.join(chr(34) + c + chr(34) for c in cols)})")
+        rows = list(rows)
+        self.con.executemany(f"INSERT INTO u_{tbl} VALUES ({', '.join('?' * len(cols))})", rows)
+        self.n[tbl] = self.n.get(tbl, 0) + len(rows)
+
+    def auth_post(self, bid: int, sha: str) -> None:
+        self.con.execute("INSERT OR REPLACE INTO u_auth_post VALUES (?, ?)", (bid, sha))
+
+    def meta(self, key: str, old: str | None, new: str) -> None:
+        self.con.execute("INSERT OR REPLACE INTO u_meta VALUES (?, ?, ?, ?)", (key, int(old is not None), old, new))
+
+    def size(self) -> int:
+        return _fsize(self.path) + _fsize(Path(str(self.path) + "-journal"))
+
+    def commit(self) -> None:
+        self.con.execute("COMMIT")
+
+    def close(self) -> None:
+        if self.con is not None:
+            try:
+                if self.con.in_transaction:
+                    self.con.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            self.con.close()
+            self.con = None
+
+    def remove(self) -> None:
+        self.close()
+        _remove_undo(self.path.parent)
+
+
+def _remove_undo(ed: Path) -> None:
+    for name in (UNDO_NAME, UNDO_NAME + "-journal", UNDO_REASON):
+        (Path(ed) / name).unlink(missing_ok=True)
+
+
+def _set_meta_with_undo(con: sqlite3.Connection, undo: _Undo, key: str, value: str) -> None:
+    undo.meta(key, _mapper_meta_get(con, key), str(value))
+    _mapper_meta_set(con, key, str(value))
+
+
+def _undo_info(undo_path: Path) -> tuple[set, dict]:
+    """Table names and u_meta_info of an undo file; opening it rolls a torn undo back."""
+    u = sqlite3.connect(str(undo_path), isolation_level=None, timeout=BUSY_TIMEOUT_S)
+    try:
+        names = {r[0] for r in u.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        info = dict(u.execute("SELECT k, v FROM u_meta_info").fetchall()) if "u_meta_info" in names else {}
     finally:
-        if rcon is not None:
-            rcon.close()
-        if bcon is not None:
-            bcon.close()
-        tmp_path.unlink(missing_ok=True)
+        u.close()
+    return names, info
+
+
+def _drop_uncommitted_undo(ed: Path, db_path: Path, log) -> None:
+    """An undo whose round never committed (a crash before the store's COMMIT) holds nothing the store lacks:
+    remove it so it does not wait for the owner. An undo of a committed round, or of another database, stays."""
+    undo_path = ed / UNDO_NAME
+    if not undo_path.is_file() or not db_path.is_file():
+        return
+    try:
+        _names, info = _undo_info(undo_path)
+        if info:
+            con = sqlite3.connect(str(db_path), timeout=BUSY_TIMEOUT_S)
+            try:
+                if info.get("db_id") != _mapper_meta_get(con, "db_id"):
+                    return
+                if _mapper_meta_get(con, "compact_round") == info.get("round"):
+                    return
+            finally:
+                con.close()
+    except sqlite3.Error:
+        return
+    _remove_undo(ed)
+    log("An interrupted compaction round never committed; its undo file was removed (nothing had changed)")
+
+
+def _apply_undo(con: sqlite3.Connection, undo_path: Path) -> str:
+    """Put a round's removed rows back, in one transaction, only when the store is exactly as that round left it.
+    Returns "applied", or "discarded" when the round never committed (an incomplete undo, or the store does not
+    carry the round's marker). Raises _UndoConflict, applying nothing, when the undo belongs to another database or
+    another writer changed any row the undo would restore."""
+    undo_path = Path(undo_path)
+    names, info = _undo_info(undo_path)
+    if not info:
+        return "discarded"
+    if info.get("db_id") != _mapper_meta_get(con, "db_id"):
+        raise _UndoConflict("the undo file belongs to a different database")
+    if _mapper_meta_get(con, "compact_round") != info.get("round"):
+        return "discarded"
+    con.execute("ATTACH DATABASE ? AS u", (str(undo_path),))
+    try:
+        con.execute("BEGIN IMMEDIATE")
+        try:
+            if _mapper_meta_get(con, "compact_round") != info.get("round"):
+                con.execute("ROLLBACK")
+                return "discarded"
+            conflicts = []
+            if "u_kind_ex" in names:
+                n = con.execute("SELECT count(*) FROM u.u_kind_ex x JOIN main.kind_ex k "
+                                "ON k.run = x.run AND k.tag = x.tag AND k.sig = x.sig AND k.hr = x.hr").fetchone()[0]
+                if n:
+                    conflicts.append(f"{n} removed example(s) were written again")
+            if "u_sample_ev" in names:
+                n = con.execute("SELECT count(*) FROM u.u_sample_ev x WHERE EXISTS "
+                                "(SELECT 1 FROM main.sample_ev e WHERE e.id = x.id OR e.h = x.h)").fetchone()[0]
+                if n:
+                    conflicts.append(f"{n} removed event(s) were stored again")
+            if "u_auth_block" in names:
+                n = 0
+                for bid, sha in con.execute("SELECT id, sha FROM u.u_auth_post").fetchall():
+                    row = con.execute("SELECT data FROM main.auth_block WHERE id = ?", (bid,)).fetchone()
+                    if row is None or hashlib.sha256(row[0]).hexdigest() != sha:
+                        n += 1
+                if n:
+                    conflicts.append(f"{n} authentication block(s) changed")
+            for key, _existed, _old, new in con.execute("SELECT key, existed, old, new FROM u.u_meta").fetchall():
+                if _mapper_meta_get(con, key) != new:
+                    conflicts.append(f"marker {key} changed")
+            if conflicts:
+                con.execute("ROLLBACK")
+                raise _UndoConflict("the database changed since the round (" + "; ".join(conflicts) + ")")
+            restore = [t for t in ("kind_ex", "sample_ev") if f"u_{t}" in names]
+            for t in restore:
+                con.execute(f"INSERT INTO main.{t} SELECT * FROM u.u_{t}")
+            if "u_auth_block" in names:
+                con.execute("INSERT OR REPLACE INTO main.auth_block SELECT * FROM u.u_auth_block")
+                restore.append("auth_block")
+            for key, existed, old, _new in con.execute("SELECT key, existed, old, new FROM u.u_meta").fetchall():
+                if existed:
+                    _mapper_meta_set(con, key, old)
+                else:
+                    con.execute("DELETE FROM main.mapper_meta WHERE key = ?", (key,))
+            for t in restore:
+                if con.execute(f"SELECT 1 FROM (SELECT * FROM u.u_{t} EXCEPT SELECT * FROM main.{t}) LIMIT 1").fetchone():
+                    raise sqlite3.DatabaseError(f"undo verification failed for {t}")
+            con.execute("COMMIT")
+        except BaseException:
+            if con.in_transaction:
+                con.execute("ROLLBACK")
+            raise
+    finally:
+        con.execute("DETACH DATABASE u")
+    return "applied"
+
+
+def _copy_back(src: sqlite3.Connection, dst: sqlite3.Connection) -> int:
+    """Copy the converted file over the store through SQLite (the store's rollback journal makes it crash safe).
+    Returns the largest journal size seen."""
+    jp = Path(dst.execute("PRAGMA database_list").fetchone()[2] + "-journal")
+    peak = [0]
+
+    def progress(_status, _remaining, _total):
+        peak[0] = max(peak[0], _fsize(jp))
+    src.backup(dst, pages=4096, progress=progress)
+    return max(peak[0], _fsize(jp))
+
+
+def _return_space(db_path: Path, budget: int, *, pre_swap_check=None, swap_lock=None, log=None) -> dict:
+    """Give the pages pruning freed back to the disk without ever needing room for a copy of the whole store:
+    - incremental stores: PRAGMA incremental_vacuum in chunks of at most `budget`, checkpointed in between;
+    - older stores: converted once to incremental mode only when the disk has room for twice the remaining data
+      plus FREE_RESERVE; otherwise the freed pages stay inside the file for new pulls to reuse.
+    Plain VACUUM is never used."""
+    log = log or (lambda _m: None)
+    db_path = Path(db_path)
+    out = {"method": "none", "shrunk": False, "reusable_bytes": 0, "peak_extra_bytes": 0, "aborted": False}
+    con = sqlite3.connect(str(db_path), isolation_level=None, timeout=BUSY_TIMEOUT_S)
+    try:
+        con.execute(f"PRAGMA busy_timeout={BUSY_TIMEOUT_S * 1000}")
+        page = int(con.execute("PRAGMA page_size").fetchone()[0] or 4096)
+        av = int(con.execute("PRAGMA auto_vacuum").fetchone()[0] or 0)
+        free_pages = int(con.execute("PRAGMA freelist_count").fetchone()[0] or 0)
+        pages = int(con.execute("PRAGMA page_count").fetchone()[0] or 0)
+        if not free_pages:
+            return out
+        if av == 2:
+            before = _fsize(db_path)
+            wal = Path(str(db_path) + "-wal")
+            chunk = max(1, int(budget) // page)
+            while True:
+                n = int(con.execute("PRAGMA freelist_count").fetchone()[0] or 0)
+                if not n:
+                    break
+                # executescript runs the pragma to completion; execute() would step it once, freeing one page
+                con.executescript(f"PRAGMA incremental_vacuum({int(min(n, chunk))});")
+                out["peak_extra_bytes"] = max(out["peak_extra_bytes"], _fsize(wal))
+                busy, frames, done = _checkpoint(con)
+                if busy or frames != done:
+                    log("Returning space paused: the database is in use; the rest is returned next time")
+                    break
+            out.update(method="incremental", shrunk=_fsize(db_path) < before,
+                       reusable_bytes=int(con.execute("PRAGMA freelist_count").fetchone()[0] or 0) * page)
+            return out
+        live = (pages - free_pages) * page
+        out["reusable_bytes"] = free_pages * page
+        if av == 0 and _free_bytes(db_path.parent) >= 2 * live + FREE_RESERVE:
+            con.close()
+            con = None
+            out.update(_rewrite_incremental(db_path, pre_swap_check=pre_swap_check, swap_lock=swap_lock, log=log))
+            if out["method"] == "rewrite":
+                out["reusable_bytes"] = 0
+            return out
+        log(f"{db_path.name}: {free_pages * page / 2**20:,.1f} MB freed inside the file, kept for new pulls to reuse "
+            "(the disk has no room to rewrite it; its size on disk is unchanged)")
+        return out
+    finally:
+        if con is not None:
+            con.close()
+
+
+def _rewrite_incremental(db_path: Path, *, pre_swap_check=None, swap_lock=None, log=None) -> dict:
+    """Convert an older store to incremental auto-vacuum once, crash safe: under an exclusive lock held by one
+    connection in rollback-journal mode, VACUUM INTO a checked copy, then copy it back through SQLite (a crash
+    rolls the store back from its journal); other writers wait on the lock and commit afterwards."""
+    log = log or (lambda _m: None)
+    ed = db_path.parent
+    out = {"method": "none", "shrunk": False, "peak_extra_bytes": 0, "aborted": False}
+    lock = swap_lock if swap_lock is not None else _SWAP_LOCK
+    with lock:
+        for stale in ed.glob(".mapper.convert.*.tmp*"):
+            stale.unlink(missing_ok=True)
+        if pre_swap_check is not None and not pre_swap_check():
+            log(f"Returning space of {db_path.name} deferred: app or investigation became busy")
+            out["aborted"] = True
+            return out
+        tmp = ed / f".mapper.convert.{os.getpid()}.tmp"
+        before = _fsize(db_path)
+        con = sqlite3.connect(str(db_path), isolation_level=None, timeout=BUSY_TIMEOUT_S)
+        switched = False
+        try:
+            con.execute("PRAGMA busy_timeout=2000")
+            try:
+                mode = str(con.execute("PRAGMA journal_mode=DELETE").fetchone()[0]).lower()
+            except sqlite3.OperationalError:
+                mode = ""
+            if mode != "delete":
+                log(f"Returning space of {db_path.name} deferred: other connections have it open")
+                return out
+            switched = True
+            con.execute(f"PRAGMA busy_timeout={BUSY_TIMEOUT_S * 1000}")
+            con.execute("PRAGMA locking_mode=EXCLUSIVE")
+            con.execute("BEGIN EXCLUSIVE")
+            con.execute("COMMIT")                       # the exclusive lock stays with this connection
+            con.execute("PRAGMA auto_vacuum=INCREMENTAL")
+            con.execute("VACUUM INTO ?", (str(tmp),))
+            src = sqlite3.connect(str(tmp), isolation_level=None)
+            try:
+                tables = {r[0] for r in src.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                if (str(src.execute("PRAGMA quick_check").fetchone()[0]).lower() != "ok"
+                        or int(src.execute("PRAGMA auto_vacuum").fetchone()[0]) != 2):
+                    raise sqlite3.DatabaseError("the converted copy failed its check")
+                counts = _invariant_counts(src, tables)
+                journal_peak = _copy_back(src, con)
+            finally:
+                src.close()
+            out["peak_extra_bytes"] = _fsize(tmp) + journal_peak
+            if (str(con.execute("PRAGMA quick_check").fetchone()[0]).lower() != "ok"
+                    or _invariant_counts(con, tables) != counts):
+                raise sqlite3.DatabaseError("the rewritten store failed its check")
+            out.update(method="rewrite", shrunk=_fsize(db_path) < before)
+        except sqlite3.Error as e:
+            log(f"Returning space of {db_path.name} failed ({e})")
+            if con.in_transaction:
+                con.execute("ROLLBACK")
+        finally:
+            if switched:
+                try:
+                    con.execute("PRAGMA locking_mode=NORMAL")
+                    con.execute("PRAGMA journal_mode=WAL").fetchall()
+                except sqlite3.Error as e:
+                    log(f"{db_path.name} stays in rollback-journal mode until the next pull opens it ({e})")
+            con.close()
+            for p in (tmp, Path(str(tmp) + "-journal")):
+                p.unlink(missing_ok=True)
+    return out
 
 
 def compact_mapper_db(ed: Path, *, pre_swap_check=None, swap_lock=None, log=None) -> dict:
-    """Compact entities/mapper.db safely in place using SQLite's own ACID transactions:
-    - Holds the per-investigation exclusive OS lock (`entities/compact.lock`, released automatically
-      if the process dies); overlapping callers get an immediate `busy` refusal with no stealing.
-    - Refuses compaction if `mapper.backup.db` already exists (even when `mapper.db` is absent).
-    - Requires enough disk space and an exclusively created `mapper.backup.db` safety copy BEFORE pruning
-      (no space for backup means do not prune; never overwrites an existing copy; never auto-restored).
-    - Recomputes `_anomalous_context` INSIDE `BEGIN IMMEDIATE` so no concurrent writer can slip a new
-      anomalous hit between context analysis and pruning.
-    - Verifies table invariants AND exact protected proof parity (kind_ex examples + auth_block raw)
-      inside the transaction before `COMMIT` (SQLite `ROLLBACK` on any mismatch).
-    - Keeps `mapper.backup.db` unless post-VACUUM `PRAGMA quick_check`, protected proof parity, AND
-      end-to-end report + Credentials found parity all pass cleanly; only the call that created a copy
-      may ever remove it."""
+    """Compact entities/mapper.db in place without ever needing disk space proportional to the store:
+    - Holds the per-investigation exclusive OS lock; overlapping callers get an immediate `busy` refusal.
+    - Refuses while a kept undo (or a legacy `mapper.backup.db`) awaits the owner's review.
+    - Prunes in bounded rounds (`_round_budget` of the free space, never the store size). Each round runs in one
+      BEGIN IMMEDIATE transaction, checks the table invariants and the protected proof before COMMIT, and keeps the
+      rows it removes in a small undo file committed before the store's COMMIT.
+    - After each round the report and Credentials found must be identical; otherwise the round is undone
+      automatically from its undo file. Only an undo that cannot be applied stays for the owner.
+    - Then returns the freed pages to the disk when that needs no copy of the store (`_return_space`)."""
     log = log or (lambda _m: None)
     ed = Path(ed)
     db_path = ed / "mapper.db"
-    backup_path = ed / "mapper.backup.db"
-    reason_path = ed / "mapper.backup.reason.txt"
     if not ed.is_dir():
         return {"bytes_before": 0, "bytes_after": 0, "reclaimed_bytes": 0,
-                "vacuumed": False, "aborted": False, "failed": False, "busy": False,
-                "rolled_back": False, "backup_removed": False, "recovery_pending": False, "reason": ""}
+                "vacuumed": False, "shrunk": False, "aborted": False, "failed": False, "busy": False,
+                "rolled_back": False, "undo_removed": False, "recovery_pending": False, "reason": ""}
 
     lock = _InvCompactLock(_lock_path_for(ed))
     if not lock.acquire():
@@ -1665,12 +2054,12 @@ def compact_mapper_db(ed: Path, *, pre_swap_check=None, swap_lock=None, log=None
         return {
             "bytes_before": before, "bytes_after": before, "reclaimed_bytes": 0,
             "kind_ex_dropped": 0, "auth_raw_stripped": 0,
-            "vacuumed": False, "aborted": True, "failed": True, "busy": True,
-            "rolled_back": False, "backup_removed": False,
-            "recovery_pending": backup_path.is_file(), "reason": msg,
+            "vacuumed": False, "shrunk": False, "aborted": True, "failed": True, "busy": True,
+            "rolled_back": False, "undo_removed": False,
+            "recovery_pending": _recovery_status(ed)[0], "reason": msg,
         }
     try:
-        # Under the lock: check for an outstanding recovery copy even when mapper.db is absent.
+        _drop_uncommitted_undo(ed, db_path, log)
         rec_pending, rec_reason = _recovery_status(ed)
         if rec_pending:
             before = _dir_size(db_path) + _dir_size(Path(str(db_path) + "-wal")) if db_path.is_file() else 0
@@ -1678,232 +2067,248 @@ def compact_mapper_db(ed: Path, *, pre_swap_check=None, swap_lock=None, log=None
             return {
                 "bytes_before": before, "bytes_after": before, "reclaimed_bytes": 0,
                 "kind_ex_dropped": 0, "auth_raw_stripped": 0,
-                "vacuumed": False, "aborted": True, "failed": True, "busy": False,
-                "rolled_back": False, "backup_removed": False,
+                "vacuumed": False, "shrunk": False, "aborted": True, "failed": True, "busy": False,
+                "rolled_back": False, "undo_removed": False,
                 "recovery_pending": True, "reason": rec_reason,
             }
         if not db_path.is_file():
             return {"bytes_before": 0, "bytes_after": 0, "reclaimed_bytes": 0,
-                    "vacuumed": False, "aborted": False, "failed": False, "busy": False,
-                    "rolled_back": False, "backup_removed": False, "recovery_pending": False, "reason": ""}
-        return _compact_mapper_db_locked(
-            ed, db_path, backup_path, reason_path,
-            pre_swap_check=pre_swap_check, swap_lock=swap_lock, log=log,
-        )
+                    "vacuumed": False, "shrunk": False, "aborted": False, "failed": False, "busy": False,
+                    "rolled_back": False, "undo_removed": False, "recovery_pending": False, "reason": ""}
+        return _compact_mapper_db_locked(ed, db_path, pre_swap_check=pre_swap_check, swap_lock=swap_lock, log=log)
     finally:
         lock.release()
 
 
-def _compact_mapper_db_locked(
-    ed: Path, db_path: Path, backup_path: Path, reason_path: Path, *,
-    pre_swap_check=None, swap_lock=None, log=None,
-) -> dict:
+def _compact_mapper_db_locked(ed: Path, db_path: Path, *, pre_swap_check=None, swap_lock=None, log=None) -> dict:
     log = log or (lambda _m: None)
-    before = _dir_size(db_path) + _dir_size(Path(str(db_path) + "-wal"))
-    con = sqlite3.connect(str(db_path), isolation_level=None, timeout=BUSY_TIMEOUT_S)
-    aborted = False
-    failed = False
-    reason = ""
-    rolled_back = False
-    kind_ex_dropped = 0
-    auth_raw_stripped = 0
-    vacuumed = False
-    made_backup = False
-    backup_removed = False
-    try:
-        con.execute(f"PRAGMA busy_timeout={BUSY_TIMEOUT_S * 1000}")
-        # 1. Check disk space for mandatory safety backup before starting; backup itself runs INSIDE BEGIN IMMEDIATE.
+    wal = Path(str(db_path) + "-wal")
+    undo_path = ed / UNDO_NAME
+    before = _dir_size(db_path) + _dir_size(wal)
+    r = {"kind_ex_dropped": 0, "auth_raw_stripped": 0, "aborted": False, "failed": False, "rolled_back": False,
+         "reason": "", "rounds": 0, "peak_extra_bytes": 0, "budget_bytes": 0, "max_slice_bytes": 0,
+         "undo_removed": False, "method": "none", "shrunk": False, "reusable_bytes": 0, "round_seconds": []}
+    need = FREE_RESERVE + ROUND_MIN
+    free = _free_bytes(ed)
+    budget = _round_budget(free)
+    if free < need:
+        r.update(aborted=True, failed=True,
+                 reason=(f"not enough free disk space to compact safely ({free / 2**20:,.0f} MB free, "
+                         f"{need / 2**20:,.0f} MB needed); nothing was changed"))
+        log(f"Skipping mapper.db pruning: {r['reason']}")
+    else:
+        con = sqlite3.connect(str(db_path), isolation_level=None, timeout=BUSY_TIMEOUT_S)
         try:
-            free = shutil.disk_usage(str(db_path.parent)).free
-        except OSError:
-            free = 0
-        if before > 0:
-            needed = max(256 * 1024 * 1024, before * 2)
-            if free < needed:
-                reason = (f"insufficient disk space for mandatory safety backup "
-                          f"({free / 2**20:,.1f} MB free, need {needed / 2**20:,.1f} MB)")
-                log(f"Skipping mapper.db pruning: {reason}")
-                aborted = True
-                failed = True
-
-        parity_before = None
-        proof_before = None
-        tables: set[str] = set()
-
-        if not aborted:
-            # 2. Single BEGIN IMMEDIATE transaction serializes with all other writers cleanly;
-            #    re-check recovery status, compute _anomalous_context, take exclusive safety backup,
-            #    and compute pre-prune parity digest INSIDE the write lock.
-            try:
-                con.execute("BEGIN IMMEDIATE")
-                rec_now, rec_now_reason = _recovery_status(ed)
-                if rec_now:
+            con.execute(f"PRAGMA busy_timeout={BUSY_TIMEOUT_S * 1000}")
+            con.execute(f"PRAGMA cache_size=-{CACHE_BYTES // 1024}")   # dirty pages spill to the measured log
+            db_id = _ensure_db_id(con)
+            _prune_rounds(con, ed, db_id, undo_path, wal, r, log)
+        except BaseException as exc:
+            if con.in_transaction:
+                try:
                     con.execute("ROLLBACK")
-                    reason = rec_now_reason
-                    aborted = True
-                    failed = True
-                    log(f"Refusing mapper.db compaction: {reason}")
-                else:
-                    tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-                    anom_hours, anom_windows, anom_ok = _anomalous_context(ed, con, tables)
-                    if not anom_ok:
-                        con.execute("ROLLBACK")
-                        reason = "anomaly analysis unavailable (fail-closed protection)"
-                        aborted = True
-                        failed = True
-                        log(f"Skipping mapper.db pruning: {reason}")
-                    else:
-                        if before > 0:
-                            made_backup = _backup_sqlite(con, backup_path)
-                            if not made_backup:
-                                con.execute("ROLLBACK")
-                                reason = "failed to create mandatory safety backup"
-                                log(f"Skipping mapper.db pruning: {reason}")
-                                aborted = True
-                                failed = True
-                        if not aborted:
-                            parity_errs: list = []
-                            parity_before = _report_parity_digest(ed, parity_errs)
-                            if parity_before is None:
-                                # Nothing pruned yet: undo, drop the identical copy this call made, keep no recovery state.
-                                con.execute("ROLLBACK")
-                                if made_backup:
-                                    backup_path.unlink(missing_ok=True)
-                                    made_backup = False
-                                reason = ("report could not be checked before pruning"
-                                          f" ({', '.join(parity_errs) or 'no report'}); nothing was changed")
-                                aborted = True
-                                failed = True
-                                log(f"Skipping mapper.db pruning: {reason}")
-                        if not aborted:
-                            inv_before = _invariant_counts(con, tables)
-                            proof_before = _protected_proof_snapshot(con, tables, anom_hours, anom_windows)
-                            kind_ex_dropped = _compact_kind_ex(con, tables, anom_hours, anom_windows)
-                            auth_raw_stripped = _compact_auth_blocks(con, tables, anom_hours)
-                            _mapper_meta_set(con, "compacted_version", str(COMPACT_VERSION))
-                            _mapper_meta_set(con, "compacted_at", str(time.time()))
-                            inv_after = _invariant_counts(con, tables)
-                            proof_ok, proof_err = _verify_protected_proof(con, tables, proof_before)
-                            if inv_after != inv_before or not proof_ok:
-                                con.execute("ROLLBACK")
-                                kind_ex_dropped = 0
-                                auth_raw_stripped = 0
-                                aborted = True
-                                failed = True
-                                rolled_back = True
-                                reason = proof_err or f"invariant mismatch (before={inv_before}, after={inv_after})"
-                                log(f"Aborted mapper.db prune via SQLite ROLLBACK: {reason}")
-                            else:
-                                con.execute("COMMIT")
-            except BaseException as exc:
-                if con.in_transaction:
-                    try:
-                        con.execute("ROLLBACK")
-                    except sqlite3.Error:
-                        pass
-                kind_ex_dropped = 0
-                auth_raw_stripped = 0
-                aborted = True
-                failed = True
-                rolled_back = True
-                reason = f"mapper.db prune interrupted ({type(exc).__name__}: {exc})"
-                log(f"{reason}; rolled back via SQLite transaction")
-                if isinstance(exc, KeyboardInterrupt):
-                    raise
-
-            if not aborted:
-                page_size = int(con.execute("PRAGMA page_size").fetchone()[0] or 4096)
-                freelist = int(con.execute("PRAGMA freelist_count").fetchone()[0] or 0)
-                should_vacuum = bool(
-                    kind_ex_dropped or auth_raw_stripped or (page_size * freelist >= MIN_VACUUM_FREELIST)
-                )
-                if should_vacuum:
-                    vacuumed, vac_aborted = _vacuum_in_place(
-                        db_path, con, pre_swap_check=pre_swap_check, swap_lock=swap_lock, log=log,
-                    )
-                    if vac_aborted:
-                        aborted = True
-                        failed = True
-                        reason = "in-place VACUUM aborted or deferred"
-                chk = con.execute("PRAGMA quick_check").fetchone()
-                qc_ok = bool(chk and str(chk[0]).lower() == "ok")
-                post_proof_ok, post_proof_err = (
-                    _verify_protected_proof(con, tables, proof_before)
-                    if proof_before is not None else (False, "missing proof snapshot")
-                )
-                after_errs: list = []
-                parity_after = _report_parity_digest(ed, after_errs) if (qc_ok and post_proof_ok and not aborted) else None
-                parity_ok = bool(parity_before is not None and parity_after is not None and parity_after == parity_before)
-                if made_backup and qc_ok and post_proof_ok and parity_ok and not aborted:
-                    # Strictly only the call that created backup_path may remove it.
-                    backup_path.unlink(missing_ok=True)
-                    reason_path.unlink(missing_ok=True)
-                    backup_removed = True
-                else:
-                    # Any post-prune quick_check, proof, or report parity failure MUST fail & keep backup.
-                    if not qc_ok or not post_proof_ok or not parity_ok or aborted:
-                        aborted = True
-                        failed = True
-                        fail_parts = []
-                        if not qc_ok:
-                            fail_parts.append("SQLite quick_check failed")
-                        if not post_proof_ok:
-                            fail_parts.append(f"protected proof parity failed ({post_proof_err})")
-                        if not parity_ok:
-                            if parity_after is None:
-                                fail_parts.append("report could not be checked after compaction"
-                                                  f" ({', '.join(after_errs) or 'not run'})")
-                            else:
-                                fail_parts.append("report/credentials parity mismatch")
-                        if reason and reason not in fail_parts:
-                            fail_parts.append(reason)
-                        reason = "; ".join(fail_parts) or "post-compaction verification failed"
-                    if made_backup:
-                        _write_recovery_reason(ed, reason)
-                        log(f"Keeping {backup_path.name} for safety ({reason})")
-            elif made_backup and reason:
-                _write_recovery_reason(ed, reason)
-    finally:
-        if con.in_transaction:
-            try:
-                con.execute("ROLLBACK")
-            except sqlite3.Error:
-                pass
-        con.close()
-
-    after = _dir_size(db_path) + _dir_size(Path(str(db_path) + "-wal"))
+                except sqlite3.Error:
+                    pass
+            r.update(aborted=True, failed=True, rolled_back=True,
+                     reason=f"mapper.db prune interrupted ({type(exc).__name__}: {exc})")
+            log(f"{r['reason']}; the round in progress was rolled back")
+            if isinstance(exc, KeyboardInterrupt):
+                raise
+        finally:
+            con.close()
+        budget = max(r["budget_bytes"], budget)
+        if not r["aborted"]:
+            sp = _return_space(db_path, _round_budget(_free_bytes(ed)), pre_swap_check=pre_swap_check,
+                               swap_lock=swap_lock, log=log)
+            r["peak_extra_bytes"] = max(r["peak_extra_bytes"], sp["peak_extra_bytes"])
+            r.update(method=sp["method"], shrunk=sp["shrunk"], reusable_bytes=sp["reusable_bytes"])
+            if sp.get("aborted"):
+                r.update(aborted=True, failed=True, reason="returning space aborted or deferred")
+    after = _dir_size(db_path) + _dir_size(wal)
     reclaimed = max(0, before - after)
     log(
-        f"Compacted mapper.db ({before / 2**20:,.1f} MB -> {after / 2**20:,.1f} MB, "
-        f"reclaimed {reclaimed / 2**20:,.1f} MB; kind_ex -{kind_ex_dropped:,}, "
-        f"auth_raw -{auth_raw_stripped:,}, vacuum={'yes' if vacuumed else 'no'}, "
-        f"aborted={'yes' if aborted else 'no'}, failed={'yes' if failed else 'no'}, "
-        f"rolled_back={'yes' if rolled_back else 'no'})"
+        f"Compacted mapper.db ({before / 2**20:,.1f} MB -> {after / 2**20:,.1f} MB, reclaimed "
+        f"{reclaimed / 2**20:,.1f} MB, {r['reusable_bytes'] / 2**20:,.1f} MB reusable inside the file; "
+        f"kind_ex -{r['kind_ex_dropped']:,}, auth_raw -{r['auth_raw_stripped']:,}, rounds {r['rounds']}, "
+        f"peak extra disk {r['peak_extra_bytes'] / 2**20:,.1f} MB, space returned by {r['method']}, "
+        f"aborted={'yes' if r['aborted'] else 'no'}, failed={'yes' if r['failed'] else 'no'})"
     )
+    pending = _recovery_status(ed)[0]
     return {
-        "bytes_before": before,
-        "bytes_after": after,
-        "reclaimed_bytes": reclaimed,
-        "kind_ex_dropped": kind_ex_dropped,
-        "auth_raw_stripped": auth_raw_stripped,
-        "vacuumed": vacuumed,
-        "aborted": aborted,
-        "failed": failed,
-        "busy": False,
-        "rolled_back": rolled_back,
-        "backup_removed": backup_removed,
-        "recovery_pending": backup_path.is_file(),
-        "reason": reason,
+        "bytes_before": before, "bytes_after": after, "reclaimed_bytes": reclaimed,
+        "kind_ex_dropped": r["kind_ex_dropped"], "auth_raw_stripped": r["auth_raw_stripped"],
+        "vacuumed": r["shrunk"], "shrunk": r["shrunk"], "method": r["method"],
+        "reusable_bytes": r["reusable_bytes"], "rounds": r["rounds"],
+        "peak_extra_bytes": r["peak_extra_bytes"], "budget_bytes": max(r["budget_bytes"], budget),
+        "max_slice_bytes": r["max_slice_bytes"], "round_seconds": r["round_seconds"],
+        "undo_removed": r["undo_removed"], "aborted": r["aborted"], "failed": r["failed"], "busy": False,
+        "rolled_back": r["rolled_back"], "recovery_pending": pending, "reason": r["reason"],
     }
 
 
+def _prune_rounds(con: sqlite3.Connection, ed: Path, db_id: str, undo_path: Path, wal: Path, r: dict, log) -> None:
+    """The pruning rounds (see compact_mapper_db). Fills `r`."""
+    state: dict = {}
+    parity_before = proof = inv_base = None
+    rows_base: dict = {}
+    anom_hours: set[int] = set()
+    anom_windows: list[tuple[float, float]] = []
+    tables: set[str] = set()
+    seen_dv = None
+    rnd = 0
+    while True:
+        busy, frames, done = _checkpoint(con)
+        if busy or frames != done:
+            r.update(aborted=True, reason=("database busy (another connection kept its log in use); "
+                                           + ("nothing was changed" if rnd == 0 else f"stopped after {rnd} round(s)")))
+            log(f"mapper.db pruning: {r['reason']}")
+            return
+        free = _free_bytes(ed)
+        if free < FREE_RESERVE + ROUND_MIN:
+            r.update(aborted=True, reason=f"free disk space ran low; stopped after {rnd} round(s)")
+            log(f"mapper.db pruning: {r['reason']}")
+            return
+        budget = _round_budget(free)
+        r["budget_bytes"] = max(r["budget_bytes"], budget)
+        t_round = time.monotonic()
+        con.execute("BEGIN IMMEDIATE")
+        rec, rec_reason = _recovery_status(ed)
+        if rec:
+            con.execute("ROLLBACK")
+            r.update(aborted=True, failed=True, reason=rec_reason)
+            return
+        dv = int(con.execute("PRAGMA data_version").fetchone()[0])
+        if rnd == 0 or dv != seen_dv:
+            tables = {t[0] for t in con.execute("SELECT name FROM main.sqlite_master WHERE type='table'")}
+            anom_hours, anom_windows, anom_ok = _anomalous_context(ed, con, tables)
+            if not anom_ok:
+                con.execute("ROLLBACK")
+                r.update(aborted=True, failed=True, reason="anomaly analysis unavailable (fail-closed protection)")
+                log(f"Skipping mapper.db pruning: {r['reason']}")
+                return
+            errs: list = []
+            parity_before = _report_parity_digest(ed, errs)
+            if parity_before is None:
+                con.execute("ROLLBACK")
+                why = ", ".join(errs) or "no report"
+                r.update(aborted=True, failed=True, reason=(
+                    f"report could not be checked before pruning ({why}); nothing was changed" if rnd == 0 else
+                    f"report could not be checked before round {rnd + 1} ({why}); the earlier rounds were kept"))
+                log(f"Skipping mapper.db pruning: {r['reason']}")
+                return
+            proof = _protected_proof_snapshot(con, tables, anom_hours, anom_windows)
+            inv_base = _invariant_counts(con, tables)
+            rows_base = _pruned_counts(con, tables)
+            state = {"cand_made": state.get("cand_made")}      # plan again from what is there now
+        state["touched_groups"], state["touched_blocks"] = set(), set()
+        undo = _Undo(undo_path, con, db_id, uuid.uuid4().hex)
+        committed = False
+        try:
+            used = [0, 0]                       # units, estimated bytes
+
+            def measure() -> int:
+                v = undo.size() + _fsize(wal)
+                r["peak_extra_bytes"] = max(r["peak_extra_bytes"], v)
+                return v
+
+            def room(est: int) -> bool:
+                if used[0] and measure() + CACHE_BYTES + est > budget:
+                    return False
+                used[0] += 1
+                used[1] += est
+                return True
+
+            kd = _compact_kind_ex(con, tables, anom_hours, anom_windows, undo=undo, room=room, state=state)
+            ad = 0
+            if state.get("kind_done") and state.get("orph_done"):
+                ad = _compact_auth_blocks(con, tables, anom_hours, undo=undo, room=room, state=state)
+            finished = bool(state.get("kind_done") and state.get("orph_done") and state.get("auth_done"))
+            round_id = undo.con.execute("SELECT v FROM u_meta_info WHERE k = 'round'").fetchone()[0]
+            _set_meta_with_undo(con, undo, "compact_round", round_id)
+            _set_meta_with_undo(con, undo, "compacted_at", str(time.time()))
+            if finished:
+                _set_meta_with_undo(con, undo, "compacted_version", str(COMPACT_VERSION))
+            inv_after = _invariant_counts(con, tables)
+            touched_g, touched_b = state["touched_groups"], state["touched_blocks"]
+            sub = {"kind_ex": {k: v for k, v in proof["kind_ex"].items() if k[:3] in touched_g},
+                   "auth_raw": {k: v for k, v in proof["auth_raw"].items() if k[0] in touched_b}}
+            proof_ok, proof_err = _verify_protected_proof(con, tables, sub)
+            rows_after = _pruned_counts(con, tables)
+            unrecorded = {t: rows_base[t] - rows_after[t] - undo.n.get(t, 0) for t in rows_base}
+            if proof_ok and any(unrecorded.values()):
+                # Every removed row must be in the undo: this also catches a removal outside the checked groups.
+                proof_ok, proof_err = False, f"rows removed without an undo record ({unrecorded})"
+            if inv_after != inv_base or not proof_ok:
+                con.execute("ROLLBACK")
+                undo.remove()
+                r.update(aborted=True, failed=True, rolled_back=True,
+                         reason=proof_err or f"invariant mismatch (before={inv_base}, after={inv_after})")
+                log(f"Aborted mapper.db prune via SQLite ROLLBACK: {r['reason']}")
+                return
+            measure()
+            undo.commit()
+            con.execute("COMMIT")
+            committed = True
+            measure()
+        except BaseException:
+            if not committed:
+                if con.in_transaction:
+                    con.execute("ROLLBACK")
+                undo.remove()
+            else:
+                undo.close()
+            raise
+        rnd += 1
+        r["rounds"] = rnd
+        r["max_slice_bytes"] = max(r["max_slice_bytes"], used[1])
+        r["kind_ex_dropped"] += kd
+        r["auth_raw_stripped"] += ad
+        errs = []
+        parity_after = _report_parity_digest(ed, errs)
+        measure()
+        if parity_after is None or parity_after != parity_before:
+            why = ("report/credentials parity mismatch" if parity_after is not None
+                   else f"report could not be checked after compaction ({', '.join(errs) or 'not run'})")
+            undo.close()
+            r.update(aborted=True, failed=True)
+            try:
+                _apply_undo(con, undo_path)
+            except _UndoConflict as e:
+                r["reason"] = f"{why}; the round could not be undone because {e}; the undo file was kept"
+            except (sqlite3.Error, OSError) as e:
+                r["reason"] = f"{why}; undoing the round failed ({type(e).__name__}: {e}); the undo file was kept"
+            else:
+                _remove_undo(ed)
+                r.update(rolled_back=True, reason=f"{why}; the round's changes were undone")
+                r["kind_ex_dropped"] -= kd
+                r["auth_raw_stripped"] -= ad
+            if undo_path.is_file():
+                try:
+                    (ed / UNDO_REASON).write_text(r["reason"] + "\n", encoding="utf-8")
+                except OSError:
+                    pass
+            log(f"mapper.db pruning: {r['reason']}")
+            return
+        undo.remove()
+        r["undo_removed"] = True
+        r["round_seconds"].append(round(time.monotonic() - t_round, 3))
+        seen_dv = int(con.execute("PRAGMA data_version").fetchone()[0])
+        inv_base = inv_after
+        rows_base = rows_after
+        if finished:
+            busy, frames, done = _checkpoint(con)
+            measure()
+            return
+
+
 def resolve_recovery(inv_dir, action: str) -> dict:
-    """Owner-initiated way out of a kept recovery copy (`entities/mapper.backup.db`):
-    - "keep": keep the compacted mapper.db and delete the copy (and its reason file);
-    - "restore": copy the backup back into mapper.db in place with SQLite's backup API (never a file swap),
-      check it, then delete the copy. Rows added since the compaction are lost.
+    """Owner-initiated way out of a kept undo (`entities/mapper.undo.db`) or a legacy recovery copy
+    (`entities/mapper.backup.db`):
+    - "keep": keep the compacted mapper.db and delete the undo or copy (and its reason file);
+    - "restore": put the round's rows back (undo: only when nothing changed them since, otherwise RuntimeError
+      and the undo is kept; legacy copy: copied back in place with SQLite's backup API), then delete it.
     Runs under the per-investigation lock; raises RuntimeError when compaction holds it, ValueError for an
-    unknown action or when no copy is kept."""
+    unknown action or when nothing is kept."""
     if action not in ("keep", "restore"):
         raise ValueError("action must be keep or restore")
     inv = Path(inv_dir)
@@ -1914,6 +2319,19 @@ def resolve_recovery(inv_dir, action: str) -> dict:
     if not lock.acquire():
         raise RuntimeError("Compaction is running on this investigation; try again when it finishes.")
     try:
+        if (ed / UNDO_NAME).is_file():
+            outcome = "kept"
+            if action == "restore":
+                con = sqlite3.connect(str(db_path), isolation_level=None, timeout=BUSY_TIMEOUT_S)
+                try:
+                    con.execute(f"PRAGMA busy_timeout={BUSY_TIMEOUT_S * 1000}")
+                    outcome = _apply_undo(con, ed / UNDO_NAME)
+                except _UndoConflict as e:
+                    raise RuntimeError(f"The removed rows cannot be put back: {e}; the undo file was kept.") from e
+                finally:
+                    con.close()
+            _remove_undo(ed)
+            return {"action": action, "outcome": outcome, "bytes": _dir_size(db_path) if db_path.is_file() else 0}
         if not backup_path.is_file():
             raise ValueError("No recovery copy is kept for this investigation.")
         if action == "restore":
@@ -1929,7 +2347,7 @@ def resolve_recovery(inv_dir, action: str) -> dict:
                 src.close()
         backup_path.unlink()
         (ed / "mapper.backup.reason.txt").unlink(missing_ok=True)
-        return {"action": action, "bytes": _dir_size(db_path) if db_path.is_file() else 0}
+        return {"action": action, "outcome": action, "bytes": _dir_size(db_path) if db_path.is_file() else 0}
     finally:
         lock.release()
 
@@ -1958,12 +2376,12 @@ def compact_investigation(inv_dir, *, busy_runs=None, pre_swap_check=None, swap_
             "failed": True,
             "aborted": True,
             "busy": True,
-            "recovery_pending": (ed / "mapper.backup.db").is_file(),
+            "recovery_pending": _recovery_status(ed)[0],
             "reason": msg,
             "network": [],
             "legacy_parts": {"ingested": 0, "removed_files": 0, "reclaimed_bytes": 0},
             "mapper": {"reclaimed_bytes": 0, "vacuumed": False, "aborted": True, "failed": True,
-                       "busy": True, "recovery_pending": (ed / "mapper.backup.db").is_file(), "reason": msg},
+                       "busy": True, "recovery_pending": _recovery_status(ed)[0], "reason": msg},
         }
     try:
         # Guard the WHOLE investigation before any pass runs (even if mapper.db is absent).
@@ -2000,7 +2418,7 @@ def compact_investigation(inv_dir, *, busy_runs=None, pre_swap_check=None, swap_
             compact_mapper_db(ed, pre_swap_check=pre_swap_check, swap_lock=swap_lock, log=log)
             if (ed / "mapper.db").is_file()
             else {"reclaimed_bytes": 0, "vacuumed": False, "aborted": False, "failed": False, "busy": False,
-                  "recovery_pending": (ed / "mapper.backup.db").is_file(), "reason": ""}
+                  "recovery_pending": _recovery_status(ed)[0], "reason": ""}
         )
 
         after = _dir_size(inv)
