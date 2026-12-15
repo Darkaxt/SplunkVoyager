@@ -98,7 +98,8 @@ class BoundedCompactionTests(unittest.TestCase):
         m = res["mapper"]
         self.assertFalse(m["shrunk"])
         self.assertGreater(m["reusable_bytes"], 0)
-        self.assertEqual(db.stat().st_size, size_before)
+        # at most the one page of the table that keeps a stopped run's pending candidates
+        self.assertLessEqual(db.stat().st_size, size_before + _q(inv, "PRAGMA page_size"))
         self.assertEqual(_leftovers(inv), [])
 
     def test_room_for_the_compacted_size_rewrites_once_into_incremental_mode(self):
@@ -413,6 +414,63 @@ class BoundedCompactionTests(unittest.TestCase):
             info = sc.inspect_investigation(inv)
         self.assertGreater(info["mapper"]["freelist_bytes"], 0)
         self.assertFalse(info["mapper"]["needs_compaction"])
+
+
+class InterruptedAndConcurrentPruningTests(unittest.TestCase):
+    """A writer committing between two rounds, and a stop right after a round, never leave the store wrong: a
+    reference written meanwhile keeps its event, and the events a stopped run had planned to drop are dropped by
+    the next run (Auditor repro on 18.98)."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)        # last: after a test's own connections are closed
+        self.root = Path(self._tmp.name)
+        for p in (mock.patch.object(sc, "ROUND_MIN", 4096),
+                  # one round holds the examples' phase, the stored events then go in separate small slices
+                  mock.patch.object(sc, "_round_budget", lambda _free: sc.CACHE_BYTES + 1024)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def _hook_first_removal(self, then):
+        real, fired = sc._Undo.remove, []
+
+        def remove(undo):
+            real(undo)
+            if not fired:
+                fired.append(1)
+                then()
+        return mock.patch.object(sc._Undo, "remove", remove)
+
+    def test_a_reference_committed_between_rounds_keeps_its_event(self):
+        inv = _make_inv(self.root, "case-peer")
+        db = inv / "entities" / "mapper.db"
+        peer = sqlite3.connect(str(db), isolation_level=None)
+        self.addCleanup(peer.close)
+
+        def peer_commit():
+            ev = peer.execute("SELECT max(id) FROM sample_ev WHERE id NOT IN (SELECT ev FROM kind_ex)").fetchone()[0]
+            peer.execute("INSERT INTO ent_sample VALUES ('peer','','host','sample.example',0,?)", (ev,))
+        with self._hook_first_removal(peer_commit):
+            sc.compact_investigation(inv)
+        self.assertEqual(_q(inv, "SELECT count(*) FROM ent_sample WHERE ev NOT IN (SELECT id FROM sample_ev)"), 0)
+        self.assertEqual(_q(inv, "SELECT count(*) FROM ent_sample"), 1)
+
+    def test_events_planned_by_a_stopped_run_are_dropped_by_the_next_run(self):
+        inv = _make_inv(self.root, "case-stop")
+
+        def stop():
+            raise RuntimeError("stopped")
+        with self._hook_first_removal(stop):
+            try:
+                sc.compact_investigation(inv)
+            except RuntimeError:
+                pass
+        sc.compact_investigation(inv)
+        unref = ("SELECT count(*) FROM sample_ev WHERE id NOT IN (SELECT ev FROM kind_ex) "
+                 "AND id NOT IN (SELECT ev FROM kind WHERE ev IS NOT NULL) AND id NOT IN (SELECT ev FROM ent_sample)")
+        self.assertEqual(_q(inv, unref), 0)
+        self.assertEqual(_q(inv, "SELECT count(*) FROM sample_ev"), _q(inv, "SELECT count(*) FROM kind_ex"))
+        self.assertEqual(_leftovers(inv), [])
 
 
 if __name__ == "__main__":

@@ -985,6 +985,9 @@ def inspect_investigation(inv_dir) -> dict:
                     ).fetchone()
                     kex_excess = int(row[0] or 0)
                 mapper_info["kind_ex_excess"] = kex_excess
+                pending = 0
+                if CAND_TABLE in tables:                 # events a stopped run had still to check and drop
+                    pending = int(con.execute(f"SELECT count(*) FROM {CAND_TABLE}").fetchone()[0] or 0)
 
                 ab_n = 0
                 if "auth_block" in tables:
@@ -1000,6 +1003,7 @@ def inspect_investigation(inv_dir) -> dict:
                 mapper_info["needs_compaction"] = bool(
                     free_bytes >= MIN_VACUUM_FREELIST
                     or kex_excess >= 100
+                    or pending > 0
                     or (cv < COMPACT_VERSION and ab_n > 0 and mapper_db_bytes >= 5_000_000)
                 )
             finally:
@@ -1301,6 +1305,9 @@ def _always_room(_est: int) -> bool:
     return True
 
 
+CAND_TABLE = "compact_cand"         # stored events whose examples were dropped, still to check and delete
+
+
 def _compact_kind_ex(con: sqlite3.Connection, tables: set[str], anom_hours: set[int],
                      anom_windows: list[tuple[float, float]], *, undo=None, room=None, state=None) -> int:
     """Drop the routine hourly examples beyond MAX_KIND_EX_PER_SIG per group, then the stored events nothing
@@ -1313,8 +1320,9 @@ def _compact_kind_ex(con: sqlite3.Connection, tables: set[str], anom_hours: set[
         st["kind_done"] = st["orph_done"] = True
         return 0
     if not st.get("cand_made"):
-        con.execute("CREATE TEMP TABLE IF NOT EXISTS sv_cand (ev INTEGER PRIMARY KEY)")
-        con.execute("DELETE FROM temp.sv_cand")
+        # In the store, committed with the round that dropped their examples: a run stopped after any round leaves
+        # its pending candidates for the next run, which checks their references again before deleting any.
+        con.execute(f"CREATE TABLE IF NOT EXISTS {CAND_TABLE} (ev INTEGER PRIMARY KEY)")
         st["cand_made"] = True
     cols = [r[1] for r in con.execute("PRAGMA table_info(kind_ex)")]
     ev_i = cols.index("ev")
@@ -1352,7 +1360,7 @@ def _compact_kind_ex(con: sqlite3.Connection, tables: set[str], anom_hours: set[
                 undo.rows("kind_ex", [row])
             con.execute("DELETE FROM kind_ex WHERE run = ? AND tag = ? AND sig = ? AND hr = ?", key)
             if row[ev_i] is not None:
-                con.execute("INSERT OR IGNORE INTO temp.sv_cand VALUES (?)", (row[ev_i],))
+                con.execute(f"INSERT OR IGNORE INTO {CAND_TABLE} VALUES (?)", (row[ev_i],))
             st.setdefault("touched_groups", set()).add((run, tag, sig))
             deleted += 1
             i += 1
@@ -1365,17 +1373,17 @@ def _compact_kind_ex(con: sqlite3.Connection, tables: set[str], anom_hours: set[
 def _drop_orphans(con: sqlite3.Connection, tables: set[str], undo, room, st: dict) -> None:
     """Delete the stored events whose examples were dropped and that nothing else references, in slices."""
     if not st.get("orph_ready"):
-        # One scan: candidates something still references stay (done again only after another writer committed).
-        refs = [f"SELECT ev FROM {t}" for t in ("ent_sample", "co_sample") if t in tables]
-        if "kind" in tables:
-            refs.append("SELECT ev FROM kind WHERE ev IS NOT NULL")
-        refs.append("SELECT ev FROM kind_ex")
-        con.execute(f"DELETE FROM temp.sv_cand WHERE ev IN ({' UNION '.join(refs)})")
+        # Candidates something still references stay, checked again whenever another writer committed. One join per
+        # referencing table: the temporary space it needs is bounded by the candidates, not by the referencing table.
+        refs = [t for t in ("ent_sample", "co_sample", "kind", "kind_ex") if t in tables]
+        for t in refs:
+            con.execute(f"DELETE FROM {CAND_TABLE} WHERE ev IN (SELECT s.ev FROM {t} s JOIN {CAND_TABLE} c "
+                        "ON c.ev = s.ev)")
         st["orph_ready"] = True
     cols = [r[1] for r in con.execute("PRAGMA table_info(sample_ev)")]
     raw_i = cols.index("raw")
     while True:
-        r = con.execute("SELECT ev FROM temp.sv_cand ORDER BY ev LIMIT 1").fetchone()
+        r = con.execute(f"SELECT ev FROM {CAND_TABLE} ORDER BY ev LIMIT 1").fetchone()
         if r is None:
             st["orph_done"] = True
             return
@@ -1387,7 +1395,7 @@ def _drop_orphans(con: sqlite3.Connection, tables: set[str], undo, room, st: dic
                 undo.rows("sample_ev", [row])
             con.execute("DELETE FROM sample_ev WHERE id = ?", (r[0],))
             st["orph_deleted"] = st.get("orph_deleted", 0) + 1
-        con.execute("DELETE FROM temp.sv_cand WHERE ev = ?", (r[0],))
+        con.execute(f"DELETE FROM {CAND_TABLE} WHERE ev = ?", (r[0],))
 
 
 def _auth_first_pass(con: sqlite3.Connection, block_ids: list[int]) -> tuple[dict, dict]:
@@ -1994,15 +2002,17 @@ def _rewrite_incremental(db_path: Path, *, pre_swap_check=None, swap_lock=None, 
             con.execute("PRAGMA locking_mode=EXCLUSIVE")
             con.execute("BEGIN EXCLUSIVE")
             con.execute("COMMIT")                       # the exclusive lock stays with this connection
+            # what the copy and the store must hold afterwards: the original's counts, read under the same lock
+            tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            counts = _invariant_counts(con, tables)
             con.execute("PRAGMA auto_vacuum=INCREMENTAL")
             con.execute("VACUUM INTO ?", (str(tmp),))
             src = sqlite3.connect(str(tmp), isolation_level=None)
             try:
-                tables = {r[0] for r in src.execute("SELECT name FROM sqlite_master WHERE type='table'")}
                 if (str(src.execute("PRAGMA quick_check").fetchone()[0]).lower() != "ok"
-                        or int(src.execute("PRAGMA auto_vacuum").fetchone()[0]) != 2):
+                        or int(src.execute("PRAGMA auto_vacuum").fetchone()[0]) != 2
+                        or _invariant_counts(src, tables) != counts):
                     raise sqlite3.DatabaseError("the converted copy failed its check")
-                counts = _invariant_counts(src, tables)
                 journal_peak = _copy_back(src, con)
             finally:
                 src.close()
@@ -2155,6 +2165,7 @@ def _prune_rounds(con: sqlite3.Connection, ed: Path, db_id: str, undo_path: Path
     anom_windows: list[tuple[float, float]] = []
     tables: set[str] = set()
     seen_dv = None
+    journal = wal.with_name(wal.name[:-len("-wal")] + "-journal")    # the store's own log when WAL is unavailable
     rnd = 0
     while True:
         busy, frames, done = _checkpoint(con)
@@ -2178,7 +2189,11 @@ def _prune_rounds(con: sqlite3.Connection, ed: Path, db_id: str, undo_path: Path
             r.update(aborted=True, failed=True, reason=rec_reason)
             return
         dv = int(con.execute("PRAGMA data_version").fetchone()[0])
-        if rnd == 0 or dv != seen_dv:
+        # Compared with the value read under the previous round's lock: a commit by another writer at any time since
+        # (even between this connection's own commit and the next round) changes it, and the round plans again.
+        replan = rnd == 0 or dv != seen_dv
+        seen_dv = dv
+        if replan:
             tables = {t[0] for t in con.execute("SELECT name FROM main.sqlite_master WHERE type='table'")}
             anom_hours, anom_windows, anom_ok = _anomalous_context(ed, con, tables)
             if not anom_ok:
@@ -2207,7 +2222,7 @@ def _prune_rounds(con: sqlite3.Connection, ed: Path, db_id: str, undo_path: Path
             used = [0, 0]                       # units, estimated bytes
 
             def measure() -> int:
-                v = undo.size() + _fsize(wal)
+                v = undo.size() + _fsize(wal) + _fsize(journal)
                 r["peak_extra_bytes"] = max(r["peak_extra_bytes"], v)
                 return v
 
@@ -2292,7 +2307,6 @@ def _prune_rounds(con: sqlite3.Connection, ed: Path, db_id: str, undo_path: Path
         undo.remove()
         r["undo_removed"] = True
         r["round_seconds"].append(round(time.monotonic() - t_round, 3))
-        seen_dv = int(con.execute("PRAGMA data_version").fetchone()[0])
         inv_base = inv_after
         rows_base = rows_after
         if finished:
