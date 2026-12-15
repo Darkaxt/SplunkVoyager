@@ -1046,18 +1046,22 @@ def _render_spike_chart_svg(pts, ep):
 
 # ── Cover, Index & Section Builders ────────────────────────────────────────────
 
-# One check per kind of finding: its section, and the coverage record that says whether its logs were read
+# One check per kind of finding: its section, and the coverage records that say whether its logs were collected
+# AND analysed (a complete export alone says nothing about the analysis that reads it)
+_EV = ("splunk_export", "temporal_evidence")
 CHECKS = (
-    ("episodes", "Attack chain & signal episodes", "sec-chain", "splunk_export"),
-    ("spikes", "Activity spikes & sudden sources", "sec-forest", "splunk_export"),
-    ("creds", "Credentials in logs", "sec-creds", "splunk_export"),
-    ("logons", "Logons & account activity", "sec-logons", "logons"),
-    ("events", "Key interpreted events", "sec-events", "splunk_export"),
-    ("http", "HTTP & network payloads", "sec-http", "http"),
-    ("windows", "PowerShell & Windows execution", "sec-powershell", "windows"),
-    ("kerberos", "Kerberos & Windows authentication", "sec-kerberos", "kerberos"),
-    ("indicators", "Signal indicators", "sec-scope", "splunk_export"),
+    ("episodes", "Attack chain & signal episodes", "sec-chain", _EV),
+    ("spikes", "Activity spikes & sudden sources", "sec-forest", _EV),
+    ("creds", "Credentials in logs", "sec-creds", _EV),
+    ("logons", "Logons & account activity", "sec-logons", ("splunk_export", "logons")),
+    ("events", "Key interpreted events", "sec-events", _EV),
+    ("http", "HTTP & network payloads", "sec-http", ("splunk_export", "http")),
+    ("windows", "PowerShell & Windows execution", "sec-powershell", ("splunk_export", "windows")),
+    ("kerberos", "Kerberos & Windows authentication", "sec-kerberos", ("splunk_export", "kerberos")),
+    ("indicators", "Signal indicators", "sec-scope", _EV),
 )
+# worst first: what a check can say is bounded by its least complete record
+_COV_RANK = {"failed": 0, "incomplete": 1, "skipped": 2, "": 3, "unobserved": 4, "complete": 5, "verified_zero": 5}
 # state -> (word, colour): the word carries the meaning in monochrome print
 CHECK_STATES = {"found": ("FOUND", "red"), "clear": ("CHECKED", "green"), "partial": ("PARTIAL", "amber"),
                 "failed": ("FAILED", "amber"), "nologs": ("NO LOGS", "grey"), "notrun": ("NOT RUN", "grey"),
@@ -1092,9 +1096,10 @@ def checks(snap, counts):
     unread logs are never an all-clear."""
     cov_map = snap.get("coverage") if isinstance(snap.get("coverage"), dict) else {}
     out = []
-    for key, label, anchor, module in CHECKS:
+    for key, label, anchor, modules in CHECKS:
         n = int(counts.get(key) or 0)
-        cov = cov_map.get(module) if isinstance(cov_map.get(module), dict) else None
+        recs = [cov_map.get(m) if isinstance(cov_map.get(m), dict) else None for m in modules]
+        cov = min(recs, key=lambda c: _COV_RANK.get(str((c or {}).get("status") or ""), 3))
         st = str((cov or {}).get("status") or "")
         part = ""
         if st == "incomplete":
@@ -1283,6 +1288,8 @@ def _filter_exec_answers(answers, creds=None):
     has_clear = any(str(c.get("verdict") or "").lower() in ("in clear", "clear") for c in c_rows)
     out = []
     for a in (answers or ()):
+        if a.get("key") == "result":            # "No detections were found": the checks summary says what was not found
+            continue
         if a.get("key") == "credentials_in_clear":
             if not c_rows:
                 continue
@@ -3045,6 +3052,16 @@ def render_pdf_report(title, snap, creds=None, marked=None, slug="", report_vers
     reached = [p for p in (chains.get("paths") or []) if p.get("status") in ("confirmed", "plausible")]
     if not (n_sig or n_spikes or (chains.get("anchor") and reached)):
         sec_forest = ""
+    if not counts["logons"]:
+        sec_logons = ""
+    if not counts["kerberos"]:
+        sec_kerb = ""
+    if not n_events:
+        sec_events = ""
+    if not n_http:
+        sec_http = ""
+    if not n_ps:
+        sec_ps = ""
     findings_shown = any(x for x in (sec_exec, sec_forest, sec_chain, sec_creds, sec_logons, sec_events, sec_http,
                                      sec_ps, sec_kerb))
     if not (n_inds or findings_shown):

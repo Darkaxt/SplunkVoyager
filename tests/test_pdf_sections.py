@@ -20,7 +20,10 @@ def cov(status, module="m"):
     return coverage.make(module, eligible=4, scanned=4 if status != "incomplete" else 2, status=status)
 
 
-def snap(status="verified_zero", modules=("splunk_export", "logons", "kerberos", "http", "windows"), episodes=(),
+MODULES = ("splunk_export", "temporal_evidence", "logons", "kerberos", "http", "windows")
+
+
+def snap(status="verified_zero", modules=MODULES, episodes=(),
          **extra):
     s = {"keys": ["jdoe"], "period": [T0, T0 + 86400], "written": T0 + 90000, "episodes": list(episodes),
          "coverage": {m: cov(status, m) for m in modules},
@@ -85,6 +88,34 @@ class PdfSectionsTest(unittest.TestCase):
         f = dict(snap(status="failed"))
         self.assertEqual(checks_of(pdf_report.render_pdf_report("Case", f, creds=[]))["Logons & account activity"],
                          "FAILED")
+
+    def test_routine_activity_and_a_failed_analysis_are_no_finding_and_no_all_clear(self):
+        """Routine logons and Kerberos statistics are no finding: no section, no contents entry. The attack chain
+        is read by the temporal evidence analysis: when that failed, a complete export is no all-clear."""
+        s = snap(logons={"summary": "Routine logons", "accounts": [{"account": "alice", "ok": 1}]},
+                 kerberos_analysis={"stats": {"total_auth_events": 1}})
+        s["coverage"]["temporal_evidence"] = cov("failed", "temporal_evidence")
+        page = pdf_report.render_pdf_report("Case", s, creds=[])
+        for sec in ("sec-logons", "sec-kerberos", "sec-index"):
+            self.assertNotIn(f'id="{sec}"', page)
+        states = checks_of(page)
+        self.assertEqual(states["Attack chain & signal episodes"], "FAILED")
+        self.assertEqual(states["Logons & account activity"], "CHECKED")
+        self.assertEqual(states["Kerberos & Windows authentication"], "CHECKED")
+        n, text = pdf_pages_text(pdf_binary.build_pure_python_pdf("Case", s, creds=[]))
+        self.assertEqual(n, 1)
+        self.assertIn(b"FAILED", text)
+        s["coverage"].pop("temporal_evidence")          # collected, but no record that it was analysed
+        page = pdf_report.render_pdf_report("Case", s, creds=[])
+        self.assertEqual(checks_of(page)["Attack chain & signal episodes"], "UNKNOWN")
+
+    def test_a_negative_answer_is_not_told_next_to_findings(self):
+        s = snap(episodes=[episode("E1")])
+        s["answers"].append({"key": "commands", "label": "Commands", "sev": "high", "headline": "curl ran on web-01",
+                             "episodes": ["E1"]})
+        page = pdf_report.render_pdf_report("Case", s, creds=[])
+        self.assertIn("curl ran on web-01", page)
+        self.assertNotIn("No detections were found", page)
 
     def test_a_mixed_case_keeps_only_its_findings_in_the_contents(self):
         creds = [{"ref": "K1", "value": "Winter2026!", "verdict": "in clear", "cred_type": "Password",

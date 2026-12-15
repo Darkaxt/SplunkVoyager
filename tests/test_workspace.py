@@ -1555,7 +1555,7 @@ class RouteTest(unittest.TestCase):
             "logons": {
                 "accounts": [{
                     "account": "alice", "ok": 4, "bad": 1, "locked": 0, "after_lock": False,
-                    "first_t": t0, "last_t": t1, "is_compromised": False, "compromise_reasons": [],
+                    "first_t": t0, "last_t": t1, "is_compromised": False, "compromise_reasons": ["failed then successful logon"],
                     "targets": [], "actions": [], "activity_sources": [], "co_entities": [], "hourly_summary": {},
                 }],
             },

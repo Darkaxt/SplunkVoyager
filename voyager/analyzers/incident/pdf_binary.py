@@ -435,18 +435,13 @@ def build_pure_python_pdf(title: str, snap: dict, creds=None, marked=None,
 
     # Executive Summary & Compromise Triage, when something was found (owner: an empty section is pointless)
     c_rows = list(creds or [])
-    has_clear_creds = any(str(c.get("verdict") or "").lower() in ("in clear", "clear") for c in c_rows)
     sec_num = 1
     exec_relevant = pdf_report._exec_relevant(snap, check_rows)
     if exec_relevant:
         doc.new_page()
         doc.heading(f"{sec_num}. Executive Summary & Compromise Triage", kicker=f"Section {sec_num}")
         sec_num += 1
-    for ans in (snap.get("answers") or []) if exec_relevant else []:
-        if ans.get("key") == "credentials_in_clear" and (
-            not c_rows or (not has_clear_creds and re.match(r"(?i)^0\s+clear\s+credential", str(ans.get("headline") or "").strip()))
-        ):
-            continue
+    for ans in pdf_report._filter_exec_answers(snap.get("answers"), creds=c_rows) if exec_relevant else []:
         doc.bullet(scrub(ans.get("title") or ans.get("key") or "Summary"), scrub(ans.get("headline") or ""))
 
     assess = (snap.get("assessment") or {}) if exec_relevant else {}
