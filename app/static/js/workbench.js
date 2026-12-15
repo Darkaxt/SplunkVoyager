@@ -327,15 +327,19 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
             .filter(([, b]) => Number(b || 0) >= 1048576).map(([n, b]) => `${n} ${fmtBytes(b)}`);
           const unchecked = (s.legacy_network_runs || []).some(r => !r.checked);
           const last = s.last_compaction;
-          const lastTxt = !last ? '' : last.status === 'failed'
-            ? `; last compaction (${last.by}, ${last.when}) did not complete: ${last.error || 'see its job'}`
-            : last.status === 'done' && last.reclaimed_bytes
-              ? `; last compaction (${last.by}, ${last.when}) returned ${fmtBytes(last.reclaimed_bytes)} to the disk` : '';
+          const lastTxt = !last ? '' : `; last compaction (${last.by}, ${last.when}) `
+            + (last.status === 'done'
+              ? (last.reclaimed_bytes ? `returned ${fmtBytes(last.reclaimed_bytes)} to the disk`
+                : `returned nothing to the disk: ${last.reason || 'nothing could be removed'}`)
+              : last.status === 'skipped' ? `was skipped: ${last.reason || 'the investigation was busy'}`
+                : `did not complete: ${last.reason || 'see its job'}`);
           box.textContent = (s.needs_compaction && rec >= 1048576
             ? ` · Storage: ${fmtBytes(s.total_bytes)} (${unchecked ? 'up to ' : '~'}${fmtBytes(rec)} reclaimable`
               + (unchecked ? ', Compact checks the network runs before removing anything)' : ')')
             : ` · Storage: ${fmtBytes(s.total_bytes)}`)
             + (parts.length ? ` — ${parts.join(', ')}` : '')
+            + ((s.network_runs_not_covered || []).length
+              ? `; network runs kept because their raw requests are not proven covered: ${s.network_runs_not_covered.join(', ')}` : '')
             + (reuse >= 1048576 ? `, ${fmtBytes(reuse)} free inside the database for new pulls (not returned to disk)` : '')
             + (s.busy && s.needs_compaction ? `; Compact is unavailable while ${s.busy_reason}` : '')
             + lastTxt

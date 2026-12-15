@@ -2372,14 +2372,13 @@ def _inv_busy(d):
 
 
 def is_app_idle():
-    """True when no investigation job and no source profiler/poster job is queued, waiting, or running."""
+    """True when no investigation job is queued, waiting, or running. The source profiler and poster do not count:
+    they spend their time waiting on Splunk and GitHub, never write investigation files, and a profiler pass can last
+    days, which kept the automatic compactor from ever running."""
     if INV_ROOT.is_dir():
         for p in INV_ROOT.iterdir():
             if p.is_dir() and (p / "investigation.json").is_file() and _inv_busy(p):
                 return False
-    for j in profiler_jobs(kind=None, limit=20):
-        if j.get("status") in ("running", "waiting", "queued"):
-            return False
     return True
 
 
@@ -2399,12 +2398,10 @@ def _busy_reason(d):
     return ""
 
 
-_COMPACT_LAST: dict = {}                     # slug -> the in-app compactor's last outcome on it
-
-
 def _last_compaction(d):
-    """The last compaction outcome on d: the in-app compactor's, or the latest Compact job's, whichever is newer."""
-    best = _COMPACT_LAST.get(Path(d).name)
+    """The last compaction outcome kept with d, or a newer Compact job that died before it could keep one."""
+    from voyager import storage_compact
+    best = storage_compact.last_compaction(d)
     jd = Path(d) / "jobs"
     if jd.is_dir():
         for j in jd.iterdir():
@@ -2412,9 +2409,10 @@ def _last_compaction(d):
             if (job or {}).get("kind") != "compact":
                 continue
             st = job_status(d, j.name, tail=0)
-            when = str(st.get("ended") or st.get("started") or st.get("created") or "")
-            if best is None or when > str(best.get("when") or ""):
-                best = {"when": when, "status": st.get("status"), "error": st.get("error") or "", "by": "Compact"}
+            when = str(st.get("ended") or st.get("started") or st.get("created") or "")[:19]
+            if st.get("status") in ("failed", "interrupted") and (best is None or when > str(best.get("when") or "")):
+                best = {"when": when, "status": "failed", "by": "Compact", "reclaimed_bytes": 0,
+                        "reason": st.get("error") or f"its job was {st.get('status')}"}
     return best
 
 
@@ -2727,12 +2725,9 @@ def compact_idle_tick(stop_event=None, log=None):
                     ),
                     swap_lock=_SPAWN_LOCK,
                     log=log,
+                    by="automatic",
                 )
                 done.append(res)
-                _COMPACT_LAST[p.name] = {
-                    "when": datetime.now().isoformat(timespec="seconds"), "by": "automatic",
-                    "status": "failed" if res.get("failed") else "done", "error": str(res.get("reason") or ""),
-                    "reclaimed_bytes": int(res.get("reclaimed_bytes") or 0)}
                 if res.get("failed") and not res.get("busy"):
                     _IDLE_COMPACT_FAILED[p.name] = _tot
                     if log:

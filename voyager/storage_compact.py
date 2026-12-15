@@ -910,11 +910,10 @@ def _parsers_status(ed: Path) -> dict:
 
 # The status of an investigation is worked out once per generation of its files. The generation is one directory walk
 # (names, sizes and modification times, which the walk already returns) plus the parser versions; the mapper SQL, the
-# network-run checks that may hash, and the part stats run only when it changes. The age limit is a staleness safety for
-# what no file records (free disk space decides whether freed pages can be returned).
+# part stats run only when it changes. Free disk space, which no file records, is read again on every answer (it decides
+# whether freed pages can be returned to the disk).
 _INSPECT_CACHE: dict[str, tuple[str, float, dict]] = {}
 _INSPECT_CACHE_LOCK = threading.Lock()
-INSPECT_CACHE_MAX_AGE = 300.0
 
 
 def clear_inspection_cache() -> None:
@@ -967,27 +966,42 @@ def _run_fingerprint(nd: Path) -> str:
     return h.hexdigest()
 
 
-def _record_verdict(nd: Path, covered: bool) -> None:
+def _record_verdict(nd: Path, covered: bool, attempted: bool = False) -> None:
+    """attempted: a compaction converted what it could and still found nothing it may remove (a completed no-op),
+    unlike a check made before any conversion."""
     tmp = nd / (VERDICT_FILE + ".tmp")
     try:
-        tmp.write_text(json.dumps({"fingerprint": _run_fingerprint(nd), "covered": covered, "checked_at": time.time()}),
-                       encoding="utf-8")
+        tmp.write_text(json.dumps({"fingerprint": _run_fingerprint(nd), "covered": covered, "attempted": attempted,
+                                   "checked_at": time.time()}), encoding="utf-8")
         os.replace(tmp, nd / VERDICT_FILE)
     except OSError:
         tmp.unlink(missing_ok=True)
+
+
+def _kept_verdict(nd: Path):
+    """The kept verdict record when it still matches the run's files, else None."""
+    try:
+        rec = json.loads((nd / VERDICT_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if (isinstance(rec, dict) and isinstance(rec.get("covered"), bool)
+            and rec.get("fingerprint") == _run_fingerprint(nd)):
+        return rec
+    return None
+
+
+def _kept_no_op(nd: Path) -> bool:
+    rec = _kept_verdict(nd)
+    return bool(rec and rec.get("attempted") and not rec["covered"])
 
 
 def network_run_verdict(nd, compute: bool = True):
     """True/False: the run's raw inputs are (not) proven covered; None when no kept verdict matches and compute is
     off."""
     nd = Path(nd)
-    try:
-        rec = json.loads((nd / VERDICT_FILE).read_text(encoding="utf-8"))
-        if (isinstance(rec, dict) and isinstance(rec.get("covered"), bool)
-                and rec.get("fingerprint") == _run_fingerprint(nd)):
-            return rec["covered"]
-    except (OSError, ValueError):
-        pass
+    rec = _kept_verdict(nd)
+    if rec is not None:
+        return rec["covered"]
     if not compute:
         return None
     covered = _network_derived_covers_raw(nd)
@@ -1005,16 +1019,31 @@ def inspect_investigation(inv_dir, *, verify: bool = True, allow_stale: bool = F
         with _INSPECT_CACHE_LOCK:
             hit = _INSPECT_CACHE.get(key)
         if hit:
-            return {**json.loads(hit[2]), "stale": True}
+            return {**_apply_disk_room(json.loads(hit[2]), inv / "entities"), "stale": True}
     gen = _generation(inv)
-    now = time.monotonic()
     with _INSPECT_CACHE_LOCK:
         hit = _INSPECT_CACHE.get(key)
-    if hit and hit[0] == gen and now - hit[1] < INSPECT_CACHE_MAX_AGE:
-        return json.loads(hit[2])
+    if hit and hit[0] == gen:
+        return _apply_disk_room(json.loads(hit[2]), inv / "entities")
     info = _inspect_investigation_now(inv, verify)
     with _INSPECT_CACHE_LOCK:
-        _INSPECT_CACHE[key] = (gen, now, json.dumps(info))
+        _INSPECT_CACHE[key] = (gen, time.monotonic(), json.dumps(info))
+    return _apply_disk_room(info, inv / "entities")
+
+
+def _apply_disk_room(info: dict, ed: Path) -> dict:
+    """Fill in what depends on free disk space: freed database pages go back to the disk only in incremental mode, or
+    by a one-time rewrite when the disk has room for it; otherwise they stay inside the file for new pulls to reuse."""
+    m = info["mapper"]
+    free = int(m.get("freelist_bytes") or 0)
+    returnable = bool(m.get("incremental")) or not free or _free_bytes(ed) >= 2 * int(m.get("live_bytes") or 0) + FREE_RESERVE
+    rf = free if returnable else 0
+    m["reusable_bytes"] = 0 if returnable else free
+    pending = bool(info.get("recovery_pending"))
+    m["reclaimable_est"] = min(rf + int(m.get("est_rest") or 0), max(0, int(m["bytes"]) - 65536)) if m.get("present") else 0
+    m["needs_compaction"] = bool(m.get("present") and not pending and (rf >= MIN_VACUUM_FREELIST or m.get("needs_other")))
+    info["reclaimable_bytes_est"] = 0 if pending else int(info.get("reclaim_other") or 0) + m["reclaimable_est"]
+    info["needs_compaction"] = False if pending else bool(info.get("needs_other") or m["needs_compaction"])
     return info
 
 
@@ -1038,7 +1067,7 @@ def _inspect_investigation_now(inv: Path, verify: bool = True) -> dict:
                 continue
             has_analysis = (d / "analysis.json").is_file() or (d / "analysis.json.gz").is_file()
             verdict = network_run_verdict(d, compute=verify)
-            if verdict is False and not has_analysis:
+            if verdict is False and (not has_analysis or _kept_no_op(d)):
                 not_covered.append(d.name)
                 continue
             if verdict is None and not (has_analysis or (d / "attack.db").is_file()):
@@ -1099,11 +1128,8 @@ def _inspect_investigation_now(inv: Path, verify: bool = True) -> dict:
                 live = int(con.execute("PRAGMA page_count").fetchone()[0] or 0) * page_size - free_bytes
                 # Freed pages go back to the disk only in incremental mode, or by a one-time rewrite when the disk
                 # has room for it; otherwise they stay inside the file for new pulls to reuse.
-                returnable = incremental or _free_bytes(ed) >= 2 * live + FREE_RESERVE
                 mapper_info["incremental"] = incremental
-                mapper_info["reusable_bytes"] = 0 if returnable else free_bytes
-                if not returnable:
-                    free_bytes = 0
+                mapper_info["live_bytes"] = live
 
                 kex_excess = 0
                 if "kind_ex" in tables:
@@ -1123,18 +1149,17 @@ def _inspect_investigation_now(inv: Path, verify: bool = True) -> dict:
                     ab_n = int(con.execute("SELECT count(*) FROM auth_block").fetchone()[0] or 0)
                 mapper_info["auth_blocks"] = ab_n
 
-                est = free_bytes + kex_excess * 450
+                est = kex_excess * 450
                 if cv < COMPACT_VERSION and ab_n > 0:
                     ab_bytes = int(con.execute("SELECT coalesce(sum(length(data)), 0) FROM auth_block").fetchone()[0] or 0)
                     est += int(ab_bytes * 0.65)
-                est = min(est, max(0, mapper_db_bytes - 65536))
-                mapper_info["reclaimable_est"] = est
-                mapper_info["needs_compaction"] = bool(
-                    free_bytes >= MIN_VACUUM_FREELIST
-                    or kex_excess >= 100
+                mapper_info["est_rest"] = est
+                mapper_info["needs_other"] = bool(
+                    kex_excess >= 100
                     or pending > 0
                     or (cv < COMPACT_VERSION and ab_n > 0 and mapper_db_bytes >= 5_000_000)
                 )
+                mapper_info["present"] = True
             finally:
                 con.close()
         except sqlite3.Error:
@@ -1142,10 +1167,6 @@ def _inspect_investigation_now(inv: Path, verify: bool = True) -> dict:
 
     pstatus = _parsers_status(ed)
     rec_pending, rec_reason = _recovery_status(ed) if ed.is_dir() else (False, "")
-    if rec_pending:
-        mapper_info["needs_compaction"] = False
-    reclaimable = 0 if rec_pending else (reclaim_net + legacy_parts_bytes + mapper_info["reclaimable_est"])
-    needs = False if rec_pending else bool(legacy_net or legacy_part_folders or mapper_info["needs_compaction"])
     return {
         "slug": inv.name,
         "total_bytes": total_bytes,
@@ -1154,13 +1175,11 @@ def _inspect_investigation_now(inv: Path, verify: bool = True) -> dict:
         "legacy_network_runs": legacy_net,
         "network_runs_not_covered": not_covered,
         "checked_at": time.time(),
-        "network_runs_not_covered": not_covered,
-        "checked_at": time.time(),
+        "reclaim_other": reclaim_net + legacy_parts_bytes,
+        "needs_other": bool(legacy_net or legacy_part_folders),
         "legacy_part_folders": legacy_part_folders,
         "legacy_parts_bytes": legacy_parts_bytes,
         "mapper": mapper_info,
-        "reclaimable_bytes_est": reclaimable,
-        "needs_compaction": needs,
         "recovery_pending": rec_pending,
         "recovery_reason": rec_reason,
         "compact_failed": rec_pending,
@@ -1243,7 +1262,7 @@ def _compact_network_run_locked(nd: Path, log=None) -> dict:
     # Iron rule: NEVER remove any raw/intermediate input unless it is individually proven covered.
     rem_files, rem_dirs = _network_removable_inputs(nd)
     if not (rem_files or rem_dirs):
-        _record_verdict(nd, False)
+        _record_verdict(nd, False, attempted=True)
     if not rem_files and not rem_dirs:
         after = _dir_size(nd)
         return {
@@ -2501,7 +2520,56 @@ def resolve_recovery(inv_dir, action: str) -> dict:
         lock.release()
 
 
-def compact_investigation(inv_dir, *, busy_runs=None, pre_swap_check=None, swap_lock=None, log=None) -> dict:
+LAST_FILE = "compact.last.json"
+
+
+def last_compaction(inv_dir):
+    """The last compaction's outcome on this investigation (who, when, done/failed/skipped, bytes returned to the
+    disk, and why nothing was returned), or None."""
+    try:
+        rec = json.loads((Path(inv_dir) / LAST_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return rec if isinstance(rec, dict) else None
+
+
+def _outcome_reason(res: dict) -> str:
+    if res.get("failed") or res.get("aborted"):
+        return str(res.get("reason") or "it did not complete")
+    if res.get("reclaimed_bytes"):
+        return ""
+    kept = [r["run"] for r in res.get("network") or [] if not r.get("reclaimed_bytes")]
+    why = []
+    if kept:
+        why.append(f"the raw requests of network run {', '.join(kept)} are not proven covered by its derived files, "
+                   "so they were kept")
+    m = res.get("mapper") or {}
+    if m.get("reusable_bytes"):
+        why.append("space freed inside the entity database stays there for new pulls (not enough free disk to "
+                   "rewrite it)")
+    return "; ".join(why) or "nothing was found that could be removed"
+
+
+def compact_investigation(inv_dir, *, by: str = "Compact", **kw) -> dict:
+    """Compact one investigation (see _compact_investigation) and keep the outcome with it for the page."""
+    inv = Path(inv_dir)
+    refused = (inv / "entities").is_dir() and _recovery_status(inv / "entities")[0]
+    res = _compact_investigation(inv, **kw)
+    if refused or res.get("busy"):          # refused before touching anything: the tree stays as it was
+        return res
+    status = "failed" if (res.get("failed") or res.get("aborted")) else "done"
+    rec = {"when": time.strftime("%Y-%m-%dT%H:%M:%S"), "by": by, "status": status,
+           "reclaimed_bytes": int(res.get("reclaimed_bytes") or 0), "reason": _outcome_reason(res)}
+    tmp = inv / (LAST_FILE + ".tmp")
+    try:
+        tmp.write_text(json.dumps(rec), encoding="utf-8")
+        os.replace(tmp, inv / LAST_FILE)
+    except OSError:
+        tmp.unlink(missing_ok=True)
+    return res
+
+
+def _compact_investigation(inv_dir, *, busy_runs=None, pre_swap_check=None, swap_lock=None, log=None) -> dict:
     """Run all three proof-preserving compaction passes on one investigation.
     Acquires the per-investigation exclusive OS lock (`entities/compact.lock`) FIRST and refuses
     the ENTIRE investigation (before network, legacy-part, or mapper passes) if another compactor
@@ -2560,6 +2628,9 @@ def compact_investigation(inv_dir, *, busy_runs=None, pre_swap_check=None, swap_
                 if d.name in busy:
                     continue
                 if _legacy_net_bytes(d) > 0:
+                    if _kept_no_op(d):       # unchanged since a compaction found nothing it may remove there
+                        net_results.append({"run": d.name, "kept": True, "reclaimed_bytes": 0})
+                        continue
                     net_results.append({"run": d.name, **compact_network_run(d, log=log)})
 
         parts_res = compact_legacy_entity_parts(ed, log=log) if ed.is_dir() else {"ingested": 0, "removed_files": 0, "reclaimed_bytes": 0}

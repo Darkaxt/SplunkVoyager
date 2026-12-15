@@ -94,6 +94,53 @@ class StatusDoesNotProveTest(unittest.TestCase):
         self.assertEqual(fresh["total_bytes"], first["total_bytes"] + 5000)
 
 
+class CompactionOutcomeTest(unittest.TestCase):
+    """A compaction that converted a run and still could not prove its raw inputs covered is a completed no-op: the
+    run is no longer offered, the next compaction does not prove it again while it is unchanged, and the outcome
+    (including returning nothing) is kept with its reason."""
+    def setUp(self):
+        sc.clear_inspection_cache()
+        self.tmp = tempfile.TemporaryDirectory()
+        inv = Path(self.tmp.name) / "investigations" / "case"
+        (inv / "jobs").mkdir(parents=True)
+        (inv / "investigation.json").write_text("{}", encoding="utf-8")
+        nd = inv / "network" / "net-bad"
+        nd.mkdir(parents=True)
+        (nd / "requests.jsonl").write_bytes(b'{"site":"app.example.test"}\n' * 300)
+        _make_valid_net_derived(nd, source_sha256="0" * 64)          # derived files from other raw requests
+        (nd / "analysis.json").write_text("{}", encoding="utf-8")
+        self.inv, self.nd = inv, nd
+
+    def tearDown(self):
+        sc.clear_inspection_cache()
+        self.tmp.cleanup()
+
+    def test_a_completed_no_op_is_kept_and_not_repeated(self):
+        before = sc.inspect_investigation(self.inv, verify=False)
+        self.assertEqual([r["run"] for r in before["legacy_network_runs"]], ["net-bad"])
+        res = sc.compact_investigation(self.inv, by="automatic")
+        self.assertEqual(res["reclaimed_bytes"], 0)
+        after = sc.inspect_investigation(self.inv, verify=False)
+        self.assertEqual(after["legacy_network_runs"], [])
+        self.assertEqual(after["network_runs_not_covered"], ["net-bad"])
+        calls, wrapped = counting()
+        with mock.patch.object(sc, "_network_removable_inputs", wrapped):
+            sc.compact_investigation(self.inv)
+        self.assertEqual(calls["n"], 0)
+
+    def test_the_outcome_says_why_nothing_was_returned(self):
+        sc.compact_investigation(self.inv, by="automatic")
+        last = sc.last_compaction(self.inv)
+        self.assertEqual((last["by"], last["status"], last["reclaimed_bytes"]), ("automatic", "done", 0))
+        self.assertIn("net-bad", last["reason"])
+
+    def test_an_unchanged_investigation_is_not_measured_again_later(self):
+        sc.inspect_investigation(self.inv, verify=False)
+        with mock.patch.object(sc, "_inspect_investigation_now", side_effect=AssertionError("measured again")), \
+                mock.patch.object(sc.time, "monotonic", return_value=time.monotonic() + 86400):
+            sc.inspect_investigation(self.inv, verify=False)
+
+
 class StorageRouteTest(unittest.TestCase):
     def setUp(self):
         from app.models import database as _db
@@ -163,6 +210,10 @@ class StorageRouteTest(unittest.TestCase):
             self.wb._COMPACT_LOCK.release()
         self.assertFalse(r["busy"])
 
+    def test_a_waiting_source_profiler_does_not_keep_the_app_busy(self):
+        with mock.patch.object(self.wb, "profiler_jobs", return_value=[{"status": "running"}]):
+            self.assertTrue(self.wb.is_app_idle())
+
     def test_the_idle_check_measures_without_holding_the_compactor_lock(self):
         seen = []
         real = sc.inspect_investigation
@@ -172,10 +223,11 @@ class StorageRouteTest(unittest.TestCase):
             return real(p, **kw)
         with mock.patch.object(self.wb, "is_app_idle", return_value=True), \
                 mock.patch.object(sc, "inspect_investigation", spy), \
-                mock.patch.object(sc, "compact_investigation", return_value={"failed": False}):
+                mock.patch.object(sc, "compact_investigation", return_value={"failed": False}) as comp:
             self.wb.compact_idle_tick()
         self.assertTrue(seen)
         self.assertEqual(seen, [(False, False)] * len(seen))
+        self.assertEqual(comp.call_args.kwargs.get("by"), "automatic")
 
 
 if __name__ == "__main__":
