@@ -4201,6 +4201,7 @@ def snapshot(res, model, title=None, ed=None, log=None, ev_out=None):
         "contradictions": beh_res["contradictions"],
         "missing_prereqs": beh_res["missing_prereqs"],
         "alternatives": beh_res["alternatives"],
+        "unrelated": beh_res.get("unrelated") or [],
         "episode_context": beh_res["episode_context"],
         "unlocked_post_lockout": beh_res["unlocked_post_lockout"],
         "origins_count": len(beh_res["origins"]),

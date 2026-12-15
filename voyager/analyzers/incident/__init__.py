@@ -87,7 +87,7 @@ _UNVERIFIED_BURST_RULES = frozenset({
 })
 # the report's format: raised when a release changes what the report says, so opening an investigation writes its
 # report again once (L6); not the app version, so an unrelated update rewrites nothing
-REPORT_VERSION = 63                       # Release 18.92: provenance-only logon detection check in Stage C (never title wording)
+REPORT_VERSION = 64                       # Release 18.93: Stage D chain-scoped grouping & unrelated explanations, origin dedup, post-reset weighing, prior role/sequence/rate profiling, calibration gap
 SEV_ORDER = {"high": 0, "medium": 1, "low": 2}
 
 _KEY = re.compile(r"(-----BEGIN [A-Z ]*PRIVATE KEY-{0,5})(.*?)(-----END [A-Z ]*PRIVATE KEY-----|$)", re.S)
@@ -1570,6 +1570,10 @@ def _forest(res, model, ep):
         if alts:
             B += [("h", 3, "Credible alternatives", None),
                   ("ul", [[("b", a["title"]), f": {a['reason']}."] for a in alts])]
+        unrels = beh.get("unrelated") or []
+        if unrels:
+            B += [("h", 3, "Other unrelated activity", None),
+                  ("ul", [[("b", u.get("title") or "Unrelated activity"), f": {u.get('summary') or ''}"] for u in unrels])]
     B += [("p", _key_figures(res, model, ep)), ("h", 3, "Most likely scenario", None)]
     if not ep["all"]:
         B.append(("p", NO_EPISODE))

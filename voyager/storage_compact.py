@@ -1407,7 +1407,7 @@ def _invariant_counts(con: sqlite3.Connection, tables: set[str]) -> dict:
     """Invariants that MUST remain 100% identical across compaction (zero lost detections,
     dedup keys, kinds, auth event rows, or temporal evidence ev_* tables)."""
     out = {}
-    for tbl in ("anom_hit", "seen", "co_seen", "kind", "ent", "pt",
+    for tbl in ("anom_hit", "seen", "co_seen", "kind", "ent", "pt", "dir_bin",
                 "ev_obs", "ev_obs_occ", "ev_alias", "ev_link", "ev_hypothesis",
                 "ev_behaviour", "ev_origin", "ev_explanation"):
         if tbl in tables:

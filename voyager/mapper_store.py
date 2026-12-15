@@ -65,6 +65,9 @@ CREATE TABLE IF NOT EXISTS co (a TEXT, b TEXT, run TEXT, tag TEXT, n INTEGER, tm
                                UNIQUE (a, b, run, tag));
 CREATE TABLE IF NOT EXISTS co_bin (a TEXT, b TEXT, run TEXT, tag TEXT, bin INTEGER, n INTEGER,
                                    PRIMARY KEY (a, b, run, tag, bin)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS dir_bin (src TEXT NOT NULL, dst TEXT NOT NULL, role TEXT NOT NULL DEFAULT '',
+                                    run TEXT NOT NULL, tag TEXT NOT NULL DEFAULT '', b INTEGER NOT NULL, n INTEGER NOT NULL,
+                                    PRIMARY KEY (src, dst, role, run, tag, b)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS co_seen (a TEXT, b TEXT, h BLOB, run TEXT, PRIMARY KEY (a, b, h)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS co_sample (a TEXT, b TEXT, i INTEGER, run TEXT, t REAL, ev INTEGER, idx TEXT, st TEXT,
                                       PRIMARY KEY (a, b, i)) WITHOUT ROWID;
@@ -87,9 +90,9 @@ CREATE TABLE IF NOT EXISTS legacy_import (run TEXT PRIMARY KEY, good INTEGER NOT
 # first event of each as its example; kind_ex: its first event of every active hour, so a window has its own example;
 # kind_fam (spec R2): the family that reads the kind's example, the canonical field naming the key entity (its role),
 # its action and its canonical fields
-RUN_TABLES = ("s1", "pt", "pt_bin", "pt_var", "seen", "ent", "ent_bin", "ent_sample", "co", "co_bin", "co_seen",
-              "co_sample", "kind", "kind_bin", "kind_ex", "kind_fam", "pull_window", "run_parsers", "window_parsers",
-              "legacy_import")
+RUN_TABLES = ("s1", "pt", "pt_bin", "pt_var", "seen", "ent", "ent_bin", "ent_sample", "co", "co_bin", "dir_bin",
+              "co_seen", "co_sample", "kind", "kind_bin", "kind_ex", "kind_fam", "pull_window", "run_parsers",
+              "window_parsers", "legacy_import")
 # the canonical fields that say what an event does, first found first
 ACTION_FIELDS = ("event_id", "method", "operation", "action", "program", "op", "audit_type")
 
@@ -259,6 +262,7 @@ class RawSink(_Sink):
 
     def on_begin(self, w):
         self.pt, self.ent, self.cand, self.co, self.co_cand, self.texts = {}, {}, {}, {}, {}, {}
+        self.dir_bin = Counter()
         self.kind, self.kex = {}, {}
         self._each("begin", self.con, self.run)
 
@@ -338,6 +342,7 @@ class RawSink(_Sink):
                 self.kex[(tg, sig, hr)] = (t, h)
                 self.texts[h] = (t, raw)
             red = red or pg.redact(raw)
+            host_low = str(r.get("host") or "").strip().lower()
             for typ, val in sorted(pg.extract(red, r.get("host"))):
                 lv = val.lower()
                 e = self.ent.get((tg, typ, lv))
@@ -346,6 +351,8 @@ class RawSink(_Sink):
                 e[1] += 1
                 e[2], e[3] = min(e[2], t), max(e[3], t)
                 e[4][b] += 1
+                if host_low and lv != host_low and typ in ("account", "ip"):
+                    self.dir_bin[(lv, host_low, f"{typ}_to_host", tg, b)] += 1
                 cl = self.cand.setdefault((tg, typ, lv), [])
                 if len(cl) < SAMPLES and h not in cl:
                     cl.append(h)
@@ -389,6 +396,12 @@ class RawSink(_Sink):
                         (a, c, run, tg, n, tmin, tmax))
             con.executemany("INSERT INTO co_bin VALUES (?,?,?,?,?,?) ON CONFLICT (a, b, run, tag, bin) "
                             "DO UPDATE SET n = n + excluded.n", [(a, c, run, tg, b, x) for b, x in bins.items()])
+        if self.dir_bin:
+            con.executemany(
+                "INSERT INTO dir_bin VALUES (?,?,?,?,?,?,?) ON CONFLICT (src, dst, role, run, tag, b) "
+                "DO UPDATE SET n = n + excluded.n",
+                [(s, d, rl, run, tg, b, n) for (s, d, rl, tg, b), n in self.dir_bin.items()],
+            )
         for (a, c), lst in self.co_cand.items():
             # numbered after the highest kept: a removed pull leaves gaps, so the count is not the next number
             have, nxt = con.execute("SELECT count(*), coalesce(max(i) + 1, 0) FROM co_sample WHERE a = ? AND b = ?",

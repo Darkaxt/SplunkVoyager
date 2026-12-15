@@ -1199,6 +1199,12 @@ def _sec_executive(snap, scrub, creds=None):
                 f'<li><strong>Alternative ({_e(scrub(a.get("title") or ""))}):</strong> {_e(scrub(a.get("reason") or ""))}.</li>'
                 for a in alts
             ) + '</ul>')
+        unrels = beh.get("unrelated") or []
+        if unrels:
+            out.append('<ul class="pdf-ans-list">' + "".join(
+                f'<li><strong>Unrelated ({_e(scrub(u.get("title") or ""))}):</strong> {_e(scrub(u.get("summary") or ""))}</li>'
+                for u in unrels
+            ) + '</ul>')
     if answers:
         out.append('<div class="pdf-ans-grid">')
         for a in answers:

@@ -67,10 +67,15 @@ COMMUNITY_MIN_SHARED_NEIGHBOURS = 2     # minimum shared neighbours before group
 PERIODIC_JITTER_FRACTION = 0.20         # +/-20% interval tolerance around median gap for repeating schedules
 PERIODIC_MIN_OCCURRENCES = 3            # minimum prior occurrences before describing activity as periodic
 HUB_MIN_PRIOR_NEIGHBOURS = 8            # minimum prior distinct neighbours for describing a hub/shared host
+ROLE_CHANGE_MIN_PRIOR_EVENTS = 2        # minimum prior directed events before flagging a role change
+SEQUENCE_MIN_PRIOR_TRANSITIONS = 2      # minimum prior ordered transitions before flagging a novel transition
+RATE_MIN_PRIOR_WINDOWS = 3              # minimum same-length prior windows before flagging a sudden rate change
+RATE_MAD_MULTIPLIER = 3.0               # median + 3*MAD rate jump threshold across same-length prior windows
 
 CALIBRATION_NOTE = (
-    "Confidence levels reflect structured rule checks (observed effects, independent sources, "
-    "contradictions, prerequisites, and coverage) rather than a calibrated probability."
+    "No independently labelled cases are available, so confidence levels are not calibrated (gap); "
+    "they reflect structured rule checks (observed effects, independent sources, contradictions, "
+    "prerequisites, and coverage) rather than a numerical likelihood."
 )
 
 STAGE_D_TABLES = ("ev_behaviour", "ev_origin", "ev_explanation")
@@ -143,7 +148,11 @@ def scope_criteria() -> list[tuple[str, str]]:
             f"{COMMUNITY_MIN_SHARED_NEIGHBOURS} shared neighbours; repeating schedules need at least "
             f"{PERIODIC_MIN_OCCURRENCES} earlier occurrences within plus or minus {jitter_pct} percent of the "
             f"median interval; shared hosts with at least {HUB_MIN_PRIOR_NEIGHBOURS} prior neighbours are not "
-            f"treated as routine shared infrastructure if they already showed an earlier compromise. "
+            f"treated as routine shared infrastructure if they already showed an earlier compromise; role changes "
+            f"require at least {ROLE_CHANGE_MIN_PRIOR_EVENTS} earlier directed observations; novel sequences require "
+            f"at least {SEQUENCE_MIN_PRIOR_TRANSITIONS} earlier ordered transitions; relationship rate changes compare "
+            f"against at least {RATE_MIN_PRIOR_WINDOWS} earlier same-length windows and flag jumps above the median "
+            f"plus {RATE_MAD_MULTIPLIER:g} median absolute deviations. "
             f"These criteria only choose descriptive labels and never remove evidence from inference.",
         ),
         (
@@ -217,6 +226,56 @@ def _median_mad(values: list[float]) -> tuple[float, float]:
     return med, mad
 
 
+def _sparse_median_mad(nonzero_vals: list[float], total_n: int) -> tuple[float, float]:
+    """Exact median and MAD over `total_n` non-negative counts where `total_n - len(nonzero_vals)` entries are 0.
+    Runs in O(len(nonzero_vals) log len(nonzero_vals)) regardless of how many zero windows exist."""
+    if total_n <= 0:
+        return 0.0, 0.0
+    nz = sorted(float(v) for v in nonzero_vals if v > 0)
+    z = max(0, int(total_n) - len(nz))
+
+    def _val_at(sorted_nz: list[float], zeros: int, idx: int) -> float:
+        if idx < zeros:
+            return 0.0
+        return sorted_nz[idx - zeros]
+
+    mid = total_n // 2
+    if total_n % 2 == 1:
+        med = _val_at(nz, z, mid)
+    else:
+        med = 0.5 * (_val_at(nz, z, mid - 1) + _val_at(nz, z, mid))
+
+    if med == 0.0:
+        devs_nz = nz
+        devs_z = z
+    else:
+        # Both zero entries (deviation = med) and nonzero entries (deviation = |v - med|)
+        all_devs = [med] * z if z <= 64 else None
+        if all_devs is not None:
+            all_devs.extend(abs(v - med) for v in nz)
+            return med, float(statistics.median(all_devs)) if all_devs else 0.0
+        # Exact weighted median for large z: z copies of `med` plus `|v - med|` for each v in nz
+        pairs = sorted([(med, z)] + [(abs(v - med), 1) for v in nz], key=lambda x: x[0])
+
+        def _w_at(target_idx: int) -> float:
+            acc = 0
+            for val, w in pairs:
+                acc += w
+                if acc > target_idx:
+                    return val
+            return pairs[-1][0]
+
+        if total_n % 2 == 1:
+            return med, _w_at(mid)
+        return med, 0.5 * (_w_at(mid - 1) + _w_at(mid))
+
+    if total_n % 2 == 1:
+        mad = _val_at(devs_nz, devs_z, mid)
+    else:
+        mad = 0.5 * (_val_at(devs_nz, devs_z, mid - 1) + _val_at(devs_nz, devs_z, mid))
+    return med, mad
+
+
 def _is_periodic_bins(bins_sorted: list[int]) -> tuple[bool, float]:
     if len(bins_sorted) < PERIODIC_MIN_OCCURRENCES:
         return False, 0.0
@@ -235,21 +294,41 @@ def _scan_bins_ro(
     ed: str | Path | None,
     active_lows: set[str],
     cutoffs: list[int],
+    active_pairs: set[tuple[str, str]] | None = None,
 ) -> dict:
-    """Single-pass strictly read-only (`?mode=ro`) streaming scan over `ent_bin`, `co_bin`, `kind_bin`
+    """Single-pass strictly read-only (`?mode=ro`) streaming scan over `ent_bin`, `co_bin`, `dir_bin`, `kind_bin`
     using `WHERE b < max_cut` (zero `ORDER BY`, flat memory on dense entity x bin tables, zero look-ahead).
 
     Returns:
-      - `active_ent_bins`: {(typ_low, ent_low): {b: count}} (strictly b < max_cut)
-      - `peer_stats`:      {(typ_low, cutoff_b): (peer_count, median, mad)}
-      - `co_first_bin`:    {ent_low: {neighbour_low: earliest_bin}} (strictly bin < max_cut)
-      - `errors`:          list[str] of any sqlite3 read errors (never silent)
+      - `active_ent_bins`:    {(typ_low, ent_low): {b: count}} (strictly b < max_cut)
+      - `entity_real_typ`:    {ent_low: dominant_typ_low}
+      - `peer_stats`:         {(typ_low, cutoff_b): (peer_count, median, mad)}
+      - `co_first_bin`:       {ent_low: {neighbour_low: earliest_bin}} (strictly bin < max_cut)
+      - `co_pair_bins`:       {(min_a, max_b): {bin: count}} for `active_pairs` ONLY (strictly bin < max_cut)
+      - `dir_src_first`:      {src_low: {dst_low: earliest_bin}} (strictly b < max_cut)
+      - `dir_dst_first`:      {dst_low: {src_low: earliest_bin}} (strictly b < max_cut)
+      - `dir_src_counts`:     {src_low: {b: count}} for `active_lows` (strictly b < max_cut)
+      - `dir_dst_counts`:     {dst_low: {b: count}} for `active_lows` (strictly b < max_cut)
+      - `dir_pair_bins`:      {(min_a, max_b): {b: count}} for `active_pairs` ONLY (strictly b < max_cut)
+      - `kind_first_trans`:   {(sig_a, sig_b): earliest_bin_of_sig_b} (strictly b < max_cut)
+      - `kind_last_sigs_cut`: {cutoff_b: set[str]} last observed kind sig(s) strictly before cutoff_b
+      - `kind_trans_cnt_cut`: {cutoff_b: int} count of ordered kind transitions strictly before cutoff_b
+      - `errors`:             list[str] of any sqlite3 read errors (never silent)
     """
     out = {
         "active_ent_bins": defaultdict(lambda: defaultdict(int)),
         "entity_real_typ": {},
         "peer_stats": {},
         "co_first_bin": defaultdict(dict),
+        "co_pair_bins": defaultdict(lambda: defaultdict(int)),
+        "dir_src_first": defaultdict(dict),
+        "dir_dst_first": defaultdict(dict),
+        "dir_src_counts": defaultdict(lambda: defaultdict(int)),
+        "dir_dst_counts": defaultdict(lambda: defaultdict(int)),
+        "dir_pair_bins": defaultdict(lambda: defaultdict(int)),
+        "kind_first_trans": {},
+        "kind_last_sigs_cut": {},
+        "kind_trans_cnt_cut": {},
         "errors": [],
     }
     if not ed or not cutoffs:
@@ -261,6 +340,7 @@ def _scan_bins_ro(
     sorted_cuts = sorted(set(int(c) for c in cutoffs))
     max_cut = sorted_cuts[-1]
     n_cuts = len(sorted_cuts)
+    act_pairs = active_pairs or set()
 
     con = None
     try:
@@ -321,7 +401,8 @@ def _scan_bins_ro(
 
         if "co_bin" in tables and active_lows:
             co_first = out["co_first_bin"]
-            for a_v, b_ent, bin_v, _n_v in con.execute(
+            co_pair_bins = out["co_pair_bins"]
+            for a_v, b_ent, bin_v, n_v in con.execute(
                 "SELECT a, b, bin, n FROM co_bin WHERE bin < ?", (max_cut,)
             ):
                 if bin_v is None or not a_v or not b_ent:
@@ -331,6 +412,7 @@ def _scan_bins_ro(
                 if al == bl:
                     continue
                 bi = int(bin_v)
+                ni = int(n_v or 0)
                 if al in active_lows:
                     m = co_first[al]
                     prev = m.get(bl)
@@ -341,6 +423,81 @@ def _scan_bins_ro(
                     prev = m.get(al)
                     if prev is None or bi < prev:
                         m[al] = bi
+                if act_pairs and ni > 0:
+                    pk = (al, bl) if al < bl else (bl, al)
+                    if pk in act_pairs:
+                        co_pair_bins[pk][bi] += ni
+
+        if "dir_bin" in tables and active_lows:
+            dir_src_first = out["dir_src_first"]
+            dir_dst_first = out["dir_dst_first"]
+            dir_src_counts = out["dir_src_counts"]
+            dir_dst_counts = out["dir_dst_counts"]
+            dir_pair_bins = out["dir_pair_bins"]
+            for s_v, d_v, b_v, n_v in con.execute(
+                "SELECT src, dst, b, n FROM dir_bin WHERE b < ?", (max_cut,)
+            ):
+                if b_v is None or not s_v or not d_v:
+                    continue
+                sl = str(s_v).strip().lower()
+                dl = str(d_v).strip().lower()
+                if sl == dl:
+                    continue
+                bi = int(b_v)
+                ni = int(n_v or 0)
+                if ni <= 0:
+                    continue
+                if sl in active_lows:
+                    m = dir_src_first[sl]
+                    prev = m.get(dl)
+                    if prev is None or bi < prev:
+                        m[dl] = bi
+                    dir_src_counts[sl][bi] += ni
+                if dl in active_lows:
+                    m = dir_dst_first[dl]
+                    prev = m.get(sl)
+                    if prev is None or bi < prev:
+                        m[sl] = bi
+                    dir_dst_counts[dl][bi] += ni
+                if act_pairs:
+                    pk = (sl, dl) if sl < dl else (dl, sl)
+                    if pk in act_pairs:
+                        dir_pair_bins[pk][bi] += ni
+
+        if "kind_bin" in tables:
+            # Ordered kind-to-kind transitions strictly for b < max_cut; compress immediately to O(|pairs| + |cutoffs|)
+            by_scope: dict[tuple[str, str], dict[int, set[str]]] = defaultdict(lambda: defaultdict(set))
+            for run_v, tag_v, sig_v, b_v, n_v in con.execute(
+                "SELECT run, tag, sig, b, n FROM kind_bin WHERE b < ?", (max_cut,)
+            ):
+                if b_v is None or not sig_v or int(n_v or 0) <= 0:
+                    continue
+                by_scope[(str(run_v or ""), str(tag_v or ""))][int(b_v)].add(str(sig_v))
+            first_trans = out["kind_first_trans"]
+            last_sigs_cut: dict[int, set[str]] = {c: set() for c in sorted_cuts}
+            trans_cnt_cut: dict[int, int] = {c: 0 for c in sorted_cuts}
+            for _sc, bmap in by_scope.items():
+                ordered = sorted(bmap.items(), key=lambda kv: kv[0])
+                # Record consecutive strictly-ordered transitions (prev_b < curr_b)
+                trans_bins: list[int] = []
+                for idx_o in range(len(ordered) - 1):
+                    _b0, sigs0 = ordered[idx_o]
+                    b1, sigs1 = ordered[idx_o + 1]
+                    trans_bins.append(b1)
+                    for sa in sigs0:
+                        for sb in sigs1:
+                            prev_b = first_trans.get((sa, sb))
+                            if prev_b is None or b1 < prev_b:
+                                first_trans[(sa, sb)] = b1
+                # Map each cutoff to the last bin strictly < c and count of prior transitions
+                o_bins = [x[0] for x in ordered]
+                for c in sorted_cuts:
+                    pos = bisect.bisect_left(o_bins, c)
+                    if pos > 0:
+                        last_sigs_cut[c].update(ordered[pos - 1][1])
+                    trans_cnt_cut[c] += bisect.bisect_left(trans_bins, c)
+            out["kind_last_sigs_cut"] = last_sigs_cut
+            out["kind_trans_cnt_cut"] = trans_cnt_cut
     except sqlite3.Error as exc:
         out["errors"].append(f"behaviour baseline could not be fully read ({type(exc).__name__})")
     finally:
@@ -361,9 +518,18 @@ def _plain_behaviour_sentence(
     is_periodic: bool,
     periodic_gap_s: float,
     cross_community: bool,
+    role_change: bool = False,
+    novel_transition: bool = False,
+    rate_change: bool = False,
 ) -> str:
     """Render purely plain-English behavioural context (ZERO enum names, %, or scores)."""
     clauses: list[str] = []
+    if role_change:
+        clauses.append("acted in a new role compared with earlier activity")
+    if novel_transition:
+        clauses.append("follows an event sequence not seen before")
+    if rate_change:
+        clauses.append("sudden change in activity rate compared with earlier windows of the same length")
     if is_novel_pair:
         if entity_typ == "account" and target_typ == "host":
             clauses.append("first time this account reached this host")
@@ -373,7 +539,7 @@ def _plain_behaviour_sentence(
             clauses.append("first time these entities interacted")
     if is_novel and has_baseline:
         clauses.append("no earlier activity in the prior baseline")
-    elif not has_baseline:
+    elif not has_baseline and not (role_change or novel_transition or rate_change):
         clauses.append("too little earlier activity to compare against a baseline")
     if is_periodic and periodic_gap_s > 0:
         clauses.append(f"runs about {_human_interval(periodic_gap_s)}, as before")
@@ -390,10 +556,13 @@ def _plain_behaviour_sentence(
     return "; ".join(clauses)
 
 
-def _build_origins(observations: list[dict]) -> tuple[list[dict], dict[str, str]]:
+def _build_origins(
+    observations: list[dict],
+    obs_entity_meta: dict[str, dict] | None = None,
+) -> tuple[list[dict], dict[str, str]]:
     """Deduplicate observations into independent `ev_origin` rows referencing Stage C's stable `obs_id`s.
 
-    Rules (Adjustment #3):
+    Rules (Adjustment #3 + 18.93 origin dedup):
       - Derived detections of one raw event (same source_key + non-empty proof_ref) collapse to ONE origin.
       - Forwarded copies `(host, int(t), event_sig)` collapse ONLY across DIFFERENT `(index, sourcetype)` pairs.
       - Two real events in the same second on the SAME `(index, sourcetype)` stay TWO distinct origins.
@@ -402,6 +571,7 @@ def _build_origins(observations: list[dict]) -> tuple[list[dict], dict[str, str]
     obs_to_origin: dict[str, str] = {}
     by_proof: dict[tuple[str, str], dict] = {}
     by_fwd: dict[tuple[str, int, str], list[dict]] = defaultdict(list)
+    meta_map = obs_entity_meta or {}
 
     for o in observations:
         oid = str(o.get("obs_id") or "").strip()
@@ -433,6 +603,10 @@ def _build_origins(observations: list[dict]) -> tuple[list[dict], dict[str, str]
             occs = o.get("occurrences") or ()
             if occs and isinstance(occs[0], (list, tuple)) and len(occs[0]) >= 4 and occs[0][3]:
                 proof_ref = str(occs[0][3]).strip()
+        if not proof_ref:
+            ep_m = (meta_map.get(oid) or {}).get("episodes") or ()
+            if len(ep_m) == 1 and ep_m[0]:
+                proof_ref = f"ep:{ep_m[0]}"
         plane = _infer_plane(src_raw, o.get("kind"))
 
         # 1. Derived detections of the SAME raw event on the same source -> ONE origin
@@ -665,16 +839,28 @@ def build_behaviour_and_hypotheses(
                         compromised_hosts[hl] = ot
 
     # 1. Build independent origins (`ev_origin`) referencing Stage C's stable `obs_id`s
-    origins, obs_to_origin = _build_origins(observations)
+    obs_entity_meta = ctx.get("obs_entity_meta") or {}
+    origins, obs_to_origin = _build_origins(observations, obs_entity_meta=obs_entity_meta)
     origin_by_id = {r["origin_id"]: r for r in origins}
 
     # 2. Collect strictly bounded query targets for causal behavioural profiling (`ev_behaviour`)
-    beh_queries: list[tuple[str, str, str, str, float, str]] = []
+    beh_queries: list[tuple[str, str, str, str, float, float, str, tuple[str, ...]]] = []
     seen_bq: set[tuple[str, str, str, str, int]] = set()
     active_lows: set[str] = set()
+    active_pairs: set[tuple[str, str]] = set()
     cutoffs: list[int] = []
 
-    def _add_bq(e_typ: str, e_val: str, t_typ: str, t_val: str, t_v, ep_ref: str = ""):
+    def _add_bq(
+        e_typ: str,
+        e_val: str,
+        t_typ: str,
+        t_val: str,
+        t_v,
+        ep_ref: str = "",
+        *,
+        dur_s: float = 60.0,
+        kind_sigs: tuple[str, ...] = (),
+    ):
         ev = str(e_val or "").strip()
         tv = str(t_val or "").strip()
         if not ev or t_v is None:
@@ -685,30 +871,43 @@ def build_behaviour_and_hypotheses(
         if k in seen_bq:
             return
         seen_bq.add(k)
-        beh_queries.append((e_typ.lower(), ev, t_typ.lower(), tv, ft, ep_ref))
-        active_lows.add(ev.lower())
+        beh_queries.append((e_typ.lower(), ev, t_typ.lower(), tv, ft, max(60.0, float(dur_s or 60.0)), ep_ref, kind_sigs))
+        el_k = ev.lower()
+        active_lows.add(el_k)
         if tv:
-            active_lows.add(tv.lower())
+            tl_k = tv.lower()
+            active_lows.add(tl_k)
+            if el_k != tl_k:
+                active_pairs.add((el_k, tl_k) if el_k < tl_k else (tl_k, el_k))
         cutoffs.append(b_cut)
 
     # Queries from episodes (keeps inline episode behavioural context exact and bounded)
+    ep_group_by_id: dict[str, int | None] = {}
     for ep_o in episodes_list:
         ep_id = str(ep_o.get("id") or ep_o.get("n") or "")
+        if ep_id:
+            ep_group_by_id[ep_id] = ep_o.get("group")
         ep_t = ep_o.get("t")
         if ep_t is None:
             continue
+        ep_t1 = ep_o.get("t1")
+        ep_dur = max(60.0, float(ep_t1) - float(ep_t)) if ep_t1 is not None else 60.0
+        k_sigs_raw = list(ep_o.get("kind_sigs") or ())
+        if not k_sigs_raw and isinstance(ep_o.get("kinds"), list):
+            for ki in ep_o["kinds"]:
+                if isinstance(ki, dict) and ki.get("sig"):
+                    k_sigs_raw.append(str(ki["sig"]))
+        k_sigs = tuple(dict.fromkeys(str(x) for x in k_sigs_raw if x))
         ep_hosts = [str(h).strip() for h in (ep_o.get("hosts") or ()) if str(h or "").strip()]
         ep_keys = [str(k).strip() for k in (ep_o.get("key_entities") or ()) if str(k or "").strip()]
         if ep_keys and ep_hosts:
-            _add_bq("entity", ep_keys[0], "host", ep_hosts[0], ep_t, ep_id)
+            _add_bq("entity", ep_keys[0], "host", ep_hosts[0], ep_t, ep_id, dur_s=ep_dur, kind_sigs=k_sigs)
         elif ep_hosts:
-            _add_bq("host", ep_hosts[0], "host", ep_hosts[0], ep_t, ep_id)
+            _add_bq("host", ep_hosts[0], "host", ep_hosts[0], ep_t, ep_id, dur_s=ep_dur, kind_sigs=k_sigs)
         elif ep_keys:
-            _add_bq("entity", ep_keys[0], "", "", ep_t, ep_id)
+            _add_bq("entity", ep_keys[0], "", "", ep_t, ep_id, dur_s=ep_dur, kind_sigs=k_sigs)
 
     # Queries from causal/key observations (bounded deduplicated set by (subject, target, minute_bin))
-    # Cap distinct observation behavioural queries only if an investigation has thousands of tiny recurring obs,
-    # keeping ALL non-recurring/compromise/exploit/execution/cred observations + earliest per (subj, tgt)!
     seen_obs_pair: set[tuple[str, str]] = set()
     for o in observations:
         ok = str(o.get("kind") or "").lower()
@@ -717,6 +916,8 @@ def build_behaviour_and_hypotheses(
         t_v = o.get("t0")
         if t_v is None:
             continue
+        t1_v = o.get("t1")
+        o_dur = max(60.0, float(t1_v) - float(t_v)) if t1_v is not None else 60.0
         st_v = str(o.get("subject_typ") or "").lower()
         sv = str(o.get("subject_val") or "").strip()
         tt_v = str(o.get("target_typ") or "").lower()
@@ -726,19 +927,55 @@ def build_behaviour_and_hypotheses(
         pk = (sv.lower(), tv.lower())
         if ok in ("compromise_logon", "exploit", "execution", "cred_exposed", "revocation", "reactivation") or pk not in seen_obs_pair:
             seen_obs_pair.add(pk)
-            _add_bq(st_v or "entity", sv, tt_v, tv, t_v, "")
+            _add_bq(st_v or "entity", sv, tt_v, tv, t_v, "", dur_s=o_dur)
 
-    bin_scan = _scan_bins_ro(ed, active_lows, cutoffs)
+    # Also ensure post-reset accounts/hosts are in active_lows and cutoffs so prior-only history is checked!
+    for pru in post_reset_uses:
+        for p_ent in (pru.get("account"), pru.get("principal")):
+            if p_ent:
+                active_lows.add(str(p_ent).strip().lower())
+        for ph in (pru.get("target_hosts") or ()):
+            if ph:
+                active_lows.add(str(ph).strip().lower())
+        if pru.get("reset_at") is not None:
+            cutoffs.append(int(float(pru["reset_at"]) // 60) * 60)
+        if pru.get("used_at") is not None:
+            cutoffs.append(int(float(pru["used_at"]) // 60) * 60)
+
+    bin_scan = _scan_bins_ro(ed, active_lows, cutoffs, active_pairs=active_pairs)
     act_ent_bins = bin_scan["active_ent_bins"]
     entity_real_typ = bin_scan.get("entity_real_typ") or {}
     peer_stats = bin_scan["peer_stats"]
     co_first = bin_scan["co_first_bin"]
+    co_pair_bins = bin_scan["co_pair_bins"]
+    dir_src_first = bin_scan["dir_src_first"]
+    dir_dst_first = bin_scan["dir_dst_first"]
+    dir_src_counts = bin_scan["dir_src_counts"]
+    dir_dst_counts = bin_scan["dir_dst_counts"]
+    dir_pair_bins = bin_scan["dir_pair_bins"]
+    kind_first_trans = bin_scan["kind_first_trans"]
+    kind_last_sigs_cut = bin_scan["kind_last_sigs_cut"]
+    kind_trans_cnt_cut = bin_scan["kind_trans_cnt_cut"]
+
+    # Build strictly-prior directional & kind-sequence indices from observations too (fallback when dir_bin/kind_bin empty)
+    obs_dir_events: list[tuple[float, str, str, str]] = []
+    for o in observations:
+        ok = str(o.get("kind") or "").lower()
+        if ok in ("anchor", "context") or o.get("t0") is None:
+            continue
+        sv = str(o.get("subject_val") or "").strip().lower()
+        tv = str(o.get("target_val") or "").strip().lower()
+        if sv and tv and sv != tv:
+            obs_dir_events.append((float(o["t0"]), sv, tv, ok))
+    obs_dir_events.sort(key=lambda x: x[0])
 
     beh_rows: list[dict] = []
     episode_context: dict[str, str] = {}
     periodic_supporting_count = 0
+    periodic_entities: set[str] = set()
+    beh_supporting_facts: list[str] = []
 
-    for e_typ, e_val, t_typ, t_val, ft, ep_ref in beh_queries:
+    for e_typ, e_val, t_typ, t_val, ft, dur_s, ep_ref, kind_sigs in beh_queries:
         b_cut = int(ft // 60) * 60
         el = e_val.lower()
         tl = t_val.lower()
@@ -775,6 +1012,7 @@ def build_behaviour_and_hypotheses(
         is_periodic, med_gap_s = _is_periodic_bins(prior_bins_sorted)
         if is_periodic:
             periodic_supporting_count += 1
+            periodic_entities.add(el)
 
         # Peer comparison strictly before b_cut using the entity's real type from ent_bin (Minor 2)
         real_typ = entity_real_typ.get(el, "") if e_typ in ("entity", "") else e_typ
@@ -785,12 +1023,94 @@ def build_behaviour_and_hypotheses(
         if p_cnt >= RARE_PEER_MIN_COUNT and prior_total > (p_med + RARE_MAD_MULTIPLIER * max(p_mad, 1.0)):
             is_rare = True
 
+        # 3a. Role change strictly from prior directional bins/observations (< b_cut / < ft)
+        role_change = False
+        if tl and tl != el:
+            prior_src_tgts = {d for d, fb in dir_src_first.get(el, {}).items() if fb < b_cut}
+            prior_dst_srcs = {s for s, fb in dir_dst_first.get(el, {}).items() if fb < b_cut}
+            prior_src_ev_n = sum(n for b_x, n in dir_src_counts.get(el, {}).items() if b_x < b_cut)
+            prior_dst_ev_n = sum(n for b_x, n in dir_dst_counts.get(el, {}).items() if b_x < b_cut)
+            # Also fold strictly earlier directional observations (< ft) when dir_bin was not present
+            if not prior_src_tgts and not prior_dst_srcs:
+                for ot, sv_o, tv_o, _ok_o in obs_dir_events:
+                    if ot >= ft:
+                        break
+                    if sv_o == el:
+                        prior_src_tgts.add(tv_o)
+                        prior_src_ev_n += 1
+                    elif tv_o == el:
+                        prior_dst_srcs.add(sv_o)
+                        prior_dst_ev_n += 1
+            # Destination-only -> initiator flip (e.g. host only ever a destination now initiating connections/logons)
+            if prior_dst_srcs and not prior_src_tgts and prior_dst_ev_n >= ROLE_CHANGE_MIN_PRIOR_EVENTS:
+                role_change = True
+            # Established subject targeting a new host (e.g. account only ever on host X now targeting host Y)
+            elif (
+                (e_typ == "account" or real_typ == "account")
+                and prior_src_tgts
+                and tl not in prior_src_tgts
+                and prior_src_ev_n >= ROLE_CHANGE_MIN_PRIOR_EVENTS
+            ):
+                role_change = True
+
+        # 3b. Ordered sequence: kind-to-kind transitions strictly before b_cut (from kind_bin)
+        novel_transition = False
+        if kind_sigs and kind_trans_cnt_cut.get(b_cut, 0) >= SEQUENCE_MIN_PRIOR_TRANSITIONS:
+            prev_sigs = kind_last_sigs_cut.get(b_cut) or set()
+            if prev_sigs:
+                for ps in prev_sigs:
+                    for cs in kind_sigs:
+                        first_b = kind_first_trans.get((ps, cs))
+                        if first_b is None or first_b >= b_cut:
+                            novel_transition = True
+                            break
+                    if novel_transition:
+                        break
+
+        # 3c. Relationship rate: count in [cut - W, cut) against same-length windows before it (W >= 60 s)
+        rate_change = False
+        W_s = max(60, int(((max(0.0, dur_s) + 59.0) // 60.0) * 60))
+        if tl and tl != el:
+            pk_r = (el, tl) if el < tl else (tl, el)
+            rel_bins = co_pair_bins.get(pk_r) or dir_pair_bins.get(pk_r) or {}
+        else:
+            rel_bins = prior_map
+        if rel_bins:
+            curr_w_cnt = sum(ni for bi, ni in rel_bins.items() if (b_cut - W_s) <= bi < b_cut)
+            prior_w_counts: dict[int, int] = defaultdict(int)
+            min_prior_b = None
+            for bi, ni in rel_bins.items():
+                if bi < b_cut - W_s and ni > 0:
+                    w_idx = (b_cut - W_s - 1 - bi) // W_s
+                    prior_w_counts[w_idx] += ni
+                    if min_prior_b is None or bi < min_prior_b:
+                        min_prior_b = bi
+            if min_prior_b is not None:
+                total_prior_w = (b_cut - W_s - 1 - min_prior_b) // W_s + 1
+                if total_prior_w >= RATE_MIN_PRIOR_WINDOWS:
+                    med_r, mad_r = _sparse_median_mad(list(prior_w_counts.values()), total_prior_w)
+                    if curr_w_cnt > (med_r + RATE_MAD_MULTIPLIER * max(mad_r, 1.0)) and curr_w_cnt >= max(3.0, 2.0 * med_r):
+                        rate_change = True
+
+        if role_change:
+            beh_supporting_facts.append(f"{e_val} acted in a new role compared with earlier activity")
+        if novel_transition:
+            beh_supporting_facts.append(f"{e_val} followed an event sequence not seen before")
+        if rate_change:
+            beh_supporting_facts.append(f"{e_val} showed a sudden rate change compared with earlier windows")
+
         # Hub regime check (Adjustment #1: a hub WITH a prior compromise before ft is NOT 'shared_infra'!)
         target_prior_nbs = {nb for nb, fb in co_first.get(tl or el, {}).items() if fb < b_cut}
         target_comp_t = compromised_hosts.get(tl) if tl else compromised_hosts.get(el)
         has_prior_comp = (target_comp_t is not None and target_comp_t < ft)
         if len(target_prior_nbs) >= HUB_MIN_PRIOR_NEIGHBOURS:
             regime = "compromised_hub" if has_prior_comp else "shared_infra"
+        elif role_change:
+            regime = "role_change"
+        elif novel_transition:
+            regime = "novel_sequence"
+        elif rate_change:
+            regime = "rate_change"
         elif not has_baseline:
             regime = "insufficient_baseline"
         elif is_periodic:
@@ -808,6 +1128,7 @@ def build_behaviour_and_hypotheses(
             entity_typ=e_typ, target_typ=t_typ, regime=regime, has_baseline=has_baseline,
             is_novel=is_novel, is_novel_pair=is_novel_pair, is_rare=is_rare,
             is_periodic=is_periodic, periodic_gap_s=med_gap_s, cross_community=cross_community,
+            role_change=role_change, novel_transition=novel_transition, rate_change=rate_change,
         )
         beh_id = _stable_id("BEH", e_typ, el, t_typ, tl, b_cut)
         beh_rows.append({
@@ -832,9 +1153,15 @@ def build_behaviour_and_hypotheses(
                 "is_novel_pair": is_novel_pair,
                 "prior_neighbours": len(target_prior_nbs),
                 "has_prior_compromise": has_prior_comp,
+                "role_change": role_change,
+                "novel_transition": novel_transition,
+                "rate_change": rate_change,
+                "window_s": W_s,
             }, sort_keys=True),
         })
-        if ep_ref and ep_ref not in episode_context and regime != "insufficient_baseline":
+        if ep_ref and ep_ref not in episode_context and (
+            regime != "insufficient_baseline" or role_change or novel_transition or rate_change
+        ):
             episode_context[ep_ref] = plain_s
 
     # 3. Consume Stage C's per-witness, PrincipalResolver-scoped unlocked post-lockout records directly (B1).
@@ -904,27 +1231,210 @@ def build_behaviour_and_hypotheses(
                 })
 
     unlocked_obs_ids = {str(u.get("logon_obs_id") or "") for u in unlocked_post_lockout if u.get("logon_obs_id")}
-    obs_entity_meta = ctx.get("obs_entity_meta") or {}
 
-    # 4. Gather verified observed effects, independent sources, contradictions, missing prereqs, and severity
-    #    (strictly account-agnostic so non-account host/IP-only cases have 100% parity with account cases!)
-    comp_effect_obs: list[dict] = []
-    comp_sources: set[str] = set()
-    comp_eps_set: set[str] = set()
+    # 4. Canonical PrincipalResolver for chain-scoped entity linking (never raw/bare string matching!)
+    alias_rows = list((ev_model or {}).get("aliases") or ())
+    prin_resolver = temporal.PrincipalResolver(explicit_aliases=alias_rows)
+    for o in observations:
+        h_c = temporal._obs_host_context(o)
+        if h_c:
+            prin_resolver.register_host(h_c)
+        d_c = str(o.get("domain") or "").strip()
+        is_loc = bool(o.get("is_local_sam"))
+        for tk, vk, sk in (("subject_typ", "subject_val", "subject_sid"), ("target_typ", "target_val", "target_sid")):
+            if str(o.get(tk) or "").lower() in ("account", "user") and o.get(vk):
+                prin_resolver.observe(
+                    o.get(vk), domain=d_c, host=h_c,
+                    sid=str(o.get(sk) or o.get("sid") or ""),
+                    is_local_sam=is_loc, scope=str(o.get("source") or ""),
+                )
+    for st in steps:
+        f_s = st.get("f") or {}
+        hs_s = [str(h).strip() for h in (st.get("hosts") or f_s.get("hosts") or ()) if str(h or "").strip()]
+        for h in hs_s:
+            prin_resolver.register_host(h)
+        for a in (f_s.get("accounts") or ()):
+            if a:
+                prin_resolver.observe(a, host=(hs_s[0] if len(hs_s) == 1 else ""), scope=str(f_s.get("source") or ""))
+    prin_resolver.finalize()
+
+    # Map episode ID -> accounts/hosts/ips from steps & episodes_list (including key_entities, since
+    # story._step_ents separates seed key entities out of ep["ents"] into ep["key_entities"]!)
+    ep_accounts: dict[str, set[str]] = defaultdict(set)
+    ep_hosts_map: dict[str, set[str]] = defaultdict(set)
+    ep_ips_map: dict[str, set[str]] = defaultdict(set)
+    for st in steps:
+        ep_n = str(st.get("n") or "").strip()
+        if not ep_n:
+            continue
+        f_s = st.get("f") or {}
+        hs_s = [str(h).strip() for h in (st.get("hosts") or f_s.get("hosts") or ()) if str(h or "").strip()]
+        for h in hs_s:
+            ep_hosts_map[ep_n].add(h.lower())
+        for a in (f_s.get("accounts") or ()):
+            cp = prin_resolver.resolve(a, host=(hs_s[0] if len(hs_s) == 1 else ""))
+            if cp:
+                ep_accounts[ep_n].add(cp)
+        for addr in (f_s.get("addresses") or ()):
+            if addr:
+                ep_ips_map[ep_n].add(str(addr).strip().lower())
+        for ek in (st.get("ents") or ()):
+            if isinstance(ek, (list, tuple)) and len(ek) == 2:
+                et_l = str(ek[0]).lower()
+                ev_s = str(ek[1]).strip()
+                if et_l in ("account", "user") and ev_s:
+                    cp = prin_resolver.resolve(ev_s, host=(hs_s[0] if len(hs_s) == 1 else ""))
+                    if cp:
+                        ep_accounts[ep_n].add(cp)
+                elif et_l == "ip" and ev_s:
+                    ep_ips_map[ep_n].add(ev_s.lower())
+    for ep_o in episodes_list:
+        ep_id = str(ep_o.get("id") or ep_o.get("n") or "").strip()
+        if not ep_id:
+            continue
+        for h in (ep_o.get("hosts") or ()):
+            if h:
+                ep_hosts_map[ep_id].add(str(h).strip().lower())
+        for ent_x in (ep_o.get("ents") or ()):
+            if isinstance(ent_x, dict) and ent_x.get("value"):
+                et_l = str(ent_x.get("typ") or "").lower()
+                if et_l in ("account", "user"):
+                    cp = prin_resolver.resolve(ent_x["value"])
+                    if cp:
+                        ep_accounts[ep_id].add(cp)
+                elif et_l == "ip":
+                    ep_ips_map[ep_id].add(str(ent_x["value"]).strip().lower())
+        for ke in (ep_o.get("key_entities") or ()):
+            ks = str(ke or "").strip()
+            if not ks:
+                continue
+            if "\\" in ks or "@" in ks:
+                cp = prin_resolver.resolve(ks)
+                if cp:
+                    ep_accounts[ep_id].add(cp)
+            elif all(ch in "0123456789.:" for ch in ks) and ("." in ks or ":" in ks):
+                ep_ips_map[ep_id].add(ks.lower())
+            elif "." in ks:
+                ep_hosts_map[ep_id].add(ks.lower())
+            else:
+                cp = prin_resolver.resolve(ks)
+                if cp:
+                    ep_accounts[ep_id].add(cp)
+
+    # 4a. Deduplicate observed effects by `origin_id` (18.93 1c: one origin counts AT MOST ONCE!)
+    #     Collect benign sources, attempt-only obs, and deduplicated effect origin records.
+    effect_by_origin: dict[str, dict] = {}
     attempt_only_obs: list[dict] = []
     benign_sources: set[str] = set()
     benign_effects = 0
     benign_notes: list[str] = []
 
-    def _add_obs_eps(o: dict):
+    def _obs_eps_of(o: dict) -> list[str]:
         oid_k = str(o.get("obs_id") or "")
         meta_o = obs_entity_meta.get(oid_k) or {}
-        for ep_x in (meta_o.get("episodes") or ()):
-            if ep_x:
-                comp_eps_set.add(str(ep_x))
-        for ep_x in (o.get("episodes") or ()):
-            if ep_x:
-                comp_eps_set.add(str(ep_x))
+        out_e: list[str] = []
+        for ep_x in list(meta_o.get("episodes") or ()) + list(o.get("episodes") or ()):
+            sx = str(ep_x or "").strip()
+            if sx and sx not in out_e:
+                out_e.append(sx)
+        return out_e
+
+    def _register_effect_origin(o: dict, eff_kind: str, ind_src: str, orig_id: str):
+        rec = effect_by_origin.get(orig_id)
+        eps_o = _obs_eps_of(o)
+        h_ctx = temporal._obs_host_context(o)
+        d_ctx = str(o.get("domain") or "").strip()
+        is_loc = bool(o.get("is_local_sam"))
+        accts_c: set[str] = set()
+        accts_disp: list[str] = []
+        hosts_c: set[str] = set()
+        hosts_disp: list[str] = []
+        ips_c: set[str] = set()
+        for tk, vk, sk in (("subject_typ", "subject_val", "subject_sid"), ("target_typ", "target_val", "target_sid")):
+            t_o = str(o.get(tk) or "").lower()
+            v_o = str(o.get(vk) or "").strip()
+            if not v_o:
+                continue
+            if t_o in ("account", "user"):
+                cp = prin_resolver.resolve(v_o, domain=d_ctx, host=h_ctx, sid=str(o.get(sk) or o.get("sid") or ""), is_local_sam=is_loc)
+                if cp:
+                    accts_c.add(cp)
+                accts_disp.append(v_o)
+            elif t_o in ("host", "domain", "site"):
+                hosts_c.add(v_o.lower())
+                hosts_disp.append(v_o)
+            elif t_o == "ip":
+                ips_c.add(v_o.lower())
+        oh = str(o.get("host") or "").strip()
+        if oh:
+            hosts_c.add(oh.lower())
+            hosts_disp.append(oh)
+        for ep_x in eps_o:
+            accts_c.update(ep_accounts.get(ep_x, ()))
+            hosts_c.update(ep_hosts_map.get(ep_x, ()))
+            ips_c.update(ep_ips_map.get(ep_x, ()))
+        ot0 = float(o["t0"]) if o.get("t0") is not None else None
+        ot1 = float(o["t1"]) if o.get("t1") is not None else ot0
+        oid_k = str(o.get("obs_id") or "")
+
+        if rec is None:
+            effect_by_origin[orig_id] = {
+                "origin_id": orig_id,
+                "ind_src": ind_src,
+                "kinds": {eff_kind},
+                "obs_ids": [oid_k] if oid_k else [],
+                "eps": set(eps_o),
+                "ep_groups": {ep_group_by_id[e] for e in eps_o if ep_group_by_id.get(e) is not None},
+                "accts_canon": accts_c,
+                "accts_disp": list(dict.fromkeys(accts_disp)),
+                "hosts_canon": hosts_c,
+                "hosts_disp": list(dict.fromkeys(hosts_disp)),
+                "ips_canon": ips_c,
+                "t0": ot0,
+                "t1": ot1,
+                "obs_list": [o],
+            }
+        else:
+            rec["kinds"].add(eff_kind)
+            if oid_k and oid_k not in rec["obs_ids"]:
+                rec["obs_ids"].append(oid_k)
+            rec["eps"].update(eps_o)
+            for e in eps_o:
+                if ep_group_by_id.get(e) is not None:
+                    rec["ep_groups"].add(ep_group_by_id[e])
+            rec["accts_canon"].update(accts_c)
+            for a_d in accts_disp:
+                if a_d.lower() not in {x.lower() for x in rec["accts_disp"]}:
+                    rec["accts_disp"].append(a_d)
+            rec["hosts_canon"].update(hosts_c)
+            for h_d in hosts_disp:
+                if h_d.lower() not in {x.lower() for x in rec["hosts_disp"]}:
+                    rec["hosts_disp"].append(h_d)
+            rec["ips_canon"].update(ips_c)
+            if ot0 is not None and (rec["t0"] is None or ot0 < rec["t0"]):
+                rec["t0"] = ot0
+            if ot1 is not None and (rec["t1"] is None or ot1 > rec["t1"]):
+                rec["t1"] = ot1
+            rec["obs_list"].append(o)
+
+    # Track which cred_exposed observations actually have a CONFIRMED downstream post-exposure effect
+    # (never a hop-0 anchor entry, never a pre-exposure normal logon, never standalone used_after_reset!).
+    obs_by_id = {str(o.get("obs_id") or ""): o for o in observations if o.get("obs_id")}
+    confirmed_downstream_from: set[str] = set()
+    for lk in ((ev_model or {}).get("links") or ()):
+        if str(lk.get("edge_kind") or "").lower() != "enables":
+            continue
+        f_o = str(lk.get("from_obs") or "")
+        t_o = str(lk.get("to_obs") or "")
+        if not f_o or not t_o or (hypotheses.get(t_o) or {}).get("status") != "confirmed":
+            continue
+        fo_rec = obs_by_id.get(f_o) or {}
+        to_rec = obs_by_id.get(t_o) or {}
+        if str(fo_rec.get("kind") or "").lower() != "cred_exposed":
+            continue
+        to_k = str(to_rec.get("kind") or "").lower()
+        if to_k in ("exploit", "execution", "compromise_logon", "cred_access", "exfil"):
+            confirmed_downstream_from.add(f_o)
 
     for o in observations:
         oid = str(o.get("obs_id") or "")
@@ -932,27 +1442,24 @@ def build_behaviour_and_hypotheses(
         o_out = str(o.get("outcome") or "").lower()
         if ok in ("anchor", "context"):
             continue
-        org = origin_by_id.get(obs_to_origin.get(oid, ""))
+        orig_id = obs_to_origin.get(oid) or f"obs:{oid}"
+        org = origin_by_id.get(orig_id)
         ind_src = _independent_source_id(org) if org else _independent_source_id(
             source=str(o.get("source") or ""), reporting_host=str(o.get("host") or "")
         ) or f"obs:{oid}"
 
         if oid in unlocked_obs_ids:
-            # Legitimate unlock/reactivation observed between lockout and success -> weighs FOR benign!
             benign_sources.add(ind_src)
             continue
 
         if ok in ("exploit", "execution", "compromise_logon", "cred_access", "exfil") and o_out in (temporal.OUTCOME_EFFECT, "success"):
-            comp_effect_obs.append(o)
-            comp_sources.add(ind_src)
-            _add_obs_eps(o)
+            _register_effect_origin(o, ok, ind_src, orig_id)
         elif ok == "cred_exposed" and o_out == temporal.OUTCOME_EFFECT:
-            # Exposed credential counts as compromise effect only if paired with downstream confirmed use or attack
-            hyp_c = hypotheses.get(oid) or {}
-            if hyp_c.get("status") in ("confirmed", "used_after_reset"):
-                comp_effect_obs.append(o)
-                comp_sources.add(ind_src)
-                _add_obs_eps(o)
+            # 18.93 (2): cred_exposed is ONLY a compromise effect when an outbound confirmed enables link
+            # leads to a confirmed downstream attack/compromise effect (NEVER on passive exposure alone
+            # and NEVER on standalone 'used_after_reset'!).
+            if oid in confirmed_downstream_from:
+                _register_effect_origin(o, "cred_exposed", ind_src, orig_id)
         elif ok == "reactivation":
             benign_sources.add(ind_src)
         elif o_out in (temporal.OUTCOME_ATTEMPT_SENT, temporal.OUTCOME_TRANSPORT_SUCCESS):
@@ -961,62 +1468,335 @@ def build_behaviour_and_hypotheses(
     for u in unlocked_post_lockout:
         u_oid = str(u.get("logon_obs_id") or u.get("react_obs_id") or "")
         org = origin_by_id.get(obs_to_origin.get(u_oid, ""))
-        u_src = _independent_source_id(org) if org else _independent_source_id(
-            source=str(u.get("source") or "")
-        )
+        u_src = _independent_source_id(org) if org else _independent_source_id(source=str(u.get("source") or ""))
         if u_src:
             benign_sources.add(u_src)
 
-    # Include post-reset persistence uses as verified compromise effects
+    # 4b. Weigh post-reset uses carefully (18.93 Requirement 2):
+    #     A post-reset use is NEVER a compromise effect and NEVER contradicts benign on its own.
+    #     It supports compromise ONLY when corroborated by facts (never wording):
+    #       (i) another effect kind from a different independent source in the same chain (shared account or host), OR
+    #       (ii) the post-reset use comes from a host or source address the account had NOT used before reset_at
+    #            (strictly prior-only from ent_bin/co_bin/dir_bin + observations before reset_at).
+    standalone_post_reset: list[dict] = []
+    maintenance_post_reset: list[dict] = []
+    corroborated_post_reset: list[dict] = []
+
     for pru in post_reset_uses:
         l_oid = str(pru.get("logon_obs_id") or "")
-        org = origin_by_id.get(obs_to_origin.get(l_oid, ""))
-        comp_sources.add(_independent_source_id(org) if org else f"pru:{pru.get('principal')}")
-        if not any(o.get("obs_id") == l_oid for o in comp_effect_obs):
+        orig_id = obs_to_origin.get(l_oid) or f"pru:{l_oid or pru.get('principal')}"
+        org = origin_by_id.get(orig_id)
+        pru_src = _independent_source_id(org) if org else _independent_source_id(
+            source=str((obs_by_id.get(l_oid) or {}).get("source") or "")
+        ) or f"pru:{pru.get('principal')}"
+        pru_acct = str(pru.get("account") or pru.get("principal") or "").strip()
+        pru_prin = prin_resolver.resolve(pru_acct) or str(pru.get("principal") or pru_acct).strip().lower()
+        pru_hosts = [str(h).strip() for h in (pru.get("target_hosts") or ()) if str(h or "").strip()]
+        pru_hosts_l = {h.lower() for h in pru_hosts}
+        reset_at = float(pru["reset_at"]) if pru.get("reset_at") is not None else None
+        used_at = float(pru["used_at"]) if pru.get("used_at") is not None else None
+        reset_bin = int(reset_at // 60) * 60 if reset_at is not None else None
+
+        # Collect prior hosts & source IPs used by this canonical principal STRICTLY BEFORE reset_at!
+        prior_hosts_pre_reset: set[str] = set()
+        prior_ips_pre_reset: set[str] = set()
+        post_ips_after_reset: set[str] = set()
+        if reset_at is not None:
+            if reset_bin is not None:
+                for al_cand in {pru_acct.lower(), pru_prin}:
+                    for nb, fb in co_first.get(al_cand, {}).items():
+                        if fb < reset_bin:
+                            prior_hosts_pre_reset.add(nb)
+                            prior_ips_pre_reset.add(nb)
+                    for dst_h, fb in dir_src_first.get(al_cand, {}).items():
+                        if fb < reset_bin:
+                            prior_hosts_pre_reset.add(dst_h)
+            for o in observations:
+                ok_o = str(o.get("kind") or "").lower()
+                if ok_o not in ("logon", "kerberos", "compromise_logon", "logon_source"):
+                    continue
+                if str(o.get("outcome") or "").lower() not in (temporal.OUTCOME_EFFECT, "success"):
+                    continue
+                o_accts = set()
+                for tk, vk in (("subject_typ", "subject_val"), ("target_typ", "target_val")):
+                    if str(o.get(tk) or "").lower() in ("account", "user") and o.get(vk):
+                        cp_o = prin_resolver.resolve(o.get(vk), domain=str(o.get("domain") or ""), host=temporal._obs_host_context(o))
+                        if cp_o:
+                            o_accts.add(cp_o)
+                if pru_prin not in o_accts:
+                    continue
+                occs_o = temporal._obs_occurrences(o)
+                ts_o = [o0 for o0, _o1, _c in occs_o] if occs_o else ([float(o["t0"])] if o.get("t0") is not None else [])
+                has_pre = any(t_x < reset_at for t_x in ts_o)
+                has_post = any(t_x > reset_at for t_x in ts_o)
+                if ok_o == "logon_source" and str(o.get("subject_typ") or "").lower() == "ip" and o.get("subject_val"):
+                    ip_l = str(o["subject_val"]).strip().lower()
+                    if has_pre:
+                        prior_ips_pre_reset.add(ip_l)
+                    if has_post:
+                        post_ips_after_reset.add(ip_l)
+                else:
+                    th_l = str(o.get("target_val") or o.get("host") or "").strip().lower()
+                    if th_l and has_pre:
+                        prior_hosts_pre_reset.add(th_l)
+
+        new_host_after_reset = bool(prior_hosts_pre_reset and pru_hosts_l and any(h not in prior_hosts_pre_reset for h in pru_hosts_l))
+        new_ip_after_reset = bool(prior_ips_pre_reset and post_ips_after_reset and any(ip not in prior_ips_pre_reset for ip in post_ips_after_reset))
+
+        # Check whether another effect kind from a DIFFERENT independent source links via same account or host
+        has_other_source_effect = any(
+            rec["ind_src"] != pru_src
+            and bool(rec["kinds"] - {"used_after_reset", "cred_exposed"})
+            and (pru_prin in rec["accts_canon"] or bool(pru_hosts_l & rec["hosts_canon"]))
+            for rec in effect_by_origin.values()
+        )
+
+        # Check established periodic cadence for this account (from prior ent_bin strictly before used_at)
+        acct_periodic = (pru_acct.lower() in periodic_entities or pru_prin in periodic_entities)
+        if not acct_periodic and used_at is not None:
+            u_cut = int(used_at // 60) * 60
+            p_bins = sorted({
+                bi
+                for (_kt, kl), bmap in act_ent_bins.items()
+                if kl in (pru_acct.lower(), pru_prin)
+                for bi in bmap
+                if bi < u_cut
+            })
+            acct_periodic, _ = _is_periodic_bins(p_bins)
+
+        if has_other_source_effect or new_host_after_reset or new_ip_after_reset:
+            corroborated_post_reset.append(pru)
             pru_obs = {
-                "obs_id": l_oid,
+                "obs_id": l_oid or f"PRU:{pru_prin}",
                 "kind": "used_after_reset",
                 "subject_typ": "account",
-                "subject_val": str(pru.get("account") or pru.get("principal") or ""),
+                "subject_val": pru_acct,
                 "target_typ": "host",
-                "target_val": (pru.get("target_hosts") or [""])[0],
+                "target_val": pru_hosts[0] if pru_hosts else "",
+                "host": pru_hosts[0] if pru_hosts else "",
+                "source": str((obs_by_id.get(l_oid) or {}).get("source") or ""),
+                "t0": used_at,
+                "t1": used_at,
             }
-            comp_effect_obs.append(pru_obs)
-            _add_obs_eps(pru_obs)
+            _register_effect_origin(pru_obs, "used_after_reset", pru_src, orig_id)
+        else:
+            if acct_periodic:
+                maintenance_post_reset.append(pru)
+                benign_effects += 1
+                benign_sources.add(pru_src)
+                h_lbl = pru_hosts[0] if pru_hosts else "its usual host"
+                benign_notes.append(
+                    f"scheduled administration / maintenance: {pru_acct} logged on to {h_lbl} after password change "
+                    f"matching its established repeating schedule"
+                )
+            else:
+                standalone_post_reset.append(pru)
+                h_lbl = pru_hosts[0] if pru_hosts else "its usual host"
+                benign_notes.append(
+                    f"recovery: {pru_acct} logged on again to {h_lbl} after the password change (no new host or address)"
+                )
 
-    # Also collect severity & high-severity effect episodes/sources from model["steps"] using the SAME canonical
-    # independent-source function (B2) and citing ONLY effect episodes (B3 — never unrelated probing/info episodes!).
+    # 4c. Group deduplicated effect origins into evidence-supported chains (18.93 Requirement 1):
+    #     Two effect origins belong in the SAME chain ONLY when linked by:
+    #       1. Same non-None episode group from the shared-entity episode linker (`episodes.build`), OR
+    #       2. A non-anchor Stage C directed causal link (`enables` / `precedes`), OR
+    #       3. Shared canonical account (via PrincipalResolver) or shared host in time-consistent order.
+    #     Time alone is NEVER a link!
+    effect_list = sorted(
+        effect_by_origin.values(),
+        key=lambda r: (r["t0"] if r["t0"] is not None else float("inf"), r["origin_id"]),
+    )
+    n_eff = len(effect_list)
+    parent = list(range(n_eff))
+
+    def _find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def _union(x: int, y: int):
+        rx, ry = _find(x), _find(y)
+        if rx != ry:
+            parent[ry] = rx
+
+    # Map obs_id -> effect index for Stage C directed causal links (non-anchor only!)
+    obs_to_eff_idx: dict[str, int] = {}
+    for idx_e, rec in enumerate(effect_list):
+        for oid_m in rec["obs_ids"]:
+            obs_to_eff_idx[oid_m] = idx_e
+    anchor_id_str = str((ev_model or {}).get("anchor_id") or "")
+    for lk in ((ev_model or {}).get("links") or ()):
+        if str(lk.get("edge_kind") or "").lower() not in ("enables", "precedes"):
+            continue
+        u_o = str(lk.get("from_obs") or "")
+        v_o = str(lk.get("to_obs") or "")
+        if not u_o or not v_o or u_o == anchor_id_str or u_o.startswith("ANCHOR:"):
+            continue
+        iu = obs_to_eff_idx.get(u_o)
+        iv = obs_to_eff_idx.get(v_o)
+        if iu is not None and iv is not None and iu != iv:
+            _union(iu, iv)
+
+    # Pairwise shared episode group OR shared canonical account / shared host (time-consistent)
+    for i in range(n_eff):
+        ri = effect_list[i]
+        for j in range(i + 1, n_eff):
+            rj = effect_list[j]
+            if ri["ep_groups"] & rj["ep_groups"]:
+                _union(i, j)
+                continue
+            if ri["eps"] & rj["eps"]:
+                _union(i, j)
+                continue
+            shared_acct = bool(ri["accts_canon"] & rj["accts_canon"])
+            shared_host = bool(ri["hosts_canon"] & rj["hosts_canon"])
+            shared_ip = bool(ri["ips_canon"] & rj["ips_canon"])
+            if shared_acct or shared_host or shared_ip:
+                # Time-consistent ordering: known timestamps always have a chronological order unless
+                # neither has a timestamp; time alone never links without a shared entity.
+                if (ri["t0"] is not None and rj["t0"] is not None) or (ri["t0"] is None and rj["t0"] is None):
+                    _union(i, j)
+
+    chains_by_root: dict[int, list[dict]] = defaultdict(list)
+    for idx_e, rec in enumerate(effect_list):
+        chains_by_root[_find(idx_e)].append(rec)
+
+    def _fmt_names(items: list[str], noun_plural: str) -> str:
+        if not items:
+            return ""
+        if len(items) == 1:
+            return items[0]
+        if len(items) == 2:
+            return f"{items[0]} and {items[1]}"
+        return f"{items[0]} and {len(items) - 1} other {noun_plural}"
+
+    def _chain_lead_sentence(ch: dict) -> str:
+        """Build a concrete sentence naming this chain's principal(s), host(s), and episodes (B5)."""
+        acct_s = _fmt_names(ch["accts_disp"], "accounts")
+        host_s = _fmt_names(ch["hosts_disp"], "hosts")
+        c_eps = ch["eps"]
+        if c_eps:
+            ep_tail = f" ({', '.join(c_eps)})" if len(c_eps) <= 8 else f" ({', '.join(c_eps[:8])}, +{len(c_eps) - 8} more)"
+        else:
+            ep_tail = ""
+        ek = ch["eff_kinds"]
+        if "used_after_reset" in ek and not (ek & {"execution", "exploit"}):
+            return f"{acct_s or 'An account'} continued logging on{f' to {host_s}' if host_s else ''} after a password reset{ep_tail}."
+        if "execution" in ek or "exploit" in ek:
+            if "exploit" in ek and "execution" in ek:
+                what = "Exploitation and host execution"
+            elif "execution" in ek:
+                what = "Unexpected host execution"
+            else:
+                what = "Exploitation activity"
+            where = f" on {host_s}" if host_s else ""
+            who = f" involving {acct_s}" if acct_s else ""
+            return f"{what}{where}{who}{ep_tail}."
+        if "compromise_logon" in ek:
+            return f"{acct_s or 'An account'} logged on{f' to {host_s}' if host_s else ''} after a lockout with no unlock{ep_tail}."
+        if "exfil" in ek:
+            where = f" on {host_s}" if host_s else ""
+            who = f" involving {acct_s}" if acct_s else ""
+            return f"Data collection or exfiltration observed{where}{who}{ep_tail}."
+        if "cred_access" in ek:
+            where = f" on {host_s}" if host_s else ""
+            who = f" involving {acct_s}" if acct_s else ""
+            return f"Credential access observed{where}{who}{ep_tail}."
+        if "cred_exposed" in ek:
+            where = f" on {host_s}" if host_s else ""
+            return f"Exposed credential for {acct_s or 'an account'} showed confirmed downstream use{where}{ep_tail}."
+        where = f" on {host_s}" if host_s else ""
+        who = f" involving {acct_s}" if acct_s else ""
+        return f"{ch['title']}{where}{who}{ep_tail}."
+
     sev_rank = {"high": 0, "medium": 1, "low": 2, "info": 3}
     top_sev = "low"
     for st in steps:
-        f = st.get("f") or {}
-        s_sev = str(f.get("sev") or "low").lower()
+        s_sev = str((st.get("f") or {}).get("sev") or "low").lower()
         if sev_rank.get(s_sev, 3) < sev_rank.get(top_sev, 3):
             top_sev = s_sev
-        ep_n = str(st.get("n") or "").strip()
-        s_rule = str(f.get("rule") or "").lower()
-        s_src = str(f.get("source") or "").strip()
-        s_ind = _independent_source_id(source=s_src)
-        if s_rule in temporal._HOST_COMPROMISE_RULES and s_sev == "high":
-            if ep_n:
-                comp_eps_set.add(ep_n)
-            if not any(o.get("obs_id") == str(f.get("id") or ep_n) for o in comp_effect_obs):
-                if s_ind and s_ind not in comp_sources:
-                    comp_sources.add(s_ind)
-    for o in comp_effect_obs:
-        ok = str(o.get("kind") or "").lower()
-        if ok in ("exploit", "execution", "compromise_logon", "used_after_reset", "exfil", "cred_access"):
-            top_sev = "high"
 
-    comp_eps = sorted(comp_eps_set, key=_ep_sort_key)
+    cov_word, cov_reason, cov_incomplete = _coverage_summary(res)
+    if bin_scan["errors"]:
+        cov_word = "incomplete"
+        cov_reason = "; ".join(bin_scan["errors"])
+        cov_incomplete = True
 
-    # Contradictions & missing prerequisites
+    # Build per-chain summary objects (ALL metrics scoped strictly to ONE chain!)
+    chain_objs: list[dict] = []
+    for _root, members in chains_by_root.items():
+        c_sources = {m["ind_src"] for m in members}
+        c_eps = sorted({ep_x for m in members for ep_x in m["eps"]}, key=_ep_sort_key)
+        c_obs_ids = [oid_x for m in members for oid_x in m["obs_ids"]]
+        c_kinds = sorted({k for m in members for k in m["kinds"]})
+        c_accts: list[str] = []
+        seen_ca: set[str] = set()
+        c_hosts: list[str] = []
+        seen_ch: set[str] = set()
+        for m in members:
+            for a_d in m["accts_disp"]:
+                if a_d.lower() not in seen_ca:
+                    seen_ca.add(a_d.lower())
+                    c_accts.append(a_d)
+            for h_d in m["hosts_disp"]:
+                if h_d.lower() not in seen_ch:
+                    seen_ch.add(h_d.lower())
+                    c_hosts.append(h_d)
+        c_t0 = min((m["t0"] for m in members if m["t0"] is not None), default=float("inf"))
+        c_obs_cnt = len(members)            # strictly deduplicated by origin_id!
+        c_src_cnt = len(c_sources)          # strictly within this one chain!
+        c_sev = "high" if any(k in ("exploit", "execution", "compromise_logon", "used_after_reset", "exfil", "cred_access") for k in c_kinds) else top_sev
+        c_title = (
+            "Confirmed compromise activity"
+            if (c_obs_cnt >= 1 and c_src_cnt >= 2)
+            else "Suspicious compromise activity"
+        )
+        c_conf, c_conf_reason = _confidence_for(
+            fatal_contradictions=0,
+            missing_prereqs=0,
+            observed_effects=c_obs_cnt,
+            independent_sources=c_src_cnt,
+            cov_incomplete=cov_incomplete,
+            cov_reason=cov_reason,
+        )
+        ch_rec = {
+            "chain_id": _stable_id("CHN", ",".join(sorted(m["origin_id"] for m in members))),
+            "members": members,
+            "observed_effects": c_obs_cnt,
+            "independent_sources": c_src_cnt,
+            "eps": c_eps,
+            "obs_ids": c_obs_ids,
+            "eff_kinds": set(c_kinds),
+            "eff_kinds_sorted": c_kinds,
+            "accts_disp": c_accts,
+            "hosts_disp": c_hosts,
+            "t0": c_t0,
+            "severity": c_sev,
+            "title": c_title,
+            "confidence": c_conf,
+            "confidence_reason": c_conf_reason,
+        }
+        ch_rec["summary_line"] = _chain_lead_sentence(ch_rec)
+        chain_objs.append(ch_rec)
+
+    # Strongest chain first: most observed effects, most independent sources, earliest t0, stable chain_id
+    chain_objs.sort(key=lambda c: (-c["observed_effects"], -c["independent_sources"], c["t0"], c["chain_id"]))
+    lead_chain: dict | None = chain_objs[0] if chain_objs else None
+    unrelated_chains: list[dict] = chain_objs[1:] if len(chain_objs) > 1 else []
+
+    comp_obs_cnt = lead_chain["observed_effects"] if lead_chain else 0
+    comp_src_cnt = lead_chain["independent_sources"] if lead_chain else 0
+    comp_eps = list(lead_chain["eps"]) if lead_chain else []
+    eff_kinds = list(lead_chain["eff_kinds_sorted"]) if lead_chain else []
+
+    # Contradictions & missing prerequisites (scoped to lead chain ONLY!)
     comp_contradictions: list[str] = []
     comp_missing: list[str] = []
     benign_contradictions: list[str] = []
     benign_missing: list[str] = []
 
-    if unlocked_post_lockout and not comp_effect_obs:
+    if unlocked_post_lockout and lead_chain is None:
         u0 = unlocked_post_lockout[0]
         benign_effects += len(unlocked_post_lockout)
         host_part = f" before logging on to {u0['host']}" if u0.get("host") else " before the successful logon"
@@ -1030,18 +1810,19 @@ def build_behaviour_and_hypotheses(
         u0 = unlocked_post_lockout[0]
         benign_notes.append(f"account {u0['account']} had a legitimate unlock before an earlier logon")
 
-    if attempt_only_obs and not comp_effect_obs:
+    if attempt_only_obs and lead_chain is None:
         comp_missing.append("no observed execution, compromise logon, or application effect after the request/probe")
-    if periodic_supporting_count > 0 and not comp_effect_obs:
+    if standalone_post_reset and lead_chain is None:
+        comp_missing.append("post-reset logon occurred from a usual host/address with no independent attack effect")
+    if periodic_supporting_count > 0 and lead_chain is None and not maintenance_post_reset:
         benign_notes.append("activity matches an established repeating schedule")
 
-    # Contradictions for benign hypothesis: EVERY observed effect kind MUST contradict benign (B4),
-    # citing ALL effect episodes with zero [:4] slice cap (B3)!
-    eff_kinds = sorted({str(o.get("kind") or "effect").lower() for o in comp_effect_obs})
-    if comp_effect_obs:
+    # Contradictions for benign hypothesis: EVERY observed effect kind in lead_chain contradicts benign (B4),
+    # citing ALL effect episodes of lead_chain with zero [:4] cap (B3)!
+    if lead_chain is not None:
         ep_cite = f" ({', '.join(comp_eps)})" if comp_eps else ""
         if "used_after_reset" in eff_kinds:
-            benign_contradictions.append(f"account continued to log on after a password reset{ep_cite}")
+            benign_contradictions.append(f"corroborated post-reset logon activity{ep_cite}")
         if "execution" in eff_kinds or "exploit" in eff_kinds:
             benign_contradictions.append(f"observed exploitation or unexpected host execution{ep_cite}")
         if "compromise_logon" in eff_kinds:
@@ -1055,23 +1836,13 @@ def build_behaviour_and_hypotheses(
         if not benign_contradictions:
             benign_contradictions.append(f"observed compromise effect ({', '.join(eff_kinds)}){ep_cite}")
 
-    # Also surface Stage C temporal contradictions if any target was blocked by happened-before / revoked
     temporal_contradictions: list[str] = []
     revoked_cnt = sum(1 for h in hypotheses.values() if h.get("status") == "impossible_revoked")
-    if revoked_cnt and not comp_effect_obs:
+    if revoked_cnt and lead_chain is None and not standalone_post_reset and not maintenance_post_reset:
         temporal_contradictions.append("credential was reset or expired before attempted use")
 
-    cov_word, cov_reason, cov_incomplete = _coverage_summary(res)
-    if bin_scan["errors"]:
-        cov_word = "incomplete"
-        cov_reason = "; ".join(bin_scan["errors"])
-        cov_incomplete = True
-
-    comp_obs_cnt = len(comp_effect_obs)
-    comp_src_cnt = len(comp_sources)
     benign_src_cnt = len(benign_sources)
 
-    # Build competing explanations
     comp_title = (
         "Confirmed compromise activity"
         if (comp_obs_cnt >= 1 and comp_src_cnt >= 2 and not comp_contradictions)
@@ -1085,12 +1856,16 @@ def build_behaviour_and_hypotheses(
         cov_incomplete=cov_incomplete,
         cov_reason=cov_reason,
     )
+    beh_note_tail = (
+        f"; supporting context: {'; '.join(dict.fromkeys(beh_supporting_facts[:3]))}"
+        if beh_supporting_facts and comp_obs_cnt else ""
+    )
     exp_comp = {
         "exp_id": _stable_id("EXP", "compromise", comp_obs_cnt, comp_src_cnt, len(comp_contradictions)),
         "kind": "compromise",
         "title": comp_title,
         "verdict": "candidate",
-        "severity": top_sev if (comp_obs_cnt or steps) else "low",
+        "severity": (lead_chain["severity"] if lead_chain else (top_sev if steps else "low")),
         "confidence": comp_conf,
         "confidence_reason": comp_conf_reason,
         "observed_effects": comp_obs_cnt,
@@ -1098,19 +1873,23 @@ def build_behaviour_and_hypotheses(
         "contradictions": comp_contradictions + temporal_contradictions,
         "missing_prereqs": comp_missing,
         "supporting_eps": comp_eps,
-        "supporting_obs": [str(o.get("obs_id") or "") for o in comp_effect_obs if o.get("obs_id")],
+        "supporting_obs": list(lead_chain["obs_ids"]) if lead_chain else [],
         "plain_summary": (
-            f"{comp_title}: {comp_obs_cnt} observed effect(s) across {comp_src_cnt} independent source(s)"
+            f"{comp_title}: {comp_obs_cnt} observed effect(s) across {comp_src_cnt} independent source(s){beh_note_tail}"
             if comp_obs_cnt else "Request or anomaly seen with no confirmed downstream effect"
         ),
         "calibration_note": CALIBRATION_NOTE,
     }
 
-    benign_title = (
-        "Authorized recovery after account unlock"
-        if (unlocked_post_lockout and not comp_effect_obs)
-        else "Routine or authorized operational activity"
-    )
+    if unlocked_post_lockout and lead_chain is None:
+        benign_title = "Authorized recovery after account unlock"
+    elif maintenance_post_reset and lead_chain is None:
+        benign_title = "Scheduled administration or maintenance after password change"
+    elif standalone_post_reset and lead_chain is None:
+        benign_title = "Authorized recovery after password change"
+    else:
+        benign_title = "Routine or authorized operational activity"
+
     benign_conf, benign_conf_reason = _confidence_for(
         fatal_contradictions=len(benign_contradictions),
         missing_prereqs=len(benign_missing),
@@ -1119,8 +1898,11 @@ def build_behaviour_and_hypotheses(
         cov_incomplete=cov_incomplete,
         cov_reason=cov_reason,
     )
-    if unlocked_post_lockout and not comp_effect_obs:
+    if unlocked_post_lockout and lead_chain is None:
         benign_conf_reason = f"account {unlocked_post_lockout[0]['account']} was unlocked before the successful logon, no contradiction"
+    elif maintenance_post_reset and lead_chain is None:
+        benign_conf_reason = "post-reset logon matches established repeating maintenance schedule on usual host, no contradiction"
+
     exp_benign = {
         "exp_id": _stable_id("EXP", "benign", benign_effects, benign_src_cnt, len(benign_contradictions)),
         "kind": "benign",
@@ -1139,14 +1921,48 @@ def build_behaviour_and_hypotheses(
         "calibration_note": CALIBRATION_NOTE,
     }
 
+    # Build explicit `unrelated` explanation rows & summary items for EVERY other significant chain (zero cap!)
+    unrelated_exps: list[dict] = []
+    unrelated_out: list[dict] = []
+    for uch in unrelated_chains:
+        u_exp = {
+            "exp_id": _stable_id("EXP", "unrelated", uch["chain_id"]),
+            "kind": "unrelated",
+            "title": f"Unrelated: {uch['title']}",
+            "verdict": "unrelated",
+            "severity": uch["severity"],
+            "confidence": uch["confidence"],
+            "confidence_reason": uch["confidence_reason"],
+            "observed_effects": uch["observed_effects"],
+            "independent_sources": uch["independent_sources"],
+            "contradictions": [],
+            "missing_prereqs": [],
+            "supporting_eps": list(uch["eps"]),
+            "supporting_obs": list(uch["obs_ids"]),
+            "plain_summary": uch["summary_line"],
+            "calibration_note": CALIBRATION_NOTE,
+        }
+        unrelated_exps.append(u_exp)
+        unrelated_out.append({
+            "chain_id": uch["chain_id"],
+            "title": uch["title"],
+            "severity": uch["severity"],
+            "confidence": uch["confidence"],
+            "observed_effects": uch["observed_effects"],
+            "independent_sources": uch["independent_sources"],
+            "accounts": list(uch["accts_disp"]),
+            "hosts": list(uch["hosts_disp"]),
+            "episodes": list(uch["eps"]),
+            "summary": uch["summary_line"],
+        })
+
+    # Rank lead vs benign strictly via explicit outranking order (zero hidden scores!)
     candidates = [exp_comp, exp_benign]
     non_elim = [c for c in candidates if not c["contradictions"]]
     for c in candidates:
         if c["contradictions"]:
             c["verdict"] = "eliminated"
 
-    # Decide lead vs unknown strictly via explicit outranking order (zero hidden scores!)
-    # A rival is listed in `alternatives` ONLY if non-eliminated AND has >= 1 observed effect OR >= 1 source (B4).
     verdict = "unknown"
     lead: dict | None = None
     alternatives: list[dict] = []
@@ -1159,7 +1975,6 @@ def build_behaviour_and_hypotheses(
         ranked = sorted(non_elim, key=_rank_key)
         best, second = ranked[0], ranked[1]
         best_k, sec_k = _rank_key(best), _rank_key(second)
-        # Strict outranking requires strictly better ordered tuple AND at least one observed effect or corroboration
         if best_k < sec_k and (best["observed_effects"] > 0 or best["independent_sources"] >= 2):
             lead = best
             lead["verdict"] = "lead"
@@ -1187,91 +2002,12 @@ def build_behaviour_and_hypotheses(
     else:
         verdict = "unknown"
 
-    def _fmt_names(items: list[str], noun_plural: str) -> str:
-        if not items:
-            return ""
-        if len(items) == 1:
-            return items[0]
-        if len(items) == 2:
-            return f"{items[0]} and {items[1]}"
-        return f"{items[0]} and {len(items) - 1} other {noun_plural}"
-
-    def _concrete_compromise_lead_line() -> str:
-        """Build a concrete lead sentence naming principal and/or host plus episode IDs (B5)."""
-        accts: list[str] = []
-        hosts: list[str] = []
-        seen_a: set[str] = set()
-        seen_h: set[str] = set()
-        for o in comp_effect_obs:
-            for tk, vk in (("subject_typ", "subject_val"), ("target_typ", "target_val")):
-                t_o = str(o.get(tk) or "").lower()
-                v_o = str(o.get(vk) or "").strip()
-                if not v_o:
-                    continue
-                if t_o in ("account", "user") and v_o.lower() not in seen_a:
-                    seen_a.add(v_o.lower())
-                    accts.append(v_o)
-                elif t_o in ("host", "domain", "site") and v_o.lower() not in seen_h:
-                    seen_h.add(v_o.lower())
-                    hosts.append(v_o)
-            oh = str(o.get("host") or "").strip()
-            if oh and oh.lower() not in seen_h:
-                seen_h.add(oh.lower())
-                hosts.append(oh)
-        for pru in post_reset_uses:
-            pa = str(pru.get("account") or pru.get("principal") or "").strip()
-            if pa and pa.lower() not in seen_a:
-                seen_a.add(pa.lower())
-                accts.append(pa)
-            for ph in (pru.get("target_hosts") or ()):
-                phs = str(ph or "").strip()
-                if phs and phs.lower() not in seen_h:
-                    seen_h.add(phs.lower())
-                    hosts.append(phs)
-
-        acct_s = _fmt_names(accts, "accounts")
-        host_s = _fmt_names(hosts, "hosts")
-        if comp_eps:
-            if len(comp_eps) <= 8:
-                ep_tail = f" ({', '.join(comp_eps)})"
-            else:
-                ep_tail = f" ({', '.join(comp_eps[:8])}, +{len(comp_eps) - 8} more)"
-        else:
-            ep_tail = ""
-
-        if "used_after_reset" in eff_kinds:
-            return f"{acct_s or 'An account'} continued logging on{f' to {host_s}' if host_s else ''} after a password reset{ep_tail}."
-        if "execution" in eff_kinds or "exploit" in eff_kinds:
-            if "exploit" in eff_kinds and "execution" in eff_kinds:
-                what = "Exploitation and host execution"
-            elif "execution" in eff_kinds:
-                what = "Unexpected host execution"
-            else:
-                what = "Exploitation activity"
-            where = f" on {host_s}" if host_s else ""
-            who = f" involving {acct_s}" if acct_s else ""
-            return f"{what}{where}{who}{ep_tail}."
-        if "compromise_logon" in eff_kinds:
-            return f"{acct_s or 'An account'} logged on{f' to {host_s}' if host_s else ''} after a lockout with no unlock{ep_tail}."
-        if "exfil" in eff_kinds:
-            where = f" on {host_s}" if host_s else ""
-            who = f" involving {acct_s}" if acct_s else ""
-            return f"Data collection or exfiltration observed{where}{who}{ep_tail}."
-        if "cred_access" in eff_kinds:
-            where = f" on {host_s}" if host_s else ""
-            who = f" involving {acct_s}" if acct_s else ""
-            return f"Credential access observed{where}{who}{ep_tail}."
-        if "cred_exposed" in eff_kinds:
-            where = f" on {host_s}" if host_s else ""
-            return f"Exposed credential for {acct_s or 'an account'} showed confirmed downstream use{where}{ep_tail}."
-        where = f" on {host_s}" if host_s else ""
-        who = f" involving {acct_s}" if acct_s else ""
-        return f"{exp_comp['title']}{where}{who}{ep_tail}."
-
     if verdict == "unknown":
         a_lbl = exp_comp["title"].lower()
         b_lbl = exp_benign["title"].lower()
-        if attempt_only_obs:
+        if standalone_post_reset:
+            sep_fact = " A logon from a host or address the account had not used before the reset, or an execution effect from another source, would separate them."
+        elif attempt_only_obs:
             sep_fact = " Host execution or post-request confirmation logs would separate them."
         elif cov_incomplete:
             sep_fact = f" Complete logs ({cov_reason}) would separate them."
@@ -1288,10 +2024,10 @@ def build_behaviour_and_hypotheses(
         )
     else:
         assert lead is not None
-        if lead["kind"] == "benign" and unlocked_post_lockout:
+        if lead["kind"] == "benign" and (unlocked_post_lockout or maintenance_post_reset):
             lead_line = f"{lead['title']}: {benign_notes[0]}."
-        elif lead["kind"] == "compromise":
-            lead_line = _concrete_compromise_lead_line()
+        elif lead["kind"] == "compromise" and lead_chain is not None:
+            lead_line = lead_chain["summary_line"]
         else:
             lead_line = f"{lead['title']}."
         lead_sev = lead["severity"]
@@ -1303,12 +2039,12 @@ def build_behaviour_and_hypotheses(
         f"coverage {cov_word} ({cov_reason})"
     )
 
-    # Surface ONLY contradictions/missing prereqs that actually exist for the lead (or active rivals)
     shown_contradictions = list(lead["contradictions"]) if lead else list(comp_contradictions + temporal_contradictions)
     shown_missing = list(lead["missing_prereqs"]) if lead else list(comp_missing)
 
+    all_exps = candidates + unrelated_exps
     exp_rows = []
-    for e in candidates:
+    for e in all_exps:
         exp_rows.append({
             "exp_id": e["exp_id"],
             "kind": e["kind"],
@@ -1325,7 +2061,10 @@ def build_behaviour_and_hypotheses(
             "supporting_obs_json": json.dumps(e["supporting_obs"]),
             "plain_summary": e["plain_summary"],
             "calibration_note": e["calibration_note"],
-            "meta_json": json.dumps({"unlocked_post_lockout": unlocked_post_lockout}, sort_keys=True),
+            "meta_json": json.dumps({
+                "unlocked_post_lockout": unlocked_post_lockout,
+                "supporting_facts": beh_supporting_facts,
+            }, sort_keys=True),
         })
 
     return {
@@ -1340,6 +2079,7 @@ def build_behaviour_and_hypotheses(
         "contradictions": shown_contradictions,
         "missing_prereqs": shown_missing,
         "alternatives": alternatives,
+        "unrelated": unrelated_out,
         "episode_context": episode_context,
         "unlocked_post_lockout": unlocked_post_lockout,
         "behaviour": beh_rows,

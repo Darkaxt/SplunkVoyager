@@ -458,8 +458,10 @@ def observations_from_step(step: dict) -> list[dict]:
             outcome = OUTCOME_EFFECT
             if rule in ("web.sqli", "web.injection", "web.shell", "net.access"):
                 obs_kind = "exploit"
-            elif rule in ("leak.secret", "leak.key", "leak.kerb_hash", "net.creds", "kerb.hash_dump"):
+            elif rule in ("kerb.hash_dump", "ps.creds"):
                 obs_kind = "cred_access"
+            elif rule in ("leak.secret", "leak.key", "leak.kerb_hash", "net.creds"):
+                obs_kind = "cred_exposed"
         else:
             outcome = OUTCOME_INFO
 
