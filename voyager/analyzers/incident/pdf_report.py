@@ -1046,7 +1046,119 @@ def _render_spike_chart_svg(pts, ep):
 
 # ── Cover, Index & Section Builders ────────────────────────────────────────────
 
-def _sec_cover(title, snap, marked, scrub):
+# One check per kind of finding: its section, and the coverage record that says whether its logs were read
+CHECKS = (
+    ("episodes", "Attack chain & signal episodes", "sec-chain", "splunk_export"),
+    ("spikes", "Activity spikes & sudden sources", "sec-forest", "splunk_export"),
+    ("creds", "Credentials in logs", "sec-creds", "splunk_export"),
+    ("logons", "Logons & account activity", "sec-logons", "logons"),
+    ("events", "Key interpreted events", "sec-events", "splunk_export"),
+    ("http", "HTTP & network payloads", "sec-http", "http"),
+    ("windows", "PowerShell & Windows execution", "sec-powershell", "windows"),
+    ("kerberos", "Kerberos & Windows authentication", "sec-kerberos", "kerberos"),
+    ("indicators", "Signal indicators", "sec-scope", "splunk_export"),
+)
+# state -> (word, colour): the word carries the meaning in monochrome print
+CHECK_STATES = {"found": ("FOUND", "red"), "clear": ("CHECKED", "green"), "partial": ("PARTIAL", "amber"),
+                "failed": ("FAILED", "amber"), "nologs": ("NO LOGS", "grey"), "notrun": ("NOT RUN", "grey"),
+                "unknown": ("UNKNOWN", "grey")}
+
+
+def section_counts(snap, creds=None, marked=(), include_base=False):
+    """How many relevant things each check found, as the sections count them (the Python fallback has no
+    sections of its own to count with)."""
+    marked_set = set(marked or ())
+    _, n_sig, _ = _sec_attack_chain(snap, marked_set, str, include_base=include_base)
+    return {
+        "episodes": n_sig,
+        "spikes": _n_changes(snap, marked_set),
+        "creds": len(list(creds or [])),
+        "logons": _relevant_logons(snap),
+        "events": _sec_key_events(snap, marked_set)[1],
+        "http": _sec_http_network(snap)[1],
+        "windows": _sec_windows_powershell(snap, str)[1],
+        "kerberos": len((snap.get("kerberos_analysis") or {}).get("findings") or []),
+        "indicators": len(snap.get("indicators") or []),
+    }
+
+
+def _relevant_logons(snap):
+    """Accounts whose logons gave a reason to look at them (normal logons alone are no finding)."""
+    return sum(1 for p in ((snap.get("logons") or {}).get("accounts") or []) if p.get("compromise_reasons"))
+
+
+def checks(snap, counts):
+    """[(key, label, anchor, state, detail)]: found with its count; otherwise what its coverage says. Missing or
+    unread logs are never an all-clear."""
+    cov_map = snap.get("coverage") if isinstance(snap.get("coverage"), dict) else {}
+    out = []
+    for key, label, anchor, module in CHECKS:
+        n = int(counts.get(key) or 0)
+        cov = cov_map.get(module) if isinstance(cov_map.get(module), dict) else None
+        st = str((cov or {}).get("status") or "")
+        part = ""
+        if st == "incomplete":
+            part = f"partly checked (scanned {int(cov.get('scanned') or 0):,} of {int(cov.get('eligible') or 0):,})"
+        elif st == "failed":
+            part = f"checking failed ({int(cov.get('failed') or 0):,} failed)"
+        if n:
+            out.append((key, label, anchor, "found", f"{n:,} found" + (f"; {part}" if part else "")))
+        elif cov is None:
+            out.append((key, label, anchor, "unknown", "not recorded for this report"))
+        elif st in ("complete", "verified_zero"):
+            out.append((key, label, anchor, "clear", "checked, nothing relevant"))
+        elif st == "incomplete":
+            out.append((key, label, anchor, "partial", part + ", nothing relevant in what was read"))
+        elif st == "failed":
+            out.append((key, label, anchor, "failed", part))
+        elif st == "unobserved":
+            out.append((key, label, anchor, "nologs", "no logs of this kind were pulled"))
+        else:
+            out.append((key, label, anchor, "notrun", "not run"))
+    return out
+
+
+def _sec_checks(rows, present):
+    """The checks performed, on the first page: one row each, a found row pointing to its section."""
+    trs = []
+    for _key, label, anchor, state, detail in rows:
+        word, colour = CHECK_STATES[state]
+        where = f' · <a href="#{_e(anchor)}">see section</a>' if state == "found" and anchor in present else ""
+        trs.append(f'<tr><td class="pdf-chk-name">{_e(label)}</td>'
+                   f'<td class="pdf-chk-state"><span class="pdf-chk pdf-chk-{colour}">{word}</span></td>'
+                   f'<td class="small">{_e(detail)}{where}</td></tr>')
+    return (
+        '<section class="pdf-checks-box" id="sec-checks"><h2>Checks performed</h2>'
+        '<table class="pdf-tbl pdf-checks"><tbody>' + "".join(trs) + '</tbody></table>'
+        '<p class="pdf-muted small">FOUND: relevant findings, in their section. CHECKED: its logs were read in full and '
+        'nothing relevant was found. PARTIAL or FAILED: not all of its logs were read. NO LOGS, NOT RUN or UNKNOWN: '
+        'nothing can be said either way.</p></section>'
+    )
+
+
+_NEGATIVE_ANSWERS = frozenset({"result", "not_fully_checked"})
+
+
+def _exec_relevant(snap, rows):
+    """The executive summary is worth a page when something was found or an answer says more than 'nothing'."""
+    if any(r[3] == "found" for r in rows) or snap.get("actions"):
+        return True
+    if ((snap.get("assessment") or {}).get("summary") or {}).get("has_findings"):
+        return True
+    return any(a.get("key") not in _NEGATIVE_ANSWERS for a in (snap.get("answers") or []))
+
+
+_LINK_RE = re.compile(r'<a ([^>]*?)href="#([^"]+)"([^>]*)>(.*?)</a>', re.S)
+
+
+def _unlink_missing(page):
+    """A reference to a section or episode the report left out is shown as text, never as a dead link."""
+    ids = set(re.findall(r'\bid="([^"]+)"', page))
+    return _LINK_RE.sub(lambda m: m.group(0) if m.group(2) in ids else
+                        f'<span {(m.group(1) + m.group(3)).strip()}>{m.group(4)}</span>', page)
+
+
+def _sec_cover(title, snap, marked, scrub, checks_html="", report_version=None):
     k = snap.get("kpis") or {}
     p0, p1 = (snap.get("period") or [None, None])[:2]
     keys = [scrub(x) for x in (snap.get("keys") or [])]
@@ -1064,7 +1176,8 @@ def _sec_cover(title, snap, marked, scrub):
     kpi_html = '<div class="pdf-kpi-grid">' + "".join(
         f'<div class="pdf-kpi {cls}"><div class="pdf-kpi-v">{v}</div><div class="pdf-kpi-l">{lbl}</div></div>'
         for v, lbl, cls in kpis
-    ) + '</div>'
+    ) + '</div>' if any(v not in ("0", "") for v, _, _ in kpis) else ""
+    version = f" · Report version {int(report_version)}" if report_version is not None else ""
 
     keys_html = "".join(f'<span class="pdf-chip">{_e(x)}</span>' for x in keys) or '<span class="pdf-muted">—</span>'
     marks_html = (
@@ -1082,15 +1195,16 @@ def _sec_cover(title, snap, marked, scrub):
         + (f'<p class="pdf-cover-lead">{_e(cover_blurb)}</p>' if cover_blurb else "")
         + '</div>'
         '<div class="pdf-cover-meta-grid">'
-        f'<div class="pdf-cover-meta-card"><div class="pdf-meta-k">Investigation Period</div>'
+        f'<div class="pdf-cover-meta-card"><div class="pdf-meta-k">Investigation period</div>'
         f'<div class="pdf-meta-v mono">{_e(_utc(p0))} → {_e(_utc(p1))}</div></div>'
-        f'<div class="pdf-cover-meta-card"><div class="pdf-meta-k">Report Generated</div>'
-        f'<div class="pdf-meta-v mono">{_e(_utc(snap.get("written")))}</div></div>'
+        f'<div class="pdf-cover-meta-card"><div class="pdf-meta-k">Report generated</div>'
+        f'<div class="pdf-meta-v mono">{_e(_utc(snap.get("written")))}{version}</div></div>'
         f'<div class="pdf-cover-meta-card pdf-span-2"><div class="pdf-meta-k">Mapped Key Entities ({len(keys)})</div>'
         f'<div class="pdf-chips">{keys_html}</div></div>'
         '</div>'
         + kpi_html
         + marks_html
+        + checks_html
         + '<div class="pdf-cover-foot">CONFIDENTIAL — FOR INCIDENT RESPONSE &amp; SECURITY OPERATIONS USE</div>'
         '</section>'
     )
@@ -1181,7 +1295,7 @@ def _filter_exec_answers(answers, creds=None):
 def _sec_executive(snap, scrub, creds=None):
     answers = _filter_exec_answers(snap.get("answers") or [], creds=creds)
     actions = snap.get("actions") or []
-    out = ['<section class="pdf-sec pdf-break" id="sec-exec"><h2>1. Executive Summary</h2>']
+    out = ['<section class="pdf-sec pdf-break" id="sec-exec"><h2>Executive Summary</h2>']
     beh = snap.get("behaviour") if isinstance(snap, dict) else None
     if isinstance(beh, dict) and beh.get("lead_line"):
         out.append(f'<p class="pdf-callout"><strong>{_e(scrub(beh["lead_line"]))}</strong>'
@@ -1236,8 +1350,6 @@ def _sec_executive(snap, scrub, creds=None):
             card.append('</div>')
             out.append("".join(card))
         out.append('</div>')
-    else:
-        out.append('<div class="pdf-empty">No executive summary cards recorded.</div>')
 
     # 1.1 Compromise vs. Passive Log Leaks & Blast-Radius Ledger (Release 18.23)
     assess = snap.get("assessment") or {}
@@ -1246,7 +1358,7 @@ def _sec_executive(snap, scrub, creds=None):
         br = assess.get("blast_radius") or []
         gaps = assess.get("blind_spots") or []
         leaks = [c for c in (assess.get("credentials") or []) if c.get("tier") == "log_leak"]
-        out.append('<h3>1.1 Compromise vs. Passive Log Leaks &amp; Blast-Radius Assessment</h3>')
+        out.append('<h3>Compromise vs. Passive Log Leaks &amp; Blast-Radius Assessment</h3>')
         out.append(
             '<div class="pdf-chips" style="margin-bottom:8px">'
             f'<span class="pdf-badge b-high">{int(sm.get("compromise_count") or 0)} Likely Compromise</span>'
@@ -1411,37 +1523,8 @@ def _is_explainable_change(ep):
     return False
 
 
-def _sec_forest_to_trees(snap, marked_set, scrub, graph_data):
-    out = ['<section class="pdf-sec pdf-break" id="sec-forest">'
-           '<h2>2. Forest to Trees: Topology, Timeline &amp; Activity Spikes</h2>']
-
-    out.append(
-        '<div class="pdf-vis-block">'
-        '<div class="pdf-vis-hdr"><h3>2.1 Entity &amp; Attack Relationship Map</h3>'
-        '<div class="pdf-legend">'
-        '<span><i style="background:#dc2626"></i>High severity</span>'
-        '<span><i style="background:#d97706"></i>Medium / logon anomaly</span>'
-        '<span><i style="background:#7c3aed"></i>User ↔ Password</span>'
-        '<span><i style="background:#64748b"></i>Context</span>'
-        '<span><i style="background:rgba(2,132,199,.18);border:1px dashed #0284c7"></i>Log source area</span>'
-        '<span><i style="background:#e11d48;border:1px dashed #881337"></i>Time-ordered chain</span>'
-        '</div></div>'
-        '<div id="pdf-live-shot" class="pdf-live-shot" hidden>'
-        '<img id="pdf-live-img" alt="Live Workspace Graph Snapshot">'
-        '<div class="pdf-caption">Exact viewport captured directly from the active Workspace Maltego canvas.</div>'
-        '</div>'
-        f'<div id="pdf-vec-graph">{_render_graph_svg(graph_data)}</div>'
-        '</div>'
-    )
-
-    out.append(
-        '<div class="pdf-vis-block">'
-        '<h3>2.2 Multi-Lane Activity &amp; Episode Timeline</h3>'
-        f'{_render_timeline_svg(snap, marked_set)}'
-        '</div>'
-    )
-
-    series = snap.get("series") or {}
+def _spikes(snap, marked_set):
+    """(the spikes and sudden sources the report explains, how many low-context ones were left out)."""
     all_eps = [e for e in (snap.get("episodes") or []) if e.get("state") != "base" and e.get("id") not in marked_set]
     raw_spikes = [e for e in all_eps if e.get("kind") == "change" or str(e.get("rule") or "").startswith("timeline.")]
     # Only include spikes/new-sources in the PDF when we can explain what happened inside them
@@ -1453,9 +1536,50 @@ def _sec_forest_to_trees(snap, marked_set, scrub, graph_data):
         sev_ord = {"high": 0, "medium": 1, "low": 2}
         spikes.sort(key=lambda e: (sev_ord.get(e.get("sev"), 2), e.get("t") or 0))
         spikes = spikes[:8]
+    return spikes, omitted_spikes
+
+
+def _n_changes(snap, marked_set):
+    """Spikes and sudden sources the report can explain."""
+    return sum(1 for e in (snap.get("episodes") or [])
+               if e.get("state") != "base" and e.get("id") not in marked_set
+               and (e.get("kind") == "change" or str(e.get("rule") or "").startswith("timeline."))
+               and _is_explainable_change(e))
+
+
+def _sec_forest_to_trees(snap, marked_set, scrub, graph_data):
+    out = ['<section class="pdf-sec pdf-break" id="sec-forest">'
+           '<h2>Forest to Trees: Topology, Timeline &amp; Activity Spikes</h2>']
+
+    if graph_data.get("nodes"):
+        out.append(
+            '<div class="pdf-vis-block">'
+            '<div class="pdf-vis-hdr"><h3>Entity &amp; Attack Relationship Map</h3>'
+            '<div class="pdf-legend">'
+            '<span><i style="background:#dc2626"></i>High severity</span>'
+            '<span><i style="background:#d97706"></i>Medium / logon anomaly</span>'
+            '<span><i style="background:#7c3aed"></i>User ↔ Password</span>'
+            '<span><i style="background:#64748b"></i>Context</span>'
+            '<span><i style="background:rgba(2,132,199,.18);border:1px dashed #0284c7"></i>Log source area</span>'
+            '<span><i style="background:#e11d48;border:1px dashed #881337"></i>Time-ordered chain</span>'
+            '</div></div>'
+            '<div id="pdf-live-shot" class="pdf-live-shot" hidden>'
+            '<img id="pdf-live-img" alt="Live Workspace Graph Snapshot">'
+            '<div class="pdf-caption">Exact viewport captured directly from the active Workspace Maltego canvas.</div>'
+            '</div>'
+            f'<div id="pdf-vec-graph">{_render_graph_svg(graph_data)}</div>'
+            '</div>'
+        )
+
+    tl_svg = _render_timeline_svg(snap, marked_set)
+    if 'class="pdf-empty"' not in tl_svg:
+        out.append('<div class="pdf-vis-block"><h3>Multi-Lane Activity &amp; Episode Timeline</h3>' + tl_svg + '</div>')
+
+    series = snap.get("series") or {}
+    spikes, omitted_spikes = _spikes(snap, marked_set)
 
     if spikes:
-        out.append('<h3>2.3 Focused Spike &amp; Sudden-Source Breakdown</h3>')
+        out.append('<h3>Focused Spike &amp; Sudden-Source Breakdown</h3>')
         if omitted_spikes:
             out.append(f'<p class="pdf-muted" style="margin-top:0">Showing {len(spikes)} explained spike(s)/peak(s); '
                        f'{omitted_spikes} low-context volume drift(s) without suspicious detections or parsed activity were omitted (available in Baseline / Excel workbook).</p>')
@@ -1506,13 +1630,13 @@ def _sec_attack_chain(snap, marked_set, scrub, include_base=False):
     sig = [e for e in sig_all if _is_explainable_change(e)]
     omitted_changes = [e for e in sig_all if not _is_explainable_change(e)]
     base = [e for e in eps if e.get("state") == "base" or e.get("id") in marked_set] + omitted_changes
-    out = [f'<section class="pdf-sec pdf-break" id="sec-chain"><h2>3. Attack Chain &amp; Signal Episodes ({len(sig)})</h2>']
+    out = [f'<section class="pdf-sec pdf-break" id="sec-chain"><h2>Attack Chain &amp; Signal Episodes ({len(sig)})</h2>']
     if omitted_changes:
         out.append(f'<p class="pdf-muted" style="margin-top:0">{len(omitted_changes)} unexplained low-context volume/source drift(s) '
                    'with no embedded detections were moved to the optional Baseline section (toggle <em>Include baseline</em> to view).</p>')
-    if not sig:
-        out.append('<div class="pdf-empty">No non-baseline signal episodes recorded.</div>')
-    else:
+    if not sig and not (include_base and base):
+        return "", 0, len(base)
+    if sig:
         for ep in sig:
             sev = ep.get("sev") or "low"
             chain_b = '<span class="pdf-badge b-chain">CHAIN</span>' if ep.get("state") == "chain" else ""
@@ -1592,9 +1716,6 @@ def _sec_credentials(creds, snap=None, mask_creds=False):
         + f'<span class="pdf-badge b-low">{len(oth_rows)} Hash(es) / Redacted / Other</span>'
         + '</div>'
     )
-    if not rows:
-        out.append('<div class="pdf-empty">No credentials or secret patterns were extracted in this investigation.</div></section>')
-        return "\n".join(out), (0, 0, 0)
 
     def render_table(title_txt, badge_cls, items, show_samples=True):
         if not items:
@@ -1675,7 +1796,7 @@ def _sec_logons_and_activity(snap):
     if not profs and not rows and not lg.get("summary"):
         return "", 0
 
-    out = ['<section class="pdf-sec pdf-break" id="sec-logons"><h2>5. Suspicious Logon &amp; Compromised Account Activity</h2>']
+    out = ['<section class="pdf-sec pdf-break" id="sec-logons"><h2>Suspicious Logon &amp; Compromised Account Activity</h2>']
     if lg.get("summary"):
         out.append(f'<p class="pdf-callout">{_e(lg["summary"])}</p>')
 
@@ -1850,7 +1971,7 @@ def _sec_key_events(snap, marked_set):
                 cur["t1"] = t
     shown = agg_order[:80]
     hdr_cnt = f"{len(shown)} distinct" + (f" ({len(rows):,} total)" if len(rows) > len(shown) else "")
-    out = [f'<section class="pdf-sec pdf-break" id="sec-events"><h2>6. Key Interpreted Events ({hdr_cnt})</h2>',
+    out = [f'<section class="pdf-sec pdf-break" id="sec-events"><h2>Key Interpreted Events ({hdr_cnt})</h2>',
            '<table class="pdf-tbl"><thead><tr>'
            '<th>Time (UTC)</th><th>Ep</th><th>Sev</th><th>Log Source</th><th>Host</th><th>Interpreted Event &amp; Full Command</th>'
            '</tr></thead><tbody>']
@@ -1898,7 +2019,7 @@ def _sec_http_network(snap):
     h_lo, h_hi = (st.get("t0"), st.get("t1")) if (st.get("t0") is not None or st.get("t1") is not None) else _span_bounds(items)
     h_win = f'<p class="ws-marks-note">Activity Window (UTC): {_e(_utc_span(h_lo, h_hi))}</p>' if (h_lo is not None or h_hi is not None) else ""
     page_note = f'<p class="ws-marks-note">Showing top 50 of {len(items):,} matched payloads (display paging only; all eligible records were scanned).</p>' if len(items) > 50 else ""
-    out = [f'<section class="pdf-sec pdf-break" id="sec-http"><h2>7. HTTP &amp; Network Payload Analysis ({len(items)})</h2>',
+    out = [f'<section class="pdf-sec pdf-break" id="sec-http"><h2>HTTP &amp; Network Payload Analysis ({len(items)})</h2>',
            '<div class="pdf-chips" style="margin-bottom:10px">'
            f'<span class="pdf-badge b-high">Exploitation: {_num(stages.get("exploitation", 0))}</span>'
            f'<span class="pdf-badge b-high">Extraction: {_num(stages.get("extraction", 0))}</span>'
@@ -2160,7 +2281,7 @@ def _sec_indicators_and_scope(snap):
     scope = snap.get("scope") or []
     if not inds and not scope:
         return "", 0
-    out = ['<section class="pdf-sec pdf-break" id="sec-scope"><h2>8. Signal Indicators &amp; Investigation Scope</h2>']
+    out = ['<section class="pdf-sec pdf-break" id="sec-scope"><h2>Signal Indicators &amp; Investigation Scope</h2>']
     if inds:
         out.append(f'<h3>Signal Indicators ({len(inds)})</h3>'
                    '<table class="pdf-tbl"><thead><tr>'
@@ -2382,6 +2503,13 @@ a.pdf-badge:hover { filter: brightness(0.94); }
 .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
 .small { font-size: 10.5px; }
 .pdf-muted { color: #64748b; font-size: 11px; }
+.pdf-chk { display: inline-block; min-width: 74px; text-align: center; font-weight: 700; font-size: 10.5px;
+  padding: 2px 6px; border-radius: 4px; border: 1px solid; }
+.pdf-chk-red { color: #991b1b; background: #fee2e2; border-color: #dc2626; }
+.pdf-chk-green { color: #166534; background: #dcfce7; border-color: #16a34a; }
+.pdf-chk-amber { color: #92400e; background: #fef3c7; border-color: #d97706; }
+.pdf-chk-grey { color: #334155; background: #f1f5f9; border-color: #94a3b8; }
+.pdf-chk-name { width: 260px; font-weight: 600; }
 .pdf-empty { padding: 10px; color: #64748b; font-style: italic; background: #f8fafc; border: 1px dashed #cbd5e1; border-radius: 6px; }
 
 .pdf-sec { scroll-margin-top: 56px; }
@@ -2894,7 +3022,6 @@ def render_pdf_report(title, snap, creds=None, marked=None, slug="", report_vers
     )
 
     graph_data = _build_pdf_graph_data(snap, scrub, positions=positions)
-    sec_cover = _sec_cover(title, snap, marked_list, scrub)
     shown_answers = _filter_exec_answers(snap.get("answers") or [], creds=creds)
     sec_exec = _sec_executive(snap, scrub, creds=creds)
     sec_forest, n_spikes = _sec_forest_to_trees(snap, marked_set, scrub, graph_data)
@@ -2907,17 +3034,35 @@ def render_pdf_report(title, snap, creds=None, marked=None, slug="", report_vers
     sec_kerb, n_kerb = _sec_kerberos_auth(snap, scrub)
     sec_scope, n_inds = _sec_indicators_and_scope(snap)
 
-    toc = [
-        ("1", "sec-exec", "Executive Summary",
-         "Attack Chain executive cards (How it started, Commands, Logons, IDS) & priority response actions.",
-         f"{len(shown_answers)} summary cards"),
-        ("2", "sec-forest", "Forest to Trees: Topology, Timeline & Activity Spikes",
-         "Entity & attack relationship diagram, multi-lane activity timeline, and focused spike mini-charts.",
-         f"{n_spikes} spike(s) / peaks"),
-        ("3", "sec-chain", "Attack Chain & Signal Episodes",
-         "Chronological investigation storyline with linked detections, hosts, and baseline annotations.",
-         f"{n_sig} signal" + (f" · {n_base} baseline" if n_base else "")),
-    ]
+    # the owner (2026-12-15): a section with nothing relevant in it is pointless; the checks say what was looked at
+    counts = {"episodes": n_sig, "spikes": _n_changes(snap, marked_set), "creds": len(list(creds or [])),
+              "logons": _relevant_logons(snap), "events": n_events, "http": n_http, "windows": n_ps,
+              "kerberos": len((snap.get("kerberos_analysis") or {}).get("findings") or []), "indicators": n_inds}
+    check_rows = checks(snap, counts)
+    if not _exec_relevant(snap, check_rows):
+        sec_exec = ""
+    chains = graph_data.get("chains") or {}
+    reached = [p for p in (chains.get("paths") or []) if p.get("status") in ("confirmed", "plausible")]
+    if not (n_sig or n_spikes or (chains.get("anchor") and reached)):
+        sec_forest = ""
+    findings_shown = any(x for x in (sec_exec, sec_forest, sec_chain, sec_creds, sec_logons, sec_events, sec_http,
+                                     sec_ps, sec_kerb))
+    if not (n_inds or findings_shown):
+        sec_scope = ""
+
+    toc = []
+    if sec_exec:
+        toc.append((str(len(toc) + 1), "sec-exec", "Executive Summary",
+                    "Attack Chain executive cards (How it started, Commands, Logons, IDS) & priority response actions.",
+                    f"{len(shown_answers)} summary cards"))
+    if sec_forest:
+        toc.append((str(len(toc) + 1), "sec-forest", "Forest to Trees: Topology, Timeline & Activity Spikes",
+                    "Entity & attack relationship diagram, multi-lane activity timeline, and focused spike mini-charts.",
+                    f"{n_spikes} spike(s) / peaks"))
+    if sec_chain:
+        toc.append((str(len(toc) + 1), "sec-chain", "Attack Chain & Signal Episodes",
+                    "Chronological investigation storyline with linked detections, hosts, and baseline annotations.",
+                    f"{n_sig} signal" + (f" · {n_base} baseline" if n_base else "")))
     if sec_creds:
         toc.append((str(len(toc) + 1), "sec-creds", "Credentials found",
                     "Exposed secrets prioritized by type: clear-text passwords first, then API keys/tokens/JWTs, then hashes.",
@@ -2947,7 +3092,10 @@ def render_pdf_report(title, snap, creds=None, marked=None, slug="", report_vers
                     "Extracted signal indicators, log sources read/unpulled, and detection criteria.",
                     f"{n_inds} indicator group(s)"))
 
-    sec_index = _sec_index(toc)
+    sec_index = _sec_index(toc) if toc else ""
+    present = {a for _, a, _, _, _ in toc}
+    sec_cover = _sec_cover(title, snap, marked_list, scrub, checks_html=_sec_checks(check_rows, present),
+                           report_version=report_version)
 
     sections = [
         sec_cover,
@@ -2978,7 +3126,7 @@ def render_pdf_report(title, snap, creds=None, marked=None, slug="", report_vers
         f"</head><body{body_cls}>",
         bar,
         '<main class="pdf-page">',
-        "\n".join(s for s in sections if s),
+        _unlink_missing("\n".join(s for s in sections if s)),
         "</main>",
         f'<script type="application/json" id="pdf-meta">{meta_json}</script>',
         f'<script type="application/json" id="pdf-graph-data">{graph_json}</script>',

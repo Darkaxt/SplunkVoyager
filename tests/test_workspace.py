@@ -540,10 +540,10 @@ class RouteTest(unittest.TestCase):
         for part in (
             "ws-do-print", "@media print", 'data-ep="E4"', 'id="ep-E4"', 'href="#ep-E4"',
             'id="sec-cover"', 'id="sec-index"', "Table of Contents", 'href="#sec-exec"', 'href="#sec-creds"',
-            "1. Executive Summary", "2. Forest to Trees", "2.1 Entity &amp; Attack Relationship Map",
-            "2.2 Multi-Lane Activity &amp; Episode Timeline", "2.3 Focused Spike &amp; Sudden-Source Breakdown",
-            "3. Attack Chain &amp; Signal Episodes", "<h2>Credentials found</h2>",
-            "4.1 Clear-Text Passwords", "5. Suspicious Logon &amp; Compromised Account Activity",
+            "<h2>Executive Summary</h2>", "Forest to Trees", "Entity &amp; Attack Relationship Map",
+            "Multi-Lane Activity &amp; Episode Timeline", "Focused Spike &amp; Sudden-Source Breakdown",
+            "Attack Chain &amp; Signal Episodes", "<h2>Credentials found</h2>",
+            "4.1 Clear-Text Passwords", "Suspicious Logon &amp; Compromised Account Activity", 'id="sec-checks"',
             "pdf-svg", "pdf-mini-svg", "pdf-chk-mask", "pdf-toggle-shot", "break-before: page",
         ):
             self.assertIn(part, page)
@@ -551,7 +551,7 @@ class RouteTest(unittest.TestCase):
         self.assertIn('id="pdf-graph-data"', page)
         self.assertIn("voyager-ws-pos-v3-", page)
         # ZERO K## references anywhere in the graph SVG or graph JSON payload (Release 18.20)
-        vec_block = page[page.index('id="pdf-vec-graph"'):page.index("2.2 Multi-Lane")]
+        vec_block = page[page.index('id="pdf-vec-graph"'):page.index("Multi-Lane Activity")]
         self.assertNotRegex(vec_block, r"\bK\d+\b")
         gdata_start = page.index('id="pdf-graph-data">') + len('id="pdf-graph-data">')
         gdata_block = page[gdata_start:page.index("</script>", gdata_start)]
@@ -601,8 +601,10 @@ class RouteTest(unittest.TestCase):
         }
         page = pdf_report.render_pdf_report("Curl Case", snap, creds=[], marked=[])
         # Uncollapsed E## hyperlinks: E1..E12 all rendered as href="#ep-E#" with no "+4 more" collapse
-        for i in range(1, 13):
-            self.assertIn(f'href="#ep-E{i}"', page)
+        self.assertIn('href="#ep-E1"', page)
+        for i in range(2, 13):                        # not episodes of this case: named, not linked
+            self.assertIn(f'>E{i}</span>', page)
+            self.assertNotIn(f'href="#ep-E{i}"', page)
         self.assertNotIn("+4 more", page)
         # Full curl command with arguments AND full untruncated raw event rendered
         self.assertIn("pdf-cmd-box", page)
@@ -746,8 +748,9 @@ class RouteTest(unittest.TestCase):
         page = pdf_report.render_pdf_report("Agg Case", snap, creds=[], marked=[])
         # 1. 4 identical curl correlation badges aggregated into ONE "⚡ 4× curl" pill with all 4 clickable hyperlinks!
         self.assertIn("⚡ 4× curl", page)
-        for eid in ("E2", "E3", "E4", "E5"):
-            self.assertIn(f'href="#ep-{eid}"', page)
+        for eid in ("E2", "E3", "E4", "E5"):        # not episodes of this case: named, not linked
+            self.assertIn(f'>{eid}</span>', page)
+            self.assertNotIn(f'href="#ep-{eid}"', page)
         # 2. 5 identical Suricata Key Events aggregated into ONE row with "5×" badge!
         self.assertIn("5×", page)
         # 3. Unexplained E66 omitted from primary Attack Chain (moved to hidden baseline wrap), while explained E67 stays!
@@ -930,7 +933,7 @@ class RouteTest(unittest.TestCase):
             "indicators": [], "actions": [], "scope": [],
         }
         page = pdf_report.render_pdf_report("Triage Case", snap, creds=creds_rows, marked=[])
-        self.assertIn("1.1 Compromise vs. Passive Log Leaks &amp; Blast-Radius Assessment", page)
+        self.assertIn("Compromise vs. Passive Log Leaks &amp; Blast-Radius Assessment", page)
         self.assertIn("What Could Have Been Compromised (Blast Radius)", page)
         self.assertIn("Passive Information Leaks in Logs (Hygiene Only)", page)
         self.assertIn("Verification Blind Spots", page)

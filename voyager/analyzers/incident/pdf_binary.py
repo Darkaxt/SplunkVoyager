@@ -387,11 +387,17 @@ class _SimplePDF:
 
 
 def build_pure_python_pdf(title: str, snap: dict, creds=None, marked=None,
-                          mask_creds: bool = False, include_base: bool = False) -> bytes:
+                          mask_creds: bool = False, include_base: bool = False, report_version=None) -> bytes:
     """Zero-dependency pure-Python PDF 1.4 fallback generator preserving Y2/L2 credential isolation
     (clear credential values appear ONLY in Section 3: Credentials found)."""
     from voyager.analyzers.incident import pdf_report
+    if report_version is None:
+        from voyager.analyzers import incident as _inc
+        report_version = _inc.REPORT_VERSION
     scrub = pdf_report._make_scrubber(creds, snap=snap)
+    marked_set = set(marked or [])
+    # the same checks and the same "only what was found" choice as the HTML report
+    check_rows = pdf_report.checks(snap, pdf_report.section_counts(snap, creds, marked_set, include_base))
     doc = _SimplePDF(str(title or "Incident Report"))
     kpis = snap.get("kpis") or {}
     p0, p1 = (snap.get("period") or [None, None])[:2]
@@ -402,16 +408,23 @@ def build_pure_python_pdf(title: str, snap: dict, creds=None, marked=None,
                   font="F2", size=8.2, color=(0.56, 0.78, 1.0))
     doc.text_line(_MARGIN_L + 14, doc.y - 36, str(title or "Incident Report")[:64],
                   font="F2", size=16.5, color=(1.0, 1.0, 1.0))
-    doc.text_line(_MARGIN_L + 14, doc.y - 52, f"Period: {_utc_str(p0)} -> {_utc_str(p1)}",
+    doc.text_line(_MARGIN_L + 14, doc.y - 52, f"Investigation period: {_utc_str(p0)} -> {_utc_str(p1)}",
                   font="F1", size=8.6, color=(0.82, 0.88, 0.96))
     doc.y -= 78
+    doc.paragraph(f"Report generated: {_utc_str(snap.get('written'))}  |  Report version {int(report_version)}", size=8.6)
 
-    doc.kv_row([
-        (f"{int(kpis.get('episodes_signal') or 0):,}", "Signal Episodes"),
-        (f"{int(kpis.get('high_sev_count') or 0):,}", "High Severity"),
-        (f"{int(kpis.get('clear_creds_count') or 0):,}", "Clear Credentials"),
-        (f"{int(kpis.get('logons_total') or 0):,}", "Logon Events"),
-    ])
+    doc.subheading("Checks performed")
+    doc.table(["Check", "State", "Detail"],
+              [[label, pdf_report.CHECK_STATES[state][0], detail] for _k, label, _a, state, detail in check_rows],
+              [2.6, 1.0, 4.4])
+
+    if any(kpis.get(k) for k in ("episodes_signal", "high_sev_count", "clear_creds_count", "logons_total")):
+        doc.kv_row([
+            (f"{int(kpis.get('episodes_signal') or 0):,}", "Signal Episodes"),
+            (f"{int(kpis.get('high_sev_count') or 0):,}", "High Severity"),
+            (f"{int(kpis.get('clear_creds_count') or 0):,}", "Clear Credentials"),
+            (f"{int(kpis.get('logons_total') or 0):,}", "Logon Events"),
+        ])
 
     keys = [scrub(x) for x in (snap.get("keys") or [])]
     if keys:
@@ -420,19 +433,23 @@ def build_pure_python_pdf(title: str, snap: dict, creds=None, marked=None,
         doc.subheading("How It Started")
         doc.paragraph(scrub(snap["how_it_started"]))
 
-    # Section 1: Executive Summary & Compromise Triage
+    # Executive Summary & Compromise Triage, when something was found (owner: an empty section is pointless)
     c_rows = list(creds or [])
     has_clear_creds = any(str(c.get("verdict") or "").lower() in ("in clear", "clear") for c in c_rows)
-    doc.new_page()
-    doc.heading("1. Executive Summary & Compromise Triage", kicker="Section 1")
-    for ans in (snap.get("answers") or []):
+    sec_num = 1
+    exec_relevant = pdf_report._exec_relevant(snap, check_rows)
+    if exec_relevant:
+        doc.new_page()
+        doc.heading(f"{sec_num}. Executive Summary & Compromise Triage", kicker=f"Section {sec_num}")
+        sec_num += 1
+    for ans in (snap.get("answers") or []) if exec_relevant else []:
         if ans.get("key") == "credentials_in_clear" and (
             not c_rows or (not has_clear_creds and re.match(r"(?i)^0\s+clear\s+credential", str(ans.get("headline") or "").strip()))
         ):
             continue
         doc.bullet(scrub(ans.get("title") or ans.get("key") or "Summary"), scrub(ans.get("headline") or ""))
 
-    assess = snap.get("assessment") or {}
+    assess = (snap.get("assessment") or {}) if exec_relevant else {}
     asum = assess.get("summary") or {}
     if asum:
         doc.subheading("Compromise vs. Passive Log Leaks")
@@ -459,12 +476,12 @@ def build_pure_python_pdf(title: str, snap: dict, creds=None, marked=None,
         for bs in blind:
             doc.bullet(scrub(bs))
 
-    # Section 2: Attack Chain & Signal Episodes
-    doc.new_page()
-    doc.heading("2. Attack Chain & Signal Episodes", kicker="Section 2")
-    marked_set = set(marked or [])
+    # Attack Chain & Signal Episodes, when there are any
     eps = [e for e in (snap.get("episodes") or []) if include_base or (e.get("state") != "base" and e.get("id") not in marked_set)]
     if eps:
+        doc.new_page()
+        doc.heading(f"{sec_num}. Attack Chain & Signal Episodes", kicker=f"Section {sec_num}")
+        sec_num += 1
         doc.table(
             ["Ref", "When (UTC)", "Sev", "Summary", "Hosts"],
             [[e.get("id") or "-", _utc_str(e.get("t0")), (e.get("sev") or "low").upper(),
@@ -472,11 +489,8 @@ def build_pure_python_pdf(title: str, snap: dict, creds=None, marked=None,
               ", ".join(scrub(h) for h in (e.get("hosts") or [])) or "-"] for e in eps],
             [0.7, 1.5, 0.7, 3.8, 1.5],
         )
-    else:
-        doc.paragraph("No signal episodes recorded.")
 
-    # Section 3: Credentials Found (ONLY section allowed to display clear values!)
-    sec_num = 3
+    # Credentials Found (ONLY section allowed to display clear values!)
     if c_rows:
         doc.new_page()
         doc.heading(f"{sec_num}. Credentials found", kicker=f"Section {sec_num}")
@@ -500,7 +514,7 @@ def build_pure_python_pdf(title: str, snap: dict, creds=None, marked=None,
                   trows, [0.6, 1.4, 1.4, 1.3, 2.1, 1.2])
 
     # Next Section: Logons & Scope
-    profs = ((snap.get("logons") or {}).get("accounts") or [])
+    profs = [p for p in ((snap.get("logons") or {}).get("accounts") or []) if p.get("compromise_reasons")]
     if profs:
         doc.new_page()
         doc.heading(f"{sec_num}. Suspicious Logon & Account Activity", kicker=f"Section {sec_num}")
@@ -534,5 +548,6 @@ def generate_pdf_report(title: str, snap: dict, creds=None, marked=None, slug: s
         title, snap, creds=creds, marked=marked,
         mask_creds=bool(opts.get("mask_creds")),
         include_base=bool(opts.get("include_base")),
+        report_version=report_version,
     )
     return data, "pure-python"
