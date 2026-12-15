@@ -4392,7 +4392,8 @@ def what_happened_narrative(res, model, snap, ep=None):
                 body_a = ", ".join(facts_a[:-1]) + ", and " + facts_a[-1]
             sentences.append(f"Key entity {anchor} showed {body_a}.")
 
-    # (b) Most likely attack chain and whether it links to the key entity or is independent of it
+    # (b) The most closely linked activity, called an attack chain only when one is established (a compromise lead or
+    # a high-severity detection in it), and whether the key entity takes part in it, links to it or is independent
     groups = [g for g in ((ep or {}).get("groups") or ()) if g]
     scen_has_entry = False
     if groups:
@@ -4416,22 +4417,27 @@ def what_happened_narrative(res, model, snap, ep=None):
         scen_has_entry = bool(inc.entry_assessment(ep)["verified"])
         span_refs = f"{scen[0]['n']}–{scen[-1]['n']}" if len(scen) > 1 else scen[0]["n"]
         chain_desc = " -> ".join(scen_titles) if scen_titles else inc.mask(scen[0].get("what") or "linked activity")
+        beh = (res or {}).get("behaviour") or {}
+        established = (beh.get("verdict") == "lead" and (beh.get("lead") or {}).get("kind") == "compromise") or any(
+            e.get("kind") == "detection" and str(e.get("sev") or "").lower() in ("high", "critical") for e in scen)
+        takes_part = any(_matches_anchor(k_e) for e in scen for (_, k_e) in _iter_ep_ents(e)) or any(
+            _matches_anchor(v) for e in scen if e.get("kind") == "change"
+            for v in ep_mod._split_vals((((e.get("obj") or {}).get("f") or {}).get("value"))))
         link_clause = ""
         if anchor:
             linked_paths = [
                 p for p in (chains.get("paths") or [])
                 if str(p.get("target") or "").lower() in scen_hosts and p.get("likelihood") in ("high", "moderate")
             ]
-            indep_paths = [
-                p for p in (chains.get("paths") or [])
-                if str(p.get("target") or "").lower() in scen_hosts and p.get("likelihood") in ("independent", "unlinked")
-            ]
             if linked_paths:
                 best_p = max(linked_paths, key=lambda p: int(p.get("pct") or 0))
                 link_clause = f", linked forward in time from {anchor} ({best_p.get('likelihood_label') or 'linked'})"
-            elif indep_paths or not any(_matches_anchor(k_e) for e in scen for (_, k_e) in _iter_ep_ents(e)):
+            elif takes_part:
+                link_clause = f", in which {anchor} itself takes part"
+            else:
                 link_clause = f", which appears independent of {anchor} (no time-consistent link from {anchor} to those targets)"
-        sentences.append(f"The most likely attack chain is {chain_desc} ({span_refs}){link_clause}.")
+        lead_w = "The most likely attack chain is" if established else "The most closely linked activity is"
+        sentences.append(f"{lead_w} {chain_desc} ({span_refs}){link_clause}.")
 
         # If a high-severity Kerberos finding precedes the chain's opening episode and is not in it, call it out
         scen_t0 = scen[0].get("t")

@@ -2395,7 +2395,9 @@ def build_behaviour_and_hypotheses(
     # out is told once, under Scope and limits (a status line naming them was withheld whole in the digest)
     conf_core = re.sub(r"coverage incomplete \(.*\)$", "coverage incomplete",
                        lead_conf_reason.split("; supporting context:", 1)[0])
-    status_line = f"Severity {lead_sev} · confidence {lead_conf} ({conf_core}) · coverage {cov_word}"
+    # an unknown verdict's line already says what the logs do not separate: the status line does not repeat it
+    conf_core = "" if verdict == "unknown" else f" ({conf_core})"
+    status_line = f"Severity {lead_sev} · confidence {lead_conf}{conf_core} · coverage {cov_word}"
 
     shown_contradictions = list(lead["contradictions"]) if lead else list(comp_contradictions + temporal_contradictions)
     shown_missing = list(lead["missing_prereqs"]) if lead else list(comp_missing)

@@ -341,6 +341,7 @@ class StageDBehaviourAndHypothesesTests(unittest.TestCase):
         res_t = behaviour.build_behaviour_and_hypotheses(ed, {}, {"steps": [], "context": [], "creds": []}, ev_tie, {})
         self.assertEqual(res_t["verdict"], "unknown")
         self.assertTrue(res_t["lead_line"].startswith("Unknown — the logs do not separate"))
+        self.assertNotIn("do not separate", res_t["status_line"])        # the uncertainty is told once
 
     def test_05_legitimate_unlock_reactivation_weighed_before_lockout_counts_as_compromise(self):
         """Addition #2 (real mapper.db/auth_block -> incident.prepare -> workspace.save -> MD/HTML/PDF):
