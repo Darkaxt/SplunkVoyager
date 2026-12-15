@@ -21,23 +21,25 @@ class DiskBackedDedup:
     `mem_limit`, then transparently spills to a private auto-deleted SQLite temporary database
     so Python heap memory stays flat even across millions of streamed events."""
 
-    def __init__(self, mem_limit: int = 10_000):
+    def __init__(self, mem_limit: int = 20_000):
         self._limit = max(1000, int(mem_limit))
         self._mem: set[bytes] | None = set()
         self._con: sqlite3.Connection | None = None
+        self._cur: sqlite3.Cursor | None = None
 
     def _spill(self):
         con = sqlite3.connect("", isolation_level=None)
         con.execute("PRAGMA journal_mode=OFF")
         con.execute("PRAGMA synchronous=OFF")
         con.execute("PRAGMA temp_store=FILE")
-        con.execute("PRAGMA cache_size=-4096")
+        con.execute("PRAGMA cache_size=-8192")
         con.execute("CREATE TABLE s (k BLOB PRIMARY KEY) WITHOUT ROWID")
         con.execute("BEGIN")
         if self._mem:
             con.executemany("INSERT OR IGNORE INTO s VALUES (?)", ((k,) for k in self._mem))
         self._mem = None
         self._con = con
+        self._cur = con.cursor()
 
     def add_bytes(self, key: bytes) -> bool:
         """Return True if key is new (and recorded), False if already seen."""
@@ -49,11 +51,12 @@ class DiskBackedDedup:
             if len(self._mem) >= self._limit:
                 self._spill()
             return True
-        cur = self._con.execute("INSERT OR IGNORE INTO s VALUES (?)", (digest,))
-        return cur.rowcount == 1
+        self._cur.execute("INSERT OR IGNORE INTO s VALUES (?)", (digest,))
+        return self._cur.rowcount == 1
 
     def close(self):
         self._mem = None
+        self._cur = None
         if self._con is not None:
             try:
                 self._con.close()
@@ -75,6 +78,7 @@ class DiskBackedKV:
         self._limit = max(1000, int(mem_limit))
         self._mem: dict[str, dict] | None = {}
         self._con: sqlite3.Connection | None = None
+        self._cur: sqlite3.Cursor | None = None
 
     def _spill(self):
         con = sqlite3.connect("", isolation_level=None)
@@ -91,11 +95,12 @@ class DiskBackedKV:
             )
         self._mem = None
         self._con = con
+        self._cur = con.cursor()
 
     def get(self, key: str):
         if self._mem is not None:
             return self._mem.get(key)
-        row = self._con.execute("SELECT v FROM kv WHERE k = ?", (key,)).fetchone()
+        row = self._cur.execute("SELECT v FROM kv WHERE k = ?", (key,)).fetchone()
         return json.loads(row[0]) if row is not None else None
 
     def put(self, key: str, value: dict):
@@ -104,10 +109,11 @@ class DiskBackedKV:
             if len(self._mem) >= self._limit:
                 self._spill()
             return
-        self._con.execute("INSERT OR REPLACE INTO kv VALUES (?, ?)", (key, json.dumps(value)))
+        self._cur.execute("INSERT OR REPLACE INTO kv VALUES (?, ?)", (key, json.dumps(value)))
 
     def close(self):
         self._mem = None
+        self._cur = None
         if self._con is not None:
             try:
                 self._con.close()
@@ -126,7 +132,7 @@ class DiskBackedEventSpool:
     Keeps up to `mem_limit` tuples in RAM; once exceeded, spills in compact batches to a private
     auto-deleted SQLite temp DB and streams sorted groups back via SQLite's bounded-cache external sort."""
 
-    def __init__(self, mem_limit: int = 10_000, batch_size: int = 2_000):
+    def __init__(self, mem_limit: int = 15_000, batch_size: int = 2_000):
         self._limit = max(1000, int(mem_limit))
         self._batch_size = max(200, int(batch_size))
         self._mem: list[tuple] | None = []
@@ -209,6 +215,96 @@ class DiskBackedEventSpool:
             (kind, grp),
         )
         yield from cur
+
+    def close(self):
+        self._mem = None
+        self._buf.clear()
+        if self._con is not None:
+            try:
+                self._con.close()
+            finally:
+                self._con = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        self.close()
+
+
+class DiskBackedMultiMap:
+    """Exact bounded-memory multimap (`key -> list[json_value]`): stays pure in-memory below
+    `mem_limit` total items, then spills cleanly in batches to an auto-deleted private SQLite
+    temp DB so zero entries are ever silently dropped."""
+
+    def __init__(self, mem_limit: int = 20_000, batch_size: int = 2_000):
+        self._limit = max(1000, int(mem_limit))
+        self._batch_size = max(200, int(batch_size))
+        self._mem: dict[str, list] | None = {}
+        self._count = 0
+        self._buf: list[tuple[str, str]] = []
+        self._con: sqlite3.Connection | None = None
+        self._indexed = False
+
+    def _spill(self):
+        con = sqlite3.connect("", isolation_level=None)
+        con.execute("PRAGMA journal_mode=OFF")
+        con.execute("PRAGMA synchronous=OFF")
+        con.execute("PRAGMA temp_store=FILE")
+        con.execute("PRAGMA cache_size=-4096")
+        con.execute("CREATE TABLE mm (k TEXT, v TEXT)")
+        con.execute("BEGIN")
+        if self._mem:
+            batch = []
+            for k, vals in self._mem.items():
+                for v in vals:
+                    batch.append((k, json.dumps(v)))
+                    if len(batch) >= self._batch_size:
+                        con.executemany("INSERT INTO mm VALUES (?, ?)", batch)
+                        batch.clear()
+            if batch:
+                con.executemany("INSERT INTO mm VALUES (?, ?)", batch)
+        self._mem = None
+        self._con = con
+
+    def append(self, key: str, value):
+        if self._mem is not None:
+            self._mem.setdefault(key, []).append(value)
+            self._count += 1
+            if self._count >= self._limit:
+                self._spill()
+            return
+        self._buf.append((key, json.dumps(value)))
+        if len(self._buf) >= self._batch_size:
+            self._con.executemany("INSERT INTO mm VALUES (?, ?)", self._buf)
+            self._buf.clear()
+
+    def _ensure_index(self):
+        if self._con is not None:
+            if self._buf:
+                self._con.executemany("INSERT INTO mm VALUES (?, ?)", self._buf)
+                self._buf.clear()
+            if not self._indexed:
+                self._con.execute("CREATE INDEX idx_mm_k ON mm(k)")
+                self._indexed = True
+
+    def get_list(self, key: str) -> list:
+        if self._mem is not None:
+            return list(self._mem.get(key) or ())
+        self._ensure_index()
+        return [json.loads(r[0]) for r in self._con.execute("SELECT v FROM mm WHERE k = ?", (key,))]
+
+    def iter_items(self):
+        """Yield `(key, list_of_values)` for every key in deterministic order."""
+        if self._mem is not None:
+            for k, vals in self._mem.items():
+                yield k, vals
+            return
+        self._ensure_index()
+        from itertools import groupby
+        cur = self._con.execute("SELECT k, v FROM mm ORDER BY k")
+        for k, it in groupby(cur, key=lambda r: r[0]):
+            yield k, [json.loads(r[1]) for r in it]
 
     def close(self):
         self._mem = None

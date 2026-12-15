@@ -198,22 +198,26 @@ def match_windows_logs(ed=None, out_eps=None, *, raw_events=None, ps_analyzer=No
     total_win = 0
     win_t0 = win_t1 = None
 
-    # Bounded online structures: no raw event lists retained in memory across large streams.
-    applocker_by_pid: dict[tuple[str, str], list[dict]] = {}
-    applocker_by_lid: dict[tuple[str, str], list[dict]] = {}
+    # Bounded online structures backed by spill-to-disk multimaps: zero silent numeric caps.
     al_by_key: dict[tuple[str, str, str], dict] = {}
     al_total_count = 0
     al_blocked_count = 0
 
     groups: dict[str, dict] = {}
-    session_execs: dict[tuple[str, str], list[dict]] = {}
-    session_exec_counts: dict[tuple[str, str], int] = {}
     cat_counts: Counter = Counter()
     process_events = 0
     ps_events = 0
     decoded_total = 0
 
-    with coverage.DiskBackedDedup() as seen_raw, coverage.DiskBackedKV(mem_limit=20_000) as logons:
+    with (
+        coverage.DiskBackedDedup() as seen_raw,
+        coverage.DiskBackedKV(mem_limit=25_000) as logons,
+        coverage.DiskBackedMultiMap(mem_limit=20_000) as applocker_by_pid,
+        coverage.DiskBackedMultiMap(mem_limit=20_000) as applocker_by_lid,
+        coverage.DiskBackedMultiMap(mem_limit=20_000) as session_execs,
+        coverage.DiskBackedMultiMap(mem_limit=20_000) as grp_lids,
+        coverage.DiskBackedMultiMap(mem_limit=20_000) as grp_al_refs,
+    ):
         def _consume(stream):
             nonlocal total_win, win_t0, win_t1, al_total_count, al_blocked_count
             nonlocal process_events, ps_events, decoded_total
@@ -256,9 +260,9 @@ def match_windows_logs(ed=None, out_eps=None, *, raw_events=None, ps_analyzer=No
                                 "workstation": "", "auth_package": "", "elevated": False,
                                 "t_logon": t, "sources": [], "episodes": [],
                             }
-                        if src and src not in rec["sources"] and len(rec["sources"]) < 50:
+                        if src and src not in rec["sources"]:
                             rec["sources"].append(src)
-                        if ep_id and ep_id not in rec["episodes"] and len(rec["episodes"]) < 50:
+                        if ep_id and ep_id not in rec["episodes"]:
                             rec["episodes"].append(ep_id)
                         if eid == "4672":
                             rec["elevated"] = True
@@ -301,7 +305,7 @@ def match_windows_logs(ed=None, out_eps=None, *, raw_events=None, ps_analyzer=No
                             }
                             al_by_key[k] = row
                         row["count"] += 1
-                        if nhost and len(row["hosts"]) < 500:
+                        if nhost:
                             row["hosts"].add(nhost)
                         if t is not None:
                             if row["t0"] is None or t < row["t0"]:
@@ -314,17 +318,9 @@ def match_windows_logs(ed=None, out_eps=None, *, raw_events=None, ps_analyzer=No
                             "file_hash": fhash, "verdict": verdict,
                         }
                         if nhost and al_pid:
-                            pk = (nhost, al_pid)
-                            if pk in applocker_by_pid or len(applocker_by_pid) < 50_000:
-                                lst = applocker_by_pid.setdefault(pk, [])
-                                if len(lst) < 20:
-                                    lst.append(al)
+                            applocker_by_pid.append(f"{nhost}|{al_pid}", al)
                         if nhost and al_lid not in _TRIVIAL_LOGON_IDS:
-                            lk = (nhost, al_lid)
-                            if lk in applocker_by_lid or len(applocker_by_lid) < 50_000:
-                                lst = applocker_by_lid.setdefault(lk, [])
-                                if len(lst) < 20:
-                                    lst.append(al)
+                            applocker_by_lid.append(f"{nhost}|{al_lid}", al)
 
                 cmd = str(got.get("command_line") or "")
                 sblock = str(got.get("script_block") or "")
@@ -421,9 +417,6 @@ def match_windows_logs(ed=None, out_eps=None, *, raw_events=None, ps_analyzer=No
                         "remote_logon": False,
                         "t0": t,
                         "t1": t,
-                        "_lids": set(),
-                        "_al_refs": set(),
-                        "_acct_missing_lids": set(),
                     }
                     groups[thash] = grp
                 grp["count"] += 1
@@ -442,17 +435,17 @@ def match_windows_logs(ed=None, out_eps=None, *, raw_events=None, ps_analyzer=No
                 for k, vals in iocs.items():
                     dst_list = grp["iocs"].setdefault(k, [])
                     for v in vals:
-                        if v not in dst_list and len(dst_list) < 200:
+                        if v not in dst_list:
                             dst_list.append(v)
-                if nhost and len(grp["hosts"]) < 500:
+                if nhost:
                     grp["hosts"].add(nhost)
-                if full_acct and len(grp["accounts"]) < 500:
+                if full_acct:
                     grp["accounts"].add(full_acct)
-                if parent and len(grp["parents"]) < 200:
+                if parent:
                     grp["parents"].add(_short_proc(parent))
-                if src and len(grp["sources"]) < 200:
+                if src:
                     grp["sources"].add(src)
-                if ep_id and len(grp["episodes"]) < 200:
+                if ep_id:
                     grp["episodes"].add(ep_id)
                 if eid:
                     grp["event_ids"].add(eid)
@@ -462,25 +455,17 @@ def match_windows_logs(ed=None, out_eps=None, *, raw_events=None, ps_analyzer=No
                     if grp["t1"] is None or t > grp["t1"]:
                         grp["t1"] = t
                 if nhost and lid not in _TRIVIAL_LOGON_IDS:
-                    if len(grp["_lids"]) < 200:
-                        grp["_lids"].add((nhost, lid))
-                    if not acct and len(grp["_acct_missing_lids"]) < 200:
-                        grp["_acct_missing_lids"].add((nhost, lid))
-                    skey = (nhost, lid)
-                    session_exec_counts[skey] = session_exec_counts.get(skey, 0) + 1
-                    if skey in session_execs or len(session_execs) < 5_000:
-                        slst = session_execs.setdefault(skey, [])
-                        if len(slst) < 50:
-                            slst.append({
-                                "t": t, "event_id": eid, "process": _short_proc(proc), "parent": _short_proc(parent),
-                                "command": (cmd or sblock)[:1000], "effective_text": eff_text[:1000],
-                                "decoded": bool(decoded), "severity": sev, "categories": cats,
-                                "summary": summary, "template_hash": thash,
-                                "applocker_files": [], "applocker_blocked": False,
-                                "ep_id": ep_id, "_npid": npid,
-                            })
-                if nhost and (npid or lid not in _TRIVIAL_LOGON_IDS) and len(grp["_al_refs"]) < 200:
-                    grp["_al_refs"].add((nhost, npid, lid, t))
+                    grp_lids.append(thash, [nhost, lid, not bool(acct)])
+                    session_execs.append(f"{nhost}|{lid}", {
+                        "t": t, "event_id": eid, "process": _short_proc(proc), "parent": _short_proc(parent),
+                        "command": (cmd or sblock)[:1000], "effective_text": eff_text[:1000],
+                        "decoded": bool(decoded), "severity": sev, "categories": cats,
+                        "summary": summary, "template_hash": thash,
+                        "applocker_files": [], "applocker_blocked": False,
+                        "ep_id": ep_id, "_npid": npid,
+                    })
+                if nhost and (npid or lid not in _TRIVIAL_LOGON_IDS):
+                    grp_al_refs.append(thash, [nhost, npid, lid, t])
 
         if raw_events is not None:
             _consume(raw_events)
@@ -492,18 +477,20 @@ def match_windows_logs(ed=None, out_eps=None, *, raw_events=None, ps_analyzer=No
         cov_counts["failed"] += sum(1 for e in read_errors if "mapper.db" in e)
 
         def _join_applocker(nhost, npid, lid, t_ev):
-            hits = list(applocker_by_pid.get((nhost, npid), ())) if (nhost and npid) else []
+            if not al_total_count:
+                return []
+            hits = applocker_by_pid.get_list(f"{nhost}|{npid}") if (nhost and npid) else []
             if not hits and nhost and lid not in _TRIVIAL_LOGON_IDS and t_ev is not None:
-                for cand in applocker_by_lid.get((nhost, lid), ()):
+                for cand in applocker_by_lid.get_list(f"{nhost}|{lid}"):
                     if cand["t"] is not None and abs(float(cand["t"]) - float(t_ev)) <= 5.0:
                         if cand["policy"] == "SCRIPT" or cand["file_path"].lower().endswith(_SCRIPT_EXTS):
                             hits.append(cand)
             return hits
 
-        # Pass 2 (over compact template groups & active PS sessions only): resolve LogonId & AppLocker joins
+        # Pass 2: resolve ALL LogonId & AppLocker joins from disk-backed multimaps (zero silent drops)
         ps_groups = []
-        for g in groups.values():
-            for nhost, npid, lid, t_ev in g["_al_refs"]:
+        for thash, g in groups.items():
+            for nhost, npid, lid, t_ev in grp_al_refs.get_list(thash):
                 al_hits = _join_applocker(nhost, npid, lid, t_ev)
                 if not al_hits:
                     continue
@@ -519,15 +506,19 @@ def match_windows_logs(ed=None, out_eps=None, *, raw_events=None, ps_analyzer=No
             if not g["script_path"] and g["applocker_files"]:
                 g["script_path"] = sorted(g["applocker_files"])[0]
 
-            for nhost, lid in g["_lids"]:
-                lg = logons.get(f"{nhost}|{lid}")
+            seen_lids = set()
+            for nhost, lid, acct_missing in grp_lids.get_list(thash):
+                skey = f"{nhost}|{lid}"
+                if skey in seen_lids and not acct_missing:
+                    continue
+                seen_lids.add(skey)
+                lg = logons.get(skey)
                 if lg is None:
                     continue
-                if (nhost, lid) in g["_acct_missing_lids"]:
+                if acct_missing:
                     lacct = lg.get("account_short") or lg.get("account") or ""
-                    if lacct and len(g["accounts"]) < 500:
+                    if lacct:
                         g["accounts"].add(lacct)
-                skey = f"{nhost}|{lid}"
                 is_rem = _is_remote_ip(lg["src_ip"]) or lg["logon_type"] in ("3", "10", "8")
                 if is_rem:
                     g["remote_logon"] = True
@@ -581,10 +572,11 @@ def match_windows_logs(ed=None, out_eps=None, *, raw_events=None, ps_analyzer=No
         ))
 
         logon_chains = []
-        for (nhost, lid), execs in session_execs.items():
-            lg = logons.get(f"{nhost}|{lid}")
+        for skey, execs in session_execs.iter_items():
+            lg = logons.get(skey)
             if not lg:
                 continue
+            nhost, _, lid = skey.partition("|")
             for ex in execs:
                 npid = ex.pop("_npid", "")
                 al_hits = _join_applocker(nhost, npid, lid, ex["t"])
@@ -609,7 +601,7 @@ def match_windows_logs(ed=None, out_eps=None, *, raw_events=None, ps_analyzer=No
                 "elevated": lg["elevated"],
                 "remote": is_rem,
                 "t_logon": lg["t_logon"],
-                "execution_count": session_exec_counts.get((nhost, lid), len(execs_sorted)),
+                "execution_count": len(execs_sorted),
                 "decoded_count": sum(1 for e in execs_sorted if e["decoded"]),
                 "applocker_blocked": sum(1 for e in execs_sorted if e["applocker_blocked"]),
                 "max_sev": max_sev,
