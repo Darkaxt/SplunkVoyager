@@ -213,6 +213,11 @@ class KerberosIntegrationTests(unittest.TestCase):
         self.assertIn("sql01.example", html)
         self.assertIn("KDC_ERR_PREAUTH_FAILED", html)
         self.assertIn("T1558.003", html)
+        self.assertEqual(ka["stats"]["t0"], 10.0)
+        self.assertEqual(ka["stats"]["t1"], 15.0)
+        self.assertIn("<th>Window (UTC)</th>", html)
+        self.assertIn("Window: 1970-01-01 00:00 UTC", html)
+        self.assertIn("1970-01-01 00:00:10 UTC", html)
 
     def test_privileged_sid_decoding_attack_tags_and_krb5_hash_detection_and_masking(self):
         from voyager.analyzers import incident

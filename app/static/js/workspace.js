@@ -55,6 +55,33 @@
     return iso.slice(0, 10) + " " + iso.slice(11, sec ? 19 : 16) + "Z";
   }
 
+  function utcSpan(t0, t1, sec) {
+    const a = (t0 !== null && t0 !== undefined && !Number.isNaN(Number(t0))) ? Number(t0) : null;
+    const b = (t1 !== null && t1 !== undefined && !Number.isNaN(Number(t1))) ? Number(t1) : null;
+    if (a === null && b === null) return "—";
+    if (a === null) return utc(b, sec);
+    if (b === null || Math.abs(b - a) < 1) return utc(a, sec);
+    const s0 = utc(a, sec), s1 = utc(b, sec);
+    if (s0 === s1) return s0;
+    if (s0.slice(0, 10) === s1.slice(0, 10)) return s0 + " → " + s1.slice(11);
+    return s0 + "\n→ " + s1;
+  }
+
+  function spanBounds(items) {
+    let lo = null, hi = null;
+    for (const r of (items || [])) {
+      if (!r) continue;
+      for (const v of [r.t0, r.t1, r.t_logon, r.t]) {
+        if (v !== null && v !== undefined && !Number.isNaN(Number(v))) {
+          const n = Number(v);
+          if (lo === null || n < lo) lo = n;
+          if (hi === null || n > hi) hi = n;
+        }
+      }
+    }
+    return [lo, hi];
+  }
+
   function fmtNum(n) {
     const v = Number(n || 0);
     if (v >= 1e6) return (v / 1e6).toFixed(1) + "M";
@@ -4174,9 +4201,11 @@
     }
     host.appendChild(tb);
 
+    const [hLo, hHi] = (st.t0 != null || st.t1 != null) ? [st.t0, st.t1] : spanBounds(items);
+    const hWinTxt = (hLo != null || hHi != null) ? (" · Window: " + utcSpan(hLo, hHi, false).replace(/\n/g, " ")) : "";
     const metaLine = "Scanned " + fmtNum(st.total_http_events || 0) + " HTTP log events · " +
       (st.from_http_logs || 0) + " matched via Payload Analyzer (HTTP logs) · " +
-      (st.from_network_runs || 0) + " from dedicated Network runs";
+      (st.from_network_runs || 0) + " from dedicated Network runs" + hWinTxt;
     host.appendChild(el("div", { class: "ins-k", style: { marginBottom: "8px" }, text: metaLine }));
 
     const q = S.httpFilter.q.trim().toLowerCase();
@@ -4205,8 +4234,8 @@
 
     const tbl = el("table", { class: "dk-table" },
       el("thead", null, el("tr", null,
-        el("th", { text: "Stage" }), el("th", { text: "Category" }), el("th", { text: "Origin" }),
-        el("th", { text: "Target" }), el("th", { text: "Param & Decoded Payload" }),
+        el("th", { text: "Stage" }), el("th", { text: "Category" }), el("th", { text: "Window (UTC)" }),
+        el("th", { text: "Origin" }), el("th", { text: "Target" }), el("th", { text: "Param & Decoded Payload" }),
         el("th", { text: "Source IPs" }), el("th", { text: "Status" }), el("th", { text: "Reqs" }))));
     const tbody = el("tbody");
     for (const it of rows.slice(0, 250)) {
@@ -4222,6 +4251,7 @@
       },
         el("td", null, el("span", { class: "badge b-" + (it.sev || "low"), text: it.stage.toUpperCase() })),
         el("td", null, el("span", { class: "badge b-http", text: it.category_label })),
+        el("td", { class: "mono", style: { fontSize: "11px", whiteSpace: "pre" }, text: utcSpan(it.t0, it.t1, false) }),
         el("td", { class: "mono", text: it.origin === "network_run" ? "Network Run" : (it.log_source || "HTTP Logs") }),
         el("td", { class: "mono", text: (it.site || "") + (it.uri_path || "") }),
         el("td", null, el("div", { class: "code-snip", text: (it.param ? it.param + " = " : "") + it.decoded })),
@@ -4264,11 +4294,13 @@
     }
     host.appendChild(tb);
 
+    const [psLo, psHi] = (st.t0 != null || st.t1 != null) ? [st.t0, st.t1] : spanBounds([...groups, ...chains, ...alRows]);
+    const psWinTxt = (psLo != null || psHi != null) ? (" · Window: " + utcSpan(psLo, psHi, false).replace(/\n/g, " ")) : "";
     const metaLine = "Scanned " + fmtNum(st.total_windows_events || 0) + " Windows events · " +
       fmtNum(st.ps_events || 0) + " PowerShell events collapsed into " + fmtNum(st.ps_groups || 0) + " distinct templates · " +
       fmtNum(st.decoded_payloads || 0) + " decoded · " +
       fmtNum(st.logon_sessions_joined || 0) + " LogonId → PS chains (" + fmtNum(st.remote_ps_sessions || 0) + " remote) · " +
-      fmtNum(st.applocker_blocked || 0) + " AppLocker blocked/audit";
+      fmtNum(st.applocker_blocked || 0) + " AppLocker blocked/audit" + psWinTxt;
     host.appendChild(el("div", { class: "ins-k", style: { marginBottom: "8px" }, text: metaLine }));
 
     const q = S.psFilter.q.trim().toLowerCase();
@@ -4303,9 +4335,9 @@
       host.appendChild(el("h4", { class: "dk-subhead", text: "PowerShell Payloads (Grouped by Template · Signal First)" }));
       const tbl = el("table", { class: "dk-table" },
         el("thead", null, el("tr", null,
-          el("th", { text: "Sev" }), el("th", { text: "Runs" }), el("th", { text: "Intent & Summary" }),
-          el("th", { text: "Decoded / Effective Payload" }), el("th", { text: "Accounts & Hosts" }),
-          el("th", { text: "Logon & AppLocker Context" }))));
+          el("th", { text: "Sev" }), el("th", { text: "Runs" }), el("th", { text: "Window (UTC)" }),
+          el("th", { text: "Intent & Summary" }), el("th", { text: "Decoded / Effective Payload" }),
+          el("th", { text: "Accounts & Hosts" }), el("th", { text: "Logon & AppLocker Context" }))));
       const tbody = el("tbody");
       for (const g of filtered) {
         const catsWrap = el("div", { class: "ev-chips", style: { marginBottom: "4px" } });
@@ -4357,6 +4389,7 @@
         },
           el("td", null, el("span", { class: "badge b-" + (g.severity || "low"), text: (g.severity || "info").toUpperCase() })),
           el("td", { class: "mono", text: String(g.count || 1) + (g.rare ? "× rare" : "×") }),
+          el("td", { class: "mono", style: { fontSize: "11px", whiteSpace: "pre" }, text: utcSpan(g.t0, g.t1, true) }),
           intentCell,
           payloadBox,
           el("td", { class: "mono", text: ((g.accounts || []).join(", ") || "—") + "\n" + ((g.hosts || []).join(", ") || "—") }),
@@ -4377,18 +4410,22 @@
       for (const ch of chains) {
         const execWrap = el("td", null);
         for (const ex of (ch.executions || [])) {
+          const exTime = ex.t != null ? (utc(ex.t, true) + " · ") : "";
           execWrap.appendChild(el("div", {
             class: "code-snip", style: { marginBottom: "4px" },
-            text: "[" + (ex.severity || "info").toUpperCase() + "] " +
+            text: exTime + "[" + (ex.severity || "info").toUpperCase() + "] " +
               (ex.parent ? ex.parent + " → " : "") + (ex.process || "powershell") +
               (ex.summary ? " · " + ex.summary : "") + "\n" + (ex.effective_text || ex.command || "").slice(0, 400),
           }));
         }
+        const logonLine = (ch.account || "—") + " @ " + (ch.host || "—") +
+          "\nLogonId " + (ch.logon_id || "—") + (ch.elevated ? " · Elevated" : "") +
+          (ch.t_logon != null ? ("\nLogon: " + utc(ch.t_logon, true)) : "");
         ctbody.appendChild(el("tr", {
           onclick: () => { if ((ch.episodes || [])[0]) selectEpisode(ch.episodes[0]); },
         },
           el("td", null, el("span", { class: "badge b-" + (ch.max_sev || "low"), text: (ch.max_sev || "info").toUpperCase() })),
-          el("td", { class: "mono", text: (ch.account || "—") + " @ " + (ch.host || "—") + "\nLogonId " + (ch.logon_id || "—") + (ch.elevated ? " · Elevated" : "") }),
+          el("td", { class: "mono", text: logonLine }),
           el("td", { class: "mono", text: (ch.src_ip || "local") + (ch.logon_type_label ? "\n" + ch.logon_type_label : "") + (ch.workstation ? "\n" + ch.workstation : "") }),
           execWrap));
       }
@@ -4400,14 +4437,16 @@
       host.appendChild(el("h4", { class: "dk-subhead", style: { marginTop: "14px" }, text: "AppLocker Script & Blocked Executions" }));
       const atbl = el("table", { class: "dk-table" },
         el("thead", null, el("tr", null,
-          el("th", { text: "Verdict" }), el("th", { text: "Policy" }), el("th", { text: "File Path" }),
-          el("th", { text: "Rule" }), el("th", { text: "SHA-256" }), el("th", { text: "Count" }))));
+          el("th", { text: "Verdict" }), el("th", { text: "Policy" }), el("th", { text: "Window (UTC)" }),
+          el("th", { text: "File Path" }), el("th", { text: "Rule" }), el("th", { text: "SHA-256" }),
+          el("th", { text: "Count" }))));
       const atbody = el("tbody");
       for (const r of alRows) {
         const bCls = r.verdict === "blocked" ? "b-high" : (r.verdict === "would_block" ? "b-medium" : "b-low");
         atbody.appendChild(el("tr", null,
           el("td", null, el("span", { class: "badge " + bCls, text: (r.verdict || "").toUpperCase() })),
           el("td", { class: "mono", text: r.policy || "—" }),
+          el("td", { class: "mono", style: { fontSize: "11px", whiteSpace: "pre" }, text: utcSpan(r.t0, r.t1, true) }),
           el("td", { class: "mono", text: r.file_path || "—" }),
           el("td", { text: r.rule || "—" }),
           el("td", { class: "mono", text: r.file_hash ? r.file_hash.slice(0, 16) + "…" : "—" }),
@@ -4460,6 +4499,11 @@
     const kst = ka.stats || {};
     const wrap = el("div", { id: "ws-kerb-section" });
     wrap.appendChild(el("h4", { class: "dk-subhead", text: "Kerberos & Windows Authentication Deep Analysis" }));
+    const [kLo, kHi] = (kst.t0 != null || kst.t1 != null)
+      ? [kst.t0, kst.t1]
+      : spanBounds([...(ka.findings || []), ...(ka.spn_targets || []), ...(ka.explicit_targets || []),
+                    ...(ka.kerb_failures || []), ...(ka.account_summary || [])]);
+    const kWinTxt = (kLo != null || kHi != null) ? (" · Window: " + utcSpan(kLo, kHi, false).replace(/\n/g, " ")) : "";
     const summaryLine = "Analyzed " + fmtNum(kst.total_auth_events || 0) + " Windows auth events · " +
       "TGT (4768): " + fmtNum(kst.tgt_requests || 0) + " · " +
       "TGS (4769): " + fmtNum(kst.tgs_requests || 0) + " · " +
@@ -4467,7 +4511,7 @@
       "Pre-Auth Fail (4771): " + fmtNum(kst.preauth_failures || 0) + " · " +
       "RC4: " + fmtNum(kst.rc4_tickets || 0) + " · AES: " + fmtNum(kst.aes_tickets || 0) + " · " +
       "Kerberos logons: " + fmtNum(kst.kerb_logons || 0) + " · NTLM: " + fmtNum(kst.ntlm_logons || 0) + " · " +
-      "Explicit 4648: " + fmtNum(kst.explicit_4648 || 0) + " · Elevated: " + fmtNum(kst.elevated_logons || 0);
+      "Explicit 4648: " + fmtNum(kst.explicit_4648 || 0) + " · Elevated: " + fmtNum(kst.elevated_logons || 0) + kWinTxt;
     wrap.appendChild(el("div", { class: "ins-k", style: { marginBottom: "8px" }, text: summaryLine }));
 
     for (const bs of (ka.blind_spots || [])) {
@@ -4492,8 +4536,8 @@
       wrap.appendChild(el("h5", { class: "dk-subhead", text: "Kerberos & Auth Findings (" + findings.length + ")" }));
       const ftbl = el("table", { class: "dk-table" },
         el("thead", null, el("tr", null,
-          el("th", { text: "Sev" }), el("th", { text: "Finding" }), el("th", { text: "Count" }),
-          el("th", { text: "Summary" }), el("th", { text: "Accounts & Source IPs" }),
+          el("th", { text: "Sev" }), el("th", { text: "Finding" }), el("th", { text: "Window (UTC)" }),
+          el("th", { text: "Count" }), el("th", { text: "Summary" }), el("th", { text: "Accounts & Source IPs" }),
           el("th", { text: "Services / Targets" }))));
       const ftbody = el("tbody");
       for (const f of findings) {
@@ -4507,6 +4551,7 @@
         ftbody.appendChild(el("tr", null,
           el("td", null, el("span", { class: "badge b-" + (sv === "high" ? "high" : (sv === "medium" ? "med" : "low")), text: sv.toUpperCase() })),
           findCell,
+          el("td", { class: "mono", style: { fontSize: "11px", whiteSpace: "pre" }, text: utcSpan(f.t0, f.t1, true) }),
           el("td", { class: "mono", text: fmtNum(f.count || 0) }),
           el("td", { text: f.summary || "" }),
           el("td", { class: "mono", style: { fontSize: "11px" }, text: ((f.accounts || []).join(", ") || "—") + "\n" + ((f.src_ips || []).join(", ") || "—") }),
@@ -4592,8 +4637,9 @@
       wrap.appendChild(el("h5", { class: "dk-subhead", style: { marginTop: "12px" }, text: "Kerberos Service Tickets / SPNs Accessed (4769 · " + spns.length + ")" }));
       const stbl = el("table", { class: "dk-table" },
         el("thead", null, el("tr", null,
-          el("th", { text: "Service / SPN" }), el("th", { text: "Account" }), el("th", { text: "Count" }),
-          el("th", { text: "Encryption" }), el("th", { text: "Source IPs" }), el("th", { text: "DCs / Delegation" }))));
+          el("th", { text: "Service / SPN" }), el("th", { text: "Account" }), el("th", { text: "Window (UTC)" }),
+          el("th", { text: "Count" }), el("th", { text: "Encryption" }), el("th", { text: "Source IPs" }),
+          el("th", { text: "DCs / Delegation" }))));
       const stb = el("tbody");
       for (const r of spns) {
         const encCell = el("td", { class: "mono" });
@@ -4604,6 +4650,7 @@
         stb.appendChild(el("tr", null,
           el("td", { class: "mono", style: { fontWeight: 600 }, text: r.service || "—" }),
           el("td", { class: "mono", text: r.account || "—" }),
+          el("td", { class: "mono", style: { fontSize: "11px", whiteSpace: "pre" }, text: utcSpan(r.t0, r.t1, false) }),
           el("td", { class: "mono", text: fmtNum(r.count || 0) }),
           encCell,
           el("td", { class: "mono", style: { fontSize: "11px" }, text: (r.src_ips || []).join(", ") || "—" }),
@@ -4622,8 +4669,8 @@
       const xtbl = el("table", { class: "dk-table" },
         el("thead", null, el("tr", null,
           el("th", { text: "Target Server / SPN" }), el("th", { text: "Process" }),
-          el("th", { text: "Subject → Target Account" }), el("th", { text: "Hosts & Source IPs" }),
-          el("th", { text: "Count" }))));
+          el("th", { text: "Subject → Target Account" }), el("th", { text: "Window (UTC)" }),
+          el("th", { text: "Hosts & Source IPs" }), el("th", { text: "Count" }))));
       const xtb = el("tbody");
       for (const r of exps) {
         const tgt = r.target_server + (r.target_info && r.target_info !== r.target_server ? ("\n" + r.target_info) : "");
@@ -4631,6 +4678,7 @@
           el("td", { class: "mono", style: { fontWeight: 600 }, text: tgt || "—" }),
           el("td", { class: "mono", style: { fontSize: "11px" }, text: r.process || "—" }),
           el("td", { class: "mono", style: { fontSize: "11px" }, text: (r.subject_account || "—") + " → " + (r.target_account || "—") }),
+          el("td", { class: "mono", style: { fontSize: "11px", whiteSpace: "pre" }, text: utcSpan(r.t0, r.t1, false) }),
           el("td", { class: "mono", style: { fontSize: "11px" }, text: [(r.hosts || []).join(", "), (r.src_ips || []).join(", ")].filter(Boolean).join("\n") || "—" }),
           el("td", { class: "mono", text: fmtNum(r.count || 0) })));
       }
@@ -4647,13 +4695,15 @@
       const ktbl = el("table", { class: "dk-table" },
         el("thead", null, el("tr", null,
           el("th", { text: "Event" }), el("th", { text: "Status & Meaning" }), el("th", { text: "Account" }),
-          el("th", { text: "Source IPs" }), el("th", { text: "DCs / Services" }), el("th", { text: "Count" }))));
+          el("th", { text: "Window (UTC)" }), el("th", { text: "Source IPs" }),
+          el("th", { text: "DCs / Services" }), el("th", { text: "Count" }))));
       const ktb = el("tbody");
       for (const r of fails) {
         ktb.appendChild(el("tr", null,
           el("td", { class: "mono", text: r.event_id || "—" }),
           el("td", { class: "mono", style: { fontSize: "11px" }, text: (r.status_code || "") + " · " + (r.status_name || "") + "\n" + (r.meaning || "") }),
           el("td", { class: "mono", text: r.account || "—" }),
+          el("td", { class: "mono", style: { fontSize: "11px", whiteSpace: "pre" }, text: utcSpan(r.t0, r.t1, false) }),
           el("td", { class: "mono", style: { fontSize: "11px" }, text: (r.src_ips || []).join(", ") || "—" }),
           el("td", { class: "mono", style: { fontSize: "11px" }, text: [(r.dcs || []).join(", "), (r.services || []).join(", ")].filter(Boolean).join("\n") || "—" }),
           el("td", { class: "mono", text: fmtNum(r.count || 0) })));
@@ -4794,6 +4844,7 @@
         el("th", { text: "User / Account" }),
         el("th", { text: "Password / Secret" }),
         el("th", { text: "Verdict" }),
+        el("th", { text: "Window (UTC)" }),
         el("th", { text: "Where Seen" }),
         el("th", { text: "Action" }))));
     const tbody = el("tbody");
@@ -4935,6 +4986,9 @@
           el("span", { class: "badge " + credTypeBadgeClass(cType), text: cType }),
           qi ? el("span", { class: "badge " + qi.cls, text: qi.text, title: qDetail }) : null));
 
+      const cSampleTimes = samples.map((s) => s && s[0]).filter((v) => v != null);
+      const cT0 = c.t0 != null ? c.t0 : (cSampleTimes.length ? Math.min(...cSampleTimes) : null);
+      const cT1 = c.t1 != null ? c.t1 : (cSampleTimes.length ? Math.max(...cSampleTimes) : null);
       tbody.appendChild(el("tr", {
         onclick: () => {
           if (hardEdge) { selectEdge(hardEdge.id, false); panToEdge(hardEdge.id); }
@@ -4949,6 +5003,7 @@
         userCell,
         valCell,
         el("td", null, el("span", { class: "badge " + (isClear ? "b-high" : "b-low"), text: c.verdict })),
+        el("td", { class: "mono", style: { fontSize: "11px", whiteSpace: "pre" }, text: utcSpan(cT0, cT1, false) }),
         whereCell,
         actCell));
     }

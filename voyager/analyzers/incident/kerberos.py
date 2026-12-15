@@ -577,6 +577,9 @@ def analyze_kerberos(ed=None, out_eps=None, *, raw_events=None, max_events=25000
     stats["findings_high"] = sum(f["severity"] == "high" for f in findings)
     stats["findings_medium"] = sum(f["severity"] == "medium" for f in findings)
     stats["has_ticket_telemetry"] = bool(stats["kerberos_ticket_events"])
+    all_ts = [r[1] for r in observations if r[1] is not None] + [x[1] for x in hash_dumps if x[1] is not None]
+    stats["t0"] = min(all_ts) if all_ts else None
+    stats["t1"] = max(all_ts) if all_ts else None
     blind_spots = []
     if stats["logon_4624"] + stats["logon_4625"] + stats["explicit_4648"] and not stats["kerberos_ticket_events"]:
         blind_spots.append("0 Kerberos ticket events (4768/4769/4770) found in pulled logs; 4624/4625/4648/4771 authentication telemetry alone cannot establish ticket activity. Verify DC Kerberos Authentication/Service Ticket auditing or re-pull 4768/4769 logs.")

@@ -594,6 +594,7 @@ def match_windows_logs(ed=None, out_eps=None, *, raw_events=None, ps_analyzer=No
         -r["count"], r["file_path"].lower(),
     ))
 
+    win_ts = [r[1] for r in parsed_records if r[1] is not None]
     stats = {
         "total_windows_events": len(parsed_records),
         "process_events": process_events,
@@ -607,6 +608,8 @@ def match_windows_logs(ed=None, out_eps=None, *, raw_events=None, ps_analyzer=No
         "logon_sessions_joined": len(logon_chains),
         "remote_ps_sessions": sum(1 for c in logon_chains if c["remote"]),
         "categories": dict(cat_counts),
+        "t0": min(win_ts) if win_ts else None,
+        "t1": max(win_ts) if win_ts else None,
     }
 
     return {

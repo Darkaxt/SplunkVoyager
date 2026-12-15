@@ -417,6 +417,7 @@ def match_http_logs(ed, episodes=None):
     cats = {}
     stages = {"exploitation": 0, "extraction": 0, "enumeration": 0, "probing": 0}
     all_sites, all_ips = set(), set()
+    h_t0, h_t1 = None, None
     for it in combined:
         c = it["category_label"]
         cats[c] = cats.get(c, 0) + 1
@@ -424,6 +425,10 @@ def match_http_logs(ed, episodes=None):
             stages[it["stage"]] += 1
         all_sites.update(it.get("sites") or [])
         all_ips.update(it.get("source_ips") or [])
+        for tv in (it.get("t0"), it.get("t1")):
+            if tv is not None:
+                h_t0 = tv if h_t0 is None or tv < h_t0 else h_t0
+                h_t1 = tv if h_t1 is None or tv > h_t1 else h_t1
 
     return {
         "stats": {
@@ -435,6 +440,8 @@ def match_http_logs(ed, episodes=None):
             "categories": cats,
             "sites": sorted(all_sites),
             "source_ips": sorted(all_ips),
+            "t0": h_t0,
+            "t1": h_t1,
         },
         "items": combined[:500],
     }

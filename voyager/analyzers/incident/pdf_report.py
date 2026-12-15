@@ -51,6 +51,52 @@ def _utc_short(t):
         return ""
 
 
+def _utc_span(t0, t1=None, sec=False):
+    """Format a UTC timestamp or time window compactly; collapses identical endpoints and shares the date on same-day spans."""
+    def _num_t(v):
+        if v is None:
+            return None
+        try:
+            f = float(v)
+            return None if math.isnan(f) else f
+        except (ValueError, TypeError):
+            return None
+
+    a, b = _num_t(t0), _num_t(t1)
+    if a is None and b is None:
+        return "—"
+    if a is None:
+        return _utc(b, sec)
+    if b is None or abs(b - a) < 1.0:
+        return _utc(a, sec)
+    s0, s1 = _utc(a, sec), _utc(b, sec)
+    if s0 == s1:
+        return s0
+    if s0[:10] == s1[:10]:
+        return f"{s0} → {s1[11:]}"
+    return f"{s0} → {s1}"
+
+
+def _span_bounds(items):
+    """Return (min_t, max_t) across rows carrying t0/t1/t_logon/t fields (backward-compatible with older snapshots)."""
+    lo = hi = None
+    for r in (items or ()):
+        if not isinstance(r, dict):
+            continue
+        for k in ("t0", "t1", "t_logon", "t"):
+            v = r.get(k)
+            if v is None:
+                continue
+            try:
+                f = float(v)
+            except (ValueError, TypeError):
+                continue
+            if not math.isnan(f):
+                lo = f if lo is None or f < lo else lo
+                hi = f if hi is None or f > hi else hi
+    return lo, hi
+
+
 def _num(n):
     try:
         return f"{int(n):,}"
@@ -1496,7 +1542,8 @@ def _sec_credentials(creds, snap=None, mask_creds=False):
             return ""
         t = [f'<div class="pdf-subsec"><h3 class="pdf-cred-hdr {badge_cls}">{_e(title_txt)} ({len(items)})</h3>',
              '<table class="pdf-tbl"><thead><tr>'
-             '<th>Ref</th><th>Type</th><th>Assessment</th><th>Account</th><th>Value</th><th>Verdict</th><th>Where Seen &amp; Episodes</th>'
+             '<th>Ref</th><th>Type</th><th>Assessment</th><th>Account</th><th>Value</th><th>Verdict</th>'
+             '<th>Window (UTC)</th><th>Where Seen &amp; Episodes</th>'
              '</tr></thead><tbody>']
         for c in items:
             is_clear = c.get("verdict") == "in clear"
@@ -1536,6 +1583,9 @@ def _sec_credentials(creds, snap=None, mask_creds=False):
             q_lbl = c.get("quality_label") or a_info.get("quality_label") or ""
             q_cls = {"strong": "b-high", "moderate": "b-medium", "weak": "b-low", "identifier_like": "b-low"}.get(q_code, "b-low")
             q_badge = f'<div style="margin-top:3px"><span class="pdf-badge {q_cls}">{_e(q_lbl)}</span></div>' if q_lbl else ""
+            c_stimes = [s[0] for s in (c.get("samples") or []) if isinstance(s, (list, tuple)) and s and s[0] is not None]
+            c_t0 = c.get("t0") if c.get("t0") is not None else (min(c_stimes) if c_stimes else None)
+            c_t1 = c.get("t1") if c.get("t1") is not None else (max(c_stimes) if c_stimes else None)
             t.append(
                 '<tr>'
                 f'<td class="mono">{_e(c.get("ref"))}</td>'
@@ -1544,6 +1594,7 @@ def _sec_credentials(creds, snap=None, mask_creds=False):
                 f'<td class="mono"><strong>{_e(c.get("account") or "not named")}</strong></td>'
                 f'<td>{val_html}{smp_html}</td>'
                 f'<td><span class="pdf-badge {"b-high" if is_clear else "b-low"}">{_e(c.get("verdict"))}</span></td>'
+                f'<td class="mono small">{_e(_utc_span(c_t0, c_t1))}</td>'
                 f'<td class="mono small">{_e(where)}{ep_chips}</td>'
                 '</tr>'
             )
@@ -1575,6 +1626,7 @@ def _sec_logons_and_activity(snap):
             reasons = "".join(f'<span class="pdf-badge b-high">{_e(r)}</span>' for r in (p.get("compromise_reasons") or []))
             rate_s = (f'avg {_num(hs["avg_per_hour"])}/hr · peak {_num(hs["peak_total"])}/hr @ {_utc(hs.get("peak_hour"))}'
                       if hs.get("peak_total") else "")
+            span_s = _utc_span(p.get("first_t"), p.get("last_t")) if (p.get("first_t") is not None or p.get("last_t") is not None) else ""
             out.append(
                 f'<div class="pdf-acct-card{" is-comp" if p.get("is_compromised") else ""}">'
                 '<div class="pdf-acct-hdr">'
@@ -1585,6 +1637,7 @@ def _sec_logons_and_activity(snap):
                 + (f'<span class="pdf-badge {"b-high" if p.get("after_lock") else "b-medium"}">{_num(p.get("locked"))} locked'
                    f'{" · OK after" if p.get("after_lock") else ""}</span>' if p.get("locked") else "")
                 + (f'<span class="pdf-chip">{_e(rate_s)}</span>' if rate_s else "")
+                + (f'<span class="pdf-chip"><b>Span:</b> {_e(span_s)}</span>' if span_s else "")
                 + '</div></div>'
             )
 
@@ -1779,6 +1832,8 @@ def _sec_http_network(snap):
         return "", 0
     st = ha.get("stats") or {}
     stages = st.get("stages") or {}
+    h_lo, h_hi = (st.get("t0"), st.get("t1")) if (st.get("t0") is not None or st.get("t1") is not None) else _span_bounds(items)
+    h_win = f'<p class="ws-marks-note">Activity Window (UTC): {_e(_utc_span(h_lo, h_hi))}</p>' if (h_lo is not None or h_hi is not None) else ""
     out = [f'<section class="pdf-sec pdf-break" id="sec-http"><h2>7. HTTP &amp; Network Payload Analysis ({len(items)})</h2>',
            '<div class="pdf-chips" style="margin-bottom:10px">'
            f'<span class="pdf-badge b-high">Exploitation: {_num(stages.get("exploitation", 0))}</span>'
@@ -1786,22 +1841,31 @@ def _sec_http_network(snap):
            f'<span class="pdf-badge b-medium">Enumeration: {_num(stages.get("enumeration", 0))}</span>'
            f'<span class="pdf-badge b-low">Probing: {_num(stages.get("probing", 0))}</span>'
            '</div>',
+           h_win,
            '<table class="pdf-tbl"><thead><tr>'
-           '<th>Stage</th><th>Sev</th><th>Category</th><th>Target / Pattern</th><th>Source IP</th><th>Count</th>'
+           '<th>Stage</th><th>Sev</th><th>Category</th><th>Window (UTC)</th><th>Target / Pattern</th><th>Source IP</th><th>Count</th>'
            '</tr></thead><tbody>']
     for it in items[:50]:
         sev = it.get("sev") or "low"
-        tgt = it.get("site") or it.get("target") or it.get("url") or "—"
-        pat = it.get("pattern") or it.get("sample") or ""
+        site = it.get("site") or it.get("target") or it.get("url") or ""
+        uri_path = it.get("uri_path") or ""
+        tgt = (site + uri_path) or "—"
+        pat = it.get("decoded") or it.get("pattern") or it.get("sample") or ""
+        if it.get("param") and pat:
+            pat = f"{it['param']} = {pat}"
+        cat_lbl = it.get("category_label") or it.get("category") or "—"
+        src_ips = ", ".join(it.get("source_ips") or []) or it.get("src_ip") or "—"
+        reqs = it.get("requests") if it.get("requests") is not None else (it.get("count") or 1)
         out.append(
             f'<tr><td><span class="pdf-badge b-src">{_e(it.get("stage") or "—")}</span></td>'
             f'<td><span class="pdf-badge b-{_e(sev)}">{_e(sev.upper())}</span></td>'
-            f'<td class="mono small">{_e(it.get("category") or "—")}</td>'
+            f'<td class="mono small">{_e(cat_lbl)}</td>'
+            f'<td class="mono small">{_e(_utc_span(it.get("t0"), it.get("t1")))}</td>'
             f'<td class="mono small"><strong>{_e(tgt)}</strong>'
             + (f'<div class="pdf-raw-snip"><code>{_e(pat)}</code></div>' if pat else "")
             + '</td>'
-            f'<td class="mono small">{_e(it.get("src_ip") or "—")}</td>'
-            f'<td class="mono">{_num(it.get("count") or 1)}</td></tr>'
+            f'<td class="mono small">{_e(src_ips)}</td>'
+            f'<td class="mono">{_num(reqs)}</td></tr>'
         )
     out.append('</tbody></table></section>')
     return "\n".join(out), len(items)
@@ -1815,6 +1879,8 @@ def _sec_windows_powershell(snap, scrub):
     if not groups and not chains and not al_rows:
         return "", 0
     st = wa.get("stats") or {}
+    ps_lo, ps_hi = (st.get("t0"), st.get("t1")) if (st.get("t0") is not None or st.get("t1") is not None) else _span_bounds(groups + chains + al_rows)
+    ps_win = f' · Window: {_e(_utc_span(ps_lo, ps_hi))}' if (ps_lo is not None or ps_hi is not None) else ""
     out = ['<section class="pdf-sec pdf-break" id="sec-powershell">'
            '<h2>PowerShell &amp; Windows Execution Analysis</h2>']
     out.append(
@@ -1822,12 +1888,12 @@ def _sec_windows_powershell(snap, scrub):
         f'{int(st.get("ps_events") or 0):,} PowerShell events grouped into {len(groups):,} templates · '
         f'{int(st.get("decoded_payloads") or 0):,} decoded · '
         f'{len(chains):,} LogonId → execution chains ({int(st.get("remote_ps_sessions") or 0):,} remote) · '
-        f'{int(st.get("applocker_blocked") or 0):,} AppLocker blocked/audit.</p>'
+        f'{int(st.get("applocker_blocked") or 0):,} AppLocker blocked/audit{ps_win}.</p>'
     )
     if groups:
         out.append('<h3>PowerShell Payloads (Deduplicated by Template · Signal First)</h3>')
         out.append('<table class="pdf-tbl"><thead><tr>'
-                   '<th>Sev</th><th>Runs</th><th>Intent &amp; Summary</th>'
+                   '<th>Sev</th><th>Runs</th><th>Window (UTC)</th><th>Intent &amp; Summary</th>'
                    '<th>Decoded / Effective Payload</th><th>Accounts &amp; Hosts</th></tr></thead><tbody>')
         for g in groups:
             sev = str(g.get("severity") or "info")
@@ -1836,10 +1902,11 @@ def _sec_windows_powershell(snap, scrub):
             eff = scrub((g.get("effective_text") or g.get("sample_cmd") or "")[:900])
             dec_tag = f' <strong>[DECODED ×{len(g.get("decoded") or [])}]</strong>' if g.get("decoded") else ""
             al_tag = ' <strong>[APPLOCKER BLOCK]</strong>' if g.get("applocker_blocked") else ""
-            accts_hosts = scrub(", ".join(g.get("accounts") or []) or "—") + "<br>" + scrub(", ".join(g.get("hosts") or []) or "—")
+            accts_hosts = _e(scrub(", ".join(g.get("accounts") or []) or "—")) + "<br>" + _e(scrub(", ".join(g.get("hosts") or []) or "—"))
             out.append(
                 f'<tr><td><span class="pdf-b {sev}">{_e(sev.upper())}</span></td>'
                 f'<td class="mono">{int(g.get("count") or 1)}×</td>'
+                f'<td class="mono small">{_e(_utc_span(g.get("t0"), g.get("t1"), sec=True))}</td>'
                 f'<td>{_e(cats)}{dec_tag}{al_tag}<br>{_e(summ)}</td>'
                 f'<td class="mono" style="word-break:break-all">{_e(eff)}</td>'
                 f'<td class="mono">{accts_hosts}</td></tr>'
@@ -1851,23 +1918,42 @@ def _sec_windows_powershell(snap, scrub):
                    '<th>Sev</th><th>Account &amp; Host</th><th>Logon Origin</th><th>Commands Executed</th></tr></thead><tbody>')
         for ch in chains:
             sev = str(ch.get("max_sev") or "info")
-            origin = scrub(ch.get("src_ip") or "local")
+            origin = _e(scrub(ch.get("src_ip") or "local"))
             if ch.get("logon_type_label"):
                 origin += f" ({_e(ch['logon_type_label'])})"
-            cmds_html = "<br>".join(
-                _e(scrub((ex.get("effective_text") or ex.get("command") or "")[:360]))
-                for ex in (ch.get("executions") or [])
-            )
+            cmds_parts = []
+            for ex in (ch.get("executions") or []):
+                ex_t = f"[{_utc(ex.get('t'), True)}] " if ex.get("t") is not None else ""
+                cmds_parts.append(_e(ex_t + scrub((ex.get("effective_text") or ex.get("command") or "")[:360])))
+            cmds_html = "<br>".join(cmds_parts)
+            logon_t = f"<br>Logon: {_e(_utc(ch.get('t_logon'), True))}" if ch.get("t_logon") is not None else ""
             out.append(
                 f'<tr><td><span class="pdf-b {sev}">{_e(sev.upper())}</span></td>'
                 f'<td class="mono">{_e(scrub(ch.get("account") or "—"))} @ {_e(scrub(ch.get("host") or "—"))}<br>'
-                f'LogonId {_e(ch.get("logon_id") or "—")}</td>'
+                f'LogonId {_e(ch.get("logon_id") or "—")}{logon_t}</td>'
                 f'<td class="mono">{origin}</td>'
                 f'<td class="mono" style="word-break:break-all">{cmds_html}</td></tr>'
             )
         out.append('</tbody></table>')
+    if al_rows:
+        out.append('<h3>AppLocker Script &amp; Blocked Executions</h3>')
+        out.append('<table class="pdf-tbl"><thead><tr>'
+                   '<th>Verdict</th><th>Policy</th><th>Window (UTC)</th><th>File Path</th><th>Rule</th><th>Count</th>'
+                   '</tr></thead><tbody>')
+        for r in al_rows:
+            v = str(r.get("verdict") or "")
+            bcls = "high" if v == "blocked" else ("medium" if v == "would_block" else "low")
+            out.append(
+                f'<tr><td><span class="pdf-b {bcls}">{_e(v.upper() or "—")}</span></td>'
+                f'<td class="mono">{_e(r.get("policy") or "—")}</td>'
+                f'<td class="mono small">{_e(_utc_span(r.get("t0"), r.get("t1"), sec=True))}</td>'
+                f'<td class="mono small">{_e(scrub(r.get("file_path") or "—"))}</td>'
+                f'<td>{_e(scrub(r.get("rule") or "—"))}</td>'
+                f'<td class="mono">{int(r.get("count") or 1):,}</td></tr>'
+            )
+        out.append('</tbody></table>')
     out.append('</section>')
-    return "\n".join(out), len(groups) + len(chains)
+    return "\n".join(out), len(groups) + len(chains) + len(al_rows)
 
 
 def _sec_kerberos_auth(snap, scrub):
@@ -1882,6 +1968,10 @@ def _sec_kerberos_auth(snap, scrub):
     encs = ka.get("encryption_breakdown") or []
     if not st.get("total_auth_events") and not findings and not spns and not exps and not fails:
         return "", 0
+    k_lo, k_hi = (st.get("t0"), st.get("t1")) if (st.get("t0") is not None or st.get("t1") is not None) else _span_bounds(
+        findings + spns + exps + fails + (ka.get("account_summary") or [])
+    )
+    k_win = f' · Window: {_e(_utc_span(k_lo, k_hi))}' if (k_lo is not None or k_hi is not None) else ""
     out = ['<section class="pdf-sec pdf-break" id="sec-kerberos">'
            '<h2>Kerberos &amp; Windows Authentication Analysis</h2>']
     out.append(
@@ -1891,14 +1981,14 @@ def _sec_kerberos_auth(snap, scrub):
         f'Pre-Auth Fail (4771): {int(st.get("preauth_failures") or 0):,} · '
         f'RC4: {int(st.get("rc4_tickets") or 0):,} · AES: {int(st.get("aes_tickets") or 0):,} · '
         f'Kerberos logons: {int(st.get("kerb_logons") or 0):,} · NTLM: {int(st.get("ntlm_logons") or 0):,} · '
-        f'Explicit 4648: {int(st.get("explicit_4648") or 0):,} · Elevated: {int(st.get("elevated_logons") or 0):,}.</p>'
+        f'Explicit 4648: {int(st.get("explicit_4648") or 0):,} · Elevated: {int(st.get("elevated_logons") or 0):,}{k_win}.</p>'
     )
     for bs in (ka.get("blind_spots") or []):
         out.append(f'<p class="pdf-note"><strong>Visibility note:</strong> {_e(scrub(bs))}</p>')
     if findings:
         out.append(f'<h3>Kerberos &amp; Auth Attack Findings ({len(findings)})</h3>')
         out.append('<table class="pdf-tbl"><thead><tr>'
-                   '<th>Sev</th><th>Finding</th><th>Count</th><th>Summary</th><th>Accounts &amp; IPs</th><th>Services / Targets</th>'
+                   '<th>Sev</th><th>Finding</th><th>Window (UTC)</th><th>Count</th><th>Summary</th><th>Accounts &amp; IPs</th><th>Services / Targets</th>'
                    '</tr></thead><tbody>')
         for f in findings:
             sev = str(f.get("severity") or "medium").lower()
@@ -1910,6 +2000,7 @@ def _sec_kerberos_auth(snap, scrub):
                 f'<tr><td><span class="pdf-b {sev}">{_e(sev.upper())}</span></td>'
                 f'<td><strong>{_e(f.get("title") or f.get("rule") or "")}</strong><br>'
                 f'<span class="mono">{_e(f.get("rule") or "")}</span>{atk_tag}{priv_tag}</td>'
+                f'<td class="mono small">{_e(_utc_span(f.get("t0"), f.get("t1"), sec=True))}</td>'
                 f'<td class="mono">{int(f.get("count") or 0):,}</td>'
                 f'<td>{_e(scrub(f.get("summary") or ""))}</td>'
                 f'<td class="mono">{accts_ips}</td><td class="mono">{svcs}</td></tr>'
@@ -1957,11 +2048,12 @@ def _sec_kerberos_auth(snap, scrub):
         out.append('</tbody></table>')
     if spns:
         out.append(f'<h3>Kerberos Service Tickets / SPNs Accessed (4769 · {len(spns)})</h3>')
-        out.append('<table class="pdf-tbl"><thead><tr><th>SPN / Service</th><th>Account</th><th>Count</th><th>RC4</th><th>AES</th><th>Source IPs</th></tr></thead><tbody>')
+        out.append('<table class="pdf-tbl"><thead><tr><th>SPN / Service</th><th>Account</th><th>Window (UTC)</th><th>Count</th><th>RC4</th><th>AES</th><th>Source IPs</th></tr></thead><tbody>')
         for r in spns:
             out.append(
                 f'<tr><td class="mono">{_e(scrub(r.get("service") or "—"))}</td>'
                 f'<td class="mono">{_e(scrub(r.get("account") or "—"))}</td>'
+                f'<td class="mono small">{_e(_utc_span(r.get("t0"), r.get("t1")))}</td>'
                 f'<td class="mono">{int(r.get("count") or 0):,}</td>'
                 f'<td class="mono">{int(r.get("rc4_count") or 0):,}</td>'
                 f'<td class="mono">{int(r.get("aes_count") or 0):,}</td>'
@@ -1970,25 +2062,27 @@ def _sec_kerberos_auth(snap, scrub):
         out.append('</tbody></table>')
     if exps:
         out.append(f'<h3>Explicit Credential Destinations (Event 4648 · {len(exps)})</h3>')
-        out.append('<table class="pdf-tbl"><thead><tr><th>Target Server</th><th>Process</th><th>Subject → Target</th><th>Count</th></tr></thead><tbody>')
+        out.append('<table class="pdf-tbl"><thead><tr><th>Target Server</th><th>Process</th><th>Subject → Target</th><th>Window (UTC)</th><th>Count</th></tr></thead><tbody>')
         for r in exps:
             who = _e(scrub(r.get("subject_account") or "—")) + " → " + _e(scrub(r.get("target_account") or "—"))
             out.append(
                 f'<tr><td class="mono">{_e(scrub(r.get("target_server") or "—"))}</td>'
                 f'<td class="mono">{_e(scrub(r.get("process") or "—"))}</td>'
                 f'<td class="mono">{who}</td>'
+                f'<td class="mono small">{_e(_utc_span(r.get("t0"), r.get("t1")))}</td>'
                 f'<td class="mono">{int(r.get("count") or 0):,}</td></tr>'
             )
         out.append('</tbody></table>')
     if fails:
         out.append(f'<h3>Decoded Kerberos Failures (4771 / 4768 / 4769 · {len(fails)})</h3>')
-        out.append('<table class="pdf-tbl"><thead><tr><th>Event</th><th>Status &amp; Meaning</th><th>Account</th><th>Source IPs</th><th>Count</th></tr></thead><tbody>')
+        out.append('<table class="pdf-tbl"><thead><tr><th>Event</th><th>Status &amp; Meaning</th><th>Account</th><th>Window (UTC)</th><th>Source IPs</th><th>Count</th></tr></thead><tbody>')
         for r in fails:
             st_lbl = _e(str(r.get("status_code") or "")) + " · " + _e(str(r.get("status_name") or "")) + "<br>" + _e(str(r.get("meaning") or ""))
             out.append(
                 f'<tr><td class="mono">{_e(str(r.get("event_id") or "—"))}</td>'
                 f'<td class="mono">{st_lbl}</td>'
                 f'<td class="mono">{_e(scrub(r.get("account") or "—"))}</td>'
+                f'<td class="mono small">{_e(_utc_span(r.get("t0"), r.get("t1")))}</td>'
                 f'<td class="mono">{_e(scrub(", ".join(r.get("src_ips") or []) or "—"))}</td>'
                 f'<td class="mono">{int(r.get("count") or 0):,}</td></tr>'
             )
