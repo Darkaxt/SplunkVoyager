@@ -118,6 +118,26 @@ class RecreateExtendedSearchTests(unittest.TestCase):
             self.assertTrue(st["all_done"])
             self.assertEqual((st["bounds"], st["count"]), ([T_NOV01, T_DEC15], 12))
 
+    def test_a_slice_whose_definition_is_lost_leaves_the_whole_search_as_it_is(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ed = Path(tmp) / "entities"
+            fake = _FakeSplunk(_events())
+            _extended(ed, fake)
+            case = pg.case_load(ed)
+            nov = case["seeds"][0]["extra_groups"][0]["group"]
+            case["groups"][nov].pop("search")
+            pg.case_save(ed, case)
+            before = (_ent(ed), sorted(p.name for p in (Path(ed) / "groups").iterdir()))
+            fake.calls.clear()
+            with mock.patch.object(pg, "run_export", side_effect=fake):
+                pg.cmd_recreate(_exec_args(ed, iocs=[IP]))
+            self.assertEqual(fake.calls, [])
+            after = pg.case_load(ed)
+            self.assertNotIn("recreate", after)
+            self.assertIn(IP, after["recreate_skipped"])
+            self.assertEqual((_ent(ed), sorted(p.name for p in (Path(ed) / "groups").iterdir())), before)
+            self.assertEqual(after["seeds"][0]["extra_groups"], case["seeds"][0]["extra_groups"])
+
 
 if __name__ == "__main__":
     unittest.main()

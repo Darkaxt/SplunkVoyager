@@ -870,25 +870,35 @@ def _add_backfill_group(cdir, case, team, orig_def, gap_lo, gap_hi, *, earliest_
 
 
 def _recreate_slices(case, team, d):
-    """(definition of the original search, [earlier slices]) of a search extended backwards: each slice is made
-    again over its own bounds with its own per-source limits, never as one wider search (a source within the
-    limit in each slice may be over it across both)."""
+    """(definition of the original search, [earlier slices], None) of a search extended backwards: each slice is
+    made again over its own bounds with its own per-source limits, never as one wider search (a source within the
+    limit in each slice may be over it across both). (None, None, what is missing) when the original bounds or any
+    slice's definition was not kept: then nothing of the search may be discarded."""
     groups = case.get("groups") or {}
     sd = team[0]
+    extra = sd.get("extra_groups") or []
+    if not extra:
+        return dict(d), [], None
+
+    def bounded(o):
+        return isinstance(o, dict) and o.get("earliest") is not None and o.get("latest") is not None
+
     g = groups.get(sd.get("group") or "") or {}
-    if g.get("search"):
+    if bounded(g.get("search")):
         base = dict(g["search"])
-    else:
+    elif sd.get("base_earliest") is not None:
         base = dict(d)
-        if sd.get("base_earliest") is not None:
-            base["earliest"] = int(sd["base_earliest"])
+        base["earliest"] = int(sd["base_earliest"])
+    else:
+        return None, None, "the bounds of its original search (before it was extended)"
     slices = []
-    for eg in sd.get("extra_groups") or ():
-        gs = (groups.get(eg.get("group") or "") or {}).get("search")
-        if isinstance(eg, dict) and gs:
-            slices.append({"search": dict(gs), "earliest_label": eg.get("earliest_label")})
+    for eg in extra:
+        gs = (groups.get((eg or {}).get("group") or "") or {}).get("search") if isinstance(eg, dict) else None
+        if not bounded(gs):
+            return None, None, "the settings of an earlier interval it was extended over"
+        slices.append({"search": dict(gs), "earliest_label": eg.get("earliest_label")})
     slices.sort(key=lambda x: -int(x["search"]["latest"]))                 # closest to the original first
-    return base, slices
+    return base, slices, None
 
 
 def _recreate_plan(cdir, case, defs):
@@ -903,7 +913,7 @@ def _recreate_plan(cdir, case, defs):
         if sd in sel:
             continue
         team = search_team(case, sd)
-        base, extra = _recreate_slices(case, team, d)
+        base, extra, _ = _recreate_slices(case, team, d)
         drops.append(f"groups/{sd['group']}" if sd.get("group") else f"seeds/{sd['slug']}")
         groups.pop(sd.get("group") or "", None)
         for eg in sd.get("extra_groups") or ():
@@ -1011,6 +1021,8 @@ def cmd_recreate(args):
         missing = next((m for d, m in found if d is None), None)
         if missing is None and len({json.dumps(d, sort_keys=True) for d, _ in found}) > 1:
             missing = "settings its values agree on (their records disagree)"
+        if missing is None:
+            missing = _recreate_slices(case, team, found[0][0])[2]       # every slice must be reproducible
         if missing is not None:
             for s in team:
                 skipped[s["value"]] = missing
