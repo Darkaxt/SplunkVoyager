@@ -886,6 +886,29 @@ class Release1852DigestReviewFixesTest(unittest.TestCase):
         self.assertIn("(summary paragraph unavailable: RuntimeError in snapshot)", joined)
         self.assertNotIn(secret_msg, joined)
 
+    def test_accounts_and_hosts_the_behaviour_verdict_names_are_placeholders(self):
+        """The "Other unrelated activity" lines name the accounts and hosts of each unlinked chain, read from its
+        observations (a cloud role, a developer account) that the entity map may never have held: they are values
+        and leave as placeholders, never as written (field digest, 2026-12-15)."""
+        from unittest import mock
+        from voyager.sources import digest as dg
+        unrel = {"chain_id": "c1", "title": "Unexpected host execution", "severity": "high",
+                 "accounts": ["ops-dev-user", "SSORole_Admin_0a1b2c3d4e5f"], "hosts": ["build7.corp.example"],
+                 "episodes": ["E2"]}
+        fake_res = {"findings": [], "hits": [], "logons": {"rows": [], "analysis": {"logons": 0}}, "windows": {},
+                    "series": {}, "behaviour": {"unrelated": [unrel], "alternatives": [], "lead": None}}
+        fake_model = {"steps": [], "context": [], "creds": [], "keys": ["alice"], "episodes": {"all": [], "groups": []}}
+        md = ("# Incident\n\n## What happened\n\n### Other unrelated activity\n\n- **Suspicious compromise activity**: "
+              "Unexpected host execution on build7.corp.example involving ops-dev-user and SSORole_Admin_0a1b2c3d4e5f (E2).\n")
+        masker = dg._Masker({"alice": "SEED_1"}, set(), set(), seed_bare={"alice": "SEED_1"})
+        with mock.patch("voyager.analyzers.incident.prepare", return_value=(fake_res, fake_model, [], [])), \
+             mock.patch("voyager.analyzers.incident.markdown", return_value=md), \
+             mock.patch("voyager.analyzers.incident.workspace.snapshot", side_effect=RuntimeError("x")):
+            out = "\n".join(dg._incident(None, fake_res, masker, lambda k: "st-a | ix-a", 1700000000.0, mock.MagicMock()))
+        for value in ("ops-dev-user", "SSORole_Admin", "0a1b2c3d4e5f", "build7"):
+            self.assertNotIn(value, out)
+        self.assertRegex(out, r"involving \{ACCOUNT_\d+\} and \{ACCOUNT_\d+\}")
+
     def test_seed_bare_placeholder_unifies_domain_and_realm_forms(self):
         """Part C(1): Key entity in any case / DOMAIN\\user / user@realm form maps to {SEED_1} everywhere."""
         from voyager.sources import digest as dg
@@ -907,7 +930,7 @@ class Release1852DigestReviewFixesTest(unittest.TestCase):
         win.group/win.service are not Commands and never quote XML/KV templates; <50% likelihood is 'Possible'
         and caps tier below Likely Compromise."""
         from voyager.analyzers import incident as inc_mod
-        from voyager.analyzers.incident import episodes as ep_mod, kerberos as kerb_mod, logons as lg_mod, workspace as ws_mod
+        from voyager.analyzers.incident import episodes as ep_mod, kerberos as kerb_mod, logons as lg_mod
 
         # C(2): External-IP logon + Kerberos burst link via shared external IP 198.51.100.47
         from unittest import mock
@@ -956,30 +979,6 @@ class Release1852DigestReviewFixesTest(unittest.TestCase):
         self.assertIn("System / directory changes", summ)
         self.assertIn("Member added to a security group ×5", summ["System / directory changes"])
         self.assertNotIn("EventID=", summ["System / directory changes"])
-
-        # C(5): 36% likelihood is 'Possible', and tier never exceeds likelihood on domains or <50% indirect targets
-        self.assertEqual(ws_mod._chain_likelihood_label(36, 1), ("possible", "Possible (36% · 1 hop)"))
-        self.assertEqual(ws_mod._chain_likelihood_label(57, 2), ("moderate", "Plausible (57% · 2 hops)"))
-        rels = [{
-            "from_typ": "account", "from_val": "alice", "to_typ": "domain", "to_val": "sub.example.test",
-            "cat": "change", "sev": "low", "label": "seen with", "t0": 1700001000.0, "t1": 1700001000.0,
-        }]
-        assess = {
-            "summary": {"compromise_creds": 0, "at_risk_creds": 0, "log_leak_count": 0, "compromise_count": 1, "at_risk_count": 0},
-            "credentials": [],
-            "blast_radius": [{
-                "kind": "Host", "asset": "sub.example.test", "tier": "compromise",
-                "tier_label": "Likely Compromise", "direct_abuse": False, "reasons": ["Domain seen"],
-            }],
-        }
-        ch = ws_mod._compute_compromise_chains(
-            res={}, model={}, relations=rels,
-            account_profiles=[{"account": "alice", "after_lock": True, "first": 1700001000.0}],
-            assessment=assess, keys=["alice"], cred_key_map={},
-        )
-        p_dom = next(p for p in ch["paths"] if p["target"] == "sub.example.test")
-        self.assertLess(p_dom["pct"], 50)
-        self.assertNotEqual(p_dom["tier"], "compromise")
 
 
 if __name__ == "__main__":

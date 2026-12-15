@@ -20,7 +20,7 @@ from voyager import families
 from voyager.sources.anonymise import ValueSet, _checked_names, _found, key_ok
 from voyager.sources.shape import KEEP_CLOSE, KEEP_OPEN, keywords, normalize, pieces, segments, token
 
-VERSION = 36                                      # Release 18.71: Deterministic episode attribution, honest initial-access reporting, and explicit module coverage accounting
+VERSION = 37                                      # Release 18.99: the verdict's accounts and hosts and every pulled source label are masked
 
 # Fixed OS, protocol and report-template words that must never be replaced as a host/entity placeholder.
 _TEMPLATE_WORDS = frozenset({
@@ -310,7 +310,19 @@ def build(ed, pseudonym, inv_ps: str):
                     pulled[k] += p["nev"]
                     seed_pulled[i] += p["nev"]
                 seed_srcs[i].add(k)
-        for idx, st in set(stage1) | set(src_runs):
+        # every run the store holds names its source too (the incident report labels a run "index · sourcetype"
+        # from its node.json or its folder name, also for a pull no seed lists any more)
+        run_srcs = set()
+        for tb in ("pt", "dir_stats", "kind"):
+            if tb in have:
+                for (r,) in con.execute(f"SELECT DISTINCT run FROM {tb}"):
+                    k = _run_source(ed, r)
+                    if k:
+                        run_srcs.add(k)
+        if "anom_run" in have:                         # a pull's events by their own index and sourcetype
+            run_srcs.update((str(i or ""), str(t or "")) for i, t in con.execute("SELECT DISTINCT idx, st FROM anom_run")
+                            if i or t)
+        for idx, st in set(stage1) | set(src_runs) | run_srcs:
             names.update(x for x in (idx, st) if x)
         names |= hosts
         masker = _Masker(seed_of, _Banned(values, names), names, seed_bare=seed_bare)
@@ -404,7 +416,7 @@ def build(ed, pseudonym, inv_ps: str):
                     out.append("~~~")
                 out.append("")
         if res and res.get("findings"):
-            out += _incident(ed, res, masker, src_name, base, con)
+            out += _incident(ed, res, masker, src_name, base, con, sources=set(stage1) | set(src_runs) | run_srcs)
         if samples:
             out += ["", "### Samples", "", "The kept sample events of each source as templates: values masked, the "
                     "mapped values and extracted entities as their placeholders, with the family that read each and "
@@ -947,7 +959,56 @@ def _mask_cmd_payloads(line, masker=None):
     return out_line
 
 
-def _incident(ed, res, masker, src_name, base, con):
+def _run_source(ed, run):
+    """(index, sourcetype) of a pull folder, read as the incident report labels it."""
+    run = str(run or "")
+    if not run:
+        return None
+    try:
+        nd = json.loads((Path(ed) / run / "node.json").read_text(encoding="utf-8"))
+        k = (str(nd.get("index") or "").strip(), str(nd.get("sourcetype") or "").strip())
+        if k[0] or k[1]:
+            return k
+    except (OSError, ValueError):
+        pass
+    leaf = run.rsplit("/", 1)[-1]
+    if "__" in leaf:
+        a, _, b = leaf.partition("__")
+        return (a, b)
+    return None
+
+
+_BEH_KEYS = {"accounts": "account", "accts_disp": "account", "hosts": "host", "hosts_disp": "host"}
+
+
+def _behaviour_entities(*trees):
+    """(type, value) of every account and host the behaviour verdict holds: its chains' named lists and its
+    observations' subjects and targets, wherever they sit in it."""
+    out, stack, seen = set(), [t for t in trees if t], set()
+    while stack:
+        node = stack.pop()
+        if id(node) in seen:
+            continue
+        seen.add(id(node))
+        if isinstance(node, dict):
+            for k, v in node.items():
+                if k in _BEH_KEYS and isinstance(v, (list, tuple, set)):
+                    out.update((_BEH_KEYS[k], str(x).strip()) for x in v if isinstance(x, str) and x.strip())
+                elif isinstance(v, (dict, list, tuple)):
+                    stack.append(v)
+            for tk, vk in (("subject_typ", "subject_val"), ("target_typ", "target_val")):
+                t = str(node.get(tk) or "").lower()
+                v = str(node.get(vk) or "").strip()
+                if v and t in ("account", "user"):
+                    out.add(("account", v))
+                elif v and t in ("host", "domain", "site"):
+                    out.add(("host", v))
+        elif isinstance(node, (list, tuple)):
+            stack.extend(x for x in node if isinstance(x, (dict, list, tuple)))
+    return out
+
+
+def _incident(ed, res, masker, src_name, base, con, sources=()):
     """Release 11.3 (owner: feed the generated report back, sanitised, to judge how it reads): the incident report
     as the app writes it, its sources as pseudonyms, the entity map's values, its hosts and anything else that
     looks like a value as the digest's typed placeholders, its times as offsets. Payloads stay as they read; the
@@ -991,6 +1052,9 @@ def _incident(ed, res, masker, src_name, base, con):
     for lab in res.get("series") or {}:
         idx, _, st = lab.partition(" · ")
         labels.setdefault(lab, src_name((idx, st)).replace(" | ", " (") + ")")
+    for idx, st in sources:                              # every pulled source, wherever a line names it by label
+        if idx and st:
+            labels.setdefault(f"{idx} · {st}", src_name((idx, st)).replace(" | ", " (") + ")")
     hosts = {h for s in model["steps"] for h in s["hosts"]} | ws_hosts
     # Release 12: the logons' hosts and accounts, and every value an anomalous window names, as placeholders too
     hosts |= {r[1] for r in res["logons"]["rows"] if r[1]} | set(res["logons"].get("src_hosts") or ())
@@ -1037,6 +1101,14 @@ def _incident(ed, res, masker, src_name, base, con):
                 accounts.add(low)
             else:
                 extra.setdefault(low, typ)
+
+    # The verdict's chains name the accounts and hosts of their observations, which the entity map may never have
+    # held (a cloud role, a developer account): every one of them is a value (field digest, 2026-12-15)
+    for typ_b, val_b in _behaviour_entities(res.get("behaviour"), (snap or {}).get("behaviour")):
+        if typ_b == "account":
+            accounts.add(val_b.lower())
+        elif val_b.lower() not in common:
+            hosts.add(val_b)
 
     def offset(m):
         t = datetime.strptime(m.group(1)[:16], "%Y-%m-%d %H:%M").replace(tzinfo=timezone.utc).timestamp()
