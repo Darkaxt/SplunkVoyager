@@ -202,6 +202,8 @@ _HOST_COMPROMISE_RULES = frozenset({
 }) | _HOST_PROCESS_RULES
 _PROCESS_CATS = frozenset({"process", "proc_create", "process_creation", "auditd_execve"})
 _NEGATIVE_OUTCOMES = frozenset({"fail", "failure", "failed", "denied", "blocked", "error", "locked"})
+_LOGON_ANALYSER_RULES = frozenset({"auth.valid", "auth.guessing", "auth.external_ip"})
+
 _COMPROMISE_KINDS = frozenset({
     "compromise", "compromise_logon", "execution", "exploit", "access", "cred_access", "cred_exposed",
 })
@@ -3049,17 +3051,24 @@ def extract_production_evidence(
         elif cat in ("exfil", "ids_cmd"):
             obs_k, obs_out = "execution", OUTCOME_EFFECT
         elif cat == "detection" and sev == "high":
-            is_logon_det = (
-                src_r.lower().startswith("logons ·")
-                or "logon" in lbl_l
-                or "password guessing" in lbl_l
+            # Provenance ONLY (never title words): only detections emitted by the logons analyser
+            # (rule in _LOGON_ANALYSER_RULES, or synthetic 'logons · <st>' source when rule is absent)
+            # are deferred to auth_block / classified as logon observations.
+            rel_rules = {str(x).strip().lower() for x in (r.get("rules") or ()) if str(x or "").strip()}
+            if r.get("rule"):
+                rel_rules.add(str(r["rule"]).strip().lower())
+            rel_sources = [str(x or "").strip() for x in (r.get("sources") or ())]
+            if src_r:
+                rel_sources.append(src_r)
+            is_logon_det = bool(
+                (rel_rules and rel_rules.issubset(_LOGON_ANALYSER_RULES))
+                or (not rel_rules and any(s.lower().startswith("logons ·") for s in rel_sources))
             )
             if is_logon_det:
                 if has_auth_block:
                     obs_k, obs_out = "context", OUTCOME_INFO
                 else:
-                    is_comp_l = ("after lockout" in lbl_l or "after a lockout" in lbl_l)
-                    obs_k = "compromise_logon" if is_comp_l else "logon"
+                    obs_k = "compromise_logon" if (rel_rules & {"auth.valid", "auth.external_ip"}) else "logon"
                     obs_out = OUTCOME_EFFECT
             else:
                 obs_k, obs_out = "execution", OUTCOME_EFFECT

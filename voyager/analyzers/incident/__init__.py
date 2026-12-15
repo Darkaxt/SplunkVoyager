@@ -87,7 +87,7 @@ _UNVERIFIED_BURST_RULES = frozenset({
 })
 # the report's format: raised when a release changes what the report says, so opening an investigation writes its
 # report again once (L6); not the app version, so an unrelated update rewrites nothing
-REPORT_VERSION = 62                       # Release 18.91: unified PrincipalResolver lockout/unlock decision across Stage C, auth/report.analyse, logons.after_failures, and workspace
+REPORT_VERSION = 63                       # Release 18.92: provenance-only logon detection check in Stage C (never title wording)
 SEV_ORDER = {"high": 0, "medium": 1, "low": 2}
 
 _KEY = re.compile(r"(-----BEGIN [A-Z ]*PRIVATE KEY-{0,5})(.*?)(-----END [A-Z ]*PRIVATE KEY-----|$)", re.S)

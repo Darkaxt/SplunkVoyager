@@ -1208,6 +1208,87 @@ class StageDBehaviourAndHypothesesTests(unittest.TestCase):
         )
         self.assertFalse(wb._report_is_valid_current(inv_v61, incident.REPORT_VERSION))
 
+    def test_17_1892_logon_detection_provenance_only_never_title_wording(self):
+        """18.92 (REPORT_VERSION 63): temporal.extract_production_evidence decides whether a high
+        detection relation came from the logons analyser by PROVENANCE ONLY (rule in logon analyser
+        rules or synthetic 'logons · <st>' source), NEVER by title words.
+          - auth_block present + high detection from non-logon source whose title contains 'logon':
+            MUST stay an execution effect and appear in compromise evidence.
+          - Stored v62 report rejected at REPORT_VERSION >= 63."""
+        from voyager import mapper_store
+        from voyager.analyzers import anomalies as anom_mod, incident
+        from voyager.analyzers.anomalies import detect as anom_detect
+        from voyager.analyzers.auth import store as auth_store
+        from voyager.analyzers.incident import temporal, workspace
+        from app.services import workbench as wb
+
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        inv = Path(tmp) / "prov_only"
+        ed = inv / "entities"
+        ed.mkdir(parents=True)
+        (inv / "investigation.json").write_text('{"slug":"prov","name":"Prov Only"}', encoding="utf-8")
+        (ed / "case.json").write_text('{"seeds":[{"value":"198.51.100.77"}]}', encoding="utf-8")
+
+        t0 = 1700180000.0
+        auth_rows = [
+            (t0 - 60.0, "p17_auth", {
+                "t": t0 - 60.0, "sourcetype": "XmlWinEventLog:Security", "host": "srv01.example",
+                "target_host": "srv01.example", "kind": "logon", "account": "CORP\\user_z",
+                "target": "CORP", "code": "4624 0x0", "result": "success", "meaning": "logon type 3",
+                "ip": "198.51.100.77", "src_ip": "198.51.100.77", "src_host": "", "os_user": "",
+                "via": "NTLM", "logon_id": "0xe01", "raw": "",
+            }),
+        ]
+        blob = zlib.compress("\n".join(json.dumps([t, k, e]) for t, k, e in auth_rows).encode("utf-8"))
+        dbp = ed / "mapper.db"
+        con = sqlite3.connect(dbp)
+        con.executescript(mapper_store.SCHEMA)
+        auth_store.create(con)
+        con.executescript(anom_mod.SCHEMA)
+        with con:
+            con.execute("INSERT INTO auth_block (run, tmin, tmax, n, data) VALUES (?, ?, ?, ?, ?)",
+                        ("seeds/01_p/raw/win__sec", t0 - 60.0, t0 - 60.0, 1, blob))
+            con.execute("INSERT INTO pt VALUES (?, '', 1, ?, ?)", ("seeds/01_p/raw/win__sec", t0 - 60.0, t0))
+        con.close()
+
+        # Non-logon host-source high detection whose title contains the word 'logon'
+        res0 = anom_detect.analyse(ed)
+        res0["findings"] = list(res0.get("findings") or []) + [{
+            "id": "h1", "cat": "alert", "sev": "high", "rule": "host.logon_script",
+            "title": "Suspicious logon script execution",
+            "criterion": "high-severity host alert on a logon script",
+            "idx": "hostsec", "st": "sysmon", "source": "hostsec · sysmon",
+            "value": "198.51.100.77", "t0": t0, "t1": t0, "count": 1,
+            "detail": "logon script executed on srv01.example",
+            "hits": [], "accounts": [], "addresses": ["198.51.100.77"],
+            "hosts": ["srv01.example"], "related": [], "detections": [],
+            "raw_events": [(t0, "srv01.example", "script=netlogon.bat src=198.51.100.77")],
+        }]
+
+        res, model, _, _ = incident.prepare(ed, res0)
+        workspace.save(ed, res, model, title="Provenance Only Case")
+        ev = temporal.read_evidence_ro(dbp)
+        snap = workspace.read(ed)
+
+        exec_obs = [o for o in ev["observations"] if o["kind"] == "execution" and o["outcome"] == temporal.OUTCOME_EFFECT]
+        self.assertTrue(
+            exec_obs,
+            f"non-logon high detection with 'logon' in title MUST stay an execution effect when auth_block exists: {ev['observations']}",
+        )
+        beh = snap.get("behaviour") or {}
+        self.assertEqual(beh.get("verdict"), "lead", f"expected compromise lead, got {beh}")
+        self.assertEqual((beh.get("lead") or {}).get("kind"), "compromise", f"expected compromise lead: {beh}")
+        self.assertGreaterEqual((beh.get("lead") or {}).get("observed_effects", 0), 1)
+
+        # REPORT_VERSION >= 63 rejects stored v62 report
+        self.assertGreaterEqual(incident.REPORT_VERSION, 63)
+        (ed / "incident_report.html").write_text(
+            '<!doctype html><meta name="voyager-report" content="62"><title>Old</title>' + (" " * 600) + "</html>",
+            encoding="utf-8",
+        )
+        self.assertFalse(wb._report_is_valid_current(inv, incident.REPORT_VERSION))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -3543,7 +3543,7 @@ def _build_relations(out_eps, raw_creds, cred_key_map, logon_rows, http_analysis
         return t
 
     def add_rel(ft, fv, tt, tv, label, cat, sev="low", *, hard=False, relevant=True,
-                ep_id=None, ep_ids=None, source=None, sources=None, count=1, t0=None, t1=None, summary=""):
+                ep_id=None, ep_ids=None, source=None, sources=None, rules=None, count=1, t0=None, t1=None, summary=""):
         fv, tv = str(fv or "").strip(), str(tv or "").strip()
         if not fv or not tv or fv.lower() == tv.lower():
             return
@@ -3583,7 +3583,7 @@ def _build_relations(out_eps, raw_creds, cred_key_map, logon_rows, http_analysis
             r = by_key[k] = {
                 "from_typ": ft, "from_val": fv, "to_typ": tt, "to_val": tv,
                 "label": short_lbl, "cat": cat, "sev": sev, "hard": bool(hard),
-                "relevant": bool(relevant), "episodes": [], "sources": [],
+                "relevant": bool(relevant), "episodes": [], "sources": [], "rules": [],
                 "count": 0, "t0": None, "t1": None, "summary": str(summary or ""),
             }
         else:
@@ -3602,6 +3602,10 @@ def _build_relations(out_eps, raw_creds, cred_key_map, logon_rows, http_analysis
         for src_name in ([source] if source else []) + list(sources or []):
             if src_name and src_name not in r["sources"]:
                 r["sources"].append(src_name)
+        for rl in (rules or ()):
+            rl_s = str(rl or "").strip().lower()
+            if rl_s and rl_s not in r["rules"]:
+                r["rules"].append(rl_s)
         if t0 is not None:
             r["t0"] = t0 if r["t0"] is None else min(r["t0"], t0)
         end_t = t1 if t1 is not None else t0
@@ -3698,6 +3702,7 @@ def _build_relations(out_eps, raw_creds, cred_key_map, logon_rows, http_analysis
         sev = ep.get("sev") or "low"
         # Concise link label (prefer detection title over long headline)
         dets = ep.get("detections") or []
+        ep_rules = [str(d.get("rule") or "").strip().lower() for d in (ep.get("det_items") or ()) if d.get("rule")]
         short_lbl = dets[0] if dets else (ep.get("headline") or ep.get("what") or "Activity")
         if len(dets) > 1:
             short_lbl = f"{dets[0]} (+{len(dets) - 1})"
@@ -3716,7 +3721,7 @@ def _build_relations(out_eps, raw_creds, cred_key_map, logon_rows, http_analysis
                 if pair not in seen_pairs:
                     seen_pairs.add(pair)
                     add_rel("account", subj, "account", tgt, short_lbl, "detection", sev,
-                            relevant=is_rel, ep_id=eid, source=src, count=1, t0=ev[0] or ep["t"], t1=ep["t1"],
+                            relevant=is_rel, ep_id=eid, source=src, rules=ep_rules, count=1, t0=ev[0] or ep["t"], t1=ep["t1"],
                             summary=ev[3] if len(ev) > 3 else ep["summary"])
                     emitted += 1
             if sip and ev_host and sip.lower() != ev_host.lower():
@@ -3724,7 +3729,7 @@ def _build_relations(out_eps, raw_creds, cred_key_map, logon_rows, http_analysis
                 if pair not in seen_pairs:
                     seen_pairs.add(pair)
                     add_rel("ip", sip, "host", ev_host, short_lbl, "detection", sev,
-                            relevant=is_rel, ep_id=eid, source=src, count=1, t0=ev[0] or ep["t"], t1=ep["t1"],
+                            relevant=is_rel, ep_id=eid, source=src, rules=ep_rules, count=1, t0=ev[0] or ep["t"], t1=ep["t1"],
                             summary=ev[3] if len(ev) > 3 else ep["summary"])
                     emitted += 1
             elif (tgt or subj) and ev_host:
@@ -3733,7 +3738,7 @@ def _build_relations(out_eps, raw_creds, cred_key_map, logon_rows, http_analysis
                 if pair not in seen_pairs:
                     seen_pairs.add(pair)
                     add_rel("account", acct, "host", ev_host, short_lbl, "detection", sev,
-                            relevant=is_rel, ep_id=eid, source=src, count=1, t0=ev[0] or ep["t"], t1=ep["t1"],
+                            relevant=is_rel, ep_id=eid, source=src, rules=ep_rules, count=1, t0=ev[0] or ep["t"], t1=ep["t1"],
                             summary=ev[3] if len(ev) > 3 else ep["summary"])
                     emitted += 1
 
@@ -3761,7 +3766,7 @@ def _build_relations(out_eps, raw_creds, cred_key_map, logon_rows, http_analysis
                     if k.lower() != h.lower():
                         add_rel(infer_type(k), k, "host", h, short_lbl,
                                 ep_cat, sev,
-                                relevant=is_rel, ep_id=eid, source=src, count=ep.get("count", 1),
+                                relevant=is_rel, ep_id=eid, source=src, rules=ep_rules, count=ep.get("count", 1),
                                 t0=ep["t"], t1=ep["t1"], summary=ep.get("summary") or "")
                         emitted += 1
 
@@ -3771,7 +3776,7 @@ def _build_relations(out_eps, raw_creds, cred_key_map, logon_rows, http_analysis
                     if k.lower() != ent["value"].lower():
                         add_rel(infer_type(k), k, ent["typ"], ent["value"], short_lbl,
                                 ep_cat, sev,
-                                relevant=is_rel, ep_id=eid, source=src, count=ep.get("count", 1),
+                                relevant=is_rel, ep_id=eid, source=src, rules=ep_rules, count=ep.get("count", 1),
                                 t0=ep["t"], t1=ep["t1"], summary=ep.get("summary") or "")
                         emitted += 1
 
@@ -3787,7 +3792,7 @@ def _build_relations(out_eps, raw_creds, cred_key_map, logon_rows, http_analysis
             if actor_v:
                 add_rel(actor_t, actor_v, "source", src, short_lbl,
                         ep_cat, sev,
-                        relevant=is_rel, ep_id=eid, source=src, count=ep.get("count", 1),
+                        relevant=is_rel, ep_id=eid, source=src, rules=ep_rules, count=ep.get("count", 1),
                         t0=ep["t"], t1=ep["t1"], summary=ep.get("summary") or "")
 
     # 4. Structured Logons (Account -> Host when notable)
