@@ -87,7 +87,7 @@ _UNVERIFIED_BURST_RULES = frozenset({
 })
 # the report's format: raised when a release changes what the report says, so opening an investigation writes its
 # report again once (L6); not the app version, so an unrelated update rewrites nothing
-REPORT_VERSION = 66                       # Release 18.95: Stage D single canonical address pair per event (no cross-product/domain), per-tag dir_stats & early-stop/error coverage
+REPORT_VERSION = 67                       # Release 18.96: Stage D shares Stage C hop_status eligibility for chains, temporal hub guard, and strict post-reset corroboration
 SEV_ORDER = {"high": 0, "medium": 1, "low": 2}
 
 _KEY = re.compile(r"(-----BEGIN [A-Z ]*PRIVATE KEY-{0,5})(.*?)(-----END [A-Z ]*PRIVATE KEY-----|$)", re.S)

@@ -1104,7 +1104,22 @@ def _check_revocation_at(
             return "revoked"
 
     # 3. Structured revocation / reactivation observations for the SAME canonical principal
-    if not rev_ctx or u_t0 is None or str(u.get("kind") or "").strip().lower() != "cred_exposed" or not u_accts:
+    if not rev_ctx or u_t0 is None or not u_accts:
+        return ""
+    u_kind_l = str(u.get("kind") or "").strip().lower()
+    if u_kind_l != "cred_exposed":
+        # Non-cred_exposed observations (e.g. pre-reset logon / logon_source / execution) MUST NOT
+        # causally bridge across a password reset or account deletion for a shared canonical principal!
+        shared_accts = u_accts & v_accts
+        if not shared_accts:
+            return ""
+        for acct in shared_accts:
+            for t_del in rev_ctx["acct_deletes"].get(acct, ()):
+                if t_del >= u_t0 and (v_t0 - v_skew) > (t_del + u_skew):
+                    return "revoked"
+            for t_res in rev_ctx["pw_resets"].get(acct, ()):
+                if t_res >= u_t0 and (v_t0 - v_skew) > (t_res + u_skew):
+                    return "revoked"
         return ""
 
     for acct in u_accts:
@@ -1267,28 +1282,27 @@ def _link_scope(lk: dict, alias_map: dict[tuple[str, str], str]) -> tuple[str, s
     return sk, sh
 
 
-def build_temporal_model(
-    anchor_id: str,
+def _first_obs_t(o: dict) -> float | None:
+    """Earliest known occurrence timestamp for `o`, or None when time is unknown."""
+    if str(o.get("time_kind") or "point").lower() == "unknown":
+        return None
+    occs = _obs_occurrences(o)
+    if not occs:
+        return None
+    return float(occs[0][0])
+
+
+def build_hop_context(
     observations: list[dict],
-    links: list[dict] | None = None,
-    aliases: list[tuple] | None = None,
     *,
+    aliases: list[tuple] | None = None,
     shared_infra: set[str] | tuple[str, ...] | list[str] = (),
     compromised_hosts: dict[str, float] | None = None,
-    max_expansions: int | None = None,
     witness_resolver=None,
-    unlocked_post_lockout: list[dict] | None = None,
+    hub_before_fn=None,
 ) -> dict:
-    """Build dual-projection temporal evidence model (canvas + strictly directed causal inference).
-
-    Shared-infrastructure rule (NO degree threshold):
-      - Any host/proxy switching from account A to a different account B requires a compromise or
-        credential-access observation on that host strictly before B's exposure/use (unless same
-        canonical account or same non-empty session_id).
-    Scoped `precedes` rule:
-      - `precedes` links are traversed ONLY when explicitly scoped (`session`, `credential`, or
-        compromised `host`); unscoped co-occurrence is treated as `context` (canvas only).
-    """
+    """Build the single shared eligibility context used by BOTH Stage C's path search and Stage D's
+    chain grouping (`hop_status`)."""
     alias_rows: list[tuple[str, str, str, str, str]] = []
     alias_map: dict[tuple[str, str], str] = {}
     for row in (aliases or ()):
@@ -1307,7 +1321,6 @@ def build_temporal_model(
             continue
         obs_by_id[oid] = dict(raw_o, obs_id=oid)
 
-    # Build evidence-backed PrincipalResolver across all observations + explicit aliases
     resolver = PrincipalResolver(explicit_aliases=alias_rows)
     for o in obs_by_id.values():
         h_ctx = _obs_host_context(o)
@@ -1338,8 +1351,7 @@ def build_temporal_model(
         alias_map.setdefault((row[2], row[3]), row[1])
 
     shared_set = {_canon_ent_str(x, alias_map) for x in (shared_infra or ()) if x}
-
-    # Precompute canonical account principals per observation and structured revocation/reactivation index
+    shared_vals = {s.split(":", 1)[-1] if ":" in s else s for s in shared_set}
     accts_by_obs: dict[str, set[str]] = {oid: _obs_accounts(o, alias_map, resolver) for oid, o in obs_by_id.items()}
     rev_ctx = {
         "accts_by_obs": accts_by_obs,
@@ -1381,8 +1393,6 @@ def build_temporal_model(
                     if o1 > o0:
                         lst.append(o1)
 
-    # Derive earliest compromise / credential-access time per host directly from real observations
-    # (merged with any explicitly supplied compromised_hosts map) — ZERO degree threshold!
     comp_host_t: dict[str, float] = {}
     for hk, ht in (compromised_hosts or {}).items():
         if ht is not None:
@@ -1398,60 +1408,159 @@ def build_temporal_model(
                 if h not in comp_host_t or ot < comp_host_t[h]:
                     comp_host_t[h] = ot
 
+    return {
+        "obs_by_id": obs_by_id,
+        "alias_rows": alias_rows,
+        "alias_map": alias_map,
+        "resolver": resolver,
+        "accts_by_obs": accts_by_obs,
+        "rev_ctx": rev_ctx,
+        "shared_set": shared_set,
+        "shared_vals": shared_vals,
+        "comp_host_t": comp_host_t,
+        "witness_resolver": witness_resolver,
+        "hub_before_fn": hub_before_fn,
+    }
+
+
+def hop_gate_ok(
+    u_obs: dict,
+    v_obs: dict,
+    link: dict,
+    ctx: dict,
+    *,
+    u_arr_t: float | None = None,
+    check_hub_time: bool = True,
+) -> tuple[bool, str]:
+    """Single shared structural + principal + session + hub gating decision for one directed hop."""
+    ek = str(link.get("edge_kind") or "").strip().lower()
+    if ek not in INFERENCE_EDGE_KINDS:
+        return False, "gated_out"
+    u_id = str(u_obs.get("obs_id") or "")
+    v_id = str(v_obs.get("obs_id") or "")
+    if not u_id or not v_id or u_id == v_id:
+        return False, "gated_out"
+
+    u_out = str(u_obs.get("outcome") or OUTCOME_INFO).strip().lower()
+    if ek == "enables" and u_out in NON_ENABLING_OUTCOMES:
+        return False, "gated_out"
+
+    alias_map = ctx["alias_map"]
+    accts_by_obs = ctx["accts_by_obs"]
+    u_accts = accts_by_obs.get(u_id) or set()
+    v_accts = accts_by_obs.get(v_id) or set()
+    same_acct = bool(u_accts & v_accts)
+    diff_acct = bool(u_accts and v_accts and not same_acct)
+    u_sess = str(u_obs.get("session_id") or "").strip().lower()
+    v_sess = str(v_obs.get("session_id") or "").strip().lower()
+    same_sess = bool(u_sess and v_sess and u_sess == v_sess)
+    diff_sess = bool(u_sess and v_sess and u_sess != v_sess)
+
+    scope_kind, sh = _link_scope(link, alias_map)
+    if ek == "precedes" and (scope_kind not in VALID_PRECEDES_SCOPES or not sh):
+        return False, "gated_out"
+    if diff_acct and not same_sess and scope_kind == "credential":
+        return False, "gated_out"
+    if diff_sess and not (ek == "enables" and same_acct):
+        return False, "gated_out"
+
+    sh_val = sh.split(":", 1)[-1] if ":" in sh else sh
+    is_shared = bool(sh and (sh in ctx["shared_set"] or sh_val in ctx["shared_vals"]))
+    u_t_ref = float(u_arr_t) if u_arr_t is not None else _first_obs_t(u_obs)
+    if not is_shared and sh_val and ctx.get("hub_before_fn") is not None:
+        if ctx["hub_before_fn"](sh_val, u_t_ref):
+            is_shared = True
+
+    if (is_shared and not (same_acct or same_sess)) or (diff_acct and not same_sess and scope_kind == "host"):
+        t_comp = ctx["comp_host_t"].get(sh_val)
+        if t_comp is None:
+            return False, "gated_out"
+        if check_hub_time:
+            if u_t_ref is None:
+                return False, "ambiguous"
+            if t_comp > u_t_ref:
+                return False, "before"
+
+    return True, ""
+
+
+def hop_status(
+    u_obs: dict,
+    v_obs: dict,
+    link: dict,
+    ctx: dict,
+    *,
+    u_arr_t: float | None = None,
+) -> tuple[str, float | None]:
+    """Single shared hop eligibility decision used by BOTH Stage C's Dijkstra path search and Stage D's
+    chain grouping. Returns `(status, t_next)` where `status` is `"ok"` iff the hop is eligible, else
+    `"gated_out"`, `"ambiguous"`, `"revoked"`, `"before"`, `"incomplete"`, or `"used_after_reset"`."""
+    ok_g, rej_st = hop_gate_ok(u_obs, v_obs, link, ctx, u_arr_t=u_arr_t, check_hub_time=True)
+    if not ok_g:
+        return rej_st, None
+    arr_t = float(u_arr_t) if u_arr_t is not None else _first_obs_t(u_obs)
+    if arr_t is None:
+        return "ambiguous", None
+    return _eval_hop_time(
+        u_obs,
+        arr_t,
+        v_obs,
+        anchor_link=bool(link.get("anchor_entry")),
+        rev_ctx=ctx["rev_ctx"],
+        witness_resolver=ctx["witness_resolver"],
+    )
+
+
+def build_temporal_model(
+    anchor_id: str,
+    observations: list[dict],
+    links: list[dict] | None = None,
+    aliases: list[tuple] | None = None,
+    *,
+    shared_infra: set[str] | tuple[str, ...] | list[str] = (),
+    compromised_hosts: dict[str, float] | None = None,
+    max_expansions: int | None = None,
+    witness_resolver=None,
+    unlocked_post_lockout: list[dict] | None = None,
+) -> dict:
+    """Build dual-projection temporal evidence model (canvas + strictly directed causal inference).
+
+    Shared-infrastructure rule (NO degree threshold):
+      - Any host/proxy switching from account A to a different account B requires a compromise or
+        credential-access observation on that host at or before A's time (unless same canonical
+        account or same non-empty session_id).
+    Scoped `precedes` rule:
+      - `precedes` links are traversed ONLY when explicitly scoped (`session`, `credential`, or
+        compromised `host`); unscoped co-occurrence is treated as `context` (canvas only).
+    """
+    hop_ctx = build_hop_context(
+        observations,
+        aliases=aliases,
+        shared_infra=shared_infra,
+        compromised_hosts=compromised_hosts,
+        witness_resolver=witness_resolver,
+    )
+    obs_by_id = hop_ctx["obs_by_id"]
+    alias_rows = hop_ctx["alias_rows"]
+    alias_map = hop_ctx["alias_map"]
+    accts_by_obs = hop_ctx["accts_by_obs"]
+    rev_ctx = hop_ctx["rev_ctx"]
+
     all_links = [dict(lk) for lk in (links or ()) if lk.get("from_obs") and lk.get("to_obs")]
 
-    # Build gated directed inference adjacency (ONLY enables & scoped precedes; NEVER context/mention/change/reverse)
+    # Build gated directed inference adjacency using shared `hop_gate_ok` (static gate; dynamic hub
+    # timestamp + time/skew/revocation are evaluated per arrival via shared `hop_status` in Dijkstra)
     gated_adj: dict[str, list[dict]] = {oid: [] for oid in obs_by_id}
     for lk in all_links:
-        ek = str(lk.get("edge_kind") or "").strip().lower()
-        if ek not in INFERENCE_EDGE_KINDS:
-            continue
         u_id = str(lk["from_obs"])
         v_id = str(lk["to_obs"])
         u = obs_by_id.get(u_id)
         v = obs_by_id.get(v_id)
         if u is None or v is None or u_id == v_id:
             continue
-
-        # Auditor C(2): transport-only success (e.g. HTTP 2xx) or sent attempt or failed step NEVER enables
-        u_out = str(u.get("outcome") or OUTCOME_INFO).strip().lower()
-        if ek == "enables" and u_out in NON_ENABLING_OUTCOMES:
+        ok_g, _ = hop_gate_ok(u, v, lk, hop_ctx, check_hub_time=False)
+        if not ok_g:
             continue
-
-        u_accts = accts_by_obs.get(u_id) or set()
-        v_accts = accts_by_obs.get(v_id) or set()
-        same_acct = bool(u_accts & v_accts)
-        diff_acct = bool(u_accts and v_accts and not same_acct)
-        u_sess = str(u.get("session_id") or "").strip().lower()
-        v_sess = str(v.get("session_id") or "").strip().lower()
-        same_sess = bool(u_sess and v_sess and u_sess == v_sess)
-        diff_sess = bool(u_sess and v_sess and u_sess != v_sess)
-
-        scope_kind, sh = _link_scope(lk, alias_map)
-        # Finding 6: `precedes` MUST be explicitly scoped by session, credential, or host; unscoped is context!
-        if ek == "precedes" and (scope_kind not in VALID_PRECEDES_SCOPES or not sh):
-            continue
-
-        # Gap 1: credential-scoped edges NEVER bridge two distinct canonical principals (different domains or local hosts)
-        if diff_acct and not same_sess and scope_kind == "credential":
-            continue
-
-        # Finding 5: Shared host/proxy bridging between DIFFERENT accounts requires a compromise or
-        # credential-access observation on that host (NO degree cap!). If the host has NO compromise
-        # observation at all -> unlinked. If the host WAS compromised, keep the edge in gated_adj so
-        # `_eval_hop_time` enforces strict temporal order (yielding "not possible: happened before"
-        # when target's exposure/use preceded the compromise!).
-        if sh and sh in shared_set and not (same_acct or same_sess):
-            host_name = sh.split(":", 1)[-1] if ":" in sh else sh
-            if comp_host_t.get(host_name) is None:
-                continue
-        if diff_acct and not same_sess and scope_kind == "host":
-            host_name = sh.split(":", 1)[-1] if ":" in sh else sh
-            if comp_host_t.get(host_name) is None:
-                continue
-        if diff_sess and not (ek == "enables" and same_acct):
-            continue
-
         gated_adj[u_id].append(lk)
 
     anchor = obs_by_id.get(str(anchor_id))
@@ -1521,10 +1630,9 @@ def build_temporal_model(
                     continue
                 v = obs_by_id[v_id]
                 is_anc_link = bool(lk.get("anchor_entry"))
-                st, nxt_t = _eval_hop_time(
-                    u, arr_t, v, anchor_link=is_anc_link, rev_ctx=rev_ctx,
-                    witness_resolver=witness_resolver,
-                )
+                st, nxt_t = hop_status(u, v, lk, hop_ctx, u_arr_t=arr_t)
+                if st == "gated_out":
+                    continue
                 if st == "used_after_reset":
                     ek = str(lk.get("edge_kind") or "").lower()
                     hop_rec = {
@@ -1757,6 +1865,7 @@ def build_temporal_model(
         "aliases": alias_rows,
         "links": all_links,
         "canvas": {"observations": list(obs_by_id.values()), "links": all_links},
+        "hop_ctx": hop_ctx,
         "inference": {
             "anchor_id": anc_id,
             "hypotheses": hypotheses,
@@ -3241,13 +3350,21 @@ def extract_production_evidence(
         return nt, _canon_val(nt, nd["label"], alias_map)
 
     by_from_entity: dict[tuple[str, str], list[dict]] = {}
+    by_host_target: dict[tuple[str, str], list[dict]] = {}
     for o in observations:
         if o["obs_id"] == anc_obs_id:
             continue
         meta = obs_entity_meta.get(o["obs_id"]) or {}
         fn = meta.get("from_nid")
+        tn = meta.get("to_nid")
         if fn and fn in nodes:
             by_from_entity.setdefault(_node_key(fn), []).append(o)
+        if tn and tn in nodes and tn != fn:
+            tk = _node_key(tn)
+            if tk[0] == "host" and str(o.get("kind") or "").lower() in (
+                "execution", "exploit", "cred_access", "exfil", "compromise_logon",
+            ):
+                by_host_target.setdefault(tk, []).append(o)
 
     seen_link_pairs = set()
 
@@ -3299,7 +3416,15 @@ def extract_production_evidence(
         u_accts = _obs_accounts(u, alias_map, resolver)
         u_sess = str(u.get("session_id") or "").strip().lower()
 
-        for v in by_from_entity.get((mid_typ, mid_val), ()):
+        cand_vs = list(by_from_entity.get((mid_typ, mid_val), ()))
+        if mid_typ == "host":
+            seen_v = {v["obs_id"] for v in cand_vs}
+            for v in by_host_target.get((mid_typ, mid_val), ()):
+                if v["obs_id"] not in seen_v:
+                    cand_vs.append(v)
+                    seen_v.add(v["obs_id"])
+
+        for v in cand_vs:
             v_id = v["obs_id"]
             if v_id == u_id or v.get("kind") in ("revocation", "reactivation"):
                 continue
@@ -3348,6 +3473,46 @@ def extract_production_evidence(
                 else:
                     _emit_link(u_id, v_id, "context", "", f"{mid_typ}:{mid_val}",
                                str(v.get("summary") or "context"), t0=v.get("t0"), t1=v.get("t1"))
+
+    # 8c. Linear O(K log K) same-canonical-account causal progression across effect observations
+    #     (e.g. same principal executing on host A then host B). Gated by `hop_status` (clock skew,
+    #     revocation/reset, unknown time, session scope) — NEVER skips Stage C eligibility rules.
+    for (ek_typ, ek_val), obs_lst in by_from_entity.items():
+        if ek_typ != "account":
+            continue
+        acct_eff = [
+            o for o in obs_lst
+            if str(o.get("kind") or "").lower() in ("execution", "exploit", "compromise_logon", "cred_access", "exfil")
+            and str(o.get("outcome") or "").lower() == OUTCOME_EFFECT
+        ]
+        if len(acct_eff) < 2:
+            continue
+        acct_eff.sort(key=lambda o: (_first_obs_t(o) is None, _first_obs_t(o) or 0.0, o["obs_id"]))
+        n_ae = len(acct_eff)
+        for i in range(n_ae - 1):
+            u = acct_eff[i]
+            tu = _first_obs_t(u)
+            nxt = acct_eff[i + 1]
+            _emit_link(
+                u["obs_id"], nxt["obs_id"], "precedes", "credential", f"account:{ek_val}",
+                str(nxt.get("summary") or "same-account follow-on"), t0=nxt.get("t0"), t1=nxt.get("t1"),
+            )
+            if tu is not None:
+                _us, _ns, sk_n = _pair_clock_skew(u, nxt)
+                tn = _first_obs_t(nxt)
+                if tn is None or (sk_n > 0 and tn <= tu + sk_n):
+                    for j in range(i + 2, n_ae):
+                        v = acct_eff[j]
+                        tv = _first_obs_t(v)
+                        if tv is None:
+                            continue
+                        _u2, _v2, sk_v = _pair_clock_skew(u, v)
+                        if tv > tu + sk_v:
+                            _emit_link(
+                                u["obs_id"], v["obs_id"], "precedes", "credential", f"account:{ek_val}",
+                                str(v.get("summary") or "same-account follow-on"), t0=v.get("t0"), t1=v.get("t1"),
+                            )
+                            break
 
     return {
         "anchor_node": anchor_node,

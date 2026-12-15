@@ -1562,8 +1562,30 @@ def build_behaviour_and_hypotheses(
                 rec["t1"] = ot1
             rec["obs_list"].append(o)
 
-    # Track which cred_exposed observations actually have a CONFIRMED downstream post-exposure effect
-    # (never a hop-0 anchor entry, never a pre-exposure normal logon, never standalone used_after_reset!).
+    # Build the single shared Stage C/D hop eligibility context FIRST so both `confirmed_downstream_from`
+    # and the eligible-hop observation union-find evaluate every link through `temporal.hop_status`.
+    max_cut_all = max(cutoffs) if cutoffs else 0
+
+    def _hub_before(ent_l: str, t_ref: float | None) -> bool:
+        b_c = int(t_ref // 60) * 60 if t_ref is not None else max_cut_all
+        return sum(1 for fb in co_first.get(ent_l, {}).values() if fb < b_c) >= HUB_MIN_PRIOR_NEIGHBOURS
+
+    base_hop_ctx = (ev_model or {}).get("hop_ctx")
+    if isinstance(base_hop_ctx, dict) and "comp_host_t" in base_hop_ctx:
+        hop_ctx = dict(base_hop_ctx)
+        hop_ctx["hub_before_fn"] = _hub_before
+    else:
+        hop_ctx = temporal.build_hop_context(
+            observations,
+            aliases=alias_rows,
+            compromised_hosts=compromised_hosts,
+            witness_resolver=(ev_model or {}).get("witness_resolver"),
+            hub_before_fn=_hub_before,
+        )
+
+    # Track which cred_exposed observations actually have an ELIGIBLE (`hop_status == "ok"`) outbound
+    # `enables` hop to a CONFIRMED downstream post-exposure effect (never a hop-0 anchor entry, never
+    # a pre-exposure normal logon, never a revoked/used_after_reset hop!).
     obs_by_id = {str(o.get("obs_id") or ""): o for o in observations if o.get("obs_id")}
     confirmed_downstream_from: set[str] = set()
     for lk in ((ev_model or {}).get("links") or ()):
@@ -1579,7 +1601,9 @@ def build_behaviour_and_hypotheses(
             continue
         to_k = str(to_rec.get("kind") or "").lower()
         if to_k in ("exploit", "execution", "compromise_logon", "cred_access", "exfil"):
-            confirmed_downstream_from.add(f_o)
+            st_cd, _ = temporal.hop_status(fo_rec, to_rec, lk, hop_ctx)
+            if st_cd == "ok":
+                confirmed_downstream_from.add(f_o)
 
     for o in observations:
         oid = str(o.get("obs_id") or "")
@@ -1617,12 +1641,107 @@ def build_behaviour_and_hypotheses(
         if u_src:
             benign_sources.add(u_src)
 
-    # 4b. Weigh post-reset uses carefully (18.93 Requirement 2):
-    #     A post-reset use is NEVER a compromise effect and NEVER contradicts benign on its own.
-    #     It supports compromise ONLY when corroborated by facts (never wording):
-    #       (i) another effect kind from a different independent source in the same chain (shared account or host), OR
-    #       (ii) the post-reset use comes from a host or source address the account had NOT used before reset_at
-    #            (strictly prior-only from ent_bin/co_bin/dir_bin + observations before reset_at).
+    # 4b. Single shared hop eligibility graph (18.96 Requirement 1):
+    #     Stage D unions two effects ONLY through hops where `temporal.hop_status` returns `"ok"`:
+    #       (i) observations sharing the exact same canonical `origin_id` (one underlying event),
+    #       (ii) Stage C accepted anchor paths (`hypotheses[].hops` for `confirmed`/`plausible`),
+    #            re-evaluated through `temporal.hop_status` with `hub_before_fn`, skipping anchor_entry,
+    #       (iii) non-anchor links in `ev_model["links"]` where `temporal.hop_status` returns `"ok"`.
+    #     NEVER union on mere canvas connectivity (`context`), raw shared host/IP/account without an
+    #     eligible hop, rejected Stage C hops (`ambiguous`/`revoked`/`before`/`incomplete`/
+    #     `used_after_reset`/`gated_out`), future hub compromises (`t_comp > u_t`), or unknown order.
+    obs_parent: dict[str, str] = {}
+
+    def _obs_find(oid_x: str) -> str:
+        if oid_x not in obs_parent:
+            obs_parent[oid_x] = oid_x
+            return oid_x
+        root = oid_x
+        while obs_parent[root] != root:
+            root = obs_parent[root]
+        while obs_parent[oid_x] != root:
+            nxt = obs_parent[oid_x]
+            obs_parent[oid_x] = root
+            oid_x = nxt
+        return root
+
+    def _obs_union(a_id: str, b_id: str):
+        if not a_id or not b_id or a_id == b_id:
+            return
+        ra, rb = _obs_find(a_id), _obs_find(b_id)
+        if ra != rb:
+            obs_parent[rb] = ra
+
+    # (i) Observations belonging to the exact same canonical origin_id
+    for rec in effect_by_origin.values():
+        oids_m = rec["obs_ids"]
+        for oid_i in oids_m[1:]:
+            _obs_union(oids_m[0], oid_i)
+
+    anchor_id_str = str((ev_model or {}).get("anchor_id") or "")
+    links_by_pair: dict[tuple[str, str, str], dict] = {}
+    for lk in ((ev_model or {}).get("links") or ()):
+        u_id = str(lk.get("from_obs") or "")
+        v_id = str(lk.get("to_obs") or "")
+        ek = str(lk.get("edge_kind") or "").lower()
+        if u_id and v_id:
+            links_by_pair[(u_id, v_id, ek)] = lk
+
+    # (ii) Stage C accepted anchor paths (`confirmed` / `plausible`), excluding anchor_entry root edges
+    for hyp in hypotheses.values():
+        if str(hyp.get("status") or "").lower() not in ("confirmed", "plausible"):
+            continue
+        prev_t: float | None = None
+        for h in (hyp.get("hops") or ()):
+            u_id = str(h.get("from_obs") or "")
+            v_id = str(h.get("to_obs") or "")
+            ek = str(h.get("edge_kind") or "").lower()
+            t_hop = float(h["t"]) if h.get("t") is not None else None
+            u_o = obs_by_id.get(u_id)
+            v_o = obs_by_id.get(v_id)
+            if (
+                not u_id or not v_id or u_id.startswith("ANCHOR:")
+                or (u_o is not None and str(u_o.get("kind") or "").lower() == "anchor")
+            ):
+                prev_t = t_hop
+                continue
+            lk_full = links_by_pair.get((u_id, v_id, ek)) or h
+            if lk_full.get("anchor_entry"):
+                prev_t = t_hop
+                continue
+            if u_o is not None and v_o is not None:
+                st_h, t_nx = temporal.hop_status(u_o, v_o, lk_full, hop_ctx, u_arr_t=prev_t)
+                if st_h == "ok":
+                    _obs_union(u_id, v_id)
+                    prev_t = t_nx if t_nx is not None else t_hop
+                else:
+                    prev_t = t_hop
+            else:
+                prev_t = t_hop
+
+    # (iii) Non-anchor links evaluated through the SINGLE shared `temporal.hop_status` decision
+    for lk in ((ev_model or {}).get("links") or ()):
+        if lk.get("anchor_entry"):
+            continue
+        u_id = str(lk.get("from_obs") or "")
+        v_id = str(lk.get("to_obs") or "")
+        if not u_id or not v_id or u_id.startswith("ANCHOR:"):
+            continue
+        u_o = obs_by_id.get(u_id)
+        v_o = obs_by_id.get(v_id)
+        if u_o is None or v_o is None or str(u_o.get("kind") or "").lower() == "anchor":
+            continue
+        st_l, _ = temporal.hop_status(u_o, v_o, lk, hop_ctx)
+        if st_l == "ok":
+            _obs_union(u_id, v_id)
+
+    # 4c. Strict post-reset weighing (18.96 Requirement 2):
+    #     - A novel host or address after a password reset is a SUPPORTING ANOMALY (shown as such),
+    #       NOT proof and NOT an effect.
+    #     - Recovery is eliminated ONLY when an independent, compatible effect (another effect kind
+    #       from a different independent source) is in the SAME eligible-hop chain as the reset use.
+    #     - Otherwise recovery stays credible (verdict benign or unknown with separating fact) and
+    #       the Stage C "used after reset" badge stays intact.
     standalone_post_reset: list[dict] = []
     maintenance_post_reset: list[dict] = []
     corroborated_post_reset: list[dict] = []
@@ -1685,15 +1804,38 @@ def build_behaviour_and_hypotheses(
                     if th_l and has_pre:
                         prior_hosts_pre_reset.add(th_l)
 
-        new_host_after_reset = bool(prior_hosts_pre_reset and pru_hosts_l and any(h not in prior_hosts_pre_reset for h in pru_hosts_l))
-        new_ip_after_reset = bool(prior_ips_pre_reset and post_ips_after_reset and any(ip not in prior_ips_pre_reset for ip in post_ips_after_reset))
+        new_hosts_list = [h for h in pru_hosts if prior_hosts_pre_reset and h.lower() not in prior_hosts_pre_reset]
+        new_ips_list = sorted(ip for ip in post_ips_after_reset if prior_ips_pre_reset and ip not in prior_ips_pre_reset)
+        new_host_after_reset = bool(new_hosts_list)
+        new_ip_after_reset = bool(new_ips_list)
 
-        # Check whether another effect kind from a DIFFERENT independent source links via same account or host
-        has_other_source_effect = any(
-            rec["ind_src"] != pru_src
-            and bool(rec["kinds"] - {"used_after_reset", "cred_exposed"})
-            and (pru_prin in rec["accts_canon"] or bool(pru_hosts_l & rec["hosts_canon"]))
-            for rec in effect_by_origin.values()
+        # Surface novel host/address strictly as a SUPPORTING ANOMALY (never an effect, never proof!)
+        if new_host_after_reset or new_ip_after_reset:
+            novel_parts = list(new_hosts_list) + [ip for ip in new_ips_list if ip not in {h.lower() for h in new_hosts_list}]
+            novel_lbl = ", ".join(novel_parts)
+            beh_fact_records.append({
+                "ep_ref": "",
+                "e_low": pru_acct.lower(),
+                "t_low": "account",
+                "e_val": pru_acct,
+                "kind": "anomaly",
+                "text": (
+                    f"{pru_acct} logged on from a host or address not seen before the password reset "
+                    f"({novel_lbl}) — supporting anomaly only, not proof of compromise"
+                ),
+            })
+
+        # Recovery is eliminated ONLY when an independent, compatible effect from a DIFFERENT
+        # independent source is in the SAME eligible-hop chain as this post-reset logon!
+        l_comp = _obs_find(l_oid) if l_oid else ""
+        has_linked_other_source_effect = bool(
+            l_comp
+            and any(
+                rec["ind_src"] != pru_src
+                and bool(rec["kinds"] - {"used_after_reset", "cred_exposed"})
+                and any(_obs_find(m_oid) == l_comp for m_oid in rec["obs_ids"])
+                for rec in effect_by_origin.values()
+            )
         )
 
         # Check established periodic cadence for this account (from prior ent_bin strictly before used_at)
@@ -1709,10 +1851,11 @@ def build_behaviour_and_hypotheses(
             })
             acct_periodic, _ = _is_periodic_bins(p_bins)
 
-        if has_other_source_effect or new_host_after_reset or new_ip_after_reset:
+        if has_linked_other_source_effect:
             corroborated_post_reset.append(pru)
+            pru_oid = l_oid or f"PRU:{pru_prin}"
             pru_obs = {
-                "obs_id": l_oid or f"PRU:{pru_prin}",
+                "obs_id": pru_oid,
                 "kind": "used_after_reset",
                 "subject_typ": "account",
                 "subject_val": pru_acct,
@@ -1724,8 +1867,10 @@ def build_behaviour_and_hypotheses(
                 "t1": used_at,
             }
             _register_effect_origin(pru_obs, "used_after_reset", pru_src, orig_id)
+            if l_oid and pru_oid != l_oid:
+                _obs_union(l_oid, pru_oid)
         else:
-            if acct_periodic:
+            if acct_periodic and not (new_host_after_reset or new_ip_after_reset):
                 maintenance_post_reset.append(pru)
                 benign_effects += 1
                 benign_sources.add(pru_src)
@@ -1737,20 +1882,17 @@ def build_behaviour_and_hypotheses(
             else:
                 standalone_post_reset.append(pru)
                 h_lbl = pru_hosts[0] if pru_hosts else "its usual host"
-                benign_notes.append(
-                    f"recovery: {pru_acct} logged on again to {h_lbl} after the password change (no new host or address)"
-                )
+                if new_host_after_reset or new_ip_after_reset:
+                    benign_notes.append(
+                        f"recovery: {pru_acct} logged on to {h_lbl} after the password change with no linked independent attack effect"
+                    )
+                else:
+                    benign_notes.append(
+                        f"recovery: {pru_acct} logged on again to {h_lbl} after the password change (no new host or address)"
+                    )
 
-    # 4c. Linear O(N) hub-aware, time-consistent chain linking (18.94 Requirement 1):
-    #     Two effect origins belong in the SAME chain ONLY when linked by:
-    #       1. Same episode (`eps`), OR
-    #       2. A non-anchor Stage C directed causal link (`enables` / `precedes`) whose via_entity is NOT
-    #          uncompromised shared infrastructure, OR
-    #       3. Shared canonical account (via PrincipalResolver) in time-consistent order, OR
-    #       4. Shared host or shared IP in time-consistent order ONLY when NOT uncompromised shared
-    #          infrastructure before the earlier effect (prior distinct neighbours >= HUB_MIN_PRIOR_NEIGHBOURS
-    #          strictly before cut, unless that hub itself carries an effect in the chain).
-    #     Time alone is NEVER a link! Uses entity -> first-effect-index maps (strictly linear O(N)).
+    # 4d. Project the single eligible-hop observation components onto effect origins (linear O(N)).
+    #     Unlinked observations stay as separate chains (`unrelated`) and are NEVER dropped.
     effect_list = sorted(
         effect_by_origin.values(),
         key=lambda r: (r["t0"] if r["t0"] is not None else float("inf"), r["origin_id"]),
@@ -1769,118 +1911,14 @@ def build_behaviour_and_hypotheses(
         if rx != ry:
             parent[ry] = rx
 
-    # Track hosts that ITSELF carry a compromise effect (compromised hub exception).
-    # Note: a remote proxy/C2 IP in `target_typ == "ip"` on a different host's execution/connection
-    # is NOT an effect executed ON the proxy itself.
-    hub_carrying_effect: dict[str, float] = {}
-    for rec in effect_list:
-        for o in rec["obs_list"]:
-            ok_o = str(o.get("kind") or "").lower()
-            if ok_o not in ("exploit", "execution", "compromise_logon", "cred_access", "exfil"):
-                continue
-            ot_o = float(o["t0"]) if o.get("t0") is not None else 0.0
-            tt_o = str(o.get("target_typ") or "").lower()
-            tv_o = str(o.get("target_val") or "").strip().lower()
-            oh_o = str(o.get("host") or "").strip().lower()
-            target_ent = ""
-            if tt_o in ("host", "domain", "site") and tv_o:
-                target_ent = tv_o
-            elif tt_o == "ip" and tv_o and oh_o == tv_o and ok_o in ("exploit", "execution"):
-                target_ent = tv_o
-            elif ok_o in ("exploit", "execution") and not tv_o and oh_o:
-                target_ent = oh_o
-            if target_ent and (target_ent not in hub_carrying_effect or ot_o < hub_carrying_effect[target_ent]):
-                hub_carrying_effect[target_ent] = ot_o
-
-    max_cut_all = max(cutoffs) if cutoffs else 0
-
-    def _is_shared_infra_before(ent_l: str, t_earlier: float | None) -> bool:
-        b_c = int(t_earlier // 60) * 60 if t_earlier is not None else max_cut_all
-        prior_nbs = sum(1 for fb in co_first.get(ent_l, {}).values() if fb < b_c)
-        if prior_nbs < HUB_MIN_PRIOR_NEIGHBOURS:
-            return False
-        # Exception: the hub itself carries an effect (a compromised hub)
-        if ent_l in hub_carrying_effect:
-            return False
-        if ent_l in compromised_hosts and (t_earlier is None or compromised_hosts[ent_l] <= t_earlier):
-            return False
-        return True
-
-    def _time_consistent(rec_early: dict, rec_late: dict) -> bool:
-        t_e = rec_early["t0"]
-        t_l = rec_late["t0"]
-        if t_e is None and t_l is None:
-            return True
-        if t_e is None or t_l is None:
-            return False
-        u_obs = rec_early["obs_list"][0] if rec_early.get("obs_list") else None
-        v_obs = rec_late["obs_list"][0] if rec_late.get("obs_list") else None
-        if u_obs is not None and v_obs is not None:
-            _us, _vs, skew = temporal._pair_clock_skew(u_obs, v_obs)
-        else:
-            skew = 0.0 if rec_early["ind_src"] == rec_late["ind_src"] else (2.0 * temporal.DEFAULT_SOURCE_CLOCK_SKEW_S)
-        return t_l >= (t_e - skew)
-
-    # 1. Non-anchor Stage C directed causal links (enables / precedes), respecting hub blocker
-    obs_to_eff_idx: dict[str, int] = {}
+    first_by_comp: dict[str, int] = {}
     for idx_e, rec in enumerate(effect_list):
         for oid_m in rec["obs_ids"]:
-            obs_to_eff_idx[oid_m] = idx_e
-    anchor_id_str = str((ev_model or {}).get("anchor_id") or "")
-    for lk in ((ev_model or {}).get("links") or ()):
-        if str(lk.get("edge_kind") or "").lower() not in ("enables", "precedes"):
-            continue
-        u_o = str(lk.get("from_obs") or "")
-        v_o = str(lk.get("to_obs") or "")
-        if not u_o or not v_o or u_o == anchor_id_str or u_o.startswith("ANCHOR:"):
-            continue
-        iu = obs_to_eff_idx.get(u_o)
-        iv = obs_to_eff_idx.get(v_o)
-        if iu is None or iv is None or iu == iv:
-            continue
-        t_early = effect_list[min(iu, iv)]["t0"]
-        via_raw = str(lk.get("via_entity") or "").strip().lower()
-        if via_raw:
-            via_typ, via_val = (via_raw.split(":", 1) if ":" in via_raw else ("", via_raw))
-            if via_typ not in ("account", "user") and via_val and _is_shared_infra_before(via_val, t_early):
-                continue
-        elif str(lk.get("edge_kind") or "").lower() == "precedes":
-            ru, rv = effect_list[iu], effect_list[iv]
-            if not (ru["accts_canon"] & rv["accts_canon"]):
-                sh_hi = (ru["hosts_canon"] & rv["hosts_canon"]) | (ru["ips_canon"] & rv["ips_canon"])
-                if sh_hi and all(_is_shared_infra_before(x, t_early) for x in sh_hi):
-                    continue
-        _union(iu, iv)
-
-    # 2. Linear O(N) entity -> first-effect-index union
-    first_by_ep: dict[str, int] = {}
-    first_by_acct: dict[str, int] = {}
-    first_by_host: dict[str, int] = {}
-    first_by_ip: dict[str, int] = {}
-    for idx_e, rec in enumerate(effect_list):
-        for ep_x in rec["eps"]:
-            prev_i = first_by_ep.get(ep_x)
+            comp_root = _obs_find(oid_m)
+            prev_i = first_by_comp.get(comp_root)
             if prev_i is None:
-                first_by_ep[ep_x] = idx_e
+                first_by_comp[comp_root] = idx_e
             else:
-                _union(prev_i, idx_e)
-        for acct_c in rec["accts_canon"]:
-            prev_i = first_by_acct.get(acct_c)
-            if prev_i is None:
-                first_by_acct[acct_c] = idx_e
-            elif _time_consistent(effect_list[prev_i], rec):
-                _union(prev_i, idx_e)
-        for h_l in rec["hosts_canon"]:
-            prev_i = first_by_host.get(h_l)
-            if prev_i is None:
-                first_by_host[h_l] = idx_e
-            elif not _is_shared_infra_before(h_l, effect_list[prev_i]["t0"]) and _time_consistent(effect_list[prev_i], rec):
-                _union(prev_i, idx_e)
-        for ip_l in rec["ips_canon"]:
-            prev_i = first_by_ip.get(ip_l)
-            if prev_i is None:
-                first_by_ip[ip_l] = idx_e
-            elif not _is_shared_infra_before(ip_l, effect_list[prev_i]["t0"]) and _time_consistent(effect_list[prev_i], rec):
                 _union(prev_i, idx_e)
 
     chains_by_root: dict[int, list[dict]] = defaultdict(list)
@@ -2078,7 +2116,7 @@ def build_behaviour_and_hypotheses(
             "confidence": c_conf,
             "confidence_reason": c_conf_reason,
         }
-        ch_rec["supporting_facts"] = _facts_for_chain(ch_rec, ("role", "sequence", "rate"))
+        ch_rec["supporting_facts"] = _facts_for_chain(ch_rec, ("role", "sequence", "rate", "anomaly"))
         ch_rec["summary_line"] = _chain_lead_sentence(ch_rec)
         chain_objs.append(ch_rec)
 
@@ -2091,7 +2129,7 @@ def build_behaviour_and_hypotheses(
     comp_src_cnt = lead_chain["independent_sources"] if lead_chain else 0
     comp_eps = list(lead_chain["eps"]) if lead_chain else []
     eff_kinds = list(lead_chain["eff_kinds_sorted"]) if lead_chain else []
-    lead_facts = list(lead_chain["supporting_facts"]) if lead_chain else _facts_for_chain(None, ("role", "sequence", "rate"))
+    lead_facts = list(lead_chain["supporting_facts"]) if lead_chain else _facts_for_chain(None, ("role", "sequence", "rate", "anomaly"))
 
     # Contradictions & missing prerequisites (scoped to lead chain ONLY!)
     comp_contradictions: list[str] = []
@@ -2116,7 +2154,7 @@ def build_behaviour_and_hypotheses(
     if attempt_only_obs and lead_chain is None:
         comp_missing.append("no observed execution, compromise logon, or application effect after the request/probe")
     if standalone_post_reset and lead_chain is None:
-        comp_missing.append("post-reset logon occurred from a usual host/address with no independent attack effect")
+        comp_missing.append("no independent execution or attack effect from another source linked to the post-reset session")
 
     # Chain-scoped periodic cadence facts support benign / maintenance (never counted as effects!)
     benign_facts = _facts_for_chain(lead_chain, ("periodic",))
@@ -2330,7 +2368,7 @@ def build_behaviour_and_hypotheses(
         a_lbl = exp_comp["title"].lower()
         b_lbl = exp_benign["title"].lower()
         if standalone_post_reset:
-            sep_fact = " A logon from a host or address the account had not used before the reset, or an execution effect from another source, would separate them."
+            sep_fact = " An independent execution or attack effect from another source linked to the post-reset session would separate them."
         elif attempt_only_obs:
             sep_fact = " Host execution or post-request confirmation logs would separate them."
         elif cov_incomplete:
