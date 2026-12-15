@@ -2554,8 +2554,8 @@ def extend_entities(slug, earliest=None, values=None, update_meta=False, to_now=
     """Extend existing entity searches backwards to an earlier start time (or resume unfinished extensions when
     `earliest` is omitted), pulling ONLY the missing earlier interval while keeping existing results, the original
     end bound, original filters/options, and original search membership. `to_now`: the owner's manual "Extend to
-    now": one end time is read here, once, and every search pulls only [its own verified end, that time); while an
-    extension is unfinished it is finished first, with the end it recorded, instead."""
+    now": one end time is read here, once, and every search pulls only [its own verified end, that time); refused
+    while any extension is unfinished (Finish, without `earliest`, resumes that one with its recorded bounds)."""
     from voyager import pivot_graph as pg, storage_compact
     d = inv_dir(slug)
     ed = d / "entities"
@@ -2577,7 +2577,13 @@ def extend_entities(slug, earliest=None, values=None, update_meta=False, to_now=
     pend_slices = [eg for s in target_seeds for eg in pg.seed_pending_backfills(s)]
     if to_now and want_spec:
         raise ValueError("Extend either to an earlier start or to now, not both at once.")
-    want_hi = int(time.time()) if to_now and not pend_slices else None
+    if to_now and pend_slices:      # a new action never quietly runs another unfinished one: Finish does that
+        if any(not pg.is_later(eg) for eg in pend_slices):
+            raise RuntimeError("An earlier backfill of these searches is unfinished; use Finish the earlier "
+                               "backfill before extending to now.")
+        raise RuntimeError("An extension of these searches to a later end is unfinished; use Finish to complete "
+                           "it (with the end it recorded) before extending to now again.")
+    want_hi = int(time.time()) if to_now else None
     if not want_spec and not pend_slices and want_hi is None:
         raise ValueError("Provide an earlier start time to extend backwards.")
     want_lo = None
@@ -2625,7 +2631,7 @@ def extend_network(slug, jid, earliest=None, to_now=False):
     """Extend a finished streamed network run backwards ONLY over [new_lo, cur_lo), keeping existing done
     windows, stream.db data, and original end bound. When `earliest` is omitted, resumes any pending extension
     recorded in `pull/manifest.json` on disk (survives app restart). `to_now`: the owner's manual "Extend to now",
-    ONLY over [cur_hi, the time read here once); an unfinished one is resumed with its own recorded end."""
+    ONLY over [cur_hi, the time read here once); refused while an extension is unfinished (Finish resumes it)."""
     from voyager import splunk_export, storage_compact
     d = inv_dir(slug)
     nd = d / "network" / jid

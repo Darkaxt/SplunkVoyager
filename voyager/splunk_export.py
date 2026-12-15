@@ -639,6 +639,24 @@ def _parse_epoch_strict(spec):
     return int(parse_time(s))
 
 
+def _pending_parts(data, pb):
+    """(planned windows present, ids planned but missing, holes in its interval none of them covers) of a pending
+    extension. Coverage may advance only when nothing is missing, there is no hole and every window is done."""
+    ns = set(pb.get("window_ns") or ())
+    ws = [w for w in (data.get("windows") or ()) if w.get("n") in ns]
+    missing = ns - {w.get("n") for w in ws}
+    lo_end, hi_end = int(pb["earliest"]), int(pb["latest"])
+    holes, cur = [], lo_end
+    for lo, hi in sorted((int(w["earliest"]), int(w["latest"])) for w in ws):
+        lo, hi = max(lo, lo_end), min(hi, hi_end)
+        if lo > cur:
+            holes.append((cur, lo))
+        cur = max(cur, hi)
+    if cur < hi_end:
+        holes.append((cur, hi_end))
+    return ws, missing, holes
+
+
 def pending_backfill_state(out_dir):
     """Read pending backward-extension state from `manifest.json` on disk (survives app restart).
     Returns dict {earliest, latest, remaining, total} if unfinished backfill windows remain, else None."""
@@ -655,12 +673,13 @@ def pending_backfill_state(out_dir):
     ns = set(pb.get("window_ns") or ())
     if not ns:
         return None
-    ws = [w for w in (data.get("windows") or ()) if w.get("n") in ns]
-    rem = sum(1 for w in ws if w.get("state") != "done")
+    ws, missing, holes = _pending_parts(data, pb)
+    rem = sum(1 for w in ws if w.get("state") != "done") + max(len(missing), len(holes))
     if rem <= 0:
         return None
     return {"earliest": int(pb["earliest"]), "latest": int(pb["latest"]),
-            "remaining": rem, "total": len(ws), "direction": pb.get("direction") or "earlier"}
+            "remaining": rem, "total": len(ws) + max(len(missing), len(holes)),
+            "direction": pb.get("direction") or "earlier"}
 
 
 def finalize_backfill(out_dir):
@@ -676,9 +695,8 @@ def finalize_backfill(out_dir):
     pb = data.get("pending_backfill")
     if not isinstance(pb, dict):
         return False
-    ns = set(pb.get("window_ns") or ())
-    ws = [w for w in (data.get("windows") or ()) if w.get("n") in ns]
-    if not ws or any(w.get("state") != "done" for w in ws):
+    ws, missing, holes = _pending_parts(data, pb)
+    if not ws or missing or holes or any(w.get("state") != "done" for w in ws):
         return False
     if pb.get("direction") == "later":
         data["latest"] = max(int(data["latest"]), int(pb["latest"]))
@@ -696,9 +714,30 @@ def _new_window(n, earliest, latest):
 
 
 def _resume_pending(man, data, pb):
-    """The pending extension's own windows, failed ones set back to pending so run_pull retries them cleanly."""
+    """The pending extension's own windows, failed ones set back to pending so run_pull retries them cleanly; a part
+    of its recorded interval no window covers any more (a window lost from the manifest) gets new windows. Windows
+    already there are never rewritten."""
     changed = False
-    ns = set((data.get("pending_backfill") or {}).get("window_ns") or ())
+    raw = data["pending_backfill"]
+    ws, missing, holes = _pending_parts(data, raw)
+    if missing or holes:
+        step = _chunk_seconds(data, None)
+        later = raw.get("direction") == "later"
+        all_ws = data.setdefault("windows", [])
+        max_n = max((int(w.get("n", 0)) for w in all_ws), default=0)
+        new = []
+        for lo, hi in (holes if later else reversed(holes)):
+            parts, t = [], lo
+            while t < hi:
+                parts.append((t, min(hi, t + step)))
+                t = min(hi, t + step)
+            for a, b in (parts if later else reversed(parts)):
+                max_n += 1
+                new.append(_new_window(max_n, a, b))
+        all_ws.extend(new)
+        raw["window_ns"] = sorted(w["n"] for w in ws) + [w["n"] for w in new]
+        changed = True
+    ns = set(raw.get("window_ns") or ())
     for w in data.get("windows") or ():
         if w.get("n") in ns:
             if not isinstance(w.get("notes"), list):
@@ -716,8 +755,9 @@ def _resume_pending(man, data, pb):
                 changed = True
     if changed:
         man.save()
+    rem = sum(1 for w in data.get("windows") or () if w.get("n") in ns and w.get("state") != "done")
     return {"resumed": True, "added": 0, "earliest": pb["earliest"], "latest": pb["latest"],
-            "remaining": pb["remaining"], "direction": pb["direction"]}
+            "remaining": rem, "direction": pb["direction"]}
 
 
 def _chunk_seconds(data, chunk):
@@ -731,8 +771,8 @@ def _chunk_seconds(data, chunk):
 
 def extend_manifest_forward(out_dir, latest, chunk=None):
     """Extend a finished network export manifest towards one fixed end time ("Extend to now"), ONLY over half-open
-    [cur_hi, latest): the windows already done, their `n` IDs and `earliest` stay. An unfinished extension towards
-    now is resumed as it was recorded (its own end, never a new one); an unfinished earlier backfill refuses.
+    [cur_hi, latest): the windows already done, their `n` IDs and `earliest` stay. Any unfinished extension
+    refuses: Finish (extend_manifest_backwards without a start) resumes it with its own recorded bounds.
     `latest` moves only when every new window is done (finalize_backfill)."""
     man = Manifest(out_dir)
     if not man.exists():
@@ -741,11 +781,10 @@ def extend_manifest_forward(out_dir, latest, chunk=None):
     data = man.load()
     cur_lo, cur_hi = int(data["earliest"]), int(data["latest"])
     pb = pending_backfill_state(out_dir)
-    if pb is not None:
-        if pb["direction"] == "later":
-            return _resume_pending(man, data, pb)
-        raise RuntimeError(f"An earlier backfill ({pb['earliest']} -> {pb['latest']}) is still unfinished; "
-                           f"finish it before extending further.")
+    if pb is not None:              # a new action never quietly finishes another one: Finish does that
+        what = "An extension of this run to a later end" if pb["direction"] == "later" else "An earlier backfill of this run"
+        raise RuntimeError(f"{what} ({pb['earliest']} -> {pb['latest']}) is unfinished; use Finish to complete it "
+                           f"before extending to now.")
     ws = data.setdefault("windows", [])
     if not ws or any(w.get("state") != "done" for w in ws):
         raise RuntimeError("This network run has unfinished windows; finish the original run before extending it.")

@@ -1068,6 +1068,7 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
       document.querySelectorAll('#em-analyzers [data-analyzer]').forEach(b => { b.disabled = !e.seeds.length; });
       $('#em-structure').disabled = !e.seeds.length;
       if ($('#em-extend')) $('#em-extend').disabled = !e.seeds.length;
+      if ($('#em-extend-now')) $('#em-extend-now').disabled = !e.seeds.length || !!(exs.pending && exs.pending.length);
       $('#em-clear').disabled = !e.seeds.length;
       return h;
     }

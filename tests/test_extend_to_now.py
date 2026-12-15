@@ -187,12 +187,18 @@ class WorkbenchExtendToNowTests(unittest.TestCase):
                 pg.cmd_extend(_later(ed, T_DEC15))
             _ended(inv, jid)
 
-            # the clock moved on; "Extend to now" again first finishes the recorded interval, with no new end
+            # the clock moved on: a new "Extend to now" is refused while that interval is unfinished, and
+            # Finish resumes it with the end it recorded
             with mock.patch.object(wb, "INV_ROOT", invs), \
                  mock.patch.object(wb, "_common_export_args", return_value=[]), \
                  mock.patch.object(wb, "_spawn", side_effect=spawned.append), \
                  mock.patch.object(wb.time, "time", return_value=T_DEC15 + 9 * 86400):
-                jid2 = wb.extend_entities("inv-now", to_now=True)
+                n_jobs = len(spawned)
+                with self.assertRaises(RuntimeError) as cm:
+                    wb.extend_entities("inv-now", to_now=True)
+                self.assertIn("Finish", str(cm.exception))
+                self.assertEqual(len(spawned), n_jobs)
+                jid2 = wb.extend_entities("inv-now")
                 page = wb.get_investigation("inv-now")
             argv2 = json.loads((inv / "jobs" / jid2 / "job.json").read_text(encoding="utf-8"))["steps"][0]["argv"]
             self.assertNotIn("--latest", argv2)
@@ -238,13 +244,17 @@ class WorkbenchExtendToNowTests(unittest.TestCase):
             self.assertIn(f"--latest={T_DEC05}", argv)
             _ended(inv, j2)
 
-            # a later "now" while those windows are unfinished resumes them; no window is added
+            # a later "now" while those windows are unfinished is refused; Finish resumes the recorded end
             with mock.patch.object(wb, "INV_ROOT", invs), \
                  mock.patch.object(wb, "_common_export_args", return_value=[]), \
                  mock.patch.object(wb, "_spawn", side_effect=spawned.append), \
                  mock.patch.object(wb.time, "time", return_value=T_DEC15):
-                wb.extend_network("inv-net-now", jid, to_now=True)
+                with self.assertRaises(RuntimeError):
+                    wb.extend_network("inv-net-now", jid, to_now=True)
+                j3 = wb.extend_network("inv-net-now", jid)
                 page = wb.get_investigation("inv-net-now")
+            argv3 = json.loads((inv / "jobs" / j3 / "job.json").read_text(encoding="utf-8"))["steps"][0]["argv"]
+            self.assertIn(f"--latest={T_DEC05}", argv3)
             self.assertEqual(len(json.loads((pull / "manifest.json").read_text(encoding="utf-8"))["windows"]), 6)
             n = page["network"][0]
             self.assertEqual((n["extend_pending"]["earliest"], n["extend_pending"]["latest"],
@@ -262,6 +272,24 @@ class WorkbenchExtendToNowTests(unittest.TestCase):
             self.assertEqual((m3["earliest"], m3["latest"]), (T_NOV01, T_DEC05))
             self.assertIsNone(splunk_export.pending_backfill_state(pull))
 
+    def test_extend_to_now_never_runs_an_unfinished_earlier_backfill_instead(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            invs, inv, ed = _inv(tmp)
+            fake = _FakeSplunk(_sample_events(), fail_if=lambda r: not r["stage1"] and r["lo"] == T_NOV01)
+            with mock.patch.object(pg, "run_export", side_effect=fake):
+                pg.cmd_seeds(_seed_args(ed, [IP], T_DEC01, T_DEC15))
+                with self.assertRaises(SystemExit):
+                    pg.cmd_extend(_exec_args(ed, earliest=T_NOV01))
+            spawned = []
+            with mock.patch.object(wb, "INV_ROOT", invs), \
+                 mock.patch.object(wb, "_common_export_args", return_value=[]), \
+                 mock.patch.object(wb, "_spawn", side_effect=spawned.append):
+                with self.assertRaises(RuntimeError) as cm:
+                    wb.extend_entities("inv-now", to_now=True)
+            self.assertIn("earlier", str(cm.exception))
+            self.assertEqual(spawned, [])
+            self.assertFalse((inv / "jobs").is_dir() and any((inv / "jobs").iterdir()))
+
     def test_the_page_offers_extend_to_now_and_shows_absolute_coverage(self):
         root = Path(__file__).resolve().parent.parent
         js = (root / "app" / "static" / "js" / "workbench.js").read_text(encoding="utf-8")
@@ -270,6 +298,73 @@ class WorkbenchExtendToNowTests(unittest.TestCase):
         self.assertIn("data-ext-net-now", js)
         self.assertIn("to_now: true", js)
         self.assertIn("rcRange(s.covered)", js)
+        self.assertIn("$('#em-extend-now').disabled", js)            # not offered while an extension is unfinished
+
+
+def _manifest(pull, windows, pb, earliest=T_NOV01, latest=T_DEC01):
+    pull.mkdir(parents=True, exist_ok=True)
+    (pull / "manifest.json").write_text(json.dumps({"query": "index=web", "earliest": earliest, "latest": latest,
+                                                    "chunk": "1d", "windows": windows, "pending_backfill": pb}),
+                                        encoding="utf-8")
+
+
+def _w(n, lo, hi, state="done"):
+    return {"n": n, "earliest": lo, "latest": hi, "state": state, "sid": None, "attempts": 0, "records": 0,
+            "file": None, "notes": []}
+
+
+ORIG = [_w(1, T_NOV01, T_DEC01)]
+D = 86400
+
+
+class NetworkPendingIntegrityTests(unittest.TestCase):
+    """A pending extension advances coverage only when every window it planned is there, done, and together they
+    cover its interval without a hole; otherwise it stays pending and Finish plans only the missing part."""
+
+    def check(self, pb, present, lo_hi_after_finish):
+        with tempfile.TemporaryDirectory() as tmp:
+            pull = Path(tmp) / "pull"
+            _manifest(pull, ORIG + present, pb)
+            st = splunk_export.pending_backfill_state(pull)
+            self.assertIsNotNone(st)
+            self.assertGreaterEqual(st["remaining"], 1)
+            self.assertFalse(splunk_export.finalize_backfill(pull))
+            m = json.loads((pull / "manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual((m["earliest"], m["latest"]), (T_NOV01, T_DEC01))
+            self.assertIn("pending_backfill", m)
+
+            res = splunk_export.extend_manifest_backwards(pull)               # Finish
+            self.assertTrue(res["resumed"])
+            m2 = json.loads((pull / "manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(m2["windows"][:1 + len(present)], ORIG + present)  # nothing already there is rewritten
+            new = m2["windows"][1 + len(present):]
+            self.assertTrue(new)
+            self.assertTrue(all(w["state"] == "pending" for w in new))
+            self.assertEqual(sorted(m2["pending_backfill"]["window_ns"]),
+                             sorted([w["n"] for w in present] + [w["n"] for w in new]))
+            # a second Finish adds nothing
+            splunk_export.extend_manifest_backwards(pull)
+            self.assertEqual(len(json.loads((pull / "manifest.json").read_text(encoding="utf-8"))["windows"]),
+                             len(m2["windows"]))
+            for w in m2["windows"]:
+                w["state"] = "done"
+            (pull / "manifest.json").write_text(json.dumps(m2), encoding="utf-8")
+            self.assertTrue(splunk_export.finalize_backfill(pull))
+            m3 = json.loads((pull / "manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual((m3["earliest"], m3["latest"]), lo_hi_after_finish)
+
+    def test_a_missing_newer_window_keeps_it_pending(self):
+        self.check({"earliest": T_DEC01, "latest": T_DEC01 + 2 * D, "window_ns": [2, 3], "direction": "later"},
+                   [_w(2, T_DEC01, T_DEC01 + D)], (T_NOV01, T_DEC01 + 2 * D))
+
+    def test_a_missing_earlier_window_keeps_it_pending(self):
+        self.check({"earliest": T_OCT15, "latest": T_NOV01, "window_ns": [2, 3]},
+                   [_w(2, T_NOV01 - D, T_NOV01)], (T_OCT15, T_DEC01))
+
+    def test_a_hole_between_present_windows_keeps_it_pending(self):
+        self.check({"earliest": T_DEC01, "latest": T_DEC01 + 3 * D, "window_ns": [2, 3], "direction": "later"},
+                   [_w(2, T_DEC01, T_DEC01 + D), _w(3, T_DEC01 + 2 * D, T_DEC01 + 3 * D)],
+                   (T_NOV01, T_DEC01 + 3 * D))
 
 
 if __name__ == "__main__":
