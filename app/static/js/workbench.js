@@ -565,9 +565,8 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
       const info = ((last && last.entities && last.entities.recreate) || {}).searches || {};
       const one = info[value] || {with: [], range: null};
       const box = document.createElement('div');
-      box.id = 'em-rc-box'; box.className = 'card'; box.style.margin = '8px 0';
-      const head = document.createElement('div');
-      head.className = 'acct-sec-title';
+      box.id = 'em-rc-box'; box.className = 'panel'; box.style.margin = '8px 0';
+      const head = document.createElement('h2');
       head.textContent = 'Discard and search again';
       const what = document.createElement('div');
       what.textContent = 'This deletes everything this search found and runs it again in Splunk with its own '
@@ -599,9 +598,8 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
       const info = ((last && last.entities && last.entities.recreate) || {}).searches || {};
       const one = value ? (info[value] || {with: [], range: null}) : null;
       const box = document.createElement('div');
-      box.id = 'em-ext-box'; box.className = 'card'; box.style.margin = '8px 0';
-      const head = document.createElement('div');
-      head.className = 'acct-sec-title';
+      box.id = 'em-ext-box'; box.className = 'panel'; box.style.margin = '8px 0';
+      const head = document.createElement('h2');
       head.textContent = value ? 'Extend search backwards' : 'Extend all searches backwards';
       const what = document.createElement('div');
       what.textContent = value
