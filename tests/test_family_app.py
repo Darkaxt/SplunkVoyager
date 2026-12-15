@@ -345,8 +345,8 @@ class AppTest(unittest.TestCase):
         self.assertFalse(app.recognised(self.parse("ALERT disk check finished")))
 
         # Static host reachability / inventory JSON snapshot stays unrecognised
-        inv = json.dumps({"_time": "2026-12-14 22:00:00", "Hostname": "srv01.example.test",
-                          "Environment": "prod", "Major_OS_Version": 9, "Reachable": "yes"})
+        inv = json.dumps({"ts": "2026-12-14 22:00:00", "node": "srv01.example.test",
+                          "tier": "prod", "os_major": 9, "up": "yes"})
         self.assertFalse(app.recognised(self.parse(inv)))
 
     def test_level_must_be_valid_and_in_header(self):
