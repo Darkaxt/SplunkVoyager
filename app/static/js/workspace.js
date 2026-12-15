@@ -3678,6 +3678,7 @@
       const b = $("#ws-dock-tabs button[data-tab='" + name + "']");
       if (!b) return;
       b.hidden = !visible;
+      b.style.display = visible ? "" : "none";
       clearEl(b);
       b.appendChild(document.createTextNode(label));
       if (cnt !== null && cnt !== undefined) {

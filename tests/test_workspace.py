@@ -1460,6 +1460,23 @@ class RouteTest(unittest.TestCase):
             if b.get("tier") == "compromise":
                 self.assertFalse(str(b.get("chain_blocked") or "").startswith("Out of time order"))
 
+    def test_empty_module_tabs_hidden_in_css_js_template_and_export(self):
+        """Empty conditional dock tabs (HTTP & Network, PowerShell & Win, Kerberos & Auth) must stay
+        hidden in CSS (not overridden by display:inline-flex), JS, live template, and offline export."""
+        from voyager.analyzers import incident as inc_mod
+
+        css = (ROOT / "app" / "static" / "css" / "workspace.css").read_text(encoding="utf-8")
+        js = (ROOT / "app" / "static" / "js" / "workspace.js").read_text(encoding="utf-8")
+        tpl = (ROOT / "app" / "templates" / "workspace.html").read_text(encoding="utf-8")
+        self.assertIn(".ws [hidden] { display: none !important; }", css)
+        self.assertIn(".ws-dock-tabs button[hidden] { display: none; }", css)
+        self.assertIn('b.style.display = visible ? "" : "none";', js)
+        for tab in ("http", "powershell", "kerberos"):
+            self.assertIn(f'data-tab="{tab}" role="tab" hidden', tpl)
+        html_out = inc_mod.export_page("Tab Test", "", marked=[], snap={"title": "Tab Test", "keys": [], "period": [0, 0]})
+        for tab in ("http", "powershell", "kerberos"):
+            self.assertIn(f'data-tab="{tab}" role="tab" hidden', html_out)
+
 
 if __name__ == "__main__":
     unittest.main()

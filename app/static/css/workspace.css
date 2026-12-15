@@ -37,6 +37,7 @@ body:has(#ws) .container, body:has(#ws) main { max-width: none !important; margi
   overflow: hidden;
   user-select: none;
 }
+.ws [hidden] { display: none !important; }
 .ws.ws-offline { height: 100vh; }
 
 /* ── Top Toolbar ─────────────────────────────────────────────────────────────── */
@@ -445,6 +446,7 @@ body:has(#ws) .container, body:has(#ws) main { max-width: none !important; margi
 }
 .ws-dock-tabs button:hover { color: var(--ws-text); }
 .ws-dock-tabs button.on { color: var(--ws-text); border-bottom-color: var(--ws-accent); font-weight: 600; }
+.ws-dock-tabs button[hidden] { display: none; }
 .tab-cnt {
   font-size: 10.5px;
   font-family: var(--ws-mono);
