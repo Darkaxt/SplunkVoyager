@@ -1050,6 +1050,8 @@ def _check_revocation_at(
     u_skew: float,
     v_skew: float,
     rev_ctx: dict | None,
+    *,
+    u_arr_t: float | None = None,
 ) -> str:
     """Return '', 'revoked', or 'used_after_reset' for moving from `u` to `v` at `v_t0`.
 
@@ -1104,22 +1106,28 @@ def _check_revocation_at(
             return "revoked"
 
     # 3. Structured revocation / reactivation observations for the SAME canonical principal
-    if not rev_ctx or u_t0 is None or not u_accts:
+    if not rev_ctx or not u_accts:
         return ""
     u_kind_l = str(u.get("kind") or "").strip().lower()
     if u_kind_l != "cred_exposed":
         # Non-cred_exposed observations (e.g. pre-reset logon / logon_source / execution) MUST NOT
         # causally bridge across a password reset or account deletion for a shared canonical principal!
+        # Use the exact arrival time `u_arr_t` when traversing from a specific occurrence of a recurring obs.
+        u_ref_t = float(u_arr_t) if u_arr_t is not None else u_t0
+        if u_ref_t is None:
+            return ""
         shared_accts = u_accts & v_accts
         if not shared_accts:
             return ""
         for acct in shared_accts:
             for t_del in rev_ctx["acct_deletes"].get(acct, ()):
-                if t_del >= u_t0 and (v_t0 - v_skew) > (t_del + u_skew):
+                if t_del >= u_ref_t and (v_t0 - v_skew) > (t_del + u_skew):
                     return "revoked"
             for t_res in rev_ctx["pw_resets"].get(acct, ()):
-                if t_res >= u_t0 and (v_t0 - v_skew) > (t_res + u_skew):
+                if t_res >= u_ref_t and (v_t0 - v_skew) > (t_res + u_skew):
                     return "revoked"
+        return ""
+    if u_t0 is None:
         return ""
 
     for acct in u_accts:
@@ -1189,7 +1197,7 @@ def _eval_hop_time(
             if comb_skew > 0 and t_w <= u_arr + comb_skew:
                 saw_ambig = True
                 continue
-            rev_st = _check_revocation_at(u, v, t_w, u_skew, v_skew, rev_ctx)
+            rev_st = _check_revocation_at(u, v, t_w, u_skew, v_skew, rev_ctx, u_arr_t=u_arr)
             if rev_st == "used_after_reset":
                 saw_uar = True
                 if uar_t is None or t_w < uar_t:
@@ -1511,6 +1519,95 @@ def hop_status(
     )
 
 
+def build_gated_adj(
+    links: list[dict] | tuple[dict, ...],
+    obs_by_id: dict[str, dict],
+    ctx: dict,
+    *,
+    exclude_anchor: bool = False,
+) -> dict[str, list[dict]]:
+    """Build static-gated directed inference adjacency using the single shared `hop_gate_ok`."""
+    gated_adj: dict[str, list[dict]] = {oid: [] for oid in obs_by_id}
+    for lk in (links or ()):
+        if exclude_anchor and lk.get("anchor_entry"):
+            continue
+        u_id = str(lk.get("from_obs") or "")
+        v_id = str(lk.get("to_obs") or "")
+        if not u_id or not v_id or u_id == v_id:
+            continue
+        if exclude_anchor and u_id.startswith("ANCHOR:"):
+            continue
+        u = obs_by_id.get(u_id)
+        v = obs_by_id.get(v_id)
+        if u is None or v is None:
+            continue
+        if exclude_anchor and str(u.get("kind") or "").lower() == "anchor":
+            continue
+        ok_g, _ = hop_gate_ok(u, v, lk, ctx, check_hub_time=False)
+        if not ok_g:
+            continue
+        gated_adj[u_id].append(lk)
+    return gated_adj
+
+
+def reachable_from(
+    starts: list[tuple[str, float]],
+    gated_adj: dict[str, list[dict]],
+    ctx: dict,
+    *,
+    same_origin_peers: dict[str, list[str]] | None = None,
+    max_expansions: int | None = None,
+) -> dict[str, float]:
+    """Exact earliest-arrival time-respecting traversal using the single shared `hop_status`.
+
+    Propagates `u_arr_t = t_next` at every hop so a recurring node reached at a later occurrence
+    can NEVER jump backward through an earlier occurrence. Returns `{obs_id: earliest_arr_t}` for
+    every observation reachable via a witnessed time-respecting path from `starts`.
+    """
+    obs_by_id = ctx["obs_by_id"]
+    best_t: dict[str, float] = {}
+    pq: list[tuple[float, str]] = []
+    for s_id, s_t in (starts or ()):
+        if not s_id or s_t is None or s_id not in obs_by_id:
+            continue
+        st_f = float(s_t)
+        if st_f < best_t.get(s_id, float("inf")):
+            best_t[s_id] = st_f
+            heapq.heappush(pq, (st_f, s_id))
+
+    expansions = 0
+    while pq:
+        arr_t, u_id = heapq.heappop(pq)
+        if arr_t > best_t.get(u_id, float("inf")):
+            continue
+        if max_expansions is not None and expansions >= int(max_expansions):
+            break
+        expansions += 1
+        u_obs = obs_by_id.get(u_id)
+        if u_obs is None:
+            continue
+        # Co-origin observations represent the exact same underlying event (same canonical origin_id)
+        if same_origin_peers:
+            for sib_id in same_origin_peers.get(u_id, ()):
+                if sib_id in obs_by_id and arr_t < best_t.get(sib_id, float("inf")):
+                    best_t[sib_id] = arr_t
+                    heapq.heappush(pq, (arr_t, sib_id))
+        for lk in gated_adj.get(u_id, ()):
+            if lk.get("anchor_entry"):
+                continue
+            v_id = str(lk.get("to_obs") or "")
+            v_obs = obs_by_id.get(v_id)
+            if v_obs is None:
+                continue
+            st_h, nxt_t = hop_status(u_obs, v_obs, lk, ctx, u_arr_t=arr_t)
+            if st_h != "ok" or nxt_t is None:
+                continue
+            if nxt_t < best_t.get(v_id, float("inf")):
+                best_t[v_id] = nxt_t
+                heapq.heappush(pq, (nxt_t, v_id))
+    return best_t
+
+
 def build_temporal_model(
     anchor_id: str,
     observations: list[dict],
@@ -1548,20 +1645,8 @@ def build_temporal_model(
 
     all_links = [dict(lk) for lk in (links or ()) if lk.get("from_obs") and lk.get("to_obs")]
 
-    # Build gated directed inference adjacency using shared `hop_gate_ok` (static gate; dynamic hub
-    # timestamp + time/skew/revocation are evaluated per arrival via shared `hop_status` in Dijkstra)
-    gated_adj: dict[str, list[dict]] = {oid: [] for oid in obs_by_id}
-    for lk in all_links:
-        u_id = str(lk["from_obs"])
-        v_id = str(lk["to_obs"])
-        u = obs_by_id.get(u_id)
-        v = obs_by_id.get(v_id)
-        if u is None or v is None or u_id == v_id:
-            continue
-        ok_g, _ = hop_gate_ok(u, v, lk, hop_ctx, check_hub_time=False)
-        if not ok_g:
-            continue
-        gated_adj[u_id].append(lk)
+    # Build gated directed inference adjacency using shared `build_gated_adj` / `hop_gate_ok`
+    gated_adj = build_gated_adj(all_links, obs_by_id, hop_ctx, exclude_anchor=False)
 
     anchor = obs_by_id.get(str(anchor_id))
     hypotheses: dict[str, dict] = {}
@@ -3362,7 +3447,7 @@ def extract_production_evidence(
         if tn and tn in nodes and tn != fn:
             tk = _node_key(tn)
             if tk[0] == "host" and str(o.get("kind") or "").lower() in (
-                "execution", "exploit", "cred_access", "exfil", "compromise_logon",
+                "execution", "exploit", "cred_access", "exfil", "compromise_logon", "logon",
             ):
                 by_host_target.setdefault(tk, []).append(o)
 
@@ -3475,8 +3560,8 @@ def extract_production_evidence(
                                str(v.get("summary") or "context"), t0=v.get("t0"), t1=v.get("t1"))
 
     # 8c. Linear O(K log K) same-canonical-account causal progression across effect observations
-    #     (e.g. same principal executing on host A then host B). Gated by `hop_status` (clock skew,
-    #     revocation/reset, unknown time, session scope) — NEVER skips Stage C eligibility rules.
+    #     (and logon -> effect follow-ons for the same canonical principal, NEVER logon -> logon).
+    #     Gated by `hop_status` (clock skew, revocation/reset, unknown time, session scope).
     for (ek_typ, ek_val), obs_lst in by_from_entity.items():
         if ek_typ != "account":
             continue
@@ -3485,34 +3570,64 @@ def extract_production_evidence(
             if str(o.get("kind") or "").lower() in ("execution", "exploit", "compromise_logon", "cred_access", "exfil")
             and str(o.get("outcome") or "").lower() == OUTCOME_EFFECT
         ]
-        if len(acct_eff) < 2:
-            continue
         acct_eff.sort(key=lambda o: (_first_obs_t(o) is None, _first_obs_t(o) or 0.0, o["obs_id"]))
         n_ae = len(acct_eff)
-        for i in range(n_ae - 1):
-            u = acct_eff[i]
-            tu = _first_obs_t(u)
-            nxt = acct_eff[i + 1]
-            _emit_link(
-                u["obs_id"], nxt["obs_id"], "precedes", "credential", f"account:{ek_val}",
-                str(nxt.get("summary") or "same-account follow-on"), t0=nxt.get("t0"), t1=nxt.get("t1"),
-            )
-            if tu is not None:
-                _us, _ns, sk_n = _pair_clock_skew(u, nxt)
-                tn = _first_obs_t(nxt)
-                if tn is None or (sk_n > 0 and tn <= tu + sk_n):
-                    for j in range(i + 2, n_ae):
-                        v = acct_eff[j]
-                        tv = _first_obs_t(v)
-                        if tv is None:
-                            continue
-                        _u2, _v2, sk_v = _pair_clock_skew(u, v)
-                        if tv > tu + sk_v:
+        if n_ae >= 2:
+            for i in range(n_ae - 1):
+                u = acct_eff[i]
+                tu = _first_obs_t(u)
+                nxt = acct_eff[i + 1]
+                _emit_link(
+                    u["obs_id"], nxt["obs_id"], "precedes", "credential", f"account:{ek_val}",
+                    str(nxt.get("summary") or "same-account follow-on"), t0=nxt.get("t0"), t1=nxt.get("t1"),
+                )
+                if tu is not None:
+                    _us, _ns, sk_n = _pair_clock_skew(u, nxt)
+                    tn = _first_obs_t(nxt)
+                    if tn is None or (sk_n > 0 and tn <= tu + sk_n):
+                        for j in range(i + 2, n_ae):
+                            v = acct_eff[j]
+                            tv = _first_obs_t(v)
+                            if tv is None:
+                                continue
+                            _u2, _v2, sk_v = _pair_clock_skew(u, v)
+                            if tv > tu + sk_v:
+                                _emit_link(
+                                    u["obs_id"], v["obs_id"], "precedes", "credential", f"account:{ek_val}",
+                                    str(v.get("summary") or "same-account follow-on"), t0=v.get("t0"), t1=v.get("t1"),
+                                )
+                                break
+        if n_ae >= 1:
+            timed_eff = [(tv, o) for o in acct_eff for tv in (_first_obs_t(o),) if tv is not None]
+            eff_ts = [x[0] for x in timed_eff]
+            if eff_ts:
+                acct_logons = [
+                    o for o in obs_lst
+                    if str(o.get("kind") or "").lower() == "logon"
+                    and str(o.get("outcome") or "").lower() == OUTCOME_EFFECT
+                ]
+                for lg in acct_logons:
+                    occs_lg = _obs_occurrences(lg)
+                    occ_ts = sorted({o0 for o0, _o1, _c in occs_lg}) if occs_lg else (
+                        [float(lg["t0"])] if lg.get("t0") is not None else []
+                    )
+                    for t_occ in occ_ts:
+                        pos = bisect.bisect_left(eff_ts, t_occ)
+                        if pos < len(timed_eff):
+                            v0 = timed_eff[pos][1]
                             _emit_link(
-                                u["obs_id"], v["obs_id"], "precedes", "credential", f"account:{ek_val}",
-                                str(v.get("summary") or "same-account follow-on"), t0=v.get("t0"), t1=v.get("t1"),
+                                lg["obs_id"], v0["obs_id"], "precedes", "credential", f"account:{ek_val}",
+                                str(v0.get("summary") or "same-account follow-on"), t0=v0.get("t0"), t1=v0.get("t1"),
                             )
-                            break
+                            _us, _vs, sk_0 = _pair_clock_skew(lg, v0)
+                            if sk_0 > 0 and timed_eff[pos][0] <= t_occ + sk_0:
+                                pos2 = bisect.bisect_right(eff_ts, t_occ + sk_0)
+                                if pos2 < len(timed_eff):
+                                    v2 = timed_eff[pos2][1]
+                                    _emit_link(
+                                        lg["obs_id"], v2["obs_id"], "precedes", "credential", f"account:{ek_val}",
+                                        str(v2.get("summary") or "same-account follow-on"), t0=v2.get("t0"), t1=v2.get("t1"),
+                                    )
 
     return {
         "anchor_node": anchor_node,

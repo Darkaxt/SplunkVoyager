@@ -1528,6 +1528,7 @@ def build_behaviour_and_hypotheses(
                 "ind_src": ind_src,
                 "kinds": {eff_kind},
                 "obs_ids": [oid_k] if oid_k else [],
+                "obs_start_t": ({oid_k: ot0} if oid_k else {}),
                 "eps": set(eps_o),
                 "ep_groups": {ep_group_by_id[e] for e in eps_o if ep_group_by_id.get(e) is not None},
                 "accts_canon": accts_c,
@@ -1543,6 +1544,8 @@ def build_behaviour_and_hypotheses(
             rec["kinds"].add(eff_kind)
             if oid_k and oid_k not in rec["obs_ids"]:
                 rec["obs_ids"].append(oid_k)
+            if oid_k and (oid_k not in rec["obs_start_t"] or (ot0 is not None and (rec["obs_start_t"][oid_k] is None or ot0 < rec["obs_start_t"][oid_k]))):
+                rec["obs_start_t"][oid_k] = ot0
             rec["eps"].update(eps_o)
             for e in eps_o:
                 if ep_group_by_id.get(e) is not None:
@@ -1641,44 +1644,15 @@ def build_behaviour_and_hypotheses(
         if u_src:
             benign_sources.add(u_src)
 
-    # 4b. Single shared hop eligibility graph (18.96 Requirement 1):
-    #     Stage D unions two effects ONLY through hops where `temporal.hop_status` returns `"ok"`:
-    #       (i) observations sharing the exact same canonical `origin_id` (one underlying event),
-    #       (ii) Stage C accepted anchor paths (`hypotheses[].hops` for `confirmed`/`plausible`),
-    #            re-evaluated through `temporal.hop_status` with `hub_before_fn`, skipping anchor_entry,
-    #       (iii) non-anchor links in `ev_model["links"]` where `temporal.hop_status` returns `"ok"`.
-    #     NEVER union on mere canvas connectivity (`context`), raw shared host/IP/account without an
-    #     eligible hop, rejected Stage C hops (`ambiguous`/`revoked`/`before`/`incomplete`/
-    #     `used_after_reset`/`gated_out`), future hub compromises (`t_comp > u_t`), or unknown order.
-    obs_parent: dict[str, str] = {}
-
-    def _obs_find(oid_x: str) -> str:
-        if oid_x not in obs_parent:
-            obs_parent[oid_x] = oid_x
-            return oid_x
-        root = oid_x
-        while obs_parent[root] != root:
-            root = obs_parent[root]
-        while obs_parent[oid_x] != root:
-            nxt = obs_parent[oid_x]
-            obs_parent[oid_x] = root
-            oid_x = nxt
-        return root
-
-    def _obs_union(a_id: str, b_id: str):
-        if not a_id or not b_id or a_id == b_id:
-            return
-        ra, rb = _obs_find(a_id), _obs_find(b_id)
-        if ra != rb:
-            obs_parent[rb] = ra
-
-    # (i) Observations belonging to the exact same canonical origin_id
-    for rec in effect_by_origin.values():
-        oids_m = rec["obs_ids"]
-        for oid_i in oids_m[1:]:
-            _obs_union(oids_m[0], oid_i)
-
-    anchor_id_str = str((ev_model or {}).get("anchor_id") or "")
+    # 4b. Time-respecting witnessed-path graph (18.97):
+    #     Corroboration and post-reset elimination NEVER use undirected union-find over individually
+    #     eligible hops (which would falsely bridge A(20)->B(0,50)->C(30) or link a post-reset use
+    #     to a pre-reset occurrence). Instead, build ONE static-gated directed adjacency using
+    #     `temporal.build_gated_adj` and traverse with `temporal.reachable_from` propagating the
+    #     exact arrival time `u_arr_t = t_next` through `temporal.hop_status` at every hop.
+    non_anchor_adj = temporal.build_gated_adj(
+        (ev_model or {}).get("links") or (), obs_by_id, hop_ctx, exclude_anchor=True,
+    )
     links_by_pair: dict[tuple[str, str, str], dict] = {}
     for lk in ((ev_model or {}).get("links") or ()):
         u_id = str(lk.get("from_obs") or "")
@@ -1687,7 +1661,14 @@ def build_behaviour_and_hypotheses(
         if u_id and v_id:
             links_by_pair[(u_id, v_id, ek)] = lk
 
-    # (ii) Stage C accepted anchor paths (`confirmed` / `plausible`), excluding anchor_entry root edges
+    # Verify Stage C accepted anchor paths (`confirmed` / `plausible`) reading the real `t0` key
+    # written by `temporal.build_temporal_model` (`t0`, never `t`), propagating `prev_t = t_nx`.
+    accepted_hop_arrivals: dict[tuple[str, str], float] = {}
+    adj_pairs = {
+        (u_id, str(lk.get("to_obs") or ""), str(lk.get("edge_kind") or "").lower())
+        for u_id, lks in non_anchor_adj.items()
+        for lk in lks
+    }
     for hyp in hypotheses.values():
         if str(hyp.get("status") or "").lower() not in ("confirmed", "plausible"):
             continue
@@ -1696,7 +1677,8 @@ def build_behaviour_and_hypotheses(
             u_id = str(h.get("from_obs") or "")
             v_id = str(h.get("to_obs") or "")
             ek = str(h.get("edge_kind") or "").lower()
-            t_hop = float(h["t"]) if h.get("t") is not None else None
+            raw_t0 = h.get("t0")
+            t_hop = float(raw_t0) if raw_t0 is not None else None
             u_o = obs_by_id.get(u_id)
             v_o = obs_by_id.get(v_id)
             if (
@@ -1709,37 +1691,34 @@ def build_behaviour_and_hypotheses(
             if lk_full.get("anchor_entry"):
                 prev_t = t_hop
                 continue
-            if u_o is not None and v_o is not None:
-                st_h, t_nx = temporal.hop_status(u_o, v_o, lk_full, hop_ctx, u_arr_t=prev_t)
-                if st_h == "ok":
-                    _obs_union(u_id, v_id)
-                    prev_t = t_nx if t_nx is not None else t_hop
-                else:
-                    prev_t = t_hop
-            else:
-                prev_t = t_hop
+            if u_o is None or v_o is None:
+                break
+            st_h, t_nx = temporal.hop_status(u_o, v_o, lk_full, hop_ctx, u_arr_t=prev_t)
+            if st_h != "ok" or t_nx is None:
+                break
+            accepted_hop_arrivals[(u_id, v_id)] = t_nx
+            prev_t = t_nx
+            if (u_id, v_id, ek) not in adj_pairs:
+                non_anchor_adj.setdefault(u_id, []).append(lk_full)
+                adj_pairs.add((u_id, v_id, ek))
 
-    # (iii) Non-anchor links evaluated through the SINGLE shared `temporal.hop_status` decision
-    for lk in ((ev_model or {}).get("links") or ()):
-        if lk.get("anchor_entry"):
-            continue
-        u_id = str(lk.get("from_obs") or "")
-        v_id = str(lk.get("to_obs") or "")
-        if not u_id or not v_id or u_id.startswith("ANCHOR:"):
-            continue
-        u_o = obs_by_id.get(u_id)
-        v_o = obs_by_id.get(v_id)
-        if u_o is None or v_o is None or str(u_o.get("kind") or "").lower() == "anchor":
-            continue
-        st_l, _ = temporal.hop_status(u_o, v_o, lk, hop_ctx)
-        if st_l == "ok":
-            _obs_union(u_id, v_id)
+    def _build_same_origin_peers() -> dict[str, list[str]]:
+        peers: dict[str, list[str]] = {}
+        for rec in effect_by_origin.values():
+            oids_m = rec["obs_ids"]
+            if len(oids_m) > 1:
+                for oid_i in oids_m:
+                    peers[oid_i] = [x for x in oids_m if x != oid_i]
+        return peers
 
-    # 4c. Strict post-reset weighing (18.96 Requirement 2):
+    same_origin_peers = _build_same_origin_peers()
+
+    # 4c. Strict time-respecting post-reset weighing (18.97):
     #     - A novel host or address after a password reset is a SUPPORTING ANOMALY (shown as such),
     #       NOT proof and NOT an effect.
-    #     - Recovery is eliminated ONLY when an independent, compatible effect (another effect kind
-    #       from a different independent source) is in the SAME eligible-hop chain as the reset use.
+    #     - Recovery is eliminated ONLY when a witnessed time-respecting path starting at the actual
+    #       `used_at` of the post-reset use (as arrival time on `logon_obs_id`) reaches an independent,
+    #       compatible effect from another source through `temporal.hop_status`.
     #     - Otherwise recovery stays credible (verdict benign or unknown with separating fact) and
     #       the Stage C "used after reset" badge stays intact.
     standalone_post_reset: list[dict] = []
@@ -1825,15 +1804,19 @@ def build_behaviour_and_hypotheses(
                 ),
             })
 
-        # Recovery is eliminated ONLY when an independent, compatible effect from a DIFFERENT
-        # independent source is in the SAME eligible-hop chain as this post-reset logon!
-        l_comp = _obs_find(l_oid) if l_oid else ""
+        # Witnessed time-respecting path starting strictly at `(l_oid, used_at)`:
+        # An earlier pre-reset occurrence of `l_oid` can NEVER reach or eliminate post-reset recovery!
+        reach_pru = (
+            temporal.reachable_from([(l_oid, used_at)], non_anchor_adj, hop_ctx, same_origin_peers=same_origin_peers)
+            if (l_oid and used_at is not None and l_oid in obs_by_id)
+            else {}
+        )
         has_linked_other_source_effect = bool(
-            l_comp
+            reach_pru
             and any(
                 rec["ind_src"] != pru_src
                 and bool(rec["kinds"] - {"used_after_reset", "cred_exposed"})
-                and any(_obs_find(m_oid) == l_comp for m_oid in rec["obs_ids"])
+                and any(m_oid in reach_pru for m_oid in rec["obs_ids"])
                 for rec in effect_by_origin.values()
             )
         )
@@ -1867,8 +1850,10 @@ def build_behaviour_and_hypotheses(
                 "t1": used_at,
             }
             _register_effect_origin(pru_obs, "used_after_reset", pru_src, orig_id)
-            if l_oid and pru_oid != l_oid:
-                _obs_union(l_oid, pru_oid)
+            if orig_id in effect_by_origin and pru_oid:
+                effect_by_origin[orig_id]["obs_start_t"][pru_oid] = used_at
+                if used_at is not None:
+                    effect_by_origin[orig_id]["t0"] = used_at
         else:
             if acct_periodic and not (new_host_after_reset or new_ip_after_reset):
                 maintenance_post_reset.append(pru)
@@ -1891,39 +1876,48 @@ def build_behaviour_and_hypotheses(
                         f"recovery: {pru_acct} logged on again to {h_lbl} after the password change (no new host or address)"
                     )
 
-    # 4d. Project the single eligible-hop observation components onto effect origins (linear O(N)).
-    #     Unlinked observations stay as separate chains (`unrelated`) and are NEVER dropped.
+    # 4d. Witnessed time-respecting causal chains (18.97 — NO union-find over edges!).
+    #     Process effect origins chronologically; for each unreached root, run `temporal.reachable_from`
+    #     using `hop_status` with propagated arrival times. Unlinked observations stay as their own
+    #     separate chains (`unrelated`) and are NEVER dropped.
+    same_origin_peers = _build_same_origin_peers()
     effect_list = sorted(
         effect_by_origin.values(),
         key=lambda r: (r["t0"] if r["t0"] is not None else float("inf"), r["origin_id"]),
     )
-    n_eff = len(effect_list)
-    parent = list(range(n_eff))
-
-    def _find(x: int) -> int:
-        while parent[x] != x:
-            parent[x] = parent[parent[x]]
-            x = parent[x]
-        return x
-
-    def _union(x: int, y: int):
-        rx, ry = _find(x), _find(y)
-        if rx != ry:
-            parent[ry] = rx
-
-    first_by_comp: dict[str, int] = {}
+    obs_to_eff_indices: dict[str, list[int]] = defaultdict(list)
     for idx_e, rec in enumerate(effect_list):
         for oid_m in rec["obs_ids"]:
-            comp_root = _obs_find(oid_m)
-            prev_i = first_by_comp.get(comp_root)
-            if prev_i is None:
-                first_by_comp[comp_root] = idx_e
-            else:
-                _union(prev_i, idx_e)
+            obs_to_eff_indices[oid_m].append(idx_e)
 
-    chains_by_root: dict[int, list[dict]] = defaultdict(list)
+    chains_by_root: dict[int, list[dict]] = {}
+    claimed_eff: set[int] = set()
     for idx_e, rec in enumerate(effect_list):
-        chains_by_root[_find(idx_e)].append(rec)
+        if idx_e in claimed_eff:
+            continue
+        starts_e: list[tuple[str, float]] = []
+        for oid_m in rec["obs_ids"]:
+            st_m = rec["obs_start_t"].get(oid_m)
+            if st_m is None and oid_m in obs_by_id:
+                st_m = temporal._first_obs_t(obs_by_id[oid_m])
+            if st_m is not None:
+                starts_e.append((oid_m, st_m))
+        reach_e = (
+            temporal.reachable_from(starts_e, non_anchor_adj, hop_ctx, same_origin_peers=same_origin_peers)
+            if starts_e
+            else {}
+        )
+        chain_indices: list[int] = [idx_e]
+        claimed_eff.add(idx_e)
+        reached_eff_set: set[int] = set()
+        for r_oid in reach_e:
+            for j in obs_to_eff_indices.get(r_oid, ()):
+                if j not in claimed_eff:
+                    reached_eff_set.add(j)
+        for j in sorted(reached_eff_set):
+            claimed_eff.add(j)
+            chain_indices.append(j)
+        chains_by_root[idx_e] = [effect_list[k] for k in chain_indices]
 
     def _fmt_names(items: list[str], noun_plural: str) -> str:
         if not items:
@@ -2404,7 +2398,59 @@ def build_behaviour_and_hypotheses(
     shown_contradictions = list(lead["contradictions"]) if lead else list(comp_contradictions + temporal_contradictions)
     shown_missing = list(lead["missing_prereqs"]) if lead else list(comp_missing)
 
-    all_exps = candidates + unrelated_exps
+    # Preserve un-eliminated post-reset recovery explanation even when an earlier unlinked pre-reset
+    # chain exists (18.97 (y)): pre-reset effects stay as their own chain, and post-reset recovery is
+    # NOT eliminated unless a time-respecting path from `used_at` reaches an independent effect.
+    recovery_exps: list[dict] = []
+    post_reset_recovery_out: list[dict] = []
+    if (standalone_post_reset or maintenance_post_reset) and lead_chain is not None:
+        is_maint = bool(maintenance_post_reset and not standalone_post_reset)
+        rec_verdict = "benign" if is_maint else "unknown"
+        rec_title = (
+            "Scheduled administration or maintenance after password change"
+            if is_maint
+            else "Authorized recovery after password change"
+        )
+        rec_summary = "; ".join(benign_notes) if benign_notes else (
+            "recovery after password change with no linked post-reset attack effect"
+        )
+        rec_reason = (
+            "post-reset logon matches established repeating maintenance schedule on usual host, no post-reset contradiction"
+            if is_maint
+            else "no independent attack effect reached from post-reset logon time; an execution or attack effect from another source linked to the post-reset session would separate them"
+        )
+        rec_exp = {
+            "exp_id": _stable_id("EXP", "recovery", len(standalone_post_reset), len(maintenance_post_reset)),
+            "kind": "recovery",
+            "title": rec_title,
+            "verdict": rec_verdict,
+            "severity": "low",
+            "confidence": "moderate" if is_maint else "insufficient",
+            "confidence_reason": rec_reason,
+            "observed_effects": len(maintenance_post_reset),
+            "independent_sources": len(maintenance_post_reset),
+            "contradictions": [],
+            "missing_prereqs": [],
+            "supporting_eps": [],
+            "supporting_obs": [str(p.get("logon_obs_id") or "") for p in (standalone_post_reset + maintenance_post_reset) if p.get("logon_obs_id")],
+            "supporting_facts": [],
+            "plain_summary": rec_summary,
+            "calibration_note": CALIBRATION_NOTE,
+        }
+        recovery_exps.append(rec_exp)
+        post_reset_recovery_out.append({
+            "verdict": rec_verdict,
+            "title": rec_title,
+            "reason": rec_reason,
+            "summary": rec_summary,
+        })
+        alternatives.append({
+            "kind": "recovery",
+            "title": rec_title,
+            "reason": rec_summary,
+        })
+
+    all_exps = candidates + recovery_exps + unrelated_exps
     exp_rows = []
     for e in all_exps:
         exp_rows.append({
@@ -2446,6 +2492,8 @@ def build_behaviour_and_hypotheses(
         "coverage_notes": coverage_notes,
         "episode_context": episode_context,
         "unlocked_post_lockout": unlocked_post_lockout,
+        "post_reset_recovery": post_reset_recovery_out,
+        "accepted_hop_arrivals": accepted_hop_arrivals,
         "behaviour": beh_rows,
         "origins": origins,
         "explanations": exp_rows,
