@@ -1182,6 +1182,23 @@ def _sec_executive(snap, scrub, creds=None):
     answers = _filter_exec_answers(snap.get("answers") or [], creds=creds)
     actions = snap.get("actions") or []
     out = ['<section class="pdf-sec pdf-break" id="sec-exec"><h2>1. Executive Summary</h2>']
+    beh = snap.get("behaviour") if isinstance(snap, dict) else None
+    if isinstance(beh, dict) and beh.get("lead_line"):
+        out.append(f'<p class="pdf-callout"><strong>{_e(scrub(beh["lead_line"]))}</strong>'
+                   + (f'<br><span class="pdf-muted">{_e(scrub(beh.get("status_line") or ""))}</span>' if beh.get("status_line") else '')
+                   + '</p>')
+        c_items = (
+            [f'<li><strong>Contradiction:</strong> {_e(scrub(c))}.</li>' for c in (beh.get("contradictions") or ())]
+            + [f'<li><strong>Missing prerequisite:</strong> {_e(scrub(m))}.</li>' for m in (beh.get("missing_prereqs") or ())]
+        )
+        if c_items:
+            out.append('<ul class="pdf-ans-list">' + "".join(c_items) + '</ul>')
+        alts = beh.get("alternatives") or []
+        if alts:
+            out.append('<ul class="pdf-ans-list">' + "".join(
+                f'<li><strong>Alternative ({_e(scrub(a.get("title") or ""))}):</strong> {_e(scrub(a.get("reason") or ""))}.</li>'
+                for a in alts
+            ) + '</ul>')
     if answers:
         out.append('<div class="pdf-ans-grid">')
         for a in answers:
@@ -2841,9 +2858,12 @@ PDF_JS = """(function(){
 })();"""
 
 
-def render_pdf_report(title, snap, creds=None, marked=None, slug="", report_version=33, positions=None, options=None):
+def render_pdf_report(title, snap, creds=None, marked=None, slug="", report_version=None, positions=None, options=None):
     """Build the complete Workspace-powered printable PDF report HTML with Cover, Index,
     per-section page breaks, hyperlinked uncollapsed E## references, and full command/raw detail."""
+    if report_version is None:
+        from voyager.analyzers import incident as _inc
+        report_version = _inc.REPORT_VERSION
     marked_list = list(marked or [])
     marked_set = set(marked_list)
     scrub = _make_scrubber(creds, snap=snap)

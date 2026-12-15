@@ -2626,6 +2626,7 @@ def _compute_compromise_chains(
         ev_model["coverage"] = ev_cov
     if isinstance(ev_out, dict):
         ev_out["ev_model"] = ev_model
+        ev_out["compromised_hosts"] = dict(ev_in.get("compromised_hosts") or {})
         if ev_cov is not None:
             ev_out["coverage"] = ev_cov
 
@@ -4163,6 +4164,28 @@ def snapshot(res, model, title=None, ed=None, log=None, ev_out=None):
         cov_map["temporal_evidence"] = ev_cov
         if isinstance(res, dict):
             res.setdefault("coverage", {})["temporal_evidence"] = ev_cov
+    # Stage D: causal behavioural profiling, independent origins, and explainable competing hypotheses
+    from voyager.analyzers.incident import behaviour as _beh
+    beh_res = _beh.build_behaviour_and_hypotheses(
+        ed, res, model, ev_holder_snap.get("ev_model"),
+        {"episodes": out_eps, "compromised_hosts": ev_holder_snap.get("compromised_hosts") or {}},
+    )
+    beh_summary = {
+        "verdict": beh_res["verdict"],
+        "lead": beh_res["lead"],
+        "lead_line": beh_res["lead_line"],
+        "status_line": beh_res["status_line"],
+        "contradictions": beh_res["contradictions"],
+        "missing_prereqs": beh_res["missing_prereqs"],
+        "alternatives": beh_res["alternatives"],
+        "episode_context": beh_res["episode_context"],
+        "unlocked_post_lockout": beh_res["unlocked_post_lockout"],
+        "origins_count": len(beh_res["origins"]),
+        "behaviour_count": len(beh_res["behaviour"]),
+    }
+    ev_holder_snap["behaviour"] = beh_res
+    if isinstance(res, dict):
+        res["behaviour"] = beh_summary
     # Rebuild relations with final reconciled assessment tiers so graph link colors match Credentials/Blast-Radius 100%
     relations = _build_relations(out_eps, model.get("creds") or [], cred_key_map, logon_rows, http_analysis, keys,
                                  label_to_cred=label_to_cred, cmd_ids_links=cmd_ids_links, assessment=assessment,
@@ -4217,6 +4240,7 @@ def snapshot(res, model, title=None, ed=None, log=None, ev_out=None):
         "windows_analysis": windows_analysis,
         "kerberos_analysis": kerberos_analysis,
         "coverage": cov_map,
+        "behaviour": beh_summary,
         "assessment": {k: v for k, v in assessment.items() if k != "by_ref"},
         "kpis": kpis,
         "how_it_started": inc.how_it_started(ep),
@@ -4529,14 +4553,17 @@ def save(ed, res, model, report_html=None, title=None, log=None):
                 con.execute("INSERT OR REPLACE INTO ws_snapshot VALUES ('report_html', ?)", (report_html,))
     finally:
         con.close()
-    # Persist the EXACT unified `temporal.build_temporal_model` result into ev_* on write path ONLY.
+    # Persist the EXACT unified `temporal.build_temporal_model` + Stage D `behaviour` results on write path ONLY.
     # Never swallow persistence errors silently: surface them as coverage -> "Not fully checked".
     persist_err = None
     try:
-        from voyager.analyzers.incident import temporal
+        from voyager.analyzers.incident import behaviour as _beh, temporal
         ev_model = ev_holder.get("ev_model")
         if isinstance(ev_model, dict):
             temporal.persist_evidence(Path(ed) / "mapper.db", ev_model)
+        beh_full = ev_holder.get("behaviour")
+        if isinstance(beh_full, dict):
+            _beh.persist_behaviour(Path(ed) / "mapper.db", beh_full)
     except Exception as exc:
         persist_err = exc
         plog.emit(f"Workspace: temporal evidence persistence failed ({type(exc).__name__}: {exc})")

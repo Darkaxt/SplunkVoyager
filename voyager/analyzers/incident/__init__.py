@@ -87,7 +87,7 @@ _UNVERIFIED_BURST_RULES = frozenset({
 })
 # the report's format: raised when a release changes what the report says, so opening an investigation writes its
 # report again once (L6); not the app version, so an unrelated update rewrites nothing
-REPORT_VERSION = 59                       # Release 18.87: Uncapped per-event auth_block inference, content-addressed obs_ids with proof lineage, non-chaining exact-witness buckets, principal-scoped post-reset badges
+REPORT_VERSION = 60                       # Release 18.89: Stage D causal behavioural baselines, independent origins, explainable competing hypotheses, legitimate reactivation weighing, and v59 straddling-lockout regeneration
 SEV_ORDER = {"high": 0, "medium": 1, "low": 2}
 
 _KEY = re.compile(r"(-----BEGIN [A-Z ]*PRIVATE KEY-{0,5})(.*?)(-----END [A-Z ]*PRIVATE KEY-----|$)", re.S)
@@ -1286,6 +1286,8 @@ def scope(res, model):
                                           f"(its ref and tag), never in clear outside it."))
     out.append(("Confidence", "Links between episodes are inferred from shared entities; they are not proven. A "
                               "matched pattern shows an attempt, not its success."))
+    from voyager.analyzers.incident import behaviour as _beh
+    out.extend(_beh.scope_criteria())
     return out
 
 
@@ -1497,7 +1499,7 @@ def _id_links(items, cred=False):
     return out
 
 
-def _line(e, inside=True, tail=""):
+def _line(e, inside=True, tail="", ctx_note=""):
     """An episode in one line (the scenario, the lists) as a list item carrying its episode: id, time, source, what,
     the detections in it, its credentials, the key entity's role, the entities that link it, how it is linked and
     what confirms it; every episode and credential id a link (level 1 is clickable like the table and the cards)."""
@@ -1521,6 +1523,8 @@ def _line(e, inside=True, tail=""):
         out += ["; followed by "] + _id_links([(o["n"], f" via {mask(e['ents'][_via(o, e)])}") for o in e["led"]])
     for o, k in _confirms(e):
         out += ["; confirmed by ", _ref(o["n"]), f" in {o['source']} via {mask(o['ents'][k])}"]
+    if ctx_note:
+        out.append(f"; {ctx_note}")
     return (out + [tail + "."], [], {"data-ep": e["n"]})
 
 
@@ -1546,13 +1550,31 @@ def _key_figures(res, model, ep):
 
 
 def _forest(res, model, ep):
-    """Level 1: what happened, in one screen: key figures, the most likely scenario, the answers, what is not linked
-    to it, and the baseline folded."""
-    B = [("h", 2, "What happened", None), ("p", _key_figures(res, model, ep)), ("h", 3, "Most likely scenario", None)]
+    """Level 1: what happened, in one screen: lead explanation + status line, key figures, the most likely scenario,
+    the answers, what is not linked to it, and the baseline folded."""
+    beh = (res or {}).get("behaviour") if isinstance(res, dict) else None
+    ep_ctx = (beh or {}).get("episode_context") or {}
+    B = [("h", 2, "What happened", None)]
+    if isinstance(beh, dict) and beh.get("lead_line"):
+        B.append(("p", [("b", beh["lead_line"])]))
+        if beh.get("status_line"):
+            B.append(("p", beh["status_line"]))
+        c_bullets = []
+        for c_txt in (beh.get("contradictions") or ()):
+            c_bullets.append([("b", "Contradiction"), f": {c_txt}."])
+        for m_txt in (beh.get("missing_prereqs") or ()):
+            c_bullets.append([("b", "Missing prerequisite"), f": {m_txt}."])
+        if c_bullets:
+            B.append(("ul", c_bullets))
+        alts = beh.get("alternatives") or []
+        if alts:
+            B += [("h", 3, "Credible alternatives", None),
+                  ("ul", [[("b", a["title"]), f": {a['reason']}."] for a in alts])]
+    B += [("p", _key_figures(res, model, ep)), ("h", 3, "Most likely scenario", None)]
     if not ep["all"]:
         B.append(("p", NO_EPISODE))
     elif ep["groups"]:
-        B.append(("ol", [_line(e) for e in ep["groups"][0]]))
+        B.append(("ol", [_line(e, ctx_note=ep_ctx.get(e["n"], "")) for e in ep["groups"][0]]))
     else:
         B.append(("p", "No two episodes share an entity other than the key entities: no scenario links them. Every "
                        "episode is listed below and in the episode table, by time."))
@@ -1560,13 +1582,14 @@ def _forest(res, model, ep):
         B += [("h", 3, "Other linked episodes", None),
               ("p", "Episodes linked to each other through a shared entity, but not to the scenario above; each group "
                     "in time order.")]
-        B.append(("ul", [(f"{g[0]['n']} to {g[-1]['n']} ({_plural(len(g), 'episode')})", [("ol", [_line(e) for e in g])])
+        B.append(("ul", [(f"{g[0]['n']} to {g[-1]['n']} ({_plural(len(g), 'episode')})",
+                          [("ol", [_line(e, ctx_note=ep_ctx.get(e["n"], "")) for e in g])])
                          for g in ep["groups"][1:]]))
     B += [("h", 3, "Answers", None), ("ul", [[("b", k), f": {v}"] for k, v in summary(res, model)])]
     if ep["unlinked"]:
         B += [("h", 3, "Not linked to the scenario", None),
               ("p", "Episodes no other episode shares an entity with; a high-severity one first."),
-              ("ul", [_line(e, tail=f" ({_sev_word(e)})") for e in ep["unlinked"]])]
+              ("ul", [_line(e, tail=f" ({_sev_word(e)})", ctx_note=ep_ctx.get(e["n"], "")) for e in ep["unlinked"]])]
     if ep["baseline"]:
         B.append(("details", f"Baseline: {_plural(len(ep['baseline']), 'episode')} recurring over the period or "
                              f"before the scenario began, sharing no entity with it",
@@ -2178,7 +2201,7 @@ class Incident(Analyzer):
         from voyager.analyzers.incident import coverage, workspace
         workspace.save(ed, res, model, body_of(page), title=title, log=plog)   # spec R8: the workspace's one store, its live report
         te_cov = (res.get("coverage") or {}).get("temporal_evidence") or {}
-        if te_cov.get("status") in coverage.INCOMPLETE_STATES or res.get("post_reset_alerts"):
+        if te_cov.get("status") in coverage.INCOMPLETE_STATES or res.get("post_reset_alerts") or res.get("behaviour"):
             _write(out / "incident_report.md", _outside(markdown(title, res, model), "\n## Credentials found", "\n## ",
                                                         cmask))
             page = _outside(render_html(title, res, model), "<h2>Credentials found</h2>", "<h2", cmask)
