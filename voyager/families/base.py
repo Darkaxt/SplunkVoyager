@@ -280,16 +280,19 @@ class Metrics:
 
 
 def lazy_template(s: str, fmt: str):
-    """The event's template as json, computed once and only if a family did not read the event."""
+    """The event's template as json, computed once and only if a family did not read the event
+    (or when profiling top-level lines and unwrapped container log payloads)."""
     memo = []
 
     def get():
         if not memo:
             t, f = s, fmt
+            unwrapped = False
             if fmt == "json":                        # a container record: the template of the event it carries
                 payload, head = envelope(s)
                 if head is not None:
-                    t, f = payload, detect_format(payload)
-            memo.append(json.dumps(template(t, f)) if f in ("kv", "syslog", "text") else None)
+                    t, f, unwrapped = payload, detect_format(payload), True
+            ok = f in ("kv", "syslog", "text") or (unwrapped and f == "json")
+            memo.append(json.dumps(template(t, f)) if ok else None)
         return memo[0]
     return get

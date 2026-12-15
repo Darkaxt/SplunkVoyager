@@ -439,7 +439,7 @@ class Profile:
     MAX_KEYS = 500                                    # keys that are data (one per address or user) stop here
     SAMPLES = 5
     MAX_TEMPLATES = 500
-    VERSION = 3                                       # K7 (2), V11 (3): earlier profiles are made again
+    VERSION = 4                                       # K7 (2), V11 (3), container inner templates (4): earlier profiles are made again
 
     def __init__(self):
         self.samples: list = []
@@ -482,12 +482,21 @@ class Profile:
             self._sampler.add(s, fmt, pairs, tmpl)
         if len(self.samples) < self.SAMPLES:
             self.samples.append(pieces(s, fmt == "xml"))
-        if fmt in ("kv", "syslog", "text"):
+        if fmt in ("kv", "syslog", "text") or (fmt == "json" and '"log"' in s):
             t = tmpl()
-            if t in self.templates or len(self.templates) < self.MAX_TEMPLATES:
-                self.templates[t] += 1
-            else:
-                self.other_templates += 1
+            if t is not None:
+                if t in self.templates or len(self.templates) < self.MAX_TEMPLATES:
+                    self.templates[t] += 1
+                else:
+                    self.other_templates += 1
+        leak_pairs = pairs
+        if fmt == "json" and '"log"' in s:
+            from voyager.families.envelope import envelope
+            payload, head = envelope(s)
+            if head is not None and payload:
+                inner_pairs = fields(payload, detect_format(payload))
+                if inner_pairs:
+                    leak_pairs = list(pairs) + list(inner_pairs)
         seen = set()
         for k, v in pairs:
             slot = self.keys.get(k)
@@ -514,7 +523,7 @@ class Profile:
             j = self._rng.randrange(self.events)
             if j < self._RESERVOIR:
                 self._lengths[j] = n
-        return pairs
+        return leak_pairs
 
     def to_dict(self) -> dict:
         ls = sorted(self._lengths)

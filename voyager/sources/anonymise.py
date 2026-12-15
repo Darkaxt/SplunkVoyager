@@ -263,8 +263,8 @@ def render(pseudonym: str, profile: dict, splunk_says: dict | None, values, name
         lines[fence("".join(x for _, x in normalize([shown(kind, x) for kind, x in ps])))] += n
     if lines:                                                           # K4
         add(["", "### Line templates", "",
-             "The first line of each key=value, syslog and free-text event, values replaced by their shape (lengths "
-             "dropped, masked words joined), with its number of events.", "", "~~~"])
+             "The first line of each key=value, syslog, free-text, or unwrapped container log event, values replaced by "
+             "their shape (lengths dropped, masked words joined), with its number of events.", "", "~~~"])
         held = held_n = over = over_n = 0
         for line, n in sorted(lines.items(), key=lambda kv: (-kv[1], kv[0])):
             row = f"{n}\t{line}"
