@@ -817,6 +817,24 @@ def _batches(con, db):
                        "stopped and goes on when run again")
 
 
+def _sweep_seq(con, db):
+    """Remove the entity and kind names no seq_bin row uses any more, after a removal took seq_bin rows (marked in
+    the same commit, so a removal stopped before this finishes it next time). One read of seq_bin, in the same write
+    transaction as the deletes so no pull can start using a name between them; the names are few."""
+    if not con.execute("SELECT 1 FROM mapper_meta WHERE key = 'seq_sweep'").fetchone():
+        return
+    con.execute("BEGIN IMMEDIATE")
+    lows, sigs = set(), set()
+    for lo, sg in con.execute("SELECT low, sig FROM seq_bin"):
+        lows.add(lo)
+        sigs.add(sg)
+    for t, used in (("seq_low", lows), ("seq_sig", sigs)):
+        con.executemany(f"DELETE FROM {t} WHERE id = ?",
+                        [(i,) for (i,) in con.execute(f"SELECT id FROM {t}").fetchall() if i not in used])
+    con.execute("DELETE FROM mapper_meta WHERE key = 'seq_sweep'")
+    _batches(con, db)
+
+
 def drop(cdir, prefix, batch=None):
     """Forget what the runs at or under `prefix` (a folder relative to the case) kept: called when that folder is
     removed (pulled again, new range, value removed, search discarded).
@@ -873,8 +891,11 @@ def drop(cdir, prefix, batch=None):
                                                                                   if r[n] is not None])
                 con.executemany(f"DELETE FROM {t} WHERE {' AND '.join(k + ' = ?' for k in key)}",
                                 [r[:n] for r in rows])
+                if t == "seq_bin":                      # its entity and kind names may now be used by nothing
+                    con.execute("INSERT OR REPLACE INTO mapper_meta VALUES ('seq_sweep', '1')")
                 cur = rows[-1][:n]
                 _batches(con, p)
+        _sweep_seq(con, p)
         con.execute("BEGIN IMMEDIATE")
         for a in found:                                  # what each analyzer keeps elsewhere (normally nothing left)
             try:

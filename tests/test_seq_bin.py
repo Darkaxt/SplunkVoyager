@@ -115,6 +115,22 @@ class SeqBinTest(unittest.TestCase):
         self.assertEqual(_decoded(con), sorted(r for r in ROWS if r[0] == RUN_B))
         self.assertEqual(con.execute("SELECT count(*) FROM ent_kind_bin").fetchone()[0], 0)
         self.assertEqual([r[0] for r in con.execute("SELECT run FROM seq_pair")], [RUN_B])
+        # the names only the removed pull used go with it; the ones the other pull shares stay
+        self.assertEqual(sorted(r[0] for r in con.execute("SELECT low FROM seq_low")), ["srv01.example"])
+        self.assertEqual(sorted(r[0] for r in con.execute("SELECT sig FROM seq_sig")), ["sig_A", "sig_D"])
+        con.close()
+
+    def test_a_removal_stopped_before_the_names_finishes_them_next_time(self):
+        ed, con = _case(self)
+        with con:
+            mapper_store.write_seq(con, RUN_B, [r[1:] for r in ROWS if r[0] == RUN_B])
+            con.execute("INSERT INTO seq_low (low) VALUES ('jdoe')")    # left by a removal stopped half way
+            con.execute("INSERT INTO mapper_meta VALUES ('seq_sweep', '1')")
+        con.close()
+        mapper_store.drop(ed, "seeds/09_none")
+        con = sqlite3.connect(ed / "mapper.db")
+        self.assertEqual([r[0] for r in con.execute("SELECT low FROM seq_low")], ["srv01.example"])
+        self.assertIsNone(con.execute("SELECT 1 FROM mapper_meta WHERE key = 'seq_sweep'").fetchone())
         con.close()
 
 
