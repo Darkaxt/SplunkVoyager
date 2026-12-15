@@ -1352,19 +1352,26 @@ def logon_line(lg, steps):
     return text + "."
 
 
+def logon_times(lg):
+    """{source: [successful logon times, other logon times]}, each sorted: what `_logons_in` counts. Numbers only, shared
+    with the events (a (time, result, source) tuple per logon held as much again as the times themselves)."""
+    out = {}
+    for e in lg:
+        if e["t"] is not None:
+            out.setdefault(e.get("sourcetype") or "", [[], []])[e["result"] != "success"].append(e["t"])
+    for ok, bad in out.values():
+        ok.sort()
+        bad.sort()
+    return out
+
+
 def _logons_in(res, f):
     """The logons of a change's own source inside its window: "N successful and M failed logons", or ""."""
-    times = (res.get("logons") or {}).get("times") or []
     t0, t1 = f["t0"], f["t1"]
     ok = bad = 0
     if t0 is not None and t1 is not None:
-        for _, r, st in times[bisect.bisect_left(times, (t0,)):bisect.bisect_right(times, (t1, "\uffff"))]:
-            if st != f.get("st"):
-                continue
-            if r == "success":
-                ok += 1
-            else:
-                bad += 1
+        ok, bad = (bisect.bisect_right(ts, t1) - bisect.bisect_left(ts, t0)
+                   for ts in ((res.get("logons") or {}).get("times") or {}).get(f.get("st"), ([], [])))
     return f"{ok:,} successful and {bad:,} failed logons" if ok or bad else ""
 
 
@@ -2186,6 +2193,9 @@ class Incident(Analyzer):
         plog = _make_plog(options.get("log"))
         plog.emit("Starting incident report generation...", stage="Incident report: starting")
         res, model, wins, lg = prepare(ed, log=plog)
+        from voyager.analyzers.auth import facts_of
+        lg_facts = facts_of(lg)         # all the logon events are needed for: not held through workbook and workspace
+        del lg
         title = options.get("title") or self.title
         out = Path(out_dir)
         from voyager import cred_seeds
@@ -2229,7 +2239,7 @@ class Incident(Analyzer):
                                                             cmask))
                 page = _outside(render_html(title, res, model), "<h2>Credentials found</h2>", "<h2", cmask)
                 _write(out / "incident_report.html", page)
-        write_facts(out, res, lg)
+        write_facts(out, res, lg_facts)
         ep = model["episodes"]
         plog.emit(f"Incident report complete in {plog.elapsed()} "
                   f"({len(model['steps'])} steps, {len(ep['all'])} episodes, {len(wins)} windows, "
@@ -2346,8 +2356,7 @@ def prepare(ed, res=None, log=None):
                 hc[1] += 1
     res["logons"] = {"analysis": an, "after": logons.after_failures(lg, all_events=all_auth, lockout_ctx=lk_ctx), "rows": logons.account_rows(an),
                      "acct_hourly": {k: [[h, c[0], c[1], c[2]] for h, c in sorted(v.items())] for k, v in acct_hr.items()},
-                     "times": sorted((e["t"], e["result"], e.get("sourcetype") or "") for e in lg
-                                     if e["t"] is not None),
+                     "times": logon_times(lg),
                      # the named sources (a parser may file a name as the address): the digest's placeholders
                      "src_hosts": sorted({v for e in lg for v in (e.get("src_host"), e.get("src_ip"))
                                           if v and not re.fullmatch(r"[0-9.]+|.*:.*", v)})}
@@ -2457,13 +2466,13 @@ def write_workbook(path, res, wins, ed, cmask=None, log=None):
     write_xlsx(path, [(name, cols, plog.wrap_rows(name, gen)) for name, cols, gen in sheets])
 
 
-def write_facts(out, res, lg):
-    """J2: both analyzers' facts in one incident_facts.json, their evidence the incident workbook."""
+def write_facts(out, res, lg_facts):
+    """J2: both analyzers' facts in one incident_facts.json, their evidence the incident workbook. `lg_facts`: the
+    logon events' facts (auth.facts_of)."""
     from voyager.analyzers import facts as fx
     from voyager.analyzers.anomalies import report as an_report
-    from voyager.analyzers.auth import facts_of
     ents, rels = {}, []
-    for es, rs in (an_report._facts(res), facts_of(lg)):
+    for es, rs in (an_report._facts(res), lg_facts):
         for e in es:
             ents.setdefault((e["kind"], e["id"]), e)
         rels += [dict(r, evidence="incident_events.xlsx") for r in rs]

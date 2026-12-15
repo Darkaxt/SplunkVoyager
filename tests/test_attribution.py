@@ -62,19 +62,21 @@ class WindowAttributionTest(unittest.TestCase):
         self.model = {"context": [self.w], "steps": [self.same, self.other, self.later]}
 
     def test_a_change_holds_the_detections_of_its_own_source_and_time(self):
-        # spec R6: a detection inside a change's window in its own source is part of that change's episode; the
-        # same hour in another source, or the same source weeks later, is an episode of its own
+        # spec R6 as 18.80 made it strict: time alone is not a link. A detection in a change's window in its own
+        # source with no entity in common is that change's context, not part of it; the same hour in another
+        # source, or the same source weeks later, is not even context
         from voyager.analyzers.incident import episodes
         ep = episodes.build({}, self.model)
         w = next(e for e in ep["all"] if e["kind"] == "change")
-        self.assertEqual(w["inside"], [self.same])
-        self.assertEqual(self.same["n"], w["n"])
+        self.assertEqual(w["inside"], [])
+        self.assertEqual(w["context"], [self.same])
         alone = [e["obj"] for e in ep["all"] if e["kind"] == "detection"]
-        self.assertEqual(sorted(s["f"]["id"] for s in alone), ["d2", "d3"])
+        self.assertEqual(sorted(s["f"]["id"] for s in alone), ["d1", "d2", "d3"])
 
     def test_a_change_counts_the_logons_of_its_own_source(self):
         from voyager.analyzers import incident
-        res = {"logons": {"times": [(T + H, "success", "access"), (T + H, "failure", "shell")]}}
+        res = {"logons": {"times": incident.logon_times([dict(t=T + H, result="success", sourcetype="access"),
+                                                         dict(t=T + H, result="failure", sourcetype="shell")])}}
         self.assertEqual(incident._logons_in(res, self.w["f"]), "1 successful and 0 failed logons")
 
 

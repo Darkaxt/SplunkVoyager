@@ -621,7 +621,11 @@ class PrincipalResolver:
         self.sid_canonical: dict[str, str] = {}
         self.sid_canonical_by_member: dict[str, str] = {}
         self.bare_unambiguous: dict[str, str] = {}
-        self._records: list[tuple[str, str, str, str, str, bool, str]] = []
+        # one entry per distinct input, in first-seen order: every answer is a set or first-seen choice over them, so
+        # repeating an input (one per event) changes nothing and used to hold a parsed copy per event
+        self._records: dict[tuple[str, str, str, str, str, bool, str], None] = {}
+        self._seen: set[tuple] = set()
+        self._resolved: dict[tuple, str] = {}
         self._finalized = False
 
     def register_host(self, host: str | None):
@@ -639,6 +643,10 @@ class PrincipalResolver:
         is_local_sam: bool = False,
         scope: str = "",
     ):
+        key = (raw_acct, domain, host, sid, is_local_sam, scope)
+        if key in self._seen:
+            return
+        self._seen.add(key)
         self._finalized = False
         hs = _host_short(host)
         if hs:
@@ -656,7 +664,7 @@ class PrincipalResolver:
                 self.realms_by_root.setdefault(dom_root, set()).add(dom)
             if (hs and dom_root != hs) or ("." in dom and not (hs and dom_root == hs)):
                 self.ad_domain_roots.add(dom_root)
-        self._records.append((raw_low, bare, dom, hs, sid_l, bool(is_local_sam), scope))
+        self._records[(raw_low, bare, dom, hs, sid_l, bool(is_local_sam), scope)] = None
 
     def _preliminary_canon(self, raw_low: str, bare: str, dom: str, hs: str, is_local_sam: bool) -> tuple[str, bool, str]:
         """Return `(prelim_canon, is_local, loc_host)`."""
@@ -686,6 +694,7 @@ class PrincipalResolver:
     def finalize(self):
         if self._finalized:
             return
+        self._resolved.clear()
         self.domains_for_bare.clear()
         self.locals_for_bare.clear()
         self.sid_members.clear()
@@ -746,6 +755,13 @@ class PrincipalResolver:
         is_local_sam: bool = False,
     ) -> str:
         self.finalize()
+        key = (raw_acct, domain, host, sid, is_local_sam)
+        got = self._resolved.get(key)
+        if got is None:
+            got = self._resolved[key] = self._resolve(raw_acct, domain, host, sid, is_local_sam)
+        return got
+
+    def _resolve(self, raw_acct, domain, host, sid, is_local_sam) -> str:
         raw_low = str(raw_acct or "").strip().lower()
         if not raw_low or raw_low in _IGNORED_ACCTS:
             return ""
