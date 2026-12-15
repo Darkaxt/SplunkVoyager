@@ -2297,6 +2297,12 @@ class StageDBehaviourAndHypothesesTests(unittest.TestCase):
         cov_txt = (out.get("status_line", "") + " " + " ".join(out.get("coverage_notes") or ())).lower()
         self.assertIn("role not measured", cov_txt,
                       f"source without canonical role fields must report 'role not measured' in coverage: {out}")
+        # Stage E: the verdict's status line stays short; what was not measured is told once, under Scope and limits
+        self.assertNotIn("not measured", out["status_line"])
+        self.assertNotIn("supporting context", out["status_line"])
+        scope_txt = " ".join(v for _, v in incident.scope(
+            {"behaviour": {"coverage_notes": out["coverage_notes"]}}, {"steps": [], "context": []}))
+        self.assertIn("role not measured", scope_txt)
 
         # REPORT_VERSION >= 65 rejects stored v64
         self.assertGreaterEqual(incident.REPORT_VERSION, 65)

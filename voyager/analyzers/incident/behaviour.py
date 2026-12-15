@@ -53,6 +53,7 @@ from __future__ import annotations
 import bisect
 import hashlib
 import json
+import re
 import sqlite3
 import statistics
 from collections import defaultdict
@@ -2390,10 +2391,11 @@ def build_behaviour_and_hypotheses(
         lead_conf = lead["confidence"]
         lead_conf_reason = lead["confidence_reason"]
 
-    status_line = (
-        f"Severity {lead_sev} · confidence {lead_conf} ({lead_conf_reason}) · "
-        f"coverage {cov_word} ({cov_reason})"
-    )
+    # the verdict's line stays short: its supporting facts are the episodes and tables, and what the coverage left
+    # out is told once, under Scope and limits (a status line naming them was withheld whole in the digest)
+    conf_core = re.sub(r"coverage incomplete \(.*\)$", "coverage incomplete",
+                       lead_conf_reason.split("; supporting context:", 1)[0])
+    status_line = f"Severity {lead_sev} · confidence {lead_conf} ({conf_core}) · coverage {cov_word}"
 
     shown_contradictions = list(lead["contradictions"]) if lead else list(comp_contradictions + temporal_contradictions)
     shown_missing = list(lead["missing_prereqs"]) if lead else list(comp_missing)

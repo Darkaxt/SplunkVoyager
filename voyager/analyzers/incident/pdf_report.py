@@ -1199,7 +1199,9 @@ def _sec_executive(snap, scrub, creds=None):
                 f'<li><strong>Alternative ({_e(scrub(a.get("title") or ""))}):</strong> {_e(scrub(a.get("reason") or ""))}.</li>'
                 for a in alts
             ) + '</ul>')
-        unrels = beh.get("unrelated") or []
+        # said once: activity the scenario or another linked group tells is not called unrelated as well
+        told = {e.get("id") for e in (snap.get("episodes") or []) if e.get("state") == "chain"}
+        unrels = [u for u in beh.get("unrelated") or [] if not told & set(u.get("episodes") or ())]
         if unrels:
             out.append('<ul class="pdf-ans-list">' + "".join(
                 f'<li><strong>Unrelated ({_e(scrub(u.get("title") or ""))}):</strong> {_e(scrub(u.get("summary") or ""))}</li>'

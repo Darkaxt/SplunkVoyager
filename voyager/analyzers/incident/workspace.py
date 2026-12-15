@@ -4253,7 +4253,7 @@ def snapshot(res, model, title=None, ed=None, log=None, ev_out=None):
         "logons_locked": locked_accounts,
     }
 
-    return {
+    out_snap = {
         "version": VERSION,
         "title": str(title or "Incident report"),
         "keys": keys,
@@ -4284,6 +4284,13 @@ def snapshot(res, model, title=None, ed=None, log=None, ev_out=None):
         "actions": _structured_actions(model),
         "scope": [{"label": k, "text": v} for k, v in inc.scope(res, model)],
     }
+    # the report's opening story, from the same facts as the snapshot: the report and its digest tell one story
+    if isinstance(res, dict):
+        try:
+            res["what_happened"] = what_happened_narrative(res, model, out_snap, ep)
+        except Exception as exc:                         # noqa: BLE001 - the report goes on without its paragraph
+            res["what_happened"] = f"(summary paragraph unavailable: {type(exc).__name__} in what_happened_narrative)"
+    return out_snap
 
 
 def what_happened_narrative(res, model, snap, ep=None):

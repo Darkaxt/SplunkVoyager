@@ -1038,14 +1038,8 @@ def _incident(ed, res, masker, src_name, base, con, sources=()):
         ed, res, model, secrets, snap=snap, base=base, seed_keys=model.get("keys") or (),
         allow_snapshot=False,
     )
-    narrative = ""
-    if snap is not None:
-        try:
-            narrative = ws_mod.what_happened_narrative(res, model, snap, model.get("episodes"))
-        except Exception as exc:                         # noqa: BLE001 - report class + function only, never message/values
-            narrative = f"(summary paragraph unavailable: {type(exc).__name__} in what_happened_narrative)"
-    elif snap_err:
-        narrative = snap_err
+    # the story paragraph is the report's own (the snapshot sets it); only a failed snapshot is said here
+    narrative = snap_err if snap is None else ""
     labels = {}
     for f in res["findings"]:
         labels[f["source"]] = src_name((f["idx"], f["st"])).replace(" | ", " (") + ")"

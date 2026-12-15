@@ -176,6 +176,11 @@ class OneReportTest(unittest.TestCase):
         self.assertIn("| in the scenario |", rows["E4"])
         self.assertIn("| in another linked group |", rows["E9"])         # the guessing, not linked to the scenario
 
+    def test_what_happened_opens_with_the_story(self):
+        top = self.part("md", "What happened")
+        self.assertIn("The most likely attack chain is", top)
+        self.assertLess(top.index("The most likely attack chain is"), top.index("Key figures"))
+
     def test_how_it_started_counts_the_scenario_only(self):
         from voyager.analyzers import incident
         from voyager.analyzers.incident import episodes
@@ -278,6 +283,8 @@ class OneReportTest(unittest.TestCase):
         rep = body.split("### Incident report", 1)[1]
         for h in ("#### Episodes", "#### Logons", "Logon after failed attempts", "Event spike"):
             self.assertIn(h, rep)
+        # Stage E: the digest tells the report's own story, once (no paragraph of its own on top)
+        self.assertEqual(rep.count("The most likely attack chain is"), 1)
         for v in ("jdoe", "bastion-1", DRV, GUESS, STEADY, "linux_secure", "web-01"):
             self.assertNotIn(v, rep.lower())
 
@@ -386,6 +393,70 @@ class DigestLogonsTest(unittest.TestCase):
                 self.assertNotRegex(rep, rf"(?i)(?<![A-Za-z0-9]){v}(?![A-Za-z0-9])")
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
+
+
+class WhatHappenedOnceTest(unittest.TestCase):
+    """Stage E (real report): episodes told in the scenario or another linked group are never listed again as
+    'Other unrelated activity'; activity whose episodes are told nowhere else stays."""
+
+    def test_episodes_told_in_a_group_are_not_called_unrelated(self):
+        from unittest import mock
+
+        from voyager.analyzers import incident
+        from voyager.analyzers.incident import episodes
+
+        s1 = {"f": {"id": "m1", "rule": "web.sqli", "cat": "web", "title": "SQL injection", "sev": "high",
+                    "source": "web · access", "t0": 1000.0, "t1": 1000.0, "count": 1, "criterion": "sqli"},
+              "phase": "access", "hosts": ["web-01"], "ents": [("host", "web-01")], "hits": {1}, "creds": []}
+        s2 = {"f": {"id": "m2", "rule": "web.cmd", "cat": "web", "title": "Shell command", "sev": "high",
+                    "source": "os · shell", "t0": 1200.0, "t1": 1200.0, "count": 1, "criterion": "cmd"},
+              "phase": "execution", "hosts": ["web-01"], "ents": [("host", "web-01")], "hits": {2}, "creds": []}
+        o1 = {"f": {"id": "o1", "rule": "auth.guessing", "cat": "logon", "title": "Guessing", "sev": "medium",
+                    "source": "os · ssh", "t0": 2000.0, "t1": 2000.0, "count": 5, "criterion": "guess"},
+              "phase": "guessing", "hosts": ["bastion-1"], "ents": [("ip", "198.51.100.77")], "hits": {4}, "creds": []}
+        o2 = {"f": {"id": "o2", "rule": "auth.valid", "cat": "logon", "title": "Logon", "sev": "medium",
+                    "source": "os · ssh", "t0": 2100.0, "t1": 2100.0, "count": 1, "criterion": "ok"},
+              "phase": "valid", "hosts": ["bastion-1"], "ents": [("ip", "198.51.100.77")], "hits": {5}, "creds": []}
+        steps = [s1, s2, o1, o2]
+        model = {"keys": ["seed"], "steps": steps, "context": [], "wide": [], "creds": []}
+        ep = episodes.build({"period": [0, 5000], "windows": {}, "kinds": {}}, model, {"seed"})
+        self.assertEqual(len(ep["groups"]), 2)
+        scen, other = ep["groups"][0][0]["n"], ep["groups"][1][0]["n"]
+        res = {"behaviour": {"lead_line": "A lead.", "unrelated": [
+            {"title": "Told in the scenario", "summary": "s1", "episodes": [scen]},
+            {"title": "Told in another group", "summary": "s2", "episodes": [other]},
+            {"title": "Told nowhere else", "summary": "s3", "episodes": ["E99"]}]}}
+        with mock.patch.object(incident, "summary", return_value=[]),                 mock.patch.object(incident, "_key_figures", return_value=["k"]):
+            text = json.dumps(incident._forest(res, model, ep))
+        self.assertNotIn("Told in the scenario", text)
+        self.assertNotIn("Told in another group", text)
+        self.assertIn("Told nowhere else", text)
+
+    def test_the_story_opens_and_a_compromise_lead_is_not_told_twice(self):
+        from unittest import mock
+
+        from voyager.analyzers import incident
+        ep = {"all": [], "groups": [], "unlinked": [], "baseline": [], "chain": []}
+        res = {"what_happened": "The one story.", "behaviour": {
+            "verdict": "lead", "lead": {"kind": "compromise", "title": "Confirmed compromise activity"},
+            "lead_line": "The same chain told again.", "status_line": "Severity high · confidence strong (x) · coverage complete"}}
+        with mock.patch.object(incident, "summary", return_value=[]),                 mock.patch.object(incident, "_key_figures", return_value=["k"]):
+            text = json.dumps(incident._forest(res, {"creds": []}, ep))
+        self.assertLess(text.index("The one story."), text.index("Confirmed compromise activity"))
+        self.assertNotIn("The same chain told again.", text)
+        self.assertIn("confidence strong", text)
+
+    def test_an_undecided_verdict_still_says_what_would_separate(self):
+        from unittest import mock
+
+        from voyager.analyzers import incident
+        ep = {"all": [], "groups": [], "unlinked": [], "baseline": [], "chain": []}
+        res = {"what_happened": "The one story.", "behaviour": {
+            "verdict": "unknown", "lead": None, "lead_line": "Unknown — logs X would separate them.",
+            "status_line": "Severity low · confidence insufficient (y) · coverage complete"}}
+        with mock.patch.object(incident, "summary", return_value=[]),                 mock.patch.object(incident, "_key_figures", return_value=["k"]):
+            text = json.dumps(incident._forest(res, {"creds": []}, ep), ensure_ascii=False)
+        self.assertLess(text.index("The one story."), text.index("Unknown — logs X would separate them."))
 
 
 if __name__ == "__main__":

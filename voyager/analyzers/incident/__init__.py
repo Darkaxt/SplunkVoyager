@@ -87,7 +87,7 @@ _UNVERIFIED_BURST_RULES = frozenset({
 })
 # the report's format: raised when a release changes what the report says, so opening an investigation writes its
 # report again once (L6); not the app version, so an unrelated update rewrites nothing
-REPORT_VERSION = 68                       # Release 18.96: Stage D shares Stage C hop_status eligibility for chains, temporal hub guard, and strict post-reset corroboration
+REPORT_VERSION = 69                       # Release 19.4: one What happened story in the report and its digest, each thing once
 SEV_ORDER = {"high": 0, "medium": 1, "low": 2}
 
 _KEY = re.compile(r"(-----BEGIN [A-Z ]*PRIVATE KEY-{0,5})(.*?)(-----END [A-Z ]*PRIVATE KEY-----|$)", re.S)
@@ -1260,6 +1260,9 @@ def scope(res, model):
         for mod_key, cov in sorted(cov_map.items()):
             if mod_key not in coverage.MODULE_LABELS and isinstance(cov, dict):
                 out.append((f"Coverage: {mod_key}", coverage.format_line(cov) + "."))
+    beh_notes = ((res.get("behaviour") or {}).get("coverage_notes") or []) if isinstance(res.get("behaviour"), dict)         else []
+    if beh_notes:
+        out.append(("Coverage: behaviour", "; ".join(beh_notes) + "."))
     crit = {}                                      # one line per criterion, naming every title it was reported under
     for s in model["steps"] + model["context"]:
         crit.setdefault(s["f"]["criterion"], set()).add(s["f"]["title"])
@@ -1555,10 +1558,18 @@ def _forest(res, model, ep):
     beh = (res or {}).get("behaviour") if isinstance(res, dict) else None
     ep_ctx = (beh or {}).get("episode_context") or {}
     B = [("h", 2, "What happened", None)]
+    story_p = (res or {}).get("what_happened") if isinstance(res, dict) else None
+    if story_p:                                  # the one story, the same in the report and its digest
+        B.append(("p", story_p))
     if isinstance(beh, dict) and beh.get("lead_line"):
-        B.append(("p", [("b", beh["lead_line"])]))
-        if beh.get("status_line"):
-            B.append(("p", beh["status_line"]))
+        lead = beh.get("lead") or {}
+        if story_p and beh.get("verdict") == "lead" and lead.get("kind") == "compromise":
+            # the story already tells the chain: the verdict alone, not the chain a second time
+            B.append(("p", [("b", lead.get("title") or "Verdict"), ": " + (beh.get("status_line") or "")]))
+        else:
+            B.append(("p", [("b", beh["lead_line"])]))
+            if beh.get("status_line"):
+                B.append(("p", beh["status_line"]))
         c_bullets = []
         for c_txt in (beh.get("contradictions") or ()):
             c_bullets.append([("b", "Contradiction"), f": {c_txt}."])
@@ -1570,7 +1581,10 @@ def _forest(res, model, ep):
         if alts:
             B += [("h", 3, "Credible alternatives", None),
                   ("ul", [[("b", a["title"]), f": {a['reason']}."] for a in alts])]
-        unrels = beh.get("unrelated") or []
+        # each thing said once: activity whose episodes the scenario or another linked group tells is not called
+        # unrelated here as well
+        told = {e["n"] for g in ep["groups"] for e in g}
+        unrels = [u for u in beh.get("unrelated") or [] if not told & set(u.get("episodes") or ())]
         if unrels:
             B += [("h", 3, "Other unrelated activity", None),
                   ("ul", [[("b", u.get("title") or "Unrelated activity"), f": {u.get('summary') or ''}"] for u in unrels])]
