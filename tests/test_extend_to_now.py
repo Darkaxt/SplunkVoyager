@@ -340,6 +340,7 @@ class NetworkPendingIntegrityTests(unittest.TestCase):
             new = m2["windows"][1 + len(present):]
             self.assertTrue(new)
             self.assertTrue(all(w["state"] == "pending" for w in new))
+            self.assertTrue(all(pb["earliest"] <= w["earliest"] < w["latest"] <= pb["latest"] for w in new))
             self.assertEqual(sorted(m2["pending_backfill"]["window_ns"]),
                              sorted([w["n"] for w in present] + [w["n"] for w in new]))
             # a second Finish adds nothing
@@ -365,6 +366,15 @@ class NetworkPendingIntegrityTests(unittest.TestCase):
         self.check({"earliest": T_DEC01, "latest": T_DEC01 + 3 * D, "window_ns": [2, 3], "direction": "later"},
                    [_w(2, T_DEC01, T_DEC01 + D), _w(3, T_DEC01 + 2 * D, T_DEC01 + 3 * D)],
                    (T_NOV01, T_DEC01 + 3 * D))
+
+    def test_an_extension_with_no_window_ids_stays_pending(self):
+        self.check({"earliest": T_DEC01, "latest": T_DEC01 + 2 * D, "window_ns": [], "direction": "later"},
+                   [], (T_NOV01, T_DEC01 + 2 * D))
+
+    def test_a_window_outside_the_interval_never_takes_finish_past_its_end(self):
+        self.check({"earliest": T_DEC01, "latest": T_DEC01 + 2 * D, "window_ns": [2, 3], "direction": "later"},
+                   [_w(2, T_DEC01, T_DEC01 + D), _w(3, T_DEC01 + 5 * D, T_DEC01 + 6 * D)],
+                   (T_NOV01, T_DEC01 + 2 * D))
 
 
 if __name__ == "__main__":

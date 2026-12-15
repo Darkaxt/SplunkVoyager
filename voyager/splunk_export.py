@@ -648,6 +648,8 @@ def _pending_parts(data, pb):
     lo_end, hi_end = int(pb["earliest"]), int(pb["latest"])
     holes, cur = [], lo_end
     for lo, hi in sorted((int(w["earliest"]), int(w["latest"])) for w in ws):
+        if hi <= lo_end or lo >= hi_end:        # outside the recorded interval: covers none of it
+            continue
         lo, hi = max(lo, lo_end), min(hi, hi_end)
         if lo > cur:
             holes.append((cur, lo))
@@ -669,9 +671,6 @@ def pending_backfill_state(out_dir):
         return None
     pb = data.get("pending_backfill")
     if not isinstance(pb, dict):
-        return None
-    ns = set(pb.get("window_ns") or ())
-    if not ns:
         return None
     ws, missing, holes = _pending_parts(data, pb)
     rem = sum(1 for w in ws if w.get("state") != "done") + max(len(missing), len(holes))
