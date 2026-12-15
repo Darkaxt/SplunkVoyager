@@ -164,13 +164,33 @@ class _InvCompactLock:
         self.release()
 
 
-def _lock_path_for(ed: Path) -> Path:
-    return Path(ed) / "compact.lock"
+def _lock_path_for(path: Path) -> Path:
+    """Resolve the single per-investigation lock file `<inv>/compact.lock` from any investigation
+    folder, `entities/` folder, or `network/<run>` folder — never creates `entities/`."""
+    p = Path(path)
+    if p.name == "entities":
+        return p.parent / "compact.lock"
+    if p.parent.name == "network":
+        return p.parent.parent / "compact.lock"
+    return p / "compact.lock"
 
 
-def is_compaction_locked(ed: Path) -> bool:
-    """Non-blocking probe: returns True if another thread or process holds `entities/compact.lock`."""
-    lp = _lock_path_for(ed)
+def is_compaction_locked_in_process(path: Path) -> bool:
+    """Read-only probe (never acquires the OS lock) for whether a thread in this process holds
+    `<inv>/compact.lock`."""
+    lp = _lock_path_for(path)
+    if not lp.parent.is_dir():
+        return False
+    key = str(lp.resolve())
+    with _INV_LOCKS_GUARD:
+        return key in _INV_HELD_BY_THREAD
+
+
+def is_compaction_locked(path: Path) -> bool:
+    """Non-blocking probe: returns True if another thread or process holds `<inv>/compact.lock`."""
+    if is_compaction_locked_in_process(path):
+        return True
+    lp = _lock_path_for(path)
     if not lp.parent.is_dir():
         return False
     lock = _InvCompactLock(lp)
@@ -991,15 +1011,14 @@ def compact_network_run(nd: Path, log=None) -> dict:
     log = log or (lambda _m: None)
     nd = Path(nd)
     inv_ed = nd.parent.parent / "entities" if nd.parent.name == "network" else None
-    lock = _InvCompactLock(_lock_path_for(inv_ed)) if (inv_ed is not None and inv_ed.is_dir()) else None
-    if lock is not None:
-        if not lock.acquire():
-            before = _dir_size(nd)
-            return {
-                "converted": False, "removed_files": [], "bytes_before": before, "bytes_after": before,
-                "reclaimed_bytes": 0, "aborted": True, "failed": True, "busy": True,
-                "skipped": "compaction already running on this investigation",
-            }
+    lock = _InvCompactLock(_lock_path_for(nd))
+    if not lock.acquire():
+        before = _dir_size(nd)
+        return {
+            "converted": False, "removed_files": [], "bytes_before": before, "bytes_after": before,
+            "reclaimed_bytes": 0, "aborted": True, "failed": True, "busy": True,
+            "skipped": "compaction already running on this investigation",
+        }
     try:
         if inv_ed is not None and inv_ed.is_dir():
             rec_pending, rec_reason = _recovery_status(inv_ed)
@@ -1012,8 +1031,7 @@ def compact_network_run(nd: Path, log=None) -> dict:
                 }
         return _compact_network_run_locked(nd, log=log)
     finally:
-        if lock is not None:
-            lock.release()
+        lock.release()
 
 
 def _compact_network_run_locked(nd: Path, log=None) -> dict:
@@ -1868,7 +1886,7 @@ def compact_investigation(inv_dir, *, busy_runs=None, pre_swap_check=None, swap_
     busy = set(busy_runs or ())
     before = _dir_size(inv)
 
-    lock = _InvCompactLock(_lock_path_for(ed))
+    lock = _InvCompactLock(_lock_path_for(inv))
     if not lock.acquire():
         msg = "compaction already running on this investigation"
         log(f"Skipping compaction of {inv.name}: {msg}")

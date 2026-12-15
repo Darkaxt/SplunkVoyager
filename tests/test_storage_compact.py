@@ -1739,6 +1739,51 @@ class StorageCompactTest(unittest.TestCase):
             self.assertEqual(after_tree, before_tree,
                              f"{case_name}: blocked retry mutated files in the investigation tree!")
 
+    def test_network_only_investigation_does_not_create_entities_and_blocks_overlapping_direct_call(self):
+        """A network-only investigation (no entities/ folder) must never have entities/ created by
+        compaction locking, AND an overlapping direct compact_network_run call must return busy."""
+        import threading
+
+        inv = self.root / "case-net-only"
+        nd = inv / "network" / "net-only-1"
+        nd.mkdir(parents=True)
+        req_bytes = b'{"site":"app.example.test","uri_path":"/login","count":5}\n' * 10
+        req_sha = hashlib.sha256(req_bytes).hexdigest()
+        (nd / "requests.jsonl").write_bytes(req_bytes)
+        _make_valid_net_derived(nd, source_sha256=req_sha)
+        self.assertFalse((inv / "entities").exists())
+
+        ready = threading.Event()
+        release = threading.Event()
+        real_rem = sc._network_removable_inputs
+        res1_holder = []
+
+        def _paused_rem(d):
+            ready.set()
+            release.wait(timeout=15)
+            return real_rem(d)
+
+        def _run1():
+            with mock.patch.object(sc, "_network_removable_inputs", side_effect=_paused_rem):
+                res1_holder.append(sc.compact_network_run(nd))
+
+        t1 = threading.Thread(target=_run1)
+        t1.start()
+        self.assertTrue(ready.wait(timeout=10), "first compact_network_run did not reach barrier")
+        try:
+            res2 = sc.compact_network_run(nd)
+            self.assertTrue(res2.get("aborted"), f"overlapping direct compact_network_run must abort: {res2}")
+            self.assertTrue(res2.get("failed"), f"overlapping direct compact_network_run must fail: {res2}")
+            self.assertTrue(res2.get("busy"), f"overlapping direct compact_network_run must report busy: {res2}")
+        finally:
+            release.set()
+            t1.join(timeout=15)
+
+        self.assertEqual(len(res1_holder), 1)
+        self.assertFalse(res1_holder[0].get("aborted"))
+        self.assertFalse((nd / "requests.jsonl").exists())
+        self.assertFalse((inv / "entities").exists(), "compaction must not create entities/ in a network-only investigation!")
+
 
 if __name__ == "__main__":
     unittest.main()
