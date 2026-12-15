@@ -117,6 +117,68 @@ class ExampleInsideTest(unittest.TestCase):
         self.assertIn("kind_ex", mapper_store.RUN_TABLES)
         self.assertIn("CREATE TABLE IF NOT EXISTS kind_ex", mapper_store.SCHEMA)
 
+    def test_bulk_kinds_matches_per_kind_examples_and_scales_linearly(self):
+        import time
+        from voyager import mapper_store
+        from voyager.analyzers.incident import window
+
+        with tempfile.TemporaryDirectory() as td:
+            con = sqlite3.connect(Path(td) / "mapper.db")
+            try:
+                con.executescript(mapper_store.SCHEMA)
+                con.execute("CREATE TABLE anom_run(run TEXT, idx TEXT, st TEXT)")
+                con.execute("INSERT INTO anom_run VALUES ('r1', 'web', 'access')")
+                con.execute("INSERT INTO ent VALUES ('r1', 't0', 'ip', '192.0.2.1', '192.0.2.1', 10, 0, 36000)")
+
+                # 1,200 distinct kinds across 10 hours (12,000 kind_ex rows) + 1 fallback-only kind
+                ev_id = 1
+                sample_rows, kind_rows, bin_rows, ex_rows, fam_rows = [], [], [], [], []
+                for k in range(1200):
+                    sig = f"GET /path/{k} <int>"
+                    first_ev = ev_id
+                    for h in range(10):
+                        ts = h * 3600 + 120
+                        sample_rows.append((ev_id, f"h{ev_id}".encode(), ts, f"raw-k{k}-h{h}"))
+                        bin_rows.append(("r1", "t0", sig, ts, 3))
+                        ex_rows.append(("r1", "t0", sig, h * 3600, ev_id))
+                        ev_id += 1
+                    kind_rows.append(("r1", "t0", sig, 30, 120, 9 * 3600 + 120, first_ev))
+                    fam_rows.append(("r1", "t0", sig, "http", "client", "GET", '{"status":"200"}'))
+
+                # One kind whose only example is before the window (tests kind fallback when kind_ex misses)
+                sample_rows.append((ev_id, f"h{ev_id}".encode(), 50, "raw-fallback-early"))
+                kind_rows.append(("r1", "t0", "LEGACY <word>", 5, 50, 5 * 3600 + 60, ev_id))
+                bin_rows.append(("r1", "t0", "LEGACY <word>", 5 * 3600 + 60, 5))
+
+                con.executemany("INSERT INTO sample_ev VALUES (?,?,?,?)", sample_rows)
+                con.executemany("INSERT INTO kind VALUES (?,?,?,?,?,?,?)", kind_rows)
+                con.executemany("INSERT INTO kind_bin VALUES (?,?,?,?,?)", bin_rows)
+                con.executemany("INSERT INTO kind_ex VALUES (?,?,?,?,?)", ex_rows)
+                con.executemany("INSERT INTO kind_fam VALUES (?,?,?,?,?,?,?)", fam_rows)
+                con.commit()
+            finally:
+                con.close()
+
+            wins = [(f"w{i}", "web", "access", (i % 10) * 3600, (i % 10) * 3600 + 3599) for i in range(40)]
+            prog = []
+            t0 = time.monotonic()
+            got = window.kinds(td, wins, on_progress=lambda d, tot: prog.append((d, tot)))
+            elapsed = time.monotonic() - t0
+
+            self.assertEqual(len(got), 40)
+            self.assertEqual(prog[-1], (40, 40))
+            self.assertLess(elapsed, 3.0, f"bulk window.kinds took {elapsed:.2f}s (expected <3s)")
+
+            # Verify exact values on window w5 (hour 5: has all 1,200 kinds + LEGACY fallback)
+            by_sig = {r["sig"]: r for r in got["w5"]}
+            self.assertEqual(len(by_sig), 1201)
+            self.assertEqual(by_sig["GET /path/42 <int>"]["raw"], "raw-k42-h5")
+            self.assertEqual(by_sig["GET /path/42 <int>"]["t"], 5 * 3600 + 120)
+            self.assertEqual(by_sig["GET /path/42 <int>"]["fam"], "http")
+            self.assertEqual(by_sig["GET /path/42 <int>"]["fields"], {"status": "200"})
+            self.assertEqual(by_sig["LEGACY <word>"]["raw"], "raw-fallback-early")
+            self.assertEqual(by_sig["LEGACY <word>"]["t"], 50)
+
 
 class ChainLineTest(unittest.TestCase):
     def test_only_linked_items_are_joined(self):
