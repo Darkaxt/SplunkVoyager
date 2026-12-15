@@ -296,24 +296,29 @@ def _scan_bins_ro(
     cutoffs: list[int],
     active_pairs: set[tuple[str, str]] | None = None,
 ) -> dict:
-    """Single-pass strictly read-only (`?mode=ro`) streaming scan over `ent_bin`, `co_bin`, `dir_bin`, `kind_bin`
-    using `WHERE b < max_cut` (zero `ORDER BY`, flat memory on dense entity x bin tables, zero look-ahead).
+    """Single-pass strictly read-only (`?mode=ro`) streaming scan over `ent_bin`, `co_bin`, `dir_bin`,
+    `ent_kind_bin` (and run coverage metadata) using `WHERE b < max_cut` (zero `ORDER BY`, flat memory
+    on dense entity x bin tables, zero look-ahead).
 
     Returns:
-      - `active_ent_bins`:    {(typ_low, ent_low): {b: count}} (strictly b < max_cut)
-      - `entity_real_typ`:    {ent_low: dominant_typ_low}
-      - `peer_stats`:         {(typ_low, cutoff_b): (peer_count, median, mad)}
-      - `co_first_bin`:       {ent_low: {neighbour_low: earliest_bin}} (strictly bin < max_cut)
-      - `co_pair_bins`:       {(min_a, max_b): {bin: count}} for `active_pairs` ONLY (strictly bin < max_cut)
-      - `dir_src_first`:      {src_low: {dst_low: earliest_bin}} (strictly b < max_cut)
-      - `dir_dst_first`:      {dst_low: {src_low: earliest_bin}} (strictly b < max_cut)
-      - `dir_src_counts`:     {src_low: {b: count}} for `active_lows` (strictly b < max_cut)
-      - `dir_dst_counts`:     {dst_low: {b: count}} for `active_lows` (strictly b < max_cut)
-      - `dir_pair_bins`:      {(min_a, max_b): {b: count}} for `active_pairs` ONLY (strictly b < max_cut)
-      - `kind_first_trans`:   {(sig_a, sig_b): earliest_bin_of_sig_b} (strictly b < max_cut)
-      - `kind_last_sigs_cut`: {cutoff_b: set[str]} last observed kind sig(s) strictly before cutoff_b
-      - `kind_trans_cnt_cut`: {cutoff_b: int} count of ordered kind transitions strictly before cutoff_b
-      - `errors`:             list[str] of any sqlite3 read errors (never silent)
+      - `active_ent_bins`:      {(typ_low, ent_low): {b: count}} (strictly b < max_cut)
+      - `entity_real_typ`:      {ent_low: dominant_typ_low}
+      - `peer_stats`:           {(typ_low, cutoff_b): (peer_count, median, mad)}
+      - `co_first_bin`:         {ent_low: {neighbour_low: earliest_bin}} (strictly bin < max_cut)
+      - `co_pair_bins`:         {(min_a, max_b): {bin: count}} for `active_pairs` ONLY (strictly bin < max_cut)
+      - `dir_src_first`:        {src_low: {dst_low: earliest_bin}} (strictly b < max_cut)
+      - `dir_dst_first`:        {dst_low: {src_low: earliest_bin}} (strictly b < max_cut)
+      - `dir_src_counts`:       {src_low: {b: count}} for `active_lows` (strictly b < max_cut)
+      - `dir_dst_counts`:       {dst_low: {b: count}} for `active_lows` (strictly b < max_cut)
+      - `dir_pair_bins`:        {(min_a, max_b): {b: count}} for `active_pairs` ONLY (strictly b < max_cut)
+      - `ent_kind_first_trans`: {(ent_low, run, sig_a, sig_b): earliest_bin_of_sig_b} (strictly b < max_cut)
+      - `ent_kind_last_sigs`:   {(ent_low, run, cutoff_b): set[str]} last observed kind sig(s) for THAT entity in THAT run
+      - `ent_kind_trans_cnt`:   {(ent_low, run, cutoff_b): int} prior transition count for THAT entity in THAT run
+      - `ent_kind_runs_by_ent`: {ent_low: set[str]} runs with per-entity kind history for `ent_low` (< max_cut)
+      - `run_source_labels`:    {run: friendly_source_label}
+      - `unmeasured_role_sources`: list[str] sources with prior events (< max_cut) and NO canonical role rows in `dir_bin`
+      - `unmeasured_seq_sources`:  list[str] sources with prior events (< max_cut) and NO per-entity order rows in `ent_kind_bin`
+      - `errors`:               list[str] of any sqlite3 read errors (never silent)
     """
     out = {
         "active_ent_bins": defaultdict(lambda: defaultdict(int)),
@@ -326,9 +331,13 @@ def _scan_bins_ro(
         "dir_src_counts": defaultdict(lambda: defaultdict(int)),
         "dir_dst_counts": defaultdict(lambda: defaultdict(int)),
         "dir_pair_bins": defaultdict(lambda: defaultdict(int)),
-        "kind_first_trans": {},
-        "kind_last_sigs_cut": {},
-        "kind_trans_cnt_cut": {},
+        "ent_kind_first_trans": {},
+        "ent_kind_last_sigs": {},
+        "ent_kind_trans_cnt": {},
+        "ent_kind_runs_by_ent": defaultdict(set),
+        "run_source_labels": {},
+        "unmeasured_role_sources": [],
+        "unmeasured_seq_sources": [],
         "errors": [],
     }
     if not ed or not cutoffs:
@@ -342,10 +351,46 @@ def _scan_bins_ro(
     n_cuts = len(sorted_cuts)
     act_pairs = active_pairs or set()
 
+    def _run_friendly(run_str: str, anom_map: dict[str, str]) -> str:
+        if run_str in anom_map:
+            return anom_map[run_str]
+        if ed and run_str:
+            nj = Path(ed) / run_str / "node.json"
+            if nj.is_file():
+                try:
+                    nd = json.loads(nj.read_text(encoding="utf-8"))
+                    idx_s = str(nd.get("index") or "").strip()
+                    st_s = str(nd.get("sourcetype") or "").strip()
+                    if idx_s or st_s:
+                        return f"{idx_s} · {st_s}" if (idx_s and st_s) else (idx_s or st_s)
+                except (OSError, ValueError):
+                    pass
+        leaf = run_str.rsplit("/", 1)[-1] if run_str else ""
+        if "__" in leaf:
+            return leaf.replace("__", " · ", 1)
+        return run_str
+
     con = None
     try:
         con = sqlite3.connect(f"file:{dbp.as_posix()}?mode=ro", uri=True, timeout=5.0)
         tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        anom_map: dict[str, str] = {}
+        if "anom_run" in tables:
+            for r_v, i_v, s_v in con.execute("SELECT run, idx, st FROM anom_run"):
+                if r_v:
+                    i_s = str(i_v or "").strip()
+                    s_s = str(s_v or "").strip()
+                    anom_map[str(r_v)] = f"{i_s} · {s_s}" if (i_s and s_s) else (i_s or s_s or str(r_v))
+
+        all_prior_runs: set[str] = set()
+        runs_with_dir: set[str] = set()
+        runs_with_ent_kind: set[str] = set()
+        runs_with_kind_bin: set[str] = set()
+
+        if "pt" in tables:
+            for (r_v,) in con.execute("SELECT DISTINCT run FROM pt WHERE tmin < ?", (float(max_cut),)):
+                if r_v:
+                    all_prior_runs.add(str(r_v))
 
         if "ent_bin" in tables:
             # Sparse delta map per (typ, cutoff_index) -> {ent_low: sum_n_in_interval}
@@ -354,8 +399,8 @@ def _scan_bins_ro(
             ent_typ_counts: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
             act_bins = out["active_ent_bins"]
             bisect_r = bisect.bisect_right
-            for typ_v, low_v, b_v, n_v in con.execute(
-                "SELECT typ, low, b, n FROM ent_bin WHERE b < ?", (max_cut,)
+            for run_v, typ_v, low_v, b_v, n_v in con.execute(
+                "SELECT run, typ, low, b, n FROM ent_bin WHERE b < ?", (max_cut,)
             ):
                 if b_v is None or not low_v:
                     continue
@@ -363,6 +408,8 @@ def _scan_bins_ro(
                 ni = int(n_v or 0)
                 if ni <= 0:
                     continue
+                if run_v:
+                    all_prior_runs.add(str(run_v))
                 tl = str(typ_v or "").strip().lower()
                 ll = str(low_v).strip().lower()
                 if ll in active_lows:
@@ -428,57 +475,75 @@ def _scan_bins_ro(
                     if pk in act_pairs:
                         co_pair_bins[pk][bi] += ni
 
-        if "dir_bin" in tables and active_lows:
+        if "dir_bin" in tables:
             dir_src_first = out["dir_src_first"]
             dir_dst_first = out["dir_dst_first"]
             dir_src_counts = out["dir_src_counts"]
             dir_dst_counts = out["dir_dst_counts"]
             dir_pair_bins = out["dir_pair_bins"]
-            for s_v, d_v, b_v, n_v in con.execute(
-                "SELECT src, dst, b, n FROM dir_bin WHERE b < ?", (max_cut,)
+            for run_v, s_v, d_v, b_v, n_v in con.execute(
+                "SELECT run, src, dst, b, n FROM dir_bin WHERE b < ?", (max_cut,)
             ):
                 if b_v is None or not s_v or not d_v:
                     continue
+                ni = int(n_v or 0)
+                if ni <= 0:
+                    continue
+                if run_v:
+                    runs_with_dir.add(str(run_v))
                 sl = str(s_v).strip().lower()
                 dl = str(d_v).strip().lower()
                 if sl == dl:
                     continue
                 bi = int(b_v)
-                ni = int(n_v or 0)
-                if ni <= 0:
-                    continue
-                if sl in active_lows:
-                    m = dir_src_first[sl]
-                    prev = m.get(dl)
-                    if prev is None or bi < prev:
-                        m[dl] = bi
-                    dir_src_counts[sl][bi] += ni
-                if dl in active_lows:
-                    m = dir_dst_first[dl]
-                    prev = m.get(sl)
-                    if prev is None or bi < prev:
-                        m[sl] = bi
-                    dir_dst_counts[dl][bi] += ni
-                if act_pairs:
-                    pk = (sl, dl) if sl < dl else (dl, sl)
-                    if pk in act_pairs:
-                        dir_pair_bins[pk][bi] += ni
+                if active_lows:
+                    if sl in active_lows:
+                        m = dir_src_first[sl]
+                        prev = m.get(dl)
+                        if prev is None or bi < prev:
+                            m[dl] = bi
+                        dir_src_counts[sl][bi] += ni
+                    if dl in active_lows:
+                        m = dir_dst_first[dl]
+                        prev = m.get(sl)
+                        if prev is None or bi < prev:
+                            m[sl] = bi
+                        dir_dst_counts[dl][bi] += ni
+                    if act_pairs:
+                        pk = (sl, dl) if sl < dl else (dl, sl)
+                        if pk in act_pairs:
+                            dir_pair_bins[pk][bi] += ni
 
         if "kind_bin" in tables:
-            # Ordered kind-to-kind transitions strictly for b < max_cut; compress immediately to O(|pairs| + |cutoffs|)
-            by_scope: dict[tuple[str, str], dict[int, set[str]]] = defaultdict(lambda: defaultdict(set))
-            for run_v, tag_v, sig_v, b_v, n_v in con.execute(
-                "SELECT run, tag, sig, b, n FROM kind_bin WHERE b < ?", (max_cut,)
+            for (r_v,) in con.execute("SELECT DISTINCT run FROM kind_bin WHERE b < ?", (max_cut,)):
+                if r_v:
+                    r_s = str(r_v)
+                    runs_with_kind_bin.add(r_s)
+                    all_prior_runs.add(r_s)
+
+        if "ent_kind_bin" in tables:
+            # Per-entity, same-source ordered kind transitions strictly for b < max_cut!
+            # Only buffer rows for entities in `active_lows` (flat memory on dense tables!).
+            by_ent_run: dict[tuple[str, str], dict[int, set[str]]] = defaultdict(lambda: defaultdict(set))
+            for run_v, low_v, sig_v, b_v, n_v in con.execute(
+                "SELECT run, low, sig, b, n FROM ent_kind_bin WHERE b < ?", (max_cut,)
             ):
-                if b_v is None or not sig_v or int(n_v or 0) <= 0:
+                if b_v is None or not low_v or not sig_v or int(n_v or 0) <= 0:
                     continue
-                by_scope[(str(run_v or ""), str(tag_v or ""))][int(b_v)].add(str(sig_v))
-            first_trans = out["kind_first_trans"]
-            last_sigs_cut: dict[int, set[str]] = {c: set() for c in sorted_cuts}
-            trans_cnt_cut: dict[int, int] = {c: 0 for c in sorted_cuts}
-            for _sc, bmap in by_scope.items():
+                r_s = str(run_v or "")
+                if r_s:
+                    runs_with_ent_kind.add(r_s)
+                ll = str(low_v).strip().lower()
+                if ll in active_lows:
+                    by_ent_run[(ll, r_s)][int(b_v)].add(str(sig_v))
+
+            ek_first = out["ent_kind_first_trans"]
+            ek_last = out["ent_kind_last_sigs"]
+            ek_cnt = out["ent_kind_trans_cnt"]
+            ek_runs = out["ent_kind_runs_by_ent"]
+            for (ll, r_s), bmap in by_ent_run.items():
+                ek_runs[ll].add(r_s)
                 ordered = sorted(bmap.items(), key=lambda kv: kv[0])
-                # Record consecutive strictly-ordered transitions (prev_b < curr_b)
                 trans_bins: list[int] = []
                 for idx_o in range(len(ordered) - 1):
                     _b0, sigs0 = ordered[idx_o]
@@ -486,18 +551,27 @@ def _scan_bins_ro(
                     trans_bins.append(b1)
                     for sa in sigs0:
                         for sb in sigs1:
-                            prev_b = first_trans.get((sa, sb))
+                            tk = (ll, r_s, sa, sb)
+                            prev_b = ek_first.get(tk)
                             if prev_b is None or b1 < prev_b:
-                                first_trans[(sa, sb)] = b1
-                # Map each cutoff to the last bin strictly < c and count of prior transitions
+                                ek_first[tk] = b1
                 o_bins = [x[0] for x in ordered]
                 for c in sorted_cuts:
                     pos = bisect.bisect_left(o_bins, c)
                     if pos > 0:
-                        last_sigs_cut[c].update(ordered[pos - 1][1])
-                    trans_cnt_cut[c] += bisect.bisect_left(trans_bins, c)
-            out["kind_last_sigs_cut"] = last_sigs_cut
-            out["kind_trans_cnt_cut"] = trans_cnt_cut
+                        ek_last[(ll, r_s, c)] = set(ordered[pos - 1][1])
+                    ek_cnt[(ll, r_s, c)] = bisect.bisect_left(trans_bins, c)
+
+        run_labels = {r_s: _run_friendly(r_s, anom_map) for r_s in (all_prior_runs | runs_with_dir | runs_with_ent_kind)}
+        out["run_source_labels"] = run_labels
+        unm_role = sorted({run_labels[r_s] for r_s in all_prior_runs if r_s not in runs_with_dir})
+        # Report sequence unmeasured when a prior run has global kind_bin (or events) without per-entity ent_kind_bin
+        unm_seq = sorted({
+            run_labels[r_s] for r_s in (runs_with_kind_bin | all_prior_runs)
+            if r_s not in runs_with_ent_kind
+        })
+        out["unmeasured_role_sources"] = unm_role
+        out["unmeasured_seq_sources"] = unm_seq
     except sqlite3.Error as exc:
         out["errors"].append(f"behaviour baseline could not be fully read ({type(exc).__name__})")
     finally:
@@ -844,7 +918,7 @@ def build_behaviour_and_hypotheses(
     origin_by_id = {r["origin_id"]: r for r in origins}
 
     # 2. Collect strictly bounded query targets for causal behavioural profiling (`ev_behaviour`)
-    beh_queries: list[tuple[str, str, str, str, float, float, str, tuple[str, ...]]] = []
+    beh_queries: list[tuple[str, str, str, str, float, float, str, tuple[str, ...], str]] = []
     seen_bq: set[tuple[str, str, str, str, int]] = set()
     active_lows: set[str] = set()
     active_pairs: set[tuple[str, str]] = set()
@@ -860,6 +934,7 @@ def build_behaviour_and_hypotheses(
         *,
         dur_s: float = 60.0,
         kind_sigs: tuple[str, ...] = (),
+        src_scope: str = "",
     ):
         ev = str(e_val or "").strip()
         tv = str(t_val or "").strip()
@@ -871,7 +946,10 @@ def build_behaviour_and_hypotheses(
         if k in seen_bq:
             return
         seen_bq.add(k)
-        beh_queries.append((e_typ.lower(), ev, t_typ.lower(), tv, ft, max(60.0, float(dur_s or 60.0)), ep_ref, kind_sigs))
+        beh_queries.append((
+            e_typ.lower(), ev, t_typ.lower(), tv, ft, max(60.0, float(dur_s or 60.0)),
+            ep_ref, kind_sigs, str(src_scope or "").strip(),
+        ))
         el_k = ev.lower()
         active_lows.add(el_k)
         if tv:
@@ -900,12 +978,35 @@ def build_behaviour_and_hypotheses(
         k_sigs = tuple(dict.fromkeys(str(x) for x in k_sigs_raw if x))
         ep_hosts = [str(h).strip() for h in (ep_o.get("hosts") or ()) if str(h or "").strip()]
         ep_keys = [str(k).strip() for k in (ep_o.get("key_entities") or ()) if str(k or "").strip()]
+        ep_src = str(ep_o.get("source") or "").strip()
+        # Ensure all hosts & IPs referenced by episodes are in active_lows for hub neighbour checks
+        for h_x in ep_hosts:
+            active_lows.add(h_x.lower())
+        for ent_x in (ep_o.get("ents") or ()):
+            if isinstance(ent_x, dict) and ent_x.get("value"):
+                active_lows.add(str(ent_x["value"]).strip().lower())
         if ep_keys and ep_hosts:
-            _add_bq("entity", ep_keys[0], "host", ep_hosts[0], ep_t, ep_id, dur_s=ep_dur, kind_sigs=k_sigs)
+            _add_bq("entity", ep_keys[0], "host", ep_hosts[0], ep_t, ep_id, dur_s=ep_dur, kind_sigs=k_sigs, src_scope=ep_src)
         elif ep_hosts:
-            _add_bq("host", ep_hosts[0], "host", ep_hosts[0], ep_t, ep_id, dur_s=ep_dur, kind_sigs=k_sigs)
+            _add_bq("host", ep_hosts[0], "host", ep_hosts[0], ep_t, ep_id, dur_s=ep_dur, kind_sigs=k_sigs, src_scope=ep_src)
         elif ep_keys:
-            _add_bq("entity", ep_keys[0], "", "", ep_t, ep_id, dur_s=ep_dur, kind_sigs=k_sigs)
+            _add_bq("entity", ep_keys[0], "", "", ep_t, ep_id, dur_s=ep_dur, kind_sigs=k_sigs, src_scope=ep_src)
+
+    # Also ensure hosts & IPs on steps are in active_lows for hub neighbour checks before chain linking
+    for st in steps:
+        f_s = st.get("f") or {}
+        st_t0 = f_s.get("t0")
+        if st_t0 is not None:
+            cutoffs.append(int(float(st_t0) // 60) * 60)
+        for h_x in list(st.get("hosts") or ()) + list(f_s.get("hosts") or ()):
+            if h_x:
+                active_lows.add(str(h_x).strip().lower())
+        for addr_x in (f_s.get("addresses") or ()):
+            if addr_x:
+                active_lows.add(str(addr_x).strip().lower())
+        for ek in (st.get("ents") or ()):
+            if isinstance(ek, (list, tuple)) and len(ek) == 2 and ek[1]:
+                active_lows.add(str(ek[1]).strip().lower())
 
     # Queries from causal/key observations (bounded deduplicated set by (subject, target, minute_bin))
     seen_obs_pair: set[tuple[str, str]] = set()
@@ -922,12 +1023,14 @@ def build_behaviour_and_hypotheses(
         sv = str(o.get("subject_val") or "").strip()
         tt_v = str(o.get("target_typ") or "").lower()
         tv = str(o.get("target_val") or "").strip()
+        if o.get("host"):
+            active_lows.add(str(o["host"]).strip().lower())
         if not sv:
             continue
         pk = (sv.lower(), tv.lower())
         if ok in ("compromise_logon", "exploit", "execution", "cred_exposed", "revocation", "reactivation") or pk not in seen_obs_pair:
             seen_obs_pair.add(pk)
-            _add_bq(st_v or "entity", sv, tt_v, tv, t_v, "", dur_s=o_dur)
+            _add_bq(st_v or "entity", sv, tt_v, tv, t_v, "", dur_s=o_dur, src_scope=str(o.get("source") or ""))
 
     # Also ensure post-reset accounts/hosts are in active_lows and cutoffs so prior-only history is checked!
     for pru in post_reset_uses:
@@ -953,29 +1056,22 @@ def build_behaviour_and_hypotheses(
     dir_src_counts = bin_scan["dir_src_counts"]
     dir_dst_counts = bin_scan["dir_dst_counts"]
     dir_pair_bins = bin_scan["dir_pair_bins"]
-    kind_first_trans = bin_scan["kind_first_trans"]
-    kind_last_sigs_cut = bin_scan["kind_last_sigs_cut"]
-    kind_trans_cnt_cut = bin_scan["kind_trans_cnt_cut"]
-
-    # Build strictly-prior directional & kind-sequence indices from observations too (fallback when dir_bin/kind_bin empty)
-    obs_dir_events: list[tuple[float, str, str, str]] = []
-    for o in observations:
-        ok = str(o.get("kind") or "").lower()
-        if ok in ("anchor", "context") or o.get("t0") is None:
-            continue
-        sv = str(o.get("subject_val") or "").strip().lower()
-        tv = str(o.get("target_val") or "").strip().lower()
-        if sv and tv and sv != tv:
-            obs_dir_events.append((float(o["t0"]), sv, tv, ok))
-    obs_dir_events.sort(key=lambda x: x[0])
+    ek_first_trans = bin_scan["ent_kind_first_trans"]
+    ek_last_sigs = bin_scan["ent_kind_last_sigs"]
+    ek_trans_cnt = bin_scan["ent_kind_trans_cnt"]
+    ek_runs_by_ent = bin_scan["ent_kind_runs_by_ent"]
+    run_source_labels = bin_scan.get("run_source_labels") or {}
+    unmeasured_role_sources = list(bin_scan.get("unmeasured_role_sources") or ())
+    unmeasured_seq_sources = list(bin_scan.get("unmeasured_seq_sources") or ())
 
     beh_rows: list[dict] = []
     episode_context: dict[str, str] = {}
     periodic_supporting_count = 0
     periodic_entities: set[str] = set()
-    beh_supporting_facts: list[str] = []
+    # Structured per-query supporting facts so each chain carries ONLY its own facts (zero global pooling!)
+    beh_fact_records: list[dict] = []
 
-    for e_typ, e_val, t_typ, t_val, ft, dur_s, ep_ref, kind_sigs in beh_queries:
+    for e_typ, e_val, t_typ, t_val, ft, dur_s, ep_ref, kind_sigs, src_scope in beh_queries:
         b_cut = int(ft // 60) * 60
         el = e_val.lower()
         tl = t_val.lower()
@@ -1013,6 +1109,16 @@ def build_behaviour_and_hypotheses(
         if is_periodic:
             periodic_supporting_count += 1
             periodic_entities.add(el)
+            tgt_part = f" on {t_val}" if (t_val and tl != el) else ""
+            gap_part = f" (about {_human_interval(med_gap_s)})" if med_gap_s > 0 else ""
+            beh_fact_records.append({
+                "ep_ref": ep_ref,
+                "e_low": el,
+                "t_low": tl,
+                "e_val": e_val,
+                "kind": "periodic",
+                "text": f"{e_val}{tgt_part} matches an established repeating schedule{gap_part}",
+            })
 
         # Peer comparison strictly before b_cut using the entity's real type from ent_bin (Minor 2)
         real_typ = entity_real_typ.get(el, "") if e_typ in ("entity", "") else e_typ
@@ -1023,49 +1129,49 @@ def build_behaviour_and_hypotheses(
         if p_cnt >= RARE_PEER_MIN_COUNT and prior_total > (p_med + RARE_MAD_MULTIPLIER * max(p_mad, 1.0)):
             is_rare = True
 
-        # 3a. Role change strictly from prior directional bins/observations (< b_cut / < ft)
+        # 3a. Role change strictly from prior canonical directional bins (`dir_bin`, b < b_cut) — NEVER reporting host!
         role_change = False
+        role_measured = False
         if tl and tl != el:
             prior_src_tgts = {d for d, fb in dir_src_first.get(el, {}).items() if fb < b_cut}
             prior_dst_srcs = {s for s, fb in dir_dst_first.get(el, {}).items() if fb < b_cut}
-            prior_src_ev_n = sum(n for b_x, n in dir_src_counts.get(el, {}).items() if b_x < b_cut)
             prior_dst_ev_n = sum(n for b_x, n in dir_dst_counts.get(el, {}).items() if b_x < b_cut)
-            # Also fold strictly earlier directional observations (< ft) when dir_bin was not present
-            if not prior_src_tgts and not prior_dst_srcs:
-                for ot, sv_o, tv_o, _ok_o in obs_dir_events:
-                    if ot >= ft:
-                        break
-                    if sv_o == el:
-                        prior_src_tgts.add(tv_o)
-                        prior_src_ev_n += 1
-                    elif tv_o == el:
-                        prior_dst_srcs.add(sv_o)
-                        prior_dst_ev_n += 1
-            # Destination-only -> initiator flip (e.g. host only ever a destination now initiating connections/logons)
+            if prior_src_tgts or prior_dst_srcs:
+                role_measured = True
+            # Destination-only -> initiator flip (canonical src/dst role fields only)
             if prior_dst_srcs and not prior_src_tgts and prior_dst_ev_n >= ROLE_CHANGE_MIN_PRIOR_EVENTS:
                 role_change = True
-            # Established subject targeting a new host (e.g. account only ever on host X now targeting host Y)
-            elif (
-                (e_typ == "account" or real_typ == "account")
-                and prior_src_tgts
-                and tl not in prior_src_tgts
-                and prior_src_ev_n >= ROLE_CHANGE_MIN_PRIOR_EVENTS
-            ):
-                role_change = True
 
-        # 3b. Ordered sequence: kind-to-kind transitions strictly before b_cut (from kind_bin)
+        # 3b. Per-entity, same-source ordered sequence strictly from `ent_kind_bin` (< b_cut) — NEVER global `kind_bin`!
         novel_transition = False
-        if kind_sigs and kind_trans_cnt_cut.get(b_cut, 0) >= SEQUENCE_MIN_PRIOR_TRANSITIONS:
-            prev_sigs = kind_last_sigs_cut.get(b_cut) or set()
-            if prev_sigs:
-                for ps in prev_sigs:
-                    for cs in kind_sigs:
-                        first_b = kind_first_trans.get((ps, cs))
-                        if first_b is None or first_b >= b_cut:
-                            novel_transition = True
-                            break
-                    if novel_transition:
-                        break
+        seq_measured = False
+        if kind_sigs:
+            cand_runs = ek_runs_by_ent.get(el) or set()
+            if src_scope:
+                s_idx, s_st = _split_source(src_scope)
+                s_pair_q = (s_idx.lower(), s_st.lower())
+                matched_runs = {
+                    r_v for r_v in cand_runs
+                    if _split_source(run_source_labels.get(r_v, r_v)) == s_pair_q
+                    or r_v.lower() == src_scope.lower()
+                }
+            else:
+                matched_runs = set(cand_runs)
+            for r_v in sorted(matched_runs):
+                if ek_trans_cnt.get((el, r_v, b_cut), 0) >= SEQUENCE_MIN_PRIOR_TRANSITIONS:
+                    seq_measured = True
+                    prev_sigs = ek_last_sigs.get((el, r_v, b_cut)) or set()
+                    if prev_sigs:
+                        for ps in prev_sigs:
+                            for cs in kind_sigs:
+                                first_b = ek_first_trans.get((el, r_v, ps, cs))
+                                if first_b is None or first_b >= b_cut:
+                                    novel_transition = True
+                                    break
+                            if novel_transition:
+                                break
+                if novel_transition:
+                    break
 
         # 3c. Relationship rate: count in [cut - W, cut) against same-length windows before it (W >= 60 s)
         rate_change = False
@@ -1093,11 +1199,20 @@ def build_behaviour_and_hypotheses(
                         rate_change = True
 
         if role_change:
-            beh_supporting_facts.append(f"{e_val} acted in a new role compared with earlier activity")
+            beh_fact_records.append({
+                "ep_ref": ep_ref, "e_low": el, "t_low": tl, "e_val": e_val, "kind": "role",
+                "text": f"{e_val} acted in a new role compared with earlier activity",
+            })
         if novel_transition:
-            beh_supporting_facts.append(f"{e_val} followed an event sequence not seen before")
+            beh_fact_records.append({
+                "ep_ref": ep_ref, "e_low": el, "t_low": tl, "e_val": e_val, "kind": "sequence",
+                "text": f"{e_val} followed an event sequence not seen before",
+            })
         if rate_change:
-            beh_supporting_facts.append(f"{e_val} showed a sudden rate change compared with earlier windows")
+            beh_fact_records.append({
+                "ep_ref": ep_ref, "e_low": el, "t_low": tl, "e_val": e_val, "kind": "rate",
+                "text": f"{e_val} showed a sudden rate change compared with earlier windows",
+            })
 
         # Hub regime check (Adjustment #1: a hub WITH a prior compromise before ft is NOT 'shared_infra'!)
         target_prior_nbs = {nb for nb, fb in co_first.get(tl or el, {}).items() if fb < b_cut}
@@ -1154,7 +1269,9 @@ def build_behaviour_and_hypotheses(
                 "prior_neighbours": len(target_prior_nbs),
                 "has_prior_compromise": has_prior_comp,
                 "role_change": role_change,
+                "role_measured": role_measured,
                 "novel_transition": novel_transition,
+                "sequence_measured": seq_measured,
                 "rate_change": rate_change,
                 "window_s": W_s,
             }, sort_keys=True),
@@ -1596,12 +1713,16 @@ def build_behaviour_and_hypotheses(
                     f"recovery: {pru_acct} logged on again to {h_lbl} after the password change (no new host or address)"
                 )
 
-    # 4c. Group deduplicated effect origins into evidence-supported chains (18.93 Requirement 1):
+    # 4c. Linear O(N) hub-aware, time-consistent chain linking (18.94 Requirement 1):
     #     Two effect origins belong in the SAME chain ONLY when linked by:
-    #       1. Same non-None episode group from the shared-entity episode linker (`episodes.build`), OR
-    #       2. A non-anchor Stage C directed causal link (`enables` / `precedes`), OR
-    #       3. Shared canonical account (via PrincipalResolver) or shared host in time-consistent order.
-    #     Time alone is NEVER a link!
+    #       1. Same episode (`eps`), OR
+    #       2. A non-anchor Stage C directed causal link (`enables` / `precedes`) whose via_entity is NOT
+    #          uncompromised shared infrastructure, OR
+    #       3. Shared canonical account (via PrincipalResolver) in time-consistent order, OR
+    #       4. Shared host or shared IP in time-consistent order ONLY when NOT uncompromised shared
+    #          infrastructure before the earlier effect (prior distinct neighbours >= HUB_MIN_PRIOR_NEIGHBOURS
+    #          strictly before cut, unless that hub itself carries an effect in the chain).
+    #     Time alone is NEVER a link! Uses entity -> first-effect-index maps (strictly linear O(N)).
     effect_list = sorted(
         effect_by_origin.values(),
         key=lambda r: (r["t0"] if r["t0"] is not None else float("inf"), r["origin_id"]),
@@ -1620,7 +1741,59 @@ def build_behaviour_and_hypotheses(
         if rx != ry:
             parent[ry] = rx
 
-    # Map obs_id -> effect index for Stage C directed causal links (non-anchor only!)
+    # Track hosts that ITSELF carry a compromise effect (compromised hub exception).
+    # Note: a remote proxy/C2 IP in `target_typ == "ip"` on a different host's execution/connection
+    # is NOT an effect executed ON the proxy itself.
+    hub_carrying_effect: dict[str, float] = {}
+    for rec in effect_list:
+        for o in rec["obs_list"]:
+            ok_o = str(o.get("kind") or "").lower()
+            if ok_o not in ("exploit", "execution", "compromise_logon", "cred_access", "exfil"):
+                continue
+            ot_o = float(o["t0"]) if o.get("t0") is not None else 0.0
+            tt_o = str(o.get("target_typ") or "").lower()
+            tv_o = str(o.get("target_val") or "").strip().lower()
+            oh_o = str(o.get("host") or "").strip().lower()
+            target_ent = ""
+            if tt_o in ("host", "domain", "site") and tv_o:
+                target_ent = tv_o
+            elif tt_o == "ip" and tv_o and oh_o == tv_o and ok_o in ("exploit", "execution"):
+                target_ent = tv_o
+            elif ok_o in ("exploit", "execution") and not tv_o and oh_o:
+                target_ent = oh_o
+            if target_ent and (target_ent not in hub_carrying_effect or ot_o < hub_carrying_effect[target_ent]):
+                hub_carrying_effect[target_ent] = ot_o
+
+    max_cut_all = max(cutoffs) if cutoffs else 0
+
+    def _is_shared_infra_before(ent_l: str, t_earlier: float | None) -> bool:
+        b_c = int(t_earlier // 60) * 60 if t_earlier is not None else max_cut_all
+        prior_nbs = sum(1 for fb in co_first.get(ent_l, {}).values() if fb < b_c)
+        if prior_nbs < HUB_MIN_PRIOR_NEIGHBOURS:
+            return False
+        # Exception: the hub itself carries an effect (a compromised hub)
+        if ent_l in hub_carrying_effect:
+            return False
+        if ent_l in compromised_hosts and (t_earlier is None or compromised_hosts[ent_l] <= t_earlier):
+            return False
+        return True
+
+    def _time_consistent(rec_early: dict, rec_late: dict) -> bool:
+        t_e = rec_early["t0"]
+        t_l = rec_late["t0"]
+        if t_e is None and t_l is None:
+            return True
+        if t_e is None or t_l is None:
+            return False
+        u_obs = rec_early["obs_list"][0] if rec_early.get("obs_list") else None
+        v_obs = rec_late["obs_list"][0] if rec_late.get("obs_list") else None
+        if u_obs is not None and v_obs is not None:
+            _us, _vs, skew = temporal._pair_clock_skew(u_obs, v_obs)
+        else:
+            skew = 0.0 if rec_early["ind_src"] == rec_late["ind_src"] else (2.0 * temporal.DEFAULT_SOURCE_CLOCK_SKEW_S)
+        return t_l >= (t_e - skew)
+
+    # 1. Non-anchor Stage C directed causal links (enables / precedes), respecting hub blocker
     obs_to_eff_idx: dict[str, int] = {}
     for idx_e, rec in enumerate(effect_list):
         for oid_m in rec["obs_ids"]:
@@ -1635,28 +1808,52 @@ def build_behaviour_and_hypotheses(
             continue
         iu = obs_to_eff_idx.get(u_o)
         iv = obs_to_eff_idx.get(v_o)
-        if iu is not None and iv is not None and iu != iv:
-            _union(iu, iv)
+        if iu is None or iv is None or iu == iv:
+            continue
+        t_early = effect_list[min(iu, iv)]["t0"]
+        via_raw = str(lk.get("via_entity") or "").strip().lower()
+        if via_raw:
+            via_typ, via_val = (via_raw.split(":", 1) if ":" in via_raw else ("", via_raw))
+            if via_typ not in ("account", "user") and via_val and _is_shared_infra_before(via_val, t_early):
+                continue
+        elif str(lk.get("edge_kind") or "").lower() == "precedes":
+            ru, rv = effect_list[iu], effect_list[iv]
+            if not (ru["accts_canon"] & rv["accts_canon"]):
+                sh_hi = (ru["hosts_canon"] & rv["hosts_canon"]) | (ru["ips_canon"] & rv["ips_canon"])
+                if sh_hi and all(_is_shared_infra_before(x, t_early) for x in sh_hi):
+                    continue
+        _union(iu, iv)
 
-    # Pairwise shared episode group OR shared canonical account / shared host (time-consistent)
-    for i in range(n_eff):
-        ri = effect_list[i]
-        for j in range(i + 1, n_eff):
-            rj = effect_list[j]
-            if ri["ep_groups"] & rj["ep_groups"]:
-                _union(i, j)
-                continue
-            if ri["eps"] & rj["eps"]:
-                _union(i, j)
-                continue
-            shared_acct = bool(ri["accts_canon"] & rj["accts_canon"])
-            shared_host = bool(ri["hosts_canon"] & rj["hosts_canon"])
-            shared_ip = bool(ri["ips_canon"] & rj["ips_canon"])
-            if shared_acct or shared_host or shared_ip:
-                # Time-consistent ordering: known timestamps always have a chronological order unless
-                # neither has a timestamp; time alone never links without a shared entity.
-                if (ri["t0"] is not None and rj["t0"] is not None) or (ri["t0"] is None and rj["t0"] is None):
-                    _union(i, j)
+    # 2. Linear O(N) entity -> first-effect-index union
+    first_by_ep: dict[str, int] = {}
+    first_by_acct: dict[str, int] = {}
+    first_by_host: dict[str, int] = {}
+    first_by_ip: dict[str, int] = {}
+    for idx_e, rec in enumerate(effect_list):
+        for ep_x in rec["eps"]:
+            prev_i = first_by_ep.get(ep_x)
+            if prev_i is None:
+                first_by_ep[ep_x] = idx_e
+            else:
+                _union(prev_i, idx_e)
+        for acct_c in rec["accts_canon"]:
+            prev_i = first_by_acct.get(acct_c)
+            if prev_i is None:
+                first_by_acct[acct_c] = idx_e
+            elif _time_consistent(effect_list[prev_i], rec):
+                _union(prev_i, idx_e)
+        for h_l in rec["hosts_canon"]:
+            prev_i = first_by_host.get(h_l)
+            if prev_i is None:
+                first_by_host[h_l] = idx_e
+            elif not _is_shared_infra_before(h_l, effect_list[prev_i]["t0"]) and _time_consistent(effect_list[prev_i], rec):
+                _union(prev_i, idx_e)
+        for ip_l in rec["ips_canon"]:
+            prev_i = first_by_ip.get(ip_l)
+            if prev_i is None:
+                first_by_ip[ip_l] = idx_e
+            elif not _is_shared_infra_before(ip_l, effect_list[prev_i]["t0"]) and _time_consistent(effect_list[prev_i], rec):
+                _union(prev_i, idx_e)
 
     chains_by_root: dict[int, list[dict]] = defaultdict(list)
     for idx_e, rec in enumerate(effect_list):
@@ -1670,6 +1867,13 @@ def build_behaviour_and_hypotheses(
         if len(items) == 2:
             return f"{items[0]} and {items[1]}"
         return f"{items[0]} and {len(items) - 1} other {noun_plural}"
+
+    def _fmt_list_display(items: list[str], limit: int = 8, sep: str = "; ") -> str:
+        if not items:
+            return ""
+        if len(items) <= limit:
+            return sep.join(items)
+        return f"{sep.join(items[:limit])} (+{len(items) - limit} more)"
 
     def _chain_lead_sentence(ch: dict) -> str:
         """Build a concrete sentence naming this chain's principal(s), host(s), and episodes (B5)."""
@@ -1723,13 +1927,63 @@ def build_behaviour_and_hypotheses(
         cov_reason = "; ".join(bin_scan["errors"])
         cov_incomplete = True
 
-    # Build per-chain summary objects (ALL metrics scoped strictly to ONE chain!)
+    coverage_notes: list[str] = []
+    if unmeasured_role_sources:
+        r_disp = _fmt_list_display(unmeasured_role_sources, limit=8, sep=", ")
+        coverage_notes.append(f"role not measured for {r_disp} (no canonical source/destination role fields)")
+    if unmeasured_seq_sources:
+        s_disp = _fmt_list_display(unmeasured_seq_sources, limit=8, sep=", ")
+        coverage_notes.append(f"sequence order not measured for {s_disp} (no per-entity event-kind history)")
+    if coverage_notes:
+        cov_reason = f"{cov_reason}; {'; '.join(coverage_notes)}" if cov_reason else "; ".join(coverage_notes)
+
+    # Pre-resolve canonical principals for beh_fact_records so chain scoping is exact
+    for fr in beh_fact_records:
+        fr["e_prin"] = prin_resolver.resolve(fr["e_val"]) if fr.get("e_val") else ""
+
+    def _facts_for_chain(ch: dict | None, kinds: tuple[str, ...]) -> list[str]:
+        """Collect ALL deduplicated supporting facts belonging strictly to `ch` (never pooled across chains, zero [:3] cap!)."""
+        out_f: list[str] = []
+        seen_f: set[str] = set()
+        if ch is not None:
+            c_eps_s = set(ch["eps"])
+            c_accts_c = ch["accts_canon"]
+            c_accts_d = {a.lower() for a in ch["accts_disp"]}
+            c_hosts_c = ch["hosts_canon"]
+            c_ips_c = ch["ips_canon"]
+            for fr in beh_fact_records:
+                if fr["kind"] not in kinds:
+                    continue
+                ep_r = fr["ep_ref"]
+                if ep_r:
+                    belongs = ep_r in c_eps_s
+                else:
+                    belongs = (
+                        (fr["e_prin"] and fr["e_prin"] in c_accts_c)
+                        or fr["e_low"] in c_accts_d
+                        or fr["e_low"] in c_hosts_c
+                        or fr["e_low"] in c_ips_c
+                    )
+                if belongs and fr["text"] not in seen_f:
+                    seen_f.add(fr["text"])
+                    out_f.append(fr["text"])
+        else:
+            for fr in beh_fact_records:
+                if fr["kind"] in kinds and fr["text"] not in seen_f:
+                    seen_f.add(fr["text"])
+                    out_f.append(fr["text"])
+        return out_f
+
+    # Build per-chain summary objects (ALL metrics & supporting facts scoped strictly to ONE chain!)
     chain_objs: list[dict] = []
     for _root, members in chains_by_root.items():
         c_sources = {m["ind_src"] for m in members}
         c_eps = sorted({ep_x for m in members for ep_x in m["eps"]}, key=_ep_sort_key)
         c_obs_ids = [oid_x for m in members for oid_x in m["obs_ids"]]
         c_kinds = sorted({k for m in members for k in m["kinds"]})
+        c_accts_canon = {a for m in members for a in m["accts_canon"]}
+        c_hosts_canon = {h for m in members for h in m["hosts_canon"]}
+        c_ips_canon = {ip for m in members for ip in m["ips_canon"]}
         c_accts: list[str] = []
         seen_ca: set[str] = set()
         c_hosts: list[str] = []
@@ -1769,6 +2023,9 @@ def build_behaviour_and_hypotheses(
             "obs_ids": c_obs_ids,
             "eff_kinds": set(c_kinds),
             "eff_kinds_sorted": c_kinds,
+            "accts_canon": c_accts_canon,
+            "hosts_canon": c_hosts_canon,
+            "ips_canon": c_ips_canon,
             "accts_disp": c_accts,
             "hosts_disp": c_hosts,
             "t0": c_t0,
@@ -1777,6 +2034,7 @@ def build_behaviour_and_hypotheses(
             "confidence": c_conf,
             "confidence_reason": c_conf_reason,
         }
+        ch_rec["supporting_facts"] = _facts_for_chain(ch_rec, ("role", "sequence", "rate"))
         ch_rec["summary_line"] = _chain_lead_sentence(ch_rec)
         chain_objs.append(ch_rec)
 
@@ -1789,6 +2047,7 @@ def build_behaviour_and_hypotheses(
     comp_src_cnt = lead_chain["independent_sources"] if lead_chain else 0
     comp_eps = list(lead_chain["eps"]) if lead_chain else []
     eff_kinds = list(lead_chain["eff_kinds_sorted"]) if lead_chain else []
+    lead_facts = list(lead_chain["supporting_facts"]) if lead_chain else _facts_for_chain(None, ("role", "sequence", "rate"))
 
     # Contradictions & missing prerequisites (scoped to lead chain ONLY!)
     comp_contradictions: list[str] = []
@@ -1814,7 +2073,14 @@ def build_behaviour_and_hypotheses(
         comp_missing.append("no observed execution, compromise logon, or application effect after the request/probe")
     if standalone_post_reset and lead_chain is None:
         comp_missing.append("post-reset logon occurred from a usual host/address with no independent attack effect")
-    if periodic_supporting_count > 0 and lead_chain is None and not maintenance_post_reset:
+
+    # Chain-scoped periodic cadence facts support benign / maintenance (never counted as effects!)
+    benign_facts = _facts_for_chain(lead_chain, ("periodic",))
+    if benign_facts and lead_chain is None and not maintenance_post_reset:
+        for bf in benign_facts:
+            if bf not in benign_notes:
+                benign_notes.append(bf)
+    elif periodic_supporting_count > 0 and lead_chain is None and not maintenance_post_reset and not benign_facts:
         benign_notes.append("activity matches an established repeating schedule")
 
     # Contradictions for benign hypothesis: EVERY observed effect kind in lead_chain contradicts benign (B4),
@@ -1856,10 +2122,10 @@ def build_behaviour_and_hypotheses(
         cov_incomplete=cov_incomplete,
         cov_reason=cov_reason,
     )
-    beh_note_tail = (
-        f"; supporting context: {'; '.join(dict.fromkeys(beh_supporting_facts[:3]))}"
-        if beh_supporting_facts and comp_obs_cnt else ""
-    )
+    lead_facts_disp = _fmt_list_display(lead_facts, limit=8)
+    lead_fact_tail = f"; supporting context: {lead_facts_disp}" if lead_facts_disp else ""
+    if lead_fact_tail and comp_obs_cnt:
+        comp_conf_reason = f"{comp_conf_reason}{lead_fact_tail}"
     exp_comp = {
         "exp_id": _stable_id("EXP", "compromise", comp_obs_cnt, comp_src_cnt, len(comp_contradictions)),
         "kind": "compromise",
@@ -1874,9 +2140,10 @@ def build_behaviour_and_hypotheses(
         "missing_prereqs": comp_missing,
         "supporting_eps": comp_eps,
         "supporting_obs": list(lead_chain["obs_ids"]) if lead_chain else [],
+        "supporting_facts": lead_facts,
         "plain_summary": (
-            f"{comp_title}: {comp_obs_cnt} observed effect(s) across {comp_src_cnt} independent source(s){beh_note_tail}"
-            if comp_obs_cnt else "Request or anomaly seen with no confirmed downstream effect"
+            f"{comp_title}: {comp_obs_cnt} observed effect(s) across {comp_src_cnt} independent source(s){lead_fact_tail}"
+            if comp_obs_cnt else f"Request or anomaly seen with no confirmed downstream effect{lead_fact_tail}"
         ),
         "calibration_note": CALIBRATION_NOTE,
     }
@@ -1902,6 +2169,9 @@ def build_behaviour_and_hypotheses(
         benign_conf_reason = f"account {unlocked_post_lockout[0]['account']} was unlocked before the successful logon, no contradiction"
     elif maintenance_post_reset and lead_chain is None:
         benign_conf_reason = "post-reset logon matches established repeating maintenance schedule on usual host, no contradiction"
+    ben_facts_disp = _fmt_list_display(benign_facts, limit=8)
+    if ben_facts_disp and not benign_contradictions:
+        benign_conf_reason = f"{benign_conf_reason}; supporting context: {ben_facts_disp}"
 
     exp_benign = {
         "exp_id": _stable_id("EXP", "benign", benign_effects, benign_src_cnt, len(benign_contradictions)),
@@ -1917,14 +2187,21 @@ def build_behaviour_and_hypotheses(
         "missing_prereqs": benign_missing,
         "supporting_eps": [],
         "supporting_obs": [u["react_obs_id"] for u in unlocked_post_lockout if u.get("react_obs_id")],
+        "supporting_facts": benign_facts,
         "plain_summary": "; ".join(benign_notes) if benign_notes else "No confirmed attack effect contradicts routine activity",
         "calibration_note": CALIBRATION_NOTE,
     }
 
     # Build explicit `unrelated` explanation rows & summary items for EVERY other significant chain (zero cap!)
+    # Each unrelated chain carries ONLY its own supporting facts!
     unrelated_exps: list[dict] = []
     unrelated_out: list[dict] = []
     for uch in unrelated_chains:
+        u_facts = list(uch.get("supporting_facts") or ())
+        u_facts_disp = _fmt_list_display(u_facts, limit=8)
+        u_fact_tail = f"; supporting context: {u_facts_disp}" if u_facts_disp else ""
+        u_reason = f"{uch['confidence_reason']}{u_fact_tail}"
+        u_summary = f"{uch['summary_line'].rstrip('.')}{u_fact_tail}." if u_fact_tail else uch["summary_line"]
         u_exp = {
             "exp_id": _stable_id("EXP", "unrelated", uch["chain_id"]),
             "kind": "unrelated",
@@ -1932,14 +2209,15 @@ def build_behaviour_and_hypotheses(
             "verdict": "unrelated",
             "severity": uch["severity"],
             "confidence": uch["confidence"],
-            "confidence_reason": uch["confidence_reason"],
+            "confidence_reason": u_reason,
             "observed_effects": uch["observed_effects"],
             "independent_sources": uch["independent_sources"],
             "contradictions": [],
             "missing_prereqs": [],
             "supporting_eps": list(uch["eps"]),
             "supporting_obs": list(uch["obs_ids"]),
-            "plain_summary": uch["summary_line"],
+            "supporting_facts": u_facts,
+            "plain_summary": u_summary,
             "calibration_note": CALIBRATION_NOTE,
         }
         unrelated_exps.append(u_exp)
@@ -1953,7 +2231,9 @@ def build_behaviour_and_hypotheses(
             "accounts": list(uch["accts_disp"]),
             "hosts": list(uch["hosts_disp"]),
             "episodes": list(uch["eps"]),
-            "summary": uch["summary_line"],
+            "reason": u_reason,
+            "supporting_facts": u_facts,
+            "summary": u_summary,
         })
 
     # Rank lead vs benign strictly via explicit outranking order (zero hidden scores!)
@@ -2062,8 +2342,8 @@ def build_behaviour_and_hypotheses(
             "plain_summary": e["plain_summary"],
             "calibration_note": e["calibration_note"],
             "meta_json": json.dumps({
-                "unlocked_post_lockout": unlocked_post_lockout,
-                "supporting_facts": beh_supporting_facts,
+                "unlocked_post_lockout": unlocked_post_lockout if e["kind"] in ("compromise", "benign") else [],
+                "supporting_facts": list(e.get("supporting_facts") or ()),
             }, sort_keys=True),
         })
 
@@ -2073,6 +2353,7 @@ def build_behaviour_and_hypotheses(
             "kind": lead["kind"], "title": lead["title"], "severity": lead["severity"],
             "confidence": lead["confidence"], "confidence_reason": lead["confidence_reason"],
             "observed_effects": lead["observed_effects"], "independent_sources": lead["independent_sources"],
+            "supporting_facts": list(lead.get("supporting_facts") or ()),
         } if lead else None,
         "lead_line": lead_line,
         "status_line": status_line,
@@ -2080,6 +2361,7 @@ def build_behaviour_and_hypotheses(
         "missing_prereqs": shown_missing,
         "alternatives": alternatives,
         "unrelated": unrelated_out,
+        "coverage_notes": coverage_notes,
         "episode_context": episode_context,
         "unlocked_post_lockout": unlocked_post_lockout,
         "behaviour": beh_rows,

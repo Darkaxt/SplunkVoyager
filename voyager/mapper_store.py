@@ -68,6 +68,9 @@ CREATE TABLE IF NOT EXISTS co_bin (a TEXT, b TEXT, run TEXT, tag TEXT, bin INTEG
 CREATE TABLE IF NOT EXISTS dir_bin (src TEXT NOT NULL, dst TEXT NOT NULL, role TEXT NOT NULL DEFAULT '',
                                     run TEXT NOT NULL, tag TEXT NOT NULL DEFAULT '', b INTEGER NOT NULL, n INTEGER NOT NULL,
                                     PRIMARY KEY (src, dst, role, run, tag, b)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS ent_kind_bin (run TEXT NOT NULL, tag TEXT NOT NULL DEFAULT '', low TEXT NOT NULL,
+                                         sig TEXT NOT NULL, b INTEGER NOT NULL, n INTEGER NOT NULL,
+                                         PRIMARY KEY (run, tag, low, sig, b)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS co_seen (a TEXT, b TEXT, h BLOB, run TEXT, PRIMARY KEY (a, b, h)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS co_sample (a TEXT, b TEXT, i INTEGER, run TEXT, t REAL, ev INTEGER, idx TEXT, st TEXT,
                                       PRIMARY KEY (a, b, i)) WITHOUT ROWID;
@@ -91,10 +94,63 @@ CREATE TABLE IF NOT EXISTS legacy_import (run TEXT PRIMARY KEY, good INTEGER NOT
 # kind_fam (spec R2): the family that reads the kind's example, the canonical field naming the key entity (its role),
 # its action and its canonical fields
 RUN_TABLES = ("s1", "pt", "pt_bin", "pt_var", "seen", "ent", "ent_bin", "ent_sample", "co", "co_bin", "dir_bin",
-              "co_seen", "co_sample", "kind", "kind_bin", "kind_ex", "kind_fam", "pull_window", "run_parsers",
-              "window_parsers", "legacy_import")
+              "ent_kind_bin", "co_seen", "co_sample", "kind", "kind_bin", "kind_ex", "kind_fam", "pull_window",
+              "run_parsers", "window_parsers", "legacy_import")
 # the canonical fields that say what an event does, first found first
 ACTION_FIELDS = ("event_id", "method", "operation", "action", "program", "op", "audit_type")
+
+# Generic canonical role field tuples across all source families (never uses Splunk's reporting host)
+_CANON_SRC_ADDR_FIELDS = ("src_ip", "client_ip", "client_host", "src_host", "workstation", "original_client_ip")
+_CANON_DST_ADDR_FIELDS = ("dest_ip", "dst_ip", "server_ip", "server_host", "dst_host", "dest_host",
+                          "target_server", "server", "computer", "host", "domain", "original_server_ip")
+
+
+def _qual_acct(acct: str, domain: str) -> str:
+    a = str(acct or "").strip()
+    d = str(domain or "").strip()
+    if not a or a in ("-", "none", "null"):
+        return ""
+    if d and d not in ("-", "none", "null") and "\\" not in a and "@" not in a:
+        return f"{d}\\{a}".lower()
+    return a.lower()
+
+
+def canonical_directions(got: dict | None) -> list[tuple[str, str, str]]:
+    """Derive `(src_low, dst_low, role)` pairs strictly from a family parser's canonical role fields
+    (source vs destination host/address, subject vs target account, sender vs recipient).
+    Returns [] when the parsed event has no canonical role pair; NEVER uses Splunk's reporting host."""
+    if not isinstance(got, dict) or not got:
+        return []
+    out: list[tuple[str, str, str]] = []
+    seen: set[tuple[str, str, str]] = set()
+
+    def _add(s_raw: str, d_raw: str, role: str):
+        sl = str(s_raw or "").strip().lower()
+        dl = str(d_raw or "").strip().lower()
+        if not sl or not dl or sl == dl or sl in ("-", "none", "null") or dl in ("-", "none", "null"):
+            return
+        k = (sl, dl, role)
+        if k not in seen:
+            seen.add(k)
+            out.append(k)
+
+    srcs = [str(got[k]).strip() for k in _CANON_SRC_ADDR_FIELDS if got.get(k) not in (None, "")]
+    dsts = [str(got[k]).strip() for k in _CANON_DST_ADDR_FIELDS if got.get(k) not in (None, "")]
+    for sv in srcs:
+        for dv in dsts:
+            _add(sv, dv, "src_to_dst")
+
+    sa = _qual_acct(got.get("subject_account", ""), got.get("subject_domain", ""))
+    ta = _qual_acct(got.get("target_account", ""), got.get("target_domain", ""))
+    if sa and ta:
+        _add(sa, ta, "subject_to_target")
+
+    snd = str(got.get("sender") or "").strip()
+    rcp = str(got.get("recipient") or "").strip()
+    if snd and rcp:
+        _add(snd, rcp, "sender_to_recipient")
+
+    return out
 
 
 def kind_family(raw, terms):
@@ -259,12 +315,40 @@ class RawSink(_Sink):
         self.nsampled = self.con.execute("SELECT count(*) FROM (SELECT DISTINCT tag, typ, low FROM ent_sample "
                                          "WHERE run = ?)", (self.run,)).fetchone()[0]
         self._meta_stamped = False
+        self._role_fam = None
+        self._role_fam_misses = 0
 
     def on_begin(self, w):
         self.pt, self.ent, self.cand, self.co, self.co_cand, self.texts = {}, {}, {}, {}, {}, {}
         self.dir_bin = Counter()
+        self.ent_kind_bin = Counter()
         self.kind, self.kex = {}, {}
         self._each("begin", self.con, self.run)
+
+    def _extract_directions(self, raw: str) -> list[tuple[str, str, str]]:
+        """Parse canonical direction pairs via the families module (caching the matched family per run)."""
+        from voyager import families
+        text = str(raw or "").strip()
+        if not text:
+            return []
+        try:
+            if self._role_fam is not None:
+                fmt = families.detect_format(text)
+                pairs = families.fields(text, fmt)
+                got = self._role_fam.parse(text, fmt, pairs)[0]
+                if self._role_fam.recognised(got):
+                    return canonical_directions(got)
+            if self._role_fam is None and self._role_fam_misses >= 50:
+                return []
+            fam, got = families.read({"_raw": text})
+            if fam is not None:
+                if self._role_fam is None:
+                    self._role_fam = fam
+                return canonical_directions(got)
+            self._role_fam_misses += 1
+        except Exception:
+            return []
+        return []
 
     def on_rows(self, rows):
         for r in rows:
@@ -342,7 +426,9 @@ class RawSink(_Sink):
                 self.kex[(tg, sig, hr)] = (t, h)
                 self.texts[h] = (t, raw)
             red = red or pg.redact(raw)
-            host_low = str(r.get("host") or "").strip().lower()
+            dir_pairs = self._extract_directions(raw)
+            for s_low, d_low, role_k in dir_pairs:
+                self.dir_bin[(s_low, d_low, role_k, tg, b)] += 1
             for typ, val in sorted(pg.extract(red, r.get("host"))):
                 lv = val.lower()
                 e = self.ent.get((tg, typ, lv))
@@ -351,8 +437,7 @@ class RawSink(_Sink):
                 e[1] += 1
                 e[2], e[3] = min(e[2], t), max(e[3], t)
                 e[4][b] += 1
-                if host_low and lv != host_low and typ in ("account", "ip"):
-                    self.dir_bin[(lv, host_low, f"{typ}_to_host", tg, b)] += 1
+                self.ent_kind_bin[(tg, lv, sig, b)] += 1
                 cl = self.cand.setdefault((tg, typ, lv), [])
                 if len(cl) < SAMPLES and h not in cl:
                     cl.append(h)
@@ -401,6 +486,12 @@ class RawSink(_Sink):
                 "INSERT INTO dir_bin VALUES (?,?,?,?,?,?,?) ON CONFLICT (src, dst, role, run, tag, b) "
                 "DO UPDATE SET n = n + excluded.n",
                 [(s, d, rl, run, tg, b, n) for (s, d, rl, tg, b), n in self.dir_bin.items()],
+            )
+        if self.ent_kind_bin:
+            con.executemany(
+                "INSERT INTO ent_kind_bin VALUES (?,?,?,?,?,?) ON CONFLICT (run, tag, low, sig, b) "
+                "DO UPDATE SET n = n + excluded.n",
+                [(run, tg, lv, sig, b, n) for (tg, lv, sig, b), n in self.ent_kind_bin.items()],
             )
         for (a, c), lst in self.co_cand.items():
             # numbered after the highest kept: a removed pull leaves gaps, so the count is not the next number

@@ -87,7 +87,7 @@ _UNVERIFIED_BURST_RULES = frozenset({
 })
 # the report's format: raised when a release changes what the report says, so opening an investigation writes its
 # report again once (L6); not the app version, so an unrelated update rewrites nothing
-REPORT_VERSION = 64                       # Release 18.93: Stage D chain-scoped grouping & unrelated explanations, origin dedup, post-reset weighing, prior role/sequence/rate profiling, calibration gap
+REPORT_VERSION = 65                       # Release 18.94: Stage D hub-aware linear chain linking, chain-scoped uncapped supporting facts, per-entity same-source sequence (ent_kind_bin), canonical role fields & not-measured coverage
 SEV_ORDER = {"high": 0, "medium": 1, "low": 2}
 
 _KEY = re.compile(r"(-----BEGIN [A-Z ]*PRIVATE KEY-{0,5})(.*?)(-----END [A-Z ]*PRIVATE KEY-----|$)", re.S)
