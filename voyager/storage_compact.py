@@ -922,10 +922,9 @@ def clear_inspection_cache() -> None:
         _INSPECT_CACHE.clear()
 
 
-def _generation(inv: Path) -> str:
-    from voyager import families
-    h = hashlib.sha256(json.dumps(families.versions(), sort_keys=True, default=str).encode())
-    stack = [inv]
+def _tree_digest(root: Path, h, skip: frozenset = frozenset()) -> None:
+    """Feed every file under root (relative name, size, modification time) into h; names in skip are left out."""
+    stack = [root]
     while stack:
         d = stack.pop()
         try:
@@ -934,6 +933,8 @@ def _generation(inv: Path) -> str:
         except OSError:
             continue
         for e in entries:
+            if e.name in skip:
+                continue
             try:
                 if e.is_dir(follow_symlinks=False):
                     stack.append(Path(e.path))
@@ -941,27 +942,83 @@ def _generation(inv: Path) -> str:
                 st = e.stat(follow_symlinks=False)
             except OSError:
                 continue
-            h.update(f"{e.path}\0{st.st_size}\0{st.st_mtime_ns}\n".encode("utf-8", "surrogatepass"))
+            rel = os.path.relpath(e.path, root)
+            h.update(f"{rel}\0{st.st_size}\0{st.st_mtime_ns}\n".encode("utf-8", "surrogatepass"))
+
+
+def _generation(inv: Path) -> str:
+    from voyager import families
+    h = hashlib.sha256(json.dumps(families.versions(), sort_keys=True, default=str).encode())
+    _tree_digest(inv, h)
     return h.hexdigest()
 
 
-def inspect_investigation(inv_dir) -> dict:
-    """Read-only storage inspection for one investigation folder, computed again only when its files changed."""
+# Proving that a network run's derived files cover its raw inputs takes an integrity check of attack.db and a full
+# hash of the raw requests: minutes on a large run. Only a compaction (the operation that deletes) proves it. When it
+# finds nothing it may remove, it keeps that verdict with the run, keyed by the run's files and the rules' version, so
+# the status stops offering the run until a file in it changes. The status itself never proves anything.
+VERDICT_FILE = ".storage_verdict.json"
+VERDICT_VERSION = 1
+
+
+def _run_fingerprint(nd: Path) -> str:
+    h = hashlib.sha256(f"v{VERDICT_VERSION}".encode())
+    _tree_digest(nd, h, frozenset({VERDICT_FILE, VERDICT_FILE + ".tmp"}))
+    return h.hexdigest()
+
+
+def _record_verdict(nd: Path, covered: bool) -> None:
+    tmp = nd / (VERDICT_FILE + ".tmp")
+    try:
+        tmp.write_text(json.dumps({"fingerprint": _run_fingerprint(nd), "covered": covered, "checked_at": time.time()}),
+                       encoding="utf-8")
+        os.replace(tmp, nd / VERDICT_FILE)
+    except OSError:
+        tmp.unlink(missing_ok=True)
+
+
+def network_run_verdict(nd, compute: bool = True):
+    """True/False: the run's raw inputs are (not) proven covered; None when no kept verdict matches and compute is
+    off."""
+    nd = Path(nd)
+    try:
+        rec = json.loads((nd / VERDICT_FILE).read_text(encoding="utf-8"))
+        if (isinstance(rec, dict) and isinstance(rec.get("covered"), bool)
+                and rec.get("fingerprint") == _run_fingerprint(nd)):
+            return rec["covered"]
+    except (OSError, ValueError):
+        pass
+    if not compute:
+        return None
+    covered = _network_derived_covers_raw(nd)
+    _record_verdict(nd, covered)
+    return covered
+
+
+def inspect_investigation(inv_dir, *, verify: bool = True, allow_stale: bool = False) -> dict:
+    """Read-only storage inspection for one investigation folder, computed again only when its files changed.
+    verify=False never proves a network run's coverage: a run without a kept verdict is offered unchecked (Compact
+    proves it before deleting anything). allow_stale returns the last answer even if files changed (a job writes them)."""
     inv = Path(inv_dir)
-    key = str(inv.resolve())
+    key = f"{inv.resolve()}|{int(verify)}"
+    if allow_stale:
+        with _INSPECT_CACHE_LOCK:
+            hit = _INSPECT_CACHE.get(key)
+        if hit:
+            return {**json.loads(hit[2]), "stale": True}
     gen = _generation(inv)
     now = time.monotonic()
     with _INSPECT_CACHE_LOCK:
         hit = _INSPECT_CACHE.get(key)
     if hit and hit[0] == gen and now - hit[1] < INSPECT_CACHE_MAX_AGE:
         return json.loads(hit[2])
-    info = _inspect_investigation_now(inv)
+    info = _inspect_investigation_now(inv, verify)
     with _INSPECT_CACHE_LOCK:
         _INSPECT_CACHE[key] = (gen, now, json.dumps(info))
     return info
 
 
-def _inspect_investigation_now(inv: Path) -> dict:
+def _inspect_investigation_now(inv: Path, verify: bool = True) -> dict:
     ed = inv / "entities"
     nd_root = inv / "network"
 
@@ -972,6 +1029,7 @@ def _inspect_investigation_now(inv: Path) -> dict:
 
     # 1. Inspect network runs for legacy bulk files that are verifiably covered (or convertible).
     legacy_net = []
+    not_covered = []
     reclaim_net = 0
     if nd_root.is_dir():
         for d in sorted(p for p in nd_root.iterdir() if p.is_dir()):
@@ -979,16 +1037,21 @@ def _inspect_investigation_now(inv: Path) -> dict:
             if lb <= 0:
                 continue
             has_analysis = (d / "analysis.json").is_file() or (d / "analysis.json.gz").is_file()
-            ready = _network_derived_covers_raw(d)
-            can_convert = ready or has_analysis
-            if can_convert:
-                legacy_net.append({
-                    "run": d.name,
-                    "bytes": lb,
-                    "ready": ready,
-                    "needs_convert": not ready and has_analysis,
-                })
-                reclaim_net += lb
+            verdict = network_run_verdict(d, compute=verify)
+            if verdict is False and not has_analysis:
+                not_covered.append(d.name)
+                continue
+            if verdict is None and not (has_analysis or (d / "attack.db").is_file()):
+                continue
+            ready = bool(verdict)
+            legacy_net.append({
+                "run": d.name,
+                "bytes": lb,
+                "ready": ready,
+                "checked": verdict is not None,
+                "needs_convert": not ready and has_analysis,
+            })
+            reclaim_net += lb
 
     # 2. Inspect legacy pre-4.3 entity part files.
     from voyager import mapper_store as ms
@@ -1089,6 +1152,10 @@ def _inspect_investigation_now(inv: Path) -> dict:
         "mapper_db_bytes": mapper_db_bytes,
         "network_bytes": network_bytes,
         "legacy_network_runs": legacy_net,
+        "network_runs_not_covered": not_covered,
+        "checked_at": time.time(),
+        "network_runs_not_covered": not_covered,
+        "checked_at": time.time(),
         "legacy_part_folders": legacy_part_folders,
         "legacy_parts_bytes": legacy_parts_bytes,
         "mapper": mapper_info,
@@ -1175,6 +1242,8 @@ def _compact_network_run_locked(nd: Path, log=None) -> dict:
 
     # Iron rule: NEVER remove any raw/intermediate input unless it is individually proven covered.
     rem_files, rem_dirs = _network_removable_inputs(nd)
+    if not (rem_files or rem_dirs):
+        _record_verdict(nd, False)
     if not rem_files and not rem_dirs:
         after = _dir_size(nd)
         return {

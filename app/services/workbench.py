@@ -2383,12 +2383,52 @@ def is_app_idle():
     return True
 
 
+def _busy_reason(d):
+    """What is writing investigation d now, so that storage actions on it must wait, in words for the page; "" when
+    nothing is. Work on other investigations (their jobs or compaction, the profiler) is not a conflict."""
+    from voyager import storage_compact
+    jd = Path(d) / "jobs"
+    if jd.is_dir():
+        for j in sorted(jd.iterdir()):
+            if j.is_dir():
+                st = job_status(d, j.name, tail=0)
+                if st["status"] in ("running", "waiting", "queued"):
+                    return f"the job \u201c{st.get('title') or j.name}\u201d is {st['status']} on this investigation"
+    if storage_compact.is_compaction_locked(Path(d)):
+        return "storage compaction is running on this investigation"
+    return ""
+
+
+_COMPACT_LAST: dict = {}                     # slug -> the in-app compactor's last outcome on it
+
+
+def _last_compaction(d):
+    """The last compaction outcome on d: the in-app compactor's, or the latest Compact job's, whichever is newer."""
+    best = _COMPACT_LAST.get(Path(d).name)
+    jd = Path(d) / "jobs"
+    if jd.is_dir():
+        for j in jd.iterdir():
+            job = _read(j / "job.json", {}) if j.is_dir() else {}
+            if (job or {}).get("kind") != "compact":
+                continue
+            st = job_status(d, j.name, tail=0)
+            when = str(st.get("ended") or st.get("started") or st.get("created") or "")
+            if best is None or when > str(best.get("when") or ""):
+                best = {"when": when, "status": st.get("status"), "error": st.get("error") or "", "by": "Compact"}
+    return best
+
+
 def storage_info(slug):
-    """Read-only storage, parser freshness, and report-recovery status for one investigation."""
+    """Storage, parser freshness, and report-recovery status for one investigation, from cheap facts: nothing here
+    proves what a compaction may delete (Compact does that), and an unchanged investigation is not measured again.
+    While a job writes the investigation, the last measurement is served."""
     from voyager import storage_compact
     d = inv_dir(slug)
-    info = storage_compact.inspect_investigation(d)
-    info["busy"] = _inv_busy(d) or _COMPACT_LOCK.locked() or storage_compact.is_compaction_locked_in_process(d)
+    reason = _busy_reason(d)
+    info = storage_compact.inspect_investigation(d, verify=False, allow_stale=bool(reason))
+    info["busy"] = bool(reason)
+    info["busy_reason"] = reason
+    info["last_compaction"] = _last_compaction(d)
     info["report_status"] = report_status(slug)
     return info
 
@@ -2486,7 +2526,7 @@ def start_recreate(slug, values):
     ed = d / "entities"
     if not vals and not (_read(ed / "case.json", {}) or {}).get("recreate"):
         raise ValueError("Select at least one value to search again.")
-    if _inv_busy(d) or _COMPACT_LOCK.locked() or storage_compact.is_compaction_locked_in_process(d):
+    if _inv_busy(d) or storage_compact.is_compaction_locked(d):
         raise RuntimeError("Wait until the running jobs finish before searching again.")
     pending, reason = storage_compact._recovery_status(ed)
     if pending:
@@ -2517,7 +2557,7 @@ def extend_entities(slug, earliest=None, values=None, update_meta=False):
         raise ValueError("No mapped values in this investigation yet.")
     if case.get("recreate"):
         raise RuntimeError("Finish the pending discard-and-search-again run before extending searches backwards.")
-    if _inv_busy(d) or _COMPACT_LOCK.locked() or storage_compact.is_compaction_locked_in_process(d):
+    if _inv_busy(d) or storage_compact.is_compaction_locked(d):
         raise RuntimeError("Wait until the running jobs finish before extending searches backwards.")
     pending, reason = storage_compact._recovery_status(ed)
     if pending:
@@ -2576,7 +2616,7 @@ def extend_network(slug, jid, earliest=None):
         raise ValueError("This network run has no streamed pull manifest to extend backwards.")
     if not (nd / "query.spl").is_file():
         raise ValueError("This network run has no saved query.spl to extend.")
-    if _COMPACT_LOCK.locked() or storage_compact.is_compaction_locked_in_process(d):
+    if storage_compact.is_compaction_locked(d):
         raise RuntimeError("Wait until storage compaction finishes before extending this network run.")
     orig_job = _read(d / "jobs" / jid / "job.json", {}) or {}
     if orig_job.get("status") in ("running", "waiting", "queued"):
@@ -2626,10 +2666,9 @@ def start_compact(slug):
     rec_pending, rec_reason = storage_compact._recovery_status(d / "entities")
     if rec_pending:
         raise RuntimeError(f"Compaction blocked: {rec_reason}")
-    if storage_compact.is_compaction_locked_in_process(d):
-        raise RuntimeError("Compaction is already running on this investigation.")
-    if _inv_busy(d) or _COMPACT_LOCK.locked():
-        raise RuntimeError("Wait until active jobs finish before compacting storage.")
+    reason = _busy_reason(d)
+    if reason:
+        raise RuntimeError(f"Compact is unavailable while {reason}.")
     jid = _new_job(d, "compact", "Compact storage & convert legacy runs",
                    [{"name": "Compact storage", "argv": [PY, "-m", "voyager.storage_compact", "compact", str(d)]}],
                    meta={"compact": True})
@@ -2642,7 +2681,7 @@ def resolve_compact_recovery(slug, action):
     copy in place. Refused while jobs or compaction run on the investigation."""
     from voyager import storage_compact
     d = inv_dir(slug)
-    if _inv_busy(d) or _COMPACT_LOCK.locked() or storage_compact.is_compaction_locked_in_process(d):
+    if _inv_busy(d) or storage_compact.is_compaction_locked(d):
         raise RuntimeError("Wait until active jobs and compaction finish.")
     return storage_compact.resolve_recovery(d, action)
 
@@ -2656,23 +2695,23 @@ def compact_idle_tick(stop_event=None, log=None):
     from voyager import storage_compact
     if not INV_ROOT.is_dir() or not is_app_idle():
         return []
-    if not _COMPACT_LOCK.acquire(blocking=False):
-        return []
     done = []
+    candidates = []
+    for p in sorted(INV_ROOT.iterdir()):
+        if stop_event is not None and stop_event.is_set():
+            return done
+        if not (p.is_dir() and (p / "investigation.json").is_file()):
+            continue
+        try:
+            info = storage_compact.inspect_investigation(p, verify=False)
+        except Exception:
+            continue
+        if info.get("needs_compaction") and _IDLE_COMPACT_FAILED.get(p.name) != info.get("total_bytes"):
+            candidates.append((info.get("reclaimable_bytes_est") or 0, info.get("total_bytes") or 0, p))
+    candidates.sort(key=lambda x: (-x[0], -x[1], x[2].name))
+    if not candidates or not _COMPACT_LOCK.acquire(blocking=False):
+        return done
     try:
-        candidates = []
-        for p in sorted(INV_ROOT.iterdir()):
-            if stop_event is not None and stop_event.is_set():
-                return done
-            if not (p.is_dir() and (p / "investigation.json").is_file()):
-                continue
-            try:
-                info = storage_compact.inspect_investigation(p)
-            except Exception:
-                continue
-            if info.get("needs_compaction") and _IDLE_COMPACT_FAILED.get(p.name) != info.get("total_bytes"):
-                candidates.append((info.get("reclaimable_bytes_est") or 0, info.get("total_bytes") or 0, p))
-        candidates.sort(key=lambda x: (-x[0], -x[1], x[2].name))
         for _rec, _tot, p in candidates:
             if stop_event is not None and stop_event.is_set():
                 break
@@ -2690,6 +2729,10 @@ def compact_idle_tick(stop_event=None, log=None):
                     log=log,
                 )
                 done.append(res)
+                _COMPACT_LAST[p.name] = {
+                    "when": datetime.now().isoformat(timespec="seconds"), "by": "automatic",
+                    "status": "failed" if res.get("failed") else "done", "error": str(res.get("reason") or ""),
+                    "reclaimed_bytes": int(res.get("reclaimed_bytes") or 0)}
                 if res.get("failed") and not res.get("busy"):
                     _IDLE_COMPACT_FAILED[p.name] = _tot
                     if log:

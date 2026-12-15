@@ -323,14 +323,28 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
           box.appendChild(rb);
         } else {
           const reuse = Number((s.mapper || {}).reusable_bytes || 0);
+          const parts = [['entity database', s.mapper_db_bytes], ['network runs', s.network_bytes]]
+            .filter(([, b]) => Number(b || 0) >= 1048576).map(([n, b]) => `${n} ${fmtBytes(b)}`);
+          const unchecked = (s.legacy_network_runs || []).some(r => !r.checked);
+          const last = s.last_compaction;
+          const lastTxt = !last ? '' : last.status === 'failed'
+            ? `; last compaction (${last.by}, ${last.when}) did not complete: ${last.error || 'see its job'}`
+            : last.status === 'done' && last.reclaimed_bytes
+              ? `; last compaction (${last.by}, ${last.when}) returned ${fmtBytes(last.reclaimed_bytes)} to the disk` : '';
           box.textContent = (s.needs_compaction && rec >= 1048576
-            ? ` · Storage: ${fmtBytes(s.total_bytes)} (~${fmtBytes(rec)} reclaimable)`
+            ? ` · Storage: ${fmtBytes(s.total_bytes)} (${unchecked ? 'up to ' : '~'}${fmtBytes(rec)} reclaimable`
+              + (unchecked ? ', Compact checks the network runs before removing anything)' : ')')
             : ` · Storage: ${fmtBytes(s.total_bytes)}`)
-            + (reuse >= 1048576 ? `, ${fmtBytes(reuse)} free inside the database for new pulls (not returned to disk)` : '');
+            + (parts.length ? ` — ${parts.join(', ')}` : '')
+            + (reuse >= 1048576 ? `, ${fmtBytes(reuse)} free inside the database for new pulls (not returned to disk)` : '')
+            + (s.busy && s.needs_compaction ? `; Compact is unavailable while ${s.busy_reason}` : '')
+            + lastTxt
+            + (s.stale ? ' (figures from before the running job)' : '');
         }
         if (btn) {
           btn.hidden = !!s.recovery_pending || !s.needs_compaction;
           btn.disabled = !!s.busy || !!s.recovery_pending;
+          btn.title = s.busy ? `Unavailable while ${s.busy_reason}` : '';
         }
         if (rrec) {
           const rs = s.report_status || {};
@@ -413,7 +427,10 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
             pnote.hidden = true;
           }
         }
-      } catch (e) { /* storage inspection is optional */ }
+      } catch (e) {
+        // a failed status request is said as such, never left looking like a current answer
+        if (box) box.textContent = ` · Storage status could not be read now (${e.message}); the figures shown before are not current.`;
+      }
     };
     if ($('#inv-compact')) {
       $('#inv-compact').onclick = async () => {
