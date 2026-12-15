@@ -295,7 +295,7 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
       if (n >= 1024) return `${(n / 1024).toFixed(0)} KB`;
       return `${n} B`;
     };
-    const loadStorage = async () => {
+    const loadStorageNow = async () => {
       const box = $('#inv-storage'), btn = $('#inv-compact'), pnote = $('#inv-parsers-note'), rrec = $('#inv-report-recovery');
       if (!box) return;
       try {
@@ -423,8 +423,15 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
         catch (e) { notice(e.message); btn.disabled = false; }
       };
     }
+    // One storage request at a time: a slow answer is never overlapped by the next poll, and a hidden page does not poll.
+    let storageInFlight = null;
+    const loadStorage = () => {
+      if (!storageInFlight) storageInFlight = loadStorageNow().finally(() => { storageInFlight = null; });
+      return storageInFlight;
+    };
     loadStorage();
-    setInterval(loadStorage, 60000);
+    setInterval(() => { if (!document.hidden) loadStorage(); }, 60000);
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) loadStorage(); });
 
     // range editor
     $('#edit-range').onclick = e => { e.preventDefault(); $('#range-editor').style.display = ''; };

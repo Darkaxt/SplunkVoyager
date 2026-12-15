@@ -908,9 +908,60 @@ def _parsers_status(ed: Path) -> dict:
         return empty
 
 
+# The status of an investigation is worked out once per generation of its files. The generation is one directory walk
+# (names, sizes and modification times, which the walk already returns) plus the parser versions; the mapper SQL, the
+# network-run checks that may hash, and the part stats run only when it changes. The age limit is a staleness safety for
+# what no file records (free disk space decides whether freed pages can be returned).
+_INSPECT_CACHE: dict[str, tuple[str, float, dict]] = {}
+_INSPECT_CACHE_LOCK = threading.Lock()
+INSPECT_CACHE_MAX_AGE = 300.0
+
+
+def clear_inspection_cache() -> None:
+    with _INSPECT_CACHE_LOCK:
+        _INSPECT_CACHE.clear()
+
+
+def _generation(inv: Path) -> str:
+    from voyager import families
+    h = hashlib.sha256(json.dumps(families.versions(), sort_keys=True, default=str).encode())
+    stack = [inv]
+    while stack:
+        d = stack.pop()
+        try:
+            with os.scandir(d) as it:
+                entries = sorted(it, key=lambda e: e.name)
+        except OSError:
+            continue
+        for e in entries:
+            try:
+                if e.is_dir(follow_symlinks=False):
+                    stack.append(Path(e.path))
+                    continue
+                st = e.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            h.update(f"{e.path}\0{st.st_size}\0{st.st_mtime_ns}\n".encode("utf-8", "surrogatepass"))
+    return h.hexdigest()
+
+
 def inspect_investigation(inv_dir) -> dict:
-    """Read-only storage inspection for one investigation folder."""
+    """Read-only storage inspection for one investigation folder, computed again only when its files changed."""
     inv = Path(inv_dir)
+    key = str(inv.resolve())
+    gen = _generation(inv)
+    now = time.monotonic()
+    with _INSPECT_CACHE_LOCK:
+        hit = _INSPECT_CACHE.get(key)
+    if hit and hit[0] == gen and now - hit[1] < INSPECT_CACHE_MAX_AGE:
+        return json.loads(hit[2])
+    info = _inspect_investigation_now(inv)
+    with _INSPECT_CACHE_LOCK:
+        _INSPECT_CACHE[key] = (gen, now, json.dumps(info))
+    return info
+
+
+def _inspect_investigation_now(inv: Path) -> dict:
     ed = inv / "entities"
     nd_root = inv / "network"
 
