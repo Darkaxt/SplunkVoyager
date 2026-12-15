@@ -284,6 +284,71 @@ class AppTest(unittest.TestCase):
             with self.subTest(raw=raw):
                 self.assertFalse(families.get("app").recognised(self.parse(raw)))
 
+    def test_monolog_psr3_json_and_top_level_level_precedence(self):
+        import json
+        app = families.get("app")
+        rec = json.dumps({
+            "message": "Deprecated call in handler: RuntimeException",
+            "context": {
+                "error_number": 8192,
+                "user": "jdoe",
+                "server_addr": "192.0.2.10",
+                "host_name": "web01",
+                "request_uri": "/api/items",
+                "severity": "E_DEPRECATED",
+                "file": "/var/www/app/handler.php",
+                "line": 42,
+                "trace": [{"file": "/var/www/app/index.php", "line": 10, "function": "run"}],
+            },
+            "level": 300,
+            "level_name": "WARNING",
+            "channel": "app",
+            "datetime": "2026-12-14T22:00:00+00:00",
+            "extra": {},
+        })
+        got = self.parse(rec)
+        self.assertTrue(app.recognised(got), got)
+        self.assertEqual(got["level"], "WARNING")
+        self.assertEqual(got["component"], "app")
+        self.assertEqual(got["time"], "2026-12-14T22:00:00+00:00")
+        self.assertEqual(got["user"], "jdoe")
+        self.assertEqual(got["url"], "/api/items")
+        self.assertEqual(got["error"], "RuntimeException")
+        self.assertEqual(families.recognises({"_raw": rec}), "app")
+
+        # Top-level level_name beats a nested valid-looking context.severity
+        override = json.dumps({
+            "message": "Unhandled backend failure",
+            "context": {"severity": "Notice", "user": ""},
+            "level": 400,
+            "level_name": "ERROR",
+            "channel": "request",
+            "datetime": "2026-12-14T22:01:00Z",
+        })
+        got2 = self.parse(override)
+        self.assertTrue(app.recognised(got2), got2)
+        self.assertEqual(got2["level"], "ERROR")
+        self.assertNotIn("user", got2)
+
+        # Numeric level followed by level_name with PSR-3 ALERT / EMERGENCY
+        for lvl_num, lvl_name, expected in ((550, "ALERT", "CRITICAL"), (600, "EMERGENCY", "FATAL")):
+            with self.subTest(level_name=lvl_name):
+                ev = json.dumps({"message": "Disk threshold exceeded", "level": lvl_num, "level_name": lvl_name,
+                                 "channel": "storage", "datetime": "2026-12-14T22:02:00Z"})
+                parsed = self.parse(ev)
+                self.assertTrue(app.recognised(parsed), parsed)
+                self.assertEqual(parsed["level"], expected)
+
+        # Nested log.level without a top-level level stays recognised; prose ALERT is not a header level
+        ecs = json.dumps({"message": "Worker started", "log": {"level": "INFO", "logger": "worker"}})
+        self.assertEqual(self.parse(ecs).get("level"), "INFO")
+        self.assertFalse(app.recognised(self.parse("ALERT disk check finished")))
+
+        # Static host reachability / inventory JSON snapshot stays unrecognised
+        inv = json.dumps({"_time": "2026-12-14 22:00:00", "Hostname": "srv01.example.test",
+                          "Environment": "prod", "Major_OS_Version": 9, "Reachable": "yes"})
+        self.assertFalse(app.recognised(self.parse(inv)))
+
     def test_level_must_be_valid_and_in_header(self):
         for raw in ('{"level":2,"message":"Some record"}', 'level=INFO',
                     '2026-12-09 10:00:00 words about ERROR here', '2026-12-09 10:00:00 job ERROR here', '2026-12-09 10:00:00 error opening file', '2026-12-09 10:00:00 note: INFO is a word'):

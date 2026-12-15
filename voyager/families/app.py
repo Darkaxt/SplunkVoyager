@@ -18,6 +18,8 @@ _OCSF_SEVERITY = {"1": "INFO", "2": "NOTICE", "3": "WARNING", "4": "ERROR", "5":
 # RFC 5424 numeric syslog/security-event severity (0 Emergency .. 7 Debug)
 _SYSLOG_SEVERITY = {"0": "FATAL", "1": "CRITICAL", "2": "CRITICAL", "3": "ERROR",
                     "4": "WARNING", "5": "NOTICE", "6": "INFO", "7": "DEBUG"}
+# Structured-key severity names outside free-text _LEVEL (RFC 5424 / PSR-3 / Monolog)
+_STRUCT_LEVELS = {"ALERT": "CRITICAL", "EMERGENCY": "FATAL", "EMERG": "FATAL", "CRIT": "CRITICAL"}
 # PostgreSQL jsonlog error_severity values outside standard log levels
 _PG_LEVELS = {"LOG": "INFO", "PANIC": "FATAL", "DEBUG1": "DEBUG", "DEBUG2": "DEBUG",
               "DEBUG3": "DEBUG", "DEBUG4": "DEBUG", "DEBUG5": "DEBUG"}
@@ -230,7 +232,7 @@ class App(Family):
         '\\[(?:VRB|DBG|INF|WRN|ERR|FTL)\\]',
         '\\b(?:FINE|FINER|FINEST|CONFIG)\\b\\s+\\[',
         '\\b(?:Db|In|No|Wa|Er|Cr|Al|Em)\\(\\d+\\)',
-        '(?i)[\\"\'](?:level|@l|severity|error_severity|log\\.level)[\\"\']\\s*:',
+        '(?i)[\\"\'](?:level(?:_?name)?|@l|severity|error_severity|log\\.level)[\\"\']\\s*:',
         '[\\"\']class_uid[\\"\']\\s*:\\s*\\d.*[\\"\']operation[\\"\']\\s*:|[\\"\']operation[\\"\']\\s*:.*[\\"\']class_uid[\\"\']\\s*:\\s*\\d',
         '\\bACTION\\s*:\\s*\\[\\d+\\]|\\bACTION_NAME=|\\bOPERATION_TYPE=\\"',
         '\\[\\[(?:ACTIVE|STANDBY|STUCK|HOGGING)\\]\\s+[^\\]]*queue:',
@@ -242,16 +244,18 @@ class App(Family):
         '(?i)\\w*(?:event|operation|action|category)(?:_?type|_?name)?\\"\\s*:\\s*\\"[A-Za-z][\\w.-]*\\".*\\"\\w*(?:client|remote|source|src)\\w*\\"\\s*:\\s*\\"[0-9a-f:]',
         '(?i)\\"\\w*(?:client|remote|source|src)\\w*\\"\\s*:\\s*\\"[0-9a-f:].*\\w*(?:event|operation|action|category)(?:_?type|_?name)?\\"\\s*:\\s*\\"[A-Za-z]',
     )
-    version = 11                # 10: level:id:, TAG: [ctx] [ts] LEVEL {logger}; 11: colon-ms/2-digit/named TZ & host-before-time headers
+    version = 12                # 11: colon-ms/2-digit/named TZ & host-before-time; 12: PSR-3/Monolog JSON & top-level level precedence
     fields = ("time", "level", "thread", "component", "message", "user", "client_ip", "url", "session", "error",
               "action", "object")
     aliases = {
-        "time": ("time", "timestamp", "@timestamp", "@t", "msg@time", "event@timestamp", "ts", "timestamp_iso"),
-        "level": ("level", "levelname", "severity", "error_severity", "log.level", "@l", "msg@level", "event@level"),
+        "time": ("time", "timestamp", "@timestamp", "@t", "msg@time", "event@timestamp", "ts", "timestamp_iso",
+                 "datetime"),
+        "level": ("level", "level_name", "levelname", "severity", "error_severity", "log.level", "@l", "msg@level",
+                  "event@level"),
         "thread": ("thread", "thread_id", "threadid", "thread_name", "threadname", "msg@pid", "event@thread", "pid"),
         "component": ("logger", "logger_name", "loggername", "component", "sourcecontext", "log.logger",
                       "event@logger", "caller_id", "meta.caller_id", "content.ruleName", "ruleName", "engine",
-                      "dbname", "application_name"),
+                      "dbname", "application_name", "channel"),
         "message": ("message", "msg", "@m", "renderedmessage", "formattedmessage", "msg.txt",
                     "operation_name", "query_string", "content.output", "description"),
         "user": ("user", "username", "user_name", "user.name", "useridentifier", "mdc.useridentifier",
@@ -304,6 +308,18 @@ class App(Family):
             if 'action "' in first and (act := _action_audit(first)):
                 yield from act
 
+    def _norm_level(self, raw_val: str, key: str, f: dict) -> str:
+        val = raw_val.upper()
+        if val in _LEVELS:
+            return _SHORT.get(val, val)
+        if not key.startswith("text: ") and val in _STRUCT_LEVELS:
+            return _STRUCT_LEVELS[val]
+        if val in _PG_LEVELS and key == "error_severity":
+            return _PG_LEVELS[val]
+        if val in _SYSLOG_SEVERITY and key == "severity" and f.get("component") and f.get("message"):
+            return _SYSLOG_SEVERITY[val]
+        return ""
+
     def parse(self, raw, fmt, pairs):
         f, src, unmapped = super().parse(raw, fmt, pairs)
         if src.get("action") == "text: audit record":      # an audit record has no level; its action says what
@@ -330,16 +346,35 @@ class App(Family):
                 for canon, key in (("component", "class_name"), ("message", "finding_info.title")):
                     if not f.get(canon) and d.get(key):
                         f[canon], src[canon] = str(d[key]), key
-        level = f.get("level", "").upper()
-        if level in _PG_LEVELS and src.get("level") == "error_severity":
-            level = _PG_LEVELS[level]
-        if level in _SYSLOG_SEVERITY and src.get("level") == "severity" and f.get("component") and f.get("message"):
-            level = _SYSLOG_SEVERITY[level]
-        if level not in _LEVELS:
+        if "level" not in f:
+            return f, src, unmapped
+        lsrc = src.get("level", "")
+        level = self._norm_level(f["level"], lsrc, f)
+        if not level or ("." in lsrc and not lsrc.startswith("text: ")):
+            ppairs = unwrap(raw, fmt, pairs)[2]
+            if ppairs:
+                best = None
+                for i, canon, k in self._plan(ppairs)[0]:
+                    if canon != "level":
+                        continue
+                    v = clean(ppairs[i][1])
+                    if v.lower() in SKIP:
+                        continue
+                    cand = self._norm_level(v, k, f)
+                    if not cand:
+                        continue
+                    if "." not in k:
+                        best = (cand, k)
+                        break
+                    if best is None:
+                        best = (cand, k)
+                if best is not None and (not level or "." not in best[1]):
+                    level, src["level"] = best
+        if not level:
             f.pop("level", None)
             src.pop("level", None)
             return f, src, unmapped
-        f["level"] = _SHORT.get(level, level)
+        f["level"] = level
         message = f.get("message", "")
         for m in _DETAIL.finditer(message):
             canon = "user" if m["user"] else "client_ip" if m["client_ip"] else "session"
