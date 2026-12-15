@@ -326,6 +326,73 @@ class StreamingCoverageAndHonestReportingTests(unittest.TestCase):
         self.assertIn("Not seen", ans_clean)
         self.assertNotIn("Not fully checked", ans_clean)
 
+    def test_streaming_kerberos_and_windows_memory_stays_bounded(self):
+        import gc
+        import tracemalloc
+        from voyager.analyzers.incident import kerberos, win_match
+
+        def _gen_auth(n):
+            for i in range(n):
+                t = 1700000000.0 + i * 2.0
+                acct = f"user{i % 20}"
+                ip = f"192.0.2.{(i % 20) + 1}"
+                if i % 4 == 0:
+                    raw = (f"<Event><EventID>4768</EventID><Computer>dc01.example</Computer>"
+                           f"<Data Name='TargetUserName'>{acct}</Data><Data Name='IpAddress'>{ip}</Data>"
+                           f"<Data Name='TicketEncryptionType'>0x12</Data><Data Name='Status'>0x0</Data>"
+                           f"<Data Name='RecordId'>{i}</Data></Event>")
+                elif i % 4 == 1:
+                    raw = (f"<Event><EventID>4769</EventID><Computer>dc01.example</Computer>"
+                           f"<Data Name='TargetUserName'>{acct}</Data><Data Name='IpAddress'>{ip}</Data>"
+                           f"<Data Name='ServiceName'>HTTP/app{i % 2}.example</Data>"
+                           f"<Data Name='TicketEncryptionType'>0x12</Data><Data Name='Status'>0x0</Data>"
+                           f"<Data Name='RecordId'>{i}</Data></Event>")
+                else:
+                    raw = (f"<Event><EventID>4624</EventID><Computer>srv01.example</Computer>"
+                           f"<Data Name='TargetUserName'>{acct}</Data><Data Name='IpAddress'>{ip}</Data>"
+                           f"<Data Name='AuthenticationPackageName'>Kerberos</Data><Data Name='LogonType'>3</Data>"
+                           f"<Data Name='RecordId'>{i}</Data></Event>")
+                yield ("win · sec", t, "dc01.example", raw, "")
+
+        def _measure_kerb(n):
+            gc.collect()
+            tracemalloc.start()
+            try:
+                res = kerberos.analyze_kerberos(raw_events=_gen_auth(n))
+                _, peak = tracemalloc.get_traced_memory()
+            finally:
+                tracemalloc.stop()
+            self.assertEqual(res["coverage"]["scanned"], n)
+            return peak
+
+        p_small = _measure_kerb(12000)
+        p_large = _measure_kerb(36000)
+        self.assertLess(p_large, 8 * 1024 * 1024,
+                        f"analyze_kerberos peak memory too high at 36k events: {p_large / 2**20:.1f} MiB")
+        self.assertLess(p_large / max(p_small, 1), 1.5,
+                        f"analyze_kerberos memory grew with volume: 12k={p_small / 2**20:.2f} MiB, 36k={p_large / 2**20:.2f} MiB")
+
+        # Windows streaming must not retain raw strings for non-process 4624 events
+        def _gen_win(n):
+            for i in range(n):
+                raw = (f"<Event><EventID>4624</EventID><Computer>srv01.example</Computer>"
+                       f"<Data Name='TargetUserName'>user{i % 10}</Data>"
+                       f"<Data Name='TargetLogonId'>0x{1000 + (i % 50):x}</Data>"
+                       f"<Data Name='IpAddress'>192.0.2.5</Data><Data Name='LogonType'>3</Data>"
+                       f"<Data Name='Pad'>{'x' * 400}_{i}</Data></Event>")
+                yield ("win · sec", 1700000000.0 + i, "srv01.example", raw, "")
+
+        gc.collect()
+        tracemalloc.start()
+        try:
+            wa = win_match.match_windows_logs(raw_events=_gen_win(10000))
+            _, peak_win = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertEqual(wa["coverage"]["scanned"], 10000)
+        self.assertLess(peak_win, 12 * 1024 * 1024,
+                        f"match_windows_logs retained too much memory at 10k 4624s: {peak_win / 2**20:.1f} MiB")
+
 
 if __name__ == "__main__":
     unittest.main()

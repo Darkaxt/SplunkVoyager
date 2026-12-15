@@ -81,6 +81,7 @@ def _extract_http(raw, host_fallback=""):
 def _iter_mapper_http_events(ed, errors=None):
     """Stream (source_label, t, host, raw) from mapper.db tables without silent scan caps."""
     from voyager import mapper_store
+    from voyager.analyzers.incident import coverage
     p = mapper_store.path(ed)
     if not p.is_file():
         return
@@ -88,43 +89,36 @@ def _iter_mapper_http_events(ed, errors=None):
     try:
         con = sqlite3.connect(f"file:{Path(p).as_posix()}?mode=ro", uri=True)
         have = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
-        seen = set()
+        with coverage.DiskBackedDedup() as seen:
+            # 1. anom_hit has explicit idx, st, host, t, raw (highest-signal events first)
+            if "anom_hit" in have:
+                cur = con.execute("SELECT idx, st, min(t), host, raw FROM anom_hit GROUP BY h ORDER BY 3")
+                for idx, st, t, host, raw in cur:
+                    if not raw:
+                        continue
+                    if not seen.add_bytes(raw.encode("utf-8", "replace")):
+                        continue
+                    src = " · ".join(x for x in (idx, st) if x) or "http"
+                    yield src, t, host or "", raw
 
-        # 1. anom_hit has explicit idx, st, host, t, raw (highest-signal events first)
-        if "anom_hit" in have:
-            cur = con.execute("SELECT idx, st, min(t), host, raw FROM anom_hit GROUP BY h ORDER BY 3")
-            for idx, st, t, host, raw in cur:
-                if not raw:
-                    continue
-                h = hashlib.sha1(raw.encode("utf-8", "replace")).digest()
-                if h in seen:
-                    continue
-                seen.add(h)
-                src = " · ".join(x for x in (idx, st) if x) or "http"
-                yield src, t, host or "", raw
+            # 2. kind_ex + kind_fam joined with sample_ev (covers hourly representative HTTP events)
+            if {"sample_ev", "kind_ex"}.issubset(have):
+                q = "SELECT DISTINCT k.run, e.t, e.raw FROM kind_ex k JOIN sample_ev e ON e.id = k.ev ORDER BY e.t"
+                for run, t, raw in con.execute(q):
+                    if not raw:
+                        continue
+                    if not seen.add_bytes(raw.encode("utf-8", "replace")):
+                        continue
+                    yield _run_source(run), t, "", raw
 
-        # 2. kind_ex + kind_fam joined with sample_ev (covers hourly representative HTTP events)
-        if {"sample_ev", "kind_ex"}.issubset(have):
-            q = "SELECT DISTINCT k.run, e.t, e.raw FROM kind_ex k JOIN sample_ev e ON e.id = k.ev ORDER BY e.t"
-            for run, t, raw in con.execute(q):
-                if not raw:
-                    continue
-                h = hashlib.sha1(raw.encode("utf-8", "replace")).digest()
-                if h in seen:
-                    continue
-                seen.add(h)
-                yield _run_source(run), t, "", raw
-
-        # 3. Remaining sample_ev rows
-        if "sample_ev" in have:
-            for t, raw in con.execute("SELECT t, raw FROM sample_ev ORDER BY t"):
-                if not raw:
-                    continue
-                h = hashlib.sha1(raw.encode("utf-8", "replace")).digest()
-                if h in seen:
-                    continue
-                seen.add(h)
-                yield "mapped logs", t, "", raw
+            # 3. Remaining sample_ev rows
+            if "sample_ev" in have:
+                for t, raw in con.execute("SELECT t, raw FROM sample_ev ORDER BY t"):
+                    if not raw:
+                        continue
+                    if not seen.add_bytes(raw.encode("utf-8", "replace")):
+                        continue
+                    yield "mapped logs", t, "", raw
     except sqlite3.Error as exc:
         if errors is not None:
             errors.append(f"mapper.db read failed ({type(exc).__name__})")
@@ -162,6 +156,62 @@ def _analyze_http_logs(ed):
     groups = {}
     total_http = 0
     read_errors = []
+    key_meta = {}
+    items = []
+    digest = hashlib.sha256()
+    rec_idx = 0
+
+    def _merge_key_meta(km_key, g):
+        dst = key_meta.get(km_key)
+        if dst is None:
+            key_meta[km_key] = {
+                "count": g["count"], "et": g["et"], "lt": g["lt"],
+                "src": set(g["src"]), "status": set(g["status"]),
+                "action": set(g["action"]), "log_sources": set(g["log_sources"]),
+                "methods": set(g["methods"]),
+            }
+            return
+        dst["count"] += g["count"]
+        if g["et"] is not None and (dst["et"] is None or g["et"] < dst["et"]):
+            dst["et"] = g["et"]
+        if g["lt"] is not None and (dst["lt"] is None or g["lt"] > dst["lt"]):
+            dst["lt"] = g["lt"]
+        for fld in ("src", "status", "action", "log_sources", "methods"):
+            if len(dst[fld]) < 500:
+                dst[fld].update(g[fld])
+
+    def _flush_groups():
+        nonlocal rec_idx
+        if not groups:
+            return
+        for key, g in groups.items():
+            rec_idx += 1
+            site, uri, query = key
+            rec = {
+                "site": site,
+                "uri_path": uri,
+                "uri_query": query,
+                "count": str(g["count"]),
+                "et": str(g["et"]) if g["et"] is not None else "",
+                "lt": str(g["lt"]) if g["lt"] is not None else "",
+                "src": sorted(g["src"]),
+                "status": sorted(g["status"]),
+                "action": sorted(g["methods"]) or ["allowed"],
+            }
+            try:
+                assessed = list(ass.analyze_record(rec, rec_idx, DEPTH))
+            except Exception as exc:
+                cov_meta["failed"] += 1
+                if len(cov_meta["reasons"]) < 3:
+                    cov_meta["reasons"].append(f"HTTP record assessment failed ({type(exc).__name__})")
+                continue
+            if not assessed:
+                continue
+            digest.update(f"{site}|{uri}|{query}".encode("utf-8", "replace"))
+            _merge_key_meta((site, uri), g)
+            items.extend(assessed)
+        groups.clear()
+
     for log_src, t, host, raw in _iter_mapper_http_events(ed, errors=read_errors):
         try:
             parsed = _extract_http(raw, host_fallback=host)
@@ -186,52 +236,22 @@ def _analyze_http_logs(ed):
         if t is not None:
             g["et"] = t if g["et"] is None or t < g["et"] else g["et"]
             g["lt"] = t if g["lt"] is None or t > g["lt"] else g["lt"]
-        if cip and cip != "-":
+        if cip and cip != "-" and len(g["src"]) < 500:
             g["src"].add(cip)
-        if status and status != "-":
+        if status and status != "-" and len(g["status"]) < 500:
             g["status"].add(status)
-        if method:
+        if method and len(g["methods"]) < 50:
             g["methods"].add(method)
-        if log_src:
+        if log_src and len(g["log_sources"]) < 50:
             g["log_sources"].add(log_src)
+        if len(groups) >= 5_000:
+            _flush_groups()
 
     if read_errors:
         cov_meta["failed"] += len(read_errors)
         cov_meta["reasons"].extend(read_errors)
 
-    if not groups:
-        return [], total_http, cov_meta
-
-    # Feed normalized records into Payload Analyzer's assessor -> analyzer pipeline
-    key_meta = {}
-    items = []
-    digest = hashlib.sha256()
-    for idx, (key, g) in enumerate(groups.items(), 1):
-        site, uri, query = key
-        rec = {
-            "site": site,
-            "uri_path": uri,
-            "uri_query": query,
-            "count": str(g["count"]),
-            "et": str(g["et"]) if g["et"] is not None else "",
-            "lt": str(g["lt"]) if g["lt"] is not None else "",
-            "src": sorted(g["src"]),
-            "status": sorted(g["status"]),
-            "action": sorted(g["methods"]) or ["allowed"],
-        }
-        try:
-            assessed = list(ass.analyze_record(rec, idx, DEPTH))
-        except Exception as exc:
-            cov_meta["failed"] += 1
-            if len(cov_meta["reasons"]) < 3:
-                cov_meta["reasons"].append(f"HTTP record assessment failed ({type(exc).__name__})")
-            continue
-        if not assessed:
-            continue
-        digest.update(f"{site}|{uri}|{query}".encode("utf-8", "replace"))
-        key_meta[(site, uri)] = g
-        items.extend(assessed)
-
+    _flush_groups()
     if not items:
         return [], total_http, cov_meta
 

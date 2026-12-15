@@ -200,7 +200,9 @@ def extract_fields(raw: str) -> dict:
     for key in _OPTIONAL:
         if result[key] == "-":
             result[key] = ""
-    result["src_ip"] = re.sub(r"^::ffff:", "", result["src_ip"], flags=re.I)
+    sip = result["src_ip"]
+    if sip and sip[:7].lower() == "::ffff:":
+        result["src_ip"] = sip[7:]
     for key in ("target_account", "subject_account"):
         if result[key] and not valid_entity("account", result[key]):
             result[key] = ""
@@ -253,30 +255,19 @@ def failed_result(exc=None, *, reason="") -> dict:
 
 
 def _iter_sources(ed, out_eps, errors=None):
-    compacted_auth = []
+    has_compacted = False
     if ed is not None:
         from voyager import mapper_store
         from voyager.analyzers.auth.store import events
         db = mapper_store.path(ed)
         if db.is_file():
             try:
-                for seq, e in enumerate(events(ed)):
+                for e in events(ed):
                     raw_ev = e.get("raw") or ""
                     if not raw_ev and str(e.get("event_id") or "") in EVENT_IDS:
-                        # Compacted routine 4624 event: defer until after full-raw samples so surviving
-                        # sample copies are not double-counted against compacted auth rows.
-                        parts = [f"EventID={e['event_id']}"]
-                        for k, lbl in (("computer", "Computer"), ("target_account", "TargetUserName"),
-                                       ("subject_account", "SubjectUserName"), ("src_ip", "IpAddress"),
-                                       ("auth_package", "AuthenticationPackageName"), ("logon_type", "LogonType")):
-                            v = str(e.get(k) or "").strip()
-                            if v:
-                                parts.append(f'{lbl}="{v}"')
-                        parts.append(f"_t={e.get('t')}_seq={seq}")
-                        compacted_auth.append((e.get("sourcetype", ""), e.get("t"), e.get("host", ""),
-                                               " ".join(parts), "", True))
+                        has_compacted = True
                         continue
-                    yield e.get("sourcetype", ""), e.get("t"), e.get("host", ""), raw_ev, "", False
+                    yield e.get("sourcetype", ""), e.get("t"), e.get("host", ""), raw_ev, "", 0
             except Exception as exc:
                 if errors is not None:
                     errors.append(f"auth store read failed ({type(exc).__name__})")
@@ -286,417 +277,535 @@ def _iter_sources(ed, out_eps, errors=None):
                 tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
                 if "anom_hit" in tables:
                     for idx, st, t, host, raw in con.execute("SELECT idx, st, t, host, raw FROM anom_hit"):
-                        yield " · ".join(x for x in (idx, st) if x), t, host, raw, "", False
+                        yield " · ".join(x for x in (idx, st) if x), t, host, raw, "", 1
                 if {"sample_ev", "kind_ex"} <= tables:
                     for t, raw in con.execute("SELECT DISTINCT e.t, e.raw FROM kind_ex k JOIN sample_ev e ON e.id=k.ev"):
-                        yield "windows", t, "", raw, "", False
+                        yield "windows", t, "", raw, "", 1
                 if "auth_sample" in tables:
                     for st, t, host, raw in con.execute("SELECT st,t,host,raw FROM auth_sample"):
-                        yield st, t, host, raw, "", False
+                        yield st, t, host, raw, "", 1
             except sqlite3.Error as exc:
                 if errors is not None:
                     errors.append(f"mapper.db read failed ({type(exc).__name__})")
             finally:
                 if con is not None:
                     con.close()
-    for row in compacted_auth:
-        yield row
+            if has_compacted:
+                # Stream compacted routine 4624 events in a second pass (O(1) RAM) so surviving
+                # full-raw sample rows are already counted and never double-counted.
+                try:
+                    for seq, e in enumerate(events(ed)):
+                        raw_ev = e.get("raw") or ""
+                        if raw_ev or str(e.get("event_id") or "") not in EVENT_IDS:
+                            continue
+                        parts = [f"EventID={e['event_id']}"]
+                        for k, lbl in (("computer", "Computer"), ("target_account", "TargetUserName"),
+                                       ("subject_account", "SubjectUserName"), ("src_ip", "IpAddress"),
+                                       ("auth_package", "AuthenticationPackageName"), ("logon_type", "LogonType")):
+                            v = str(e.get(k) or "").strip()
+                            if v:
+                                parts.append(f'{lbl}="{v}"')
+                        parts.append(f"_t={e.get('t')}_seq={seq}")
+                        yield (e.get("sourcetype", ""), e.get("t"), e.get("host", ""),
+                               " ".join(parts), "", 2)
+                except Exception as exc:
+                    if errors is not None:
+                        errors.append(f"auth store compacted pass failed ({type(exc).__name__})")
     for ep in out_eps or ():
         src = ep.get("source") or "windows"
         host = (ep.get("hosts") or [""])[0]
         for ev in ep.get("events") or ():
             if len(ev) > 2:
-                yield src, ev[0], ev[1] or host, ev[2], str(ep.get("id") or ""), False
+                yield src, ev[0], ev[1] or host, ev[2], str(ep.get("id") or ""), 0
         for kind in (ep.get("kinds") if isinstance(ep.get("kinds"), list) else ()):
             if isinstance(kind, dict) and kind.get("raw"):
-                yield src, kind.get("t") or ep.get("t"), host, kind["raw"], str(ep.get("id") or ""), False
+                yield src, kind.get("t") or ep.get("t"), host, kind["raw"], str(ep.get("id") or ""), 0
 
 
 POST_FAIL_WINDOW = 3600   # max seconds from pre-auth failure to same-source success for HIGH correlation
 SPRAY_WINDOW = 600        # rolling burst window (10 min) for distinct-account password spray
 STEP_MERGE_GAP = 3600     # max seconds between medium findings from the same source to collapse presentation
+MAX_EVIDENCE_GROUPS = 250
+
+
+class _FindingAcc:
+    """Bounded-memory online accumulator for a single finding group (replaces raw event lists)."""
+    __slots__ = ("count", "t0", "t1", "accounts", "hosts", "src_ips", "services", "priv_rids", "has_hi", "evidence")
+
+    def __init__(self):
+        self.count = 0
+        self.t0 = None
+        self.t1 = None
+        self.accounts = set()
+        self.hosts = set()
+        self.src_ips = set()
+        self.services = set()
+        self.priv_rids = set()
+        self.has_hi = False
+        self.evidence = {}
+
+    def add(self, eid, t, acct, ip, machine, svc, src, ep_id, priv_labels=(), hi=False, n=1):
+        self.count += n
+        if t is not None:
+            self.t0 = t if self.t0 is None or t < self.t0 else self.t0
+            self.t1 = t if self.t1 is None or t > self.t1 else self.t1
+        if acct and len(self.accounts) < 500:
+            self.accounts.add(acct)
+        if machine and len(self.hosts) < 500:
+            self.hosts.add(machine)
+        if ip and len(self.src_ips) < 500:
+            self.src_ips.add(ip)
+        if svc and len(self.services) < 500:
+            self.services.add(svc)
+        for pl in priv_labels:
+            if pl:
+                self.priv_rids.add(pl)
+        if hi:
+            self.has_hi = True
+        ekey = (eid, src, ep_id, acct, svc, ip)
+        ev = self.evidence.get(ekey)
+        if ev is None:
+            if len(self.evidence) >= MAX_EVIDENCE_GROUPS:
+                return
+            ev = self.evidence[ekey] = {
+                "event_id": eid, "t": t, "t1": t, "source": src, "episode": ep_id,
+                "account": acct, "service": svc, "src_ip": ip, "count": 0,
+            }
+        ev["count"] += n
+        if t is not None:
+            ev["t"] = t if ev["t"] is None or t < ev["t"] else ev["t"]
+            ev["t1"] = t if ev["t1"] is None or t > ev["t1"] else ev["t1"]
+
+    def to_finding(self, rule, severity, title, summary):
+        full_rule = "kerb." + rule
+        atk_id, atk_name = ATTACK_MAP.get(full_rule, ("", ""))
+        return {
+            "rule": full_rule, "attack_id": atk_id, "attack_name": atk_name,
+            "severity": severity, "title": title, "summary": summary,
+            "accounts": sorted(self.accounts), "hosts": sorted(self.hosts),
+            "src_ips": sorted(self.src_ips), "services": sorted(self.services),
+            "priv_rids": sorted(self.priv_rids), "count": self.count,
+            "t0": self.t0, "t1": self.t1, "evidence": list(self.evidence.values()),
+        }
+
+
+def _stream_burst_windows(rows_iter, window_s: float, min_distinct: int, *, fixed_acct="", fixed_ip=""):
+    """Exact O(N) streaming sliding-window burst detector over `(lbl, t, eid, src, ep, host, svc)` rows
+    ordered by `t`. Yields one `_FindingAcc` per disjoint burst with >= `min_distinct` distinct labels
+    within `window_s` seconds, keeping only the live window in memory."""
+    from collections import deque
+    win = deque()
+    counts = Counter()
+    in_burst = False
+    cur_acc: _FindingAcc | None = None
+    for row in rows_iter:
+        lbl, t, eid, src, ep, host, svc = row
+        while win and t - win[0][1] > window_s:
+            old = win.popleft()
+            old_lbl = old[0]
+            counts[old_lbl] -= 1
+            if counts[old_lbl] <= 0:
+                del counts[old_lbl]
+            if in_burst and len(counts) < min_distinct:
+                if cur_acc is not None and cur_acc.count:
+                    yield cur_acc
+                cur_acc = None
+                in_burst = False
+        win.append(row)
+        counts[lbl] += 1
+        if len(counts) >= min_distinct:
+            if not in_burst:
+                in_burst = True
+                cur_acc = _FindingAcc()
+                for w_lbl, w_t, w_eid, w_src, w_ep, w_host, w_svc in win:
+                    cur_acc.add(w_eid, w_t, fixed_acct or w_lbl, fixed_ip, w_host, w_svc or (w_lbl if fixed_acct else ""), w_src, w_ep)
+            else:
+                cur_acc.add(eid, t, fixed_acct or lbl, fixed_ip, host, svc or (lbl if fixed_acct else ""), src, ep)
+    if in_burst and cur_acc is not None and cur_acc.count:
+        yield cur_acc
 
 
 def analyze_kerberos(ed=None, out_eps=None, *, raw_events=None, max_events=None) -> dict:
-    """Stream all eligible auth telemetry with explicit coverage accounting (no silent scan cap)."""
+    """Stream all eligible auth telemetry in bounded memory with explicit coverage accounting."""
     from voyager.analyzers.incident import coverage
     stats = _empty_stats()
     encryption = defaultdict(lambda: Counter())
     spns, targets, failures, accounts = {}, {}, {}, {}
     packages, types = defaultdict(Counter), defaultdict(Counter)
-    observations = []
-    hash_dumps = []
-    acct_ok_obs = defaultdict(list)
-    seen = set()
+
+    # Bounded online finding accumulators & disk-backed event spool (zero O(N) Python containers)
+    roast_acc: dict[tuple[str, str], _FindingAcc] = defaultdict(_FindingAcc)
+    asrep_acc: dict[tuple[str, str], _FindingAcc] = defaultdict(_FindingAcc)
+    downgrade_acc: dict[tuple[str, str], _FindingAcc] = defaultdict(_FindingAcc)
+    delegation_acc: dict[tuple[str, str], _FindingAcc] = defaultdict(_FindingAcc)
+    ntlmv1_acc: dict[tuple[str, str], _FindingAcc] = defaultdict(_FindingAcc)
+    explicit_acc: dict[tuple[str, str], _FindingAcc] = defaultdict(_FindingAcc)
+    priv_sid_acc: dict[tuple[str, str], _FindingAcc] = defaultdict(_FindingAcc)
+    ticket_use_acc: dict[tuple[str, str], _FindingAcc] = defaultdict(_FindingAcc)
+    tgt_seen: set[tuple[str, str]] = set()
+    spn_distinct: dict[tuple[str, str], set[str]] = {}
+    spray_distinct: dict[str, set[str]] = {}
+    preauth_acc: dict[tuple[str, str], _FindingAcc] = defaultdict(_FindingAcc)
+
+    hash_count = 0
+    hash_t0 = hash_t1 = None
+    hash_kinds, hash_algs, hash_hints, hash_hosts = set(), set(), set(), set()
+    hash_evidence = []
+
+    min_t = max_t = None
+    earliest_tgt = None
     raw_struct_counts = Counter()
     read_errors = []
     eligible = scanned = skipped = failed = 0
     stream = raw_events if raw_events is not None else _iter_sources(ed, out_eps, errors=read_errors)
-    for item in stream:
-        if len(item) == 6:
-            src, t, host, raw, ep_id, is_compacted = item
-        else:
-            src, t, host, raw, ep_id = item
-            is_compacted = False
-        raw_s = str(raw or "")
-        if not raw_s or not _EVENT_HINT.search(raw_s):
-            continue
-        try:
-            t_num = float(t) if t is not None else None
-        except (ValueError, TypeError):
-            t_num = None
-        try:
-            f = extract_fields(raw_s)
-        except Exception:
-            eligible += 1
-            failed += 1
-            continue
-        has_hash = "$krb5" in raw_s.lower()
-        eid = f["event_id"]
-        if eid not in EVENT_IDS and not has_hash:
-            continue
-        machine = f["computer"] or str(host or "")
-        t_round = round(t_num, 1) if t_num is not None else None
-        struct_key = (
-            eid, machine.strip().lower(), t_round,
-            (f["target_account"] or f["subject_account"] or "").strip().lower(),
-            (f["src_ip"] or "").strip().lower(),
-        )
-        if is_compacted:
-            if raw_struct_counts.get(struct_key, 0) > 0:
-                raw_struct_counts[struct_key] -= 1
+    with coverage.DiskBackedDedup() as seen, coverage.DiskBackedEventSpool() as spool:
+        for item in stream:
+            if len(item) == 6:
+                src, t, host, raw, ep_id, src_flag = item
+            else:
+                src, t, host, raw, ep_id = item
+                src_flag = 0
+            raw_s = str(raw or "")
+            if not raw_s or not _EVENT_HINT.search(raw_s):
                 continue
-        else:
-            # Stable event identity: same record read twice across stores counts once; distinct host or time counts separately.
-            raw_hash = hashlib.sha1(raw_s.encode("utf-8", "replace")).digest()
-            ev_key = (raw_hash, machine.strip().lower(), t_round)
-            if ev_key in seen:
+            try:
+                t_num = float(t) if t is not None else None
+            except (ValueError, TypeError):
+                t_num = None
+            try:
+                f = extract_fields(raw_s)
+            except Exception:
+                eligible += 1
+                failed += 1
                 continue
-            seen.add(ev_key)
-            if eid in EVENT_IDS:
-                raw_struct_counts[struct_key] += 1
-        eligible += 1
-        if max_events is not None and scanned >= max_events:
-            skipped += 1
-            continue
-        scanned += 1
-        if has_hash:
-            for hd in extract_krb5_hashes(raw_s):
-                hash_dumps.append((hd, t_num, str(host or ""), src, ep_id))
-        if eid not in EVENT_IDS:
-            continue
-        t = t_num
-        acct = f["target_account"] or f["subject_account"]
-        ip = f["src_ip"]
-        status = _code(f["status"])
-        enc = _code(f["ticket_enc"])
-        success = status in ("", "0x0")
-        stats["total_auth_events"] += 1
-        counter = {"4768": "tgt_requests", "4769": "tgs_requests", "4770": "ticket_renewals",
-                   "4771": "preauth_failures", "4624": "logon_4624", "4625": "logon_4625",
-                   "4648": "explicit_4648", "4740": "lockout_4740", "4776": "ntlm_4776"}.get(eid)
-        if counter:
-            stats[counter] += 1
-        if eid in {"4768", "4769", "4770"}:
-            stats["kerberos_ticket_events"] += 1
-            if enc:
-                encryption[enc]["tgt" if eid == "4768" else "tgs"] += 1
-            if enc in AES:
-                stats["aes_tickets"] += 1
-            elif enc in {"0x17", "0x18"}:
-                stats["rc4_tickets"] += 1
-            elif enc in {"0x1", "0x3"}:
-                stats["des_tickets"] += 1
-        pkg = f["auth_package"].lower()
-        if eid in {"4624", "4625"}:
-            packages[f["auth_package"] or "(unknown)"]["ok" if eid == "4624" else "fail"] += 1
-            ty = types[f["logon_type"] or "(unknown)"]
-            ty["ok" if eid == "4624" else "fail"] += 1
-            if eid == "4624":
-                if "kerberos" in pkg:
-                    stats["kerb_logons"] += 1
-                    ty["kerberos"] += 1
-                elif "ntlm" in pkg or "microsoft_authentication_package" in pkg:
-                    stats["ntlm_logons"] += 1
-                    ty["ntlm"] += 1
-                elif "negotiate" in pkg:
-                    stats["negotiate_logons"] += 1
-                if f["elevated_token"].lower() in ("yes", "true", "1", "%%1842"):
-                    stats["elevated_logons"] += 1
-                    ty["elevated"] += 1
-        obs = (eid, t, acct, ip, machine, f, status, enc, src, ep_id)
-        if acct and t is not None and (eid == "4768" and success or eid == "4624" and "kerberos" in pkg):
-            acct_ok_obs[acct].append(obs)
-        if acct:
-            a = accounts.setdefault(acct, {"account": acct, "kerb_ok": 0, "ntlm_ok": 0, "fail": 0,
-                "lockouts": 0, "tgt": 0, "tgs": 0, "rc4": 0, "aes": 0, "preauth_fail": 0,
-                "explicit_4648": 0, "elevated": 0, "priv_rids": set(), "top_spns": Counter(),
-                "top_explicit_targets": Counter(), "src_ips": set(), "t0": None, "t1": None})
-            _span(a, t)
-            for sid_key in ("target_sid", "subject_sid", "service_sid"):
-                plbl = decode_privileged_sid(f.get(sid_key, ""))
-                if plbl:
-                    a["priv_rids"].add(plbl)
-            if ip:
-                a["src_ips"].add(ip)
-            for code, key in (("4768", "tgt"), ("4769", "tgs"), ("4740", "lockouts"), ("4648", "explicit_4648")):
-                if eid == code:
-                    a[key] += 1
-            if eid == "4771" or eid == "4768" and status in {"0x18", "0x12", "0x6", "0x17"}:
-                a["preauth_fail"] += 1
-            if eid in {"4625", "4771"} or eid == "4768" and not success:
-                a["fail"] += 1
-            if eid == "4624":
-                if "kerberos" in pkg:
-                    a["kerb_ok"] += 1
-                elif "ntlm" in pkg or "microsoft_authentication_package" in pkg:
-                    a["ntlm_ok"] += 1
-            if eid in {"4768", "4769"}:
-                a["rc4" if enc in WEAK else "aes"] += int(enc in WEAK | AES)
-            if eid == "4624" and f["elevated_token"].lower() in ("yes", "true", "1", "%%1842"):
-                a["elevated"] += 1
-        if eid == "4769" and f["service_name"]:
-            service = f["service_name"]
-            key = (service.lower(), acct.lower())
-            s = spns.setdefault(key, {"service": service, "account": acct, "count": 0,
-                "rc4_count": 0, "aes_count": 0, "enc_types": set(), "src_ips": set(), "dcs": set(),
-                "transmitted_services": set(), "t0": None, "t1": None,
-                "is_machine_spn": service.endswith("$"),
-                "is_krbtgt": service.lower() == "krbtgt" or service.lower().startswith("krbtgt/")})
-            s["count"] += 1
-            s["rc4_count"] += int(enc in WEAK)
-            s["aes_count"] += int(enc in AES)
-            for field, value in (("enc_types", enc), ("src_ips", ip), ("dcs", machine),
-                                 ("transmitted_services", f["transmitted_services"])):
-                if value:
-                    s[field].add(value)
-            _span(s, t)
-            if acct:
-                accounts[acct]["top_spns"][service] += 1
-        if eid == "4648" and f["target_server"]:
-            key = (f["target_server"], f["target_account"], f["subject_account"], f["process"])
-            x = targets.setdefault(key, {"target_server": f["target_server"], "target_info": f["target_info"],
-                "subject_account": f["subject_account"], "target_account": f["target_account"],
-                "process": f["process"], "hosts": set(), "src_ips": set(), "count": 0, "t0": None, "t1": None})
-            x["count"] += 1
-            if machine:
-                x["hosts"].add(machine)
-            if ip:
-                x["src_ips"].add(ip)
-            _span(x, t)
-            if acct:
-                accounts[acct]["top_explicit_targets"][f["target_server"]] += 1
-        if eid in {"4768", "4769", "4770", "4771"} and status not in ("", "0x0"):
-            key = (eid, status, acct)
-            status_name, meaning = decode_kerb_status(status)
-            x = failures.setdefault(key, {"event_id": eid, "status_code": status, "status_name": status_name,
-                "meaning": meaning, "account": acct, "src_ips": set(), "dcs": set(), "services": set(),
-                "count": 0, "t0": None, "t1": None})
-            x["count"] += 1
-            for field, value in (("src_ips", ip), ("dcs", machine), ("services", f["service_name"])):
-                if value:
-                    x[field].add(value)
-            _span(x, t)
-        observations.append(obs)
-
-    findings = []
-
-    def add(rule, severity, title, rows, summary):
-        if not rows:
-            return
-        full_rule = "kerb." + rule
-        atk_id, atk_name = ATTACK_MAP.get(full_rule, ("", ""))
-        ts = [r[1] for r in rows if r[1] is not None]
-        evidence = {}
-        privs = set()
-        for r in rows:
-            key = (r[0], r[8], r[9], r[2], r[5]["service_name"], r[3])
-            item = evidence.setdefault(key, {"event_id": r[0], "t": r[1], "t1": r[1],
-                "source": r[8], "episode": r[9], "account": r[2],
-                "service": r[5]["service_name"], "src_ip": r[3], "count": 0})
-            item["count"] += 1
-            if r[1] is not None:
-                item["t"] = r[1] if item["t"] is None else min(item["t"], r[1])
-                item["t1"] = r[1] if item["t1"] is None else max(item["t1"], r[1])
-            for sid_key in ("target_sid", "subject_sid", "service_sid"):
-                plbl = decode_privileged_sid(r[5].get(sid_key, ""))
-                if plbl:
-                    privs.add(plbl)
-        findings.append({"rule": full_rule, "attack_id": atk_id, "attack_name": atk_name,
-            "severity": severity, "title": title, "summary": summary,
-            "accounts": sorted({r[2] for r in rows if r[2]}), "hosts": sorted({r[4] for r in rows if r[4]}),
-            "src_ips": sorted({r[3] for r in rows if r[3]}),
-            "services": sorted({r[5]["service_name"] for r in rows if r[5]["service_name"]}),
-            "priv_rids": sorted(privs),
-            "count": len(rows), "t0": min(ts) if ts else None, "t1": max(ts) if ts else None,
-            "evidence": list(evidence.values())})
-
-    grouped = defaultdict(list)
-    for r in observations:
-        eid, t, acct, ip, machine, f, status, enc, _, _ = r
-        if not _human(acct):
-            continue
-        service = f["service_name"]
-        if eid == "4769" and service and not service.endswith("$") and not service.lower().startswith("krbtgt") and status in ("", "0x0"):
-            grouped[("spn", acct, ip)].append(r)
-            if enc in WEAK:
-                grouped[("roast", acct, ip)].append(r)
-        if eid == "4768" and status in ("", "0x0"):
-            grouped[("tgt", acct, ip)].append(r)
-            if f["preauth_type"] == "0":
-                grouped[("asrep", acct, ip)].append(r)
-            if enc in WEAK:
-                grouped[("downgrade", acct, ip)].append(r)
-        if eid == "4769" and f["transmitted_services"]:
-            grouped[("delegation", acct, ip)].append(r)
-        if (eid == "4771" or eid == "4768" and status in {"0x18", "0x12", "0x6", "0x17"}) and _remote(ip):
-            grouped[("preauth", acct, ip)].append(r)
-        if eid == "4624" and f["lm_package"].upper().strip() in ("LM", "NTLM V1"):
-            grouped[("ntlmv1", acct, ip)].append(r)
-        if eid == "4648" and f["target_server"] and f["process"].replace("\\", "/").rsplit("/", 1)[-1].lower() in REMOTE_TOOLS:
-            target = f["target_server"].lower().rstrip(".")
-            local = machine.lower().rstrip(".")
-            if target not in {"localhost", "127.0.0.1", "::1", local, local.split(".", 1)[0]}:
-                grouped[("explicit", acct, ip)].append(r)
-        if eid in {"4769", "4624"} and status in ("", "0x0") and _remote(ip) and (eid == "4769" or "kerberos" in f["auth_package"].lower()):
-            grouped[("ticket_use", acct, ip)].append(r)
-        priv_labels = [decode_privileged_sid(f.get(k, "")) for k in ("target_sid", "subject_sid", "service_sid")]
-        if any(priv_labels):
-            if _remote(ip) or eid in {"4625", "4740", "4771", "4648"} or enc in WEAK:
-                grouped[("priv_sid", acct, ip)].append(r)
-
-    for (kind, acct, ip), rows in grouped.items():
-        if kind == "spn":
-            # O(N) rolling service counter with expiry; emits every disjoint qualifying burst.
-            timed = sorted((r for r in rows if r[1] is not None), key=lambda r: r[1])
-            svc_counts = Counter()
-            start = 0
-            end = 0
-            n_timed = len(timed)
-            while end < n_timed:
-                row = timed[end]
-                svc_counts[row[5]["service_name"]] += 1
-                while start < end and row[1] - timed[start][1] > 600:
-                    old_svc = timed[start][5]["service_name"]
-                    svc_counts[old_svc] -= 1
-                    if svc_counts[old_svc] <= 0:
-                        del svc_counts[old_svc]
-                    start += 1
-                if len(svc_counts) >= 5:
-                    burst_end = end
-                    while burst_end + 1 < n_timed and timed[burst_end + 1][1] - timed[burst_end][1] <= 600:
-                        burst_end += 1
-                    add("kerberoast", "high", "Distinct service tickets requested in a burst",
-                        timed[start:burst_end + 1],
-                        "At least five distinct non-machine service tickets were requested within ten minutes.")
-                    start = burst_end + 1
-                    end = start
-                    svc_counts.clear()
+            has_hash = ("$krb5" in raw_s) or ("$KRB5" in raw_s) or ("$krb5" in raw_s.lower() if "$" in raw_s else False)
+            eid = f["event_id"]
+            if eid not in EVENT_IDS and not has_hash:
+                continue
+            machine = f["computer"] or str(host or "")
+            t_round = round(t_num, 1) if t_num is not None else None
+            if src_flag == 2:
+                struct_key = (
+                    eid, machine.strip().lower(), t_round,
+                    (f["target_account"] or f["subject_account"] or "").strip().lower(),
+                    (f["src_ip"] or "").strip().lower(),
+                )
+                if raw_struct_counts.get(struct_key, 0) > 0:
+                    raw_struct_counts[struct_key] -= 1
                     continue
-                end += 1
-        elif kind == "roast":
-            add("kerberoast", "high", "Weakly encrypted service ticket", rows,
-                "RC4 or DES service tickets were issued for a non-machine service.")
-        elif kind == "asrep":
-            add("asrep_roast", "high", "Ticket issued without pre-authentication", rows,
-                "A TGT was issued without pre-authentication, exposing an offline guessing opportunity.")
-        elif kind == "downgrade":
-            aes_seen = accounts.get(acct, {}).get("aes", 0) > 0
-            add("rc4_downgrade", "high" if aes_seen else "medium", "Weak TGT encryption", rows,
-                "A TGT used RC4 or DES; the account was also observed with AES." if aes_seen else
-                "A TGT used RC4 or DES; no AES TGT was observed for this account.")
-        elif kind == "delegation":
-            add("delegation", "high", "Delegated service ticket", rows,
-                "Service ticket records include transmitted services; inspect the delegation chain.")
-        elif kind == "ntlmv1":
-            add("ntlmv1_downgrade", "high", "NTLMv1 authentication", rows,
-                "Successful logon explicitly negotiated LM or NTLM V1.")
-        elif kind == "explicit":
-            add("explicit_remote", "medium", "Explicit credentials to remote target", rows,
-                "A shell or remote administration process supplied credentials to another server.")
-        elif kind == "priv_sid":
-            has_hi = any(r[0] in {"4625", "4740", "4771", "4648"} or r[7] in WEAK for r in rows)
-            add("privileged_sid", "high" if has_hi else "medium",
-                "High-privilege Windows SID/RID activity", rows,
-                "A high-privilege built-in or domain SID/RID (e.g. RID 500/502/512/518/519) appeared in remote, failed, RC4, or explicit-credential auth events.")
-
-    if hash_dumps:
-        atk_id, atk_name = ATTACK_MAP["kerb.hash_dump"]
-        ts_hd = [x[1] for x in hash_dumps if x[1] is not None]
-        kinds = sorted({x[0]["kind"].upper() for x in hash_dumps})
-        algs = sorted({x[0]["enc_label"] for x in hash_dumps})
-        hints = sorted({x[0]["hint"] for x in hash_dumps if x[0]["hint"]})
-        findings.append({
-            "rule": "kerb.hash_dump", "attack_id": atk_id, "attack_name": atk_name,
-            "severity": "high",
-            "title": "Kerberos ticket hash dump detected in logs",
-            "summary": f"Detected {len(hash_dumps)} leaked $krb5{'/'.join(k.lower() for k in kinds)}$ ticket hash blob(s) ({', '.join(algs)}).",
-            "accounts": [], "hosts": sorted({x[2] for x in hash_dumps if x[2]}),
-            "src_ips": [], "services": hints, "priv_rids": [],
-            "count": len(hash_dumps), "t0": min(ts_hd) if ts_hd else None, "t1": max(ts_hd) if ts_hd else None,
-            "evidence": [{"event_id": "hash", "t": x[1], "t1": x[1], "source": x[3], "episode": x[4],
-                          "account": "", "service": x[0]["hint"] or x[0]["enc_label"], "src_ip": "", "count": 1}
-                         for x in hash_dumps],
-        })
-
-    tgt_times = [r[1] for r in observations if r[0] == "4768" and r[1] is not None]
-    if stats["tgt_requests"] and tgt_times:
-        earliest = min(tgt_times)
-        for (kind, acct, ip), rows in grouped.items():
-            if kind == "ticket_use" and not grouped.get(("tgt", acct, ip)):
-                timed = [r for r in rows if r[1] is not None]
-                if timed and min(r[1] for r in timed) - earliest >= 36000:
-                    add("ticketless", "medium", "Ticket use without observed TGT", rows,
-                        "Remote Kerberos use occurred after the observed TGT lifetime without a matching TGT request; logging gaps remain possible.")
-
-    by_ip = defaultdict(list)
-    for (kind, acct, ip), rows in grouped.items():
-        if kind == "preauth":
-            by_ip[ip].extend(rows)
-            fail_ts = [x[1] for x in rows if x[1] is not None]
-            # Bounded correlation with source IP continuity; include the matching success event in evidence.
-            matched_ok = []
-            if fail_ts:
-                for ok_obs in acct_ok_obs.get(acct, ()):
-                    ok_t, ok_ip = ok_obs[1], ok_obs[3]
-                    if ok_t is None or ok_ip != ip:
-                        continue
-                    if any(0 < (ok_t - ft) <= POST_FAIL_WINDOW for ft in fail_ts):
-                        matched_ok.append(ok_obs)
-            if matched_ok:
-                add("preauth_burst", "high", "Authentication after pre-authentication failures",
-                    rows + matched_ok,
-                    "The account succeeded from the same address shortly after Kerberos pre-authentication failures.")
-            elif len(rows) >= 3:
-                add("preauth_burst", "medium", "Repeated pre-authentication failures", rows,
-                    "At least three Kerberos pre-authentication failures affected this account.")
-    for ip, rows in by_ip.items():
-        # O(N) rolling burst window (10 min) for distinct-account password spray; emits every disjoint burst.
-        timed = sorted((r for r in rows if r[1] is not None), key=lambda r: r[1])
-        acct_counts = Counter()
-        start = 0
-        end = 0
-        n_timed = len(timed)
-        while end < n_timed:
-            row = timed[end]
-            acct_counts[row[2]] += 1
-            while start < end and row[1] - timed[start][1] > SPRAY_WINDOW:
-                old_a = timed[start][2]
-                acct_counts[old_a] -= 1
-                if acct_counts[old_a] <= 0:
-                    del acct_counts[old_a]
-                start += 1
-            if len(acct_counts) >= 5:
-                burst_end = end
-                while burst_end + 1 < n_timed and timed[burst_end + 1][1] - timed[burst_end][1] <= SPRAY_WINDOW:
-                    burst_end += 1
-                add("preauth_burst", "high", "Kerberos password spray", timed[start:burst_end + 1],
-                    "At least five distinct accounts failed Kerberos pre-authentication from one address within ten minutes.")
-                start = burst_end + 1
-                end = start
-                acct_counts.clear()
+            else:
+                # Stable event identity: same record read twice counts once; distinct host or time counts separately.
+                ev_key = hashlib.blake2b(
+                    f"{machine.strip().lower()}|{t_round}|".encode("utf-8", "replace")
+                    + raw_s.encode("utf-8", "replace"),
+                    digest_size=12,
+                ).digest()
+                if not seen.add_bytes(ev_key):
+                    continue
+                if src_flag == 1 and eid in EVENT_IDS:
+                    struct_key = (
+                        eid, machine.strip().lower(), t_round,
+                        (f["target_account"] or f["subject_account"] or "").strip().lower(),
+                        (f["src_ip"] or "").strip().lower(),
+                    )
+                    raw_struct_counts[struct_key] += 1
+            eligible += 1
+            if max_events is not None and scanned >= max_events:
+                skipped += 1
                 continue
-            end += 1
+            scanned += 1
+            if t_num is not None:
+                min_t = t_num if min_t is None or t_num < min_t else min_t
+                max_t = t_num if max_t is None or t_num > max_t else max_t
+            if has_hash:
+                for hd in extract_krb5_hashes(raw_s):
+                    hash_count += 1
+                    if t_num is not None:
+                        hash_t0 = t_num if hash_t0 is None or t_num < hash_t0 else hash_t0
+                        hash_t1 = t_num if hash_t1 is None or t_num > hash_t1 else hash_t1
+                    hash_kinds.add(hd["kind"].upper())
+                    hash_algs.add(hd["enc_label"])
+                    if hd["hint"]:
+                        hash_hints.add(hd["hint"])
+                    if host:
+                        hash_hosts.add(str(host))
+                    if len(hash_evidence) < MAX_EVIDENCE_GROUPS:
+                        hash_evidence.append({
+                            "event_id": "hash", "t": t_num, "t1": t_num, "source": src, "episode": ep_id,
+                            "account": "", "service": hd["hint"] or hd["enc_label"], "src_ip": "", "count": 1,
+                        })
+            if eid not in EVENT_IDS:
+                continue
+            t = t_num
+            acct = f["target_account"] or f["subject_account"]
+            ip = f["src_ip"]
+            status = _code(f["status"])
+            enc = _code(f["ticket_enc"])
+            success = status in ("", "0x0")
+            stats["total_auth_events"] += 1
+            counter = {"4768": "tgt_requests", "4769": "tgs_requests", "4770": "ticket_renewals",
+                       "4771": "preauth_failures", "4624": "logon_4624", "4625": "logon_4625",
+                       "4648": "explicit_4648", "4740": "lockout_4740", "4776": "ntlm_4776"}.get(eid)
+            if counter:
+                stats[counter] += 1
+            if eid == "4768" and t is not None:
+                earliest_tgt = t if earliest_tgt is None or t < earliest_tgt else earliest_tgt
+            if eid in {"4768", "4769", "4770"}:
+                stats["kerberos_ticket_events"] += 1
+                if enc:
+                    encryption[enc]["tgt" if eid == "4768" else "tgs"] += 1
+                if enc in AES:
+                    stats["aes_tickets"] += 1
+                elif enc in {"0x17", "0x18"}:
+                    stats["rc4_tickets"] += 1
+                elif enc in {"0x1", "0x3"}:
+                    stats["des_tickets"] += 1
+            pkg = f["auth_package"].lower()
+            if eid in {"4624", "4625"}:
+                packages[f["auth_package"] or "(unknown)"]["ok" if eid == "4624" else "fail"] += 1
+                ty = types[f["logon_type"] or "(unknown)"]
+                ty["ok" if eid == "4624" else "fail"] += 1
+                if eid == "4624":
+                    if "kerberos" in pkg:
+                        stats["kerb_logons"] += 1
+                        ty["kerberos"] += 1
+                    elif "ntlm" in pkg or "microsoft_authentication_package" in pkg:
+                        stats["ntlm_logons"] += 1
+                        ty["ntlm"] += 1
+                    elif "negotiate" in pkg:
+                        stats["negotiate_logons"] += 1
+                    if f["elevated_token"].lower() in ("yes", "true", "1", "%%1842"):
+                        stats["elevated_logons"] += 1
+                        ty["elevated"] += 1
+            if acct and ip and t is not None and (eid == "4768" and success or eid == "4624" and "kerberos" in pkg):
+                spool.add(4, f"{acct}\x00{ip}", "", t, eid, src, ep_id, machine, f["service_name"])
+            if f["target_sid"] or f["subject_sid"] or f["service_sid"]:
+                priv_labels = tuple(
+                    pl for pl in (decode_privileged_sid(f.get(k, "")) for k in ("target_sid", "subject_sid", "service_sid"))
+                    if pl
+                )
+            else:
+                priv_labels = ()
+            if acct:
+                a = accounts.setdefault(acct, {"account": acct, "kerb_ok": 0, "ntlm_ok": 0, "fail": 0,
+                    "lockouts": 0, "tgt": 0, "tgs": 0, "rc4": 0, "aes": 0, "preauth_fail": 0,
+                    "explicit_4648": 0, "elevated": 0, "priv_rids": set(), "top_spns": Counter(),
+                    "top_explicit_targets": Counter(), "src_ips": set(), "t0": None, "t1": None})
+                _span(a, t)
+                for plbl in priv_labels:
+                    a["priv_rids"].add(plbl)
+                if ip:
+                    a["src_ips"].add(ip)
+                for code, key in (("4768", "tgt"), ("4769", "tgs"), ("4740", "lockouts"), ("4648", "explicit_4648")):
+                    if eid == code:
+                        a[key] += 1
+                if eid == "4771" or eid == "4768" and status in {"0x18", "0x12", "0x6", "0x17"}:
+                    a["preauth_fail"] += 1
+                if eid in {"4625", "4771"} or eid == "4768" and not success:
+                    a["fail"] += 1
+                if eid == "4624":
+                    if "kerberos" in pkg:
+                        a["kerb_ok"] += 1
+                    elif "ntlm" in pkg or "microsoft_authentication_package" in pkg:
+                        a["ntlm_ok"] += 1
+                if eid in {"4768", "4769"}:
+                    a["rc4" if enc in WEAK else "aes"] += int(enc in WEAK | AES)
+                if eid == "4624" and f["elevated_token"].lower() in ("yes", "true", "1", "%%1842"):
+                    a["elevated"] += 1
+            service = f["service_name"]
+            if eid == "4769" and service:
+                key = (service.lower(), acct.lower())
+                s = spns.setdefault(key, {"service": service, "account": acct, "count": 0,
+                    "rc4_count": 0, "aes_count": 0, "enc_types": set(), "src_ips": set(), "dcs": set(),
+                    "transmitted_services": set(), "t0": None, "t1": None,
+                    "is_machine_spn": service.endswith("$"),
+                    "is_krbtgt": service.lower() == "krbtgt" or service.lower().startswith("krbtgt/")})
+                s["count"] += 1
+                s["rc4_count"] += int(enc in WEAK)
+                s["aes_count"] += int(enc in AES)
+                for field, value in (("enc_types", enc), ("src_ips", ip), ("dcs", machine),
+                                     ("transmitted_services", f["transmitted_services"])):
+                    if value:
+                        s[field].add(value)
+                _span(s, t)
+                if acct:
+                    accounts[acct]["top_spns"][service] += 1
+            if eid == "4648" and f["target_server"]:
+                key = (f["target_server"], f["target_account"], f["subject_account"], f["process"])
+                x = targets.setdefault(key, {"target_server": f["target_server"], "target_info": f["target_info"],
+                    "subject_account": f["subject_account"], "target_account": f["target_account"],
+                    "process": f["process"], "hosts": set(), "src_ips": set(), "count": 0, "t0": None, "t1": None})
+                x["count"] += 1
+                if machine:
+                    x["hosts"].add(machine)
+                if ip:
+                    x["src_ips"].add(ip)
+                _span(x, t)
+                if acct:
+                    accounts[acct]["top_explicit_targets"][f["target_server"]] += 1
+            if eid in {"4768", "4769", "4770", "4771"} and status not in ("", "0x0"):
+                key = (eid, status, acct)
+                status_name, meaning = decode_kerb_status(status)
+                x = failures.setdefault(key, {"event_id": eid, "status_code": status, "status_name": status_name,
+                    "meaning": meaning, "account": acct, "src_ips": set(), "dcs": set(), "services": set(),
+                    "count": 0, "t0": None, "t1": None})
+                x["count"] += 1
+                for field, value in (("src_ips", ip), ("dcs", machine), ("services", service)):
+                    if value:
+                        x[field].add(value)
+                _span(x, t)
+
+            # Online rule classification into bounded accumulators & disk-backed event spool
+            if not _human(acct):
+                continue
+            pair = (acct, ip)
+            if eid == "4769" and service and not service.endswith("$") and not service.lower().startswith("krbtgt") and success:
+                if t is not None:
+                    dset = spn_distinct.get(pair)
+                    if dset is None:
+                        dset = spn_distinct[pair] = set()
+                    if len(dset) < 5:
+                        dset.add(service)
+                    spool.add(1, f"{acct}\x00{ip}", service, t, eid, src, ep_id, machine, service)
+                if enc in WEAK:
+                    roast_acc[pair].add(eid, t, acct, ip, machine, service, src, ep_id, priv_labels)
+            if eid == "4768" and success:
+                tgt_seen.add(pair)
+                if f["preauth_type"] == "0":
+                    asrep_acc[pair].add(eid, t, acct, ip, machine, service, src, ep_id, priv_labels)
+                if enc in WEAK:
+                    downgrade_acc[pair].add(eid, t, acct, ip, machine, service, src, ep_id, priv_labels)
+            if eid == "4769" and f["transmitted_services"]:
+                delegation_acc[pair].add(eid, t, acct, ip, machine, service, src, ep_id, priv_labels)
+            if (eid == "4771" or eid == "4768" and status in {"0x18", "0x12", "0x6", "0x17"}) and _remote(ip):
+                preauth_acc[pair].add(eid, t, acct, ip, machine, service, src, ep_id, priv_labels)
+                if t is not None:
+                    spool.add(2, f"{acct}\x00{ip}", acct, t, eid, src, ep_id, machine, service)
+                    sset = spray_distinct.get(ip)
+                    if sset is None:
+                        sset = spray_distinct[ip] = set()
+                    if len(sset) < 5:
+                        sset.add(acct)
+                    spool.add(3, ip, acct, t, eid, src, ep_id, machine, service)
+            if eid == "4624" and f["lm_package"].upper().strip() in ("LM", "NTLM V1"):
+                ntlmv1_acc[pair].add(eid, t, acct, ip, machine, service, src, ep_id, priv_labels)
+            if eid == "4648" and f["target_server"] and f["process"].replace("\\", "/").rsplit("/", 1)[-1].lower() in REMOTE_TOOLS:
+                target = f["target_server"].lower().rstrip(".")
+                local = machine.lower().rstrip(".")
+                if target not in {"localhost", "127.0.0.1", "::1", local, local.split(".", 1)[0]}:
+                    explicit_acc[pair].add(eid, t, acct, ip, machine, service, src, ep_id, priv_labels)
+            if eid in {"4769", "4624"} and success and _remote(ip) and (eid == "4769" or "kerberos" in pkg):
+                ticket_use_acc[pair].add(eid, t, acct, ip, machine, service, src, ep_id, priv_labels)
+            if priv_labels and (_remote(ip) or eid in {"4625", "4740", "4771", "4648"} or enc in WEAK):
+                priv_sid_acc[pair].add(
+                    eid, t, acct, ip, machine, service, src, ep_id, priv_labels,
+                    hi=(eid in {"4625", "4740", "4771", "4648"} or enc in WEAK),
+                )
+
+        findings = []
+
+        for (acct, ip), dset in spn_distinct.items():
+            if len(dset) < 5:
+                continue
+            grp = f"{acct}\x00{ip}"
+            for acc in _stream_burst_windows(spool.iter_group(1, grp), 600.0, 5, fixed_acct=acct, fixed_ip=ip):
+                findings.append(acc.to_finding(
+                    "kerberoast", "high", "Distinct service tickets requested in a burst",
+                    "At least five distinct non-machine service tickets were requested within ten minutes.",
+                ))
+        for acc in roast_acc.values():
+            findings.append(acc.to_finding(
+                "kerberoast", "high", "Weakly encrypted service ticket",
+                "RC4 or DES service tickets were issued for a non-machine service.",
+            ))
+        for acc in asrep_acc.values():
+            findings.append(acc.to_finding(
+                "asrep_roast", "high", "Ticket issued without pre-authentication",
+                "A TGT was issued without pre-authentication, exposing an offline guessing opportunity.",
+            ))
+        for (acct, _ip), acc in downgrade_acc.items():
+            aes_seen = accounts.get(acct, {}).get("aes", 0) > 0
+            findings.append(acc.to_finding(
+                "rc4_downgrade", "high" if aes_seen else "medium", "Weak TGT encryption",
+                "A TGT used RC4 or DES; the account was also observed with AES." if aes_seen else
+                "A TGT used RC4 or DES; no AES TGT was observed for this account.",
+            ))
+        for acc in delegation_acc.values():
+            findings.append(acc.to_finding(
+                "delegation", "high", "Delegated service ticket",
+                "Service ticket records include transmitted services; inspect the delegation chain.",
+            ))
+        for acc in ntlmv1_acc.values():
+            findings.append(acc.to_finding(
+                "ntlmv1_downgrade", "high", "NTLMv1 authentication",
+                "Successful logon explicitly negotiated LM or NTLM V1.",
+            ))
+        for acc in explicit_acc.values():
+            findings.append(acc.to_finding(
+                "explicit_remote", "medium", "Explicit credentials to remote target",
+                "A shell or remote administration process supplied credentials to another server.",
+            ))
+        for acc in priv_sid_acc.values():
+            findings.append(acc.to_finding(
+                "privileged_sid", "high" if acc.has_hi else "medium",
+                "High-privilege Windows SID/RID activity",
+                "A high-privilege built-in or domain SID/RID (e.g. RID 500/502/512/518/519) appeared in remote, failed, RC4, or explicit-credential auth events.",
+            ))
+
+        if hash_count:
+            atk_id, atk_name = ATTACK_MAP["kerb.hash_dump"]
+            kinds_s = sorted(hash_kinds)
+            findings.append({
+                "rule": "kerb.hash_dump", "attack_id": atk_id, "attack_name": atk_name,
+                "severity": "high",
+                "title": "Kerberos ticket hash dump detected in logs",
+                "summary": f"Detected {hash_count} leaked $krb5{'/'.join(k.lower() for k in kinds_s)}$ ticket hash blob(s) ({', '.join(sorted(hash_algs))}).",
+                "accounts": [], "hosts": sorted(hash_hosts),
+                "src_ips": [], "services": sorted(hash_hints), "priv_rids": [],
+                "count": hash_count, "t0": hash_t0, "t1": hash_t1,
+                "evidence": hash_evidence,
+            })
+
+        if stats["tgt_requests"] and earliest_tgt is not None:
+            for pair, acc in ticket_use_acc.items():
+                if pair not in tgt_seen and acc.t0 is not None and acc.t0 - earliest_tgt >= 36000:
+                    findings.append(acc.to_finding(
+                        "ticketless", "medium", "Ticket use without observed TGT",
+                        "Remote Kerberos use occurred after the observed TGT lifetime without a matching TGT request; logging gaps remain possible.",
+                    ))
+
+        for (acct, ip), acc in preauth_acc.items():
+            grp = f"{acct}\x00{ip}"
+            fails_it = spool.iter_group(2, grp)
+            oks_it = spool.iter_group(4, grp)
+            next_fail = next(fails_it, None)
+            last_fail_t = None
+            matched_ok = False
+            for _lbl, ok_t, m_eid, m_src, m_ep, m_host, m_svc in oks_it:
+                while next_fail is not None and next_fail[1] < ok_t:
+                    last_fail_t = next_fail[1]
+                    next_fail = next(fails_it, None)
+                if last_fail_t is not None and ok_t - last_fail_t <= POST_FAIL_WINDOW:
+                    acc.add(m_eid, ok_t, acct, ip, m_host, m_svc, m_src, m_ep)
+                    matched_ok = True
+            if matched_ok:
+                findings.append(acc.to_finding(
+                    "preauth_burst", "high", "Authentication after pre-authentication failures",
+                    "The account succeeded from the same address shortly after Kerberos pre-authentication failures.",
+                ))
+            elif acc.count >= 3:
+                findings.append(acc.to_finding(
+                    "preauth_burst", "medium", "Repeated pre-authentication failures",
+                    "At least three Kerberos pre-authentication failures affected this account.",
+                ))
+        for ip, sset in spray_distinct.items():
+            if len(sset) < 5:
+                continue
+            for acc in _stream_burst_windows(spool.iter_group(3, ip), float(SPRAY_WINDOW), 5, fixed_ip=ip):
+                findings.append(acc.to_finding(
+                    "preauth_burst", "high", "Kerberos password spray",
+                    "At least five distinct accounts failed Kerberos pre-authentication from one address within ten minutes.",
+                ))
 
     def finish(rows, set_fields):
         for row in rows:
@@ -722,9 +831,8 @@ def analyze_kerberos(ed=None, out_eps=None, *, raw_events=None, max_events=None)
     stats["findings_high"] = sum(f["severity"] == "high" for f in findings)
     stats["findings_medium"] = sum(f["severity"] == "medium" for f in findings)
     stats["has_ticket_telemetry"] = bool(stats["kerberos_ticket_events"])
-    all_ts = [r[1] for r in observations if r[1] is not None] + [x[1] for x in hash_dumps if x[1] is not None]
-    stats["t0"] = min(all_ts) if all_ts else None
-    stats["t1"] = max(all_ts) if all_ts else None
+    stats["t0"] = min_t
+    stats["t1"] = max_t
     blind_spots = []
     if stats["logon_4624"] + stats["logon_4625"] + stats["explicit_4648"] and not stats["kerberos_ticket_events"]:
         blind_spots.append("0 Kerberos ticket events (4768/4769/4770) found in pulled logs; 4624/4625/4648/4771 authentication telemetry alone cannot establish ticket activity. Verify DC Kerberos Authentication/Service Ticket auditing or re-pull 4768/4769 logs.")

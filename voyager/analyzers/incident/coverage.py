@@ -10,8 +10,220 @@ Keeps six outcome states distinct across reports, workspace snapshots, exports, 
 """
 from __future__ import annotations
 
+import hashlib
 import json
+import sqlite3
 from pathlib import Path
+
+
+class DiskBackedDedup:
+    """Exact bounded-memory deduplicator: keeps compact 12-byte digests in a Python set up to
+    `mem_limit`, then transparently spills to a private auto-deleted SQLite temporary database
+    so Python heap memory stays flat even across millions of streamed events."""
+
+    def __init__(self, mem_limit: int = 10_000):
+        self._limit = max(1000, int(mem_limit))
+        self._mem: set[bytes] | None = set()
+        self._con: sqlite3.Connection | None = None
+
+    def _spill(self):
+        con = sqlite3.connect("", isolation_level=None)
+        con.execute("PRAGMA journal_mode=OFF")
+        con.execute("PRAGMA synchronous=OFF")
+        con.execute("PRAGMA temp_store=FILE")
+        con.execute("PRAGMA cache_size=-4096")
+        con.execute("CREATE TABLE s (k BLOB PRIMARY KEY) WITHOUT ROWID")
+        con.execute("BEGIN")
+        if self._mem:
+            con.executemany("INSERT OR IGNORE INTO s VALUES (?)", ((k,) for k in self._mem))
+        self._mem = None
+        self._con = con
+
+    def add_bytes(self, key: bytes) -> bool:
+        """Return True if key is new (and recorded), False if already seen."""
+        digest = hashlib.blake2b(key, digest_size=12).digest() if len(key) > 12 else key
+        if self._mem is not None:
+            if digest in self._mem:
+                return False
+            self._mem.add(digest)
+            if len(self._mem) >= self._limit:
+                self._spill()
+            return True
+        cur = self._con.execute("INSERT OR IGNORE INTO s VALUES (?)", (digest,))
+        return cur.rowcount == 1
+
+    def close(self):
+        self._mem = None
+        if self._con is not None:
+            try:
+                self._con.close()
+            finally:
+                self._con = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        self.close()
+
+
+class DiskBackedKV:
+    """Exact bounded-memory key-value map: stores Python dicts up to `mem_limit` in RAM, then
+    spills transparently to a private auto-deleted SQLite temp DB so heap stays flat at millions of keys."""
+
+    def __init__(self, mem_limit: int = 20_000):
+        self._limit = max(1000, int(mem_limit))
+        self._mem: dict[str, dict] | None = {}
+        self._con: sqlite3.Connection | None = None
+
+    def _spill(self):
+        con = sqlite3.connect("", isolation_level=None)
+        con.execute("PRAGMA journal_mode=OFF")
+        con.execute("PRAGMA synchronous=OFF")
+        con.execute("PRAGMA temp_store=FILE")
+        con.execute("PRAGMA cache_size=-4096")
+        con.execute("CREATE TABLE kv (k TEXT PRIMARY KEY, v TEXT) WITHOUT ROWID")
+        con.execute("BEGIN")
+        if self._mem:
+            con.executemany(
+                "INSERT OR REPLACE INTO kv VALUES (?, ?)",
+                ((k, json.dumps(v)) for k, v in self._mem.items()),
+            )
+        self._mem = None
+        self._con = con
+
+    def get(self, key: str):
+        if self._mem is not None:
+            return self._mem.get(key)
+        row = self._con.execute("SELECT v FROM kv WHERE k = ?", (key,)).fetchone()
+        return json.loads(row[0]) if row is not None else None
+
+    def put(self, key: str, value: dict):
+        if self._mem is not None:
+            self._mem[key] = value
+            if len(self._mem) >= self._limit:
+                self._spill()
+            return
+        self._con.execute("INSERT OR REPLACE INTO kv VALUES (?, ?)", (key, json.dumps(value)))
+
+    def close(self):
+        self._mem = None
+        if self._con is not None:
+            try:
+                self._con.close()
+            finally:
+                self._con = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        self.close()
+
+
+class DiskBackedEventSpool:
+    """Bounded-memory event spool for exact time-windowed correlation over arbitrarily long streams.
+    Keeps up to `mem_limit` tuples in RAM; once exceeded, spills in compact batches to a private
+    auto-deleted SQLite temp DB and streams sorted groups back via SQLite's bounded-cache external sort."""
+
+    def __init__(self, mem_limit: int = 10_000, batch_size: int = 2_000):
+        self._limit = max(1000, int(mem_limit))
+        self._batch_size = max(200, int(batch_size))
+        self._mem: list[tuple] | None = []
+        self._buf: list[tuple] = []
+        self._con: sqlite3.Connection | None = None
+        self._indexed = False
+
+    def _spill(self):
+        con = sqlite3.connect("", isolation_level=None)
+        con.execute("PRAGMA journal_mode=OFF")
+        con.execute("PRAGMA synchronous=OFF")
+        con.execute("PRAGMA temp_store=FILE")
+        con.execute("PRAGMA cache_size=-4096")
+        con.execute(
+            "CREATE TABLE ev (kind INT, grp TEXT, lbl TEXT, t REAL, "
+            "eid TEXT, src TEXT, ep TEXT, host TEXT, svc TEXT)"
+        )
+        con.execute("BEGIN")
+        if self._mem:
+            con.executemany("INSERT INTO ev VALUES (?,?,?,?,?,?,?,?,?)", self._mem)
+        self._mem = None
+        self._con = con
+
+    def add(self, kind: int, grp: str, lbl: str, t: float, eid: str, src: str, ep: str, host: str, svc: str):
+        row = (kind, grp, lbl, float(t), eid, src, ep, host, svc)
+        if self._mem is not None:
+            self._mem.append(row)
+            if len(self._mem) >= self._limit:
+                self._spill()
+            return
+        self._buf.append(row)
+        if len(self._buf) >= self._batch_size:
+            self._con.executemany("INSERT INTO ev VALUES (?,?,?,?,?,?,?,?,?)", self._buf)
+            self._buf.clear()
+
+    def _flush(self):
+        if self._con is not None and self._buf:
+            self._con.executemany("INSERT INTO ev VALUES (?,?,?,?,?,?,?,?,?)", self._buf)
+            self._buf.clear()
+
+    def _ensure_index(self):
+        if self._con is not None and not self._indexed:
+            self._flush()
+            self._con.execute("CREATE INDEX idx_ev_kgt ON ev(kind, grp, t)")
+            self._indexed = True
+
+    def iter_groups(self, kind: int):
+        """Yield `(grp, iterable_of_(lbl, t, eid, src, ep, host, svc))` ordered by `(grp, t)`."""
+        if self._mem is not None:
+            rows = [r for r in self._mem if r[0] == kind]
+            rows.sort(key=lambda r: (r[1], r[3]))
+            i, n = 0, len(rows)
+            while i < n:
+                grp = rows[i][1]
+                j = i + 1
+                while j < n and rows[j][1] == grp:
+                    j += 1
+                yield grp, (r[2:] for r in rows[i:j])
+                i = j
+            return
+        self._ensure_index()
+        cur = self._con.execute(
+            "SELECT grp, lbl, t, eid, src, ep, host, svc FROM ev WHERE kind = ? ORDER BY grp, t",
+            (kind,),
+        )
+        from itertools import groupby
+        for grp, it in groupby(cur, key=lambda r: r[0]):
+            yield grp, (r[1:] for r in it)
+
+    def iter_group(self, kind: int, grp: str):
+        """Yield `(lbl, t, eid, src, ep, host, svc)` for one `(kind, grp)` ordered by `t`."""
+        if self._mem is not None:
+            rows = [r[2:] for r in self._mem if r[0] == kind and r[1] == grp]
+            rows.sort(key=lambda r: r[1])
+            yield from rows
+            return
+        self._ensure_index()
+        cur = self._con.execute(
+            "SELECT lbl, t, eid, src, ep, host, svc FROM ev WHERE kind = ? AND grp = ? ORDER BY t",
+            (kind, grp),
+        )
+        yield from cur
+
+    def close(self):
+        self._mem = None
+        self._buf.clear()
+        if self._con is not None:
+            try:
+                self._con.close()
+            finally:
+                self._con = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        self.close()
 
 MODULE_LABELS = {
     "splunk_export": "Splunk export windows",
