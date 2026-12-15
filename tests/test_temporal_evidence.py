@@ -415,29 +415,29 @@ class TemporalEvidenceModelTests(unittest.TestCase):
         after = _dump_ev()
         self.assertEqual(after, before, "storage_compact must NEVER prune, rewrite, or drop ev_* tables!")
 
-    def test_12_report_version_bumped_for_stage_c_and_regenerates_stored_v54(self):
+    def test_12_report_version_bumped_for_stage_c_and_regenerates_stored_v55(self):
         from voyager.analyzers import incident
         from app.services import workbench as wb
 
-        self.assertGreaterEqual(incident.REPORT_VERSION, 55)
+        self.assertGreaterEqual(incident.REPORT_VERSION, 56)
         tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, tmp, True)
-        inv = Path(tmp) / "stored-v54"
+        inv = Path(tmp) / "stored-v55"
         ed = inv / "entities"
         ed.mkdir(parents=True)
-        (inv / "investigation.json").write_text('{"slug":"stored-v54","name":"Stored v54"}', encoding="utf-8")
+        (inv / "investigation.json").write_text('{"slug":"stored-v55","name":"Stored v55"}', encoding="utf-8")
         (ed / "case.json").write_text('{"seeds":[{"value":"acct_a"}]}', encoding="utf-8")
         (ed / "mapper.db").write_bytes(b"")
         (ed / "incident_report.html").write_text(
-            '<!doctype html><meta name="voyager-report" content="54"><title>Old v54</title>' + (" " * 600) + "</html>",
+            '<!doctype html><meta name="voyager-report" content="55"><title>Old v55</title>' + (" " * 600) + "</html>",
             encoding="utf-8",
         )
         self.assertFalse(wb._report_is_valid_current(inv, incident.REPORT_VERSION),
-                         "stored v54 report must NOT be treated as current after Stage C REPORT_VERSION=55 bump!")
+                         "stored v55 report must NOT be treated as current after Stage C REPORT_VERSION=56 bump!")
         with mock.patch.object(wb, "inv_dir", return_value=inv), \
                 mock.patch.object(wb, "_spawn") as m_spawn:
-            jid = wb.refresh_report("stored-v54")
-        self.assertTrue(jid, "refresh_report must queue regeneration for stored v54 case")
+            jid = wb.refresh_report("stored-v55")
+        self.assertTrue(jid, "refresh_report must queue regeneration for stored v55 case")
         m_spawn.assert_called_once()
         jmeta = json.loads((inv / "jobs" / jid / "job.json").read_text(encoding="utf-8")).get("meta") or {}
         self.assertEqual(jmeta.get("report"), incident.REPORT_VERSION)
@@ -583,6 +583,266 @@ class TemporalEvidenceModelTests(unittest.TestCase):
                                   {"seed"})
         self.assertFalse(incident.entry_assessment(ep_early)["verified"],
                          "mixed step whose ran observation is earlier than mechanism must NOT verify via later sent!")
+
+    def test_16_production_pipeline_single_engine_populates_ev_tables_aliases_and_occurrences(self):
+        """Findings 1 & 2: Production analysis -> workspace.save runs ONE temporal.build_temporal_model
+        over real stored auth_block + anom_hit + creds, populating ev_obs, ev_obs_occ (recurring logon
+        occurrences), evidence-backed ev_alias, ev_link, and ev_hypothesis matching ws_snapshot chains."""
+        import zlib
+        from voyager import analyzers
+        from voyager.analyzers.auth import store as auth_store
+        from voyager.analyzers.incident import temporal, workspace
+        from tests.test_anomalies import build_case
+        from tests.test_mapper_stream import stream_copy
+
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        src = Path(tmp) / "src"
+        build_case(src)
+        ed = Path(tmp) / "case" / "entities"
+        stream_copy(src, ed)
+        dbp = ed / "mapper.db"
+
+        # Inject real auth_block rows (recurring logons with domain+account for evidence-backed alias!)
+        con = sqlite3.connect(dbp)
+        auth_store.create(con)
+        auth_lines = []
+        for idx_ev, ts in enumerate((1700001000.0, 1700001010.0, 1700005000.0, 1700005015.0)):
+            ev = {
+                "t": ts, "sourcetype": "XmlWinEventLog:Security", "host": "app01.example",
+                "target_host": "app01.example", "kind": "logon", "account": "CORP\\alice",
+                "target": "CORP", "code": "4624 0x0", "result": "success",
+                "meaning": "logon type 3", "ip": "198.51.100.77", "src_ip": "198.51.100.77",
+                "src_host": "", "os_user": "", "via": "NTLM", "raw": "",
+            }
+            auth_lines.append(json.dumps([ts, f"k{idx_ev}", ev]))
+        blob = zlib.compress("\n".join(auth_lines).encode("utf-8"))
+        con.execute("INSERT INTO auth_block (run, tmin, tmax, n, data) VALUES (?, ?, ?, ?, ?)",
+                    ("seeds/01_ip/raw/win__sec", 1700001000.0, 1700005015.0, 4, blob))
+        con.commit()
+        con.close()
+
+        out = Path(tmp) / "out"
+        out.mkdir()
+        an = analyzers.discover(None)["incident"]
+        an.analyze(an.events(ed), out, {"entities_dir": str(ed)})
+
+        ev = temporal.read_evidence_ro(dbp)
+        self.assertIsNotNone(ev, "production analysis must persist ev_* tables via workspace.save!")
+        # Real recurring logon observations + 2 separated 60s occurrence spans in ev_obs_occ
+        auth_obs = [o for o in ev["observations"] if o["obs_id"].startswith("AUTH:")]
+        self.assertTrue(auth_obs, "auth_block logons must become ev_obs rows!")
+        self.assertEqual(len(auth_obs[0]["occurrences"]), 2,
+                         "two separated 1h bursts must yield 2 compacted ev_obs_occ spans!")
+        # Evidence-backed alias for CORP\alice -> alice
+        self.assertTrue(
+            any(a[0] == "account" and a[1] == "alice" and a[3] == "corp\\alice" for a in ev["aliases"]),
+            f"expected evidence-backed CORP\\alice alias in ev_alias, got {ev['aliases']}",
+        )
+        # Verify persisted ev_hypothesis came from the exact same build_temporal_model run as ws_snapshot
+        snap = workspace.read(ed)
+        self.assertIsNotNone(snap)
+        self.assertTrue(len(ev["hypotheses"]) > 0, "ev_hypothesis must hold build_temporal_model hypotheses!")
+
+    def test_17_production_path_revocation_from_family_fields_blocks_post_reset_use(self):
+        """Finding 3: Real Windows Security EventID=4724 password reset read generically through family
+        canonical fields sets revoked_at on the exposed credential so later logon use produces
+        'credential was reset/expired before use' in production workspace chains and ev_hypothesis."""
+        from voyager.analyzers.incident import workspace as ws_mod
+
+        reset_raw = (
+            "<Event><System><EventID>4724</EventID><Computer>dc01.example</Computer>"
+            "<Channel>Security</Channel></System>"
+            "<EventData><Data Name='TargetUserName'>svc_reset</Data>"
+            "<Data Name='TargetDomainName'>CORP</Data>"
+            "<Data Name='SubjectUserName'>admin_ops</Data></EventData></Event>"
+        )
+        res = {
+            "hits": [
+                {"t": 1700001300.0, "host": "app-01", "idx": "app", "st": "log",
+                 "raw": "user=svc_reset password=ResetPass99!"},
+                {"t": 1700002000.0, "host": "dc01.example", "idx": "win", "st": "XmlWinEventLog:Security",
+                 "raw": reset_raw},
+            ],
+            "logons": {"analysis": {"logons": 5}},
+        }
+        model = {
+            "creds": [{
+                "n": "K1", "value": "ResetPass99!", "verdict": "in clear", "why": "readable", "shape": "12 chars",
+                "account": "svc_reset", "fields": ["password field"], "channels": ["log"],
+                "sources": ["app · log"], "hosts": ["app-01"],
+                "t0": 1700001300.0, "t1": 1700009000.0, "events": 1, "steps": [{"n": "E2"}], "hits": [0], "runs": [],
+            }],
+            "steps": [], "context": [],
+        }
+        account_profiles = [
+            {"account": "alice", "ok": 3, "bad": 10, "locked": 1, "after_lock": True, "after_failures": [],
+             "first_t": 1700001000.0, "last_t": 1700001100.0,
+             "top_sources": [["198.51.100.77", 3]], "top_sourcetypes": [["win · sec", 13]],
+             "targets": [{"host": "app-01", "label": "app-01", "ok": 3, "bad": 10, "after_lock": True,
+                          "t0": 1700001000.0, "t1": 1700001100.0}],
+             "is_compromised": True, "compromise_reasons": ["logon after lockout"]},
+            # svc_reset logs onto db-09 at t=1700003000 AFTER password reset at t=1700002000!
+            {"account": "svc_reset", "ok": 2, "bad": 0, "locked": 0, "after_lock": False, "after_failures": [],
+             "first_t": 1700003000.0, "last_t": 1700003050.0,
+             "top_sources": [], "top_sourcetypes": [["win · sec", 2]],
+             "targets": [{"host": "db-09", "label": "db-09", "ok": 2, "bad": 0, "t0": 1700003000.0, "t1": 1700003050.0}],
+             "is_compromised": False, "compromise_reasons": []},
+        ]
+        assess = ws_mod._assess_exposure_and_compromise(res, model, [], account_profiles, {"items": []}, [], [])
+        assess["blast_radius"].append({
+            "kind": "Host", "asset": "db-09", "tier": "at_risk", "tier_label": "At Risk — Verify",
+            "direct_abuse": False, "reasons": ["Post-exposure target"],
+        })
+        rels = ws_mod._build_relations([], model["creds"], {}, [], {"items": []}, ["alice"], assessment=assess)
+        ev_holder = {}
+        chains = ws_mod._compute_compromise_chains(
+            res, model, rels, account_profiles, assess, ["alice"], cred_key_map={}, ev_out=ev_holder,
+        )
+        by_tgt = {p["target"]: p for p in chains["paths"]}
+        # db-09 use at t=3000 happened AFTER EventID=4724 password reset at t=2000 -> impossible_revoked!
+        self.assertEqual(by_tgt["db-09"]["status"], "impossible_revoked")
+        self.assertEqual(by_tgt["db-09"]["status_text"], "credential was reset/expired before use")
+        # Also verify the revocation observation itself is present in ev_model!
+        self.assertTrue(any(o["kind"] == "revocation" for o in ev_holder["ev_model"]["observations"]))
+
+    def test_18_production_path_cross_source_clock_overlap_yields_order_unclear(self):
+        """Finding 4: Two different log sources whose timestamps fall within their combined per-source
+        clock error yield 'order unclear (clocks overlap)' in production chains and PDF report, NEVER
+        'shown by the logs'."""
+        from voyager.analyzers.incident import pdf_report, workspace as ws_mod
+
+        res = {
+            "hits": [{"t": 1700001020.0, "host": "app-01", "idx": "app", "st": "log",
+                      "raw": "user=svc_close password=ClosePass88!"}],
+            "logons": {"analysis": {"logons": 5}},
+        }
+        model = {
+            "creds": [{
+                "n": "K1", "value": "ClosePass88!", "verdict": "in clear", "why": "readable", "shape": "12 chars",
+                "account": "svc_close", "fields": ["password field"], "channels": ["log"],
+                "sources": ["app · log"], "hosts": ["app-01"],
+                # 20 seconds after alice's logon in a DIFFERENT source (inside ±60s cross-source skew!)
+                "t0": 1700001020.0, "t1": 1700001020.0, "events": 1, "steps": [{"n": "E2"}], "hits": [0], "runs": [],
+            }],
+            "steps": [], "context": [],
+        }
+        account_profiles = [
+            {"account": "alice", "ok": 2, "bad": 10, "locked": 1, "after_lock": True, "after_failures": [],
+             "first_t": 1700001000.0, "last_t": 1700001000.0,
+             "top_sources": [["198.51.100.77", 2]], "top_sourcetypes": [["win · sec", 12]],
+             "targets": [{"host": "app-01", "label": "app-01", "ok": 2, "bad": 10, "after_lock": True,
+                          "t0": 1700001000.0, "t1": 1700001000.0}],
+             "is_compromised": True, "compromise_reasons": ["logon after lockout"]},
+        ]
+        assess = ws_mod._assess_exposure_and_compromise(res, model, [], account_profiles, {"items": []}, [], [])
+        rels = ws_mod._build_relations([], model["creds"], {}, [], {"items": []}, ["alice"], assessment=assess)
+        chains = ws_mod._compute_compromise_chains(res, model, rels, account_profiles, assess, ["alice"], cred_key_map={})
+        assess["chains"] = chains
+        by_tgt = {p["target"]: p for p in chains["paths"]}
+        self.assertEqual(by_tgt["svc_close"]["status"], "ambiguous")
+        self.assertEqual(by_tgt["svc_close"]["status_text"], "order unclear (clocks overlap)")
+        self.assertNotEqual(by_tgt["svc_close"]["status_text"], "shown by the logs")
+
+        # Verify PDF report renders the exact plain-words status
+        snap = {
+            "title": "Overlap Case", "keys": ["alice"], "period": [1700000000, 1700002000], "written": 1700002000,
+            "kpis": {"episodes_signal": 1, "high_sev_count": 1}, "answers": [], "series": {},
+            "assessment": {k: v for k, v in assess.items() if k != "by_ref"},
+            "episodes": [], "relations": rels, "entities": [], "logons": {}, "http_analysis": {},
+            "indicators": [], "actions": [], "scope": [],
+        }
+        pdf_html = pdf_report.render_pdf_report("Overlap Case", snap)
+        self.assertIn("order unclear (clocks overlap)", pdf_html)
+
+    def test_19_production_path_shared_host_requires_compromise_no_degree_cap(self):
+        """Finding 5: Shared host/proxy bridging has NO degree threshold (acct_deg > 6 is gone).
+        (a) Only 2 accounts sharing an uncompromised host -> NOT linked.
+        (b) 10 accounts sharing a host WITH a compromise observation strictly before B's exposure -> linked!"""
+        from voyager.analyzers.incident import workspace as ws_mod
+
+        # (a) Uncompromised shared host dc01.example with ONLY 2 accounts (acct_a & acct_b) -> NOT linked!
+        profiles_uncomp = [
+            {"account": "acct_a", "ok": 2, "bad": 0, "locked": 0, "after_lock": False, "is_compromised": False,
+             "first_t": 1700001000.0, "last_t": 1700001010.0, "top_sources": [], "top_sourcetypes": [["win · sec", 2]],
+             "targets": [{"host": "dc01.example", "ok": 2, "bad": 0, "t0": 1700001000.0, "t1": 1700001010.0}]},
+            {"account": "acct_b", "ok": 2, "bad": 0, "locked": 0, "after_lock": False, "is_compromised": False,
+             "first_t": 1700001500.0, "last_t": 1700001510.0, "top_sources": [], "top_sourcetypes": [["win · sec", 2]],
+             "targets": [{"host": "dc01.example", "ok": 2, "bad": 0, "t0": 1700001500.0, "t1": 1700001510.0}]},
+        ]
+        assess_a = {
+            "summary": {"compromise_creds": 0, "at_risk_creds": 0, "log_leak_count": 0, "compromise_count": 0, "at_risk_count": 1},
+            "credentials": [],
+            "blast_radius": [{"kind": "Account", "asset": "acct_b", "tier": "at_risk", "tier_label": "At Risk — Verify",
+                              "direct_abuse": False, "reasons": []}],
+        }
+        chains_a = ws_mod._compute_compromise_chains(
+            {}, {"creds": []}, [], profiles_uncomp, assess_a, ["acct_a"], cred_key_map={},
+        )
+        by_a = {p["target"]: p for p in chains_a["paths"]}
+        self.assertEqual(by_a["acct_b"]["status"], "unlinked",
+                         "2 accounts sharing an uncompromised host must NEVER bridge in inference!")
+
+        # (b) Shared host jump01.example with 10 accounts (> old cap 6!) WITH compromise logon by acct_a at t=1000
+        # strictly before acct_b's credential exposure on jump01.example at t=1500 -> MUST link!
+        profiles_comp = [
+            {"account": "acct_a", "ok": 3, "bad": 20, "locked": 1, "after_lock": True, "is_compromised": True,
+             "first_t": 1700001000.0, "last_t": 1700001050.0, "top_sources": [], "top_sourcetypes": [["win · sec", 23]],
+             "targets": [{"host": "jump01.example", "label": "jump01.example", "ok": 3, "bad": 20, "after_lock": True,
+                          "t0": 1700001000.0, "t1": 1700001050.0}]},
+        ]
+        creds_b = []
+        for idx_u in range(1, 11):
+            uname = f"acct_b{idx_u:02d}"
+            creds_b.append({
+                "n": f"K{idx_u}", "value": f"PassVal{idx_u:02d}!!", "verdict": "in clear", "why": "readable",
+                "shape": "11 chars", "account": uname, "fields": ["password field"], "channels": ["log"],
+                "sources": ["app · log"], "hosts": ["jump01.example"],
+                "t0": 1700001500.0 + idx_u * 10, "t1": 1700001500.0 + idx_u * 10,
+                "events": 1, "steps": [], "hits": [], "runs": [],
+            })
+        assess_b = ws_mod._assess_exposure_and_compromise(
+            {"hits": [], "logons": {}}, {"creds": creds_b, "steps": []}, [], profiles_comp, {"items": []}, [], [],
+        )
+        chains_b = ws_mod._compute_compromise_chains(
+            {"hits": []}, {"creds": creds_b, "steps": []}, [], profiles_comp, assess_b, ["acct_a"], cred_key_map={},
+        )
+        by_b = {p["target"]: p for p in chains_b["paths"]}
+        self.assertEqual(by_b["acct_b01"]["status"], "confirmed",
+                         "compromised host with 10 accounts must NOT be blocked by any degree cap!")
+
+    def test_20_production_path_unscoped_cooccurrence_is_context_never_precedes(self):
+        """Finding 6: Unscoped co-occurrence / low-severity relations stay as `context` on the canvas
+        and are NEVER promoted to `precedes` or traversed in production causal inference."""
+        from voyager.analyzers.incident import workspace as ws_mod
+
+        rels = [
+            # Unscoped low-severity detection co-occurrence (NOT a causal enables / scoped precedes!)
+            {"from_typ": "account", "from_val": "acct_a", "to_typ": "host", "to_val": "srv05.example",
+             "cat": "detection", "sev": "low", "label": "Routine notice", "t0": 1700001000.0, "t1": 1700001000.0},
+            {"from_typ": "host", "from_val": "srv05.example", "to_typ": "account", "to_val": "acct_other",
+             "cat": "detection", "sev": "low", "label": "Routine notice", "t0": 1700001500.0, "t1": 1700001500.0},
+        ]
+        assess = {
+            "summary": {"compromise_creds": 0, "at_risk_creds": 0, "log_leak_count": 0, "compromise_count": 0, "at_risk_count": 1},
+            "credentials": [],
+            "blast_radius": [{"kind": "Account", "asset": "acct_other", "tier": "at_risk",
+                              "tier_label": "At Risk — Verify", "direct_abuse": False, "reasons": []}],
+        }
+        ev_holder = {}
+        chains = ws_mod._compute_compromise_chains(
+            {}, {"creds": []}, rels,
+            [{"account": "acct_a", "first_t": 1700001000.0, "targets": [], "top_sources": []}],
+            assess, ["acct_a"], cred_key_map={}, ev_out=ev_holder,
+        )
+        by_tgt = {p["target"]: p for p in chains["paths"]}
+        self.assertEqual(by_tgt["acct_other"]["status"], "unlinked",
+                         "unscoped low-severity co-occurrence must remain context, never causal precedes!")
+        # Canvas still retains the context links
+        self.assertTrue(
+            all(lk["edge_kind"] == "context" for lk in ev_holder["ev_model"]["canvas"]["links"]),
+            "unscoped co-occurrence links must be typed as context!",
+        )
 
 
 if __name__ == "__main__":

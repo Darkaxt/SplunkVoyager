@@ -87,7 +87,7 @@ _UNVERIFIED_BURST_RULES = frozenset({
 })
 # the report's format: raised when a release changes what the report says, so opening an investigation writes its
 # report again once (L6); not the app version, so an unrelated update rewrites nothing
-REPORT_VERSION = 55                       # Release 18.83: Stage C temporal evidence model, scoped event IDs, mixed sent/ran observations, plain-words chains
+REPORT_VERSION = 56                       # Release 18.84: Unified production temporal evidence engine (real ev_obs/occ/alias/revocation/clock-overlap/compromise-gated shared hosts)
 SEV_ORDER = {"high": 0, "medium": 1, "low": 2}
 
 _KEY = re.compile(r"(-----BEGIN [A-Z ]*PRIVATE KEY-{0,5})(.*?)(-----END [A-Z ]*PRIVATE KEY-----|$)", re.S)
