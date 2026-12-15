@@ -207,6 +207,15 @@ class TerminalUI:
             f" | DB locks: {st.get('db_locks', 0)}"
         )
         self.screen.addstr(y + 1, x + 5 + len(web_txt), summary)
+        ka = st.get("keep_awake") or {}
+        if ka.get("active"):
+            ka_txt = f" | Awake: ON ({ka.get('total', 1)} job{'s' if ka.get('total', 1) != 1 else ''})"
+            ka_col = COLOR_CYAN
+        elif ka.get("enabled", True):
+            ka_txt, ka_col = " | Awake: idle", COLOR_WHITE
+        else:
+            ka_txt, ka_col = " | Awake: off", COLOR_YELLOW
+        self.screen.addstr(y + 1, x + 5 + len(web_txt) + len(summary), ka_txt, curses.color_pair(ka_col))
 
         issues = st.get("issues") or []
         row = y + 2

@@ -21,6 +21,9 @@
         <div><label class="f">This app's address (for the exporter)</label><input type="text" id="s-vurl" value="{{ settings.voyager_url }}"></div>
       </div>
       <div class="hint">Both analyses can run at once, so Splunk sees up to twice the per-module number. Stay under your search quota.</div>
+      <label style="display:flex;gap:8px;align-items:center;margin-top:8px"><input type="checkbox" id="s-awake" {{ 'checked' if settings.keep_awake }}>
+        Keep laptop awake &amp; display on while any job is running</label>
+      <div class="hint">Uses Windows power management (SetThreadExecutionState) to prevent sleep and idle display-off while pulls, analyses, reports, or profilers are running, releasing automatically when idle. Note: corporate Group Policy inactivity locks, if enforced, still apply.</div>
       <div class="actions"><button class="primary" id="s-save">Save</button><span class="sub" id="s-msg"></span></div>
     </div>
     <div class="panel">

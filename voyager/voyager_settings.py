@@ -25,6 +25,7 @@ DEFAULTS = {
     "default_instance": "",
     "voyager_url": "http://localhost:8080",
     "max_jobs": 2,              # Splunk searches per module running at once
+    "keep_awake": True,         # keep host awake and display on (Windows SetThreadExecutionState) while jobs run
     "auto_update": "apply",     # apply: install new versions from GitHub and restart | check: only show them | off
     "update_interval": 30,      # minutes between checks
     "update_require_signed": False,  # only install a new version whose commit `git verify-commit` accepts
@@ -161,6 +162,8 @@ def save(values):
         s["voyager_url"] = str(values["voyager_url"]).strip() or DEFAULTS["voyager_url"]
     if "max_jobs" in values:
         s["max_jobs"] = max(1, min(10, int(values["max_jobs"])))
+    if "keep_awake" in values:
+        s["keep_awake"] = bool(values["keep_awake"])
     if "auto_update" in values:
         if values["auto_update"] not in ("apply", "check", "off"):
             raise ValueError("auto_update must be apply, check or off")

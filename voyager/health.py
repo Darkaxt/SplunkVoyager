@@ -36,6 +36,7 @@ class HealthTracker:
         self.probe_failures = 0
         self.probe_error: str = ""
         self.web_thread_alive: bool = True
+        self.keep_awake: dict = {"enabled": True, "supported": False, "active": False, "holding": False, "total": 0}
         self._issues: deque[dict] = deque(maxlen=MAX_ISSUES)
         self._last_high_load_at = 0.0
 
@@ -56,6 +57,7 @@ class HealthTracker:
             self.probe_failures = 0
             self.probe_error = ""
             self.web_thread_alive = True
+            self.keep_awake = {"enabled": True, "supported": False, "active": False, "holding": False, "total": 0}
             self._issues.clear()
             self._last_high_load_at = 0.0
 
@@ -112,6 +114,10 @@ class HealthTracker:
                 self.slow_requests += 1
                 self._add_issue_locked("warn", "slow_req", f"Slow request ({dt:.1f}s): {clean_path}")
 
+    def record_keep_awake(self, state: dict):
+        with self._lock:
+            self.keep_awake = dict(state or {})
+
     def record_probe(self, ok: bool, latency_ms: float | None = None, error: str = "", web_alive: bool = True):
         now = time.time()
         with self._lock:
@@ -166,6 +172,7 @@ class HealthTracker:
                 "slow_requests": self.slow_requests,
                 "http_5xx": self.http_5xx,
                 "db_locks": self.db_locks,
+                "keep_awake": dict(self.keep_awake),
                 "recent_issues": len(recent),
                 "issues": issues[:10],
             }

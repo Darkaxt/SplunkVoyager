@@ -295,6 +295,22 @@ def start_application(open_browser=True):
             if RESTART.wait(15):
                 return
     threading.Thread(target=stability_watchdog, daemon=True, name="stability-watchdog").start()
+
+    awake_stop = threading.Event()
+    def keep_awake_loop():
+        """Keep the laptop awake & display on while any Voyager job, profiler, query, or refresh task runs."""
+        from voyager import keep_awake
+        from app.services import workbench as _wb
+        mon = keep_awake.KeepAwakeMonitor(
+            inv_root=_wb.INV_ROOT,
+            sources_dir=_wb._profiler_dir(),
+            db_path=DB_PATH,
+            interval=10.0,
+            log=logger.info,
+            health_tracker=health.tracker,
+        )
+        mon.run(awake_stop)
+    threading.Thread(target=keep_awake_loop, daemon=True, name="keep-awake").start()
     if open_browser:
         threading.Thread(target=open_browser_when_ready, daemon=True).start()
     threading.Thread(target=confirm_when_ready, daemon=True).start()
@@ -369,10 +385,12 @@ def start_application(open_browser=True):
         """Proactively regenerate stale investigation reports after startup / auto-update so the analyst never waits
         when opening an investigation later."""
         from app.services import workbench as _wb
+        from voyager import keep_awake
         if RESTART.wait(5):
             return
         try:
-            _wb.refresh_stale_reports(wait=True, stop_event=RESTART, log=logger.info)
+            with keep_awake.track_task("report-refresher"):
+                _wb.refresh_stale_reports(wait=True, stop_event=RESTART, log=logger.info)
         except Exception as e:
             logger.error(f"Background report refresh failed: {e}")
             health.tracker.record_issue("report-refresher", f"Background report refresh error: {type(e).__name__}",
@@ -420,6 +438,7 @@ def start_application(open_browser=True):
         print(f"Running with console output only.")
         _console_wait_loop()
     finally:
+        awake_stop.set()
         # --- FIX for Shutdown: Remove the join for daemon thread ---
         if tui_running:
              logger.info("Terminal UI exited.")

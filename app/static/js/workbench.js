@@ -244,6 +244,7 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
       const di = rows.findIndex(r => r.querySelector('input[type=radio]').checked);
       try {
         const s = await api('/api/settings', {instances: insts, max_jobs: $('#s-max').value, voyager_url: $('#s-vurl').value,
+          keep_awake: $('#s-awake') ? $('#s-awake').checked : true,
           default_instance: di >= 0 ? (insts[di].name.trim() || '') : ''});
         // names are filled in from the URL when left empty: pick the default again by position
         if (di >= 0 && !insts[di].name.trim() && s.instances[di])

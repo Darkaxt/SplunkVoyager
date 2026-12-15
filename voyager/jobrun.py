@@ -200,24 +200,38 @@ class Job:
         if self.child and self.child.poll() is None:
             self.child.terminate()
         self.say("Stopped.")
+        try:
+            from voyager import keep_awake
+            keep_awake.release()
+        except Exception:
+            pass
         self.release()
         self.update(status="stopped", ended=now(), pid=None)
         sys.exit(1)
 
     def run(self):
+        from voyager import keep_awake
         common.check_version(read(self.path), "This job")
         d = self.update(status="running", pid=os.getpid(), started=now(), ended=None, rc=None, error=None)
         for sig in (signal.SIGTERM, getattr(signal, "SIGBREAK", None)):
             if sig:
                 signal.signal(sig, self.stop)
-        if d.get("lock"):
-            self.acquire(d["lock"])
-            self.update(status="running")
-        env = dict(os.environ, PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8")
-        env["PYTHONPATH"] = os.pathsep.join(p for p in (str(HERE), env.get("PYTHONPATH")) if p)   # python -m voyager.x
+        held_awake = False
         try:
+            if keep_awake.is_enabled():
+                held_awake = keep_awake.acquire(display=True)
+            if d.get("lock"):
+                self.acquire(d["lock"])
+                self.update(status="running")
+            env = dict(os.environ, PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8")
+            env["PYTHONPATH"] = os.pathsep.join(p for p in (str(HERE), env.get("PYTHONPATH")) if p)   # python -m voyager.x
             for i in range(d.get("step", 0), len(d["steps"])):
                 st = d["steps"][i]
+                if keep_awake.is_enabled():
+                    held_awake = keep_awake.acquire(display=True) or held_awake
+                elif held_awake:
+                    keep_awake.release()
+                    held_awake = False
                 try:
                     (self.dir / "stage.json").unlink(missing_ok=True)   # the last step's stage is not this one's
                 except OSError:                 # the server reading it (Windows): the next stage overwrites it
@@ -250,6 +264,8 @@ class Job:
             self.update(status="done", step=len(d["steps"]), rc=0, ended=now(), pid=None)
             return 0
         finally:
+            if held_awake:
+                keep_awake.release()
             self.release()
 
 
