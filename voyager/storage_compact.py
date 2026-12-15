@@ -563,19 +563,31 @@ def _analysis_json_covered(p: Path, adb: dict, want_sha: str) -> bool:
     want_analysis_sha = str(store_meta.get("analysis_sha256") or "").strip().lower()
     if not want_sha and not want_analysis_sha:
         return False
+    from voyager.network.report import iter_analysis
+    # streamed: the hash over chunks, then one top-level element at a time (memory bounded by one element)
+    meta, n_units = None, 0
     try:
+        h, head, tail = hashlib.sha256(), None, b""
         opener = gzip.open if p.name.endswith(".gz") else open
         with opener(p, "rb") as fh:
-            raw = fh.read()
-        got_file_sha = hashlib.sha256(raw).hexdigest().lower()
-        data = json.loads(raw.decode("utf-8"))
-    except (OSError, ValueError, UnicodeDecodeError):
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                h.update(chunk)
+                head = chunk[:2] if head is None else head
+                tail = (tail + chunk[-64:])[-64:]
+        got_file_sha = h.hexdigest().lower()
+        # a file cut short is never proof, even when its count matches: one element per line ends with a bare "}"
+        # line (an element's own "}" is indented); a one-line file cut inside its arrays fails to decode below
+        end = tail.rstrip()
+        if not (end.splitlines()[-1:] == [b"}"] if head in (b"{\n", b"{\r") else end.endswith(b"}")):
+            return False
+        for key, el in iter_analysis(p):
+            if key == "meta":
+                meta = el
+            elif key == "units":
+                n_units += 1
+    except (OSError, ValueError, UnicodeDecodeError, IndexError, EOFError):
         return False
-    if not isinstance(data, dict):
-        return False
-    units = data.get("units")
-    meta = data.get("meta")
-    if not isinstance(units, list) or not isinstance(meta, dict):
+    if not isinstance(meta, dict):
         return False
     if want_analysis_sha:
         if got_file_sha != want_analysis_sha:
@@ -584,7 +596,7 @@ def _analysis_json_covered(p: Path, adb: dict, want_sha: str) -> bool:
         got_src_sha = str(meta.get("source_sha256") or "").strip().lower()
         if not got_src_sha or got_src_sha != want_sha:
             return False
-    if len(units) != adb["payloads"]:
+    if n_units != adb["payloads"]:
         return False
     return True
 
