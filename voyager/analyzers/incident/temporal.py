@@ -30,6 +30,7 @@ Core invariants:
 """
 from __future__ import annotations
 
+import bisect
 import hashlib
 import heapq
 import json
@@ -1176,6 +1177,7 @@ def build_temporal_model(
     compromised_hosts: dict[str, float] | None = None,
     max_expansions: int | None = None,
     witness_resolver=None,
+    unlocked_post_lockout: list[dict] | None = None,
 ) -> dict:
     """Build dual-projection temporal evidence model (canvas + strictly directed causal inference).
 
@@ -1660,6 +1662,7 @@ def build_temporal_model(
             "hypotheses": hypotheses,
             "paths": paths_out,
             "post_reset_uses": post_reset_uses,
+            "unlocked_post_lockout": list(unlocked_post_lockout or ()),
             "search_incomplete": bool(search_incomplete),
             "incomplete_reason": incomplete_reason,
             "witness_errors": witness_errors,
@@ -2332,7 +2335,8 @@ def extract_production_evidence(
 
     # 2. Real revocation & reactivation observations persisted into ev_obs + indexed by CANONICAL PRINCIPAL ONLY!
     rev_by_principal: dict[str, list[dict]] = {}
-    earliest_lock_by_principal: dict[str, float] = {}
+    lockouts_by_principal: dict[str, list[float]] = {}
+    reacts_by_principal: dict[str, list[tuple[float, str, str]]] = {}
     seen_rev = set()
     resolved_revs = []
     for rv in revocations:
@@ -2354,9 +2358,6 @@ def extract_production_evidence(
             continue
         seen_rev.add(rk)
         rev_by_principal.setdefault(canon_p, []).append(rv)
-        if rv["kind"] == "account_lockout":
-            if canon_p not in earliest_lock_by_principal or rv["t"] < earliest_lock_by_principal[canon_p]:
-                earliest_lock_by_principal[canon_p] = float(rv["t"])
         is_react = rv["kind"] in _REACTIVATION_KINDS
         a_nid = reg_node(
             "account", rv["raw_account"], t0=rv["t"],
@@ -2369,6 +2370,10 @@ def extract_production_evidence(
             canon_p, rv["kind"], rv.get("host"), rv.get("source"),
             rv.get("session_id"), f"{float(rv['t']):.3f}", rv_pref,
         )
+        if rv["kind"] == "account_lockout":
+            lockouts_by_principal.setdefault(canon_p, []).append(float(rv["t"]))
+        elif is_react:
+            reacts_by_principal.setdefault(canon_p, []).append((float(rv["t"]), rv["kind"], rv_oid))
         _add_obs({
             "obs_id": rv_oid,
             "kind": "reactivation" if is_react else "revocation",
@@ -2467,6 +2472,47 @@ def extract_production_evidence(
             ):
                 cur[1] = acct_raw
 
+    # Per-principal sorted lockout / reactivation timestamps for exact per-witness lockout classification (B1)
+    for _cp in lockouts_by_principal:
+        lockouts_by_principal[_cp].sort()
+    for _cp in reacts_by_principal:
+        reacts_by_principal[_cp].sort(key=lambda x: x[0])
+    _change_pts_by_principal: dict[str, list[float]] = {}
+    for _cp, _lks in lockouts_by_principal.items():
+        _pts = list(_lks)
+        if _cp in reacts_by_principal:
+            _pts.extend(r[0] for r in reacts_by_principal[_cp])
+        _pts.sort()
+        _change_pts_by_principal[_cp] = _pts
+    unlocked_post_lockout: list[dict] = []
+
+    def _classify_lockout_at(canon_p: str, t_ev: float):
+        """Return `(cls, t_lk, react_info)` for an observed success of canonical principal `canon_p` at `t_ev`.
+          - 'normal':     no account_lockout strictly before `t_ev`
+          - 'unlocked':   latest account_lockout < `t_ev` has an intervening reactivation in `[t_lk, t_ev]`
+          - 'compromise': latest account_lockout < `t_ev` has NO reactivation in `[t_lk, t_ev]`
+        """
+        lks = lockouts_by_principal.get(canon_p)
+        if not lks:
+            return "normal", None, None
+        idx = bisect.bisect_left(lks, t_ev)
+        if idx <= 0:
+            return "normal", None, None
+        t_lk = lks[idx - 1]
+        reacts = reacts_by_principal.get(canon_p)
+        if reacts:
+            intervening = [r for r in reacts if t_lk <= r[0] <= t_ev]
+            if intervening:
+                return "unlocked", t_lk, intervening[-1]
+        return "compromise", t_lk, None
+
+    def _has_change_point_in(canon_p: str, b0: float, b1: float) -> bool:
+        pts = _change_pts_by_principal.get(canon_p)
+        if not pts:
+            return False
+        i = bisect.bisect_left(pts, b0)
+        return i < len(pts) and pts[i] <= b1
+
     for (canon_p, sid_l, host_l, st_name, sess_l, ev_kind_l, ev_out), st in sorted(merged_host.items()):
         bmap, acct_raw, dom_raw, host_raw, ev_k, sid_raw, sess_raw = st
         ordered_b = sorted(bmap.values(), key=lambda x: (x[0], x[1]))
@@ -2477,20 +2523,31 @@ def extract_production_evidence(
         h_nid = reg_node("host", host_raw, t0=t_first)
         if not a_nid or not h_nid:
             continue
-        t_lock = earliest_lock_by_principal.get(canon_p) if ev_out == OUTCOME_EFFECT else None
+        has_lockouts = bool(ev_out == OUTCOME_EFFECT and canon_p in lockouts_by_principal)
         pre_occs: list[tuple[float, float, int, str]] = []
         post_occs: list[tuple[float, float, int, str]] = []
-        if t_lock is not None:
+        unlocked_hits: list[tuple[float, tuple[float, str, str], float]] = []
+        if has_lockouts:
             for b0, b1, bcnt, pmin, pmax in ordered_b:
-                if b1 <= t_lock:
-                    pre_occs.append((b0, b1, bcnt, pmin))
-                elif b0 > t_lock:
-                    post_occs.append((b0, b1, bcnt, pmin))
+                if b0 == b1 or not _has_change_point_in(canon_p, b0, b1):
+                    cls, t_lk, r_info = _classify_lockout_at(canon_p, b0)
+                    if cls == "compromise":
+                        post_occs.append((b0, b1, bcnt, pmin))
+                    else:
+                        pre_occs.append((b0, b1, bcnt, pmin))
+                        if cls == "unlocked" and t_lk is not None and r_info is not None:
+                            unlocked_hits.append((t_lk, r_info, b0))
                 else:
-                    # Bucket straddles t_lock: partition strictly by ACTUAL observed witnesses (NEVER fabricate t_lock!)
+                    # Bucket straddles a lockout or reactivation: classify ACTUAL observed witnesses (NEVER guess!)
                     if bcnt == 2:
-                        pre_occs.append((b0, b0, 1, pmin))
-                        post_occs.append((b1, b1, 1, pmax or pmin))
+                        for et, epf in ((b0, pmin), (b1, pmax or pmin)):
+                            cls, t_lk, r_info = _classify_lockout_at(canon_p, et)
+                            if cls == "compromise":
+                                post_occs.append((et, et, 1, epf))
+                            else:
+                                pre_occs.append((et, et, 1, epf))
+                                if cls == "unlocked" and t_lk is not None and r_info is not None:
+                                    unlocked_hits.append((t_lk, r_info, et))
                     else:
                         w_res = None
                         if witness_resolver is not None:
@@ -2520,8 +2577,16 @@ def extract_production_evidence(
                             )
                             continue
                         evs = w_res["events"]
-                        pre_ev = [(et, epf) for et, epf in evs if et <= t_lock]
-                        post_ev = [(et, epf) for et, epf in evs if et > t_lock]
+                        pre_ev = []
+                        post_ev = []
+                        for et, epf in evs:
+                            cls, t_lk, r_info = _classify_lockout_at(canon_p, et)
+                            if cls == "compromise":
+                                post_ev.append((et, epf))
+                            else:
+                                pre_ev.append((et, epf))
+                                if cls == "unlocked" and t_lk is not None and r_info is not None:
+                                    unlocked_hits.append((t_lk, r_info, et))
                         if pre_ev:
                             p0, p1 = pre_ev[0][0], pre_ev[-1][0]
                             p_ref = min(epf for et, epf in pre_ev if et == p0)
@@ -2556,6 +2621,19 @@ def extract_production_evidence(
                 "outcome": ev_out,
                 "summary": f"Logged onto {host_raw}" if ev_out == OUTCOME_EFFECT else f"Failed logon on {host_raw}",
             }, from_nid=a_nid, to_nid=h_nid)
+            for t_lk, (tr, rk, roid), t_ok in unlocked_hits:
+                unlocked_post_lockout.append({
+                    "account": nodes[a_nid]["label"],
+                    "principal": canon_p,
+                    "host": host_raw,
+                    "source": st_name,
+                    "t_lock": t_lk,
+                    "t_unlock": tr,
+                    "t_ok": t_ok,
+                    "kind": rk,
+                    "logon_obs_id": oid_pre,
+                    "react_obs_id": roid,
+                })
         if post_occs:
             # Mark ONLY this specific host compromised at its ACTUAL post-lockout success timestamp!
             _mark_host_comp(host_raw, post_occs[0][0])
@@ -3026,6 +3104,7 @@ def extract_production_evidence(
             "obs_by_entity": obs_by_entity, "obs_entity_meta": obs_entity_meta,
             "compromised_hosts": compromised_hosts, "coverage": ev_cov,
             "witness_resolver": witness_resolver,
+            "unlocked_post_lockout": unlocked_post_lockout,
         }
 
     # Build anchor root observation
@@ -3183,6 +3262,7 @@ def extract_production_evidence(
         "compromised_hosts": compromised_hosts,
         "coverage": ev_cov,
         "witness_resolver": witness_resolver,
+        "unlocked_post_lockout": unlocked_post_lockout,
     }
 
 

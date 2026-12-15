@@ -480,13 +480,15 @@ def _firm(creds, common):
     return firm
 
 
-def _workspace_triage(ed, res, model, secrets, snap=None, base=None, seed_keys=None):
+def _workspace_triage(ed, res, model, secrets, snap=None, base=None, seed_keys=None, *, allow_snapshot=True):
     """Build a compact, strictly sanitized Workspace Triage & Compromise Assessment section for LLM
     evaluation and self-improvement: exposure vs. compromise counts, password quality distribution,
     time-consistent compromise chains, blast radius, and verification blind spots.
     Returns (lines, extra_hosts, extra_accounts, extra_ents)."""
     from voyager.analyzers.incident import workspace as ws_mod
     if snap is None:
+        if not allow_snapshot:
+            return [], set(), set(), {}
         try:
             snap = ws_mod.snapshot(res, model, ed=ed)
         except Exception:                                    # noqa: BLE001 - digest proceeds without workspace triage
@@ -953,12 +955,6 @@ def _incident(ed, res, masker, src_name, base, con):
     from voyager.analyzers import incident
     try:
         res, model, _, _ = incident.prepare(ed, res)
-        # L5: each credential value as a placeholder (the same one wherever the value appears), never the value;
-        # its verdict and shape stay in its row
-        secrets = {}
-        md = incident.markdown("Incident report", res, model,
-                               secret=lambda r: secrets.setdefault(r["value"], f"SECRET_{len(secrets) + 1}"),
-                               examples=False)          # Z2: a raw example's own times and values stay out
     except Exception:                                    # noqa: BLE001 - the digest goes on without the report
         return ["", "### Incident report", "", "(the report could not be written for this investigation)"]
     from voyager.analyzers.incident import workspace as ws_mod
@@ -968,8 +964,18 @@ def _incident(ed, res, masker, src_name, base, con):
     except Exception as exc:                             # noqa: BLE001 - report class + function only, never message/values
         snap = None
         snap_err = f"(summary paragraph unavailable: {type(exc).__name__} in snapshot)"
+    try:
+        # L5: each credential value as a placeholder (the same one wherever the value appears), never the value;
+        # its verdict and shape stay in its row
+        secrets = {}
+        md = incident.markdown("Incident report", res, model,
+                               secret=lambda r: secrets.setdefault(r["value"], f"SECRET_{len(secrets) + 1}"),
+                               examples=False)          # Z2: a raw example's own times and values stay out
+    except Exception:                                    # noqa: BLE001 - the digest goes on without the report
+        return ["", "### Incident report", "", "(the report could not be written for this investigation)"]
     ws_lines, ws_hosts, ws_accounts, ws_extra = _workspace_triage(
-        ed, res, model, secrets, snap=snap, base=base, seed_keys=model.get("keys") or ()
+        ed, res, model, secrets, snap=snap, base=base, seed_keys=model.get("keys") or (),
+        allow_snapshot=False,
     )
     narrative = ""
     if snap is not None:

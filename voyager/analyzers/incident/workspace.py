@@ -1801,6 +1801,7 @@ def _account_profiles(res, model, ed=None):
     clear_bare = {_bare_acct(a) for a in clear_accts if len(_bare_acct(a)) >= 3}
 
     by = {}
+    _lock_state = {}
     for a in accts_raw:
         acc = str(a.get("account") or "").strip()
         if not acc:
@@ -1813,6 +1814,7 @@ def _account_profiles(res, model, ed=None):
                 "is_compromised": False,
                 "compromise_reasons": [],
                 "ok": 0, "bad": 0, "locked": 0, "total": 0, "after_lock": False,
+                "unlocked_after_lock": False,
                 "first_t": None, "last_t": None,
                 "targets": [],
                 "_sources": Counter(), "_programs": Counter(), "_os_users": Counter(),
@@ -1824,6 +1826,7 @@ def _account_profiles(res, model, ed=None):
                 "actions": [],
                 "co_entities": [],
             }
+            _lock_state[low] = {"unmitigated": False, "unlocked": False}
         ok = int(a.get("success") or 0)
         bad = int(_lg_mod.failed(a))
         lk = int(a.get("locked") or 0)
@@ -1834,6 +1837,11 @@ def _account_profiles(res, model, ed=None):
         p["total"] += tot
         if a.get("success_after_lock"):
             p["after_lock"] = True
+        if lk > 0:
+            if a.get("unlocked_after_lock"):
+                _lock_state[low]["unlocked"] = True
+            else:
+                _lock_state[low]["unmitigated"] = True
         ts = [t for t in (a.get("first_failure"), a.get("first_success"), a.get("last_failure"), a.get("last_success"))
               if t is not None]
         t0, t1 = (min(ts) if ts else None), (max(ts) if ts else None)
@@ -1940,6 +1948,10 @@ def _account_profiles(res, model, ed=None):
             })
 
     for low, p in by.items():
+        lst = _lock_state.get(low) or {}
+        p["unlocked_after_lock"] = bool(
+            p["locked"] and lst.get("unlocked") and not lst.get("unmitigated") and not p["after_lock"]
+        )
         reasons = []
         if low in clear_accts or _bare_acct(low) in clear_bare:
             reasons.append("clear credential")
@@ -1947,7 +1959,7 @@ def _account_profiles(res, model, ed=None):
             reasons.append("logon after lockout")
         elif p["after_failures"]:
             reasons.append("logon after failure")
-        if p["locked"]:
+        if p["locked"] and not p["unlocked_after_lock"]:
             reasons.append("account locked")
         p["is_compromised"] = bool(reasons)
         p["compromise_reasons"] = reasons
@@ -2298,7 +2310,7 @@ def _assess_exposure_and_compromise(res, model, out_eps, account_profiles, http_
                 direct_abuse = True
                 active_compromise_signal = True
                 risk_reasons.append(f"Logged on from external IP(s): {', '.join(ext_ips[:3])}")
-            if prof.get("locked") and not prof.get("after_lock"):
+            if prof.get("locked") and not prof.get("after_lock") and not prof.get("unlocked_after_lock"):
                 medium_risk_signal = True
                 risk_reasons.append(f"Had {prof['locked']} lockout event(s)")
             # Post-exposure target / activity check
@@ -2363,7 +2375,7 @@ def _assess_exposure_and_compromise(res, model, out_eps, account_profiles, http_
             mitigating.append("Initiated by a federated SSO role session (verify if authorized admin work)")
         if not is_network_exposed and not active_compromise_signal:
             mitigating.append("Observed in internal logs only (no external exposure or attack correlation seen)")
-        if prof and not prof.get("after_lock") and not prof.get("after_failures") and not prof.get("locked") and not active_compromise_signal:
+        if prof and not prof.get("after_lock") and not prof.get("after_failures") and (not prof.get("locked") or prof.get("unlocked_after_lock")) and not active_compromise_signal:
             mitigating.append(f"No failed-then-OK, lockout, or external-IP logon anomalies seen for {prof['account']}")
 
         # Final deterministic Tier assignment (will be reconciled with Time-Consistent Chains next!)
@@ -2438,7 +2450,7 @@ def _assess_exposure_and_compromise(res, model, out_eps, account_profiles, http_
         elif ext_ips:
             acc_tier = "compromise"
             acc_reasons.append(f"Logons from external IP(s): {', '.join(ext_ips[:3])}")
-        elif p.get("locked"):
+        elif p.get("locked") and not p.get("unlocked_after_lock"):
             acc_tier = "at_risk"
             acc_reasons.append(f"Account locked out ({p['locked']:,} event(s))")
         acct_creds = [c for c in cred_assessments if _same_acct(c["account"], acct)]
@@ -2608,6 +2620,7 @@ def _compute_compromise_chains(
         aliases=ev_in["aliases"],
         compromised_hosts=ev_in["compromised_hosts"],
         witness_resolver=ev_in.get("witness_resolver"),
+        unlocked_post_lockout=ev_in.get("unlocked_post_lockout"),
     )
     w_errs = list(((ev_model.get("inference") or {}).get("witness_errors") or ()))
     if w_errs:
@@ -2627,6 +2640,7 @@ def _compute_compromise_chains(
     if isinstance(ev_out, dict):
         ev_out["ev_model"] = ev_model
         ev_out["compromised_hosts"] = dict(ev_in.get("compromised_hosts") or {})
+        ev_out["obs_entity_meta"] = dict(ev_in.get("obs_entity_meta") or {})
         if ev_cov is not None:
             ev_out["coverage"] = ev_cov
 
@@ -4168,7 +4182,11 @@ def snapshot(res, model, title=None, ed=None, log=None, ev_out=None):
     from voyager.analyzers.incident import behaviour as _beh
     beh_res = _beh.build_behaviour_and_hypotheses(
         ed, res, model, ev_holder_snap.get("ev_model"),
-        {"episodes": out_eps, "compromised_hosts": ev_holder_snap.get("compromised_hosts") or {}},
+        {
+            "episodes": out_eps,
+            "compromised_hosts": ev_holder_snap.get("compromised_hosts") or {},
+            "obs_entity_meta": ev_holder_snap.get("obs_entity_meta") or {},
+        },
     )
     beh_summary = {
         "verdict": beh_res["verdict"],

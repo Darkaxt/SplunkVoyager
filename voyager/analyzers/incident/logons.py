@@ -71,7 +71,7 @@ def _finding(rule, title, sev, criterion, evs, t0, t1, count, detail, accounts, 
             "raw_events": [(e["t"], e.get("host") or e.get("target_host") or "", e.get("raw") or "") for e in evs]}
 
 
-def steps(logons, seeds=None):
+def steps(logons, seeds=None, all_events=None):
     """Finding dicts for the logon steps, in time order."""
     out = []
     by_src = {}
@@ -100,11 +100,11 @@ def steps(logons, seeds=None):
                             f"{peak:,} failed logons within {GUESS_WINDOW // 60} minutes from "
                             f"{auth_report.utc(burst[0]['t'])} UTC, from {name}; accounts: {', '.join(accts)}{rest}",
                             accts, [src] if src != "(unknown)" else []))
-    for a in after_failures(logons):
+    for a in after_failures(logons, all_events=all_events):
         out.append(_finding("auth.valid", "Logon after failed attempts", "high", VALID_CRITERION, a["events"], a["t"],
                             a["t"], 1, f"{a['account']} on {a['host'] or 'an unnamed host'} from {a['src']} after "
                                        f"{_plural(a['failed'], 'failed attempt')}"
-                                       + ("; after a lockout" if any(e["result"] == "locked" for e in a["events"])
+                                       + ("; after a lockout" if a.get("unmitigated_lockout")
                                           else ""), [a["account"]],
                             [a["src"]] if a["src"] != "(unknown)" else []))
     if seeds:
@@ -132,9 +132,19 @@ def steps(logons, seeds=None):
     return sorted(out, key=lambda f: f["t0"])
 
 
-def after_failures(logons):
+def after_failures(logons, all_events=None):
     """Each account's first successful logon after failed ones, and every later one from a source that had not
-    logged the account on before: {account, host, t, src, failed, events}."""
+    logged the account on before: {account, host, t, src, failed, events}.
+    Lockouts that were explicitly unlocked/re-enabled before the success are excluded."""
+    react_by_acct = {}
+    for e in (all_events or ()):
+        if e.get("t") is not None and auth_report._is_reactivation_event(e):
+            ak = str(e.get("account") or "").strip().lower()
+            if ak:
+                react_by_acct.setdefault(ak, []).append(float(e["t"]))
+    for ak in react_by_acct:
+        react_by_acct[ak].sort()
+
     seq = {}
     for e in logons:
         if e["t"] is not None:
@@ -142,14 +152,24 @@ def after_failures(logons):
     out = []
     for (acct, host), evs in sorted(seq.items()):
         evs.sort(key=lambda e: e["t"])
+        reacts = react_by_acct.get(str(acct or "").strip().lower()) or ()
         fails, known = [], set()
         for e in evs:
             if e["result"] != "success":
                 fails.append(e)
                 continue
             if fails and (not known or _src(e) not in known):
-                out.append({"account": acct, "host": host, "t": e["t"], "src": _src(e), "failed": len(fails),
-                            "events": fails + [e]})
+                et = float(e["t"])
+                active_fails = [
+                    fe for fe in fails
+                    if fe["result"] != "locked" or not any(float(fe["t"]) <= tr <= et for tr in reacts)
+                ]
+                if active_fails:
+                    out.append({
+                        "account": acct, "host": host, "t": e["t"], "src": _src(e),
+                        "failed": len(active_fails), "events": active_fails + [e],
+                        "unmitigated_lockout": any(fe["result"] == "locked" for fe in active_fails),
+                    })
             known.add(_src(e))
             fails = []
     return out

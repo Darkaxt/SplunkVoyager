@@ -62,8 +62,28 @@ def _src(e):
     return e["src_ip"] or e["src_host"] or "(unknown)"
 
 
+def _is_reactivation_event(e):
+    """True when an auth/account event represents a legitimate account unlock or re-enable."""
+    code0 = str(e.get("code") or "").strip().split(" ", 1)[0]
+    if code0 in ("4767", "4722"):
+        return True
+    meaning = str(e.get("meaning") or "").lower()
+    if "unlock" in meaning or "account enabled" in meaning or "user enabled" in meaning:
+        return True
+    return False
+
+
 def analyse(events):
     logons = [e for e in events if e["kind"] == "logon"]
+    react_by_acct = defaultdict(list)
+    for e in events:
+        if e.get("t") is not None and _is_reactivation_event(e):
+            ak = str(e.get("account") or "").strip().lower()
+            if ak:
+                react_by_acct[ak].append(float(e["t"]))
+    for ak in react_by_acct:
+        react_by_acct[ak].sort()
+
     acc = defaultdict(lambda: {"n": Counter(), "first": {}, "last": {}, "src": Counter(), "programs": Counter(),
                                "os_users": Counter(), "via": Counter(), "codes": Counter(), "seq": []})
     for e in logons:
@@ -84,14 +104,33 @@ def analyse(events):
         fails = [x for x in a["seq"] if x["result"] != "success"]
         succ_after = next((x for x in a["seq"] if x["result"] == "success" and fails and x["t"] >= fails[0]["t"]), None)
         locked_t = a["first"].get("locked")
+        ak = str(account or "").strip().lower()
+        reacts = react_by_acct.get(ak) or ()
+        lock_ts = sorted(float(x["t"]) for x in a["seq"] if x["result"] == "locked" and x["t"] is not None)
+        succ_after_lock = None
+        if lock_ts:
+            for x in a["seq"]:
+                if x["result"] != "success" or x.get("t") is None:
+                    continue
+                xt = float(x["t"])
+                prior_lks = [tl for tl in lock_ts if tl < xt]
+                if not prior_lks:
+                    continue
+                t_lk = prior_lks[-1]
+                if not any(t_lk <= tr <= xt for tr in reacts):
+                    succ_after_lock = x["t"]
+                    break
+        unlocked_after_lock = bool(
+            lock_ts and any(tr >= lock_ts[-1] for tr in reacts) and succ_after_lock is None
+        )
         accounts.append({"account": account, "target": target, "target_host": th,
                          **{r: a["n"][r] for r in RESULTS}, "attempts": sum(a["n"].values()),
                          "first_failure": fails[0]["t"] if fails else None, "last_failure": fails[-1]["t"] if fails else None,
                          "first_locked": locked_t, "first_success": a["first"].get("success"),
                          "last_success": a["last"].get("success"),
                          "success_after_failure": succ_after["t"] if succ_after else None,
-                         "success_after_lock": next((x["t"] for x in a["seq"] if x["result"] == "success" and locked_t
-                                                     and x["t"] > locked_t), None),
+                         "success_after_lock": succ_after_lock,
+                         "unlocked_after_lock": unlocked_after_lock,
                          "sources": a["src"].most_common(), "os_users": a["os_users"].most_common(),
                          "via": a["via"].most_common(), "codes": a["codes"].most_common(),
                          "groups": sorted(_groups(a["seq"], EVENT_KEY),
