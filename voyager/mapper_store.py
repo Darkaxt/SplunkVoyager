@@ -462,7 +462,8 @@ def drop(cdir, prefix):
     if not p.is_file():
         return
     pre = prefix.rstrip("/")
-    con = sqlite3.connect(p, timeout=60)
+    con = sqlite3.connect(p, timeout=300)
+    con.execute("PRAGMA busy_timeout=300000")
     try:
         try:
             con.execute("PRAGMA journal_mode=WAL")
@@ -706,7 +707,8 @@ def connect(cdir, readonly=True, timeout=5.0):
         return None
     if readonly:
         return sqlite3.connect(f"file:{p.resolve().as_posix()}?mode=ro", uri=True, timeout=timeout)
-    con = sqlite3.connect(p, timeout=max(60, timeout))
+    con = sqlite3.connect(p, timeout=max(300, timeout))
+    con.execute(f"PRAGMA busy_timeout={max(300, timeout) * 1000}")
     try:
         con.execute("PRAGMA journal_mode=WAL")
     except sqlite3.OperationalError:

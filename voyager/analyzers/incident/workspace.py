@@ -50,7 +50,8 @@ def _connect(ed, create=False):
     p = _db(ed)
     if not create and not p.is_file():
         return None
-    con = sqlite3.connect(p, timeout=60)
+    con = sqlite3.connect(p, timeout=300)
+    con.execute("PRAGMA busy_timeout=300000")
     try:
         con.execute("PRAGMA journal_mode=WAL")
     except sqlite3.OperationalError:

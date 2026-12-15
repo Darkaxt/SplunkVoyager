@@ -749,8 +749,9 @@ class StorageCompactTest(unittest.TestCase):
         self.assertEqual(html_before, html_after, "incident_report.html changed after compaction!")
 
     def test_rollback_copy_and_interrupt_recovery(self):
-        """Compaction keeps a verified rollback copy until post-VACUUM verification passes and
-        rolls back cleanly on any failure or simulated crash/restart."""
+        """An error inside pruning triggers SQLite transactional ROLLBACK (restoring all rows
+        without overwriting the file), and a leftover read-only safety backup is NEVER auto-restored
+        over newer live commits."""
         inv = self.root / "case-rb"
         ed = inv / "entities"
         run = "seeds/01_alice/raw/app__log"
@@ -775,33 +776,31 @@ class StorageCompactTest(unittest.TestCase):
         finally:
             con.close()
 
-        # 1. Runtime failure during VACUUM triggers automatic rollback restoring all 30 kind_ex rows
-        with mock.patch.object(sc, "_vacuum_in_place", side_effect=RuntimeError("simulated disk glitch")):
+        # 1. Runtime failure inside BEGIN IMMEDIATE triggers SQLite ROLLBACK restoring all 30 kind_ex rows
+        with mock.patch.object(sc, "_compact_auth_blocks", side_effect=RuntimeError("simulated prune error")):
             res = sc.compact_mapper_db(ed)
         self.assertTrue(res["aborted"])
         self.assertTrue(res["rolled_back"])
-        self.assertFalse((ed / "compact.state.json").exists())
-        self.assertFalse((ed / "mapper.rollback.db").exists())
         con = sqlite3.connect(str(db))
         try:
             self.assertEqual(con.execute("SELECT count(*) FROM kind_ex").fetchone()[0], 30)
+            # Commit a brand-new row while leftover read-only backup exists on disk
+            con.execute(
+                "INSERT INTO anom_hit (h, run, t, idx, st, host, rules, raw) VALUES (?,?,?,?,?,?,?,?)",
+                (b"post_err_hit", run, 1765999950.0, "app", "app:log", "SRV05", "web.sqli", "must survive"),
+            )
+            con.commit()
         finally:
             con.close()
 
-        # 2. Simulated hard crash leaving compact.state.json + mapper.rollback.db restores DB cleanly
+        # 2. Subsequent compaction NEVER auto-restores the old backup over post_err_hit!
+        res2 = sc.compact_mapper_db(ed)
+        self.assertFalse(res2["aborted"])
+        self.assertTrue(res2["vacuumed"])
+        self.assertFalse((ed / "mapper.backup.db").exists())
         con = sqlite3.connect(str(db))
         try:
-            self.assertTrue(sc._backup_sqlite(con, ed / "mapper.rollback.db"))
-        finally:
-            con.close()
-        (ed / "compact.state.json").write_text('{"phase": "vacuuming"}', encoding="utf-8")
-        db.write_bytes(b"corrupted-half-written-bytes")
-        self.assertTrue(sc.recover_interrupted_compaction(ed))
-        self.assertFalse((ed / "compact.state.json").exists())
-        self.assertFalse((ed / "mapper.rollback.db").exists())
-        con = sqlite3.connect(str(db))
-        try:
-            self.assertEqual(con.execute("SELECT count(*) FROM kind_ex").fetchone()[0], 30)
+            self.assertIsNotNone(con.execute("SELECT 1 FROM anom_hit WHERE h = ?", (b"post_err_hit",)).fetchone())
         finally:
             con.close()
 
@@ -910,6 +909,201 @@ class StorageCompactTest(unittest.TestCase):
             jid_manual = wb.retry_report("case-rec")
         self.assertIsNotNone(jid_manual)
         self.assertEqual(len(spawned), 2)
+
+    def test_concurrent_writer_commit_during_compaction_not_rolled_back(self):
+        """Test (a): a second connection commits a row into an invariant-counted table while
+        compaction runs. The committed row MUST survive and nothing may be file-rolled-back."""
+        inv = self.root / "case-conc"
+        ed = inv / "entities"
+        run = "seeds/01_alice/raw/app__log"
+        (ed / run).mkdir(parents=True)
+        (ed / run / "node.json").write_text('{"index": "app", "sourcetype": "app:log"}', encoding="utf-8")
+
+        db = ed / "mapper.db"
+        con = sqlite3.connect(str(db))
+        try:
+            con.execute("PRAGMA journal_mode=WAL")
+            con.executescript(ms.SCHEMA + auth_store.SCHEMA + ANOM_SCHEMA)
+            base_hr = (1765000800 // 3600) * 3600
+            for i in range(30):
+                hr = base_hr + i * 3600
+                raw = f"2026-12-10 00:00:00 heartbeat ok seq={i} " + ("x" * 150)
+                h = hashlib.sha1(raw.encode()).digest()
+                con.execute("INSERT INTO sample_ev (h, t, raw) VALUES (?,?,?)", (h, hr + 1, raw))
+                ev_id = con.execute("SELECT id FROM sample_ev WHERE h = ?", (h,)).fetchone()[0]
+                if i == 0:
+                    con.execute("INSERT INTO kind VALUES (?,?,?,?,?,?,?)", (run, "", "sig1", 30, hr, hr + 30 * 3600, ev_id))
+                con.execute("INSERT INTO kind_ex VALUES (?,?,?,?,?)", (run, "", "sig1", hr, ev_id))
+            con.commit()
+        finally:
+            con.close()
+
+        # Interleave a second connection committing a brand-new anom_hit right after backup/before commit,
+        # AND another second connection committing a brand-new anom_hit right before VACUUM.
+        real_vac = sc._vacuum_in_place
+
+        def _commit_before_vac(db_path, conn, **kw):
+            c2 = sqlite3.connect(str(db_path), timeout=30)
+            try:
+                c2.execute(
+                    "INSERT INTO anom_hit (h, run, t, idx, st, host, rules, raw) VALUES (?,?,?,?,?,?,?,?)",
+                    (b"peer_before_vac", run, 1765999900.0, "app", "app:log", "SRV02", "web.sqli", "peer commit before vac"),
+                )
+                c2.commit()
+            finally:
+                c2.close()
+            return real_vac(db_path, conn, **kw)
+
+        real_backup = sc._backup_sqlite
+
+        def _commit_after_backup(src_con, dst_path):
+            ok = real_backup(src_con, dst_path)
+            c2 = sqlite3.connect(str(db), timeout=30)
+            try:
+                c2.execute(
+                    "INSERT INTO anom_hit (h, run, t, idx, st, host, rules, raw) VALUES (?,?,?,?,?,?,?,?)",
+                    (b"peer_after_backup", run, 1765999800.0, "app", "app:log", "SRV01", "web.sqli", "peer commit after backup"),
+                )
+                c2.commit()
+            finally:
+                c2.close()
+            return ok
+
+        with mock.patch.object(sc, "_backup_sqlite", side_effect=_commit_after_backup), \
+                mock.patch.object(sc, "_vacuum_in_place", side_effect=_commit_before_vac):
+            res = sc.compact_mapper_db(ed)
+
+        self.assertFalse(res.get("rolled_back"), "compaction must never file-rollback over concurrent commits!")
+        self.assertFalse(res.get("aborted"))
+        self.assertTrue(res.get("vacuumed"))
+        con = sqlite3.connect(str(db))
+        try:
+            hits = {r[0]: r[1] for r in con.execute("SELECT h, raw FROM anom_hit")}
+            self.assertEqual(hits.get(b"peer_after_backup"), "peer commit after backup")
+            self.assertEqual(hits.get(b"peer_before_vac"), "peer commit before vac")
+        finally:
+            con.close()
+
+    def test_killed_child_mid_prune_and_mid_vacuum_preserves_atomicity_and_peer_commits(self):
+        """Test (b): hard-killing a child process mid-prune and mid-VACUUM leaves either full old
+        or full new state through SQLite's journal, and never loses peer commits on reopen/next run."""
+        import subprocess
+        inv = self.root / "case-kill"
+        ed = inv / "entities"
+        run = "seeds/01_alice/raw/app__log"
+        (ed / run).mkdir(parents=True)
+        (ed / run / "node.json").write_text('{"index": "app", "sourcetype": "app:log"}', encoding="utf-8")
+
+        db = ed / "mapper.db"
+        con = sqlite3.connect(str(db))
+        try:
+            con.execute("PRAGMA journal_mode=WAL")
+            con.executescript(ms.SCHEMA + auth_store.SCHEMA + ANOM_SCHEMA)
+            base_hr = (1765000800 // 3600) * 3600
+            for i in range(30):
+                hr = base_hr + i * 3600
+                raw = f"2026-12-10 00:00:00 heartbeat ok seq={i} " + ("x" * 300)
+                h = hashlib.sha1(raw.encode()).digest()
+                con.execute("INSERT INTO sample_ev (h, t, raw) VALUES (?,?,?)", (h, hr + 1, raw))
+                ev_id = con.execute("SELECT id FROM sample_ev WHERE h = ?", (h,)).fetchone()[0]
+                if i == 0:
+                    con.execute("INSERT INTO kind VALUES (?,?,?,?,?,?,?)", (run, "", "sig1", 30, hr, hr + 30 * 3600, ev_id))
+                con.execute("INSERT INTO kind_ex VALUES (?,?,?,?,?)", (run, "", "sig1", hr, ev_id))
+            con.execute(
+                "INSERT INTO anom_hit (h, run, t, idx, st, host, rules, raw) VALUES (?,?,?,?,?,?,?,?)",
+                (b"peer_init", run, 1765999700.0, "app", "app:log", "SRV01", "web.sqli", "initial peer commit"),
+            )
+            con.commit()
+        finally:
+            con.close()
+
+        # 1. Kill child process right inside pruning (before COMMIT)
+        script_prune = (
+            "import sys, time\n"
+            f"sys.path.insert(0, {str(ROOT)!r})\n"
+            "from pathlib import Path\n"
+            "from voyager import storage_compact as sc\n"
+            "orig = sc._compact_kind_ex\n"
+            "def hook(*a, **k):\n"
+            "    r = orig(*a, **k)\n"
+            "    print('READY_PRUNE', flush=True)\n"
+            "    time.sleep(30)\n"
+            "    return r\n"
+            "sc._compact_kind_ex = hook\n"
+            f"sc.compact_mapper_db(Path({str(ed)!r}))\n"
+        )
+        p1 = subprocess.Popen([sys.executable, "-c", script_prune], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            line = p1.stdout.readline().strip()
+            self.assertEqual(line, "READY_PRUNE", p1.stderr.read() if not line else line)
+            p1.kill()
+        finally:
+            p1.wait(timeout=10)
+            p1.stdout.close()
+            p1.stderr.close()
+
+        # Peer connection commits a new row AFTER the crash!
+        con = sqlite3.connect(str(db), timeout=30)
+        try:
+            self.assertEqual(con.execute("PRAGMA quick_check").fetchone()[0], "ok")
+            # Uncommitted prune MUST have rolled back cleanly via SQLite's journal (all 30 kind_ex rows intact!)
+            self.assertEqual(con.execute("SELECT count(*) FROM kind_ex").fetchone()[0], 30)
+            con.execute(
+                "INSERT INTO anom_hit (h, run, t, idx, st, host, rules, raw) VALUES (?,?,?,?,?,?,?,?)",
+                (b"peer_after_prune_kill", run, 1765999750.0, "app", "app:log", "SRV02", "web.sqli", "after prune kill"),
+            )
+            con.commit()
+        finally:
+            con.close()
+
+        # 2. Kill child process right during in-place VACUUM (after prune committed)
+        script_vac = (
+            "import sys\n"
+            f"sys.path.insert(0, {str(ROOT)!r})\n"
+            "from pathlib import Path\n"
+            "from voyager import storage_compact as sc\n"
+            "orig = sc._vacuum_in_place\n"
+            "def hook(*a, **k):\n"
+            "    print('READY_VACUUM', flush=True)\n"
+            "    return orig(*a, **k)\n"
+            "sc._vacuum_in_place = hook\n"
+            f"sc.compact_mapper_db(Path({str(ed)!r}))\n"
+        )
+        p2 = subprocess.Popen([sys.executable, "-c", script_vac], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            line = p2.stdout.readline().strip()
+            self.assertEqual(line, "READY_VACUUM", p2.stderr.read() if not line else line)
+            p2.kill()
+        finally:
+            p2.wait(timeout=10)
+            p2.stdout.close()
+            p2.stderr.close()
+
+        # Peer connection commits another row AFTER the mid-VACUUM crash!
+        con = sqlite3.connect(str(db), timeout=30)
+        try:
+            self.assertEqual(con.execute("PRAGMA quick_check").fetchone()[0], "ok")
+            kex_cnt = con.execute("SELECT count(*) FROM kind_ex").fetchone()[0]
+            self.assertIn(kex_cnt, (sc.MAX_KIND_EX_PER_SIG, 30))
+            con.execute(
+                "INSERT INTO anom_hit (h, run, t, idx, st, host, rules, raw) VALUES (?,?,?,?,?,?,?,?)",
+                (b"peer_after_vac_kill", run, 1765999800.0, "app", "app:log", "SRV03", "web.sqli", "after vac kill"),
+            )
+            con.commit()
+        finally:
+            con.close()
+
+        # Running compaction again MUST NOT wipe peer_after_prune_kill or peer_after_vac_kill!
+        sc.compact_mapper_db(ed)
+        con = sqlite3.connect(str(db), timeout=30)
+        try:
+            self.assertEqual(con.execute("PRAGMA quick_check").fetchone()[0], "ok")
+            hits = {r[0] for r in con.execute("SELECT h FROM anom_hit")}
+            self.assertIn(b"peer_init", hits)
+            self.assertIn(b"peer_after_prune_kill", hits, "peer commit after prune crash was wiped!")
+            self.assertIn(b"peer_after_vac_kill", hits, "peer commit after vacuum crash was wiped!")
+        finally:
+            con.close()
 
 
 if __name__ == "__main__":

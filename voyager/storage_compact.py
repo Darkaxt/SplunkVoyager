@@ -56,6 +56,7 @@ from pathlib import Path
 
 COMPACT_VERSION = 2
 HOUR = 3600
+BUSY_TIMEOUT_S = 300             # 5 min SQLite busy wait so writers serialize cleanly across large VACUUMs
 MAX_KIND_EX_PER_SIG = 8          # compacted routine hourly examples per (run, tag, sig)
 AUTH_RAW_SAMPLES = 3             # routine internal successful logon raw proof samples per tuple
 MIN_VACUUM_FREELIST = 1_048_576  # 1 MiB of free pages triggers VACUUM
@@ -980,7 +981,8 @@ def _invariant_counts(con: sqlite3.Connection, tables: set[str]) -> dict:
 
 
 def _backup_sqlite(src_con: sqlite3.Connection, dst_path: Path) -> bool:
-    """Create a consistent rollback copy of mapper.db using SQLite's online backup API."""
+    """Create a read-only safety snapshot of mapper.db using SQLite's online backup API.
+    For manual owner-initiated inspection/restore only; NEVER auto-restored over live data."""
     dst_path.unlink(missing_ok=True)
     bcon = sqlite3.connect(str(dst_path), timeout=30)
     try:
@@ -994,138 +996,100 @@ def _backup_sqlite(src_con: sqlite3.Connection, dst_path: Path) -> bool:
         bcon.close()
 
 
-def _restore_rollback(db_path: Path, backup_path: Path, state_path: Path, log=None) -> bool:
-    """Restore mapper.db from its verified rollback copy after an interrupt, crash, or failed check."""
-    log = log or (lambda _m: None)
-    if not backup_path.is_file():
-        state_path.unlink(missing_ok=True)
-        return False
-    try:
-        chk_con = sqlite3.connect(f"file:{backup_path.as_posix()}?mode=ro", uri=True, timeout=10)
-        try:
-            chk = chk_con.execute("PRAGMA quick_check").fetchone()
-            if not chk or str(chk[0]).lower() != "ok":
-                return False
-        finally:
-            chk_con.close()
-        for suf in ("-wal", "-shm"):
-            Path(str(db_path) + suf).unlink(missing_ok=True)
-        os.replace(backup_path, db_path)
-        state_path.unlink(missing_ok=True)
-        log(f"Rolled back {db_path.name} from verified backup after interrupted compaction")
-        return True
-    except (sqlite3.Error, OSError) as e:
-        log(f"Rollback restore failed ({e})")
-        return False
-
-
-def recover_interrupted_compaction(ed: Path, log=None) -> bool:
-    """Recover cleanly if an earlier compaction was interrupted by a crash or restart:
-    restores the rollback copy so mapper.db is never left half-compacted."""
-    ed = Path(ed)
-    db_path = ed / "mapper.db"
-    backup_path = ed / "mapper.rollback.db"
-    state_path = ed / "compact.state.json"
-    if not state_path.is_file():
-        backup_path.unlink(missing_ok=True)
-        return False
-    if backup_path.is_file():
-        return _restore_rollback(db_path, backup_path, state_path, log=log)
-    state_path.unlink(missing_ok=True)
-    return False
-
-
 def compact_mapper_db(ed: Path, *, pre_swap_check=None, swap_lock=None, log=None) -> dict:
-    """Compact entities/mapper.db safely in place with a rollback copy retained until post-compaction
-    verification passes. Survives interrupts/restarts cleanly without losing any relevant events,
-    dedup keys, concurrent commits, or proof. Never stamps unknown legacy data as current."""
+    """Compact entities/mapper.db safely in place using SQLite's own ACID transactions:
+    - All pruning runs inside ONE `BEGIN IMMEDIATE` transaction; invariants are checked inside
+      that transaction before `COMMIT` (rolling back via SQLite `ROLLBACK` on any mismatch).
+    - In-place `VACUUM` runs atomically through SQLite's journal with zero file swaps.
+    - An optional read-only `mapper.backup.db` safety copy is kept only until post-VACUUM
+      `PRAGMA quick_check` passes and is NEVER auto-restored over live database files."""
     log = log or (lambda _m: None)
     ed = Path(ed)
     db_path = ed / "mapper.db"
-    backup_path = ed / "mapper.rollback.db"
-    state_path = ed / "compact.state.json"
-    recover_interrupted_compaction(ed, log=log)
+    backup_path = ed / "mapper.backup.db"
     if not db_path.is_file():
         return {"bytes_before": 0, "bytes_after": 0, "reclaimed_bytes": 0,
                 "vacuumed": False, "aborted": False, "rolled_back": False}
 
     before = _dir_size(db_path) + _dir_size(Path(str(db_path) + "-wal"))
-    con = sqlite3.connect(str(db_path), timeout=60)
+    con = sqlite3.connect(str(db_path), isolation_level=None, timeout=BUSY_TIMEOUT_S)
     aborted = False
     rolled_back = False
     kind_ex_dropped = 0
     auth_raw_stripped = 0
     vacuumed = False
-    need_rollback = False
     try:
+        con.execute(f"PRAGMA busy_timeout={BUSY_TIMEOUT_S * 1000}")
         tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         anom_hours, anom_windows, anom_ok = _anomalous_context(ed, con, tables)
         if not anom_ok:
             log("Skipping mapper.db pruning: anomaly analysis unavailable (fail-closed protection)")
             aborted = True
         else:
-            inv_before = _invariant_counts(con, tables)
-            # Create verified rollback backup only when free disk safely accommodates it.
+            # Optional read-only safety snapshot (never auto-restored; removed once verified).
+            made_backup = False
             try:
                 free = shutil.disk_usage(str(db_path.parent)).free
             except OSError:
                 free = 0
-            backup_ok = False
-            if free >= max(256 * 1024 * 1024, before * 2):
-                state_path.write_text(json.dumps({"phase": "backup", "started_at": time.time()}), encoding="utf-8")
-                backup_ok = _backup_sqlite(con, backup_path)
-            if not backup_ok and before > 0:
-                state_path.unlink(missing_ok=True)
-                backup_path.unlink(missing_ok=True)
-                log("Skipping mapper.db pruning: unable to create verified rollback copy")
-                aborted = True
-            else:
-                try:
-                    state_path.write_text(json.dumps({"phase": "pruning", "started_at": time.time()}), encoding="utf-8")
-                    kind_ex_dropped = _compact_kind_ex(con, tables, anom_hours, anom_windows)
-                    auth_raw_stripped = _compact_auth_blocks(con, tables, anom_hours)
+            if before > 0 and free >= max(256 * 1024 * 1024, before * 2):
+                made_backup = _backup_sqlite(con, backup_path)
 
-                    _mapper_meta_set(con, "compacted_version", str(COMPACT_VERSION))
-                    _mapper_meta_set(con, "compacted_at", str(time.time()))
-                    con.commit()
-
-                    inv_after = _invariant_counts(con, tables)
-                    if inv_after != inv_before:
-                        raise RuntimeError(f"Compaction invariant mismatch: before={inv_before}, after={inv_after}")
-
-                    page_size = int(con.execute("PRAGMA page_size").fetchone()[0] or 4096)
-                    freelist = int(con.execute("PRAGMA freelist_count").fetchone()[0] or 0)
-                    should_vacuum = bool(
-                        kind_ex_dropped or auth_raw_stripped or (page_size * freelist >= MIN_VACUUM_FREELIST)
-                    )
-                    if should_vacuum:
-                        state_path.write_text(json.dumps({"phase": "vacuuming", "started_at": time.time()}),
-                                              encoding="utf-8")
-                        vacuumed, aborted = _vacuum_in_place(
-                            db_path, con, pre_swap_check=pre_swap_check, swap_lock=swap_lock, log=log,
-                        )
-                    # Final verification before retiring the rollback copy.
-                    state_path.write_text(json.dumps({"phase": "verifying", "started_at": time.time()}),
-                                          encoding="utf-8")
-                    chk = con.execute("PRAGMA quick_check").fetchone()
-                    if not chk or str(chk[0]).lower() != "ok":
-                        raise RuntimeError(f"Post-compaction quick_check failed: {chk}")
-                    inv_final = _invariant_counts(con, tables)
-                    if any(inv_final.get(k, 0) < v for k, v in inv_before.items()):
-                        raise RuntimeError(f"Post-VACUUM invariant drop: before={inv_before}, final={inv_final}")
-                except BaseException as exc:
-                    need_rollback = True
+            # Single BEGIN IMMEDIATE transaction serializes with all other writers cleanly.
+            try:
+                con.execute("BEGIN IMMEDIATE")
+                inv_before = _invariant_counts(con, tables)
+                kind_ex_dropped = _compact_kind_ex(con, tables, anom_hours, anom_windows)
+                auth_raw_stripped = _compact_auth_blocks(con, tables, anom_hours)
+                _mapper_meta_set(con, "compacted_version", str(COMPACT_VERSION))
+                _mapper_meta_set(con, "compacted_at", str(time.time()))
+                inv_after = _invariant_counts(con, tables)
+                if inv_after != inv_before:
+                    con.execute("ROLLBACK")
+                    kind_ex_dropped = 0
+                    auth_raw_stripped = 0
                     aborted = True
-                    log(f"Compaction interrupted or failed verification ({type(exc).__name__}: {exc}); rolling back")
-                    if isinstance(exc, KeyboardInterrupt):
-                        raise
+                    rolled_back = True
+                    log(f"Aborted mapper.db prune via SQLite ROLLBACK: invariant mismatch "
+                        f"(before={inv_before}, after={inv_after})")
                 else:
-                    state_path.unlink(missing_ok=True)
+                    con.execute("COMMIT")
+            except BaseException as exc:
+                if con.in_transaction:
+                    try:
+                        con.execute("ROLLBACK")
+                    except sqlite3.Error:
+                        pass
+                kind_ex_dropped = 0
+                auth_raw_stripped = 0
+                aborted = True
+                rolled_back = True
+                log(f"Mapper.db prune interrupted ({type(exc).__name__}: {exc}); rolled back via SQLite transaction")
+                if isinstance(exc, KeyboardInterrupt):
+                    raise
+
+            if not aborted:
+                page_size = int(con.execute("PRAGMA page_size").fetchone()[0] or 4096)
+                freelist = int(con.execute("PRAGMA freelist_count").fetchone()[0] or 0)
+                should_vacuum = bool(
+                    kind_ex_dropped or auth_raw_stripped or (page_size * freelist >= MIN_VACUUM_FREELIST)
+                )
+                if should_vacuum:
+                    vacuumed, vac_aborted = _vacuum_in_place(
+                        db_path, con, pre_swap_check=pre_swap_check, swap_lock=swap_lock, log=log,
+                    )
+                    if vac_aborted:
+                        aborted = True
+                chk = con.execute("PRAGMA quick_check").fetchone()
+                if made_backup and chk and str(chk[0]).lower() == "ok" and not aborted:
                     backup_path.unlink(missing_ok=True)
     finally:
+        if con.in_transaction:
+            try:
+                con.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
         con.close()
-        if need_rollback and backup_path.is_file():
-            rolled_back = _restore_rollback(db_path, backup_path, state_path, log=log)
 
     after = _dir_size(db_path) + _dir_size(Path(str(db_path) + "-wal"))
     reclaimed = max(0, before - after)
