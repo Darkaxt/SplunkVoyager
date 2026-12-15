@@ -396,6 +396,24 @@ def start_application(open_browser=True):
             health.tracker.record_issue("report-refresher", f"Background report refresh error: {type(e).__name__}",
                                         severity="warn")
     threading.Thread(target=report_refresher, daemon=True, name="report-refresher").start()
+
+    def storage_compactor():
+        """Automatically convert legacy runs and compact bloated investigations only while the app is completely idle."""
+        from app.services import workbench as _wb
+        from voyager import keep_awake
+        delay = 180
+        while not RESTART.wait(delay):
+            delay = 900
+            try:
+                if not _wb.is_app_idle():
+                    continue
+                with keep_awake.track_task("storage-compactor"):
+                    _wb.compact_idle_tick(stop_event=RESTART, log=logger.info)
+            except Exception as e:
+                logger.error(f"Idle storage compaction failed: {e}")
+                health.tracker.record_issue("storage-compactor", f"Idle compaction error: {type(e).__name__}",
+                                            severity="warn")
+    threading.Thread(target=storage_compactor, daemon=True, name="storage-compactor").start()
     try:
         from voyager import updater
         from voyager import voyager_settings

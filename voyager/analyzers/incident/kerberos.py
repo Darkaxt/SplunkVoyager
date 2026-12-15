@@ -227,8 +227,20 @@ def _iter_sources(ed, out_eps):
         from voyager.analyzers.auth.store import events
         db = mapper_store.path(ed)
         if db.is_file():
-            for e in events(ed):
-                yield e.get("sourcetype", ""), e.get("t"), e.get("host", ""), e.get("raw", ""), ""
+            for seq, e in enumerate(events(ed)):
+                raw_ev = e.get("raw") or ""
+                if not raw_ev and str(e.get("event_id") or "") in EVENT_IDS:
+                    # Compacted routine 4624 event: reconstruct structured fields for exact counts & timelines.
+                    parts = [f"EventID={e['event_id']}"]
+                    for k, lbl in (("computer", "Computer"), ("target_account", "TargetUserName"),
+                                   ("subject_account", "SubjectUserName"), ("src_ip", "IpAddress"),
+                                   ("auth_package", "AuthenticationPackageName"), ("logon_type", "LogonType")):
+                        v = str(e.get(k) or "").strip()
+                        if v:
+                            parts.append(f'{lbl}="{v}"')
+                    parts.append(f"_t={e.get('t')}_seq={seq}")
+                    raw_ev = " ".join(parts)
+                yield e.get("sourcetype", ""), e.get("t"), e.get("host", ""), raw_ev, ""
             con = sqlite3.connect(f"file:{Path(db).as_posix()}?mode=ro", uri=True)
             try:
                 tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}

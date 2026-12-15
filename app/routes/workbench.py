@@ -537,6 +537,25 @@ def api_analyzer_start(slug, name):
         return _err(e)
 
 
+@workbench_bp.route("/api/inv/<slug>/storage")
+def api_storage(slug):
+    try:
+        return jsonify(wb.storage_info(slug))
+    except (ValueError, FileNotFoundError) as e:
+        return _err(e, 404)
+
+
+@workbench_bp.route("/api/inv/<slug>/compact", methods=["POST"])
+def api_compact(slug):
+    _json()
+    try:
+        return jsonify({"status": "started", "job": wb.start_compact(slug)})
+    except (ValueError, FileNotFoundError) as e:
+        return _err(e)
+    except RuntimeError as e:
+        return _err(e, 409)
+
+
 @workbench_bp.route("/api/inv/<slug>/jobs/<jid>/<action>", methods=["POST"])
 def api_job_action(slug, jid, action):
     body = _json()

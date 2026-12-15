@@ -74,6 +74,7 @@ CREATE TABLE IF NOT EXISTS kind_ex (run TEXT, tag TEXT, sig TEXT, hr INTEGER, ev
                                     PRIMARY KEY (run, tag, sig, hr)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS kind_fam (run TEXT, tag TEXT, sig TEXT, fam TEXT, role TEXT, action TEXT, fields TEXT,
                                      PRIMARY KEY (run, tag, sig)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS mapper_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 """
 # kind, kind_bin (Z2): the kinds of the key entities' events (voyager.kinds) per pull, in 60-second bins, with the
 # first event of each as its example; kind_ex: its first event of every active hour, so a window has its own example;
@@ -246,6 +247,7 @@ class RawSink(_Sink):
         self.kpat = _kinds.compile_keys(values)               # Z2: where the key entities sit in a kind
         self.nsampled = self.con.execute("SELECT count(*) FROM (SELECT DISTINCT tag, typ, low FROM ent_sample "
                                          "WHERE run = ?)", (self.run,)).fetchone()[0]
+        self._meta_stamped = False
 
     def on_begin(self, w):
         self.pt, self.ent, self.cand, self.co, self.co_cand, self.texts = {}, {}, {}, {}, {}, {}
@@ -402,11 +404,25 @@ class RawSink(_Sink):
                             (n, tmin, tmax, ev, run, tg, sig))
             con.executemany("INSERT INTO kind_bin VALUES (?,?,?,?,?) ON CONFLICT (run, tag, sig, b) "
                             "DO UPDATE SET n = n + excluded.n", [(run, tg, sig, b, x) for b, x in bins.items()])
+        from voyager import storage_compact as _sc
         for (tg, sig, hr), (t, h) in self.kex.items():
             old = con.execute("SELECT e.t FROM kind_ex x JOIN sample_ev e ON e.id = x.ev WHERE x.run = ? AND x.tag = ? "
                               "AND x.sig = ? AND x.hr = ?", (run, tg, sig, hr)).fetchone()
-            if old is None or t < old[0]:
+            if old is None:
+                raw_txt = self.texts[h][1] if h in self.texts else ""
+                if not _sc.is_relevant_raw(raw_txt):
+                    cnt = con.execute("SELECT count(*) FROM kind_ex WHERE run = ? AND tag = ? AND sig = ?",
+                                      (run, tg, sig)).fetchone()[0]
+                    if cnt >= _sc.LIVE_KIND_EX_PER_SIG:
+                        continue
                 con.execute("INSERT OR REPLACE INTO kind_ex VALUES (?,?,?,?,?)", (run, tg, sig, hr, self._ev(h)))
+            elif t < old[0]:
+                con.execute("INSERT OR REPLACE INTO kind_ex VALUES (?,?,?,?,?)", (run, tg, sig, hr, self._ev(h)))
+        if not self._meta_stamped:
+            from voyager import families
+            con.execute("INSERT OR REPLACE INTO mapper_meta (key, value) VALUES ('parser_versions', ?)",
+                        (json.dumps(families.versions(), sort_keys=True),))
+            self._meta_stamped = True
         self._each("commit", con, run)
         if self.nsampled > 2 * SAMPLE_ENTS:
             self._prune()

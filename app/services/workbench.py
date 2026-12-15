@@ -2238,3 +2238,92 @@ def _drop_report(d):
             (d / "entities" / f).unlink(missing_ok=True)
     from voyager.analyzers.incident import workspace
     workspace.clear(d / "entities")         # and no workspace of it
+
+
+_COMPACT_LOCK = threading.Lock()
+
+
+def _inv_busy(d):
+    """True while any job of investigation `d` is queued, waiting, or running."""
+    jd = Path(d) / "jobs"
+    if not jd.is_dir():
+        return False
+    for j in jd.iterdir():
+        if j.is_dir() and job_status(d, j.name, tail=0)["status"] in ("running", "waiting", "queued"):
+            return True
+    return False
+
+
+def is_app_idle():
+    """True when no investigation job and no source profiler/poster job is queued, waiting, or running."""
+    if INV_ROOT.is_dir():
+        for p in INV_ROOT.iterdir():
+            if p.is_dir() and (p / "investigation.json").is_file() and _inv_busy(p):
+                return False
+    for j in profiler_jobs(kind=None, limit=20):
+        if j.get("status") in ("running", "waiting", "queued"):
+            return False
+    return True
+
+
+def storage_info(slug):
+    """Read-only storage & compaction status for one investigation."""
+    from voyager import storage_compact
+    d = inv_dir(slug)
+    info = storage_compact.inspect_investigation(d)
+    info["busy"] = _inv_busy(d) or _COMPACT_LOCK.locked()
+    return info
+
+
+def start_compact(slug):
+    """Start a background job to convert legacy runs and compact mapper.db for one investigation."""
+    d = inv_dir(slug)
+    if _inv_busy(d) or _COMPACT_LOCK.locked():
+        raise RuntimeError("Wait until active jobs finish before compacting storage.")
+    jid = _new_job(d, "compact", "Compact storage & convert legacy runs",
+                   [{"name": "Compact storage", "argv": [PY, "-m", "voyager.storage_compact", "compact", str(d)]}],
+                   meta={"compact": True})
+    _spawn(d / "jobs" / jid)
+    return jid
+
+
+def compact_idle_tick(stop_event=None, log=None):
+    """Automatically compact bloated or legacy investigations when the app is completely idle.
+    Processes largest investigations first, yielding immediately if any job starts or restart is requested."""
+    from voyager import storage_compact
+    if not INV_ROOT.is_dir() or not is_app_idle():
+        return []
+    if not _COMPACT_LOCK.acquire(blocking=False):
+        return []
+    done = []
+    try:
+        candidates = []
+        for p in sorted(INV_ROOT.iterdir()):
+            if stop_event is not None and stop_event.is_set():
+                return done
+            if not (p.is_dir() and (p / "investigation.json").is_file()):
+                continue
+            try:
+                info = storage_compact.inspect_investigation(p)
+            except Exception:
+                continue
+            if info.get("needs_compaction"):
+                candidates.append((info.get("reclaimable_bytes_est") or 0, info.get("total_bytes") or 0, p))
+        candidates.sort(key=lambda x: (-x[0], -x[1], x[2].name))
+        for _rec, _tot, p in candidates:
+            if stop_event is not None and stop_event.is_set():
+                break
+            if not is_app_idle():
+                break
+            try:
+                res = storage_compact.compact_investigation(p, log=log)
+                done.append(res)
+                if log and res.get("reclaimed_bytes"):
+                    log(f"Idle storage compaction of {p.name}: reclaimed {res['reclaimed_bytes'] / 2**20:,.1f} MB "
+                        f"({res['bytes_before'] / 2**20:,.1f} MB -> {res['bytes_after'] / 2**20:,.1f} MB)")
+            except Exception as e:
+                if log:
+                    log(f"Idle storage compaction of {p.name} skipped: {e}")
+    finally:
+        _COMPACT_LOCK.release()
+    return done

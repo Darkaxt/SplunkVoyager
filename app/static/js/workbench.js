@@ -287,6 +287,45 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
       $('#inv-delete').disabled = false;
     };
 
+    const fmtBytes = b => {
+      const n = Number(b || 0);
+      if (n >= 1073741824) return `${(n / 1073741824).toFixed(2)} GB`;
+      if (n >= 1048576) return `${(n / 1048576).toFixed(1)} MB`;
+      if (n >= 1024) return `${(n / 1024).toFixed(0)} KB`;
+      return `${n} B`;
+    };
+    const loadStorage = async () => {
+      const box = $('#inv-storage'), btn = $('#inv-compact'), pnote = $('#inv-parsers-note');
+      if (!box) return;
+      try {
+        const s = await api(`${base}/storage`);
+        const rec = Number(s.reclaimable_bytes_est || 0);
+        box.textContent = s.needs_compaction && rec >= 1048576
+          ? ` · Storage: ${fmtBytes(s.total_bytes)} (~${fmtBytes(rec)} reclaimable)`
+          : ` · Storage: ${fmtBytes(s.total_bytes)}`;
+        if (btn) {
+          btn.hidden = !s.needs_compaction;
+          btn.disabled = !!s.busy;
+        }
+        if (pnote) {
+          pnote.hidden = !s.parsers_stale;
+          if (s.parsers_stale) {
+            pnote.textContent = "Parsers updated since this investigation's last pull — enable 'New range replaces the earlier search' and re-pull from Splunk if you want to apply the newer parsers.";
+          }
+        }
+      } catch (e) { /* storage inspection is optional */ }
+    };
+    if ($('#inv-compact')) {
+      $('#inv-compact').onclick = async () => {
+        const btn = $('#inv-compact');
+        btn.disabled = true;
+        try { await api(`${base}/compact`, {}); refresh(); setTimeout(loadStorage, 1500); }
+        catch (e) { notice(e.message); btn.disabled = false; }
+      };
+    }
+    loadStorage();
+    setInterval(loadStorage, 60000);
+
     // range editor
     $('#edit-range').onclick = e => { e.preventDefault(); $('#range-editor').style.display = ''; };
     $('#r-cancel').onclick = () => { $('#range-editor').style.display = 'none'; };
