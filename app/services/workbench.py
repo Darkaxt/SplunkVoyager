@@ -2277,6 +2277,9 @@ def storage_info(slug):
 
 def start_compact(slug):
     """Start a background job to convert legacy runs and compact mapper.db for one investigation."""
+    from voyager import voyager_settings
+    if not voyager_settings.load().get("auto_compact"):
+        raise RuntimeError("Storage compaction is switched off until it is fixed: it could lose stored evidence.")
     d = inv_dir(slug)
     if _inv_busy(d) or _COMPACT_LOCK.locked():
         raise RuntimeError("Wait until active jobs finish before compacting storage.")
