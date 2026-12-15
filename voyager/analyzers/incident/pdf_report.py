@@ -1155,8 +1155,23 @@ def _tier_badge_pdf(tier):
     return "b-low", "Verification Only"
 
 
-def _sec_executive(snap, scrub):
-    answers = snap.get("answers") or []
+def _filter_exec_answers(answers, creds=None):
+    """Hide empty/stale 'Credentials in clear' (0 clear credential(s) disclosed) cards when no credentials were disclosed."""
+    c_rows = list(creds or [])
+    has_clear = any(str(c.get("verdict") or "").lower() in ("in clear", "clear") for c in c_rows)
+    out = []
+    for a in (answers or ()):
+        if a.get("key") == "credentials_in_clear":
+            if not c_rows:
+                continue
+            if not has_clear and re.match(r"(?i)^0\s+clear\s+credential", str(a.get("headline") or "").strip()):
+                continue
+        out.append(a)
+    return out
+
+
+def _sec_executive(snap, scrub, creds=None):
+    answers = _filter_exec_answers(snap.get("answers") or [], creds=creds)
     actions = snap.get("actions") or []
     out = ['<section class="pdf-sec pdf-break" id="sec-exec"><h2>1. Executive Summary</h2>']
     if answers:
@@ -1515,6 +1530,8 @@ def _sec_credentials(creds, snap=None, mask_creds=False):
       4.2 API Keys, Session Tokens, JWTs & Private Keys
       4.3 Password Hashes, Redacted & Placeholders (verification ledger)"""
     rows = list(creds or [])
+    if not rows:
+        return "", (0, 0, 0)
     assess_by_ref = {
         c["ref"]: c for c in (((snap or {}).get("assessment") or {}).get("credentials") or [])
         if isinstance(c, dict) and c.get("ref")
@@ -2828,7 +2845,8 @@ def render_pdf_report(title, snap, creds=None, marked=None, slug="", report_vers
 
     graph_data = _build_pdf_graph_data(snap, scrub, positions=positions)
     sec_cover = _sec_cover(title, snap, marked_list, scrub)
-    sec_exec = _sec_executive(snap, scrub)
+    shown_answers = _filter_exec_answers(snap.get("answers") or [], creds=creds)
+    sec_exec = _sec_executive(snap, scrub, creds=creds)
     sec_forest, n_spikes = _sec_forest_to_trees(snap, marked_set, scrub, graph_data)
     sec_chain, n_sig, n_base = _sec_attack_chain(snap, marked_set, scrub, include_base=include_base)
     sec_creds, (n_pw, n_tok, n_oth) = _sec_credentials(creds, snap=snap, mask_creds=mask_creds)
@@ -2841,18 +2859,19 @@ def render_pdf_report(title, snap, creds=None, marked=None, slug="", report_vers
 
     toc = [
         ("1", "sec-exec", "Executive Summary",
-         "Attack Chain executive cards (How it started, Commands, Credentials, Logons, IDS) & priority response actions.",
-         f"{len(snap.get('answers') or [])} summary cards"),
+         "Attack Chain executive cards (How it started, Commands, Logons, IDS) & priority response actions.",
+         f"{len(shown_answers)} summary cards"),
         ("2", "sec-forest", "Forest to Trees: Topology, Timeline & Activity Spikes",
          "Entity & attack relationship diagram, multi-lane activity timeline, and focused spike mini-charts.",
          f"{n_spikes} spike(s) / peaks"),
         ("3", "sec-chain", "Attack Chain & Signal Episodes",
          "Chronological investigation storyline with linked detections, hosts, and baseline annotations.",
          f"{n_sig} signal" + (f" · {n_base} baseline" if n_base else "")),
-        ("4", "sec-creds", "Credentials found",
-         "Exposed secrets prioritized by type: clear-text passwords first, then API keys/tokens/JWTs, then hashes.",
-         f"{n_pw} password(s) · {n_tok} token(s)"),
     ]
+    if sec_creds:
+        toc.append((str(len(toc) + 1), "sec-creds", "Credentials found",
+                    "Exposed secrets prioritized by type: clear-text passwords first, then API keys/tokens/JWTs, then hashes.",
+                    f"{n_pw} password(s) · {n_tok} token(s)"))
     if sec_logons:
         toc.append((str(len(toc) + 1), "sec-logons", "Suspicious Logon & Compromised Account Activity",
                     "Consolidated per-account logon targets, cross-log actions checked, client programs, and hourly rates.",

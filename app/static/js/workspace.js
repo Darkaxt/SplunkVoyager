@@ -3698,6 +3698,7 @@
 
     const credCnt = (S.creds || []).length;
     const clearCredCnt = (S.creds || []).filter((c) => c.verdict === "in clear" || c.verdict === "clear").length;
+    const hasCreds = credCnt > 0;
     const entCnt = (snap.indicators || []).length + ((snap.logons || {}).rows || []).length;
     const evCnt = (snap.episodes || []).reduce((acc, e) => acc + Math.max(1, (e.events || []).length), 0);
 
@@ -3718,10 +3719,10 @@
     setTab("http", "HTTP & Network", httpCnt, httpCnt > 0, hasHttp);
     setTab("powershell", "PowerShell & Win", psCnt, psAlert, hasPs);
     setTab("kerberos", "Kerberos & Auth", kerbCnt, kerbAlert, hasKerb);
-    setTab("creds", "Credentials", credCnt, clearCredCnt > 0);
+    setTab("creds", "Credentials", credCnt, clearCredCnt > 0, hasCreds);
     setTab("entities", "Entities", entCnt, false);
     if ((!hasHttp && S.activeTab === "http") || (!hasPs && S.activeTab === "powershell") ||
-        (!hasKerb && S.activeTab === "kerberos")) {
+        (!hasKerb && S.activeTab === "kerberos") || (!hasCreds && S.activeTab === "creds")) {
       switchTab("timeline");
     }
   }
@@ -3751,6 +3752,20 @@
     });
   }
 
+  function hasVisibleCreds() {
+    return (S.creds || []).length > 0;
+  }
+
+  function hasClearCreds() {
+    return (S.creds || []).some((c) => c.verdict === "in clear" || c.verdict === "clear");
+  }
+
+  function shouldHideAnswerCard(a) {
+    if (!a || a.key !== "credentials_in_clear") return false;
+    if (!hasVisibleCreds()) return true;
+    return !hasClearCreds() && /^0\s+clear\s+credential/i.test(String(a.headline || "").trim());
+  }
+
   function renderAnswerCard(a, compact) {
     const card = el("div", { class: "dk-ans sev-" + (a.sev || "info") });
     if (!compact) card.appendChild(el("div", { class: "dk-ans-lbl", text: a.label }));
@@ -3775,7 +3790,9 @@
       card.appendChild(ul);
     }
     const allEps = [...(a.episodes || []), ...(a.extra_episodes || [])];
-    const hasQuickJump = a.key === "logons" || a.key === "credentials_in_clear" || a.key === "assessment";
+    const credsVisible = hasVisibleCreds();
+    const showCredJump = (a.key === "credentials_in_clear" || a.key === "assessment") && credsVisible;
+    const hasQuickJump = a.key === "logons" || showCredJump;
     if (allEps.length || hasQuickJump) {
       const epBar = el("div", { class: "ev-chips", style: { marginTop: "6px" } });
       if (a.key === "logons") {
@@ -3783,7 +3800,7 @@
           class: "ev-raw-btn", style: { marginTop: 0, color: "#67e8f9" }, text: "Inspect Account Activity & Logons →",
           onclick: (ev) => { ev.stopPropagation(); openAccountDrilldown(); },
         }));
-      } else if (a.key === "credentials_in_clear" || a.key === "assessment") {
+      } else if (showCredJump) {
         epBar.appendChild(el("button", {
           class: "ev-raw-btn", style: { marginTop: 0, color: "#e9d5ff" }, text: "Open Credentials Triage →",
           onclick: (ev) => { ev.stopPropagation(); switchTab("creds"); },
@@ -3885,17 +3902,28 @@
     }
     panel.appendChild(hdr);
 
-    const jumpCreds = (mode) => { S.credFilter.mode = mode; switchTab("creds"); };
+    const credsAvail = hasVisibleCreds();
+    const jumpCreds = (mode) => {
+      if (!credsAvail) return;
+      S.credFilter.mode = mode;
+      switchTab("creds");
+    };
+    const mkTile = (cls, color, val, label, mode) => {
+      if (credsAvail) {
+        return el("button", {
+          class: "assess-tile " + cls,
+          onclick: () => jumpCreds(mode),
+          title: "Filter Credentials tab to " + label,
+        }, el("b", { style: { color }, text: String(val || 0) }), el("span", { text: label }));
+      }
+      return el("div", { class: "assess-tile " + cls, style: { cursor: "default" } },
+        el("b", { style: { color }, text: String(val || 0) }),
+        el("span", { text: label }));
+    };
     const strip = el("div", { class: "assess-strip" },
-      el("button", { class: "assess-tile t-comp", onclick: () => jumpCreds("compromise"), title: "Filter Credentials tab to Likely Compromise" },
-        el("b", { style: { color: "#fca5a5" }, text: String(sm.compromise_count || 0) }),
-        el("span", { text: "Likely Compromise" })),
-      el("button", { class: "assess-tile t-risk", onclick: () => jumpCreds("at_risk"), title: "Filter Credentials tab to At Risk — Verify" },
-        el("b", { style: { color: "#fdba74" }, text: String(sm.at_risk_count || 0) }),
-        el("span", { text: "At Risk — Verify" })),
-      el("button", { class: "assess-tile t-leak", onclick: () => jumpCreds("log_leak"), title: "Filter Credentials tab to Passive Log Hygiene Leaks" },
-        el("b", { style: { color: "#7dd3fc" }, text: String(sm.log_leak_count || 0) }),
-        el("span", { text: "Log Leaks (Hygiene Only)" })));
+      mkTile("t-comp", "#fca5a5", sm.compromise_count, "Likely Compromise", "compromise"),
+      mkTile("t-risk", "#fdba74", sm.at_risk_count, "At Risk — Verify", "at_risk"),
+      mkTile("t-leak", "#7dd3fc", sm.log_leak_count, "Log Leaks (Hygiene Only)", "log_leak"));
     panel.appendChild(strip);
 
     if (br.length) {
@@ -3990,7 +4018,7 @@
 
   function renderAttackChain(host) {
     const snap = S.snap;
-    const answers = snap.answers || [];
+    const answers = (snap.answers || []).filter((a) => !shouldHideAnswerCard(a));
     if (answers.length) {
       const g = el("div", { class: "dk-grid-ans" });
       for (const a of answers) g.appendChild(renderAnswerCard(a, false));
@@ -4024,7 +4052,7 @@
             el("span", { class: "mono", text: utc(ep.t, true) + (ep.t1 && ep.t1 !== ep.t ? " → " + utc(ep.t1, true) : "") }),
             ep.hosts && ep.hosts.length ? el("span", { text: "Hosts: " + ep.hosts.join(", ") }) : null,
             ep.link ? el("span", { text: "Linked to " + ep.link.to + " via " + (ep.link.via ? ep.link.via.value : "") }) : null,
-            ep.creds && ep.creds.length ? el("button", {
+            ep.creds && ep.creds.length && hasVisibleCreds() ? el("button", {
               class: "badge b-cred", style: { cursor: "pointer" },
               text: "Creds (" + ep.creds.length + ") →",
               title: "Open Credentials tab (" + ep.creds.join(", ") + ")",

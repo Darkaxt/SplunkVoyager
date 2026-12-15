@@ -849,6 +849,17 @@ def how_it_started(ep):
     return text + "."
 
 
+_CRED_DISCLOSURE_RULES = frozenset({"leak.secret", "leak.key", "leak.token", "leak.kerb_hash", "net.creds"})
+
+
+def is_cred_disclosure_step(step):
+    """True only when a step actually disclosed credential material (not Kerberos/AD ticket or cred-access alerts)."""
+    if cred_kinds([step]):
+        return True
+    rule = (step.get("f") or {}).get("rule") or ""
+    return rule in _CRED_DISCLOSURE_RULES
+
+
 def summary(res, model):
     """(label, text) answers, top down: how it started, what ran, what was exposed, the logons, what left, what the
     IDS saw, what was not seen. Only what the detections answer (generic: an investigation that is not about a
@@ -864,8 +875,10 @@ def summary(res, model):
     ids = [x for x in steps if x["f"]["rule"] == "ids.alert"]          # their own line, whatever their phase
     found = [x for x in steps if x not in ids]
     cmds = [x for x in found if x["phase"] in ("execution", "persistence")]
-    # a credential step, or any other step whose evidence shows one (a password given to a command)
-    creds = [x for x in found if x["phase"] == "credentials" or cred_kinds([x])]
+    # Only steps that actually disclosed credential material (not Kerberos/AD credential-access alerts)
+    creds = [x for x in found if is_cred_disclosure_step(x)]
+    if "creds" in model and not any(r.get("verdict") == "in clear" for r in (model.get("creds") or [])):
+        creds = []
     exfil = [x for x in found if x["phase"] == "exfil"]
     if cmds:
         t0, t1 = _span(cmds)
@@ -1683,7 +1696,7 @@ def export_page(title, body, marked, snap=None, creds=None):
             <button data-tab="http" role="tab" hidden>HTTP &amp; Network</button>
             <button data-tab="powershell" role="tab" hidden>PowerShell &amp; Win</button>
             <button data-tab="kerberos" role="tab" hidden>Kerberos &amp; Auth</button>
-            <button data-tab="creds" role="tab">Credentials</button>
+            <button data-tab="creds" role="tab" hidden>Credentials</button>
             <button data-tab="entities" role="tab">Entities</button>
           </div>
           <div class="ws-dock-meta">

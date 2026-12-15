@@ -1471,11 +1471,58 @@ class RouteTest(unittest.TestCase):
         self.assertIn(".ws [hidden] { display: none !important; }", css)
         self.assertIn(".ws-dock-tabs button[hidden] { display: none; }", css)
         self.assertIn('b.style.display = visible ? "" : "none";', js)
-        for tab in ("http", "powershell", "kerberos"):
+        for tab in ("http", "powershell", "kerberos", "creds"):
             self.assertIn(f'data-tab="{tab}" role="tab" hidden', tpl)
         html_out = inc_mod.export_page("Tab Test", "", marked=[], snap={"title": "Tab Test", "keys": [], "period": [0, 0]})
-        for tab in ("http", "powershell", "kerberos"):
+        for tab in ("http", "powershell", "kerberos", "creds"):
             self.assertIn(f'data-tab="{tab}" role="tab" hidden', html_out)
+
+    def test_zero_credentials_hides_tab_exec_entry_jump_button_and_pdf_section(self):
+        """Release 18.63: when 0 credentials are disclosed (e.g. Kerberos RC4/AS-REP alerts without
+        clear-text leaks), hide the Credentials tab, omit 'Credentials in clear' from Executive Summary,
+        suppress the jump-to-Credentials button, and omit the empty Credentials PDF section & TOC entry."""
+        from voyager.analyzers import incident as inc_mod
+        from voyager.analyzers.incident import pdf_report, workspace as ws_mod
+
+        # 1. Kerberos win.rc4 step has phase=='credentials' but model['creds']==[] -> no 'Credentials in clear'
+        step = {
+            "n": 1, "phase": "credentials", "hosts": ["dc01.example"], "sigs": {}, "patterns": [],
+            "f": {"title": "RC4 service tickets", "rule": "win.rc4", "t0": 1700000100.0, "t1": 1700000200.0,
+                  "source": "win · security"},
+        }
+        model = {
+            "steps": [step], "context": [], "creds": [], "entry": None, "sign": None,
+            "episodes": {"start": None, "all": [], "chain": [], "threads": []},
+        }
+        summ = dict(inc_mod.summary({}, model))
+        self.assertNotIn("Credentials in clear", summ)
+        ans = ws_mod._structured_answers({}, model, {"start": None, "all": []})
+        self.assertFalse(any(a.get("key") == "credentials_in_clear" for a in ans))
+
+        # 2. PDF report hides stale '0 clear credential(s) disclosed' card & omits Credentials section + TOC
+        stale_snap = {
+            "title": "Zero Creds Case", "keys": ["alice"], "period": [1700000100.0, 1700000200.0],
+            "written": 1700000200.0, "kpis": {"episodes_signal": 1, "high_sev_count": 1, "clear_creds_count": 0},
+            "answers": [
+                {"key": "how_it_started", "label": "How it started", "sev": "info", "headline": "Started on dc01.example"},
+                {"key": "credentials_in_clear", "label": "Credentials in clear", "sev": "high",
+                 "headline": "0 clear credential(s) disclosed", "metrics": ["0 in clear"], "bullets": []},
+            ],
+            "series": {}, "episodes": [], "relations": [], "entities": [], "logons": {},
+            "http_analysis": {}, "indicators": [], "actions": [], "scope": [],
+        }
+        page = pdf_report.render_pdf_report("Zero Creds Case", stale_snap, creds=[], marked=[])
+        self.assertNotIn("0 clear credential(s) disclosed", page)
+        self.assertNotIn('id="sec-creds"', page)
+        self.assertNotIn('href="#sec-creds"', page)
+        self.assertNotIn("<h2>Credentials found</h2>", page)
+        self.assertIn("1 summary cards", page)
+
+        # 3. Workspace JS hides creds tab, stale 0-cred answer card, and Open Credentials Triage jump button
+        js = (ROOT / "app" / "static" / "js" / "workspace.js").read_text(encoding="utf-8")
+        self.assertIn('setTab("creds", "Credentials", credCnt, clearCredCnt > 0, hasCreds);', js)
+        self.assertIn("function shouldHideAnswerCard(a)", js)
+        self.assertIn('const showCredJump = (a.key === "credentials_in_clear" || a.key === "assessment") && credsVisible;', js)
 
     def test_module_timestamps_and_windows_rendered_in_pdf_and_workspace_js(self):
         """Release 18.62: Kerberos, PowerShell/Win, HTTP/Network, Credentials, and Logon account cards

@@ -421,9 +421,15 @@ def build_pure_python_pdf(title: str, snap: dict, creds=None, marked=None,
         doc.paragraph(scrub(snap["how_it_started"]))
 
     # Section 1: Executive Summary & Compromise Triage
+    c_rows = list(creds or [])
+    has_clear_creds = any(str(c.get("verdict") or "").lower() in ("in clear", "clear") for c in c_rows)
     doc.new_page()
     doc.heading("1. Executive Summary & Compromise Triage", kicker="Section 1")
     for ans in (snap.get("answers") or []):
+        if ans.get("key") == "credentials_in_clear" and (
+            not c_rows or (not has_clear_creds and re.match(r"(?i)^0\s+clear\s+credential", str(ans.get("headline") or "").strip()))
+        ):
+            continue
         doc.bullet(scrub(ans.get("title") or ans.get("key") or "Summary"), scrub(ans.get("headline") or ""))
 
     assess = snap.get("assessment") or {}
@@ -470,10 +476,11 @@ def build_pure_python_pdf(title: str, snap: dict, creds=None, marked=None,
         doc.paragraph("No signal episodes recorded.")
 
     # Section 3: Credentials Found (ONLY section allowed to display clear values!)
-    doc.new_page()
-    doc.heading("3. Credentials found", kicker="Section 3")
-    c_rows = list(creds or [])
+    sec_num = 3
     if c_rows:
+        doc.new_page()
+        doc.heading(f"{sec_num}. Credentials found", kicker=f"Section {sec_num}")
+        sec_num += 1
         trows = []
         for c in c_rows:
             is_clear = c.get("verdict") == "in clear"
@@ -491,14 +498,12 @@ def build_pure_python_pdf(title: str, snap: dict, creds=None, marked=None,
             ])
         doc.table(["Ref", "Type / Quality", "Assessment", "Account", "Value", "Hosts"],
                   trows, [0.6, 1.4, 1.4, 1.3, 2.1, 1.2])
-    else:
-        doc.paragraph("No credentials extracted in this investigation.")
 
-    # Section 4: Logons & Scope
+    # Next Section: Logons & Scope
     profs = ((snap.get("logons") or {}).get("accounts") or [])
     if profs:
         doc.new_page()
-        doc.heading("4. Suspicious Logon & Account Activity", kicker="Section 4")
+        doc.heading(f"{sec_num}. Suspicious Logon & Account Activity", kicker=f"Section {sec_num}")
         doc.table(
             ["Account", "OK", "Failed", "Locked", "Reasons"],
             [[scrub(p.get("account") or "-"), str(p.get("ok") or 0), str(p.get("bad") or 0),

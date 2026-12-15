@@ -1115,7 +1115,9 @@ def _structured_answers(res, model, ep, account_profiles=None, cmd_ids_links=Non
     ids = [x for x in steps if x["f"]["rule"] == "ids.alert"]
     found = [x for x in steps if x not in ids]
     cmds = [x for x in found if x["phase"] in ("execution", "persistence")]
-    creds = [x for x in found if x["phase"] == "credentials" or inc.cred_kinds([x])]
+    creds = [x for x in found if inc.is_cred_disclosure_step(x)]
+    if "creds" in model and not any(r.get("verdict") == cr.CLEAR for r in (model.get("creds") or [])):
+        creds = []
     exfil = [x for x in found if x["phase"] == "exfil"]
 
     ep_map = {
@@ -1216,6 +1218,8 @@ def _structured_answers(res, model, ep, account_profiles=None, cmd_ids_links=Non
         if label == "Credentials in clear" and creds:
             rows = model.get("creds") or []
             clear_rows = [r for r in rows if r["verdict"] == cr.CLEAR]
+            if "creds" in model and not clear_rows:
+                return None
             non_clear = {}
             for r in rows:
                 if r["verdict"] != cr.CLEAR:
@@ -1416,6 +1420,8 @@ def _structured_answers(res, model, ep, account_profiles=None, cmd_ids_links=Non
         })
     for label, text in inc.summary(res, model):
         card = build_card(label, text)
+        if card is None:
+            continue
         out.append({
             "key": label.lower().replace(" ", "_"),
             "label": label,

@@ -418,7 +418,7 @@ class SelfUpdatingReportTest(unittest.TestCase):
         src = (ROOT / "app" / "routes" / "workbench.py").read_text(encoding="utf-8")
         a = src.find("def investigation_page")
         page = src[a:src.find("\ndef ", a + 1)]
-        self.assertIn("refresh_report(slug)", page)
+        self.assertIn("refresh_report_async(slug)", page)
 
     def test_background_refresh_stale_reports_updates_older_only_and_is_local_only(self):
         from voyager.analyzers import incident
