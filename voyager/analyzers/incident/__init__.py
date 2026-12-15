@@ -87,7 +87,7 @@ _UNVERIFIED_BURST_RULES = frozenset({
 })
 # the report's format: raised when a release changes what the report says, so opening an investigation writes its
 # report again once (L6); not the app version, so an unrelated update rewrites nothing
-REPORT_VERSION = 52                       # Release 18.80: Per-window export outcomes, strict entity attribution, and positive follow-on entry verification
+REPORT_VERSION = 53                       # Release 18.81: Direct entity match and start-episode follow-on checks in entry_assessment
 SEV_ORDER = {"high": 0, "medium": 1, "low": 2}
 
 _KEY = re.compile(r"(-----BEGIN [A-Z ]*PRIVATE KEY-{0,5})(.*?)(-----END [A-Z ]*PRIVATE KEY-----|$)", re.S)
@@ -861,12 +861,82 @@ _NEGATIVE_OUTCOMES = frozenset({"fail", "failure", "failed", "denied", "blocked"
 _FAILED_AUTH_RULES = frozenset({"auth.failed", "auth.fail", "auth.lockout", "auth.bruteforce", "auth.spray"})
 
 
-def _is_positive_follow_on(step, mech_src):
-    """Return True iff `step` represents a positive follow-on outcome (successful logon, process/command
-    execution, persistence/exfil/C2, or explicit positive access outcome) tied to an independent source
-    or explicit outcome field—never a second failed attempt, probing, or bare drift."""
+def _step_time(step):
     f = (step or {}).get("f") or {}
-    if not f:
+    t = f.get("t0")
+    if t is None:
+        t = f.get("t1")
+    return t
+
+
+def _step_entities(step):
+    """Extract normalized concrete entity sets directly from a single step (never transitively via a group):
+    accounts, hosts (hosts/sites/domains), ips, and sessions (session/LogonId)."""
+    accounts, hosts, ips, sessions = set(), set(), set(), set()
+    if not isinstance(step, dict):
+        return {"accounts": accounts, "hosts": hosts, "ips": ips, "sessions": sessions}
+
+    def _add(bucket, val):
+        if not val:
+            return
+        if isinstance(val, (list, tuple, set)):
+            for x in val:
+                _add(bucket, x)
+            return
+        s = str(val).strip().lower()
+        if s:
+            bucket.add(s)
+
+    def _add_pair(typ, val):
+        tl = str(typ or "").strip().lower()
+        if tl in ("account", "user"):
+            _add(accounts, val)
+        elif tl in ("host", "domain", "site"):
+            _add(hosts, val)
+        elif tl == "ip":
+            _add(ips, val)
+        elif tl in ("session", "logon_id", "logonid"):
+            _add(sessions, val)
+
+    ents = step.get("ents")
+    if isinstance(ents, dict):
+        for k in ents:
+            if isinstance(k, (tuple, list)) and len(k) >= 2:
+                _add_pair(k[0], k[1])
+    elif isinstance(ents, (list, tuple, set)):
+        for item in ents:
+            if isinstance(item, (tuple, list)) and len(item) >= 2:
+                _add_pair(item[0], item[1])
+            elif isinstance(item, dict):
+                _add_pair(item.get("typ") or item.get("type"), item.get("value"))
+
+    _add(hosts, step.get("hosts"))
+    f = step.get("f") or {}
+    if isinstance(f, dict):
+        _add(accounts, f.get("accounts"))
+        _add(accounts, f.get("account"))
+        _add(accounts, f.get("user"))
+        _add(hosts, f.get("hosts"))
+        _add(hosts, f.get("host"))
+        _add(hosts, f.get("sites"))
+        _add(hosts, f.get("site"))
+        _add(ips, f.get("addresses"))
+        _add(ips, f.get("ips"))
+        _add(ips, f.get("source_ips"))
+        _add(ips, f.get("src_ip"))
+        _add(ips, f.get("ip"))
+        for sk in ("sessions", "session_id", "logon_ids", "logon_id", "subject_logon_id", "target_logon_id"):
+            _add(sessions, f.get(sk))
+    return {"accounts": accounts, "hosts": hosts, "ips": ips, "sessions": sessions}
+
+
+def _is_positive_follow_on(step, mech_src, mech_ents):
+    """Return True iff `step` represents a positive follow-on outcome (successful logon, process/command
+    execution, persistence/exfil/C2, or explicit positive access outcome) that shares a concrete entity
+    DIRECTLY with the mechanism (never transitive group membership alone) and is tied to an independent
+    source or explicit outcome field."""
+    f = (step or {}).get("f") or {}
+    if not f or not mech_ents:
         return False
     rule = str(f.get("rule") or "").strip().lower()
     if rule in _UNVERIFIED_BURST_RULES or rule in _FAILED_AUTH_RULES:
@@ -877,6 +947,12 @@ def _is_positive_follow_on(step, mech_src):
     ph = step.get("phase") or phase_of(f)
     if ph in ("guessing", "probing", "follow"):
         return False
+    st_ents = _step_entities(step)
+    same_account = bool(mech_ents["accounts"] & st_ents["accounts"])
+    same_host = bool(mech_ents["hosts"] & st_ents["hosts"])
+    same_session = bool(mech_ents["sessions"] & st_ents["sessions"])
+    same_ip = bool(mech_ents["ips"] & st_ents["ips"])
+
     st_src = str(f.get("source") or "")
     independent = bool(st_src and mech_src and st_src != mech_src)
     cat = str(f.get("cat") or "").strip().lower()
@@ -890,53 +966,73 @@ def _is_positive_follow_on(step, mech_src):
             ok_n > 0 or bool(f.get("after_lock")) or outcome == "success"
             or "4624" in rule or "4624" in title_l or "succeeded" in title_l or "successful logon" in title_l
         )
-        return positive_logon and (independent or outcome == "success" or ok_n > 0)
+        return positive_logon and same_account and (independent or outcome == "success" or ok_n > 0)
     if ph in ("execution", "persistence", "exfil", "c2"):
-        return independent or outcome == "success" or ph == "execution"
-    if outcome == "success":
-        return True
+        return (same_account or same_host or same_session) and (independent or outcome == "success" or ph == "execution")
     try:
         st_code = int(f.get("status") or 0)
-        if 200 <= st_code < 300 and independent:
+        if 200 <= st_code < 300 and independent and (same_host or same_ip):
             return True
     except (TypeError, ValueError):
         pass
+    if outcome == "success" and (same_account or same_host or same_session or same_ip):
+        return True
     return False
 
 
 def entry_assessment(ep):
-    """Separate first observation, suspected entry mechanism, and independent positive follow-on proof.
-    Probing, persistence, unverified bursts, failed attempts, bare cross-source drift, and equal-timestamp
-    events never verify probable entry."""
+    """Separate first observation, suspected entry mechanism, and direct positive follow-on proof.
+    Probing, persistence, unverified bursts, failed attempts, bare cross-source drift, transitive-only
+    group neighbors, and equal-timestamp events never verify probable entry."""
     groups = [g for g in ((ep or {}).get("groups") or ()) if g]
     s = (ep or {}).get("start") or (groups[0][0] if groups else None)
     if s is None:
-        return {"start": None, "after": [], "mechanism": None, "verified": False, "open_rules": set()}
+        return {"start": None, "after": [], "inside_after": [], "mechanism": None, "verified": False,
+                "open_rules": set()}
     scen = groups[0] if groups else [s]
     open_steps = ([s["obj"]] if s.get("kind") == "detection" and s.get("obj") else []) + list(s.get("inside") or ())
+    open_steps.sort(key=lambda st: (_step_time(st) is None, _step_time(st) or 0))
     open_rules = {str((x.get("f") or {}).get("rule") or "") for x in open_steps}
     mechanism = next((x for x in open_steps
                       if x.get("f") and phase_of(x["f"]) in ENTRY
                       and str(x["f"].get("rule") or "") not in _UNVERIFIED_BURST_RULES),
                      None)
     mech_f = (mechanism or {}).get("f") or {}
-    mech_t = mech_f.get("t0") if mech_f.get("t0") is not None else s.get("t")
+    mech_t = _step_time(mechanism) if mechanism is not None else None
+    if mech_t is None:
+        mech_t = s.get("t")
     mech_src = str(mech_f.get("source") or s.get("source") or "")
+    mech_ents = _step_entities(mechanism) if mechanism is not None else None
     after = [e for e in scen if e is not s and e.get("t") is not None and mech_t is not None and e["t"] > mech_t]
-    # Positive compatible outcome strictly after the mechanism (never bare drift, failed attempt, or equal t).
-    verified = False
-    if mechanism is not None:
+    inside_after = []
+    # Positive compatible outcome sharing a concrete entity directly with the mechanism, strictly later:
+    # check both later steps inside the start episode itself and later episodes in the scenario.
+    if mechanism is not None and mech_t is not None:
+        for st in open_steps:
+            if st is mechanism:
+                continue
+            st_t = _step_time(st)
+            if st_t is not None and st_t > mech_t and _is_positive_follow_on(st, mech_src, mech_ents):
+                inside_after.append(st)
+    verified = bool(inside_after)
+    if mechanism is not None and mech_t is not None and not verified:
         for e in after:
             e_steps = ([e["obj"]] if e.get("kind") == "detection" and e.get("obj") else []) + list(e.get("inside") or ())
-            if any(_is_positive_follow_on(st, mech_src) for st in e_steps):
-                verified = True
+            for st in e_steps:
+                st_t = _step_time(st)
+                eff_t = st_t if st_t is not None else e.get("t")
+                if eff_t is not None and eff_t > mech_t and _is_positive_follow_on(st, mech_src, mech_ents):
+                    verified = True
+                    break
+            if verified:
                 break
-    return {"start": s, "after": after, "mechanism": mechanism, "verified": verified, "open_rules": open_rules}
+    return {"start": s, "after": after, "inside_after": inside_after, "mechanism": mechanism,
+            "verified": verified, "open_rules": open_rules}
 
 
 def how_it_started(ep):
     """The start of the scenario (its first linked episode), separating first observation, suspected mechanism,
-    and whether success is shown by independent follow-on evidence."""
+    and whether success is shown by direct positive follow-on evidence."""
     info = entry_assessment(ep)
     s = info["start"]
     if s is None:
@@ -955,7 +1051,12 @@ def how_it_started(ep):
         return text + "."
     text = f"the scenario begins with {_ep_short(s)}"
     if entry is not None and info["verified"]:
-        follow = f"the probable entry point: {_plural(len(after), 'later episode')} of the scenario follow it"
+        if after:
+            follow = f"the probable entry point: {_plural(len(after), 'later episode')} of the scenario follow it"
+        else:
+            n_in = len(info.get("inside_after") or ())
+            follow = (f"the probable entry point: {_plural(n_in, 'later follow-on detection')} inside the same "
+                      f"window {'follows' if n_in == 1 else 'follow'} it")
         if entry is s["obj"]:
             text += ", " + follow
         else:                                       # a change whose window holds the attack detection

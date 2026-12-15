@@ -110,12 +110,12 @@ class EpisodeAttributionTests(unittest.TestCase):
 
 class HonestInitialAccessTests(unittest.TestCase):
     def _build_two_step_ep(self, first_rule, first_phase, first_title, second_rule="timeline.new",
-                           second_phase="follow", second_src="app · audit"):
+                           second_phase="follow", second_src="app · audit", second_host="app01.example"):
         from voyager.analyzers.incident import episodes
         f1 = _finding("f1", first_rule, "win · sec", 1000, 1060, sev="high", title=first_title)
         s1 = _step(f1, first_phase, ents=[("ip", "198.51.100.42")], hosts=["dc01.example"], hits={1})
         f2 = _finding("f2", second_rule, second_src, 1200, 1260, sev="high", title="Follow-up activity")
-        s2 = _step(f2, second_phase, ents=[("ip", "198.51.100.42")], hosts=["app01.example"], hits={2})
+        s2 = _step(f2, second_phase, ents=[("ip", "198.51.100.42")], hosts=[second_host], hits={2})
         res = {"period": [0, 10000], "windows": {}, "kinds": {}}
         model = {"keys": ["alice"], "steps": [s1, s2], "context": [], "wide": []}
         return res, model, episodes.build(res, model, {"alice"})
@@ -161,10 +161,11 @@ class HonestInitialAccessTests(unittest.TestCase):
         )
         self.assertNotIn("probable entry", incident.how_it_started(ep_pre).lower())
 
-        # 5. Genuine entry mechanism (SQL injection) WITH independent follow-on execution -> probable entry
+        # 5. Genuine entry mechanism (SQL injection) WITH independent follow-on execution on same host -> probable entry
         _, _, ep_ok = self._build_two_step_ep(
             "web.sqli", "access", "SQL injection",
             second_rule="web.cmd", second_phase="execution", second_src="os · shell",
+            second_host="dc01.example",
         )
         self.assertIn("the probable entry point", incident.how_it_started(ep_ok))
 
@@ -730,6 +731,137 @@ class StreamingCoverageAndHonestReportingTests(unittest.TestCase):
                 mock.patch.object(wb, "_spawn") as m_spawn:
             jid = wb.refresh_report("stored-case")
         self.assertTrue(jid, "refresh_report must queue regeneration for stored v51 case")
+        m_spawn.assert_called_once()
+        jmeta = json.loads((inv / "jobs" / jid / "job.json").read_text(encoding="utf-8")).get("meta") or {}
+        self.assertEqual(jmeta.get("report"), incident.REPORT_VERSION)
+
+    def test_entry_verification_requires_direct_entity_match_and_start_episode_follow_on(self):
+        """(18.81) Entry verification requires a direct concrete entity match with the mechanism (never
+        transitive union-find group membership alone), inspects strictly later steps inside the start
+        episode itself, and bumps REPORT_VERSION to 53 so stored v52 reports regenerate."""
+        from voyager.analyzers import incident
+        from voyager.analyzers.incident import episodes
+        from app.services import workbench as wb
+
+        def _build(steps, context=(), win_ents=None):
+            win_ents = win_ents or {}
+            res = {"period": [0, 10000],
+                   "windows": {cid: {"values": vals, "drivers": [], "others": 0, "new": 0}
+                               for cid, vals in win_ents.items()},
+                   "kinds": {}}
+            return episodes.build(res, {"keys": ["seedval"], "steps": steps, "context": list(context), "wide": []},
+                                  {"seedval"})
+
+        # (a) Transitive chain in one group:
+        # E1 (mechanism on acct_a / host1.example) -> E2 (shares host1.example + IP 198.51.100.41)
+        # -> E3 (shares IP 198.51.100.41 only; execution on host9.example by acct_b).
+        # E3 shares NO concrete entity with E1 -> MUST stay suspected!
+        e1_mech = _step(_finding("t1", "web.sqli", "web · access", 1000, 1000, sev="high", title="SQL injection",
+                                 accounts=["acct_a"]),
+                        "access", ents=[("account", "acct_a"), ("host", "host1.example")],
+                        hosts=["host1.example"], hits={1})
+        e2_bridge = _step(_finding("t2", "ids.alert", "net · ids", 1100, 1100, sev="medium", title="IDS alert"),
+                          "network", ents=[("host", "host1.example"), ("ip", "198.51.100.41")],
+                          hosts=["host1.example"], hits={2})
+        e3_trans_exec = _step(_finding("t3", "web.cmd", "os · shell", 1200, 1200, sev="high", title="Shell execution",
+                                       accounts=["acct_b"]),
+                              "execution", ents=[("account", "acct_b"), ("ip", "198.51.100.41"),
+                                                 ("host", "host9.example")],
+                              hosts=["host9.example"], hits={3})
+        ep_trans = _build([e1_mech, e2_bridge, e3_trans_exec])
+        # Verify E1, E2, E3 are indeed in the same transitive group!
+        self.assertEqual(len(ep_trans["groups"][0]), 3, "test precondition: E1-E2-E3 must form one transitive group")
+        self.assertFalse(incident.entry_assessment(ep_trans)["verified"],
+                         "transitive execution on another host by another account must NOT verify entry!")
+        self.assertIn("suspected", incident.how_it_started(ep_trans).lower())
+        self.assertNotIn("probable entry", incident.how_it_started(ep_trans).lower())
+
+        # (b) Later successful logon of a DIFFERENT account in the same group (linked via shared host) -> suspected!
+        b1_mech = _step(_finding("b1", "web.sqli", "web · access", 1000, 1000, sev="high", title="SQL injection",
+                                 accounts=["acct_a"]),
+                        "access", ents=[("account", "acct_a"), ("host", "host1.example")],
+                        hosts=["host1.example"], hits={1})
+        b2_other_acct = _step(_finding("b2", "auth.valid", "win · sec", 1200, 1200, sev="medium",
+                                       title="Successful logon", cat="logon", ok=1, bad=0,
+                                       outcome="success", accounts=["acct_b"]),
+                              "valid", ents=[("account", "acct_b"), ("host", "host1.example")],
+                              hosts=["host1.example"], hits={2})
+        ep_diff_acct = _build([b1_mech, b2_other_acct])
+        self.assertEqual(len(ep_diff_acct["groups"][0]), 2, "test precondition: both episodes in same group")
+        self.assertFalse(incident.entry_assessment(ep_diff_acct)["verified"],
+                         "successful logon of a different account must NOT verify entry!")
+        self.assertIn("suspected", incident.how_it_started(ep_diff_acct).lower())
+        self.assertNotIn("probable entry", incident.how_it_started(ep_diff_acct).lower())
+
+        # (c) Later successful logon of the SAME account -> verified!
+        c1_mech = _step(_finding("c1", "web.sqli", "web · access", 1000, 1000, sev="high", title="SQL injection",
+                                 accounts=["acct_a"]),
+                        "access", ents=[("account", "acct_a")], hosts=["host1.example"], hits={1})
+        c2_same_acct = _step(_finding("c2", "auth.valid", "win · sec", 1200, 1200, sev="medium",
+                                      title="Successful logon", cat="logon", ok=1, bad=0,
+                                      outcome="success", accounts=["acct_a"]),
+                             "valid", ents=[("account", "acct_a")], hosts=["srv01.example"], hits={2})
+        ep_same_acct = _build([c1_mech, c2_same_acct])
+        self.assertTrue(incident.entry_assessment(ep_same_acct)["verified"])
+        self.assertIn("probable entry", incident.how_it_started(ep_same_acct).lower())
+
+        # (d) Later execution by the same account on the mechanism's host -> verified!
+        d1_mech = _step(_finding("d1", "web.sqli", "web · access", 1000, 1000, sev="high", title="SQL injection",
+                                 accounts=["acct_a"]),
+                        "access", ents=[("account", "acct_a"), ("host", "host1.example")],
+                        hosts=["host1.example"], hits={1})
+        d2_same_exec = _step(_finding("d2", "web.cmd", "os · shell", 1200, 1200, sev="high", title="Shell execution",
+                                      accounts=["acct_a"]),
+                             "execution", ents=[("account", "acct_a"), ("host", "host1.example")],
+                             hosts=["host1.example"], hits={2})
+        ep_same_exec = _build([d1_mech, d2_same_exec])
+        self.assertTrue(incident.entry_assessment(ep_same_exec)["verified"])
+        self.assertIn("probable entry", incident.how_it_started(ep_same_exec).lower())
+
+        # (e) Same-account success INSIDE the start episode strictly after the mechanism -> verified!
+        w_start = _change("w_start", "win · sec", 900, 2000, "seedval")
+        e_in_mech = _step(_finding("e_in1", "auth.external_ip", "win · sec", 1000, 1000, sev="high",
+                                   title="External access attempt", accounts=["acct_a"]),
+                          "access", ents=[("account", "acct_a")], hosts=["dc01.example"], hits={1})
+        e_in_ok = _step(_finding("e_in2", "auth.valid", "win · sec", 1300, 1300, sev="medium",
+                                 title="Successful logon", cat="logon", ok=1, bad=0,
+                                 outcome="success", accounts=["acct_a"]),
+                        "valid", ents=[("account", "acct_a")], hosts=["dc01.example"], hits={2})
+        e_later = _step(_finding("e_later", "ids.alert", "net · ids", 1500, 1500, sev="low", title="Notice"),
+                        "network", ents=[("account", "acct_a")], hosts=["dc01.example"], hits={3})
+        ep_inside = _build(
+            [e_in_mech, e_in_ok, e_later],
+            context=[w_start],
+            win_ents={"w_start": [{"typ": "account", "value": "acct_a", "new": True, "driver": True}]},
+        )
+        # Precondition: both mechanism and same-account success folded into start episode's inside list
+        start_inside_ids = [st["f"]["id"] for st in ep_inside["start"]["inside"]]
+        self.assertIn("e_in1", start_inside_ids)
+        self.assertIn("e_in2", start_inside_ids)
+        self.assertTrue(incident.entry_assessment(ep_inside)["verified"],
+                        "same-account positive follow-on strictly after mechanism inside start episode must verify!")
+        self.assertIn("probable entry", incident.how_it_started(ep_inside).lower())
+
+        # Also check REPORT_VERSION == 53 regenerates stored v52 report!
+        self.assertGreaterEqual(incident.REPORT_VERSION, 53)
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        inv = Path(tmp) / "stored-v52"
+        ed = inv / "entities"
+        ed.mkdir(parents=True)
+        (inv / "investigation.json").write_text('{"slug":"stored-v52","name":"Stored v52"}', encoding="utf-8")
+        (ed / "case.json").write_text('{"seeds":[{"value":"acct_a"}]}', encoding="utf-8")
+        (ed / "mapper.db").write_bytes(b"")
+        (ed / "incident_report.html").write_text(
+            '<!doctype html><meta name="voyager-report" content="52"><title>Old v52</title>' + (" " * 600) + "</html>",
+            encoding="utf-8",
+        )
+        self.assertFalse(wb._report_is_valid_current(inv, incident.REPORT_VERSION),
+                         "stored v52 report must NOT be treated as current after REPORT_VERSION=53 bump!")
+        with mock.patch.object(wb, "inv_dir", return_value=inv), \
+                mock.patch.object(wb, "_spawn") as m_spawn:
+            jid = wb.refresh_report("stored-v52")
+        self.assertTrue(jid, "refresh_report must queue regeneration for stored v52 case")
         m_spawn.assert_called_once()
         jmeta = json.loads((inv / "jobs" / jid / "job.json").read_text(encoding="utf-8")).get("meta") or {}
         self.assertEqual(jmeta.get("report"), incident.REPORT_VERSION)

