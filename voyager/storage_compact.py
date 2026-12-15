@@ -501,26 +501,8 @@ def _network_removable_inputs(nd: Path) -> tuple[set[str], set[str]]:
         for rq in raw_files:
             rem_files.add(rq.name)
 
-    # 2. export/ and slices/ are removable ONLY when a verified requests file with matching SHA was merged from them.
-    if requests_verified and req_info is not None:
-        exp_dir = nd / "export"
-        if exp_dir.is_dir():
-            exp_man = exp_dir / "manifest.json"
-            if exp_man.is_file():
-                try:
-                    mdata = json.loads(exp_man.read_text(encoding="utf-8"))
-                    wins = mdata.get("windows") if isinstance(mdata, dict) else None
-                    if isinstance(wins, list) and wins and all(
-                        isinstance(w, dict) and str(w.get("state") or "").lower() == "done" and not w.get("truncated")
-                        for w in wins
-                    ):
-                        expected_rows = sum(int(w.get("records") or 0) for w in wins)
-                        if expected_rows > 0 and expected_rows in (req_info["lines"], req_info["total_requests"]):
-                            rem_dirs.add("export")
-                except (OSError, ValueError, TypeError):
-                    pass
-        if (nd / "slices").is_dir():
-            rem_dirs.add("slices")
+    # 2. export/ and slices/ are kept intact until exact per-member hash coverage exists
+    #    (never deleted recursively on manifest totals or requests-file verification alone).
 
     # 3. analysis.json(.gz) is removable ONLY when its own source hash/unit count matches attack.db.
     for fn in ("analysis.json.gz", "analysis.json"):
@@ -565,9 +547,30 @@ def _legacy_net_bytes(nd: Path) -> int:
                 total += sz
             except OSError:
                 pass
-    for dn in _LEGACY_NET_DIRS:
-        total += _dir_size(nd / dn)
     return total
+
+
+def _recovery_status(ed: Path) -> tuple[bool, str]:
+    """Return (recovery_pending, reason) when a retained mapper.backup.db awaits owner review."""
+    backup_path = Path(ed) / "mapper.backup.db"
+    if not backup_path.is_file():
+        return False, ""
+    reason_path = Path(ed) / "mapper.backup.reason.txt"
+    detail = ""
+    if reason_path.is_file():
+        try:
+            detail = reason_path.read_text(encoding="utf-8").strip()
+        except OSError:
+            detail = ""
+    base = "recovery copy pending owner review (mapper.backup.db exists)"
+    return True, f"{base}: {detail}" if detail else base
+
+
+def _write_recovery_reason(ed: Path, reason: str) -> None:
+    try:
+        (Path(ed) / "mapper.backup.reason.txt").write_text(str(reason or "").strip() + "\n", encoding="utf-8")
+    except OSError:
+        pass
 
 
 def _mapper_meta_get(con: sqlite3.Connection, key: str) -> str | None:
@@ -838,8 +841,11 @@ def inspect_investigation(inv_dir) -> dict:
             pass
 
     pstatus = _parsers_status(ed)
-    reclaimable = reclaim_net + legacy_parts_bytes + mapper_info["reclaimable_est"]
-    needs = bool(legacy_net or legacy_part_folders or mapper_info["needs_compaction"])
+    rec_pending, rec_reason = _recovery_status(ed) if ed.is_dir() else (False, "")
+    if rec_pending:
+        mapper_info["needs_compaction"] = False
+    reclaimable = 0 if rec_pending else (reclaim_net + legacy_parts_bytes + mapper_info["reclaimable_est"])
+    needs = False if rec_pending else bool(legacy_net or legacy_part_folders or mapper_info["needs_compaction"])
     return {
         "slug": inv.name,
         "total_bytes": total_bytes,
@@ -851,6 +857,9 @@ def inspect_investigation(inv_dir) -> dict:
         "mapper": mapper_info,
         "reclaimable_bytes_est": reclaimable,
         "needs_compaction": needs,
+        "recovery_pending": rec_pending,
+        "recovery_reason": rec_reason,
+        "compact_failed": rec_pending,
         "parsers_stale": pstatus["parsers_stale"],
         "parser_status": pstatus,
     }
@@ -1410,13 +1419,37 @@ def compact_mapper_db(ed: Path, *, pre_swap_check=None, swap_lock=None, log=None
     ed = Path(ed)
     db_path = ed / "mapper.db"
     backup_path = ed / "mapper.backup.db"
+    reason_path = ed / "mapper.backup.reason.txt"
     if not db_path.is_file():
         return {"bytes_before": 0, "bytes_after": 0, "reclaimed_bytes": 0,
-                "vacuumed": False, "aborted": False, "rolled_back": False, "backup_removed": False}
+                "vacuumed": False, "aborted": False, "failed": False, "rolled_back": False,
+                "backup_removed": False, "recovery_pending": backup_path.is_file(), "reason": ""}
+
+    # Never overwrite or unlink a retained recovery backup from an earlier parity failure or interruption.
+    rec_pending, rec_reason = _recovery_status(ed)
+    if rec_pending:
+        before = _dir_size(db_path) + _dir_size(Path(str(db_path) + "-wal"))
+        log(f"Refusing mapper.db compaction: {rec_reason}")
+        return {
+            "bytes_before": before,
+            "bytes_after": before,
+            "reclaimed_bytes": 0,
+            "kind_ex_dropped": 0,
+            "auth_raw_stripped": 0,
+            "vacuumed": False,
+            "aborted": True,
+            "failed": True,
+            "rolled_back": False,
+            "backup_removed": False,
+            "recovery_pending": True,
+            "reason": rec_reason,
+        }
 
     before = _dir_size(db_path) + _dir_size(Path(str(db_path) + "-wal"))
     con = sqlite3.connect(str(db_path), isolation_level=None, timeout=BUSY_TIMEOUT_S)
     aborted = False
+    failed = False
+    reason = ""
     rolled_back = False
     kind_ex_dropped = 0
     auth_raw_stripped = 0
@@ -1433,33 +1466,40 @@ def compact_mapper_db(ed: Path, *, pre_swap_check=None, swap_lock=None, log=None
         if before > 0:
             needed = max(256 * 1024 * 1024, before * 2)
             if free < needed:
-                log(f"Skipping mapper.db pruning: only {free / 2**20:,.1f} MB free "
-                    f"(need {needed / 2**20:,.1f} MB for mandatory safety backup)")
+                reason = (f"insufficient disk space for mandatory safety backup "
+                          f"({free / 2**20:,.1f} MB free, need {needed / 2**20:,.1f} MB)")
+                log(f"Skipping mapper.db pruning: {reason}")
                 aborted = True
+                failed = True
 
-        parity_before = _report_parity_digest(ed) if not aborted else None
+        parity_before = None
         proof_before = None
         tables: set[str] = set()
 
         if not aborted:
             # 2. Single BEGIN IMMEDIATE transaction serializes with all other writers cleanly;
-            #    take mandatory safety backup AND recompute _anomalous_context INSIDE the reserved write lock.
+            #    take mandatory safety backup, pre-prune parity digest, AND _anomalous_context INSIDE the write lock.
             try:
                 con.execute("BEGIN IMMEDIATE")
-                if before > 0:
-                    made_backup = _backup_sqlite(con, backup_path)
-                    if not made_backup:
-                        con.execute("ROLLBACK")
-                        log("Skipping mapper.db pruning: failed to create mandatory safety backup")
-                        aborted = True
-                if not aborted:
-                    tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-                    anom_hours, anom_windows, anom_ok = _anomalous_context(ed, con, tables)
-                    if not anom_ok:
-                        con.execute("ROLLBACK")
-                        aborted = True
-                        log("Skipping mapper.db pruning: anomaly analysis unavailable (fail-closed protection)")
-                    else:
+                tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                anom_hours, anom_windows, anom_ok = _anomalous_context(ed, con, tables)
+                if not anom_ok:
+                    con.execute("ROLLBACK")
+                    reason = "anomaly analysis unavailable (fail-closed protection)"
+                    aborted = True
+                    failed = True
+                    log(f"Skipping mapper.db pruning: {reason}")
+                else:
+                    if before > 0:
+                        made_backup = _backup_sqlite(con, backup_path)
+                        if not made_backup:
+                            con.execute("ROLLBACK")
+                            reason = "failed to create mandatory safety backup"
+                            log(f"Skipping mapper.db pruning: {reason}")
+                            aborted = True
+                            failed = True
+                    if not aborted:
+                        parity_before = _report_parity_digest(ed)
                         inv_before = _invariant_counts(con, tables)
                         proof_before = _protected_proof_snapshot(con, tables, anom_hours, anom_windows)
                         kind_ex_dropped = _compact_kind_ex(con, tables, anom_hours, anom_windows)
@@ -1473,9 +1513,10 @@ def compact_mapper_db(ed: Path, *, pre_swap_check=None, swap_lock=None, log=None
                             kind_ex_dropped = 0
                             auth_raw_stripped = 0
                             aborted = True
+                            failed = True
                             rolled_back = True
-                            log(f"Aborted mapper.db prune via SQLite ROLLBACK: "
-                                f"{proof_err or f'invariant mismatch (before={inv_before}, after={inv_after})'}")
+                            reason = proof_err or f"invariant mismatch (before={inv_before}, after={inv_after})"
+                            log(f"Aborted mapper.db prune via SQLite ROLLBACK: {reason}")
                         else:
                             con.execute("COMMIT")
             except BaseException as exc:
@@ -1487,8 +1528,10 @@ def compact_mapper_db(ed: Path, *, pre_swap_check=None, swap_lock=None, log=None
                 kind_ex_dropped = 0
                 auth_raw_stripped = 0
                 aborted = True
+                failed = True
                 rolled_back = True
-                log(f"Mapper.db prune interrupted ({type(exc).__name__}: {exc}); rolled back via SQLite transaction")
+                reason = f"mapper.db prune interrupted ({type(exc).__name__}: {exc})"
+                log(f"{reason}; rolled back via SQLite transaction")
                 if isinstance(exc, KeyboardInterrupt):
                     raise
 
@@ -1504,6 +1547,8 @@ def compact_mapper_db(ed: Path, *, pre_swap_check=None, swap_lock=None, log=None
                     )
                     if vac_aborted:
                         aborted = True
+                        failed = True
+                        reason = "in-place VACUUM aborted or deferred"
                 chk = con.execute("PRAGMA quick_check").fetchone()
                 qc_ok = bool(chk and str(chk[0]).lower() == "ok")
                 post_proof_ok, post_proof_err = (
@@ -1514,11 +1559,28 @@ def compact_mapper_db(ed: Path, *, pre_swap_check=None, swap_lock=None, log=None
                 parity_ok = bool(parity_before is not None and parity_after is not None and parity_after == parity_before)
                 if made_backup and qc_ok and post_proof_ok and parity_ok and not aborted:
                     backup_path.unlink(missing_ok=True)
+                    reason_path.unlink(missing_ok=True)
                     backup_removed = True
-                elif made_backup:
-                    log(f"Keeping {backup_path.name} for safety (quick_check={qc_ok}, "
-                        f"proof_ok={post_proof_ok}{f' [{post_proof_err}]' if post_proof_err else ''}, "
-                        f"report_parity={parity_ok}, aborted={aborted})")
+                else:
+                    # Any post-prune quick_check, proof, or report parity failure MUST fail & keep backup.
+                    if not qc_ok or not post_proof_ok or not parity_ok or aborted:
+                        aborted = True
+                        failed = True
+                        fail_parts = []
+                        if not qc_ok:
+                            fail_parts.append("SQLite quick_check failed")
+                        if not post_proof_ok:
+                            fail_parts.append(f"protected proof parity failed ({post_proof_err})")
+                        if not parity_ok:
+                            fail_parts.append("report/credentials parity mismatch or uncertain")
+                        if reason and reason not in fail_parts:
+                            fail_parts.append(reason)
+                        reason = "; ".join(fail_parts) or "post-compaction verification failed"
+                    if made_backup:
+                        _write_recovery_reason(ed, reason)
+                        log(f"Keeping {backup_path.name} for safety ({reason})")
+            elif made_backup and reason:
+                _write_recovery_reason(ed, reason)
     finally:
         if con.in_transaction:
             try:
@@ -1533,7 +1595,8 @@ def compact_mapper_db(ed: Path, *, pre_swap_check=None, swap_lock=None, log=None
         f"Compacted mapper.db ({before / 2**20:,.1f} MB -> {after / 2**20:,.1f} MB, "
         f"reclaimed {reclaimed / 2**20:,.1f} MB; kind_ex -{kind_ex_dropped:,}, "
         f"auth_raw -{auth_raw_stripped:,}, vacuum={'yes' if vacuumed else 'no'}, "
-        f"aborted={'yes' if aborted else 'no'}, rolled_back={'yes' if rolled_back else 'no'})"
+        f"aborted={'yes' if aborted else 'no'}, failed={'yes' if failed else 'no'}, "
+        f"rolled_back={'yes' if rolled_back else 'no'})"
     )
     return {
         "bytes_before": before,
@@ -1543,8 +1606,11 @@ def compact_mapper_db(ed: Path, *, pre_swap_check=None, swap_lock=None, log=None
         "auth_raw_stripped": auth_raw_stripped,
         "vacuumed": vacuumed,
         "aborted": aborted,
+        "failed": failed,
         "rolled_back": rolled_back,
         "backup_removed": backup_removed,
+        "recovery_pending": backup_path.is_file(),
+        "reason": reason,
     }
 
 
@@ -1569,7 +1635,8 @@ def compact_investigation(inv_dir, *, busy_runs=None, pre_swap_check=None, swap_
     mapper_res = (
         compact_mapper_db(ed, pre_swap_check=pre_swap_check, swap_lock=swap_lock, log=log)
         if (ed / "mapper.db").is_file()
-        else {"reclaimed_bytes": 0, "vacuumed": False, "aborted": False}
+        else {"reclaimed_bytes": 0, "vacuumed": False, "aborted": False, "failed": False,
+              "recovery_pending": (ed / "mapper.backup.db").is_file(), "reason": ""}
     )
 
     after = _dir_size(inv)
@@ -1578,6 +1645,10 @@ def compact_investigation(inv_dir, *, busy_runs=None, pre_swap_check=None, swap_
         "bytes_before": before,
         "bytes_after": after,
         "reclaimed_bytes": max(0, before - after),
+        "failed": bool(mapper_res.get("failed")),
+        "aborted": bool(mapper_res.get("aborted")),
+        "recovery_pending": bool(mapper_res.get("recovery_pending")),
+        "reason": str(mapper_res.get("reason") or ""),
         "network": net_results,
         "legacy_parts": parts_res,
         "mapper": mapper_res,
@@ -1593,8 +1664,13 @@ def main(argv=None) -> int:
     a = ap.parse_args(argv)
     if a.cmd == "inspect":
         print(json.dumps(inspect_investigation(a.inv_dir), indent=2))
-    else:
-        print(json.dumps(compact_investigation(a.inv_dir, log=lambda m: print(m, file=sys.stderr)), indent=2))
+        return 0
+    res = compact_investigation(a.inv_dir, log=lambda m: print(m, file=sys.stderr))
+    print(json.dumps(res, indent=2))
+    if res.get("failed") or res.get("aborted"):
+        if res.get("reason"):
+            print(f"ERROR: Compaction failed: {res['reason']}", file=sys.stderr)
+        return 1
     return 0
 
 

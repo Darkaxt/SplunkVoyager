@@ -2382,10 +2382,13 @@ def start_selective_parser_refresh(slug, values):
 
 def start_compact(slug):
     """Start a background job to convert legacy runs and compact mapper.db for one investigation."""
-    from voyager import voyager_settings
+    from voyager import storage_compact, voyager_settings
     if not voyager_settings.load().get("auto_compact"):
         raise RuntimeError("Storage compaction is switched off until it is fixed: it could lose stored evidence.")
     d = inv_dir(slug)
+    rec_pending, rec_reason = storage_compact._recovery_status(d / "entities")
+    if rec_pending:
+        raise RuntimeError(f"Compaction blocked: {rec_reason}")
     if _inv_busy(d) or _COMPACT_LOCK.locked():
         raise RuntimeError("Wait until active jobs finish before compacting storage.")
     jid = _new_job(d, "compact", "Compact storage & convert legacy runs",

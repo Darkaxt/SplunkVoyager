@@ -261,8 +261,8 @@ class StorageCompactTest(unittest.TestCase):
         self.assertTrue((nd_partial / "requests.jsonl").is_file())
         self.assertTrue((nd_mismatch / "requests.jsonl").is_file())
         self.assertFalse((nd_ok / "requests.jsonl").exists())
-        self.assertFalse((nd_ok / "export").exists())
-        self.assertFalse((nd_ok / "slices").exists())
+        self.assertTrue((nd_ok / "export").is_dir())
+        self.assertTrue((nd_ok / "slices").is_dir())
         self.assertFalse((nd_ok / "analysis.json.gz").exists())
         self.assertTrue((nd_ok / "attack.db").is_file())
         self.assertTrue((nd_ok / "report.html").is_file())
@@ -801,11 +801,24 @@ class StorageCompactTest(unittest.TestCase):
         finally:
             con.close()
 
-        # 2. Subsequent compaction NEVER auto-restores the old backup over post_err_hit!
+        # 2. Subsequent compaction refuses while recovery backup exists, preserving it byte-for-byte
+        #    and NEVER auto-restoring the old backup over post_err_hit.
+        bkp = ed / "mapper.backup.db"
+        self.assertTrue(bkp.is_file())
+        bkp_sha = hashlib.sha256(bkp.read_bytes()).hexdigest()
         res2 = sc.compact_mapper_db(ed)
-        self.assertFalse(res2["aborted"])
-        self.assertTrue(res2["vacuumed"])
-        self.assertFalse((ed / "mapper.backup.db").exists())
+        self.assertTrue(res2["aborted"])
+        self.assertTrue(res2["failed"])
+        self.assertIn("recovery copy", str(res2.get("reason") or "").lower())
+        self.assertEqual(hashlib.sha256(bkp.read_bytes()).hexdigest(), bkp_sha)
+
+        # 3. Once the owner clears the recovery copy, compaction succeeds and post_err_hit survives.
+        bkp.unlink()
+        (ed / "mapper.backup.reason.txt").unlink(missing_ok=True)
+        res3 = sc.compact_mapper_db(ed)
+        self.assertFalse(res3["aborted"])
+        self.assertTrue(res3["vacuumed"])
+        self.assertFalse(bkp.exists())
         con = sqlite3.connect(str(db))
         try:
             self.assertIsNotNone(con.execute("SELECT 1 FROM anom_hit WHERE h = ?", (b"post_err_hit",)).fetchone())
@@ -962,11 +975,12 @@ class StorageCompactTest(unittest.TestCase):
                 c2.close()
             return real_vac(db_path, conn, **kw)
 
-        real_parity = sc._report_parity_digest
+        import shutil as _shutil
+        real_du = _shutil.disk_usage
         raced = []
 
-        def _commit_before_tx(ed_arg):
-            got = real_parity(ed_arg)
+        def _commit_before_tx(path_arg):
+            got = real_du(path_arg)
             if not raced:
                 raced.append(True)
                 c2 = sqlite3.connect(str(db), timeout=30)
@@ -980,7 +994,7 @@ class StorageCompactTest(unittest.TestCase):
                     c2.close()
             return got
 
-        with mock.patch.object(sc, "_report_parity_digest", side_effect=_commit_before_tx), \
+        with mock.patch("shutil.disk_usage", side_effect=_commit_before_tx), \
                 mock.patch.object(sc, "_vacuum_in_place", side_effect=_commit_before_vac):
             res = sc.compact_mapper_db(ed)
 
@@ -1066,6 +1080,14 @@ class StorageCompactTest(unittest.TestCase):
             con.commit()
         finally:
             con.close()
+
+        # Interrupted child left mapper.backup.db -> retry refuses until owner reviews/removes it
+        self.assertTrue((ed / "mapper.backup.db").is_file())
+        blocked = sc.compact_mapper_db(ed)
+        self.assertTrue(blocked["failed"])
+        self.assertIn("recovery copy", blocked["reason"].lower())
+        (ed / "mapper.backup.db").unlink(missing_ok=True)
+        (ed / "mapper.backup.reason.txt").unlink(missing_ok=True)
 
         # 2. Kill child process right during in-place VACUUM (after prune committed)
         script_vac = (
@@ -1202,12 +1224,13 @@ class StorageCompactTest(unittest.TestCase):
         finally:
             con.close()
 
-        # Commit a new anom_hit right during pre-tx _report_parity_digest (just before BEGIN IMMEDIATE acquires lock)
-        real_parity = sc._report_parity_digest
+        # Commit a new anom_hit right during pre-tx disk_usage check (just before BEGIN IMMEDIATE acquires lock)
+        import shutil as _shutil
+        real_du = _shutil.disk_usage
         raced = []
 
-        def _parity_then_race_hit(ed_arg):
-            got = real_parity(ed_arg)
+        def _du_then_race_hit(path_arg):
+            got = real_du(path_arg)
             if not raced:
                 raced.append(True)
                 c2 = sqlite3.connect(str(db), timeout=10)
@@ -1221,7 +1244,7 @@ class StorageCompactTest(unittest.TestCase):
                     c2.close()
             return got
 
-        with mock.patch.object(sc, "_report_parity_digest", side_effect=_parity_then_race_hit):
+        with mock.patch("shutil.disk_usage", side_effect=_du_then_race_hit):
             res = sc.compact_mapper_db(ed)
         self.assertFalse(res["aborted"])
         con = sqlite3.connect(str(db))
@@ -1434,6 +1457,130 @@ class StorageCompactTest(unittest.TestCase):
             res = sc.compact_mapper_db(ed)
         self.assertFalse(res["aborted"])
         self.assertEqual(in_tx_seen, [True], "safety backup was taken outside BEGIN IMMEDIATE!")
+
+    def test_retained_backup_refuses_retry_preserves_sha256_and_surfaces_failure_to_job_and_ui(self):
+        """A parity/proof/quick_check failure must set aborted=True & failed=True with a clear reason,
+        keep mapper.backup.db, fail the CLI compaction job (non-zero exit), refuse retries while preserving
+        mapper.backup.db byte-for-byte (same SHA-256), and surface the reason on the UI storage & compact endpoints."""
+        import io
+        from contextlib import redirect_stderr, redirect_stdout
+        from app.services import workbench as wb
+        from voyager import voyager_settings as vs
+
+        inv = self.root / "case-rec-hold"
+        ed = inv / "entities"
+        run = "seeds/01_alice/raw/app__log"
+        (ed / run).mkdir(parents=True)
+        (ed / run / "node.json").write_text('{"index": "app", "sourcetype": "app:log"}', encoding="utf-8")
+        db = ed / "mapper.db"
+        base_hr = (1765000800 // 3600) * 3600
+        con = sqlite3.connect(str(db))
+        try:
+            con.executescript(ms.SCHEMA + auth_store.SCHEMA + ANOM_SCHEMA)
+            for i in range(40):
+                hr = base_hr + i * 3600
+                raw = f"2026-12-10 00:00:00 routine seq={i} " + ("r" * 200)
+                h = hashlib.sha1(raw.encode()).digest()
+                con.execute("INSERT INTO sample_ev (h, t, raw) VALUES (?,?,?)", (h, hr + 10, raw))
+                ev_id = con.execute("SELECT id FROM sample_ev WHERE h = ?", (h,)).fetchone()[0]
+                if i == 0:
+                    con.execute("INSERT INTO kind VALUES (?,?,?,?,?,?,?)", (run, "", "sig-hold", 40, hr, hr + 40 * 3600, ev_id))
+                con.execute("INSERT INTO kind_ex VALUES (?,?,?,?,?)", (run, "", "sig-hold", hr, ev_id))
+            con.commit()
+        finally:
+            con.close()
+
+        # 1. Force report-parity mismatch -> MUST set aborted=True, failed=True, keep backup, and record reason!
+        with mock.patch.object(sc, "_report_parity_digest", side_effect=[("sha-before", []), ("sha-after-diff", [])]):
+            r1 = sc.compact_investigation(inv)
+        self.assertTrue(r1["mapper"]["aborted"], "parity mismatch must mark mapper aborted=True")
+        self.assertTrue(r1["mapper"].get("failed"), "parity mismatch must mark mapper failed=True")
+        self.assertTrue(r1.get("failed"), "top-level compact_investigation must surface failed=True")
+        self.assertIn("parity", str(r1.get("reason") or "").lower())
+        backup = ed / "mapper.backup.db"
+        self.assertTrue(backup.is_file())
+        sha_before = hashlib.sha256(backup.read_bytes()).hexdigest()
+
+        # 2. Retry via API & CLI job -> MUST refuse to prune, preserve backup byte-for-byte, return CLI exit code 1!
+        r2 = sc.compact_investigation(inv)
+        self.assertTrue(r2["mapper"]["aborted"])
+        self.assertTrue(r2["mapper"].get("failed"))
+        self.assertEqual(r2["mapper"].get("kind_ex_dropped", 0), 0)
+        self.assertEqual(r2["mapper"].get("auth_raw_stripped", 0), 0)
+        self.assertIn("recovery copy", str(r2.get("reason") or "").lower())
+        self.assertEqual(hashlib.sha256(backup.read_bytes()).hexdigest(), sha_before,
+                         "retained mapper.backup.db was altered or overwritten on retry!")
+
+        buf_out, buf_err = io.StringIO(), io.StringIO()
+        with redirect_stdout(buf_out), redirect_stderr(buf_err):
+            rc = sc.main(["compact", str(inv)])
+        self.assertNotEqual(rc, 0, "compaction CLI job must exit non-zero when compaction fails/is blocked!")
+        cli_json = json.loads(buf_out.getvalue())
+        self.assertTrue(cli_json.get("failed"))
+        self.assertIn("recovery copy", str(cli_json.get("reason") or "").lower())
+        self.assertEqual(hashlib.sha256(backup.read_bytes()).hexdigest(), sha_before)
+
+        # 3. UI storage status endpoint & start_compact endpoint (both service and Flask HTTP routes)
+        #    surface recovery_pending + reason text to the page.
+        from app import create_app
+        from app.models import database as _db
+        from app.services import session as _sess
+        orig_paths = (_db.DB_PATH, _sess.COOKIE_DIR)
+        try:
+            flask_app = create_app(data_dir=str(self.root / "flask-data"))
+            client = flask_app.test_client()
+            client.environ_base["HTTP_X_VOYAGER_TOKEN"] = flask_app.config["VOYAGER_TOKEN"]
+            with mock.patch.object(wb, "inv_dir", return_value=inv), \
+                    mock.patch.object(wb, "_inv_busy", return_value=False), \
+                    mock.patch.object(vs, "load", return_value={"auto_compact": True}):
+                info = wb.storage_info("case-rec-hold")
+                self.assertTrue(info.get("recovery_pending"))
+                self.assertTrue(info.get("compact_failed"))
+                self.assertFalse(info.get("needs_compaction"))
+                self.assertIn("recovery copy", str(info.get("recovery_reason") or "").lower())
+                self.assertIn("parity", str(info.get("recovery_reason") or "").lower())
+
+                resp_storage = client.get("/api/inv/case-rec-hold/storage")
+                self.assertEqual(resp_storage.status_code, 200)
+                s_body = resp_storage.get_json()
+                self.assertTrue(s_body.get("recovery_pending"))
+                self.assertTrue(s_body.get("compact_failed"))
+                self.assertIn("recovery copy", str(s_body.get("recovery_reason") or "").lower())
+                self.assertIn("parity", str(s_body.get("recovery_reason") or "").lower())
+
+                resp_compact = client.post("/api/inv/case-rec-hold/compact", json={})
+                self.assertEqual(resp_compact.status_code, 409)
+                c_body = resp_compact.get_json()
+                self.assertEqual(c_body.get("status"), "error")
+                self.assertIn("recovery copy", str(c_body.get("message") or "").lower())
+                self.assertIn("parity", str(c_body.get("message") or "").lower())
+                self.assertEqual(hashlib.sha256(backup.read_bytes()).hexdigest(), sha_before)
+        finally:
+            _db.DB_PATH, _sess.COOKIE_DIR = orig_paths
+
+    def test_network_compaction_keeps_slices_and_export_even_with_verified_requests(self):
+        """Verified requests.jsonl may be compacted, but unmatched slice files and unlisted or changed
+        export parts MUST survive untouched."""
+        inv = self.root / "case-net-keep-dirs"
+        nd = inv / "network" / "net-dirs"
+        (nd / "export").mkdir(parents=True)
+        (nd / "slices").mkdir(parents=True)
+        req_bytes = b'{"site":"app.example.test","uri_path":"/login","count":5}\n' * 10
+        req_sha = hashlib.sha256(req_bytes).hexdigest()
+        (nd / "requests.jsonl").write_bytes(req_bytes)
+        (nd / "export" / "part-0001.jsonl").write_text('{"changed":"content"}\n', encoding="utf-8")
+        (nd / "export" / "extra-unlisted.jsonl").write_text('{"unlisted":"part"}\n', encoding="utf-8")
+        (nd / "export" / "manifest.json").write_text(json.dumps({
+            "version": 1, "windows": [{"n": 1, "state": "done", "records": 10}],
+        }), encoding="utf-8")
+        (nd / "slices" / "unmatched-slice.jsonl").write_text('{"slice":"unverified"}\n', encoding="utf-8")
+        _make_valid_net_derived(nd, source_sha256=req_sha)
+
+        sc.compact_network_run(nd)
+        self.assertFalse((nd / "requests.jsonl").exists(), "verified requests.jsonl should still compact")
+        self.assertTrue((nd / "slices" / "unmatched-slice.jsonl").is_file(), "unmatched slice file was deleted!")
+        self.assertTrue((nd / "export" / "extra-unlisted.jsonl").is_file(), "unlisted export part was deleted!")
+        self.assertTrue((nd / "export" / "part-0001.jsonl").is_file(), "changed export part was deleted!")
 
 
 if __name__ == "__main__":

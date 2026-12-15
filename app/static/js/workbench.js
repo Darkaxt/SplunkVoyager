@@ -300,12 +300,16 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
       try {
         const s = await api(`${base}/storage`);
         const rec = Number(s.reclaimable_bytes_est || 0);
-        box.textContent = s.needs_compaction && rec >= 1048576
-          ? ` · Storage: ${fmtBytes(s.total_bytes)} (~${fmtBytes(rec)} reclaimable)`
-          : ` · Storage: ${fmtBytes(s.total_bytes)}`;
+        if (s.recovery_pending) {
+          box.textContent = ` · Storage: ${fmtBytes(s.total_bytes)} — Compaction blocked: ${s.recovery_reason || 'recovery copy pending owner review'}`;
+        } else {
+          box.textContent = s.needs_compaction && rec >= 1048576
+            ? ` · Storage: ${fmtBytes(s.total_bytes)} (~${fmtBytes(rec)} reclaimable)`
+            : ` · Storage: ${fmtBytes(s.total_bytes)}`;
+        }
         if (btn) {
-          btn.hidden = !s.needs_compaction;
-          btn.disabled = !!s.busy;
+          btn.hidden = !!s.recovery_pending || !s.needs_compaction;
+          btn.disabled = !!s.busy || !!s.recovery_pending;
         }
         if (rrec) {
           const rs = s.report_status || {};
