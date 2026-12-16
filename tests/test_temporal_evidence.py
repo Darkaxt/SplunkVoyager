@@ -1287,7 +1287,7 @@ class TemporalEvidenceModelTests(unittest.TestCase):
             "errors": ["stored evidence could not be fully read (DatabaseError: malformed)"],
             "eligible": 1, "scanned": 0,
         }
-        with mock.patch.object(temporal, "_scan_mapper_db_ro", return_value=err_scan):
+        with mock.patch.object(temporal.extract, "_scan_mapper_db_ro", return_value=err_scan):
             an.analyze(an.events(ed_c), out_c, {"entities_dir": str(ed_c)})
         md_c = (out_c / "incident_report.md").read_text(encoding="utf-8")
         html_c = (out_c / "incident_report.html").read_text(encoding="utf-8")

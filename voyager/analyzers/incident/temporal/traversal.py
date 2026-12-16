@@ -1,0 +1,340 @@
+"""The single hop decision (structure, principal, session, shared host, time) and the earliest-arrival
+search both the chain model and behaviour use."""
+from __future__ import annotations
+
+import heapq
+
+from voyager.analyzers.incident.temporal.observations import (
+    _canon_ent_str, _canon_val, _first_obs_t, _is_successful_logon_obs, _obs_accounts, _obs_host_context,
+    _obs_hosts, _obs_occurrences,
+)
+from voyager.analyzers.incident.temporal.principals import PrincipalResolver
+from voyager.analyzers.incident.temporal.validity import _eval_hop_time
+from voyager.analyzers.incident.temporal.vocab import (
+    _COMPROMISE_KINDS, _PASSWORD_RESET_KINDS, _REACTIVATION_KINDS, _TEMP_BLOCK_KINDS, _TOKEN_SESSION_REV_KINDS,
+    INFERENCE_EDGE_KINDS, NON_ENABLING_OUTCOMES, OUTCOME_EFFECT, OUTCOME_INFO, VALID_PRECEDES_SCOPES,
+    revocation_kind_from_fields,
+)
+
+
+def _link_scope(lk: dict, alias_map: dict[tuple[str, str], str]) -> tuple[str, str]:
+    """Return `(scope_kind, canon_scope_val)` for a link (`session`, `credential`, `host`, or '')."""
+    sk = str(lk.get("scope_kind") or "").strip().lower()
+    sh = _canon_ent_str(lk.get("shared_entity") or lk.get("scope_val") or "", alias_map)
+    if not sk and ":" in sh:
+        pref = sh.split(":", 1)[0]
+        if pref in ("session", "logon_id"):
+            sk = "session"
+        elif pref in ("credential", "cred", "account"):
+            sk = "credential"
+        elif pref in ("host", "domain", "site"):
+            sk = "host"
+    return sk, sh
+
+
+def build_hop_context(
+    observations: list[dict],
+    *,
+    aliases: list[tuple] | None = None,
+    shared_infra: set[str] | tuple[str, ...] | list[str] = (),
+    compromised_hosts: dict[str, float] | None = None,
+    witness_resolver=None,
+    hub_before_fn=None,
+) -> dict:
+    """Build the single shared eligibility context used by BOTH Stage C's path search and Stage D's
+    chain grouping (`hop_status`)."""
+    alias_rows: list[tuple[str, str, str, str, str]] = []
+    alias_map: dict[tuple[str, str], str] = {}
+    for row in (aliases or ()):
+        if len(row) >= 4:
+            ct, cv = str(row[0]).strip().lower(), str(row[1]).strip().lower()
+            at, av = str(row[2]).strip().lower(), str(row[3]).strip().lower()
+            sc = str(row[4]).strip() if len(row) >= 5 else ""
+            if ct and cv and at and av:
+                alias_rows.append((ct, cv, at, av, sc))
+                alias_map[(at, av)] = cv
+
+    obs_by_id: dict[str, dict] = {}
+    for raw_o in (observations or ()):
+        oid = str(raw_o.get("obs_id") or "").strip()
+        if not oid:
+            continue
+        obs_by_id[oid] = dict(raw_o, obs_id=oid)
+
+    resolver = PrincipalResolver(explicit_aliases=alias_rows)
+    for o in obs_by_id.values():
+        h_ctx = _obs_host_context(o)
+        if h_ctx:
+            resolver.register_host(h_ctx)
+        dom_ctx = str(o.get("domain") or "").strip()
+        is_loc = bool(o.get("is_local_sam"))
+        if str(o.get("subject_typ") or "").strip().lower() in ("account", "user"):
+            resolver.observe(
+                o.get("subject_val"),
+                domain=dom_ctx, host=h_ctx,
+                sid=str(o.get("subject_sid") or o.get("sid") or ""),
+                is_local_sam=is_loc, scope=str(o.get("source") or ""),
+            )
+        if str(o.get("target_typ") or "").strip().lower() in ("account", "user"):
+            resolver.observe(
+                o.get("target_val"),
+                domain=dom_ctx, host=h_ctx,
+                sid=str(o.get("target_sid") or o.get("sid") or ""),
+                is_local_sam=is_loc, scope=str(o.get("source") or ""),
+            )
+    resolver.finalize()
+    existing_alias_keys = {(a[0], a[1], a[2], a[3]) for a in alias_rows}
+    for row in resolver.context_free_aliases():
+        if (row[0], row[1], row[2], row[3]) not in existing_alias_keys:
+            alias_rows.append(row)
+            existing_alias_keys.add((row[0], row[1], row[2], row[3]))
+        alias_map.setdefault((row[2], row[3]), row[1])
+
+    shared_set = {_canon_ent_str(x, alias_map) for x in (shared_infra or ()) if x}
+    shared_vals = {s.split(":", 1)[-1] if ":" in s else s for s in shared_set}
+    accts_by_obs: dict[str, set[str]] = {oid: _obs_accounts(o, alias_map, resolver) for oid, o in obs_by_id.items()}
+    rev_ctx = {
+        "accts_by_obs": accts_by_obs,
+        "pw_resets": {},       # canonical_principal -> [t, ...]
+        "acct_deletes": {},    # canonical_principal -> [t, ...]
+        "temp_blocks": {},     # canonical_principal -> [t, ...]
+        "reactivations": {},   # canonical_principal -> [t, ...]
+        "token_revs": {},      # canonical_principal -> [(t, session_id_low), ...]
+        "succ_logons": {},     # canonical_principal -> [t, ...]
+    }
+    for oid, o in obs_by_id.items():
+        k_l = str(o.get("kind") or "").strip().lower()
+        accts = accts_by_obs.get(oid) or set()
+        if not accts:
+            continue
+        if k_l in ("revocation", "reactivation") and o.get("t0") is not None:
+            rt = float(o["t0"])
+            rk = str(o.get("revocation_kind") or "").strip().lower()
+            if not rk:
+                rk = revocation_kind_from_fields(o.get("source"), {"action": o.get("summary") or ""})
+            rsess = str(o.get("session_id") or "").strip().lower()
+            for a in accts:
+                if rk in _PASSWORD_RESET_KINDS:
+                    rev_ctx["pw_resets"].setdefault(a, []).append(rt)
+                elif rk == "account_deleted":
+                    rev_ctx["acct_deletes"].setdefault(a, []).append(rt)
+                elif rk in _TEMP_BLOCK_KINDS:
+                    rev_ctx["temp_blocks"].setdefault(a, []).append(rt)
+                elif rk in _REACTIVATION_KINDS or k_l == "reactivation":
+                    rev_ctx["reactivations"].setdefault(a, []).append(rt)
+                elif rk in _TOKEN_SESSION_REV_KINDS:
+                    rev_ctx["token_revs"].setdefault(a, []).append((rt, rsess))
+        elif _is_successful_logon_obs(o):
+            occs = _obs_occurrences(o)
+            for a in accts:
+                lst = rev_ctx["succ_logons"].setdefault(a, [])
+                for o0, o1, _ in occs:
+                    lst.append(o0)
+                    if o1 > o0:
+                        lst.append(o1)
+
+    comp_host_t: dict[str, float] = {}
+    for hk, ht in (compromised_hosts or {}).items():
+        if ht is not None:
+            ch = _canon_val("host", hk.split(":", 1)[-1] if ":" in str(hk) else hk, alias_map)
+            if ch:
+                comp_host_t[ch] = min(comp_host_t[ch], float(ht)) if ch in comp_host_t else float(ht)
+    for o in obs_by_id.values():
+        k_l = str(o.get("kind") or "").strip().lower()
+        o_out = str(o.get("outcome") or "").strip().lower()
+        if k_l in _COMPROMISE_KINDS and o_out in (OUTCOME_EFFECT, "success") and o.get("t0") is not None:
+            ot = float(o["t0"])
+            for h in _obs_hosts(o, alias_map):
+                if h not in comp_host_t or ot < comp_host_t[h]:
+                    comp_host_t[h] = ot
+
+    return {
+        "obs_by_id": obs_by_id,
+        "alias_rows": alias_rows,
+        "alias_map": alias_map,
+        "resolver": resolver,
+        "accts_by_obs": accts_by_obs,
+        "rev_ctx": rev_ctx,
+        "shared_set": shared_set,
+        "shared_vals": shared_vals,
+        "comp_host_t": comp_host_t,
+        "witness_resolver": witness_resolver,
+        "hub_before_fn": hub_before_fn,
+    }
+
+
+def hop_gate_ok(
+    u_obs: dict,
+    v_obs: dict,
+    link: dict,
+    ctx: dict,
+    *,
+    u_arr_t: float | None = None,
+    check_hub_time: bool = True,
+) -> tuple[bool, str]:
+    """Single shared structural + principal + session + hub gating decision for one directed hop."""
+    ek = str(link.get("edge_kind") or "").strip().lower()
+    if ek not in INFERENCE_EDGE_KINDS:
+        return False, "gated_out"
+    u_id = str(u_obs.get("obs_id") or "")
+    v_id = str(v_obs.get("obs_id") or "")
+    if not u_id or not v_id or u_id == v_id:
+        return False, "gated_out"
+
+    u_out = str(u_obs.get("outcome") or OUTCOME_INFO).strip().lower()
+    if ek == "enables" and u_out in NON_ENABLING_OUTCOMES:
+        return False, "gated_out"
+
+    alias_map = ctx["alias_map"]
+    accts_by_obs = ctx["accts_by_obs"]
+    u_accts = accts_by_obs.get(u_id) or set()
+    v_accts = accts_by_obs.get(v_id) or set()
+    same_acct = bool(u_accts & v_accts)
+    diff_acct = bool(u_accts and v_accts and not same_acct)
+    u_sess = str(u_obs.get("session_id") or "").strip().lower()
+    v_sess = str(v_obs.get("session_id") or "").strip().lower()
+    same_sess = bool(u_sess and v_sess and u_sess == v_sess)
+    diff_sess = bool(u_sess and v_sess and u_sess != v_sess)
+
+    scope_kind, sh = _link_scope(link, alias_map)
+    if ek == "precedes" and (scope_kind not in VALID_PRECEDES_SCOPES or not sh):
+        return False, "gated_out"
+    if diff_acct and not same_sess and scope_kind == "credential":
+        return False, "gated_out"
+    if diff_sess and not (ek == "enables" and same_acct):
+        return False, "gated_out"
+
+    sh_val = sh.split(":", 1)[-1] if ":" in sh else sh
+    is_shared = bool(sh and (sh in ctx["shared_set"] or sh_val in ctx["shared_vals"]))
+    u_t_ref = float(u_arr_t) if u_arr_t is not None else _first_obs_t(u_obs)
+    if not is_shared and sh_val and ctx.get("hub_before_fn") is not None:
+        if ctx["hub_before_fn"](sh_val, u_t_ref):
+            is_shared = True
+
+    if (is_shared and not (same_acct or same_sess)) or (diff_acct and not same_sess and scope_kind == "host"):
+        t_comp = ctx["comp_host_t"].get(sh_val)
+        if t_comp is None:
+            return False, "gated_out"
+        if check_hub_time:
+            if u_t_ref is None:
+                return False, "ambiguous"
+            if t_comp > u_t_ref:
+                return False, "before"
+
+    return True, ""
+
+
+def hop_status(
+    u_obs: dict,
+    v_obs: dict,
+    link: dict,
+    ctx: dict,
+    *,
+    u_arr_t: float | None = None,
+) -> tuple[str, float | None]:
+    """Single shared hop eligibility decision used by BOTH Stage C's Dijkstra path search and Stage D's
+    chain grouping. Returns `(status, t_next)` where `status` is `"ok"` iff the hop is eligible, else
+    `"gated_out"`, `"ambiguous"`, `"revoked"`, `"before"`, `"incomplete"`, or `"used_after_reset"`."""
+    ok_g, rej_st = hop_gate_ok(u_obs, v_obs, link, ctx, u_arr_t=u_arr_t, check_hub_time=True)
+    if not ok_g:
+        return rej_st, None
+    arr_t = float(u_arr_t) if u_arr_t is not None else _first_obs_t(u_obs)
+    if arr_t is None:
+        return "ambiguous", None
+    return _eval_hop_time(
+        u_obs,
+        arr_t,
+        v_obs,
+        anchor_link=bool(link.get("anchor_entry")),
+        rev_ctx=ctx["rev_ctx"],
+        witness_resolver=ctx["witness_resolver"],
+    )
+
+
+def build_gated_adj(
+    links: list[dict] | tuple[dict, ...],
+    obs_by_id: dict[str, dict],
+    ctx: dict,
+    *,
+    exclude_anchor: bool = False,
+) -> dict[str, list[dict]]:
+    """Build static-gated directed inference adjacency using the single shared `hop_gate_ok`."""
+    gated_adj: dict[str, list[dict]] = {oid: [] for oid in obs_by_id}
+    for lk in (links or ()):
+        if exclude_anchor and lk.get("anchor_entry"):
+            continue
+        u_id = str(lk.get("from_obs") or "")
+        v_id = str(lk.get("to_obs") or "")
+        if not u_id or not v_id or u_id == v_id:
+            continue
+        if exclude_anchor and u_id.startswith("ANCHOR:"):
+            continue
+        u = obs_by_id.get(u_id)
+        v = obs_by_id.get(v_id)
+        if u is None or v is None:
+            continue
+        if exclude_anchor and str(u.get("kind") or "").lower() == "anchor":
+            continue
+        ok_g, _ = hop_gate_ok(u, v, lk, ctx, check_hub_time=False)
+        if not ok_g:
+            continue
+        gated_adj[u_id].append(lk)
+    return gated_adj
+
+
+def reachable_from(
+    starts: list[tuple[str, float]],
+    gated_adj: dict[str, list[dict]],
+    ctx: dict,
+    *,
+    same_origin_peers: dict[str, list[str]] | None = None,
+    max_expansions: int | None = None,
+) -> dict[str, float]:
+    """Exact earliest-arrival time-respecting traversal using the single shared `hop_status`.
+
+    Propagates `u_arr_t = t_next` at every hop so a recurring node reached at a later occurrence
+    can NEVER jump backward through an earlier occurrence. Returns `{obs_id: earliest_arr_t}` for
+    every observation reachable via a witnessed time-respecting path from `starts`.
+    """
+    obs_by_id = ctx["obs_by_id"]
+    best_t: dict[str, float] = {}
+    pq: list[tuple[float, str]] = []
+    for s_id, s_t in (starts or ()):
+        if not s_id or s_t is None or s_id not in obs_by_id:
+            continue
+        st_f = float(s_t)
+        if st_f < best_t.get(s_id, float("inf")):
+            best_t[s_id] = st_f
+            heapq.heappush(pq, (st_f, s_id))
+
+    expansions = 0
+    while pq:
+        arr_t, u_id = heapq.heappop(pq)
+        if arr_t > best_t.get(u_id, float("inf")):
+            continue
+        if max_expansions is not None and expansions >= int(max_expansions):
+            break
+        expansions += 1
+        u_obs = obs_by_id.get(u_id)
+        if u_obs is None:
+            continue
+        # Co-origin observations represent the exact same underlying event (same canonical origin_id)
+        if same_origin_peers:
+            for sib_id in same_origin_peers.get(u_id, ()):
+                if sib_id in obs_by_id and arr_t < best_t.get(sib_id, float("inf")):
+                    best_t[sib_id] = arr_t
+                    heapq.heappush(pq, (arr_t, sib_id))
+        for lk in gated_adj.get(u_id, ()):
+            if lk.get("anchor_entry"):
+                continue
+            v_id = str(lk.get("to_obs") or "")
+            v_obs = obs_by_id.get(v_id)
+            if v_obs is None:
+                continue
+            st_h, nxt_t = hop_status(u_obs, v_obs, lk, ctx, u_arr_t=arr_t)
+            if st_h != "ok" or nxt_t is None:
+                continue
+            if nxt_t < best_t.get(v_id, float("inf")):
+                best_t[v_id] = nxt_t
+                heapq.heappush(pq, (nxt_t, v_id))
+    return best_t

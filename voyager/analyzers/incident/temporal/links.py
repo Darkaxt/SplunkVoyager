@@ -1,0 +1,232 @@
+"""The model's links: from the anchor to what its entity does, observation to observation through a shared
+entity (directed `enables`, scoped `precedes`, or canvas `context`), and same-account follow-ons in time order."""
+from __future__ import annotations
+
+import bisect
+
+from voyager.analyzers.incident.temporal.observations import (
+    _canon_val, _first_obs_t, _obs_accounts, _obs_occurrences, _stable_obs_id,
+)
+from voyager.analyzers.incident.temporal.principals import PrincipalResolver
+from voyager.analyzers.incident.temporal.validity import _pair_clock_skew
+from voyager.analyzers.incident.temporal.vocab import _COMPROMISE_KINDS, OUTCOME_EFFECT
+
+
+def causal_links(
+    observations: list[dict],
+    obs_entity_meta: dict[str, dict],
+    nodes: dict[str, dict],
+    resolver: PrincipalResolver,
+    alias_map: dict[tuple[str, str], str],
+    anc_nid: str,
+    anc_obs_id: str,
+) -> list[dict]:
+    """Every link of the extraction, once per (from, to, edge kind)."""
+    links: list[dict] = []
+
+    # 8. Build strictly directed causal links (`enables` and scoped `precedes`) + `context` links for canvas
+    #    Key entity transitions by CANONICAL PRINCIPAL (so DOMAIN\u <-> u@domain join, while distinct
+    #    domains and distinct local hosts stay strictly separate!).
+    def _node_key(nid: str) -> tuple[str, str]:
+        nd = nodes[nid]
+        nt = nd["typ"]
+        if nt == "account":
+            return nt, nd.get("principal") or resolver.resolve(nd["label"])
+        return nt, _canon_val(nt, nd["label"], alias_map)
+
+    by_from_entity: dict[tuple[str, str], list[dict]] = {}
+    by_host_target: dict[tuple[str, str], list[dict]] = {}
+    for o in observations:
+        if o["obs_id"] == anc_obs_id:
+            continue
+        meta = obs_entity_meta.get(o["obs_id"]) or {}
+        fn = meta.get("from_nid")
+        tn = meta.get("to_nid")
+        if fn and fn in nodes:
+            by_from_entity.setdefault(_node_key(fn), []).append(o)
+        if tn and tn in nodes and tn != fn:
+            tk = _node_key(tn)
+            if tk[0] == "host" and str(o.get("kind") or "").lower() in (
+                "execution", "exploit", "cred_access", "exfil", "compromise_logon", "logon",
+            ):
+                by_host_target.setdefault(tk, []).append(o)
+
+    seen_link_pairs = set()
+
+    def _emit_link(u_id: str, v_id: str, ek: str, scope_kind: str, shared_ent: str, reason: str,
+                   t0=None, t1=None, anchor_entry: bool = False):
+        if u_id == v_id:
+            return
+        k_pair = (u_id, v_id, ek)
+        if k_pair in seen_link_pairs:
+            return
+        seen_link_pairs.add(k_pair)
+        links.append({
+            "link_id": _stable_obs_id("EL", u_id, v_id, ek, scope_kind, shared_ent),
+            "from_obs": u_id, "to_obs": v_id,
+            "edge_kind": ek,
+            "scope_kind": scope_kind,
+            "shared_entity": shared_ent,
+            "reason": reason,
+            "t0": t0, "t1": t1,
+            "anchor_entry": anchor_entry,
+        })
+
+    # 8a. Anchor root -> every observation whose subject is the anchor canonical entity
+    anc_key = _node_key(anc_nid)
+    for o in by_from_entity.get(anc_key, ()):
+        okind = str(o.get("kind") or "").lower()
+        if okind in ("context", "revocation", "reactivation"):
+            _emit_link(anc_obs_id, o["obs_id"], "context", "", f"{anc_key[0]}:{anc_key[1]}",
+                       str(o.get("summary") or "context"), t0=o.get("t0"), t1=o.get("t1"))
+        else:
+            ek_a = "enables" if o.get("outcome") == OUTCOME_EFFECT else "context"
+            _emit_link(anc_obs_id, o["obs_id"], ek_a,
+                       "credential" if anc_key[0] == "account" else "host",
+                       f"{anc_key[0]}:{anc_key[1]}",
+                       str(o.get("summary") or "start"), t0=o.get("t0"), t1=o.get("t1"), anchor_entry=True)
+
+    # 8b. Observation-to-observation strictly directed causal transitions
+    for u in observations:
+        u_id = u["obs_id"]
+        if u_id == anc_obs_id or u.get("kind") in ("context", "revocation", "reactivation"):
+            continue
+        u_meta = obs_entity_meta.get(u_id) or {}
+        u_to = u_meta.get("to_nid")
+        if not u_to or u_to not in nodes:
+            continue
+        mid_typ, mid_val = _node_key(u_to)
+        u_kind = str(u.get("kind") or "").lower()
+        u_out = str(u.get("outcome") or "").lower()
+        u_accts = _obs_accounts(u, alias_map, resolver)
+        u_sess = str(u.get("session_id") or "").strip().lower()
+
+        cand_vs = list(by_from_entity.get((mid_typ, mid_val), ()))
+        if mid_typ == "host":
+            seen_v = {v["obs_id"] for v in cand_vs}
+            for v in by_host_target.get((mid_typ, mid_val), ()):
+                if v["obs_id"] not in seen_v:
+                    cand_vs.append(v)
+                    seen_v.add(v["obs_id"])
+
+        for v in cand_vs:
+            v_id = v["obs_id"]
+            if v_id == u_id or v.get("kind") in ("revocation", "reactivation"):
+                continue
+            v_kind = str(v.get("kind") or "").lower()
+            if v_kind == "context":
+                _emit_link(u_id, v_id, "context", "", f"{mid_typ}:{mid_val}",
+                           str(v.get("summary") or "context"), t0=v.get("t0"), t1=v.get("t1"))
+                continue
+
+            v_accts = _obs_accounts(v, alias_map, resolver)
+            v_sess = str(v.get("session_id") or "").strip().lower()
+            same_acct = bool(u_accts & v_accts)
+            same_sess = bool(u_sess and v_sess and u_sess == v_sess)
+
+            if mid_typ == "host":
+                if same_acct or same_sess:
+                    ek = "enables" if u_out == OUTCOME_EFFECT else "precedes"
+                    sk = "session" if same_sess else "credential"
+                    _emit_link(u_id, v_id, ek, sk, f"host:{mid_val}",
+                               str(v.get("summary") or "follow-on"), t0=v.get("t0"), t1=v.get("t1"))
+                elif u_kind in _COMPROMISE_KINDS and u_out == OUTCOME_EFFECT and v_kind in (
+                    "cred_exposed", "cred_access", "execution", "exploit", "logon", "compromise_logon",
+                ):
+                    _emit_link(u_id, v_id, "enables", "host", f"host:{mid_val}",
+                               str(v.get("summary") or "host pivot"), t0=v.get("t0"), t1=v.get("t1"))
+                else:
+                    _emit_link(u_id, v_id, "context", "", f"host:{mid_val}",
+                               str(v.get("summary") or "shared host"), t0=v.get("t0"), t1=v.get("t1"))
+            elif mid_typ == "account":
+                if u_kind == "cred_exposed":
+                    _emit_link(u_id, v_id, "enables", "credential", f"account:{mid_val}",
+                               str(v.get("summary") or "credential use"), t0=v.get("t0"), t1=v.get("t1"))
+                elif u_kind == "logon_source":
+                    _emit_link(u_id, v_id, "precedes", "credential", f"account:{mid_val}",
+                               str(v.get("summary") or "logon"), t0=v.get("t0"), t1=v.get("t1"))
+                elif u_out == OUTCOME_EFFECT:
+                    _emit_link(u_id, v_id, "enables", "credential", f"account:{mid_val}",
+                               str(v.get("summary") or "account activity"), t0=v.get("t0"), t1=v.get("t1"))
+                else:
+                    _emit_link(u_id, v_id, "context", "", f"account:{mid_val}",
+                               str(v.get("summary") or "co-occurrence"), t0=v.get("t0"), t1=v.get("t1"))
+            else:
+                if same_sess:
+                    _emit_link(u_id, v_id, "precedes", "session", f"session:{u_sess}",
+                               str(v.get("summary") or "session"), t0=v.get("t0"), t1=v.get("t1"))
+                else:
+                    _emit_link(u_id, v_id, "context", "", f"{mid_typ}:{mid_val}",
+                               str(v.get("summary") or "context"), t0=v.get("t0"), t1=v.get("t1"))
+
+    # 8c. Linear O(K log K) same-canonical-account causal progression across effect observations
+    #     (and logon -> effect follow-ons for the same canonical principal, NEVER logon -> logon).
+    #     Gated by `hop_status` (clock skew, revocation/reset, unknown time, session scope).
+    for (ek_typ, ek_val), obs_lst in by_from_entity.items():
+        if ek_typ != "account":
+            continue
+        acct_eff = [
+            o for o in obs_lst
+            if str(o.get("kind") or "").lower() in ("execution", "exploit", "compromise_logon", "cred_access", "exfil")
+            and str(o.get("outcome") or "").lower() == OUTCOME_EFFECT
+        ]
+        acct_eff.sort(key=lambda o: (_first_obs_t(o) is None, _first_obs_t(o) or 0.0, o["obs_id"]))
+        n_ae = len(acct_eff)
+        if n_ae >= 2:
+            for i in range(n_ae - 1):
+                u = acct_eff[i]
+                tu = _first_obs_t(u)
+                nxt = acct_eff[i + 1]
+                _emit_link(
+                    u["obs_id"], nxt["obs_id"], "precedes", "credential", f"account:{ek_val}",
+                    str(nxt.get("summary") or "same-account follow-on"), t0=nxt.get("t0"), t1=nxt.get("t1"),
+                )
+                if tu is not None:
+                    _us, _ns, sk_n = _pair_clock_skew(u, nxt)
+                    tn = _first_obs_t(nxt)
+                    if tn is None or (sk_n > 0 and tn <= tu + sk_n):
+                        for j in range(i + 2, n_ae):
+                            v = acct_eff[j]
+                            tv = _first_obs_t(v)
+                            if tv is None:
+                                continue
+                            _u2, _v2, sk_v = _pair_clock_skew(u, v)
+                            if tv > tu + sk_v:
+                                _emit_link(
+                                    u["obs_id"], v["obs_id"], "precedes", "credential", f"account:{ek_val}",
+                                    str(v.get("summary") or "same-account follow-on"), t0=v.get("t0"), t1=v.get("t1"),
+                                )
+                                break
+        if n_ae >= 1:
+            timed_eff = [(tv, o) for o in acct_eff for tv in (_first_obs_t(o),) if tv is not None]
+            eff_ts = [x[0] for x in timed_eff]
+            if eff_ts:
+                acct_logons = [
+                    o for o in obs_lst
+                    if str(o.get("kind") or "").lower() == "logon"
+                    and str(o.get("outcome") or "").lower() == OUTCOME_EFFECT
+                ]
+                for lg in acct_logons:
+                    occs_lg = _obs_occurrences(lg)
+                    occ_ts = sorted({o0 for o0, _o1, _c in occs_lg}) if occs_lg else (
+                        [float(lg["t0"])] if lg.get("t0") is not None else []
+                    )
+                    for t_occ in occ_ts:
+                        pos = bisect.bisect_left(eff_ts, t_occ)
+                        if pos < len(timed_eff):
+                            v0 = timed_eff[pos][1]
+                            _emit_link(
+                                lg["obs_id"], v0["obs_id"], "precedes", "credential", f"account:{ek_val}",
+                                str(v0.get("summary") or "same-account follow-on"), t0=v0.get("t0"), t1=v0.get("t1"),
+                            )
+                            _us, _vs, sk_0 = _pair_clock_skew(lg, v0)
+                            if sk_0 > 0 and timed_eff[pos][0] <= t_occ + sk_0:
+                                pos2 = bisect.bisect_right(eff_ts, t_occ + sk_0)
+                                if pos2 < len(timed_eff):
+                                    v2 = timed_eff[pos2][1]
+                                    _emit_link(
+                                        lg["obs_id"], v2["obs_id"], "precedes", "credential", f"account:{ek_val}",
+                                        str(v2.get("summary") or "same-account follow-on"), t0=v2.get("t0"), t1=v2.get("t1"),
+                                    )
+
+    return links
