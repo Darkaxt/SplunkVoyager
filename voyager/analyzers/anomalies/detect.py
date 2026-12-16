@@ -419,7 +419,9 @@ def _label(idx, st):
 def _scope(base):
     """What a base search reaches: {} every source, {index|sourcetype: [pattern]} when it is only such terms, None
     when it holds anything else (then what it reached is not known)."""
-    base = str(base or "index=*").strip()
+    if base is None:                                 # a search that did not record its base search: reach unknown
+        return None
+    base = str(base).strip()
     if base in ("index=*", "*"):
         return {}
     out = {}

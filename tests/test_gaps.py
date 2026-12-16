@@ -185,8 +185,20 @@ class SliceTest(unittest.TestCase):
         self.assertEqual(self.states([searched(scope=only_os)], source="web · access"), [("not searched", [T, END])])
         self.assertEqual(self.states([searched(scope=only_os)], source="os · auth"), [("nothing found", [T, END])])
         self.assertEqual(self.states([searched(scope=None)], source="os · auth"), [("not searched", [T, END])])
+        # audit C2: hits of a base search of unknown reach show part of the source, not the rest
         self.assertEqual(self.states([searched(scope=None, hours={"os · auth": [T + H]}, pulled=["os · auth"])],
-                                     source="os · auth"), [("nothing found", [T, END])])    # its events prove it
+                                     source="os · auth"), [("not searched", [T, END])])
+
+    def test_overlapping_searches_keep_the_strongest_proof_in_either_order(self):
+        """Audit C1: a bare search held the hour unpulled, a qualified retry pulled it: pulled, in any order."""
+        bare = searched("user", ranges=((T, END),), hours={"auth_a": [T]})
+        exact = searched("user@a.example", ranges=((T, T + 2 * H),), hours={"auth_a": [T]}, pulled=["auth_a"])
+        want = [("nothing found", [T, END])]
+        self.assertEqual(self.states([bare, exact], acct="user@a.example"), want)
+        self.assertEqual(self.states([exact, bare], acct="user@a.example"), want)
+        short = searched("user@a.example", ranges=((T + H, T + 2 * H),))         # the uncovered tail stays held
+        self.assertEqual(self.states([short, bare], acct="user@a.example"),
+                         [("not pulled", [T, T + H]), ("nothing found", [T + H, END])])
 
 
 class FinishedSliceTest(unittest.TestCase):
@@ -227,6 +239,7 @@ class FinishedSliceTest(unittest.TestCase):
         self.assertEqual(detect._scope("index=*"), {})
         self.assertEqual(detect._scope('index=os sourcetype="auth*"'), {"index": ["os"], "sourcetype": ["auth*"]})
         self.assertIsNone(detect._scope("index=os host=srv01"))
+        self.assertIsNone(detect._scope(None))                       # audit C2: not recorded is not index=*
 
 
 if __name__ == "__main__":

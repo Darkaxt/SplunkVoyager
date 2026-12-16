@@ -5,11 +5,13 @@ needed, of which entity, from which source, over which window, why it is missing
 
 A state rests only on what the searches record, one finished search (or backfill slice) at a time: which key entity
 it searched over which range and which sources (its base search), the hours each source held its events (the stage-1
-counts) and which sources it pulled. Each slice is classified on its own before equal states are joined. So, per
-source and stretch of the needed window:
+counts) and which sources it pulled. Where slices overlap, each stretch takes the strongest proof of any of them
+(pulled, then held but not pulled, then held none), whatever their order. So, per source and stretch of the needed
+window:
 
 - "not searched": the entity was never searched, not over this stretch, or not in this source (a narrower base
-  search, or one that cannot be read); a slice that did not finish covers nothing;
+  search, or one whose reach is not known: its hits show part of the source, not the rest); a slice that did not
+  finish covers nothing;
 - "not pulled": the source held the entity's events in these hours, that slice never pulled them;
 - "failed or cut short": the export failed or was cut short (an aggregate: every searched stretch shares it);
 - "field missing": the evidence is there, its parser does not give the field that decides it;
@@ -74,33 +76,30 @@ def _cost(state, source, entity, field):
             "no source": "add a source that records it"}[state]
 
 
-def _slice(s, source, a, b, failed):
-    """[(state, a, b)] of one source over [a, b] within one finished slice `s`, from that slice's own counts."""
-    held = sorted({float(h) for h in (s.get("hours") or {}).get(source) or () if float(h) + HOUR > a and float(h) <= b})
-    if failed:
-        return [("failed or cut short", a, b)]
-    if not held:
-        return [("nothing found" if in_scope(s.get("scope"), source) else "not searched", a, b)]
-    if source in (s.get("pulled") or ()):
-        return [("nothing found", a, b)]
-    out, at, run = [], a, None                       # each run of held hours unpulled, the hours between checked
-    for h in held + [None]:
-        if run is not None and (h is None or h > run[1]):
-            lo, hi = max(at, run[0]), min(b, run[1])
-            if lo > at:
-                out.append(("nothing found", at, lo))
-            out.append(("not pulled", lo, hi))
-            at, run = hi, None
-        if h is not None:
-            run = [h, h + HOUR] if run is None else [run[0], h + HOUR]
-    if at < b:
-        out.append(("nothing found", at, b))
-    return out
+# what one slice proves of one source over a stretch, weakest first; overlapping slices keep the strongest
+_PROOF = ("not searched", "nothing found", "not pulled", "pulled")
+
+
+def _proves(s, source, x, y):
+    """What slice `s` proves of `source` over [x, y] (inside one hour): "pulled" (its events there were pulled and
+    hold nothing that decides), "not pulled" (held, never pulled), "nothing found" (the search reached the whole
+    source and it held none) or "not searched" (it did not reach the source, or its reach is not known)."""
+    held = any(float(h) < y and float(h) + HOUR > x or float(h) <= x < float(h) + HOUR
+               for h in (s.get("hours") or {}).get(source) or ())
+    scope = s.get("scope")
+    if held and source not in (s.get("pulled") or ()):
+        return "not pulled"
+    if scope is None:                                # a narrower base search of unknown reach: its hits are a subset
+        return "not searched"
+    if held:
+        return "pulled"
+    return "nothing found" if in_scope(scope, source) else "not searched"
 
 
 def _stretches(entity, source, t0, t1, scopes, failed):
-    """[(state, a, b)] of one source over the needed window [t0, t1], from the finished slices searching `entity`:
-    each slice classified on its own, the rest "not searched", equal neighbours joined."""
+    """[(state, a, b)] of one source over the needed window [t0, t1], from the finished slices searching `entity`.
+    The window is cut at every slice bound and held hour; each segment takes the strongest proof of the slices
+    covering it (in any order), the rest "not searched"; equal neighbours are joined."""
     mine = []
     for s in scopes:
         r = s.get("range") or ()
@@ -108,24 +107,28 @@ def _stretches(entity, source, t0, t1, scopes, failed):
             continue
         a, b = float(r[0]), float(r[1])
         if (a < t1 and b > t0) or (t0 == t1 and a <= t0 < b):
-            mine.append((max(t0, a), min(t1, b), s))
-    pieces, at = [], t0
-    for a, b, s in sorted(mine, key=lambda x: x[0]):
-        a = max(a, at)
-        if b < a or (b == a and pieces):
-            continue
-        if a > at:
-            pieces.append(("not searched", at, a))
-        pieces.extend(_slice(s, source, a, b, failed))
-        at = b
-    if at < t1 or not pieces:
-        pieces.append(("not searched", at, t1))
+            mine.append((a, b, s))
+    cuts = {t0, t1}
+    for a, b, s in mine:
+        cuts.update(x for x in (a, b) if t0 < x < t1)
+        for h in (s.get("hours") or {}).get(source) or ():
+            cuts.update(x for x in (float(h), float(h) + HOUR) if t0 < x < t1)
+    cuts = sorted(cuts)
+    segs = list(zip(cuts, cuts[1:])) or [(t0, t1)]
     out = []
-    for st, a, b in pieces:
-        if out and out[-1][0] == st and out[-1][2] == a:
-            out[-1] = (st, out[-1][1], b)
+    for x, y in segs:
+        over = [s for a, b, s in mine if a <= x and (y <= b if y > x else x < b)]
+        if not over:
+            st = "not searched"
+        elif failed:
+            st = "failed or cut short"
         else:
-            out.append((st, a, b))
+            st = max((_proves(s, source, x, y) for s in over), key=_PROOF.index)
+            st = "nothing found" if st == "pulled" else st
+        if out and out[-1][0] == st and out[-1][2] == x:
+            out[-1] = (st, out[-1][1], y)
+        else:
+            out.append((st, x, y))
     return out
 
 
