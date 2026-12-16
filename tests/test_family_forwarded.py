@@ -47,8 +47,10 @@ def _selection(records, name):
 
 
 @pytest.mark.parametrize('encode', [str, _base64, _percent], ids=['plain', 'base64', 'percent'])
-def test_forwarded_endpoint_xml_scoped_to_machine_and_agent(encode):
-    raw = encode(_WIN)
+@pytest.mark.parametrize('wrapper', ['Agent', 'SensorProduct'])
+def test_forwarded_endpoint_xml_scoped_to_machine_and_product(encode, wrapper):
+    raw = encode(_WIN.replace('<Agent release="2.3">', f'<{wrapper} release="2.3"><Build>14</Build>')
+                 .replace('</Agent>', f'</{wrapper}>'))
     _selection([raw], 'windows')
     fam, got = read({'_raw': raw}, 'windows')
     assert got == {'computer': 'desk.example', 'endpoint_event_id': '4720'}

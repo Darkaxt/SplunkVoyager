@@ -25,11 +25,15 @@ def _endpoint_xml(raw):
     machines = root.findall("{*}MachineInfo")
     if not machines:
         return None
-    events = root.findall("{*}Agent/{*}Event")
-    if len(machines) != 1 or len(events) != 1:
+    if len(machines) != 1:
         return {}       # no unique endpoint context; do not treat this as native XML
-    computer = machines[0].findtext("{*}MachineName", "").strip()
-    os_name = machines[0].findtext("{*}OSName", "").strip()
+    machine = machines[0]
+    # Product names vary; the Event belongs directly to a sibling of the machine metadata.
+    events = [event for section in root if section is not machine for event in section.findall("{*}Event")]
+    if len(events) != 1:
+        return {}
+    computer = machine.findtext("{*}MachineName", "").strip()
+    os_name = machine.findtext("{*}OSName", "").strip()
     event = events[0]
     if computer.lower() in SKIP or not _WINDOWS_OS.match(os_name) or event.find("{*}Severity") is None:
         return {}
@@ -99,7 +103,7 @@ class Windows(Family):
         '<EventID[^>]*>\\d{1,5}<',
         '\\bMicrosoft-Windows-[A-Za-z-]+',
     )
-    version = 8
+    version = 9
     fields = ("event_id", "endpoint_event_id", "computer", "channel", "target_account", "target_domain", "subject_account",
               "subject_domain", "subject_logon_id", "target_logon_id", "logon_type", "auth_package",
               "logon_process", "lm_package", "key_length", "elevated_token", "impersonation_level",
