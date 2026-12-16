@@ -2192,10 +2192,8 @@ class Incident(Analyzer):
         ed = Path(options["entities_dir"])
         plog = _make_plog(options.get("log"))
         plog.emit("Starting incident report generation...", stage="Incident report: starting")
-        res, model, wins, lg = prepare(ed, log=plog)
-        from voyager.analyzers.auth import facts_of
-        lg_facts = facts_of(lg)         # all the logon events are needed for: not held through workbook and workspace
-        del lg
+        auth_handoff = {}
+        res, model, wins, lg_facts = prepare(ed, log=plog, auth_handoff=auth_handoff)
         title = options.get("title") or self.title
         out = Path(out_dir)
         from voyager import cred_seeds
@@ -2224,7 +2222,7 @@ class Incident(Analyzer):
         plog.emit("Stage 6/7: running workspace deep analyzers & saving workspace...",
                   stage="Incident report: workspace analyzers")
         # spec R8: the workspace's one store, its live report; E(h): one generation, committed at once
-        gen, saved = workspace.save(ed, res, model, render, title=title, log=plog)
+        gen, saved = workspace.save(ed, res, model, render, title=title, log=plog, auth_projection=auth_handoff.pop("projection", None))
         _write(out / "incident_report.md", _outside(markdown(title, res, model), "\n## Credentials found", "\n## ",
                                                     cmask))
         _write(out / "incident_report.html", pages["html"])
@@ -2267,13 +2265,84 @@ def _outside(text, start, end, mask):
     return mask(text[:a]) + text[a:b] + mask(text[b:])
 
 
-def prepare(ed, res=None, log=None):
-    """(res, model, windows, logon events) of the investigation whose entities folder is ed: the anomalies'
-    detections (res, when given, is not changed), the logon steps among them in time order (J5), the model, and what
-    each anomalous window holds (J4). Only the logon events are held; the workbook streams the rest."""
+def _prepare_auth(ed, seeds, plog, started, handoff):
+    from voyager.analyzers.auth import FactCollector, report, store
+    from voyager.analyzers.auth.replay import FailureReplay
+    from voyager.analyzers.incident import coverage, logons, temporal
+
+    projection = temporal._AuthProjection() if handoff is not None else None
+    locks = temporal._AuthLockoutCollector()
+    facts = FactCollector() if handoff is not None else None
+    n_ev = 0
+    auth_err = ""
+    with FailureReplay() as replay:
+        findings = logons.StreamingSteps(replay, seeds)
+        acct_hr, times, src_hosts = {}, {}, set()
+
+        def measured():
+            nonlocal n_ev, auth_err
+            stream = store.events(ed, observe=projection.observe if projection is not None else None, intern=False)
+            try:
+                while True:
+                    try:
+                        ev = next(stream)
+                    except StopIteration:
+                        break
+                    except Exception as exc:  # noqa: BLE001 - preserve partial coverage from the auth reader
+                        auth_err = f"Auth event read failed ({type(exc).__name__})"
+                        break
+                    locks.observe(ev)
+                    n_ev += 1
+                    if n_ev % 50000 == 0:
+                        plog.pulse("Incident report: reading auth events",
+                                   f"Stage 2/7: {n_ev:,} auth events loaded ({plog.elapsed(started)})...", done=n_ev)
+                    if ev["kind"] == "logon":
+                        findings.observe(ev)
+                        if facts is not None:
+                            facts.add(ev)
+                        t, result = ev["t"], ev["result"]
+                        if t is not None:
+                            if ev.get("account"):
+                                ak = str(ev["account"]).strip().lower()
+                                hc = acct_hr.setdefault(ak, {}).setdefault(int(t // 3600) * 3600, [0, 0, 0])
+                                hc[result != "success"] += 1
+                                hc[2] += result == "locked"
+                            times.setdefault(ev.get("sourcetype") or "", [[], []])[result != "success"].append(t)
+                        for v in (ev.get("src_host"), ev.get("src_ip")):
+                            if v and not re.fullmatch(r"[0-9.]+|.*:.*", v):
+                                src_hosts.add(v)
+                    yield ev
+
+            finally:
+                stream.close()
+
+        lk_ctx = None
+
+        def final_context():
+            nonlocal lk_ctx
+            lk_ctx = locks.finish()
+            return lk_ctx
+
+        an = report.analyse(measured(), lockout_ctx=final_context, ordered=True)
+        steps, after = findings.finish(lk_ctx)
+        auth_facts = facts.finish() if facts is not None else None
+        if handoff is not None and not auth_err:
+            handoff["projection"] = projection
+    rows = logons.account_rows(an)
+    data = {"analysis": an, "after": after, "rows": rows,
+            "acct_hourly": {k: [[h, *c] for h, c in sorted(v.items())] for k, v in acct_hr.items()},
+            "times": times, "src_hosts": sorted(src_hosts)}
+    cov = coverage.make("logons", eligible=n_ev, scanned=n_ev, skipped=0, failed=int(bool(auth_err)),
+                        found=len(steps), reason=auth_err)
+    plog.emit(f"Stage 2/7 done in {plog.elapsed(started)}: {n_ev:,} auth events ({an['logons']:,} logons, "
+              f"{len(rows):,} account/host rows)")
+    return steps, cov, auth_facts, data
+
+
+def prepare(ed, res=None, log=None, *, auth_handoff=None):
+    """(res, model, windows, optional auth facts); never hold the source auth events in memory."""
     from voyager.analyzers.anomalies import detect
-    from voyager.analyzers.auth import store
-    from voyager.analyzers.incident import logons, network, window
+    from voyager.analyzers.incident import network, window
     ed = Path(ed)
     plog = _make_plog(log)
     t1 = time.perf_counter()
@@ -2293,35 +2362,11 @@ def prepare(ed, res=None, log=None):
     splunk_cov = coverage.splunk_export_coverage(ed)
     t2 = time.perf_counter()
     plog.emit("Stage 2/7: loading authentication & logon events...", stage="Incident report: reading auth events")
-    all_auth = []
-    auth_failed = 0
-    auth_err = ""
-    try:
-        for n_ev, ev in enumerate(store.events(ed), 1):
-            all_auth.append(ev)
-            if n_ev % 50000 == 0:
-                plog.pulse("Incident report: reading auth events",
-                           f"Stage 2/7: {n_ev:,} auth events loaded ({plog.elapsed(t2)})...", done=n_ev)
-    except Exception as exc:                             # noqa: BLE001 - record explicit failure, never silent zero
-        auth_failed = 1
-        auth_err = f"Auth event read failed ({type(exc).__name__})"
-    from voyager.analyzers.incident import temporal as _temporal
-    lk_ctx = _temporal.build_auth_lockout_context(all_auth)
-    lg = [e for e in all_auth if e["kind"] == "logon"]
     seeds = _seed_values(ed)
-    logon_steps = logons.steps(lg, seeds=seeds, all_events=all_auth, lockout_ctx=lk_ctx)
+    logon_steps, logon_cov, auth_facts, logon_data = _prepare_auth(ed, seeds, plog, t2, auth_handoff)
     for i, f in enumerate(logon_steps):
         f["id"] = f"l{i + 1}"
         res["findings"].append(f)
-    logon_cov = coverage.make(
-        "logons",
-        eligible=len(all_auth),
-        scanned=len(all_auth),
-        skipped=0,
-        failed=auth_failed,
-        found=len(logon_steps),
-        reason=auth_err,
-    )
     from voyager.analyzers.incident import kerberos as _kerb
     try:
         ka = _kerb.analyze_kerberos(ed)
@@ -2341,28 +2386,7 @@ def prepare(ed, res=None, log=None):
     }
     res["findings"].sort(key=lambda f: (f["t0"] if f["t0"] is not None else float("inf"),
                                         SEV_ORDER.get(f["sev"], 2), f["cat"], f["source"]))
-    an = logons.analysis(all_auth, lockout_ctx=lk_ctx)
-    acct_hr = {}
-    for e in lg:
-        if e.get("t") is not None and e.get("account"):
-            ak = str(e["account"]).strip().lower()
-            hr = int(e["t"] // 3600) * 3600
-            hc = acct_hr.setdefault(ak, {}).setdefault(hr, [0, 0, 0])
-            if e["result"] == "success":
-                hc[0] += 1
-            elif e["result"] == "locked":
-                hc[1] += 1
-                hc[2] += 1
-            else:
-                hc[1] += 1
-    res["logons"] = {"analysis": an, "after": logons.after_failures(lg, all_events=all_auth, lockout_ctx=lk_ctx), "rows": logons.account_rows(an),
-                     "acct_hourly": {k: [[h, c[0], c[1], c[2]] for h, c in sorted(v.items())] for k, v in acct_hr.items()},
-                     "times": logon_times(lg),
-                     # the named sources (a parser may file a name as the address): the digest's placeholders
-                     "src_hosts": sorted({v for e in lg for v in (e.get("src_host"), e.get("src_ip"))
-                                          if v and not re.fullmatch(r"[0-9.]+|.*:.*", v)})}
-    plog.emit(f"Stage 2/7 done in {plog.elapsed(t2)}: {len(all_auth):,} auth events ({len(lg):,} logons, "
-              f"{len(res['logons']['rows']):,} account/host rows)")
+    res["logons"] = logon_data
 
     t3 = time.perf_counter()
     plog.emit("Stage 3/7: building attack model & extracting credentials...", stage="Incident report: model & credentials")
@@ -2396,7 +2420,7 @@ def prepare(ed, res=None, log=None):
     from voyager.analyzers.incident import episodes
     model["episodes"] = episodes.build(res, model, seeds)                      # spec R5, R6: one episode model
     plog.emit(f"Stage 4/7 done in {plog.elapsed(t4)}: {len(model['episodes']['all']):,} episodes built")
-    return res, model, wins, lg
+    return res, model, wins, auth_facts
 
 
 WINDOW_COLS = ["Ref", "What", "Source", "Window from (UTC)", "Window to (UTC)", "Type", "Value", "Events in window",

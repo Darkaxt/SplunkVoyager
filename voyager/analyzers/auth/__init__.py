@@ -11,34 +11,44 @@ from voyager.analyzers.base import Analyzer
 def facts_of(events):
     """Entities (sources, accounts on a host, hosts) and relations (a source's logons to an account, an account's
     host) of the logon events, for the shared graph."""
-    ents, rels = {}, {}
+    facts = FactCollector()
+    for e in events:
+        facts.add(e)
+    return facts.finish()
 
-    def ent(kind, eid, **attributes):
-        ents.setdefault((kind, eid), {"kind": kind, "id": eid, "attributes": attributes})
+
+class FactCollector:
+    def __init__(self):
+        self.ents, self.rels = {}, {}
+
+    def _ent(self, kind, eid, **attributes):
+        self.ents.setdefault((kind, eid), {"kind": kind, "id": eid, "attributes": attributes})
         return f"{kind}:{eid}"
 
-    def rel(source, target, kind, t):
-        r = rels.get((source, target, kind))
+    def _rel(self, source, target, kind, t):
+        r = self.rels.get((source, target, kind))
         if r is None:
-            r = rels[(source, target, kind)] = {"source": source, "target": target, "kind": kind, "first": None,
-                                                "last": None, "count": 0, "evidence": "auth_events.xlsx"}
+            r = self.rels[(source, target, kind)] = {"source": source, "target": target, "kind": kind, "first": None,
+                                                     "last": None, "count": 0, "evidence": "auth_events.xlsx"}
         r["count"] += 1
         if t is not None:
             r["first"] = t if r["first"] is None else min(r["first"], t)
             r["last"] = t if r["last"] is None else max(r["last"], t)
 
-    for e in events:
+    def add(self, e):
         if e["kind"] != "logon":
-            continue
+            return
         th = e["target_host"] or ""
-        acc = ent("account", f"{e['account']}@{th}", name=e["account"], host=th)
-        src = (ent("ip", e["src_ip"]) if e["src_ip"] else ent("host", e["src_host"]) if e["src_host"]
-               else ent("source", "(unknown)"))
-        rel(src, acc, f"logon {e['result']}", e["t"])
+        acc = self._ent("account", f"{e['account']}@{th}", name=e["account"], host=th)
+        src = (self._ent("ip", e["src_ip"]) if e["src_ip"] else self._ent("host", e["src_host"]) if e["src_host"]
+               else self._ent("source", "(unknown)"))
+        self._rel(src, acc, f"logon {e['result']}", e["t"])
         if th:
-            rel(acc, ent("host", th), "account on", e["t"])
-    return sorted(ents.values(), key=lambda x: (x["kind"], x["id"])), \
-        sorted(rels.values(), key=lambda x: (x["source"], x["target"], x["kind"]))
+            self._rel(acc, self._ent("host", th), "account on", e["t"])
+
+    def finish(self):
+        return (sorted(self.ents.values(), key=lambda x: (x["kind"], x["id"])),
+                sorted(self.rels.values(), key=lambda x: (x["source"], x["target"], x["kind"])))
 
 
 class Auth(Analyzer):

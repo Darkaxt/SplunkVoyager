@@ -1,7 +1,7 @@
 """The logons (J5), from the auth analyzer's events: two kinds of step, and what the summary and the Logons section
 say. Password guessing: a source with at least GUESS_MIN failed logons within GUESS_WINDOW seconds. Logon after
 failed attempts: an account's first successful logon after failed ones."""
-from collections import Counter
+from collections import Counter, deque
 import ipaddress
 
 from voyager.analyzers.auth import report as auth_report
@@ -91,22 +91,37 @@ def steps(logons, seeds=None, all_events=None, lockout_ctx=None):
         if peak < GUESS_MIN:
             continue
         burst = fails[lo:hi + 1]                 # the step is the burst; the source's other failures are told
-        accts = sorted({e["account"] for e in burst})
-        name = "an unnamed source" if src == "(unknown)" else src
-        rest = (f"; {len(fails):,} failed logons in all from {auth_report.utc(fails[0]['t'])} UTC to "
-                f"{auth_report.utc(fails[-1]['t'])} UTC" if len(fails) > peak else "")
-        out.append(_finding("auth.guessing", "Password guessing", "medium", GUESS_CRITERION, burst, burst[0]["t"],
-                            burst[-1]["t"], peak,
-                            f"{peak:,} failed logons within {GUESS_WINDOW // 60} minutes from "
-                            f"{auth_report.utc(burst[0]['t'])} UTC, from {name}; accounts: {', '.join(accts)}{rest}",
-                            accts, [src] if src != "(unknown)" else []))
+        out.append(_guessing_finding(src, burst, len(fails), fails[0]["t"], fails[-1]["t"]))
     for a in after_failures(logons, all_events=all_events, lockout_ctx=lockout_ctx):
-        out.append(_finding("auth.valid", "Logon after failed attempts", "high", VALID_CRITERION, a["events"], a["t"],
-                            a["t"], 1, f"{a['account']} on {a['host'] or 'an unnamed host'} from {a['src']} after "
-                                       f"{_plural(a['failed'], 'failed attempt')}"
-                                       + ("; after a lockout" if a.get("unmitigated_lockout")
-                                          else ""), [a["account"]],
-                            [a["src"]] if a["src"] != "(unknown)" else []))
+        out.append(_valid_finding(a))
+    out.extend(_external_findings(logons, seeds))
+    return sorted(out, key=lambda f: f["t0"])
+
+
+def _guessing_finding(src, burst, total, first, last):
+    peak = len(burst)
+    accts = sorted({e["account"] for e in burst})
+    name = "an unnamed source" if src == "(unknown)" else src
+    rest = (f"; {total:,} failed logons in all from {auth_report.utc(first)} UTC to "
+            f"{auth_report.utc(last)} UTC" if total > peak else "")
+    return _finding("auth.guessing", "Password guessing", "medium", GUESS_CRITERION, burst, burst[0]["t"],
+                        burst[-1]["t"], peak,
+                        f"{peak:,} failed logons within {GUESS_WINDOW // 60} minutes from "
+                        f"{auth_report.utc(burst[0]['t'])} UTC, from {name}; accounts: {', '.join(accts)}{rest}",
+                        accts, [src] if src != "(unknown)" else [])
+
+
+def _valid_finding(a):
+    return _finding("auth.valid", "Logon after failed attempts", "high", VALID_CRITERION, a["events"], a["t"],
+                        a["t"], 1, f"{a['account']} on {a['host'] or 'an unnamed host'} from {a['src']} after "
+                                   f"{_plural(a['failed'], 'failed attempt')}"
+                                   + ("; after a lockout" if a.get("unmitigated_lockout")
+                                      else ""), [a["account"]],
+                        [a["src"]] if a["src"] != "(unknown)" else [])
+
+
+def _external_findings(logons, seeds):
+    out = []
     if seeds:
         seeds_low = {str(s).strip().lower() for s in seeds if str(s).strip()}
         seeds_bare = {s.rsplit("\\", 1)[-1].split("@", 1)[0] for s in seeds_low if len(s.rsplit("\\", 1)[-1].split("@", 1)[0]) >= 2}
@@ -129,7 +144,7 @@ def steps(logons, seeds=None, all_events=None, lockout_ctx=None):
                 f"{acct_shown} logged on {_plural(len(evs), 'time')} from external IP {ip}",
                 [acct_shown], [ip],
             ))
-    return sorted(out, key=lambda f: f["t0"])
+    return out
 
 
 def after_failures(logons, all_events=None, lockout_ctx=None):
@@ -143,9 +158,6 @@ def after_failures(logons, all_events=None, lockout_ctx=None):
         if lockout_ctx is not None
         else temporal.build_auth_lockout_context(all_events if all_events is not None else logons)
     )
-    resolve_ev = lk_ctx["resolve_event"]
-    reacts_by_p = lk_ctx["reacts_by_principal"]
-
     seq = {}
     for e in logons:
         if e["t"] is not None:
@@ -160,13 +172,7 @@ def after_failures(logons, all_events=None, lockout_ctx=None):
                 continue
             if fails and (not known or _src(e) not in known):
                 et = float(e["t"])
-                active_fails = []
-                for fe in fails:
-                    if fe["result"] == "locked":
-                        fcp = resolve_ev(fe)
-                        if fcp and temporal.classify_lockout_at(fcp, et, {fcp: [float(fe["t"])]}, reacts_by_p)[0] == "unlocked":
-                            continue
-                    active_fails.append(fe)
+                active_fails = list(_active_failures(fails, et, lk_ctx))
                 if active_fails:
                     out.append({
                         "account": acct, "host": host, "t": e["t"], "src": _src(e),
@@ -176,6 +182,85 @@ def after_failures(logons, all_events=None, lockout_ctx=None):
             known.add(_src(e))
             fails = []
     return out
+
+
+def _active_failures(fails, et, lk_ctx):
+    from voyager.analyzers.incident import temporal
+
+    resolve_ev = lk_ctx["resolve_event"]
+    reacts_by_p = lk_ctx["reacts_by_principal"]
+    for fe in fails:
+        if fe["result"] == "locked":
+            fcp = resolve_ev(fe)
+            if fcp and temporal.classify_lockout_at(fcp, et, {fcp: [float(fe["t"])]}, reacts_by_p)[0] == "unlocked":
+                continue
+        yield fe
+
+
+class StreamingSteps:
+    """Scan chronologically; hold only selected successes and spool timed failures."""
+
+    def __init__(self, replay, seeds):
+        self.replay = replay
+        self.seeds = seeds
+        self.seeds_low = {str(s).strip().lower() for s in seeds or () if str(s).strip()}
+        self.seeds_bare = {v for s in self.seeds_low if len(v := s.rsplit("\\", 1)[-1].split("@", 1)[0]) >= 2}
+        self.external = []
+        self.known = {}
+        self.pending = {}
+        self.candidates = {}
+
+    def observe(self, e):
+        if e["t"] is None:
+            return
+        k = e["account"], e.get("target_host") or ""
+        src = _src(e)
+        if e["result"] != "success":
+            seq = self.replay.add(e, *k, src)
+            self.pending.setdefault(k, seq)
+            return
+        first_fail = self.pending.pop(k, None)
+        known = self.known.setdefault(k, set())
+        if first_fail is not None and src not in known:
+            self.candidates.setdefault(k, []).append((first_fail, self.replay.seq, e, src))
+        known.add(src)
+        if _matches_seed(e["account"], self.seeds_low, self.seeds_bare) and _is_external_ip(e.get("src_ip")):
+            self.external.append(e)
+
+    def finish(self, lk_ctx):
+        replay = self.replay
+        out = []
+        replay.index()
+        for (src, unnamed), rows in replay.guessing():
+            recent = deque()
+            first = None
+            total = count = peak = 0
+            for _, _, rowid, t in rows:
+                first = t if first is None else first
+                total += 1
+                while recent and t - recent[0][0] > GUESS_WINDOW:
+                    count -= recent.popleft()[2]
+                if recent and recent[-1][0] == t:
+                    recent[-1][2] += 1
+                else:
+                    recent.append([t, rowid, 1])
+                count += 1
+                if count > peak:
+                    peak, lo, hi = count, recent[0][1], rowid
+            if peak >= GUESS_MIN:
+                out.append(_guessing_finding(src, list(replay.guess_range(src, unnamed, lo, hi)), total, first, t))
+
+        after = []
+        for (acct, host), successes in sorted(self.candidates.items()):
+            for first, last, ev, src in successes:
+                active = list(_active_failures(replay.account_range(acct, host, first, last), float(ev["t"]), lk_ctx))
+                if active:
+                    after.append({"account": acct, "host": host, "t": ev["t"], "src": src,
+                                  "failed": len(active), "events": active + [ev],
+                                  "unmitigated_lockout": any(e["result"] == "locked" for e in active)})
+        out.extend(_valid_finding(a) for a in after)
+        out.extend(_external_findings(self.external, self.seeds))
+        return sorted(out, key=lambda f: f["t0"]), after
 
 
 def analysis(events, lockout_ctx=None):

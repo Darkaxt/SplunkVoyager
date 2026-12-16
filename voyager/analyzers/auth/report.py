@@ -16,7 +16,9 @@ import argparse
 import html
 import sys
 import time
-from collections import Counter, defaultdict
+from array import array
+from collections import Counter, defaultdict, deque
+from itertools import chain
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -62,7 +64,194 @@ def _src(e):
     return e["src_ip"] or e["src_host"] or "(unknown)"
 
 
-def analyse(events, lockout_ctx=None):
+def analyse(events, lockout_ctx=None, *, ordered=False):
+    if not ordered:
+        return _analyse_unordered(events, lockout_ctx)
+    from voyager.analyzers.incident import temporal
+
+    acc = defaultdict(lambda: {"n": Counter(), "first": {}, "last": {}, "src": Counter(),
+                               "os_users": Counter(), "via": Counter(), "codes": Counter(), "groups": {},
+                               "first_failure": None, "last_failure": None, "failed": False,
+                               "last_timed_success": None, "after_failure": None,
+                               "successes": {}, "locks": {}})
+    srcs = defaultdict(lambda: {"n": Counter(), "accounts": set(), "failed_accounts": Counter(), "targets": set(),
+                                "first": None, "last": None, "hosts": set(), "recent": deque(), "peak": 0,
+                                "zero": 0, "near_zero": Counter(), "in_window": 0})
+    conn = defaultdict(lambda: {"n": Counter(), "first": None, "last": None})
+    out = defaultdict(lambda: {"n": 0, "first": None, "last": None})
+    alerts, hourly = {}, defaultdict(Counter)
+    totals, by_st = Counter(), Counter()
+    count, untimed, first, last = 0, 0, None, None
+    for e in events:
+        kind, t = e["kind"], e["t"]
+        if kind == "connection":
+            c = conn[(e["src_ip"], e["src_host"], e["os_user"], e["program"], e["target"], e["target_host"])]
+            c["n"][f"{e['code']} {e['meaning']}"] += 1
+            c["first"] = c["first"] or t
+            c["last"] = t
+        elif kind == "outbound failure":
+            o = out[(e["src_host"], e["target_host"], e["target"], f"{e['code']} {e['meaning']}")]
+            o["n"] += 1
+            o["first"] = o["first"] or t
+            o["last"] = t
+        elif kind == "alert logon":
+            _add_group(alerts, e, ALERT_KEY)
+        if kind != "logon":
+            continue
+        result = e["result"]
+        count += 1
+        totals[result] += 1
+        by_st[e["sourcetype"]] += 1
+        if t is None:
+            untimed += 1
+        else:
+            first = t if first is None else first
+            last = t
+            if t:
+                hourly[int(t // 3600) * 3600][result] += 1
+        a = acc[e["account"], e["target"], e["target_host"]]
+        a["n"][result] += 1
+        a["first"].setdefault(result, t)
+        a["last"][result] = t
+        src = _src(e)
+        a["src"][src + (f" ({e['src_host']})" if e["src_ip"] and e["src_host"] else "")] += 1
+        if e["os_user"]:
+            a["os_users"][e["os_user"]] += 1
+        if e["via"]:
+            a["via"][e["via"]] += 1
+        a["codes"][f"{e['code']} {e['meaning']}"] += 1
+        _add_group(a["groups"], e, EVENT_KEY)
+        if result == "success" and t is not None:
+            a["last_timed_success"] = t
+            if a["failed"] and a["first_failure"] is not None and a["after_failure"] is None:
+                a["after_failure"] = t
+            ident = temporal._auth_identity(e)
+            successes = a["successes"].get(ident)
+            if successes is None:
+                successes = a["successes"][ident] = []
+            if not successes or successes[-1][-1] != t:
+                if not successes or type(successes[-1][0]) is not type(t):
+                    successes.append(array("q" if type(t) is int else "d"))
+                successes[-1].append(t)
+        elif result != "success":
+            if not a["failed"]:
+                a["failed"], a["first_failure"] = True, t
+                if t is not None and a["last_timed_success"] == t:
+                    a["after_failure"] = t    # same-time success may appear before the first failure
+            a["last_failure"] = t
+            if result == "locked" and t is not None:
+                a["locks"][temporal._auth_identity(e)] = float(t)
+
+        s = srcs[src]
+        s["n"][result] += 1
+        s["accounts"].add(e["account"])
+        s["targets"].add(e["target"] or e["target_host"])
+        if e["src_host"] and e["src_ip"]:
+            s["hosts"].add(e["src_host"])
+        if result != "success":
+            s["failed_accounts"][e["account"]] += 1
+            if t is None:
+                s["zero"] += 1
+            else:
+                recent = s["recent"]
+                while recent and t - recent[0][0] > 600:
+                    s["in_window"] -= recent.popleft()[1]
+                if recent and recent[-1][0] == t:
+                    recent[-1][1] += 1
+                else:
+                    recent.append([t, 1])
+                s["in_window"] += 1
+                s["peak"] = max(s["peak"], s["in_window"])
+                if -600 <= t <= 600:
+                    s["near_zero"][t] += 1
+        s["first"] = t if s["first"] is None else s["first"]
+        s["last"] = t
+
+    lk_ctx = lockout_ctx()
+    resolver = lk_ctx["resolver"]
+    lks_by_p = lk_ctx["lockouts_by_principal"]
+    reacts_by_p = lk_ctx["reacts_by_principal"]
+
+    def canonical(ident):
+        a, d, h, sid = ident
+        return resolver.resolve(a, domain=d, host=h, sid=sid)
+
+    accounts = []
+    for (account, target, th), a in acc.items():
+        locked_t = a["first"].get("locked")
+        succ_after, succ_after_lock = a["after_failure"], None
+        if lks_by_p:
+            for ident, runs in a["successes"].items():
+                cp = canonical(ident)
+                if cp not in lks_by_p:
+                    continue
+                for t in chain.from_iterable(runs):
+                    if succ_after_lock is not None and t >= succ_after_lock:
+                        break
+                    if temporal.classify_lockout_at(cp, t, lks_by_p, reacts_by_p)[0] == "compromise":
+                        succ_after_lock = t
+                        break
+        locks = {}
+        if succ_after_lock is None:
+            for ident, t in a["locks"].items():
+                cp = canonical(ident)
+                if cp:
+                    locks[cp] = [max(t, locks[cp][0]) if cp in locks else t]
+        unlocked_after_lock = bool(locks) and all(
+            temporal.classify_lockout_at(cp, float("inf"), locks, reacts_by_p)[0] == "unlocked" for cp in locks)
+        accounts.append({"account": account, "target": target, "target_host": th,
+                         **{r: a["n"][r] for r in RESULTS}, "attempts": sum(a["n"].values()),
+                         "first_failure": a["first_failure"], "last_failure": a["last_failure"],
+                         "first_locked": locked_t, "first_success": a["first"].get("success"),
+                         "last_success": a["last"].get("success"),
+                         "success_after_failure": succ_after,
+                         "success_after_lock": succ_after_lock,
+                         "unlocked_after_lock": unlocked_after_lock,
+                         "sources": a["src"].most_common(), "os_users": a["os_users"].most_common(),
+                         "via": a["via"].most_common(), "codes": a["codes"].most_common(),
+                         "groups": sorted(a["groups"].values(),
+                                          key=lambda g: (g["result"] == "success", g["first"] is None, g["first"] or 0))})
+    accounts.sort(key=lambda a: (-(a["invalid credentials"] + a["locked"] + a["expired"] + a["other failure"]), a["account"]))
+
+    sources = []
+    for k, s in srcs.items():
+        peak = s["peak"]
+        if s["zero"]:
+            # The historical missing-time sentinel is timestamp zero, even though untimed rows arrive last.
+            peak = max(peak, s["zero"] + _zero_peak(s["near_zero"]))
+        fails = sum(v for r, v in s["n"].items() if r != "success")
+        sources.append({"source": k, "hosts": sorted(s["hosts"]), **{r: s["n"][r] for r in RESULTS}, "failures": fails,
+                        "accounts": len(s["accounts"]), "failed_accounts": len(s["failed_accounts"]),
+                        "targets": len(s["targets"]), "target_list": sorted(t for t in s["targets"] if t),
+                        "first": s["first"], "last": s["last"], "peak_10min": peak,
+                        "max_per_account": max(s["failed_accounts"].values(), default=0)})
+    sources.sort(key=lambda s: (-s["failures"], s["source"]))
+
+    connections = sorted(({"src_ip": k[0], "src_host": k[1], "user": k[2], "program": k[3], "service": k[4], "listener": k[5],
+                           "count": sum(v["n"].values()), "results": v["n"].most_common(), "first": v["first"], "last": v["last"]}
+                          for k, v in conn.items()), key=lambda c: -c["count"])
+    outbound = sorted(({"from": k[0], "to": k[1], "service": k[2], "error": k[3], "count": v["n"], "first": v["first"],
+                        "last": v["last"]} for k, v in out.items()), key=lambda o: -o["count"])
+    return {"accounts": accounts, "sources": sources, "hourly": sorted((h, dict(c)) for h, c in hourly.items()),
+            "connections": connections, "outbound": outbound, "alert_logons": list(alerts.values()),
+            "totals": dict(totals), "logons": count, "first": first, "last": last,
+            "untimed": untimed, "by_sourcetype": dict(by_st)}
+
+
+def _zero_peak(counts):
+    """Largest timed failure count in a ten-minute window that also contains zero."""
+    times = sorted(counts)
+    j, peak, n = 0, 0, 0
+    for i, t in enumerate(times):
+        n += counts[t]
+        while t - times[j] > 600:
+            n -= counts[times[j]]
+            j += 1
+        peak = max(peak, n)
+    return peak
+
+
+def _analyse_unordered(events, lockout_ctx=None):
     from voyager.analyzers.incident import temporal
     logons = [e for e in events if e["kind"] == "logon"]
     lk_ctx = lockout_ctx if lockout_ctx is not None else temporal.build_auth_lockout_context(events)
@@ -197,18 +386,22 @@ EVENT_KEY = ("result", "code", "meaning", "src_ip", "src_host", "os_user", "prog
 ALERT_KEY = ("target", "target_host", "account", "result", "meaning", "src_host", "src_ip", "os_user", "program")
 
 
+def _add_group(out, e, key):
+    k = tuple(e.get(f) or "" for f in key)
+    g = out.get(k)
+    if g is None:
+        g = out[k] = dict(zip(key, k), count=0, first=None, last=None, raw=e.get("raw") or "")
+    g["count"] += 1
+    t = e.get("t")
+    if t is not None:
+        g["first"] = t if g["first"] is None else min(g["first"], t)
+        g["last"] = t if g["last"] is None else max(g["last"], t)
+
+
 def _groups(events, key):
     out = {}
     for e in events:
-        k = tuple(e.get(f) or "" for f in key)
-        g = out.get(k)
-        if g is None:
-            g = out[k] = dict(zip(key, k), count=0, first=None, last=None, raw=e.get("raw") or "")
-        g["count"] += 1
-        t = e.get("t")
-        if t is not None:
-            g["first"] = t if g["first"] is None else min(g["first"], t)
-            g["last"] = t if g["last"] is None else max(g["last"], t)
+        _add_group(out, e, key)
     return list(out.values())
 
 

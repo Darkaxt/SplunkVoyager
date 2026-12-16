@@ -320,24 +320,48 @@ class OneReportTest(unittest.TestCase):
         alone = [q for q in seen if "max(val)" in q and "ent_bin" not in q]     # the source's whole map, per window
         self.assertEqual(alone, [])
 
-    def test_only_logons_stay_in_memory_and_every_auth_event_reaches_the_workbook(self):
+    def test_incident_does_not_scan_all_auth_blocks_again_for_temporal_evidence(self):
+        import sqlite3
+        from unittest import mock
+
+        reads = []
+        connect = sqlite3.connect
+
+        def traced_connect(*args, **kwargs):
+            con = connect(*args, **kwargs)
+            con.set_trace_callback(reads.append)
+            return con
+
+        out = Path(self.tmp) / "out-auth-scan"
+        out.mkdir()
+        with mock.patch.object(sqlite3, "connect", traced_connect):
+            result = self.an.analyze(None, out, {"entities_dir": str(self.ed)})
+        self.assertEqual(result["logons"], 13)
+        self.assertIn("Logon after failed attempts", (out / "incident_report.md").read_text(encoding="utf-8"))
+        sql = [" ".join(q.lower().split()) for q in reads]
+        # Workbook export and targeted witness reads are separate consumers. An unfiltered blob scan
+        # between report prepare and publication is the redundant temporal pass.
+        self.assertFalse([q for q in sql if "from auth_block" in q and "data" in q and " where " not in q])
+
+    def test_connection_events_reach_summary_and_workbook(self):
         from unittest import mock
 
         from voyager.analyzers import incident
         from voyager.analyzers.auth import store
         real = store.events
 
-        def events(ed):
-            for e in real(ed):
+        def events(ed, **kwargs):
+            for e in real(ed, **kwargs):
                 yield e
                 if e["result"] == "success":
                     yield dict(e, kind="connection", account="conn-marker")
         out = Path(self.tmp) / "out-mem"
         out.mkdir()
         with mock.patch.object(store, "events", events):
-            res, model, wins, kept = incident.prepare(self.ed)
+            res, _, _, _ = incident.prepare(self.ed)
             self.an.analyze(None, out, {"entities_dir": str(self.ed)})
-        self.assertEqual({e["kind"] for e in kept}, {"logon"})
+        self.assertEqual(res["logons"]["analysis"]["logons"], 13)
+        self.assertTrue(res["logons"]["analysis"]["connections"])
         with zipfile.ZipFile(out / "incident_events.xlsx") as z:
             book = "\n".join(z.read(n).decode("utf-8") for n in z.namelist() if n.endswith(".xml"))
         self.assertIn("conn-marker", book)

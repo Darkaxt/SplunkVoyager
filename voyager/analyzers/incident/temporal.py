@@ -37,6 +37,7 @@ import json
 import re
 import sqlite3
 import zlib
+from functools import lru_cache
 from pathlib import Path
 
 EV_TABLES = ("ev_obs", "ev_obs_occ", "ev_alias", "ev_link", "ev_hypothesis")
@@ -829,16 +830,29 @@ class PrincipalResolver:
         return sorted(out)
 
 
-def auth_event_revocation_kind(e: dict) -> str:
+def auth_event_revocation_kind(e: dict, classify=None) -> str:
     """Classify an auth store event dict using the canonical revocation/reactivation rules."""
     res_l = str(e.get("result") or "").strip().lower()
     code_s = str(e.get("code") or "").strip()
     eid = code_s.split(" ", 1)[0] if code_s else ""
     ev_kind_l = str(e.get("kind") or "logon").strip().lower()
     st_name = str(e.get("sourcetype") or "auth").strip()
+    return (classify or _auth_revocation)(st_name, eid, res_l, str(e.get("meaning") or ""), ev_kind_l)
+
+
+def _cached_auth_revocation():
+    cached = lru_cache(maxsize=2048)(_auth_revocation)
+
+    def classify(*fields):
+        return (cached if max(map(len, fields)) <= 128 else _auth_revocation)(*fields)
+
+    return classify
+
+
+def _auth_revocation(st_name, eid, result, meaning, kind):
     return revocation_kind_from_fields(
         "windows_security" if eid.isdigit() else st_name,
-        {"event_id": eid, "result": res_l, "meaning": e.get("meaning") or "", "action": ev_kind_l},
+        {"event_id": eid, "result": result, "meaning": meaning, "action": kind},
     )
 
 
@@ -873,56 +887,71 @@ def build_auth_lockout_context(events) -> dict:
     """Build ONE PrincipalResolver + canonical lockout/reactivation tables over auth store events
     so `auth/report.analyse` and `logons.after_failures` use the exact same identity and unlock
     decision as `temporal.extract_production_evidence` (zero duplicate exact-string matching)."""
-    resolver = PrincipalResolver()
-    evs_list = list(events or ())
-    for e in evs_list:
-        acct = str(e.get("account") or "").strip()
-        dom = str(e.get("target") or e.get("domain") or "").strip()
-        host = str(e.get("target_host") or e.get("host") or "").strip()
-        sid = str(e.get("sid") or e.get("target_sid") or e.get("subject_sid") or "").strip()
-        if host:
-            resolver.register_host(host)
+    collect = _AuthLockoutCollector()
+    for e in events or ():
+        collect.observe(e)
+    return collect.finish()
+
+
+class _AuthLockoutCollector:
+    def __init__(self):
+        self.resolver = PrincipalResolver()
+        self.actions = []
+        self.classify = _cached_auth_revocation()
+        self.hosts = set()
+
+    def observe(self, e):
+        ident = _auth_identity(e)
+        acct, dom, host, sid = ident
+        if host and host not in self.hosts:
+            self.hosts.add(host)
+            self.resolver.register_host(host)
         if acct:
-            resolver.observe(acct, domain=dom, host=host, sid=sid, scope=str(e.get("sourcetype") or "auth"))
-    resolver.finalize()
-
-    lockouts_by_principal: dict[str, list[float]] = {}
-    reacts_by_principal: dict[str, list[tuple[float, str, str]]] = {}
-
-    def resolve_event(e: dict) -> str:
-        return resolver.resolve(
-            str(e.get("account") or "").strip(),
-            domain=str(e.get("target") or e.get("domain") or "").strip(),
-            host=str(e.get("target_host") or e.get("host") or "").strip(),
-            sid=str(e.get("sid") or e.get("target_sid") or e.get("subject_sid") or "").strip(),
-        )
-
-    for e in evs_list:
+            self.resolver.observe(acct, domain=dom, host=host, sid=sid, scope=str(e.get("sourcetype") or "auth"))
         if e.get("t") is None:
-            continue
-        canon_p = resolve_event(e)
-        if not canon_p:
-            continue
-        ft = float(e["t"])
+            return
         if e.get("kind") == "logon" and str(e.get("result") or "").strip().lower() == "locked":
-            lockouts_by_principal.setdefault(canon_p, []).append(ft)
-            continue
-        rev_k = auth_event_revocation_kind(e)
-        if rev_k == "account_lockout":
-            lockouts_by_principal.setdefault(canon_p, []).append(ft)
-        elif rev_k in _REACTIVATION_KINDS:
-            reacts_by_principal.setdefault(canon_p, []).append((ft, rev_k, ""))
-    for cp in lockouts_by_principal:
-        lockouts_by_principal[cp].sort()
-    for cp in reacts_by_principal:
-        reacts_by_principal[cp].sort(key=lambda x: x[0])
+            rev_k = "account_lockout"
+        else:
+            rev_k = auth_event_revocation_kind(e, self.classify)
+        if rev_k == "account_lockout" or rev_k in _REACTIVATION_KINDS:
+            self.actions.append((ident, float(e["t"]), rev_k))
 
-    return {
-        "resolver": resolver,
-        "resolve_event": resolve_event,
-        "lockouts_by_principal": lockouts_by_principal,
-        "reacts_by_principal": reacts_by_principal,
-    }
+    def finish(self):
+        resolver = self.resolver
+        resolver.finalize()
+        lockouts_by_principal: dict[str, list[float]] = {}
+        reacts_by_principal: dict[str, list[tuple[float, str, str]]] = {}
+
+        def resolve_event(e: dict) -> str:
+            acct, dom, host, sid = _auth_identity(e)
+            return resolver.resolve(acct, domain=dom, host=host, sid=sid)
+
+        for (acct, dom, host, sid), ft, rev_k in self.actions:
+            canon_p = resolver.resolve(acct, domain=dom, host=host, sid=sid)
+            if not canon_p:
+                continue
+            if rev_k == "account_lockout":
+                lockouts_by_principal.setdefault(canon_p, []).append(ft)
+            else:
+                reacts_by_principal.setdefault(canon_p, []).append((ft, rev_k, ""))
+        self.actions.clear()
+        for rows in lockouts_by_principal.values():
+            rows.sort()
+        for rows in reacts_by_principal.values():
+            rows.sort(key=lambda x: x[0])
+        return {
+            "resolver": resolver,
+            "resolve_event": resolve_event,
+            "lockouts_by_principal": lockouts_by_principal,
+            "reacts_by_principal": reacts_by_principal,
+        }
+
+
+def _auth_identity(e):
+    return (str(e.get("account") or "").strip(), str(e.get("target") or e.get("domain") or "").strip(),
+            str(e.get("target_host") or e.get("host") or "").strip(),
+            str(e.get("sid") or e.get("target_sid") or e.get("subject_sid") or "").strip())
 
 
 def _canon_ent_str(val: str, alias_map: dict[tuple[str, str], str]) -> str:
@@ -2040,7 +2069,124 @@ def _extract_rev_from_raw(
     })
 
 
-def _scan_mapper_db_ro(ed: str | Path | None) -> dict:
+class _AuthProjection:
+    """The temporal auth facts, shared by prepare and standalone read-only snapshots."""
+
+    _REV_EIDS = frozenset({"4722", "4723", "4724", "4725", "4726", "4740", "4767", "4634", "4647"})
+
+    def __init__(self):
+        self.hosts, self.sources = {}, {}
+        self.host_order, self.src_order = {}, {}
+        self.revocations = []
+        self.has_rows = False
+        self.classify = _cached_auth_revocation()
+
+    def observe(self, rank, blk_id, seq, item):
+        # Legacy two-field blocks feed logon summaries but historically do not carry typed proofs.
+        if not isinstance(item, list) or len(item) < 3 or not isinstance(item[2], dict):
+            return
+        self.has_rows = True
+        t_val, ev_key, ev = item[:3]
+        order = (rank, seq)
+        host_map, src_map, revs = self.hosts, self.sources, self.revocations
+        t = float(t_val) if t_val is not None else None
+        acct_raw = str(ev.get("account") or "").strip()
+        dom_raw = str(ev.get("target") or ev.get("domain") or "").strip()
+        bare, _, _ = _parse_account_parts(acct_raw, dom_raw)
+        if not bare:
+            return
+        host_raw = str(ev.get("target_host") or ev.get("host") or "").strip()
+        host_l = host_raw.lower()
+        sid_raw = str(ev.get("sid") or ev.get("target_sid") or ev.get("subject_sid") or "").strip()
+        sid_l = sid_raw.lower()
+        st_name = str(ev.get("sourcetype") or "auth").strip()
+        res_l = str(ev.get("result") or "").strip().lower()
+        code_s = str(ev.get("code") or "").strip()
+        eid = code_s.split(" ", 1)[0] if code_s else ""
+        ev_kind_l = str(ev.get("kind") or "logon").strip().lower()
+        sess_raw = _norm_session_id(ev.get("logon_id") or ev.get("session_id"))
+        sess_l = sess_raw.lower()
+        pref = f"auth:{ev_key}" if ev_key else f"auth_block:{blk_id}:{t_val}"
+        rev_k = ""
+        if res_l != "success" or eid in self._REV_EIDS or ev_kind_l not in ("logon", "kerberos"):
+            rev_k = self.classify(st_name, eid, res_l, str(ev.get("meaning") or ""), ev_kind_l)
+            if rev_k and t is not None:
+                revs.append((order, {
+                    "raw_account": acct_raw, "domain": dom_raw, "host": host_raw, "sid": sid_raw,
+                    "t": t, "kind": rev_k, "source": st_name,
+                    "session_id": sess_raw,
+                    "summary": str(ev.get("meaning") or rev_k),
+                    "proof_ref": pref,
+                }))
+        if t is None:
+            return
+        # Non-logon account-change events (e.g. 4724 password reset) are already recorded as revocations
+        if rev_k and ev_kind_l not in ("logon", "kerberos"):
+            return
+        ev_out = OUTCOME_EFFECT if res_l == "success" else OUTCOME_FAILED
+        bid = int(t // 60)
+        acct_l = acct_raw.lower()
+        dom_l = dom_raw.lower()
+        if host_l:
+            hkey = (acct_l, dom_l, sid_l, host_l, st_name, sess_l, ev_kind_l, ev_out)
+            hst = host_map.get(hkey)
+            if hst is None:
+                self.host_order[hkey] = order
+                host_map[hkey] = [{bid: [t, t, 1, pref, pref]}, acct_raw, dom_raw, host_raw, ev_kind_l, sid_raw, sess_raw]
+            else:
+                if order < self.host_order[hkey]:
+                    self.host_order[hkey] = order
+                    hst[1:] = [acct_raw, dom_raw, host_raw, ev_kind_l, sid_raw, sess_raw]
+                bmap = hst[0]
+                b = bmap.get(bid)
+                if b is None:
+                    bmap[bid] = [t, t, 1, pref, pref]
+                else:
+                    b[2] += 1
+                    if t < b[0] or (t == b[0] and pref < b[3]):
+                        b[0] = t
+                        b[3] = pref
+                    if t > b[1] or (t == b[1] and pref < b[4]):
+                        b[1] = t
+                        b[4] = pref
+        sip_raw = str(ev.get("ip") or ev.get("src_ip") or "").strip()
+        if sip_raw and sip_raw not in ("-", "::", "0.0.0.0") and any(ch.isdigit() for ch in sip_raw):
+            skey = (sip_raw.lower(), acct_l, dom_l, sid_l, st_name, sess_l, ev_kind_l, ev_out)
+            sst = src_map.get(skey)
+            if sst is None:
+                self.src_order[skey] = order
+                src_map[skey] = [{bid: [t, t, 1, pref, pref]}, sip_raw, acct_raw, dom_raw, ev_kind_l, sid_raw, sess_raw]
+            else:
+                if order < self.src_order[skey]:
+                    self.src_order[skey] = order
+                    sst[1:] = [sip_raw, acct_raw, dom_raw, ev_kind_l, sid_raw, sess_raw]
+                bmap = sst[0]
+                b = bmap.get(bid)
+                if b is None:
+                    bmap[bid] = [t, t, 1, pref, pref]
+                else:
+                    b[2] += 1
+                    if t < b[0] or (t == b[0] and pref < b[3]):
+                        b[0] = t
+                        b[3] = pref
+                    if t > b[1] or (t == b[1] and pref < b[4]):
+                        b[1] = t
+                        b[4] = pref
+
+    def apply(self, out):
+        """Transfer these facts to the single temporal model run and drop the ordering index."""
+        out["has_auth_block"] = self.has_rows
+        out["auth_host"] = {key: self.hosts[key] for key in sorted(self.hosts, key=self.host_order.__getitem__)}
+        out["auth_src"] = {key: self.sources[key] for key in sorted(self.sources, key=self.src_order.__getitem__)}
+        out["revocations"] = [rev for _, rev in sorted(self.revocations, key=lambda row: row[0])]
+        self.hosts.clear()
+        self.sources.clear()
+        self.host_order.clear()
+        self.src_order.clear()
+        self.revocations.clear()
+
+
+def _scan_mapper_db_ro(ed: str | Path | None, auth_projection=None) -> dict:
     """Read-only streaming scan of stored mapper.db rows (`auth_block`, `anom_hit`, `kind_ex` + `sample_ev`)
     using `?mode=ro` (ZERO DDL, ZERO writes).
 
@@ -2072,120 +2218,32 @@ def _scan_mapper_db_ro(ed: str | Path | None) -> dict:
         return out
     con = None
     fam_mod_ref: list = []
-    _rev_eids = frozenset({"4722", "4723", "4724", "4725", "4726", "4740", "4767", "4634", "4647"})
+    tables = set()
     try:
         con = sqlite3.connect(f"file:{dbp.as_posix()}?mode=ro", uri=True, timeout=5.0)
         tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
 
         if "auth_block" in tables:
             out["eligible"] += 1
-            host_map = out["auth_host"]
-            src_map = out["auth_src"]
-            revs = out["revocations"]
             auth_err = False
-            loads = json.loads
-            decompress = zlib.decompress
-            for blk_id, blob in con.execute("SELECT id, data FROM auth_block ORDER BY tmin, id"):
-                if not blob:
-                    continue
-                try:
-                    lines = decompress(blob).decode("utf-8", errors="replace").splitlines()
-                except (zlib.error, OSError, ValueError) as exc:
-                    if not auth_err:
-                        out["errors"].append(f"stored evidence could not be fully read (auth_block: {type(exc).__name__})")
-                        auth_err = True
-                    continue
-                for ln in lines:
-                    if not ln:
+            if auth_projection is None:
+                auth_projection = _AuthProjection()
+                for rank, (blk_id, blob) in enumerate(con.execute("SELECT id, data FROM auth_block ORDER BY tmin, id")):
+                    if not blob:
                         continue
                     try:
-                        item = loads(ln)
-                        if not isinstance(item, list) or len(item) < 3:
+                        lines = zlib.decompress(blob).decode("utf-8", errors="replace").splitlines()
+                    except (zlib.error, OSError, ValueError) as exc:
+                        if not auth_err:
+                            out["errors"].append(f"stored evidence could not be fully read (auth_block: {type(exc).__name__})")
+                            auth_err = True
+                        continue
+                    for seq, ln in enumerate(lines):
+                        try:
+                            item = json.loads(ln)
+                        except ValueError:
                             continue
-                        t_val, ev_key, ev = item[0], item[1], item[2]
-                        if not isinstance(ev, dict):
-                            continue
-                    except ValueError:
-                        continue
-                    out["has_auth_block"] = True
-                    t = float(t_val) if t_val is not None else None
-                    acct_raw = str(ev.get("account") or "").strip()
-                    dom_raw = str(ev.get("target") or ev.get("domain") or "").strip()
-                    bare, _, _ = _parse_account_parts(acct_raw, dom_raw)
-                    if not bare:
-                        continue
-                    host_raw = str(ev.get("target_host") or ev.get("host") or "").strip()
-                    host_l = host_raw.lower()
-                    sid_raw = str(ev.get("sid") or ev.get("target_sid") or ev.get("subject_sid") or "").strip()
-                    sid_l = sid_raw.lower()
-                    st_name = str(ev.get("sourcetype") or "auth").strip()
-                    res_l = str(ev.get("result") or "").strip().lower()
-                    code_s = str(ev.get("code") or "").strip()
-                    eid = code_s.split(" ", 1)[0] if code_s else ""
-                    ev_kind_l = str(ev.get("kind") or "logon").strip().lower()
-                    sess_raw = _norm_session_id(ev.get("logon_id") or ev.get("session_id"))
-                    sess_l = sess_raw.lower()
-                    pref = f"auth:{ev_key}" if ev_key else f"auth_block:{blk_id}:{t_val}"
-                    rev_k = ""
-                    if res_l != "success" or eid in _rev_eids or ev_kind_l not in ("logon", "kerberos"):
-                        rev_k = revocation_kind_from_fields(
-                            "windows_security" if eid.isdigit() else st_name,
-                            {"event_id": eid, "result": res_l, "meaning": ev.get("meaning") or "", "action": ev_kind_l},
-                        )
-                        if rev_k and t is not None:
-                            revs.append({
-                                "raw_account": acct_raw, "domain": dom_raw, "host": host_raw, "sid": sid_raw,
-                                "t": t, "kind": rev_k, "source": st_name,
-                                "session_id": sess_raw,
-                                "summary": str(ev.get("meaning") or rev_k),
-                                "proof_ref": pref,
-                            })
-                    if t is None:
-                        continue
-                    # Non-logon account-change events (e.g. 4724 password reset) are already recorded as revocations
-                    if rev_k and ev_kind_l not in ("logon", "kerberos"):
-                        continue
-                    ev_out = OUTCOME_EFFECT if res_l == "success" else OUTCOME_FAILED
-                    bid = int(t // 60)
-                    acct_l = acct_raw.lower()
-                    dom_l = dom_raw.lower()
-                    if host_l:
-                        hkey = (acct_l, dom_l, sid_l, host_l, st_name, sess_l, ev_kind_l, ev_out)
-                        hst = host_map.get(hkey)
-                        if hst is None:
-                            host_map[hkey] = [{bid: [t, t, 1, pref, pref]}, acct_raw, dom_raw, host_raw, ev_kind_l, sid_raw, sess_raw]
-                        else:
-                            bmap = hst[0]
-                            b = bmap.get(bid)
-                            if b is None:
-                                bmap[bid] = [t, t, 1, pref, pref]
-                            else:
-                                b[2] += 1
-                                if t < b[0] or (t == b[0] and pref < b[3]):
-                                    b[0] = t
-                                    b[3] = pref
-                                if t > b[1] or (t == b[1] and pref < b[4]):
-                                    b[1] = t
-                                    b[4] = pref
-                    sip_raw = str(ev.get("ip") or ev.get("src_ip") or "").strip()
-                    if sip_raw and sip_raw not in ("-", "::", "0.0.0.0") and any(ch.isdigit() for ch in sip_raw):
-                        skey = (sip_raw.lower(), acct_l, dom_l, sid_l, st_name, sess_l, ev_kind_l, ev_out)
-                        sst = src_map.get(skey)
-                        if sst is None:
-                            src_map[skey] = [{bid: [t, t, 1, pref, pref]}, sip_raw, acct_raw, dom_raw, ev_kind_l, sid_raw, sess_raw]
-                        else:
-                            bmap = sst[0]
-                            b = bmap.get(bid)
-                            if b is None:
-                                bmap[bid] = [t, t, 1, pref, pref]
-                            else:
-                                b[2] += 1
-                                if t < b[0] or (t == b[0] and pref < b[3]):
-                                    b[0] = t
-                                    b[3] = pref
-                                if t > b[1] or (t == b[1] and pref < b[4]):
-                                    b[1] = t
-                                    b[4] = pref
+                        auth_projection.observe(rank, blk_id, seq, item)
             if not auth_err:
                 out["scanned"] += 1
 
@@ -2218,6 +2276,10 @@ def _scan_mapper_db_ro(ed: str | Path | None) -> dict:
     finally:
         if con is not None:
             con.close()
+    if auth_projection is not None and "auth_block" in tables:
+        other_revs = out["revocations"]
+        auth_projection.apply(out)
+        out["revocations"].extend(other_revs)
     return out
 
 
@@ -2394,6 +2456,7 @@ def extract_production_evidence(
     http_analysis: dict | None = None,
     windows_analysis: dict | None = None,
     kerberos_analysis: dict | None = None,
+    auth_projection=None,
 ) -> dict:
     """Build ALL production `ev_obs`, `ev_obs_occ`, `ev_alias`, `ev_link`, and anchor/target mappings
     from real analysis rows and stored `mapper.db` tables (read-only), feeding ONE `build_temporal_model` run."""
@@ -2403,7 +2466,7 @@ def extract_production_evidence(
     cred_key_low = set((cred_key_map or {}).keys())
     key_low_map = {str(k).lower(): str(k) for k in (keys or ()) if str(k).lower() not in cred_key_low}
 
-    db_scan = _scan_mapper_db_ro(ed)
+    db_scan = _scan_mapper_db_ro(ed, auth_projection=auth_projection)
     revocations: list[dict] = list(db_scan["revocations"])
     scan_errors = list(db_scan.get("errors") or ())
     if scan_errors:
@@ -2747,7 +2810,7 @@ def extract_production_evidence(
         for bid, b in src.items():
             cur = dst.get(bid)
             if cur is None:
-                dst[bid] = [b[0], b[1], b[2], b[3], b[4]]
+                dst[bid] = b  # Both maps belong to this extraction; transfer the bucket, do not copy it.
             else:
                 cur[2] += b[2]
                 if b[0] < cur[0] or (b[0] == cur[0] and b[3] < cur[3]):
@@ -2774,9 +2837,7 @@ def extract_production_evidence(
         mkey = (canon_p, sid_l, host_l, st_name, sess_l, ev_kind_l, ev_out)
         cur = merged_host.get(mkey)
         if cur is None:
-            nb: dict[int, list] = {}
-            _merge_buckets(nb, bmap)
-            merged_host[mkey] = [nb, acct_raw, dom_raw, host_raw, ev_k, sid_raw, sess_raw]
+            merged_host[mkey] = [bmap, acct_raw, dom_raw, host_raw, ev_k, sid_raw, sess_raw]
         else:
             _merge_buckets(cur[0], bmap)
             # Prefer qualified spelling deterministically (order-independent)
@@ -2965,9 +3026,7 @@ def extract_production_evidence(
         mkey = (sip_l, canon_p, sid_l, st_name, sess_l, ev_kind_l, ev_out)
         cur = merged_src.get(mkey)
         if cur is None:
-            nb = {}
-            _merge_buckets(nb, bmap)
-            merged_src[mkey] = [nb, sip_raw, acct_raw, dom_raw, ev_k, sid_raw, sess_raw]
+            merged_src[mkey] = [bmap, sip_raw, acct_raw, dom_raw, ev_k, sid_raw, sess_raw]
         else:
             _merge_buckets(cur[0], bmap)
             if ("\\" in acct_raw and "\\" not in cur[2]) or (

@@ -181,24 +181,30 @@ def _connect(cdir):
     return ms.connect(cdir)
 
 
-def events(cdir):
+def events(cdir, *, observe=None, intern=True):
     """Every authentication event kept, in time order (events without a readable time last; equal times in the
     order they were kept). Blocks are sorted within; they are merged as the sweep reaches each one's first time,
     so only the blocks that overlap in time are open at once. Keys and short repeated values (sourcetype, kind,
-    host, account...) are shared between events: the analysis holds them all, and a fresh copy of each in every
-    event took over twice the memory."""
+    host, account...) are shared by default for callers holding all rows. Streaming consumers can skip interning.
+    `observe`, when given, receives each decoded row and its original block and line order before the merge."""
     con = _connect(cdir)
     if con is None:
         return
     memo = {}
 
-    def lines(bid):
+    def lines(bid, rank):
         data = con.execute("SELECT data FROM auth_block WHERE id = ?", (bid,)).fetchone()[0]
         for seq, line in enumerate(zlib.decompress(data).split(b"\n")):
             x = json.loads(line)
+            if observe is not None:
+                observe(rank, bid, seq, x)
             t, e = x[0], x[-1]                    # [t, key, event]; [t, event] in blocks kept before the key was
-            yield t, bid, seq, {memo.setdefault(k, k): memo.setdefault(v, v) if type(v) is str and len(v) <= 64 else v
-                                for k, v in e.items()}
+            if not isinstance(e, dict):
+                raise AttributeError("auth event is not a mapping")
+            if intern:
+                e = {memo.setdefault(k, k): memo.setdefault(v, v) if type(v) is str and len(v) <= 64 else v
+                     for k, v in e.items()}
+            yield t, bid, seq, e
 
     try:
         try:
@@ -210,7 +216,7 @@ def events(cdir):
         heap, i = [], 0
         while True:
             while i < len(blocks) and (not heap or blocks[i][1] <= heap[0][0]):
-                it = lines(blocks[i][0])
+                it = lines(blocks[i][0], i)
                 heapq.heappush(heap, (*next(it), it))
                 i += 1
             if not heap:
@@ -220,8 +226,9 @@ def events(cdir):
             nxt = next(it, None)
             if nxt is not None:
                 heapq.heappush(heap, (*nxt, it))
-        for (bid,) in con.execute("SELECT id FROM auth_block WHERE tmin IS NULL ORDER BY id").fetchall():
-            for *_, e in lines(bid):
+        for rank, (bid,) in enumerate(con.execute("SELECT id FROM auth_block WHERE tmin IS NULL ORDER BY id"),
+                                      start=-con.execute("SELECT count(*) FROM auth_block WHERE tmin IS NULL").fetchone()[0]):
+            for *_, e in lines(bid, rank):
                 yield e
     finally:
         con.close()

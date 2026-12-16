@@ -2597,7 +2597,7 @@ def _chain_status_label(status, blocked=""):
 def _compute_compromise_chains(
     res, model, relations, account_profiles, assessment, keys,
     cred_key_map=None, anchor_override=None, *,
-    ed=None, http_analysis=None, windows_analysis=None, kerberos_analysis=None, ev_out=None,
+    ed=None, http_analysis=None, windows_analysis=None, kerberos_analysis=None, ev_out=None, auth_projection=None,
 ):
     """Stage C (ONE engine): Delegates directly to `temporal.extract_production_evidence` +
     `temporal.build_temporal_model` so report chains, canvas projection, and persisted `ev_*`
@@ -2610,7 +2610,7 @@ def _compute_compromise_chains(
         ed, res, model, relations, account_profiles, assessment, keys,
         cred_key_map=cred_key_map, anchor_override=anchor_override,
         http_analysis=http_analysis, windows_analysis=windows_analysis,
-        kerberos_analysis=kerberos_analysis,
+        kerberos_analysis=kerberos_analysis, auth_projection=auth_projection,
     )
     anchor_node = ev_in["anchor_node"]
     nodes = ev_in["nodes"]
@@ -3878,7 +3878,7 @@ def _build_relations(out_eps, raw_creds, cred_key_map, logon_rows, http_analysis
     return rows
 
 
-def snapshot(res, model, title=None, ed=None, log=None, ev_out=None):
+def snapshot(res, model, title=None, ed=None, log=None, ev_out=None, *, auth_projection=None):
     """The workspace's complete structured data of one analysis (not yet masked; save() masks every string)."""
     from voyager import cred_seeds
     from voyager.analyzers import incident as inc
@@ -4183,7 +4183,7 @@ def snapshot(res, model, title=None, ed=None, log=None, ev_out=None):
     assessment["chains"] = _compute_compromise_chains(
         res, model, init_rels, account_profiles, assessment, keys, cred_key_map=cred_key_map,
         ed=ed, http_analysis=http_analysis, windows_analysis=windows_analysis,
-        kerberos_analysis=kerberos_analysis, ev_out=ev_holder_snap,
+        kerberos_analysis=kerberos_analysis, ev_out=ev_holder_snap, auth_projection=auth_projection,
     )
     ev_cov = ev_holder_snap.get("coverage")
     if isinstance(ev_cov, dict):
@@ -4587,7 +4587,7 @@ def what_happened_narrative(res, model, snap, ep=None):
     return " ".join(sentences)
 
 
-def save(ed, res, model, report_html=None, title=None, log=None):
+def save(ed, res, model, report_html=None, title=None, log=None, *, auth_projection=None):
     """Keep the snapshot of this analysis in the investigation's store, every narrative/log text through the report's
     masks while keeping mapped key entities as their actual strings (so analysts can see and drop them on the canvas),
     the dedicated Credentials found table, and the report's body (`report_html`: the body, or a function that
@@ -4603,7 +4603,7 @@ def save(ed, res, model, report_html=None, title=None, log=None):
     cmask = cred_seeds.masker(model.get("cred_seeds"), ed)
     hide = _hider(model.get("steps") or [])
     ev_holder = {}
-    raw_snap = snapshot(res, model, title=title, ed=ed, log=plog, ev_out=ev_holder)
+    raw_snap = snapshot(res, model, title=title, ed=ed, log=plog, ev_out=ev_holder, auth_projection=auth_projection)
     orig_keys = list(raw_snap["keys"])
     orig_key_vals = [e["value"] for e in raw_snap["entities"] if e.get("key")]
     orig_rel_endpoints = [
