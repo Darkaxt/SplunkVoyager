@@ -52,6 +52,8 @@ from __future__ import annotations
 
 import bisect
 import hashlib
+import heapq
+import itertools
 import json
 import re
 import sqlite3
@@ -526,7 +528,10 @@ def _scan_bins_ro(
                     runs_with_kind_bin.add(r_s)
                     all_prior_runs.add(r_s)
 
+        # (entity, run) -> its kind rows in bin order: sorted lists from the older table, and (pair, low) id ranges of
+        # seq_bin read through its primary key, so no entity's whole history is ever held (#16)
         by_ent_run: dict[tuple[str, str], dict[int, set[str]]] = defaultdict(lambda: defaultdict(set))
+        seq_parts: dict[tuple[str, str], list[tuple[int, int]]] = {}
         if "ent_kind_bin" in tables:
             # Per-entity, same-source ordered kind transitions strictly for b < max_cut!
             # Only buffer rows for entities in `active_lows` (flat memory on dense tables!).
@@ -545,52 +550,62 @@ def _scan_bins_ro(
             # the same rows written since Stage E (d), the pull, entity and kind as ids: only the entities asked
             # about are named, the kinds looked up once each
             con.execute("BEGIN")            # one snapshot: names and bins as one commit left them
-            pair_run = {i: str(r or "") for i, r in con.execute("SELECT id, run FROM seq_pair")}
-            low_ok, low_ask = set(), {}
+            pair_run = {i: str(r or "") for i, r in con.execute("SELECT id, run FROM seq_pair") if r}
+            low_ask = {}
             for i, lv in con.execute("SELECT id, low FROM seq_low"):
-                if lv:
-                    low_ok.add(i)
-                    ll = str(lv).strip().lower()
-                    if ll in active_lows:
-                        low_ask[i] = ll
+                ll = str(lv or "").strip().lower()
+                if lv and ll in active_lows:
+                    low_ask[i] = ll
             sig_of = {i: str(s) for i, s in con.execute("SELECT id, sig FROM seq_sig") if s}
-            for p_v, lo_v, s_v, b_v, n_v in con.execute(
-                "SELECT pair, low, sig, b, n FROM seq_bin WHERE b < ?", (max_cut,)
-            ):
-                r_s = pair_run.get(p_v)
-                if not r_s or lo_v not in low_ok or s_v not in sig_of or int(n_v or 0) <= 0:
-                    continue
-                runs_with_ent_kind.add(r_s)
-                ll = low_ask.get(lo_v)
-                if ll:
-                    by_ent_run[(ll, r_s)][int(b_v)].add(sig_of[s_v])
-            con.execute("COMMIT")
-        if by_ent_run:
+            for p_v, r_s in pair_run.items():   # a run has kind order when any of its rows names an entity and kind
+                if con.execute("SELECT 1 FROM seq_bin x WHERE x.pair = ? AND x.b < ? AND x.n > 0 AND x.low IN "
+                               "(SELECT id FROM seq_low WHERE low != '') AND x.sig IN "
+                               "(SELECT id FROM seq_sig WHERE sig != '') LIMIT 1", (p_v, max_cut)).fetchone():
+                    runs_with_ent_kind.add(r_s)
+                    for lo_v, ll in low_ask.items():
+                        seq_parts.setdefault((ll, r_s), []).append((p_v, lo_v))
 
-            ek_first = out["ent_kind_first_trans"]
-            ek_last = out["ent_kind_last_sigs"]
-            ek_cnt = out["ent_kind_trans_cnt"]
-            ek_runs = out["ent_kind_runs_by_ent"]
-            for (ll, r_s), bmap in by_ent_run.items():
-                ek_runs[ll].add(r_s)
-                ordered = sorted(bmap.items(), key=lambda kv: kv[0])
-                trans_bins: list[int] = []
-                for idx_o in range(len(ordered) - 1):
-                    _b0, sigs0 = ordered[idx_o]
-                    b1, sigs1 = ordered[idx_o + 1]
-                    trans_bins.append(b1)
-                    for sa in sigs0:
+            def _seq_rows(p_v, lo_v):
+                for b_v, s_v, n_v in con.execute("SELECT b, sig, n FROM seq_bin WHERE pair = ? AND low = ? AND b < ? "
+                                                 "ORDER BY b", (p_v, lo_v, max_cut)):
+                    if s_v in sig_of and int(n_v or 0) > 0:
+                        yield int(b_v), sig_of[s_v]
+
+        ek_first = out["ent_kind_first_trans"]
+        ek_last = out["ent_kind_last_sigs"]
+        ek_cnt = out["ent_kind_trans_cnt"]
+        ek_runs = out["ent_kind_runs_by_ent"]
+        for key in list(by_ent_run) + [k for k in seq_parts if k not in by_ent_run]:
+            ll, r_s = key
+            streams = [((b, s) for b, sigs in sorted(by_ent_run.pop(key, {}).items()) for s in sigs)]
+            streams += [_seq_rows(p_v, lo_v) for p_v, lo_v in seq_parts.get(key, ())]
+            prev_sigs: set[str] | None = None
+            n_trans = 0
+            ci = 0
+            seen = False
+            for b1, grp in itertools.groupby(heapq.merge(*streams, key=lambda r: r[0]), key=lambda r: r[0]):
+                sigs1 = {s for _, s in grp}
+                seen = True
+                while ci < n_cuts and sorted_cuts[ci] <= b1:      # each cut sees the bins before it
+                    c = sorted_cuts[ci]
+                    if prev_sigs is not None:
+                        ek_last[(ll, r_s, c)] = set(prev_sigs)
+                    ek_cnt[(ll, r_s, c)] = n_trans
+                    ci += 1
+                if prev_sigs is not None:
+                    n_trans += 1
+                    for sa in prev_sigs:
                         for sb in sigs1:
-                            tk = (ll, r_s, sa, sb)
-                            prev_b = ek_first.get(tk)
-                            if prev_b is None or b1 < prev_b:
-                                ek_first[tk] = b1
-                o_bins = [x[0] for x in ordered]
-                for c in sorted_cuts:
-                    pos = bisect.bisect_left(o_bins, c)
-                    if pos > 0:
-                        ek_last[(ll, r_s, c)] = set(ordered[pos - 1][1])
-                    ek_cnt[(ll, r_s, c)] = bisect.bisect_left(trans_bins, c)
+                            ek_first.setdefault((ll, r_s, sa, sb), b1)    # bins ascend: the first is the earliest
+                prev_sigs = sigs1
+            if not seen:
+                continue
+            ek_runs[ll].add(r_s)
+            for c in sorted_cuts[ci:]:
+                ek_last[(ll, r_s, c)] = set(prev_sigs)
+                ek_cnt[(ll, r_s, c)] = n_trans
+        if "seq_bin" in tables:
+            con.execute("COMMIT")
 
         run_labels = {r_s: _run_friendly(r_s, anom_map) for r_s in (all_prior_runs | runs_with_dir | runs_with_ent_kind)}
         out["run_source_labels"] = run_labels
