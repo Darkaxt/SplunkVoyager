@@ -497,7 +497,7 @@ def _workspace_triage(ed, res, model, secrets, snap=None, base=None, seed_keys=N
     evaluation and self-improvement: exposure vs. compromise counts, password quality distribution,
     time-consistent compromise chains, blast radius, and verification blind spots.
     Returns (lines, extra_hosts, extra_accounts, extra_ents)."""
-    from voyager.analyzers.incident import workspace as ws_mod
+    from voyager.analyzers.incident import gaps as _gaps, workspace as ws_mod
     if snap is None:
         if not allow_snapshot:
             return [], set(), set(), {}
@@ -517,7 +517,7 @@ def _workspace_triage(ed, res, model, secrets, snap=None, base=None, seed_keys=N
         isinstance(c, dict) and str(c.get("status") or "") in ("failed", "incomplete", "skipped")
         for c in cov_map.values()
     )
-    if not creds_assess and not blast and not blind and not chains.get("paths") and not ka_chk.get("total_auth_events") and not has_cov_issue:
+    if not creds_assess and not blast and not blind and not snap.get("gaps") and not chains.get("paths") and not ka_chk.get("total_auth_events") and not has_cov_issue:
         return [], set(), set(), {}
 
     ref_to_secret = {}
@@ -892,6 +892,12 @@ def _workspace_triage(ed, res, model, secrets, snap=None, base=None, seed_keys=N
         lines += ["", "##### Verification Blind Spots", ""]
         for bs in blind:
             lines.append(f"- {_scrub_secret(bs)}")
+
+    # E(g): what is missing, by state and field category only (no names, sources or windows): parser priorities
+    gap_n = _gaps.counts(snap.get("gaps") or ())
+    if gap_n:
+        lines += ["", "##### Missing Evidence", ""]
+        lines += [f"- {g['n']:,} {g['field']}: {g['state']}" for g in gap_n]
 
     lines.append("")
     return lines, extra_hosts, extra_accounts, extra_ents

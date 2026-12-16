@@ -4266,6 +4266,23 @@ def snapshot(res, model, title=None, ed=None, log=None, ev_out=None):
          "token": str(r.get("verdict") or "").lower() == "token",
          "eps": [e["id"] for e in out_eps if r.get("n") in (e.get("creds") or ())]}
         for r in model.get("creds") or () if (by_ref.get(r.get("n")) or {}).get("tier") != "non_secret"])
+    # E(g): what would decide each open claim, where it is missing and why (no pull is started from here)
+    from voyager.analyzers.incident import gaps as _gaps, temporal
+    ev_obs = {str(o.get("obs_id")): o for o in ((ev_holder_snap.get("ev_model") or {}).get("observations") or ())
+              if o.get("obs_id")}
+    logon_srcs = {str(o.get("source") or "") for o in ev_obs.values()
+                  if str(o.get("kind") or "") in temporal._LOGON_KINDS}
+    not_pulled = set(inc._unpulled(res, model))
+    gap_sources = {}
+    for s_name in sorted(inc._sources_read(res, model)):
+        pts = (res.get("series") or {}).get(s_name) or ()
+        gap_sources[s_name] = {
+            "pulled": s_name not in not_pulled, "auth": s_name in logon_srcs or bool(_AUTH_SRC_HINT.search(s_name)),
+            "t0": min((float(p[0]) for p in pts), default=None), "t1": max((float(p[0]) for p in pts), default=None),
+            "events": sum(int(p[1]) for p in pts)}
+    gap_list = _gaps.build(cl["claims"], cl["witnesses"], ev_obs, sources=gap_sources,
+                           export_status=str((cov_map.get("splunk_export") or {}).get("status") or ""),
+                           period=tuple((res.get("period") or [None, None])[:2]))
     out_snap = {
         "version": VERSION,
         "title": str(title or "Incident report"),
@@ -4281,6 +4298,7 @@ def snapshot(res, model, title=None, ed=None, log=None, ev_out=None):
         "behaviour": beh_summary,
         "claims": cl["claims"],
         "witnesses": cl["witnesses"],
+        "gaps": gap_list,
         "assessment": {k: v for k, v in assessment.items() if k != "by_ref"},
         "kpis": kpis,
         "how_it_started": inc.how_it_started(ep),

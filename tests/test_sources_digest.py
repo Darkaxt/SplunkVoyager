@@ -864,7 +864,7 @@ class Release1852DigestReviewFixesTest(unittest.TestCase):
         narr = ws_mod.what_happened_narrative({}, model, snap, model["episodes"])
         self.assertIn("411 passwords (K1–K411)", narr)
         self.assertIn("earlier high-severity Kerberos finding", narr)
-        self.assertIn("precedes the chain and is not linked to it", narr)
+        self.assertIn("precedes this activity and is not linked to it", narr)   # 19.9.1: no chain evidence here
 
         # 2. Folded passive hygiene chain rows in _workspace_triage
         ws_lines, _, _, _ = dg._workspace_triage(None, {}, model, {}, snap=snap, base=1700000000.0, seed_keys=["alice"])

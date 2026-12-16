@@ -4101,6 +4101,7 @@
     const claims = snap.claims || [];
     if (!claims.length) return;
     const wm = new Map((snap.witnesses || []).map((w) => [w.id, w]));
+    const gm = new Map((snap.gaps || []).map((g) => [g.id, g]));
     host.appendChild(el("div", { class: "dk-sec-title", text: "Claims and their evidence (" + claims.length + ")" }));
     const status = { "shown": "SHOWN", "not shown": "NOT SHOWN", "against": "CONTRADICTED", "possible": "POSSIBLE",
       "not examined": "NOT EXAMINED" };
@@ -4119,6 +4120,16 @@
         (c.contradictions || []).length ? el("div", { class: "dk-claim-side" },
           el("span", { class: "dk-ans-lbl", text: "Contradicted by:" }),
           ...c.contradictions.map((t) => el("span", { class: "dk-wit noproof", text: t + " · no witness kept" })))
+          : null,
+        // E(g): what would settle it, most decisive first; nothing is pulled from here
+        (c.gaps || []).length ? el("div", { class: "dk-claim-side" },
+          el("span", { class: "dk-ans-lbl", text: "Would settle it:" }),
+          ...c.gaps.map((id) => gm.get(id)).filter((g) => g).map((g) => el("span", {
+            class: "dk-wit noproof dk-gap gs-" + g.state.replaceAll(" ", "-").replaceAll("'", ""),
+            title: g.cost,
+            text: g.id + " · " + g.need + (g.source ? " · " + g.source : "") +
+              (g.window && g.window[0] != null ? " · from " + utc(g.window[0], true) : "") + " · " + g.state,
+          })))
           : null));
     }
   }
