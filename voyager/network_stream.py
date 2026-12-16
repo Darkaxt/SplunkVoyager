@@ -284,10 +284,23 @@ _PHASES = (("analysis", ("analysis.json", "analysis.json.gz")), ("attack store",
            ("report view", ("analysis.view.json",)), ("HTML report", ("report.html",)), ("findings", ()))
 
 
+def _stamps(nd):
+    """{output: [mtime_ns, size]} of the phases' outputs as they are now."""
+    out = {}
+    for name in sorted({o for _p, outs in _PHASES for o in outs}):
+        try:
+            st = (nd / name).stat()
+        except OSError:
+            continue
+        out[name] = [st.st_mtime_ns, st.st_size]
+    return out
+
+
 def refresh(run_dir, log=None, final=False, after_phase=None):
     """Analysis, attack store, report view, HTML report and findings from stream.db as it is now (final: the
     whole range is pulled). A final rebuild records each phase it finishes in refresh.json, keyed by the store's
-    windows and groups: called again on the same store it skips those phases (their results still there), so
+    windows and groups, with the size and time of each output: called again on the same store it skips those
+    phases while their outputs are exactly as recorded (a non-final refresh never touches the record), so
     after_phase() returning False after a phase stops it (returns False) and the next call resumes there. The
     record is removed once every phase is done. Returns True when the rebuild is whole."""
     progress.stage("Final analysis from the stream" if final else "Analysis from the stream: refreshing")
@@ -306,13 +319,14 @@ def refresh(run_dir, log=None, final=False, after_phase=None):
         digest = hashlib.sha256()
         for row in con.execute(f"SELECT id, site, uri_path, uri_query, {GRP_COLS} FROM grp ORDER BY id"):
             digest.update(json.dumps(row).encode("utf-8", "surrogatepass"))
-        key = hashlib.sha256((digest.hexdigest() + json.dumps(con.execute(
-            "SELECT run, n, records, finished FROM pull_window ORDER BY run, n").fetchall())).encode()).hexdigest()
-        done = []
-        if final:
+        key, done = None, []
+        if final:                       # only a final rebuild keeps a record (a refresh between never touches it)
+            key = hashlib.sha256((digest.hexdigest() + json.dumps(con.execute(
+                "SELECT run, n, records, finished FROM pull_window ORDER BY run, n").fetchall())).encode()).hexdigest()
             try:
                 rec = json.loads(rec_path.read_text(encoding="utf-8"))
-                if rec.get("key") == key and isinstance(rec.get("done"), list):
+                # trusted only as the record left them: anything rewritten since (a refresh between) is redone
+                if rec.get("key") == key and isinstance(rec.get("done"), list) and rec.get("outputs") == _stamps(nd):
                     done = [p for p, outs in _PHASES if p in rec["done"] and any((nd / o).exists() for o in outs)]
             except (OSError, ValueError):
                 pass
@@ -336,7 +350,7 @@ def refresh(run_dir, log=None, final=False, after_phase=None):
         if not final:
             return True
         done.append(phase)
-        _write_json(rec_path, {"key": key, "done": done})
+        _write_json(rec_path, {"key": key, "done": done, "outputs": _stamps(nd)})
         return after_phase is None or bool(after_phase())
 
     if report is not None:
@@ -369,7 +383,8 @@ def refresh(run_dir, log=None, final=False, after_phase=None):
             return False
     nf.iocs(out, nd / "findings")
     (nd / "analysis.mode.json").write_text(json.dumps({"mode": "matched-only", "reason": "stream"}), encoding="utf-8")
-    rec_path.unlink(missing_ok=True)
+    if final:
+        rec_path.unlink(missing_ok=True)
     log(f"[{datetime.now():%H:%M:%S}] Analysis refreshed in {time.time() - t0:,.1f} s")
     return True
 

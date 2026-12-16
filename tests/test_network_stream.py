@@ -404,10 +404,9 @@ class StreamTest(unittest.TestCase):
         self.assertFalse((export / part).exists())
         self.assertEqual(evidence(), before)
 
-    def test_final_rebuild_stops_after_a_phase_and_resumes_without_redoing_it(self):
-        """A conversion asked to stop after the final rebuild's first phase (the analysis) stops there; the next call
-        resumes from the phases done, does not build the analysis again, and installs what an uninterrupted
-        conversion does."""
+    def _stopped_after_analysis(self):
+        """An export-era run whose conversion stopped after the final rebuild's analysis phase, and a copy of it
+        converted without a stop: (run, reference run, stage)."""
         import shutil
         from voyager import storage_compact as sc
         bd = Path(self.tmp.name, "network", "old")
@@ -428,7 +427,14 @@ class StreamTest(unittest.TestCase):
         stage = bd / network_stream.CONVERT_DIR
         self.assertEqual(json.loads((stage / "refresh.json").read_text(encoding="utf-8"))["done"], ["analysis"])
         self.assertFalse((bd / "stream.db").exists())                   # nothing installed yet
+        return bd, ref, stage
 
+    def test_final_rebuild_stops_after_a_phase_and_resumes_without_redoing_it(self):
+        """A conversion asked to stop after the final rebuild's first phase (the analysis) stops there; the next call
+        resumes from the phases done, does not build the analysis again, and installs what an uninterrupted
+        conversion does."""
+        from voyager import storage_compact as sc
+        bd, ref, stage = self._stopped_after_analysis()
         ass, pan = network_stream._modules()
 
         class NoAnalysis:                           # the analyzer, refusing to build the analysis again
@@ -446,6 +452,33 @@ class StreamTest(unittest.TestCase):
             self.assertEqual(findings_store.read_all(bd).get(k), findings_store.read_all(ref).get(k), k)
         a, b = (json.loads((x / "analysis.view.json").read_text(encoding="utf-8")) for x in (bd, ref))
         self.assertEqual(len(a.get("units", [])), len(b.get("units", [])))
+
+    def test_a_refresh_between_does_not_touch_the_record_and_a_rewritten_phase_is_redone(self):
+        """#68: a non-final refresh of the stopped store leaves the final rebuild's record as it was; its rewritten
+        analysis is not trusted, so the resumed final rebuild builds the analysis again and installs what an
+        uninterrupted conversion does."""
+        from voyager import storage_compact as sc
+        bd, ref, stage = self._stopped_after_analysis()
+        record = (stage / "refresh.json").read_bytes()
+        network_stream.refresh(stage, log=lambda m: None)
+        self.assertEqual((stage / "refresh.json").read_bytes(), record)
+        ass, pan = network_stream._modules()
+        built = []
+
+        class Counted:                              # the analyzer, counting the analyses it builds
+            def __getattr__(self, name):
+                return getattr(pan, name)
+
+            def build_report(self, *a, **k):
+                built.append(1)
+                return pan.build_report(*a, **k)
+        with unittest.mock.patch.object(network_stream, "_modules", return_value=(ass, Counted())):
+            res = sc.compact_network_run(bd, log=lambda m: None)
+        self.assertTrue(res.get("converted") and not res.get("failed"), res)
+        self.assertEqual(len(built), 1, "the rewritten analysis is built again")
+        self.assertEqual(self.pairs(bd), self.pairs(ref))
+        for k in ("sources", "callbacks", "targets", "categories", "credentials"):
+            self.assertEqual(findings_store.read_all(bd).get(k), findings_store.read_all(ref).get(k), k)
 
     def test_old_export_run_kept_when_a_window_does_not_add_up(self):
         from voyager import exportfiles, storage_compact as sc
