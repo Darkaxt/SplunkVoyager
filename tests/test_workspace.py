@@ -59,6 +59,24 @@ class StoreTest(unittest.TestCase):
         self.assertEqual(self.eps["E1"]["kind"], "change")
         self.assertIn("SQL injection", self.eps["E1"]["detections"])
 
+    def test_claims_point_to_stored_witnesses_of_real_episodes(self):
+        """E(f): the saved snapshot names each claim's supporting/opposing witnesses; every witness is one stored
+        observation at an exact time, its episodes are the report's, and no credential value is in them."""
+        cl, ws = self.snap.get("claims"), {w["id"]: w for w in self.snap.get("witnesses") or []}
+        self.assertTrue(cl, "snapshot carries no claims")
+        k1 = [c for c in cl if c["kind"] == "use" and c.get("cred") == "K1"]
+        self.assertEqual([ws[e["w"]]["ref"] for e in k1[0]["support"]], ["cred:K1"])    # no account: its own row
+        self.assertEqual(ws[k1[0]["support"][0]["w"]]["eps"], ["E5"])
+        # an execution is a command that ran, never a detection the engine counts as an effect
+        self.assertNotIn("IDS alert", [c["text"] for c in cl if c["kind"] == "execution"])
+        for c in cl:
+            for e in c["support"] + c["oppose"]:
+                self.assertIn(e["w"], ws)
+        for w in ws.values():
+            self.assertTrue(set(w["eps"]) <= set(self.eps), w)
+            self.assertIn(w["proof"], ("stored", "unavailable"))
+        self.assertNotIn(SECRET, json.dumps([cl, list(ws.values())]))
+
     def test_links_name_their_entity(self):
         links = {(x["from"], x["to"], x["kind"]): x["via"] for x in self.snap["links"]}
         self.assertEqual(links[("E4", "E6", "link")], {"typ": "ip", "value": "203.0.113.9"})
@@ -1313,6 +1331,8 @@ class RouteTest(unittest.TestCase):
         creds_block = page[page.index('id="ws-creds"'):]
         self.assertNotIn(SECRET, snap_block)
         self.assertIn(SECRET, creds_block)
+        for part in ('"claims"', '"witnesses"'):                      # E(f): the same claims and witnesses offline
+            self.assertIn(part, snap_block)
         for bad in ("inner" + "HTML", "outer" + "HTML", "insertAdjacent" + "HTML", "document." + "write"):
             self.assertNotIn(bad, page)
         for remote in ('src="http', "src='http", "<link", "@import", "url(http"):

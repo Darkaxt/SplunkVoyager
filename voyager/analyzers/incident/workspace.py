@@ -4257,6 +4257,15 @@ def snapshot(res, model, title=None, ed=None, log=None, ev_out=None):
         "logons_locked": locked_accounts,
     }
 
+    # E(f): each material claim with the exact witnesses for and against it, from the decisions that made it
+    from voyager.analyzers.incident import claims as _claims
+    by_ref = assessment.get("by_ref") or {}
+    cl = _claims.build(ev_holder_snap.get("ev_model"), beh_res, ev_holder_snap.get("obs_entity_meta"), [
+        {"ref": r.get("n"), "account": "" if str(r.get("account") or "").lower() == "not named" else r.get("account"),
+         "t0": r.get("t0"), "source": next(iter(r.get("sources") or ()), ""),
+         "token": str(r.get("verdict") or "").lower() == "token",
+         "eps": [e["id"] for e in out_eps if r.get("n") in (e.get("creds") or ())]}
+        for r in model.get("creds") or () if (by_ref.get(r.get("n")) or {}).get("tier") != "non_secret"])
     out_snap = {
         "version": VERSION,
         "title": str(title or "Incident report"),
@@ -4270,6 +4279,8 @@ def snapshot(res, model, title=None, ed=None, log=None, ev_out=None):
         "kerberos_analysis": kerberos_analysis,
         "coverage": cov_map,
         "behaviour": beh_summary,
+        "claims": cl["claims"],
+        "witnesses": cl["witnesses"],
         "assessment": {k: v for k, v in assessment.items() if k != "by_ref"},
         "kpis": kpis,
         "how_it_started": inc.how_it_started(ep),

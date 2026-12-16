@@ -903,3 +903,15 @@ body:has(#ws) .container, body:has(#ws) main { max-width: none !important; margi
   .ws-report-host { display: block !important; padding: 0 !important; }
   .dk-card, .dk-ans { background: #fff !important; border-color: #cbd5e1 !important; color: #0f172a !important; break-inside: avoid; }
 }
+
+/* E(f) claims: each claim with the witnesses that support or oppose it */
+.dk-claim { border: 1px solid var(--ws-border); border-left: 3px solid var(--ws-muted); border-radius: 6px; padding: 7px 9px; margin-bottom: 6px; }
+.dk-claim.st-shown { border-left-color: var(--ws-high); }
+.dk-claim.st-against { border-left-color: var(--ws-accent); }
+.dk-claim-side { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; margin-top: 4px; }
+.dk-claim-side .dk-ans-lbl { margin: 0 2px 0 0; }
+.dk-wit { font: 11px ui-monospace, monospace; color: var(--ws-text); background: transparent; border: 1px solid var(--ws-border); border-radius: 4px; padding: 2px 6px; cursor: pointer; text-align: left; }
+.dk-wit:hover { border-color: var(--ws-border-hi); }
+.dk-wit.on { border-color: #f59e0b; box-shadow: 0 0 0 1px rgba(245, 158, 11, .45); }
+.dk-wit.noproof { border-style: dashed; color: var(--ws-muted); }
+.b-claim { background: rgba(148, 163, 184, .18); }

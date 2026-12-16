@@ -1,0 +1,215 @@
+"""Stage E (f): one claim/evidence model. Each material claim names the exact observed witnesses (observation, time,
+source, proof reference) that support it and those that oppose it, from the decision that produced it: exposure is not
+use, a request is not an execution, a reset or a failed logon opposes use. A witness shared by two claims is one
+witness, so selecting it from either side focuses the same evidence.
+
+Invented fixtures and RFC 5737 documentation IPs only."""
+import json
+import shutil
+import sqlite3
+import sys
+import tempfile
+import unittest
+import zlib
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+
+def _model(obs, links, anchor):
+    from voyager.analyzers.incident import temporal
+    return temporal.build_temporal_model(anchor, obs, links=links)
+
+
+def _exposed(t=1000.0, **kw):
+    o = {"obs_id": "O_EXP", "kind": "cred_exposed", "cred_ref": "K1", "subject_typ": "host",
+         "subject_val": "web01.example", "target_typ": "account", "target_val": "acct_a", "source": "web · log",
+         "time_kind": "point", "t0": t, "t1": t, "outcome": "effect", "occurrences": [(t, t, 1, "cred:K1")],
+         "proof_refs": ["cred:K1"], "summary": "Credential exposed (Password)", "clock_skew_s": 0.0}
+    o.update(kw)
+    return o
+
+
+def _logon(oid, t, outcome="effect", source="auth · log", host="app01.example", occ=None, **kw):
+    o = {"obs_id": oid, "kind": "logon", "subject_typ": "account", "subject_val": "acct_a",
+         "target_typ": "host", "target_val": host, "source": source, "time_kind": "point", "t0": t, "t1": t,
+         "outcome": outcome, "summary": f"Logged onto {host}", "clock_skew_s": 0.0}
+    if occ:
+        o.update(time_kind="recurring", occurrences=occ, t0=occ[0][0], t1=occ[-1][1])
+    o.update(kw)
+    return o
+
+
+def _enables(f, t, n=1, ent="account:acct_a"):
+    return {"link_id": f"L{n}", "from_obs": f, "to_obs": t, "edge_kind": "enables", "shared_entity": ent}
+
+
+def _claims(ev_model, beh=None):
+    from voyager.analyzers.incident import claims
+    return claims.build(ev_model, beh)
+
+
+def _by_kind(out, kind):
+    return [c for c in out["claims"] if c["kind"] == kind]
+
+
+def _w(out, wid):
+    return next(w for w in out["witnesses"] if w["id"] == wid)
+
+
+class ExposureAndUseTest(unittest.TestCase):
+    def test_exposure_only_is_not_use(self):
+        out = _claims(_model([_exposed()], [], "O_EXP"))
+        c = _by_kind(out, "use")
+        self.assertEqual(len(c), 1, out)
+        self.assertEqual(c[0]["status"], "not shown")
+        self.assertIn("password of acct_a (K1)", c[0]["text"])
+        roles = [(e["role"], _w(out, e["w"])["obs"]) for e in c[0]["support"]]
+        self.assertEqual(roles, [("exposure", "O_EXP")])
+        self.assertEqual(c[0]["oppose"], [])
+        w = _w(out, c[0]["support"][0]["w"])
+        self.assertEqual((w["t"], w["ref"], w["proof"]), (1000.0, "cred:K1", "stored"))
+
+    def test_corroborated_use_names_the_exact_landing_witness(self):
+        occ = [(2000.0 + 60 * i, 2000.0 + 60 * i, 1, f"auth:ev{i}") for i in range(20)]
+        obs = [_exposed(t=3000.0), _logon("O_USE", 0, occ=occ)]
+        out = _claims(_model(obs, [_enables("O_EXP", "O_USE")], "O_EXP"))
+        c = _by_kind(out, "use")[0]
+        self.assertEqual(c["status"], "shown")
+        use = [e for e in c["support"] if e["role"] == "use"]
+        self.assertEqual(len(use), 1, c)
+        w = _w(out, use[0]["w"])
+        # the first logon at or after the exposure is occurrence 17: its own proof, beyond a 16-item preview
+        self.assertEqual((w["obs"], w["t"], w["ref"], w["proof"]), ("O_USE", 3020.0, "auth:ev17", "stored"))
+
+    def test_rare_witness_on_another_source_keeps_its_source_and_proof(self):
+        obs = [_exposed(), _logon("O_RARE", 1500.0, source="vpn · log", host="gw01.example",
+                                  occurrences=[(1500.0, 1500.0, 1, "sample_ev:rare1")])]
+        out = _claims(_model(obs, [_enables("O_EXP", "O_RARE")], "O_EXP"))
+        w = _w(out, [e for e in _by_kind(out, "use")[0]["support"] if e["role"] == "use"][0]["w"])
+        self.assertEqual((w["source"], w["ref"]), ("vpn · log", "sample_ev:rare1"))
+
+    def test_reset_before_attempted_use_opposes_use(self):
+        rev = {"obs_id": "O_REV", "kind": "revocation", "revocation_kind": "password_reset", "subject_typ": "account",
+               "subject_val": "acct_a", "target_typ": "account", "target_val": "acct_a", "source": "dir · audit",
+               "time_kind": "point", "t0": 2000.0, "t1": 2000.0, "outcome": "effect",
+               "occurrences": [(2000.0, 2000.0, 1, "auth:rst1")], "summary": "password_reset: acct_a"}
+        obs = [_exposed(time_kind="valid_interval", t1=9000.0, revoked_at=2000.0, revoked_kind="password_reset"),
+               rev, _logon("O_FAIL", 3000.0, outcome="failed", occurrences=[(3000.0, 3000.0, 1, "auth:f1")])]
+        out = _claims(_model(obs, [_enables("O_EXP", "O_FAIL")], "O_EXP"))
+        c = _by_kind(out, "use")[0]
+        self.assertEqual(c["status"], "against")
+        opp = {(e["role"], _w(out, e["w"])["obs"], _w(out, e["w"])["ref"]) for e in c["oppose"]}
+        self.assertEqual(opp, {("reset", "O_REV", "auth:rst1"), ("failed", "O_FAIL", "auth:f1")})
+        self.assertNotIn("use", {e["role"] for e in c["support"]})
+
+    def test_witness_without_kept_proof_is_marked_unavailable(self):
+        # a two-event span: its last event's own row is not kept, and no store can read it back
+        obs = [_exposed(t=2010.0), _logon("O_USE", 0, occ=[(2000.0, 2050.0, 2, "auth:first")])]
+        out = _claims(_model(obs, [_enables("O_EXP", "O_USE")], "O_EXP"))
+        w = _w(out, [e for e in _by_kind(out, "use")[0]["support"] if e["role"] == "use"][0]["w"])
+        self.assertEqual((w["t"], w["ref"], w["proof"]), (2050.0, "", "unavailable"))
+
+
+class RequestAndExecutionTest(unittest.TestCase):
+    def _obs(self, outcome):
+        from voyager.analyzers.incident import temporal
+        return [
+            {"obs_id": "O_REQ", "kind": "http", "subject_typ": "ip", "subject_val": "198.51.100.40",
+             "target_typ": "host", "target_val": "web01.example", "source": "web · access", "time_kind": "point",
+             "t0": 1000.0, "t1": 1000.0, "outcome": outcome, "occurrences": [(1000.0, 1000.0, 1, "sample_ev:r1")],
+             "summary": "Request to /admin"},
+            {"obs_id": "O_RUN", "kind": "execution", "seen": "ran", "subject_typ": "host", "subject_val": "web01.example",
+             "target_typ": "host", "target_val": "web01.example", "source": "os · audit", "time_kind": "point",
+             "t0": 1200.0, "t1": 1200.0, "outcome": temporal.OUTCOME_EFFECT,
+             "occurrences": [(1200.0, 1200.0, 1, "sample_ev:x1")], "summary": "Command ran"},
+        ]
+
+    def test_request_only_is_not_execution_even_with_a_later_command_nearby(self):
+        from voyager.analyzers.incident import temporal
+        out = _claims(_model(self._obs(temporal.OUTCOME_TRANSPORT_SUCCESS),
+                             [_enables("O_REQ", "O_RUN", ent="host:web01.example")], "O_REQ"))
+        req = _by_kind(out, "request")
+        self.assertEqual([c["status"] for c in req], ["not shown"])
+        self.assertEqual([_w(out, e["w"])["obs"] for e in req[0]["support"]], ["O_REQ"])
+        run = _by_kind(out, "execution")
+        self.assertEqual(len(run), 1)
+        self.assertNotIn("O_REQ", [_w(out, e["w"])["obs"] for e in run[0]["support"]])
+
+    def test_request_with_an_observed_effect_leads_to_the_execution(self):
+        from voyager.analyzers.incident import temporal
+        out = _claims(_model(self._obs(temporal.OUTCOME_EFFECT),
+                             [_enables("O_REQ", "O_RUN", ent="host:web01.example")], "O_REQ"))
+        self.assertEqual(_by_kind(out, "request"), [])
+        run = _by_kind(out, "execution")[0]
+        self.assertEqual(run["status"], "shown")
+        self.assertEqual([(e["role"], _w(out, e["w"])["obs"]) for e in run["support"]],
+                         [("request", "O_REQ"), ("execution", "O_RUN")])
+
+
+class VerdictTest(unittest.TestCase):
+    def test_one_witness_supports_one_side_and_opposes_the_other(self):
+        obs = [_exposed(), _logon("O_USE", 1500.0, occurrences=[(1500.0, 1500.0, 1, "auth:u1")])]
+        ev = _model(obs, [_enables("O_EXP", "O_USE")], "O_EXP")
+        beh = {"explanations": [
+            {"exp_id": "EXP-c", "kind": "compromise", "title": "Confirmed compromise activity",
+             "supporting_obs": ["O_USE"], "lead_obs": ["O_USE"]},
+            {"exp_id": "EXP-b", "kind": "benign", "title": "Routine or authorized operational activity",
+             "supporting_obs": []},
+        ]}
+        out = _claims(ev, beh)
+        comp = next(c for c in out["claims"] if c["kind"] == "verdict" and c["exp"] == "EXP-c")
+        ben = next(c for c in out["claims"] if c["kind"] == "verdict" and c["exp"] == "EXP-b")
+        self.assertEqual([e["w"] for e in comp["support"]], [e["w"] for e in ben["oppose"]])
+        self.assertEqual(len({w["id"] for w in out["witnesses"]}), len(out["witnesses"]))
+
+
+class ProductionStoreTest(unittest.TestCase):
+    def test_exact_interior_witness_from_the_store_and_no_secret_in_claims(self):
+        from voyager.analyzers.auth import store as auth_store
+        from voyager.analyzers.incident import temporal
+
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        ed = Path(tmp) / "entities"
+        ed.mkdir(parents=True)
+        con = sqlite3.connect(ed / "mapper.db")
+        auth_store.create(con)
+        base_t = 1700040600.0
+        sid = "S-1-5-21-9000-1001"
+
+        def ev(dt, key):
+            return (base_t + dt, key, {
+                "t": base_t + dt, "sourcetype": "win · sec", "host": "db01.example", "target_host": "db01.example",
+                "kind": "logon", "account": "CORP\\svc_scope", "target": "CORP", "sid": sid, "code": "4624 0x0",
+                "result": "success", "meaning": "logon type 3", "ip": "198.51.100.41", "src_ip": "198.51.100.41",
+                "logon_id": "0x111", "raw": ""})
+        rows = [ev(0.0, "t_l_0"), ev(25.0, "t_l_25"), ev(50.0, "t_l_50")]
+        blob = zlib.compress("\n".join(json.dumps([t, k, e]) for t, k, e in rows).encode("utf-8"))
+        con.execute("INSERT INTO auth_block (run, tmin, tmax, n, data) VALUES (?, ?, ?, ?, ?)",
+                    ("seeds/01_sc/raw/win__sec", base_t, base_t + 50.0, len(rows), blob))
+        con.commit()
+        con.close()
+        model = {"creds": [{
+            "n": "K1", "value": "ScopePass99!", "verdict": "in clear", "why": "readable", "shape": "12 chars",
+            "account": "CORP\\svc_scope", "sid": sid, "session_id": "0x111", "fields": ["password field"],
+            "channels": ["log"], "sources": ["win · sec"], "hosts": ["web01.example"],
+            "t0": base_t + 20.0, "t1": base_t + 20.0, "events": 1, "steps": [], "hits": [], "runs": []}],
+            "steps": [], "context": []}
+        assess = {"by_ref": {"K1": {"tier": "compromise", "cred_type": "Password"}}, "credentials": [],
+                  "blast_radius": []}
+        ev_in = temporal.extract_production_evidence(ed, {}, model, [], [], assess, ["web01.example"],
+                                                     anchor_override="web01.example")
+        ev_model = temporal.build_temporal_model(
+            ev_in["anchor_obs_id"], ev_in["observations"], links=ev_in["links"], aliases=ev_in["aliases"],
+            compromised_hosts=ev_in["compromised_hosts"], witness_resolver=ev_in["witness_resolver"])
+        out = _claims(ev_model)
+        uses = [e for c in _by_kind(out, "use") for e in c["support"] if e["role"] == "use"]
+        landed = {(_w(out, e["w"])["t"], _w(out, e["w"])["ref"]) for e in uses}
+        self.assertIn((base_t + 25.0, "auth:t_l_25"), landed, out)
+        self.assertNotIn("ScopePass99!", json.dumps(out))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -509,6 +509,7 @@
     primaryId: null,
     selectedEdgeId: null,
     selectedEpId: null,
+    focusW: null,
     hoverId: null,
     hoverEdgeId: null,
     renderedEdges: [],
@@ -2567,6 +2568,7 @@
   }
 
   function clearSelection() {
+    S.focusW = null;
     S.selected.clear();
     S.primaryId = null;
     S.selectedEdgeId = null;
@@ -4032,6 +4034,7 @@
       host.appendChild(g);
     }
     renderAssessmentPanel(host, snap);
+    renderClaims(host, snap);
 
     const eps = filteredEpisodes();
     host.appendChild(el("div", { class: "dk-sec-title", text: "Attack Chain & Signal Episodes (" + eps.length + ")" }));
@@ -4079,6 +4082,49 @@
           el("div", { class: "dk-ans-txt", text: a.text })));
       }
     }
+  }
+
+  // E(f): what the report claims, each with the exact observed witnesses that support or oppose it
+  function witnessChip(w, role) {
+    return el("button", {
+      class: "dk-wit" + (S.focusW === w.id ? " on" : "") + (w.proof === "stored" ? "" : " noproof"),
+      "data-w": w.id,
+      title: (w.summary || w.kind || "") + (role ? " (" + role + ")" : "") +
+        (w.proof === "stored" ? "" : " - proof not stored"),
+      onclick: (ev) => { ev.stopPropagation(); focusWitness(w.id); },
+    }, w.id + " · " + utc(w.t, true) + " · " + (w.source || "—") + " · " + (w.summary || w.kind || "") +
+      (w.proof === "stored" ? "" : " · proof not stored"));
+  }
+
+  function renderClaims(host, snap) {
+    const claims = snap.claims || [];
+    if (!claims.length) return;
+    const wm = new Map((snap.witnesses || []).map((w) => [w.id, w]));
+    host.appendChild(el("div", { class: "dk-sec-title", text: "Claims and their evidence (" + claims.length + ")" }));
+    const status = { "shown": "SHOWN", "not shown": "NOT SHOWN", "against": "CONTRADICTED" };
+    for (const c of claims) {
+      const side = (lbl, edges) => {
+        const ws = (edges || []).map((e) => [wm.get(e.w), e.role]).filter((x) => x[0]);
+        return ws.length ? el("div", { class: "dk-claim-side" }, el("span", { class: "dk-ans-lbl", text: lbl }),
+          ...ws.map(([w, role]) => witnessChip(w, role))) : null;
+      };
+      host.appendChild(el("div", { class: "dk-claim st-" + c.status.replace(" ", "-"), "data-c": c.id },
+        el("div", { class: "dk-card-top" },
+          el("span", { class: "badge b-claim", text: c.id + " · " + (status[c.status] || c.status) }),
+          el("span", { class: "dk-card-title", text: c.text })),
+        side("Supports:", c.support),
+        side("Against:", c.oppose)));
+    }
+  }
+
+  function focusWitness(wid) {
+    const w = (S.snap.witnesses || []).find((x) => x.id === wid);
+    if (!w) return;
+    S.focusW = wid;
+    const ep = (w.eps || []).find((e) => S.epMap.has(e));
+    if (ep) selectEpisode(ep);                           // the canvas pans to it, the dock marks it
+    setPlayhead(w.t);
+    for (const n of $$(".dk-wit")) n.classList.toggle("on", n.getAttribute("data-w") === wid);
   }
 
   function renderKeyEvents(host) {
@@ -5637,6 +5683,18 @@
         }
       }
     });
+
+    const fw = S.focusW && (S.snap.witnesses || []).find((x) => x.id === S.focusW);
+    if (fw && fw.t >= z0 && fw.t <= z1) {
+      const fx = xOf(fw.t);
+      svg.appendChild(svgEl("line", {
+        x1: fx, y1: AXIS_H, x2: fx, y2: H, stroke: "#f59e0b", "stroke-width": 2, "stroke-dasharray": "4 3",
+        "pointer-events": "none",
+      }));
+      svg.appendChild(svgEl("text", {
+        x: fx + 4, y: AXIS_H + 11, fill: "#f59e0b", "font-size": 10, "font-weight": 700, "pointer-events": "none",
+      }, fw.id));
+    }
 
     // Playhead indicator + sliding window highlight
     if (S.tl.playhead !== null) {
