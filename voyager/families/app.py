@@ -274,7 +274,7 @@ class App(Family):
         '(?i)\\w*(?:event|operation|action|category)(?:_?type|_?name)?\\"\\s*:\\s*\\"[A-Za-z][\\w.-]*\\".*\\"\\w*(?:client|remote|source|src)\\w*\\"\\s*:\\s*\\"[0-9a-f:]',
         '(?i)\\"\\w*(?:client|remote|source|src)\\w*\\"\\s*:\\s*\\"[0-9a-f:].*\\w*(?:event|operation|action|category)(?:_?type|_?name)?\\"\\s*:\\s*\\"[A-Za-z]',
     )
-    version = 16                # the forwarded header owns severity in plain and encoded records
+    version = 17                # structured record-change audits, without a synthetic log level
     fields = ("time", "level", "thread", "component", "message", "user", "client_ip", "url", "session", "error",
               "action", "object")
     identity_fields = ("user", "client_ip")
@@ -353,6 +353,9 @@ class App(Family):
         return ""
 
     def parse(self, raw, fmt, pairs):
+        payload, pfmt, _, _ = unwrap(raw, fmt, pairs)
+        if pfmt == "json" and (audit := _json_record_change(payload)):
+            return audit, dict.fromkeys(audit, "text: audit record"), ()
         f, src, unmapped = super().parse(raw, fmt, pairs)
         if src.get("action") == "text: audit record":      # an audit record has no level; its action says what
             f.pop("level", None)
@@ -381,6 +384,8 @@ class App(Family):
         header = _forwarded_header(raw)
         if header is None:
             for decoded in decoded_records(raw):
+                if audit := _json_record_change(decoded):
+                    return audit, dict.fromkeys(audit, "text: audit record"), ()
                 if (header := _forwarded_header(decoded)) is not None:
                     raw = decoded
                     break
@@ -614,6 +619,33 @@ def _record_change(raw):
     if not (table and field and user):
         return ()
     return (("audit record", "action", f"changed {table}.{field}"), ("audit record", "user", user))
+
+
+_UUID = re.compile(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}", re.I)
+
+
+def _json_record_change(raw):
+    """Recognise a change audit envelope, not the contents of the record or patch."""
+    if not raw.lstrip().startswith("{") or not all(f'"{k}"' in raw for k in ("object_id", "request_id", "change")):
+        return {}
+    try:
+        ev = json.loads(raw)
+    except (ValueError, RecursionError):
+        return {}
+    if not isinstance(ev, dict) or not all(isinstance(ev.get(k), dict) and ev[k] for k in ("record", "change")):
+        return {}
+    for key in ("object_id", "request_id"):
+        if not isinstance(ev.get(key), str) or not _UUID.fullmatch(ev[key]):
+            return {}
+    ts, user, message = ev.get("_time"), ev.get("user"), ev.get("message")
+    if not isinstance(ts, (int, float)) or isinstance(ts, bool) or not 0 < ts < float("inf"):
+        return {}
+    if not isinstance(user, str) or not isinstance(message, str):
+        return {}
+    user, message = user.strip(), message.strip()
+    if user.lower() in SKIP or message.lower() in SKIP:
+        return {}
+    return {"action": "record change", "time": str(ts), "user": user, "message": message, "object": ev["object_id"]}
 
 
 def _json_audit(raw):
