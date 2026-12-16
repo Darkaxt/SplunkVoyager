@@ -1537,9 +1537,14 @@ KNOWN_SYSTEM_ACCOUNTS = frozenset({
 JUNK_ENTITY_WORDS = frozenset((NOT_ACCOUNTS | PROSE) - KNOWN_SYSTEM_ACCOUNTS)
 STACK_LINE = re.compile(r"^\s*(?:at\s+[\w$.]+\(|\.\.\.\s*\d+\s+more|Caused by:)")
 # a user:password given to a command's -u/--user option (curl, field digest v9); a numeric uid:gid is not one.
+# Also matches JSON array element boundaries ("-u","alice:secret" and \"-u\",\"alice:secret\").
 # Group 1 is the option and the user, group 2 the password.
-RE_USEROPT = re.compile(r"""((?<![\w-])(?:-u|--user)(?:\s+|=|,\s*)['"]?(?!\d+:\d+(?![^\s'",]))[^\s:'"]+:)"""
-                        r"""(?!\*{3}|REDACTED)([^\s'",]+)""")
+RE_USEROPT = re.compile(
+    r"""((?<![\w-])(?:-u|--user)(?:\s+|=|\\?["']?,\s*\\?["']?)['"]?(?!\d+:\d+(?![^\s'",]))[^\s:'"]+:)"""
+    r"""(?!\*{3}|REDACTED)([^\s'",\\]+)"""
+)
+_USER_CRED_FLAG = re.compile(r"^(?:-u|--user)$", re.I)
+_UID_GID = re.compile(r"^\d+:\d+$")
 
 
 # a secret given to a command option after a space (the key=value and key: value forms are RE_SECRETS'). Each
@@ -1645,9 +1650,21 @@ def _command_secrets(text, words):
     return spans
 
 
+def _mask_user_cred(val, mark):
+    """Mask user:secret in a single argv value (skipping numeric uid:gid and already-masked values)."""
+    s = val.strip("\"'")
+    if ":" not in s or _UID_GID.fullmatch(s):
+        return None
+    head, _, secret = val.partition(":")
+    inner_sec = secret.strip("\"'")
+    if not inner_sec or _PLACEHOLDER.fullmatch(inner_sec):
+        return None
+    return f"{head}:{mark}"
+
+
 def mask_secret_argv(argv, mark):
-    """Mask secret option values in an argument vector using the same flag policy as mask_secret_options,
-    preserving argument boundaries (including multi-word values and adjacent flags)."""
+    """Mask secret option values (and -u/--user user:secret) in an argument vector using the same flag policy as
+    mask_secret_options, preserving argument boundaries (including multi-word values and adjacent flags)."""
     vals = [str(a).replace("\0", " ") for a in argv]
     account = any(_USER_FLAG.fullmatch(v) for v in vals)
     sshpass = _sshpass_options(vals)
@@ -1656,6 +1673,21 @@ def mask_secret_argv(argv, mark):
     while i < len(vals):
         v = vals[i]
         name, eq, assigned = v.partition("=")
+        if _USER_CRED_FLAG.fullmatch(name):
+            if eq:
+                masked_u = _mask_user_cred(assigned, mark)
+                if masked_u is not None:
+                    out[i] = f"{name}={masked_u}"
+                i += 1
+                continue
+            if i + 1 < len(vals):
+                masked_u = _mask_user_cred(vals[i + 1], mark)
+                if masked_u is not None:
+                    out[i + 1] = masked_u
+                    i += 2
+                    continue
+            i += 1
+            continue
         flag = bool(_SECRET_FLAG.fullmatch(name))
         if not flag and name != "-p":
             i += 1

@@ -193,3 +193,20 @@ class UnixTest(unittest.TestCase):
         self.assertEqual(got.get("audit_type"), "SYSCALL")
         self.assertEqual(got.get("user"), "alice")
         self.assertEqual(got.get("command"), "example-reader --quiet")
+
+    def test_a3_a4_round2_coalesced_execve_facts(self):
+        # Coalesced execve WITHOUT success field must not emit ran-command-on or logged-on-to
+        no_suc = ('{"ID":"1772694100.012:81","SYSCALL":{"pid":511,"uid":1001,"AUID":"alice",'
+                  '"exe":"/usr/bin/example-reader"},"EXECVE":{"ARGV":["example-reader","--quiet"]}}')
+        f_no = read(no_suc)
+        f_no["host"] = "exec.example.net"
+        self.assertEqual(UNIX.facts(f_no), [])
+
+        # Coalesced execve WITH success=yes emits ran-command-on, NEVER a spurious logged-on-to edge
+        with_suc = ('{"ID":"1772694100.012:81","SYSCALL":{"pid":511,"uid":1001,"AUID":"alice",'
+                    '"exe":"/usr/bin/example-reader","success":"yes"},"EXECVE":{"ARGV":["example-reader","--quiet"]}}')
+        f_ok = read(with_suc)
+        f_ok["host"] = "exec.example.net"
+        edges = UNIX.facts(f_ok)
+        self.assertIn(("account", "alice", "ran-command-on", "host", "exec.example.net"), edges)
+        self.assertNotIn(("account", "alice", "logged-on-to", "host", "exec.example.net"), edges)

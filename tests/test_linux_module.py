@@ -11,6 +11,7 @@ import shutil
 import sqlite3
 import tempfile
 import unittest
+from unittest import mock
 import zipfile
 from pathlib import Path
 from urllib.parse import quote
@@ -660,6 +661,155 @@ class LinuxModuleTests(_LinuxCase):
         self.assertIn("/home/alice", exec_f[0]["detail"])
         md = self.report()
         self.assertIn("complete (eligible 3, scanned 3", self.cov_line(md))
+
+    def test_a1_round2_user_secret_across_argv_boundaries_and_workbook_xml(self):
+        coal_obj = json.loads(RECORDS["coalesced"])
+        coal_obj["EXECVE"]["ARGV"] = ["example", "-u", "alice:MarkerF"]
+        coal_raw = json.dumps(coal_obj, separators=(",", ":"))
+        uid_obj = json.loads(RECORDS["coalesced"])
+        uid_obj["ID"] = "1772694101.012:82"
+        uid_obj["EXECVE"]["ARGV"] = ["chown", "-u", "1000:1000", "/tmp/file"]
+        uid_raw = json.dumps(uid_obj, separators=(",", ":"))
+        for form in FORMS:
+            with self.subTest(form=form):
+                self.setUp()
+                self.pull([ev(coal_raw, dt=0, form=form), ev(uid_raw, dt=1, form=form)])
+                out, md = self.report_out()
+                findings = self.mod.findings(self.ed)
+                self.assertNotIn("MarkerF", json.dumps(findings))
+                self.assertNotIn("MarkerF", json.dumps([o["body"] for o in self.mod.observations(self.ed)]))
+                self.assertNotIn("MarkerF", md.split("## Credentials found")[0])
+                xlsx = out / "incident_events.xlsx"
+                if xlsx.exists():
+                    with zipfile.ZipFile(xlsx) as zf:
+                        for member in zf.namelist():
+                            if member.endswith(".xml"):
+                                self.assertNotIn("MarkerF", zf.read(member).decode("utf-8", "replace"),
+                                                 f"MarkerF leaked in workbook {member} ({form})")
+                self.assertTrue(any("1000:1000" in f["detail"] for f in findings), findings)
+
+    def test_a2_round2_user_end_with_hostname_and_tied_auid_missing_acct(self):
+        # (a) Successful USER_END with a hostname addr=client.example.net must still clear session 7
+        login_alice = ('node=exec.example.net type=USER_LOGIN msg=audit(1772694090.000:71): pid=400 uid=0 auid=1001 '
+                       'ses=7 msg=\'op=login acct="alice" exe="/usr/sbin/sshd" addr=203.0.113.17 terminal=ssh res=success\'')
+        end_host = ('node=exec.example.net type=USER_END msg=audit(1772694095.000:72): pid=400 uid=0 auid=1001 '
+                    'ses=7 msg=\'op=PAM:session_close acct="alice" exe="/usr/sbin/sshd" addr=client.example.net terminal=ssh res=success\'')
+        self.pull([ev(login_alice, dt=-10), ev(end_host, dt=-5), *(ev(RECORDS[n], dt=0) for n in EXECUTION)])
+        exec_f = [f for f in self.mod.findings(self.ed) if f["rule"] == "linux.exec"]
+        self.assertEqual(len(exec_f), 1)
+        self.assertNotIn("203.0.113.17", exec_f[0]["addresses"])
+        self.assertNotIn("203.0.113.17", exec_f[0]["detail"])
+
+        # (b) Tied USER_LOGINs with same auid where one lacks acct must give NO origin (and replace older cohort)
+        self.setUp()
+        login_old = ('node=exec.example.net type=USER_LOGIN msg=audit(1772694080.000:70): pid=399 uid=0 auid=1001 '
+                     'ses=7 msg=\'op=login acct="alice" exe="/usr/sbin/sshd" addr=203.0.113.10 terminal=ssh res=success\'')
+        login_named = ('node=exec.example.net type=USER_LOGIN msg=audit(1772694090.000:74): pid=402 uid=0 auid=1001 '
+                       'ses=7 msg=\'op=login acct="alice" exe="/usr/sbin/sshd" addr=203.0.113.17 terminal=ssh res=success\'')
+        login_no_acct = ('node=exec.example.net type=USER_LOGIN msg=audit(1772694090.000:75): pid=403 uid=0 auid=1001 '
+                         'ses=7 msg=\'op=login acct=? exe="/usr/sbin/sshd" addr=203.0.113.19 terminal=ssh res=success\'')
+        self.pull([ev(login_old, dt=-20), ev(login_named, dt=-10), ev(login_no_acct, dt=-10),
+                   *(ev(RECORDS[n], dt=0) for n in EXECUTION)])
+        exec_tie = [f for f in self.mod.findings(self.ed) if f["rule"] == "linux.exec"]
+        self.assertEqual(len(exec_tie), 1)
+        self.assertEqual(exec_tie[0]["addresses"], [])
+        for ip in ("203.0.113.10", "203.0.113.17", "203.0.113.19"):
+            self.assertNotIn(ip, exec_tie[0]["detail"])
+
+    def test_a3_a4_round2_structured_outcome_for_failed_setuid_and_sudo_alone(self):
+        from voyager.analyzers.incident.workspace import answers as ws_answers
+
+        # 1) Failed setuid (exit=-1) must NOT be headlined under "System / directory changes"
+        setuid_fail = RECORDS["setuid"].replace("success=yes exit=0", "success=no exit=-1")
+        setuid_eoe = "node=exec.example.net type=EOE msg=audit(1772694103.300:84):"
+        self.pull([ev(setuid_fail, dt=0), ev(setuid_eoe, dt=0)])
+        priv = [f for f in self.mod.findings(self.ed) if f["rule"] == "linux.privilege"]
+        self.assertEqual(len(priv), 1)
+        self.assertEqual(priv[0].get("outcome"), "failure")
+        md = self.report()
+        self.assertNotIn("System / directory changes", md)
+        res, model, _, _ = incident.prepare(self.ed)
+        ep = incident.episodes_of(res, model)
+        ws = ws_answers._structured_answers(res, model, ep)
+        self.assertFalse(any(c.get("label") == "System / directory changes" for c in ws))
+
+        # 2) Sudo request alone must NOT be headlined under "System / directory changes"
+        self.setUp()
+        self.pull([ev(RECORDS["sudo"], dt=0, st="corp:auth")])
+        priv_s = [f for f in self.mod.findings(self.ed) if f["rule"] == "linux.privilege"]
+        self.assertEqual(len(priv_s), 1)
+        self.assertEqual(priv_s[0].get("outcome"), "attempt")
+        md_s = self.report()
+        self.assertNotIn("System / directory changes", md_s)
+        res_s, model_s, _, _ = incident.prepare(self.ed)
+        ep_s = incident.episodes_of(res_s, model_s)
+        ws_s = ws_answers._structured_answers(res_s, model_s, ep_s)
+        self.assertFalse(any(c.get("label") == "System / directory changes" for c in ws_s))
+
+    def test_a6_round2_session_index_linear_not_quadratic_in_distinct_actors(self):
+        def count_nodes(obj):
+            if isinstance(obj, dict):
+                if "kind" in obj and "body" in obj:
+                    return 1
+                return len(obj) + sum(count_nodes(v) for v in obj.values())
+            if isinstance(obj, (list, tuple, set, frozenset)):
+                return sum(count_nodes(x) for x in obj)
+            return 1
+
+        for mode in ("distinct_auids", "shared_auid"):
+            sizes = {}
+            for n in (16, 64, 256):
+                others = [
+                    {
+                        "kind": "session_auth",
+                        "body": {
+                            "source_kind": "audit_session", "audit_type": "USER_LOGIN",
+                            "host": "exec.example.net", "t": float(T0 + i),
+                            "user": f"user{i}", "auid": (1000 + i) if mode == "distinct_auids" else 0,
+                            "audit_ses": 7, "src_ip": f"198.51.100.{(i % 250) + 1}", "outcome": "success",
+                            "idx": "main", "st": "corp:audit", "rec": f"rec{i}",
+                        },
+                        "refs": ((f"e{i}", f"r{i}"),),
+                    }
+                    for i in range(n)
+                ]
+                ix = self.mod._build_session_index(others)
+                # Linear in n (never quadratic n*(n+1)/2 = 32896 for n=256)
+                entry = ix[("exec.example.net", 7)]
+                total_slots = count_nodes(entry)
+                sizes[n] = total_slots
+                self.assertLess(total_slots, n * 24, f"{mode} session index blew up for n={n}: {total_slots}")
+                # Spot check lookup accuracy for first and last actor
+                a0 = 1000 if mode == "distinct_auids" else 0
+                a_last = (1000 + n - 1) if mode == "distinct_auids" else 0
+                first = self.mod._lookup_session_origin(ix, "exec.example.net", 7, float(T0 + n + 10), e_auid=a0, e_user="user0")
+                last = self.mod._lookup_session_origin(ix, "exec.example.net", 7, float(T0 + n + 10), e_auid=a_last, e_user=f"user{n - 1}")
+                self.assertEqual(first[0], "198.51.100.1")
+                self.assertEqual(last[0], f"198.51.100.{((n - 1) % 250) + 1}")
+            # Strictly linear scaling: 16x input -> <= 18x nodes (quadratic would be 256x)
+            self.assertLess(sizes[256] / sizes[16], 18.0, f"{mode} scaling not linear: {sizes}")
+
+    def test_a9_round2_late_proof_refs_flushed_before_closed_eoe_eviction(self):
+        import voyager.analyzers.linux as linux_mod
+
+        def group_rows(serial, dt_off, form="plain"):
+            return [
+                ev(RECORDS["syscall"].replace(":81)", f":{serial})").replace("items=1", "items=0"), dt=dt_off, form=form),
+                ev(f"node=exec.example.net type=EOE msg=audit(1772694100.012:{serial}):", dt=dt_off, form=form),
+            ]
+
+        with mock.patch.object(linux_mod, "_CLOSED_CAP", 2):
+            rows = [
+                *group_rows(81, 0, "plain"),
+                ev(RECORDS["syscall"].replace("items=1", "items=0"), dt=1, form="base64"),  # late dup for serial 81
+                *group_rows(82, 2, "plain"),
+                *group_rows(83, 3, "plain"),  # evicts serial 81 from _closed_eoe before commit()!
+            ]
+            self.pull(rows)
+        exec_f = [f for f in self.mod.findings(self.ed) if f["rule"] == "linux.exec"]
+        self.assertEqual(len(exec_f), 3)
+        f81 = min(exec_f, key=lambda f: f["t0"])
+        self.assertEqual(len(f81["proof"][0]["records"]), 2)
 
 
 if __name__ == "__main__":

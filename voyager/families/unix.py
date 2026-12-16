@@ -370,12 +370,20 @@ class Unix(Family):
         if not user:
             return []
         out = []
-        if f.get("action") in ("accepted", "opened"):
+        at = f.get("audit_type")
+        prog = str(f.get("program") or "").lower()
+        act = f.get("action")
+        is_auth = (at in ("USER_LOGIN", "USER_AUTH", "USER_START")) if at else (prog not in ("sudo", "cron", "crond"))
+        if is_auth and act in ("accepted", "opened"):
             if host:
                 out.append(("account", user, "logged-on-to", "host", host.lower()))
             if ip:
                 out.append(("ip", ip, "logged-on-as", "account", user))
-        if f.get("command") and host and f.get("action") != "failed":
-            rel = "requested-sudo-on" if f.get("program", "").lower() == "sudo" else "ran-command-on"
-            out.append(("account", user, rel, "host", host.lower()))
+        if f.get("command") and host:
+            if at:
+                if act == "accepted":
+                    out.append(("account", user, "ran-command-on", "host", host.lower()))
+            elif act == "command":
+                rel = "requested-sudo-on" if prog == "sudo" else "ran-command-on"
+                out.append(("account", user, rel, "host", host.lower()))
         return out

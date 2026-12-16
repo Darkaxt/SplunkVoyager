@@ -118,11 +118,11 @@ def _mask_command_str(text):
 
 
 def _mask_argv(args):
-    """Mask an argument vector preserving arg boundaries via the shared pivot_graph flag policy + ev_mask.mask."""
+    """Mask an argument vector preserving arg boundaries via the shared pivot_graph flag/user policy + ev_mask.mask."""
     if not args:
         return None
     masked = pivot_graph.mask_secret_argv(args, "****")
-    return " ".join(ev_mask.mask(a) for a in masked)
+    return ev_mask.mask(" ".join(ev_mask.mask(a) for a in masked))
 
 
 def _resolve_path(path, cwd):
@@ -456,8 +456,8 @@ class Linux(Analyzer):
             sess = _parse_audit_session_line(text)
             if sess is None:
                 return "lacking"
-            # USER_LOGIN/USER_START with a non-empty unparseable addr is lacking; USER_END commonly has addr=? (raw_addr None)
-            if sess["raw_addr"] and sess["src_ip"] is None:
+            # USER_END closes a session regardless of addr (?, hostname, or IP); only starts require valid IP if addr set
+            if sess["kind"] != "USER_END" and sess["raw_addr"] and sess["src_ip"] is None:
                 return "lacking"
             host = sess["node"] or r["fields"].get("host") or r["host"] or ""
             body = {
@@ -511,8 +511,9 @@ class Linux(Analyzer):
                     "rowid": row_id,
                 }
                 while len(self._closed_eoe) > _CLOSED_CAP:
-                    old_key, _ = self._closed_eoe.popitem(last=False)
+                    old_key = next(iter(self._closed_eoe))
                     self._flush_closed_ref(con, old_key)
+                    self._closed_eoe.pop(old_key, None)
         return True
 
     def _emit_audit_group(self, con, run, group):
@@ -733,10 +734,43 @@ class Linux(Analyzer):
             return False
         return True
 
+    @staticmethod
+    def _build_start_timeline(rows):
+        """Build a compact sorted start timeline (times, [(frozenset(ips), rep), ...]): O(k log k) time, O(k) space."""
+        by_t = defaultdict(list)
+        for o in rows:
+            by_t[o["body"]["t"]].append(o)
+        times = sorted(by_t)
+        cohorts = []
+        for t in times:
+            ips = set()
+            rep = None
+            for o in by_t[t]:
+                ips.add(o["body"]["src_ip"])
+                if rep is None:
+                    rep = o
+            cohorts.append((frozenset(ips), rep))
+        return times, cohorts
+
+    @staticmethod
+    def _query_start_timeline(tl, t_ev):
+        """Return (before_cohort, same_cohort) as (t, frozenset(ips), rep) or None in O(log k)."""
+        times, cohorts = tl
+        lo = bisect_left(times, t_ev)
+        before = None
+        if lo > 0:
+            ips, rep = cohorts[lo - 1]
+            before = (times[lo - 1], ips, rep)
+        same = None
+        if lo < len(times) and times[lo] == t_ev:
+            ips, rep = cohorts[lo]
+            same = (t_ev, ips, rep)
+        return before, same
+
     @classmethod
     def _build_session_index(cls, others):
-        """Index explicit audit USER_LOGIN/USER_START/USER_END sessions by (host_lower, audit_ses), precomputing
-        active session state and ties at every distinct timestamp (O(N log N))."""
+        """Index explicit audit USER_LOGIN/USER_START/USER_END sessions by (host_lower, audit_ses) using per-actor
+        start timelines and sorted end timestamps: strictly O(N log N) time and O(N) space across all actor shapes."""
         by_hs = defaultdict(list)
         for o in others:
             if o["kind"] != "session_auth":
@@ -751,63 +785,62 @@ class Linux(Analyzer):
                 by_hs[((b.get("host") or "").lower(), int(b["audit_ses"]))].append(o)
         index = {}
         for k, rows in by_hs.items():
-            by_t = defaultdict(list)
+            s_pair, s_auid_anon, s_user_anon = defaultdict(list), defaultdict(list), defaultdict(list)
+            s_auid_any, s_user_any = defaultdict(list), defaultdict(list)
+            s_wild, s_all = [], []
+            e_pair, e_auid_anon, e_user_anon = defaultdict(list), defaultdict(list), defaultdict(list)
+            e_auid_any, e_user_any = defaultdict(list), defaultdict(list)
+            e_wild, e_all = [], []
             for o in rows:
-                by_t[o["body"]["t"]].append(o)
-            times = sorted(by_t)
-            active = {}       # (auid, user_lower) -> (frozenset(ips), rep_obs)
-            after_states = []
-            instant_starts = []
-            for t in times:
-                evs = by_t[t]
-                starts_t = defaultdict(lambda: [set(), None])
-                ends_t = []
-                for o in evs:
-                    b = o["body"]
-                    ak = (b.get("auid"), (b.get("user") or "").lower() or None)
-                    if b.get("audit_type") == "USER_END":
-                        ends_t.append(ak)
+                b = o["body"]
+                auid = b.get("auid")
+                u = (b.get("user") or "").lower() or None
+                t = b["t"]
+                if b.get("audit_type") == "USER_END":
+                    e_all.append(t)
+                    if auid is not None:
+                        e_auid_any[auid].append(t)
+                    if u is not None:
+                        e_user_any[u].append(t)
+                    if auid is not None and u is not None:
+                        e_pair[(auid, u)].append(t)
+                    elif auid is not None:
+                        e_auid_anon[auid].append(t)
+                    elif u is not None:
+                        e_user_anon[u].append(t)
                     else:
-                        slot = starts_t[ak]
-                        slot[0].add(b["src_ip"])
-                        if slot[1] is None:
-                            slot[1] = o
-                # Apply USER_END clears first (a successful USER_END closes any compatible open session)
-                for e_auid, e_user in ends_t:
-                    if e_auid is None and e_user is None:
-                        active.clear()
+                        e_wild.append(t)
+                else:
+                    s_all.append(o)
+                    if auid is not None:
+                        s_auid_any[auid].append(o)
+                    if u is not None:
+                        s_user_any[u].append(o)
+                    if auid is not None and u is not None:
+                        s_pair[(auid, u)].append(o)
+                    elif auid is not None:
+                        s_auid_anon[auid].append(o)
+                    elif u is not None:
+                        s_user_anon[u].append(o)
                     else:
-                        for ak in list(active):
-                            if cls._actor_compatible(ak[0], ak[1], e_auid, e_user):
-                                del active[ak]
-                # Apply starts at t (precomputing ties when multiple IPs start at the same instant)
-                inst_entries = []
-                for ak, (ips, rep) in starts_t.items():
-                    frozen = frozenset(ips)
-                    # Replace any older compatible start with this newer start
-                    for old_ak in list(active):
-                        if cls._actor_compatible(old_ak[0], old_ak[1], ak[0], ak[1]):
-                            del active[old_ak]
-                    active[ak] = (frozen, rep)
-                    inst_entries.append((ak[0], ak[1], frozen, rep))
-                after_states.append(tuple((ak[0], ak[1], ips, rep) for ak, (ips, rep) in active.items()))
-                instant_starts.append(tuple(inst_entries))
-            index[k] = (times, after_states, instant_starts)
+                        s_wild.append(o)
+            index[k] = {
+                "s_pair": {pk: cls._build_start_timeline(rs) for pk, rs in s_pair.items()},
+                "s_auid_anon": {a: cls._build_start_timeline(rs) for a, rs in s_auid_anon.items()},
+                "s_user_anon": {u: cls._build_start_timeline(rs) for u, rs in s_user_anon.items()},
+                "s_auid_any": {a: cls._build_start_timeline(rs) for a, rs in s_auid_any.items()},
+                "s_user_any": {u: cls._build_start_timeline(rs) for u, rs in s_user_any.items()},
+                "s_wild": cls._build_start_timeline(s_wild) if s_wild else None,
+                "s_all": cls._build_start_timeline(s_all) if s_all else None,
+                "e_pair": {pk: sorted(ts) for pk, ts in e_pair.items()},
+                "e_auid_anon": {a: sorted(ts) for a, ts in e_auid_anon.items()},
+                "e_user_anon": {u: sorted(ts) for u, ts in e_user_anon.items()},
+                "e_auid_any": {a: sorted(ts) for a, ts in e_auid_any.items()},
+                "e_user_any": {u: sorted(ts) for u, ts in e_user_any.items()},
+                "e_wild": sorted(e_wild),
+                "e_all": sorted(e_all),
+            }
         return index
-
-    @classmethod
-    def _unique_origin(cls, entries, e_auid, e_user):
-        """Return (ip, obs) iff compatible entries yield exactly one unique IP (ties return None)."""
-        ips = set()
-        rep = None
-        for s_auid, s_user, s_ips, obs in entries:
-            if cls._actor_compatible(s_auid, s_user, e_auid, e_user):
-                ips.update(s_ips)
-                if rep is None:
-                    rep = obs
-        if len(ips) == 1 and rep is not None:
-            return next(iter(ips)), rep
-        return None
 
     @classmethod
     def _lookup_session_origin(cls, sess_ix, host, ses_id, t_ev, e_auid=None, e_user=None):
@@ -815,20 +848,89 @@ class Linux(Analyzer):
         trusted host. Strictly earlier unique origin returns 'before'; ties or closed sessions return None."""
         if ses_id is None or not host:
             return None
-        entry = sess_ix.get((host.lower(), int(ses_id)))
-        if not entry:
+        bucket = sess_ix.get((host.lower(), int(ses_id)))
+        if not bucket:
             return None
-        times, after_states, instant_starts = entry
-        lo = bisect_left(times, t_ev)
-        if lo > 0:
-            found = cls._unique_origin(after_states[lo - 1], e_auid, e_user)
-            if found is not None:
-                return found[0], "before", found[1]
+        eu = (e_user or "").lower() or None
+        if e_auid is not None and eu is not None:
+            start_tls = (
+                bucket["s_pair"].get((e_auid, eu)),
+                bucket["s_auid_anon"].get(e_auid),
+                bucket["s_user_anon"].get(eu),
+                bucket["s_wild"],
+            )
+            end_lists = (
+                bucket["e_pair"].get((e_auid, eu)),
+                bucket["e_auid_anon"].get(e_auid),
+                bucket["e_user_anon"].get(eu),
+                bucket["e_wild"],
+            )
+        elif e_auid is not None:
+            start_tls = (bucket["s_auid_any"].get(e_auid), bucket["s_wild"])
+            end_lists = (bucket["e_auid_any"].get(e_auid), bucket["e_wild"])
+        elif eu is not None:
+            start_tls = (bucket["s_user_any"].get(eu), bucket["s_wild"])
+            end_lists = (bucket["e_user_any"].get(eu), bucket["e_wild"])
+        else:
+            start_tls = (bucket["s_all"],)
+            end_lists = (bucket["e_all"],)
+
+        last_end = None
+        for end_ts in end_lists:
+            if end_ts:
+                idx = bisect_left(end_ts, t_ev)
+                if idx > 0 and (last_end is None or end_ts[idx - 1] > last_end):
+                    last_end = end_ts[idx - 1]
+
+        befores, sames = [], []
+        for tl in start_tls:
+            if tl is None:
+                continue
+            b_c, s_c = cls._query_start_timeline(tl, t_ev)
+            if b_c is not None:
+                befores.append(b_c)
+            if s_c is not None:
+                sames.append(s_c)
+
+        valid_before = []
+        for c in befores:
+            t_c, _, c_rep = c
+            eff_end = last_end
+            if e_auid is None and eu is not None:
+                c_auid = c_rep["body"].get("auid")
+                extra = bucket["e_auid_anon"].get(c_auid) if c_auid is not None else None
+                if extra:
+                    ix = bisect_left(extra, t_ev)
+                    if ix > 0 and (eff_end is None or extra[ix - 1] > eff_end):
+                        eff_end = extra[ix - 1]
+            elif eu is None and e_auid is not None:
+                c_user = (c_rep["body"].get("user") or "").lower() or None
+                extra = bucket["e_user_anon"].get(c_user) if c_user else None
+                if extra:
+                    ix = bisect_left(extra, t_ev)
+                    if ix > 0 and (eff_end is None or extra[ix - 1] > eff_end):
+                        eff_end = extra[ix - 1]
+            if eff_end is None or t_c >= eff_end:
+                valid_before.append(c)
+        if valid_before:
+            best_t = max(c[0] for c in valid_before)
+            ips, rep = set(), None
+            for t_c, c_ips, c_rep in valid_before:
+                if t_c == best_t:
+                    ips.update(c_ips)
+                    if rep is None:
+                        rep = c_rep
+            if len(ips) == 1 and rep is not None:
+                return next(iter(ips)), "before", rep
             return None
-        if lo < len(times) and times[lo] == t_ev:
-            found = cls._unique_origin(instant_starts[lo], e_auid, e_user)
-            if found is not None:
-                return found[0], "same", found[1]
+        if sames:
+            ips, rep = set(), None
+            for _, c_ips, c_rep in sames:
+                ips.update(c_ips)
+                if rep is None:
+                    rep = c_rep
+            if len(ips) == 1 and rep is not None:
+                return next(iter(ips)), "same", rep
         return None
 
     def findings(self, entities_dir):
@@ -955,6 +1057,7 @@ class Linux(Analyzer):
             sev = "medium" if (outcome == "success" and (_effective_differs(actor) or actor.get("euid") == 0)) else "low"
             results.append({
                 "rule": "linux.exec", "severity": sev, "title": title,
+                "outcome": outcome or "unknown",
                 "t0": t, "t1": t, "count": 1, "accounts": accounts, "hosts": hosts,
                 "addresses": list(dict.fromkeys(addresses)),
                 "criterion": "observed Linux auditd process execution (SYSCALL execve/execveat with identity and outcome)",
@@ -968,6 +1071,7 @@ class Linux(Analyzer):
             sev = "medium" if outcome == "success" else "low"
             results.append({
                 "rule": "linux.privilege", "severity": sev, "title": title,
+                "outcome": outcome or "unknown",
                 "t0": t, "t1": t, "count": 1, "accounts": accounts, "hosts": hosts,
                 "addresses": list(dict.fromkeys(addresses)),
                 "criterion": "explicit Linux auditd set-ID privilege syscall (not inferred from differing UIDs alone)",
@@ -1009,6 +1113,7 @@ class Linux(Analyzer):
                 sev = "high" if outcome == "success" and not b.get("incomplete") else "medium" if outcome is None else "low"
                 results.append({
                     "rule": "linux.persistence", "severity": sev, "title": title,
+                    "outcome": outcome or "unknown",
                     "t0": t, "t1": t, "count": 1, "accounts": accounts, "hosts": hosts,
                     "addresses": list(dict.fromkeys(addresses)),
                     "criterion": "Linux auditd file-modifying syscall with PATH CREATE/DELETE on a persistence path",
@@ -1026,6 +1131,7 @@ class Linux(Analyzer):
             ]
             results.append({
                 "rule": "linux.socket_attempt", "severity": "low", "title": title,
+                "outcome": "failure" if outcome == "failure" else "attempt",
                 "t0": t, "t1": t, "count": 1, "accounts": accounts, "hosts": hosts,
                 "addresses": all_addrs,
                 "criterion": "Linux auditd connect syscall with SOCKADDR destination (connect attempt, not traffic)",
@@ -1054,7 +1160,7 @@ class Linux(Analyzer):
                 p_s = f":{b['src_port']}" if b.get("src_port") is not None else ""
                 bits.append(f"session origin {b['src_ip']}{p_s} (direct sshd session record)")
             return {
-                "rule": "linux.exec", "severity": "medium", "title": title,
+                "rule": "linux.exec", "severity": "medium", "title": title, "outcome": "success",
                 "t0": t0, "t1": t1, "count": cnt, "accounts": [user], "hosts": hosts, "addresses": addrs,
                 "criterion": "SSH daemon logged direct forced command execution with session source",
                 "detail": "; ".join(bits), "idx": b["idx"], "st": b["st"], "proof": proof,
@@ -1063,7 +1169,7 @@ class Linux(Analyzer):
         title = f"Cron ran command for {user} on {host}"
         detail = f"command: {b['command']}; user {user}; cron started it (exit not logged)"
         return {
-            "rule": "linux.exec", "severity": "low", "title": title,
+            "rule": "linux.exec", "severity": "low", "title": title, "outcome": "success",
             "t0": t0, "t1": t1, "count": cnt, "accounts": [user], "hosts": hosts, "addresses": [],
             "criterion": "cron logged scheduled command dispatch for an account",
             "detail": detail, "idx": b["idx"], "st": b["st"], "proof": proof,
@@ -1103,6 +1209,7 @@ class Linux(Analyzer):
             accts = list(dict.fromkeys([x for x in (actor, tgt) if x]))
             return {
                 "rule": "linux.privilege", "severity": "medium", "title": title,
+                "outcome": "failure" if failed else "attempt",
                 "t0": t0, "t1": t1, "count": cnt, "accounts": accts, "hosts": hosts, "addresses": [],
                 "criterion": ("sudo logged a failed privileged command attempt" if failed
                               else "sudo logged a privileged command request (distinct from command exit)"),
@@ -1138,6 +1245,7 @@ class Linux(Analyzer):
             sev = "medium" if (tgt == "root" or b.get("target_uid") == 0) else "low"
         return {
             "rule": "linux.privilege", "severity": sev, "title": title,
+            "outcome": "failure" if act == "failed" else "success",
             "t0": t0, "t1": t1, "count": cnt, "accounts": accts, "hosts": hosts, "addresses": [],
             "criterion": f"PAM logged a {prog} privilege session event",
             "detail": "; ".join(bits), "idx": b["idx"], "st": b["st"], "proof": proof,

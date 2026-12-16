@@ -28,17 +28,12 @@ _NON_COMMAND_RULES = frozenset({
 
 
 def _is_unconfirmed_attempt(step):
-    """True when a finding explicitly reports a failed or unconfirmed attempt rather than a completed effect."""
+    """True when a step's structured outcome is a failure, attempt, or unknown rather than a confirmed result."""
     f = (step or {}).get("f") or {}
-    rule = f.get("rule") or ""
-    title = (f.get("title") or "").lower()
-    if rule == "linux.exec":
-        return "failed to run" in title or "attempted to run" in title
-    if rule == "linux.persistence":
-        return "failed to modify" in title or "attempted to modify" in title
-    if rule == "linux.privilege":
-        return "failed sudo" in title or "authentication failed" in title
-    return False
+    if (f.get("rule") or "") == "unix.sudo":
+        return True
+    outcome = str(f.get("outcome") or "").strip().lower()
+    return outcome in ("failure", "failed", "attempt", "unknown")
 
 
 _RAW_EVENT_HDR_RE = re.compile(r"\bEventID\s*=\s*.*\b(?:Channel|SystemTime|EventRecordID)\s*=", re.I)
