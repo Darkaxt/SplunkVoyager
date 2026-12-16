@@ -46,6 +46,7 @@ DEPTH = 4                 # the assessor's decoding depth (its default)
 PA = ROOT / "payload_analyzer"
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS admission_mode(singleton INTEGER PRIMARY KEY CHECK(singleton = 1), same_site_precision INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS grp(id INTEGER PRIMARY KEY, site TEXT, uri_path TEXT, uri_query TEXT, count INTEGER,
   et REAL, lt REAL, src TEXT, status TEXT, action TEXT, req_bytes REAL, req_n REAL, resp_bytes REAL, resp_n REAL,
   resp_max REAL, UNIQUE(site, uri_path, uri_query));
@@ -90,9 +91,13 @@ GRP_COLS = "count, et, lt, src, status, action, req_bytes, req_n, resp_bytes, re
 class NetworkSink(WindowSink):
     def __init__(self, run_dir, log=None, *, same_site_precision=True):
         store = Path(run_dir) / "stream.db"
-        self.same_site_precision = same_site_precision and not store.exists()
+        new_store = not store.exists()
         super().__init__(store)
         self.con.executescript(SCHEMA)
+        if new_store:
+            self.con.execute("INSERT OR IGNORE INTO admission_mode VALUES (1, ?)", (int(same_site_precision),))
+        mode = self.con.execute("SELECT same_site_precision FROM admission_mode WHERE singleton = 1").fetchone()
+        self.same_site_precision = mode == (1,)  # Unmarked stores retain legacy admission.
         self.log = log or (lambda m: None)
         self.ass, self.analyzer = _modules()
         self.rnd = random.Random(7)
@@ -120,7 +125,7 @@ class NetworkSink(WindowSink):
 
     def _ignore_same_site_url(self, nodes):
         # The assessor extracts components; the analyzer has additional classification rules.
-        return self.analyzer._analyze(nodes)["category"] not in self.analyzer.DETERMINED_PRIORITY
+        return self.analyzer.analyze(nodes)["category"] not in self.analyzer.DETERMINED_PRIORITY
 
     def _size(self, site, path):
         k = (site, path)

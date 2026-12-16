@@ -303,6 +303,70 @@ class StreamTest(unittest.TestCase):
             a.close()
             b.close()
 
+    def test_precise_admission_survives_reopen_and_conversion_yield(self):
+        import subprocess
+        from app.services import workbench as wb
+        from voyager import jobrun, storage_compact as sc
+
+        site = "shop.example.com"
+        url = f"https://{site}/account?tab=3"
+        redirects = ["redirect=" + value for value in (url, quote(url, safe=""), b64encode(url.encode()).decode())]
+
+        def redirects_kept(db):
+            with closing(sqlite3.connect(db)) as con:
+                return con.execute("SELECT count(*) FROM grp WHERE uri_query LIKE 'redirect=%'").fetchone()[0]
+
+        run = Path(self.tmp.name, "fresh")
+        run.mkdir()
+        for n in (1, 2):
+            w = {"n": n, "earliest": 1792454400 + n * 3600, "latest": 1792454400 + (n + 1) * 3600}
+            rows = [row(q, 1, w["earliest"], w["latest"], ["192.0.2.1"], site=site) for q in redirects]
+            with closing(network_stream.NetworkSink(run)) as sink:
+                sink.begin(w)
+                sink.rows(rows)
+                sink.commit(w, len(rows))
+            with self.subTest(fresh_window=n):
+                self.assertEqual(redirects_kept(run / "stream.db"), 0)
+
+        inv = Path(self.tmp.name, "case")
+        legacy = inv / "network" / "old"
+        export = legacy / "export"
+        export.mkdir(parents=True)
+        jobrun.write(inv / "investigation.json", {"name": "case"})
+        windows = []
+        for n in (1, 2, 3):
+            earliest = 1792454400 + (3 - n) * 3600
+            latest = earliest + 3600
+            part = f"part-{n:04d}.jsonl"
+            rows = [row(q, 1, earliest + 60, earliest + 120, ["192.0.2.1"], site=site)
+                    for q in [*redirects, SQLI]]
+            (export / part).write_text("".join(json.dumps({"result": r}) + "\n" for r in rows), encoding="utf-8")
+            windows.append({"n": n, "earliest": earliest, "latest": latest, "state": "done",
+                            "records": len(rows), "file": part})
+        (export / "manifest.json").write_text(json.dumps({"format": "jsonl", "windows": windows}), encoding="utf-8")
+        jid = wb._new_job(inv, "compact", "Compact", [], meta={"by": "automatic", "compact": True})
+        jd = inv / "jobs" / jid
+        wb._request_compact_yield(jd, sc.UPDATE_YIELD_REASON)
+        with unittest.mock.patch.dict(os.environ, VOYAGER_STAGE_FILE=str(jd / "stage.json")):
+            self.assertEqual(sc.main(["compact", str(inv), "--automatic"]), 0)
+        self.assertEqual(jobrun.read(jd / "outcome.json")["status"], "stopped")
+        stage_db = legacy / network_stream.CONVERT_DIR / "stream.db"
+        with closing(sqlite3.connect(stage_db)) as con:
+            first = con.execute("SELECT n, finished FROM pull_window").fetchall()
+        self.assertEqual([n for n, _ in first], [1])
+        self.assertEqual(redirects_kept(stage_db), 0)
+        proc = subprocess.run([sys.executable, "-B", "-c",
+                               "import sys; from voyager.network_stream import convert_export; "
+                               "result = convert_export(sys.argv[1]); assert result['converted'], result",
+                               str(legacy)], cwd=str(ROOT), capture_output=True, text=True, timeout=120)
+        self.assertEqual(proc.returncode, 0, proc.stderr[-2000:])
+        installed = legacy / "stream.db"
+        with closing(sqlite3.connect(installed)) as con:
+            completed = con.execute("SELECT n, finished FROM pull_window ORDER BY n").fetchall()
+        self.assertEqual([n for n, _ in completed], [1, 2, 3])
+        self.assertEqual(completed[:1], first)
+        self.assertEqual(redirects_kept(installed), 0)
+
     def test_legacy_conversion_preserves_same_site_redirect_evidence(self):
         import attack_store
         from voyager import exportfiles
