@@ -37,7 +37,14 @@ def make_run(inv, *, transport=True, layout="export", legacy=False):
 
 def start(inv):
     with mock.patch.object(wb, "_spawn"):
-        return wb.start_rebuild(inv.name)
+        jid = wb.start_rebuild(inv.name)
+    jd = inv / "jobs" / jid
+    try:
+        wb.prepare_rebuild_job(inv, jid, lambda: pytest.fail("unexpected result-access contention"))
+    except (RuntimeError, ValueError, OSError):
+        wb._modify_job(jd, lambda job: job.update(status="failed"))
+        raise
+    return jid
 
 
 def test_missing_definition_leaves_every_result(tmp_path, monkeypatch):
@@ -371,9 +378,63 @@ def test_digest_does_not_read_an_interrupted_rebuild(tmp_path, monkeypatch):
     build.assert_not_called()
 
 
+def test_rebuild_queues_once_before_waiting_for_a_reader(tmp_path, monkeypatch):
+    from flask import Flask
+    from app.routes.workbench import workbench_bp
+    from voyager import rebuild
+
+    nd = make_run(tmp_path)
+    monkeypatch.setattr(wb, "inv_dir", lambda _: tmp_path)
+    spawn = mock.Mock()
+    monkeypatch.setattr(wb, "_spawn", spawn)
+    app = Flask(__name__)
+    app.register_blueprint(workbench_bp)
+    client = app.test_client()
+    url = f"/api/inv/{tmp_path.name}/rebuild"
+
+    def submit():
+        return client.post(url, json={"confirm": "discard-and-replay"})
+
+    real_lock = jobrun.locked
+
+    def no_http_wait(path, *args, **kwargs):
+        if path == rebuild._result_lock(tmp_path):
+            kwargs["timeout"] = 0  # observe the old timeout without waiting 30 seconds
+        return real_lock(path, *args, **kwargs)
+
+    monkeypatch.setattr(jobrun, "locked", no_http_wait)
+    base = f"/api/inv/{tmp_path.name}"
+    with rebuild.result_access(tmp_path, "reading the example report"):
+        response = submit()
+        assert response.status_code == 200
+        jid = response.json["job"]
+        assert submit().json["job"] == jid
+        spawn.assert_called_once()
+        jobs = client.get(base).json["jobs"]
+        job = next(j for j in jobs if j["id"] == jid)
+        assert job["status"] == "queued"
+        assert job["waiting_reason"] == "Waiting for reading the example report"
+        assert not (tmp_path / rebuild.MARK).exists()
+        with pytest.raises(rebuild.ResultsBusy), rebuild.result_access(tmp_path):
+            pytest.fail("a new reader entered after rebuild was queued")
+        response = client.post(f"{base}/jobs/{jid}/stop", json={"confirm": f"stop:{jid}"})
+        assert response.status_code == 200
+        assert wb.job_status(tmp_path, jid)["status"] == "stopped"
+        with rebuild.result_access(tmp_path):
+            assert (nd / "stream.db").read_bytes() == b"old"
+    assert submit().json["job"] == jid
+
+    def fail_queue(*_):
+        raise PermissionError(13, "cannot open", str(tmp_path / "internal.lock"))
+
+    monkeypatch.setattr(wb, "start_rebuild", fail_queue)
+    response = submit()
+    assert response.status_code == 409
+    assert response.json["message"] == "Could not queue the investigation rebuild."
+
+
 def test_rebuild_drains_digest_without_holding_admission_for_readers(tmp_path, monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
-    from contextlib import contextmanager
     from threading import Event
 
     from voyager import rebuild
@@ -396,32 +457,139 @@ def test_rebuild_drains_digest_without_holding_admission_for_readers(tmp_path, m
         assert release.wait(5)
         return "synthetic digest"
 
-    real_lock = jobrun.locked
-
-    @contextmanager
-    def observed_lock(path, *args, **kwargs):
-        if path == rebuild._result_lock(inv) and not kwargs.get("timeout") == 0:
-            draining.set()
-        with real_lock(path, *args, **kwargs):
-            yield
-
     monkeypatch.setattr(digest, "build", build)
-    monkeypatch.setattr(jobrun, "locked", observed_lock)
     with ThreadPoolExecutor(2) as pool:
         try:
             # The digest reads even when an unrelated job admission is held.
             with rebuild.admission(inv):
                 reading = pool.submit(wb.digest_tick)
                 assert read.wait(2)
-            admitting = pool.submit(wb.start_rebuild, inv.name)
+            jid = wb.start_rebuild(inv.name)
+            preparing = pool.submit(wb.prepare_rebuild_job, inv, jid, draining.set)
             assert draining.wait(2)
+            assert wb.start_rebuild(inv.name) == jid
             assert not (inv / rebuild.MARK).exists()
             with pytest.raises(rebuild.ResultsBusy), rebuild.result_access(inv):
                 pytest.fail("a read started while rebuild was draining")
         finally:
             release.set()
         assert reading.result(timeout=5) == 1
-        assert jobrun.read(inv / rebuild.MARK)["job"] == admitting.result(timeout=5)
+        preparing.result(timeout=5)
+        plan = jobrun.read(inv / rebuild.MARK)
+        assert plan["job"] == jid
+
+    jd = inv / "jobs" / jid
+    wb._modify_job(jd, lambda job: job.update(status="waiting", pid=None, waiting_for_results=True))
+    assert wb.job_status(inv, jid)["status"] == "interrupted"
+    assert wb.start_rebuild(inv.name) == jid
+    wb.prepare_rebuild_job(inv, jid, lambda: pytest.fail("unexpected result-access contention"))
+    assert jobrun.read(inv / rebuild.MARK) == plan
+
+
+def test_rebuild_runner_reports_unknown_holder_and_proceeds_on_release(tmp_path, monkeypatch):
+    import os
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from voyager import keep_awake, rebuild
+
+    make_run(tmp_path)
+    monkeypatch.setattr(wb, "inv_dir", lambda _: tmp_path)
+    monkeypatch.setattr(wb, "_spawn", mock.Mock())
+    monkeypatch.setattr(keep_awake, "is_enabled", lambda: False)
+    monkeypatch.setattr(jobrun.signal, "signal", mock.Mock())
+    monkeypatch.setattr(jobrun, "job_process", lambda pid, _: pid == os.getpid())
+    launch = mock.Mock()
+    launch.return_value.wait.return_value = 0
+    monkeypatch.setattr(jobrun.subprocess, "Popen", launch)
+
+    jid = wb.start_rebuild(tmp_path.name)
+    jd = tmp_path / "jobs" / jid
+    wb._modify_job(jd, lambda job: job.update(runner=os.getpid()))
+    runner = jobrun.Job(jd)
+    waiting = Event()
+    say = runner.say
+
+    def observed(msg):
+        say(msg)
+        if msg == "Waiting for investigation result access.":
+            waiting.set()
+
+    monkeypatch.setattr(runner, "say", observed)
+    with closing(runner.log), ThreadPoolExecutor(1) as pool:
+        with jobrun.locked(rebuild._result_lock(tmp_path)):
+            task = pool.submit(runner.run)
+            assert waiting.wait(5)
+            status = wb.job_status(tmp_path, jid)
+            assert status["status"] == "waiting"
+            assert status["waiting_reason"] == "Waiting for result access: held by another process (unknown)"
+            launch.assert_not_called()
+        assert task.result(timeout=5) == 0
+        launch.assert_called_once()
+        assert wb.job_status(tmp_path, jid)["status"] == "done"
+        assert jobrun.read(tmp_path / rebuild.MARK)["job"] == jid
+
+
+def test_stop_while_rebuild_drains_does_not_snapshot(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from tests.test_job_state import hold_lock
+    from voyager import rebuild
+
+    nd = make_run(tmp_path)
+    monkeypatch.setattr(wb, "inv_dir", lambda _: tmp_path)
+    monkeypatch.setattr(wb, "_spawn", mock.Mock())
+    waiting = Event()
+    with ThreadPoolExecutor(1) as pool:
+        with rebuild.result_access(tmp_path, "reading the example report"):
+            jid = wb.start_rebuild(tmp_path.name)
+            jd = tmp_path / "jobs" / jid
+            # A disposable stand-in for the runner process, holding its investigation writer lock.
+            process = hold_lock(str(tmp_path / ".entities.lock"), "jobrun.py", jid)
+
+            def report_wait():
+                wb._modify_job(jd, lambda job: job.update(status="waiting", pid=process.pid, waiting_for_results=True))
+                waiting.set()
+
+            try:
+                preparing = pool.submit(wb.prepare_rebuild_job, tmp_path, jid, report_wait)
+                assert waiting.wait(5)
+                assert wb.job_status(tmp_path, jid)["status"] == "waiting"
+                wb.stop_job(tmp_path.name, jid)
+                process.wait(timeout=5)
+                assert wb.job_status(tmp_path, jid)["status"] == "stopped"
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                process.wait(timeout=5)
+                process.stdout.close()
+        with pytest.raises(RuntimeError, match="no longer active"):
+            preparing.result(timeout=5)
+    assert not (tmp_path / rebuild.MARK).exists()
+    assert (nd / "stream.db").read_bytes() == b"old"
+
+
+def test_result_lock_os_failure_is_not_reported_as_contention(tmp_path, monkeypatch):
+    import errno
+
+    from voyager import rebuild
+
+    error = OSError(errno.EBADF, "invalid handle", str(tmp_path))
+    attempted = mock.Mock(side_effect=error)
+    if jobrun.os.name == "nt":
+        # Seeking to the lock byte is not a lock acquisition and must not be retried.
+        monkeypatch.setattr(jobrun.os, "lseek", attempted)
+    else:
+        import fcntl
+        monkeypatch.setattr(fcntl, "flock", attempted)
+    waiting = mock.Mock()
+    with pytest.raises(rebuild.ResultAccessError, match="Could not acquire investigation result access") as exc:
+        with rebuild.drain_results(tmp_path, waiting):
+            pytest.fail("entered without acquiring result access")
+    assert str(tmp_path) not in str(exc.value)
+    waiting.assert_not_called()
+    attempted.assert_called_once()
 
 
 @pytest.mark.parametrize("legacy", [False, True])

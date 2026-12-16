@@ -8,13 +8,16 @@ import sqlite3
 import subprocess
 import sys
 import threading
+import time
 import uuid
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
 
 from voyager import jobrun, network_stream, owned_discard as owned, pivot_graph as pg, progress
 
 MARK = ".rebuild.json"
+REQUEST = ".rebuild-request.json"
+UNKNOWN_HOLDER = "held by another process (unknown)"
 CURSOR = ".rebuild-discard.json"
 BUSY = "investigation rebuild in progress"
 _admission = threading.local()
@@ -32,48 +35,84 @@ class ResultsBusy(RuntimeError):
     pass
 
 
-@contextmanager
-def result_access(inv):
-    """Share one result lease across app threads; across processes a competing lease fails fast.
+class ResultAccessError(RuntimeError):
+    """Result access failed for a reason other than lock contention."""
 
-    This is separate from job admission. The last reader closes the lease, and rebuild takes it exclusively
-    before snapshotting. Hold through digest publication, not just the input read.
-    """
-    path = _result_lock(inv)
+
+def requested_job(inv):
+    owner = jobrun.optional(Path(inv) / REQUEST).get("job")
+    if isinstance(owner, str) and re.fullmatch(r"rebuild-[\w-]+", owner):
+        if jobrun.optional(Path(inv) / "jobs" / owner / "job.json").get("kind") == "rebuild":
+            return owner
+    return None
+
+
+def pending_job(inv):
+    owner = requested_job(inv)
+    if owner and jobrun.active(jobrun.optional(Path(inv) / "jobs" / owner / "job.json"), owner):
+        return owner
+    return None
+
+
+def local_result_holder(inv):
     with _result_guard:
-        if path in _draining_results:
+        state = _result_readers.get(_result_lock(inv))
+        return ", ".join(dict.fromkeys(state[1].values())) if state else None
+
+
+@contextmanager
+def result_access(inv, operation="reading investigation results"):
+    """Share one result lease across app threads; across processes a competing lease fails fast."""
+    path = _result_lock(inv)
+    token = object()
+    with _result_guard:
+        if path in _draining_results or pending_job(inv):
             raise ResultsBusy(BUSY)
         if path not in _result_readers:
             lock = jobrun.locked(path, timeout=0)
             try:
                 lock.__enter__()
-            except TimeoutError:
+            except jobrun.LockBusy:
                 raise ResultsBusy(BUSY) from None
-            _result_readers[path] = [lock, 0]
+            except OSError as e:
+                raise ResultAccessError(f"Could not acquire investigation result access (OS error {e.errno}).") from e
+            _result_readers[path] = (lock, {})
         state = _result_readers[path]
-        state[1] += 1
+        state[1][token] = operation
     try:
-        if (Path(inv) / MARK).exists():
+        if (Path(inv) / MARK).exists() or pending_job(inv):
             raise ResultsBusy(BUSY)
         yield
     finally:
         with _result_guard:
-            state[1] -= 1
+            del state[1][token]
             if not state[1]:
                 del _result_readers[path]
                 state[0].__exit__(None, None, None)
 
 
 @contextmanager
-def drain_results(inv):
-    """Stop admitting result readers and drain their lease before allowing the snapshot."""
+def drain_results(inv, waiting):
+    """The registered worker waits for exclusive use without blocking admission or Stop."""
     path = _result_lock(inv)
     with _result_guard:
         if path in _draining_results:
             raise ResultsBusy(BUSY)
         _draining_results.add(path)
     try:
-        with jobrun.locked(path):
+        with ExitStack() as stack:
+            reported = False
+            while True:
+                try:
+                    stack.enter_context(jobrun.locked(path, timeout=0))
+                    break
+                except jobrun.LockBusy:
+                    if not reported:
+                        waiting()
+                        reported = True
+                    time.sleep(0.1)
+                except OSError as e:
+                    raise ResultAccessError(f"Could not acquire investigation result access (OS error {e.errno}).") from e
             yield
     finally:
         with _result_guard:
@@ -102,7 +141,8 @@ def admission(inv):
 
 def require_available(inv, owner=None):
     p = Path(inv) / MARK
-    if p.exists() and (owner is None or jobrun.read(p).get("job") != owner):
+    pending = pending_job(inv)
+    if (pending and pending != owner) or (p.exists() and (owner is None or jobrun.read(p).get("job") != owner)):
         raise RuntimeError(BUSY)
 
 

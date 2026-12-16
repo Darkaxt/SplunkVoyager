@@ -41,6 +41,15 @@ def _err(e, code=400):
 
 def _case_results(fn):
     """Drain case-owned SQLite readers before a rebuild snapshots and removes their stores."""
+    operation = {
+        "workspace_page": "opening the investigation workspace",
+        "attack_map_api": "reading an attack map",
+        "inv_file": "serving an investigation file",
+        "api_storage": "inspecting investigation storage",
+        "api_workspace": "reading the investigation workspace",
+        "api_workspace_report": "reading the investigation report",
+        "api_workspace_export": "exporting the investigation workspace",
+    }[fn.__name__]
     @wraps(fn)
     def guarded(slug, *args, **kwargs):
         try:
@@ -49,13 +58,15 @@ def _case_results(fn):
             abort(404)
         try:
             with ExitStack() as stack:
-                stack.enter_context(wb.rebuild.result_access(d))
+                stack.enter_context(wb.rebuild.result_access(d, operation))
                 response = make_response(fn(slug, *args, **kwargs))
                 if response.is_streamed:
                     response.response = ClosingIterator(response.response, stack.pop_all().close)
                 return response
         except wb.rebuild.ResultsBusy:
             return _err(wb.rebuild.BUSY, 409)
+        except wb.rebuild.ResultAccessError as e:
+            return _err(e, 500)
     return guarded
 
 
@@ -432,15 +443,21 @@ def api_investigation(slug):
         # Auto-prune newly invalidated auto-added seeds or resume incomplete entities asynchronously so
         # frequent /api/inv/<slug> polls never stall behind SQLite cleanup or report-refresh locks.
         from voyager import cred_seeds
-        has_invalid = bool(cred_seeds.auto_added(wb.inv_dir(slug) / "entities", prune_stale=False))
         has_incomplete = any(s.get("status") == "incomplete" for s in (payload.get("entities") or {}).get("seeds") or ())
-        if has_invalid or has_incomplete:
-            wb.refresh_report_async(slug)
+        if not payload.get("rebuilding"):
+            try:
+                d = wb.inv_dir(slug)
+                with wb.rebuild.result_access(d, "checking investigation seed status"):
+                    has_invalid = bool(cred_seeds.auto_added(d / "entities", prune_stale=False))
+                    if has_invalid or has_incomplete:
+                        wb.refresh_report_async(slug)
+            except (wb.rebuild.ResultsBusy, wb.rebuild.ResultAccessError):
+                pass
         r = jsonify(payload)
         r.headers["Cache-Control"] = "no-store"
         # tagged only when nothing changed while it was built (a findings overview that started loading in the
         # worker clears the tag: investigation_etag is None until it is ready)
-        if tag and not payload.get("summaries_loading") and wb.investigation_etag(slug) == tag:
+        if tag and not payload.get("rebuilding") and not payload.get("summaries_loading") and wb.investigation_etag(slug) == tag:
             r.set_etag(tag)
         return r
     except FileNotFoundError:
@@ -825,9 +842,11 @@ def api_rebuild(slug):
         return _err("Confirm permanent removal of local results before rebuilding", 409)
     try:
         return jsonify({"status": "started", "job": wb.start_rebuild(slug)})
-    except FileNotFoundError:
-        return _err("no such investigation", 404)
-    except (RuntimeError, ValueError, OSError) as e:
+    except OSError as e:
+        if isinstance(e, FileNotFoundError) and e.args == (slug,):
+            return _err("no such investigation", 404)
+        return _err("Could not queue the investigation rebuild.", 409)
+    except (RuntimeError, ValueError) as e:
         return _err(e, 409)
 
 

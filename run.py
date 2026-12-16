@@ -357,7 +357,7 @@ def start_application(open_browser=True):
                         if not (inv / "investigation.json").is_file():
                             continue
                         try:
-                            with rebuild.result_access(inv):
+                            with rebuild.result_access(inv, "packing finished export windows"):
                                 if (inv / "investigation.json").is_file():
                                     exportfiles.sweep(inv, logger.info, job_log)
                         except rebuild.ResultsBusy:

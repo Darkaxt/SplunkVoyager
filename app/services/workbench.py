@@ -331,10 +331,16 @@ def get_investigation(slug):
     inv["jobs"] = jobs
     inv["keepalive"] = _keepalive(d)
     inv["keepalive_url"] = _keepalive_url(d)
-    if (d / rebuild.MARK).exists():
+    try:
+        with rebuild.result_access(d, "loading the investigation overview"):
+            return _investigation_results(slug, d, inv, jobs)
+    except (rebuild.ResultsBusy, rebuild.ResultAccessError):
         # Keep the ordinary job controls visible, but do not open stores being replaced.
         inv.update(network=[], entities={"seeds": [], "suggested": [], "analyzers": []}, rebuilding=True)
         return inv
+
+
+def _investigation_results(slug, d, inv, jobs):
     from voyager import blocklist, splunk_export
     bl = blocklist.from_settings()
     net = []
@@ -482,7 +488,7 @@ def _summary(kind, d, inputs, compute, default):
         if t is None:
             def run(inp=inputs):
                 try:
-                    with rebuild.result_access(d):
+                    with rebuild.result_access(d, "computing an investigation summary"):
                         v = compute()
                 except Exception as e:                  # noqa: BLE001 - the page keeps the last value, marked old
                     logger.warning("%s of %s not computed: %s", kind, Path(d).name, type(e).__name__)
@@ -1182,9 +1188,14 @@ def start_job(slug, jid):
         if st["kind"] == "rebuild":
             if st["status"] in ("running", "waiting", "queued"):
                 raise RuntimeError("rebuild is already running")
-            if not (d / rebuild.MARK).exists() and not (jd / "rebuild-result.json").exists():
+            if (not (d / rebuild.MARK).exists() and rebuild.requested_job(d) != jid
+                    and not (jd / "rebuild-result.json").exists()):
                 raise RuntimeError("This rebuild has no pending work; start a new rebuild instead")
-            return _queue_job(d, jd, jid)
+            if not (d / rebuild.MARK).exists() and not (jd / "rebuild-result.json").exists():
+                reason = _busy_reason(d, except_job=jid)
+                if reason:
+                    raise RuntimeError(f"Rebuild unavailable while {reason}.")
+            return _queue_rebuild(d, jid)
         if st["status"] in ("running", "waiting") or (st["kind"] == "compact" and st["status"] == "queued"):
             raise RuntimeError("job is already running")
         if st["kind"] == "compact":
@@ -1208,6 +1219,7 @@ def _queue_job(d, jd, jid):
         if job.get("kind") == "compact":
             job["step"] = 0
         job.update(status="queued", error=None, queued_at=_now(), runner_required=True)
+        job.pop("waiting_for_results", None)
         job.pop("runner", None)          # the previous run's runner: _spawn records the new one
     _modify_job(jd, queue)
     _spawn(jd)
@@ -1385,6 +1397,7 @@ def investigation_etag(slug):
     h.update(f"keepalive|{_keepalive(d)}\n".encode())
     _stat_into(h, d / "investigation.json")
     _stat_into(h, d / rebuild.MARK)
+    _stat_into(h, d / rebuild.REQUEST)
     _stat_into(h, voyager_settings.SETTINGS_PATH)
     try:
         jids = sorted(j.name for j in (d / "jobs").iterdir() if j.is_dir())
@@ -1536,6 +1549,15 @@ def job_status(d, jid, tail=40):
     out = {k: job.get(k) for k in ("id", "kind", "title", "created", "started", "ended", "status", "rc", "error", "meta")}
     out["step"] = job.get("step", 0)
     out["steps"] = [s["name"] for s in steps]
+    if out["kind"] == "rebuild" and (out["status"] == "queued" or
+                                     (out["status"] == "waiting" and job.get("waiting_for_results"))):
+        holder = rebuild.local_result_holder(d)
+        if holder:
+            out["waiting_reason"] = f"Waiting for {holder}"
+        elif out["status"] == "waiting":
+            out["waiting_reason"] = f"Waiting for result access: {rebuild.UNKNOWN_HOLDER}"
+        else:
+            out["waiting_reason"] = "Waiting to check investigation result access"
     out["progress"] = _progress(job) if job.get("status") in ("running", "interrupted", "stopped") else None
     running = job.get("status") == "running"
     # the keep-alive warning is for jobs with a Splunk search still to run (this step or a later one)
@@ -2061,7 +2083,7 @@ def digest_tick(log=None):
             for ed in sorted(INV_ROOT.glob("*/entities")):
                 d = ed.parent
                 try:
-                    with rebuild.result_access(d):
+                    with rebuild.result_access(d, "publishing an investigation digest"):
                         if not (ed / "mapper.db").is_file() or _entities_busy(d) or storage_compact.is_compaction_locked(d):
                             continue
                         key = f"digest:{d.name}"
@@ -2583,14 +2605,14 @@ def is_app_idle():
     return True
 
 
-def _busy_reason(d):
+def _busy_reason(d, *, except_job=None):
     """What is writing investigation d now, so that storage actions on it must wait, in words for the page; "" when
     nothing is. Work on other investigations (their jobs or compaction, the profiler) is not a conflict."""
     from voyager import storage_compact
     jd = Path(d) / "jobs"
     if jd.is_dir():
         for j in sorted(jd.iterdir()):
-            if j.is_dir():
+            if j.name != except_job and j.is_dir():
                 st = job_status(d, j.name, tail=0)
                 if st["status"] in ("running", "waiting", "queued"):
                     return f"the job \u201c{st.get('title') or j.name}\u201d is {st['status']} on this investigation"
@@ -2893,17 +2915,57 @@ def extend_network(slug, jid, earliest=None, to_now=False):
 
 
 def start_rebuild(slug):
-    """Explicit admission, snapshot and queue; all destructive work belongs to the fenced job."""
-    from voyager import jobrun, storage_compact
+    """Publish the stoppable queue entry before waiting for access to results."""
+    from voyager import jobrun
     d = inv_dir(slug).resolve(strict=True)
-    with rebuild.drain_results(d), rebuild.admission(d):
+    with rebuild.admission(d):
         path = d / rebuild.MARK
         if path.exists():
             owner = jobrun.read(path)["job"]
             if not (d / "jobs" / owner / "job.json").exists():
                 _write(d / "jobs" / owner / "job.json", _rebuild_job(d, owner))
+        else:
+            owner = rebuild.requested_job(d)
+        if owner and job_status(d, owner, tail=0)["status"] in ("running", "waiting", "queued"):
+            return owner
+        if owner:
             return start_job(slug, owner)
         reason = _busy_reason(d)
+        if reason:
+            raise RuntimeError(f"Rebuild unavailable while {reason}.")
+        jid = _new_job(d, "rebuild", "Rebuild investigation", _rebuild_job(d, None)["steps"], lock="entities")
+        jobrun.write(d / rebuild.REQUEST, {"job": jid})
+        return _queue_rebuild(d, jid)
+
+
+def _queue_rebuild(d, jid):
+    jd = d / "jobs" / jid
+    try:
+        return _queue_job(d, jd, jid)
+    except OSError as e:
+        logger.warning("Could not start rebuild runner: %s", e)
+        message = "Could not start the investigation rebuild runner."
+        _modify_job(jd, lambda job: job.update(status="failed", ended=_now(), error=message))
+        raise RuntimeError(message) from e
+
+
+def prepare_rebuild_job(d, jid, waiting):
+    """After the runner claims the job, drain readers and snapshot under the writer fence."""
+    from voyager import jobrun, storage_compact
+    path = d / rebuild.MARK
+    if not path.exists() and (d / "jobs" / jid / "rebuild-result.json").is_file():
+        return  # the previous worker committed its result before the runner recorded success
+    with rebuild.drain_results(d, waiting), rebuild.admission(d):
+        rebuild.require_available(d, jid)
+        if not jobrun.active(jobrun.optional(d / "jobs" / jid / "job.json"), jid):
+            raise RuntimeError("The rebuild request is no longer active")
+        if path.exists():
+            if rebuild.requested_job(d) == jid:
+                (d / rebuild.REQUEST).unlink(missing_ok=True)
+            return  # an interrupted replay must use its original inventory and cursor
+        if rebuild.requested_job(d) != jid:
+            raise RuntimeError("This job does not own the pending rebuild")
+        reason = _busy_reason(d, except_job=jid)
         if reason:
             raise RuntimeError(f"Rebuild unavailable while {reason}.")
         lock = storage_compact._InvCompactLock(storage_compact._lock_path_for(d))
@@ -2911,10 +2973,8 @@ def start_rebuild(slug):
             raise RuntimeError("Wait for active storage compaction to finish before rebuilding")
         with lock:
             plan = rebuild.prepare(d)
-            jid = _new_job(d, "rebuild", "Rebuild investigation", _rebuild_job(d, None)["steps"], lock="entities")
             jobrun.write(path, {**plan, "job": jid})
-        _spawn(d / "jobs" / jid)
-        return jid
+            (d / rebuild.REQUEST).unlink(missing_ok=True)
 
 
 def _rebuild_job(d, jid):
@@ -3050,7 +3110,7 @@ def _compact_pass(stop_event, log, *, recovery_only=False):
         if not (p.is_dir() and (p / "investigation.json").is_file()):
             continue
         try:
-            with rebuild.result_access(p):
+            with rebuild.result_access(p, "checking storage compaction candidates"):
                 if not (p / "investigation.json").is_file():
                     continue
                 if storage_compact.interrupted_undo(p):

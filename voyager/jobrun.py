@@ -4,6 +4,7 @@ Started detached by the web app (python -m voyager.jobrun JOB_DIR), so it keeps 
 restarts. State lives in JOB_DIR/job.json; a job that is started again continues at the step it
 stopped in (the exporter and the pivot seeding resume their own work from their manifests).
 """
+import errno
 import json
 import os
 import signal
@@ -56,17 +57,24 @@ _LOCK_AT = 1 << 30          # the locked byte lies past any content, so the hold
 
 
 def _try_lock(fd):
-    try:
-        if os.name == "nt":
-            import msvcrt
-            os.lseek(fd, _LOCK_AT, os.SEEK_SET)
+    if os.name == "nt":
+        import msvcrt
+        os.lseek(fd, _LOCK_AT, os.SEEK_SET)
+        try:
             msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-        else:
-            import fcntl
+        except OSError as e:
+            # The CRT reports a conflicting byte lock as EACCES, usually without winerror.
+            winerror = getattr(e, "winerror", None)
+            if winerror == 33 or (winerror is None and e.errno == errno.EACCES):
+                return False
+            raise
+    else:
+        import fcntl
+        try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        return True
-    except OSError:
-        return False
+        except BlockingIOError:
+            return False
+    return True
 
 
 def _unlock(fd):
@@ -79,6 +87,10 @@ def _unlock(fd):
         fcntl.flock(fd, fcntl.LOCK_UN)
 
 
+class LockBusy(TimeoutError):
+    """The operating system reported a competing lock."""
+
+
 @contextmanager
 def locked(path, timeout=LOCK_TIMEOUT_S):
     """Exclusive use of a job file for a read-modify-write: the runner and the web app both change job.json,
@@ -86,10 +98,10 @@ def locked(path, timeout=LOCK_TIMEOUT_S):
     lock = Path(str(path) + ".lock")
     fd = os.open(lock, os.O_CREAT | os.O_RDWR)
     try:
-        deadline = time.time() + timeout
+        deadline = time.monotonic() + timeout
         while not _try_lock(fd):
-            if time.time() > deadline:
-                raise TimeoutError(f"{lock} stayed locked")
+            if time.monotonic() >= deadline:
+                raise LockBusy(f"{lock} stayed locked")
             time.sleep(0.02)
         try:
             yield
@@ -287,6 +299,21 @@ class Job:
             if d.get("lock"):
                 self.acquire(d["lock"])
                 self.update(status="running")
+            if d.get("kind") == "rebuild":
+                from app.services.workbench import prepare_rebuild_job
+
+                def waiting():
+                    self.update(status="waiting", waiting_for_results=True)
+                    self.say("Waiting for investigation result access.")
+
+                try:
+                    prepare_rebuild_job(inv, self.dir.name, waiting)
+                except (RuntimeError, ValueError, OSError) as e:
+                    self.say(f"Rebuild preparation failed: {e}")
+                    message = str(e) if isinstance(e, rebuild.ResultAccessError) else "Rebuild preparation failed; see job log."
+                    self.update(status="failed", rc=1, ended=now(), pid=None, error=message)
+                    return 1
+                self.update(status="running", waiting_for_results=False)
             env = dict(os.environ, PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8")
             env["PYTHONPATH"] = os.pathsep.join(p for p in (str(HERE), env.get("PYTHONPATH")) if p)   # python -m voyager.x
             for i in range(d.get("step", 0), len(d["steps"])):

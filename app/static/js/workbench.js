@@ -452,10 +452,12 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
     const rebuildButton = $('#inv-rebuild');
     if (rebuildButton) rebuildButton.onclick = async () => {
       if (!window.confirm('Rebuild the whole investigation? Local results will be permanently discarded. Only data still available in Splunk can come back.')) return;
+      const label = rebuildButton.textContent;
       rebuildButton.disabled = true;
+      rebuildButton.textContent = 'Queueing rebuild…';
       try { await api(`${base}/rebuild`, {confirm: 'discard-and-replay'}); force = true; refresh(); }
       catch (e) { notice(e.message); }
-      finally { rebuildButton.disabled = false; }
+      finally { rebuildButton.textContent = label; rebuildButton.disabled = false; }
     };
     // One storage request at a time: a slow answer is never overlapped by the next poll, and a hidden page does not poll.
     let storageInFlight = null;
@@ -1113,7 +1115,7 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
             <div class="muted" style="font-size:11.5px">${j.progress.done}/${j.progress.total} Splunk windows</div>` : '';
           return `<tr><td><b>${esc(j.title)}</b><div class="muted mono" style="font-size:11.5px">${esc(j.kind)} · ${esc(j.id)}</div>
               ${j.error ? `<div class="err">${esc(j.error)}</div>` : ''}${j.kind === 'compact' ? `<div class="muted" data-compact-job="${esc(j.id)}"></div>` : ''}${j.rebuild_result ? `<div class="muted" data-rebuild-job="${esc(j.id)}"></div>` : ''}</td>
-            <td>${badge(j.status)}</td>
+            <td>${badge(j.status)}${j.waiting_reason ? `<div class="muted">${esc(j.waiting_reason)}</div>` : ''}</td>
             <td>${j.status === 'done' ? `<span class="muted">${j.steps.length} steps</span>` : `${Math.min(j.step + 1, j.steps.length)}/${j.steps.length} ${esc(stepName)}`}${stageHtml(j, inv._at)}${pr}</td>
             <td class="mono nowrap muted">${esc(fmt(j.started))}</td><td class="mono nowrap muted">${esc(fmt(j.ended))}</td>
             <td class="nowrap">
