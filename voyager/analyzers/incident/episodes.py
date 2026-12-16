@@ -515,7 +515,7 @@ def build(res, model, keys=None):
     # must NEVER outrank a real attack chain for opening "Most likely scenario" / "How it started".
     # A linked chain that OPENS with an actual attack detection (e.g. SQLi -> CMD -> creds) always beats a group
     # whose opening episode is a bare drift with no attack detection inside it.
-    _CORE_ATTACK_PHASES = {"access", "execution", "persistence", "account", "exfil", "c2"}
+    _CORE_ATTACK_PHASES = {"access", "execution", "persistence", "created", "account", "exfil", "c2"}
     _REAL_ATTACK_PHASES = _CORE_ATTACK_PHASES | {"network"}
     _OPEN_ATTACK_PHASES = _CORE_ATTACK_PHASES | {"probing"}
     _SEC_PHASES = _REAL_ATTACK_PHASES | {"credentials", "guessing", "valid"}

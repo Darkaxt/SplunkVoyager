@@ -30,7 +30,7 @@ _RAW_EVENT_HDR_RE = re.compile(r"\bEventID\s*=\s*.*\b(?:Channel|SystemTime|Event
 def is_command_step(step):
     """True only for actual command-line, shell, script, or process execution steps — never Windows
     Security / directory audit events (group add, account change, service install, task create)."""
-    if step.get("phase") not in ("execution", "persistence", "account"):
+    if step.get("phase") not in ("execution", "persistence", "created", "account"):
         return False
     rule = (step.get("f") or {}).get("rule") or ""
     if rule in _NON_COMMAND_RULES:
@@ -248,7 +248,7 @@ def summary(res, model):
     ids = [x for x in steps if x["f"]["rule"] == "ids.alert"]          # their own line, whatever their phase
     found = [x for x in steps if x not in ids]
     cmds = [x for x in found if is_command_step(x)]
-    sys_changes = [x for x in found if x["phase"] in ("execution", "persistence", "account")
+    sys_changes = [x for x in found if x["phase"] in ("execution", "persistence", "created", "account")
                    and not is_command_step(x)]
     # Only steps that actually disclosed credential material (not Kerberos/AD credential-access alerts)
     creds = [x for x in found if is_cred_disclosure_step(x)]

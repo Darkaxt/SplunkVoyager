@@ -19,6 +19,9 @@ PHASES = (
      "addresses they downloaded from."),
     ("persistence", "Persistence", "T1505.003",
      "Search the web roots for unexpected script files; preserve a copy, then remove them."),
+    ("created", "Persistence", "T1136",
+     "Check who created the account, whether it was expected and whether it signed in afterwards; disable the "
+     "accounts that were not expected."),
     ("account", "Account manipulation", "T1098",
      "Check who added whom to which group or role and whether the account then used the new rights; remove the "
      "memberships and roles that were not expected."),
@@ -46,7 +49,7 @@ RULE_PHASE = {"web.sqli": "access", "web.traversal": "access", "web.xss": "acces
               "timeline.offhours": "follow", "timeline.http": "follow", "timeline.secret": "follow",
               "timeline.size": "follow",
               # spec R3: detections read through the families
-              "win.explicit": "valid", "win.privileges": "valid", "win.account": "persistence",
+              "win.explicit": "valid", "win.privileges": "valid", "win.account": "created",
               "win.group": "account", "win.rc4": "credentials", "win.kerb.asrep": "credentials",
               "win.kerb.delegation": "access", "win.kerb.ntlmv1": "credentials",
               "win.task": "persistence",

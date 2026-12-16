@@ -271,5 +271,16 @@ class CoverageTest(_Case):
                          [("secrets.special", "SeBackupPrivilege, SeRestorePrivilege; an elevated token; 2 logons")])
 
 
+class PhaseTest(_Case):
+    def test_an_account_created_is_persistence_by_a_new_account_never_a_web_shell(self):
+        created = (10, WIN, json.dumps({"winlog": {"event_id": 4720, "computer_name": "dc.example.net", "event_data": {
+            "SubjectUserName": "alice", "SubjectLogonId": "0x1234", "TargetUserName": "backup2"}}}))
+        md = self.md_of([created])
+        self.assertIn("Account created (Persistence (T1136);", md)
+        self.assertIn("Check who created the account", md)
+        self.assertNotIn("T1505.003", md)
+        self.assertNotIn("web roots", md)
+
+
 if __name__ == "__main__":
     unittest.main()

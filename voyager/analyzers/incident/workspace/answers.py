@@ -15,7 +15,7 @@ def _structured_answers(res, model, ep, account_profiles=None, cmd_ids_links=Non
     ids = [x for x in steps if x["f"]["rule"] == "ids.alert"]
     found = [x for x in steps if x not in ids]
     cmds = [x for x in found if inc.is_command_step(x)]
-    sys_changes = [x for x in found if x["phase"] in ("execution", "persistence", "account")
+    sys_changes = [x for x in found if x["phase"] in ("execution", "persistence", "created", "account")
                    and not inc.is_command_step(x)]
     creds = [x for x in found if inc.is_cred_disclosure_step(x)]
     if "creds" in model and not any(r.get("verdict") == cr.CLEAR for r in (model.get("creds") or [])):
