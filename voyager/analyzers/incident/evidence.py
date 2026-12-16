@@ -47,8 +47,8 @@ def mask(text):
     from voyager import pivot_graph
     from voyager.analyzers.incident import fields
 
-    text = fields.protect(text, _SECRET)
     text = pivot_graph.mask_secret_options(text, "****")
+    text = fields.protect(text, _SECRET)
     text = pivot_graph.RE_USEROPT.sub(lambda m: m.group(1) + "****", text)
     text = pivot_graph.redact(text)
     text = _KEY.sub(lambda m: f"{m.group(1)} [key material removed] {m.group(3)}".rstrip(), text)
@@ -65,7 +65,10 @@ def _event_text(raw):
     from voyager.analyzers.anomalies import rules
     from voyager.analyzers.incident import fields
 
-    return mask(rules.display_text(fields.protect(str(raw or ""), _SECRET)))
+    from voyager import pivot_graph
+
+    raw = pivot_graph.mask_secret_options(str(raw or ""), "****")
+    return mask(rules.display_text(fields.protect(raw, _SECRET)))
 
 
 def isolate(raw, rule):

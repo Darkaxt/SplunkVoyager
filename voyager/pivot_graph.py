@@ -1522,13 +1522,14 @@ RE_USEROPT = re.compile(r"""((?<![\w-])(?:-u|--user)(?:\s+|=|,\s*)['"]?(?!\d+:\d
 
 # a secret given to a command option after a space (the key=value and key: value forms are RE_SECRETS'). Each
 # command (the text between newlines, ;, &, &&, | and ||, also JSON-escaped newlines) is read on its own, in one pass:
-# - a long option naming a password, secret, token or key (--token val, --password val): every one, anywhere;
-# - -p after sshpass: always its password;
-# - -p elsewhere is a port as often as a password: a password only when the same command gives an account (-u, -U,
+# - a long option naming a password, secret, token or key (--token val, --password=val, --api-key val): every one;
+# - sshpass's own -p (among the options right after sshpass, before the command it wraps): always its password;
+# - any other -p is a port as often as a password: a password only when the same command gives an account (-u, -U,
 #   --user, --username, spaced or with =), in either order, and never a port spec (8080, 8080:80).
-# The value is the whole word after the option: a quoted one whole ("...", '...', or JSON-escaped \"...\"), a bare one
-# up to a space or a command separator (and a JSON string's end). A value starting with -, $ or ( is another option, a
-# variable or an expression; one already masked stays.
+# An option takes its value after a space or an = alike. The value is the whole word: a quoted one whole ("...", '...',
+# or JSON-escaped \"...\"), a bare one up to a space or a command separator (and a JSON string's end). A value starting
+# with -, $ or ( is another option, a variable or an expression; one already masked stays. This runs before the
+# key=value rules, so they never take a quoted value apart.
 _SECRET_HINT = re.compile(r"(?i)(?<![\w-])-(?:p(?![\w-])|-?[a-z_-]*(?:pass|pwd|secret|token|key))")
 _CMD_PART = re.compile(r"""(?P<sep>&&|\|\||[;&|]|\r?\n|(?<!\\)\\[rn])"""
                        r"""|(?P<word>(?:[^\s;|&\\"']|\\\\|\\(?![rn"']))+)""")
@@ -1540,29 +1541,44 @@ _USER_FLAG = re.compile(r"(?:-[uU]|--user(?:name)?)(?:=\S+)?")
 _PORT_SPEC = re.compile(r"\d+(?::\d+)*")
 
 
+def _sshpass_options(vals):
+    """The indexes of sshpass's own options and their values (before the command it wraps)."""
+    own, i = set(), 0
+    while i < len(vals):
+        if vals[i].rsplit("/", 1)[-1].rsplit("\\", 1)[-1].lower() not in ("sshpass", "sshpass.exe"):
+            i += 1
+            continue
+        i += 1
+        while i < len(vals) and vals[i].startswith("-"):
+            own.add(i)
+            i += 2 if vals[i] in ("-p", "-f", "-d") else 1
+    return own
+
+
 def _command_secrets(text, words):
     """The value spans of one command's secret options (see above)."""
     vals = [w["word"] for w in words]
     account = any(_USER_FLAG.fullmatch(v) for v in vals)
-    sshpass = any(v.rsplit("/", 1)[-1].rsplit("\\", 1)[-1].lower() in ("sshpass", "sshpass.exe") for v in vals)
+    sshpass = _sshpass_options(vals)
     spans, covered = [], -1
     for i, w in enumerate(words):
         if w.start() < covered:
             continue
-        v = vals[i]
-        flag = _SECRET_FLAG.fullmatch(v)
-        if not flag and v != "-p":
+        name = vals[i].split("=", 1)[0]
+        flag = _SECRET_FLAG.fullmatch(name)
+        if not flag and name != "-p":
             continue
-        pos = w.end()
-        while pos < len(text) and text[pos] in " 	":
-            pos += 1
+        pos = w.start() + len(name) + (len(name) < len(vals[i]))
+        if pos == w.end():
+            while pos < len(text) and text[pos] in " \t":
+                pos += 1
         m = _OPT_VALUE.match(text, pos)
         if not m or not m.group() or m.group()[0] in "-$(":
             continue
         inner = m.group().strip("\\\"'")
         if inner.startswith(("****", "REDACTED")):
             continue
-        if not flag and not (sshpass or account and not _PORT_SPEC.fullmatch(m.group())):
+        if not flag and i not in sshpass and not (account and not _PORT_SPEC.fullmatch(m.group())):
             continue
         spans.append(m.span())
         covered = m.end()
@@ -1593,7 +1609,9 @@ def redact(text):
     text = mask_secret_options(text, "REDACTED")
     text = RE_USEROPT.sub(r"\1REDACTED", text)
     text = RE_USERINFO.sub(r"\1REDACTED@", text)
-    return RE_SECRETS.sub(lambda m: f"{m.group(1)}{m.group(2)}REDACTED", text)
+    # a value already masked (by the option pass above, or in the log itself) stays as it is
+    return RE_SECRETS.sub(lambda m: m.group(0) if m.group(3).strip("\"'").startswith(("****", "REDACTED"))
+                          else f"{m.group(1)}{m.group(2)}REDACTED", text)
 
 
 def valid_ip(ip):

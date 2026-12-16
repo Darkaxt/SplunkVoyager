@@ -1056,6 +1056,45 @@ class FollowupAuditTest(unittest.TestCase):
             with self.subTest(by=name):
                 self.assertNotIn("MarkerK", got)            # a spaced value is still a value
 
+    # -- round 2 of #78 and #79 ----------------------------------------------------------------------------------------
+    ASSIGNED = ('tool --password="quoted MarkerC" --token MarkerD', "tool --api-key=MarkerG run",
+                "tool -p=MarkerA --user=alice", "tool --username alice -p=MarkerB",
+                "sshpass -p 123456 ssh -p 8080 example.net")
+
+    def test_78_an_assigned_value_is_masked_whole_before_any_field_rule(self):
+        plain = 'tool --password="quoted MarkerC" --token MarkerD'
+        for raw in (plain, json.dumps({"ImagePath": plain}), "tool --api-key=MarkerG run"):
+            for name, got in self.both(raw).items():
+                with self.subTest(raw=raw, by=name):
+                    self.assertNotIn("Marker", got)
+                    self.assertIn("tool --", got)
+
+    def test_79_an_assigned_short_option_follows_the_spaced_rules(self):
+        for raw, secret, kept in (("tool -p=MarkerA --user=alice", "MarkerA", " --user=alice"),
+                                  ("tool --username alice -p=MarkerB", "MarkerB", "--username alice -p="),
+                                  ("sshpass -p 123456 ssh -p 8080 example.net", "123456", "ssh -p 8080 example.net")):
+            for name, got in self.both(raw).items():
+                with self.subTest(raw=raw, by=name):
+                    self.assertNotIn(secret, got)
+                    self.assertIn(kept, got)
+        for raw in ("run -u alice -p=8080 image01", "ssh -p 8080 example.net"):
+            for name, got in self.both(raw).items():
+                with self.subTest(raw=raw, by=name):
+                    self.assertEqual(got, raw)
+
+    def test_round_2_no_marker_reaches_the_report_or_the_workbook(self):
+        records = [self.service(10 * (i + 1), raw) for i, raw in enumerate(self.ASSIGNED)]
+        for form in ("plain", "url"):                # the base64 7045 is never detected (#83)
+            with self.subTest(form=form):
+                md, book = self.sinks(records, form)
+                self.assertIn("ExampleUpdater", md + book)
+                # the one place values are shown in clear is the local report's Credentials found table
+                head, _, rest = md.partition("\n## Credentials found")
+                nxt = rest.find("\n## ")
+                outside = head + (rest[nxt:] if nxt >= 0 else "")
+                self.assertNotIn("Marker", outside + book)
+                self.assertNotIn("123456", outside + book)
+
 
 if __name__ == "__main__":
     unittest.main()
