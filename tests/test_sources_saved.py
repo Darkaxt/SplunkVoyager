@@ -11,12 +11,44 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tests"))
 
-from test_graph_legacy import SECRET, release1_case, snapshot  # noqa: E402
 from voyager.sources import saved, structure_job  # noqa: E402
 from voyager.sources.store import open_sources  # noqa: E402
 
+SECRET = "Hunter2Secret"
 REAL_NAMES = ["fw:traffic", "access_combined", "linux_secure", "fw-01", "web-01", "ws-01", "jdoe", SECRET,
               "198.51.100.23"]
+
+
+def release1_case(inv_dir):
+    """The former legacy fixture's saved pulls, without the retired graph artifacts."""
+    ed = Path(inv_dir) / "entities"
+    ip = "198.51.100.23"
+    seeds = [{"value": ip, "slug": "198-51-100-23", "earliest": "-7d", "latest": "now", "done": True},
+             {"value": "jdoe", "slug": "jdoe", "earliest": "-7d", "latest": "now", "done": True}]
+    ed.mkdir(parents=True, exist_ok=True)
+    (ed / "case.json").write_text(json.dumps({"created": "2026-10-22T10:00:00", "seeds": seeds}), encoding="utf-8")
+    pulls = (
+        ("198-51-100-23", "net__fw", "net", "fw:traffic", "fw-01", 2,
+         [f"action=allowed src={ip} dst=10.0.0.5 dport=443"] * 2),
+        ("198-51-100-23", "web__access", "web", "access_combined", "web-01", 4,
+         [f'{ip} - - "GET /status HTTP/1.1" 200 password={SECRET}']),
+        ("jdoe", "os__secure", "os", "linux_secure", "ws-01", 5,
+         ["session opened for user jdoe on ws-01 by (uid=0)"]),
+    )
+    for slug, source, idx, st, host, hour, raws in pulls:
+        folder = ed / "seeds" / slug / "raw" / source
+        folder.mkdir(parents=True)
+        (folder / "node.json").write_text(json.dumps({"index": idx, "sourcetype": st}), encoding="utf-8")
+        rows = [{"_time": f"2026-10-21T{hour + i:02d}:00:00.000+00:00", "_raw": raw, "host": host,
+                 "sourcetype": st, "index": idx} for i, raw in enumerate(raws)]
+        if source == "os__secure":
+            rows = [{"result": row} for row in rows]
+        (folder / "part-0001.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+
+
+def snapshot(d):
+    return {str(p.relative_to(d)): (p.stat().st_size, p.stat().st_mtime_ns, p.read_bytes())
+            for p in Path(d).rglob("*") if p.is_file()}
 
 
 class SavedEventsTest(unittest.TestCase):
