@@ -91,6 +91,40 @@ class PageFastTest(unittest.TestCase):
             self.assertFalse(body["summaries_loading"])
             self.assertEqual([s["value"] for s in body["entities"]["suggested"]], ["pw-example"])
 
+    def _settled(self, headers=None):
+        for _ in range(100):
+            r = self.c.get("/api/inv/case", headers=headers or {})
+            if r.status_code == 304 or not r.get_json()["summaries_loading"]:
+                return r
+            time.sleep(0.05)
+        return r
+
+    def test_a_failed_summary_is_never_tagged_and_is_computed_again(self):
+        calls = []
+
+        def flaky(d, bl=None):
+            calls.append(1)
+            if len(calls) == 1:
+                raise OSError("store busy")
+            return [{"kind": "credential", "kind_label": "Credential", "value": "pw-example", "meta": ""}]
+        with mock.patch.object(self.wb, "suggested_entities", flaky), \
+                mock.patch.object(self.wb, "refresh_report_async"):
+            first = self.c.get("/api/inv/case")
+            for _ in range(100):
+                if calls:
+                    break
+                time.sleep(0.02)
+            time.sleep(0.3)                             # the failed pass has ended
+            first = self.c.get("/api/inv/case", headers={"If-None-Match": first.headers.get("ETag") or '"x"'})
+            self.assertEqual(first.status_code, 200)                   # the failure was never tagged as current
+            done = self._settled()
+            self.assertGreaterEqual(len(calls), 2)                     # computed again after the failure
+            self.assertEqual(done.status_code, 200)
+            self.assertEqual([s["value"] for s in done.get_json()["entities"]["suggested"]], ["pw-example"])
+            tag = done.headers.get("ETag")
+            if tag:                                                     # only a current answer is tagged
+                self.assertEqual(self.c.get("/api/inv/case", headers={"If-None-Match": tag}).status_code, 304)
+
 
 if __name__ == "__main__":
     unittest.main()

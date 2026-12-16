@@ -359,8 +359,9 @@ def get_investigation(slug):
     inv["workbook"] = (ed / "incident_events.xlsx").is_file() and "entities/incident_events.xlsx"
     case = _read(ed / "case.json", {"seeds": []})
     seeds = case.get("seeds", [])
-    stats, stats_loading = _summary("event counts", d, lambda: _seed_stats(ed, seeds), {})
-    suggested, sug_loading = _summary("suggested entities", d, lambda: suggested_entities(d, bl), [])
+    inputs = json.dumps(seeds, sort_keys=True, default=str)
+    stats, stats_loading = _summary("event counts", d, inputs, lambda: _seed_stats(ed, seeds), {})
+    suggested, sug_loading = _summary("suggested entities", d, inputs, lambda: suggested_entities(d, bl), [])
     inv["summaries_loading"] = stats_loading or sug_loading
     searching = _entity_search_running(d, jobs)
     inv["entities"] = {"seeds": [_page_seed(s, ed, stats, searching=searching, case=case) for s in seeds],
@@ -428,27 +429,33 @@ _legacy_s1_cache = {}
 _seed_stats_cache = {}          # str(ed) -> (sig, seed_sig, ts_monotonic, dict)
 _suggested_cache = {}           # str(d)  -> (fingerprint, list)
 _DB_CACHE_LOCK = threading.Lock()
-_SUMMARIES = {}                 # (kind, investigation dir) -> {"thread": the pass computing it or None, "last": value}
+_SUMMARIES = {}                 # (kind, investigation dir) -> {"thread": pass running or None, "last": value,
+                                #  "inputs": what "last" was computed from (None: not computed or failed), "want": asked}
 _SUMMARY_WAIT_S = 0.25          # an unchanged summary (its own cache) answers well within this
 
 
-def _summary(kind, d, compute, default):
-    """(value, loading): one background pass per investigation and kind computes `compute()`; the caller gets its
-    result when it is ready within a moment (cached summaries are), else the last known value and loading=True.
-    A pass already running is joined, never started twice, so polls never pile up reads of a large store."""
+def _summary(kind, d, inputs, compute, default):
+    """(value, loading): one background pass per investigation and kind computes `compute()` from `inputs`; the
+    caller gets its result when it is ready within a moment (cached summaries are), else the last known value and
+    loading=True. loading stays True while the value is not the one of these inputs: a pass still running for
+    earlier inputs, or one that failed (tried again at the next call). A pass already running is joined, never
+    started twice, so polls never pile up reads of a large store."""
     key = (kind, str(d))
     with _DB_CACHE_LOCK:
-        ent = _SUMMARIES.setdefault(key, {"thread": None, "last": default})
+        ent = _SUMMARIES.setdefault(key, {"thread": None, "last": default, "inputs": None, "want": inputs})
+        ent["want"] = inputs
         t = ent["thread"]
         if t is None:
-            def run():
+            def run(inp=inputs):
                 try:
                     v = compute()
-                except Exception as e:                  # noqa: BLE001 - the page keeps the last value
+                except Exception as e:                  # noqa: BLE001 - the page keeps the last value, marked old
                     logger.warning("%s of %s not computed: %s", kind, Path(d).name, type(e).__name__)
+                    with _DB_CACHE_LOCK:
+                        ent["inputs"] = None
                 else:
                     with _DB_CACHE_LOCK:
-                        ent["last"] = v
+                        ent["last"], ent["inputs"] = v, inp
                 finally:
                     with _DB_CACHE_LOCK:
                         ent["thread"] = None
@@ -456,14 +463,15 @@ def _summary(kind, d, compute, default):
             t.start()
     t.join(_SUMMARY_WAIT_S)
     with _DB_CACHE_LOCK:
-        return ent["last"], ent["thread"] is not None
+        return ent["last"], ent["thread"] is not None or ent["inputs"] != inputs
 
 
 def _summaries_loading(d):
-    """True while a background summary pass of investigation d runs: its answer is about to change."""
+    """True while a summary of investigation d is not the current one (a pass runs, or the last one failed or was
+    for other inputs): its answer is about to change, so it is never tagged."""
     ds = str(d)
     with _DB_CACHE_LOCK:
-        return any(k[1] == ds and e["thread"] is not None for k, e in _SUMMARIES.items())
+        return any(k[1] == ds and (e["thread"] is not None or e["inputs"] != e["want"]) for k, e in _SUMMARIES.items())
 
 
 def investigation_shell(slug):
