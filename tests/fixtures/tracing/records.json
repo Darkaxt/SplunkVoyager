@@ -1,0 +1,9 @@
+{
+  "proxy": "<85>1 2026-03-05T07:04:00Z edge.example.net edge 12 - - 192.0.2.17 - - [05/Mar/2026:07:04:00 +0000] \"GET /items HTTP/1.1\" 200 219 traceparent=00-00000000000000004bf92f3577b34da6-00f067aa0ba902b7-01 tracestate=example=region1,other=sample X-Request-ID=req-A471 X-Correlation-ID=case-12 peer=app.example.net:9443 duration_ms=18",
+  "app": "{\"time\":\"2026-03-05T07:04:00.010Z\",\"level\":\"INFO\",\"message\":\"request finished\",\"service\":{\"name\":\"items\"},\"trace_id\":\"00000000000000004BF92F3577B34DA6\",\"span_id\":\"00F067AA0BA902B8\",\"parent_span_id\":\"00f067aa0ba902b7\",\"request_id\":\"req-A471\",\"correlation_id\":\"case-12\",\"session_id\":\"session-fixture-7\",\"request\":{\"headers\":{\"traceparent\":\"00-00000000000000004bf92f3577b34da6-00f067aa0ba902b7-01\"}},\"peer\":\"store.example.net:9443\",\"duration_ms\":12,\"status\":200}",
+  "backend": "{\"timestamp\":\"2026-03-05T07:04:00.013Z\",\"level\":\"INFO\",\"message\":\"operation finished\",\"trace\":{\"id\":\"00000000000000004bf92f3577b34da6\"},\"span\":{\"id\":\"00f067aa0ba902b9\"},\"transaction\":{\"id\":\"00f067aa0ba902b8\"},\"request_id\":\"req-A471\",\"operation\":\"select\",\"event\":{\"duration\":5000000,\"outcome\":\"success\"}}",
+  "b3-single": "b3=4BF92F3577B34DA6-00F067AA0BA902B8-d-00f067aa0ba902b7 X-Request-ID=req-A471",
+  "b3-multi": "X-B3-TraceId=4BF92F3577B34DA6 X-B3-SpanId=00F067AA0BA902B8 X-B3-ParentSpanId=00f067aa0ba902b7 X-B3-Sampled=0 X-B3-Flags=1",
+  "access-column": "192.0.2.17 - - [05/Mar/2026:07:04:00 +0000] \"GET /items HTTP/1.1\" 200 219\treq-A471",
+  "malformed": "base64:!@#"
+}
