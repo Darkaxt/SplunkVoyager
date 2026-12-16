@@ -81,7 +81,7 @@ class _InvCompactLock:
         self._acquired = False
         self._reentrant = False
 
-    def acquire(self) -> bool:
+    def acquire(self, *, probe=False) -> bool:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._key = str(self.path.resolve())
         tid = threading.get_ident()
@@ -109,6 +109,9 @@ class _InvCompactLock:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             self._fd = fd
             self._acquired = True
+            if not probe and (self.path.parent / ".rebuild.json").exists():
+                self.release()
+                return False
             return True
         except OSError:
             if fd is not None:
@@ -198,7 +201,7 @@ def is_compaction_locked(path: Path) -> bool:
     if not lp.parent.is_dir():
         return False
     lock = _InvCompactLock(lp)
-    if not lock.acquire():
+    if not lock.acquire(probe=True):
         return True
     lock.release()
     return False

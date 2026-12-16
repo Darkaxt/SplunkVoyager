@@ -503,7 +503,11 @@ def analyse(requests_path, out, low_memory=False):
         alt = Path(str(src)[:-3]) if src.name.endswith(".gz") else Path(str(src) + ".gz")
         src = alt if alt.is_file() else src
     mode_file = out.with_name(out.stem + ".mode.json")
-    for f in out.parent.glob(".resolutions-" + out.stem + "*.pax"):
+    slice_owner = os.environ.get("VOYAGER_REBUILD_RUN_OWNER", "")
+    if slice_owner and not (len(slice_owner) == 32 and all(c in "0123456789abcdef" for c in slice_owner)):
+        raise ValueError("Invalid rebuild analysis owner")
+    resolution_pattern = f".resolutions-{out.stem}.jsonl.pax" if slice_owner else f".resolutions-{out.stem}*.pax"
+    for f in out.parent.glob(resolution_pattern):
         f.unlink(missing_ok=True)                               # intermediate of an earlier run that was killed
     for f in (Path(str(out) + ".gz"), _view_name(out), out.with_name("attack.db")):
         f.unlink(missing_ok=True)                               # results of an earlier analysis
@@ -551,7 +555,7 @@ def analyse(requests_path, out, low_memory=False):
             raise SystemExit(rc)
         mode_file.write_text(json.dumps({"mode": "matched-only", "reason": reason}), encoding="utf-8")
         return
-    sdir = out.with_name(".slices-" + out.stem)
+    sdir = out.with_name(".slices-" + out.stem + (f"-rebuild-{slice_owner}" if slice_owner else ""))
     st = src.stat()
     plan = {"source_size": st.st_size, "source_mtime": int(st.st_mtime), "slices": k, "mode": "matched-only"}
     maps = sorted(sdir.glob("s*.map")) if sdir.is_dir() else []

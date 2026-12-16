@@ -449,6 +449,14 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
         catch (e) { notice(e.message); btn.disabled = false; }
       };
     }
+    const rebuildButton = $('#inv-rebuild');
+    if (rebuildButton) rebuildButton.onclick = async () => {
+      if (!window.confirm('Rebuild the whole investigation? Local results will be permanently discarded. Only data still available in Splunk can come back.')) return;
+      rebuildButton.disabled = true;
+      try { await api(`${base}/rebuild`, {confirm: 'discard-and-replay'}); force = true; refresh(); }
+      catch (e) { notice(e.message); }
+      finally { rebuildButton.disabled = false; }
+    };
     // One storage request at a time: a slow answer is never overlapped by the next poll, and a hidden page does not poll.
     let storageInFlight = null;
     const loadStorage = () => {
@@ -1104,7 +1112,7 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
           const pr = j.progress ? `<div class="bar"><i style="width:${(100 * j.progress.done / j.progress.total).toFixed(1)}%"></i></div>
             <div class="muted" style="font-size:11.5px">${j.progress.done}/${j.progress.total} Splunk windows</div>` : '';
           return `<tr><td><b>${esc(j.title)}</b><div class="muted mono" style="font-size:11.5px">${esc(j.kind)} · ${esc(j.id)}</div>
-              ${j.error ? `<div class="err">${esc(j.error)}</div>` : ''}${j.kind === 'compact' ? `<div class="muted" data-compact-job="${esc(j.id)}"></div>` : ''}</td>
+              ${j.error ? `<div class="err">${esc(j.error)}</div>` : ''}${j.kind === 'compact' ? `<div class="muted" data-compact-job="${esc(j.id)}"></div>` : ''}${j.rebuild_result ? `<div class="muted" data-rebuild-job="${esc(j.id)}"></div>` : ''}</td>
             <td>${badge(j.status)}</td>
             <td>${j.status === 'done' ? `<span class="muted">${j.steps.length} steps</span>` : `${Math.min(j.step + 1, j.steps.length)}/${j.steps.length} ${esc(stepName)}`}${stageHtml(j, inv._at)}${pr}</td>
             <td class="mono nowrap muted">${esc(fmt(j.started))}</td><td class="mono nowrap muted">${esc(fmt(j.ended))}</td>
@@ -1190,6 +1198,29 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
         if (detail.textContent !== text) detail.textContent = text;
       }
     }
+    function renderRebuildJobs(inv) {
+      for (const j of inv.jobs) {
+        const result = j.rebuild_result;
+        if (!result) continue;
+        const detail = document.querySelector(`#jobs [data-rebuild-job="${CSS.escape(j.id)}"]`);
+        if (!detail || selecting(detail)) continue;
+        detail.textContent = `${result.legacy_parts} legacy export part(s) removed`;
+        for (const [label, rows] of [['Unmatched baseline marks', result.unmatched], ['Retained files', result.unknown]]) {
+          if (!rows.length) continue;
+          const box = document.createElement('details');
+          const title = document.createElement('summary');
+          title.textContent = `${label} (${rows.length})`;
+          const list = document.createElement('ul');
+          for (const value of rows) {
+            const item = document.createElement('li');
+            item.textContent = value;
+            list.append(item);
+          }
+          box.append(title, list);
+          detail.append(box);
+        }
+      }
+    }
     function render(inv) {
       if (!inv) return;
       last = inv;
@@ -1202,6 +1233,7 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
       logPanels.forEach(p => { if (p.box.isConnected) p.top = p.pre.scrollTop; });
       setHtml($('#jobs'), jobsHtml(inv));
       renderCompactJobs(inv);
+      renderRebuildJobs(inv);
       const sumNote = $('#em-sum-loading');
       if (sumNote) sumNote.hidden = !inv.summaries_loading;
       $('#keepalive-warn').hidden = !(inv.jobs.some(j => j.status === 'running' && j.needs_session !== false) && inv.keepalive === false);

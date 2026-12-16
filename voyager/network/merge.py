@@ -240,7 +240,16 @@ def merge(export_dir, out, log=None, bucket_rows=MERGE_BUCKET_ROWS, workers=None
     from concurrent.futures import ProcessPoolExecutor
     log = log or (lambda m: print(m, file=sys.stderr, flush=True))
     files = exportfiles.parts(export_dir, "jsonl")
-    if not files:
+    owner = os.environ.get("VOYAGER_REBUILD_RUN_OWNER", "")
+    if owner:
+        if len(owner) != 32 or any(c not in "0123456789abcdef" for c in owner):
+            raise ValueError("Invalid rebuild merge owner")
+        manifest = json.loads((Path(export_dir) / "manifest.json").read_text(encoding="utf-8"))
+        expected_parts = {f"part-{w['n']:04d}.jsonl" for w in manifest["windows"] if w.get("records")}
+        files = [f for f in files if f.name in expected_parts]
+        if {f.name for f in files} != expected_parts:
+            raise RuntimeError("The rebuilt export is missing completed parts")
+    if not files and not owner:
         raise SystemExit(f"No part files (part-*.jsonl, part-*.jsonl.zip or export.zip) in {export_dir}")
     out = Path(out)
     tmp = Path(str(out) + ".tmp")
@@ -270,7 +279,7 @@ def merge(export_dir, out, log=None, bucket_rows=MERGE_BUCKET_ROWS, workers=None
             _write_groups(fh, groups)
         n_groups = len(groups)
     else:
-        bdir = out.with_name(out.name + ".buckets")
+        bdir = out.with_name(out.name + (f".buckets-rebuild-{owner}" if owner else ".buckets"))
         shutil.rmtree(bdir, ignore_errors=True)
         bdir.mkdir(parents=True)
         log(f"Merge: {expected:,} rows expected in {len(files)} parts; {nb} buckets in {bdir}, {workers} processes. "

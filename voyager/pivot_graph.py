@@ -846,7 +846,7 @@ def _team_definition(cdir, case, team):
 
 
 def _add_backfill_group(cdir, case, team, orig_def, gap_lo, gap_hi, *, earliest_label=None, update_inv_earliest=False,
-                        avoid=(), later=False):
+                        avoid=(), later=False, save_legacy=True):
     """Allocate ONE new backfill group for THIS exact original search `team` over half-open [gap_lo, gap_hi).
     Never buckets across separate searches. Persists recovered legacy definitions in a dedicated save BEFORE
     creating the backfill or ever changing any seed's earliest bound."""
@@ -869,7 +869,7 @@ def _add_backfill_group(cdir, case, team, orig_def, gap_lo, gap_hi, *, earliest_
             if s.get("base_latest") is None:
                 s["base_latest"] = int(base[1]) if base else int(orig_def["latest"])
             persisted_legacy = True
-    if persisted_legacy:
+    if persisted_legacy and save_legacy:
         case_save(cdir, case)
     # Build the backfill slice definition: exact original filters/options, half-open [gap_lo, gap_hi).
     slice_def = {k: v for k, v in orig_def.items() if k != "slices"}
@@ -964,43 +964,70 @@ def _recreate_plan(cdir, case, defs):
     # each search is made again as itself: two searches that happen to look alike stay two (their own members,
     # their own per-source limits)
     case["recreate"] = {"values": [s["value"] for s in sel], "teams": teams, "slices": slices, "drops": drops,
-                        "phase": "discard", "started": datetime.now().isoformat(timespec="seconds")}
+                        "phase": "discard", "started": datetime.now().isoformat(timespec="microseconds")}
+    _recreate_inventory(Path(cdir), case["recreate"])
     case_save(cdir, case)
+
+
+def _recreate_inventory(cdir, mark):
+    from voyager import owned_discard as owned
+    roots = [owned.checked(cdir, pre) for pre in mark["drops"]]
+    entries = owned.inventory(cdir, [p for root in roots for p in owned.search_files(root)])
+    paths = {rel for rel, _ in entries}
+    mark["files"] = entries
+    mark["unknown"] = sorted(p for root in roots for p in owned.unknown_files(cdir, root, paths))
+    mark["dirs"] = sorted({parent.relative_to(cdir).as_posix() for root in roots for rel in paths
+                           if root in (cdir / rel).parents for parent in (cdir / rel).parents
+                           if parent == root or root in parent.parents} | set(mark["drops"]))
+
+
+def _allocate_recreate(cdir, case, mark):
+    """Pure allocation: the caller saves the whole group list with its phase, or none of it."""
+    avoid = {p.split("/", 1)[1] for p in mark["drops"] if p.startswith("groups/")}
+    teams = mark.get("teams") or [mark["values"]]
+    all_slices = mark.get("slices") or [[] for _ in teams]
+    allocated = []
+    for team, extra in zip(teams, all_slices):
+        sds = [s for v in team for s in case["seeds"] if s["value"] == v and not s.get("group")]
+        made = _add_groups(cdir, case, sds, avoid)
+        team_groups = list(made)
+        if extra and len(made) != 1:
+            raise RuntimeError("Cannot allocate the exact search members for a replay")
+        if extra:
+            members = sorted(sds, key=lambda s: s["gi"])
+            for s in members:
+                s["base_earliest"] = int(s["search"]["earliest"])
+                s["base_latest"] = int(s["search"]["latest"])
+            for x in extra:
+                team_groups.append(_add_backfill_group(
+                    cdir, case, members, x["search"], x["search"]["earliest"], x["search"]["latest"],
+                    earliest_label=x.get("earliest_label"), avoid=avoid, later=bool(x.get("later")), save_legacy=False))
+        allocated.append(team_groups)
+    mark["groups"] = [gid for team_groups in allocated for gid in team_groups]
+    return allocated
 
 
 def _recreate_finish(args):
     """Discard, then search again; each step is recorded, so a stopped run goes on where it stopped."""
-    cdir = args.case
-    mark = case_load(cdir)["recreate"]
-    if mark["phase"] == "discard":
-        for pre in mark["drops"]:
-            _sinks().drop(cdir, pre)
-            shutil.rmtree(Path(cdir) / pre, ignore_errors=True)
-        case = case_load(cdir)
-        case["recreate"]["phase"] = "search"
-        case_save(cdir, case)
+    from voyager import owned_discard as owned
+    cdir = Path(args.case)
     case = case_load(cdir)
     mark = case["recreate"]
-    if mark.get("groups") is None:
-        avoid = {p.split("/", 1)[1] for p in mark["drops"] if p.startswith("groups/")}
-        mark["groups"] = []
-        teams = mark.get("teams") or [mark["values"]]
-        all_slices = mark.get("slices") or [[] for _ in teams]
-        for team, extra in zip(teams, all_slices):
-            sds = [s for v in team for s in case["seeds"] if s["value"] == v and not s.get("group")]
-            made = _add_groups(cdir, case, sds, avoid)
-            mark["groups"] += made
-            if not extra or not made:
-                continue
-            members = sorted(sds, key=lambda s: s.get("gi", 0))
-            for s in members:
-                s["base_earliest"] = int(s["search"]["earliest"])     # set here, so nothing is saved half way
-                s["base_latest"] = int(s["search"]["latest"])
-            for x in extra:
-                gid = _add_backfill_group(cdir, case, members, x["search"], x["search"]["earliest"],
-                                          x["search"]["latest"], earliest_label=x.get("earliest_label"),
-                                          avoid=avoid, later=bool(x.get("later")))
-                mark["groups"].append(gid)
+    if mark["phase"] == "discard":
+        if "files" not in mark:  # an interruption on an older version
+            _recreate_inventory(cdir, mark)
+            case_save(cdir, case)
+        for pre in mark["drops"]:
+            _sinks().drop(cdir, pre)
+        owned.finish(cdir, mark["files"], cdir / ".recreate-discard.json", mark["started"])
+        owned.empty_dirs(cdir, mark["dirs"])
+        for rel in mark["unknown"]:
+            print(f"Retained unrecognised file: {rel}")
+        _allocate_recreate(cdir, case, mark)
+        mark["phase"] = "search"
+        case_save(cdir, case)
+    elif mark.get("groups") is None:
+        _allocate_recreate(cdir, case, mark)
         case_save(cdir, case)
     failed = sum(run_group(args, gid) for gid in mark["groups"])
     if failed:

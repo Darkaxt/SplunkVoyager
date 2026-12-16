@@ -1,6 +1,7 @@
 """Investigations GUI: pages and JSON API for the network analysis and entity mapper modules."""
 import json
 import os
+from functools import wraps
 
 from flask import (Blueprint, render_template, jsonify, request, g, send_from_directory, send_file, abort, Response,
                    current_app)
@@ -34,6 +35,21 @@ def _check_ids(endpoint, values):
 
 def _err(e, code=400):
     return jsonify({"status": "error", "message": str(e)}), code
+
+
+def _case_results(fn):
+    """Drain case-owned SQLite readers before a rebuild snapshots and removes their stores."""
+    @wraps(fn)
+    def guarded(slug, *args, **kwargs):
+        try:
+            d = wb.inv_dir(slug)
+        except (FileNotFoundError, ValueError):
+            abort(404)
+        with wb.rebuild.admission(d):
+            if (d / wb.rebuild.MARK).exists():
+                return _err(wb.rebuild.BUSY, 409)
+            return fn(slug, *args, **kwargs)
+    return guarded
 
 
 def _confirm(body, imp):
@@ -77,6 +93,7 @@ def investigation_page(slug):
 
 
 @workbench_bp.route("/investigations/<slug>/workspace")
+@_case_results
 def workspace_page(slug):
     """Spec R9-R11: the investigation workspace (signal canvas, live report, timeline), fed by its one store."""
     from voyager.htmlsafe import json_for_script
@@ -121,6 +138,7 @@ def attack_map_page(slug, jid):
 
 
 @workbench_bp.route("/api/inv/<slug>/network/<jid>/map/<what>", methods=["GET", "POST"])
+@_case_results
 def attack_map_api(slug, jid, what):
     from app.services import attack_map as am
     nd = _run_dir(slug, jid)
@@ -192,6 +210,7 @@ def attack_map_api(slug, jid, what):
 
 
 @workbench_bp.route("/inv/<slug>/files/<path:p>")
+@_case_results
 def inv_file(slug, p):
     """Reports, graphs and workbooks of an investigation (nothing outside its folder); an older investigation's CSVs."""
     try:
@@ -441,6 +460,8 @@ def api_network(slug):
                                d.get("earliest") or None, d.get("latest") or None, d.get("chunk") or "1d",
                                d.get("title", ""), bool(d.get("low_memory")))
         return jsonify({"status": "started", "job": jid})
+    except RuntimeError as e:
+        return _err(e, 409)
     except (ValueError, FileNotFoundError) as e:
         return _err(e)
 
@@ -461,6 +482,8 @@ def api_reanalyze(slug, jid):
 def api_search_again(slug, jid):
     try:
         return jsonify({"status": "started", "job": wb.search_network_again(slug, jid)})
+    except RuntimeError as e:
+        return _err(e, 409)
     except (ValueError, FileNotFoundError) as e:
         return _err(e)
 
@@ -478,6 +501,8 @@ def api_entities(slug):
                                 d.get("include", ""), _int(d.get("max_events"), 500000), d.get("title", ""),
                                 bool(d.get("reset_range")), include_incomplete=bool(d.get("include_incomplete")))
         return jsonify({"status": "started", "job": jid})
+    except RuntimeError as e:
+        return _err(e, 409)
     except (ValueError, FileNotFoundError) as e:
         return _err(e)
 
@@ -517,6 +542,8 @@ def api_findings_convert(slug, jid):
     _json()
     try:
         return jsonify(wb.convert_findings(slug, jid))
+    except RuntimeError as e:
+        return _err(e, 409)
     except FileNotFoundError:
         return jsonify({"error": "not found"}), 404
     except ValueError as e:
@@ -597,6 +624,7 @@ def api_analyzer_start(slug, name):
 
 
 @workbench_bp.route("/api/inv/<slug>/storage")
+@_case_results
 def api_storage(slug):
     try:
         return jsonify(wb.storage_info(slug))
@@ -687,6 +715,7 @@ def api_job_log(slug, jid):
 
 
 @workbench_bp.route("/api/inv/<slug>/workspace")
+@_case_results
 def api_workspace(slug):
     """Spec R8: the investigation workspace's one store (episodes, links, entities, series, baseline marks)."""
     from voyager.analyzers.incident import workspace
@@ -718,6 +747,7 @@ def api_workspace(slug):
 
 
 @workbench_bp.route("/api/inv/<slug>/workspace/report")
+@_case_results
 def api_workspace_report(slug):
     """The live report's credentials table (clear values only here) plus legacy report body/CSS."""
     from voyager.analyzers import incident
@@ -733,6 +763,7 @@ def api_workspace_report(slug):
 
 
 @workbench_bp.route("/api/inv/<slug>/workspace/export", methods=["GET", "POST"])
+@_case_results
 def api_workspace_export(slug):
     """Spec R12: the interactive workspace as one self-contained offline HTML file (?what=workbook: Excel;
     ?what=pdf / ?what=print: printable executive HTML preview; ?what=pdf-file: direct binary .pdf download)."""
@@ -781,6 +812,18 @@ def api_workspace_export(slug):
                     headers={"Content-Disposition": f'attachment; filename="{slug}-incident-report.html"'})
 
 
+@workbench_bp.route("/api/inv/<slug>/rebuild", methods=["POST"])
+def api_rebuild(slug):
+    if _json().get("confirm") != "discard-and-replay":
+        return _err("Confirm permanent removal of local results before rebuilding", 409)
+    try:
+        return jsonify({"status": "started", "job": wb.start_rebuild(slug)})
+    except FileNotFoundError:
+        return _err("no such investigation", 404)
+    except (RuntimeError, ValueError, OSError) as e:
+        return _err(e, 409)
+
+
 @workbench_bp.route("/api/inv/<slug>/workspace/baseline", methods=["POST"])
 def api_workspace_baseline(slug):
     """Mark an episode as baseline/expected in this investigation, or clear the mark ({"key", "on"})."""
@@ -790,12 +833,17 @@ def api_workspace_baseline(slug):
         ed = wb.inv_dir(slug) / "entities"
     except (FileNotFoundError, ValueError):
         abort(404)
-    snap = workspace.read(ed)
-    key = str(body.get("key") or "")
-    if snap is None or key not in {e["key"] for e in snap["episodes"]}:
-        return _err("no such episode", 404)
-    workspace.mark(ed, key, bool(body.get("on")))
-    wb.bump_workspace_rev(slug)
+    try:
+        with wb.rebuild.admission(ed.parent):
+            wb.rebuild.require_available(ed.parent)
+            snap = workspace.read(ed)
+            key = str(body.get("key") or "")
+            if snap is None or key not in {e["key"] for e in snap["episodes"]}:
+                return _err("no such episode", 404)
+            workspace.mark(ed, key, bool(body.get("on")))
+            wb.bump_workspace_rev(slug)
+    except RuntimeError as e:
+        return _err(e, 409)
     return jsonify({"status": "ok", "key": key, "on": bool(body.get("on"))})
 
 

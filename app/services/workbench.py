@@ -24,9 +24,10 @@ from collections import OrderedDict
 from datetime import datetime, timezone
 from urllib.parse import urlsplit
 from pathlib import Path
+from functools import wraps
 
 from voyager import voyager_settings
-from voyager import common
+from voyager import common, rebuild
 from app.config import DATA_DIR, logger
 from app.services import bridge
 
@@ -233,13 +234,22 @@ def findings_rows(slug, jid, which, offset=0, limit=FINDINGS_PAGE):
     return val
 
 
+def _convert_findings_fenced(nd):
+    from voyager import findings_worker
+    inv = nd.parent.parent
+    with rebuild.admission(inv):
+        rebuild.require_available(inv)
+        return findings_worker.convert(nd)
+
+
 def convert_findings(slug, jid):
     """Turn a Release 4 findings.json into the folder layout (H5), in the worker when large: {"status":
     "converted", "counts"} or {"loading": True} while it runs (ask again)."""
     from voyager import findings_store
-    from voyager import findings_worker
     check_job_id(jid)
-    nd = inv_dir(slug) / "network" / jid
+    inv = inv_dir(slug)
+    rebuild.require_available(inv)
+    nd = inv / "network" / jid
     key = ("convert", str(nd))
     loc = findings_store.location(nd)
     if (loc is None or loc[0] != "legacy") and str(nd) not in _convert_jobs:
@@ -247,9 +257,9 @@ def convert_findings(slug, jid):
     if str(nd) not in _convert_jobs and _run_busy(inv_dir(slug), jid):
         raise ValueError("this run is being processed: convert it once that job has finished")
     if str(nd) not in _convert_jobs and loc[1].stat().st_size <= FINDINGS_SYNC_BYTES:
-        counts = findings_worker.convert(nd)
+        counts = _convert_findings_fenced(nd)
     else:
-        state, counts = _from_worker(_convert_jobs, str(nd), key, findings_worker.convert, (nd,))
+        state, counts = _from_worker(_convert_jobs, str(nd), key, _convert_findings_fenced, (nd,))
         if state == "loading":
             return {"loading": True}
         if state == "error":
@@ -321,6 +331,10 @@ def get_investigation(slug):
     inv["jobs"] = jobs
     inv["keepalive"] = _keepalive(d)
     inv["keepalive_url"] = _keepalive_url(d)
+    if (d / rebuild.MARK).exists():
+        # Keep the ordinary job controls visible, but do not open stores being replaced.
+        inv.update(network=[], entities={"seeds": [], "suggested": [], "analyzers": []}, rebuilding=True)
+        return inv
     from voyager import blocklist, splunk_export
     bl = blocklist.from_settings()
     net = []
@@ -383,6 +397,17 @@ def jobs_running(slug):
                for j in (d / "jobs").glob("*") if j.is_dir())
 
 
+def _case_writer(fn):
+    @wraps(fn)
+    def guarded(slug, *args, **kwargs):
+        d = inv_dir(slug)
+        with rebuild.admission(d):
+            rebuild.require_available(d)
+            return fn(slug, *args, **kwargs)
+    return guarded
+
+
+@_case_writer
 def delete_investigation(slug):
     """Stop the investigation's jobs (and their Splunk searches), then remove its folder."""
     import shutil
@@ -457,7 +482,9 @@ def _summary(kind, d, inputs, compute, default):
         if t is None:
             def run(inp=inputs):
                 try:
-                    v = compute()
+                    with rebuild.admission(d):
+                        rebuild.require_available(d)
+                        v = compute()
                 except Exception as e:                  # noqa: BLE001 - the page keeps the last value, marked old
                     logger.warning("%s of %s not computed: %s", kind, Path(d).name, type(e).__name__)
                     with _DB_CACHE_LOCK:
@@ -1102,6 +1129,12 @@ def update_investigation(slug, **kv):
 
 # ------------------------------------------------------------------ jobs
 def _new_job(d, kind, title, steps, lock=None, meta=None):
+    with rebuild.admission(d):
+        rebuild.require_available(d)
+        return _allocate_job(d, kind, title, steps, lock, meta)
+
+
+def _allocate_job(d, kind, title, steps, lock=None, meta=None):
     jid = f"{kind}-{datetime.now():%Y%m%d-%H%M%S}"
     n = 2
     while (d / "jobs" / jid).exists():
@@ -1119,7 +1152,10 @@ _SPAWN_LOCK = threading.Lock()
 
 
 def _spawn(jd):
-    with _SPAWN_LOCK:
+    jd = Path(jd)
+    d = jd.parent.parent
+    with rebuild.admission(d), _SPAWN_LOCK:
+        rebuild.require_available(d, jd.name)
         kw = {"cwd": str(ROOT), "stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL,
               "close_fds": True}
         if os.name == "nt":
@@ -1137,11 +1173,18 @@ def _spawn(jd):
 
 
 def start_job(slug, jid):
-    from voyager import jobrun, storage_compact
+    from voyager import storage_compact
     d = inv_dir(slug)
     jd = d / "jobs" / jid
-    with jobrun.locked(d / ".job-admission"):
+    with rebuild.admission(d):
+        rebuild.require_available(d, jid)
         st = job_status(d, jid, tail=0)
+        if st["kind"] == "rebuild":
+            if st["status"] in ("running", "waiting", "queued"):
+                raise RuntimeError("rebuild is already running")
+            if not (d / rebuild.MARK).exists() and not (jd / "rebuild-result.json").exists():
+                raise RuntimeError("This rebuild has no pending work; start a new rebuild instead")
+            return _queue_job(d, jd, jid)
         if st["status"] in ("running", "waiting") or (st["kind"] == "compact" and st["status"] == "queued"):
             raise RuntimeError("job is already running")
         if st["kind"] == "compact":
@@ -1258,6 +1301,7 @@ def stop_job(slug, jid, d=None):
     return jid
 
 
+@_case_writer
 def delete_job(slug, jid):
     """Remove a job and its log; for a network run also its results and its re-analysis jobs."""
     import shutil
@@ -1266,8 +1310,8 @@ def delete_job(slug, jid):
     if st["kind"] == "reanalysis":
         raise RuntimeError("a re-analysis belongs to its network run: delete that run instead")
     if st["kind"] == "compact":
-        from voyager import jobrun, storage_compact
-        with jobrun.locked(d / ".job-admission"):
+        from voyager import storage_compact
+        with rebuild.admission(d):
             if storage_compact.pending_undo_owner(d) == d / "jobs" / jid:
                 raise RuntimeError("Resolve this compaction job's undo before deleting it.")
             if job_status(d, jid, tail=0)["status"] in ("running", "waiting", "queued"):
@@ -1328,6 +1372,7 @@ def investigation_etag(slug):
     h = hashlib.sha1(_BOOT.encode())
     h.update(f"keepalive|{_keepalive(d)}\n".encode())
     _stat_into(h, d / "investigation.json")
+    _stat_into(h, d / rebuild.MARK)
     _stat_into(h, voyager_settings.SETTINGS_PATH)
     try:
         jids = sorted(j.name for j in (d / "jobs").iterdir() if j.is_dir())
@@ -1458,7 +1503,7 @@ def _manifest_counts(path, st):
 def _searches_splunk(argv):
     """A step that runs Splunk searches gets the instance as --base (an option, not a value after "--")."""
     argv = list(argv or [])
-    return "--base" in (argv[:argv.index("--")] if "--" in argv else argv)
+    return "voyager.rebuild" in argv or "--base" in (argv[:argv.index("--")] if "--" in argv else argv)
 
 
 def job_status(d, jid, tail=40):
@@ -1499,6 +1544,8 @@ def job_status(d, jid, tail=40):
             from voyager import storage_compact
             if storage_compact.interrupted_undo(Path(d)) == jd:
                 out["status"] = "interrupted"
+    if out["kind"] == "rebuild":
+        out["rebuild_result"] = _read(jd / "rebuild-result.json", None)
     if tail:
         out["log"] = _tail(jd / "log.txt", tail)
     return out
@@ -1545,6 +1592,7 @@ def _common_export_args(d):
 
 
 # ------------------------------------------------------------------ module: network analysis (Payload Analyzer)
+@_case_writer
 def start_network(slug, base, extract="", fields=None, earliest=None, latest=None, chunk="1d", title="",
                   low_memory=False):
     from voyager.network_feed import build_query
@@ -1733,6 +1781,7 @@ def _with_creds(d, steps):
     return steps + [c] if c else steps
 
 
+@_case_writer
 def start_entities(slug, values, earliest=None, latest=None, include="", max_events=500000, title="",
                    reset_range=False, include_incomplete=False, extra_meta=None):
     d = inv_dir(slug)
@@ -2168,6 +2217,7 @@ def _entities_busy(d):
             and job_status(d, j.name, tail=0)["status"] in ("running", "waiting", "queued")]
 
 
+@_case_writer
 def delete_entities(slug, values=None, include_creds=True, blacklist=None):
     """Remove mapped values with their search results (all of them when values is None). The graph and the auth
     report are removed too (they describe the values that were there); the graph is rebuilt when values remain.
@@ -2349,6 +2399,7 @@ def report_status(slug):
     }
 
 
+@_case_writer
 def retry_report(slug):
     """Explicit manual recovery action when automatic report regeneration exhausted bounded retries."""
     from voyager.analyzers import incident
@@ -2370,8 +2421,10 @@ def refresh_report(slug, include_creds=True):
     from voyager import cred_seeds
     from voyager.analyzers import incident
     from voyager import storage_compact
-    with _slug_refresh_lock(slug):
-        d = inv_dir(slug)
+    d = inv_dir(slug)
+    with rebuild.admission(d), _slug_refresh_lock(slug):
+        if (d / rebuild.MARK).exists():
+            return None
         if not _has_report_input(d) or storage_compact.is_compaction_locked(d):
             return None         # compaction first: the report is regenerated once it finishes
         current = _report_is_valid_current(d, incident.REPORT_VERSION)
@@ -2760,6 +2813,7 @@ def extend_entities(slug, earliest=None, values=None, update_meta=False, to_now=
     return jid
 
 
+@_case_writer
 def extend_network(slug, jid, earliest=None, to_now=False):
     """Extend a finished streamed network run backwards ONLY over [new_lo, cur_lo), keeping existing done
     windows, stream.db data, and original end bound. When `earliest` is omitted, resumes any pending extension
@@ -2826,11 +2880,42 @@ def extend_network(slug, jid, earliest=None, to_now=False):
     return jid2
 
 
+def start_rebuild(slug):
+    """Explicit admission, snapshot and queue; all destructive work belongs to the fenced job."""
+    from voyager import jobrun, storage_compact
+    d = inv_dir(slug).resolve(strict=True)
+    with rebuild.admission(d):
+        path = d / rebuild.MARK
+        if path.exists():
+            owner = jobrun.read(path)["job"]
+            if not (d / "jobs" / owner / "job.json").exists():
+                _write(d / "jobs" / owner / "job.json", _rebuild_job(d, owner))
+            return start_job(slug, owner)
+        reason = _busy_reason(d)
+        if reason:
+            raise RuntimeError(f"Rebuild unavailable while {reason}.")
+        lock = storage_compact._InvCompactLock(storage_compact._lock_path_for(d))
+        if not lock.acquire():
+            raise RuntimeError("Wait for active storage compaction to finish before rebuilding")
+        with lock:
+            plan = rebuild.prepare(d)
+            jid = _new_job(d, "rebuild", "Rebuild investigation", _rebuild_job(d, None)["steps"], lock="entities")
+            jobrun.write(path, {**plan, "job": jid})
+        _spawn(d / "jobs" / jid)
+        return jid
+
+
+def _rebuild_job(d, jid):
+    return {"id": jid, "kind": "rebuild", "title": "Rebuild investigation", "status": "interrupted", "step": 0,
+            "lock": "entities", "created": _now(), "steps": [{"name": "Discard and replay saved searches",
+            "argv": [PY, "-m", "voyager.rebuild", str(d)]}]}
+
+
 def start_compact(slug):
     """Start a background job to convert legacy runs and compact mapper.db for one investigation."""
-    from voyager import jobrun, storage_compact
+    from voyager import storage_compact
     d = inv_dir(slug)
-    with jobrun.locked(d / ".job-admission"):
+    with rebuild.admission(d):
         reason = _busy_reason(d)
         if reason:
             raise RuntimeError(f"Compact is unavailable while {reason}.")
@@ -2855,6 +2940,7 @@ def _spawn_compact(d, *, automatic, recovery_only=False):
     return jd
 
 
+@_case_writer
 def resolve_compact_recovery(slug, action):
     """Owner's way out of a kept recovery copy: "keep" the compacted database (delete the copy) or "restore" the
     copy in place. Refused while jobs or compaction run on the investigation."""
@@ -2922,10 +3008,10 @@ def compact_idle_tick(stop_event=None, log=None, *, recovery_only=False):
 
 
 def _compact_job(p, stop_event, log, *, recovery_only=False):
-    from voyager import jobrun, storage_compact, updater
+    from voyager import storage_compact, updater
     stop_event = stop_event if stop_event is not None else threading.Event()
-    with jobrun.locked(p / ".job-admission"):
-        if stop_event.is_set() or _busy_reason(p):
+    with rebuild.admission(p):
+        if (p / rebuild.MARK).exists() or stop_event.is_set() or _busy_reason(p):
             return {"busy": True}
         if recovery_only and not storage_compact.interrupted_undo(p):
             return {"busy": True}
@@ -2951,13 +3037,16 @@ def _compact_pass(stop_event, log, *, recovery_only=False):
             return done
         if not (p.is_dir() and (p / "investigation.json").is_file()):
             continue
-        if storage_compact.interrupted_undo(p):
-            candidates.append((float("inf"), 0, p))
-            continue
-        if recovery_only:
-            continue
         try:
-            info = storage_compact.inspect_investigation(p, verify=False)
+            with rebuild.admission(p):
+                if (p / rebuild.MARK).exists() or not (p / "investigation.json").is_file():
+                    continue
+                if storage_compact.interrupted_undo(p):
+                    candidates.append((float("inf"), 0, p))
+                    continue
+                if recovery_only:
+                    continue
+                info = storage_compact.inspect_investigation(p, verify=False)
         except Exception:
             continue
         if info.get("needs_compaction") and not _automatic_unchanged(p):

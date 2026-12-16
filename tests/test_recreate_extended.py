@@ -93,6 +93,31 @@ class RecreateExtendedSearchTests(unittest.TestCase):
             self.assertSameCoverage(before, _state(ed))
             self.assertNotIn("recreate", pg.case_load(ed))
 
+    def test_allocation_failure_keeps_the_whole_search_resumable_and_its_notes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ed = Path(tmp) / "entities"
+            fake = _FakeSplunk(_events())
+            before = _extended(ed, fake)
+            note = ed / "groups" / before["groups"][0] / "my-note.txt"
+            note.write_text("keep", encoding="utf-8")
+            allocate = pg._add_backfill_group
+
+            def interrupted(*args, **kwargs):
+                allocate(*args, **kwargs)
+                raise KeyboardInterrupt
+
+            with mock.patch.object(pg, "_add_backfill_group", side_effect=interrupted), self.assertRaises(KeyboardInterrupt):
+                pg.cmd_recreate(_exec_args(ed, iocs=[IP]))
+            case = pg.case_load(ed)
+            self.assertEqual(case["recreate"]["phase"], "discard")
+            self.assertNotIn("groups", case["recreate"])
+            self.assertEqual(case["groups"], {})
+            with mock.patch.object(pg, "run_export", side_effect=fake):
+                pg.cmd_recreate(_exec_args(ed))
+            self.assertEqual(_state(ed)["slices"], before["slices"])
+            self.assertNotIn("recreate", pg.case_load(ed))
+            self.assertEqual(note.read_text(encoding="utf-8"), "keep")
+
     def test_search_again_waits_for_an_unfinished_backfill_which_still_resumes(self):
         with tempfile.TemporaryDirectory() as tmp:
             ed = Path(tmp) / "entities"

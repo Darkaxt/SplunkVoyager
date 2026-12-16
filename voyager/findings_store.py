@@ -12,6 +12,7 @@ Release 4 wrote one findings.json (H5): it is still read (whole, in the findings
 turns it into the folder layout, keeping the old file as findings.json.bak."""
 import json
 import os
+import re
 import time
 from pathlib import Path
 
@@ -21,6 +22,11 @@ VERSION = 1
 LISTS = ("sources", "callbacks", "targets", "credentials")      # credentials: masked only, never a secret
 WHICH = ("sources", "callbacks", "hidden-sources", "hidden-callbacks")
 LEGACY, FOLDER, SUMMARY = "findings.json", "findings", "summary.json"
+_OWNED = re.compile(r"(?:" + "|".join(LISTS) + r")(?:\.\d+)?\.jsonl|summary\.json(?:\.\d+)?\.tmp")
+
+
+def owns(name):
+    return name == SUMMARY or bool(_OWNED.fullmatch(name))
 
 
 _replace = common.replace_retry            # summary.json may be open for a moment in a reader
@@ -58,7 +64,7 @@ def write(fdir, res):
     _replace(tmp, summary)
     keep = set(files.values())
     for p in fdir.iterdir():
-        if p.name != SUMMARY and p.name not in keep and (p.suffix == ".jsonl" or p.name.endswith(".tmp")):
+        if p.name != SUMMARY and p.name not in keep and owns(p.name):
             try:
                 p.unlink()
             except OSError:

@@ -18,6 +18,7 @@
     <a class="b" id="inv-report" target="_blank" href="/inv/{{ inv.slug }}/files/{{ inv.report or 'entities/incident_report.html' }}" {% if not inv.report %}hidden{% endif %} title="One report of the investigation: what happened, summary, timeline, steps with their evidence, credentials found, anomalous activity, logons, indicators. Every job that changes it writes it again">Report</a>
     <a class="b" id="inv-workbook" href="/inv/{{ inv.slug }}/files/{{ inv.workbook or 'entities/incident_events.xlsx' }}" {% if not inv.workbook %}hidden{% endif %} title="Every row behind the report in one Excel file: findings, events, anomalous windows, logon events, every entity of the mapped values, every network run's findings">Workbook</a>
     <button id="inv-compact" hidden title="Convert legacy runs and compact mapper.db while preserving all relevant events and raw proof">Compact storage</button>
+    <button class="danger" id="inv-rebuild">Rebuild investigation…</button>
     <button class="danger" id="inv-delete" title="Stops its jobs and removes all its data">Delete investigation</button></div>
   </div>
   <div id="inv-report-recovery" class="note warn" hidden style="margin-top:8px"></div>

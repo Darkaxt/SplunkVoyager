@@ -1,0 +1,513 @@
+"""Explicit, fenced discard and replay of one investigation's saved searches."""
+import argparse
+import json
+import math
+import os
+import re
+import sqlite3
+import subprocess
+import sys
+import threading
+import uuid
+from contextlib import closing, contextmanager
+from pathlib import Path
+
+from voyager import jobrun, network_stream, owned_discard as owned, pivot_graph as pg, progress
+
+MARK = ".rebuild.json"
+CURSOR = ".rebuild-discard.json"
+BUSY = "investigation rebuild in progress"
+_admission = threading.local()
+
+
+@contextmanager
+def admission(inv):
+    root = Path(inv).resolve()
+    root.parent.mkdir(parents=True, exist_ok=True)
+    # Keep the lock outside the case: Windows cannot delete a case while its own lock file is open.
+    p = root.with_name(f".{root.name}.job-admission")
+    held = getattr(_admission, "held", None)
+    if held is None:
+        held = _admission.held = set()
+    if p in held:
+        yield
+        return
+    with jobrun.locked(p):
+        held.add(p)
+        try:
+            yield
+        finally:
+            held.remove(p)
+
+
+def require_available(inv, owner=None):
+    p = Path(inv) / MARK
+    if p.exists() and (owner is None or jobrun.read(p).get("job") != owner):
+        raise RuntimeError(BUSY)
+
+
+def _arg(args, name):
+    values = [a.split("=", 1)[1] if a.startswith(name + "=") else args[i + 1]
+              for i, a in enumerate(args) if a.startswith(name + "=") or (a == name and i + 1 < len(args))]
+    if len(set(values)) > 1:
+        raise ValueError(f"conflicting {name} options")
+    return values[0] if values else None
+
+
+def _transport(args, manifest):
+    base, locale, max_jobs = (_arg(args, k) for k in ("--base", "--locale", "--max-jobs"))
+    recorded_app = _arg(args, "--app")
+    if recorded_app and manifest.get("app") and recorded_app != manifest["app"]:
+        raise ValueError("original transport app disagrees with the manifest")
+    app = recorded_app or manifest.get("app")
+    if not base or not locale or not max_jobs or not app:
+        raise ValueError("original transport (endpoint, locale, job limit or app) was not recorded")
+    return {"base": base, "locale": locale, "app": app, "max_jobs": int(max_jobs),
+            "poll": int(_arg(args, "--poll") or 15)}
+
+
+def _absolute(spec):
+    return spec and (spec.isdecimal() or spec.endswith("Z") or re.search(r"[+-]\d\d:\d\d$", spec))
+
+
+def _entity_transport(jobs, folder, team, definition, *, slice_=False, label=None, added=None):
+    bounds = definition["earliest"], definition["latest"]
+    manifest = jobrun.optional(folder / "stage1" / "manifest.json")
+    found = {}
+    values = {s["value"] for s in team}
+    for job in jobs:
+        if job.get("kind") != "entities" or job.get("status") != "done":
+            continue
+        if added and job.get("started") and job.get("ended") and not job["started"] <= added <= job["ended"]:
+            continue
+        for step in job.get("steps") or []:
+            argv = step.get("argv") or []
+            if "voyager.pivot_graph" not in argv:
+                continue
+            i = argv.index("voyager.pivot_graph") + 1
+            cmd = argv[i]
+            stop = argv.index("--") if "--" in argv else len(argv)
+            args = argv[i + 2:stop]
+            if slice_:
+                if cmd != "extend" or (stop < len(argv) and not values.intersection(argv[stop + 1:])):
+                    continue
+                lo, hi = _arg(args, "--earliest"), _arg(args, "--latest")
+                try:
+                    matches = (lo and lo == label) or (_absolute(lo) and pg._parse_epoch(lo) == bounds[0]) \
+                        or (_absolute(hi) and pg._parse_epoch(hi) == bounds[1])
+                except (ValueError, SystemExit):
+                    matches = False
+                if not matches:
+                    continue
+            else:
+                if cmd != "seeds" or not values.issubset(argv[stop + 1:]):
+                    continue
+                one = team[0]
+                lo, hi = _arg(args, "--earliest"), _arg(args, "--latest")
+                timed = bool(added and job.get("started") and job.get("ended"))
+                if (lo, hi) != (one.get("earliest"), one.get("latest")) and (lo, hi) != tuple(map(str, bounds)) and not timed:
+                    continue
+                if any(_absolute(spec) and pg._parse_epoch(spec) != bound for spec, bound in zip((lo, hi), bounds)):
+                    continue
+                parser = argparse.ArgumentParser(add_help=False, exit_on_error=False)
+                pg._seed_options(parser)
+                try:
+                    ns, _ = parser.parse_known_args(args)
+                except (argparse.ArgumentError, SystemExit) as e:
+                    raise ValueError("original search options could not be read") from e
+                if any(definition[k] != v for k, v in pg.search_definition(ns, None, None).items()
+                       if k not in ("earliest", "latest")):
+                    continue
+            t = _transport(args, manifest)
+            t.update({k: _arg(args, "--" + k) for k in ("db", "cookies", "exporter")})
+            found[json.dumps(t, sort_keys=True)] = t
+    if len(found) != 1:
+        raise ValueError("original transport was not recorded unambiguously")
+    return next(iter(found.values()))
+
+
+def _entity_plan(ed, jobs):
+    case = pg.case_load(ed)
+    if case.get("recreate"):
+        raise RuntimeError("Finish the pending selective recreate before rebuilding")
+    mark = {"teams": [], "values": [], "slices": [], "drops": []}
+    transports, errors, seen = [], [], set()
+    for seed in case["seeds"]:
+        if seed["value"] in seen:
+            continue
+        team = pg.search_team(case, seed)
+        values = [s["value"] for s in team]
+        seen.update(values)
+        names = ", ".join(pg._shown(s) for s in team)
+        try:
+            old = seed.get("group")
+            roots = [f"groups/{old}" if old else f"seeds/{seed['slug']}"]
+            for rel in roots:
+                owned.checked(ed, str(Path(rel) / "stage1" / "manifest.json"))
+            definition, why = pg._team_definition(ed, case, team)
+            if why:
+                raise ValueError(why)
+            base, extra, why = pg._recreate_slices(case, team, definition)
+            if why:
+                raise ValueError(why)
+            slices = {tuple(g["search"][k] for k in ("earliest", "latest")): gid
+                      for gid, g in case.get("groups", {}).items()
+                      if gid in {e["group"] for e in seed.get("extra_groups", [])}}
+            ts = []
+            for i, d in enumerate([base] + [e["search"] for e in extra]):
+                bounds = d["earliest"], d["latest"]
+                if not all(isinstance(t, (int, float)) and math.isfinite(t) for t in bounds) or bounds[0] >= bounds[1]:
+                    raise ValueError("invalid absolute bounds")
+                if set(pg.search_definition(argparse.Namespace(), None, None)) - d.keys():
+                    raise ValueError("incomplete recorded query options")
+                if i:
+                    roots.append(f"groups/{slices[bounds]}")
+                folder = owned.checked(ed, roots[-1])
+                owned.checked(ed, str(Path(roots[-1]) / "stage1" / "manifest.json"))
+                g = case.get("groups", {}).get(Path(roots[-1]).name, {})
+                saved = g.get("rebuild_transport")
+                ts.append(saved if saved is not None else _entity_transport(
+                    jobs, folder, team, d, slice_=bool(i), label=extra[i - 1].get("earliest_label") if i else None,
+                    added=g.get("added")))
+            for s in team:
+                for key in ("group", "gi", "done", "variants", "extra_groups", "base_earliest", "base_latest"):
+                    s.pop(key, None)
+                s["search"] = dict(base)
+            for rel in roots:
+                if rel.startswith("groups/"):
+                    case.get("groups", {}).pop(Path(rel).name, None)
+            mark["teams"].append(values)
+            mark["values"] += values
+            mark["slices"].append(extra)
+            mark["drops"] += roots
+            transports.append(ts)
+        except (KeyError, TypeError, ValueError, OSError, RuntimeError) as e:
+            errors.append(f"{names}: {e}")
+    remaining = set(case.get("groups", {}))
+    errors.extend(f"{gid}: no matching saved search members" for gid in sorted(remaining))
+    work = []
+    if not errors:
+        for gids, options in zip(pg._allocate_recreate(ed, case, mark), transports):
+            if len(gids) != len(options):
+                raise RuntimeError("Saved search could not be allocated without changing its members")
+            for gid, option in zip(gids, options):
+                case["groups"][gid]["rebuild_transport"] = option
+                work.append((gid, option))
+    roots = [ed / p for p in mark["drops"]]
+    return case, work, roots, errors
+
+
+def _network_plan(nd, job, jobs):
+    from voyager import splunk_export
+
+    meta = job.get("meta") or {}
+    if job.get("kind") != "network" or not {"base", "extract", "fields", "chunk", "spl", "low_memory"} <= meta.keys():
+        raise ValueError("missing saved network definition")
+    query = owned.checked(nd, "query.spl").read_text(encoding="utf-8")
+    if not query.strip() or query != meta["spl"]:
+        raise ValueError("query.spl disagrees with the saved definition")
+    pull = owned.checked(nd, "pull/manifest.json")
+    old = owned.checked(nd, "export/manifest.json")
+    mp = pull if pull.exists() else old
+    man = jobrun.read(mp)
+    if man.get("query_sha256"):
+        agrees = splunk_export.query_hash(query) == man["query_sha256"]
+    else:
+        agrees = query.strip() == man.get("query", "").strip()
+    if not agrees or not man.get("windows"):
+        raise ValueError("manifest is missing the exact query or windows")
+    windows = [[w["n"], w["earliest"], w["latest"]] for w in man["windows"]]
+    if len({n for n, _, _ in windows}) != len(windows) or any(
+        not all(isinstance(x, int) for x in (n, lo, hi)) or lo >= hi for n, lo, hi in windows
+    ):
+        raise ValueError("invalid saved windows")
+    commands = []
+    for step in job.get("steps") or []:
+        args = step.get("argv") or []
+        if ("voyager.network_feed" in args and "stream" in args) or (
+            len(args) > 1 and ("voyager.splunk_export" in args or Path(args[1]).name == "splunk_export.py")
+            and "run" in args
+        ):
+            commands.append(args)
+    if len(commands) != 1:
+        raise ValueError("original transport job is missing or ambiguous")
+    args = commands[0]
+    legacy = "stream" not in args
+    if _arg(args, "--chunk") != meta["chunk"]:
+        raise ValueError("saved chunk options disagree")
+    if legacy:
+        query_arg = args[args.index("run") + 1]
+        dest = _arg(args, "--out-dir")
+        if not dest or Path(dest).resolve() != (nd / "export").resolve():
+            raise ValueError("original export destination does not belong to this run")
+    else:
+        query_arg = _arg(args, "--query")
+        if Path(args[args.index("stream") + 1]).resolve() != nd.resolve():
+            raise ValueError("original stream destination does not belong to this run")
+    if not query_arg or not query_arg.startswith("@") or Path(query_arg[1:]).resolve() != (nd / "query.spl").resolve():
+        raise ValueError("original transport does not point to the saved query")
+    transport = _transport(args, man)
+    if not legacy:
+        transport["quota_mb"] = int(_arg(args, "--quota-mb") or 0)
+        for extender in jobs:
+            m = extender.get("meta") or {}
+            if m.get("target") != nd.name or not m.get("extend_network"):
+                continue
+            later_transport = [{**_transport(s["argv"], man), "quota_mb": int(_arg(s["argv"], "--quota-mb") or 0)}
+                               for s in extender.get("steps", [])
+                               if "stream" in s.get("argv", []) and "voyager.network_feed" in s["argv"]]
+            if later_transport != [transport]:
+                raise ValueError("extension transport differs or is missing")
+    owner = uuid.uuid4().hex
+    if any(os.path.lexists(nd / p) for p in (f".slices-analysis-rebuild-{owner}",
+                                             f"requests.jsonl.gz.buckets-rebuild-{owner}")):
+        raise ValueError("rebuild working directory already exists")
+    return {"id": nd.name, "meta": meta, "transport": transport, "windows": windows, "legacy": legacy,
+            "search_level": man.get("search_level", "fast"), "args": args, "replay": owner}
+
+
+def _database_files(root, name):
+    return [root / (name + s) for s in ("", "-wal", "-shm", "-journal")]
+
+
+def _network_files(nd):
+    from voyager import findings_store
+
+    names = (network_stream._ASIDE - {"findings"}) | set(network_stream._REQUESTS) | {
+        "attack.db-journal", "attack_map.html", "attack_map_export.zip", "findings.json.bak",
+        "analysis.determined.json", "analysis.determined.json.gz",
+        ".requests-analysis.jsonl", ".resolutions-analysis.jsonl.pax",
+    }
+    result = [nd / name for name in names]
+    for name in ("export", "pull", "slices"):
+        sub = owned.checked(nd, name)
+        if sub.is_dir():
+            result += [p for p in sub.iterdir() if p.name == "merged.jsonl" or owned.export_file(p)]
+    sub = owned.checked(nd, "findings")
+    if sub.is_dir():
+        result += [p for p in sub.iterdir() if findings_store.owns(p.name)]
+    sub = owned.checked(nd, ".slices-analysis")
+    if sub.is_dir():
+        result += [p for p in sub.iterdir() if p.name == "plan.json" or re.fullmatch(
+            r"s\d{4,}\.(?:map|jsonl|summary\.json|analysis\.(?:json(?:\.gz)?|determined\.json(?:\.gz)?))", p.name)]
+    return result
+
+
+def _baselines(ed):
+    db = owned.checked(ed, "mapper.db")
+    if not db.is_file():
+        return []
+    with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as con:
+        if con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ws_baseline'").fetchone():
+            return list(con.execute("SELECT key, at FROM ws_baseline ORDER BY key"))
+    return []
+
+
+def prepare(inv):
+    """Under case admission and the compaction lock: preflight the complete case before creating a job."""
+    from voyager import storage_compact
+    ed = owned.checked(inv, "entities")
+    pending, why = storage_compact._recovery_status(ed)
+    if pending:
+        raise RuntimeError(f"Resolve compaction recovery first: {why}")
+    owned.checked(inv, "entities/case.json")
+    jd = owned.checked(inv, "jobs")
+    job_paths = [owned.checked(inv, p.relative_to(inv)) for p in jd.glob("*/job.json")]
+    jobs = {p.parent.name: jobrun.read(p) for p in job_paths}
+    case, entity, entity_roots, errors = _entity_plan(ed, list(jobs.values()))
+    bound_roots = set(entity_roots)
+    for sub in ("groups", "seeds"):
+        folder = owned.checked(ed, sub)
+        for p in folder.iterdir() if folder.is_dir() else ():
+            if p not in bound_roots and p.is_dir() and not owned.linked(p.lstat()) and owned.search_files(p):
+                errors.append(f"{sub}/{p.name}: saved results have no matching search definition")
+    networks, roots = [], []
+    ns = owned.checked(inv, "network")
+    for nd in sorted(ns.iterdir()) if ns.is_dir() else ():
+        if not nd.is_dir():
+            continue
+        job = jobs.get(nd.name, {})
+        try:
+            owned.checked(inv, nd.relative_to(inv))
+            if any(os.path.lexists(nd / p) for p in (network_stream.JOURNAL, network_stream.CONVERT_DIR,
+                                                     network_stream.OLD_DIR)):
+                raise ValueError("pending conversion must be resolved first")
+            networks.append(_network_plan(nd, job, list(jobs.values())))
+            roots.append(nd)
+        except (KeyError, TypeError, ValueError, OSError, RuntimeError) as e:
+            errors.append(f"{job.get('title') or nd.name}: {e}")
+    for jid, job in jobs.items():
+        if job.get("kind") == "network" and not (ns / jid).is_dir():
+            errors.append(f"{job.get('title') or jid}: missing network run directory")
+    if errors:
+        raise RuntimeError("Cannot rebuild; kept all results. " + "; ".join(errors))
+    if not entity and not networks:
+        raise RuntimeError("No saved searches to rebuild")
+    marks = _baselines(ed)
+    files = _database_files(ed, "mapper.db") + [ed / name for name in (
+        "incident_report.html", "incident_report.md", "incident_events.xlsx", "incident_events.xlsx.tmp",
+        "incident_facts.json", "credentials_found.json",
+    )]
+    for root in entity_roots:
+        files += owned.search_files(root)
+    for root in roots:
+        files += _network_files(root)
+    entries = owned.inventory(inv, files)
+    paths = {p for p, _ in entries}
+    kept = paths | {(p / "query.spl").relative_to(inv).as_posix() for p in roots}
+    unknown = sorted({p for root in entity_roots + roots for p in owned.unknown_files(inv, root, kept)})
+    return {"phase": "discard", "case": case if (ed / "case.json").exists() else None, "entity": entity,
+            "network": networks, "baseline": marks, "files": entries, "unknown": unknown,
+            "parts": sum(bool(owned.PART.fullmatch(Path(p).name) or Path(p).name == "export.zip") for p in paths),
+            "next_entity": 0, "next_network": 0}
+
+
+def _retry_failed_windows(path):
+    if not path.is_file():
+        return
+    manifest = jobrun.read(path)
+    changed = False
+    for w in manifest.get("windows", []):
+        if w["state"] == "failed":
+            w.update(state="pending", attempts=0, sid=None, marker=None)
+            changed = True
+    if changed:
+        jobrun.write(path, manifest)
+
+
+def replay_entity(ed, gid, transport):
+    folder = ed / "groups" / gid
+    _retry_failed_windows(folder / "stage1" / "manifest.json")
+    for path in (folder / "raw").glob("*/manifest.json"):
+        _retry_failed_windows(path)
+    args = argparse.Namespace(case=str(ed), dry_run=False, **transport)
+    args.exporter = args.exporter or str(pg.EXPORTER)
+    pg._EXP = None  # a different slice may have a different original endpoint
+    if pg.run_group(args, gid):
+        raise RuntimeError(f"Entity replay did not finish: {gid}")
+
+
+def replay_network(inv, plan, checkpoint):
+    from voyager import splunk_export
+
+    nd = inv / "network" / plan["id"]
+    layout = "export" if plan["legacy"] else "pull"
+    query = (nd / "query.spl").read_text(encoding="utf-8")
+    if query != plan["meta"]["spl"]:
+        raise RuntimeError(f"Saved network query changed: {nd.name}")
+    windows = plan["windows"]
+    lo, hi = min(w[1] for w in windows), max(w[2] for w in windows)
+    manifest = nd / layout / "manifest.json"
+    if not manifest.exists():
+        jobrun.write(manifest, {"version": 1, "query": query, "query_sha256": splunk_export.query_hash(query),
+                                "earliest": lo, "latest": hi, "chunk": plan["meta"]["chunk"], "format": "jsonl",
+                                "app": plan["transport"]["app"], "search_level": plan["search_level"],
+                                "windows": [splunk_export._new_window(*w) for w in windows]})
+    if not plan["legacy"]:
+        _retry_failed_windows(manifest)
+        rc = network_stream.stream(nd, "@" + str(nd / "query.spl"), str(lo), str(hi), plan["meta"]["chunk"],
+                                   **plan["transport"])
+        if rc:
+            raise RuntimeError(f"Network replay did not finish: {nd.name}")
+        return
+    # Export-era runs keep their original exporter and low-memory analysis path. The manifest fixes the window plan.
+    from app.services.workbench import _analysis_steps
+    args = plan["args"]
+    prefix = [sys.executable, "-m", "voyager.splunk_export"]
+    command_args = args[3:] if args[1] == "-m" else args[2:]
+    commands = [prefix + command_args + ["--retry-failed"],
+                [sys.executable, "-m", "voyager.network_feed", "merge", str(nd / "export"),
+                 "-o", str(nd / "requests.jsonl.gz")]]
+    commands += [s["argv"] for s in _analysis_steps(nd, low_memory=plan["meta"]["low_memory"])[:-1]]
+    env = {**os.environ, "VOYAGER_REBUILD_RUN_OWNER": plan["replay"]}
+    for i in range(plan.get("step", 0), len(commands)):
+        subprocess.run(commands[i], check=True, env=env)
+        plan["step"] = i + 1
+        checkpoint()
+
+
+def _restore(ed, marks):
+    if not marks:
+        return
+    ed.mkdir(exist_ok=True)
+    with closing(sqlite3.connect(ed / "mapper.db")) as con, con:
+        con.execute("CREATE TABLE IF NOT EXISTS ws_baseline(key TEXT PRIMARY KEY, at REAL)")
+        con.executemany("INSERT OR REPLACE INTO ws_baseline VALUES (?,?)", marks)
+
+
+def refresh(inv):
+    from app.services.workbench import _report_step
+    from voyager.analyzers.incident import workspace
+    subprocess.run(_report_step(inv)["argv"], check=True)
+    snap = workspace.read(inv / "entities") or {}
+    return {e["key"] for e in snap.get("episodes", [])}
+
+
+def discard_file(p):
+    owned.discard_file(p)
+
+
+def run(inv, jid):
+    inv = Path(inv).resolve()
+    p = inv / MARK
+    with jobrun.locked(inv / ".rebuild-worker", timeout=0):
+        result_path = inv / "jobs" / jid / "rebuild-result.json"
+        if not p.exists() and result_path.is_file():
+            return  # the previous worker committed the result before its runner recorded success
+        mark = jobrun.read(p)
+        if mark["job"] != jid:
+            raise RuntimeError("This job does not own the saved rebuild")
+        ed = inv / "entities"
+        if mark["phase"] == "discard":
+            progress.stage("Discarding inventoried local results")
+            owned.finish(inv, mark["files"], inv / CURSOR, jid, remove=discard_file)
+            jobrun.write(result_path.with_name("rebuild-discard.json"), {
+                "files": [rel for rel, _ in mark["files"]], "deleted": len(mark["files"]), "legacy_parts": mark["parts"],
+            })
+            if mark["case"] is not None:
+                pg.case_save(ed, mark["case"])
+            mark["phase"] = "search"
+            jobrun.write(p, mark)
+        if mark["phase"] == "search":
+            for i in range(mark["next_entity"], len(mark["entity"])):
+                replay_entity(ed, *mark["entity"][i])
+                mark["next_entity"] = i + 1
+                jobrun.write(p, mark)
+            for i in range(mark["next_network"], len(mark["network"])):
+                progress.stage(f"Replaying network run {i + 1} of {len(mark['network'])}")
+                replay_network(inv, mark["network"][i], lambda: jobrun.write(p, mark))
+                mark["next_network"] = i + 1
+                jobrun.write(p, mark)
+            mark["phase"] = "report"
+            jobrun.write(p, mark)
+        progress.stage("Restoring baseline marks and updating report")
+        _restore(ed, mark["baseline"])
+        keys = refresh(inv)
+        unmatched = [key for key, _ in mark["baseline"] if key not in keys]
+        result = {"unmatched": unmatched, "unknown": mark["unknown"], "legacy_parts": mark["parts"]}
+        jobrun.write(result_path, result)
+        print(f"Rebuild complete: removed {mark['parts']} legacy part(s); retained {len(mark['unknown'])} unknown file(s).")
+        for rel in mark["unknown"]:
+            print(f"Retained unrecognised file: {rel}")
+        for key in unmatched:
+            print(f"Baseline mark did not match a rebuilt episode: {key}")
+        with admission(inv):
+            (inv / CURSOR).unlink(missing_ok=True)
+            p.unlink()
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("investigation", type=Path)
+    args = ap.parse_args()
+    stage = os.environ.get("VOYAGER_STAGE_FILE")
+    if not stage:
+        ap.error("Rebuild runs only as an admitted investigation job")
+    jd = Path(stage).resolve().parent
+    if jd.parent != args.investigation.resolve() / "jobs":
+        ap.error("Rebuild job does not belong to this investigation")
+    run(args.investigation, jd.name)
+
+
+if __name__ == "__main__":
+    main()

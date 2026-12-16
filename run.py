@@ -330,7 +330,7 @@ def start_application(open_browser=True):
     def compress_finished_windows():
         """Export runs started by an older exporter (still running) get their finished windows compressed here."""
         import time as _t
-        from voyager import exportfiles
+        from voyager import exportfiles, rebuild
         from datetime import datetime as _dt
         from app.services.workbench import INV_ROOT
 
@@ -353,7 +353,12 @@ def start_application(open_browser=True):
         while True:
             try:
                 if INV_ROOT.is_dir():
-                    exportfiles.sweep(INV_ROOT, logger.info, job_log)
+                    for inv in INV_ROOT.iterdir():
+                        if not (inv / "investigation.json").is_file():
+                            continue
+                        with rebuild.admission(inv):
+                            if not (inv / rebuild.MARK).exists() and (inv / "investigation.json").is_file():
+                                exportfiles.sweep(inv, logger.info, job_log)
             except Exception as e:
                 logger.error(f"Compressing finished export windows: {e}")
                 health.tracker.record_issue("packer", f"Export packer error: {type(e).__name__}", severity="warn")
