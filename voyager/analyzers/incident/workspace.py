@@ -12,6 +12,7 @@ Analyst marks of episodes as baseline/expected are stored per investigation in w
 """
 import ipaddress
 import json
+import os
 import uuid
 import re
 import sqlite3
@@ -4818,6 +4819,36 @@ def read_bundle(ed, timeout=5.0):
 
 def _file_id(st):
     return json.dumps([st.st_ino, st.st_size, st.st_mtime_ns])
+
+
+_REPORT_STAMP = re.compile(rb'<meta name="voyager-report" content="([0-9]+)">')
+
+
+def report_file_stamp(ed):
+    """The standalone report's own version/completion and local file identity, without reading its body."""
+    try:
+        with (Path(ed) / "incident_report.html").open("rb") as fh:
+            st = os.fstat(fh.fileno())
+            match = _REPORT_STAMP.search(fh.read(4096))
+            fh.seek(max(0, st.st_size - 512))
+            return [int(match[1]) if match else None, st.st_size >= 500 and b"</html>" in fh.read(512).lower(),
+                    _file_id(st)]
+    except FileNotFoundError:
+        return [None, False, None]
+
+
+def report_generation(ed):
+    """Fetch only the published workspace generation key, not its report, evidence, or credentials."""
+    con = _connect_ro(ed, timeout=0.1)
+    if con is None:
+        return None
+    try:
+        if con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ws_snapshot'").fetchone():
+            row = con.execute("SELECT v FROM ws_snapshot WHERE k='generation'").fetchone()
+            return row[0] if row else None
+        return None
+    finally:
+        con.close()
 
 
 def mark_workbook(ed, generation, st):
