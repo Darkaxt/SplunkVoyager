@@ -25,6 +25,7 @@ still change), never by event volume. Nothing here pulls anything: a gap names i
 a later search of that scope closes that gap and no other. `counts` gives only states and field categories."""
 
 import fnmatch
+from bisect import bisect_right
 
 _KIND = {"use": 3, "execution": 2, "request": 1}
 _STATE = {"not searched": 4, "not pulled": 4, "failed or cut short": 4, "field missing": 3, "no source": 2,
@@ -80,12 +81,13 @@ def _cost(state, source, entity, field):
 _PROOF = ("not searched", "nothing found", "not pulled", "pulled")
 
 
-def _proves(s, source, x, y):
-    """What slice `s` proves of `source` over [x, y] (inside one hour): "pulled" (its events there were pulled and
-    hold nothing that decides), "not pulled" (held, never pulled), "nothing found" (the search reached the whole
-    source and it held none) or "not searched" (it did not reach the source, or its reach is not known)."""
-    held = any(float(h) < y and float(h) + HOUR > x or float(h) <= x < float(h) + HOUR
-               for h in (s.get("hours") or {}).get(source) or ())
+def _proves(s, hrs, source, x, y):
+    """What slice `s` (its hours of `source`, sorted: `hrs`) proves of `source` over [x, y] (inside one hour):
+    "pulled" (its events there were pulled and hold nothing that decides), "not pulled" (held, never pulled),
+    "nothing found" (the search reached the whole source and it held none) or "not searched" (it did not reach the
+    source, or its reach is not known)."""
+    i = bisect_right(hrs, x - HOUR)                  # the first hour still open at x
+    held = i < len(hrs) and (hrs[i] < y or hrs[i] <= x)
     scope = s.get("scope")
     if held and source not in (s.get("pulled") or ()):
         return "not pulled"
@@ -107,23 +109,23 @@ def _stretches(entity, source, t0, t1, scopes, failed):
             continue
         a, b = float(r[0]), float(r[1])
         if (a < t1 and b > t0) or (t0 == t1 and a <= t0 < b):
-            mine.append((a, b, s))
+            mine.append((a, b, s, sorted(float(h) for h in (s.get("hours") or {}).get(source) or ())))
     cuts = {t0, t1}
-    for a, b, s in mine:
+    for a, b, s, hrs in mine:
         cuts.update(x for x in (a, b) if t0 < x < t1)
-        for h in (s.get("hours") or {}).get(source) or ():
-            cuts.update(x for x in (float(h), float(h) + HOUR) if t0 < x < t1)
+        for h in hrs:
+            cuts.update(x for x in (h, h + HOUR) if t0 < x < t1)
     cuts = sorted(cuts)
     segs = list(zip(cuts, cuts[1:])) or [(t0, t1)]
     out = []
     for x, y in segs:
-        over = [s for a, b, s in mine if a <= x and (y <= b if y > x else x < b)]
+        over = [(s, hrs) for a, b, s, hrs in mine if a <= x and (y <= b if y > x else x < b)]
         if not over:
             st = "not searched"
         elif failed:
             st = "failed or cut short"
         else:
-            st = max((_proves(s, source, x, y) for s in over), key=_PROOF.index)
+            st = max((_proves(s, hrs, source, x, y) for s, hrs in over), key=_PROOF.index)
             st = "nothing found" if st == "pulled" else st
         if out and out[-1][0] == st and out[-1][2] == x:
             out[-1] = (st, out[-1][1], y)
