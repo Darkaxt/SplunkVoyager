@@ -1,0 +1,82 @@
+{
+  "syscall": {
+    "base64": "base64:bm9kZT1leGVjLmV4YW1wbGUubmV0IHR5cGU9U1lTQ0FMTCBtc2c9YXVkaXQoMTc3MjY5NDEwMC4wMTI6ODEpOiBhcmNoPWMwMDAwMDNlIHN5c2NhbGw9ZXhlY3ZlIHN1Y2Nlc3M9eWVzIGV4aXQ9MCBpdGVtcz0xIHBwaWQ9NDEwIHBpZD01MTEgYXVpZD0xMDAxIHVpZD0xMDAxIGV1aWQ9MCB0dHk9cHRzMiBzZXM9NyBjb21tPWV4YW1wbGUtcmVhZGVyIGV4ZT0iL3Vzci9iaW4vZXhhbXBsZS1yZWFkZXIiIEFVSUQ9ImFsaWNlIg==",
+    "url": "node%3Dexec.example.net%20type%3DSYSCALL%20msg%3Daudit%281772694100.012%3A81%29%3A%20arch%3Dc000003e%20syscall%3Dexecve%20success%3Dyes%20exit%3D0%20items%3D1%20ppid%3D410%20pid%3D511%20auid%3D1001%20uid%3D1001%20euid%3D0%20tty%3Dpts2%20ses%3D7%20comm%3Dexample-reader%20exe%3D%22%2Fusr%2Fbin%2Fexample-reader%22%20AUID%3D%22alice%22"
+  },
+  "argv": {
+    "base64": "base64:bm9kZT1leGVjLmV4YW1wbGUubmV0IHR5cGU9RVhFQ1ZFIG1zZz1hdWRpdCgxNzcyNjk0MTAwLjAxMjo4MSk6IGFyZ2M9MyBhMD0iZXhhbXBsZS1yZWFkZXIiIGExPSItLXBhc3N3b3JkIiBhMj02NjY5Nzg3NDc1NzI2NTIwNkQ2MTcyNkI2NTcy",
+    "url": "node%3Dexec.example.net%20type%3DEXECVE%20msg%3Daudit%281772694100.012%3A81%29%3A%20argc%3D3%20a0%3D%22example-reader%22%20a1%3D%22--password%22%20a2%3D66697874757265206D61726B6572"
+  },
+  "cwd": {
+    "base64": "base64:bm9kZT1leGVjLmV4YW1wbGUubmV0IHR5cGU9Q1dEIG1zZz1hdWRpdCgxNzcyNjk0MTAwLjAxMjo4MSk6IGN3ZD0iL2hvbWUvYWxpY2Ui",
+    "url": "node%3Dexec.example.net%20type%3DCWD%20msg%3Daudit%281772694100.012%3A81%29%3A%20cwd%3D%22%2Fhome%2Falice%22"
+  },
+  "exe-path": {
+    "base64": "base64:bm9kZT1leGVjLmV4YW1wbGUubmV0IHR5cGU9UEFUSCBtc2c9YXVkaXQoMTc3MjY5NDEwMC4wMTI6ODEpOiBpdGVtPTAgbmFtZT0iL3Vzci9iaW4vZXhhbXBsZS1yZWFkZXIiIG5hbWV0eXBlPU5PUk1BTA==",
+    "url": "node%3Dexec.example.net%20type%3DPATH%20msg%3Daudit%281772694100.012%3A81%29%3A%20item%3D0%20name%3D%22%2Fusr%2Fbin%2Fexample-reader%22%20nametype%3DNORMAL"
+  },
+  "title": {
+    "base64": "base64:bm9kZT1leGVjLmV4YW1wbGUubmV0IHR5cGU9UFJPQ1RJVExFIG1zZz1hdWRpdCgxNzcyNjk0MTAwLjAxMjo4MSk6IHByb2N0aXRsZT02NTc4NjE2RDcwNkM2NTJENzI2NTYxNjQ2NTcyMDAyRDJENzE3NTY5NjU3NA==",
+    "url": "node%3Dexec.example.net%20type%3DPROCTITLE%20msg%3Daudit%281772694100.012%3A81%29%3A%20proctitle%3D6578616D706C652D726561646572002D2D7175696574"
+  },
+  "eoe": {
+    "base64": "base64:bm9kZT1leGVjLmV4YW1wbGUubmV0IHR5cGU9RU9FIG1zZz1hdWRpdCgxNzcyNjk0MTAwLjAxMjo4MSk6",
+    "url": "node%3Dexec.example.net%20type%3DEOE%20msg%3Daudit%281772694100.012%3A81%29%3A"
+  },
+  "network": {
+    "base64": "base64:bm9kZT1leGVjLmV4YW1wbGUubmV0IHR5cGU9U1lTQ0FMTCBtc2c9YXVkaXQoMTc3MjY5NDEwMS4xMjI6ODIpOiBhcmNoPWMwMDAwMDNlIHN5c2NhbGw9NDIgc3VjY2Vzcz1ubyBleGl0PS0xMTEgcHBpZD00MTAgcGlkPTUxMSBhdWlkPTEwMDEgdWlkPTEwMDEgZXVpZD0xMDAxIHNlcz03IGV4ZT0iL3Vzci9iaW4vZXhhbXBsZS1yZWFkZXIi",
+    "url": "node%3Dexec.example.net%20type%3DSYSCALL%20msg%3Daudit%281772694101.122%3A82%29%3A%20arch%3Dc000003e%20syscall%3D42%20success%3Dno%20exit%3D-111%20ppid%3D410%20pid%3D511%20auid%3D1001%20uid%3D1001%20euid%3D1001%20ses%3D7%20exe%3D%22%2Fusr%2Fbin%2Fexample-reader%22"
+  },
+  "sockaddr": {
+    "base64": "base64:bm9kZT1leGVjLmV4YW1wbGUubmV0IHR5cGU9U09DS0FERFIgbXNnPWF1ZGl0KDE3NzI2OTQxMDEuMTIyOjgyKTogc2FkZHI9MDIwMDAxQkJDNjMzNjQxOTAwMDAwMDAwMDAwMDAwMDA=",
+    "url": "node%3Dexec.example.net%20type%3DSOCKADDR%20msg%3Daudit%281772694101.122%3A82%29%3A%20saddr%3D020001BBC63364190000000000000000"
+  },
+  "write": {
+    "base64": "base64:bm9kZT1leGVjLmV4YW1wbGUubmV0IHR5cGU9U1lTQ0FMTCBtc2c9YXVkaXQoMTc3MjY5NDEwMi4yMzA6ODMpOiBhcmNoPWMwMDAwMDNlIHN5c2NhbGw9b3BlbmF0IHN1Y2Nlc3M9eWVzIGV4aXQ9NCBwcGlkPTQxMCBwaWQ9NTEyIGF1aWQ9MTAwMSB1aWQ9MTAwMSBldWlkPTEwMDEgc2VzPTcgZXhlPSIvdXNyL2Jpbi9leGFtcGxlLWVkaXRvciI=",
+    "url": "node%3Dexec.example.net%20type%3DSYSCALL%20msg%3Daudit%281772694102.230%3A83%29%3A%20arch%3Dc000003e%20syscall%3Dopenat%20success%3Dyes%20exit%3D4%20ppid%3D410%20pid%3D512%20auid%3D1001%20uid%3D1001%20euid%3D1001%20ses%3D7%20exe%3D%22%2Fusr%2Fbin%2Fexample-editor%22"
+  },
+  "cron-path": {
+    "base64": "base64:bm9kZT1leGVjLmV4YW1wbGUubmV0IHR5cGU9UEFUSCBtc2c9YXVkaXQoMTc3MjY5NDEwMi4yMzA6ODMpOiBpdGVtPTAgbmFtZT0iL2V0Yy9jcm9uLmQvZXhhbXBsZS10YXNrIiBuYW1ldHlwZT1DUkVBVEU=",
+    "url": "node%3Dexec.example.net%20type%3DPATH%20msg%3Daudit%281772694102.230%3A83%29%3A%20item%3D0%20name%3D%22%2Fetc%2Fcron.d%2Fexample-task%22%20nametype%3DCREATE"
+  },
+  "unit-path": {
+    "base64": "base64:bm9kZT1leGVjLmV4YW1wbGUubmV0IHR5cGU9UEFUSCBtc2c9YXVkaXQoMTc3MjY5NDEwMi4yMzA6ODMpOiBpdGVtPTEgbmFtZT0iL2V0Yy9zeXN0ZW1kL3N5c3RlbS9leGFtcGxlLnNlcnZpY2UiIG5hbWV0eXBlPUNSRUFURQ==",
+    "url": "node%3Dexec.example.net%20type%3DPATH%20msg%3Daudit%281772694102.230%3A83%29%3A%20item%3D1%20name%3D%22%2Fetc%2Fsystemd%2Fsystem%2Fexample.service%22%20nametype%3DCREATE"
+  },
+  "keys-path": {
+    "base64": "base64:bm9kZT1leGVjLmV4YW1wbGUubmV0IHR5cGU9UEFUSCBtc2c9YXVkaXQoMTc3MjY5NDEwMi4yMzA6ODMpOiBpdGVtPTIgbmFtZT0iL2hvbWUvYWxpY2UvLnNzaC9hdXRob3JpemVkX2tleXMiIG5hbWV0eXBlPUNSRUFURQ==",
+    "url": "node%3Dexec.example.net%20type%3DPATH%20msg%3Daudit%281772694102.230%3A83%29%3A%20item%3D2%20name%3D%22%2Fhome%2Falice%2F.ssh%2Fauthorized_keys%22%20nametype%3DCREATE"
+  },
+  "profile-path": {
+    "base64": "base64:bm9kZT1leGVjLmV4YW1wbGUubmV0IHR5cGU9UEFUSCBtc2c9YXVkaXQoMTc3MjY5NDEwMi4yMzA6ODMpOiBpdGVtPTMgbmFtZT0iL2hvbWUvYWxpY2UvLnByb2ZpbGUiIG5hbWV0eXBlPUNSRUFURQ==",
+    "url": "node%3Dexec.example.net%20type%3DPATH%20msg%3Daudit%281772694102.230%3A83%29%3A%20item%3D3%20name%3D%22%2Fhome%2Falice%2F.profile%22%20nametype%3DCREATE"
+  },
+  "setuid": {
+    "base64": "base64:bm9kZT1leGVjLmV4YW1wbGUubmV0IHR5cGU9U1lTQ0FMTCBtc2c9YXVkaXQoMTc3MjY5NDEwMy4zMDA6ODQpOiBhcmNoPWMwMDAwMDNlIHN5c2NhbGw9c2V0dWlkIHN1Y2Nlc3M9eWVzIGV4aXQ9MCBhMD0zZTkgcHBpZD00MTAgcGlkPTUxMyBhdWlkPTEwMDEgdWlkPTAgZXVpZD0wIHNlcz03IGV4ZT0iL3Vzci9iaW4vZXhhbXBsZS1oZWxwZXIi",
+    "url": "node%3Dexec.example.net%20type%3DSYSCALL%20msg%3Daudit%281772694103.300%3A84%29%3A%20arch%3Dc000003e%20syscall%3Dsetuid%20success%3Dyes%20exit%3D0%20a0%3D3e9%20ppid%3D410%20pid%3D513%20auid%3D1001%20uid%3D0%20euid%3D0%20ses%3D7%20exe%3D%22%2Fusr%2Fbin%2Fexample-helper%22"
+  },
+  "coalesced": {
+    "base64": "base64:eyJJRCI6IjE3NzI2OTQxMDAuMDEyOjgxIiwiU1lTQ0FMTCI6eyJwaWQiOjUxMSwicHBpZCI6NDEwLCJ1aWQiOjEwMDEsImV1aWQiOjAsIkFVSUQiOiJhbGljZSIsImV4ZSI6Ii91c3IvYmluL2V4YW1wbGUtcmVhZGVyIiwic3VjY2VzcyI6InllcyJ9LCJFWEVDVkUiOnsiQVJHViI6WyJleGFtcGxlLXJlYWRlciIsIi0tcXVpZXQiXX0sIkNXRCI6eyJjd2QiOiIvaG9tZS9hbGljZSJ9fQ==",
+    "url": "%7B%22ID%22%3A%221772694100.012%3A81%22%2C%22SYSCALL%22%3A%7B%22pid%22%3A511%2C%22ppid%22%3A410%2C%22uid%22%3A1001%2C%22euid%22%3A0%2C%22AUID%22%3A%22alice%22%2C%22exe%22%3A%22%2Fusr%2Fbin%2Fexample-reader%22%2C%22success%22%3A%22yes%22%7D%2C%22EXECVE%22%3A%7B%22ARGV%22%3A%5B%22example-reader%22%2C%22--quiet%22%5D%7D%2C%22CWD%22%3A%7B%22cwd%22%3A%22%2Fhome%2Falice%22%7D%7D"
+  },
+  "sshd": {
+    "base64": "base64:PDg1PjEgMjAyNi0wMy0wNVQwNzowMjowMFogZXhlYy5leGFtcGxlLm5ldCBzc2hkIDQxMCAtIC0gQWNjZXB0ZWQgcHVibGlja2V5IGZvciBhbGljZSBmcm9tIDIwMy4wLjExMy4xNyBwb3J0IDUxMDA3IHNzaDI=",
+    "url": "%3C85%3E1%202026-03-05T07%3A02%3A00Z%20exec.example.net%20sshd%20410%20-%20-%20Accepted%20publickey%20for%20alice%20from%20203.0.113.17%20port%2051007%20ssh2"
+  },
+  "sudo": {
+    "base64": "base64:PDg1PjEgMjAyNi0wMy0wNVQwNzowMjowMlogZXhlYy5leGFtcGxlLm5ldCBzdWRvIDQxMiAtIC0gYWxpY2UgOiBUVFk9cHRzLzIgOyBQV0Q9L2hvbWUvYWxpY2UgOyBVU0VSPXJvb3QgOyBUU0lEPTBBIDsgQ09NTUFORD0vdXNyL2Jpbi9pZA==",
+    "url": "%3C85%3E1%202026-03-05T07%3A02%3A02Z%20exec.example.net%20sudo%20412%20-%20-%20alice%20%3A%20TTY%3Dpts%2F2%20%3B%20PWD%3D%2Fhome%2Falice%20%3B%20USER%3Droot%20%3B%20TSID%3D0A%20%3B%20COMMAND%3D%2Fusr%2Fbin%2Fid"
+  },
+  "su": {
+    "base64": "base64:PDg1PjEgMjAyNi0wMy0wNVQwNzowMjowM1ogZXhlYy5leGFtcGxlLm5ldCBzdSA0MTMgLSAtIHBhbV91bml4KHN1OnNlc3Npb24pOiBzZXNzaW9uIG9wZW5lZCBmb3IgdXNlciByb290KHVpZD0wKSBieSBhbGljZSh1aWQ9MTAwMSk=",
+    "url": "%3C85%3E1%202026-03-05T07%3A02%3A03Z%20exec.example.net%20su%20413%20-%20-%20pam_unix%28su%3Asession%29%3A%20session%20opened%20for%20user%20root%28uid%3D0%29%20by%20alice%28uid%3D1001%29"
+  },
+  "cron": {
+    "base64": "base64:PDg1PjEgMjAyNi0wMy0wNVQwNzowMjowNFogZXhlYy5leGFtcGxlLm5ldCBDUk9OIDQxNCAtIC0gKGFsaWNlKSBDTUQgKC91c3IvYmluL2V4YW1wbGUtam9iIC0tZGFpbHkp",
+    "url": "%3C85%3E1%202026-03-05T07%3A02%3A04Z%20exec.example.net%20CRON%20414%20-%20-%20%28alice%29%20CMD%20%28%2Fusr%2Fbin%2Fexample-job%20--daily%29"
+  },
+  "history": {
+    "base64": "base64:IzE3NzI2OTQxMjUKL3Vzci9iaW4vZXhhbXBsZS1qb2IgLS1kYWlseQ==",
+    "url": "%231772694125%0A%2Fusr%2Fbin%2Fexample-job%20--daily"
+  }
+}

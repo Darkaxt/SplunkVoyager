@@ -1,0 +1,23 @@
+{
+  "syscall": "node=exec.example.net type=SYSCALL msg=audit(1772694100.012:81): arch=c000003e syscall=execve success=yes exit=0 items=1 ppid=410 pid=511 auid=1001 uid=1001 euid=0 tty=pts2 ses=7 comm=example-reader exe=\"/usr/bin/example-reader\" AUID=\"alice\"",
+  "argv": "node=exec.example.net type=EXECVE msg=audit(1772694100.012:81): argc=3 a0=\"example-reader\" a1=\"--password\" a2=66697874757265206D61726B6572",
+  "cwd": "node=exec.example.net type=CWD msg=audit(1772694100.012:81): cwd=\"/home/alice\"",
+  "exe-path": "node=exec.example.net type=PATH msg=audit(1772694100.012:81): item=0 name=\"/usr/bin/example-reader\" nametype=NORMAL",
+  "title": "node=exec.example.net type=PROCTITLE msg=audit(1772694100.012:81): proctitle=6578616D706C652D726561646572002D2D7175696574",
+  "eoe": "node=exec.example.net type=EOE msg=audit(1772694100.012:81):",
+  "network": "node=exec.example.net type=SYSCALL msg=audit(1772694101.122:82): arch=c000003e syscall=42 success=no exit=-111 ppid=410 pid=511 auid=1001 uid=1001 euid=1001 ses=7 exe=\"/usr/bin/example-reader\"",
+  "sockaddr": "node=exec.example.net type=SOCKADDR msg=audit(1772694101.122:82): saddr=020001BBC63364190000000000000000",
+  "write": "node=exec.example.net type=SYSCALL msg=audit(1772694102.230:83): arch=c000003e syscall=openat success=yes exit=4 ppid=410 pid=512 auid=1001 uid=1001 euid=1001 ses=7 exe=\"/usr/bin/example-editor\"",
+  "cron-path": "node=exec.example.net type=PATH msg=audit(1772694102.230:83): item=0 name=\"/etc/cron.d/example-task\" nametype=CREATE",
+  "unit-path": "node=exec.example.net type=PATH msg=audit(1772694102.230:83): item=1 name=\"/etc/systemd/system/example.service\" nametype=CREATE",
+  "keys-path": "node=exec.example.net type=PATH msg=audit(1772694102.230:83): item=2 name=\"/home/alice/.ssh/authorized_keys\" nametype=CREATE",
+  "profile-path": "node=exec.example.net type=PATH msg=audit(1772694102.230:83): item=3 name=\"/home/alice/.profile\" nametype=CREATE",
+  "setuid": "node=exec.example.net type=SYSCALL msg=audit(1772694103.300:84): arch=c000003e syscall=setuid success=yes exit=0 a0=3e9 ppid=410 pid=513 auid=1001 uid=0 euid=0 ses=7 exe=\"/usr/bin/example-helper\"",
+  "coalesced": "{\"ID\":\"1772694100.012:81\",\"SYSCALL\":{\"pid\":511,\"ppid\":410,\"uid\":1001,\"euid\":0,\"AUID\":\"alice\",\"exe\":\"/usr/bin/example-reader\",\"success\":\"yes\"},\"EXECVE\":{\"ARGV\":[\"example-reader\",\"--quiet\"]},\"CWD\":{\"cwd\":\"/home/alice\"}}",
+  "sshd": "<85>1 2026-03-05T07:02:00Z exec.example.net sshd 410 - - Accepted publickey for alice from 203.0.113.17 port 51007 ssh2",
+  "sudo": "<85>1 2026-03-05T07:02:02Z exec.example.net sudo 412 - - alice : TTY=pts/2 ; PWD=/home/alice ; USER=root ; TSID=0A ; COMMAND=/usr/bin/id",
+  "su": "<85>1 2026-03-05T07:02:03Z exec.example.net su 413 - - pam_unix(su:session): session opened for user root(uid=0) by alice(uid=1001)",
+  "cron": "<85>1 2026-03-05T07:02:04Z exec.example.net CRON 414 - - (alice) CMD (/usr/bin/example-job --daily)",
+  "history": "#1772694125\n/usr/bin/example-job --daily",
+  "malformed": "base64:!@#"
+}
