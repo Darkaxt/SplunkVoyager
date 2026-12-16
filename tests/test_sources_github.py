@@ -13,7 +13,6 @@ sys.path.insert(0, str(ROOT / "tests"))
 
 import mock_github  # noqa: E402
 from mock_github import TOKEN  # noqa: E402
-from test_graph_legacy import release1_case  # noqa: E402
 from voyager import secret_store  # noqa: E402
 from voyager.sources import github, structure_job  # noqa: E402
 from voyager.sources.store import open_sources  # noqa: E402
@@ -271,6 +270,24 @@ class PostTest(unittest.TestCase):
         self.assertIn("newer shape", issue["comments"][-1])
 
 
+def _saved_pulls(inv):
+    """The raw-pull part of the former legacy fixture: three sources, one wrapped by the exporter."""
+    pulls = (
+        ("net", "fw:traffic", "fw-01", ["action=allowed src=198.51.100.23 dst=192.0.2.5 dport=443"] * 2),
+        ("web", "access_combined", "web-01", ['198.51.100.23 - - "GET /status HTTP/1.1" 200 17']),
+        ("os", "linux_secure", "ws-01", ["session opened for user corp-reader by (uid=0)"]),
+    )
+    for i, (idx, st, host, raws) in enumerate(pulls, 1):
+        folder = inv / "entities" / "seeds" / "01" / "raw" / f"pull-{i}"
+        folder.mkdir(parents=True)
+        (folder / "node.json").write_text(json.dumps({"index": idx, "sourcetype": st}), encoding="utf-8")
+        rows = [{"_time": f"2026-10-21T0{i}:0{j}:00.000+00:00", "_raw": raw, "host": host,
+                 "index": idx, "sourcetype": st} for j, raw in enumerate(raws)]
+        if idx == "os":
+            rows = [{"result": row} for row in rows]
+        (folder / "part-0001.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+
+
 class JobPostTest(unittest.TestCase):
     """The structure job posts after writing the outbox only when asked to; a failed post leaves it done."""
 
@@ -290,7 +307,7 @@ class JobPostTest(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.data = Path(self.tmp.name)
         self.inv = self.data / "investigations" / "case-one"
-        release1_case(self.inv)
+        _saved_pulls(self.inv)
         secret_store.set_secret(self.data, "github_token", TOKEN)
         self.post = ["--post", "--repo", "owner/shapes", "--github-api", self.base, "--pause-s", "0"]
 
