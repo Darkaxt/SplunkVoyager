@@ -695,6 +695,10 @@ def _is_stream_run(nd: Path) -> bool:
 
 def _legacy_net_bytes(nd: Path) -> int:
     total = 0
+    from voyager import network_stream
+    if network_stream.export_manifest(nd) is not None:      # an export-era run: converted, then its export goes
+        total += _dir_size(nd / "export") + _dir_size(nd / network_stream.CONVERT_DIR)
+        total += sum(_dir_size(p) for p in nd.glob(".slices-*"))
     stream = _is_stream_run(nd)
     for fn in _LEGACY_NET_FILES:
         p = nd / fn
@@ -1047,7 +1051,7 @@ def _walk_facts(inv: Path) -> dict:
 # finds nothing it may remove, it keeps that verdict with the run, keyed by the run's files and the rules' version, so
 # the status stops offering the run until a file in it changes. The status itself never proves anything.
 VERDICT_FILE = ".storage_verdict.json"
-VERDICT_VERSION = 1
+VERDICT_VERSION = 2               # 2: export-era runs are converted (their export counts)
 
 
 def _run_fingerprint(nd: Path) -> str:
@@ -1153,6 +1157,7 @@ def _inspect_investigation_now(inv: Path, verify: bool = True) -> dict:
     network_bytes = facts["network"]
 
     # 1. Inspect network runs for legacy bulk files that are verifiably covered (or convertible).
+    from voyager import network_stream
     legacy_net = []
     not_covered = []
     reclaim_net = 0
@@ -1162,6 +1167,10 @@ def _inspect_investigation_now(inv: Path, verify: bool = True) -> dict:
             if lb <= 0:
                 continue
             has_analysis = (d / "analysis.json").is_file() or (d / "analysis.json.gz").is_file()
+            if network_stream.export_manifest(d) is not None and not _kept_no_op(d):
+                legacy_net.append({"run": d.name, "bytes": lb, "ready": False, "checked": False, "needs_convert": True})
+                reclaim_net += lb
+                continue
             verdict = network_run_verdict(d, compute=verify)
             if verdict is False and (not has_analysis or _kept_no_op(d)):
                 not_covered.append(d.name)
@@ -1273,7 +1282,7 @@ def _inspect_investigation_now(inv: Path, verify: bool = True) -> dict:
     }
 
 
-def compact_network_run(nd: Path, log=None) -> dict:
+def compact_network_run(nd: Path, log=None, stop=None) -> dict:
     """Convert (if needed) and strip obsolete bulk intermediates from one completed network run.
     NEVER deletes raw files unless derived artifacts exist, are non-empty, and verifiably cover them."""
     log = log or (lambda _m: None)
@@ -1297,17 +1306,30 @@ def compact_network_run(nd: Path, log=None) -> dict:
                     "reclaimed_bytes": 0, "aborted": True, "failed": True, "recovery_pending": True,
                     "skipped": rec_reason,
                 }
-        return _compact_network_run_locked(nd, log=log)
+        return _compact_network_run_locked(nd, log=log, stop=stop)
     finally:
         lock.release()
 
 
-def _compact_network_run_locked(nd: Path, log=None) -> dict:
+def _compact_network_run_locked(nd: Path, log=None, stop=None) -> dict:
     log = log or (lambda _m: None)
     nd = Path(nd)
     before = _dir_size(nd)
     converted = False
     removed = []
+
+    from voyager import network_stream
+    if network_stream.export_manifest(nd) is not None:
+        cv = network_stream.convert_export(nd, stop=stop, log=log)
+        if cv["failed"] or cv["aborted"]:
+            if cv["failed"]:
+                _record_verdict(nd, False, attempted=True)     # tried again once the run's files change
+            after = _dir_size(nd)
+            return {"converted": False, "removed_files": [], "bytes_before": before, "bytes_after": after,
+                    "reclaimed_bytes": max(0, before - after), "aborted": cv["aborted"], "failed": cv["failed"],
+                    "reason": cv["reason"], "skipped": cv["reason"]}
+        converted = True
+        removed += cv["removed"]
 
     src = nd / "analysis.json" if (nd / "analysis.json").is_file() else (
         nd / "analysis.json.gz" if (nd / "analysis.json.gz").is_file() else None
@@ -1352,7 +1374,7 @@ def _compact_network_run_locked(nd: Path, log=None) -> dict:
         after = _dir_size(nd)
         return {
             "converted": converted,
-            "removed_files": [],
+            "removed_files": removed,
             "bytes_before": before,
             "bytes_after": after,
             "reclaimed_bytes": max(0, before - after),
@@ -2739,7 +2761,8 @@ def _compact_investigation(inv_dir, *, busy_runs=None, pre_swap_check=None, swap
                     if _kept_no_op(d):       # unchanged since a compaction found nothing it may remove there
                         net_results.append({"run": d.name, "kept": True, "reclaimed_bytes": 0})
                         continue
-                    net_results.append({"run": d.name, **compact_network_run(d, log=log)})
+                    net_results.append({"run": d.name, **compact_network_run(
+                        d, log=log, stop=None if pre_swap_check is None else (lambda: not pre_swap_check()))})
 
         if (stop := yielded()) is not None:
             return stop
@@ -2752,16 +2775,19 @@ def _compact_investigation(inv_dir, *, busy_runs=None, pre_swap_check=None, swap
         )
 
         after = _dir_size(inv)
+        net_bad = [r for r in net_results if r.get("failed") or r.get("aborted")]
+        reasons = [str(mapper_res["reason"])] if mapper_res.get("reason") else []
+        reasons += [f"network run {r['run']}: {r.get('reason') or 'not completed'}" for r in net_bad]
         return {
             "slug": inv.name,
             "bytes_before": before,
             "bytes_after": after,
             "reclaimed_bytes": max(0, before - after),
-            "failed": bool(mapper_res.get("failed")),
-            "aborted": bool(mapper_res.get("aborted")),
+            "failed": bool(mapper_res.get("failed")) or any(r.get("failed") for r in net_bad),
+            "aborted": bool(mapper_res.get("aborted")) or any(r.get("aborted") for r in net_bad),
             "busy": bool(mapper_res.get("busy")),
             "recovery_pending": bool(mapper_res.get("recovery_pending")),
-            "reason": str(mapper_res.get("reason") or ""),
+            "reason": "; ".join(reasons),
             "network": net_results,
             "legacy_parts": parts_res,
             "mapper": mapper_res,

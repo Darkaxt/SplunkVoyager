@@ -194,6 +194,41 @@ class StreamTest(unittest.TestCase):
         self.assertTrue((nd / "attack.db").is_file() and (nd / "findings" / "summary.json").is_file())
 
 
+    def test_old_export_run_converted_by_compaction(self):
+        """shapes #1: an export-era run keeps only what matters (stream.db) once its every window is proven read;
+        its findings stay the same and it can still be extended."""
+        from voyager import storage_compact as sc
+        bd = Path(self.tmp.name, "network", "old")
+        self.batch(bd)
+        before, pairs = findings_store.read_all(bd), self.pairs(bd)
+        res = sc.compact_network_run(bd, log=lambda m: None)
+        names = {p.name for p in bd.iterdir()}
+        self.assertFalse({"export", "requests.jsonl.gz", "requests.jsonl", ".convert"} & names, names)
+        self.assertTrue((bd / "stream.db").is_file() and (bd / "pull" / "manifest.json").is_file())
+        after = findings_store.read_all(bd)
+        for k in ("sources", "callbacks", "targets", "categories", "credentials"):
+            self.assertEqual(after.get(k), before.get(k), k)
+        self.assertEqual(self.pairs(bd), pairs)
+        self.assertTrue(res["removed_files"])
+        self.assertEqual(sc._legacy_net_bytes(bd), 0)
+
+    def test_old_export_run_kept_when_a_window_does_not_add_up(self):
+        from voyager import exportfiles, storage_compact as sc
+        bd = Path(self.tmp.name, "network", "old")
+        self.batch(bd)
+        part = Path(exportfiles.parts(bd / "export", "jsonl")[-1].key)
+        lines = part.read_text(encoding="utf-8").splitlines(keepends=True)
+        part.write_text("".join(lines[:-1]), encoding="utf-8")         # one row of a window lost
+        self.assertGreater(sc._legacy_net_bytes(bd), 0)                 # offered for compaction
+        res = sc.compact_network_run(bd, log=lambda m: None)
+        self.assertTrue(res.get("failed"))
+        self.assertTrue((bd / "export" / "manifest.json").is_file() and part.is_file())
+        self.assertFalse((bd / "stream.db").exists())
+        stopped = sc.compact_network_run(bd, log=lambda m: None, stop=lambda: True)
+        self.assertTrue(stopped.get("aborted"))
+        self.assertTrue(part.is_file())
+
+
 class WorkbenchTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
