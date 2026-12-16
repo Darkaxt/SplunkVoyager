@@ -33,6 +33,15 @@ def read(path):
     return json.loads(Path(path).read_text(encoding="utf-8"))
 
 
+def optional(path):
+    """Best-effort atomic snapshot for polling; unlike read(), don't wait for an absent file."""
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
 def write(path, data):
     common.write_json_atomic(path, data)
 
@@ -112,6 +121,24 @@ def job_process(pid, jid=None):
     except Exception:          # gone, or not ours to inspect
         return False
     return "jobrun" in cmd and (not jid or jid in cmd)     # python -m voyager.jobrun, or a Release 4 runner
+
+
+QUEUED_GRACE_S = 120
+
+
+def active(job, jid):
+    status = job.get("status")
+    if status in ("running", "waiting"):
+        return job_process(job.get("pid"), jid)
+    if status != "queued":
+        return False
+    if job.get("runner"):
+        return job_process(job["runner"], jid)
+    try:
+        age = (datetime.now() - datetime.fromisoformat(job.get("queued_at") or job.get("created"))).total_seconds()
+    except (TypeError, ValueError):
+        age = 0
+    return age <= QUEUED_GRACE_S
 
 
 def pid_alive(pid):
@@ -222,8 +249,10 @@ class Job:
 
     def run(self):
         from voyager import keep_awake
-        common.check_version(read(self.path), "This job")
-        self._wait_for_compaction()             # still queued: the compactor sees this job and yields
+        job = read(self.path)
+        common.check_version(job, "This job")
+        if job.get("kind") != "compact":
+            self._wait_for_compaction()         # still queued: the compactor sees this job and yields
         d = self.update(status="running", pid=os.getpid(), started=now(), ended=None, rc=None, error=None)
         for sig in (signal.SIGTERM, getattr(signal, "SIGBREAK", None)):
             if sig:
@@ -272,6 +301,10 @@ class Job:
                         self.say(f"Step '{st['name']}' reloading on updated code (#{reloads}).")
                         continue
                     break
+                if d.get("kind") == "compact" and optional(self.dir / "outcome.json").get("status") == "stopped":
+                    self.say("Stopped at a safe point.")
+                    self.update(status="stopped", rc=0, ended=now(), pid=None)
+                    return 0
                 if rc != 0:
                     self.say(f"Step '{st['name']}' failed (exit {rc}).")
                     self.update(status="failed", rc=rc, ended=now(), pid=None,

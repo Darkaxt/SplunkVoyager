@@ -43,14 +43,14 @@ class CompactionFirst(unittest.TestCase):
         info = {"needs_compaction": True, "total_bytes": 100, "reclaimable_bytes_est": 50}
         with mock.patch.object(self.wb, "INV_ROOT", self.root), \
                 mock.patch.object(sc, "inspect_investigation", return_value=info), \
-                mock.patch.object(sc, "compact_investigation", side_effect=compact) as comp:
+                mock.patch.object(self.wb, "_compact_job", side_effect=compact) as comp:
             self.wb.compact_idle_tick()
         return [Path(c.args[0]).name for c in comp.call_args_list]
 
     def test_a_job_on_another_investigation_does_not_hold_back_compaction(self):
         _inv(self.root, "a-legacy")
         _inv(self.root, "b-working", job_status="queued")
-        done = self._tick(lambda p, **kw: {"failed": False, "reclaimed_bytes": 1})
+        done = self._tick(lambda p, *_: {"failed": False, "reclaimed_bytes": 1})
         self.assertEqual(done, ["a-legacy"])        # b has a job: left alone; a is compacted anyway
 
     def test_an_update_that_starts_waiting_during_inspection_still_lets_one_compaction_run(self):
@@ -63,8 +63,8 @@ class CompactionFirst(unittest.TestCase):
             return info
         with mock.patch.object(self.wb, "INV_ROOT", self.root), \
                 mock.patch.object(sc, "inspect_investigation", side_effect=inspect), \
-                mock.patch.object(sc, "compact_investigation",
-                                  side_effect=lambda p, **kw: {"failed": False, "reclaimed_bytes": 1}) as comp:
+                mock.patch.object(self.wb, "_compact_job",
+                                  side_effect=lambda p, *_: {"failed": False, "reclaimed_bytes": 1}) as comp:
             self.wb.compact_idle_tick()
         self.assertEqual(comp.call_count, 1)
 
@@ -77,18 +77,18 @@ class CompactionFirst(unittest.TestCase):
             updater.holding.set()
             return info
 
-        def compact(p, **kw):
+        def compact(p, *_):
             if Path(p).name == "a-one":
                 return {"failed": True, "aborted": True, "busy": True}      # its job came under the case lock
             return {"failed": False, "reclaimed_bytes": 1}
-        with mock.patch.object(self.wb, "INV_ROOT", self.root),                 mock.patch.object(sc, "inspect_investigation", side_effect=inspect),                 mock.patch.object(sc, "compact_investigation", side_effect=compact) as comp:
+        with mock.patch.object(self.wb, "INV_ROOT", self.root),                 mock.patch.object(sc, "inspect_investigation", side_effect=inspect),                 mock.patch.object(self.wb, "_compact_job", side_effect=compact) as comp:
             self.wb.compact_idle_tick()
         self.assertEqual([Path(c.args[0]).name for c in comp.call_args_list], ["a-one", "b-two"])
 
     def test_no_new_pass_starts_while_an_update_waits(self):
         _inv(self.root, "a-one")
         updater.holding.set()
-        self.assertEqual(self._tick(lambda p, **kw: {"failed": False, "reclaimed_bytes": 1}), [])
+        self.assertEqual(self._tick(lambda p, *_: {"failed": False, "reclaimed_bytes": 1}), [])
 
     def test_a_job_queued_while_the_lock_is_taken_stops_compaction_before_any_change(self):
         p = _inv(self.root, "a-legacy")
@@ -107,7 +107,7 @@ class CompactionFirst(unittest.TestCase):
         _inv(self.root, "a-one")
         _inv(self.root, "b-two")
 
-        def compact(p, **kw):
+        def compact(p, *_):
             updater.holding.set()                   # an update starts waiting during the first one
             return {"failed": False, "reclaimed_bytes": 1}
         self.assertEqual(len(self._tick(compact)), 1)
@@ -116,8 +116,12 @@ class CompactionFirst(unittest.TestCase):
         """A tick through the real compact_investigation (which writes the outcome record); only the work inside
         is replaced. Nothing is kept in memory between ticks, as after a restart."""
         info = {"needs_compaction": True, "total_bytes": 100, "reclaimable_bytes_est": 50}
+        def compact(p, *_):
+            return sc.compact_investigation(p, by="automatic")
+
         with mock.patch.object(self.wb, "INV_ROOT", self.root), \
                 mock.patch.object(sc, "inspect_investigation", return_value=info), \
+                mock.patch.object(self.wb, "_compact_job", side_effect=compact), \
                 mock.patch.object(sc, "_compact_investigation", side_effect=inner) as comp:
             self.wb.compact_idle_tick()
         return comp.call_count
@@ -141,23 +145,18 @@ class CompactionFirst(unittest.TestCase):
         self.assertEqual(self._real_tick(lambda inv, **kw: dict(low)), 1)      # free space is not the case's own
 
     def test_a_job_queued_on_the_case_stops_its_compaction_and_waits_for_it(self):
-        import jobrun
-        p = _inv(self.root, "a-shared", job_status="queued")
+        from voyager import jobrun
+        p = _inv(self.root, "a-shared")
+        jid = self.wb._new_job(p, "compact", "Compact", [], meta={"compact": True})
+        check = sc.JobCheck(p / "jobs" / jid)
+        self.assertTrue(check())                           # the compactor does not count itself
         jd = p / "jobs" / "job-1"
-        checks, busy = [], [False]
-
-        def inner(inv, **kw):
-            busy[0] = True                          # the job is queued mid-pass
-            checks.append(kw["pre_swap_check"]())   # the compactor's safe-point check sees it and stops
-            return {"failed": True, "aborted": True, "reason": "returning space aborted or deferred"}
-        info = {"needs_compaction": True, "total_bytes": 100, "reclaimable_bytes_est": 50}
-        with mock.patch.object(self.wb, "INV_ROOT", self.root), \
-                mock.patch.object(sc, "inspect_investigation", return_value=info), \
-                mock.patch.object(self.wb, "_inv_busy", lambda d: busy[0]), \
-                mock.patch.object(sc, "_compact_investigation", side_effect=inner):
-            self.wb.compact_idle_tick()
-        self.assertEqual(checks, [False])
-        self.assertTrue(sc.last_compaction(p)["retry"])      # interrupted: tried again once the job is done
+        jd.mkdir()
+        jobrun.write(jd / "job.json", {"status": "queued", "runner": 123})
+        with mock.patch.object(jobrun, "job_process", return_value=True) as alive:
+            self.assertFalse(check())                      # the new writer at the next safe point
+            alive.assert_called_once_with(123, "job-1")
+        self.assertTrue(check.competing)
         # the job itself starts only once the case's compaction lock is free, and stays queued until then
         lock = sc._InvCompactLock(sc._lock_path_for(p))
         held = threading.Event()

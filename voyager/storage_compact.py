@@ -58,6 +58,9 @@ import uuid
 import zlib
 from pathlib import Path
 
+from voyager import jobrun, progress
+from voyager.voyager_settings import env
+
 COMPACT_VERSION = 2
 _INV_LOCKS_GUARD = threading.Lock()
 _INV_HELD_BY_THREAD: dict[str, int] = {}
@@ -346,7 +349,7 @@ def compact_auth_event(e: dict) -> bool:
     return True
 
 
-def _dir_size(path: Path) -> int:
+def _dir_size(path: Path, *, skip_jobs=False) -> int:
     if not path.exists():
         return 0
     if path.is_file():
@@ -355,7 +358,9 @@ def _dir_size(path: Path) -> int:
         except OSError:
             return 0
     total = 0
-    for root, _dirs, files in os.walk(path):
+    for root, dirs, files in os.walk(path):
+        if skip_jobs and Path(root) == path and "jobs" in dirs:
+            dirs.remove("jobs")
         for fn in files:
             try:
                 total += os.path.getsize(os.path.join(root, fn))
@@ -992,7 +997,7 @@ def _stat_entries(d: Path, root: Path, h, skip=None) -> list:
     return subs
 
 
-def _generation(inv: Path, skip=None) -> str:
+def _generation(inv: Path, skip=None, *, skip_compact_jobs=False) -> str:
     """What the status depends on, from a handful of stats rather than a walk of every pulled file: the
     investigation's own files, the entity database and its write-ahead log, each network run's files, and every job's
     record. Pulled folders deep in the tree are written only by jobs (a pull, a backfill) or a compaction, and each
@@ -1003,7 +1008,8 @@ def _generation(inv: Path, skip=None) -> str:
     _stat_entries(inv / "entities", inv, h, skip)
     for run in _stat_entries(inv / "network", inv, h, skip):
         _stat_entries(run, inv, h, skip)
-    for jd in _stat_entries(inv / "jobs", inv, h):
+    job_skip = (lambda name: name.startswith("compact-")) if skip_compact_jobs else None
+    for jd in _stat_entries(inv / "jobs", inv, h, job_skip):
         jf = jd / "job.json"
         try:
             st = jf.stat()
@@ -1017,8 +1023,8 @@ def identity(inv) -> str:
     """The investigation's files as compaction sees them, leaving out what a compaction attempt or a read-only look
     writes by itself (its outcome record, its lock, SQLite's shared-memory index): equal before and after a failed
     attempt that changed nothing, different once a job or a person changed something."""
-    own = {LAST_FILE, LAST_FILE + ".tmp", "compact.lock"}
-    return _generation(Path(inv), skip=lambda n: n in own or n.endswith("-shm"))
+    own = {LAST_FILE, LAST_FILE + ".tmp", "compact.lock", ".job-admission.lock"}
+    return _generation(Path(inv), skip=lambda n: n in own or n.endswith("-shm"), skip_compact_jobs=True)
 
 
 def _is_legacy_part(rel: tuple, name: str) -> bool:
@@ -1937,13 +1943,15 @@ def _verify_protected_proof(con: sqlite3.Connection, tables: set[str], proof: di
     return True, ""
 
 
-def _report_parity_digest(ed: Path, errors: list | None = None, memo: dict | None = None) -> tuple[str, list] | None:
+def _report_parity_digest(ed: Path, errors: list | None = None, memo: dict | None = None,
+                          *, phase: str = "") -> tuple[str, list] | None:
     """Compute a deterministic digest of the incident report markdown and Credentials found rows
     so backup deletion verifies end-to-end report + credential parity (returns None if uncertain,
     appending the error's type name to `errors`). `memo`: see incident.prepare; pruning never writes what it holds."""
     try:
         from voyager.analyzers import incident
-        res, model, _, _ = incident.prepare(ed, memo=memo)
+        plog = incident._ProgressLog(stage_prefix=f"{phase}: ") if phase else None
+        res, model, _, _ = incident.prepare(ed, log=plog, memo=memo)
         md = incident.markdown("Parity check", res, model)
         md_sha = hashlib.sha256(md.encode("utf-8")).hexdigest()
         creds_sig = [
@@ -2069,7 +2077,7 @@ class _Undo:
 
 
 def _remove_undo(ed: Path) -> None:
-    for name in (UNDO_NAME, UNDO_NAME + "-journal", UNDO_REASON):
+    for name in (UNDO_NAME, UNDO_NAME + "-journal", UNDO_REASON, UNDO_JOB):
         (Path(ed) / name).unlink(missing_ok=True)
 
 
@@ -2193,6 +2201,78 @@ def _copy_back(src: sqlite3.Connection, dst: sqlite3.Connection) -> int:
     return max(peak[0], _fsize(jp))
 
 
+UNDO_JOB = "mapper.undo.job.json"
+
+
+class JobCheck:
+    """Cooperative stop requests are only read at compaction's safe points."""
+
+    def __init__(self, jd: Path):
+        self.jd = jd
+        self.reason = ""
+        self.competing = False
+
+    def __call__(self):
+        if self.reason:
+            return False
+        self.reason = jobrun.optional(self.jd / "yield.json").get("reason", "")
+        if not self.reason:
+            for other in self.jd.parent.iterdir():
+                if other == self.jd or not other.is_dir():
+                    continue
+                job = jobrun.optional(other / "job.json")
+                if jobrun.active(job, other.name):
+                    self.competing = True
+                    self.reason = f"another job is waiting or working on this investigation ({job.get('title') or other.name})"
+                    break
+        if self.reason:
+            progress.stage("stopping at a safe point")
+        return not self.reason
+
+
+def _stop_reason(check, rounds):
+    why = getattr(check, "reason", "") or "another job needs this investigation"
+    return f"stopped at a safe point after {rounds} round(s): {why}; what was done so far is kept"
+
+
+def interrupted_undo(inv: Path, current: Path | None = None):
+    """Only a job-owned in-flight undo (not an owner-held copy) is eligible."""
+    ed = inv / "entities"
+    if not (ed / UNDO_NAME).is_file() or (ed / UNDO_REASON).exists() or (ed / "mapper.backup.db").exists():
+        return None
+    owner = jobrun.optional(ed / UNDO_JOB).get("job")
+    if not owner or Path(owner).name != owner:
+        return None
+    jd = inv / "jobs" / owner
+    job = jobrun.optional(jd / "job.json")
+    if job.get("kind") != "compact":
+        return None
+    if jd == current or (job.get("status") in ("running", "waiting", "failed")
+                         and not jobrun.active(job, owner) and not (jd / "outcome.json").exists()):
+        return jd
+    return None
+
+
+def _recover_interrupted_undo(ed, jd, log):
+    progress.stage("recovering interrupted round")
+    try:
+        con = sqlite3.connect((ed / "mapper.db").resolve().as_uri() + "?mode=rw", uri=True,
+                              isolation_level=None, timeout=BUSY_TIMEOUT_S)
+        try:
+            outcome = _apply_undo(con, ed / UNDO_NAME)
+        finally:
+            con.close()
+    except (sqlite3.Error, OSError, _UndoConflict) as e:
+        reason = f"Interrupted round could not be recovered ({e}); the undo file was kept"
+        (ed / UNDO_REASON).write_text(reason + "\n", encoding="utf-8")
+        log(reason)
+        return False
+    _remove_undo(ed)
+    jobrun.write(jd / "recovered.json", {"outcome": outcome})
+    log(f"Interrupted compaction round recovered ({outcome})")
+    return True
+
+
 def _return_space(db_path: Path, budget: int, *, pre_swap_check=None, swap_lock=None, log=None) -> dict:
     """Give the pages pruning freed back to the disk without ever needing room for a copy of the whole store:
     - incremental stores: PRAGMA incremental_vacuum in chunks of at most `budget`, checkpointed in between;
@@ -2209,6 +2289,9 @@ def _return_space(db_path: Path, budget: int, *, pre_swap_check=None, swap_lock=
         av = int(con.execute("PRAGMA auto_vacuum").fetchone()[0] or 0)
         free_pages = int(con.execute("PRAGMA freelist_count").fetchone()[0] or 0)
         pages = int(con.execute("PRAGMA page_count").fetchone()[0] or 0)
+        if pre_swap_check is not None and not pre_swap_check():
+            out.update(aborted=True, reusable_bytes=free_pages * page)
+            return out
         if not free_pages:
             return out
         if av == 2:
@@ -2218,6 +2301,9 @@ def _return_space(db_path: Path, budget: int, *, pre_swap_check=None, swap_lock=
             while True:
                 n = int(con.execute("PRAGMA freelist_count").fetchone()[0] or 0)
                 if not n:
+                    break
+                if pre_swap_check is not None and not pre_swap_check():
+                    out["aborted"] = True
                     break
                 # executescript runs the pragma to completion; execute() would step it once, freeing one page
                 con.executescript(f"PRAGMA incremental_vacuum({int(min(n, chunk))});")
@@ -2389,7 +2475,10 @@ def _compact_mapper_db_locked(ed: Path, db_path: Path, *, pre_swap_check=None, s
             con.execute(f"PRAGMA busy_timeout={BUSY_TIMEOUT_S * 1000}")
             con.execute(f"PRAGMA cache_size=-{CACHE_BYTES // 1024}")   # dirty pages spill to the measured log
             db_id = _ensure_db_id(con)
-            _prune_rounds(con, ed, db_id, undo_path, wal, r, log)
+            _prune_rounds(con, ed, db_id, undo_path, wal, r, log, pre_swap_check=pre_swap_check)
+            if r.get("stopped"):
+                r["reusable_bytes"] = (con.execute("PRAGMA freelist_count").fetchone()[0]
+                                       * con.execute("PRAGMA page_size").fetchone()[0])
         except BaseException as exc:
             if con.in_transaction:
                 try:
@@ -2405,12 +2494,13 @@ def _compact_mapper_db_locked(ed: Path, db_path: Path, *, pre_swap_check=None, s
             con.close()
         budget = max(r["budget_bytes"], budget)
         if not r["aborted"]:
+            progress.stage("returning freed space")
             sp = _return_space(db_path, _round_budget(_free_bytes(ed)), pre_swap_check=pre_swap_check,
                                swap_lock=swap_lock, log=log)
             r["peak_extra_bytes"] = max(r["peak_extra_bytes"], sp["peak_extra_bytes"])
             r.update(method=sp["method"], shrunk=sp["shrunk"], reusable_bytes=sp["reusable_bytes"])
             if sp.get("aborted"):
-                r.update(aborted=True, failed=True, reason="returning space aborted or deferred")
+                r.update(aborted=True, stopped=True, reason=_stop_reason(pre_swap_check, r["rounds"]))
     after = _dir_size(db_path) + _dir_size(wal)
     reclaimed = max(0, before - after)
     log(
@@ -2430,10 +2520,12 @@ def _compact_mapper_db_locked(ed: Path, db_path: Path, *, pre_swap_check=None, s
         "max_slice_bytes": r["max_slice_bytes"], "round_seconds": r["round_seconds"],
         "undo_removed": r["undo_removed"], "aborted": r["aborted"], "failed": r["failed"], "busy": False,
         "rolled_back": r["rolled_back"], "recovery_pending": pending, "reason": r["reason"],
+        "stopped": bool(r.get("stopped")), "retry_later": bool(r.get("retry_later")),
     }
 
 
-def _prune_rounds(con: sqlite3.Connection, ed: Path, db_id: str, undo_path: Path, wal: Path, r: dict, log) -> None:
+def _prune_rounds(con: sqlite3.Connection, ed: Path, db_id: str, undo_path: Path, wal: Path, r: dict, log,
+                  *, pre_swap_check=None) -> None:
     """The pruning rounds (see compact_mapper_db). Fills `r`."""
     state: dict = {}
     parity_before = proof = inv_base = None
@@ -2446,6 +2538,10 @@ def _prune_rounds(con: sqlite3.Connection, ed: Path, db_id: str, undo_path: Path
     journal = wal.with_name(wal.name[:-len("-wal")] + "-journal")    # the store's own log when WAL is unavailable
     rnd = 0
     while True:
+        if rnd and pre_swap_check is not None and not pre_swap_check():
+            r.update(aborted=True, stopped=True, reason=_stop_reason(pre_swap_check, rnd))
+            log(r["reason"])
+            return
         busy, frames, done = _checkpoint(con)
         if busy or frames != done:
             r.update(aborted=True, reason=("database busy (another connection kept its log in use); "
@@ -2481,7 +2577,9 @@ def _prune_rounds(con: sqlite3.Connection, ed: Path, db_id: str, undo_path: Path
                 log(f"Skipping mapper.db pruning: {r['reason']}")
                 return
             errs: list = []
-            parity_before = _report_parity_digest(ed, errs, memo=memo)
+            phase = "report check before pruning"
+            progress.stage(phase, done=rnd)
+            parity_before = _report_parity_digest(ed, errs, memo=memo, phase=phase)
             if parity_before is None:
                 con.execute("ROLLBACK")
                 why = ", ".join(errs) or "no report"
@@ -2495,6 +2593,11 @@ def _prune_rounds(con: sqlite3.Connection, ed: Path, db_id: str, undo_path: Path
             rows_base = _pruned_counts(con, tables)
             state = {"cand_made": state.get("cand_made")}      # plan again from what is there now
         state["touched_groups"], state["touched_blocks"] = set(), set()
+        progress.stage(f"pruning round {rnd + 1}", done=rnd)
+        if isinstance(pre_swap_check, JobCheck):
+            jobrun.write(ed / UNDO_JOB, {"job": pre_swap_check.jd.name})
+        else:
+            (ed / UNDO_JOB).unlink(missing_ok=True)
         undo = _Undo(undo_path, con, db_id, uuid.uuid4().hex)
         committed = False
         try:
@@ -2552,20 +2655,23 @@ def _prune_rounds(con: sqlite3.Connection, ed: Path, db_id: str, undo_path: Path
             else:
                 undo.close()
             raise
+        undo.close()  # the post-commit proof can be interrupted; leave a closed, recoverable undo
         rnd += 1
         r["rounds"] = rnd
         r["max_slice_bytes"] = max(r["max_slice_bytes"], used[1])
         r["kind_ex_dropped"] += kd
         r["auth_raw_stripped"] += ad
         errs = []
-        parity_after = _report_parity_digest(ed, errs, memo=memo)
+        phase = f"report check after round {rnd}"
+        progress.stage(phase, done=rnd)
+        parity_after = _report_parity_digest(ed, errs, memo=memo, phase=phase)
         if parity_after is not None and parity_after == parity_before \
                 and int(con.execute("PRAGMA data_version").fetchone()[0]) != seen_dv:
             # another connection committed since this round's lock: what was reused may be out of date, so the
             # round is proven again from a fresh read (the next round plans again anyway)
             memo = {}
             errs = []
-            parity_after = _report_parity_digest(ed, errs)
+            parity_after = _report_parity_digest(ed, errs, phase=phase)
         measure()
         if parity_after is None or parity_after != parity_before:
             why = ("report/credentials parity mismatch" if parity_after is not None
@@ -2596,6 +2702,10 @@ def _prune_rounds(con: sqlite3.Connection, ed: Path, db_id: str, undo_path: Path
         inv_base = inv_after
         rows_base = rows_after
         if finished:
+            if pre_swap_check is not None and not pre_swap_check():
+                r.update(aborted=True, stopped=True, reason=_stop_reason(pre_swap_check, rnd))
+                log(r["reason"])
+                return
             busy, frames, done = _checkpoint(con)
             measure()
             return
@@ -2682,21 +2792,26 @@ def _outcome_reason(res: dict) -> str:
     return "; ".join(why) or "nothing was found that could be removed"
 
 
+def _compaction_status(res):
+    if res.get("failed"):
+        return "failed"
+    return "stopped" if res.get("aborted") else "done"
+
+
 def compact_investigation(inv_dir, *, by: str = "Compact", **kw) -> dict:
     """Compact one investigation (see _compact_investigation) and keep the outcome with it for the page."""
     inv = Path(inv_dir)
     refused = (inv / "entities").is_dir() and _recovery_status(inv / "entities")[0]
     res = _compact_investigation(inv, **kw)
-    if refused or res.get("busy"):          # refused before touching anything: the tree stays as it was
+    if (refused and not res.get("recovered")) or res.get("busy"):          # refused before touching anything: the tree stays as it was
         return res
-    status = "failed" if (res.get("failed") or res.get("aborted")) else "done"
-    check = kw.get("pre_swap_check")
+    status = _compaction_status(res)
     # interrupted (stopped, a job came) or transient (database busy, disk low: aborted without failing): worth
     # another try as it is; a failure otherwise repeats until the investigation changes
-    retry = (bool(res.get("aborted") and not res.get("failed")) or bool((res.get("mapper") or {}).get("retry_later"))
-             or (check is not None and not check()))
+    retry = bool((res.get("aborted") and not res.get("failed")) or (res.get("mapper") or {}).get("retry_later"))
     rec = {"when": time.strftime("%Y-%m-%dT%H:%M:%S"), "by": by, "status": status,
            "reclaimed_bytes": int(res.get("reclaimed_bytes") or 0), "reason": _outcome_reason(res),
+           "reusable_bytes": int(res.get("reusable_bytes") or 0), "recovered": bool(res.get("recovered")),
            "retry": retry, "identity": identity(inv)}
     tmp = inv / (LAST_FILE + ".tmp")
     try:
@@ -2717,7 +2832,7 @@ def _compact_investigation(inv_dir, *, busy_runs=None, pre_swap_check=None, swap
     inv = Path(inv_dir)
     ed = inv / "entities"
     busy = set(busy_runs or ())
-    before = _dir_size(inv)
+    before = _dir_size(inv, skip_jobs=True)
 
     lock = _InvCompactLock(_lock_path_for(inv))
     if not lock.acquire():
@@ -2739,59 +2854,58 @@ def _compact_investigation(inv_dir, *, busy_runs=None, pre_swap_check=None, swap
                        "busy": True, "recovery_pending": _recovery_status(ed)[0], "reason": msg},
         }
     try:
-        # Guard the WHOLE investigation before any pass runs (even if mapper.db is absent).
+        net_results = []
+        parts_res = {"ingested": 0, "removed_files": 0, "reclaimed_bytes": 0}
+        recovered = False
+
+        def yielded(*, initial=False):
+            if pre_swap_check is None or pre_swap_check():
+                return None
+            msg = _stop_reason(pre_swap_check, 0)
+            log(f"Compaction of {inv.name}: {msg}")
+            after = _dir_size(inv, skip_jobs=True)
+            # A different writer present at admission isn't a case attempt.
+            busy_now = initial and getattr(pre_swap_check, "competing", not isinstance(pre_swap_check, JobCheck))
+            return {"slug": inv.name, "bytes_before": before, "bytes_after": after,
+                    "reclaimed_bytes": max(0, before - after), "failed": False, "aborted": True,
+                    "busy": busy_now, "recovery_pending": _recovery_status(ed)[0], "reason": msg,
+                    "network": net_results, "legacy_parts": parts_res, "mapper": {}, "recovered": recovered}
+
+        if (stop := yielded(initial=True)) is not None:
+            return stop
+        if isinstance(pre_swap_check, JobCheck) and (owner := interrupted_undo(inv, pre_swap_check.jd)):
+            recovered = _recover_interrupted_undo(ed, owner, log)
+            # Recovery removes the old undo; do not log its temporary bytes as new savings.
+            before = _dir_size(inv, skip_jobs=True)
         rec_pending, rec_reason = _recovery_status(ed)
         if rec_pending:
             log(f"Refusing compaction of {inv.name}: {rec_reason}")
-            return {
-                "slug": inv.name,
-                "bytes_before": before,
-                "bytes_after": before,
-                "reclaimed_bytes": 0,
-                "failed": True,
-                "aborted": True,
-                "busy": False,
-                "recovery_pending": True,
-                "reason": rec_reason,
-                "network": [],
-                "legacy_parts": {"ingested": 0, "removed_files": 0, "reclaimed_bytes": 0},
-                "mapper": {"reclaimed_bytes": 0, "vacuumed": False, "aborted": True, "failed": True,
-                           "busy": False, "recovery_pending": True, "reason": rec_reason},
-            }
-
-        def yielded():
-            """A job of this investigation came (or the app stops): nothing more is changed; tried again later."""
-            if pre_swap_check is None or pre_swap_check():
-                return None
-            msg = "a job of this investigation started; compaction stopped before changing anything more"
-            log(f"Compaction of {inv.name}: {msg}")
-            return {"slug": inv.name, "bytes_before": before, "bytes_after": _dir_size(inv),
-                    "reclaimed_bytes": max(0, before - _dir_size(inv)), "failed": True, "aborted": True,
-                    "busy": True, "recovery_pending": False, "reason": msg, "network": net_results,
-                    "legacy_parts": {"ingested": 0, "removed_files": 0, "reclaimed_bytes": 0},
+            return {"slug": inv.name, "bytes_before": before, "bytes_after": before, "reclaimed_bytes": 0,
+                    "failed": True, "aborted": True, "busy": False, "recovery_pending": True, "reason": rec_reason,
+                    "network": net_results, "legacy_parts": parts_res,
                     "mapper": {"reclaimed_bytes": 0, "vacuumed": False, "aborted": True, "failed": True,
-                               "busy": True, "recovery_pending": False, "reason": msg}}
+                               "busy": False, "recovery_pending": True, "reason": rec_reason}}
 
-        net_results = []
-        if (stop := yielded()) is not None:
-            return stop
         nd_root = inv / "network"
         if nd_root.is_dir():
-            for d in sorted(p for p in nd_root.iterdir() if p.is_dir()):
-                if d.name in busy:
-                    continue
+            runs = [d for d in sorted(nd_root.iterdir()) if d.is_dir() and d.name not in busy and _net_pending(d)]
+            for i, d in enumerate(runs, 1):
                 if (stop := yielded()) is not None:
                     return stop
-                if _net_pending(d):
-                    if _kept_no_op(d) and not _converting(d):       # unchanged since a compaction found nothing it may remove there
-                        net_results.append({"run": d.name, "kept": True, "reclaimed_bytes": 0})
-                        continue
-                    net_results.append({"run": d.name, **compact_network_run(
-                        d, log=log, stop=None if pre_swap_check is None else (lambda: not pre_swap_check()))})
+                progress.stage(f"network run {i}/{len(runs)}", done=i - 1, total=len(runs))
+                if _kept_no_op(d) and not _converting(d):
+                    net_results.append({"run": d.name, "kept": True, "reclaimed_bytes": 0})
+                    continue
+                net_results.append({"run": d.name, **compact_network_run(
+                    d, log=log, stop=None if pre_swap_check is None else (lambda: not pre_swap_check()))})
 
         if (stop := yielded()) is not None:
             return stop
-        parts_res = compact_legacy_entity_parts(ed, log=log) if ed.is_dir() else {"ingested": 0, "removed_files": 0, "reclaimed_bytes": 0}
+        progress.stage("legacy parts")
+        if ed.is_dir():
+            parts_res = compact_legacy_entity_parts(ed, log=log)
+        if (stop := yielded()) is not None:
+            return stop
         mapper_res = (
             compact_mapper_db(ed, pre_swap_check=pre_swap_check, swap_lock=swap_lock, log=log)
             if (ed / "mapper.db").is_file()
@@ -2799,7 +2913,7 @@ def _compact_investigation(inv_dir, *, busy_runs=None, pre_swap_check=None, swap
                   "recovery_pending": _recovery_status(ed)[0], "reason": ""}
         )
 
-        after = _dir_size(inv)
+        after = _dir_size(inv, skip_jobs=True)
         net_bad = [r for r in net_results if r.get("failed") or r.get("aborted")]
         reasons = [str(mapper_res["reason"])] if mapper_res.get("reason") else []
         reasons += [f"network run {r['run']}: {r.get('reason') or 'not completed'}" for r in net_bad]
@@ -2816,6 +2930,9 @@ def _compact_investigation(inv_dir, *, busy_runs=None, pre_swap_check=None, swap
             "network": net_results,
             "legacy_parts": parts_res,
             "mapper": mapper_res,
+            "rounds": mapper_res.get("rounds", 0),
+            "reusable_bytes": mapper_res.get("reusable_bytes", 0),
+            "recovered": recovered,
         }
     finally:
         lock.release()
@@ -2827,13 +2944,30 @@ def main(argv=None) -> int:
     for name in ("inspect", "compact"):
         p = sub.add_parser(name)
         p.add_argument("inv_dir", help="Path to an investigation directory")
+        if name == "compact":
+            p.add_argument("--automatic", action="store_true", help="Run as automatic storage compaction")
     a = ap.parse_args(argv)
     if a.cmd == "inspect":
         print(json.dumps(inspect_investigation(a.inv_dir), indent=2))
         return 0
-    res = compact_investigation(a.inv_dir, log=lambda m: print(m, file=sys.stderr))
+    stage_file = env(progress.ENV)
+    jd = Path(stage_file).parent if stage_file else None
+    inv = Path(a.inv_dir)
+    if (jd is not None and jd.parent.resolve() == (inv / "jobs").resolve()
+            and jobrun.optional(jd / "job.json").get("kind") == "compact"):
+        jd = inv / "jobs" / jd.name
+    else:
+        jd = None
+    res = compact_investigation(inv, by="automatic" if a.automatic else "Compact",
+                                pre_swap_check=JobCheck(jd) if jd else None,
+                                log=lambda m: print(m, file=sys.stderr))
+    res["status"] = _compaction_status(res)
+    if jd:
+        outcome = {k: res.get(k, 0) for k in ("reclaimed_bytes", "reusable_bytes", "rounds", "bytes_before", "bytes_after")}
+        outcome.update({k: bool(res.get(k)) for k in ("failed", "aborted", "busy", "recovered")})
+        jobrun.write(jd / "outcome.json", {**outcome, "status": res["status"], "reason": _outcome_reason(res)})
     print(json.dumps(res, indent=2))
-    if res.get("failed") or res.get("aborted"):
+    if res.get("failed"):
         if res.get("reason"):
             print(f"ERROR: Compaction failed: {res['reason']}", file=sys.stderr)
         return 1

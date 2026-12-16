@@ -386,7 +386,12 @@ def jobs_running(slug):
 def delete_investigation(slug):
     """Stop the investigation's jobs (and their Splunk searches), then remove its folder."""
     import shutil
+    from voyager import storage_compact
     d = inv_dir(slug)
+    if storage_compact.is_compaction_locked(d) or any(
+            job_status(d, j.name, tail=0)["status"] in ("running", "waiting", "queued")
+            for j in (d / "jobs").glob("compact-*")):
+        raise RuntimeError("Wait for storage compaction to finish or stop at a safe point before deleting.")
     for j in (d / "jobs").glob("*"):
         if j.is_dir() and job_status(d, j.name, tail=0)["status"] in ("running", "waiting", "queued"):
             stop_job(slug, j.name)
@@ -1132,14 +1137,27 @@ def _spawn(jd):
 
 
 def start_job(slug, jid):
-    jd = inv_dir(slug) / "jobs" / jid
-    st = job_status(inv_dir(slug), jid, tail=0)
-    if st["status"] in ("running", "waiting"):
-        raise RuntimeError("job is already running")
+    from voyager import jobrun
     d = inv_dir(slug)
+    jd = d / "jobs" / jid
+    with jobrun.locked(d / ".job-admission"):
+        st = job_status(d, jid, tail=0)
+        if st["status"] in ("running", "waiting") or (st["kind"] == "compact" and st["status"] == "queued"):
+            raise RuntimeError("job is already running")
+        if st["kind"] == "compact":
+            reason = _busy_reason(d)
+            if reason:
+                raise RuntimeError(f"Compact is unavailable while {reason}.")
+            for name in ("yield.json", "outcome.json"):
+                (jd / name).unlink(missing_ok=True)
+        return _queue_job(d, jd, jid)
 
+
+def _queue_job(d, jd, jid):
     def queue(job):
         _refresh_analysis_steps(d, job)
+        if job.get("kind") == "compact":
+            job["step"] = 0
         job.update(status="queued", error=None, queued_at=_now())
         job.pop("runner", None)          # the previous run's runner: _spawn records the new one
     _modify_job(jd, queue)
@@ -1185,6 +1203,10 @@ def stop_job(slug, jid, d=None):
     """`d`: the jobs' folder when they are not an investigation's (the source profiler's)."""
     jd = Path(d or inv_dir(slug)) / "jobs" / jid
     job = _read(jd / "job.json", {})
+    if job.get("kind") == "compact":
+        if job.get("status") in ("queued", "running", "waiting"):
+            _request_compact_yield(jd, "stopped by you")
+        return jid
     pid = job.get("pid")
     if pid and not _alive(pid, jid):
         pid = None          # the runner is gone; that number may now belong to an unrelated process: leave it
@@ -1237,6 +1259,10 @@ def delete_job(slug, jid):
     st = job_status(d, jid, tail=0)
     if st["kind"] == "reanalysis":
         raise RuntimeError("a re-analysis belongs to its network run: delete that run instead")
+    if st["kind"] == "compact":
+        from voyager import storage_compact
+        if storage_compact.interrupted_undo(d) == d / "jobs" / jid:
+            raise RuntimeError("Recover the interrupted compaction before deleting this job.")
     if st["status"] in ("running", "waiting", "queued"):
         raise RuntimeError("stop the job first")
     followups = []
@@ -1302,6 +1328,9 @@ def investigation_etag(slug):
         _stat_into(h, jd / "log.txt")
         _stat_into(h, jd / "stage.json")
         job = _read(jd / "job.json", {}) or {}
+        if job.get("kind") == "compact":
+            for name in ("yield.json", "outcome.json", "recovered.json"):
+                _stat_into(h, jd / name)
         status = job.get("status")
         if status in ("running", "waiting"):
             h.update(f"alive|{jid}|{bool(_alive(job.get('pid'), jid))}\n".encode())
@@ -1448,6 +1477,17 @@ def job_status(d, jid, tail=40):
                                                          for k in ("done", "total")}}
                     if isinstance(st, dict) and st.get("stage") else None)
     out["elapsed"] = max(0, int(time.time() - job["step_started"])) if running and job.get("step_started") else None
+    if out["kind"] == "compact":
+        out["outcome"] = _read(jd / "outcome.json", None)
+        out["recovered"] = bool(_read(jd / "recovered.json", None))
+        if out["status"] in ("queued", "running", "waiting"):
+            out["yield_reason"] = (_read(jd / "yield.json", {}) or {}).get("reason")
+        elif out["outcome"] and out["outcome"].get("status") == "stopped":
+            out["status"] = "stopped"
+        elif out["status"] == "failed" and not out["outcome"]:
+            from voyager import storage_compact
+            if storage_compact.interrupted_undo(Path(d)) == jd:
+                out["status"] = "interrupted"
     if tail:
         out["log"] = _tail(jd / "log.txt", tail)
     return out
@@ -2496,7 +2536,8 @@ def _last_compaction(d):
             st = job_status(d, j.name, tail=0)
             when = str(st.get("ended") or st.get("started") or st.get("created") or "")[:19]
             if st.get("status") in ("failed", "interrupted") and (best is None or when > str(best.get("when") or "")):
-                best = {"when": when, "status": "failed", "by": "Compact", "reclaimed_bytes": 0,
+                best = {"when": when, "status": st["status"],
+                        "by": (st.get("meta") or {}).get("by", "Compact"), "reclaimed_bytes": 0,
                         "reason": st.get("error") or f"its job was {st.get('status')}"}
     return best
 
@@ -2773,19 +2814,28 @@ def extend_network(slug, jid, earliest=None, to_now=False):
 
 def start_compact(slug):
     """Start a background job to convert legacy runs and compact mapper.db for one investigation."""
-    from voyager import storage_compact
+    from voyager import jobrun, storage_compact
     d = inv_dir(slug)
-    rec_pending, rec_reason = storage_compact._recovery_status(d / "entities")
-    if rec_pending:
-        raise RuntimeError(f"Compaction blocked: {rec_reason}")
-    reason = _busy_reason(d)
-    if reason:
-        raise RuntimeError(f"Compact is unavailable while {reason}.")
-    jid = _new_job(d, "compact", "Compact storage & convert legacy runs",
-                   [{"name": "Compact storage", "argv": [PY, "-m", "voyager.storage_compact", "compact", str(d)]}],
-                   meta={"compact": True})
-    _spawn(d / "jobs" / jid)
-    return jid
+    with jobrun.locked(d / ".job-admission"):
+        reason = _busy_reason(d)
+        if reason:
+            raise RuntimeError(f"Compact is unavailable while {reason}.")
+        rec_pending, rec_reason = storage_compact._recovery_status(d / "entities")
+        if rec_pending and not storage_compact.interrupted_undo(d):
+            raise RuntimeError(f"Compaction blocked: {rec_reason}")
+        return _spawn_compact(d, automatic=False).name
+
+
+def _spawn_compact(d, *, automatic):
+    title = "Automatic storage compaction" if automatic else "Compact storage & convert legacy runs"
+    argv = [PY, "-m", "voyager.storage_compact", "compact", str(d)]
+    if automatic:
+        argv.append("--automatic")
+    jid = _new_job(d, "compact", title, [{"name": "Compact storage", "argv": argv}],
+                   meta={"compact": True, "by": "automatic" if automatic else "Compact"})
+    jd = d / "jobs" / jid
+    _spawn(jd)
+    return jd
 
 
 def resolve_compact_recovery(slug, action):
@@ -2803,17 +2853,37 @@ def resolve_compact_recovery(slug, action):
 _COMPACT_PASS = threading.Event()     # set while an automatic compactor pass runs, measuring included
 
 
+def _request_compact_yield(jd, reason):
+    from voyager import jobrun
+    path = jd / "yield.json"
+    with jobrun.locked(path):
+        if not path.exists():
+            _write(path, {"reason": reason})
+
+
 def compaction_running():
-    """True while an automatic compactor pass runs (an update waits for it)."""
-    return _COMPACT_PASS.is_set() or _COMPACT_LOCK.locked()
+    """Updates wait for active compaction, including a job detached by an app restart."""
+    from voyager import jobrun, storage_compact, updater
+    running = _COMPACT_PASS.is_set() or _COMPACT_LOCK.locked()
+    if INV_ROOT.is_dir():
+        for p in INV_ROOT.iterdir():
+            if not (p / "investigation.json").is_file():
+                continue
+            for jd in (p / "jobs").glob("compact-*"):
+                job = jobrun.optional(jd / "job.json")
+                if job.get("kind") == "compact" and jobrun.active(job, jd.name):
+                    running = True
+                    if updater.holding.is_set():
+                        _request_compact_yield(jd, "an update is waiting")
+            running = running or storage_compact.is_compaction_locked(p)
+    return running
 
 
-def _failed_unchanged(p):
-    """An automatic compaction of p failed (not interrupted, not a passing condition) and p has not changed since:
-    not tried again, across restarts too, so a case it cannot compact never holds back reports or updates."""
+def _automatic_unchanged(p):
+    """Don't keep launching automatic jobs for an unchanged case with a terminal outcome."""
     from voyager import storage_compact
     last = storage_compact.last_compaction(p) or {}
-    return (last.get("by") == "automatic" and last.get("status") == "failed" and last.get("retry") is False
+    return (last.get("by") == "automatic" and last.get("retry") is False
             and bool(last.get("identity")) and last.get("identity") == storage_compact.identity(p))
 
 
@@ -2833,6 +2903,25 @@ def compact_idle_tick(stop_event=None, log=None):
         _COMPACT_PASS.clear()
 
 
+def _compact_job(p, stop_event, log):
+    from voyager import jobrun, updater
+    stop_event = stop_event if stop_event is not None else threading.Event()
+    with jobrun.locked(p / ".job-admission"):
+        if stop_event.is_set() or _busy_reason(p):
+            return {"busy": True}
+        jd = _spawn_compact(p, automatic=True)
+    while True:
+        st = job_status(p, jd.name, tail=0)
+        if st["status"] not in ("queued", "running", "waiting"):
+            return st["outcome"] or {"failed": True, "reason": st.get("error") or f"job {st['status']}"}
+        if stop_event.is_set():
+            return {"busy": True, "detached": True}
+        if updater.holding.is_set() and not st.get("yield_reason"):
+            _request_compact_yield(jd, "an update is waiting")
+        if stop_event.wait(5):
+            return {"busy": True, "detached": True}
+
+
 def _compact_pass(stop_event, log):
     from voyager import storage_compact, updater
     done = []
@@ -2846,7 +2935,7 @@ def _compact_pass(stop_event, log):
             info = storage_compact.inspect_investigation(p, verify=False)
         except Exception:
             continue
-        if info.get("needs_compaction") and not _failed_unchanged(p):
+        if storage_compact.interrupted_undo(p) or (info.get("needs_compaction") and not _automatic_unchanged(p)):
             candidates.append((info.get("reclaimable_bytes_est") or 0, info.get("total_bytes") or 0, p))
     candidates.sort(key=lambda x: (-x[0], -x[1], x[2].name))
     if not candidates or not _COMPACT_LOCK.acquire(blocking=False):
@@ -2859,16 +2948,7 @@ def _compact_pass(stop_event, log):
             if _inv_busy(p):
                 continue
             try:
-                res = storage_compact.compact_investigation(
-                    p,
-                    pre_swap_check=lambda _p=p: (
-                        (stop_event is None or not stop_event.is_set())
-                        and not _inv_busy(_p)
-                    ),
-                    swap_lock=_SPAWN_LOCK,
-                    log=log,
-                    by="automatic",
-                )
+                res = _compact_job(p, stop_event, log)
                 done.append(res)
                 attempted = attempted or not res.get("busy")
                 if res.get("failed") and not res.get("busy"):

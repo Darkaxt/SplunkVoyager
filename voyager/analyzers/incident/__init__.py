@@ -2155,8 +2155,9 @@ class _ProgressLog:
     """Rate-limited timestamped progress logger + live stage updater for long Incident report runs.
     Emits only counts, stage names, sheet names and timings (never raw values or credentials)."""
 
-    def __init__(self, log=None):
+    def __init__(self, log=None, *, stage_prefix=""):
         self.log = log
+        self.stage_prefix = stage_prefix
         self.t0 = time.perf_counter()
         self._last_pulse = 0.0
 
@@ -2166,13 +2167,13 @@ class _ProgressLog:
     def emit(self, msg, stage=None, done=None, total=None):
         from voyager import progress
         if stage is not None:
-            progress.stage(stage, done, total)
+            progress.stage(self.stage_prefix + stage, done, total)
         if self.log:
             self.log(f"[{self._stamp()}] [incident] {msg}")
 
     def pulse(self, stage, msg, done=None, total=None, every_sec=5.0):
         from voyager import progress
-        progress.stage(stage, done, total)
+        progress.stage(self.stage_prefix + stage, done, total)
         now = time.perf_counter()
         if self.log and now - self._last_pulse >= every_sec:
             self._last_pulse = now

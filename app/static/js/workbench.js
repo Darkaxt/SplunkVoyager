@@ -1100,7 +1100,7 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
           const pr = j.progress ? `<div class="bar"><i style="width:${(100 * j.progress.done / j.progress.total).toFixed(1)}%"></i></div>
             <div class="muted" style="font-size:11.5px">${j.progress.done}/${j.progress.total} Splunk windows</div>` : '';
           return `<tr><td><b>${esc(j.title)}</b><div class="muted mono" style="font-size:11.5px">${esc(j.kind)} · ${esc(j.id)}</div>
-              ${j.error ? `<div class="err">${esc(j.error)}</div>` : ''}</td>
+              ${j.error ? `<div class="err">${esc(j.error)}</div>` : ''}${j.kind === 'compact' ? `<div class="muted" data-compact-job="${esc(j.id)}"></div>` : ''}</td>
             <td>${badge(j.status)}</td>
             <td>${j.status === 'done' ? `<span class="muted">${j.steps.length} steps</span>` : `${Math.min(j.step + 1, j.steps.length)}/${j.steps.length} ${esc(stepName)}`}${stageHtml(j, inv._at)}${pr}</td>
             <td class="mono nowrap muted">${esc(fmt(j.started))}</td><td class="mono nowrap muted">${esc(fmt(j.ended))}</td>
@@ -1169,6 +1169,23 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
         p.top = p.pre.scrollTop;
       }
     }
+    function renderCompactJobs(inv) {
+      for (const j of inv.jobs) {
+        if (j.kind !== 'compact') continue;
+        const detail = document.querySelector(`#jobs [data-compact-job="${CSS.escape(j.id)}"]`);
+        if (!detail || selecting(detail)) continue;
+        const o = j.outcome;
+        const parts = [j.meta?.by === 'automatic' ? 'Automatic' : 'Manual'];
+        if (j.yield_reason) parts.push(`Stopping at a safe point: ${j.yield_reason}`);
+        if (j.recovered || o?.recovered) parts.push('Interrupted round recovered');
+        if (o) {
+          parts.push(`${fmtBytes(o.reclaimed_bytes)} returned to disk; ${fmtBytes(o.reusable_bytes)} reusable inside the database`);
+          if (o.reason) parts.push(o.reason);
+        }
+        const text = parts.join(' · ');
+        if (detail.textContent !== text) detail.textContent = text;
+      }
+    }
     function render(inv) {
       if (!inv) return;
       last = inv;
@@ -1180,6 +1197,7 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
       $('#nf-sub').textContent = inv.network.length ? `${inv.network.length} run${inv.network.length > 1 ? 's' : ''}` : '';
       logPanels.forEach(p => { if (p.box.isConnected) p.top = p.pre.scrollTop; });
       setHtml($('#jobs'), jobsHtml(inv));
+      renderCompactJobs(inv);
       const sumNote = $('#em-sum-loading');
       if (sumNote) sumNote.hidden = !inv.summaries_loading;
       $('#keepalive-warn').hidden = !(inv.jobs.some(j => j.status === 'running' && j.needs_session !== false) && inv.keepalive === false);

@@ -173,14 +173,19 @@ class CompactSettingsAndRouteTests(unittest.TestCase):
         (inv / "investigation.json").write_text("{}", encoding="utf-8")
         failed = {"failed": True, "reason": "report could not be checked before pruning (MemoryError); nothing was changed",
                   "reclaimed_bytes": 0}
-        with mock.patch.object(wb, "INV_ROOT", self.root),                 mock.patch.object(wb, "is_app_idle", return_value=True),                 mock.patch.object(sc, "inspect_investigation", return_value={"needs_compaction": True, "total_bytes": 5}),                 mock.patch.object(sc, "_compact_investigation", return_value=failed) as comp:
+        def compact(p, *_):
+            return sc.compact_investigation(p, by="automatic")
+
+        with mock.patch.object(wb, "INV_ROOT", self.root), \
+                mock.patch.object(wb, "_compact_job", side_effect=compact), \
+                mock.patch.object(sc, "inspect_investigation", return_value={"needs_compaction": True}), \
+                mock.patch.object(sc, "_compact_investigation", return_value=failed) as comp:
             wb.compact_idle_tick()
             wb.compact_idle_tick()
             self.assertEqual(comp.call_count, 1)
-        (inv / "investigation.json").write_text('{"name": "changed"}', encoding="utf-8")   # the case changed
-        with mock.patch.object(wb, "INV_ROOT", self.root),                 mock.patch.object(wb, "is_app_idle", return_value=True),                 mock.patch.object(sc, "inspect_investigation", return_value={"needs_compaction": True, "total_bytes": 9}),                 mock.patch.object(sc, "_compact_investigation", return_value=failed) as comp:
+            (inv / "investigation.json").write_text('{"name": "changed"}', encoding="utf-8")
             wb.compact_idle_tick()
-            self.assertEqual(comp.call_count, 1)
+            self.assertEqual(comp.call_count, 2)
 
     def test_manual_compact_works_with_idle_compaction_off(self):
         from app.services import workbench as wb
