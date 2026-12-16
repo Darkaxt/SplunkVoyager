@@ -26,15 +26,17 @@ def _extract_rev_from_raw(
     proof_ref: str = "",
 ):
     """Streaming inline precheck + generic family parse for a single raw log line.
-    Uses zero-allocation regex precheck so non-matching rows keep O(1) memory."""
+    Uses zero-allocation regex precheck so non-matching rows keep O(1) memory. A whole record that is encoded
+    (explicit Base64, URL) is prechecked on its decoded views from the families' shared bounded decoder, the
+    same views the family reader then parses (decoded once); plain lines without a wrapper stay a cheap no."""
     if not raw_v or t_v is None:
         return
     raw_s = raw_v if isinstance(raw_v, str) else str(raw_v)
-    if not _has_rev_token(raw_s):
-        return
     if not fam_mod_ref:
         from voyager import families as _fam
         fam_mod_ref.append(_fam)
+    if not _has_rev_token(raw_s) and not any(map(_has_rev_token, fam_mod_ref[0].base.decoded_records(raw_s))):
+        return
     fam, flds = fam_mod_ref[0].read({"_raw": raw_s})
     if not flds:
         return

@@ -2254,5 +2254,131 @@ class TemporalEvidenceModelTests(unittest.TestCase):
         self.assertIn("stored evidence could not be fully read", str(cov.get("reason") or ""))
 
 
+class EncodedRevocationTests(unittest.TestCase):
+    """#45: a reset event whose whole record is explicitly Base64-encoded is read through the shared bounded decoder,
+    like its plain and URL forms; one event counts once whatever its forms, and keeps its own proof."""
+
+    RESET = (
+        "<Event><System><EventID>4724</EventID><Computer>dc01.example</Computer>"
+        "<Channel>Security</Channel></System>"
+        "<EventData><Data Name='TargetUserName'>svc_reset</Data>"
+        "<Data Name='TargetDomainName'>CORP</Data>"
+        "<Data Name='SubjectUserName'>admin_ops</Data></EventData></Event>"
+    )
+
+    @staticmethod
+    def _b64(text):
+        import base64
+        return "base64:" + base64.b64encode(text.encode("utf-8")).decode("ascii")
+
+    def _revs(self, raw, ref="hit:1"):
+        from voyager.analyzers.incident import temporal
+        out = []
+        temporal._extract_rev_from_raw(1700002000.0, "dc01.example", "win · sec", raw, out, [], proof_ref=ref)
+        return out
+
+    def test_plain_url_and_base64_reset_each_give_one_reset_with_its_proof(self):
+        from urllib.parse import quote
+        for form, raw in (("plain", self.RESET), ("url", quote(self.RESET, safe="")), ("base64", self._b64(self.RESET))):
+            revs = self._revs(raw, ref=f"anom_hit:{form}")
+            self.assertEqual([(r["kind"], r["raw_account"], r["proof_ref"]) for r in revs],
+                             [("password_reset", "svc_reset", f"anom_hit:{form}")], form)
+
+    def test_encoded_numeric_id_that_is_no_event_gives_no_revocation(self):
+        for raw in ("order 4724 shipped to warehouse 7", self._b64("order 4724 shipped to warehouse 7"),
+                    self._b64("ticket=4724 status=open owner=svc_reset")):
+            self.assertEqual(self._revs(raw), [], raw)
+
+    def test_stored_base64_row_gives_its_reset(self):
+        from voyager.analyzers import anomalies as anom_mod
+        from voyager.analyzers.incident import temporal
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        dbp = Path(tmp) / "mapper.db"
+        con = sqlite3.connect(dbp)
+        con.executescript(anom_mod.SCHEMA)
+        with con:
+            con.execute("INSERT INTO anom_run VALUES (?, 'win', 'sec')", ("seeds/01/raw/win__sec",))
+            con.execute(
+                "INSERT INTO anom_hit (h, run, t, idx, st, host, rules, raw) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (b"h_rev", "seeds/01/raw/win__sec", 1700002000.0, "win", "sec", "dc01.example", "win.account",
+                 self._b64(self.RESET)),
+            )
+        con.close()
+        revs = temporal._scan_mapper_db_ro(dbp.parent)["revocations"]
+        self.assertEqual([(r["kind"], r["raw_account"], r["proof_ref"]) for r in revs],
+                         [("password_reset", "svc_reset", "anom_hit:1")])
+
+    def _status(self, reset_hits, ok, bad):
+        """test_17's production path: the db-09 status and the revocation observations of the extraction."""
+        from voyager.analyzers.incident import temporal, workspace as ws_mod
+        res = {
+            "hits": [{"t": 1700001300.0, "host": "app-01", "idx": "app", "st": "log",
+                      "raw": "user=svc_reset password=ResetPass99!"}]
+            + [{"t": 1700002000.0, "host": "dc01.example", "idx": "win", "st": "XmlWinEventLog:Security", "raw": r}
+               for r in reset_hits],
+            "logons": {"analysis": {"logons": 5}},
+        }
+        model = {
+            "creds": [{
+                "n": "K1", "value": "ResetPass99!", "verdict": "in clear", "why": "readable", "shape": "12 chars",
+                "account": "svc_reset", "fields": ["password field"], "channels": ["log"],
+                "sources": ["app · log"], "hosts": ["app-01"],
+                "t0": 1700001300.0, "t1": 1700009000.0, "events": 1, "steps": [{"n": "E2"}], "hits": [0], "runs": [],
+            }],
+            "steps": [], "context": [],
+        }
+        profiles = [
+            {"account": "alice", "ok": 3, "bad": 10, "locked": 1, "after_lock": True, "after_failures": [],
+             "first_t": 1700001000.0, "last_t": 1700001100.0,
+             "top_sources": [["198.51.100.77", 3]], "top_sourcetypes": [["win · sec", 13]],
+             "targets": [{"host": "app-01", "label": "app-01", "ok": 3, "bad": 10, "after_lock": True,
+                          "t0": 1700001000.0, "t1": 1700001100.0}],
+             "is_compromised": True, "compromise_reasons": ["logon after lockout"]},
+            {"account": "svc_reset", "ok": ok, "bad": bad, "locked": 0, "after_lock": False, "after_failures": [],
+             "first_t": 1700003000.0, "last_t": 1700003050.0,
+             "top_sources": [], "top_sourcetypes": [["win · sec", ok + bad]],
+             "targets": [{"host": "db-09", "label": "db-09", "ok": ok, "bad": bad,
+                          "t0": 1700003000.0, "t1": 1700003050.0}],
+             "is_compromised": False, "compromise_reasons": []},
+        ]
+        assess = ws_mod._assess_exposure_and_compromise(res, model, [], profiles, {"items": []}, [], [])
+        assess["blast_radius"].append({
+            "kind": "Host", "asset": "db-09", "tier": "at_risk", "tier_label": "At Risk — Verify",
+            "direct_abuse": False, "reasons": ["Post-exposure target"],
+        })
+        rels = ws_mod._build_relations([], model["creds"], {}, [], {"items": []}, ["alice"], assessment=assess)
+        got = []
+        real = temporal.extract_production_evidence
+
+        def keep(*a, **k):
+            got.append(real(*a, **k))
+            return got[-1]
+
+        with mock.patch.object(temporal, "extract_production_evidence", side_effect=keep):
+            chains = ws_mod._compute_compromise_chains(res, model, rels, profiles, assess, ["alice"],
+                                                       cred_key_map={}, ev_out={})
+        by_tgt = {p["target"]: p for p in chains["paths"]}
+        revs = [o for ev in got for o in ev["observations"] if o["kind"] == "revocation"]
+        return (by_tgt.get("db-09") or {}).get("status"), revs
+
+    def test_base64_reset_hit_is_used_after_reset_like_plain(self):
+        for raw in (self.RESET, self._b64(self.RESET)):
+            status, revs = self._status([raw], ok=2, bad=0)
+            self.assertEqual(status, "used_after_reset", raw[:12])
+            self.assertEqual([o["revocation_kind"] for o in revs], ["password_reset"], raw[:12])
+
+    def test_failed_use_after_base64_reset_reads_as_after_plain_reset(self):
+        plain, _ = self._status([self.RESET], ok=0, bad=2)
+        encoded, revs = self._status([self._b64(self.RESET)], ok=0, bad=2)
+        self.assertEqual(encoded, plain)
+        self.assertEqual([o["revocation_kind"] for o in revs], ["password_reset"])
+
+    def test_plain_and_base64_forms_of_one_reset_count_once(self):
+        status, revs = self._status([self.RESET, self._b64(self.RESET)], ok=2, bad=0)
+        self.assertEqual(status, "used_after_reset")
+        self.assertEqual(len(revs), 1, revs)
+
+
 if __name__ == "__main__":
     unittest.main()
