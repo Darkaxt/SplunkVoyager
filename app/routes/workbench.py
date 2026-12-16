@@ -216,8 +216,11 @@ def _send_workbook(ed, download_name):
         fh = open(ed / _WORKBOOK, "rb")
     except FileNotFoundError:
         return _err("no workbook of this investigation yet", 404)
-    if not workspace.workbook_current(ed, os.fstat(fh.fileno())):
+    current = workspace.workbook_current(ed, os.fstat(fh.fileno()))
+    if not current:
         fh.close()
+        if current is None:
+            return _err("the investigation's store is busy; try again in a moment", 503)
         return _err("the workbook is from another analysis than the report; run the analysis again", 409)
     return send_file(fh, as_attachment=True, download_name=download_name,
                      mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")

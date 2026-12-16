@@ -4830,18 +4830,22 @@ def mark_workbook(ed, generation, st):
 
 def workbook_current(ed, st, timeout=5.0):
     """Audit A2/A3: whether the workbook file whose open handle has os.fstat `st` is the one the current generation
-    wrote (a store from before generations, or with no analysis yet, serves its file as it always did). Reads two
-    keys only, never the snapshot."""
-    con = _connect_ro(ed, timeout=timeout) if Path(ed).is_dir() else None
-    if con is None:
-        return True                                 # no workspace store: nothing binds the file
+    wrote: True, False, or None when the store cannot be read now (audit B1: never assumed). Only a store known to
+    have no generation (none yet, or from before generations) serves its file as it always did. Reads three keys
+    only, never the snapshot."""
     try:
-        kv = dict(con.execute("SELECT k, v FROM ws_snapshot WHERE k IN ('generation', 'workbook_generation', "
-                              "'workbook_file')"))
+        con = _connect_ro(ed, timeout=timeout) if Path(ed).is_dir() else None
+        if con is None:
+            return True                             # no workspace store: nothing binds the file
+        try:
+            if not con.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'ws_snapshot'").fetchone():
+                return True                         # a store with no workspace yet
+            kv = dict(con.execute("SELECT k, v FROM ws_snapshot WHERE k IN ('generation', 'workbook_generation', "
+                                  "'workbook_file')"))
+        finally:
+            con.close()
     except sqlite3.Error:
-        return True
-    finally:
-        con.close()
+        return None
     if not kv.get("generation"):
         return True
     return kv.get("workbook_generation") == kv["generation"] and kv.get("workbook_file") == _file_id(st)

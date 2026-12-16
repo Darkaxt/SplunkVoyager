@@ -1358,6 +1358,8 @@ class RouteTest(unittest.TestCase):
         """Audit A2/A3: the investigation page's file link and the export serve the workbook only while the file is
         the one the current generation wrote; a later analysis that replaced it gets 409 on both."""
         import os
+        import sqlite3
+        from unittest import mock
         from voyager.analyzers.incident import workspace
         ed = self.wb.INV_ROOT / "case" / "entities"
         f = ed / "incident_events.xlsx"
@@ -1381,6 +1383,10 @@ class RouteTest(unittest.TestCase):
         os.replace(t, f)
         for r in routes:
             self.assertEqual(self.client().get(r).status_code, 409, r)
+        # audit B1: a store that cannot be read right now binds nothing: try again, never serve the file unchecked
+        with mock.patch.object(workspace, "_connect_ro", side_effect=sqlite3.OperationalError("database is locked")):
+            for r in routes:
+                self.assertEqual(self.client().get(r).status_code, 503, r)
 
     def test_the_workspace_offers_the_export(self):
         page = self.client().get("/investigations/case/workspace").get_data(as_text=True)
