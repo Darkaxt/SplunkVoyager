@@ -1463,7 +1463,8 @@ FILE_LIKE_TLDS = {"py", "sh", "md", "pl", "rs", "cs", "so", "ps", "sc", "gz", "z
 
 RE_URL = re.compile(r"\b(?:https?|t3s?|ldaps?|ftps?|sftp|smb)://[^\s\"'<>()\[\]{}|\\^`]+", re.I)
 RE_USERINFO = re.compile(r"(\b[a-z][a-z0-9+.-]*://)([^/\s\"'<>]+)@", re.I)  # greedy: up to the LAST @ (passwords may contain @)
-RE_SECRETS = re.compile(r"(?i)\b(password|passwd|pwd|pass|secret|token|apikey|api_key|authorization)(\s*[=:]\s*(?:(?:basic|bearer|digest|negotiate|ntlm)\s+)?)(\"[^\"]*\"|'[^']*'|[^\s,;&\"'}]+)")
+# an empty assignment followed by another option (--token= --port 443) has no value: the option is not one
+RE_SECRETS = re.compile(r"(?i)\b(password|passwd|pwd|pass|secret|token|apikey|api_key|authorization)(\s*[=:]\s*(?:(?:basic|bearer|digest|negotiate|ntlm)\s+)?)(?!(?<=\s)--?[A-Za-z])(\"[^\"]*\"|'[^']*'|[^\s,;&\"'}]+)")
 RE_IP = re.compile(r"(?<![\w.#-])(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?![\w.]*\d)(?!\.\w)")
 RE_EMAIL = re.compile(r"(?<![\w.+-])[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,24}(?![\w-])")
 RE_DOMAIN = re.compile(r"(?<![\w@.-])((?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+([A-Za-z]{2,24}))(?![\w-])")
@@ -1519,20 +1520,77 @@ RE_USEROPT = re.compile(r"""((?<![\w-])(?:-u|--user)(?:\s+|=|,\s*)['"]?(?!\d+:\d
                         r"""(?!\*{3}|REDACTED)([^\s'",]+)""")
 
 
-# a secret given to a command option after a space (the key=value and key: value forms are RE_SECRETS'): a long
-# option naming a password, secret, token or key (--token val, --password val), or -p when the same command gives an
-# account with -u, -U or --user (not a curl user:password, which RE_USEROPT masks) or runs sshpass. A value starting
-# with -, $ or ( is another option, a variable or an expression, not the secret. Group 1 is the option and the space,
-# group 2 the secret.
-RE_SECRET_OPT = re.compile(
-    r"""((?<![\w-])--?(?i:password|passwd|pass|pwd|secret|client[-_]?secret|token|auth[-_]?token|access[-_]?token"""
-    r"""|api[-_]?key|access[-_]?key)\s+"""
-    r"""|(?:(?<![\w-])(?:-[uU]|--user)\s+[^\s:;|&]+\s+(?:[^\s;|&]+\s+)*?|\bsshpass\s+)-p\s+)"""
-    r"""(?![-$(])(?!\*{3}|REDACTED)("[^"]*"|'[^']*'|[^\s;|&]+)""")
+# a secret given to a command option after a space (the key=value and key: value forms are RE_SECRETS'). Each
+# command (the text between newlines, ;, &, &&, | and ||, also JSON-escaped newlines) is read on its own, in one pass:
+# - a long option naming a password, secret, token or key (--token val, --password val): every one, anywhere;
+# - -p after sshpass: always its password;
+# - -p elsewhere is a port as often as a password: a password only when the same command gives an account (-u, -U,
+#   --user, --username, spaced or with =), in either order, and never a port spec (8080, 8080:80).
+# The value is the whole word after the option: a quoted one whole ("...", '...', or JSON-escaped \"...\"), a bare one
+# up to a space or a command separator (and a JSON string's end). A value starting with -, $ or ( is another option, a
+# variable or an expression; one already masked stays.
+_SECRET_HINT = re.compile(r"(?i)(?<![\w-])-(?:p(?![\w-])|-?[a-z_-]*(?:pass|pwd|secret|token|key))")
+_CMD_PART = re.compile(r"""(?P<sep>&&|\|\||[;&|]|\r?\n|(?<!\\)\\[rn])"""
+                       r"""|(?P<word>(?:[^\s;|&\\"']|\\\\|\\(?![rn"']))+)""")
+_OPT_VALUE = re.compile(r"""\\"(?:(?!\\").)*\\"|\\'(?:(?!\\').)*\\'|"[^"\n]*"|'[^'\n]*'"""
+                        r"""|(?:[^\s;|&\\"]|\\\\|\\(?![rn"])|"(?![\s,:}\]]|$))+""")
+_SECRET_FLAG = re.compile(r"(?i)--?(?:password|passwd|pass|pwd|secret|client[-_]?secret|token|auth[-_]?token"
+                          r"|access[-_]?token|api[-_]?key|access[-_]?key)")
+_USER_FLAG = re.compile(r"(?:-[uU]|--user(?:name)?)(?:=\S+)?")
+_PORT_SPEC = re.compile(r"\d+(?::\d+)*")
+
+
+def _command_secrets(text, words):
+    """The value spans of one command's secret options (see above)."""
+    vals = [w["word"] for w in words]
+    account = any(_USER_FLAG.fullmatch(v) for v in vals)
+    sshpass = any(v.rsplit("/", 1)[-1].rsplit("\\", 1)[-1].lower() in ("sshpass", "sshpass.exe") for v in vals)
+    spans, covered = [], -1
+    for i, w in enumerate(words):
+        if w.start() < covered:
+            continue
+        v = vals[i]
+        flag = _SECRET_FLAG.fullmatch(v)
+        if not flag and v != "-p":
+            continue
+        pos = w.end()
+        while pos < len(text) and text[pos] in " 	":
+            pos += 1
+        m = _OPT_VALUE.match(text, pos)
+        if not m or not m.group() or m.group()[0] in "-$(":
+            continue
+        inner = m.group().strip("\\\"'")
+        if inner.startswith(("****", "REDACTED")):
+            continue
+        if not flag and not (sshpass or account and not _PORT_SPEC.fullmatch(m.group())):
+            continue
+        spans.append(m.span())
+        covered = m.end()
+    return spans
+
+
+def mask_secret_options(text, mark):
+    """The text with each secret option's value (see above) replaced by mark; spans never overlap, one pass."""
+    if not _SECRET_HINT.search(text):
+        return text
+    spans, words = [], []
+    for m in _CMD_PART.finditer(text):
+        if m["sep"]:
+            spans += _command_secrets(text, words)
+            words = []
+        else:
+            words.append(m)
+    spans += _command_secrets(text, words)
+    out, last = [], 0
+    for a, b in sorted(set(spans)):
+        if a >= last:
+            out += [text[last:a], mark]
+            last = b
+    return "".join(out) + text[last:]
 
 
 def redact(text):
-    text = RE_SECRET_OPT.sub(r"\1REDACTED", text)
+    text = mask_secret_options(text, "REDACTED")
     text = RE_USEROPT.sub(r"\1REDACTED", text)
     text = RE_USERINFO.sub(r"\1REDACTED@", text)
     return RE_SECRETS.sub(lambda m: f"{m.group(1)}{m.group(2)}REDACTED", text)

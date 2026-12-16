@@ -28,6 +28,9 @@ PHASES = (
     ("service", "Persistence", "T1543.003",
      "Check each installed service's binary path, who installed it and whether it was expected; stop and remove the "
      "services that were not."),
+    ("task", "Persistence", "T1053.005",
+     "Check each scheduled task's action (what it runs), its author and its trigger, and whether it was expected; "
+     "disable and remove the tasks that were not."),
     ("autostart", "Persistence", "T1053.005, T1543.003, T1546.003, T1547.001",
      "Inspect the host for the scheduled tasks, services, WMI event subscriptions and Run keys the commands created; "
      "remove those that were not expected."),
@@ -58,7 +61,7 @@ RULE_PHASE = {"web.sqli": "access", "web.traversal": "access", "web.xss": "acces
               "win.explicit": "valid", "win.privileges": "valid", "win.account": "created",
               "win.group": "account", "win.rc4": "credentials", "win.kerb.asrep": "credentials",
               "win.kerb.delegation": "access", "win.kerb.ntlmv1": "credentials",
-              "win.task": "persistence",
+              "win.task": "task",
               "win.service": "service", "win.webshell": "execution", "unix.sudo": "execution",
               "unix.revshell": "execution", "unix.tmpexec": "execution", "leak.token": "credentials",
               "ps.encoded": "execution", "ps.cradle": "execution", "ps.evasion": "execution",

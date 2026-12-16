@@ -928,5 +928,134 @@ class NoLinkTest(unittest.TestCase):
             self.assertIn(marker, joined)
 
 
+class FollowupAuditTest(unittest.TestCase):
+    """The audit of 5c75991 (#77-#80): each break as the issue reproduced it, through both maskers and the sinks."""
+
+    FORMS = ("plain", "base64", "url")
+
+    def both(self, raw):
+        from voyager import pivot_graph
+        from voyager.analyzers import incident
+        return {"mask": incident.mask(raw), "redact": pivot_graph.redact(raw)}
+
+    def sinks(self, records, form):
+        """The Markdown report and the workbook's text of Windows records pulled in one form."""
+        import base64
+        import zipfile
+        from urllib.parse import quote
+
+        from voyager import common, mapper_store
+        t0 = common.to_epoch("2026-10-20T08:00:00Z")
+
+        def wire(raw):
+            if form == "base64":
+                return "base64:" + base64.b64encode(raw.encode()).decode("ascii")
+            return quote(raw, safe="") if form == "url" else raw
+        events = [{"_time": t0 + dt, "host": "host01.example.net", "sourcetype": "corp:win", "index": "main",
+                   "_raw": wire(json.dumps(rec))} for dt, rec in records]
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        ed, out = tmp / "entities", tmp / "out"
+        d = ed / "seeds" / "01_k" / "raw" / "a"
+        d.mkdir(parents=True)
+        out.mkdir()
+        sink = mapper_store.RawSink(ed, d, {"index": "main", "sourcetype": "corp:win"})
+        w = {"n": 1, "earliest": int(t0 - 60), "latest": int(t0 + 600)}
+        try:
+            sink.begin(w)
+            sink.rows(events)
+            sink.commit(w, len(events))
+        finally:
+            sink.close()
+        an = analyzers.discover(None)["incident"]
+        an.analyze(an.events(ed), out, {"entities_dir": str(ed)})
+        md = (out / "incident_report.md").read_text(encoding="utf-8")
+        book = []
+        for x in out.rglob("*.xlsx"):
+            with zipfile.ZipFile(x) as z:
+                book += [z.read(n).decode("utf-8", "replace") for n in z.namelist() if n.endswith(".xml")]
+        return md, "\n".join(book)
+
+    @staticmethod
+    def service(dt, image):
+        return dt, {"winlog": {"event_id": 7045, "computer_name": "host01.example.net", "event_data": {
+            "ServiceName": "ExampleUpdater", "ImagePath": image, "ServiceType": "user mode service",
+            "StartType": "auto start", "AccountName": "LocalSystem"}}}
+
+    @staticmethod
+    def task(dt):
+        return dt, {"winlog": {"event_id": 4698, "computer_name": "host01.example.net", "event_data": {
+            "SubjectUserName": "alice", "SubjectDomainName": "EXAMPLE", "SubjectLogonId": "0x1234",
+            "TaskName": "\\ExampleRefresh"}}}
+
+    # -- #77 ---------------------------------------------------------------------------------------------------------
+    def test_77_a_scheduled_task_is_its_own_technique_never_a_web_shell(self):
+        from voyager.analyzers import incident
+        task = incident.PHASE[incident.phase_of({"rule": "win.task"})]
+        self.assertEqual(task[1:3], ("Persistence", "T1053.005"))
+        for word in ("action", "author", "trigger"):
+            self.assertIn(word, task[3])
+        self.assertNotIn("web roots", task[3])
+        self.assertTrue(incident.is_command_step({"phase": task[0], "f": {"rule": "ps.persistence"}}))
+        md, _ = self.sinks([self.task(10), self.service(20, "C:\\Example\\updater.exe")], "plain")
+        self.assertIn("T1053.005", md)
+        self.assertNotIn("web roots", md)
+        changes = next(x for x in md.splitlines() if x.startswith("- **System / directory changes**"))
+        self.assertIn("Scheduled task created", changes)
+
+    # -- #78 ---------------------------------------------------------------------------------------------------------
+    def test_78_a_quoted_value_is_masked_whole_also_json_escaped(self):
+        plain = 'tool --password "quoted MarkerI" run --token MarkerJ'
+        for raw in (plain, json.dumps({"ImagePath": plain})):
+            for name, got in self.both(raw).items():
+                with self.subTest(raw=raw, by=name):
+                    self.assertNotIn("Marker", got)
+                    self.assertIn(" run --token ", got)
+        for form in self.FORMS:
+            with self.subTest(form=form):
+                md, book = self.sinks([self.service(10, plain)], form)
+                if form != "base64":                # a Base64 7045 reaches no detection today: nothing to leak
+                    self.assertIn("ExampleUpdater", md + book)
+                self.assertNotIn("Marker", md)
+                self.assertNotIn("Marker", book)
+
+    # -- #79 ---------------------------------------------------------------------------------------------------------
+    def test_79_a_short_password_option_is_told_by_its_own_command(self):
+        for raw, secrets, kept in (
+                ("tool -u alice --token MarkerA --password MarkerB -p MarkerC", ("MarkerA", "MarkerB", "MarkerC"),
+                 "tool -u alice --token "),
+                ("tool -p MarkerC -u alice", ("MarkerC",), " -u alice"),
+                ("tool --user=alice -p MarkerD", ("MarkerD",), "tool --user=alice -p "),
+                ("tool --username alice -p MarkerE", ("MarkerE",), "--username alice -p "),
+                ("sshpass -p 123456 ssh bob@host01", ("123456",), "sshpass -p "),
+                ("tool -u alice\nssh -p 8080 host01", (), "ssh -p 8080 host01"),
+                ("tool -u alice; ssh -p 8080 host01", (), "ssh -p 8080 host01"),
+                ("tool -u alice && ssh -p 8080 host01", (), "ssh -p 8080 host01"),
+                ("run -u alice -p 8080:80 image01", (), "-p 8080:80 image01"),
+                ("run -u alice -p 8080 image01", (), "-p 8080 image01")):
+            for name, got in self.both(raw).items():
+                with self.subTest(raw=raw, by=name):
+                    for s in secrets:
+                        self.assertNotIn(s, got)
+                    self.assertIn(kept, got)
+                    if not secrets:
+                        self.assertEqual(got, raw)
+        for form in self.FORMS:
+            with self.subTest(form=form):
+                md, book = self.sinks([self.service(10, "tool -u alice --token MarkerA --password MarkerB "
+                                                        "-p MarkerC")], form)
+                self.assertNotIn("Marker", md + book)
+
+    # -- #80 ---------------------------------------------------------------------------------------------------------
+    def test_80_an_empty_assignment_masks_nothing_and_keeps_the_next_option(self):
+        for raw in ("tool --token= --port 443", "tool password= --port 443", "tool --token= -v"):
+            for name, got in self.both(raw).items():
+                with self.subTest(raw=raw, by=name):
+                    self.assertEqual(got, raw)
+        for name, got in self.both("tool --token= MarkerK run").items():
+            with self.subTest(by=name):
+                self.assertNotIn("MarkerK", got)            # a spaced value is still a value
+
+
 if __name__ == "__main__":
     unittest.main()

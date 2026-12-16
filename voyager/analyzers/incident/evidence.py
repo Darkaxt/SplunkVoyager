@@ -14,7 +14,7 @@ _KRB5_HASH = re.compile(r"(\$krb5(?:tgs|asrep)\$\d+\$)([^\s\"'<>|;]{16,})", re.I
 
 _SECRET = re.compile(r"(?i)((?:\b|(?<=\\[rnt]))(?:[a-z0-9]+[_-]){0,3}(?:password|passwd|pass|pwd|secret|token|api[_-]?key|access[_-]?key"
                      r"|auth[_-]?token|client[_-]?secret|authorization)[\"']?\s*[=:]\s*[\"']?"
-                     r"(?:(?:basic|bearer|digest|negotiate|ntlm|token|apikey|api[_-]?key|oauth|hawk|kerberos|wsse|[a-z]{2,6}4-[a-z0-9-]+|hmac-?sha-?\d+|scram-?sha-?\d+(?:-plus)?|dpop|vapid|hoba|mutual)\s+)?)((?:(?!\\+(?:[rnt]|[\"']|u00(?:26|22|27|20|3[ce]|0[ad]|09)))[^\s\"'&,;|])+)")
+                     r"(?:(?:basic|bearer|digest|negotiate|ntlm|token|apikey|api[_-]?key|oauth|hawk|kerberos|wsse|[a-z]{2,6}4-[a-z0-9-]+|hmac-?sha-?\d+|scram-?sha-?\d+(?:-plus)?|dpop|vapid|hoba|mutual)\s+)?)(?!(?<=\s)--?[A-Za-z])((?:(?!\\+(?:[rnt]|[\"']|u00(?:26|22|27|20|3[ce]|0[ad]|09)))[^\s\"'&,;|])+)")
 
 
 # an auth scheme and its credential anywhere (field digest, 2026-12-10: "Authorization: Basic <credential>" kept it)
@@ -48,7 +48,7 @@ def mask(text):
     from voyager.analyzers.incident import fields
 
     text = fields.protect(text, _SECRET)
-    text = pivot_graph.RE_SECRET_OPT.sub(lambda m: m.group(1) + "****", text)
+    text = pivot_graph.mask_secret_options(text, "****")
     text = pivot_graph.RE_USEROPT.sub(lambda m: m.group(1) + "****", text)
     text = pivot_graph.redact(text)
     text = _KEY.sub(lambda m: f"{m.group(1)} [key material removed] {m.group(3)}".rstrip(), text)
