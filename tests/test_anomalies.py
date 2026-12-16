@@ -162,6 +162,33 @@ class RulesTest(unittest.TestCase):
                 model = self._credential_model(raw)
                 self.assertEqual({(c["value"], c["events"]) for c in model["creds"]}, {(v, 1) for v in values})
 
+    def test_encoded_sensitive_fields_keep_one_final_value_and_mask_full_span(self):
+        from base64 import b64encode
+
+        from voyager.analyzers import incident
+
+        value = "synthetic-alpha"
+        blob = b64encode(value.encode()).decode()
+        for field in ("password%253Dsynthetic-alpha", "password=synthetic&#45;alpha",
+                      "password=synthetic%252Dalpha", "password=base64:" + blob,
+                      "password=data:text/plain;charset=utf-8;base64," + blob):
+            with self.subTest(field=field):
+                raw = f"GET /ops?{field} HTTP/1.1"
+                self.assertEqual(incident.isolate(raw, "leak.secret"), ("****", "in parameter password of /ops"))
+                model = self._credential_model(raw)
+                self.assertEqual([(c["value"], c["events"]) for c in model["creds"]], [(value, 1)])
+                self.assertEqual(model["steps"][0]["events"][0][2], "GET /ops?password=**** HTTP/1.1")
+        raw = "password=synthetic%252Dalpha"
+        self.assertEqual([c["value"] for c in self._credential_model(raw)["creds"]], [value])
+
+    def test_named_and_wrapped_unnamed_credential_share_one_hit(self):
+        from base64 import b64encode
+
+        blob = b64encode(b"password=synthetic-alpha").decode()
+        model = self._credential_model(f"user=alex password=synthetic-alpha base64:{blob}")
+        self.assertEqual([(c["account"], c["value"], c["events"]) for c in model["creds"]],
+                         [("alex", "synthetic-alpha", 1)])
+
     def test_encoded_ids_requires_a_whole_record(self):
         from urllib.parse import quote
 

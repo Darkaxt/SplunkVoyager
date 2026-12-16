@@ -149,15 +149,14 @@ def _match(text):
 def match(raw):
     """The ids of the rules the event matches (RULES order); [] for none."""
     raw = str(raw or "")
-    views = encoded.views(raw)
-    ids = _match(next(views))
-    extra = next(views, None)
-    if extra is None:
+    normalized = _text(raw)
+    ids = _match(normalized)
+    if len(raw) > encoded.MAX_TEXT or not (encoded.extra_hint(normalized) or (normalized != raw and "%" in normalized)):
         return ids
     found = set(ids)
-    found.update(_match(extra))
-    for text in views:
-        found.update(_match(text))
+    for text in encoded.views(raw):
+        if text != normalized:
+            found.update(_match(text))
     if "web.cmd" in found:
         found.discard("exec.download")
     return [r.id for r in RULES if r.id in found]
@@ -185,7 +184,10 @@ def _sev(p):
 def ids_alert(raw):
     """{signature, sid, category, sev, src, dst, ...} of an IDS alert event (preserving HTTP/TLS/DNS context
     from Suricata EVE JSON for Command <-> Suricata correlation), else None."""
-    for text in encoded.views(str(raw or ""), records_only=True):
+    raw = str(raw or "")
+    if not encoded.record_wrapper(raw):
+        return _ids_alert(raw)
+    for text in encoded.views(raw, records_only=True):
         alert = _ids_alert(text)
         if alert is not None:
             return alert
@@ -265,9 +267,10 @@ def scan(raw, sem=None):
     """(rule ids, IDS alert or None, bytes or None) of one raw event: the text rules (RULES), then the rules read
     through the families (semantic.RULES). `sem` is semantic.read(raw) when the caller has it."""
     raw = str(raw or "")
-    alert = ids_alert(raw)
+    wrapped = encoded.record_wrapper(raw)
+    alert = ids_alert(raw) if wrapped or '"event_type"' in raw or "[**]" in raw else None
     ids = match(raw)
-    sem_res = sem if sem is not None else semantic.read(raw)
+    sem_res = sem if sem is not None else semantic.read(raw, wrapped=wrapped)
     s = sem_res["rules"]
     if s and ids:
         if "web.cmd" in ids and (HOST_COMMAND & set(s)):

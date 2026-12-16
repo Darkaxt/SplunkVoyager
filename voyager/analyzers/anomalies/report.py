@@ -29,14 +29,14 @@ def _finding_rows(findings):
                utc(f["t0"]), utc(f["t1"]), f["count"], f.get("detail", ""), f["criterion"]]
 
 
-def _event_rows(res):
+def _event_rows(res, *, display=None):
     of = {}
     for f in res["findings"]:
         for i in f["hits"]:
             of.setdefault(i, []).append(f["id"])
     for i, h in enumerate(res["hits"]):
         yield [utc(h["t"]), f"{h['idx']} · {h['st']}", h["host"], ",".join(h["rules"]), ",".join(of.get(i, [])),
-               h["run"], h["raw"]]
+               h["run"], h["raw"] if display is None else display(h["raw"])]
 
 
 def _facts(res):

@@ -313,6 +313,35 @@ def _account_near(text):
     return ""
 
 
+def collect_event(raw, *, decoded=False):
+    """Collect final values before any display redaction; keep complete raw field spans out of decode walks."""
+    from voyager.analyzers.anomalies import encoded
+    from voyager.analyzers.incident import fields
+
+    def collect_view(text):
+        if not fields.encoded_fields_possible(text):
+            return collect(text), text
+        parts, found, end = [], [], 0
+        for field in fields.sensitive_fields(text, _inc._SECRET):
+            if not field.encoded_value:
+                continue
+            parts.extend((text[end:field.start], " "))
+            end = field.end
+            if field.value:
+                name = "Authorization header" if field.key.lower() == "authorization" else f"{field.key} field"
+                found.append({"value": field.value, "account": _account_near(text), "field": name})
+        remaining = "".join((*parts, text[end:])) if parts else text
+        return found + collect(encoded.url_text(remaining)), remaining
+
+    found, remaining = collect_view(raw)
+    yield from found
+    if decoded:
+        views = encoded.views(remaining)
+        next(views)
+        for view in views:
+            yield from collect_view(view)[0]
+
+
 def collect(text):
     """The credential values of an event text, in order: [{value, account, field}]. The same patterns mask() masks,
     read over the original text; where two overlap, the first (the most specific) wins."""

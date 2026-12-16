@@ -113,9 +113,9 @@ _REQUEST = re.compile(r"\b(?:GET|POST|PUT|DELETE|HEAD|OPTIONS|PATCH|PROPFIND|CON
 def mask(text):
     """I4: credentials in clear and private key material masked; the key or name and its separator stay."""
     from voyager import pivot_graph
-    from voyager.analyzers.anomalies import encoded
+    from voyager.analyzers.incident import fields
 
-    text = encoded.normalize_query_keys(text)
+    text = fields.protect(text, _SECRET)
     text = pivot_graph.RE_USEROPT.sub(lambda m: m.group(1) + "****", text)
     text = pivot_graph.redact(text)
     text = _KEY.sub(lambda m: f"{m.group(1)} [key material removed] {m.group(3)}".rstrip(), text)
@@ -128,11 +128,19 @@ def mask(text):
     return _AKID.sub(lambda m: m.group(1)[:4] + "****", text)
 
 
+def _event_text(raw):
+    from voyager.analyzers.anomalies import rules
+    from voyager.analyzers.incident import fields
+
+    return mask(rules.display_text(fields.protect(str(raw or ""), _SECRET)))
+
+
 def isolate(raw, rule):
     """(payload, where) of an event the rule matched: in a web request, the decoded value of the parameter that
     matched (or the path); elsewhere, what the rule matched with its context (excerpt). Masked."""
     from voyager import families
     from voyager.analyzers.anomalies import encoded, rules
+    from voyager.analyzers.incident import fields
     r = rules.BY_ID.get(rule)
 
     def matched(s):
@@ -155,6 +163,9 @@ def isolate(raw, rule):
         path, _, query = target.partition("?")
         dpath = rules.display_text(path)
         for part in encoded.query_parts(query):
+            field = next(fields.sensitive_fields(part, _SECRET, query=True), None)
+            if field and field.start == 0 and matched(part) is not None:
+                return "****", f"in parameter {field.key} of {mask(dpath)}"
             k, eq, v = part.partition("=")
             key = encoded.query_key(k)
             value = v if eq else k
@@ -180,7 +191,8 @@ def isolate(raw, rule):
             return mask(_ESCAPED_BREAK.sub(" ", rules.matching_text(str(cmd), rule)).strip()), "run as a process"
     # not a request, or the match is outside its URL (a body, another field): what matched, and the request that
     # carried it (a command carried by a request is not one that ran)
-    return excerpt(rules.matching_text(raw, rule), rule), (f"outside the URL of {method} {mask(dpath)}" if target else "")
+    return excerpt(rules.matching_text(fields.protect(raw, _SECRET), rule), rule), (
+        f"outside the URL of {method} {mask(dpath)}" if target else "")
 
 
 def pattern(payload):
@@ -290,7 +302,7 @@ def build(res, seeds):
     entities' behaviour ("context"), phases, indicators and credentials. episodes.build turns them into the one
     episode model (spec R5): its numbers, links and scenario."""
     from voyager import pivot_graph
-    from voyager.analyzers.anomalies import encoded, rules
+    from voyager.analyzers.anomalies import rules
     from voyager.analyzers.incident import creds as cr, episodes
     hits = res["hits"]
     steps, context = [], []
@@ -341,8 +353,7 @@ def build(res, seeds):
         for i in f.get("hits") or []:
             h = hits[i]
             raw = str(h["raw"] or "")
-            original = rules.display_text(raw)
-            text = mask(original)
+            text = _event_text(raw)
             events.append((h["t"], h["host"], text))
             if h["host"]:
                 hosts.add(h["host"])
@@ -362,13 +373,9 @@ def build(res, seeds):
                     ents.setdefault(("url", f"{a['http_host']}{a['http_url']}"), []).append(h["t"])
             else:
                 p = isolate(raw, f["rule"])
-            candidates = {encoded.normalize_query_keys(original): None}
-            if f["rule"] in ("leak.secret", "leak.token", "leak.key", "leak.kerb_hash"):
-                views = encoded.views(raw)
-                next(views)  # original already has the normal one-level display normalization
-                candidates.update((encoded.normalize_query_keys(encoded.redact_blobs(view)), None) for view in views)
+            decoded = f["rule"] in ("leak.secret", "leak.token", "leak.key", "leak.kerb_hash")
             known = set()
-            for c in (c for view in candidates for c in cr.collect(view)):
+            for c in cr.collect_event(raw, decoded=decoded):
                 key = c["value"], (c.get("account") or "").lower(), c["field"]
                 if key in known:
                     continue
@@ -391,7 +398,7 @@ def build(res, seeds):
                 if val.lower() not in seeds:
                     ents.setdefault((typ, val), []).append(h["t"])
         for t, h, raw in f.get("raw_events") or []:     # a logon step's own logons (spec R4)
-            events.append((t, h, mask(rules.display_text(str(raw)))))
+            events.append((t, h, _event_text(raw)))
             if h:
                 hosts.add(h)
         for a in f.get("addresses") or []:
@@ -444,9 +451,9 @@ def build(res, seeds):
                         tgt["verdict"], tgt["why"] = v2, why2
                 tgt["sources"].update(u["sources"])
                 tgt["hosts"].update(u["hosts"])
+                tgt["events"] += u["events"] - len(tgt["hits"] & u["hits"])
                 tgt["hits"].update(u["hits"])
                 tgt["runs"].update(u["runs"])
-                tgt["events"] += u["events"]
                 if u["t0"] is not None and (tgt["t0"] is None or u["t0"] < tgt["t0"]):
                     tgt["t0"] = u["t0"]
                 if u["t1"] is not None and (tgt["t1"] is None or u["t1"] > tgt["t1"]):
@@ -2502,15 +2509,14 @@ def write_workbook(path, res, wins, ed, cmask=None, log=None, snap=None):
     from voyager.analyzers.auth import report as auth_report
     from voyager.xlsx import write_xlsx
     from voyager.analyzers.incident import network
-    from voyager.analyzers.anomalies import rules
     plog = _make_plog(log)
     sheets = [
         ("Findings", an_report.FINDING_COLS, an_report._finding_rows(res["findings"])),
-        ("Events", an_report.EVENT_COLS, an_report._event_rows(res)),
+        ("Events", an_report.EVENT_COLS[:-1] + ["Masked event"], an_report._event_rows(res, display=_event_text)),
         ("Anomalous windows", WINDOW_COLS, _window_rows(res, wins)),
         # every authentication event with its raw text, masked (spec R4)
         ("Logon events", auth_report.EVENT_COLS + ["raw"],
-         (auth_report.event_row(e) + [mask(rules.display_text(str(e.get("raw") or "")))]
+         (auth_report.event_row(e) + [_event_text(e.get("raw"))]
           for e in store.events(ed))),
         # O2: the entities the mapper pulled (spec R13) and the network runs
         ("Entities", ENTITY_COLS, _entity_rows(ed, cmask or (lambda s: s))),

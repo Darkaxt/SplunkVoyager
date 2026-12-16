@@ -256,9 +256,14 @@ class MaskerTest(unittest.TestCase):
         vals = ValueSet()
         try:
             vals.add(known)
-            for raw in (f"`{wrapped}`", f"```{wrapped}```", deep, many):
+            from voyager.analyzers.anomalies import rules
+
+            for raw in (f"`{wrapped}`", f"```{wrapped}```", f"{wrapped}.", f"**{wrapped}**", deep, many):
                 with self.subTest(raw=raw):
                     self.assertEqual(digest.withhold([raw], vals, {known})[0], "(withheld)")
+                    self.assertNotIn(wrapped, rules.display_text(raw))
+            unresolved = "[Convert]::FromBase64String($plain)"
+            self.assertEqual(digest.withhold([unresolved], vals, {known})[0], "(withheld)")
             benign = f"`{wrap('unrelated-00')}`"
             self.assertEqual(digest.withhold([benign], vals, {known}), [benign])
         finally:

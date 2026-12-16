@@ -3,7 +3,7 @@ import base64
 import binascii
 import html
 import re
-from urllib.parse import unquote_plus
+from urllib.parse import unquote, unquote_plus
 
 MATCH_VERSION = 1  # Digest rule fingerprint includes changes to decoding semantics.
 MAX_TEXT = 65_536
@@ -11,13 +11,14 @@ _DEPTH = 3
 _MAX_VIEWS = 12
 _PCT = re.compile(r"%[0-9a-f]{2}", re.I)
 _HTML = re.compile(r"&(?:#[xX][0-9a-fA-F]{1,6}|#\d{1,7}|[a-zA-Z][a-zA-Z0-9]{1,31});")
-_BLOB = r"([A-Za-z0-9+/_-]{8,}={0,2})(?=$|[\s\"'`<>;&,)])"
-_BASE64 = re.compile(r"(?i)\b(?:base64\s*[:=]\s*|data:text/[\w.+-]+;base64,)" + _BLOB)
+_BLOB = r"([A-Za-z0-9+/_-]+={0,2})(?![A-Za-z0-9+/_=-])"
+_BASE64_MARKER = r"\b(?:base64\s*[:=]\s*|data:[^\s;,]*(?:;[^\s;,]+)*;base64,)"
+_BASE64_PREFIX = re.compile(_BASE64_MARKER, re.I)
+_BASE64 = re.compile(_BASE64_MARKER + _BLOB, re.I)
 _PS_BLOB = re.compile(r"(?i)\bfrombase64string\s*\(\s*[\"']" + _BLOB + r"|(?<!\S)-(?:e|ec|en|enc|encodedcommand)\s+[\"']?" + _BLOB)
 _PS_ASSIGN = re.compile(r"\$\w+\s*=\s*[\"']" + _BLOB)
-_PS_HINT = re.compile(r"(?i)frombase64string|\b(?:powershell|pwsh)(?:\.exe)?\b.*?\s-(?:e|ec|en|enc|encodedcommand)\s")
+_PS_HINT = re.compile(r"(?i)\bfrombase64string\s*\(|(?<!\w)-encodedcommand\b|\b(?:powershell|pwsh)(?:\.exe)?\b.*?\s-(?:e|ec|en|enc)\s")
 _QUERY_SEP = re.compile(r"&(?!" + _HTML.pattern[1:] + r")")
-_QUERY_KEY = re.compile(r"([?&])((?:[^?&=\s]|" + _HTML.pattern + r")+)(?==)")
 
 
 class DecodeLimit(ValueError):
@@ -30,13 +31,24 @@ def query_parts(query):
 
 def _might_decode(text, records_only):
     if records_only:
-        start = text.lstrip()
-        return start.startswith(("%", "&")) or (start[:1] in ("B", "b", "D", "d")
-                                                  and start[:12].lower().startswith(("base64", "data:text/")))
-    if "%" in text and _PCT.search(text) or "&" in text and _HTML.search(text):
+        return record_wrapper(text)
+    if "%" in text and _PCT.search(text):
+        return True
+    return extra_hint(text)
+
+
+def record_wrapper(text):
+    start = text.lstrip()
+    return start.startswith(("%", "&")) or (start[:1] in ("B", "b", "D", "d")
+                                              and start[:12].lower().startswith(("base64", "data:")))
+
+
+def extra_hint(text):
+    if "&" in text and _HTML.search(text):
         return True
     low = text.lower()
-    return "base64" in low or (("powershell" in low or "pwsh" in low) and bool(_PS_HINT.search(text)))
+    return "base64" in low or ("-" in text and ("encodedcommand" in low or "powershell" in low or "pwsh" in low)
+                               and bool(_PS_HINT.search(text)))
 
 
 def base64_bytes(blob, limit=MAX_TEXT):
@@ -59,7 +71,7 @@ def url_text(raw):
         return raw
 
 
-def _text_bytes(data, preferred):
+def _text_bytes(data, preferred, *, require_letter=True):
     if not data:
         return ""
     for encoding in (preferred, "utf-8" if preferred == "utf-16le" else "utf-16le"):
@@ -67,7 +79,7 @@ def _text_bytes(data, preferred):
             text = data.decode(encoding)
         except UnicodeError:
             continue
-        if ("\x00" not in text and any(c.isalpha() for c in text)
+        if ("\x00" not in text and (not require_letter or any(c.isalpha() for c in text))
                 and all(c.isprintable() or c in "\r\n\t" for c in text)):
             return text
     return ""
@@ -80,22 +92,36 @@ def _syntax(text):
         yield _HTML.sub(lambda m: html.unescape(m.group()), text)
 
 
+def final_text(text, *, unwrap=False):
+    """One final field value, or None when an explicit encoding cannot be fully read."""
+    if len(text) > MAX_TEXT:
+        return None
+    for depth in range(_DEPTH + 1):
+        wrapped = unwrap and _BASE64_PREFIX.match(text)
+        m = _BASE64.fullmatch(text) if wrapped else None
+        if m:
+            decoded = _text_bytes(base64_bytes(m[1]), "utf-8", require_letter=False)
+            if not decoded:
+                return None
+        elif _PCT.search(text):
+            decoded = (unquote_plus if depth == 0 and not wrapped else unquote)(text)
+        elif "&" in text:
+            decoded = _HTML.sub(lambda m: html.unescape(m[0]), text)
+        else:
+            decoded = text
+        if decoded == text:
+            return None if wrapped else text
+        text = decoded
+    return None
+
+
+def literal_end(text, start):
+    m = _BASE64.match(text, start)
+    return m.end() if m else start
+
+
 def query_key(key):
-    """Normalize URL/entity syntax of a parameter name, not the surrounding separators."""
-    if len(key) > MAX_TEXT:
-        return key
-    for _ in range(_DEPTH):
-        decoded = next((s for s in _syntax(key) if s != key), key)
-        if decoded == key:
-            break
-        key = decoded
-    return key
-
-
-def normalize_query_keys(text):
-    if len(text) > MAX_TEXT or "?" not in text or not ("%" in text or "&" in text):
-        return text
-    return _QUERY_KEY.sub(lambda m: m[1] + query_key(m[2]), text)
+    return final_text(key) or key
 
 
 def _blobs(text):
@@ -103,23 +129,30 @@ def _blobs(text):
     if "base64" in low:
         for m in _BASE64.finditer(text):
             yield m, m.group(1), "utf-8"
-    if "frombase64string" in low or (("powershell" in low or "pwsh" in low) and "-" in text):
+    if "frombase64string" in low or "-encodedcommand" in low or (("powershell" in low or "pwsh" in low) and "-" in text):
         for m in _PS_BLOB.finditer(text):
-            if m.group(1) or "powershell" in low or "pwsh" in low:
+            if m.group(1) or "powershell" in low or "pwsh" in low or m[0].lower().startswith("-encodedcommand"):
                 yield m, m.group(1) or m.group(2), "utf-8" if m.group(1) else "utf-16le"
 
 
 def _candidates(text, records_only, strict):
     if not records_only or text.lstrip().startswith(("%", "&")):
         yield from _syntax(text)
-    for attempts, (m, blob, enc) in enumerate(_blobs(text)):
+    blobs = _blobs(text)
+    if strict:
+        blobs = list(blobs)
+        starts = {m.start() for m, _, _ in blobs}
+        if any(m.start() not in starts for rx in (_BASE64_PREFIX, _PS_HINT) for m in rx.finditer(text)
+               if rx is _BASE64_PREFIX or m[0].lower().startswith(("frombase64string", "-encodedcommand"))):
+            raise DecodeLimit
+    for attempts, (m, blob, enc) in enumerate(blobs):
         if attempts >= _MAX_VIEWS:
             if strict:
                 raise DecodeLimit
             break
         if records_only and (m.re is not _BASE64 or text[:m.start()].strip() or text[m.end():].strip()):
             continue
-        decoded = _text_bytes(base64_bytes(blob), enc)
+        decoded = _text_bytes(base64_bytes(blob), enc, require_letter=not strict)
         if strict and not decoded:
             raise DecodeLimit
         yield decoded
@@ -129,6 +162,8 @@ def _candidates(text, records_only, strict):
         try:
             from voyager.analyzers.anomalies import powershell
         except (ImportError, OSError):
+            if strict:
+                raise DecodeLimit from None
             return
         items = powershell.decode_payloads(text, view_limit=_MAX_VIEWS)
         if strict and (len(items) == _MAX_VIEWS or not items):
@@ -179,7 +214,7 @@ def oversized_encoded(text):
     if len(text) <= MAX_TEXT:
         return False
     low = text.lower()
-    return bool(_PCT.search(text) or _HTML.search(text) or "base64" in low
+    return bool(_PCT.search(text) or _HTML.search(text) or "base64" in low or "-encodedcommand" in low
                 or (("powershell" in low or "pwsh" in low) and "-" in text))
 
 

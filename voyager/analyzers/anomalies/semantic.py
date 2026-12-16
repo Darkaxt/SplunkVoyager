@@ -150,12 +150,17 @@ def _commands(got):
     return [str(got[k]) for k in ("command", "command_line", "process") if got.get(k)]
 
 
-def read(raw):
+def read(raw, *, wrapped=None):
     """{rules, status, bytes, secret} of one raw event: the semantic rules it matches, an HTTP response's status class
     (4 for 4xx ...) and size, and whether it is a read of a secret. Cheap for events no keyword points to."""
     raw = str(raw or "")
+    out = _read(raw)
+    if wrapped is None:
+        wrapped = encoded.record_wrapper(raw)
+    if not wrapped:
+        return out
     texts = encoded.views(raw, records_only=True)
-    out = _read(next(texts))
+    next(texts)
     for text in texts:
         got = _read(text)
         out["rules"].extend(r for r in got["rules"] if r not in out["rules"])
