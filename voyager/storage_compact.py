@@ -1331,7 +1331,7 @@ def _compact_network_run_locked(nd: Path, log=None) -> dict:
             converted = True
         if not _report_valid(nd) and _view_valid(nd):
             from voyager import vendored
-            pa = vendored.dir()
+            pa = vendored.PA
             rep = nd / "report.html"
             rtmp = nd / "report.html.tmp"
             r = subprocess.run(

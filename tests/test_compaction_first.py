@@ -156,6 +156,19 @@ class CompactionFirst(unittest.TestCase):
             self.assertIsNone(self.wb.refresh_report("a-compacting", include_creds=False))
 
 
+class LegacyRunReport(unittest.TestCase):
+    def test_an_old_run_whose_report_page_must_be_rebuilt_does_not_stop_compaction(self):
+        from tests import test_storage_compact as tsc
+        with tempfile.TemporaryDirectory() as d:
+            nd = Path(d, "case", "network", "run-1")
+            nd.mkdir(parents=True)
+            tsc._make_valid_net_derived(nd)
+            (nd / "report.html").unlink()
+            (nd / "analysis.json").write_text(json.dumps({"units": []}), encoding="utf-8")   # an old run
+            res = sc.compact_network_run(nd, log=lambda m: None)     # raised AttributeError before
+            self.assertIn("bytes_after", res)
+
+
 class UpdateWaitsForCompaction(unittest.TestCase):
     def setUp(self):
         self.addCleanup(setattr, updater, "hold_hook", updater.hold_hook)
