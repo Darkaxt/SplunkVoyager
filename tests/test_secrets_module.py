@@ -222,7 +222,7 @@ class PairingTest(_Case):
         wrapped = json.dumps({"metadata": {"operation": "read", "actor": "collector@example.net",
                                            "path": "wrapper-only"}, "event": {"original": json.dumps(inner)}})
         self.assertEqual(self.titles([(10, AUDIT, wrapped)]),
-                         [("secrets.change", "svc-rotation@example.net changed 1 secret under example/",
+                         [("secrets.change", "svc-rotation@example.net changed 1 secret",
                            "revoked 1; from 192.0.2.11", 1)])
 
     def test_a_lease_renewal_is_of_the_secret_it_was_taken_on(self):
@@ -426,6 +426,52 @@ class AuditRoundTest(_Case):
         self.assertIn("; 2 events; ", got)
         got = self.blocks(self.md_of([special(10)]))
         self.assertIn("; 1 event; ", got)
+
+
+class AuditRound2Test(_Case):
+    """The audit of c494238 (#69, #71, #72, second round): each residual as the Auditor reproduced it."""
+
+    def test_69_the_mount_comes_from_the_store_path_alone_else_the_record_is_lacking(self):
+        for path in (None, ""):
+            d = {"time": _iso(10), "type": "response", "auth": {"display_name": "alice@example.net"},
+                 "request": {"operation": "read", "request_uri": "/entry-01/transport", "remote_address": "192.0.2.11"}}
+            if path is not None:
+                d["request"]["path"] = path
+            rec = (10, AUDIT, json.dumps(d))
+            for form in FORMS:
+                with self.subTest(path=path, form=form):
+                    self.assertEqual(self.findings([rec], form), [])
+                    self.assertIn("- **Coverage: secrets**: incomplete", self.md_of([rec], form))
+
+    def test_71_a_renewal_or_revoke_without_a_lease_id_is_of_an_unknown_secret(self):
+        rows = [store(10, "response", "renew", "sys/leases/renew", rid="r-1"),
+                store(11, "response", "renew", "sys/leases/renew", rid="r-2"),
+                store(12, "response", "revoke", "sys/leases/revoke", rid="r-3")]
+        for form in FORMS:
+            with self.subTest(form=form):
+                self.assertEqual([f["title"] for f in self.findings(rows, form)],
+                                 ["alice@example.net changed 1 secret", "alice@example.net accessed 2 secrets"])
+
+    def test_71_sign_ins_conflicting_at_the_latest_instant_give_no_method(self):
+        rows = [store(1, "response", "update", "auth/ldap/login", rid="r-a", mount_type="ldap",
+                      accessor="fixture-accessor-03"),
+                store(1, "response", "update", "auth/oidc/login", rid="r-b", mount_type="oidc",
+                      accessor="fixture-accessor-03"),
+                store(5, "response", "read", "example/entry-01", rid="r-c", accessor="fixture-accessor-03")]
+        for form in FORMS:
+            with self.subTest(form=form):
+                self.assertNotIn("signed in", self.findings(rows, form)[0]["detail"])
+                self.assertIn("signed in with oidc", self.findings(rows[1:], form)[0]["detail"])
+
+    def test_72_a_wrapped_record_has_its_own_time_else_the_event_time_never_the_collector_clock(self):
+        for native, want in ((False, 30), (True, 1)):
+            inner = json.loads(store(1, "response", "read", "example/entry-01", native=native)[2])
+            outer = {"time": _iso(12), "user": "collector@example.net", "event": {"original": json.dumps(inner)}}
+            for form in FORMS:
+                with self.subTest(native=native, form=form):
+                    got = self.findings([(30, AUDIT, json.dumps(outer))], form)
+                    self.assertEqual([(f["title"], f["t0"]) for f in got],
+                                     [("alice@example.net read 1 secret under example/", T0 + want)])
 
 
 if __name__ == "__main__":

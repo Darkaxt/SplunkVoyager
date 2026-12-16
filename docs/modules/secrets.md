@@ -53,10 +53,13 @@ it has that shape, so an unrelated line ("a lease to the queue", a bare `type`) 
   applies to responses only). The sign-in method is the `mount_type` of a login request (a path under `auth/` ending
   in `/login`), never of another mount. The lease id (`response.secret.lease_id`, `request.data.lease_id`) and the
   token's accessor (`auth.accessor`, `response.auth.accessor`) are references, kept masked. A record with an
-  `event.original` is read from that text alone (its own `time` included): the wrapper's keys never stand for it, even
+  `event.original` is read from that text alone: the wrapper's keys never stand for it, even
   when they look like an audit record (a collector's own operation), and a wrapper whose inner text is malformed or
-  not an audit record is not read at all (it counts as not read, so the coverage is incomplete).
-- *The path.* `request.path` is the secret's path; `request_uri` is the transport's and never stands for it. The
+  not an audit record is not read at all (it counts as not read, so the coverage is incomplete). The time is the
+  audit record's own (inside a wrapper, the inner record's), else the event's time; never the wrapper's own time
+  field (a collector's clock).
+- *The path.* `request.path` is the secret's path; `request_uri` is the transport's and never stands for it: a
+  record without a `request.path` is lacking (not read, so the coverage is incomplete). The
   path loses its query and fragment and its transport escaping is undone once (`example%2Fentry-01` is
   `example/entry-01`). The mount is its first segment when that is plainly a name followed by a slash; a malformed
   escape, a path still escaped after decoding (escaped twice) or a path with no mount gives none, and the secret is
@@ -89,11 +92,12 @@ in `$`) are read and give no finding: no person used rights there.
 - An operation succeeded at its earliest successful response, not at its request.
 - A lease's renewal or revocation is of the secret its lease was taken on strictly before it (the lease's success
   time; a lease at the same instant or later is not its own): that secret and its mount, with the lease's records in
-  its proof. Without one, the secret is not known and no mount is told (the store's `sys/` lease endpoint is never a
-  secret's mount).
+  its proof. Without one, or without a lease id, the secret is not known: no mount is told and each such operation
+  is a secret of its own (the store's `sys/` lease endpoint is never a secret or its mount).
 - An operation's sign-in is the latest successful login of the same masked accessor whose success is strictly
-  before it, found by bisection; a login succeeding at the same instant or later gives none. The login's records are
-  in the operation's proof.
+  before it, found by bisection; a login succeeding at the same instant or later gives none. When several logins
+  succeed at that latest instant with different methods, the method is not known and none is told. The login's
+  records are in the operation's proof.
 - Episodes: one actor's operations of one class in one source more than an hour apart are separate findings (a
   time window, never a count).
 

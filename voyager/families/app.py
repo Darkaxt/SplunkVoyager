@@ -281,7 +281,7 @@ class App(Family):
     explicit_json_paths = True
     fields = ("time", "level", "thread", "component", "message", "user", "client_ip", "url", "session", "error",
               "action", "object", "outcome", "event", "external_session", "audit_phase", "request_id", "auth_method",
-              "lease_id", "accessor", "role", "target_account", "store_path")
+              "lease_id", "accessor", "role", "target_account", "store_path", "audit_time")
     identity_fields = ("user", "client_ip")
     aliases = {
         "time": ("time", "timestamp", "@timestamp", "@t", "msg@time", "event@timestamp", "ts", "timestamp_iso",
@@ -866,4 +866,7 @@ def _api_audit(raw):
         ("auth_method", req.get("mount_type") if login else None),
         ("lease_id", _obj(resp.get("secret")).get("lease_id") or _obj(req.get("data")).get("lease_id")),
         ("accessor", auth.get("accessor") or _obj(resp.get("auth")).get("accessor")),
-        ("time", ev.get("time") if wrapped else None)) if isinstance(v, str) and v)
+        ("time", ev.get("time") if wrapped else None),
+        # the audit record's own time apart (inside a wrapper, the inner record's), so a wrapper's own time key,
+        # which a keyed field reads first, never stands for it
+        ("audit_time", ev.get("time"))) if isinstance(v, str) and v)

@@ -97,6 +97,14 @@ def _native(f, r):
     return t if t is not None and t > 1e8 else r["t"]
 
 
+def _audit_time(f, src, r):
+    """A store audit's own time (inside a wrapper, the inner record's), else the event's: never a wrapper's own time
+    field (a collector's clock)."""
+    v = f.get("audit_time") if src.get("audit_time") == "text: audit record" else None
+    t = common.to_epoch(v) if v else None
+    return t if t is not None and t > 1e8 else r["t"]
+
+
 def _cn(name):
     """A directory name's own account name (its first CN); a distinguished name without one is no name (the SID
     stands for it); a plain name as logged."""
@@ -159,7 +167,7 @@ class Secrets(Analyzer):
 
     def observe(self, con, run, r):
         kind, f = self._typed(r), r["fields"]
-        t = _native(f, r)
+        t = _audit_time(f, r["src"], r) if kind == "store" else _native(f, r)
         if t is None:
             return "lacking"
         base = {"idx": r["idx"], "st": r["st"], "rec": _record_key(r)}
@@ -196,8 +204,9 @@ class Secrets(Analyzer):
         return True
 
     def _store(self, con, run, r, f, t, base):
-        # the store's own request path, else the URL; told by its plain mount only
-        actor, op, raw = _text(f, "user"), _text(f, "action").lower(), _text(f, "store_path") or _text(f, "url")
+        # the store's own request path alone (a request URI is the transport's, never the secret's); told by its
+        # plain mount only
+        actor, op, raw = _text(f, "user"), _text(f, "action").lower(), _text(f, "store_path")
         if not actor or not op or not raw:
             return "lacking"                         # an audit record it cannot tell: never a zero
         path = _store_path(raw)
@@ -274,6 +283,20 @@ class Secrets(Analyzer):
         i = bisect_left(rows, (t,)) - 1 if rows else -1
         return rows[i] if i >= 0 else None
 
+    @staticmethod
+    def _signed_in(rows, t):
+        """The sign-in strictly before t: the successful logins at the latest such instant, found by bisection, as
+        ((method, client), their operations); None when there is none or they disagree on the method (which one it was
+        is not known). A client is told only when they agree on it."""
+        i = bisect_left(rows, (t,)) - 1 if rows else -1
+        if i < 0:
+            return None
+        same = rows[bisect_left(rows, (rows[i][0],)):i + 1]
+        if len({x[1] for x in same}) > 1:
+            return None
+        clients = {x[2] for x in same}
+        return (same[0][1], clients.pop() if len(clients) == 1 else ""), [x[3] for x in same]
+
     def _store_findings(self, rows):
         ops = self._operations(rows)
         # the successful sign-ins by session (the token's masked accessor) at their success time, and the leases
@@ -292,19 +315,20 @@ class Secrets(Analyzer):
         for p in ops:
             b = p["b"]
             # a lease's renewal or revocation is of the secret it was taken on before it: that secret and its mount,
-            # with the lease's records as its support; without one, the secret is not known (its path is the store's
-            # lease endpoint, not a secret)
-            if p["lease"] and b["op"] in ("renew", "revoke"):
-                src = self._earlier(leases.get(p["lease"]), p["t"])
+            # with the lease's records as its support; without one (or without a lease id) the secret is not known:
+            # no mount, and never an identity from its path (the store's lease endpoint, not a secret)
+            if b["op"] in ("renew", "revoke"):
+                src = self._earlier(leases.get(p["lease"]), p["t"]) if p["lease"] else None
                 if src is not None:
                     taken = ops[src[1]]
                     p.update(object=taken["object"], mount=taken["mount"], support=list(taken["recs"]))
                 else:
-                    p.update(object=("lease", p["lease"]), mount=None)
-            login = self._earlier(logins.get((b["idx"], b["st"], p["session"])), p["t"]) if p["session"] else None
-            p["signed_in"] = login[1:3] if login else None
-            if login:
-                p["support"] = p["support"] + list(ops[login[3]]["recs"])
+                    p.update(object=("lease", p["lease"]) if p["lease"] else ("unknown", b["rec"], p["first"]["occ"]),
+                             mount=None)
+            got = self._signed_in(logins.get((b["idx"], b["st"], p["session"])), p["t"]) if p["session"] else None
+            p["signed_in"] = got[0] if got else None
+            if got:
+                p["support"] = p["support"] + [o for k in got[1] for o in ops[k]["recs"]]
         groups = defaultdict(list)
         for p in ops:
             b = p["b"]
