@@ -3,15 +3,15 @@
 Each material claim the report makes names the exact observed witnesses that support it and those that oppose it,
 taken from the decision that produced it, never from shared time alone:
 
-- `use`: an exposed password (or token) was used. Only a logon of its account that the temporal engine accepted
-  from the exposure (status confirmed) shows use, on the exact landing witness. Other activity of the account after
-  the exposure, or a hop the engine rates only plausible, makes use "possible", never shown. A logon after a reset is
-  the account's, not the exposed password's: the reset opposes the exposed password. Resets oppose a password,
-  revocations or expiry a token, each only for its own kind. Exposure alone is "not shown".
+- `use`: an exposed password (or token) was used. The engine links an exposure to later activity by account
+  identity only, so a logon or other activity of the account makes use of that very credential "possible", on the
+  exact witness, never shown. A reset of a password (revocation or expiry of a token, each only for its own kind)
+  between the exposure and the account's first logon opposes it; a failed logon does not. Exposure alone is
+  "not shown". Each hop carries the engine's decision about its own destination.
 - `request` / `execution`: a request with no observed effect stays a request ("not shown"); an execution is an
   observation seen running as a process, preceded by what the engine accepted as leading to it (a request, a logon).
 - `verdict`: the behaviour engine's competing explanations with its own decision (lead, eliminated, ...); an
-  explanation's contradictions are opposed by the other side's witnesses, with the contradiction as the reason.
+  explanation's contradictions are given as the engine states them, with no witness (it keeps none for them).
 
 A witness is one observation at one exact time, with its source, episodes and the proof reference of that very event
 (the occurrence's own reference, or the exact event read back from the store). A witness two claims share is one
@@ -104,12 +104,11 @@ def build(ev_model, beh=None, meta=None, creds=()):
     out_hops, in_hops = defaultdict(list), defaultdict(list)
     landing, seen = {}, set()
     for h in hyps.values():
-        st = str(h.get("status") or "")
-        if st not in ("confirmed", "plausible", "used_after_reset"):
-            continue
         for hp in h.get("hops") or ():
             k = (hp.get("from_obs"), hp.get("to_obs"), hp.get("t0"))
-            if k in seen or hp.get("t0") is None:
+            # each hop carries the engine's decision about its own destination, not the path it was read from
+            st = str((hyps.get(hp.get("to_obs")) or {}).get("status") or "")
+            if k in seen or hp.get("t0") is None or st not in ("confirmed", "plausible", "used_after_reset"):
                 continue
             seen.add(k)
             hp = dict(hp, status=st)
@@ -117,16 +116,12 @@ def build(ev_model, beh=None, meta=None, creds=()):
             in_hops[hp["to_obs"]].append(hp)
             landing.setdefault(hp["to_obs"], hp["t0"])
 
-    # what can oppose use, by account, read once
-    revs, fails = defaultdict(list), defaultdict(list)
+    # what opposes use of a credential itself: its reset (password) or revocation/expiry (token), by account, read once
+    revs = defaultdict(list)
     for oid, o in obs.items():
-        k = str(o.get("kind") or "")
-        if k == "revocation" and o.get("t0") is not None:
+        if str(o.get("kind") or "") == "revocation" and o.get("t0") is not None:
             for a in accts.get(oid) or ():
                 revs[a].append((float(o["t0"]), oid, str(o.get("revocation_kind") or "").lower()))
-        elif k in temporal._LOGON_KINDS and str(o.get("outcome") or "") == temporal.OUTCOME_FAILED:
-            for a in accts.get(oid) or ():
-                fails[a].append(oid)
 
     claims = []
 
@@ -153,9 +148,11 @@ def build(ev_model, beh=None, meta=None, creds=()):
         after = [hp for hp in hops if hp["status"] == "used_after_reset"]
         other = [hp for hp in hops if hp not in logon and hp not in after
                  and str(obs[hp["to_obs"]].get("outcome") or "") in _EFFECT]
+        # the engine ties these to the exposure by account identity only: they show the ACCOUNT logged on or was
+        # active, never which password or token it used, so use of the exposed one stays possible, not shown
         first_use = min((hp["t0"] for hp in logon), default=None)
         support = [edge(oid, t_exp, "exposure", "exposed here")]
-        support += [edge(hp["to_obs"], hp["t0"], "use", hp.get("reason") or "logon with it") for hp in logon]
+        support += [edge(hp["to_obs"], hp["t0"], "account logon", hp.get("reason") or "") for hp in logon]
         support += [edge(hp["to_obs"], hp["t0"], "account activity", hp.get("reason") or "") for hp in other]
         kinds = temporal._TOKEN_SESSION_REV_KINDS if token else temporal._PASSWORD_INVALIDATING_KINDS
         resets = {(t, rid) for a in accts.get(oid) or () for t, rid, rk in revs.get(a, ())
@@ -171,18 +168,16 @@ def build(ev_model, beh=None, meta=None, creds=()):
                                    summary=f"{what} reset"))
             else:
                 oppose.append(edge(rid, rt, "reset", "reset after the exposure"))
-        if first_use is None and not token:
-            for fid in dict.fromkeys(f for a in accts.get(oid) or () for f in fails.get(a, ())):
-                oppose.append(edge(fid, _first_t(obs[fid], t_exp), "failed", "logon of the account failed"))
-        if logon:
-            status, text = "shown", f"The {name} was used to log on"
-        elif after:
-            support += [edge(hp["to_obs"], hp["t0"], "logon after reset", hp.get("reason") or "") for hp in after]
-            status, text = "against", f"The {name} was reset after it was exposed; the account logged on after the reset"
-        elif [e for e in oppose if e]:
-            status, text = "against", f"The {name} was exposed; its use is contradicted"
-        elif other:
-            status, text = "possible", f"The {name} was exposed and the account was active afterwards; its use is not shown"
+        support += [edge(hp["to_obs"], hp["t0"], "logon after reset", hp.get("reason") or "") for hp in after]
+        if [e for e in oppose if e]:
+            status, text = "against", f"The {name} was reset after it was exposed, before the account logged on" + (
+                "; the account logged on after the reset" if after else "")
+        elif logon:
+            status, text = "possible", (f"The account logged on after the {name} was exposed; "
+                                        f"use of that {what} itself is not established")
+        elif other or after:
+            status, text = "possible", (f"The account was active after the {name} was exposed; "
+                                        f"use of that {what} itself is not established")
         else:
             status, text = "not shown", f"The {name} was exposed; no use of it was found"
         add("use", status, text, support, oppose, cred=ref)
@@ -235,12 +230,14 @@ def build(ev_model, beh=None, meta=None, creds=()):
                 if s in obs]
     for x in exps:
         mine = [e for e in sup(x, "support", str(x.get("confidence_reason") or "")) if e]
-        contra = "; ".join(_json_list(x, "contradictions"))
-        others = [e for y in exps if y is not x for e in sup(y, "against", contra) if e] if contra else []
-        if not mine and not others:
-            continue                        # no witness either way: nothing to claim
+        # the engine states what contradicts an explanation but keeps no observation for it: the reasons are given
+        # as they are, with no witness, never another explanation's observations in their place
+        contra = _json_list(x, "contradictions")
+        if not mine and not contra:
+            continue                        # nothing either way: nothing to claim
         status = _VERDICT.get(str(x.get("verdict") or ""), "possible")
-        add("verdict", status, str(x.get("title") or x.get("kind")), mine, others, exp=str(x.get("exp_id") or ""))
+        add("verdict", status, str(x.get("title") or x.get("kind")), mine, [], exp=str(x.get("exp_id") or ""),
+            contradictions=contra)
 
     # one claim per thing said: the same request or execution merges its witnesses
     merged, by = [], {}

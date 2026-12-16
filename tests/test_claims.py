@@ -76,8 +76,9 @@ class ExposureAndUseTest(unittest.TestCase):
         obs = [_exposed(t=3000.0), _logon("O_USE", 0, occ=occ)]
         out = _claims(_model(obs, [_enables("O_EXP", "O_USE")], "O_EXP"))
         c = _by_kind(out, "use")[0]
-        self.assertEqual(c["status"], "shown")
-        use = [e for e in c["support"] if e["role"] == "use"]
+        self.assertEqual(c["status"], "possible")         # the account logged on; which password is not known
+        self.assertIn("itself is not established", c["text"])
+        use = [e for e in c["support"] if e["role"] == "account logon"]
         self.assertEqual(len(use), 1, c)
         w = _w(out, use[0]["w"])
         # the first logon at or after the exposure is occurrence 17: its own proof, beyond a 16-item preview
@@ -87,10 +88,10 @@ class ExposureAndUseTest(unittest.TestCase):
         obs = [_exposed(), _logon("O_RARE", 1500.0, source="vpn · log", host="gw01.example",
                                   occurrences=[(1500.0, 1500.0, 1, "sample_ev:rare1")])]
         out = _claims(_model(obs, [_enables("O_EXP", "O_RARE")], "O_EXP"))
-        w = _w(out, [e for e in _by_kind(out, "use")[0]["support"] if e["role"] == "use"][0]["w"])
+        w = _w(out, [e for e in _by_kind(out, "use")[0]["support"] if e["role"] == "account logon"][0]["w"])
         self.assertEqual((w["source"], w["ref"]), ("vpn · log", "sample_ev:rare1"))
 
-    def test_reset_before_attempted_use_opposes_use(self):
+    def test_reset_opposes_use_and_a_failed_logon_does_not(self):
         rev = {"obs_id": "O_REV", "kind": "revocation", "revocation_kind": "password_reset", "subject_typ": "account",
                "subject_val": "acct_a", "target_typ": "account", "target_val": "acct_a", "source": "dir · audit",
                "time_kind": "point", "t0": 2000.0, "t1": 2000.0, "outcome": "effect",
@@ -101,14 +102,14 @@ class ExposureAndUseTest(unittest.TestCase):
         c = _by_kind(out, "use")[0]
         self.assertEqual(c["status"], "against")
         opp = {(e["role"], _w(out, e["w"])["obs"], _w(out, e["w"])["ref"]) for e in c["oppose"]}
-        self.assertEqual(opp, {("reset", "O_REV", "auth:rst1"), ("failed", "O_FAIL", "auth:f1")})
-        self.assertNotIn("use", {e["role"] for e in c["support"]})
+        self.assertEqual(opp, {("reset", "O_REV", "auth:rst1")})
+        self.assertNotIn("account logon", {e["role"] for e in c["support"]})
 
     def test_witness_without_kept_proof_is_marked_unavailable(self):
         # a two-event span: its last event's own row is not kept, and no store can read it back
         obs = [_exposed(t=2010.0), _logon("O_USE", 0, occ=[(2000.0, 2050.0, 2, "auth:first")])]
         out = _claims(_model(obs, [_enables("O_EXP", "O_USE")], "O_EXP"))
-        w = _w(out, [e for e in _by_kind(out, "use")[0]["support"] if e["role"] == "use"][0]["w"])
+        w = _w(out, [e for e in _by_kind(out, "use")[0]["support"] if e["role"] == "account logon"][0]["w"])
         self.assertEqual((w["t"], w["ref"], w["proof"]), (2050.0, "", "unavailable"))
 
 
@@ -149,7 +150,7 @@ class RequestAndExecutionTest(unittest.TestCase):
 
 
 class VerdictTest(unittest.TestCase):
-    def test_one_witness_supports_one_side_and_opposes_the_other(self):
+    def test_contradiction_is_stated_without_borrowing_rival_witnesses(self):
         obs = [_exposed(), _logon("O_USE", 1500.0, occurrences=[(1500.0, 1500.0, 1, "auth:u1")])]
         ev = _model(obs, [_enables("O_EXP", "O_USE")], "O_EXP")
         beh = {"explanations": [
@@ -163,9 +164,8 @@ class VerdictTest(unittest.TestCase):
         ben = next(c for c in out["claims"] if c["kind"] == "verdict" and c["exp"] == "EXP-b")
         self.assertEqual((comp["status"], comp["oppose"]), ("shown", []))
         self.assertEqual(comp["support"][0]["reason"], "logon with the password")
-        self.assertEqual(ben["status"], "against")
-        self.assertEqual([e["w"] for e in comp["support"]], [e["w"] for e in ben["oppose"]])
-        self.assertEqual({e["reason"] for e in ben["oppose"]}, {"observed exploitation"})
+        # the contradiction keeps no observation: it is stated, never backed by the rival's witnesses
+        self.assertEqual((ben["status"], ben["oppose"], ben["contradictions"]), ("against", [], ["observed exploitation"]))
         self.assertEqual(len({w["id"] for w in out["witnesses"]}), len(out["witnesses"]))
 
     def test_eliminated_explanation_is_never_shown(self):
@@ -186,8 +186,8 @@ class AuditRegressionTest(unittest.TestCase):
                "occurrences": [(1500.0, 1500.0, 1, "sample_ev:a1")], "summary": "Command ran"}
         out = _claims(_model([_exposed(), run], [_enables("O_EXP", "O_ACT")], "O_EXP"))
         c = _by_kind(out, "use")[0]
-        self.assertNotEqual(c["status"], "shown", c)
-        self.assertNotIn("use", {e["role"] for e in c["support"]})
+        self.assertEqual(c["status"], "possible", c)
+        self.assertEqual({e["role"] for e in c["support"]}, {"exposure", "account activity"})
 
     def test_password_reset_does_not_oppose_a_token(self):
         rev = {"obs_id": "O_REV", "kind": "revocation", "revocation_kind": "password_reset", "subject_typ": "account",
@@ -216,6 +216,18 @@ class AuditRegressionTest(unittest.TestCase):
         out = _claims(_model([lg, run], [_enables("O_LG", "O_RUN", ent="host:web01.example")], "O_LG"))
         roles = [(e["role"], _w(out, e["w"])["obs"]) for e in _by_kind(out, "execution")[0]["support"]]
         self.assertEqual(roles, [("logon", "O_LG"), ("execution", "O_RUN")])
+
+    def test_a_shared_hop_takes_its_own_destination_decision(self):
+        from voyager.analyzers.incident import claims
+        hop_a = {"from_obs": "O_EXP", "to_obs": "O_A", "t0": 1500.0, "reason": "logon", "edge_kind": "enables"}
+        hop_b = {"from_obs": "O_A", "to_obs": "O_B", "t0": 1600.0, "reason": "next", "edge_kind": "enables"}
+        ev = {"observations": [_exposed(), _logon("O_A", 1500.0, occurrences=[(1500.0, 1500.0, 1, "auth:a")]),
+                               _logon("O_B", 1600.0, host="db01.example", occurrences=[(1600.0, 1600.0, 1, "auth:b")])],
+              "inference": {"hypotheses": {      # the downstream path, read first, is only plausible
+                  "O_B": {"status": "plausible", "hops": [hop_a, hop_b]},
+                  "O_A": {"status": "confirmed", "hops": [hop_a]}}}}
+        c = _by_kind(claims.build(ev), "use")[0]
+        self.assertEqual([e["role"] for e in c["support"]], ["exposure", "account logon"])
 
     def test_no_temporal_model_makes_no_claims(self):
         from voyager.analyzers.incident import claims
@@ -269,7 +281,7 @@ class ProductionStoreTest(unittest.TestCase):
             ev_in["anchor_obs_id"], ev_in["observations"], links=ev_in["links"], aliases=ev_in["aliases"],
             compromised_hosts=ev_in["compromised_hosts"], witness_resolver=ev_in["witness_resolver"])
         out = _claims(ev_model)
-        uses = [e for c in _by_kind(out, "use") for e in c["support"] if e["role"] == "use"]
+        uses = [e for c in _by_kind(out, "use") for e in c["support"] if e["role"] == "account logon"]
         landed = {(_w(out, e["w"])["t"], _w(out, e["w"])["ref"]) for e in uses}
         self.assertIn((base_t + 25.0, "auth:t_l_25"), landed, out)
         self.assertNotIn("ScopePass99!", json.dumps(out))

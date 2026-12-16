@@ -4115,7 +4115,11 @@
           el("span", { class: "badge b-claim", text: c.id + " · " + (status[c.status] || c.status) }),
           el("span", { class: "dk-card-title", text: c.text })),
         side("Supports:", c.support),
-        side("Against:", c.oppose)));
+        side("Against:", c.oppose),
+        (c.contradictions || []).length ? el("div", { class: "dk-claim-side" },
+          el("span", { class: "dk-ans-lbl", text: "Contradicted by:" }),
+          ...c.contradictions.map((t) => el("span", { class: "dk-wit noproof", text: t + " · no witness kept" })))
+          : null));
     }
   }
 
