@@ -48,3 +48,7 @@ patch the package only for names the workbench calls through it (`inspect_invest
   window included, before the rebuild), one legacy part import, one prune round. Windows committed by an
   earlier job are resumed, not redone, and never count as a unit, so a restarted job yields after its first
   new window (#64).
+- The final rebuild of a conversion (`network_stream.refresh(final=True)`) records each finished phase (analysis,
+  attack store, report view, HTML report) in `.convert/refresh.json`, keyed by the store's groups and windows.
+  A waiting update is honoured between phases; the next call skips the recorded phases while their results are
+  there, and the record is removed once the rebuild is whole. The analysis phase itself is not interruptible.

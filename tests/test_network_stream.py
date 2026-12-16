@@ -404,6 +404,49 @@ class StreamTest(unittest.TestCase):
         self.assertFalse((export / part).exists())
         self.assertEqual(evidence(), before)
 
+    def test_final_rebuild_stops_after_a_phase_and_resumes_without_redoing_it(self):
+        """A conversion asked to stop after the final rebuild's first phase (the analysis) stops there; the next call
+        resumes from the phases done, does not build the analysis again, and installs what an uninterrupted
+        conversion does."""
+        import shutil
+        from voyager import storage_compact as sc
+        bd = Path(self.tmp.name, "network", "old")
+        self.batch(bd)
+        ref = Path(self.tmp.name, "ref", "network", "old")
+        shutil.copytree(bd, ref)
+        self.assertFalse(sc.compact_network_run(ref, log=lambda m: None).get("failed"))
+        windows = len(json.loads((bd / "export" / "manifest.json").read_text(encoding="utf-8"))["windows"])
+        calls = []
+
+        def after_window():                         # every window goes on; the first rebuild phase stops it
+            calls.append(1)
+            return len(calls) <= windows
+        res = network_stream.convert_export(bd, log=lambda m: None, after_window=after_window)
+        self.assertEqual(len(calls), windows + 1)
+        self.assertTrue(res["aborted"] and not res["failed"], res)
+        self.assertEqual(res["reason"], "stopped in the final rebuild; resumed next time")
+        stage = bd / network_stream.CONVERT_DIR
+        self.assertEqual(json.loads((stage / "refresh.json").read_text(encoding="utf-8"))["done"], ["analysis"])
+        self.assertFalse((bd / "stream.db").exists())                   # nothing installed yet
+
+        ass, pan = network_stream._modules()
+
+        class NoAnalysis:                           # the analyzer, refusing to build the analysis again
+            def __getattr__(self, name):
+                return getattr(pan, name)
+
+            def build_report(self, *a, **k):
+                raise AssertionError("the analysis was built again")
+        with unittest.mock.patch.object(network_stream, "_modules", return_value=(ass, NoAnalysis())):
+            res = sc.compact_network_run(bd, log=lambda m: None)
+        self.assertTrue(res.get("converted") and not res.get("failed"), res)
+        self.assertFalse((bd / "refresh.json").exists() or (stage / "refresh.json").exists())
+        self.assertEqual(self.pairs(bd), self.pairs(ref))
+        for k in ("sources", "callbacks", "targets", "categories", "credentials"):
+            self.assertEqual(findings_store.read_all(bd).get(k), findings_store.read_all(ref).get(k), k)
+        a, b = (json.loads((x / "analysis.view.json").read_text(encoding="utf-8")) for x in (bd, ref))
+        self.assertEqual(len(a.get("units", [])), len(b.get("units", [])))
+
     def test_old_export_run_kept_when_a_window_does_not_add_up(self):
         from voyager import exportfiles, storage_compact as sc
         bd = Path(self.tmp.name, "network", "old")

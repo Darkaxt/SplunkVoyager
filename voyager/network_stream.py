@@ -278,9 +278,18 @@ def _crawl_units(con, report, final):
                                                "occurrences": occ, "voyager_summary": True})
 
 
-def refresh(run_dir, log=None, final=False):
+REFRESH_RECORD = "refresh.json"    # a final rebuild's finished phases, while it is not finished (resumed from)
+# each phase of a final rebuild and what it leaves (any one of them) when it is done
+_PHASES = (("analysis", ("analysis.json", "analysis.json.gz")), ("attack store", ("attack.db",)),
+           ("report view", ("analysis.view.json",)), ("HTML report", ("report.html",)), ("findings", ()))
+
+
+def refresh(run_dir, log=None, final=False, after_phase=None):
     """Analysis, attack store, report view, HTML report and findings from stream.db as it is now (final: the
-    whole range is pulled)."""
+    whole range is pulled). A final rebuild records each phase it finishes in refresh.json, keyed by the store's
+    windows and groups: called again on the same store it skips those phases (their results still there), so
+    after_phase() returning False after a phase stops it (returns False) and the next call resumes there. The
+    record is removed once every phase is done. Returns True when the rebuild is whole."""
     progress.stage("Final analysis from the stream" if final else "Analysis from the stream: refreshing")
     log = log or (lambda m: print(m, file=sys.stderr, flush=True))
     nd = Path(run_dir).resolve()
@@ -290,41 +299,79 @@ def refresh(run_dir, log=None, final=False):
     ass, pan = _modules()
     from voyager import attack_store
     t0 = time.time()
+    rec_path = nd / REFRESH_RECORD
     con = sqlite3.connect(db, timeout=60)
     try:
         con.execute("BEGIN")                                     # one snapshot for both passes
         digest = hashlib.sha256()
         for row in con.execute(f"SELECT id, site, uri_path, uri_query, {GRP_COLS} FROM grp ORDER BY id"):
             digest.update(json.dumps(row).encode("utf-8", "surrogatepass"))
-
-        def items():
-            for row in con.execute(f"SELECT id, site, uri_path, uri_query, {GRP_COLS} FROM grp ORDER BY id"):
-                yield from ass.analyze_record(_record(row), row[0], DEPTH)
-        report = pan.build_report(items(), str(db), digest.hexdigest())
+        key = hashlib.sha256((digest.hexdigest() + json.dumps(con.execute(
+            "SELECT run, n, records, finished FROM pull_window ORDER BY run, n").fetchall())).encode()).hexdigest()
+        done = []
+        if final:
+            try:
+                rec = json.loads(rec_path.read_text(encoding="utf-8"))
+                if rec.get("key") == key and isinstance(rec.get("done"), list):
+                    done = [p for p, outs in _PHASES if p in rec["done"] and any((nd / o).exists() for o in outs)]
+            except (OSError, ValueError):
+                pass
+        report = None
+        if "analysis" not in done:
+            def items():
+                for row in con.execute(f"SELECT id, site, uri_path, uri_query, {GRP_COLS} FROM grp ORDER BY id"):
+                    yield from ass.analyze_record(_record(row), row[0], DEPTH)
+            report = pan.build_report(items(), str(db), digest.hexdigest())
         con.execute("COMMIT")
-        _crawl_units(con, report, final)
+        if report is not None:
+            _crawl_units(con, report, final)
     finally:
         con.close()
+    if done:
+        log(f"[{datetime.now():%H:%M:%S}] Final analysis resumed: {', '.join(done)} already done")
     out = nd / "analysis.json"
-    tmp = nd / "analysis.json.tmp"
-    with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
-        json.dump(report, fh, ensure_ascii=False, indent=2, allow_nan=False)
-        fh.write("\n")
-    os.replace(tmp, out)
-    del report
-    attack_store.build(out, log=log)
-    nf.view(out, log=log)
-    rep = nd / "report.html"
-    rtmp = nd / "report.html.tmp"
-    r = subprocess.run([sys.executable, "-I", str(PA / "report_builder.py"), str(nd / "analysis.view.json"),
-                        "-o", str(rtmp)], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
-                       encoding="utf-8", errors="replace")
-    if r.returncode != 0:
-        raise RuntimeError(f"HTML report failed: {r.stderr.strip()[-2000:]}")
-    os.replace(rtmp, rep)
+
+    def finished(phase):
+        """Record a finished phase; False when the caller wants the rebuild stopped here."""
+        if not final:
+            return True
+        done.append(phase)
+        _write_json(rec_path, {"key": key, "done": done})
+        return after_phase is None or bool(after_phase())
+
+    if report is not None:
+        tmp = nd / "analysis.json.tmp"
+        with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
+            json.dump(report, fh, ensure_ascii=False, indent=2, allow_nan=False)
+            fh.write("\n")
+        os.replace(tmp, out)
+        del report
+        if not finished("analysis"):
+            return False
+    if "attack store" not in done:
+        attack_store.build(out, log=log)
+        if not finished("attack store"):
+            return False
+    if "report view" not in done:
+        nf.view(out, log=log)
+        if not finished("report view"):
+            return False
+    if "HTML report" not in done:
+        rep = nd / "report.html"
+        rtmp = nd / "report.html.tmp"
+        r = subprocess.run([sys.executable, "-I", str(PA / "report_builder.py"), str(nd / "analysis.view.json"),
+                            "-o", str(rtmp)], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+                           encoding="utf-8", errors="replace")
+        if r.returncode != 0:
+            raise RuntimeError(f"HTML report failed: {r.stderr.strip()[-2000:]}")
+        os.replace(rtmp, rep)
+        if not finished("HTML report"):
+            return False
     nf.iocs(out, nd / "findings")
     (nd / "analysis.mode.json").write_text(json.dumps({"mode": "matched-only", "reason": "stream"}), encoding="utf-8")
+    rec_path.unlink(missing_ok=True)
     log(f"[{datetime.now():%H:%M:%S}] Analysis refreshed in {time.time() - t0:,.1f} s")
+    return True
 
 
 CONVERT_DIR = ".convert"       # an export-era run's store while it is converted (removed once done)
@@ -711,7 +758,8 @@ def convert_export(run_dir, stop=None, log=None, after_window=None):
     make is refused. stop() between windows stops it (the store kept so far is resumed while the export is
     unchanged); after_window() is called after each newly committed window (never for one committed before) and
     stops it the same way when it returns False, so a job yields after one window, the last one included, before
-    the rebuild. Returns {converted, removed, aborted, failed, reason}."""
+    the rebuild; it is called again after each phase of the final rebuild, which the next call resumes after the
+    phases already done. Returns {converted, removed, aborted, failed, reason}."""
     from voyager import findings_store
     from voyager.network.merge import _rows
     log = log or (lambda m: None)
@@ -800,7 +848,8 @@ def convert_export(run_dir, stop=None, log=None, after_window=None):
             sink.close()
         if not _proven(stage / "stream.db", man):
             return fail("its store does not hold every window")
-        refresh(stage, log, final=True)
+        if not refresh(stage, log, final=True, after_phase=after_window):
+            return {**out, "aborted": True, "reason": "stopped in the final rebuild; resumed next time"}
         why = _preserved(nd, stage, stage / COMPARE_DB)
         if why:
             return fail(why)
