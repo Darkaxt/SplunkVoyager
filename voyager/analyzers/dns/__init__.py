@@ -8,6 +8,7 @@ zeek/zeek 8cef11e scripts/base/protocols/{conn,dns}/main.zeek (conn_state, the a
 the answer's time, ts as the connection's first packet), elastic/integrations 3b8ed43 packages/zeek/data_stream/
 {dns,connection} and packages/netflow ingest pipelines (grouped dns.answers; orig_ip_bytes/resp_ip_bytes as
 source.bytes/destination.bytes on the wire, orig_bytes/resp_bytes the payload)."""
+import hashlib
 import ipaddress
 import json
 import re
@@ -16,7 +17,7 @@ from collections import Counter, defaultdict
 from urllib.parse import unquote
 
 from voyager import common
-from voyager.analyzers.base import Analyzer, record_key, record_text
+from voyager.analyzers.base import Analyzer, record_text
 
 # a TTL is followed at most this long (the join window); an answer that logs no TTL is followed this long, and says so
 JOIN_WINDOW = 3600.0
@@ -204,11 +205,22 @@ def _ttl(v):
     return t if t >= 0 else None
 
 
-def _least(ttls):
-    """The least TTL a chain or vector logged (#58): any link at 0 gives no interval; unknown only when no link
-    logged one."""
+def _bound(ttls):
+    """(bound, unknown) of a chain or vector's TTLs (#58): every link that logged none counts UNKNOWN_TTL, so the bound
+    is the least of the logged TTLs and, when any link logged none, UNKNOWN_TTL; unknown says whether no link ("all")
+    or only some ("part") logged one, None when all did. A link at 0 gives no interval."""
     known = [t for t in ttls if t is not None]
-    return min(known) if known else None
+    if len(known) == len(ttls):
+        return min(known), None
+    return min(known + [UNKNOWN_TTL]), "part" if known else "all"
+
+
+def _record_key(r):
+    """The DNS record's identity (#62): a hash of where it was logged (index, source, host) and the text read, so
+    copies of one event in several encodings are one and the same text from two sensors is two. The origin is in the
+    hash only: no host is kept in a body. Identity keeps the shared text-only key (#65)."""
+    text = f"{r['idx']}\x1f{r['st']}\x1f{r['host']}\x1f{record_text(r)}"
+    return hashlib.sha1(text.encode("utf-8", "replace")).hexdigest()[:16]
 
 
 def _native(f):
@@ -220,47 +232,52 @@ def _native(f):
 
 
 def _answers(obj, question):
-    """([(address, ttl or None, via names or None when the chain is not shown)], malformed) the response maps the
-    question to. Grouped answers (owner, type, data, ttl) are followed through explicit CNAME owner->target edges to a
-    terminal A/AAAA whose address family matches its type, the TTL the least known along the chain. A chain that
-    loops, forks or gives an owner both a CNAME and an address is contradictory: nothing is mapped and it is malformed
-    (#58), as is a terminal address record that is not an address (#61). Zeek's answers and TTLs vectors answer the
-    question with the chain not shown when names are among them, so the TTL is the least of the whole vector."""
+    """([(address, TTL bound, unknown, via names or None when the chain is not shown)], malformed) the response maps
+    the question to; the bound and unknown as _bound gives them. Grouped answers (owner, type, data, ttl) are followed
+    through explicit CNAME owner->target edges to a terminal A/AAAA whose address family matches its type. Any malformed
+    element (not an object, an owner or CNAME target that is not a name, an A/AAAA whose data is not an address of its
+    family) makes the record malformed (#61), as does a chain that loops, forks or gives an owner both a CNAME and an
+    address (#58): nothing is mapped, never a NODATA zero. Zeek's answers and TTLs vectors answer the question with the
+    chain not shown when names are among them, bounded by the whole vector; TTLs that do not pair with the answers are
+    malformed (#58)."""
     grouped = _path(obj, "dns", "answers")
     if isinstance(grouped, list):
-        edges, ends, bad = {}, {}, set()
+        edges, ends = {}, {}
         for a in grouped:
-            if not isinstance(a, dict):
-                continue
-            owner = _name(a.get("name"))
-            kind = str(a.get("type") or "").upper()
+            owner = _name(a.get("name")) if isinstance(a, dict) else None
             if owner is None:
-                continue
-            if kind == "CNAME" and (target := _name(a.get("data"))):
+                return [], True
+            kind = str(a.get("type") or "").upper()
+            if kind == "CNAME":
+                target = _name(a.get("data"))
+                if target is None:
+                    return [], True
                 edges.setdefault(owner[0], []).append((target, _ttl(a.get("ttl"))))
             elif kind in ("A", "AAAA"):
                 ip = _address(a.get("data"))
-                if ip and (ipaddress.ip_address(ip).version == 4) == (kind == "A"):
-                    ends.setdefault(owner[0], []).append((ip, _ttl(a.get("ttl"))))
-                else:
-                    bad.add(owner[0])
+                if ip is None or (ipaddress.ip_address(ip).version == 4) != (kind == "A"):
+                    return [], True
+                ends.setdefault(owner[0], []).append((ip, _ttl(a.get("ttl"))))
         at, ttls, via, seen = question, [], [], {question}
         while at in edges:
             nxt = edges[at]
-            if len(nxt) != 1 or at in ends or at in bad or nxt[0][0][0] in seen:
+            if len(nxt) != 1 or at in ends or nxt[0][0][0] in seen:
                 return [], True
             (target, shown), t = nxt[0]
             seen.add(target)
             at, via, ttls = target, via + [shown], ttls + [t]
-        return [(ip, _least(ttls + [t]), list(via)) for ip, t in ends.get(at, ())], at in bad
+        return [(ip, *_bound(ttls + [t]), list(via)) for ip, t in ends.get(at, ())], False
     values, ttls = obj.get("answers"), obj.get("TTLs")
     if isinstance(values, list):
-        ttls = ttls if isinstance(ttls, list) and len(ttls) == len(values) else [None] * len(values)
+        if ttls is None:
+            ttls = [None] * len(values)
+        elif not isinstance(ttls, list) or len(ttls) != len(values):
+            return [], True
         ips = [_address(v) for v in values]
-        bad = any(ip is None and _ADDRESS_LIKE.fullmatch(str(v).strip()) for v, ip in zip(values, ips))
-        names = any(ip is None for ip in ips)
-        least = _least([_ttl(t) for t in ttls])
-        return [(ip, least if names else _ttl(t), None if names else []) for ip, t in zip(ips, ttls) if ip], bad
+        if any(ip is None and _ADDRESS_LIKE.fullmatch(str(v).strip()) for v, ip in zip(values, ips)):
+            return [], True
+        whole = _bound([_ttl(t) for t in ttls]) if any(ip is None for ip in ips) else None
+        return [(ip, *(whole or _bound([_ttl(t)])), None if whole else []) for ip, t in zip(ips, ttls) if ip], False
     return [], False
 
 
@@ -315,9 +332,9 @@ class Dns(Analyzer):
             return False                                      # an error answers with no address
         obj = _json(record_text(r)) or {}
         answers, malformed = _answers(obj, name[0])
+        if malformed:
+            return "lacking"                                  # a malformed answer is never a NODATA zero (#61)
         if not answers:
-            if malformed:
-                return "lacking"                              # a malformed answer is not a NODATA zero (#61)
             # an empty positive reply (NODATA) is told; a query with no reply logged is not
             return False if rcode or isinstance(_path(obj, "dns", "answers"), list) or "answers" in obj else "lacking"
         if isinstance(obj.get("answers"), list):              # Zeek: ts is the query's; the answer's is ts + rtt
@@ -326,7 +343,7 @@ class Dns(Analyzer):
                 return "lacking"
             t += rtt
         body = {"client": client, "name": name[0], "shown": name[1], "answered": t,
-                "answers": [list(a) for a in answers], "idx": r["idx"], "st": r["st"], "rec": record_key(r)}
+                "answers": [list(a) for a in answers], "idx": r["idx"], "st": r["st"], "rec": _record_key(r)}
         self.keep(con, run, r, "dns_answer", body, {"principal": client})
         return True
 
@@ -342,7 +359,7 @@ class Dns(Analyzer):
         total = _int(f.get("bytes")) if out is None and inn is None else None
         body = {"client": client, "dest": dest, "t": t, "outcome": _outcome(f, inn), "out": out,
                 "out_basis": out_basis, "in": inn, "in_basis": in_basis, "total": total, "idx": r["idx"],
-                "st": r["st"], "rec": record_key(r)}
+                "st": r["st"], "rec": _record_key(r)}
         self.keep(con, run, r, "flow", body, {"principal": client})
         return True
 
@@ -350,7 +367,8 @@ class Dns(Analyzer):
         """The kept observations once per event (#62): a plain and a decoded copy of one record from one origin are
         one (the record key hashes the origin and the text read: copies in several encodings are several events of one
         record), as many times as the most any one of those events occurs, so two identical rows stay two; each
-        carries the pull's references of every copy (its proof)."""
+        carries the pull's references of every copy (its proof) and its occurrence number, so two answer records
+        at one time stay two through the expansion of their addresses."""
         groups = {}
         for o in self.observations(entities_dir):
             g = groups.setdefault((o["kind"], o["body"]["rec"], o["t"]), {"o": o, "events": Counter(), "refs": set()})
@@ -359,7 +377,7 @@ class Dns(Analyzer):
         out = []
         for g in groups.values():
             o = dict(g["o"], refs=tuple(sorted(g["refs"])))
-            out += [o] * max(g["events"].values())
+            out += [dict(o, occ=k) for k in range(max(g["events"].values()))]
         return sorted(out, key=lambda o: (_when(o), o["kind"], json.dumps(o["body"], sort_keys=True), o["refs"]))
 
     def findings(self, entities_dir):
@@ -413,7 +431,7 @@ class Dns(Analyzer):
             why = ("flows to addresses DNS answered, without one name this client's own answer gave strictly before "
                    "them and within its TTL")
         return {"rule": rule, "severity": sev, "title": title, "t0": t0, "t1": max(_when(o) for o in flows),
-                "count": len(flows) + len({(a.idx, a.st, a.rec, a.t) for a in answers}), "accounts": [],
+                "count": len(flows) + len({a.record() for a in answers}), "accounts": [],
                 "addresses": list(dict.fromkeys([client] + sorted({o["body"]["dest"] for o in flows}))),
                 "criterion": why, "detail": "; ".join(parts), "idx": idx, "st": st,
                 "proof": _proof(answers + alt_rows, flows)}
@@ -430,22 +448,29 @@ def _when(o):
 
 class _Answer:
     """One address one kept answer gave one client for one name, with the interval it may be followed in."""
-    __slots__ = ("client", "name", "shown", "ip", "ttl", "via", "t", "until", "idx", "st", "rec", "refs")
+    __slots__ = ("client", "name", "shown", "ip", "ttl", "unknown", "via", "t", "until", "idx", "st", "rec", "occ",
+                 "refs")
 
-    def __init__(self, o, ip, ttl, via):
+    def __init__(self, o, ip, ttl, unknown, via):
         b = o["body"]
-        self.client, self.name, self.shown, self.ip, self.ttl, self.via = (b["client"], b["name"], b["shown"], ip,
-                                                                           ttl, via)
+        self.client, self.name, self.shown, self.ip = b["client"], b["name"], b["shown"], ip
+        self.ttl, self.unknown, self.via = ttl, unknown, via
         self.t, self.idx, self.st, self.rec, self.refs = b["answered"], b["idx"], b["st"], b["rec"], o["refs"]
-        span = UNKNOWN_TTL if ttl is None else min(ttl, JOIN_WINDOW)
+        self.occ = o.get("occ", 0)
+        span = min(ttl, JOIN_WINDOW)
         self.until = self.t + span if span > 0 else self.t       # TTL 0: no interval
 
     @classmethod
     def each(cls, o):
-        return [cls(o, ip, ttl, None if via is None else tuple(via)) for ip, ttl, via in o["body"]["answers"]]
+        return [cls(o, ip, ttl, unknown, None if via is None else tuple(via))
+                for ip, ttl, unknown, via in o["body"]["answers"]]
+
+    def record(self):
+        """The answer record this address came from: one per occurrence, whatever its number of addresses (#62)."""
+        return (self.idx, self.st, self.rec, self.t, self.occ)
 
     def order(self):
-        return (self.t, self.idx, self.st, self.name, self.ip, self.rec)
+        return (self.t, self.idx, self.st, self.name, self.ip, self.rec, self.occ)
 
 
 class _Index:
@@ -476,22 +501,28 @@ class _Index:
         ev += [(a.until, 0, i) for i, a in enumerate(answers) if a.until > a.t]
         ev += [(_when(o), 1, j) for j, o in enumerate(flows)]
         ev.sort()                                  # at one instant: answers that end, then flows, then answers that begin
-        names, active, total = defaultdict(Counter), Counter(), 0
+        # the answers valid now, in arrival (time) order: per client and name, and all of them; an answer leaves when
+        # it ends, so a flow finds the latest valid one without looking back at expired ones (#60)
+        names, live = defaultdict(dict), {}
         for t, step, i in ev:
             if step != 1:
-                a, d = answers[i], (1 if step == 2 else -1)
-                names[a.client][a.name] += d
-                if not names[a.client][a.name]:
-                    del names[a.client][a.name]
-                active[a.client] += d
-                total += d
+                a = answers[i]
+                mine = names[a.client]
+                if step == 2:
+                    mine.setdefault(a.name, {})[i] = None
+                    live[i] = None
+                else:
+                    del mine[a.name][i]
+                    if not mine[a.name]:
+                        del mine[a.name]
+                    del live[i]
                 continue
             o = flows[i]
             client = o["body"]["client"]
             mine = names.get(client) or {}
             if len(mine) == 1:
-                name = next(iter(mine))
-                a = self._valid(self.by_cin[(client, ip, name)], t)
+                (name, valid), = mine.items()
+                a = answers[next(reversed(valid))]
                 yield (a.idx, a.st, client), ("name", name, ip), o
                 continue
             k = (client, ip)
@@ -503,27 +534,11 @@ class _Index:
                 why, a = "same", lst[lo]
             elif lo and self.ends[k][lo - 1] > t - JOIN_WINDOW:
                 why, a = "expired", lst[lo - 1]
-            elif total > active[client]:
-                why, a = "other", self._other(answers, client, t)
+            elif live:                             # none of this client's is valid: the latest valid is another's
+                why, a = "other", answers[next(reversed(live))]
             else:
                 continue                           # no answer relates to it
             yield (a.idx, a.st, client), ("alt", ip, why), o
-
-    @staticmethod
-    def _valid(lst, t):
-        """The latest of these answers valid at t (one is: the sweep said so)."""
-        i = bisect_left(lst, t, key=lambda a: a.t) - 1
-        while lst[i].until <= t:
-            i -= 1
-        return lst[i]
-
-    @staticmethod
-    def _other(answers, client, t):
-        """The latest answer for the address to another client valid at t (one is: the sweep said so)."""
-        i = bisect_left(answers, t, key=lambda a: a.t) - 1
-        while answers[i].client == client or answers[i].until <= t:
-            i -= 1
-        return answers[i]
 
     def alternatives(self, client, ip, why, ft):
         """The answers an alternative names, by its criterion for these flows' times `ft` (sorted): this client's
@@ -595,7 +610,7 @@ def _proof(answers, flows):
     """The records a finding rests on, by kind and source (#62): the pull's references of each, their count and
     time span; no raw text and no host."""
     out = []
-    for what, items in (("DNS answer records", [(a.idx, a.st, (a.rec, a.t), a.t, a.refs) for a in answers]),
+    for what, items in (("DNS answer records", [(a.idx, a.st, a.record(), a.t, a.refs) for a in answers]),
                         ("flow records", [(o["body"]["idx"], o["body"]["st"], (o["body"]["rec"], o["t"], i), _when(o),
                                            o["refs"]) for i, o in enumerate(flows)])):
         by = {}
@@ -613,12 +628,15 @@ def _proof(answers, flows):
 
 
 def _ttls(answers):
-    known = sorted({int(a.ttl) for a in answers if a.ttl is not None})
-    unknown = any(a.ttl is None for a in answers)
+    """The TTLs these answers were followed for; a chain with a link that logged none says so (#58)."""
+    assumed = f"{UNKNOWN_TTL:g} s assumed"
+    known = sorted({a.ttl for a in answers if a.unknown != "all"})
     if not known:
-        return f"TTL not logged, {int(UNKNOWN_TTL)} s assumed"
-    span = f"TTL {known[0]} s" if len(known) == 1 else f"TTL {known[0]}-{known[-1]} s"
-    return span + (f", or not logged ({int(UNKNOWN_TTL)} s assumed)" if unknown else "")
+        return f"TTL not logged, {assumed}"
+    span = f"TTL {known[0]:g} s" if len(known) == 1 else f"TTL {known[0]:g}-{known[-1]:g} s"
+    if any(a.unknown == "part" for a in answers):
+        span += f", TTL not logged for part of the chain, {assumed}"
+    return span + (f", or not logged ({assumed})" if any(a.unknown == "all" for a in answers) else "")
 
 
 def _outcome(f, inn):

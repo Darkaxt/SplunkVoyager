@@ -580,5 +580,30 @@ class BrokenDeclarationTest(_Case):                                  # #56
             self.assertEqual(bad.coverage(self.ed)["status"], "failed")
 
 
+
+class RecordKeyTest(_Case):
+    def test_65_overlapping_identical_pulls_keep_one_acceptance_across_the_v85_key(self):
+        """A stored case mixes pulls keyed the v85 way (a hash of the text read) with new ones: Identity keeps that
+        key, so overlapping identical pulls are one acceptance, old then new and new then new."""
+        import hashlib
+
+        from voyager.analyzers import identity as idm
+
+        def v85(r):
+            return hashlib.sha1(abase.record_text(r).encode("utf-8", "replace")).hexdigest()[:16]
+        events = [ev(r) for r in STORY]
+        for case in ("old then new", "new then new"):
+            with self.subTest(case=case):
+                self.setUp()
+                if case == "old then new":
+                    with mock.patch.object(idm, "_record", v85):
+                        self.pull("a", events)
+                else:
+                    self.pull("a", events)
+                self.pull("b", events)
+                self.assertEqual([t for t in self.titles() if t.startswith("MFA")],
+                                 ["MFA accepted for alice@example.net after 1 denied attempt"])
+
+
 if __name__ == "__main__":
     unittest.main()

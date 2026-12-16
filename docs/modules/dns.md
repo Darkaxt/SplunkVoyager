@@ -51,14 +51,21 @@ A **DNS record** is one with a query type or a response code; a bare `domain` is
 - A record's own time wins over the envelope's, for the join and for what the report shows (#59). The Zeek `ts` is
   the query's time, so the answer's time is `ts + rtt`; a Zeek conn record starts at its own `ts`.
 - An error rcode, or an empty positive reply (NODATA), is read and gives no address (a verified zero). A malformed
-  answer is a different thing: incomplete coverage, never a zero (#61).
+  answer is a different thing: incomplete coverage, never a zero (#61). Any malformed element makes the whole record
+  malformed, and nothing of it is mapped: an element that is not an object, an owner or CNAME target that is not a
+  name (null, or `bad%ZZ.example.net`), an A/AAAA whose data is not an address of its family, or a Zeek address-like
+  value that is not an address.
 - The answer's addresses are taken only as follows:
   - from grouped `dns.answers` (owner, type, data, ttl), through explicit CNAME owner→target edges, one target per
-    owner, to a terminal A/AAAA whose address family matches its type. The TTL is the least one logged along the
-    chain; it is unknown only when no link logged one (#58). A chain that loops, forks or gives an owner both a CNAME
-    and an address maps nothing and is malformed, as is an A/AAAA record whose data is not an address of its family;
+    owner, to a terminal A/AAAA whose address family matches its type. A chain that loops, forks or gives an owner both
+    a CNAME and an address maps nothing and is malformed;
   - from Zeek's `answers`/`TTLs` vectors. Their addresses answer the question, and when names are among them the
-    chain is "not shown" and the TTL is the least of the vector.
+    chain is "not shown" and the whole vector is its chain. A `TTLs` vector whose count does not match the answers'
+    is inconsistent: nothing is mapped and the record is malformed (#58).
+- The TTL bound (#58): every link (CNAME, A/AAAA, or vector entry) that logged no TTL counts 60 s, so the bound is the
+  least of the logged TTLs and, when any link logged none, 60 s. Whenever a link logged none the detail says so: "TTL
+  not logged for part of the chain, 60 s assumed", or "TTL not logged, 60 s assumed" when no link logged one. A CNAME
+  at 600 s with an A that logged none is followed for 60 s, not 600.
 - Values that are not IP addresses take no part. Addresses are normalised with `ipaddress` (IPv6 compressed).
 - Names compare in their IDNA form, lower case and without the root dot, and are shown as the source spelled them
   (with transport quoting undone).
@@ -77,15 +84,21 @@ volume reads "volume not logged". Zero is kept apart from unknown (#63).
 
 Both kinds are kept as `dns_answer` and `flow`, keyed by the client. A body holds the client, name, answer time,
 addresses, TTLs and chain, or the flow's addresses, outcome and bytes, plus the source and a hash of the text read.
-No copy of the record is kept: the proof is the pull's own record. The record key hashes the origin (index,
-source, host) with the text read; the host is in the hash only, never in a body (#62). Plain, Base64 and URL copies of
-one event count once; two identical rows are two events, and the same text from two sensors is two.
+No copy of the record is kept: the proof is the pull's own record. The module's own record key hashes the origin
+(index, source, host) with the text read; the host is in the hash only, never in a body (#62). The shared
+`base.record_key` stays the text-only hash Identity has stored since report version 85, so stored cases that mix old
+and new pulls keep one record per record (#65). Plain, Base64 and URL copies of one event count once; two identical
+rows are two events, and the same text from two sensors is two. Each occurrence keeps its identity through the
+expansion of its addresses, so two answer records at one time are two in the finding's count and proof.
 
 **Join.** A flow is tied to a name only when the same client's own answer gave its destination strictly before it and
 the flow falls inside the answer's interval. That interval is the TTL bounded by an hour. A TTL of 0 gives none, and
-an unknown TTL gives 60 s and says so. There must be exactly one such name. Answers are indexed by (client, address)
-and swept in time order with flows, so the join grows about linearly with the records (#60). Everything else keeps
-its alternatives and makes no claim:
+a link with no TTL counts 60 s and says so. There must be exactly one such name. Answers are indexed by (client,
+address) and swept in time order with flows (#60): an answer enters at its time and leaves at its end, so the sweep
+holds only the answers valid now, per client and name, and a flow takes the latest of them without looking back at
+expired ones. An expired answer within the hour before a flow is found by a binary search over the latest end so far,
+so nothing is re-scanned and the join grows about linearly with the records. Everything else keeps its alternatives
+and makes no claim:
 - two names answered for the address within their TTL (a shared address);
 - an answer at the very instant of the flow;
 - an answer that had expired;
@@ -134,7 +147,11 @@ The join (`findings()`, median of 5, ms) at n answers and n flows:
 | --- | --- | --- | --- |
 | flows to another client's answers | 16 | 33 | 66 |
 | flows to unanswered addresses | 2 | 11 | 10 |
-| one address answered for n names, n flows to it | 7 | 15 | 45 |
+| one address answered for n names, n flows to it | 6 | 12 | 30 |
+| one long-lived answer and n short renewals of its name that expire before each of n flows | 5 | 10 | 22 |
+
+The renewals case took 19, 61 and 238 ms before the sweep held only valid answers (2ebb89a), which walked back over
+every expired renewal for each flow.
 
 **Gaps that stay.**
 - Proxy CONNECT records (http family) are not read: the authority is not a destination IP and the hierarchy peer is

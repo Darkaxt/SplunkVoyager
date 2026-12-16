@@ -355,7 +355,8 @@ class AuditRoundOneTest(_Case):
             def check(md, ttl=ttl):
                 got = self.dns_lines(md)
                 self.assertNotIn("after resolving it", got)
-                self.assertIn(f"198.51.100.27: the answer for files.example.com had expired (TTL {ttl} s)", got)
+                self.assertIn(f"198.51.100.27: the answer for files.example.com had expired (TTL {ttl} s, TTL not "
+                              "logged for part of the chain, 60 s assumed)", got)
             with self.subTest(ttl=ttl):
                 self.each_form([dns(0, answers=chain), conn(4)], check)
 
@@ -456,6 +457,49 @@ class AuditRoundOneTest(_Case):
                           "received 731 wire bytes (1 of 3 flows) and 500 payload bytes (1 of 3 flows), volume not "
                           "logged (1 of 3 flows)", md)
         self.each_form(rows, check)
+
+
+
+class AuditRoundTwoTest(_Case):
+    PART = "TTL not logged for part of the chain, 60 s assumed"
+
+    def test_58_a_link_with_no_ttl_bounds_the_chain_at_60_s_and_says_so(self):
+        chain = (("files.example.com", "CNAME", "edge.example.net", 600), ("edge.example.net", "A", ADDR, None))
+
+        def late(md):
+            got = self.dns_lines(md)
+            self.assertNotIn("after resolving it", got)
+            self.assertIn(f"198.51.100.27: the answer for files.example.com had expired (TTL 60 s, {self.PART})", got)
+        self.each_form([dns(0, answers=chain), conn(70)], late)
+
+        def early(md):
+            self.assertIn(f"files.example.com → 198.51.100.27 (via edge.example.net, TTL 60 s, {self.PART}): reached "
+                          "1 time", self.dns_lines(md))
+        self.each_form([dns(0, answers=chain), conn(50)], early)
+
+    def test_58_a_zeek_vector_whose_ttls_do_not_match_its_values_maps_nothing(self):
+        def check(md):
+            self.assertEqual(self.dns_lines(md), "")
+            self.assertIn(": incomplete (eligible 2,", self.cov_line(md))
+        self.each_form([zdns(0, "files.example.com", ["edge.example.net", ADDR], [0]), conn(4)], check)
+
+    def test_61_any_malformed_answer_element_makes_the_record_incomplete(self):
+        bad = "bad%ZZ.example.net"
+        for answers in ((("files.example.com", "CNAME", "edge.example.net", 45), (None, "A", ADDR, 30)),
+                        (("files.example.com", "CNAME", bad, 45), (bad, "A", ADDR, 30))):
+            def check(md):
+                self.assertEqual(self.dns_lines(md), "")
+                self.assertIn(": incomplete (eligible 2,", self.cov_line(md))
+            with self.subTest(answers=answers):
+                self.each_form([dns(0, answers=answers), conn(4)], check)
+
+    def test_62_two_answer_records_at_one_time_are_two_occurrences(self):
+        def check(md):
+            self.assertIn("proof: DNS answer records: 2 in main · corp:dns at 2026-03-05 07:01:00 UTC; flow records: "
+                          "1 in main · corp:fw at 2026-03-05 07:01:04 UTC", md)
+            self.assertIn("(eligible 3,", self.cov_line(md))
+            self.assertEqual([f["count"] for f in self.dns.findings(self.ed)], [3])
+        self.each_form([dns(0), dns(0), conn(4)], check)
 
 
 if __name__ == "__main__":
