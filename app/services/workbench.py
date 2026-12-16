@@ -2755,8 +2755,11 @@ def compact_idle_tick(stop_event=None, log=None):
     a restart is requested or an update waits."""
     if not INV_ROOT.is_dir():
         return []
+    from voyager import updater
     _COMPACT_PASS.set()
     try:
+        if updater.holding.is_set():        # an update already waits: it goes first, this pass comes after it
+            return []
         return _compact_pass(stop_event, log)
     finally:
         _COMPACT_PASS.clear()

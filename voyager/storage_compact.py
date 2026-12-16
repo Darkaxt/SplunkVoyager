@@ -2712,18 +2712,37 @@ def _compact_investigation(inv_dir, *, busy_runs=None, pre_swap_check=None, swap
                            "busy": False, "recovery_pending": True, "reason": rec_reason},
             }
 
+        def yielded():
+            """A job of this investigation came (or the app stops): nothing more is changed; tried again later."""
+            if pre_swap_check is None or pre_swap_check():
+                return None
+            msg = "a job of this investigation started; compaction stopped before changing anything more"
+            log(f"Compaction of {inv.name}: {msg}")
+            return {"slug": inv.name, "bytes_before": before, "bytes_after": _dir_size(inv),
+                    "reclaimed_bytes": max(0, before - _dir_size(inv)), "failed": True, "aborted": True,
+                    "busy": True, "recovery_pending": False, "reason": msg, "network": net_results,
+                    "legacy_parts": {"ingested": 0, "removed_files": 0, "reclaimed_bytes": 0},
+                    "mapper": {"reclaimed_bytes": 0, "vacuumed": False, "aborted": True, "failed": True,
+                               "busy": True, "recovery_pending": False, "reason": msg}}
+
         net_results = []
+        if (stop := yielded()) is not None:
+            return stop
         nd_root = inv / "network"
         if nd_root.is_dir():
             for d in sorted(p for p in nd_root.iterdir() if p.is_dir()):
                 if d.name in busy:
                     continue
+                if (stop := yielded()) is not None:
+                    return stop
                 if _legacy_net_bytes(d) > 0:
                     if _kept_no_op(d):       # unchanged since a compaction found nothing it may remove there
                         net_results.append({"run": d.name, "kept": True, "reclaimed_bytes": 0})
                         continue
                     net_results.append({"run": d.name, **compact_network_run(d, log=log)})
 
+        if (stop := yielded()) is not None:
+            return stop
         parts_res = compact_legacy_entity_parts(ed, log=log) if ed.is_dir() else {"ingested": 0, "removed_files": 0, "reclaimed_bytes": 0}
         mapper_res = (
             compact_mapper_db(ed, pre_swap_check=pre_swap_check, swap_lock=swap_lock, log=log)

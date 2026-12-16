@@ -53,11 +53,38 @@ class CompactionFirst(unittest.TestCase):
         done = self._tick(lambda p, **kw: {"failed": False, "reclaimed_bytes": 1})
         self.assertEqual(done, ["a-legacy"])        # b has a job: left alone; a is compacted anyway
 
-    def test_an_update_already_waiting_still_lets_one_compaction_run(self):
+    def test_an_update_that_starts_waiting_during_inspection_still_lets_one_compaction_run(self):
         _inv(self.root, "a-one")
         _inv(self.root, "b-two")
-        updater.holding.set()                       # the update started waiting while the pass looked at a-one
-        self.assertEqual(len(self._tick(lambda p, **kw: {"failed": False, "reclaimed_bytes": 1})), 1)
+        info = {"needs_compaction": True, "total_bytes": 100, "reclaimable_bytes_est": 50}
+
+        def inspect(p, **kw):
+            updater.holding.set()                   # the update starts waiting while the pass looks at the cases
+            return info
+        with mock.patch.object(self.wb, "INV_ROOT", self.root), \
+                mock.patch.object(sc, "inspect_investigation", side_effect=inspect), \
+                mock.patch.object(sc, "compact_investigation",
+                                  side_effect=lambda p, **kw: {"failed": False, "reclaimed_bytes": 1}) as comp:
+            self.wb.compact_idle_tick()
+        self.assertEqual(comp.call_count, 1)
+
+    def test_no_new_pass_starts_while_an_update_waits(self):
+        _inv(self.root, "a-one")
+        updater.holding.set()
+        self.assertEqual(self._tick(lambda p, **kw: {"failed": False, "reclaimed_bytes": 1}), [])
+
+    def test_a_job_queued_while_the_lock_is_taken_stops_compaction_before_any_change(self):
+        p = _inv(self.root, "a-legacy")
+        (p / "network" / "run-1").mkdir(parents=True)
+        (p / "entities").mkdir()
+        with mock.patch.object(sc, "_legacy_net_bytes", return_value=10), \
+                mock.patch.object(sc, "compact_network_run", side_effect=AssertionError("changed")), \
+                mock.patch.object(sc, "compact_legacy_entity_parts", side_effect=AssertionError("changed")), \
+                mock.patch.object(sc, "compact_mapper_db", side_effect=AssertionError("changed")):
+            res = sc.compact_investigation(p, by="automatic", pre_swap_check=lambda: False)
+        self.assertTrue(res["busy"])
+        self.assertIsNone(sc.last_compaction(p))    # not recorded as a failure: tried again once the job is done
+        self.assertFalse(sc.is_compaction_locked(p))
 
     def test_the_compactor_yields_between_investigations_once_an_update_waits(self):
         _inv(self.root, "a-one")
