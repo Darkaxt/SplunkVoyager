@@ -50,5 +50,21 @@ patch the package only for names the workbench calls through it (`inspect_invest
   new window (#64).
 - The final rebuild of a conversion (`network_stream.refresh(final=True)`) records each finished phase (analysis,
   attack store, report view, HTML report) in `.convert/refresh.json`, keyed by the store's groups and windows.
-  A waiting update is honoured between phases; the next call skips the recorded phases while their results are
-  there, and the record is removed once the rebuild is whole. The analysis phase itself is not interruptible.
+  A waiting update is honoured between phases; the next call skips the recorded phases only while every output
+  is exactly as recorded (size and time), else it redoes them all. Only the final rebuild touches the record; a
+  refresh between (`final=False`) never does (#68). The record is removed once the rebuild is whole. The
+  analysis phase itself is not interruptible.
+
+## Conversion cost (measured on synthetic data, 2026-12-16)
+
+- A conversion window's time is almost all Payload Analyzer's assessor, run once per distinct
+  (site, path, query) group in `NetworkSink._is_payload`; JSON parsing is a few percent, SQLite writes 1-15%.
+  Cost grows with the share of groups kept as payloads (kept groups are written, and rebuilt at the end).
+- The final rebuild scales with the DISTINCT kept groups in the store's `grp` table: about 1 ms and 4 KB of
+  memory per kept group (55k kept: 57 s, 373 MB; 222k: 143 s, 1.05 GB), about 64% of it in the analysis phase.
+  The memory is O(kept) because `payload_analyzer.build_report` holds every unit and `analysis.json` is written
+  whole.
+- Design 2, not built: an incremental final rebuild (units persisted per window in SQLite, only new or changed
+  units analysed, attack store, view and findings built from that store) is the only way to bound that memory.
+  Build it when a real run's distinct kept groups reach the millions (several GB for the rebuild); below about
+  1M it stays under about 20 min and 4 GB.
