@@ -36,7 +36,11 @@ Dependencies run top to bottom (no cycles): a module imports only modules above 
 - Reading is read-only and one pass: `_scan_mapper_db_ro` is the only full read of a stored case; DDL and writes
   happen only on analysis write paths (`write_evidence`), never on read or render paths.
 - Revocation event IDs come from one place (`_SCOPED_REVOCATION_EVENT_IDS`, `_SCOPED_REACTIVATION_EVENT_IDS`;
-  `_REV_EIDS` is derived from them). Bare event IDs never count without their provider family.
+  `_REV_EIDS` is derived from them). Bare event IDs never count without their provider family, and a record's own
+  log outranks the Windows family's default (#47): Security and System read as themselves, any other channel as its
+  own name (no scoped match); no channel, or only `ForwardedEvents`, leaves the family's reading.
+- Encoded whole records (explicit Base64, URL) are prechecked on the families' shared bounded decoder's views
+  (`decoded_records`), which the family reader then reuses (#45).
 - A stored read error marks the evidence coverage `failed` and keeps the unread part out of enabling hops; it never
   turns into "not seen".
 - No numeric caps: no hop, frontier, degree or score cutoffs. An interrupted search says "chain search was not

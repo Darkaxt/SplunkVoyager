@@ -149,12 +149,22 @@ def is_process_event(provider_or_family: str | None, event_id: str | int | None)
     return False
 
 
+_WINDOWS_LOGS = {"security": "windows_security", "system": "windows_system"}
+
+
 def revocation_kind_from_fields(family_or_provider: str | None, fields: dict | None) -> str:
     """Detect password reset/change, account delete/disable/lockout/enable/unlock, or token/session
     revoke/expiry generically from canonical family fields. Returns a typed kind string or ''."""
     if not isinstance(fields, dict):
         return ""
     fam = _normalize_provider_family(family_or_provider or fields.get("channel") or fields.get("provider"))
+    if fam.startswith("windows_"):
+        # The record's own log outranks the Windows family's default (#47): Security and System read as themselves,
+        # any other log by its own name, so its numeric IDs match no scoped pair. No channel, or only the
+        # forwarding one, says nothing against the family.
+        own = _normalize_provider_family(fields.get("channel") or fields.get("provider"))
+        if own and own != "forwardedevents":
+            fam = _WINDOWS_LOGS.get(own, own)
     eid = str(fields.get("event_id") or "").strip()
     if fam and eid:
         if (fam, eid) in _SCOPED_REACTIVATION_EVENT_IDS:

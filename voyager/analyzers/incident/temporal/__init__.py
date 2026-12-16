@@ -38,7 +38,7 @@ from voyager.analyzers.incident.temporal.vocab import (  # noqa: F401
     _TEMP_BLOCK_KINDS, _REACTIVATION_KINDS, _TOKEN_SESSION_REV_KINDS, _LOGON_KINDS, _REV_PRECHECK_TOKENS,
     _has_rev_token, _REVOCATION_ACTION_RE, _HOST_PROCESS_RULES, _HOST_COMPROMISE_RULES, _PROCESS_CATS,
     _NEGATIVE_OUTCOMES, _LOGON_ANALYSER_RULES, _COMPROMISE_KINDS, _normalize_provider_family, is_process_event,
-    revocation_kind_from_fields, source_clock_skew_s,
+    _WINDOWS_LOGS, revocation_kind_from_fields, source_clock_skew_s,
 )
 from voyager.analyzers.incident.temporal.principals import (  # noqa: F401
     _LOCAL_DOMAIN_MARKERS, _LOCAL_BARE_ACCTS, _IGNORED_DOMAINS, _IGNORED_ACCTS, _bare_acct, _host_short,
@@ -84,6 +84,7 @@ __all__ = [
     "_PASSWORD_INVALIDATING_KINDS", "_TEMP_BLOCK_KINDS", "_REACTIVATION_KINDS", "_TOKEN_SESSION_REV_KINDS",
     "_LOGON_KINDS", "_REV_PRECHECK_TOKENS", "_has_rev_token", "_REVOCATION_ACTION_RE", "_HOST_PROCESS_RULES",
     "_HOST_COMPROMISE_RULES", "_PROCESS_CATS", "_NEGATIVE_OUTCOMES", "_LOGON_ANALYSER_RULES", "_COMPROMISE_KINDS",
+    "_WINDOWS_LOGS",
     "_normalize_provider_family", "is_process_event", "revocation_kind_from_fields", "source_clock_skew_s",
     "_LOCAL_DOMAIN_MARKERS", "_LOCAL_BARE_ACCTS", "_IGNORED_DOMAINS", "_IGNORED_ACCTS", "_bare_acct",
     "_host_short", "_parse_account_parts", "PrincipalResolver", "auth_event_revocation_kind",

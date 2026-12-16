@@ -2379,6 +2379,49 @@ class EncodedRevocationTests(unittest.TestCase):
         self.assertEqual(status, "used_after_reset")
         self.assertEqual(len(revs), 1, revs)
 
+    def _on(self, channel):
+        return self.RESET.replace("<Channel>Security</Channel>", f"<Channel>{channel}</Channel>" if channel else "")
+
+    def test_reset_id_on_another_channel_is_no_revocation(self):
+        """#47: the record's own channel outranks the Windows family's default: 4724 in Application or System
+        is no password reset, in any form."""
+        from urllib.parse import quote
+        for channel in ("Application", "System"):
+            raw = self._on(channel)
+            for form in (raw, quote(raw, safe=""), self._b64(raw)):
+                self.assertEqual(self._revs(form), [], (channel, form[:12]))
+
+    def test_reset_without_contrary_channel_stays_a_reset(self):
+        """A record with no channel, or only the forwarding channel, says nothing against Security: the Windows
+        family's scoped reading stands."""
+        for channel in ("", "ForwardedEvents"):
+            revs = self._revs(self._b64(self._on(channel)))
+            self.assertEqual([r["kind"] for r in revs], ["password_reset"], channel)
+
+    def test_reset_id_on_another_channel_leaves_the_chain_as_without_it(self):
+        for ok, bad in ((2, 0), (0, 2)):
+            without, _ = self._status([], ok=ok, bad=bad)
+            for raw in (self._on("Application"), self._b64(self._on("Application"))):
+                status, revs = self._status([raw], ok=ok, bad=bad)
+                self.assertEqual(revs, [], (ok, raw[:12]))
+                self.assertEqual(status, without, (ok, raw[:12]))
+                self.assertNotIn(status, ("used_after_reset", "impossible_revoked"))
+
+    def test_stored_v82_reports_are_stale(self):
+        """#45/#47 change chain statuses: stored v82 reports regenerate from their retained evidence."""
+        from app.services import workbench as wb
+        from voyager.analyzers import incident
+        self.assertGreaterEqual(incident.REPORT_VERSION, 83)
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        inv = Path(tmp) / "v82"
+        (inv / "entities").mkdir(parents=True)
+        (inv / "entities" / "incident_report.html").write_text(
+            '<!doctype html><meta name="voyager-report" content="82"><title>Old</title>' + (" " * 600) + "</html>",
+            encoding="utf-8",
+        )
+        self.assertFalse(wb._report_is_valid_current(inv, incident.REPORT_VERSION))
+
 
 if __name__ == "__main__":
     unittest.main()
