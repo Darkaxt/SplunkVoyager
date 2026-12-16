@@ -15,6 +15,7 @@ import time
 from collections import Counter
 
 from functools import lru_cache
+from urllib.parse import unquote
 
 from voyager.families.envelope import envelope
 from voyager.sources.shape import detect_format, fields as shape_fields, template, token
@@ -186,12 +187,25 @@ def unwrap(raw: str, fmt: str, pairs):
     return out
 
 
+_QUOTED_RECORD = re.compile(r"[A-Za-z0-9._~-]*(?:%[0-9A-Fa-f]{2}[A-Za-z0-9._~-]*)+")
+
+
 def decoded_records(raw: str):
     """Alternate views of a whole record, never decoded fragments of its fields."""
-    if raw.lstrip()[:1] not in ("%", "&", "b", "B", "d", "D"):
+    start = raw.lstrip()[:1]
+    if "%" not in raw and start not in ("&", "b", "B", "d", "D"):
         return
     from voyager.analyzers.anomalies import encoded
 
+    if len(raw) > encoded.MAX_TEXT:
+        return
+    # quote(..., safe='') leaves unreserved characters literal, but no raw delimiters.
+    if "%" in raw and _QUOTED_RECORD.fullmatch(text := raw.strip()):
+        if start != "%":
+            yield unquote(text)
+            return
+    elif start == "%":
+        return
     views = encoded.views(raw, records_only=True)
     next(views)
     yield from views

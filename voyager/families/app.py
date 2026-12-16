@@ -274,7 +274,7 @@ class App(Family):
         '(?i)\\w*(?:event|operation|action|category)(?:_?type|_?name)?\\"\\s*:\\s*\\"[A-Za-z][\\w.-]*\\".*\\"\\w*(?:client|remote|source|src)\\w*\\"\\s*:\\s*\\"[0-9a-f:]',
         '(?i)\\"\\w*(?:client|remote|source|src)\\w*\\"\\s*:\\s*\\"[0-9a-f:].*\\w*(?:event|operation|action|category)(?:_?type|_?name)?\\"\\s*:\\s*\\"[A-Za-z]',
     )
-    version = 15                # timestamped forwarded logs with a colon-delimited severity slot
+    version = 16                # the forwarded header owns severity in plain and encoded records
     fields = ("time", "level", "thread", "component", "message", "user", "client_ip", "url", "session", "error",
               "action", "object")
     identity_fields = ("user", "client_ip")
@@ -378,16 +378,17 @@ class App(Family):
                 for canon, key in (("component", "class_name"), ("message", "finding_info.title")):
                     if not f.get(canon) and d.get(key):
                         f[canon], src[canon] = str(d[key]), key
-        if "level" not in f:
-            header = _forwarded_header(raw)
-            if header is None:
-                for decoded in decoded_records(raw):
-                    if (header := _forwarded_header(decoded)) is not None:
-                        break
-            if header is None:
-                return f, src, unmapped
-            for k, v in header.items():
-                f[k], src[k] = v, "text: log header"
+        header = _forwarded_header(raw)
+        if header is None:
+            for decoded in decoded_records(raw):
+                if (header := _forwarded_header(decoded)) is not None:
+                    raw = decoded
+                    break
+        if header is not None:
+            # The payload is a message, not a second set of header columns.
+            f, src, unmapped = header, dict.fromkeys(header, "text: log header"), ()
+        elif "level" not in f:
+            return f, src, unmapped
         lsrc = src.get("level", "")
         level = self._norm_level(f["level"], lsrc, f)
         if not level or ("." in lsrc and not lsrc.startswith("text: ")):

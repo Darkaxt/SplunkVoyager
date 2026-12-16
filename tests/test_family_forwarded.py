@@ -30,8 +30,7 @@ def _base64(raw):
 
 
 def _percent(raw):
-    # The record decoder recognises whole-record encoding from its leading escape.
-    return f'%{ord(raw[0]):02X}' + quote(raw[1:], safe='')
+    return quote(raw, safe='')
 
 
 def _selection(records, name):
@@ -83,6 +82,22 @@ def test_forwarded_nameserver_severity_slot(encode):
     assert detect_format(plain) == 'text'
     _, got = read({'_raw': encode(plain)}, 'app')
     assert got['message'] == message
+
+
+@pytest.mark.parametrize('raw, name', [(_WIN, 'windows'), (_DNS[0][0] + _DNS[0][1], 'app')])
+def test_forwarded_whole_record_percent_encoding(raw, name):
+    family, _ = read({'_raw': _percent(raw)})
+    assert family is not None and family.name == name
+    assert read({'_raw': 'relay notes: ' + _percent(raw)}) == (None, None)
+
+
+@pytest.mark.parametrize('encode', [str, _base64, _percent], ids=['plain', 'base64', 'percent'])
+def test_forwarded_header_severity_outranks_message_fields(encode):
+    header, _, severity, _ = _DNS[0]
+    message = 'resolver refused request level=trace user=corp-observer'
+    family, got = read({'_raw': encode(header + message)})
+    assert family is not None and family.name == 'app'
+    assert (got['level'], got['message'], got['user']) == (severity, message, 'corp-observer')
 
 
 def test_forwarded_header_near_misses_stay_unclassified():
