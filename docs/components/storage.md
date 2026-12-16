@@ -1,8 +1,9 @@
 # Storage compaction (`voyager/storage_compact/`)
 
 Proof-preserving compaction of one investigation: legacy network runs, legacy entity part files and
-`entities/mapper.db`. Run as `python -m voyager.storage_compact <inv> [--inspect|--automatic]`, or by the
-workbench (Storage page, idle tick when `auto_compact` is on).
+`entities/mapper.db`. Run as `python -m voyager.storage_compact inspect <inv>` or
+`python -m voyager.storage_compact compact <inv> [--automatic] [--recover-only]`, or by the workbench (Storage
+page, idle tick when `auto_compact` is on).
 
 ## Module map
 
@@ -36,5 +37,9 @@ patch the package only for names the workbench calls through it (`inspect_invest
   `resolve_recovery`) before anything else runs. A kept undo or a retained legacy `mapper.backup.db` blocks
   compaction until the owner resolves it; it is never overwritten.
 - Network compaction removes only input files whose coverage is proven; `export/` and `slices/` are never removed.
-- Returning space never copies the whole store; rounds are bounded by free space, not store size.
+- Pruning never copies the store: rounds are bounded by free space, not store size. An incremental store returns
+  its freed pages with `PRAGMA incremental_vacuum`, no copy. An older (non-incremental) store is converted once,
+  only when the disk has room for twice its live data plus `FREE_RESERVE`: `VACUUM INTO` a checked copy of the
+  live data, then a journalled copy-back (`reclaim._rewrite_incremental`); without that room its freed pages stay
+  in the file for reuse.
 - One compactor per investigation (`_InvCompactLock`); writers see it through `is_compaction_locked`.

@@ -123,10 +123,11 @@ def _copy_back(src: sqlite3.Connection, dst: sqlite3.Connection) -> int:
 
 
 def _return_space(db_path: Path, budget: int, *, pre_swap_check=None, swap_lock=None, log=None) -> dict:
-    """Give the pages pruning freed back to the disk without ever needing room for a copy of the whole store:
-    - incremental stores: PRAGMA incremental_vacuum in chunks of at most `budget`, checkpointed in between;
-    - older stores: converted once to incremental mode only when the disk has room for twice the remaining data
-      plus FREE_RESERVE; otherwise the freed pages stay inside the file for new pulls to reuse.
+    """Give the pages pruning freed back to the disk:
+    - incremental stores: PRAGMA incremental_vacuum in chunks of at most `budget`, checkpointed in between, no copy;
+    - older stores: converted once to incremental mode (_rewrite_incremental: VACUUM INTO a checked copy of the
+      live data, then a journalled copy-back) only when the disk has room for twice the remaining data plus
+      FREE_RESERVE; otherwise the freed pages stay inside the file for new pulls to reuse.
     Plain VACUUM is never used."""
     log = log or (lambda _m: None)
     db_path = Path(db_path)

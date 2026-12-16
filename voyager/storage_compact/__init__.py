@@ -17,7 +17,9 @@ What this compacts (offline, after pulls finish; never during live ingestion):
    rules are in protect). Global dedup state (seen, co_seen, kind, ent, ...) is never deleted. Each round checks the
    invariant counts and the protected proof before COMMIT (parity), keeps the rows it removes in a small undo file
    committed first (recovery), and must leave the incident report and Credentials found identical, or it is undone.
-   Freed pages go back to the disk without ever copying the whole store (reclaim).
+   Freed pages go back to the disk by incremental vacuum, with no copy (reclaim); an older non-incremental store
+   is converted once by VACUUM INTO a checked copy of its live data and a journalled copy-back, only when the
+   disk has room for twice that data.
 
 Everything other modules and tests use is re-exported here; patch a function in the module that defines it.
 """

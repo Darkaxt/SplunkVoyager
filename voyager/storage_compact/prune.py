@@ -213,7 +213,7 @@ def _round_budget(free: int) -> int:
 
 
 def compact_mapper_db(ed: Path, *, pre_swap_check=None, swap_lock=None, log=None) -> dict:
-    """Compact entities/mapper.db in place without ever needing disk space proportional to the store:
+    """Compact entities/mapper.db in place; pruning never needs disk space proportional to the store:
     - Holds the per-investigation exclusive OS lock; overlapping callers get an immediate `busy` refusal.
     - Refuses while a kept undo (or a legacy `mapper.backup.db`) awaits the owner's review.
     - Prunes in bounded rounds (`_round_budget` of the free space, never the store size). Each round runs in one
@@ -221,7 +221,8 @@ def compact_mapper_db(ed: Path, *, pre_swap_check=None, swap_lock=None, log=None
       rows it removes in a small undo file committed before the store's COMMIT.
     - After each round the report and Credentials found must be identical; otherwise the round is undone
       automatically from its undo file. Only an undo that cannot be applied stays for the owner.
-    - Then returns the freed pages to the disk when that needs no copy of the store (`_return_space`)."""
+    - Then returns the freed pages to the disk (`_return_space`: incremental vacuum, or a one-time rewrite of an
+      older store that copies its live data, only when the disk has room)."""
     log = log or (lambda _m: None)
     ed = Path(ed)
     db_path = ed / "mapper.db"
