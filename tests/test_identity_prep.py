@@ -76,6 +76,41 @@ def test_shared_record_and_family_parity(name, encoding):
         assert sources.get(key), key
 
 
+@pytest.mark.parametrize("metadata_first", (True, False))
+def test_4776_auth_package_uses_native_event_data(metadata_first):
+    winlog = {"event_id": 4776, "event_data": {"TargetUserName": "alice", "PackageName": "event-package"}}
+    metadata = {"PackageName": "metadata-package"}
+    event = {"metadata": metadata, "winlog": winlog} if metadata_first else {"winlog": winlog, "metadata": metadata}
+    actual, sources, recognised = _read("4776", json.dumps(event))
+    assert recognised
+    assert actual.get("auth_package") == "event-package"
+    assert sources.get("auth_package") == "winlog.event_data.PackageName"
+
+
+def test_4776_does_not_use_package_metadata_when_native_value_is_missing():
+    event = {"metadata": {"PackageName": "metadata-package"},
+             "winlog": {"event_id": 4776, "event_data": {"TargetUserName": "alice"}}}
+    actual, sources, recognised = _read("4776", json.dumps(event))
+    assert recognised
+    assert "auth_package" not in actual
+    assert "auth_package" not in sources
+
+
+@pytest.mark.parametrize(("raw", "expected", "source"), [
+    ("EventCode=4776 TargetUserName=alice PackageName=flat-package", "flat-package", "PackageName"),
+    ("EventCode=4776 TargetUserName=alice PackageName=flat-package AuthenticationPackageName=existing",
+     "existing", "AuthenticationPackageName"),
+    ("EventCode=4624 TargetUserName=alice PackageName=flat-package", None, None),
+    (json.dumps({"event_id": 4776, "PackageName": "flat-package", "event_data": {
+        "TargetUserName": "alice", "PackageName": "native-package"}}), "native-package", "event_data.PackageName"),
+])
+def test_native_package_mapping_controls(raw, expected, source):
+    actual, sources, recognised = _read("4776", raw)
+    assert recognised
+    assert actual.get("auth_package") == expected
+    assert sources.get("auth_package") == source
+
+
 @pytest.mark.parametrize(("name", "expected"), [
     pytest.param("saml", {"user": "alice@example.net", "client_ip": "198.51.100.10",
                          "action": "user.authentication.sso", "time": "2026-10-20T08:01:00Z",

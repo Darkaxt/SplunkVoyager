@@ -4,11 +4,14 @@ from __future__ import annotations
 import re
 from xml.etree import ElementTree as ET
 
-from voyager.families.base import SKIP, Family, clean, decoded_records, norm, unwrap
+from voyager.families.base import SKIP, Family, clean, decoded_records, unwrap
 
 _XML_START = re.compile(r"<\?xml\s|<[A-Za-z_][\w.:-]*(?=[\s>/])")
 _WINDOWS_OS = re.compile(r"\bwindows\b", re.I)
 _ENDPOINT_XML = "endpoint XML"
+_VALIDATION_PACKAGE_KEYS = frozenset({
+    "winlog.event_data.packagename", "event_data.packagename", "event.eventdata.data[packagename]",
+})
 
 
 def _endpoint_xml(raw):
@@ -200,14 +203,23 @@ class Windows(Family):
         if endpoint is not None:
             return endpoint, dict.fromkeys(endpoint, "text: " + _ENDPOINT_XML), ()
         f, src, unmapped = super().parse(raw, fmt, pairs)
-        # PackageName is the credential-validation package on 4776, not a generic auth field.
+        # Only native event data or an explicit flat key in a flat record can supply this package.
         if f.get("event_id") == "4776" and "auth_package" not in f:
+            package = None
+            flat_record = "." not in src["event_id"]
             for key, raw_value in payload_pairs:
-                leaf = key.rsplit(".", 1)[-1]
-                if norm(leaf) == "packagename" and (value := clean(raw_value)).lower() not in SKIP:
-                    f["auth_package"], src["auth_package"] = value, key
-                    unmapped = tuple(k for k in unmapped if k != key)
-                    break
+                path = key.lower()
+                if path in _VALIDATION_PACKAGE_KEYS:
+                    if (value := clean(raw_value)).lower() not in SKIP:
+                        package = key, value
+                        break
+                elif flat_record and path == "packagename" and package is None:
+                    if (value := clean(raw_value)).lower() not in SKIP:
+                        package = key, value
+            if package is not None:
+                key, value = package
+                f["auth_package"], src["auth_package"] = value, key
+                unmapped = tuple(k for k in unmapped if k != key)
         if "src_ip" in f:
             f["src_ip"] = _ip(f["src_ip"])
         return f, src, unmapped
