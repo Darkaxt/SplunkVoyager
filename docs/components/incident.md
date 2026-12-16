@@ -189,8 +189,9 @@ a module that raises or returns a wrong shape becomes failed coverage with a rea
 ### Seams for SV Temporal and SV Behaviour (their owners review these)
 
 - Temporal: a module finding carries `time_kind` (`point`, `recurring`, `valid_interval`, `unknown`). Today
-  temporal derives the time kind of its observations itself in `observations_from_step` (`temporal.py:342`, set at
-  `:397` and `:481` from `t0` alone; `recurring` at `:2972`, `valid_interval` read at `:1104`). Whether a module
+  temporal derives the time kind of its observations itself in `observations_from_step` (`temporal/observations.py:43`, set
+  at `:98` and `:182` from `t0` alone; `recurring` at `temporal/auth_obs.py:191`, `valid_interval` read at
+  `temporal/validity.py:43`). Whether a module
   finding's own `time_kind` overrides that derivation is the temporal owner's call; until then a module finding is a
   `point` when it has `t0`.
 - Behaviour: `_coverage_summary` (`behaviour.py:863`, reading `res["coverage"]` at `:866`) sees module coverage
