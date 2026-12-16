@@ -197,6 +197,50 @@ def _entity_plan(ed, jobs):
     return case, work, roots, errors
 
 
+def _manifest_windows(man):
+    """Prove the exact half-open coverage of the original request and any pending extension."""
+    def interval(obj):
+        lo, hi = obj.get("earliest"), obj.get("latest")
+        if type(lo) is not int or type(hi) is not int or lo >= hi:
+            raise ValueError("saved windows have missing or invalid absolute bounds")
+        return lo, hi
+
+    def prove(windows, bounds):
+        cur, end = bounds
+        for _, lo, hi in sorted(windows, key=lambda w: w[1]):
+            if lo != cur or hi > end:
+                raise ValueError("saved windows have a hole, overlap or out-of-range interval")
+            cur = hi
+        if cur != end:
+            raise ValueError("saved windows do not cover the recorded interval")
+
+    original = interval(man)
+    windows = [[w["n"], *interval(w)] for w in man["windows"]]
+    if any(type(n) is not int for n, _, _ in windows):
+        raise ValueError("invalid saved windows")
+    ordered_ids = sorted(n for n, _, _ in windows)
+    if not ordered_ids or ordered_ids[0] not in (0, 1) or any(b != a + 1 for a, b in zip(ordered_ids, ordered_ids[1:])):
+        raise ValueError("missing or duplicate saved windows")
+    pending = man.get("pending_backfill")
+    ids = set()
+    if pending is not None:
+        if not isinstance(pending, dict):
+            raise ValueError("invalid pending windows")
+        lo, hi = interval(pending)
+        direction = pending.get("direction", "earlier")
+        ns = pending.get("window_ns")
+        if not isinstance(ns, list) or not ns or any(type(n) is not int for n in ns):
+            raise ValueError("missing or invalid pending windows")
+        ids = set(ns)
+        if (len(ids) != len(ns) or not ids <= {w[0] for w in windows}
+                or not ((direction == "earlier" and hi == original[0]) or
+                        (direction == "later" and lo == original[1]))):
+            raise ValueError("pending windows do not match the recorded extension")
+        prove((w for w in windows if w[0] in ids), (lo, hi))
+    prove((w for w in windows if w[0] not in ids), original)
+    return windows
+
+
 def _network_plan(nd, job, jobs):
     from voyager import splunk_export
 
@@ -206,21 +250,26 @@ def _network_plan(nd, job, jobs):
     query = owned.checked(nd, "query.spl").read_text(encoding="utf-8")
     if not query.strip() or query != meta["spl"]:
         raise ValueError("query.spl disagrees with the saved definition")
-    pull = owned.checked(nd, "pull/manifest.json")
-    old = owned.checked(nd, "export/manifest.json")
-    mp = pull if pull.exists() else old
-    man = jobrun.read(mp)
-    if man.get("query_sha256"):
-        agrees = splunk_export.query_hash(query) == man["query_sha256"]
-    else:
-        agrees = query.strip() == man.get("query", "").strip()
-    if not agrees or not man.get("windows"):
-        raise ValueError("manifest is missing the exact query or windows")
-    windows = [[w["n"], w["earliest"], w["latest"]] for w in man["windows"]]
-    if len({n for n, _, _ in windows}) != len(windows) or any(
-        not all(isinstance(x, int) for x in (n, lo, hi)) or lo >= hi for n, lo, hi in windows
-    ):
-        raise ValueError("invalid saved windows")
+    manifests = []
+    for layout in ("pull", "export"):
+        mp = owned.checked(nd, f"{layout}/manifest.json")
+        tmp = owned.checked(nd, f"{layout}/manifest.json.tmp")
+        if not (mp.exists() or tmp.exists()):
+            continue
+        candidate = splunk_export.Manifest(mp.parent).load()
+        if not isinstance(candidate, dict) or not candidate.get("windows"):
+            raise ValueError("manifest is missing the exact query or windows")
+        digest = candidate.get("query_sha256")
+        agrees = (splunk_export.query_hash(query) == digest if digest else
+                  query.strip() == str(candidate.get("query") or "").strip())
+        if not agrees:
+            raise ValueError("manifest does not match the saved query")
+        manifests.append((candidate, _manifest_windows(candidate)))
+    if not manifests:
+        raise ValueError("no saved network manifest")
+    man, windows = manifests[0]
+    if any(sorted(other) != sorted(windows) for _, other in manifests[1:]):
+        raise ValueError("network manifests disagree on saved windows")
     commands = []
     for step in job.get("steps") or []:
         args = step.get("argv") or []
@@ -263,7 +312,8 @@ def _network_plan(nd, job, jobs):
                                              f"requests.jsonl.gz.buckets-rebuild-{owner}")):
         raise ValueError("rebuild working directory already exists")
     return {"id": nd.name, "meta": meta, "transport": transport, "windows": windows, "legacy": legacy,
-            "search_level": man.get("search_level", "fast"), "args": args, "replay": owner}
+            "search_level": man.get("search_level", "fast"), "format": man.get("format") or "jsonl",
+            "args": args, "replay": owner}
 
 
 def _database_files(root, name):
@@ -303,6 +353,26 @@ def _baselines(ed):
     return []
 
 
+def _unbound_mapper_runs(ed, roots):
+    """Use run-level metadata; baseline-only and empty mapper stores do not imply missing searches."""
+    db = owned.checked(ed, "mapper.db")
+    if not db.is_file():
+        return []
+    bound = {p.relative_to(ed).as_posix() for p in roots}
+    unbound = set()
+    with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as con:
+        have = {name for (name,) in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        for table in ("run_parsers", "window_parsers", "pull_window", "legacy_import", "pt"):
+            if table not in have:
+                continue
+            for (run,) in con.execute(f"SELECT DISTINCT run FROM {table}"):
+                parts = str(run or "").split("/")
+                root = "/".join(parts[:2])
+                if root not in bound:
+                    unbound.add(root or "(unnamed mapper run)")
+    return sorted(unbound)
+
+
 def prepare(inv):
     """Under case admission and the compaction lock: preflight the complete case before creating a job."""
     from voyager import storage_compact
@@ -316,6 +386,8 @@ def prepare(inv):
     jobs = {p.parent.name: jobrun.read(p) for p in job_paths}
     case, entity, entity_roots, errors = _entity_plan(ed, list(jobs.values()))
     bound_roots = set(entity_roots)
+    errors.extend(f"{run}: mapper results have no matching search definition"
+                  for run in _unbound_mapper_runs(ed, entity_roots))
     for sub in ("groups", "seeds"):
         folder = owned.checked(ed, sub)
         for p in folder.iterdir() if folder.is_dir() else ():
@@ -400,7 +472,8 @@ def replay_network(inv, plan, checkpoint):
     manifest = nd / layout / "manifest.json"
     if not manifest.exists():
         jobrun.write(manifest, {"version": 1, "query": query, "query_sha256": splunk_export.query_hash(query),
-                                "earliest": lo, "latest": hi, "chunk": plan["meta"]["chunk"], "format": "jsonl",
+                                "earliest": lo, "latest": hi, "chunk": plan["meta"]["chunk"],
+                                "format": plan.get("format", "jsonl"),
                                 "app": plan["transport"]["app"], "search_level": plan["search_level"],
                                 "windows": [splunk_export._new_window(*w) for w in windows]})
     if not plan["legacy"]:

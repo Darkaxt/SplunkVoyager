@@ -1,4 +1,5 @@
 """Synthetic rebuild coverage: no real exporter, credentials or investigation."""
+import json
 import sqlite3
 from contextlib import closing
 from unittest import mock
@@ -16,7 +17,7 @@ def make_run(inv, *, transport=True, layout="export", legacy=False):
     jobrun.write(inv / "investigation.json", {"name": "Example"})
     spl = "index=example"
     (nd / "query.spl").write_text(spl, encoding="utf-8")
-    manifest = {"query": spl, "app": "example", "windows": [
+    manifest = {"query": spl, "app": "example", "earliest": 1730000000, "latest": 1730003600, "windows": [
         {"n": 0, "earliest": 1730000000, "latest": 1730003600, "state": "done"}]}
     jobrun.write(nd / layout / "manifest.json", manifest)
     argv = ["python", "-m", "voyager.network_feed", "stream", str(nd),
@@ -187,6 +188,57 @@ def test_pending_compaction_undo_preserves_all_results(tmp_path, monkeypatch):
     assert undo.read_bytes() == b"pending" and (nd / "stream.db").read_bytes() == b"old"
     undo.unlink()  # stand-in for the existing recovery path completing
     assert start(tmp_path)
+
+
+@pytest.mark.parametrize("layout", ["export", "pull"])
+def test_rebuild_uses_the_authoritative_manifest_with_exact_windows(tmp_path, monkeypatch, layout):
+    import os
+
+    from voyager import rebuild
+
+    monkeypatch.setattr(wb, "inv_dir", lambda _: tmp_path)
+    nd = make_run(tmp_path, layout=layout, legacy=layout == "export")
+    mp = nd / layout / "manifest.json"
+    man = jobrun.read(mp)
+    man["latest"] += 3600
+    jobrun.write(mp, man)
+    with pytest.raises(RuntimeError, match="Example network.*windows"):
+        rebuild.prepare(tmp_path)
+    man["windows"].append({"n": 1, "earliest": man["latest"] - 3600, "latest": man["latest"], "state": "done"})
+    newer = mp.with_suffix(".json.tmp")
+    newer.write_text(json.dumps(man), encoding="utf-8")
+    now = mp.stat().st_mtime + 2
+    os.utime(newer, (now, now))
+    assert len(rebuild.prepare(tmp_path)["network"][0]["windows"]) == 2
+    next_end = man["latest"] + 3600
+    man["pending_backfill"] = {"earliest": man["latest"], "latest": next_end, "window_ns": [2], "direction": "later"}
+    newer.write_text(json.dumps(man), encoding="utf-8")
+    os.utime(newer, (now, now))
+    with pytest.raises(RuntimeError, match="Example network.*windows"):
+        rebuild.prepare(tmp_path)
+    man["windows"].append({"n": 2, "earliest": man["latest"] - 1, "latest": next_end, "state": "pending"})
+    newer.write_text(json.dumps(man), encoding="utf-8")
+    os.utime(newer, (now, now))
+    with pytest.raises(RuntimeError, match="Example network.*windows"):
+        rebuild.prepare(tmp_path)
+    man["windows"][-1]["earliest"] += 1
+    newer.write_text(json.dumps(man), encoding="utf-8")
+    os.utime(newer, (now, now))
+    assert len(rebuild.prepare(tmp_path)["network"][0]["windows"]) == 3
+    assert (nd / "stream.db").read_bytes() == b"old"
+
+
+def test_unbound_compact_mapper_search_refuses_network_only_rebuild(tmp_path, monkeypatch):
+    monkeypatch.setattr(wb, "inv_dir", lambda _: tmp_path)
+    nd = make_run(tmp_path)
+    db = tmp_path / "entities" / "mapper.db"
+    db.parent.mkdir()
+    with closing(sqlite3.connect(db)) as con, con:
+        con.execute("CREATE TABLE run_parsers(run TEXT PRIMARY KEY, versions TEXT)")
+        con.execute("INSERT INTO run_parsers VALUES (?,?)", ("groups/missing-search/stage1", "{}"))
+    with pytest.raises(RuntimeError, match="groups/missing-search"):
+        start(tmp_path)
+    assert db.is_file() and (nd / "stream.db").is_file()
 
 
 def test_pending_conversion_must_resolve_before_rebuild(tmp_path, monkeypatch):
