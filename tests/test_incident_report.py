@@ -204,7 +204,7 @@ class IncidentReportTest(unittest.TestCase):
         for name, text in self.both():
             with self.subTest(name):
                 cards = self.part(name, "Episodes")
-                self.assertIn("busiest hour of its first day", cards)
+                self.assertIn("busiest hour in its opening window", cards)
                 self.assertNotIn("first event 20", cards)
                 self.assertNotIn("after the period starts", cards)
 

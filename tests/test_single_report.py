@@ -310,7 +310,7 @@ class PageTest(unittest.TestCase):
         c = self.app.test_client()
         c.environ_base["HTTP_X_VOYAGER_TOKEN"] = self.token
         from unittest import mock
-        with mock.patch.object(self.wb, "_spawn", lambda jd: None):      # opening it may queue the report (L6)
+        with mock.patch.object(self.wb, "refresh_report_async", return_value=False):
             return c.get("/investigations/case").get_data(as_text=True)
 
     def test_no_report_or_rebuild_button(self):
