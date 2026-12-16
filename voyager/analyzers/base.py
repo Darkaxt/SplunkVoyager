@@ -83,6 +83,26 @@ def reading_status(event):
             "view": view}, status
 
 
+def record_text(r):
+    """The text a reading was read from: the record as written, the shared decoder's view it was read in, or (a
+    family's own decoding) its fields as JSON, since they stand for the text."""
+    view, text = r["view"], r["raw"]
+    if view.startswith("decoded:") and view[8:].isdigit():
+        from voyager.families import base as fbase
+        views = list(fbase.shared_views(text))
+        n = int(view[8:])
+        return views[n - 1] if n <= len(views) else text
+    if view == "decoded:family":
+        return json.dumps(r["fields"], sort_keys=True, default=str)
+    return text
+
+
+def record_key(r):
+    """The record's identity: a hash of the text that was read, so a plain and a decoded copy of one record are one
+    record and two records are two."""
+    return hashlib.sha1(record_text(r).encode("utf-8", "replace")).hexdigest()[:16]
+
+
 _SEQ = (tuple, list, set, frozenset)
 
 
@@ -160,6 +180,7 @@ class Analyzer:
     joins = ()              # 4i: scoped keys a joins-only analyzer links observations by; set: it receives no events
     keeps = ()              # 4i: the observation kinds its findings, facts or joins read: the only ones kept
     prefilter = None        # #49: text every record it could keep holds as written (regex, case-insensitive); None: any
+    lacking = UNREAD["lacking"]  # coverage: what its own records observe() returned "lacking" for were without
     unread_hint = None      # #49: text of its own records' format (regex): one no family reads is "not measured"
 
     broken = False
@@ -438,7 +459,8 @@ class Analyzer:
         missing_runs = {r for r, _ in missing} | (legacy_runs - failed_runs - {r for r, _ in measured})
         skipped = len(missing) + len(legacy_runs - failed_runs - {r for r, _ in measured})
         parts = [f"failed in {len(failed_runs):,} pull(s)"] if failed_runs else []
-        parts += [f"{n:,} event(s) could not be read ({UNREAD[k]})" for k, n in unread.items() if n]
+        parts += [f"{n:,} event(s) could not be read ({self.lacking if k == 'lacking' else UNREAD[k]})"
+                  for k, n in unread.items() if n]
         if skipped:
             parts.append(f"not measured in {skipped:,} window(s) of {len(missing_runs):,} pull(s) read while "
                          f"{self.name} was not installed")

@@ -61,6 +61,8 @@ RULE_PHASE = {"web.sqli": "access", "web.traversal": "access", "web.xss": "acces
               # module 1, identity: an account used after MFA was pushed until accepted, or its session taken over
               "identity.mfa_after_denials": "valid", "identity.session_new_address": "valid",
               "identity.mfa_denied": "guessing",
+              # module 2, dns: a flow after a name was resolved, or one no single name can be tied to, is what followed
+              "dns.resolved_flow": "follow", "dns.unattributed_flow": "follow",
               # K3: a network analysis run's payloads by category and stage, and its credentials in URLs
               "net.probing": "probing", "net.access": "access", "net.execution": "execution",
               "net.creds": "credentials"}

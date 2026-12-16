@@ -6,11 +6,10 @@ told again here. Activities and outcomes are the pinned upstream's, not word gue
 packages/<identity-provider>/data_stream/system (ingest_pipeline/default.yml: the session start and end event
 types, event.outcome from outcome.result; the MFA activity of its _dev/test/pipeline samples), after
 ocsf/ocsf-schema 8f2d17b events/iam/authentication.json."""
-import hashlib
 import ipaddress
-import json
 
 from voyager.analyzers.base import Analyzer
+from voyager.analyzers.base import record_key as _record
 
 # the provider's event types (its eventType field) the module reads: an MFA challenge, and a session's start and end
 MFA_STEP = "user.authentication.auth_via_mfa"
@@ -242,21 +241,6 @@ class Identity(Analyzer):
 
     def analyze(self, events, out_dir, options):
         return ""
-
-
-def _record(r):
-    """The record's identity: a hash of the text that was read, so a plain and a decoded copy of one record are one
-    record and two records are two (a family's own decoding: its fields stand for the text)."""
-    view = r["view"]
-    text = r["raw"]
-    if view.startswith("decoded:") and view[8:].isdigit():
-        from voyager.families import base as fbase
-        views = list(fbase.shared_views(text))
-        n = int(view[8:])
-        text = views[n - 1] if n <= len(views) else text
-    elif view == "decoded:family":
-        text = json.dumps(r["fields"], sort_keys=True, default=str)
-    return hashlib.sha1(text.encode("utf-8", "replace")).hexdigest()[:16]
 
 
 ANALYZER = Identity()
