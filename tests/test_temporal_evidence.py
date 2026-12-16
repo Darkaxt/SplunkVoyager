@@ -2445,6 +2445,42 @@ class EncodedRevocationTests(unittest.TestCase):
                     self.assertEqual(revs, [], (ok, channel, form[:12]))
                     self.assertEqual(status, without, (ok, channel, form[:12]))
 
+    SEC = "Microsoft-Windows-Security-Auditing"
+    META = '<Metadata><System><Provider Name="{}"/></System></Metadata>'
+
+    def _kinds_all_forms(self, raw):
+        from urllib.parse import quote
+        return {tuple(r["kind"] for r in self._revs(form)) for form in (raw, quote(raw, safe=""), self._b64(raw))}
+
+    def test_a_wrapper_metadata_provider_never_stands_in_for_the_event_provider(self):
+        """#47: metadata beside the event (before or after it, or inside it) is not the event's own System."""
+        for event_p, meta_p, want in (("Example-Billing", self.SEC, ()), (self.SEC, "Example-Billing", ("password_reset",))):
+            event = self._from("ForwardedEvents", event_p)
+            meta = self.META.format(meta_p)
+            for raw in (f"<Envelope>{meta}{event}</Envelope>", f"<Envelope>{event}{meta}</Envelope>",
+                        event.replace("<System>", meta + "<System>", 1)):
+                self.assertEqual(self._kinds_all_forms(raw), {want}, (event_p, raw[:40]))
+
+    def test_two_systems_with_an_event_id_give_no_provider(self):
+        from voyager import families
+        one = self._from("ForwardedEvents", "Example-Billing")
+        _, f = families.read({"_raw": f"<Events>{one}{one}</Events>"})
+        self.assertNotIn("provider", f or {})
+
+    def test_a_json_provider_lookalike_is_no_provider(self):
+        import json as _json
+        from voyager import families
+        rec = {"EventID": 4724, "Channel": "ForwardedEvents", "Computer": "dc01.example", "TargetUserName": "svc_reset",
+               "metadata": {"System": {"Provider@Name": "Example-Billing"}},
+               "message": '<Provider Name="Example-Billing"/>'}
+        fam, f = families.read({"_raw": _json.dumps(rec)})
+        self.assertEqual(getattr(fam, "name", ""), "windows")
+        self.assertNotIn("provider", f)
+
+    def test_the_security_provider_sibling_stays_a_reset_in_a_wrapper(self):
+        event = self._from("ForwardedEvents", self.SEC)
+        self.assertEqual(self._kinds_all_forms(f"<Envelope>{event}</Envelope>"), {("password_reset",)})
+
     def test_stored_v82_reports_are_stale(self):
         """#45/#47 change chain statuses: stored v82 reports regenerate from their retained evidence."""
         from app.services import workbench as wb

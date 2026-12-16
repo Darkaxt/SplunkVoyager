@@ -12,20 +12,30 @@ _ENDPOINT_XML = "endpoint XML"
 _VALIDATION_PACKAGE_KEYS = frozenset({
     "winlog.event_data.packagename", "event_data.packagename", "event.eventdata.data[packagename]",
 })
-_PROVIDER_PATH = "System.Provider@Name"
+_EVENT_ID_PATH = "System.EventID"
 
 
-def _native_provider(payload, pairs):
-    """(key, value) of the event's own `<System><Provider Name=...>`: only that XML path, never a key that merely
-    looks like it (a wrapper's or metadata's provider name does not stand in for the event's)."""
-    if "<Provider" not in payload:
+def _native_provider(fmt, payload, pairs, eid_key):
+    """(key, value) of the event's own `<Provider Name=...>`: only in an XML payload, and only the exact sibling of
+    the one native `System/EventID` the event was classified by (same System element, same path). A wrapper's or
+    metadata's provider elsewhere never stands in for it; with a second System carrying an EventID, or a provider
+    that is not that System's, there is none."""
+    if fmt != "xml" or "<Provider" not in payload or not eid_key:
         return None
+    if eid_key != _EVENT_ID_PATH and not eid_key.endswith("." + _EVENT_ID_PATH):
+        return None
+    want = eid_key[:-len("EventID")] + "Provider@Name"
+    ids, providers = 0, []
     for key, raw_value in pairs:
-        if key == _PROVIDER_PATH or key.endswith("." + _PROVIDER_PATH):
-            value = clean(raw_value)
-            if value.lower() not in SKIP:
-                return key, value
-    return None
+        if key == _EVENT_ID_PATH or key.endswith("." + _EVENT_ID_PATH):
+            if key != eid_key:
+                return None
+            ids += 1
+        elif key == want:
+            providers.append((key, clean(raw_value)))
+    if ids != 1 or len(providers) != 1 or providers[0][1].lower() in SKIP:
+        return None
+    return providers[0]
 
 
 def _endpoint_xml(raw):
@@ -207,7 +217,7 @@ class Windows(Family):
         return label if label == _ENDPOINT_XML else "classic sections"
 
     def parse(self, raw, fmt, pairs):
-        payload, _, payload_pairs, _ = unwrap(raw, fmt, pairs)
+        payload, payload_fmt, payload_pairs, _ = unwrap(raw, fmt, pairs)
         endpoint = _endpoint_xml(payload)
         if endpoint is None:
             for decoded in decoded_records(payload):
@@ -234,7 +244,8 @@ class Windows(Family):
                 key, value = package
                 f["auth_package"], src["auth_package"] = value, key
                 unmapped = tuple(k for k in unmapped if k != key)
-        if "provider" not in f and (native := _native_provider(payload, payload_pairs)) is not None:
+        if "provider" not in f and (native := _native_provider(payload_fmt, payload, payload_pairs,
+                                                               src.get("event_id"))) is not None:
             key, value = native
             f["provider"], src["provider"] = value, key
             unmapped = tuple(k for k in unmapped if k != key)
