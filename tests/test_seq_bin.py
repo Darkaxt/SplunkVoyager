@@ -6,6 +6,7 @@ import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from voyager import mapper_store
 from voyager.analyzers.incident import behaviour
@@ -132,6 +133,41 @@ class SeqBinTest(unittest.TestCase):
         self.assertEqual([r[0] for r in con.execute("SELECT low FROM seq_low")], ["srv01.example"])
         self.assertIsNone(con.execute("SELECT 1 FROM mapper_meta WHERE key = 'seq_sweep'").fetchone())
         con.close()
+
+    def test_a_pull_writing_during_a_removal_never_leaves_bins_without_their_pull(self):
+        ed, con = _case(self)
+        with con:
+            mapper_store.write_seq(con, RUN_A, [r[1:] for r in ROWS if r[0] == RUN_A])
+        con.close()
+        late = []
+
+        def write_late(db):                 # after the removal emptied the pull's bins, the pull writes one more
+            c = sqlite3.connect(db)
+            if not late and not c.execute("SELECT 1 FROM seq_bin").fetchone():
+                with c:
+                    mapper_store.write_seq(c, RUN_A, [("", "jdoe", "sig_Z", B, 1)])
+                late.append(1)
+            c.close()
+        with mock.patch.object(mapper_store, "_DROP_HOOK", write_late):
+            with self.assertRaises(mapper_store.DropBusy):
+                mapper_store.drop(ed, "seeds/01_k")
+        con = sqlite3.connect(ed / "mapper.db")
+        self.assertEqual(_decoded(con), [(RUN_A, "", "jdoe", "sig_Z", B, 1)])     # still whole: nothing orphaned
+        con.close()
+        mapper_store.drop(ed, "seeds/01_k")                                         # run again: finished
+        con = sqlite3.connect(ed / "mapper.db")
+        self.assertEqual(con.execute("SELECT count(*) FROM seq_bin").fetchone()[0], 0)
+        self.assertEqual(con.execute("SELECT count(*) FROM seq_pair").fetchone()[0], 0)
+        con.close()
+
+    def test_a_bin_whose_pull_is_unknown_is_not_read(self):
+        ed, con = _case(self)
+        with con:
+            mapper_store.write_seq(con, RUN_A, [r[1:] for r in ROWS if r[0] == RUN_A])
+            con.execute("INSERT INTO seq_bin SELECT 99, low, b, sig, n FROM seq_bin")
+        con.close()
+        got = _seq(ed)
+        self.assertNotIn("", {r for runs in got["ent_kind_runs_by_ent"].values() for r in runs})
 
 
 if __name__ == "__main__":

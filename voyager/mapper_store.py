@@ -872,7 +872,7 @@ def drop(cdir, prefix, batch=None):
         # seq_bin names its pull through seq_pair: emptied first, so a drop stopped between them leaves no row
         # without its pull
         seq = [("seq_bin", ["pair", "low", "b", "sig"], f"pair IN (SELECT id FROM seq_pair WHERE {cond})")]
-        for t, key, where in seq + [(t, key, cond) for t, key in _drop_tables(con)]:
+        for t, key, where in seq + [(t, key, cond) for t, key in _drop_tables(con) if t != "seq_pair"]:
             args = list(cargs)
             ref = dict(_SAMPLE_REFS).get(t)
             kc = ", ".join(key)
@@ -895,6 +895,18 @@ def drop(cdir, prefix, batch=None):
                     con.execute("INSERT OR REPLACE INTO mapper_meta VALUES ('seq_sweep', '1')")
                 cur = rows[-1][:n]
                 _batches(con, p)
+        while True:     # a pull's name goes only when none of its bins is left (one written meanwhile stops it)
+            con.execute("BEGIN IMMEDIATE")
+            ids = [i for (i,) in con.execute(f"SELECT id FROM seq_pair WHERE {cond} ORDER BY id LIMIT ?",
+                                             cargs + [batch])]
+            if not ids:
+                con.execute("COMMIT")
+                break
+            if any(con.execute("SELECT 1 FROM seq_bin WHERE pair = ? LIMIT 1", (i,)).fetchone() for i in ids):
+                con.execute("ROLLBACK")
+                raise DropBusy("a pull wrote to a search while it was being removed; run the removal again")
+            con.executemany("DELETE FROM seq_pair WHERE id = ?", [(i,) for i in ids])
+            _batches(con, p)
         _sweep_seq(con, p)
         con.execute("BEGIN IMMEDIATE")
         for a in found:                                  # what each analyzer keeps elsewhere (normally nothing left)

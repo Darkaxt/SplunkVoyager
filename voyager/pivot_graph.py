@@ -170,8 +170,8 @@ def run_export(args, query, out_dir, earliest, latest, chunk, fmt, masks=(), win
     se, sp = exporter(args)
     if stale_pull(out_dir, query, masks, fmt):
         print(f"    (the unfinished pull in this folder used another query or format: starting it again)", flush=True)
+        ms.drop(args.case, ms.run_of(args.case, out_dir))     # first: a removal that stops keeps the folder
         shutil.rmtree(out_dir, ignore_errors=True)
-        ms.drop(args.case, ms.run_of(args.case, out_dir))
     out_dir.mkdir(parents=True, exist_ok=True)
     s = sink()
     try:
@@ -1276,14 +1276,11 @@ def _manifest_state(out_dir, query):
 
 
 def _reset_export_dir(case_dir, out_dir):
-    """Remove an unfinished export folder whose group membership changed and drop its rows from mapper.db."""
+    """Remove an unfinished export folder whose group membership changed and drop its rows from mapper.db: the rows
+    first, so a removal that stops (DropBusy, raised to the caller) keeps the folder and the next run finishes it."""
+    from voyager import mapper_store
+    mapper_store.drop(case_dir, Path(out_dir).resolve().relative_to(Path(case_dir).resolve()).as_posix())
     shutil.rmtree(out_dir, ignore_errors=True)
-    try:
-        from voyager import mapper_store
-        rel = Path(out_dir).resolve().relative_to(Path(case_dir).resolve()).as_posix()
-        mapper_store.drop(case_dir, rel)
-    except Exception:
-        pass
 
 
 def _group_members(case, gid):

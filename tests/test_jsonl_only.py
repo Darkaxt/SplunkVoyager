@@ -86,7 +86,7 @@ class PivotStage1Test(unittest.TestCase):
     def test_stage1_pulls_jsonl(self):
         src = (ROOT / "voyager" / "pivot_graph.py").read_text(encoding="utf-8")
         self.assertNotIn('"csv")', src.replace('read_parts(stage_dir, "csv")', ""))
-        self.assertEqual(len(re.findall(r'args\.chunk_stage1, "jsonl"', src)), 2)
+        self.assertEqual(len(re.findall(r'(?:args\.chunk_stage1|o\["chunk_stage1"\]), "jsonl"', src)), 2)
 
 
 if __name__ == "__main__":

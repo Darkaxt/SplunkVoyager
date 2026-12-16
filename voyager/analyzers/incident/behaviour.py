@@ -544,6 +544,7 @@ def _scan_bins_ro(
         if "seq_bin" in tables:
             # the same rows written since Stage E (d), the pull, entity and kind as ids: only the entities asked
             # about are named, the kinds looked up once each
+            con.execute("BEGIN")            # one snapshot: names and bins as one commit left them
             pair_run = {i: str(r or "") for i, r in con.execute("SELECT id, run FROM seq_pair")}
             low_ok, low_ask = set(), {}
             for i, lv in con.execute("SELECT id, low FROM seq_low"):
@@ -556,14 +557,14 @@ def _scan_bins_ro(
             for p_v, lo_v, s_v, b_v, n_v in con.execute(
                 "SELECT pair, low, sig, b, n FROM seq_bin WHERE b < ?", (max_cut,)
             ):
-                if lo_v not in low_ok or s_v not in sig_of or int(n_v or 0) <= 0:
+                r_s = pair_run.get(p_v)
+                if not r_s or lo_v not in low_ok or s_v not in sig_of or int(n_v or 0) <= 0:
                     continue
-                r_s = pair_run.get(p_v, "")
-                if r_s:
-                    runs_with_ent_kind.add(r_s)
+                runs_with_ent_kind.add(r_s)
                 ll = low_ask.get(lo_v)
                 if ll:
                     by_ent_run[(ll, r_s)][int(b_v)].add(sig_of[s_v])
+            con.execute("COMMIT")
         if by_ent_run:
 
             ek_first = out["ent_kind_first_trans"]
