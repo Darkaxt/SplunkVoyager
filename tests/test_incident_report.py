@@ -762,6 +762,60 @@ class NoLinkTest(unittest.TestCase):
         self.assertEqual(held["logs"], ["Command injection"])
         self.assertEqual(held["syslog"], [])
 
+    def test_headline_references_only_the_listed_scenario(self):
+        from voyager.analyzers.incident import workspace
+
+        def episode(n, title):
+            return {"n": n, "kind": "detection", "inside": [], "what": title,
+                    "obj": {"f": {"rule": "web.cmd", "title": title}}}
+
+        ep = {"groups": [[episode("E1", "Process started"), episode("E3", "File written")],
+                         [episode("E2", "Unrelated activity")]]}
+        para = workspace.what_happened_narrative({}, {}, {}, ep)
+        assert "Process started -> File written (E1, E3)" in para
+
+    def test_summary_names_unmeasured_parts_without_repeating_sources(self):
+        from unittest.mock import patch
+
+        from voyager.analyzers import incident
+        from voyager.analyzers.incident import behaviour
+
+        scan = behaviour._scan_bins_ro(None, set(), [])
+        scan.update(unmeasured_role_sources=["activity"], unmeasured_seq_sources=["activity"], dir_stats_rows=[{
+            "label": "activity", "tag": "", "stopped_early": False, "measured": 0, "no_role": 3, "parse_errors": 0,
+        }])
+        model = {"steps": [], "context": [], "creds": []}
+        with patch.object(behaviour, "_scan_bins_ro", return_value=scan):
+            measured = behaviour.build_behaviour_and_hypotheses(None, {}, model, {})
+        line = dict(incident.scope({"behaviour": measured}, model))["Coverage: behaviour"]
+        assert line == "role and sequence order not fully measured."
+
+    def test_change_step_only_cites_credentials_from_its_own_host_and_source(self):
+        from voyager.analyzers import incident
+
+        def finding(fid, rule, source, hits):
+            return {"id": fid, "rule": rule, "title": fid, "source": source, "t0": 100, "t1": 110,
+                    "count": len(hits), "sev": "high", "criterion": "", "detail": "", "hits": hits}
+
+        res = {
+            "period": [0, 1000],
+            "windows": {"Busy window": {"values": [
+                {"typ": "host", "value": "a.example", "new": True, "driver": True},
+            ], "drivers": [], "others": 0, "new": 0}},
+            "hits": [
+                {"t": 102, "host": "a.example", "raw": "password=Invented-A-19!"},
+                {"t": 104, "host": "b.example", "raw": "password=Invented-B-29!"},
+                {"t": 106, "host": "a.example", "raw": "password=Invented-C-39!"},
+            ],
+            "findings": [finding("Busy window", "timeline.busy", "activity", []),
+                         finding("Credential detection", "leak.secret", "activity", [0, 1]),
+                         finding("Other source detection", "leak.secret", "separate", [2])],
+        }
+        model = incident.build(res, set())
+        change = next(e for e in incident.episodes_of(res, model)["all"] if e["kind"] == "change")
+        assert len(model["creds"]) == 3
+        assert [x[2] for x in incident._line(change)[0] if isinstance(x, tuple) and x[1].startswith("#cred-")] == ["K1"]
+
     def test_context_only_action_does_not_point_at_steps(self):
         # generic: an investigation with spikes but no attack steps has no "steps above" to blame
         from voyager.analyzers.incident import actions

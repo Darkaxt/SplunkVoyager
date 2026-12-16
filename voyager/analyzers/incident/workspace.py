@@ -4448,7 +4448,10 @@ def what_happened_narrative(res, model, snap, ep=None):
                 if typ in ("host", "domain"):
                     scen_hosts.add(low)
         scen_has_entry = bool(inc.entry_assessment(ep)["verified"])
-        span_refs = f"{scen[0]['n']}–{scen[-1]['n']}" if len(scen) > 1 else scen[0]["n"]
+        refs = [e["n"] for e in scen]
+        numbers = [int(ref[1:]) for ref in refs]
+        consecutive = all(b == a + 1 for a, b in zip(numbers, numbers[1:]))
+        span_refs = f"{refs[0]}–{refs[-1]}" if len(refs) > 1 and consecutive else ", ".join(refs)
         chain_desc = " -> ".join(scen_titles) if scen_titles else inc.mask(scen[0].get("what") or "linked activity")
         beh = (res or {}).get("behaviour") or {}
         # established only by evidence of THIS activity: a compromise lead whose supporting episodes are in it, or an

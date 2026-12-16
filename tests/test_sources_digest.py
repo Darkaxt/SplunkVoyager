@@ -466,6 +466,33 @@ class TickTest(unittest.TestCase):
         (e,) = self.outbox()
         self.assertEqual(e["action"], "comment")
 
+    def test_stored_report_change_is_published_without_mapper_change(self):
+        from unittest.mock import patch
+
+        from voyager import updater
+        from voyager.analyzers import incident
+
+        ed = self.wb.INV_ROOT / "case-a" / "entities"
+        report = ed / "incident_report.html"
+        report.write_text('<meta name="voyager-report" content="78">' + ' ' * 512, encoding="utf-8")
+        commit = "1" * 40
+        with patch.object(updater, "running_version", return_value={"sha": commit}) as version:
+            assert self.wb.digest_tick() == 1
+            self.finish()
+            report.write_text('<meta name="voyager-report" content="78">' + ' ' * 512 + '</html>', encoding="utf-8")
+            assert self.wb.digest_tick() == 1, "completing the stored report must queue a digest"
+            (entry,) = self.outbox()
+            with open_sources(self.data) as st:
+                body = st.entry(entry["id"])["body"]
+            assert f"Digest builder: app commit {commit}; report version {incident.REPORT_VERSION}." in body
+            assert "Stored report: version 78; complete yes." in body
+            assert "Local refresh: collection revision and ranges unknown." in body
+            self.finish()
+            version.return_value = {"sha": "2" * 40}
+            with patch.object(digest, "build", wraps=digest.build) as build:
+                assert self.wb.digest_tick() == 0
+                build.assert_not_called()
+
     def test_a_busy_investigation_waits(self):
         self.wb._entities_busy = lambda d: ["entities-1"]
         self.assertEqual(self.wb.digest_tick(), 0)

@@ -2040,31 +2040,20 @@ def build_behaviour_and_hypotheses(
         cov_reason = "; ".join(bin_scan["errors"])
         cov_incomplete = True
 
-    coverage_notes: list[str] = []
-    from voyager.mapper_store import ROLE_PROBE_EARLY_STOP_MISSES
-    for ds in (bin_scan.get("dir_stats_rows") or ()):
-        lbl_d = ds["label"] + (f" [tag {ds['tag']}]" if ds["tag"] else "")
-        if ds["stopped_early"]:
-            coverage_notes.append(
-                f"role probing stopped early for {lbl_d} after {ROLE_PROBE_EARLY_STOP_MISSES} unrecognised events "
-                f"({ds['skipped_after_stop']} skipped, {ds['no_role']} without role fields, {ds['parse_errors']} could not be read)"
-            )
-        elif ds["measured"] == 0:
-            coverage_notes.append(
-                f"role not measured for {lbl_d}: {ds['no_role']} events without role fields, {ds['parse_errors']} could not be read"
-            )
-        elif ds["parse_errors"] > 0:
-            coverage_notes.append(
-                f"role partially measured for {lbl_d}: {ds['parse_errors']} event(s) could not be read ({ds['no_role']} without role fields)"
-            )
-    if unmeasured_role_sources:
-        r_disp = _fmt_list_display(unmeasured_role_sources, limit=8, sep=", ")
-        coverage_notes.append(f"role not measured for {r_disp} (no canonical source/destination role fields)")
-    if unmeasured_seq_sources:
-        s_disp = _fmt_list_display(unmeasured_seq_sources, limit=8, sep=", ")
-        coverage_notes.append(f"sequence order not measured for {s_disp} (no per-entity event-kind history)")
-    if coverage_notes:
-        cov_reason = f"{cov_reason}; {'; '.join(coverage_notes)}" if cov_reason else "; ".join(coverage_notes)
+    roles_unmeasured = bool(unmeasured_role_sources) or any(
+        ds["stopped_early"] or ds["measured"] == 0 or ds["parse_errors"] > 0
+        for ds in bin_scan.get("dir_stats_rows") or ()
+    )
+    if roles_unmeasured and unmeasured_seq_sources:
+        coverage_notes = ["role and sequence order not fully measured"]
+    elif roles_unmeasured:
+        coverage_notes = ["role not measured across all sources"]
+    elif unmeasured_seq_sources:
+        coverage_notes = ["sequence order not measured across all sources"]
+    else:
+        coverage_notes = []
+    if coverage_notes and not cov_incomplete:
+        cov_word, cov_reason, cov_incomplete = "partial", "some behaviour was not measured", True
 
     # Pre-resolve canonical principals for beh_fact_records so chain scoping is exact
     for fr in beh_fact_records:

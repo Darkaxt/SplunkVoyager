@@ -171,6 +171,38 @@ def _home_score(s, e, ident=None):
     return 0
 
 
+def _window_credentials(e, hits, hit_entities):
+    """Only a particular occurrence, not a credential's aggregated hosts or dates, can place it in a window."""
+    from voyager import pivot_graph
+
+    subject = _split_vals(e["obj"]["f"].get("value"))
+    entities = e["_base_ents"]
+    lo, hi = e["t"], e["t1"]
+    if lo is None or hi is None or not (subject or entities):
+        return []
+    found = {}
+    for s in [e["obj"], *e["inside"]]:
+        f = s["f"]
+        if f["source"] != e["source"]:
+            continue
+        for row in s.get("creds") or ():
+            if id(row) in found:
+                continue
+            for i in row["hits"] & s["hits"]:
+                h = hits[i]
+                if h["t"] is None or not lo <= h["t"] <= hi:
+                    continue
+                if any(h.get(k) and f.get(k) and h[k] != f[k] for k in ("idx", "st")):
+                    continue
+                if i not in hit_entities:
+                    hit_entities[i] = {_key(typ, v) for typ, v in pivot_graph.extract(h["raw"] or "", h.get("host"))}
+                actual = hit_entities[i]
+                if (subject & {v for _, v in actual}) or (not subject and entities & actual):
+                    found[id(row)] = row
+                    break
+    return list(found.values())
+
+
 def _home_of(f, e):
     """Whether detection f (finding or step) sits in change e's window with compatible source, time, and entity."""
     return _home_score(f, e) > 0
@@ -276,8 +308,6 @@ def build(res, model, keys=None):
         if id(s) in wide:
             first_wide.setdefault((f["source"], f["rule"]), e)
         eps.append(e)
-    for e in change_eps:
-        e.pop("_base_ents", None)
     eps.sort(key=lambda e: (
         e["t"] is None, e["t"] or 0, e["kind"] != "change", e["source"],
         str(e["obj"]["f"].get("rule") or ""), str(e["obj"]["f"].get("value") or ""),
@@ -319,6 +349,7 @@ def build(res, model, keys=None):
     if folded_ids:
         eps = [e for e in eps if id(e) not in folded_ids]
 
+    hits, hit_entities = res.get("hits") or (), {}
     for n, e in enumerate(eps, 1):
         e["n"] = f"E{n}"
         e["obj"]["n"] = e["n"]
@@ -329,7 +360,12 @@ def build(res, model, keys=None):
         for s in e["inside"]:
             s["n"] = e["n"]
         e["sev"] = min((s["f"].get("sev") or "low" for s in mine), key=lambda x: SEV.get(x, 2))
-        e["creds"] = list({id(r): r for s in mine for r in s.get("creds") or []}.values())
+        if e["kind"] == "change":
+            e["creds"] = _window_credentials(e, hits, hit_entities)
+            e.pop("_base_ents")
+        else:
+            # A folded sibling detection may include other rows; only the opening detection's own evidence counts.
+            e["creds"] = list(e["obj"].get("creds") or ())
         e["link"], e["led"], e["corr"], e["also"] = None, [], [], []
 
     # the one linker: through the most specific shared entity, never through time alone
