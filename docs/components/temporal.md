@@ -64,14 +64,15 @@ per-source clock skew.
 
 ### A finding's own `time_kind` (ruling for slice 4i)
 
-`observations_from_step` derives the kind from `t0` alone (`point` if `t0`, else `unknown`). When a module finding
-carries its own `time_kind`, it overrides the derived one only when it names one of the four kinds above and the
-finding's own time data supports it:
+`observations_from_step` derives the kind from `t0` alone (`point` if `t0`, else `unknown`). When a step's finding
+carries its own `time_kind` (a module finding does), `_time_kind` takes it over the derived one only when it names one
+of the four kinds above and the finding's own time data supports it:
 
 - `unknown`: always accepted. A finding may say its time is not to be trusted; it then never orders causally.
 - `point`: needs `t0`.
-- `recurring`: needs per-occurrence times (`occurrences`); they are kept per occurrence, never collapsed.
-- `valid_interval`: needs `t0` and an explicit bound (`t1`, `expires_at`/TTL, or a revocation).
+- `recurring`: needs per-occurrence times kept per occurrence, never collapsed; a step carries none of its own, so a
+  module step's `recurring` is never taken.
+- `valid_interval`: needs `t0` and an explicit bound after it (`t1 > t0`; `module_step` keeps an absent `t1` absent).
 
 Otherwise (absent, an unknown word, or a kind its own times do not support) the derived kind stays. A finding never
 turns `unknown` into a timed kind without a `t0`.

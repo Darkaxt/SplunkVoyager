@@ -46,7 +46,7 @@ from voyager.analyzers.incident.temporal.principals import (  # noqa: F401
     classify_lockout_at, build_auth_lockout_context, _AuthLockoutCollector, _auth_identity,
 )
 from voyager.analyzers.incident.temporal.observations import (  # noqa: F401
-    _seen_channel, _pattern_span, observations_from_step, _stable_obs_id, compact_occurrences, _canon_ent_str,
+    _seen_channel, _pattern_span, _time_kind, observations_from_step, _stable_obs_id, compact_occurrences, _canon_ent_str,
     _canon_val, _obs_host_context, _obs_accounts, _obs_hosts, _obs_occurrences_with_proof, _obs_occurrences,
     _is_successful_logon_obs, _first_obs_t, _norm_session_id,
 )
@@ -89,7 +89,7 @@ __all__ = [
     "_LOCAL_DOMAIN_MARKERS", "_LOCAL_BARE_ACCTS", "_IGNORED_DOMAINS", "_IGNORED_ACCTS", "_bare_acct",
     "_host_short", "_parse_account_parts", "PrincipalResolver", "auth_event_revocation_kind",
     "_cached_auth_revocation", "_auth_revocation", "classify_lockout_at", "build_auth_lockout_context",
-    "_AuthLockoutCollector", "_auth_identity", "_seen_channel", "_pattern_span", "observations_from_step",
+    "_AuthLockoutCollector", "_auth_identity", "_seen_channel", "_pattern_span", "_time_kind", "observations_from_step",
     "_stable_obs_id", "compact_occurrences", "_canon_ent_str", "_canon_val", "_obs_host_context", "_obs_accounts",
     "_obs_hosts", "_obs_occurrences_with_proof", "_obs_occurrences", "_is_successful_logon_obs", "_first_obs_t",
     "_norm_session_id", "_pair_clock_skew", "_check_revocation_at", "_eval_hop_time", "_link_scope",

@@ -40,6 +40,16 @@ def _pattern_span(pats: list[dict], fallback_t0, fallback_t1):
     return t0, t1, occs
 
 
+def _time_kind(f: dict, t0, t1) -> str:
+    """The finding's own `time_kind` (a module finding's) where its own times support it, else the derived kind
+    (point if t0 else unknown): unknown always; point with t0; valid_interval with t1 > t0 (an explicit bound);
+    recurring never (a step carries no per-occurrence times of its own)."""
+    own = f.get("time_kind")
+    if own == "unknown" or (own == "valid_interval" and t0 is not None and t1 is not None and t1 > t0):
+        return own
+    return "point" if t0 is not None else "unknown"
+
+
 def observations_from_step(step: dict) -> list[dict]:
     """Convert an incident step into one or more typed observations.
     A step carrying mixed `sent` (request-injected) and `ran` (run as a process) evidence yields
@@ -95,7 +105,7 @@ def observations_from_step(step: dict) -> list[dict]:
                 "target_typ": tgt_typ,
                 "target_val": tgt_val,
                 "source": src,
-                "time_kind": "point" if pt0 is not None else "unknown",
+                "time_kind": _time_kind(f, pt0, pt1),
                 "t0": pt0,
                 "t1": pt1,
                 "occurrences": occs,
@@ -179,7 +189,7 @@ def observations_from_step(step: dict) -> list[dict]:
         "target_typ": tgt_typ,
         "target_val": tgt_val,
         "source": src,
-        "time_kind": "point" if ft0 is not None else "unknown",
+        "time_kind": _time_kind(f, ft0, ft1),
         "t0": ft0,
         "t1": ft1,
         "occurrences": [(ft0, ft1, 1)] if ft0 is not None else [],

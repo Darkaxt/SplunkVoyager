@@ -2497,5 +2497,52 @@ class EncodedRevocationTests(unittest.TestCase):
         self.assertFalse(wb._report_is_valid_current(inv, incident.REPORT_VERSION))
 
 
+class ModuleTimeKindTests(unittest.TestCase):
+    """The 4i seam: a module finding's own time_kind overrides the derived one only where its own times support
+    it (unknown always; point with t0; valid_interval with t1 > t0; recurring never, a module step has no
+    occurrences); otherwise the derived kind (point if t0 else unknown) stays."""
+
+    def _kind(self, **finding):
+        from types import SimpleNamespace
+        from voyager.analyzers.incident import collect, temporal
+        f = {"rule": "mod.rule", "title": "Module finding", "severity": "high", "accounts": ["svc_a"],
+             "hosts": ["app-01.example"], **finding}
+        step = {"n": "E1", "f": collect.module_step(SimpleNamespace(name="mod", title="Mod"), f)}
+        obs = temporal.observations_from_step(step)
+        self.assertEqual(len(obs), 1)
+        return obs[0]
+
+    def test_unknown_is_always_taken_and_orders_nothing(self):
+        from voyager.analyzers.incident import temporal
+        o = self._kind(t0=1700000000.0, time_kind="unknown")
+        self.assertEqual(o["time_kind"], "unknown")
+        self.assertIsNone(temporal._first_obs_t(o))
+
+    def test_point_needs_t0(self):
+        self.assertEqual(self._kind(t0=1700000000.0, time_kind="point")["time_kind"], "point")
+        self.assertEqual(self._kind(t0=None, time_kind="point")["time_kind"], "unknown")
+
+    def test_valid_interval_needs_an_end_after_its_start(self):
+        self.assertEqual(self._kind(t0=1700000000.0, t1=1700003600.0, time_kind="valid_interval")["time_kind"],
+                         "valid_interval")
+        self.assertEqual(self._kind(t0=1700000000.0, time_kind="valid_interval")["time_kind"], "point")
+        self.assertEqual(self._kind(t0=1700000000.0, t1=1700000000.0, time_kind="valid_interval")["time_kind"],
+                         "point")
+        self.assertEqual(self._kind(t0=None, t1=1700003600.0, time_kind="valid_interval")["time_kind"], "unknown")
+
+    def test_recurring_is_never_taken_from_a_module_step(self):
+        o = self._kind(t0=1700000000.0, t1=1700003600.0, time_kind="recurring")
+        self.assertEqual(o["time_kind"], "point")
+
+    def test_no_own_kind_or_an_unknown_word_keeps_the_derived_kind(self):
+        from voyager.analyzers.incident import temporal
+        self.assertEqual(self._kind(t0=1700000000.0)["time_kind"], "point")
+        self.assertEqual(self._kind(t0=None)["time_kind"], "unknown")
+        step = {"n": "E1", "f": {"cat": "mod", "rule": "mod.rule", "title": "Module finding", "t0": 1700000000.0,
+                                 "t1": 1700000000.0, "accounts": ["svc_a"], "hosts": ["app-01.example"],
+                                 "time_kind": "sometimes"}}
+        self.assertEqual(temporal.observations_from_step(step)[0]["time_kind"], "point")
+
+
 if __name__ == "__main__":
     unittest.main()
