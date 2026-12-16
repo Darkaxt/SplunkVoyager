@@ -109,6 +109,7 @@
         <summary>Diagnostics</summary>
         <div class="actions"><button id="em-structure" {% if not inv.entities.seeds %}disabled{% endif %} title="Profile the raw logs this investigation already holds into anonymised, shape-only reports per sourcetype. No Splunk search runs and nothing is sent: the reports wait on the Sources page">Analyse log structure</button></div>
       </details>
+      <p class="muted" id="em-sum-loading" hidden>Counting events and looking for suggested entities in the background; the figures shown may be from before.</p>
       <div id="em-suggested"></div>
       <h3>Mapped so far</h3>
       <div id="em-state"></div>

@@ -359,12 +359,14 @@ def get_investigation(slug):
     inv["workbook"] = (ed / "incident_events.xlsx").is_file() and "entities/incident_events.xlsx"
     case = _read(ed / "case.json", {"seeds": []})
     seeds = case.get("seeds", [])
-    stats = _seed_stats(ed, seeds)
+    stats, stats_loading = _summary("event counts", d, lambda: _seed_stats(ed, seeds), {})
+    suggested, sug_loading = _summary("suggested entities", d, lambda: suggested_entities(d, bl), [])
+    inv["summaries_loading"] = stats_loading or sug_loading
     searching = _entity_search_running(d, jobs)
     inv["entities"] = {"seeds": [_page_seed(s, ed, stats, searching=searching, case=case) for s in seeds],
                        "recreate": recreate_info(ed, case),
                        "extend": extend_info(ed, case),
-                       "suggested": suggested_entities(d, bl),
+                       "suggested": [dict(x) for x in suggested],
                        "analyzers": [{k: v for k, v in a.items() if k != "outputs"} for a in _analyzer_list(ed)]}
     return inv
 
@@ -426,6 +428,60 @@ _legacy_s1_cache = {}
 _seed_stats_cache = {}          # str(ed) -> (sig, seed_sig, ts_monotonic, dict)
 _suggested_cache = {}           # str(d)  -> (fingerprint, list)
 _DB_CACHE_LOCK = threading.Lock()
+_SUMMARIES = {}                 # (kind, investigation dir) -> {"thread": the pass computing it or None, "last": value}
+_SUMMARY_WAIT_S = 0.25          # an unchanged summary (its own cache) answers well within this
+
+
+def _summary(kind, d, compute, default):
+    """(value, loading): one background pass per investigation and kind computes `compute()`; the caller gets its
+    result when it is ready within a moment (cached summaries are), else the last known value and loading=True.
+    A pass already running is joined, never started twice, so polls never pile up reads of a large store."""
+    key = (kind, str(d))
+    with _DB_CACHE_LOCK:
+        ent = _SUMMARIES.setdefault(key, {"thread": None, "last": default})
+        t = ent["thread"]
+        if t is None:
+            def run():
+                try:
+                    v = compute()
+                except Exception as e:                  # noqa: BLE001 - the page keeps the last value
+                    logger.warning("%s of %s not computed: %s", kind, Path(d).name, type(e).__name__)
+                else:
+                    with _DB_CACHE_LOCK:
+                        ent["last"] = v
+                finally:
+                    with _DB_CACHE_LOCK:
+                        ent["thread"] = None
+            t = ent["thread"] = threading.Thread(target=run, daemon=True, name=f"{kind}-{Path(d).name[:24]}")
+            t.start()
+    t.join(_SUMMARY_WAIT_S)
+    with _DB_CACHE_LOCK:
+        return ent["last"], ent["thread"] is not None
+
+
+def _summaries_loading(d):
+    """True while a background summary pass of investigation d runs: its answer is about to change."""
+    ds = str(d)
+    with _DB_CACHE_LOCK:
+        return any(k[1] == ds and e["thread"] is not None for k, e in _SUMMARIES.items())
+
+
+def investigation_shell(slug):
+    """What the investigation page needs before its first poll, from investigation.json and case.json only: the
+    poll (/api/inv/<slug>) fills in jobs, runs, searches and summaries."""
+    d = inv_dir(slug)
+    inv = _read(d / "investigation.json", {})
+    if not inv and not (d / "investigation.json").is_file():
+        raise FileNotFoundError(slug)
+    common.check_version(inv, "This investigation")
+    inv.setdefault("slug", slug)
+    ed = d / "entities"
+    inv["report"] = (ed / "incident_report.html").is_file() and "entities/incident_report.html"
+    inv["workbook"] = (ed / "incident_events.xlsx").is_file() and "entities/incident_events.xlsx"
+    case = _read(ed / "case.json", {"seeds": []}) or {}
+    inv["entities"] = {"seeds": [s for s in case.get("seeds") or () if isinstance(s, dict) and s.get("value")],
+                       "analyzers": [{k: v for k, v in a.items() if k != "outputs"} for a in _analyzer_list(ed)]}
+    return inv
 _SEED_STATS_WAL_TTL_S = 5.0
 
 
@@ -1218,7 +1274,7 @@ def investigation_etag(slug):
     import hashlib
     d = inv_dir(slug)
     root = str(d) + os.sep
-    if any(k.startswith(root) for k in list(_findings_jobs)):
+    if any(k.startswith(root) for k in list(_findings_jobs)) or _summaries_loading(d):
         return None
     h = hashlib.sha1(_BOOT.encode())
     h.update(f"keepalive|{_keepalive(d)}\n".encode())

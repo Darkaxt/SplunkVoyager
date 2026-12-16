@@ -1180,6 +1180,8 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
       $('#nf-sub').textContent = inv.network.length ? `${inv.network.length} run${inv.network.length > 1 ? 's' : ''}` : '';
       logPanels.forEach(p => { if (p.box.isConnected) p.top = p.pre.scrollTop; });
       setHtml($('#jobs'), jobsHtml(inv));
+      const sumNote = $('#em-sum-loading');
+      if (sumNote) sumNote.hidden = !inv.summaries_loading;
       $('#keepalive-warn').hidden = !(inv.jobs.some(j => j.status === 'running' && j.needs_session !== false) && inv.keepalive === false);
       renderLogs(inv);
       force = false;

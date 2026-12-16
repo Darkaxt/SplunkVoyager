@@ -69,7 +69,7 @@ def investigations_page():
 @workbench_bp.route("/investigations/<slug>")
 def investigation_page(slug):
     try:
-        inv = wb.get_investigation(slug)
+        inv = wb.investigation_shell(slug)  # the page at once; its first poll brings the rest
     except (FileNotFoundError, ValueError):
         abort(404)
     wb.refresh_report_async(slug)           # L6: check/queue report refresh without blocking HTML render
@@ -81,7 +81,7 @@ def workspace_page(slug):
     """Spec R9-R11: the investigation workspace (signal canvas, live report, timeline), fed by its one store."""
     from voyager.htmlsafe import json_for_script
     try:
-        inv = wb.get_investigation(slug)
+        inv = wb.investigation_shell(slug)
     except (FileNotFoundError, ValueError):
         abort(404)
     wb.refresh_report_async(slug)

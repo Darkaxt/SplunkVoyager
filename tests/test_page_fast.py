@@ -1,0 +1,96 @@
+"""Opening an investigation never waits for its heavy summaries: the page is served from investigation.json and
+case.json alone, and the poll answers at once with the last known suggested entities and event counts while a
+single background pass per investigation computes fresh ones (no duplicate passes, no tag while it runs).
+Invented values only."""
+import json
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from voyager import voyager_settings  # noqa: E402
+
+
+class PageFastTest(unittest.TestCase):
+    def setUp(self):
+        from app.models import database as _db
+        from app.services import session as _sess
+        from app.services import workbench as wb
+        self.wb = wb
+        self.tmp = tempfile.TemporaryDirectory()
+        d = Path(self.tmp.name)
+        self._paths = (_db, _sess, _db.DB_PATH, _sess.COOKIE_DIR)
+        self.patches = [mock.patch.object(voyager_settings, "SETTINGS_PATH", d / "settings.json"),
+                        mock.patch.object(wb, "INV_ROOT", d / "investigations")]
+        for p in self.patches:
+            p.start()
+        from app import create_app
+        app = create_app(data_dir=self.tmp.name)
+        self.c = app.test_client()
+        self.c.environ_base["HTTP_X_VOYAGER_TOKEN"] = app.config["VOYAGER_TOKEN"]
+        inv = d / "investigations" / "case"
+        (inv / "entities").mkdir(parents=True)
+        (inv / "jobs").mkdir()
+        (inv / "investigation.json").write_text(json.dumps({"slug": "case", "name": "Case one", "instance": "lab",
+                                                            "earliest": "-7d", "latest": "now"}), encoding="utf-8")
+        (inv / "entities" / "case.json").write_text(json.dumps({"seeds": [{"value": "user01", "slug": "01_user01"}]}),
+                                                    encoding="utf-8")
+        self.inv = inv
+        self.slow_calls = 0
+        self.gate = threading.Event()
+
+    def tearDown(self):
+        self.gate.set()
+        for p in self.patches:
+            p.stop()
+        _db, _sess, db_path, cookie_dir = self._paths
+        _db.DB_PATH, _sess.COOKIE_DIR = db_path, cookie_dir
+        self.wb._SUMMARIES.clear()
+        self.tmp.cleanup()
+
+    def _slow_suggested(self, d, bl=None):
+        self.slow_calls += 1
+        self.gate.wait(10)
+        return [{"kind": "credential", "kind_label": "Credential", "value": "pw-example", "meta": ""}]
+
+    def test_the_page_is_served_without_building_the_investigation(self):
+        with mock.patch.object(self.wb, "get_investigation", side_effect=AssertionError("built")), \
+                mock.patch.object(self.wb, "refresh_report_async"):
+            r = self.c.get("/investigations/case")
+            self.assertEqual(r.status_code, 200)
+            self.assertIn(b"Case one", r.data)
+            self.assertIn(b"em-sum-loading", r.data)
+            r = self.c.get("/investigations/case/workspace")
+            self.assertEqual(r.status_code, 200)
+
+    def test_the_poll_answers_at_once_and_one_pass_computes_the_summaries(self):
+        with mock.patch.object(self.wb, "suggested_entities", self._slow_suggested), \
+                mock.patch.object(self.wb, "refresh_report_async"):
+            t0 = time.perf_counter()
+            first = self.c.get("/api/inv/case")
+            second = self.c.get("/api/inv/case")
+            self.assertLess(time.perf_counter() - t0, 2)
+            for r in (first, second):
+                body = r.get_json()
+                self.assertTrue(body["summaries_loading"])
+                self.assertEqual(body["entities"]["suggested"], [])
+                self.assertIsNone(r.headers.get("ETag"))       # no tag while the answer is still changing
+            self.assertEqual(self.slow_calls, 1)                # one pass, not one per poll
+            self.gate.set()
+            for _ in range(100):
+                body = self.c.get("/api/inv/case").get_json()
+                if not body["summaries_loading"]:
+                    break
+                time.sleep(0.05)
+            self.assertFalse(body["summaries_loading"])
+            self.assertEqual([s["value"] for s in body["entities"]["suggested"]], ["pw-example"])
+
+
+if __name__ == "__main__":
+    unittest.main()
