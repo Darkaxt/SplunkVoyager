@@ -15,7 +15,7 @@ Dependency order, each module only imports the ones before it:
 | `fmt` | escaping `_e`, UTC times and spans, `_num`, `_trunc`, episode links `_ep_link(s)`, severity colours `_SEV_COL` |
 | `scrub` | `_make_scrubber`: clear credential values to `password (<account>)` labels, never over known entity names |
 | `graph_layout` | deterministic geometry: `_components`, `_layout_force_py`, `_compact_components_py`, source areas and hulls |
-| `graph` | `_build_pdf_graph_data` (same node ids as `workspace.js:buildGraph()`, saved positions honoured) and `_render_graph_svg` |
+| `graph` | `_build_pdf_graph_data` (same node ids as `workspace/graph.js:buildGraph()`, saved positions honoured) and `_render_graph_svg` |
 | `charts` | `_render_timeline_svg` (lanes per source) and `_render_spike_chart_svg` (one change against its source) |
 | `summary` | cover, table of contents, executive summary, chain / tier badges and the chain trail |
 | `episodes` | forest to trees (map, timeline, explained spikes), attack chain cards, key interpreted events |

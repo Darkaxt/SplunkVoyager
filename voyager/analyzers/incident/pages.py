@@ -64,6 +64,19 @@ def _asset(rel):
     return p.read_text(encoding="utf-8") if p.is_file() else ""
 
 
+# The workspace script: app/static/js/workspace/<part>.js in load order. The page loads them in this order as plain
+# scripts sharing one global scope; the export joins them into the single strict function they were split from.
+WS_JS = ("core", "state", "graph", "layout", "overlays", "canvas", "menus", "palette", "inspector", "dock",
+         "dock-events", "dock-creds", "dock-entities", "timeline", "controls", "live")
+
+
+def workspace_js():
+    """The workspace script for the export, as one strict function: each part's text after its "use strict" line,
+    in load order (the first part's banner comment before the function, as in the file it was split from)."""
+    parts = [_asset(f"js/workspace/{n}.js").partition('"use strict";\n') for n in WS_JS]
+    return parts[0][0] + '(function () {\n  "use strict";\n' + "".join(p[2] for p in parts) + "})();\n"
+
+
 PRINT_CSS = (
     "\n.ws-print-bar{position:sticky;top:0;z-index:99;display:flex;align-items:center;justify-content:space-between;"
     "gap:12px;padding:10px 18px;margin:-24px -24px 22px -24px;background:#0f172a;color:#e2e8f0;"
@@ -126,7 +139,7 @@ def export_page(title, body, marked, snap=None, creds=None):
         return page_of(title, body, MARKED_CSS, tail)
 
     ws_css = _asset("css/workspace.css")
-    ws_js = _asset("js/workspace.js").replace("</script", "<\\/script")
+    ws_js = workspace_js().replace("</script", "<\\/script")
     meta = {"slug": "", "name": str(title), "offline": True}
     shell = """<div class="ws ws-offline" id="ws">
   <div class="ws-bar">

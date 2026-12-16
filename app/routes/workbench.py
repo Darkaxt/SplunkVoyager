@@ -121,7 +121,9 @@ def workspace_page(slug):
         abort(404)
     wb.refresh_report_async(slug)
     data = {"slug": inv["slug"], "name": inv.get("name") or inv["slug"]}
-    return render_template("workspace.html", current_user=g.user, inv=inv, page_data=json_for_script(data))
+    from voyager.analyzers.incident.pages import WS_JS
+    return render_template("workspace.html", current_user=g.user, inv=inv, page_data=json_for_script(data),
+                           ws_js=WS_JS)
 
 
 def _secrets_status():

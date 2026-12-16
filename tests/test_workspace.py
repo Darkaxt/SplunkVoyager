@@ -286,7 +286,8 @@ class StoreTest(unittest.TestCase):
     def test_workspace_js_has_compact_layout_deep_zoom_stable_poll_and_timeline_gating(self):
         """Release 18.5 (issue #1): verify zoom-out floor (0.02), camera preservation on live poll,
         component-aware force packing, and strict timeline playhead gating."""
-        js = (ROOT / "app" / "static" / "js" / "workspace.js").read_text(encoding="utf-8")
+        from voyager.analyzers.incident.pages import workspace_js
+        js = workspace_js()     # app/static/js/workspace/*.js joined in load order
         self.assertIn("Math.max(0.02,", js)
         self.assertIn("userMovedCam", js)
         self.assertIn("snapshotDataSig", js)
@@ -547,7 +548,7 @@ class RouteTest(unittest.TestCase):
         for pane in ('id="ws-canvas"', 'id="ws-graph"', 'id="ws-palette"', 'id="ws-inspector"',
                      'id="ws-report"', 'id="ws-timeline"', 'id="ws-dock-tabs"', 'id="ws-export-pdf"',
                      'data-tab="creds"', 'data-tab="entities"',
-                     'name="darkreader-lock"', "js/workspace.js", "css/workspace.css"):
+                     'name="darkreader-lock"', "js/workspace/core.js", "css/workspace.css"):
             self.assertIn(pane, page)
         self.assertEqual(self.client().get("/investigations/nosuch/workspace").status_code, 404)
 
@@ -1529,7 +1530,8 @@ class RouteTest(unittest.TestCase):
         from voyager.analyzers import incident as inc_mod
 
         css = (ROOT / "app" / "static" / "css" / "workspace.css").read_text(encoding="utf-8")
-        js = (ROOT / "app" / "static" / "js" / "workspace.js").read_text(encoding="utf-8")
+        from voyager.analyzers.incident.pages import workspace_js
+        js = workspace_js()     # app/static/js/workspace/*.js joined in load order
         tpl = (ROOT / "app" / "templates" / "workspace.html").read_text(encoding="utf-8")
         self.assertIn(".ws [hidden] { display: none !important; }", css)
         self.assertIn(".ws-dock-tabs button[hidden] { display: none; }", css)
@@ -1582,7 +1584,8 @@ class RouteTest(unittest.TestCase):
         self.assertIn("1 summary cards", page)
 
         # 3. Workspace JS hides creds tab, stale 0-cred answer card, and Open Credentials Triage jump button
-        js = (ROOT / "app" / "static" / "js" / "workspace.js").read_text(encoding="utf-8")
+        from voyager.analyzers.incident.pages import workspace_js
+        js = workspace_js()     # app/static/js/workspace/*.js joined in load order
         self.assertIn('setTab("creds", "Credentials", credCnt, clearCredCnt > 0, hasCreds);', js)
         self.assertIn("function shouldHideAnswerCard(a)", js)
         self.assertIn('const showCredJump = (a.key === "credentials_in_clear" || a.key === "assessment") && credsVisible;', js)
@@ -1682,7 +1685,8 @@ class RouteTest(unittest.TestCase):
         self.assertIn("SQL Injection", html_page)
         self.assertIn("<b>Span:</b> 2023-11-14 22:15 UTC → 22:21 UTC", html_page)
 
-        js = (ROOT / "app" / "static" / "js" / "workspace.js").read_text(encoding="utf-8")
+        from voyager.analyzers.incident.pages import workspace_js
+        js = workspace_js()     # app/static/js/workspace/*.js joined in load order
         self.assertIn("function utcSpan(t0, t1, sec)", js)
         self.assertGreaterEqual(js.count('"Window (UTC)"'), 8)
 

@@ -1,4 +1,4 @@
-"""The entity relationship map: graph data built like workspace.js:buildGraph() and its vector SVG."""
+"""The entity relationship map: graph data built like workspace/graph.js:buildGraph() and its vector SVG."""
 import math
 
 from voyager.analyzers.incident.pdf_report.fmt import _SEV_COL, _e, _trunc
@@ -86,7 +86,7 @@ def _resolve_path(path, nodes, ids_by_low):
 
 
 def _build_pdf_graph_data(snap, scrub, positions=None):
-    """Build the exact same graph nodes & edges as `workspace.js:buildGraph()` (with identical node IDs so
+    """Build the exact same graph nodes & edges as `workspace/graph.js:buildGraph()` (with identical node IDs so
     saved `voyager-ws-pos-v3-<slug>` coordinates match 1-to-1), scrubbing clear secrets and NEVER emitting
     any K## placeholder nodes or labels."""
     sev_ord = {"high": 0, "medium": 1, "low": 2}
@@ -165,7 +165,7 @@ def _build_pdf_graph_data(snap, scrub, positions=None):
             bump_src(nid, ent_sources[low], 1)
         return nid
 
-    # 2. Relevant semantic relations (exact same priority as workspace.js)
+    # 2. Relevant semantic relations (exact same priority as workspace/graph.js)
     rels = [r for r in (snap.get("relations") or []) if r.get("relevant") or r.get("hard") or r.get("sev") in ("high", "medium")]
     if not rels:
         rels = list(snap.get("relations") or [])

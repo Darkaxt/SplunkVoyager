@@ -190,7 +190,7 @@ def _compact_components_py(nodes, edges, pos, gap=64.0):
 
 
 def _layout_force_py(nodes, edges):
-    """Deterministic component-aware Force-Directed layout matching workspace.js:runLayout('force')
+    """Deterministic component-aware Force-Directed layout matching workspace/layout.js:runLayout('force')
     with gentle same-source clustering and compact component docking (never leaves empty corners!)."""
     if not nodes:
         return {}

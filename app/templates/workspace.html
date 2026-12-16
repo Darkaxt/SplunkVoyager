@@ -117,5 +117,7 @@
 <script type="application/json" id="ws-data">{{ page_data|safe }}</script>
 {% endblock %}
 {% block extra_js %}
-<script src="{{ url_for('static', filename='js/workspace.js', v=(voyager_version.sha if voyager_version and voyager_version.sha else '1')) }}"></script>
+{% for part in ws_js %}
+<script src="{{ url_for('static', filename='js/workspace/' ~ part ~ '.js', v=(voyager_version.sha if voyager_version and voyager_version.sha else '1')) }}"></script>
+{% endfor %}
 {% endblock %}

@@ -26,8 +26,9 @@ Dependencies run top to bottom (no cycles): a module imports only modules above 
 | `store` | `SCHEMA`, connections (`_connect` for writes, `_connect_ro` read-only), `save`, `read`, `read_creds`, `read_bundle`, `read_report`, report and workbook stamps, `mark`, `clear` |
 | `__init__` | the module docstring (security invariant) and re-exports of every name above |
 
-`_short_proc` is owned by `win_match` and `_is_external_ip` by `logons` (they were byte-identical copies here);
-the package re-exports both.
+`_short_proc` is owned by `win_match` (positionally equivalent to the copy that was here, not signature-identical:
+its parameter `p` is `path: str` there, so a call by keyword `p=` would fail) and `_is_external_ip` by `logons` (a
+byte-identical copy); the package re-exports both.
 
 ## Rules
 
@@ -44,3 +45,37 @@ the package re-exports both.
 - Reading never writes: the readers open `mapper.db` with `_connect_ro` (no DDL, no write lock); only `save`,
   `mark`, `mark_workbook` and `clear` write.
 - No clear credential value in `snapshot`: only `creds_clear` and the report's Credentials found table hold them.
+
+## Workspace script (`app/static/js/workspace/`)
+
+The canvas, inspector, dock and timeline of the page and of the self-contained export. Split from one 6262-line
+`workspace.js` (one strict IIFE) in refactor slice 4g; the code moved verbatim, as line ranges, in file order.
+
+| Part (load order) | Owns |
+| --- | --- |
+| `core` | DOM and SVG builders (`el`, `svgEl`, `$`, `$$`), time and number formatting, client-side event interpretation (`clientInterpretEvent`, `WIN_EV_NAMES`, `LINUX_SYSCALLS`) |
+| `state` | entity colours and palette groups, `META`/`OFFLINE`/`SLUG`, the state object `S`, undo/redo, saved positions |
+| `graph` | `buildGraph` from the snapshot, `synthRelations` for old snapshots, visibility, edge bundling, focus filtering |
+| `layout` | `runLayout` presets, camera and geometry (`fitGraph`, `worldToScreen`) |
+| `overlays` | vector icons, log-source areas, compromise-chain computation and overlay |
+| `canvas` | `renderCanvas`, hit testing, selection with cross-pane sync, `wireCanvas` |
+| `menus` | drop-and-expand popover with live expansion, context menus, toolbar button state, `setStatus` |
+| `palette` | left sidebar palette and log sources, graph filters popover |
+| `inspector` | right sidebar context inspector |
+| `dock` | dock tabs, answer cards, assessment panel, attack chain |
+| `dock-events` | claims with witnesses, key events, HTTP and PowerShell tabs |
+| `dock-creds` | Kerberos and credentials tabs |
+| `dock-entities` | account drilldown, entities tab |
+| `timeline` | multi-lane timeline, playhead, episode stepping, baseline drawer |
+| `controls` | splitters, toolbar wiring |
+| `live` | snapshot loading, live polling and the boot code; it runs last |
+
+- The order lives in one place, `pages.WS_JS`. The page loads the parts in that order as plain scripts (each
+  starts with `"use strict";`); their top-level names share the page's global scope, as they shared the IIFE's
+  scope before (no other script on the page declares globals: `main.js` keeps its own in `window.Voyager`).
+- Only the last part runs code at load. The other parts declare functions and constants; a top-level constant's
+  initializer may use only names of an earlier part (today they use `$` of `core`).
+- The export inlines `pages.workspace_js()`: the parts after their `"use strict"` line, joined in order inside the
+  original strict IIFE. It is byte-identical to the old `workspace.js`; tests read the script through it.
+- A new part goes into `WS_JS` (page and export follow); a new top-level name must not clash with a name of
+  another part or a `window` property.
