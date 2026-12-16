@@ -59,15 +59,24 @@ def _reserved():
     return frozenset(MODULE_LABELS)
 
 
+def _read(a, attr, default=None):
+    """One declaration attribute, guarded: a property that raises reads as the default (#56)."""
+    try:
+        return getattr(a, attr, default)
+    except Exception:                            # noqa: BLE001 - the plugin is listed as broken, never read again
+        return default
+
+
 def _take(mod, key, path, found):
     a = getattr(mod, "ANALYZER", None)
-    if not isinstance(a, Analyzer) or not isinstance(a.name, str) or not a.name.strip():
+    name = _read(a, "name") if isinstance(a, Analyzer) else None
+    if not isinstance(name, str) or not name.strip():
         found[key] = BrokenAnalyzer(key, path, "defines no ANALYZER (an Analyzer instance with a name: nonempty text)")
     elif a.name in found:
         found[key] = BrokenAnalyzer(key, path, f"analyzer name {a.name!r} is already used by {found[a.name]!r}")
     elif err := _declaration_error(a):
         sys.stderr.write(f"analyzer {key}: rejected ({err})\n")
-        found[key] = BrokenAnalyzer(key, path, err, declared_module=bool(getattr(a, "module", False)))
+        found[key] = BrokenAnalyzer(key, path, err, declared_module=bool(_read(a, "module", False)))
     elif a.module and a.name in _reserved():
         found[key] = BrokenAnalyzer(key, path, f"analyzer name {a.name!r} is reserved for the incident report's own "
                                                "coverage row")

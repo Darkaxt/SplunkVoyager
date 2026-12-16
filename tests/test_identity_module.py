@@ -22,16 +22,19 @@ MFA = "user.authentication.auth_via_mfa"
 SID, TOK = "fixture-session-01", "fixture-token-01"
 
 
-def rec(dt, action, user="alice@example.net", ip="198.51.100.10", result="SUCCESS", session=None, **extra):
+def rec(dt, action, user="alice@example.net", ip="198.51.100.10", result="SUCCESS", session=None, flat=False,
+        **extra):
     """An invented provider record dt seconds after T0, shaped as the pinned pipeline's samples (eventType,
-    outcome.result, authenticationContext.externalSessionId); no account when user is None, no outcome when result is
-    None."""
+    outcome.result, authenticationContext.externalSessionId, or a flat session_id when flat); no account when user is
+    None, no outcome when result is None."""
     d = {"eventType": action, "client_ip": ip}
     if user is not None:
         d["username"] = user
     if result is not None:
         d["outcome"] = {"result": result}
-    if session:
+    if session and flat:
+        d["session_id"] = session
+    elif session:
         d["authenticationContext"] = {"externalSessionId": session}
     d.update(extra)
     return dt, json.dumps(d, separators=(",", ":"))
@@ -330,7 +333,7 @@ class AuditRoundThreeTest(_Case):
                 cov = self.identity.coverage(self.ed)
                 self.assertEqual(cov["status"], "incomplete", name)
                 # read without the field it needs, or (no account) not read by any family at all
-                self.assertRegex(cov["reason"], r"without the account or outcome|no family reads")
+                self.assertRegex(cov["reason"], r"without the account, outcome|no family reads")
                 self.assertEqual(self.titles(), [])
             self.each_form([record], check)
 
@@ -378,6 +381,106 @@ class AuditRoundThreeTest(_Case):
         self.each_form(mixed, check_mixed)
 
 
+class AuditRoundFourTest(_Case):
+    """The Auditor's reproductions at 98450c3, each in plain, Base64 and URL copies, checked on the report's Markdown
+    lines."""
+
+    def each_form(self, records, check):
+        for form in FORMS:
+            with self.subTest(form=form):
+                self.setUp()
+                self.pull("a", [ev(r, form) for r in records])
+                check(self.report())
+
+    def cov_line(self, md):
+        return next(x for x in md.splitlines() if x.startswith("- **Coverage: identity**"))
+
+    def no_session_claim(self, records, coverage="incomplete"):
+        def check(md):
+            self.assertNotIn("Session of", md)
+            self.assertIn(f"- **Coverage: identity**: {coverage} (", md)
+        self.each_form(records, check)
+
+    def test_49_flat_and_nested_session_keys_read_alike(self):
+        for flat in (False, True):
+            story = [rec(0, "user.session.start", session=SID, flat=flat),
+                     rec(120, MFA, result="FAILURE", description="Push denied"),
+                     rec(180, MFA, description="OTP verified"),
+                     rec(240, "token.refresh", ip="203.0.113.10", session=SID, token_id=TOK, flat=flat),
+                     rec(300, "session.reuse", ip="203.0.113.11", session=SID, flat=flat)]
+            with self.subTest(flat=flat):
+                for r in story:                      # wanted is always kept: every wanted record reaches observe
+                    for form in FORMS:
+                        e = ev(r, form)
+                        got = abase.reading_status(e)[0]
+                        if self.identity.wants(got):
+                            self.assertTrue(self.identity.may_keep(e["_raw"]), (flat, form, r[1][:60]))
+
+                def check(md):
+                    self.assertIn("Session of alice@example.net used from 2 new addresses in main", md)
+                    self.assertIn("MFA accepted for alice@example.net after 1 denied attempt in main", md)
+                    self.assertIn("- **Coverage: identity**: complete (eligible 5, scanned 5,", md)
+                self.each_form(story, check)
+
+    def test_49_a_session_start_without_its_session_is_incomplete(self):
+        def check(md):
+            self.assertRegex(self.cov_line(md), r"incomplete \(eligible 1, .*without the account, outcome, session")
+        self.each_form([rec(0, "user.session.start")], check)
+
+    def test_53_a_new_address_needs_a_valid_ip_on_the_opening_and_the_use(self):
+        self.no_session_claim([rec(0, "user.session.start", ip=None, session=SID, level="INFO", message="login"),
+                               rec(60, "session.reuse", ip="203.0.113.10", session=SID)])
+        self.no_session_claim([rec(0, "user.session.start", session=SID),
+                               rec(60, "session.reuse", ip="not-an-ip", session=SID, level="INFO", message="hello")])
+
+    def test_53_the_external_session_id_outranks_a_generic_session_key_in_any_order(self):
+        base = {"username": "alice@example.net", "outcome": {"result": "SUCCESS"}}
+        start = (0, json.dumps({"eventType": "user.session.start", "client_ip": "198.51.100.10", **base,
+                                "authenticationContext": {"externalSessionId": SID}}))
+
+        def use(generic, external, generic_first):
+            d = {"eventType": "session.reuse", "client_ip": "203.0.113.10", **base}
+            pair = [("session_id", generic), ("authenticationContext", {"externalSessionId": external})]
+            d.update(pair if generic_first else pair[::-1])
+            return 60, json.dumps(d)
+        for generic_first in (True, False):
+            with self.subTest(generic_first=generic_first):
+                self.no_session_claim([start, use(SID, "fixture-session-02", generic_first)], coverage="verified_zero")
+
+                def check(md):
+                    self.assertIn("Session of alice@example.net used from a new address in main", md)
+                self.each_form([start, use("fixture-session-02", SID, generic_first)], check)
+
+    def test_53_a_use_at_the_instant_the_session_ends_is_never_a_new_address(self):
+        start = rec(0, "user.session.start", session=SID)
+        use, end = rec(60, "session.reuse", ip="203.0.113.10", session=SID), rec(60, "user.session.end", session=SID)
+        for rows in ([start, use, end], [start, end, use]):
+            self.no_session_claim(rows, coverage="verified_zero")
+
+    def test_54_the_why_text_says_after_only_for_strictly_earlier_denials(self):
+        cases = (([rec(0, MFA, result="FAILURE", uuid=f"e-0{i}") for i in range(1, 6)] + [rec(0, MFA)],
+                  "an MFA challenge accepted at the same time as denied ones"),
+                 ([rec(0, MFA, result="FAILURE", uuid="e-01"), rec(60, MFA, result="FAILURE", uuid="e-02"),
+                   rec(60, MFA)], "an MFA challenge accepted after denied ones, with more denied at the same time"),
+                 ([rec(0, MFA, result="FAILURE"), rec(60, MFA)], "an MFA challenge accepted after denied ones"))
+        for records, why in cases:
+            self.each_form(records, lambda md, why=why: self.assertIn(f"\n- why it stood out: {why}\n", md))
+
+    def test_54_every_distinct_acceptance_is_kept_and_counted(self):
+        two = [rec(60, MFA, uuid="s-01"), rec(60, MFA, uuid="s-02", ip="198.51.100.20")]
+        for denial, title in ((rec(0, MFA, result="FAILURE", uuid="e-01"), "after 1 denied attempt"),
+                              (rec(60, MFA, result="FAILURE", uuid="e-01"), "with 1 denied attempt at the same time")):
+            def check(md, title=title):
+                self.assertIn(f"### E1: MFA accepted 2 times for alice@example.net {title} in main", md)
+                self.assertRegex(md, r"\n- when: [^\n]*; 3 events; high severity\n")
+                self.assertIn("2 accepted, from 198.51.100.10 and 198.51.100.20\n", md)
+            self.each_form([denial] + two, check)
+        self.setUp()                                 # plain and decoded copies of the same records still count once
+        self.pull("a", [ev(r, form) for r in [rec(0, MFA, result="FAILURE", uuid="e-01")] + two for form in FORMS])
+        self.assertIn("### E1: MFA accepted 2 times for alice@example.net after 1 denied attempt in main",
+                      self.report())
+
+
 class BrokenDeclarationTest(_Case):                                  # #56
     BODY = ("from voyager.analyzers.base import Analyzer\n\n\nclass A(Analyzer):\n    name = {name!r}\n"
             "    consumes = {{'app': None}}\n    keeps = ('x',)\n    {attr} = {pattern!r}\n\n"
@@ -401,6 +504,21 @@ class BrokenDeclarationTest(_Case):                                  # #56
         for name in ("bad_pre", "bad_hint"):
             self.assertEqual(cov[name]["status"], "failed")
             self.assertIn("unavailable", cov[name]["reason"])
+
+    def test_a_declaration_that_raises_is_read_once_and_the_module_skipped(self):
+        folder = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, folder, True)
+        (folder / "good.py").write_text(self.BODY.format(name="good", attr="prefilter", pattern="session"),
+                                        encoding="utf-8")
+        (folder / "bad_consumes.py").write_text(
+            "from voyager.analyzers.base import Analyzer\n\n\nclass A(Analyzer):\n    name = 'bad_consumes'\n"
+            "    keeps = ('x',)\n\n    @property\n    def consumes(self):\n        raise ValueError('a broken "
+            "declaration')\n\n    def observe(self, con, run, r):\n        return False\n\n\nANALYZER = A()\n",
+            encoding="utf-8")
+        found = analyzers.discover(folder)
+        self.assertTrue(found["bad_consumes"].broken)
+        self.assertIn("a broken declaration", found["bad_consumes"].error)
+        self.assertFalse(found["good"].broken)
 
     def test_a_module_whose_hook_raises_leaves_the_others_and_the_pull_going(self):
         class Raises(type(self.identity)):
