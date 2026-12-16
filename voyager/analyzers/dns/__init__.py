@@ -13,7 +13,7 @@ import ipaddress
 import json
 import re
 from bisect import bisect_left, bisect_right
-from collections import Counter, defaultdict
+from collections import Counter, OrderedDict, defaultdict
 from urllib.parse import unquote
 
 from voyager import common
@@ -381,8 +381,8 @@ class Dns(Analyzer):
         return sorted(out, key=lambda o: (_when(o), o["kind"], json.dumps(o["body"], sort_keys=True), o["refs"]))
 
     def findings(self, entities_dir):
-        """Indexed by address, client and name, then one time sweep per answered address (#60): linear in the
-        answers and flows, whatever the number of names one address answers for."""
+        """Indexed by address, client and name, then one time sweep per answered address (#60): a sort, then constant
+        or logarithmic work per answer and flow, whatever the number of names one address answers for."""
         seen = self._seen(entities_dir)
         ix = _Index(a for o in seen if o["kind"] == "dns_answer" for a in _Answer.each(o))
         flows = defaultdict(list)
@@ -503,13 +503,15 @@ class _Index:
         ev.sort()                                  # at one instant: answers that end, then flows, then answers that begin
         # the answers valid now, in arrival (time) order: per client and name, and all of them; an answer leaves when
         # it ends, so a flow finds the latest valid one without looking back at expired ones (#60)
-        names, live = defaultdict(dict), {}
+        # OrderedDict: its first and last are reached through links, so the slots answers leave behind are never
+        # walked (a plain dict's iteration passes over them until it is rebuilt)
+        names, live = defaultdict(OrderedDict), OrderedDict()
         for t, step, i in ev:
             if step != 1:
                 a = answers[i]
                 mine = names[a.client]
                 if step == 2:
-                    mine.setdefault(a.name, {})[i] = None
+                    mine.setdefault(a.name, OrderedDict())[i] = None
                     live[i] = None
                 else:
                     del mine[a.name][i]

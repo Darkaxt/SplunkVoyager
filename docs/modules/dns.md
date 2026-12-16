@@ -95,10 +95,12 @@ expansion of its addresses, so two answer records at one time are two in the fin
 the flow falls inside the answer's interval. That interval is the TTL bounded by an hour. A TTL of 0 gives none, and
 a link with no TTL counts 60 s and says so. There must be exactly one such name. Answers are indexed by (client,
 address) and swept in time order with flows (#60): an answer enters at its time and leaves at its end, so the sweep
-holds only the answers valid now, per client and name, and a flow takes the latest of them without looking back at
-expired ones. An expired answer within the hour before a flow is found by a binary search over the latest end so far,
-so nothing is re-scanned and the join grows about linearly with the records. Everything else keeps its alternatives
-and makes no claim:
+holds only the answers valid now, per client and name, in linked order (OrderedDict), and a flow takes the latest of
+them in constant time, never passing over the answers that have left. An expired answer within the hour before a flow
+is found by a binary search over the latest end so far. What holds: the sweep costs a sort of the answers' starts and
+ends and the flows, then constant or logarithmic work per event; each finding then checks the answers of the names
+and addresses it lists, each by a binary search over its flows' times. Nothing is re-scanned per flow. Everything
+else keeps its alternatives and makes no claim:
 - two names answered for the address within their TTL (a shared address);
 - an answer at the very instant of the flow;
 - an answer that had expired;
@@ -152,6 +154,17 @@ The join (`findings()`, median of 5, ms) at n answers and n flows:
 
 The renewals case took 19, 61 and 238 ms before the sweep held only valid answers (2ebb89a), which walked back over
 every expired renewal for each flow.
+
+A long-lived answer given before a burst of n renewals that are all valid at once and all expired before n flows,
+or after that burst (median of 5, ms; the first, with plain dicts, passed over every slot the burst left, for each
+flow):
+
+| n | 16k | 32k | 64k |
+| --- | --- | --- | --- |
+| before the burst, plain dicts (70ace86) | 140 | 561 | 1,462 |
+| after the burst, plain dicts (70ace86) | 78 | 260 | 413 |
+| before the burst, linked order | 78 | 266 | 393 |
+| after the burst, linked order | 75 | 187 | 487 |
 
 **Gaps that stay.**
 - Proxy CONNECT records (http family) are not read: the authority is not a destination IP and the hierarchy peer is

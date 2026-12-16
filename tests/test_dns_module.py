@@ -501,6 +501,41 @@ class AuditRoundTwoTest(_Case):
             self.assertEqual([f["count"] for f in self.dns.findings(self.ed)], [3])
         self.each_form([dns(0), dns(0), conn(4)], check)
 
+    def test_60_a_long_lived_answer_before_many_expired_renewals_keeps_the_sweep_linear(self):
+        """One answer valid for an hour, then a burst of n short renewals of its name, all valid at once and all
+        expired before n flows: every flow takes the long-lived answer, which arrived before every renewal that has
+        since left. Four times the records must take about four times as long, not sixteen."""
+        import statistics
+        import time
+
+        from voyager.analyzers import dns as mod
+
+        def answer(i, t, ttl):
+            return {"kind": "dns_answer", "t": t, "refs": (), "eid": b"", "ref": b"",
+                    "body": {"client": C, "name": "files.example.com", "shown": "files.example.com", "answered": t,
+                             "answers": [[ADDR, ttl, None, []]], "idx": "main", "st": "corp:dns", "rec": f"a{i}"}}
+
+        def flow_(i, t):
+            return {"kind": "flow", "t": t, "refs": (), "eid": b"", "ref": b"",
+                    "body": {"client": C, "dest": ADDR, "t": t, "outcome": "reached", "out": 1, "out_basis": "wire",
+                             "in": 2, "in_basis": "wire", "total": None, "idx": "main", "st": "corp:fw",
+                             "rec": f"f{i}"}}
+
+        def timed(n):
+            obs = ([answer(-1, T0, 3600)] + [answer(i, T0 + 1 + 5 * i / n, 10) for i in range(n)]
+                   + [flow_(i, T0 + 20 + 2900 * i / n) for i in range(n)])
+            a = mod.Dns()
+            a._seen = lambda ed: obs
+            ts = []
+            for _ in range(3):
+                t = time.perf_counter()
+                out = a.findings(None)
+                ts.append(time.perf_counter() - t)
+            self.assertEqual([f["title"] for f in out], [f"{C} reached files.example.com after resolving it"])
+            return statistics.median(ts)
+        small, large = timed(8000), timed(32000)
+        self.assertLess(large, 8 * small + 0.05, (small, large))
+
 
 if __name__ == "__main__":
     unittest.main()
