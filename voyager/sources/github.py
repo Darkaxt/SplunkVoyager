@@ -307,7 +307,9 @@ def publish_investigation(gh: GitHub, ps: str, body: str) -> tuple:
     if provenance:
         heading += "\n\n" + provenance
     report_text = md.partition("\n")[2].strip()
-    if not any(line.strip() and not line.startswith("#") for line in report_text.splitlines()):
+    legacy_diagnostic = "(the report could not be written for this investigation)"
+    if report_text == legacy_diagnostic or not any(
+            line.strip() and not line.startswith("#") for line in report_text.splitlines()):
         return heading + "\n\n" + _REPORT_UNAVAILABLE + "\n", _REPORT_UNAVAILABLE
     texts = {"incident_report.html": digest.report_html(md), "incident_report.md": md, "digest.md": body}
     sha, files_ok = "", True

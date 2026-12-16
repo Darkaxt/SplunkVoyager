@@ -474,6 +474,35 @@ class PostTest(unittest.TestCase):
                 assert any("report unavailable" in line.lower() for line in logs)
                 assert "updated sanitized investigation report" not in issue["comments"][-1].lower()
 
+    def test_reopened_outbox_legacy_diagnostic_keeps_previous_report(self):
+        from copy import deepcopy
+
+        gh = github.GitHub("owner/shapes", TOKEN, base=self.base, sleep=lambda s: None)
+        for status in (None, 403):
+            with self.subTest(contents_status=status):
+                ps = self.st.pseudonym("investigation", f"legacy-report-error-{status}")
+                mock_github.STATE["fail_contents"] = None
+                initial = self.digest_body(ps, n=1)
+                self.st.queue(ps, "investigation", initial, "h-initial", "pending", "", {}, "investigation")
+                assert github.post_pending(self.st, gh, pause_s=0)["posted"] == 1
+                issue = mock_github.STATE["issues"][self.st.issue_of(ps)]
+                before = issue["body"], deepcopy(mock_github.STATE["files"])
+                legacy = initial.split("### Incident report", 1)[0] + (
+                    "### Incident report\n\n(the report could not be written for this investigation)\n\n### Samples\n"
+                )
+                self.st.queue(ps, "investigation", legacy, "h-legacy-error", "pending", "", {}, "investigation")
+                mock_github.STATE["fail_contents"] = status
+                mock_github.STATE["requests"].clear()
+                logs = []
+                self.st.close()
+                self.st = open_sources(Path(self.tmp.name))
+                self.addCleanup(self.st.close)
+                assert github.post_pending(self.st, gh, pause_s=0, log=logs.append)["posted"] == 1
+                assert (issue["body"], mock_github.STATE["files"]) == before
+                assert not any("/contents/" in r["path"] for r in mock_github.STATE["requests"])
+                assert "report unavailable" in issue["comments"][-1].lower()
+                assert any("report unavailable" in line.lower() for line in logs)
+
     def test_closed_or_archived_investigation_issue_opens_fresh_issue(self):
         """When a legacy investigation issue (e.g. #153) is archived/closed on GitHub, the next post forgets
         the old issue number and opens a fresh clean issue automatically."""
