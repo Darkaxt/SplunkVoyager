@@ -21,7 +21,7 @@ from voyager.analyzers.anomalies import encoded
 from voyager.sources.anonymise import ValueSet, _checked_names, _found, key_ok
 from voyager.sources.shape import KEEP_CLOSE, KEEP_OPEN, keywords, normalize, pieces, segments, token
 
-VERSION = 38                                      # scoped standalone-report provenance in publication
+VERSION = 39                                      # distinguish an unavailable report from generated report content
 
 # Fixed OS, protocol and report-template words that must never be replaced as a host/entity placeholder.
 _TEMPLATE_WORDS = frozenset({
@@ -457,7 +457,12 @@ def build(ed, pseudonym, inv_ps: str, report=None):
                     out.append("~~~")
                 out.append("")
         if res and res.get("findings"):
-            out += _incident(ed, res, masker, src_name, base, con, sources=set(stage1) | set(src_runs) | run_srcs)
+            report_lines = _incident(ed, res, masker, src_name, base, con, sources=set(stage1) | set(src_runs) | run_srcs)
+            if report_lines is None:
+                # Only a successfully rendered report gets the section consumed by report_markdown().
+                out += ["", "### Report status", "", "(the report could not be written for this investigation)"]
+            else:
+                out += report_lines
         if samples:
             out += ["", "### Samples", "", "The kept sample events of each source as templates: values masked, the "
                     "mapped values and extracted entities as their placeholders, with the family that read each and "
@@ -1058,16 +1063,16 @@ def _behaviour_entities(*trees):
     return out
 
 
-def _incident(ed, res, masker, src_name, base, con, sources=()):
+def _incident(ed, res, masker, src_name, base, con, sources=()) -> list[str] | None:
     """Release 11.3 (owner: feed the generated report back, sanitised, to judge how it reads): the incident report
     as the app writes it, its sources as pseudonyms, the entity map's values, its hosts and anything else that
     looks like a value as the digest's typed placeholders, its times as offsets. Payloads stay as they read; the
-    withhold check still runs over every line."""
+    withhold check still runs over every line. None means no report was produced."""
     from voyager.analyzers import incident
     try:
         res, model, _, _ = incident.prepare(ed, res)
     except Exception:                                    # noqa: BLE001 - the digest goes on without the report
-        return ["", "### Incident report", "", "(the report could not be written for this investigation)"]
+        return None
     from voyager.analyzers.incident import workspace as ws_mod
     snap_err = ""
     try:
@@ -1083,7 +1088,7 @@ def _incident(ed, res, masker, src_name, base, con, sources=()):
                                secret=lambda r: secrets.setdefault(r["value"], f"SECRET_{len(secrets) + 1}"),
                                examples=False)          # Z2: a raw example's own times and values stay out
     except Exception:                                    # noqa: BLE001 - the digest goes on without the report
-        return ["", "### Incident report", "", "(the report could not be written for this investigation)"]
+        return None
     ws_lines, ws_hosts, ws_accounts, ws_extra = _workspace_triage(
         ed, res, model, secrets, snap=snap, base=base, seed_keys=model.get("keys") or (),
         allow_snapshot=False,

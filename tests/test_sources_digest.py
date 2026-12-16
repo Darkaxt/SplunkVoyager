@@ -438,6 +438,42 @@ class PostTest(unittest.TestCase):
         self.assertEqual(issue["body"], old)
         self.assertIn("report unavailable", issue["comments"][-1].lower())
 
+    def test_failed_real_report_producer_leaves_last_publication_intact(self):
+        from copy import deepcopy
+        from unittest.mock import patch
+
+        from voyager.analyzers import incident
+
+        src = Path(self.tmp.name) / "fixture"
+        ed = Path(self.tmp.name) / "case"
+        build_case(src)
+        stream_copy(src, ed)
+        gh = github.GitHub("owner/shapes", TOKEN, base=self.base, sleep=lambda s: None)
+        for status in (None, 403):
+            with self.subTest(contents_status=status):
+                ps = self.st.pseudonym("investigation", f"producer-error-{status}")
+                mock_github.STATE["fail_contents"] = None
+                initial = self.digest_body(ps, n=1)
+                self.st.queue(ps, "investigation", initial, "h-initial", "pending", "", {}, "investigation")
+                assert github.post_pending(self.st, gh, pause_s=0)["posted"] == 1
+                issue = mock_github.STATE["issues"][self.st.issue_of(ps)]
+                before = issue["body"], deepcopy(mock_github.STATE["files"])
+                with patch.object(incident, "prepare", side_effect=ValueError("corp-private-detail")) as prepare:
+                    failed = digest.build(ed, fake_pseudonym, ps)
+                prepare.assert_called_once()
+                assert "corp-private-detail" not in failed
+
+                mock_github.STATE["fail_contents"] = status
+                mock_github.STATE["requests"].clear()
+                self.st.queue(ps, "investigation", failed, "h-error", "pending", "", {}, "investigation")
+                logs = []
+                assert github.post_pending(self.st, gh, pause_s=0, log=logs.append)["posted"] == 1
+                assert (issue["body"], mock_github.STATE["files"]) == before
+                assert not any("/contents/" in r["path"] for r in mock_github.STATE["requests"])
+                assert "report unavailable" in issue["comments"][-1].lower()
+                assert any("report unavailable" in line.lower() for line in logs)
+                assert "updated sanitized investigation report" not in issue["comments"][-1].lower()
+
     def test_closed_or_archived_investigation_issue_opens_fresh_issue(self):
         """When a legacy investigation issue (e.g. #153) is archived/closed on GitHub, the next post forgets
         the old issue number and opens a fresh clean issue automatically."""
