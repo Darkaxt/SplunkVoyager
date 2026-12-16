@@ -25,6 +25,9 @@ from voyager.analyzers.incident import temporal
 _EFFECT = (temporal.OUTCOME_EFFECT, "success")
 _REQUEST = (temporal.OUTCOME_ATTEMPT_SENT, temporal.OUTCOME_TRANSPORT_SUCCESS)
 _VERDICT = {"lead": "shown", "eliminated": "against", "unsupported": "not shown"}
+_ENDED = {"password_reset": "reset", "password_change": "changed", "account_deleted": "deleted with its account",
+          "token_revoked": "revoked", "token_expired": "expired", "session_revoked": "revoked with its session",
+          "session_expired": "expired with its session", "logoff": "ended at logoff"}
 
 
 def _ref_at(o, t, wres):
@@ -121,7 +124,8 @@ def build(ev_model, beh=None, meta=None, creds=()):
     for oid, o in obs.items():
         if str(o.get("kind") or "") == "revocation" and o.get("t0") is not None:
             for a in accts.get(oid) or ():
-                revs[a].append((float(o["t0"]), oid, str(o.get("revocation_kind") or "").lower()))
+                revs[a].append((float(o["t0"]), oid, str(o.get("revocation_kind") or "").lower(),
+                                str(o.get("session_id") or "").strip().lower()))
 
     claims = []
 
@@ -155,23 +159,27 @@ def build(ev_model, beh=None, meta=None, creds=()):
         support += [edge(hp["to_obs"], hp["t0"], "account logon", hp.get("reason") or "") for hp in logon]
         support += [edge(hp["to_obs"], hp["t0"], "account activity", hp.get("reason") or "") for hp in other]
         kinds = temporal._TOKEN_SESSION_REV_KINDS if token else temporal._PASSWORD_INVALIDATING_KINDS
-        resets = {(t, rid) for a in accts.get(oid) or () for t, rid, rk in revs.get(a, ())
-                  if rk in kinds and t >= t_exp and (first_use is None or t <= first_use)}
+        sess = str(o.get("session_id") or "").strip().lower()
+        resets = {(t, rid, rk) for a in accts.get(oid) or () for t, rid, rk, rs in revs.get(a, ())
+                  if rk in kinds and t >= t_exp and (first_use is None or t <= first_use)
+                  and not (token and sess and rs and rs != sess)}          # a token only by its own session
         if not resets and o.get("revoked_at") is not None and str(o.get("revoked_kind") or "").lower() in kinds:
             rt = float(o["revoked_at"])
             if rt >= t_exp and (first_use is None or rt <= first_use):
-                resets.add((rt, None))
+                resets.add((rt, None, str(o.get("revoked_kind")).lower()))
         oppose = []
-        for rt, rid in sorted(resets, key=lambda x: (x[0], x[1] or "")):
+        for rt, rid, rk in sorted(resets, key=lambda x: (x[0], x[1] or "")):
+            word = _ENDED.get(rk, "ended")
             if rid is None:                 # recorded with the credential only: no stored row of its own
-                oppose.append(edge(f"{oid}#reset", rt, "reset", "reset", kind="revocation", source=o.get("source"),
-                                   summary=f"{what} reset"))
+                oppose.append(edge(f"{oid}#reset", rt, word, word, kind="revocation", source=o.get("source"),
+                                   summary=f"{what} {word}"))
             else:
-                oppose.append(edge(rid, rt, "reset", "reset after the exposure"))
+                oppose.append(edge(rid, rt, word, f"{word} after the exposure"))
         support += [edge(hp["to_obs"], hp["t0"], "logon after reset", hp.get("reason") or "") for hp in after]
         if [e for e in oppose if e]:
-            status, text = "against", f"The {name} was reset after it was exposed, before the account logged on" + (
-                "; the account logged on after the reset" if after else "")
+            first = min(resets)[2]
+            status, text = "against", f"The {name} was {_ENDED.get(first, 'ended')} after it was exposed" + (
+                "; the account logged on afterwards" if logon or after else "")
         elif logon:
             status, text = "possible", (f"The account logged on after the {name} was exposed; "
                                         f"use of that {what} itself is not established")

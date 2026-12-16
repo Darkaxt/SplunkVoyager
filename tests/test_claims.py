@@ -103,6 +103,7 @@ class ExposureAndUseTest(unittest.TestCase):
         self.assertEqual(c["status"], "against")
         opp = {(e["role"], _w(out, e["w"])["obs"], _w(out, e["w"])["ref"]) for e in c["oppose"]}
         self.assertEqual(opp, {("reset", "O_REV", "auth:rst1")})
+        self.assertEqual(c["text"], "The password of acct_a (K1) was reset after it was exposed")   # no logon claimed
         self.assertNotIn("account logon", {e["role"] for e in c["support"]})
 
     def test_witness_without_kept_proof_is_marked_unavailable(self):
@@ -198,6 +199,19 @@ class AuditRegressionTest(unittest.TestCase):
         c = _by_kind(out, "use")[0]
         self.assertIn("token of acct_a", c["text"])
         self.assertEqual((c["status"], c["oppose"]), ("not shown", []))
+
+    def test_a_token_is_ended_only_by_its_own_session(self):
+        def rev(oid, sess, t):
+            return {"obs_id": oid, "kind": "revocation", "revocation_kind": "session_revoked", "session_id": sess,
+                    "subject_typ": "account", "subject_val": "acct_a", "target_typ": "account", "target_val": "acct_a",
+                    "source": "idp · audit", "time_kind": "point", "t0": t, "t1": t, "outcome": "effect",
+                    "occurrences": [(t, t, 1, f"auth:{oid}")], "summary": "session_revoked: acct_a"}
+        exp = _exposed(cred_kind="token", session_id="sess-a")
+        other = _claims(_model([exp, rev("O_RB", "sess-b", 2000.0)], [], "O_EXP"))
+        self.assertEqual(_by_kind(other, "use")[0]["oppose"], [])
+        own = _by_kind(_claims(_model([exp, rev("O_RA", "sess-a", 2000.0)], [], "O_EXP")), "use")[0]
+        self.assertEqual((own["status"], [e["role"] for e in own["oppose"]]), ("against", ["revoked with its session"]))
+        self.assertEqual(own["text"], "The token of acct_a (K1) was revoked with its session after it was exposed")
 
     def test_a_failed_neighbour_does_not_oppose_a_request(self):
         from voyager.analyzers.incident import temporal
