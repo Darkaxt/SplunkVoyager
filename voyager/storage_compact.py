@@ -1433,7 +1433,7 @@ def _compact_network_run_locked(nd: Path, log=None, stop=None) -> dict:
     }
 
 
-def compact_legacy_entity_parts(ed: Path, log=None) -> dict:
+def compact_legacy_entity_parts(ed: Path, log=None, *, after_unit=None) -> dict:
     """Ingest any remaining pre-4.3 entity part files into mapper.db, verify window 0 committed,
     then delete the raw part files while keeping manifest.json and node.json."""
     log = log or (lambda _m: None)
@@ -1451,12 +1451,12 @@ def compact_legacy_entity_parts(ed: Path, log=None) -> dict:
             return {"ingested": 0, "removed_files": 0, "reclaimed_bytes": 0,
                     "aborted": True, "failed": True, "recovery_pending": True,
                     "reason": rec_reason}
-        return _compact_legacy_entity_parts_locked(ed, log=log)
+        return _compact_legacy_entity_parts_locked(ed, log=log, after_unit=after_unit)
     finally:
         lock.release()
 
 
-def _compact_legacy_entity_parts_locked(ed: Path, log=None) -> dict:
+def _compact_legacy_entity_parts_locked(ed: Path, log=None, *, after_unit=None) -> dict:
     log = log or (lambda _m: None)
     ed = Path(ed)
     from voyager import mapper_store as ms
@@ -1467,9 +1467,16 @@ def _compact_legacy_entity_parts_locked(ed: Path, log=None) -> dict:
     if not raw_dirs and not s1_dirs:
         return {"ingested": 0, "removed_files": 0, "reclaimed_bytes": 0}
 
-    ingested = ms.ingest_legacy(ed, log=log)
+    stopped = False
+
+    def imported():
+        nonlocal stopped
+        stopped = not after_unit()
+        return not stopped
+
+    ingested = ms.ingest_legacy(ed, log=log, after_import=imported if after_unit is not None else None)
     db = ms.path(ed)
-    if not db.is_file():
+    if stopped or not db.is_file():
         return {"ingested": ingested, "removed_files": 0, "reclaimed_bytes": 0}
 
     done_runs: set[str] = set()
@@ -1488,6 +1495,8 @@ def _compact_legacy_entity_parts_locked(ed: Path, log=None) -> dict:
     removed = 0
     reclaimed = 0
     for f in raw_dirs + s1_dirs:
+        if stopped:
+            break
         run = ms.run_of(ed, f)
         if run not in done_runs:
             continue
@@ -1504,7 +1513,10 @@ def _compact_legacy_entity_parts_locked(ed: Path, log=None) -> dict:
                 removed += 1
                 reclaimed += sz
             except OSError:
-                pass
+                continue
+            if after_unit is not None and not after_unit():
+                stopped = True
+                break
     if removed:
         log(f"Removed {removed} ingested legacy entity part file(s): reclaimed {reclaimed / 2**20:,.1f} MB")
     return {"ingested": ingested, "removed_files": removed, "reclaimed_bytes": reclaimed}
@@ -2204,6 +2216,9 @@ def _copy_back(src: sqlite3.Connection, dst: sqlite3.Connection) -> int:
 UNDO_JOB = "mapper.undo.job.json"
 
 
+UPDATE_YIELD_REASON = "an update is waiting"
+
+
 class JobCheck:
     """Cooperative stop requests are only read at compaction's safe points."""
 
@@ -2211,11 +2226,18 @@ class JobCheck:
         self.jd = jd
         self.reason = ""
         self.competing = False
+        self.unit_done = False
+
+    def completed_unit(self):
+        self.unit_done = True
+        return self()
 
     def __call__(self):
         if self.reason:
             return False
-        self.reason = jobrun.optional(self.jd / "yield.json").get("reason", "")
+        request = jobrun.optional(self.jd / "yield.json").get("reason", "")
+        if request != UPDATE_YIELD_REASON or self.unit_done:
+            self.reason = request
         if not self.reason:
             for other in self.jd.parent.iterdir():
                 if other == self.jd or not other.is_dir():
@@ -2235,10 +2257,15 @@ def _stop_reason(check, rounds):
     return f"stopped at a safe point after {rounds} round(s): {why}; what was done so far is kept"
 
 
+def unproven_job_undo(ed: Path) -> bool:
+    """The job created this undo before its report proof; no owner Keep is safe yet."""
+    return (ed / UNDO_NAME).is_file() and (ed / UNDO_JOB).exists() and not (ed / UNDO_REASON).exists()
+
+
 def interrupted_undo(inv: Path, current: Path | None = None):
     """Only a job-owned in-flight undo (not an owner-held copy) is eligible."""
     ed = inv / "entities"
-    if not (ed / UNDO_NAME).is_file() or (ed / UNDO_REASON).exists() or (ed / "mapper.backup.db").exists():
+    if not unproven_job_undo(ed):
         return None
     owner = jobrun.optional(ed / UNDO_JOB).get("job")
     if not owner or Path(owner).name != owner:
@@ -2697,6 +2724,8 @@ def _prune_rounds(con: sqlite3.Connection, ed: Path, db_id: str, undo_path: Path
             log(f"mapper.db pruning: {r['reason']}")
             return
         undo.remove()
+        if isinstance(pre_swap_check, JobCheck):
+            pre_swap_check.unit_done = True
         r["undo_removed"] = True
         r["round_seconds"].append(round(time.monotonic() - t_round, 3))
         inv_base = inv_after
@@ -2729,6 +2758,8 @@ def resolve_recovery(inv_dir, action: str) -> dict:
     if not lock.acquire():
         raise RuntimeError("Compaction is running on this investigation; try again when it finishes.")
     try:
+        if unproven_job_undo(ed):
+            raise RuntimeError("An interrupted compaction round must be recovered before its undo can be removed.")
         if (ed / UNDO_NAME).is_file():
             outcome = "kept"
             if action == "restore":
@@ -2778,6 +2809,8 @@ def last_compaction(inv_dir):
 def _outcome_reason(res: dict) -> str:
     if res.get("failed") or res.get("aborted"):
         return str(res.get("reason") or "it did not complete")
+    if res.get("recovered") and not res.get("rounds") and res.get("reason"):
+        return res["reason"]
     if res.get("reclaimed_bytes"):
         return ""
     kept = [r["run"] for r in res.get("network") or [] if not r.get("reclaimed_bytes")]
@@ -2803,7 +2836,7 @@ def compact_investigation(inv_dir, *, by: str = "Compact", **kw) -> dict:
     inv = Path(inv_dir)
     refused = (inv / "entities").is_dir() and _recovery_status(inv / "entities")[0]
     res = _compact_investigation(inv, **kw)
-    if (refused and not res.get("recovered")) or res.get("busy"):          # refused before touching anything: the tree stays as it was
+    if kw.get("recovery_only") or (refused and not res.get("recovered")) or res.get("busy"):          # refused before touching anything: the tree stays as it was
         return res
     status = _compaction_status(res)
     # interrupted (stopped, a job came) or transient (database busy, disk low: aborted without failing): worth
@@ -2822,7 +2855,8 @@ def compact_investigation(inv_dir, *, by: str = "Compact", **kw) -> dict:
     return res
 
 
-def _compact_investigation(inv_dir, *, busy_runs=None, pre_swap_check=None, swap_lock=None, log=None) -> dict:
+def _compact_investigation(inv_dir, *, busy_runs=None, pre_swap_check=None, swap_lock=None, log=None,
+                           recovery_only=False) -> dict:
     """Run all three proof-preserving compaction passes on one investigation.
     Acquires the per-investigation exclusive OS lock (`entities/compact.lock`) FIRST and refuses
     the ENTIRE investigation (before network, legacy-part, or mapper passes) if another compactor
@@ -2886,6 +2920,10 @@ def _compact_investigation(inv_dir, *, busy_runs=None, pre_swap_check=None, swap
                     "mapper": {"reclaimed_bytes": 0, "vacuumed": False, "aborted": True, "failed": True,
                                "busy": False, "recovery_pending": True, "reason": rec_reason}}
 
+        if recovery_only:
+            return {"slug": inv.name, "bytes_before": before, "bytes_after": before, "reclaimed_bytes": 0,
+                    "recovered": recovered, "reason": "Interrupted round recovered" if recovered else "No interrupted round"}
+
         nd_root = inv / "network"
         if nd_root.is_dir():
             runs = [d for d in sorted(nd_root.iterdir()) if d.is_dir() and d.name not in busy and _net_pending(d)]
@@ -2898,12 +2936,15 @@ def _compact_investigation(inv_dir, *, busy_runs=None, pre_swap_check=None, swap
                     continue
                 net_results.append({"run": d.name, **compact_network_run(
                     d, log=log, stop=None if pre_swap_check is None else (lambda: not pre_swap_check()))})
+                if isinstance(pre_swap_check, JobCheck):
+                    pre_swap_check.unit_done = True
 
         if (stop := yielded()) is not None:
             return stop
         progress.stage("legacy parts")
         if ed.is_dir():
-            parts_res = compact_legacy_entity_parts(ed, log=log)
+            after_unit = pre_swap_check.completed_unit if isinstance(pre_swap_check, JobCheck) else None
+            parts_res = compact_legacy_entity_parts(ed, log=log, after_unit=after_unit)
         if (stop := yielded()) is not None:
             return stop
         mapper_res = (
@@ -2946,6 +2987,7 @@ def main(argv=None) -> int:
         p.add_argument("inv_dir", help="Path to an investigation directory")
         if name == "compact":
             p.add_argument("--automatic", action="store_true", help="Run as automatic storage compaction")
+            p.add_argument("--recover-only", action="store_true", help="Recover an interrupted job without pruning")
     a = ap.parse_args(argv)
     if a.cmd == "inspect":
         print(json.dumps(inspect_investigation(a.inv_dir), indent=2))
@@ -2959,7 +3001,7 @@ def main(argv=None) -> int:
     else:
         jd = None
     res = compact_investigation(inv, by="automatic" if a.automatic else "Compact",
-                                pre_swap_check=JobCheck(jd) if jd else None,
+                                pre_swap_check=JobCheck(jd) if jd else None, recovery_only=a.recover_only,
                                 log=lambda m: print(m, file=sys.stderr))
     res["status"] = _compaction_status(res)
     if jd:

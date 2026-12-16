@@ -2552,6 +2552,9 @@ def storage_info(slug):
     info = storage_compact.inspect_investigation(d, verify=False, allow_stale=bool(reason))
     info["busy"] = bool(reason)
     info["busy_reason"] = reason
+    info["interrupted_recovery"] = storage_compact.unproven_job_undo(d / "entities")
+    if info["interrupted_recovery"]:
+        info["recovery_pending"] = False      # never offer owner disposal of an unproven round
     info["last_compaction"] = _last_compaction(d)
     info["report_status"] = report_status(slug)
     return info
@@ -2826,11 +2829,14 @@ def start_compact(slug):
         return _spawn_compact(d, automatic=False).name
 
 
-def _spawn_compact(d, *, automatic):
+def _spawn_compact(d, *, automatic, recovery_only=False):
     title = "Automatic storage compaction" if automatic else "Compact storage & convert legacy runs"
     argv = [PY, "-m", "voyager.storage_compact", "compact", str(d)]
     if automatic:
         argv.append("--automatic")
+    if recovery_only:
+        title = "Recover interrupted storage compaction"
+        argv.append("--recover-only")
     jid = _new_job(d, "compact", title, [{"name": "Compact storage", "argv": argv}],
                    meta={"compact": True, "by": "automatic" if automatic else "Compact"})
     jd = d / "jobs" / jid
@@ -2854,10 +2860,11 @@ _COMPACT_PASS = threading.Event()     # set while an automatic compactor pass ru
 
 
 def _request_compact_yield(jd, reason):
-    from voyager import jobrun
+    from voyager import jobrun, storage_compact
     path = jd / "yield.json"
     with jobrun.locked(path):
-        if not path.exists():
+        pending = jobrun.optional(path).get("reason")
+        if not pending or (pending == storage_compact.UPDATE_YIELD_REASON and pending != reason):
             _write(path, {"reason": reason})
 
 
@@ -2874,7 +2881,7 @@ def compaction_running():
                 if job.get("kind") == "compact" and jobrun.active(job, jd.name):
                     running = True
                     if updater.holding.is_set():
-                        _request_compact_yield(jd, "an update is waiting")
+                        _request_compact_yield(jd, storage_compact.UPDATE_YIELD_REASON)
             running = running or storage_compact.is_compaction_locked(p)
     return running
 
@@ -2887,7 +2894,7 @@ def _automatic_unchanged(p):
             and bool(last.get("identity")) and last.get("identity") == storage_compact.identity(p))
 
 
-def compact_idle_tick(stop_event=None, log=None):
+def compact_idle_tick(stop_event=None, log=None, *, recovery_only=False):
     """Automatically compact bloated or legacy investigations, largest saving first. An investigation is left alone
     while a job works on it; work on other investigations does not hold it back. Stops between investigations when
     a restart is requested or an update waits."""
@@ -2898,18 +2905,20 @@ def compact_idle_tick(stop_event=None, log=None):
     try:
         if updater.holding.is_set():        # an update already waits: it goes first, this pass comes after it
             return []
-        return _compact_pass(stop_event, log)
+        return _compact_pass(stop_event, log, recovery_only=recovery_only)
     finally:
         _COMPACT_PASS.clear()
 
 
-def _compact_job(p, stop_event, log):
-    from voyager import jobrun, updater
+def _compact_job(p, stop_event, log, *, recovery_only=False):
+    from voyager import jobrun, storage_compact, updater
     stop_event = stop_event if stop_event is not None else threading.Event()
     with jobrun.locked(p / ".job-admission"):
         if stop_event.is_set() or _busy_reason(p):
             return {"busy": True}
-        jd = _spawn_compact(p, automatic=True)
+        if recovery_only and not storage_compact.interrupted_undo(p):
+            return {"busy": True}
+        jd = _spawn_compact(p, automatic=True, recovery_only=recovery_only)
     while True:
         st = job_status(p, jd.name, tail=0)
         if st["status"] not in ("queued", "running", "waiting"):
@@ -2917,12 +2926,12 @@ def _compact_job(p, stop_event, log):
         if stop_event.is_set():
             return {"busy": True, "detached": True}
         if updater.holding.is_set() and not st.get("yield_reason"):
-            _request_compact_yield(jd, "an update is waiting")
+            _request_compact_yield(jd, storage_compact.UPDATE_YIELD_REASON)
         if stop_event.wait(5):
             return {"busy": True, "detached": True}
 
 
-def _compact_pass(stop_event, log):
+def _compact_pass(stop_event, log, *, recovery_only=False):
     from voyager import storage_compact, updater
     done = []
     candidates = []
@@ -2931,11 +2940,16 @@ def _compact_pass(stop_event, log):
             return done
         if not (p.is_dir() and (p / "investigation.json").is_file()):
             continue
+        if storage_compact.interrupted_undo(p):
+            candidates.append((float("inf"), 0, p))
+            continue
+        if recovery_only:
+            continue
         try:
             info = storage_compact.inspect_investigation(p, verify=False)
         except Exception:
             continue
-        if storage_compact.interrupted_undo(p) or (info.get("needs_compaction") and not _automatic_unchanged(p)):
+        if info.get("needs_compaction") and not _automatic_unchanged(p):
             candidates.append((info.get("reclaimable_bytes_est") or 0, info.get("total_bytes") or 0, p))
     candidates.sort(key=lambda x: (-x[0], -x[1], x[2].name))
     if not candidates or not _COMPACT_LOCK.acquire(blocking=False):
@@ -2948,7 +2962,8 @@ def _compact_pass(stop_event, log):
             if _inv_busy(p):
                 continue
             try:
-                res = _compact_job(p, stop_event, log)
+                res = (_compact_job(p, stop_event, log, recovery_only=True) if recovery_only
+                       else _compact_job(p, stop_event, log))
                 done.append(res)
                 attempted = attempted or not res.get("busy")
                 if res.get("failed") and not res.get("busy"):

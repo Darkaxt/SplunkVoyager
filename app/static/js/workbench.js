@@ -302,7 +302,11 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
       try {
         const s = await api(`${base}/storage`);
         const rec = Number(s.reclaimable_bytes_est || 0);
-        if (s.recovery_pending) {
+        if (s.interrupted_recovery) {
+          box.textContent = s.busy
+            ? ' · Storage compaction has a round awaiting verification or recovery.'
+            : ' · An interrupted storage compaction round will be recovered at the next idle turn.';
+        } else if (s.recovery_pending) {
           box.textContent = ` · Storage: ${fmtBytes(s.total_bytes)} — Compaction kept a safety copy: ${s.recovery_reason || 'recovery copy pending owner review'} `;
           const rb = document.createElement('button');
           rb.textContent = 'Resolve…';
@@ -313,7 +317,7 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
               'Compaction stays blocked on this investigation until you choose.'],
               choice: {key: 'action', default: 'keep', options: [
                 {value: 'keep', label: 'Keep the compacted database, delete the copy',
-                 detail: 'Frees the space the copy uses. Events and raw proof were checked before and after pruning.'},
+                 detail: 'Deletes the recovery copy permanently. The compacted database could not be fully verified.'},
                 {value: 'restore', label: 'Put the removed rows back, then delete the copy',
                  detail: 'Puts back what compaction removed (an older full copy puts the whole database back, and anything pulled since then is lost).'}]}});
             if (!r) return;
@@ -348,7 +352,7 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
         }
         if (btn) {
           btn.hidden = !!s.recovery_pending || !s.needs_compaction;
-          btn.disabled = !!s.busy || !!s.recovery_pending;
+          btn.disabled = !!s.busy || !!s.recovery_pending || !!s.interrupted_recovery;
           btn.title = s.busy ? `Unavailable while ${s.busy_reason}` : '';
         }
         if (rrec) {

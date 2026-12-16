@@ -1010,7 +1010,7 @@ def _part_rows(folder):
                 yield row
 
 
-def ingest_legacy(cdir, log=None):
+def ingest_legacy(cdir, log=None, *, after_import=None):
     """Pre-4.3 raw pulls (part files) go through the same sink once, in windows of LEGACY_CHUNK events (n -1, -2,
     ... in part order, so a read stopped part way resumes after the windows it committed), then an empty window 0
     that marks the folder read only when zero malformed lines occurred. Their files are read where they are and
@@ -1018,7 +1018,7 @@ def ingest_legacy(cdir, log=None):
     cdir = Path(cdir)
     todo = [f for f in raw_folders(cdir) if legacy_parts(f)]
     if not todo:
-        return _ingest_legacy_stage1(cdir, log=log)
+        return _ingest_legacy_stage1(cdir, log=log, after_import=after_import)
     case = pg.case_load(cdir) if (cdir / "case.json").is_file() else {"seeds": []}
     n = 0
     for at, f in enumerate(todo):
@@ -1084,11 +1084,13 @@ def ingest_legacy(cdir, log=None):
             n += 1
         finally:
             sink.close()
-    n += _ingest_legacy_stage1(cdir, log=log)
+        if after_import is not None and not after_import():
+            return n
+    n += _ingest_legacy_stage1(cdir, log=log, after_import=after_import)
     return n
 
 
-def _ingest_legacy_stage1(cdir, log=None):
+def _ingest_legacy_stage1(cdir, log=None, *, after_import=None):
     """Populate s1 in mapper.db from pre-4.3 stage1 part files (JSONL or CSV) once, leaving legacy files untouched."""
     cdir = Path(cdir)
     todo = [f for f in stage1_folders(cdir) if legacy_parts(f)]
@@ -1153,6 +1155,8 @@ def _ingest_legacy_stage1(cdir, log=None):
             n += 1
         finally:
             sink.close()
+        if after_import is not None and not after_import():
+            return n
     return n
 
 

@@ -424,9 +424,9 @@ def start_application(open_browser=True):
         while not RESTART.wait(delay):
             delay = 900
             try:
-                if _vs.load().get("auto_compact"):
-                    with keep_awake.track_task("storage-compactor"):
-                        _wb.compact_idle_tick(stop_event=RESTART, log=logger.info)
+                with keep_awake.track_task("storage-compactor"):
+                    _wb.compact_idle_tick(stop_event=RESTART, log=logger.info,
+                                          recovery_only=not _vs.load().get("auto_compact"))
             except Exception as e:
                 logger.error(f"Idle storage compaction failed: {e}")
                 health.tracker.record_issue("storage-compactor", f"Idle compaction error: {type(e).__name__}",

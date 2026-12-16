@@ -1,8 +1,11 @@
 """Visible automatic compaction jobs, safe yields and interrupted-round recovery (synthetic only)."""
+import json
 import os
+import sqlite3
 import tempfile
 import threading
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest import mock
 
@@ -27,6 +30,7 @@ class CompactJobTests(unittest.TestCase):
             self.assertEqual(job["kind"], "compact")
             self.assertEqual(job["steps"][0]["argv"][-1], "--automatic")
             jobrun.modify(jd / "job.json", lambda j: j.update(status="running", pid=123, step_started=1))
+            wb._request_compact_yield(jd, "an update is waiting")
 
             def proof(*args, **kwargs):
                 st = wb.job_status(self.inv, jd.name, tail=0)
@@ -78,6 +82,53 @@ class CompactJobTests(unittest.TestCase):
                 mock.patch.object(wb, "_spawn", side_effect=AssertionError("unchanged case was queued")):
             self.assertEqual(wb.compact_idle_tick(), [])
 
+    def test_update_during_inspection_allows_one_proven_round(self):
+        def inspect(*_args, **_kwargs):
+            updater.holding.set()
+            return {"needs_compaction": True}
+
+        def spawn(jd):
+            jobrun.modify(jd / "job.json", lambda j: j.update(status="running", pid=123))
+            self.assertTrue(wb.compaction_running())
+
+        def wait(_seconds):
+            (jd,) = (self.inv / "jobs").iterdir()
+            with mock.patch.dict(os.environ, VOYAGER_STAGE_FILE=str(jd / "stage.json")), \
+                    mock.patch.object(sc, "_round_budget", return_value=1), \
+                    mock.patch.object(sc, "_report_parity_digest", return_value=("stable", [])):
+                self.assertEqual(sc.main(["compact", str(self.inv), "--automatic"]), 0)
+            jobrun.modify(jd / "job.json", lambda j: j.update(status="done", pid=None, rc=0))
+            return False
+
+        self.addCleanup(updater.holding.clear)
+        stop = mock.Mock()
+        stop.is_set.return_value = False
+        stop.wait.side_effect = wait
+        with mock.patch.object(wb, "INV_ROOT", self.inv.parent), mock.patch.object(wb, "_spawn", side_effect=spawn), \
+                mock.patch.object(jobrun, "job_process", return_value=True), \
+                mock.patch.object(sc, "inspect_investigation", side_effect=inspect):
+            (result,) = wb.compact_idle_tick(stop)
+        self.assertEqual(result["rounds"], 1, result)
+        self.assertEqual(result["status"], "stopped")
+        self.assertIn("an update is waiting", result["reason"])
+
+    def test_update_yields_after_one_legacy_import_not_the_whole_batch(self):
+        raw = self.inv / "entities" / "seeds" / "01_alice" / "raw"
+        for name in ("one", "two"):
+            folder = raw / f"app__{name}"
+            folder.mkdir()
+            (folder / "node.json").write_text(json.dumps({"index": "app", "sourcetype": f"app:{name}"}), encoding="utf-8")
+            (folder / "part-0001.jsonl").write_text(json.dumps({"_time": "2026-12-10T10:00:00Z",
+                                                               "_raw": "user=alice ok"}) + "\n", encoding="utf-8")
+        jid = wb._new_job(self.inv, "compact", "Compact", [], meta={"by": "automatic", "compact": True})
+        jd = self.inv / "jobs" / jid
+        wb._request_compact_yield(jd, "an update is waiting")
+        with mock.patch.dict(os.environ, VOYAGER_STAGE_FILE=str(jd / "stage.json")):
+            self.assertEqual(sc.main(["compact", str(self.inv), "--automatic"]), 0)
+        with closing(sqlite3.connect(self.inv / "entities" / "mapper.db")) as con:
+            self.assertEqual(con.execute("SELECT count(*) FROM legacy_import").fetchone()[0], 1)
+        self.assertEqual(jobrun.read(jd / "outcome.json")["status"], "stopped")
+
     def test_interrupted_job_is_visible_and_next_job_recovers_its_undo(self):
         def make_job():
             jid = wb._new_job(self.inv, "compact", "Automatic storage compaction", [],
@@ -93,18 +144,27 @@ class CompactJobTests(unittest.TestCase):
                 sc.main(["compact", str(self.inv), "--automatic"])
         with mock.patch.object(jobrun, "job_process", return_value=False):
             self.assertEqual(wb.job_status(self.inv, jd.name, tail=0)["status"], "interrupted")
-            self.assertLess(_kind_ex_rows(self.inv), before)
-            fresh = make_job()
-            jobrun.modify(fresh / "job.json", lambda j: j.update(status="running", pid=124))
-            seen = []
+            self.assertEqual(_kind_ex_rows(self.inv), 8)
+            with mock.patch.object(wb, "inv_dir", return_value=self.inv):
+                try:
+                    wb.resolve_compact_recovery(self.inv.name, "keep")
+                except RuntimeError:
+                    pass
+                self.assertTrue((self.inv / "entities" / sc.UNDO_NAME).is_file(),
+                                "Keep discarded the only undo with only 8 of 40 examples left")
+                info = wb.storage_info(self.inv.name)
+                self.assertTrue(info["interrupted_recovery"])
+                self.assertFalse(info["recovery_pending"])
+            def spawn(fresh):
+                self.assertIn("--recover-only", jobrun.read(fresh / "job.json")["steps"][0]["argv"])
+                with mock.patch.dict(os.environ, VOYAGER_STAGE_FILE=str(fresh / "stage.json")), \
+                        mock.patch.object(sc, "_report_parity_digest", side_effect=AssertionError("recovery repruned")):
+                    self.assertEqual(sc.main(["compact", str(self.inv), "--automatic", "--recover-only"]), 0)
+                jobrun.modify(fresh / "job.json", lambda j: j.update(status="done", pid=None, rc=0))
 
-            def proof(*args, **kwargs):
-                seen.append(_kind_ex_rows(self.inv))
-                return ("stable", [])
-
-            with mock.patch.dict(os.environ, VOYAGER_STAGE_FILE=str(fresh / "stage.json")), \
-                    mock.patch.object(sc, "_report_parity_digest", side_effect=proof):
-                self.assertEqual(sc.main(["compact", str(self.inv), "--automatic"]), 0)
-        self.assertEqual(seen[0], before)
+            with mock.patch.object(wb, "INV_ROOT", self.inv.parent), mock.patch.object(wb, "_spawn", side_effect=spawn):
+                (outcome,) = wb.compact_idle_tick(recovery_only=True)
+        self.assertEqual(_kind_ex_rows(self.inv), before)
         self.assertFalse((self.inv / "entities" / sc.UNDO_NAME).exists())
-        self.assertTrue(jobrun.read(fresh / "outcome.json")["recovered"])
+        self.assertTrue(outcome["recovered"])
+        self.assertTrue(wb.job_status(self.inv, jd.name, tail=0)["recovered"])
