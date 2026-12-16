@@ -57,8 +57,17 @@ def test_audit_record_change_is_not_a_log_level(encode):
 
 @pytest.mark.parametrize('encode', [str, _base64, _percent], ids=['plain', 'base64', 'percent'])
 def test_snapshots_and_nested_audit_fragments_stay_unclassified(encode):
-    snapshot = {k: v for k, v in _CHANGE.items() if k != 'change'}
-    assert _selection(encode(_SNAPSHOT))[0] == 0
-    for raw in (_SNAPSHOT, json.dumps(snapshot), json.dumps({'body': _CHANGE}),
-                json.dumps({**_CHANGE, 'change': 'summary only'})):
-        assert read({'_raw': encode(raw)}, 'app') == (None, None)
+    audit = {**_CHANGE, 'record': {'level': 'WARN', 'message': 'Quota warning',
+                                   'user': 'corp-operator', 'client_ip': '198.51.100.87'}}
+    snapshot = {k: v for k, v in audit.items() if k != 'change'}
+    for event in (snapshot, {'body': audit}, {**audit, 'change': 'summary only'}):
+        raw = encode(json.dumps(event))
+        assert _selection(raw)[0] == 0
+        assert read({'_raw': raw}, 'app') == (None, None)
+
+
+@pytest.mark.parametrize('encode', [str, _base64, _percent], ids=['plain', 'base64', 'percent'])
+def test_ticket_reporter_does_not_make_numeric_severity_a_log_level(encode):
+    raw = encode(_SNAPSHOT + ',caller_id="corp-dispatcher"')
+    assert _selection(raw)[0] == 0
+    assert read({'_raw': raw}, 'app') == (None, None)

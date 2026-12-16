@@ -274,7 +274,7 @@ class App(Family):
         '(?i)\\w*(?:event|operation|action|category)(?:_?type|_?name)?\\"\\s*:\\s*\\"[A-Za-z][\\w.-]*\\".*\\"\\w*(?:client|remote|source|src)\\w*\\"\\s*:\\s*\\"[0-9a-f:]',
         '(?i)\\"\\w*(?:client|remote|source|src)\\w*\\"\\s*:\\s*\\"[0-9a-f:].*\\w*(?:event|operation|action|category)(?:_?type|_?name)?\\"\\s*:\\s*\\"[A-Za-z]',
     )
-    version = 17                # structured record-change audits, without a synthetic log level
+    version = 18                # explicit nested log fields and scoped numeric severity
     fields = ("time", "level", "thread", "component", "message", "user", "client_ip", "url", "session", "error",
               "action", "object")
     identity_fields = ("user", "client_ip")
@@ -291,15 +291,21 @@ class App(Family):
                     "operation_name", "query_string", "content.output", "description"),
         "user": ("user", "username", "user_name", "user.name", "user_id", "userid", "useridentifier",
                  "mdc.useridentifier", "content.fields.user.name", "content.fields.ka.user.name",
-                 "content.fields.user.loginname"),
+                 "content.fields.user.loginname", "context.user", "meta.user"),
         "client_ip": ("ip", "client_ip", "clientip", "client.ip", "remote_addr", "remoteaddr", "remote_address",
-                      "remote_ip", "remote_host", "RemoteIpAddress"),
-        "url": ("url", "url.original", "request_uri"),
+                      "remote_ip", "remote_host", "RemoteIpAddress", "env.RemoteAddr", "meta.remote_ip"),
+        "url": ("url", "url.original", "request_uri", "context.request_uri"),
         "session": ("session", "session_id", "sessionid", "session.id"),
         "error": ("exception", "exception.type", "error", "error.type", "@x"),
         "object": ("content.fields.proc.cmdline", "content.fields.fd.name", "content.fields.ka.target.name"),
     }
     text_labels = frozenset({"log header", "message context", "exception class", "trace row", "audit record"})
+
+    def map_key(self, key):
+        # JSON objects are flattened into dotted keys. Only named schema paths are log fields.
+        if ("." in key or "[" in key) and not self.alias(key):
+            return None
+        return super().map_key(key)
 
     def text_fields(self, raw, fmt):
         if fmt == "json":
@@ -340,7 +346,7 @@ class App(Family):
             if 'action "' in first and (act := _action_audit(first)):
                 yield from act
 
-    def _norm_level(self, raw_val: str, key: str, f: dict) -> str:
+    def _norm_level(self, raw_val: str, key: str, src: dict, has_envelope: bool) -> str:
         val = raw_val.upper()
         if val in _LEVELS:
             return _SHORT.get(val, val)
@@ -348,12 +354,15 @@ class App(Family):
             return _STRUCT_LEVELS[val]
         if val in _PG_LEVELS and key == "error_severity":
             return _PG_LEVELS[val]
-        if val in _SYSLOG_SEVERITY and key == "severity" and f.get("component") and f.get("message"):
-            return _SYSLOG_SEVERITY[val]
+        if val in _SYSLOG_SEVERITY and key == "severity" and "message" in src:
+            component = src.get("component", "").lower()
+            if has_envelope or component in {"logger", "log.logger", "logger_name", "loggername", "component",
+                                             "engine", "content.rulename"}:
+                return _SYSLOG_SEVERITY[val]
         return ""
 
     def parse(self, raw, fmt, pairs):
-        payload, pfmt, _, _ = unwrap(raw, fmt, pairs)
+        payload, pfmt, ppairs, envelope_head = unwrap(raw, fmt, pairs)
         if pfmt == "json" and (audit := _json_record_change(payload)):
             return audit, dict.fromkeys(audit, "text: audit record"), ()
         f, src, unmapped = super().parse(raw, fmt, pairs)
@@ -395,9 +404,9 @@ class App(Family):
         elif "level" not in f:
             return f, src, unmapped
         lsrc = src.get("level", "")
-        level = self._norm_level(f["level"], lsrc, f)
+        has_envelope = bool(envelope_head and envelope_head.get("program"))
+        level = self._norm_level(f["level"], lsrc, src, has_envelope)
         if not level or ("." in lsrc and not lsrc.startswith("text: ")):
-            ppairs = unwrap(raw, fmt, pairs)[2]
             if ppairs:
                 best = None
                 for i, canon, k in self._plan(ppairs)[0]:
@@ -406,7 +415,7 @@ class App(Family):
                     v = clean(ppairs[i][1])
                     if v.lower() in SKIP:
                         continue
-                    cand = self._norm_level(v, k, f)
+                    cand = self._norm_level(v, k, src, has_envelope)
                     if not cand:
                         continue
                     if "." not in k:
