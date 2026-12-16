@@ -422,7 +422,19 @@ def test_rebuild_queues_once_before_waiting_for_a_reader(tmp_path, monkeypatch):
         assert wb.job_status(tmp_path, jid)["status"] == "stopped"
         with rebuild.result_access(tmp_path):
             assert (nd / "stream.db").read_bytes() == b"old"
+    with rebuild.admission(tmp_path):
+        rebuild.require_available(tmp_path)
+        fresh = nd / "attack.db"
+        fresh.write_bytes(b"new result after Stop")
+    resume = client.post(f"{base}/jobs/{jid}/resume", json={})
+    assert resume.status_code == 400
+    assert "confirm" in resume.json["message"] and "Rebuild" in resume.json["message"]
+    assert wb.job_status(tmp_path, jid)["status"] == "stopped"
+    spawn.assert_called_once()
+    assert not (tmp_path / rebuild.MARK).exists()
+    assert fresh.read_bytes() == b"new result after Stop"
     assert submit().json["job"] == jid
+    assert wb.job_status(tmp_path, jid)["status"] == "queued"
 
     def fail_queue(*_):
         raise PermissionError(13, "cannot open", str(tmp_path / "internal.lock"))
@@ -486,12 +498,14 @@ def test_rebuild_drains_digest_without_holding_admission_for_readers(tmp_path, m
     assert jobrun.read(inv / rebuild.MARK) == plan
 
 
-def test_rebuild_runner_reports_unknown_holder_and_proceeds_on_release(tmp_path, monkeypatch):
+@pytest.mark.parametrize("compaction", [False, True], ids=["result-reader", "storage-compaction"])
+def test_rebuild_runner_waits_visibly_and_proceeds_on_release(tmp_path, monkeypatch, compaction):
     import os
     from concurrent.futures import ThreadPoolExecutor
+    from contextlib import contextmanager
     from threading import Event
 
-    from voyager import keep_awake, rebuild
+    from voyager import keep_awake, rebuild, storage_compact
 
     make_run(tmp_path)
     monkeypatch.setattr(wb, "inv_dir", lambda _: tmp_path)
@@ -503,31 +517,47 @@ def test_rebuild_runner_reports_unknown_holder_and_proceeds_on_release(tmp_path,
     launch.return_value.wait.return_value = 0
     monkeypatch.setattr(jobrun.subprocess, "Popen", launch)
 
-    jid = wb.start_rebuild(tmp_path.name)
-    jd = tmp_path / "jobs" / jid
-    wb._modify_job(jd, lambda job: job.update(runner=os.getpid()))
-    runner = jobrun.Job(jd)
     waiting = Event()
-    say = runner.say
+    reason = ("Waiting for storage compaction" if compaction else
+              "Waiting for result access: held by another process (unknown)")
 
-    def observed(msg):
-        say(msg)
-        if msg == "Waiting for investigation result access.":
-            waiting.set()
+    @contextmanager
+    def hold():
+        if compaction:
+            with storage_compact._InvCompactLock(storage_compact._lock_path_for(tmp_path)) as lock:
+                assert lock.acquire()
+                yield
+        else:
+            with jobrun.locked(rebuild._result_lock(tmp_path)):
+                yield
 
-    monkeypatch.setattr(runner, "say", observed)
-    with closing(runner.log), ThreadPoolExecutor(1) as pool:
-        with jobrun.locked(rebuild._result_lock(tmp_path)):
-            task = pool.submit(runner.run)
+    with ThreadPoolExecutor(1) as pool, hold():
+        jid = wb.start_rebuild(tmp_path.name)
+        jd = tmp_path / "jobs" / jid
+        wb._modify_job(jd, lambda job: job.update(runner=os.getpid()))
+        runner = jobrun.Job(jd)
+        say = runner.say
+
+        def observed(msg):
+            say(msg)
+            if msg == ("Waiting for storage compaction." if compaction else "Waiting for investigation result access."):
+                waiting.set()
+
+        monkeypatch.setattr(runner, "say", observed)
+        task = pool.submit(runner.run)
+        try:
             assert waiting.wait(5)
             status = wb.job_status(tmp_path, jid)
             assert status["status"] == "waiting"
-            assert status["waiting_reason"] == "Waiting for result access: held by another process (unknown)"
+            assert status["waiting_reason"] == reason
+            assert not (tmp_path / rebuild.MARK).exists()
             launch.assert_not_called()
-        assert task.result(timeout=5) == 0
-        launch.assert_called_once()
-        assert wb.job_status(tmp_path, jid)["status"] == "done"
-        assert jobrun.read(tmp_path / rebuild.MARK)["job"] == jid
+        finally:
+            task.add_done_callback(lambda _: runner.log.close())
+    assert task.result(timeout=5) == 0
+    launch.assert_called_once()
+    assert wb.job_status(tmp_path, jid)["status"] == "done"
+    assert jobrun.read(tmp_path / rebuild.MARK)["job"] == jid
 
 
 def test_stop_while_rebuild_drains_does_not_snapshot(tmp_path, monkeypatch):

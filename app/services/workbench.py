@@ -1188,13 +1188,8 @@ def start_job(slug, jid):
         if st["kind"] == "rebuild":
             if st["status"] in ("running", "waiting", "queued"):
                 raise RuntimeError("rebuild is already running")
-            if (not (d / rebuild.MARK).exists() and rebuild.requested_job(d) != jid
-                    and not (jd / "rebuild-result.json").exists()):
-                raise RuntimeError("This rebuild has no pending work; start a new rebuild instead")
             if not (d / rebuild.MARK).exists() and not (jd / "rebuild-result.json").exists():
-                reason = _busy_reason(d, except_job=jid)
-                if reason:
-                    raise RuntimeError(f"Rebuild unavailable while {reason}.")
+                raise RuntimeError("No saved rebuild plan. Use Rebuild and confirm removal of local results.")
             return _queue_rebuild(d, jid)
         if st["status"] in ("running", "waiting") or (st["kind"] == "compact" and st["status"] == "queued"):
             raise RuntimeError("job is already running")
@@ -1220,6 +1215,7 @@ def _queue_job(d, jd, jid):
             job["step"] = 0
         job.update(status="queued", error=None, queued_at=_now(), runner_required=True)
         job.pop("waiting_for_results", None)
+        job.pop("waiting_for_compaction", None)
         job.pop("runner", None)          # the previous run's runner: _spawn records the new one
     _modify_job(jd, queue)
     _spawn(jd)
@@ -1549,8 +1545,10 @@ def job_status(d, jid, tail=40):
     out = {k: job.get(k) for k in ("id", "kind", "title", "created", "started", "ended", "status", "rc", "error", "meta")}
     out["step"] = job.get("step", 0)
     out["steps"] = [s["name"] for s in steps]
-    if out["kind"] == "rebuild" and (out["status"] == "queued" or
-                                     (out["status"] == "waiting" and job.get("waiting_for_results"))):
+    if out["kind"] == "rebuild" and out["status"] == "waiting" and job.get("waiting_for_compaction"):
+        out["waiting_reason"] = "Waiting for storage compaction"
+    elif out["kind"] == "rebuild" and (out["status"] == "queued" or
+                                       (out["status"] == "waiting" and job.get("waiting_for_results"))):
         holder = rebuild.local_result_holder(d)
         if holder:
             out["waiting_reason"] = f"Waiting for {holder}"
@@ -2605,18 +2603,28 @@ def is_app_idle():
     return True
 
 
-def _busy_reason(d, *, except_job=None):
-    """What is writing investigation d now, so that storage actions on it must wait, in words for the page; "" when
-    nothing is. Work on other investigations (their jobs or compaction, the profiler) is not a conflict."""
-    from voyager import storage_compact
+def _active_jobs(d, except_job=None):
     jd = Path(d) / "jobs"
     if jd.is_dir():
         for j in sorted(jd.iterdir()):
             if j.name != except_job and j.is_dir():
                 st = job_status(d, j.name, tail=0)
                 if st["status"] in ("running", "waiting", "queued"):
-                    return f"the job \u201c{st.get('title') or j.name}\u201d is {st['status']} on this investigation"
-    if storage_compact.is_compaction_locked(Path(d)):
+                    st["id"] = st.get("id") or j.name
+                    yield st
+
+
+def _job_busy_reason(st):
+    return f"the job \u201c{st.get('title') or st['id']}\u201d is {st['status']} on this investigation"
+
+
+def _busy_reason(d, *, except_job=None, defer_compaction=False):
+    """What is writing investigation d now; rebuilds can queue behind compaction."""
+    from voyager import storage_compact
+    for st in _active_jobs(d, except_job):
+        if not defer_compaction or st["kind"] != "compact":
+            return _job_busy_reason(st)
+    if not defer_compaction and storage_compact.is_compaction_locked(Path(d)):
         return "storage compaction is running on this investigation"
     return ""
 
@@ -2928,11 +2936,14 @@ def start_rebuild(slug):
             owner = rebuild.requested_job(d)
         if owner and job_status(d, owner, tail=0)["status"] in ("running", "waiting", "queued"):
             return owner
-        if owner:
+        if owner and path.exists():
             return start_job(slug, owner)
-        reason = _busy_reason(d)
+        # Before the snapshot, requeue only from the confirmed Rebuild action. Results may have changed since Stop.
+        reason = _busy_reason(d, except_job=owner, defer_compaction=True)
         if reason:
             raise RuntimeError(f"Rebuild unavailable while {reason}.")
+        if owner:
+            return _queue_rebuild(d, owner)
         jid = _new_job(d, "rebuild", "Rebuild investigation", _rebuild_job(d, None)["steps"], lock="entities")
         jobrun.write(d / rebuild.REQUEST, {"job": jid})
         return _queue_rebuild(d, jid)
@@ -2949,32 +2960,44 @@ def _queue_rebuild(d, jid):
         raise RuntimeError(message) from e
 
 
-def prepare_rebuild_job(d, jid, waiting):
+def prepare_rebuild_job(d, jid, waiting, waiting_for_compaction=None):
     """After the runner claims the job, drain readers and snapshot under the writer fence."""
     from voyager import jobrun, storage_compact
     path = d / rebuild.MARK
     if not path.exists() and (d / "jobs" / jid / "rebuild-result.json").is_file():
         return  # the previous worker committed its result before the runner recorded success
-    with rebuild.drain_results(d, waiting), rebuild.admission(d):
-        rebuild.require_available(d, jid)
-        if not jobrun.active(jobrun.optional(d / "jobs" / jid / "job.json"), jid):
-            raise RuntimeError("The rebuild request is no longer active")
-        if path.exists():
-            if rebuild.requested_job(d) == jid:
-                (d / rebuild.REQUEST).unlink(missing_ok=True)
-            return  # an interrupted replay must use its original inventory and cursor
-        if rebuild.requested_job(d) != jid:
-            raise RuntimeError("This job does not own the pending rebuild")
-        reason = _busy_reason(d, except_job=jid)
-        if reason:
-            raise RuntimeError(f"Rebuild unavailable while {reason}.")
-        lock = storage_compact._InvCompactLock(storage_compact._lock_path_for(d))
-        if not lock.acquire():
-            raise RuntimeError("Wait for active storage compaction to finish before rebuilding")
-        with lock:
-            plan = rebuild.prepare(d)
-            jobrun.write(path, {**plan, "job": jid})
-            (d / rebuild.REQUEST).unlink(missing_ok=True)
+    lock = storage_compact._InvCompactLock(storage_compact._lock_path_for(d))
+    with rebuild.drain_results(d, waiting):
+        while True:
+            with rebuild.admission(d):
+                rebuild.require_available(d, jid)
+                if not jobrun.active(jobrun.optional(d / "jobs" / jid / "job.json"), jid):
+                    raise RuntimeError("The rebuild request is no longer active")
+                saved = path.exists()
+                if not saved and rebuild.requested_job(d) != jid:
+                    raise RuntimeError("This job does not own the pending rebuild")
+                compacting = False
+                for st in _active_jobs(d, jid):
+                    if st["kind"] == "compact":
+                        compacting = True
+                    elif not saved:
+                        raise RuntimeError(f"Rebuild unavailable while {_job_busy_reason(st)}.")
+                try:
+                    acquired = not compacting and lock.acquire(probe=saved, strict=True)
+                except OSError as e:
+                    raise rebuild.ResultAccessError("Could not acquire storage compaction access.") from e
+                if acquired:
+                    with lock:
+                        if not saved:
+                            jobrun.write(path, {**rebuild.prepare(d), "job": jid})
+                        if rebuild.requested_job(d) == jid:
+                            (d / rebuild.REQUEST).unlink(missing_ok=True)
+                    return  # on resume, keep the original inventory and cursor
+            # The compactor can need admission to reach its next safe point; Stop needs it too.
+            if waiting_for_compaction is not None:
+                waiting_for_compaction()
+                waiting_for_compaction = None
+            time.sleep(0.1)
 
 
 def _rebuild_job(d, jid):

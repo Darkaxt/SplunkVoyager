@@ -56,10 +56,10 @@ _LOCK_AT = 1 << 30          # the locked byte lies past any content, so the hold
 # holding the lock of a deleted file while a newcomer locks a new one.
 
 
-def _try_lock(fd):
+def _try_lock(fd, *, offset=_LOCK_AT):
     if os.name == "nt":
         import msvcrt
-        os.lseek(fd, _LOCK_AT, os.SEEK_SET)
+        os.lseek(fd, offset, os.SEEK_SET)
         try:
             msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
         except OSError as e:
@@ -282,7 +282,7 @@ class Job:
             if job is None:
                 return 1
             common.check_version(job, "This job")
-        if job.get("kind") != "compact":
+        if job.get("kind") not in ("compact", "rebuild"):
             self._wait_for_compaction()         # still queued: the compactor sees this job and yields
         with rebuild.admission(inv):
             if queued() is None:
@@ -306,14 +306,18 @@ class Job:
                     self.update(status="waiting", waiting_for_results=True)
                     self.say("Waiting for investigation result access.")
 
+                def waiting_for_compaction():
+                    self.update(status="waiting", waiting_for_results=False, waiting_for_compaction=True)
+                    self.say("Waiting for storage compaction.")
+
                 try:
-                    prepare_rebuild_job(inv, self.dir.name, waiting)
+                    prepare_rebuild_job(inv, self.dir.name, waiting, waiting_for_compaction)
                 except (RuntimeError, ValueError, OSError) as e:
                     self.say(f"Rebuild preparation failed: {e}")
                     message = str(e) if isinstance(e, rebuild.ResultAccessError) else "Rebuild preparation failed; see job log."
                     self.update(status="failed", rc=1, ended=now(), pid=None, error=message)
                     return 1
-                self.update(status="running", waiting_for_results=False)
+                self.update(status="running", waiting_for_results=False, waiting_for_compaction=False)
             env = dict(os.environ, PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8")
             env["PYTHONPATH"] = os.pathsep.join(p for p in (str(HERE), env.get("PYTHONPATH")) if p)   # python -m voyager.x
             for i in range(d.get("step", 0), len(d["steps"])):

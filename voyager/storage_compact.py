@@ -81,7 +81,7 @@ class _InvCompactLock:
         self._acquired = False
         self._reentrant = False
 
-    def acquire(self, *, probe=False) -> bool:
+    def acquire(self, *, probe=False, strict=False) -> bool:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._key = str(self.path.resolve())
         tid = threading.get_ident()
@@ -100,20 +100,15 @@ class _InvCompactLock:
         fd = None
         try:
             fd = os.open(str(self.path), os.O_CREAT | os.O_RDWR, 0o600)
-            os.lseek(fd, 0, os.SEEK_SET)
-            if os.name == "nt":
-                import msvcrt
-                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if not jobrun._try_lock(fd, offset=0):
+                raise jobrun.LockBusy("compaction lock is held")
             self._fd = fd
             self._acquired = True
             if not probe and (self.path.parent / ".rebuild.json").exists():
                 self.release()
                 return False
             return True
-        except OSError:
+        except OSError as e:
             if fd is not None:
                 try:
                     os.close(fd)
@@ -123,6 +118,8 @@ class _InvCompactLock:
                 if _INV_HELD_BY_THREAD.get(self._key) == tid:
                     _INV_HELD_BY_THREAD.pop(self._key, None)
                     _INV_HELD_DEPTH.pop(self._key, None)
+            if strict and not isinstance(e, jobrun.LockBusy):
+                raise
             return False
 
     def release(self):
