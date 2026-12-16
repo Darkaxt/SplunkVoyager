@@ -4122,16 +4122,37 @@
           ...c.contradictions.map((t) => el("span", { class: "dk-wit noproof", text: t + " · no witness kept" })))
           : null,
         // E(g): what would settle it, most decisive first; nothing is pulled from here
-        (c.gaps || []).length ? el("div", { class: "dk-claim-side" },
-          el("span", { class: "dk-ans-lbl", text: "Would settle it:" }),
-          ...c.gaps.map((id) => gm.get(id)).filter((g) => g).map((g) => el("span", {
-            class: "dk-wit noproof dk-gap gs-" + g.state.replaceAll(" ", "-").replaceAll("'", ""),
-            title: g.cost,
-            text: g.id + " · " + g.need + (g.source ? " · " + g.source : "") +
-              (g.window && g.window[0] != null ? " · from " + utc(g.window[0], true) : "") + " · " + g.state,
-          })))
-          : null));
+        gapSide((c.gaps || []).map((id) => gm.get(id)).filter((g) => g))));
     }
+  }
+
+  // one chip per state, in rank order; its gaps (source, window, cost) are listed only when it is opened
+  function gapSide(gs) {
+    if (!gs.length) return null;
+    const groups = new Map();
+    for (const g of gs) {
+      if (!groups.has(g.state)) groups.set(g.state, []);
+      groups.get(g.state).push(g);
+    }
+    const line = (g) => el("div", { class: "dk-gap-line", title: g.cost,
+      text: g.id + " · " + g.need + (g.source ? " · " + g.source : "") + " · " +
+        (g.window && g.window[0] != null ? utcSpan(g.window[0], g.window[1], false).replace("\n", " ") : "—") +
+        " · " + g.cost });
+    const side = el("div", { class: "dk-claim-side" }, el("span", { class: "dk-ans-lbl", text: "Would settle it:" }));
+    for (const [state, list] of groups) {
+      const box = el("div", { class: "dk-gap-list", hidden: true });
+      const chip = el("button", {
+        type: "button", class: "dk-wit noproof dk-gap gs-" + state.replaceAll(" ", "-"),
+        text: state + " · " + list.length,
+        onclick: () => {
+          if (!box.childElementCount) list.forEach((g) => box.appendChild(line(g)));
+          box.hidden = !box.hidden;
+        },
+      });
+      side.appendChild(chip);
+      side.appendChild(box);
+    }
+    return side;
   }
 
   function focusWitness(wid) {

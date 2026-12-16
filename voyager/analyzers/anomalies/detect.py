@@ -415,6 +415,20 @@ def _label(idx, st):
     return f"{idx} · {st}"
 
 
+def _ranges(sd):
+    """[[t0, t1]] (epoch seconds) a key entity was searched over: its search's absolute bounds and its backfills';
+    none when a search recorded no absolute bounds (what it covered is then not known)."""
+    s = sd.get("search") if isinstance(sd.get("search"), dict) else {}
+    out = [[s["earliest"], s["latest"]]] if s.get("earliest") is not None and s.get("latest") is not None else []
+    for eg in sd.get("extra_groups") or ():
+        if isinstance(eg, dict) and eg.get("earliest") is not None and eg.get("latest") is not None:
+            try:
+                out.append([int(eg["earliest"]), int(eg["latest"])])
+            except (TypeError, ValueError):
+                pass
+    return out
+
+
 def _tables(con):
     return {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
 
@@ -433,7 +447,7 @@ def analyse(ed):
     findings, hits, notes = [], [], []
 
     # ---------------------------------------------------------------- timeline, per key entity (spec R1)
-    per_seed = []                                    # (seed, its name, {(idx, st): {hour: n}})
+    per_seed = []                                    # (seed, its name, {(idx, st): {hour: n}}, read)
     read = {"timelines": 0, "unread_timelines": 0, "raw": 0, "unchecked_raw": 0}    # what the checks rest on
     for sd in case.get("seeds", []):
         if not sd.get("value"):
@@ -442,17 +456,23 @@ def analyse(ed):
             s1 = pg.seed_stage1(ed, sd)
             read["timelines"] += 1
         except Exception:                            # stage-1 counts that can't be read: no timeline for it
-            s1 = {}
+            s1 = None
             read["unread_timelines"] += 1
-        per_seed.append((sd, _name(ed, sd), {k: {h: n for h, n in d["bins"].items() if n} for k, d in s1.items()}))
+        per_seed.append((sd, _name(ed, sd), {k: {h: n for h, n in d["bins"].items() if n} for k, d in (s1 or {}).items()},
+                         s1 is not None))
     series = defaultdict(lambda: defaultdict(int))   # (idx, st) -> hour -> events, every value together (the lanes)
-    for _, _, srcs in per_seed:
+    for _, _, srcs, _ in per_seed:
         for k, bins in srcs.items():
             for h, n in bins.items():
                 series[k][h] += n
     hours = [h for s in series.values() for h in s]
     period = [min(hours), max(hours) + HOUR - 1] if hours else [None, None]
     pulls = _pulls(ed, case)
+    # E(g): what each search covered (entity, range, the hours each source held its events, the sources pulled)
+    searched = [{"value": sd["value"], "ranges": _ranges(sd),
+                 "hours": {_label(*k): sorted(bins) for k, bins in srcs.items() if bins},
+                 "pulled": sorted({_label(*src) for _, _, src in pulls.get(sd["value"], ())})}
+                for sd, _, srcs, ok in per_seed if ok]         # an unread search tells nothing
     # an investigation of less than two days: a source first seen an hour after the others is already a change
     new_lead = NEW_LEAD if period[0] is None or period[1] - period[0] >= 2 * NEW_LEAD else HOUR
     db = ed / "mapper.db"
@@ -461,7 +481,7 @@ def analyse(ed):
     try:
         have = _tables(con) if con is not None else set()
         keys = {v.lower() for v in values}
-        for sd, name, srcs in per_seed:
+        for sd, name, srcs, _ in per_seed:
             mine = [h for s in srcs.values() for h in s]
             if not mine:
                 continue
@@ -703,6 +723,7 @@ def analyse(ed):
             "series": {_label(*k): sorted(v.items()) for k, v in sorted(series.items())},
             # spec R7: the sources holding pulled events, and the key entities as the report names them
             "pulled": sorted({_label(*src) for v in pulls.values() for _, _, src in v}),
+            "searched": searched,
             "keys": [_name(ed, sd) for sd in case.get("seeds", [])]}
 
 

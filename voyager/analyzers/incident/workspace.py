@@ -2066,7 +2066,9 @@ _HOST_AT_RISK_RULES = frozenset({
     "win.rc4", "win.kerb.asrep", "win.kerb.delegation", "win.kerb.ntlmv1", "leak.kerb_hash",
 })
 _ACTIVE_ATTACK_RULES = _HOST_COMPROMISE_RULES | _HOST_AT_RISK_RULES
-_AUTH_SRC_HINT = re.compile(r"(?i)(?:win|dc|ad|ldap|idp|okta|entra|azuread|sso|cloud_audit|ocsf|auth|pam|ssh|kerberos|radius|vpn)")
+# a word of the source name (not inside another word: "ad" is no part of "download")
+_AUTH_SRC_HINT = re.compile(r"(?i)(?<![a-z0-9])(?:win|ldap|idp|okta|entra|azuread|sso|cloud_audit|ocsf|auth|pam|ssh"
+                            r"|kerberos|radius|vpn|(?:dc|ad)(?![a-z0-9]))")
 _AUTO_PARENT_HINT = re.compile(r"(?i)(?:deploy|ansible|jenkins|gitlab|github|runner|puppet|chef|cron|systemd|terraform|packer|backup)")
 
 
@@ -4272,15 +4274,14 @@ def snapshot(res, model, title=None, ed=None, log=None, ev_out=None):
               if o.get("obs_id")}
     logon_srcs = {str(o.get("source") or "") for o in ev_obs.values()
                   if str(o.get("kind") or "") in temporal._LOGON_KINDS}
-    not_pulled = set(inc._unpulled(res, model))
-    gap_sources = {}
-    for s_name in sorted(inc._sources_read(res, model)):
-        pts = (res.get("series") or {}).get(s_name) or ()
-        gap_sources[s_name] = {
-            "pulled": s_name not in not_pulled, "auth": s_name in logon_srcs or bool(_AUTH_SRC_HINT.search(s_name)),
-            "t0": min((float(p[0]) for p in pts), default=None), "t1": max((float(p[0]) for p in pts), default=None),
-            "events": sum(int(p[1]) for p in pts)}
+    # a logon's source may be named by its sourcetype alone: it is the read source of that sourcetype
+    read_srcs = inc._sources_read(res, model) | set(res.get("pulled") or ())
+    logon_srcs = {m for s in logon_srcs if s
+                  for m in ([s] if s in read_srcs else [r for r in read_srcs if r.split(" · ", 1)[-1] == s] or [s])}
+    gap_sources = {s_name: {"auth": s_name in logon_srcs or bool(_AUTH_SRC_HINT.search(s_name))}
+                   for s_name in sorted(read_srcs | logon_srcs)}
     gap_list = _gaps.build(cl["claims"], cl["witnesses"], ev_obs, sources=gap_sources,
+                           searched=res.get("searched") or (),
                            export_status=str((cov_map.get("splunk_export") or {}).get("status") or ""),
                            period=tuple((res.get("period") or [None, None])[:2]))
     out_snap = {

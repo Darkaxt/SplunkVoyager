@@ -915,4 +915,7 @@ body:has(#ws) .container, body:has(#ws) main { max-width: none !important; margi
 .dk-wit:hover { border-color: var(--ws-border-hi); }
 .dk-wit.on { border-color: #f59e0b; box-shadow: 0 0 0 1px rgba(245, 158, 11, .45); }
 .dk-wit.noproof { border-style: dashed; color: var(--ws-muted); }
+.dk-gap-list { flex-basis: 100%; display: flex; flex-direction: column; gap: 2px; }
+.dk-gap-list[hidden] { display: none; }
+.dk-gap-line { font: 11px ui-monospace, monospace; color: var(--ws-muted); }
 .b-claim { background: rgba(148, 163, 184, .18); }
