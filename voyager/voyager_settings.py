@@ -26,6 +26,7 @@ DEFAULTS = {
     "voyager_url": "http://localhost:8080",
     "max_jobs": 2,              # Splunk searches per module running at once
     "keep_awake": True,         # keep host awake and display on (Windows SetThreadExecutionState) while jobs run
+    "dim_idle_minutes": 5,      # dim the laptop screen after this many idle minutes while the app runs (0 = off)
     "auto_compact": True,       # idle storage compaction of stored investigations (owner's choice; Settings)
     "auto_update": "apply",     # apply: install new versions from GitHub and restart | check: only show them | off
     "update_interval": 30,      # minutes between checks
@@ -70,6 +71,10 @@ ENV = {
     "VOYAGER_ANALYSIS_WORKERS": (None, "parallel analysis workers (default half the cores, at most 6)"),
     "VOYAGER_REPORT_UNITS": (None, "work units per HTML report slice of a network analysis"),
     "VOYAGER_STAGE_FILE": (None, "set by the job runner for each step: the file the step writes its current stage to"),
+    "VOYAGER_PDF_BROWSER": (None, "the browser the PDF report is printed with (default: Edge, Chrome or Brave found)"),
+    "PROGRAMFILES": (r"C:\Program Files", "Windows: where the PDF printer looks for a browser"),
+    "PROGRAMFILES(X86)": (r"C:\Program Files (x86)", "Windows: where the PDF printer looks for a browser"),
+    "LOCALAPPDATA": (None, "Windows: where the PDF printer looks for a per-user browser"),
 }
 
 
@@ -167,6 +172,8 @@ def save(values):
         s["keep_awake"] = bool(values["keep_awake"])
     if "auto_compact" in values:
         s["auto_compact"] = bool(values["auto_compact"])
+    if "dim_idle_minutes" in values:
+        s["dim_idle_minutes"] = max(0, min(240, int(values["dim_idle_minutes"] or 0)))
     if "auto_update" in values:
         if values["auto_update"] not in ("apply", "check", "off"):
             raise ValueError("auto_update must be apply, check or off")

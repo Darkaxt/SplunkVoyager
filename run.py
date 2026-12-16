@@ -311,6 +311,18 @@ def start_application(open_browser=True):
         )
         mon.run(awake_stop)
     threading.Thread(target=keep_awake_loop, daemon=True, name="keep-awake").start()
+
+    def screen_dim_loop():
+        """Dim the screen while the user is idle, for as long as the app runs (jobs or not)."""
+        from voyager import screen_dim
+        dimmer = screen_dim.ScreenDimmer(
+            minutes=lambda: voyager_settings.load().get("dim_idle_minutes", 5),
+            state_path=voyager_settings.SETTINGS_PATH.parent / "screen_dim.json",
+            log=logger.info,
+        )
+        dimmer.run(awake_stop, restarting=RESTART.is_set)
+    dim_thread = threading.Thread(target=screen_dim_loop, daemon=True, name="screen-dim")
+    dim_thread.start()
     if open_browser:
         threading.Thread(target=open_browser_when_ready, daemon=True).start()
     threading.Thread(target=confirm_when_ready, daemon=True).start()
@@ -458,6 +470,7 @@ def start_application(open_browser=True):
         _console_wait_loop()
     finally:
         awake_stop.set()
+        dim_thread.join(3)      # the screen's own level back before the process ends
         # --- FIX for Shutdown: Remove the join for daemon thread ---
         if tui_running:
              logger.info("Terminal UI exited.")

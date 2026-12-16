@@ -297,7 +297,7 @@ def _clean_value(raw, next_ch=""):
 def _account_near(text):
     """The account a record's user field names, unless that field holds no readable account (a hash, code call, or noise)."""
     for m in _USER_FIELD.finditer(text):
-        if text[m.end(1):m.end(1) + 1] in ("(", "["):    # e.g. user=os.getenv(...) or os.environ[...] is code
+        if text[m.end(1):m.end(1) + 1] in ("(", "["):    # e.g. user=getenv(...) or environ[...] is code
             continue
         v = m.group(1)
         if verdict(v, for_account=True)[0] != CLEAR:
@@ -322,7 +322,7 @@ def collect(text):
     def add(a, b, value, account, field, clean=True):
         if clean:
             nxt = text[b:b + 1] if b < len(text) else ""
-            if nxt in ("(", "["):                        # e.g. password=get_secret(...) or os.environ[...] is code
+            if nxt in ("(", "["):                        # e.g. password=get_secret(...) or environ[...] is code
                 return
             value = _clean_value(value, nxt)
         account = _clean_account(account) if account else ""

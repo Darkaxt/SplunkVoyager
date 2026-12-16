@@ -306,6 +306,10 @@ Settings page are the usual way.
 | `VOYAGER_ANALYSIS_WORKERS` |  | parallel analysis workers (default half the cores, at most 6) |
 | `VOYAGER_REPORT_UNITS` |  | work units per HTML report slice of a network analysis |
 | `VOYAGER_STAGE_FILE` |  | set by the job runner for each step: the file the step writes its current stage to |
+| `VOYAGER_PDF_BROWSER` |  | the browser the PDF report is printed with (default: Edge, Chrome or Brave found) |
+| `PROGRAMFILES` | `C:\Program Files` | Windows: where the PDF printer looks for a browser |
+| `PROGRAMFILES(X86)` | `C:\Program Files (x86)` | Windows: where the PDF printer looks for a browser |
+| `LOCALAPPDATA` |  | Windows: where the PDF printer looks for a per-user browser |
 
 ## Where things are
 

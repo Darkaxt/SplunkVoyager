@@ -34,14 +34,15 @@ def _browser_candidates() -> list[str]:
             seen.add(p)
             out.append(p)
 
-    env_browser = os.environ.get("VOYAGER_PDF_BROWSER", "").strip()
+    from voyager.voyager_settings import env
+    env_browser = (env("VOYAGER_PDF_BROWSER") or "").strip()
     if env_browser:
         add(env_browser)
 
     if os.name == "nt":
-        pf86 = os.environ.get("PROGRAMFILES(X86)", r"C:\Program Files (x86)")
-        pf = os.environ.get("PROGRAMFILES", r"C:\Program Files")
-        lad = os.environ.get("LOCALAPPDATA", "")
+        pf86 = env("PROGRAMFILES(X86)")
+        pf = env("PROGRAMFILES")
+        lad = env("LOCALAPPDATA") or ""
         for p in (
             os.path.join(pf86, "Microsoft", "Edge", "Application", "msedge.exe"),
             os.path.join(pf, "Microsoft", "Edge", "Application", "msedge.exe"),

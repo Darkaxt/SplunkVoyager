@@ -24,6 +24,10 @@
       <label style="display:flex;gap:8px;align-items:center;margin-top:8px"><input type="checkbox" id="s-awake" {{ 'checked' if settings.keep_awake }}>
         Keep laptop awake &amp; display on while any job is running</label>
       <div class="hint">Uses Windows power management (SetThreadExecutionState) to prevent sleep and idle display-off while pulls, analyses, reports, or profilers are running, releasing automatically when idle. Note: corporate Group Policy inactivity locks, if enforced, still apply.</div>
+      <div class="row" style="margin-top:8px">
+        <div><label class="f">Dim the screen after this many idle minutes (0 = never)</label><input type="number" id="s-dim" min="0" max="240" value="{{ settings.dim_idle_minutes }}"></div>
+      </div>
+      <div class="hint">While the app is open, with or without jobs: when Windows sees no keyboard or mouse input for this long, the laptop screen goes to its lowest brightness, and your level comes back on the next input (a level you change meanwhile is kept). Screens whose brightness Windows can't set (most external monitors) are left alone.</div>
       <label style="display:flex;gap:8px;align-items:center;margin-top:8px"><input type="checkbox" id="s-compact" {{ 'checked' if settings.auto_compact }}>
         Compact stored investigations while the app is idle</label>
       <div class="hint">Drops duplicate examples and unneeded raw text from investigations, keeping every event and the report unchanged. Needs free space for a safety copy (about twice the investigation's database); it waits and does nothing otherwise. Takes effect within 15 minutes.</div>
