@@ -283,34 +283,34 @@ class Secrets(Analyzer):
         i = bisect_left(rows, (t,)) - 1 if rows else -1
         return rows[i] if i >= 0 else None
 
-    @staticmethod
-    def _signed_in(rows, t):
-        """The sign-in strictly before t: the successful logins at the latest such instant, found by bisection, as
-        ((method, client), their operations); None when there is none or they disagree on the method (which one it was
-        is not known). A client is told only when they agree on it."""
-        i = bisect_left(rows, (t,)) - 1 if rows else -1
-        if i < 0:
-            return None
-        same = rows[bisect_left(rows, (rows[i][0],)):i + 1]
-        if len({x[1] for x in same}) > 1:
-            return None
-        clients = {x[2] for x in same}
-        return (same[0][1], clients.pop() if len(clients) == 1 else ""), [x[3] for x in same]
-
     def _store_findings(self, rows):
         ops = self._operations(rows)
-        # the successful sign-ins by session (the token's masked accessor) at their success time, and the leases
-        # taken, each in time order, so an operation finds the latest one strictly before it by bisection
-        logins, leases = defaultdict(list), defaultdict(list)
+        # support groups: the records a link rests on, each group built once (a lease operation's records; the
+        # sign-ins of one session at one instant), referenced by id and expanded once per finding
+        support = []
+        # the successful sign-ins by session (the token's masked accessor), one summary per instant: (time, the method
+        # (None when they disagree: which one is not known), the client ("" unless they agree), its support group), in
+        # time order; and the leases taken, in time order; an operation finds the latest strictly before it by bisection
+        ties, leases = defaultdict(lambda: defaultdict(list)), defaultdict(list)
         for i, p in enumerate(ops):
             b = p["b"]
             if p["ok"] is None:
                 continue
             if b["step"] == "login" and p["session"] and b["method"]:
-                logins[(b["idx"], b["st"], p["session"])].append((p["ok"], b["method"], b["client"] or "", i))
+                ties[(b["idx"], b["st"], p["session"])][p["ok"]].append(p)
             elif p["lease"] and b["op"] == "lease":
-                leases[p["lease"]].append((p["ok"], i))
-        for v in (*logins.values(), *leases.values()):
+                support.append(p["recs"])
+                leases[p["lease"]].append((p["ok"], i, len(support) - 1))
+        logins = {}
+        for key, by_t in ties.items():
+            logins[key] = []
+            for t in sorted(by_t):
+                same = by_t[t]
+                methods, clients = {q["b"]["method"] for q in same}, {q["b"]["client"] or "" for q in same}
+                support.append([o for q in same for o in q["recs"]])
+                logins[key].append((t, methods.pop() if len(methods) == 1 else None,
+                                    clients.pop() if len(clients) == 1 else "", len(support) - 1))
+        for v in leases.values():
             v.sort()
         for p in ops:
             b = p["b"]
@@ -321,14 +321,14 @@ class Secrets(Analyzer):
                 src = self._earlier(leases.get(p["lease"]), p["t"]) if p["lease"] else None
                 if src is not None:
                     taken = ops[src[1]]
-                    p.update(object=taken["object"], mount=taken["mount"], support=list(taken["recs"]))
+                    p.update(object=taken["object"], mount=taken["mount"], support=[src[2]])
                 else:
                     p.update(object=("lease", p["lease"]) if p["lease"] else ("unknown", b["rec"], p["first"]["occ"]),
                              mount=None)
-            got = self._signed_in(logins.get((b["idx"], b["st"], p["session"])), p["t"]) if p["session"] else None
-            p["signed_in"] = got[0] if got else None
-            if got:
-                p["support"] = p["support"] + [o for k in got[1] for o in ops[k]["recs"]]
+            got = self._earlier(logins.get((b["idx"], b["st"], p["session"])), p["t"]) if p["session"] else None
+            p["signed_in"] = got[1:3] if got and got[1] else None
+            if p["signed_in"]:
+                p["support"] = p["support"] + [got[3]]
         groups = defaultdict(list)
         for p in ops:
             b = p["b"]
@@ -341,7 +341,7 @@ class Secrets(Analyzer):
             episode = []
             for p in ps + [None]:
                 if episode and (p is None or p["t"] - episode[-1]["t"] > EPISODE_GAP):
-                    out.append(self._store_finding(idx, st, cls, episode))
+                    out.append(self._store_finding(idx, st, cls, episode, support))
                     episode = []
                 if p is not None:
                     episode.append(p)
@@ -358,7 +358,7 @@ class Secrets(Analyzer):
         mounts = _and(sorted(set(known.values())))
         return f" under {mounts}" if len(known) == len(objects) else f", {len(known):,} under {mounts}"
 
-    def _store_finding(self, idx, st, cls, ps):
+    def _store_finding(self, idx, st, cls, ps, support):
         actor = ps[0]["b"]["actor"]
         done = [p for p in ps if p["outcome"] == "success"]
         pending = [p for p in ps if p["outcome"] is None]
@@ -404,7 +404,8 @@ class Secrets(Analyzer):
                 "count": len(ps), "accounts": [actor], "addresses": clients, "criterion": why,
                 "detail": "; ".join(parts), "idx": idx, "st": st,
                 "proof": _proof("secrets-store audit records",
-                                [o for p in ps for o in p["recs"]] + [o for p in ps for o in p["support"]])}
+                                [o for p in ps for o in p["recs"]]
+                                + [o for g in dict.fromkeys(g for p in ps for g in p["support"]) for o in support[g]])}
 
     # -- privileges ------------------------------------------------------------------------------------------------
 

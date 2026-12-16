@@ -474,5 +474,32 @@ class AuditRound2Test(_Case):
                                      [("alice@example.net read 1 secret under example/", T0 + want)])
 
 
+class AuditRound3Test(_Case):
+    """The audit of 9dcb4c9 (#76): a tie of sign-ins is summarized once, its proof grows with the records."""
+
+    def test_76_the_proof_of_reads_after_tied_sign_ins_grows_linearly(self):
+        from unittest import mock
+
+        from voyager.analyzers import secrets
+        for form in FORMS:
+            for n in (64, 256):
+                with self.subTest(form=form, n=n):
+                    rows = [store(1, "response", "update", "auth/member/login", rid=f"r-login-{i}", mount_type="oidc",
+                                  accessor="fixture-accessor-04") for i in range(n)]
+                    rows += [store(5, "response", "read", f"example/entry-{i}", rid=f"r-read-{i}",
+                                   accessor="fixture-accessor-04") for i in range(n)]
+                    sizes = []
+
+                    def counted(what, recs, real=secrets._proof):
+                        recs = list(recs)
+                        sizes.append(len(recs))
+                        return real(what, recs)
+                    with mock.patch.object(secrets, "_proof", counted):
+                        got = self.findings(rows, form)
+                    self.assertEqual([f["detail"] for f in got], [f"read {n:,}; from 192.0.2.11; signed in with oidc from 192.0.2.11"])
+                    self.assertEqual(sum(sizes), 2 * n)       # each read once, the tie's sign-ins once
+                    self.assertEqual(sum(g["count"] for g in got[0]["proof"]), 2 * n)
+
+
 if __name__ == "__main__":
     unittest.main()
