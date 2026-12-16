@@ -311,6 +311,32 @@ def test_replay_refuses_unowned_manifest_temp_after_discard(tmp_path, monkeypatc
     assert path.read_text(encoding="utf-8") == "keep"
 
 
+def test_adjacent_partial_hour_slices_have_exact_raw_export_plans(tmp_path, monkeypatch):
+    from argparse import Namespace
+
+    from tests.test_extend_range import T_DEC01, _FakeSplunk, _seed_args
+    from voyager import pivot_graph as pg, splunk_export
+
+    lo = T_DEC01
+    value = "192.0.2.27"
+    fake = _FakeSplunk([{"t": lo + s, "index": "activity", "sourcetype": "example",
+                         "raw": value, "vals": [value]} for s in (150, 750)])
+    plans = []
+
+    def plan(args, query, out, earliest, latest, chunk, fmt, masks=None, windows=None, sink=None):
+        if out.name != "stage1":
+            plan_args = Namespace(query=query, earliest=earliest, latest=latest, chunk=chunk, windows=windows,
+                                  format=fmt, app="example", search_level="fast")
+            man = splunk_export.plan(plan_args, None)
+            plans.extend((w["earliest"], w["latest"]) for w in man["windows"])
+        return fake(args, query, out, earliest, latest, chunk, fmt, masks, windows, sink)
+
+    monkeypatch.setattr(pg, "run_export", plan)
+    for i, (start_at, end_at) in enumerate(((lo, lo + 600), (lo + 600, lo + 1200))):
+        pg.cmd_seeds(_seed_args(tmp_path / f"slice-{i}", [value], start_at, end_at, max_events=10))
+    assert plans == [(lo, lo + 600), (lo + 600, lo + 1200)]
+
+
 def test_stopped_runner_cannot_start_after_rebuild_admission(tmp_path, monkeypatch):
     import os
 

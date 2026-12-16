@@ -1389,7 +1389,14 @@ def run_group(args, gid):
             for b, c in per[i][(idx, st)]["bins"].items():
                 bins[b] += c
         rngs, sizes = pack_windows(bins, o["min_window_events"], o["max_window_events"], o["gap_hours"])
-        print(f"         {len(rngs)} window(s) for about {sum(sizes):,} events "
+        # Stage 1 bins are whole hours, but the original search can begin or end inside an hour.
+        start, end = int(o["earliest"]), int(o["latest"])
+        clipped = [(max(a, start), min(b, end), n) for (a, b), n in zip(rngs, sizes)
+                   if max(a, start) < min(b, end)]
+        if not clipped:
+            continue  # passing an empty explicit list would make the exporter plan the full interval
+        rngs = [(a, b) for a, b, _ in clipped]
+        print(f"         {len(rngs)} window(s) for about {sum(n for _, _, n in clipped):,} events "
               f"({len(active_ranges(bins, o['gap_hours']))} burst(s) of activity)")
         marks_ = [f'if(searchmatch({eval_str(terms[i])}),"{i}",null())' for i in take]
         # mvappend() refuses a single argument: one value is tagged with its if() alone
