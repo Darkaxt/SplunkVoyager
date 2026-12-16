@@ -1,4 +1,5 @@
 """Synthetic Linux audit evidence and whole-record encoding parity."""
+import base64
 import json
 from pathlib import Path
 
@@ -142,3 +143,43 @@ def test_bounded_audit_groups_do_not_mix_sources_serials_or_malformed_records():
     final = list(stream.finish())
     assert [(group.key[0], group.key[-1]) for group in final] == [("stream-a", 82), ("stream-b", 81)]
     assert coalesce(final[-1])["process"] == {"pid": None, "ppid": None, "exe": None, "cwd": None}
+
+
+def audit_observation(records):
+    from voyager.families.unix_audit import AuditAssembler, coalesce
+
+    stream = AuditAssembler(timeout=60)
+    groups = [group for i, record in enumerate((*records, RECORDS["eoe"]))
+              for group in stream.add(record, source="example-stream", evidence=str(i), now=i)]
+    group, = groups
+    return coalesce(group)
+
+
+def test_conflicting_scalar_and_path_slots_are_incomplete():
+    syscall = RECORDS["syscall"]
+    prefix = RECORDS["exe-path"].split("item=")[0]
+
+    def path(slot, name):
+        return f'{prefix}item={slot} name="/{name}" nametype=CREATE'
+    for first, second in ((0, 1001), (1001, 0)):
+        event = audit_observation((syscall.replace("euid=0", f"euid={first} euid={second}"),
+                                   path(0, "first"), path(0, "second"), path(1, "outside")))
+        assert event["actor"]["euid"] is None
+        assert event["paths"] == ()
+        assert event["incomplete"]
+    event = audit_observation((syscall.replace("items=1", "items=2").replace("euid=0", "euid=0 euid=0"),
+                               path(1, "second"), path(0, "first"), path(0, "first")))
+    assert event["actor"]["euid"] == 0
+    assert event["paths"] == (("/first", "CREATE"), ("/second", "CREATE"))
+    assert not event["incomplete"]
+
+
+def test_group_budget_applies_after_wire_decoding_and_reports_loss():
+    prefix = RECORDS["cwd"].split("cwd=")[0]
+    cwd = prefix + 'cwd="/' + "x" * 25_000 + '"'
+    encoded = "base64:" + base64.b64encode(cwd.encode()).decode()
+    plain = audit_observation((RECORDS["syscall"], cwd))
+    wrapped = audit_observation((RECORDS["syscall"], encoded))
+    assert wrapped == plain and plain["process"]["cwd"] == "/" + "x" * 25_000
+    oversized = audit_observation((RECORDS["syscall"], cwd.replace("x" * 25_000, "x" * 33_000)))
+    assert oversized["process"]["cwd"] is None and oversized["truncated"]

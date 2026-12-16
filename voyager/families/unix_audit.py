@@ -7,6 +7,7 @@ from collections import OrderedDict
 from dataclasses import dataclass, field
 from ipaddress import ip_address
 
+from voyager.analyzers.anomalies.encoded import MAX_TEXT
 from voyager.families.base import decoded_records
 from voyager.families.envelope import envelope
 from voyager.families.unix import _KV
@@ -66,11 +67,12 @@ class AuditAssembler:
     def add(self, raw, *, source, evidence, now):
         """Consume one physical record; return completed or explicitly incomplete groups."""
         ready = self.expire(now=now)
-        if not source or len(raw) > _MAX_GROUP_CHARS:
+        if not source:
             return ready
-        payload, _ = envelope(raw)
+        wire_oversize = len(raw) > MAX_TEXT
+        payload, _ = envelope(raw[:MAX_TEXT] if wire_oversize else raw)
         match = _HEADER.match(payload)
-        if match is None:
+        if match is None and not wire_oversize:
             for view in decoded_records(raw):
                 payload, _ = envelope(view)
                 match = _HEADER.match(payload)
@@ -83,7 +85,7 @@ class AuditAssembler:
         if kind not in _TYPES or seq > 0xFFFFFFFF:
             return ready
         key = (source, host, when, seq)
-        if kind == "EOE":
+        if kind == "EOE" and not wire_oversize and len(payload) - match.end() <= _MAX_GROUP_CHARS:
             if key in self._pending:
                 ready.append(self._close(key, "eoe"))
             return ready
@@ -92,6 +94,9 @@ class AuditAssembler:
                 ready.append(self._close(next(iter(self._pending)), "capacity"))
             self._pending[key] = AuditGroup(key, now + self.timeout)
         group = self._pending[key]
+        if wire_oversize or len(payload) - match.end() > _MAX_GROUP_CHARS:
+            group.truncated = True
+            return ready
         content = payload[match.end():]
         part = (kind, content)
         if part not in group.records:
@@ -107,9 +112,11 @@ def _pairs(content):
     values = {}
     for match in _KV.finditer(content):
         key, double, single, bare = match.groups()
-        values.setdefault(key, (double if double is not None else single if single is not None else bare,
-                                bare is not None))
-    return values
+        pair = (double if double is not None else single if single is not None else bare, bare is not None)
+        if values.setdefault(key, pair) != pair:
+            values[key] = None
+    clean = {key: pair for key, pair in values.items() if pair is not None}
+    return clean, len(clean) != len(values)
 
 
 def _value(pairs, key):
@@ -161,19 +168,34 @@ def _address(pairs):
 def coalesce(group, *, mask_command=None):
     """Project one audit group. Command is omitted unless a caller provides its display masker."""
     parts = {}
-    paths = []
+    paths = {}
+    incomplete = group.truncated
     for kind, content in group.records:
-        pairs = _pairs(content)
+        pairs, conflict = _pairs(content)
+        incomplete |= conflict
         if kind == "PATH":
-            name = _decoded(pairs, "name")
-            if name:
-                paths.append((name, _value(pairs, "nametype")))
+            slot = _id(pairs, "item")
+            if slot is None:
+                incomplete = True
+                continue
+            candidate = None if conflict else pairs
+            if paths.setdefault(slot, candidate) != candidate:
+                paths[slot] = None
+                incomplete = True
         elif kind not in parts:
             parts[kind] = pairs
         elif parts[kind] != pairs:
             # Conflicting singleton records cannot supply a trusted field.
             parts[kind] = None
+            incomplete = True
     syscall = parts.get("SYSCALL") or {}
+    count = _id(syscall, "items")
+    ordered_paths = []
+    for slot, pairs in sorted(paths.items()):
+        if count is not None and slot >= count:
+            incomplete = True
+        elif pairs and (name := _decoded(pairs, "name")):
+            ordered_paths.append((name, _value(pairs, "nametype")))
     action = _value(syscall, "syscall")
     if action and action.isascii() and action.isdecimal():
         action = _SYSCALLS.get(_value(syscall, "arch"), {}).get(_number(action))
@@ -183,14 +205,14 @@ def coalesce(group, *, mask_command=None):
         if args:
             command = mask_command(" ".join(arg.replace("\0", " ") for arg in args))
     return {
-        "key": group.key, "reason": group.reason, "truncated": group.truncated,
+        "key": group.key, "reason": group.reason, "truncated": group.truncated, "incomplete": incomplete,
         "actor": {"login_user": _value(syscall, "AUID"), "auid": _id(syscall, "auid"),
                   "uid": _id(syscall, "uid"), "euid": _id(syscall, "euid")},
         "process": {"pid": _id(syscall, "pid"), "ppid": _id(syscall, "ppid"), "exe": _decoded(syscall, "exe"),
                     "cwd": _decoded(parts.get("CWD") or {}, "cwd") if syscall else None},
         "command": command, "session": {"id": _id(syscall, "ses"), "tty": _value(syscall, "tty")},
         "action": action, "outcome": {"yes": "success", "no": "failure"}.get(_value(syscall, "success")),
-        "exit": _number(_value(syscall, "exit")), "paths": tuple(dict.fromkeys(paths)) if syscall else (),
+        "exit": _number(_value(syscall, "exit")), "paths": tuple(ordered_paths) if syscall else (),
         "destination": _address(parts.get("SOCKADDR") or {}) if action == "connect" else None,
         "evidence": tuple(group.records.values()),
     }
