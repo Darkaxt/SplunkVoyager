@@ -17,6 +17,7 @@ Nothing is capped: every finding and every matched event is returned (N).
 """
 import bisect
 import json
+import re
 import sqlite3
 from collections import defaultdict
 from datetime import datetime, timezone
@@ -415,17 +416,63 @@ def _label(idx, st):
     return f"{idx} · {st}"
 
 
-def _ranges(sd):
-    """[[t0, t1]] (epoch seconds) a key entity was searched over: its search's absolute bounds and its backfills';
-    none when a search recorded no absolute bounds (what it covered is then not known)."""
-    s = sd.get("search") if isinstance(sd.get("search"), dict) else {}
-    out = [[s["earliest"], s["latest"]]] if s.get("earliest") is not None and s.get("latest") is not None else []
+def _scope(base):
+    """What a base search reaches: {} every source, {index|sourcetype: [pattern]} when it is only such terms, None
+    when it holds anything else (then what it reached is not known)."""
+    base = str(base or "index=*").strip()
+    if base in ("index=*", "*"):
+        return {}
+    out = {}
+    for tok in base.split():
+        m = re.fullmatch(r'(index|sourcetype)=("?)([^"\s]+)\2', tok, re.I)
+        if not m:
+            return None
+        out.setdefault(m.group(1).lower(), []).append(m.group(3).lower())
+    return out
+
+
+def _finished(d):
+    """Every window of an export folder's run is done (a slice recorded before it ran, or cut off, covers nothing)."""
+    try:
+        ws = json.loads((Path(d) / "manifest.json").read_text(encoding="utf-8")).get("windows") or []
+    except (OSError, ValueError, AttributeError):
+        return False
+    return bool(ws) and all(isinstance(w, dict) and w.get("state") == "done" for w in ws)
+
+
+def _slices(ed, case, sd):
+    """E(g): what one key entity's searches covered, one finished search or backfill slice at a time: {value, range
+    (its own original bounds), hours (each source's stage-1 hours there), pulled (the sources it pulled), scope}."""
+    from voyager import pivot_graph as pg
+    ed, groups = Path(ed), case.get("groups") or {}
+    refs = []
+    if sd.get("group") and sd.get("gi") is not None:
+        refs.append((ed / "groups" / sd["group"], f"s{sd['gi']}", str(sd["gi"]), pg._seed_base_bounds(ed, case, sd),
+                     (groups.get(sd["group"]) or {}).get("search") or sd.get("search") or {}))
+    elif sd.get("slug"):
+        refs.append((ed / "seeds" / sd["slug"], "count", None, pg._seed_base_bounds(ed, case, sd), sd.get("search") or {}))
     for eg in sd.get("extra_groups") or ():
-        if isinstance(eg, dict) and eg.get("earliest") is not None and eg.get("latest") is not None:
-            try:
-                out.append([int(eg["earliest"]), int(eg["latest"])])
-            except (TypeError, ValueError):
-                pass
+        if isinstance(eg, dict) and eg.get("group") and eg.get("gi") is not None and None not in (
+                eg.get("earliest"), eg.get("latest")):
+            refs.append((ed / "groups" / eg["group"], f"s{eg['gi']}", str(eg["gi"]), (eg["earliest"], eg["latest"]),
+                         (groups.get(eg["group"]) or {}).get("search") or {}))
+    out = []
+    for gdir, col, gi, rng, sdef in refs:
+        if rng is None or not _finished(gdir / "stage1"):
+            continue
+        try:
+            nodes = pg.stage1_nodes(gdir / "stage1", col)
+            pulled = set()
+            for meta in sorted((gdir / "raw").glob("*/node.json")):
+                m = json.loads(meta.read_text(encoding="utf-8"))
+                if gi is None or gi in [str(x) for x in m.get("seeds") or ()]:
+                    pulled.add(_label(m.get("index", ""), m.get("sourcetype", "")))
+        except Exception:                            # counts or pulls that can't be read: the slice tells nothing
+            continue
+        out.append({"value": sd["value"], "range": [int(rng[0]), int(rng[1])],
+                    "hours": {_label(*k): sorted(h for h, n in d["bins"].items() if n) for k, d in nodes.items()
+                              if any(d["bins"].values())},
+                    "pulled": sorted(pulled), "scope": _scope(sdef.get("base_search"))})
     return out
 
 
@@ -447,7 +494,7 @@ def analyse(ed):
     findings, hits, notes = [], [], []
 
     # ---------------------------------------------------------------- timeline, per key entity (spec R1)
-    per_seed = []                                    # (seed, its name, {(idx, st): {hour: n}}, read)
+    per_seed = []                                    # (seed, its name, {(idx, st): {hour: n}})
     read = {"timelines": 0, "unread_timelines": 0, "raw": 0, "unchecked_raw": 0}    # what the checks rest on
     for sd in case.get("seeds", []):
         if not sd.get("value"):
@@ -458,21 +505,17 @@ def analyse(ed):
         except Exception:                            # stage-1 counts that can't be read: no timeline for it
             s1 = None
             read["unread_timelines"] += 1
-        per_seed.append((sd, _name(ed, sd), {k: {h: n for h, n in d["bins"].items() if n} for k, d in (s1 or {}).items()},
-                         s1 is not None))
+        per_seed.append((sd, _name(ed, sd), {k: {h: n for h, n in d["bins"].items() if n} for k, d in (s1 or {}).items()}))
     series = defaultdict(lambda: defaultdict(int))   # (idx, st) -> hour -> events, every value together (the lanes)
-    for _, _, srcs, _ in per_seed:
+    for _, _, srcs in per_seed:
         for k, bins in srcs.items():
             for h, n in bins.items():
                 series[k][h] += n
     hours = [h for s in series.values() for h in s]
     period = [min(hours), max(hours) + HOUR - 1] if hours else [None, None]
     pulls = _pulls(ed, case)
-    # E(g): what each search covered (entity, range, the hours each source held its events, the sources pulled)
-    searched = [{"value": sd["value"], "ranges": _ranges(sd),
-                 "hours": {_label(*k): sorted(bins) for k, bins in srcs.items() if bins},
-                 "pulled": sorted({_label(*src) for _, _, src in pulls.get(sd["value"], ())})}
-                for sd, _, srcs, ok in per_seed if ok]         # an unread search tells nothing
+    # E(g): what each finished search slice covered; a password is not an identity, so its searches settle no gap
+    searched = [s for sd, _, _ in per_seed if sd.get("kind") != "credential" for s in _slices(ed, case, sd)]
     # an investigation of less than two days: a source first seen an hour after the others is already a change
     new_lead = NEW_LEAD if period[0] is None or period[1] - period[0] >= 2 * NEW_LEAD else HOUR
     db = ed / "mapper.db"
@@ -481,7 +524,7 @@ def analyse(ed):
     try:
         have = _tables(con) if con is not None else set()
         keys = {v.lower() for v in values}
-        for sd, name, srcs, _ in per_seed:
+        for sd, name, srcs in per_seed:
             mine = [h for s in srcs.values() for h in s]
             if not mine:
                 continue

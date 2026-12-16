@@ -203,6 +203,33 @@ class ScopedContradictionTest(unittest.TestCase):
         self.assertEqual(len(scoped), len(texts))
         self.assertEqual(scoped[0], ["O1"])
 
+    def test_two_kinds_of_one_raw_event_keep_their_own_observations(self):
+        """Audit B4: one proof shared by a credential access and an exfiltration on one source is one origin, yet
+        each contradiction keeps only the observation of its own kind."""
+        from voyager.analyzers.incident import behaviour, temporal
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        ed = Path(tmp) / "entities"
+        ed.mkdir(parents=True)
+        sqlite3.connect(ed / "mapper.db").close()
+        t0 = 1700140000.0
+
+        def ob(oid, kind, summary):
+            return {"obs_id": oid, "kind": kind, "subject_typ": "host", "subject_val": "srv01.example",
+                    "target_typ": "host", "target_val": "srv01.example", "host": "srv01.example",
+                    "source": "os · audit", "time_kind": "point", "t0": t0, "t1": t0, "proof_refs": ["hit:1"],
+                    "outcome": temporal.OUTCOME_EFFECT, "summary": summary}
+        ev_m = {"anchor_id": "O1", "observations": [ob("O1", "cred_access", "Credential store read"),
+                                                     ob("O2", "exfil", "Archive sent out")],
+                "aliases": [], "links": [],
+                "inference": {"hypotheses": {}, "paths": [], "post_reset_uses": [], "search_incomplete": False}}
+        out = behaviour.build_behaviour_and_hypotheses(ed, {}, {"steps": [], "context": [], "creds": []}, ev_m, {})
+        ben = next(e for e in out["explanations"] if e["kind"] == "benign")
+        texts = json.loads(ben["contradictions_json"])
+        scoped = dict(zip(texts, json.loads(ben["meta_json"])["contradiction_obs"]))
+        self.assertEqual([v for k, v in scoped.items() if "credential dumping" in k], [["O1"]])
+        self.assertEqual([v for k, v in scoped.items() if "exfiltration" in k], [["O2"]])
+
     def test_scoped_contradiction_opposes_on_the_same_witness_the_rival_shows(self):
         obs = [_exposed(), _logon("O_USE", 1500.0, occurrences=[(1500.0, 1500.0, 1, "auth:u1")])]
         ev = _model(obs, [_enables("O_EXP", "O_USE")], "O_EXP")

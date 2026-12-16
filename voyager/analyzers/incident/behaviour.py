@@ -1554,6 +1554,7 @@ def build_behaviour_and_hypotheses(
                 "ind_src": ind_src,
                 "kinds": {eff_kind},
                 "obs_ids": [oid_k] if oid_k else [],
+                "obs_by_kind": {eff_kind: [oid_k] if oid_k else []},     # (h) which observation shows which kind
                 "obs_start_t": ({oid_k: ot0} if oid_k else {}),
                 "eps": set(eps_o),
                 "ep_groups": {ep_group_by_id[e] for e in eps_o if ep_group_by_id.get(e) is not None},
@@ -1570,6 +1571,9 @@ def build_behaviour_and_hypotheses(
             rec["kinds"].add(eff_kind)
             if oid_k and oid_k not in rec["obs_ids"]:
                 rec["obs_ids"].append(oid_k)
+            by_k = rec["obs_by_kind"].setdefault(eff_kind, [])
+            if oid_k and oid_k not in by_k:
+                by_k.append(oid_k)
             if oid_k and (oid_k not in rec["obs_start_t"] or (ot0 is not None and (rec["obs_start_t"][oid_k] is None or ot0 < rec["obs_start_t"][oid_k]))):
                 rec["obs_start_t"][oid_k] = ot0
             rec["eps"].update(eps_o)
@@ -1617,6 +1621,7 @@ def build_behaviour_and_hypotheses(
     # a pre-exposure normal logon, never a revoked/used_after_reset hop!).
     obs_by_id = {str(o.get("obs_id") or ""): o for o in observations if o.get("obs_id")}
     confirmed_downstream_from: set[str] = set()
+    downstream_of: dict[str, list[str]] = {}         # exposure obs -> the confirmed effects it enables
     for lk in ((ev_model or {}).get("links") or ()):
         if str(lk.get("edge_kind") or "").lower() != "enables":
             continue
@@ -1633,6 +1638,7 @@ def build_behaviour_and_hypotheses(
             st_cd, _ = temporal.hop_status(fo_rec, to_rec, lk, hop_ctx)
             if st_cd == "ok":
                 confirmed_downstream_from.add(f_o)
+                downstream_of.setdefault(f_o, []).append(t_o)
 
     for o in observations:
         oid = str(o.get("obs_id") or "")
@@ -1995,7 +2001,7 @@ def build_behaviour_and_hypotheses(
             return f"Credential access observed{where}{who}{ep_tail}."
         if "cred_exposed" in ek:
             where = f" on {host_s}" if host_s else ""
-            return f"Exposed credential for {acct_s or 'an account'} showed confirmed downstream use{where}{ep_tail}."
+            return f"Exposed credential for {acct_s or 'an account'} was followed by linked downstream activity{where}{ep_tail}."
         where = f" on {host_s}" if host_s else ""
         who = f" involving {acct_s}" if acct_s else ""
         return f"{ch['title']}{where}{who}{ep_tail}."
@@ -2195,8 +2201,10 @@ def build_behaviour_and_hypotheses(
         ep_cite = f" ({', '.join(comp_eps)})" if comp_eps else ""
         obs_of_kind: dict[str, list[str]] = {}
         for m in lead_chain["members"]:
-            for k in m["kinds"]:
-                obs_of_kind.setdefault(k, []).extend(m["obs_ids"])
+            for k, ids in (m.get("obs_by_kind") or {}).items():
+                obs_of_kind.setdefault(k, []).extend(ids)
+        # an exposure is not its own use: the use is witnessed by the effect it is linked to
+        obs_of_kind["cred_exposed"] = [t for f in obs_of_kind.get("cred_exposed", ()) for t in downstream_of.get(f, ())]
 
         def _of(*kinds):
             return list(dict.fromkeys(x for k in kinds for x in obs_of_kind.get(k, ())))
@@ -2212,7 +2220,7 @@ def build_behaviour_and_hypotheses(
         if "exfil" in eff_kinds:
             benign_contradictions.append(f"observed data collection or exfiltration activity{ep_cite}")
         if "cred_exposed" in eff_kinds:
-            benign_contradictions.append(f"exposed credential was followed by confirmed downstream use{ep_cite}")
+            benign_contradictions.append(f"exposed credential was followed by linked downstream activity{ep_cite}")
         if not benign_contradictions:
             benign_contradictions.append(f"observed compromise effect ({', '.join(eff_kinds)}){ep_cite}")
         # the same order as the texts above
@@ -2221,7 +2229,7 @@ def build_behaviour_and_hypotheses(
             if any(k in eff_kinds for k in kinds):
                 benign_contra_obs.append(_of(*kinds))
         if len(benign_contra_obs) < len(benign_contradictions) - n_before:
-            benign_contra_obs.append(list(dict.fromkeys(lead_chain["obs_ids"])))
+            benign_contra_obs.append(_of(*eff_kinds))
 
     temporal_contradictions: list[str] = []
     revoked_cnt = sum(1 for h in hypotheses.values() if h.get("status") == "impossible_revoked")

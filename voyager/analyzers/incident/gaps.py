@@ -3,12 +3,14 @@
 For each claim the report leaves undecided, the evidence that could decide it: what observation (and field) is
 needed, of which entity, from which source, over which window, why it is missing and what getting it would cost.
 
-A state rests only on what the searches record: which key entity was searched over which range, the hours each
-source held its events (the stage-1 counts) and which sources were pulled. So, per source and stretch of the needed
-window:
+A state rests only on what the searches record, one finished search (or backfill slice) at a time: which key entity
+it searched over which range and which sources (its base search), the hours each source held its events (the stage-1
+counts) and which sources it pulled. Each slice is classified on its own before equal states are joined. So, per
+source and stretch of the needed window:
 
-- "not searched": the entity was never searched, or not over this stretch (nothing is known of it there);
-- "not pulled": the source held the entity's events there, they were never pulled;
+- "not searched": the entity was never searched, not over this stretch, or not in this source (a narrower base
+  search, or one that cannot be read); a slice that did not finish covers nothing;
+- "not pulled": the source held the entity's events in these hours, that slice never pulled them;
 - "failed or cut short": the export failed or was cut short (an aggregate: every searched stretch shares it);
 - "field missing": the evidence is there, its parser does not give the field that decides it;
 - "no source": no source of that kind was read at all;
@@ -20,6 +22,8 @@ be past a source's data. Ranked by the decision a gap could change (the claim's 
 still change), never by event volume. Nothing here pulls anything: a gap names its scope (entity, source, window), so
 a later search of that scope closes that gap and no other. `counts` gives only states and field categories."""
 
+import fnmatch
+
 _KIND = {"use": 3, "execution": 2, "request": 1}
 _STATE = {"not searched": 4, "not pulled": 4, "failed or cut short": 4, "field missing": 3, "no source": 2,
           "nothing found": 0}
@@ -28,20 +32,36 @@ _FAILED = ("failed", "incomplete")
 HOUR = 3600
 
 
-def _norm(v):
-    """An account as searched and as logged alike: case, a DOMAIN\\ prefix and an @domain suffix aside."""
+def _ident(v):
+    """(name, realm) of an account, any case: DOMAIN\\name and name@realm keep their realm, a bare name has None."""
     v = str(v or "").strip().lower()
-    return v.rsplit("\\", 1)[-1].split("@", 1)[0]
+    if "\\" in v:
+        realm, name = v.rsplit("\\", 1)
+        return name, realm + "\\"
+    if "@" in v:
+        name, realm = v.split("@", 1)
+        return name, "@" + realm
+    return v, None
 
 
-def _merge(spans):
-    out = []
-    for a, b in sorted(spans):
-        if out and a <= out[-1][1]:
-            out[-1][1] = max(out[-1][1], b)
-        else:
-            out.append([a, b])
-    return out
+def covers(searched_value, entity):
+    """A search of `searched_value` finds `entity`: the same account, or a bare name (its term matches every
+    qualified form of it); a qualified search finds only that form, never the same name in another realm."""
+    s, e = _ident(searched_value), _ident(entity)
+    return bool(s[0]) and s[0] == e[0] and (s[1] is None or s[1] == e[1])
+
+
+def in_scope(scope, source):
+    """A slice's base search reached `source` ("index · sourcetype"): scope {} is every source, None unknown (never
+    assumed), else {index: [pattern], sourcetype: [pattern]}, each pattern required (the search's implicit AND)."""
+    if scope is None:
+        return False
+    idx, _, st = str(source).partition(" · ")
+    have = {"index": idx.lower(), "sourcetype": st.lower()} if st else {"index": None, "sourcetype": idx.lower()}
+    for key, pats in scope.items():
+        if have.get(key) is None or not all(fnmatch.fnmatchcase(have[key], p) for p in pats):
+            return False
+    return True
 
 
 def _cost(state, source, entity, field):
@@ -54,40 +74,70 @@ def _cost(state, source, entity, field):
             "no source": "add a source that records it"}[state]
 
 
+def _slice(s, source, a, b, failed):
+    """[(state, a, b)] of one source over [a, b] within one finished slice `s`, from that slice's own counts."""
+    held = sorted({float(h) for h in (s.get("hours") or {}).get(source) or () if float(h) + HOUR > a and float(h) <= b})
+    if failed:
+        return [("failed or cut short", a, b)]
+    if not held:
+        return [("nothing found" if in_scope(s.get("scope"), source) else "not searched", a, b)]
+    if source in (s.get("pulled") or ()):
+        return [("nothing found", a, b)]
+    out, at, run = [], a, None                       # each run of held hours unpulled, the hours between checked
+    for h in held + [None]:
+        if run is not None and (h is None or h > run[1]):
+            lo, hi = max(at, run[0]), min(b, run[1])
+            if lo > at:
+                out.append(("nothing found", at, lo))
+            out.append(("not pulled", lo, hi))
+            at, run = hi, None
+        if h is not None:
+            run = [h, h + HOUR] if run is None else [run[0], h + HOUR]
+    if at < b:
+        out.append(("nothing found", at, b))
+    return out
+
+
 def _stretches(entity, source, t0, t1, scopes, failed):
-    """[(state, a, b)] of one source over the needed window [t0, t1], from the searches of `entity`."""
-    mine = [s for s in scopes if entity and _norm(s.get("value")) == _norm(entity)]
-    covered = _merge([[max(t0, float(a)), min(t1, float(b))] for s in mine for a, b in s.get("ranges") or ()
-                      if a is not None and b is not None and float(a) < t1 and float(b) > t0])
-    out, at = [], t0
-    for a, b in covered:
+    """[(state, a, b)] of one source over the needed window [t0, t1], from the finished slices searching `entity`:
+    each slice classified on its own, the rest "not searched", equal neighbours joined."""
+    mine = []
+    for s in scopes:
+        r = s.get("range") or ()
+        if not entity or len(r) != 2 or None in r or not covers(s.get("value"), entity):
+            continue
+        a, b = float(r[0]), float(r[1])
+        if (a < t1 and b > t0) or (t0 == t1 and a <= t0 < b):
+            mine.append((max(t0, a), min(t1, b), s))
+    pieces, at = [], t0
+    for a, b, s in sorted(mine, key=lambda x: x[0]):
+        a = max(a, at)
+        if b < a or (b == a and pieces):
+            continue
         if a > at:
-            out.append(("not searched", at, a))
-        held = sorted({float(h) for s in mine for h in (s.get("hours") or {}).get(source) or ()
-                       if float(h) + HOUR > a and float(h) < b})
-        pulled = any(source in (s.get("pulled") or ()) and any(
-            float(h) + HOUR > a and float(h) < b for h in (s.get("hours") or {}).get(source) or ()) for s in mine)
-        if failed:
-            out.append(("failed or cut short", a, b))
-        elif held and not pulled:
-            out.append(("not pulled", max(a, held[0]), min(b, held[-1] + HOUR)))
-        else:
-            out.append(("nothing found", a, b))
+            pieces.append(("not searched", at, a))
+        pieces.extend(_slice(s, source, a, b, failed))
         at = b
-    if at < t1 or not out:
-        out.append(("not searched", at, t1))
+    if at < t1 or not pieces:
+        pieces.append(("not searched", at, t1))
+    out = []
+    for st, a, b in pieces:
+        if out and out[-1][0] == st and out[-1][2] == a:
+            out[-1] = (st, out[-1][1], b)
+        else:
+            out.append((st, a, b))
     return out
 
 
 def build(claims, witnesses, observations, *, sources, searched=(), export_status="complete", period=(None, None)):
     """[gap] ranked, each {id, claims, need, field, entity, source, window, state, cost, value}; each claim gets
     `gaps` (its gap ids, in rank order). `sources`: {name: {auth}}, every source read or holding a logon;
-    `searched`: [{value, ranges: [[t0, t1]], hours: {source: [hour]}, pulled: [source]}], one per search of a key
-    entity."""
+    `searched`: [{value, range: [t0, t1], hours: {source: [hour]}, pulled: [source], scope}], one per finished search
+    or backfill slice of a key entity (scope: see `in_scope`)."""
     wm = {w["id"]: w for w in witnesses or ()}
     obs = observations or {}
     scopes = list(searched or ())
-    ends = [float(b) for s in scopes for _a, b in s.get("ranges") or () if b is not None]
+    ends = [float(s["range"][1]) for s in scopes if len(s.get("range") or ()) == 2 and s["range"][1] is not None]
     if period and period[1] is not None:
         ends.append(float(period[1]))
     failed = export_status in _FAILED

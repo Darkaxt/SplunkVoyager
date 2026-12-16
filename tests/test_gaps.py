@@ -23,8 +23,10 @@ def exposure(status, acct="jdoe", cid="C1", ref="K1"):
     return [c], w, obs
 
 
-def searched(value="jdoe", ranges=((T - 10 * H, END),), hours=None, pulled=()):
-    return {"value": value, "ranges": [list(r) for r in ranges], "hours": hours or {}, "pulled": list(pulled)}
+def searched(value="jdoe", ranges=((T - 10 * H, END),), hours=None, pulled=(), scope="all"):
+    """One finished search slice (its base search reaching every source unless `scope` says otherwise)."""
+    return {"value": value, "range": list(ranges[0]), "hours": hours or {}, "pulled": list(pulled),
+            "scope": {} if scope == "all" else scope}
 
 
 class GapTest(unittest.TestCase):
@@ -37,7 +39,8 @@ class GapTest(unittest.TestCase):
         src = {"auth_a": {"auth": True}, "auth_c": {"auth": True}, "auth_d": {"auth": True}, "web": {"auth": False}}
         g = self.build(claims, wits, obs, src, [searched(
             hours={"auth_a": [T + 2 * H], "auth_c": [T + 3 * H], "web": [T]}, pulled=["auth_c", "web"])])
-        by = {x["source"]: (x["state"], x["window"]) for x in g}
+        by = {x["source"]: (x["state"], x["window"]) for x in g if x["state"] != "nothing found"}
+        by.update({x["source"]: (x["state"], x["window"]) for x in g if x["source"] != "auth_a"})
         self.assertEqual(by["auth_a"], ("not pulled", [T + 2 * H, T + 3 * H]))    # held its events, never pulled
         self.assertEqual(by["auth_c"][0], "nothing found")                       # pulled: no logon in it
         self.assertEqual(by["auth_d"], ("nothing found", [T, END]))              # searched: none of its events
@@ -101,8 +104,8 @@ class GapTest(unittest.TestCase):
         g = self.build(claims, wits, obs, {"auth_a": {"auth": True}, "auth_c": {"auth": True}},
                        [searched(hours={"auth_a": [T + H]})])
         cnt = gaps.counts(g)
-        self.assertEqual(cnt, [{"state": "not pulled", "field": "logon", "n": 1},
-                               {"state": "nothing found", "field": "logon", "n": 1}])
+        self.assertEqual(cnt, [{"state": "not pulled", "field": "logon", "n": 1},             # the hour it held
+                               {"state": "nothing found", "field": "logon", "n": 3}])     # before, after, auth_c
         self.assertNotIn("jdoe", repr(cnt))
         self.assertNotIn("auth_a", repr(cnt))
 
@@ -134,7 +137,7 @@ class GapTest(unittest.TestCase):
         claims, wits, obs = exposure("not shown")
         g = self.build(claims, wits, obs, {"a": {"auth": True}, "z": {"auth": True}},
                        [searched(hours={"z": [T + H]})])
-        self.assertEqual([x["source"] for x in g], ["z", "a"])
+        self.assertEqual([(x["source"], x["state"]) for x in g][:2], [("z", "not pulled"), ("a", "nothing found")])
         self.assertEqual(claims[0]["gaps"], [x["id"] for x in g])
 
     def test_no_logon_source_at_all_is_named(self):
@@ -147,6 +150,83 @@ class GapTest(unittest.TestCase):
         self.assertTrue(_AUTH_SRC_HINT.search("idx · ad"))
         self.assertFalse(_AUTH_SRC_HINT.search("proxy · download"))
         self.assertFalse(_AUTH_SRC_HINT.search("mail · spam"))
+
+
+class SliceTest(unittest.TestCase):
+    """Audit B1-B3: each search slice keeps its own bounds, counts, pulls and scope; only finished ones count."""
+
+    def states(self, scopes, acct="jdoe", source="auth_a"):
+        claims, wits, obs = exposure("not shown", acct=acct)
+        g = gaps.build(claims, wits, obs, sources={source: {"auth": True}}, searched=scopes,
+                       period=(T - 10 * H, END))
+        return [(x["state"], x["window"]) for x in sorted(g, key=lambda x: x["window"][0])]
+
+    def test_a_pulled_slice_does_not_hide_the_unpulled_slice_next_to_it(self):
+        a = searched(ranges=((T, T + 5 * H),), hours={"auth_a": [T + H]}, pulled=["auth_a"])
+        b = searched(ranges=((T + 5 * H, END),), hours={"auth_a": [T + 6 * H]})
+        self.assertEqual(self.states([a, b]), [("nothing found", [T, T + 6 * H]),
+                                               ("not pulled", [T + 6 * H, T + 7 * H]),
+                                               ("nothing found", [T + 7 * H, END])])
+
+    def test_the_empty_hours_between_two_unpulled_hours_are_checked_not_unpulled(self):
+        s = searched(ranges=((T, END),), hours={"auth_a": [T + H, T + 5 * H]})
+        self.assertEqual(self.states([s]), [("nothing found", [T, T + H]), ("not pulled", [T + H, T + 2 * H]),
+                                            ("nothing found", [T + 2 * H, T + 5 * H]),
+                                            ("not pulled", [T + 5 * H, T + 6 * H]), ("nothing found", [T + 6 * H, END])])
+
+    def test_a_search_in_one_realm_says_nothing_of_another(self):
+        self.assertEqual(self.states([searched("user@a.example")], acct="user@b.example"),
+                         [("not searched", [T, END])])
+        self.assertEqual(self.states([searched("user")], acct="user@b.example"), [("nothing found", [T, END])])
+        self.assertEqual(self.states([searched("CORP\\user")], acct="user"), [("not searched", [T, END])])
+
+    def test_a_source_the_base_search_did_not_reach_was_not_searched(self):
+        only_os = {"index": ["os"]}
+        self.assertEqual(self.states([searched(scope=only_os)], source="web · access"), [("not searched", [T, END])])
+        self.assertEqual(self.states([searched(scope=only_os)], source="os · auth"), [("nothing found", [T, END])])
+        self.assertEqual(self.states([searched(scope=None)], source="os · auth"), [("not searched", [T, END])])
+        self.assertEqual(self.states([searched(scope=None, hours={"os · auth": [T + H]}, pulled=["os · auth"])],
+                                     source="os · auth"), [("nothing found", [T, END])])    # its events prove it
+
+
+class FinishedSliceTest(unittest.TestCase):
+    """Audit B2: a slice recorded before it ran (or cut off) covers nothing; a finished one keeps its own bounds."""
+
+    def test_only_finished_slices_with_their_own_bounds_and_pulls(self):
+        import json
+        import shutil
+        import tempfile
+        from unittest import mock
+        from voyager.analyzers.anomalies import detect
+        from voyager import pivot_graph as pg
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+
+        def run(gid, state, raw_seeds=None):
+            (tmp / "groups" / gid / "stage1").mkdir(parents=True)
+            (tmp / "groups" / gid / "stage1" / "manifest.json").write_text(
+                json.dumps({"windows": [{"state": "done"}, {"state": state}]}), encoding="utf-8")
+            if raw_seeds is not None:
+                (tmp / "groups" / gid / "raw" / "os__auth").mkdir(parents=True)
+                (tmp / "groups" / gid / "raw" / "os__auth" / "node.json").write_text(
+                    json.dumps({"index": "os", "sourcetype": "auth", "seeds": raw_seeds}), encoding="utf-8")
+        run("g1", "done", ["0"])
+        run("g2", "running")
+        case = {"groups": {"g1": {"search": {"earliest": T, "latest": T + 5 * H, "base_search": "index=*"}},
+                           "g2": {"search": {"earliest": T + 5 * H, "latest": END, "base_search": "index=*"}}}}
+        sd = {"value": "jdoe", "group": "g1", "gi": 0, "search": {"earliest": T, "latest": END},
+              "extra_groups": [{"group": "g2", "gi": 0, "earliest": T + 5 * H, "latest": END, "done": False}]}
+        nodes = {("os", "auth"): {"count": 3, "bins": {T + H: 3}}}
+        with mock.patch.object(pg, "stage1_nodes", return_value=nodes):
+            out = detect._slices(tmp, case, sd)
+        self.assertEqual(out, [{"value": "jdoe", "range": [T, T + 5 * H], "hours": {"os · auth": [T + H]},
+                                "pulled": ["os · auth"], "scope": {}}])
+
+    def test_a_base_search_of_other_terms_reaches_an_unknown_scope(self):
+        from voyager.analyzers.anomalies import detect
+        self.assertEqual(detect._scope("index=*"), {})
+        self.assertEqual(detect._scope('index=os sourcetype="auth*"'), {"index": ["os"], "sourcetype": ["auth*"]})
+        self.assertIsNone(detect._scope("index=os host=srv01"))
 
 
 if __name__ == "__main__":
