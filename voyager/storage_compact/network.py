@@ -453,7 +453,7 @@ def network_run_verdict(nd, compute: bool = True):
     return covered
 
 
-def compact_network_run(nd: Path, log=None, stop=None) -> dict:
+def compact_network_run(nd: Path, log=None, stop=None, after_window=None) -> dict:
     """Convert (if needed) and strip obsolete bulk intermediates from one completed network run.
     NEVER deletes raw files unless derived artifacts exist, are non-empty, and verifiably cover them."""
     log = log or (lambda _m: None)
@@ -477,12 +477,12 @@ def compact_network_run(nd: Path, log=None, stop=None) -> dict:
                     "reclaimed_bytes": 0, "aborted": True, "failed": True, "recovery_pending": True,
                     "skipped": rec_reason,
                 }
-        return _compact_network_run_locked(nd, log=log, stop=stop)
+        return _compact_network_run_locked(nd, log=log, stop=stop, after_window=after_window)
     finally:
         lock.release()
 
 
-def _compact_network_run_locked(nd: Path, log=None, stop=None) -> dict:
+def _compact_network_run_locked(nd: Path, log=None, stop=None, after_window=None) -> dict:
     log = log or (lambda _m: None)
     nd = Path(nd)
     before = common._dir_size(nd)
@@ -491,7 +491,7 @@ def _compact_network_run_locked(nd: Path, log=None, stop=None) -> dict:
 
     from voyager import network_stream
     if network_stream.export_run(nd):
-        cv = network_stream.convert_export(nd, stop=stop, log=log)
+        cv = network_stream.convert_export(nd, stop=stop, log=log, after_window=after_window)
         if cv["failed"] or cv["aborted"]:
             if cv["failed"]:
                 _record_verdict(nd, False, attempted=True)     # tried again once the run's files change

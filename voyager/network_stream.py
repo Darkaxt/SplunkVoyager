@@ -684,7 +684,7 @@ def _cleanup(nd, j, out, log):
     (nd / JOURNAL).unlink()
 
 
-def convert_export(run_dir, stop=None, log=None):
+def convert_export(run_dir, stop=None, log=None, after_window=None):
     """An export-era run (its windows' part files in export/) to what a window-by-window run keeps: each window's
     rows go through the same sink a pull uses, into a store beside the run (bound to the export it was read from);
     the analysis, attack store, report and findings are rebuilt from it. Only when every window was read with
@@ -695,7 +695,9 @@ def convert_export(run_dir, stop=None, log=None):
     recorded, and the owned files removed (a resumed removal requires that generation unchanged and checks each
     owned file again). A run that already has a window-by-window store it did not
     make is refused. stop() between windows stops it (the store kept so far is resumed while the export is
-    unchanged). Returns {converted, removed, aborted, failed, reason}."""
+    unchanged); after_window() is called after each newly committed window (never for one committed before) and
+    stops it the same way when it returns False, so a job yields after one window, the last one included, before
+    the rebuild. Returns {converted, removed, aborted, failed, reason}."""
     from voyager import findings_store
     from voyager.network.merge import _rows
     log = log or (lambda m: None)
@@ -777,6 +779,8 @@ def convert_export(run_dir, stop=None, log=None):
                     sink.abort(w)
                     return fail(f"window {w['n']} has {n:,} rows, its export saved {want:,}")
                 sink.commit(w, n)
+                if after_window is not None and not after_window():
+                    return {**out, "aborted": True, "reason": "stopped after a window; resumed next time"}
         finally:
             sink.close()
         if not _proven(stage / "stream.db", man):

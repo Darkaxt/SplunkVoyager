@@ -153,8 +153,10 @@ def _compact_investigation(inv_dir, *, busy_runs=None, pre_swap_check=None, swap
                 if network._kept_no_op(d) and not network._converting(d):
                     net_results.append({"run": d.name, "kept": True, "reclaimed_bytes": 0})
                     continue
+                # One newly converted window is a unit: a waiting update gets its yield after it (#64).
                 net_results.append({"run": d.name, **network.compact_network_run(
-                    d, log=log, stop=None if pre_swap_check is None else (lambda: not pre_swap_check()))})
+                    d, log=log, stop=None if pre_swap_check is None else (lambda: not pre_swap_check()),
+                    after_window=pre_swap_check.completed_unit if isinstance(pre_swap_check, locking.JobCheck) else None)})
                 if isinstance(pre_swap_check, locking.JobCheck):
                     pre_swap_check.unit_done = True
 

@@ -43,3 +43,8 @@ patch the package only for names the workbench calls through it (`inspect_invest
   live data, then a journalled copy-back (`reclaim._rewrite_incremental`); without that room its freed pages stay
   in the file for reuse.
 - One compactor per investigation (`_InvCompactLock`); writers see it through `is_compaction_locked`.
+- A waiting update (`UPDATE_YIELD_REASON`) is honoured after one unit of new progress, never later: one newly
+  committed conversion window of an export-era network run (`convert_export(after_window=...)`, the last
+  window included, before the rebuild), one legacy part import, one prune round. Windows committed by an
+  earlier job are resumed, not redone, and never count as a unit, so a restarted job yields after its first
+  new window (#64).

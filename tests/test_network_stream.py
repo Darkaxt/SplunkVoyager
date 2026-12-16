@@ -215,6 +215,74 @@ class StreamTest(unittest.TestCase):
         self.assertTrue(res["removed_files"])
         self.assertEqual(sc._legacy_net_bytes(bd), 0)
 
+    def test_update_yields_after_one_converted_window_and_a_new_process_resumes(self):
+        """#64: a waiting update gets its yield after ONE newly committed conversion window, not after the whole
+        run; a restarted job (a new process) resumes from the committed windows without redoing them, yields again
+        after its first new window while the update still waits, and the finished result equals an uninterrupted
+        conversion."""
+        import shutil
+        import subprocess
+        from app.services import workbench as wb
+        from voyager import jobrun, storage_compact as sc
+        inv = Path(self.tmp.name, "case")
+        bd = inv / "network" / "old"
+        self.batch(bd)
+        jobrun.write(inv / "investigation.json", {"name": "case"})
+        ref = Path(self.tmp.name, "ref", "network", "old")
+        shutil.copytree(bd, ref)
+        self.assertFalse(sc.compact_network_run(ref, log=lambda m: None).get("failed"))
+        windows = len(json.loads((bd / "export" / "manifest.json").read_text(encoding="utf-8"))["windows"])
+        self.assertGreaterEqual(windows, 3)
+
+        def committed():            # the windows converted so far (in the stage, or installed once all were)
+            db = bd / network_stream.CONVERT_DIR / "stream.db"
+            con = sqlite3.connect(db if db.is_file() else bd / "stream.db")
+            try:
+                return dict(con.execute("SELECT n, finished FROM pull_window"))
+            finally:
+                con.close()
+
+        def job():
+            jid = wb._new_job(inv, "compact", "Compact", [], meta={"by": "automatic", "compact": True})
+            jd = inv / "jobs" / jid
+            wb._request_compact_yield(jd, sc.UPDATE_YIELD_REASON)
+            return jd
+
+        def done(jd):
+            self.assertEqual(jobrun.read(jd / "outcome.json")["status"], "stopped")
+            jobrun.modify(jd / "job.json", lambda j: j.update(status="stopped", pid=None, rc=0))
+
+        jd = job()
+        with unittest.mock.patch.dict(os.environ, VOYAGER_STAGE_FILE=str(jd / "stage.json")):
+            self.assertEqual(sc.main(["compact", str(inv), "--automatic"]), 0)
+        first = committed()
+        self.assertEqual(len(first), 1, "yielded after exactly one committed window")
+        done(jd)
+
+        jd = job()                                     # the job restarted in a new process, the update still waiting
+        env = {**os.environ, "VOYAGER_STAGE_FILE": str(jd / "stage.json")}
+        r = subprocess.run([sys.executable, "-B", "-m", "voyager.storage_compact", "compact", str(inv), "--automatic"],
+                           cwd=str(ROOT), env=env, capture_output=True, text=True, timeout=300)
+        self.assertEqual(r.returncode, 0, r.stderr[-2000:])
+        second = committed()
+        self.assertEqual(len(second), 2, "the restarted job yields after its first new window")
+        self.assertEqual({n: second[n] for n in first}, first, "the committed window was not redone")
+        done(jd)
+
+        res = sc.compact_network_run(bd, log=lambda m: None)            # the update installed: the rest runs
+        self.assertTrue(res.get("converted") and not res.get("failed"), res)
+        self.assertTrue((bd / "stream.db").is_file())
+        self.assertEqual(self.pairs(bd), self.pairs(ref))
+        for k in ("sources", "callbacks", "targets", "categories", "credentials"):
+            self.assertEqual(findings_store.read_all(bd).get(k), findings_store.read_all(ref).get(k), k)
+        grp = "SELECT * FROM grp ORDER BY 1, 2, 3"
+        a, b = (sqlite3.connect(x / "stream.db") for x in (bd, ref))
+        try:
+            self.assertEqual(a.execute(grp).fetchall(), b.execute(grp).fetchall())
+        finally:
+            a.close()
+            b.close()
+
     def test_old_export_run_kept_when_a_window_does_not_add_up(self):
         from voyager import exportfiles, storage_compact as sc
         bd = Path(self.tmp.name, "network", "old")
