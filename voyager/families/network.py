@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import re
 
-from voyager.families.base import Family
+from voyager.families.base import Family, norm
 from voyager.families.base import cached_token as token
 
 _IP = ("<ipv4>", "<ipv6>")
@@ -59,9 +59,11 @@ class Network(Family):
         '(?i)\\bIP\\s+\\S+\\s+is\\s+in\\b',
         '(?i)\\bmartian source \\S+ from \\S+',
     )
-    version = 3
+    version = 4
     fields = ("src_ip", "dest_ip", "src_port", "dest_port", "protocol", "action", "bytes", "rule", "user",
-              "dns_type", "domain", "request_count", "threat_object_type", "risk_score")
+              "dns_type", "domain", "request_count", "threat_object_type", "risk_score", "time", "dns_rcode",
+              "direction", "service", "src_bytes", "dest_bytes", "src_payload_bytes", "dest_payload_bytes",
+              "src_packets", "dest_packets", "duration_ns", "duration_seconds", "conn_state", "conn_history")
     identity_fields = ("src_ip", "dest_ip", "user")
     text_labels = frozenset({"connection endpoints", "address policy", "DNS query", "session flow"})
     aliases = {
@@ -77,12 +79,33 @@ class Network(Family):
         "bytes": ["bytes", "bytes_total", "network.bytes"],
         "rule": ["rule", "rule_name", "policy", "rulename", "policy_name", "polid", "rnm"],
         "user": ["user", "suser", "srcuser", "src_user", "username"],
-        "dns_type": ["qt", "dns.question.type"],
-        "domain": ["domain", "dns.question.name", "destination_domain_name"],
+        "dns_type": ["qt", "dns.question.type", "qtype_name"],
+        "domain": ["domain", "dns.question.name", "destination_domain_name", "query"],
+        "time": ["time", "timestamp", "@timestamp", "ts"],
+        "dns_rcode": ["dns.response_code", "rcode_name"],
+        "direction": ["network.direction"],
+        "service": ["network.protocol", "service"],
+        "src_bytes": ["source.bytes", "orig_ip_bytes"],
+        "dest_bytes": ["destination.bytes", "resp_ip_bytes"],
+        "src_payload_bytes": ["orig_bytes"],
+        "dest_payload_bytes": ["resp_bytes"],
+        "src_packets": ["source.packets", "orig_pkts"],
+        "dest_packets": ["destination.packets", "resp_pkts"],
+        "duration_ns": ["event.duration"],
+        "duration_seconds": ["duration"],
+        "conn_state": ["conn_state"],
+        "conn_history": ["history"],
         "request_count": ["request_count"],
         "threat_object_type": ["threat_object_type"],
         "risk_score": ["risk_score"],
     }
+
+    def map_key(self, key):
+        # Do not let suffix fallback assign generic names from unrelated nested objects.
+        if "." in key and key.rsplit(".", 1)[1].lower() in {"query", "time", "timestamp", "ts", "duration",
+                                                             "history", "service"}:
+            return self._map.get(norm(key))
+        return super().map_key(key)
 
     def parse(self, raw, fmt, pairs):
         f, src, unmapped = super().parse(raw, fmt, pairs)

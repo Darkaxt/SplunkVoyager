@@ -1,0 +1,17 @@
+{
+  "resolver-kv": "src=192.0.2.17 dst=192.0.2.53 sport=51017 dport=53 proto=udp domain=xn--bcher-kva.example.com qt=AAAA time=2026-03-05T07:01:02Z",
+  "resolver-json": "{\"ts\":1772694063.125,\"uid\":\"DNS-example-7\",\"id.orig_h\":\"192.0.2.17\",\"id.orig_p\":51018,\"id.resp_h\":\"192.0.2.53\",\"id.resp_p\":53,\"proto\":\"udp\",\"trans_id\":4107,\"rtt\":0.125,\"query\":\"bücher.example.com\",\"qtype\":28,\"qtype_name\":\"AAAA\",\"rcode\":0,\"rcode_name\":\"NOERROR\",\"answers\":[\"edge.example.net\",\"2001:db8::23\"],\"TTLs\":[54,33]}",
+  "resolver-typed": "{\"@timestamp\":\"2026-03-05T07:01:04Z\",\"source\":{\"ip\":\"192.0.2.17\"},\"destination\":{\"ip\":\"192.0.2.53\",\"port\":53},\"network\":{\"transport\":\"udp\"},\"dns\":{\"question\":{\"name\":\"files.example.com\",\"type\":\"A\"},\"response_code\":\"NOERROR\",\"answers\":[{\"name\":\"files.example.com\",\"type\":\"CNAME\",\"data\":\"edge.example.net\",\"ttl\":45},{\"name\":\"edge.example.net\",\"type\":\"A\",\"data\":\"198.51.100.27\",\"ttl\":30}]}}",
+  "resolver-quoted-name": "src=192.0.2.17 dst=192.0.2.53 sport=51019 dport=53 proto=udp domain=b%C3%BCcher.example.com qt=AAAA time=2026-03-05T07:01:05Z",
+  "firewall-deny": "<134>1 2026-03-05T07:01:06Z filter.example.net firewall 17 - - src=192.0.2.17 dst=198.51.100.27 spt=51020 dpt=443 proto=tcp act=deny bytes=0",
+  "flow-allow": "{\"@timestamp\":\"2026-03-05T07:01:07Z\",\"source\":{\"ip\":\"192.0.2.17\",\"port\":51021,\"bytes\":192,\"packets\":4},\"destination\":{\"ip\":\"198.51.100.27\",\"port\":443,\"bytes\":731,\"packets\":3},\"network\":{\"transport\":\"tcp\",\"protocol\":\"tls\",\"direction\":\"outbound\",\"bytes\":923},\"event\":{\"action\":\"allow\",\"duration\":250000000}}",
+  "flow-state": "{\"ts\":1772694068.25,\"uid\":\"FLOW-example-9\",\"id.orig_h\":\"192.0.2.17\",\"id.orig_p\":51022,\"id.resp_h\":\"198.51.100.27\",\"id.resp_p\":443,\"proto\":\"tcp\",\"service\":\"tls\",\"duration\":0.25,\"orig_bytes\":70,\"resp_bytes\":302,\"orig_ip_bytes\":192,\"resp_ip_bytes\":731,\"orig_pkts\":4,\"resp_pkts\":3,\"conn_state\":\"SF\",\"history\":\"ShADadFf\",\"local_orig\":true,\"local_resp\":false}",
+  "proxy-connect": "1772694069.500 52 192.0.2.17 TCP_TUNNEL/200 1337 CONNECT files.example.com:443 - HIER_DIRECT/198.51.100.27 -",
+  "zeek-dns-tsv": "1772694063.125\tDNS-example-7\t192.0.2.17\t51018\t192.0.2.53\t53\tudp\t4107\t0.125\txn--bcher-kva.example.com\t1\tC_INTERNET\t28\tAAAA\t0\tNOERROR\tF\tF\tT\tT\t0\tedge.example.net,2001:db8::23\t54,33\tF\t0\tQUERY",
+  "zeek-conn-tsv": "1772694068.25\tFLOW-example-9\t192.0.2.17\t51022\t198.51.100.27\t443\ttcp\ttls\t0.25\t70\t302\tSF\tT\tF\t0\tShADadFf\t4\t192\t3\t731\t-\t6",
+  "malformed-base64": "base64:!@#",
+  "malformed-url": "src%3D192.0.2.17%ZZdst%3D192.0.2.53",
+  "oversized-base64-prefix": "base64:",
+  "oversized-base64-repeat": "YWJj",
+  "oversized-base64-count": 16500
+}
