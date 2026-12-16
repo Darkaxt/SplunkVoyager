@@ -554,6 +554,21 @@ def _ident(p):
     return [st.st_size, st.st_mtime_ns]
 
 
+def _installed(nd, install):
+    """{path relative to the run: [size, mtime]} of the installed generation: the pull manifest and every installed
+    file (a folder's files one by one); SQLite's shared-memory index is left out, readers rewrite it."""
+    got = {}
+    for n in ["pull/manifest.json"] + [n for n in install if not n.endswith("-shm")]:
+        p = nd / n
+        if p.is_dir():
+            for q in p.rglob("*"):
+                if q.is_file():
+                    got[q.relative_to(nd).as_posix()] = _ident(q)
+        elif p.is_file():
+            got[n] = _ident(p)
+    return got
+
+
 def _owned(nd, parts):
     """{path relative to the run: [size, mtime]} of every file the conversion removes once it is done: the export's
     listed part files and their own zips, export.zip when every member is a listed part, the merged file, the
@@ -596,9 +611,15 @@ def _cleanup_why(nd, j):
     """Why the files a conversion owns may not be removed now ('' when they may): the installed store still holds
     every window and its results read as a whole, nothing but the conversion's own files is in its folders, and
     every owned file left is the very one it recorded (one already removed is fine)."""
-    own, wins = j.get("owned"), j.get("windows")
-    if not isinstance(own, dict) or not isinstance(wins, list):
+    own, wins, gen, install = j.get("owned"), j.get("windows"), j.get("installed"), j.get("install")
+    if not isinstance(own, dict) or not isinstance(wins, list) or not isinstance(gen, dict) \
+            or not isinstance(install, list) or not all(_name_ok(n, _INSTALLS) for n in install):
         return "its conversion record is incomplete"
+    try:
+        if _installed(nd, install) != gen:          # first: before anything here opens the stores
+            return "its installed store or results changed or went missing since they were proven"
+    except OSError as e:
+        return f"its installed results can't be read ({e})"
     for rel, ident in own.items():
         parts = rel.split("/") if isinstance(rel, str) else [".."]
         if ".." in parts or "" in parts or ":" in rel or "\\" in rel \
@@ -665,8 +686,9 @@ def convert_export(run_dir, stop=None, log=None):
     exactly the records the export saved, and the rebuilt results are whole and hold every payload (with its
     requests, times and sources) and findings record the old ones did, are they installed: the old ones are moved
     aside first and a journal records each step, so an interrupted install is undone on the next call. Then, the
-    export checked unchanged once more, the files the conversion owns are recorded and removed (a resumed removal
-    checks the installed store and each file again). A run that already has a window-by-window store it did not
+    export checked unchanged once more, the files the conversion owns and the installed generation it proved are
+    recorded, and the owned files removed (a resumed removal requires that generation unchanged and checks each
+    owned file again). A run that already has a window-by-window store it did not
     make is refused. stop() between windows stops it (the store kept so far is resumed while the export is
     unchanged). Returns {converted, removed, aborted, failed, reason}."""
     from voyager import findings_store
@@ -802,7 +824,7 @@ def convert_export(run_dir, stop=None, log=None):
     why = _preserved(old, nd, stage / COMPARE_DB)
     if why:
         return fail(why, drop_stage=False)
-    j.update(state="cleaning", owned=_owned(nd, parts),
+    j.update(state="cleaning", owned=_owned(nd, parts), installed=_installed(nd, j["install"]),
              windows=[{"n": int(w["n"]), "records": int(w.get("records") or 0)} for w in man["windows"]])
     _write_json(jp, j)
     return clean(j)

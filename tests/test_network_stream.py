@@ -331,6 +331,41 @@ class StreamTest(unittest.TestCase):
         self.assertIn("store", res["reason"])
         self.assertEqual(self._files(bd), before)
 
+    def test_old_export_resumed_cleanup_needs_the_installed_results_it_proved(self):
+        """#9: a cleanup stopped once it was recorded removes nothing when the installed results it proved were
+        removed, or their store, pull manifest or attack groups changed since."""
+        import shutil as sh
+        src = Path(self.tmp.name, "network", "old")
+        self.batch(src)
+        with unittest.mock.patch.object(network_stream, "_cleanup", side_effect=SystemExit("killed")):
+            with self.assertRaises(SystemExit):
+                network_stream.convert_export(src)
+
+        def sql(db, q):
+            con = sqlite3.connect(db)
+            con.execute(q)
+            con.commit()
+            con.close()
+
+        def gone(d):
+            (d / "attack.db").unlink()
+            sh.rmtree(d / findings_store.FOLDER)
+        changes = {"results removed": gone,
+                   "window bounds": lambda d: sql(d / "stream.db", "UPDATE pull_window SET earliest = earliest + 60"),
+                   "pull manifest": lambda d: (d / "pull" / "manifest.json").write_text("{}", encoding="utf-8"),
+                   "attack groups": lambda d: sql(d / "attack.db", "DELETE FROM grp")}
+        for i, (what, change) in enumerate(changes.items()):
+            bd = Path(self.tmp.name, "network", f"c{i}")
+            sh.copytree(src, bd)
+            change(bd)
+            before = self._files(bd)
+            res = network_stream.convert_export(bd)
+            self.assertTrue(res["failed"], what)
+            self.assertEqual(self._files(bd), before, what)
+        res = network_stream.convert_export(src)                   # unchanged: the cleanup finishes
+        self.assertFalse(res["failed"], res)
+        self.assertFalse((src / "export").exists())
+
     def test_old_export_preservation_needs_the_attack_evidence_and_whole_findings(self):
         """#9 B2: converted results without the attack groups, or whose summary declares a list that is not there,
         don't count as holding the earlier ones."""
