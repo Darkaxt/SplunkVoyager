@@ -295,7 +295,7 @@ def cmd_seed(args):
                   f"*** Continuing with THAT range, not {args.earliest} -> {args.latest}.\n"
                   f"*** To search the new range, add --reset-range (redoes this value only) or use a new case folder.\n",
                   file=sys.stderr)
-    legacy = "variants" not in sd and (Path(args.case) / "seeds" / sd["slug"] / "stage1").is_dir()
+    legacy = as_given(args.case, sd)
     if legacy:
         print("This seed was started by an earlier version: keeping its original search (IOC as given) so it resumes.")
     var = [("as given", ioc)] if (args.no_variants or legacy) else list(variants(ioc))
@@ -660,6 +660,29 @@ def _add_groups(cdir, case, sds, avoid=()):
     return made
 
 
+def as_given(cdir, sd):
+    """A single seed started before variants were recorded: it was searched, and resumes, as given."""
+    return "variants" not in sd and bool(sd.get("slug")) and (Path(cdir) / "seeds" / sd["slug"] / "stage1").is_dir()
+
+
+def seed_command(argv):
+    """(command, values, options) of a mapper step as any version recorded it, else None: the root script's
+    `seed <case> <value> options` (until 30 Nov) and `seeds <case> <values...> options` (1-4 Dec), then
+    `seeds <case> options -- values` by the root script and, since 9 Dec, by `-m voyager.pivot_graph`."""
+    argv = [str(a) for a in argv]
+    i = next((k for k, a in enumerate(argv) if a == "voyager.pivot_graph" or Path(a).name == "pivot_graph.py"), None)
+    if i is None or len(argv) < i + 3:
+        return None
+    cmd, rest = argv[i + 1], argv[i + 3:]
+    if "--" in rest:
+        stop = rest.index("--")
+        return cmd, rest[stop + 1:], rest[:stop]
+    if cmd == "seed":
+        return cmd, rest[:1], rest[1:]
+    k = next((k for k, a in enumerate(rest) if a.startswith("-")), len(rest))
+    return cmd, rest[:k], rest[k:]
+
+
 def _job_options(cdir, sd):
     """(options, None) of the workbench jobs that made the search of seed `sd`, for searches made before
     definitions were kept: "seeds" jobs naming the value after "--" over the seed's own range (a recreate job or
@@ -672,17 +695,13 @@ def _job_options(cdir, sd):
         except (OSError, ValueError):
             continue
         for st in job.get("steps") or []:
-            argv = [str(a) for a in (st.get("argv") or [])]
-            if "voyager.pivot_graph" not in argv or "--" not in argv:
-                continue
-            i = argv.index("voyager.pivot_graph") + 1
-            stop = argv.index("--")
-            if argv[i:i + 1] != ["seeds"] or sd["value"] not in argv[stop + 1:]:
+            parsed = seed_command(st.get("argv") or [])
+            if not parsed or parsed[0] not in ("seed", "seeds") or sd["value"] not in parsed[1]:
                 continue
             ap = argparse.ArgumentParser(add_help=False, exit_on_error=False)
             _seed_options(ap)
             try:
-                ns, _ = ap.parse_known_args(argv[i + 2:stop])
+                ns, _ = ap.parse_known_args(parsed[2])
             except (argparse.ArgumentError, SystemExit, ValueError):
                 return None, "the options it was searched with (a job that searched it can't be read)"
             if (ns.earliest, ns.latest) != (sd.get("earliest"), sd.get("latest")):
@@ -721,6 +740,7 @@ def legacy_definition(cdir, case, sd):
         return None, " and ".join(missing)
     out = search_definition(ns, None, None)
     out["earliest"], out["latest"] = bounds
+    out["no_variants"] = out["no_variants"] or as_given(cdir, sd)
     return out, None
 
 

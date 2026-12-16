@@ -10,7 +10,7 @@ from app.services import workbench as wb
 from voyager import jobrun
 
 
-def make_run(inv, *, transport=True, layout="export", legacy=False):
+def make_run(inv, *, transport=True, layout="export", legacy=False, low_memory=True, endpoint=True):
     jid = "network-example"
     nd = inv / "network" / jid
     (nd / layout).mkdir(parents=True)
@@ -23,16 +23,30 @@ def make_run(inv, *, transport=True, layout="export", legacy=False):
     argv = ["python", "-m", "voyager.network_feed", "stream", str(nd),
             "--query", "@" + str(nd / "query.spl"), "--chunk", "1d"]
     if legacy:
-        argv = ["python", "splunk_export.py", "--base", "https://splunk.example.com", "--locale", "en-US",
-                "run", "@" + str(nd / "query.spl"), "--out-dir", str(nd / "export"), "-f", "jsonl",
-                "--chunk", "1d", "--max-jobs", "2"]
+        # the export-era shape (25 Nov .. Dec): the root exporter, --base/--locale before "run"
+        argv = ["python", "splunk_export.py"] + (
+            ["--base", "https://splunk.example.com", "--locale", "en-US"] if endpoint else []) + [
+                "run", "@" + str(nd / "query.spl"), "--earliest", "-1h", "--latest", "now", "--chunk", "1d",
+                "--out-dir", str(nd / "export"), "-f", "jsonl", "--max-jobs", "2"]
     elif transport:
         argv += ["--base", "https://splunk.example.com", "--locale", "en-US", "--max-jobs", "2"]
     jobrun.write(inv / "jobs" / jid / "job.json", {
         "kind": "network", "title": "Example network", "status": "done", "steps": [{"name": "Pull", "argv": argv}],
-        "meta": {"base": spl, "extract": "", "fields": {}, "chunk": "1d", "spl": spl, "low_memory": legacy}})
+        "meta": {"base": spl, "extract": "", "fields": {}, "chunk": "1d", "spl": spl,
+                 **({"low_memory": legacy} if low_memory else {})}})
     (nd / "stream.db").write_bytes(b"old")
     return nd
+
+
+def as_committed_legacy(inv):
+    """The saved rebuild as an earlier version committed it: its export-era run replayed by the old exporter."""
+    from voyager import rebuild
+
+    mark = jobrun.read(inv / rebuild.MARK)
+    for plan in mark["network"]:
+        plan["legacy"] = True
+        plan.pop("bind", None)
+    jobrun.write(inv / rebuild.MARK, mark)
 
 
 def start(inv):
@@ -125,6 +139,7 @@ def test_export_only_replays_original_options_and_resumes_after_export(tmp_path,
     part = nd / "export" / "part-0000.jsonl"
     part.write_text("old", encoding="utf-8")
     jid = start(tmp_path)
+    as_committed_legacy(tmp_path)
     attempts = []
 
     def runner(argv, **kwargs):
@@ -262,18 +277,16 @@ def test_legacy_replay_rejects_unowned_pack_paths_before_discard_and_on_resume(t
     monkeypatch.setattr(wb.core, "inv_dir", lambda _: tmp_path)
     nd = make_run(tmp_path, legacy=True)
     path = nd / "export" / "part-0000.jsonl.zip"
+    jid = start(tmp_path)
+    as_committed_legacy(tmp_path)
     with zipfile.ZipFile(path, "w") as z:
         z.writestr("notes.txt", "keep")
-    with pytest.raises(RuntimeError, match="part-0000.jsonl.zip"):
-        start(tmp_path)
+    with mock.patch.object(rebuild.subprocess, "run") as launch, pytest.raises(RuntimeError, match=path.name):
+        rebuild.run(tmp_path, jid)
+    launch.assert_not_called()
     assert (nd / "stream.db").is_file()
     path.unlink()
     path = path.with_suffix(".zip.tmp")
-    path.write_text("keep", encoding="utf-8")
-    with pytest.raises(RuntimeError, match="part-0000.jsonl.zip.tmp"):
-        start(tmp_path)
-    path.unlink()
-    jid = start(tmp_path)
     path.write_text("keep", encoding="utf-8")
     with mock.patch.object(rebuild.subprocess, "run") as launch, pytest.raises(RuntimeError, match=path.name):
         rebuild.run(tmp_path, jid)
@@ -302,6 +315,8 @@ def test_replay_refuses_unowned_manifest_temp_after_discard(tmp_path, monkeypatc
     layout = "export" if legacy else "pull"
     nd = make_run(tmp_path, layout=layout, legacy=legacy)
     jid = start(tmp_path)
+    if legacy:
+        as_committed_legacy(tmp_path)
     with mock.patch.object(rebuild, "replay_network", side_effect=InterruptedError):
         with pytest.raises(InterruptedError):
             rebuild.run(tmp_path, jid)
@@ -632,6 +647,8 @@ def test_rebuild_uses_the_python_executable_for_nested_steps_on_resume(tmp_path,
     monkeypatch.setattr(wb.core, "inv_dir", lambda _: tmp_path)
     make_run(tmp_path, layout="export" if legacy else "pull", legacy=legacy)
     jid = start(tmp_path)
+    if legacy:
+        as_committed_legacy(tmp_path)
     attempted = []
     repeats = []
 
@@ -673,6 +690,7 @@ def test_rebuild_resumes_its_interrupted_slice_merge(tmp_path, monkeypatch):
     monkeypatch.setattr(wb.core, "inv_dir", lambda _: tmp_path)
     nd = make_run(tmp_path, legacy=True)
     jid = start(tmp_path)
+    as_committed_legacy(tmp_path)
     dest = nd / "analysis.json"
     interrupted = False
     monkeypatch.setattr(runner, "_attack_cats", lambda _: set())
@@ -709,3 +727,232 @@ def test_pending_conversion_must_resolve_before_rebuild(tmp_path, monkeypatch):
     assert (nd / "stream.db").exists()
     (nd / network_stream.JOURNAL).unlink()
     assert start(tmp_path)
+
+
+BINDING = {"base": "https://splunk.example.com", "locale": "en-US", "app": "example", "max_jobs": 2, "poll": 15,
+           "quota_mb": 0}
+
+
+@pytest.mark.parametrize("low_memory", [False, True], ids=["26-nov-no-low-memory", "27-nov-low-memory"])
+def test_export_era_run_replays_once_into_a_streamed_pull_and_binds_it(tmp_path, monkeypatch, low_memory):
+    from voyager import rebuild
+
+    monkeypatch.setattr(wb.core, "inv_dir", lambda _: tmp_path)
+    nd = make_run(tmp_path, legacy=True, low_memory=low_memory)
+    part = nd / "export" / "part-0000.jsonl"
+    part.write_text("old", encoding="utf-8")
+    (nd / "requests.jsonl.gz").write_bytes(b"old")
+    original = jobrun.read(tmp_path / "jobs" / nd.name / "job.json")["steps"]
+    jid = start(tmp_path)
+    with mock.patch.object(rebuild.subprocess, "run") as launch, \
+            mock.patch.object(rebuild.network_stream, "stream", return_value=0) as stream, \
+            mock.patch.object(rebuild, "refresh", return_value=set()):
+        rebuild.run(tmp_path, jid)
+    launch.assert_not_called()
+    stream.assert_called_once_with(nd, "@" + str(nd / "query.spl"), "1730000000", "1730003600", "1d", **BINDING)
+    man = jobrun.read(nd / "pull" / "manifest.json")
+    assert [(w["n"], w["earliest"], w["latest"]) for w in man["windows"]] == [(0, 1730000000, 1730003600)]
+    assert man["app"] == "example" and man["rebuild_owner"]
+    assert not (nd / "export" / "manifest.json").exists() and not part.exists()
+    assert not (nd / "requests.jsonl.gz").exists() and not (nd / "stream.db").exists()
+    job = jobrun.read(tmp_path / "jobs" / nd.name / "job.json")
+    assert job["meta"]["rebuild_transport"] == BINDING
+    assert job["steps"] == original  # the historical command stays as provenance
+
+    # The next rebuild reads the binding, not the export-era command.
+    (nd / "stream.db").write_bytes(b"new")
+    plan = rebuild.prepare(tmp_path)["network"][0]
+    assert plan["transport"] == BINDING and not plan["legacy"] and not plan.get("bind")
+    job["meta"]["rebuild_transport"] = {**BINDING, "app": "other_example"}
+    jobrun.write(tmp_path / "jobs" / nd.name / "job.json", job)
+    with pytest.raises(RuntimeError, match="Example network.*app"):
+        rebuild.prepare(tmp_path)
+
+
+def test_export_era_run_without_a_recorded_endpoint_keeps_every_result(tmp_path, monkeypatch):
+    monkeypatch.setattr(wb.core, "inv_dir", lambda _: tmp_path)
+    nd = make_run(tmp_path, legacy=True, endpoint=False)
+    with pytest.raises(RuntimeError, match="Example network.*transport"):
+        start(tmp_path)
+    assert (nd / "stream.db").read_bytes() == b"old" and (nd / "export" / "manifest.json").is_file()
+
+
+def _stage(nd):
+    stage = nd / ".convert"
+    (stage / "findings").mkdir(parents=True)
+    owned = [stage / n for n in ("source.json", "stream.db", "stream.db-wal", "stream.db-shm")]
+    owned.append(stage / "findings" / "summary.json")
+    for p in owned:
+        p.write_bytes(b"stage")
+    return stage, owned
+
+
+def test_owned_conversion_stage_is_discarded_and_its_unknown_files_kept(tmp_path, monkeypatch):
+    from voyager import rebuild
+
+    monkeypatch.setattr(wb.core, "inv_dir", lambda _: tmp_path)
+    nd = make_run(tmp_path, legacy=True)
+    stage, owned = _stage(nd)
+    notes = stage / "notes.txt"
+    notes.write_text("keep", encoding="utf-8")
+    calls = []
+
+    def scratch(run_dir, *, verify_source=True):
+        calls.append((run_dir, verify_source))
+        return list(owned), [notes]
+
+    monkeypatch.setattr(rebuild.network_stream, "convert_scratch", scratch, raising=False)
+    jid = start(tmp_path)
+    assert calls == [(nd, False)]
+    with mock.patch.object(rebuild.network_stream, "stream", return_value=0), \
+            mock.patch.object(rebuild, "refresh", return_value=set()):
+        rebuild.run(tmp_path, jid)
+    assert not any(p.exists() for p in owned) and not (stage / "findings").exists()
+    assert notes.read_text(encoding="utf-8") == "keep"
+    result = jobrun.read(tmp_path / "jobs" / jid / "rebuild-result.json")
+    assert result["unknown"] == ["network/network-example/.convert/notes.txt"]
+
+
+def test_owned_conversion_stage_without_unknowns_leaves_no_folder(tmp_path, monkeypatch):
+    from voyager import rebuild
+
+    monkeypatch.setattr(wb.core, "inv_dir", lambda _: tmp_path)
+    nd = make_run(tmp_path, legacy=True)
+    stage, owned = _stage(nd)
+    monkeypatch.setattr(rebuild.network_stream, "convert_scratch", lambda _nd, *, verify_source=True: (owned, []),
+                        raising=False)
+    jid = start(tmp_path)
+    with mock.patch.object(rebuild.network_stream, "stream", return_value=0), \
+            mock.patch.object(rebuild, "refresh", return_value=set()):
+        rebuild.run(tmp_path, jid)
+    assert not stage.exists()
+
+
+@pytest.mark.parametrize("case", ["refused", "journal", "old", "no-helper"])
+def test_conversion_stage_that_is_not_provably_owned_keeps_every_result(tmp_path, monkeypatch, case):
+    from voyager import network_stream, rebuild
+
+    monkeypatch.setattr(wb.core, "inv_dir", lambda _: tmp_path)
+    nd = make_run(tmp_path, legacy=True)
+    stage, owned = _stage(nd)
+    helper = mock.Mock(side_effect=ValueError("its stage holds a link"))
+    if case == "no-helper":
+        monkeypatch.delattr(rebuild.network_stream, "convert_scratch", raising=False)
+    else:
+        monkeypatch.setattr(rebuild.network_stream, "convert_scratch", helper, raising=False)
+    if case == "journal":
+        jobrun.write(nd / network_stream.JOURNAL, {"state": "installing"})
+    if case == "old":
+        (nd / network_stream.OLD_DIR).mkdir()
+    why = {"refused": "stage holds a link"}.get(case, "conversion")
+    with pytest.raises(RuntimeError, match=f"Example network.*{why}"):
+        start(tmp_path)
+    assert all(p.read_bytes() == b"stage" for p in owned) and (nd / "stream.db").read_bytes() == b"old"
+    if case in ("journal", "old"):
+        helper.assert_not_called()
+    if case == "journal":
+        assert jobrun.read(nd / network_stream.JOURNAL) == {"state": "installing"}
+
+
+def test_committed_legacy_rebuild_whose_replay_never_started_continues(tmp_path, monkeypatch):
+    """A rebuild an earlier version committed past its discard is never stranded behind its mark."""
+    from voyager import rebuild
+
+    monkeypatch.setattr(wb.core, "inv_dir", lambda _: tmp_path)
+    make_run(tmp_path, legacy=True)
+    jid = start(tmp_path)
+    as_committed_legacy(tmp_path)
+    with mock.patch.object(rebuild.subprocess, "run") as launch, \
+            mock.patch.object(rebuild, "refresh", return_value=set()):
+        rebuild.run(tmp_path, jid)
+    assert any("voyager.splunk_export" in c.args[0] for c in launch.call_args_list)
+    assert not (tmp_path / rebuild.MARK).exists()
+
+
+SHAPES = {
+    # 25-30 Nov (aa2b8cb): one value per step, the root script
+    "seed": lambda ed, v: ["python", "pivot_graph.py", "seed", str(ed), v, "--earliest", LO, "--latest", HI,
+                           "--max-events", "1000", *COMMON, "--include", "web"],
+    # 1-4 Dec (abfea47, bbbbe6c): the values before the options, no "--"
+    "seeds-positional": lambda ed, v: ["python", "pivot_graph.py", "seeds", str(ed), v, "--earliest", LO,
+                                       "--latest", HI, "--max-events", "1000", *COMMON, "--include", "web"],
+    # before 9 Dec: options with "=", the values after "--"
+    "seeds-dashdash": lambda ed, v: ["python", "pivot_graph.py", "seeds", str(ed), f"--earliest={LO}", f"--latest={HI}",
+                                     "--max-events", "1000", *COMMON, "--include=web", "--", v],
+    # since 9 Dec (3755afa)
+    "module": lambda ed, v: ["python", "-m", "voyager.pivot_graph", "seeds", str(ed), f"--earliest={LO}",
+                             f"--latest={HI}", "--max-events", "1000", *COMMON, "--include=web", "--", v],
+}
+# absolute bounds: the root parser of that time took no separate relative value
+LO, HI = "1730000000", "1730604800"
+COMMON = ["--base", "https://splunk.example.com", "--locale", "en-US", "--max-jobs", "2", "--app", "example"]
+
+
+def _historical_seed(inv, shape, *, variants=None):
+    ed = inv / "entities"
+    value = "192.0.2.10"
+    sd = {"value": value, "slug": "192-0-2-10", "earliest": LO, "latest": HI}
+    if variants is not None:
+        sd["variants"] = variants
+    stage1 = ed / "seeds" / sd["slug"] / "stage1"
+    stage1.mkdir(parents=True)
+    jobrun.write(stage1 / "manifest.json", {"earliest": 1730000000, "latest": 1730604800, "app": "example"})
+    jobrun.write(inv / "jobs" / "entities-example" / "job.json", {
+        "kind": "entities", "status": "done", "steps": [{"name": "Search", "argv": SHAPES[shape](ed, value)}]})
+    return ed, {"seeds": [sd]}, sd
+
+
+@pytest.mark.parametrize("shape", list(SHAPES))
+def test_historical_entity_searches_are_read_with_their_recorded_options(tmp_path, shape):
+    from voyager import pivot_graph as pg, rebuild
+
+    ed, case, sd = _historical_seed(tmp_path, shape)
+    definition, why = pg.legacy_definition(ed, case, sd)
+    assert why is None
+    assert (definition["earliest"], definition["latest"]) == (1730000000, 1730604800)
+    assert definition["max_events"] == 1000 and definition["include"] == ["web"]
+    assert definition["no_variants"] is True  # started before variants were recorded: searched as given
+    jobs = [jobrun.read(tmp_path / "jobs" / "entities-example" / "job.json")]
+    transport = rebuild._entity_transport(jobs, ed / "seeds" / sd["slug"], [sd], definition)
+    assert {k: transport[k] for k in BINDING if k != "quota_mb"} == {k: v for k, v in BINDING.items() if k != "quota_mb"}
+
+
+def test_historical_single_with_recorded_variants_keeps_them(tmp_path):
+    from voyager import pivot_graph as pg
+
+    ed, case, sd = _historical_seed(tmp_path, "seed", variants=["as given", "defanged"])
+    definition, why = pg.legacy_definition(ed, case, sd)
+    assert why is None and definition["no_variants"] is False
+
+
+def test_search_without_a_surviving_job_or_definition_is_left_alone(tmp_path):
+    from voyager import pivot_graph as pg
+
+    ed, case, sd = _historical_seed(tmp_path, "seed")
+    (tmp_path / "jobs" / "entities-example" / "job.json").unlink()
+    definition, why = pg.legacy_definition(ed, case, sd)
+    assert definition is None and "options it was searched with" in why
+
+
+def test_one_case_with_export_era_network_and_first_mapper_histories_prepares_exactly(tmp_path, monkeypatch):
+    """26 Nov network run (no low_memory) beside a 30 Nov single-value mapper search, as those versions left them."""
+    from voyager import rebuild
+
+    monkeypatch.setattr(wb.core, "inv_dir", lambda _: tmp_path)
+    nd = make_run(tmp_path, legacy=True, low_memory=False)
+    ed, case, sd = _historical_seed(tmp_path, "seed")
+    jobrun.write(ed / "case.json", case)
+    part = ed / "seeds" / sd["slug"] / "stage1" / "part-0000.jsonl"
+    part.write_text("old", encoding="utf-8")
+    plan = rebuild.prepare(tmp_path)
+    net = plan["network"][0]
+    assert net["bind"] and not net["legacy"] and net["transport"] == BINDING
+    assert net["windows"] == [[0, 1730000000, 1730003600]]
+    (gid, transport), = plan["entity"]
+    assert (transport["base"], transport["locale"], transport["app"]) == ("https://splunk.example.com", "en-US",
+                                                                           "example")
+    search = plan["case"]["groups"][gid]["search"]
+    assert (search["earliest"], search["latest"]) == (1730000000, 1730604800)
+    assert search["no_variants"] is True and search["max_events"] == 1000 and search["include"] == ["web"]
+    assert "entities/seeds/192-0-2-10/stage1/part-0000.jsonl" in {rel for rel, _ in plan["files"]}
+    assert part.read_text(encoding="utf-8") == "old" and (nd / "stream.db").read_bytes() == b"old"

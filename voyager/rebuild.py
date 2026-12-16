@@ -154,6 +154,9 @@ def _arg(args, name):
     return values[0] if values else None
 
 
+_BINDING = ("base", "locale", "app", "max_jobs", "poll")
+
+
 def _transport(args, manifest):
     base, locale, max_jobs = (_arg(args, k) for k in ("--base", "--locale", "--max-jobs"))
     recorded_app = _arg(args, "--app")
@@ -181,15 +184,12 @@ def _entity_transport(jobs, folder, team, definition, *, slice_=False, label=Non
         if added and job.get("started") and job.get("ended") and not job["started"] <= added <= job["ended"]:
             continue
         for step in job.get("steps") or []:
-            argv = step.get("argv") or []
-            if "voyager.pivot_graph" not in argv:
+            parsed = pg.seed_command(step.get("argv") or [])
+            if not parsed:
                 continue
-            i = argv.index("voyager.pivot_graph") + 1
-            cmd = argv[i]
-            stop = argv.index("--") if "--" in argv else len(argv)
-            args = argv[i + 2:stop]
+            cmd, named, args = parsed
             if slice_:
-                if cmd != "extend" or (stop < len(argv) and not values.intersection(argv[stop + 1:])):
+                if cmd != "extend" or ("--" in step["argv"] and not values.intersection(named)):
                     continue
                 lo, hi = _arg(args, "--earliest"), _arg(args, "--latest")
                 try:
@@ -200,7 +200,7 @@ def _entity_transport(jobs, folder, team, definition, *, slice_=False, label=Non
                 if not matches:
                     continue
             else:
-                if cmd != "seeds" or not values.issubset(argv[stop + 1:]):
+                if cmd not in ("seed", "seeds") or not values.issubset(named):
                     continue
                 one = team[0]
                 lo, hi = _arg(args, "--earliest"), _arg(args, "--latest")
@@ -215,8 +215,9 @@ def _entity_transport(jobs, folder, team, definition, *, slice_=False, label=Non
                     ns, _ = parser.parse_known_args(args)
                 except (argparse.ArgumentError, SystemExit) as e:
                     raise ValueError("original search options could not be read") from e
-                if any(definition[k] != v for k, v in pg.search_definition(ns, None, None).items()
-                       if k not in ("earliest", "latest")):
+                expected = pg.search_definition(ns, None, None)
+                expected["no_variants"] = expected["no_variants"] or pg.as_given(folder.parent.parent, one)
+                if any(definition[k] != v for k, v in expected.items() if k not in ("earliest", "latest")):
                     continue
             t = _transport(args, manifest)
             t.update({k: _arg(args, "--" + k) for k in ("db", "cookies", "exporter")})
@@ -345,7 +346,8 @@ def _network_plan(nd, job, jobs):
     from voyager import splunk_export
 
     meta = job.get("meta") or {}
-    if job.get("kind") != "network" or not {"base", "extract", "fields", "chunk", "spl", "low_memory"} <= meta.keys():
+    # low_memory only steered the export-era analysis (27 Nov on); a streamed replay does not use it
+    if job.get("kind") != "network" or not {"base", "extract", "fields", "chunk", "spl"} <= meta.keys():
         raise ValueError("missing saved network definition")
     query = owned.checked(nd, "query.spl").read_text(encoding="utf-8")
     if not query.strip() or query != meta["spl"]:
@@ -370,6 +372,7 @@ def _network_plan(nd, job, jobs):
     man, windows = manifests[0]
     if any(sorted(other) != sorted(windows) for _, other in manifests[1:]):
         raise ValueError("network manifests disagree on saved windows")
+    binding = meta.get("rebuild_transport")
     commands = []
     for step in job.get("steps") or []:
         args = step.get("argv") or []
@@ -378,26 +381,39 @@ def _network_plan(nd, job, jobs):
             and "run" in args
         ):
             commands.append(args)
+    if binding is not None:
+        # a run an earlier rebuild replayed by a streamed pull: its saved transport, checked against its manifest
+        if not isinstance(binding, dict) or set(binding) != {*_BINDING, "quota_mb"} \
+                or not all(isinstance(binding[k], str) and binding[k] for k in ("base", "locale", "app")) \
+                or not all(type(binding[k]) is int for k in ("max_jobs", "poll", "quota_mb")):
+            raise ValueError("saved replay transport is invalid")
+        if man.get("app") and binding["app"] != man["app"]:
+            raise ValueError("saved replay transport app disagrees with the manifest")
+        commands = [[]]
     if len(commands) != 1:
         raise ValueError("original transport job is missing or ambiguous")
     args = commands[0]
-    legacy = "stream" not in args
-    if _arg(args, "--chunk") != meta["chunk"]:
+    legacy = binding is None and "stream" not in args
+    if binding is None and _arg(args, "--chunk") != meta["chunk"]:
         raise ValueError("saved chunk options disagree")
     if legacy:
         query_arg = args[args.index("run") + 1]
         dest = _arg(args, "--out-dir")
         if not dest or Path(dest).resolve() != (nd / "export").resolve():
             raise ValueError("original export destination does not belong to this run")
-    else:
+    elif binding is None:
         query_arg = _arg(args, "--query")
         if Path(args[args.index("stream") + 1]).resolve() != nd.resolve():
             raise ValueError("original stream destination does not belong to this run")
-    if not query_arg or not query_arg.startswith("@") or Path(query_arg[1:]).resolve() != (nd / "query.spl").resolve():
+    if binding is None and (not query_arg or not query_arg.startswith("@")
+                            or Path(query_arg[1:]).resolve() != (nd / "query.spl").resolve()):
         raise ValueError("original transport does not point to the saved query")
-    transport = _transport(args, man)
+    if binding is not None:
+        transport = dict(binding)
+    else:
+        transport = _transport(args, man)
+        transport["quota_mb"] = 0 if legacy else int(_arg(args, "--quota-mb") or 0)
     if not legacy:
-        transport["quota_mb"] = int(_arg(args, "--quota-mb") or 0)
         for extender in jobs:
             m = extender.get("meta") or {}
             if m.get("target") != nd.name or not m.get("extend_network"):
@@ -411,8 +427,8 @@ def _network_plan(nd, job, jobs):
     if any(os.path.lexists(nd / p) for p in (f".slices-analysis-rebuild-{owner}",
                                              f"requests.jsonl.gz.buckets-rebuild-{owner}")):
         raise ValueError("rebuild working directory already exists")
-    return {"id": nd.name, "meta": meta, "transport": transport, "windows": windows, "legacy": legacy,
-            "search_level": man.get("search_level", "fast"), "format": man.get("format") or "jsonl",
+    return {"id": nd.name, "meta": meta, "transport": transport, "windows": windows, "legacy": False,
+            "bind": legacy, "search_level": man.get("search_level", "fast"), "format": man.get("format") or "jsonl",
             "args": args, "replay": owner}
 
 
@@ -561,7 +577,7 @@ def prepare(inv):
         for p in folder.iterdir() if folder.is_dir() else ():
             if p not in bound_roots and p.is_dir() and not owned.linked(p.lstat()) and owned.search_files(p):
                 errors.append(f"{sub}/{p.name}: saved results have no matching search definition")
-    networks, roots = [], []
+    networks, roots, stages = [], [], []
     ns = owned.checked(inv, "network")
     for nd in sorted(ns.iterdir()) if ns.is_dir() else ():
         if not nd.is_dir():
@@ -569,11 +585,17 @@ def prepare(inv):
         job = jobs.get(nd.name, {})
         try:
             owned.checked(inv, nd.relative_to(inv))
-            if any(os.path.lexists(nd / p) for p in (network_stream.JOURNAL, network_stream.CONVERT_DIR,
-                                                     network_stream.OLD_DIR)):
+            if any(os.path.lexists(nd / p) for p in (network_stream.JOURNAL, network_stream.OLD_DIR)):
                 raise ValueError("pending conversion must be resolved first")
+            stage = []
+            if os.path.lexists(nd / network_stream.CONVERT_DIR):
+                scratch = getattr(network_stream, "convert_scratch", None)
+                if scratch is None:
+                    raise ValueError("pending conversion must be resolved first")
+                stage = scratch(nd, verify_source=False)[0]   # its unknown files are kept and listed
             networks.append(_network_plan(nd, job, list(jobs.values())))
             roots.append(nd)
+            stages.append(stage)
         except (KeyError, TypeError, ValueError, OSError, RuntimeError) as e:
             errors.append(f"{job.get('title') or nd.name}: {e}")
     for jid, job in jobs.items():
@@ -590,8 +612,8 @@ def prepare(inv):
     )]
     for root in entity_roots:
         files += owned.search_files(root)
-    for root, plan in zip(roots, networks):
-        owned_files = _network_files(root)
+    for root, plan, stage in zip(roots, networks, stages):
+        owned_files = _network_files(root) + list(stage)
         _check_replay_destinations(root, plan, set(owned_files))
         files += owned_files
     entries = owned.inventory(inv, files)
@@ -658,8 +680,11 @@ def replay_network(inv, plan, checkpoint):
                                    **plan["transport"])
         if rc:
             raise RuntimeError(f"Network replay did not finish: {nd.name}")
+        if plan.get("bind"):
+            _bind(inv, plan)
         return
-    # Export-era runs keep their original exporter and low-memory analysis path. The manifest fixes the window plan.
+    # Only a rebuild an earlier version committed still replays an export-era run with its original exporter and
+    # analysis (no new one does): continued, never stranded behind its mark. The manifest fixes the window plan.
     from app.services.workbench import _analysis_steps
     args = plan["args"]
     prefix = [sys.executable, "-m", "voyager.splunk_export"]
@@ -673,6 +698,15 @@ def replay_network(inv, plan, checkpoint):
         subprocess.run(jobrun.resolve_argv(commands[i]), check=True, env=env)
         plan["step"] = i + 1
         checkpoint()
+
+
+def _bind(inv, plan):
+    """Record the streamed replay's transport on the export-era job; its historical command stays as provenance."""
+    with admission(inv):
+        path = owned.checked(inv, f"jobs/{plan['id']}/job.json")
+        job = jobrun.read(path)
+        job.setdefault("meta", {})["rebuild_transport"] = dict(plan["transport"])
+        jobrun.write(path, job)
 
 
 def _restore(ed, marks):
@@ -713,6 +747,8 @@ def run(inv, jid):
                 _check_replay_destinations(owned.checked(inv, f"network/{plan['id']}"), plan, allowed)
             progress.stage("Discarding inventoried local results")
             owned.finish(inv, mark["files"], inv / CURSOR, jid, remove=discard_file)
+            owned.empty_dirs(inv, [f"network/{plan['id']}/{network_stream.CONVERT_DIR}/{sub}"
+                                   for plan in mark["network"] for sub in ("findings", "")])
             jobrun.write(result_path.with_name("rebuild-discard.json"), {
                 "files": [rel for rel, _ in mark["files"]], "deleted": len(mark["files"]), "legacy_parts": mark["parts"],
             })

@@ -379,3 +379,57 @@ class NetworkPendingIntegrityTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class NetworkExtendKeepsTheRunsEndpointTests(unittest.TestCase):
+    """An extension pulls from the run's own endpoint: a rebuild's saved binding, else the run's recorded stream
+    command; changed settings never move it elsewhere (and never break the run's next rebuild)."""
+
+    def _run(self, tmp, job_extra):
+        invs, inv, _ed = _inv(tmp, "inv-net-pin")
+        jid = "network-20261201-020202"
+        nd = inv / "network" / jid
+        (nd / "pull").mkdir(parents=True)
+        (inv / "jobs" / jid).mkdir(parents=True)
+        job = {"id": jid, "kind": "network", "title": "Shop", "status": "done", "steps": [],
+               "meta": {"base": "index=web", "chunk": "1d"}}
+        for k, v in job_extra.items():
+            job[k] = {**job.get(k, {}), **v} if isinstance(v, dict) else v
+        (inv / "jobs" / jid / "job.json").write_text(json.dumps(job), encoding="utf-8")
+        (nd / "query.spl").write_text("index=web", encoding="utf-8")
+        (nd / "stream.db").write_bytes(b"")
+        (nd / "pull" / "manifest.json").write_text(json.dumps({
+            "query": "index=web", "app": "example", "earliest": T_NOV01, "latest": T_DEC01, "chunk": "1d",
+            "windows": [{"n": 1, "earliest": T_NOV01, "latest": T_DEC01, "state": "done"}]}), encoding="utf-8")
+        moved = ["--base", "https://other.example.com", "--locale", "fr-FR", "--max-jobs", "4", "--app", "moved"]
+        with mock.patch.object(wb.core, "INV_ROOT", invs), \
+             mock.patch.object(wb.core, "_common_export_args", return_value=moved), \
+             mock.patch.object(wb.jobs, "_spawn"), \
+             mock.patch.object(wb.time, "time", return_value=T_DEC05):
+            j2 = wb.extend_network("inv-net-pin", jid, to_now=True)
+        return json.loads((inv / "jobs" / j2 / "job.json").read_text(encoding="utf-8"))["steps"][0]["argv"]
+
+    def test_a_rebuilt_export_era_run_extends_with_its_binding(self):
+        from voyager import rebuild
+
+        binding = {"base": "https://splunk.example.com", "locale": "en-US", "app": "example", "max_jobs": 2,
+                   "poll": 15, "quota_mb": 0}
+        with tempfile.TemporaryDirectory() as tmp:
+            argv = self._run(tmp, {"meta": {"rebuild_transport": binding}})
+        self.assertNotIn("https://other.example.com", argv)
+        self.assertEqual({**rebuild._transport(argv, {"app": "example"}), "quota_mb": 0}, binding)
+
+    def test_a_streamed_run_extends_with_its_recorded_transport(self):
+        from voyager import rebuild
+
+        recorded = ["python", "-m", "voyager.network_feed", "stream", "run-dir", "--query", "@query.spl",
+                    "--chunk", "1d", "--base", "https://splunk.example.com", "--locale", "en-US", "--max-jobs", "2",
+                    "--app", "example"]
+        with tempfile.TemporaryDirectory() as tmp:
+            argv = self._run(tmp, {"steps": [{"name": "Pull", "argv": recorded}]})
+        self.assertEqual(rebuild._transport(argv, {}), rebuild._transport(recorded, {}))
+
+    def test_a_run_without_a_recorded_endpoint_uses_the_settings(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            argv = self._run(tmp, {})
+        self.assertIn("https://other.example.com", argv)
