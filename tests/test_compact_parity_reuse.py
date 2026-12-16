@@ -57,8 +57,8 @@ class ParityReuseTest(unittest.TestCase):
         self.assertIsNotNone(fresh)
         scans, contents, digests = [], [], []
         with self._spy(detect, "analyse", scans), self._spy(window, "contents", contents), \
-                self._spy(sc, "_report_parity_digest", digests), \
-                mock.patch.object(sc, "_round_budget", return_value=1):
+                self._spy(sc.parity, "_report_parity_digest", digests), \
+                mock.patch.object(sc.prune, "_round_budget", return_value=1):
             res = sc.compact_mapper_db(self.ed)
         self.assertFalse(res["aborted"], res.get("reason"))
         self.assertGreaterEqual(res["rounds"], 3)
@@ -83,8 +83,8 @@ class ParityReuseTest(unittest.TestCase):
                     con.close()
             return out
         with self._spy(detect, "analyse", scans), \
-                mock.patch.object(sc, "_report_parity_digest", side_effect=digest_then_peer_write), \
-                mock.patch.object(sc, "_round_budget", return_value=1):
+                mock.patch.object(sc.parity, "_report_parity_digest", side_effect=digest_then_peer_write), \
+                mock.patch.object(sc.prune, "_round_budget", return_value=1):
             res = sc.compact_mapper_db(self.ed)
         self.assertFalse(res["aborted"], res.get("reason"))
         self.assertGreaterEqual(res["rounds"], 2)

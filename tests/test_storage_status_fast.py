@@ -56,7 +56,7 @@ class StatusDoesNotProveTest(unittest.TestCase):
 
     def test_an_unchecked_run_is_offered_without_proving_it(self):
         calls, wrapped = counting()
-        with mock.patch.object(sc, "_network_removable_inputs", wrapped):
+        with mock.patch.object(sc.network, "_network_removable_inputs", wrapped):
             info = sc.inspect_investigation(self.inv, verify=False)
         self.assertEqual(calls["n"], 0)
         runs = info["legacy_network_runs"]
@@ -66,7 +66,7 @@ class StatusDoesNotProveTest(unittest.TestCase):
     def test_a_kept_verdict_is_used_until_a_file_in_the_run_changes(self):
         self.assertTrue(sc.network_run_verdict(self.nd))
         calls, wrapped = counting()
-        with mock.patch.object(sc, "_network_removable_inputs", wrapped):
+        with mock.patch.object(sc.network, "_network_removable_inputs", wrapped):
             sc.clear_inspection_cache()
             info = sc.inspect_investigation(self.inv, verify=False)
             self.assertEqual(calls["n"], 0)
@@ -124,7 +124,7 @@ class CompactionOutcomeTest(unittest.TestCase):
         self.assertEqual(after["legacy_network_runs"], [])
         self.assertEqual(after["network_runs_not_covered"], ["net-bad"])
         calls, wrapped = counting()
-        with mock.patch.object(sc, "_network_removable_inputs", wrapped):
+        with mock.patch.object(sc.network, "_network_removable_inputs", wrapped):
             sc.compact_investigation(self.inv)
         self.assertEqual(calls["n"], 0)
 
@@ -136,8 +136,8 @@ class CompactionOutcomeTest(unittest.TestCase):
 
     def test_an_unchanged_investigation_is_not_measured_again_later(self):
         sc.inspect_investigation(self.inv, verify=False)
-        with mock.patch.object(sc, "_inspect_investigation_now", side_effect=AssertionError("measured again")), \
-                mock.patch.object(sc.time, "monotonic", return_value=time.monotonic() + 86400):
+        with mock.patch.object(sc.inspection, "_inspect_investigation_now", side_effect=AssertionError("measured again")), \
+                mock.patch.object(time, "monotonic", return_value=time.monotonic() + 86400):
             sc.inspect_investigation(self.inv, verify=False)
 
 
@@ -171,8 +171,8 @@ class StorageRouteTest(unittest.TestCase):
 
     def test_repeated_page_views_do_no_proof_work(self):
         calls, wrapped = counting()
-        with mock.patch.object(sc, "_network_removable_inputs", wrapped), \
-                mock.patch.object(sc, "_attack_db_info", side_effect=AssertionError("proof on a page view")):
+        with mock.patch.object(sc.network, "_network_removable_inputs", wrapped), \
+                mock.patch.object(sc.network, "_attack_db_info", side_effect=AssertionError("proof on a page view")):
             for _ in range(3):
                 r = self.c.get("/api/inv/case/storage")
                 self.assertEqual(r.status_code, 200)
@@ -183,7 +183,7 @@ class StorageRouteTest(unittest.TestCase):
         def slow(nd):
             time.sleep(3)
             return set(), set()
-        with mock.patch.object(sc, "_network_removable_inputs", slow):
+        with mock.patch.object(sc.network, "_network_removable_inputs", slow):
             t0 = time.perf_counter()
             self.c.get("/api/inv/case/storage")
             self.assertLess(time.perf_counter() - t0, 2)

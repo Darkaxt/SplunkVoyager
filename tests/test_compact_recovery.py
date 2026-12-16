@@ -61,15 +61,15 @@ class CompactRecoveryTests(unittest.TestCase):
 
     def _force_kept_copy(self, inv, after=("sha-after-diff", [])):
         # A failed report check is undone automatically; only an undo that cannot be applied is kept.
-        with mock.patch.object(sc, "_report_parity_digest", side_effect=[("sha-before", []), after]), \
-                mock.patch.object(sc, "_apply_undo", side_effect=sqlite3.OperationalError("disk I/O error")):
+        with mock.patch.object(sc.parity, "_report_parity_digest", side_effect=[("sha-before", []), after]), \
+                mock.patch.object(sc.recovery, "_apply_undo", side_effect=sqlite3.OperationalError("disk I/O error")):
             res = sc.compact_investigation(inv)
         self.assertTrue((inv / "entities" / "mapper.undo.db").is_file())
         return res
 
     def test_uncertain_report_check_before_pruning_changes_nothing_and_keeps_no_copy(self):
         inv = _make_inv(self.root, "case-unc")
-        with mock.patch.object(sc, "_report_parity_digest", return_value=None):
+        with mock.patch.object(sc.parity, "_report_parity_digest", return_value=None):
             res = sc.compact_investigation(inv)
         self.assertTrue(res["failed"])
         self.assertFalse(res["recovery_pending"])
@@ -179,7 +179,7 @@ class CompactSettingsAndRouteTests(unittest.TestCase):
         with mock.patch.object(wb, "INV_ROOT", self.root), \
                 mock.patch.object(wb, "_compact_job", side_effect=compact), \
                 mock.patch.object(sc, "inspect_investigation", return_value={"needs_compaction": True}), \
-                mock.patch.object(sc, "_compact_investigation", return_value=failed) as comp:
+                mock.patch.object(sc.compact, "_compact_investigation", return_value=failed) as comp:
             wb.compact_idle_tick()
             wb.compact_idle_tick()
             self.assertEqual(comp.call_count, 1)
@@ -204,8 +204,8 @@ class CompactSettingsAndRouteTests(unittest.TestCase):
         from app.services import session as _sess
         from app.services import workbench as wb
         inv = _make_inv(self.root, "case-route")
-        with mock.patch.object(sc, "_report_parity_digest", side_effect=[("a", []), ("b", [])]), \
-                mock.patch.object(sc, "_apply_undo", side_effect=sqlite3.OperationalError("disk I/O error")):
+        with mock.patch.object(sc.parity, "_report_parity_digest", side_effect=[("a", []), ("b", [])]), \
+                mock.patch.object(sc.recovery, "_apply_undo", side_effect=sqlite3.OperationalError("disk I/O error")):
             sc.compact_investigation(inv)
         backup = inv / "entities" / "mapper.undo.db"
         self.assertTrue(backup.is_file())

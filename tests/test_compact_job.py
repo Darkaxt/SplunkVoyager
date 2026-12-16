@@ -41,8 +41,8 @@ class CompactJobTests(unittest.TestCase):
                 return ("stable", [])
 
             with mock.patch.dict(os.environ, VOYAGER_STAGE_FILE=str(jd / "stage.json")), \
-                    mock.patch.object(sc, "_round_budget", return_value=1), \
-                    mock.patch.object(sc, "_report_parity_digest", side_effect=proof):
+                    mock.patch.object(sc.prune, "_round_budget", return_value=1), \
+                    mock.patch.object(sc.parity, "_report_parity_digest", side_effect=proof):
                 self.assertEqual(sc.main(["compact", str(self.inv), "--automatic"]), 0)
             jobrun.modify(jd / "job.json", lambda j: j.update(status="done", pid=None, rc=0))
 
@@ -94,8 +94,8 @@ class CompactJobTests(unittest.TestCase):
         def wait(_seconds):
             (jd,) = (self.inv / "jobs").iterdir()
             with mock.patch.dict(os.environ, VOYAGER_STAGE_FILE=str(jd / "stage.json")), \
-                    mock.patch.object(sc, "_round_budget", return_value=1), \
-                    mock.patch.object(sc, "_report_parity_digest", return_value=("stable", [])):
+                    mock.patch.object(sc.prune, "_round_budget", return_value=1), \
+                    mock.patch.object(sc.parity, "_report_parity_digest", return_value=("stable", [])):
                 self.assertEqual(sc.main(["compact", str(self.inv), "--automatic"]), 0)
             jobrun.modify(jd / "job.json", lambda j: j.update(status="done", pid=None, rc=0))
             return False
@@ -136,7 +136,7 @@ class CompactJobTests(unittest.TestCase):
         jd = self.inv / "jobs" / jid
         jobrun.modify(jd / "job.json", lambda j: j.update(status="running", pid=123))
         with mock.patch.dict(os.environ, VOYAGER_STAGE_FILE=str(jd / "stage.json")), \
-                mock.patch.object(sc, "_report_parity_digest", side_effect=[("stable", []), KeyboardInterrupt]):
+                mock.patch.object(sc.parity, "_report_parity_digest", side_effect=[("stable", []), KeyboardInterrupt]):
             with self.assertRaises(KeyboardInterrupt):
                 sc.main(argv[3:])
         self.assertEqual(_kind_ex_rows(self.inv), 8)
@@ -145,7 +145,7 @@ class CompactJobTests(unittest.TestCase):
     def _run_compact_step(self, jd):
         argv = jobrun.read(jd / "job.json")["steps"][0]["argv"]
         with mock.patch.dict(os.environ, VOYAGER_STAGE_FILE=str(jd / "stage.json")), \
-                mock.patch.object(sc, "_report_parity_digest", side_effect=AssertionError("recovery repruned")):
+                mock.patch.object(sc.parity, "_report_parity_digest", side_effect=AssertionError("recovery repruned")):
             self.assertEqual(sc.main(argv[3:]), 0)
         status = jobrun.read(jd / "outcome.json")["status"]
         jobrun.modify(jd / "job.json", lambda j: j.update(status=status, pid=None, rc=0))
@@ -204,7 +204,7 @@ class CompactJobTests(unittest.TestCase):
             def spawn(fresh):
                 self.assertIn("--recover-only", jobrun.read(fresh / "job.json")["steps"][0]["argv"])
                 with mock.patch.dict(os.environ, VOYAGER_STAGE_FILE=str(fresh / "stage.json")), \
-                        mock.patch.object(sc, "_report_parity_digest", side_effect=AssertionError("recovery repruned")):
+                        mock.patch.object(sc.parity, "_report_parity_digest", side_effect=AssertionError("recovery repruned")):
                     self.assertEqual(sc.main(["compact", str(self.inv), "--automatic", "--recover-only"]), 0)
                 jobrun.modify(fresh / "job.json", lambda j: j.update(status="done", pid=None, rc=0))
 

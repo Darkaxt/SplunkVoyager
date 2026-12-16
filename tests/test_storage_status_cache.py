@@ -36,8 +36,8 @@ class StorageStatusCacheTest(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_an_unchanged_investigation_is_not_inspected_again(self):
-        with mock.patch.object(sc, "_parsers_status", wraps=sc._parsers_status) as ps, \
-                mock.patch.object(sc.sqlite3, "connect", wraps=sqlite3.connect) as conn:
+        with mock.patch.object(sc.inspection, "_parsers_status", wraps=sc._parsers_status) as ps, \
+                mock.patch.object(sqlite3, "connect", wraps=sqlite3.connect) as conn:
             first = sc.inspect_investigation(self.inv)
             n_ps, n_conn = ps.call_count, conn.call_count
             first["busy"] = True                      # a caller adding its own fields does not change the cached answer
@@ -63,7 +63,7 @@ class StorageStatusCacheTest(unittest.TestCase):
     def test_a_rewrite_of_the_same_size_is_seen(self):
         p = self.ed / "case.json"
         sc.inspect_investigation(self.inv)
-        with mock.patch.object(sc, "_parsers_status", wraps=sc._parsers_status) as ps:
+        with mock.patch.object(sc.inspection, "_parsers_status", wraps=sc._parsers_status) as ps:
             st = p.stat()
             p.write_text(p.read_text(encoding="utf-8").replace("alice", "carol"), encoding="utf-8")
             os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns + 10_000_000))

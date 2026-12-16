@@ -70,7 +70,7 @@ class BoundedCompactionTests(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.root = Path(self._tmp.name)
         # The fixture stores are tiny: a small round minimum lets "room for a round, no room to rewrite" exist.
-        patcher = mock.patch.object(sc, "ROUND_MIN", 4096)
+        patcher = mock.patch.object(sc.prune, "ROUND_MIN", 4096)
         patcher.start()
         self.addCleanup(patcher.stop)
 
@@ -90,7 +90,7 @@ class BoundedCompactionTests(unittest.TestCase):
         db = inv / "entities" / "mapper.db"
         size_before = db.stat().st_size
         # Room for one bounded round but not for a rewrite of the file.
-        free = sc.FREE_RESERVE + sc.ROUND_MIN + 1024
+        free = sc.FREE_RESERVE + sc.prune.ROUND_MIN + 1024
         with mock.patch("shutil.disk_usage", side_effect=self._usage(free)):
             res = sc.compact_investigation(inv)
         self.assertFalse(res["failed"], res["reason"])
@@ -126,8 +126,8 @@ class BoundedCompactionTests(unittest.TestCase):
         def spy(target, *a, **kw):
             made.append(str(target))
             return real_connect(target, *a, **kw)
-        with mock.patch("shutil.disk_usage", side_effect=self._usage(sc.FREE_RESERVE + sc.ROUND_MIN + 1024)), \
-                mock.patch.object(sc.sqlite3, "connect", side_effect=spy):
+        with mock.patch("shutil.disk_usage", side_effect=self._usage(sc.FREE_RESERVE + sc.prune.ROUND_MIN + 1024)), \
+                mock.patch.object(sqlite3, "connect", side_effect=spy):
             res = sc.compact_investigation(inv)
         self.assertFalse(res["failed"], res["reason"])
         self.assertTrue(res["mapper"]["shrunk"])
@@ -157,7 +157,7 @@ class BoundedCompactionTests(unittest.TestCase):
         def spy(c):
             calls.append(1)
             return real_cp(c)
-        with mock.patch.object(sc, "_checkpoint", side_effect=spy):
+        with mock.patch.object(sc.reclaim, "_checkpoint", side_effect=spy):
             out = sc._return_space(db, 10 * page)
         self.assertEqual(out["method"], "incremental")
         self.assertEqual(out["reusable_bytes"], 0)
@@ -171,8 +171,8 @@ class BoundedCompactionTests(unittest.TestCase):
         def spy(target, *a, **kw):
             made.append(str(target))
             return real_connect(target, *a, **kw)
-        with mock.patch("shutil.disk_usage", side_effect=self._usage(sc.FREE_RESERVE + sc.ROUND_MIN + 1024)), \
-                mock.patch.object(sc.sqlite3, "connect", side_effect=spy):
+        with mock.patch("shutil.disk_usage", side_effect=self._usage(sc.FREE_RESERVE + sc.prune.ROUND_MIN + 1024)), \
+                mock.patch.object(sqlite3, "connect", side_effect=spy):
             res = sc.compact_investigation(inv)
         self.assertFalse(res["failed"], res["reason"])
         # "" is SQLite's own private temporary database (the report's coverage scratch), never a copy of a file
@@ -185,7 +185,7 @@ class BoundedCompactionTests(unittest.TestCase):
         import subprocess
         inv = _make_inv(self.root, "case-crash")
         ed = inv / "entities"
-        with mock.patch("shutil.disk_usage", side_effect=self._usage(sc.FREE_RESERVE + sc.ROUND_MIN + 1024)):
+        with mock.patch("shutil.disk_usage", side_effect=self._usage(sc.FREE_RESERVE + sc.prune.ROUND_MIN + 1024)):
             sc.compact_investigation(inv)              # pruned, freed pages kept (no room to rewrite)
         rows = _q(inv, "SELECT count(*) FROM kind_ex")
         script = (
@@ -195,7 +195,7 @@ class BoundedCompactionTests(unittest.TestCase):
             "from voyager import storage_compact as sc\n"
             "def hook(src, dst):\n"   # die after the first pages of the copy were written over the store
             "    src.backup(dst, pages=1, progress=lambda *a: os._exit(9))\n"
-            "sc._copy_back = hook\n"
+            "sc.reclaim._copy_back = hook\n"
             f"sc._return_space(Path({str(ed / 'mapper.db')!r}), budget=1 << 30)\n"
         )
         p = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=120)
@@ -218,7 +218,7 @@ class BoundedCompactionTests(unittest.TestCase):
             time.sleep(1.0)
             self.assertIsNone(started[0].poll(), "the writer must wait for the rewrite")
             return real_copy(src, dst)
-        with mock.patch.object(sc, "_copy_back", side_effect=copy_with_waiting_writer):
+        with mock.patch.object(sc.reclaim, "_copy_back", side_effect=copy_with_waiting_writer):
             out = sc._return_space(ed / "mapper.db", budget=1 << 30)
         self.assertEqual(out["method"], "rewrite")
         self.assertEqual(started[0].wait(timeout=60), 0)
@@ -247,7 +247,7 @@ class BoundedCompactionTests(unittest.TestCase):
             finally:
                 con.close()
             return ("b", [])
-        with mock.patch.object(sc, "_report_parity_digest", side_effect=mismatch_after_peer):
+        with mock.patch.object(sc.parity, "_report_parity_digest", side_effect=mismatch_after_peer):
             res = sc.compact_investigation(inv)
         self.assertTrue(res["recovery_pending"])
         self.assertIn("changed since", res["reason"])
@@ -276,7 +276,7 @@ class BoundedCompactionTests(unittest.TestCase):
         one = _make_inv(self.root, "case-one", sigs=("s1", "s2", "s3"))
         sc.compact_investigation(one)
         many = _make_inv(self.root, "case-many", sigs=("s1", "s2", "s3"))
-        with mock.patch.object(sc, "_round_budget", return_value=1):
+        with mock.patch.object(sc.prune, "_round_budget", return_value=1):
             res = sc.compact_investigation(many)
         self.assertFalse(res["failed"], res["reason"])
         self.assertGreaterEqual(res["mapper"]["rounds"], 3)
@@ -287,7 +287,7 @@ class BoundedCompactionTests(unittest.TestCase):
         one = _make_inv(self.root, "case-big1", sigs=("big",))
         sc.compact_investigation(one)
         many = _make_inv(self.root, "case-bigN", sigs=("big",))
-        with mock.patch.object(sc, "_round_budget", return_value=1):
+        with mock.patch.object(sc.prune, "_round_budget", return_value=1):
             res = sc.compact_investigation(many)
         self.assertFalse(res["failed"], res["reason"])
         self.assertGreaterEqual(res["mapper"]["rounds"], 2)
@@ -297,7 +297,7 @@ class BoundedCompactionTests(unittest.TestCase):
 
     def test_a_busy_checkpoint_stops_before_anything_is_changed(self):
         inv = _make_inv(self.root, "case-busy")
-        with mock.patch.object(sc, "_checkpoint", return_value=(1, 5, 3)):
+        with mock.patch.object(sc.reclaim, "_checkpoint", return_value=(1, 5, 3)):
             res = sc.compact_investigation(inv)
         self.assertTrue(res["aborted"])
         self.assertFalse(res["failed"])
@@ -321,7 +321,7 @@ class BoundedCompactionTests(unittest.TestCase):
 
     def test_report_mismatch_after_a_round_undoes_it_automatically(self):
         inv = _make_inv(self.root, "case-mis")
-        with mock.patch.object(sc, "_report_parity_digest", side_effect=[("a", []), ("b", [])]):
+        with mock.patch.object(sc.parity, "_report_parity_digest", side_effect=[("a", []), ("b", [])]):
             res = sc.compact_investigation(inv)
         self.assertTrue(res["failed"])
         self.assertFalse(res["recovery_pending"])
@@ -333,7 +333,7 @@ class BoundedCompactionTests(unittest.TestCase):
 
     def test_uncertain_report_after_a_round_undoes_it_automatically(self):
         inv = _make_inv(self.root, "case-unc")
-        with mock.patch.object(sc, "_report_parity_digest", side_effect=[("a", []), None]):
+        with mock.patch.object(sc.parity, "_report_parity_digest", side_effect=[("a", []), None]):
             res = sc.compact_investigation(inv)
         self.assertTrue(res["failed"])
         self.assertIn("could not be checked", res["reason"])
@@ -343,8 +343,8 @@ class BoundedCompactionTests(unittest.TestCase):
 
     def _failed_undo(self, name):
         inv = _make_inv(self.root, name)
-        with mock.patch.object(sc, "_report_parity_digest", side_effect=[("a", []), ("b", [])]), \
-                mock.patch.object(sc, "_apply_undo", side_effect=sqlite3.OperationalError("disk I/O error")):
+        with mock.patch.object(sc.parity, "_report_parity_digest", side_effect=[("a", []), ("b", [])]), \
+                mock.patch.object(sc.recovery, "_apply_undo", side_effect=sqlite3.OperationalError("disk I/O error")):
             res = sc.compact_investigation(inv)
         self.assertTrue(res["recovery_pending"])
         self.assertTrue((inv / "entities" / "mapper.undo.db").is_file())
@@ -410,7 +410,7 @@ class BoundedCompactionTests(unittest.TestCase):
 
     def test_freed_pages_without_room_to_rewrite_do_not_ask_for_compaction_again(self):
         inv = _make_inv(self.root, "case-again")
-        with mock.patch("shutil.disk_usage", side_effect=self._usage(sc.FREE_RESERVE + sc.ROUND_MIN + 1024)):
+        with mock.patch("shutil.disk_usage", side_effect=self._usage(sc.FREE_RESERVE + sc.prune.ROUND_MIN + 1024)):
             sc.compact_investigation(inv)
             info = sc.inspect_investigation(inv)
         self.assertGreater(info["mapper"]["freelist_bytes"], 0)
@@ -426,9 +426,9 @@ class InterruptedAndConcurrentPruningTests(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)        # last: after a test's own connections are closed
         self.root = Path(self._tmp.name)
-        for p in (mock.patch.object(sc, "ROUND_MIN", 4096),
+        for p in (mock.patch.object(sc.prune, "ROUND_MIN", 4096),
                   # one round holds the examples' phase, the stored events then go in separate small slices
-                  mock.patch.object(sc, "_round_budget", lambda _free: sc.CACHE_BYTES + 1024)):
+                  mock.patch.object(sc.prune, "_round_budget", lambda _free: sc.CACHE_BYTES + 1024)):
             p.start()
             self.addCleanup(p.stop)
 

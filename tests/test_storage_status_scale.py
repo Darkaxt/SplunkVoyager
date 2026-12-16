@@ -53,7 +53,7 @@ class CheapGenerationTest(unittest.TestCase):
         def counting(p="."):
             n["c"] += 1
             return real(p)
-        with mock.patch.object(sc.os, "scandir", counting):
+        with mock.patch.object(os, "scandir", counting):
             sc._generation(inv)
         return n["c"]
 
@@ -105,7 +105,7 @@ class CheapGenerationTest(unittest.TestCase):
             time.sleep(0.5)
             return real(*a, **k)
         out = []
-        with mock.patch.object(sc, "_inspect_investigation_now", slow):
+        with mock.patch.object(sc.inspection, "_inspect_investigation_now", slow):
             ts = [threading.Thread(target=lambda: out.append(sc.inspect_investigation(inv, verify=False)))
                   for _ in range(4)]
             for t in ts:
@@ -153,7 +153,7 @@ class UnrelatedPageTest(unittest.TestCase):
         def slow(*a, **k):
             time.sleep(2)
             return real(*a, **k)
-        with mock.patch.object(sc, "_inspect_investigation_now", slow):
+        with mock.patch.object(sc.inspection, "_inspect_investigation_now", slow):
             t = threading.Thread(target=lambda: self.client().get("/api/inv/case/storage"))
             t.start()
             time.sleep(0.2)

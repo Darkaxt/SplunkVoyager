@@ -94,10 +94,10 @@ class CompactionFirst(unittest.TestCase):
         p = _inv(self.root, "a-legacy")
         (p / "network" / "run-1").mkdir(parents=True)
         (p / "entities").mkdir()
-        with mock.patch.object(sc, "_legacy_net_bytes", return_value=10), \
-                mock.patch.object(sc, "compact_network_run", side_effect=AssertionError("changed")), \
-                mock.patch.object(sc, "compact_legacy_entity_parts", side_effect=AssertionError("changed")), \
-                mock.patch.object(sc, "compact_mapper_db", side_effect=AssertionError("changed")):
+        with mock.patch.object(sc.network, "_legacy_net_bytes", return_value=10), \
+                mock.patch.object(sc.network, "compact_network_run", side_effect=AssertionError("changed")), \
+                mock.patch.object(sc.reclaim, "compact_legacy_entity_parts", side_effect=AssertionError("changed")), \
+                mock.patch.object(sc.prune, "compact_mapper_db", side_effect=AssertionError("changed")):
             res = sc.compact_investigation(p, by="automatic", pre_swap_check=lambda: False)
         self.assertTrue(res["busy"])
         self.assertIsNone(sc.last_compaction(p))    # not recorded as a failure: tried again once the job is done
@@ -122,7 +122,7 @@ class CompactionFirst(unittest.TestCase):
         with mock.patch.object(self.wb, "INV_ROOT", self.root), \
                 mock.patch.object(sc, "inspect_investigation", return_value=info), \
                 mock.patch.object(self.wb, "_compact_job", side_effect=compact), \
-                mock.patch.object(sc, "_compact_investigation", side_effect=inner) as comp:
+                mock.patch.object(sc.compact, "_compact_investigation", side_effect=inner) as comp:
             self.wb.compact_idle_tick()
         return comp.call_count
 

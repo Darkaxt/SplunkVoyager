@@ -311,7 +311,7 @@ class StorageCompactTest(unittest.TestCase):
                 c2.close()
             return real_ret(db_path, budget, **kw)
 
-        with mock.patch.object(sc, "_return_space", side_effect=_interleaved_ret):
+        with mock.patch.object(sc.reclaim, "_return_space", side_effect=_interleaved_ret):
             res = sc.compact_mapper_db(ed)
 
         self.assertFalse(res.get("failed"), res.get("reason"))
@@ -789,7 +789,7 @@ class StorageCompactTest(unittest.TestCase):
             con.close()
 
         # 1. Runtime failure inside BEGIN IMMEDIATE triggers SQLite ROLLBACK restoring all 30 kind_ex rows
-        with mock.patch.object(sc, "_compact_auth_blocks", side_effect=RuntimeError("simulated prune error")):
+        with mock.patch.object(sc.prune, "_compact_auth_blocks", side_effect=RuntimeError("simulated prune error")):
             res = sc.compact_mapper_db(ed)
         self.assertTrue(res["aborted"])
         self.assertTrue(res["rolled_back"])
@@ -989,7 +989,7 @@ class StorageCompactTest(unittest.TestCase):
             return got
 
         with mock.patch("shutil.disk_usage", side_effect=_commit_before_tx), \
-                mock.patch.object(sc, "_return_space", side_effect=_commit_before_vac):
+                mock.patch.object(sc.reclaim, "_return_space", side_effect=_commit_before_vac):
             res = sc.compact_mapper_db(ed)
 
         self.assertFalse(res.get("rolled_back"), "compaction must never file-rollback over concurrent commits!")
@@ -1041,13 +1041,13 @@ class StorageCompactTest(unittest.TestCase):
             f"sys.path.insert(0, {str(ROOT)!r})\n"
             "from pathlib import Path\n"
             "from voyager import storage_compact as sc\n"
-            "orig = sc._compact_kind_ex\n"
+            "orig = sc.prune._compact_kind_ex\n"
             "def hook(*a, **k):\n"
             "    r = orig(*a, **k)\n"
             "    print('READY_PRUNE', flush=True)\n"
             "    time.sleep(30)\n"
             "    return r\n"
-            "sc._compact_kind_ex = hook\n"
+            "sc.prune._compact_kind_ex = hook\n"
             f"sc.compact_mapper_db(Path({str(ed)!r}))\n"
         )
         p1 = subprocess.Popen([sys.executable, "-c", script_prune], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -1084,11 +1084,11 @@ class StorageCompactTest(unittest.TestCase):
             f"sys.path.insert(0, {str(ROOT)!r})\n"
             "from pathlib import Path\n"
             "from voyager import storage_compact as sc\n"
-            "orig = sc._copy_back\n"
+            "orig = sc.reclaim._copy_back\n"
             "def hook(*a, **k):\n"
             "    print('READY_VACUUM', flush=True)\n"
             "    return orig(*a, **k)\n"
-            "sc._copy_back = hook\n"
+            "sc.reclaim._copy_back = hook\n"
             f"sc.compact_mapper_db(Path({str(ed)!r}))\n"
         )
         p2 = subprocess.Popen([sys.executable, "-c", script_vac], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -1298,7 +1298,7 @@ class StorageCompactTest(unittest.TestCase):
             kw["state"]["kind_done"] = kw["state"]["orph_done"] = True
             return 1
 
-        with mock.patch.object(sc, "_compact_kind_ex", side_effect=_bad_prune):
+        with mock.patch.object(sc.prune, "_compact_kind_ex", side_effect=_bad_prune):
             r_bad = sc.compact_mapper_db(ed)
         self.assertTrue(r_bad["aborted"])
         self.assertTrue(r_bad["rolled_back"])
@@ -1310,7 +1310,7 @@ class StorageCompactTest(unittest.TestCase):
             con.close()
 
         # 3. Report parity differs after commit -> the round is undone from its undo file, all 40 rows back.
-        with mock.patch.object(sc, "_report_parity_digest", side_effect=[("sha-before", []), ("sha-after-diff", [])]):
+        with mock.patch.object(sc.parity, "_report_parity_digest", side_effect=[("sha-before", []), ("sha-after-diff", [])]):
             r_unc = sc.compact_mapper_db(ed)
         self.assertTrue(r_unc["failed"])
         self.assertTrue(r_unc["rolled_back"], r_unc["reason"])
@@ -1450,7 +1450,7 @@ class StorageCompactTest(unittest.TestCase):
             in_tx_seen.append(bool(src.in_transaction))
             return real_undo(path, src, db_id, round_id)
 
-        with mock.patch.object(sc, "_Undo", side_effect=_spy_undo):
+        with mock.patch.object(sc.recovery, "_Undo", side_effect=_spy_undo):
             res = sc.compact_mapper_db(ed)
         self.assertFalse(res["aborted"], res["reason"])
         self.assertTrue(in_tx_seen)
@@ -1490,8 +1490,8 @@ class StorageCompactTest(unittest.TestCase):
 
         # 1. Force report-parity mismatch whose automatic undo fails -> MUST set aborted=True, failed=True,
         #    keep the undo file, and record the reason!
-        with mock.patch.object(sc, "_report_parity_digest", side_effect=[("sha-before", []), ("sha-after-diff", [])]), \
-                mock.patch.object(sc, "_apply_undo", side_effect=sqlite3.OperationalError("disk I/O error")):
+        with mock.patch.object(sc.parity, "_report_parity_digest", side_effect=[("sha-before", []), ("sha-after-diff", [])]), \
+                mock.patch.object(sc.recovery, "_apply_undo", side_effect=sqlite3.OperationalError("disk I/O error")):
             r1 = sc.compact_investigation(inv)
         self.assertTrue(r1["mapper"]["aborted"], "parity mismatch must mark mapper aborted=True")
         self.assertTrue(r1["mapper"].get("failed"), "parity mismatch must mark mapper failed=True")
@@ -1633,7 +1633,7 @@ class StorageCompactTest(unittest.TestCase):
             return ("sha-b-diff", [])
 
         def _run_call1():
-            with mock.patch.object(sc, "_report_parity_digest", side_effect=_paused_parity),                     mock.patch.object(sc, "_apply_undo", side_effect=sqlite3.OperationalError("disk I/O error")):
+            with mock.patch.object(sc.parity, "_report_parity_digest", side_effect=_paused_parity),                     mock.patch.object(sc.recovery, "_apply_undo", side_effect=sqlite3.OperationalError("disk I/O error")):
                 res1_holder.append(sc.compact_mapper_db(ed))
 
         t1 = threading.Thread(target=_run_call1)
@@ -1767,7 +1767,7 @@ class StorageCompactTest(unittest.TestCase):
             return real_rem(d)
 
         def _run1():
-            with mock.patch.object(sc, "_network_removable_inputs", side_effect=_paused_rem):
+            with mock.patch.object(sc.network, "_network_removable_inputs", side_effect=_paused_rem):
                 res1_holder.append(sc.compact_network_run(nd))
 
         t1 = threading.Thread(target=_run1)
