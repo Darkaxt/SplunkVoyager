@@ -424,6 +424,38 @@ def test_rebuild_drains_digest_without_holding_admission_for_readers(tmp_path, m
         assert jobrun.read(inv / rebuild.MARK)["job"] == admitting.result(timeout=5)
 
 
+@pytest.mark.parametrize("legacy", [False, True])
+def test_rebuild_uses_the_python_executable_for_nested_steps_on_resume(tmp_path, monkeypatch, legacy):
+    import sys
+    from pathlib import Path
+
+    from voyager import rebuild
+
+    monkeypatch.setattr(wb, "inv_dir", lambda _: tmp_path)
+    make_run(tmp_path, layout="export" if legacy else "pull", legacy=legacy)
+    jid = start(tmp_path)
+    attempted = []
+    repeats = []
+
+    def launch(argv, **kwargs):
+        assert argv[0] == sys.executable and Path(argv[0]).is_file()
+        attempted.append(argv)
+        target = "analyse" if legacy else "voyager.analyzers.run"
+        if target in argv:
+            repeats.append(argv)
+            if len(repeats) == 1:
+                raise InterruptedError
+
+    with mock.patch.object(rebuild.subprocess, "run", side_effect=launch), \
+            mock.patch.object(rebuild.network_stream, "stream", return_value=0):
+        with pytest.raises(InterruptedError):
+            rebuild.run(tmp_path, jid)
+        rebuild.run(tmp_path, jid)
+    assert len(repeats) == 2 and repeats[0] == repeats[1]
+    assert "voyager.analyzers.run" in attempted[-1]
+    assert not (tmp_path / rebuild.MARK).exists()
+
+
 def test_pending_conversion_must_resolve_before_rebuild(tmp_path, monkeypatch):
     from voyager import network_stream
 

@@ -619,7 +619,7 @@ def replay_network(inv, plan, checkpoint):
     commands += [s["argv"] for s in _analysis_steps(nd, low_memory=plan["meta"]["low_memory"])[:-1]]
     env = {**os.environ, "VOYAGER_REBUILD_RUN_OWNER": plan["replay"]}
     for i in range(plan.get("step", 0), len(commands)):
-        subprocess.run(commands[i], check=True, env=env)
+        subprocess.run(jobrun.resolve_argv(commands[i]), check=True, env=env)
         plan["step"] = i + 1
         checkpoint()
 
@@ -636,7 +636,7 @@ def _restore(ed, marks):
 def refresh(inv):
     from app.services.workbench import _report_step
     from voyager.analyzers.incident import workspace
-    subprocess.run(_report_step(inv)["argv"], check=True)
+    subprocess.run(jobrun.resolve_argv(_report_step(inv)["argv"]), check=True)
     snap = workspace.read(inv / "entities") or {}
     return {e["key"] for e in snap.get("episodes", [])}
 

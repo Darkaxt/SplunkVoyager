@@ -309,7 +309,7 @@ class Job:
                 self.say(f"== step {i + 1}/{len(d['steps'])}: {st['name']}")
                 reloads, last_reload = 0, 0.0
                 while True:
-                    argv = _modern([sys.executable if a == "{python}" else a for a in st["argv"]])
+                    argv = resolve_argv(st["argv"])
                     self.child = subprocess.Popen(argv, cwd=st.get("cwd") or str(HERE), stdout=self.log,
                                                   stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, env=env)
                     rc = self.child.wait()
@@ -339,6 +339,11 @@ class Job:
             if held_awake:
                 keep_awake.release()
             self.release()
+
+
+def resolve_argv(argv):
+    """Resolve stored workbench arguments using the running interpreter and current module layout."""
+    return _modern([sys.executable if a == "{python}" else a for a in argv])
 
 
 def _modern(argv):
