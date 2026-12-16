@@ -186,6 +186,17 @@ def unwrap(raw: str, fmt: str, pairs):
     return out
 
 
+def decoded_records(raw: str):
+    """Alternate views of a whole record, never decoded fragments of its fields."""
+    if raw.lstrip()[:1] not in ("%", "&", "b", "B", "d", "D"):
+        return
+    from voyager.analyzers.anomalies import encoded
+
+    views = encoded.views(raw, records_only=True)
+    next(views)
+    yield from views
+
+
 def reading(src: dict, fam=None) -> str:
     """How an event was read: `keys`, or the kinds of text reading that filled fields (`keys + text: request
     line`), as the family names them."""

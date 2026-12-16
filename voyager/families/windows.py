@@ -2,8 +2,37 @@
 from __future__ import annotations
 
 import re
+from xml.etree import ElementTree as ET
 
-from voyager.families.base import Family
+from voyager.families.base import SKIP, Family, decoded_records, unwrap
+
+_XML_START = re.compile(r"<\?xml\s|<[A-Za-z_][\w.:-]*(?=[\s>/])")
+_WINDOWS_OS = re.compile(r"\bwindows\b", re.I)
+_ENDPOINT_XML = "endpoint XML"
+
+
+def _endpoint_xml(raw):
+    """An endpoint agent's own ID is not a native event-log ID even on a Windows machine."""
+    if "<MachineInfo" not in raw or "<EventID" not in raw:
+        return None
+    start = _XML_START.search(raw)
+    if start is None or "<!DOCTYPE" in raw:
+        return None
+    try:
+        root = ET.fromstring(raw[start.start():])
+    except ET.ParseError:
+        return None
+    machine = root.find("{*}MachineInfo")
+    if machine is None:
+        return None
+    computer = machine.findtext("{*}MachineName", "").strip()
+    os_name = machine.findtext("{*}OSName", "").strip()
+    events = [record for section in root if section is not machine for record in (section, *section)
+              if record.find("{*}EventID") is not None and record.find("{*}Severity") is not None]
+    if len(events) != 1 or computer.lower() in SKIP or not _WINDOWS_OS.match(os_name):
+        return {}       # agent log without a provable Windows endpoint/event; do not treat as native XML
+    eid = events[0].findtext("{*}EventID", "").strip()
+    return {"computer": computer, "endpoint_event_id": eid} if _ID.fullmatch(eid) else {}
 
 _SECTION = re.compile(r"^([A-Z][^:\t]*):\s*$")
 _ITEM = re.compile(r"^\t+([^:\t][^:]*?):\s*(.*)$")         # the value is stripped after the match
@@ -68,8 +97,8 @@ class Windows(Family):
         '<EventID[^>]*>\\d{1,5}<',
         '\\bMicrosoft-Windows-[A-Za-z-]+',
     )
-    version = 5
-    fields = ("event_id", "computer", "channel", "target_account", "target_domain", "subject_account",
+    version = 6
+    fields = ("event_id", "endpoint_event_id", "computer", "channel", "target_account", "target_domain", "subject_account",
               "subject_domain", "subject_logon_id", "target_logon_id", "logon_type", "auth_package",
               "logon_process", "lm_package", "key_length", "elevated_token", "impersonation_level",
               "src_ip", "workstation", "target_server", "target_info", "process_id", "new_process_id",
@@ -128,7 +157,7 @@ class Windows(Family):
         "sub_status": ["substatus"],
         "object": ["objectname", "objectdn", "sharename"],
     }
-    text_labels = frozenset({f"{s} / {lab}" for s, lab in _CLASSIC if s} | set(_ANY_SECTION))
+    text_labels = frozenset({f"{s} / {lab}" for s, lab in _CLASSIC if s} | set(_ANY_SECTION) | {_ENDPOINT_XML})
     _CORE = ("computer", "channel", "target_account", "subject_account", "logon_type", "process",
              "service", "file_path", "task_name", "script_block")
 
@@ -152,18 +181,31 @@ class Windows(Family):
                 yield label, _ANY_SECTION[label], v
 
     def reading_kind(self, label):
-        return "classic sections"
+        return label if label == _ENDPOINT_XML else "classic sections"
 
     def parse(self, raw, fmt, pairs):
+        payload, _, _, _ = unwrap(raw, fmt, pairs)
+        endpoint = _endpoint_xml(payload)
+        if endpoint is None:
+            for decoded in decoded_records(payload):
+                endpoint = _endpoint_xml(decoded)
+                if endpoint is not None:
+                    break
+        if endpoint is not None:
+            return endpoint, dict.fromkeys(endpoint, "text: " + _ENDPOINT_XML), ()
         f, src, unmapped = super().parse(raw, fmt, pairs)
         if "src_ip" in f:
             f["src_ip"] = _ip(f["src_ip"])
         return f, src, unmapped
 
     def recognised(self, f):
+        if f.get("endpoint_event_id"):
+            return bool(f.get("computer"))
         return bool(_ID.match(f.get("event_id", ""))) and any(k in f for k in self._CORE)
 
     def event_type(self, f):
+        if endpoint_id := f.get("endpoint_event_id"):
+            return f"endpoint {endpoint_id}"
         eid = f.get("event_id", "")
         return eid if _ID.match(eid) else None
 
