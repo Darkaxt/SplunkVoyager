@@ -257,6 +257,22 @@ class PdfSectionsTest(unittest.TestCase):
         self.assertEqual(overlay.count("marker-end="), 1)
         self.assertNotIn("chain paths", page)
 
+    def test_no_chain_path_is_drawn_when_its_anchor_is_not_on_the_map(self):
+        s = snap(episodes=[episode("E1")],
+                 entities=[{"value": "root0", "kind": "account", "key": True, "sev": "high"}],
+                 relations=[{"from_typ": "account", "from_val": "root0", "to_typ": "account",
+                             "to_val": "shared01", "sev": "high", "label": "logon"}],
+                 assessment={"chains": {"anchor": {"id": "key:absent", "label": "absent"}, "paths": [{
+                     "status": "confirmed", "likelihood": "high", "status_text": "confirmed", "hop_count": 1,
+                     "target": "shared01", "target_id": "ent:account:shared01",
+                     "hops": [{"from_id": "key:root0", "from": "root0", "from_typ": "account",
+                               "to_id": "ent:account:shared01", "to": "shared01", "to_typ": "account"}]}]}})
+        page = pdf_report.render_pdf_report("Case", s, creds=[])
+        svg = page.split('id="pdf-vec-graph"', 1)[1].split("</svg>", 1)[0]
+        self.assertEqual(svg.count("marker-end=") - svg.split('class="pdf-chain-overlay"', 1)[0].count("marker-end="),
+                         0, "no overlay arrow without the anchor on the map")
+        self.assertIn("1 chain paths", page)
+
     def test_the_python_fallback_drops_no_key_entity(self):
         keys = [f"user{k:02d}" for k in range(30)]
         _, text = pdf_pages_text(pdf_binary.build_pure_python_pdf("Case", snap(keys=keys), creds=[]))

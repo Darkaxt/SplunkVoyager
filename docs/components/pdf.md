@@ -74,5 +74,5 @@ is shortened.
 Chain paths on the map: every end of a path (anchor, each hop's ends, target) is resolved once to a map node
 (`_resolve_end`): its own id, or for older chains the only map node with that name and a compatible type. A name
 never stands for an entity of another type. The resolved nodes travel in the graph data (`anchor_map_id`,
-`map_hops`, `map_target`) and both renderers draw only those; a path that does not resolve is not drawn and is
-counted once in the note.
+`map_hops`, `map_target`) and both renderers draw only those; a path that does not resolve, or any path when the
+anchor does not resolve, is not drawn and is counted once in the note.

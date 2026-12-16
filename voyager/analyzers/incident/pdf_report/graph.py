@@ -219,7 +219,7 @@ def _build_pdf_graph_data(snap, scrub, positions=None):
                 for r in resolved]
     drawn = set()
     for i, ids in enumerate(path_ids):
-        if len(drawn) >= _OVERLAY_PATHS or ids is None:
+        if anchor_id is None or len(drawn) >= _OVERLAY_PATHS or ids is None:   # no anchor on the map: none drawn
             continue
         extra = [x for x in ids if x not in reserved]
         if len(reserved) + len(extra) <= _MAP_NODES:
