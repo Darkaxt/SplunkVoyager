@@ -73,7 +73,7 @@ __all__ = ["actions", "_AFTER_MASK", "_AKID", "_amount", "ANALYZER", "_asset", "
 
 # the report's format: raised when a release changes what the report says, so opening an investigation writes its
 # report again once (L6); not the app version, so an unrelated update rewrites nothing
-REPORT_VERSION = 83                       # chain statuses read encoded resets and honour the record's own log (#45, #47)
+REPORT_VERSION = 84                       # a gap in the evidence a chain rests on caps its confidence at limited (#48)
 
 
 class Incident(Analyzer):

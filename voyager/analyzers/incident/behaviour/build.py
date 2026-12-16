@@ -70,17 +70,19 @@ def build_behaviour_and_hypotheses(
     # 5. Coverage, chain summaries and competing explanations
     top_sev = verdict.top_severity(steps)
     cov_word, cov_reason, cov_incomplete, coverage_notes = coverage.behaviour_coverage(res, bin_scan)
+    critical_gap = coverage.critical_gap(res, bin_scan)
     # Pre-resolve canonical principals for beh_fact_records so chain scoping is exact
     for fr in beh_fact_records:
         fr["e_prin"] = prin_resolver.resolve(fr["e_val"]) if fr.get("e_val") else ""
-    chain_objs = verdict.chain_summaries(chains_by_root, beh_fact_records, top_sev, cov_incomplete, cov_reason)
+    chain_objs = verdict.chain_summaries(chains_by_root, beh_fact_records, top_sev, cov_incomplete, cov_reason,
+                                         critical_gap)
     out = verdict.explain(
         chain_objs=chain_objs, beh_fact_records=beh_fact_records, unlocked_post_lockout=unlocked_post_lockout,
         attempt_only_obs=attempt_only_obs, standalone_post_reset=post_reset["standalone"],
         maintenance_post_reset=post_reset["maintenance"], periodic_entities=prof["periodic_entities"],
         hypotheses=hypotheses, downstream_of=downstream_of, benign_effects=post_reset["benign_effects"],
         benign_sources=benign_sources, benign_notes=benign_notes, steps=steps, top_sev=top_sev, cov_word=cov_word,
-        cov_reason=cov_reason, cov_incomplete=cov_incomplete,
+        cov_reason=cov_reason, cov_incomplete=cov_incomplete, critical_gap=critical_gap,
     )
     return {
         "verdict": out["verdict"],

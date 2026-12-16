@@ -20,12 +20,16 @@ def _confidence_for(
     cov_reason: str,
     is_unknown_tie: bool = False,
     tie_reason: str = "",
+    critical_gap: str = "",
 ) -> tuple[str, str]:
-    """Explicit Confidence Rule Table implementation (zero hidden scores)."""
+    """Explicit Confidence Rule Table implementation (zero hidden scores). `critical_gap` names what a coverage gap
+    stopped being checked (the links or the other explanations): it caps strong and moderate at limited (#48)."""
     if is_unknown_tie:
         return "insufficient", tie_reason or "the logs do not separate the competing explanations"
     if fatal_contradictions > 0:
         return "insufficient", f"contradicted by {fatal_contradictions} observed fact(s)"
+    if critical_gap and missing_prereqs == 0 and (observed_effects >= 1 or independent_sources >= 2):
+        return "limited", critical_gap
     if missing_prereqs == 0 and observed_effects >= 1 and independent_sources >= 2:
         return (
             "strong",
@@ -72,7 +76,7 @@ def top_severity(steps: list[dict]) -> str:
 
 
 def chain_summaries(chains_by_root: dict[int, list[dict]], beh_fact_records: list[dict], top_sev: str,
-                    cov_incomplete: bool, cov_reason: str) -> list[dict]:
+                    cov_incomplete: bool, cov_reason: str, critical_gap: str = "") -> list[dict]:
     """One summary per chain (every metric and supporting fact scoped to that chain), strongest first."""
     chain_objs: list[dict] = []
     for _root, members in chains_by_root.items():
@@ -102,7 +106,7 @@ def chain_summaries(chains_by_root: dict[int, list[dict]], beh_fact_records: lis
         c_sev = "high" if any(k in ("exploit", "execution", "compromise_logon", "used_after_reset", "exfil", "cred_access") for k in c_kinds) else top_sev
         c_title = (
             "Confirmed compromise activity"
-            if (c_obs_cnt >= 1 and c_src_cnt >= 2)
+            if (c_obs_cnt >= 1 and c_src_cnt >= 2 and not critical_gap)
             else "Suspicious compromise activity"
         )
         c_conf, c_conf_reason = _confidence_for(
@@ -112,6 +116,7 @@ def chain_summaries(chains_by_root: dict[int, list[dict]], beh_fact_records: lis
             independent_sources=c_src_cnt,
             cov_incomplete=cov_incomplete,
             cov_reason=cov_reason,
+            critical_gap=critical_gap,
         )
         ch_rec = {
             "chain_id": _stable_id("CHN", ",".join(sorted(m["origin_id"] for m in members))),
@@ -237,7 +242,7 @@ def _rank(candidates: list[dict]) -> tuple[str, dict | None, list[dict]]:
 
 
 def _recovery(standalone_post_reset: list[dict], maintenance_post_reset: list[dict], lead_chain: dict | None,
-              benign_notes: list[str], alternatives: list[dict]) -> tuple[list[dict], list[dict]]:
+              benign_notes: list[str], alternatives: list[dict], critical_gap: str = "") -> tuple[list[dict], list[dict]]:
     """The post-reset recovery explanation, kept beside a lead chain (and added to the alternatives)."""
     # Preserve un-eliminated post-reset recovery explanation even when an earlier unlinked pre-reset
     # chain exists (18.97 (y)): pre-reset effects stay as their own chain, and post-reset recovery is
@@ -266,8 +271,8 @@ def _recovery(standalone_post_reset: list[dict], maintenance_post_reset: list[di
             "title": rec_title,
             "verdict": rec_verdict,
             "severity": "low",
-            "confidence": "moderate" if is_maint else "insufficient",
-            "confidence_reason": rec_reason,
+            "confidence": ("limited" if critical_gap else "moderate") if is_maint else "insufficient",
+            "confidence_reason": critical_gap if (is_maint and critical_gap) else rec_reason,
             "observed_effects": len(maintenance_post_reset),
             "independent_sources": len(maintenance_post_reset),
             "contradictions": [],
@@ -326,7 +331,7 @@ def explain(*, chain_objs: list[dict], beh_fact_records: list[dict], unlocked_po
             attempt_only_obs: list[dict], standalone_post_reset: list[dict], maintenance_post_reset: list[dict],
             periodic_entities: set, hypotheses: dict, downstream_of: dict, benign_effects: int, benign_sources: set,
             benign_notes: list[str], steps: list[dict], top_sev: str, cov_word: str, cov_reason: str,
-            cov_incomplete: bool) -> dict:
+            cov_incomplete: bool, critical_gap: str = "") -> dict:
     """Compromise against benign (contradictions and missing prerequisites scoped to the lead chain), the other chains
     as unrelated, post-reset recovery kept when not eliminated, the lead and status lines and the explanation rows."""
     lead_chain: dict | None = chain_objs[0] if chain_objs else None
@@ -421,7 +426,7 @@ def explain(*, chain_objs: list[dict], beh_fact_records: list[dict], unlocked_po
 
     comp_title = (
         "Confirmed compromise activity"
-        if (comp_obs_cnt >= 1 and comp_src_cnt >= 2 and not comp_contradictions)
+        if (comp_obs_cnt >= 1 and comp_src_cnt >= 2 and not comp_contradictions and not critical_gap)
         else ("Suspicious compromise activity" if comp_obs_cnt >= 1 else "Possible unauthorized attempt")
     )
     comp_conf, comp_conf_reason = _confidence_for(
@@ -431,6 +436,7 @@ def explain(*, chain_objs: list[dict], beh_fact_records: list[dict], unlocked_po
         independent_sources=comp_src_cnt,
         cov_incomplete=cov_incomplete,
         cov_reason=cov_reason,
+        critical_gap=critical_gap,
     )
     lead_facts_disp = _fmt_list_display(lead_facts, limit=8)
     lead_fact_tail = f"; supporting context: {lead_facts_disp}" if lead_facts_disp else ""
@@ -475,6 +481,7 @@ def explain(*, chain_objs: list[dict], beh_fact_records: list[dict], unlocked_po
         independent_sources=benign_src_cnt,
         cov_incomplete=cov_incomplete,
         cov_reason=cov_reason,
+        critical_gap=critical_gap,
     )
     if unlocked_post_lockout and lead_chain is None:
         benign_conf_reason = f"account {unlocked_post_lockout[0]['account']} was unlocked before the successful logon, no contradiction"
@@ -554,7 +561,7 @@ def explain(*, chain_objs: list[dict], beh_fact_records: list[dict], unlocked_po
     shown_missing = list(lead["missing_prereqs"]) if lead else list(comp_missing)
 
     recovery_exps, post_reset_recovery_out = _recovery(
-        standalone_post_reset, maintenance_post_reset, lead_chain, benign_notes, alternatives,
+        standalone_post_reset, maintenance_post_reset, lead_chain, benign_notes, alternatives, critical_gap,
     )
     exp_rows = _explanation_rows(candidates + recovery_exps + unrelated_exps, unlocked_post_lockout)
     return {

@@ -40,3 +40,7 @@ Dependencies run top to bottom (no cycles): a module imports only modules above 
   (`unrelated`) chains. Thresholds only pick labels; no numeric caps cut evidence.
 - A post-reset use is an effect only when a witnessed path from its `used_at` reaches another source's effect; a new
   host or address after the reset is a supporting anomaly, never proof.
+- Confidence follows the rule table in `__init__`. A critical coverage gap (`coverage.critical_gap`: the temporal
+  evidence or the behaviour bins not fully read) caps strong and moderate at limited in every chain summary, the
+  compromise, benign and maintenance explanations, and the reason names what could not be checked (#48). A save
+  failure alone and module coverage (case-wide, not per source) never cap; they stay on the coverage word.

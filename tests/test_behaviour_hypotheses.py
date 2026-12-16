@@ -3368,5 +3368,77 @@ class StageDBehaviourAndHypothesesTests(unittest.TestCase):
         self.assertFalse(wb._report_is_valid_current(inv_v67, incident.REPORT_VERSION))
 
 
+    def test_44_issue48_critical_coverage_gap_caps_confidence_unrelated_gap_does_not(self):
+        """#48: when the stored evidence a chain's links and the competing explanations rest on was not fully read,
+        confidence is capped at limited with a reason naming what could not be checked, in the lead and in every chain
+        summary; the observed facts stay. A gap in a module the chain does not depend on does not cap."""
+        from voyager.analyzers.incident import behaviour, coverage, temporal
+
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        ed = Path(tmp) / "entities"
+        ed.mkdir(parents=True)
+        sqlite3.connect(ed / "mapper.db").close()
+        t0 = 1700080000.0
+
+        def obs(oid, kind, subj_typ, subj, host, source, t, ref):
+            return {"obs_id": oid, "kind": kind, "subject_typ": subj_typ, "subject_val": subj,
+                    "target_typ": "host", "target_val": host, "host": host, "source": source,
+                    "time_kind": "point", "t0": t, "t1": t, "proof_refs": [ref], "outcome": temporal.OUTCOME_EFFECT}
+        ev = {
+            "anchor_id": "O1",
+            "observations": [
+                obs("O1", "exploit", "ip", "198.51.100.70", "web01.example", "web · access", t0, "hit:1"),
+                obs("O2", "execution", "host", "web01.example", "web01.example", "sysmon · xml", t0 + 120.0, "hit:2"),
+                # an unrelated effect on another host and source: its own chain
+                obs("O3", "cred_access", "host", "db01.example", "db01.example", "audit · log", t0 + 600.0, "hit:3"),
+            ],
+            "aliases": [],
+            "links": [
+                {"link_id": "L_O1_O2", "from_obs": "O1", "to_obs": "O2", "edge_kind": "enables", "scope_kind": "host",
+                 "shared_entity": "host:web01.example", "reason": "host pivot", "t0": t0 + 120.0, "t1": t0 + 120.0},
+            ],
+            "inference": {"hypotheses": {"O2": {"status": "confirmed", "hop_count": 1}}, "paths": [],
+                          "post_reset_uses": [], "search_incomplete": False},
+        }
+        model = {"steps": [], "context": [], "creds": []}
+
+        def run(cov):
+            return behaviour.build_behaviour_and_hypotheses(ed, {"coverage": cov}, model, ev, {})
+
+        # control: complete coverage keeps the rule table's levels
+        done = run({})
+        self.assertEqual(done["lead"]["confidence"], "strong")
+        self.assertEqual([u["confidence"] for u in done["unrelated"]], ["moderate"])
+        self.assertIn("confidence strong", done["status_line"])
+        self.assertIn("coverage complete", done["status_line"])
+
+        # critical: the stored evidence behind the links and the other explanations was not fully read
+        failed = coverage.make("temporal_evidence", eligible=1, scanned=0, failed=1, status="failed",
+                               reason="stored evidence could not be fully read")
+        crit = run({"temporal_evidence": failed})
+        lead = crit["lead"]
+        self.assertEqual(lead["kind"], "compromise")
+        self.assertEqual(lead["confidence"], "limited")
+        self.assertIn("could not be checked", lead["confidence_reason"])
+        self.assertEqual((lead["observed_effects"], lead["independent_sources"]), (2, 2))     # the facts stay
+        self.assertEqual([u["confidence"] for u in crit["unrelated"]], ["limited"])
+        self.assertIn("could not be checked", crit["unrelated"][0]["reason"])
+        self.assertIn("confidence limited (", crit["status_line"])
+        self.assertIn("coverage incomplete", crit["status_line"])
+        self.assertEqual(crit["status_line"].count("could not be"), 1)                       # said once
+        self.assertNotIn("Confirmed", crit["lead_line"] + lead["title"])
+        rows = {e["kind"]: e for e in crit["explanations"]}
+        self.assertEqual(rows["compromise"]["confidence"], "limited")
+        self.assertEqual(rows["unrelated"]["confidence"], "limited")
+
+        # unrelated gap: a module the chain does not depend on was not fully read -> no cap, coverage still said
+        partial = coverage.make("http", eligible=5, scanned=3)
+        side = run({"http": partial})
+        self.assertEqual(side["lead"]["confidence"], "strong")
+        self.assertEqual([u["confidence"] for u in side["unrelated"]], ["moderate"])
+        self.assertIn("coverage partial", side["status_line"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -34,12 +34,14 @@ Explicit Outranking Order (strictly explainable, zero hidden scores):
 Explicit Confidence Rule Table (zero hidden scores, one deciding-reason line):
   - `strong`:       0 fatal contradictions, 0 missing prerequisites, >= 1 observed effect,
                     >= 2 independent origins from distinct sources, and coverage is not
-                    incomplete on critical evidence.
+                    incomplete on critical evidence (the stored evidence the chain's links and
+                    the other explanations rest on); a gap elsewhere does not cap.
   - `moderate`:     0 fatal contradictions, 0 missing prerequisites, and either (>= 1 observed
                     effect on 1 source) OR (>= 2 independent origins from distinct sources).
   - `limited`:      0 fatal contradictions, but missing prerequisites exist, OR only
                     single-source non-effect/context evidence exists, OR incomplete coverage
-                    limits verification.
+                    limits verification (a critical gap caps strong and moderate here, the
+                    reason naming what could not be checked).
   - `insufficient`: tied rivals (`unknown` verdict), all candidates eliminated, or zero
                     separating evidence.
 

@@ -33,6 +33,25 @@ def _coverage_summary(res: dict | None) -> tuple[str, str, bool]:
     return "complete", "pulled sources checked", False
 
 
+CRITICAL_GAP = "the links and the other explanations could not be checked against all stored evidence"
+_SAVE_ONLY = "stored evidence could not be saved"
+
+
+def critical_gap(res: dict | None, bin_scan: dict) -> str:
+    """What a coverage gap stops being checked for every chain, or "" (#48). Only the stored evidence the links and the
+    competing explanations rest on counts: the temporal evidence (witnessed hops, revocations) not fully read, or the
+    behaviour bins (hub checks, post-reset weighing) not fully read. A failure to save it afterwards checked nothing
+    less. Module coverage is case-wide, not per source, so a gap in another module never caps."""
+    from voyager.analyzers.incident import coverage as _cov
+    if bin_scan.get("errors"):
+        return CRITICAL_GAP
+    te = ((res or {}).get("coverage") or {}).get("temporal_evidence")
+    if not isinstance(te, dict) or str(te.get("status") or "") not in _cov.INCOMPLETE_STATES:
+        return ""
+    reasons = {r.strip() for r in str(te.get("reason") or "").split(";") if r.strip()}
+    return "" if reasons == {_SAVE_ONLY} else CRITICAL_GAP
+
+
 def behaviour_coverage(res: dict | None, bin_scan: dict) -> tuple[str, str, bool, list[str]]:
     """`(word, reason, is_incomplete, coverage_notes)`: `_coverage_summary` plus what the bin scan could not read or
     measure (role and sequence order)."""
