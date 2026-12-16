@@ -29,7 +29,10 @@ _ALIAS = {
 _HEADER_CONTAINERS = (("headers",), ("request", "headers"), ("http", "request", "headers"))
 _HEADER_KEYS = _PROPAGATION | {"x-request-id", "x-correlation-id"}
 _ACCESS = re.compile(r'^[^\n\r]*?\[[^\]\n\r]+\] "[A-Z]+ [^"\n\r]+ HTTP/\d(?:\.\d+)?" [1-5]\d\d (?:\d+|-)(?=\s|$)')
-_TOKEN = re.compile(r'(?<!\S)(?:([A-Za-z][A-Za-z0-9_.-]*)=)?("[^"\r\n]*"|\'[^\'\r\n]*\'|[^\s"\']+)')
+_TOKEN = re.compile(r'''([A-Za-z][A-Za-z0-9_.-]*)=("(?:\\[^\r\n]|[^"\\\r\n])*"|'(?:\\[^\r\n]|[^'\\\r\n])*'|[^\s"']+)(?:[ \t]+|$)''')
+_ACCESS_COLUMNS = re.compile(r'''^\s+"(?:\\.|[^"\\])*"\s+"(?:\\.|[^"\\])*"(?=\s|$)''')
+_BATCH_KEYS = {"records", "events"}
+_ZERO_ID = re.compile(r"(?:0+|00000000-0000-0000-0000-000000000000)")
 
 
 def _hex(value, *widths):
@@ -102,23 +105,25 @@ def _json_pairs(payload):
         record = json.loads(payload, object_pairs_hook=_json_object)
     except (ValueError, RecursionError):
         return
-    if not isinstance(record, dict):
+    if not isinstance(record, dict) or _BATCH_KEYS.intersection(record):
         return
+    root = []
     for key in _ALIAS:
         if key in record:
-            yield key, record[key]
+            root.append((key, record[key]))
         if "." in key:
             entry = record
             for part in key.split("."):
                 entry = entry.get(part) if isinstance(entry, dict) else None
             if entry is not None:
-                yield key, entry
+                root.append((key, entry))
+    yield root
     for path in _HEADER_CONTAINERS:
         entry = record
         for part in path:
             entry = entry.get(part) if isinstance(entry, dict) else None
         if isinstance(entry, dict):
-            yield from ((key, value) for key, value in entry.items() if key in _HEADER_KEYS)
+            yield [(key, value) for key, value in entry.items() if key in _HEADER_KEYS]
 
 
 def _record_pairs(payload, access_request_id_column):
@@ -130,17 +135,25 @@ def _record_pairs(payload, access_request_id_column):
     if access := _ACCESS.match(payload):
         tail = payload[access.end():]
         if access_request_id_column and tail.startswith("\t") and _OPAQUE.fullmatch(tail[1:]):
-            yield "request_id", tail[1:]
-        payload = tail
-    for match in _TOKEN.finditer(payload):
+            yield [("request_id", tail[1:])]
+            return
+        if columns := _ACCESS_COLUMNS.match(tail):
+            tail = tail[columns.end():]
+        payload = tail.strip()
+    pairs = []
+    pos = 0
+    while pos < len(payload):
+        match = _TOKEN.match(payload, pos)
+        if match is None:
+            return
         key, value = match.groups()
-        if key and (key := key.lower()) in _ALIAS:
-            if value.startswith(("'", '"')):
-                value = value[1:-1]
-            yield key, value
+        if (key := key.lower()) in _ALIAS:
+            pairs.append((key, value[1:-1] if value.startswith(("'", '"')) else value))
+        pos = match.end()
+    yield pairs
 
 
-def _ids(pairs, mask_session):
+def _collect(pairs):
     values, conflicts = {}, set()
     for key, value in pairs:
         canon = _ALIAS[key]
@@ -151,29 +164,46 @@ def _ids(pairs, mask_session):
             value = value.lower()
         if values.setdefault(canon, value) != value:
             conflicts.add(canon)
+    return values, conflicts
+
+
+def _ids(carriers, mask_session):
+    carriers = list(carriers)
+    values, conflicts = _collect(pair for carrier in carriers for pair in carrier if pair[0] not in _PROPAGATION)
     result = {}
     for key in ("request_id", "correlation_id", "session_id"):
-        if key not in conflicts and _OPAQUE.fullmatch(value := values.get(key, "")):
+        value = values.get(key, "")
+        if key not in conflicts and _OPAQUE.fullmatch(value) and not _ZERO_ID.fullmatch(value):
             if key != "session_id":
                 result[key] = value
             elif mask_session is not None and (ref := mask_session(value)) and ref != value:
                 result["session_ref"] = ref
-    if conflicts.intersection((_PROPAGATION - {"tracestate"}) | {"trace_id"}):
+    if "trace_id" in conflicts:
         return result
+    contexts, states = set(), set()
+    for carrier in carriers:
+        headers, header_conflicts = _collect(pair for pair in carrier if pair[0] in _PROPAGATION)
+        if header_conflicts - {"tracestate"}:
+            return result
+        w3c = _traceparent(headers.get("traceparent"))
+        b3 = _b3(headers)
+        contexts.update(context for context in (w3c, b3) if context)
+        if w3c and "tracestate" not in header_conflicts:
+            if keys := _tracestate_keys(headers.get("tracestate")):
+                states.add(keys)
+    if len(contexts) > 1:
+        return result
+    remote = next(iter(contexts), None)
     local_trace = _hex(values.get("trace_id"), 32)
-    w3c = _traceparent(values.get("traceparent"))
-    b3 = _b3(values)
-    seen = {value for value in (local_trace, w3c and w3c[0], b3 and b3[0]) if value is not None}
-    if len(seen) != 1:
+    if local_trace and remote and local_trace != remote[0]:
         return result
-    result["trace_id"] = seen.pop()
+    if not (trace := local_trace or (remote and remote[0])):
+        return result
+    result["trace_id"] = trace
     if local_trace:
         for key in ("span_id", "parent_span_id", "transaction_id"):
             if key not in conflicts and (value := _hex(values.get(key), 16)):
                 result[key] = value
-    remote = w3c or b3
-    if w3c and b3 and w3c[1] != b3[1]:
-        remote = None
     if remote and result.get("parent_span_id") not in (None, remote[1]):
         del result["parent_span_id"]
         remote = None
@@ -181,8 +211,8 @@ def _ids(pairs, mask_session):
         _, result["remote_span_id"], result["trace_flags"], remote_parent = remote
         if remote_parent:
             result["remote_parent_span_id"] = remote_parent
-        if w3c and "tracestate" not in conflicts and (keys := _tracestate_keys(values.get("tracestate"))):
-            result["tracestate_keys"] = keys
+        if len(states) == 1:
+            result["tracestate_keys"] = states.pop()
     return result
 
 
