@@ -607,13 +607,11 @@ PDF_JS = """(function(){
     // 4. Time-Consistent Compromise Chain Overlay (Main Anchor -> Reached Compromised Targets)
     var chains = gData.chains || {};
     var anchor = chains.anchor || null;
-    var reached = (chains.paths || []).filter(function(cp){ return cp.drawn && cp.hops && cp.hops.length; });
+    var reached = (chains.paths || []).filter(function(cp){ return cp.drawn && cp.map_hops && cp.map_hops.length; });
     if (anchor && reached.length) {
-      var posByLow = {};
-      gData.nodes.forEach(function(n){ if (pos[n.id]) posByLow[String(n.label || '').toLowerCase()] = pos[n.id]; });
-      var cpos = function(nid, lbl){ return pos[nid] || posByLow[String(lbl || '').toLowerCase()] || null; };
+      var cpos = function(nid){ return (nid && pos[nid]) || null; };     // the map nodes resolved in graph_data
       var gC = mk('g', { 'class': 'pdf-chain-overlay' });
-      var ap = cpos(anchor.id, anchor.label);
+      var ap = cpos(chains.anchor_map_id);
       if (ap) {
         var ar = 22 * sc, aw = 76 * sc, ah = 13.5 * sc;
         gC.appendChild(mk('circle', { cx: ap.x.toFixed(1), cy: ap.y.toFixed(1), r: ar.toFixed(1), fill: 'none', stroke: '#e11d48', 'stroke-width': (2 * sc).toFixed(2), 'stroke-dasharray': (4 * sc).toFixed(1) + ',' + (3 * sc).toFixed(1) }));
@@ -623,8 +621,8 @@ PDF_JS = """(function(){
       var seenH = {};
       reached.forEach(function(cp){
         var isHi = (cp.status === 'confirmed' || cp.likelihood === 'high'), col = isHi ? '#e11d48' : '#d97706';
-        cp.hops.forEach(function(h, idx){
-          var u = cpos(h.from_id, h.from), v = cpos(h.to_id, h.to);
+        cp.map_hops.forEach(function(h, idx){
+          var u = cpos(h[0]), v = cpos(h[1]);
           if (!u || !v) return;
           var hk = u.x.toFixed(1) + ',' + u.y.toFixed(1) + '->' + v.x.toFixed(1) + ',' + v.y.toFixed(1);
           if (seenH[hk]) return; seenH[hk] = 1;
@@ -636,7 +634,7 @@ PDF_JS = """(function(){
           gC.appendChild(mk('circle', { cx: mx.toFixed(1), cy: my.toFixed(1), r: (7.2 * sc).toFixed(1), fill: col, stroke: dark ? '#0b0e17' : '#ffffff', 'stroke-width': (1.2 * sc).toFixed(2) }));
           gC.appendChild(mk('text', { x: mx.toFixed(1), y: (my + 2.8 * sc).toFixed(1), 'text-anchor': 'middle', 'font-size': (8.2 * sc).toFixed(1), 'font-family': 'ui-monospace,monospace', 'font-weight': 700, fill: '#ffffff' }, String(idx + 1)));
         });
-        var tp = cpos(cp.target_id, cp.target);
+        var tp = cpos(cp.map_target);
         if (tp) {
           var pill = '⛓ ' + (cp.hop_count || cp.hops.length) + 'h · ' + (cp.status_text || 'linked');
           var pw = Math.max(48 * sc, pill.length * 5 * sc + 10 * sc), ph = 13.5 * sc;

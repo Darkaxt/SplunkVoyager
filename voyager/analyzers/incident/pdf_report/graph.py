@@ -52,22 +52,37 @@ def _reached_paths(chains):
                                           int(p.get("hop_count") or len(p.get("hops") or ()))))
 
 
-def _path_node_ids(path, nodes, id_by_low):
-    """Map node ids of every entity a chain path passes through (hop ends and target), or None when one of them
-    is not a map entity at all, so the path can never be drawn whole."""
-    ids = []
-    ends = [(h.get("from_id"), h.get("from")) for h in path.get("hops") or ()]
-    ends += [(h.get("to_id"), h.get("to")) for h in path.get("hops") or ()]
-    ends.append((path.get("target_id"), path.get("target")))
-    for nid, lbl in ends:
-        if nid is None and lbl is None:
-            continue
-        got = nid if nid in nodes else id_by_low.get(str(lbl or "").lower())
-        if got is None:
+def _resolve_end(nid, label, typ, nodes, ids_by_low):
+    """The one map node a chain endpoint is: its own id, or else (older chains) the only map node with that name
+    and a compatible type. A name never stands for an entity of another type (audit A2, #32); None when unsure."""
+    if nid and nid in nodes:
+        return nid
+    sid = str(nid or "")
+    want = str(typ or "").lower()
+    if not want and sid.startswith("ent:") and sid.count(":") >= 2:
+        want = sid.split(":")[1]
+    elif not want and sid.startswith("src:"):
+        want = "source"
+    cands = [x for x in ids_by_low.get(str(label or "").strip().lower(), ())
+             if (nodes[x]["typ"] == want if want else (nodes[x]["is_key"] or not sid.startswith("key:")))]
+    return cands[0] if len(cands) == 1 else None
+
+
+def _resolve_path(path, nodes, ids_by_low):
+    """([(from node, to node) per hop], target node) on the map, or None when any end does not resolve."""
+    hops = []
+    for h in path.get("hops") or ():
+        f = _resolve_end(h.get("from_id"), h.get("from"), h.get("from_typ"), nodes, ids_by_low)
+        t = _resolve_end(h.get("to_id"), h.get("to"), h.get("to_typ"), nodes, ids_by_low)
+        if f is None or t is None:
             return None
-        if got not in ids:
-            ids.append(got)
-    return ids
+        hops.append([f, t])
+    tgt = None
+    if path.get("target_id") or path.get("target"):
+        tgt = _resolve_end(path.get("target_id"), path.get("target"), path.get("target_typ"), nodes, ids_by_low)
+        if tgt is None:
+            return None
+    return hops, tgt
 
 
 def _build_pdf_graph_data(snap, scrub, positions=None):
@@ -192,13 +207,16 @@ def _build_pdf_graph_data(snap, scrub, positions=None):
     # decides what the map, its script and the note under it draw and count (audit A1, #30)
     raw_chains = (snap.get("assessment") or {}).get("chains") or {}
     reached = _reached_paths(raw_chains) if raw_chains.get("anchor") else []
-    id_by_low = {}
+    ids_by_low = {}
     for n in nodes.values():
-        id_by_low.setdefault(str(n["label"]).lower(), n["id"])
+        ids_by_low.setdefault(str(n["label"]).lower(), []).append(n["id"])
     anchor = raw_chains.get("anchor") or {}
-    anchor_id = anchor.get("id") if anchor.get("id") in nodes else id_by_low.get(str(anchor.get("label") or "").lower())
+    anchor_id = _resolve_end(anchor.get("id"), anchor.get("label"), anchor.get("typ") or anchor.get("kind"),
+                             nodes, ids_by_low)
     reserved = [anchor_id] if anchor_id else []
-    path_ids = [_path_node_ids(p, nodes, id_by_low) for p in reached]
+    resolved = [_resolve_path(p, nodes, ids_by_low) for p in reached]
+    path_ids = [None if r is None else list(dict.fromkeys([x for hop in r[0] for x in hop] + ([r[1]] if r[1] else [])))
+                for r in resolved]
     drawn = set()
     for i, ids in enumerate(path_ids):
         if len(drawn) >= _OVERLAY_PATHS or ids is None:
@@ -245,10 +263,13 @@ def _build_pdf_graph_data(snap, scrub, positions=None):
     for n in keep_list:
         px, py = py_pos.get(n["id"], (0.0, 0.0))
         n["x"], n["y"] = round(px, 1), round(py, 1)
+    # each path carries the map nodes it was resolved to; the SVG and the print script draw those and nothing else
     graph_chains = {
         "anchor": raw_chains.get("anchor"),
+        "anchor_map_id": anchor_id,
         "paths": [
-            dict({k: v for k, v in p.items() if k != "cred_refs"}, drawn=i in drawn)
+            dict({k: v for k, v in p.items() if k != "cred_refs"}, drawn=i in drawn,
+                 map_hops=resolved[i][0] if i in drawn else [], map_target=resolved[i][1] if i in drawn else None)
             for i, p in enumerate(reached)
         ],
     } if raw_chains.get("anchor") else {}
@@ -390,15 +411,8 @@ def _render_graph_svg(graph_data):
     anchor = chains.get("anchor") or {}
     reached = [p for p in _reached_paths(chains) if p.get("drawn")]      # the one selection of graph_data
     if anchor and reached:
-        pos_by_low = {str(n["label"]).lower(): pos[n["id"]] for n in nodes if n["id"] in pos}
-
-        def _cpos(nid, lbl):
-            if nid in pos:
-                return pos[nid]
-            return pos_by_low.get(str(lbl or "").lower())
-
         parts.append('<g class="pdf-chain-overlay">')
-        apos = _cpos(anchor.get("id"), anchor.get("label"))
+        apos = pos.get(chains.get("anchor_map_id"))
         if apos:
             ax, ay = apos
             ar = 22.0 * sc
@@ -414,9 +428,9 @@ def _render_graph_svg(graph_data):
         for cp in reached:
             is_hi = cp.get("status") == "confirmed" or cp.get("likelihood") == "high"
             col = "#e11d48" if is_hi else "#d97706"
-            for idx_h, h in enumerate(cp.get("hops") or [], 1):
-                u_p = _cpos(h.get("from_id"), h.get("from"))
-                v_p = _cpos(h.get("to_id"), h.get("to"))
+            for idx_h, (f_id, t_id) in enumerate(cp.get("map_hops") or [], 1):
+                u_p = pos.get(f_id)
+                v_p = pos.get(t_id)
                 if not u_p or not v_p:
                     continue
                 hk = (round(u_p[0], 1), round(u_p[1], 1), round(v_p[0], 1), round(v_p[1], 1))
@@ -439,7 +453,7 @@ def _render_graph_svg(graph_data):
                 parts.append(f'<circle cx="{mx:.1f}" cy="{my:.1f}" r="{7.2 * sc:.1f}" fill="{col}" stroke="#ffffff" stroke-width="{1.2 * sc:.2f}"/>')
                 parts.append(f'<text x="{mx:.1f}" y="{my + 2.8 * sc:.1f}" text-anchor="middle" font-size="{8.2 * sc:.1f}" '
                              f'font-family="ui-monospace,monospace" font-weight="700" fill="#ffffff">{idx_h}</text>')
-            t_p = _cpos(cp.get("target_id"), cp.get("target"))
+            t_p = pos.get(cp.get("map_target"))
             if t_p:
                 tx, ty = t_p
                 pill = f'⛓ {int(cp.get("hop_count") or len(cp.get("hops") or ()))}h · {cp.get("status_text") or "linked"}'

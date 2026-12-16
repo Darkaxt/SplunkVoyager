@@ -235,6 +235,28 @@ class PdfSectionsTest(unittest.TestCase):
             self.assertEqual(overlay.count("url(#arr-high)"), 1, "the confirmed path is the one high arrow")
             self.assertIn(f"{n - arrows} chain paths", page)
 
+    def test_a_chain_hop_never_lands_on_another_entity_with_the_same_name(self):
+        def render(rel_to_typ):
+            s = snap(episodes=[episode("E1")],
+                     entities=[{"value": "anchor", "kind": "account", "key": True, "sev": "high"}],
+                     relations=[{"from_typ": "account", "from_val": "anchor", "to_typ": rel_to_typ,
+                                 "to_val": "shared01", "sev": "high", "label": "logon"}],
+                     assessment={"chains": {"anchor": {"id": "key:anchor", "label": "anchor"}, "paths": [{
+                         "status": "confirmed", "likelihood": "high", "status_text": "confirmed", "hop_count": 1,
+                         "target": "shared01", "target_id": "ent:account:shared01",
+                         "hops": [{"from_id": "key:anchor", "from": "anchor", "from_typ": "account",
+                                   "to_id": "ent:account:shared01", "to": "shared01", "to_typ": "account"}]}]}})
+            page = pdf_report.render_pdf_report("Case", s, creds=[])
+            svg = page.split('id="pdf-vec-graph"', 1)[1].split("</svg>", 1)[0]
+            overlay = svg.split('class="pdf-chain-overlay"', 1)[1] if 'class="pdf-chain-overlay"' in svg else ""
+            return page, overlay
+        page, overlay = render("host")             # only the host shared01 is on the map
+        self.assertEqual(overlay.count("marker-end="), 0, "no arrow to the host for a hop to the account")
+        self.assertIn("1 chain paths", page)
+        page, overlay = render("account")          # control: the account itself is on the map
+        self.assertEqual(overlay.count("marker-end="), 1)
+        self.assertNotIn("chain paths", page)
+
     def test_the_python_fallback_drops_no_key_entity(self):
         keys = [f"user{k:02d}" for k in range(30)]
         _, text = pdf_pages_text(pdf_binary.build_pure_python_pdf("Case", snap(keys=keys), creds=[]))
