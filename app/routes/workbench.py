@@ -653,7 +653,7 @@ def api_analyzer_start(slug, name):
 @_case_results
 def api_storage(slug):
     try:
-        return jsonify(wb.storage_info(slug))
+        return jsonify(wb.storage_info(slug, summary=request.args.get("summary") == "1"))
     except (ValueError, FileNotFoundError) as e:
         return _err(e, 404)
 

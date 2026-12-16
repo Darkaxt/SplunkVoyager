@@ -283,12 +283,13 @@ def _walk_facts(inv: Path) -> dict:
     return {"total": total, "network": net, "legacy_folders": len(legacy), "legacy_bytes": sum(legacy.values())}
 
 
-def inspect_investigation(inv_dir, *, verify: bool = True, allow_stale: bool = False) -> dict:
+def inspect_investigation(inv_dir, *, verify: bool = True, allow_stale: bool = False, summary=False) -> dict:
     """Read-only storage inspection for one investigation folder, computed again only when its files changed.
     verify=False never proves a network run's coverage: a run without a kept verdict is offered unchecked (Compact
     proves it before deleting anything). allow_stale returns the last answer even if files changed (a job writes them)."""
     inv = Path(inv_dir)
-    key = f"{inv.resolve()}|{int(verify)}"
+    # The page must not queue behind a cold mapper scan by another request or the idle compactor.
+    key = f"{inv.resolve()}|{int(verify)}" + ("|summary" if summary else "")
     if allow_stale:
         with _INSPECT_CACHE_LOCK:
             hit = _INSPECT_CACHE.get(key)
@@ -304,7 +305,7 @@ def inspect_investigation(inv_dir, *, verify: bool = True, allow_stale: bool = F
             hit = _INSPECT_CACHE.get(key)
         if hit and hit[0] == gen:
             return _apply_disk_room(json.loads(hit[2]), inv / "entities")
-        info = _inspect_investigation_now(inv, verify)
+        info = _inspect_investigation_now(inv, verify and not summary, summary=summary)
         with _INSPECT_CACHE_LOCK:
             _INSPECT_CACHE[key] = (gen, time.monotonic(), json.dumps(info))
     return _apply_disk_room(info, inv / "entities")
@@ -313,6 +314,8 @@ def inspect_investigation(inv_dir, *, verify: bool = True, allow_stale: bool = F
 def _apply_disk_room(info: dict, ed: Path) -> dict:
     """Fill in what depends on free disk space: freed database pages go back to the disk only in incremental mode, or
     by a one-time rewrite when the disk has room for it; otherwise they stay inside the file for new pulls to reuse."""
+    if info.get("summary"):
+        return info  # No estimate until the user asks for an inspection.
     m = info["mapper"]
     free = int(m.get("freelist_bytes") or 0)
     returnable = bool(m.get("incremental")) or not free or common._free_bytes(ed) >= 2 * int(m.get("live_bytes") or 0) + FREE_RESERVE
@@ -326,7 +329,7 @@ def _apply_disk_room(info: dict, ed: Path) -> dict:
     return info
 
 
-def _inspect_investigation_now(inv: Path, verify: bool = True) -> dict:
+def _inspect_investigation_now(inv: Path, verify: bool = True, *, summary=False) -> dict:
     ed = inv / "entities"
     nd_root = inv / "network"
 
@@ -358,7 +361,18 @@ def _inspect_investigation_now(inv: Path, verify: bool = True) -> dict:
                 run = {"run": d.name, "input_bytes": ib, "staging_bytes": sb, "old_bytes": ob,
                        "state": state or ("stage kept" if sb else "not started")}
                 if not state and sb:
-                    run["discard"] = _staging.discard_convert_stage(d, check_only=True, lock_held=True)
+                    if summary:
+                        # Only inspect the stage itself here. The confirmed POST always verifies the full source
+                        # under the lock, including opening each ZIP directory, before removing a single file.
+                        try:
+                            owned, unknown = network_stream.convert_scratch(d, verify_source=False)
+                            marked = (d / network_stream.CONVERT_DIR / "source.json") in owned
+                            reason = "unknown files" if unknown else "" if marked else "missing source marker"
+                        except (OSError, ValueError) as exc:
+                            reason = str(exc) if isinstance(exc, ValueError) else "stage unavailable"
+                        run["discard_preview"] = {"ok": not reason, "freed_bytes": sb, "reason": reason}
+                    else:
+                        run["discard"] = _staging.discard_convert_stage(d, check_only=True, lock_held=True)
                 settle = settle or state in ("installing", "cleaning")     # recovery, or a proven removal to finish
                 conversion_runs.append(run)
                 conv_in += ib
@@ -386,6 +400,18 @@ def _inspect_investigation_now(inv: Path, verify: bool = True) -> dict:
     # 2. Legacy pre-4.3 entity part files, found in the same walk (Compact reads and verifies them before removing).
     legacy_parts_bytes = facts["legacy_bytes"]
     legacy_part_folders = facts["legacy_folders"]
+
+    rec_pending, rec_reason = recovery._recovery_status(ed) if ed.is_dir() else (False, "")
+    sizes = {
+        "slug": inv.name, "total_bytes": total_bytes, "mapper_db_bytes": mapper_db_bytes,
+        "network_bytes": network_bytes, "conversion_runs": conversion_runs,
+        "conversion_input_bytes": conv_in, "staging_bytes": staging, "old_bytes": old_b,
+        "recovery_pending": rec_pending, "recovery_reason": rec_reason,
+        "network_runs_not_covered": not_covered,
+    }
+    if summary:
+        return {**sizes, "summary": True, "can_compact": not rec_pending and bool(
+            legacy_net or legacy_part_folders or settle or mapper_db_bytes)}
 
     # 3. Inspect mapper.db bloat indicators (seen/co_seen are NEVER dropped!).
     mapper_info = {
@@ -456,26 +482,15 @@ def _inspect_investigation_now(inv: Path, verify: bool = True) -> dict:
             pass
 
     pstatus = _parsers_status(ed)
-    rec_pending, rec_reason = recovery._recovery_status(ed) if ed.is_dir() else (False, "")
     return {
-        "slug": inv.name,
-        "total_bytes": total_bytes,
-        "mapper_db_bytes": mapper_db_bytes,
-        "network_bytes": network_bytes,
+        **sizes,
         "legacy_network_runs": legacy_net,
-        "network_runs_not_covered": not_covered,
         "checked_at": time.time(),
         "reclaim_other": reclaim_net + legacy_parts_bytes,
         "needs_other": bool(legacy_net or legacy_part_folders or settle),
-        "conversion_runs": conversion_runs,
-        "conversion_input_bytes": conv_in,
-        "staging_bytes": staging,
-        "old_bytes": old_b,
         "legacy_part_folders": legacy_part_folders,
         "legacy_parts_bytes": legacy_parts_bytes,
         "mapper": mapper_info,
-        "recovery_pending": rec_pending,
-        "recovery_reason": rec_reason,
         "compact_failed": rec_pending,
         "parsers_stale": pstatus["parsers_stale"],
         "parser_status": pstatus,

@@ -11,7 +11,9 @@
         {% if inv.instance %}Splunk <b>{{ inv.instance }}</b> · {% endif %}Time range <span class="mono" id="inv-range">{{ inv.earliest }} → {{ inv.latest }}</span>
         · <a href="#" id="edit-range">change</a>
         {% if inv.notes %} · {{ inv.notes }}{% endif %}
-        <span id="inv-storage"></span>
+        <span id="inv-storage" role="status"> · Storage: measuring files…</span>
+        <button id="inv-storage-details" hidden>Check reclaimable space and parser freshness</button>
+        <span id="inv-storage-extra" role="status"></span>
       </div>
     </div>
     <div><a class="b primary" href="{{ url_for('workbench.workspace_page', slug=inv.slug) }}" title="The investigation workspace: the signal canvas, the live report and the timeline, in sync; add or drop key entities, mark episodes as baseline, export the report">Workspace</a>

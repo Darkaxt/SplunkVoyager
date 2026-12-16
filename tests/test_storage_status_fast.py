@@ -169,6 +169,53 @@ class StorageRouteTest(unittest.TestCase):
         sc.clear_inspection_cache()
         self.tmp.cleanup()
 
+    def test_storage_and_discard_do_not_wait_for_mapper_or_archive_reads(self):
+        from tests.test_storage_auto_guard import _export_run, _stage
+        from voyager import network_stream
+        nd = _export_run(self.inv)
+        stage = _stage(nd)
+        ed = self.inv / "entities"
+        ed.mkdir(exist_ok=True)
+        (ed / "mapper.db").write_bytes(b"x" * 8192)
+        (ed / "mapper.db-wal").write_bytes(b"y" * 512)
+        url = "/api/inv/case/storage"
+        with mock.patch.object(sc.inspection.sqlite3, "connect", side_effect=AssertionError("opened mapper")), \
+                mock.patch.object(network_stream, "_source", side_effect=AssertionError("read archives")):
+            response = self.c.get(url + "?summary=1")
+        self.assertEqual(response.status_code, 200)
+        info = response.get_json()
+        self.assertEqual(info["mapper_db_bytes"], 8704)
+        self.assertGreater(info["total_bytes"], info["network_bytes"] + 8192)
+        self.assertGreater(info["staging_bytes"], 5700)
+        run, = info["conversion_runs"]
+        self.assertTrue(run["discard_preview"]["ok"])
+        self.assertFalse(info["busy"])
+        part = nd / "export" / "part-0001.jsonl"
+        original = part.read_bytes()
+        body = {"run": nd.name, "confirm": "discard-stage"}
+        part.write_bytes(b"changed")
+        self.assertEqual(self.c.post(url + "/discard-stage", json=body).status_code, 409)
+        self.assertTrue((stage / "stream.db").exists())
+        self.assertEqual(part.read_bytes(), b"changed")
+        self.assertEqual((ed / "mapper.db").stat().st_size, 8192)
+        self.assertNotEqual(part.read_bytes(), original)
+
+    def test_summary_after_discard_is_fresh_and_keeps_export(self):
+        from tests.test_storage_auto_guard import _export_run, _stage
+        nd = _export_run(self.inv)
+        stage = _stage(nd)
+        part = nd / "export" / "part-0001.jsonl"
+        original = part.read_bytes()
+        url = "/api/inv/case/storage"
+        before = self.c.get(url + "?summary=1").get_json()
+        response = self.c.post(url + "/discard-stage", json={"run": nd.name, "confirm": "discard-stage"})
+        self.assertEqual(response.status_code, 200, response.get_json())
+        after = self.c.get(url + "?summary=1").get_json()
+        self.assertEqual(after["staging_bytes"], 0)
+        self.assertEqual(before["network_bytes"] - after["network_bytes"], response.get_json()["freed_bytes"])
+        self.assertFalse(stage.exists())
+        self.assertEqual(part.read_bytes(), original)
+
     def test_repeated_page_views_do_no_proof_work(self):
         calls, wrapped = counting()
         with mock.patch.object(sc.network, "_network_removable_inputs", wrapped), \

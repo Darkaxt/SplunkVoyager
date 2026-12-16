@@ -296,16 +296,18 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
       if (n >= 1024) return `${(n / 1024).toFixed(0)} KB`;
       return `${n} B`;
     };
+    const details = $('#inv-storage-details'), extra = $('#inv-storage-extra');
+    let storageRevision = 0;
     const loadStorageNow = async () => {
-      const box = $('#inv-storage'), btn = $('#inv-compact'), cbtn = $('#inv-convert'), pnote = $('#inv-parsers-note'), rrec = $('#inv-report-recovery');
+      const box = $('#inv-storage'), btn = $('#inv-compact'), cbtn = $('#inv-convert'), rrec = $('#inv-report-recovery');
       if (!box) return;
       try {
-        const s = await api(`${base}/storage`);
-        const rec = Number(s.reclaimable_bytes_est || 0);
+        const s = await api(`${base}/storage?summary=1`);
+        if (details) details.hidden = false;
         if (s.interrupted_recovery) {
-          box.textContent = s.busy
-            ? ' · Storage compaction has a round awaiting verification or recovery.'
-            : ' · An interrupted storage compaction round will be recovered at the next idle turn.';
+          box.textContent = ` · Storage: ${fmtBytes(s.total_bytes)} — ` + (s.busy
+            ? 'Compaction has a round awaiting verification or recovery.'
+            : 'An interrupted storage compaction round will be recovered at the next idle turn.');
         } else if (s.recovery_pending) {
           box.textContent = ` · Storage: ${fmtBytes(s.total_bytes)} — Compaction kept a safety copy: ${s.recovery_reason || 'recovery copy pending owner review'} `;
           const rb = document.createElement('button');
@@ -327,10 +329,8 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
           };
           box.appendChild(rb);
         } else {
-          const reuse = Number((s.mapper || {}).reusable_bytes || 0);
           const parts = [['entity database', s.mapper_db_bytes], ['network runs', s.network_bytes]]
             .filter(([, b]) => Number(b || 0) >= 1048576).map(([n, b]) => `${n} ${fmtBytes(b)}`);
-          const unchecked = (s.legacy_network_runs || []).some(r => !r.checked);
           const last = s.last_compaction;
           const lastTxt = !last ? '' : `; last compaction (${last.by}, ${last.when}) `
             + (last.status === 'done'
@@ -338,42 +338,46 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
                 : `returned nothing to the disk: ${last.reason || 'nothing could be removed'}`)
               : last.status === 'skipped' ? `was skipped: ${last.reason || 'the investigation was busy'}`
                 : `did not complete: ${last.reason || 'see its job'}`);
-          box.textContent = (s.needs_compaction && rec >= 1048576
-            ? ` · Storage: ${fmtBytes(s.total_bytes)} (${unchecked ? 'up to ' : '~'}${fmtBytes(rec)} reclaimable`
-              + (unchecked ? ', Compact checks the network runs before removing anything)' : ')')
-            : ` · Storage: ${fmtBytes(s.total_bytes)}`)
+          box.textContent = ` · Storage: ${fmtBytes(s.total_bytes)}`
             + (parts.length ? ` — ${parts.join(', ')}` : '')
             + ((s.network_runs_not_covered || []).length
               ? `; network runs kept because their raw requests are not proven covered: ${s.network_runs_not_covered.join(', ')}` : '')
-            + (reuse >= 1048576 ? `, ${fmtBytes(reuse)} free inside the database for new pulls (not returned to disk)` : '')
             + (Number(s.conversion_input_bytes || 0) >= 1048576
               ? `; old network runs not converted: ${fmtBytes(s.conversion_input_bytes)} (not reclaimable: converting first needs extra space)` : '')
             + (Number(s.staging_bytes || 0) >= 1048576 ? `; conversion scratch: ${fmtBytes(s.staging_bytes)}` : '')
             + (Number(s.old_bytes || 0) >= 1048576 ? `; earlier results kept by an unfinished conversion: ${fmtBytes(s.old_bytes)}` : '')
             + ((s.conversion_runs || []).some(r => r.state === 'installed')
               ? '; a conversion is installed and waits for Convert old network runs to finish it' : '')
-            + (s.busy && s.needs_compaction ? `; Compact is unavailable while ${s.busy_reason}` : '')
+            + (s.busy && s.can_compact ? `; Compact is unavailable while ${s.busy_reason}` : '')
             + lastTxt
             + (s.stale ? ' (figures from before the running job)' : '');
-          for (const r of (s.conversion_runs || [])) {
-            const dv = r.discard;
-            if (dv && !dv.ok) box.append(`; conversion scratch of ${r.run} kept: ${dv.reason}`);
-            if (!dv || !dv.ok) continue;
-            const db = document.createElement('button');
-            db.textContent = `Discard conversion scratch of ${r.run}…`;
-            db.disabled = !!s.busy;
-            db.onclick = async () => {
-              const ok = await vConfirm({title: 'Discard the conversion scratch?', label: 'Discard', lines: [
-                `Network run ${r.run}: its unfinished conversion's working files (${fmtBytes(dv.freed_bytes)}) are deleted.`,
-                'The run\'s export and its current results stay as they are; a later conversion starts that run again from the start.',
-                'Files the conversion did not make are never deleted (the discard is refused if any are there).']});
-              if (!ok) return;
-              db.disabled = true;
-              try { await api(`${base}/storage/discard-stage`, {run: r.run, confirm: 'discard-stage'}); loadStorage(); }
-              catch (e) { notice(e.message); db.disabled = false; }
-            };
-            box.append(' ', db);
-          }
+        }
+        for (const r of (s.conversion_runs || [])) {
+          const dv = r.discard_preview;
+          if (dv && !dv.ok) box.append(`; conversion scratch of ${r.run} kept: ${dv.reason}`);
+          if (!dv || !dv.ok) continue;
+          const db = document.createElement('button');
+          db.textContent = `Discard conversion scratch of ${r.run}…`;
+          db.disabled = !!s.busy || !!s.interrupted_recovery;
+          if (s.busy) db.title = `Unavailable while ${s.busy_reason}`;
+          db.onclick = async () => {
+            const ok = await vConfirm({title: 'Discard the conversion scratch?', label: 'Discard', lines: [
+              `Network run ${r.run}: its unfinished conversion's working files (${fmtBytes(dv.freed_bytes)}) are deleted.`,
+              'The run\'s export and its current results stay as they are; a later conversion starts that run again from the start.',
+              'The original export is checked before deletion. A changed export or unknown file stops the discard.']});
+            if (!ok) return;
+            db.disabled = true;
+            db.textContent = 'Checking the export before discard…';
+            try {
+              const result = await api(`${base}/storage/discard-stage`, {run: r.run, confirm: 'discard-stage'});
+              storageRevision++;
+              extra.textContent = ` Discarded ${fmtBytes(result.freed_bytes)} of conversion scratch.`;
+              await storageInFlight;
+              loadStorage();
+            }
+            catch (e) { notice(e.message); db.textContent = `Discard conversion scratch of ${r.run}…`; db.disabled = false; }
+          };
+          box.append(' ', db);
         }
         if (cbtn) {
           const conv = (s.conversion_runs || []).filter(r => r.state !== 'installing' && r.state !== 'cleaning');
@@ -394,7 +398,7 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
           };
         }
         if (btn) {
-          btn.hidden = !!s.recovery_pending || !s.needs_compaction;
+          btn.hidden = !!s.recovery_pending || !s.can_compact;
           btn.disabled = !!s.busy || !!s.recovery_pending || !!s.interrupted_recovery;
           btn.title = s.busy ? `Unavailable while ${s.busy_reason}` : '';
         }
@@ -418,6 +422,27 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
             rrec.hidden = true;
           }
         }
+      } catch (e) {
+        box.textContent = ` · Storage status could not be read now (${e.message}).`;
+        if (btn) btn.hidden = true;
+        if (cbtn) cbtn.hidden = true;
+      }
+    };
+    // Database-wide estimates and parser checks are optional. Never replace the live sizes or scratch controls
+    // with an older inspection result, including when a job finishes or a discard completes meanwhile.
+    if (details) details.onclick = async () => {
+      const revision = storageRevision;
+      details.disabled = true;
+      extra.textContent = ' Checking database and parsers…';
+      try {
+        const s = await api(`${base}/storage`);
+        if (revision !== storageRevision) return;
+        const reuse = Number((s.mapper || {}).reusable_bytes || 0);
+        const unchecked = (s.legacy_network_runs || []).some(r => !r.checked);
+        extra.textContent = ` ${unchecked ? 'Up to ' : 'Estimated '}${fmtBytes(s.reclaimable_bytes_est)} reclaimable`
+          + (reuse ? `, ${fmtBytes(reuse)} reusable inside the database` : '')
+          + (s.stale ? ' (before the running job)' : ' at last check') + '.';
+        const pnote = $('#inv-parsers-note');
         if (pnote) {
           const ps = s.parser_status || {};
           const staleN = (ps.stale_runs || []).length;
@@ -480,9 +505,8 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
           }
         }
       } catch (e) {
-        // a failed status request is said as such, never left looking like a current answer
-        if (box) box.textContent = ` · Storage status could not be read now (${e.message}); the figures shown before are not current.`;
-      }
+        if (revision === storageRevision) extra.textContent = ` Could not check estimates and parsers (${e.message}).`;
+      } finally { details.disabled = false; }
     };
     if ($('#inv-compact')) {
       $('#inv-compact').onclick = async () => {

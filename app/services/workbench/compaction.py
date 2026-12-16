@@ -30,14 +30,14 @@ def _last_compaction(d):
     return best
 
 
-def storage_info(slug):
+def storage_info(slug, *, summary=False):
     """Storage, parser freshness, and report-recovery status for one investigation, from cheap facts: nothing here
     proves what a compaction may delete (Compact does that), and an unchanged investigation is not measured again.
     While a job writes the investigation, the last measurement is served."""
     from voyager import storage_compact
     d = _core.inv_dir(slug)
     reason = _jobs._busy_reason(d)
-    info = storage_compact.inspect_investigation(d, verify=False, allow_stale=bool(reason))
+    info = storage_compact.inspect_investigation(d, verify=False, allow_stale=bool(reason), summary=summary)
     info["busy"] = bool(reason)
     info["busy_reason"] = reason
     info["interrupted_recovery"] = storage_compact.unproven_job_undo(d / "entities")
