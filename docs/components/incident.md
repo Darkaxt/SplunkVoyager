@@ -207,7 +207,7 @@ a module that raises or returns a wrong shape becomes failed coverage with a rea
   it and otherwise derives point if `t0` else unknown: `unknown` always (it then orders nothing), `point` with `t0`,
   `valid_interval` with `t1 > t0` (an explicit bound), `recurring` never (a module step has no per-occurrence times).
   The temporal owner's ruling is in `docs/components/temporal.md`.
-- Behaviour: `_coverage_summary` (`behaviour.py:863`, reading `res["coverage"]` at `:866`) sees module coverage
+- Behaviour: `_coverage_summary` (`behaviour/coverage.py:4`, reading `res["coverage"]` at `:7`) sees module coverage
   rows, so a failed or not-measured module lowers the coverage word. Hypotheses that need observations read them
   through `Analyzer.observations(entities_dir, kind, analyzer)` of the module, never the store directly.
 

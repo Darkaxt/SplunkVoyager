@@ -785,7 +785,7 @@ class NoLinkTest(unittest.TestCase):
             "label": "activity", "tag": "", "stopped_early": False, "measured": 0, "no_role": 3, "parse_errors": 0,
         }])
         model = {"steps": [], "context": [], "creds": []}
-        with patch.object(behaviour, "_scan_bins_ro", return_value=scan):
+        with patch.object(behaviour.bins, "_scan_bins_ro", return_value=scan):
             measured = behaviour.build_behaviour_and_hypotheses(None, {}, model, {})
         line = dict(incident.scope({"behaviour": measured}, model))["Coverage: behaviour"]
         assert line == "role and sequence order not fully measured."
