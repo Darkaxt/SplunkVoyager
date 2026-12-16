@@ -63,6 +63,11 @@ RULE_PHASE = {"web.sqli": "access", "web.traversal": "access", "web.xss": "acces
               "identity.mfa_denied": "guessing",
               # module 2, dns: a flow after a name was resolved, or one no single name can be tied to, is what followed
               "dns.resolved_flow": "follow", "dns.unattributed_flow": "follow",
+              # module 3, secrets: a secret read or changed in a store is credential access; a refused operation
+              # probes; a role or group grant and a special-privilege logon read as the Windows rules for the same
+              # events do (win.group, win.privileges)
+              "secrets.read": "credentials", "secrets.change": "credentials", "secrets.denied": "probing",
+              "secrets.grant": "persistence", "secrets.special": "valid",
               # K3: a network analysis run's payloads by category and stage, and its credentials in URLs
               "net.probing": "probing", "net.access": "access", "net.execution": "execution",
               "net.creds": "credentials"}

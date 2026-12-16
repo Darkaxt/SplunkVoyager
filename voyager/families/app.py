@@ -276,10 +276,11 @@ class App(Family):
         '(?i)\\w*(?:event|operation|action|category)(?:_?type|_?name)?\\"\\s*:\\s*\\"[A-Za-z][\\w.-]*\\".*\\"\\w*(?:client|remote|source|src)\\w*\\"\\s*:\\s*\\"[0-9a-f:]',
         '(?i)\\"\\w*(?:client|remote|source|src)\\w*\\"\\s*:\\s*\\"[0-9a-f:].*\\w*(?:event|operation|action|category)(?:_?type|_?name)?\\"\\s*:\\s*\\"[A-Za-z]',
     )
-    version = 20                # an identity provider's eventType, outcome.result and external session id
+    version = 21                # an audit device's phase, request id, outcome, sign-in method, lease and accessor
     explicit_json_paths = True
     fields = ("time", "level", "thread", "component", "message", "user", "client_ip", "url", "session", "error",
-              "action", "object", "outcome", "event", "external_session")
+              "action", "object", "outcome", "event", "external_session", "audit_phase", "request_id", "auth_method",
+              "lease_id", "accessor", "role", "target_account")
     identity_fields = ("user", "client_ip")
     aliases = {
         "time": ("time", "timestamp", "@timestamp", "@t", "msg@time", "event@timestamp", "ts", "timestamp_iso",
@@ -666,7 +667,7 @@ def _json_record_change(raw):
 
 
 def _json_audit(raw):
-    if '"request"' in raw and '"type"' in raw and (got := _api_audit(raw)):
+    if ('"request"' in raw and '"type"' in raw or '"original"' in raw) and (got := _api_audit(raw)):
         return got
     if '"class_uid"' in raw and '"operation"' in raw:
         return _cloud_api(raw)
@@ -722,6 +723,9 @@ _USER_KEYS = (re.compile(r"user(?!_?agent)", re.I), re.compile(r"e-?mail", re.I)
               re.compile(r"(?:login|account)(?:_?name)?$", re.I), re.compile(r"^uid$", re.I))   # not a login request id
 _DESCRIPTION_KEY = re.compile(r"description|message$|details?$|reason$", re.I)   # not a message id
 _FAILED = re.compile(r"fail|denied|invalid|reject|locked|error", re.I)
+_GRANT = re.compile(r"(?:^|[._-])(?:grant|assign)(?:ed|ment)?(?:$|[._-])", re.I)
+_ROLE_KEYS = ("role", "role_name", "group", "group_name")
+_GRANTEE_KEYS = ("target_account", "target_user", "grantee", "member")
 
 
 @lru_cache(maxsize=8)
@@ -763,6 +767,13 @@ def _sign_in(raw):
                     break
     if users:
         got["user"] = users[min(users)]
+    # a role or group grant names the role and the account it went to under its own keys (ocsf-schema 8f2d17b
+    # events/iam/role_management.json, Assign Roles; group_management.json, Add User): read only for a grant event
+    if "action" in got and _GRANT.search(got["action"]):
+        for canon, keys in (("role", _ROLE_KEYS), ("target_account", _GRANTEE_KEYS)):
+            if (v := next((ev[k].strip() for k in keys if isinstance(ev.get(k), str) and ev[k].strip()
+                           and ev[k].strip().lower() not in SKIP), None)) is not None:
+                got[canon] = v
     if not ("action" in got and "client_ip" in got and ("user" in got or "message" in got)):
         return ()
     for k in ("action", "message"):
@@ -802,20 +813,48 @@ def _cloud_api(raw):
         if isinstance(v, str) and v.strip().lower() not in SKIP)
 
 
+def _audit_shape(ev):
+    req = ev.get("request")
+    return (ev.get("type") in ("request", "response") and isinstance(req, dict) and isinstance(req.get("operation"), str)
+            and bool(req["operation"]))
+
+
 @lru_cache(maxsize=8)
 def _api_audit(raw):
-    """Request and response records of an API audit device: type, auth.display_name, request.operation, path and
-    remote_address, error."""
+    """Request and response records of an API audit device (elastic/integrations 3b8ed43, the secrets-store audit
+    pipeline: request.id as the event id, request.operation as the action, remote_address as the source, an error as
+    a failure): type as the phase, auth.display_name, request.id, operation, path and remote_address, error. The
+    outcome is a failure with an error and a success for a response without one; a request alone has none (it says
+    nothing of how it ended). The sign-in method is the mount type of a login request (a path under auth/), never of
+    another mount. The lease id and the token's accessor are references (an accessor is not the token): the module
+    keeps them masked. A record collected whole into a wrapper's event.original is read from that text alone; the
+    wrapper's own keys never stand for it."""
     try:
         ev = json.loads(raw)
     except ValueError:
         return ()
     if not isinstance(ev, dict):
         return ()
-    req = ev.get("request")
-    if ev.get("type") not in ("request", "response") or not isinstance(req, dict) or not req.get("operation"):
-        return ()
-    auth = ev.get("auth") if isinstance(ev.get("auth"), dict) else {}
+    wrapped = False
+    if not _audit_shape(ev):
+        inner = _obj(ev.get("event")).get("original")
+        try:
+            ev = json.loads(inner) if isinstance(inner, str) and inner.lstrip().startswith("{") else None
+        except (ValueError, RecursionError):
+            return ()
+        if not isinstance(ev, dict) or not _audit_shape(ev):
+            return ()
+        wrapped = True
+    req, auth, resp = ev["request"], _obj(ev.get("auth")), _obj(ev.get("response"))
+    error, phase, path = ev.get("error"), ev["type"], req.get("path")
+    failed = isinstance(error, str) and bool(error.strip())
+    login = isinstance(path, str) and path.startswith("auth/")
     return tuple(("audit record", k, v) for k, v in (
         ("action", req.get("operation")), ("user", auth.get("display_name")), ("client_ip", req.get("remote_address")),
-        ("url", req.get("request_uri") or req.get("path")), ("error", ev.get("error"))) if isinstance(v, str) and v)
+        ("url", req.get("request_uri") or path), ("error", error), ("audit_phase", phase),
+        ("request_id", req.get("id")),
+        ("outcome", "failure" if failed else "success" if phase == "response" else None),
+        ("auth_method", req.get("mount_type") if login else None),
+        ("lease_id", _obj(resp.get("secret")).get("lease_id") or _obj(req.get("data")).get("lease_id")),
+        ("accessor", auth.get("accessor") or _obj(resp.get("auth")).get("accessor")),
+        ("time", ev.get("time") if wrapped else None)) if isinstance(v, str) and v)

@@ -51,6 +51,9 @@ EXPECTED = {
                                    "src_ip": "203.0.113.10", "target_logon_id": "0x2345"}),
     "explicit-runas": ("windows", {"event_id": "4648", "subject_account": "alice", "target_account": "svc-ops",
                                    "target_server": "admin.example.net", "src_ip": "203.0.113.11"}),
+    # the record inside event.original, never the wrapper's metadata
+    "revoke-wrapped": _expected_audit("revoke", "svc-rotation", "example/leases", "198.51.100.10",
+                                      time="2026-10-20T08:07:00Z"),
     "role-grant": ("app", {"action": "role.grant", "user": "alice@example.net", "client_ip": "198.51.100.11"}),
 }
 
@@ -70,44 +73,34 @@ def test_shared_decoder_and_family_parity(name, encoding):
     # Alternative views retain the same source event; no second event is yielded for this wrapper.
     candidates = [raw] if encoding == "plain" else list(decoded_records(ENCODED[name][encoding]))
     assert candidates == [raw]
-    if name not in EXPECTED:   # nested revoke has only wrapper equivalence today
-        return
     family, expected = EXPECTED[name]
     parsed, provenance, recognised = _parse(family, candidates[0])
     assert recognised
     assert {key: parsed.get(key) for key in expected} == expected
     assert all(provenance.get(key) for key in expected)
-    assert not {"fixture-body-marker", "fixture-response-marker", "fixture-accessor-01"} & set(parsed.values())
+    # request and response bodies never reach a reading; the token's accessor (a handle, not the token) does, as a
+    # reference the module keeps only masked
+    assert not {"fixture-body-marker", "fixture-response-marker"} & set(parsed.values())
 
 
 @pytest.mark.parametrize(("name", "family", "expected"), [
     pytest.param("revoke-wrapped", "app", {"action": "revoke", "user": "svc-rotation@example.net",
-                                         "url": "example/leases", "client_ip": "198.51.100.10"},
-                 marks=pytest.mark.xfail(strict=True, reason="App does not unwrap the JSON event.original payload")),
-    pytest.param("read-request", "app", {"audit_phase": "request", "request_id": "fixture-request-01"},
-                 marks=pytest.mark.xfail(strict=True, reason="App does not project the request phase or correlation key")),
-    pytest.param("read-response", "app", {"audit_phase": "response", "request_id": "fixture-request-01"},
-                 marks=pytest.mark.xfail(strict=True, reason="App cannot pair the response or assert completion from its phase")),
-    pytest.param("rotate-denied", "app", {"outcome": "failure"},
-                 marks=pytest.mark.xfail(strict=True, reason="App retains error text but has no typed audit outcome")),
-    pytest.param("auth-method", "app", {"auth_method": "oidc"},
-                 marks=pytest.mark.xfail(strict=True, reason="App does not project the native auth login mount method")),
-    pytest.param("lease", "app", {"lease_id": "fixture-lease-01"},
-                 marks=pytest.mark.xfail(strict=True, reason="App has no source field for a lease correlation ID")),
-    pytest.param("auth-method", "app", {"accessor": "fixture-accessor-02"},
-                 marks=pytest.mark.xfail(strict=True, reason="App has no non-bearer accessor field to derive a masked reference")),
+                                         "url": "example/leases", "client_ip": "198.51.100.10"}),
+    pytest.param("read-request", "app", {"audit_phase": "request", "request_id": "fixture-request-01"}),
+    pytest.param("read-response", "app", {"audit_phase": "response", "request_id": "fixture-request-01"}),
+    pytest.param("rotate-denied", "app", {"outcome": "failure"}),
+    pytest.param("auth-method", "app", {"auth_method": "oidc"}),
+    pytest.param("lease", "app", {"lease_id": "fixture-lease-01"}),
+    pytest.param("auth-method", "app", {"accessor": "fixture-accessor-02"}),
     pytest.param("sudo", "unix", {"target_account": "root", "session": "42"},
-                 marks=pytest.mark.xfail(strict=True, reason="Unix sudo parser keeps the invoking user but not USER or TSID")),
+                 marks=pytest.mark.xfail(strict=True, reason="sudo USER and TSID: Unix family, owned by Module 4 (Linux & Unix Execution)")),
     pytest.param("su", "unix", {"actor": "alice"},
-                 marks=pytest.mark.xfail(strict=True, reason="PAM su parser retains the target user, not the by-clause actor")),
-    pytest.param("4672", "windows", {"privileges": "SeBackupPrivilege SeRestorePrivilege"},
-                 marks=pytest.mark.xfail(strict=True, reason="Windows does not project native 4672 PrivilegeList")),
-    pytest.param("4728", "windows", {"member_sid": "S-1-5-21-1-2-3-1001"},
-                 marks=pytest.mark.xfail(strict=True, reason="Windows retains the group but not the affected member")),
-    pytest.param("role-grant", "app", {"role": "example-operator", "target_account": "svc-ops@example.net"},
-                 marks=pytest.mark.xfail(strict=True, reason="App has no role-grant role/grantee projection")),
+                 marks=pytest.mark.xfail(strict=True, reason="su by-clause actor: Unix family, owned by Module 4 (Linux & Unix Execution)")),
+    pytest.param("4672", "windows", {"privileges": "SeBackupPrivilege SeRestorePrivilege"}),
+    pytest.param("4728", "windows", {"member_sid": "S-1-5-21-1-2-3-1001"}),
+    pytest.param("role-grant", "app", {"role": "example-operator", "target_account": "svc-ops@example.net"}),
 ])
-def test_identity_of_unimplemented_evidence(name, family, expected):
+def test_typed_evidence_of_the_prep_gaps(name, family, expected):
     actual, _, _ = _parse(family, _raw(name))
     assert {key: actual.get(key) for key in expected} == expected
 

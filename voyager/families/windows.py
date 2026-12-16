@@ -114,6 +114,9 @@ _CLASSIC = {
     (None, "Object Name"): "object",
     (None, "Share Name"): "object",
     (None, "Authentication Package"): "auth_package",
+    (None, "Privileges"): "privileges",
+    ("Member", "Security ID"): "member_sid",
+    ("Member", "Account Name"): "member_name",
 }
 _ANY_SECTION = {label: canon for (sec, label), canon in _CLASSIC.items() if sec is None}
 
@@ -130,7 +133,7 @@ class Windows(Family):
         '<EventID[^>]*>\\d{1,5}<',
         '\\bMicrosoft-Windows-[A-Za-z-]+',
     )
-    version = 11
+    version = 12
     fields = ("event_id", "endpoint_event_id", "computer", "channel", "provider", "target_account", "target_domain", "subject_account",
               "subject_domain", "subject_logon_id", "target_logon_id", "logon_type", "auth_package",
               "logon_process", "lm_package", "key_length", "elevated_token", "impersonation_level",
@@ -138,7 +141,7 @@ class Windows(Family):
               "process", "parent_process", "command_line", "script_block", "script_block_id",
               "file_path", "file_hash", "policy_name", "rule_name", "task_name", "action_name",
               "service", "ticket_encryption", "ticket_options", "preauth_type", "transmitted_services",
-              "status_code", "sub_status", "object")
+              "status_code", "sub_status", "object", "privileges", "member_name", "member_sid")
     identity_fields = ("computer", "target_account", "subject_account", "src_ip")
     identity_field_event_types = {
         "src_ip": frozenset({"4624", "4625", "4648", "4740", "4768", "4769", "4770", "4771", "4776"}),
@@ -189,6 +192,11 @@ class Windows(Family):
         "status_code": ["status", "failurecode", "resultcode"],
         "sub_status": ["substatus"],
         "object": ["objectname", "objectdn", "sharename"],
+        # 4672's special privileges and 4728/4732's member (elastic/integrations 3b8ed43 packages/system security
+        # standard.yml: PrivilegeList; MemberName and MemberSid apart from the group's TargetUserName)
+        "privileges": ["privilegelist"],
+        "member_name": ["membername"],
+        "member_sid": ["membersid"],
     }
     text_labels = frozenset({f"{s} / {lab}" for s, lab in _CLASSIC if s} | set(_ANY_SECTION) | {_ENDPOINT_XML})
     _CORE = ("computer", "channel", "target_account", "subject_account", "logon_type", "process",

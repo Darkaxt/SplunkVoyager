@@ -24,3 +24,84 @@ One observation per evidence-bearing event in the existing family-reading pass. 
 | Windows privileges and group grants | Same Elastic pin: `packages/system/data_stream/security/elasticsearch/ingest_pipeline/standard.yml`, paired `_dev/test/pipeline/test-security-windows2016-{4728,4732}.json` and `-expected.json` files | Adapt 4672 special-logon classification and 4728/4732 group evidence; use `SubjectUserName`/`SubjectLogonId`, group `TargetUserName`, and separate `MemberName`/`MemberSid`. KV fixture projects the same native fields. | `PrivilegeList` and member projection are absent. Do not populate them from namespace suffixes or arbitrary wrappers. |
 
 Use the existing bounded decoder before parsing and assert public reader parity at integration (#29). The prep suite separately checks plain/Base64/URL views and positive family extraction; the nested revoke test asserts wrapper equivalence only until App supports that payload. Malformed and oversized wrappers yield no observation. No new store scan: activate only on relevant audit/elevation evidence and index by actor/time, masked object/session and request correlation. The main report should answer: Who read or changed which masked object, did it finish, and from where? Who gained or used privileges, to act as whom and on which target? Is the link to the secret operation supported by the same scoped session or other direct evidence?
+
+## Integration (module 3)
+
+Wired as the built-in typed module `voyager/analyzers/secrets` (4i). It reads the App and Windows families' records
+through `read_view`, so plain, Base64 and URL-quoted copies read the same, and keeps its observations in the module
+tables (`store_op`, `privilege`) with proof by the pull's own record, never a raw copy. No store-wide scan: it reads
+only the records its prefilter admits.
+
+**Prefilter (record shape).** A record may be the module's when it has one of these key combinations, each checked
+anywhere in the text so key order and wrapping never matter:
+- a store audit's phase (`"type": "request"` or `"response"`) together with a `"operation"` key, also inside a
+  wrapper's escaped `event.original` text;
+- an event, operation, action or category key whose value names a grant or an assignment;
+- a Windows event 4672, 4728, 4732 or 4756 (`EventCode`, `EventID`, `event_id`, the XML `<EventID>`);
+- a logon with `ElevatedToken` `Yes` (`%%1842`).
+
+The same pattern is the `unread_hint`: an event no family reads counts as "not read" (incomplete coverage) only when
+it has that shape, so an unrelated line ("a lease to the queue", a bare `type`) never makes the coverage incomplete.
+
+**What it reads.**
+- *Secrets-store audit (App family, version 21).* `type` as the phase, `auth.display_name`, `request.id`,
+  `request.operation`, `request.path`, `request.remote_address`, `error`. The outcome is a failure with a nonempty
+  error and a success for a response without one; a request alone has no outcome (upstream's unconditional success
+  applies to responses only). The sign-in method is the `mount_type` of a login request (a path under `auth/` ending
+  in `/login`), never of another mount. The lease id (`response.secret.lease_id`, `request.data.lease_id`) and the
+  token's accessor (`auth.accessor`, `response.auth.accessor`) are references, kept masked. A record collected whole
+  into a wrapper's `event.original` is read from that text alone (its own `time` included); the wrapper's keys never
+  stand for it.
+- *Role grants (App family).* A grant or assignment event's role (`role`, `role_name`, `group`, `group_name`) and
+  grantee (`target_account`, `target_user`, `grantee`, `member`), read only when the event's action names a grant.
+- *Windows (family version 12).* 4672's `PrivilegeList`; 4728/4732/4756's `MemberName` and `MemberSid` apart from
+  the group (`TargetUserName`); 4624's `ElevatedToken`. The member is the first `CN=` of its DN, else its SID.
+
+**What makes a record lacking (incomplete, never a verified zero).** An audit record without an actor, operation,
+path or time; a grant without its actor, role or group, or member; a privilege event without its account. A record
+whose address is not a valid IP keeps its other evidence and shows no address (IPv6 is told compressed). Windows'
+own principals (`SYSTEM`, `LOCAL SERVICE`, `NETWORK SERVICE`, `ANONYMOUS LOGON`, `DWM-n`, `UMFD-n`, a name ending
+in `$`) are read and give no finding: no person used rights there.
+
+**Pairing and linking.**
+- A request and its responses are one operation when they share the store (index and source) and request id,
+  whatever their order; never by actor or time. A request with no response logged has no outcome and is told as
+  "asked to …, no response". A record without a request id is an operation of its own, each occurrence apart: two
+  identical rows are two, while the plain, Base64 and URL copies of one record are one (the shared text-only
+  record key of v85 is unchanged).
+- A lease's renewal or revocation is of the secret it was taken on (the object of its lease operation).
+- An operation's sign-in is the latest successful login of the same masked accessor strictly before it, found by
+  bisection; a login at the same instant or later gives none.
+- Episodes: one actor's operations of one class in one source more than an hour apart are separate findings (a
+  time window, never a count).
+
+**Findings, rules and phases.**
+
+| Rule | Severity | Finding | Phase |
+| --- | --- | --- | --- |
+| `secrets.read` | low | `<actor> read N secrets under <mount>/` (read, listed, leased, renewed; from; signed in with) | Credential access (T1552) |
+| `secrets.change` | medium | `<actor> changed N secrets under <mount>/` (created, updated, rotated, deleted, revoked) | Credential access (T1552) |
+| `secrets.denied` | medium | `<actor> was denied on N secrets under <mount>/` (an operation the audit logged as failed) | Probing and reconnaissance (T1595) |
+| `secrets.grant` | high | `<actor> granted role R to M`, `<actor> added M to group G on <host>` | as `win.group` (Persistence) |
+| `secrets.special` | low | `<account> logged on with special privileges on <host>` (its privileges, an elevated token, the number of logons) | as `win.privileges` (Initial access, T1078) |
+
+A secret is named by its mount only (the first path segment) and counted by masked object reference; no path,
+value, request id, lease id, accessor or body is shown or kept. A Windows finding on the same record as a Windows
+rule's hit (`win.group`, `win.privileges`) joins that hit's episode through its proof; the episode counts the record
+once and shows its payload once, under the rule's hit.
+
+**Boundary with Module 4.** Commands run as another account (sudo, su, setuid: "ran X as root via sudo") belong to
+Module 4 (Linux & Unix Execution) and are not told here. The prep tests' sudo and su cases stay strict expected
+failures owned by Module 4; `voyager/families/unix.py` is unchanged.
+
+### Reuse (module 3)
+
+| Capability | Upstream file and pinned revision | Reused | Custom work |
+| --- | --- | --- | --- |
+| Secrets-store audit | [elastic/integrations](https://github.com/elastic/integrations/tree/3b8ed43511c1772a2f2336d36f6cb99dc36b55ae) `3b8ed43511c1772a2f2336d36f6cb99dc36b55ae`: `packages/<secrets-store>/data_stream/audit/elasticsearch/ingest_pipeline/default.yml` | `request.id` as the event id, `request.operation` as the action, `remote_address` as the source, an error as the failure; the request/response and wrapped-original shapes for the invented fixtures | no outcome for a request alone; pairing by store and request id; the login-only sign-in method; masking |
+| Windows privileges and group members | same pin: `packages/system/data_stream/security/elasticsearch/ingest_pipeline/standard.yml` | `PrivilegeList`; `MemberName`/`MemberSid` apart from the group's `TargetUserName`; 4624 `ElevatedToken` | member from the DN's first `CN=`; machine principals excluded |
+| Operation, grant and privilege vocabulary | [ocsf/ocsf-schema](https://github.com/ocsf/ocsf-schema/tree/8f2d17bfd332fd5c64cda7cb5f64b90712da2e0c) `8f2d17bfd332fd5c64cda7cb5f64b90712da2e0c`: `events/iam/entity_management.json`, `authorize_session.json`, `group_management.json`, `role_management.json` | read/list/create/update/delete of an entity; special privileges assigned to a session; Add User to a group; Assign Roles | list and lease lifecycle as local operations; rotation only when the audit names it |
+| Report | none | | episodes by an hour's gap, the sign-in link by masked accessor, the said-once fold with a rule's hit |
+
+Tests: `tests/test_secrets_module.py` (the story through `Incident.analyze` in all three forms, pairing, linking,
+coverage) and `tests/test_secrets_prep.py` (family extraction and parity).

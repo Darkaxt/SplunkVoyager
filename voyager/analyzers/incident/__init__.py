@@ -73,7 +73,7 @@ __all__ = ["actions", "_AFTER_MASK", "_AKID", "_amount", "ANALYZER", "_asset", "
 
 # the report's format: raised when a release changes what the report says, so opening an investigation writes its
 # report again once (L6); not the app version, so an unrelated update rewrites nothing
-REPORT_VERSION = 86                       # names resolved and the flows that followed told in the report (module 2)
+REPORT_VERSION = 87                       # secrets read or changed, role and group grants, special-privilege logons (module 3)
 
 
 class Incident(Analyzer):
