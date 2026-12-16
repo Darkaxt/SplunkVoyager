@@ -19,6 +19,9 @@ PHASES = (
      "addresses they downloaded from."),
     ("persistence", "Persistence", "T1505.003",
      "Search the web roots for unexpected script files; preserve a copy, then remove them."),
+    ("account", "Account manipulation", "T1098",
+     "Check who added whom to which group or role and whether the account then used the new rights; remove the "
+     "memberships and roles that were not expected."),
     ("credentials", "Credential access", "T1552",
      "Rotate every credential and key that appeared in clear, and stop the source from logging them."),
     ("exfil", "Collection and exfiltration", "T1560, T1048",
@@ -44,7 +47,7 @@ RULE_PHASE = {"web.sqli": "access", "web.traversal": "access", "web.xss": "acces
               "timeline.size": "follow",
               # spec R3: detections read through the families
               "win.explicit": "valid", "win.privileges": "valid", "win.account": "persistence",
-              "win.group": "persistence", "win.rc4": "credentials", "win.kerb.asrep": "credentials",
+              "win.group": "account", "win.rc4": "credentials", "win.kerb.asrep": "credentials",
               "win.kerb.delegation": "access", "win.kerb.ntlmv1": "credentials",
               "win.task": "persistence",
               "win.service": "persistence", "win.webshell": "execution", "unix.sudo": "execution",
@@ -65,9 +68,9 @@ RULE_PHASE = {"web.sqli": "access", "web.traversal": "access", "web.xss": "acces
               "dns.resolved_flow": "follow", "dns.unattributed_flow": "follow",
               # module 3, secrets: a secret read or changed in a store is credential access; a refused operation
               # probes; a role or group grant and a special-privilege logon read as the Windows rules for the same
-              # events do (win.group, win.privileges)
+              # events do (win.group, win.privileges): a membership or role added is account manipulation
               "secrets.read": "credentials", "secrets.change": "credentials", "secrets.denied": "probing",
-              "secrets.grant": "persistence", "secrets.special": "valid",
+              "secrets.grant": "account", "secrets.special": "valid",
               # K3: a network analysis run's payloads by category and stage, and its credentials in URLs
               "net.probing": "probing", "net.access": "access", "net.execution": "execution",
               "net.creds": "credentials"}

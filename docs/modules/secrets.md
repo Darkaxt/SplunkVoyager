@@ -82,7 +82,7 @@ in `$`) are read and give no finding: no person used rights there.
 | `secrets.read` | low | `<actor> read N secrets under <mount>/` (read, listed, leased, renewed; from; signed in with) | Credential access (T1552) |
 | `secrets.change` | medium | `<actor> changed N secrets under <mount>/` (created, updated, rotated, deleted, revoked) | Credential access (T1552) |
 | `secrets.denied` | medium | `<actor> was denied on N secrets under <mount>/` (an operation the audit logged as failed) | Probing and reconnaissance (T1595) |
-| `secrets.grant` | high | `<actor> granted role R to M`, `<actor> added M to group G on <host>` | as `win.group` (Persistence) |
+| `secrets.grant` | high | `<actor> granted role R to M`, `<actor> added M to group G on <host>` | Account manipulation (T1098), as `win.group` |
 | `secrets.special` | low | `<account> logged on with special privileges on <host>` (its privileges, an elevated token, the number of logons) | as `win.privileges` (Initial access, T1078) |
 
 A secret is named by its mount only (the first path segment) and counted by masked object reference; no path,

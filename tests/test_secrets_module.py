@@ -179,6 +179,12 @@ class StoryTest(_Case):
             self.assertEqual(got.count("- evidence: 1 distinct payload."), 2)
             self.assertNotIn("; 2 events; ", got.split("logged on with special")[0].rsplit("### ", 1)[1])
             self.assertIn("alice@example.net changed 1 secret under example/ (Credential access (T1552);", got)
+            # a role or group membership granted is account manipulation, never a web shell's persistence
+            self.assertIn("granted role example-operator to svc-ops@example.net (Account manipulation (T1098);", got)
+            self.assertIn("alice added bob to group example-operators on dc.example.net (Account manipulation "
+                          "(T1098);", got)
+            self.assertNotIn("T1505.003", md)
+            self.assertNotIn("web roots", md)
             self.assertIn("- **Coverage: secrets**: complete (eligible 15, scanned 15, skipped 0, failed 0).", md)
             for text in SECRET_TEXT:                        # no path, id, accessor, lease or body is ever shown
                 self.assertNotIn(text, md)
