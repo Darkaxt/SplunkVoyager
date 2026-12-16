@@ -169,7 +169,7 @@ values. Credentials stay masked outside "Credentials found" (I4).
 | Secrets & privileged access (docs/modules/secrets.md) | typed; app: audit request/response; unix: sudo, su; windows: 4624 elevated, 4648, 4672, 4728, 4732 | `secret_operation` (request/response paired in the pull by store and request key), `privilege`; masked object, scoped session, request | actor -> masked object (operation, outcome), actor -> effective account; who gained or used privileges, linked to the secret operation only by the same scoped session or direct evidence |
 | DNS & flows (docs/modules/dns.md) | typed; network: resolver, flow state, allow, deny | `dns_query`, `flow`; client, resolved name | client -> name -> address, source -> destination; new destinations of a key entity |
 | Linux execution (no prep yet) | typed; unix: program, command, audit records | `process_exec`; principal, session | account -> command on host |
-| Cloud & SaaS (no prep yet) | typed; app: envelope-JSON audit actions | `authentication`, `secret_operation`, `admin_change`; principal per tenant | as identity/secrets |
+| Cloud & SaaS (docs/modules/cloud.md) | typed; app: envelope-JSON audit actions | `authentication`, `secret_operation`, `admin_change`; principal per tenant | as identity/secrets |
 | Cross-application tracing (no prep yet) | joins-only; `joins = ("session", "request")` | none of its own | links across the modules' observations |
 
 ### Storage hook (for the storage owner)
