@@ -248,6 +248,33 @@ def confirm_started():
         write_state(previous=None, applied_at=0)
 
 
+hold_hook = None           # () -> bool: True while work an update must not interrupt runs (storage compaction)
+holding = threading.Event()  # set while an update waits for that work; the work yields at its next safe point
+HOLD_POLL = 30             # seconds between looks while an update waits
+HOLD_MAX = 6 * 3600        # an update never waits longer than this, so a stuck compaction cannot starve it
+
+
+def _wait_for_hold(log):
+    """Wait while hold_hook says work is running that an update would interrupt; give up after HOLD_MAX."""
+    t0 = time.monotonic()
+    try:
+        while hold_hook is not None and time.monotonic() - t0 < HOLD_MAX:
+            try:
+                busy = bool(hold_hook())
+            except Exception:           # a broken hook never blocks updates
+                busy = False
+            if not busy:
+                return
+            if not holding.is_set():
+                holding.set()
+                _note("the update waits until the running storage compaction finishes", log)
+            time.sleep(HOLD_POLL)
+        if hold_hook is not None and time.monotonic() - t0 >= HOLD_MAX:
+            _note("storage compaction still running after the longest wait: updating now", log)
+    finally:
+        holding.clear()
+
+
 def loop(request_restart, log, mode, interval_min):
     """Background thread in the server: check every interval; apply and restart when mode == 'apply'."""
     status["enabled"] = mode != "off"
@@ -264,9 +291,11 @@ def loop(request_restart, log, mode, interval_min):
                 behind = check()
                 if behind and not status["blocked"]:
                     _note(f"{behind} new commit(s) on GitHub", log)
-                    if mode == "apply" and apply(log):
-                        request_restart()
-                        return
+                    if mode == "apply":
+                        _wait_for_hold(log)     # GitHub was checked; only applying and restarting wait
+                        if apply(log):
+                            request_restart()
+                            return
         except Exception as e:          # never let the updater take the server down
             status["error"] = str(e)
         time.sleep(max(5, int(interval_min)) * 60)

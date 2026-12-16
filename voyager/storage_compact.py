@@ -2633,7 +2633,8 @@ def compact_investigation(inv_dir, *, by: str = "Compact", **kw) -> dict:
         return res
     status = "failed" if (res.get("failed") or res.get("aborted")) else "done"
     rec = {"when": time.strftime("%Y-%m-%dT%H:%M:%S"), "by": by, "status": status,
-           "reclaimed_bytes": int(res.get("reclaimed_bytes") or 0), "reason": _outcome_reason(res)}
+           "reclaimed_bytes": int(res.get("reclaimed_bytes") or 0), "reason": _outcome_reason(res),
+           "aborted": bool(res.get("aborted")), "bytes_after": int(res.get("bytes_after") or 0)}
     tmp = inv / (LAST_FILE + ".tmp")
     try:
         tmp.write_text(json.dumps(rec), encoding="utf-8")

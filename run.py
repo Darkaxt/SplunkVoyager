@@ -399,7 +399,10 @@ def start_application(open_browser=True):
         when opening an investigation later."""
         from app.services import workbench as _wb
         from voyager import keep_awake
-        if RESTART.wait(5):
+        while not COMPACT_FIRST.wait(5):          # eligible compaction gets the first turn after a start
+            if RESTART.is_set():
+                return
+        if RESTART.is_set():
             return
         try:
             with keep_awake.track_task("report-refresher"):
@@ -408,24 +411,27 @@ def start_application(open_browser=True):
             logger.error(f"Background report refresh failed: {e}")
             health.tracker.record_issue("report-refresher", f"Background report refresh error: {type(e).__name__}",
                                         severity="warn")
+    COMPACT_FIRST = threading.Event()
     threading.Thread(target=report_refresher, daemon=True, name="report-refresher").start()
 
     def storage_compactor():
-        """Automatically convert legacy runs and compact bloated investigations only while the app is completely idle."""
+        """Automatically convert legacy runs and compact bloated investigations: first, right after a start, before
+        routine report regeneration; then every 15 minutes. Investigations with a job working on them wait."""
         from app.services import workbench as _wb
         from voyager import keep_awake
-        delay = 180
+        delay = 5
         while not RESTART.wait(delay):
             delay = 900
             try:
-                if not _vs.load().get("auto_compact") or not _wb.is_app_idle():
-                    continue
-                with keep_awake.track_task("storage-compactor"):
-                    _wb.compact_idle_tick(stop_event=RESTART, log=logger.info)
+                if _vs.load().get("auto_compact"):
+                    with keep_awake.track_task("storage-compactor"):
+                        _wb.compact_idle_tick(stop_event=RESTART, log=logger.info)
             except Exception as e:
                 logger.error(f"Idle storage compaction failed: {e}")
                 health.tracker.record_issue("storage-compactor", f"Idle compaction error: {type(e).__name__}",
                                             severity="warn")
+            finally:
+                COMPACT_FIRST.set()
     from voyager import voyager_settings as _vs
     threading.Thread(target=storage_compactor, daemon=True, name="storage-compactor").start()   # obeys Settings each tick
     try:
@@ -433,6 +439,8 @@ def start_application(open_browser=True):
         from voyager import voyager_settings
         s = voyager_settings.load()
         updater.restart_hook = request_restart
+        from app.services import workbench as _wbu
+        updater.hold_hook = _wbu.compaction_running        # an update waits for a running compaction (bounded)
         if voyager_settings.env("VOYAGER_CHILD") == "1":      # only under the supervisor, which does the restart
             threading.Thread(target=updater.loop, daemon=True, name="updater",
                              args=(request_restart, logger.info, s.get("auto_update", "apply"),

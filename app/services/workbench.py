@@ -1868,6 +1868,7 @@ def digest_tick(log=None):
     the digest, the family parsers or the detection rules; one whose entity jobs run waits. An unchanged digest
     adds nothing (the outbox compares it), a changed one is a comment. Starts the poster when it queued something
     while posting is on. Returns how many entries it queued or refreshed. Never raises."""
+    from voyager import storage_compact
     from voyager.sources import digest
     from voyager.sources.store import open_sources
     log = log or logger.info
@@ -1879,7 +1880,7 @@ def digest_tick(log=None):
         try:
             for ed in sorted(INV_ROOT.glob("*/entities")):
                 d = ed.parent
-                if not (ed / "mapper.db").is_file() or _entities_busy(d):
+                if not (ed / "mapper.db").is_file() or _entities_busy(d) or storage_compact.is_compaction_locked(d):
                     continue
                 key = f"digest:{d.name}"
                 want = {"mark": _digest_mark(ed), "versions": digest.versions()}
@@ -2241,10 +2242,11 @@ def refresh_report(slug, include_creds=True):
     (up to REPORT_AUTO_RETRIES) and never spin in an infinite loop. Returns the job id, or None."""
     from voyager import cred_seeds
     from voyager.analyzers import incident
+    from voyager import storage_compact
     with _slug_refresh_lock(slug):
         d = inv_dir(slug)
-        if not _has_report_input(d):
-            return None
+        if not _has_report_input(d) or storage_compact.is_compaction_locked(d):
+            return None         # compaction first: the report is regenerated once it finishes
         current = _report_is_valid_current(d, incident.REPORT_VERSION)
         # Release 18.9: if an update just ruled one or more auto-added credential seeds unconditionally invalid
         # (e.g. auth-scheme tokens, bare hashes, plain words), stop any active entity search wasting Splunk time on
@@ -2723,12 +2725,40 @@ def resolve_compact_recovery(slug, action):
 _IDLE_COMPACT_FAILED: dict[str, int] = {}     # slug -> size when idle compaction last failed (retried once it changes)
 
 
-def compact_idle_tick(stop_event=None, log=None):
-    """Automatically compact bloated or legacy investigations when the app is completely idle.
-    Processes largest investigations first, yielding immediately if any job starts or restart is requested."""
+_COMPACT_PASS = threading.Event()     # set while an automatic compactor pass runs, measuring included
+
+
+def compaction_running():
+    """True while an automatic compactor pass runs (an update waits for it)."""
+    return _COMPACT_PASS.is_set() or _COMPACT_LOCK.locked()
+
+
+def _failed_unchanged(p, info):
+    """An automatic compaction of p failed (not interrupted) and p has not changed since: not tried again, across
+    restarts too, so a case it cannot compact never holds back reports or updates at every start."""
     from voyager import storage_compact
-    if not INV_ROOT.is_dir() or not is_app_idle():
+    if _IDLE_COMPACT_FAILED.get(p.name) == info.get("total_bytes"):
+        return True
+    last = storage_compact.last_compaction(p) or {}
+    return (last.get("by") == "automatic" and last.get("status") == "failed" and not last.get("aborted")
+            and bool(last.get("bytes_after")) and last.get("bytes_after") == info.get("total_bytes"))
+
+
+def compact_idle_tick(stop_event=None, log=None):
+    """Automatically compact bloated or legacy investigations, largest saving first. An investigation is left alone
+    while a job works on it; work on other investigations does not hold it back. Stops between investigations when
+    a restart is requested or an update waits."""
+    if not INV_ROOT.is_dir():
         return []
+    _COMPACT_PASS.set()
+    try:
+        return _compact_pass(stop_event, log)
+    finally:
+        _COMPACT_PASS.clear()
+
+
+def _compact_pass(stop_event, log):
+    from voyager import storage_compact, updater
     done = []
     candidates = []
     for p in sorted(INV_ROOT.iterdir()):
@@ -2740,24 +2770,23 @@ def compact_idle_tick(stop_event=None, log=None):
             info = storage_compact.inspect_investigation(p, verify=False)
         except Exception:
             continue
-        if info.get("needs_compaction") and _IDLE_COMPACT_FAILED.get(p.name) != info.get("total_bytes"):
+        if info.get("needs_compaction") and not _failed_unchanged(p, info):
             candidates.append((info.get("reclaimable_bytes_est") or 0, info.get("total_bytes") or 0, p))
     candidates.sort(key=lambda x: (-x[0], -x[1], x[2].name))
     if not candidates or not _COMPACT_LOCK.acquire(blocking=False):
         return done
     try:
         for _rec, _tot, p in candidates:
-            if stop_event is not None and stop_event.is_set():
+            if (stop_event is not None and stop_event.is_set()) or updater.holding.is_set():
                 break
-            if not is_app_idle():
-                break
+            if _inv_busy(p):
+                continue
             try:
                 res = storage_compact.compact_investigation(
                     p,
                     pre_swap_check=lambda _p=p: (
                         (stop_event is None or not stop_event.is_set())
                         and not _inv_busy(_p)
-                        and is_app_idle()
                     ),
                     swap_lock=_SPAWN_LOCK,
                     log=log,
