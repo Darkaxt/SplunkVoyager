@@ -17,6 +17,7 @@ from pathlib import Path
 from urllib.parse import unquote_plus
 
 from voyager import families
+from voyager.analyzers.anomalies import encoded
 from voyager.sources.anonymise import ValueSet, _checked_names, _found, key_ok
 from voyager.sources.shape import KEEP_CLOSE, KEEP_OPEN, keywords, normalize, pieces, segments, token
 
@@ -97,7 +98,7 @@ def _sanitize_ids_answer_line(line: str) -> str:
 def _rules_version() -> str:
     from voyager.analyzers.anomalies import rules
     spec = [(r.id, r.criterion, r.rx.pattern if r.rx is not None else "") for r in (*rules.RULES, rules.IDS_RULE)]
-    return hashlib.sha256(json.dumps(spec).encode("utf-8")).hexdigest()[:8]
+    return hashlib.sha256(json.dumps([encoded.MATCH_VERSION, spec]).encode("utf-8")).hexdigest()[:8]
 
 
 def versions() -> dict:
@@ -120,11 +121,9 @@ def withhold(lines: list, values, names: set, own=()) -> list:
         checked = line
         for t in own:
             checked = checked.replace(t, " ")
-        # Also inspect URL-decoded form so percent-encoded JSON/query bodies (%0a, %22) cannot evade leak checks
-        dec = unquote_plus(checked) if "%" in checked else ""
         words_arg = words if part == "incident report" else frozenset()
-        if (checked.strip() and _found(checked, values, nms, words_arg)) or (
-                dec and dec != checked and _found(dec, values, nms, words_arg)):
+        if encoded.oversized_encoded(checked) or any(
+                text.strip() and _found(text, values, nms, words_arg) for text in encoded.views(checked)):
             where[part] += 1
             line = "(withheld)"
         out.append(line)

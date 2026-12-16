@@ -249,6 +249,11 @@ class MaskerTest(unittest.TestCase):
             out = digest.withhold(["### Incident report", "- **Commands**: curl -d %7B%22cluster%22%3A%22cluster-alpha-01%22%0A%7D"],
                                   vals, {"cluster-alpha-01"})
             self.assertIn("(withheld)", out)
+            from base64 import b64encode
+            blob = b64encode(b'{"cluster":"cluster-alpha-01"}').decode()
+            for prefix in ("", "x" * 70_000 + " "):
+                self.assertIn("(withheld)", digest.withhold([prefix + "payload=base64:" + blob], vals,
+                                                            {"cluster-alpha-01"}))
         finally:
             vals.close()
 

@@ -4,7 +4,6 @@ This module never executes or evaluates payload text. It is intentionally indepe
 of the event source and can be called on canonical fields or raw script blocks.
 """
 import base64
-import binascii
 import hashlib
 import ipaddress
 import json
@@ -12,6 +11,8 @@ import re
 import zlib
 from collections import namedtuple
 from urllib.parse import urlsplit
+
+from voyager.analyzers.anomalies.encoded import base64_bytes
 
 # Compressed static detection pattern catalogue (same convention as payload_analyzer) so defensive rule
 # strings do not trigger host AV false positives on this source file.
@@ -139,12 +140,8 @@ def _decode_bytes(data, preferred="utf-8"):
 
 
 def _base64(blob, preferred="utf-8"):
-    blob = "".join(blob.split()).replace("-", "+").replace("_", "/")
-    if len(blob) > (_MAX_OUTPUT * 4 // 3 + 8):
-        return None, ""
-    try:
-        data = base64.b64decode(blob + "=" * (-len(blob) % 4), validate=True)
-    except (ValueError, binascii.Error):
+    data = base64_bytes("".join(blob.split()), _MAX_OUTPUT)
+    if data is None:
         return None, ""
     return data, _decode_bytes(data, preferred)
 
@@ -269,18 +266,21 @@ def _binary_layer(data, context, from_bytes=False):
     return kind, "\n".join((description, *strings))
 
 
-def decode_payloads(text: str) -> list[dict]:
+def decode_payloads(text: str, *, view_limit=None) -> list[dict]:
     """Decode only recognized literal payloads, with bounded output and recursion."""
     output = []
     seen = set()
 
+    def full():
+        return view_limit is not None and len(output) >= view_limit
+
     def walk(source, depth):
-        if depth > 3 or source in seen:
+        if depth > 3 or source in seen or full():
             return
         seen.add(source)
 
         def add(kind, blob, decoded):
-            if not decoded or not _printable(decoded):
+            if full() or not decoded or not _printable(decoded):
                 return
             item = {"encoding": kind, "raw_blob": blob[:80], "decoded": decoded}
             if item not in output:
@@ -289,6 +289,8 @@ def decode_payloads(text: str) -> list[dict]:
                 walk(decoded, depth + 1)
 
         for m in _SWITCH.finditer(source):
+            if full():
+                return
             name = m.group(1).lower()
             if _encoded_switch(name):
                 _, decoded = _base64(m.group(2), "utf-16le")
@@ -297,6 +299,8 @@ def decode_payloads(text: str) -> list[dict]:
         pending = iter(_ASSIGN.finditer(source))
         assignment = next(pending, None)
         for m in _FROM.finditer(source):
+            if full():
+                return
             while assignment is not None and assignment.end() <= m.start():
                 assignments[assignment.group(1).lower()] = assignment.group(2)
                 assignment = next(pending, None)
@@ -325,6 +329,8 @@ def decode_payloads(text: str) -> list[dict]:
             if not compressed:
                 add("frombase64", blob, decoded)
         for match in _ARRAY.finditer(source):
+            if full():
+                return
             if not match.group().lower().startswith("[byte"):
                 continue
             values = [_code_value(value) for value in re.findall(r"0x[0-9a-f]{1,6}|\d{1,5}", match.group(1), re.I)]

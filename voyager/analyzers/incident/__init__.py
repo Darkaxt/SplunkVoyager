@@ -87,7 +87,7 @@ _UNVERIFIED_BURST_RULES = frozenset({
 })
 # the report's format: raised when a release changes what the report says, so opening an investigation writes its
 # report again once (L6); not the app version, so an unrelated update rewrites nothing
-REPORT_VERSION = 77                       # E(h): exports of one generation; claims and their evidence in workbook and PDF
+REPORT_VERSION = 78                       # bounded decoded matches and masked excerpts
 SEV_ORDER = {"high": 0, "medium": 1, "low": 2}
 
 _KEY = re.compile(r"(-----BEGIN [A-Z ]*PRIVATE KEY-{0,5})(.*?)(-----END [A-Z ]*PRIVATE KEY-----|$)", re.S)
@@ -128,12 +128,15 @@ def mask(text):
 def isolate(raw, rule):
     """(payload, where) of an event the rule matched: in a web request, the decoded value of the parameter that
     matched (or the path); elsewhere, what the rule matched with its context (excerpt). Masked."""
-    from urllib.parse import unquote_plus
-
-    from voyager.analyzers.anomalies import rules
-    r = rules.BY_ID.get(rule)
-    hit = (lambda s: r.rx.search(s) is not None) if r is not None and r.rx is not None else (lambda s: True)
     from voyager import families
+    from voyager.analyzers.anomalies import encoded, rules
+    r = rules.BY_ID.get(rule)
+
+    def matched(s):
+        normal = encoded.url_text(s)
+        if r is None or r.rx is None or r.rx.search(normal):
+            return rules.display_text(s)
+        return next((encoded.redact_blobs(text) for text in encoded.views(s) if r.rx.search(text)), None)
     got = None
     m = _REQUEST.search(raw)
     if m:
@@ -147,26 +150,30 @@ def isolate(raw, rule):
             method = target = None
     if target:
         path, _, query = target.partition("?")
-        dpath = unquote_plus(path)
+        dpath = rules.display_text(path)
         for part in query.split("&") if query else ():
             k, eq, v = part.partition("=")
-            dv = unquote_plus(v if eq else k)
-            if hit(dv) or hit(unquote_plus(part)):
-                return mask(dv), (f"in parameter {mask(unquote_plus(k))} of {mask(dpath)}" if eq
-                                  else f"in the query of {mask(dpath)}")
-        if hit(dpath):
-            return mask(dpath), "in the path"
-        if hit(unquote_plus(target)):
-            return mask(unquote_plus(target)), "in the request"
+            value = v if eq else k
+            hit = matched(value)
+            if hit is not None or matched(part) is not None:
+                return mask(hit if hit is not None else rules.display_text(value)), (
+                    f"in parameter {mask(rules.display_text(k))} of {mask(dpath)}" if eq
+                    else f"in the query of {mask(dpath)}")
+        hit = matched(path)
+        if hit is not None:
+            return mask(hit), "in the path"
+        hit = matched(target)
+        if hit is not None:
+            return mask(hit), "in the request"
     if not target:
         # a process record (an audit EXECVE, a process creation event): the command line it ran, as its family
         # parser reads it, is the payload, not the shell path the rule matched (field digest v6)
         cmd = (got or {}).get("command") or (got or {}).get("command_line")
         if cmd:
-            return mask(_ESCAPED_BREAK.sub(" ", str(cmd)).strip()), "run as a process"
+            return mask(_ESCAPED_BREAK.sub(" ", rules.matching_text(str(cmd), rule)).strip()), "run as a process"
     # not a request, or the match is outside its URL (a body, another field): what matched, and the request that
     # carried it (a command carried by a request is not one that ran)
-    return excerpt(rules._text(raw), rule), (f"outside the URL of {method} {mask(dpath)}" if target else "")
+    return excerpt(rules.matching_text(raw, rule), rule), (f"outside the URL of {method} {mask(dpath)}" if target else "")
 
 
 def pattern(payload):
@@ -325,7 +332,9 @@ def build(res, seeds):
                 mine.append(r)
         for i in f.get("hits") or []:
             h = hits[i]
-            text = mask(rules._text(str(h["raw"] or "")))
+            raw = str(h["raw"] or "")
+            original = rules.display_text(raw)
+            text = mask(original)
             events.append((h["t"], h["host"], text))
             if h["host"]:
                 hosts.add(h["host"])
@@ -344,8 +353,15 @@ def build(res, seeds):
                 if a.get("http_url") and a.get("http_host"):
                     ents.setdefault(("url", f"{a['http_host']}{a['http_url']}"), []).append(h["t"])
             else:
-                p = isolate(str(h["raw"] or ""), f["rule"])
-            for c in cr.collect(rules._text(str(h["raw"] or ""))):
+                p = isolate(raw, f["rule"])
+            creds = cr.collect(original)
+            if f["rule"] in ("leak.secret", "leak.token", "leak.key", "leak.kerb_hash"):
+                matching = rules.matching_text(raw, f["rule"])
+                if matching != original:
+                    known = {(c["value"], c["account"], c["field"]) for c in creds}
+                    creds.extend(c for c in cr.collect(matching)
+                                 if (c["value"], c["account"], c["field"]) not in known)
+            for c in creds:
                 saw_cred = True
                 r = register(c, f, _channel(p[1]) if f["rule"] != "ids.alert" else "log", h["host"], h["t"], hit=i)
                 if r is not None and id(r) not in mine_ids:
@@ -364,7 +380,7 @@ def build(res, seeds):
                 if val.lower() not in seeds:
                     ents.setdefault((typ, val), []).append(h["t"])
         for t, h, raw in f.get("raw_events") or []:     # a logon step's own logons (spec R4)
-            events.append((t, h, mask(rules._text(str(raw)))))
+            events.append((t, h, mask(rules.display_text(str(raw)))))
             if h:
                 hosts.add(h)
         for a in f.get("addresses") or []:
@@ -2483,7 +2499,7 @@ def write_workbook(path, res, wins, ed, cmask=None, log=None, snap=None):
         ("Anomalous windows", WINDOW_COLS, _window_rows(res, wins)),
         # every authentication event with its raw text, masked (spec R4)
         ("Logon events", auth_report.EVENT_COLS + ["raw"],
-         (auth_report.event_row(e) + [mask(rules._text(str(e.get("raw") or "")))]
+         (auth_report.event_row(e) + [mask(rules.display_text(str(e.get("raw") or "")))]
           for e in store.events(ed))),
         # O2: the entities the mapper pulled (spec R13) and the network runs
         ("Entities", ENTITY_COLS, _entity_rows(ed, cmask or (lambda s: s))),

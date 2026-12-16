@@ -7,9 +7,8 @@ keyword is there, URL-encoded text decoded first.
 import json
 import re
 from collections import namedtuple
-from urllib.parse import unquote_plus
 
-from voyager.analyzers.anomalies import semantic
+from voyager.analyzers.anomalies import encoded, semantic
 
 CATS = {"web": "Web attack", "exec": "Command", "leak": "Data leak", "ids": "IDS alert", "new": "New source",
         "spike": "Event spike", "volume": "Volume spike", "back": "Back after a silence", "busy": "Busy window",
@@ -115,16 +114,26 @@ KEYWORDS = ("union", "sleep", "benchmark", "waitfor", "information_schema", "xp_
             "access", "auth", "client", "akia", "dump", "ntdsutil", "vssadmin", "rclone", "tar ", "7z", "rar ",
             "zip ", "scp ", "-u ", "-u,", "--user", "iwr", "irm", "invoke-", "start-bitstransfer", "basic", "bearer", "eyj", "ghp_", "gho_",
             "ghs_", "ghu_", "ghr_", "github_pat_", "xox", "$krb5")
-_PCT = re.compile(r"%[0-9a-fA-F]{2}")
+_text = encoded.url_text
 
 
-def _text(raw):
-    if "%" in raw and _PCT.search(raw):
-        try:
-            return unquote_plus(raw)
-        except Exception:
-            return raw
-    return raw
+def display_text(raw):
+    """Keep normalized evidence readable without publishing opaque credential-bearing arguments."""
+    return encoded.redact_blobs(_text(encoded.redact_blobs(raw)))
+
+
+def matching_text(raw, rule):
+    """One view that actually matches this rule, for finding excerpts rather than storage."""
+    r = BY_ID.get(rule)
+    normalized = _text(raw)
+    if not r or r.rx is None:
+        return display_text(raw)
+    if r.rx.search(normalized):
+        return display_text(raw)
+    for text in encoded.views(raw):
+        if r.rx.search(text):
+            return encoded.redact_blobs(text)
+    return display_text(raw)
 
 
 def _match(text):
@@ -139,7 +148,19 @@ def _match(text):
 
 def match(raw):
     """The ids of the rules the event matches (RULES order); [] for none."""
-    return _match(_text(str(raw or "")))
+    raw = str(raw or "")
+    views = encoded.views(raw)
+    ids = _match(next(views))
+    extra = next(views, None)
+    if extra is None:
+        return ids
+    found = set(ids)
+    found.update(_match(extra))
+    for text in views:
+        found.update(_match(text))
+    if "web.cmd" in found:
+        found.discard("exec.download")
+    return [r.id for r in RULES if r.id in found]
 
 
 _EVE = re.compile(r'"event_type"\s*:\s*"alert"')
@@ -159,7 +180,14 @@ def _sev(p):
 def ids_alert(raw):
     """{signature, sid, category, sev, src, dst, ...} of an IDS alert event (preserving HTTP/TLS/DNS context
     from Suricata EVE JSON for Command <-> Suricata correlation), else None."""
-    raw = str(raw or "")
+    for text in encoded.views(str(raw or ""), records_only=True):
+        alert = _ids_alert(text)
+        if alert is not None:
+            return alert
+    return None
+
+
+def _ids_alert(raw):
     if '"event_type"' in raw and _EVE.search(raw):
         i = raw.find("{")
         try:
@@ -230,8 +258,8 @@ def scan(raw, sem=None):
     """(rule ids, IDS alert or None, bytes or None) of one raw event: the text rules (RULES), then the rules read
     through the families (semantic.RULES). `sem` is semantic.read(raw) when the caller has it."""
     raw = str(raw or "")
-    alert = ids_alert(raw) if ('"event_type"' in raw or "[**]" in raw) else None
-    ids = _match(_text(raw))
+    alert = ids_alert(raw)
+    ids = match(raw)
     sem_res = sem if sem is not None else semantic.read(raw)
     s = sem_res["rules"]
     if s and ids:

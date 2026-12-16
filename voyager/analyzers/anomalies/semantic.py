@@ -11,6 +11,7 @@ import re
 from collections import namedtuple
 
 from voyager import families
+from voyager.analyzers.anomalies import encoded
 try:
     from voyager.analyzers.anomalies import powershell as _ps
 except (OSError, ImportError) as _ps_err:
@@ -152,8 +153,22 @@ def _commands(got):
 def read(raw):
     """{rules, status, bytes, secret} of one raw event: the semantic rules it matches, an HTTP response's status class
     (4 for 4xx ...) and size, and whether it is a read of a secret. Cheap for events no keyword points to."""
-    out = {"rules": [], "status": None, "bytes": None, "secret": False}
     raw = str(raw or "")
+    texts = encoded.views(raw, records_only=True)
+    out = _read(next(texts))
+    for text in texts:
+        got = _read(text)
+        out["rules"].extend(r for r in got["rules"] if r not in out["rules"])
+        # Do not let decoded text replace metrics already parsed from the original record.
+        for field in ("status", "bytes"):
+            if out[field] is None:
+                out[field] = got[field]
+        out["secret"] |= got["secret"]
+    return out
+
+
+def _read(raw):
+    out = {"rules": [], "status": None, "bytes": None, "secret": False}
     low = raw.lower()
     if not any(k in low for k in KEYWORDS):
         return out
@@ -172,7 +187,7 @@ def read(raw):
         _windows(got, ids)
     if name == "unix" and got.get("program") == "sudo" and got.get("action") == "command":
         ids.append("unix.sudo")
-    cmds = _commands(got) if name in ("unix", "windows") else []
+    cmds = [view for cmd in _commands(got) for view in encoded.views(cmd)] if name in ("unix", "windows") else []
     if any(_REV.search(c) for c in cmds):
         ids.append("unix.revshell")
     if any(_program(c).startswith(TMP_DIRS) for c in cmds):
