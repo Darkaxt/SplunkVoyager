@@ -1504,7 +1504,8 @@ def _compact_legacy_entity_parts_locked(ed: Path, log=None) -> dict:
     return {"ingested": ingested, "removed_files": removed, "reclaimed_bytes": reclaimed}
 
 
-def _anomalous_context(ed: Path, con: sqlite3.Connection, tables: set[str]) -> tuple[set[int], list[tuple[float, float]], bool]:
+def _anomalous_context(ed: Path, con: sqlite3.Connection, tables: set[str],
+                       memo: dict | None = None) -> tuple[set[int], list[tuple[float, float]], bool]:
     """Collect every hour (in epoch seconds, matching kind_ex.hr, with ±3600 s padding) touched by
     any anomaly hit or anomalous window, plus exact (t0, t1) intervals for first-in-window protection.
     Fail-closed: returns ok=False if anomaly analysis raises so compaction never prunes with weaker protection."""
@@ -1523,6 +1524,8 @@ def _anomalous_context(ed: Path, con: sqlite3.Connection, tables: set[str]) -> t
     try:
         from voyager.analyzers.anomalies import detect
         res = detect.analyse(ed)
+        if memo is not None:
+            memo["detect"] = res            # the report's parity check reads the same scan (prepare copies it)
         for f in res.get("findings") or ():
             t0, t1 = f.get("t0"), f.get("t1")
             if t0 is not None and t1 is not None:
@@ -1934,13 +1937,13 @@ def _verify_protected_proof(con: sqlite3.Connection, tables: set[str], proof: di
     return True, ""
 
 
-def _report_parity_digest(ed: Path, errors: list | None = None) -> tuple[str, list] | None:
+def _report_parity_digest(ed: Path, errors: list | None = None, memo: dict | None = None) -> tuple[str, list] | None:
     """Compute a deterministic digest of the incident report markdown and Credentials found rows
     so backup deletion verifies end-to-end report + credential parity (returns None if uncertain,
-    appending the error's type name to `errors`)."""
+    appending the error's type name to `errors`). `memo`: see incident.prepare; pruning never writes what it holds."""
     try:
         from voyager.analyzers import incident
-        res, model, _, _ = incident.prepare(ed)
+        res, model, _, _ = incident.prepare(ed, memo=memo)
         md = incident.markdown("Parity check", res, model)
         md_sha = hashlib.sha256(md.encode("utf-8")).hexdigest()
         creds_sig = [
@@ -2439,6 +2442,7 @@ def _prune_rounds(con: sqlite3.Connection, ed: Path, db_id: str, undo_path: Path
     anom_windows: list[tuple[float, float]] = []
     tables: set[str] = set()
     seen_dv = None
+    memo: dict = {}      # the scans of tables pruning never writes, kept while no other connection commits
     journal = wal.with_name(wal.name[:-len("-wal")] + "-journal")    # the store's own log when WAL is unavailable
     rnd = 0
     while True:
@@ -2469,14 +2473,15 @@ def _prune_rounds(con: sqlite3.Connection, ed: Path, db_id: str, undo_path: Path
         seen_dv = dv
         if replan:
             tables = {t[0] for t in con.execute("SELECT name FROM main.sqlite_master WHERE type='table'")}
-            anom_hours, anom_windows, anom_ok = _anomalous_context(ed, con, tables)
+            memo = {}
+            anom_hours, anom_windows, anom_ok = _anomalous_context(ed, con, tables, memo)
             if not anom_ok:
                 con.execute("ROLLBACK")
                 r.update(aborted=True, failed=True, reason="anomaly analysis unavailable (fail-closed protection)")
                 log(f"Skipping mapper.db pruning: {r['reason']}")
                 return
             errs: list = []
-            parity_before = _report_parity_digest(ed, errs)
+            parity_before = _report_parity_digest(ed, errs, memo=memo)
             if parity_before is None:
                 con.execute("ROLLBACK")
                 why = ", ".join(errs) or "no report"
@@ -2553,7 +2558,14 @@ def _prune_rounds(con: sqlite3.Connection, ed: Path, db_id: str, undo_path: Path
         r["kind_ex_dropped"] += kd
         r["auth_raw_stripped"] += ad
         errs = []
-        parity_after = _report_parity_digest(ed, errs)
+        parity_after = _report_parity_digest(ed, errs, memo=memo)
+        if parity_after is not None and parity_after == parity_before \
+                and int(con.execute("PRAGMA data_version").fetchone()[0]) != seen_dv:
+            # another connection committed since this round's lock: what was reused may be out of date, so the
+            # round is proven again from a fresh read (the next round plans again anyway)
+            memo = {}
+            errs = []
+            parity_after = _report_parity_digest(ed, errs)
         measure()
         if parity_after is None or parity_after != parity_before:
             why = ("report/credentials parity mismatch" if parity_after is not None

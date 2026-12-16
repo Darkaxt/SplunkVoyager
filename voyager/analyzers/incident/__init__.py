@@ -2373,14 +2373,23 @@ def _prepare_auth(ed, seeds, plog, started, handoff):
     return steps, cov, auth_facts, data
 
 
-def prepare(ed, res=None, log=None, *, auth_handoff=None):
-    """(res, model, windows, optional auth facts); never hold the source auth events in memory."""
+def prepare(ed, res=None, log=None, *, auth_handoff=None, memo=None):
+    """(res, model, windows, optional auth facts); never hold the source auth events in memory.
+
+    `memo` (storage compaction's parity check): a dict kept by the caller while the tables the anomaly scan and
+    the window contents read (ent, ent_bin, pt, pt_bin, kind, kind_fam, anom_*) cannot change; both are read
+    once into it and copied from it after. Every other stage is read afresh each time."""
+    import copy
     from voyager.analyzers.anomalies import detect
     from voyager.analyzers.incident import network, window
     ed = Path(ed)
     plog = _make_plog(log)
     t1 = time.perf_counter()
     plog.emit("Stage 1/7: scanning anomalies & timeline series...", stage="Incident report: anomalies & timeline")
+    if res is None and memo is not None:
+        if "detect" not in memo:
+            memo["detect"] = detect.analyse(ed)
+        res = copy.deepcopy(memo["detect"])
     res = dict(res or detect.analyse(ed))
     net_f = network.findings(ed.parent)
     res["findings"] = list(res["findings"]) + net_f      # K3: the network analysis runs
@@ -2435,14 +2444,20 @@ def prepare(ed, res=None, log=None, *, auth_handoff=None):
     win_specs = [(w["f"]["id"], w["f"]["idx"], w["f"]["st"], w["f"]["t0"], w["f"]["t1"]) for w in wins]
     plog.emit(f"Stage 4/7: querying window drivers & event kinds across {len(win_specs):,} window(s)...",
               stage="Incident report: window drivers", done=0, total=len(win_specs))
-    res["windows"] = window.contents(
-        ed, win_specs, seeds,
-        on_progress=lambda done, total: plog.pulse(
-            "Incident report: window drivers",
-            f"Stage 4/7: window drivers {done}/{total} ({plog.elapsed(t4)})...",
-            done=done, total=total,
-        ),
-    )
+    ckey = ("contents", tuple(win_specs), frozenset(seeds))
+    if memo is not None and ckey in memo:
+        res["windows"] = copy.deepcopy(memo[ckey])
+    else:
+        res["windows"] = window.contents(
+            ed, win_specs, seeds,
+            on_progress=lambda done, total: plog.pulse(
+                "Incident report: window drivers",
+                f"Stage 4/7: window drivers {done}/{total} ({plog.elapsed(t4)})...",
+                done=done, total=total,
+            ),
+        )
+        if memo is not None:
+            memo[ckey] = copy.deepcopy(res["windows"])
     res["kinds"] = window.kinds(
         ed, win_specs,
         on_progress=lambda done, total: plog.pulse(

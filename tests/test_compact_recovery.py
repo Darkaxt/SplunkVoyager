@@ -173,11 +173,12 @@ class CompactSettingsAndRouteTests(unittest.TestCase):
         (inv / "investigation.json").write_text("{}", encoding="utf-8")
         failed = {"failed": True, "reason": "report could not be checked before pruning (MemoryError); nothing was changed",
                   "reclaimed_bytes": 0}
-        with mock.patch.object(wb, "INV_ROOT", self.root),                 mock.patch.object(wb, "is_app_idle", return_value=True),                 mock.patch.object(sc, "inspect_investigation", return_value={"needs_compaction": True, "total_bytes": 5}),                 mock.patch.object(sc, "compact_investigation", return_value=failed) as comp:
+        with mock.patch.object(wb, "INV_ROOT", self.root),                 mock.patch.object(wb, "is_app_idle", return_value=True),                 mock.patch.object(sc, "inspect_investigation", return_value={"needs_compaction": True, "total_bytes": 5}),                 mock.patch.object(sc, "_compact_investigation", return_value=failed) as comp:
             wb.compact_idle_tick()
             wb.compact_idle_tick()
             self.assertEqual(comp.call_count, 1)
-        with mock.patch.object(wb, "INV_ROOT", self.root),                 mock.patch.object(wb, "is_app_idle", return_value=True),                 mock.patch.object(sc, "inspect_investigation", return_value={"needs_compaction": True, "total_bytes": 9}),                 mock.patch.object(sc, "compact_investigation", return_value=failed) as comp:
+        (inv / "investigation.json").write_text('{"name": "changed"}', encoding="utf-8")   # the case changed
+        with mock.patch.object(wb, "INV_ROOT", self.root),                 mock.patch.object(wb, "is_app_idle", return_value=True),                 mock.patch.object(sc, "inspect_investigation", return_value={"needs_compaction": True, "total_bytes": 9}),                 mock.patch.object(sc, "_compact_investigation", return_value=failed) as comp:
             wb.compact_idle_tick()
             self.assertEqual(comp.call_count, 1)
 
