@@ -9,6 +9,7 @@ from voyager.families.base import Family, unwrap
 
 _HOST_PROGRAMS = frozenset({"sshd", "sshd-session", "sudo", "su", "cron", "crond", "systemd-logind", "sssd",
                             "sssd_be", "sssd_pam", "sssd_nss", "auditd", "hostd", "nodeagent"})
+_HOST_AGENT_PROGRAMS = frozenset({"sssd", "sssd_be", "sssd_pam", "sssd_nss", "hostd", "nodeagent"})
 _ACTIONS = {"accepted": "accepted", "authenticated": "accepted", "success": "accepted", "yes": "accepted",
             "failed": "failed", "failure": "failed", "denied": "failed", "no": "failed", "opened": "opened",
             "closed": "closed", "command": "command", "changed": "changed", "updated": "changed"}
@@ -45,8 +46,9 @@ _KV = re.compile(r'''(?<!\S)([A-Za-z_][\w-]*)=(?:"([^"\n]*)"|'([^'\n]*)'|([^\s]+
 _PLAIN_USER = re.compile(rf"\b(?:Authenticated|Accepted|Failed) user {_USER}", re.I)
 _FROM = re.compile(r"\bfrom (\S+)(?: port (\d+))?", re.I)
 # One JSON object per audit event, records as keys (SYSCALL, EXECVE, CWD, PATH[], PROCTITLE, USER_LOGIN ...), with
-# names resolved in upper-case keys (AUID, UID); the event ID comes first.
-_AUDIT_JSON = re.compile(r'^\{\s*"ID"\s*:\s*"(\d+(?:\.\d+)?):\d+"')
+# names resolved in upper-case keys (AUID, UID); ID may appear in any key position (bounded structural check).
+_AUDIT_JSON_ID = re.compile(r"^(\d+(?:\.\d+)?):\d+$")
+_AUDIT_JSON_MAX = 65536
 _AUDIT_PARTS = frozenset({"EXECVE", "CWD", "PATH", "PROCTITLE", "SOCKADDR", "ID"})
 _UNSET = frozenset({"unset", "-1", "4294967295", ""})
 _HOST_ACTION = re.compile(r"\b(authenticated|accepted|failed|denied|opened|closed|changed|updated)\b", re.I)
@@ -75,8 +77,31 @@ def _address(value):
         return None
 
 
-def _parse_sudo(raw, program=""):
+def _audit_json_obj(raw):
+    """Bounded structural check for a coalesced auditd JSON object regardless of key order."""
+    if not raw or len(raw) > _AUDIT_JSON_MAX or '"ID"' not in raw:
+        return None, None
+    s = raw.strip()
+    if not (s.startswith("{") and s.endswith("}")):
+        return None, None
+    try:
+        ev = json.loads(s, strict=False)
+    except ValueError:
+        return None, None
+    if not isinstance(ev, dict):
+        return None, None
+    id_val = ev.get("ID")
+    if not isinstance(id_val, str):
+        return None, None
+    m = _AUDIT_JSON_ID.fullmatch(id_val)
+    return (ev, m[1]) if m else (None, None)
+
+
+def _parse_sudo(raw, program="", explicit_prog=""):
     """Parse a sudo command or sudo error line (elastic/integrations 3b8ed43 system/auth message.yml)."""
+    ep = explicit_prog.lower()
+    if ep and ep != "sudo":
+        return None
     if pm := _SUDO_PREFIX.match(raw):
         raw = raw[pm.end():]
         program = program or "sudo"
@@ -104,6 +129,9 @@ def _parse_sudo(raw, program=""):
     if cmd is None:
         if not errors or not cols or (program.lower() != "sudo" and len(cols) < 2):
             return None
+    elif not cols and program.lower() != "sudo" and ep != "sudo":
+        # A bare payload without a sudo header needs at least one sudo column (TTY/PWD/USER/TSID/...).
+        return None
     out = {"program": "sudo", "user": invoker, "action": "failed" if errors else "command"}
     if cmd:
         out["command"] = cmd
@@ -154,12 +182,17 @@ class Unix(Family):
         payload, _, payload_pairs, head = unwrap(raw, fmt, pairs)
         if _APP.match(payload) or any(k.lower() in _APP_KEYS for k, _ in payload_pairs):
             return {}, {}, []
-        f, src, unmapped = super().parse(raw, fmt, pairs)
+        explicit_prog = (head.get("program") or "").lower() if head else ""
+        self._explicit_prog = explicit_prog
+        try:
+            f, src, unmapped = super().parse(raw, fmt, pairs)
+        finally:
+            self._explicit_prog = ""
         if head and head.get("program") and src.get("program", "").startswith("text:"):
             f["program"], src["program"] = head["program"], "text: envelope"
         program = f.get("program", "").lower()
-        if program in _HOST_PROGRAMS and "audit_type" not in f:
-            # Plain account and address readings need the host program as context.
+        if program in _HOST_AGENT_PROGRAMS and "audit_type" not in f:
+            # Plain account and address readings apply only to host-agent daemons, never sudo/sshd/cron.
             for k, v in self._host_fields(payload):
                 if v and k not in f:
                     f[k], src[k] = v, "text: host agent"
@@ -169,7 +202,7 @@ class Unix(Family):
                 f["src_ip"] = address
             else:
                 del f["src_ip"], src["src_ip"]
-        if sudo := _parse_sudo(payload, program):
+        if sudo := _parse_sudo(payload, program, explicit_prog):
             # sudo's USER= names the account the command runs as; the record's user is who ran sudo (spec R3)
             f["user"], src["user"] = sudo["user"], "text: sudo"
             f["action"], src["action"] = sudo["action"], "text: sudo"
@@ -201,8 +234,9 @@ class Unix(Family):
             yield "action", m[1]
 
     def text_fields(self, raw, fmt):
-        if m := _AUDIT_JSON.match(raw):
-            yield from self._audit_json(raw, m[1])
+        ev, when = _audit_json_obj(raw)
+        if ev is not None:
+            yield from self._audit_json(ev, when)
             return
         if fmt == "json":
             return
@@ -211,50 +245,54 @@ class Unix(Family):
         if m := _AUDIT.match(raw):
             yield from self._audit(raw, m)
             return
+        explicit = getattr(self, "_explicit_prog", "")
         bare_prog, bare_pid = None, None
-        if (bm := _BARE_PROG.match(raw)) and bm[1].lower() in _HOST_PROGRAMS:
+        if not explicit and (bm := _BARE_PROG.match(raw)) and bm[1].lower() in _HOST_PROGRAMS:
             bare_prog, bare_pid = bm[1], bm[2]
             raw = raw[bm.end():]
-        if m := _SSH_AUTH.match(raw):
+        ep = explicit or (bare_prog or "").lower()
+        is_ssh = ep in ("", "sshd", "sshd-session")
+        is_pam = ep == "" or ep in _HOST_PROGRAMS
+        if is_ssh and (m := _SSH_AUTH.match(raw)):
             label, program = "sshd", "sshd"
             values = zip(("action", "user", "src_ip", "src_port"), m.groups())
-        elif m := _SSH_SESSION.match(raw):
+        elif is_ssh and (m := _SSH_SESSION.match(raw)):
             label, program = "sshd", "sshd"
             kind, qcmd, ucmd, user, ip, port = m.groups()
             values = zip(("action", "command", "user", "src_ip", "src_port"),
                          ("command" if kind == "command" else "opened", qcmd or ucmd, user, ip, port))
-        elif m := _SSH_CLOSE_SESS.match(raw):
+        elif is_ssh and (m := _SSH_CLOSE_SESS.match(raw)):
             label, program = "sshd", "sshd"
             values = [("action", "closed"), *zip(("user", "src_ip", "src_port"), m.groups())]
-        elif m := _SSH_CONN.match(raw):
+        elif is_ssh and (m := _SSH_CONN.match(raw)):
             label, program = "sshd", "sshd"
             values = [("action", "opened"), ("src_ip", m[1]), ("src_port", m[2])]
-        elif m := _SSH_DISCONN.match(raw):
+        elif is_ssh and (m := _SSH_DISCONN.match(raw)):
             label, program = "sshd", "sshd"
             values = [("action", "closed"), *zip(("user", "src_ip", "src_port"), m.groups())]
-        elif m := _SSH_RECV_DISCONN.match(raw):
+        elif is_ssh and (m := _SSH_RECV_DISCONN.match(raw)):
             label, program = "sshd", "sshd"
             values = [("action", "closed"), ("src_ip", m[1]), ("src_port", m[2])]
-        elif m := _SSH_CLOSED.match(raw):
+        elif is_ssh and (m := _SSH_CLOSED.match(raw)):
             label, program = "sshd", "sshd"
             values = [("action", "closed"), *zip(("user", "src_ip", "src_port"), m.groups())]
-        elif m := _SSH_CLOSED_IP.match(raw):
+        elif is_ssh and (m := _SSH_CLOSED_IP.match(raw)):
             label, program = "sshd", "sshd"
             values = [("action", "closed"), ("src_ip", m[1]), ("src_port", m[2])]
-        elif m := _PAM.match(raw):
+        elif is_pam and (m := _PAM.match(raw)):
             label, program = "PAM", m[1]
             values = zip(("action", "user", "uid", "actor"), m.groups()[1:5])
-        elif m := _PAM_FAILURE.match(raw):
+        elif is_pam and (m := _PAM_FAILURE.match(raw)):
             label, program, values = "PAM", m[1], [("action", "failed")]
-        elif sudo := _parse_sudo(raw, bare_prog or ""):
+        elif ep in ("", "sudo") and (sudo := _parse_sudo(raw, bare_prog or "", ep)):
             label, program = "sudo", "sudo"
             values = [(k, v) for k, v in sudo.items() if k != "program"]
-        elif m := _CRON.match(raw):
+        elif ep in ("", "cron", "crond") and (m := _CRON.match(raw)):
             label, program = "cron", "cron"
             values = [("action", "command"), ("user", m[1]), ("command", m[2])]
-        elif m := _LOGIND.match(raw):
+        elif ep in ("", "systemd-logind") and (m := _LOGIND.match(raw)):
             label, program, values = "logind", "systemd-logind", [("action", "opened"), ("user", m[1])]
-        elif m := _USER_PID.match(raw):
+        elif (is_ssh or ep in _HOST_AGENT_PROGRAMS) and (m := _USER_PID.match(raw)):
             label, program, values = "host agent", "sshd", [("user", m[1])]
         else:
             return
@@ -268,13 +306,7 @@ class Unix(Family):
                 yield label, k, v
 
     @staticmethod
-    def _audit_json(raw, when):
-        try:
-            ev = json.loads(raw, strict=False)
-        except ValueError:
-            return
-        if not isinstance(ev, dict):
-            return
+    def _audit_json(ev, when):
         kinds = [k for k, v in ev.items() if isinstance(v, dict) and k not in _AUDIT_PARTS and k.isupper()]
         if not kinds:
             return
@@ -344,5 +376,6 @@ class Unix(Family):
             if ip:
                 out.append(("ip", ip, "logged-on-as", "account", user))
         if f.get("command") and host and f.get("action") != "failed":
-            out.append(("account", user, "ran-command-on", "host", host.lower()))
+            rel = "requested-sudo-on" if f.get("program", "").lower() == "sudo" else "ran-command-on"
+            out.append(("account", user, rel, "host", host.lower()))
         return out

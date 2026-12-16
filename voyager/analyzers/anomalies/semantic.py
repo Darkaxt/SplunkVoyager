@@ -58,7 +58,8 @@ RULES = (
          "a process creation (Windows event 4688 or Sysmon event 1) whose parent is a web server or application "
          f"server process ({', '.join(WEB_PROCESSES)}) and whose process is a shell or script host "
          f"({', '.join(SHELLS)})", None),
-    Rule("unix.sudo", "exec", "low", "Command run with sudo", "a sudo record of a command run as another user", None),
+    Rule("unix.sudo", "exec", "low", "Sudo command requested",
+         "a sudo approval record for a command as another user (execution not confirmed by sudo alone)", None),
     Rule("unix.revshell", "exec", "high", "Reverse shell",
          "a command that connects a shell to a network address: /dev/tcp or /dev/udp, nc/ncat/netcat with -e or -c, "
          "an interactive shell redirected to a socket, a named pipe fed to nc, socat with exec:, or pty.spawn", None),

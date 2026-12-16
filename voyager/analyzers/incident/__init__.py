@@ -24,9 +24,9 @@ from voyager.analyzers.base import Analyzer
 from voyager.analyzers.incident import timechart
 from .answers import (_CRED_DISCLOSURE_RULES, _CRED_NAME, _DISCLOSED, _FIELD_PAIR,
     _NON_COMMAND_RULES, _PAIR_ACCT, _PAIR_SECRET, _RAW_EVENT_HDR_RE, _SEEN, _USER_MASKED, _cred_refs_text,
-    _is_raw_event_template, _seen, _sources_read, _unpulled, actions, cred_kinds, creds_by_disclosure, creds_by_host,
-    how_commands_were_seen, indicator_groups, is_command_step, is_cred_disclosure_step, logon_line, scope, summary,
-    what_left)
+    _is_raw_event_template, _is_unconfirmed_attempt, _seen, _sources_read, _unpulled, actions, cred_kinds,
+    creds_by_disclosure, creds_by_host, how_commands_were_seen, indicator_groups, is_command_step,
+    is_cred_disclosure_step, logon_line, scope, summary, what_left)
 from .cards import (KINDS_NOTE, MAP_NOTE, _card, _context_detail, _detection_items,
     _evidence_count, _folded, _has_map, _item_lead, _kind_items, _logons_in, _map_href, _pattern_inl, driver_text,
     logon_times, others_text)
@@ -58,7 +58,7 @@ __all__ = ["actions", "_AFTER_MASK", "_AKID", "_amount", "ANALYZER", "_asset", "
     "_ESCAPED_BREAK", "_ESCAPES", "_event_text", "_evidence_count", "excerpt", "export_page", "_FAILED_AUTH_RULES",
     "_FIELD_PAIR", "FILTERS", "_folded", "_forest", "gap", "_has_map", "_hider", "_hosts_of", "how_commands_were_seen",
     "how_it_started", "_id_links", "Incident", "indicator_groups", "is_command_step", "is_cred_disclosure_step",
-    "_is_positive_follow_on", "_is_raw_event_template", "isolate", "_item_lead", "_KEY", "_key_figures",
+    "_is_positive_follow_on", "_is_raw_event_template", "_is_unconfirmed_attempt", "isolate", "_item_lead", "_KEY", "_key_figures",
     "_kind_counts_text", "_kind_items", "_KIND_PLURAL", "KINDS_NOTE", "_KRB5_HASH", "_line", "_linking_ents",
     "LOGON_COLS", "logon_line", "logon_times", "_logons_in", "_make_plog", "_map_href", "MAP_NOTE", "markdown",
     "MARKED_CSS", "MARKED_JS", "mask", "_named", "_natural", "_NEGATIVE_OUTCOMES", "NO_EPISODE", "_NON_COMMAND_RULES",

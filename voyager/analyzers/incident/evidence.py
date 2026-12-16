@@ -121,10 +121,27 @@ def isolate(raw, rule):
             return mask(hit), "in the request"
     if not target:
         # a process record (an audit EXECVE, a process creation event): the command line it ran, as its family
-        # parser reads it, is the payload, not the shell path the rule matched (field digest v6)
+        # parser reads it, is the payload, not the shell path the rule matched (field digest v6).
+        # A sudo approval record alone does not confirm the command ran as a process.
         cmd = (got or {}).get("command") or (got or {}).get("command_line")
         if cmd:
-            return mask(_ESCAPED_BREAK.sub(" ", rules.matching_text(str(cmd), rule)).strip()), "run as a process"
+            from voyager import pivot_graph
+            from voyager.families import base as fam_base, unix as unix_fam
+            ev_obj = None
+            for cand in (raw, *fam_base.decoded_records(raw)):
+                ev_obj, _ = unix_fam._audit_json_obj(cand)
+                if ev_obj is not None:
+                    break
+            if ev_obj is not None:
+                execve, title = ev_obj.get("EXECVE"), ev_obj.get("PROCTITLE")
+                argv = (execve.get("ARGV") if isinstance(execve, dict) and execve.get("ARGV") else None) or (
+                    title.get("ARGV") if isinstance(title, dict) and title.get("ARGV") else None)
+                if isinstance(argv, list) and argv:
+                    cmd = " ".join(pivot_graph.mask_secret_argv(argv, "****"))
+            where = ("requested via sudo"
+                     if rule == "unix.sudo" or str((got or {}).get("program") or "").lower() == "sudo"
+                     else "run as a process")
+            return mask(_ESCAPED_BREAK.sub(" ", rules.matching_text(str(cmd), rule)).strip()), where
     # not a request, or the match is outside its URL (a body, another field): what matched, and the request that
     # carried it (a command carried by a request is not one that ran)
     return excerpt(rules.matching_text(fields.protect(raw, _SECRET), rule), rule), (

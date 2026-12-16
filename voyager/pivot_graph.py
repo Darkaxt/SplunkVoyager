@@ -1579,6 +1579,20 @@ def _sshpass_options(vals):
     return own
 
 
+def _quoted_end(text, start, open_pos):
+    """If `open_pos` is preceded by an opening quote (" / ' / \\" / \\'), return the end index before the matching
+    closing quote (on the same line), else None."""
+    if open_pos >= 2 and text[open_pos - 2:open_pos] in ('\\"', "\\'"):
+        q = text[open_pos - 2:open_pos]
+        end = text.find(q, start)
+        return end if end > start and "\n" not in text[start:end] else None
+    if open_pos >= 1 and text[open_pos - 1] in ('"', "'"):
+        q = text[open_pos - 1]
+        end = text.find(q, start)
+        return end if end > start and "\n" not in text[start:end] else None
+    return None
+
+
 def _command_secrets(text, words):
     """The value spans of one command's secret options (see above)."""
     vals = [w["word"] for w in words]
@@ -1592,21 +1606,77 @@ def _command_secrets(text, words):
         flag = _SECRET_FLAG.fullmatch(name)
         if not flag and name != "-p":
             continue
-        pos = w.start() + len(name) + (len(name) < len(vals[i]))
-        if pos == w.end():
-            while pos < len(text) and text[pos] in " \t":
-                pos += 1
-        m = _OPT_VALUE.match(text, pos)
-        if not m or not m.group() or m.group()[0] in "-$(":
-            continue
-        inner = m.group().strip("\\\"'")
-        if _PLACEHOLDER.fullmatch(inner):
+        assigned = len(name) < len(vals[i])
+        pos = w.start() + len(name) + assigned
+        span = None
+        if assigned:
+            qend = _quoted_end(text, pos, w.start())
+            if qend is not None:
+                val = text[pos:qend]
+                if val and val[0] not in "-$(":
+                    span = (pos, qend)
+        if span is None:
+            if pos == w.end():
+                while pos < len(text) and text[pos] in " \t":
+                    pos += 1
+                # Adjacent JSON string element in an ARGV array: "--password","multi word"
+                if pos == w.end():
+                    for sep in ('","', '", "', '\\",\\"', '\\", \\"'):
+                        if text.startswith(sep, pos):
+                            pos += len(sep)
+                            qend = _quoted_end(text, pos, pos)
+                            if qend is not None:
+                                val = text[pos:qend]
+                                if val and val[0] not in "-$(":
+                                    span = (pos, qend)
+                            break
+            if span is None:
+                m = _OPT_VALUE.match(text, pos)
+                if not m or not m.group() or m.group()[0] in "-$(":
+                    continue
+                span = m.span()
+        inner = text[span[0]:span[1]].strip("\\\"'")
+        if not inner or _PLACEHOLDER.fullmatch(inner):
             continue
         if not flag and i not in sshpass and not (account and not _PORT_SPEC.fullmatch(inner)):
             continue
-        spans.append(m.span())
-        covered = m.end()
+        spans.append(span)
+        covered = span[1]
     return spans
+
+
+def mask_secret_argv(argv, mark):
+    """Mask secret option values in an argument vector using the same flag policy as mask_secret_options,
+    preserving argument boundaries (including multi-word values and adjacent flags)."""
+    vals = [str(a).replace("\0", " ") for a in argv]
+    account = any(_USER_FLAG.fullmatch(v) for v in vals)
+    sshpass = _sshpass_options(vals)
+    out = list(vals)
+    i = 0
+    while i < len(vals):
+        v = vals[i]
+        name, eq, assigned = v.partition("=")
+        flag = bool(_SECRET_FLAG.fullmatch(name))
+        if not flag and name != "-p":
+            i += 1
+            continue
+        if eq:
+            inner = assigned.strip("\"'")
+            if assigned and assigned[0] not in "-$(" and inner and not _PLACEHOLDER.fullmatch(inner):
+                if flag or i in sshpass or (account and not _PORT_SPEC.fullmatch(inner)):
+                    out[i] = f"{name}={mark}"
+            i += 1
+            continue
+        if i + 1 < len(vals):
+            nxt = vals[i + 1]
+            inner = nxt.strip("\"'")
+            if nxt and nxt[0] not in "-$(" and inner and not _PLACEHOLDER.fullmatch(inner):
+                if flag or i in sshpass or (account and not _PORT_SPEC.fullmatch(inner)):
+                    out[i + 1] = mark
+                    i += 2
+                    continue
+        i += 1
+    return out
 
 
 def mask_secret_options(text, mark):

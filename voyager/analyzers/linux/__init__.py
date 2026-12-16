@@ -19,10 +19,10 @@ import ipaddress
 import json
 import posixpath
 import re
-from bisect import bisect_left, bisect_right
+from bisect import bisect_left
 from collections import Counter, OrderedDict, defaultdict
 
-from voyager import common
+from voyager import common, pivot_graph
 from voyager.analyzers.base import Analyzer, record_text
 from voyager.analyzers.incident import evidence as ev_mask
 from voyager.families import unix_audit
@@ -45,7 +45,7 @@ _SYSLOG_SEP = r"(?:(?:\[\d+\])?:\s+|\s+(?:\d+|-)\s+\S+\s+(?:-|\[[^\]]*\])\s+)"
 _SHAPE_PARTS = (
     r"(?:^|[\s>])(?:node=\S+\s+)?type=[A-Z][A-Z0-9_]+\s+msg=audit\(",
     r'"ID"\s*:\s*"\d+(?:\.\d+)?:\d+"',
-    rf"(?:\bsudo{_SYSLOG_SEP}|\A\s*)[^\s:;()]+\s*:(?:[^;\n]*;)*\s*(?:COMMAND|USER|TSID)=",
+    rf"(?:\bsudo{_SYSLOG_SEP}[^\s:;()]+\s*:(?:[^;\n]*;)*\s*(?:COMMAND|USER|TSID)=|\A\s*[^\s:;()]+\s*:(?:[^;\n]*;)*\s*(?:TTY|PWD|CWD|USER|GROUP|TSID)=[^;\n]*;(?:[^;\n]*;)*\s*(?:COMMAND|USER|TSID)=)",
     r"\bpam_\w+\((?:su|sudo|sudo-i|sshd|login):[^)]+\):",
     rf"(?:\b(?:cron|crond){_SYSLOG_SEP}|\A)\([^)\s]+\)\s+CMD\s*\(",
     rf"(?:\b(?:sshd|sshd-session){_SYSLOG_SEP}|\A)(?:(?:Accepted|Failed)\s+\S+\s+for\s+|(?:Starting|Close)\s+session:\s)",
@@ -55,19 +55,12 @@ _SHAPE_PARTS = (
 SHAPE = "(?i)" + "|".join(f"(?:{p})" for p in _SHAPE_PARTS)
 OWN = SHAPE
 
-_AUDIT_JSON = re.compile(r'^\{\s*"ID"\s*:\s*"(\d+(?:\.\d+)?):(\d+)"')
-_SUDO_LINE = re.compile(r"^\s*([^\s:;]+)\s*:(.*)\bCOMMAND=([^\n]+)$")
+_AUDIT_JSON_ID = re.compile(r"^(\d+(?:\.\d+)?):(\d+)$")
+_AUDIT_JSON_MAX = 65536
+_SUDO_LINE = re.compile(r"^\s*(?:sudo(?:\[\d+\])?:\s+)?([^\s:;()]+)\s*:(.*)\bCOMMAND=([^\n]+)$", re.I)
 _SUDO_KV = re.compile(r"\b(TTY|PWD|USER|TSID|GROUP)=([^;\n]+)")
 _PAM_BY = re.compile(r"\bby\s+([^\s(]+)(?:\(uid=(\d+)\))?", re.I)
 _PAM_USER = re.compile(r"for\s+user\s+([^\s(]+)(?:\(uid=(\d+)\))?", re.I)
-_SECRET_FLAGS = frozenset({
-    "--password", "--passwd", "--pass", "--pwd", "--secret", "--token",
-    "--api-key", "--apikey", "--auth-token", "--client-secret", "--access-key", "-p",
-})
-_SECRET_FLAG_RE = re.compile(
-    r"""(?i)((?:^|\s)(?:--(?:password|passwd|pass|pwd|secret|token|api-?key|auth-?token|client-?secret|access-?key)|-p)\s+)"""
-    r"""(?:"[^"]*"|'[^']*'|\S+)"""
-)
 _UNSET = frozenset({"", "-", "?", "(null)", "(none)", "unset", "-1", "4294967295"})
 _CLOSED_CAP = 4096
 
@@ -112,30 +105,24 @@ def _record_key(r):
     return hashlib.sha1(text.encode("utf-8", "replace")).hexdigest()[:16]
 
 
+def _part_fp(kind, content):
+    """Compact 16-char fingerprint of one audit part (keeps no raw log text)."""
+    return hashlib.sha1(f"{kind}\x1f{content}".encode("utf-8", "replace")).hexdigest()[:16]
+
+
 def _mask_command_str(text):
-    """Mask space-separated secret flags plus all credentials handled by the shared incident masker."""
+    """Mask command strings using ONLY the shared incident/pivot_graph masking policy."""
     if not text:
         return ""
-    masked = _SECRET_FLAG_RE.sub(r"\1****", str(text))
-    return ev_mask.mask(masked)
+    return ev_mask.mask(str(text))
 
 
 def _mask_argv(args):
-    """Mask secret flag values arg-by-arg (handling multi-word secret arguments) before joining."""
+    """Mask an argument vector preserving arg boundaries via the shared pivot_graph flag policy + ev_mask.mask."""
     if not args:
         return None
-    out = []
-    i = 0
-    while i < len(args):
-        arg = str(args[i]).replace("\0", " ")
-        if arg.lower() in _SECRET_FLAGS and i + 1 < len(args):
-            out.append(arg)
-            out.append("****")
-            i += 2
-        else:
-            out.append(arg)
-            i += 1
-    return _mask_command_str(" ".join(out))
+    masked = pivot_graph.mask_secret_argv(args, "****")
+    return " ".join(ev_mask.mask(a) for a in masked)
 
 
 def _resolve_path(path, cwd):
@@ -204,33 +191,31 @@ def _and(items):
     return items[0] if len(items) == 1 else f"{', '.join(items[:-1])} and {items[-1]}"
 
 
-def _extract_execve_args(group):
-    """Extract ordered EXECVE/PROCTITLE args from an AuditGroup using unix_audit's own helpers."""
-    execve_pairs, title_pairs = {}, {}
-    for kind, content in group.records:
-        if kind == "EXECVE":
-            p, conflict = unix_audit._pairs(content)
-            if not conflict and not execve_pairs:
-                execve_pairs = p
-        elif kind == "PROCTITLE":
-            p, conflict = unix_audit._pairs(content)
-            if not conflict and not title_pairs:
-                title_pairs = p
-    return unix_audit._argv(execve_pairs, title_pairs)
+def _is_audit_json(text):
+    """Fast bounded check for a coalesced auditd JSON object regardless of key order."""
+    if not text or len(text) > _AUDIT_JSON_MAX or '"ID"' not in text:
+        return False
+    s = text.strip()
+    return s.startswith("{") and s.endswith("}")
 
 
 def _parse_coalesced_json(text):
-    """Parse one coalesced auditd JSON object into the same normalized shape as unix_audit.coalesce()."""
-    m = _AUDIT_JSON.match(text)
-    if not m:
+    """Parse one coalesced auditd JSON object (any key order) into the normalized shape of unix_audit.coalesce()."""
+    if not _is_audit_json(text):
         return None
-    when, serial_s = m.groups()
     try:
-        obj = json.loads(text, strict=False)
+        obj = json.loads(text.strip(), strict=False)
     except ValueError:
         return None
     if not isinstance(obj, dict) or not isinstance(obj.get("SYSCALL"), dict):
         return None
+    id_val = obj.get("ID")
+    if not isinstance(id_val, str):
+        return None
+    m = _AUDIT_JSON_ID.fullmatch(id_val)
+    if not m:
+        return None
+    when, serial_s = m.groups()
     sc = obj["SYSCALL"]
     action = _clean(sc.get("syscall"))
     if action and action.isascii() and action.isdecimal():
@@ -343,26 +328,32 @@ class Linux(Analyzer):
     def __init__(self):
         self._asm = None
         self._clock = 0.0
-        self._ev_meta = {}
+        self._pending_meta = {}
+        self._pending_refs = {}
         self._closed_eoe = OrderedDict()
+        self._closed_extra_refs = defaultdict(set)
 
     def begin(self, con, run):
         self._asm = unix_audit.AuditAssembler(timeout=60.0, max_pending=256)
         self._clock = 0.0
-        self._ev_meta = {}
+        self._pending_meta = {}
+        self._pending_refs = {}
         self._closed_eoe = OrderedDict()
+        self._closed_extra_refs = defaultdict(set)
 
     def close(self, con, run):
         self._asm = None
-        self._ev_meta = {}
+        self._pending_meta = {}
+        self._pending_refs = {}
         self._closed_eoe = OrderedDict()
+        self._closed_extra_refs = defaultdict(set)
 
     @staticmethod
     def _typed(r):
         f = r["fields"]
         at = f.get("audit_type")
         if at:
-            if at in _AUDIT_TYPES or _AUDIT_JSON.match(record_text(r)):
+            if at in _AUDIT_TYPES or _is_audit_json(record_text(r)):
                 return "audit"
             return None
         prog = str(f.get("program") or "").lower()
@@ -402,13 +393,31 @@ class Linux(Analyzer):
             return self._observe_session(con, run, r, kind)
         return False
 
+    def _flush_closed_ref(self, con, gkey):
+        extra = self._closed_extra_refs.pop(gkey, None)
+        entry = self._closed_eoe.get(gkey)
+        if not extra or not entry:
+            return
+        row = con.execute("SELECT body FROM an_obs WHERE rowid = ?", (entry["rowid"],)).fetchone()
+        if not row:
+            return
+        body = json.loads(row[0])
+        merged = sorted({(e, rf) for e, rf in (body.get("parts") or ())} | extra)
+        body["parts"] = [list(p) for p in merged]
+        con.execute("UPDATE an_obs SET body = ? WHERE rowid = ?",
+                    (json.dumps(body, sort_keys=True, default=str), entry["rowid"]))
+
     def commit(self, con, run):
         if self._asm is not None:
             for g in self._asm.finish():
                 self._emit_audit_group(con, run, g)
+        for gkey in list(self._closed_extra_refs):
+            self._flush_closed_ref(con, gkey)
         self._asm = unix_audit.AuditAssembler(timeout=60.0, max_pending=256)
-        self._ev_meta = {}
+        self._pending_meta = {}
+        self._pending_refs = {}
         self._closed_eoe = OrderedDict()
+        self._closed_extra_refs = defaultdict(set)
 
     def _record_lacking(self, con, run):
         con.execute(
@@ -419,7 +428,7 @@ class Linux(Analyzer):
 
     def _observe_audit(self, con, run, r):
         text = record_text(r)
-        if _AUDIT_JSON.match(text):
+        if _is_audit_json(text):
             parsed = _parse_coalesced_json(text)
             if parsed is None:
                 return "lacking"
@@ -447,7 +456,7 @@ class Linux(Analyzer):
             sess = _parse_audit_session_line(text)
             if sess is None:
                 return "lacking"
-            # USER_LOGIN with a non-empty unparseable addr is lacking; never keep invalid IPs
+            # USER_LOGIN/USER_START with a non-empty unparseable addr is lacking; USER_END commonly has addr=? (raw_addr None)
             if sess["raw_addr"] and sess["src_ip"] is None:
                 return "lacking"
             host = sess["node"] or r["fields"].get("host") or r["host"] or ""
@@ -474,45 +483,49 @@ class Linux(Analyzer):
         node, kind, when, serial = hm.groups()
         gkey = (stream, node, when, int(serial))
         content = payload[hm.end():]
+        ref_pair = (r["eid"].hex(), r["ref"].hex())
         # Guard against duplicate late parts arriving after EOE already closed this exact audit key
         if gkey in self._closed_eoe:
-            if kind == "EOE" or (kind, content) in self._closed_eoe[gkey]:
+            if kind == "EOE":
+                return True
+            if _part_fp(kind, content) in self._closed_eoe[gkey]["fps"]:
+                self._closed_extra_refs[gkey].add(ref_pair)
                 return True
             # Genuinely new late part after EOE: record incompleteness without emitting a second finding
             self._record_lacking(con, run)
             return True
 
-        ev_id = f"{r['eid'].hex()}:{r['ref'].hex()}"
-        self._ev_meta[ev_id] = r
+        if kind != "EOE":
+            self._pending_meta.setdefault(gkey, {
+                "eid": r["eid"], "ref": r["ref"], "t": r["t"],
+                "idx": r["idx"], "st": r["st"], "host": r["host"], "view": r["view"],
+            })
+            self._pending_refs.setdefault(gkey, set()).add(ref_pair)
+        ev_id = f"{ref_pair[0]}:{ref_pair[1]}"
         ready = self._asm.add(text, source=stream, evidence=ev_id, now=self._clock)
         for g in ready:
-            self._emit_audit_group(con, run, g)
-            if g.reason == "eoe":
-                self._closed_eoe[g.key] = set(g.records.keys())
+            row_id = self._emit_audit_group(con, run, g)
+            if g.reason == "eoe" and row_id is not None:
+                self._closed_eoe[g.key] = {
+                    "fps": frozenset(_part_fp(k, c) for k, c in g.records.keys()),
+                    "rowid": row_id,
+                }
                 while len(self._closed_eoe) > _CLOSED_CAP:
-                    self._closed_eoe.popitem(last=False)
+                    old_key, _ = self._closed_eoe.popitem(last=False)
+                    self._flush_closed_ref(con, old_key)
         return True
 
     def _emit_audit_group(self, con, run, group):
-        if not group.records:
-            return
-        obs = unix_audit.coalesce(group, mask_command=_mask_command_str)
-        args = _extract_execve_args(group)
-        if args and (obs["process"]["exe"] or obs["action"]):
-            obs["command"] = _mask_argv(args)
-        ev_ids = list(group.records.values())
-        lead_r = self._ev_meta.get(ev_ids[0])
-        if lead_r is None:
-            return
-        part_refs = []
-        seen_pr = set()
-        for eid_str in ev_ids:
-            pr = self._ev_meta.get(eid_str)
-            if pr is not None:
-                pair = (pr["eid"].hex(), pr["ref"].hex())
-                if pair not in seen_pr:
-                    seen_pr.add(pair)
-                    part_refs.append(list(pair))
+        lead_r = self._pending_meta.pop(group.key, None)
+        merged_refs = self._pending_refs.pop(group.key, set())
+        if not group.records or lead_r is None:
+            return None
+        obs = unix_audit.coalesce(group, mask_argv=_mask_argv)
+        for eid_str in group.records.values():
+            if ":" in eid_str:
+                e_hex, r_hex = eid_str.split(":", 1)
+                merged_refs.add((e_hex, r_hex))
+        part_refs = [list(pair) for pair in sorted(merged_refs)]
         node = group.key[1]
         # Native audit node ALWAYS wins over reporting/relay host
         host = node or lead_r["host"] or ""
@@ -545,6 +558,7 @@ class Linux(Analyzer):
         keys = {"principal": pr_user,
                 "session": self.scoped(con, "audit_ses", f"{host.lower()}:{ses}") if ses is not None else None}
         self.keep(con, run, lead_r, "audit_group", body, keys)
+        return con.execute("SELECT last_insert_rowid()").fetchone()[0]
 
     def _observe_sudo(self, con, run, r):
         f = r["fields"]
@@ -705,9 +719,24 @@ class Linux(Analyzer):
         return audits, others
 
     @staticmethod
-    def _build_session_index(others):
-        """Index explicit audit USER_LOGIN/USER_START sessions by (host_lower, audit_ses) sorted by time.
-        Never indexes sshd logins without an explicit audit session ID (no linking by PID/time alone)."""
+    def _actor_compatible(s_auid, s_user, e_auid, e_user):
+        """Return True iff a session record actor (s_auid, s_user) is compatible with an audit event actor."""
+        if s_auid is not None and e_auid is not None and s_auid != e_auid:
+            return False
+        su = (s_user or "").lower() or None
+        eu = (e_user or "").lower() or None
+        if su and eu and su != eu:
+            return False
+        if (s_auid is None and su) and (e_auid is not None and not eu):
+            return False
+        if (e_auid is None and eu) and (s_auid is not None and not su):
+            return False
+        return True
+
+    @classmethod
+    def _build_session_index(cls, others):
+        """Index explicit audit USER_LOGIN/USER_START/USER_END sessions by (host_lower, audit_ses), precomputing
+        active session state and ties at every distinct timestamp (O(N log N))."""
         by_hs = defaultdict(list)
         for o in others:
             if o["kind"] != "session_auth":
@@ -715,34 +744,91 @@ class Linux(Analyzer):
             b = o["body"]
             if b.get("source_kind") != "audit_session":
                 continue
-            if b.get("audit_ses") is None or not b.get("src_ip") or b.get("outcome") != "success":
+            if b.get("audit_ses") is None or b.get("outcome") != "success":
                 continue
-            by_hs[((b.get("host") or "").lower(), int(b["audit_ses"]))].append(o)
+            at = b.get("audit_type")
+            if at == "USER_END" or (at in ("USER_LOGIN", "USER_START") and b.get("src_ip")):
+                by_hs[((b.get("host") or "").lower(), int(b["audit_ses"]))].append(o)
         index = {}
         for k, rows in by_hs.items():
-            rows.sort(key=lambda o: (o["body"]["t"], o["body"]["rec"]))
-            index[k] = (rows, [o["body"]["t"] for o in rows])
+            by_t = defaultdict(list)
+            for o in rows:
+                by_t[o["body"]["t"]].append(o)
+            times = sorted(by_t)
+            active = {}       # (auid, user_lower) -> (frozenset(ips), rep_obs)
+            after_states = []
+            instant_starts = []
+            for t in times:
+                evs = by_t[t]
+                starts_t = defaultdict(lambda: [set(), None])
+                ends_t = []
+                for o in evs:
+                    b = o["body"]
+                    ak = (b.get("auid"), (b.get("user") or "").lower() or None)
+                    if b.get("audit_type") == "USER_END":
+                        ends_t.append(ak)
+                    else:
+                        slot = starts_t[ak]
+                        slot[0].add(b["src_ip"])
+                        if slot[1] is None:
+                            slot[1] = o
+                # Apply USER_END clears first (a successful USER_END closes any compatible open session)
+                for e_auid, e_user in ends_t:
+                    if e_auid is None and e_user is None:
+                        active.clear()
+                    else:
+                        for ak in list(active):
+                            if cls._actor_compatible(ak[0], ak[1], e_auid, e_user):
+                                del active[ak]
+                # Apply starts at t (precomputing ties when multiple IPs start at the same instant)
+                inst_entries = []
+                for ak, (ips, rep) in starts_t.items():
+                    frozen = frozenset(ips)
+                    # Replace any older compatible start with this newer start
+                    for old_ak in list(active):
+                        if cls._actor_compatible(old_ak[0], old_ak[1], ak[0], ak[1]):
+                            del active[old_ak]
+                    active[ak] = (frozen, rep)
+                    inst_entries.append((ak[0], ak[1], frozen, rep))
+                after_states.append(tuple((ak[0], ak[1], ips, rep) for ak, (ips, rep) in active.items()))
+                instant_starts.append(tuple(inst_entries))
+            index[k] = (times, after_states, instant_starts)
         return index
 
-    @staticmethod
-    def _lookup_session_origin(sess_ix, host, ses_id, t_ev):
-        """Return (ip, relation, obs) for an explicit audit session match on the same trusted host:
-        relation is 'before' when login_t < t_ev (strictly earlier), 'same' when login_t == t_ev, else None."""
+    @classmethod
+    def _unique_origin(cls, entries, e_auid, e_user):
+        """Return (ip, obs) iff compatible entries yield exactly one unique IP (ties return None)."""
+        ips = set()
+        rep = None
+        for s_auid, s_user, s_ips, obs in entries:
+            if cls._actor_compatible(s_auid, s_user, e_auid, e_user):
+                ips.update(s_ips)
+                if rep is None:
+                    rep = obs
+        if len(ips) == 1 and rep is not None:
+            return next(iter(ips)), rep
+        return None
+
+    @classmethod
+    def _lookup_session_origin(cls, sess_ix, host, ses_id, t_ev, e_auid=None, e_user=None):
+        """Return (ip, relation, obs) for an explicit, active, actor-compatible audit session match on the same
+        trusted host. Strictly earlier unique origin returns 'before'; ties or closed sessions return None."""
         if ses_id is None or not host:
             return None
         entry = sess_ix.get((host.lower(), int(ses_id)))
         if not entry:
             return None
-        rows, times = entry
+        times, after_states, instant_starts = entry
         lo = bisect_left(times, t_ev)
         if lo > 0:
-            best = rows[lo - 1]
-            return best["body"]["src_ip"], "before", best
-        hi = bisect_right(times, t_ev)
-        if hi > lo:
-            same_ips = sorted({rows[i]["body"]["src_ip"] for i in range(lo, hi)})
-            if len(same_ips) == 1:
-                return same_ips[0], "same", rows[lo]
+            found = cls._unique_origin(after_states[lo - 1], e_auid, e_user)
+            if found is not None:
+                return found[0], "before", found[1]
+            return None
+        if lo < len(times) and times[lo] == t_ev:
+            found = cls._unique_origin(instant_starts[lo], e_auid, e_user)
+            if found is not None:
+                return found[0], "same", found[1]
         return None
 
     def findings(self, entities_dir):
@@ -756,13 +842,23 @@ class Linux(Analyzer):
         for o in others:
             b = o["body"]
             if o["kind"] == "exec_cmd":
+                # Collapse only true repeats; keep every distinct command and SSH client port separate.
                 gk = (b["idx"], b["st"], (b.get("host") or "").lower(), b["kind"],
-                      (b.get("user") or "").lower(), b.get("src_ip") or "")
+                      (b.get("user") or "").lower(), b.get("src_ip") or "", b.get("src_port"),
+                      b.get("command") or "")
                 exec_groups[gk].append(o)
             elif o["kind"] == "priv_change":
-                gk = (b["idx"], b["st"], (b.get("host") or "").lower(), b["kind"],
-                      (b.get("actor") or "").lower(), (b.get("target_user") or "").lower(),
-                      b.get("outcome") or "")
+                # Collapse only true repeats; preserve every command + session (tty/cwd/tsid) association.
+                if b["kind"] == "sudo":
+                    gk = (b["idx"], b["st"], (b.get("host") or "").lower(), "sudo",
+                          (b.get("actor") or "").lower(), (b.get("target_user") or "").lower(),
+                          b.get("outcome") or "", b.get("command") or "",
+                          b.get("tty") or "", b.get("cwd") or "", b.get("tsid") or "")
+                else:
+                    gk = (b["idx"], b["st"], (b.get("host") or "").lower(), b["kind"],
+                          (b.get("actor") or "").lower(), b.get("actor_uid"),
+                          (b.get("target_user") or "").lower(), b.get("target_uid"),
+                          b.get("outcome") or "")
                 priv_groups[gk].append(o)
         for grp in exec_groups.values():
             out.append(self._exec_cmd_finding(grp))
@@ -804,7 +900,10 @@ class Linux(Analyzer):
             sess_bits.append(f"ses {sess['id']}")
         if sess.get("tty"):
             sess_bits.append(f"tty {sess['tty']}")
-        origin = self._lookup_session_origin(sess_ix, b.get("host"), sess.get("id"), t)
+        origin = self._lookup_session_origin(
+            sess_ix, b.get("host"), sess.get("id"), t,
+            e_auid=actor.get("auid"), e_user=actor.get("login_user"),
+        )
         if origin is not None:
             o_ip, o_rel, o_obs = origin
             addresses.append(o_ip)
@@ -848,10 +947,12 @@ class Linux(Analyzer):
             exe = proc.get("exe") or "process"
             as_eff = (f" as euid {actor['euid']}"
                       if _effective_differs(actor) and actor.get("euid") is not None else "")
-            verb = "failed to run" if outcome == "failure" else "ran"
+            verb = ("ran" if outcome == "success"
+                    else "failed to run" if outcome == "failure"
+                    else "attempted to run")
             title = f"{who} {verb} {exe}{as_eff} on {host}"
             bits = ([f"command: {b['command']}"] if b.get("command") else []) + common_bits()
-            sev = "medium" if (_effective_differs(actor) or actor.get("euid") == 0) else "low"
+            sev = "medium" if (outcome == "success" and (_effective_differs(actor) or actor.get("euid") == 0)) else "low"
             results.append({
                 "rule": "linux.exec", "severity": sev, "title": title,
                 "t0": t, "t1": t, "count": 1, "accounts": accounts, "hosts": hosts,
@@ -885,18 +986,27 @@ class Linux(Analyzer):
                     touched.append((cat, resolved, nametype))
             if touched:
                 cats = list(dict.fromkeys(c for c, _, _ in touched))
-                verb = "failed to touch" if outcome == "failure" else "touched"
+                verb = ("touched" if outcome == "success"
+                        else "failed to modify" if outcome == "failure"
+                        else "attempted to modify")
                 if len(touched) == 1:
                     title = f"{who} {verb} {touched[0][0]} persistence path {touched[0][1]} on {host}"
                 else:
                     title = f"{who} {verb} persistence paths ({', '.join(cats)}) on {host}"
                 p_list = ", ".join(f"{c}: {p} ({nt})" for c, p, nt in touched)
                 nts = {nt for _, _, nt in touched}
-                file_label = ("file created (content not seen)" if nts == {"CREATE"}
-                              else "file deleted (content not seen)" if nts == {"DELETE"}
-                              else "file created/deleted (content not seen)")
+                if outcome == "success":
+                    file_label = ("file created (content not seen)" if nts == {"CREATE"}
+                                  else "file deleted (content not seen)" if nts == {"DELETE"}
+                                  else "file created/deleted (content not seen)")
+                elif outcome == "failure":
+                    file_label = ("file change failed (not created)" if nts == {"CREATE"}
+                                  else "file delete failed (not deleted)" if nts == {"DELETE"}
+                                  else "file change failed")
+                else:
+                    file_label = "file change attempted (outcome and content not seen)"
                 bits = [f"syscall {action}", f"paths: {p_list}"] + common_bits() + [file_label]
-                sev = "high" if outcome == "success" and not b.get("incomplete") else "medium"
+                sev = "high" if outcome == "success" and not b.get("incomplete") else "medium" if outcome is None else "low"
                 results.append({
                     "rule": "linux.persistence", "severity": sev, "title": title,
                     "t0": t, "t1": t, "count": 1, "accounts": accounts, "hosts": hosts,
@@ -924,17 +1034,6 @@ class Linux(Analyzer):
 
         return results
 
-    @staticmethod
-    def _cmd_summary(cmds):
-        uniq = list(dict.fromkeys(c for c in cmds if c))
-        if not uniq:
-            return None
-        if len(uniq) == 1:
-            return f"command: {uniq[0]}"
-        shown = ", ".join(uniq[:3])
-        extra = f" and {len(uniq) - 3} more" if len(uniq) > 3 else ""
-        return f"commands: {shown}{extra}"
-
     def _exec_cmd_finding(self, grp):
         o = grp[0]
         b = o["body"]
@@ -947,11 +1046,10 @@ class Linux(Analyzer):
         hosts = [host] if b.get("host") else []
         addrs = [b["src_ip"]] if b.get("src_ip") else []
         proof = [self._proof_group(f"Unix {b['kind']} records", b["idx"], b["st"], t0, t1, refs, count=cnt)]
-        cmd_s = self._cmd_summary([x["body"].get("command") for x in grp])
         if b["kind"] == "sshd_command":
             src = f" from {b['src_ip']}" if b.get("src_ip") else ""
             title = f"{user} ran SSH command on {host}{src}"
-            bits = ([cmd_s] if cmd_s else []) + [f"user {user}"]
+            bits = ([f"command: {b['command']}"] if b.get("command") else []) + [f"user {user}"]
             if b.get("src_ip"):
                 p_s = f":{b['src_port']}" if b.get("src_port") is not None else ""
                 bits.append(f"session origin {b['src_ip']}{p_s} (direct sshd session record)")
@@ -963,7 +1061,7 @@ class Linux(Analyzer):
             }
         # cron scheduled command
         title = f"Cron ran command for {user} on {host}"
-        detail = f"{cmd_s}; user {user}; cron started it (exit not logged)"
+        detail = f"command: {b['command']}; user {user}; cron started it (exit not logged)"
         return {
             "rule": "linux.exec", "severity": "low", "title": title,
             "t0": t0, "t1": t1, "count": cnt, "accounts": [user], "hosts": hosts, "addresses": [],
@@ -989,21 +1087,17 @@ class Linux(Analyzer):
             verb = "failed sudo" if failed else "requested sudo"
             title = f"{actor} {verb} as {tgt} on {host}" if tgt else f"{actor} {verb} on {host}"
             bits = []
-            cmd_s = self._cmd_summary([x["body"].get("command") for x in grp])
-            if cmd_s:
-                bits.append(cmd_s)
+            if b.get("command"):
+                bits.append(f"command: {b['command']}")
             bits.append(f"invoker {actor}")
             if tgt:
                 bits.append(f"target user {tgt}")
-            ttys = list(dict.fromkeys(x["body"].get("tty") for x in grp if x["body"].get("tty")))
-            cwds = list(dict.fromkeys(x["body"].get("cwd") for x in grp if x["body"].get("cwd")))
-            tsids = list(dict.fromkeys(x["body"].get("tsid") for x in grp if x["body"].get("tsid")))
-            if ttys:
-                bits.append(f"tty {', '.join(ttys[:3])}")
-            if cwds:
-                bits.append(f"cwd {', '.join(cwds[:3])}")
-            if tsids:
-                bits.append(f"tsid {', '.join(tsids[:3])}")
+            if b.get("tty"):
+                bits.append(f"tty {b['tty']}")
+            if b.get("cwd"):
+                bits.append(f"cwd {b['cwd']}")
+            if b.get("tsid"):
+                bits.append(f"tsid {b['tsid']}")
             bits.append("sudo denied (command did not run)" if failed
                         else "sudo allowed (command run not confirmed)")
             accts = list(dict.fromkeys([x for x in (actor, tgt) if x]))

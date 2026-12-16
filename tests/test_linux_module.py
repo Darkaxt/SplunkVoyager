@@ -11,11 +11,14 @@ import shutil
 import sqlite3
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 from urllib.parse import quote
 
 from voyager import analyzers, common, mapper_store
 from voyager.analyzers import incident
+from voyager.analyzers.anomalies import semantic
+from voyager.analyzers.incident import temporal
 
 T0 = common.to_epoch("2026-03-05T07:02:00Z")
 FIXTURE = Path(__file__).parent / "fixtures" / "linux"
@@ -55,12 +58,15 @@ class _LinuxCase(unittest.TestCase):
         finally:
             sink.close()
 
-    def report(self):
+    def report_out(self):
         out = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, out, True)
         an = analyzers.discover(None)["incident"]
         an.analyze(an.events(self.ed), out, {"entities_dir": str(self.ed)})
-        return (out / "incident_report.md").read_text(encoding="utf-8")
+        return out, (out / "incident_report.md").read_text(encoding="utf-8")
+
+    def report(self):
+        return self.report_out()[1]
 
     def q(self, sql, *args):
         con = sqlite3.connect(self.ed / "mapper.db")
@@ -272,10 +278,10 @@ class LinuxModuleTests(_LinuxCase):
         self.assertIn("sudo denied (command did not run)", priv_err[0]["detail"])
         self.assertEqual([f for f in findings if f["rule"] == "linux.exec"], [])
 
-        # 3) Repeated sudo commands from the same user/host/target fold into one finding with full count & proof
+        # 3) True identical repeats of a sudo command in the same session fold into one finding with full count & proof
         self.setUp()
         self.pull([
-            ev(RECORDS["sudo"].replace("/usr/bin/id", f"/usr/bin/example-tool {i}"), dt=i, st="corp:auth")
+            ev(RECORDS["sudo"].replace("07:02:02Z", f"07:02:0{2 + i}Z"), dt=i, st="corp:auth")
             for i in range(3)
         ])
         priv_grp = [f for f in self.mod.findings(self.ed) if f["rule"] == "linux.privilege"]
@@ -404,6 +410,256 @@ class LinuxModuleTests(_LinuxCase):
         ]
         for line in prose:
             self.assertFalse(self.mod.may_keep(line), f"prefilter should reject unrelated prose: {line}")
+
+    def test_a1_shared_masking_argv_boundaries_adjacent_options_and_workbook_xml(self):
+        cron_adj = ("<85>1 2026-03-05T07:02:04Z exec.example.net CRON 414 - - "
+                    "(alice) CMD (example --token --password MarkerD)")
+        coal_obj = json.loads(RECORDS["coalesced"])
+        coal_obj["EXECVE"]["ARGV"] = ["example", "--password=multi MarkerE", "ok"]
+        coal_raw = json.dumps(coal_obj, separators=(",", ":"))
+        cron_port = ("<85>1 2026-03-05T07:02:06Z exec.example.net CRON 415 - - "
+                     "(alice) CMD (curl -p 8080 https://app.example.net)")
+        for form in FORMS:
+            with self.subTest(form=form):
+                self.setUp()
+                self.pull([
+                    ev(cron_adj, dt=0, form=form, st="corp:cron"),
+                    ev(coal_raw, dt=1, form=form, st="corp:audit"),
+                    ev(cron_port, dt=2, form=form, st="corp:cron"),
+                ])
+                out, md = self.report_out()
+                findings = self.mod.findings(self.ed)
+                body_before_k = md.split("## Credentials found")[0]
+                for marker in ("MarkerD", "MarkerE"):
+                    self.assertNotIn(marker, json.dumps(findings))
+                    self.assertNotIn(marker, json.dumps([o["body"] for o in self.mod.observations(self.ed)]))
+                    self.assertNotIn(marker, body_before_k)
+                    xlsx = out / "incident_events.xlsx"
+                    if xlsx.exists():
+                        with zipfile.ZipFile(xlsx) as zf:
+                            for member in zf.namelist():
+                                if member.endswith(".xml"):
+                                    self.assertNotIn(marker, zf.read(member).decode("utf-8", "replace"),
+                                                     f"{marker} leaked in workbook {member} ({form})")
+                port_f = [f for f in findings if "8080" in f["detail"]]
+                self.assertEqual(len(port_f), 1, f"-p 8080 was overmasked ({form}): {findings}")
+
+    def test_a2_session_origin_user_end_actor_scoping_and_tied_ips(self):
+        # 1) Successful USER_END addr=? clears session 7 so later execve gets no session origin
+        login_alice = ('node=exec.example.net type=USER_LOGIN msg=audit(1772694090.000:71): pid=400 uid=0 auid=1001 '
+                       'ses=7 msg=\'op=login acct="alice" exe="/usr/sbin/sshd" addr=203.0.113.17 terminal=ssh res=success\'')
+        end_alice = ('node=exec.example.net type=USER_END msg=audit(1772694095.000:72): pid=400 uid=0 auid=1001 '
+                     'ses=7 msg=\'op=PAM:session_close acct="alice" exe="/usr/sbin/sshd" addr=? terminal=ssh res=success\'')
+        self.pull([ev(login_alice, dt=-10), ev(end_alice, dt=-5), *(ev(RECORDS[n], dt=0) for n in EXECUTION)])
+        exec_f = [f for f in self.mod.findings(self.ed) if f["rule"] == "linux.exec"]
+        self.assertEqual(len(exec_f), 1)
+        self.assertNotIn("203.0.113.17", exec_f[0]["addresses"])
+        self.assertNotIn("203.0.113.17", exec_f[0]["detail"])
+
+        # 2) bob (auid=1002) login on ses=7 MUST NOT be attributed to alice (auid=1001)
+        self.setUp()
+        login_bob = ('node=exec.example.net type=USER_LOGIN msg=audit(1772694090.000:73): pid=401 uid=0 auid=1002 '
+                     'ses=7 msg=\'op=login acct="bob" exe="/usr/sbin/sshd" addr=203.0.113.18 terminal=ssh res=success\'')
+        self.pull([ev(login_bob, dt=-10), *(ev(RECORDS[n], dt=0) for n in EXECUTION)])
+        exec_bob = [f for f in self.mod.findings(self.ed) if f["rule"] == "linux.exec"]
+        self.assertEqual(len(exec_bob), 1)
+        self.assertNotIn("203.0.113.18", exec_bob[0]["addresses"])
+        self.assertNotIn("203.0.113.18", exec_bob[0]["detail"])
+
+        # 3) Tied earlier different IPs at the same timestamp give NO origin (never pick arbitrarily)
+        self.setUp()
+        login_a = ('node=exec.example.net type=USER_LOGIN msg=audit(1772694090.000:74): pid=402 uid=0 auid=1001 '
+                   'ses=7 msg=\'op=login acct="alice" exe="/usr/sbin/sshd" addr=203.0.113.17 terminal=ssh res=success\'')
+        login_b = ('node=exec.example.net type=USER_LOGIN msg=audit(1772694090.000:75): pid=403 uid=0 auid=1001 '
+                   'ses=7 msg=\'op=login acct="alice" exe="/usr/sbin/sshd" addr=203.0.113.19 terminal=ssh res=success\'')
+        self.pull([ev(login_a, dt=-10), ev(login_b, dt=-10), *(ev(RECORDS[n], dt=0) for n in EXECUTION)])
+        exec_tie = [f for f in self.mod.findings(self.ed) if f["rule"] == "linux.exec"]
+        self.assertEqual(len(exec_tie), 1)
+        self.assertEqual(exec_tie[0]["addresses"], [])
+        self.assertNotIn("203.0.113.17", exec_tie[0]["detail"])
+        self.assertNotIn("203.0.113.19", exec_tie[0]["detail"])
+
+    def test_a3_unknown_exec_and_failed_persistence_distinguish_attempt_from_result(self):
+        # 1) execve without success= must not claim "ran"
+        sc_unk = RECORDS["syscall"].replace(" success=yes", "").replace(" exit=0", "")
+        self.pull([
+            ev(sc_unk, dt=0),
+            *(ev(RECORDS[n], dt=0) for n in EXECUTION[1:]),
+        ])
+        exec_f = [f for f in self.mod.findings(self.ed) if f["rule"] == "linux.exec"]
+        self.assertEqual(len(exec_f), 1)
+        self.assertNotIn(" ran ", f" {exec_f[0]['title']} ")
+        self.assertIn("attempted to run", exec_f[0]["title"].lower())
+        md_unk = self.report()
+        self.assertNotIn("ran as a process", md_unk)
+
+        # 2) Failed openat exit=-13 with PATH CREATE must not say "file created" or count as confirmed system change
+        self.setUp()
+        write_fail = RECORDS["write"].replace("success=yes exit=4", "success=no exit=-13") + " items=1"
+        write_eoe = "node=exec.example.net type=EOE msg=audit(1772694102.230:83):"
+        self.pull([ev(write_fail, dt=0), ev(RECORDS["cron-path"], dt=0), ev(write_eoe, dt=0)])
+        pers = [f for f in self.mod.findings(self.ed) if f["rule"] == "linux.persistence"]
+        self.assertEqual(len(pers), 1)
+        self.assertIn("failed", pers[0]["title"].lower())
+        self.assertNotIn("file created", pers[0]["detail"].lower())
+        md_fail = self.report()
+        self.assertNotIn("file created", md_fail.lower())
+        self.assertNotIn("System / directory changes", md_fail)
+
+    def test_a4_sudo_approval_never_counts_as_execution_in_legacy_graph_temporal_or_prose(self):
+        self.assertNotEqual(semantic.BY_ID["unix.sudo"].title, "Command run with sudo")
+        self.pull([ev(RECORDS["sudo"], dt=0, st="corp:auth")])
+        md = self.report()
+        self.assertNotIn("Command run with sudo", md)
+        self.assertNotIn("ran as a process", md)
+        self.assertNotIn("ran as processes", md)
+        # Temporal must not classify a bare unix.sudo step as process execution
+        sudo_step = {
+            "f": {"rule": "unix.sudo", "cat": "exec", "title": semantic.BY_ID["unix.sudo"].title,
+                  "t0": T0 + 60, "t1": T0 + 60, "sev": "low", "accounts": ["alice"], "hosts": ["exec.example.net"]},
+            "phase": "execution", "hits": {2}, "hosts": ["exec.example.net"],
+            "ents": {("account", "alice"): "alice", ("host", "exec.example.net"): "exec.example.net"},
+            "patterns": [{"where": "requested via sudo", "count": 1, "pattern": "/usr/bin/id", "items": [("/usr/bin/id", 1, T0 + 60)]}],
+        }
+        obs = temporal.observations_from_step(sudo_step)
+        self.assertFalse(any(o.get("outcome") == temporal.OUTCOME_EFFECT for o in obs), obs)
+        self.assertFalse(any(o.get("seen") == "ran" for o in obs), obs)
+
+    def test_a5_keep_each_command_and_session_no_top_n_and_distinct_ssh_ports(self):
+        # 1) Five different sudo commands in five TSID sessions: all 5 preserved (no top-3 truncation)
+        sudo_rows = [
+            ev(RECORDS["sudo"].replace("TSID=0A", f"TSID=S{i}").replace("/usr/bin/id", f"/usr/bin/cmd-{i}"),
+               dt=i, st="corp:auth")
+            for i in range(1, 6)
+        ]
+        self.pull(sudo_rows)
+        priv = [f for f in self.mod.findings(self.ed) if f["rule"] == "linux.privilege"]
+        self.assertEqual(len(priv), 5)
+        joined = "\n".join(f["detail"] for f in priv)
+        for i in range(1, 6):
+            self.assertIn(f"/usr/bin/cmd-{i}", joined)
+            self.assertIn(f"tsid S{i}", joined)
+
+        # 2) Five different cron commands: all 5 preserved
+        self.setUp()
+        cron_rows = [
+            ev(RECORDS["cron"].replace("--daily", f"--job-{i}"), dt=i, st="corp:cron")
+            for i in range(1, 6)
+        ]
+        self.pull(cron_rows)
+        cron_f = [f for f in self.mod.findings(self.ed) if f["rule"] == "linux.exec"]
+        self.assertEqual(len(cron_f), 5)
+        joined_cron = "\n".join(f["detail"] for f in cron_f)
+        for i in range(1, 6):
+            self.assertIn(f"--job-{i}", joined_cron)
+
+        # 3) Two SSH commands from ports 51008 and 51009 preserve both ports distinctly
+        self.setUp()
+        ssh1 = "<85>1 2026-03-05T07:02:01Z exec.example.net sshd 411 - - Starting session: command '/usr/bin/id' for alice from 203.0.113.17 port 51008"
+        ssh2 = "<85>1 2026-03-05T07:02:02Z exec.example.net sshd 412 - - Starting session: command '/usr/bin/id' for alice from 203.0.113.17 port 51009"
+        self.pull([ev(ssh1, dt=1, st="corp:auth"), ev(ssh2, dt=2, st="corp:auth")])
+        ssh_f = [f for f in self.mod.findings(self.ed) if f["rule"] == "linux.exec"]
+        self.assertEqual(len(ssh_f), 2)
+        details = "\n".join(f["detail"] for f in ssh_f)
+        self.assertIn("203.0.113.17:51008", details)
+        self.assertIn("203.0.113.17:51009", details)
+
+    def test_a6_release_completed_rows_no_raw_row_retention_before_commit(self):
+        # Feed 16, 48, 192 EOE-closed groups without calling commit(); pending & retained raw rows must stay 0
+        con = sqlite3.connect(":memory:")
+        con.execute("CREATE TABLE an_obs (analyzer TEXT, kind TEXT, run TEXT, t REAL, eid BLOB, ref BLOB, "
+                    "view TEXT, principal TEXT, session TEXT, request TEXT, object TEXT, cites INT, body TEXT)")
+        con.execute("CREATE TABLE an_cov (analyzer TEXT, run TEXT, family TEXT, event_type TEXT, view TEXT, n INT, "
+                    "PRIMARY KEY (analyzer, run, family, event_type, view))")
+        con.execute("CREATE TABLE an_key (id INT PRIMARY KEY, k BLOB)")
+        con.execute("INSERT INTO an_key VALUES (1, ?)", (b"k" * 32,))
+        try:
+            for count in (16, 48, 192):
+                self.mod.begin(con, f"r{count}")
+                for i in range(count):
+                    serial = 1000 + i
+                    sc = RECORDS["syscall"].replace(":81)", f":{serial})").replace("items=1", "items=0")
+                    eoe = f"node=exec.example.net type=EOE msg=audit(1772694100.012:{serial}):"
+                    for j, (at, raw_line) in enumerate((("SYSCALL", sc), ("EOE", eoe))):
+                        r = {
+                            "eid": f"e{i}_{j}".encode(), "ref": f"r{i}_{j}".encode(),
+                            "t": float(T0 + i), "idx": "main", "st": "corp:audit",
+                            "host": "exec.example.net", "view": "raw",
+                            "raw": raw_line, "decoded": raw_line,
+                            "fields": {"audit_type": at, "host": "exec.example.net"},
+                        }
+                        self.mod.observe(con, f"r{count}", r)
+                self.assertEqual(len(self.mod._asm._pending), 0)
+                self.assertEqual(len(getattr(self.mod, "_ev_meta", {})), 0)
+                self.assertEqual(len(getattr(self.mod, "_pending_meta", {})), 0)
+                self.assertEqual(len(getattr(self.mod, "_pending_refs", {})), 0)
+                self.mod.close(con, f"r{count}")
+        finally:
+            con.close()
+
+    def test_a7_wrong_program_and_bare_logger_rejected_in_pipeline(self):
+        bad_ssh = "sudo: Accepted password for alice from 192.0.2.1 port 50000 ssh2"
+        bad_logger = "logger: COMMAND=example"
+        self.pull([ev(bad_ssh, dt=0, st="corp:auth"), ev(bad_logger, dt=1, st="corp:auth")])
+        self.assertEqual(self.mod.findings(self.ed), [])
+        self.assertEqual(list(self.mod.observations(self.ed)), [])
+
+    def test_a8_conflicting_execve_records_not_resurrected(self):
+        argv1 = RECORDS["argv"]
+        argv2 = RECORDS["argv"].replace('a0="example-reader"', 'a0="other-bin"')
+        # Without PROCTITLE: conflicting EXECVE records must leave command None (never resurrect argv1)
+        self.pull([
+            ev(RECORDS["syscall"].replace("items=1", "items=0"), dt=0),
+            ev(argv1, dt=0),
+            ev(argv2, dt=0),
+            ev(RECORDS["eoe"], dt=0),
+        ])
+        exec_f = [f for f in self.mod.findings(self.ed) if f["rule"] == "linux.exec"]
+        self.assertEqual(len(exec_f), 1)
+        self.assertNotIn("command:", exec_f[0]["detail"])
+        self.assertNotIn("example-reader --password", exec_f[0]["detail"])
+        self.assertIn("incomplete", exec_f[0]["detail"])
+
+        # With unambiguous PROCTITLE: falls back to PROCTITLE, never argv1/argv2
+        self.setUp()
+        self.pull([
+            ev(RECORDS["syscall"].replace("items=1", "items=0"), dt=0),
+            ev(argv1, dt=0),
+            ev(argv2, dt=0),
+            ev(RECORDS["title"], dt=0),
+            ev(RECORDS["eoe"], dt=0),
+        ])
+        exec_fb = [f for f in self.mod.findings(self.ed) if f["rule"] == "linux.exec"]
+        self.assertEqual(len(exec_fb), 1)
+        self.assertIn("command: example-reader --quiet", exec_fb[0]["detail"])
+        self.assertNotIn("--password", exec_fb[0]["detail"])
+
+    def test_a9_plain_url_base64_same_audit_group_keeps_all_15_proof_refs(self):
+        rows = [
+            ev(RECORDS[n], dt=i, form=form)
+            for form in FORMS
+            for i, n in enumerate(EXECUTION)
+        ]
+        self.pull(rows)
+        exec_f = [f for f in self.mod.findings(self.ed) if f["rule"] == "linux.exec"]
+        self.assertEqual(len(exec_f), 1)
+        recs = exec_f[0]["proof"][0]["records"]
+        self.assertEqual(len(recs), 15)
+        self.assertEqual(len({(r["eid"], r["ref"]) for r in recs}), 15)
+        self.assertEqual(self.q("SELECT COUNT(*) FROM an_evidence WHERE eid IN (SELECT eid FROM an_obs WHERE analyzer='linux')")[0][0], 0)
+
+    def test_a10_reversed_key_order_coalesced_audit_json(self):
+        obj = json.loads(RECORDS["coalesced"])
+        reversed_raw = json.dumps(dict(reversed(list(obj.items()))), separators=(",", ":"))
+        self.assertFalse(reversed_raw.startswith('{"ID"'))
+        rows = [ev(reversed_raw, dt=i, form=form) for i, form in enumerate(FORMS)]
+        self.pull(rows)
+        exec_f = [f for f in self.mod.findings(self.ed) if f["rule"] == "linux.exec"]
+        self.assertEqual(len(exec_f), 1)
+        self.assertEqual(exec_f[0]["accounts"], ["alice"])
+        self.assertIn("/home/alice", exec_f[0]["detail"])
+        md = self.report()
+        self.assertIn("complete (eligible 3, scanned 3", self.cov_line(md))
 
 
 if __name__ == "__main__":

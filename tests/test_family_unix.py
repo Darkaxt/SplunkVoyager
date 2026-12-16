@@ -113,8 +113,10 @@ class UnixTest(unittest.TestCase):
         self.assertIn(("account", "jdoe", "logged-on-to", "host", "node.example.org"), login)
         self.assertIn(("ip", "192.0.2.10", "logged-on-as", "account", "jdoe"), login)
         self.assertEqual(UNIX.facts(read(rows[1]["_raw"])), [])
-        self.assertIn(("account", "jdoe", "ran-command-on", "host", "node.example.org"),
+        self.assertIn(("account", "jdoe", "requested-sudo-on", "host", "node.example.org"),
                       UNIX.facts(read(rows[4]["_raw"])))
+        self.assertNotIn(("account", "jdoe", "ran-command-on", "host", "node.example.org"),
+                         UNIX.facts(read(rows[4]["_raw"])))
 
     def test_sudo_columns_and_error_lines(self):
         self.assertEqual(UNIX.version, 5)
@@ -168,3 +170,26 @@ class UnixTest(unittest.TestCase):
                         "session opened for user root(uid=0) by (uid=1001)")
         self.assertEqual(uid_only.get("user"), "root")
         self.assertIsNone(uid_only.get("actor"))
+
+    def test_a7_wrong_program_and_bare_logger_rejected(self):
+        # sudo program carrying sshd text must not yield an accepted logon
+        wrong_ssh = read("sudo: Accepted password for alice from 192.0.2.1 port 50000 ssh2")
+        self.assertNotEqual(wrong_ssh.get("action"), "accepted")
+        self.assertIsNone(wrong_ssh.get("src_ip"))
+        # Bare logger: COMMAND=example has no sudo columns and no sudo program -> not sudo/unix
+        bare_logger = read("logger: COMMAND=example")
+        self.assertFalse(UNIX.recognised(bare_logger), bare_logger)
+        # Explicit non-sudo syslog program with sudo-shaped body must not be read as sudo
+        syslog_logger = read("<85>1 2026-03-05T07:02:02Z exec.example.net logger 412 - - "
+                             "alice : TTY=pts/2 ; USER=root ; COMMAND=/usr/bin/id")
+        self.assertFalse(UNIX.recognised(syslog_logger), syslog_logger)
+
+    def test_a10_reversed_key_order_audit_json(self):
+        raw = ('{"CWD":{"cwd":"/home/alice"},"EXECVE":{"ARGV":["example-reader","--quiet"]},'
+               '"SYSCALL":{"pid":511,"uid":1001,"AUID":"alice","exe":"/usr/bin/example-reader","success":"yes"},'
+               '"ID":"1772694100.012:81"}')
+        got = read(raw)
+        self.assertTrue(UNIX.recognised(got), got)
+        self.assertEqual(got.get("audit_type"), "SYSCALL")
+        self.assertEqual(got.get("user"), "alice")
+        self.assertEqual(got.get("command"), "example-reader --quiet")

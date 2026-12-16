@@ -165,7 +165,7 @@ def _address(pairs):
     return str(ip_address(address)), int.from_bytes(packed[2:4], "big")
 
 
-def coalesce(group, *, mask_command=None):
+def coalesce(group, *, mask_command=None, mask_argv=None):
     """Project one audit group. Command is omitted unless a caller provides its display masker."""
     parts = {}
     paths = {}
@@ -202,10 +202,13 @@ def coalesce(group, *, mask_command=None):
     if action and action.isascii() and action.isdecimal():
         action = _SYSCALLS.get(_value(syscall, "arch"), {}).get(_number(action))
     command = None
-    if syscall and mask_command is not None:
+    if syscall and (mask_argv is not None or mask_command is not None):
         args = _argv(parts.get("EXECVE") or {}, parts.get("PROCTITLE") or {})
         if args:
-            command = mask_command(" ".join(arg.replace("\0", " ") for arg in args))
+            if mask_argv is not None:
+                command = mask_argv(args)
+            else:
+                command = mask_command(" ".join(arg.replace("\0", " ") for arg in args))
     return {
         "key": group.key, "reason": group.reason, "truncated": group.truncated, "incomplete": incomplete,
         "actor": {"login_user": _value(syscall, "AUID"), "auid": _id(syscall, "auid"),

@@ -21,7 +21,24 @@ def _seen(where):
     return "sent" if where.startswith(("in ", "outside the URL")) else "log"
 
 
-_NON_COMMAND_RULES = frozenset({"win.group", "win.account", "win.service", "win.task", "secrets.grant", "linux.persistence"})
+_NON_COMMAND_RULES = frozenset({
+    "win.group", "win.account", "win.service", "win.task", "secrets.grant",
+    "linux.persistence", "linux.privilege", "unix.sudo",
+})
+
+
+def _is_unconfirmed_attempt(step):
+    """True when a finding explicitly reports a failed or unconfirmed attempt rather than a completed effect."""
+    f = (step or {}).get("f") or {}
+    rule = f.get("rule") or ""
+    title = (f.get("title") or "").lower()
+    if rule == "linux.exec":
+        return "failed to run" in title or "attempted to run" in title
+    if rule == "linux.persistence":
+        return "failed to modify" in title or "attempted to modify" in title
+    if rule == "linux.privilege":
+        return "failed sudo" in title or "authentication failed" in title
+    return False
 
 
 _RAW_EVENT_HDR_RE = re.compile(r"\bEventID\s*=\s*.*\b(?:Channel|SystemTime|EventRecordID)\s*=", re.I)
@@ -36,6 +53,8 @@ def is_command_step(step):
     Security / directory audit events (group add, account change, service install, task create)."""
     if step.get("phase") not in ("execution", "persistence", "created", "account", "service", "autostart", "task",
                                  "cron", "systemd", "ssh_keys", "profile", "linux_persist"):
+        return False
+    if _is_unconfirmed_attempt(step):
         return False
     rule = (step.get("f") or {}).get("rule") or ""
     if rule in _NON_COMMAND_RULES:
@@ -256,7 +275,7 @@ def summary(res, model):
     sys_changes = [x for x in found
                    if x["phase"] in ("execution", "persistence", "created", "account", "service", "autostart", "task",
                                      "cron", "systemd", "ssh_keys", "profile", "linux_persist")
-                   and not is_command_step(x)]
+                   and not is_command_step(x) and not _is_unconfirmed_attempt(x)]
     # Only steps that actually disclosed credential material (not Kerberos/AD credential-access alerts)
     creds = [x for x in found if is_cred_disclosure_step(x)]
     if "creds" in model and not any(r.get("verdict") == "in clear" for r in (model.get("creds") or [])):

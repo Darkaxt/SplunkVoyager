@@ -98,7 +98,7 @@ _REVOCATION_ACTION_RE = re.compile(
 )
 
 _HOST_PROCESS_RULES = frozenset({
-    "unix.sudo", "unix.revshell", "unix.tmpexec",
+    "unix.revshell", "unix.tmpexec",
     "ps.encoded", "ps.cradle", "ps.evasion", "ps.lateral", "ps.persistence",
     "win.webshell", "win.task", "win.service", "win.account", "win.group",
 })
