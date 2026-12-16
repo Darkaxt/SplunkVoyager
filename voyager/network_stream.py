@@ -956,7 +956,7 @@ def convert_export(run_dir, stop=None, log=None, after_window=None, *, recover_o
     try:
         fp, parts = _source(nd, man)
     except (ValueError, OSError) as e:
-        return fail(str(e), drop_stage=j is None)
+        return fail(str(e), drop_stage=False)      # the stage may be the only copy of a window now missing
 
     if j is None:
         src = {"source": fp}

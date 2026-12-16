@@ -117,6 +117,18 @@ class AutoGuardTests(unittest.TestCase):
         fp = network_stream._source(nd, network_stream.export_manifest(nd))[0]
         self.assertEqual(json.loads((st / "source.json").read_text(encoding="utf-8")), {"source": fp})
 
+    def test_a_broken_export_never_costs_the_stage(self):
+        """Audit of 6786357: the stage may be the only copy left of a window whose part file went missing."""
+        nd = _export_run(self.inv)
+        st = nd / network_stream.CONVERT_DIR
+        self.assertTrue(network_stream.convert_export(nd, after_window=lambda: False)["aborted"])
+        kept = {q.relative_to(st).as_posix() for q in st.rglob("*")}
+        (nd / "export" / "part-0001.jsonl").rename(self.inv / "moved.jsonl")
+        res = network_stream.convert_export(nd)
+        self.assertTrue(res["failed"], res)
+        self.assertIn("missing", res["reason"])
+        self.assertEqual({q.relative_to(st).as_posix() for q in st.rglob("*")}, kept)
+
     def test_a_stage_with_unknown_entries_or_an_old_tree_is_never_reused(self):
         nd = _export_run(self.inv)
         st = _stage(nd)                                       # read from the export as it is now
