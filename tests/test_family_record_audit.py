@@ -67,6 +67,17 @@ def test_snapshots_and_nested_audit_fragments_stay_unclassified(encode):
 
 
 @pytest.mark.parametrize('encode', [str, _base64, _percent], ids=['plain', 'base64', 'percent'])
+def test_flat_dotted_level_is_not_a_nested_json_level(encode):
+    kv = encode('worker.level=notice msg="queue reopened"')
+    nested = encode(json.dumps({'worker': {'level': 'notice'}, 'msg': 'queue reopened'}))
+    for _ in range(2):  # The same flattened key layout must not share an incompatible plan.
+        assert read({'_raw': nested}, 'app') == (None, None)
+        assert _selection(kv) == (1, 'app', False)
+        _, got = read({'_raw': kv}, 'app')
+        assert got == {'level': 'NOTICE', 'message': 'queue reopened'}
+
+
+@pytest.mark.parametrize('encode', [str, _base64, _percent], ids=['plain', 'base64', 'percent'])
 def test_ticket_reporter_does_not_make_numeric_severity_a_log_level(encode):
     raw = encode(_SNAPSHOT + ',caller_id="corp-dispatcher"')
     assert _selection(raw)[0] == 0

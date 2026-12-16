@@ -56,6 +56,7 @@ class Family:
     text_labels: frozenset = frozenset()  # the labels text_fields may give (code constants)
     signature: tuple = ()                # V11: regular expressions (PCRE and Python) selecting the events read
     envelope_fields: dict = {"time": "time"}   # V1: canonical -> syslog header part, filled when the payload has none
+    explicit_json_paths = False                 # opt out of inferring flattened JSON field names
 
     def __init__(self):
         self.text_labels = frozenset(self.text_labels | {"envelope"})
@@ -89,7 +90,7 @@ class Family:
         memo[key] = canon
         return canon
 
-    def _plan(self, pairs):
+    def _plan(self, pairs, fmt):
         """V9: ((position, canonical, key) of the mapped keys, unmapped keys) of an event's key layout. Events of one
         source repeat the same layout, so each family maps it once."""
         global _keys
@@ -99,11 +100,13 @@ class Family:
         else:
             keys = tuple([k for k, _ in pairs])
             _keys = (pairs, keys)
-        plan = self._plans.get(keys)
+        explicit = self.explicit_json_paths and fmt == "json"
+        plan_key = (keys, explicit)
+        plan = self._plans.get(plan_key)
         if plan is None:
             mapped, unmapped = [], []
             for i, k in enumerate(keys):
-                canon = self.map_key(k)
+                canon = None if explicit and ("." in k or "[" in k) and not self.alias(k) else self.map_key(k)
                 if canon is None:
                     unmapped.append(k)
                 else:
@@ -111,7 +114,7 @@ class Family:
             plan = (tuple(mapped), tuple(dict.fromkeys(unmapped)))     # each unmapped key once
             if len(self._plans) >= MAX_MEMO:             # bounded, as the key memo
                 self._plans.clear()
-            self._plans[keys] = plan
+            self._plans[plan_key] = plan
         return plan
 
     def extra_pairs(self, raw: str, fmt: str):
@@ -130,7 +133,7 @@ class Family:
         if extra := self.extra_pairs(raw, fmt):
             pairs = (*pairs, *extra)
         f, src = {}, {}
-        mapped, unmapped = self._plan(pairs)
+        mapped, unmapped = self._plan(pairs, fmt)
         for i, canon, k in mapped:
             if canon not in f:
                 v = clean(pairs[i][1])

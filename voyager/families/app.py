@@ -8,6 +8,7 @@ from ipaddress import ip_address
 
 from voyager.families.base import SKIP, Family, clean, decoded_records, unwrap
 from voyager.families.envelope import envelope
+from voyager.sources.shape import detect_format, fields as shape_fields
 
 _LEVEL = "TRACE|DEBUG|INFO|INFORMATION|NOTICE|WARN|WARNING|ERROR|SEVERE|FATAL|CRITICAL|VERBOSE"
 _SHORT = {"VRB": "VERBOSE", "DBG": "DEBUG", "INF": "INFO", "WRN": "WARNING", "ERR": "ERROR", "FTL": "FATAL",
@@ -99,6 +100,7 @@ _RECORD_HOST = re.compile(r"\(HOST=([^)\s]{1,255})\)", re.I)
 # The same audit records as key="value" columns (an audit trail exported by a forwarder).
 _TRAIL_PAIR = re.compile(r'\b([A-Z][A-Z_]{1,40})="([^"]*)"')
 _ERROR = re.compile(r"(?<![\w.])([\w.]{0,160}(?:Exception|Error))(?=[:\s(]|$)")
+_KV_START = re.compile(r"^\w[\w.-]*=")
 # A timestamped forwarder supplies a host and program/category; a bare word followed by ':' is not a header.
 _COLON_LEVEL = re.compile(rf"^(?:(?P<category>{_COMPONENT}(?:[ \t]+{_COMPONENT})?):[ \t]+)?"
                           rf"(?P<level>(?i:{_LEVEL})):[ \t]+(?P<message>\S.*)$")
@@ -274,7 +276,8 @@ class App(Family):
         '(?i)\\w*(?:event|operation|action|category)(?:_?type|_?name)?\\"\\s*:\\s*\\"[A-Za-z][\\w.-]*\\".*\\"\\w*(?:client|remote|source|src)\\w*\\"\\s*:\\s*\\"[0-9a-f:]',
         '(?i)\\"\\w*(?:client|remote|source|src)\\w*\\"\\s*:\\s*\\"[0-9a-f:].*\\w*(?:event|operation|action|category)(?:_?type|_?name)?\\"\\s*:\\s*\\"[A-Za-z]',
     )
-    version = 18                # explicit nested log fields and scoped numeric severity
+    version = 19                # flat key/value records retain qualified keys
+    explicit_json_paths = True
     fields = ("time", "level", "thread", "component", "message", "user", "client_ip", "url", "session", "error",
               "action", "object")
     identity_fields = ("user", "client_ip")
@@ -300,12 +303,6 @@ class App(Family):
         "object": ("content.fields.proc.cmdline", "content.fields.fd.name", "content.fields.ka.target.name"),
     }
     text_labels = frozenset({"log header", "message context", "exception class", "trace row", "audit record"})
-
-    def map_key(self, key):
-        # JSON objects are flattened into dotted keys. Only named schema paths are log fields.
-        if ("." in key or "[" in key) and not self.alias(key):
-            return None
-        return super().map_key(key)
 
     def text_fields(self, raw, fmt):
         if fmt == "json":
@@ -361,7 +358,7 @@ class App(Family):
                 return _SYSLOG_SEVERITY[val]
         return ""
 
-    def parse(self, raw, fmt, pairs):
+    def parse(self, raw, fmt, pairs, *, decode=True):
         payload, pfmt, ppairs, envelope_head = unwrap(raw, fmt, pairs)
         if pfmt == "json" and (audit := _json_record_change(payload)):
             return audit, dict.fromkeys(audit, "text: audit record"), ()
@@ -391,13 +388,17 @@ class App(Family):
                     if not f.get(canon) and d.get(key):
                         f[canon], src[canon] = str(d[key]), key
         header = _forwarded_header(raw)
-        if header is None:
+        if header is None and decode:
             for decoded in decoded_records(raw):
                 if audit := _json_record_change(decoded):
                     return audit, dict.fromkeys(audit, "text: audit record"), ()
                 if (header := _forwarded_header(decoded)) is not None:
                     raw = decoded
                     break
+                if _KV_START.match(decoded.lstrip()) and detect_format(decoded) == "kv":
+                    parsed = self.parse(decoded, "kv", shape_fields(decoded, "kv"), decode=False)
+                    if self.recognised(parsed[0]):
+                        return parsed
         if header is not None:
             # The payload is a message, not a second set of header columns.
             f, src, unmapped = header, dict.fromkeys(header, "text: log header"), ()
@@ -409,7 +410,7 @@ class App(Family):
         if not level or ("." in lsrc and not lsrc.startswith("text: ")):
             if ppairs:
                 best = None
-                for i, canon, k in self._plan(ppairs)[0]:
+                for i, canon, k in self._plan(ppairs, pfmt)[0]:
                     if canon != "level":
                         continue
                     v = clean(ppairs[i][1])
