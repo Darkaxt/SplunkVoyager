@@ -3002,6 +3002,22 @@ PDF_JS = """(function(){
 })();"""
 
 
+def _sec_claims(snap, scrub):
+    """E(h): every claim and what bears on it, the rows the workbook's Claims sheet holds (claims.xref)."""
+    from voyager.analyzers.incident import claims as cl
+    rows = list(cl.xref(snap.get("claims"), snap.get("witnesses"), snap.get("gaps")))
+    if not rows:
+        return "", 0
+    cols = ["claim", "status", "claim text", "relation", "ref", "source", "time (UTC)", "proof or state", "why"]
+    at = [cl.XREF_COLS.index(c) for c in cols]
+    out = ['<section class="pdf-sec pdf-break" id="sec-claims"><h2>Claims and their evidence</h2>',
+           '<table class="pdf-tbl"><thead><tr>' + "".join(f"<th>{_e(c)}</th>" for c in cols) + "</tr></thead><tbody>"]
+    for r in rows:
+        out.append("<tr>" + "".join(f"<td>{_e(scrub(str(r[i])))}</td>" for i in at) + "</tr>")
+    out.append("</tbody></table></section>")
+    return "".join(out), len({r[0] for r in rows})
+
+
 def render_pdf_report(title, snap, creds=None, marked=None, slug="", report_version=None, positions=None, options=None):
     """Build the complete Workspace-powered printable PDF report HTML with Cover, Index,
     per-section page breaks, hyperlinked uncollapsed E## references, and full command/raw detail."""
@@ -3041,6 +3057,7 @@ def render_pdf_report(title, snap, creds=None, marked=None, slug="", report_vers
     sec_ps, n_ps = _sec_windows_powershell(snap, scrub)
     sec_kerb, n_kerb = _sec_kerberos_auth(snap, scrub)
     sec_scope, n_inds = _sec_indicators_and_scope(snap)
+    sec_claims, n_claims = _sec_claims(snap, scrub)
 
     # the owner (2026-12-15): a section with nothing relevant in it is pointless; the checks say what was looked at
     counts = {"episodes": n_sig, "spikes": _n_changes(snap, marked_set), "creds": len(list(creds or [])),
@@ -3105,6 +3122,10 @@ def render_pdf_report(title, snap, creds=None, marked=None, slug="", report_vers
         toc.append((str(len(toc) + 1), "sec-kerberos", "Kerberos & Windows Authentication Analysis",
                     "TGT/TGS ticket profile, RC4/AES encryption, SPNs accessed, 4648 explicit credential destinations, decoded 4771 failures, and protocol/logon-type breakdown.",
                     f"{n_kerb} item(s)"))
+    if sec_claims:
+        toc.append((str(len(toc) + 1), "sec-claims", "Claims and their evidence",
+                    "Each claim with the observations that support or oppose it and what would settle it.",
+                    f"{n_claims} claim(s)"))
     if sec_scope:
         toc.append((str(len(toc) + 1), "sec-scope", "Signal Indicators & Investigation Scope",
                     "Extracted signal indicators, log sources read/unpulled, and detection criteria.",
@@ -3127,6 +3148,7 @@ def render_pdf_report(title, snap, creds=None, marked=None, slug="", report_vers
         sec_http,
         sec_ps,
         sec_kerb,
+        sec_claims,
         sec_scope,
     ]
 

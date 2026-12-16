@@ -2217,28 +2217,34 @@ class Incident(Analyzer):
         _write(out / "incident_report.html", page)
         plog.emit(f"Stage 5/7 done in {plog.elapsed(t_ren)} (HTML {len(page):,} bytes)")
 
-        t_wb = time.perf_counter()
-        plog.emit("Stage 6/7: writing Excel workbook (incident_events.xlsx)...",
-                  stage="Incident report: writing workbook")
-        write_workbook(out / "incident_events.xlsx", res, wins, ed, cmask, log=plog)
-        plog.emit(f"Stage 6/7 done in {plog.elapsed(t_wb)}")
-
         t_ws = time.perf_counter()
-        plog.emit("Stage 7/7: running workspace deep analyzers & saving workspace...",
+        plog.emit("Stage 6/7: running workspace deep analyzers & saving workspace...",
                   stage="Incident report: workspace analyzers")
         from voyager.analyzers.incident import coverage, workspace
-        workspace.save(ed, res, model, body_of(page), title=title, log=plog)   # spec R8: the workspace's one store, its live report
+        # spec R8: the workspace's one store, its live report; E(h): one generation, committed at once
+        gen, saved = workspace.save(ed, res, model, body_of(page), title=title, log=plog)
         te_cov = (res.get("coverage") or {}).get("temporal_evidence") or {}
         if te_cov.get("status") in coverage.INCOMPLETE_STATES or res.get("post_reset_alerts") or res.get("behaviour"):
             _write(out / "incident_report.md", _outside(markdown(title, res, model), "\n## Credentials found", "\n## ",
                                                         cmask))
             page = _outside(render_html(title, res, model), "<h2>Credentials found</h2>", "<h2", cmask)
             _write(out / "incident_report.html", page)
-            if workspace.update_report_html(ed, body_of(page), res=res, log=plog) is not None:
+            if workspace.update_report_html(ed, body_of(page), res=res, log=plog, generation=gen) is not None:
                 _write(out / "incident_report.md", _outside(markdown(title, res, model), "\n## Credentials found", "\n## ",
                                                             cmask))
                 page = _outside(render_html(title, res, model), "<h2>Credentials found</h2>", "<h2", cmask)
                 _write(out / "incident_report.html", page)
+        t_wb = time.perf_counter()
+        plog.emit("Stage 7/7: writing Excel workbook (incident_events.xlsx)...",
+                  stage="Incident report: writing workbook")
+        # E(h): written beside, moved into place whole, then marked as this generation's (an export of another
+        # generation's workbook is refused, never served as this one's)
+        tmp = out / "incident_events.xlsx.tmp"
+        write_workbook(tmp, res, wins, ed, cmask, log=plog, snap=saved)
+        os.replace(tmp, out / "incident_events.xlsx")
+        if out.resolve() == Path(ed).resolve():
+            workspace.mark_workbook(ed, gen)
+        plog.emit(f"Stage 7/7 done in {plog.elapsed(t_wb)}")
         write_facts(out, res, lg_facts)
         ep = model["episodes"]
         plog.emit(f"Incident report complete in {plog.elapsed()} "
@@ -2440,10 +2446,11 @@ def _entity_rows(ed, cmask):
 ENTITY_COLS = ["type", "value", "events", "first_utc", "last_utc", "sources"]
 
 
-def write_workbook(path, res, wins, ed, cmask=None, log=None):
+def write_workbook(path, res, wins, ed, cmask=None, log=None, snap=None):
     """J2: one workbook: every finding, every matched event, every value of every anomalous window, every
     authentication event (streamed from the auth analyzer's store of the entities folder ed); O2: every entity the
-    entity mapper pulled (spec R13) and every network run's findings."""
+    entity mapper pulled (spec R13) and every network run's findings; E(h): with the saved snapshot `snap`, every
+    claim and the evidence that bears on it (the same W#/G# ids as the report)."""
     from voyager.analyzers.auth import store
     from voyager.analyzers.anomalies import report as an_report
     from voyager.analyzers.auth import report as auth_report
@@ -2463,6 +2470,9 @@ def write_workbook(path, res, wins, ed, cmask=None, log=None):
         ("Entities", ENTITY_COLS, _entity_rows(ed, cmask or (lambda s: s))),
         ("Network findings", network.FINDING_COLS, network.finding_rows(ed.parent)),
     ]
+    if snap and snap.get("claims"):
+        from voyager.analyzers.incident import claims as cl
+        sheets.append(("Claims", cl.XREF_COLS, cl.xref(snap["claims"], snap.get("witnesses"), snap.get("gaps"))))
     write_xlsx(path, [(name, cols, plog.wrap_rows(name, gen)) for name, cols, gen in sheets])
 
 

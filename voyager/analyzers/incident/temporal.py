@@ -3671,93 +3671,103 @@ def extract_production_evidence(
 def persist_evidence(db_path: str | Path, result: dict) -> dict:
     """Write path ONLY: create ev_* tables if absent and persist observations, occurrences, aliases,
     links, and hypotheses transactionally into `mapper.db`. Never call on read/render paths."""
-    dbp = Path(db_path)
-    con = sqlite3.connect(str(dbp), timeout=30.0)
+    con = sqlite3.connect(str(Path(db_path)), timeout=30.0)
     try:
-        con.executescript(EV_SCHEMA)
-        occ_cols = {r[1] for r in con.execute("PRAGMA table_info(ev_obs_occ)")}
-        if "proof_ref" not in occ_cols:
-            con.execute("ALTER TABLE ev_obs_occ ADD COLUMN proof_ref TEXT NOT NULL DEFAULT ''")
-        obs_list = result.get("observations") or []
-        alias_list = result.get("aliases") or []
-        link_list = result.get("links") or []
-        hyps = list(((result.get("inference") or {}).get("hypotheses") or {}).values())
-        occ_count = 0
+        evidence_schema(con)
         with con:
-            for tbl in EV_TABLES:
-                con.execute(f"DELETE FROM {tbl}")
-            obs_rows = []
-            occ_rows = []
-            for o in obs_list:
-                oid = str(o.get("obs_id") or "")
-                if not oid:
-                    continue
-                src = str(o.get("source") or "")
-                sess = str(o.get("session_id") or "")
-                meta = {k: v for k, v in o.items() if k not in (
-                    "obs_id", "kind", "subject_typ", "subject_val", "target_typ", "target_val",
-                    "source", "time_kind", "t0", "t1", "clock_skew_s", "session_id", "outcome",
-                    "summary", "occurrences", "step",
-                )}
-                obs_rows.append((
-                    oid, str(o.get("kind") or "observation"),
-                    str(o.get("subject_typ") or ""), str(o.get("subject_val") or ""),
-                    str(o.get("target_typ") or ""), str(o.get("target_val") or ""),
-                    src, str(o.get("time_kind") or "point"),
-                    o.get("t0"), o.get("t1"), float(o.get("clock_skew_s") or 0.0),
-                    sess, str(o.get("outcome") or OUTCOME_INFO),
-                    str(o.get("summary") or ""), json.dumps(meta) if meta else "",
-                ))
-                for ot0, ot1, ocnt, opref in _obs_occurrences_with_proof(o):
-                    occ_rows.append((oid, float(ot0), float(ot1), int(ocnt), src, sess, str(opref or "")))
-            con.executemany(
-                "INSERT OR REPLACE INTO ev_obs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                obs_rows,
-            )
-            con.executemany(
-                "INSERT OR REPLACE INTO ev_obs_occ VALUES (?, ?, ?, ?, ?, ?, ?)",
-                occ_rows,
-            )
-            occ_count = len(occ_rows)
-            con.executemany(
-                "INSERT OR REPLACE INTO ev_alias VALUES (?, ?, ?, ?, ?)",
-                [(str(a[0]), str(a[1]), str(a[2]), str(a[3]), str(a[4]) if len(a) > 4 else "")
-                 for a in alias_list if len(a) >= 4],
-            )
-            link_rows = []
-            for idx, lk in enumerate(link_list):
-                lid = str(lk.get("link_id") or _stable_obs_id(
-                    "EL", lk.get("from_obs"), lk.get("to_obs"), lk.get("edge_kind"), lk.get("shared_entity"), idx,
-                ))
-                meta = {k: v for k, v in lk.items() if k not in (
-                    "link_id", "from_obs", "to_obs", "edge_kind", "reason", "shared_entity", "t0", "t1",
-                )}
-                link_rows.append((
-                    lid, str(lk.get("from_obs") or ""), str(lk.get("to_obs") or ""),
-                    str(lk.get("edge_kind") or "context"), str(lk.get("reason") or ""),
-                    str(lk.get("shared_entity") or ""), lk.get("t0"), lk.get("t1"),
-                    json.dumps(meta) if meta else "",
-                ))
-            con.executemany(
-                "INSERT OR REPLACE INTO ev_link VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                link_rows,
-            )
-            hyp_rows = []
-            for h in hyps:
-                hyp_rows.append((
-                    str(h.get("hyp_id") or ""), str(h.get("anchor_id") or ""), str(h.get("target_id") or ""),
-                    str(h.get("status") or "unlinked"), str(h.get("status_text") or STATUS_TEXT["unlinked"]),
-                    int(h.get("hop_count") or 0), json.dumps(h.get("hops") or []),
-                    str(h.get("blocked_reason") or ""), 1 if h.get("incomplete") else 0,
-                ))
-            con.executemany(
-                "INSERT OR REPLACE INTO ev_hypothesis VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                hyp_rows,
-            )
-        return {"ev_obs": len(obs_rows), "ev_obs_occ": occ_count, "ev_alias": len(alias_list),
-                "ev_link": len(link_rows), "ev_hypothesis": len(hyp_rows)}
+            return write_evidence(con, result)
     finally:
         con.close()
+
+
+def evidence_schema(con):
+    """The ev_* tables, created if absent (outside any transaction: a script commits)."""
+    con.executescript(EV_SCHEMA)
+    occ_cols = {r[1] for r in con.execute("PRAGMA table_info(ev_obs_occ)")}
+    if "proof_ref" not in occ_cols:
+        con.execute("ALTER TABLE ev_obs_occ ADD COLUMN proof_ref TEXT NOT NULL DEFAULT ''")
+        con.commit()
+
+
+def write_evidence(con, result: dict) -> dict:
+    """Replace the ev_* rows with `result`'s, in the caller's transaction (its commit or rollback decides)."""
+    obs_list = result.get("observations") or []
+    alias_list = result.get("aliases") or []
+    link_list = result.get("links") or []
+    hyps = list(((result.get("inference") or {}).get("hypotheses") or {}).values())
+    occ_count = 0
+    for tbl in EV_TABLES:
+        con.execute(f"DELETE FROM {tbl}")
+    obs_rows = []
+    occ_rows = []
+    for o in obs_list:
+        oid = str(o.get("obs_id") or "")
+        if not oid:
+            continue
+        src = str(o.get("source") or "")
+        sess = str(o.get("session_id") or "")
+        meta = {k: v for k, v in o.items() if k not in (
+            "obs_id", "kind", "subject_typ", "subject_val", "target_typ", "target_val",
+            "source", "time_kind", "t0", "t1", "clock_skew_s", "session_id", "outcome",
+            "summary", "occurrences", "step",
+        )}
+        obs_rows.append((
+            oid, str(o.get("kind") or "observation"),
+            str(o.get("subject_typ") or ""), str(o.get("subject_val") or ""),
+            str(o.get("target_typ") or ""), str(o.get("target_val") or ""),
+            src, str(o.get("time_kind") or "point"),
+            o.get("t0"), o.get("t1"), float(o.get("clock_skew_s") or 0.0),
+            sess, str(o.get("outcome") or OUTCOME_INFO),
+            str(o.get("summary") or ""), json.dumps(meta) if meta else "",
+        ))
+        for ot0, ot1, ocnt, opref in _obs_occurrences_with_proof(o):
+            occ_rows.append((oid, float(ot0), float(ot1), int(ocnt), src, sess, str(opref or "")))
+    con.executemany(
+        "INSERT OR REPLACE INTO ev_obs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        obs_rows,
+    )
+    con.executemany(
+        "INSERT OR REPLACE INTO ev_obs_occ VALUES (?, ?, ?, ?, ?, ?, ?)",
+        occ_rows,
+    )
+    occ_count = len(occ_rows)
+    con.executemany(
+        "INSERT OR REPLACE INTO ev_alias VALUES (?, ?, ?, ?, ?)",
+        [(str(a[0]), str(a[1]), str(a[2]), str(a[3]), str(a[4]) if len(a) > 4 else "")
+         for a in alias_list if len(a) >= 4],
+    )
+    link_rows = []
+    for idx, lk in enumerate(link_list):
+        lid = str(lk.get("link_id") or _stable_obs_id(
+            "EL", lk.get("from_obs"), lk.get("to_obs"), lk.get("edge_kind"), lk.get("shared_entity"), idx,
+        ))
+        meta = {k: v for k, v in lk.items() if k not in (
+            "link_id", "from_obs", "to_obs", "edge_kind", "reason", "shared_entity", "t0", "t1",
+        )}
+        link_rows.append((
+            lid, str(lk.get("from_obs") or ""), str(lk.get("to_obs") or ""),
+            str(lk.get("edge_kind") or "context"), str(lk.get("reason") or ""),
+            str(lk.get("shared_entity") or ""), lk.get("t0"), lk.get("t1"),
+            json.dumps(meta) if meta else "",
+        ))
+    con.executemany(
+        "INSERT OR REPLACE INTO ev_link VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        link_rows,
+    )
+    hyp_rows = []
+    for h in hyps:
+        hyp_rows.append((
+            str(h.get("hyp_id") or ""), str(h.get("anchor_id") or ""), str(h.get("target_id") or ""),
+            str(h.get("status") or "unlinked"), str(h.get("status_text") or STATUS_TEXT["unlinked"]),
+            int(h.get("hop_count") or 0), json.dumps(h.get("hops") or []),
+            str(h.get("blocked_reason") or ""), 1 if h.get("incomplete") else 0,
+        ))
+    con.executemany(
+        "INSERT OR REPLACE INTO ev_hypothesis VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        hyp_rows,
+    )
+    return {"ev_obs": len(obs_rows), "ev_obs_occ": occ_count, "ev_alias": len(alias_list),
+            "ev_link": len(link_rows), "ev_hypothesis": len(hyp_rows)}
 
 
 def read_evidence_ro(db_path: str | Path) -> dict | None:

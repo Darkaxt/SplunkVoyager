@@ -1182,6 +1182,46 @@ class TemporalEvidenceModelTests(unittest.TestCase):
         self.assertIn("the account was used after its password was reset", md)
         self.assertIn("the account was used after its password was reset", html_txt)
 
+    def test_27_one_analysis_is_one_generation_across_its_exports(self):
+        """E(h): snapshot, report, credentials, stored proof and workbook of one analysis are one generation; an
+        analysis whose proof cannot be stored leaves the earlier proof whole and says it is not this one's."""
+        from voyager import analyzers
+        from voyager.analyzers.incident import behaviour, workspace
+        from tests.test_anomalies import build_case
+        from tests.test_mapper_stream import stream_copy
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        build_case(Path(tmp) / "src")
+        ed = Path(tmp) / "case" / "entities"
+        stream_copy(Path(tmp) / "src", ed)
+        an = analyzers.discover(None)["incident"]
+        an.analyze(an.events(ed), ed, {"entities_dir": str(ed)})
+        first = workspace.read_bundle(ed)
+        self.assertTrue(first["generation"] and first["proof"] and first["workbook"])
+        self.assertEqual(first["snap"]["generation"], first["generation"])
+        con = sqlite3.connect(ed / "mapper.db")
+        n_obs = con.execute("SELECT COUNT(*) FROM ev_obs").fetchone()[0]
+        con.close()
+        self.assertGreater(n_obs, 0)
+
+        # the second analysis fails half way through storing its proof: nothing of it is half-written
+        with mock.patch.object(behaviour, "write_behaviour", side_effect=sqlite3.OperationalError("disk full")):
+            an.analyze(an.events(ed), ed, {"entities_dir": str(ed)})
+        second = workspace.read_bundle(ed)
+        self.assertNotEqual(second["generation"], first["generation"])
+        self.assertFalse(second["proof"])                     # the stored proof is still the first analysis's
+        self.assertTrue(second["workbook"])
+        self.assertEqual(second["snap"]["generation"], second["generation"])
+        self.assertIn("stored evidence could not be saved",
+                      second["snap"]["coverage"]["temporal_evidence"]["reason"])
+        con = sqlite3.connect(ed / "mapper.db")
+        self.assertEqual(con.execute("SELECT COUNT(*) FROM ev_obs").fetchone()[0], n_obs)   # rolled back whole
+        con.close()
+
+        # a late re-render of an older generation never replaces the newer report
+        self.assertIsNone(workspace.update_report_html(ed, "<p>stale</p>", generation=first["generation"]))
+        self.assertNotEqual(workspace.read_bundle(ed)["report"], "<p>stale</p>")
+
     def test_26_scan_and_persist_failures_surface_in_coverage_and_not_fully_checked(self):
         """Gap 4: SQLite read error in _scan_mapper_db_ro AND persist_evidence failure in workspace.save
         must NEVER be swallowed silently; both must surface in coverage and 'Not fully checked'."""
@@ -1213,7 +1253,7 @@ class TemporalEvidenceModelTests(unittest.TestCase):
         out = Path(tmp_b) / "out"
         out.mkdir()
         an = analyzers.discover(None)["incident"]
-        with mock.patch.object(temporal, "persist_evidence", side_effect=sqlite3.OperationalError("disk I/O error")):
+        with mock.patch.object(temporal, "write_evidence", side_effect=sqlite3.OperationalError("disk I/O error")):
             an.analyze(an.events(ed), out, {"entities_dir": str(ed)})
 
         md = (out / "incident_report.md").read_text(encoding="utf-8")
@@ -1757,7 +1797,7 @@ class TemporalEvidenceModelTests(unittest.TestCase):
           onto db-shared's chain reached via CORP\\svc_clean."""
         import zlib
         from voyager.analyzers.auth import store as auth_store
-        from voyager.analyzers.incident import pdf_report, workspace as ws_mod
+        from voyager.analyzers.incident import workspace as ws_mod
 
         tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, tmp, True)

@@ -720,17 +720,19 @@ def api_workspace_export(slug):
         abort(404)
     ed = d / "entities"
     what = request.args.get("what")
+    bundle = workspace.read_bundle(ed)           # E(h): report, snapshot and credentials of one generation
     if what == "workbook":
         if not (ed / "incident_events.xlsx").is_file():
             return _err("no workbook of this investigation yet", 404)
+        if bundle and bundle["generation"] and not bundle["workbook"]:
+            return _err("the workbook is from another analysis than the report; run the analysis again", 409)
         return send_from_directory(str(ed), "incident_events.xlsx", as_attachment=True,
                                    download_name=f"{slug}-incident-events.xlsx")
-    body, snap = workspace.read_report(ed), workspace.read(ed)
-    if body is None or snap is None:
+    if bundle is None or bundle["report"] is None:
         return _err("no analysis of this investigation yet", 404)
+    body, snap, creds = bundle["report"], bundle["snap"], bundle["creds"]
     name = (wb.get_investigation_meta(slug) or {}).get("name") or slug
     marked = [e["id"] for e in snap["episodes"] if e.get("marked")]
-    creds = workspace.read_creds(ed)
     if what == "pdf-file":
         payload = (request.get_json(silent=True) or {}) if request.method == "POST" else {}
         positions = payload.get("positions") if isinstance(payload.get("positions"), dict) else None

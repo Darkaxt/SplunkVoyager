@@ -12,6 +12,7 @@ Analyst marks of episodes as baseline/expected are stored per investigation in w
 """
 import ipaddress
 import json
+import uuid
 import re
 import sqlite3
 import time
@@ -4589,7 +4590,12 @@ def what_happened_narrative(res, model, snap, ep=None):
 def save(ed, res, model, report_html=None, title=None, log=None):
     """Keep the snapshot of this analysis in the investigation's store, every narrative/log text through the report's
     masks while keeping mapped key entities as their actual strings (so analysts can see and drop them on the canvas),
-    the dedicated Credentials found table, and the report's body."""
+    the dedicated Credentials found table, and the report's body.
+
+    E(h): one analysis is one generation. Its snapshot, credentials, report body and stored proof (the ev_* rows) are
+    committed in ONE transaction, so an interrupted save leaves the previous generation whole. When the proof cannot be
+    stored, the snapshot is saved alone with that failure in its coverage and the store says its proof belongs to
+    another generation (`read_bundle` then gives no proof). Returns (generation, saved snapshot)."""
     from voyager import cred_seeds
     from voyager.analyzers.incident import _hider, _make_plog, mask
     plog = _make_plog(log)
@@ -4628,32 +4634,42 @@ def save(ed, res, model, report_html=None, title=None, log=None):
     for src_obj, sk in zip(snap.get("sources_graph") or [], orig_src_keys):
         src_obj["key_entities"] = sk
     snap["written"] = time.time()
+    gen = uuid.uuid4().hex
+    snap["generation"] = gen
     assess_for_creds = {"by_ref": {c["ref"]: c for c in ((raw_snap.get("assessment") or {}).get("credentials") or [])}}
     creds_clear = creds_payload(model, res, assessment=assess_for_creds)
+
+    def put(con, snap_json, proof):
+        rows = [("snapshot", snap_json), ("creds_clear", json.dumps(creds_clear)), ("generation", gen)]
+        if report_html is not None:
+            rows.append(("report_html", report_html))
+        if proof:
+            rows.append(("proof_generation", gen))
+        con.executemany("INSERT OR REPLACE INTO ws_snapshot VALUES (?, ?)", rows)
+
+    # Persist the EXACT unified `temporal.build_temporal_model` + Stage D `behaviour` results on write path ONLY,
+    # with the snapshot they prove. Never swallow persistence errors silently: coverage -> "Not fully checked".
+    from voyager.analyzers.incident import behaviour as _beh, temporal
     snap_json = json.dumps(snap)
+    persist_err = None
     con = _connect(ed, create=True)
     try:
-        with con:
-            con.execute("INSERT OR REPLACE INTO ws_snapshot VALUES ('snapshot', ?)", (snap_json,))
-            con.execute("INSERT OR REPLACE INTO ws_snapshot VALUES ('creds_clear', ?)", (json.dumps(creds_clear),))
-            if report_html is not None:
-                con.execute("INSERT OR REPLACE INTO ws_snapshot VALUES ('report_html', ?)", (report_html,))
+        try:
+            temporal.evidence_schema(con)
+            _beh.behaviour_schema(con)
+            with con:
+                ev_model = ev_holder.get("ev_model")
+                if isinstance(ev_model, dict):
+                    temporal.write_evidence(con, ev_model)
+                beh_full = ev_holder.get("behaviour")
+                if isinstance(beh_full, dict):
+                    _beh.write_behaviour(con, beh_full)
+                put(con, snap_json, True)
+        except Exception as exc:
+            persist_err = exc
+            plog.emit(f"Workspace: temporal evidence persistence failed ({type(exc).__name__}: {exc})")
     finally:
         con.close()
-    # Persist the EXACT unified `temporal.build_temporal_model` + Stage D `behaviour` results on write path ONLY.
-    # Never swallow persistence errors silently: surface them as coverage -> "Not fully checked".
-    persist_err = None
-    try:
-        from voyager.analyzers.incident import behaviour as _beh, temporal
-        ev_model = ev_holder.get("ev_model")
-        if isinstance(ev_model, dict):
-            temporal.persist_evidence(Path(ed) / "mapper.db", ev_model)
-        beh_full = ev_holder.get("behaviour")
-        if isinstance(beh_full, dict):
-            _beh.persist_behaviour(Path(ed) / "mapper.db", beh_full)
-    except Exception as exc:
-        persist_err = exc
-        plog.emit(f"Workspace: temporal evidence persistence failed ({type(exc).__name__}: {exc})")
     if persist_err is not None:
         from voyager.analyzers.incident import coverage as _cov
         prev_te = (snap.get("coverage") or {}).get("temporal_evidence") or {}
@@ -4694,20 +4710,19 @@ def save(ed, res, model, report_html=None, title=None, log=None):
         snap["answers"] = ans_list
         snap["scope"] = [{"label": k, "text": v} for k, v in _inc.scope(res, model)] if isinstance(res, dict) else snap.get("scope", [])
         snap_json = json.dumps(snap)
+        con2 = _connect(ed, create=True)            # the snapshot alone; its proof stays another generation's
         try:
-            con2 = _connect(ed, create=True)
-            try:
-                with con2:
-                    con2.execute("INSERT OR REPLACE INTO ws_snapshot VALUES ('snapshot', ?)", (snap_json,))
-            finally:
-                con2.close()
-        except sqlite3.Error as exc2:
-            plog.emit(f"Workspace: snapshot coverage update failed ({type(exc2).__name__}: {exc2})")
+            with con2:
+                put(con2, snap_json, False)
+        finally:
+            con2.close()
     plog.emit(f"Workspace: saved snapshot ({len(snap_json):,} bytes) in {plog.elapsed(t_save)}")
+    return gen, snap
 
 
-def update_report_html(ed, report_html, *, res=None, log=None):
-    """Update the stored live report body in ws_snapshot after post-save re-rendering.
+def update_report_html(ed, report_html, *, res=None, log=None, generation=None):
+    """Update the stored live report body in ws_snapshot after post-save re-rendering; with `generation`, only while
+    the store still holds that generation (a later analysis's report is never replaced by an older one's).
     Never swallows sqlite3.Error silently: logs and surfaces a temporal_evidence coverage failure."""
     if report_html is None:
         return None
@@ -4715,7 +4730,11 @@ def update_report_html(ed, report_html, *, res=None, log=None):
         con = _connect(ed, create=True)
         try:
             with con:
-                con.execute("INSERT OR REPLACE INTO ws_snapshot VALUES ('report_html', ?)", (report_html,))
+                if generation is None:
+                    con.execute("INSERT OR REPLACE INTO ws_snapshot VALUES ('report_html', ?)", (report_html,))
+                else:
+                    con.execute("UPDATE ws_snapshot SET v = ? WHERE k = 'report_html' AND EXISTS (SELECT 1 FROM "
+                                "ws_snapshot WHERE k = 'generation' AND v = ?)", (report_html, generation))
         finally:
             con.close()
         return None
@@ -4787,6 +4806,55 @@ def read_creds(ed, timeout=5.0):
     finally:
         con.close()
     return json.loads(row[0]) if row else []
+
+
+def read_bundle(ed, timeout=5.0):
+    """E(h): what an export shows, read in ONE read transaction so it is one generation: {generation, snap, report,
+    creds, proof, workbook}. `proof`: the stored ev_* rows are this generation's; `workbook`: the workbook file is.
+    None before the first analysis."""
+    if not Path(ed).is_dir():
+        return None
+    con = _connect_ro(ed, timeout=timeout)
+    if con is None:
+        return None
+    try:
+        con.execute("BEGIN")
+        try:
+            kv = dict(con.execute("SELECT k, v FROM ws_snapshot WHERE k IN ('snapshot', 'report_html', 'creds_clear', "
+                                  "'generation', 'proof_generation', 'workbook_generation')"))
+        except sqlite3.OperationalError as e:
+            if "no such table" in str(e).lower():
+                return None
+            raise
+        try:
+            marked = {k for (k,) in con.execute("SELECT key FROM ws_baseline")}
+        except sqlite3.OperationalError as e:
+            if "no such table" not in str(e).lower():
+                raise
+            marked = set()
+        con.execute("COMMIT")
+    finally:
+        con.close()
+    if "snapshot" not in kv:
+        return None
+    snap = json.loads(kv["snapshot"])
+    for e in snap["episodes"]:
+        e["marked"] = e["key"] in marked
+    gen = kv.get("generation")
+    return {"generation": gen, "snap": snap, "report": kv.get("report_html"),
+            "creds": json.loads(kv["creds_clear"]) if kv.get("creds_clear") else [],
+            "proof": gen is not None and kv.get("proof_generation") == gen,
+            "workbook": gen is not None and kv.get("workbook_generation") == gen}
+
+
+def mark_workbook(ed, generation):
+    """Record that the workbook file now on disk is `generation`'s (after it was moved into place)."""
+    con = _connect(ed, create=True)
+    try:
+        with con:
+            con.execute("INSERT OR REPLACE INTO ws_snapshot VALUES ('workbook_generation', ?)", (generation,))
+    finally:
+        con.close()
 
 
 def read_report(ed, timeout=5.0):

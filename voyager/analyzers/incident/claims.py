@@ -278,3 +278,42 @@ def build(ev_model, beh=None, meta=None, creds=()):
     for i, c in enumerate(merged, 1):
         c["id"] = f"C{i}"
     return {"claims": merged, "witnesses": witnesses}
+
+
+XREF_COLS = ["claim", "kind", "status", "claim text", "relation", "ref", "observation", "source", "time (UTC)",
+             "episodes", "proof or state", "why"]
+
+
+def _utc(t):
+    from datetime import datetime, timezone
+    try:
+        return datetime.fromtimestamp(float(t), timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    except (TypeError, ValueError, OverflowError, OSError):
+        return ""
+
+
+def xref(claims, witnesses, gaps=()):
+    """E(h): one row per claim and each thing that bears on it (XREF_COLS): the witnesses that support or oppose it,
+    a contradiction stated with no witness of its own, and the gaps whose evidence would settle it. The same W#/G#
+    ids as the canvas, timeline and report, so the workbook and the PDF cite the same evidence."""
+    wm = {w["id"]: w for w in witnesses or ()}
+    gm = {g["id"]: g for g in gaps or ()}
+    for c in claims or ():
+        head = [c.get("id") or "", c.get("kind") or "", c.get("status") or "", c.get("text") or ""]
+        for rel, edges in (("supports", c.get("support")), ("opposes", c.get("oppose"))):
+            for e in edges or ():
+                w = wm.get(e.get("w"))
+                if w is None:
+                    continue
+                yield head + [rel, w["id"], w.get("obs") or "", w.get("source") or "", _utc(w.get("t")),
+                              ", ".join(w.get("eps") or ()), w.get("proof") or "", e.get("reason") or e.get("role") or ""]
+        for text in c.get("contradictions") or ():
+            yield head + ["opposes", "", "", "", "", "", "stated, no observation of its own", text]
+        for gid in c.get("gaps") or ():
+            g = gm.get(gid)
+            if g is None:
+                continue
+            a, b = (list(g.get("window") or ()) + [None, None])[:2]
+            yield head + ["would settle", gid, "", g.get("source") or "",
+                          _utc(a) + (" to " + _utc(b) if b is not None and b != a else ""), "", g.get("state") or "",
+                          "; ".join(x for x in (g.get("need"), g.get("cost")) if x)]

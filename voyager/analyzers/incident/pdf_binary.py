@@ -514,12 +514,23 @@ def build_pure_python_pdf(title: str, snap: dict, creds=None, marked=None,
     if profs:
         doc.new_page()
         doc.heading(f"{sec_num}. Suspicious Logon & Account Activity", kicker=f"Section {sec_num}")
+        sec_num += 1
         doc.table(
             ["Account", "OK", "Failed", "Locked", "Reasons"],
             [[scrub(p.get("account") or "-"), str(p.get("ok") or 0), str(p.get("bad") or 0),
               str(p.get("locked") or 0), ", ".join(p.get("compromise_reasons") or []) or "-"] for p in profs],
             [1.8, 0.8, 0.8, 0.8, 3.8],
         )
+
+    # E(h): every claim and what bears on it, the same rows as the workbook's Claims sheet
+    from voyager.analyzers.incident import claims as cl
+    xrows = list(cl.xref(snap.get("claims"), snap.get("witnesses"), snap.get("gaps")))
+    if xrows:
+        doc.new_page()
+        doc.heading(f"{sec_num}. Claims and their evidence", kicker=f"Section {sec_num}")
+        doc.table(["Claim", "Status", "Relation", "Ref", "Source", "Time (UTC)", "Proof or state", "Why"],
+                  [[r[0], r[2], r[4], r[5], scrub(r[7]), r[8], scrub(r[10]), scrub(r[11])] for r in xrows],
+                  [0.5, 0.8, 0.8, 0.5, 1.2, 1.3, 1.3, 1.6])
 
     return doc.to_bytes()
 

@@ -2566,68 +2566,77 @@ def build_behaviour_and_hypotheses(
 def persist_behaviour(db_path: str | Path, result: dict) -> dict:
     """Write path ONLY: create Stage D ev_* tables if absent and persist `ev_behaviour`,
     `ev_origin`, and `ev_explanation` transactionally into `mapper.db`. Never call on read paths."""
-    dbp = Path(db_path)
-    con = sqlite3.connect(str(dbp), timeout=30.0)
+    con = sqlite3.connect(str(Path(db_path)), timeout=30.0)
     try:
-        con.executescript(STAGE_D_SCHEMA)
-        beh_rows = result.get("behaviour") or []
-        org_rows = result.get("origins") or []
-        exp_rows = result.get("explanations") or []
+        behaviour_schema(con)
         with con:
-            for tbl in STAGE_D_TABLES:
-                con.execute(f"DELETE FROM {tbl}")
-            con.executemany(
-                "INSERT OR REPLACE INTO ev_behaviour VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                [
-                    (
-                        str(r["beh_id"]), str(r["entity_typ"]), str(r["entity_val"]),
-                        str(r.get("target_typ") or ""), str(r.get("target_val") or ""),
-                        float(r["t"]), str(r["regime"]),
-                        int(r.get("prior_bins") or 0), float(r.get("prior_span_s") or 0.0),
-                        int(r.get("peer_count") or 0),
-                        int(r.get("is_novel") or 0), int(r.get("is_rare") or 0),
-                        int(r.get("is_periodic") or 0), int(r.get("cross_community") or 0),
-                        str(r.get("plain_summary") or ""), str(r.get("meta_json") or ""),
-                    )
-                    for r in beh_rows
-                ],
-            )
-            con.executemany(
-                "INSERT OR REPLACE INTO ev_origin VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                [
-                    (
-                        str(r["origin_id"]), str(r["obs_id"]), str(r["source_key"]),
-                        str(r.get("host") or ""), str(r.get("index_name") or ""),
-                        str(r.get("sourcetype") or ""), r.get("t"),
-                        str(r.get("event_sig") or ""), str(r.get("plane") or ""),
-                        str(r.get("proof_ref") or ""), int(r.get("collapsed_count") or 1),
-                        str(r.get("meta_json") or ""),
-                    )
-                    for r in org_rows
-                ],
-            )
-            con.executemany(
-                "INSERT OR REPLACE INTO ev_explanation VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                [
-                    (
-                        str(r["exp_id"]), str(r["kind"]), str(r["title"]), str(r["verdict"]),
-                        str(r["severity"]), str(r["confidence"]), str(r["confidence_reason"]),
-                        int(r.get("observed_effects") or 0), int(r.get("independent_sources") or 0),
-                        str(r.get("contradictions_json") or "[]"), str(r.get("missing_prereqs_json") or "[]"),
-                        str(r.get("supporting_eps_json") or "[]"), str(r.get("supporting_obs_json") or "[]"),
-                        str(r.get("plain_summary") or ""), str(r.get("calibration_note") or ""),
-                        str(r.get("meta_json") or ""),
-                    )
-                    for r in exp_rows
-                ],
-            )
-        return {
-            "ev_behaviour": len(beh_rows),
-            "ev_origin": len(org_rows),
-            "ev_explanation": len(exp_rows),
-        }
+            return write_behaviour(con, result)
     finally:
         con.close()
+
+
+def behaviour_schema(con):
+    """The Stage D tables, created if absent (outside any transaction: a script commits)."""
+    con.executescript(STAGE_D_SCHEMA)
+
+
+def write_behaviour(con, result: dict) -> dict:
+    """Replace the Stage D rows with `result`'s, in the caller's transaction (its commit or rollback decides)."""
+    beh_rows = result.get("behaviour") or []
+    org_rows = result.get("origins") or []
+    exp_rows = result.get("explanations") or []
+    for tbl in STAGE_D_TABLES:
+        con.execute(f"DELETE FROM {tbl}")
+    con.executemany(
+        "INSERT OR REPLACE INTO ev_behaviour VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            (
+                str(r["beh_id"]), str(r["entity_typ"]), str(r["entity_val"]),
+                str(r.get("target_typ") or ""), str(r.get("target_val") or ""),
+                float(r["t"]), str(r["regime"]),
+                int(r.get("prior_bins") or 0), float(r.get("prior_span_s") or 0.0),
+                int(r.get("peer_count") or 0),
+                int(r.get("is_novel") or 0), int(r.get("is_rare") or 0),
+                int(r.get("is_periodic") or 0), int(r.get("cross_community") or 0),
+                str(r.get("plain_summary") or ""), str(r.get("meta_json") or ""),
+            )
+            for r in beh_rows
+        ],
+    )
+    con.executemany(
+        "INSERT OR REPLACE INTO ev_origin VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            (
+                str(r["origin_id"]), str(r["obs_id"]), str(r["source_key"]),
+                str(r.get("host") or ""), str(r.get("index_name") or ""),
+                str(r.get("sourcetype") or ""), r.get("t"),
+                str(r.get("event_sig") or ""), str(r.get("plane") or ""),
+                str(r.get("proof_ref") or ""), int(r.get("collapsed_count") or 1),
+                str(r.get("meta_json") or ""),
+            )
+            for r in org_rows
+        ],
+    )
+    con.executemany(
+        "INSERT OR REPLACE INTO ev_explanation VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            (
+                str(r["exp_id"]), str(r["kind"]), str(r["title"]), str(r["verdict"]),
+                str(r["severity"]), str(r["confidence"]), str(r["confidence_reason"]),
+                int(r.get("observed_effects") or 0), int(r.get("independent_sources") or 0),
+                str(r.get("contradictions_json") or "[]"), str(r.get("missing_prereqs_json") or "[]"),
+                str(r.get("supporting_eps_json") or "[]"), str(r.get("supporting_obs_json") or "[]"),
+                str(r.get("plain_summary") or ""), str(r.get("calibration_note") or ""),
+                str(r.get("meta_json") or ""),
+            )
+            for r in exp_rows
+        ],
+    )
+    return {
+        "ev_behaviour": len(beh_rows),
+        "ev_origin": len(org_rows),
+        "ev_explanation": len(exp_rows),
+    }
 
 
 def read_behaviour_ro(db_path: str | Path) -> dict | None:

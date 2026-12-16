@@ -248,6 +248,30 @@ class ScopedContradictionTest(unittest.TestCase):
         self.assertEqual(ben["contradictions"], ["stated only"])               # no witness kept: stated as such
 
 
+class CrossReferenceTest(unittest.TestCase):
+    """E(h): the workbook's Claims sheet and the PDF cite the same claim, witness and gap ids."""
+
+    def test_one_row_per_witness_contradiction_and_gap_shared_by_workbook_and_pdf(self):
+        from voyager.analyzers.incident import claims as cl, pdf_report
+        claims = [{"id": "C1", "kind": "use", "status": "possible", "text": "password of jdoe (K1) used",
+                   "support": [{"w": "W1", "role": "exposure"}], "oppose": [{"w": "W2", "role": "contradicts",
+                                                                             "reason": "reset before use"}],
+                   "contradictions": ["stated only"], "gaps": ["G1"]}]
+        wits = [{"id": "W1", "obs": "o1", "t": 1700000000, "source": "web", "eps": ["E1"], "proof": "hit:1"},
+                {"id": "W2", "obs": "o2", "t": 1700003600, "source": "dir", "eps": [], "proof": "auth:2"}]
+        gaps = [{"id": "G1", "source": "os · auth", "window": [1700000000, 1700007200], "state": "not pulled",
+                 "need": "a logon of jdoe after the exposure", "cost": "pull os · auth for this window"}]
+        rows = list(cl.xref(claims, wits, gaps))
+        self.assertEqual([(r[4], r[5]) for r in rows],
+                         [("supports", "W1"), ("opposes", "W2"), ("opposes", ""), ("would settle", "G1")])
+        self.assertEqual(len(rows[0]), len(cl.XREF_COLS))
+        html, n = pdf_report._sec_claims({"claims": claims, "witnesses": wits, "gaps": gaps}, lambda s: s)
+        self.assertEqual(n, 1)
+        for ref in ("C1", "W1", "W2", "G1", "reset before use", "stated only", "not pulled"):
+            self.assertIn(ref, html)
+        self.assertEqual(pdf_report._sec_claims({}, lambda s: s), ("", 0))
+
+
 class AuditRegressionTest(unittest.TestCase):
     def test_account_activity_after_exposure_is_not_use_of_the_password(self):
         from voyager.analyzers.incident import temporal
