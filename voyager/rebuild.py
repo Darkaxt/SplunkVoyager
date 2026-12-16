@@ -617,6 +617,9 @@ def prepare(inv):
         _check_replay_destinations(root, plan, set(owned_files))
         files += owned_files
     entries = owned.inventory(inv, files)
+    # a conversion stage's marker goes last, as Storage's own discard does: a stopped discard leaves it marked
+    marker = {f"{network_stream.CONVERT_DIR}/source.json", f"{network_stream.CONVERT_DIR}/source.json.tmp"}
+    entries.sort(key=lambda e: "/".join(e[0].split("/")[2:]) in marker if e[0].startswith("network/") else False)
     paths = {p for p, _ in entries}
     kept = paths | {(p / "query.spl").relative_to(inv).as_posix() for p in roots}
     unknown = sorted({p for root in entity_roots + roots for p in owned.unknown_files(inv, root, kept)})

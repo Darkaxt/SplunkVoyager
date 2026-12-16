@@ -804,6 +804,8 @@ def test_owned_conversion_stage_is_discarded_and_its_unknown_files_kept(tmp_path
     monkeypatch.setattr(rebuild.network_stream, "convert_scratch", scratch, raising=False)
     jid = start(tmp_path)
     assert calls == [(nd, False)]
+    staged = [rel for rel, _ in jobrun.read(tmp_path / rebuild.MARK)["files"] if "/.convert/" in rel]
+    assert staged[-1].endswith(".convert/source.json") and len(staged) == len(owned)
     with mock.patch.object(rebuild.network_stream, "stream", return_value=0), \
             mock.patch.object(rebuild, "refresh", return_value=set()):
         rebuild.run(tmp_path, jid)
