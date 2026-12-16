@@ -352,11 +352,39 @@ def _converting(nd: Path) -> bool:
     return (Path(nd) / network_stream.JOURNAL).is_file()
 
 
+def journal_state(nd: Path) -> str:
+    """The state of a conversion's record in the run ('' without one, "unreadable" when it can't be read)."""
+    from voyager import network_stream
+    p = Path(nd) / network_stream.JOURNAL
+    if not p.is_file():
+        return ""
+    try:
+        j = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return "unreadable"
+    return str(j.get("state") or "unreadable") if isinstance(j, dict) else "unreadable"
+
+
+def interrupted_install(inv: Path) -> bool:
+    """A network run of the investigation holds a conversion install that did not finish (undone by recovery)."""
+    nd_root = Path(inv) / "network"
+    return nd_root.is_dir() and any(journal_state(d) == "installing" for d in nd_root.iterdir() if d.is_dir())
+
+
+def staging_bytes(nd: Path) -> tuple[int, int]:
+    """(bytes of a conversion's stage, bytes of the earlier results it moved aside while installing): neither is
+    space a compaction gives back; the stage is space a conversion is using."""
+    from voyager import network_stream
+    return common._dir_size(nd / network_stream.CONVERT_DIR), common._dir_size(nd / network_stream.OLD_DIR)
+
+
 def _legacy_net_bytes(nd: Path) -> int:
+    """Legacy bytes of a run: an export-era run's export (the input a conversion would replace, freed only once an
+    explicit conversion, which first needs extra space, is done), or a converted run's bulk files."""
     total = 0
     from voyager import network_stream
-    if network_stream.export_run(nd):                       # an export-era run: converted, then its export goes
-        total += common._dir_size(nd / "export") + common._dir_size(nd / network_stream.CONVERT_DIR)             + common._dir_size(nd / network_stream.OLD_DIR)
+    if network_stream.export_run(nd):
+        total += common._dir_size(nd / "export")
         total += sum(common._dir_size(p) for p in nd.glob(".slices-*"))
     stream = _is_stream_run(nd)
     for fn in _LEGACY_NET_FILES:
@@ -453,8 +481,9 @@ def network_run_verdict(nd, compute: bool = True):
     return covered
 
 
-def compact_network_run(nd: Path, log=None, stop=None, after_window=None) -> dict:
-    """Convert (if needed) and strip obsolete bulk intermediates from one completed network run.
+def compact_network_run(nd: Path, log=None, stop=None, after_window=None, convert=False) -> dict:
+    """Strip obsolete bulk intermediates from one completed network run; an export-era run is converted only when
+    convert is asked (otherwise only what an earlier conversion left half done is settled).
     NEVER deletes raw files unless derived artifacts exist, are non-empty, and verifiably cover them."""
     log = log or (lambda _m: None)
     nd = Path(nd)
@@ -477,12 +506,12 @@ def compact_network_run(nd: Path, log=None, stop=None, after_window=None) -> dic
                     "reclaimed_bytes": 0, "aborted": True, "failed": True, "recovery_pending": True,
                     "skipped": rec_reason,
                 }
-        return _compact_network_run_locked(nd, log=log, stop=stop, after_window=after_window)
+        return _compact_network_run_locked(nd, log=log, stop=stop, after_window=after_window, convert=convert)
     finally:
         lock.release()
 
 
-def _compact_network_run_locked(nd: Path, log=None, stop=None, after_window=None) -> dict:
+def _compact_network_run_locked(nd: Path, log=None, stop=None, after_window=None, convert=False) -> dict:
     log = log or (lambda _m: None)
     nd = Path(nd)
     before = common._dir_size(nd)
@@ -491,7 +520,12 @@ def _compact_network_run_locked(nd: Path, log=None, stop=None, after_window=None
 
     from voyager import network_stream
     if network_stream.export_run(nd):
-        cv = network_stream.convert_export(nd, stop=stop, log=log, after_window=after_window)
+        cv = network_stream.convert_export(nd, stop=stop, log=log, after_window=after_window, recover_only=not convert)
+        if not convert and not cv["failed"] and network_stream.export_run(nd):
+            after = common._dir_size(nd)
+            return {"converted": False, "removed_files": [], "bytes_before": before, "bytes_after": after,
+                    "reclaimed_bytes": max(0, before - after), "kept": True, "recovered": bool(cv.get("recovered")),
+                    "reason": cv["reason"] or "an export-era run: converted only when you ask for it"}
         if cv["failed"] or cv["aborted"]:
             if cv["failed"]:
                 _record_verdict(nd, False, attempted=True)     # tried again once the run's files change

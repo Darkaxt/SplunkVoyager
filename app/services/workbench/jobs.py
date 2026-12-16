@@ -198,7 +198,7 @@ def stop_job(slug, jid, d=None):
         job = _read(jd / "job.json", {})
         if job.get("kind") == "compact":
             if job.get("status") in ("queued", "running", "waiting"):
-                _compaction._request_compact_yield(jd, "stopped by you")
+                _compaction._request_compact_yield(jd, _compaction.USER_STOP_REASON)
             return jid
         pid = job.get("pid")
         if pid and not _alive(pid, jid):

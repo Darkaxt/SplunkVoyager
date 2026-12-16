@@ -68,3 +68,28 @@ patch the package only for names the workbench calls through it (`inspect_invest
   units analysed, attack store, view and findings built from that store) is the only way to bound that memory.
   Build it when a real run's distinct kept groups reach the millions (several GB for the rebuild); below about
   1M it stays under about 20 min and 4 GB.
+
+## Conversion is explicit; staging is not savings (#81)
+
+- Automatic and ordinary Compact never start or resume an export-era conversion. Only `--convert` (the
+  investigation page's "Convert old network runs…", with its growth warning) does. Without it, convert_export runs
+  `recover_only`: an `installing` record is rolled back (also in recovery-only passes, and on a case whose Compact
+  the user stopped), a `cleaning` record finishes its proven removal, and an `installed` one waits for an explicit
+  conversion to prove and finish it.
+- An explicit conversion checks the free disk before each window (reserve plus twice the part) and before and after
+  each phase of the final rebuild (reserve plus twice the stage's stream.db). When there isn't room, it stops with
+  the stage kept and resumable. No fixed peak is promised.
+- Inspection counts an export-era run's export as `conversion_input_bytes` (not reclaimable), `.convert` as
+  `staging_bytes`, and `.convert-old` as `old_bytes`. None of them is in `reclaimable_bytes_est`, and an export
+  run alone no longer sets `needs_compaction`.
+- A user's Stop sticks: automatic passes skip a case whose newest non-recovery Compact job carries the yield
+  "stopped by you", until a Compact is started by hand. Recovery still runs.
+- `network_stream.convert_scratch(nd, verify_source=True)` is the shared, read-only verdict on a pre-install stage:
+  (owned files, unknown entries). It refuses when there is a record or `.convert-old`, a link, or (verify_source) a
+  marker that doesn't match the intact export. `storage_compact.discard_convert_stage` deletes only owned files,
+  marker last, under admission plus the compaction lock. It refuses on anything unknown. The whole-case rebuild
+  calls convert_scratch and deletes through its own cursor. A stale stage is dropped the same way by a conversion,
+  never with rmtree.
+- An older entity database hands freed pages back to the disk only by a one-time rewrite that needs free space
+  for twice its live data plus the reserve (a copy and its journal). That is separate from the bounded pruning
+  rounds. Without the room, the space stays reusable inside the database.

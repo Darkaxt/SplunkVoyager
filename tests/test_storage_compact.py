@@ -253,17 +253,18 @@ class StorageCompactTest(unittest.TestCase):
         _make_valid_net_derived(nd_mismatch, source_sha256="0" * 64)
 
         info = sc.inspect_investigation(inv)
-        self.assertEqual([r["run"] for r in info["legacy_network_runs"]], ["net-ok"])
+        self.assertEqual([r["run"] for r in info["conversion_runs"]], ["net-ok"])     # export-era: not savings (#81)
 
         sc.compact_investigation(inv)
         self.assertTrue((nd_empty / "requests.jsonl").is_file())
         self.assertTrue((nd_empty / "export" / "part-0001.jsonl").is_file())
         self.assertTrue((nd_partial / "requests.jsonl").is_file())
         self.assertTrue((nd_mismatch / "requests.jsonl").is_file())
-        self.assertFalse((nd_ok / "requests.jsonl").exists())
+        # an export-era run is left as it is until a conversion is asked for (#81)
+        self.assertTrue((nd_ok / "requests.jsonl").is_file())
         self.assertTrue((nd_ok / "export").is_dir())
         self.assertTrue((nd_ok / "slices").is_dir())
-        self.assertFalse((nd_ok / "analysis.json.gz").exists())
+        self.assertTrue((nd_ok / "analysis.json.gz").is_file())
         self.assertTrue((nd_ok / "attack.db").is_file())
         self.assertTrue((nd_ok / "report.html").is_file())
 

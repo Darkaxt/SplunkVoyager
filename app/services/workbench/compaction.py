@@ -8,6 +8,7 @@ from . import core as _core, entities as _entities, jobs as _jobs, reports as _r
 
 
 _COMPACT_LOCK = threading.Lock()
+USER_STOP_REASON = "stopped by you"     # a Compact job's yield the user asked for: automatic passes keep off (#81)
 
 
 def _last_compaction(d):
@@ -66,8 +67,9 @@ def parser_refresh_preview(slug):
     }
 
 
-def start_compact(slug):
-    """Start a background job to convert legacy runs and compact mapper.db for one investigation."""
+def start_compact(slug, convert=False):
+    """Start a background job to compact one investigation; convert: also convert its export-era network runs, an
+    explicit choice (it needs extra disk while it runs), never part of an ordinary or automatic Compact (#81)."""
     from voyager import storage_compact
     d = _core.inv_dir(slug)
     with rebuild.admission(d):
@@ -77,14 +79,36 @@ def start_compact(slug):
         rec_pending, rec_reason = storage_compact._recovery_status(d / "entities")
         if rec_pending and not storage_compact.interrupted_undo(d):
             raise RuntimeError(f"Compaction blocked: {rec_reason}")
-        return _spawn_compact(d, automatic=False).name
+        return _spawn_compact(d, automatic=False, convert=bool(convert)).name
 
 
-def _spawn_compact(d, *, automatic, recovery_only=False):
-    title = "Automatic storage compaction" if automatic else "Compact storage & convert legacy runs"
+def discard_convert_stage(slug, run):
+    """Discard the pre-install conversion stage of one network run of the investigation, the owner's confirmed
+    choice (#81). Refused while a job works on the investigation; the storage module refuses the rest."""
+    from voyager import storage_compact
+    d = _core.inv_dir(slug)
+    run = str(run or "")
+    nd = d / "network" / run
+    if not run or run in (".", "..") or "/" in run or "\\" in run or ":" in run or not nd.is_dir():
+        raise ValueError("Unknown network run.")
+    with rebuild.admission(d):
+        reason = _jobs._busy_reason(d)
+        if reason:
+            raise RuntimeError(f"Discarding is unavailable while {reason}.")
+        res = storage_compact.discard_convert_stage(nd)
+    if not res["ok"]:
+        raise RuntimeError(f"Not discarded: {res['reason']}")
+    return res
+
+
+def _spawn_compact(d, *, automatic, recovery_only=False, convert=False):
+    title = ("Automatic storage compaction" if automatic
+             else "Convert old network runs (uses extra disk while it runs)" if convert else "Compact storage")
     argv = [PY, "-m", "voyager.storage_compact", "compact", str(d)]
     if automatic:
         argv.append("--automatic")
+    if convert:
+        argv.append("--convert")
     if recovery_only:
         title = "Recover interrupted storage compaction"
         argv.append("--recover-only")
@@ -144,6 +168,27 @@ def _automatic_unchanged(p):
             and bool(last.get("identity")) and last.get("identity") == storage_compact.identity(p))
 
 
+def _user_stopped(p):
+    """The case's newest Compact job (recovery jobs aside) was stopped by the user: automatic passes leave the case
+    alone until a Compact is started by hand. Read from the job itself, so jobs from before this rule count too."""
+    jd = p / "jobs"
+    if not jd.is_dir():
+        return False
+    for j in sorted((x for x in jd.glob("compact-*") if x.is_dir()), key=lambda x: x.name, reverse=True):
+        job = _read(j / "job.json", {}) or {}
+        if job.get("kind") != "compact":
+            continue
+        if any("--recover-only" in (s.get("argv") or ()) for s in job.get("steps") or ()):
+            continue
+        return (_read(j / "yield.json", {}) or {}).get("reason") == USER_STOP_REASON
+    return False
+
+
+def _needs_recovery(p):
+    from voyager import storage_compact
+    return bool(storage_compact.interrupted_undo(p) or storage_compact.network.interrupted_install(p))
+
+
 def compact_idle_tick(stop_event=None, log=None, *, recovery_only=False):
     """Automatically compact bloated or legacy investigations, largest saving first. An investigation is left alone
     while a job works on it; work on other investigations does not hold it back. Stops between investigations when
@@ -166,7 +211,7 @@ def _compact_job(p, stop_event, log, *, recovery_only=False):
     with rebuild.admission(p):
         if (p / rebuild.MARK).exists() or stop_event.is_set() or _jobs._busy_reason(p):
             return {"busy": True}
-        if recovery_only and not storage_compact.interrupted_undo(p):
+        if recovery_only and not _needs_recovery(p):
             return {"busy": True}
         jd = _spawn_compact(p, automatic=True, recovery_only=recovery_only)
     while True:
@@ -194,28 +239,29 @@ def _compact_pass(stop_event, log, *, recovery_only=False):
             with rebuild.result_access(p, "checking storage compaction candidates"):
                 if not (p / "investigation.json").is_file():
                     continue
-                if storage_compact.interrupted_undo(p):
-                    candidates.append((float("inf"), 0, p))
+                stopped = _user_stopped(p)
+                if _needs_recovery(p):
+                    candidates.append((float("inf"), 0, p, recovery_only or stopped))
                     continue
-                if recovery_only:
+                if recovery_only or stopped:      # a user's Stop holds until a Compact by hand; recovery still runs
                     continue
                 info = storage_compact.inspect_investigation(p, verify=False)
         except Exception:
             continue
         if info.get("needs_compaction") and not _automatic_unchanged(p):
-            candidates.append((info.get("reclaimable_bytes_est") or 0, info.get("total_bytes") or 0, p))
+            candidates.append((info.get("reclaimable_bytes_est") or 0, info.get("total_bytes") or 0, p, False))
     candidates.sort(key=lambda x: (-x[0], -x[1], x[2].name))
     if not candidates or not _COMPACT_LOCK.acquire(blocking=False):
         return done
     attempted = False                   # a compaction that ran (one a job of its case refused does not count)
     try:
-        for _rec, _tot, p in candidates:
+        for _rec, _tot, p, recover in candidates:
             if (stop_event is not None and stop_event.is_set()) or (attempted and updater.holding.is_set()):
                 break                   # an update waiting yields the pass only after one real attempt
             if _jobs._inv_busy(p):
                 continue
             try:
-                res = (_compact_job(p, stop_event, log, recovery_only=True) if recovery_only
+                res = (_compact_job(p, stop_event, log, recovery_only=True) if recover
                        else _compact_job(p, stop_event, log))
                 done.append(res)
                 attempted = attempted or not res.get("busy")

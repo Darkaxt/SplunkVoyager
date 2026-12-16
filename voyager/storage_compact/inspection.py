@@ -341,17 +341,32 @@ def _inspect_investigation_now(inv: Path, verify: bool = True) -> dict:
     legacy_net = []
     not_covered = []
     reclaim_net = 0
+    # #81: an export-era run's export is not reclaimable (a conversion first needs extra space), and a conversion's
+    # stage and the earlier results it moved aside are told apart from savings
+    conversion_runs = []
+    conv_in = staging = old_b = 0
+    settle = False
     if nd_root.is_dir():
+        from voyager.storage_compact import staging as _staging
         for d in sorted(p for p in nd_root.iterdir() if p.is_dir()):
+            sb, ob = network.staging_bytes(d)
+            staging += sb
+            old_b += ob
+            if network_stream.export_run(d):
+                ib = network._legacy_net_bytes(d)
+                state = network.journal_state(d)
+                run = {"run": d.name, "input_bytes": ib, "staging_bytes": sb, "old_bytes": ob,
+                       "state": state or ("stage kept" if sb else "not started")}
+                if not state and sb:
+                    run["discard"] = _staging.discard_convert_stage(d, check_only=True, lock_held=True)
+                settle = settle or state in ("installing", "cleaning")     # recovery, or a proven removal to finish
+                conversion_runs.append(run)
+                conv_in += ib
+                continue
             lb = network._legacy_net_bytes(d)
-            unfinished = network._converting(d)
-            if lb <= 0 and not unfinished:
+            if lb <= 0:
                 continue
             has_analysis = (d / "analysis.json").is_file() or (d / "analysis.json.gz").is_file()
-            if unfinished or (network_stream.export_run(d) and not network._kept_no_op(d)):
-                legacy_net.append({"run": d.name, "bytes": lb, "ready": False, "checked": False, "needs_convert": True})
-                reclaim_net += lb
-                continue
             verdict = network.network_run_verdict(d, compute=verify)
             if verdict is False and (not has_analysis or network._kept_no_op(d)):
                 not_covered.append(d.name)
@@ -451,7 +466,11 @@ def _inspect_investigation_now(inv: Path, verify: bool = True) -> dict:
         "network_runs_not_covered": not_covered,
         "checked_at": time.time(),
         "reclaim_other": reclaim_net + legacy_parts_bytes,
-        "needs_other": bool(legacy_net or legacy_part_folders),
+        "needs_other": bool(legacy_net or legacy_part_folders or settle),
+        "conversion_runs": conversion_runs,
+        "conversion_input_bytes": conv_in,
+        "staging_bytes": staging,
+        "old_bytes": old_b,
         "legacy_part_folders": legacy_part_folders,
         "legacy_parts_bytes": legacy_parts_bytes,
         "mapper": mapper_info,

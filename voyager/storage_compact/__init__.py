@@ -5,7 +5,9 @@ credential disclosure, auth anomaly, Kerberos / Windows / PowerShell / HTTP sign
 sample. When in doubt, keep the raw data.
 
 What this compacts (offline, after pulls finish; never during live ingestion):
-1. Completed legacy network runs (`network/<jid>/`, module network): an export-era run is converted first; raw
+1. Completed legacy network runs (`network/<jid>/`, module network): an export-era run is converted only by an
+   explicit conversion (`--convert`; #81), and a pre-install conversion stage can be discarded on its own (module
+   staging); raw
    `requests.jsonl(.gz)` and legacy `analysis.json(.gz)` are removed only when attack.db, analysis.view.json,
    findings/ and report.html exist and reconcile and each input's SHA-256 coverage is proven. `export/` and
    `slices/` are never removed here.
@@ -24,6 +26,8 @@ What this compacts (offline, after pulls finish; never during live ingestion):
 Everything other modules and tests use is re-exported here; patch a function in the module that defines it.
 """
 from voyager.storage_compact import common, locking, protect, parity, network, recovery, reclaim, prune, inspection, compact
+from voyager.storage_compact import staging  # noqa: E402
+from voyager.storage_compact.staging import discard_convert_stage  # noqa: E402
 
 from voyager.storage_compact.common import (  # noqa: E402
     BUSY_TIMEOUT_S,
@@ -169,6 +173,8 @@ from voyager.storage_compact.compact import (  # noqa: E402
 )
 
 __all__ = [
+    'staging',
+    'discard_convert_stage',
     'common',
     'locking',
     'protect',

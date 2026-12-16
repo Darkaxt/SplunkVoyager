@@ -660,9 +660,22 @@ def api_storage(slug):
 
 @workbench_bp.route("/api/inv/<slug>/compact", methods=["POST"])
 def api_compact(slug):
-    _json()
+    body = _json()
     try:
-        return jsonify({"status": "started", "job": wb.start_compact(slug)})
+        return jsonify({"status": "started", "job": wb.start_compact(slug, convert=body.get("convert") is True)})
+    except (ValueError, FileNotFoundError) as e:
+        return _err(e)
+    except RuntimeError as e:
+        return _err(e, 409)
+
+
+@workbench_bp.route("/api/inv/<slug>/storage/discard-stage", methods=["POST"])
+def api_discard_stage(slug):
+    body = _json()
+    if body.get("confirm") != "discard-stage":
+        return _err(ValueError("Confirm the discard first."))
+    try:
+        return jsonify({"status": "ok", **wb.discard_convert_stage(slug, str(body.get("run") or ""))})
     except (ValueError, FileNotFoundError) as e:
         return _err(e)
     except RuntimeError as e:

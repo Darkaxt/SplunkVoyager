@@ -222,7 +222,7 @@ class StreamTest(unittest.TestCase):
         self.batch(bd)
         (bd / "export" / "notes.txt").write_text("not the conversion's", encoding="utf-8")
         before, pairs = findings_store.read_all(bd), self.pairs(bd)
-        res = sc.compact_network_run(bd, log=lambda m: None)
+        res = sc.compact_network_run(bd, convert=True, log=lambda m: None)
         names = {p.name for p in bd.iterdir()}
         self.assertFalse({"requests.jsonl.gz", "requests.jsonl", "requests.jsonl.gz.info.json", ".convert",
                           ".convert-old", ".convert.json"} & names, names)
@@ -250,7 +250,7 @@ class StreamTest(unittest.TestCase):
         jobrun.write(inv / "investigation.json", {"name": "case"})
         ref = Path(self.tmp.name, "ref", "network", "old")
         shutil.copytree(bd, ref)
-        self.assertFalse(sc.compact_network_run(ref, log=lambda m: None).get("failed"))
+        self.assertFalse(sc.compact_network_run(ref, convert=True, log=lambda m: None).get("failed"))
         windows = len(json.loads((bd / "export" / "manifest.json").read_text(encoding="utf-8"))["windows"])
         self.assertGreaterEqual(windows, 3)
 
@@ -274,14 +274,14 @@ class StreamTest(unittest.TestCase):
 
         jd = job()
         with unittest.mock.patch.dict(os.environ, VOYAGER_STAGE_FILE=str(jd / "stage.json")):
-            self.assertEqual(sc.main(["compact", str(inv), "--automatic"]), 0)
+            self.assertEqual(sc.main(["compact", str(inv), "--convert"]), 0)
         first = committed()
         self.assertEqual(len(first), 1, "yielded after exactly one committed window")
         done(jd)
 
         jd = job()                                     # the job restarted in a new process, the update still waiting
         env = {**os.environ, "VOYAGER_STAGE_FILE": str(jd / "stage.json")}
-        r = subprocess.run([sys.executable, "-B", "-m", "voyager.storage_compact", "compact", str(inv), "--automatic"],
+        r = subprocess.run([sys.executable, "-B", "-m", "voyager.storage_compact", "compact", str(inv), "--convert"],
                            cwd=str(ROOT), env=env, capture_output=True, text=True, timeout=300)
         self.assertEqual(r.returncode, 0, r.stderr[-2000:])
         second = committed()
@@ -289,7 +289,7 @@ class StreamTest(unittest.TestCase):
         self.assertEqual({n: second[n] for n in first}, first, "the committed window was not redone")
         done(jd)
 
-        res = sc.compact_network_run(bd, log=lambda m: None)            # the update installed: the rest runs
+        res = sc.compact_network_run(bd, convert=True, log=lambda m: None)            # the update installed: the rest runs
         self.assertTrue(res.get("converted") and not res.get("failed"), res)
         self.assertTrue((bd / "stream.db").is_file())
         self.assertEqual(self.pairs(bd), self.pairs(ref))
@@ -348,7 +348,7 @@ class StreamTest(unittest.TestCase):
         jd = inv / "jobs" / jid
         wb._request_compact_yield(jd, sc.UPDATE_YIELD_REASON)
         with unittest.mock.patch.dict(os.environ, VOYAGER_STAGE_FILE=str(jd / "stage.json")):
-            self.assertEqual(sc.main(["compact", str(inv), "--automatic"]), 0)
+            self.assertEqual(sc.main(["compact", str(inv), "--convert"]), 0)
         self.assertEqual(jobrun.read(jd / "outcome.json")["status"], "stopped")
         stage_db = legacy / network_stream.CONVERT_DIR / "stream.db"
         with closing(sqlite3.connect(stage_db)) as con:
@@ -413,7 +413,7 @@ class StreamTest(unittest.TestCase):
         self.batch(bd)
         ref = Path(self.tmp.name, "ref", "network", "old")
         shutil.copytree(bd, ref)
-        self.assertFalse(sc.compact_network_run(ref, log=lambda m: None).get("failed"))
+        self.assertFalse(sc.compact_network_run(ref, convert=True, log=lambda m: None).get("failed"))
         windows = len(json.loads((bd / "export" / "manifest.json").read_text(encoding="utf-8"))["windows"])
         calls = []
 
@@ -444,7 +444,7 @@ class StreamTest(unittest.TestCase):
             def build_report(self, *a, **k):
                 raise AssertionError("the analysis was built again")
         with unittest.mock.patch.object(network_stream, "_modules", return_value=(ass, NoAnalysis())):
-            res = sc.compact_network_run(bd, log=lambda m: None)
+            res = sc.compact_network_run(bd, convert=True, log=lambda m: None)
         self.assertTrue(res.get("converted") and not res.get("failed"), res)
         self.assertFalse((bd / "refresh.json").exists() or (stage / "refresh.json").exists())
         self.assertEqual(self.pairs(bd), self.pairs(ref))
@@ -473,7 +473,7 @@ class StreamTest(unittest.TestCase):
                 built.append(1)
                 return pan.build_report(*a, **k)
         with unittest.mock.patch.object(network_stream, "_modules", return_value=(ass, Counted())):
-            res = sc.compact_network_run(bd, log=lambda m: None)
+            res = sc.compact_network_run(bd, convert=True, log=lambda m: None)
         self.assertTrue(res.get("converted") and not res.get("failed"), res)
         self.assertEqual(len(built), 1, "the rewritten analysis is built again")
         self.assertEqual(self.pairs(bd), self.pairs(ref))
@@ -488,11 +488,11 @@ class StreamTest(unittest.TestCase):
         lines = part.read_text(encoding="utf-8").splitlines(keepends=True)
         part.write_text("".join(lines[:-1]), encoding="utf-8")         # one row of a window lost
         self.assertGreater(sc._legacy_net_bytes(bd), 0)                 # offered for compaction
-        res = sc.compact_network_run(bd, log=lambda m: None)
+        res = sc.compact_network_run(bd, convert=True, log=lambda m: None)
         self.assertTrue(res.get("failed"))
         self.assertTrue((bd / "export" / "manifest.json").is_file() and part.is_file())
         self.assertFalse((bd / "stream.db").exists())
-        stopped = sc.compact_network_run(bd, log=lambda m: None, stop=lambda: True)
+        stopped = sc.compact_network_run(bd, convert=True, log=lambda m: None, stop=lambda: True)
         self.assertTrue(stopped.get("aborted"))
         self.assertTrue(part.is_file())
 

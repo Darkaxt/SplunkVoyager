@@ -75,7 +75,7 @@ def compact_investigation(inv_dir, *, by: str = "Compact", **kw) -> dict:
 
 
 def _compact_investigation(inv_dir, *, busy_runs=None, pre_swap_check=None, swap_lock=None, log=None,
-                           recovery_only=False) -> dict:
+                           recovery_only=False, convert=False) -> dict:
     """Run all three proof-preserving compaction passes on one investigation.
     Acquires the per-investigation exclusive OS lock (`entities/compact.lock`) FIRST and refuses
     the ENTIRE investigation (before network, legacy-part, or mapper passes) if another compactor
@@ -139,13 +139,24 @@ def _compact_investigation(inv_dir, *, busy_runs=None, pre_swap_check=None, swap
                     "mapper": {"reclaimed_bytes": 0, "vacuumed": False, "aborted": True, "failed": True,
                                "busy": False, "recovery_pending": True, "reason": rec_reason}}
 
-        if recovery_only:
-            return {"slug": inv.name, "bytes_before": before, "bytes_after": before, "reclaimed_bytes": 0,
-                    "recovered": recovered, "reason": "Interrupted round recovered" if recovered else "No interrupted round"}
-
         nd_root = inv / "network"
+        if recovery_only:
+            # an unfinished conversion install is undone too: recovery, never a conversion (#81)
+            for d in (sorted(nd_root.iterdir()) if nd_root.is_dir() else ()):
+                if d.is_dir() and network.journal_state(d) == "installing":
+                    from voyager import network_stream
+                    cv = network_stream.convert_export(d, log=log, recover_only=True)
+                    net_results.append({"run": d.name, **cv})
+                    recovered = recovered or bool(cv.get("recovered"))
+            return {"slug": inv.name, "bytes_before": before, "bytes_after": common._dir_size(inv, skip_jobs=True),
+                    "reclaimed_bytes": 0, "recovered": recovered, "network": net_results,
+                    "reason": "Interrupted round recovered" if recovered else "No interrupted round"}
+
         if nd_root.is_dir():
-            runs = [d for d in sorted(nd_root.iterdir()) if d.is_dir() and d.name not in busy and network._net_pending(d)]
+            from voyager import network_stream
+            # an export-era run is converted only when asked; its unfinished install or proven removal is settled
+            runs = [d for d in sorted(nd_root.iterdir()) if d.is_dir() and d.name not in busy and network._net_pending(d)
+                    and (convert or network._converting(d) or not network_stream.export_run(d))]
             for i, d in enumerate(runs, 1):
                 if (stop := yielded()) is not None:
                     return stop
@@ -156,7 +167,8 @@ def _compact_investigation(inv_dir, *, busy_runs=None, pre_swap_check=None, swap
                 # One newly converted window is a unit: a waiting update gets its yield after it (#64).
                 net_results.append({"run": d.name, **network.compact_network_run(
                     d, log=log, stop=None if pre_swap_check is None else (lambda: not pre_swap_check()),
-                    after_window=pre_swap_check.completed_unit if isinstance(pre_swap_check, locking.JobCheck) else None)})
+                    after_window=pre_swap_check.completed_unit if isinstance(pre_swap_check, locking.JobCheck) else None,
+                    convert=convert)})
                 if isinstance(pre_swap_check, locking.JobCheck):
                     pre_swap_check.unit_done = True
 
@@ -209,6 +221,8 @@ def main(argv=None) -> int:
         if name == "compact":
             p.add_argument("--automatic", action="store_true", help="Run as automatic storage compaction")
             p.add_argument("--recover-only", action="store_true", help="Recover an interrupted job without pruning")
+            p.add_argument("--convert", action="store_true",
+                           help="Also convert export-era network runs (needs extra disk while it runs)")
     a = ap.parse_args(argv)
     if a.cmd == "inspect":
         print(json.dumps(inspection.inspect_investigation(a.inv_dir), indent=2))
@@ -223,6 +237,7 @@ def main(argv=None) -> int:
         jd = None
     res = compact_investigation(inv, by="automatic" if a.automatic else "Compact",
                                 pre_swap_check=locking.JobCheck(jd) if jd else None, recovery_only=a.recover_only,
+                                convert=a.convert,
                                 log=lambda m: print(m, file=sys.stderr))
     res["status"] = _compaction_status(res)
     if jd:

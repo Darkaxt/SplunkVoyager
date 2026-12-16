@@ -297,7 +297,7 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
       return `${n} B`;
     };
     const loadStorageNow = async () => {
-      const box = $('#inv-storage'), btn = $('#inv-compact'), pnote = $('#inv-parsers-note'), rrec = $('#inv-report-recovery');
+      const box = $('#inv-storage'), btn = $('#inv-compact'), cbtn = $('#inv-convert'), pnote = $('#inv-parsers-note'), rrec = $('#inv-report-recovery');
       if (!box) return;
       try {
         const s = await api(`${base}/storage`);
@@ -346,9 +346,52 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
             + ((s.network_runs_not_covered || []).length
               ? `; network runs kept because their raw requests are not proven covered: ${s.network_runs_not_covered.join(', ')}` : '')
             + (reuse >= 1048576 ? `, ${fmtBytes(reuse)} free inside the database for new pulls (not returned to disk)` : '')
+            + (Number(s.conversion_input_bytes || 0) >= 1048576
+              ? `; old network runs not converted: ${fmtBytes(s.conversion_input_bytes)} (not reclaimable: converting first needs extra space)` : '')
+            + (Number(s.staging_bytes || 0) >= 1048576 ? `; conversion scratch: ${fmtBytes(s.staging_bytes)}` : '')
+            + (Number(s.old_bytes || 0) >= 1048576 ? `; earlier results kept by an unfinished conversion: ${fmtBytes(s.old_bytes)}` : '')
+            + ((s.conversion_runs || []).some(r => r.state === 'installed')
+              ? '; a conversion is installed and waits for Convert old network runs to finish it' : '')
             + (s.busy && s.needs_compaction ? `; Compact is unavailable while ${s.busy_reason}` : '')
             + lastTxt
             + (s.stale ? ' (figures from before the running job)' : '');
+          for (const r of (s.conversion_runs || [])) {
+            const dv = r.discard;
+            if (dv && !dv.ok) box.append(`; conversion scratch of ${r.run} kept: ${dv.reason}`);
+            if (!dv || !dv.ok) continue;
+            const db = document.createElement('button');
+            db.textContent = `Discard conversion scratch of ${r.run}…`;
+            db.disabled = !!s.busy;
+            db.onclick = async () => {
+              const ok = await vConfirm({title: 'Discard the conversion scratch?', label: 'Discard', lines: [
+                `Network run ${r.run}: its unfinished conversion's working files (${fmtBytes(dv.freed_bytes)}) are deleted.`,
+                'The run\'s export and its current results stay as they are; a later conversion starts that run again from the start.',
+                'Files the conversion did not make are never deleted (the discard is refused if any are there).']});
+              if (!ok) return;
+              db.disabled = true;
+              try { await api(`${base}/storage/discard-stage`, {run: r.run, confirm: 'discard-stage'}); loadStorage(); }
+              catch (e) { notice(e.message); db.disabled = false; }
+            };
+            box.append(' ', db);
+          }
+        }
+        if (cbtn) {
+          const conv = (s.conversion_runs || []).filter(r => r.state !== 'installing' && r.state !== 'cleaning');
+          cbtn.hidden = !conv.length || !!s.recovery_pending;
+          cbtn.disabled = !!s.busy || !!s.interrupted_recovery;
+          cbtn.dataset.tip = cbtn.dataset.tip || cbtn.title;
+          cbtn.title = s.busy ? `Unavailable while ${s.busy_reason}` : cbtn.dataset.tip;
+          cbtn.onclick = async () => {
+            const need = conv.reduce((n, r) => n + Number(r.input_bytes || 0), 0);
+            const ok = await vConfirm({title: 'Convert old network runs?', label: 'Convert', lines: [
+              `${conv.length} old network run(s), ${fmtBytes(need)} of exports, are converted to the window-by-window store.`,
+              'This GROWS the investigation while it runs: the new store and results are built beside the export, which is removed only once they are proven.',
+              'It stops by itself, kept and resumable, when free disk runs low; you can Stop it at any time and it stays stopped.']});
+            if (!ok) return;
+            cbtn.disabled = true;
+            try { await api(`${base}/compact`, {convert: true}); refresh(); setTimeout(loadStorage, 1500); }
+            catch (e) { notice(e.message); cbtn.disabled = false; }
+          };
         }
         if (btn) {
           btn.hidden = !!s.recovery_pending || !s.needs_compaction;

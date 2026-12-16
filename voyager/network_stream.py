@@ -427,6 +427,130 @@ _ASIDE = _INSTALLS | {"findings.json"}
 _REQUESTS = ("requests.jsonl.gz", "requests.jsonl", "requests.jsonl.gz.info.json", "requests.jsonl.info.json")
 
 
+_STAGE_OWN = _INSTALLS | {"source.json", REFRESH_RECORD, COMPARE_DB, COMPARE_DB + "-wal", COMPARE_DB + "-shm",
+                         COMPARE_DB + "-journal", "attack.db-journal"}
+
+
+def _stage_owned(name):
+    """A file name the conversion writes at the top of its stage, a temporary form of one included."""
+    import re
+    m = re.fullmatch(r"(.+?)(?:\.update|\.\d+)?\.tmp(?:-wal|-shm|-journal)?", name)
+    return name in _STAGE_OWN or (m is not None and m.group(1) in _STAGE_OWN)
+
+
+def _is_link(p):
+    """A symbolic link or a junction (a mount point): never followed or removed through."""
+    try:
+        st = os.lstat(p)
+    except OSError:
+        return False
+    import stat
+    return stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_reparse_tag", 0))
+
+
+def _stage_files(stage):
+    """(owned, unknown) of a conversion stage: owned are the files the conversion writes (inside findings/, only
+    the files the findings store owns); unknown is everything else, folders and links included."""
+    from voyager import findings_store
+    owned, unknown = [], []
+    for p in sorted(stage.iterdir()):
+        if _is_link(p):
+            unknown.append(p)
+        elif p.name == findings_store.FOLDER and p.is_dir():
+            for q in sorted(p.iterdir()):
+                ok = not _is_link(q) and q.is_file() and (
+                    q.name == findings_store.SUMMARY or findings_store._OWNED.fullmatch(q.name))
+                (owned if ok else unknown).append(q)
+        elif p.is_file() and _stage_owned(p.name):
+            owned.append(p)
+        else:
+            unknown.append(p)
+    return owned, unknown
+
+
+def convert_scratch(nd, *, verify_source=True):
+    """The scratch of a conversion that never reached its install, as (owned files, unknown entries), read only.
+    Raises ValueError (naming only run-relative things) when there is none, when the run holds a conversion
+    record or an earlier results folder (recovery owns those), when a link is on the way, or (verify_source) when
+    the stage was not read from the run's export as it is now."""
+    nd = Path(nd)
+    stage = nd / CONVERT_DIR
+    if _is_link(nd) or _is_link(nd.parent):
+        raise ValueError("the network run folder is a link")
+    if (nd / JOURNAL).exists() or (nd / OLD_DIR).exists():
+        raise ValueError(f"its conversion reached its install ({JOURNAL} or {OLD_DIR} is there); "
+                         "only finishing or undoing that conversion may change it")
+    if _is_link(stage):
+        raise ValueError(f"{CONVERT_DIR} is a link")
+    if not stage.is_dir():
+        raise ValueError(f"there is no {CONVERT_DIR} folder")
+    if verify_source:
+        man = export_manifest(nd)
+        if man is None:
+            raise ValueError("its export is not whole, so the conversion's source can't be checked")
+        try:
+            fp = _source(nd, man)[0]
+        except (ValueError, OSError) as e:
+            raise ValueError(f"its export is not intact ({e})") from None
+        try:
+            src = json.loads((stage / "source.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            raise ValueError(f"{CONVERT_DIR}/source.json is missing or unreadable") from None
+        if src != {"source": fp}:
+            raise ValueError(f"{CONVERT_DIR} was not read from the run's export as it is now")
+    return _stage_files(stage)
+
+
+def _drop_stage(nd):
+    """Remove a pre-install stage's own files, the marker last; folders only when empty. Returns the unknown
+    entries kept (nothing of them is removed)."""
+    stage = Path(nd) / CONVERT_DIR
+    if not stage.is_dir() or _is_link(stage):
+        return []
+    owned, unknown = _stage_files(stage)
+    stuck = False
+    for p in sorted(owned, key=lambda q: q.name == "source.json"):
+        if stuck and p.name == "source.json":
+            break                                       # the marker stays while anything of it is left
+        try:
+            p.unlink(missing_ok=True)
+        except OSError:
+            stuck = True
+    for d in (stage / "findings", stage):
+        try:
+            d.rmdir()
+        except OSError:
+            pass
+    return unknown
+
+
+def _free_bytes(p):
+    try:
+        return int(shutil.disk_usage(str(p)).free)
+    except OSError:
+        return 0
+
+
+FREE_RESERVE = 512 * 2**20     # free disk an explicit conversion never eats into (the compactor's own reserve)
+
+
+def _room_why(nd, need):
+    """Why the conversion stops for disk room now ('' when it may go on): what the next step may write plus the
+    reserve must be free. Its stage is kept and the next explicit conversion resumes it."""
+    free = _free_bytes(nd)
+    if free >= FREE_RESERVE + need:
+        return ""
+    return (f"free disk space ran low ({free / 2**20:,.0f} MB free, about {(FREE_RESERVE + need) / 2**20:,.0f} MB "
+            "wanted for its next step); its progress is kept and resumed next time")
+
+
+def _fsize(p):
+    try:
+        return Path(p).stat().st_size
+    except OSError:
+        return 0
+
+
 def export_run(nd):
     """An export-era run to convert, or one whose conversion is not finished yet."""
     return export_manifest(nd) is not None or (Path(nd) / JOURNAL).is_file()
@@ -760,7 +884,7 @@ def _cleanup(nd, j, out, log):
     (nd / JOURNAL).unlink()
 
 
-def convert_export(run_dir, stop=None, log=None, after_window=None):
+def convert_export(run_dir, stop=None, log=None, after_window=None, *, recover_only=False):
     """An export-era run (its windows' part files in export/) to what a window-by-window run keeps: each window's
     rows go through the same sink a pull uses, into a store beside the run (bound to the export it was read from);
     the analysis, attack store, report and findings are rebuilt from it. Only when every window was read with
@@ -774,7 +898,11 @@ def convert_export(run_dir, stop=None, log=None, after_window=None):
     unchanged); after_window() is called after each newly committed window (never for one committed before) and
     stops it the same way when it returns False, so a job yields after one window, the last one included, before
     the rebuild; it is called again after each phase of the final rebuild, which the next call resumes after the
-    phases already done. Returns {converted, removed, aborted, failed, reason}."""
+    phases already done. Before each window and each phase of the final rebuild it checks the disk has room for
+    that step (_room_why) and stops, kept, when it has not. recover_only: only what an earlier conversion left
+    half done is settled (an unfinished install undone, a proven removal finished); nothing is converted, and an
+    installed conversion waits for an explicit one to prove and finish it. Returns {converted, removed, aborted,
+    failed, reason}."""
     from voyager import findings_store
     from voyager.network.merge import _rows
     log = log or (lambda m: None)
@@ -784,7 +912,7 @@ def convert_export(run_dir, stop=None, log=None, after_window=None):
 
     def fail(why, drop_stage=True):
         if drop_stage:
-            shutil.rmtree(stage, ignore_errors=True)
+            _drop_stage(nd)
         log(f"Network run {nd.name} not converted: {why}; it is kept as it was")
         return {**out, "failed": True, "reason": why}
 
@@ -810,8 +938,15 @@ def convert_export(run_dir, stop=None, log=None, after_window=None):
             if why:
                 return fail(why, drop_stage=False)
             j = None
+            if recover_only:
+                return {**out, "recovered": True, "reason": "an unfinished install was undone; the run is as it was"}
     if j is not None and j["state"] == "cleaning":
         return clean(j)
+    if recover_only:
+        if j is not None:
+            return {**out, "waiting": True,
+                    "reason": "its conversion is installed and waits for an explicit conversion to prove and finish it"}
+        return out
     man = export_manifest(nd)
     if man is None:
         return fail("its conversion record has no export to finish", drop_stage=False) if j is not None else out
@@ -831,11 +966,15 @@ def convert_export(run_dir, stop=None, log=None, after_window=None):
             except (OSError, ValueError):
                 same = False
             if not same:                                # read from an export that changed since: start over
-                shutil.rmtree(stage)
+                kept = _drop_stage(nd)
+                if kept:
+                    return fail(f"{CONVERT_DIR} holds files the conversion did not make "
+                                f"({', '.join(p.name for p in kept)}); they are kept", drop_stage=False)
         stage.mkdir(exist_ok=True)
         _write_json(stage / "source.json", src)
         # The preservation guard covers all earlier evidence, even non-attack units.
         sink = NetworkSink(stage, log, same_site_precision=not any((nd / name).exists() for name in _ASIDE))
+        short = ""
         try:
             for w in man["windows"]:
                 if sink.done(w["n"]):
@@ -844,6 +983,10 @@ def convert_export(run_dir, stop=None, log=None, after_window=None):
                     return {**out, "aborted": True, "reason": "stopped between windows; resumed next time"}
                 want = int(w.get("records") or 0)
                 part = parts.get(w.get("file")) if w.get("file") else None
+                why = _room_why(nd, 2 * (part.size if part is not None else 0))
+                if why:
+                    log(f"Network run {nd.name} conversion stopped: {why}")
+                    return {**out, "aborted": True, "reason": why}
                 sink.begin(w)
                 n, batch = 0, []
                 for r in _rows(part) if part is not None else ():
@@ -855,16 +998,34 @@ def convert_export(run_dir, stop=None, log=None, after_window=None):
                 sink.rows(batch)
                 if n != want:
                     sink.abort(w)
-                    return fail(f"window {w['n']} has {n:,} rows, its export saved {want:,}")
+                    short = f"window {w['n']} has {n:,} rows, its export saved {want:,}"
+                    break
                 sink.commit(w, n)
                 if after_window is not None and not after_window():
                     return {**out, "aborted": True, "reason": "stopped after a window; resumed next time"}
         finally:
             sink.close()
+        if short:                                       # dropped once the store is closed
+            return fail(short)
         if not _proven(stage / "stream.db", man):
             return fail("its store does not hold every window")
-        if not refresh(stage, log, final=True, after_phase=after_window):
-            return {**out, "aborted": True, "reason": "stopped in the final rebuild; resumed next time"}
+        low = []
+
+        def phase_room():
+            why = _room_why(nd, 2 * _fsize(stage / "stream.db"))
+            if why:
+                low.append(why)
+                return False
+            return after_window is None or after_window()
+
+        pre = _room_why(nd, 2 * _fsize(stage / "stream.db"))
+        if pre:
+            low.append(pre)
+        if pre or not refresh(stage, log, final=True, after_phase=phase_room):
+            why = low[0] if low else "stopped in the final rebuild; resumed next time"
+            if low:
+                log(f"Network run {nd.name} conversion stopped: {why}")
+            return {**out, "aborted": True, "reason": why}
         why = _preserved(nd, stage, stage / COMPARE_DB)
         if why:
             return fail(why)

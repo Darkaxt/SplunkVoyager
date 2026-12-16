@@ -17,7 +17,8 @@
     <div><a class="b primary" href="{{ url_for('workbench.workspace_page', slug=inv.slug) }}" title="The investigation workspace: the signal canvas, the live report and the timeline, in sync; add or drop key entities, mark episodes as baseline, export the report">Workspace</a>
     <a class="b" id="inv-report" target="_blank" href="/inv/{{ inv.slug }}/files/{{ inv.report or 'entities/incident_report.html' }}" {% if not inv.report %}hidden{% endif %} title="One report of the investigation: what happened, summary, timeline, steps with their evidence, credentials found, anomalous activity, logons, indicators. Every job that changes it writes it again">Report</a>
     <a class="b" id="inv-workbook" href="/inv/{{ inv.slug }}/files/{{ inv.workbook or 'entities/incident_events.xlsx' }}" {% if not inv.workbook %}hidden{% endif %} title="Every row behind the report in one Excel file: findings, events, anomalous windows, logon events, every entity of the mapped values, every network run's findings">Workbook</a>
-    <button id="inv-compact" hidden title="Convert legacy runs and compact mapper.db while preserving all relevant events and raw proof">Compact storage</button>
+    <button id="inv-compact" hidden title="Return space: drop duplicate examples and raw files proven covered, keeping every event and the report unchanged. Never converts old network runs">Compact storage</button>
+    <button id="inv-convert" hidden title="Convert old (export-era) network runs to the window-by-window store. Uses extra disk while it runs; the export is removed only when the converted results are proven">Convert old network runs…</button>
     <button class="danger" id="inv-rebuild">Rebuild investigation…</button>
     <button class="danger" id="inv-delete" title="Stops its jobs and removes all its data">Delete investigation</button></div>
   </div>
