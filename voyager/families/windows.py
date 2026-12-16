@@ -22,16 +22,18 @@ def _endpoint_xml(raw):
         root = ET.fromstring(raw[start.start():])
     except ET.ParseError:
         return None
-    machine = root.find("{*}MachineInfo")
-    if machine is None:
+    machines = root.findall("{*}MachineInfo")
+    if not machines:
         return None
-    computer = machine.findtext("{*}MachineName", "").strip()
-    os_name = machine.findtext("{*}OSName", "").strip()
-    events = [record for section in root if section is not machine for record in (section, *section)
-              if record.find("{*}EventID") is not None and record.find("{*}Severity") is not None]
-    if len(events) != 1 or computer.lower() in SKIP or not _WINDOWS_OS.match(os_name):
-        return {}       # agent log without a provable Windows endpoint/event; do not treat as native XML
-    eid = events[0].findtext("{*}EventID", "").strip()
+    events = root.findall("{*}Agent/{*}Event")
+    if len(machines) != 1 or len(events) != 1:
+        return {}       # no unique endpoint context; do not treat this as native XML
+    computer = machines[0].findtext("{*}MachineName", "").strip()
+    os_name = machines[0].findtext("{*}OSName", "").strip()
+    event = events[0]
+    if computer.lower() in SKIP or not _WINDOWS_OS.match(os_name) or event.find("{*}Severity") is None:
+        return {}
+    eid = event.findtext("{*}EventID", "").strip()
     return {"computer": computer, "endpoint_event_id": eid} if _ID.fullmatch(eid) else {}
 
 _SECTION = re.compile(r"^([A-Z][^:\t]*):\s*$")
@@ -97,7 +99,7 @@ class Windows(Family):
         '<EventID[^>]*>\\d{1,5}<',
         '\\bMicrosoft-Windows-[A-Za-z-]+',
     )
-    version = 6
+    version = 7
     fields = ("event_id", "endpoint_event_id", "computer", "channel", "target_account", "target_domain", "subject_account",
               "subject_domain", "subject_logon_id", "target_logon_id", "logon_type", "auth_package",
               "logon_process", "lm_package", "key_length", "elevated_token", "impersonation_level",

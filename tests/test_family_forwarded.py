@@ -58,6 +58,17 @@ def test_forwarded_endpoint_xml_scoped_to_machine_and_agent(encode):
 
 
 @pytest.mark.parametrize('encode', [str, _base64, _percent], ids=['plain', 'base64', 'percent'])
+@pytest.mark.parametrize('raw', [
+    _WIN.replace('</MachineInfo>', '</MachineInfo><MachineInfo><MachineName>other.example</MachineName>'
+                 '<OSName>Unix workstation</OSName></MachineInfo>'),
+    _WIN.replace('<Agent release="2.3"><Event>', '<Settings><Rule>')
+        .replace('</Event></Agent>', '</Rule></Settings>'),
+], ids=['ambiguous-machine', 'non-event'])
+def test_forwarded_endpoint_rejects_unscoped_context(encode, raw):
+    assert read({'_raw': encode(raw)}) == (None, None)
+
+
+@pytest.mark.parametrize('encode', [str, _base64, _percent], ids=['plain', 'base64', 'percent'])
 def test_forwarded_nameserver_severity_slot(encode):
     _selection([encode(header + message) for header, message, *_ in _DNS], 'app')
     for header, message, level, component in _DNS:
