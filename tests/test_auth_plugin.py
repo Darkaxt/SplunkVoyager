@@ -1,7 +1,8 @@
 """Stage 6 (P2, P5 for auth): the authentication analysis as the `auth` plugin gives the outputs Release 4 gave.
 
 GOLDEN was computed from the Release 4 code (voyager/auth_analysis.py, bf_check.py, auth_samples.py at 9960548)
-on tests/auth_fixture.py's dump with outputs() below, before the code moved.
+on tests/auth_fixture.py's dump with outputs() below, before the code moved. The report's since Release 18.90, whose
+account summaries also say whether a lock was followed by an unlock (unlocked_after_lock): its only difference.
 """
 import hashlib
 import json
@@ -21,7 +22,7 @@ import auth_fixture  # noqa: E402
 TITLE = "Golden <auth> & co"
 
 GOLDEN = {                  # from the Release 4 code; see the module docstring
-    "report": "2161722d03f1e37305e97e85f10f2e599cd3d4afa385728be5dd8dbf16a4cee1",
+    "report": "b4ade6d08eef4057731eecdbb42dfe674cc9ed20558970fa139403c47db89452",
     "rows": 23,
     "xlsx": "720c4b5191a640a1b86f62f316ca981caa64898b2deadda897861dfece79e1e5",
     "bf": "1d105ab2d3123e9877479405a5bc8e85a4e32eab03f00add9223df936c289aab",
