@@ -49,7 +49,8 @@ OBS_TABLES = ("""CREATE TABLE IF NOT EXISTS an_obs(
               "CREATE TABLE IF NOT EXISTS an_key(id INTEGER PRIMARY KEY CHECK (id = 1), k BLOB NOT NULL)")
 MODULE_TABLES = ("an_obs", "an_cov", "an_win")       # rows per run; an_evidence goes with the last citation
 UNREAD = {"error": "a family failed on it", "oversized": "too large to decode",
-          "not_read": "in a format no family reads"}     # not_read: only for a module whose unread_hint it matched
+          "not_read": "in a format no family reads",     # not_read: only for a module whose unread_hint it matched
+          "lacking": "without the account or outcome the module needs"}   # observe() said so of its own record
 UNKNOWN_TYPE = ""           # a reading whose family names no event type
 
 
@@ -117,6 +118,16 @@ def consumes_error(a):
     for hook in ("findings", "facts", "coverage", "open", "drop"):
         if not callable(getattr(a, hook, None)):
             return f"{hook} must be a method"
+    for attr in ("prefilter", "unread_hint"):            # #56: compiled once here, so a bad one is rejected here
+        v = getattr(a, attr, None)
+        if v is None:
+            continue
+        if not isinstance(v, str):
+            return f"{attr} must be a regular expression (text) or None"
+        try:
+            re.compile(v)
+        except re.error as e:
+            return f"{attr} is not a valid regular expression ({e})"
     return ""
 
 

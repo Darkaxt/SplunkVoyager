@@ -29,9 +29,10 @@ class BrokenAnalyzer:
     description = ""
     labels = {}
 
-    def __init__(self, name, path, error):
+    def __init__(self, name, path, error, declared_module=False):
         self.name, self.path, self.error = name, str(path), error
         self.title = name
+        self.declared_module = declared_module   # #56: a module rejected for its declaration: coverage unavailable
 
     def selects(self, event):
         return False
@@ -65,7 +66,8 @@ def _take(mod, key, path, found):
     elif a.name in found:
         found[key] = BrokenAnalyzer(key, path, f"analyzer name {a.name!r} is already used by {found[a.name]!r}")
     elif err := _declaration_error(a):
-        found[key] = BrokenAnalyzer(key, path, err)
+        sys.stderr.write(f"analyzer {key}: rejected ({err})\n")
+        found[key] = BrokenAnalyzer(key, path, err, declared_module=bool(getattr(a, "module", False)))
     elif a.module and a.name in _reserved():
         found[key] = BrokenAnalyzer(key, path, f"analyzer name {a.name!r} is reserved for the incident report's own "
                                                "coverage row")

@@ -7,11 +7,12 @@ packages/<identity-provider>/data_stream/system (ingest_pipeline/default.yml: th
 types, event.outcome from outcome.result; the MFA activity of its _dev/test/pipeline samples), after
 ocsf/ocsf-schema 8f2d17b events/iam/authentication.json."""
 import hashlib
+import ipaddress
 import json
 
 from voyager.analyzers.base import Analyzer
 
-# the provider's event types (eventType) the module reads: an MFA challenge, and a session's start and end
+# the provider's event types (its eventType field) the module reads: an MFA challenge, and a session's start and end
 MFA_STEP = "user.authentication.auth_via_mfa"
 SESSION_START, SESSION_END = "user.session.start", "user.session.end"
 # event.outcome from outcome.result, lower-cased: success or allow is a success, failure or deny a failure, anything
@@ -19,10 +20,23 @@ SESSION_START, SESSION_END = "user.session.start", "user.session.end"
 OUTCOME = {"success": "success", "allow": "success", "failure": "failure", "deny": "failure"}
 # one account's MFA challenges in one source more than an hour apart are separate episodes (a time window, not a cap)
 EPISODE_GAP = 3600.0
+# the provider's record shape (the pinned pipeline's eventType of a sign-in or session, or its authenticationContext)
+SHAPE = r'"eventType"\s*:\s*"user\.(?:authentication|session)\.|authenticationContext'
 
 
 def _plural(n, word):
     return f"{n:,} {word}" + ("" if n == 1 else "s")
+
+
+def _address(v):
+    """A client address in one spelling (IPv6 compressed), so equal addresses compare equal; other text as written."""
+    v = str(v or "").strip()
+    if not v:
+        return None
+    try:
+        return ipaddress.ip_address(v).compressed
+    except ValueError:
+        return v
 
 
 class Identity(Analyzer):
@@ -32,41 +46,53 @@ class Identity(Analyzer):
     listed = False
     consumes = {"app": None}
     keeps = ("authentication", "session_use")
-    # every record it keeps names the MFA activity or carries a session id (each App session key holds "session")
-    prefilter = r"auth_via_mfa|session"
-    # the provider's own record shape (the pinned pipeline's eventType and authenticationContext): one of these no
-    # family reads (a SAML sign-in, for one) leaves the module's coverage not measured, never a clean zero
-    unread_hint = r'authenticationContext|"eventType"\s*:\s*"user\.'
+    # #49: only the provider's record shape is read (a line that only holds a word like "session" is not)
+    prefilter = SHAPE
+    # a record of that shape no family reads (a SAML sign-in, for one): not measured, never a clean zero
+    unread_hint = SHAPE
+
+    @staticmethod
+    def _typed(f):
+        """The record's step from its structured eventType alone (#52; never another key or a word in the text):
+        "mfa", "start", "end", "use" (another event type of a record carrying a session), or None."""
+        event = str(f.get("event") or "").strip()
+        if event == MFA_STEP:
+            return "mfa"
+        if event in (SESSION_START, SESSION_END):
+            return "start" if event == SESSION_START else "end"
+        return "use" if event and str(f.get("session") or "").strip() else None
+
+    def wants(self, r):
+        """Only the provider's identity records are eligible: a reading of another record (an application line
+        that mentions a session) is not this module's at all."""
+        return super().wants(r) and self._typed(r["fields"]) is not None
 
     def observe(self, con, run, r):
         f = r["fields"]
-        action = str(f.get("action") or "")
+        step = self._typed(f)
         user = str(f.get("user") or "").strip()
         outcome = OUTCOME.get(str(f.get("outcome") or "").strip().lower(), "unknown")
         session = str(f.get("session") or "").strip()
-        if not user or outcome == "unknown" or r["t"] is None:
+        if not user or r["t"] is None or outcome == "unknown" and step != "end":
+            return "lacking"                                    # an identity record it cannot tell: never a zero
+        if step in ("start", "use") and outcome != "success":   # a failed open or use: no session to follow
             return False
-        if action == MFA_STEP:
-            kind, step = "authentication", "mfa"
-        elif session and outcome == "success":                  # a session is opened, ended or used: only successes
-            kind = "authentication" if action in (SESSION_START, SESSION_END) else "session_use"
-            step = {SESSION_START: "start", SESSION_END: "end"}.get(action, "use")
-        else:
-            return False
+        kind = "session_use" if step == "use" else "authentication"
         keys = {"principal": user.lower(), "session": self.scoped(con, "session", session) if session else None}
-        body = {"step": step, "action": action, "outcome": outcome, "client": f.get("client_ip") or None, "user": user,
-                "idx": r["idx"], "st": r["st"], "rec": _record(r)}
+        body = {"step": step, "action": str(f.get("event")), "classified_by": "eventType", "outcome": outcome,
+                "client": _address(f.get("client_ip")), "user": user, "idx": r["idx"], "st": r["st"],
+                "rec": _record(r)}
         self.keep(con, run, r, kind, body, keys)                # proof: the pull's own record (eid, ref), no copy
         return True
 
     def _seen(self, entities_dir):
-        """The kept observations once per record: a plain and a decoded copy of one record (the same text read at
-        the same time) are one; two records are two."""
+        """The kept observations once per record, in time and then arrival order: a plain and a decoded copy of
+        one record (the same text read at the same time) are one; two records are two."""
         out = {}
         for o in self.observations(entities_dir):
             b = o["body"]
             out.setdefault((b["idx"], b["st"], o["kind"], o["t"], b["rec"]), o)
-        return sorted(out.values(), key=lambda o: (o["t"], o["body"]["rec"]))
+        return list(out.values())
 
     def findings(self, entities_dir):
         seen = self._seen(entities_dir)
@@ -80,24 +106,33 @@ class Identity(Analyzer):
         return out.values()
 
     def _mfa(self, seen):
-        """Per source, account and episode, in order: each acceptance after denials, and denials none followed."""
+        """Per source, account and episode, in order: each acceptance after denials (the ones strictly before it,
+        and the ones at its very instant said to be at the same time), and denials none followed."""
         out = []
         rows = [o for o in seen if o["body"]["step"] == "mfa"]
         for group in self._groups(rows, lambda o: (o["body"]["idx"], o["body"]["st"], o["keys"]["principal"])):
+            instants = []
+            for o in group:                                     # records of one instant together, in arrival order
+                if instants and instants[-1][0]["t"] == o["t"]:
+                    instants[-1].append(o)
+                else:
+                    instants.append([o])
             pending, last = [], None
-            for o in group + [None]:
-                if o is None or last is not None and o["t"] - last > EPISODE_GAP:
+            for batch in instants + [None]:
+                if batch is None or last is not None and batch[0]["t"] - last > EPISODE_GAP:
                     if pending:
                         out.append(self._denied(pending))
                     pending = []
-                if o is None:
+                if batch is None:
                     break
-                last = o["t"]
-                if o["body"]["outcome"] == "failure":
-                    pending.append(o)
-                elif pending:
-                    out.append(self._accepted(pending, o))
+                last = batch[0]["t"]
+                denied = [o for o in batch if o["body"]["outcome"] == "failure"]
+                accepted = [o for o in batch if o["body"]["outcome"] == "success"]
+                if accepted and (pending or denied):
+                    out.append(self._accepted(pending, denied, accepted[0]))
                     pending = []
+                elif not accepted:
+                    pending += denied
         return out
 
     @staticmethod
@@ -108,13 +143,23 @@ class Identity(Analyzer):
     def _clients(rows):
         return sorted({o["body"]["client"] for o in rows if o["body"]["client"]})
 
-    def _accepted(self, denied, after):
+    def _accepted(self, before, same, after):
         who = after["body"]["user"]
-        return {"rule": "identity.mfa_after_denials", "severity": "high",
-                "title": f"MFA accepted for {who} after {_plural(len(denied), 'denied attempt')}",
+        if not same:
+            how = f"after {_plural(len(before), 'denied attempt')}"
+            detail = f"{_plural(len(before), 'MFA challenge')} denied, then one accepted"
+        elif not before:
+            how = f"with {_plural(len(same), 'denied attempt')} at the same time"
+            detail = f"{_plural(len(same), 'MFA challenge')} denied at the same instant as the accepted one"
+        else:
+            how = f"after {_plural(len(before), 'denied attempt')}, {len(same):,} more at the same time"
+            detail = (f"{_plural(len(before), 'MFA challenge')} denied, then one accepted with {len(same):,} more "
+                      f"denied at the same instant")
+        denied = before + same
+        return {"rule": "identity.mfa_after_denials", "severity": "high", "title": f"MFA accepted for {who} {how}",
                 "t0": denied[0]["t"], "t1": after["t"], "count": len(denied) + 1, "accounts": [who],
                 "addresses": self._clients(denied + [after]), "criterion": "an MFA challenge accepted after denied ones",
-                "detail": f"{_plural(len(denied), 'MFA challenge')} denied, then one accepted", **self._where(after)}
+                "detail": detail, **self._where(after)}
 
     def _denied(self, denied):
         who = denied[0]["body"]["user"]
@@ -125,36 +170,36 @@ class Identity(Analyzer):
                 **self._where(denied[0])}
 
     def _sessions(self, seen):
-        """Per source, account and session, in order: uses after its observed open, from another address."""
+        """Per source, account and session, in order, each opening its own span (a new start replaces it, an end
+        closes it whatever its result): the uses after that opening from an address other than its own."""
         out = []
         rows = [o for o in seen if o["keys"]["session"] and o["body"]["step"] in ("start", "end", "use")]
         for group in self._groups(rows, lambda o: (o["body"]["idx"], o["body"]["st"], o["keys"]["principal"],
                                                    o["keys"]["session"])):
             opened, new = None, []
-            for o in group:
-                step = o["body"]["step"]
-                if step == "start":
-                    opened = o
-                elif step == "end":
-                    opened = None
+            for o in group + [None]:
+                step = o["body"]["step"] if o is not None else "end"
+                if step in ("start", "end"):
+                    if new:
+                        out.append(self._span(opened, new))
+                    opened, new = (o if step == "start" else None), []
                 elif opened is not None and o["t"] > opened["t"] and o["body"]["client"] \
                         and o["body"]["client"] != opened["body"]["client"]:
-                    new.append((opened, o))
-            if not new:
-                continue
-            origin = new[0][0]["body"]["client"] or "an unrecorded address"
-            addrs = list(dict.fromkeys(o["body"]["client"] for _, o in new))
-            who = new[0][1]["body"]["user"]
-            out.append({"rule": "identity.session_new_address", "severity": "high",
-                        "title": f"Session of {who} used from {len(addrs):,} new addresses"
-                                 if len(addrs) > 1 else f"Session of {who} used from a new address",
-                        "t0": new[0][1]["t"], "t1": new[-1][1]["t"], "count": len(new), "accounts": [who],
-                        "addresses": list(dict.fromkeys([origin] + addrs)),
-                        "criterion": "one session used, after it was opened, from a client address other than the "
-                                     "one it was opened from",
-                        "detail": f"opened from {origin}, then used from {', '.join(addrs)}",
-                        **self._where(new[0][1])})
+                    new.append(o)
         return out
+
+    def _span(self, opened, new):
+        origin = opened["body"]["client"] or "an unrecorded address"
+        addrs = list(dict.fromkeys(o["body"]["client"] for o in new))
+        who = new[0]["body"]["user"]
+        return {"rule": "identity.session_new_address", "severity": "high",
+                "title": f"Session of {who} used from {len(addrs):,} new addresses"
+                         if len(addrs) > 1 else f"Session of {who} used from a new address",
+                "t0": new[0]["t"], "t1": new[-1]["t"], "count": len(new), "accounts": [who],
+                "addresses": list(dict.fromkeys([origin] + addrs)),
+                "criterion": "one session used, after it was opened, from a client address other than the one it "
+                             "was opened from",
+                "detail": f"opened from {origin}, then used from {', '.join(addrs)}", **self._where(new[0])}
 
     def analyze(self, events, out_dir, options):
         return ""

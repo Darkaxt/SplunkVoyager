@@ -276,10 +276,10 @@ class App(Family):
         '(?i)\\w*(?:event|operation|action|category)(?:_?type|_?name)?\\"\\s*:\\s*\\"[A-Za-z][\\w.-]*\\".*\\"\\w*(?:client|remote|source|src)\\w*\\"\\s*:\\s*\\"[0-9a-f:]',
         '(?i)\\"\\w*(?:client|remote|source|src)\\w*\\"\\s*:\\s*\\"[0-9a-f:].*\\w*(?:event|operation|action|category)(?:_?type|_?name)?\\"\\s*:\\s*\\"[A-Za-z]',
     )
-    version = 20                # an identity provider's outcome.result and external session id (module 1)
+    version = 20                # an identity provider's eventType, outcome.result and external session id
     explicit_json_paths = True
     fields = ("time", "level", "thread", "component", "message", "user", "client_ip", "url", "session", "error",
-              "action", "object", "outcome")
+              "action", "object", "outcome", "event")
     identity_fields = ("user", "client_ip")
     aliases = {
         "time": ("time", "timestamp", "@timestamp", "@t", "msg@time", "event@timestamp", "ts", "timestamp_iso",
@@ -303,6 +303,8 @@ class App(Family):
         "object": ("content.fields.proc.cmdline", "content.fields.fd.name", "content.fields.ka.target.name"),
         # the record's own result word (elastic/integrations 3b8ed43, identity-provider system pipeline: outcome.result)
         "outcome": ("outcome.result",),
+        # the record's own structured event type (the same pipeline's eventType), whatever other key names an action
+        "event": ("eventType",),
     }
     text_labels = frozenset({"log header", "message context", "exception class", "trace row", "audit record"})
 
@@ -733,6 +735,9 @@ def _sign_in(raw):
     if not isinstance(ev, dict):
         return ()
     got, users = {}, {}
+    # an authoritative eventType decides the action: a generic action-like key never overrides it, whatever its place
+    if isinstance(et := ev.get("eventType"), str) and _EVENT_WORD.fullmatch(et.strip()):
+        got["action"] = et.strip()
     for k, v in ev.items():
         if not isinstance(v, str) or not v.strip() or v.strip().lower() in SKIP:
             continue

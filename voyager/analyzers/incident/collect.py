@@ -231,6 +231,9 @@ def _modules(ed, res):
     from voyager import analyzers
     from voyager.analyzers.incident import coverage
     facts, n = [], 0
+    for name, a in sorted(analyzers.installed().items()):   # #56: a module rejected at discovery is unavailable
+        if a.broken and getattr(a, "declared_module", False):
+            res["coverage"][name] = coverage.make(name, failed=1, reason="unavailable: its declaration was rejected")
     for a in analyzers.modules():
         try:
             steps, fs, cov = _module_result(a, ed)

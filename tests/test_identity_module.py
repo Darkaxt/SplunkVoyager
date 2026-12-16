@@ -23,14 +23,21 @@ SID, TOK = "fixture-session-01", "fixture-token-01"
 
 
 def rec(dt, action, user="alice@example.net", ip="198.51.100.10", result="SUCCESS", session=None, **extra):
-    """An invented provider record dt seconds after T0 (no outcome when result is None)."""
-    d = {"eventType": action, "username": user, "client_ip": ip}
+    """An invented provider record dt seconds after T0, shaped as the pinned pipeline's samples (eventType,
+    outcome.result, authenticationContext.externalSessionId); no account when user is None, no outcome when result is
+    None."""
+    d = {"eventType": action, "client_ip": ip}
+    if user is not None:
+        d["username"] = user
     if result is not None:
         d["outcome"] = {"result": result}
     if session:
-        d["session_id"] = session
+        d["authenticationContext"] = {"externalSessionId": session}
     d.update(extra)
     return dt, json.dumps(d, separators=(",", ":"))
+
+
+FORMS = ("plain", "base64", "url")
 
 
 def wire(raw, form):
@@ -290,6 +297,123 @@ class ScopedKeyTest(_Case):                                          # #50
             con.close()
         self.assertEqual(kept, {later})
         self.assertEqual(len(self.findings()), 2)
+
+
+class AuditRoundThreeTest(_Case):
+    """The Auditor's reproductions at e84fd70, each in plain, Base64 and URL copies."""
+
+    def each_form(self, records, check):
+        for form in FORMS:
+            with self.subTest(form=form):
+                self.setUp()
+                self.pull("a", [ev(r, form) for r in records])
+                check()
+
+    def detail(self):
+        return sorted(f["detail"] for f in self.identity.findings(self.ed))
+
+    def test_49_a_line_that_only_holds_a_word_is_not_eligible_and_is_never_read(self):
+        lines = [(i, f"2026-10-20 08:00:{i:02d} INFO [main] pool.Sessions - session pool ready") for i in range(3)]
+        reads = mock.Mock(wraps=abase.reading_status)
+
+        def check():
+            cov = self.identity.coverage(self.ed)
+            self.assertEqual((cov["status"], cov["eligible"]), ("unobserved", 0))
+        with mock.patch.object(abase, "reading_status", reads):
+            self.each_form(lines, check)
+        self.assertEqual(reads.call_count, 0)
+
+    def test_49_an_identity_record_without_its_account_or_outcome_is_incomplete(self):
+        for name, record in (("no account", rec(0, MFA, user=None, result="FAILURE")),
+                             ("no outcome", rec(0, MFA, result=None))):
+            def check():
+                cov = self.identity.coverage(self.ed)
+                self.assertEqual(cov["status"], "incomplete", name)
+                # read without the field it needs, or (no account) not read by any family at all
+                self.assertRegex(cov["reason"], r"without the account or outcome|no family reads")
+                self.assertEqual(self.titles(), [])
+            self.each_form([record], check)
+
+    def test_52_only_the_structured_event_type_classifies(self):
+        shadow = json.dumps({"action": MFA, "eventType": "repository.push", "username": "alice@example.net",
+                             "client_ip": "198.51.100.10", "outcome": {"result": "SUCCESS"}}, separators=(",", ":"))
+        r = abase.reading_status(ev((60, shadow)))[0]
+        self.assertEqual(r["fields"].get("action"), "repository.push")      # the App family: eventType decides
+        self.each_form([rec(0, MFA, result="FAILURE"), (60, shadow)],
+                       lambda: self.assertEqual(self.titles(), ["MFA denied for alice@example.net"]))
+
+    def test_53_equivalent_ipv6_spellings_are_one_address(self):
+        self.each_form([rec(0, "user.session.start", ip="2001:db8::1", session=SID),
+                        rec(60, "session.reuse", ip="2001:0db8:0000:0000:0000:0000:0000:0001", session=SID)],
+                       lambda: self.assertEqual(self.titles(), []))
+
+    def test_53_each_opening_is_its_own_span(self):
+        a, b = "198.51.100.10", "203.0.113.10"
+        self.each_form([rec(0, "user.session.start", ip=a, session=SID), rec(60, "session.reuse", ip=b, session=SID),
+                        rec(120, "user.session.start", ip=b, session=SID), rec(180, "session.reuse", ip=a, session=SID)],
+                       lambda: self.assertEqual(self.detail(), [f"opened from {a}, then used from {b}",
+                                                                f"opened from {b}, then used from {a}"]))
+
+    def test_53_an_end_with_no_result_still_closes_the_session(self):
+        self.each_form([rec(0, "user.session.start", session=SID), rec(30, "user.session.end", result=None, session=SID),
+                        rec(60, "session.reuse", ip="203.0.113.10", session=SID)],
+                       lambda: self.assertEqual(self.titles(), []))
+
+    def test_54_denials_at_the_acceptance_instant_are_said_to_be_at_the_same_time(self):
+        same = [rec(0, MFA, result="FAILURE", uuid=f"e-0{i}") for i in range(1, 6)] + [rec(0, MFA)]
+
+        def check():
+            got = self.identity.findings(self.ed)
+            self.assertEqual([(f["title"], f["count"]) for f in got],
+                             [("MFA accepted for alice@example.net with 5 denied attempts at the same time", 6)])
+        self.each_form(same, check)
+        mixed = [rec(0, MFA, result="FAILURE", uuid="e-01"), rec(0, MFA, result="FAILURE", uuid="e-02"),
+                 rec(60, MFA, result="FAILURE", uuid="e-03"), rec(60, MFA)]
+
+        def check_mixed():
+            got = self.identity.findings(self.ed)
+            self.assertEqual([(f["title"], f["count"]) for f in got],
+                             [("MFA accepted for alice@example.net after 2 denied attempts, 1 more at the same "
+                               "time", 4)])
+        self.each_form(mixed, check_mixed)
+
+
+class BrokenDeclarationTest(_Case):                                  # #56
+    BODY = ("from voyager.analyzers.base import Analyzer\n\n\nclass A(Analyzer):\n    name = {name!r}\n"
+            "    consumes = {{'app': None}}\n    keeps = ('x',)\n    {attr} = {pattern!r}\n\n"
+            "    def observe(self, con, run, r):\n        return False\n\n\nANALYZER = A()\n")
+
+    def test_a_regex_that_does_not_compile_is_rejected_at_discovery_and_shown_unavailable(self):
+        folder = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, folder, True)
+        for name, attr in (("bad_pre", "prefilter"), ("bad_hint", "unread_hint")):
+            (folder / f"{name}.py").write_text(self.BODY.format(name=name, attr=attr, pattern="(session"),
+                                               encoding="utf-8")
+        found = analyzers.discover(folder)
+        for name, attr in (("bad_pre", "prefilter"), ("bad_hint", "unread_hint")):
+            self.assertTrue(found[name].broken, name)
+            self.assertIn(attr, found[name].error)
+        with mock.patch.object(analyzers, "installed", return_value=found):
+            self.pull("a", [ev(r) for r in STORY])
+            from voyager.analyzers.incident import collect
+            cov = collect.prepare(self.ed)[0]["coverage"]
+        self.assertEqual(cov["identity"]["status"], "complete")
+        for name in ("bad_pre", "bad_hint"):
+            self.assertEqual(cov[name]["status"], "failed")
+            self.assertIn("unavailable", cov[name]["reason"])
+
+    def test_a_module_whose_hook_raises_leaves_the_others_and_the_pull_going(self):
+        class Raises(type(self.identity)):
+            name = "raises"
+
+            def may_keep(self, raw):
+                raise ValueError("a module's own bug")
+
+        bad = Raises()
+        with mock.patch.object(analyzers, "installed", return_value={"identity": self.identity, "raises": bad}):
+            self.pull("a", [ev(r) for r in STORY])
+            self.assertEqual(len(self.findings()), 2)
+            self.assertEqual(bad.coverage(self.ed)["status"], "failed")
 
 
 if __name__ == "__main__":

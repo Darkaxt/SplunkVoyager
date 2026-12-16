@@ -32,12 +32,16 @@ Fixture values are all invented. Each fixture has checked-in plain, explicitly m
 ## Integration (module 1)
 
 Wired as the built-in typed module `voyager/analyzers/identity` (4i). It reads the App family's identity-provider
-records through `read_view` (plain and encoded forms read the same). Its prefilter (`auth_via_mfa|session`) is
-matched on the raw text and on the shared decoder's views before anything is read, so an event that cannot be one of
-its records costs no reading (#49). The step and the outcome are the provider's own (reuse table above, #52): the MFA
-step is the event type `user.authentication.auth_via_mfa` with an explicit `outcome.result`; a session opens on a
-successful `user.session.start` and ends on `user.session.end`; any other successful record with a session is a use.
-A missing outcome or factor is never a bypass, an acceptance or a denial.
+records through `read_view` (plain and encoded forms read the same). Its prefilter is the provider's record shape
+(an `eventType` of `user.authentication.` or `user.session.`, or `authenticationContext`), matched on the raw text and
+on the shared decoder's views before anything is read, so a line that only holds a word like "session" costs no
+reading and is not eligible (#49). The step comes only from the structured `eventType` field (App `event`; the App
+family's sign-in reading also takes its action from `eventType` when present, so no other action-like key overrides
+it), and the body records `classified_by: eventType` (#52). The MFA step is `user.authentication.auth_via_mfa` with
+an explicit `outcome.result`; a session opens on a successful `user.session.start` and ends on `user.session.end`
+whatever its result; any other provider event type carrying a session is a use. An identity record without its
+account or outcome is not a zero: the module's coverage is incomplete ("without the account or outcome the module
+needs"). A missing outcome or factor is never a bypass, an acceptance or a denial.
 
 It keeps MFA steps and session starts/ends as `authentication` and uses as `session_use`, keyed by principal (lower
 case) and the session's investigation-scoped HMAC reference (`Analyzer.scoped`, key read in the window's transaction,
@@ -46,10 +50,13 @@ is the pull's own record (`eid`, `ref`) (#51). A body names the step, event type
 source and a hash of the text read, so a plain and a decoded copy of one record (same text, same time) count once and
 two records never merge (#54).
 
-MFA steps are grouped per source and account, in order, into episodes (a gap over an hour starts a new one): each
-acceptance after denials is one finding, denials not followed by an acceptance another. A session use counts only
-after that session's observed successful open, by the same account in the same source, from a client address other
-than the open's (#53). A record no family reads (SAML, for one) makes the module's coverage incomplete ("in a format no
+MFA steps are grouped per source and account, in time then arrival order (never by hash), into episodes (a gap
+over an hour starts a new one): each acceptance after denials is one finding, denials not followed by an acceptance
+another. Only denials strictly earlier than the acceptance are "after N denied attempts"; denials at its very instant
+are said to be at the same time, and every distinct one is counted (#54). Each successful session open is its own span
+until the next open or an end: a use counts only within it, after the open, by the same account in the same source,
+from a client address other than the open's; addresses are compared in one spelling (IPv6 compressed), other text as
+written (#53). A record no family reads (SAML, for one) makes the module's coverage incomplete ("in a format no
 family reads"), never a verified zero; events its prefilter rules out are not counted as seen.
 
 Findings (through `collect.module_step`, told in their log source, phase from `phases.RULE_PHASE`):

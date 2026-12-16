@@ -117,8 +117,14 @@ a JSON `\u` escape or a record too large to decode passes). An event no typed mo
 ingests) gets no trusted view and no reading. Otherwise `_observe(e, cand)` builds the event's one reading (a family
 error makes it unread for all, reported once) and hands it to each candidate that `wants` it. `seen` counts only the
 events a module consumes. An event a family raised on (`error`) or too large to decode (`oversized`) is counted for
-each candidate as its own `an_cov` row, never as a clean scan (#37); so is one no family reads (`not_read`) for a
-module whose prefilter it matched, so a format the module cannot read is not measured, never a verified zero. Measured on the identity/DNS/secrets prep fixtures (41 records, 200 passes, through the pipeline gate):
+each candidate as its own `an_cov` row, never as a clean scan (#37); so is one no family reads (`not_read`) that
+matches the module's `unread_hint` (its own records' format), so a format the module cannot read is not measured,
+never a verified zero, and so is a record the module's `observe` returns an `UNREAD` key for (`lacking`: its own
+record without the account or outcome it needs). A module overrides `wants` to make only its own records eligible.
+Both regular expressions are compiled at discovery: one that does not compile rejects the module there, logged, and
+its coverage row reads failed, "unavailable" (#56). Each module's hooks in the sink (`may_keep`, `unread_is_mine`,
+`wants`, `observe`) run isolated: one that raises takes out that module for the pull (failed coverage) and the others
+and the pull go on. Measured on the identity/DNS/secrets prep fixtures (41 records, 200 passes, through the pipeline gate):
 1.0 decode per encoded event and 0 per plain one, with two typed analyzers open; `read` costs about 41 us per plain
 event and 92 (Base64) to 101 (URL) us per encoded one (main 7d74410: 41, 86 and 88 us; the plain-first order tries
 every family on the plain text before decoding; accepted by the manager).
