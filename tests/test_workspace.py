@@ -1354,6 +1354,34 @@ class RouteTest(unittest.TestCase):
         self.assertTrue(r.headers["Content-Disposition"].rstrip('"').endswith(".xlsx"))
         self.assertTrue(r.get_data().startswith(b"PK"))
 
+    def test_a_workbook_another_analysis_replaced_is_never_served(self):
+        """Audit A2/A3: the investigation page's file link and the export serve the workbook only while the file is
+        the one the current generation wrote; a later analysis that replaced it gets 409 on both."""
+        import os
+        from voyager.analyzers.incident import workspace
+        ed = self.wb.INV_ROOT / "case" / "entities"
+        f = ed / "incident_events.xlsx"
+        routes = ("/inv/case/files/entities/incident_events.xlsx", "/inv/case/files/entities/INCIDENT_EVENTS.xlsx",
+                  "/api/inv/case/workspace/export?what=workbook")
+        for r in routes:
+            got = self.client().get(r)
+            self.assertEqual(got.status_code, 200, r)
+            self.assertTrue(got.get_data().startswith(b"PK"))
+            got.close()
+        keep = f.read_bytes()
+
+        def restore():
+            t = ed / "restore.tmp"
+            t.write_bytes(keep)
+            os.replace(t, f)
+            workspace.mark_workbook(ed, workspace.read_bundle(ed)["generation"], os.stat(f))
+        self.addCleanup(restore)
+        t = ed / "next.tmp"                              # the next analysis moved its workbook in, not marked yet
+        t.write_bytes(keep)
+        os.replace(t, f)
+        for r in routes:
+            self.assertEqual(self.client().get(r).status_code, 409, r)
+
     def test_the_workspace_offers_the_export(self):
         page = self.client().get("/investigations/case/workspace").get_data(as_text=True)
         self.assertIn('id="ws-export"', page)

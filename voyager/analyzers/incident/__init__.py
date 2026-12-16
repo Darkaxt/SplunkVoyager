@@ -2211,29 +2211,24 @@ class Incident(Analyzer):
                                                     "cred_type": cr.cred_type(r["value"], r.get("fields") or (), r["verdict"])}
                                                    for r in model.get("creds") or []]))
         cmask = cred_seeds.masker(model["cred_seeds"], ed)
-        _write(out / "incident_report.md", _outside(markdown(title, res, model), "\n## Credentials found", "\n## ",
-                                                    cmask))
-        page = _outside(render_html(title, res, model), "<h2>Credentials found</h2>", "<h2", cmask)
-        _write(out / "incident_report.html", page)
-        plog.emit(f"Stage 5/7 done in {plog.elapsed(t_ren)} (HTML {len(page):,} bytes)")
+        pages = {}
 
-        t_ws = time.perf_counter()
+        def render():
+            """The report as the analysis ends: the workspace save calls it once the snapshot has added the alerts,
+            behaviour and coverage to res (again if storing the proof fails), so the body stored with the generation
+            is the final one (audit A1)."""
+            pages["html"] = _outside(render_html(title, res, model), "<h2>Credentials found</h2>", "<h2", cmask)
+            return body_of(pages["html"])
+
+        from voyager.analyzers.incident import workspace
         plog.emit("Stage 6/7: running workspace deep analyzers & saving workspace...",
                   stage="Incident report: workspace analyzers")
-        from voyager.analyzers.incident import coverage, workspace
         # spec R8: the workspace's one store, its live report; E(h): one generation, committed at once
-        gen, saved = workspace.save(ed, res, model, body_of(page), title=title, log=plog)
-        te_cov = (res.get("coverage") or {}).get("temporal_evidence") or {}
-        if te_cov.get("status") in coverage.INCOMPLETE_STATES or res.get("post_reset_alerts") or res.get("behaviour"):
-            _write(out / "incident_report.md", _outside(markdown(title, res, model), "\n## Credentials found", "\n## ",
-                                                        cmask))
-            page = _outside(render_html(title, res, model), "<h2>Credentials found</h2>", "<h2", cmask)
-            _write(out / "incident_report.html", page)
-            if workspace.update_report_html(ed, body_of(page), res=res, log=plog, generation=gen) is not None:
-                _write(out / "incident_report.md", _outside(markdown(title, res, model), "\n## Credentials found", "\n## ",
-                                                            cmask))
-                page = _outside(render_html(title, res, model), "<h2>Credentials found</h2>", "<h2", cmask)
-                _write(out / "incident_report.html", page)
+        gen, saved = workspace.save(ed, res, model, render, title=title, log=plog)
+        _write(out / "incident_report.md", _outside(markdown(title, res, model), "\n## Credentials found", "\n## ",
+                                                    cmask))
+        _write(out / "incident_report.html", pages["html"])
+        plog.emit(f"Stages 5-6/7 done in {plog.elapsed(t_ren)} (HTML {len(pages['html']):,} bytes)")
         t_wb = time.perf_counter()
         plog.emit("Stage 7/7: writing Excel workbook (incident_events.xlsx)...",
                   stage="Incident report: writing workbook")
@@ -2243,7 +2238,7 @@ class Incident(Analyzer):
         write_workbook(tmp, res, wins, ed, cmask, log=plog, snap=saved)
         os.replace(tmp, out / "incident_events.xlsx")
         if out.resolve() == Path(ed).resolve():
-            workspace.mark_workbook(ed, gen)
+            workspace.mark_workbook(ed, gen, os.stat(out / "incident_events.xlsx"))
         plog.emit(f"Stage 7/7 done in {plog.elapsed(t_wb)}")
         write_facts(out, res, lg_facts)
         ep = model["episodes"]

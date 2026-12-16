@@ -4590,7 +4590,8 @@ def what_happened_narrative(res, model, snap, ep=None):
 def save(ed, res, model, report_html=None, title=None, log=None):
     """Keep the snapshot of this analysis in the investigation's store, every narrative/log text through the report's
     masks while keeping mapped key entities as their actual strings (so analysts can see and drop them on the canvas),
-    the dedicated Credentials found table, and the report's body.
+    the dedicated Credentials found table, and the report's body (`report_html`: the body, or a function that
+    renders it from res once the snapshot has added to it; it runs before the store is opened, never under its lock).
 
     E(h): one analysis is one generation. Its snapshot, credentials, report body and stored proof (the ev_* rows) are
     committed in ONE transaction, so an interrupted save leaves the previous generation whole. When the proof cannot be
@@ -4638,11 +4639,13 @@ def save(ed, res, model, report_html=None, title=None, log=None):
     snap["generation"] = gen
     assess_for_creds = {"by_ref": {c["ref"]: c for c in ((raw_snap.get("assessment") or {}).get("credentials") or [])}}
     creds_clear = creds_payload(model, res, assessment=assess_for_creds)
+    render = report_html if callable(report_html) else (lambda: report_html)
+    body = render()
 
     def put(con, snap_json, proof):
         rows = [("snapshot", snap_json), ("creds_clear", json.dumps(creds_clear)), ("generation", gen)]
-        if report_html is not None:
-            rows.append(("report_html", report_html))
+        if body is not None:
+            rows.append(("report_html", body))
         if proof:
             rows.append(("proof_generation", gen))
         con.executemany("INSERT OR REPLACE INTO ws_snapshot VALUES (?, ?)", rows)
@@ -4710,6 +4713,7 @@ def save(ed, res, model, report_html=None, title=None, log=None):
         snap["answers"] = ans_list
         snap["scope"] = [{"label": k, "text": v} for k, v in _inc.scope(res, model)] if isinstance(res, dict) else snap.get("scope", [])
         snap_json = json.dumps(snap)
+        body = render()                             # the report says the proof could not be stored
         con2 = _connect(ed, create=True)            # the snapshot alone; its proof stays another generation's
         try:
             with con2:
@@ -4718,44 +4722,6 @@ def save(ed, res, model, report_html=None, title=None, log=None):
             con2.close()
     plog.emit(f"Workspace: saved snapshot ({len(snap_json):,} bytes) in {plog.elapsed(t_save)}")
     return gen, snap
-
-
-def update_report_html(ed, report_html, *, res=None, log=None, generation=None):
-    """Update the stored live report body in ws_snapshot after post-save re-rendering; with `generation`, only while
-    the store still holds that generation (a later analysis's report is never replaced by an older one's).
-    Never swallows sqlite3.Error silently: logs and surfaces a temporal_evidence coverage failure."""
-    if report_html is None:
-        return None
-    try:
-        con = _connect(ed, create=True)
-        try:
-            with con:
-                if generation is None:
-                    con.execute("INSERT OR REPLACE INTO ws_snapshot VALUES ('report_html', ?)", (report_html,))
-                else:
-                    con.execute("UPDATE ws_snapshot SET v = ? WHERE k = 'report_html' AND EXISTS (SELECT 1 FROM "
-                                "ws_snapshot WHERE k = 'generation' AND v = ?)", (report_html, generation))
-        finally:
-            con.close()
-        return None
-    except sqlite3.Error as exc:
-        from voyager.analyzers.incident import _make_plog, coverage as _cov
-        _make_plog(log).emit(f"Workspace: report_html update failed ({type(exc).__name__}: {exc})")
-        prev_te = ((res.get("coverage") or {}).get("temporal_evidence") or {}) if isinstance(res, dict) else {}
-        prev_reason = str(prev_te.get("reason") or "").strip()
-        save_reason = "stored report could not be saved"
-        full_reason = f"{prev_reason}; {save_reason}" if (prev_reason and save_reason not in prev_reason) else save_reason
-        fail_cov = _cov.make(
-            "temporal_evidence",
-            eligible=max(1, int(prev_te.get("eligible") or 1)),
-            scanned=int(prev_te.get("scanned") or 0),
-            failed=int(prev_te.get("failed") or 0) + 1,
-            status="failed",
-            reason=full_reason,
-        )
-        if isinstance(res, dict):
-            res.setdefault("coverage", {})["temporal_evidence"] = fail_cov
-        return fail_cov
 
 
 def read(ed, timeout=5.0):
@@ -4847,14 +4813,38 @@ def read_bundle(ed, timeout=5.0):
             "workbook": gen is not None and kv.get("workbook_generation") == gen}
 
 
-def mark_workbook(ed, generation):
-    """Record that the workbook file now on disk is `generation`'s (after it was moved into place)."""
+def _file_id(st):
+    return json.dumps([st.st_ino, st.st_size, st.st_mtime_ns])
+
+
+def mark_workbook(ed, generation, st):
+    """Record that the workbook file now on disk (its os.stat `st`) is `generation`'s, after it was moved into place."""
     con = _connect(ed, create=True)
     try:
         with con:
-            con.execute("INSERT OR REPLACE INTO ws_snapshot VALUES ('workbook_generation', ?)", (generation,))
+            con.executemany("INSERT OR REPLACE INTO ws_snapshot VALUES (?, ?)",
+                            [("workbook_generation", generation), ("workbook_file", _file_id(st))])
     finally:
         con.close()
+
+
+def workbook_current(ed, st, timeout=5.0):
+    """Audit A2/A3: whether the workbook file whose open handle has os.fstat `st` is the one the current generation
+    wrote (a store from before generations, or with no analysis yet, serves its file as it always did). Reads two
+    keys only, never the snapshot."""
+    con = _connect_ro(ed, timeout=timeout) if Path(ed).is_dir() else None
+    if con is None:
+        return True                                 # no workspace store: nothing binds the file
+    try:
+        kv = dict(con.execute("SELECT k, v FROM ws_snapshot WHERE k IN ('generation', 'workbook_generation', "
+                              "'workbook_file')"))
+    except sqlite3.Error:
+        return True
+    finally:
+        con.close()
+    if not kv.get("generation"):
+        return True
+    return kv.get("workbook_generation") == kv["generation"] and kv.get("workbook_file") == _file_id(st)
 
 
 def read_report(ed, timeout=5.0):

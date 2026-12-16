@@ -271,6 +271,19 @@ class CrossReferenceTest(unittest.TestCase):
             self.assertIn(ref, html)
         self.assertEqual(pdf_report._sec_claims({}, lambda s: s), ("", 0))
 
+    def test_the_python_pdf_states_each_claim_and_all_of_its_evidence(self):
+        """Audit A4: the fallback PDF names the claim with its text once and never clips a long reason."""
+        from voyager.analyzers.incident import pdf_binary
+        from tests.test_pdf_sections import pdf_pages_text, snap
+        why = " ".join(["the logon came from a host the account never used before"] * 12) + " closingword"
+        s = snap()
+        s["claims"] = [{"id": "C1", "kind": "use", "status": "possible", "text": "password of jdoe used uniqueclaim",
+                        "support": [{"w": "W1", "reason": why}]}]
+        s["witnesses"] = [{"id": "W1", "obs": "o1", "t": 1700000000, "source": "web", "proof": "hit:1"}]
+        _, text = pdf_pages_text(pdf_binary.build_pure_python_pdf("Case", s, creds=[]))
+        self.assertEqual(text.count(b"uniqueclaim"), 1)
+        self.assertIn(b"closingword", text)
+
 
 class AuditRegressionTest(unittest.TestCase):
     def test_account_activity_after_exposure_is_not_use_of_the_password(self):

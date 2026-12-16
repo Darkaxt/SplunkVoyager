@@ -2,7 +2,8 @@
 import json
 import os
 
-from flask import Blueprint, render_template, jsonify, request, g, send_from_directory, abort, Response, current_app
+from flask import (Blueprint, render_template, jsonify, request, g, send_from_directory, send_file, abort, Response,
+                   current_app)
 
 from voyager import voyager_settings
 from app.config import logger, BASE_DIR as ROOT_DIR
@@ -199,7 +200,27 @@ def inv_file(slug, p):
         abort(404)
     if not p.endswith((".html", ".xlsx", ".csv", ".json", ".spl", ".md")):
         abort(404)
+    if os.path.normcase(os.path.normpath(d / p)) == os.path.normcase(os.path.normpath(d / "entities" / _WORKBOOK)):
+        return _send_workbook(d / "entities", _WORKBOOK)
     return send_from_directory(str(d), p, as_attachment=p.endswith((".xlsx", ".csv", ".md")))
+
+
+_WORKBOOK = "incident_events.xlsx"
+
+
+def _send_workbook(ed, download_name):
+    """Audit A2/A3: the investigation's workbook, from a handle opened first and then checked to be the file the
+    current generation wrote, so a later analysis replacing it is never served as this one's (409)."""
+    from voyager.analyzers.incident import workspace
+    try:
+        fh = open(ed / _WORKBOOK, "rb")
+    except FileNotFoundError:
+        return _err("no workbook of this investigation yet", 404)
+    if not workspace.workbook_current(ed, os.fstat(fh.fileno())):
+        fh.close()
+        return _err("the workbook is from another analysis than the report; run the analysis again", 409)
+    return send_file(fh, as_attachment=True, download_name=download_name,
+                     mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 
 
 @workbench_bp.route("/voyager.user.js")
@@ -720,14 +741,9 @@ def api_workspace_export(slug):
         abort(404)
     ed = d / "entities"
     what = request.args.get("what")
-    bundle = workspace.read_bundle(ed)           # E(h): report, snapshot and credentials of one generation
     if what == "workbook":
-        if not (ed / "incident_events.xlsx").is_file():
-            return _err("no workbook of this investigation yet", 404)
-        if bundle and bundle["generation"] and not bundle["workbook"]:
-            return _err("the workbook is from another analysis than the report; run the analysis again", 409)
-        return send_from_directory(str(ed), "incident_events.xlsx", as_attachment=True,
-                                   download_name=f"{slug}-incident-events.xlsx")
+        return _send_workbook(ed, f"{slug}-incident-events.xlsx")
+    bundle = workspace.read_bundle(ed)           # E(h): report, snapshot and credentials of one generation
     if bundle is None or bundle["report"] is None:
         return _err("no analysis of this investigation yet", 404)
     body, snap, creds = bundle["report"], bundle["snap"], bundle["creds"]

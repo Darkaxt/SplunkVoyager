@@ -301,29 +301,32 @@ class _SimplePDF:
             self.y = y0
 
         draw_header()
+        page_lines = int((_PAGE_H - _MARGIN_T - _MARGIN_B - 27.0) / 10.5)
         for r_idx, row in enumerate(rows):
-            wrapped = []
-            max_lines = 1
-            for val, w in zip(row, widths):
-                ch = max(6, int((w - 8) / 4.8))
-                wlines = textwrap.wrap(str(val or "-"), width=ch) or ["-"]
-                wrapped.append(wlines[:5])
-                max_lines = max(max_lines, len(wlines[:5]))
-            rh = max(15.0, max_lines * 10.5 + 5.0)
-            if self.y - rh < _MARGIN_B:
-                self.new_page()
-                draw_header()
-            y0 = self.y - rh
-            bg = (0.99, 0.995, 1.0) if (r_idx % 2 == 1) else (1.0, 1.0, 1.0)
-            self.rect(_MARGIN_L, y0, _CONTENT_W, rh, fill=bg, stroke=(0.87, 0.89, 0.93), lw=0.4)
-            cx = _MARGIN_L
-            for wlines, w in zip(wrapped, widths):
-                ty = self.y - 11.0
-                for ln in wlines:
-                    self.text_line(cx + 4, ty, ln, font="F1", size=7.8, color=(0.12, 0.15, 0.22))
-                    ty -= 10.5
-                cx += w
-            self.y = y0
+            # every line of every cell; a row taller than the room left goes on, under the header, on the next page
+            wrapped = [textwrap.wrap(str(val or "-"), width=max(6, int((w - 8) / 4.8))) or ["-"]
+                       for val, w in zip(row, widths)]
+            total = max(len(x) for x in wrapped)
+            start = 0
+            while start < total:
+                room = int((self.y - _MARGIN_B - 5.0) / 10.5)
+                if room < 1 or (start == 0 and room < total <= page_lines):     # a row that fits a page stays whole
+                    self.new_page()
+                    draw_header()
+                    continue
+                n = min(room, total - start)
+                y0 = self.y - max(15.0, n * 10.5 + 5.0)
+                bg = (0.99, 0.995, 1.0) if (r_idx % 2 == 1) else (1.0, 1.0, 1.0)
+                self.rect(_MARGIN_L, y0, _CONTENT_W, self.y - y0, fill=bg, stroke=(0.87, 0.89, 0.93), lw=0.4)
+                cx = _MARGIN_L
+                for wlines, w in zip(wrapped, widths):
+                    ty = self.y - 11.0
+                    for ln in wlines[start:start + n]:
+                        self.text_line(cx + 4, ty, ln, font="F1", size=7.8, color=(0.12, 0.15, 0.22))
+                        ty -= 10.5
+                    cx += w
+                self.y = y0
+                start += n
         self.y -= 10
 
     def to_bytes(self) -> bytes:
@@ -524,13 +527,19 @@ def build_pure_python_pdf(title: str, snap: dict, creds=None, marked=None,
 
     # E(h): every claim and what bears on it, the same rows as the workbook's Claims sheet
     from voyager.analyzers.incident import claims as cl
-    xrows = list(cl.xref(snap.get("claims"), snap.get("witnesses"), snap.get("gaps")))
-    if xrows:
+    if snap.get("claims"):
         doc.new_page()
         doc.heading(f"{sec_num}. Claims and their evidence", kicker=f"Section {sec_num}")
-        doc.table(["Claim", "Status", "Relation", "Ref", "Source", "Time (UTC)", "Proof or state", "Why"],
-                  [[r[0], r[2], r[4], r[5], scrub(r[7]), r[8], scrub(r[10]), scrub(r[11])] for r in xrows],
-                  [0.5, 0.8, 0.8, 0.5, 1.2, 1.3, 1.3, 1.6])
+        for c in snap["claims"]:                    # the claim once, then each thing that bears on it in full
+            doc.paragraph(scrub(f"{c.get('id') or ''} ({c.get('status') or '-'}): {c.get('text') or ''}"),
+                          font="F2", size=9.6)
+            xrows = list(cl.xref([c], snap.get("witnesses"), snap.get("gaps")))
+            if xrows:
+                doc.table(["Relation", "Ref", "Observation", "Source", "Time (UTC)", "Proof or state", "Why"],
+                          [[r[4], r[5], scrub(r[6]), scrub(r[7]), r[8], scrub(r[10]), scrub(r[11])] for r in xrows],
+                          [0.8, 0.5, 1.2, 1.1, 1.3, 1.2, 2.0])
+            else:
+                doc.paragraph("No observation recorded for or against it.", size=8.6)
 
     return doc.to_bytes()
 

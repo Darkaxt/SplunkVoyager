@@ -1182,7 +1182,7 @@ class TemporalEvidenceModelTests(unittest.TestCase):
         self.assertIn("the account was used after its password was reset", md)
         self.assertIn("the account was used after its password was reset", html_txt)
 
-    def test_27_one_analysis_is_one_generation_across_its_exports(self):
+    def test_28_one_analysis_is_one_generation_across_its_exports(self):
         """E(h): snapshot, report, credentials, stored proof and workbook of one analysis are one generation; an
         analysis whose proof cannot be stored leaves the earlier proof whole and says it is not this one's."""
         from voyager import analyzers
@@ -1204,10 +1204,14 @@ class TemporalEvidenceModelTests(unittest.TestCase):
         con.close()
         self.assertGreater(n_obs, 0)
 
-        # the second analysis fails half way through storing its proof: nothing of it is half-written
+        # the second analysis fails half way through storing its proof: nothing of it is half-written, and the
+        # report stored with its generation is already the final one (audit A1: no rewrite after the commit)
+        from voyager.analyzers import incident
         with mock.patch.object(behaviour, "write_behaviour", side_effect=sqlite3.OperationalError("disk full")):
             an.analyze(an.events(ed), ed, {"entities_dir": str(ed)})
         second = workspace.read_bundle(ed)
+        self.assertEqual(second["report"], incident.body_of((ed / "incident_report.html").read_text(encoding="utf-8")))
+        self.assertIn("could not be saved", second["report"])
         self.assertNotEqual(second["generation"], first["generation"])
         self.assertFalse(second["proof"])                     # the stored proof is still the first analysis's
         self.assertTrue(second["workbook"])
@@ -1218,9 +1222,6 @@ class TemporalEvidenceModelTests(unittest.TestCase):
         self.assertEqual(con.execute("SELECT COUNT(*) FROM ev_obs").fetchone()[0], n_obs)   # rolled back whole
         con.close()
 
-        # a late re-render of an older generation never replaces the newer report
-        self.assertIsNone(workspace.update_report_html(ed, "<p>stale</p>", generation=first["generation"]))
-        self.assertNotEqual(workspace.read_bundle(ed)["report"], "<p>stale</p>")
 
     def test_26_scan_and_persist_failures_surface_in_coverage_and_not_fully_checked(self):
         """Gap 4: SQLite read error in _scan_mapper_db_ro AND persist_evidence failure in workspace.save
@@ -1450,30 +1451,6 @@ class TemporalEvidenceModelTests(unittest.TestCase):
             any(a[3] == "alice" for a in resolver.context_free_aliases()),
             f"ambiguous bare 'alice' must not be emitted globally via SID map: {resolver.context_free_aliases()}",
         )
-
-    def test_30_update_report_html_surfaces_sqlite_error_not_silently(self):
-        """Item D: workspace.update_report_html must NEVER silently swallow sqlite3.Error;
-        it must log and surface a temporal_evidence coverage failure."""
-        from voyager.analyzers.incident import workspace
-
-        tmp = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, tmp, True)
-        ed = Path(tmp) / "entities"
-        ed.mkdir()
-        res = {"coverage": {}}
-        logs = []
-        with mock.patch.object(workspace, "_connect", side_effect=sqlite3.OperationalError("database is locked")):
-            err_cov = workspace.update_report_html(ed, "<p>body</p>", res=res, log=logs.append)
-
-        self.assertIsInstance(err_cov, dict, "update_report_html must return coverage failure dict on sqlite3.Error!")
-        self.assertEqual(err_cov.get("status"), "failed")
-        self.assertEqual((res.get("coverage") or {}).get("temporal_evidence", {}).get("status"), "failed")
-        self.assertTrue(
-            "stored" in str((res.get("coverage") or {}).get("temporal_evidence", {}).get("reason") or "").lower(),
-            f"expected plain-words coverage reason, got {res.get('coverage')}",
-        )
-        self.assertTrue(any("report_html" in m or "failed" in m.lower() for m in logs),
-                        f"expected log message on sqlite3.Error, got {logs}")
 
     def test_31_production_auth_block_per_event_host_ip_and_uncapped_sources_targets(self):
         """Auditor 18.87 Finding 1 (real mapper.db/auth_block -> incident.prepare -> workspace.save):
