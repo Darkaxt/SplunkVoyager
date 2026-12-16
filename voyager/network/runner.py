@@ -191,8 +191,10 @@ def _analyse_once(pa, src, out, mode, limit, prefix="", stats=None, as_src=None)
                 old_sha.update(chunk)
         tgt, tgt_sha = as_src or (src, _sha256(src))     # as_src: (the .gz it was decompressed from, its sha256)
         repl = [(json.dumps(str(res)), json.dumps(str(tgt))), (json.dumps(old_sha.hexdigest()), json.dumps(tgt_sha))]
-        for f in [out] + sorted(out.parent.glob(out.name.split(".")[0] + ".determined*")):
-            _replace_all(f, repl)
+        _replace_all(out, repl)
+        determined = _determined_path(out)
+        if determined.is_file():
+            _replace_all(determined, repl)
         return 0, False
     finally:
         res.unlink(missing_ok=True)

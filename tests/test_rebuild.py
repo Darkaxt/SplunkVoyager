@@ -456,6 +456,50 @@ def test_rebuild_uses_the_python_executable_for_nested_steps_on_resume(tmp_path,
     assert not (tmp_path / rebuild.MARK).exists()
 
 
+@pytest.mark.parametrize("legacy", [False, True])
+def test_rebuild_refuses_unknown_attack_store_scratch(tmp_path, monkeypatch, legacy):
+    monkeypatch.setattr(wb, "inv_dir", lambda _: tmp_path)
+    nd = make_run(tmp_path, layout="export" if legacy else "pull", legacy=legacy)
+    scratch = nd / "attack.db.tmp"
+    scratch.write_text("keep", encoding="utf-8")
+    with pytest.raises(RuntimeError, match=r"attack\.db\.tmp"):
+        start(tmp_path)
+    assert scratch.read_text(encoding="utf-8") == "keep"
+    assert (nd / "stream.db").exists()
+
+
+def test_rebuild_resumes_its_interrupted_slice_merge(tmp_path, monkeypatch):
+    from voyager import rebuild
+    from voyager.network import runner
+
+    monkeypatch.setattr(wb, "inv_dir", lambda _: tmp_path)
+    nd = make_run(tmp_path, legacy=True)
+    jid = start(tmp_path)
+    dest = nd / "analysis.json"
+    interrupted = False
+    monkeypatch.setattr(runner, "_attack_cats", lambda _: set())
+
+    def launch(argv, *, env, **kwargs):
+        nonlocal interrupted
+        if "analyse" not in argv:
+            return
+        with mock.patch.dict("os.environ", {"VOYAGER_REBUILD_RUN_OWNER": env["VOYAGER_REBUILD_RUN_OWNER"]}):
+            if not interrupted:
+                interrupted = True
+                runner._merge_slices(None, [(None, nd / "absent.map")], dest, nd / "requests.jsonl.gz", "", 1, set())
+            runner._merge_slices(None, [], dest, nd / "requests.jsonl.gz", "", 1, set())
+
+    with mock.patch.object(rebuild.subprocess, "run", side_effect=launch), \
+            mock.patch.object(rebuild, "refresh", return_value=set()):
+        with pytest.raises(FileNotFoundError, match="absent.map"):
+            rebuild.run(tmp_path, jid)
+        assert list(nd.glob("analysis.json*units*.tmp"))
+        rebuild.run(tmp_path, jid)
+    assert json.loads(dest.read_text(encoding="utf-8"))["units"] == []
+    assert not list(nd.glob("analysis.json*units*.tmp"))
+    assert not (tmp_path / rebuild.MARK).exists()
+
+
 def test_pending_conversion_must_resolve_before_rebuild(tmp_path, monkeypatch):
     from voyager import network_stream
 

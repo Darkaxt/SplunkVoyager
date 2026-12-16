@@ -376,6 +376,16 @@ def _network_plan(nd, job, jobs):
             "args": args, "replay": owner}
 
 
+# Exact temporary destinations of both replay layouts. Claim them only once they are all absent,
+# after discard and before invoking a writer. The rebuild mark persists the claim across a stop.
+_REPLAY_SCRATCH = (
+    "report.html.tmp", "report.html.tmp.tmp", "analysis.json.tmp", "analysis.json.gz.tmp",
+    "analysis.view.json.tmp", "analysis.determined.json.tmp", "analysis.json.units.tmp",
+    "analysis.json.series.tmp", "analysis.json.slice-series.tmp", "credentials.jsonl.tmp",
+    "attack.db.tmp", "attack.db.tmp-journal", "attack.db.tmp-wal", "attack.db.tmp-shm",
+)
+
+
 def _check_replay_destinations(nd, plan, allowed=(), *, resume=False):
     """Never let replay adopt retained files at its fixed scratch destinations."""
     from voyager import splunk_export
@@ -383,12 +393,10 @@ def _check_replay_destinations(nd, plan, allowed=(), *, resume=False):
     def collision(path):
         raise RuntimeError(f"Replay destination would overwrite a retained file: {path.relative_to(nd.parent.parent)}")
 
-    temps = ("requests.jsonl.gz.tmp", "report.html.tmp", "analysis.json.tmp", "analysis.json.gz.tmp",
-             "analysis.view.json.tmp", "analysis.json.units.tmp", "analysis.json.series.tmp",
-             "analysis.json.slice-series.tmp")
-    for name in temps:
+    claimed = set(plan.get("scratch_claim", ())) if resume else set()
+    for name in (*_REPLAY_SCRATCH, "requests.jsonl.gz.tmp"):
         path = owned.checked(nd, name)
-        if os.path.lexists(path):
+        if os.path.lexists(path) and (name not in claimed or not path.is_file()):
             collision(path)
     token = plan["replay"]
     layout = "export" if plan["legacy"] else "pull"
@@ -593,6 +601,9 @@ def replay_network(inv, plan, checkpoint):
     lo, hi = min(w[1] for w in windows), max(w[2] for w in windows)
     manifest = nd / layout / "manifest.json"
     recorded = _check_replay_destinations(nd, plan, resume=True)
+    if plan.get("scratch_claim") != list(_REPLAY_SCRATCH):
+        plan["scratch_claim"] = list(_REPLAY_SCRATCH)
+        checkpoint()
     if recorded is None:
         jobrun.write(manifest, {"version": 1, "query": query, "query_sha256": splunk_export.query_hash(query),
                                 "earliest": lo, "latest": hi, "chunk": plan["meta"]["chunk"],
