@@ -21,7 +21,7 @@ def _seen(where):
     return "sent" if where.startswith(("in ", "outside the URL")) else "log"
 
 
-_NON_COMMAND_RULES = frozenset({"win.group", "win.account", "win.service", "win.task", "secrets.grant"})
+_NON_COMMAND_RULES = frozenset({"win.group", "win.account", "win.service", "win.task", "secrets.grant", "linux.persistence"})
 
 
 _RAW_EVENT_HDR_RE = re.compile(r"\bEventID\s*=\s*.*\b(?:Channel|SystemTime|EventRecordID)\s*=", re.I)
@@ -34,7 +34,8 @@ def change_count(step):
 def is_command_step(step):
     """True only for actual command-line, shell, script, or process execution steps — never Windows
     Security / directory audit events (group add, account change, service install, task create)."""
-    if step.get("phase") not in ("execution", "persistence", "created", "account", "service", "autostart", "task"):
+    if step.get("phase") not in ("execution", "persistence", "created", "account", "service", "autostart", "task",
+                                 "cron", "systemd", "ssh_keys", "profile", "linux_persist"):
         return False
     rule = (step.get("f") or {}).get("rule") or ""
     if rule in _NON_COMMAND_RULES:
@@ -253,7 +254,8 @@ def summary(res, model):
     found = [x for x in steps if x not in ids]
     cmds = [x for x in found if is_command_step(x)]
     sys_changes = [x for x in found
-                   if x["phase"] in ("execution", "persistence", "created", "account", "service", "autostart", "task")
+                   if x["phase"] in ("execution", "persistence", "created", "account", "service", "autostart", "task",
+                                     "cron", "systemd", "ssh_keys", "profile", "linux_persist")
                    and not is_command_step(x)]
     # Only steps that actually disclosed credential material (not Kerberos/AD credential-access alerts)
     creds = [x for x in found if is_cred_disclosure_step(x)]

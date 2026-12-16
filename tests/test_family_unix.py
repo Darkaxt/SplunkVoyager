@@ -115,3 +115,56 @@ class UnixTest(unittest.TestCase):
         self.assertEqual(UNIX.facts(read(rows[1]["_raw"])), [])
         self.assertIn(("account", "jdoe", "ran-command-on", "host", "node.example.org"),
                       UNIX.facts(read(rows[4]["_raw"])))
+
+    def test_sudo_columns_and_error_lines(self):
+        self.assertEqual(UNIX.version, 5)
+        ok = read("Oct 20 08:09:00 admin.example.net sudo[721]: alice : TTY=pts/1 ; PWD=/home/alice ; "
+                  "USER=root ; GROUP=operators ; TSID=42 ; COMMAND=/usr/bin/id")
+        self.assertEqual(
+            {k: ok.get(k) for k in ("program", "user", "target_account", "tty", "cwd", "session", "action", "command")},
+            dict(program="sudo", user="alice", target_account="root", tty="pts/1", cwd="/home/alice",
+                 session="42", action="command", command="/usr/bin/id"),
+        )
+        # Sudo error lines (elastic/integrations 3b8ed43 system/auth message.yml) count as action="failed"
+        for line, want_cmd in (
+            ("Oct 20 08:09:05 admin.example.net sudo[725]: alice : user NOT in sudoers ; TTY=pts/1 ; "
+             "PWD=/home/alice ; USER=root ; TSID=42 ; COMMAND=/usr/bin/id", "/usr/bin/id"),
+            ("<85>1 2026-03-05T07:02:05Z exec.example.net sudo 415 - - alice : 3 incorrect password attempts ; "
+             "TTY=pts/2 ; PWD=/home/alice ; USER=root ; COMMAND=/usr/bin/id", "/usr/bin/id"),
+            ("Oct 20 08:09:06 admin.example.net sudo[726]: alice : user NOT in sudoers ; TTY=pts/1 ; "
+             "PWD=/home/alice ; USER=root", None),
+        ):
+            with self.subTest(line=line):
+                got = read(line)
+                self.assertTrue(UNIX.recognised(got))
+                self.assertEqual(got.get("program"), "sudo")
+                self.assertEqual(got.get("user"), "alice")
+                self.assertEqual(got.get("target_account"), "root")
+                self.assertEqual(got.get("action"), "failed")
+                self.assertEqual(got.get("command"), want_cmd)
+                self.assertEqual(UNIX.facts(got), [])
+
+        # Bare program-prefixed sudo and sshd lines without syslog timestamp/host
+        bare_sudo = read("sudo: jdoe : TTY=pts/0 ; COMMAND=/usr/bin/id -u")
+        self.assertEqual(
+            {k: bare_sudo.get(k) for k in ("program", "user", "tty", "action", "command")},
+            dict(program="sudo", user="jdoe", tty="pts/0", action="command", command="/usr/bin/id -u"),
+        )
+        bare_ssh = read("sshd[811]: Accepted password for jdoe from 198.51.100.77 port 50211 ssh2")
+        self.assertEqual(
+            {k: bare_ssh.get(k) for k in ("program", "pid", "action", "user", "src_ip", "src_port")},
+            dict(program="sshd", pid="811", action="accepted", user="jdoe", src_ip="198.51.100.77", src_port="50211"),
+        )
+
+    def test_pam_su_by_clause_actor(self):
+        opened = read("Oct 20 08:10:00 admin.example.net su[722]: pam_unix(su:session): "
+                      "session opened for user root(uid=0) by alice(uid=1001)")
+        self.assertEqual(
+            {k: opened.get(k) for k in ("program", "action", "user", "uid", "actor")},
+            dict(program="su", action="opened", user="root", uid="0", actor="alice"),
+        )
+        # Bare UID in by-clause must not fabricate a username
+        uid_only = read("Oct 20 08:10:01 admin.example.net su[723]: pam_unix(su:session): "
+                        "session opened for user root(uid=0) by (uid=1001)")
+        self.assertEqual(uid_only.get("user"), "root")
+        self.assertIsNone(uid_only.get("actor"))

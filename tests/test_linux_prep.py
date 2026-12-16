@@ -21,8 +21,9 @@ EXPECTED = {
     "coalesced": dict(audit_type="SYSCALL", command="example-reader --quiet", user="alice", process="/usr/bin/example-reader"),
     "sshd": dict(program="sshd", action="accepted", user="alice", src_ip="203.0.113.17", src_port="51007",
                  time="2026-03-05T07:02:00Z", host="exec.example.net"),
-    "sudo": dict(program="sudo", action="command", user="alice", command="/usr/bin/id"),
-    "su": dict(program="su", action="opened", user="root", uid="0"),
+    "sudo": dict(program="sudo", action="command", user="alice", target_account="root", tty="pts/2",
+                 session="0A", cwd="/home/alice", command="/usr/bin/id"),
+    "su": dict(program="su", action="opened", user="root", uid="0", actor="alice"),
     "cron": dict(program="CRON", action="command", user="alice", command="/usr/bin/example-job --daily"),
 }
 
@@ -44,9 +45,6 @@ def test_public_unix_reader_preserves_evidence_across_encodings(name, encoding):
 @pytest.mark.parametrize(("name", "field", "expected"), [
     pytest.param("syscall", "euid", "0", marks=pytest.mark.xfail(strict=True, reason="Scalar reader omits effective UID")),
     pytest.param("coalesced", "cwd", "/home/alice", marks=pytest.mark.xfail(strict=True, reason="Grouped JSON omits CWD")),
-    pytest.param("sudo", "target_account", "root", marks=pytest.mark.xfail(strict=True, reason="Sudo omits run-as account")),
-    pytest.param("sudo", "tty", "pts/2", marks=pytest.mark.xfail(strict=True, reason="Sudo omits tty and session metadata")),
-    pytest.param("su", "actor", "alice", marks=pytest.mark.xfail(strict=True, reason="PAM su omits invoking account")),
     pytest.param("history", "command", "/usr/bin/example-job --daily",
                  marks=pytest.mark.xfail(strict=True, reason="History needs trusted source binding; not a log execution record")),
 ])

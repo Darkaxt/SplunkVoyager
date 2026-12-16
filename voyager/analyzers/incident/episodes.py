@@ -516,7 +516,7 @@ def build(res, model, keys=None):
     # A linked chain that OPENS with an actual attack detection (e.g. SQLi -> CMD -> creds) always beats a group
     # whose opening episode is a bare drift with no attack detection inside it.
     _CORE_ATTACK_PHASES = {"access", "execution", "persistence", "created", "account", "service", "autostart", "task",
-                           "exfil", "c2"}
+                           "cron", "systemd", "ssh_keys", "profile", "linux_persist", "exfil", "c2"}
     _REAL_ATTACK_PHASES = _CORE_ATTACK_PHASES | {"network"}
     _OPEN_ATTACK_PHASES = _CORE_ATTACK_PHASES | {"probing"}
     _SEC_PHASES = _REAL_ATTACK_PHASES | {"credentials", "guessing", "valid"}

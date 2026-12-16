@@ -25,9 +25,18 @@ _SSH_DISCONN = re.compile(rf"^Disconnected from (?:(?:authenticating|invalid) )?
 _SSH_RECV_DISCONN = re.compile(r"^Received disconnect from (\S+) port (\d+):")
 _SSH_CLOSED = re.compile(rf"^Connection (?:closed|reset) by (?:(?:authenticating|invalid) user )?{_USER} (\S+) port (\d+)")
 _SSH_CLOSED_IP = re.compile(r"^Connection (?:closed|reset) by (\S+) port (\d+)\b")
-_PAM = re.compile(rf"^pam_[\w]+\(([^:\s)]+):[^)]+\): session (opened|closed) for user {_USER}(?:\(uid=(\d+)\))?")
+_PAM = re.compile(
+    rf"^pam_[\w]+\(([^:\s)]+):[^)]+\): session (opened|closed) for user {_USER}(?:\(uid=(\d+)\))?"
+    rf"(?:\s+by\s+(?:{_USER})?(?:\(uid=(\d+)\))?)?"
+)
 _PAM_FAILURE = re.compile(r"^pam_[\w]+\(([^:\s)]+):[^)]+\): authentication failure\b")
-_SUDO = re.compile(r"^\s*([^\s:;]+) *:(?:[^;\n]*;)* *COMMAND=([^\n]+)")
+# sudo message grammar (elastic/integrations 3b8ed43, packages/system/data_stream/auth/elasticsearch/ingest_pipeline/message.yml):
+#   [sudo[pid]: ] <invoker> : [<error> ; ] [TTY=...] [PWD=...] [USER=...] [GROUP=...] [TSID=...] [COMMAND=...]
+_SUDO_PREFIX = re.compile(r"^\s*sudo(?:\[\d+\])?:\s+", re.I)
+_SUDO_HEAD = re.compile(r"^\s*([^\s:;()]+)\s*:\s*(.+)$")
+_SUDO_COL = re.compile(r"^(TTY|PWD|CWD|USER|GROUP|TSID|ENV|CHROOT|ROLE|TYPE)=(.*)$")
+_SUDO_CMD = re.compile(r"(?:^|;)\s*COMMAND=([^\n]+)$")
+_BARE_PROG = re.compile(r"^\s*([A-Za-z][A-Za-z0-9_.-]*)(?:\[(\d+)\])?:\s+")
 _CRON = re.compile(r"^\(([^)\s]+)\) CMD \(([^\n]*)\)$")
 _LOGIND = re.compile(r"^New session \S+ of user ([^\s]+)\.$", re.I)
 _USER_PID = re.compile(rf"^User {_USER} is on pid \d+\b", re.I)
@@ -66,6 +75,46 @@ def _address(value):
         return None
 
 
+def _parse_sudo(raw, program=""):
+    """Parse a sudo command or sudo error line (elastic/integrations 3b8ed43 system/auth message.yml)."""
+    if pm := _SUDO_PREFIX.match(raw):
+        raw = raw[pm.end():]
+        program = program or "sudo"
+    m = _SUDO_HEAD.match(raw)
+    if not m:
+        return None
+    invoker, rest = m.group(1), m.group(2)
+    cm = _SUDO_CMD.search(rest)
+    if cm:
+        cmd = cm.group(1).strip() or None
+        before = rest[:cm.start()].strip()
+    else:
+        cmd = None
+        before = rest.strip()
+    cols, errors = {}, []
+    for seg in before.split(";"):
+        seg = seg.strip()
+        if not seg:
+            continue
+        km = _SUDO_COL.match(seg)
+        if km:
+            cols.setdefault(km.group(1), km.group(2).strip())
+        else:
+            errors.append(seg)
+    if cmd is None:
+        if not errors or not cols or (program.lower() != "sudo" and len(cols) < 2):
+            return None
+    out = {"program": "sudo", "user": invoker, "action": "failed" if errors else "command"}
+    if cmd:
+        out["command"] = cmd
+    for src_key, dst_key in (("USER", "target_account"), ("TTY", "tty"), ("TSID", "session")):
+        if cols.get(src_key):
+            out[dst_key] = cols[src_key]
+    if cols.get("PWD") or cols.get("CWD"):
+        out["cwd"] = cols.get("PWD") or cols.get("CWD")
+    return out
+
+
 class Unix(Family):
     name = "unix"
     signature = (
@@ -78,9 +127,9 @@ class Unix(Family):
         '\\btype=[A-Z][A-Z0-9_]+ +msg=audit\\(',
         '[\\"\']ID[\\"\']\\s*:\\s*[\\"\']\\d+(?:\\.\\d+)?:\\d+[\\"\']',
     )
-    version = 4
+    version = 5
     fields = ("time", "host", "program", "pid", "user", "src_ip", "src_port", "action", "command", "process",
-              "audit_type", "uid")
+              "audit_type", "uid", "actor", "target_account", "tty", "session", "cwd")
     identity_fields = ("user", "src_ip", "host")
     identity_field_event_types = {
         "src_ip": frozenset({"accepted", "failed", "opened", "closed",
@@ -120,10 +169,11 @@ class Unix(Family):
                 f["src_ip"] = address
             else:
                 del f["src_ip"], src["src_ip"]
-        if (m := _SUDO.match(payload)) and f.get("user") != m[1]:
+        if sudo := _parse_sudo(payload, program):
             # sudo's USER= names the account the command runs as; the record's user is who ran sudo (spec R3)
-            f["user"], src["user"] = m[1], "text: sudo"
-            for k, v in (("program", "sudo"), ("action", "command"), ("command", m[2])):
+            f["user"], src["user"] = sudo["user"], "text: sudo"
+            f["action"], src["action"] = sudo["action"], "text: sudo"
+            for k, v in sudo.items():
                 if k not in f:
                     f[k], src[k] = v, "text: sudo"
         if "action" in f:
@@ -161,6 +211,10 @@ class Unix(Family):
         if m := _AUDIT.match(raw):
             yield from self._audit(raw, m)
             return
+        bare_prog, bare_pid = None, None
+        if (bm := _BARE_PROG.match(raw)) and bm[1].lower() in _HOST_PROGRAMS:
+            bare_prog, bare_pid = bm[1], bm[2]
+            raw = raw[bm.end():]
         if m := _SSH_AUTH.match(raw):
             label, program = "sshd", "sshd"
             values = zip(("action", "user", "src_ip", "src_port"), m.groups())
@@ -189,12 +243,12 @@ class Unix(Family):
             values = [("action", "closed"), ("src_ip", m[1]), ("src_port", m[2])]
         elif m := _PAM.match(raw):
             label, program = "PAM", m[1]
-            values = zip(("action", "user", "uid"), m.groups()[1:])
+            values = zip(("action", "user", "uid", "actor"), m.groups()[1:5])
         elif m := _PAM_FAILURE.match(raw):
             label, program, values = "PAM", m[1], [("action", "failed")]
-        elif m := _SUDO.match(raw):
+        elif sudo := _parse_sudo(raw, bare_prog or ""):
             label, program = "sudo", "sudo"
-            values = [("action", "command"), ("user", m[1]), ("command", m[2])]
+            values = [(k, v) for k, v in sudo.items() if k != "program"]
         elif m := _CRON.match(raw):
             label, program = "cron", "cron"
             values = [("action", "command"), ("user", m[1]), ("command", m[2])]
@@ -205,8 +259,10 @@ class Unix(Family):
         else:
             return
         # Supply a program for distinctive bare payloads, but preserve an explicit header.
-        if program:
-            yield label, "program", program
+        if bare_prog or program:
+            yield label, "program", bare_prog or program
+        if bare_pid:
+            yield label, "pid", bare_pid
         for k, v in values:
             if v:
                 yield label, k, v
@@ -287,6 +343,6 @@ class Unix(Family):
                 out.append(("account", user, "logged-on-to", "host", host.lower()))
             if ip:
                 out.append(("ip", ip, "logged-on-as", "account", user))
-        if f.get("command") and host:
+        if f.get("command") and host and f.get("action") != "failed":
             out.append(("account", user, "ran-command-on", "host", host.lower()))
         return out

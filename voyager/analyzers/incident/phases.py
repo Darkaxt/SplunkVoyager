@@ -34,6 +34,17 @@ PHASES = (
     ("autostart", "Persistence", "T1053.005, T1543.003, T1546.003, T1547.001",
      "Inspect the host for the scheduled tasks, services, WMI event subscriptions and Run keys the commands created; "
      "remove those that were not expected."),
+    ("cron", "Persistence", "T1053.003",
+     "Inspect cron entries and scheduled jobs on the host; preserve a copy and remove any that were not expected."),
+    ("systemd", "Persistence", "T1543.002",
+     "Inspect systemd unit files on the host and disable or remove any services that were not expected."),
+    ("ssh_keys", "Account manipulation", "T1098.004",
+     "Review SSH authorized_keys entries and recent SSH logons; remove any keys that were not expected."),
+    ("profile", "Persistence", "T1546.004",
+     "Review shell profile and initialization files on the host; revert any edits that were not expected."),
+    ("linux_persist", "Persistence", "",
+     "Inspect the touched Linux persistence files (cron jobs, systemd units, SSH authorized_keys, shell profiles) "
+     "on the host; preserve a copy and revert any changes that were not expected."),
     ("credentials", "Credential access", "T1552",
      "Rotate every credential and key that appeared in clear, and stop the source from logging them."),
     ("exfil", "Collection and exfiltration", "T1560, T1048",
@@ -83,6 +94,9 @@ RULE_PHASE = {"web.sqli": "access", "web.traversal": "access", "web.xss": "acces
               # events do (win.group, win.privileges): a membership or role added is account manipulation
               "secrets.read": "credentials", "secrets.change": "credentials", "secrets.denied": "probing",
               "secrets.grant": "account", "secrets.special": "valid",
+              # module 4, linux: observed process execution, privilege transitions, persistence touches and socket attempts
+              "linux.exec": "execution", "linux.privilege": "execution",
+              "linux.persistence": "linux_persist", "linux.socket_attempt": "follow",
               # K3: a network analysis run's payloads by category and stage, and its credentials in URLs
               "net.probing": "probing", "net.access": "access", "net.execution": "execution",
               "net.creds": "credentials"}
@@ -102,6 +116,23 @@ _UNVERIFIED_BURST_RULES = frozenset({
 SEV_ORDER = {"high": 0, "medium": 1, "low": 2}
 
 
+_LINUX_PERSIST_CLASSES = (
+    ("cron", "cron", "T1053.003"),
+    ("systemd unit", "systemd", "T1543.002"),
+    ("authorized_keys", "ssh_keys", "T1098.004"),
+    ("shell profile", "profile", "T1546.004"),
+)
+
+
+def _linux_persist_classes(f):
+    detail = (f.get("detail") or "").lower()
+    matched = [(ph, tech) for cls, ph, tech in _LINUX_PERSIST_CLASSES if f"{cls}:" in detail]
+    if matched:
+        return matched
+    title = (f.get("title") or "").lower()
+    return [(ph, tech) for cls, ph, tech in _LINUX_PERSIST_CLASSES if cls in title]
+
+
 def phase_of(f):
     if f["rule"] == "ids.alert":
         text = f"{f.get('signature', '')} {f.get('detail', '')}".lower()
@@ -116,9 +147,16 @@ def phase_of(f):
         if re.search(r"\bexec\b|command|cmdlet|powershell", text):     # a command sent or its output returned
             return "execution"
         return "network"
+    if f["rule"] == "linux.persistence":
+        classes = _linux_persist_classes(f)
+        if len(classes) == 1:
+            return classes[0][0]
+        return "linux_persist"
     return RULE_PHASE.get(f["rule"], "follow")
 
 
 def _phase(s):
     label, tech = PHASE[s["phase"]][1], PHASE[s["phase"]][2]
+    if s["phase"] == "linux_persist":
+        tech = ", ".join(t for _, t in _linux_persist_classes(s.get("f") or {}))
     return label + (f" ({tech})" if tech else "")
