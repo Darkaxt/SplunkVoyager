@@ -705,7 +705,7 @@ def analyse(ed):
                 if not (idx or st):
                     idx, st = source(run)
                 hits.append({"t": t, "idx": idx, "st": st, "host": host, "run": run, "runs": runs_h,
-                             "rules": ids, "raw": raw})
+                             "rules": ids, "raw": raw, "ref": h.hex() if isinstance(h, bytes) else ""})
     finally:
         if con is not None:
             con.close()

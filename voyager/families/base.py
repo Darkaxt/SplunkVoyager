@@ -240,8 +240,13 @@ def _decoded_records(raw):
     start = raw.lstrip()[:1]
     from voyager.analyzers.anomalies import encoded
 
-    # quote(..., safe='') leaves unreserved characters literal, but no raw delimiters.
+    # quote(..., safe='') leaves unreserved characters literal, but no raw delimiters. A URL view exists only when the
+    # whole decode is valid: every escape two hex digits (the pattern) and the bytes they spell UTF-8 (#61).
     if "%" in raw and _QUOTED_RECORD.fullmatch(text := raw.strip()):
+        try:
+            unquote(text, errors="strict")
+        except UnicodeDecodeError:
+            return ()
         if start != "%":
             return (unquote(text),)
     elif start == "%":

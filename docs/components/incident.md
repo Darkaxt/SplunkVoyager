@@ -202,13 +202,17 @@ a module that raises or returns a wrong shape becomes failed coverage with a rea
 - module finding (what `findings(entities_dir)` returns): `rule`, `title`, `severity` (`high`, `medium`, `low`) and
   `t0` required (an epoch from 1970 to 9999, or an explicit None when it has no time; infinite, NaN or out of
   range is a wrong shape) (#39); `t1`, `idx` and `st` (where its evidence was logged), `accounts`, `hosts`,
-  `addresses` (lists of names), `count`, `criterion`, `detail`, `time_kind` optional; anything else is not carried.
+  `addresses` (lists of names), `count`, `criterion`, `detail`, `time_kind` optional, and `proof` optional: groups
+  of {`what`, `source`, `count`, `t0`, `t1`, `records`: [{`eid`, `ref`}]}, the pull's own references in hex (never raw
+  text or a host; any other shape is a wrong shape) (#62); anything else is not carried.
   An absent `t1` stays absent, so an unbounded finding never reads as bounded; a `time_kind` that is not one of
   temporal's words (or not text) is dropped and the derived kind applies, and the finding is kept (SV Temporal's
   rulings D3c, D2);
 - `collect.module_step` turns it into the incident step the episode model, attribution, report and exports read
   (the Kerberos steps' shape): `cat` = module name, `sev`, `source` = `idx · st` (or `st`, or "<title> analysis"),
-  `hits`/`related`/`detections` empty, `time_kind`, `module`, and a unique `id` `m<n>`;
+  `related` = the proof groups, each with the `hits` (indices into `res["hits"]`) its records' `ref` reaches, and
+  the step's `hits` their union (an anomaly hit carries its `ref` for this), `detections` empty, `time_kind`,
+  `module`, and a unique `id` `m<n>`. The card shows the detail and "proof: ..." with the Events sheet rows reached;
 - `coverage(entities_dir, found)` goes to `res["coverage"][name]` (`coverage.make`: eligible = seen, scanned = seen
   less unread, skipped = not-measured windows, failed = failed pulls); joins-only modules return None and add no
   row. The record is checked whole (`_module_cov`: a known status, non-negative whole counts, text reason) and

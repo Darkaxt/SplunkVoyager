@@ -148,10 +148,26 @@ def _detection_items(s):
         if _has_map(s):
             ev.append([("a", _map_href(f), MAP_NOTE[0].upper() + MAP_NOTE[1:])])
         sub.append(("ul", [(f"evidence: {_evidence_count(s)}", [("ul", ev)])]))
-    elif f.get("detail"):
+    if f.get("detail") and (f.get("module") or not s["patterns"]):
         sub.append(("ul", [f"detail: {mask(f['detail'])}"]))
+    if f.get("module") and f.get("related"):
+        sub.append(("ul", [f"proof: {_proof_text(f['related'])}"]))
     return (f"{f['title']} ({_phase(s)}; {_amount(f)} from {_range(f['t0'], f['t1'])}; {f['sev']} severity; "
             f"{_hosts_of(s)})", sub)
+
+
+def _proof_text(groups):
+    """A module step's proof (#62): per kind, the records it rests on by source and time, with their evidence rows
+    when the report holds them."""
+    from voyager.analyzers.incident.report import _rows_text
+    kinds = {}
+    for g in groups:
+        span = "" if g["t0"] is None else f" at {when(g['t0'])}" if g["t1"] in (None, g["t0"]) else \
+            f" from {when(g['t0'])} to {when(g['t1'])}"
+        rows = _rows_text(g.get("hits") or ())
+        kinds.setdefault(g["what"], []).append(f"{g.get('count', len(g['records'])):,} in {g['source']}{span}"
+                                               + (f" ({rows})" if rows else ""))
+    return "; ".join(f"{what}: {', '.join(parts)}" for what, parts in kinds.items())
 
 
 def _card(res, e, examples):

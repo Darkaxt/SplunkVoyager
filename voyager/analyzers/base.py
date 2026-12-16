@@ -98,9 +98,11 @@ def record_text(r):
 
 
 def record_key(r):
-    """The record's identity: a hash of the text that was read, so a plain and a decoded copy of one record are one
-    record and two records are two."""
-    return hashlib.sha1(record_text(r).encode("utf-8", "replace")).hexdigest()[:16]
+    """The record's identity: a hash of where it was logged (index, source, host) and the text that was read, so a
+    plain and a decoded copy of one record from one origin are one record, and the same text from two sensors is two
+    (#62). The origin is in the hash only: no host is kept in a body."""
+    text = f"{r['idx']}\x1f{r['st']}\x1f{r['host']}\x1f{record_text(r)}"
+    return hashlib.sha1(text.encode("utf-8", "replace")).hexdigest()[:16]
 
 
 _SEQ = (tuple, list, set, frozenset)

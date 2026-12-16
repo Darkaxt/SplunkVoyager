@@ -174,7 +174,27 @@ def _texts(v, what):
     return [x for x in v if x.strip()]
 
 
-def module_step(a, f):
+def _proof(v):
+    """A module finding's proof (#62): [{what, source, t0, t1, records: [{eid, ref}]}], the records it rests on
+    grouped by kind and source, each by the pull's own references (hex; never raw text or a host)."""
+    if v is None:
+        return []
+    ok = isinstance(v, (list, tuple)) and all(
+        isinstance(g, dict) and isinstance(g.get("what"), str) and isinstance(g.get("source"), str)
+        and isinstance(g.get("records"), (list, tuple)) and all(
+            isinstance(x, dict) and all(isinstance(x.get(k), str) and re.fullmatch(r"[0-9a-f]{1,64}", x[k])
+                                        for k in ("eid", "ref")) for x in g["records"]) for g in v)
+    if not ok:
+        raise ValueError("a finding's proof is not [{what, source, t0, t1, records: [{eid, ref}]}]")
+    if any(isinstance(g.get("count"), bool) or not isinstance(g.get("count", 0), int) for g in v):
+        raise ValueError("a proof's count is not a whole number")
+    return [{"what": g["what"], "source": g["source"], "count": g.get("count", len(g["records"])),
+             "t0": _num(g.get("t0"), "proof t0"),
+             "t1": _num(g.get("t1"), "proof t1"), "records": [{"eid": x["eid"], "ref": x["ref"]} for x in g["records"]]}
+            for g in v]
+
+
+def module_step(a, f, hit_of=None):
     """One module finding as an incident step (the dict network.findings and the Kerberos steps give, which the
     episode model, attribution, report and exports read). A module finding: rule, title, severity (high, medium,
     low), t0 (an epoch from 1970 to 9999, or an explicit None) required; t1, idx and st (where its evidence was
@@ -203,18 +223,22 @@ def module_step(a, f):
     for k in ("criterion", "detail"):
         if not isinstance(f.get(k) or "", str):
             raise ValueError(f"a finding's {k} is not text")
+    proof = _proof(f.get("proof"))              # its records reach the evidence rows the report already has (#62)
+    for g in proof:
+        g["hits"] = sorted({hit_of[x["ref"]] for x in g["records"] if x["ref"] in (hit_of or {})})
+    hits = sorted({i for g in proof for i in g["hits"]})
     return {"cat": a.name, "sev": sev, "rule": rule, "title": title, "criterion": f.get("criterion") or "",
             "idx": idx, "st": st, "source": f"{idx} · {st}" if idx and st else (st or f"{a.title or a.name} analysis"),
             "value": "", "t0": t0, "t1": t1, "count": count, "detail": f.get("detail") or "",
-            "hits": [], "accounts": _texts(f.get("accounts"), "accounts"), "addresses": _texts(f.get("addresses"),
-            "addresses"), "hosts": _texts(f.get("hosts"), "hosts"), "related": [], "detections": [],
+            "hits": hits, "accounts": _texts(f.get("accounts"), "accounts"), "addresses": _texts(f.get("addresses"),
+            "addresses"), "hosts": _texts(f.get("hosts"), "hosts"), "related": proof, "detections": [],
             "time_kind": tk, "module": a.name}
 
 
-def _module_result(a, ed):
+def _module_result(a, ed, hit_of=None):
     """(steps, facts, coverage) of one module, every part checked before any reaches the report."""
     from voyager.analyzers import facts as fx
-    steps = [module_step(a, f) for f in a.findings(ed)]
+    steps = [module_step(a, f, hit_of) for f in a.findings(ed)]
     got = a.facts(ed)
     if not isinstance(got, (tuple, list)) or len(got) != 2:
         raise ValueError("facts are not (entities, relations)")
@@ -234,9 +258,10 @@ def _modules(ed, res):
     for name, a in sorted(analyzers.installed().items()):   # #56: a module rejected at discovery is unavailable
         if a.broken and getattr(a, "declared_module", False):
             res["coverage"][name] = coverage.make(name, failed=1, reason="unavailable: its declaration was rejected")
+    hit_of = {h["ref"]: i for i, h in enumerate(res.get("hits") or ()) if h.get("ref")}
     for a in analyzers.modules():
         try:
-            steps, fs, cov = _module_result(a, ed)
+            steps, fs, cov = _module_result(a, ed, hit_of)
         except Exception as exc:                         # noqa: BLE001 - surfaced as failed coverage
             print(f"analyzer {a.name}: its results could not be used ({type(exc).__name__}: {exc})", file=sys.stderr)
             res["coverage"][a.name] = coverage.make(a.name, failed=1, reason=f"its results could not be used "

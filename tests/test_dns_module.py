@@ -41,10 +41,11 @@ def dns(dt, name="files.example.com", answers=CHAIN, client=C, rcode="NOERROR", 
     return dt, _dump(d, indent)
 
 
-def zdns(dt, query, answers, ttls, client=C, rtt=0.125, rcode="NOERROR"):
+def zdns(dt, query, answers, ttls, client=C, rtt=0.125, rcode="NOERROR", native=None):
     """A Zeek dns.log JSON record (scripts/base/protocols/dns/main.zeek: query, qtype_name, rcode_name, answers and
-    TTLs vectors, rtt); ts is the query's time, the answer's is ts + rtt."""
-    d = {"ts": T0 + dt, "uid": "DNS-example-1", "id.orig_h": client, "id.orig_p": 51018, "id.resp_h": RES,
+    TTLs vectors, rtt); ts is the query's time, the answer's is ts + rtt. `native`: its own ts, apart from the
+    envelope's time (dt)."""
+    d = {"ts": T0 + (dt if native is None else native), "uid": "DNS-example-1", "id.orig_h": client, "id.orig_p": 51018, "id.resp_h": RES,
          "id.resp_p": 53, "proto": "udp", "query": query, "qtype_name": "AAAA", "rcode_name": rcode,
          "answers": list(answers), "TTLs": list(ttls)}
     if rtt is not None:
@@ -70,11 +71,17 @@ def flow(dt, dst=ADDR, out=192, inn=731, action="allow", client=C, indent=None):
     return dt, _dump(d, indent)
 
 
-def conn(dt, dst=ADDR, state="SF", out=192, inn=731, client=C):
-    """A Zeek conn.log JSON record (conn/main.zeek: conn_state, history, orig_ip_bytes/resp_ip_bytes)."""
-    d = {"ts": T0 + dt, "uid": "FLOW-example-1", "id.orig_h": client, "id.orig_p": 51022, "id.resp_h": dst,
-         "id.resp_p": 443, "proto": "tcp", "service": "tls", "conn_state": state, "history": "ShADadFf",
-         "orig_ip_bytes": out, "resp_ip_bytes": inn, "orig_pkts": 4, "resp_pkts": 3}
+def conn(dt, dst=ADDR, state="SF", out=192, inn=731, client=C, native=None, payload=None):
+    """A Zeek conn.log JSON record (conn/main.zeek: conn_state, history, orig_ip_bytes/resp_ip_bytes on the wire,
+    orig_bytes/resp_bytes the payload); a volume of None is left out. `native`: its own ts (first packet), apart
+    from the envelope's time (dt)."""
+    d = {"ts": T0 + (dt if native is None else native), "uid": "FLOW-example-1", "id.orig_h": client,
+         "id.orig_p": 51022, "id.resp_h": dst, "id.resp_p": 443, "proto": "tcp", "service": "tls", "conn_state": state,
+         "history": "ShADadFf", "orig_pkts": 4, "resp_pkts": 3}
+    for k, v in (("orig_ip_bytes", out), ("resp_ip_bytes", inn)) + tuple(zip(("orig_bytes", "resp_bytes"),
+                                                                              payload or (None, None))):
+        if v is not None:
+            d[k] = v
     return dt, _dump(d)
 
 
@@ -84,10 +91,10 @@ def wire(raw, form):
     return quote(raw, safe="") if form == "url" else raw
 
 
-def ev(r, form="plain", st=None):
+def ev(r, form="plain", st=None, host="sensor.example.net"):
     dt, raw = r
     st = st or ("corp:dns" if ('"dns"' in raw or "qtype_name" in raw) else "corp:fw")
-    return {"_time": T0 + dt, "host": "sensor.example.net", "sourcetype": st, "index": "main", "_raw": wire(raw, form)}
+    return {"_time": T0 + dt, "host": host, "sourcetype": st, "index": "main", "_raw": wire(raw, form)}
 
 
 STORY = [dns(0), deny(2), flow(3), conn(4)]
@@ -122,8 +129,11 @@ class _Case(unittest.TestCase):
         return (out / "incident_report.md").read_text(encoding="utf-8")
 
     def md_of(self, records, form="plain"):
+        return self.md_events([ev(r, form) for r in records])
+
+    def md_events(self, events):
         self.setUp()
-        self.pull([ev(r, form) for r in records])
+        self.pull(events)
         return self.report()
 
     def each_form(self, records, check):
@@ -159,8 +169,8 @@ class StoryTest(_Case):
         def check(md):
             self.assertRegex(md, r"\n### E\d+: 192\.0\.2\.17 reached files\.example\.com after resolving it in main "
                                  r"· corp:dns\n")
-            self.assertIn("files.example.com → 198.51.100.27 (via edge.example.net, TTL 30 s): reached 2 times, "
-                          "384 bytes sent and 1,462 received; denied by policy 1 time", md)
+            self.assertIn("files.example.com → 198.51.100.27 (via edge.example.net, TTL 30 s): reached 2 times: sent "
+                          "384 wire bytes, received 1,462 wire bytes; denied by policy 1 time", md)
             self.assertIn("\n- why it stood out: a client's flow to an address its own DNS answer gave, strictly after "
                           "the answer and within its TTL\n", md)
             self.assertRegex(md, r"\n- when: [^\n]*; 4 events; medium severity\n")
@@ -305,6 +315,8 @@ class NormalisationTest(_Case):
     def test_an_answer_that_is_not_an_address_takes_no_part(self):
         md = self.md_of([dns(0, answers=(("files.example.com", "A", "not-an-ip", 30),)), conn(4)])
         self.assertEqual(self.dns_lines(md), "")
+        md = self.md_of([dns(0, answers=(("files.example.com", "A", "not-an-ip", 30),))])     # #61: malformed, not
+        self.assertIn(": incomplete (eligible 1,", self.cov_line(md))                         # a NODATA zero
 
     def test_row_order_and_copies_decide_nothing(self):
         once = self.md_of(STORY)
@@ -317,7 +329,133 @@ class NormalisationTest(_Case):
 
     def test_two_distinct_flows_at_one_instant_both_count(self):
         md = self.md_of([dns(0), conn(4), flow(4)])
-        self.assertIn("reached 2 times, 384 bytes sent and 1,462 received", md)
+        self.assertIn("reached 2 times: sent 384 wire bytes, received 1,462 wire bytes", md)
+
+
+class AuditRoundOneTest(_Case):
+    """The audit of 578c600 (#57-#63): each break reproduced in the real Markdown, plain, Base64 and URL-quoted."""
+    NO_CLAIM = AmbiguityTest.NO_CLAIM
+    OTHER = "198.51.100.28"
+
+    def test_57_a_title_counts_only_the_names_with_its_outcome(self):
+        rows = [dns(0), dns(1, name="other.example.org", answers=(("other.example.org", "A", self.OTHER, 60),)),
+                conn(4), deny(5, dst=self.OTHER)]
+
+        def check(md):
+            got = self.dns_lines(md)
+            self.assertIn(": 192.0.2.17 reached files.example.com and was denied going to other.example.org after "
+                          "resolving them in main · corp:dns\n", got)
+            self.assertNotIn("resolved names", got)
+        self.each_form(rows, check)
+
+    def test_58_the_least_known_ttl_bounds_the_chain(self):
+        for ttl in (2, 0):
+            chain = (("files.example.com", "CNAME", "edge.example.net", ttl), ("edge.example.net", "A", ADDR, None))
+
+            def check(md, ttl=ttl):
+                got = self.dns_lines(md)
+                self.assertNotIn("after resolving it", got)
+                self.assertIn(f"198.51.100.27: the answer for files.example.com had expired (TTL {ttl} s)", got)
+            with self.subTest(ttl=ttl):
+                self.each_form([dns(0, answers=chain), conn(4)], check)
+
+    def test_58_a_cycle_or_a_contradictory_owner_maps_nothing(self):
+        cycle = (("files.example.com", "CNAME", "edge.example.net", 30),
+                 ("edge.example.net", "CNAME", "files.example.com", 30), ("files.example.com", "A", ADDR, 30))
+        back = (("files.example.com", "CNAME", "edge.example.net", 30), ("edge.example.net", "A", ADDR, 30),
+                ("edge.example.net", "CNAME", "files.example.com", 30))
+        for chain in (cycle, back):
+            def check(md):
+                self.assertEqual(self.dns_lines(md), "")
+                self.assertIn(": incomplete (eligible 2,", self.cov_line(md))
+            with self.subTest(chain=chain):
+                self.each_form([dns(0, answers=chain), conn(4)], check)
+
+    def test_59_zeek_records_are_timed_by_their_own_ts(self):
+        # the answer's own time is 2 minutes after the envelope's, the flow's own 2 minutes before: the flow came first
+        def check_none(md):
+            self.assertEqual(self.dns_lines(md), "")
+        self.each_form([zdns(0, "files.example.com", [ADDR], [300], native=120), conn(4, native=-120)], check_none)
+
+        # the envelope says the flow came first; the records' own times say the answer did
+        def check(md):
+            got = self.dns_lines(md)
+            self.assertIn(": 192.0.2.17 reached files.example.com after resolving it in main · corp:dns\n", got)
+            self.assertIn("\n- when: 2026-03-05 07:01:00 UTC to 2026-03-05 07:01:04 UTC;", got)
+        self.each_form([zdns(10, "files.example.com", [ADDR], [30], native=0), conn(5, native=4)], check)
+
+    def test_60_listed_alternatives_are_the_ones_the_criteria_select(self):
+        old = dns(-5000, name="old.example.org", answers=(("old.example.org", "A", ADDR, 30),))
+
+        def check(md):
+            got = self.dns_lines(md)
+            self.assertIn("198.51.100.27: the answer for files.example.com had expired (TTL 30 s)", got)
+            self.assertNotIn("old.example.org", got)
+        self.each_form([old, dns(0), conn(40)], check)
+
+    def test_61_a_name_with_an_invalid_escape_supports_nothing(self):
+        bad = "bad%ZZ.example.net"
+
+        def check(md):
+            self.assertEqual(self.dns_lines(md), "")
+            self.assertIn(": incomplete (eligible 2,", self.cov_line(md))
+        self.each_form([dns(0, name=bad, answers=((bad, "A", ADDR, 30),)), conn(4)], check)
+
+    def test_61_a_url_view_exists_only_when_the_whole_decode_is_valid(self):
+        from voyager.families import base as fbase
+        good = quote('{"a":"b"}', safe="")
+        self.assertEqual(list(fbase.shared_views(good)), ['{"a":"b"}'])
+        for broken in (good[:-3] + "%ZZ" + good[-3:], good[:-3] + "%C3%28" + good[-3:], "a%3Db%C3%28"):
+            self.assertEqual(list(fbase.shared_views(broken)), [], broken)
+
+    def test_61_unrelated_json_with_generic_keys_is_not_eligible(self):
+        rows = ['{"transaction":"t-1","resource":"/orders/7","question":"where is my order","status":"open"}',
+                '{"src_ip":"192.0.2.17","action":"login","transaction":"t-2","resource":"/portal"}']
+        for form in FORMS:
+            with self.subTest(form=form):
+                md = self.md_events([{"_time": T0 + i, "host": "app.example.net", "sourcetype": "corp:app",
+                                      "index": "main", "_raw": wire(raw, form)} for i, raw in enumerate(rows)])
+                self.assertRegex(self.cov_line(md), r"\(eligible 0, scanned 0,")
+
+    def test_62_copies_of_one_event_merge_two_events_never_do(self):
+        def reached(events, n):
+            self.assertIn(f"198.51.100.27 (via edge.example.net, TTL 30 s): reached {n} time", self.md_events(events))
+        for form in FORMS:
+            with self.subTest(form=form):
+                reached([ev(dns(0), form), ev(conn(4), form), ev(conn(4), form)], "2")      # two identical rows
+                reached([ev(dns(0), form), ev(conn(4), form, host="a.example.net"),
+                         ev(conn(4), form, host="b.example.net")], "2")                     # two sensors
+                if form != "plain":                                                         # one, plain and decoded
+                    reached([ev(dns(0), form), ev(conn(4)), ev(conn(4), form)], "1")
+
+    def test_62_the_step_proves_both_records_by_their_sources(self):
+        def check(md):
+            self.assertIn("proof: DNS answer records: 1 in main · corp:dns at 2026-03-05 07:01:00 UTC; flow records: "
+                          "3 in main · corp:fw from 2026-03-05 07:01:02 UTC to 2026-03-05 07:01:04 UTC", md)
+        self.each_form(STORY, check)
+
+    def test_62_a_module_steps_proof_reaches_the_evidence_rows_by_record_ref(self):
+        from voyager.analyzers.incident import collect
+        ref = "ab" * 12
+        proof = [{"what": "flow records", "source": "main · corp:fw", "t0": T0, "t1": T0,
+                  "records": [{"eid": "cd" * 12, "ref": ref}]}]
+        f = {"rule": "dns.resolved_flow", "title": "t", "severity": "low", "t0": T0, "proof": proof}
+        s = collect.module_step(self.dns, f, {ref: 7})
+        self.assertEqual(s["hits"], [7])
+        self.assertEqual([(g["source"], g["records"], g["hits"]) for g in s["related"]],
+                         [("main · corp:fw", proof[0]["records"], [7])])
+        for bad in ([{"what": "x"}], [{"what": "x", "source": "s", "t0": T0, "t1": T0, "records": [{"eid": 1}]}]):
+            with self.assertRaises(ValueError):
+                collect.module_step(self.dns, dict(f, proof=bad), {})
+
+    def test_63_volumes_keep_their_basis_and_say_what_is_missing(self):
+        rows = [dns(0), conn(4), conn(5, out=None, inn=None, payload=(100, 500)), conn(6, out=None, inn=None)]
+
+        def check(md):
+            self.assertIn("reached 3 times: sent 192 wire bytes (1 of 3 flows) and 100 payload bytes (1 of 3 flows), "
+                          "received 731 wire bytes (1 of 3 flows) and 500 payload bytes (1 of 3 flows), volume not "
+                          "logged (1 of 3 flows)", md)
+        self.each_form(rows, check)
 
 
 if __name__ == "__main__":

@@ -33,20 +33,30 @@ indentation never matter:
   `orig_ip_bytes` and the like);
 - the Zeek dns/conn TSV layout.
 
-A line that only mentions "dns" or "connection" costs no reading and is not eligible. The module wants only readings
-whose shape-giving field came from one of those keys, never from a word in the text, so every record it wants is one
-its prefilter keeps.
+A line that only mentions "dns" or "connection" costs no reading and is not eligible. The prefilter only says a
+record may be the module's; a reading is eligible only with the DNS or flow key combination, each field from its own
+key and never from a word in the text:
+- DNS: a question name (`domain`, `query`, `qname`, `question.name`) with a query type or response code key;
+- flow: a source-address key, a destination-address key and a policy, lifecycle or traffic key.
+
+A lone generic key (`question`, `action`, `src_ip`) is not enough (#61). An event no family reads counts as "not read"
+(incomplete coverage) only when it has the same key combination or the Zeek TSV layout (`unread_hint`), so an
+unrelated JSON line never makes the coverage incomplete.
 
 A **DNS record** is one with a query type or a response code; a bare `domain` is not one.
-- It needs a valid client IP, a time and a name that encodes. Without them, coverage is incomplete ("without the
+- It needs a valid client IP, a time and a name that encodes. A name whose percent escapes are not all two hex
+  digits spelling UTF-8 (`bad%ZZ.example.net`) is not a name. Without them, coverage is incomplete ("without the
   client, time, answer or address pair the module needs").
-- A query with no reply logged is also incomplete, as is a Zeek answer without `rtt`. The Zeek `ts` is the query's
-  time, so the answer's time is `ts + rtt`.
-- An error rcode, or an empty positive reply (NODATA), is read and gives no address.
+- A query with no reply logged is also incomplete, as is a Zeek answer without `rtt`.
+- A record's own time wins over the envelope's, for the join and for what the report shows (#59). The Zeek `ts` is
+  the query's time, so the answer's time is `ts + rtt`; a Zeek conn record starts at its own `ts`.
+- An error rcode, or an empty positive reply (NODATA), is read and gives no address (a verified zero). A malformed
+  answer is a different thing: incomplete coverage, never a zero (#61).
 - The answer's addresses are taken only as follows:
-  - from grouped `dns.answers` (owner, type, data, ttl), through explicit CNAME owner→target edges (cycle-checked,
-    one target per owner) to a terminal A/AAAA whose address family matches its type. The TTL is the least along the
-    chain;
+  - from grouped `dns.answers` (owner, type, data, ttl), through explicit CNAME owner→target edges, one target per
+    owner, to a terminal A/AAAA whose address family matches its type. The TTL is the least one logged along the
+    chain; it is unknown only when no link logged one (#58). A chain that loops, forks or gives an owner both a CNAME
+    and an address maps nothing and is malformed, as is an A/AAAA record whose data is not an address of its family;
   - from Zeek's `answers`/`TTLs` vectors. Their addresses answer the question, and when names are among them the
     chain is "not shown" and the TTL is the least of the vector.
 - Values that are not IP addresses take no part. Addresses are normalised with `ipaddress` (IPv6 compressed).
@@ -60,29 +70,36 @@ A **flow** is one with a valid source and destination. What it shows is, in orde
 3. traffic back from the destination (reached);
 4. a policy allow with no reply seen.
 
-Volumes are wire bytes each way, or payload bytes when only those are logged, or a total "direction not logged". Zero
-is kept apart from unknown.
+Volumes each way are wire bytes, or payload bytes when only those are logged, each with its basis. Different bases
+are never summed: "sent 192 wire bytes (1 of 3 flows) and 100 payload bytes (1 of 3 flows)". A partial total says
+how many flows it covers, a total-only record reads "N bytes in total, direction not logged", and a flow with no
+volume reads "volume not logged". Zero is kept apart from unknown (#63).
 
 Both kinds are kept as `dns_answer` and `flow`, keyed by the client. A body holds the client, name, answer time,
 addresses, TTLs and chain, or the flow's addresses, outcome and bytes, plus the source and a hash of the text read.
-No copy of the record is kept: the proof is the pull's own record. A plain and a decoded copy of one record count
-once, and two records never merge.
+No copy of the record is kept: the proof is the pull's own record. The record key hashes the origin (index,
+source, host) with the text read; the host is in the hash only, never in a body (#62). Plain, Base64 and URL copies of
+one event count once; two identical rows are two events, and the same text from two sensors is two.
 
 **Join.** A flow is tied to a name only when the same client's own answer gave its destination strictly before it and
 the flow falls inside the answer's interval. That interval is the TTL bounded by an hour. A TTL of 0 gives none, and
-an unknown TTL gives 60 s and says so. There must be exactly one such name. Everything else keeps its alternatives and
-makes no claim:
+an unknown TTL gives 60 s and says so. There must be exactly one such name. Answers are indexed by (client, address)
+and swept in time order with flows, so the join grows about linearly with the records (#60). Everything else keeps
+its alternatives and makes no claim:
 - two names answered for the address within their TTL (a shared address);
 - an answer at the very instant of the flow;
 - an answer that had expired;
 - an answer given to another client. A NAT without an explicit mapping shows up this way.
 
 A DNS error or a query with no reply has no address, so it never supports a join. When several answers tie, the
-latest is chosen by (time, source), so row order decides nothing.
+latest is chosen by (time, source), so row order decides nothing. The alternatives listed are the ones these criteria
+select (answers valid at one of the flows, at the same instant, or expired within the join window before one), not a
+count; a flow whose only answers are older than that is not reported.
 
 **Findings.** There is one finding per DNS source and client, through `findings()`.
-- `dns.resolved_flow` names the resolved name(s) in its title: "192.0.2.17 reached files.example.com after resolving
-  it". The verb is the strongest outcome: reached, tried to reach, had a policy allow to, was denied going to. The
+- `dns.resolved_flow` names the resolved name(s) in its title, each with its own strongest outcome (#57): "192.0.2.17
+  reached files.example.com and was denied going to other.example.org after resolving them". The verbs: reached,
+  tried to reach, had a policy allow to (with "with no reply seen" beside other names), was denied going to. The
   severity is medium when a denial is among the flows, otherwise low.
 - `dns.unattributed_flow` (low): "Flows from 192.0.2.17 to answered addresses not tied to one name".
 
@@ -92,18 +109,32 @@ example: "files.example.com → 198.51.100.27 (via edge.example.net, TTL 30 s): 
 a policy allow or a SYN is never called a connection. Both rules are "what followed" in the chain. There are no facts
 yet.
 
+**Proof.** Each finding carries `proof`: groups of {what ("DNS answer records" or "flow records"), source
+("index · source"), count, t0, t1, records [{eid, ref}]}, the pull's own references in hex, never raw text or a host
+(#62). The incident report turns them into the step's `related` and its `hits`, and the card reads "proof: DNS answer
+records: 1 in main · corp:dns at …; flow records: 3 in main · corp:fw from … to …". A record reaches an Events sheet
+row only when the anomaly scan kept the same event (its `ref`); the others are reachable by their references only.
+
 **Cost.** Each prefilter alternative starts at a key's own punctuation (a key-closing quote, `=` or `<`) and checks
 the spelling behind it. A line of prose costs about 0.2 us and an unrelated JSON line about 3 us. Measured through
 the pipeline gate (best of 3, us/event, main ecc76ba -> this):
 
 | Pull | main ecc76ba | this |
 | --- | --- | --- |
-| No resolver or flow record | 49-53 | 51-56 |
-| 1,000 lines mentioning "dns" or "connection" in prose | 21-24 | 22-24 |
-| Resolver, firewall, flow and Zeek conn records, plain, Base64 and URL-quoted | 113-119 | 241-244 |
+| No resolver or flow record | 60-68 | 64-73 |
+| 1,000 lines mentioning "dns" or "connection" in prose | 26-29 | 29-32 |
+| Resolver, firewall, flow and Zeek conn records, plain, Base64 and URL-quoted | 130-140 | 323-334 |
 
-The last pull's records are now read; the shared reading is about half of that pull's time and the module's own
-`observe` about a seventh.
+The last pull's records are now read; the shared family reading is the larger part of that pull's added time and
+the module's own `observe` about a sixth.
+
+The join (`findings()`, median of 5, ms) at n answers and n flows:
+
+| Case | 1k | 2k | 4k |
+| --- | --- | --- | --- |
+| flows to another client's answers | 16 | 33 | 66 |
+| flows to unanswered addresses | 2 | 11 | 10 |
+| one address answered for n names, n flows to it | 7 | 15 | 45 |
 
 **Gaps that stay.**
 - Proxy CONNECT records (http family) are not read: the authority is not a destination IP and the hierarchy peer is
