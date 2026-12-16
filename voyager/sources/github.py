@@ -266,6 +266,33 @@ def set_family_label(store, gh: GitHub, ps: str, number: int, log) -> None:
 
 
 REPORT_FILES = ("incident_report.html", "incident_report.md", "digest.md")
+_REPORT_UNAVAILABLE = "Report unavailable: this digest does not contain an incident report."
+
+
+def _issue_summary(short, sections):
+    """Keep the opening readable even when a whole section exceeds the issue limit."""
+    omitted = "\n\n*Issue summary: some report detail was omitted.*"
+    budget = PART_CHARS - len(omitted) - 1
+    trimmed = False
+    for section in sections:
+        room = budget - len(short) - 2
+        if len(section) > room:
+            trimmed = True
+            # Leave room for other sections if one consumes the whole budget. Prefer a complete line,
+            # but retain a prefix if the first paragraph is itself too long.
+            limit = min(room, 8000)
+            if limit < 128:
+                continue
+            excerpt = section[:limit].rstrip()
+            start = excerpt.find("\n")
+            end = excerpt.rfind("\n")
+            if end > start and excerpt[start:end].strip():
+                excerpt = excerpt[:end].rstrip()
+            else:
+                excerpt = excerpt.rsplit(None, 1)[0].rstrip()
+            section = excerpt
+        short += "\n\n" + section
+    return short + (omitted if trimmed else "") + "\n"
 
 
 def publish_investigation(gh: GitHub, ps: str, body: str) -> tuple:
@@ -275,8 +302,14 @@ def publish_investigation(gh: GitHub, ps: str, body: str) -> tuple:
     Returns (the issue's concise sanitized body, the one-line note of an update)."""
     from voyager.sources import digest
     md = digest.report_markdown(body, ps)
-    texts = {"incident_report.html": digest.report_html(md) if md else "", "incident_report.md": md,
-             "digest.md": body}
+    heading = f"<!-- splunktego:{ps} -->\n## Investigation {ps}"
+    provenance = "\n".join(digest.issue_provenance(body))
+    if provenance:
+        heading += "\n\n" + provenance
+    report_text = md.partition("\n")[2].strip()
+    if not any(line.strip() and not line.startswith("#") for line in report_text.splitlines()):
+        return heading + "\n\n" + _REPORT_UNAVAILABLE + "\n", _REPORT_UNAVAILABLE
+    texts = {"incident_report.html": digest.report_html(md), "incident_report.md": md, "digest.md": body}
     sha, files_ok = "", True
     for name in REPORT_FILES:
         if texts[name]:
@@ -292,14 +325,12 @@ def publish_investigation(gh: GitHub, ps: str, body: str) -> tuple:
     names = {"incident_report.html": "report (HTML, download to read)", "incident_report.md": "report",
              "digest.md": "whole digest (sources, samples, templates)"}
     files = ", ".join(f"[{names[n]}]({link[n]})" for n in REPORT_FILES if texts[n])
-    head = body.split("\n", 2)
     intro = (
         f"Published as files in this repository{f' (commit {sha[:7]})' if sha else ''}: {files}."
         if files_ok else
         "Sanitized investigation report published directly in this issue "
         "(token has Issues: write only; repository files skipped)."
     )
-    short = [head[0], head[1] if len(head) > 1 else f"## Investigation {ps}", "", intro, ""]
     want_sections = (
         "## What happened",
         "## Workspace Triage & Compromise Assessment",
@@ -310,13 +341,8 @@ def publish_investigation(gh: GitHub, ps: str, body: str) -> tuple:
         a = md.find("\n" + want + "\n")
         if a >= 0:
             b = md.find("\n## ", a + 1)
-            keep.append("#" + md[a + 1:b + 1 if b >= 0 else len(md)].strip())
-    text = "\n".join(short).rstrip() + "\n"
-    for k in range(len(keep), -1, -1):                        # what fits in one issue body, whole sections only
-        cand = "\n".join(short + ["\n\n".join(keep[:k])]).rstrip() + "\n"
-        if len(cand) <= PART_CHARS:
-            text = cand
-            break
+            keep.append("#" + md[a + 1:b if b >= 0 else len(md)].strip())
+    text = _issue_summary(heading + "\n\n" + intro, keep or [report_text])
     note = (
         f"New run{f' (commit {sha[:7]})' if sha else ''}: {files}."
         if files_ok else
@@ -346,8 +372,10 @@ def post_pending(store, gh: GitHub, pause_s: float = 10, log=None) -> dict:
                     known = gh.issue_numbers()                     # once a run, only when some entry needs it
                 number = known.get(ps)
             inv = ps.startswith(INVESTIGATION + "-")
+            unavailable = False
             if inv:                                        # files, a short body, one note per run
                 short, note = publish_investigation(gh, ps, body)
+                unavailable = note == _REPORT_UNAVAILABLE
                 parts = [short]
             else:
                 parts = split_body(body)
@@ -366,8 +394,12 @@ def post_pending(store, gh: GitHub, pause_s: float = 10, log=None) -> dict:
                             log(f"{ps}: issue #{number} was closed/archived; making a new issue")
                             number = None
                         else:
-                            gh.edit_issue(number, short)
-                            gh.comment(number, note)
+                            if unavailable:
+                                # Keep the last readable body and files; post this run's status once.
+                                gh.comment(number, short.split("\n", 2)[2].strip())
+                            else:
+                                gh.edit_issue(number, short)
+                                gh.comment(number, note)
                             parts = parts[1:]
                     else:
                         gh.comment(number, parts[0])
@@ -396,7 +428,8 @@ def post_pending(store, gh: GitHub, pause_s: float = 10, log=None) -> dict:
                 set_family_label(store, gh, ps, number, log)
             if store.mark_posted(e["id"], body, number):
                 counts["posted"] += 1
-                log(f"{ps}: posted to issue #{number}")
+                log(f"{ps}: report unavailable notice posted to issue #{number}" if unavailable
+                    else f"{ps}: posted to issue #{number}")
             else:
                 log(f"{ps}: posted to issue #{number}; a newer shape arrived meanwhile and waits for the next run")
         except PostError as x:

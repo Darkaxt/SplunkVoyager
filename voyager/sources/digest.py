@@ -21,7 +21,7 @@ from voyager.analyzers.anomalies import encoded
 from voyager.sources.anonymise import ValueSet, _checked_names, _found, key_ok
 from voyager.sources.shape import KEEP_CLOSE, KEEP_OPEN, keywords, normalize, pieces, segments, token
 
-VERSION = 37                                      # Release 18.99: the verdict's accounts and hosts and every pulled source label are masked
+VERSION = 38                                      # scoped standalone-report provenance in publication
 
 # Fixed OS, protocol and report-template words that must never be replaced as a host/entity placeholder.
 _TEMPLATE_WORDS = frozenset({
@@ -115,6 +115,21 @@ def stored_report(ed):
     return {"generation": workspace.report_generation(ed), "file": workspace.report_file_stamp(ed)}
 
 
+_LOCAL_REFRESH = "Local refresh: generation agreement, collection revision and ranges unknown."
+_PROVENANCE = (
+    re.compile(r"Digest builder: app commit (?:unknown|[0-9a-f]{7,64}); report version [1-9][0-9]{0,8}\."),
+    re.compile(r"Standalone report HTML: version (?:[1-9][0-9]{0,8}; complete (?:yes|no)|unknown; complete no)\."),
+    re.compile(re.escape(_LOCAL_REFRESH)),
+)
+
+
+def issue_provenance(body):
+    """Only the fixed provenance fields in the digest header may bypass section selection."""
+    lines = body.partition("\n### ")[0].splitlines()[2:]
+    return [line for field in _PROVENANCE
+            if (line := next((line for line in lines if field.fullmatch(line)), None)) is not None]
+
+
 def _provenance(report, report_version):
     from voyager import updater
 
@@ -123,8 +138,9 @@ def _provenance(report, report_version):
     version, complete, _ = report["file"]
     # The saved metadata identifies the report generation, not the collection revision and exact ranges used to render it.
     return [f"Digest builder: app commit {commit}; report version {report_version}.",
-            f"Stored report: version {version if version is not None else 'unknown'}; complete {'yes' if complete else 'no'}.",
-            "Local refresh: collection revision and ranges unknown."]
+            f"Standalone report HTML: version {version if version is not None else 'unknown'}; "
+            f"complete {'yes' if complete else 'no'}.",
+            _LOCAL_REFRESH]
 
 
 def withhold(lines: list, values, names: set, own=()) -> list:

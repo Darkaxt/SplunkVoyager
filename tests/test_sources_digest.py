@@ -398,6 +398,46 @@ class PostTest(unittest.TestCase):
         self.assertIn("Issues: write only", issue["body"])
         self.assertNotIn("line 3 ", issue["body"])
 
+    def test_investigation_issue_keeps_validated_provenance(self):
+        gh = github.GitHub("owner/shapes", TOKEN, base=self.base, sleep=lambda s: None)
+        facts = ("Digest builder: app commit 0123456; report version 80.",
+                 "Standalone report HTML: version 79; complete yes.",
+                 "Local refresh: generation agreement, collection revision and ranges unknown.")
+        for status in (None, 403):
+            mock_github.STATE["fail_contents"] = status
+            ps = self.st.pseudonym("investigation", f"case-provenance-{status}")
+            report = self.digest_body(ps, n=1).replace(
+                "\n### Sources", "\n" + "\n".join(facts) + "\nDigest builder: corp-private-note.\n\n### Sources")
+            self.st.queue(ps, "investigation", report, "h-provenance", "pending", "", {}, "investigation")
+            self.assertEqual(github.post_pending(self.st, gh, pause_s=0)["posted"], 1)
+            body = mock_github.STATE["issues"][self.st.issue_of(ps)]["body"]
+            for line in facts:
+                self.assertIn(line, body.splitlines())
+            self.assertNotIn("corp-private-note", body)
+
+    def test_oversized_issue_keeps_opening_and_missing_report_preserves_it(self):
+        mock_github.STATE["fail_contents"] = 403
+        ps = self.st.pseudonym("investigation", "case-sized")
+        gh = github.GitHub("owner/shapes", TOKEN, base=self.base, sleep=lambda s: None)
+        header = f"<!-- splunktego:{ps} -->\n## Investigation {ps}\n"
+        report = (header + "\n### Incident report\n\n#### What happened\n\n"
+                  "E1 opened with a new audit source. " + "audit details " * 4400 + "\n\n"
+                  "#### Timeline and episodes\n\nE1 — new source.\n")
+        self.st.queue(ps, "investigation", report, "h-long", "pending", "", {}, "investigation")
+        self.assertEqual(github.post_pending(self.st, gh, pause_s=0)["posted"], 1)
+        issue = mock_github.STATE["issues"][self.st.issue_of(ps)]
+        old = issue["body"]
+        self.assertIn("E1 opened with a new audit source", old)
+        self.assertIn("summary", old.lower())
+        self.assertIn("E1 — new source.", old)
+        self.assertLessEqual(len(old), github.PART_CHARS)
+
+        self.st.queue(ps, "investigation", header + "\n### Incident report\n\n", "h-missing", "pending", "", {},
+                      "investigation")
+        self.assertEqual(github.post_pending(self.st, gh, pause_s=0)["posted"], 1)
+        self.assertEqual(issue["body"], old)
+        self.assertIn("report unavailable", issue["comments"][-1].lower())
+
     def test_closed_or_archived_investigation_issue_opens_fresh_issue(self):
         """When a legacy investigation issue (e.g. #153) is archived/closed on GitHub, the next post forgets
         the old issue number and opens a fresh clean issue automatically."""
@@ -481,7 +521,7 @@ class TickTest(unittest.TestCase):
             assert self.wb.digest_tick() == 1
             (partial,) = self.outbox()
             with closing(open_sources(self.data)) as st:
-                assert "Stored report: version 78; complete no." in st.entry(partial["id"])["body"]
+                assert "Standalone report HTML: version 78; complete no." in st.entry(partial["id"])["body"]
             self.finish()
             report.write_text('<meta name="voyager-report" content="78">' + ' ' * 512 + '</html>', encoding="utf-8")
             assert self.wb.digest_tick() == 1, "completing the stored report must queue a digest"
@@ -489,8 +529,8 @@ class TickTest(unittest.TestCase):
             with closing(open_sources(self.data)) as st:
                 body = st.entry(entry["id"])["body"]
             assert f"Digest builder: app commit {commit}; report version {incident.REPORT_VERSION}." in body
-            assert "Stored report: version 78; complete yes." in body
-            assert "Local refresh: collection revision and ranges unknown." in body
+            assert "Standalone report HTML: version 78; complete yes." in body
+            assert "Local refresh: generation agreement, collection revision and ranges unknown." in body
             self.finish()
 
             replacement = report.with_suffix(".new")
@@ -507,6 +547,15 @@ class TickTest(unittest.TestCase):
                 build.assert_not_called()
             with patch.object(incident, "REPORT_VERSION", incident.REPORT_VERSION + 1):
                 assert self.wb.digest_tick() == 1, "a new report renderer must publish"
+
+    def test_unstamped_html_cannot_be_a_complete_standalone_report(self):
+        from voyager.analyzers.incident import workspace
+
+        ed = self.wb.INV_ROOT / "case-a" / "entities"
+        report = ed / "incident_report.html"
+        report.write_text('<html><title>Unrelated</title>' + ' ' * 512 + '</html>', encoding="utf-8")
+        version, complete, identity = workspace.report_file_stamp(ed)
+        assert version is None and not complete and identity
 
     def test_a_busy_investigation_waits(self):
         self.wb._entities_busy = lambda d: ["entities-1"]

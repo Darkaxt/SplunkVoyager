@@ -4821,7 +4821,7 @@ def _file_id(st):
     return json.dumps([st.st_ino, st.st_size, st.st_mtime_ns])
 
 
-_REPORT_STAMP = re.compile(rb'<meta name="voyager-report" content="([0-9]+)">')
+_REPORT_STAMP = re.compile(rb'<meta name="voyager-report" content="([1-9][0-9]{0,8})">')
 
 
 def report_file_stamp(ed):
@@ -4831,8 +4831,8 @@ def report_file_stamp(ed):
             st = os.fstat(fh.fileno())
             match = _REPORT_STAMP.search(fh.read(4096))
             fh.seek(max(0, st.st_size - 512))
-            return [int(match[1]) if match else None, st.st_size >= 500 and b"</html>" in fh.read(512).lower(),
-                    _file_id(st)]
+            complete = bool(match) and st.st_size >= 500 and fh.read(512).lower().rstrip().endswith(b"</html>")
+            return [int(match[1]) if match else None, complete, _file_id(st)]
     except FileNotFoundError:
         return [None, False, None]
 
