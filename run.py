@@ -315,9 +315,10 @@ def start_application(open_browser=True):
     def screen_dim_loop():
         """Dim the screen while the user is idle, for as long as the app runs (jobs or not)."""
         from voyager import screen_dim
+        from voyager import voyager_settings as vs     # start_application binds voyager_settings later
         dimmer = screen_dim.ScreenDimmer(
-            minutes=lambda: voyager_settings.load().get("dim_idle_minutes", 5),
-            state_path=voyager_settings.SETTINGS_PATH.parent / "screen_dim.json",
+            minutes=lambda: vs.load().get("dim_idle_minutes", 5),
+            state_path=vs.SETTINGS_PATH.parent / "screen_dim.json",
             log=logger.info,
         )
         dimmer.run(awake_stop, restarting=RESTART.is_set)
