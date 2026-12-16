@@ -89,7 +89,7 @@ def write_facts(out, res, lg_facts):
     from voyager.analyzers import facts as fx
     from voyager.analyzers.anomalies import report as an_report
     ents, rels = {}, []
-    for es, rs in (an_report._facts(res), lg_facts):
+    for es, rs in (an_report._facts(res), lg_facts, *res.get("module_facts", ())):   # 4i: the modules' facts
         for e in es:
             ents.setdefault((e["kind"], e["id"]), e)
         rels += [dict(r, evidence="incident_events.xlsx") for r in rs]

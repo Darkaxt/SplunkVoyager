@@ -321,6 +321,38 @@ class _Sink(WindowSink):
         self.con.execute("PRAGMA cache_size = -32768")     # 32 MB of pages at most: the dedupe lookups stay in memory
         self.con.executescript(SCHEMA)
         self.analyzers = _open_analyzers(self.con)
+        self._dispatch()
+
+    def _dispatch(self):
+        """4i: legacy analyzers get every event (ingest); typed ones only the readings they consume (observe);
+        joins-only ones none. Recomputed when an analyzer leaves the pull."""
+        self.legacy = [a for a in self.analyzers if not a.module]
+        self.typed = [a for a in self.analyzers if a.consumes]
+        self.cov = Counter()                     # (analyzer, family, event type, view) -> events, this window
+
+    def _observe(self, e):
+        """The event's one reading (decoded at most once, whatever the number of typed analyzers), to each typed
+        analyzer that consumes it."""
+        try:
+            r = _analyzers.base.reading(e)
+        except Exception as x:                   # a family's bug: the event is unread for every module
+            sys.stderr.write(f"a family could not read an event for the modules ({type(x).__name__}: {x})\n")
+            r = None
+        for a in list(self.typed):
+            self.cov[(a.name, "", "", "seen")] += 1
+            if not a.wants(r):
+                continue
+            try:
+                a.observe(self.con, self.run, r)
+            except Exception as x:               # reported once; the pull goes on without it
+                self._fail(a, "observe", x)
+                continue
+            self.cov[(a.name, r["family"], r["event_type"], r["view"])] += 1
+
+    def _write_cov(self, con, run):
+        con.executemany("INSERT INTO an_cov VALUES (?,?,?,?,?,?) ON CONFLICT (analyzer, run, family, event_type, view) "
+                        "DO UPDATE SET n = n + excluded.n", [(a, run, f, et, v, n) for (a, f, et, v), n in self.cov.items()])
+        self.cov = Counter()
 
     def _each(self, hook, *args):
         """Call a hook of every analyzer still in this pull; one that fails keeps nothing of it (_fail)."""
@@ -337,11 +369,16 @@ class _Sink(WindowSink):
         sys.stderr.write(f"analyzer {a.name}: {hook} failed ({type(e).__name__}: {e}); "
                          f"nothing of this pull is kept for it\n")
         self.analyzers = [b for b in self.analyzers if b is not a]
+        self.legacy = [b for b in self.legacy if b is not a]       # 4i: out of the dispatch, its window counts too
+        self.typed = [b for b in self.typed if b is not a]
+        self.cov = Counter({k: n for k, n in self.cov.items() if k[0] != a.name})
         try:
             a.close(self.con, self.run)
         except Exception:
             pass
         a.drop(self.con, self.run)
+        if a.module:                             # never a clean negative: the pull says it failed for it
+            a.failed(self.con, self.run)
 
 
 class Stage1Sink(_Sink):
@@ -421,6 +458,7 @@ class RawSink(_Sink):
         self.dir_stats = {}
         self.ent_kind_bin = Counter()
         self.kind, self.kex = {}, {}
+        self.cov = Counter()
         self._each("begin", self.con, self.run)
 
     def _dir_stat(self, tg: str) -> list[int]:
@@ -530,11 +568,13 @@ class RawSink(_Sink):
             if self.analyzers:
                 e = _analyzers.trusted_view(r if r.get("sourcetype") or not self.st else dict(r, sourcetype=self.st),
                                             self.fields)
-                for a in self.analyzers:
+                for a in list(self.legacy):
                     try:
                         a.ingest(self.con, self.run, e)
                     except Exception as x:       # reported once; the pull goes on without it
                         self._fail(a, "ingest", x)
+                if self.typed:
+                    self._observe(e)
             if self.tags:
                 self._graph(r)
 
@@ -713,6 +753,8 @@ class RawSink(_Sink):
                 (run, ver_json, now_ts),
             )
             self._meta_stamped = True
+        if self.cov:
+            self._write_cov(con, run)
         self._each("commit", con, run)
         if self.nsampled > 2 * SAMPLE_ENTS:
             self._prune()

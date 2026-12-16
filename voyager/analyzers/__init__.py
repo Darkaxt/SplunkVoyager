@@ -11,7 +11,7 @@ import sys
 import traceback
 from pathlib import Path
 
-from voyager.analyzers.base import Analyzer
+from voyager.analyzers.base import Analyzer, consumes_error
 
 HERE = Path(__file__).resolve().parent
 NOT_PLUGINS = {"base", "facts", "run"}
@@ -21,6 +21,9 @@ META = ("_raw", "_time", "host", "index", "source", "sourcetype")
 
 class BrokenAnalyzer:
     broken = True
+    module = False
+    consumes = {}
+    joins = ()
     title = ""
     outputs = ()
     description = ""
@@ -47,6 +50,8 @@ def _take(mod, key, path, found):
         found[key] = BrokenAnalyzer(key, path, "defines no ANALYZER (an Analyzer instance with a name)")
     elif a.name in found:
         found[key] = BrokenAnalyzer(key, path, f"analyzer name {a.name!r} is already used by {found[a.name]!r}")
+    elif err := consumes_error(a):
+        found[key] = BrokenAnalyzer(key, path, err)
     else:
         found[a.name] = a
 
@@ -102,6 +107,11 @@ def installed():
 def get(name):
     """An installed analyzer by name, or None."""
     return installed().get(name)
+
+
+def modules():
+    """The installed typed and joins-only analyzers (4i), broken ones left out, in name order."""
+    return [a for _, a in sorted(installed().items()) if not a.broken and a.module]
 
 
 def allowlist(field_sourcetypes):

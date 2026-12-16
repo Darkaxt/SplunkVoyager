@@ -78,22 +78,36 @@ def bind(profile: dict, bound=None) -> dict:
     return profile
 
 
-def read(event: dict, family: str | None = None):
-    """L5/V8: (family, fields) of the first family parser that recognises this event (only `family` when given),
-    else (None, None)."""
+def read_view(event: dict, family: str | None = None):
+    """The event's one reading (4i), view first: (family, fields, provenance, view, status). The plain record is
+    read by every family (only `family` when given) before any decoded view is tried, so a record a family reads
+    as it is never becomes a decoded reading; the shared bounded views (alternate_records, decoded once per record)
+    come next, in order. view: `plain`, or `decoded:<n>` (the n-th alternate view). status: `read`, `empty`,
+    `oversized` (an encoded record over the decoder's size limit, so not decoded) or `not_read`."""
     raw = str(event.get("_raw") or "").strip()
     if not raw:
-        return None, None
+        return None, None, None, None, "empty"
+    fams = [f for f in (FAMILIES if family is None else (get(family),)) if f is not None]
     fmt = detect_format(raw)
     pairs = fields(raw, fmt)
-    alternates = alternate_records(raw)
-    for f in FAMILIES if family is None else [get(family)]:
-        if f is None:
-            continue
-        (got, _, _), ok = parse_record(f, raw, fmt, pairs, alternates)
-        if ok:
-            return f, got
-    return None, None
+    for f in fams:
+        got, src, _ = f.parse(raw, fmt, pairs)
+        if f.recognised(got):
+            return f, got, src, "plain", "read"
+    for n, (view, view_fmt, view_pairs) in enumerate(alternate_records(raw), 1):
+        for f in fams:
+            got, src, _ = f.parse(view, view_fmt, view_pairs)
+            if f.recognised(got):
+                return f, got, src, f"decoded:{n}", "read"
+    from voyager.analyzers.anomalies import encoded
+    oversized = len(raw) > encoded.MAX_TEXT and encoded.oversized_encoded(raw)
+    return None, None, None, None, "oversized" if oversized else "not_read"
+
+
+def read(event: dict, family: str | None = None):
+    """L5/V8: (family, fields) of the event's reading (read_view), else (None, None)."""
+    f, got = read_view(event, family)[:2]
+    return (f, got) if f is not None else (None, None)
 
 
 def recognises(event: dict, family: str | None = None):

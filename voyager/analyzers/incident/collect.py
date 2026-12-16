@@ -1,6 +1,7 @@
 """Preparing the report's inputs: the anomaly scan, network runs, logons, Kerberos, the model, window drivers and
 kinds, and the episodes; with rate-limited progress."""
 import re
+import sys
 import time
 from pathlib import Path
 
@@ -134,6 +135,28 @@ def _prepare_auth(ed, seeds, plog, started, handoff):
     return steps, cov, auth_facts, data
 
 
+def _modules(ed, res):
+    """4i: the typed and joins-only analyzers' findings, facts and coverage, read from what they kept at pull time
+    (no event is read again). Nothing changes in res when none is installed. A module that fails here is reported
+    as failed coverage, never as a clean negative."""
+    from voyager import analyzers
+    from voyager.analyzers.incident import coverage
+    facts = []
+    for a in analyzers.modules():
+        try:
+            found = list(a.findings(ed))
+            facts.append(a.facts(ed))
+            cov = a.coverage(ed, found=len(found))
+        except Exception as exc:                         # noqa: BLE001 - surfaced as failed coverage
+            print(f"analyzer {a.name}: its findings could not be read ({type(exc).__name__}: {exc})", file=sys.stderr)
+            found, cov = [], coverage.make(a.name, failed=1, reason=f"its findings could not be read ({exc})")
+        res["findings"] += found
+        if cov is not None:
+            res["coverage"][a.name] = cov
+    if facts:
+        res["module_facts"] = facts
+
+
 def prepare(ed, res=None, log=None, *, auth_handoff=None, memo=None):
     """(res, model, windows, optional auth facts); never hold the source auth events in memory.
 
@@ -188,6 +211,7 @@ def prepare(ed, res=None, log=None, *, auth_handoff=None, memo=None):
         "kerberos": ka.get("coverage") or coverage.make("kerberos", status="unobserved"),
         **({"detections": det_cov} if isinstance(det_cov, dict) else {}),
     }
+    _modules(ed, res)
     res["findings"].sort(key=lambda f: (f["t0"] if f["t0"] is not None else float("inf"),
                                         SEV_ORDER.get(f["sev"], 2), f["cat"], f["source"]))
     res["logons"] = logon_data

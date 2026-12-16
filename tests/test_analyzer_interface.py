@@ -1,0 +1,266 @@
+"""4i: the common analyzer interface. Legacy plugins keep their events and API, typed ones get one reading per event
+(decoded at most once) and keep only their observations, joins-only ones get no events, evidence is scoped by its
+origin and survives while cited, and a module that fails never reads as a clean negative. Invented data and the prep
+fixtures of docs/modules (identity, dns, secrets)."""
+import base64
+import json
+import shutil
+import sqlite3
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+from urllib.parse import quote
+
+from voyager import analyzers, mapper_store
+from voyager.analyzers.base import Analyzer
+from voyager.families import base as fbase
+
+FIX = Path(__file__).parent / "fixtures"
+T0 = 1_772_694_000.0
+WIN = '{"winlog":{"event_id":4624,"computer_name":"dc.example.net","event_data":{"TargetUserName":"alice",' \
+      '"TargetDomainName":"EXAMPLE","LogonType":"3","IpAddress":"192.0.2.10"}}}'
+
+
+def b64(raw):
+    return "base64:" + base64.b64encode(raw.encode()).decode("ascii")
+
+
+def url(raw):
+    return quote(raw, safe="")
+
+
+class Legacy(Analyzer):
+    name = "legacy_t"
+    patterns = (r"TargetUserName.{0,4}alice",)
+
+    def analyze(self, events, out_dir, options):
+        return ""
+
+
+class Typed(Analyzer):
+    """Keeps every reading it consumes as an observation, citing it."""
+    name = "typed_t"
+    consumes = {"windows": None, "app": None, "network": None, "http": None, "unix": None, "directory": None}
+    keeps = ("seen",)
+    fail_at = None
+
+    def __init__(self, name=None, fail_at=None):
+        if name:
+            self.name = name
+        self.fail_at, self.n = fail_at, 0
+
+    def observe(self, con, run, r):
+        self.n += 1
+        if self.fail_at is not None and self.n >= self.fail_at:
+            raise RuntimeError("invented failure")
+        self.keep(con, run, r, "seen", {"family": r["family"], "event_type": r["event_type"], "fields": r["fields"],
+                                        "src": r["src"]}, keys={"principal": r["fields"].get("target_account")},
+                  cite=True)
+        return True
+
+    def findings(self, entities_dir):
+        return [{"rule": "typed.seen", "t0": o["t"], "t1": o["t"]} for o in self.observations(entities_dir)][:1]
+
+    def analyze(self, events, out_dir, options):
+        return ""
+
+
+class Joins(Analyzer):
+    name = "joins_t"
+    joins = ("session",)
+
+    def facts(self, entities_dir):
+        return [{"kind": "account", "id": "alice", "attributes": {}}], []
+
+    def analyze(self, events, out_dir, options):
+        return ""
+
+
+def _ev(raw, t=T0, host="collector01.example", st="corp:sec"):
+    return {"_time": t, "host": host, "sourcetype": st, "index": "main", "_raw": raw}
+
+
+class _Case(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        self.ed = Path(tmp) / "entities"
+        self.ed.mkdir(parents=True)
+
+    def install(self, *plugins):
+        p = mock.patch.object(analyzers, "installed", return_value={a.name: a for a in plugins})
+        p.start()
+        self.addCleanup(p.stop)
+
+    def pull(self, folder, events, st="corp:sec"):
+        d = self.ed / "seeds" / "01_k" / "raw" / folder
+        d.mkdir(parents=True, exist_ok=True)
+        sink = mapper_store.RawSink(self.ed, d, {"index": "main", "sourcetype": st})
+        w = {"n": 1, "earliest": int(T0 - 3600), "latest": int(T0 + 3600)}
+        try:
+            sink.begin(w)
+            sink.rows(events)
+            sink.commit(w, len(events))
+        finally:
+            sink.close()
+        return f"seeds/01_k/raw/{folder}"
+
+    def q(self, sql, *args):
+        con = sqlite3.connect(self.ed / "mapper.db")
+        try:
+            return con.execute(sql, args).fetchall()
+        except sqlite3.OperationalError:
+            return None
+        finally:
+            con.close()
+
+
+class ModesTest(_Case):
+    def test_a_legacy_plugin_is_unchanged_and_its_patterns_see_the_decoded_views(self):
+        lg = Legacy()
+        self.install(lg)
+        self.pull("a", [_ev(WIN), _ev(b64(WIN), t=T0 + 1), _ev(url(WIN), t=T0 + 2), _ev("nothing here", t=T0 + 3)])
+        kept = [e["_raw"] for e in lg.events(self.ed)]
+        self.assertEqual(kept, [WIN, b64(WIN), url(WIN)])          # whole events, as they came
+        self.assertIsNone(self.q("SELECT count(*) FROM an_obs"))   # no module tables for a legacy plugin
+
+    def test_a_typed_plugin_keeps_no_raw_copy_and_joins_only_gets_no_events(self):
+        ty, jo = Typed(), Joins()
+        self.install(ty, jo)
+        self.pull("a", [_ev(WIN), _ev("nothing a family reads", t=T0 + 1)])
+        self.assertIsNone(self.q("SELECT count(*) FROM an_event"))
+        self.assertEqual(self.q("SELECT analyzer, kind, view FROM an_obs"), [("typed_t", "seen", "plain")])
+        self.assertEqual(self.q("SELECT analyzer, family, view, n FROM an_cov ORDER BY view"),
+                         [("typed_t", "windows", "plain", 1), ("typed_t", "", "seen", 2)])
+        self.assertEqual(analyzers.modules(), [jo, ty])
+
+    def test_a_wrong_declaration_is_listed_as_broken(self):
+        folder = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, folder, True)
+        head = "from voyager.analyzers.base import Analyzer\n"
+        plugins = {
+            "unknown_family": "class A(Analyzer):\n    name = 'u1'\n    consumes = {'nosuch': None}\n"
+                              "    def observe(self, con, run, r):\n        return False\n",
+            "no_observe": "class A(Analyzer):\n    name = 'u2'\n    consumes = {'windows': None}\n",
+            "both": "class A(Analyzer):\n    name = 'u3'\n    consumes = {'windows': None}\n    joins = ('session',)\n"
+                    "    def observe(self, con, run, r):\n        return False\n",
+            "bad_types": "class A(Analyzer):\n    name = 'u4'\n    consumes = {'windows': '4624'}\n"
+                         "    def observe(self, con, run, r):\n        return False\n",
+            "fine": "class A(Analyzer):\n    name = 'u5'\n    consumes = {'windows': {'4624'}}\n    keeps = ('x',)\n"
+                    "    def observe(self, con, run, r):\n        return False\n",
+        }
+        for key, body in plugins.items():
+            (folder / f"{key}.py").write_text(head + body + "ANALYZER = A()\n", encoding="utf-8")
+        found = analyzers.discover(folder)
+        for key, why in (("unknown_family", "unknown families: nosuch"), ("no_observe", "must define observe"),
+                         ("both", "not both"), ("bad_types", "set of event type names")):
+            self.assertTrue(found[key].broken, key)
+            self.assertIn(why, found[key].error)
+        self.assertFalse(found["u5"].broken)
+
+
+class ReadingTest(_Case):
+    def test_two_typed_analyzers_decode_each_event_once(self):
+        a, b = Typed("typed_a"), Typed("typed_b")
+        self.install(a, b)
+        events = [_ev(b64(WIN.replace("alice", f"user{i}")), t=T0 + i) for i in range(3)]
+        fbase._decoded_records.cache_clear()
+        self.pull("a", events)
+        self.assertEqual(fbase._decoded_records.cache_info().misses, 3)
+        self.assertEqual(a.n, 3)
+        self.assertEqual(b.n, 3)
+        self.assertEqual({o["view"] for o in a.observations(self.ed)}, {"decoded:1"})
+
+    def test_the_prep_fixtures_give_equal_observations_plain_base64_and_url(self):
+        ty = Typed()
+        self.install(ty)
+        cases = []
+        for mod, plain_file in (("identity", "events.json"), ("dns", "records.json"), ("secrets", "events.json")):
+            plain = json.loads((FIX / mod / plain_file).read_text(encoding="utf-8"))
+            encoded = json.loads((FIX / mod / "encoded.json").read_text(encoding="utf-8"))
+            for name, forms in encoded.items():
+                raw = plain[name] if isinstance(plain[name], str) else json.dumps(plain[name], separators=(",", ":"))
+                cases.append((f"{mod}:{name}", raw, forms["base64"], forms["url"]))
+        runs = {}
+        for i, form in enumerate(("plain", "base64", "url")):
+            evs = [_ev(c[1 + i], t=T0 + n) for n, c in enumerate(cases)]
+            runs[form] = self.pull(form, evs)
+        got = {}
+        for o in ty.observations(self.ed):
+            got.setdefault(o["run"], {})[o["t"]] = (o["body"], o["keys"])
+        plain = got[runs["plain"]]
+        self.assertGreaterEqual(len(plain), 30)                      # the fixtures the families read today
+        for form in ("base64", "url"):
+            self.assertEqual(got[runs[form]], plain, form)            # semantic fields, not raw-derived refs
+
+
+class EvidenceTest(_Case):
+    def test_evidence_is_scoped_by_origin_and_kept_while_cited(self):
+        a, b = Typed("typed_a"), Typed("typed_b")
+        self.install(a, b)
+        run1 = self.pull("one", [_ev(WIN, host="h1.example"), _ev(WIN, host="h2.example")])
+        run2 = self.pull("two", [_ev(WIN, host="h1.example")])
+        self.assertEqual(self.q("SELECT host FROM an_evidence ORDER BY host"), [("h1.example",), ("h2.example",)])
+        self.assertEqual(self.q("SELECT count(*) FROM an_obs"), [(6,)])
+        hosts = sorted(self.q("SELECT host FROM an_evidence e JOIN an_obs o ON o.eid = e.eid WHERE o.analyzer = "
+                              "'typed_a' AND o.run = ?", run1))
+        self.assertEqual(hosts, [("h1.example",), ("h2.example",)])
+        self.assertEqual(len(list(a.observations(self.ed))), 2)       # one event two pulls kept is read once
+        mapper_store.drop(self.ed, run2)
+        self.assertEqual(self.q("SELECT count(*) FROM an_evidence"), [(2,)])   # still cited by run1
+        con = sqlite3.connect(self.ed / "mapper.db")
+        with con:
+            b.drop(con, run1)                                         # one module forgets: the other still cites
+        con.close()
+        self.assertEqual(self.q("SELECT count(*) FROM an_evidence"), [(2,)])
+        mapper_store.drop(self.ed, run1)
+        self.assertEqual(self.q("SELECT count(*) FROM an_evidence"), [(0,)])
+        self.assertEqual(self.q("SELECT count(*) FROM an_obs"), [(0,)])
+
+
+class FailureTest(_Case):
+    def test_a_failed_module_drops_its_rows_says_failed_and_spares_shared_evidence(self):
+        good, bad = Typed("typed_a"), Typed("typed_b", fail_at=2)
+        self.install(good, bad)
+        run = self.pull("a", [_ev(WIN, t=T0), _ev(WIN, t=T0 + 1), _ev(WIN, t=T0 + 2)])
+        self.assertEqual(good.n, 3)
+        self.assertEqual(bad.n, 2)                                   # out of the dispatch after its failure
+        self.assertEqual(self.q("SELECT analyzer, count(*) FROM an_obs GROUP BY analyzer"), [("typed_a", 3)])
+        self.assertEqual(self.q("SELECT run, view FROM an_cov WHERE analyzer = 'typed_b'"), [(run, "failed")])
+        self.assertEqual(self.q("SELECT count(*) FROM an_evidence"), [(3,)])
+        cov = bad.coverage(self.ed)
+        self.assertEqual((cov["status"], cov["failed"]), ("failed", 1))
+        self.assertEqual(good.coverage(self.ed, found=1)["status"], "complete")
+
+    def test_pulls_made_before_a_module_existed_are_not_measured(self):
+        self.install(Legacy())
+        self.pull("old", [_ev(WIN)])
+        ty = Typed()
+        self.install(ty)
+        self.pull("new", [_ev(WIN, t=T0 + 5)])
+        cov = ty.coverage(self.ed, found=1)
+        self.assertEqual((cov["status"], cov["skipped"]), ("incomplete", 1))
+        self.assertIn("not measured in 1 pull(s)", cov["reason"])
+
+
+class PrepareHookTest(_Case):
+    def test_modules_reach_the_report_inputs_and_nothing_changes_without_them(self):
+        from voyager.analyzers.incident import collect
+        res = {"findings": [{"rule": "x"}], "coverage": {"logons": {"status": "complete"}}}
+        self.install(Legacy())
+        before = json.dumps(res, sort_keys=True)
+        collect._modules(self.ed, res)
+        self.assertEqual(json.dumps(res, sort_keys=True), before)
+        ty, jo = Typed(), Joins()
+        self.install(ty, jo)
+        self.pull("a", [_ev(WIN)])
+        collect._modules(self.ed, res)
+        self.assertEqual([f["rule"] for f in res["findings"]], ["x", "typed.seen"])
+        self.assertEqual(res["coverage"]["typed_t"]["status"], "complete")
+        self.assertNotIn("joins_t", res["coverage"])
+        self.assertIn(([{"kind": "account", "id": "alice", "attributes": {}}], []), res["module_facts"])
+
+
+if __name__ == "__main__":
+    unittest.main()
