@@ -607,6 +607,29 @@ class StepValueTest(_Case):                                         # 39
                 self.assertEqual(cov["status"], "failed")
 
 
+class TimeSeamTest(_Case):                                           # SV Temporal rulings D2, D3c
+    _report, _run, _finding = StepValueTest._report, StepValueTest._run, StepValueTest._finding
+
+    def test_an_unrecognised_time_kind_keeps_the_finding_with_the_derived_kind(self):         # D2
+        from voyager.analyzers.incident import collect
+        for tk, t0, derived in (("sometimes", T0, "point"), (7, T0, "point"), ("sometimes", None, "unknown")):
+            with self.subTest(time_kind=tk, t0=t0):
+                f = self._finding(t0=t0, time_kind=tk)
+                self.assertEqual(collect.module_step(_Shaped(), f)["time_kind"], derived)
+                self.setUp()
+                cov, md = self._run(f)
+                self.assertNotEqual(cov["status"], "failed")
+                self.assertIn("Shaped row seen", md)
+
+    def test_an_absent_t1_stays_absent_and_renders(self):                                     # D3c
+        from voyager.analyzers.incident import collect
+        self.assertIsNone(collect.module_step(_Shaped(), self._finding())["t1"])
+        self.assertEqual(collect.module_step(_Shaped(), self._finding(t1=T0 + 60))["t1"], T0 + 60)
+        cov, md = self._run(self._finding())
+        self.assertNotEqual(cov["status"], "failed")
+        self.assertIn("Shaped row seen", md)
+
+
 class NameTest(unittest.TestCase):                                   # 40
     def test_a_bad_or_reserved_name_is_an_isolated_broken_plugin(self):
         folder = Path(tempfile.mkdtemp())

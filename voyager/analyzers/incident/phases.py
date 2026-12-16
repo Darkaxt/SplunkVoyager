@@ -58,6 +58,9 @@ RULE_PHASE = {"web.sqli": "access", "web.traversal": "access", "web.xss": "acces
               "kerb.ntlmv1_downgrade": "credentials", "kerb.preauth_burst": "guessing", "kerb.privileged_sid": "valid",
               "kerb.hash_dump": "credentials", "kerb.rc4_downgrade": "credentials", "kerb.ticketless": "credentials",
               "kerb.explicit_remote": "valid",
+              # module 1, identity: an account used after MFA was pushed until accepted, or its session taken over
+              "identity.mfa_after_denials": "valid", "identity.session_new_address": "valid",
+              "identity.mfa_denied": "guessing",
               # K3: a network analysis run's payloads by category and stage, and its credentials in URLs
               "net.probing": "probing", "net.access": "access", "net.execution": "execution",
               "net.creds": "credentials"}

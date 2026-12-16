@@ -179,7 +179,8 @@ def module_step(a, f):
     episode model, attribution, report and exports read). A module finding: rule, title, severity (high, medium,
     low), t0 (an epoch from 1970 to 9999, or an explicit None) required; t1, idx and st (where its evidence was logged), accounts, hosts,
     addresses, count, criterion, detail, time_kind (temporal's point, recurring, valid_interval, unknown) optional.
-    Anything else in it is not carried. ValueError when it does not have that shape."""
+    An absent t1 stays absent (an unbounded finding never reads as bounded); a time_kind that is not one of those
+    words is dropped and the derived kind applies (point with a t0, else unknown). Anything else is not carried. ValueError when it does not have that shape."""
     if not isinstance(f, dict):
         raise ValueError("a finding is not an object")
     rule, title, sev = f.get("rule"), f.get("title"), f.get("severity")
@@ -191,9 +192,9 @@ def module_step(a, f):
         raise ValueError("a finding has no t0 (an epoch, or None when it has no time)")
     t0 = _num(f.get("t0"), "t0")
     t1 = _num(f.get("t1"), "t1")
-    tk = f.get("time_kind") or ("point" if t0 is not None else "unknown")
-    if tk not in MODULE_TIME_KINDS:
-        raise ValueError("a finding's time_kind is not one of temporal's kinds")
+    tk = f.get("time_kind")
+    if not isinstance(tk, str) or tk not in MODULE_TIME_KINDS:     # SV Temporal D2: an unknown word is dropped and
+        tk = "point" if t0 is not None else "unknown"              # the derived kind applies; the finding stays
     idx, st = f.get("idx") or "", f.get("st") or ""
     count = f.get("count", 1)
     if not isinstance(idx, str) or not isinstance(st, str) or isinstance(count, bool) or not isinstance(count, int):
@@ -203,7 +204,7 @@ def module_step(a, f):
             raise ValueError(f"a finding's {k} is not text")
     return {"cat": a.name, "sev": sev, "rule": rule, "title": title, "criterion": f.get("criterion") or "",
             "idx": idx, "st": st, "source": f"{idx} · {st}" if idx and st else (st or f"{a.title or a.name} analysis"),
-            "value": "", "t0": t0, "t1": t1 if t1 is not None else t0, "count": count, "detail": f.get("detail") or "",
+            "value": "", "t0": t0, "t1": t1, "count": count, "detail": f.get("detail") or "",
             "hits": [], "accounts": _texts(f.get("accounts"), "accounts"), "addresses": _texts(f.get("addresses"),
             "addresses"), "hosts": _texts(f.get("hosts"), "hosts"), "related": [], "detections": [],
             "time_kind": tk, "module": a.name}

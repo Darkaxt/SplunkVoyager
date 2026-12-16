@@ -11,7 +11,9 @@ Three modes (docs/components/incident.md, "Common analyzer interface"):
 Typed and joins-only analyzers ("modules") reach the incident report through findings(), facts() and coverage().
 """
 import hashlib
+import hmac
 import json
+import os
 import re
 import sqlite3
 from pathlib import Path
@@ -42,7 +44,9 @@ OBS_TABLES = ("""CREATE TABLE IF NOT EXISTS an_obs(
               # the committed windows a typed analyzer measured, empty ones included: a window of window_parsers
               # with no row here was read without it (not measured)
               """CREATE TABLE IF NOT EXISTS an_win(
-    analyzer TEXT NOT NULL, run TEXT NOT NULL, n INTEGER NOT NULL, PRIMARY KEY (analyzer, run, n)) WITHOUT ROWID""")
+    analyzer TEXT NOT NULL, run TEXT NOT NULL, n INTEGER NOT NULL, PRIMARY KEY (analyzer, run, n)) WITHOUT ROWID""",
+              # the investigation's key for scoped references (scoped()): random, made once, never leaves mapper.db
+              "CREATE TABLE IF NOT EXISTS an_key(id INTEGER PRIMARY KEY CHECK (id = 1), k BLOB NOT NULL)")
 MODULE_TABLES = ("an_obs", "an_cov", "an_win")       # rows per run; an_evidence goes with the last citation
 UNREAD = {"error": "a family failed on it", "oversized": "too large to decode"}
 UNKNOWN_TYPE = ""           # a reading whose family names no event type
@@ -54,8 +58,8 @@ def _raw_text(event):
 
 
 def reading(event):
-    """The event's one reading for typed analyzers, or None when no family reads it: {t, st, host, raw, eid, ref,
-    family, event_type, fields, src, view}. event_type: the family's event_type(fields) as text, UNKNOWN_TYPE when
+    """The event's one reading for typed analyzers, or None when no family reads it: {t, idx, st, host, raw, eid,
+    ref, family, event_type, fields, src, view} (idx, st: where it was logged, for a finding's source). event_type: the family's event_type(fields) as text, UNKNOWN_TYPE when
     it names none. eid scopes the event by its origin (source, host, time, raw); ref is the anomaly hits' hash."""
     return reading_status(event)[0]
 
@@ -69,7 +73,7 @@ def reading_status(event):
     raw, t = _raw_text(event), common.to_epoch(event.get("_time"))
     st, host = event.get("sourcetype") or "", event.get("host") or ""
     et = fam.event_type(got)
-    return {"t": t, "st": st, "host": host, "raw": raw,
+    return {"t": t, "idx": event.get("index") or "", "st": st, "host": host, "raw": raw,
             "eid": hashlib.sha1(f"{st}\x1f{host}\x1f{t}\x1f{raw}".encode("utf-8", "replace")).digest()[:12],
             "ref": hashlib.sha1(f"{t}|{raw}".encode("utf-8", "replace")).digest()[:12],
             "family": fam.name, "event_type": UNKNOWN_TYPE if et is None else str(et), "fields": got, "src": src,
@@ -224,6 +228,16 @@ class Analyzer:
         if cite:
             con.execute("INSERT OR IGNORE INTO an_evidence (eid, ref, t, st, host, raw) VALUES (?,?,?,?,?,?)",
                         (r["eid"], r["ref"], r["t"], r["st"], r["host"], r["raw"]))
+
+    def scoped(self, con, kind, value):
+        """An investigation-scoped keyed reference for `value` (a session or token identifier, a secret's path): the
+        same value gives the same reference in this investigation and an unrelated one elsewhere; the value itself
+        is never kept. HMAC-SHA256 under the investigation's random key (an_key), 16 hex characters."""
+        key = self.__dict__.get("_scope_key")
+        if key is None or key[0] is not con:
+            con.execute("INSERT OR IGNORE INTO an_key VALUES (1, ?)", (os.urandom(32),))
+            key = self.__dict__["_scope_key"] = (con, con.execute("SELECT k FROM an_key WHERE id = 1").fetchone()[0])
+        return hmac.new(key[1], f"{kind}\0{value}".encode("utf-8", "replace"), hashlib.sha256).hexdigest()[:16]
 
     def ingest(self, con, run, event):
         """Keep a selected event whole (N1). Returns whether it was kept. Modules never get the raw copy."""
