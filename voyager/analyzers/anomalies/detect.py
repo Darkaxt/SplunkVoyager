@@ -542,6 +542,7 @@ def analyse(ed):
                     continue
                 base = {"idx": idx, "st": st, "value": name}
                 first = min(s)
+                told_until = first     # a new source's first-day peak is told by its own change, not again
                 if first - q0 < lead and not late:   # a known source: did it come back, or turn busy?
                     back = back_after_silence(s, lead)
                     if back:
@@ -562,6 +563,8 @@ def analyse(ed):
                     med = median(active)
                     peak = max(n for h, n in s.items() if h < first + 86400)
                     burst = peak >= MIN_EVENTS and (peak >= RATIO * med or len(active) < MIN_HIST)
+                    if burst:
+                        told_until = first + 86400
                     own.append(dict(base, cat="new", sev="high" if burst else "medium", rule="timeline.new",
                                     title="New source with a spike" if burst else "New source",
                                     criterion=NEW_SPIKE_CRITERION if burst else NEW_CRITERION, t0=first,
@@ -576,6 +579,8 @@ def analyse(ed):
                 step = HOUR if span >= MIN_HIST * HOUR else short_step(span)
                 bins = s if step == HOUR else _fine(con, have, runs, (idx, st), step) if step else {}
                 for sp in spikes(bins, step=step or HOUR):
+                    if sp["t0"] < told_until:
+                        continue
                     per = "an hour" if sp["step"] == HOUR else f"{sp['step'] // 60} minutes"
                     own.append(dict(base, cat="spike", sev="medium", rule="timeline.spike", title="Event spike",
                                     criterion=spike_criterion(f"{MIN_EVENTS} events", sp["step"], sp["sparse"]),

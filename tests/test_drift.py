@@ -222,5 +222,28 @@ class LateKeyEntityTest(unittest.TestCase):
             shutil.rmtree(tmp, ignore_errors=True)
 
 
+class NewSourceSpikeTest(unittest.TestCase):
+    """A source new to the key entity whose first day peaks: "first events, with a spike" already tells that peak,
+    so the same peak is not told again as a separate spike of the same source (each thing said once)."""
+
+    def test_the_first_day_peak_is_told_once(self):
+        tmp = tempfile.mkdtemp()
+        try:
+            late = [(40, 80)] + [(h, 2) for h in range(41, 72)]
+            stage1 = {"01_user": [("web", "access", H0 + h * H, 5) for h in range(72)]
+                      + [("ids", "alert", H0 + h * H, n) for h, n in late]}
+            pulls = {"01_user": {("web", "access"): [(H0 + h * H + 60, f"{USER} GET /") for h in range(72)],
+                                 ("ids", "alert"): [(H0 + h * H + 60 + i, f"alert for {USER} sig {i}")
+                                                    for h, n in late for i in range(n)]}}
+            write_case(Path(tmp) / "src", [(USER, "01_user")], stage1, pulls)
+            stream_copy(Path(tmp) / "src", Path(tmp) / "case")
+            ids = [(f["cat"], f["title"], f["t0"]) for f in detect.analyse(Path(tmp) / "case")["findings"]
+                   if f["source"] == "ids · alert"]
+            self.assertIn(("new", "New source with a spike", H0 + 40 * H), ids)
+            self.assertEqual([x for x in ids if x[0] == "spike" and x[2] < H0 + 64 * H], [])
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
 if __name__ == "__main__":
     unittest.main()
