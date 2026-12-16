@@ -17,7 +17,7 @@ def _invariant_counts(con: sqlite3.Connection, tables: set[str]) -> dict:
     out = {}
     for tbl in ("anom_hit", "seen", "co_seen", "kind", "ent", "pt", "dir_bin", "dir_stats", "ent_kind_bin", "seq_bin",
                 "ev_obs", "ev_obs_occ", "ev_alias", "ev_link", "ev_hypothesis",
-                "ev_behaviour", "ev_origin", "ev_explanation", "an_obs", "an_evidence", "an_cov"):
+                "ev_behaviour", "ev_origin", "ev_explanation", "an_obs", "an_evidence", "an_cov", "an_win"):
         if tbl in tables:
             out[tbl] = int(con.execute(f"SELECT count(*) FROM {tbl}").fetchone()[0] or 0)
     if "auth_block" in tables:

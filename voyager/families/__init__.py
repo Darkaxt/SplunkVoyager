@@ -80,25 +80,41 @@ def bind(profile: dict, bound=None) -> dict:
 
 def read_view(event: dict, family: str | None = None):
     """The event's one reading (4i), view first: (family, fields, provenance, view, status). The plain record is
-    read by every family (only `family` when given) before any decoded view is tried, so a record a family reads
-    as it is never becomes a decoded reading; the shared bounded views (alternate_records, decoded once per record)
-    come next, in order. view: `plain`, or `decoded:<n>` (the n-th alternate view). status: `read`, `empty`,
-    `oversized` (an encoded record over the decoder's size limit, so not decoded) or `not_read`."""
+    read by every family (only `family` when given) with no family decoding anything itself, before any decoded
+    view is tried, so a record a family reads as it is never becomes a decoded reading; the shared bounded views
+    (alternate_records, decoded once per record) come next, in order; last, the families that wanted to decode
+    the record themselves (an encoded payload inside an envelope the shared views do not open) do so. view:
+    `plain`, `decoded:<n>` (the n-th alternate view) or `decoded:family` (the family's own decoding). status:
+    `read`, `empty`, `oversized` (an encoded record over the decoder's size limit, so not decoded) or `not_read`.
+    Direct family parse calls keep decoding as before."""
+    from voyager.families import base as _base
     raw = str(event.get("_raw") or "").strip()
     if not raw:
         return None, None, None, None, "empty"
     fams = [f for f in (FAMILIES if family is None else (get(family),)) if f is not None]
     fmt = detect_format(raw)
     pairs = fields(raw, fmt)
-    for f in fams:
+    noted, wanted = [], []
+    token = _base.plain_pass(noted)
+    try:
+        for f in fams:
+            noted.clear()
+            got, src, _ = f.parse(raw, fmt, pairs)
+            if f.recognised(got):
+                return f, got, src, "plain", "read"
+            if noted:
+                wanted.append(f)
+        for n, (view, view_fmt, view_pairs) in enumerate(alternate_records(raw), 1):
+            for f in fams:
+                got, src, _ = f.parse(view, view_fmt, view_pairs)
+                if f.recognised(got):
+                    return f, got, src, f"decoded:{n}", "read"
+    finally:
+        _base.end_plain_pass(token)
+    for f in wanted:
         got, src, _ = f.parse(raw, fmt, pairs)
         if f.recognised(got):
-            return f, got, src, "plain", "read"
-    for n, (view, view_fmt, view_pairs) in enumerate(alternate_records(raw), 1):
-        for f in fams:
-            got, src, _ = f.parse(view, view_fmt, view_pairs)
-            if f.recognised(got):
-                return f, got, src, f"decoded:{n}", "read"
+            return f, got, src, "decoded:family", "read"
     from voyager.analyzers.anomalies import encoded
     oversized = len(raw) > encoded.MAX_TEXT and encoded.oversized_encoded(raw)
     return None, None, None, None, "oversized" if oversized else "not_read"

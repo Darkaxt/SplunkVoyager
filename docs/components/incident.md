@@ -64,9 +64,12 @@ the incident report like the network runs' findings do. Without a new scan, a se
 
 - `module` (property): typed or joins-only. `analyzers.modules()` lists the installed modules, broken ones left out,
   in name order. That is how the report reaches them, never by name.
-- `discover()._take` validates the declaration (`base.consumes_error`): an unknown family, both `consumes` and
-  `joins`, event types not given as a set of names, a typed analyzer without `observe()`, a join on an unknown key
-  or a malformed `keeps` makes the plugin a `BrokenAnalyzer` with that reason, as a missing `ANALYZER` does now.
+- `discover()._take` validates the declaration (`base.consumes_error`, its containers checked before any is
+  iterated): `consumes` not a dict, an unknown family, both `consumes` and `joins`, event types not given as a
+  collection of names (`{"windows": 4624}` included), a typed analyzer without a callable `observe()`
+  (`observe = None` included), `joins` or `keeps` not a collection of names (`keeps = None` included), or a
+  non-callable report hook makes the plugin a `BrokenAnalyzer` with that reason, as a missing `ANALYZER` does now.
+  A declaration that cannot even be checked (the check raises) breaks that plugin only; discovery goes on (#40).
 - The hooks `open`/`begin`/`commit`/`close`/`drop` keep their meaning. `open` creates the module tables (lazily: a
   store with no module installed never gets them).
 
@@ -75,17 +78,27 @@ the incident report like the network runs' findings do. Without a new scan, a se
 `families.read_view(event, family=None)` is the one reader (#29 moved whole-record decoding into the family
 dispatch; this extends its result once). It returns `(family, fields, src, view, status)`:
 
-1. The plain record is tried by every family (only `family` when given) before any decoded view, so a record a family
-   reads as it is never becomes a decoded reading.
-2. Then the shared bounded views of `alternate_records(raw)` in order (`decoded_records`, an `lru_cache` of one
+1. The plain record is tried by every family (only `family` when given) with no family decoding anything itself
+   (`families.base.plain_pass`: a context variable, so `decoded_records` yields nothing in that pass and notes the
+   families that would have decoded), before any decoded view, so a record a family reads as it is never becomes a
+   decoded reading, and a reading that came from a decoded form is never labelled plain (#41).
+2. Then the shared bounded views of `alternate_records(raw)` in order (`shared_views`, an `lru_cache` of one
    record: decoded once however many callers ask). The first view a family recognises wins.
-3. `view`: `plain` or `decoded:<n>` (the n-th alternate view). `status`: `read`, `empty` (no `_raw`), `oversized`
-   (an encoded record over `encoded.MAX_TEXT`, so not decoded) or `not_read`.
+3. Last, only the families that wanted to decode in step 1 parse the record with their own decoding (an encoded
+   payload inside an envelope, which the whole-record views do not open).
+4. `view`: `plain`, `decoded:<n>` (the n-th alternate view) or `decoded:family` (step 3). `status`: `read`, `empty`
+   (no `_raw`), `oversized` (an encoded record over `encoded.MAX_TEXT`, so not decoded) or `not_read`.
+
+Direct `family.parse` calls (profiling, `Sampler`, envelope handling) decode as before: the switch is set only
+inside `read_view`. The forwarded Windows XML, the forwarded DNS header and App key=value, Base64 and URL, now read
+`decoded:1` with one decode each.
 
 `families.read` keeps its external `(family, fields)` tuple as a wrapper over it. `base.reading(event)` turns a read
 view into the dict a typed analyzer gets: `t`, `st`, `host`, `raw`, `eid`, `ref`, `family`, `event_type`, `fields`,
 `src`, `view`. `event_type` is the family's `event_type(fields)` as text, `UNKNOWN_TYPE` (`""`) when it names none.
 A consumer with `None` for a family takes the unknown type too; one listing types does not.
+`base.reading_status(event)` gives `(reading or None, status)`, so the sink can tell an event no family reads
+(`not_read`, an ordinary non-match) from one that could not be read.
 
 Selection parity per mode:
 - typed: `selects` is `wants(reading(event))`, so plain, Base64 and URL forms of one record select alike;
@@ -96,10 +109,11 @@ Selection parity per mode:
 The sink (`voyager/mapper_store.py`, `_Sink`): `_dispatch()` splits the open analyzers into `legacy` (get `ingest`
 for every event, as today) and `typed`. When at least one typed analyzer is open, `_observe(e)` builds the event's
 one reading (a family error makes it unread for all, reported once) and hands it to each typed analyzer that
-`wants` it. Measured on the identity/DNS/secrets prep fixtures (41 records, 200 passes, through the pipeline gate):
-1.0 decode per encoded event and 0 per plain one, with two typed analyzers open; `read` costs about 50 us per plain
-event and 130-145 us per encoded one (2d30ee3: 55 and 105 us; the plain-first order tries every family on the plain
-text before decoding).
+`wants` it. An event a family raised on (`error`) or too large to decode (`oversized`) is counted for every typed
+analyzer as its own `an_cov` row, never as a clean scan (#37). Measured on the identity/DNS/secrets prep fixtures (41 records, 200 passes, through the pipeline gate):
+1.0 decode per encoded event and 0 per plain one, with two typed analyzers open; `read` costs about 41 us per plain
+event and 92 (Base64) to 101 (URL) us per encoded one (main 7d74410: 41, 86 and 88 us; the plain-first order tries
+every family on the plain text before decoding; accepted by the manager).
 
 Limitation: `encoded.views` stops silently at its depth/count limits in non-strict mode, so a decode limit shows
 only as `oversized` or `not_read`, not as its own reason.
@@ -110,14 +124,21 @@ only as `oversized` or `not_read`, not as its own reason.
 | --- | --- | --- |
 | `an_obs(analyzer, kind, run, t, eid, ref, view, principal, session, request, object, cites, body)` | one per observation a module keeps with `keep()`; `kind` must be in its `keeps` (`ValueError` otherwise), so only kinds a module's findings, facts or joins read are stored | indexes by `(analyzer, run)`, `(kind, principal, t)`, `session`, `request`, cited `eid` |
 | `an_evidence(eid PRIMARY KEY, ref, t, st, host, raw)` | the raw text of an event only when an observation cites it (`keep(..., cite=True)`) | `INSERT OR IGNORE`: two modules or two runs citing one event keep it once |
-| `an_cov(analyzer, run, family, event_type, view, n)` | per analyzer and run: events seen (`view = 'seen'`), observed per family/type/view, or `failed` | written in the window's transaction (`RawSink.on_commit`) |
+| `an_cov(analyzer, run, family, event_type, view, n)` | per analyzer and run: events seen (`view = 'seen'`), observed per family/type/view, could not be read (`error`, `oversized`), or `failed` | written in the window's transaction (`RawSink.on_commit`) |
+| `an_win(analyzer, run, n)` `WITHOUT ROWID` | one per committed window a typed analyzer was in the pull for, empty windows included | written in the window's transaction; a `window_parsers` window with no row was read without the module |
 
 Evidence identity: `eid = sha1(sourcetype, host, t, raw)[:12]`. Identical lines from two hosts or two sources are two
 evidence rows, each with its own host. `ref = sha1(t|raw)[:12]` is the anomaly hits' hash, kept as a column so
 observations join with them. Occurrence and run ownership follow `base.events`: `observations()` reads an
-observation several pulls kept once and one a pull kept twice as often as the most any pull kept it. `drop(prefix)`
-removes the module's `an_obs`/`an_cov` rows of those runs, then only the `an_evidence` rows no remaining cited
-observation (any run, any module) points to.
+observation several pulls kept once and one a pull kept twice as often as the most any pull kept it.
+
+Dropping a pull (#36): `mapper_store.drop` owns the module tables itself, whether the module is installed, broken
+or gone. `an_obs`, `an_cov` and `an_win` are in its run tables (`base.MODULE_TABLES`) and go in its committed
+batches like every other run table; the eids the removed observations cited are collected in `an_drop_cand` in the
+same batches, and `_drop_evidence` then removes, in batches, only the `an_evidence` rows no remaining cited
+observation (any pull, any module) points to. A stopped drop finishes next time. A module's own `drop` (used for
+its rows of one run when it fails in a pull) does the same for that module only. Only a missing table counts as
+"nothing kept": any other database error goes up.
 
 Bodies and keys carry the module's vocabulary and investigation-scoped references, never credential or bearer
 values. Credentials stay masked outside "Credentials found" (I4).
@@ -129,25 +150,40 @@ values. Credentials stay masked outside "Credentials found" (I4).
   (shared evidence still cited elsewhere stays), then `failed()` writes an `an_cov` row with `view = 'failed'`. Its
   coverage then reads "failed", which the report's limitation reasons render as "Not fully checked": never a clean
   negative.
-- At report time `collect._modules` turns a module whose `findings`/`facts`/`coverage` raise into failed coverage
-  the same way.
-- Replay and resume: `an_obs` and `an_cov` are written in the window's transaction, so a rolled-back window
-  leaves none of them, and a resumed pull continues after the last committed window.
+- Rollback (#38): the failed analyzer stays in the sink's `dead` list, and every later commit of the pull writes its
+  `drop` and `failed()` again in that window's transaction (both idempotent). A window aborted and retried on the
+  same sink (`splunk_export` does this after a short download) therefore ends with the failure recorded and none of
+  its rows of that pull, never half. Legacy analyzers that fail get the same re-drop. If the pull stops after the
+  abort, nothing of the aborted window was committed and the committed windows stay consistent with `an_win`.
+- At report time `collect._modules` turns a module whose results fail or do not have the shapes into failed
+  coverage the same way (below).
+- Replay and resume: `an_obs`, `an_cov` and `an_win` are written in the window's transaction, so a rolled-back
+  window leaves none of them, and a resumed pull continues after the last committed window.
 - Report-only regeneration (`Incident.analyze` / `prepare`, a report version bump) reads the kept tables and
   rescans nothing. An explicit Rebuild investigation pulls again, and those fresh pulls call `observe`.
-- "Not measured": a run in `run_parsers` with no `an_cov` row for the module (pulled before the module existed)
-  counts as skipped in its coverage. No store scan reads those pulls again.
+- "Not measured" (#37) is decided per committed window from compact metadata, never a rescan: a `window_parsers`
+  window with no `an_win` row for the module (read while it was not installed or not working), plus a run in
+  `run_parsers` with no window rows at all (older stores), counts as skipped. An empty pull made after the module
+  was installed has its `an_win` row: measured empty, not "before install". Windows of a pull the module failed in
+  count as failed, not skipped.
 
 ### Reaching the report
 
-`collect._modules(ed, res)`, called in `prepare` after `res["coverage"]` is built and before the findings sort:
-- `findings(entities_dir)` are added to `res["findings"]` (the dict `network.findings` already gives: `rule`,
-  `title`, `cat`, `t0`, `t1`, `hosts`, `accounts`, `addresses`, `raw_events`, `refs`, `severity`, `time_kind`), so
-  the episode model, attribution and report take them with no report-side change;
-- `coverage(entities_dir, found)` goes to `res["coverage"][name]` (`coverage.make`: eligible/scanned = seen,
-  skipped = not-measured runs, failed = failed runs); joins-only modules return None and add no row;
-- `facts(entities_dir)` (`(entities, relationships)` in the auth `FactCollector` shape) go to
-  `res["module_facts"]`, which `exports.write_facts` adds to `incident_facts.json`. The key exists only when a
+`collect._modules(ed, res)`, called in `prepare` after `res["coverage"]` is built and before the findings sort.
+Each module's findings, facts and coverage are read and checked whole (`_module_result`) before any part is merged;
+a module that raises or returns a wrong shape becomes failed coverage with a reason naming only the error type
+(the plugin's text goes to stderr), beside the modules that worked (#39):
+- module finding (what `findings(entities_dir)` returns): `rule`, `title`, `severity` (`high`, `medium`, `low`) and
+  `t0` (epoch or None) required; `t1`, `idx` and `st` (where its evidence was logged), `accounts`, `hosts`,
+  `addresses` (lists of names), `count`, `criterion`, `detail`, `time_kind` optional; anything else is not carried;
+- `collect.module_step` turns it into the incident step the episode model, attribution, report and exports read
+  (the Kerberos steps' shape): `cat` = module name, `sev`, `source` = `idx · st` (or `st`, or "<title> analysis"),
+  `hits`/`related`/`detections` empty, `time_kind`, `module`, and a unique `id` `m<n>`;
+- `coverage(entities_dir, found)` goes to `res["coverage"][name]` (`coverage.make`: eligible = seen, scanned = seen
+  less unread, skipped = not-measured windows, failed = failed pulls); joins-only modules return None and add no
+  row;
+- `facts(entities_dir)` (`(entities, relationships)` in the auth `FactCollector` shape, checked with
+  `facts.validate`) go to `res["module_facts"]`, which `exports.write_facts` adds to `incident_facts.json`. The key exists only when a
   module is installed, so today's outputs are unchanged.
 
 ### Seams for SV Temporal and SV Behaviour (their owners review these)
@@ -174,11 +210,13 @@ values. Credentials stay masked outside "Credentials found" (I4).
 
 ### Storage hook (for the storage owner)
 
-The module tables are created lazily by a module's `open`. The only storage change is in
-`voyager/storage_compact/parity.py` `_invariant_counts`: it now counts `an_obs`, `an_evidence` and `an_cov`, so the
-proof snapshot shows compaction leaves them untouched. Compaction prunes only `kind_ex`, `sample_ev` and
-`auth_block`, so the module tables are never prune candidates, and `_kind_keeps`/`_auth_keep` are unchanged. Pull
-deletion goes through each analyzer's `drop` as before.
+The module tables are created lazily by a module's `open`. Storage changes:
+- `voyager/storage_compact/parity.py` `_invariant_counts` counts `an_obs`, `an_evidence`, `an_cov` and `an_win`, so
+  the proof snapshot shows compaction leaves them untouched. Compaction prunes only `kind_ex`, `sample_ev` and
+  `auth_block`, so the module tables are never prune candidates, and `_kind_keeps`/`_auth_keep` are unchanged.
+- Pull deletion (`mapper_store.drop`): `an_obs`, `an_cov` and `an_win` are run tables of its batched loop, and the
+  evidence they cited is reclaimed in batches through `an_drop_cand` (created only in stores that have `an_obs`),
+  independent of which modules are installed (#36).
 
 ### Tests (`tests/test_analyzer_interface.py`)
 
@@ -187,4 +225,9 @@ joins-only gets no events; wrong declarations listed as broken; one decode per e
 analyzers; the identity/DNS/secrets prep fixtures through the sink give equal observations (semantic body and keys)
 across plain, Base64 and URL; evidence across two hosts, two runs, two modules, then drops; a failing module drops
 its rows, reads failed and spares shared evidence; older pulls not measured; `prepare` unchanged without modules,
-fed with them. Module logic (the modules themselves) is not part of 4i.
+fed with them. Auditor blockers: absent-module drop and reinstall (#36); a family error, an oversized record, a
+window read before install in the same pull and an empty pull after install (#37); a failure, abort and retry on
+one sink (#38); a module finding through the real `prepare`, the rendered report and `incident_facts.json`, and a
+bad module beside a working one (#39); non-iterable and non-callable declarations beside a valid plugin (#40);
+the forwarded Windows, DNS header and App key=value fixtures labelled decoded with one decode (#41). Module logic
+(the modules themselves) is not part of 4i.

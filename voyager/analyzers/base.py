@@ -34,10 +34,17 @@ OBS_TABLES = ("""CREATE TABLE IF NOT EXISTS an_obs(
               "CREATE INDEX IF NOT EXISTS an_obs_cited ON an_obs(eid) WHERE cites = 1",
               """CREATE TABLE IF NOT EXISTS an_evidence(
     eid BLOB PRIMARY KEY, ref BLOB, t REAL, st TEXT, host TEXT, raw TEXT)""",
-              # per analyzer and run: events seen ("seen" row), observed per family/event type/view, or "failed"
+              # per analyzer and run: events seen ("seen" row), observed per family/event type/view, events it
+              # could not get read ("error": a family failed on it; "oversized": too large to decode), or "failed"
               """CREATE TABLE IF NOT EXISTS an_cov(
     analyzer TEXT NOT NULL, run TEXT NOT NULL, family TEXT NOT NULL, event_type TEXT NOT NULL, view TEXT NOT NULL,
-    n INTEGER NOT NULL, PRIMARY KEY (analyzer, run, family, event_type, view))""")
+    n INTEGER NOT NULL, PRIMARY KEY (analyzer, run, family, event_type, view))""",
+              # the committed windows a typed analyzer measured, empty ones included: a window of window_parsers
+              # with no row here was read without it (not measured)
+              """CREATE TABLE IF NOT EXISTS an_win(
+    analyzer TEXT NOT NULL, run TEXT NOT NULL, n INTEGER NOT NULL, PRIMARY KEY (analyzer, run, n)) WITHOUT ROWID""")
+MODULE_TABLES = ("an_obs", "an_cov", "an_win")       # rows per run; an_evidence goes with the last citation
+UNREAD = {"error": "a family failed on it", "oversized": "too large to decode"}
 UNKNOWN_TYPE = ""           # a reading whose family names no event type
 
 
@@ -50,10 +57,15 @@ def reading(event):
     """The event's one reading for typed analyzers, or None when no family reads it: {t, st, host, raw, eid, ref,
     family, event_type, fields, src, view}. event_type: the family's event_type(fields) as text, UNKNOWN_TYPE when
     it names none. eid scopes the event by its origin (source, host, time, raw); ref is the anomaly hits' hash."""
+    return reading_status(event)[0]
+
+
+def reading_status(event):
+    """(reading or None, read_view status): `oversized` says the event could not be read, unlike `not_read`."""
     from voyager import families
-    fam, got, src, view, _status = families.read_view(event)
+    fam, got, src, view, status = families.read_view(event)
     if fam is None:
-        return None
+        return None, status
     raw, t = _raw_text(event), common.to_epoch(event.get("_time"))
     st, host = event.get("sourcetype") or "", event.get("host") or ""
     et = fam.event_type(got)
@@ -61,30 +73,45 @@ def reading(event):
             "eid": hashlib.sha1(f"{st}\x1f{host}\x1f{t}\x1f{raw}".encode("utf-8", "replace")).digest()[:12],
             "ref": hashlib.sha1(f"{t}|{raw}".encode("utf-8", "replace")).digest()[:12],
             "family": fam.name, "event_type": UNKNOWN_TYPE if et is None else str(et), "fields": got, "src": src,
-            "view": view}
+            "view": view}, status
+
+
+_SEQ = (tuple, list, set, frozenset)
+
+
+def _names(v):
+    return isinstance(v, _SEQ) and all(isinstance(x, str) for x in v)
+
+
+def _no_tables(e):
+    """A missing module table (nothing was kept), not a database error."""
+    return isinstance(e, sqlite3.OperationalError) and "no such table" in str(e)
 
 
 def consumes_error(a):
     """Why a plugin's 4i declaration is wrong, or "" (discovery lists it as broken)."""
     from voyager import families
-    if a.consumes and a.joins:
+    consumes, joins, keeps = a.consumes, a.joins, a.keeps
+    if not isinstance(consumes, dict):
+        return "consumes must be {family name: event types, or None for every event the family reads}"
+    if not isinstance(joins, _SEQ) or not all(x in ("session", "request", "object", "principal") for x in joins):
+        return "joins must name scoped keys: session, request, object, principal"
+    if not _names(keeps):
+        return "keeps must be a tuple of observation kinds"
+    if consumes and joins:
         return "an analyzer either consumes events or joins observations, not both"
-    if a.consumes:
-        if not isinstance(a.consumes, dict):
-            return "consumes must be {family name: event types, or None for every event the family reads}"
-        unknown = sorted(str(k) for k in a.consumes if families.get(k) is None)
+    if consumes:
+        unknown = sorted(str(k) for k in consumes if not isinstance(k, str) or families.get(k) is None)
         if unknown:
             return f"consumes names unknown families: {', '.join(unknown)}"
-        for k, v in a.consumes.items():
-            if v is not None and (isinstance(v, str) or not all(isinstance(x, str) for x in v)):
+        for k, v in consumes.items():
+            if v is not None and not _names(v):
                 return f"consumes[{k!r}] must be a set of event type names or None"
-        if type(a).observe is Analyzer.observe:
+        if type(a).observe is Analyzer.observe or not callable(a.observe):
             return "an analyzer that consumes events must define observe()"
-    if a.joins and (isinstance(a.joins, str) or not all(x in ("session", "request", "object", "principal")
-                                                         for x in a.joins)):
-        return "joins must name scoped keys: session, request, object, principal"
-    if isinstance(a.keeps, str) or not all(isinstance(k, str) for k in a.keeps):
-        return "keeps must be a tuple of observation kinds"
+    for hook in ("findings", "facts", "coverage", "open", "drop"):
+        if not callable(getattr(a, hook, None)):
+            return f"{hook} must be a method"
     return ""
 
 
@@ -204,23 +231,30 @@ class Analyzer:
         """The pull's sink closes."""
 
     def drop(self, con, prefix):
-        """Forget what the runs at or under `prefix` kept (that pull folder is removed). A module's evidence another
-        run or module still cites stays."""
+        """Forget what the runs at or under `prefix` kept (that pull folder is removed): this analyzer's rows only
+        (the store removes every module's rows of a dropped pull itself, installed or not: mapper_store.drop). A
+        module's evidence another run or module still cites stays. A database error goes up."""
         under = "(run = ? OR substr(run, 1, ?) = ?)"
         args = (self.name, prefix, len(prefix) + 1, prefix + "/")
-        for q in (("DELETE FROM an_obs WHERE analyzer = ? AND " + under, "DELETE FROM an_cov WHERE analyzer = ? AND "
-                   + under, "DELETE FROM an_evidence WHERE eid NOT IN (SELECT eid FROM an_obs WHERE cites = 1)")
-                  if self.module else ("DELETE FROM an_event WHERE analyzer = ? AND " + under,)):
-            try:
-                con.execute(q, args if "?" in q else ())
-            except sqlite3.OperationalError:          # no table: nothing was kept
-                pass
+        try:
+            if not self.module:
+                con.execute("DELETE FROM an_event WHERE analyzer = ? AND " + under, args)
+                return
+            cited = [e for (e,) in con.execute("SELECT DISTINCT eid FROM an_obs WHERE analyzer = ? AND cites = 1 AND "
+                                               + under, args)]
+            for t in MODULE_TABLES:
+                con.execute(f"DELETE FROM {t} WHERE analyzer = ? AND " + under, args)
+            con.executemany("DELETE FROM an_evidence WHERE eid = ? AND NOT EXISTS (SELECT 1 FROM an_obs WHERE eid = ? "
+                            "AND cites = 1)", [(e, e) for e in cited])
+        except sqlite3.OperationalError as e:
+            if not _no_tables(e):
+                raise
 
     def failed(self, con, run):
         """A module failed in this pull and what it kept of it was dropped: say so, so the pull never reads as a
-        clean negative (coverage "failed")."""
-        con.execute("INSERT INTO an_cov VALUES (?,?,'','','failed',1) ON CONFLICT (analyzer, run, family, "
-                    "event_type, view) DO UPDATE SET n = n + 1", (self.name, run))
+        clean negative (coverage "failed"). Idempotent: the sink writes it again in every later commit of the pull,
+        so a window rolled back with it does not take it away."""
+        con.execute("INSERT OR IGNORE INTO an_cov VALUES (?,?,'','','failed',1)", (self.name, run))
 
     def events(self, entities_dir):
         """The kept events in time order, one at a time. An event several pulls kept (two values found in the same
@@ -291,35 +325,48 @@ class Analyzer:
         return [], []
 
     def coverage(self, entities_dir, found=0):
-        """A module's coverage record (incident coverage.make): pulls it read, pulls it failed in, pulls made before
-        it existed (not measured; never searched again for it). Joins-only modules: None (their inputs say it)."""
+        """A module's coverage record (incident coverage.make), from the store's compact metadata, never a rescan:
+        events seen, events it could not get read (a family error, too large to decode: never a clean zero),
+        pulls it failed in, and committed windows read without it (not measured; never searched again for it).
+        Joins-only modules: None (their inputs say it)."""
         from voyager.analyzers.incident import coverage as cv
         if not self.consumes:
             return None
         db = Path(entities_dir) / "mapper.db"
-        runs, seen, failed = set(), 0, 0
+        rows, windows, measured, legacy_runs = [], set(), set(), set()
         if db.is_file():
             con = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True)
             try:
-                try:
-                    runs = {r for (r,) in con.execute("SELECT DISTINCT run FROM run_parsers")}
-                except sqlite3.OperationalError:
-                    runs = set()
+                for q, out in (("SELECT run, n FROM window_parsers", windows), ("SELECT run, n FROM an_win WHERE "
+                               "analyzer = ?", measured), ("SELECT run FROM run_parsers WHERE run NOT IN "
+                                                           "(SELECT run FROM window_parsers)", legacy_runs)):
+                    try:
+                        out.update(tuple(r) if len(r) > 1 else r[0]
+                                   for r in con.execute(q, (self.name,) if "?" in q else ()))
+                    except sqlite3.OperationalError as e:
+                        if not _no_tables(e):
+                            raise
                 try:
                     rows = con.execute("SELECT run, view, sum(n) FROM an_cov WHERE analyzer = ? GROUP BY run, view",
                                        (self.name,)).fetchall()
-                except sqlite3.OperationalError:
-                    rows = []
+                except sqlite3.OperationalError as e:
+                    if not _no_tables(e):
+                        raise
             finally:
                 con.close()
-            mine = {r for r, _, _ in rows}
-            seen = sum(n for _, v, n in rows if v == "seen")
-            failed = len({r for r, v, _ in rows if v == "failed"})
-            runs -= mine
-        reason = (f"failed in {failed:,} pull(s)" if failed else "") + ("; " if failed and runs else "") + (
-            f"not measured in {len(runs):,} pull(s) made before {self.name} existed" if runs else "")
-        return cv.make(self.name, eligible=seen, scanned=seen, skipped=len(runs), failed=failed, found=found,
-                       reason=reason)
+        seen = sum(n for _, v, n in rows if v == "seen")
+        unread = {k: sum(n for _, v, n in rows if v == k) for k in UNREAD}
+        failed_runs = {r for r, v, _ in rows if v == "failed"}
+        missing = {w for w in windows - measured if w[0] not in failed_runs}
+        missing_runs = {r for r, _ in missing} | (legacy_runs - failed_runs - {r for r, _ in measured})
+        skipped = len(missing) + len(legacy_runs - failed_runs - {r for r, _ in measured})
+        parts = [f"failed in {len(failed_runs):,} pull(s)"] if failed_runs else []
+        parts += [f"{n:,} event(s) could not be read ({UNREAD[k]})" for k, n in unread.items() if n]
+        if skipped:
+            parts.append(f"not measured in {skipped:,} window(s) of {len(missing_runs):,} pull(s) read while "
+                         f"{self.name} was not installed")
+        return cv.make(self.name, eligible=seen, scanned=seen - sum(unread.values()), skipped=skipped,
+                       failed=len(failed_runs), found=found, reason="; ".join(parts))
 
     def analyze(self, events, out_dir, options):
         """Write this analyzer's outputs into out_dir; return a short summary for the command line."""

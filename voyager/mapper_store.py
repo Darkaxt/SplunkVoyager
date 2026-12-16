@@ -329,17 +329,23 @@ class _Sink(WindowSink):
         self.legacy = [a for a in self.analyzers if not a.module]
         self.typed = [a for a in self.analyzers if a.consumes]
         self.cov = Counter()                     # (analyzer, family, event type, view) -> events, this window
+        self.dead = getattr(self, "dead", [])    # analyzers that failed in this pull: their cleanup and marker are
+                                                 # written again in every later commit (a window rolled back with
+                                                 # them must not bring them back half)
 
     def _observe(self, e):
         """The event's one reading (decoded at most once, whatever the number of typed analyzers), to each typed
         analyzer that consumes it."""
         try:
-            r = _analyzers.base.reading(e)
+            r, status = _analyzers.base.reading_status(e)
         except Exception as x:                   # a family's bug: the event is unread for every module
             sys.stderr.write(f"a family could not read an event for the modules ({type(x).__name__}: {x})\n")
-            r = None
+            r, status = None, "error"
+        unread = status if status in _analyzers.base.UNREAD else None
         for a in list(self.typed):
             self.cov[(a.name, "", "", "seen")] += 1
+            if unread:                           # its coverage says so: never a clean zero
+                self.cov[(a.name, "", "", unread)] += 1
             if not a.wants(r):
                 continue
             try:
@@ -349,9 +355,19 @@ class _Sink(WindowSink):
                 continue
             self.cov[(a.name, r["family"], r["event_type"], r["view"])] += 1
 
-    def _write_cov(self, con, run):
-        con.executemany("INSERT INTO an_cov VALUES (?,?,?,?,?,?) ON CONFLICT (analyzer, run, family, event_type, view) "
-                        "DO UPDATE SET n = n + excluded.n", [(a, run, f, et, v, n) for (a, f, et, v), n in self.cov.items()])
+    def _write_cov(self, con, run, w):
+        """In the window's transaction: the failures of this pull again (idempotent), the modules' counts, and the
+        window as measured by every typed analyzer still in the pull, empty or not."""
+        for a in self.dead:
+            a.drop(con, run)
+            if a.module:
+                a.failed(con, run)
+        if self.cov:
+            con.executemany("INSERT INTO an_cov VALUES (?,?,?,?,?,?) ON CONFLICT (analyzer, run, family, event_type, "
+                            "view) DO UPDATE SET n = n + excluded.n",
+                            [(a, run, f, et, v, n) for (a, f, et, v), n in self.cov.items()])
+        if self.typed:
+            con.executemany("INSERT OR IGNORE INTO an_win VALUES (?,?,?)", [(a.name, run, int(w["n"])) for a in self.typed])
         self.cov = Counter()
 
     def _each(self, hook, *args):
@@ -369,6 +385,7 @@ class _Sink(WindowSink):
         sys.stderr.write(f"analyzer {a.name}: {hook} failed ({type(e).__name__}: {e}); "
                          f"nothing of this pull is kept for it\n")
         self.analyzers = [b for b in self.analyzers if b is not a]
+        self.dead.append(a)
         self.legacy = [b for b in self.legacy if b is not a]       # 4i: out of the dispatch, its window counts too
         self.typed = [b for b in self.typed if b is not a]
         self.cov = Counter({k: n for k, n in self.cov.items() if k[0] != a.name})
@@ -753,8 +770,8 @@ class RawSink(_Sink):
                 (run, ver_json, now_ts),
             )
             self._meta_stamped = True
-        if self.cov:
-            self._write_cov(con, run)
+        if self.cov or self.typed or self.dead:
+            self._write_cov(con, run, w)
         self._each("commit", con, run)
         if self.nsampled > 2 * SAMPLE_ENTS:
             self._prune()
@@ -828,7 +845,7 @@ def _drop_tables(con):
     from voyager.analyzers.anomalies import TABLES as an_tables
     from voyager.analyzers.auth.store import TABLES as auth_tables
     out = []
-    for t in RUN_TABLES + tuple(an_tables) + tuple(auth_tables) + ("an_event",):
+    for t in RUN_TABLES + tuple(an_tables) + tuple(auth_tables) + ("an_event",) + _analyzers.base.MODULE_TABLES:
         info = con.execute(f"PRAGMA table_info({t})").fetchall()
         cols = [r[1] for r in info]
         if "run" not in cols:
@@ -900,6 +917,9 @@ def drop(cdir, prefix, batch=None):
         con.execute("CREATE TABLE IF NOT EXISTS pull_window (run TEXT NOT NULL, n INTEGER NOT NULL, earliest REAL, "
                     "latest REAL, records INTEGER, finished TEXT, PRIMARY KEY (run, n))")
         con.execute("CREATE TABLE IF NOT EXISTS drop_cand (ev INTEGER PRIMARY KEY)")
+        modules = bool(con.execute("SELECT 1 FROM sqlite_master WHERE name = 'an_obs'").fetchone())
+        if modules:                                     # the evidence the removed observations cited, checked last
+            con.execute("CREATE TABLE IF NOT EXISTS an_drop_cand (eid BLOB PRIMARY KEY)")
         found = _open_analyzers(con)
         if con.execute("SELECT 1 FROM sqlite_master WHERE name = 'auth_seen'").fetchone():
             from voyager.analyzers.auth.store import _rehome_auth
@@ -917,6 +937,9 @@ def drop(cdir, prefix, batch=None):
         for t, key, where in seq + [(t, key, cond) for t, key in _drop_tables(con) if t != "seq_pair"]:
             args = list(cargs)
             ref = dict(_SAMPLE_REFS).get(t)
+            cand = "drop_cand"
+            if t == "an_obs":                           # 4i: the module evidence these rows cite
+                ref, cand = "CASE WHEN cites = 1 THEN eid END", "an_drop_cand"
             kc = ", ".join(key)
             cur = None
             while True:
@@ -929,8 +952,8 @@ def drop(cdir, prefix, batch=None):
                     break
                 n = len(key)
                 if ref:
-                    con.executemany("INSERT OR IGNORE INTO drop_cand VALUES (?)", [(r[n],) for r in rows
-                                                                                  if r[n] is not None])
+                    con.executemany(f"INSERT OR IGNORE INTO {cand} VALUES (?)", [(r[n],) for r in rows
+                                                                                if r[n] is not None])
                 con.executemany(f"DELETE FROM {t} WHERE {' AND '.join(k + ' = ?' for k in key)}",
                                 [r[:n] for r in rows])
                 if t == "seq_bin":                      # its entity and kind names may now be used by nothing
@@ -960,8 +983,25 @@ def drop(cdir, prefix, batch=None):
                                    f"again once it is fixed") from e
         _batches(con, p)
         _drop_samples(con, p, batch)
+        if modules:
+            _drop_evidence(con, p, batch)
     finally:
         con.close()
+
+
+def _drop_evidence(con, db, batch):
+    """Remove the module evidence (an_evidence) the dropped observations cited and no observation of another pull
+    or module still cites, in committed batches (a stopped drop finishes them next time)."""
+    while True:
+        con.execute("BEGIN IMMEDIATE")
+        ids = [e for (e,) in con.execute("SELECT eid FROM an_drop_cand ORDER BY eid LIMIT ?", (batch,))]
+        if not ids:
+            con.execute("COMMIT")
+            return
+        con.executemany("DELETE FROM an_evidence WHERE eid = ? AND NOT EXISTS (SELECT 1 FROM an_obs WHERE eid = ? AND "
+                        "cites = 1)", [(e, e) for e in ids])
+        con.executemany("DELETE FROM an_drop_cand WHERE eid = ?", [(e,) for e in ids])
+        _batches(con, db)
 
 
 def _drop_samples(con, db, batch):

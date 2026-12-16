@@ -135,22 +135,93 @@ def _prepare_auth(ed, seeds, plog, started, handoff):
     return steps, cov, auth_facts, data
 
 
+MODULE_SEV = ("high", "medium", "low")
+MODULE_TIME_KINDS = ("point", "recurring", "valid_interval", "unknown")
+
+
+def _num(v, what):
+    if v is not None and (isinstance(v, bool) or not isinstance(v, (int, float))):
+        raise ValueError(f"{what} is not a time")
+    return None if v is None else float(v)
+
+
+def _texts(v, what):
+    if v is None:
+        return []
+    if not isinstance(v, (list, tuple)) or not all(isinstance(x, str) for x in v):
+        raise ValueError(f"{what} is not a list of names")
+    return [x for x in v if x.strip()]
+
+
+def module_step(a, f):
+    """One module finding as an incident step (the dict network.findings and the Kerberos steps give, which the
+    episode model, attribution, report and exports read). A module finding: rule, title, severity (high, medium,
+    low), t0 (epoch or None) required; t1, idx and st (where its evidence was logged), accounts, hosts,
+    addresses, count, criterion, detail, time_kind (temporal's point, recurring, valid_interval, unknown) optional.
+    Anything else in it is not carried. ValueError when it does not have that shape."""
+    if not isinstance(f, dict):
+        raise ValueError("a finding is not an object")
+    rule, title, sev = f.get("rule"), f.get("title"), f.get("severity")
+    if not isinstance(rule, str) or not rule or not isinstance(title, str) or not title:
+        raise ValueError("a finding has no rule or title")
+    if sev not in MODULE_SEV:
+        raise ValueError("a finding's severity is not high, medium or low")
+    t0 = _num(f.get("t0"), "t0")
+    t1 = _num(f.get("t1"), "t1")
+    tk = f.get("time_kind") or ("point" if t0 is not None else "unknown")
+    if tk not in MODULE_TIME_KINDS:
+        raise ValueError("a finding's time_kind is not one of temporal's kinds")
+    idx, st = f.get("idx") or "", f.get("st") or ""
+    count = f.get("count", 1)
+    if not isinstance(idx, str) or not isinstance(st, str) or isinstance(count, bool) or not isinstance(count, int):
+        raise ValueError("a finding's source or count is malformed")
+    for k in ("criterion", "detail"):
+        if not isinstance(f.get(k) or "", str):
+            raise ValueError(f"a finding's {k} is not text")
+    return {"cat": a.name, "sev": sev, "rule": rule, "title": title, "criterion": f.get("criterion") or "",
+            "idx": idx, "st": st, "source": f"{idx} · {st}" if idx and st else (st or f"{a.title or a.name} analysis"),
+            "value": "", "t0": t0, "t1": t1 if t1 is not None else t0, "count": count, "detail": f.get("detail") or "",
+            "hits": [], "accounts": _texts(f.get("accounts"), "accounts"), "addresses": _texts(f.get("addresses"),
+            "addresses"), "hosts": _texts(f.get("hosts"), "hosts"), "related": [], "detections": [],
+            "time_kind": tk, "module": a.name}
+
+
+def _module_result(a, ed):
+    """(steps, facts, coverage) of one module, every part checked before any reaches the report."""
+    from voyager.analyzers import facts as fx
+    steps = [module_step(a, f) for f in a.findings(ed)]
+    got = a.facts(ed)
+    if not isinstance(got, (tuple, list)) or len(got) != 2:
+        raise ValueError("facts are not (entities, relations)")
+    es, rs = list(got[0]), list(got[1])
+    fx.validate({"version": fx.VERSION, "analyzer": a.name, "entities": es, "relations": rs})
+    cov = a.coverage(ed, found=len(steps))
+    if cov is not None and not (isinstance(cov, dict) and isinstance(cov.get("status"), str)):
+        raise ValueError("coverage is not a coverage record")
+    return steps, (es, rs), cov
+
+
 def _modules(ed, res):
     """4i: the typed and joins-only analyzers' findings, facts and coverage, read from what they kept at pull time
-    (no event is read again). Nothing changes in res when none is installed. A module that fails here is reported
-    as failed coverage, never as a clean negative."""
+    (no event is read again). Nothing changes in res when none is installed. Each module's result is checked whole
+    before any of it is merged; one that fails or does not have the shapes is failed coverage (its reason names no
+    plugin text), never a clean negative and never a stop of the report."""
     from voyager import analyzers
     from voyager.analyzers.incident import coverage
-    facts = []
+    facts, n = [], 0
     for a in analyzers.modules():
         try:
-            found = list(a.findings(ed))
-            facts.append(a.facts(ed))
-            cov = a.coverage(ed, found=len(found))
+            steps, fs, cov = _module_result(a, ed)
         except Exception as exc:                         # noqa: BLE001 - surfaced as failed coverage
-            print(f"analyzer {a.name}: its findings could not be read ({type(exc).__name__}: {exc})", file=sys.stderr)
-            found, cov = [], coverage.make(a.name, failed=1, reason=f"its findings could not be read ({exc})")
-        res["findings"] += found
+            print(f"analyzer {a.name}: its results could not be used ({type(exc).__name__}: {exc})", file=sys.stderr)
+            res["coverage"][a.name] = coverage.make(a.name, failed=1, reason=f"its results could not be used "
+                                                    f"({type(exc).__name__})")
+            continue
+        for s in steps:
+            n += 1
+            s["id"] = f"m{n}"
+            res["findings"].append(s)
+        facts.append(fs)
         if cov is not None:
             res["coverage"][a.name] = cov
     if facts:

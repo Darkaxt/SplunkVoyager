@@ -9,6 +9,7 @@ shows in the issue as unmapped keys, empty fields and templates of the events no
 """
 from __future__ import annotations
 
+import contextvars
 import json
 import re
 import time
@@ -193,8 +194,33 @@ def unwrap(raw: str, fmt: str, pairs):
 _QUOTED_RECORD = re.compile(r"[A-Za-z0-9._~-]*(?:%[0-9A-Fa-f]{2}[A-Za-z0-9._~-]*)+")
 
 
+# 4i (#41): None, a family decodes a record itself as before; a list, the shared reader's plain pass runs: no
+# family decodes, and one that would have notes it there (the reader then knows the reading came from a decoded form)
+_PLAIN_PASS = contextvars.ContextVar("families_plain_pass", default=None)
+
+
+def plain_pass(noted):
+    """Run family parsers with their own decoding off; `noted` gets an entry each time one would have decoded."""
+    return _PLAIN_PASS.set(noted)
+
+
+def end_plain_pass(token):
+    _PLAIN_PASS.reset(token)
+
+
 def decoded_records(raw: str):
     """Alternate views of a whole record, never decoded fragments of its fields."""
+    if "%" not in raw and raw.lstrip()[:1] not in ("&", "b", "B", "d", "D"):
+        return
+    noted = _PLAIN_PASS.get()
+    if noted is not None:
+        noted.append(True)
+        return
+    yield from shared_views(raw)
+
+
+def shared_views(raw: str):
+    """decoded_records, whatever pass runs: the shared reader's own alternate views."""
     if "%" not in raw and raw.lstrip()[:1] not in ("&", "b", "B", "d", "D"):
         return
     from voyager.analyzers.anomalies import encoded
@@ -221,7 +247,7 @@ def _decoded_records(raw):
 
 def alternate_records(raw):
     """Prepare distinct alternate views once for all families of this event."""
-    return tuple((view, *_payload(view)) for view in decoded_records(raw))
+    return tuple((view, *_payload(view)) for view in shared_views(raw))
 
 
 def parse_record(fam, raw, fmt, pairs, alternates):

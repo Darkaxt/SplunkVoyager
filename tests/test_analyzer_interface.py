@@ -60,7 +60,8 @@ class Typed(Analyzer):
         return True
 
     def findings(self, entities_dir):
-        return [{"rule": "typed.seen", "t0": o["t"], "t1": o["t"]} for o in self.observations(entities_dir)][:1]
+        return [{"rule": "typed.seen", "title": "Typed event seen", "severity": "low", "t0": o["t"], "t1": o["t"]}
+                for o in self.observations(entities_dir)][:1]
 
     def analyze(self, events, out_dir, options):
         return ""
@@ -241,7 +242,7 @@ class FailureTest(_Case):
         self.pull("new", [_ev(WIN, t=T0 + 5)])
         cov = ty.coverage(self.ed, found=1)
         self.assertEqual((cov["status"], cov["skipped"]), ("incomplete", 1))
-        self.assertIn("not measured in 1 pull(s)", cov["reason"])
+        self.assertIn("not measured in 1 window(s) of 1 pull(s)", cov["reason"])
 
 
 class PrepareHookTest(_Case):
@@ -260,6 +261,206 @@ class PrepareHookTest(_Case):
         self.assertEqual(res["coverage"]["typed_t"]["status"], "complete")
         self.assertNotIn("joins_t", res["coverage"])
         self.assertIn(([{"kind": "account", "id": "alice", "attributes": {}}], []), res["module_facts"])
+
+
+# ---------------------------------------------------------------------- Auditor blockers (#36-#41)
+class _Bad(Typed):
+    """A module whose findings break the step contract (no title, unknown severity)."""
+    name = "typed_bad"
+
+    def findings(self, entities_dir):
+        return [{"rule": "bad.row", "t0": T0, "severity": "catastrophic"}]
+
+
+class _Good(Typed):
+    """A module with one finding in the documented shape and one fact."""
+    name = "typed_good"
+
+    def findings(self, entities_dir):
+        return [{"rule": "typed.logon", "title": "Typed logon seen", "severity": "medium", "t0": o["t"],
+                 "t1": o["t"], "idx": "main", "st": "corp:sec", "accounts": ["alice"], "hosts": ["dc.example.net"],
+                 "detail": "one typed logon", "time_kind": "point"} for o in self.observations(entities_dir)][:1]
+
+    def facts(self, entities_dir):
+        return [{"kind": "account", "id": "alice", "attributes": {}}], []
+
+
+def _window(sink, n, events):
+    w = {"n": n, "earliest": int(T0 - 3600 * n), "latest": int(T0 - 3600 * (n - 1))}
+    sink.begin(w)
+    sink.rows(events)
+    sink.commit(w, len(events))
+
+
+class AbsentDropTest(_Case):                                         # 36
+    def test_a_pull_dropped_while_its_module_is_absent_leaves_nothing_of_it(self):
+        ty = Typed()
+        self.install(ty)
+        keep = self.pull("keep", [_ev(WIN, host="h1.example")])
+        gone = self.pull("gone", [_ev(WIN, host="h1.example"), _ev(WIN, t=T0 + 9)])
+        self.install()                                               # uninstalled: no plugin instance to ask
+        mapper_store.drop(self.ed, gone)
+        self.assertEqual(self.q("SELECT count(*) FROM an_obs WHERE run = ?", gone), [(0,)])
+        self.assertEqual(self.q("SELECT count(*) FROM an_cov WHERE run = ?", gone), [(0,)])
+        self.assertEqual(self.q("SELECT count(*) FROM an_win WHERE run = ?", gone), [(0,)])
+        self.assertEqual(self.q("SELECT count(*) FROM an_evidence"), [(1,)])     # still cited by the kept pull
+        self.install(ty)                                             # back: it reads only the kept pull
+        self.assertEqual({o["run"] for o in ty.observations(self.ed)}, {keep})
+        mapper_store.drop(self.ed, keep)
+        self.assertEqual(self.q("SELECT count(*) FROM an_evidence"), [(0,)])
+
+
+class UnreadCoverageTest(_Case):                                     # 37
+    def test_a_family_error_is_coverage_of_its_own_never_a_verified_zero(self):
+        from voyager.families import windows
+        ty = Typed()
+        self.install(ty)
+        with mock.patch.object(windows.Windows, "parse", side_effect=ValueError("invented parser bug")):
+            self.pull("a", [_ev(WIN)])
+        cov = ty.coverage(self.ed)
+        self.assertNotIn(cov["status"], ("verified_zero", "complete"))
+        self.assertLess(cov["scanned"], cov["eligible"])
+        self.assertIn("could not be read", cov["reason"])
+
+    def test_an_oversized_encoded_record_is_unread_not_zero(self):
+        ty = Typed()
+        self.install(ty)
+        big = "base64:" + base64.b64encode((WIN + " " + "x" * 70_000).encode()).decode("ascii")
+        self.pull("a", [_ev(big)])
+        cov = ty.coverage(self.ed)
+        self.assertEqual(cov["status"], "incomplete")
+        self.assertIn("too large", cov["reason"])
+
+    def test_not_measured_is_decided_per_window_and_an_empty_pull_is_measured(self):
+        d = self.ed / "seeds" / "01_k" / "raw" / "a"
+        d.mkdir(parents=True)
+        self.install(Legacy())
+        sink = mapper_store.RawSink(self.ed, d, {"index": "main", "sourcetype": "corp:sec"})
+        try:
+            _window(sink, 1, [_ev(WIN, t=T0 - 1800)])                # before the module existed
+        finally:
+            sink.close()
+        ty = Typed()
+        self.install(ty)
+        sink = mapper_store.RawSink(self.ed, d, {"index": "main", "sourcetype": "corp:sec"})
+        try:
+            _window(sink, 2, [_ev(WIN, t=T0 - 5400)])
+        finally:
+            sink.close()
+        cov = ty.coverage(self.ed, found=1)
+        self.assertEqual((cov["status"], cov["skipped"]), ("incomplete", 1))
+        self.assertIn("not measured in 1 window", cov["reason"])
+        fresh = Typed("typed_fresh")
+        self.install(fresh)
+        self.pull("empty", [])
+        cov = fresh.coverage(self.ed)
+        self.assertEqual(cov["skipped"], 2)                          # the two older windows, not the empty pull
+        self.assertIn("not measured in 2 window", cov["reason"])
+
+
+class AbortRetryTest(_Case):                                         # 38
+    def test_a_failure_rolled_back_with_its_window_is_still_recorded_after_the_retry(self):
+        good, bad = Typed("typed_a"), Typed("typed_b", fail_at=2)
+        self.install(good, bad)
+        d = self.ed / "seeds" / "01_k" / "raw" / "a"
+        d.mkdir(parents=True)
+        sink = mapper_store.RawSink(self.ed, d, {"index": "main", "sourcetype": "corp:sec"})
+        try:
+            _window(sink, 1, [_ev(WIN, t=T0 - 1800)])
+            w = {"n": 2, "earliest": int(T0 - 7200), "latest": int(T0 - 3600)}
+            sink.begin(w)
+            sink.rows([_ev(WIN, t=T0 - 5400)])                       # typed_b fails here
+            sink.abort(w)                                            # a short download: the window again
+            sink.begin(w)
+            sink.rows([_ev(WIN, t=T0 - 5400)])
+            sink.commit(w, 1)
+        finally:
+            sink.close()
+        run = "seeds/01_k/raw/a"
+        self.assertEqual(self.q("SELECT analyzer, count(*) FROM an_obs GROUP BY analyzer"), [("typed_a", 2)])
+        self.assertEqual(self.q("SELECT view FROM an_cov WHERE analyzer = 'typed_b'"), [("failed",)])
+        self.assertEqual(bad.coverage(self.ed)["status"], "failed")
+        self.assertEqual(good.coverage(self.ed, found=1)["status"], "complete")
+        self.assertEqual(self.q("SELECT count(*) FROM an_evidence"), [(2,)])
+        self.assertEqual(self.q("SELECT count(*) FROM pull_window WHERE run = ?", run), [(2,)])
+
+
+class StepContractTest(_Case):                                       # 39
+    def _report(self):
+        from voyager.analyzers import facts as fx
+        out = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, out, True)
+        an = analyzers.discover(None)["incident"]
+        an.analyze(an.events(self.ed), out, {"entities_dir": str(self.ed)})
+        facts = fx.validate(json.loads((out / "incident_facts.json").read_text(encoding="utf-8")))
+        return (out / "incident_report.md").read_text(encoding="utf-8"), facts
+
+    def test_a_module_finding_reaches_the_rendered_report_and_the_facts(self):
+        good = _Good()
+        self.install(good)
+        self.pull("a", [_ev(WIN)])
+        from voyager.analyzers.incident import collect
+        res = collect.prepare(self.ed)[0]
+        step = next(f for f in res["findings"] if f["rule"] == "typed.logon")
+        self.assertEqual((step["sev"], step["cat"], step["source"]), ("medium", "typed_good", "main · corp:sec"))
+        self.assertTrue(step["id"].startswith("m"))
+        md, facts = self._report()
+        self.assertIn("Typed logon seen", md)
+        self.assertIn(("account", "alice"), {(e["kind"], e["id"]) for e in facts["entities"]})
+
+    def test_a_bad_module_result_is_failed_coverage_beside_a_working_one(self):
+        good, bad = _Good(), _Bad()
+        self.install(good, bad)
+        self.pull("a", [_ev(WIN)])
+        from voyager.analyzers.incident import collect
+        res = collect.prepare(self.ed)[0]
+        self.assertEqual([f["rule"] for f in res["findings"] if f["cat"].startswith("typed")], ["typed.logon"])
+        cov = res["coverage"]["typed_bad"]
+        self.assertEqual(cov["status"], "failed")
+        self.assertNotIn("catastrophic", cov["reason"])              # no raw plugin text in the report
+        md, _ = self._report()
+        self.assertIn("Typed logon seen", md)
+
+
+class DeclarationTest(unittest.TestCase):                            # 40
+    def test_every_malformed_declaration_is_an_isolated_broken_plugin(self):
+        folder = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, folder, True)
+        head = "from voyager.analyzers.base import Analyzer\n"
+        obs = "    def observe(self, con, run, r):\n        return False\n"
+        plugins = {
+            "int_types": "class A(Analyzer):\n    name = 'v1'\n    consumes = {'windows': 4624}\n" + obs,
+            "none_keeps": "class A(Analyzer):\n    name = 'v2'\n    consumes = {'windows': None}\n    keeps = None\n"
+                          + obs,
+            "none_observe": "class A(Analyzer):\n    name = 'v3'\n    consumes = {'windows': None}\n"
+                            "    observe = None\n",
+            "int_joins": "class A(Analyzer):\n    name = 'v4'\n    joins = 7\n",
+            "ok": "class A(Analyzer):\n    name = 'v5'\n    consumes = {'windows': None}\n    keeps = ('x',)\n" + obs,
+        }
+        for key, body in plugins.items():
+            (folder / f"{key}.py").write_text(head + body + "ANALYZER = A()\n", encoding="utf-8")
+        found = analyzers.discover(folder)
+        for key in ("int_types", "none_keeps", "none_observe", "int_joins"):
+            self.assertTrue(found[key].broken, key)
+        self.assertFalse(found["v5"].broken)
+
+
+class ViewLabelTest(unittest.TestCase):                              # 41
+    def test_records_a_family_decodes_itself_are_labelled_decoded(self):
+        import importlib
+        from voyager import families
+        fwd = importlib.import_module("test_family_forwarded")
+        cases = [("windows", fwd._WIN), ("app", fwd._DNS[0][0] + fwd._DNS[0][1]),
+                 ("app", "level=error component=resolver message=refused user=corp-observer")]
+        for fam, raw in cases:
+            f, _, _, view, _ = families.read_view({"_raw": raw})
+            self.assertEqual((f.name, view), (fam, "plain"), raw[:30])
+            for enc in (b64, url):
+                fbase._decoded_records.cache_clear()
+                f, _, _, view, status = families.read_view({"_raw": enc(raw)})
+                self.assertEqual((f and f.name, status), (fam, "read"), (enc.__name__, raw[:30]))
+                self.assertTrue(view.startswith("decoded"), (enc.__name__, raw[:30], view))
+                self.assertLessEqual(fbase._decoded_records.cache_info().misses, 1)
 
 
 if __name__ == "__main__":

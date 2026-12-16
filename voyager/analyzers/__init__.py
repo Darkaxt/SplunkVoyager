@@ -44,13 +44,21 @@ def _error():
     return traceback.format_exc(limit=-3).strip()
 
 
+def _declaration_error(a):
+    """consumes_error, isolated: a declaration that cannot even be checked breaks this plugin only."""
+    try:
+        return consumes_error(a)
+    except Exception as e:                       # noqa: BLE001 - the plugin is listed as broken with the reason
+        return f"its declaration cannot be checked ({type(e).__name__}: {e})"
+
+
 def _take(mod, key, path, found):
     a = getattr(mod, "ANALYZER", None)
     if not isinstance(a, Analyzer) or not a.name:
         found[key] = BrokenAnalyzer(key, path, "defines no ANALYZER (an Analyzer instance with a name)")
     elif a.name in found:
         found[key] = BrokenAnalyzer(key, path, f"analyzer name {a.name!r} is already used by {found[a.name]!r}")
-    elif err := consumes_error(a):
+    elif err := _declaration_error(a):
         found[key] = BrokenAnalyzer(key, path, err)
     else:
         found[a.name] = a
