@@ -2783,9 +2783,10 @@ def _compact_pass(stop_event, log):
     candidates.sort(key=lambda x: (-x[0], -x[1], x[2].name))
     if not candidates or not _COMPACT_LOCK.acquire(blocking=False):
         return done
+    attempted = False                   # a compaction that ran (one a job of its case refused does not count)
     try:
         for _rec, _tot, p in candidates:
-            if (stop_event is not None and stop_event.is_set()) or (done and updater.holding.is_set()):
+            if (stop_event is not None and stop_event.is_set()) or (attempted and updater.holding.is_set()):
                 break                   # an update waiting yields the pass only after one real attempt
             if _inv_busy(p):
                 continue
@@ -2801,6 +2802,7 @@ def _compact_pass(stop_event, log):
                     by="automatic",
                 )
                 done.append(res)
+                attempted = attempted or not res.get("busy")
                 if res.get("failed") and not res.get("busy"):
                     if log:
                         log(f"Idle storage compaction of {p.name} did not complete: {res.get('reason')}")

@@ -68,6 +68,23 @@ class CompactionFirst(unittest.TestCase):
             self.wb.compact_idle_tick()
         self.assertEqual(comp.call_count, 1)
 
+    def test_a_case_whose_job_refuses_compaction_does_not_use_up_the_turn(self):
+        _inv(self.root, "a-one")
+        _inv(self.root, "b-two")
+        info = {"needs_compaction": True, "total_bytes": 100, "reclaimable_bytes_est": 50}
+
+        def inspect(p, **kw):
+            updater.holding.set()
+            return info
+
+        def compact(p, **kw):
+            if Path(p).name == "a-one":
+                return {"failed": True, "aborted": True, "busy": True}      # its job came under the case lock
+            return {"failed": False, "reclaimed_bytes": 1}
+        with mock.patch.object(self.wb, "INV_ROOT", self.root),                 mock.patch.object(sc, "inspect_investigation", side_effect=inspect),                 mock.patch.object(sc, "compact_investigation", side_effect=compact) as comp:
+            self.wb.compact_idle_tick()
+        self.assertEqual([Path(c.args[0]).name for c in comp.call_args_list], ["a-one", "b-two"])
+
     def test_no_new_pass_starts_while_an_update_waits(self):
         _inv(self.root, "a-one")
         updater.holding.set()
