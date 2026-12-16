@@ -622,11 +622,11 @@ def prepare(inv):
                 raise ValueError("pending conversion must be resolved first")
             stage = []
             if os.path.lexists(nd / network_stream.CONVERT_DIR):
-                scratch = getattr(network_stream, "convert_scratch", None)
-                if scratch is None:
-                    raise ValueError("pending conversion must be resolved first")
-                stage = scratch(nd, verify_source=False)[0]   # its unknown files are kept and listed
-                _stage_marker(nd)
+                # Storage's own reading of the stage (#81). Its files are discarded only under a sound source
+                # marker; without one (or once a discard took it, leaving unknown entries) all of it stays as unknown
+                stage = network_stream.convert_scratch(nd, verify_source=False)[0]
+                if not _stage_marker(nd):
+                    stage = []
             networks.append(_network_plan(nd, job, list(jobs.values())))
             roots.append(nd)
             stages.append(stage)
@@ -738,9 +738,9 @@ def replay_network(inv, plan, checkpoint):
 
 
 def _stage_marker(nd):
-    """A pre-install stage is the run's own only with a well-formed source marker: stage file names alone
-    (stream.db and the like) prove nothing. Whether it still matches the export does not matter here: the whole
-    run is discarded and pulled again."""
+    """Whether a pre-install stage is the run's own: only a well-formed source marker says so, stage file names
+    alone (stream.db and the like) prove nothing. Whether it still matches the export does not matter here: the
+    whole run is discarded and pulled again."""
     marker = nd / network_stream.CONVERT_DIR / "source.json"
     try:
         if owned.linked(marker.lstat()) or not marker.is_file():
@@ -749,9 +749,7 @@ def _stage_marker(nd):
     except (OSError, ValueError):
         src = None
     fp = src.get("source") if isinstance(src, dict) and set(src) == {"source"} else None
-    if not (isinstance(fp, str) and len(fp) == 64 and all(c in "0123456789abcdef" for c in fp)):
-        raise ValueError(f"its {network_stream.CONVERT_DIR} has no sound source marker, so it is not provably the "
-                         "run's own; discard the stage from Storage first")
+    return isinstance(fp, str) and len(fp) == 64 and all(c in "0123456789abcdef" for c in fp)
 
 
 def _tidy_stage(inv, rel):

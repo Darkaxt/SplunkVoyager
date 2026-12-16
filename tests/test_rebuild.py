@@ -806,13 +806,13 @@ def test_owned_conversion_stage_is_discarded_and_its_unknown_files_kept(tmp_path
     stage, owned = _stage(nd)
     notes = stage / "notes.txt"
     notes.write_text("keep", encoding="utf-8")
-    calls = []
+    real, calls = rebuild.network_stream.convert_scratch, []
 
     def scratch(run_dir, *, verify_source=True):
         calls.append((run_dir, verify_source))
-        return list(owned), [notes]
+        return real(run_dir, verify_source=verify_source)
 
-    monkeypatch.setattr(rebuild.network_stream, "convert_scratch", scratch, raising=False)
+    monkeypatch.setattr(rebuild.network_stream, "convert_scratch", scratch)
     jid = start(tmp_path)
     assert calls == [(nd, False)]
     staged = [rel for rel, _ in jobrun.read(tmp_path / rebuild.MARK)["files"] if "/.convert/" in rel]
@@ -832,8 +832,6 @@ def test_owned_conversion_stage_without_unknowns_leaves_no_folder(tmp_path, monk
     monkeypatch.setattr(wb.core, "inv_dir", lambda _: tmp_path)
     nd = make_run(tmp_path, legacy=True)
     stage, owned = _stage(nd)
-    monkeypatch.setattr(rebuild.network_stream, "convert_scratch", lambda _nd, *, verify_source=True: (owned, []),
-                        raising=False)
     jid = start(tmp_path)
     with mock.patch.object(rebuild.network_stream, "stream", return_value=0), \
             mock.patch.object(rebuild, "refresh", return_value=set()):
@@ -841,23 +839,25 @@ def test_owned_conversion_stage_without_unknowns_leaves_no_folder(tmp_path, monk
     assert not stage.exists()
 
 
-@pytest.mark.parametrize("case", ["refused", "journal", "old", "no-helper"])
+@pytest.mark.parametrize("case", ["refused", "journal", "old"])
 def test_conversion_stage_that_is_not_provably_owned_keeps_every_result(tmp_path, monkeypatch, case):
     from voyager import network_stream, rebuild
 
     monkeypatch.setattr(wb.core, "inv_dir", lambda _: tmp_path)
     nd = make_run(tmp_path, legacy=True)
     stage, owned = _stage(nd)
-    helper = mock.Mock(side_effect=ValueError("its stage holds a link"))
-    if case == "no-helper":
-        monkeypatch.delattr(rebuild.network_stream, "convert_scratch", raising=False)
-    else:
-        monkeypatch.setattr(rebuild.network_stream, "convert_scratch", helper, raising=False)
+    helper = mock.Mock(wraps=rebuild.network_stream.convert_scratch)
+    monkeypatch.setattr(rebuild.network_stream, "convert_scratch", helper)
+    if case == "refused":                           # the stage folder is a junction: never the run's own
+        away = tmp_path / "away"
+        stage.rename(away)
+        _dir_link(stage, away)
+        owned = [away / p.relative_to(stage) for p in owned]
     if case == "journal":
         jobrun.write(nd / network_stream.JOURNAL, {"state": "installing"})
     if case == "old":
         (nd / network_stream.OLD_DIR).mkdir()
-    why = {"refused": "stage holds a link"}.get(case, "conversion")
+    why = {"refused": "is a link"}.get(case, "conversion")
     with pytest.raises(RuntimeError, match=f"Example network.*{why}"):
         start(tmp_path)
     assert all(p.is_file() for p in owned) and (nd / "stream.db").read_bytes() == b"old"
@@ -1061,7 +1061,8 @@ def test_a_root_single_seed_job_never_vouches_for_a_group(tmp_path):
 @pytest.mark.parametrize("marker", [None, b"stage", b"[]", b'{"source": "ab"}', b'{"source": 1}',
                                     b'{"source": "' + b"ab" * 32 + b'", "more": 1}'])
 def test_a_stage_without_a_sound_source_marker_is_no_proof_of_ownership(tmp_path, monkeypatch, marker):
-    """Stage file names alone (stream.db and the like) prove nothing: only a well-formed source.json does."""
+    """Stage file names alone (stream.db and the like) prove nothing: only a well-formed source.json does. An
+    unmarked stage is kept whole, as unknown, and never blocks the rebuild."""
     from voyager import rebuild
 
     monkeypatch.setattr(wb.core, "inv_dir", lambda _: tmp_path)
@@ -1072,11 +1073,71 @@ def test_a_stage_without_a_sound_source_marker_is_no_proof_of_ownership(tmp_path
         owned = [p for p in owned if p.name != "source.json"]
     else:
         (stage / "source.json").write_bytes(marker)
-    monkeypatch.setattr(rebuild.network_stream, "convert_scratch", lambda _nd, *, verify_source=True: (owned, []),
-                        raising=False)
-    with pytest.raises(RuntimeError, match="Example network.*source marker"):
-        start(tmp_path)
-    assert not (tmp_path / rebuild.MARK).exists() and all(p.is_file() for p in owned)
+    jid = start(tmp_path)
+    assert not [rel for rel, _ in jobrun.read(tmp_path / rebuild.MARK)["files"] if "/.convert/" in rel]
+    with mock.patch.object(rebuild.network_stream, "stream", return_value=0), \
+            mock.patch.object(rebuild, "refresh", return_value=set()):
+        rebuild.run(tmp_path, jid)
+    assert all(p.is_file() for p in owned) and not (nd / "stream.db").exists()
+    unknown = jobrun.read(tmp_path / "jobs" / jid / "rebuild-result.json")["unknown"]
+    assert {f"network/network-example/{p.relative_to(nd).as_posix()}" for p in owned} <= set(unknown)
+
+
+def test_a_stage_whose_discard_kept_unknown_entries_never_blocks_the_next_rebuild(tmp_path, monkeypatch):
+    """A rebuild discards the stage's files, its marker last, and keeps a note and a linked folder: the marker is
+    gone but .convert remains. The next rebuild leaves those alone and goes on."""
+    from voyager import rebuild
+
+    monkeypatch.setattr(wb.core, "inv_dir", lambda _: tmp_path)
+    nd = make_run(tmp_path, legacy=True)
+    stage, owned = _stage(nd)
+    (stage / "notes.txt").write_text("keep", encoding="utf-8")
+    outside = tmp_path / "elsewhere"
+    outside.mkdir()
+    (outside / "theirs.txt").write_text("theirs", encoding="utf-8")
+    _dir_link(stage / "linked", outside)
+    for _ in range(2):
+        jid = start(tmp_path)
+        with mock.patch.object(rebuild.network_stream, "stream", return_value=0), \
+                mock.patch.object(rebuild, "refresh", return_value=set()):
+            rebuild.run(tmp_path, jid)
+        assert not any(p.exists() for p in owned) and not (tmp_path / rebuild.MARK).exists()
+        assert (stage / "notes.txt").read_text(encoding="utf-8") == "keep"
+        assert (outside / "theirs.txt").read_text(encoding="utf-8") == "theirs" and os.path.lexists(stage / "linked")
+        wb._modify_job(tmp_path / "jobs" / jid, lambda job: job.update(status="done"))
+
+
+def test_an_interrupted_stage_discard_keeps_its_marker_and_the_next_prepare_still_works(tmp_path, monkeypatch):
+    """A discard held by a file in use keeps the marker; the retry finishes, the unknown note stays, and an
+    immediate second prepare (marker gone, .convert left with the note) still works."""
+    from voyager import rebuild
+
+    monkeypatch.setattr(wb.core, "inv_dir", lambda _: tmp_path)
+    nd = make_run(tmp_path, legacy=True)
+    stage, owned = _stage(nd)
+    (stage / "notes.txt").write_text("keep", encoding="utf-8")
+    (nd / "keep").mkdir()
+    (nd / "keep" / "theirs.txt").write_text("theirs", encoding="utf-8")
+    jid = start(tmp_path)
+    unlink = rebuild.discard_file
+
+    def blocked(path):
+        if path == stage / "stream.db":
+            raise PermissionError("example sharing violation")
+        unlink(path)
+    with monkeypatch.context() as m:
+        m.setattr(rebuild, "discard_file", blocked)
+        with pytest.raises(PermissionError):
+            rebuild.run(tmp_path, jid)
+    assert (stage / "source.json").is_file() and (stage / "stream.db").is_file()
+    assert jobrun.read(tmp_path / rebuild.MARK)["phase"] == "discard"
+    with mock.patch.object(rebuild.network_stream, "stream", return_value=0), \
+            mock.patch.object(rebuild, "refresh", return_value=set()):
+        rebuild.run(tmp_path, jid)
+    assert not any(p.exists() for p in owned) and not (tmp_path / rebuild.MARK).exists()
+    assert (stage / "notes.txt").read_text(encoding="utf-8") == "keep"
+    assert (nd / "keep" / "theirs.txt").read_text(encoding="utf-8") == "theirs"
+    assert rebuild.prepare(tmp_path)["network"][0]["id"] == nd.name
 
 
 def test_a_linked_findings_folder_is_kept_and_never_stops_a_discard(tmp_path, monkeypatch):
@@ -1092,8 +1153,6 @@ def test_a_linked_findings_folder_is_kept_and_never_stops_a_discard(tmp_path, mo
     (outside / "summary.json").write_text("theirs", encoding="utf-8")
     _dir_link(stage / "findings", outside)
     owned = [p for p in owned if p.parent == stage]
-    monkeypatch.setattr(rebuild.network_stream, "convert_scratch",
-                        lambda _nd, *, verify_source=True: (list(owned), [stage / "findings"]), raising=False)
     jid = start(tmp_path)
     with mock.patch.object(rebuild.network_stream, "stream", return_value=0), \
             mock.patch.object(rebuild, "refresh", return_value=set()):
