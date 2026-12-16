@@ -80,7 +80,8 @@ class Network(Family):
         "rule": ["rule", "rule_name", "policy", "rulename", "policy_name", "polid", "rnm"],
         "user": ["user", "suser", "srcuser", "src_user", "username"],
         "dns_type": ["qt", "dns.question.type", "qtype_name"],
-        "domain": ["domain", "dns.question.name", "destination_domain_name", "query"],
+        "domain": ["domain", "dns.question.name", "destination_domain_name"],
+        "zeek_query": ["query"],
         "time": ["time", "timestamp", "@timestamp", "ts"],
         "dns_rcode": ["dns.response_code", "rcode_name"],
         "direction": ["network.direction"],
@@ -100,15 +101,28 @@ class Network(Family):
         "risk_score": ["risk_score"],
     }
 
+    _NATIVE_KEYS = frozenset({"query", "ts", "qtype_name", "rcode_name", "service", "orig_ip_bytes",
+                              "resp_ip_bytes", "orig_bytes", "resp_bytes", "orig_pkts", "resp_pkts",
+                              "duration", "conn_state", "history"})
+
     def map_key(self, key):
         # Do not let suffix fallback assign generic names from unrelated nested objects.
-        if "." in key and key.rsplit(".", 1)[1].lower() in {"query", "time", "timestamp", "ts", "duration",
-                                                             "history", "service"}:
+        if "." in key and key.rsplit(".", 1)[1].lower() in self._NATIVE_KEYS | {"time", "timestamp"}:
             return self._map.get(norm(key))
         return super().map_key(key)
 
     def parse(self, raw, fmt, pairs):
         f, src, unmapped = super().parse(raw, fmt, pairs)
+        # Native Zeek scalar names are only meaningful with native endpoint keys.
+        zeek = (src.get("src_ip", "").lower(), src.get("dest_ip", "").lower()) == ("id.orig_h", "id.resp_h")
+        if not zeek and self._NATIVE_KEYS.intersection(k.lower() for k in src.values()):
+            for field, key in tuple(src.items()):
+                if key.lower() in self._NATIVE_KEYS:
+                    del src[field], f[field]
+        if "zeek_query" in f:
+            query, key = f.pop("zeek_query"), src.pop("zeek_query")
+            if "dns_type" in f and "domain" not in f:
+                f["domain"], src["domain"] = query, key
         if "dns_type" in f and "protocol" not in f:
             f["protocol"], src["protocol"] = "dns", "text: DNS query"
         return f, src, unmapped
@@ -165,7 +179,7 @@ class Network(Family):
         if token(f.get("src_ip", "")) not in _IP:
             return False
         if token(f.get("dest_ip", "")) in _IP:
-            return any(k in f for k in ("dest_port", "action", "protocol"))
+            return any(k in f for k in ("dest_port", "action", "protocol", "service"))
         return (f.get("rule") == "address policy" and f.get("action") in ("allow", "deny")) or (
             f.get("threat_object_type") == "domain" and all(k in f for k in ("domain", "request_count", "risk_score")))
 

@@ -4,7 +4,8 @@ from pathlib import Path
 
 import pytest
 
-from voyager.families import get, read
+from voyager.analyzers.anomalies import encoded
+from voyager.families import Sampler, get, read, recognises
 from voyager.families.base import decoded_records
 from voyager.sources.shape import detect_format, fields
 
@@ -90,10 +91,61 @@ def test_known_extraction_gaps(case, family, field, expected, encoding):
     assert values.get(field) == expected
 
 
-@pytest.mark.xfail(strict=True, reason="Family read() only parses the original record; module wiring is pending")
-def test_public_family_reader_dispatches_shared_decoded_view():
-    _, values = read({"_raw": ENCODED["resolver-kv"]["base64"]}, "network")
-    assert values and values.get("domain") == "xn--bcher-kva.example.com"
+@pytest.mark.parametrize("encoding", ENCODINGS)
+@pytest.mark.parametrize("case", ("resolver-kv", "resolver-json", "flow-state", "flow-allow", "firewall-deny",
+                                  "proxy-connect"))
+def test_shared_dispatch_recognises_and_counts_one_record(case, encoding):
+    family = "http" if case == "proxy-connect" else "network"
+    raw = raw_record(case, encoding)
+    event = {"_raw": raw}
+    parser, values = read(event, family)
+    expected = read({"_raw": RECORDS[case]}, family)[1]
+    assert recognises(event, family) == family
+    assert parser.name == family and values == expected
+    assert event["_raw"] == raw
+    sampler = Sampler()
+    fmt = detect_format(raw)
+    sampler.add(raw, fmt, fields(raw, fmt))
+    metrics = sampler.to_dict()[family]
+    assert metrics["events"] == metrics["recognised"] == 1
+    assert set(metrics["fill"].values()) == {1}
+
+
+@pytest.mark.parametrize("keys", ("query=unrelated domain=real.example.com", "domain=real.example.com query=unrelated"))
+def test_generic_flow_fields_do_not_override_explicit_domain(keys):
+    raw = f"src=192.0.2.1 dst=192.0.2.2 proto=tcp {keys} duration=300 history=archived"
+    _, values = read({"_raw": raw}, "network")
+    assert values["domain"] == "real.example.com"
+    assert not {"duration_seconds", "conn_history"} & values.keys()
+
+
+def test_nested_metadata_cannot_invent_dns_recognition():
+    raw = '{"src":"192.0.2.1","dst":"192.0.2.2","metadata":{"qtype_name":"other","rcode_name":"bogus"}}'
+    assert read({"_raw": raw}, "network") == (None, None)
+
+
+def test_service_only_flow_is_recognised_without_inventing_transport():
+    raw = '{"source":{"ip":"192.0.2.1"},"destination":{"ip":"192.0.2.2"},"network":{"protocol":"tls"}}'
+    parser, values = read({"_raw": raw}, "network")
+    assert parser is get("network")
+    assert values["service"] == "tls" and "protocol" not in values
+
+
+def test_sampler_runs_one_decoder_walk_for_all_families(monkeypatch):
+    calls = []
+    original = encoded.views
+
+    def counted(raw, **kwargs):
+        calls.append(raw)
+        return original(raw, **kwargs)
+
+    monkeypatch.setattr(encoded, "views", counted)
+    raw = ENCODED["flow-state"]["base64"].replace("base64:", "BASE64:", 1)
+    fmt = detect_format(raw)
+    sampler = Sampler()
+    sampler.add(raw, fmt, fields(raw, fmt))
+    assert sampler.to_dict()["network"]["recognised"] == 1
+    assert calls == [raw]
 
 
 def test_malformed_and_oversized_wrappers_do_not_yield_records():
@@ -103,3 +155,8 @@ def test_malformed_and_oversized_wrappers_do_not_yield_records():
     for raw in (RECORDS["malformed-base64"], RECORDS["malformed-url"], oversized):
         assert list(decoded_records(raw)) == []
         assert read({"_raw": raw}, "network") == (None, None)
+        sampler = Sampler()
+        fmt = detect_format(raw)
+        sampler.add(raw, fmt, fields(raw, fmt))
+        metrics = sampler.to_dict()["network"]
+        assert (metrics["events"], metrics["recognised"]) == (1, 0)

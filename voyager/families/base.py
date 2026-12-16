@@ -195,23 +195,45 @@ _QUOTED_RECORD = re.compile(r"[A-Za-z0-9._~-]*(?:%[0-9A-Fa-f]{2}[A-Za-z0-9._~-]*
 
 def decoded_records(raw: str):
     """Alternate views of a whole record, never decoded fragments of its fields."""
-    start = raw.lstrip()[:1]
-    if "%" not in raw and start not in ("&", "b", "B", "d", "D"):
+    if "%" not in raw and raw.lstrip()[:1] not in ("&", "b", "B", "d", "D"):
         return
     from voyager.analyzers.anomalies import encoded
 
-    if len(raw) > encoded.MAX_TEXT:
-        return
+    if len(raw) <= encoded.MAX_TEXT:
+        yield from _decoded_records(raw)
+
+
+@lru_cache(maxsize=1)  # Share actual decoding with legacy family-specific direct readers.
+def _decoded_records(raw):
+    start = raw.lstrip()[:1]
+    from voyager.analyzers.anomalies import encoded
+
     # quote(..., safe='') leaves unreserved characters literal, but no raw delimiters.
     if "%" in raw and _QUOTED_RECORD.fullmatch(text := raw.strip()):
         if start != "%":
-            yield unquote(text)
-            return
+            return (unquote(text),)
     elif start == "%":
-        return
+        return ()
     views = encoded.views(raw, records_only=True)
     next(views)
-    yield from views
+    return tuple(views)
+
+
+def alternate_records(raw):
+    """Prepare distinct alternate views once for all families of this event."""
+    return tuple((view, *_payload(view)) for view in decoded_records(raw))
+
+
+def parse_record(fam, raw, fmt, pairs, alternates):
+    """Prefer the original reading. An alternate can replace it, never add a second hit."""
+    original = fam.parse(raw, fmt, pairs)
+    if fam.recognised(original[0]):
+        return original, True
+    for view, view_fmt, view_pairs in alternates:
+        parsed = fam.parse(view, view_fmt, view_pairs)
+        if fam.recognised(parsed[0]):
+            return parsed, True
+    return original, False
 
 
 def reading(src: dict, fam=None) -> str:
@@ -247,11 +269,14 @@ class Metrics:
         self.seconds = 0.0                   # V9: parse time of every TIME_EVERY-th event, scaled in to_dict
         self.timed = 0
 
-    def add(self, raw: str, fmt: str, pairs, tmpl):
+    def add(self, raw: str, fmt: str, pairs, tmpl, alternates=()):
         t = time.perf_counter() if not self.events % TIME_EVERY else None
         try:
-            f, src, unmapped = self.fam.parse(raw, fmt, pairs)
-            ok = self.fam.recognised(f)
+            if alternates:
+                (f, src, unmapped), ok = parse_record(self.fam, raw, fmt, pairs, alternates)
+            else:
+                f, src, unmapped = self.fam.parse(raw, fmt, pairs)
+                ok = self.fam.recognised(f)
         except Exception:                        # one family's error never loses the profile: the event is not read
             f, src, unmapped, ok = {}, {}, (), False
         self.events += 1

@@ -7,7 +7,7 @@ import re
 
 from voyager.common import spl_quote
 
-from voyager.families.base import Family, Metrics, lazy_template, norm  # noqa: F401
+from voyager.families.base import Family, Metrics, alternate_records, lazy_template, norm, parse_record  # noqa: F401
 from voyager.families.app import App
 from voyager.families.directory import Directory
 from voyager.families.http import Http
@@ -51,8 +51,9 @@ class Sampler:
 
     def add(self, raw: str, fmt: str, pairs, tmpl=None):
         tmpl = tmpl or lazy_template(raw, fmt)
+        alternates = alternate_records(raw)
         for m in self.metrics.values():
-            m.add(raw, fmt, pairs, tmpl)
+            m.add(raw, fmt, pairs, tmpl, alternates)
 
     def to_dict(self) -> dict:
         return {name: m.to_dict() for name, m in self.metrics.items()}
@@ -85,11 +86,12 @@ def read(event: dict, family: str | None = None):
         return None, None
     fmt = detect_format(raw)
     pairs = fields(raw, fmt)
+    alternates = alternate_records(raw)
     for f in FAMILIES if family is None else [get(family)]:
         if f is None:
             continue
-        got = f.parse(raw, fmt, pairs)[0]
-        if f.recognised(got):
+        (got, _, _), ok = parse_record(f, raw, fmt, pairs, alternates)
+        if ok:
             return f, got
     return None, None
 
