@@ -494,8 +494,10 @@ def _report_words():
     from voyager.analyzers.incident import kerberos, workspace
     from voyager.analyzers.anomalies import detect, rules
     words = set(_TEMPLATE_WORDS)
-    for mod in (incident, rules, detect, workspace, kerberos):
-        with open(mod.__file__, encoding="utf-8") as f:
+    paths = [mod.__file__ for mod in (incident, rules, detect, kerberos)]
+    paths += sorted(str(p) for p in Path(workspace.__file__).parent.glob("*.py"))     # every module of the package
+    for path in paths:
+        with open(path, encoding="utf-8") as f:
             tree = ast.parse(f.read())
         # a docstring is not text the report writes: its examples ("password of jdoe") would keep a value as prose
         docs = {id(n.body[0].value) for n in ast.walk(tree)

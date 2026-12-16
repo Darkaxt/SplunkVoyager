@@ -1384,7 +1384,7 @@ class RouteTest(unittest.TestCase):
         for r in routes:
             self.assertEqual(self.client().get(r).status_code, 409, r)
         # audit B1: a store that cannot be read right now binds nothing: try again, never serve the file unchecked
-        with mock.patch.object(workspace, "_connect_ro", side_effect=sqlite3.OperationalError("database is locked")):
+        with mock.patch.object(workspace.store, "_connect_ro", side_effect=sqlite3.OperationalError("database is locked")):
             for r in routes:
                 self.assertEqual(self.client().get(r).status_code, 503, r)
 

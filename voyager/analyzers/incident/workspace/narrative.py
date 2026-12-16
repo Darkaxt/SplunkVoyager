@@ -1,0 +1,263 @@
+"""The report's "What happened" paragraph."""
+
+
+def what_happened_narrative(res, model, snap, ep=None):
+    """Build a concise 2-4 sentence plain-language 'What happened' summary strictly from computed facts
+    (generic wording, zero source-specific phrasing).
+
+    Covers:
+      (a) what happened to the key entity (lockout then logon, Kerberos pre-auth burst, post-exposure targets);
+      (b) the most likely attack chain and whether it links to the key entity or is independent of it;
+      (c) which clear passwords were exposed and how, named for a person ('password of <account> (Kn)');
+      (d) what is not established (initial access, data taken out / unseen signals).
+    """
+    from voyager.analyzers import incident as inc
+    from voyager.analyzers.incident import creds as cr, episodes as ep_mod
+
+    if ep is None:
+        ep = inc.episodes_of(res, model)
+    assess = (snap or {}).get("assessment") or {}
+    chains = assess.get("chains") or {}
+    blast = assess.get("blast_radius") or []
+    creds_assess = assess.get("credentials") or []
+    ka = (snap or {}).get("kerberos_analysis") or {}
+    logons = (snap or {}).get("logons") or {}
+    profiles = logons.get("accounts") or []
+
+    anchor_obj = chains.get("anchor")
+    anchor = str((anchor_obj.get("label") if isinstance(anchor_obj, dict) else anchor_obj) or "").strip()
+    if not anchor:
+        keys = [str(k) for k in ((snap or {}).get("keys") or (model or {}).get("keys") or ()) if k]
+        anchor = keys[0] if keys else ""
+    anchor_low = anchor.lower()
+
+    def _iter_ep_ents(e):
+        ents = (e or {}).get("ents") or ()
+        if isinstance(ents, dict):
+            for k in ents:
+                if isinstance(k, tuple) and len(k) == 2:
+                    yield k[0], k[1]
+        elif isinstance(ents, list):
+            for x in ents:
+                if isinstance(x, dict):
+                    yield x.get("typ") or "", str(x.get("value") or "").lower()
+                elif isinstance(x, (list, tuple)) and len(x) >= 2:
+                    yield x[0], str(x[1]).lower()
+
+    def _matches_anchor(val):
+        s = str(val or "").strip().lower()
+        if not s or not anchor_low:
+            return False
+        if s == anchor_low:
+            return True
+        return s.rsplit("\\", 1)[-1].split("@", 1)[0] == anchor_low.rsplit("\\", 1)[-1].split("@", 1)[0]
+
+    sentences = []
+
+    # (a) What happened to the key entity / anchor
+    if anchor:
+        facts_a = []
+        prof = next((p for p in profiles if _matches_anchor(p.get("account"))), None)
+        if prof:
+            if prof.get("after_lock"):
+                facts_a.append("account lockout followed by a successful logon")
+            elif prof.get("after_failures"):
+                facts_a.append(f"a successful logon after {int(prof.get('bad') or 0):,} failed attempts")
+            elif prof.get("locked"):
+                facts_a.append(f"{int(prof['locked']):,} account lockout event(s)")
+        # Kerberos findings touching the key entity
+        kerb_titles = []
+        for kf in (ka.get("findings") or []):
+            if any(_matches_anchor(a) for a in (kf.get("accounts") or ())):
+                ttl = str(kf.get("title") or "").strip()
+                if ttl and ttl.lower() not in {t.lower() for t in kerb_titles}:
+                    kerb_titles.append(ttl[0].lower() + ttl[1:] if ttl else ttl)
+        if kerb_titles:
+            facts_a.append("Kerberos " + " and ".join(kerb_titles[:2]))
+        # Post-exposure new targets for the key entity
+        post_note = ""
+        for b in blast:
+            if _matches_anchor(b.get("asset")) and b.get("post_use"):
+                post_note = str(b["post_use"]).strip()
+                break
+        if not post_note:
+            for c in creds_assess:
+                if _matches_anchor(c.get("account")) and c.get("post_use"):
+                    post_note = str(c["post_use"]).strip()
+                    break
+        if post_note:
+            facts_a.append(post_note[0].lower() + post_note[1:])
+        if facts_a:
+            if len(facts_a) == 1:
+                body_a = facts_a[0]
+            elif len(facts_a) == 2:
+                body_a = f"{facts_a[0]} and {facts_a[1]}"
+            else:
+                body_a = ", ".join(facts_a[:-1]) + ", and " + facts_a[-1]
+            sentences.append(f"Key entity {anchor} showed {body_a}.")
+
+    # (b) The most closely linked activity, called an attack chain only when one is established (a compromise lead or
+    # a high-severity detection in it), and whether the key entity takes part in it, links to it or is independent
+    groups = [g for g in ((ep or {}).get("groups") or ()) if g]
+    scen_has_entry = False
+    anchor_unlinked = False
+    chain_word = "the chain"
+    if groups:
+        scen = groups[0]
+        scen_titles = []
+        scen_hosts = set()
+        scen_rules = set()
+        for e in scen:
+            for st in ep_mod.steps_of(e):
+                ttl = str((st.get("f") or {}).get("title") or "").strip()
+                rl = str((st.get("f") or {}).get("rule") or "").strip()
+                if rl:
+                    scen_rules.add(rl)
+                if ttl and ttl not in scen_titles:
+                    scen_titles.append(ttl)
+                for h in (st.get("hosts") or ()):
+                    scen_hosts.add(str(h).lower())
+            for (typ, low) in _iter_ep_ents(e):
+                if typ in ("host", "domain"):
+                    scen_hosts.add(low)
+        scen_has_entry = bool(inc.entry_assessment(ep)["verified"])
+        refs = [e["n"] for e in scen]
+        numbers = [int(ref[1:]) for ref in refs]
+        consecutive = all(b == a + 1 for a, b in zip(numbers, numbers[1:]))
+        span_refs = f"{refs[0]}–{refs[-1]}" if len(refs) > 1 and consecutive else ", ".join(refs)
+        chain_desc = " -> ".join(scen_titles) if scen_titles else inc.mask(scen[0].get("what") or "linked activity")
+        beh = (res or {}).get("behaviour") or {}
+        # established only by evidence of THIS activity: a compromise lead whose supporting episodes are in it, or an
+        # entry verified here by an observed effect; a lead resting elsewhere or severity alone does not promote it
+        lead_b = beh.get("lead") or {}
+        established = scen_has_entry or (
+            beh.get("verdict") == "lead" and lead_b.get("kind") == "compromise"
+            and bool({str(x) for x in (lead_b.get("supporting_eps") or ())} & {str(e.get("n")) for e in scen}))
+        takes_part = any(_matches_anchor(k_e) for e in scen for (_, k_e) in _iter_ep_ents(e)) or any(
+            _matches_anchor(v) for e in scen if e.get("kind") == "change"
+            for v in ep_mod._split_vals((((e.get("obj") or {}).get("f") or {}).get("value"))))
+        link_clause = ""
+        if anchor:
+            linked_paths = [
+                p for p in (chains.get("paths") or [])
+                if str(p.get("target") or "").lower() in scen_hosts and p.get("likelihood") in ("high", "moderate")
+            ]
+            indep_paths = [
+                p for p in (chains.get("paths") or [])
+                if str(p.get("target") or "").lower() in scen_hosts and p.get("likelihood") in ("independent", "unlinked")
+            ]
+            if linked_paths:
+                best_p = max(linked_paths, key=lambda p: int(p.get("pct") or 0))
+                link_clause = f", linked forward in time from {anchor} ({best_p.get('likelihood_label') or 'linked'})"
+            elif takes_part:
+                link_clause = f", in which {anchor} itself takes part"
+            elif indep_paths:
+                anchor_unlinked = True
+                link_clause = f", which appears independent of {anchor} (no time-consistent link from {anchor} to those targets)"
+            else:
+                anchor_unlinked = True
+                link_clause = f"; no link to {anchor} is established"
+        lead_w = "The most likely attack chain is" if established else "The most closely linked activity is"
+        chain_word = "the chain" if established else "this activity"
+        sentences.append(f"{lead_w} {chain_desc} ({span_refs}){link_clause}.")
+
+        # If a high-severity Kerberos finding precedes the chain's opening episode and is not in it, call it out
+        scen_t0 = scen[0].get("t")
+        if scen_t0 is not None:
+            earlier_kerb = [
+                kf for kf in (ka.get("findings") or [])
+                if str(kf.get("severity") or "").lower() == "high"
+                and kf.get("t0") is not None and float(kf["t0"]) < float(scen_t0)
+                and str(kf.get("rule") or "") not in scen_rules
+            ]
+            if earlier_kerb:
+                ek = min(earlier_kerb, key=lambda x: float(x["t0"]))
+                ek_ttl = str(ek.get("title") or ek.get("rule") or "Kerberos activity").strip()
+                ek_ttl_l = ek_ttl[0].lower() + ek_ttl[1:] if ek_ttl else ek_ttl
+                sentences.append(
+                    f"An earlier high-severity Kerberos finding ({ek_ttl_l}, at {inc.when(ek['t0'])}) "
+                    f"precedes {chain_word} and is not linked to it."
+                )
+
+    # (c) Clear passwords exposed and how, named for a person ("password of <account> (Kn)")
+    raw_creds = (model or {}).get("creds") or []
+    clear_pws = []
+    for r in raw_creds:
+        verd = str(r.get("verdict") or "")
+        ctype = cr.cred_type(r.get("value") or "", r.get("fields") or (), verd)
+        if verd in (cr.CLEAR, cr.PRIVATE_KEY) and ctype in ("Password", "Private Key"):
+            clear_pws.append((r, ctype))
+    if clear_pws:
+        chan_label = {
+            "ran": "on process command lines",
+            "body": "in request bodies or headers",
+            "url": "in request URLs",
+            "log": "in log records",
+        }
+        by_chan = {}
+        for r, ctype in clear_pws:
+            ch_raw = r.get("channels")
+            if isinstance(ch_raw, dict):
+                ch = next(iter(ch_raw), "log")
+            elif isinstance(ch_raw, (list, tuple, set)):
+                ch = next(iter(ch_raw), "log")
+            elif isinstance(ch_raw, str) and ch_raw:
+                ch = ch_raw
+            else:
+                ch = "log"
+            if ch not in chan_label:
+                ch = "log"
+            acc = str(r.get("account") or "").strip()
+            has_acc = bool(acc and acc.lower() != "not named")
+            kind_w = "private key" if ctype == "Private Key" else "password"
+            lbl = f"{kind_w} of {acc} ({r['n']})" if has_acc else f"unnamed {kind_w} ({r['n']})"
+            by_chan.setdefault(ch, []).append((r["n"], lbl))
+        chan_parts = []
+        for ch in ("ran", "body", "url", "log"):
+            items = by_chan.get(ch)
+            if not items:
+                continue
+            if len(items) <= 4:
+                names_s = ", ".join(lbl for _, lbl in items)
+            else:
+                refs = sorted((n for n, _ in items), key=inc._natural)
+                names_s = f"{len(items)} passwords ({refs[0]}–{refs[-1]})"
+            chan_parts.append(f"{chan_label[ch]} ({names_s})")
+        if chan_parts:
+            sentences.append("Clear passwords were exposed " + "; ".join(chan_parts) + ".")
+
+    post_reset = list(chains.get("post_reset_alerts") or ())
+    if not post_reset:
+        post_reset = [
+            str(p.get("target") or "") for p in (chains.get("paths") or ())
+            if p.get("status") == "used_after_reset" and p.get("target")
+        ]
+    if post_reset:
+        sentences.append(
+            f"Persistence warning ({', '.join(dict.fromkeys(post_reset))}): "
+            "the account was used after its password was reset."
+        )
+
+    # (d) What is not established
+    gaps = []
+    if not scen_has_entry:
+        gaps.append("initial access")
+    elif anchor and anchor_unlinked:
+        gaps.append(f"how {anchor} was initially accessed")
+    steps = (model or {}).get("steps") or []
+    ids_steps = [x for x in steps if (x.get("f") or {}).get("rule") == "ids.alert"]
+    found = [x for x in steps if x not in ids_steps]
+    if not any(x.get("phase") == "exfil" for x in found):
+        gaps.append("whether any data was taken out")
+    if not any(inc.is_command_step(x) for x in found):
+        gaps.append("whether any commands ran")
+    if gaps:
+        if len(gaps) == 1:
+            g_txt = gaps[0]
+        elif len(gaps) == 2:
+            g_txt = f"{gaps[0]} and {gaps[1]}"
+        else:
+            g_txt = ", ".join(gaps[:-1]) + ", and " + gaps[-1]
+        sentences.append(f"Not established from the pulled logs: {g_txt}.")
+
+    return " ".join(sentences)
