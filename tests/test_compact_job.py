@@ -129,19 +129,65 @@ class CompactJobTests(unittest.TestCase):
             self.assertEqual(con.execute("SELECT count(*) FROM legacy_import").fetchone()[0], 1)
         self.assertEqual(jobrun.read(jd / "outcome.json")["status"], "stopped")
 
-    def test_interrupted_job_is_visible_and_next_job_recovers_its_undo(self):
-        def make_job():
-            jid = wb._new_job(self.inv, "compact", "Automatic storage compaction", [],
-                              meta={"by": "automatic", "compact": True})
-            return self.inv / "jobs" / jid
-
-        jd = make_job()
+    def _interrupt_compact(self):
+        argv = [wb.PY, "-m", "voyager.storage_compact", "compact", str(self.inv), "--automatic"]
+        jid = wb._new_job(self.inv, "compact", "Automatic storage compaction",
+                          [{"name": "Compact storage", "argv": argv}], meta={"by": "automatic", "compact": True})
+        jd = self.inv / "jobs" / jid
         jobrun.modify(jd / "job.json", lambda j: j.update(status="running", pid=123))
-        before = _kind_ex_rows(self.inv)
         with mock.patch.dict(os.environ, VOYAGER_STAGE_FILE=str(jd / "stage.json")), \
                 mock.patch.object(sc, "_report_parity_digest", side_effect=[("stable", []), KeyboardInterrupt]):
             with self.assertRaises(KeyboardInterrupt):
-                sc.main(["compact", str(self.inv), "--automatic"])
+                sc.main(argv[3:])
+        self.assertEqual(_kind_ex_rows(self.inv), 8)
+        return jd
+
+    def _run_compact_step(self, jd):
+        argv = jobrun.read(jd / "job.json")["steps"][0]["argv"]
+        with mock.patch.dict(os.environ, VOYAGER_STAGE_FILE=str(jd / "stage.json")), \
+                mock.patch.object(sc, "_report_parity_digest", side_effect=AssertionError("recovery repruned")):
+            self.assertEqual(sc.main(argv[3:]), 0)
+        status = jobrun.read(jd / "outcome.json")["status"]
+        jobrun.modify(jd / "job.json", lambda j: j.update(status=status, pid=None, rc=0))
+
+    def test_idle_recovers_after_resume_is_stopped_while_queued(self):
+        owner = self._interrupt_compact()
+        slug = self.inv.name
+        with mock.patch.object(wb, "INV_ROOT", self.inv.parent), mock.patch.object(wb, "inv_dir", return_value=self.inv), \
+                mock.patch.object(jobrun, "job_process", return_value=False), mock.patch.object(wb, "_spawn") as spawn:
+            resumed = wb.start_job(slug, owner.name)
+            self.assertNotEqual(resumed, owner.name)
+            spawn.assert_called_once_with(self.inv / "jobs" / resumed)
+            self.assertEqual(wb.job_status(self.inv, resumed)["status"], "queued")
+            wb.stop_job(slug, resumed)
+            self._run_compact_step(self.inv / "jobs" / resumed)
+            self.assertEqual(wb.job_status(self.inv, resumed)["status"], "stopped")
+            self.assertEqual(_kind_ex_rows(self.inv), 8)
+            spawn.side_effect = self._run_compact_step
+            results = wb.compact_idle_tick(recovery_only=True)
+        self.assertEqual(_kind_ex_rows(self.inv), 40, results)
+        self.assertTrue(results[0]["recovered"])
+        self.assertTrue(wb.job_status(self.inv, owner.name)["recovered"])
+
+    def test_stopped_owner_cannot_be_deleted_while_undo_is_pending(self):
+        owner = self._interrupt_compact()
+        for status in ("stopped", "failed"):
+            with self.subTest(status=status), mock.patch.object(wb, "inv_dir", return_value=self.inv):
+                jobrun.modify(owner / "job.json", lambda j: j.update(status=status, pid=None))
+                jobrun.write(owner / "outcome.json", {"status": status})
+                self.assertEqual(sc.interrupted_undo(self.inv), owner)
+                with self.assertRaisesRegex(RuntimeError, "undo|recover"):
+                    wb.delete_job(self.inv.name, owner.name)
+        (self.inv / "entities" / sc.UNDO_REASON).write_text("restore conflict\n", encoding="utf-8")
+        self.assertIsNone(sc.interrupted_undo(self.inv))
+        with mock.patch.object(wb, "inv_dir", return_value=self.inv):
+            with self.assertRaisesRegex(RuntimeError, "undo|recover"):
+                wb.delete_job(self.inv.name, owner.name)
+        self.assertTrue((owner / "job.json").is_file())
+
+    def test_interrupted_job_is_visible_and_next_job_recovers_its_undo(self):
+        before = _kind_ex_rows(self.inv)
+        jd = self._interrupt_compact()
         with mock.patch.object(jobrun, "job_process", return_value=False):
             self.assertEqual(wb.job_status(self.inv, jd.name, tail=0)["status"], "interrupted")
             self.assertEqual(_kind_ex_rows(self.inv), 8)

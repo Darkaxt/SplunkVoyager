@@ -2262,20 +2262,26 @@ def unproven_job_undo(ed: Path) -> bool:
     return (ed / UNDO_NAME).is_file() and (ed / UNDO_JOB).exists() and not (ed / UNDO_REASON).exists()
 
 
-def interrupted_undo(inv: Path, current: Path | None = None):
-    """Only a job-owned in-flight undo (not an owner-held copy) is eligible."""
+def pending_undo_owner(inv: Path) -> Path | None:
+    """The job record bound to an existing undo, regardless of liveness, outcome, or conflict."""
     ed = inv / "entities"
-    if not unproven_job_undo(ed):
+    if not (ed / UNDO_NAME).is_file():
         return None
     owner = jobrun.optional(ed / UNDO_JOB).get("job")
-    if not owner or Path(owner).name != owner:
+    if not isinstance(owner, str) or not owner.startswith("compact-") or Path(owner).name != owner:
         return None
-    jd = inv / "jobs" / owner
+    return inv / "jobs" / owner
+
+
+def interrupted_undo(inv: Path, current: Path | None = None):
+    """Only a job-owned in-flight undo (not an owner-held copy) is eligible."""
+    if not unproven_job_undo(inv / "entities"):
+        return None
+    jd = pending_undo_owner(inv)
+    if jd is None:
+        return None
     job = jobrun.optional(jd / "job.json")
-    if job.get("kind") != "compact":
-        return None
-    if jd == current or (job.get("status") in ("running", "waiting", "failed")
-                         and not jobrun.active(job, owner) and not (jd / "outcome.json").exists()):
+    if job.get("kind") == "compact" and (jd == current or not jobrun.active(job, jd.name)):
         return jd
     return None
 

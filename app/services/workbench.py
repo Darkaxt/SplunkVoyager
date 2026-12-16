@@ -1137,7 +1137,7 @@ def _spawn(jd):
 
 
 def start_job(slug, jid):
-    from voyager import jobrun
+    from voyager import jobrun, storage_compact
     d = inv_dir(slug)
     jd = d / "jobs" / jid
     with jobrun.locked(d / ".job-admission"):
@@ -1148,6 +1148,12 @@ def start_job(slug, jid):
             reason = _busy_reason(d)
             if reason:
                 raise RuntimeError(f"Compact is unavailable while {reason}.")
+            if storage_compact.pending_undo_owner(d) == jd:
+                if storage_compact.interrupted_undo(d) != jd:
+                    raise RuntimeError("Resolve this compaction job's kept undo before resuming.")
+                # Stop on the new attempt must not overwrite the original undo owner's history.
+                automatic = (st.get("meta") or {}).get("by") == "automatic"
+                return _spawn_compact(d, automatic=automatic, recovery_only=True).name
             for name in ("yield.json", "outcome.json"):
                 (jd / name).unlink(missing_ok=True)
         return _queue_job(d, jd, jid)
@@ -1260,9 +1266,14 @@ def delete_job(slug, jid):
     if st["kind"] == "reanalysis":
         raise RuntimeError("a re-analysis belongs to its network run: delete that run instead")
     if st["kind"] == "compact":
-        from voyager import storage_compact
-        if storage_compact.interrupted_undo(d) == d / "jobs" / jid:
-            raise RuntimeError("Recover the interrupted compaction before deleting this job.")
+        from voyager import jobrun, storage_compact
+        with jobrun.locked(d / ".job-admission"):
+            if storage_compact.pending_undo_owner(d) == d / "jobs" / jid:
+                raise RuntimeError("Resolve this compaction job's undo before deleting it.")
+            if job_status(d, jid, tail=0)["status"] in ("running", "waiting", "queued"):
+                raise RuntimeError("stop the job first")
+            shutil.rmtree(d / "jobs" / jid, ignore_errors=True)
+        return
     if st["status"] in ("running", "waiting", "queued"):
         raise RuntimeError("stop the job first")
     followups = []
