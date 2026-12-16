@@ -240,6 +240,30 @@ class MaskerTest(unittest.TestCase):
         out = m.values("10. 10 alerts (s) X-Amz-Signature on web1", hosts={"s", "10", "X", "db-01"})
         self.assertEqual(out, "10. 10 alerts (s) X-Amz-Signature on {SEED_1}")
 
+    def test_withhold_checks_markdown_and_uninspected_encoded_material(self):
+        from base64 import b64encode
+
+        from voyager.sources.anonymise import ValueSet
+
+        def wrap(text):
+            return "base64:" + b64encode(text.encode()).decode()
+
+        known = "cluster-alpha-01"
+        wrapped, deep = wrap(known), known
+        for _ in range(4):
+            deep = wrap(deep)
+        many = " ".join([wrap(f"unrelated-{n:02d}") for n in range(12)] + [wrapped])
+        vals = ValueSet()
+        try:
+            vals.add(known)
+            for raw in (f"`{wrapped}`", f"```{wrapped}```", deep, many):
+                with self.subTest(raw=raw):
+                    self.assertEqual(digest.withhold([raw], vals, {known})[0], "(withheld)")
+            benign = f"`{wrap('unrelated-00')}`"
+            self.assertEqual(digest.withhold([benign], vals, {known}), [benign])
+        finally:
+            vals.close()
+
     def test_url_encoded_values_caught_by_withhold_leak_check(self):
         """Release 18.30 (Finding A): percent-encoded entity values (%22value%22 / %0a) cannot bypass withhold()."""
         from voyager.sources.anonymise import ValueSet

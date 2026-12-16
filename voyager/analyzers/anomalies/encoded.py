@@ -11,10 +11,32 @@ _DEPTH = 3
 _MAX_VIEWS = 12
 _PCT = re.compile(r"%[0-9a-f]{2}", re.I)
 _HTML = re.compile(r"&(?:#[xX][0-9a-fA-F]{1,6}|#\d{1,7}|[a-zA-Z][a-zA-Z0-9]{1,31});")
-_BLOB = r"([A-Za-z0-9+/_-]{8,}={0,2})(?=$|[\s\"'<>;&,)])"
+_BLOB = r"([A-Za-z0-9+/_-]{8,}={0,2})(?=$|[\s\"'`<>;&,)])"
 _BASE64 = re.compile(r"(?i)\b(?:base64\s*[:=]\s*|data:text/[\w.+-]+;base64,)" + _BLOB)
 _PS_BLOB = re.compile(r"(?i)\bfrombase64string\s*\(\s*[\"']" + _BLOB + r"|(?<!\S)-(?:e|ec|en|enc|encodedcommand)\s+[\"']?" + _BLOB)
 _PS_ASSIGN = re.compile(r"\$\w+\s*=\s*[\"']" + _BLOB)
+_PS_HINT = re.compile(r"(?i)frombase64string|\b(?:powershell|pwsh)(?:\.exe)?\b.*?\s-(?:e|ec|en|enc|encodedcommand)\s")
+_QUERY_SEP = re.compile(r"&(?!" + _HTML.pattern[1:] + r")")
+_QUERY_KEY = re.compile(r"([?&])((?:[^?&=\s]|" + _HTML.pattern + r")+)(?==)")
+
+
+class DecodeLimit(ValueError):
+    """Some recognized encoded content could not be inspected within the budget."""
+
+
+def query_parts(query):
+    return _QUERY_SEP.split(query) if query else ()
+
+
+def _might_decode(text, records_only):
+    if records_only:
+        start = text.lstrip()
+        return start.startswith(("%", "&")) or (start[:1] in ("B", "b", "D", "d")
+                                                  and start[:12].lower().startswith(("base64", "data:text/")))
+    if "%" in text and _PCT.search(text) or "&" in text and _HTML.search(text):
+        return True
+    low = text.lower()
+    return "base64" in low or (("powershell" in low or "pwsh" in low) and bool(_PS_HINT.search(text)))
 
 
 def base64_bytes(blob, limit=MAX_TEXT):
@@ -58,6 +80,24 @@ def _syntax(text):
         yield _HTML.sub(lambda m: html.unescape(m.group()), text)
 
 
+def query_key(key):
+    """Normalize URL/entity syntax of a parameter name, not the surrounding separators."""
+    if len(key) > MAX_TEXT:
+        return key
+    for _ in range(_DEPTH):
+        decoded = next((s for s in _syntax(key) if s != key), key)
+        if decoded == key:
+            break
+        key = decoded
+    return key
+
+
+def normalize_query_keys(text):
+    if len(text) > MAX_TEXT or "?" not in text or not ("%" in text or "&" in text):
+        return text
+    return _QUERY_KEY.sub(lambda m: m[1] + query_key(m[2]), text)
+
+
 def _blobs(text):
     low = text.lower()
     if "base64" in low:
@@ -69,15 +109,20 @@ def _blobs(text):
                 yield m, m.group(1) or m.group(2), "utf-8" if m.group(1) else "utf-16le"
 
 
-def _candidates(text, records_only):
+def _candidates(text, records_only, strict):
     if not records_only or text.lstrip().startswith(("%", "&")):
         yield from _syntax(text)
     for attempts, (m, blob, enc) in enumerate(_blobs(text)):
         if attempts >= _MAX_VIEWS:
+            if strict:
+                raise DecodeLimit
             break
         if records_only and (m.re is not _BASE64 or text[:m.start()].strip() or text[m.end():].strip()):
             continue
-        yield _text_bytes(base64_bytes(blob), enc)
+        decoded = _text_bytes(base64_bytes(blob), enc)
+        if strict and not decoded:
+            raise DecodeLimit
+        yield decoded
     if not records_only and "frombase64string" in text.lower():
         # Reuse the PowerShell reader for literal assignments and its supported nested stream
         # encodings. Never interpret binary summaries as another kind of telemetry.
@@ -85,35 +130,48 @@ def _candidates(text, records_only):
             from voyager.analyzers.anomalies import powershell
         except (ImportError, OSError):
             return
-        for item in powershell.decode_payloads(text, view_limit=_MAX_VIEWS):
+        items = powershell.decode_payloads(text, view_limit=_MAX_VIEWS)
+        if strict and (len(items) == _MAX_VIEWS or not items):
+            raise DecodeLimit
+        for item in items:
             if item["encoding"] not in ("pe_b64", "shellcode_b64", "shellcode_bytes"):
                 yield item["decoded"]
+            elif strict:
+                raise DecodeLimit
 
 
-def views(raw, *, records_only=False):
+def views(raw, *, records_only=False, strict=False):
     """Plain, then distinct decoded views, at most three layers and twelve total views.
 
-    Embedded text is useful to match content patterns but not to invent structured
-    event metadata. Record consumers only consider whole-record Base64 wrappers
-    and never treat a PowerShell command's arguments as a separate log record.
+    Structured readers only unwrap potential whole records. Publication uses strict
+    mode to distinguish exhausted inspection from an inspected clean line.
     """
     yield raw
     if len(raw) > MAX_TEXT:
+        if strict and oversized_encoded(raw):
+            raise DecodeLimit
         return
-    if "%" not in raw and "&" not in raw and "base64" not in raw.lower() and "-" not in raw:
+    if not _might_decode(raw, records_only):
         return
     queue = [(raw, 0)]
     seen = {raw}
     for text, depth in queue:
         if depth == _DEPTH:
+            if strict:
+                raise DecodeLimit
             continue
-        for candidate in _candidates(text, records_only):
-            if candidate and len(candidate) <= MAX_TEXT and candidate not in seen:
+        for candidate in _candidates(text, records_only, strict):
+            if candidate and candidate not in seen:
+                if len(candidate) > MAX_TEXT or len(seen) == _MAX_VIEWS:
+                    if strict:
+                        raise DecodeLimit
+                    if len(seen) == _MAX_VIEWS:
+                        return
+                    continue
                 seen.add(candidate)
                 yield candidate
-                if len(seen) == _MAX_VIEWS:
-                    return
-                queue.append((candidate, depth + 1))
+                if _might_decode(candidate, records_only):
+                    queue.append((candidate, depth + 1))
 
 
 def oversized_encoded(text):

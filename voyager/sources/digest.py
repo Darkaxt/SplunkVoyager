@@ -122,8 +122,12 @@ def withhold(lines: list, values, names: set, own=()) -> list:
         for t in own:
             checked = checked.replace(t, " ")
         words_arg = words if part == "incident report" else frozenset()
-        if encoded.oversized_encoded(checked) or any(
-                text.strip() and _found(text, values, nms, words_arg) for text in encoded.views(checked)):
+        try:
+            unsafe = any(text.strip() and _found(text, values, nms, words_arg)
+                         for text in encoded.views(checked.strip("` \t"), strict=True))
+        except encoded.DecodeLimit:
+            unsafe = True
+        if unsafe:
             where[part] += 1
             line = "(withheld)"
         out.append(line)
@@ -131,7 +135,7 @@ def withhold(lines: list, values, names: set, own=()) -> list:
         n = sum(where.values())
         out += ["", f"{n} line{'s' if n != 1 else ''} withheld ("
                 + ", ".join(f"{k} {v}" if v > 1 else k for k, v in sorted(where.items()))
-                + "): the leak check found a value or a name in them."]
+                + "): the leak check found a value or name, or could not inspect all encoded text."]
     return out
 
 

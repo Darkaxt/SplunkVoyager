@@ -113,6 +113,9 @@ _REQUEST = re.compile(r"\b(?:GET|POST|PUT|DELETE|HEAD|OPTIONS|PATCH|PROPFIND|CON
 def mask(text):
     """I4: credentials in clear and private key material masked; the key or name and its separator stay."""
     from voyager import pivot_graph
+    from voyager.analyzers.anomalies import encoded
+
+    text = encoded.normalize_query_keys(text)
     text = pivot_graph.RE_USEROPT.sub(lambda m: m.group(1) + "****", text)
     text = pivot_graph.redact(text)
     text = _KEY.sub(lambda m: f"{m.group(1)} [key material removed] {m.group(3)}".rstrip(), text)
@@ -151,14 +154,18 @@ def isolate(raw, rule):
     if target:
         path, _, query = target.partition("?")
         dpath = rules.display_text(path)
-        for part in query.split("&") if query else ():
+        for part in encoded.query_parts(query):
             k, eq, v = part.partition("=")
+            key = encoded.query_key(k)
             value = v if eq else k
             hit = matched(value)
-            if hit is not None or matched(part) is not None:
-                return mask(hit if hit is not None else rules.display_text(value)), (
-                    f"in parameter {mask(rules.display_text(k))} of {mask(dpath)}" if eq
-                    else f"in the query of {mask(dpath)}")
+            if hit is None and (not eq or (matched(key + eq + v) is None and matched(part) is None)):
+                continue
+            payload = hit if hit is not None else rules.display_text(value)
+            if eq:
+                # Credential masks need the field name. Strip it only after masking the pair.
+                return mask(key + eq + payload).partition(eq)[2], f"in parameter {mask(key)} of {mask(dpath)}"
+            return mask(payload), f"in the query of {mask(dpath)}"
         hit = matched(path)
         if hit is not None:
             return mask(hit), "in the path"
@@ -283,7 +290,7 @@ def build(res, seeds):
     entities' behaviour ("context"), phases, indicators and credentials. episodes.build turns them into the one
     episode model (spec R5): its numbers, links and scenario."""
     from voyager import pivot_graph
-    from voyager.analyzers.anomalies import rules
+    from voyager.analyzers.anomalies import encoded, rules
     from voyager.analyzers.incident import creds as cr, episodes
     hits = res["hits"]
     steps, context = [], []
@@ -313,7 +320,8 @@ def build(res, seeds):
             if x is not None:
                 r["t0"] = x if r["t0"] is None or x < r["t0"] else r["t0"]
                 r["t1"] = x if r["t1"] is None or x > r["t1"] else r["t1"]
-        r["events"] += events
+        if hit is None or hit not in r["hits"]:
+            r["events"] += events
         if hit is not None:
             r["hits"].add(hit)
         if run:
@@ -354,14 +362,17 @@ def build(res, seeds):
                     ents.setdefault(("url", f"{a['http_host']}{a['http_url']}"), []).append(h["t"])
             else:
                 p = isolate(raw, f["rule"])
-            creds = cr.collect(original)
+            candidates = {encoded.normalize_query_keys(original): None}
             if f["rule"] in ("leak.secret", "leak.token", "leak.key", "leak.kerb_hash"):
-                matching = rules.matching_text(raw, f["rule"])
-                if matching != original:
-                    known = {(c["value"], c["account"], c["field"]) for c in creds}
-                    creds.extend(c for c in cr.collect(matching)
-                                 if (c["value"], c["account"], c["field"]) not in known)
-            for c in creds:
+                views = encoded.views(raw)
+                next(views)  # original already has the normal one-level display normalization
+                candidates.update((encoded.normalize_query_keys(encoded.redact_blobs(view)), None) for view in views)
+            known = set()
+            for c in (c for view in candidates for c in cr.collect(view)):
+                key = c["value"], (c.get("account") or "").lower(), c["field"]
+                if key in known:
+                    continue
+                known.add(key)
                 saw_cred = True
                 r = register(c, f, _channel(p[1]) if f["rule"] != "ids.alert" else "log", h["host"], h["t"], hit=i)
                 if r is not None and id(r) not in mine_ids:

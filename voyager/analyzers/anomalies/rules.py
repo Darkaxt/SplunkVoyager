@@ -164,6 +164,11 @@ def match(raw):
 
 
 _EVE = re.compile(r'"event_type"\s*:\s*"alert"')
+# A record may carry a syslog/time/logger envelope, but not a request path or field assignment.
+_LOG_PREFIX = re.compile(r"\s*(?:<\d{1,3}>(?:\d+\s+)?)?"
+                         r"(?:(?:\d{4}-\d\d-\d\d[T ]|[A-Z][a-z]{2}\s+\d{1,2}\s+|\d\d/\d\d/\d{4}-)"
+                         r"\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:?\d\d)?\s+)?"
+                         r"(?:[\w.-]+(?:\[\d+\])?:?\s+)*")
 _FAST = re.compile(r"\[\*\*\]\s*\[(\d+):(\d+):(\d+)\]\s*(.*?)\s*\[\*\*\](?:\s*\[Classification:\s*([^\]]*)\])?"
                    r"(?:\s*\[Priority:\s*(\d+)\])?.*?\{(\w+)\}\s*(\d{1,3}(?:\.\d{1,3}){3})(?::\d+)?\s*->\s*"
                    r"(\d{1,3}(?:\.\d{1,3}){3})")
@@ -190,8 +195,10 @@ def ids_alert(raw):
 def _ids_alert(raw):
     if '"event_type"' in raw and _EVE.search(raw):
         i = raw.find("{")
+        if i < 0 or (i and not _LOG_PREFIX.fullmatch(raw, 0, i)):
+            return None
         try:
-            o = json.loads(raw[i:], strict=False) if i >= 0 else None
+            o = json.loads(raw[i:], strict=False)
         except ValueError:
             o = None
         if isinstance(o, dict) and o.get("event_type") == "alert":
@@ -224,7 +231,7 @@ def _ids_alert(raw):
             return out
     if "[**]" in raw:
         m = _FAST.search(raw)
-        if m:
+        if m and (m.start() == 0 or _LOG_PREFIX.fullmatch(raw, 0, m.start())):
             return {"signature": m.group(4), "sid": m.group(2), "category": m.group(5) or "", "sev": _sev(m.group(6)),
                     "src": m.group(8), "dst": m.group(9)}
     return None
