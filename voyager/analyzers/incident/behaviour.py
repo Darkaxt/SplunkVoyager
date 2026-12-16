@@ -2156,6 +2156,9 @@ def build_behaviour_and_hypotheses(
     comp_missing: list[str] = []
     benign_contradictions: list[str] = []
     benign_missing: list[str] = []
+    # (h) each contradiction's own observations (same order as the texts; [] when it keeps none)
+    comp_contra_obs: list[list[str]] = []
+    benign_contra_obs: list[list[str]] = []
 
     if unlocked_post_lockout and lead_chain is None:
         u0 = unlocked_post_lockout[0]
@@ -2167,6 +2170,7 @@ def build_behaviour_and_hypotheses(
         comp_contradictions.append(
             f"account {u0['account']} was unlocked{host_part}"
         )
+        comp_contra_obs.append([str(x) for x in (u0.get("react_obs_id"), u0.get("logon_obs_id")) if x])
     elif unlocked_post_lockout:
         u0 = unlocked_post_lockout[0]
         benign_notes.append(f"account {u0['account']} had a legitimate unlock before an earlier logon")
@@ -2189,6 +2193,14 @@ def build_behaviour_and_hypotheses(
     # citing ALL effect episodes of lead_chain with zero [:4] cap (B3)!
     if lead_chain is not None:
         ep_cite = f" ({', '.join(comp_eps)})" if comp_eps else ""
+        obs_of_kind: dict[str, list[str]] = {}
+        for m in lead_chain["members"]:
+            for k in m["kinds"]:
+                obs_of_kind.setdefault(k, []).extend(m["obs_ids"])
+
+        def _of(*kinds):
+            return list(dict.fromkeys(x for k in kinds for x in obs_of_kind.get(k, ())))
+        n_before = len(benign_contradictions)
         if "used_after_reset" in eff_kinds:
             benign_contradictions.append(f"corroborated post-reset logon activity{ep_cite}")
         if "execution" in eff_kinds or "exploit" in eff_kinds:
@@ -2203,11 +2215,20 @@ def build_behaviour_and_hypotheses(
             benign_contradictions.append(f"exposed credential was followed by confirmed downstream use{ep_cite}")
         if not benign_contradictions:
             benign_contradictions.append(f"observed compromise effect ({', '.join(eff_kinds)}){ep_cite}")
+        # the same order as the texts above
+        for kinds in (("used_after_reset",), ("execution", "exploit"), ("compromise_logon",), ("cred_access",),
+                      ("exfil",), ("cred_exposed",)):
+            if any(k in eff_kinds for k in kinds):
+                benign_contra_obs.append(_of(*kinds))
+        if len(benign_contra_obs) < len(benign_contradictions) - n_before:
+            benign_contra_obs.append(list(dict.fromkeys(lead_chain["obs_ids"])))
 
     temporal_contradictions: list[str] = []
     revoked_cnt = sum(1 for h in hypotheses.values() if h.get("status") == "impossible_revoked")
     if revoked_cnt and lead_chain is None and not standalone_post_reset and not maintenance_post_reset:
         temporal_contradictions.append("credential was reset or expired before attempted use")
+        comp_contra_obs.append(sorted(str(h.get("target_id")) for h in hypotheses.values()
+                                      if h.get("status") == "impossible_revoked" and h.get("target_id")))
 
     benign_src_cnt = len(benign_sources)
 
@@ -2239,6 +2260,7 @@ def build_behaviour_and_hypotheses(
         "observed_effects": comp_obs_cnt,
         "independent_sources": comp_src_cnt,
         "contradictions": comp_contradictions + temporal_contradictions,
+        "contradiction_obs": comp_contra_obs,
         "missing_prereqs": comp_missing,
         "supporting_eps": comp_eps,
         "supporting_obs": list(lead_chain["obs_ids"]) if lead_chain else [],
@@ -2286,6 +2308,7 @@ def build_behaviour_and_hypotheses(
         "observed_effects": benign_effects,
         "independent_sources": benign_src_cnt,
         "contradictions": benign_contradictions,
+        "contradiction_obs": benign_contra_obs,
         "missing_prereqs": benign_missing,
         "supporting_eps": [],
         "supporting_obs": [u["react_obs_id"] for u in unlocked_post_lockout if u.get("react_obs_id")],
@@ -2501,6 +2524,7 @@ def build_behaviour_and_hypotheses(
             "meta_json": json.dumps({
                 "unlocked_post_lockout": unlocked_post_lockout if e["kind"] in ("compromise", "benign") else [],
                 "supporting_facts": list(e.get("supporting_facts") or ()),
+                "contradiction_obs": [list(x) for x in (e.get("contradiction_obs") or ())],
             }, sort_keys=True),
         })
 

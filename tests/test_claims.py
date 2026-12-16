@@ -178,6 +178,49 @@ class VerdictTest(unittest.TestCase):
         self.assertEqual([c["status"] for c in out["claims"] if c["kind"] == "verdict"], ["against"])
 
 
+class ScopedContradictionTest(unittest.TestCase):
+    """(h): a contradiction the behaviour engine scopes to its own observations opposes on exactly those witnesses."""
+
+    def test_benign_contradiction_keeps_the_effect_observations_of_its_kind(self):
+        from voyager.analyzers.incident import behaviour, temporal
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        ed = Path(tmp) / "entities"
+        ed.mkdir(parents=True)
+        sqlite3.connect(ed / "mapper.db").close()
+        t0 = 1700140000.0
+        ev_m = {"anchor_id": "O1", "observations": [
+            {"obs_id": "O1", "kind": "cred_access", "subject_typ": "host", "subject_val": "srv01.example",
+             "target_typ": "host", "target_val": "srv01.example", "host": "srv01.example", "source": "os · audit",
+             "time_kind": "point", "t0": t0, "t1": t0, "proof_refs": ["hit:1"], "outcome": temporal.OUTCOME_EFFECT,
+             "summary": "Credential store read"}],
+            "aliases": [], "links": [],
+            "inference": {"hypotheses": {}, "paths": [], "post_reset_uses": [], "search_incomplete": False}}
+        out = behaviour.build_behaviour_and_hypotheses(ed, {}, {"steps": [], "context": [], "creds": []}, ev_m, {})
+        ben = next(e for e in out["explanations"] if e["kind"] == "benign")
+        texts = json.loads(ben["contradictions_json"])
+        scoped = json.loads(ben["meta_json"])["contradiction_obs"]
+        self.assertEqual(len(scoped), len(texts))
+        self.assertEqual(scoped[0], ["O1"])
+
+    def test_scoped_contradiction_opposes_on_the_same_witness_the_rival_shows(self):
+        obs = [_exposed(), _logon("O_USE", 1500.0, occurrences=[(1500.0, 1500.0, 1, "auth:u1")])]
+        ev = _model(obs, [_enables("O_EXP", "O_USE")], "O_EXP")
+        beh = {"explanations": [
+            {"exp_id": "EXP-c", "kind": "compromise", "title": "Compromise", "verdict": "lead",
+             "supporting_obs": ["O_USE"]},
+            {"exp_id": "EXP-b", "kind": "benign", "title": "Routine", "verdict": "eliminated",
+             "contradictions_json": '["logon after lockout", "stated only"]',
+             "meta_json": json.dumps({"contradiction_obs": [["O_USE"], []]})},
+        ]}
+        out = _claims(ev, beh)
+        comp = next(c for c in out["claims"] if c.get("exp") == "EXP-c")
+        ben = next(c for c in out["claims"] if c.get("exp") == "EXP-b")
+        self.assertEqual([(e["role"], e["reason"]) for e in ben["oppose"]], [("contradicts", "logon after lockout")])
+        self.assertEqual(ben["oppose"][0]["w"], comp["support"][0]["w"])        # one witness, both polarities
+        self.assertEqual(ben["contradictions"], ["stated only"])               # no witness kept: stated as such
+
+
 class AuditRegressionTest(unittest.TestCase):
     def test_account_activity_after_exposure_is_not_use_of_the_password(self):
         from voyager.analyzers.incident import temporal

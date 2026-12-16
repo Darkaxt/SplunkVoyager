@@ -10,8 +10,9 @@ taken from the decision that produced it, never from shared time alone:
   "not shown". Each hop carries the engine's decision about its own destination.
 - `request` / `execution`: a request with no observed effect stays a request ("not shown"); an execution is an
   observation seen running as a process, preceded by what the engine accepted as leading to it (a request, a logon).
-- `verdict`: the behaviour engine's competing explanations with its own decision (lead, eliminated, ...); an
-  explanation's contradictions are given as the engine states them, with no witness (it keeps none for them).
+- `verdict`: the behaviour engine's competing explanations with its own decision (lead, eliminated, ...); a
+  contradiction the engine scoped to its own observations opposes on exactly those witnesses, one it keeps none for
+  is stated as it is, with no witness.
 
 A witness is one observation at one exact time, with its source, episodes and the proof reference of that very event
 (the occurrence's own reference, or the exact event read back from the store). A witness two claims share is one
@@ -238,14 +239,27 @@ def build(ev_model, beh=None, meta=None, creds=()):
                 if s in obs]
     for x in exps:
         mine = [e for e in sup(x, "support", str(x.get("confidence_reason") or "")) if e]
-        # the engine states what contradicts an explanation but keeps no observation for it: the reasons are given
-        # as they are, with no witness, never another explanation's observations in their place
+        # a contradiction the engine scoped to its own observations opposes on exactly those; one it keeps none
+        # for is stated as it is, with no witness, never another explanation's observations in its place
         contra = _json_list(x, "contradictions")
+        try:
+            scoped = json.loads(x.get("meta_json") or "{}").get("contradiction_obs") or []
+        except (TypeError, ValueError, AttributeError):
+            scoped = []
+        scoped = x.get("contradiction_obs") or scoped
+        against, stated = [], []
+        for i, text in enumerate(contra):
+            ids = [str(s) for s in (scoped[i] if i < len(scoped) else ()) if str(s) in obs]
+            edges = [edge(s, landing.get(s, _first_t(obs[s])), "contradicts", text) for s in ids]
+            if any(edges):
+                against += edges
+            else:
+                stated.append(text)
         if not mine and not contra:
             continue                        # nothing either way: nothing to claim
         status = _VERDICT.get(str(x.get("verdict") or ""), "possible")
-        add("verdict", status, str(x.get("title") or x.get("kind")), mine, [], exp=str(x.get("exp_id") or ""),
-            contradictions=contra)
+        add("verdict", status, str(x.get("title") or x.get("kind")), mine, against, exp=str(x.get("exp_id") or ""),
+            contradictions=stated)
 
     # one claim per thing said: the same request or execution merges its witnesses
     merged, by = [], {}
