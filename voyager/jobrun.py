@@ -144,8 +144,9 @@ def active(job, jid):
         return job_process(job.get("pid"), jid)
     if status != "queued":
         return False
-    if job.get("runner"):
-        return job_process(job["runner"], jid)
+    runner = job.get("runner_worker") or job.get("runner")
+    if runner:
+        return job_process(runner, jid)
     try:
         age = (datetime.now() - datetime.fromisoformat(job.get("queued_at") or job.get("created"))).total_seconds()
     except (TypeError, ValueError):
@@ -248,42 +249,46 @@ class Job:
         self.update(status="stopped", ended=now(), pid=None)
         sys.exit(1)
 
-    def _wait_for_compaction(self):
-        """A storage compaction of this investigation yields at its next safe point once this job is queued; the job
-        starts after it (other investigations' compactions never hold it)."""
+    def _wait_for_compaction(self, still_queued=lambda: True):
+        """The compactor yields to queued work; a revoked worker must not wait or claim the next attempt."""
         from voyager import storage_compact
         inv, told = self.dir.parent.parent, False
         while storage_compact.is_compaction_locked(inv):
+            if not still_queued():
+                return
             if not told:
                 self.say("Waiting for the storage compaction of this investigation to stop at its next safe point")
                 told = True
             time.sleep(1)
 
-    def run(self):
+    def run(self, launch_id=None):
         from voyager import keep_awake, rebuild
         inv = self.dir.parent.parent
         pid = os.getpid()
 
+        def owns(job):
+            if job.get("status") != "queued" or job.get("runner_worker") not in (None, pid):
+                return False
+            if launch_id:
+                return job.get("launch_id") == launch_id
+            return not any(job.get(k) for k in ("launch_id", "runner", "runner_required"))
+
         def queued():
             job = optional(self.path)
-            if job.get("status") != "queued":
+            if not owns(job):
+                self.say("Runner did not start: its launch no longer owns the queued job.")
                 return None
-            owner = job.get("runner")
-            if owner != pid and (owner is not None or job.get("runner_required")):
-                return None
-            try:
-                rebuild.require_available(inv, self.dir.name)
-            except RuntimeError:
-                return None
+            rebuild.require_available(inv, self.dir.name)
             return job
 
         with rebuild.admission(inv):
             job = queued()
             if job is None:
                 return 1
+            self.update(runner_worker=pid)
             common.check_version(job, "This job")
         if job.get("kind") not in ("compact", "rebuild"):
-            self._wait_for_compaction()         # still queued: the compactor sees this job and yields
+            self._wait_for_compaction(lambda: owns(optional(self.path)))
         with rebuild.admission(inv):
             if queued() is None:
                 return 1
@@ -393,7 +398,7 @@ def _modern(argv):
 
 
 def main():
-    return Job(sys.argv[1]).run()
+    return Job(sys.argv[1]).run(sys.argv[2] if len(sys.argv) > 2 else None)
 
 
 if __name__ == "__main__":

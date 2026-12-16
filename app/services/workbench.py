@@ -1156,26 +1156,67 @@ def _allocate_job(d, kind, title, steps, lock=None, meta=None):
 _SPAWN_LOCK = threading.Lock()
 
 
+def _record_runner_exit(jd, launch_id, rc, log_start):
+    """Record early deaths only for this launch, never for a stopped or replaced job."""
+    from voyager import jobrun
+    path, log_path = jd / "job.json", jd / "log.txt"
+    with rebuild.admission(jd.parent.parent), jobrun.locked(path):
+        job = jobrun.optional(path)
+        if job.get("status") != "queued" or job.get("launch_id") != launch_id:
+            return
+        detail = ""
+        with log_path.open("a+b") as log:
+            end = log.tell()
+            log.seek(max(log_start, end - 4096))
+            lines = log.read(4096).decode("utf-8", errors="replace").strip().splitlines()
+            if lines:
+                detail = lines[-1][:400]
+            message = f"Runner exited before starting the job (exit {rc})"
+            message += f": {detail}" if detail else "; it produced no diagnostic output."
+            log.write(f"\n[{_now()}] {message}\n".encode("utf-8"))
+        job.update(status="interrupted", rc=rc, ended=_now(), error=message)
+        jobrun.write(path, job)
+
+
+def _watch_runner(jd, launch_id, process, log_start):
+    rc = process.wait()
+    try:
+        _record_runner_exit(jd, launch_id, rc, log_start)
+    except (OSError, ValueError):
+        logger.exception("Could not record runner exit for %s (exit %s)", jd.name, rc)
+
+
 def _spawn(jd):
+    from uuid import uuid4
+
     jd = Path(jd)
     d = jd.parent.parent
     with rebuild.admission(d), _SPAWN_LOCK:
         rebuild.require_available(d, jd.name)
-        kw = {"cwd": str(ROOT), "stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL,
-              "close_fds": True}
+        kw = {"cwd": str(ROOT), "stdin": subprocess.DEVNULL, "close_fds": True,
+              "env": dict(os.environ, PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8")}
         if os.name == "nt":
-            # own process group (Ctrl+C in the run.py console doesn't reach it) and a hidden console for the steps
-            # + BELOW_NORMAL_PRIORITY_CLASS: jobs (and the processes they start) yield the CPU to what you are doing
+            # own process group and a hidden console; below normal priority yields CPU to the desktop
             kw["creationflags"] = 0x00000200 | 0x08000000 | 0x00004000
         else:
             kw["start_new_session"] = True
             kw["preexec_fn"] = lambda: os.nice(10)
-        _modify_job(jd, lambda job: job.update(runner_required=True))
-        with open(Path(jd) / "log.txt", "ab") as log:          # a runner that cannot start says why in the job log
+        launch_id = uuid4().hex
+        _modify_job(jd, lambda job: job.update(runner_required=True, launch_id=launch_id,
+                                                runner=None, runner_worker=None))
+        with (jd / "log.txt").open("ab") as log:
+            log_start = log.tell()
             kw["stdout"] = kw["stderr"] = log
-            p = subprocess.Popen([sys.executable, "-m", "voyager.jobrun", str(jd)], **kw)
-        # the runner's process, so a job whose runner died before it started is not "queued" (and in the way) forever
-        _modify_job(Path(jd), lambda job: job.update(runner=p.pid))
+            try:
+                p = subprocess.Popen([sys.executable, "-m", "voyager.jobrun", str(jd), launch_id], **kw)
+            except OSError as e:
+                message = f"Could not launch the job runner (OS error {e.winerror if hasattr(e, 'winerror') else e.errno})."
+                log.write(f"[{_now()}] {message} {e}\n".encode("utf-8", errors="replace"))
+                _modify_job(jd, lambda job: job.update(status="interrupted", ended=_now(), rc=None, error=message))
+                raise
+        # On Windows this may be the venv redirector, not the Python worker that claims the token.
+        _modify_job(jd, lambda job: job.update(runner=p.pid))
+        threading.Thread(target=_watch_runner, args=(jd, launch_id, p, log_start), daemon=True).start()
 
 
 def start_job(slug, jid):
@@ -1213,10 +1254,9 @@ def _queue_job(d, jd, jid):
         _refresh_analysis_steps(d, job)
         if job.get("kind") == "compact":
             job["step"] = 0
-        job.update(status="queued", error=None, queued_at=_now(), runner_required=True)
-        job.pop("waiting_for_results", None)
-        job.pop("waiting_for_compaction", None)
-        job.pop("runner", None)          # the previous run's runner: _spawn records the new one
+        job.update(status="queued", error=None, queued_at=_now(), runner_required=True, pid=None)
+        for field in ("waiting_for_results", "waiting_for_compaction", "runner", "runner_worker", "launch_id"):
+            job.pop(field, None)
     _modify_job(jd, queue)
     _spawn(jd)
     return jid
@@ -1409,8 +1449,9 @@ def investigation_etag(slug):
             for name in ("yield.json", "outcome.json", "recovered.json"):
                 _stat_into(h, jd / name)
         status = job.get("status")
-        if status in ("running", "waiting"):
-            h.update(f"alive|{jid}|{bool(_alive(job.get('pid'), jid))}\n".encode())
+        if status in ("running", "waiting", "queued"):
+            pid = (job.get("runner_worker") or job.get("runner")) if status == "queued" else job.get("pid")
+            h.update(f"alive|{jid}|{bool(_alive(pid, jid))}\n".encode())
         if status in ("running", "interrupted", "stopped", "waiting") and job.get("steps"):
             st = job["steps"][min(job.get("step", 0), len(job["steps"]) - 1)]
             for g in st.get("progress", []):
@@ -1530,13 +1571,14 @@ def _searches_splunk(argv):
 def job_status(d, jid, tail=40):
     jd = Path(d) / "jobs" / jid
     job = _read(jd / "job.json", {}) or {"id": jid, "kind": "?", "title": jid, "status": "missing", "steps": []}
+    runner = job.get("runner_worker") or job.get("runner")
     if job.get("status") in ("running", "waiting") and not _alive(job.get("pid"), jid):
         job["status"] = "interrupted"     # the runner died (reboot, killed): Resume continues at this step
-    elif job.get("status") == "queued" and job.get("runner") and not _alive(job["runner"], jid):
+    elif job.get("status") == "queued" and runner and not _alive(runner, jid):
         job["status"] = "interrupted"     # its runner ended before it started the job
-        job["error"] = job.get("error") or "the job's runner process ended before it started the job"
-    elif job.get("status") == "queued" and not job.get("runner") and _age_s(job.get("queued_at")
-                                                                             or job.get("created")) > QUEUED_GRACE_S:
+        job["error"] = job.get("error") or "The runner ended before starting the job; see the job log."
+    elif job.get("status") == "queued" and not runner and _age_s(job.get("queued_at")
+                                                                  or job.get("created")) > QUEUED_GRACE_S:
         # every job is spawned as it is queued: no runner minutes later (a job queued before Release 6.1, or a
         # spawn that failed) means it never started, and it must not block the next job of its kind
         job["status"] = "interrupted"

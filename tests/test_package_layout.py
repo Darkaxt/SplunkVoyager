@@ -26,10 +26,11 @@ SKIP = ("venv", "tests", "payload_analyzer", "tools", ".git", ".superpowers", "d
 
 
 def library_files():
-    for p in ROOT.rglob("*.py"):
-        rel = p.relative_to(ROOT)
-        if rel.parts[0] not in SKIP:
-            yield rel, p.read_text(encoding="utf-8")
+    for top in ROOT.iterdir():
+        if top.name in SKIP:
+            continue
+        for p in (top.rglob("*.py") if top.is_dir() else (top,) if top.suffix == ".py" else ()):
+            yield p.relative_to(ROOT), p.read_text(encoding="utf-8")
 
 
 class LayoutTest(unittest.TestCase):
@@ -54,7 +55,9 @@ class LayoutTest(unittest.TestCase):
         """No launch names a library script by path; the vendored Payload Analyzer scripts are the exception."""
         names = "|".join(MOVED)
         found = [f"{rel}:{n}" for rel, text in library_files() for n, line in enumerate(text.splitlines(), 1)
-                 if re.search(rf'["/](voyager/[a-z_/]+|{names})\.py"', line) and "EXPORTER" not in line]
+                 if re.search(rf'["/](voyager/[a-z_/]+|{names})\.py"', line) and "EXPORTER" not in line
+                 # A recognizer for saved pre-package commands, not a launch.
+                 and not (rel.as_posix() == "voyager/rebuild.py" and 'Path(args[1]).name == "splunk_export.py"' in line)]
         self.assertEqual(found, [])
 
     def test_templates_under_templates_reports(self):
@@ -107,17 +110,67 @@ class JobTest(unittest.TestCase):
         job = json.loads((self.jd / "job.json").read_text())
         self.assertEqual((r.returncode, job["status"]), (0, "done"), (self.jd / "log.txt").read_text())
 
-    def test_runner_failure_reaches_the_job_log(self):
-        """A runner that cannot start the job (here: a job from a newer Voyager) says why in the job's log."""
-        import subprocess as sp
+    def spawn_job(self):
+        """Use the real venv executable and wait for the real exit observer to persist its result."""
+        from threading import Event
         from app.services import workbench as wb
-        self.job([], version=99)
-        started, real = [], sp.Popen
-        with mock.patch.object(wb.subprocess, "Popen", lambda *a, **k: started.append(real(*a, **k)) or started[-1]):
+
+        started, real, watched = [], subprocess.Popen, Event()
+        watch = wb._watch_runner
+
+        def spawn(argv, **kwargs):
+            self.assertEqual(argv[:3], [sys.executable, "-m", "voyager.jobrun"])
+            self.assertEqual(Path(kwargs["cwd"]), ROOT)
+            process = real(argv, **kwargs)
+            started.append(process)
+            return process
+
+        def observed(*args):
+            try:
+                watch(*args)
+            finally:
+                watched.set()
+
+        with mock.patch.object(wb.subprocess, "Popen", spawn), mock.patch.object(wb, "_watch_runner", observed):
             wb._spawn(self.jd)
         self.assertEqual(len(started), 1)
-        started[0].wait(timeout=120)   # the runner holds log.txt open until it exits; the temp folder goes after it
-        self.assertIn("newer Voyager", (self.jd / "log.txt").read_text(encoding="utf-8", errors="replace"))
+        try:
+            self.assertTrue(watched.wait(15), "runner exit observer did not finish")
+        finally:
+            if started[0].poll() is None:
+                started[0].kill()
+                started[0].wait(timeout=10)
+        return started[0]
+
+    def test_detached_runner_claims_job_with_venv_python(self):
+        self.job([{"name": "Synthetic", "argv": ["{python}", "-c", "print('synthetic step complete')"]}])
+        process = self.spawn_job()
+        job = json.loads((self.jd / "job.json").read_text(encoding="utf-8"))
+        self.assertEqual((process.returncode, job["status"], job["runner"]), (0, "done", process.pid))
+        self.assertGreater(job["runner_worker"], 0)
+        self.assertIn("synthetic step complete", (self.jd / "log.txt").read_text(encoding="utf-8"))
+
+    def test_delayed_runner_cannot_claim_a_requeued_job(self):
+        self.job([], launch_id="current-attempt", runner_required=True)
+        r = subprocess.run([PY, "-B", "-m", "voyager.jobrun", str(self.jd), "previous-attempt"],
+                           cwd=ROOT, capture_output=True, timeout=15)
+        self.assertEqual(r.returncode, 1)
+        job = json.loads((self.jd / "job.json").read_text(encoding="utf-8"))
+        self.assertEqual((job["launch_id"], job["status"]), ("current-attempt", "queued"))
+        self.assertNotIn("runner_worker", job)
+        self.assertIn("no longer owns", (self.jd / "log.txt").read_text(encoding="utf-8"))
+
+    def test_runner_failure_reaches_the_job_log(self):
+        """A pre-start failure records the reason and the real child exit in log and UI state."""
+        from app.services import workbench as wb
+
+        self.job([], version=99)
+        process = self.spawn_job()
+        job = wb.job_status(self.jd.parent.parent, self.jd.name)
+        self.assertEqual((process.returncode, job["status"], job["rc"]), (1, "interrupted", 1))
+        self.assertIn("newer Voyager", job["error"])
+        self.assertIn("exit 1", job["error"])
+        self.assertIn(job["error"], (self.jd / "log.txt").read_text(encoding="utf-8"))
 
 
 

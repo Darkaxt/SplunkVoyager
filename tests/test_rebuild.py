@@ -534,7 +534,7 @@ def test_rebuild_runner_waits_visibly_and_proceeds_on_release(tmp_path, monkeypa
     with ThreadPoolExecutor(1) as pool, hold():
         jid = wb.start_rebuild(tmp_path.name)
         jd = tmp_path / "jobs" / jid
-        wb._modify_job(jd, lambda job: job.update(runner=os.getpid()))
+        wb._modify_job(jd, lambda job: job.update(runner=os.getpid(), launch_id="rebuild-test-attempt"))
         runner = jobrun.Job(jd)
         say = runner.say
 
@@ -544,7 +544,7 @@ def test_rebuild_runner_waits_visibly_and_proceeds_on_release(tmp_path, monkeypa
                 waiting.set()
 
         monkeypatch.setattr(runner, "say", observed)
-        task = pool.submit(runner.run)
+        task = pool.submit(runner.run, "rebuild-test-attempt")
         try:
             assert waiting.wait(5)
             status = wb.job_status(tmp_path, jid)
