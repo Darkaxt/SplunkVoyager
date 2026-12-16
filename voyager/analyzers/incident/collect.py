@@ -137,12 +137,33 @@ def _prepare_auth(ed, seeds, plog, started, handoff):
 
 MODULE_SEV = ("high", "medium", "low")
 MODULE_TIME_KINDS = ("point", "recurring", "valid_interval", "unknown")
+MODULE_COV_STATUS = ("complete", "verified_zero", "unobserved", "incomplete", "failed", "skipped")
+MAX_EPOCH = 253_402_300_799.0               # 9999-12-31 23:59:59 UTC: the last time a report can render
 
 
 def _num(v, what):
-    if v is not None and (isinstance(v, bool) or not isinstance(v, (int, float))):
-        raise ValueError(f"{what} is not a time")
-    return None if v is None else float(v)
+    """An epoch the report can render (finite, 1970 to 9999), or None."""
+    if v is None:
+        return None
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not 0 <= v <= MAX_EPOCH:
+        raise ValueError(f"{what} is not a usable time")
+    return float(v)
+
+
+def _module_cov(a, cov):
+    """A module's coverage record checked whole (status, non-negative counts, reason) and rebuilt with
+    coverage.make, or None (joins-only)."""
+    from voyager.analyzers.incident import coverage
+    if cov is None:
+        return None
+    if not isinstance(cov, dict) or cov.get("status") not in MODULE_COV_STATUS:
+        raise ValueError("coverage is not a coverage record")
+    counts = {k: cov.get(k, 0) for k in ("eligible", "scanned", "skipped", "failed")}
+    if any(isinstance(n, bool) or not isinstance(n, int) or n < 0 for n in counts.values()):
+        raise ValueError("coverage counts are not non-negative whole numbers")
+    if not isinstance(cov.get("reason", ""), str):
+        raise ValueError("a coverage reason is not text")
+    return coverage.make(a.name, **counts, status=cov["status"], reason=cov.get("reason", ""))
 
 
 def _texts(v, what):
@@ -156,7 +177,7 @@ def _texts(v, what):
 def module_step(a, f):
     """One module finding as an incident step (the dict network.findings and the Kerberos steps give, which the
     episode model, attribution, report and exports read). A module finding: rule, title, severity (high, medium,
-    low), t0 (epoch or None) required; t1, idx and st (where its evidence was logged), accounts, hosts,
+    low), t0 (an epoch from 1970 to 9999, or an explicit None) required; t1, idx and st (where its evidence was logged), accounts, hosts,
     addresses, count, criterion, detail, time_kind (temporal's point, recurring, valid_interval, unknown) optional.
     Anything else in it is not carried. ValueError when it does not have that shape."""
     if not isinstance(f, dict):
@@ -166,6 +187,8 @@ def module_step(a, f):
         raise ValueError("a finding has no rule or title")
     if sev not in MODULE_SEV:
         raise ValueError("a finding's severity is not high, medium or low")
+    if "t0" not in f:
+        raise ValueError("a finding has no t0 (an epoch, or None when it has no time)")
     t0 = _num(f.get("t0"), "t0")
     t1 = _num(f.get("t1"), "t1")
     tk = f.get("time_kind") or ("point" if t0 is not None else "unknown")
@@ -195,10 +218,7 @@ def _module_result(a, ed):
         raise ValueError("facts are not (entities, relations)")
     es, rs = list(got[0]), list(got[1])
     fx.validate({"version": fx.VERSION, "analyzer": a.name, "entities": es, "relations": rs})
-    cov = a.coverage(ed, found=len(steps))
-    if cov is not None and not (isinstance(cov, dict) and isinstance(cov.get("status"), str)):
-        raise ValueError("coverage is not a coverage record")
-    return steps, (es, rs), cov
+    return steps, (es, rs), _module_cov(a, a.coverage(ed, found=len(steps)))
 
 
 def _modules(ed, res):

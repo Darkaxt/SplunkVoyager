@@ -463,5 +463,172 @@ class ViewLabelTest(unittest.TestCase):                              # 41
                 self.assertLessEqual(fbase._decoded_records.cache_info().misses, 1)
 
 
+# ---------------------------------------------------------------------- Auditor round 2 (#37-#40, #46)
+class _Keys(Typed):
+    """Keeps one event twice: same kind and body, object key-a (not cited) and key-b (cited); `extra` keeps key-a
+    once more in the pull."""
+    name = "typed_keys"
+    extra = False
+
+    def observe(self, con, run, r):
+        for obj, cite in [("key-a", False), ("key-b", True)] + ([("key-a", False)] if self.extra else []):
+            self.keep(con, run, r, "seen", {"action": "grant"}, keys={"object": obj}, cite=cite)
+        return True
+
+
+class ObservationKeysTest(_Case):                                    # 46
+    def _keys(self, a):
+        return sorted((o["keys"]["object"], o["cites"], o["run"]) for o in a.observations(self.ed))
+
+    def test_observations_keep_each_scoped_key_and_its_citation(self):
+        a = _Keys()
+        self.install(a)
+        one = self.pull("one", [_ev(WIN)])
+        two = self.pull("two", [_ev(WIN)])
+        self.assertEqual(self.q("SELECT count(*) FROM an_obs"), [(4,)])
+        self.assertEqual(self._keys(a), [("key-a", False, one), ("key-b", True, one)])
+        a.extra = True                                               # a pull that kept key-a twice
+        three = self.pull("three", [_ev(WIN)])
+        self.assertEqual(self._keys(a), [("key-a", False, one), ("key-a", False, one), ("key-b", True, one)])
+        mapper_store.drop(self.ed, three)
+        self.assertEqual(self._keys(a), [("key-a", False, one), ("key-b", True, one)])
+        mapper_store.drop(self.ed, one)
+        self.assertEqual(self._keys(a), [("key-a", False, two), ("key-b", True, two)])
+
+
+class StoreErrorCoverageTest(_Case):                                 # 37
+    def test_an_older_store_with_run_parsers_only_is_not_measured(self):
+        self.install(Legacy())
+        self.pull("a", [_ev(WIN)])
+        con = sqlite3.connect(self.ed / "mapper.db")
+        con.execute("DROP TABLE window_parsers")                     # a store from before window_parsers
+        con.commit()
+        con.close()
+        ty = Typed()
+        self.install(ty)
+        cov = ty.coverage(self.ed)
+        self.assertEqual((cov["status"], cov["skipped"]), ("incomplete", 1))
+        self.assertIn("not measured", cov["reason"])
+
+    def test_an_incompatible_module_table_is_failed_coverage_never_a_zero(self):
+        ty = Typed()
+        self.install(ty)
+        self.pull("a", [_ev(WIN)])
+        con = sqlite3.connect(self.ed / "mapper.db")
+        con.execute("ALTER TABLE an_obs RENAME COLUMN body TO missing_body")
+        con.execute("ALTER TABLE an_evidence RENAME COLUMN raw TO missing_raw")
+        con.commit()
+        con.close()
+        with self.assertRaises(sqlite3.OperationalError):
+            list(ty.observations(self.ed))
+        with self.assertRaises(sqlite3.OperationalError):
+            ty.evidence(self.ed, b"x" * 12)
+        from voyager.analyzers.incident import collect
+        res = collect.prepare(self.ed)[0]
+        self.assertEqual(res["coverage"]["typed_t"]["status"], "failed")
+
+
+class ResumeFailedTest(_Case):                                       # 38
+    def test_a_reopened_pull_honours_its_failure_and_a_new_pull_works(self):
+        d = self.ed / "seeds" / "01_k" / "raw" / "a"
+        d.mkdir(parents=True)
+        meta = {"index": "main", "sourcetype": "corp:sec"}
+        self.install(_Good(fail_at=1))
+        sink = mapper_store.RawSink(self.ed, d, meta)
+        try:
+            _window(sink, 1, [_ev(WIN, t=T0 - 1800)])                # fails in window 1, commits
+        finally:
+            sink.close()
+        good = _Good()
+        self.install(good)
+        sink = mapper_store.RawSink(self.ed, d, meta)                # the same pull, resumed
+        try:
+            _window(sink, 2, [_ev(WIN, t=T0 - 5400)])
+        finally:
+            sink.close()
+        self.assertEqual(list(good.observations(self.ed)), [])
+        self.assertEqual(good.findings(self.ed), [])
+        self.assertEqual(good.coverage(self.ed)["status"], "failed")
+        self.pull("b", [_ev(WIN, t=T0 + 5)])                         # a new pull still works
+        self.assertEqual({o["run"] for o in good.observations(self.ed)}, {"seeds/01_k/raw/b"})
+
+
+class _Shaped(_Good):
+    """A module whose finding or coverage is set per test; `typed_good` stays beside it."""
+    name = "typed_shaped"
+    finding = None
+    cov = None
+
+    def findings(self, entities_dir):
+        return [dict(self.finding)] if self.finding is not None else []
+
+    def coverage(self, entities_dir, found=0):
+        return self.cov if self.cov is not None else super().coverage(entities_dir, found)
+
+
+class StepValueTest(_Case):                                         # 39
+    _report = StepContractTest._report
+
+    def _run(self, finding=None, cov=None):
+        sh = _Shaped()
+        sh.finding, sh.cov = finding, cov
+        self.install(_Good(), sh)
+        self.pull("a", [_ev(WIN)])
+        from voyager.analyzers.incident import collect
+        res = collect.prepare(self.ed)[0]
+        md, _ = self._report()                                       # the real report: never stopped
+        self.assertIn("Typed logon seen", md)                        # the sibling is unaffected
+        return res["coverage"]["typed_shaped"], md
+
+    def _finding(self, **kw):
+        f = {"rule": "shaped.row", "title": "Shaped row seen", "severity": "high", "t0": T0}
+        f.update(kw)
+        return {k: v for k, v in f.items() if v is not ...}
+
+    def test_an_unusable_time_is_failed_coverage(self):
+        for t0 in (float("inf"), float("nan"), 1e20, -5.0, ...):
+            with self.subTest(t0=t0):
+                cov, md = self._run(self._finding(t0=t0))
+                self.assertEqual(cov["status"], "failed")
+                self.assertNotIn("Shaped row seen", md)
+
+    def test_an_explicit_null_time_renders(self):
+        cov, md = self._run(self._finding(t0=None))
+        self.assertNotEqual(cov["status"], "failed")
+
+    def test_a_malformed_coverage_record_is_failed_coverage(self):
+        bad = ({"status": "complete", "eligible": "bogus", "scanned": "bogus"},
+               {"status": "nonsense", "eligible": 1, "scanned": 1},
+               {"status": "complete", "eligible": -1, "scanned": 0},
+               {"status": "complete", "eligible": 1, "scanned": 1, "reason": 7})
+        for c in bad:
+            with self.subTest(cov=c):
+                cov, _ = self._run(cov=c)
+                self.assertEqual(cov["status"], "failed")
+
+
+class NameTest(unittest.TestCase):                                   # 40
+    def test_a_bad_or_reserved_name_is_an_isolated_broken_plugin(self):
+        folder = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, folder, True)
+        head = "from voyager.analyzers.base import Analyzer\n"
+        body = "    consumes = {'windows': None}\n    keeps = ('x',)\n" \
+               "    def observe(self, con, run, r):\n        return False\n"
+        plugins = {"list_name": "['bad']", "int_name": "42", "blank_name": "'  '", "logons": "'logons'",
+                   "kerberos": "'kerberos'", "ok": "'v_ok'"}
+        for key, name in plugins.items():
+            (folder / f"{key}.py").write_text(f"{head}class A(Analyzer):\n    name = {name}\n{body}ANALYZER = A()\n",
+                                              encoding="utf-8")
+        found = analyzers.discover(folder)
+        self.assertTrue(all(isinstance(k, str) for k in found))
+        for key in ("list_name", "int_name", "blank_name"):
+            self.assertTrue(found[key].broken, key)
+        for key in ("logons", "kerberos"):                           # built-in coverage rows: not a plugin's
+            self.assertTrue(found[key].broken, key)
+            self.assertIn("reserved", found[key].error)
+        self.assertFalse(found["v_ok"].broken)
+        sorted(found.items())                                        # modules() sorts the registry
+
+
 if __name__ == "__main__":
     unittest.main()

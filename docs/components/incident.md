@@ -69,6 +69,9 @@ the incident report like the network runs' findings do. Without a new scan, a se
   collection of names (`{"windows": 4624}` included), a typed analyzer without a callable `observe()`
   (`observe = None` included), `joins` or `keeps` not a collection of names (`keeps = None` included), or a
   non-callable report hook makes the plugin a `BrokenAnalyzer` with that reason, as a missing `ANALYZER` does now.
+  The name is checked first, before it is hashed or sorted: nonempty text. A module may not take the name of one
+  of the report's own coverage rows (`coverage.MODULE_LABELS`: `logons`, `kerberos`, `splunk_export`, ...); such a
+  plugin is broken with "reserved", and a valid sibling is still discovered (#40).
   A declaration that cannot even be checked (the check raises) breaks that plugin only; discovery goes on (#40).
 - The hooks `open`/`begin`/`commit`/`close`/`drop` keep their meaning. `open` creates the module tables (lazily: a
   store with no module installed never gets them).
@@ -130,7 +133,12 @@ only as `oversized` or `not_read`, not as its own reason.
 Evidence identity: `eid = sha1(sourcetype, host, t, raw)[:12]`. Identical lines from two hosts or two sources are two
 evidence rows, each with its own host. `ref = sha1(t|raw)[:12]` is the anomaly hits' hash, kept as a column so
 observations join with them. Occurrence and run ownership follow `base.events`: `observations()` reads an
-observation several pulls kept once and one a pull kept twice as often as the most any pull kept it.
+observation several pulls kept once and one a pull kept twice as often as the most any pull kept it. One
+observation is its kind, event, body and scoped keys (`principal`, `session`, `request`, `object`) together, at
+both levels (#46): two keys of one event are two observations, each with its own citation. It is cited when any
+pull cited it, and its `run` is the first pull that kept it so (a citing pull first), so citation and run come
+from the same row. Only a store without the module tables reads as none; any other database error in
+`observations()` or `evidence()` goes up and makes the module's coverage failed (#37).
 
 Dropping a pull (#36): `mapper_store.drop` owns the module tables itself, whether the module is installed, broken
 or gone. `an_obs`, `an_cov` and `an_win` are in its run tables (`base.MODULE_TABLES`) and go in its committed
@@ -155,6 +163,9 @@ values. Credentials stay masked outside "Credentials found" (I4).
   same sink (`splunk_export` does this after a short download) therefore ends with the failure recorded and none of
   its rows of that pull, never half. Legacy analyzers that fail get the same re-drop. If the pull stops after the
   abort, nothing of the aborted window was committed and the committed windows stay consistent with `an_win`.
+- Resume (#38): a sink opened on a pull reads that pull's `failed` markers first (`_Sink._failed_before`). A module
+  that failed in it stays out of the resumed pull (in `dead`: its drop and marker are written again), so a later
+  window never adds rows the failure says are not there. A new pull has no marker, and the module works in it.
 - At report time `collect._modules` turns a module whose results fail or do not have the shapes into failed
   coverage the same way (below).
 - Replay and resume: `an_obs`, `an_cov` and `an_win` are written in the window's transaction, so a rolled-back
@@ -163,7 +174,8 @@ values. Credentials stay masked outside "Credentials found" (I4).
   rescans nothing. An explicit Rebuild investigation pulls again, and those fresh pulls call `observe`.
 - "Not measured" (#37) is decided per committed window from compact metadata, never a rescan: a `window_parsers`
   window with no `an_win` row for the module (read while it was not installed or not working), plus a run in
-  `run_parsers` with no window rows at all (older stores), counts as skipped. An empty pull made after the module
+  `run_parsers` with no window rows at all (older stores; each table is read on its own and the represented runs
+  are subtracted in memory, so a store from before `window_parsers` counts its pulls too), counts as skipped. An empty pull made after the module
   was installed has its `an_win` row: measured empty, not "before install". Windows of a pull the module failed in
   count as failed, not skipped.
 
@@ -174,14 +186,16 @@ Each module's findings, facts and coverage are read and checked whole (`_module_
 a module that raises or returns a wrong shape becomes failed coverage with a reason naming only the error type
 (the plugin's text goes to stderr), beside the modules that worked (#39):
 - module finding (what `findings(entities_dir)` returns): `rule`, `title`, `severity` (`high`, `medium`, `low`) and
-  `t0` (epoch or None) required; `t1`, `idx` and `st` (where its evidence was logged), `accounts`, `hosts`,
+  `t0` required (an epoch from 1970 to 9999, or an explicit None when it has no time; infinite, NaN or out of
+  range is a wrong shape) (#39); `t1`, `idx` and `st` (where its evidence was logged), `accounts`, `hosts`,
   `addresses` (lists of names), `count`, `criterion`, `detail`, `time_kind` optional; anything else is not carried;
 - `collect.module_step` turns it into the incident step the episode model, attribution, report and exports read
   (the Kerberos steps' shape): `cat` = module name, `sev`, `source` = `idx · st` (or `st`, or "<title> analysis"),
   `hits`/`related`/`detections` empty, `time_kind`, `module`, and a unique `id` `m<n>`;
 - `coverage(entities_dir, found)` goes to `res["coverage"][name]` (`coverage.make`: eligible = seen, scanned = seen
   less unread, skipped = not-measured windows, failed = failed pulls); joins-only modules return None and add no
-  row;
+  row. The record is checked whole (`_module_cov`: a known status, non-negative whole counts, text reason) and
+  rebuilt with `coverage.make` before it is merged (#39);
 - `facts(entities_dir)` (`(entities, relationships)` in the auth `FactCollector` shape, checked with
   `facts.validate`) go to `res["module_facts"]`, which `exports.write_facts` adds to `incident_facts.json`. The key exists only when a
   module is installed, so today's outputs are unchanged.
@@ -229,6 +243,9 @@ its rows, reads failed and spares shared evidence; older pulls not measured; `pr
 fed with them. Auditor blockers: absent-module drop and reinstall (#36); a family error, an oversized record, a
 window read before install in the same pull and an empty pull after install (#37); a failure, abort and retry on
 one sink (#38); a module finding through the real `prepare`, the rendered report and `incident_facts.json`, and a
-bad module beside a working one (#39); non-iterable and non-callable declarations beside a valid plugin (#40);
+bad module beside a working one, and unusable times and coverage records beside a working one through the real
+report (#39); non-iterable and non-callable declarations, and bad or reserved names, beside a valid plugin (#40);
+two scoped keys of one event over pulls and drops (#46); an older store with `run_parsers` only and an
+incompatible module table (#37); a resumed pull a module failed in, then a new pull (#38);
 the forwarded Windows, DNS header and App key=value fixtures labelled decoded with one decode (#41). Module logic
 (the modules themselves) is not part of 4i.

@@ -321,7 +321,21 @@ class _Sink(WindowSink):
         self.con.execute("PRAGMA cache_size = -32768")     # 32 MB of pages at most: the dedupe lookups stay in memory
         self.con.executescript(SCHEMA)
         self.analyzers = _open_analyzers(self.con)
+        failed = self._failed_before()
+        self.dead = [a for a in self.analyzers if a.name in failed]      # a resumed pull a module failed in: it
+        self.analyzers = [a for a in self.analyzers if a.name not in failed]  # stays out (the marker holds)
         self._dispatch()
+
+    def _failed_before(self):
+        """The modules this pull already failed in (an_cov 'failed', committed before a stop): a resumed pull keeps
+        them out, so it never adds rows the failure says are not there. A new pull has no marker."""
+        try:
+            return {a for (a,) in self.con.execute("SELECT analyzer FROM an_cov WHERE run = ? AND view = 'failed'",
+                                                   (self.run,))}
+        except sqlite3.OperationalError as e:
+            if _analyzers.base._no_tables(e):
+                return set()
+            raise
 
     def _dispatch(self):
         """4i: legacy analyzers get every event (ingest); typed ones only the readings they consume (observe);

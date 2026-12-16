@@ -115,6 +115,19 @@ def consumes_error(a):
     return ""
 
 
+# one row per observation (kind, event, body, scoped keys): cited when any pull cited it, the run of the first pull
+# that kept it so (cited first), read as often as the most any pull kept it
+_OBS_KEY = "kind, eid, body, principal, session, request, object"
+_OBSERVATIONS = (
+    f"WITH g AS (SELECT {_OBS_KEY}, run, min(t) AS t, min(ref) AS ref, min(view) AS view, max(cites) AS c, "
+    "count(*) AS n, min(rowid) AS r FROM an_obs WHERE analyzer = ? AND (? IS NULL OR kind = ?) "
+    f"GROUP BY run, {_OBS_KEY}), "
+    "w AS (SELECT *, row_number() OVER (p ORDER BY c DESC, run) AS rn, max(n) OVER p AS m, min(r) OVER p AS first "
+    f"FROM g WINDOW p AS (PARTITION BY {_OBS_KEY})) "
+    "SELECT kind, t, eid, ref, view, principal, session, request, object, c, body, run, m, first FROM w "
+    "WHERE rn = 1 ORDER BY t, first")
+
+
 class Analyzer:
     name = ""
     title = ""
@@ -280,21 +293,21 @@ class Analyzer:
     def observations(self, entities_dir, kind=None, analyzer=None):
         """Kept observations (this analyzer's, or `analyzer`'s: a joins-only analyzer reads the others') in time
         order, one at a time, as base events() reads events: one kept by several pulls is read once, one a pull
-        kept more than once is read as often as the most any pull kept it."""
+        kept more than once is read as often as the most any pull kept it. One observation is its kind, event,
+        body and scoped keys (principal, session, request, object): two keys of one event are two observations.
+        It is cited when any pull cited it, and its run is the first pull that kept it so (a cited one first).
+        A store without the modules' tables has none; any other database error goes up (failed coverage)."""
         db = Path(entities_dir) / "mapper.db"
         if not db.is_file():
             return
         con = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True)
         try:
             try:
-                cur = con.execute(
-                    "SELECT kind, t, eid, ref, view, principal, session, request, object, cites, body, min(run), max(n), "
-                    "min(r) FROM (SELECT kind, t, eid, ref, view, principal, session, request, object, cites, body, "
-                    "run, count(*) AS n, min(rowid) AS r FROM an_obs WHERE analyzer = ? AND (? IS NULL OR kind = ?) "
-                    "GROUP BY run, kind, eid, body) GROUP BY kind, eid, body ORDER BY t, 14",
-                    (analyzer or self.name, kind, kind))
-            except sqlite3.OperationalError:          # a mapper.db without the modules' tables
-                return
+                cur = con.execute(_OBSERVATIONS, (analyzer or self.name, kind, kind))
+            except sqlite3.OperationalError as e:
+                if _no_tables(e):                     # a mapper.db without the modules' tables
+                    return
+                raise
             for kd, t, eid, ref, view, pr, se, rq, ob, cites, body, run, n, _ in cur:
                 o = {"kind": kd, "t": t, "eid": eid, "ref": ref, "view": view, "run": run, "cites": bool(cites),
                      "keys": {"principal": pr, "session": se, "request": rq, "object": ob}, "body": json.loads(body)}
@@ -311,8 +324,10 @@ class Analyzer:
         con = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True)
         try:
             return con.execute("SELECT t, st, host, raw FROM an_evidence WHERE eid = ?", (eid,)).fetchone()
-        except sqlite3.OperationalError:
-            return None
+        except sqlite3.OperationalError as e:
+            if _no_tables(e):
+                return None
+            raise
         finally:
             con.close()
 
@@ -333,13 +348,13 @@ class Analyzer:
         if not self.consumes:
             return None
         db = Path(entities_dir) / "mapper.db"
-        rows, windows, measured, legacy_runs = [], set(), set(), set()
+        rows, windows, measured, pulled = [], set(), set(), set()
         if db.is_file():
             con = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True)
             try:
+                # each table on its own: a store from before window_parsers (or an_win) has run_parsers only
                 for q, out in (("SELECT run, n FROM window_parsers", windows), ("SELECT run, n FROM an_win WHERE "
-                               "analyzer = ?", measured), ("SELECT run FROM run_parsers WHERE run NOT IN "
-                                                           "(SELECT run FROM window_parsers)", legacy_runs)):
+                               "analyzer = ?", measured), ("SELECT run FROM run_parsers", pulled)):
                     try:
                         out.update(tuple(r) if len(r) > 1 else r[0]
                                    for r in con.execute(q, (self.name,) if "?" in q else ()))
@@ -357,6 +372,7 @@ class Analyzer:
         seen = sum(n for _, v, n in rows if v == "seen")
         unread = {k: sum(n for _, v, n in rows if v == k) for k in UNREAD}
         failed_runs = {r for r, v, _ in rows if v == "failed"}
+        legacy_runs = pulled - {r for r, _ in windows}             # pulls with no window rows (older stores)
         missing = {w for w in windows - measured if w[0] not in failed_runs}
         missing_runs = {r for r, _ in missing} | (legacy_runs - failed_runs - {r for r, _ in measured})
         skipped = len(missing) + len(legacy_runs - failed_runs - {r for r, _ in measured})

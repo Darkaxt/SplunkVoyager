@@ -52,14 +52,23 @@ def _declaration_error(a):
         return f"its declaration cannot be checked ({type(e).__name__}: {e})"
 
 
+def _reserved():
+    """The incident report's own coverage rows: a module may not take one of their names."""
+    from voyager.analyzers.incident.coverage import MODULE_LABELS
+    return frozenset(MODULE_LABELS)
+
+
 def _take(mod, key, path, found):
     a = getattr(mod, "ANALYZER", None)
-    if not isinstance(a, Analyzer) or not a.name:
-        found[key] = BrokenAnalyzer(key, path, "defines no ANALYZER (an Analyzer instance with a name)")
+    if not isinstance(a, Analyzer) or not isinstance(a.name, str) or not a.name.strip():
+        found[key] = BrokenAnalyzer(key, path, "defines no ANALYZER (an Analyzer instance with a name: nonempty text)")
     elif a.name in found:
         found[key] = BrokenAnalyzer(key, path, f"analyzer name {a.name!r} is already used by {found[a.name]!r}")
     elif err := _declaration_error(a):
         found[key] = BrokenAnalyzer(key, path, err)
+    elif a.module and a.name in _reserved():
+        found[key] = BrokenAnalyzer(key, path, f"analyzer name {a.name!r} is reserved for the incident report's own "
+                                               "coverage row")
     else:
         found[a.name] = a
 
