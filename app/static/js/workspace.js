@@ -4085,15 +4085,16 @@
   }
 
   // E(f): what the report claims, each with the exact observed witnesses that support or oppose it
-  function witnessChip(w, role) {
+  function witnessChip(w, e) {
+    const why = [e.role, e.reason].filter((x) => x).join(": ");
     return el("button", {
       class: "dk-wit" + (S.focusW === w.id ? " on" : "") + (w.proof === "stored" ? "" : " noproof"),
       "data-w": w.id,
-      title: (w.summary || w.kind || "") + (role ? " (" + role + ")" : "") +
-        (w.proof === "stored" ? "" : " - proof not stored"),
+      title: (w.summary || w.kind || "") + (why ? " (" + why + ")" : "") +
+        (w.proof === "stored" ? " - proof " + w.ref : " - proof not stored"),
       onclick: (ev) => { ev.stopPropagation(); focusWitness(w.id); },
     }, w.id + " · " + utc(w.t, true) + " · " + (w.source || "—") + " · " + (w.summary || w.kind || "") +
-      (w.proof === "stored" ? "" : " · proof not stored"));
+      (why ? " · " + why : "") + (w.proof === "stored" ? "" : " · proof not stored"));
   }
 
   function renderClaims(host, snap) {
@@ -4101,14 +4102,15 @@
     if (!claims.length) return;
     const wm = new Map((snap.witnesses || []).map((w) => [w.id, w]));
     host.appendChild(el("div", { class: "dk-sec-title", text: "Claims and their evidence (" + claims.length + ")" }));
-    const status = { "shown": "SHOWN", "not shown": "NOT SHOWN", "against": "CONTRADICTED" };
+    const status = { "shown": "SHOWN", "not shown": "NOT SHOWN", "against": "CONTRADICTED", "possible": "POSSIBLE",
+      "not examined": "NOT EXAMINED" };
     for (const c of claims) {
       const side = (lbl, edges) => {
-        const ws = (edges || []).map((e) => [wm.get(e.w), e.role]).filter((x) => x[0]);
+        const ws = (edges || []).map((e) => [wm.get(e.w), e]).filter((x) => x[0]);
         return ws.length ? el("div", { class: "dk-claim-side" }, el("span", { class: "dk-ans-lbl", text: lbl }),
-          ...ws.map(([w, role]) => witnessChip(w, role))) : null;
+          ...ws.map(([w, e]) => witnessChip(w, e))) : null;
       };
-      host.appendChild(el("div", { class: "dk-claim st-" + c.status.replace(" ", "-"), "data-c": c.id },
+      host.appendChild(el("div", { class: "dk-claim st-" + c.status.replaceAll(" ", "-"), "data-c": c.id },
         el("div", { class: "dk-card-top" },
           el("span", { class: "badge b-claim", text: c.id + " · " + (status[c.status] || c.status) }),
           el("span", { class: "dk-card-title", text: c.text })),
@@ -4123,6 +4125,19 @@
     S.focusW = wid;
     const ep = (w.eps || []).find((e) => S.epMap.has(e));
     if (ep) selectEpisode(ep);                           // the canvas pans to it, the dock marks it
+    else {                                               // no episode: nothing stale stays selected
+      S.selected.clear();
+      S.primaryId = null;
+      S.selectedEpId = null;
+      S.selectedEdgeId = null;
+      renderInspector();
+      syncTlSelection();
+    }
+    if (w.t < S.tl.z0 || w.t > S.tl.z1) {                // outside the zoom: pan to it, same span
+      const span = S.tl.z1 - S.tl.z0;
+      S.tl.z0 = Math.max(S.tl.t0, Math.min(w.t - span / 2, S.tl.t1 - span));
+      S.tl.z1 = Math.min(S.tl.t1, S.tl.z0 + span);
+    }
     setPlayhead(w.t);
     for (const n of $$(".dk-wit")) n.classList.toggle("on", n.getAttribute("data-w") === wid);
   }

@@ -908,6 +908,7 @@ body:has(#ws) .container, body:has(#ws) main { max-width: none !important; margi
 .dk-claim { border: 1px solid var(--ws-border); border-left: 3px solid var(--ws-muted); border-radius: 6px; padding: 7px 9px; margin-bottom: 6px; }
 .dk-claim.st-shown { border-left-color: var(--ws-high); }
 .dk-claim.st-against { border-left-color: var(--ws-accent); }
+.dk-claim.st-possible { border-left-color: #f59e0b; border-left-style: dashed; }
 .dk-claim-side { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; margin-top: 4px; }
 .dk-claim-side .dk-ans-lbl { margin: 0 2px 0 0; }
 .dk-wit { font: 11px ui-monospace, monospace; color: var(--ws-text); background: transparent; border: 1px solid var(--ws-border); border-radius: 4px; padding: 2px 6px; cursor: pointer; text-align: left; }
