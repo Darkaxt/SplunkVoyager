@@ -501,6 +501,28 @@ class SummaryPartsTest(unittest.TestCase):
         s = self.step(1, "Credential in clear", [text])
         self.assertEqual(incident.cred_kinds([s]), ["password of CORP\\jdoe"])
 
+    def test_a_secret_given_to_a_command_option_after_a_space_is_masked(self):
+        # the space-separated forms the key=value and key: value rules leave: --token val, --password val, and -p
+        # val when the same command gives an account (-u, -U, --user) or runs sshpass
+        from voyager import pivot_graph
+        from voyager.analyzers import incident
+        for raw, secret, kept in (
+                ("tool --token 0a1b2c3d4e5f --password Winter2026 --api-key k-1234 run", "Winter2026",
+                 "tool --token **** --password **** --api-key **** run"),
+                ("psexec \\\\host01 -u EXAMPLE\\bob -p Summer2026! cmd.exe", "Summer2026!",
+                 "-u EXAMPLE\\bob -p **** cmd.exe"),
+                ("sshpass -p Autumn2026 ssh bob@host01", "Autumn2026", "sshpass -p **** ssh"),
+                ("mysql -u root --password hunter2x -h db01", "hunter2x", "--password **** -h db01")):
+            with self.subTest(raw=raw):
+                text = incident.mask(raw)
+                self.assertNotIn(secret, text)
+                self.assertIn(kept, text)
+                self.assertNotIn(secret, pivot_graph.redact(raw))      # the one masker the app uses everywhere
+        for raw in ("mkdir -p /tmp/work", "ssh -p 2222 bob@host01", "tool --password $pw",
+                    "Set-LocalUser -Password (Read-Host -AsSecureString)", "tool --token-file /etc/t.txt"):
+            with self.subTest(raw=raw):
+                self.assertEqual(incident.mask(raw), raw)               # not a secret: never masked
+
     def test_a_password_field_is_named_by_the_account_beside_it(self):
         # field digest v21: '… password":"****","username":"x:…' read "password on <hosts>", no account named
         from voyager.analyzers import incident
@@ -589,6 +611,22 @@ class AlertPhaseTest(unittest.TestCase):
                  "Unusual TLS version": "network"}
         got = {sig: incident.phase_of({"rule": "ids.alert", "signature": sig}) for sig in cases}
         self.assertEqual(got, cases)
+
+
+class PersistencePhaseTest(unittest.TestCase):
+    def test_only_a_web_shell_reads_as_a_web_shell(self):
+        # a service installed is a Windows service (T1543.003); a PowerShell autostart (scheduled task, service, WMI
+        # event subscription, Run key) is its own techniques; T1505.003 and "web roots" stay with web shells
+        from voyager.analyzers import incident
+        service = incident.PHASE[incident.phase_of({"rule": "win.service"})]
+        self.assertEqual(service[1:3], ("Persistence", "T1543.003"))
+        self.assertIn("binary path", service[3])
+        auto = incident.PHASE[incident.phase_of({"rule": "ps.persistence"})]
+        self.assertEqual(auto[1:3], ("Persistence", "T1053.005, T1543.003, T1546.003, T1547.001"))
+        self.assertIn("Run keys", auto[3])
+        for p in (service, auto):
+            self.assertNotIn("web roots", p[3])
+        self.assertEqual(incident.PHASE[incident.phase_of({"rule": "web.shell"})][2], "T1505.003")
 
 
 class IndicatorGroupsTest(unittest.TestCase):

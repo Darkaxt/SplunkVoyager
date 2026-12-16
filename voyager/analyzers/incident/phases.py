@@ -25,6 +25,12 @@ PHASES = (
     ("account", "Account manipulation", "T1098",
      "Check who added whom to which group or role and whether the account then used the new rights; remove the "
      "memberships and roles that were not expected."),
+    ("service", "Persistence", "T1543.003",
+     "Check each installed service's binary path, who installed it and whether it was expected; stop and remove the "
+     "services that were not."),
+    ("autostart", "Persistence", "T1053.005, T1543.003, T1546.003, T1547.001",
+     "Inspect the host for the scheduled tasks, services, WMI event subscriptions and Run keys the commands created; "
+     "remove those that were not expected."),
     ("credentials", "Credential access", "T1552",
      "Rotate every credential and key that appeared in clear, and stop the source from logging them."),
     ("exfil", "Collection and exfiltration", "T1560, T1048",
@@ -53,10 +59,10 @@ RULE_PHASE = {"web.sqli": "access", "web.traversal": "access", "web.xss": "acces
               "win.group": "account", "win.rc4": "credentials", "win.kerb.asrep": "credentials",
               "win.kerb.delegation": "access", "win.kerb.ntlmv1": "credentials",
               "win.task": "persistence",
-              "win.service": "persistence", "win.webshell": "execution", "unix.sudo": "execution",
+              "win.service": "service", "win.webshell": "execution", "unix.sudo": "execution",
               "unix.revshell": "execution", "unix.tmpexec": "execution", "leak.token": "credentials",
               "ps.encoded": "execution", "ps.cradle": "execution", "ps.evasion": "execution",
-              "ps.creds": "credentials", "ps.lateral": "execution", "ps.persistence": "persistence",
+              "ps.creds": "credentials", "ps.lateral": "execution", "ps.persistence": "autostart",
               "ps.discovery": "follow",
               "ocsf.finding": "access",
               "auth.guessing": "guessing", "auth.valid": "valid", "auth.external_ip": "access",

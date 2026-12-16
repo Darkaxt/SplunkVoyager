@@ -73,7 +73,7 @@ __all__ = ["actions", "_AFTER_MASK", "_AKID", "_amount", "ANALYZER", "_asset", "
 
 # the report's format: raised when a release changes what the report says, so opening an investigation writes its
 # report again once (L6); not the app version, so an unrelated update rewrites nothing
-REPORT_VERSION = 87                       # secrets read or changed, role and group grants, special-privilege logons (module 3)
+REPORT_VERSION = 88                       # a service installed and an autostart their own techniques; secrets after an option's space masked
 
 
 class Incident(Analyzer):

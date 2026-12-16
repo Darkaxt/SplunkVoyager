@@ -48,6 +48,7 @@ def mask(text):
     from voyager.analyzers.incident import fields
 
     text = fields.protect(text, _SECRET)
+    text = pivot_graph.RE_SECRET_OPT.sub(lambda m: m.group(1) + "****", text)
     text = pivot_graph.RE_USEROPT.sub(lambda m: m.group(1) + "****", text)
     text = pivot_graph.redact(text)
     text = _KEY.sub(lambda m: f"{m.group(1)} [key material removed] {m.group(3)}".rstrip(), text)

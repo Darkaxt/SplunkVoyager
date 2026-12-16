@@ -1519,7 +1519,20 @@ RE_USEROPT = re.compile(r"""((?<![\w-])(?:-u|--user)(?:\s+|=|,\s*)['"]?(?!\d+:\d
                         r"""(?!\*{3}|REDACTED)([^\s'",]+)""")
 
 
+# a secret given to a command option after a space (the key=value and key: value forms are RE_SECRETS'): a long
+# option naming a password, secret, token or key (--token val, --password val), or -p when the same command gives an
+# account with -u, -U or --user (not a curl user:password, which RE_USEROPT masks) or runs sshpass. A value starting
+# with -, $ or ( is another option, a variable or an expression, not the secret. Group 1 is the option and the space,
+# group 2 the secret.
+RE_SECRET_OPT = re.compile(
+    r"""((?<![\w-])--?(?i:password|passwd|pass|pwd|secret|client[-_]?secret|token|auth[-_]?token|access[-_]?token"""
+    r"""|api[-_]?key|access[-_]?key)\s+"""
+    r"""|(?:(?<![\w-])(?:-[uU]|--user)\s+[^\s:;|&]+\s+(?:[^\s;|&]+\s+)*?|\bsshpass\s+)-p\s+)"""
+    r"""(?![-$(])(?!\*{3}|REDACTED)("[^"]*"|'[^']*'|[^\s;|&]+)""")
+
+
 def redact(text):
+    text = RE_SECRET_OPT.sub(r"\1REDACTED", text)
     text = RE_USEROPT.sub(r"\1REDACTED", text)
     text = RE_USERINFO.sub(r"\1REDACTED@", text)
     return RE_SECRETS.sub(lambda m: f"{m.group(1)}{m.group(2)}REDACTED", text)
