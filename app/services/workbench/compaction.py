@@ -40,6 +40,10 @@ def storage_info(slug, *, summary=False):
     info = storage_compact.inspect_investigation(d, verify=False, allow_stale=bool(reason), summary=summary)
     info["busy"] = bool(reason)
     info["busy_reason"] = reason
+    if reason and summary and info.get("conversion_runs"):
+        active = list(_jobs._active_jobs(d))
+        if len(active) == 1 and active[0]["kind"] == "compact" and not (d / rebuild.MARK).exists():
+            info["stop_compact"] = active[0]["id"]
     info["interrupted_recovery"] = storage_compact.unproven_job_undo(d / "entities")
     if info["interrupted_recovery"]:
         info["recovery_pending"] = False      # never offer owner disposal of an unproven round
@@ -82,7 +86,7 @@ def start_compact(slug, convert=False):
         return _spawn_compact(d, automatic=False, convert=bool(convert)).name
 
 
-def discard_convert_stage(slug, run):
+def discard_convert_stage(slug, run, *, stamp=None):
     """Discard the pre-install conversion stage of one network run of the investigation, the owner's confirmed
     choice (#81). Refused while a job works on the investigation; the storage module refuses the rest."""
     from voyager import storage_compact
@@ -95,7 +99,9 @@ def discard_convert_stage(slug, run):
         reason = _jobs._busy_reason(d)
         if reason:
             raise RuntimeError(f"Discarding is unavailable while {reason}.")
-        res = storage_compact.discard_convert_stage(nd)
+        if storage_compact.unproven_job_undo(d / "entities"):
+            raise RuntimeError("Wait for the interrupted round to be recovered before discarding.")
+        res = storage_compact.discard_convert_stage(nd, stamp=stamp)
     if not res["ok"]:
         raise RuntimeError(f"Not discarded: {res['reason']}")
     return res
@@ -210,6 +216,8 @@ def _compact_job(p, stop_event, log, *, recovery_only=False):
     stop_event = stop_event if stop_event is not None else threading.Event()
     with rebuild.admission(p):
         if (p / rebuild.MARK).exists() or stop_event.is_set() or _jobs._busy_reason(p):
+            return {"busy": True}
+        if not recovery_only and _user_stopped(p):  # inspection can predate the user's Stop
             return {"busy": True}
         if recovery_only and not _needs_recovery(p):
             return {"busy": True}

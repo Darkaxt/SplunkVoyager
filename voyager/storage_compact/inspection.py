@@ -366,11 +366,13 @@ def _inspect_investigation_now(inv: Path, verify: bool = True, *, summary=False)
                         # under the lock, including opening each ZIP directory, before removing a single file.
                         try:
                             owned, unknown = network_stream.convert_scratch(d, verify_source=False)
+                            stamp = _staging.stage_stamp(d, owned) if not unknown else None
                             marked = (d / network_stream.CONVERT_DIR / "source.json") in owned
                             reason = "unknown files" if unknown else "" if marked else "missing source marker"
                         except (OSError, ValueError) as exc:
                             reason = str(exc) if isinstance(exc, ValueError) else "stage unavailable"
-                        run["discard_preview"] = {"ok": not reason, "freed_bytes": sb, "reason": reason}
+                        run["discard_preview"] = {"ok": not reason, "freed_bytes": sb, "reason": reason,
+                                                  "stamp": stamp if not reason else None}
                     else:
                         run["discard"] = _staging.discard_convert_stage(d, check_only=True, lock_held=True)
                 settle = settle or state in ("installing", "cleaning")     # recovery, or a proven removal to finish

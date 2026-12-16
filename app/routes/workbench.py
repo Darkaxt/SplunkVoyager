@@ -675,7 +675,7 @@ def api_discard_stage(slug):
     if body.get("confirm") != "discard-stage":
         return _err(ValueError("Confirm the discard first."))
     try:
-        return jsonify({"status": "ok", **wb.discard_convert_stage(slug, str(body.get("run") or ""))})
+        return jsonify({"status": "ok", **wb.discard_convert_stage(slug, str(body.get("run") or ""), stamp=body.get("stamp"))})
     except (ValueError, FileNotFoundError) as e:
         return _err(e)
     except RuntimeError as e:

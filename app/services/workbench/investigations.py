@@ -213,6 +213,10 @@ def impact(slug, action, jid=None, values=None, earliest=None, latest=None):
         st = _jobs.job_status(d, jid, tail=0)
         title = st.get("title") or jid
         if action == "stop":
+            if st.get("kind") == "compact":
+                return {"title": f"Stop “{title}”?", "token": f"stop:{jid}", "label": "Stop compaction", "lines": [
+                    "Uncommitted pruning rolls back. Committed work must finish verification before the job exits.",
+                    "Automatic compaction stays paused until you resume or start Compact. Recovery is still allowed."]}
             n = _searches(d, jid)
             return {"title": f"Stop “{title}”?", "token": f"stop:{jid}", "label": "Stop job", "lines": [
                 (f"{n} Splunk search(es) in progress are cancelled." if n else "Its current step is interrupted."),

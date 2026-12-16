@@ -147,12 +147,14 @@ def _compact_auth_blocks(con: sqlite3.Connection, tables: set[str], anom_hours: 
     a = st.get("auth")
     if a is None:
         ids = [r[0] for r in con.execute("SELECT id FROM auth_block ORDER BY tmin, id")]
-        fft, last = protect._auth_first_pass(con, ids)
+        fft, last = protect._auth_first_pass(con, ids, check=st.get("check"))
         a = st["auth"] = {"ids": ids, "pos": 0, "fft": fft, "last": last, "seen": {}, "seen_as": set()}
     first_fail_t, last_pos, seen_counts, seen_acct_src = a["fft"], a["last"], a["seen"], a["seen_as"]
     page = int(con.execute("PRAGMA page_size").fetchone()[0] or 4096)
     stripped = 0
     while a["pos"] < len(a["ids"]):
+        if st.get("check"):
+            st["check"]()
         bid = a["ids"][a["pos"]]
         row = con.execute("SELECT * FROM auth_block WHERE id = ?", (bid,)).fetchone()
         if row is None:
@@ -287,7 +289,13 @@ def _compact_mapper_db_locked(ed: Path, db_path: Path, *, pre_swap_check=None, s
             con.execute(f"PRAGMA busy_timeout={BUSY_TIMEOUT_S * 1000}")
             con.execute(f"PRAGMA cache_size=-{CACHE_BYTES // 1024}")   # dirty pages spill to the measured log
             db_id = recovery._ensure_db_id(con)
-            _prune_rounds(con, ed, db_id, undo_path, wal, r, log, pre_swap_check=pre_swap_check)
+            try:
+                _prune_rounds(con, ed, db_id, undo_path, wal, r, log, pre_swap_check=pre_swap_check)
+            except locking.StopRequested:
+                if con.in_transaction:
+                    con.execute("ROLLBACK")
+                r.update(aborted=True, stopped=True, rolled_back=True, reason=locking._stop_reason(pre_swap_check, r["rounds"]))
+                log(r["reason"])
             if r.get("stopped"):
                 r["reusable_bytes"] = (con.execute("PRAGMA freelist_count").fetchone()[0]
                                        * con.execute("PRAGMA page_size").fetchone()[0])
@@ -339,6 +347,7 @@ def _compact_mapper_db_locked(ed: Path, db_path: Path, *, pre_swap_check=None, s
 def _prune_rounds(con: sqlite3.Connection, ed: Path, db_id: str, undo_path: Path, wal: Path, r: dict, log,
                   *, pre_swap_check=None) -> None:
     """The pruning rounds (see compact_mapper_db). Fills `r`."""
+    check = pre_swap_check.check_stop if isinstance(pre_swap_check, locking.JobCheck) else None
     state: dict = {}
     parity_before = proof = inv_base = None
     rows_base: dict = {}
@@ -354,6 +363,8 @@ def _prune_rounds(con: sqlite3.Connection, ed: Path, db_id: str, undo_path: Path
             r.update(aborted=True, stopped=True, reason=locking._stop_reason(pre_swap_check, rnd))
             log(r["reason"])
             return
+        if check:
+            check(force=True)
         busy, frames, done = reclaim._checkpoint(con)
         if busy or frames != done:
             r.update(aborted=True, reason=("database busy (another connection kept its log in use); "
@@ -382,7 +393,8 @@ def _prune_rounds(con: sqlite3.Connection, ed: Path, db_id: str, undo_path: Path
         if replan:
             tables = {t[0] for t in con.execute("SELECT name FROM main.sqlite_master WHERE type='table'")}
             memo = {}
-            anom_hours, anom_windows, anom_ok = protect._anomalous_context(ed, con, tables, memo)
+            with locking.reversible_sql(con, pre_swap_check):
+                anom_hours, anom_windows, anom_ok = protect._anomalous_context(ed, con, tables, memo)
             if not anom_ok:
                 con.execute("ROLLBACK")
                 r.update(aborted=True, failed=True, reason="anomaly analysis unavailable (fail-closed protection)")
@@ -391,7 +403,9 @@ def _prune_rounds(con: sqlite3.Connection, ed: Path, db_id: str, undo_path: Path
             errs: list = []
             phase = "report check before pruning"
             progress.stage(phase, done=rnd)
-            parity_before = parity._report_parity_digest(ed, errs, memo=memo, phase=phase)
+            parity_before = parity._report_parity_digest(ed, errs, memo=memo, phase=phase, check=check)
+            if check:
+                check(force=True)
             if parity_before is None:
                 con.execute("ROLLBACK")
                 why = ", ".join(errs) or "no report"
@@ -400,9 +414,11 @@ def _prune_rounds(con: sqlite3.Connection, ed: Path, db_id: str, undo_path: Path
                     f"report could not be checked before round {rnd + 1} ({why}); the earlier rounds were kept"))
                 log(f"Skipping mapper.db pruning: {r['reason']}")
                 return
-            proof = parity._protected_proof_snapshot(con, tables, anom_hours, anom_windows)
-            inv_base = parity._invariant_counts(con, tables)
-            rows_base = parity._pruned_counts(con, tables)
+            progress.stage("checking protected examples", done=rnd)
+            with locking.reversible_sql(con, pre_swap_check):
+                proof = parity._protected_proof_snapshot(con, tables, anom_hours, anom_windows, check=check)
+                inv_base = parity._invariant_counts(con, tables)
+                rows_base = parity._pruned_counts(con, tables)
             state = {"cand_made": state.get("cand_made")}      # plan again from what is there now
         state["touched_groups"], state["touched_blocks"] = set(), set()
         progress.stage(f"pruning round {rnd + 1}", done=rnd)
@@ -421,32 +437,36 @@ def _prune_rounds(con: sqlite3.Connection, ed: Path, db_id: str, undo_path: Path
                 return v
 
             def room(est: int) -> bool:
+                if check:
+                    check()
                 if used[0] and measure() + CACHE_BYTES + est > budget:
                     return False
                 used[0] += 1
                 used[1] += est
                 return True
 
-            kd = _compact_kind_ex(con, tables, anom_hours, anom_windows, undo=undo, room=room, state=state)
-            ad = 0
-            if state.get("kind_done") and state.get("orph_done"):
-                ad = _compact_auth_blocks(con, tables, anom_hours, undo=undo, room=room, state=state)
-            finished = bool(state.get("kind_done") and state.get("orph_done") and state.get("auth_done"))
-            round_id = undo.con.execute("SELECT v FROM u_meta_info WHERE k = 'round'").fetchone()[0]
-            recovery._set_meta_with_undo(con, undo, "compact_round", round_id)
-            recovery._set_meta_with_undo(con, undo, "compacted_at", str(time.time()))
-            if finished:
-                recovery._set_meta_with_undo(con, undo, "compacted_version", str(COMPACT_VERSION))
-            inv_after = parity._invariant_counts(con, tables)
-            touched_g, touched_b = state["touched_groups"], state["touched_blocks"]
-            sub = {"kind_ex": {k: v for k, v in proof["kind_ex"].items() if k[:3] in touched_g},
-                   "auth_raw": {k: v for k, v in proof["auth_raw"].items() if k[0] in touched_b}}
-            proof_ok, proof_err = parity._verify_protected_proof(con, tables, sub)
-            rows_after = parity._pruned_counts(con, tables)
-            unrecorded = {t: rows_base[t] - rows_after[t] - undo.n.get(t, 0) for t in rows_base}
-            if proof_ok and any(unrecorded.values()):
-                # Every removed row must be in the undo: this also catches a removal outside the checked groups.
-                proof_ok, proof_err = False, f"rows removed without an undo record ({unrecorded})"
+            with locking.reversible_sql(con, pre_swap_check):
+                state["check"] = check
+                kd = _compact_kind_ex(con, tables, anom_hours, anom_windows, undo=undo, room=room, state=state)
+                ad = 0
+                if state.get("kind_done") and state.get("orph_done"):
+                    ad = _compact_auth_blocks(con, tables, anom_hours, undo=undo, room=room, state=state)
+                finished = bool(state.get("kind_done") and state.get("orph_done") and state.get("auth_done"))
+                round_id = undo.con.execute("SELECT v FROM u_meta_info WHERE k = 'round'").fetchone()[0]
+                recovery._set_meta_with_undo(con, undo, "compact_round", round_id)
+                recovery._set_meta_with_undo(con, undo, "compacted_at", str(time.time()))
+                if finished:
+                    recovery._set_meta_with_undo(con, undo, "compacted_version", str(COMPACT_VERSION))
+                inv_after = parity._invariant_counts(con, tables)
+                touched_g, touched_b = state["touched_groups"], state["touched_blocks"]
+                sub = {"kind_ex": {k: v for k, v in proof["kind_ex"].items() if k[:3] in touched_g},
+                       "auth_raw": {k: v for k, v in proof["auth_raw"].items() if k[0] in touched_b}}
+                proof_ok, proof_err = parity._verify_protected_proof(con, tables, sub)
+                rows_after = parity._pruned_counts(con, tables)
+                unrecorded = {t: rows_base[t] - rows_after[t] - undo.n.get(t, 0) for t in rows_base}
+                if proof_ok and any(unrecorded.values()):
+                    # Every removed row must be in the undo: this also catches a removal outside the checked groups.
+                    proof_ok, proof_err = False, f"rows removed without an undo record ({unrecorded})"
             if inv_after != inv_base or not proof_ok:
                 con.execute("ROLLBACK")
                 undo.remove()
@@ -456,6 +476,8 @@ def _prune_rounds(con: sqlite3.Connection, ed: Path, db_id: str, undo_path: Path
                 return
             measure()
             undo.commit()
+            if check:
+                check(force=True)
             con.execute("COMMIT")
             committed = True
             measure()

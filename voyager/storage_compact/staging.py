@@ -3,12 +3,22 @@ reached its install. Its own files go (the marker last, so an interrupted discar
 refuses the discard before a file is touched. Whole-case rebuilds use network_stream.convert_scratch directly."""
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 
 from voyager.storage_compact import locking
 
 
-def discard_convert_stage(run_dir, *, check_only=False, lock_held=False) -> dict:
+def stage_stamp(nd, owned):
+    """Bind a delayed confirmation to this generation, without reading the stream database."""
+    h = hashlib.sha256()
+    for path in sorted(owned):
+        stat = path.stat()
+        h.update(repr((path.relative_to(nd).as_posix(), stat.st_ino, stat.st_size, stat.st_mtime_ns)).encode())
+    return h.hexdigest()
+
+
+def discard_convert_stage(run_dir, *, check_only=False, lock_held=False, stamp=None) -> dict:
     """{ok, removed, kept_unknown, freed_bytes, reason}: removed lists the run-relative files that go (or would go,
     check_only), kept_unknown what is not the conversion's. Refused, with nothing touched, unless the stage was read
     from the run's export as it is now, no conversion record or earlier-results folder is there, no link is on the
@@ -24,6 +34,8 @@ def discard_convert_stage(run_dir, *, check_only=False, lock_held=False) -> dict
     def verdict():
         try:
             owned, unknown = network_stream.convert_scratch(nd, verify_source=True)
+            if stamp is not None and stamp != stage_stamp(nd, owned):
+                raise ValueError("conversion scratch changed; review it again before discarding")
         except ValueError as e:
             return None, {"ok": False, "removed": [], "kept_unknown": [], "freed_bytes": 0, "reason": str(e)}
         res = {"ok": not unknown, "removed": [rel(p) for p in owned], "kept_unknown": [rel(p) for p in unknown],

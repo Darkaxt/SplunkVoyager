@@ -3,7 +3,10 @@ job reads at its safe points."""
 from __future__ import annotations
 
 import os
+import sqlite3
 import threading
+import time
+from contextlib import contextmanager
 from pathlib import Path
 
 from voyager import jobrun, progress
@@ -154,6 +157,28 @@ def is_compaction_locked(path: Path) -> bool:
 UPDATE_YIELD_REASON = "an update is waiting"
 
 
+class StopRequested(Exception):
+    """Cancel reversible work only. Never interrupt a commit, undo or post-commit proof."""
+
+
+@contextmanager
+def reversible_sql(con, check):
+    if not isinstance(check, JobCheck):
+        yield
+        return
+    check.check_stop(force=True)
+    con.set_progress_handler(check.stop_pending, 10000)
+    try:
+        yield
+    except sqlite3.OperationalError as exc:
+        if getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_INTERRUPT and check.reason:
+            raise StopRequested from exc
+        raise
+    finally:
+        con.set_progress_handler(None, 0)
+    check.check_stop(force=True)
+
+
 class JobCheck:
     """Cooperative stop requests are only read at compaction's safe points."""
 
@@ -162,6 +187,21 @@ class JobCheck:
         self.reason = ""
         self.competing = False
         self.unit_done = False
+        self._next_probe = 0.0
+
+    def stop_pending(self, *, force=False):
+        # Poll only the tiny request file, not the case's job history, in hot loops.
+        now = time.monotonic()
+        if not self.reason and (force or now >= self._next_probe):
+            self._next_probe = now + 0.2
+            reason = jobrun.optional(self.jd / "yield.json").get("reason")
+            if reason and reason != UPDATE_YIELD_REASON:
+                self.reason = reason
+        return bool(self.reason)
+
+    def check_stop(self, *, force=False):
+        if self.stop_pending(force=force):
+            raise StopRequested
 
     def completed_unit(self):
         self.unit_done = True

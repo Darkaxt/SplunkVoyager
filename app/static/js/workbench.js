@@ -298,6 +298,34 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
     };
     const details = $('#inv-storage-details'), extra = $('#inv-storage-extra');
     let storageRevision = 0;
+    let pendingDiscard = null, discarding = false;
+    async function discardScratch({run, stamp}) {
+      // Consume the confirmation once, even if the response is lost. No retry on a later poll.
+      pendingDiscard = null;
+      discarding = true;
+      storageRevision++;
+      extra.textContent = ' Checking the export before discard…';
+      try {
+        const result = await api(`${base}/storage/discard-stage`, {run, stamp, confirm: 'discard-stage'});
+        extra.textContent = ` Discarded ${fmtBytes(result.freed_bytes)} of conversion scratch.`;
+      } catch (e) {
+        extra.textContent = ` Discard not confirmed: ${e.message}. Check storage before trying again.`;
+      } finally {
+        discarding = false;
+        await storageInFlight;
+        loadStorage();
+      }
+    }
+    function finishPendingDiscard(inv) {
+      if (!pendingDiscard) return;
+      const job = inv.jobs.find(j => j.id === pendingDiscard.job && j.kind === 'compact');
+      if (job && ACTIVE.has(job.status)) return;
+      if (job && ['stopped', 'done'].includes(job.status)) discardScratch(pendingDiscard);
+      else {
+        pendingDiscard = null;
+        extra.textContent = ' Discard cancelled: compaction did not exit cleanly. Check storage again.';
+      }
+    }
     const loadStorageNow = async () => {
       const box = $('#inv-storage'), btn = $('#inv-compact'), cbtn = $('#inv-convert'), rrec = $('#inv-report-recovery');
       if (!box) return;
@@ -357,25 +385,30 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
           if (dv && !dv.ok) box.append(`; conversion scratch of ${r.run} kept: ${dv.reason}`);
           if (!dv || !dv.ok) continue;
           const db = document.createElement('button');
-          db.textContent = `Discard conversion scratch of ${r.run}…`;
-          db.disabled = !!s.busy || !!s.interrupted_recovery;
-          if (s.busy) db.title = `Unavailable while ${s.busy_reason}`;
+          const job = s.stop_compact;
+          const label = job ? 'Stop and discard' : 'Discard';
+          db.textContent = pendingDiscard?.run === r.run ? 'Waiting for compaction to stop…' : `${label} conversion scratch of ${r.run}…`;
+          db.disabled = !!pendingDiscard || discarding || (s.busy ? !job || !dv.stamp : !!s.interrupted_recovery);
+          if (s.busy && !job) db.title = `Unavailable while ${s.busy_reason}`;
           db.onclick = async () => {
-            const ok = await vConfirm({title: 'Discard the conversion scratch?', label: 'Discard', lines: [
-              `Network run ${r.run}: its unfinished conversion's working files (${fmtBytes(dv.freed_bytes)}) are deleted.`,
-              'The run\'s export and its current results stay as they are; a later conversion starts that run again from the start.',
-              'The original export is checked before deletion. A changed export or unknown file stops the discard.']});
-            if (!ok) return;
+            const ok = await vConfirm({title: `${label} conversion scratch?`, label, lines: [
+              ...(job ? ['Stop compaction first. Keep this page open for cleanup; closing or reloading cancels the pending discard.'] : []),
+              `Network run ${r.run}: delete only its unfinished conversion files (${fmtBytes(dv.freed_bytes)}).`,
+              'The export and current results stay. A later conversion starts this run again from the start.',
+              'A changed export, changed scratch or unknown file stops the discard.']});
+            if (!ok || pendingDiscard || discarding) return;
             db.disabled = true;
-            db.textContent = 'Checking the export before discard…';
+            const request = {run: r.run, stamp: dv.stamp, job};
+            if (!job) return discardScratch(request);
             try {
-              const result = await api(`${base}/storage/discard-stage`, {run: r.run, confirm: 'discard-stage'});
+              await api(`${base}/jobs/${encodeURIComponent(job)}/stop`, {confirm: `stop:${job}`});
+              pendingDiscard = request;
               storageRevision++;
-              extra.textContent = ` Discarded ${fmtBytes(result.freed_bytes)} of conversion scratch.`;
-              await storageInFlight;
-              loadStorage();
-            }
-            catch (e) { notice(e.message); db.textContent = `Discard conversion scratch of ${r.run}…`; db.disabled = false; }
+              db.textContent = 'Waiting for compaction to stop…';
+              extra.textContent = ' Stop requested. Keep this page open to discard after the worker exits.';
+              force = true;
+              refresh();
+            } catch (e) { notice(e.message); db.disabled = false; }
           };
           box.append(' ', db);
         }
@@ -431,6 +464,7 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
     // Database-wide estimates and parser checks are optional. Never replace the live sizes or scratch controls
     // with an older inspection result, including when a job finishes or a discard completes meanwhile.
     if (details) details.onclick = async () => {
+      if (pendingDiscard || discarding) return;
       const revision = storageRevision;
       details.disabled = true;
       extra.textContent = ' Checking database and parsers…';
@@ -1182,11 +1216,11 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
             <div class="muted" style="font-size:11.5px">${j.progress.done}/${j.progress.total} Splunk windows</div>` : '';
           return `<tr><td><b>${esc(j.title)}</b><div class="muted mono" style="font-size:11.5px">${esc(j.kind)} · ${esc(j.id)}</div>
               ${j.error ? `<div class="err">${esc(j.error)}</div>` : ''}${j.kind === 'compact' ? `<div class="muted" data-compact-job="${esc(j.id)}"></div>` : ''}${j.rebuild_result ? `<div class="muted" data-rebuild-job="${esc(j.id)}"></div>` : ''}</td>
-            <td>${badge(j.status)}${j.waiting_reason ? `<div class="muted">${esc(j.waiting_reason)}</div>` : ''}</td>
+            <td>${badge(j.stop_requested ? 'stopping' : j.status)}${j.waiting_reason ? `<div class="muted">${esc(j.waiting_reason)}</div>` : ''}</td>
             <td>${j.status === 'done' ? `<span class="muted">${j.steps.length} steps</span>` : `${Math.min(j.step + 1, j.steps.length)}/${j.steps.length} ${esc(stepName)}`}${stageHtml(j, inv._at)}${pr}</td>
             <td class="mono nowrap muted">${esc(fmt(j.started))}</td><td class="mono nowrap muted">${esc(fmt(j.ended))}</td>
             <td class="nowrap">
-              ${running ? `<button class="danger" data-act="stop" data-j="${esc(j.id)}">Stop</button>` : ''}
+              ${j.stop_requested ? '<button disabled>Stopping…</button>' : running ? `<button class="danger" data-act="stop" data-j="${esc(j.id)}">Stop</button>` : ''}
               ${['failed', 'interrupted', 'stopped'].includes(j.status) ? `<button data-act="resume" data-j="${esc(j.id)}">Resume</button>` : ''}
               <button data-log="${esc(j.id)}">${openLogs.has(j.id) ? 'Hide log' : 'Log'}</button>
               ${!running && j.kind !== 'reanalysis' ? `<button class="danger" data-act="delete" data-j="${esc(j.id)}" title="${j.kind === 'network' ? 'Remove this run: its log, export, report and re-analyses' : 'Remove this job and its log'}">✕</button>` : ''}
@@ -1200,8 +1234,13 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
       const a = e.target.closest('[data-act]');
       if (!a) return;
       a.disabled = true;
-      try { await apiC(`${base}/jobs/${a.dataset.j}/${a.dataset.act}`, {}); } catch (err) { notice(err.message); }
-      a.disabled = false; force = true; refresh();
+      try {
+        const accepted = await apiC(`${base}/jobs/${a.dataset.j}/${a.dataset.act}`, {});
+        const stopping = accepted && a.dataset.act === 'stop' && last?.jobs.some(j => j.id === a.dataset.j && j.kind === 'compact');
+        if (stopping) a.textContent = 'Stopping…';
+        else a.disabled = false;
+      } catch (err) { notice(err.message); a.disabled = false; }
+      force = true; refresh();
     });
 
     // A section is only redrawn when its content changed, and never while you are selecting text in it.
@@ -1257,7 +1296,8 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
         if (!detail || selecting(detail)) continue;
         const o = j.outcome;
         const parts = [j.meta?.by === 'automatic' ? 'Automatic' : 'Manual'];
-        if (j.yield_reason) parts.push(`Stopping at a safe point: ${j.yield_reason}`);
+        if (j.stop_requested) parts.push('Stop requested. Committed work must finish verification; an older worker may finish its current step.');
+        else if (j.yield_reason) parts.push(`Stopping at a safe point: ${j.yield_reason}`);
         if (j.recovered || o?.recovered) parts.push('Interrupted round recovered');
         if (o) {
           parts.push(`${fmtBytes(o.reclaimed_bytes)} returned to disk; ${fmtBytes(o.reusable_bytes)} reusable inside the database`);
@@ -1292,6 +1332,12 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
     }
     function render(inv) {
       if (!inv) return;
+      const activeCompact = data => data.jobs.find(j => j.kind === 'compact' && ACTIVE.has(j.status))?.id;
+      if (last && activeCompact(last) !== activeCompact(inv)) {
+        storageRevision++;
+        if (storageInFlight) storageInFlight.then(loadStorage);
+        else loadStorage();
+      }
       last = inv;
       renderSuggested(inv, force);
       setHtml($('#em-state'), entityHtml(inv));
@@ -1320,7 +1366,7 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
         // ask with the tag of the last answer (none after an action: its result is wanted at once)
         const r = await fetch(base, {
           cache: 'no-store',
-          headers: etag && !force ? {'If-None-Match': etag} : {},
+          headers: etag && !force && !pendingDiscard ? {'If-None-Match': etag} : {},
           signal: ctrl ? ctrl.signal : undefined,
         });
         if (r.status === 304) {        // nothing changed: the page already shows it
@@ -1336,6 +1382,7 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
         inv._at = Date.now();          // when the elapsed times in it were measured
         // full logs for the open ones
         await Promise.all(inv.jobs.filter(j => openLogs.has(j.id)).map(async j => { j.log = await api(`${base}/jobs/${j.id}/log?tail=400`); }));
+        finishPendingDiscard(inv);
         render(inv);
         failStreak = 0;
         lastOk = new Date();

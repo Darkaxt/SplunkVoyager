@@ -217,15 +217,17 @@ def _rewrite_incremental(db_path: Path, *, pre_swap_check=None, swap_lock=None, 
             con.execute("COMMIT")                       # the exclusive lock stays with this connection
             # what the copy and the store must hold afterwards: the original's counts, read under the same lock
             tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-            counts = parity._invariant_counts(con, tables)
-            con.execute("PRAGMA auto_vacuum=INCREMENTAL")
-            con.execute("VACUUM INTO ?", (str(tmp),))
+            with locking.reversible_sql(con, pre_swap_check):
+                counts = parity._invariant_counts(con, tables)
+                con.execute("PRAGMA auto_vacuum=INCREMENTAL")
+                con.execute("VACUUM INTO ?", (str(tmp),))
             src = sqlite3.connect(str(tmp), isolation_level=None)
             try:
-                if (str(src.execute("PRAGMA quick_check").fetchone()[0]).lower() != "ok"
-                        or int(src.execute("PRAGMA auto_vacuum").fetchone()[0]) != 2
-                        or parity._invariant_counts(src, tables) != counts):
-                    raise sqlite3.DatabaseError("the converted copy failed its check")
+                with locking.reversible_sql(src, pre_swap_check):
+                    if (str(src.execute("PRAGMA quick_check").fetchone()[0]).lower() != "ok"
+                            or int(src.execute("PRAGMA auto_vacuum").fetchone()[0]) != 2
+                            or parity._invariant_counts(src, tables) != counts):
+                        raise sqlite3.DatabaseError("the converted copy failed its check")
                 journal_peak = _copy_back(src, con)
             finally:
                 src.close()
@@ -234,6 +236,8 @@ def _rewrite_incremental(db_path: Path, *, pre_swap_check=None, swap_lock=None, 
                     or parity._invariant_counts(con, tables) != counts):
                 raise sqlite3.DatabaseError("the rewritten store failed its check")
             out.update(method="rewrite", shrunk=common._fsize(db_path) < before)
+        except locking.StopRequested:
+            out["aborted"] = True
         except sqlite3.Error as e:
             log(f"Returning space of {db_path.name} failed ({e})")
             if con.in_transaction:

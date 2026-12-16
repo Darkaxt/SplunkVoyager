@@ -21,6 +21,76 @@ class CompactJobTests(unittest.TestCase):
         self.inv = _make_inv(Path(temp.name), "corp-case")
         jobrun.write(self.inv / "investigation.json", {"name": "corp case"})
 
+    def _stop_in_round(self, during_prune):
+        jid = wb._new_job(self.inv, "compact", "Compact", [], meta={"by": "automatic", "compact": True})
+        jd = self.inv / "jobs" / jid
+        jobrun.modify(jd / "job.json", lambda j: j.update(status="running", pid=123))
+        wb._request_compact_yield(jd, "an update is waiting")
+        prune = sc.prune._compact_kind_ex
+
+        def proof(*args, **kwargs):
+            if not during_prune:
+                wb.stop_job(self.inv.name, jid, d=self.inv)
+            return ("stable", [])
+
+        def drop(*args, **kwargs):
+            n = prune(*args, **kwargs)
+            if during_prune:
+                self.assertGreater(n, 0)
+                wb.stop_job(self.inv.name, jid, d=self.inv)
+            return n
+
+        with mock.patch.dict(os.environ, VOYAGER_STAGE_FILE=str(jd / "stage.json")), \
+                mock.patch.object(sc.parity, "_report_parity_digest", side_effect=proof), \
+                mock.patch.object(sc.prune, "_compact_kind_ex", side_effect=drop):
+            self.assertEqual(sc.main(["compact", str(self.inv), "--automatic"]), 0)
+        result = jobrun.read(jd / "outcome.json")
+        self.assertEqual((result["status"], result["rounds"], _kind_ex_rows(self.inv)), ("stopped", 0, 40))
+        self.assertIn("stopped by you", result["reason"])
+        self.assertFalse((self.inv / "entities" / sc.UNDO_NAME).exists())
+
+    def test_stop_during_initial_report_prevents_the_first_round(self):
+        self._stop_in_round(False)
+
+    def test_stop_during_uncommitted_pruning_rolls_back(self):
+        self._stop_in_round(True)
+
+    def test_stop_during_queue_revokes_launch_and_stale_idle_candidate(self):
+        jid = wb._new_job(self.inv, "compact", "Compact", [], meta={"by": "automatic", "compact": True})
+        wb.stop_job(self.inv.name, jid, d=self.inv)
+        self.assertEqual(wb.job_status(self.inv, jid, tail=0)["status"], "stopped")
+        with mock.patch.object(wb.jobs, "_spawn", side_effect=AssertionError("restarted after Stop")):
+            self.assertTrue(wb.compaction._compact_job(self.inv, None, None)["busy"])
+
+    def test_stop_during_compaction_allows_only_the_confirmed_stage_after_exit(self):
+        from tests.test_storage_auto_guard import _export_run, _stage
+        nd = _export_run(self.inv)
+        stage = _stage(nd)
+        jid = wb._new_job(self.inv, "compact", "Compact", [], meta={"by": "automatic", "compact": True})
+        jd = self.inv / "jobs" / jid
+        jobrun.modify(jd / "job.json", lambda j: j.update(status="running", pid=123))
+        slug = self.inv.name
+        with mock.patch.object(wb.core, "inv_dir", return_value=self.inv), mock.patch.object(jobrun, "job_process", return_value=True):
+            info = wb.storage_info(slug, summary=True)
+            self.assertEqual(info.get("stop_compact"), jid)
+            stamp = info["conversion_runs"][0]["discard_preview"]["stamp"]
+            wb.stop_job(slug, jid)
+            self.assertTrue(wb.job_status(self.inv, jid, tail=0)["stop_requested"])
+            with self.assertRaises(RuntimeError):
+                wb.discard_convert_stage(slug, nd.name, stamp=stamp)
+            self.assertTrue((stage / "stream.db").exists())
+            jobrun.modify(jd / "job.json", lambda j: j.update(status="stopped", pid=None))
+            with (stage / "stream.db").open("ab") as f:
+                f.write(b"new work")
+            with self.assertRaisesRegex(RuntimeError, "changed"):
+                wb.discard_convert_stage(slug, nd.name, stamp=stamp)
+            self.assertTrue((stage / "stream.db").exists())
+            sc.clear_inspection_cache()
+            fresh = wb.storage_info(slug, summary=True)["conversion_runs"][0]["discard_preview"]["stamp"]
+            self.assertTrue(wb.discard_convert_stage(slug, nd.name, stamp=fresh)["ok"])
+            self.assertFalse(stage.exists())
+            self.assertTrue((nd / "export" / "part-0001.jsonl").is_file())
+
     def test_auto_pass_lists_compaction_and_stops_after_a_proven_round(self):
         seen = []
 

@@ -184,10 +184,12 @@ def _spread_indices(n: int, k: int) -> set[int]:
     return {round(i * (n - 1) / (k - 1)) for i in range(k)}
 
 
-def _auth_first_pass(con: sqlite3.Connection, block_ids: list[int]) -> tuple[dict, dict]:
+def _auth_first_pass(con: sqlite3.Connection, block_ids: list[int], *, check=None) -> tuple[dict, dict]:
     first_fail_t: dict[str, float | None] = {}
     last_pos: dict[tuple, tuple[int, int]] = {}
     for bid in block_ids:
+        if check:
+            check()
         data = con.execute("SELECT data FROM auth_block WHERE id = ?", (bid,)).fetchone()[0]
         for seq, line in enumerate(zlib.decompress(data).split(b"\n")):
             if not line:

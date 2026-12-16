@@ -199,6 +199,8 @@ def stop_job(slug, jid, d=None):
         if job.get("kind") == "compact":
             if job.get("status") in ("queued", "running", "waiting"):
                 _compaction._request_compact_yield(jd, _compaction.USER_STOP_REASON)
+                if job["status"] == "queued":  # admission excludes a runner claim until this is persisted
+                    _modify_job(jd, stopped)
             return jid
         pid = job.get("pid")
         if pid and not _alive(pid, jid):
@@ -388,6 +390,7 @@ def job_status(d, jid, tail=40):
         out["recovered"] = bool(_read(jd / "recovered.json", None))
         if out["status"] in ("queued", "running", "waiting"):
             out["yield_reason"] = (_read(jd / "yield.json", {}) or {}).get("reason")
+            out["stop_requested"] = out["yield_reason"] == _compaction.USER_STOP_REASON
         elif out["outcome"] and out["outcome"].get("status") == "stopped":
             out["status"] = "stopped"
         elif out["status"] == "failed" and not out["outcome"]:

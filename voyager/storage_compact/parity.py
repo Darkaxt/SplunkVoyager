@@ -8,7 +8,7 @@ import sqlite3
 import zlib
 from pathlib import Path
 
-from voyager.storage_compact import protect
+from voyager.storage_compact import locking, protect
 
 
 def _invariant_counts(con: sqlite3.Connection, tables: set[str]) -> dict:
@@ -36,6 +36,7 @@ def _protected_proof_snapshot(
     tables: set[str],
     anom_hours: set[int],
     anom_windows: list[tuple[float, float]],
+    *, check=None,
 ) -> dict:
     """Capture exact content hashes of every protected kind_ex example and every protected auth_block
     raw event BEFORE pruning so proof parity is verified before COMMIT. The keep decisions are pruning's own
@@ -44,6 +45,8 @@ def _protected_proof_snapshot(
     if {"kind_ex", "sample_ev"} <= tables:
         groups = con.execute("SELECT DISTINCT run, tag, sig FROM kind_ex").fetchall()
         for run, tag, sig in groups:
+            if check:
+                check()
             rows = con.execute(
                 "SELECT x.hr, e.t, e.raw FROM kind_ex x LEFT JOIN sample_ev e ON e.id = x.ev "
                 "WHERE x.run = ? AND x.tag = ? AND x.sig = ? ORDER BY x.hr",
@@ -56,10 +59,12 @@ def _protected_proof_snapshot(
     auth_proof: dict[tuple[int, int], str] = {}
     if "auth_block" in tables:
         block_ids = [r[0] for r in con.execute("SELECT id FROM auth_block ORDER BY tmin, id")]
-        first_fail_t, last_pos = protect._auth_first_pass(con, block_ids)
+        first_fail_t, last_pos = protect._auth_first_pass(con, block_ids, check=check)
         seen_counts: dict[tuple, int] = {}
         seen_acct_src: set[tuple[str, str]] = set()
         for bid in block_ids:
+            if check:
+                check()
             data = con.execute("SELECT data FROM auth_block WHERE id = ?", (bid,)).fetchone()[0]
             for seq, line in enumerate(zlib.decompress(data).split(b"\n")):
                 if not line:
@@ -120,13 +125,14 @@ def _verify_protected_proof(con: sqlite3.Connection, tables: set[str], proof: di
 
 
 def _report_parity_digest(ed: Path, errors: list | None = None, memo: dict | None = None,
-                          *, phase: str = "") -> tuple[str, list] | None:
+                          *, phase: str = "", check=None) -> tuple[str, list] | None:
     """Compute a deterministic digest of the incident report markdown and Credentials found rows
     so backup deletion verifies end-to-end report + credential parity (returns None if uncertain,
     appending the error's type name to `errors`). `memo`: see incident.prepare; pruning never writes what it holds."""
     try:
         from voyager.analyzers import incident
-        plog = incident._ProgressLog(stage_prefix=f"{phase}: ") if phase else None
+        pulse = (lambda _msg: check(force=True)) if check else None
+        plog = incident._ProgressLog(log=pulse, stage_prefix=f"{phase}: ") if phase else None
         res, model, _, _ = incident.prepare(ed, log=plog, memo=memo)
         md = incident.markdown("Parity check", res, model)
         md_sha = hashlib.sha256(md.encode("utf-8")).hexdigest()
@@ -135,6 +141,8 @@ def _report_parity_digest(ed: Path, errors: list | None = None, memo: dict | Non
             for r in (model.get("creds") or ())
         ]
         return md_sha, creds_sig
+    except locking.StopRequested:
+        raise
     except Exception as exc:  # any failure only means "could not be checked"; the caller keeps data safe
         if errors is not None:
             errors.append(type(exc).__name__)
