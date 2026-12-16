@@ -1539,6 +1539,8 @@ _SECRET_FLAG = re.compile(r"(?i)--?(?:password|passwd|pass|pwd|secret|client[-_]
                           r"|access[-_]?token|api[-_]?key|access[-_]?key)")
 _USER_FLAG = re.compile(r"(?:-[uU]|--user(?:name)?)(?:=\S+)?")
 _PORT_SPEC = re.compile(r"\d+(?::\d+)*")
+# a value already masked: the whole value a placeholder, never a value that only starts like one (****secret)
+_PLACEHOLDER = re.compile(r"\*+|REDACTED")
 
 
 def _sshpass_options(vals):
@@ -1576,9 +1578,9 @@ def _command_secrets(text, words):
         if not m or not m.group() or m.group()[0] in "-$(":
             continue
         inner = m.group().strip("\\\"'")
-        if inner.startswith(("****", "REDACTED")):
+        if _PLACEHOLDER.fullmatch(inner):
             continue
-        if not flag and i not in sshpass and not (account and not _PORT_SPEC.fullmatch(m.group())):
+        if not flag and i not in sshpass and not (account and not _PORT_SPEC.fullmatch(inner)):
             continue
         spans.append(m.span())
         covered = m.end()
@@ -1610,7 +1612,7 @@ def redact(text):
     text = RE_USEROPT.sub(r"\1REDACTED", text)
     text = RE_USERINFO.sub(r"\1REDACTED@", text)
     # a value already masked (by the option pass above, or in the log itself) stays as it is
-    return RE_SECRETS.sub(lambda m: m.group(0) if m.group(3).strip("\"'").startswith(("****", "REDACTED"))
+    return RE_SECRETS.sub(lambda m: m.group(0) if _PLACEHOLDER.fullmatch(m.group(3).strip("\"'"))
                           else f"{m.group(1)}{m.group(2)}REDACTED", text)
 
 

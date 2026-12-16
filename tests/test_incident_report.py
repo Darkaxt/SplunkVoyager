@@ -1059,7 +1059,22 @@ class FollowupAuditTest(unittest.TestCase):
     # -- round 2 of #78 and #79 ----------------------------------------------------------------------------------------
     ASSIGNED = ('tool --password="quoted MarkerC" --token MarkerD', "tool --api-key=MarkerG run",
                 "tool -p=MarkerA --user=alice", "tool --username alice -p=MarkerB",
-                "sshpass -p 123456 ssh -p 8080 example.net")
+                "sshpass -p 123456 ssh -p 8080 example.net", "tool --token=****MarkerL run",
+                "tool --token REDACTEDMarkerM run")
+
+    def test_84_only_a_whole_placeholder_counts_as_already_masked(self):
+        for raw, secret, kept in (("tool --token=****MarkerL run", "MarkerL", " run"),
+                                  ("tool --token REDACTEDMarkerM run", "MarkerM", " run")):
+            for name, got in self.both(raw).items():
+                with self.subTest(raw=raw, by=name):
+                    self.assertNotIn(secret, got)
+                    self.assertIn(kept, got)
+        for raw in ('tool -u alice -p="8080"', "tool --token=**** run", "tool --token REDACTED run"):
+            for name, got in self.both(raw).items():
+                with self.subTest(raw=raw, by=name):
+                    self.assertNotIn("Marker", got)
+                    if name == "redact" or "8080" in raw:
+                        self.assertEqual(got, raw)
 
     def test_78_an_assigned_value_is_masked_whole_before_any_field_rule(self):
         plain = 'tool --password="quoted MarkerC" --token MarkerD'
