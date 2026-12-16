@@ -376,6 +376,66 @@ def _network_plan(nd, job, jobs):
             "args": args, "replay": owner}
 
 
+def _check_replay_destinations(nd, plan, allowed=(), *, resume=False):
+    """Never let replay adopt retained files at its fixed scratch destinations."""
+    from voyager import splunk_export
+
+    def collision(path):
+        raise RuntimeError(f"Replay destination would overwrite a retained file: {path.relative_to(nd.parent.parent)}")
+
+    temps = ("requests.jsonl.gz.tmp", "report.html.tmp", "analysis.json.tmp", "analysis.json.gz.tmp",
+             "analysis.view.json.tmp", "analysis.json.units.tmp", "analysis.json.series.tmp",
+             "analysis.json.slice-series.tmp")
+    for name in temps:
+        path = owned.checked(nd, name)
+        if os.path.lexists(path):
+            collision(path)
+    token = plan["replay"]
+    layout = "export" if plan["legacy"] else "pull"
+    folder = owned.checked(nd, layout)
+    man = splunk_export.Manifest(folder)
+    recorded = None
+    for name in ("manifest.json", "manifest.json.tmp"):
+        path = owned.checked(folder, name)
+        if not os.path.lexists(path) or path in allowed:
+            continue
+        if resume:
+            try:
+                candidate = jobrun.read(path)
+                if candidate.get("rebuild_owner") == token and _manifest_windows(candidate) == plan["windows"]:
+                    continue
+            except (AttributeError, KeyError, TypeError, ValueError, OSError):
+                pass
+        collision(path)
+    if resume and (man.exists() or man.path.with_suffix(".json.tmp").is_file()):
+        recorded = man.load()
+    if not plan["legacy"]:
+        return recorded
+    own_merge = owned.checked(nd, f"requests.jsonl.rebuild-{token}.gz.tmp")
+    if not resume and os.path.lexists(own_merge):
+        collision(own_merge)
+    resumed = {(w["n"], w.get("file")) for w in recorded["windows"]} if recorded else set()
+    merged = owned.checked(folder, "merged.jsonl")
+    if os.path.lexists(merged) and merged not in allowed and not (
+        resume and recorded and plan.get("step", 0) > 0 and "--merge" in plan["args"] and merged.is_file()
+    ):
+        collision(merged)
+    for n, _, _ in plan["windows"]:
+        for ext in ("jsonl", "csv"):
+            part = f"part-{n:04d}.{ext}"
+            own_pack = owned.checked(folder, f"{part}.zip.rebuild-{token}.tmp")
+            if not resume and os.path.lexists(own_pack):
+                collision(own_pack)
+            for name in (part, part + ".zip", part + ".zip.tmp"):
+                path = owned.checked(folder, name)
+                if not os.path.lexists(path) or path in allowed:
+                    continue
+                if (n, part) in resumed and name != part + ".zip.tmp" and owned.export_file(path):
+                    continue
+                collision(path)
+    return recorded
+
+
 def _database_files(root, name):
     return [root / (name + s) for s in ("", "-wal", "-shm", "-journal")]
 
@@ -482,8 +542,10 @@ def prepare(inv):
     )]
     for root in entity_roots:
         files += owned.search_files(root)
-    for root in roots:
-        files += _network_files(root)
+    for root, plan in zip(roots, networks):
+        owned_files = _network_files(root)
+        _check_replay_destinations(root, plan, set(owned_files))
+        files += owned_files
     entries = owned.inventory(inv, files)
     paths = {p for p, _ in entries}
     kept = paths | {(p / "query.spl").relative_to(inv).as_posix() for p in roots}
@@ -522,20 +584,23 @@ def replay_entity(ed, gid, transport):
 def replay_network(inv, plan, checkpoint):
     from voyager import splunk_export
 
-    nd = inv / "network" / plan["id"]
+    nd = owned.checked(inv, f"network/{plan['id']}")
     layout = "export" if plan["legacy"] else "pull"
-    query = (nd / "query.spl").read_text(encoding="utf-8")
+    query = owned.checked(nd, "query.spl").read_text(encoding="utf-8")
     if query != plan["meta"]["spl"]:
         raise RuntimeError(f"Saved network query changed: {nd.name}")
     windows = plan["windows"]
     lo, hi = min(w[1] for w in windows), max(w[2] for w in windows)
     manifest = nd / layout / "manifest.json"
-    if not manifest.exists():
+    recorded = _check_replay_destinations(nd, plan, resume=True)
+    if recorded is None:
         jobrun.write(manifest, {"version": 1, "query": query, "query_sha256": splunk_export.query_hash(query),
                                 "earliest": lo, "latest": hi, "chunk": plan["meta"]["chunk"],
-                                "format": plan.get("format", "jsonl"),
+                                "format": plan.get("format", "jsonl"), "rebuild_owner": plan["replay"],
                                 "app": plan["transport"]["app"], "search_level": plan["search_level"],
                                 "windows": [splunk_export._new_window(*w) for w in windows]})
+    elif not manifest.is_file():
+        jobrun.write(manifest, recorded)  # recover the exporter's last save when only its temp survived
     if not plan["legacy"]:
         _retry_failed_windows(manifest)
         rc = network_stream.stream(nd, "@" + str(nd / "query.spl"), str(lo), str(hi), plan["meta"]["chunk"],
@@ -592,6 +657,9 @@ def run(inv, jid):
             raise RuntimeError("This job does not own the saved rebuild")
         ed = inv / "entities"
         if mark["phase"] == "discard":
+            allowed = {inv / rel for rel, _ in mark["files"]}
+            for plan in mark["network"]:
+                _check_replay_destinations(owned.checked(inv, f"network/{plan['id']}"), plan, allowed)
             progress.stage("Discarding inventoried local results")
             owned.finish(inv, mark["files"], inv / CURSOR, jid, remove=discard_file)
             jobrun.write(result_path.with_name("rebuild-discard.json"), {

@@ -129,6 +129,11 @@ def test_export_only_replays_original_options_and_resumes_after_export(tmp_path,
             mock.patch.object(rebuild, "refresh", return_value=set()):
         with pytest.raises(InterruptedError):
             rebuild.run(tmp_path, jid)
+        manifest_path = nd / "export" / "manifest.json"
+        saved = jobrun.read(manifest_path)
+        saved["windows"][0].update(state="done", records=7)
+        jobrun.write(manifest_path.with_suffix(".json.tmp"), saved)
+        manifest_path.unlink()
         rebuild.run(tmp_path, jid)
     assert sum("voyager.splunk_export" in cmd for cmd in attempts) == 1
     assert "https://splunk.example.com" in attempts[0]
@@ -137,6 +142,7 @@ def test_export_only_replays_original_options_and_resumes_after_export(tmp_path,
     assert not part.exists() and not (nd / "stream.db").exists()
     m = jobrun.read(nd / "export" / "manifest.json")
     assert [(w["n"], w["earliest"], w["latest"]) for w in m["windows"]] == [(0, 1730000000, 1730003600)]
+    assert m["windows"][0]["records"] == 7
     assert jobrun.read(tmp_path / "jobs" / jid / "rebuild-result.json")["legacy_parts"] == 1
 
 
@@ -239,6 +245,70 @@ def test_unbound_compact_mapper_search_refuses_network_only_rebuild(tmp_path, mo
     with pytest.raises(RuntimeError, match="groups/missing-search"):
         start(tmp_path)
     assert db.is_file() and (nd / "stream.db").is_file()
+
+
+def test_legacy_replay_rejects_unowned_pack_paths_before_discard_and_on_resume(tmp_path, monkeypatch):
+    import zipfile
+
+    from voyager import rebuild
+
+    monkeypatch.setattr(wb, "inv_dir", lambda _: tmp_path)
+    nd = make_run(tmp_path, legacy=True)
+    path = nd / "export" / "part-0000.jsonl.zip"
+    with zipfile.ZipFile(path, "w") as z:
+        z.writestr("notes.txt", "keep")
+    with pytest.raises(RuntimeError, match="part-0000.jsonl.zip"):
+        start(tmp_path)
+    assert (nd / "stream.db").is_file()
+    path.unlink()
+    path = path.with_suffix(".zip.tmp")
+    path.write_text("keep", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="part-0000.jsonl.zip.tmp"):
+        start(tmp_path)
+    path.unlink()
+    jid = start(tmp_path)
+    path.write_text("keep", encoding="utf-8")
+    with mock.patch.object(rebuild.subprocess, "run") as launch, pytest.raises(RuntimeError, match=path.name):
+        rebuild.run(tmp_path, jid)
+    launch.assert_not_called()
+    assert path.read_text(encoding="utf-8") == "keep"
+    assert (nd / "stream.db").is_file()
+
+    from voyager import exportfiles
+    token = jobrun.read(tmp_path / rebuild.MARK)["network"][0]["replay"]
+    monkeypatch.setenv("VOYAGER_REBUILD_RUN_OWNER", token)
+    part = path.with_suffix("").with_suffix("")
+    archive = part.with_suffix(".jsonl.zip")
+    part.write_text("invented rows", encoding="utf-8")
+    with zipfile.ZipFile(archive, "w") as z:
+        z.writestr("notes.txt", "keep")
+    original = archive.read_bytes()
+    assert exportfiles.pack_part(part) is None
+    assert archive.read_bytes() == original and part.is_file()
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_replay_refuses_unowned_manifest_temp_after_discard(tmp_path, monkeypatch, legacy):
+    from voyager import rebuild
+
+    monkeypatch.setattr(wb, "inv_dir", lambda _: tmp_path)
+    layout = "export" if legacy else "pull"
+    nd = make_run(tmp_path, layout=layout, legacy=legacy)
+    jid = start(tmp_path)
+    with mock.patch.object(rebuild, "replay_network", side_effect=InterruptedError):
+        with pytest.raises(InterruptedError):
+            rebuild.run(tmp_path, jid)
+    assert jobrun.read(tmp_path / rebuild.MARK)["phase"] == "search"
+    path = nd / layout / "manifest.json.tmp"
+    path.write_text("keep", encoding="utf-8")
+    with mock.patch.object(rebuild.subprocess, "run") as launch, \
+            mock.patch.object(rebuild.network_stream, "stream", return_value=0) as stream, \
+            mock.patch.object(rebuild, "refresh", return_value=set()), \
+            pytest.raises(RuntimeError, match="manifest.json.tmp"):
+        rebuild.run(tmp_path, jid)
+    launch.assert_not_called()
+    stream.assert_not_called()
+    assert path.read_text(encoding="utf-8") == "keep"
 
 
 def test_stopped_runner_cannot_start_after_rebuild_admission(tmp_path, monkeypatch):

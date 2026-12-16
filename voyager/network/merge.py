@@ -252,7 +252,7 @@ def merge(export_dir, out, log=None, bucket_rows=MERGE_BUCKET_ROWS, workers=None
     if not files and not owner:
         raise SystemExit(f"No part files (part-*.jsonl, part-*.jsonl.zip or export.zip) in {export_dir}")
     out = Path(out)
-    tmp = Path(str(out) + ".tmp")
+    tmp = out.with_name(f"{out.stem}.rebuild-{owner}{out.suffix}.tmp") if owner else Path(str(out) + ".tmp")
     expected = _expected_rows(export_dir, files)
     nb = max(1, -(-expected // bucket_rows))
     workers = workers or max(1, min(4, (os.cpu_count() or 2) - 1))

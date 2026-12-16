@@ -94,7 +94,10 @@ def pack_part(path, log=print):
     if not path.is_file():
         return None
     zp = path.with_name(path.name + ".zip")
-    tmp = path.with_name(path.name + ".zip.tmp")
+    owner = os.environ.get("VOYAGER_REBUILD_RUN_OWNER", "")
+    if owner and (len(owner) != 32 or any(c not in "0123456789abcdef" for c in owner)):
+        raise ValueError("Invalid rebuild pack owner")
+    tmp = zp.with_name(zp.name + (f".rebuild-{owner}.tmp" if owner else ".tmp"))
     try:
         fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
     except FileExistsError:
@@ -114,6 +117,10 @@ def pack_part(path, log=print):
                 raise RuntimeError(f"{zp.name} failed verification")
         for i in range(40):                # Windows: antivirus or an indexer may hold the file for a moment
             try:
+                if owner and os.path.lexists(zp):
+                    from voyager import owned_discard
+                    if not owned_discard.export_file(zp):
+                        raise RuntimeError(f"Refusing to overwrite an unowned archive: {zp.name}")
                 os.replace(tmp, zp)
                 break
             except PermissionError:
