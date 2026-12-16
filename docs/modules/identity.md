@@ -22,6 +22,9 @@ Use one typed observation per source event in the existing family-reading pass. 
 | Authentication vocabulary | `ocsf/ocsf-schema` `8f2d17bfd332fd5c64cda7cb5f64b90712da2e0c`: `events/iam/authentication.json` | Separate Logon, Authentication Ticket, Service Ticket Request and Preauth; retain actor/user, factor/protocol, optional session and status detail in the contract. | MFA step results and provider session reuse need explicit evidence; do not force them to Logon. |
 | Session authorization | Same schema pin: `events/iam/authorize_session.json` | Distinct Assign Privileges / Assign Groups / Assign Roles, keyed to user/session; 4627 tests the Assign Groups evidence boundary. | Do not interpret generic policy allow, token refresh or a role used as a new assignment. |
 | Provider auth, MFA and session context | `elastic/integrations` `3b8ed43511c1772a2f2336d36f6cb99dc36b55ae`: `packages/<identity-provider>/data_stream/system/elasticsearch/ingest_pipeline/default.yml`; paired `_dev/test/pipeline/test-<identity-provider>-system-events.log[‑expected.json]` | Adapt `published` → time, `eventType` → action, `actor.alternateId` → account, `client.ipAddress` → source, `outcome.result/reason` → status/detail, `authenticationContext.externalSessionId` → session and typed targets → user/app. Synthetic SSO and MFA cases reuse event shapes/actions and the flat cases project the corresponding keys for the existing reader. | Preserve explicit OIDC/SAML, policy and delegation evidence; add synthetic refresh/reuse cases for the distinction, not a vendor-name heuristic. |
+| MFA step (module 1, #52) | `elastic/integrations` `3b8ed43511c1772a2f2336d36f6cb99dc36b55ae`: `packages/<identity-provider>/data_stream/system/_dev/test/pipeline/test-<identity-provider>-system-events.log` | The provider's explicit factor activity `eventType` `user.authentication.auth_via_mfa` (its samples carry the factor and `outcome.result`) is the only MFA step; `user.authentication.verify` (no factor) is not one. | No word list: a record whose event type is not that activity, or whose outcome is missing, is not an MFA step. |
+| Outcome (module 1, #52) | Same pin: `packages/<identity-provider>/data_stream/system/elasticsearch/ingest_pipeline/default.yml` (the `event.outcome` set processors on the lower-cased `outcome.result`) | `outcome.result` read by the App family (`outcome`, v20); `SUCCESS`/`ALLOW` → success, `FAILURE`/`DENY` → failure, anything else or none → unknown, which is neither accepted nor denied. | Any other result word stays unknown, as in the pipeline; no outcome is inferred from message text. |
+| Session start and end (module 1, #53) | Same pin: `packages/<identity-provider>/data_stream/system/elasticsearch/ingest_pipeline/default.yml` (`event.type` start for `user.session.start`, end for `user.session.end`); session id from `authenticationContext.externalSessionId` | A session opens only on an observed successful `user.session.start` and closes on `user.session.end`; the App family reads `authenticationContext.externalSessionId` as `session`. | A use counts only after its open, by the same account, in the same source; nothing is inferred for a session whose open was not seen. |
 | Directory logon and validation | Same Elastic pin: `packages/system/data_stream/security/elasticsearch/ingest_pipeline/standard.yml`; `_dev/test/pipeline/test-security-windows2012r2-logon.json`, `test-security-windows2012-{4768,4769,4776}.json` and their `-expected.json` partners; `test-4627.json[-expected.json]` | Reuse `winlog.event_id` and `winlog.event_data` shape, `TargetUserName` vs `SubjectUserName`, address, service and status/substatus fields; project the same names to KV for failed and explicit-credential logons. | Device, actor and target can be missing; source-IP inference from a workstation name is not safe. Event-scoped 4776 `PackageName` is the only parser addition; 4627 groups still need event-specific extraction. |
 
 Fixture values are all invented. Each fixture has checked-in plain, explicitly marked Base64 and URL-quoted wire forms; tests check their equivalence and exercise malformed and oversized wrappers independently. The harness exercises the shared decoder before parsing. The two direct `family.parse` XFAILs bypass shared dispatch and describe only those internal calls; public-path encoding parity is checked at integration through the reader and sampler. In integration, normalize once in the existing pass, choose one observation for the original record/provenance, and index only evidence-bearing rows by principal/time and scoped session. Do not schedule independent store scans. Keep these questions in the main report: Was this fresh authentication or reuse? Did MFA challenge, succeed, deny, or get bypassed? Who acted as whom, through which client or relying party, and did a privilege assignment follow?
@@ -29,12 +32,25 @@ Fixture values are all invented. Each fixture has checked-in plain, explicitly m
 ## Integration (module 1)
 
 Wired as the built-in typed module `voyager/analyzers/identity` (4i). It reads the App family's identity-provider
-records through `read_view` (plain and encoded forms read the same) and decides the step from the action's words
-(OCSF Authentication activities; the provider pipeline's event types): MFA, sign-in or session use. The outcome comes
-only from the record's own words (denied, rejected, failed; verified, success, accepted); a missing MFA field is
-never a bypass. It keeps MFA steps as `authentication` and events that carry a session as `session_use`, keyed by
-principal (lower case) and the session's investigation-scoped HMAC reference (`Analyzer.scoped`); the raw session
-identifier is never stored or shown. Plain and decoded copies of one record count once.
+records through `read_view` (plain and encoded forms read the same). Its prefilter (`auth_via_mfa|session`) is
+matched on the raw text and on the shared decoder's views before anything is read, so an event that cannot be one of
+its records costs no reading (#49). The step and the outcome are the provider's own (reuse table above, #52): the MFA
+step is the event type `user.authentication.auth_via_mfa` with an explicit `outcome.result`; a session opens on a
+successful `user.session.start` and ends on `user.session.end`; any other successful record with a session is a use.
+A missing outcome or factor is never a bypass, an acceptance or a denial.
+
+It keeps MFA steps and session starts/ends as `authentication` and uses as `session_use`, keyed by principal (lower
+case) and the session's investigation-scoped HMAC reference (`Analyzer.scoped`, key read in the window's transaction,
+never cached, #50). The raw session identifier is never stored or shown, and no copy of the record is kept: the proof
+is the pull's own record (`eid`, `ref`) (#51). A body names the step, event type, outcome, client address, account,
+source and a hash of the text read, so a plain and a decoded copy of one record (same text, same time) count once and
+two records never merge (#54).
+
+MFA steps are grouped per source and account, in order, into episodes (a gap over an hour starts a new one): each
+acceptance after denials is one finding, denials not followed by an acceptance another. A session use counts only
+after that session's observed successful open, by the same account in the same source, from a client address other
+than the open's (#53). A record no family reads (SAML, for one) makes the module's coverage incomplete ("in a format no
+family reads"), never a verified zero; events its prefilter rules out are not counted as seen.
 
 Findings (through `collect.module_step`, told in their log source, phase from `phases.RULE_PHASE`):
 
@@ -46,5 +62,5 @@ Findings (through `collect.module_step`, told in their log source, phase from `p
 
 Not wired yet (gaps above): Windows authentication (the logons and Kerberos analysis already tell 4624, 4625, 4648,
 4768, 4769 and 4776, so it is said once), 4627 group assignment and typed MFA factor or policy fields (parser
-gaps), nested provider JSON (SAML records are not read), relationships/facts. Identity findings never start an
+gaps), SAML records (not read; reported as not measured), relationships/facts. Identity findings never start an
 automatic search; auto-expansion stays leaked passwords only. Reuse credit: the table above.

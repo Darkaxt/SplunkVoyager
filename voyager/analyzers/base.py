@@ -48,7 +48,8 @@ OBS_TABLES = ("""CREATE TABLE IF NOT EXISTS an_obs(
               # the investigation's key for scoped references (scoped()): random, made once, never leaves mapper.db
               "CREATE TABLE IF NOT EXISTS an_key(id INTEGER PRIMARY KEY CHECK (id = 1), k BLOB NOT NULL)")
 MODULE_TABLES = ("an_obs", "an_cov", "an_win")       # rows per run; an_evidence goes with the last citation
-UNREAD = {"error": "a family failed on it", "oversized": "too large to decode"}
+UNREAD = {"error": "a family failed on it", "oversized": "too large to decode",
+          "not_read": "in a format no family reads"}     # not_read: only for a module whose unread_hint it matched
 UNKNOWN_TYPE = ""           # a reading whose family names no event type
 
 
@@ -146,6 +147,8 @@ class Analyzer:
     consumes = {}           # 4i: {family: event type names, or None for all}; set: a typed analyzer (no ingest)
     joins = ()              # 4i: scoped keys a joins-only analyzer links observations by; set: it receives no events
     keeps = ()              # 4i: the observation kinds its findings, facts or joins read: the only ones kept
+    prefilter = None        # #49: text every record it could keep holds as written (regex, case-insensitive); None: any
+    unread_hint = None      # #49: text of its own records' format (regex): one no family reads is "not measured"
 
     broken = False
 
@@ -174,6 +177,36 @@ class Analyzer:
         """A typed or joins-only analyzer (4i)."""
         return bool(self.consumes or self.joins)
 
+    def may_keep(self, raw):
+        """Whether the event could be this module's (#49): its prefilter, a regular expression (case-insensitive)
+        that every record the module could keep matches as written or in one of the shared decoder's views (the only
+        decoding any family does; cached, so the reading that follows decodes nothing again), or a JSON escape could
+        hide it. A record too large to decode passes, so the module's coverage says it was not read. No prefilter:
+        every event. The sink reads an event only when some module may keep it."""
+        if self.prefilter is None:
+            return True
+        pat = self.__dict__.get("_prefilter")
+        if pat is None:
+            pat = self.__dict__["_prefilter"] = re.compile(self.prefilter, re.I)
+        if pat.search(raw) or "\\u" in raw:
+            return True
+        from voyager.families import base as fbase
+        if not fbase.may_decode(raw):
+            return False
+        from voyager.analyzers.anomalies import encoded
+        return len(raw) > encoded.MAX_TEXT or any(pat.search(v) or "\\u" in v for v in fbase.shared_views(raw))
+
+    def unread_is_mine(self, raw):
+        """Whether an event no family reads is in this module's own records' format (`unread_hint`, as written or in
+        a shared decoder view), so its coverage says it was not measured; any other unread event is not its own."""
+        if self.unread_hint is None:
+            return False
+        pat = self.__dict__.get("_unread_hint")
+        if pat is None:
+            pat = self.__dict__["_unread_hint"] = re.compile(self.unread_hint)
+        from voyager.families import base as fbase
+        return bool(pat.search(raw)) or any(pat.search(v) for v in fbase.shared_views(raw))
+
     def wants(self, r):
         """Whether this typed analyzer consumes the reading `r`."""
         if r is None or r["family"] not in self.consumes:
@@ -185,7 +218,7 @@ class Analyzer:
         if self.joins:
             return False
         if self.consumes:
-            return self.wants(reading(event))
+            return self.may_keep(str(event.get("_raw") or "")) and self.wants(reading(event))
         if self._st_selected(event.get("sourcetype") or ""):
             return True
         if not self.patterns:
@@ -232,12 +265,14 @@ class Analyzer:
     def scoped(self, con, kind, value):
         """An investigation-scoped keyed reference for `value` (a session or token identifier, a secret's path): the
         same value gives the same reference in this investigation and an unrelated one elsewhere; the value itself
-        is never kept. HMAC-SHA256 under the investigation's random key (an_key), 16 hex characters."""
-        key = self.__dict__.get("_scope_key")
-        if key is None or key[0] is not con:
-            con.execute("INSERT OR IGNORE INTO an_key VALUES (1, ?)", (os.urandom(32),))
-            key = self.__dict__["_scope_key"] = (con, con.execute("SELECT k FROM an_key WHERE id = 1").fetchone()[0])
-        return hmac.new(key[1], f"{kind}\0{value}".encode("utf-8", "replace"), hashlib.sha256).hexdigest()[:16]
+        is never kept. HMAC-SHA256 under the investigation's random key (an_key), 16 hex characters. The key is read
+        in the caller's transaction every time, never cached (#50): one made in a window that rolls back goes with
+        the observations that used it, and the next window makes the key every kept reference is under."""
+        row = con.execute("SELECT k FROM an_key WHERE id = 1").fetchone()
+        if row is None:
+            con.execute("INSERT INTO an_key VALUES (1, ?)", (os.urandom(32),))
+            row = con.execute("SELECT k FROM an_key WHERE id = 1").fetchone()
+        return hmac.new(row[0], f"{kind}\0{value}".encode("utf-8", "replace"), hashlib.sha256).hexdigest()[:16]
 
     def ingest(self, con, run, event):
         """Keep a selected event whole (N1). Returns whether it was kept. Modules never get the raw copy."""

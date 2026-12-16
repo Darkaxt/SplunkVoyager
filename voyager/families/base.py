@@ -208,9 +208,15 @@ def end_plain_pass(token):
     _PLAIN_PASS.reset(token)
 
 
+def may_decode(raw: str) -> bool:
+    """Whether the shared decoder could give the record an alternate view (its one cheap gate): a record that fails
+    it is read only as it is written."""
+    return "%" in raw or raw.lstrip()[:1] in ("&", "b", "B", "d", "D")
+
+
 def decoded_records(raw: str):
     """Alternate views of a whole record, never decoded fragments of its fields."""
-    if "%" not in raw and raw.lstrip()[:1] not in ("&", "b", "B", "d", "D"):
+    if not may_decode(raw):
         return
     noted = _PLAIN_PASS.get()
     if noted is not None:
@@ -221,7 +227,7 @@ def decoded_records(raw: str):
 
 def shared_views(raw: str):
     """decoded_records, whatever pass runs: the shared reader's own alternate views."""
-    if "%" not in raw and raw.lstrip()[:1] not in ("&", "b", "B", "d", "D"):
+    if not may_decode(raw):
         return
     from voyager.analyzers.anomalies import encoded
 

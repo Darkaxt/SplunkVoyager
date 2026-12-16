@@ -347,21 +347,26 @@ class _Sink(WindowSink):
                                                  # written again in every later commit (a window rolled back with
                                                  # them must not bring them back half)
 
-    def _observe(self, e):
+    def _observe(self, e, cand, raw):
         """The event's one reading (decoded at most once, whatever the number of typed analyzers), to each typed
-        analyzer that consumes it."""
+        analyzer that consumes it (#49): `cand`, the modules that may keep it (their prefilter; an event none may
+        keep is never read). A module sees only the events of the families it consumes, plus the ones that could
+        be its own but were not read (an error, too large, or in its own format no family reads: never a clean
+        zero)."""
         try:
             r, status = _analyzers.base.reading_status(e)
         except Exception as x:                   # a family's bug: the event is unread for every module
             sys.stderr.write(f"a family could not read an event for the modules ({type(x).__name__}: {x})\n")
             r, status = None, "error"
-        unread = status if status in _analyzers.base.UNREAD else None
-        for a in list(self.typed):
-            self.cov[(a.name, "", "", "seen")] += 1
-            if unread:                           # its coverage says so: never a clean zero
-                self.cov[(a.name, "", "", unread)] += 1
+        for a in cand:
+            if r is None:
+                if status in ("error", "oversized") or status == "not_read" and a.unread_is_mine(raw):
+                    self.cov[(a.name, "", "", "seen")] += 1
+                    self.cov[(a.name, "", "", status)] += 1      # its coverage says so: never a clean zero
+                continue
             if not a.wants(r):
                 continue
+            self.cov[(a.name, "", "", "seen")] += 1
             try:
                 a.observe(self.con, self.run, r)
             except Exception as x:               # reported once; the pull goes on without it
@@ -597,6 +602,12 @@ class RawSink(_Sink):
         for r in rows:
             r = _unwrap(r)
             if self.analyzers:
+                raw = str(r.get("_raw") or "") if self.typed else ""
+                cand = [a for a in self.typed if a.may_keep(raw)]   # #49: an event no module may keep costs nothing
+                if not (self.legacy or cand):
+                    if self.tags:
+                        self._graph(r)
+                    continue
                 e = _analyzers.trusted_view(r if r.get("sourcetype") or not self.st else dict(r, sourcetype=self.st),
                                             self.fields)
                 for a in list(self.legacy):
@@ -604,8 +615,8 @@ class RawSink(_Sink):
                         a.ingest(self.con, self.run, e)
                     except Exception as x:       # reported once; the pull goes on without it
                         self._fail(a, "ingest", x)
-                if self.typed:
-                    self._observe(e)
+                if cand:
+                    self._observe(e, cand, raw)
             if self.tags:
                 self._graph(r)
 

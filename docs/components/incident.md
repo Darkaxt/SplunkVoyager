@@ -110,10 +110,15 @@ Selection parity per mode:
 - joins-only: never selects.
 
 The sink (`voyager/mapper_store.py`, `_Sink`): `_dispatch()` splits the open analyzers into `legacy` (get `ingest`
-for every event, as today) and `typed`. When at least one typed analyzer is open, `_observe(e)` builds the event's
-one reading (a family error makes it unread for all, reported once) and hands it to each typed analyzer that
-`wants` it. An event a family raised on (`error`) or too large to decode (`oversized`) is counted for every typed
-analyzer as its own `an_cov` row, never as a clean scan (#37). Measured on the identity/DNS/secrets prep fixtures (41 records, 200 passes, through the pipeline gate):
+for every event, as today) and `typed`. Wanted first (#49): no family is known before `read_view`, so a typed module
+may declare `prefilter`, a case-insensitive regular expression every record it could keep matches, as written or in
+one of the shared decoder's views (`may_keep`; the decoder is cached, so the reading after it decodes nothing again;
+a JSON `\u` escape or a record too large to decode passes). An event no typed module may keep (and no legacy module
+ingests) gets no trusted view and no reading. Otherwise `_observe(e, cand)` builds the event's one reading (a family
+error makes it unread for all, reported once) and hands it to each candidate that `wants` it. `seen` counts only the
+events a module consumes. An event a family raised on (`error`) or too large to decode (`oversized`) is counted for
+each candidate as its own `an_cov` row, never as a clean scan (#37); so is one no family reads (`not_read`) for a
+module whose prefilter it matched, so a format the module cannot read is not measured, never a verified zero. Measured on the identity/DNS/secrets prep fixtures (41 records, 200 passes, through the pipeline gate):
 1.0 decode per encoded event and 0 per plain one, with two typed analyzers open; `read` costs about 41 us per plain
 event and 92 (Base64) to 101 (URL) us per encoded one (main 7d74410: 41, 86 and 88 us; the plain-first order tries
 every family on the plain text before decoding; accepted by the manager).
@@ -129,7 +134,7 @@ only as `oversized` or `not_read`, not as its own reason.
 | `an_evidence(eid PRIMARY KEY, ref, t, st, host, raw)` | the raw text of an event only when an observation cites it (`keep(..., cite=True)`) | `INSERT OR IGNORE`: two modules or two runs citing one event keep it once |
 | `an_cov(analyzer, run, family, event_type, view, n)` | per analyzer and run: events seen (`view = 'seen'`), observed per family/type/view, could not be read (`error`, `oversized`), or `failed` | written in the window's transaction (`RawSink.on_commit`) |
 | `an_win(analyzer, run, n)` `WITHOUT ROWID` | one per committed window a typed analyzer was in the pull for, empty windows included | written in the window's transaction; a `window_parsers` window with no row was read without the module |
-| `an_key(id = 1, k)` | one row: the investigation's random key for `Analyzer.scoped(con, kind, value)`, an HMAC-SHA256 reference (16 hex) a module keeps instead of a session or token identifier | made on first use, never leaves `mapper.db`; not a run table, so pull deletion leaves it (it holds no event value) |
+| `an_key(id = 1, k)` | one row: the investigation's random key for `Analyzer.scoped(con, kind, value)`, an HMAC-SHA256 reference (16 hex) a module keeps instead of a session or token identifier | made on first use, never leaves `mapper.db`; not a run table, so pull deletion leaves it (it holds no event value). Read in the caller's transaction on every call, never cached (#50): a key made in a window that rolls back goes with it, and every kept reference is under the committed key |
 
 Evidence identity: `eid = sha1(sourcetype, host, t, raw)[:12]`. Identical lines from two hosts or two sources are two
 evidence rows, each with its own host. `ref = sha1(t|raw)[:12]` is the anomaly hits' hash, kept as a column so
@@ -219,7 +224,7 @@ a module that raises or returns a wrong shape becomes failed coverage with a rea
 
 | Module | Mode, consumes (family: event types) | Kept kinds, keys | Relationships / findings |
 | --- | --- | --- | --- |
-| Identity, SSO, MFA (docs/modules/identity.md), wired (`voyager/analyzers/identity`) | typed; app: identity-provider sign-in, MFA and session actions (`consumes = {"app": None}`, filtered on the action's words); Windows authentication is left to the logons and Kerberos analysis | `authentication` (MFA steps), `session_use` (events with a session); principal, scoped session | findings: MFA accepted after denied attempts, MFA denied, a session used from new addresses; MFA bypass only on explicit evidence (none read today); no facts yet |
+| Identity, SSO, MFA (docs/modules/identity.md), wired (`voyager/analyzers/identity`) | typed; app: the provider's MFA factor activity and session start, end and use with an explicit `outcome.result` (`consumes = {"app": None}`, `prefilter`); Windows authentication is left to the logons and Kerberos analysis | `authentication` (MFA steps, session start/end), `session_use`; principal, scoped session; proof by the pull's record, no copy | findings per source, account and episode: MFA accepted after denied attempts, MFA denied, a session used after its observed open from new addresses; MFA bypass only on explicit evidence (none read today); no facts yet |
 | Secrets & privileged access (docs/modules/secrets.md) | typed; app: audit request/response; unix: sudo, su; windows: 4624 elevated, 4648, 4672, 4728, 4732 | `secret_operation` (request/response paired in the pull by store and request key), `privilege`; masked object, scoped session, request | actor -> masked object (operation, outcome), actor -> effective account; who gained or used privileges, linked to the secret operation only by the same scoped session or direct evidence |
 | DNS & flows (docs/modules/dns.md) | typed; network: resolver, flow state, allow, deny | `dns_query`, `flow`; client, resolved name | client -> name -> address, source -> destination; new destinations of a key entity |
 | Linux execution (docs/modules/linux.md) | typed; unix: program, command, audit records | `process_exec`; principal, session | account -> command on host |

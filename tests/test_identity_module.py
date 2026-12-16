@@ -1,7 +1,7 @@
 """Module 1, Identity, SSO and MFA (docs/modules/identity.md): the built-in typed module reads the identity-provider
 records the pull already reads, keeps only what its findings read (session references keyed, never the raw
-identifier) and reaches the real report through collect.prepare and Incident.analyze. Invented data: the prep
-fixtures of tests/fixtures/identity."""
+identifier, no second raw copy) and reaches the real report through collect.prepare and Incident.analyze. Records
+are invented, shaped as the pinned upstream pipeline's samples (eventType, outcome.result, a session id)."""
 import base64
 import json
 import shutil
@@ -9,25 +9,52 @@ import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
+from urllib.parse import quote
 
 from voyager import analyzers, common, mapper_store
+from voyager.analyzers import base as abase
 
 FIX = Path(__file__).parent / "fixtures" / "identity"
 EVENTS = json.loads((FIX / "events.json").read_text(encoding="utf-8"))
-ENCODED = json.loads((FIX / "encoded.json").read_text(encoding="utf-8"))
-T = {"oidc": "2026-10-20T08:00:00Z", "push": "2026-10-20T08:02:00Z", "otp": "2026-10-20T08:03:00Z",
-     "refresh": "2026-10-20T08:04:00Z", "reuse": "2026-10-20T08:05:00Z"}
-STORY = ("oidc", "push", "otp", "refresh", "reuse")
+T0 = common.to_epoch("2026-10-20T08:00:00Z")
+MFA = "user.authentication.auth_via_mfa"
+SID, TOK = "fixture-session-01", "fixture-token-01"
+
+
+def rec(dt, action, user="alice@example.net", ip="198.51.100.10", result="SUCCESS", session=None, **extra):
+    """An invented provider record dt seconds after T0 (no outcome when result is None)."""
+    d = {"eventType": action, "username": user, "client_ip": ip}
+    if result is not None:
+        d["outcome"] = {"result": result}
+    if session:
+        d["session_id"] = session
+    d.update(extra)
+    return dt, json.dumps(d, separators=(",", ":"))
+
+
+def wire(raw, form):
+    if form == "base64":
+        return "base64:" + base64.b64encode(raw.encode()).decode("ascii")
+    return quote(raw, safe="") if form == "url" else raw
+
+
+def ev(r, form="plain", st="corp:idp"):
+    dt, raw = r
+    return {"_time": T0 + dt, "host": "idp.example.net", "sourcetype": st, "index": "main", "_raw": wire(raw, form)}
+
+
+STORY = [rec(0, "user.session.start", session=SID),
+         rec(120, MFA, result="FAILURE", description="Push denied"),
+         rec(180, MFA, description="OTP verified"),
+         rec(240, "token.refresh", ip="203.0.113.10", session=SID, token_id=TOK),
+         rec(300, "session.reuse", ip="203.0.113.11", session=SID)]
 WINDOWS = ("4624", "4625", "4648", "4768", "4769", "4776", "authorize")
 
 
-def _wire(name, form):
-    return EVENTS[name] if form == "plain" else ENCODED[name][form]
-
-
-def _ev(name, form="plain", t=None):
-    t = common.to_epoch(T.get(name, "2026-10-20T07:59:00Z")) if t is None else t
-    return {"_time": t, "host": "idp.example.net", "sourcetype": "corp:idp", "index": "main", "_raw": _wire(name, form)}
+def win(name, dt=0):
+    return {"_time": T0 + dt, "host": "dc.example.net", "sourcetype": "corp:sec", "index": "main",
+            "_raw": EVENTS[name]}
 
 
 class _Case(unittest.TestCase):
@@ -38,13 +65,19 @@ class _Case(unittest.TestCase):
         self.ed.mkdir(parents=True)
         self.identity = analyzers.installed()["identity"]
 
-    def pull(self, folder, events):
+    def pull(self, folder, events, abort_first=None):
         d = self.ed / "seeds" / "01_k" / "raw" / folder
         d.mkdir(parents=True, exist_ok=True)
         sink = mapper_store.RawSink(self.ed, d, {"index": "main", "sourcetype": "corp:idp"})
-        w = {"n": 1, "earliest": int(min(e["_time"] for e in events) - 60) if events else 0,
-             "latest": int(max(e["_time"] for e in events) + 60) if events else 1}
+        lo = int(min(e["_time"] for e in events) - 60)
+        hi = int(max(e["_time"] for e in events) + 60)
         try:
+            if abort_first:                                          # a window that rolls back first
+                w0 = {"n": 1, "earliest": lo, "latest": hi}
+                sink.begin(w0)
+                sink.rows(abort_first)
+                sink.abort(w0)
+            w = {"n": 2 if abort_first else 1, "earliest": lo, "latest": hi}
             sink.begin(w)
             sink.rows(events)
             sink.commit(w, len(events))
@@ -54,6 +87,16 @@ class _Case(unittest.TestCase):
     def findings(self):
         return sorted((f["rule"], f["title"], f["t0"], f.get("t1"), tuple(f.get("addresses") or ()), f.get("count"))
                       for f in self.identity.findings(self.ed))
+
+    def titles(self):
+        return sorted(f["title"] for f in self.identity.findings(self.ed))
+
+    def q(self, sql, *args):
+        con = sqlite3.connect(self.ed / "mapper.db")
+        try:
+            return con.execute(sql, args).fetchall()
+        finally:
+            con.close()
 
     def report(self):
         out = Path(tempfile.mkdtemp())
@@ -66,29 +109,23 @@ class _Case(unittest.TestCase):
 class RealReportTest(_Case):
     def test_the_identity_story_reaches_the_report_named_for_a_person(self):
         self.assertFalse(self.identity.broken, getattr(self.identity, "error", ""))
-        self.pull("a", [_ev(n) for n in STORY] + [_ev(n) for n in WINDOWS])
+        self.pull("a", [ev(r) for r in STORY] + [win(n) for n in WINDOWS])
         from voyager.analyzers.incident import collect
         res = collect.prepare(self.ed)[0]
         rows = [f for f in res["findings"] if f["cat"] == "identity"]
         self.assertEqual(sorted(f["title"] for f in rows),
                          ["MFA accepted for alice@example.net after 1 denied attempt",
                           "Session of alice@example.net used from 2 new addresses"])
+        self.assertEqual({f["source"] for f in rows}, {"main · corp:idp"})
         self.assertEqual(res["coverage"]["identity"]["status"], "complete")
         md = self.report()
         self.assertIn("MFA accepted for alice@example.net after 1 denied attempt", md)
         self.assertIn("Session of alice@example.net used from 2 new addresses", md)
-        self.assertNotIn("fixture-session-01", md)                   # the session is never shown or kept raw
-        self.assertNotIn("fixture-session-01", json.dumps(self.store_rows()))
-
-    def store_rows(self):
-        con = sqlite3.connect(self.ed / "mapper.db")
-        try:
-            return [list(map(str, r)) for r in con.execute("SELECT kind, principal, session, body FROM an_obs")]
-        finally:
-            con.close()
+        self.assertNotIn(SID, md)                                    # the session is never shown or kept raw
+        self.assertNotIn(TOK, md)
 
     def test_windows_authentication_is_left_to_the_logons_and_kerberos_analysis(self):
-        self.pull("a", [_ev(n) for n in WINDOWS])                    # said once: those analyses already tell it
+        self.pull("a", [win(n) for n in WINDOWS])                     # said once: those analyses already tell it
         self.assertEqual(list(self.identity.observations(self.ed)), [])
         self.assertEqual(self.findings(), [])
 
@@ -99,39 +136,160 @@ class EncodingTest(_Case):
         for form in ("plain", "base64", "url"):
             with self.subTest(form=form):
                 self.setUp()
-                self.pull("a", [_ev(n, form) for n in STORY])
+                self.pull("a", [ev(r, form) for r in STORY])
                 got[form] = self.findings()
                 self.assertEqual(len(got[form]), 2)
         self.assertEqual(got["plain"], got["base64"])
         self.assertEqual(got["plain"], got["url"])
 
     def test_plain_and_decoded_copies_of_one_record_count_once(self):
-        self.pull("a", [_ev(n) for n in STORY])
+        self.pull("a", [ev(r) for r in STORY])
         once = self.findings()
         self.setUp()
-        self.pull("a", [_ev(n, form) for n in STORY for form in ("plain", "base64", "url")])
+        self.pull("a", [ev(r, form) for r in STORY for form in ("plain", "base64", "url")])
         self.assertEqual(self.findings(), once)
 
     def test_malformed_and_oversized_records_are_never_a_clean_zero(self):
         from voyager.analyzers.anomalies.encoded import MAX_TEXT
         large = json.loads((FIX / "large.json").read_text(encoding="utf-8"))
-        raw = EVENTS[large["event"]] + large["pad"] * (MAX_TEXT + large["over_limit"])
-        big = {"_time": 1_792_483_200.0, "host": "idp.example.net", "sourcetype": "corp:idp", "index": "main",
-               "_raw": "base64:" + base64.b64encode(raw.encode()).decode("ascii")}
-        self.pull("a", [big])
+        raw = STORY[1][1] + large["pad"] * (MAX_TEXT + large["over_limit"])
+        self.pull("a", [{"_time": T0, "host": "idp.example.net", "sourcetype": "corp:idp", "index": "main",
+                         "_raw": wire(raw, "base64")}])
         cov = self.identity.coverage(self.ed)
         self.assertEqual(cov["status"], "incomplete")
         self.assertIn("too large", cov["reason"])
 
 
-class SeparationTest(_Case):
-    def test_mfa_denied_without_a_later_acceptance_is_its_own_finding(self):
-        self.pull("a", [_ev("push")])
-        self.assertEqual([r[1] for r in self.findings()], ["MFA denied for alice@example.net"])
+class OutcomeTest(_Case):                                            # #52
+    def test_only_the_upstream_mfa_activity_with_its_own_outcome_is_an_mfa_step(self):
+        cases = {
+            "an unrelated push and verify": ([rec(0, "repository.push", result=None, description="Push denied"),
+                                              rec(60, "email.verify", result=None, description="Email verified")],
+                                             []),
+            "a policy allowing after a denial": ([rec(0, MFA, result="FAILURE"),
+                                                  rec(60, "policy.mfa.evaluate", result="ALLOW",
+                                                      description="Policy allowed")],
+                                                 ["MFA denied for alice@example.net"]),
+            "no outcome after a denial": ([rec(0, MFA, result="FAILURE"),
+                                           rec(60, MFA, result=None, description="OTP not verified")],
+                                          ["MFA denied for alice@example.net"]),
+            "a denial word without its outcome": ([rec(0, MFA, result=None, description="Push denied")], []),
+            "ALLOW is accepted, DENY denied": ([rec(0, MFA, result="DENY"), rec(60, MFA, result="ALLOW")],
+                                               ["MFA accepted for alice@example.net after 1 denied attempt"]),
+        }
+        for name, (records, want) in cases.items():
+            with self.subTest(name):
+                self.setUp()
+                self.pull("a", [ev(r) for r in records])
+                self.assertEqual(self.titles(), want)
 
-    def test_one_session_from_one_address_is_no_finding(self):
-        self.pull("a", [_ev("oidc")])
-        self.assertEqual(self.findings(), [])
+
+class SessionTest(_Case):                                            # #53
+    def test_a_session_counts_only_after_its_observed_successful_open_by_the_same_account(self):
+        bob = "bob@example.net"
+        cases = {
+            "a failed open, then a denied reuse": [rec(0, "user.session.start", result="FAILURE", session=SID),
+                                                   rec(60, "session.reuse", ip="203.0.113.10", result="FAILURE",
+                                                       session=SID)],
+            "a refresh and a reuse with no open": [rec(0, "token.refresh", session=SID),
+                                                   rec(60, "session.reuse", ip="203.0.113.10", session=SID)],
+            "another account's session": [rec(0, "user.session.start", user=bob, session=SID),
+                                          rec(60, "session.reuse", ip="203.0.113.10", session=SID)],
+            "used before it was opened": [rec(0, "session.reuse", ip="203.0.113.10", session=SID),
+                                          rec(60, "user.session.start", session=SID)],
+            "used after it ended": [rec(0, "user.session.start", session=SID),
+                                    rec(30, "user.session.end", session=SID),
+                                    rec(60, "session.reuse", ip="203.0.113.10", session=SID)],
+        }
+        for name, records in cases.items():
+            with self.subTest(name):
+                self.setUp()
+                self.pull("a", [ev(r) for r in records])
+                self.assertEqual(self.titles(), [])
+
+    def test_one_open_then_a_use_from_a_new_address_is_the_finding(self):
+        self.pull("a", [ev(rec(0, "user.session.start", session=SID)),
+                        ev(rec(60, "session.reuse", ip="203.0.113.10", session=SID))])
+        self.assertEqual(self.titles(), ["Session of alice@example.net used from a new address"])
+
+
+class EpisodeTest(_Case):                                            # #54
+    def test_mfa_steps_group_per_source_account_and_episode_in_order(self):
+        day = 86_400
+        cases = {
+            "two sources": ([ev(rec(0, MFA, result="FAILURE"), st="corp:idp-a"),
+                             ev(rec(60, MFA), st="corp:idp-b")],
+                            ["MFA denied for alice@example.net"]),
+            "a hundred days apart": ([ev(rec(0, MFA, result="FAILURE")), ev(rec(100 * day, MFA))],
+                                     ["MFA denied for alice@example.net"]),
+            "a denial after the acceptance": ([ev(rec(0, MFA, result="FAILURE")), ev(rec(60, MFA)),
+                                               ev(rec(120, MFA, result="FAILURE"))],
+                                              ["MFA accepted for alice@example.net after 1 denied attempt",
+                                               "MFA denied for alice@example.net"]),
+            "two records at one time": ([ev(rec(0, MFA, result="FAILURE", uuid="e-01")),
+                                         ev(rec(0, MFA, result="FAILURE", uuid="e-02")), ev(rec(60, MFA))],
+                                        ["MFA accepted for alice@example.net after 2 denied attempts"]),
+        }
+        for name, (events, want) in cases.items():
+            with self.subTest(name):
+                self.setUp()
+                self.pull("a", events)
+                self.assertEqual(self.titles(), want)
+
+
+class ProvenanceTest(_Case):                                         # #51
+    def test_no_raw_session_or_token_is_copied_into_the_module_store(self):
+        self.pull("a", [ev(r) for r in STORY])
+        self.assertEqual(len(self.findings()), 2)
+        kept = json.dumps(self.q("SELECT kind, principal, session, body FROM an_obs WHERE analyzer = 'identity'"))
+        cited = self.q("SELECT count(*) FROM an_evidence WHERE eid IN (SELECT eid FROM an_obs WHERE analyzer = "
+                       "'identity')")[0][0]
+        self.assertEqual(cited, 0)                                   # proof is the pull's own record, by eid/ref
+        for value in (SID, TOK):
+            self.assertNotIn(value, kept)
+
+
+class ReadPathTest(_Case):                                           # #49
+    def test_events_no_module_may_keep_are_never_read(self):
+        reads = mock.Mock(wraps=abase.reading_status)
+        plain_app = [{"_time": T0 + i, "host": "app.example.net", "sourcetype": "corp:app", "index": "main",
+                      "_raw": f"2026-10-20 08:00:{i:02d} INFO [main] web.Request - request served"}
+                     for i in range(5)]
+        plain_app += [dict(e, _raw=wire(e["_raw"], form)) for e in plain_app for form in ("base64", "url")]
+        with mock.patch.object(abase, "reading_status", reads):
+            self.pull("a", [win(n, i) for i, n in enumerate(WINDOWS)] + plain_app)
+        self.assertEqual(reads.call_count, 0)
+        cov = self.identity.coverage(self.ed)
+        self.assertEqual((cov["status"], cov["eligible"]), ("unobserved", 0))
+
+    def test_unread_lines_of_other_formats_never_make_it_incomplete(self):
+        # they hold its prefilter's word, but not the provider's record shape: not its own, so not "not measured"
+        self.pull("a", [{"_time": T0 + i, "host": "fw.example.net", "sourcetype": "corp:fw", "index": "main",
+                         "_raw": raw} for i, raw in enumerate(("session 4411 closed after 30 s",
+                                                                 "<14>kernel: tcp session reset 198.51.100.7"))])
+        cov = self.identity.coverage(self.ed)
+        self.assertEqual((cov["status"], cov["eligible"]), ("unobserved", 0))
+
+    def test_a_format_nothing_reads_is_not_measured_never_a_clean_zero(self):
+        self.pull("a", [{"_time": T0, "host": "idp.example.net", "sourcetype": "corp:idp", "index": "main",
+                         "_raw": EVENTS["saml"]}])
+        cov = self.identity.coverage(self.ed)
+        self.assertEqual(cov["status"], "incomplete")
+        self.assertIn("no family reads", cov["reason"])
+
+
+class ScopedKeyTest(_Case):                                          # #50
+    def test_a_key_made_in_a_rolled_back_window_is_never_used(self):
+        self.pull("a", [ev(r) for r in STORY], abort_first=[ev(r) for r in STORY])
+        kept = {s for (s,) in self.q("SELECT DISTINCT session FROM an_obs WHERE analyzer = 'identity' AND "
+                                     "session IS NOT NULL")}
+        con = sqlite3.connect(self.ed / "mapper.db")
+        try:
+            later = self.identity.scoped(con, "session", SID)
+        finally:
+            con.close()
+        self.assertEqual(kept, {later})
+        self.assertEqual(len(self.findings()), 2)
 
 
 if __name__ == "__main__":

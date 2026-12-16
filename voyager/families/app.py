@@ -276,10 +276,10 @@ class App(Family):
         '(?i)\\w*(?:event|operation|action|category)(?:_?type|_?name)?\\"\\s*:\\s*\\"[A-Za-z][\\w.-]*\\".*\\"\\w*(?:client|remote|source|src)\\w*\\"\\s*:\\s*\\"[0-9a-f:]',
         '(?i)\\"\\w*(?:client|remote|source|src)\\w*\\"\\s*:\\s*\\"[0-9a-f:].*\\w*(?:event|operation|action|category)(?:_?type|_?name)?\\"\\s*:\\s*\\"[A-Za-z]',
     )
-    version = 19                # flat key/value records retain qualified keys
+    version = 20                # an identity provider's outcome.result and external session id (module 1)
     explicit_json_paths = True
     fields = ("time", "level", "thread", "component", "message", "user", "client_ip", "url", "session", "error",
-              "action", "object")
+              "action", "object", "outcome")
     identity_fields = ("user", "client_ip")
     aliases = {
         "time": ("time", "timestamp", "@timestamp", "@t", "msg@time", "event@timestamp", "ts", "timestamp_iso",
@@ -298,9 +298,11 @@ class App(Family):
         "client_ip": ("ip", "client_ip", "clientip", "client.ip", "remote_addr", "remoteaddr", "remote_address",
                       "remote_ip", "remote_host", "RemoteIpAddress", "env.RemoteAddr", "meta.remote_ip"),
         "url": ("url", "url.original", "request_uri", "context.request_uri"),
-        "session": ("session", "session_id", "sessionid", "session.id"),
+        "session": ("session", "session_id", "sessionid", "session.id", "authenticationContext.externalSessionId"),
         "error": ("exception", "exception.type", "error", "error.type", "@x"),
         "object": ("content.fields.proc.cmdline", "content.fields.fd.name", "content.fields.ka.target.name"),
+        # the record's own result word (elastic/integrations 3b8ed43, identity-provider system pipeline: outcome.result)
+        "outcome": ("outcome.result",),
     }
     text_labels = frozenset({"log header", "message context", "exception class", "trace row", "audit record"})
 

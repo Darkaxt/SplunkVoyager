@@ -133,7 +133,7 @@ class ModesTest(_Case):
         self.assertIsNone(self.q("SELECT count(*) FROM an_event"))
         self.assertEqual(self.q("SELECT analyzer, kind, view FROM an_obs"), [("typed_t", "seen", "plain")])
         self.assertEqual(self.q("SELECT analyzer, family, view, n FROM an_cov ORDER BY view"),
-                         [("typed_t", "windows", "plain", 1), ("typed_t", "", "seen", 2)])
+                         [("typed_t", "windows", "plain", 1), ("typed_t", "", "seen", 1)])   # #49: only its own
         self.assertEqual(analyzers.modules(), [jo, ty])
 
     def test_a_wrong_declaration_is_listed_as_broken(self):
