@@ -87,7 +87,7 @@ _UNVERIFIED_BURST_RULES = frozenset({
 })
 # the report's format: raised when a release changes what the report says, so opening an investigation writes its
 # report again once (L6); not the app version, so an unrelated update rewrites nothing
-REPORT_VERSION = 76                       # E(g): what would settle each open claim, and why it is missing
+REPORT_VERSION = 77                       # E(h): exports of one generation; claims and their evidence in workbook and PDF
 SEV_ORDER = {"high": 0, "medium": 1, "low": 2}
 
 _KEY = re.compile(r"(-----BEGIN [A-Z ]*PRIVATE KEY-{0,5})(.*?)(-----END [A-Z ]*PRIVATE KEY-----|$)", re.S)
