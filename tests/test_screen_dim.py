@@ -133,6 +133,23 @@ class DimTest(unittest.TestCase):
         self.dimmer(p).tick()                        # next start, user active
         self.assertEqual(((p.ac, p.dc), self.state.exists()), ((70, 40), False))
 
+    def test_a_level_still_owed_is_never_overwritten_by_the_next_dim(self):
+        p = Panel()
+        d = self.dimmer(p)
+        self.idle = 600
+        d.tick()                                     # (70, 40) -> (0, 0)
+        p.ac = 30                                    # the user's own AC level
+        p.can_read = False                           # restore fails while the user is active
+        self.idle = 0
+        d.tick()
+        p.can_read = True                            # the driver is back at the next idle threshold
+        self.idle = 600
+        d.tick()
+        self.assertEqual(p.sets, [(0, 0)])           # no second dim over the owed levels
+        self.idle = 0
+        d.tick()
+        self.assertEqual((p.ac, p.dc), (30, 40))     # the user's AC kept, the battery level given back
+
     def test_a_crash_between_remembering_and_dimming_changes_nothing(self):
         p = Panel()
         p.can_set = False                            # the level is saved first, then the set never lands

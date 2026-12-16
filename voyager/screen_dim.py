@@ -164,12 +164,12 @@ class ScreenDimmer:
             mins = 0.0
         idle = self.idle()
         if mins <= 0 or idle < mins * 60:           # off, or input since: give the screen back
-            self.done = False
-            if not self.restore():
+            if not self.restore():                  # still owed: no new dim may overwrite what is owed
                 self._say("restore", "Screen dimming: can't give the screen its level back yet; retrying")
                 return 5.0
+            self.done = False
             return 5.0 if mins <= 0 else max(0.5, min(5.0, mins * 60 - idle))
-        if not self.done:
+        if self.prior is None and not self.done:   # never dim again while a level is still owed
             self._dim()
             if self.backoff:
                 return 60.0
