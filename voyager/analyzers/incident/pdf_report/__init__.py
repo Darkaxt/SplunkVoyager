@@ -27,7 +27,8 @@ from voyager.analyzers.incident.pdf_report.accounts import (  # noqa: F401
 from voyager.analyzers.incident.pdf_report.analyses import (  # noqa: F401
     _sec_claims, _sec_http_network, _sec_indicators_and_scope, _sec_kerberos_auth, _sec_windows_powershell)
 from voyager.analyzers.incident.pdf_report.assets import PDF_CSS, PDF_JS  # noqa: F401
-from voyager.analyzers.incident.pdf_report.charts import _render_spike_chart_svg, _render_timeline_svg  # noqa: F401
+from voyager.analyzers.incident.pdf_report.charts import (  # noqa: F401
+    _TIMELINE_LANES, _render_spike_chart_svg, _render_timeline_svg)
 from voyager.analyzers.incident.pdf_report.checks import (  # noqa: F401
     _COV_RANK, _EV, _NEGATIVE_ANSWERS, CHECK_STATES, CHECKS, _exec_relevant, _relevant_logons, _sec_checks, checks,
     finding_counts, section_counts)
@@ -37,7 +38,8 @@ from voyager.analyzers.incident.pdf_report.episodes import (  # noqa: F401
 from voyager.analyzers.incident.pdf_report.fmt import (  # noqa: F401
     _SEV_COL, _e, _ep_link, _ep_links, _num, _span_bounds, _trunc, _utc, _utc_short, _utc_span)
 from voyager.analyzers.incident.pdf_report.graph import (  # noqa: F401
-    _NODE_COL, _SRC_PALETTE, _build_pdf_graph_data, _render_graph_svg, _src_color)
+    _MAP_EDGES, _MAP_NODES, _NODE_COL, _OVERLAY_PATHS, _SRC_PALETTE, _build_pdf_graph_data, _map_omissions, _reached_paths,
+    _render_graph_svg, _src_color)
 from voyager.analyzers.incident.pdf_report.graph_layout import (  # noqa: F401
     _compact_components_py, _components, _convex_hull, _group_source_clusters, _layout_force_py, _source_area_path)
 from voyager.analyzers.incident.pdf_report.render import _LINK_RE, _unlink_missing, render_pdf_report  # noqa: F401

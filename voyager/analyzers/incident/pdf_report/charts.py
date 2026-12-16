@@ -4,6 +4,10 @@ import math
 from voyager.analyzers.incident.pdf_report.fmt import _SEV_COL, _e, _num, _trunc, _utc_short
 
 
+# Lanes the printed timeline holds legibly (docs/components/pdf.md); the rest are counted under it
+_TIMELINE_LANES = 12
+
+
 def _render_timeline_svg(snap, marked_set):
     """Render a crisp light-theme Multi-Lane Activity & Episode Timeline SVG."""
     series = snap.get("series") or {}
@@ -40,7 +44,8 @@ def _render_timeline_svg(snap, marked_set):
         -sum(n for _, n in (series.get(s) or ())),
         s,
     ))
-    sources = sources[:12]
+    n_hidden = max(0, len(sources) - _TIMELINE_LANES)
+    sources = sources[:_TIMELINE_LANES]
     if not sources:
         return '<div class="pdf-empty">No log source lanes recorded.</div>'
 
@@ -102,6 +107,10 @@ def _render_timeline_svg(snap, marked_set):
                              f'fill="{tc}">{_e(ep["id"])}</text>')
 
     parts.append("</svg>")
+    if n_hidden:
+        parts.append(f'<p class="pdf-muted small">{n_hidden:,} more log source{"s are" if n_hidden > 1 else " is"} not '
+                     'drawn as lanes; lanes go to the sources with the most severe episodes first, then the most '
+                     'episodes and events.</p>')
     return "\n".join(parts)
 
 

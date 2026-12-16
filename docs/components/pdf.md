@@ -47,3 +47,22 @@ Investigation Scope. Section numbers follow what is shown.
 - Output is deterministic for a given snapshot, except the cover's "Report generated" time, which is the snapshot's
   `written` time (and the browser PDF's creation date).
 - Every `id` and `href` anchor (`sec-*`, `ep-E*`) is stable: the print toolbar script and the workspace link to them.
+- No row a reader needs to check a claim is dropped by a count: logon actions, targets and busy hours, key-event
+  rows and events per episode, change drivers, indicators, HTTP payloads, blast-radius assets and touched entities
+  are all printed. Only text inside a cell may be shortened (`_trunc`, command excerpts).
+
+## Kept layout limits
+
+These limits keep one drawing legible on a printed page. Each picks its members by criteria, never by order of
+arrival, and the page says how many it left out.
+
+| Constant | Module | Value | Members drawn first | Note on the page |
+| --- | --- | --- | --- | --- |
+| `_MAP_NODES` | `graph` | 48 | attack-chain members (anchor, hop ends, targets), then key entities, severity, links, label | "Not drawn on this map: N entities, …" under the map |
+| `_MAP_EDGES` | `graph` | 80 | links between drawn entities by severity (hard, high, medium, low) | same note, "N links" |
+| `_OVERLAY_PATHS` | `graph` | 8 | confirmed chain paths, then high likelihood, then fewest hops (`_reached_paths`) | same note, "N chain paths" |
+| `_TIMELINE_LANES` | `charts` | 12 | log sources with the most severe episodes, then most episodes and events | "N more log sources are not drawn as lanes" under the timeline |
+
+Why: beyond about 48 nodes and 80 links the force layout of one A4 landscape map overlaps labels; more than 8
+overlaid chain paths hide each other; more than 12 lanes shrink below a readable row height. The graph data keeps
+every reached chain path, and the workspace graph shows every entity and link.

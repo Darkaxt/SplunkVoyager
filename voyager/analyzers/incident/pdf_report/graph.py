@@ -37,6 +37,21 @@ def _src_color(src_name):
     return _SRC_PALETTE[h % len(_SRC_PALETTE)]
 
 
+# Legibility limits of the printed map (docs/components/pdf.md): members are chosen by criteria and the map
+# says how many it left out; the workspace graph has them all
+_MAP_NODES = 48
+_MAP_EDGES = 80
+_OVERLAY_PATHS = 8
+_EDGE_RANK = {"hard": 0, "high": 1, "medium": 2, "low": 3}
+
+
+def _reached_paths(chains):
+    """The chain paths worth drawing, strongest first: confirmed, then high likelihood, then fewest hops."""
+    reached = [p for p in (chains.get("paths") or []) if p.get("status") in ("confirmed", "plausible") and (p.get("hops") or [])]
+    return sorted(reached, key=lambda p: (p.get("status") != "confirmed", p.get("likelihood") != "high",
+                                          int(p.get("hop_count") or len(p.get("hops") or ()))))
+
+
 def _build_pdf_graph_data(snap, scrub, positions=None):
     """Build the exact same graph nodes & edges as `workspace.js:buildGraph()` (with identical node IDs so
     saved `voyager-ws-pos-v3-<slug>` coordinates match 1-to-1), scrubbing clear secrets and NEVER emitting
@@ -120,7 +135,7 @@ def _build_pdf_graph_data(snap, scrub, positions=None):
     # 2. Relevant semantic relations (exact same priority as workspace.js)
     rels = [r for r in (snap.get("relations") or []) if r.get("relevant") or r.get("hard") or r.get("sev") in ("high", "medium")]
     if not rels:
-        rels = list(snap.get("relations") or [])[:30]
+        rels = list(snap.get("relations") or [])
 
     edges = []
     seen_e = set()
@@ -144,7 +159,7 @@ def _build_pdf_graph_data(snap, scrub, positions=None):
         edges.append({
             "from": a, "to": b, "sev": sev, "hard": bool(r.get("hard")),
             "cat": str(r.get("cat") or ""), "label": lbl, "count": int(r.get("count") or 1),
-            "sources": r_srcs[:4],
+            "sources": r_srcs,
         })
 
     # Assign each node its primary log source (highest weighted source) for Log Source Area shading
@@ -153,10 +168,24 @@ def _build_pdf_graph_data(snap, scrub, positions=None):
         if sw:
             n["src"] = max(sw.items(), key=lambda kv: (kv[1], kv[0]))[0]
 
-    # Keep up to 48 highest-signal nodes (matches web workspace density cleanly)
-    keep_list = sorted(nodes.values(), key=lambda n: (not n["is_key"], sev_ord.get(n["sev"], 2), -n["deg"], n["label"]))[:48]
+    # The map's legibility limit: entities in the attack chain first, then key entities, the most severe, the
+    # most linked; links by severity. What is left out is counted and said under the map
+    raw_chains = (snap.get("assessment") or {}).get("chains") or {}
+    chain_ids = set()
+    if raw_chains.get("anchor"):
+        chain_ids.add((raw_chains.get("anchor") or {}).get("id"))
+        for p in _reached_paths(raw_chains):
+            chain_ids.add(p.get("target_id"))
+            for h in p.get("hops") or ():
+                chain_ids.update((h.get("from_id"), h.get("to_id")))
+    ranked = sorted(nodes.values(), key=lambda n: (n["id"] not in chain_ids, not n["is_key"], sev_ord.get(n["sev"], 2),
+                                                   -n["deg"], n["label"]))
+    keep_list = ranked[:_MAP_NODES]
     keep_ids = {n["id"] for n in keep_list}
-    edges = [e for e in edges if e["from"] in keep_ids and e["to"] in keep_ids][:80]
+    linked = sorted((e for e in edges if e["from"] in keep_ids and e["to"] in keep_ids),
+                    key=lambda e: _EDGE_RANK.get(e["sev"], 3))
+    omitted = {"nodes": len(ranked) - len(keep_list), "edges": len(edges) - min(len(linked), _MAP_EDGES)}
+    edges = linked[:_MAP_EDGES]
     py_pos = _layout_force_py(keep_list, edges)
     if isinstance(positions, dict) and positions:
         matched = {}
@@ -185,16 +214,27 @@ def _build_pdf_graph_data(snap, scrub, positions=None):
     for n in keep_list:
         px, py = py_pos.get(n["id"], (0.0, 0.0))
         n["x"], n["y"] = round(px, 1), round(py, 1)
-    raw_chains = (snap.get("assessment") or {}).get("chains") or {}
     graph_chains = {
         "anchor": raw_chains.get("anchor"),
         "paths": [
             {k: v for k, v in p.items() if k != "cred_refs"}
-            for p in (raw_chains.get("paths") or [])
-            if p.get("status") in ("confirmed", "plausible") and (p.get("hops") or [])
-        ][:12],
+            for p in _reached_paths(raw_chains)
+        ],
     } if raw_chains.get("anchor") else {}
-    return {"nodes": keep_list, "edges": edges, "chains": graph_chains}
+    return {"nodes": keep_list, "edges": edges, "chains": graph_chains, "omitted": omitted}
+
+
+def _map_omissions(graph_data):
+    """The sentence under the map saying what its legibility limits left out ("" when nothing)."""
+    om = graph_data.get("omitted") or {}
+    chains = graph_data.get("chains") or {}
+    n_paths = max(0, len(_reached_paths(chains)) - _OVERLAY_PATHS) if chains.get("anchor") else 0
+    parts = [f"{n:,} {word}" for n, word in ((om.get("nodes") or 0, "entities"), (om.get("edges") or 0, "links"),
+                                            (n_paths, "chain paths")) if n]
+    if not parts:
+        return ""
+    return ("Not drawn on this map: " + ", ".join(parts) + " (entities in the attack chain, key entities and the "
+            "most severe are drawn first); the workspace graph shows them all.")
 
 
 def _render_graph_svg(graph_data):
@@ -317,7 +357,7 @@ def _render_graph_svg(graph_data):
     # 4. Time-Consistent Compromise Chain Overlay (Main Anchor -> Reached Compromised/At-Risk Targets)
     chains = graph_data.get("chains") or {}
     anchor = chains.get("anchor") or {}
-    reached = [p for p in (chains.get("paths") or []) if p.get("status") in ("confirmed", "plausible") and (p.get("hops") or [])]
+    reached = _reached_paths(chains)[:_OVERLAY_PATHS]
     if anchor and reached:
         pos_by_low = {str(n["label"]).lower(): pos[n["id"]] for n in nodes if n["id"] in pos}
 
@@ -340,7 +380,7 @@ def _render_graph_svg(graph_data):
             parts.append(f'<text x="{ax:.1f}" y="{ay - ar - ah * 0.28 - 3 * sc:.1f}" text-anchor="middle" '
                          f'font-size="{7.8 * sc:.1f}" font-family="ui-monospace,monospace" font-weight="700" fill="#ffe4e6">★ MAIN ANCHOR</text>')
         seen_hops = set()
-        for cp in reached[:8]:
+        for cp in reached:
             is_hi = cp.get("status") == "confirmed" or cp.get("likelihood") == "high"
             col = "#e11d48" if is_hi else "#d97706"
             for idx_h, h in enumerate(cp.get("hops") or [], 1):

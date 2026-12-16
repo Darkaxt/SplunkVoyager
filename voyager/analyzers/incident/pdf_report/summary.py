@@ -223,7 +223,7 @@ def _sec_executive(snap, scrub, creds=None):
                 f'<th>Asset</th><th>Assessment</th><th>{chain_hdr}</th><th>Exposure &amp; Evidence</th><th>Episodes</th>'
                 '</tr></thead><tbody>'
             )
-            for b in br[:16]:
+            for b in br:
                 bcls, btxt = _tier_badge_pdf(b.get("tier"))
                 ccls, ctxt = _chain_badge_pdf(b.get("chain_likelihood"), b.get("chain_label"))
                 trail_s = _chain_trail_pdf(b.get("chain_hops") or [], scrub)
@@ -236,14 +236,10 @@ def _sec_executive(snap, scrub, creds=None):
                 post_s = (f'<div class="pdf-assess-sub" style="color:#b45309"><b>Post-exposure:</b> {_e(scrub(b["post_use"]))}</div>'
                           if b.get("post_use") else "")
                 touched_list = list(b.get("touched") or [])
-                touched_more = (
-                    f'<span class="pdf-chip">+{len(touched_list) - 5} more</span>'
-                    if len(touched_list) > 5 else ""
-                )
                 touched_html = (
                     '<div class="pdf-chips">' + "".join(
-                        f'<span class="pdf-chip">{_e(scrub(t))}</span>' for t in touched_list[:5]
-                    ) + touched_more + '</div>'
+                        f'<span class="pdf-chip">{_e(scrub(t))}</span>' for t in touched_list
+                    ) + '</div>'
                     if touched_list else ""
                 )
                 ep_html = _ep_links(b.get("episodes") or []) or '<span class="pdf-muted">—</span>'
@@ -257,19 +253,14 @@ def _sec_executive(snap, scrub, creds=None):
                     f'<td class="mono small"><div class="pdf-chips">{ep_html}</div></td>'
                     '</tr>'
                 )
-            if len(br) > 16:
-                out.append(
-                    f'<tr><td colspan="5" class="small pdf-muted">+{len(br) - 16} more asset(s) in workspace</td></tr>'
-                )
             out.append('</tbody></table>')
         if leaks:
             leak_srcs = list(dict.fromkeys(s for c in leaks for s in (c.get("sources") or [])))
             leak_refs = ", ".join(c.get("ref") or "" for c in leaks if c.get("ref"))
-            more_l = f" (+{len(leaks) - 10} more)" if len(leaks) > 10 else ""
             out.append(
                 f'<p class="pdf-callout"><strong>Passive Information Leaks in Logs (Hygiene Only):</strong> '
-                f'{len(leaks)} secret(s)/token(s) ({_e(leak_refs)}{more_l}) appeared in internal telemetry'
-                + (f' ({_e(", ".join(leak_srcs[:4]))})' if leak_srcs else '')
+                f'{len(leaks)} secret(s)/token(s) ({_e(leak_refs)}) appeared in internal telemetry'
+                + (f' ({_e(", ".join(leak_srcs))})' if leak_srcs else '')
                 + ' with no correlated attack, external exposure, or logon abuse seen. Remediate logging/redaction and rotate as routine hygiene.</p>'
             )
         if gaps:

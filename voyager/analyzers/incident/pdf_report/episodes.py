@@ -3,7 +3,7 @@ import re
 
 from voyager.analyzers.incident.pdf_report.charts import _render_spike_chart_svg, _render_timeline_svg
 from voyager.analyzers.incident.pdf_report.fmt import _e, _ep_link, _ep_links, _num, _trunc, _utc
-from voyager.analyzers.incident.pdf_report.graph import _render_graph_svg
+from voyager.analyzers.incident.pdf_report.graph import _map_omissions, _render_graph_svg
 from voyager.analyzers.incident.workspace import _NUM_ARRAY_RE, _clean_who_text
 
 
@@ -130,7 +130,8 @@ def _sec_forest_to_trees(snap, marked_set, scrub, graph_data):
             '<div class="pdf-caption">Exact viewport captured directly from the active Workspace Maltego canvas.</div>'
             '</div>'
             f'<div id="pdf-vec-graph">{_render_graph_svg(graph_data)}</div>'
-            '</div>'
+            + (f'<p class="pdf-muted small">{_e(_map_omissions(graph_data))}</p>' if _map_omissions(graph_data) else "")
+            + '</div>'
         )
 
     tl_svg = _render_timeline_svg(snap, marked_set)
@@ -154,7 +155,7 @@ def _sec_forest_to_trees(snap, marked_set, scrub, graph_data):
             d_chips = "".join(
                 f'<span class="pdf-chip{" is-new" if d.get("new") else ""}">'
                 f'{_e(scrub(d.get("value") or ""))} ({_e(_num(d.get("inn")))}{" NEW" if d.get("new") else ""})</span>'
-                for d in drivers[:6]
+                for d in drivers
             )
             in_txt = (f'<div class="pdf-spike-meta"><strong>Detections inside window:</strong> '
                       f'{_ep_links(inside)}</div>' if inside else "")
@@ -249,7 +250,7 @@ def _sec_key_events(snap, marked_set):
     for ep in (snap.get("episodes") or []):
         if ep.get("state") == "base" or ep.get("id") in marked_set:
             continue
-        for ev in (ep.get("events") or [])[:15]:
+        for ev in (ep.get("events") or []):
             t = ev[0] if len(ev) > 0 else ep.get("t")
             h = ev[1] if len(ev) > 1 else ""
             raw = ev[2] if len(ev) > 2 else ""
@@ -297,7 +298,7 @@ def _sec_key_events(snap, marked_set):
                 cur["t0"] = t
             if t and t > (cur["t1"] or 0):
                 cur["t1"] = t
-    shown = agg_order[:80]
+    shown = agg_order
     hdr_cnt = f"{len(shown)} distinct" + (f" ({len(rows):,} total)" if len(rows) > len(shown) else "")
     out = [f'<section class="pdf-sec pdf-break" id="sec-events"><h2>Key Interpreted Events ({hdr_cnt})</h2>',
            '<table class="pdf-tbl"><thead><tr>'

@@ -115,8 +115,7 @@ def _sec_logons_and_activity(snap):
     """Section 5: Suspicious Logon & Compromised Account Activity (consolidated per unique account)."""
     lg = snap.get("logons") or {}
     profs = lg.get("accounts") or []
-    rows = lg.get("rows") or []
-    if not profs and not rows and not lg.get("summary"):
+    if not profs:                     # the section is shown only for accounts with a reason to look at them
         return "", 0
 
     out = ['<section class="pdf-sec pdf-break" id="sec-logons"><h2>Suspicious Logon &amp; Compromised Account Activity</h2>']
@@ -151,7 +150,7 @@ def _sec_logons_and_activity(snap):
                            '<table class="pdf-tbl"><thead><tr>'
                            '<th>Log Source</th><th>Action</th><th>Objects / Interpreted Summary</th><th>Count</th>'
                            '</tr></thead><tbody>')
-                for a in acts[:12]:
+                for a in acts:
                     objs = " · ".join(a.get("objects") or [])
                     desc = " — ".join(x for x in [a.get("summary") or "", objs] if x) or (a.get("sig") or "—")
                     smp = (f'<div class="pdf-raw-snip"><code>{_e(a["sample_raw"])}</code></div>'
@@ -184,8 +183,8 @@ def _sec_logons_and_activity(snap):
             tgts = p.get("targets") or []
             if tgts:
                 t_tot = max(len(tgts), int(p.get("targets_total") or len(tgts)))
-                shown_tgts = tgts[:12]
-                t_more = max(0, t_tot - len(shown_tgts))
+                shown_tgts = tgts
+                t_more = max(0, t_tot - len(shown_tgts))      # targets the logon analysis counted but did not list
                 more_s = f' <span class="pdf-muted">(+{t_more} more)</span>' if t_more else ""
                 out.append(f'<h4>Targets &amp; Services Logged Into ({t_tot}){more_s}</h4>'
                            '<table class="pdf-tbl"><thead><tr>'
@@ -217,21 +216,9 @@ def _sec_logons_and_activity(snap):
                 out.append('<div class="pdf-chips" style="margin-top:5px"><span class="pdf-muted">Busiest hours (UTC):</span> ' + "".join(
                     f'<span class="pdf-chip"><b>{_e(_utc_short(h))}:</b> {_num(ok)} OK'
                     f'{(", " + _num(bad) + " fail") if bad else ""}{(f", {lk} lock") if lk else ""}</span>'
-                    for h, ok, bad, lk in hs["top_hours"][:6]
+                    for h, ok, bad, lk in hs["top_hours"]
                 ) + '</div>')
             out.append('</div>')
-    else:
-        out.append('<table class="pdf-tbl"><thead><tr>'
-                   '<th>Account</th><th>Host</th><th>OK</th><th>Fail</th><th>Lock</th><th>Via</th><th>Codes</th><th>Sources</th>'
-                   '</tr></thead><tbody>')
-        for r in rows[:40]:
-            out.append(
-                f'<tr><td class="mono">{_e(r.get("account"))}</td><td class="mono">{_e(r.get("host"))}</td>'
-                f'<td class="mono">{_num(r.get("ok"))}</td><td class="mono">{_num(r.get("bad"))}</td>'
-                f'<td class="mono">{_num(r.get("locked"))}</td><td class="mono small">{_e(r.get("via") or "—")}</td>'
-                f'<td class="mono small">{_e(r.get("codes") or "—")}</td><td class="mono small">{_e(r.get("sources") or "—")}</td></tr>'
-            )
-        out.append('</tbody></table>')
 
     out.append('</section>')
-    return "\n".join(out), (len(profs) or len(rows))
+    return "\n".join(out), len(profs)

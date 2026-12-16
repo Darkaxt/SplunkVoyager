@@ -172,6 +172,45 @@ class PdfSectionsTest(unittest.TestCase):
         page = pdf_report.render_pdf_report("Case", snap(episodes=detections), creds=[])
         self.assertEqual(len(re.findall(r'data-spike-ep="', page)), 7)
 
+    def test_no_row_is_dropped_by_a_count(self):
+        # owner: no numeric caps; a row a reader needs to check a claim is never cut by a count
+        eps = []
+        for i in range(1, 6):
+            ep = episode(f"E{i}", t=T0 + 3600 * i)
+            ep["events"] = [[T0 + 3600 * i + j, "web-01", f"GET /e{i}/{j}", f"request e{i}-{j}", {}] for j in range(20)]
+            eps.append(ep)
+        change = dict(episode("E9", t=T0 + 40000), kind="change", rule="timeline.spike", events=[],
+                      drivers=[{"value": f"drv{k}", "inn": 5} for k in range(7)])
+        hours = [[T0 + 3600 * k, 1, 0, 0] for k in range(7)]
+        s = snap(
+            episodes=eps + [change],
+            indicators=[{"typ": "ip", "values": [f"198.51.100.{k}"], "episodes": ["E1"], "first": T0} for k in range(65)],
+            http_analysis={"items": [{"site": "www.example.com", "uri_path": f"/p{k}", "sev": "high",
+                                      "stage": "exploitation", "count": 1} for k in range(55)]},
+            assessment={"summary": {"has_findings": True},
+                        "blast_radius": [{"asset": f"asset-{k}", "tier": "at_risk", "kind": "host",
+                                          "touched": [f"t{k}-{m}" for m in range(7)]} for k in range(18)]},
+            logons={"accounts": [{"account": "jdoe", "compromise_reasons": ["password guessing"], "ok": 1, "bad": 5,
+                                  "actions": [{"source": "s", "action": f"act{k}", "count": 1} for k in range(13)],
+                                  "targets": [{"label": f"tgt-{k}"} for k in range(13)],
+                                  "hourly_summary": {"top_hours": hours}}]})
+        page = pdf_report.render_pdf_report("Case", s, creds=[])
+        self.assertEqual(page.count('class="pdf-ev-sum"'), 100)          # 5 episodes x 20 distinct events
+        for want in ([f"198.51.100.{k}<" for k in range(65)] + [f"/p{k}<" for k in range(55)]
+                     + [f"asset-{k}<" for k in range(18)] + [f"t17-{m}<" for m in range(7)]
+                     + [f"drv{k} " for k in range(7)] + [f">act{k}<" for k in range(13)]
+                     + [f"tgt-{k}<" for k in range(13)] + [pdf_report._utc_short(h[0]) for h in hours]):
+            self.assertIn(want, page)
+        self.assertNotIn(" more", page)                                  # nothing left out, so nothing said left out
+
+    def test_a_kept_layout_limit_says_what_it_left_out(self):
+        ents = [{"value": f"user{k}", "kind": "account", "key": True, "sev": "low"} for k in range(60)]
+        series = {f"src-{k:02d}": [[T0 + 3600, 5]] for k in range(14)}
+        page = pdf_report.render_pdf_report("Case", snap(episodes=[episode("E1")], entities=ents, series=series),
+                                            creds=[])
+        self.assertIn("12 entities", page)
+        self.assertRegex(page, r"[0-9]+ more log sources? (are|is) not drawn")
+
     def test_the_python_fallback_follows_the_same_checks(self):
         n, text = pdf_pages_text(pdf_binary.build_pure_python_pdf("Case", snap(), creds=[]))
         self.assertEqual(n, 1, "one page on an empty case")
