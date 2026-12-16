@@ -18,6 +18,66 @@ MARK = ".rebuild.json"
 CURSOR = ".rebuild-discard.json"
 BUSY = "investigation rebuild in progress"
 _admission = threading.local()
+_result_guard = threading.Lock()
+_result_readers = {}
+_draining_results = set()
+
+
+def _result_lock(inv):
+    root = Path(inv).resolve()
+    return root.with_name(f".{root.name}.result-access")
+
+
+class ResultsBusy(RuntimeError):
+    pass
+
+
+@contextmanager
+def result_access(inv):
+    """Share one result lease across app threads; across processes a competing lease fails fast.
+
+    This is separate from job admission. The last reader closes the lease, and rebuild takes it exclusively
+    before snapshotting. Hold through digest publication, not just the input read.
+    """
+    path = _result_lock(inv)
+    with _result_guard:
+        if path in _draining_results:
+            raise ResultsBusy(BUSY)
+        if path not in _result_readers:
+            lock = jobrun.locked(path, timeout=0)
+            try:
+                lock.__enter__()
+            except TimeoutError:
+                raise ResultsBusy(BUSY) from None
+            _result_readers[path] = [lock, 0]
+        state = _result_readers[path]
+        state[1] += 1
+    try:
+        if (Path(inv) / MARK).exists():
+            raise ResultsBusy(BUSY)
+        yield
+    finally:
+        with _result_guard:
+            state[1] -= 1
+            if not state[1]:
+                del _result_readers[path]
+                state[0].__exit__(None, None, None)
+
+
+@contextmanager
+def drain_results(inv):
+    """Stop admitting result readers and drain their lease before allowing the snapshot."""
+    path = _result_lock(inv)
+    with _result_guard:
+        if path in _draining_results:
+            raise ResultsBusy(BUSY)
+        _draining_results.add(path)
+    try:
+        with jobrun.locked(path):
+            yield
+    finally:
+        with _result_guard:
+            _draining_results.remove(path)
 
 
 @contextmanager

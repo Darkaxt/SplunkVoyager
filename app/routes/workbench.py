@@ -1,10 +1,12 @@
 """Investigations GUI: pages and JSON API for the network analysis and entity mapper modules."""
 import json
 import os
+from contextlib import ExitStack
 from functools import wraps
 
 from flask import (Blueprint, render_template, jsonify, request, g, send_from_directory, send_file, abort, Response,
-                   current_app)
+                   current_app, make_response)
+from werkzeug.wsgi import ClosingIterator
 
 from voyager import voyager_settings
 from app.config import logger, BASE_DIR as ROOT_DIR
@@ -45,10 +47,15 @@ def _case_results(fn):
             d = wb.inv_dir(slug)
         except (FileNotFoundError, ValueError):
             abort(404)
-        with wb.rebuild.admission(d):
-            if (d / wb.rebuild.MARK).exists():
-                return _err(wb.rebuild.BUSY, 409)
-            return fn(slug, *args, **kwargs)
+        try:
+            with ExitStack() as stack:
+                stack.enter_context(wb.rebuild.result_access(d))
+                response = make_response(fn(slug, *args, **kwargs))
+                if response.is_streamed:
+                    response.response = ClosingIterator(response.response, stack.pop_all().close)
+                return response
+        except wb.rebuild.ResultsBusy:
+            return _err(wb.rebuild.BUSY, 409)
     return guarded
 
 

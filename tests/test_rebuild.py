@@ -241,6 +241,93 @@ def test_unbound_compact_mapper_search_refuses_network_only_rebuild(tmp_path, mo
     assert db.is_file() and (nd / "stream.db").is_file()
 
 
+def test_stopped_runner_cannot_start_after_rebuild_admission(tmp_path, monkeypatch):
+    import os
+
+    monkeypatch.setattr(wb, "inv_dir", lambda _: tmp_path)
+    make_run(tmp_path)
+    jid = wb._new_job(tmp_path, "entities", "Queued", [{"name": "Step", "argv": ["not-launched"]}])
+    jd = tmp_path / "jobs" / jid
+    wb._modify_job(jd, lambda job: job.update(runner=os.getpid()))
+    wb.stop_job(tmp_path.name, jid)
+    assert start(tmp_path)
+    runner = jobrun.Job(jd)
+    with closing(runner.log), mock.patch.object(jobrun.signal, "signal"), mock.patch.object(jobrun.subprocess, "Popen") as launch:
+        runner.run()
+    launch.assert_not_called()
+    assert jobrun.read(jd / "job.json")["status"] == "stopped"
+
+
+def test_digest_does_not_read_an_interrupted_rebuild(tmp_path, monkeypatch):
+    from voyager import rebuild
+    from voyager.sources import digest
+
+    inv = tmp_path / "investigations" / "example"
+    ed = inv / "entities"
+    ed.mkdir(parents=True)
+    (ed / "mapper.db").touch()
+    jobrun.write(inv / rebuild.MARK, {"job": "rebuild-example", "phase": "search"})
+    monkeypatch.setattr(wb, "INV_ROOT", inv.parent)
+    monkeypatch.setattr(wb, "sources_data_dir", lambda: tmp_path)
+    with mock.patch.object(digest, "build", return_value="synthetic digest") as build, \
+            mock.patch.object(wb, "post_args", return_value=None):
+        assert wb.digest_tick() == 0
+    build.assert_not_called()
+
+
+def test_rebuild_drains_digest_without_holding_admission_for_readers(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import contextmanager
+    from threading import Event
+
+    from voyager import rebuild
+    from voyager.sources import digest
+
+    inv = tmp_path / "investigations" / "example"
+    ed = inv / "entities"
+    ed.mkdir(parents=True)
+    (ed / "mapper.db").touch()
+    make_run(inv)
+    monkeypatch.setattr(wb, "INV_ROOT", inv.parent)
+    monkeypatch.setattr(wb, "inv_dir", lambda _: inv)
+    monkeypatch.setattr(wb, "sources_data_dir", lambda: tmp_path)
+    monkeypatch.setattr(wb, "post_args", lambda _: None)
+    monkeypatch.setattr(wb, "_spawn", mock.Mock())
+    read, release, draining = Event(), Event(), Event()
+
+    def build(*_):
+        read.set()
+        assert release.wait(5)
+        return "synthetic digest"
+
+    real_lock = jobrun.locked
+
+    @contextmanager
+    def observed_lock(path, *args, **kwargs):
+        if path == rebuild._result_lock(inv) and not kwargs.get("timeout") == 0:
+            draining.set()
+        with real_lock(path, *args, **kwargs):
+            yield
+
+    monkeypatch.setattr(digest, "build", build)
+    monkeypatch.setattr(jobrun, "locked", observed_lock)
+    with ThreadPoolExecutor(2) as pool:
+        try:
+            # The digest reads even when an unrelated job admission is held.
+            with rebuild.admission(inv):
+                reading = pool.submit(wb.digest_tick)
+                assert read.wait(2)
+            admitting = pool.submit(wb.start_rebuild, inv.name)
+            assert draining.wait(2)
+            assert not (inv / rebuild.MARK).exists()
+            with pytest.raises(rebuild.ResultsBusy), rebuild.result_access(inv):
+                pytest.fail("a read started while rebuild was draining")
+        finally:
+            release.set()
+        assert reading.result(timeout=5) == 1
+        assert jobrun.read(inv / rebuild.MARK)["job"] == admitting.result(timeout=5)
+
+
 def test_pending_conversion_must_resolve_before_rebuild(tmp_path, monkeypatch):
     from voyager import network_stream
 

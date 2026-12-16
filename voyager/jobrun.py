@@ -248,12 +248,34 @@ class Job:
             time.sleep(1)
 
     def run(self):
-        from voyager import keep_awake
-        job = read(self.path)
-        common.check_version(job, "This job")
+        from voyager import keep_awake, rebuild
+        inv = self.dir.parent.parent
+        pid = os.getpid()
+
+        def queued():
+            job = optional(self.path)
+            if job.get("status") != "queued":
+                return None
+            owner = job.get("runner")
+            if owner != pid and (owner is not None or job.get("runner_required")):
+                return None
+            try:
+                rebuild.require_available(inv, self.dir.name)
+            except RuntimeError:
+                return None
+            return job
+
+        with rebuild.admission(inv):
+            job = queued()
+            if job is None:
+                return 1
+            common.check_version(job, "This job")
         if job.get("kind") != "compact":
             self._wait_for_compaction()         # still queued: the compactor sees this job and yields
-        d = self.update(status="running", pid=os.getpid(), started=now(), ended=None, rc=None, error=None)
+        with rebuild.admission(inv):
+            if queued() is None:
+                return 1
+            d = self.update(status="running", pid=pid, started=now(), ended=None, rc=None, error=None)
         for sig in (signal.SIGTERM, getattr(signal, "SIGBREAK", None)):
             if sig:
                 signal.signal(sig, self.stop)

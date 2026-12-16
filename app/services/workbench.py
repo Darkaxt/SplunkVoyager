@@ -482,8 +482,7 @@ def _summary(kind, d, inputs, compute, default):
         if t is None:
             def run(inp=inputs):
                 try:
-                    with rebuild.admission(d):
-                        rebuild.require_available(d)
+                    with rebuild.result_access(d):
                         v = compute()
                 except Exception as e:                  # noqa: BLE001 - the page keeps the last value, marked old
                     logger.warning("%s of %s not computed: %s", kind, Path(d).name, type(e).__name__)
@@ -1165,6 +1164,7 @@ def _spawn(jd):
         else:
             kw["start_new_session"] = True
             kw["preexec_fn"] = lambda: os.nice(10)
+        _modify_job(jd, lambda job: job.update(runner_required=True))
         with open(Path(jd) / "log.txt", "ab") as log:          # a runner that cannot start says why in the job log
             kw["stdout"] = kw["stderr"] = log
             p = subprocess.Popen([sys.executable, "-m", "voyager.jobrun", str(jd)], **kw)
@@ -1207,7 +1207,7 @@ def _queue_job(d, jd, jid):
         _refresh_analysis_steps(d, job)
         if job.get("kind") == "compact":
             job["step"] = 0
-        job.update(status="queued", error=None, queued_at=_now())
+        job.update(status="queued", error=None, queued_at=_now(), runner_required=True)
         job.pop("runner", None)          # the previous run's runner: _spawn records the new one
     _modify_job(jd, queue)
     _spawn(jd)
@@ -1250,15 +1250,25 @@ def _refresh_analysis_steps(d, job):
 
 def stop_job(slug, jid, d=None):
     """`d`: the jobs' folder when they are not an investigation's (the source profiler's)."""
-    jd = Path(d or inv_dir(slug)) / "jobs" / jid
-    job = _read(jd / "job.json", {})
-    if job.get("kind") == "compact":
-        if job.get("status") in ("queued", "running", "waiting"):
-            _request_compact_yield(jd, "stopped by you")
-        return jid
-    pid = job.get("pid")
-    if pid and not _alive(pid, jid):
-        pid = None          # the runner is gone; that number may now belong to an unrelated process: leave it
+    inv = Path(d or inv_dir(slug))
+    jd = inv / "jobs" / jid
+
+    def stopped(job):
+        if job.get("status") in ("running", "waiting", "queued"):
+            job.update(status="stopped", pid=None, ended=_now())
+
+    with rebuild.admission(inv):
+        job = _read(jd / "job.json", {})
+        if job.get("kind") == "compact":
+            if job.get("status") in ("queued", "running", "waiting"):
+                _request_compact_yield(jd, "stopped by you")
+            return jid
+        pid = job.get("pid")
+        if pid and not _alive(pid, jid):
+            pid = None          # the runner is gone; that number may now belong to an unrelated process: leave it
+        if not pid and (jd / "job.json").is_file():
+            # Atomically revoke the queue entry before a delayed runner can claim it.
+            job = _modify_job(jd, stopped)
     if pid:
         try:
             import psutil
@@ -1270,10 +1280,12 @@ def stop_job(slug, jid, d=None):
             psutil.wait_procs(kids + [p], timeout=10)
         except Exception as e:  # already gone
             logger.info(f"stop {jid}: {e}")
-    def stopped(job):
-        if job.get("status") in ("running", "waiting", "queued"):
-            job.update(status="stopped", pid=None, ended=_now())
-    job = _modify_job(jd, stopped) if (jd / "job.json").is_file() else {}
+        with rebuild.admission(inv):
+            def stopped_claim(job):
+                if job.get("pid") == pid:
+                    stopped(job)
+            if (jd / "job.json").is_file():
+                job = _modify_job(jd, stopped_claim)
     if pid:   # the runner's locks are operating-system locks: its exit released them
         try:
             with open(jd / "log.txt", "a", encoding="utf-8") as fh:
@@ -2048,25 +2060,29 @@ def digest_tick(log=None):
         try:
             for ed in sorted(INV_ROOT.glob("*/entities")):
                 d = ed.parent
-                if not (ed / "mapper.db").is_file() or _entities_busy(d) or storage_compact.is_compaction_locked(d):
-                    continue
-                key = f"digest:{d.name}"
-                want = {"mark": _digest_mark(ed), "versions": digest.versions()}
                 try:
-                    if json.loads(st.get_meta(key) or "null") == want:
-                        continue
-                    ps = st.pseudonym("investigation", d.name)
-                    body = digest.build(ed, st.pseudonym, ps)
-                except Exception as e:                     # noqa: BLE001 - one investigation never stops the rest
-                    log(f"Digest of an investigation not made ({type(e).__name__})")
+                    with rebuild.result_access(d):
+                        if not (ed / "mapper.db").is_file() or _entities_busy(d) or storage_compact.is_compaction_locked(d):
+                            continue
+                        key = f"digest:{d.name}"
+                        want = {"mark": _digest_mark(ed), "versions": digest.versions()}
+                        try:
+                            if json.loads(st.get_meta(key) or "null") == want:
+                                continue
+                            ps = st.pseudonym("investigation", d.name)
+                            body = digest.build(ed, st.pseudonym, ps)
+                        except Exception as e:                     # noqa: BLE001 - one investigation never stops the rest
+                            log(f"Digest of an investigation not made ({type(e).__name__})")
+                            continue
+                        if body:
+                            h = hashlib.sha256(body.encode("utf-8")).hexdigest()
+                            if st.queue(ps, "investigation", body, h, "pending", "", {"versions": want["versions"]},
+                                        "investigation") is not None:
+                                queued += 1
+                        want["mark"] = _digest_mark(ed)            # as the build left it (opening the store may touch it)
+                        st.set_meta(key, json.dumps(want))
+                except rebuild.ResultsBusy:
                     continue
-                if body:
-                    h = hashlib.sha256(body.encode("utf-8")).hexdigest()
-                    if st.queue(ps, "investigation", body, h, "pending", "", {"versions": want["versions"]},
-                                "investigation") is not None:
-                        queued += 1
-                want["mark"] = _digest_mark(ed)            # as the build left it (opening the store may touch it)
-                st.set_meta(key, json.dumps(want))
         finally:
             st.close()
         if queued and post_args(voyager_settings.load()):
@@ -2884,7 +2900,7 @@ def start_rebuild(slug):
     """Explicit admission, snapshot and queue; all destructive work belongs to the fenced job."""
     from voyager import jobrun, storage_compact
     d = inv_dir(slug).resolve(strict=True)
-    with rebuild.admission(d):
+    with rebuild.drain_results(d), rebuild.admission(d):
         path = d / rebuild.MARK
         if path.exists():
             owner = jobrun.read(path)["job"]
@@ -3038,8 +3054,8 @@ def _compact_pass(stop_event, log, *, recovery_only=False):
         if not (p.is_dir() and (p / "investigation.json").is_file()):
             continue
         try:
-            with rebuild.admission(p):
-                if (p / rebuild.MARK).exists() or not (p / "investigation.json").is_file():
+            with rebuild.result_access(p):
+                if not (p / "investigation.json").is_file():
                     continue
                 if storage_compact.interrupted_undo(p):
                     candidates.append((float("inf"), 0, p))

@@ -356,9 +356,12 @@ def start_application(open_browser=True):
                     for inv in INV_ROOT.iterdir():
                         if not (inv / "investigation.json").is_file():
                             continue
-                        with rebuild.admission(inv):
-                            if not (inv / rebuild.MARK).exists() and (inv / "investigation.json").is_file():
-                                exportfiles.sweep(inv, logger.info, job_log)
+                        try:
+                            with rebuild.result_access(inv):
+                                if (inv / "investigation.json").is_file():
+                                    exportfiles.sweep(inv, logger.info, job_log)
+                        except rebuild.ResultsBusy:
+                            continue
             except Exception as e:
                 logger.error(f"Compressing finished export windows: {e}")
                 health.tracker.record_issue("packer", f"Export packer error: {type(e).__name__}", severity="warn")
