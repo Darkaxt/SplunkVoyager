@@ -331,9 +331,10 @@ class EndToEndTest(unittest.TestCase):
             from app import create_app
             from app.models import database as _db
             from app.services import session as _sess
-            _paths = (_db.DB_PATH, _sess.COOKIE_DIR)
+            self.addCleanup(setattr, _db, "DB_PATH", _db.DB_PATH)
+            self.addCleanup(setattr, _sess, "COOKIE_DIR", _sess.COOKIE_DIR)
             c = create_app(data_dir=self.tmp.name).test_client()
-            _db.DB_PATH, _sess.COOKIE_DIR = _paths   # the page hands out the token cookie the API calls carry
+            # The page uses the initialized fixture DB and hands out the API token cookie.
             page = c.get(f"/inv/{inv['slug']}/network/{jn}/map")
             self.assertEqual(page.status_code, 200)
             self.assertIn(f'data-api="/api/inv/{inv["slug"]}/network/{jn}/map"', page.get_data(as_text=True))
@@ -385,11 +386,10 @@ class EndToEndTest(unittest.TestCase):
             self.assertEqual(c.get(api + "/export", query_string={"status": 1}).get_json()["ready"], True)
             with c.get(api + "/export") as r:          # closed: an open download keeps the zip locked (Windows)
                 self.assertEqual(r.status_code, 200)
-            seeds = got["entities"]["seeds"]
-            self.assertEqual(seeds[0]["value"], "203.0.113.7")
-            # Y1: the passwords the report found in clear were searched too; the page names them by tag only
-            self.assertTrue(seeds[1:])
-            self.assertTrue(all(s["credential"] and s["value"].startswith("cred-") for s in seeds[1:]))
+            entities = got["entities"]
+            # Leaked passwords are offered for confirmation, not searched automatically.
+            self.assertEqual([s["value"] for s in entities["seeds"]], ["203.0.113.7"])
+            self.assertIn("Summer2026!", {s["value"] for s in entities["suggested"] if s["kind"] == "credential"})
             self.assertFalse((wb.inv_dir(inv["slug"]) / "entities" / "graph.html").exists())   # R13: no graph build
             # re-analyse the finished export (as after updating Payload Analyzer): no Splunk step
             rep = wb.inv_dir(inv["slug"]) / "network" / jn / "report.html"
