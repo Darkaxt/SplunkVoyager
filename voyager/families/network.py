@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import re
 
-from voyager.families.base import Family, norm
+from voyager.families.base import Family, clean, norm
 from voyager.families.base import cached_token as token
 
 _IP = ("<ipv4>", "<ipv6>")
@@ -59,7 +59,7 @@ class Network(Family):
         '(?i)\\bIP\\s+\\S+\\s+is\\s+in\\b',
         '(?i)\\bmartian source \\S+ from \\S+',
     )
-    version = 4
+    version = 5
     fields = ("src_ip", "dest_ip", "src_port", "dest_port", "protocol", "action", "bytes", "rule", "user",
               "dns_type", "domain", "request_count", "threat_object_type", "risk_score", "time", "dns_rcode",
               "direction", "service", "src_bytes", "dest_bytes", "src_payload_bytes", "dest_payload_bytes",
@@ -105,20 +105,37 @@ class Network(Family):
                               "resp_ip_bytes", "orig_bytes", "resp_bytes", "orig_pkts", "resp_pkts",
                               "duration", "conn_state", "history"})
 
+    _FLAT_KEYS = _NATIVE_KEYS | {"time", "timestamp"}
+    _ZEEK_ENDPOINTS = frozenset({"id_orig_h", "id_resp_h"})
+    _EPOCH = re.compile(r"[0-9]{1,14}(?:\.[0-9]{1,15})?")
+
     def map_key(self, key):
-        # Do not let suffix fallback assign generic names from unrelated nested objects.
-        if "." in key and key.rsplit(".", 1)[1].lower() in self._NATIVE_KEYS | {"time", "timestamp"}:
-            return self._map.get(norm(key))
+        # Match flat aliases with the same normalization as Family, not by raw spelling.
+        if "." in key or "[" in key:
+            normalized = norm(key)
+            if normalized in self._FLAT_KEYS:
+                return None
+            if norm(key.rsplit(".", 1)[-1]) in self._FLAT_KEYS:
+                return self._map.get(normalized)  # Keep explicit paths such as event.duration, not suffix fallback.
         return super().map_key(key)
+
+    def _plan(self, pairs, fmt):
+        mapped, unmapped = super()._plan(pairs, fmt)
+        native = [(entry, norm(entry[2])) for entry in mapped if norm(entry[2]) in self._NATIVE_KEYS]
+        if not native:
+            return mapped, unmapped
+        zeek = self._ZEEK_ENDPOINTS <= {
+            norm(key) for i, canon, key in mapped
+            if canon in ("src_ip", "dest_ip") and token(clean(pairs[i][1])) in _IP
+        }
+        explicit = [entry for entry in mapped if norm(entry[2]) not in self._NATIVE_KEYS]
+        if zeek:
+            explicit.extend(entry for entry, key in native
+                            if key != "ts" or self._EPOCH.fullmatch(clean(pairs[entry[0]][1])))
+        return tuple(explicit), unmapped
 
     def parse(self, raw, fmt, pairs):
         f, src, unmapped = super().parse(raw, fmt, pairs)
-        # Native Zeek scalar names are only meaningful with native endpoint keys.
-        zeek = (src.get("src_ip", "").lower(), src.get("dest_ip", "").lower()) == ("id.orig_h", "id.resp_h")
-        if not zeek and self._NATIVE_KEYS.intersection(k.lower() for k in src.values()):
-            for field, key in tuple(src.items()):
-                if key.lower() in self._NATIVE_KEYS:
-                    del src[field], f[field]
         if "zeek_query" in f:
             query, key = f.pop("zeek_query"), src.pop("zeek_query")
             if "dns_type" in f and "domain" not in f:

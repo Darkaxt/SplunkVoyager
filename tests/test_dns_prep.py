@@ -131,6 +131,26 @@ def test_service_only_flow_is_recognised_without_inventing_transport():
     assert values["service"] == "tls" and "protocol" not in values
 
 
+def test_normalized_native_qtype_requires_native_endpoints():
+    raw = "src=192.0.2.1 dst=192.0.2.2 qtype-name=other"
+    assert read({"_raw": raw}, "network") == (None, None)
+
+
+@pytest.mark.parametrize("keys", ("service=unrelated network.protocol=tls", "network.protocol=tls service=unrelated"))
+def test_generic_service_cannot_shadow_explicit_application_protocol(keys):
+    raw = f"src=192.0.2.1 dst=192.0.2.2 {keys}"
+    parser, values = read({"_raw": raw}, "network")
+    assert parser is get("network")
+    assert values["service"] == "tls" and "protocol" not in values
+
+
+@pytest.mark.parametrize("endpoints", ("src=192.0.2.1 dst=192.0.2.2", "id.orig_h=192.0.2.1 id.resp_h=192.0.2.2"))
+@pytest.mark.parametrize("keys", ("ts=unknown timestamp=2026-01-01T00:00:00Z", "timestamp=2026-01-01T00:00:00Z ts=unknown"))
+def test_invalid_native_timestamp_cannot_shadow_explicit_timestamp(endpoints, keys):
+    _, values = read({"_raw": f"{endpoints} proto=tcp {keys}"}, "network")
+    assert values["time"] == "2026-01-01T00:00:00Z"
+
+
 def test_sampler_runs_one_decoder_walk_for_all_families(monkeypatch):
     calls = []
     original = encoded.views
