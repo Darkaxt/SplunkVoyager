@@ -176,8 +176,8 @@ class CompactSettingsAndRouteTests(unittest.TestCase):
         def compact(p, *_):
             return sc.compact_investigation(p, by="automatic")
 
-        with mock.patch.object(wb, "INV_ROOT", self.root), \
-                mock.patch.object(wb, "_compact_job", side_effect=compact), \
+        with mock.patch.object(wb.core, "INV_ROOT", self.root), \
+                mock.patch.object(wb.compaction, "_compact_job", side_effect=compact), \
                 mock.patch.object(sc, "inspect_investigation", return_value={"needs_compaction": True}), \
                 mock.patch.object(sc.compact, "_compact_investigation", return_value=failed) as comp:
             wb.compact_idle_tick()
@@ -191,10 +191,10 @@ class CompactSettingsAndRouteTests(unittest.TestCase):
         from app.services import workbench as wb
         from voyager import voyager_settings as vs
         inv = _make_inv(self.root, "case-manual")
-        with mock.patch.object(wb, "inv_dir", return_value=inv), \
-                mock.patch.object(wb, "_inv_busy", return_value=False), \
-                mock.patch.object(wb, "_new_job", return_value="j1"), \
-                mock.patch.object(wb, "_spawn"), \
+        with mock.patch.object(wb.core, "inv_dir", return_value=inv), \
+                mock.patch.object(wb.jobs, "_inv_busy", return_value=False), \
+                mock.patch.object(wb.jobs, "_new_job", return_value="j1"), \
+                mock.patch.object(wb.jobs, "_spawn"), \
                 mock.patch.object(vs, "load", return_value={"auto_compact": False}):
             self.assertEqual(wb.start_compact("case-manual"), "j1")
 
@@ -214,13 +214,13 @@ class CompactSettingsAndRouteTests(unittest.TestCase):
             app = create_app(data_dir=str(self.root / "flask-data"))
             client = app.test_client()
             client.environ_base["HTTP_X_VOYAGER_TOKEN"] = app.config["VOYAGER_TOKEN"]
-            with mock.patch.object(wb, "inv_dir", return_value=inv), \
-                    mock.patch.object(wb, "_inv_busy", return_value=True):
+            with mock.patch.object(wb.core, "inv_dir", return_value=inv), \
+                    mock.patch.object(wb.jobs, "_inv_busy", return_value=True):
                 r = client.post("/api/inv/case-route/compact/recovery", json={"action": "keep"})
                 self.assertEqual(r.status_code, 409)
                 self.assertTrue(backup.is_file())
-            with mock.patch.object(wb, "inv_dir", return_value=inv), \
-                    mock.patch.object(wb, "_inv_busy", return_value=False):
+            with mock.patch.object(wb.core, "inv_dir", return_value=inv), \
+                    mock.patch.object(wb.jobs, "_inv_busy", return_value=False):
                 r = client.post("/api/inv/case-route/compact/recovery", json={"action": "bogus"})
                 self.assertEqual(r.status_code, 400)
                 r = client.post("/api/inv/case-route/compact/recovery", json={"action": "keep"})

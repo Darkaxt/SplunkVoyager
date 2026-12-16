@@ -41,9 +41,9 @@ class CompactionFirst(unittest.TestCase):
 
     def _tick(self, compact):
         info = {"needs_compaction": True, "total_bytes": 100, "reclaimable_bytes_est": 50}
-        with mock.patch.object(self.wb, "INV_ROOT", self.root), \
+        with mock.patch.object(self.wb.core, "INV_ROOT", self.root), \
                 mock.patch.object(sc, "inspect_investigation", return_value=info), \
-                mock.patch.object(self.wb, "_compact_job", side_effect=compact) as comp:
+                mock.patch.object(self.wb.compaction, "_compact_job", side_effect=compact) as comp:
             self.wb.compact_idle_tick()
         return [Path(c.args[0]).name for c in comp.call_args_list]
 
@@ -61,9 +61,9 @@ class CompactionFirst(unittest.TestCase):
         def inspect(p, **kw):
             updater.holding.set()                   # the update starts waiting while the pass looks at the cases
             return info
-        with mock.patch.object(self.wb, "INV_ROOT", self.root), \
+        with mock.patch.object(self.wb.core, "INV_ROOT", self.root), \
                 mock.patch.object(sc, "inspect_investigation", side_effect=inspect), \
-                mock.patch.object(self.wb, "_compact_job",
+                mock.patch.object(self.wb.compaction, "_compact_job",
                                   side_effect=lambda p, *_: {"failed": False, "reclaimed_bytes": 1}) as comp:
             self.wb.compact_idle_tick()
         self.assertEqual(comp.call_count, 1)
@@ -81,7 +81,7 @@ class CompactionFirst(unittest.TestCase):
             if Path(p).name == "a-one":
                 return {"failed": True, "aborted": True, "busy": True}      # its job came under the case lock
             return {"failed": False, "reclaimed_bytes": 1}
-        with mock.patch.object(self.wb, "INV_ROOT", self.root),                 mock.patch.object(sc, "inspect_investigation", side_effect=inspect),                 mock.patch.object(self.wb, "_compact_job", side_effect=compact) as comp:
+        with mock.patch.object(self.wb.core, "INV_ROOT", self.root),                 mock.patch.object(sc, "inspect_investigation", side_effect=inspect),                 mock.patch.object(self.wb.compaction, "_compact_job", side_effect=compact) as comp:
             self.wb.compact_idle_tick()
         self.assertEqual([Path(c.args[0]).name for c in comp.call_args_list], ["a-one", "b-two"])
 
@@ -119,9 +119,9 @@ class CompactionFirst(unittest.TestCase):
         def compact(p, *_):
             return sc.compact_investigation(p, by="automatic")
 
-        with mock.patch.object(self.wb, "INV_ROOT", self.root), \
+        with mock.patch.object(self.wb.core, "INV_ROOT", self.root), \
                 mock.patch.object(sc, "inspect_investigation", return_value=info), \
-                mock.patch.object(self.wb, "_compact_job", side_effect=compact), \
+                mock.patch.object(self.wb.compaction, "_compact_job", side_effect=compact), \
                 mock.patch.object(sc.compact, "_compact_investigation", side_effect=inner) as comp:
             self.wb.compact_idle_tick()
         return comp.call_count
@@ -187,15 +187,15 @@ class CompactionFirst(unittest.TestCase):
     def test_page_handlers_do_not_regenerate_reports_before_compaction_had_its_turn(self):
         self.wb.COMPACT_FIRST.clear()
         self.addCleanup(self.wb.COMPACT_FIRST.set)
-        with mock.patch.object(self.wb, "refresh_report", side_effect=AssertionError("regenerated")):
+        with mock.patch.object(self.wb.reports, "refresh_report", side_effect=AssertionError("regenerated")):
             self.assertFalse(self.wb.refresh_report_async("a-case"))
 
     def test_routine_report_regeneration_waits_for_a_running_compaction(self):
         p = _inv(self.root, "a-compacting")
-        with mock.patch.object(self.wb, "inv_dir", return_value=p), \
-                mock.patch.object(self.wb, "_has_report_input", return_value=True), \
+        with mock.patch.object(self.wb.core, "inv_dir", return_value=p), \
+                mock.patch.object(self.wb.entities, "_has_report_input", return_value=True), \
                 mock.patch.object(sc, "is_compaction_locked", return_value=True), \
-                mock.patch.object(self.wb, "_report_is_valid_current", side_effect=AssertionError("looked")):
+                mock.patch.object(self.wb.reports, "_report_is_valid_current", side_effect=AssertionError("looked")):
             self.assertIsNone(self.wb.refresh_report("a-compacting", include_creds=False))
 
 

@@ -532,17 +532,17 @@ class TickTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.data = Path(self.tmp.name)
-        saved = (voyager_settings.SETTINGS_PATH, wb.INV_ROOT, wb.start_poster, wb._entities_busy, digest.VERSION)
-        self.addCleanup(lambda: (setattr(voyager_settings, "SETTINGS_PATH", saved[0]), setattr(wb, "INV_ROOT", saved[1]),
-                                 setattr(wb, "start_poster", saved[2]), setattr(wb, "_entities_busy", saved[3]),
+        saved = (voyager_settings.SETTINGS_PATH, wb.core.INV_ROOT, wb.start_poster, wb._entities_busy, digest.VERSION)
+        self.addCleanup(lambda: (setattr(voyager_settings, "SETTINGS_PATH", saved[0]), setattr(wb.core, "INV_ROOT", saved[1]),
+                                 setattr(wb.sources, "start_poster", saved[2]), setattr(wb.jobs, "_entities_busy", saved[3]),
                                  setattr(digest, "VERSION", saved[4])))
         voyager_settings.SETTINGS_PATH = self.data / "settings.json"
-        wb.INV_ROOT = self.data / "investigations"
+        wb.core.INV_ROOT = self.data / "investigations"
         self.started = []
-        wb.start_poster = lambda: self.started.append(1) or "poster-1"
+        wb.sources.start_poster = lambda: self.started.append(1) or "poster-1"
         src = self.data / "src"
         legacy_case(src)
-        stream_copy(src, wb.INV_ROOT / "case-a" / "entities")
+        stream_copy(src, wb.core.INV_ROOT / "case-a" / "entities")
 
     def outbox(self):
         st = open_sources(self.data)
@@ -578,7 +578,7 @@ class TickTest(unittest.TestCase):
         from voyager import updater
         from voyager.analyzers import incident
 
-        ed = self.wb.INV_ROOT / "case-a" / "entities"
+        ed = self.wb.core.INV_ROOT / "case-a" / "entities"
         report = ed / "incident_report.html"
         report.write_text('<meta name="voyager-report" content="78">' + ' ' * 512, encoding="utf-8")
         commit = "1" * 40
@@ -616,14 +616,14 @@ class TickTest(unittest.TestCase):
     def test_unstamped_html_cannot_be_a_complete_standalone_report(self):
         from voyager.analyzers.incident import workspace
 
-        ed = self.wb.INV_ROOT / "case-a" / "entities"
+        ed = self.wb.core.INV_ROOT / "case-a" / "entities"
         report = ed / "incident_report.html"
         report.write_text('<html><title>Unrelated</title>' + ' ' * 512 + '</html>', encoding="utf-8")
         version, complete, identity = workspace.report_file_stamp(ed)
         assert version is None and not complete and identity
 
     def test_a_busy_investigation_waits(self):
-        self.wb._entities_busy = lambda d: ["entities-1"]
+        self.wb.jobs._entities_busy = lambda d: ["entities-1"]
         self.assertEqual(self.wb.digest_tick(), 0)
         self.assertEqual(self.outbox(), [])
 

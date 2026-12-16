@@ -296,8 +296,8 @@ class EndToEndTest(unittest.TestCase):
         import voyager_settings
         from app.services import workbench as wb
         d = Path(self.tmp.name, "gui")
-        orig_settings, orig_root = voyager_settings.SETTINGS_PATH, wb.INV_ROOT
-        voyager_settings.SETTINGS_PATH, wb.INV_ROOT = d / "settings.json", d / "investigations"
+        orig_settings, orig_root = voyager_settings.SETTINGS_PATH, wb.core.INV_ROOT
+        voyager_settings.SETTINGS_PATH, wb.core.INV_ROOT = d / "settings.json", d / "investigations"
         env = unittest.mock.patch.dict(os.environ)          # the test cookie must not outlive this test
         env.start()
         self.addCleanup(env.stop)
@@ -433,7 +433,7 @@ class EndToEndTest(unittest.TestCase):
             self.assertTrue(all(j["status"] not in ("running", "waiting", "queued")
                                 for j in wb.get_investigation(inv["slug"])["jobs"]))
         finally:
-            voyager_settings.SETTINGS_PATH, wb.INV_ROOT = orig_settings, orig_root
+            voyager_settings.SETTINGS_PATH, wb.core.INV_ROOT = orig_settings, orig_root
             for k, v in saved.items():
                 if v is not None:
                     os.environ[k] = v

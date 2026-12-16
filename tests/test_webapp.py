@@ -98,7 +98,7 @@ class WebAppTest(unittest.TestCase):
         self.assertEqual((page["credentials_total"], len(page["credential_sites"])), (10, 6))
         self.assertNotIn("targets", page)
         self.assertIs(wb.findings_page(nd, bl), wb.findings_page(nd, bl))                # read once
-        with unittest.mock.patch.object(wb, "FINDINGS_SYNC_BYTES", 10):                  # large: in the worker process
+        with unittest.mock.patch.object(wb.findings, "FINDINGS_SYNC_BYTES", 10):                  # large: in the worker process
             wb._findings_cache.clear()
             first = wb.findings_page(nd, bl)
             self.assertTrue(first["loading"])
@@ -108,14 +108,14 @@ class WebAppTest(unittest.TestCase):
                     break
                 time.sleep(0.2)
             self.assertEqual(page2["sources_total"], 1200)
-            with unittest.mock.patch.object(wb, "INV_ROOT", root):
+            with unittest.mock.patch.object(wb.core, "INV_ROOT", root):
                 for _ in range(100):                                                     # a page, read by the worker
                     p = wb.findings_rows("big-case", "network-1", "sources", 1000, 500)
                     if not p.get("loading"):
                         break
                     time.sleep(0.2)
                 self.assertEqual((p["total"], len(p["rows"])), (1200, 200))
-        with unittest.mock.patch.object(wb, "INV_ROOT", root):
+        with unittest.mock.patch.object(wb.core, "INV_ROOT", root):
             r = self.c.get("/api/inv/big-case/network/network-1/findings/sources")
             self.assertEqual((r.get_json()["total"], len(r.get_json()["rows"])), (1200, wb.FINDINGS_PAGE))
             r = self.c.get("/api/inv/big-case/network/network-1/findings/hidden-callbacks")
@@ -139,7 +139,7 @@ class WebAppTest(unittest.TestCase):
                  {"value": "c", "slug": "03_c", "group": "g01_x", "gi": 1}]
         (ed / "case.json").write_text(json.dumps({"seeds": seeds, "groups": {"g01_x": {"values": ["b", "c"]}}}))
         (ed / "graph.html").write_text("x")
-        with unittest.mock.patch.object(wb, "INV_ROOT", root), unittest.mock.patch.object(wb, "_spawn") as spawn:
+        with unittest.mock.patch.object(wb.core, "INV_ROOT", root), unittest.mock.patch.object(wb.jobs, "_spawn") as spawn:
             imp = wb.impact("rm-case", "delete_entities", values=["b"])
             self.assertEqual(imp["token"], "delete")
             self.assertIn("shared with values that stay", " ".join(imp["lines"]))
@@ -195,7 +195,7 @@ class WebAppTest(unittest.TestCase):
             "status": "queued", "step": 0, "created": now,
             "steps": [{"name": "Incident report", "argv": ["python", "-m", "voyager.analyzers.run", "incident", str(d)]}],
         }))
-        with unittest.mock.patch.object(wb, "INV_ROOT", root):
+        with unittest.mock.patch.object(wb.core, "INV_ROOT", root):
             inv = wb.get_investigation("st-case")
             by_v = {s["value"]: s for s in inv["entities"]["seeds"]}
             self.assertEqual((by_v["a"]["events"], by_v["a"]["status"]), (0, "mapped"))
@@ -235,10 +235,10 @@ class WebAppTest(unittest.TestCase):
             },
         }))
         inst = {"base": "https://splunk.example", "locale": "en-US"}
-        with unittest.mock.patch.object(wb, "INV_ROOT", root), \
-             unittest.mock.patch.object(wb, "_spawn", lambda jd: None), \
-             unittest.mock.patch.object(wb, "_instance", lambda _d: inst), \
-             unittest.mock.patch.object(wb, "_common_export_args", lambda _d: ["--base", inst["base"]]):
+        with unittest.mock.patch.object(wb.core, "INV_ROOT", root), \
+             unittest.mock.patch.object(wb.jobs, "_spawn", lambda jd: None), \
+             unittest.mock.patch.object(wb.core, "_instance", lambda _d: inst), \
+             unittest.mock.patch.object(wb.core, "_common_export_args", lambda _d: ["--base", inst["base"]]):
             # 1. refresh_report automatically queues ONE combined --incomplete search job (once)
             jid = wb.refresh_report("inc-case")
             self.assertIsNotNone(jid)
@@ -321,8 +321,8 @@ class WebAppTest(unittest.TestCase):
         from app.services import workbench as wb
         self.c.post("/api/settings", json={"instances": [{"base": "https://splunk.example.com"}]})
         with tempfile.TemporaryDirectory() as d:
-            orig = wb.INV_ROOT
-            wb.INV_ROOT = Path(d)
+            orig = wb.core.INV_ROOT
+            wb.core.INV_ROOT = Path(d)
             try:
                 inv = wb.create_investigation("Guard test", "-1d", "now")
                 (Path(d) / inv["slug"] / "x.html").write_text("ok")
@@ -345,7 +345,7 @@ class WebAppTest(unittest.TestCase):
                 self.assertFalse((Path(d) / inv["slug"]).exists())
                 self.assertEqual(self.c.get(f"/investigations/{inv['slug']}").status_code, 404)
             finally:
-                wb.INV_ROOT = orig
+                wb.core.INV_ROOT = orig
 
 
 if __name__ == "__main__":

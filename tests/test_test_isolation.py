@@ -21,7 +21,7 @@ class TestIsolationTest(unittest.TestCase):
         from app.models import database
         from app.services import session, workbench
         for name, p in (("database.DB_PATH", database.DB_PATH), ("session.COOKIE_DIR", session.COOKIE_DIR),
-                        ("app.DATA_DIR", app.DATA_DIR), ("workbench.INV_ROOT", workbench.INV_ROOT)):
+                        ("app.DATA_DIR", app.DATA_DIR), ("workbench.core.INV_ROOT", workbench.core.INV_ROOT)):
             with self.subTest(name):
                 self.assertFalse(under_real_data(p), f"{name} = {p}")
 

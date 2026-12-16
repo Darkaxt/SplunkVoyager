@@ -53,7 +53,7 @@ def _case_results(fn):
     @wraps(fn)
     def guarded(slug, *args, **kwargs):
         try:
-            d = wb.inv_dir(slug)
+            d = wb.core.inv_dir(slug)
         except (FileNotFoundError, ValueError):
             abort(404)
         try:
@@ -126,7 +126,7 @@ def workspace_page(slug):
 
 def _secrets_status():
     from voyager import secret_store
-    return secret_store.status(wb.sources_data_dir())
+    return secret_store.status(wb.sources.sources_data_dir())
 
 
 @workbench_bp.route("/settings")
@@ -139,7 +139,7 @@ def settings_page():
 def _run_dir(slug, jid):
     try:
         wb.check_job_id(jid)
-        nd = wb.inv_dir(slug) / "network" / jid
+        nd = wb.core.inv_dir(slug) / "network" / jid
     except (FileNotFoundError, ValueError):
         abort(404)
     if not nd.is_dir():
@@ -232,7 +232,7 @@ def attack_map_api(slug, jid, what):
 def inv_file(slug, p):
     """Reports, graphs and workbooks of an investigation (nothing outside its folder); an older investigation's CSVs."""
     try:
-        d = wb.inv_dir(slug)
+        d = wb.core.inv_dir(slug)
     except (FileNotFoundError, ValueError):
         abort(404)
     if not p.endswith((".html", ".xlsx", ".csv", ".json", ".spl", ".md")):
@@ -330,7 +330,7 @@ def api_settings_secret():
     from voyager import secret_store
     data = _json()
     try:
-        secret_store.set_secret(wb.sources_data_dir(), str(data.get("name") or ""), str(data.get("value") or ""))
+        secret_store.set_secret(wb.sources.sources_data_dir(), str(data.get("name") or ""), str(data.get("value") or ""))
     except (ValueError, OSError) as e:
         return _err(e)
     return jsonify({"status": "ok", "secrets": _secrets_status()})
@@ -341,7 +341,7 @@ def api_sources_test():
     """One GET /repos/{repo} with the saved token, through the proxy when one is set."""
     from voyager import secret_store
     from voyager.sources import github
-    s, d = voyager_settings.load(), wb.sources_data_dir()
+    s, d = voyager_settings.load(), wb.sources.sources_data_dir()
     try:
         token = secret_store.get_secret(d, "github_token") or ""
         pw = secret_store.get_secret(d, "proxy_password") or ""
@@ -446,7 +446,7 @@ def api_investigation(slug):
         has_incomplete = any(s.get("status") == "incomplete" for s in (payload.get("entities") or {}).get("seeds") or ())
         if not payload.get("rebuilding"):
             try:
-                d = wb.inv_dir(slug)
+                d = wb.core.inv_dir(slug)
                 with wb.rebuild.result_access(d, "checking investigation seed status"):
                     has_invalid = bool(cred_seeds.auto_added(d / "entities", prune_stale=False))
                     if has_invalid or has_incomplete:
@@ -538,7 +538,7 @@ def api_entities_delete(slug):
     values = None if values is None else [str(v) for v in values]
     blacklist = bool(body["blacklist"]) if "blacklist" in body and body["blacklist"] is not None else None
     try:
-        if wb._entities_busy(wb.inv_dir(slug)):
+        if wb.jobs._entities_busy(wb.core.inv_dir(slug)):
             raise RuntimeError("An entity job is running: stop it first.")
         need = _confirm(body, wb.impact(slug, "delete_entities", values=values))
         if need:
@@ -744,7 +744,7 @@ def api_workspace(slug):
     """Spec R8: the investigation workspace's one store (episodes, links, entities, series, baseline marks)."""
     from voyager.analyzers.incident import workspace
     try:
-        d = wb.inv_dir(slug)
+        d = wb.core.inv_dir(slug)
         tag = wb.workspace_etag(slug)
     except (FileNotFoundError, ValueError):
         abort(404)
@@ -777,7 +777,7 @@ def api_workspace_report(slug):
     from voyager.analyzers import incident
     from voyager.analyzers.incident import workspace
     try:
-        ed = wb.inv_dir(slug) / "entities"
+        ed = wb.core.inv_dir(slug) / "entities"
         body = workspace.read_report(ed)
     except (FileNotFoundError, ValueError):
         abort(404)
@@ -794,7 +794,7 @@ def api_workspace_export(slug):
     from voyager.analyzers import incident
     from voyager.analyzers.incident import pdf_binary, workspace
     try:
-        d = wb.inv_dir(slug)
+        d = wb.core.inv_dir(slug)
     except (FileNotFoundError, ValueError):
         abort(404)
     ed = d / "entities"
@@ -856,7 +856,7 @@ def api_workspace_baseline(slug):
     from voyager.analyzers.incident import workspace
     body = _json()
     try:
-        ed = wb.inv_dir(slug) / "entities"
+        ed = wb.core.inv_dir(slug) / "entities"
     except (FileNotFoundError, ValueError):
         abort(404)
     try:
@@ -890,7 +890,7 @@ def api_structure(slug):
 
 def _sources():
     from voyager.sources.store import open_sources
-    return open_sources(wb.sources_data_dir())
+    return open_sources(wb.sources.sources_data_dir())
 
 
 @workbench_bp.route("/sources")
@@ -901,8 +901,8 @@ def sources_page():
         inventory = float(st.get_meta("inventory_at") or 0)
     finally:
         st.close()
-    jobs = wb.profiler_jobs(tail=12, limit=1)
-    posts = wb.profiler_jobs(tail=12, kind="poster", limit=1)
+    jobs = wb.sources.profiler_jobs(tail=12, limit=1)
+    posts = wb.sources.profiler_jobs(tail=12, kind="poster", limit=1)
     s = voyager_settings.load()
     return render_template("sources.html", current_user=g.user, entries=entries, names=names,
                            inventory=inventory, profiler=jobs[0] if jobs else None,
@@ -925,7 +925,7 @@ def coverage_page():
         names = {}
     target = int(voyager_settings.load().get("coverage_target") or 70)
     return render_template("coverage.html", current_user=g.user,
-                           c=coverage(wb.INV_ROOT, target=target, pseudonyms=names))
+                           c=coverage(wb.core.INV_ROOT, target=target, pseudonyms=names))
 
 
 @workbench_bp.route("/api/sources/profile", methods=["POST"])
@@ -941,7 +941,7 @@ def api_profile_sources():
 @workbench_bp.route("/api/sources/post", methods=["POST"])
 def api_post_sources():
     try:
-        return jsonify({"status": "started", "job": wb.start_poster()})
+        return jsonify({"status": "started", "job": wb.sources.start_poster()})
     except RuntimeError as e:
         return _err(e, 409)
 

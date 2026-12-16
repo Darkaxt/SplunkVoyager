@@ -302,7 +302,7 @@ def start_application(open_browser=True):
         from voyager import keep_awake
         from app.services import workbench as _wb
         mon = keep_awake.KeepAwakeMonitor(
-            inv_root=_wb.INV_ROOT,
+            inv_root=_wb.core.INV_ROOT,
             sources_dir=_wb._profiler_dir(),
             db_path=DB_PATH,
             interval=10.0,
@@ -332,7 +332,7 @@ def start_application(open_browser=True):
         import time as _t
         from voyager import exportfiles, rebuild
         from datetime import datetime as _dt
-        from app.services.workbench import INV_ROOT
+        from app.services.workbench.core import INV_ROOT
 
         def job_log(folder):
             """The log of the job that owns an export folder (network/<job id>/export -> jobs/<job id>/log.txt)."""

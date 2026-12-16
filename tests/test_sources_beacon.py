@@ -346,11 +346,11 @@ class BeaconTickTest(_MockGitHub):
         import voyager_settings
         from app.services import workbench as wb
         self.vs, self.wb = voyager_settings, wb
-        saved = (voyager_settings.SETTINGS_PATH, wb.INV_ROOT)
+        saved = (voyager_settings.SETTINGS_PATH, wb.core.INV_ROOT)
         self.addCleanup(lambda: (setattr(voyager_settings, "SETTINGS_PATH", saved[0]),
-                                 setattr(wb, "INV_ROOT", saved[1])))
+                                 setattr(wb.core, "INV_ROOT", saved[1])))
         voyager_settings.SETTINGS_PATH = self.data / "settings.json"
-        wb.INV_ROOT = self.data / "investigations"
+        wb.core.INV_ROOT = self.data / "investigations"
 
     def test_nothing_while_posting_is_off(self):
         self.vs.save({"posting_enabled": False, "source_repo": "owner/shapes"})
@@ -386,7 +386,7 @@ class BeaconTickTest(_MockGitHub):
         self.profile("ready_src", {"v": 3, "family": {"name": "app", "version": families.versions()["app"],
                                                       "versions": families.versions()},
                                    "families": {"app": {"events": 10, "recognised": 10}}})
-        with unittest.mock.patch.object(self.wb, "start_poster") as kick:
+        with unittest.mock.patch.object(self.wb.sources, "start_poster") as kick:
             n = self.wb.beacon_tick(active=True, gh=self.gh())
         self.assertTrue(n)
         kick.assert_called_once()

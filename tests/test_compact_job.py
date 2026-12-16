@@ -46,7 +46,7 @@ class CompactJobTests(unittest.TestCase):
                 self.assertEqual(sc.main(["compact", str(self.inv), "--automatic"]), 0)
             jobrun.modify(jd / "job.json", lambda j: j.update(status="done", pid=None, rc=0))
 
-        with mock.patch.object(wb, "INV_ROOT", self.inv.parent), mock.patch.object(wb, "_spawn", side_effect=spawn), \
+        with mock.patch.object(wb.core, "INV_ROOT", self.inv.parent), mock.patch.object(wb.jobs, "_spawn", side_effect=spawn), \
                 mock.patch.object(jobrun, "job_process", return_value=True), \
                 mock.patch.object(sc, "inspect_investigation", return_value={"needs_compaction": True}):
             (result,) = wb.compact_idle_tick(threading.Event())
@@ -67,7 +67,7 @@ class CompactJobTests(unittest.TestCase):
         jobrun.modify(jd / "job.json", lambda j: j.update(status="running", pid=123))
         updater.holding.set()
         self.addCleanup(updater.holding.clear)
-        with mock.patch.object(wb, "INV_ROOT", self.inv.parent), mock.patch.object(jobrun, "job_process", return_value=True):
+        with mock.patch.object(wb.core, "INV_ROOT", self.inv.parent), mock.patch.object(jobrun, "job_process", return_value=True):
             self.assertTrue(wb.compaction_running())
         self.assertEqual(jobrun.read(jd / "yield.json"), {"reason": "an update is waiting"})
 
@@ -77,9 +77,9 @@ class CompactJobTests(unittest.TestCase):
         sc.compact_investigation(self.inv, by="automatic")
         self.assertFalse(sc.last_compaction(self.inv)["retry"])
         jobrun.modify(jd / "job.json", lambda j: j.update(status="done", pid=None, rc=0))
-        with mock.patch.object(wb, "INV_ROOT", self.inv.parent), \
+        with mock.patch.object(wb.core, "INV_ROOT", self.inv.parent), \
                 mock.patch.object(sc, "inspect_investigation", return_value={"needs_compaction": True}), \
-                mock.patch.object(wb, "_spawn", side_effect=AssertionError("unchanged case was queued")):
+                mock.patch.object(wb.jobs, "_spawn", side_effect=AssertionError("unchanged case was queued")):
             self.assertEqual(wb.compact_idle_tick(), [])
 
     def test_update_during_inspection_allows_one_proven_round(self):
@@ -104,7 +104,7 @@ class CompactJobTests(unittest.TestCase):
         stop = mock.Mock()
         stop.is_set.return_value = False
         stop.wait.side_effect = wait
-        with mock.patch.object(wb, "INV_ROOT", self.inv.parent), mock.patch.object(wb, "_spawn", side_effect=spawn), \
+        with mock.patch.object(wb.core, "INV_ROOT", self.inv.parent), mock.patch.object(wb.jobs, "_spawn", side_effect=spawn), \
                 mock.patch.object(jobrun, "job_process", return_value=True), \
                 mock.patch.object(sc, "inspect_investigation", side_effect=inspect):
             (result,) = wb.compact_idle_tick(stop)
@@ -153,8 +153,8 @@ class CompactJobTests(unittest.TestCase):
     def test_idle_recovers_after_resume_is_stopped_while_queued(self):
         owner = self._interrupt_compact()
         slug = self.inv.name
-        with mock.patch.object(wb, "INV_ROOT", self.inv.parent), mock.patch.object(wb, "inv_dir", return_value=self.inv), \
-                mock.patch.object(jobrun, "job_process", return_value=False), mock.patch.object(wb, "_spawn") as spawn:
+        with mock.patch.object(wb.core, "INV_ROOT", self.inv.parent), mock.patch.object(wb.core, "inv_dir", return_value=self.inv), \
+                mock.patch.object(jobrun, "job_process", return_value=False), mock.patch.object(wb.jobs, "_spawn") as spawn:
             resumed = wb.start_job(slug, owner.name)
             self.assertNotEqual(resumed, owner.name)
             spawn.assert_called_once_with(self.inv / "jobs" / resumed)
@@ -172,7 +172,7 @@ class CompactJobTests(unittest.TestCase):
     def test_stopped_owner_cannot_be_deleted_while_undo_is_pending(self):
         owner = self._interrupt_compact()
         for status in ("stopped", "failed"):
-            with self.subTest(status=status), mock.patch.object(wb, "inv_dir", return_value=self.inv):
+            with self.subTest(status=status), mock.patch.object(wb.core, "inv_dir", return_value=self.inv):
                 jobrun.modify(owner / "job.json", lambda j: j.update(status=status, pid=None))
                 jobrun.write(owner / "outcome.json", {"status": status})
                 self.assertEqual(sc.interrupted_undo(self.inv), owner)
@@ -180,7 +180,7 @@ class CompactJobTests(unittest.TestCase):
                     wb.delete_job(self.inv.name, owner.name)
         (self.inv / "entities" / sc.UNDO_REASON).write_text("restore conflict\n", encoding="utf-8")
         self.assertIsNone(sc.interrupted_undo(self.inv))
-        with mock.patch.object(wb, "inv_dir", return_value=self.inv):
+        with mock.patch.object(wb.core, "inv_dir", return_value=self.inv):
             with self.assertRaisesRegex(RuntimeError, "undo|recover"):
                 wb.delete_job(self.inv.name, owner.name)
         self.assertTrue((owner / "job.json").is_file())
@@ -191,7 +191,7 @@ class CompactJobTests(unittest.TestCase):
         with mock.patch.object(jobrun, "job_process", return_value=False):
             self.assertEqual(wb.job_status(self.inv, jd.name, tail=0)["status"], "interrupted")
             self.assertEqual(_kind_ex_rows(self.inv), 8)
-            with mock.patch.object(wb, "inv_dir", return_value=self.inv):
+            with mock.patch.object(wb.core, "inv_dir", return_value=self.inv):
                 try:
                     wb.resolve_compact_recovery(self.inv.name, "keep")
                 except RuntimeError:
@@ -208,7 +208,7 @@ class CompactJobTests(unittest.TestCase):
                     self.assertEqual(sc.main(["compact", str(self.inv), "--automatic", "--recover-only"]), 0)
                 jobrun.modify(fresh / "job.json", lambda j: j.update(status="done", pid=None, rc=0))
 
-            with mock.patch.object(wb, "INV_ROOT", self.inv.parent), mock.patch.object(wb, "_spawn", side_effect=spawn):
+            with mock.patch.object(wb.core, "INV_ROOT", self.inv.parent), mock.patch.object(wb.jobs, "_spawn", side_effect=spawn):
                 (outcome,) = wb.compact_idle_tick(recovery_only=True)
         self.assertEqual(_kind_ex_rows(self.inv), before)
         self.assertFalse((self.inv / "entities" / sc.UNDO_NAME).exists())

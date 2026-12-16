@@ -36,8 +36,8 @@ class OlderLayoutsTest(unittest.TestCase):
         self.root = Path(self.tmp.name, "investigations")
         from app.services import workbench as wb
         self.wb = wb
-        p1 = unittest.mock.patch.object(wb, "INV_ROOT", self.root)
-        p2 = unittest.mock.patch.object(wb, "_spawn", lambda jd: None)
+        p1 = unittest.mock.patch.object(wb.core, "INV_ROOT", self.root)
+        p2 = unittest.mock.patch.object(wb.jobs, "_spawn", lambda jd: None)
         p1.start()
         p2.start()
         self.addCleanup(p1.stop)

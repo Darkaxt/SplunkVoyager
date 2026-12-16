@@ -110,7 +110,7 @@ class StopJobTest(unittest.TestCase):
                 j["pid"] = runner.pid
                 jobrun.write(jd / "job.json", j)
                 t = time.time()
-                with unittest.mock.patch.object(wb, "inv_dir", return_value=inv):
+                with unittest.mock.patch.object(wb.core, "inv_dir", return_value=inv):
                     wb.stop_job("x", "entities-7")
                 self.assertLess(time.time() - t, 15)        # no wait for a lock the killed runner held
                 runner.wait(timeout=15)

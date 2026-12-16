@@ -27,7 +27,7 @@ class PageFastTest(unittest.TestCase):
         d = Path(self.tmp.name)
         self._paths = (_db, _sess, _db.DB_PATH, _sess.COOKIE_DIR)
         self.patches = [mock.patch.object(voyager_settings, "SETTINGS_PATH", d / "settings.json"),
-                        mock.patch.object(wb, "INV_ROOT", d / "investigations")]
+                        mock.patch.object(wb.core, "INV_ROOT", d / "investigations")]
         for p in self.patches:
             p.start()
         from app import create_app
@@ -70,7 +70,7 @@ class PageFastTest(unittest.TestCase):
             self.assertEqual(r.status_code, 200)
 
     def test_the_poll_answers_at_once_and_one_pass_computes_the_summaries(self):
-        with mock.patch.object(self.wb, "suggested_entities", self._slow_suggested), \
+        with mock.patch.object(self.wb.summaries, "suggested_entities", self._slow_suggested), \
                 mock.patch.object(self.wb, "refresh_report_async"):
             t0 = time.perf_counter()
             first = self.c.get("/api/inv/case")
@@ -107,7 +107,7 @@ class PageFastTest(unittest.TestCase):
             if len(calls) == 1:
                 raise OSError("store busy")
             return [{"kind": "credential", "kind_label": "Credential", "value": "pw-example", "meta": ""}]
-        with mock.patch.object(self.wb, "suggested_entities", flaky), \
+        with mock.patch.object(self.wb.summaries, "suggested_entities", flaky), \
                 mock.patch.object(self.wb, "refresh_report_async"):
             first = self.c.get("/api/inv/case")
             for _ in range(100):
@@ -137,14 +137,14 @@ class PageFastTest(unittest.TestCase):
                     break
                 time.sleep(0.02)
             return payload
-        with mock.patch.object(self.wb, "suggested_entities", self._slow_suggested),                 mock.patch.object(self.wb, "refresh_report_async"),                 mock.patch.object(self.wb, "get_investigation", built_then_released):
+        with mock.patch.object(self.wb.summaries, "suggested_entities", self._slow_suggested),                 mock.patch.object(self.wb, "refresh_report_async"),                 mock.patch.object(self.wb, "get_investigation", built_then_released):
             r = self.c.get("/api/inv/case")
         self.assertTrue(r.get_json()["summaries_loading"])
         self.assertIsNone(r.headers.get("ETag"))
 
     def test_a_pass_started_before_the_blocklist_changed_is_not_served_as_current(self):
         sig = ["old blocklist"]
-        with mock.patch.object(self.wb, "suggested_entities", self._slow_suggested),                 mock.patch.object(self.wb, "refresh_report_async"),                 mock.patch.object(self.wb, "_suggested_sig", lambda d, bl: (sig[0],)):
+        with mock.patch.object(self.wb.summaries, "suggested_entities", self._slow_suggested),                 mock.patch.object(self.wb, "refresh_report_async"),                 mock.patch.object(self.wb.summaries, "_suggested_sig", lambda d, bl: (sig[0],)):
             self.c.get("/api/inv/case")                 # a pass starts for the old blocklist
             sig[0] = "new blocklist"
             self.gate.set()

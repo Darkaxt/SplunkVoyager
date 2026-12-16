@@ -152,7 +152,7 @@ class StorageRouteTest(unittest.TestCase):
         d = Path(self.tmp.name)
         self._paths = (_db, _sess, _db.DB_PATH, _sess.COOKIE_DIR)
         self.patches = [mock.patch.object(voyager_settings, "SETTINGS_PATH", d / "settings.json"),
-                        mock.patch.object(wb, "INV_ROOT", d / "investigations")]
+                        mock.patch.object(wb.core, "INV_ROOT", d / "investigations")]
         for p in self.patches:
             p.start()
         from app import create_app
@@ -211,7 +211,7 @@ class StorageRouteTest(unittest.TestCase):
         self.assertFalse(r["busy"])
 
     def test_a_waiting_source_profiler_does_not_keep_the_app_busy(self):
-        with mock.patch.object(self.wb, "profiler_jobs", return_value=[{"status": "running"}]):
+        with mock.patch.object(self.wb.sources, "profiler_jobs", return_value=[{"status": "running"}]):
             self.assertTrue(self.wb.is_app_idle())
 
     def test_the_idle_check_measures_without_holding_the_compactor_lock(self):
@@ -221,9 +221,9 @@ class StorageRouteTest(unittest.TestCase):
         def spy(p, **kw):
             seen.append((self.wb._COMPACT_LOCK.locked(), kw.get("verify", True)))
             return real(p, **kw)
-        with mock.patch.object(self.wb, "is_app_idle", return_value=True), \
+        with mock.patch.object(self.wb.jobs, "is_app_idle", return_value=True), \
                 mock.patch.object(sc, "inspect_investigation", spy), \
-                mock.patch.object(self.wb, "_compact_job", return_value={"failed": False}) as comp:
+                mock.patch.object(self.wb.compaction, "_compact_job", return_value={"failed": False}) as comp:
             self.wb.compact_idle_tick()
         self.assertTrue(seen)
         self.assertEqual(seen, [(False, False)] * len(seen))

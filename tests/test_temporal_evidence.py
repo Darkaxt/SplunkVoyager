@@ -434,8 +434,8 @@ class TemporalEvidenceModelTests(unittest.TestCase):
         )
         self.assertFalse(wb._report_is_valid_current(inv, incident.REPORT_VERSION),
                          "stored v58 report must NOT be treated as current after Stage C REPORT_VERSION=59 bump!")
-        with mock.patch.object(wb, "inv_dir", return_value=inv), \
-                mock.patch.object(wb, "_spawn") as m_spawn:
+        with mock.patch.object(wb.core, "inv_dir", return_value=inv), \
+                mock.patch.object(wb.jobs, "_spawn") as m_spawn:
             jid = wb.refresh_report("stored-v58")
         self.assertTrue(jid, "refresh_report must queue regeneration for stored v58 case")
         m_spawn.assert_called_once()

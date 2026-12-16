@@ -154,7 +154,7 @@ class VersionTest(unittest.TestCase):
              "latest": "now"}))
         (d / "jobs" / "j1" / "job.json").write_text(json.dumps(
             {"id": "j1", "kind": "network", "title": "Network", "status": "done", "steps": []}))
-        with mock.patch.object(wb, "INV_ROOT", self.root):
+        with mock.patch.object(wb.core, "INV_ROOT", self.root):
             self.assertEqual([i["slug"] for i in wb.list_investigations()], ["case-a"])
             self.assertEqual(wb.get_investigation("case-a")["name"], "Case A")
             self.assertEqual(wb.job_status(d, "j1")["status"], "done")
@@ -164,7 +164,7 @@ class VersionTest(unittest.TestCase):
         d = self.root / "case-b"
         d.mkdir()
         (d / "investigation.json").write_text(json.dumps({"slug": "case-b", "name": "B", "version": 99}))
-        with mock.patch.object(wb, "INV_ROOT", self.root):
+        with mock.patch.object(wb.core, "INV_ROOT", self.root):
             with self.assertRaisesRegex(ValueError, "newer Voyager"):
                 wb.get_investigation("case-b")
             listed = wb.list_investigations()
@@ -181,7 +181,7 @@ class VersionTest(unittest.TestCase):
 
     def test_new_files_carry_the_version(self):
         from app.services import workbench as wb
-        with mock.patch.object(wb, "INV_ROOT", self.root),                 mock.patch.object(wb.voyager_settings, "instance", return_value={"name": "i", "base": "http://x"}):
+        with mock.patch.object(wb.core, "INV_ROOT", self.root),                 mock.patch.object(wb.voyager_settings, "instance", return_value={"name": "i", "base": "http://x"}):
             inv = wb.create_investigation("Case C", "-7d", "now")
             d = self.root / inv["slug"]
             self.assertEqual(json.loads((d / "investigation.json").read_text())["version"], 1)

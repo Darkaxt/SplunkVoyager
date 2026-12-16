@@ -246,11 +246,11 @@ class ApiTest(unittest.TestCase):
         from app.services import workbench as wb
         cls._paths = (_db.DB_PATH, _sess.COOKIE_DIR)
         cls.wb = wb
-        cls._inv_root = wb.INV_ROOT
-        wb.INV_ROOT = Path(cls.tmp.name) / "investigations"
+        cls._inv_root = wb.core.INV_ROOT
+        wb.core.INV_ROOT = Path(cls.tmp.name) / "investigations"
         cls.app = create_app(data_dir=cls.tmp.name)
         cls.token = cls.app.config["VOYAGER_TOKEN"]
-        d = wb.INV_ROOT / "case"
+        d = wb.core.INV_ROOT / "case"
         auth_fixture.build(d)
         (d / "investigation.json").write_text(json.dumps({"slug": "case", "name": "Case"}))
         (d / "entities" / "auth_report.html").write_text("<html></html>")
@@ -260,7 +260,7 @@ class ApiTest(unittest.TestCase):
         from app.models import database as _db
         from app.services import session as _sess
         _db.DB_PATH, _sess.COOKIE_DIR = cls._paths
-        cls.wb.INV_ROOT = cls._inv_root
+        cls.wb.core.INV_ROOT = cls._inv_root
         cls.plugins.__exit__()
         cls.tmp.cleanup()
 
@@ -289,7 +289,7 @@ class ApiTest(unittest.TestCase):
         self.assertEqual({a["name"] for a in inv["entities"]["analyzers"]}, set(got))
 
     def test_page_lists_analyzers(self):
-        with mock.patch.object(self.wb, "_spawn", lambda jd: None):  # opening it may queue the report (L6)
+        with mock.patch.object(self.wb.jobs, "_spawn", lambda jd: None):  # opening it may queue the report (L6)
             html = self.client().get("/investigations/case").get_data(as_text=True)
         self.assertNotIn('data-analyzer="incident"', html)
         self.assertNotIn('data-analyzer="auth"', html)
@@ -297,15 +297,15 @@ class ApiTest(unittest.TestCase):
         self.assertIn("bad_import", html)
 
     def test_start(self):
-        with mock.patch.object(self.wb, "_spawn", lambda jd: None):
+        with mock.patch.object(self.wb.jobs, "_spawn", lambda jd: None):
             for url, name in (("/api/inv/case/analyzers/count_test", "count_test"),
                               ("/api/inv/case/entities/auth", "auth")):
                 r = self.client().post(url, json={})
                 self.assertEqual(r.status_code, 200, r.get_data(as_text=True))
                 jid = r.get_json()["job"]
-                job = json.loads((self.wb.INV_ROOT / "case" / "jobs" / jid / "job.json").read_text())
+                job = json.loads((self.wb.core.INV_ROOT / "case" / "jobs" / jid / "job.json").read_text())
                 argv = job["steps"][0]["argv"]
-                self.assertEqual(argv[1:5], ["-m", "voyager.analyzers.run", name, str(self.wb.INV_ROOT / "case")])
+                self.assertEqual(argv[1:5], ["-m", "voyager.analyzers.run", name, str(self.wb.core.INV_ROOT / "case")])
             self.assertEqual(self.client().post("/api/inv/case/analyzers/bad_import", json={}).status_code, 400)
             self.assertEqual(self.client().post("/api/inv/case/analyzers/nope", json={}).status_code, 400)
 

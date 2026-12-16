@@ -131,7 +131,7 @@ class JobTest(unittest.TestCase):
             finally:
                 watched.set()
 
-        with mock.patch.object(wb.subprocess, "Popen", spawn), mock.patch.object(wb, "_watch_runner", observed):
+        with mock.patch.object(wb.subprocess, "Popen", spawn), mock.patch.object(wb.jobs, "_watch_runner", observed):
             wb._spawn(self.jd)
         self.assertEqual(len(started), 1)
         try:

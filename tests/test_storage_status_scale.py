@@ -126,7 +126,7 @@ class UnrelatedPageTest(unittest.TestCase):
         d = Path(self.tmp.name)
         self._paths = (_db, _sess, _db.DB_PATH, _sess.COOKIE_DIR)
         self.patches = [mock.patch.object(voyager_settings, "SETTINGS_PATH", d / "settings.json"),
-                        mock.patch.object(wb, "INV_ROOT", d / "investigations")]
+                        mock.patch.object(wb.core, "INV_ROOT", d / "investigations")]
         for p in self.patches:
             p.start()
         from app import create_app

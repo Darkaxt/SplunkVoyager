@@ -284,10 +284,10 @@ class ProfilerScheduleTest(unittest.TestCase):
         cls._paths = (_db.DB_PATH, _sess.COOKIE_DIR)
         from app import create_app
         from app.services import workbench as wb
-        cls.wb, cls._inv_root, cls._spawn = wb, wb.INV_ROOT, wb._spawn
-        wb.INV_ROOT = Path(cls.tmp.name) / "investigations"
+        cls.wb, cls._inv_root, cls._spawn = wb, wb.core.INV_ROOT, wb._spawn
+        wb.core.INV_ROOT = Path(cls.tmp.name) / "investigations"
         cls.spawned = []
-        wb._spawn = cls.spawned.append
+        wb.jobs._spawn = cls.spawned.append
         cls.app = create_app(data_dir=cls.tmp.name)
         cls.token = cls.app.config["VOYAGER_TOKEN"]
 
@@ -297,7 +297,7 @@ class ProfilerScheduleTest(unittest.TestCase):
         from app.services import session as _sess
         _db.DB_PATH, _sess.COOKIE_DIR = cls._paths
         cls.vs.SETTINGS_PATH = cls._orig
-        cls.wb.INV_ROOT, cls.wb._spawn = cls._inv_root, cls._spawn
+        cls.wb.core.INV_ROOT, cls.wb.jobs._spawn = cls._inv_root, cls._spawn
         cls.tmp.cleanup()
 
     def setUp(self):
@@ -313,7 +313,7 @@ class ProfilerScheduleTest(unittest.TestCase):
         self.assertEqual(argv[1:3], ["-m", "voyager.sources.profiler"])
         self.assertEqual(argv[argv.index("--quota-mb") + 1], "900")
         self.assertEqual(argv[argv.index("--base") + 1], "https://splunk.example.com")
-        self.assertEqual(argv[argv.index("--inv-root") + 1], str(self.wb.INV_ROOT))
+        self.assertEqual(argv[argv.index("--inv-root") + 1], str(self.wb.core.INV_ROOT))
         self.assertEqual(len(self.spawned), 1)
         with self.assertRaises(RuntimeError):
             self.wb.start_profiler()                                           # one at a time
@@ -440,7 +440,7 @@ class ProfilerScheduleTest(unittest.TestCase):
         for _ in range(3):
             self.wb.start_profiler()
             self.setUp()
-        with unittest.mock.patch.object(self.wb, "job_status", wraps=self.wb.job_status) as js:
+        with unittest.mock.patch.object(self.wb.jobs, "job_status", wraps=self.wb.job_status) as js:
             jobs = self.wb.profiler_jobs(tail=12, limit=1)
         self.assertEqual(len(jobs), 1)
         self.assertEqual(js.call_count, 1)

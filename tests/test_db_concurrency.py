@@ -176,13 +176,13 @@ class PollingCacheAndEtagTest(unittest.TestCase):
         from app import create_app
         from app.models import database as _db
         from app.services import session as _sess
-        saved = (_db.DB_PATH, _sess.COOKIE_DIR, wb.INV_ROOT)
+        saved = (_db.DB_PATH, _sess.COOKIE_DIR, wb.core.INV_ROOT)
         try:
             with tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
-                wb.INV_ROOT = root / "investigations"
+                wb.core.INV_ROOT = root / "investigations"
                 slug = "inv-etag"
-                d = wb.INV_ROOT / slug
+                d = wb.core.INV_ROOT / slug
                 ed = d / "entities"
                 (d / "jobs").mkdir(parents=True)
                 ed.mkdir(parents=True)
@@ -224,7 +224,7 @@ class PollingCacheAndEtagTest(unittest.TestCase):
                     self.assertEqual(r4.status_code, 200)
                     self.assertTrue(r4.get_json()["episodes"][0]["marked"])
         finally:
-            _db.DB_PATH, _sess.COOKIE_DIR, wb.INV_ROOT = saved
+            _db.DB_PATH, _sess.COOKIE_DIR, wb.core.INV_ROOT = saved
 
     def test_async_startup_does_not_block_create_app(self):
         from app import create_app
@@ -373,7 +373,7 @@ class SlowRequestEliminationTest(unittest.TestCase):
         from app.models import database as _db
         from app.services import session as _sess, workbench as wb
 
-        saved = (_db.DB_PATH, _sess.COOKIE_DIR, wb.INV_ROOT)
+        saved = (_db.DB_PATH, _sess.COOKIE_DIR, wb.core.INV_ROOT)
         entered = threading.Event()
         release = threading.Event()
         done = threading.Event()
@@ -395,11 +395,11 @@ class SlowRequestEliminationTest(unittest.TestCase):
                                 "latest": "now", "version": common.FORMAT_VERSION}),
                     encoding="utf-8",
                 )
-                wb.INV_ROOT = inv_root
+                wb.core.INV_ROOT = inv_root
                 wb._REFRESH_INFLIGHT.clear()
                 app = create_app(data_dir=tmp)
                 tok = app.config["VOYAGER_TOKEN"]
-                with mock.patch.object(wb, "refresh_report", side_effect=slow_refresh):
+                with mock.patch.object(wb.reports, "refresh_report", side_effect=slow_refresh):
                     t0 = time.monotonic()
                     r = app.test_client().get("/investigations/case-fast", headers={"X-Voyager-Token": tok})
                     elapsed = time.monotonic() - t0
@@ -414,7 +414,7 @@ class SlowRequestEliminationTest(unittest.TestCase):
                 self.assertIsNot(wb._slug_refresh_lock("case-a"), wb._slug_refresh_lock("case-b"))
         finally:
             release.set()
-            _db.DB_PATH, _sess.COOKIE_DIR, wb.INV_ROOT = saved
+            _db.DB_PATH, _sess.COOKIE_DIR, wb.core.INV_ROOT = saved
 
     def test_wal_churn_does_not_thrash_suggested_entities_seed_stats_or_auto_added(self):
         from app.services import workbench as wb

@@ -30,7 +30,7 @@ class PollingEtagTest(unittest.TestCase):
         cls.an = d / "analyzers"
         cls.an.mkdir()
         cls.patches = [mock.patch.object(voyager_settings, "SETTINGS_PATH", d / "settings.json"),
-                       mock.patch.object(wb, "INV_ROOT", d / "investigations")]
+                       mock.patch.object(wb.core, "INV_ROOT", d / "investigations")]
         for p in cls.patches:
             p.start()
         (d / "settings.json").write_text(json.dumps({"analyzer_path": str(cls.an)}), encoding="utf-8")
@@ -62,7 +62,7 @@ class PollingEtagTest(unittest.TestCase):
     def setUp(self):
         self.wb._findings_cache.clear()
         self.wb._findings_jobs.clear()
-        patcher = mock.patch.object(self.wb, "_alive", return_value=True)
+        patcher = mock.patch.object(self.wb.jobs, "_alive", return_value=True)
         self.alive = patcher.start()
         self.addCleanup(patcher.stop)
 
@@ -124,7 +124,7 @@ class PollingEtagTest(unittest.TestCase):
         if findings_store.location(nd) is None:
             findings_store.write(nd / "findings", big_findings())
         pool = FakePool()
-        with mock.patch.object(self.wb, "FINDINGS_SYNC_BYTES", 0), mock.patch.object(self.wb, "_pool", return_value=pool):
+        with mock.patch.object(self.wb.findings, "FINDINGS_SYNC_BYTES", 0), mock.patch.object(self.wb.findings, "_pool", return_value=pool):
             r = self.c.get("/api/inv/case")
             self.assertEqual(r.status_code, 200)
             self.assertTrue(r.json["network"][0]["findings"]["loading"])

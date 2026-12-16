@@ -45,7 +45,7 @@ def serve(scratch, port, token_file):
             logging.getLogger().removeHandler(h)
             h.close()
     from app.services import workbench as wb
-    wb.INV_ROOT = Path(scratch) / "investigations"
+    wb.core.INV_ROOT = Path(scratch) / "investigations"
     app = create_app(data_dir=str(scratch))
     Path(token_file).write_text(app.config["VOYAGER_TOKEN"], encoding="utf-8")
     from waitress import serve as wserve

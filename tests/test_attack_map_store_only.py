@@ -24,7 +24,7 @@ class StoreOnlyMapTest(unittest.TestCase):
             d = Path(t)
             paths = (_db.DB_PATH, _sess.COOKIE_DIR)
             with mock.patch.object(voyager_settings, "SETTINGS_PATH", d / "settings.json"), \
-                    mock.patch.object(wb, "INV_ROOT", d / "investigations"):
+                    mock.patch.object(wb.core, "INV_ROOT", d / "investigations"):
                 from app import create_app
                 app = create_app(data_dir=t)
                 try:

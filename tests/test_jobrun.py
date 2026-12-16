@@ -41,7 +41,7 @@ class JobLockTest(unittest.TestCase):
                 inv = Path(d)
                 (jd / "job.json").write_text(json.dumps({"id": "entities-1", "status": "running", "pid": other.pid, "steps": []}))
                 self.assertEqual(wb.job_status(inv, "entities-1", tail=0)["status"], "interrupted")
-                with unittest.mock.patch.object(wb, "inv_dir", return_value=inv):
+                with unittest.mock.patch.object(wb.core, "inv_dir", return_value=inv):
                     wb.stop_job("x", "entities-1")
                 self.assertIsNone(other.poll())                # still running
                 self.assertEqual(json.loads((jd / "job.json").read_text())["status"], "stopped")

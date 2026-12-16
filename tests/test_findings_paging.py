@@ -48,7 +48,7 @@ class PagingTest(unittest.TestCase):
         cls.tmp = tempfile.TemporaryDirectory()
         d = Path(cls.tmp.name)
         cls.patches = [mock.patch.object(voyager_settings, "SETTINGS_PATH", d / "settings.json"),
-                       mock.patch.object(wb, "INV_ROOT", d / "investigations")]
+                       mock.patch.object(wb.core, "INV_ROOT", d / "investigations")]
         for p in cls.patches:
             p.start()
         (d / "settings.json").write_text(json.dumps({"blocklist": "10.9.0.0/16\n"}), encoding="utf-8")
@@ -103,7 +103,7 @@ class PagingTest(unittest.TestCase):
 
     def test_list_page_answers_loading_then_rows_without_waiting(self):
         pool = FakePool()
-        with mock.patch.object(self.wb, "FINDINGS_SYNC_BYTES", 0), mock.patch.object(self.wb, "_pool", lambda: pool):
+        with mock.patch.object(self.wb.findings, "FINDINGS_SYNC_BYTES", 0), mock.patch.object(self.wb.findings, "_pool", lambda: pool):
             self.assertEqual(self.get("callbacks", offset=500, limit=500), {"loading": True})
             self.assertEqual(self.get("callbacks", offset=500, limit=500), {"loading": True})
             self.assertEqual(pool.calls, 1)                       # one worker job per page, not one per request
@@ -115,16 +115,16 @@ class PagingTest(unittest.TestCase):
 
     def _touch_summary(self, run="network-1"):
         import os
-        sm = self.wb.INV_ROOT / "case" / "network" / run / "findings" / "summary.json"
+        sm = self.wb.core.INV_ROOT / "case" / "network" / run / "findings" / "summary.json"
         st = sm.stat()
         os.utime(sm, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000_000))   # a streaming run's refresh
 
     def test_a_refreshed_summary_never_stacks_overview_jobs(self):
         from voyager import blocklist
-        nd = self.wb.INV_ROOT / "case" / "network" / "network-1"
+        nd = self.wb.core.INV_ROOT / "case" / "network" / "network-1"
         bl = blocklist.from_settings()
         pool = FakePool()
-        with mock.patch.object(self.wb, "FINDINGS_SYNC_BYTES", 0), mock.patch.object(self.wb, "_pool", lambda: pool):
+        with mock.patch.object(self.wb.findings, "FINDINGS_SYNC_BYTES", 0), mock.patch.object(self.wb.findings, "_pool", lambda: pool):
             self.assertTrue(self.wb.findings_page(nd, bl)["loading"])
             for _ in range(3):
                 self._touch_summary()
@@ -140,7 +140,7 @@ class PagingTest(unittest.TestCase):
 
     def test_moving_through_pages_never_stacks_list_jobs(self):
         pool = FakePool()
-        with mock.patch.object(self.wb, "FINDINGS_SYNC_BYTES", 0), mock.patch.object(self.wb, "_pool", lambda: pool):
+        with mock.patch.object(self.wb.findings, "FINDINGS_SYNC_BYTES", 0), mock.patch.object(self.wb.findings, "_pool", lambda: pool):
             for off in (0, 500, 1000, 0, 500):
                 self.assertEqual(self.get("sources", offset=off, limit=500), {"loading": True})
             self.assertEqual(pool.calls, 1)                 # one job per list at a time
@@ -152,7 +152,7 @@ class PagingTest(unittest.TestCase):
             self.assertEqual(pool.calls, 2)
 
     def test_overview_carries_the_top_rows_and_every_total(self):
-        page = self.wb.findings_page(self.wb.INV_ROOT / "case" / "network" / "network-1",
+        page = self.wb.findings_page(self.wb.core.INV_ROOT / "case" / "network" / "network-1",
                                      __import__("voyager.blocklist").blocklist.from_settings())
         self.assertEqual((len(page["sources"]), page["sources_total"]), (self.wb.FINDINGS_TOP, 1080))
         self.assertEqual(page["hidden_total"]["sources"], 120)
@@ -163,7 +163,7 @@ class PagingTest(unittest.TestCase):
         r = self.c.post("/api/inv/case/network/network-2/findings/convert", json={})
         self.assertEqual(r.status_code, 200, r.get_data(as_text=True))
         self.assertEqual(r.get_json()["status"], "converted")
-        nd = self.wb.INV_ROOT / "case" / "network" / "network-2"
+        nd = self.wb.core.INV_ROOT / "case" / "network" / "network-2"
         self.assertEqual(findings_store.location(nd)[0], "dir")
         self.assertTrue((nd / "findings.json.bak").is_file())
         self.wb._rows_cache.clear()
@@ -174,7 +174,7 @@ class PagingTest(unittest.TestCase):
 
     def test_convert_is_refused_while_the_run_is_reanalysed(self):
         """I4: a re-analysis rewrites the findings; a Convert at the same time would race it."""
-        inv = self.wb.INV_ROOT / "case"
+        inv = self.wb.core.INV_ROOT / "case"
         nd = inv / "network" / "network-3"
         nd.mkdir(parents=True)
         (nd / "findings.json").write_text(json.dumps(self.f, indent=1), encoding="utf-8")

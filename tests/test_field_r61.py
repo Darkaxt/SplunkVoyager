@@ -200,9 +200,9 @@ class QueuedJobTest(unittest.TestCase):
             with unittest.mock.patch.object(wb.subprocess, "Popen", return_value=dead):
                 wb._spawn(inv / "jobs" / jid)
             self._age(inv / "jobs" / jid, 600)
-            with unittest.mock.patch.object(wb, "inv_dir", return_value=inv), \
-                    unittest.mock.patch.object(wb, "_spawn"), \
-                    unittest.mock.patch.object(wb, "_refresh_analysis_steps"):
+            with unittest.mock.patch.object(wb.core, "inv_dir", return_value=inv), \
+                    unittest.mock.patch.object(wb.jobs, "_spawn"), \
+                    unittest.mock.patch.object(wb.jobs, "_refresh_analysis_steps"):
                 wb.start_job("x", jid)
             self.assertEqual(wb.job_status(inv, jid, tail=0)["status"], "queued")
 

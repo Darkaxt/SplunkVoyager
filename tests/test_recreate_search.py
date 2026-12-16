@@ -491,8 +491,8 @@ class WorkbenchRecreateTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         root = Path(self.tmp.name) / "investigations"
-        for p in (mock.patch.object(wb, "INV_ROOT", root), mock.patch.object(wb, "_spawn", lambda jd: None),
-                  mock.patch.object(wb, "_common_export_args", lambda d: ["--base", "https://splunk.example"])):
+        for p in (mock.patch.object(wb.core, "INV_ROOT", root), mock.patch.object(wb.jobs, "_spawn", lambda jd: None),
+                  mock.patch.object(wb.core, "_common_export_args", lambda d: ["--base", "https://splunk.example"])):
             p.start()
             self.addCleanup(p.stop)
         self.d = root / "case"

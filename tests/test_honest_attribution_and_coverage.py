@@ -731,8 +731,8 @@ class StreamingCoverageAndHonestReportingTests(unittest.TestCase):
         )
         self.assertFalse(wb._report_is_valid_current(inv, incident.REPORT_VERSION),
                          "stored v51 report must NOT be treated as current after REPORT_VERSION bump!")
-        with mock.patch.object(wb, "inv_dir", return_value=inv), \
-                mock.patch.object(wb, "_spawn") as m_spawn:
+        with mock.patch.object(wb.core, "inv_dir", return_value=inv), \
+                mock.patch.object(wb.jobs, "_spawn") as m_spawn:
             jid = wb.refresh_report("stored-case")
         self.assertTrue(jid, "refresh_report must queue regeneration for stored v51 case")
         m_spawn.assert_called_once()
@@ -864,8 +864,8 @@ class StreamingCoverageAndHonestReportingTests(unittest.TestCase):
         )
         self.assertFalse(wb._report_is_valid_current(inv, incident.REPORT_VERSION),
                          "stored v52 report must NOT be treated as current after REPORT_VERSION=53 bump!")
-        with mock.patch.object(wb, "inv_dir", return_value=inv), \
-                mock.patch.object(wb, "_spawn") as m_spawn:
+        with mock.patch.object(wb.core, "inv_dir", return_value=inv), \
+                mock.patch.object(wb.jobs, "_spawn") as m_spawn:
             jid = wb.refresh_report("stored-v52")
         self.assertTrue(jid, "refresh_report must queue regeneration for stored v52 case")
         m_spawn.assert_called_once()
@@ -979,8 +979,8 @@ class StreamingCoverageAndHonestReportingTests(unittest.TestCase):
         )
         self.assertFalse(wb._report_is_valid_current(inv, incident.REPORT_VERSION),
                          "stored v53 report must NOT be treated as current after REPORT_VERSION=54 bump!")
-        with mock.patch.object(wb, "inv_dir", return_value=inv), \
-                mock.patch.object(wb, "_spawn") as m_spawn:
+        with mock.patch.object(wb.core, "inv_dir", return_value=inv), \
+                mock.patch.object(wb.jobs, "_spawn") as m_spawn:
             jid = wb.refresh_report("stored-v53")
         self.assertTrue(jid, "refresh_report must queue regeneration for stored v53 case")
         m_spawn.assert_called_once()

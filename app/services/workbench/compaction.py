@@ -1,0 +1,233 @@
+"""Storage compaction: the Compact job, recovery, storage status, the automatic idle pass."""
+import threading
+from pathlib import Path
+
+from voyager import rebuild
+from .core import PY, _case_writer, _read, _write
+from . import core as _core, entities as _entities, jobs as _jobs, reports as _reports
+
+
+_COMPACT_LOCK = threading.Lock()
+
+
+def _last_compaction(d):
+    """The last compaction outcome kept with d, or a newer Compact job that died before it could keep one."""
+    from voyager import storage_compact
+    best = storage_compact.last_compaction(d)
+    jd = Path(d) / "jobs"
+    if jd.is_dir():
+        for j in jd.iterdir():
+            job = _read(j / "job.json", {}) if j.is_dir() else {}
+            if (job or {}).get("kind") != "compact":
+                continue
+            st = _jobs.job_status(d, j.name, tail=0)
+            when = str(st.get("ended") or st.get("started") or st.get("created") or "")[:19]
+            if st.get("status") in ("failed", "interrupted") and (best is None or when > str(best.get("when") or "")):
+                best = {"when": when, "status": st["status"],
+                        "by": (st.get("meta") or {}).get("by", "Compact"), "reclaimed_bytes": 0,
+                        "reason": st.get("error") or f"its job was {st.get('status')}"}
+    return best
+
+
+def storage_info(slug):
+    """Storage, parser freshness, and report-recovery status for one investigation, from cheap facts: nothing here
+    proves what a compaction may delete (Compact does that), and an unchanged investigation is not measured again.
+    While a job writes the investigation, the last measurement is served."""
+    from voyager import storage_compact
+    d = _core.inv_dir(slug)
+    reason = _jobs._busy_reason(d)
+    info = storage_compact.inspect_investigation(d, verify=False, allow_stale=bool(reason))
+    info["busy"] = bool(reason)
+    info["busy_reason"] = reason
+    info["interrupted_recovery"] = storage_compact.unproven_job_undo(d / "entities")
+    if info["interrupted_recovery"]:
+        info["recovery_pending"] = False      # never offer owner disposal of an unproven round
+    info["last_compaction"] = _last_compaction(d)
+    info["report_status"] = _reports.report_status(slug)
+    return info
+
+
+def parser_refresh_preview(slug):
+    """Read-only selective refresh preview: lists stale/unknown runs, changed families, and affected
+    seeds without retrieving anything from Splunk."""
+    from voyager import storage_compact
+    d = _core.inv_dir(slug)
+    pstatus = storage_compact._parsers_status(d / "entities")
+    actionable = [r for r in pstatus.get("runs") or () if r.get("status") in ("stale", "unknown")]
+    seeds = sorted({s for r in actionable for s in (r.get("seeds") or ()) if s})
+    return {
+        "searches": _entities._whole_searches(d / "entities", seeds),
+        "parsers_stale": pstatus["parsers_stale"],
+        "stale_count": len(pstatus["stale_runs"]),
+        "unknown_count": len(pstatus["unknown_runs"]),
+        "current_count": len(pstatus["current_runs"]),
+        "runs": actionable,
+        "recommended_seeds": seeds,
+    }
+
+
+def start_compact(slug):
+    """Start a background job to convert legacy runs and compact mapper.db for one investigation."""
+    from voyager import storage_compact
+    d = _core.inv_dir(slug)
+    with rebuild.admission(d):
+        reason = _jobs._busy_reason(d)
+        if reason:
+            raise RuntimeError(f"Compact is unavailable while {reason}.")
+        rec_pending, rec_reason = storage_compact._recovery_status(d / "entities")
+        if rec_pending and not storage_compact.interrupted_undo(d):
+            raise RuntimeError(f"Compaction blocked: {rec_reason}")
+        return _spawn_compact(d, automatic=False).name
+
+
+def _spawn_compact(d, *, automatic, recovery_only=False):
+    title = "Automatic storage compaction" if automatic else "Compact storage & convert legacy runs"
+    argv = [PY, "-m", "voyager.storage_compact", "compact", str(d)]
+    if automatic:
+        argv.append("--automatic")
+    if recovery_only:
+        title = "Recover interrupted storage compaction"
+        argv.append("--recover-only")
+    jid = _jobs._new_job(d, "compact", title, [{"name": "Compact storage", "argv": argv}],
+                   meta={"compact": True, "by": "automatic" if automatic else "Compact"})
+    jd = d / "jobs" / jid
+    _jobs._spawn(jd)
+    return jd
+
+
+@_case_writer
+def resolve_compact_recovery(slug, action):
+    """Owner's way out of a kept recovery copy: "keep" the compacted database (delete the copy) or "restore" the
+    copy in place. Refused while jobs or compaction run on the investigation."""
+    from voyager import storage_compact
+    d = _core.inv_dir(slug)
+    if _jobs._inv_busy(d) or storage_compact.is_compaction_locked(d):
+        raise RuntimeError("Wait until active jobs and compaction finish.")
+    return storage_compact.resolve_recovery(d, action)
+
+
+_COMPACT_PASS = threading.Event()     # set while an automatic compactor pass runs, measuring included
+
+
+def _request_compact_yield(jd, reason):
+    from voyager import jobrun, storage_compact
+    path = jd / "yield.json"
+    with jobrun.locked(path):
+        pending = jobrun.optional(path).get("reason")
+        if not pending or (pending == storage_compact.UPDATE_YIELD_REASON and pending != reason):
+            _write(path, {"reason": reason})
+
+
+def compaction_running():
+    """Updates wait for active compaction, including a job detached by an app restart."""
+    from voyager import jobrun, storage_compact, updater
+    running = _COMPACT_PASS.is_set() or _COMPACT_LOCK.locked()
+    if _core.INV_ROOT.is_dir():
+        for p in _core.INV_ROOT.iterdir():
+            if not (p / "investigation.json").is_file():
+                continue
+            for jd in (p / "jobs").glob("compact-*"):
+                job = jobrun.optional(jd / "job.json")
+                if job.get("kind") == "compact" and jobrun.active(job, jd.name):
+                    running = True
+                    if updater.holding.is_set():
+                        _request_compact_yield(jd, storage_compact.UPDATE_YIELD_REASON)
+            running = running or storage_compact.is_compaction_locked(p)
+    return running
+
+
+def _automatic_unchanged(p):
+    """Don't keep launching automatic jobs for an unchanged case with a terminal outcome."""
+    from voyager import storage_compact
+    last = storage_compact.last_compaction(p) or {}
+    return (last.get("by") == "automatic" and last.get("retry") is False
+            and bool(last.get("identity")) and last.get("identity") == storage_compact.identity(p))
+
+
+def compact_idle_tick(stop_event=None, log=None, *, recovery_only=False):
+    """Automatically compact bloated or legacy investigations, largest saving first. An investigation is left alone
+    while a job works on it; work on other investigations does not hold it back. Stops between investigations when
+    a restart is requested or an update waits."""
+    if not _core.INV_ROOT.is_dir():
+        return []
+    from voyager import updater
+    _COMPACT_PASS.set()
+    try:
+        if updater.holding.is_set():        # an update already waits: it goes first, this pass comes after it
+            return []
+        return _compact_pass(stop_event, log, recovery_only=recovery_only)
+    finally:
+        _COMPACT_PASS.clear()
+
+
+def _compact_job(p, stop_event, log, *, recovery_only=False):
+    from voyager import storage_compact, updater
+    stop_event = stop_event if stop_event is not None else threading.Event()
+    with rebuild.admission(p):
+        if (p / rebuild.MARK).exists() or stop_event.is_set() or _jobs._busy_reason(p):
+            return {"busy": True}
+        if recovery_only and not storage_compact.interrupted_undo(p):
+            return {"busy": True}
+        jd = _spawn_compact(p, automatic=True, recovery_only=recovery_only)
+    while True:
+        st = _jobs.job_status(p, jd.name, tail=0)
+        if st["status"] not in ("queued", "running", "waiting"):
+            return st["outcome"] or {"failed": True, "reason": st.get("error") or f"job {st['status']}"}
+        if stop_event.is_set():
+            return {"busy": True, "detached": True}
+        if updater.holding.is_set() and not st.get("yield_reason"):
+            _request_compact_yield(jd, storage_compact.UPDATE_YIELD_REASON)
+        if stop_event.wait(5):
+            return {"busy": True, "detached": True}
+
+
+def _compact_pass(stop_event, log, *, recovery_only=False):
+    from voyager import storage_compact, updater
+    done = []
+    candidates = []
+    for p in sorted(_core.INV_ROOT.iterdir()):
+        if stop_event is not None and stop_event.is_set():
+            return done
+        if not (p.is_dir() and (p / "investigation.json").is_file()):
+            continue
+        try:
+            with rebuild.result_access(p, "checking storage compaction candidates"):
+                if not (p / "investigation.json").is_file():
+                    continue
+                if storage_compact.interrupted_undo(p):
+                    candidates.append((float("inf"), 0, p))
+                    continue
+                if recovery_only:
+                    continue
+                info = storage_compact.inspect_investigation(p, verify=False)
+        except Exception:
+            continue
+        if info.get("needs_compaction") and not _automatic_unchanged(p):
+            candidates.append((info.get("reclaimable_bytes_est") or 0, info.get("total_bytes") or 0, p))
+    candidates.sort(key=lambda x: (-x[0], -x[1], x[2].name))
+    if not candidates or not _COMPACT_LOCK.acquire(blocking=False):
+        return done
+    attempted = False                   # a compaction that ran (one a job of its case refused does not count)
+    try:
+        for _rec, _tot, p in candidates:
+            if (stop_event is not None and stop_event.is_set()) or (attempted and updater.holding.is_set()):
+                break                   # an update waiting yields the pass only after one real attempt
+            if _jobs._inv_busy(p):
+                continue
+            try:
+                res = (_compact_job(p, stop_event, log, recovery_only=True) if recovery_only
+                       else _compact_job(p, stop_event, log))
+                done.append(res)
+                attempted = attempted or not res.get("busy")
+                if res.get("failed") and not res.get("busy"):
+                    if log:
+                        log(f"Idle storage compaction of {p.name} did not complete: {res.get('reason')}")
+                if log and res.get("reclaimed_bytes"):
+                    log(f"Idle storage compaction of {p.name}: reclaimed {res['reclaimed_bytes'] / 2**20:,.1f} MB "
+                        f"({res['bytes_before'] / 2**20:,.1f} MB -> {res['bytes_after'] / 2**20:,.1f} MB)")
+            except Exception as e:
+                if log:
+                    log(f"Idle storage compaction of {p.name} skipped: {e}")
+    finally:
+        _COMPACT_LOCK.release()
+    return done

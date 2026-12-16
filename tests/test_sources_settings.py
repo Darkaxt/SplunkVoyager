@@ -85,8 +85,8 @@ class SettingsRoutesTest(unittest.TestCase):
         cls._paths = (_db.DB_PATH, _sess.COOKIE_DIR)
         from app import create_app
         from app.services import workbench as wb
-        cls.wb, cls._inv_root = wb, wb.INV_ROOT
-        wb.INV_ROOT = Path(cls.tmp.name) / "investigations"
+        cls.wb, cls._inv_root = wb, wb.core.INV_ROOT
+        wb.core.INV_ROOT = Path(cls.tmp.name) / "investigations"
         cls.app = create_app(data_dir=cls.tmp.name)
         cls.token = cls.app.config["VOYAGER_TOKEN"]
         cls.srv = ThreadingHTTPServer(("127.0.0.1", 0), FakeGitHub)
@@ -103,7 +103,7 @@ class SettingsRoutesTest(unittest.TestCase):
         cls.github.API = cls._api
         _db.DB_PATH, _sess.COOKIE_DIR = cls._paths
         cls.vs.SETTINGS_PATH = cls._orig
-        cls.wb.INV_ROOT = cls._inv_root
+        cls.wb.core.INV_ROOT = cls._inv_root
         cls.tmp.cleanup()
 
     def setUp(self):

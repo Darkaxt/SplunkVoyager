@@ -1,0 +1,429 @@
+"""Investigation lifecycle: list, create, open, edit, delete, impact of destructive actions, and the page's polling tags."""
+import glob
+import hashlib
+import shutil
+import json
+import os
+import time
+
+from voyager import voyager_settings
+from voyager import common, rebuild
+from .core import _case_writer, _keepalive, _keepalive_url, _now, _read, _requests_path, _write, slugify
+from . import core as _core, entities as _entities, findings as _findings, jobs as _jobs, summaries as _summaries
+
+
+def list_investigations():
+    out = []
+    for f in sorted(_core.INV_ROOT.glob("*/investigation.json")):
+        inv = _read(f, {})
+        try:
+            common.check_version(inv, "This investigation")
+        except ValueError as e:      # listed, so the owner sees it, but not read further
+            out.append({"slug": f.parent.name, "name": inv.get("name") or f.parent.name,
+                        "created": inv.get("created", ""), "error": str(e), "jobs_running": 0, "jobs_total": 0})
+            continue
+        jobs = [_jobs.job_status(f.parent, j.name, tail=0) for j in sorted((f.parent / "jobs").glob("*")) if j.is_dir()]
+        inv["jobs_running"] = sum(j["status"] in ("running", "waiting", "queued") for j in jobs)
+        inv["jobs_total"] = len(jobs)
+        out.append(inv)
+    return sorted(out, key=lambda x: x.get("created", ""), reverse=True)
+
+
+def create_investigation(name, earliest, latest, notes="", instance=""):
+    if not name.strip():
+        raise ValueError("name is required")
+    if not earliest:
+        raise ValueError("earliest time is required")
+    inst = voyager_settings.instance(instance or None)
+    if not inst.get("base"):
+        raise ValueError("Add a Splunk instance in Settings first")
+    _core.INV_ROOT.mkdir(parents=True, exist_ok=True)
+    slug = slugify(name)
+    d = _core.INV_ROOT / slug
+    (d / "jobs").mkdir(parents=True)
+    inv = {"slug": slug, "name": name.strip(), "earliest": earliest, "latest": latest or "now",
+           "notes": notes, "instance": inst["name"], "created": _now(), "version": common.FORMAT_VERSION}
+    _write(d / "investigation.json", inv)
+    return inv
+
+
+def get_investigation(slug):
+    d = _core.inv_dir(slug)
+    inv = _read(d / "investigation.json", {})
+    common.check_version(inv, "This investigation")
+    jobs = [_jobs.job_status(d, j.name) for j in (d / "jobs").glob("*") if j.is_dir()]
+    jobs.sort(key=lambda j: (j.get("created") or "", j["id"]), reverse=True)   # newest first
+    inv["jobs"] = jobs
+    inv["keepalive"] = _keepalive(d)
+    inv["keepalive_url"] = _keepalive_url(d)
+    try:
+        with rebuild.result_access(d, "loading the investigation overview"):
+            return _investigation_results(slug, d, inv, jobs)
+    except (rebuild.ResultsBusy, rebuild.ResultAccessError):
+        # Keep the ordinary job controls visible, but do not open stores being replaced.
+        inv.update(network=[], entities={"seeds": [], "suggested": [], "analyzers": []}, rebuilding=True)
+        return inv
+
+
+def _investigation_results(slug, d, inv, jobs):
+    from voyager import blocklist, splunk_export
+    bl = blocklist.from_settings()
+    net = []
+    for j in jobs:
+        if j["kind"] != "network":
+            continue
+        nd = d / "network" / j["id"]
+        busy = any(x["kind"] == "reanalysis" and (x.get("meta") or {}).get("target") == j["id"]
+                   and x["status"] in ("running", "waiting", "queued") for x in jobs)
+        mp = nd / "pull" / "manifest.json"
+        mdata = _read(mp, {}) if mp.is_file() else {}
+        net_range = ([int(mdata["earliest"]), int(mdata["latest"])]
+                     if isinstance(mdata, dict) and mdata.get("earliest") is not None and mdata.get("latest") is not None
+                     else None)
+        ext_pend = splunk_export.pending_backfill_state(nd / "pull") if mp.is_file() else None
+        m_wins = (mdata.get("windows") or []) if isinstance(mdata, dict) else []
+        all_done = bool(m_wins) and all(w.get("state") == "done" for w in m_wins)
+        net.append({"job": j["id"], "title": j["title"], "status": "reanalysing" if busy else j["status"],
+                    "can_reanalyse": (_requests_path(nd).is_file() or (nd / "stream.db").is_file()) and not busy
+                                     and j["status"] not in ("running", "waiting", "queued"),
+                    "can_search_again": bool((_read(d / "jobs" / j["id"] / "job.json", {}).get("meta") or {}).get("base"))
+                                        and j["status"] not in ("running", "waiting", "queued"),
+                    "can_extend": mp.is_file() and (nd / "stream.db").is_file() and (all_done or bool(ext_pend))
+                                  and not busy and j["status"] not in ("running", "waiting", "queued"),
+                    "extend_pending": ext_pend,
+                    "range": net_range,
+                    "map": (nd / "attack_map.html").is_file() and f"network/{j['id']}/attack_map.html",
+                    "map_url": ((nd / "attack.db").is_file() or (nd / "analysis.json").is_file()
+                                or (nd / "analysis.json.gz").is_file()) and f"/inv/{slug}/network/{j['id']}/map",
+                    "mode": _read(nd / "analysis.mode.json"),
+                    "findings": _findings.findings_page(nd, bl)})
+    inv["network"] = net
+    ed = d / "entities"
+    # O3: the page opens two files, the report and the workbook; other files stay on disk, unlinked
+    inv["report"] = (ed / "incident_report.html").is_file() and "entities/incident_report.html"     # K1
+    inv["workbook"] = (ed / "incident_events.xlsx").is_file() and "entities/incident_events.xlsx"
+    case = _read(ed / "case.json", {"seeds": []})
+    seeds = case.get("seeds", [])
+    # each summary is bound to what it is computed from (the fingerprints its own cache uses): seeds and the
+    # entity database for the counts; case, findings, blocklist and stores for the suggestions
+    stats_in = repr((json.dumps(seeds, sort_keys=True, default=str), _summaries._file_sig(ed / "mapper.db"),
+                     _summaries._file_sig(ed / "mapper.db-wal")))
+    stats, stats_loading = _summaries._summary("event counts", d, stats_in, lambda: _summaries._seed_stats(ed, seeds), {})
+    suggested, sug_loading = _summaries._summary("suggested entities", d, repr(_summaries._suggested_sig(d, bl)),
+                                      lambda: _summaries.suggested_entities(d, bl), [])
+    inv["summaries_loading"] = stats_loading or sug_loading
+    searching = _summaries._entity_search_running(d, jobs)
+    inv["entities"] = {"seeds": [_summaries._page_seed(s, ed, stats, searching=searching, case=case) for s in seeds],
+                       "recreate": _entities.recreate_info(ed, case),
+                       "extend": _entities.extend_info(ed, case),
+                       "suggested": [dict(x) for x in suggested],
+                       "analyzers": [{k: v for k, v in a.items() if k != "outputs"} for a in _entities._analyzer_list(ed)]}
+    return inv
+
+
+@_case_writer
+def delete_investigation(slug):
+    """Stop the investigation's jobs (and their Splunk searches), then remove its folder."""
+    from voyager import storage_compact
+    d = _core.inv_dir(slug)
+    if storage_compact.is_compaction_locked(d) or any(
+            _jobs.job_status(d, j.name, tail=0)["status"] in ("running", "waiting", "queued")
+            for j in (d / "jobs").glob("compact-*")):
+        raise RuntimeError("Wait for storage compaction to finish or stop at a safe point before deleting.")
+    for j in (d / "jobs").glob("*"):
+        if j.is_dir() and _jobs.job_status(d, j.name, tail=0)["status"] in ("running", "waiting", "queued"):
+            _jobs.stop_job(slug, j.name)
+    for _ in range(20):          # Windows: a process that just stopped may still hold a file for a moment
+        shutil.rmtree(d, ignore_errors=True)
+        if not d.exists():
+            return
+        time.sleep(0.5)
+    raise RuntimeError(f"could not remove everything in {d}; close any file open from it and try again")
+
+
+def _du(path):
+    size = files = 0
+    for root, _, names in os.walk(path):
+        for n in names:
+            try:
+                size += os.path.getsize(os.path.join(root, n))
+                files += 1
+            except OSError:
+                pass
+    return size, files
+
+
+def _human(b):
+    for unit in ("B", "KB", "MB", "GB"):
+        if b < 1024 or unit == "GB":
+            return f"{b:,.0f} {unit}" if unit == "B" else f"{b:,.1f} {unit}"
+        b /= 1024
+
+
+def _searches(d, jid):
+    """Splunk searches a job has in progress (from its export manifests)."""
+    job = _read(d / "jobs" / jid / "job.json", {})
+    n = 0
+    for st in job.get("steps") or []:
+        for g in st.get("progress", []):
+            for m in glob.glob(g):
+                n += sum(1 for w in (_read(m, {}) or {}).get("windows", []) if w.get("state") in ("running", "downloading"))
+    return n
+
+
+def investigation_shell(slug):
+    """What the investigation page needs before its first poll, from investigation.json and case.json only: the
+    poll (/api/inv/<slug>) fills in jobs, runs, searches and summaries."""
+    d = _core.inv_dir(slug)
+    inv = _read(d / "investigation.json", {})
+    if not inv and not (d / "investigation.json").is_file():
+        raise FileNotFoundError(slug)
+    common.check_version(inv, "This investigation")
+    inv.setdefault("slug", slug)
+    ed = d / "entities"
+    inv["report"] = (ed / "incident_report.html").is_file() and "entities/incident_report.html"
+    inv["workbook"] = (ed / "incident_events.xlsx").is_file() and "entities/incident_events.xlsx"
+    case = _read(ed / "case.json", {"seeds": []}) or {}
+    inv["entities"] = {"seeds": [s for s in case.get("seeds") or () if isinstance(s, dict) and s.get("value")],
+                       "analyzers": [{k: v for k, v in a.items() if k != "outputs"} for a in _entities._analyzer_list(ed)]}
+    return inv
+
+
+def impact(slug, action, jid=None, values=None, earliest=None, latest=None):
+    """What a destructive action would remove or replace, for the confirmation the server asks for first.
+    None when nothing would be lost. 'type' = text the user must type; the token to send back is that text."""
+    d = _core.inv_dir(slug)
+    inv = _read(d / "investigation.json", {})
+    if action == "delete_investigation":
+        jobs = [_jobs.job_status(d, j.name, tail=0) for j in (d / "jobs").glob("*") if j.is_dir()]
+        running = [j for j in jobs if j["status"] in ("running", "waiting", "queued")]
+        size, files = _du(d)
+        seeds = len(_read(d / "entities" / "case.json", {"seeds": []}).get("seeds", []))
+        nets = sum(1 for j in jobs if j["kind"] == "network")
+        name = inv.get("name") or slug
+        lines = [f"{nets} network run(s), {seeds} mapped value(s), {len(jobs)} job(s) in total.",
+                 f"{_human(size)} in {files:,} files are removed: exports, reports, attack maps, graphs and logs."]
+        if running:
+            lines.append(f"{len(running)} running job(s) are stopped and their Splunk searches cancelled: "
+                         + ", ".join(j["title"][:60] for j in running[:5]))
+        lines.append("This cannot be undone.")
+        return {"title": f"Delete the investigation “{name}”?", "lines": lines, "type": name,
+                "token": name, "label": "Delete investigation"}
+    if action in ("delete_job", "stop", "reanalyze"):
+        st = _jobs.job_status(d, jid, tail=0)
+        title = st.get("title") or jid
+        if action == "stop":
+            n = _searches(d, jid)
+            return {"title": f"Stop “{title}”?", "token": f"stop:{jid}", "label": "Stop job", "lines": [
+                (f"{n} Splunk search(es) in progress are cancelled." if n else "Its current step is interrupted."),
+                "Finished windows and results are kept: Resume continues from where it stopped."]}
+        if action == "reanalyze":
+            nd = d / "network" / jid
+            out = [f for f in ("analysis.json", "analysis.json.gz", "analysis.view.json", "attack.db", "report.html", "findings", "findings.json",
+                               "attack_map.html") if (nd / f).exists()]
+            return {"title": f"Re-analyse “{title}”?", "token": f"reanalyze:{jid}", "label": "Re-analyse",
+                    "lines": [f"Replaced with the new results: {', '.join(out) or 'nothing yet'}.",
+                              ("What the run kept of each window is analysed again" if (nd / "stream.db").is_file()
+                               else "The export is kept") + " and Splunk isn't queried. "
+                              "The current report can't be restored."]}
+        if st["kind"] == "network":
+            nd = d / "network" / jid
+            size, files = _du(nd)
+            ex, _ = _du(nd / "export")
+            ex += sum(f.stat().st_size for f in nd.glob("stream.db*") if f.is_file())
+            re_n = sum(1 for j in (d / "jobs").glob("reanalysis-*")
+                       if (_read(j / "job.json", {}).get("meta") or {}).get("target") == jid)
+            return {"title": f"Delete the network run “{title}”?", "type": "delete", "token": "delete",
+                    "label": "Delete run", "lines": [
+                        f"{_human(size)} in {files:,} files are removed, including what was kept from Splunk ({_human(ex)}), "
+                        f"the report, findings and attack map" + (f", and its {re_n} re-analysis job(s)" if re_n else "") + ".",
+                        "Getting them back means exporting from Splunk again. This cannot be undone."]}
+        return {"title": f"Remove the job “{title}”?", "token": f"delete:{jid}", "label": "Remove job",
+                "lines": ["Its log is removed. Mapped values, their search results and the graph stay."]}
+    if action == "delete_entities":
+        ed = d / "entities"
+        case, gone, stay, dirs, kept, _ = _entities._entities_plan(d, None if values is None else set(values))
+        if not gone and values is not None:
+            return None
+        if values is None:
+            size, files = _du(ed)
+            what = f"All {len(gone)} mapped value(s)"
+        else:
+            size = sum(_du(p)[0] for p in dirs)
+            files = sum(_du(p)[1] for p in dirs)
+            what = f"{len(gone)} mapped value(s)"
+        lines = [f"{what}: {_human(size)} in {files:,} files of Splunk results are removed"
+                 + (", with the graph and the auth report." if values is None else
+                    ". The graph and the auth report are removed and the graph is rebuilt from the values that stay."
+                    if stay else ", with the graph and the auth report.")]
+        if kept:
+            lines.append(f"{len(kept)} search folder(s) are shared with values that stay: they are kept, and the "
+                         "removed values' events in them are no longer used. An event found there by a removed value "
+                         "and by one that stays keeps its authentication events, but what the event names was counted "
+                         "under the value listed first in the search: if that is a removed value, those counts are "
+                         "shown again only after the values that stay are searched again.")
+        if values is not None and stay:
+            lines.append("An event found by a removed value and by a value searched separately that stays was counted "
+                         "under the value searched first: if that is a removed value, the graph shows the event no "
+                         "longer until the value that stays is searched again (its authentication events stay).")
+        lines.append("Getting them back means searching Splunk again. This cannot be undone.")
+        if values is not None:
+            lines.append("The values: " + ", ".join(s["value"] for s in gone))
+        has_auto = any(s.get("kind") == "credential" or s.get("expanded") for s in gone)
+        return {"title": f"Remove {len(gone)} mapped value(s) and their results?", "type": "delete", "token": "delete",
+                "label": "Clear & Blacklist" if has_auto else "Clear", "lines": lines,
+                "choice": {
+                    "key": "blacklist",
+                    "default": bool(has_auto),
+                    "options": [
+                        {"value": False, "label": "Clear only",
+                         "detail": "Remove the mapped results now; the value can still be collected again later.",
+                         "button": "Clear"},
+                        {"value": True, "label": "Clear and blacklist",
+                         "detail": "Remove the mapped results and never auto-collect it again in this investigation.",
+                         "button": "Clear & Blacklist"},
+                    ],
+                }}
+    if action == "reset_range":
+        earliest, latest = earliest or inv.get("earliest"), latest or inv.get("latest") or "now"
+        ed = d / "entities"
+        case_seeds = _read(ed / "case.json", {"seeds": []}).get("seeds", [])
+        seeds = {s["value"]: s for s in case_seeds if s.get("value")}
+        targets = [v for v in (values or []) if v] or list(seeds)
+        hit = [seeds[v] for v in targets if v in seeds and (seeds[v].get("earliest"), seeds[v].get("latest")) != (earliest, latest)]
+        if not hit:
+            return None
+        lines = []
+        for s_ in hit:
+            if s_.get("group"):
+                lines.append(f"{s_['value']}: {s_.get('earliest')} → {s_.get('latest')} becomes {earliest} → {latest}; "
+                             "it is searched again (its earlier results are shared with the values searched with it "
+                             "and stay on disk, no longer counted for it).")
+                continue
+            size, _ = _du(ed / "seeds" / s_.get("slug", "-"))
+            lines.append(f"{s_['value']}: {s_.get('earliest')} → {s_.get('latest')} becomes {earliest} → {latest}; "
+                         f"its earlier results ({_human(size)}) are removed and searched again.")
+        return {"title": f"Replace the earlier search of {len(hit)} mapped value(s)?", "token": "reset:" + ",".join(sorted(s_["value"] for s_ in hit)),
+                "label": "Replace and search again", "lines": lines}
+    raise ValueError(f"unknown action {action}")
+
+
+def update_investigation(slug, **kv):
+    from voyager import jobrun
+    p = _core.inv_dir(slug) / "investigation.json"
+    with jobrun.locked(p):          # two requests editing at once must not drop each other's change
+        inv = _read(p, {})
+        inv.update({k: v for k, v in kv.items() if k in ("name", "earliest", "latest", "notes", "instance")})
+        _write(p, inv)
+    return inv
+
+
+_BOOT = f"{os.getpid()}-{time.time_ns()}"     # a restarted (or updated) server never answers 304 to an old tag
+
+
+def _stat_into(h, p):
+    try:
+        st = os.stat(p)
+    except OSError:
+        h.update(f"{p}|-\n".encode())
+        return
+    h.update(f"{p}|{st.st_mtime_ns}|{st.st_size}\n".encode())
+
+
+def _entries_into(h, folder):
+    """The stat of each top-level entry of folder (not recursive: what the page shows is named at the top)."""
+    try:
+        with os.scandir(folder) as it:
+            names = sorted(e.name for e in it)
+    except OSError:
+        h.update(f"{folder}|-\n".encode())
+        return
+    for n in names:
+        _stat_into(h, os.path.join(folder, n))
+
+
+def investigation_etag(slug):
+    """A tag over everything get_investigation(slug) is built from, cheap to compute (stats, no reads but the job
+    files): the page polls every few seconds and gets 304 while it is unchanged (C5). None while a findings
+    overview of the investigation is still loading in the worker: that answer changes without any file changing."""
+    d = _core.inv_dir(slug)
+    root = str(d) + os.sep
+    if any(k.startswith(root) for k in list(_findings._findings_jobs)) or _summaries._summaries_loading(d):
+        return None
+    h = hashlib.sha1(_BOOT.encode())
+    h.update(f"keepalive|{_keepalive(d)}\n".encode())
+    _stat_into(h, d / "investigation.json")
+    _stat_into(h, d / rebuild.MARK)
+    _stat_into(h, d / rebuild.REQUEST)
+    _stat_into(h, voyager_settings.SETTINGS_PATH)
+    try:
+        jids = sorted(j.name for j in (d / "jobs").iterdir() if j.is_dir())
+    except OSError:
+        jids = []
+    for jid in jids:
+        jd = d / "jobs" / jid
+        _stat_into(h, jd / "job.json")
+        _stat_into(h, jd / "log.txt")
+        _stat_into(h, jd / "stage.json")
+        job = _read(jd / "job.json", {}) or {}
+        if job.get("kind") == "compact":
+            for name in ("yield.json", "outcome.json", "recovered.json"):
+                _stat_into(h, jd / name)
+        status = job.get("status")
+        if status in ("running", "waiting", "queued"):
+            pid = (job.get("runner_worker") or job.get("runner")) if status == "queued" else job.get("pid")
+            h.update(f"alive|{jid}|{bool(_jobs._alive(pid, jid))}\n".encode())
+        if status in ("running", "interrupted", "stopped", "waiting") and job.get("steps"):
+            st = job["steps"][min(job.get("step", 0), len(job["steps"]) - 1)]
+            for g in st.get("progress", []):
+                for m in sorted(glob.glob(g)):
+                    _stat_into(h, m)
+    nroot = d / "network"
+    try:
+        runs = sorted(n.name for n in nroot.iterdir() if n.is_dir())
+    except OSError:
+        runs = []
+    for run in runs:
+        _entries_into(h, nroot / run)
+        _entries_into(h, nroot / run / "findings")
+    _entries_into(h, d / "entities")
+    ap = (voyager_settings.load().get("analyzer_path") or "").strip()
+    if ap:
+        _entries_into(h, ap)
+    return h.hexdigest()
+
+
+_ws_rev = {}
+
+
+def bump_workspace_rev(slug):
+    """Bump per-investigation workspace revision so workspace_etag invalidates even on coarse timestamps."""
+    with _summaries._DB_CACHE_LOCK:
+        _ws_rev[slug] = _ws_rev.get(slug, 0) + 1
+
+
+def _stat_wal_into(h, p):
+    """Hash a SQLite -wal file only when non-empty (0-byte -wal has zero frames, same as absent)."""
+    try:
+        st = os.stat(p)
+        if st.st_size > 0:
+            h.update(f"{p}|{st.st_mtime_ns}|{st.st_size}\n".encode())
+            return
+    except OSError:
+        pass
+    h.update(f"{p}|-\n".encode())
+
+
+def workspace_etag(slug):
+    """Cheap stat-only ETag for /api/inv/<slug>/workspace so polling an unchanged snapshot returns 304
+    without opening mapper.db or re-serializing multi-MB workspace JSON."""
+    d = _core.inv_dir(slug)
+    ed = d / "entities"
+    h = hashlib.sha1(_BOOT.encode())
+    _stat_into(h, ed / "mapper.db")
+    _stat_wal_into(h, ed / "mapper.db-wal")
+    _stat_into(h, d / "investigation.json")
+    with _summaries._DB_CACHE_LOCK:
+        rev = _ws_rev.get(slug, 0)
+    h.update(f"running|{_jobs.jobs_running(slug)}|ka|{_keepalive(d)}|rev|{rev}\n".encode())
+    return h.hexdigest()

@@ -140,7 +140,7 @@ class InvestigationFilesTest(unittest.TestCase):
             (ed / "case.json").write_text(json.dumps({"seeds": [{"value": "x"}]}))
             for f in files:
                 (ed / f).write_bytes(b"PK")
-        cls.patch = mock.patch.object(wb, "INV_ROOT", cls.root)
+        cls.patch = mock.patch.object(wb.core, "INV_ROOT", cls.root)
         cls.patch.start()
 
     @classmethod

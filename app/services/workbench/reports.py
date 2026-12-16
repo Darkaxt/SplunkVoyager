@@ -1,0 +1,242 @@
+"""Incident report freshness: automatic refresh with bounded retries, manual retry, status."""
+import threading
+import time
+from pathlib import Path
+
+from voyager import rebuild
+from app.config import logger
+from .core import _case_writer, _cred_step, _read
+from . import core as _core, entities as _entities, jobs as _jobs, summaries as _summaries
+
+
+_REFRESH_LOCKS_GUARD = threading.Lock()
+_REFRESH_LOCKS = {}         # slug -> threading.Lock (per-investigation, never blocks other slugs)
+_REFRESH_INFLIGHT = set()   # slugs currently being checked/refreshed asynchronously
+
+
+def _slug_refresh_lock(slug):
+    with _REFRESH_LOCKS_GUARD:
+        lk = _REFRESH_LOCKS.get(slug)
+        if lk is None:
+            lk = threading.Lock()
+            _REFRESH_LOCKS[slug] = lk
+        return lk
+
+
+COMPACT_FIRST = threading.Event()       # cleared by run.py at a start; set once automatic compaction had its turn
+COMPACT_FIRST.set()
+
+
+def refresh_report_async(slug, include_creds=True):
+    """Non-blocking wrapper around refresh_report(slug) for HTTP page/poll handlers.
+
+    Runs at most one background check per slug at a time so opening or polling an investigation
+    never stalls for tens of seconds waiting on disk/SQLite cleanup or another investigation's lock.
+    Does nothing until automatic compaction has had its first turn after a start (the report refresher
+    catches up then).
+    """
+    if not COMPACT_FIRST.is_set():
+        return False
+    with _REFRESH_LOCKS_GUARD:
+        if slug in _REFRESH_INFLIGHT:
+            return False
+        _REFRESH_INFLIGHT.add(slug)
+
+    def _go():
+        try:
+            refresh_report(slug, include_creds=include_creds)
+        except (OSError, ValueError, RuntimeError) as e:
+            logger.warning("background report refresh of %s skipped: %s", slug, e)
+        except Exception as e:
+            logger.error("background report refresh of %s failed: %s", slug, e)
+        finally:
+            with _REFRESH_LOCKS_GUARD:
+                _REFRESH_INFLIGHT.discard(slug)
+
+    threading.Thread(target=_go, daemon=True, name=f"refresh-{slug[:24]}").start()
+    return True
+
+
+REPORT_AUTO_RETRIES = 2
+
+
+def _report_is_valid_current(d, target_version):
+    """True only when incident_report.html exists, is stamped >= target_version, and is a complete HTML document."""
+    from voyager.analyzers.incident import workspace
+
+    try:
+        version, complete, _ = workspace.report_file_stamp(Path(d) / "entities")
+        return complete and version is not None and version >= target_version
+    except OSError:
+        return False
+
+
+def report_status(slug):
+    """Report freshness and bounded-retry recovery status for one investigation."""
+    from voyager.analyzers import incident
+    d = _core.inv_dir(slug)
+    has_input = _entities._has_report_input(d)
+    current = _report_is_valid_current(d, incident.REPORT_VERSION) if has_input else False
+    active = False
+    auto_failed = 0
+    last_error = ""
+    jobs = d / "jobs"
+    if jobs.is_dir():
+        for jd in sorted(p for p in jobs.iterdir() if p.is_dir()):
+            job = _read(jd / "job.json", {}) or {}
+            meta = job.get("meta") or {}
+            if meta.get("report") != incident.REPORT_VERSION:
+                continue
+            st_info = _jobs.job_status(d, jd.name, tail=0)
+            st = st_info.get("status")
+            if st in ("queued", "running", "waiting"):
+                active = True
+            elif st in ("failed", "stopped", "cancelled") or (st == "done" and not current):
+                if not meta.get("manual_retry"):
+                    auto_failed += 1
+                if st_info.get("error"):
+                    last_error = str(st_info["error"])
+    return {
+        "has_input": has_input,
+        "current": current,
+        "active": active,
+        "auto_failed": auto_failed,
+        "max_auto_retries": REPORT_AUTO_RETRIES,
+        "needs_manual_retry": bool(has_input and not current and not active and auto_failed >= REPORT_AUTO_RETRIES),
+        "last_error": last_error,
+    }
+
+
+@_case_writer
+def retry_report(slug):
+    """Explicit manual recovery action when automatic report regeneration exhausted bounded retries."""
+    from voyager.analyzers import incident
+    with _slug_refresh_lock(slug):
+        d = _core.inv_dir(slug)
+        if not _entities._has_report_input(d):
+            raise ValueError("This investigation has no mapped data to build a report from.")
+        if _jobs._entities_busy(d):
+            raise RuntimeError("Wait until active entity jobs finish before retrying the report.")
+        return _entities._report_job(d, meta={"report": incident.REPORT_VERSION, "manual_retry": True}, include_creds=False)
+
+
+def refresh_report(slug, include_creds=True):
+    """L6: regenerate an investigation's report when missing or written by an older report format, from the results
+    already on disk (no remap). Serialized per slug so concurrent page loads and startup background
+    refreshers never spawn duplicate Incident report jobs and different investigations never block each other.
+    Distinguishes active, failed/stopped, and successful jobs so failed upgrades recover with bounded retries
+    (up to REPORT_AUTO_RETRIES) and never spin in an infinite loop. Returns the job id, or None."""
+    from voyager import cred_seeds
+    from voyager.analyzers import incident
+    from voyager import storage_compact
+    d = _core.inv_dir(slug)
+    with rebuild.admission(d), _slug_refresh_lock(slug):
+        if (d / rebuild.MARK).exists():
+            return None
+        if not _entities._has_report_input(d) or storage_compact.is_compaction_locked(d):
+            return None         # compaction first: the report is regenerated once it finishes
+        current = _report_is_valid_current(d, incident.REPORT_VERSION)
+        # Release 18.9: if an update just ruled one or more auto-added credential seeds unconditionally invalid
+        # (e.g. auth-scheme tokens, bare hashes, plain words), stop any active entity search wasting Splunk time on
+        # them, cancel its Splunk SIDs, prune/blacklist the invalid seeds, and immediately resume the valid ones.
+        invalid_now = cred_seeds.auto_added(d / "entities", prune_stale=False)
+        if invalid_now:
+            busy = _jobs._entities_busy(d)
+            for jd in busy:
+                logger.info(f"Stopping entity job {jd.name} to remove {len(invalid_now)} invalid auto-added seed(s)")
+                _jobs.stop_job(slug, jd.name)
+            return _entities.delete_entities(slug, [v for _, v in invalid_now], include_creds=include_creds, blacklist=True)
+        # Release 14.2 / 16.0.1 / 17.1: unmap stale auto-added seeds dropped by a current report once idle
+        gone = cred_seeds.auto_added(d / "entities", prune_stale=current)
+        if gone and not _jobs._entities_busy(d):
+            return _entities.delete_entities(slug, [v for _, v in gone], include_creds=include_creds)
+        # Release 18.48: detected clear passwords and high-signal attacker IPs wait in the Suggested Entities
+        # confirmation queue instead of triggering automatic Splunk searches.
+        # Auto-resume any already-mapped incomplete seeds in ONE combined Splunk search once per set.
+        inc = _summaries._incomplete_seeds(d / "entities") if (include_creds and _cred_step(d) is not None) else []
+        inc_tags = sorted(cred_seeds.tag(v) for v in inc)
+        if _jobs._entities_busy(d):
+            return None
+        jobs = d / "jobs"
+        inc_tried = False
+        for jd in (sorted(p for p in jobs.iterdir() if p.is_dir()) if jobs.is_dir() else ()):
+            job = _read(jd / "job.json", {}) or {}
+            meta = job.get("meta") or {}
+            if inc_tags and meta.get("resume_incomplete") == inc_tags:
+                inc_tried = True
+            if job.get("lock") == "entities" and job.get("status") in ("queued", "running", "waiting") and \
+                    _jobs.job_status(d, jd.name, tail=0)["status"] in ("queued", "running", "waiting"):
+                return None
+        if inc_tags and not inc_tried:
+            return _entities.start_entities(slug, [], include_incomplete=True,
+                                  title=f"Search {len(inc)} incomplete value(s)",
+                                  extra_meta={"resume_incomplete": inc_tags,
+                                              "report": incident.REPORT_VERSION})
+        if current:
+            return None
+        auto_attempts = 0
+        for jd in (sorted(p for p in jobs.iterdir() if p.is_dir()) if jobs.is_dir() else ()):
+            job = _read(jd / "job.json", {}) or {}
+            meta = job.get("meta") or {}
+            if meta.get("report") != incident.REPORT_VERSION:
+                continue
+            st = _jobs.job_status(d, jd.name, tail=0)["status"]
+            if st in ("queued", "running", "waiting"):
+                return None
+            if not meta.get("manual_retry"):
+                auto_attempts += 1
+        if auto_attempts >= REPORT_AUTO_RETRIES:
+            return None
+        return _entities._report_job(d, meta={"report": incident.REPORT_VERSION}, include_creds=False)
+
+
+def _wait_for_job(d, jid, stop_event):
+    """Until job jid of investigation d is no longer queued or running (or stop_event is set)."""
+    while not (stop_event is not None and stop_event.is_set()):
+        try:
+            st = _jobs.job_status(d, jid, tail=0)["status"]
+        except Exception:
+            break
+        if st not in ("queued", "running", "waiting"):
+            break
+        time.sleep(2)
+
+
+def refresh_stale_reports(wait=True, stop_event=None, log=None):
+    """Regenerate every investigation whose report is older than REPORT_VERSION in the background (local disk only,
+    no Splunk queries), one at a time so CPU stays light. Called shortly after startup/auto-update so investigations
+    open instantaneously when the analyst connects later."""
+    if not _core.INV_ROOT.is_dir():
+        return []
+    started = []
+    for p in sorted(_core.INV_ROOT.iterdir()):
+        if stop_event is not None and stop_event.is_set():
+            break
+        if not (p.is_dir() and (p / "investigation.json").is_file()):
+            continue
+        slug = p.name
+        try:
+            jid = refresh_report(slug, include_creds=False)
+        except Exception as e:
+            if log:
+                log(f"Background report refresh of {slug} skipped: {e}")
+            continue
+        if not jid:
+            continue
+        started.append((slug, jid))
+        if log:
+            log(f"Background report refresh started for {slug}: {jid}")
+        if wait:
+            _wait_for_job(p, jid, stop_event)
+            # If the newly written current report dropped stale auto-added credential seeds, prune and rewrite immediately
+            if not (stop_event is not None and stop_event.is_set()):
+                try:
+                    jid2 = refresh_report(slug, include_creds=False)
+                except Exception:
+                    jid2 = None
+                if jid2:
+                    started.append((slug, jid2))
+                    if log:
+                        log(f"Background stale-seed prune + rewrite started for {slug}: {jid2}")
+                    _wait_for_job(p, jid2, stop_event)
+    return started

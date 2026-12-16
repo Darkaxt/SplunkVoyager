@@ -608,10 +608,10 @@ class StorageCompactTest(unittest.TestCase):
 
     def test_idle_compaction_respects_active_jobs(self):
         from app.services import workbench as wb
-        saved_root = wb.INV_ROOT
-        self.addCleanup(lambda: setattr(wb, "INV_ROOT", saved_root))
-        wb.INV_ROOT = self.root / "investigations"
-        inv = wb.INV_ROOT / "case-idle"
+        saved_root = wb.core.INV_ROOT
+        self.addCleanup(lambda: setattr(wb.core, "INV_ROOT", saved_root))
+        wb.core.INV_ROOT = self.root / "investigations"
+        inv = wb.core.INV_ROOT / "case-idle"
         nd = inv / "network" / "net-01"
         nd.mkdir(parents=True)
         (inv / "investigation.json").write_text(json.dumps({"slug": "case-idle", "name": "Idle Test"}), encoding="utf-8")
@@ -868,10 +868,10 @@ class StorageCompactTest(unittest.TestCase):
         from app.services import workbench as wb
         from voyager.analyzers import incident
 
-        saved_root = wb.INV_ROOT
-        self.addCleanup(lambda: setattr(wb, "INV_ROOT", saved_root))
-        wb.INV_ROOT = self.root / "investigations"
-        inv = wb.INV_ROOT / "case-rec"
+        saved_root = wb.core.INV_ROOT
+        self.addCleanup(lambda: setattr(wb.core, "INV_ROOT", saved_root))
+        wb.core.INV_ROOT = self.root / "investigations"
+        inv = wb.core.INV_ROOT / "case-rec"
         ed = inv / "entities"
         run_old = "seeds/01_alice/raw/app__log"
         (ed / run_old).mkdir(parents=True)
@@ -901,7 +901,7 @@ class StorageCompactTest(unittest.TestCase):
         }), encoding="utf-8")
 
         spawned = []
-        with mock.patch.object(wb, "_spawn", side_effect=lambda jd: spawned.append(Path(jd).name)):
+        with mock.patch.object(wb.jobs, "_spawn", side_effect=lambda jd: spawned.append(Path(jd).name)):
             jid2 = wb.refresh_report("case-rec", include_creds=False)
         self.assertIsNotNone(jid2, "single failed report job must not block bounded retry!")
         self.assertEqual(len(spawned), 1)
@@ -911,7 +911,7 @@ class StorageCompactTest(unittest.TestCase):
             "id": jid2, "kind": "report", "status": "failed", "error": "still failing",
             "meta": {"report": incident.REPORT_VERSION},
         }), encoding="utf-8")
-        with mock.patch.object(wb, "_spawn", side_effect=lambda jd: spawned.append(Path(jd).name)):
+        with mock.patch.object(wb.jobs, "_spawn", side_effect=lambda jd: spawned.append(Path(jd).name)):
             jid3 = wb.refresh_report("case-rec", include_creds=False)
         self.assertIsNone(jid3, "must stop auto-retrying after REPORT_AUTO_RETRIES!")
 
@@ -920,7 +920,7 @@ class StorageCompactTest(unittest.TestCase):
         self.assertEqual(rs["auto_failed"], 2)
 
         # Explicit manual retry recovers cleanly!
-        with mock.patch.object(wb, "_spawn", side_effect=lambda jd: spawned.append(Path(jd).name)):
+        with mock.patch.object(wb.jobs, "_spawn", side_effect=lambda jd: spawned.append(Path(jd).name)):
             jid_manual = wb.retry_report("case-rec")
         self.assertIsNotNone(jid_manual)
         self.assertEqual(len(spawned), 2)
@@ -1530,8 +1530,8 @@ class StorageCompactTest(unittest.TestCase):
             flask_app = create_app(data_dir=str(self.root / "flask-data"))
             client = flask_app.test_client()
             client.environ_base["HTTP_X_VOYAGER_TOKEN"] = flask_app.config["VOYAGER_TOKEN"]
-            with mock.patch.object(wb, "inv_dir", return_value=inv), \
-                    mock.patch.object(wb, "_inv_busy", return_value=False), \
+            with mock.patch.object(wb.core, "inv_dir", return_value=inv), \
+                    mock.patch.object(wb.jobs, "_inv_busy", return_value=False), \
                     mock.patch.object(vs, "load", return_value={"auto_compact": True}):
                 info = wb.storage_info("case-rec-hold")
                 self.assertTrue(info.get("recovery_pending"))

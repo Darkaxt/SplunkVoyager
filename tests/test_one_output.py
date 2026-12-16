@@ -65,11 +65,11 @@ class PageOutputsTest(unittest.TestCase):
         cls.wb = wb
         cls.tmp = tempfile.TemporaryDirectory()
         cls._paths = (_db.DB_PATH, _sess.COOKIE_DIR)
-        cls._root = wb.INV_ROOT
-        wb.INV_ROOT = Path(cls.tmp.name) / "investigations"
+        cls._root = wb.core.INV_ROOT
+        wb.core.INV_ROOT = Path(cls.tmp.name) / "investigations"
         cls.app = create_app(data_dir=cls.tmp.name)
         cls.token = cls.app.config["VOYAGER_TOKEN"]
-        d = cls.d = wb.INV_ROOT / "case"
+        d = cls.d = wb.core.INV_ROOT / "case"
         (d / "jobs").mkdir(parents=True)
         (d / "entities").mkdir()
         (d / "entities" / "case.json").write_text(json.dumps({"seeds": [{"value": "203.0.113.9"}]}))
@@ -85,13 +85,13 @@ class PageOutputsTest(unittest.TestCase):
         from app.models import database as _db
         from app.services import session as _sess
         _db.DB_PATH, _sess.COOKIE_DIR = cls._paths
-        cls.wb.INV_ROOT = cls._root
+        cls.wb.core.INV_ROOT = cls._root
         cls.tmp.cleanup()
 
     def page(self):
         c = self.app.test_client()
         c.environ_base["HTTP_X_VOYAGER_TOKEN"] = self.token
-        with mock.patch.object(self.wb, "_spawn", lambda jd: None), \
+        with mock.patch.object(self.wb.jobs, "_spawn", lambda jd: None), \
                 mock.patch.object(self.wb, "refresh_report_async",
                                   lambda slug, **kw: self.wb.refresh_report(slug, **kw)):  # no leaked thread (L6)
             return c.get("/investigations/case").get_data(as_text=True)

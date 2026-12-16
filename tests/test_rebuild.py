@@ -36,7 +36,7 @@ def make_run(inv, *, transport=True, layout="export", legacy=False):
 
 
 def start(inv):
-    with mock.patch.object(wb, "_spawn"):
+    with mock.patch.object(wb.jobs, "_spawn"):
         jid = wb.start_rebuild(inv.name)
     jd = inv / "jobs" / jid
     try:
@@ -48,7 +48,7 @@ def start(inv):
 
 
 def test_missing_definition_leaves_every_result(tmp_path, monkeypatch):
-    monkeypatch.setattr(wb, "inv_dir", lambda _: tmp_path)
+    monkeypatch.setattr(wb.core, "inv_dir", lambda _: tmp_path)
     good = make_run(tmp_path)
     unknown = good.parent / "missing-example"
     unknown.mkdir()
@@ -59,7 +59,7 @@ def test_missing_definition_leaves_every_result(tmp_path, monkeypatch):
 
 
 def test_missing_transport_names_search_and_refuses(tmp_path, monkeypatch):
-    monkeypatch.setattr(wb, "inv_dir", lambda _: tmp_path)
+    monkeypatch.setattr(wb.core, "inv_dir", lambda _: tmp_path)
     nd = make_run(tmp_path, transport=False)
     with pytest.raises(RuntimeError, match="Example network.*transport"):
         start(tmp_path)
@@ -69,7 +69,7 @@ def test_missing_transport_names_search_and_refuses(tmp_path, monkeypatch):
 def test_discard_resumes_with_baselines_and_leaves_unknown(tmp_path, monkeypatch):
     from voyager import rebuild
 
-    monkeypatch.setattr(wb, "inv_dir", lambda _: tmp_path)
+    monkeypatch.setattr(wb.core, "inv_dir", lambda _: tmp_path)
     nd = make_run(tmp_path)
     extra = nd / "notes.txt"
     extra.write_text("keep", encoding="utf-8")
@@ -120,7 +120,7 @@ def test_discard_resumes_with_baselines_and_leaves_unknown(tmp_path, monkeypatch
 def test_export_only_replays_original_options_and_resumes_after_export(tmp_path, monkeypatch):
     from voyager import rebuild
 
-    monkeypatch.setattr(wb, "inv_dir", lambda _: tmp_path)
+    monkeypatch.setattr(wb.core, "inv_dir", lambda _: tmp_path)
     nd = make_run(tmp_path, legacy=True)
     part = nd / "export" / "part-0000.jsonl"
     part.write_text("old", encoding="utf-8")
@@ -158,7 +158,7 @@ def test_entity_slices_use_their_own_saved_transport_under_the_same_fence(tmp_pa
     from tests.test_recreate_extended import IP, _events, _extended, _state
     from voyager import pivot_graph as pg, rebuild
 
-    monkeypatch.setattr(wb, "inv_dir", lambda _: tmp_path)
+    monkeypatch.setattr(wb.core, "inv_dir", lambda _: tmp_path)
     ed = tmp_path / "entities"
     fake = _FakeSplunk(_events())
     before = _extended(ed, fake)
@@ -191,7 +191,7 @@ def test_entity_slices_use_their_own_saved_transport_under_the_same_fence(tmp_pa
 def test_pending_compaction_undo_preserves_all_results(tmp_path, monkeypatch):
     from voyager import storage_compact
 
-    monkeypatch.setattr(wb, "inv_dir", lambda _: tmp_path)
+    monkeypatch.setattr(wb.core, "inv_dir", lambda _: tmp_path)
     nd = make_run(tmp_path)
     undo = tmp_path / "entities" / storage_compact.UNDO_NAME
     undo.parent.mkdir()
@@ -209,7 +209,7 @@ def test_rebuild_uses_the_authoritative_manifest_with_exact_windows(tmp_path, mo
 
     from voyager import rebuild
 
-    monkeypatch.setattr(wb, "inv_dir", lambda _: tmp_path)
+    monkeypatch.setattr(wb.core, "inv_dir", lambda _: tmp_path)
     nd = make_run(tmp_path, layout=layout, legacy=layout == "export")
     mp = nd / layout / "manifest.json"
     man = jobrun.read(mp)
@@ -242,7 +242,7 @@ def test_rebuild_uses_the_authoritative_manifest_with_exact_windows(tmp_path, mo
 
 
 def test_unbound_compact_mapper_search_refuses_network_only_rebuild(tmp_path, monkeypatch):
-    monkeypatch.setattr(wb, "inv_dir", lambda _: tmp_path)
+    monkeypatch.setattr(wb.core, "inv_dir", lambda _: tmp_path)
     nd = make_run(tmp_path)
     db = tmp_path / "entities" / "mapper.db"
     db.parent.mkdir()
@@ -259,7 +259,7 @@ def test_legacy_replay_rejects_unowned_pack_paths_before_discard_and_on_resume(t
 
     from voyager import rebuild
 
-    monkeypatch.setattr(wb, "inv_dir", lambda _: tmp_path)
+    monkeypatch.setattr(wb.core, "inv_dir", lambda _: tmp_path)
     nd = make_run(tmp_path, legacy=True)
     path = nd / "export" / "part-0000.jsonl.zip"
     with zipfile.ZipFile(path, "w") as z:
@@ -298,7 +298,7 @@ def test_legacy_replay_rejects_unowned_pack_paths_before_discard_and_on_resume(t
 def test_replay_refuses_unowned_manifest_temp_after_discard(tmp_path, monkeypatch, legacy):
     from voyager import rebuild
 
-    monkeypatch.setattr(wb, "inv_dir", lambda _: tmp_path)
+    monkeypatch.setattr(wb.core, "inv_dir", lambda _: tmp_path)
     layout = "export" if legacy else "pull"
     nd = make_run(tmp_path, layout=layout, legacy=legacy)
     jid = start(tmp_path)
@@ -347,7 +347,7 @@ def test_adjacent_partial_hour_slices_have_exact_raw_export_plans(tmp_path, monk
 def test_stopped_runner_cannot_start_after_rebuild_admission(tmp_path, monkeypatch):
     import os
 
-    monkeypatch.setattr(wb, "inv_dir", lambda _: tmp_path)
+    monkeypatch.setattr(wb.core, "inv_dir", lambda _: tmp_path)
     make_run(tmp_path)
     jid = wb._new_job(tmp_path, "entities", "Queued", [{"name": "Step", "argv": ["not-launched"]}])
     jd = tmp_path / "jobs" / jid
@@ -370,10 +370,10 @@ def test_digest_does_not_read_an_interrupted_rebuild(tmp_path, monkeypatch):
     ed.mkdir(parents=True)
     (ed / "mapper.db").touch()
     jobrun.write(inv / rebuild.MARK, {"job": "rebuild-example", "phase": "search"})
-    monkeypatch.setattr(wb, "INV_ROOT", inv.parent)
-    monkeypatch.setattr(wb, "sources_data_dir", lambda: tmp_path)
+    monkeypatch.setattr(wb.core, "INV_ROOT", inv.parent)
+    monkeypatch.setattr(wb.sources, "sources_data_dir", lambda: tmp_path)
     with mock.patch.object(digest, "build", return_value="synthetic digest") as build, \
-            mock.patch.object(wb, "post_args", return_value=None):
+            mock.patch.object(wb.sources, "post_args", return_value=None):
         assert wb.digest_tick() == 0
     build.assert_not_called()
 
@@ -384,9 +384,9 @@ def test_rebuild_queues_once_before_waiting_for_a_reader(tmp_path, monkeypatch):
     from voyager import rebuild
 
     nd = make_run(tmp_path)
-    monkeypatch.setattr(wb, "inv_dir", lambda _: tmp_path)
+    monkeypatch.setattr(wb.core, "inv_dir", lambda _: tmp_path)
     spawn = mock.Mock()
-    monkeypatch.setattr(wb, "_spawn", spawn)
+    monkeypatch.setattr(wb.jobs, "_spawn", spawn)
     app = Flask(__name__)
     app.register_blueprint(workbench_bp)
     client = app.test_client()
@@ -457,11 +457,11 @@ def test_rebuild_drains_digest_without_holding_admission_for_readers(tmp_path, m
     ed.mkdir(parents=True)
     (ed / "mapper.db").touch()
     make_run(inv)
-    monkeypatch.setattr(wb, "INV_ROOT", inv.parent)
-    monkeypatch.setattr(wb, "inv_dir", lambda _: inv)
-    monkeypatch.setattr(wb, "sources_data_dir", lambda: tmp_path)
-    monkeypatch.setattr(wb, "post_args", lambda _: None)
-    monkeypatch.setattr(wb, "_spawn", mock.Mock())
+    monkeypatch.setattr(wb.core, "INV_ROOT", inv.parent)
+    monkeypatch.setattr(wb.core, "inv_dir", lambda _: inv)
+    monkeypatch.setattr(wb.sources, "sources_data_dir", lambda: tmp_path)
+    monkeypatch.setattr(wb.sources, "post_args", lambda _: None)
+    monkeypatch.setattr(wb.jobs, "_spawn", mock.Mock())
     read, release, draining = Event(), Event(), Event()
 
     def build(*_):
@@ -508,8 +508,8 @@ def test_rebuild_runner_waits_visibly_and_proceeds_on_release(tmp_path, monkeypa
     from voyager import keep_awake, rebuild, storage_compact
 
     make_run(tmp_path)
-    monkeypatch.setattr(wb, "inv_dir", lambda _: tmp_path)
-    monkeypatch.setattr(wb, "_spawn", mock.Mock())
+    monkeypatch.setattr(wb.core, "inv_dir", lambda _: tmp_path)
+    monkeypatch.setattr(wb.jobs, "_spawn", mock.Mock())
     monkeypatch.setattr(keep_awake, "is_enabled", lambda: False)
     monkeypatch.setattr(jobrun.signal, "signal", mock.Mock())
     monkeypatch.setattr(jobrun, "job_process", lambda pid, _: pid == os.getpid())
@@ -568,8 +568,8 @@ def test_stop_while_rebuild_drains_does_not_snapshot(tmp_path, monkeypatch):
     from voyager import rebuild
 
     nd = make_run(tmp_path)
-    monkeypatch.setattr(wb, "inv_dir", lambda _: tmp_path)
-    monkeypatch.setattr(wb, "_spawn", mock.Mock())
+    monkeypatch.setattr(wb.core, "inv_dir", lambda _: tmp_path)
+    monkeypatch.setattr(wb.jobs, "_spawn", mock.Mock())
     waiting = Event()
     with ThreadPoolExecutor(1) as pool:
         with rebuild.result_access(tmp_path, "reading the example report"):
@@ -629,7 +629,7 @@ def test_rebuild_uses_the_python_executable_for_nested_steps_on_resume(tmp_path,
 
     from voyager import rebuild
 
-    monkeypatch.setattr(wb, "inv_dir", lambda _: tmp_path)
+    monkeypatch.setattr(wb.core, "inv_dir", lambda _: tmp_path)
     make_run(tmp_path, layout="export" if legacy else "pull", legacy=legacy)
     jid = start(tmp_path)
     attempted = []
@@ -656,7 +656,7 @@ def test_rebuild_uses_the_python_executable_for_nested_steps_on_resume(tmp_path,
 
 @pytest.mark.parametrize("legacy", [False, True])
 def test_rebuild_refuses_unknown_attack_store_scratch(tmp_path, monkeypatch, legacy):
-    monkeypatch.setattr(wb, "inv_dir", lambda _: tmp_path)
+    monkeypatch.setattr(wb.core, "inv_dir", lambda _: tmp_path)
     nd = make_run(tmp_path, layout="export" if legacy else "pull", legacy=legacy)
     scratch = nd / "attack.db.tmp"
     scratch.write_text("keep", encoding="utf-8")
@@ -670,7 +670,7 @@ def test_rebuild_resumes_its_interrupted_slice_merge(tmp_path, monkeypatch):
     from voyager import rebuild
     from voyager.network import runner
 
-    monkeypatch.setattr(wb, "inv_dir", lambda _: tmp_path)
+    monkeypatch.setattr(wb.core, "inv_dir", lambda _: tmp_path)
     nd = make_run(tmp_path, legacy=True)
     jid = start(tmp_path)
     dest = nd / "analysis.json"
@@ -701,7 +701,7 @@ def test_rebuild_resumes_its_interrupted_slice_merge(tmp_path, monkeypatch):
 def test_pending_conversion_must_resolve_before_rebuild(tmp_path, monkeypatch):
     from voyager import network_stream
 
-    monkeypatch.setattr(wb, "inv_dir", lambda _: tmp_path)
+    monkeypatch.setattr(wb.core, "inv_dir", lambda _: tmp_path)
     nd = make_run(tmp_path)
     jobrun.write(nd / network_stream.JOURNAL, {})
     with pytest.raises(RuntimeError, match="conversion"):

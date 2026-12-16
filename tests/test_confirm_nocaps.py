@@ -68,7 +68,7 @@ class ConfirmationNoCapsTest(unittest.TestCase):
 
     def test_remove_names_every_value(self):
         root, vals = self.case(11)
-        with unittest.mock.patch.object(wb, "INV_ROOT", root):
+        with unittest.mock.patch.object(wb.core, "INV_ROOT", root):
             imp = wb.impact("c", "delete_entities", values=vals)
         for v in vals:
             self.assertIn(v, imp["lines"][-1])
@@ -76,7 +76,7 @@ class ConfirmationNoCapsTest(unittest.TestCase):
 
     def test_reset_range_line_per_value(self):
         root, vals = self.case(21, earliest="-7d", latest="now")
-        with unittest.mock.patch.object(wb, "INV_ROOT", root):
+        with unittest.mock.patch.object(wb.core, "INV_ROOT", root):
             imp = wb.impact("c", "reset_range", values=vals, earliest="-30d", latest="now")
         starts = [l.split(":")[0] for l in imp["lines"]]
         for v in vals:

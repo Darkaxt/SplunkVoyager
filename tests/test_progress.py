@@ -121,15 +121,15 @@ class WorkbenchStageTest(unittest.TestCase):
         from voyager import voyager_settings
         from app.services import workbench as wb
         cls.vs, cls.wb = voyager_settings, wb
-        cls._orig = (voyager_settings.SETTINGS_PATH, wb.INV_ROOT)
+        cls._orig = (voyager_settings.SETTINGS_PATH, wb.core.INV_ROOT)
         voyager_settings.SETTINGS_PATH = Path(cls.tmp.name) / "settings.json"
         voyager_settings.save({"instances": [{"name": "prod", "base": "https://splunk.example.com"}]})
-        wb.INV_ROOT = Path(cls.tmp.name) / "investigations"
+        wb.core.INV_ROOT = Path(cls.tmp.name) / "investigations"
         cls.slug = wb.create_investigation("Progress case", "-24h", "now")["slug"]
 
     @classmethod
     def tearDownClass(cls):
-        cls.vs.SETTINGS_PATH, cls.wb.INV_ROOT = cls._orig
+        cls.vs.SETTINGS_PATH, cls.wb.core.INV_ROOT = cls._orig
         cls.tmp.cleanup()
 
     def setUp(self):
@@ -141,7 +141,7 @@ class WorkbenchStageTest(unittest.TestCase):
         jobrun.write(self.jd / "job.json", {"id": "network-9", "kind": "network", "title": "t", "status": "running",
                                             "pid": 4242, "step": 0, "step_started": time.time() - 125,
                                             "steps": [{"name": "Splunk stream and analysis", "argv": []}]})
-        alive = unittest.mock.patch.object(self.wb, "_alive", return_value=True)
+        alive = unittest.mock.patch.object(self.wb.jobs, "_alive", return_value=True)
         alive.start()
         self.addCleanup(alive.stop)
 

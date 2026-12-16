@@ -369,7 +369,7 @@ class SelfUpdatingReportTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         root = Path(self.tmp.name) / "investigations"
-        for p in (mock.patch.object(wb, "INV_ROOT", root), mock.patch.object(wb, "_spawn", lambda jd: None)):
+        for p in (mock.patch.object(wb.core, "INV_ROOT", root), mock.patch.object(wb.jobs, "_spawn", lambda jd: None)):
             p.start()
             self.addCleanup(p.stop)
         self.d = root / "case"
@@ -407,7 +407,7 @@ class SelfUpdatingReportTest(unittest.TestCase):
         jd = self.d / "jobs" / "entities-old"
         jd.mkdir()
         (jd / "job.json").write_text(json.dumps({"id": "entities-old", "status": "done", "lock": "entities"}))
-        with mock.patch.object(self.wb, "job_status", side_effect=AssertionError("checked a finished job")):
+        with mock.patch.object(self.wb.jobs, "job_status", side_effect=AssertionError("checked a finished job")):
             self.assertIsNotNone(self.wb.refresh_report("case"))
 
     def test_nothing_to_tell_nothing_queued(self):

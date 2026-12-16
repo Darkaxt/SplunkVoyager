@@ -21,4 +21,4 @@ def pytest_configure(config):
     database.DB_PATH = str(data / os.path.basename(database.DB_PATH))
     session.COOKIE_DIR = str(data / "cookies")
     app.DATA_DIR = str(data)
-    workbench.INV_ROOT = data / "investigations"
+    workbench.core.INV_ROOT = data / "investigations"

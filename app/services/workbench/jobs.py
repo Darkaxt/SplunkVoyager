@@ -1,0 +1,553 @@
+"""Jobs: creation, the detached runner launch, queue, Stop, resume, status, busy checks, rebuild queue."""
+import glob
+import shutil
+import os
+import subprocess
+import sys
+import threading
+import time
+from datetime import datetime
+from pathlib import Path
+
+from voyager import common, rebuild
+from app.config import logger
+from .core import PY, ROOT, _analysis_steps, _case_writer, _modify_job, _now, _read, _tail, _write
+from . import compaction as _compaction, core as _core, entities as _entities
+
+
+def jobs_running(slug):
+    """How many of the investigation's jobs are queued, waiting or running."""
+    d = _core.inv_dir(slug)
+    return sum(job_status(d, j.name, tail=0)["status"] in ("running", "waiting", "queued")
+               for j in (d / "jobs").glob("*") if j.is_dir())
+
+
+def _new_job(d, kind, title, steps, lock=None, meta=None):
+    with rebuild.admission(d):
+        rebuild.require_available(d)
+        return _allocate_job(d, kind, title, steps, lock, meta)
+
+
+def _allocate_job(d, kind, title, steps, lock=None, meta=None):
+    jid = f"{kind}-{datetime.now():%Y%m%d-%H%M%S}"
+    n = 2
+    while (d / "jobs" / jid).exists():
+        jid = f"{kind}-{datetime.now():%Y%m%d-%H%M%S}-{n}"
+        n += 1
+    jd = d / "jobs" / jid
+    jd.mkdir(parents=True)
+    job = {"id": jid, "kind": kind, "title": title, "created": _now(), "status": "queued", "step": 0,
+           "steps": steps, "lock": lock, "meta": meta or {}, "version": common.FORMAT_VERSION}
+    _write(jd / "job.json", job)
+    return jid
+
+
+_SPAWN_LOCK = threading.Lock()
+
+
+def _record_runner_exit(jd, launch_id, rc, log_start):
+    """Record early deaths only for this launch, never for a stopped or replaced job."""
+    from voyager import jobrun
+    path, log_path = jd / "job.json", jd / "log.txt"
+    with rebuild.admission(jd.parent.parent), jobrun.locked(path):
+        job = jobrun.optional(path)
+        if job.get("status") != "queued" or job.get("launch_id") != launch_id:
+            return
+        detail = ""
+        with log_path.open("a+b") as log:
+            end = log.tell()
+            log.seek(max(log_start, end - 4096))
+            lines = log.read(4096).decode("utf-8", errors="replace").strip().splitlines()
+            if lines:
+                detail = lines[-1][:400]
+            message = f"Runner exited before starting the job (exit {rc})"
+            message += f": {detail}" if detail else "; it produced no diagnostic output."
+            log.write(f"\n[{_now()}] {message}\n".encode("utf-8"))
+        job.update(status="interrupted", rc=rc, ended=_now(), error=message)
+        jobrun.write(path, job)
+
+
+def _watch_runner(jd, launch_id, process, log_start):
+    rc = process.wait()
+    try:
+        _record_runner_exit(jd, launch_id, rc, log_start)
+    except (OSError, ValueError):
+        logger.exception("Could not record runner exit for %s (exit %s)", jd.name, rc)
+
+
+def _spawn(jd):
+    from uuid import uuid4
+
+    jd = Path(jd)
+    d = jd.parent.parent
+    with rebuild.admission(d), _SPAWN_LOCK:
+        rebuild.require_available(d, jd.name)
+        kw = {"cwd": str(ROOT), "stdin": subprocess.DEVNULL, "close_fds": True,
+              "env": dict(os.environ, PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8")}
+        if os.name == "nt":
+            # own process group and a hidden console; below normal priority yields CPU to the desktop
+            kw["creationflags"] = 0x00000200 | 0x08000000 | 0x00004000
+        else:
+            kw["start_new_session"] = True
+            kw["preexec_fn"] = lambda: os.nice(10)
+        launch_id = uuid4().hex
+        _modify_job(jd, lambda job: job.update(runner_required=True, launch_id=launch_id,
+                                                runner=None, runner_worker=None))
+        with (jd / "log.txt").open("ab") as log:
+            log_start = log.tell()
+            kw["stdout"] = kw["stderr"] = log
+            try:
+                p = subprocess.Popen([sys.executable, "-m", "voyager.jobrun", str(jd), launch_id], **kw)
+            except OSError as e:
+                message = f"Could not launch the job runner (OS error {e.winerror if hasattr(e, 'winerror') else e.errno})."
+                log.write(f"[{_now()}] {message} {e}\n".encode("utf-8", errors="replace"))
+                _modify_job(jd, lambda job: job.update(status="interrupted", ended=_now(), rc=None, error=message))
+                raise
+        # On Windows this may be the venv redirector, not the Python worker that claims the token.
+        _modify_job(jd, lambda job: job.update(runner=p.pid))
+        threading.Thread(target=_watch_runner, args=(jd, launch_id, p, log_start), daemon=True).start()
+
+
+def start_job(slug, jid):
+    from voyager import storage_compact
+    d = _core.inv_dir(slug)
+    jd = d / "jobs" / jid
+    with rebuild.admission(d):
+        rebuild.require_available(d, jid)
+        st = job_status(d, jid, tail=0)
+        if st["kind"] == "rebuild":
+            if st["status"] in ("running", "waiting", "queued"):
+                raise RuntimeError("rebuild is already running")
+            if not (d / rebuild.MARK).exists() and not (jd / "rebuild-result.json").exists():
+                raise RuntimeError("No saved rebuild plan. Use Rebuild and confirm removal of local results.")
+            return _queue_rebuild(d, jid)
+        if st["status"] in ("running", "waiting") or (st["kind"] == "compact" and st["status"] == "queued"):
+            raise RuntimeError("job is already running")
+        if st["kind"] == "compact":
+            reason = _busy_reason(d)
+            if reason:
+                raise RuntimeError(f"Compact is unavailable while {reason}.")
+            if storage_compact.pending_undo_owner(d) == jd:
+                if storage_compact.interrupted_undo(d) != jd:
+                    raise RuntimeError("Resolve this compaction job's kept undo before resuming.")
+                # Stop on the new attempt must not overwrite the original undo owner's history.
+                automatic = (st.get("meta") or {}).get("by") == "automatic"
+                return _compaction._spawn_compact(d, automatic=automatic, recovery_only=True).name
+            for name in ("yield.json", "outcome.json"):
+                (jd / name).unlink(missing_ok=True)
+        return _queue_job(d, jd, jid)
+
+
+def _queue_job(d, jd, jid):
+    def queue(job):
+        _refresh_analysis_steps(d, job)
+        if job.get("kind") == "compact":
+            job["step"] = 0
+        job.update(status="queued", error=None, queued_at=_now(), runner_required=True, pid=None)
+        for field in ("waiting_for_results", "waiting_for_compaction", "runner", "runner_worker", "launch_id"):
+            job.pop(field, None)
+    _modify_job(jd, queue)
+    _spawn(jd)
+    return jid
+
+
+def _refresh_analysis_steps(d, job):
+    """A network run or re-analysis resumed after an update gets the current analysis steps (from Payload
+    analysis on), continuing at the step it stopped in, or at Report view when that step's input is missing."""
+    steps = job.get("steps") or []
+    names = [s.get("name") for s in steps]
+    if "Payload analysis" not in names:
+        return
+    at = names.index("Payload analysis")
+    jid = job.get("id") or ""
+    target = (job.get("meta") or {}).get("target") or jid
+    nd = d / "network" / target
+    title = job.get("title", target).replace("Re-analyse: ", "")
+    meta = job.get("meta") or {}
+    low = meta.get("low_memory")
+    if low is None and target != jid:
+        low = (_read(d / "jobs" / target / "job.json", {}).get("meta") or {}).get("low_memory")
+    new = _analysis_steps(nd, f"Attack map · {title}", low)
+    new_names = [s["name"] for s in new]
+    cur = names[min(job.get("step", 0), len(names) - 1)] if names else None
+    step = job.get("step", 0)
+    if step >= len(names):
+        step = at + len(new)                                   # finished: stays finished
+    elif step >= at:
+        # the step it stopped in; a step that no longer exists: the next one that does (none left: finished)
+        later = [n for n in names[step:] if n in new_names]
+        k = new_names.index(later[0]) if later else len(new)
+        view_at = new_names.index("Report view")
+        if k > view_at and not (nd / "analysis.view.json").is_file():
+            k = view_at
+        step = at + k
+    job["steps"] = steps[:at] + new
+    job["step"] = step
+
+
+def stop_job(slug, jid, d=None):
+    """`d`: the jobs' folder when they are not an investigation's (the source profiler's)."""
+    inv = Path(d or _core.inv_dir(slug))
+    jd = inv / "jobs" / jid
+
+    def stopped(job):
+        if job.get("status") in ("running", "waiting", "queued"):
+            job.update(status="stopped", pid=None, ended=_now())
+
+    with rebuild.admission(inv):
+        job = _read(jd / "job.json", {})
+        if job.get("kind") == "compact":
+            if job.get("status") in ("queued", "running", "waiting"):
+                _compaction._request_compact_yield(jd, "stopped by you")
+            return jid
+        pid = job.get("pid")
+        if pid and not _alive(pid, jid):
+            pid = None          # the runner is gone; that number may now belong to an unrelated process: leave it
+        if not pid and (jd / "job.json").is_file():
+            # Atomically revoke the queue entry before a delayed runner can claim it.
+            job = _modify_job(jd, stopped)
+    if pid:
+        try:
+            import psutil
+            p = psutil.Process(int(pid))
+            kids = p.children(recursive=True)
+            for k in kids:
+                k.terminate()
+            p.terminate()
+            psutil.wait_procs(kids + [p], timeout=10)
+        except Exception as e:  # already gone
+            logger.info(f"stop {jid}: {e}")
+        with rebuild.admission(inv):
+            def stopped_claim(job):
+                if job.get("pid") == pid:
+                    stopped(job)
+            if (jd / "job.json").is_file():
+                job = _modify_job(jd, stopped_claim)
+    if pid:   # the runner's locks are operating-system locks: its exit released them
+        try:
+            with open(jd / "log.txt", "a", encoding="utf-8") as fh:
+                fh.write(f"[{datetime.now():%H:%M:%S}] Stopped.\n")
+        except OSError:
+            pass
+    # cancel the Splunk searches the stopped export had running (they'd otherwise run on until they expire)
+    sids = []
+    st = (job.get("steps") or [{}])[min(job.get("step", 0), max(len(job.get("steps") or [1]) - 1, 0))]
+    for g in st.get("progress", []):
+        for m in glob.glob(g):
+            sids += [w["sid"] for w in (_read(m, {}) or {}).get("windows", [])
+                     if w.get("sid") and w.get("state") in ("running", "downloading")]
+    if sids:
+        kw = {"cwd": str(ROOT), "stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
+        if os.name == "nt":
+            kw["creationflags"] = 0x00000200 | 0x08000000
+        else:
+            kw["start_new_session"] = True
+        with open(jd / "log.txt", "ab") as log:
+            kw["stdout"] = kw["stderr"] = log
+            subprocess.Popen([sys.executable, "-m", "voyager.splunk_export", "delete", *sids, "--verify-minutes", "2"],
+                             **kw)
+        logger.info(f"stop {jid}: cancelling {len(sids)} Splunk search(es)")
+    return jid
+
+
+@_case_writer
+def delete_job(slug, jid):
+    """Remove a job and its log; for a network run also its results and its re-analysis jobs."""
+    d = _core.inv_dir(slug)
+    st = job_status(d, jid, tail=0)
+    if st["kind"] == "reanalysis":
+        raise RuntimeError("a re-analysis belongs to its network run: delete that run instead")
+    if st["kind"] == "compact":
+        from voyager import storage_compact
+        with rebuild.admission(d):
+            if storage_compact.pending_undo_owner(d) == d / "jobs" / jid:
+                raise RuntimeError("Resolve this compaction job's undo before deleting it.")
+            if job_status(d, jid, tail=0)["status"] in ("running", "waiting", "queued"):
+                raise RuntimeError("stop the job first")
+            shutil.rmtree(d / "jobs" / jid, ignore_errors=True)
+        return
+    if st["status"] in ("running", "waiting", "queued"):
+        raise RuntimeError("stop the job first")
+    followups = []
+    if st["kind"] == "network":
+        for j in (d / "jobs").glob("reanalysis-*"):
+            fs = job_status(d, j.name, tail=0)
+            if (fs.get("meta") or {}).get("target") == jid:
+                if fs["status"] in ("running", "waiting", "queued"):
+                    raise RuntimeError("a re-analysis of this run is still running: stop it first")
+                followups.append(j)
+    shutil.rmtree(d / "jobs" / jid, ignore_errors=True)
+    for j in followups:
+        shutil.rmtree(j, ignore_errors=True)
+    if st["kind"] == "network":
+        shutil.rmtree(d / "network" / jid, ignore_errors=True)
+        _entities._report_job(d)                      # K1: the report no longer tells the removed run
+
+
+QUEUED_GRACE_S = 120
+
+
+def _age_s(stamp):
+    """Seconds since an ISO time stamp (_now()); 0 when there is none or it does not parse."""
+    try:
+        return (datetime.now() - datetime.fromisoformat(stamp)).total_seconds()
+    except (TypeError, ValueError):
+        return 0
+
+
+def _alive(pid, jid=None):
+    """pid is a running job runner (of job jid when given): process numbers are reused after a restart."""
+    from voyager import jobrun
+    return jobrun.job_process(pid, jid)
+
+
+def _progress(job):
+    """Windows done / total across the exporter manifests of the current step."""
+    st = job["steps"][min(job.get("step", 0), len(job["steps"]) - 1)] if job.get("steps") else {}
+    done = total = 0
+    since = (job.get("step_started") or 0) - 2
+    for g in st.get("progress", []):
+        for m in glob.glob(g):
+            try:
+                s = os.stat(m)
+            except OSError:
+                continue
+            if s.st_mtime < since:
+                continue          # manifest of earlier work (another value of the same case)
+            n_done, n_total = _manifest_counts(m, s)
+            total += n_total
+            done += n_done
+    return {"done": done, "total": total} if total else None
+
+
+_manifest_cache = {}
+
+
+def _manifest_counts(path, st):
+    """(done, total) windows of an exporter manifest, parsed again only when the file changes: the page asks
+    every few seconds, and a long export's manifest holds thousands of windows."""
+    key = (path, st.st_mtime_ns, st.st_size)
+    got = _manifest_cache.get(key)
+    if got is None:
+        ws = _read(path, {}).get("windows", [])
+        got = (sum(w.get("state") == "done" for w in ws), len(ws))
+        if len(_manifest_cache) > 512:
+            _manifest_cache.clear()
+        if ws:                   # never remember a read that found nothing (a file being replaced)
+            _manifest_cache[key] = got
+    return got
+
+
+def _searches_splunk(argv):
+    """A step that runs Splunk searches gets the instance as --base (an option, not a value after "--")."""
+    argv = list(argv or [])
+    return "voyager.rebuild" in argv or "--base" in (argv[:argv.index("--")] if "--" in argv else argv)
+
+
+def job_status(d, jid, tail=40):
+    jd = Path(d) / "jobs" / jid
+    job = _read(jd / "job.json", {}) or {"id": jid, "kind": "?", "title": jid, "status": "missing", "steps": []}
+    runner = job.get("runner_worker") or job.get("runner")
+    if job.get("status") in ("running", "waiting") and not _alive(job.get("pid"), jid):
+        job["status"] = "interrupted"     # the runner died (reboot, killed): Resume continues at this step
+    elif job.get("status") == "queued" and runner and not _alive(runner, jid):
+        job["status"] = "interrupted"     # its runner ended before it started the job
+        job["error"] = job.get("error") or "The runner ended before starting the job; see the job log."
+    elif job.get("status") == "queued" and not runner and _age_s(job.get("queued_at")
+                                                                  or job.get("created")) > QUEUED_GRACE_S:
+        # every job is spawned as it is queued: no runner minutes later (a job queued before Release 6.1, or a
+        # spawn that failed) means it never started, and it must not block the next job of its kind
+        job["status"] = "interrupted"
+        job["error"] = job.get("error") or "the job never started"
+    steps = job.get("steps", [])
+    out = {k: job.get(k) for k in ("id", "kind", "title", "created", "started", "ended", "status", "rc", "error", "meta")}
+    out["step"] = job.get("step", 0)
+    out["steps"] = [s["name"] for s in steps]
+    if out["kind"] == "rebuild" and out["status"] == "waiting" and job.get("waiting_for_compaction"):
+        out["waiting_reason"] = "Waiting for storage compaction"
+    elif out["kind"] == "rebuild" and (out["status"] == "queued" or
+                                       (out["status"] == "waiting" and job.get("waiting_for_results"))):
+        holder = rebuild.local_result_holder(d)
+        if holder:
+            out["waiting_reason"] = f"Waiting for {holder}"
+        elif out["status"] == "waiting":
+            out["waiting_reason"] = f"Waiting for result access: {rebuild.UNKNOWN_HOLDER}"
+        else:
+            out["waiting_reason"] = "Waiting to check investigation result access"
+    out["progress"] = _progress(job) if job.get("status") in ("running", "interrupted", "stopped") else None
+    running = job.get("status") == "running"
+    # the keep-alive warning is for jobs with a Splunk search still to run (this step or a later one)
+    out["needs_session"] = running and any(_searches_splunk(s.get("argv")) for s in steps[out["step"]:])
+    st = _read(jd / "stage.json", None) if running else None
+    out["stage"] = ({"stage": str(st["stage"])[:200], **{k: st.get(k) if type(st.get(k)) is int else None
+                                                         for k in ("done", "total")}}
+                    if isinstance(st, dict) and st.get("stage") else None)
+    out["elapsed"] = max(0, int(time.time() - job["step_started"])) if running and job.get("step_started") else None
+    if out["kind"] == "compact":
+        out["outcome"] = _read(jd / "outcome.json", None)
+        out["recovered"] = bool(_read(jd / "recovered.json", None))
+        if out["status"] in ("queued", "running", "waiting"):
+            out["yield_reason"] = (_read(jd / "yield.json", {}) or {}).get("reason")
+        elif out["outcome"] and out["outcome"].get("status") == "stopped":
+            out["status"] = "stopped"
+        elif out["status"] == "failed" and not out["outcome"]:
+            from voyager import storage_compact
+            if storage_compact.interrupted_undo(Path(d)) == jd:
+                out["status"] = "interrupted"
+    if out["kind"] == "rebuild":
+        out["rebuild_result"] = _read(jd / "rebuild-result.json", None)
+    if tail:
+        out["log"] = _tail(jd / "log.txt", tail)
+    return out
+
+
+def read_log(slug, jid, tail=400):
+    return _tail(_core.inv_dir(slug) / "jobs" / jid / "log.txt", tail)
+
+
+def _run_busy(d, jid):
+    """True while the run's own job, or a job targeting it (a re-analysis), is queued or running."""
+    for j in (d / "jobs").glob("*"):
+        st = job_status(d, j.name, tail=0)
+        if st["status"] in ("running", "waiting", "queued") and (j.name == jid or (st.get("meta") or {}).get("target") == jid):
+            return True
+    return False
+
+
+def _entities_busy(d):
+    return [j for j in (d / "jobs").glob("entities-*")
+            if j.is_dir()
+            and (_read(j / "job.json", {}) or {}).get("status") in ("running", "waiting", "queued")
+            and job_status(d, j.name, tail=0)["status"] in ("running", "waiting", "queued")]
+
+
+def _inv_busy(d):
+    """True while any job of investigation `d` is queued, waiting, or running."""
+    jd = Path(d) / "jobs"
+    if not jd.is_dir():
+        return False
+    for j in jd.iterdir():
+        if j.is_dir() and job_status(d, j.name, tail=0)["status"] in ("running", "waiting", "queued"):
+            return True
+    return False
+
+
+def is_app_idle():
+    """True when no investigation job is queued, waiting, or running. The source profiler and poster do not count:
+    they spend their time waiting on Splunk and GitHub, never write investigation files, and a profiler pass can last
+    days, which kept the automatic compactor from ever running."""
+    if _core.INV_ROOT.is_dir():
+        for p in _core.INV_ROOT.iterdir():
+            if p.is_dir() and (p / "investigation.json").is_file() and _inv_busy(p):
+                return False
+    return True
+
+
+def _active_jobs(d, except_job=None):
+    jd = Path(d) / "jobs"
+    if jd.is_dir():
+        for j in sorted(jd.iterdir()):
+            if j.name != except_job and j.is_dir():
+                st = job_status(d, j.name, tail=0)
+                if st["status"] in ("running", "waiting", "queued"):
+                    st["id"] = st.get("id") or j.name
+                    yield st
+
+
+def _job_busy_reason(st):
+    return f"the job \u201c{st.get('title') or st['id']}\u201d is {st['status']} on this investigation"
+
+
+def _busy_reason(d, *, except_job=None, defer_compaction=False):
+    """What is writing investigation d now; rebuilds can queue behind compaction."""
+    from voyager import storage_compact
+    for st in _active_jobs(d, except_job):
+        if not defer_compaction or st["kind"] != "compact":
+            return _job_busy_reason(st)
+    if not defer_compaction and storage_compact.is_compaction_locked(Path(d)):
+        return "storage compaction is running on this investigation"
+    return ""
+
+
+def start_rebuild(slug):
+    """Publish the stoppable queue entry before waiting for access to results."""
+    from voyager import jobrun
+    d = _core.inv_dir(slug).resolve(strict=True)
+    with rebuild.admission(d):
+        path = d / rebuild.MARK
+        if path.exists():
+            owner = jobrun.read(path)["job"]
+            if not (d / "jobs" / owner / "job.json").exists():
+                _write(d / "jobs" / owner / "job.json", _rebuild_job(d, owner))
+        else:
+            owner = rebuild.requested_job(d)
+        if owner and job_status(d, owner, tail=0)["status"] in ("running", "waiting", "queued"):
+            return owner
+        if owner and path.exists():
+            return start_job(slug, owner)
+        # Before the snapshot, requeue only from the confirmed Rebuild action. Results may have changed since Stop.
+        reason = _busy_reason(d, except_job=owner, defer_compaction=True)
+        if reason:
+            raise RuntimeError(f"Rebuild unavailable while {reason}.")
+        if owner:
+            return _queue_rebuild(d, owner)
+        jid = _new_job(d, "rebuild", "Rebuild investigation", _rebuild_job(d, None)["steps"], lock="entities")
+        jobrun.write(d / rebuild.REQUEST, {"job": jid})
+        return _queue_rebuild(d, jid)
+
+
+def _queue_rebuild(d, jid):
+    jd = d / "jobs" / jid
+    try:
+        return _queue_job(d, jd, jid)
+    except OSError as e:
+        logger.warning("Could not start rebuild runner: %s", e)
+        message = "Could not start the investigation rebuild runner."
+        _modify_job(jd, lambda job: job.update(status="failed", ended=_now(), error=message))
+        raise RuntimeError(message) from e
+
+
+def prepare_rebuild_job(d, jid, waiting, waiting_for_compaction=None):
+    """After the runner claims the job, drain readers and snapshot under the writer fence."""
+    from voyager import jobrun, storage_compact
+    path = d / rebuild.MARK
+    if not path.exists() and (d / "jobs" / jid / "rebuild-result.json").is_file():
+        return  # the previous worker committed its result before the runner recorded success
+    lock = storage_compact._InvCompactLock(storage_compact._lock_path_for(d))
+    with rebuild.drain_results(d, waiting):
+        while True:
+            with rebuild.admission(d):
+                rebuild.require_available(d, jid)
+                if not jobrun.active(jobrun.optional(d / "jobs" / jid / "job.json"), jid):
+                    raise RuntimeError("The rebuild request is no longer active")
+                saved = path.exists()
+                if not saved and rebuild.requested_job(d) != jid:
+                    raise RuntimeError("This job does not own the pending rebuild")
+                compacting = False
+                for st in _active_jobs(d, jid):
+                    if st["kind"] == "compact":
+                        compacting = True
+                    elif not saved:
+                        raise RuntimeError(f"Rebuild unavailable while {_job_busy_reason(st)}.")
+                try:
+                    acquired = not compacting and lock.acquire(probe=saved, strict=True)
+                except OSError as e:
+                    raise rebuild.ResultAccessError("Could not acquire storage compaction access.") from e
+                if acquired:
+                    with lock:
+                        if not saved:
+                            jobrun.write(path, {**rebuild.prepare(d), "job": jid})
+                        if rebuild.requested_job(d) == jid:
+                            (d / rebuild.REQUEST).unlink(missing_ok=True)
+                    return  # on resume, keep the original inventory and cursor
+            # The compactor can need admission to reach its next safe point; Stop needs it too.
+            if waiting_for_compaction is not None:
+                waiting_for_compaction()
+                waiting_for_compaction = None
+            time.sleep(0.1)
+
+
+def _rebuild_job(d, jid):
+    return {"id": jid, "kind": "rebuild", "title": "Rebuild investigation", "status": "interrupted", "step": 0,
+            "lock": "entities", "created": _now(), "steps": [{"name": "Discard and replay saved searches",
+            "argv": [PY, "-m", "voyager.rebuild", str(d)]}]}

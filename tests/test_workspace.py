@@ -487,11 +487,11 @@ class RouteTest(unittest.TestCase):
         from app.services import session as _sess
         from app.services import workbench as wb
         cls._paths = (_db.DB_PATH, _sess.COOKIE_DIR)
-        cls.wb, cls._inv_root = wb, wb.INV_ROOT
-        wb.INV_ROOT = Path(cls.tmp.name) / "investigations"
+        cls.wb, cls._inv_root = wb, wb.core.INV_ROOT
+        wb.core.INV_ROOT = Path(cls.tmp.name) / "investigations"
         cls.app = create_app(data_dir=cls.tmp.name)
         cls.token = cls.app.config["VOYAGER_TOKEN"]
-        d = wb.INV_ROOT / "case"
+        d = wb.core.INV_ROOT / "case"
         src = Path(cls.tmp.name) / "src"
         build_one(src)
         stream_copy(src, d / "entities")
@@ -503,7 +503,7 @@ class RouteTest(unittest.TestCase):
         from app.models import database as _db
         from app.services import session as _sess
         _db.DB_PATH, _sess.COOKIE_DIR = cls._paths
-        cls.wb.INV_ROOT = cls._inv_root
+        cls.wb.core.INV_ROOT = cls._inv_root
         cls.tmp.cleanup()
 
     def client(self):
@@ -527,7 +527,7 @@ class RouteTest(unittest.TestCase):
 
     def test_the_workspace_says_whether_jobs_run(self):
         self.assertEqual(self.client().get("/api/inv/case/workspace").get_json()["jobs_running"], 0)
-        d = self.wb.INV_ROOT / "fresh"                     # not analysed yet: it says so, and whether a job runs
+        d = self.wb.core.INV_ROOT / "fresh"                     # not analysed yet: it says so, and whether a job runs
         d.mkdir()
         (d / "investigation.json").write_text(json.dumps({"slug": "fresh", "name": "Fresh"}))
         r = self.client().get("/api/inv/fresh/workspace")
@@ -1361,7 +1361,7 @@ class RouteTest(unittest.TestCase):
         import sqlite3
         from unittest import mock
         from voyager.analyzers.incident import workspace
-        ed = self.wb.INV_ROOT / "case" / "entities"
+        ed = self.wb.core.INV_ROOT / "case" / "entities"
         f = ed / "incident_events.xlsx"
         routes = ("/inv/case/files/entities/incident_events.xlsx", "/inv/case/files/entities/INCIDENT_EVENTS.xlsx",
                   "/api/inv/case/workspace/export?what=workbook")

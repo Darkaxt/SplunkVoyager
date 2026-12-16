@@ -355,7 +355,7 @@ class ExtendBackwardsTests(unittest.TestCase):
             self.assertIn("unfinished", case_ref["extend_skipped"]["198.51.100.41"])
 
             # Workbench service also refuses new earlier request while surfacing pending state fresh from case.json
-            with mock.patch.object(wb, "INV_ROOT", invs):
+            with mock.patch.object(wb.core, "INV_ROOT", invs):
                 with self.assertRaises(RuntimeError):
                     wb.extend_entities("inv-resume-1", earliest=str(T_OCT15))
                 # Fresh read from case.json (no in-memory state — survives app restart!)
@@ -365,8 +365,8 @@ class ExtendBackwardsTests(unittest.TestCase):
                 self.assertEqual((einfo["pending"][0]["earliest"], einfo["pending"][0]["latest"]), (T_NOV01, T_DEC01))
                 # "Finish the earlier backfill" (empty earliest) is accepted and spawns resume job
                 spawned = []
-                with mock.patch.object(wb, "_common_export_args", return_value=[]), \
-                     mock.patch.object(wb, "_spawn", side_effect=lambda p: spawned.append(p)):
+                with mock.patch.object(wb.core, "_common_export_args", return_value=[]), \
+                     mock.patch.object(wb.jobs, "_spawn", side_effect=lambda p: spawned.append(p)):
                     jid = wb.extend_entities("inv-resume-1")
                 self.assertEqual(len(spawned), 1)
                 job = json.loads((inv / "jobs" / jid / "job.json").read_text(encoding="utf-8"))
@@ -574,7 +574,7 @@ class ExtendBackwardsTests(unittest.TestCase):
                 splunk_export.extend_manifest_backwards(pull, earliest=str(T_OCT15))
 
             # 4) Restart-safe pending state read from manifest.json via get_investigation
-            with mock.patch.object(wb, "INV_ROOT", invs):
+            with mock.patch.object(wb.core, "INV_ROOT", invs):
                 page = wb.get_investigation("inv-net-1")
                 n_item = page["network"][0]
                 self.assertEqual(n_item["extend_pending"]["earliest"], T_NOV01)
@@ -585,8 +585,8 @@ class ExtendBackwardsTests(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     wb.extend_network("inv-net-1", jid, earliest=str(T_OCT15))
                 spawned = []
-                with mock.patch.object(wb, "_common_export_args", return_value=[]), \
-                     mock.patch.object(wb, "_spawn", side_effect=lambda p: spawned.append(p)):
+                with mock.patch.object(wb.core, "_common_export_args", return_value=[]), \
+                     mock.patch.object(wb.jobs, "_spawn", side_effect=lambda p: spawned.append(p)):
                     j2 = wb.extend_network("inv-net-1", jid)
                 self.assertEqual(len(spawned), 1)
                 self.assertTrue(j2.startswith("reanalysis-"))
@@ -632,7 +632,7 @@ class ExtendBackwardsTests(unittest.TestCase):
             }), encoding="utf-8")
             with self.assertRaises(RuntimeError):
                 splunk_export.extend_manifest_backwards(pull, earliest=str(T_NOV01))
-            with mock.patch.object(wb, "INV_ROOT", invs):
+            with mock.patch.object(wb.core, "INV_ROOT", invs):
                 page = wb.get_investigation("inv-net-inc")
                 self.assertFalse(page["network"][0]["can_extend"])
                 self.assertIsNone(page["network"][0]["extend_pending"])
@@ -827,9 +827,9 @@ class ExtendBackwardsTests(unittest.TestCase):
             # 1) Calling wb.extend_entities(..., update_meta=True) passes --update-inv-earliest and does NOT
             #    modify investigation.json before the job runs
             spawned = []
-            with mock.patch.object(wb, "INV_ROOT", invs), \
-                 mock.patch.object(wb, "_common_export_args", return_value=[]), \
-                 mock.patch.object(wb, "_spawn", side_effect=lambda p: spawned.append(p)):
+            with mock.patch.object(wb.core, "INV_ROOT", invs), \
+                 mock.patch.object(wb.core, "_common_export_args", return_value=[]), \
+                 mock.patch.object(wb.jobs, "_spawn", side_effect=lambda p: spawned.append(p)):
                 jid1 = wb.extend_entities("inv-meta-1", earliest=str(T_NOV01), update_meta=True)
             job1 = json.loads((inv / "jobs" / jid1 / "job.json").read_text(encoding="utf-8"))
             argv1 = job1["steps"][0]["argv"]
@@ -867,9 +867,9 @@ class ExtendBackwardsTests(unittest.TestCase):
             self.assertIsNotNone(wb.extend_info(ed)["pending"])
 
             # 4) Drive the ACTUAL UI empty resume payload `{}` (`wb.extend_entities("inv-meta-1")`, NO update_meta!)
-            with mock.patch.object(wb, "INV_ROOT", invs), \
-                 mock.patch.object(wb, "_common_export_args", return_value=[]), \
-                 mock.patch.object(wb, "_spawn", side_effect=lambda p: spawned.append(p)):
+            with mock.patch.object(wb.core, "INV_ROOT", invs), \
+                 mock.patch.object(wb.core, "_common_export_args", return_value=[]), \
+                 mock.patch.object(wb.jobs, "_spawn", side_effect=lambda p: spawned.append(p)):
                 jid_res = wb.extend_entities("inv-meta-1")
             job_res = json.loads((inv / "jobs" / jid_res / "job.json").read_text(encoding="utf-8"))
             argv_res = job_res["steps"][0]["argv"]
@@ -888,9 +888,9 @@ class ExtendBackwardsTests(unittest.TestCase):
 
             # 5) Per-search-only backfill (naming values, even if update_meta=True) MUST NEVER set or inherit
             #    update_inv_earliest, and resuming it via `{}` MUST leave investigation.json untouched!
-            with mock.patch.object(wb, "INV_ROOT", invs), \
-                 mock.patch.object(wb, "_common_export_args", return_value=[]), \
-                 mock.patch.object(wb, "_spawn", side_effect=lambda p: spawned.append(p)):
+            with mock.patch.object(wb.core, "INV_ROOT", invs), \
+                 mock.patch.object(wb.core, "_common_export_args", return_value=[]), \
+                 mock.patch.object(wb.jobs, "_spawn", side_effect=lambda p: spawned.append(p)):
                 jid_per = wb.extend_entities("inv-meta-1", earliest=str(T_OCT15),
                                              values=["198.51.100.41"], update_meta=True)
             job_per = json.loads((inv / "jobs" / jid_per / "job.json").read_text(encoding="utf-8"))
@@ -907,9 +907,9 @@ class ExtendBackwardsTests(unittest.TestCase):
             per_eg = next(eg for eg in case_per["seeds"][0]["extra_groups"] if not eg.get("done"))
             self.assertFalse(per_eg.get("update_inv_earliest"))
 
-            with mock.patch.object(wb, "INV_ROOT", invs), \
-                 mock.patch.object(wb, "_common_export_args", return_value=[]), \
-                 mock.patch.object(wb, "_spawn", side_effect=lambda p: spawned.append(p)):
+            with mock.patch.object(wb.core, "INV_ROOT", invs), \
+                 mock.patch.object(wb.core, "_common_export_args", return_value=[]), \
+                 mock.patch.object(wb.jobs, "_spawn", side_effect=lambda p: spawned.append(p)):
                 jid_per_res = wb.extend_entities("inv-meta-1")
             job_per_res = json.loads((inv / "jobs" / jid_per_res / "job.json").read_text(encoding="utf-8"))
             argv_per_res = job_per_res["steps"][0]["argv"]
@@ -939,8 +939,8 @@ class ExtendBackwardsTests(unittest.TestCase):
                 pg.cmd_extend(_exec_args(ed, earliest=T_NOV01))
             gids = pg.seed_all_groups(pg.case_load(ed)["seeds"][0])
             self.assertEqual(len(gids), 2)
-            with mock.patch.object(wb, "INV_ROOT", invs), \
-                 mock.patch.object(wb, "_report_job", return_value=None):
+            with mock.patch.object(wb.core, "INV_ROOT", invs), \
+                 mock.patch.object(wb.entities, "_report_job", return_value=None):
                 wb.delete_entities("inv-del-ext", values=["198.51.100.41"])
             for g in gids:
                 self.assertFalse((ed / "groups" / g).exists())

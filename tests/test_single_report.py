@@ -214,17 +214,17 @@ class JobsEndWithReportTest(unittest.TestCase):
         from app.services import workbench as wb
         cls.wb = wb
         cls.tmp = tempfile.TemporaryDirectory()
-        cls._root = wb.INV_ROOT
-        wb.INV_ROOT = Path(cls.tmp.name) / "investigations"
-        cls.d = wb.INV_ROOT / "case"
+        cls._root = wb.core.INV_ROOT
+        wb.core.INV_ROOT = Path(cls.tmp.name) / "investigations"
+        cls.d = wb.core.INV_ROOT / "case"
         (cls.d / "jobs").mkdir(parents=True)
         (cls.d / "entities").mkdir()
         (cls.d / "entities" / "case.json").write_text(json.dumps({"seeds": [{"value": "203.0.113.9"}]}))
         (cls.d / "investigation.json").write_text(json.dumps({"slug": "case", "name": "Case", "earliest": "-7d"}))
         inst = {"name": "x", "base": "https://splunk.example", "locale": "en-US"}
-        cls.patches = [mock.patch.object(wb, "_spawn", lambda jd: None),
-                       mock.patch.object(wb, "_instance", lambda d: inst),
-                       mock.patch.object(wb, "_common_export_args", lambda d: ["--base", inst["base"]])]
+        cls.patches = [mock.patch.object(wb.jobs, "_spawn", lambda jd: None),
+                       mock.patch.object(wb.core, "_instance", lambda d: inst),
+                       mock.patch.object(wb.core, "_common_export_args", lambda d: ["--base", inst["base"]])]
         for p in cls.patches:
             p.start()
 
@@ -232,7 +232,7 @@ class JobsEndWithReportTest(unittest.TestCase):
     def tearDownClass(cls):
         for p in cls.patches:
             p.stop()
-        cls.wb.INV_ROOT = cls._root
+        cls.wb.core.INV_ROOT = cls._root
         cls.tmp.cleanup()
 
     def last_step(self, jid, d=None):
@@ -253,7 +253,7 @@ class JobsEndWithReportTest(unittest.TestCase):
         self.assert_report(self.wb._analysis_steps(self.d / "network" / "x")[-1])
 
     def test_removing_every_value_keeps_the_network_report(self):
-        d = self.wb.INV_ROOT / "case2"
+        d = self.wb.core.INV_ROOT / "case2"
         (d / "jobs").mkdir(parents=True)
         (d / "entities").mkdir()
         (d / "entities" / "case.json").write_text(json.dumps({"seeds": [{"value": "203.0.113.9"}]}))
@@ -287,11 +287,11 @@ class PageTest(unittest.TestCase):
         cls.wb = wb
         cls.tmp = tempfile.TemporaryDirectory()
         cls._paths = (_db.DB_PATH, _sess.COOKIE_DIR)
-        cls._root = wb.INV_ROOT
-        wb.INV_ROOT = Path(cls.tmp.name) / "investigations"
+        cls._root = wb.core.INV_ROOT
+        wb.core.INV_ROOT = Path(cls.tmp.name) / "investigations"
         cls.app = create_app(data_dir=cls.tmp.name)
         cls.token = cls.app.config["VOYAGER_TOKEN"]
-        d = wb.INV_ROOT / "case"
+        d = wb.core.INV_ROOT / "case"
         (d / "jobs").mkdir(parents=True)
         (d / "entities").mkdir()
         (d / "entities" / "case.json").write_text(json.dumps({"seeds": [{"value": "203.0.113.9"}]}))
@@ -303,7 +303,7 @@ class PageTest(unittest.TestCase):
         from app.models import database as _db
         from app.services import session as _sess
         _db.DB_PATH, _sess.COOKIE_DIR = cls._paths
-        cls.wb.INV_ROOT = cls._root
+        cls.wb.core.INV_ROOT = cls._root
         cls.tmp.cleanup()
 
     def page(self):
@@ -352,8 +352,8 @@ class ReviewFixTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         root = Path(self.tmp.name) / "investigations"
-        for p in (mock.patch.object(wb, "INV_ROOT", root), mock.patch.object(wb, "_spawn", lambda jd: None),
-                  mock.patch.object(wb, "_instance", lambda d: None)):
+        for p in (mock.patch.object(wb.core, "INV_ROOT", root), mock.patch.object(wb.jobs, "_spawn", lambda jd: None),
+                  mock.patch.object(wb.core, "_instance", lambda d: None)):
             p.start()
             self.addCleanup(p.stop)
         self.d = root / "case"

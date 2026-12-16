@@ -442,7 +442,7 @@ class WorkbenchTest(unittest.TestCase):
         (d / "network" / "network-old" / "requests.jsonl.gz").write_bytes(b"")
         (d / "network" / "network-new").mkdir(parents=True)
         sqlite3.connect(d / "network" / "network-new" / "stream.db").close()
-        with unittest.mock.patch.object(wb, "INV_ROOT", root), unittest.mock.patch.object(wb, "_spawn", lambda jd: None):
+        with unittest.mock.patch.object(wb.core, "INV_ROOT", root), unittest.mock.patch.object(wb.jobs, "_spawn", lambda jd: None):
             old = json.loads((d / "jobs" / wb.reanalyze_network("case-1", "network-old") / "job.json").read_text())
             self.assertIn("Payload analysis", [s["name"] for s in old["steps"]])
             new = json.loads((d / "jobs" / wb.reanalyze_network("case-1", "network-new") / "job.json").read_text())
@@ -458,7 +458,7 @@ class WorkbenchTest(unittest.TestCase):
         d = root / "case-1"
         d.mkdir(parents=True)
         (d / "investigation.json").write_text(json.dumps({"slug": "case-1", "earliest": "-7d"}))
-        with unittest.mock.patch.object(wb, "INV_ROOT", root), unittest.mock.patch.object(wb, "_spawn", lambda jd: None),                 unittest.mock.patch.object(wb, "_common_export_args", lambda d: ["--base", "https://s", "--max-jobs", "2"]):
+        with unittest.mock.patch.object(wb.core, "INV_ROOT", root), unittest.mock.patch.object(wb.jobs, "_spawn", lambda jd: None),                 unittest.mock.patch.object(wb.core, "_common_export_args", lambda d: ["--base", "https://s", "--max-jobs", "2"]):
             first = wb.start_network("case-1", "index=web", "", {"src": "clientip"}, "-3d", "-1d", "4h", "web")
             wb._modify_job(d / "jobs" / first, lambda j: j.update(status="done"))
             run = next(r for r in wb.get_investigation("case-1")["network"] if r["job"] == first)

@@ -62,9 +62,9 @@ class OpeningTest(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         root = Path(self.tmp.name) / "investigations"
         inst = {"base": "https://splunk.example", "locale": "en-US"}
-        for p in (mock.patch.object(wb, "INV_ROOT", root), mock.patch.object(wb, "_spawn", lambda jd: None),
-                  mock.patch.object(wb, "_instance", lambda d: inst),
-                  mock.patch.object(wb, "_common_export_args", lambda d: ["--base", inst["base"]])):
+        for p in (mock.patch.object(wb.core, "INV_ROOT", root), mock.patch.object(wb.jobs, "_spawn", lambda jd: None),
+                  mock.patch.object(wb.core, "_instance", lambda d: inst),
+                  mock.patch.object(wb.core, "_common_export_args", lambda d: ["--base", inst["base"]])):
             p.start()
             self.addCleanup(p.stop)
         self.d = root / "case"

@@ -173,9 +173,9 @@ class WorkbenchExtendToNowTests(unittest.TestCase):
             with mock.patch.object(pg, "run_export", side_effect=fake):
                 pg.cmd_seeds(_seed_args(ed, [IP], T_NOV01, T_DEC01))
             spawned = []
-            with mock.patch.object(wb, "INV_ROOT", invs), \
-                 mock.patch.object(wb, "_common_export_args", return_value=[]), \
-                 mock.patch.object(wb, "_spawn", side_effect=spawned.append), \
+            with mock.patch.object(wb.core, "INV_ROOT", invs), \
+                 mock.patch.object(wb.core, "_common_export_args", return_value=[]), \
+                 mock.patch.object(wb.jobs, "_spawn", side_effect=spawned.append), \
                  mock.patch.object(wb.time, "time", return_value=T_DEC15 + 0.7):
                 jid = wb.extend_entities("inv-now", to_now=True)
             steps = json.loads((inv / "jobs" / jid / "job.json").read_text(encoding="utf-8"))["steps"]
@@ -189,9 +189,9 @@ class WorkbenchExtendToNowTests(unittest.TestCase):
 
             # the clock moved on: a new "Extend to now" is refused while that interval is unfinished, and
             # Finish resumes it with the end it recorded
-            with mock.patch.object(wb, "INV_ROOT", invs), \
-                 mock.patch.object(wb, "_common_export_args", return_value=[]), \
-                 mock.patch.object(wb, "_spawn", side_effect=spawned.append), \
+            with mock.patch.object(wb.core, "INV_ROOT", invs), \
+                 mock.patch.object(wb.core, "_common_export_args", return_value=[]), \
+                 mock.patch.object(wb.jobs, "_spawn", side_effect=spawned.append), \
                  mock.patch.object(wb.time, "time", return_value=T_DEC15 + 9 * 86400):
                 n_jobs = len(spawned)
                 with self.assertRaises(RuntimeError) as cm:
@@ -226,9 +226,9 @@ class WorkbenchExtendToNowTests(unittest.TestCase):
                                                             "latest": T_DEC01, "chunk": "1d", "windows": orig}),
                                                 encoding="utf-8")
             spawned = []
-            with mock.patch.object(wb, "INV_ROOT", invs), \
-                 mock.patch.object(wb, "_common_export_args", return_value=[]), \
-                 mock.patch.object(wb, "_spawn", side_effect=spawned.append), \
+            with mock.patch.object(wb.core, "INV_ROOT", invs), \
+                 mock.patch.object(wb.core, "_common_export_args", return_value=[]), \
+                 mock.patch.object(wb.jobs, "_spawn", side_effect=spawned.append), \
                  mock.patch.object(wb.time, "time", return_value=T_DEC05 + 0.4):
                 j2 = wb.extend_network("inv-net-now", jid, to_now=True)
             m = json.loads((pull / "manifest.json").read_text(encoding="utf-8"))
@@ -245,9 +245,9 @@ class WorkbenchExtendToNowTests(unittest.TestCase):
             _ended(inv, j2)
 
             # a later "now" while those windows are unfinished is refused; Finish resumes the recorded end
-            with mock.patch.object(wb, "INV_ROOT", invs), \
-                 mock.patch.object(wb, "_common_export_args", return_value=[]), \
-                 mock.patch.object(wb, "_spawn", side_effect=spawned.append), \
+            with mock.patch.object(wb.core, "INV_ROOT", invs), \
+                 mock.patch.object(wb.core, "_common_export_args", return_value=[]), \
+                 mock.patch.object(wb.jobs, "_spawn", side_effect=spawned.append), \
                  mock.patch.object(wb.time, "time", return_value=T_DEC15):
                 with self.assertRaises(RuntimeError):
                     wb.extend_network("inv-net-now", jid, to_now=True)
@@ -281,9 +281,9 @@ class WorkbenchExtendToNowTests(unittest.TestCase):
                 with self.assertRaises(SystemExit):
                     pg.cmd_extend(_exec_args(ed, earliest=T_NOV01))
             spawned = []
-            with mock.patch.object(wb, "INV_ROOT", invs), \
-                 mock.patch.object(wb, "_common_export_args", return_value=[]), \
-                 mock.patch.object(wb, "_spawn", side_effect=spawned.append):
+            with mock.patch.object(wb.core, "INV_ROOT", invs), \
+                 mock.patch.object(wb.core, "_common_export_args", return_value=[]), \
+                 mock.patch.object(wb.jobs, "_spawn", side_effect=spawned.append):
                 with self.assertRaises(RuntimeError) as cm:
                     wb.extend_entities("inv-now", to_now=True)
             self.assertIn("earlier", str(cm.exception))

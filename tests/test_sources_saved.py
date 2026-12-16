@@ -181,15 +181,15 @@ class StructureRoutesTest(unittest.TestCase):
         cls._paths = (_db.DB_PATH, _sess.COOKIE_DIR)
         from app import create_app
         from app.services import workbench as wb
-        cls.wb, cls._inv_root, cls._spawn = wb, wb.INV_ROOT, wb._spawn
-        wb.INV_ROOT = Path(cls.tmp.name) / "investigations"
+        cls.wb, cls._inv_root, cls._spawn = wb, wb.core.INV_ROOT, wb._spawn
+        wb.core.INV_ROOT = Path(cls.tmp.name) / "investigations"
         cls.spawned = []
-        wb._spawn = cls.spawned.append
+        wb.jobs._spawn = cls.spawned.append
         cls.app = create_app(data_dir=cls.tmp.name)
         cls.token = cls.app.config["VOYAGER_TOKEN"]
         cls.inv = wb.create_investigation("Case one", "-7d", "now")["slug"]
-        release1_case(wb.INV_ROOT / cls.inv)
-        structure_job.main(["--inv", str(wb.INV_ROOT / cls.inv), "--data-dir", cls.tmp.name])
+        release1_case(wb.core.INV_ROOT / cls.inv)
+        structure_job.main(["--inv", str(wb.core.INV_ROOT / cls.inv), "--data-dir", cls.tmp.name])
 
     @classmethod
     def tearDownClass(cls):
@@ -197,7 +197,7 @@ class StructureRoutesTest(unittest.TestCase):
         from app.services import session as _sess
         _db.DB_PATH, _sess.COOKIE_DIR = cls._paths
         cls.vs.SETTINGS_PATH = cls._orig
-        cls.wb.INV_ROOT, cls.wb._spawn = cls._inv_root, cls._spawn
+        cls.wb.core.INV_ROOT, cls.wb.jobs._spawn = cls._inv_root, cls._spawn
         cls.tmp.cleanup()
 
     def c(self, token=True):
@@ -215,7 +215,7 @@ class StructureRoutesTest(unittest.TestCase):
         r = self.c().post(f"/api/inv/{self.inv}/structure")
         self.assertEqual(r.status_code, 200, r.get_data(as_text=True))
         jid = r.get_json()["job"]
-        job = json.loads((self.wb.INV_ROOT / self.inv / "jobs" / jid / "job.json").read_text())
+        job = json.loads((self.wb.core.INV_ROOT / self.inv / "jobs" / jid / "job.json").read_text())
         argv = job["steps"][0]["argv"]
         self.assertEqual(argv[1:3], ["-m", "voyager.sources.structure_job"])
         self.assertEqual(argv[argv.index("--data-dir") + 1], str(Path(self.tmp.name)))
