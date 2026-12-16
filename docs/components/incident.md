@@ -120,8 +120,8 @@ events a module consumes. An event a family raised on (`error`) or too large to 
 each candidate as its own `an_cov` row, never as a clean scan (#37); so is one no family reads (`not_read`) that
 matches the module's `unread_hint` (its own records' format), so a format the module cannot read is not measured,
 never a verified zero, and so is a record the module's `observe` returns an `UNREAD` key for (`lacking`: its own
-record without a field it needs). A module overrides `wants` to make only its own records eligible; a record it wants
-must also pass its prefilter, so every wanted record is kept and read. A declaration attribute that raises when read
+record without a field it needs). A module overrides `wants` to make only its own records eligible; its prefilter must
+match every record it wants (whatever the layout), so every wanted record is kept and read. A declaration attribute that raises when read
 rejects the module once at discovery, and it is never read again (#56).
 Both regular expressions are compiled at discovery: one that does not compile rejects the module there, logged, and
 its coverage row reads failed, "unavailable" (#56). Each module's hooks in the sink (`may_keep`, `unread_is_mine`,

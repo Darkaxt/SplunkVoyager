@@ -457,6 +457,52 @@ class AuditRoundFourTest(_Case):
         for rows in ([start, use, end], [start, end, use]):
             self.no_session_claim(rows, coverage="verified_zero")
 
+    def md_of(self, records, form):
+        self.setUp()
+        self.pull("a", [ev(r, form) for r in records])
+        return self.report()
+
+    def test_53_conflicting_marks_at_one_instant_never_decide_by_row_order(self):
+        a, b = "198.51.100.10", "203.0.113.10"
+        start_a, start_b = rec(0, "user.session.start", ip=a, session=SID), rec(0, "user.session.start", ip=b,
+                                                                                 session=SID)
+        end, use_b = rec(0, "user.session.end", ip=a, session=SID), rec(60, "session.reuse", ip=b, session=SID)
+        later = [rec(120, "user.session.start", ip=a, session=SID), rec(180, "session.reuse", ip=b, session=SID)]
+        for name, one, two in (("start and end", [start_a, end], [end, start_a]),
+                               ("two origins", [start_a, start_b], [start_b, start_a])):
+            for tail, claim in (([use_b], False), ([use_b] + later, True)):
+                for form in FORMS:
+                    with self.subTest(case=name, claim=claim, form=form):
+                        first, second = self.md_of(one + tail, form), self.md_of(two + tail, form)
+                        self.assertEqual(first, second)          # the row order of one instant decides nothing
+                        if claim:                            # an unambiguous later open is followed again
+                            self.assertIn("Session of alice@example.net used from a new address in main", first)
+                            self.assertIn("opened from 198.51.100.10, then used from 203.0.113.10\n", first)
+                        else:
+                            self.assertNotIn("Session of", first)
+
+    def test_49_layouts_key_orders_and_indented_json_read_alike(self):
+        for flat in (True, False):
+            for session_first in (False, True):
+                for indent in (None, 2):
+                    records = []
+                    for r in (rec(0, "user.session.start", session=SID, flat=flat),
+                              rec(60, "token.refresh", ip="203.0.113.10", session=SID, token_id=TOK, flat=flat)):
+                        d = json.loads(r[1])
+                        if session_first:                    # the session key before eventType
+                            d = {**{k: v for k, v in d.items() if k != "eventType"}, "eventType": d["eventType"]}
+                        records.append((r[0], json.dumps(d, indent=indent) if indent else json.dumps(d)))
+                    for form in FORMS:
+                        with self.subTest(flat=flat, session_first=session_first, indent=indent, form=form):
+                            for r in records:
+                                e = ev(r, form)
+                                if self.identity.wants(abase.reading_status(e)[0]):
+                                    self.assertTrue(self.identity.may_keep(e["_raw"]))
+                            md = self.md_of(records, form)
+                            self.assertIn("### E1: Session of alice@example.net used from a new address in main", md)
+                            self.assertIn("- **Coverage: identity**: complete (eligible 2, scanned 2, skipped 0, "
+                                          "failed 0).", md)
+
     def test_54_the_why_text_says_after_only_for_strictly_earlier_denials(self):
         cases = (([rec(0, MFA, result="FAILURE", uuid=f"e-0{i}") for i in range(1, 6)] + [rec(0, MFA)],
                   "an MFA challenge accepted at the same time as denied ones"),

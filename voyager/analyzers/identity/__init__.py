@@ -21,10 +21,11 @@ OUTCOME = {"success": "success", "allow": "success", "failure": "failure", "deny
 # one account's MFA challenges in one source more than an hour apart are separate episodes (a time window, not a cap)
 EPISODE_GAP = 3600.0
 # the provider's record shape: the pinned pipeline's eventType of a sign-in or session, its authenticationContext,
-# or its eventType beside a session key (the App family's session names, flat), in either order
+# or an eventType key and a session key (the App family's session names, flat) each present anywhere in the text,
+# checked independently, so key order, line breaks and indentation never matter
 _SESSION_KEY = r'"session(?:_?id|\.id)?"\s*:'
 SHAPE = (r'"eventType"\s*:\s*"user\.(?:authentication|session)\.|authenticationContext'
-         rf'|"eventType"\s*:[^\n]*{_SESSION_KEY}|{_SESSION_KEY}[^\n]*"eventType"\s*:')
+         rf'|(?s:"eventType"\s*:(?=.*?{_SESSION_KEY})|{_SESSION_KEY}(?=.*?"eventType"\s*:))')
 
 
 def _plural(n, word):
@@ -75,9 +76,8 @@ class Identity(Analyzer):
 
     def wants(self, r):
         """Only the provider's identity records are eligible: a reading of another record (an application line
-        that mentions a session) is not this module's at all. A wanted record is always one the module may keep
-        (its prefilter), so every record it wants is kept and read (#49)."""
-        return super().wants(r) and self._typed(r["fields"]) is not None and self.may_keep(r["raw"])
+        that mentions a session) is not this module's at all."""
+        return super().wants(r) and self._typed(r["fields"]) is not None
 
     def observe(self, con, run, r):
         f = r["fields"]
@@ -205,7 +205,9 @@ class Identity(Analyzer):
         """Per source, account and session, in order, each opening its own span (a new start replaces it, an end
         closes it whatever its result): the uses after that opening from an IP address other than its own. A use at
         the very instant of an open or an end is ambiguous whatever the row order: it never supports a claim (#53),
-        and neither does an open or a use without an IP address."""
+        and neither does an open or a use without an IP address. Marks of one instant that conflict (an open with
+        an end, or opens from different origins) have no order to tell them apart: the session has no known origin
+        until the next unambiguous open."""
         out = []
         rows = [o for o in seen if o["keys"]["session"] and o["body"]["step"] in ("start", "end", "use")]
         for group in self._groups(rows, lambda o: (o["body"]["idx"], o["body"]["st"], o["keys"]["principal"],
@@ -216,9 +218,10 @@ class Identity(Analyzer):
                 if batch is None or marks:
                     if new:
                         out.append(self._span(opened, new))
-                    new = []
-                    for o in marks:                             # its opens and ends in arrival order; uses ignored
-                        opened = o if o["body"]["step"] == "start" else None
+                    new = []                                    # the instant's own uses are ignored
+                    starts = [o for o in marks if o["body"]["step"] == "start"]
+                    one = len(starts) == len(marks) and len({o["body"]["client"] for o in starts}) == 1
+                    opened = starts[-1] if one else None        # only ends, or conflicting marks: no origin
                     continue
                 origin = opened["body"]["client"] if opened is not None else None
                 new += [o for o in batch if origin and o["body"]["client"] and o["body"]["client"] != origin]

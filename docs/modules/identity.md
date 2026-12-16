@@ -33,10 +33,11 @@ Fixture values are all invented. Each fixture has checked-in plain, explicitly m
 
 Wired as the built-in typed module `voyager/analyzers/identity` (4i). It reads the App family's identity-provider
 records through `read_view` (plain and encoded forms read the same). Its prefilter is the provider's record shape
-(an `eventType` of `user.authentication.` or `user.session.`, `authenticationContext`, or an `eventType` beside a flat
-session key such as `session_id`, in either order), matched on the raw text and on the shared decoder's views before
-anything is read, so a line that only holds a word like "session" costs no reading and is not eligible (#49). `wants`
-also requires that prefilter, so every record the module wants is one it keeps and reads, flat or nested. The step comes only from the structured `eventType` field (App `event`; the App
+(an `eventType` of `user.authentication.` or `user.session.`, `authenticationContext`, or an `eventType` key and a
+flat session key such as `session_id`, each checked on its own anywhere in the text, so key order, line breaks and
+indentation never matter), matched on the raw text and on the shared decoder's views before anything is read, so a
+line that only holds a word like "session" costs no reading and is not eligible, and every record the module wants
+is one it keeps and reads, flat or nested (#49). The step comes only from the structured `eventType` field (App `event`; the App
 family's sign-in reading also takes its action from `eventType` when present, so no other action-like key overrides
 it), and the body records `classified_by: eventType` (#52). The MFA step is `user.authentication.auth_via_mfa` with
 an explicit `outcome.result`; a session opens on a successful `user.session.start` and ends on `user.session.end`
@@ -59,7 +60,9 @@ distinct acceptance of that instant is counted, with their addresses (#54). Each
 span until the next open or an end: a use counts only within it, after the open, by the same account in the same
 source, from an IP address other than the open's. Only values that parse as IP addresses take part (compared in one
 spelling, IPv6 compressed): an open or a use without one makes no claim. A use at the very instant of an open or an
-end is ambiguous whatever the row order and never supports a claim (#53). A record no family reads (SAML, for one) makes the module's coverage incomplete ("in a format no
+end is ambiguous whatever the row order and never supports a claim. Marks of one instant that conflict (an open
+with an end, or opens from different origins) leave the session without a known origin until the next unambiguous
+open, so no later claim depends on their row order (#53). A record no family reads (SAML, for one) makes the module's coverage incomplete ("in a format no
 family reads"), never a verified zero; events its prefilter rules out are not counted as seen.
 
 Findings (through `collect.module_step`, told in their log source, phase from `phases.RULE_PHASE`):
