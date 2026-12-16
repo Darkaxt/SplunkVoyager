@@ -2,8 +2,9 @@
 from __future__ import annotations
 
 import re
+from ipaddress import ip_address
 
-from voyager.families.base import Family, clean, norm
+from voyager.families.base import SKIP, Family, clean, norm
 from voyager.families.base import cached_token as token
 
 _IP = ("<ipv4>", "<ipv6>")
@@ -106,7 +107,7 @@ class Network(Family):
                               "duration", "conn_state", "history"})
 
     _FLAT_KEYS = _NATIVE_KEYS | {"time", "timestamp"}
-    _ZEEK_ENDPOINTS = frozenset({"id_orig_h", "id_resp_h"})
+    _ZEEK_ENDPOINTS = {"src_ip": "id_orig_h", "dest_ip": "id_resp_h"}
     _EPOCH = re.compile(r"[0-9]{1,14}(?:\.[0-9]{1,15})?")
 
     def map_key(self, key):
@@ -119,17 +120,33 @@ class Network(Family):
                 return self._map.get(normalized)  # Keep explicit paths such as event.duration, not suffix fallback.
         return super().map_key(key)
 
+    def _native_endpoints_agree(self, mapped, pairs):
+        selected = {}
+        native_roles = set()
+        for i, field, key in mapped:
+            if field not in self._ZEEK_ENDPOINTS:
+                continue
+            value = clean(pairs[i][1])
+            if value.lower() in SKIP:
+                continue
+            try:
+                address = ip_address(value)
+            except ValueError:
+                return False
+            # The first nonempty value per role is the one Family.parse will select.
+            if selected.setdefault(field, address) != address:
+                return False
+            if "[" not in key and norm(key) == self._ZEEK_ENDPOINTS[field]:
+                native_roles.add(field)
+        return native_roles == self._ZEEK_ENDPOINTS.keys()
+
     def _plan(self, pairs, fmt):
         mapped, unmapped = super()._plan(pairs, fmt)
         native = [(entry, norm(entry[2])) for entry in mapped if norm(entry[2]) in self._NATIVE_KEYS]
         if not native:
             return mapped, unmapped
-        zeek = self._ZEEK_ENDPOINTS <= {
-            norm(key) for i, canon, key in mapped
-            if canon in ("src_ip", "dest_ip") and token(clean(pairs[i][1])) in _IP
-        }
         explicit = [entry for entry in mapped if norm(entry[2]) not in self._NATIVE_KEYS]
-        if zeek:
+        if self._native_endpoints_agree(mapped, pairs):
             explicit.extend(entry for entry, key in native
                             if key != "ts" or self._EPOCH.fullmatch(clean(pairs[entry[0]][1])))
         return tuple(explicit), unmapped

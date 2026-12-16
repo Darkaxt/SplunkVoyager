@@ -113,7 +113,6 @@ def test_identity_of_unimplemented_evidence(name, family, expected):
 
 
 @pytest.mark.parametrize(("name", "family"), (("read-request", "app"), ("sudo", "unix"), ("4672", "windows")))
-@pytest.mark.xfail(strict=True, reason="Shared reader does not dispatch whole-record decoded views yet (#29)")
 def test_public_reader_encoding_parity(name, family):
     parser, plain = read({"_raw": _raw(name)}, family)
     assert parser is not None

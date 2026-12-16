@@ -151,6 +151,24 @@ def test_invalid_native_timestamp_cannot_shadow_explicit_timestamp(endpoints, ke
     assert values["time"] == "2026-01-01T00:00:00Z"
 
 
+@pytest.mark.parametrize("native_first", (False, True))
+@pytest.mark.parametrize("same_pair", (False, True))
+def test_native_fields_require_agreement_with_selected_endpoint_pair(native_first, same_pair):
+    src, dst = ("192.0.2.1", "192.0.2.2") if same_pair else ("192.0.2.3", "192.0.2.4")
+    generic = f"src={src} dst={dst}"
+    native = "id.orig_h=192.0.2.1 id.resp_h=192.0.2.2"
+    endpoints = f"{native} {generic}" if native_first else f"{generic} {native}"
+    raw = (f"{endpoints} proto=udp ts=1772694063.125 event.duration=450000 duration=0.25 "
+           "query=files.example.com qtype_name=A rcode_name=NOERROR conn_state=SF history=Dd")
+    _, values = read({"_raw": raw}, "network")
+    expected_pair = ("192.0.2.1", "192.0.2.2") if native_first else (src, dst)
+    assert (values["src_ip"], values["dest_ip"]) == expected_pair
+    assert values["duration_ns"] == "450000"
+    native_fields = {"domain": "files.example.com", "dns_type": "A", "dns_rcode": "NOERROR",
+                     "duration_seconds": "0.25", "conn_state": "SF", "conn_history": "Dd", "time": "1772694063.125"}
+    assert {key: values[key] for key in native_fields if key in values} == (native_fields if same_pair else {})
+
+
 def test_sampler_runs_one_decoder_walk_for_all_families(monkeypatch):
     calls = []
     original = encoded.views
