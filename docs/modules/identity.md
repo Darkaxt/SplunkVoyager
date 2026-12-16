@@ -25,3 +25,26 @@ Use one typed observation per source event in the existing family-reading pass. 
 | Directory logon and validation | Same Elastic pin: `packages/system/data_stream/security/elasticsearch/ingest_pipeline/standard.yml`; `_dev/test/pipeline/test-security-windows2012r2-logon.json`, `test-security-windows2012-{4768,4769,4776}.json` and their `-expected.json` partners; `test-4627.json[-expected.json]` | Reuse `winlog.event_id` and `winlog.event_data` shape, `TargetUserName` vs `SubjectUserName`, address, service and status/substatus fields; project the same names to KV for failed and explicit-credential logons. | Device, actor and target can be missing; source-IP inference from a workstation name is not safe. Event-scoped 4776 `PackageName` is the only parser addition; 4627 groups still need event-specific extraction. |
 
 Fixture values are all invented. Each fixture has checked-in plain, explicitly marked Base64 and URL-quoted wire forms; tests check their equivalence and exercise malformed and oversized wrappers independently. The harness exercises the shared decoder before parsing. The two direct `family.parse` XFAILs bypass shared dispatch and describe only those internal calls; public-path encoding parity is checked at integration through the reader and sampler. In integration, normalize once in the existing pass, choose one observation for the original record/provenance, and index only evidence-bearing rows by principal/time and scoped session. Do not schedule independent store scans. Keep these questions in the main report: Was this fresh authentication or reuse? Did MFA challenge, succeed, deny, or get bypassed? Who acted as whom, through which client or relying party, and did a privilege assignment follow?
+
+## Integration (module 1)
+
+Wired as the built-in typed module `voyager/analyzers/identity` (4i). It reads the App family's identity-provider
+records through `read_view` (plain and encoded forms read the same) and decides the step from the action's words
+(OCSF Authentication activities; the provider pipeline's event types): MFA, sign-in or session use. The outcome comes
+only from the record's own words (denied, rejected, failed; verified, success, accepted); a missing MFA field is
+never a bypass. It keeps MFA steps as `authentication` and events that carry a session as `session_use`, keyed by
+principal (lower case) and the session's investigation-scoped HMAC reference (`Analyzer.scoped`); the raw session
+identifier is never stored or shown. Plain and decoded copies of one record count once.
+
+Findings (through `collect.module_step`, told in their log source, phase from `phases.RULE_PHASE`):
+
+| Rule | Title | Severity, phase |
+| --- | --- | --- |
+| `identity.mfa_after_denials` | MFA accepted for <account> after N denied attempts | high, valid accounts |
+| `identity.mfa_denied` | MFA denied for <account> | medium, guessing |
+| `identity.session_new_address` | Session of <account> used from new addresses | high, valid accounts |
+
+Not wired yet (gaps above): Windows authentication (the logons and Kerberos analysis already tell 4624, 4625, 4648,
+4768, 4769 and 4776, so it is said once), 4627 group assignment and typed MFA factor or policy fields (parser
+gaps), nested provider JSON (SAML records are not read), relationships/facts. Identity findings never start an
+automatic search; auto-expansion stays leaked passwords only. Reuse credit: the table above.

@@ -177,10 +177,11 @@ def _texts(v, what):
 def module_step(a, f):
     """One module finding as an incident step (the dict network.findings and the Kerberos steps give, which the
     episode model, attribution, report and exports read). A module finding: rule, title, severity (high, medium,
-    low), t0 (an epoch from 1970 to 9999, or an explicit None) required; t1, idx and st (where its evidence was logged), accounts, hosts,
-    addresses, count, criterion, detail, time_kind (temporal's point, recurring, valid_interval, unknown) optional.
-    An absent t1 stays absent (an unbounded finding never reads as bounded); a time_kind that is not one of those
-    words is dropped and the derived kind applies (point with a t0, else unknown). Anything else is not carried. ValueError when it does not have that shape."""
+    low), t0 (an epoch from 1970 to 9999, or an explicit None) required; t1, idx and st (where its evidence was
+    logged), accounts, hosts, addresses, count, criterion, detail, time_kind (temporal's point, recurring,
+    valid_interval, unknown) optional. An absent t1 stays absent (an unbounded finding never reads as bounded); a
+    time_kind that is not one of those words is dropped and the derived kind applies (point with a t0, else unknown).
+    Anything else is not carried. ValueError when it does not have that shape."""
     if not isinstance(f, dict):
         raise ValueError("a finding is not an object")
     rule, title, sev = f.get("rule"), f.get("title"), f.get("severity")

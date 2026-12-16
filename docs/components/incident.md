@@ -97,8 +97,8 @@ inside `read_view`. The forwarded Windows XML, the forwarded DNS header and App 
 `decoded:1` with one decode each.
 
 `families.read` keeps its external `(family, fields)` tuple as a wrapper over it. `base.reading(event)` turns a read
-view into the dict a typed analyzer gets: `t`, `st`, `host`, `raw`, `eid`, `ref`, `family`, `event_type`, `fields`,
-`src`, `view`. `event_type` is the family's `event_type(fields)` as text, `UNKNOWN_TYPE` (`""`) when it names none.
+view into the dict a typed analyzer gets: `t`, `idx`, `st`, `host`, `raw`, `eid`, `ref`, `family`, `event_type`,
+`fields`, `src`, `view` (`idx` and `st` say where the event was logged, for a finding's source). `event_type` is the family's `event_type(fields)` as text, `UNKNOWN_TYPE` (`""`) when it names none.
 A consumer with `None` for a family takes the unknown type too; one listing types does not.
 `base.reading_status(event)` gives `(reading or None, status)`, so the sink can tell an event no family reads
 (`not_read`, an ordinary non-match) from one that could not be read.
@@ -129,6 +129,7 @@ only as `oversized` or `not_read`, not as its own reason.
 | `an_evidence(eid PRIMARY KEY, ref, t, st, host, raw)` | the raw text of an event only when an observation cites it (`keep(..., cite=True)`) | `INSERT OR IGNORE`: two modules or two runs citing one event keep it once |
 | `an_cov(analyzer, run, family, event_type, view, n)` | per analyzer and run: events seen (`view = 'seen'`), observed per family/type/view, could not be read (`error`, `oversized`), or `failed` | written in the window's transaction (`RawSink.on_commit`) |
 | `an_win(analyzer, run, n)` `WITHOUT ROWID` | one per committed window a typed analyzer was in the pull for, empty windows included | written in the window's transaction; a `window_parsers` window with no row was read without the module |
+| `an_key(id = 1, k)` | one row: the investigation's random key for `Analyzer.scoped(con, kind, value)`, an HMAC-SHA256 reference (16 hex) a module keeps instead of a session or token identifier | made on first use, never leaves `mapper.db`; not a run table, so pull deletion leaves it (it holds no event value) |
 
 Evidence identity: `eid = sha1(sourcetype, host, t, raw)[:12]`. Identical lines from two hosts or two sources are two
 evidence rows, each with its own host. `ref = sha1(t|raw)[:12]` is the anomaly hits' hash, kept as a column so
@@ -188,7 +189,10 @@ a module that raises or returns a wrong shape becomes failed coverage with a rea
 - module finding (what `findings(entities_dir)` returns): `rule`, `title`, `severity` (`high`, `medium`, `low`) and
   `t0` required (an epoch from 1970 to 9999, or an explicit None when it has no time; infinite, NaN or out of
   range is a wrong shape) (#39); `t1`, `idx` and `st` (where its evidence was logged), `accounts`, `hosts`,
-  `addresses` (lists of names), `count`, `criterion`, `detail`, `time_kind` optional; anything else is not carried;
+  `addresses` (lists of names), `count`, `criterion`, `detail`, `time_kind` optional; anything else is not carried.
+  An absent `t1` stays absent, so an unbounded finding never reads as bounded; a `time_kind` that is not one of
+  temporal's words (or not text) is dropped and the derived kind applies, and the finding is kept (SV Temporal's
+  rulings D3c, D2);
 - `collect.module_step` turns it into the incident step the episode model, attribution, report and exports read
   (the Kerberos steps' shape): `cat` = module name, `sev`, `source` = `idx · st` (or `st`, or "<title> analysis"),
   `hits`/`related`/`detections` empty, `time_kind`, `module`, and a unique `id` `m<n>`;
@@ -215,7 +219,7 @@ a module that raises or returns a wrong shape becomes failed coverage with a rea
 
 | Module | Mode, consumes (family: event types) | Kept kinds, keys | Relationships / findings |
 | --- | --- | --- | --- |
-| Identity, SSO, MFA (docs/modules/identity.md) | typed; windows: logon, ticket, validation, explicit-credential, 4627; app: authentication actions; directory | `authentication`, `session_assignment`; principal per realm, scoped session | actor -> target account, account -> application; fresh vs reused authentication, MFA deny/bypass only on explicit evidence, delegation followed by an assignment |
+| Identity, SSO, MFA (docs/modules/identity.md), wired (`voyager/analyzers/identity`) | typed; app: identity-provider sign-in, MFA and session actions (`consumes = {"app": None}`, filtered on the action's words); Windows authentication is left to the logons and Kerberos analysis | `authentication` (MFA steps), `session_use` (events with a session); principal, scoped session | findings: MFA accepted after denied attempts, MFA denied, a session used from new addresses; MFA bypass only on explicit evidence (none read today); no facts yet |
 | Secrets & privileged access (docs/modules/secrets.md) | typed; app: audit request/response; unix: sudo, su; windows: 4624 elevated, 4648, 4672, 4728, 4732 | `secret_operation` (request/response paired in the pull by store and request key), `privilege`; masked object, scoped session, request | actor -> masked object (operation, outcome), actor -> effective account; who gained or used privileges, linked to the secret operation only by the same scoped session or direct evidence |
 | DNS & flows (docs/modules/dns.md) | typed; network: resolver, flow state, allow, deny | `dns_query`, `flow`; client, resolved name | client -> name -> address, source -> destination; new destinations of a key entity |
 | Linux execution (docs/modules/linux.md) | typed; unix: program, command, audit records | `process_exec`; principal, session | account -> command on host |
