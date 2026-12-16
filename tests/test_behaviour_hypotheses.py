@@ -342,70 +342,89 @@ class StageDBehaviourAndHypothesesTests(unittest.TestCase):
         self.assertTrue(res_t["lead_line"].startswith("Unknown — the logs do not separate"))
         self.assertNotIn("do not separate", res_t["status_line"])        # the uncertainty is told once
 
-    def test_05_legitimate_unlock_reactivation_weighed_before_lockout_counts_as_compromise(self):
-        """Addition #2 (real mapper.db/auth_block -> incident.prepare -> workspace.save -> MD/HTML/PDF):
-          (a) Lockout -> legitimate unlock (4767) -> success: NOT stated as attack evidence on its own;
-              the benign or unknown verdict explicitly cites the unlock.
-          (b) Lockout -> success with NO unlock: still counts as compromise evidence."""
+    def _temporal_cov(self, te_cov: dict | None):
+        """Stage D sees `te_cov` as the case's temporal evidence coverage (a read or save failure replayed on the real
+        prepare -> save path); None changes nothing."""
+        import contextlib
+
+        from voyager.analyzers.incident import behaviour
+        if te_cov is None:
+            return contextlib.nullcontext()
+        orig = behaviour.build_behaviour_and_hypotheses
+
+        def build(ed, res, *a, **k):
+            res.setdefault("coverage", {})["temporal_evidence"] = dict(te_cov)
+            return orig(ed, res, *a, **k)
+
+        return mock.patch.object(behaviour, "build_behaviour_and_hypotheses", build)
+
+    def _lock_case(self, with_unlock: bool, te_cov: dict | None = None):
+        """test_05's lockout case through incident.prepare -> workspace.save; `te_cov` replaces the
+        temporal evidence coverage Stage D reads (#48)."""
         from voyager import mapper_store
         from voyager.analyzers import anomalies as anom_mod, incident
         from voyager.analyzers.auth import store as auth_store
         from voyager.analyzers.incident import workspace
 
-        def _run_lock_case(with_unlock: bool):
-            tmp = tempfile.mkdtemp()
-            self.addCleanup(shutil.rmtree, tmp, True)
-            inv = Path(tmp) / "inv"
-            ed = inv / "entities"
-            ed.mkdir(parents=True)
-            (inv / "investigation.json").write_text('{"slug":"lk","name":"Lock Case"}', encoding="utf-8")
-            (ed / "case.json").write_text('{"seeds":[{"value":"CORP\\\\user_lk"}]}', encoding="utf-8")
-            dbp = ed / "mapper.db"
-            con = sqlite3.connect(dbp)
-            con.executescript(mapper_store.SCHEMA)
-            auth_store.create(con)
-            con.executescript(anom_mod.SCHEMA)
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        inv = Path(tmp) / "inv"
+        ed = inv / "entities"
+        ed.mkdir(parents=True)
+        (inv / "investigation.json").write_text('{"slug":"lk","name":"Lock Case"}', encoding="utf-8")
+        (ed / "case.json").write_text('{"seeds":[{"value":"CORP\\\\user_lk"}]}', encoding="utf-8")
+        dbp = ed / "mapper.db"
+        con = sqlite3.connect(dbp)
+        con.executescript(mapper_store.SCHEMA)
+        auth_store.create(con)
+        con.executescript(anom_mod.SCHEMA)
 
-            t0 = 1700090000.0
-            rows = [
-                (t0, "ev_lk", {
-                    "t": t0, "sourcetype": "XmlWinEventLog:Security", "host": "dc01.example",
-                    "target_host": "dc01.example", "kind": "logon", "account": "CORP\\user_lk",
-                    "target": "CORP", "code": "4740 0x0", "result": "locked", "meaning": "account locked out",
-                    "ip": "198.51.100.22", "src_ip": "198.51.100.22", "src_host": "", "os_user": "",
-                    "via": "NTLM", "logon_id": "", "raw": "",
-                }),
-            ]
-            if with_unlock:
-                rows.append((t0 + 120.0, "ev_unlk", {
-                    "t": t0 + 120.0, "sourcetype": "XmlWinEventLog:Security", "host": "dc01.example",
-                    "target_host": "dc01.example", "kind": "account", "account": "CORP\\user_lk",
-                    "target": "CORP", "code": "4767 0x0", "result": "success", "meaning": "account unlocked",
-                    "ip": "", "src_ip": "", "src_host": "", "os_user": "",
-                    "via": "", "logon_id": "", "raw": "",
-                }))
-            rows.append((t0 + 300.0, "ev_ok", {
-                "t": t0 + 300.0, "sourcetype": "XmlWinEventLog:Security", "host": "app01.example",
-                "target_host": "app01.example", "kind": "logon", "account": "CORP\\user_lk",
-                "target": "CORP", "code": "4624 0x0", "result": "success", "meaning": "logon type 3",
+        t0 = 1700090000.0
+        rows = [
+            (t0, "ev_lk", {
+                "t": t0, "sourcetype": "XmlWinEventLog:Security", "host": "dc01.example",
+                "target_host": "dc01.example", "kind": "logon", "account": "CORP\\user_lk",
+                "target": "CORP", "code": "4740 0x0", "result": "locked", "meaning": "account locked out",
                 "ip": "198.51.100.22", "src_ip": "198.51.100.22", "src_host": "", "os_user": "",
-                "via": "NTLM", "logon_id": "0x901", "raw": "",
+                "via": "NTLM", "logon_id": "", "raw": "",
+            }),
+        ]
+        if with_unlock:
+            rows.append((t0 + 120.0, "ev_unlk", {
+                "t": t0 + 120.0, "sourcetype": "XmlWinEventLog:Security", "host": "dc01.example",
+                "target_host": "dc01.example", "kind": "account", "account": "CORP\\user_lk",
+                "target": "CORP", "code": "4767 0x0", "result": "success", "meaning": "account unlocked",
+                "ip": "", "src_ip": "", "src_host": "", "os_user": "",
+                "via": "", "logon_id": "", "raw": "",
             }))
-            blob = zlib.compress("\n".join(json.dumps([t, k, e]) for t, k, e in rows).encode("utf-8"))
-            with con:
-                con.execute("INSERT INTO auth_block (run, tmin, tmax, n, data) VALUES (?, ?, ?, ?, ?)",
-                            ("seeds/01_u/raw/win__sec", t0, t0 + 300.0, len(rows), blob))
-                con.execute("INSERT INTO pt VALUES (?, '', ?, ?, ?)",
-                            ("seeds/01_u/raw/win__sec", len(rows), t0, t0 + 300.0))
-            con.close()
+        rows.append((t0 + 300.0, "ev_ok", {
+            "t": t0 + 300.0, "sourcetype": "XmlWinEventLog:Security", "host": "app01.example",
+            "target_host": "app01.example", "kind": "logon", "account": "CORP\\user_lk",
+            "target": "CORP", "code": "4624 0x0", "result": "success", "meaning": "logon type 3",
+            "ip": "198.51.100.22", "src_ip": "198.51.100.22", "src_host": "", "os_user": "",
+            "via": "NTLM", "logon_id": "0x901", "raw": "",
+        }))
+        blob = zlib.compress("\n".join(json.dumps([t, k, e]) for t, k, e in rows).encode("utf-8"))
+        with con:
+            con.execute("INSERT INTO auth_block (run, tmin, tmax, n, data) VALUES (?, ?, ?, ?, ?)",
+                        ("seeds/01_u/raw/win__sec", t0, t0 + 300.0, len(rows), blob))
+            con.execute("INSERT INTO pt VALUES (?, '', ?, ?, ?)",
+                        ("seeds/01_u/raw/win__sec", len(rows), t0, t0 + 300.0))
+        con.close()
 
+        with self._temporal_cov(te_cov):
             res, model, _, _ = incident.prepare(ed)
             workspace.save(ed, res, model, title="Lock Reactivation Case")
-            snap = workspace.read(ed)
-            md = incident.markdown("Lock Reactivation Case", res, model)
-            return snap, md
+        snap = workspace.read(ed)
+        md = incident.markdown("Lock Reactivation Case", res, model)
+        return snap, md, dbp
 
-        snap_unlk, md_unlk = _run_lock_case(with_unlock=True)
+    def test_05_legitimate_unlock_reactivation_weighed_before_lockout_counts_as_compromise(self):
+        """Addition #2 (real mapper.db/auth_block -> incident.prepare -> workspace.save -> MD/HTML/PDF):
+          (a) Lockout -> legitimate unlock (4767) -> success: NOT stated as attack evidence on its own;
+              the benign or unknown verdict explicitly cites the unlock.
+          (b) Lockout -> success with NO unlock: still counts as compromise evidence."""
+        snap_unlk, md_unlk, _ = self._lock_case(with_unlock=True)
         beh_unlk = snap_unlk.get("behaviour") or {}
         self.assertIn(beh_unlk.get("verdict"), ("benign", "unknown"),
                       f"lockout -> legitimate unlock -> success must NOT lead as compromise: {beh_unlk}")
@@ -416,7 +435,7 @@ class StageDBehaviourAndHypothesesTests(unittest.TestCase):
         )
         self.assertIn("unlock", md_unlk.lower())
 
-        snap_no_unlk, _ = _run_lock_case(with_unlock=False)
+        snap_no_unlk, _, _ = self._lock_case(with_unlock=False)
         beh_no_unlk = snap_no_unlk.get("behaviour") or {}
         self.assertEqual(beh_no_unlk.get("verdict"), "lead")
         self.assertEqual((beh_no_unlk.get("lead") or {}).get("kind"), "compromise",
@@ -1534,13 +1553,13 @@ class StageDBehaviourAndHypothesesTests(unittest.TestCase):
             self.assertIn("separate them", str(beh.get("lead_line") or "").lower(),
                           f"unknown verdict must state the separating fact: {beh}")
 
-    def test_22_1893e_reset_then_periodic_admin_logon_makes_maintenance_credible_not_compromise(self):
-        """18.93 (2e): Password reset followed by a periodic administrative logon matching an established
-        prior cadence MUST make the maintenance/benign explanation credible and NOT lead as compromise."""
+    def _reset_maint_case(self, te_cov: dict | None = None):
+        """test_22's reset then periodic admin logon through incident.prepare -> workspace.save (`te_cov` as in
+        `_lock_case`)."""
         from voyager import mapper_store
         from voyager.analyzers import anomalies as anom_mod, incident
         from voyager.analyzers.auth import store as auth_store
-        from voyager.analyzers.incident import behaviour, workspace
+        from voyager.analyzers.incident import workspace
 
         tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, tmp, True)
@@ -1598,9 +1617,18 @@ class StageDBehaviourAndHypothesesTests(unittest.TestCase):
             con.execute("INSERT INTO pt VALUES (?, '', 4, ?, ?)", (run_id, t0 - 3600.0, t0 + 3600.0))
         con.close()
 
-        res, model, _, _ = incident.prepare(ed)
-        workspace.save(ed, res, model, title="Reset Periodic Admin")
+        with self._temporal_cov(te_cov):
+            res, model, _, _ = incident.prepare(ed)
+            workspace.save(ed, res, model, title="Reset Periodic Admin")
         snap = workspace.read(ed)
+        return snap, dbp
+
+    def test_22_1893e_reset_then_periodic_admin_logon_makes_maintenance_credible_not_compromise(self):
+        """18.93 (2e): Password reset followed by a periodic administrative logon matching an established
+        prior cadence MUST make the maintenance/benign explanation credible and NOT lead as compromise."""
+        from voyager.analyzers.incident import behaviour
+
+        snap, dbp = self._reset_maint_case()
         beh = snap.get("behaviour") or {}
         self.assertIn(beh.get("verdict"), ("benign", "unknown"),
                       f"periodic maintenance after reset must NOT lead as compromise: {beh}")
@@ -3438,6 +3466,48 @@ class StageDBehaviourAndHypothesesTests(unittest.TestCase):
         self.assertEqual(side["lead"]["confidence"], "strong")
         self.assertEqual([u["confidence"] for u in side["unrelated"]], ["moderate"])
         self.assertIn("coverage partial", side["status_line"])
+
+
+    def test_45_issue48_capped_benign_lead_keeps_the_critical_reason(self):
+        """#48: test_05's legitimate unlock and test_22's periodic maintenance logon, replayed with the stored evidence
+        not fully read: the benign lead is capped at limited and its reason (status line and stored explanation) names
+        what could not be checked, never "no contradiction"; the unlock or schedule stays the lead fact and supporting
+        context. A failure only to save the evidence leaves both as they were."""
+        from voyager.analyzers.incident import behaviour, coverage
+
+        read_fail = coverage.make("temporal_evidence", eligible=1, scanned=0, failed=1, status="failed",
+                                  reason="stored evidence could not be fully read")
+        save_only = coverage.make("temporal_evidence", eligible=1, scanned=1, failed=1, status="failed",
+                                  reason="stored evidence could not be saved")
+        cases = {
+            "unlocked": lambda cov: (lambda r: (r[0], r[2]))(self._lock_case(True, cov)),
+            "maintenance schedule": lambda cov: self._reset_maint_case(cov),
+        }
+        for fact, run in cases.items():
+            with self.subTest(case=fact, coverage="read failure"):
+                snap, dbp = run(read_fail)
+                beh = snap.get("behaviour") or {}
+                self.assertEqual(beh.get("verdict"), "benign", beh)
+                self.assertEqual((beh.get("lead") or {}).get("confidence"), "limited")
+                status = beh.get("status_line") or ""
+                self.assertIn("confidence limited (", status)
+                self.assertIn("could not be checked", status)
+                self.assertNotIn("no contradiction", status)
+                self.assertIn(fact[:6], (beh.get("lead_line") or "").lower())       # the lead fact stays
+                ben = [e for e in behaviour.read_behaviour_ro(dbp)["explanations"] if e["kind"] == "benign"][0]
+                self.assertEqual(ben["confidence"], "limited")
+                self.assertIn("could not be checked", ben["confidence_reason"])
+                self.assertNotIn("no contradiction", ben["confidence_reason"])
+                self.assertIn(fact, ben["confidence_reason"])                               # as supporting context
+            with self.subTest(case=fact, coverage="save only"):
+                snap, dbp = run(save_only)
+                beh = snap.get("behaviour") or {}
+                self.assertEqual(beh.get("verdict"), "benign", beh)
+                self.assertEqual((beh.get("lead") or {}).get("confidence"), "moderate")
+                status = beh.get("status_line") or ""
+                self.assertIn(fact, status)
+                self.assertIn("no contradiction", status)
+                self.assertNotIn("could not be checked", status)
 
 
 if __name__ == "__main__":

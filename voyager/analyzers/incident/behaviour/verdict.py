@@ -484,10 +484,16 @@ def explain(*, chain_objs: list[dict], beh_fact_records: list[dict], unlocked_po
         critical_gap=critical_gap,
     )
     if unlocked_post_lockout and lead_chain is None:
-        benign_conf_reason = f"account {unlocked_post_lockout[0]['account']} was unlocked before the successful logon, no contradiction"
+        benign_fact = f"account {unlocked_post_lockout[0]['account']} was unlocked before the successful logon"
     elif maintenance_post_reset and lead_chain is None:
-        benign_conf_reason = "post-reset logon matches established repeating maintenance schedule on usual host, no contradiction"
-    ben_facts_disp = _fmt_list_display(benign_facts, limit=8)
+        benign_fact = "post-reset logon matches established repeating maintenance schedule on usual host"
+    else:
+        benign_fact = ""
+    # capped by a critical gap: the reason stays what could not be checked, the unlock or schedule is supporting context
+    capped = bool(critical_gap) and benign_conf_reason == critical_gap
+    if benign_fact and not capped:
+        benign_conf_reason = f"{benign_fact}, no contradiction"
+    ben_facts_disp = _fmt_list_display(([benign_fact] if benign_fact and capped else []) + benign_facts, limit=8)
     if ben_facts_disp and not benign_contradictions:
         benign_conf_reason = f"{benign_conf_reason}; supporting context: {ben_facts_disp}"
 
