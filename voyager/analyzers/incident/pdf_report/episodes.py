@@ -95,12 +95,12 @@ def _spikes(snap, marked_set):
     # Only include spikes/new-sources in the PDF when we can explain what happened inside them
     spikes = [e for e in raw_spikes if _is_explainable_change(e)]
     omitted_spikes = len(raw_spikes) - len(spikes)
+    # every one that meets the criteria is drawn, never the first N (issue #30)
     if not spikes:
-        spikes = [e for e in all_eps if e.get("sev") in ("high", "medium") and _is_explainable_change(e)][:6]
+        spikes = [e for e in all_eps if e.get("sev") in ("high", "medium") and _is_explainable_change(e)]
     else:
         sev_ord = {"high": 0, "medium": 1, "low": 2}
         spikes.sort(key=lambda e: (sev_ord.get(e.get("sev"), 2), e.get("t") or 0))
-        spikes = spikes[:8]
     return spikes, omitted_spikes
 
 

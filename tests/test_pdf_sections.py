@@ -159,6 +159,19 @@ class PdfSectionsTest(unittest.TestCase):
             for ref in re.findall(r'href="#([^"]+)"', page):
                 self.assertIn(ref, ids, f"{ref} with {opts}")
 
+    def test_every_explainable_change_gets_its_chart(self):
+        # issue #30: nine explainable changes were counted nine times but only eight charts were drawn
+        changes = [dict(episode(f"E{i}", t=T0 + 3600 * i), kind="change", rule="timeline.spike",
+                        what="volume spike", headline="volume spike") for i in range(1, 10)]
+        page = pdf_report.render_pdf_report("Case", snap(episodes=changes), creds=[])
+        self.assertEqual(len(re.findall(r'data-spike-ep="', page)), 9)
+        self.assertIn("9 spike(s) / peaks", page)
+        self.assertEqual(checks_of(page)["Activity spikes & sudden sources"], "FOUND")
+        # with no change at all, every high or medium detection is charted, not the first six
+        detections = [episode(f"E{i}", t=T0 + 3600 * i) for i in range(1, 8)]
+        page = pdf_report.render_pdf_report("Case", snap(episodes=detections), creds=[])
+        self.assertEqual(len(re.findall(r'data-spike-ep="', page)), 7)
+
     def test_the_python_fallback_follows_the_same_checks(self):
         n, text = pdf_pages_text(pdf_binary.build_pure_python_pdf("Case", snap(), creds=[]))
         self.assertEqual(n, 1, "one page on an empty case")
