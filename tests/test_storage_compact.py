@@ -1560,7 +1560,8 @@ class StorageCompactTest(unittest.TestCase):
 
     def test_network_compaction_keeps_slices_and_export_even_with_verified_requests(self):
         """Verified requests.jsonl may be compacted, but unmatched slice files and unlisted or changed
-        export parts MUST survive untouched."""
+        export parts MUST survive untouched. The export never finished (a window is not done), so this is not an
+        export-era run to convert: its export/ is left as it is."""
         inv = self.root / "case-net-keep-dirs"
         nd = inv / "network" / "net-dirs"
         (nd / "export").mkdir(parents=True)
@@ -1571,11 +1572,13 @@ class StorageCompactTest(unittest.TestCase):
         (nd / "export" / "part-0001.jsonl").write_text('{"changed":"content"}\n', encoding="utf-8")
         (nd / "export" / "extra-unlisted.jsonl").write_text('{"unlisted":"part"}\n', encoding="utf-8")
         (nd / "export" / "manifest.json").write_text(json.dumps({
-            "version": 1, "windows": [{"n": 1, "state": "done", "records": 10}],
+            "version": 1, "windows": [{"n": 1, "state": "done", "records": 10}, {"n": 2, "state": "running"}],
         }), encoding="utf-8")
         (nd / "slices" / "unmatched-slice.jsonl").write_text('{"slice":"unverified"}\n', encoding="utf-8")
         _make_valid_net_derived(nd, source_sha256=req_sha)
 
+        from voyager import network_stream
+        self.assertFalse(network_stream.export_run(nd))
         sc.compact_network_run(nd)
         self.assertFalse((nd / "requests.jsonl").exists(), "verified requests.jsonl should still compact")
         self.assertTrue((nd / "slices" / "unmatched-slice.jsonl").is_file(), "unmatched slice file was deleted!")
@@ -1621,7 +1624,7 @@ class StorageCompactTest(unittest.TestCase):
         undo = ed / sc.UNDO_NAME
         calls = []
 
-        def _paused_parity(ed_arg, errors=None):
+        def _paused_parity(ed_arg, errors=None, memo=None, *, phase=""):  # _report_parity_digest's signature
             calls.append(1)
             if len(calls) == 1:
                 return ("sha-a", [])

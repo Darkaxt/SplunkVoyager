@@ -223,11 +223,13 @@ class StorageRouteTest(unittest.TestCase):
             return real(p, **kw)
         with mock.patch.object(self.wb, "is_app_idle", return_value=True), \
                 mock.patch.object(sc, "inspect_investigation", spy), \
-                mock.patch.object(sc, "compact_investigation", return_value={"failed": False}) as comp:
+                mock.patch.object(self.wb, "_compact_job", return_value={"failed": False}) as comp:
             self.wb.compact_idle_tick()
         self.assertTrue(seen)
         self.assertEqual(seen, [(False, False)] * len(seen))
-        self.assertEqual(comp.call_args.kwargs.get("by"), "automatic")
+        comp.assert_called_once()                 # the idle pass compacts it as an automatic compaction job
+        self.assertEqual(Path(comp.call_args.args[0]).resolve(), self.inv.resolve())
+        self.assertNotIn("recovery_only", comp.call_args.kwargs)
 
 
 if __name__ == "__main__":
