@@ -339,46 +339,248 @@ def _proven(db, man):
     return all(got.get(int(w["n"])) == int(w.get("records") or 0) for w in man["windows"])
 
 
-def _store_counts(nd):
-    """(payloads, groups, targets as (site, path)) of a run's attack.db and its findings' counts, or None."""
-    from voyager import findings_store, storage_compact
-    info = storage_compact._attack_db_info(Path(nd) / "attack.db")
-    if info is None:
-        return None
+JOURNAL = ".convert.json"      # the conversion's own record: what it moved aside, installed and will remove
+OLD_DIR = ".convert-old"       # the run's earlier results while the converted ones are installed (rollback)
+_DB_NAMES = ("stream.db", "stream.db-wal", "stream.db-shm", "stream.db-journal")
+
+
+def export_run(nd):
+    """An export-era run to convert, or one whose conversion is not finished yet."""
+    return export_manifest(nd) is not None or (Path(nd) / JOURNAL).is_file()
+
+
+def _write_json(path, obj):
+    tmp = Path(str(path) + ".tmp")
+    tmp.write_text(json.dumps(obj, indent=2), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _source(nd, man):
+    """(fingerprint, {window file name: Part}) of the export, or ValueError naming why its windows and part files
+    don't map one to one."""
+    from voyager import exportfiles
+    parts = {p.name: p for p in exportfiles.parts(nd / "export", "jsonl")}
+    ns, files = set(), set()
+    for w in man["windows"]:
+        try:
+            n = int(w["n"])
+        except (KeyError, TypeError, ValueError):
+            raise ValueError("a window of its export has no number") from None
+        if n in ns:
+            raise ValueError(f"window {n} is listed twice in its export")
+        ns.add(n)
+        f = w.get("file")
+        if int(w.get("records") or 0) and not f:
+            raise ValueError(f"window {n} saved records but names no part file")
+        if f:
+            if f in files:
+                raise ValueError(f"part file {f} is named by two windows")
+            files.add(f)
+            if f not in parts:
+                raise ValueError(f"window {n}'s part file is missing")
+    if set(parts) - files:
+        raise ValueError("part files that no window of its export names")
+    h = hashlib.sha256((nd / "export" / "manifest.json").read_bytes())
+    for name in sorted(parts):
+        p = parts[name]
+        f = p.key.split("::", 1)[0]
+        h.update(json.dumps([name, p.size, os.path.basename(f), os.stat(f).st_mtime_ns]).encode())
+    return h.hexdigest(), parts
+
+
+def _identities(d):
+    """What a run's results hold, as identities: its attack payloads (category, site, path, parameter, value) and
+    every findings record per list. None when it has no results; ValueError when they are there but unreadable."""
+    from voyager import findings_store
+    d = Path(d)
+    got = {}
+    db = d / "attack.db"
+    if db.is_file():
+        try:
+            con = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True)
+            try:
+                got["payloads"] = set(con.execute(
+                    "SELECT p.cat, t.site, t.path, p.param, p.value FROM payload p JOIN target t ON t.id = p.target"))
+            finally:
+                con.close()
+        except sqlite3.Error as e:
+            raise ValueError(f"its attack store can't be read ({e})") from None
+    if findings_store.location(d) is not None:
+        try:
+            f = findings_store.read_all(d) or {}
+        except (OSError, ValueError, AttributeError) as e:
+            raise ValueError(f"its findings can't be read ({e})") from None
+        for k in findings_store.LISTS:
+            got[k] = {json.dumps(r, sort_keys=True, ensure_ascii=False) for r in f.get(k) or []}
+        got["categories"] = {k for k, v in (f.get("categories") or {}).items() if v}
+    return got or None
+
+
+def _preserved(old_dir, new_dir):
+    """Why the results in new_dir don't hold everything the ones in old_dir did, or '' when they do."""
     try:
-        counts = findings_store.summary(Path(nd) / findings_store.FOLDER).get("counts") or {}
-    except (OSError, ValueError, AttributeError):
-        counts = {}
-    return info["payloads"], info["groups"], info["db_targets"], counts
+        old = _identities(old_dir)
+    except ValueError as e:
+        return f"the earlier results can't be compared: {e}"
+    if old is None:
+        return ""                                       # nothing earlier: the record counts are the proof
+    try:
+        new = _identities(new_dir) or {}
+    except ValueError as e:
+        return f"the converted results can't be read: {e}"
+    for k, v in old.items():
+        if not v <= new.get(k, set()):
+            return f"the converted {k} miss {len(v - new.get(k, set())):,} the earlier ones held"
+    return ""
+
+
+def _rollback(nd, j, log):
+    """Undo an install that did not finish: what it installed goes, the earlier results come back."""
+    aside, old = set(j.get("aside") or []), nd / OLD_DIR
+    for name in j.get("install") or []:
+        p = nd / name
+        if name in aside and not (old / name).exists():
+            continue                                    # never moved aside: still the run's own
+        if p.is_dir():
+            shutil.rmtree(p)
+        elif p.exists():
+            p.unlink()
+    if j.get("pull_manifest"):
+        for name in ("manifest.json", "manifest.json.tmp"):
+            (nd / "pull" / name).unlink(missing_ok=True)
+        try:
+            (nd / "pull").rmdir()
+        except OSError:
+            pass
+    if old.is_dir():
+        for p in sorted(old.iterdir()):
+            os.replace(p, nd / p.name)
+        old.rmdir()
+    shutil.rmtree(nd / CONVERT_DIR, ignore_errors=True)  # its proof went with the install; converted afresh
+    (nd / JOURNAL).unlink()
+    log(f"Network run {nd.name}: an unfinished conversion was undone; the run is as it was")
+
+
+def _owned(nd, parts):
+    """The export files the conversion may remove: the manifest, the listed part files and their own zips, the
+    merged file, export.zip when every member is a listed part. Anything else in export/ stays."""
+    import zipfile
+    ex = nd / "export"
+    own = ["merged.jsonl"]
+    for name in parts:
+        own.append(name)
+        z = ex / (name + ".zip")
+        if z.is_file():
+            try:
+                with zipfile.ZipFile(z) as zf:
+                    if zf.namelist() == [name]:
+                        own.append(z.name)
+            except (zipfile.BadZipFile, OSError):
+                pass
+    z = ex / "export.zip"
+    if z.is_file():
+        try:
+            with zipfile.ZipFile(z) as zf:
+                if set(zf.namelist()) <= set(parts):
+                    own.append(z.name)
+        except (zipfile.BadZipFile, OSError):
+            pass
+    return own + ["manifest.json.tmp", "manifest.json"]       # the manifest last: it marks the run as export-era
+
+
+def _cleanup(nd, j, out, log):
+    removed = out["removed"]
+    ex = nd / "export"
+    for name in j.get("owned") or []:
+        p = ex / name
+        if p.is_file():
+            p.unlink()
+            if name == "manifest.json":
+                removed.append("export/manifest.json")
+    try:
+        ex.rmdir()
+        removed.append("export/")
+    except OSError:
+        if ex.is_dir():
+            log(f"Network run {nd.name}: files the conversion does not own are kept in export/")
+    for name in ("requests.jsonl.gz", "requests.jsonl", "requests.jsonl.info.json", "analysis.json.gz"):
+        p = nd / name
+        if name == "analysis.json.gz" and not (nd / "analysis.json").is_file():
+            continue
+        if p.is_file():
+            p.unlink()
+            removed.append(name)
+    sl = nd / ".slices-analysis"
+    if (sl / "plan.json").is_file():
+        shutil.rmtree(sl)
+        removed.append(sl.name + "/")
+    for p in (nd / CONVERT_DIR, nd / OLD_DIR):
+        if p.is_dir():
+            shutil.rmtree(p)
+            removed.append(p.name + "/")
+    (nd / JOURNAL).unlink()
 
 
 def convert_export(run_dir, stop=None, log=None):
     """An export-era run (its windows' part files in export/) to what a window-by-window run keeps: each window's
-    rows go through the same sink a pull uses, into a store beside the run; the analysis, attack store, report and
-    findings are rebuilt from it. Only when every window was read with exactly the records the export saved, and
-    the rebuilt findings hold everything the old ones did, does the store replace the old results and the export,
-    the merged requests and the slices go. Otherwise nothing of the run changes. stop() between windows stops it
-    (the store kept so far is resumed next time). Returns {converted, removed, aborted, failed, reason}."""
-    from voyager import exportfiles
+    rows go through the same sink a pull uses, into a store beside the run (bound to the export it was read from);
+    the analysis, attack store, report and findings are rebuilt from it. Only when every window was read with
+    exactly the records the export saved, and the rebuilt results hold every payload and findings record the old
+    ones did, are the results installed: the old ones are moved aside first and a journal records each step, so an
+    interrupted install is undone on the next call. Then the export files the conversion owns, the merged requests
+    and the slices go. A run that already has a window-by-window store it did not make is refused. stop() between
+    windows stops it (the store kept so far is resumed while the export is unchanged).
+    Returns {converted, removed, aborted, failed, reason}."""
+    from voyager import findings_store
     from voyager.network.merge import _rows
     log = log or (lambda m: None)
     nd = Path(run_dir)
-    man = export_manifest(nd)
     out = {"converted": False, "removed": [], "aborted": False, "failed": False, "reason": ""}
-    if man is None:
-        return out
-    stage = nd / CONVERT_DIR
+    jp, stage, old = nd / JOURNAL, nd / CONVERT_DIR, nd / OLD_DIR
 
-    def fail(why):
-        shutil.rmtree(stage, ignore_errors=True)
+    def fail(why, drop_stage=True):
+        if drop_stage:
+            shutil.rmtree(stage, ignore_errors=True)
         log(f"Network run {nd.name} not converted: {why}; it is kept as it was")
         return {**out, "failed": True, "reason": why}
 
-    if not (nd / "stream.db").is_file():
-        parts = {p.name: p for p in exportfiles.parts(nd / "export", "jsonl")}
-        wins = {w.get("file") for w in man["windows"]}
-        if set(parts) - wins:
-            return fail("part files that no window of its export names")
+    j = None
+    if jp.is_file():
+        try:
+            j = json.loads(jp.read_text(encoding="utf-8"))
+            if not isinstance(j, dict) or j.get("state") not in ("installing", "installed", "cleaning"):
+                raise ValueError("unknown state")
+        except (OSError, ValueError) as e:
+            return fail(f"its conversion record can't be read ({e})", drop_stage=False)
+        if j["state"] == "installing":
+            _rollback(nd, j, log)
+            j = None
+    if j is not None and j["state"] == "cleaning":
+        _cleanup(nd, j, out, log)
+        log(f"Network run {nd.name} converted ({', '.join(out['removed'])} removed)")
+        return out
+    man = export_manifest(nd)
+    if man is None:
+        return out
+    if j is None and ((nd / "stream.db").exists() or (nd / "pull" / "manifest.json").exists()):
+        return fail("it already has a window-by-window store this conversion did not make (mixed layout)",
+                    drop_stage=False)
+    try:
+        fp, parts = _source(nd, man)
+    except (ValueError, OSError) as e:
+        return fail(str(e))
+
+    if j is None:
+        src = {"source": fp}
+        if stage.is_dir():
+            try:
+                same = json.loads((stage / "source.json").read_text(encoding="utf-8")) == src
+            except (OSError, ValueError):
+                same = False
+            if not same:                                # read from an export that changed since: start over
+                shutil.rmtree(stage)
+        stage.mkdir(exist_ok=True)
+        _write_json(stage / "source.json", src)
         sink = NetworkSink(stage, log)
         try:
             for w in man["windows"]:
@@ -387,9 +589,7 @@ def convert_export(run_dir, stop=None, log=None):
                 if stop is not None and stop():
                     return {**out, "aborted": True, "reason": "stopped between windows; resumed next time"}
                 want = int(w.get("records") or 0)
-                part = parts.get(w.get("file"))
-                if part is None and want:
-                    return fail(f"window {w['n']}'s part file is missing")
+                part = parts.get(w.get("file")) if w.get("file") else None
                 sink.begin(w)
                 n, batch = 0, []
                 for r in _rows(part) if part is not None else ():
@@ -408,42 +608,49 @@ def convert_export(run_dir, stop=None, log=None):
         if not _proven(stage / "stream.db", man):
             return fail("its store does not hold every window")
         refresh(stage, log, final=True)
-        old, new = _store_counts(nd), _store_counts(stage)
-        if new is None:
-            return fail("the rebuilt attack store did not check out")
-        if old is not None:
-            if new[0] < old[0] or new[1] < old[1] or not old[2] <= new[2]                     or any(new[3].get(k, 0) < v for k, v in old[3].items() if isinstance(v, int)):
-                return fail("the rebuilt findings hold less than the old ones")
-        # results first, the store last: a run with stream.db is a window-by-window run from then on
-        pull = nd / "pull"
-        pull.mkdir(exist_ok=True)
-        pm = {**man, "windows": [{**w, "file": None} for w in man["windows"]]}
-        (pull / "manifest.json.tmp").write_text(json.dumps(pm, indent=2), encoding="utf-8")
-        os.replace(pull / "manifest.json.tmp", pull / "manifest.json")
-        for p in sorted(stage.iterdir()):
-            if p.name.startswith("stream.db"):
-                continue
-            dest = nd / p.name
-            if dest.is_dir():
-                shutil.rmtree(dest)
-            os.replace(p, dest)
-        for p in sorted(stage.glob("stream.db*"), reverse=True):        # the log before the database
-            os.replace(p, nd / p.name)
+        why = _preserved(nd, stage)
+        if why:
+            return fail(why)
+        if _source(nd, man)[0] != fp:
+            return fail("its export changed while it was converted")
+        install = sorted(p.name for p in stage.iterdir() if p.name != "source.json")
+        aside = [n for n in install if (nd / n).exists()]
+        if (nd / findings_store.LEGACY).is_file() and findings_store.LEGACY not in aside:
+            aside.append(findings_store.LEGACY)         # a Release 4 file the converted findings replace
+        j = {"state": "installing", "source": fp, "install": install, "aside": aside, "pull_manifest": True,
+             "owned": _owned(nd, parts)}
+        _write_json(jp, j)
+        try:
+            old.mkdir(exist_ok=True)
+            for name in aside:
+                os.replace(nd / name, old / name)
+            pull = nd / "pull"
+            pull.mkdir(exist_ok=True)
+            _write_json(pull / "manifest.json", {**man, "windows": [{**w, "file": None} for w in man["windows"]]})
+            for name in install:
+                if not name.startswith("stream.db"):
+                    os.replace(stage / name, nd / name)
+            for name in sorted((n for n in install if n.startswith("stream.db")), reverse=True):
+                os.replace(stage / name, nd / name)     # the log before the database
+            j["state"] = "installed"
+            _write_json(jp, j)
+        except Exception as e:
+            _rollback(nd, j, log)
+            return fail(f"its install failed ({e})")
         out["converted"] = True
+
+    # installed: proven again against the export and the earlier results before anything is removed
+    if j.get("source") != fp:
+        return fail("its export changed after it was converted", drop_stage=False)
     if not _proven(nd / "stream.db", man):
-        return fail("its store does not hold every window")
-    for name in ("export", "requests.jsonl.gz", "requests.jsonl", "requests.jsonl.info.json", "analysis.json.gz",
-                 CONVERT_DIR, *(p.name for p in nd.glob(".slices-*"))):
-        p = nd / name
-        if name == "analysis.json.gz" and not (nd / "analysis.json").is_file():
-            continue
-        if p.is_dir():
-            shutil.rmtree(p)
-        elif p.is_file():
-            p.unlink()
-        else:
-            continue
-        out["removed"].append(name + ("/" if name in ("export", CONVERT_DIR) or name.startswith(".slices-") else ""))
+        return fail("its store does not hold every window", drop_stage=False)
+    if old.is_dir():
+        why = _preserved(old, nd)
+        if why:
+            return fail(why, drop_stage=False)
+    j["state"] = "cleaning"
+    _write_json(jp, j)
+    _cleanup(nd, j, out, log)
     log(f"Network run {nd.name} converted: only what matters of each window is kept ({', '.join(out['removed'])} removed)")
     return out
 

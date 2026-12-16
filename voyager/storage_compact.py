@@ -696,8 +696,8 @@ def _is_stream_run(nd: Path) -> bool:
 def _legacy_net_bytes(nd: Path) -> int:
     total = 0
     from voyager import network_stream
-    if network_stream.export_manifest(nd) is not None:      # an export-era run: converted, then its export goes
-        total += _dir_size(nd / "export") + _dir_size(nd / network_stream.CONVERT_DIR)
+    if network_stream.export_run(nd):                       # an export-era run: converted, then its export goes
+        total += _dir_size(nd / "export") + _dir_size(nd / network_stream.CONVERT_DIR)             + _dir_size(nd / network_stream.OLD_DIR)
         total += sum(_dir_size(p) for p in nd.glob(".slices-*"))
     stream = _is_stream_run(nd)
     for fn in _LEGACY_NET_FILES:
@@ -1167,7 +1167,7 @@ def _inspect_investigation_now(inv: Path, verify: bool = True) -> dict:
             if lb <= 0:
                 continue
             has_analysis = (d / "analysis.json").is_file() or (d / "analysis.json.gz").is_file()
-            if network_stream.export_manifest(d) is not None and not _kept_no_op(d):
+            if network_stream.export_run(d) and not _kept_no_op(d):
                 legacy_net.append({"run": d.name, "bytes": lb, "ready": False, "checked": False, "needs_convert": True})
                 reclaim_net += lb
                 continue
@@ -1319,7 +1319,7 @@ def _compact_network_run_locked(nd: Path, log=None, stop=None) -> dict:
     removed = []
 
     from voyager import network_stream
-    if network_stream.export_manifest(nd) is not None:
+    if network_stream.export_run(nd):
         cv = network_stream.convert_export(nd, stop=stop, log=log)
         if cv["failed"] or cv["aborted"]:
             if cv["failed"]:

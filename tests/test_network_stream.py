@@ -200,10 +200,13 @@ class StreamTest(unittest.TestCase):
         from voyager import storage_compact as sc
         bd = Path(self.tmp.name, "network", "old")
         self.batch(bd)
+        (bd / "export" / "notes.txt").write_text("not the conversion's", encoding="utf-8")
         before, pairs = findings_store.read_all(bd), self.pairs(bd)
         res = sc.compact_network_run(bd, log=lambda m: None)
         names = {p.name for p in bd.iterdir()}
-        self.assertFalse({"export", "requests.jsonl.gz", "requests.jsonl", ".convert"} & names, names)
+        self.assertFalse({"requests.jsonl.gz", "requests.jsonl", ".convert", ".convert-old", ".convert.json"} & names,
+                         names)
+        self.assertEqual([p.name for p in (bd / "export").iterdir()], ["notes.txt"])     # only what it owns went
         self.assertTrue((bd / "stream.db").is_file() and (bd / "pull" / "manifest.json").is_file())
         after = findings_store.read_all(bd)
         for k in ("sources", "callbacks", "targets", "categories", "credentials"):
@@ -227,6 +230,96 @@ class StreamTest(unittest.TestCase):
         stopped = sc.compact_network_run(bd, log=lambda m: None, stop=lambda: True)
         self.assertTrue(stopped.get("aborted"))
         self.assertTrue(part.is_file())
+
+    @staticmethod
+    def _files(d):
+        return sorted((p.relative_to(d).as_posix(), p.stat().st_size) for p in d.rglob("*") if p.is_file())
+
+    def test_old_export_run_with_a_store_it_did_not_make_is_left_alone(self):
+        """#9: a run that already has a window-by-window store, a missing part and a file of someone else in
+        export/ is refused and nothing of it is removed."""
+        from voyager import exportfiles
+        bd = Path(self.tmp.name, "network", "old")
+        self.batch(bd)
+        con = sqlite3.connect(bd / "stream.db")
+        con.execute("CREATE TABLE pull_window(run TEXT, n INTEGER, records INTEGER)")
+        con.commit()
+        con.close()
+        Path(exportfiles.parts(bd / "export", "jsonl")[0].key.split("::")[0]).unlink()
+        (bd / "export" / "notes.txt").write_text("kept", encoding="utf-8")
+        before = self._files(bd)
+        res = network_stream.convert_export(bd)
+        self.assertTrue(res["failed"])
+        self.assertIn("mixed layout", res["reason"])
+        self.assertEqual(self._files(bd), before)
+
+    def test_old_export_run_whose_window_is_listed_twice_is_refused(self):
+        bd = Path(self.tmp.name, "network", "old")
+        self.batch(bd)
+        mp = bd / "export" / "manifest.json"
+        man = json.loads(mp.read_text(encoding="utf-8"))
+        man["windows"].append(dict(man["windows"][0], file=None, records=0))
+        mp.write_text(json.dumps(man), encoding="utf-8")
+        before = self._files(bd)
+        res = network_stream.convert_export(bd)
+        self.assertTrue(res["failed"])
+        self.assertIn("twice", res["reason"])
+        self.assertEqual(self._files(bd), before)
+
+    def test_old_export_resumed_store_is_dropped_when_the_export_changed(self):
+        from voyager import exportfiles
+        bd = Path(self.tmp.name, "network", "old")
+        self.batch(bd)
+        calls = []
+        res = network_stream.convert_export(bd, stop=lambda: calls.append(1) or len(calls) > 1)
+        self.assertTrue(res["aborted"])
+
+        def done():
+            con = sqlite3.connect(bd / network_stream.CONVERT_DIR / "stream.db")
+            try:
+                return con.execute("SELECT count(*) FROM pull_window").fetchone()[0]
+            finally:
+                con.close()
+        self.assertEqual(done(), 1)
+        part = exportfiles.parts(bd / "export", "jsonl")[0].key.split("::")[0]
+        st = os.stat(part)
+        os.utime(part, ns=(st.st_atime_ns, st.st_mtime_ns + 10**9))      # the export changed since
+        self.assertTrue(network_stream.convert_export(bd, stop=lambda: True)["aborted"])
+        self.assertEqual(done(), 0)                                       # not resumed from the old read
+
+    def test_old_export_install_interrupted_is_undone_and_converted_again(self):
+        bd = Path(self.tmp.name, "network", "old")
+        self.batch(bd)
+        before, pairs = findings_store.read_all(bd), self.pairs(bd)
+        real = os.replace
+
+        def dies(a, b):
+            if Path(a).parent.name == network_stream.CONVERT_DIR and Path(b).parent == bd:
+                raise SystemExit("killed")      # the app stops once the old results are aside, mid-install
+            return real(a, b)
+        with unittest.mock.patch.object(network_stream.os, "replace", dies):
+            with self.assertRaises(SystemExit):
+                network_stream.convert_export(bd)
+        self.assertTrue((bd / network_stream.JOURNAL).is_file())
+        res = network_stream.convert_export(bd)
+        self.assertTrue(res["converted"], res)
+        self.assertFalse((bd / network_stream.JOURNAL).exists() or (bd / network_stream.OLD_DIR).exists())
+        after = findings_store.read_all(bd)
+        for k in ("sources", "callbacks", "targets", "categories", "credentials"):
+            self.assertEqual(after.get(k), before.get(k), k)
+        self.assertEqual(self.pairs(bd), pairs)
+
+    def test_old_export_kept_when_converted_findings_miss_a_record(self):
+        bd = Path(self.tmp.name, "network", "old")
+        self.batch(bd)
+        f = findings_store.read_all(bd)
+        f["sources"] = f["sources"] + [dict(f["sources"][0], value="192.0.2.99")]
+        findings_store.write(bd / findings_store.FOLDER, f)
+        before = self._files(bd)
+        res = network_stream.convert_export(bd)
+        self.assertTrue(res["failed"])
+        self.assertIn("sources", res["reason"])
+        self.assertEqual(self._files(bd), before)
 
 
 class WorkbenchTest(unittest.TestCase):
