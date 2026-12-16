@@ -293,6 +293,18 @@ class Job:
             if queued() is None:
                 return 1
             d = self.update(status="running", pid=pid, started=now(), ended=None, rc=None, error=None)
+        if d.get("kind") == "discard":
+            from app.services.workbench.compaction import run_discard
+            try:
+                freed = run_discard(inv, self.dir.name, d["meta"])
+            except (RuntimeError, ValueError, OSError) as exc:
+                error = str(exc) if not isinstance(exc, OSError) else f"Storage access failed (OS error {exc.errno})"
+                self.say(error)
+                self.update(status="failed", rc=1, ended=now(), pid=None, error=error)
+                return 1
+            self.say(f"Discarded {freed:,} bytes of conversion scratch.")
+            self.update(status="done", step=1, rc=0, ended=now(), pid=None, freed_bytes=freed)
+            return 0
         for sig in (signal.SIGTERM, getattr(signal, "SIGBREAK", None)):
             if sig:
                 signal.signal(sig, self.stop)

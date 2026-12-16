@@ -200,6 +200,45 @@ class StorageRouteTest(unittest.TestCase):
         self.assertEqual((ed / "mapper.db").stat().st_size, 8192)
         self.assertNotEqual(part.read_bytes(), original)
 
+    def test_confirm_once_queues_discard_despite_other_jobs_and_mapper_undo(self):
+        from tests.test_storage_auto_guard import _export_run, _stage
+        from voyager import jobrun
+        nd = _export_run(self.inv)
+        stage = _stage(nd)
+        ed = self.inv / "entities"
+        ed.mkdir(exist_ok=True)
+        undo = ed / sc.UNDO_NAME
+        undo.write_bytes(b"recover this round")
+        jobrun.write(ed / sc.UNDO_JOB, {"job": "compact-previous"})
+        jids = [self.wb._new_job(self.inv, kind, kind, []) for kind in ("entities", "compact")]
+        url = "/api/inv/case/storage"
+        info = self.c.get(url + "?summary=1").get_json()
+        self.assertTrue(info["busy"] and info["interrupted_recovery"])
+        stamp = info["conversion_runs"][0]["discard_preview"]["stamp"]
+        body = {"run": nd.name, "stamp": stamp, "confirm": "pause-and-discard"}
+        with mock.patch.object(self.wb.jobs, "_spawn", return_value=None):
+            bad = self.c.post(url + "/discard-stage", json={**body, "stamp": "changed"})
+            self.assertIn(bad.status_code, (400, 409))
+            self.assertEqual(self.wb.jobs_running("case"), 2)
+            result = self.c.post(url + "/discard-stage", json=body)
+            self.assertEqual(result.status_code, 202, result.get_json())
+            jid = result.get_json()["job"]
+            self.assertEqual(self.c.post(url + "/discard-stage", json=body).get_json()["job"], jid)
+            self.assertTrue(stage.exists())
+            with self.assertRaises(RuntimeError):
+                self.wb._new_job(self.inv, "entities", "Another job", [])
+        runner = jobrun.Job(self.inv / "jobs" / jid)
+        with runner.log, mock.patch.object(jobrun.signal, "signal"), mock.patch.object(jobrun, "job_process", return_value=True):
+            self.assertEqual(runner.run(), 0)
+        for old in jids:
+            self.assertEqual(self.wb.job_status(self.inv, old, tail=0)["status"], "stopped")
+        self.assertFalse(stage.exists())
+        self.assertEqual(undo.read_bytes(), b"recover this round")
+        self.assertTrue((nd / "export" / "part-0001.jsonl").exists())
+        self.assertGreater(self.wb.job_status(self.inv, jid, tail=0)["freed_bytes"], 5700)
+        with self.assertRaises(RuntimeError):
+            self.wb.start_job("case", jid)
+
     def test_summary_after_discard_is_fresh_and_keeps_export(self):
         from tests.test_storage_auto_guard import _export_run, _stage
         nd = _export_run(self.inv)

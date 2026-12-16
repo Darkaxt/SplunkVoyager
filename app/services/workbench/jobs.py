@@ -115,6 +115,8 @@ def start_job(slug, jid):
     with rebuild.admission(d):
         rebuild.require_available(d, jid)
         st = job_status(d, jid, tail=0)
+        if st["kind"] == "discard":
+            raise RuntimeError("Use Discard conversion scratch to confirm the current files again.")
         if st["kind"] == "rebuild":
             if st["status"] in ("running", "waiting", "queued"):
                 raise RuntimeError("rebuild is already running")
@@ -196,6 +198,8 @@ def stop_job(slug, jid, d=None):
 
     with rebuild.admission(inv):
         job = _read(jd / "job.json", {})
+        if job.get("kind") == "discard" and job.get("status") != "queued":
+            raise RuntimeError("Cleanup has already started. Check its result in Jobs.")
         if job.get("kind") == "compact":
             if job.get("status") in ("queued", "running", "waiting"):
                 _compaction._request_compact_yield(jd, _compaction.USER_STOP_REASON)
@@ -385,6 +389,10 @@ def job_status(d, jid, tail=40):
                                                          for k in ("done", "total")}}
                     if isinstance(st, dict) and st.get("stage") else None)
     out["elapsed"] = max(0, int(time.time() - job["step_started"])) if running and job.get("step_started") else None
+    if out["kind"] == "discard":
+        out["freed_bytes"] = job.get("freed_bytes", 0)
+        if out["status"] == "queued":
+            out["waiting_reason"] = "Waiting for storage access; compaction must release its lock first."
     if out["kind"] == "compact":
         out["outcome"] = _read(jd / "outcome.json", None)
         out["recovered"] = bool(_read(jd / "recovered.json", None))

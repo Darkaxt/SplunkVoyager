@@ -139,7 +139,18 @@ def admission(inv):
             held.remove(p)
 
 
+def pending_discard(inv):
+    for jd in (Path(inv) / "jobs").glob("discard-*"):
+        job = jobrun.optional(jd / "job.json")
+        if job.get("kind") == "discard" and jobrun.active(job, jd.name):
+            return jd.name
+    return None
+
+
 def require_available(inv, owner=None):
+    discard = pending_discard(inv)
+    if discard and discard != owner:
+        raise RuntimeError("Conversion scratch cleanup has priority on this investigation.")
     p = Path(inv) / MARK
     pending = pending_job(inv)
     if (pending and pending != owner) or (p.exists() and (owner is None or jobrun.read(p).get("job") != owner)):

@@ -672,10 +672,14 @@ def api_compact(slug):
 @workbench_bp.route("/api/inv/<slug>/storage/discard-stage", methods=["POST"])
 def api_discard_stage(slug):
     body = _json()
-    if body.get("confirm") != "discard-stage":
-        return _err(ValueError("Confirm the discard first."))
     try:
-        return jsonify({"status": "ok", **wb.discard_convert_stage(slug, str(body.get("run") or ""), stamp=body.get("stamp"))})
+        run = str(body.get("run") or "")
+        if body.get("confirm") == "pause-and-discard":
+            jid = wb.compaction.queue_discard(slug, run, body.get("stamp"))
+            return jsonify({"status": "queued", "job": jid}), 202
+        if body.get("confirm") != "discard-stage":
+            return _err(ValueError("Confirm the discard first."))
+        return jsonify({"status": "ok", **wb.discard_convert_stage(slug, run, stamp=body.get("stamp"))})
     except (ValueError, FileNotFoundError) as e:
         return _err(e)
     except RuntimeError as e:

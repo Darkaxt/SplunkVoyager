@@ -37,9 +37,13 @@ def storage_info(slug, *, summary=False):
     from voyager import storage_compact
     d = _core.inv_dir(slug)
     reason = _jobs._busy_reason(d)
-    info = storage_compact.inspect_investigation(d, verify=False, allow_stale=bool(reason), summary=summary)
+    info = storage_compact.inspect_investigation(d, verify=False, allow_stale=bool(reason) and not summary, summary=summary)
     info["busy"] = bool(reason)
     info["busy_reason"] = reason
+    if summary:
+        latest = max((d / "jobs").glob("discard-*"), key=lambda jd: jd.stat().st_mtime_ns, default=None)
+        if latest:
+            info["discard_job"] = _jobs.job_status(d, latest.name, tail=0)
     if reason and summary and info.get("conversion_runs"):
         active = list(_jobs._active_jobs(d))
         if len(active) == 1 and active[0]["kind"] == "compact" and not (d / rebuild.MARK).exists():
@@ -84,6 +88,57 @@ def start_compact(slug, convert=False):
         if rec_pending and not storage_compact.interrupted_undo(d):
             raise RuntimeError(f"Compaction blocked: {rec_reason}")
         return _spawn_compact(d, automatic=False, convert=bool(convert)).name
+
+
+def queue_discard(slug, run, stamp):
+    """One confirmation, one detached job. Claim priority before asking other work to yield."""
+    from voyager import network_stream, storage_compact
+    d = _core.inv_dir(slug)
+    nd = d / "network" / _core.check_job_id(run)
+    with rebuild.admission(d):
+        owner = rebuild.pending_discard(d)
+        if owner:
+            if (_read(d / "jobs" / owner / "job.json", {}).get("meta") or {}).get("run") == run:
+                return owner
+            raise RuntimeError("Another conversion scratch cleanup is in progress. See Jobs.")
+        rebuild.require_available(d)
+        owned, unknown = network_stream.convert_scratch(nd, verify_source=False)
+        if unknown or nd / network_stream.CONVERT_DIR / "source.json" not in owned:
+            raise RuntimeError("Cannot verify ownership of all conversion files. Nothing was removed.")
+        if not stamp or stamp != storage_compact.staging.stage_stamp(nd, owned):
+            raise RuntimeError("Conversion scratch changed. Review the refreshed size before confirming again.")
+        active = list(_jobs._active_jobs(d))
+        if any(st["kind"] == "rebuild" for st in active):
+            raise RuntimeError("Rebuild owns these files; its saved recovery plan must finish first.")
+        jid = _jobs._new_job(d, "discard", f"Discard conversion scratch of {run}",
+                             [{"name": "Check export and discard scratch"}], meta={"run": run, "stamp": stamp})
+        _jobs._spawn(d / "jobs" / jid)
+        # A queued runner cannot claim while admission is held. Active compaction cooperates via its marker.
+        for st in active:
+            if st["kind"] == "compact" or st["status"] == "queued":
+                _jobs.stop_job(slug, st["id"], d=d)
+        return jid
+
+
+def run_discard(d, jid, meta):
+    """Only the confirmed runner may enter here. Its queue entry excludes new case writes."""
+    from voyager import storage_compact
+    run = _core.check_job_id(meta["run"])
+    nd = d / "network" / run
+    for st in _jobs._active_jobs(d, jid):
+        if st["kind"] in ("compact", "rebuild", "discard"):
+            continue  # never terminate a maintenance worker
+        _jobs.stop_job(d.name, st["id"], d=d)
+    with rebuild.admission(d):
+        rebuild.require_available(d, jid)
+        if rebuild.pending_discard(d) != jid:
+            raise RuntimeError("The discard is no longer active.")
+        if _jobs._run_busy(d, run):
+            raise RuntimeError("The network run still has a writer. Nothing was removed.")
+        result = storage_compact.discard_convert_stage(nd, stamp=meta["stamp"])
+        if not result["ok"]:
+            raise RuntimeError(result["reason"])
+        return result["freed_bytes"]
 
 
 def discard_convert_stage(slug, run, *, stamp=None):

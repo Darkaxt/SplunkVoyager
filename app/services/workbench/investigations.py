@@ -213,6 +213,9 @@ def impact(slug, action, jid=None, values=None, earliest=None, latest=None):
         st = _jobs.job_status(d, jid, tail=0)
         title = st.get("title") or jid
         if action == "stop":
+            if st.get("kind") == "discard":
+                return {"title": "Cancel queued cleanup?", "token": f"stop:{jid}", "label": "Cancel cleanup",
+                        "lines": ["Already stopped jobs stay stopped. No scratch will be discarded if still queued."]}
             if st.get("kind") == "compact":
                 return {"title": f"Stop “{title}”?", "token": f"stop:{jid}", "label": "Stop compaction", "lines": [
                     "Uncommitted pruning rolls back. Committed work must finish verification before the job exits.",
