@@ -211,6 +211,12 @@ class PdfSectionsTest(unittest.TestCase):
         self.assertIn("12 entities", page)
         self.assertRegex(page, r"[0-9]+ more log sources? (are|is) not drawn")
 
+    def test_the_python_fallback_drops_no_key_entity(self):
+        keys = [f"user{k:02d}" for k in range(30)]
+        _, text = pdf_pages_text(pdf_binary.build_pure_python_pdf("Case", snap(keys=keys), creds=[]))
+        missing = [k for k in keys if k.encode() not in text]
+        self.assertEqual(missing, [])
+
     def test_the_python_fallback_follows_the_same_checks(self):
         n, text = pdf_pages_text(pdf_binary.build_pure_python_pdf("Case", snap(), creds=[]))
         self.assertEqual(n, 1, "one page on an empty case")

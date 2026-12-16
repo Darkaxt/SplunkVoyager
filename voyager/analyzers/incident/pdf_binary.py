@@ -432,7 +432,7 @@ def build_pure_python_pdf(title: str, snap: dict, creds=None, marked=None,
 
     keys = [scrub(x) for x in (snap.get("keys") or [])]
     if keys:
-        doc.paragraph("Mapped Key Entities: " + ", ".join(keys[:20]), size=8.8)
+        doc.paragraph("Mapped Key Entities: " + ", ".join(keys), size=8.8)
     if snap.get("how_it_started"):
         doc.subheading("How It Started")
         doc.paragraph(scrub(snap["how_it_started"]))

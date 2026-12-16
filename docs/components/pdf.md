@@ -66,3 +66,7 @@ arrival, and the page says how many it left out.
 Why: beyond about 48 nodes and 80 links the force layout of one A4 landscape map overlaps labels; more than 8
 overlaid chain paths hide each other; more than 12 lanes shrink below a readable row height. The graph data keeps
 every reached chain path, and the workspace graph shows every entity and link.
+
+The pure-Python fallback (`pdf_binary`) has no count or layout limits: its tables and paragraphs wrap and run on
+to the next page, so every key entity, episode, asset, credential, account and claim row is printed. Only cell text
+is shortened.
