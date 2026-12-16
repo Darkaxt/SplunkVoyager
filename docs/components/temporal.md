@@ -38,7 +38,8 @@ Dependencies run top to bottom (no cycles): a module imports only modules above 
 - Revocation event IDs come from one place (`_SCOPED_REVOCATION_EVENT_IDS`, `_SCOPED_REACTIVATION_EVENT_IDS`;
   `_REV_EIDS` is derived from them). Bare event IDs never count without their provider family, and a record's own
   log outranks the Windows family's default (#47): Security and System read as themselves, any other channel as its
-  own name (no scoped match); no channel, or only `ForwardedEvents`, leaves the family's reading.
+  own name (no scoped match); with no channel, or only `ForwardedEvents`, the event's native `<Provider Name>`
+  (the windows family's `provider`, only that XML path) decides; with neither, the family's reading stands.
 - Encoded whole records (explicit Base64, URL) are prechecked on the families' shared bounded decoder's views
   (`decoded_records`), which the family reader then reuses (#45).
 - A stored read error marks the evidence coverage `failed` and keeps the unread part out of enabling hops; it never

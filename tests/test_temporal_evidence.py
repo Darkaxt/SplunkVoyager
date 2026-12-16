@@ -2407,6 +2407,44 @@ class EncodedRevocationTests(unittest.TestCase):
                 self.assertEqual(status, without, (ok, raw[:12]))
                 self.assertNotIn(status, ("used_after_reset", "impossible_revoked"))
 
+    def _from(self, channel, provider):
+        return self._on(channel).replace("<System>", f'<System><Provider Name="{provider}"/>')
+
+    def test_windows_family_keeps_the_native_provider_only(self):
+        """The event's own `<Provider Name=...>` is kept; a key that merely looks like it is not taken for it."""
+        from voyager import families
+        _, f = families.read({"_raw": self._from("ForwardedEvents", "Example-Billing")})
+        self.assertEqual(f.get("provider"), "Example-Billing")
+        _, f = families.read({"_raw": "LogName=Security EventCode=4724 ComputerName=dc01.example "
+                                      "TargetUserName=svc_reset provider_name=Example-Billing"})
+        self.assertIsNotNone(f)
+        self.assertNotIn("provider", f)
+
+    def test_reset_id_from_another_provider_without_a_real_channel_is_no_revocation(self):
+        """#47: with no channel, or only the forwarding one, the event's own provider decides."""
+        from urllib.parse import quote
+        for channel in ("", "ForwardedEvents"):
+            raw = self._from(channel, "Example-Billing")
+            for form in (raw, quote(raw, safe=""), self._b64(raw)):
+                self.assertEqual(self._revs(form), [], (channel, form[:12]))
+
+    def test_reset_from_the_security_provider_without_a_real_channel_stays_a_reset(self):
+        from urllib.parse import quote
+        for channel in ("", "ForwardedEvents"):
+            raw = self._from(channel, "Microsoft-Windows-Security-Auditing")
+            for form in (raw, quote(raw, safe=""), self._b64(raw)):
+                self.assertEqual([r["kind"] for r in self._revs(form)], ["password_reset"], (channel, form[:12]))
+
+    def test_reset_id_from_another_provider_leaves_the_chain_as_without_it(self):
+        for ok, bad in ((2, 0), (0, 2)):
+            without, _ = self._status([], ok=ok, bad=bad)
+            for channel in ("", "ForwardedEvents"):
+                raw = self._from(channel, "Example-Billing")
+                for form in (raw, self._b64(raw)):
+                    status, revs = self._status([form], ok=ok, bad=bad)
+                    self.assertEqual(revs, [], (ok, channel, form[:12]))
+                    self.assertEqual(status, without, (ok, channel, form[:12]))
+
     def test_stored_v82_reports_are_stale(self):
         """#45/#47 change chain statuses: stored v82 reports regenerate from their retained evidence."""
         from app.services import workbench as wb

@@ -12,6 +12,20 @@ _ENDPOINT_XML = "endpoint XML"
 _VALIDATION_PACKAGE_KEYS = frozenset({
     "winlog.event_data.packagename", "event_data.packagename", "event.eventdata.data[packagename]",
 })
+_PROVIDER_PATH = "System.Provider@Name"
+
+
+def _native_provider(payload, pairs):
+    """(key, value) of the event's own `<System><Provider Name=...>`: only that XML path, never a key that merely
+    looks like it (a wrapper's or metadata's provider name does not stand in for the event's)."""
+    if "<Provider" not in payload:
+        return None
+    for key, raw_value in pairs:
+        if key == _PROVIDER_PATH or key.endswith("." + _PROVIDER_PATH):
+            value = clean(raw_value)
+            if value.lower() not in SKIP:
+                return key, value
+    return None
 
 
 def _endpoint_xml(raw):
@@ -106,8 +120,8 @@ class Windows(Family):
         '<EventID[^>]*>\\d{1,5}<',
         '\\bMicrosoft-Windows-[A-Za-z-]+',
     )
-    version = 10
-    fields = ("event_id", "endpoint_event_id", "computer", "channel", "target_account", "target_domain", "subject_account",
+    version = 11
+    fields = ("event_id", "endpoint_event_id", "computer", "channel", "provider", "target_account", "target_domain", "subject_account",
               "subject_domain", "subject_logon_id", "target_logon_id", "logon_type", "auth_package",
               "logon_process", "lm_package", "key_length", "elevated_token", "impersonation_level",
               "src_ip", "workstation", "target_server", "target_info", "process_id", "new_process_id",
@@ -220,6 +234,10 @@ class Windows(Family):
                 key, value = package
                 f["auth_package"], src["auth_package"] = value, key
                 unmapped = tuple(k for k in unmapped if k != key)
+        if "provider" not in f and (native := _native_provider(payload, payload_pairs)) is not None:
+            key, value = native
+            f["provider"], src["provider"] = value, key
+            unmapped = tuple(k for k in unmapped if k != key)
         if "src_ip" in f:
             f["src_ip"] = _ip(f["src_ip"])
         return f, src, unmapped

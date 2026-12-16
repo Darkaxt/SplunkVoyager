@@ -160,10 +160,12 @@ def revocation_kind_from_fields(family_or_provider: str | None, fields: dict | N
     fam = _normalize_provider_family(family_or_provider or fields.get("channel") or fields.get("provider"))
     if fam.startswith("windows_"):
         # The record's own log outranks the Windows family's default (#47): Security and System read as themselves,
-        # any other log by its own name, so its numeric IDs match no scoped pair. No channel, or only the
-        # forwarding one, says nothing against the family.
-        own = _normalize_provider_family(fields.get("channel") or fields.get("provider"))
-        if own and own != "forwardedevents":
+        # any other log by its own name, so its numeric IDs match no scoped pair. With no channel, or only the
+        # forwarding one, the event's own provider decides; with neither, the family's reading stands.
+        own = _normalize_provider_family(fields.get("channel"))
+        if not own or own == "forwardedevents":
+            own = _normalize_provider_family(fields.get("provider"))
+        if own:
             fam = _WINDOWS_LOGS.get(own, own)
     eid = str(fields.get("event_id") or "").strip()
     if fam and eid:
