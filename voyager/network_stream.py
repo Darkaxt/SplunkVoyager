@@ -88,17 +88,20 @@ GRP_COLS = "count, et, lt, src, status, action, req_bytes, req_n, resp_bytes, re
 
 
 class NetworkSink(WindowSink):
-    def __init__(self, run_dir, log=None):
-        super().__init__(Path(run_dir) / "stream.db")
+    def __init__(self, run_dir, log=None, *, same_site_precision=True):
+        store = Path(run_dir) / "stream.db"
+        self.same_site_precision = same_site_precision and not store.exists()
+        super().__init__(store)
         self.con.executescript(SCHEMA)
         self.log = log or (lambda m: None)
-        self.ass, _ = _modules()
+        self.ass, self.analyzer = _modules()
         self.rnd = random.Random(7)
         self.changed = threading.Event()
         self._reset()
 
     def _reset(self):
         self.groups, self.sizes, self.sites, self.creds, self.matched, self.crawl = {}, {}, {}, {}, {}, {}
+        self.ignored_redirects = set()
 
     def on_begin(self, w):
         self._reset()
@@ -110,8 +113,14 @@ class NetworkSink(WindowSink):
         m = self.matched.get(key)
         if m is None:
             rec = {"site": key[0], "uri_path": key[1], "uri_query": key[2]}
-            m = self.matched[key] = next(self.ass.analyze_record(rec, 0, DEPTH), None) is not None
+            m = self.matched[key] = next(self.ass.analyze_record(
+                rec, 0, DEPTH, ignore_same_site_url=self._ignore_same_site_url if self.same_site_precision else None,
+                ignored_redirects=self.ignored_redirects), None) is not None
         return m
+
+    def _ignore_same_site_url(self, nodes):
+        # The assessor extracts components; the analyzer has additional classification rules.
+        return self.analyzer._analyze(nodes)["category"] not in self.analyzer.DETERMINED_PRIORITY
 
     def _size(self, site, path):
         k = (site, path)
@@ -757,7 +766,8 @@ def convert_export(run_dir, stop=None, log=None, after_window=None):
                 shutil.rmtree(stage)
         stage.mkdir(exist_ok=True)
         _write_json(stage / "source.json", src)
-        sink = NetworkSink(stage, log)
+        # The preservation guard covers all earlier evidence, even non-attack units.
+        sink = NetworkSink(stage, log, same_site_precision=not any((nd / name).exists() for name in _ASIDE))
         try:
             for w in man["windows"]:
                 if sink.done(w["n"]):

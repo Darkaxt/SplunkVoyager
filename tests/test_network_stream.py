@@ -8,8 +8,11 @@ import threading
 import time
 import unittest
 import unittest.mock
+from base64 import b64encode
+from contextlib import closing
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import quote
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -60,6 +63,23 @@ class SinkTest(unittest.TestCase):
         self.assertEqual(con.execute("SELECT requests FROM site_count WHERE site='app.example'").fetchone()[0], 7)
         n, res = con.execute("SELECT n, reservoir FROM target_size WHERE site='app.example' AND path='/item'").fetchone()
         self.assertEqual((n, json.loads(res)), (1, [4500.0]))
+
+    def test_only_benign_same_host_redirects_are_dropped(self):
+        url = "https://shop.example.com/account?tab=3"
+        benign = [url, quote(url, safe=""), b64encode(url.encode()).decode()]
+        suspicious = [quote(value, safe="") for value in (
+            "https://other.example.com/account",
+            "http://127.0.0.1/",
+            "file:///example",
+            "https://shop.example.com/search?" + SQLI,
+        )]
+        for value in benign + suspicious:
+            self.assertIsNotNone(next(self.sink.ass.analyze_record(
+                {"site": "shop.example.com", "uri_query": "redirect=" + value}, 0, network_stream.DEPTH), None))
+        self.window(1, [row("redirect=" + value, 1, 1792458000, 1792458100, ["192.0.2.1"],
+                            site="shop.example.com") for value in benign + suspicious])
+        kept = {query for query, in self.sink.con.execute("SELECT uri_query FROM grp")}
+        self.assertEqual(kept, {"redirect=" + value for value in suspicious})
 
     def test_abort_keeps_nothing_of_the_window(self):
         w = {"n": 1, "earliest": 1, "latest": 2}
@@ -282,6 +302,43 @@ class StreamTest(unittest.TestCase):
         finally:
             a.close()
             b.close()
+
+    def test_legacy_conversion_preserves_same_site_redirect_evidence(self):
+        import attack_store
+        from voyager import exportfiles
+
+        nd = Path(self.tmp.name, "legacy")
+        export = nd / "export"
+        export.mkdir(parents=True)
+        part = "part-0001.jsonl"
+        redirect = "redirect=" + quote("https://shop.example.com/account?tab=3", safe="")
+        records = [row(q, 1, 1792458000, 1792458100, ["192.0.2.1"], site="shop.example.com")
+                   for q in (redirect, SQLI)]
+        (export / part).write_text("".join(json.dumps({"result": r}) + "\n" for r in records), encoding="utf-8")
+        (export / "manifest.json").write_text(json.dumps({"format": "jsonl", "windows": [
+            {"n": 1, "earliest": 1792454400, "latest": 1792540800, "state": "done", "records": 2, "file": part}
+        ]}), encoding="utf-8")
+        self.assertEqual(len(exportfiles.parts(export, "jsonl")), 1)
+        requests = nd / "requests.jsonl.gz"
+        analysis = nd / "analysis.json"
+        network_feed.merge(export, requests, log=lambda m: None)
+        network_feed.analyse(requests, analysis, low_memory=True)
+        attack_store.build(analysis, log=lambda m: None)
+        network_feed.view(analysis, log=lambda m: None)
+        network_feed.iocs(analysis, nd / "findings.json")
+
+        def evidence():
+            with closing(sqlite3.connect(nd / "attack.db")) as con:
+                return tuple(set(con.execute(query.format(s="main"))) for query in (
+                    network_stream._PAYLOADS, network_stream._EVIDENCE, network_stream._SOURCES))
+
+        before = evidence()
+        self.assertTrue(all(any(entry[3] == "redirect" for entry in projection) for projection in before))
+        result = network_stream.convert_export(nd)
+        self.assertFalse(result.get("failed"), result)
+        self.assertTrue((nd / "stream.db").is_file())
+        self.assertFalse((export / part).exists())
+        self.assertEqual(evidence(), before)
 
     def test_old_export_run_kept_when_a_window_does_not_add_up(self):
         from voyager import exportfiles, storage_compact as sc

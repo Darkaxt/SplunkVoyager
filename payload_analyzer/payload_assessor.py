@@ -409,17 +409,64 @@ def stable_event_id(result):
     key = json.dumps([result.get(_text(34)), result.get(_text(36)), result.get(_text(37))], ensure_ascii=False, separators=(_text(45), _text(97)))
     return _text(104) + hashlib.sha256(key.encode(_text(20), _text(105))).hexdigest()[:24]
 
-def analyze_record(record, line: int, max_depth: int, include_unmatched: bool=False):
+_DNS_HOST = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,63}")
+_SIMPLE_QUERY_PART = re.compile(r"[a-zA-Z0-9_.~-]*")
+
+
+def _benign_same_site_url(nodes, site):
+    """Only a whole URL (possibly base64-wrapped) with ordinary URL components."""
+    if not nodes or not isinstance(site, str):
+        return False
+    host = site.lower().rstrip('.')
+    if not _DNS_HOST.fullmatch(host) or host.endswith(('.localhost', '.local', '.internal')):
+        return False
+    node = nodes[0]
+    if not node.get(_text(94)) and len(nodes) > 1 and nodes[1][_text(92)] == _text(98):
+        node = nodes[1]
+    components = node.get(_text(94), {})
+    url = components.get(_text(68))
+    if not url or len(components) != 1 or url[_text(34)].rstrip('.') != host:
+        return False
+    value = node[_text(28)]
+    if '\\' in value or any(c.isspace() or not c.isprintable() for c in value):
+        return False
+    parsed = parsed_http_url(value)
+    if parsed is None or parsed.username is not None or not is_valid_port(parsed) or parsed.port is not None:
+        return False
+    if path_payload(parsed.path) or parsed.fragment:
+        return False
+    for pair in query_pairs(parsed.query):
+        if not all(_SIMPLE_QUERY_PART.fullmatch(pair[_text(k)]) for k in (26, 27)):
+            return False
+    return all(child[_text(92)] == _text(95) and child[_text(91)] == node[_text(90)]
+               and not child.get(_text(94)) for child in nodes[node[_text(90)] + 1:])
+
+
+def analyze_record(record, line: int, max_depth: int, include_unmatched: bool=False, *,
+                   ignore_same_site_url=None, ignored_redirects=None):
     result = record.get(_text(106), record)
     if not isinstance(result, dict):
         return
     event_id = stable_event_id(result)
+    site = result.get(_text(34))
+    if include_unmatched:
+        ignore_same_site_url = None
     src = unique((str(x) for x in coerce_list(result.get(_text(107))) if x is not None))
     for (query_index, raw_query) in enumerate(coerce_list(result.get(_text(37)))):
         if not isinstance(raw_query, str):
             continue
         for parameter in query_pairs(raw_query):
+            key = None
+            if ignore_same_site_url is not None and ignored_redirects is not None and isinstance(site, str):
+                key = (max_depth, site, parameter[_text(24)], parameter[_text(26)], parameter[_text(27)])
+                if key in ignored_redirects:
+                    continue
             nodes = inspect_parameter(parameter, max_depth)
+            if ignore_same_site_url is not None and _benign_same_site_url(nodes, site) and ignore_same_site_url(nodes):
+                if ignored_redirects is not None and key is not None and len(ignored_redirects) < 1024:
+                    if len(key[1]) + len(key[3]) + len(key[4]) <= 2048:
+                        ignored_redirects.add(key)
+                continue
             has_resolution = any((n.get(_text(94)) or n[_text(92)] != _text(102) for n in nodes))
             has_resolution = has_resolution or parameter[_text(28)] != parameter[_text(27)]
             if not has_resolution and (not include_unmatched):
