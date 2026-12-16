@@ -96,6 +96,42 @@ class AutoGuardTests(unittest.TestCase):
         self.assertTrue(res["failed"])
         self.assertTrue((st / "notes.txt").is_file())
 
+    def test_a_stale_stage_that_cannot_be_dropped_is_never_reused(self):
+        """Audit of c8bdd89: a stage read from an earlier export whose store is locked must not be re-marked as read
+        from the new export (its done windows would be installed as the new export's)."""
+        nd = _export_run(self.inv)
+        st = nd / network_stream.CONVERT_DIR
+        res = network_stream.convert_export(nd, after_window=lambda: False)
+        self.assertTrue(res["aborted"], res)
+        old_marker = (st / "source.json").read_bytes()
+        part = nd / "export" / "part-0001.jsonl"
+        part.write_text(json.dumps({"_raw": "GET /second/longer HTTP/1.1", "_time": "2"}) + "\n", encoding="utf-8")
+        with open(st / "stream.db", "rb"):                   # another reader holds the old store
+            res = network_stream.convert_export(nd, after_window=lambda: False)
+            self.assertFalse(res.get("converted"))
+            self.assertTrue(res["failed"] or res["aborted"], res)
+            self.assertEqual((st / "source.json").read_bytes(), old_marker)
+        self.assertTrue(part.is_file())
+        res = network_stream.convert_export(nd, after_window=lambda: False)     # released: started over
+        self.assertTrue(res["aborted"], res)
+        fp = network_stream._source(nd, network_stream.export_manifest(nd))[0]
+        self.assertEqual(json.loads((st / "source.json").read_text(encoding="utf-8")), {"source": fp})
+
+    def test_a_stage_with_unknown_entries_or_an_old_tree_is_never_reused(self):
+        nd = _export_run(self.inv)
+        st = _stage(nd)                                       # read from the export as it is now
+        (st / "notes.txt").write_text("x", encoding="utf-8")
+        res = network_stream.convert_export(nd)
+        self.assertTrue(res["failed"], res)
+        self.assertFalse((st / "pull_window").exists())
+        self.assertEqual((st / "stream.db").read_bytes(), b"s" * 5000)
+        (st / "notes.txt").unlink()
+        (nd / network_stream.OLD_DIR).mkdir()
+        res = network_stream.convert_export(nd)
+        self.assertTrue(res["failed"], res)
+        self.assertTrue((nd / network_stream.OLD_DIR).is_dir())
+        self.assertEqual((st / "stream.db").read_bytes(), b"s" * 5000)
+
     def test_conversion_stops_with_its_stage_kept_when_disk_runs_low(self):
         nd = _export_run(self.inv)
         with mock.patch.object(network_stream, "_free_bytes", return_value=0):

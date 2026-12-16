@@ -960,16 +960,27 @@ def convert_export(run_dir, stop=None, log=None, after_window=None, *, recover_o
 
     if j is None:
         src = {"source": fp}
+        # A stage is reused or started over only when it is wholly the conversion's own, and the run holds no earlier
+        # results folder without its record (left as it is, for the owner); nothing is written before (#81 audit).
+        if old.exists() or _is_link(old):
+            return fail(f"{OLD_DIR} is there without its conversion record; it is left as it is", drop_stage=False)
+        if _is_link(stage) or (stage.exists() and not stage.is_dir()):
+            return fail(f"{CONVERT_DIR} is not a folder of its own; it is left as it is", drop_stage=False)
         if stage.is_dir():
+            _own, unknown = _stage_files(stage)
+            if unknown:
+                return fail(f"{CONVERT_DIR} holds files the conversion did not make "
+                            f"({', '.join(p.name for p in unknown)}); they are kept", drop_stage=False)
             try:
                 same = json.loads((stage / "source.json").read_text(encoding="utf-8")) == src
             except (OSError, ValueError):
                 same = False
             if not same:                                # read from an export that changed since: start over
-                kept = _drop_stage(nd)
-                if kept:
-                    return fail(f"{CONVERT_DIR} holds files the conversion did not make "
-                                f"({', '.join(p.name for p in kept)}); they are kept", drop_stage=False)
+                _drop_stage(nd)
+                if stage.exists():                      # not wholly removed (a file in use): never re-marked
+                    return {**out, "aborted": True,
+                            "reason": f"its earlier {CONVERT_DIR} could not be removed wholly (a file is in use); "
+                                      "tried again next time"}
         stage.mkdir(exist_ok=True)
         _write_json(stage / "source.json", src)
         # The preservation guard covers all earlier evidence, even non-attack units.
