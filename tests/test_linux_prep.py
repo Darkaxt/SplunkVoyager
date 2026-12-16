@@ -183,3 +183,28 @@ def test_group_budget_applies_after_wire_decoding_and_reports_loss():
     assert wrapped == plain and plain["process"]["cwd"] == "/" + "x" * 25_000
     oversized = audit_observation((RECORDS["syscall"], cwd.replace("x" * 25_000, "x" * 33_000)))
     assert oversized["process"]["cwd"] is None and oversized["truncated"]
+
+
+@pytest.mark.parametrize("count,paths", ((2, (RECORDS["exe-path"],)), (1, ())))
+def test_eoe_with_missing_declared_paths_is_incomplete(count, paths):
+    syscall = RECORDS["syscall"].replace("items=1", f"items={count}")
+    event = audit_observation((syscall, *paths))
+    assert event["reason"] == "eoe" and event["incomplete"]
+
+
+@pytest.mark.parametrize("reason", ("timeout", "capacity", "end"))
+def test_close_without_eoe_is_incomplete(reason):
+    from voyager.families.unix_audit import AuditAssembler, coalesce
+
+    stream = AuditAssembler(timeout=2, max_pending=1)
+    syscall = RECORDS["syscall"].replace("items=1", "items=0")
+    assert not stream.add(syscall, source="example-stream", evidence="syscall", now=0)
+    if reason == "timeout":
+        group, = stream.expire(now=2)
+    elif reason == "capacity":
+        group, = stream.add(RECORDS["network"], source="example-stream", evidence="network", now=1)
+        stream.finish()
+    else:
+        group, = stream.finish()
+    event = coalesce(group)
+    assert event["reason"] == reason and event["incomplete"]

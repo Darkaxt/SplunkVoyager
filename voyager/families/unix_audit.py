@@ -169,7 +169,7 @@ def coalesce(group, *, mask_command=None):
     """Project one audit group. Command is omitted unless a caller provides its display masker."""
     parts = {}
     paths = {}
-    incomplete = group.truncated
+    incomplete = group.truncated or group.reason != "eoe"
     for kind, content in group.records:
         pairs, conflict = _pairs(content)
         incomplete |= conflict
@@ -196,6 +196,8 @@ def coalesce(group, *, mask_command=None):
             incomplete = True
         elif pairs and (name := _decoded(pairs, "name")):
             ordered_paths.append((name, _value(pairs, "nametype")))
+    if count is not None and len(ordered_paths) < count:
+        incomplete = True
     action = _value(syscall, "syscall")
     if action and action.isascii() and action.isdecimal():
         action = _SYSCALLS.get(_value(syscall, "arch"), {}).get(_number(action))
