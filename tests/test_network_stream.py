@@ -362,6 +362,18 @@ class StreamTest(unittest.TestCase):
             res = network_stream.convert_export(bd)
             self.assertTrue(res["failed"], what)
             self.assertEqual(self._files(bd), before, what)
+        bd = Path(self.tmp.name, "network", "open")                  # a write whose connection is still open
+        sh.copytree(src, bd)
+        con = sqlite3.connect(bd / "stream.db")
+        try:
+            con.execute("PRAGMA journal_mode=WAL")
+            con.execute("UPDATE pull_window SET earliest = earliest + 60")
+            con.commit()
+            res = network_stream.convert_export(bd)
+            self.assertTrue(res["failed"], "open connection")
+            self.assertTrue((bd / "export").is_dir() and (bd / network_stream.OLD_DIR).is_dir())
+        finally:
+            con.close()
         res = network_stream.convert_export(src)                   # unchanged: the cleanup finishes
         self.assertFalse(res["failed"], res)
         self.assertFalse((src / "export").exists())

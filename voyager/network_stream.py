@@ -555,16 +555,21 @@ def _ident(p):
 
 
 def _installed(nd, install):
-    """{path relative to the run: [size, mtime]} of the installed generation: the pull manifest and every installed
-    file (a folder's files one by one); SQLite's shared-memory index is left out, readers rewrite it."""
+    """{path relative to the run: [size, mtime]} of the installed generation: the pull manifest, every installed
+    file (a folder's files one by one) and each store's write-ahead log or journal whenever it holds anything, so a
+    write since shows even while its connection is still open; SQLite's shared-memory index is left out (readers
+    rewrite it), and so is an empty log."""
+    side = ("-wal", "-journal", "-shm")
+    names = ["pull/manifest.json"] + [n for n in install if not n.endswith(side)]
+    names += [db + s for db in ("stream.db", "attack.db") for s in ("-wal", "-journal")]
     got = {}
-    for n in ["pull/manifest.json"] + [n for n in install if not n.endswith("-shm")]:
+    for n in names:
         p = nd / n
         if p.is_dir():
             for q in p.rglob("*"):
                 if q.is_file():
                     got[q.relative_to(nd).as_posix()] = _ident(q)
-        elif p.is_file():
+        elif p.is_file() and (not n.endswith(side) or p.stat().st_size):
             got[n] = _ident(p)
     return got
 
