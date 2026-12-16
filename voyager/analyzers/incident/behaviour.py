@@ -557,12 +557,18 @@ def _scan_bins_ro(
                 if lv and ll in active_lows:
                     low_ask[i] = ll
             sig_of = {i: str(s) for i, s in con.execute("SELECT id, sig FROM seq_sig") if s}
-            for p_v, r_s in pair_run.items():   # a run has kind order when any of its rows names an entity and kind
-                if con.execute("SELECT 1 FROM seq_bin x WHERE x.pair = ? AND x.b < ? AND x.n > 0 AND x.low IN "
-                               "(SELECT id FROM seq_low WHERE low != '') AND x.sig IN "
-                               "(SELECT id FROM seq_sig WHERE sig != '') LIMIT 1", (p_v, max_cut)).fetchone():
+            # Group in primary-key order. Only present ranges get a cursor; qualifying inactive entities
+            # still establish run-level coverage. Do not probe a Cartesian product of pulls and entities.
+            for p_v, lo_v in con.execute(
+                "SELECT pair, low FROM seq_bin WHERE b < ? AND n > 0 "
+                "AND low IN (SELECT id FROM seq_low WHERE low != '') "
+                "AND sig IN (SELECT id FROM seq_sig WHERE sig != '') GROUP BY pair, low", (max_cut,)
+            ):
+                r_s = pair_run.get(p_v)
+                if r_s:
                     runs_with_ent_kind.add(r_s)
-                    for lo_v, ll in low_ask.items():
+                    ll = low_ask.get(lo_v)
+                    if ll is not None:
                         seq_parts.setdefault((ll, r_s), []).append((p_v, lo_v))
 
             def _seq_rows(p_v, lo_v):

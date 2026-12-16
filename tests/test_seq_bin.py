@@ -70,6 +70,44 @@ class SeqBinTest(unittest.TestCase):
         self.assertEqual(_seq(new), want)
         self.assertEqual(_seq(mixed), want)
 
+    def test_sparse_runs_only_seek_present_entity_pairs(self):
+        def scan(size):
+            ed, con = _case(self)
+            with con:
+                for i in range(size):
+                    run, low = f"seeds/{i}/raw/history", f"host-{i}.example"
+                    mapper_store.write_seq(con, run, [("", low, "before", B - 120, 1),
+                                                     ("", low, "after", B - 60, 1),
+                                                     ("", low, "future", B, 1)])
+            con.close()
+            lookups = 0
+
+            def trace(sql):
+                nonlocal lookups
+                if "FROM seq_bin" in sql:
+                    lookups += 1
+
+            connect = sqlite3.connect
+
+            def traced_connect(*args, **kwargs):
+                db = connect(*args, **kwargs)
+                db.set_trace_callback(trace)
+                return db
+
+            with mock.patch.object(sqlite3, "connect", traced_connect):
+                got = behaviour._scan_bins_ro(ed, {f"host-{i}.example" for i in range(size)}, [B - 60, B])
+            self.assertEqual(got["errors"], [])
+            self.assertEqual(got["ent_kind_first_trans"], {
+                (f"host-{i}.example", f"seeds/{i}/raw/history", "before", "after"): B - 60 for i in range(size)
+            })
+            self.assertEqual(got["ent_kind_last_sigs"][("host-0.example", "seeds/0/raw/history", B - 60)], {"before"})
+            self.assertEqual(got["ent_kind_last_sigs"][("host-0.example", "seeds/0/raw/history", B)], {"after"})
+            return lookups
+
+        small, large = scan(12), scan(48)
+        self.assertGreater(small, 0)
+        self.assertLessEqual(large, 5 * small, f"sequence statements: {small} → {large}")
+
     def test_a_second_write_of_the_same_bin_adds_to_it(self):
         _, con = _case(self)
         with con:
