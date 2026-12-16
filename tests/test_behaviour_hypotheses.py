@@ -5,7 +5,6 @@ strict zero look-ahead (including future bins), and stored v59 regeneration.
 
 Invented fixtures and RFC 5737 IPs only.
 """
-import hashlib
 import json
 import shutil
 import sqlite3
@@ -1032,7 +1031,6 @@ class StageDBehaviourAndHypothesesTests(unittest.TestCase):
         from voyager.analyzers import incident
         from voyager.analyzers.incident import behaviour, workspace as ws_mod
         from voyager.sources import digest
-        from app.services import workbench as wb
 
         self.assertGreaterEqual(incident.REPORT_VERSION, 61)
 
@@ -2625,7 +2623,7 @@ class StageDBehaviourAndHypothesesTests(unittest.TestCase):
         from voyager import mapper_store
         from voyager.analyzers import anomalies as anom_mod, incident
         from voyager.analyzers.auth import store as auth_store
-        from voyager.analyzers.incident import behaviour, workspace
+        from voyager.analyzers.incident import workspace
 
         tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, tmp, True)
@@ -2677,7 +2675,7 @@ class StageDBehaviourAndHypothesesTests(unittest.TestCase):
         from voyager import mapper_store
         from voyager.analyzers import anomalies as anom_mod, incident
         from voyager.analyzers.auth import store as auth_store
-        from voyager.analyzers.incident import behaviour, temporal, workspace
+        from voyager.analyzers.incident import temporal, workspace
 
         tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, tmp, True)
