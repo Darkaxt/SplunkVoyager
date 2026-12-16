@@ -171,19 +171,22 @@ def _home_score(s, e, ident=None):
     return 0
 
 
-def _window_credentials(e, hits, hit_entities):
-    """Only a particular occurrence, not a credential's aggregated hosts or dates, can place it in a window."""
-    from voyager import pivot_graph
+def _hit_entities(i, hits, cache):
+    if i not in cache:
+        from voyager import pivot_graph
+        from voyager.analyzers.incident import _event_text
 
-    subject = _split_vals(e["obj"]["f"].get("value"))
-    entities = e["_base_ents"]
-    lo, hi = e["t"], e["t1"]
-    if lo is None or hi is None or not (subject or entities):
-        return []
+        h = hits[i]
+        # Same bounded normalization and credential protection as the report's event reader.
+        cache[i] = {_key(typ, v) for typ, v in pivot_graph.extract(_event_text(h["raw"]), h.get("host"))}
+    return cache[i]
+
+
+def _scoped_credentials(steps, hits, source, lo, hi, accepts):
     found = {}
-    for s in [e["obj"], *e["inside"]]:
+    for s in steps:
         f = s["f"]
-        if f["source"] != e["source"]:
+        if f["source"] != source:
             continue
         for row in s.get("creds") or ():
             if id(row) in found:
@@ -194,13 +197,61 @@ def _window_credentials(e, hits, hit_entities):
                     continue
                 if any(h.get(k) and f.get(k) and h[k] != f[k] for k in ("idx", "st")):
                     continue
-                if i not in hit_entities:
-                    hit_entities[i] = {_key(typ, v) for typ, v in pivot_graph.extract(h["raw"] or "", h.get("host"))}
-                actual = hit_entities[i]
-                if (subject & {v for _, v in actual}) or (not subject and entities & actual):
+                if accepts(i):
                     found[id(row)] = row
                     break
     return list(found.values())
+
+
+def _window_credentials(e, hits, cache):
+    """Only a particular occurrence, not a credential's aggregated hosts or dates, can place it in a window."""
+    subject = _split_vals(e["obj"]["f"].get("value"))
+    entities = e["_base_ents"]
+    hosts = {v for typ, v in entities if typ == "host"}
+    lo, hi = e["t"], e["t1"]
+    if lo is None or hi is None or not (subject or entities):
+        return []
+
+    def accepts(i):
+        if hosts and str(hits[i].get("host") or "").lower() not in hosts:
+            return False
+        actual = _hit_entities(i, hits, cache)
+        return bool(subject & {v for _, v in actual} if subject else entities & actual)
+
+    return _scoped_credentials([e["obj"], *e["inside"]], hits, e["source"], lo, hi, accepts)
+
+
+def _detection_credentials(e, hits, cache):
+    """A folded hit contributes only if it corroborates an opening occurrence, not the widened episode."""
+    opening = e["obj"]
+    rows = list(opening.get("creds") or ())
+    if not any(s.get("creds") for s in e["inside"]):
+        return rows
+    f = opening["f"]
+    lo, hi = f["t0"], f["t1"] if f["t1"] is not None else f["t0"]
+    if lo is None:
+        return rows
+    subject = _split_vals(f.get("value"))
+
+    def origin(h):
+        return (str(h.get("host") or "").lower(), *(h.get(k) or f.get(k) for k in ("idx", "st")))
+
+    evidence = {}
+    for i in opening["hits"]:
+        h = hits[i]
+        if h.get("host") and h["t"] is not None and lo <= h["t"] <= hi:
+            actual = _hit_entities(i, hits, cache)
+            evidence.setdefault(origin(h), set()).update(
+                (typ, v) for typ, v in actual if typ != "host" and (not subject or v in subject))
+
+    def accepts(i):
+        actual = evidence.get(origin(hits[i]))
+        return bool(actual and actual & _hit_entities(i, hits, cache))
+
+    seen = {id(row) for row in rows}
+    rows.extend(row for row in _scoped_credentials(e["inside"], hits, e["source"], lo, hi, accepts)
+                if id(row) not in seen)
+    return rows
 
 
 def _home_of(f, e):
@@ -364,8 +415,7 @@ def build(res, model, keys=None):
             e["creds"] = _window_credentials(e, hits, hit_entities)
             e.pop("_base_ents")
         else:
-            # A folded sibling detection may include other rows; only the opening detection's own evidence counts.
-            e["creds"] = list(e["obj"].get("creds") or ())
+            e["creds"] = _detection_credentials(e, hits, hit_entities)
         e["link"], e["led"], e["corr"], e["also"] = None, [], [], []
 
     # the one linker: through the most specific shared entity, never through time alone

@@ -816,6 +816,53 @@ class NoLinkTest(unittest.TestCase):
         assert len(model["creds"]) == 3
         assert [x[2] for x in incident._line(change)[0] if isinstance(x, tuple) and x[1].startswith("#cred-")] == ["K1"]
 
+    def test_change_credential_uses_protected_normalized_hit_subject(self):
+        from voyager.analyzers import incident
+
+        for subject, fragment, expected in (
+                ("corp-reader", "user=corp-reader", ["K1"]),
+                ("corp-reader", "user%3Dcorp-reader", ["K1"]),
+                ("reader@example.com", "email%3Dreader%40example.com", ["K1"]),
+                ("corp-reader", "password=corp-reader", [])):
+            with self.subTest(fragment=fragment):
+                base = {"source": "audit", "value": subject, "count": 1,
+                        "sev": "high", "criterion": "", "detail": ""}
+                change = dict(base, id="busy", title="Busy", rule="timeline.busy", t0=100, t1=110, hits=[])
+                detection = dict(base, id="leak", title="Exposure", rule="leak.secret", t0=102, t1=102, hits=[0])
+                raw = fragment if not expected else fragment + " password=Invented-A-19!"
+                res = {"period": [0, 1000], "findings": [change, detection],
+                       "hits": [{"t": 102, "host": "a.example", "raw": raw}]}
+                model = incident.build(res, set())
+                episode = next(e for e in incident.episodes_of(res, model)["all"] if e["kind"] == "change")
+                assert episode["inside"]
+                assert len(model["creds"]) == 1
+                assert [r["n"] for r in episode["creds"]] == expected
+
+    def test_folded_credentials_require_opening_time_source_host_and_subject(self):
+        from voyager.analyzers import incident
+
+        for t, host, user, source, expected in (
+                (105, "a.example", "corp-reader", "audit", ["K1", "K2"]),
+                (105, "b.example", "corp-reader", "audit", ["K1"]),
+                (105, "a.example", "corp-other", "audit", ["K1"]),
+                (105, "a.example", "corp-reader", "other", ["K1"]),
+                (115, "a.example", "corp-reader", "audit", ["K1"])):
+            with self.subTest(t=t, host=host, user=user, source=source):
+                base = {"rule": "leak.secret", "value": "corp-reader", "source": "audit", "idx": "logs",
+                        "st": "audit", "sev": "high", "criterion": "", "detail": ""}
+                opening = dict(base, id="opening", title="Exposure", t0=100, t1=110, count=1, hits=[0])
+                folded = dict(base, id="folded", title="Exposure repeated", t0=100, t1=max(t, 110), count=2, hits=[0, 1])
+                res = {"period": [0, 1000], "findings": [opening, folded], "hits": [
+                    {"t": 101, "host": "a.example", "idx": "logs", "st": "audit",
+                     "raw": "user=corp-reader password=Invented-A-19!"},
+                    {"t": t, "host": host, "idx": "logs", "st": source,
+                     "raw": f"user%3D{user} password=Invented-B-29!"}]}
+                model = incident.build(res, set())
+                episode, = incident.episodes_of(res, model)["all"]
+                assert len(episode["inside"]) == 1
+                assert [r["n"] for r in model["creds"]] == ["K1", "K2"]
+                assert [r["n"] for r in episode["creds"]] == expected
+
     def test_context_only_action_does_not_point_at_steps(self):
         # generic: an investigation with spikes but no attack steps has no "steps above" to blame
         from voyager.analyzers.incident import actions
