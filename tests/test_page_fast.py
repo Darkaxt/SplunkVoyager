@@ -125,6 +125,39 @@ class PageFastTest(unittest.TestCase):
             if tag:                                                     # only a current answer is tagged
                 self.assertEqual(self.c.get("/api/inv/case", headers={"If-None-Match": tag}).status_code, 304)
 
+    def test_an_answer_built_while_its_summaries_were_loading_is_never_tagged(self):
+        """The pass can end between building the answer and tagging it: the answer is still the loading one."""
+        real = self.wb.get_investigation
+
+        def built_then_released(slug):
+            payload = real(slug)
+            self.gate.set()                             # the pass ends right after the answer was built
+            for _ in range(100):
+                if not self.wb._summaries_loading(self.wb.inv_dir(slug)):
+                    break
+                time.sleep(0.02)
+            return payload
+        with mock.patch.object(self.wb, "suggested_entities", self._slow_suggested),                 mock.patch.object(self.wb, "refresh_report_async"),                 mock.patch.object(self.wb, "get_investigation", built_then_released):
+            r = self.c.get("/api/inv/case")
+        self.assertTrue(r.get_json()["summaries_loading"])
+        self.assertIsNone(r.headers.get("ETag"))
+
+    def test_a_pass_started_before_the_blocklist_changed_is_not_served_as_current(self):
+        sig = ["old blocklist"]
+        with mock.patch.object(self.wb, "suggested_entities", self._slow_suggested),                 mock.patch.object(self.wb, "refresh_report_async"),                 mock.patch.object(self.wb, "_suggested_sig", lambda d, bl: (sig[0],)):
+            self.c.get("/api/inv/case")                 # a pass starts for the old blocklist
+            sig[0] = "new blocklist"
+            self.gate.set()
+            for _ in range(100):
+                if self.slow_calls and not any(e["thread"] for e in self.wb._SUMMARIES.values()):
+                    break
+                time.sleep(0.02)
+            self.gate.clear()                           # the next pass (new blocklist) is held
+            r = self.c.get("/api/inv/case")
+            self.gate.set()
+        self.assertTrue(r.get_json()["summaries_loading"])  # the old blocklist's answer is not passed off as current
+        self.assertIsNone(r.headers.get("ETag"))
+
 
 if __name__ == "__main__":
     unittest.main()

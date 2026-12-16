@@ -359,9 +359,13 @@ def get_investigation(slug):
     inv["workbook"] = (ed / "incident_events.xlsx").is_file() and "entities/incident_events.xlsx"
     case = _read(ed / "case.json", {"seeds": []})
     seeds = case.get("seeds", [])
-    inputs = json.dumps(seeds, sort_keys=True, default=str)
-    stats, stats_loading = _summary("event counts", d, inputs, lambda: _seed_stats(ed, seeds), {})
-    suggested, sug_loading = _summary("suggested entities", d, inputs, lambda: suggested_entities(d, bl), [])
+    # each summary is bound to what it is computed from (the fingerprints its own cache uses): seeds and the
+    # entity database for the counts; case, findings, blocklist and stores for the suggestions
+    stats_in = repr((json.dumps(seeds, sort_keys=True, default=str), _file_sig(ed / "mapper.db"),
+                     _file_sig(ed / "mapper.db-wal")))
+    stats, stats_loading = _summary("event counts", d, stats_in, lambda: _seed_stats(ed, seeds), {})
+    suggested, sug_loading = _summary("suggested entities", d, repr(_suggested_sig(d, bl)),
+                                      lambda: suggested_entities(d, bl), [])
     inv["summaries_loading"] = stats_loading or sug_loading
     searching = _entity_search_running(d, jobs)
     inv["entities"] = {"seeds": [_page_seed(s, ed, stats, searching=searching, case=case) for s in seeds],

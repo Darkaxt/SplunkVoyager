@@ -414,7 +414,7 @@ def api_investigation(slug):
         r.headers["Cache-Control"] = "no-store"
         # tagged only when nothing changed while it was built (a findings overview that started loading in the
         # worker clears the tag: investigation_etag is None until it is ready)
-        if tag and wb.investigation_etag(slug) == tag:
+        if tag and not payload.get("summaries_loading") and wb.investigation_etag(slug) == tag:
             r.set_etag(tag)
         return r
     except FileNotFoundError:
