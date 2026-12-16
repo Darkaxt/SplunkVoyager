@@ -429,6 +429,23 @@ class NetworkExtendKeepsTheRunsEndpointTests(unittest.TestCase):
             argv = self._run(tmp, {"steps": [{"name": "Pull", "argv": recorded}]})
         self.assertEqual(rebuild._transport(argv, {}), rebuild._transport(recorded, {}))
 
+    def test_a_binding_quota_is_kept(self):
+        binding = {"base": "https://splunk.example.com", "locale": "en-US", "app": "example", "max_jobs": 2,
+                   "poll": 15, "quota_mb": 512}
+        with tempfile.TemporaryDirectory() as tmp:
+            argv = self._run(tmp, {"meta": {"rebuild_transport": binding}})
+        self.assertEqual(argv[argv.index("--quota-mb") + 1], "512")
+
+    def test_an_unusable_binding_is_refused_before_the_manifest_changes(self):
+        good = {"base": "https://splunk.example.com", "locale": "en-US", "app": "example", "max_jobs": 2,
+                "poll": 15, "quota_mb": 0}
+        for change in ({"base": ""}, {"app": "other_example"}, {"max_jobs": 0}):
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as tmp:
+                with self.assertRaises(ValueError):
+                    self._run(tmp, {"meta": {"rebuild_transport": {**good, **change}}})
+                pull = Path(tmp) / "invs" / "inv-net-pin" / "network" / "network-20261201-020202" / "pull"
+                self.assertEqual(len(json.loads((pull / "manifest.json").read_text(encoding="utf-8"))["windows"]), 1)
+
     def test_a_run_without_a_recorded_endpoint_uses_the_settings(self):
         with tempfile.TemporaryDirectory() as tmp:
             argv = self._run(tmp, {})

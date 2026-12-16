@@ -698,6 +698,8 @@ def _job_options(cdir, sd):
             parsed = seed_command(st.get("argv") or [])
             if not parsed or parsed[0] not in ("seed", "seeds") or sd["value"] not in parsed[1]:
                 continue
+            if parsed[0] == "seed" and sd.get("group"):
+                continue                                           # one value alone: never a group's search
             ap = argparse.ArgumentParser(add_help=False, exit_on_error=False)
             _seed_options(ap)
             try:

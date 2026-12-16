@@ -958,3 +958,89 @@ def test_one_case_with_export_era_network_and_first_mapper_histories_prepares_ex
     assert search["no_variants"] is True and search["max_events"] == 1000 and search["include"] == ["web"]
     assert "entities/seeds/192-0-2-10/stage1/part-0000.jsonl" in {rel for rel, _ in plan["files"]}
     assert part.read_text(encoding="utf-8") == "old" and (nd / "stream.db").read_bytes() == b"old"
+
+
+
+@pytest.mark.parametrize("where", ["manifest", "argv"])
+def test_export_in_a_format_a_stream_cannot_pull_again_keeps_every_result(tmp_path, monkeypatch, where):
+    from voyager import rebuild
+
+    monkeypatch.setattr(wb.core, "inv_dir", lambda _: tmp_path)
+    nd = make_run(tmp_path, legacy=True)
+    if where == "manifest":
+        man = jobrun.read(nd / "export" / "manifest.json")
+        jobrun.write(nd / "export" / "manifest.json", {**man, "format": "csv"})
+    else:
+        jp = tmp_path / "jobs" / nd.name / "job.json"
+        job = jobrun.read(jp)
+        argv = job["steps"][0]["argv"]
+        argv[argv.index("-f") + 1] = "csv"
+        jobrun.write(jp, job)
+    with pytest.raises(RuntimeError, match="Example network.*CSV"):
+        start(tmp_path)
+    assert not (tmp_path / rebuild.MARK).exists() and (nd / "stream.db").read_bytes() == b"old"
+
+
+def _extension(inv, nd, base="https://splunk.example.com", extra=()):
+    argv = ["python", "-m", "voyager.network_feed", "stream", str(nd), "--query", "@" + str(nd / "query.spl"),
+            "--chunk", "1d", "--base", base, "--locale", "en-US", "--max-jobs", "2", "--app", "example", *extra]
+    jobrun.write(inv / "jobs" / "reanalysis-example" / "job.json", {
+        "kind": "reanalysis", "status": "done", "steps": [{"name": "Pull", "argv": argv}],
+        "meta": {"target": nd.name, "extend_network": True}})
+
+
+@pytest.mark.parametrize("base, ok", [("https://splunk.example.com", True), ("https://other.example.com", False)])
+def test_a_converted_export_era_run_checks_its_extensions(tmp_path, monkeypatch, base, ok):
+    from voyager import rebuild
+
+    monkeypatch.setattr(wb.core, "inv_dir", lambda _: tmp_path)
+    nd = make_run(tmp_path, layout="pull", legacy=True)  # compaction converted it; its job keeps the export argv
+    _extension(tmp_path, nd, base)
+    if ok:
+        assert rebuild.prepare(tmp_path)["network"][0]["transport"] == BINDING
+    else:
+        with pytest.raises(RuntimeError, match="Example network.*extension transport differs"):
+            rebuild.prepare(tmp_path)
+
+
+@pytest.mark.parametrize("change, why", [
+    ({"base": "https://other.example.com"}, "disagrees with its recorded command"),
+    ({"base": ""}, "invalid"), ({"max_jobs": 0}, "invalid"), ({"poll": 0}, "invalid"),
+    ({"quota_mb": -1}, "invalid"), ({"app": "other_example"}, "app"),
+])
+def test_a_saved_binding_must_agree_with_the_runs_provenance(tmp_path, monkeypatch, change, why):
+    from voyager import rebuild
+
+    monkeypatch.setattr(wb.core, "inv_dir", lambda _: tmp_path)
+    nd = make_run(tmp_path, legacy=True)
+    jp = tmp_path / "jobs" / nd.name / "job.json"
+    job = jobrun.read(jp)
+    job["meta"]["rebuild_transport"] = {**BINDING, **change}
+    jobrun.write(jp, job)
+    with pytest.raises(RuntimeError, match=f"Example network.*{why}"):
+        rebuild.prepare(tmp_path)
+    job["meta"]["rebuild_transport"] = BINDING
+    jobrun.write(jp, job)
+    assert rebuild.prepare(tmp_path)["network"][0]["transport"] == BINDING
+
+
+def test_a_root_single_seed_job_never_vouches_for_a_group(tmp_path):
+    """Only `seeds` made groups (1 Dec on): a 30 Nov `seed` job is no record of a one-member group's search."""
+    import argparse
+
+    from voyager import pivot_graph as pg, rebuild
+
+    ed, case, sd = _historical_seed(tmp_path, "seed")
+    (ed / "seeds" / sd["slug"] / "stage1").rename(ed / "seeds" / "moved")
+    stage1 = ed / "groups" / "g01_example" / "stage1"
+    stage1.parent.mkdir(parents=True)
+    (ed / "seeds" / "moved").rename(stage1)
+    sd.update(group="g01_example", gi=0, variants=["as given"])
+    definition, why = pg.legacy_definition(ed, case, sd)
+    assert definition is None and "options it was searched with" in why
+    jobs = [jobrun.read(tmp_path / "jobs" / "entities-example" / "job.json")]
+    known = {"earliest": 1730000000, "latest": 1730604800, **{k: v for k, v in pg.search_definition(
+        argparse.Namespace(max_events=1000, include=["web"]), None, None).items()
+        if k not in ("earliest", "latest")}}
+    with pytest.raises(ValueError, match="unambiguously"):
+        rebuild._entity_transport(jobs, stage1.parent, [sd], known)

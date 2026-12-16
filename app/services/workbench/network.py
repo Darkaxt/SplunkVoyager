@@ -119,21 +119,6 @@ def search_network_again(slug, jid):
                          bool(m.get("low_memory")))
 
 
-def _run_transport(job):
-    """The run's own endpoint: a rebuild's saved binding, else its recorded stream command; None when neither, so
-    changed settings never move an extension elsewhere (nor break the run's next rebuild)."""
-    from voyager import rebuild
-    t = (job.get("meta") or {}).get("rebuild_transport")
-    if not t:
-        argv = next((st.get("argv") or [] for st in job.get("steps") or []
-                     if "voyager.network_feed" in (st.get("argv") or []) and "stream" in st["argv"]), [])
-        t = {k: rebuild._arg(argv, "--" + k.replace("_", "-")) for k in ("base", "locale", "app", "max_jobs", "poll")}
-    if not (t.get("base") and t.get("locale") and t.get("max_jobs")):
-        return None
-    return ["--base", t["base"], "--locale", t["locale"], "--max-jobs", str(t["max_jobs"])] + [
-        a for k in ("app", "poll") if t.get(k) for a in ("--" + k, str(t[k]))]
-
-
 @_case_writer
 def extend_network(slug, jid, earliest=None, to_now=False):
     """Extend a finished streamed network run backwards ONLY over [new_lo, cur_lo), keeping existing done
@@ -159,6 +144,13 @@ def extend_network(slug, jid, earliest=None, to_now=False):
         jj = _read(jp / "job.json", {}) or {}
         if (jj.get("meta") or {}).get("target") == jid and _jobs.job_status(d, jp.name, tail=0)["status"] in ("running", "waiting", "queued"):
             raise RuntimeError("Wait until the active job for this network run finishes.")
+    # the run's own endpoint (its recorded command, or a rebuild's binding that agrees with it), checked before
+    # the manifest changes; current settings only for a run that recorded none
+    from voyager import rebuild
+    try:
+        pinned = rebuild.run_transport(orig_job, _read(mp, {}) or {})
+    except ValueError as e:
+        raise ValueError(f"This network run's saved endpoint cannot be used: {e}.") from e
     meta = orig_job.get("meta") or {}
     chunk = meta.get("chunk")
     if to_now and earliest:
@@ -175,7 +167,7 @@ def extend_network(slug, jid, earliest=None, to_now=False):
     later = res.get("direction") == "later"
     mdata = _read(mp, {}) or {}
     orig_latest = str(int(res["latest"] if later else mdata["latest"]))
-    common_args = _run_transport(orig_job) or _core._common_export_args(d)
+    common_args = rebuild.transport_args(pinned) if pinned else _core._common_export_args(d)
     stream_argv = [
         PY, "-m", "voyager.network_feed", "stream", str(nd),
         "--query", "@" + str(nd / "query.spl"),

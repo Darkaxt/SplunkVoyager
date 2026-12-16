@@ -41,9 +41,14 @@ Jobs run detached in `voyager.jobrun`; this package creates, queues, launches, s
   and app, and the endpoint comes from the original command. `low_memory` is not needed, which covers the 26 Nov
   jobs that have none. The original exporter, merge and old analysis are never re-created, so compaction has
   nothing to convert again. After success the job gets `meta.rebuild_transport`, and its historical argv stays as
-  provenance. Later rebuilds read the binding, checked against the manifest. `extend_network` uses the binding,
-  else the run's recorded stream transport, and current settings only when neither exists.
-- Export-era runs without a recorded endpoint/locale (25 Nov 14:00 shape) are refused.
+  provenance. `rebuild.run_transport` is the one check both rebuild and `extend_network` use: the recorded
+  command's transport, and a binding only when it is complete and sound (non-empty base/locale/app,
+  `max_jobs >= 1`, `1 <= poll <= 3600`, `quota_mb >= 0`), matches the manifest's app and equals the recorded
+  command. Anything else refuses; `extend_network` checks it before the manifest changes and uses current
+  settings only for a run that recorded no transport at all. Every extension of a run, a converted export-era one
+  included, must have pulled from that same transport.
+- Export-era runs without a recorded endpoint/locale (25 Nov 14:00 shape) are refused, and so are CSV exports
+  (manifest `format` or the argv's `-f`): a stream pulls JSON Lines only. Both refuse before any discard.
 - An old in-flight mark with `legacy` plans is continued on the old path, never stranded.
 - An owned pre-install `.convert` (no `.convert.json`, no `.convert-old`) is part of the discard. Its files come
   from Storage's `network_stream.convert_scratch(nd, verify_source=False)` and are deleted through the rebuild's
@@ -54,6 +59,7 @@ Jobs run detached in `voyager.jobrun`; this package creates, queues, launches, s
   - `seeds <case> <values...>` from 1 to 4 Dec;
   - `seeds ... -- values` by the root script and, since 9 Dec, by `-m voyager.pivot_graph`.
 
-  Single seeds started before variants were recorded (`pivot_graph.as_given`) are replayed as given. Window-size
+  A root `seed` job searched one value alone, so it never vouches for a group's stage (only `seeds` made
+  groups). Single seeds started before variants were recorded (`pivot_graph.as_given`) are replayed as given. Window-size
   options absent before 1 Dec only partition the raw pull. A search with no surviving job or saved definition is
   left alone.

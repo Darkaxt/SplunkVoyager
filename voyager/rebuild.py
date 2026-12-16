@@ -154,9 +154,6 @@ def _arg(args, name):
     return values[0] if values else None
 
 
-_BINDING = ("base", "locale", "app", "max_jobs", "poll")
-
-
 def _transport(args, manifest):
     base, locale, max_jobs = (_arg(args, k) for k in ("--base", "--locale", "--max-jobs"))
     recorded_app = _arg(args, "--app")
@@ -167,6 +164,56 @@ def _transport(args, manifest):
         raise ValueError("original transport (endpoint, locale, job limit or app) was not recorded")
     return {"base": base, "locale": locale, "app": app, "max_jobs": int(max_jobs),
             "poll": int(_arg(args, "--poll") or 15)}
+
+
+_BINDING = ("base", "locale", "app", "max_jobs", "poll", "quota_mb")
+
+
+def _transport_commands(job):
+    """The steps of a network job that pulled its windows: a streamed pull, or an export-era export."""
+    return [args for args in (step.get("argv") or [] for step in job.get("steps") or [])
+            if ("voyager.network_feed" in args and "stream" in args) or (
+                len(args) > 1 and ("voyager.splunk_export" in args or Path(args[1]).name == "splunk_export.py")
+                and "run" in args)]
+
+
+def _sound(t, what):
+    if not isinstance(t, dict) or set(t) != set(_BINDING) \
+            or not all(isinstance(t[k], str) and t[k].strip() for k in ("base", "locale", "app")) \
+            or not all(type(t[k]) is int for k in ("max_jobs", "poll", "quota_mb")) \
+            or not (t["max_jobs"] >= 1 and 1 <= t["poll"] <= 3600 and t["quota_mb"] >= 0):
+        raise ValueError(f"{what} is invalid")
+    return t
+
+
+def run_transport(job, manifest):
+    """Where a network run pulls from: the transport its recorded command used, and a rebuild's saved binding
+    only when it agrees with that command and the manifest. None when the run recorded neither; ValueError
+    when what it recorded is ambiguous, incomplete or contradictory (never replaced by current settings)."""
+    commands = _transport_commands(job)
+    if len(commands) > 1:
+        raise ValueError("original transport job is missing or ambiguous")
+    recorded = None
+    if commands:
+        args = commands[0]
+        recorded = _transport(args, manifest)
+        recorded["quota_mb"] = int(_arg(args, "--quota-mb") or 0) if "stream" in args else 0
+        _sound(recorded, "recorded transport")
+    binding = (job.get("meta") or {}).get("rebuild_transport")
+    if binding is None:
+        return recorded
+    _sound(binding, "saved replay transport")
+    if manifest.get("app") and binding["app"] != manifest["app"]:
+        raise ValueError("saved replay transport app disagrees with the manifest")
+    if recorded is not None and recorded != binding:
+        raise ValueError("saved replay transport disagrees with its recorded command")
+    return dict(binding)
+
+
+def transport_args(t):
+    """Command-line options of a transport, as the streamed pull reads them."""
+    return ["--base", t["base"], "--locale", t["locale"], "--app", t["app"], "--max-jobs", str(t["max_jobs"]),
+            "--poll", str(t["poll"])] + (["--quota-mb", str(t["quota_mb"])] if t["quota_mb"] else [])
 
 
 def _absolute(spec):
@@ -200,7 +247,8 @@ def _entity_transport(jobs, folder, team, definition, *, slice_=False, label=Non
                 if not matches:
                     continue
             else:
-                if cmd not in ("seed", "seeds") or not values.issubset(named):
+                if cmd not in ("seed", "seeds") or not values.issubset(named) \
+                        or (cmd == "seed" and (len(team) != 1 or team[0].get("group"))):
                     continue
                 one = team[0]
                 lo, hi = _arg(args, "--earliest"), _arg(args, "--latest")
@@ -372,63 +420,48 @@ def _network_plan(nd, job, jobs):
     man, windows = manifests[0]
     if any(sorted(other) != sorted(windows) for _, other in manifests[1:]):
         raise ValueError("network manifests disagree on saved windows")
-    binding = meta.get("rebuild_transport")
-    commands = []
-    for step in job.get("steps") or []:
-        args = step.get("argv") or []
-        if ("voyager.network_feed" in args and "stream" in args) or (
-            len(args) > 1 and ("voyager.splunk_export" in args or Path(args[1]).name == "splunk_export.py")
-            and "run" in args
-        ):
-            commands.append(args)
-    if binding is not None:
-        # a run an earlier rebuild replayed by a streamed pull: its saved transport, checked against its manifest
-        if not isinstance(binding, dict) or set(binding) != {*_BINDING, "quota_mb"} \
-                or not all(isinstance(binding[k], str) and binding[k] for k in ("base", "locale", "app")) \
-                or not all(type(binding[k]) is int for k in ("max_jobs", "poll", "quota_mb")):
-            raise ValueError("saved replay transport is invalid")
-        if man.get("app") and binding["app"] != man["app"]:
-            raise ValueError("saved replay transport app disagrees with the manifest")
-        commands = [[]]
-    if len(commands) != 1:
+    # a streamed replay writes JSON Lines only: an older CSV export cannot be pulled again exactly
+    if (man.get("format") or "jsonl") != "jsonl":
+        raise ValueError("its export was saved as CSV, which a replay cannot pull again")
+    transport = run_transport(job, man)
+    if transport is None:
         raise ValueError("original transport job is missing or ambiguous")
-    args = commands[0]
-    legacy = binding is None and "stream" not in args
-    if binding is None and _arg(args, "--chunk") != meta["chunk"]:
+    commands = _transport_commands(job)
+    args = commands[0] if commands else []   # a binding alone, when the job kept no command
+    legacy = bool(args) and "stream" not in args
+    binding = meta.get("rebuild_transport")
+    if legacy and any(_arg(args, k) not in (None, "jsonl") for k in ("-f", "--format")):
+        raise ValueError("its export was saved as CSV, which a replay cannot pull again")
+    if args and _arg(args, "--chunk") != meta["chunk"]:
         raise ValueError("saved chunk options disagree")
     if legacy:
         query_arg = args[args.index("run") + 1]
         dest = _arg(args, "--out-dir")
         if not dest or Path(dest).resolve() != (nd / "export").resolve():
             raise ValueError("original export destination does not belong to this run")
-    elif binding is None:
+    elif args:
         query_arg = _arg(args, "--query")
         if Path(args[args.index("stream") + 1]).resolve() != nd.resolve():
             raise ValueError("original stream destination does not belong to this run")
-    if binding is None and (not query_arg or not query_arg.startswith("@")
-                            or Path(query_arg[1:]).resolve() != (nd / "query.spl").resolve()):
+    if args and (not query_arg or not query_arg.startswith("@")
+                 or Path(query_arg[1:]).resolve() != (nd / "query.spl").resolve()):
         raise ValueError("original transport does not point to the saved query")
-    if binding is not None:
-        transport = dict(binding)
-    else:
-        transport = _transport(args, man)
-        transport["quota_mb"] = 0 if legacy else int(_arg(args, "--quota-mb") or 0)
-    if not legacy:
-        for extender in jobs:
-            m = extender.get("meta") or {}
-            if m.get("target") != nd.name or not m.get("extend_network"):
-                continue
-            later_transport = [{**_transport(s["argv"], man), "quota_mb": int(_arg(s["argv"], "--quota-mb") or 0)}
-                               for s in extender.get("steps", [])
-                               if "stream" in s.get("argv", []) and "voyager.network_feed" in s["argv"]]
-            if later_transport != [transport]:
-                raise ValueError("extension transport differs or is missing")
+    # extensions of any run, an export-era one compaction converted included, pulled from the same endpoint
+    for extender in jobs:
+        m = extender.get("meta") or {}
+        if m.get("target") != nd.name or not m.get("extend_network"):
+            continue
+        later_transport = [{**_transport(s["argv"], man), "quota_mb": int(_arg(s["argv"], "--quota-mb") or 0)}
+                           for s in extender.get("steps", [])
+                           if "stream" in s.get("argv", []) and "voyager.network_feed" in s["argv"]]
+        if later_transport != [transport]:
+            raise ValueError("extension transport differs or is missing")
     owner = uuid.uuid4().hex
     if any(os.path.lexists(nd / p) for p in (f".slices-analysis-rebuild-{owner}",
                                              f"requests.jsonl.gz.buckets-rebuild-{owner}")):
         raise ValueError("rebuild working directory already exists")
     return {"id": nd.name, "meta": meta, "transport": transport, "windows": windows, "legacy": False,
-            "bind": legacy, "search_level": man.get("search_level", "fast"), "format": man.get("format") or "jsonl",
+            "bind": legacy and binding is None, "search_level": man.get("search_level", "fast"), "format": man.get("format") or "jsonl",
             "args": args, "replay": owner}
 
 
@@ -706,10 +739,8 @@ def replay_network(inv, plan, checkpoint):
 def _bind(inv, plan):
     """Record the streamed replay's transport on the export-era job; its historical command stays as provenance."""
     with admission(inv):
-        path = owned.checked(inv, f"jobs/{plan['id']}/job.json")
-        job = jobrun.read(path)
-        job.setdefault("meta", {})["rebuild_transport"] = dict(plan["transport"])
-        jobrun.write(path, job)
+        jobrun.modify(owned.checked(inv, f"jobs/{plan['id']}/job.json"),
+                      lambda job: job.setdefault("meta", {}).update(rebuild_transport=dict(plan["transport"])))
 
 
 def _restore(ed, marks):
