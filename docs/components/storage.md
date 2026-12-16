@@ -90,6 +90,10 @@ patch the package only for names the workbench calls through it (`inspect_invest
   marker last, under admission plus the compaction lock. It refuses on anything unknown. The whole-case rebuild
   calls convert_scratch and deletes through its own cursor. A stale stage is dropped the same way by a conversion,
   never with rmtree.
+- Before writing anything, a conversion with no record refuses a stage holding unknown entries or links, and a
+  `.convert-old` without its record, even when the marker matches. It starts a stale stage over only once that
+  stage is wholly gone: a file in use stops it with the old marker kept. An export that no longer maps to its
+  windows fails with the stage kept, because the stage may be the only copy of a missing window (audit of #81).
 - An older entity database hands freed pages back to the disk only by a one-time rewrite that needs free space
   for twice its live data plus the reserve (a copy and its journal). That is separate from the bounded pruning
   rounds. Without the room, the space stays reusable inside the database.
