@@ -1,0 +1,54 @@
+{
+  "4624": {
+    "base64": "base64:eyJ3aW5sb2ciOnsiZXZlbnRfaWQiOjQ2MjQsImNvbXB1dGVyX25hbWUiOiJkYy5leGFtcGxlLm5ldCIsImV2ZW50X2RhdGEiOnsiVGFyZ2V0VXNlck5hbWUiOiJhbGljZSIsIlRhcmdldERvbWFpbk5hbWUiOiJFWEFNUExFIiwiU3ViamVjdFVzZXJOYW1lIjoic3ZjLWxvZ29uIiwiVGFyZ2V0TG9nb25JZCI6IjB4MTIzNCIsIkxvZ29uVHlwZSI6IjMiLCJBdXRoZW50aWNhdGlvblBhY2thZ2VOYW1lIjoiS2VyYmVyb3MiLCJJcEFkZHJlc3MiOiIxOTIuMC4yLjEwIn19fQ==",
+    "url": "%7B%22winlog%22%3A%7B%22event_id%22%3A4624%2C%22computer_name%22%3A%22dc.example.net%22%2C%22event_data%22%3A%7B%22TargetUserName%22%3A%22alice%22%2C%22TargetDomainName%22%3A%22EXAMPLE%22%2C%22SubjectUserName%22%3A%22svc-logon%22%2C%22TargetLogonId%22%3A%220x1234%22%2C%22LogonType%22%3A%223%22%2C%22AuthenticationPackageName%22%3A%22Kerberos%22%2C%22IpAddress%22%3A%22192.0.2.10%22%7D%7D%7D"
+  },
+  "4625": {
+    "base64": "base64:RXZlbnRDb2RlPTQ2MjUgQ29tcHV0ZXJOYW1lPWRjLmV4YW1wbGUubmV0IFRhcmdldFVzZXJOYW1lPWFsaWNlIEF1dGhlbnRpY2F0aW9uUGFja2FnZU5hbWU9TmVnb3RpYXRlIElwQWRkcmVzcz0xOTIuMC4yLjEwIFN0YXR1cz0weGMwMDAwMDZkIFN1YlN0YXR1cz0weGMwMDAwMDZh",
+    "url": "EventCode%3D4625%20ComputerName%3Ddc.example.net%20TargetUserName%3Dalice%20AuthenticationPackageName%3DNegotiate%20IpAddress%3D192.0.2.10%20Status%3D0xc000006d%20SubStatus%3D0xc000006a"
+  },
+  "4648": {
+    "base64": "base64:RXZlbnRDb2RlPTQ2NDggQ29tcHV0ZXJOYW1lPWRjLmV4YW1wbGUubmV0IFN1YmplY3RVc2VyTmFtZT1zdmMtYnVpbGQgVGFyZ2V0VXNlck5hbWU9YWxpY2UgVGFyZ2V0U2VydmVyTmFtZT1idWlsZC5leGFtcGxlLm5ldCBJcEFkZHJlc3M9MTkyLjAuMi4xMQ==",
+    "url": "EventCode%3D4648%20ComputerName%3Ddc.example.net%20SubjectUserName%3Dsvc-build%20TargetUserName%3Dalice%20TargetServerName%3Dbuild.example.net%20IpAddress%3D192.0.2.11"
+  },
+  "4768": {
+    "base64": "base64:eyJ3aW5sb2ciOnsiZXZlbnRfaWQiOjQ3NjgsImV2ZW50X2RhdGEiOnsiVGFyZ2V0VXNlck5hbWUiOiJhbGljZSIsIlNlcnZpY2VOYW1lIjoia3JidGd0IiwiSXBBZGRyZXNzIjoiOjpmZmZmOjE5Mi4wLjIuMTAiLCJQcmVBdXRoVHlwZSI6IjIiLCJTdGF0dXMiOiIweDAifX19",
+    "url": "%7B%22winlog%22%3A%7B%22event_id%22%3A4768%2C%22event_data%22%3A%7B%22TargetUserName%22%3A%22alice%22%2C%22ServiceName%22%3A%22krbtgt%22%2C%22IpAddress%22%3A%22%3A%3Affff%3A192.0.2.10%22%2C%22PreAuthType%22%3A%222%22%2C%22Status%22%3A%220x0%22%7D%7D%7D"
+  },
+  "4769": {
+    "base64": "base64:eyJ3aW5sb2ciOnsiZXZlbnRfaWQiOjQ3NjksImV2ZW50X2RhdGEiOnsiVGFyZ2V0VXNlck5hbWUiOiJhbGljZUBleGFtcGxlLm5ldCIsIlNlcnZpY2VOYW1lIjoiZmlsZXMuZXhhbXBsZS5uZXQiLCJJcEFkZHJlc3MiOiIxOTIuMC4yLjEwIiwiVHJhbnNtaXR0ZWRTZXJ2aWNlcyI6ImdhdGV3YXkuZXhhbXBsZS5uZXQiLCJTdGF0dXMiOiIweDAifX19",
+    "url": "%7B%22winlog%22%3A%7B%22event_id%22%3A4769%2C%22event_data%22%3A%7B%22TargetUserName%22%3A%22alice%40example.net%22%2C%22ServiceName%22%3A%22files.example.net%22%2C%22IpAddress%22%3A%22192.0.2.10%22%2C%22TransmittedServices%22%3A%22gateway.example.net%22%2C%22Status%22%3A%220x0%22%7D%7D%7D"
+  },
+  "4776": {
+    "base64": "base64:eyJ3aW5sb2ciOnsiZXZlbnRfaWQiOjQ3NzYsImV2ZW50X2RhdGEiOnsiVGFyZ2V0VXNlck5hbWUiOiJhbGljZSIsIlBhY2thZ2VOYW1lIjoiRXhhbXBsZV9DcmVkZW50aWFsX1ZhbGlkYXRpb24iLCJXb3Jrc3RhdGlvbiI6ImNsaWVudC0wMSIsIlN0YXR1cyI6IjB4YzAwMDAwNmEifX19",
+    "url": "%7B%22winlog%22%3A%7B%22event_id%22%3A4776%2C%22event_data%22%3A%7B%22TargetUserName%22%3A%22alice%22%2C%22PackageName%22%3A%22Example_Credential_Validation%22%2C%22Workstation%22%3A%22client-01%22%2C%22Status%22%3A%220xc000006a%22%7D%7D%7D"
+  },
+  "oidc": {
+    "base64": "base64:eyJ0aW1lc3RhbXAiOiIyMDI2LTEwLTIwVDA4OjAwOjAwWiIsImV2ZW50VHlwZSI6InVzZXIuYXV0aGVudGljYXRpb24uc3NvIiwicHJvdG9jb2wiOiJPSURDIiwidXNlcm5hbWUiOiJhbGljZUBleGFtcGxlLm5ldCIsImNsaWVudF9pcCI6IjE5OC41MS4xMDAuMTAiLCJkZXNjcmlwdGlvbiI6IlNpZ24taW4gc3VjY2VlZGVkIiwic2Vzc2lvbl9pZCI6ImZpeHR1cmUtc2Vzc2lvbi0wMSIsInJlbHlpbmdfcGFydHkiOiJwb3J0YWwuZXhhbXBsZS5uZXQifQ==",
+    "url": "%7B%22timestamp%22%3A%222026-10-20T08%3A00%3A00Z%22%2C%22eventType%22%3A%22user.authentication.sso%22%2C%22protocol%22%3A%22OIDC%22%2C%22username%22%3A%22alice%40example.net%22%2C%22client_ip%22%3A%22198.51.100.10%22%2C%22description%22%3A%22Sign-in%20succeeded%22%2C%22session_id%22%3A%22fixture-session-01%22%2C%22relying_party%22%3A%22portal.example.net%22%7D"
+  },
+  "saml": {
+    "base64": "base64:eyJwdWJsaXNoZWQiOiIyMDI2LTEwLTIwVDA4OjAxOjAwWiIsImV2ZW50VHlwZSI6InVzZXIuYXV0aGVudGljYXRpb24uc3NvIiwiYWN0b3IiOnsiYWx0ZXJuYXRlSWQiOiJhbGljZUBleGFtcGxlLm5ldCIsInR5cGUiOiJVc2VyIn0sInRhcmdldCI6W3sidHlwZSI6IkFwcEluc3RhbmNlIiwiYWx0ZXJuYXRlSWQiOiJwb3J0YWwuZXhhbXBsZS5uZXQifSx7InR5cGUiOiJVc2VyIiwiYWx0ZXJuYXRlSWQiOiJhcHAtYWxpY2VAZXhhbXBsZS5uZXQifV0sImF1dGhlbnRpY2F0aW9uQ29udGV4dCI6eyJjcmVkZW50aWFsVHlwZSI6IlNBTUwiLCJleHRlcm5hbFNlc3Npb25JZCI6ImZpeHR1cmUtc2Vzc2lvbi0wMiJ9LCJjbGllbnQiOnsiZGV2aWNlIjoiYnJvd3NlciIsImlwQWRkcmVzcyI6IjE5OC41MS4xMDAuMTAifSwib3V0Y29tZSI6eyJyZXN1bHQiOiJGQUlMVVJFIiwicmVhc29uIjoiYWNjb3VudCBub3QgYXNzaWduZWQifX0=",
+    "url": "%7B%22published%22%3A%222026-10-20T08%3A01%3A00Z%22%2C%22eventType%22%3A%22user.authentication.sso%22%2C%22actor%22%3A%7B%22alternateId%22%3A%22alice%40example.net%22%2C%22type%22%3A%22User%22%7D%2C%22target%22%3A%5B%7B%22type%22%3A%22AppInstance%22%2C%22alternateId%22%3A%22portal.example.net%22%7D%2C%7B%22type%22%3A%22User%22%2C%22alternateId%22%3A%22app-alice%40example.net%22%7D%5D%2C%22authenticationContext%22%3A%7B%22credentialType%22%3A%22SAML%22%2C%22externalSessionId%22%3A%22fixture-session-02%22%7D%2C%22client%22%3A%7B%22device%22%3A%22browser%22%2C%22ipAddress%22%3A%22198.51.100.10%22%7D%2C%22outcome%22%3A%7B%22result%22%3A%22FAILURE%22%2C%22reason%22%3A%22account%20not%20assigned%22%7D%7D"
+  },
+  "push": {
+    "base64": "base64:eyJ0aW1lc3RhbXAiOiIyMDI2LTEwLTIwVDA4OjAyOjAwWiIsImV2ZW50VHlwZSI6InVzZXIuYXV0aGVudGljYXRpb24uYXV0aF92aWFfbWZhIiwidXNlcm5hbWUiOiJhbGljZUBleGFtcGxlLm5ldCIsImNsaWVudF9pcCI6IjE5OC41MS4xMDAuMTAiLCJkZXNjcmlwdGlvbiI6IlB1c2ggZGVuaWVkIiwiZmFjdG9yIjoicHVzaCIsIm1mYV9yZXN1bHQiOiJkZW55In0=",
+    "url": "%7B%22timestamp%22%3A%222026-10-20T08%3A02%3A00Z%22%2C%22eventType%22%3A%22user.authentication.auth_via_mfa%22%2C%22username%22%3A%22alice%40example.net%22%2C%22client_ip%22%3A%22198.51.100.10%22%2C%22description%22%3A%22Push%20denied%22%2C%22factor%22%3A%22push%22%2C%22mfa_result%22%3A%22deny%22%7D"
+  },
+  "otp": {
+    "base64": "base64:eyJ0aW1lc3RhbXAiOiIyMDI2LTEwLTIwVDA4OjAzOjAwWiIsImV2ZW50VHlwZSI6InVzZXIuYXV0aGVudGljYXRpb24udmVyaWZ5IiwidXNlcm5hbWUiOiJhbGljZUBleGFtcGxlLm5ldCIsImNsaWVudF9pcCI6IjE5OC41MS4xMDAuMTAiLCJkZXNjcmlwdGlvbiI6Ik9UUCB2ZXJpZmllZCIsImZhY3RvciI6Im90cCIsIm1mYV9yZXN1bHQiOiJzdWNjZXNzIn0=",
+    "url": "%7B%22timestamp%22%3A%222026-10-20T08%3A03%3A00Z%22%2C%22eventType%22%3A%22user.authentication.verify%22%2C%22username%22%3A%22alice%40example.net%22%2C%22client_ip%22%3A%22198.51.100.10%22%2C%22description%22%3A%22OTP%20verified%22%2C%22factor%22%3A%22otp%22%2C%22mfa_result%22%3A%22success%22%7D"
+  },
+  "refresh": {
+    "base64": "base64:PDEzND4xIDIwMjYtMTAtMjBUMDg6MDQ6MDBaIGlkcC5leGFtcGxlLm5ldCBpZGVudGl0eSA3IGF1ZGl0IC0geyJldmVudFR5cGUiOiJ0b2tlbi5yZWZyZXNoIiwidXNlcm5hbWUiOiJhbGljZUBleGFtcGxlLm5ldCIsImNsaWVudF9pcCI6IjIwMy4wLjExMy4xMCIsImRlc2NyaXB0aW9uIjoiU2Vzc2lvbiByZWZyZXNoZWQiLCJzZXNzaW9uX2lkIjoiZml4dHVyZS1zZXNzaW9uLTAxIiwidG9rZW5faWQiOiJmaXh0dXJlLXRva2VuLTAxIiwibWZhX3Jlc3VsdCI6Im5vdF9yZXF1aXJlZCJ9",
+    "url": "%3C134%3E1%202026-10-20T08%3A04%3A00Z%20idp.example.net%20identity%207%20audit%20-%20%7B%22eventType%22%3A%22token.refresh%22%2C%22username%22%3A%22alice%40example.net%22%2C%22client_ip%22%3A%22203.0.113.10%22%2C%22description%22%3A%22Session%20refreshed%22%2C%22session_id%22%3A%22fixture-session-01%22%2C%22token_id%22%3A%22fixture-token-01%22%2C%22mfa_result%22%3A%22not_required%22%7D"
+  },
+  "reuse": {
+    "base64": "base64:eyJ0aW1lc3RhbXAiOiIyMDI2LTEwLTIwVDA4OjA1OjAwWiIsImV2ZW50VHlwZSI6InNlc3Npb24ucmV1c2UiLCJ1c2VybmFtZSI6ImFsaWNlQGV4YW1wbGUubmV0IiwiY2xpZW50X2lwIjoiMjAzLjAuMTEzLjExIiwiZGVzY3JpcHRpb24iOiJFeGlzdGluZyBzZXNzaW9uIHVzZWQiLCJzZXNzaW9uX2lkIjoiZml4dHVyZS1zZXNzaW9uLTAxIiwiZGVsZWdhdGlvbiI6eyJvbl9iZWhhbGZfb2YiOiJib2JAZXhhbXBsZS5uZXQiLCJzZXJ2aWNlX3ByaW5jaXBhbCI6InN2Yy1hcGlAZXhhbXBsZS5uZXQifX0=",
+    "url": "%7B%22timestamp%22%3A%222026-10-20T08%3A05%3A00Z%22%2C%22eventType%22%3A%22session.reuse%22%2C%22username%22%3A%22alice%40example.net%22%2C%22client_ip%22%3A%22203.0.113.11%22%2C%22description%22%3A%22Existing%20session%20used%22%2C%22session_id%22%3A%22fixture-session-01%22%2C%22delegation%22%3A%7B%22on_behalf_of%22%3A%22bob%40example.net%22%2C%22service_principal%22%3A%22svc-api%40example.net%22%7D%7D"
+  },
+  "authorize": {
+    "base64": "base64:RXZlbnRDb2RlPTQ2MjcgQ29tcHV0ZXJOYW1lPWRjLmV4YW1wbGUubmV0IFRhcmdldFVzZXJOYW1lPWFsaWNlIFRhcmdldExvZ29uSWQ9MHgxMjM0IEdyb3VwTWVtYmVyc2hpcD1leGFtcGxlLWF1ZGl0b3Jz",
+    "url": "EventCode%3D4627%20ComputerName%3Ddc.example.net%20TargetUserName%3Dalice%20TargetLogonId%3D0x1234%20GroupMembership%3Dexample-auditors"
+  }
+}

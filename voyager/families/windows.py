@@ -4,7 +4,7 @@ from __future__ import annotations
 import re
 from xml.etree import ElementTree as ET
 
-from voyager.families.base import SKIP, Family, decoded_records, unwrap
+from voyager.families.base import SKIP, Family, clean, decoded_records, norm, unwrap
 
 _XML_START = re.compile(r"<\?xml\s|<[A-Za-z_][\w.:-]*(?=[\s>/])")
 _WINDOWS_OS = re.compile(r"\bwindows\b", re.I)
@@ -103,7 +103,7 @@ class Windows(Family):
         '<EventID[^>]*>\\d{1,5}<',
         '\\bMicrosoft-Windows-[A-Za-z-]+',
     )
-    version = 9
+    version = 10
     fields = ("event_id", "endpoint_event_id", "computer", "channel", "target_account", "target_domain", "subject_account",
               "subject_domain", "subject_logon_id", "target_logon_id", "logon_type", "auth_package",
               "logon_process", "lm_package", "key_length", "elevated_token", "impersonation_level",
@@ -190,7 +190,7 @@ class Windows(Family):
         return label if label == _ENDPOINT_XML else "classic sections"
 
     def parse(self, raw, fmt, pairs):
-        payload, _, _, _ = unwrap(raw, fmt, pairs)
+        payload, _, payload_pairs, _ = unwrap(raw, fmt, pairs)
         endpoint = _endpoint_xml(payload)
         if endpoint is None:
             for decoded in decoded_records(payload):
@@ -200,6 +200,14 @@ class Windows(Family):
         if endpoint is not None:
             return endpoint, dict.fromkeys(endpoint, "text: " + _ENDPOINT_XML), ()
         f, src, unmapped = super().parse(raw, fmt, pairs)
+        # PackageName is the credential-validation package on 4776, not a generic auth field.
+        if f.get("event_id") == "4776" and "auth_package" not in f:
+            for key, raw_value in payload_pairs:
+                leaf = key.rsplit(".", 1)[-1]
+                if norm(leaf) == "packagename" and (value := clean(raw_value)).lower() not in SKIP:
+                    f["auth_package"], src["auth_package"] = value, key
+                    unmapped = tuple(k for k in unmapped if k != key)
+                    break
         if "src_ip" in f:
             f["src_ip"] = _ip(f["src_ip"])
         return f, src, unmapped
