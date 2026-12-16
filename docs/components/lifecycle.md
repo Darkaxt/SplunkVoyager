@@ -52,7 +52,10 @@ Jobs run detached in `voyager.jobrun`; this package creates, queues, launches, s
 - An old in-flight mark with `legacy` plans is continued on the old path, never stranded.
 - An owned pre-install `.convert` (no `.convert.json`, no `.convert-old`) is part of the discard. Its files come
   from Storage's `network_stream.convert_scratch(nd, verify_source=False)` and are deleted through the rebuild's
-  own cursor. Unknown files are kept and listed; empty stage folders are removed afterwards. A journal or
+  own cursor. The stage counts as the run's own only with a well-formed `source.json` marker (`{"source": <sha256>}`;
+  file names alone prove nothing, and it need not match the export, since the whole run is pulled again). Unknown
+  files are kept and listed. Afterwards empty stage folders are removed; a linked one is kept and never stops
+  the rebuild. A journal or
   `.convert-old` refuses the rebuild, and the journal is never touched. Standalone stage recovery is Storage's.
 - Mapper steps are read in every recorded shape (`pivot_graph.seed_command`):
   - root `pivot_graph.py seed <case> <value>` until 30 Nov;

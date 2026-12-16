@@ -1,5 +1,6 @@
 """Synthetic rebuild coverage: no real exporter, credentials or investigation."""
 import json
+import os
 import sqlite3
 from contextlib import closing
 from unittest import mock
@@ -784,7 +785,17 @@ def _stage(nd):
     owned.append(stage / "findings" / "summary.json")
     for p in owned:
         p.write_bytes(b"stage")
+    (stage / "source.json").write_text(json.dumps({"source": "ab" * 32}), encoding="utf-8")
     return stage, owned
+
+
+def _dir_link(link, target):
+    """A junction on Windows (no privilege needed), else a symlink."""
+    if os.name == "nt":
+        import _winapi
+        _winapi.CreateJunction(str(target), str(link))
+    else:
+        os.symlink(target, link, target_is_directory=True)
 
 
 def test_owned_conversion_stage_is_discarded_and_its_unknown_files_kept(tmp_path, monkeypatch):
@@ -849,7 +860,7 @@ def test_conversion_stage_that_is_not_provably_owned_keeps_every_result(tmp_path
     why = {"refused": "stage holds a link"}.get(case, "conversion")
     with pytest.raises(RuntimeError, match=f"Example network.*{why}"):
         start(tmp_path)
-    assert all(p.read_bytes() == b"stage" for p in owned) and (nd / "stream.db").read_bytes() == b"old"
+    assert all(p.is_file() for p in owned) and (nd / "stream.db").read_bytes() == b"old"
     if case in ("journal", "old"):
         helper.assert_not_called()
     if case == "journal":
@@ -1044,3 +1055,48 @@ def test_a_root_single_seed_job_never_vouches_for_a_group(tmp_path):
         if k not in ("earliest", "latest")}}
     with pytest.raises(ValueError, match="unambiguously"):
         rebuild._entity_transport(jobs, stage1.parent, [sd], known)
+
+
+
+@pytest.mark.parametrize("marker", [None, b"stage", b"[]", b'{"source": "ab"}', b'{"source": 1}',
+                                    b'{"source": "' + b"ab" * 32 + b'", "more": 1}'])
+def test_a_stage_without_a_sound_source_marker_is_no_proof_of_ownership(tmp_path, monkeypatch, marker):
+    """Stage file names alone (stream.db and the like) prove nothing: only a well-formed source.json does."""
+    from voyager import rebuild
+
+    monkeypatch.setattr(wb.core, "inv_dir", lambda _: tmp_path)
+    nd = make_run(tmp_path, legacy=True)
+    stage, owned = _stage(nd)
+    if marker is None:
+        (stage / "source.json").unlink()
+        owned = [p for p in owned if p.name != "source.json"]
+    else:
+        (stage / "source.json").write_bytes(marker)
+    monkeypatch.setattr(rebuild.network_stream, "convert_scratch", lambda _nd, *, verify_source=True: (owned, []),
+                        raising=False)
+    with pytest.raises(RuntimeError, match="Example network.*source marker"):
+        start(tmp_path)
+    assert not (tmp_path / rebuild.MARK).exists() and all(p.is_file() for p in owned)
+
+
+def test_a_linked_findings_folder_is_kept_and_never_stops_a_discard(tmp_path, monkeypatch):
+    from voyager import rebuild
+
+    monkeypatch.setattr(wb.core, "inv_dir", lambda _: tmp_path)
+    nd = make_run(tmp_path, legacy=True)
+    stage, owned = _stage(nd)
+    (stage / "findings" / "summary.json").unlink()
+    (stage / "findings").rmdir()
+    outside = tmp_path / "elsewhere"
+    outside.mkdir()
+    (outside / "summary.json").write_text("theirs", encoding="utf-8")
+    _dir_link(stage / "findings", outside)
+    owned = [p for p in owned if p.parent == stage]
+    monkeypatch.setattr(rebuild.network_stream, "convert_scratch",
+                        lambda _nd, *, verify_source=True: (list(owned), [stage / "findings"]), raising=False)
+    jid = start(tmp_path)
+    with mock.patch.object(rebuild.network_stream, "stream", return_value=0), \
+            mock.patch.object(rebuild, "refresh", return_value=set()):
+        rebuild.run(tmp_path, jid)
+    assert not any(p.exists() for p in owned) and not (tmp_path / rebuild.MARK).exists()
+    assert os.path.lexists(stage / "findings") and (outside / "summary.json").read_text(encoding="utf-8") == "theirs"

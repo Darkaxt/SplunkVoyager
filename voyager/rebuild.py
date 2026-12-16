@@ -626,6 +626,7 @@ def prepare(inv):
                 if scratch is None:
                     raise ValueError("pending conversion must be resolved first")
                 stage = scratch(nd, verify_source=False)[0]   # its unknown files are kept and listed
+                _stage_marker(nd)
             networks.append(_network_plan(nd, job, list(jobs.values())))
             roots.append(nd)
             stages.append(stage)
@@ -736,6 +737,36 @@ def replay_network(inv, plan, checkpoint):
         checkpoint()
 
 
+def _stage_marker(nd):
+    """A pre-install stage is the run's own only with a well-formed source marker: stage file names alone
+    (stream.db and the like) prove nothing. Whether it still matches the export does not matter here: the whole
+    run is discarded and pulled again."""
+    marker = nd / network_stream.CONVERT_DIR / "source.json"
+    try:
+        if owned.linked(marker.lstat()) or not marker.is_file():
+            raise ValueError
+        src = json.loads(marker.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        src = None
+    fp = src.get("source") if isinstance(src, dict) and set(src) == {"source"} else None
+    if not (isinstance(fp, str) and len(fp) == 64 and all(c in "0123456789abcdef" for c in fp)):
+        raise ValueError(f"its {network_stream.CONVERT_DIR} has no sound source marker, so it is not provably the "
+                         "run's own; discard the stage from Storage first")
+
+
+def _tidy_stage(inv, rel):
+    """Remove the stage's folders when the discard left them empty; a link (junction) or anything not wholly
+    the run's own is kept as it is and never stops the rebuild after its discard."""
+    for sub in (f"{rel}/findings", rel):
+        try:
+            p = owned.checked(inv, sub)
+            if os.path.lexists(p) and owned.linked(p.lstat()):
+                continue
+        except (RuntimeError, OSError):
+            continue
+        owned.empty_dirs(inv, [sub])
+
+
 def _bind(inv, plan):
     """Record the streamed replay's transport on the export-era job; its historical command stays as provenance."""
     with admission(inv):
@@ -781,8 +812,8 @@ def run(inv, jid):
                 _check_replay_destinations(owned.checked(inv, f"network/{plan['id']}"), plan, allowed)
             progress.stage("Discarding inventoried local results")
             owned.finish(inv, mark["files"], inv / CURSOR, jid, remove=discard_file)
-            owned.empty_dirs(inv, [f"network/{plan['id']}/{network_stream.CONVERT_DIR}/{sub}"
-                                   for plan in mark["network"] for sub in ("findings", "")])
+            for plan in mark["network"]:
+                _tidy_stage(inv, f"network/{plan['id']}/{network_stream.CONVERT_DIR}")
             jobrun.write(result_path.with_name("rebuild-discard.json"), {
                 "files": [rel for rel, _ in mark["files"]], "deleted": len(mark["files"]), "legacy_parts": mark["parts"],
             })
