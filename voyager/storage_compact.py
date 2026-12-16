@@ -693,6 +693,18 @@ def _is_stream_run(nd: Path) -> bool:
         return False
 
 
+def _net_pending(nd: Path) -> bool:
+    """A network run compaction has work in: legacy bytes to remove, or a conversion left unfinished (its journal
+    alone may hold next to no bytes)."""
+    return _legacy_net_bytes(nd) > 0 or _converting(nd)
+
+
+def _converting(nd: Path) -> bool:
+    """A conversion of the run was left unfinished: it is resumed, whatever an earlier verdict said."""
+    from voyager import network_stream
+    return (Path(nd) / network_stream.JOURNAL).is_file()
+
+
 def _legacy_net_bytes(nd: Path) -> int:
     total = 0
     from voyager import network_stream
@@ -1164,10 +1176,11 @@ def _inspect_investigation_now(inv: Path, verify: bool = True) -> dict:
     if nd_root.is_dir():
         for d in sorted(p for p in nd_root.iterdir() if p.is_dir()):
             lb = _legacy_net_bytes(d)
-            if lb <= 0:
+            unfinished = _converting(d)
+            if lb <= 0 and not unfinished:
                 continue
             has_analysis = (d / "analysis.json").is_file() or (d / "analysis.json.gz").is_file()
-            if network_stream.export_run(d) and not _kept_no_op(d):
+            if unfinished or (network_stream.export_run(d) and not _kept_no_op(d)):
                 legacy_net.append({"run": d.name, "bytes": lb, "ready": False, "checked": False, "needs_convert": True})
                 reclaim_net += lb
                 continue
@@ -2757,8 +2770,8 @@ def _compact_investigation(inv_dir, *, busy_runs=None, pre_swap_check=None, swap
                     continue
                 if (stop := yielded()) is not None:
                     return stop
-                if _legacy_net_bytes(d) > 0:
-                    if _kept_no_op(d):       # unchanged since a compaction found nothing it may remove there
+                if _net_pending(d):
+                    if _kept_no_op(d) and not _converting(d):       # unchanged since a compaction found nothing it may remove there
                         net_results.append({"run": d.name, "kept": True, "reclaimed_bytes": 0})
                         continue
                     net_results.append({"run": d.name, **compact_network_run(

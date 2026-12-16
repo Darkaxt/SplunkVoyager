@@ -204,8 +204,8 @@ class StreamTest(unittest.TestCase):
         before, pairs = findings_store.read_all(bd), self.pairs(bd)
         res = sc.compact_network_run(bd, log=lambda m: None)
         names = {p.name for p in bd.iterdir()}
-        self.assertFalse({"requests.jsonl.gz", "requests.jsonl", ".convert", ".convert-old", ".convert.json"} & names,
-                         names)
+        self.assertFalse({"requests.jsonl.gz", "requests.jsonl", "requests.jsonl.gz.info.json", ".convert",
+                          ".convert-old", ".convert.json"} & names, names)
         self.assertEqual([p.name for p in (bd / "export").iterdir()], ["notes.txt"])     # only what it owns went
         self.assertTrue((bd / "stream.db").is_file() and (bd / "pull" / "manifest.json").is_file())
         after = findings_store.read_all(bd)
@@ -309,6 +309,51 @@ class StreamTest(unittest.TestCase):
             self.assertEqual(after.get(k), before.get(k), k)
         self.assertEqual(self.pairs(bd), pairs)
 
+    def test_old_export_resumed_cleanup_checks_the_store_and_each_file_again(self):
+        """#9 B1: a cleanup stopped once it was recorded removes nothing when the installed store went away or an
+        owned file was replaced since."""
+        from voyager import exportfiles
+        bd = Path(self.tmp.name, "network", "old")
+        self.batch(bd)
+        with unittest.mock.patch.object(network_stream, "_cleanup", side_effect=SystemExit("killed")):
+            with self.assertRaises(SystemExit):
+                network_stream.convert_export(bd)
+        self.assertEqual(json.loads((bd / network_stream.JOURNAL).read_text(encoding="utf-8"))["state"], "cleaning")
+        part = Path(exportfiles.parts(bd / "export", "jsonl")[0].key.split("::")[0])
+        part.write_bytes(part.read_bytes() + b"\n")                     # replaced since it was checked
+        res = network_stream.convert_export(bd)
+        self.assertTrue(res["failed"])
+        self.assertIn("changed", res["reason"])
+        os.replace(bd / "stream.db", Path(self.tmp.name, "moved.db"))   # and the installed store went away
+        before = self._files(bd)
+        res = network_stream.convert_export(bd)
+        self.assertTrue(res["failed"])
+        self.assertIn("store", res["reason"])
+        self.assertEqual(self._files(bd), before)
+
+    def test_old_export_preservation_needs_the_attack_evidence_and_whole_findings(self):
+        """#9 B2: converted results without the attack groups, or whose summary declares a list that is not there,
+        don't count as holding the earlier ones."""
+        import shutil as sh
+        bd = Path(self.tmp.name, "network", "old")
+        self.batch(bd)
+        scratch = Path(self.tmp.name, "cmp.db")
+        new = Path(self.tmp.name, "new")
+        sh.copytree(bd, new)
+        self.assertEqual(network_stream._preserved(bd, new, scratch), "")
+        con = sqlite3.connect(new / "attack.db")
+        con.execute("DELETE FROM grp")
+        con.commit()
+        con.close()
+        self.assertIn("request counts", network_stream._preserved(bd, new, scratch))
+        sh.rmtree(new)
+        sh.copytree(bd, new)
+        s = findings_store.summary(new / findings_store.FOLDER)
+        findings_store.list_path(new / findings_store.FOLDER, s, "sources").unlink()
+        self.assertIn("sources list is missing", network_stream._preserved(bd, new, scratch))
+        self.assertIn("sources list is missing", network_stream._preserved(Path(self.tmp.name, "none"), new, scratch))
+        self.assertFalse(scratch.exists())
+
     def test_old_export_kept_when_converted_findings_miss_a_record(self):
         bd = Path(self.tmp.name, "network", "old")
         self.batch(bd)
@@ -320,6 +365,15 @@ class StreamTest(unittest.TestCase):
         self.assertTrue(res["failed"])
         self.assertIn("sources", res["reason"])
         self.assertEqual(self._files(bd), before)
+
+    def test_a_conversion_left_with_only_its_journal_is_still_taken_up(self):
+        """#9 B3: an interrupted conversion whose journal is all that is left is dispatched again."""
+        from voyager import storage_compact as sc
+        d = Path(self.tmp.name, "network", "run-1")
+        d.mkdir(parents=True)
+        (d / network_stream.JOURNAL).write_text(json.dumps({"state": "cleaning"}), encoding="utf-8")
+        self.assertEqual(sc._legacy_net_bytes(d), 0)
+        self.assertTrue(sc._net_pending(d))
 
 
 class WorkbenchTest(unittest.TestCase):
