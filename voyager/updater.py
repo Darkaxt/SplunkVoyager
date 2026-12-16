@@ -254,25 +254,36 @@ HOLD_POLL = 30             # seconds between looks while an update waits
 HOLD_MAX = 6 * 3600        # an update never waits longer than this, so a stuck compaction cannot starve it
 
 
+def _mode():
+    from voyager import voyager_settings
+    return voyager_settings.load().get("auto_update", "apply")
+
+
 def _wait_for_hold(log):
-    """Wait while hold_hook says work is running that an update would interrupt; give up after HOLD_MAX."""
-    t0 = time.monotonic()
-    try:
-        while hold_hook is not None and time.monotonic() - t0 < HOLD_MAX:
-            try:
-                busy = bool(hold_hook())
-            except Exception:           # a broken hook never blocks updates
-                busy = False
-            if not busy:
-                return
-            if not holding.is_set():
-                holding.set()
-                _note("the update waits until the running storage compaction finishes", log)
-            time.sleep(HOLD_POLL)
-        if hold_hook is not None and time.monotonic() - t0 >= HOLD_MAX:
+    """Wait while hold_hook says work is running that an update would interrupt (never longer than HOLD_MAX), and
+    return whether to apply now: the auto-update setting is read again at every look, so changing it while the
+    update waits is obeyed. `holding` is set from the first look: work that would hold the update yields at its
+    next safe point and none starts. It stays set when the update goes ahead (cleared by the caller if applying
+    fails) and is cleared when it does not."""
+    t0, told = time.monotonic(), False
+    holding.set()
+    while True:
+        if _mode() != "apply":
+            holding.clear()
+            return False
+        try:
+            busy = hold_hook is not None and bool(hold_hook())
+        except Exception:           # a broken hook never blocks updates
+            busy = False
+        if not busy:
+            return True
+        if time.monotonic() - t0 >= HOLD_MAX:
             _note("storage compaction still running after the longest wait: updating now", log)
-    finally:
-        holding.clear()
+            return True
+        if not told:
+            _note("the update waits until the running storage compaction finishes", log)
+            told = True
+        time.sleep(HOLD_POLL)
 
 
 def loop(request_restart, log, mode, interval_min):
@@ -291,10 +302,15 @@ def loop(request_restart, log, mode, interval_min):
                 behind = check()
                 if behind and not status["blocked"]:
                     _note(f"{behind} new commit(s) on GitHub", log)
-                    if mode == "apply":
-                        _wait_for_hold(log)     # GitHub was checked; only applying and restarting wait
-                        if apply(log):
-                            request_restart()
+                    if mode == "apply" and _wait_for_hold(log):     # GitHub was checked; only applying waits
+                        ok = False
+                        try:
+                            ok = apply(log)
+                        finally:
+                            if not ok:
+                                holding.clear()
+                        if ok:
+                            request_restart()           # holding stays set: nothing starts before the restart
                             return
         except Exception as e:          # never let the updater take the server down
             status["error"] = str(e)

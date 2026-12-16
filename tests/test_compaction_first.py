@@ -5,6 +5,7 @@ report regeneration leaves an investigation alone while it is compacted. Invente
 import json
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -35,8 +36,6 @@ class CompactionFirst(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
-        wb._IDLE_COMPACT_FAILED.clear()
-        self.addCleanup(wb._IDLE_COMPACT_FAILED.clear)
         updater.holding.clear()
         self.addCleanup(updater.holding.clear)
 
@@ -54,6 +53,12 @@ class CompactionFirst(unittest.TestCase):
         done = self._tick(lambda p, **kw: {"failed": False, "reclaimed_bytes": 1})
         self.assertEqual(done, ["a-legacy"])        # b has a job: left alone; a is compacted anyway
 
+    def test_an_update_already_waiting_still_lets_one_compaction_run(self):
+        _inv(self.root, "a-one")
+        _inv(self.root, "b-two")
+        updater.holding.set()                       # the update started waiting while the pass looked at a-one
+        self.assertEqual(len(self._tick(lambda p, **kw: {"failed": False, "reclaimed_bytes": 1})), 1)
+
     def test_the_compactor_yields_between_investigations_once_an_update_waits(self):
         _inv(self.root, "a-one")
         _inv(self.root, "b-two")
@@ -63,14 +68,84 @@ class CompactionFirst(unittest.TestCase):
             return {"failed": False, "reclaimed_bytes": 1}
         self.assertEqual(len(self._tick(compact)), 1)
 
-    def test_a_failed_case_is_not_retried_at_every_start_until_it_changes(self):
+    def _real_tick(self, inner):
+        """A tick through the real compact_investigation (which writes the outcome record); only the work inside
+        is replaced. Nothing is kept in memory between ticks, as after a restart."""
+        info = {"needs_compaction": True, "total_bytes": 100, "reclaimable_bytes_est": 50}
+        with mock.patch.object(self.wb, "INV_ROOT", self.root), \
+                mock.patch.object(sc, "inspect_investigation", return_value=info), \
+                mock.patch.object(sc, "_compact_investigation", side_effect=inner) as comp:
+            self.wb.compact_idle_tick()
+        return comp.call_count
+
+    def test_a_failed_case_is_not_retried_after_a_restart_until_it_changes(self):
         p = _inv(self.root, "a-fails")
-        (p / sc.LAST_FILE).write_text(json.dumps({"by": "automatic", "status": "failed", "aborted": False,
-                                                  "bytes_after": 100, "reason": "x"}), encoding="utf-8")
-        self.assertEqual(self._tick(lambda p, **kw: {"failed": True}), [])     # a fresh process, same size
-        (p / sc.LAST_FILE).write_text(json.dumps({"by": "automatic", "status": "failed", "aborted": True,
-                                                  "bytes_after": 100, "reason": "x"}), encoding="utf-8")
-        self.assertEqual(self._tick(lambda p, **kw: {"failed": False}), ["a-fails"])   # interrupted: tried again
+        (p / "entities").mkdir()
+        (p / "entities" / "mapper.db").write_bytes(b"x" * 64)
+        failed = {"failed": True, "aborted": True, "reason": "anomaly analysis unavailable", "reclaimed_bytes": 0}
+        self.assertEqual(self._real_tick(lambda inv, **kw: dict(failed)), 1)
+        self.assertEqual(sc.last_compaction(p)["retry"], False)
+        self.assertEqual(self._real_tick(lambda inv, **kw: dict(failed)), 0)    # unchanged: not tried again
+        (p / "entities" / "mapper.db").write_bytes(b"x" * 65)                   # a job changed the case
+        self.assertEqual(self._real_tick(lambda inv, **kw: dict(failed)), 1)
+
+    def test_a_case_short_of_disk_space_is_tried_again_unchanged(self):
+        _inv(self.root, "a-later")
+        low = {"failed": True, "aborted": True, "reason": "not enough free disk space",
+               "mapper": {"retry_later": True}}
+        self.assertEqual(self._real_tick(lambda inv, **kw: dict(low)), 1)
+        self.assertEqual(self._real_tick(lambda inv, **kw: dict(low)), 1)      # free space is not the case's own
+
+    def test_a_job_queued_on_the_case_stops_its_compaction_and_waits_for_it(self):
+        import jobrun
+        p = _inv(self.root, "a-shared", job_status="queued")
+        jd = p / "jobs" / "job-1"
+        checks, busy = [], [False]
+
+        def inner(inv, **kw):
+            busy[0] = True                          # the job is queued mid-pass
+            checks.append(kw["pre_swap_check"]())   # the compactor's safe-point check sees it and stops
+            return {"failed": True, "aborted": True, "reason": "returning space aborted or deferred"}
+        info = {"needs_compaction": True, "total_bytes": 100, "reclaimable_bytes_est": 50}
+        with mock.patch.object(self.wb, "INV_ROOT", self.root), \
+                mock.patch.object(sc, "inspect_investigation", return_value=info), \
+                mock.patch.object(self.wb, "_inv_busy", lambda d: busy[0]), \
+                mock.patch.object(sc, "_compact_investigation", side_effect=inner):
+            self.wb.compact_idle_tick()
+        self.assertEqual(checks, [False])
+        self.assertTrue(sc.last_compaction(p)["retry"])      # interrupted: tried again once the job is done
+        # the job itself starts only once the case's compaction lock is free, and stays queued until then
+        lock = sc._InvCompactLock(sc._lock_path_for(p))
+        held = threading.Event()
+        free = threading.Event()
+
+        def holder():
+            self.assertTrue(lock.acquire())
+            held.set()
+            free.wait(10)
+            lock.release()
+        t = threading.Thread(target=holder)
+        t.start()
+        held.wait(10)
+        j = jobrun.Job(jd)
+        said, statuses = [], []
+        j.say = said.append
+
+        def sleep(_s):
+            statuses.append(json.loads((jd / "job.json").read_text(encoding="utf-8"))["status"])
+            free.set()
+            t.join(10)
+        with mock.patch.object(jobrun.time, "sleep", sleep):
+            j._wait_for_compaction()
+        self.assertEqual(statuses, ["queued"])
+        self.assertEqual(len(said), 1)
+        self.assertFalse(sc.is_compaction_locked(p))
+
+    def test_page_handlers_do_not_regenerate_reports_before_compaction_had_its_turn(self):
+        self.wb.COMPACT_FIRST.clear()
+        self.addCleanup(self.wb.COMPACT_FIRST.set)
+        with mock.patch.object(self.wb, "refresh_report", side_effect=AssertionError("regenerated")):
+            self.assertFalse(self.wb.refresh_report_async("a-case"))
 
     def test_routine_report_regeneration_waits_for_a_running_compaction(self):
         p = _inv(self.root, "a-compacting")
@@ -85,6 +160,10 @@ class UpdateWaitsForCompaction(unittest.TestCase):
     def setUp(self):
         self.addCleanup(setattr, updater, "hold_hook", updater.hold_hook)
         self.addCleanup(updater.holding.clear)
+        self.mode = ["apply"]
+        p = mock.patch("voyager.voyager_settings.load", lambda: {"auto_update": self.mode[0], "update_interval": 30})
+        p.start()
+        self.addCleanup(p.stop)
 
     def test_an_update_waits_while_compaction_runs_and_then_goes_ahead(self):
         looks = iter([True, True, False])
@@ -92,8 +171,34 @@ class UpdateWaitsForCompaction(unittest.TestCase):
         updater.hold_hook = lambda: next(looks)
         with mock.patch.object(updater, "HOLD_POLL", 0), mock.patch.object(updater.time, "sleep",
                                                                            lambda s: seen.append(updater.holding.is_set())):
-            updater._wait_for_hold(lambda m: None)
+            self.assertTrue(updater._wait_for_hold(lambda m: None))
         self.assertEqual(seen, [True, True])        # the compactor saw the waiting update
+        self.assertTrue(updater.holding.is_set())   # and nothing starts between here and the restart
+
+    def test_turning_updates_off_while_one_waits_is_obeyed(self):
+        looks = iter([True, True, True])
+
+        def hook():
+            busy = next(looks)
+            self.mode[0] = "off"                    # the owner changes the setting during the wait
+            return busy
+        updater.hold_hook = hook
+        applied, sleeps = [], []
+
+        class Done(BaseException):
+            pass
+
+        def sleep(s):
+            sleeps.append(s)
+            if s >= 300:                            # the loop went back to its interval: the pass is over
+                raise Done
+        with mock.patch.object(updater, "HOLD_POLL", 0), mock.patch.object(updater.time, "sleep", sleep), \
+                mock.patch.object(updater, "check", lambda: 1), \
+                mock.patch.object(updater, "status", dict(updater.status, blocked=False)), \
+                mock.patch.object(updater, "apply", lambda log: applied.append(1) or True):
+            with self.assertRaises(Done):
+                updater.loop(lambda: applied.append("restart"), lambda m: None, "apply", 30)
+        self.assertEqual(applied, [])               # off before applying: nothing applied, no restart
         self.assertFalse(updater.holding.is_set())
 
     def test_an_update_never_waits_past_its_bound(self):
@@ -102,8 +207,7 @@ class UpdateWaitsForCompaction(unittest.TestCase):
         with mock.patch.object(updater, "HOLD_POLL", 0), mock.patch.object(updater.time, "sleep", lambda s: None), \
                 mock.patch.object(updater.time, "monotonic", lambda: next(clock)), \
                 mock.patch.object(updater, "HOLD_MAX", 5000):
-            updater._wait_for_hold(lambda m: None)    # returns: a stuck compaction does not starve updates
-        self.assertFalse(updater.holding.is_set())
+            self.assertTrue(updater._wait_for_hold(lambda m: None))   # a stuck compaction does not starve updates
 
     def test_the_loop_checks_github_then_waits_before_applying(self):
         order = []
@@ -117,9 +221,7 @@ class UpdateWaitsForCompaction(unittest.TestCase):
         with mock.patch.object(updater, "check", lambda: order.append("check") or 1), \
                 mock.patch.object(updater, "apply", lambda log: order.append("apply") or True), \
                 mock.patch.object(updater.time, "sleep", sleep), \
-                mock.patch.object(updater, "status", dict(updater.status, blocked=False)), \
-                mock.patch("voyager.voyager_settings.load",
-                           return_value={"auto_update": "apply", "update_interval": 30}):
+                mock.patch.object(updater, "status", dict(updater.status, blocked=False)):
             updater.loop(lambda: order.append("restart"), lambda m: None, "apply", 30)
         self.assertEqual(order, ["check", "hold", "apply", "restart"])
 

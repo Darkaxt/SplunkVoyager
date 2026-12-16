@@ -209,9 +209,21 @@ class Job:
         self.update(status="stopped", ended=now(), pid=None)
         sys.exit(1)
 
+    def _wait_for_compaction(self):
+        """A storage compaction of this investigation yields at its next safe point once this job is queued; the job
+        starts after it (other investigations' compactions never hold it)."""
+        from voyager import storage_compact
+        inv, told = self.dir.parent.parent, False
+        while storage_compact.is_compaction_locked(inv):
+            if not told:
+                self.say("Waiting for the storage compaction of this investigation to stop at its next safe point")
+                told = True
+            time.sleep(1)
+
     def run(self):
         from voyager import keep_awake
         common.check_version(read(self.path), "This job")
+        self._wait_for_compaction()             # still queued: the compactor sees this job and yields
         d = self.update(status="running", pid=os.getpid(), started=now(), ended=None, rc=None, error=None)
         for sig in (signal.SIGTERM, getattr(signal, "SIGBREAK", None)):
             if sig:

@@ -2138,12 +2138,20 @@ def _slug_refresh_lock(slug):
         return lk
 
 
+COMPACT_FIRST = threading.Event()       # cleared by run.py at a start; set once automatic compaction had its turn
+COMPACT_FIRST.set()
+
+
 def refresh_report_async(slug, include_creds=True):
     """Non-blocking wrapper around refresh_report(slug) for HTTP page/poll handlers.
 
     Runs at most one background check per slug at a time so opening or polling an investigation
     never stalls for tens of seconds waiting on disk/SQLite cleanup or another investigation's lock.
+    Does nothing until automatic compaction has had its first turn after a start (the report refresher
+    catches up then).
     """
+    if not COMPACT_FIRST.is_set():
+        return False
     with _REFRESH_LOCKS_GUARD:
         if slug in _REFRESH_INFLIGHT:
             return False
@@ -2722,7 +2730,6 @@ def resolve_compact_recovery(slug, action):
     return storage_compact.resolve_recovery(d, action)
 
 
-_IDLE_COMPACT_FAILED: dict[str, int] = {}     # slug -> size when idle compaction last failed (retried once it changes)
 
 
 _COMPACT_PASS = threading.Event()     # set while an automatic compactor pass runs, measuring included
@@ -2733,15 +2740,13 @@ def compaction_running():
     return _COMPACT_PASS.is_set() or _COMPACT_LOCK.locked()
 
 
-def _failed_unchanged(p, info):
-    """An automatic compaction of p failed (not interrupted) and p has not changed since: not tried again, across
-    restarts too, so a case it cannot compact never holds back reports or updates at every start."""
+def _failed_unchanged(p):
+    """An automatic compaction of p failed (not interrupted, not a passing condition) and p has not changed since:
+    not tried again, across restarts too, so a case it cannot compact never holds back reports or updates."""
     from voyager import storage_compact
-    if _IDLE_COMPACT_FAILED.get(p.name) == info.get("total_bytes"):
-        return True
     last = storage_compact.last_compaction(p) or {}
-    return (last.get("by") == "automatic" and last.get("status") == "failed" and not last.get("aborted")
-            and bool(last.get("bytes_after")) and last.get("bytes_after") == info.get("total_bytes"))
+    return (last.get("by") == "automatic" and last.get("status") == "failed" and last.get("retry") is False
+            and bool(last.get("identity")) and last.get("identity") == storage_compact.identity(p))
 
 
 def compact_idle_tick(stop_event=None, log=None):
@@ -2770,15 +2775,15 @@ def _compact_pass(stop_event, log):
             info = storage_compact.inspect_investigation(p, verify=False)
         except Exception:
             continue
-        if info.get("needs_compaction") and not _failed_unchanged(p, info):
+        if info.get("needs_compaction") and not _failed_unchanged(p):
             candidates.append((info.get("reclaimable_bytes_est") or 0, info.get("total_bytes") or 0, p))
     candidates.sort(key=lambda x: (-x[0], -x[1], x[2].name))
     if not candidates or not _COMPACT_LOCK.acquire(blocking=False):
         return done
     try:
         for _rec, _tot, p in candidates:
-            if (stop_event is not None and stop_event.is_set()) or updater.holding.is_set():
-                break
+            if (stop_event is not None and stop_event.is_set()) or (done and updater.holding.is_set()):
+                break                   # an update waiting yields the pass only after one real attempt
             if _inv_busy(p):
                 continue
             try:
@@ -2794,7 +2799,6 @@ def _compact_pass(stop_event, log):
                 )
                 done.append(res)
                 if res.get("failed") and not res.get("busy"):
-                    _IDLE_COMPACT_FAILED[p.name] = _tot
                     if log:
                         log(f"Idle storage compaction of {p.name} did not complete: {res.get('reason')}")
                 if log and res.get("reclaimed_bytes"):

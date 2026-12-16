@@ -953,14 +953,17 @@ def _tree_digest(root: Path, h, skip: frozenset = frozenset()) -> None:
             h.update(f"{rel}\0{st.st_size}\0{st.st_mtime_ns}\n".encode("utf-8", "surrogatepass"))
 
 
-def _stat_entries(d: Path, root: Path, h) -> list:
-    """Feed the entries directly in d (relative name, size, modification time) into h; returns its sub-folders."""
+def _stat_entries(d: Path, root: Path, h, skip=None) -> list:
+    """Feed the entries directly in d (relative name, size, modification time) into h; returns its sub-folders.
+    skip(name) leaves an entry out."""
     try:
         entries = sorted(os.scandir(d), key=lambda e: e.name)
     except OSError:
         return []
     subs = []
     for e in entries:
+        if skip is not None and skip(e.name):
+            continue
         try:
             if e.is_dir(follow_symlinks=False):      # a folder by name only: NTFS updates its times lazily
                 subs.append(Path(e.path))
@@ -973,17 +976,17 @@ def _stat_entries(d: Path, root: Path, h) -> list:
     return subs
 
 
-def _generation(inv: Path) -> str:
+def _generation(inv: Path, skip=None) -> str:
     """What the status depends on, from a handful of stats rather than a walk of every pulled file: the
     investigation's own files, the entity database and its write-ahead log, each network run's files, and every job's
     record. Pulled folders deep in the tree are written only by jobs (a pull, a backfill) or a compaction, and each
     updates its record (job.json, compact.last.json) when it ends, so their changes are seen then."""
     from voyager import families
     h = hashlib.sha256(json.dumps(families.versions(), sort_keys=True, default=str).encode())
-    _stat_entries(inv, inv, h)
-    _stat_entries(inv / "entities", inv, h)
-    for run in _stat_entries(inv / "network", inv, h):
-        _stat_entries(run, inv, h)
+    _stat_entries(inv, inv, h, skip)
+    _stat_entries(inv / "entities", inv, h, skip)
+    for run in _stat_entries(inv / "network", inv, h, skip):
+        _stat_entries(run, inv, h, skip)
     for jd in _stat_entries(inv / "jobs", inv, h):
         jf = jd / "job.json"
         try:
@@ -992,6 +995,14 @@ def _generation(inv: Path) -> str:
             continue
         h.update(f"{jd.name}\0{st.st_size}\0{st.st_mtime_ns}\n".encode("utf-8", "surrogatepass"))
     return h.hexdigest()
+
+
+def identity(inv) -> str:
+    """The investigation's files as compaction sees them, leaving out what a compaction attempt or a read-only look
+    writes by itself (its outcome record, its lock, SQLite's shared-memory index): equal before and after a failed
+    attempt that changed nothing, different once a job or a person changed something."""
+    own = {LAST_FILE, LAST_FILE + ".tmp", "compact.lock"}
+    return _generation(Path(inv), skip=lambda n: n in own or n.endswith("-shm"))
 
 
 def _is_legacy_part(rel: tuple, name: str) -> bool:
@@ -2330,7 +2341,7 @@ def _compact_mapper_db_locked(ed: Path, db_path: Path, *, pre_swap_check=None, s
     free = _free_bytes(ed)
     budget = _round_budget(free)
     if free < need:
-        r.update(aborted=True, failed=True,
+        r.update(aborted=True, failed=True, retry_later=True,       # free space changes outside the case
                  reason=(f"not enough free disk space to compact safely ({free / 2**20:,.0f} MB free, "
                          f"{need / 2**20:,.0f} MB needed); nothing was changed"))
         log(f"Skipping mapper.db pruning: {r['reason']}")
@@ -2632,9 +2643,14 @@ def compact_investigation(inv_dir, *, by: str = "Compact", **kw) -> dict:
     if refused or res.get("busy"):          # refused before touching anything: the tree stays as it was
         return res
     status = "failed" if (res.get("failed") or res.get("aborted")) else "done"
+    check = kw.get("pre_swap_check")
+    # interrupted (stopped, a job came) or transient (database busy, disk low: aborted without failing): worth
+    # another try as it is; a failure otherwise repeats until the investigation changes
+    retry = (bool(res.get("aborted") and not res.get("failed")) or bool((res.get("mapper") or {}).get("retry_later"))
+             or (check is not None and not check()))
     rec = {"when": time.strftime("%Y-%m-%dT%H:%M:%S"), "by": by, "status": status,
            "reclaimed_bytes": int(res.get("reclaimed_bytes") or 0), "reason": _outcome_reason(res),
-           "aborted": bool(res.get("aborted")), "bytes_after": int(res.get("bytes_after") or 0)}
+           "retry": retry, "identity": identity(inv)}
     tmp = inv / (LAST_FILE + ".tmp")
     try:
         tmp.write_text(json.dumps(rec), encoding="utf-8")

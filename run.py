@@ -399,7 +399,7 @@ def start_application(open_browser=True):
         when opening an investigation later."""
         from app.services import workbench as _wb
         from voyager import keep_awake
-        while not COMPACT_FIRST.wait(5):          # eligible compaction gets the first turn after a start
+        while not _wb.COMPACT_FIRST.wait(5):      # eligible compaction gets the first turn after a start
             if RESTART.is_set():
                 return
         if RESTART.is_set():
@@ -411,7 +411,8 @@ def start_application(open_browser=True):
             logger.error(f"Background report refresh failed: {e}")
             health.tracker.record_issue("report-refresher", f"Background report refresh error: {type(e).__name__}",
                                         severity="warn")
-    COMPACT_FIRST = threading.Event()
+    from app.services import workbench as _wbc
+    _wbc.COMPACT_FIRST.clear()                    # page handlers' report refreshes wait for it too
     threading.Thread(target=report_refresher, daemon=True, name="report-refresher").start()
 
     def storage_compactor():
@@ -431,7 +432,7 @@ def start_application(open_browser=True):
                 health.tracker.record_issue("storage-compactor", f"Idle compaction error: {type(e).__name__}",
                                             severity="warn")
             finally:
-                COMPACT_FIRST.set()
+                _wb.COMPACT_FIRST.set()
     from voyager import voyager_settings as _vs
     threading.Thread(target=storage_compactor, daemon=True, name="storage-compactor").start()   # obeys Settings each tick
     try:
