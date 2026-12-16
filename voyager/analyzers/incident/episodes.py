@@ -25,6 +25,8 @@ no chain, and initial access is not established.
 
 Generic: no wording of a particular source or attack. Reads only the report's model (build) and the windows'
 contents (window.contents)."""
+import bisect
+
 from voyager.analyzers.incident import story
 
 CORR_GAP = 3600         # two episodes of different sources holding one entity within an hour confirm each other
@@ -123,10 +125,11 @@ def _step_identity(s):
     return f, s_subj, s_accts, s_typed, s_vals
 
 
-def _home_score(s, e):
+def _home_score(s, e, ident=None):
     """Score attribution of detection s into change episode e (0 = incompatible, 1 = window entity, 2 = subject match).
-    Requires compatible source, compatible time window, and non-conflicting entity/role overlap."""
-    f, s_subj, s_accts, s_typed, s_vals = _step_identity(s)
+    Requires compatible source, compatible time window, and non-conflicting entity/role overlap. `ident`: s's
+    _step_identity, when the caller scores it against several windows."""
+    f, s_subj, s_accts, s_typed, s_vals = ident or _step_identity(s)
     if e["kind"] != "change" or e["t"] is None or f.get("t0") is None:
         return 0
     if not (e["t"] <= f["t0"] <= e["t1"]):
@@ -220,13 +223,25 @@ def build(res, model, keys=None):
         e["_base_ents"] = set(e["ents"])
     change_eps = list(eps)
     wide = {id(s) for s in model.get("wide") or []}
+    # #18: only the windows holding a detection's time can take it: windows by start, looked up by bisection back to
+    # the longest window's length (the same windows, in their own order, as reading all of them)
+    by_start = sorted((e["t"], i) for i, e in enumerate(change_eps) if e["t"] is not None)
+    starts = [t for t, _ in by_start]
+    longest = max((change_eps[i]["t1"] - t for t, i in by_start), default=0)
+
+    def holding(t0):
+        lo, hi = bisect.bisect_left(starts, t0 - longest), bisect.bisect_right(starts, t0)
+        return [change_eps[i] for i in sorted(i for _, i in by_start[lo:hi]) if change_eps[i]["t1"] >= t0]
+    first_hit, first_wide = {}, {}                  # the first detection episode holding an event / of a background rule
     for s in sorted(model["steps"], key=lambda s: (s["f"]["t0"] is None, s["f"]["t0"] or 0)):
         f = s["f"]
         home = None
+        near = holding(f["t0"]) if f["t0"] is not None else []
         if f["t0"] is not None:                     # unique compatible change window; ambiguous ties stay separate
             scored = []
-            for e in change_eps:
-                sc = _home_score(s, e)
+            ident = _step_identity(s)
+            for e in near:
+                sc = _home_score(s, e, ident)
                 if sc > 0:
                     scored.append((sc, e))
             if scored:
@@ -236,17 +251,16 @@ def build(res, model, keys=None):
                     home = winners[0]
         if home is None and f["t0"] is not None:
             # Record entity-less same-source+time overlaps as non-attributed context only.
-            for ce in change_eps:
+            for ce in near:
                 ce_subj = _split_vals(ce["obj"]["f"].get("value"))
                 ce_typed = ce.get("_base_ents") or ()
                 if not ce_subj and not ce_typed and ce["source"] == f["source"] and ce["t"] is not None:
                     if ce["t"] <= f["t0"] <= ce["t1"] and not (f.get("t1") is not None and f["t1"] > ce["t1"]):
                         ce["context"].append(s)
         if home is None and s["hits"]:              # the same events as an earlier detection: one activity
-            home = next((e for e in eps if e["kind"] == "detection" and e["obj"]["hits"] & s["hits"]), None)
+            home = min((first_hit[h] for h in s["hits"] if h in first_hit), key=lambda x: x[0], default=(0, None))[1]
         if home is None and id(s) in wide:          # background: one episode of its rule in its source
-            home = next((e for e in eps if e["kind"] == "detection" and id(e["obj"]) in wide
-                         and e["source"] == f["source"] and e["obj"]["f"]["rule"] == f["rule"]), None)
+            home = first_wide.get((f["source"], f["rule"]))
         if home is not None:
             home["inside"].append(s)
             if f["t1"] is not None and home["t1"] is not None and f["t1"] > home["t1"] and home["kind"] != "change":
@@ -257,6 +271,10 @@ def build(res, model, keys=None):
             continue
         e = _detection(s, keys)
         e.update(inside=[], t=f["t0"], t1=f["t1"] if f["t1"] is not None else f["t0"], source=f["source"])
+        for h in s["hits"]:
+            first_hit.setdefault(h, (len(eps), e))
+        if id(s) in wide:
+            first_wide.setdefault((f["source"], f["rule"]), e)
         eps.append(e)
     for e in change_eps:
         e.pop("_base_ents", None)
@@ -323,33 +341,65 @@ def build(res, model, keys=None):
         for k in e["linkable"]:
             spread[k] = spread.get(k, 0) + 1
     timed = [e for e in eps if e["t"] is not None and id(e) not in recurring_ids]
+    # #18: who holds each entity (positions in `timed`, rising), so an episode is compared only with the episodes
+    # it shares an entity with
+    holders = {}
     for j, e in enumerate(timed):
-        best = None
-        for o in reversed(timed[:j]):
-            if _same_pattern(e, o):
-                continue
-            shared = _shared(e, o, spread)
-            if shared and (best is None or spread[shared[0]] < spread[best[1][0]]):
-                best = (o, shared)
+        for k in e["linkable"]:
+            holders.setdefault(k, []).append(j)
+
+    def usable(k, a, b):                            # what _shared keeps: a host only across sources
+        return k[0] != "host" or a["source"] != b["source"]
+    for j, e in enumerate(timed):
+        # the earlier episode whose most specific shared entity is held by the fewest episodes, the latest of
+        # those first: within the least spread entities that reach any earlier episode, the latest such episode
+        best, level = None, None
+        for k in sorted(e["linkable"], key=lambda k: (spread[k], k)):
+            if level is not None and spread[k] > level:
+                break
+            hs = holders[k]
+            for i in range(bisect.bisect_left(hs, j) - 1, -1, -1):
+                o = timed[hs[i]]
+                if usable(k, e, o) and not _same_pattern(e, o):
+                    if best is None or hs[i] > best:
+                        best = hs[i]
+                    level = spread[k]
+                    break
         if best is not None:
-            e["link"] = {"to": best[0], "via": best[1]}
-            best[0]["led"].append(e)
+            o = timed[best]
+            e["link"] = {"to": o, "via": _shared(e, o, spread)}
+            o["led"].append(e)
     # an episode still alone that shares an entity with a later one is linked to the first such (the later one
     # followed another episode through a more specific entity): sharing an entity is what links
     for j, o in enumerate(timed):
         if o["link"] or o["led"]:
             continue
-        for e in timed[j + 1:]:
-            shared = [] if _same_pattern(e, o) else _shared(e, o, spread)
-            if shared:
-                e["also"].append({"to": o, "via": shared})
-                o["led"].append(e)
-                break
-    # R5: another source's episode holding one of its entities, in time
+        nxt = None
+        for k in o["linkable"]:
+            hs = holders[k]
+            for i in range(bisect.bisect_right(hs, j), len(hs)):
+                if nxt is not None and hs[i] >= nxt:
+                    break
+                e = timed[hs[i]]
+                if usable(k, e, o) and not _same_pattern(e, o):
+                    nxt = hs[i]
+                    break
+        if nxt is not None:
+            e = timed[nxt]
+            e["also"].append({"to": o, "via": _shared(e, o, spread)})
+            o["led"].append(e)
+    # R5: another source's episode holding one of its entities, in time (`timed` is in time order, so the later
+    # episodes of an entity are read only up to an hour past this one's end)
     for j, a in enumerate(timed):
-        for b in timed[j + 1:]:
-            if b["t"] > a["t1"] + CORR_GAP:
-                continue
+        near = set()
+        for k in a["linkable"]:
+            hs = holders[k]
+            for i in range(bisect.bisect_right(hs, j), len(hs)):
+                if timed[hs[i]]["t"] > a["t1"] + CORR_GAP:
+                    break
+                near.add(hs[i])
+        for i in sorted(near):
+            b = timed[i]
             if a["source"] == b["source"] or a["t"] > b["t1"] + CORR_GAP:
                 continue
             shared = _shared(a, b, spread)
@@ -362,6 +412,7 @@ def build(res, model, keys=None):
 
     def find(e):
         while root[id(e)] is not e:
+            root[id(e)] = root[id(root[id(e)])]     # halve the path: the same root, found in fewer steps
             e = root[id(e)]
         return e
     for e in eps:
