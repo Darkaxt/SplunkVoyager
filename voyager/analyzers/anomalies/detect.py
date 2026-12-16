@@ -60,7 +60,7 @@ SEM_SPIKES = (("4", "http", "timeline.http", "Client error burst", "client error
 OFF_CRITERION = (f"at least {MIN_EVENTS} events of a key entity in a source within an hour of the day (UTC) in which "
                  f"it had no event in that source on any earlier day, after at least {OFF_DAYS} earlier days with "
                  f"events there; adjacent hours merged")
-NEW_SPIKE_CRITERION = (NEW_CRITERION + ", and its busiest hour within 24 hours of that first event has at least "
+NEW_SPIKE_CRITERION = (NEW_CRITERION + ", and its busiest hour in the opening window (up to 24 hours) has at least "
                        f"{MIN_EVENTS} events and either {RATIO} times its median active hour or the source has fewer "
                        f"than {MIN_HIST} active hours")
 
@@ -542,7 +542,7 @@ def analyse(ed):
                     continue
                 base = {"idx": idx, "st": st, "value": name}
                 first = min(s)
-                told_until = first     # a new source's first-day peak is told by its own change, not again
+                told_peak = None       # only a peak actually represented by the new-source finding
                 if first - q0 < lead and not late:   # a known source: did it come back, or turn busy?
                     back = back_after_silence(s, lead)
                     if back:
@@ -561,25 +561,28 @@ def analyse(ed):
                 else:
                     active = list(s.values())
                     med = median(active)
-                    peak = max(n for h, n in s.items() if h < first + 86400)
+                    end = run_end(s, first)
+                    peak_hour, peak = max(((h, n) for h, n in s.items() if h <= end and h < first + 86400),
+                                          key=lambda item: (item[1], -item[0]))
                     burst = peak >= MIN_EVENTS and (peak >= RATIO * med or len(active) < MIN_HIST)
                     if burst:
-                        told_until = first + 86400
+                        told_peak = peak_hour
                     own.append(dict(base, cat="new", sev="high" if burst else "medium", rule="timeline.new",
                                     title="New source with a spike" if burst else "New source",
                                     criterion=NEW_SPIKE_CRITERION if burst else NEW_CRITERION, t0=first,
-                                    t1=run_end(s, first), count=sum(active), active=len(active),
+                                    t1=end, count=sum(active), active=len(active),
                                     detail=f"first event {utc(first)}, "
                                            + (f"{(first - period[0]) / 3600:.0f} h after the investigation's first "
                                               f"event, where the key entity first shows up" if late and first == q0
                                               else f"{(first - q0) / 3600:.0f} h after the key entity's first event")
-                                           + f"; busiest hour of its first day "
+                                           + f"; busiest hour in its opening window (up to 24 h) "
                                            f"{count(peak, 'event')}; {count(len(active), 'active hour')}"))
                 span = max(s) - first + HOUR
                 step = HOUR if span >= MIN_HIST * HOUR else short_step(span)
                 bins = s if step == HOUR else _fine(con, have, runs, (idx, st), step) if step else {}
                 for sp in spikes(bins, step=step or HOUR):
-                    if sp["t0"] < told_until:
+                    if (told_peak is not None and sp["step"] == HOUR and sp["t0"] == told_peak
+                            and sp["t1"] == told_peak + HOUR - 1):
                         continue
                     per = "an hour" if sp["step"] == HOUR else f"{sp['step'] // 60} minutes"
                     own.append(dict(base, cat="spike", sev="medium", rule="timeline.spike", title="Event spike",

@@ -226,6 +226,21 @@ class NewSourceSpikeTest(unittest.TestCase):
     """A source new to the key entity whose first day peaks: "first events, with a spike" already tells that peak,
     so the same peak is not told again as a separate spike of the same source (each thing said once)."""
 
+    def test_a_first_day_peak_after_a_gap_keeps_its_own_hour(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            late = [(40, 2), (50, 80)] + [(h, 2) for h in range(51, 85)]
+            stage1 = {"01_user": [("web", "access", H0 + h * H, 5) for h in range(85)]
+                      + [("ids", "alert", H0 + h * H, n) for h, n in late]}
+            pulls = {"01_user": {("web", "access"): [(H0 + h * H + 60, f"{USER} GET /") for h in range(85)],
+                                 ("ids", "alert"): [(H0 + h * H + 60 + i, f"alert for {USER} sig {i}")
+                                                    for h, n in late for i in range(n)]}}
+            write_case(Path(tmp) / "src", [(USER, "01_user")], stage1, pulls)
+            stream_copy(Path(tmp) / "src", Path(tmp) / "case")
+            ids = [(f["cat"], f["title"], f["t0"]) for f in detect.analyse(Path(tmp) / "case")["findings"]
+                   if f["source"] == "ids · alert"]
+            self.assertIn(("new", "New source", H0 + 40 * H), ids)
+            self.assertIn(("spike", "Event spike", H0 + 50 * H), ids)
+
     def test_the_first_day_peak_is_told_once(self):
         tmp = tempfile.mkdtemp()
         try:
