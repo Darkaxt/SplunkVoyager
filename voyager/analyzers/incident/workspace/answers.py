@@ -129,11 +129,12 @@ def _structured_answers(res, model, ep, account_profiles=None, cmd_ids_links=Non
 
         if label == "System / directory changes" and sys_changes:
             hosts = sorted({h for s in sys_changes for h in s["hosts"]})
+            from voyager.analyzers.incident.answers import change_count
+            from voyager.analyzers.incident.fmt import fresh_counts
             by_title = {}
-            for s in sys_changes:
-                ttl = s["f"]["title"]
-                cnt = int(s["f"].get("count") or len(s.get("events") or ()) or 1)
-                by_title[ttl] = by_title.get(ttl, 0) + cnt
+            for s, cnt in zip(sys_changes, fresh_counts(sys_changes, change_count)):
+                if cnt or not s["hits"]:            # a change an earlier one already told (the same records): once
+                    by_title[s["f"]["title"]] = by_title.get(s["f"]["title"], 0) + cnt
             t0, t1 = inc._span(sys_changes)
             tot_ev = sum(by_title.values())
             metrics = [f"{tot_ev:,} event(s)"]

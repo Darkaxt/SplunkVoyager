@@ -8,6 +8,7 @@ import json
 import shutil
 import tempfile
 import unittest
+import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import quote
@@ -25,7 +26,7 @@ def _iso(dt):
 
 
 def store(dt, phase, op, path, actor="alice@example.net", rid=None, client="192.0.2.11", error=None, accessor=None,
-          mount_type=None, lease=None, native=True):
+          mount_type=None, lease=None, native=True, uri=None):
     """A secrets store audit record (the pinned audit pipeline's sample shape: time, type, auth, request, error)."""
     d = {"type": phase, "auth": {"display_name": actor}, "request": {"operation": op, "path": path}}
     if native:
@@ -38,6 +39,8 @@ def store(dt, phase, op, path, actor="alice@example.net", rid=None, client="192.
         d["auth"]["accessor"] = accessor
     if mount_type:
         d["request"]["mount_type"] = mount_type
+    if uri:
+        d["request"]["request_uri"] = uri
     if lease:
         d["response"] = {"secret": {"lease_id": lease}}
     if op in ("create", "update"):
@@ -162,7 +165,7 @@ class StoryTest(_Case):
     def test_who_read_and_changed_which_secret_was_denied_and_granted(self):
         def check(md):
             got = self.blocks(md)
-            self.assertRegex(got, rf"### E\d+: alice@example.net read 2 secrets under example/ in main · {AUDIT}\n")
+            self.assertRegex(got, rf"### E\d+: alice@example.net accessed 2 secrets under example/ in main · {AUDIT}\n")
             self.assertIn("read 1; listed 1; from 192.0.2.11; signed in with oidc from 192.0.2.11", got)
             self.assertRegex(got, rf"### E\d+: alice@example.net changed 1 secret under example/ in main · {AUDIT}\n")
             self.assertIn("created 1; deleted 1; from 192.0.2.11", got)
@@ -225,7 +228,7 @@ class PairingTest(_Case):
     def test_a_lease_renewal_is_of_the_secret_it_was_taken_on(self):
         rows = [store(10, "response", "lease", "example/entry-01", rid="fixture-request-06", lease="fixture-lease-01"),
                 store(20, "response", "renew", "sys/leases/renew", rid="fixture-request-07", lease="fixture-lease-01")]
-        self.assertEqual(self.titles(rows), [("secrets.read", "alice@example.net read 1 secret under example/ and sys/",
+        self.assertEqual(self.titles(rows), [("secrets.read", "alice@example.net accessed 1 secret under example/",
                                               "leased 1; renewed 1; from 192.0.2.11", 2)])
 
     def test_a_sign_in_at_the_same_instant_or_after_is_no_link(self):
@@ -280,6 +283,149 @@ class PhaseTest(_Case):
         self.assertIn("Check who created the account", md)
         self.assertNotIn("T1505.003", md)
         self.assertNotIn("web roots", md)
+
+
+class AuditRoundTest(_Case):
+    """The audit of 7f74fc0 (#69-#75): each break as the issue reproduced it."""
+
+    def titles(self, records, form="plain"):
+        return [(f["rule"], f["title"], f["detail"], f["count"]) for f in self.findings(records, form)]
+
+    def sinks(self, records, form="plain"):
+        """The Markdown report and the workbook's text, as written."""
+        self.setUp()
+        self.pull([ev(r, form) for r in records])
+        out = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, out, True)
+        an = analyzers.discover(None)["incident"]
+        an.analyze(an.events(self.ed), out, {"entities_dir": str(self.ed)})
+        text = [(out / "incident_report.md").read_text(encoding="utf-8")]
+        for x in out.rglob("*.xlsx"):
+            with zipfile.ZipFile(x) as z:
+                text += [z.read(n).decode("utf-8", "replace") for n in z.namelist() if n.endswith(".xml")]
+        return "\n".join(text)
+
+    # -- #69 ---------------------------------------------------------------------------------------------------------
+    def test_69_a_path_is_told_by_its_decoded_mount_never_an_escaped_fragment_or_the_uri(self):
+        for form in FORMS:
+            with self.subTest(form=form):
+                rows = [store(10, "response", "read", "example%2Fentry-01")]
+                self.assertEqual(self.titles(rows, form)[0][1], "alice@example.net read 1 secret under example/")
+                self.assertNotIn("%2F", self.sinks(rows, form))
+                rows = [store(10, "response", "read", "example/entry-01", uri="/v1/example/entry-01?version=2")]
+                self.assertEqual(self.titles(rows, form)[0][1], "alice@example.net read 1 secret under example/")
+                for bad in ("bad%ZZ/entry-01", "example%252Fentry-01", "entry-01"):
+                    got = self.titles([store(10, "response", "read", bad)], form)[0][1]
+                    self.assertEqual(got, "alice@example.net read 1 secret")      # withheld, never a fragment
+
+    # -- #70 ---------------------------------------------------------------------------------------------------------
+    def test_70_a_request_with_no_response_is_kept_apart_from_what_completed(self):
+        rows = [*pair(10, "read", "example/entry-01", "fixture-request-01"),
+                store(20, "request", "read", "pending/entry-02", rid="fixture-request-02")]
+        self.assertEqual(self.titles(rows), [("secrets.read", "alice@example.net read 1 secret under example/",
+                                              "read 1; 1 request with no response logged under pending/; "
+                                              "from 192.0.2.11", 2)])
+        rows = [*pair(10, "delete", "example/entry-01", "fixture-request-03"),
+                store(20, "request", "update", "pending/entry-02", rid="fixture-request-04")]
+        self.assertEqual(self.titles(rows)[0][1:3], ("alice@example.net changed 1 secret under example/",
+                                                     "deleted 1; 1 request with no response logged under pending/; "
+                                                     "from 192.0.2.11"))
+        rows = [*pair(10, "read", "example/entry-01", "fixture-request-01"),
+                *pair(12, "list", "example/", "fixture-request-02")]
+        self.assertEqual(self.titles(rows)[0][1], "alice@example.net accessed 2 secrets under example/")
+
+    # -- #71 ---------------------------------------------------------------------------------------------------------
+    def test_71_a_sign_in_links_only_from_its_success_strictly_before(self):
+        login = [store(0, "request", "update", "auth/member/login", rid="r-login", mount_type="oidc"),
+                 store(10, "response", "update", "auth/member/login", rid="r-login", mount_type="oidc",
+                       accessor="fixture-accessor-02")]
+        for rows in ([*login, store(10, "response", "read", "example/entry-01", rid="r-read",
+                                    accessor="fixture-accessor-02")],
+                     [store(10, "response", "read", "example/entry-01", rid="r-read", accessor="fixture-accessor-02"),
+                      *reversed(login)]):
+            self.assertNotIn("signed in", self.titles(rows)[0][2])
+        later = store(11, "response", "read", "example/entry-01", rid="r-read", accessor="fixture-accessor-02")
+        self.assertIn("signed in with oidc", self.titles([*login, later])[0][2])
+
+    def test_71_a_renewal_or_revoke_is_of_a_lease_taken_strictly_before(self):
+        lease = store(20, "response", "lease", "example/entry-01", rid="r-lease", lease="fixture-lease-01")
+        for dt in (1, 20):                                  # before the lease, or at its instant: not of it
+            with self.subTest(dt=dt):
+                renew = store(dt, "response", "renew", "sys/leases/renew", rid="r-renew", lease="fixture-lease-01")
+                self.assertEqual(self.titles([renew, lease])[0][1], "alice@example.net accessed 2 secrets, 1 under "
+                                                                    "example/")
+        revoke = store(30, "response", "revoke", "sys/leases/revoke", rid="r-revoke", lease="fixture-lease-01")
+        got = self.findings([lease, revoke])
+        self.assertEqual([f["title"] for f in got], ["alice@example.net changed 1 secret under example/",
+                                                     "alice@example.net accessed 1 secret under example/"])
+        self.assertEqual(sum(g["count"] for g in got[0]["proof"]), 2)      # the revoke and the lease it is of
+
+    # -- #72 ---------------------------------------------------------------------------------------------------------
+    def test_72_a_wrapper_shaped_like_an_audit_record_never_stands_for_the_one_inside(self):
+        inner = json.loads(store(10, "response", "read", "example/entry-01", actor="svc-reader@example.net")[2])
+        outer = {"type": "response", "auth": {"display_name": "collector@example.net"},
+                 "request": {"operation": "delete", "path": "outer/value"}, "event": {"original": json.dumps(inner)}}
+        for form in FORMS:
+            with self.subTest(form=form):
+                self.assertEqual(self.titles([(10, AUDIT, json.dumps(outer))], form),
+                                 [("secrets.read", "svc-reader@example.net read 1 secret under example/",
+                                   "read 1; from 192.0.2.11", 1)])
+                broken = dict(outer, event={"original": '{"type": "response", "request": '})
+                self.assertEqual(self.titles([(10, AUDIT, json.dumps(broken))], form), [])
+                self.assertIn("- **Coverage: secrets**: incomplete", self.md_of([(10, AUDIT, json.dumps(broken))],
+                                                                                 form))
+
+    # -- #73 ---------------------------------------------------------------------------------------------------------
+    def test_73_a_refused_grant_is_no_grant_and_no_actor_is_never_the_grantee(self):
+        def idp(**kw):
+            d = {"time": _iso(10), "eventType": "role.grant", "username": "alice@example.net",
+                 "client_ip": "198.51.100.11", "role": "example-operator", "target_account": "svc-ops@example.net"}
+            d.update(kw)
+            return 10, IDP, json.dumps({k: v for k, v in d.items() if v is not None})
+        for kw in ({"eventType": "role.grant.denied"}, {"eventType": "role.grant", "outcome": {"result": "FAILURE"}}):
+            with self.subTest(kw=kw):
+                got = self.findings([idp(**kw)])
+                self.assertEqual([(f["title"], f["severity"]) for f in got],
+                                 [("alice@example.net was refused granting role example-operator to "
+                                   "svc-ops@example.net", "medium")])
+        self.assertEqual([f["title"] for f in self.findings([idp(username=None)])],
+                         ["an unknown actor granted role example-operator to svc-ops@example.net"])
+        uid = member(10, member_name="UID=bob,OU=Test,DC=example,DC=net")
+        self.assertEqual(self.findings([uid])[0]["title"],
+                         "alice added S-1-5-21-1-2-3-1001 to group example-operators on dc.example.net")
+
+    # -- #74 ---------------------------------------------------------------------------------------------------------
+    def test_74_an_elevated_logon_is_read_however_its_json_is_spaced_and_one_session_is_one_logon(self):
+        def elevated(dt, logon="0x1234", indent=None):
+            return dt, WIN, json.dumps({"winlog": {"event_id": 4624, "computer_name": "dc.example.net", "event_data": {
+                "TargetUserName": "alice", "TargetLogonId": logon, "ElevatedToken": "Yes"}}}, indent=indent)
+        for form in FORMS:
+            with self.subTest(form=form):
+                md = self.md_of([elevated(10, indent=2)], form)
+                self.assertIn("- **Coverage: secrets**: complete (eligible 1, scanned 1,", md)
+        same = self.findings([special(10), elevated(10)])
+        self.assertEqual([(f["detail"], f["count"], sum(g["count"] for g in f["proof"])) for f in same],
+                         [("SeBackupPrivilege, SeRestorePrivilege; an elevated token", 2, 2)])
+        apart = self.findings([special(10), elevated(10, logon="0x2345")])
+        self.assertEqual([f["detail"] for f in apart],
+                         ["SeBackupPrivilege, SeRestorePrivilege; an elevated token; 2 logons"])
+
+    # -- #75 ---------------------------------------------------------------------------------------------------------
+    def test_75_grants_are_directory_changes_never_commands(self):
+        for md in (self.md_of([grant(10)]), self.md_of(STORY)):
+            cmds = [x for x in md.splitlines() if x.startswith("- **Commands**")]
+            self.assertEqual(cmds, [])
+        md = self.md_of([member(10)])
+        changes = next(x for x in md.splitlines() if x.startswith("- **System / directory changes**"))
+        self.assertEqual(changes.count("×"), 1, changes)       # one record, said once
+
+    def test_75_an_episode_counts_each_distinct_record_once(self):
+        logon = (10, WIN, json.dumps({"winlog": {"event_id": 4624, "computer_name": "dc.example.net", "event_data": {
+            "TargetUserName": "alice", "TargetLogonId": "0x2345", "ElevatedToken": "Yes"}}}))
+        got = self.blocks(self.md_of([special(10), logon]))
+        self.assertIn("; 2 events; ", got)
+        got = self.blocks(self.md_of([special(10)]))
+        self.assertIn("; 1 event; ", got)
 
 
 if __name__ == "__main__":

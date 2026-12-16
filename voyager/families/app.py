@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections import defaultdict
 from functools import lru_cache
 from ipaddress import ip_address
 
@@ -280,7 +281,7 @@ class App(Family):
     explicit_json_paths = True
     fields = ("time", "level", "thread", "component", "message", "user", "client_ip", "url", "session", "error",
               "action", "object", "outcome", "event", "external_session", "audit_phase", "request_id", "auth_method",
-              "lease_id", "accessor", "role", "target_account")
+              "lease_id", "accessor", "role", "target_account", "store_path")
     identity_fields = ("user", "client_ip")
     aliases = {
         "time": ("time", "timestamp", "@timestamp", "@t", "msg@time", "event@timestamp", "ts", "timestamp_iso",
@@ -741,7 +742,7 @@ def _sign_in(raw):
         return ()
     if not isinstance(ev, dict):
         return ()
-    got, users = {}, {}
+    got, users = {}, defaultdict(list)
     # an authoritative eventType decides the action: a generic action-like key never overrides it, whatever its place
     if isinstance(et := ev.get("eventType"), str) and _EVENT_WORD.fullmatch(et.strip()):
         got["action"] = et.strip()
@@ -763,18 +764,25 @@ def _sign_in(raw):
         else:
             for rank, rx in enumerate(_USER_KEYS):
                 if rx.search(k):
-                    users.setdefault(rank, v)
+                    users[rank].append((k, v))
                     break
-    if users:
-        got["user"] = users[min(users)]
+    # a grant's actor is never its grantee: the grantee's own keys do not name who granted
+    grant = "action" in got and bool(_GRANT.search(got["action"]))
+    mine = {k.lower() for k in _GRANTEE_KEYS} if grant else set()
+    for rank in sorted(users):
+        if (v := next((v for k, v in users[rank] if k.lower() not in mine), None)) is not None:
+            got["user"] = v
+            break
     # a role or group grant names the role and the account it went to under its own keys (ocsf-schema 8f2d17b
     # events/iam/role_management.json, Assign Roles; group_management.json, Add User): read only for a grant event
-    if "action" in got and _GRANT.search(got["action"]):
+    if grant:
         for canon, keys in (("role", _ROLE_KEYS), ("target_account", _GRANTEE_KEYS)):
             if (v := next((ev[k].strip() for k in keys if isinstance(ev.get(k), str) and ev[k].strip()
                            and ev[k].strip().lower() not in SKIP), None)) is not None:
                 got[canon] = v
-    if not ("action" in got and "client_ip" in got and ("user" in got or "message" in got)):
+    # a grant is read by its role and grantee even with no actor logged (its actor is then unknown)
+    if not ("action" in got and "client_ip" in got
+            and ("user" in got or "message" in got or grant and "role" in got and "target_account" in got)):
         return ()
     for k in ("action", "message"):
         if k in got and _FAILED.search(got[k]):
@@ -827,31 +835,32 @@ def _api_audit(raw):
     outcome is a failure with an error and a success for a response without one; a request alone has none (it says
     nothing of how it ended). The sign-in method is the mount type of a login request (a path under auth/), never of
     another mount. The lease id and the token's accessor are references (an accessor is not the token): the module
-    keeps them masked. A record collected whole into a wrapper's event.original is read from that text alone; the
-    wrapper's own keys never stand for it."""
+    keeps them masked. A record collected whole into a wrapper's event.original is read from that text alone: the
+    wrapper's own keys never stand for it, even when they look like an audit record, and a wrapper whose inner text
+    is not one is not read at all. The store's request path is given apart from the URL (a request URI is the
+    transport's, not the secret's path)."""
     try:
         ev = json.loads(raw)
     except ValueError:
         return ()
     if not isinstance(ev, dict):
         return ()
-    wrapped = False
-    if not _audit_shape(ev):
-        inner = _obj(ev.get("event")).get("original")
+    wrapped = "original" in _obj(ev.get("event"))
+    if wrapped:
+        inner = ev["event"]["original"]
         try:
             ev = json.loads(inner) if isinstance(inner, str) and inner.lstrip().startswith("{") else None
         except (ValueError, RecursionError):
             return ()
-        if not isinstance(ev, dict) or not _audit_shape(ev):
-            return ()
-        wrapped = True
+    if not isinstance(ev, dict) or not _audit_shape(ev):
+        return ()
     req, auth, resp = ev["request"], _obj(ev.get("auth")), _obj(ev.get("response"))
     error, phase, path = ev.get("error"), ev["type"], req.get("path")
     failed = isinstance(error, str) and bool(error.strip())
     login = isinstance(path, str) and path.startswith("auth/")
     return tuple(("audit record", k, v) for k, v in (
         ("action", req.get("operation")), ("user", auth.get("display_name")), ("client_ip", req.get("remote_address")),
-        ("url", req.get("request_uri") or path), ("error", error), ("audit_phase", phase),
+        ("url", req.get("request_uri") or path), ("store_path", path), ("error", error), ("audit_phase", phase),
         ("request_id", req.get("id")),
         ("outcome", "failure" if failed else "success" if phase == "response" else None),
         ("auth_method", req.get("mount_type") if login else None),

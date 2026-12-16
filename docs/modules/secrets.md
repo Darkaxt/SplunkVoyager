@@ -40,6 +40,9 @@ anywhere in the text so key order and wrapping never matter:
 - a Windows event 4672, 4728, 4732 or 4756 (`EventCode`, `EventID`, `event_id`, the XML `<EventID>`);
 - a logon with `ElevatedToken` `Yes` (`%%1842`).
 
+A key and its value are matched however the record is written: JSON compact or indented (any spacing around the
+colon), escaped inside a wrapper, key=value, or an XML element's name attribute and its text.
+
 The same pattern is the `unread_hint`: an event no family reads counts as "not read" (incomplete coverage) only when
 it has that shape, so an unrelated line ("a lease to the queue", a bare `type`) never makes the coverage incomplete.
 
@@ -49,16 +52,27 @@ it has that shape, so an unrelated line ("a lease to the queue", a bare `type`) 
   error and a success for a response without one; a request alone has no outcome (upstream's unconditional success
   applies to responses only). The sign-in method is the `mount_type` of a login request (a path under `auth/` ending
   in `/login`), never of another mount. The lease id (`response.secret.lease_id`, `request.data.lease_id`) and the
-  token's accessor (`auth.accessor`, `response.auth.accessor`) are references, kept masked. A record collected whole
-  into a wrapper's `event.original` is read from that text alone (its own `time` included); the wrapper's keys never
-  stand for it.
+  token's accessor (`auth.accessor`, `response.auth.accessor`) are references, kept masked. A record with an
+  `event.original` is read from that text alone (its own `time` included): the wrapper's keys never stand for it, even
+  when they look like an audit record (a collector's own operation), and a wrapper whose inner text is malformed or
+  not an audit record is not read at all (it counts as not read, so the coverage is incomplete).
+- *The path.* `request.path` is the secret's path; `request_uri` is the transport's and never stands for it. The
+  path loses its query and fragment and its transport escaping is undone once (`example%2Fentry-01` is
+  `example/entry-01`). The mount is its first segment when that is plainly a name followed by a slash; a malformed
+  escape, a path still escaped after decoding (escaped twice) or a path with no mount gives none, and the secret is
+  told without one ("read 1 secret"), never by a fragment.
 - *Role grants (App family).* A grant or assignment event's role (`role`, `role_name`, `group`, `group_name`) and
   grantee (`target_account`, `target_user`, `grantee`, `member`), read only when the event's action names a grant.
+  The actor is chosen from the user keys apart from the grantee's keys, so a grantee never stands for who granted;
+  with no actor logged the grant is still read and told as "an unknown actor granted …". A grant whose event names a
+  failure (`role.grant.denied`, `…failed`) or whose `outcome.result` is a failure word (`FAILURE`, `DENIED`,
+  `REJECTED`) is no grant: "<actor> was refused granting role R to M", medium.
 - *Windows (family version 12).* 4672's `PrivilegeList`; 4728/4732/4756's `MemberName` and `MemberSid` apart from
-  the group (`TargetUserName`); 4624's `ElevatedToken`. The member is the first `CN=` of its DN, else its SID.
+  the group (`TargetUserName`); 4624's `ElevatedToken`. The member is the first `CN=` of its DN; a DN without one
+  (`UID=…,OU=…`) is told by its `MemberSid`, never as the DN.
 
 **What makes a record lacking (incomplete, never a verified zero).** An audit record without an actor, operation,
-path or time; a grant without its actor, role or group, or member; a privilege event without its account. A record
+path or time; a grant without its role or group, or member; a privilege event without its account. A record
 whose address is not a valid IP keeps its other evidence and shows no address (IPv6 is told compressed). Windows'
 own principals (`SYSTEM`, `LOCAL SERVICE`, `NETWORK SERVICE`, `ANONYMOUS LOGON`, `DWM-n`, `UMFD-n`, a name ending
 in `$`) are read and give no finding: no person used rights there.
@@ -66,12 +80,20 @@ in `$`) are read and give no finding: no person used rights there.
 **Pairing and linking.**
 - A request and its responses are one operation when they share the store (index and source) and request id,
   whatever their order; never by actor or time. A request with no response logged has no outcome and is told as
-  "asked to …, no response". A record without a request id is an operation of its own, each occurrence apart: two
+  "asked to …, no response". Completed and pending operations are kept apart: the title counts only what
+  completed ("read" when every one is a read, "accessed" when lists, leases or renewals are among them), and the
+  requests with no response are their own part of the detail, with their mounts ("1 request with no response logged
+  under pending/"). A record without a request id is an operation of its own, each occurrence apart: two
   identical rows are two, while the plain, Base64 and URL copies of one record are one (the shared text-only
   record key of v85 is unchanged).
-- A lease's renewal or revocation is of the secret it was taken on (the object of its lease operation).
-- An operation's sign-in is the latest successful login of the same masked accessor strictly before it, found by
-  bisection; a login at the same instant or later gives none.
+- An operation succeeded at its earliest successful response, not at its request.
+- A lease's renewal or revocation is of the secret its lease was taken on strictly before it (the lease's success
+  time; a lease at the same instant or later is not its own): that secret and its mount, with the lease's records in
+  its proof. Without one, the secret is not known and no mount is told (the store's `sys/` lease endpoint is never a
+  secret's mount).
+- An operation's sign-in is the latest successful login of the same masked accessor whose success is strictly
+  before it, found by bisection; a login succeeding at the same instant or later gives none. The login's records are
+  in the operation's proof.
 - Episodes: one actor's operations of one class in one source more than an hour apart are separate findings (a
   time window, never a count).
 
@@ -79,16 +101,19 @@ in `$`) are read and give no finding: no person used rights there.
 
 | Rule | Severity | Finding | Phase |
 | --- | --- | --- | --- |
-| `secrets.read` | low | `<actor> read N secrets under <mount>/` (read, listed, leased, renewed; from; signed in with) | Credential access (T1552) |
+| `secrets.read` | low | `<actor> read N secrets under <mount>/`, or `accessed` with lists, leases or renewals (read, listed, leased, renewed; requests with no response; from; signed in with) | Credential access (T1552) |
 | `secrets.change` | medium | `<actor> changed N secrets under <mount>/` (created, updated, rotated, deleted, revoked) | Credential access (T1552) |
 | `secrets.denied` | medium | `<actor> was denied on N secrets under <mount>/` (an operation the audit logged as failed) | Probing and reconnaissance (T1595) |
-| `secrets.grant` | high | `<actor> granted role R to M`, `<actor> added M to group G on <host>` | Account manipulation (T1098), as `win.group` |
-| `secrets.special` | low | `<account> logged on with special privileges on <host>` (its privileges, an elevated token, the number of logons) | as `win.privileges` (Initial access, T1078) |
+| `secrets.grant` | high (medium when refused) | `<actor> granted role R to M`, `<actor> added M to group G on <host>`, `<actor> was refused granting …` | Account manipulation (T1098), as `win.group`; a system / directory change in the summary, never a command |
+| `secrets.special` | low | `<account> logged on with special privileges on <host>` (its privileges, an elevated token, the number of logons by session: a 4672 and an elevated 4624 of one session are one logon; the count is the records) | as `win.privileges` (Initial access, T1078) |
 
 A secret is named by its mount only (the first path segment) and counted by masked object reference; no path,
 value, request id, lease id, accessor or body is shown or kept. A Windows finding on the same record as a Windows
-rule's hit (`win.group`, `win.privileges`) joins that hit's episode through its proof; the episode counts the record
-once and shows its payload once, under the rule's hit.
+rule's hit (`win.group`, `win.privileges`) joins that hit's episode through its proof. In one pass over the
+episode's steps, each step counts only its records beyond the evidence rows an earlier step already holds: a proven
+duplicate (the same records) adds nothing and its payload is shown once, under the rule's hit, while a distinct
+record (another session's logon at the same instant) is still counted. The summary's system / directory changes fold
+the same way.
 
 **Boundary with Module 4.** Commands run as another account (sudo, su, setuid: "ran X as root via sudo") belong to
 Module 4 (Linux & Unix Execution) and are not told here. The prep tests' sudo and su cases stay strict expected

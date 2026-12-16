@@ -4,7 +4,7 @@ import re
 
 from voyager.analyzers.incident.entry import how_it_started
 from voyager.analyzers.incident.evidence import _bare, _channel, _step_channel
-from voyager.analyzers.incident.fmt import _amount, _natural, _nums, _plural, _span, _where, gap, when
+from voyager.analyzers.incident.fmt import _amount, _natural, _nums, _plural, _span, _where, fresh_counts, gap, when
 from voyager.analyzers.incident.model import episodes_of
 from voyager.analyzers.incident.phases import PHASE
 
@@ -21,10 +21,14 @@ def _seen(where):
     return "sent" if where.startswith(("in ", "outside the URL")) else "log"
 
 
-_NON_COMMAND_RULES = frozenset({"win.group", "win.account", "win.service", "win.task"})
+_NON_COMMAND_RULES = frozenset({"win.group", "win.account", "win.service", "win.task", "secrets.grant"})
 
 
 _RAW_EVENT_HDR_RE = re.compile(r"\bEventID\s*=\s*.*\b(?:Channel|SystemTime|EventRecordID)\s*=", re.I)
+
+
+def change_count(step):
+    return int(step["f"].get("count") or len(step.get("events") or ()) or 1)
 
 
 def is_command_step(step):
@@ -263,10 +267,9 @@ def summary(res, model):
     if sys_changes:
         t0, t1 = _span(sys_changes)
         by_title = {}
-        for x in sys_changes:
-            ttl = x["f"]["title"]
-            cnt = int(x["f"].get("count") or len(x.get("events") or ()) or 1)
-            by_title[ttl] = by_title.get(ttl, 0) + cnt
+        for x, cnt in zip(sys_changes, fresh_counts(sys_changes, change_count)):
+            if cnt or not x["hits"]:                # a change an earlier one already told (the same records): once
+                by_title[x["f"]["title"]] = by_title.get(x["f"]["title"], 0) + cnt
         det_summary = ", ".join(f"{ttl} ×{cnt:,}" for ttl, cnt in by_title.items())
         span = f"at {when(t0)}" if t1 is None or t1 == t0 else f"from {when(t0)} to {when(t1)}"
         out.append(("System / directory changes", f"{det_summary} {_where(sys_changes)} {span} ({_nums(sys_changes)})."))

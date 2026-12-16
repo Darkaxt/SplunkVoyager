@@ -5,7 +5,7 @@ import re
 
 from voyager.analyzers.incident.evidence import _hider, mask
 from voyager.analyzers.incident.fmt import (_amount, _clip, _ep_amount, _hosts_of, _natural, _plural, _range,
-                                            _sev_word, gap, repeats, when)
+                                            _sev_word, fresh_counts, gap, when)
 from voyager.analyzers.incident.lines import _by_verdict, _confirms, _kind_counts_text, _linking_ents, _ref, _via
 from voyager.analyzers.incident.phases import _phase
 
@@ -250,10 +250,11 @@ def _card(res, e, examples):
         if len(kinds) > 3:
             B.append(("details", f"{_plural(len(kinds) - 3, 'more kind')} of its events", [("ul", kinds[3:])], False))
     dets, seen = [], {}
+    told = {id(s): n == 0 and bool(s["hits"]) for s, n in zip(steps, fresh_counts(steps))}
     for s in steps:                                # a recurring rule: its first detection, then how often it recurs
         seen.setdefault((s["f"]["rule"], s["f"]["source"]), []).append(s)
     for same in seen.values():
-        dets.append(_detection_items(same[0], repeats(same[0], steps)))
+        dets.append(_detection_items(same[0], told[id(same[0])]))
         if len(same) > 1:
             dets.append(f"{same[0]['f']['title']} recurs: {_plural(len(same) - 1, 'more episode')} of it from "
                         f"{when(same[1]['f']['t0'])} to {when(max(x['f']['t1'] or x['f']['t0'] for x in same))}, "

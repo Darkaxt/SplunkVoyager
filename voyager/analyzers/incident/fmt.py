@@ -65,20 +65,19 @@ def _ep_amount(e):
     if e["kind"] == "change":
         return _amount(e["obj"]["f"])
     steps = episodes.steps_of(e)
-    return _amount(dict(steps[0]["f"], count=sum(s["f"]["count"] for s in steps if not repeats(s, steps))))
+    return _amount(dict(steps[0]["f"], count=sum(fresh_counts(steps))))
 
 
-def repeats(s, steps):
-    """Whether a step only tells again events an earlier detection of its episode already holds (a module finding
-    resting on the same records as a rule's hit): its events are not counted, nor its evidence shown, twice."""
-    if not s["hits"]:
-        return False
-    earlier = set()
-    for o in steps:
-        if o is s:
-            return s["hits"] <= earlier
-        earlier |= o["hits"]
-    return False
+def fresh_counts(steps, count=lambda s: s["f"]["count"]):
+    """Each step's events not already told by an earlier step (in one pass): a step resting on evidence rows an
+    earlier detection holds (a module finding on the same records as a rule's hit) adds only its records beyond
+    those; a step with none of its own adds 0, and its distinct records stay counted."""
+    seen, out = set(), []
+    for s in steps:
+        hits = set(s.get("hits") or ())
+        out.append(max(count(s) - len(hits & seen), 0) if hits else count(s))
+        seen |= hits
+    return out
 
 
 def _sev_word(e):

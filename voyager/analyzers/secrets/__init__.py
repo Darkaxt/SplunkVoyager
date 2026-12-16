@@ -14,6 +14,7 @@ roles assigned)."""
 import hashlib
 import ipaddress
 import re
+import urllib.parse
 from bisect import bisect_left
 from collections import Counter, defaultdict
 
@@ -34,6 +35,10 @@ _MACHINE = re.compile(r"^(?:system|local service|network service|anonymous logon
 _DENIED = re.compile(r"denied|forbidden|permission", re.I)
 _CN = re.compile(r"\s*CN=((?:[^,\\]|\\.)+),", re.I)
 _SEP = "\x1f"
+_BAD_ESCAPE = re.compile(r"%(?![0-9A-Fa-f]{2})")
+_SEGMENT = re.compile(r"[A-Za-z0-9._-]+")
+# a grant's own result word saying it did not happen
+_REFUSED = frozenset({"failure", "fail", "failed", "denied", "deny", "rejected", "reject"})
 
 
 def _q(key):
@@ -43,14 +48,17 @@ def _q(key):
 
 _PHASE = _q("type") + r'\\?"(?:request|response)\\?"'
 _OPERATION = _q("operation")
+# the end of a key and the start of its value however the record is written: JSON (also escaped in a wrapper, compact or
+# indented), key=value, or an XML element's name attribute and its text
+_KEY_END = r"""(?:\\?["'])?\s*[:=>]?\s*(?:\\?["'])?\s*"""
 # the record shapes the module reads, each a combination of keys checked independently of their order: a store
 # audit's phase with its operation; an event key naming a grant; a Windows special-privileges, elevated-logon or
 # group-member event
 SHAPE = "|".join((
     rf"(?s:{_PHASE}(?=.*?{_OPERATION})|{_OPERATION}(?=.*?{_PHASE}))",
     r'\\?"\w*(?:event|operation|action|category)(?:_?type|_?name)?\\?"\s*:\s*\\?"[^"\\]*(?:grant|assign)',
-    r"(?:EventCode|EventID|event_id)\W{0,3}(?:4672|4728|4732|4756)\b|<EventID[^>]*>(?:4672|4728|4732|4756)<",
-    r"ElevatedToken\W{0,3}(?:Yes|%%1842)",
+    rf"(?:EventCode|EventID|event_id){_KEY_END}(?:4672|4728|4732|4756)\b|<EventID[^>]*>(?:4672|4728|4732|4756)<",
+    rf"ElevatedToken{_KEY_END}(?:Yes|%%1842)",
 ))
 
 
@@ -90,15 +98,33 @@ def _native(f, r):
 
 
 def _cn(name):
-    """A directory name's own account name (its first CN), else the name as logged."""
+    """A directory name's own account name (its first CN); a distinguished name without one is no name (the SID
+    stands for it); a plain name as logged."""
     m = _CN.match(name)
-    return m[1].strip() if m else name
+    return m[1].strip() if m else None if "=" in name else name
+
+
+def _store_path(path):
+    """A secret's path as the store names it: no query or fragment, its transport escaping undone once. None when
+    that is not plain: a malformed escape, or one still escaped after it (escaped twice)."""
+    p = re.split(r"[?#]", str(path or "").strip(), maxsplit=1)[0]
+    if "%" in p:
+        if _BAD_ESCAPE.search(p):
+            return None
+        try:
+            p = urllib.parse.unquote(p, errors="strict")
+        except UnicodeDecodeError:
+            return None
+        if "%" in p:
+            return None
+    return p.lstrip("/") or None
 
 
 def _mount(path):
-    """What a person may read of a secret's path: its mount (the first segment), never the rest."""
-    head = str(path or "").strip().lstrip("/").split("/", 1)[0]
-    return head + "/" if head else None
+    """What a person may read of a secret's (plain) path: its mount, the first segment when one plainly is (a name
+    followed by a slash), never the rest; else None, and the secret is told without one."""
+    head, sep, _ = (path or "").partition("/")
+    return head + "/" if sep and _SEGMENT.fullmatch(head) else None
 
 
 class Secrets(Analyzer):
@@ -147,10 +173,13 @@ class Secrets(Analyzer):
             else:
                 actor, party, how = _text(f, "subject_account"), _text(f, "target_account"), "group"
                 member = _cn(_text(f, "member_name")) or _text(f, "member_sid")
-            if not actor or not party or not member:
-                return "lacking"                     # a grant without who, what or to whom: never a zero
+            if not party or not member:
+                return "lacking"                     # a grant without what or to whom: never a zero
+            # a grant its record says failed or was refused did not happen; with no actor logged it is an unknown
+            # actor's, never the grantee's own
+            refused = bool(_text(f, "error")) or _text(f, "outcome").lower() in _REFUSED
             body = {"step": "grant", "how": how, "actor": actor, "party": party, "member": member, "host": host,
-                    "client": _address(f.get("client_ip")), "t": t, **base}
+                    "refused": refused, "client": _address(f.get("client_ip")), "t": t, **base}
         else:
             special = _text(f, "event_id") == _SPECIAL_EID
             actor = _text(f, "subject_account" if special else "target_account")
@@ -167,10 +196,12 @@ class Secrets(Analyzer):
         return True
 
     def _store(self, con, run, r, f, t, base):
-        actor, op, path = _text(f, "user"), _text(f, "action").lower(), _text(f, "url")
-        if not actor or not op or not path:
+        # the store's own request path, else the URL; told by its plain mount only
+        actor, op, raw = _text(f, "user"), _text(f, "action").lower(), _text(f, "store_path") or _text(f, "url")
+        if not actor or not op or not raw:
             return "lacking"                         # an audit record it cannot tell: never a zero
-        login = path.startswith("auth/") and path.rstrip("/").endswith("/login")
+        path = _store_path(raw)
+        login = bool(path) and path.startswith("auth/") and path.rstrip("/").endswith("/login")
         rid, accessor, lease = _text(f, "request_id"), _text(f, "accessor"), _text(f, "lease_id")
         outcome = _text(f, "outcome") if _text(f, "outcome") in ("success", "failure") else None
         scope = (r["idx"], r["st"])
@@ -183,7 +214,7 @@ class Secrets(Analyzer):
                 "method": (_text(f, "auth_method") or None) if login else None, "mount": _mount(path),
                 "client": _address(f.get("client_ip")), "actor": actor, "t": t, "lease": ref("lease", lease), **base}
         keys = {"principal": actor.lower(), "session": ref("session", accessor), "request": ref("request", rid),
-                "object": ref("object", path)}
+                "object": ref("object", path or raw)}
         self.keep(con, run, r, "store_op", body, keys)
         return True
 
@@ -214,7 +245,8 @@ class Secrets(Analyzer):
     def _operations(rows):
         """One operation per request: a request and its responses (the same source and request id, whatever their
         order) are one, with the responses' outcome; a request with none logged has no outcome. A record without a
-        request id is an operation of its own, each occurrence apart."""
+        request id is an operation of its own, each occurrence apart. An operation's success time is its earliest
+        successful response (a request's own time is not when it succeeded)."""
         by, out = defaultdict(list), []
         for o in rows:
             if o["keys"]["request"]:
@@ -225,29 +257,54 @@ class Secrets(Analyzer):
         ops = []
         for recs in out:
             outcomes = {o["body"]["outcome"] for o in recs if o["body"]["outcome"]}
+            outcome = "failure" if "failure" in outcomes else "success" if outcomes else None
             first = min(recs, key=lambda o: (o["body"]["t"], o["body"]["rec"], o["occ"]))
             ops.append({"t": first["body"]["t"], "first": first, "b": first["body"], "recs": recs,
-                        "object": first["keys"]["object"],
+                        "object": first["keys"]["object"], "mount": first["body"]["mount"], "support": [],
                         "lease": next((o["body"]["lease"] for o in recs if o["body"]["lease"]), None),
-                        "outcome": "failure" if "failure" in outcomes else "success" if outcomes else None,
-                        "denied": any(o["body"]["denied"] for o in recs),
+                        "outcome": outcome, "denied": any(o["body"]["denied"] for o in recs),
+                        "ok": min(o["body"]["t"] for o in recs if o["body"]["outcome"] == "success")
+                        if outcome == "success" else None,
                         "session": next((o["keys"]["session"] for o in recs if o["keys"]["session"]), None)})
         return sorted(ops, key=lambda p: (p["t"], p["b"]["rec"], p["first"]["occ"]))
 
+    @staticmethod
+    def _earlier(rows, t):
+        """The latest of rows (sorted (time, ...) tuples) strictly before t, else None: an instant's tie is no link."""
+        i = bisect_left(rows, (t,)) - 1 if rows else -1
+        return rows[i] if i >= 0 else None
+
     def _store_findings(self, rows):
         ops = self._operations(rows)
-        # the successful sign-ins by session (the token's masked accessor), in time order, so an operation finds the
-        # latest one strictly before it by bisection
-        logins = defaultdict(list)
+        # the successful sign-ins by session (the token's masked accessor) at their success time, and the leases
+        # taken, each in time order, so an operation finds the latest one strictly before it by bisection
+        logins, leases = defaultdict(list), defaultdict(list)
+        for i, p in enumerate(ops):
+            b = p["b"]
+            if p["ok"] is None:
+                continue
+            if b["step"] == "login" and p["session"] and b["method"]:
+                logins[(b["idx"], b["st"], p["session"])].append((p["ok"], b["method"], b["client"] or "", i))
+            elif p["lease"] and b["op"] == "lease":
+                leases[p["lease"]].append((p["ok"], i))
+        for v in (*logins.values(), *leases.values()):
+            v.sort()
         for p in ops:
             b = p["b"]
-            if b["step"] == "login" and p["outcome"] == "success" and p["session"] and b["method"]:
-                logins[(b["idx"], b["st"], p["session"])].append((p["t"], b["method"], b["client"] or ""))
-        # a lease's renewal or revocation is of the secret it was taken on: the object of its lease operation
-        leased = {p["lease"]: p["object"] for p in ops if p["lease"] and p["b"]["op"] == "lease"}
-        for p in ops:
-            if p["lease"] and p["b"]["op"] in ("renew", "revoke"):
-                p["object"] = leased.get(p["lease"], p["object"])
+            # a lease's renewal or revocation is of the secret it was taken on before it: that secret and its mount,
+            # with the lease's records as its support; without one, the secret is not known (its path is the store's
+            # lease endpoint, not a secret)
+            if p["lease"] and b["op"] in ("renew", "revoke"):
+                src = self._earlier(leases.get(p["lease"]), p["t"])
+                if src is not None:
+                    taken = ops[src[1]]
+                    p.update(object=taken["object"], mount=taken["mount"], support=list(taken["recs"]))
+                else:
+                    p.update(object=("lease", p["lease"]), mount=None)
+            login = self._earlier(logins.get((b["idx"], b["st"], p["session"])), p["t"]) if p["session"] else None
+            p["signed_in"] = login[1:3] if login else None
+            if login:
+                p["support"] = p["support"] + list(ops[login[3]]["recs"])
         groups = defaultdict(list)
         for p in ops:
             b = p["b"]
@@ -260,26 +317,30 @@ class Secrets(Analyzer):
             episode = []
             for p in ps + [None]:
                 if episode and (p is None or p["t"] - episode[-1]["t"] > EPISODE_GAP):
-                    out.append(self._store_finding(idx, st, cls, episode, logins))
+                    out.append(self._store_finding(idx, st, cls, episode))
                     episode = []
                 if p is not None:
                     episode.append(p)
         return out
 
     @staticmethod
-    def _signed_in(p, logins):
-        """The sign-in of the operation's session: its latest successful login strictly before it; a login at the
-        same instant gives none."""
-        rows = logins.get((p["b"]["idx"], p["b"]["st"], p["session"])) if p["session"] else None
-        i = bisect_left(rows, (p["t"],)) - 1 if rows else -1
-        return rows[i][1:] if i >= 0 else None
+    def _where(ps):
+        """Where the operations' secrets are: " under" their mounts when every one is known, ", N under" them when
+        only some are, nothing when none is (a path that is not plainly a mount is withheld, never shown in part)."""
+        objects = {p["object"] for p in ps}
+        known = {p["object"]: p["mount"] for p in ps if p["mount"]}
+        if not known:
+            return ""
+        mounts = _and(sorted(set(known.values())))
+        return f" under {mounts}" if len(known) == len(objects) else f", {len(known):,} under {mounts}"
 
-    def _store_finding(self, idx, st, cls, ps, logins):
+    def _store_finding(self, idx, st, cls, ps):
         actor = ps[0]["b"]["actor"]
-        mounts = sorted({p["b"]["mount"] for p in ps if p["b"]["mount"]})
-        where = f" under {_and(mounts)}" if mounts else ""
         done = [p for p in ps if p["outcome"] == "success"]
         pending = [p for p in ps if p["outcome"] is None]
+
+        def secrets(group):
+            return _plural(len({p["object"] for p in group}), "secret")
         parts = []
         if cls == "denied":
             for op in sorted({p["b"]["op"] for p in ps}):
@@ -290,31 +351,36 @@ class Secrets(Analyzer):
             for op, word in (READS if cls == "read" else CHANGES).items():
                 if n := sum(1 for p in done if p["b"]["op"] == op):
                     parts.append(f"{word} {n:,}")
-        if pending:
-            parts.append(f"{_plural(len(pending), 'request')} with no response logged")
+        if pending:                                 # never counted as done: apart, with where they were asked
+            parts.append(f"{_plural(len(pending), 'request')} with no response logged"
+                         + (self._where(pending) if done else ""))
         clients = sorted({p["b"]["client"] for p in ps if p["b"]["client"]})
         if clients:
             parts.append(f"from {_and(clients)}")
-        for method, client in sorted({s for p in ps if (s := self._signed_in(p, logins))}):
+        for method, client in sorted({p["signed_in"] for p in ps if p["signed_in"]}):
             parts.append(f"signed in with {method}" + (f" from {client}" if client else ""))
-        secrets = _plural(len({p["object"] for p in ps}), "secret")
         if cls == "read":
             rule, sev = "secrets.read", "low"
-            title = f"{actor} read {secrets}{where}" if done else f"{actor} asked to read {secrets}{where}, no response"
+            told = done or pending
+            verb = "read" if all(p["b"]["op"] == "read" for p in told) else "access" if not done else "accessed"
+            title = (f"{actor} {verb} {secrets(done)}{self._where(done)}" if done
+                     else f"{actor} asked to {verb} {secrets(pending)}{self._where(pending)}, no response")
             why = "a secret read, listed, leased or renewed in a secrets store's audit"
         elif cls == "change":
             rule, sev = "secrets.change", "medium"
-            title = (f"{actor} changed {secrets}{where}" if done
-                     else f"{actor} asked to change {secrets}{where}, no response")
+            title = (f"{actor} changed {secrets(done)}{self._where(done)}" if done
+                     else f"{actor} asked to change {secrets(pending)}{self._where(pending)}, no response")
             why = "a secret created, updated, rotated, deleted or revoked in a secrets store's audit"
         else:
             rule, sev = "secrets.denied", "medium"
-            title = f"{actor} was {'denied' if all(p['denied'] for p in ps) else 'refused'} on {secrets}{where}"
+            title = (f"{actor} was {'denied' if all(p['denied'] for p in ps) else 'refused'} on "
+                     f"{secrets(ps)}{self._where(ps)}")
             why = "a secrets store operation that its audit logged as failed"
         return {"rule": rule, "severity": sev, "title": title, "t0": ps[0]["t"], "t1": ps[-1]["t"],
                 "count": len(ps), "accounts": [actor], "addresses": clients, "criterion": why,
                 "detail": "; ".join(parts), "idx": idx, "st": st,
-                "proof": _proof("secrets-store audit records", [o for p in ps for o in p["recs"]])}
+                "proof": _proof("secrets-store audit records",
+                                [o for p in ps for o in p["recs"]] + [o for p in ps for o in p["support"]])}
 
     # -- privileges ------------------------------------------------------------------------------------------------
 
@@ -322,7 +388,8 @@ class Secrets(Analyzer):
         groups = defaultdict(list)
         for o in rows:
             b = o["body"]
-            key = (b["how"], b["party"].lower(), b["member"].lower()) if b["step"] == "grant" else ("special",)
+            key = ((b["how"], b["party"].lower(), b["member"].lower(), b["refused"]) if b["step"] == "grant"
+                   else ("special",))
             groups[(b["idx"], b["st"], b["host"] or "", o["keys"]["principal"]) + key].append(o)
         out = []
         for _, os_ in sorted(groups.items()):
@@ -341,25 +408,33 @@ class Secrets(Analyzer):
         actor, host, n = b["actor"], b["host"], len(rows)
         on = f" on {host}" if host else ""
         if b["step"] == "grant":
-            what = f"{b['how']} {b['party']}"
-            title = (f"{actor} granted {what} to {b['member']}" if b["how"] == "role"
-                     else f"{actor} added {b['member']} to {what}{on}")
-            rule, sev, accounts = "secrets.grant", "high", [actor, b["member"]]
+            what, who = f"{b['how']} {b['party']}", actor or "an unknown actor"
+            if b["refused"]:
+                title = f"{who} was refused granting {what} to {b['member']}{on if b['how'] == 'group' else ''}"
+                detail = f"{what} refused to {b['member']}" + ("" if n == 1 else f" {n:,} times")
+            else:
+                title = (f"{who} granted {what} to {b['member']}" if b["how"] == "role"
+                         else f"{who} added {b['member']} to {what}{on}")
+                detail = f"{what} granted to {b['member']} by {who}" + ("" if n == 1 else f" {n:,} times")
+            rule, sev, accounts = "secrets.grant", "medium" if b["refused"] else "high", [actor, b["member"]]
             why = "a role or group granted to an account (role management, group membership)"
-            detail = f"{what} granted to {b['member']} by {actor}" + ("" if n == 1 else f" {n:,} times")
             what_rec = "role and group grant records"
         else:
             privs = sorted({p for o in rows for p in o["body"]["privileges"]})
             elevated = any(o["body"]["elevated"] for o in rows)
+            # a session's special-privileges record and its elevated logon are one logon: logons by session, each
+            # record without one apart; the count stays the records'
+            logons = len({o["keys"]["session"] for o in rows if o["keys"]["session"]}) + sum(
+                1 for o in rows if not o["keys"]["session"])
             title = f"{actor} logged on with special privileges{on}"
             rule, sev, accounts = "secrets.special", "low", [actor]
             why = "a logon assigned special privileges or an elevated token"
             detail = "; ".join(x for x in (", ".join(privs), "an elevated token" if elevated else "",
-                                           f"{n:,} logons" if n > 1 else "") if x)
+                                           f"{logons:,} logons" if logons > 1 else "") if x)
             what_rec = "special-privilege logon records"
         clients = sorted({o["body"].get("client") for o in rows if o["body"].get("client")})
         return {"rule": rule, "severity": sev, "title": title, "t0": rows[0]["body"]["t"],
-                "t1": rows[-1]["body"]["t"], "count": n, "accounts": list(dict.fromkeys(accounts)),
+                "t1": rows[-1]["body"]["t"], "count": n, "accounts": list(dict.fromkeys(a for a in accounts if a)),
                 "hosts": [host] if host else [], "addresses": clients, "criterion": why, "detail": detail,
                 "idx": b["idx"], "st": b["st"], "proof": _proof(what_rec, rows)}
 
