@@ -450,7 +450,7 @@ class WhatHappenedOnceTest(unittest.TestCase):
             {"title": "Told in the scenario", "summary": "s1", "episodes": [scen]},
             {"title": "Told in another group", "summary": "s2", "episodes": [other]},
             {"title": "Told nowhere else", "summary": "s3", "episodes": ["E99"]}]}}
-        with mock.patch.object(incident, "summary", return_value=[]),                 mock.patch.object(incident, "_key_figures", return_value=["k"]):
+        with mock.patch.object(incident.report, "summary", return_value=[]),                 mock.patch.object(incident.report, "_key_figures", return_value=["k"]):
             text = json.dumps(incident._forest(res, model, ep))
         self.assertNotIn("Told in the scenario", text)
         self.assertNotIn("Told in another group", text)
@@ -464,7 +464,7 @@ class WhatHappenedOnceTest(unittest.TestCase):
         res = {"what_happened": "The one story.", "behaviour": {
             "verdict": "lead", "lead": {"kind": "compromise", "title": "Confirmed compromise activity"},
             "lead_line": "The same chain told again.", "status_line": "Severity high · confidence strong (x) · coverage complete"}}
-        with mock.patch.object(incident, "summary", return_value=[]),                 mock.patch.object(incident, "_key_figures", return_value=["k"]):
+        with mock.patch.object(incident.report, "summary", return_value=[]),                 mock.patch.object(incident.report, "_key_figures", return_value=["k"]):
             text = json.dumps(incident._forest(res, {"creds": []}, ep))
         self.assertLess(text.index("The one story."), text.index("Confirmed compromise activity"))
         self.assertNotIn("The same chain told again.", text)
@@ -478,7 +478,7 @@ class WhatHappenedOnceTest(unittest.TestCase):
         res = {"what_happened": "The one story.", "behaviour": {
             "verdict": "unknown", "lead": None, "lead_line": "Unknown — logs X would separate them.",
             "status_line": "Severity low · confidence insufficient (y) · coverage complete"}}
-        with mock.patch.object(incident, "summary", return_value=[]),                 mock.patch.object(incident, "_key_figures", return_value=["k"]):
+        with mock.patch.object(incident.report, "summary", return_value=[]),                 mock.patch.object(incident.report, "_key_figures", return_value=["k"]):
             text = json.dumps(incident._forest(res, {"creds": []}, ep), ensure_ascii=False)
         self.assertLess(text.index("The one story."), text.index("Unknown — logs X would separate them."))
 

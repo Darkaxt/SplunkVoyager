@@ -1,0 +1,99 @@
+"""The attack phases (label, ATT&CK techniques, recommended action) and the phase of each detection rule."""
+import re
+
+
+# (key, label, ATT&CK techniques, recommended action)
+PHASES = (
+    ("probing", "Probing and reconnaissance", "T1595",
+     "Review the probed endpoints and block the probing addresses at the perimeter unless they are expected."),
+    ("guessing", "Credential access", "T1110",
+     "Block or rate-limit the guessing sources and review the targeted accounts' later logons."),
+    ("valid", "Initial access", "T1078",
+     "Confirm with each account's owner whether the logon was theirs; if not, disable the account, end its sessions "
+     "and review what it did."),
+    ("access", "Initial access", "T1190",
+     "Check the targeted application for the exploited flaw (input handling, patch level), review what it returned "
+     "to the requester, and look for accounts, files and sessions created after the step."),
+    ("execution", "Execution", "T1059",
+     "Inspect the host for processes, scheduled jobs and files created by the injected commands; block the "
+     "addresses they downloaded from."),
+    ("persistence", "Persistence", "T1505.003",
+     "Search the web roots for unexpected script files; preserve a copy, then remove them."),
+    ("credentials", "Credential access", "T1552",
+     "Rotate every credential and key that appeared in clear, and stop the source from logging them."),
+    ("exfil", "Collection and exfiltration", "T1560, T1048",
+     "Establish what data left and where it went; block the destinations and review the accounts that ran the "
+     "tools."),
+    ("c2", "Command and control", "T1071",
+     "Isolate the hosts that talked to the flagged destinations and block those destinations."),
+    ("network", "Other network alerts", "",
+     "Triage the IDS alerts against the hosts' own logs."),
+    ("follow", "New sources and spikes", "",
+     "Confirm whether they are expected changes or activity caused by the steps above."),
+)
+
+
+PHASE = {p[0]: p for p in PHASES}
+
+
+RULE_PHASE = {"web.sqli": "access", "web.traversal": "access", "web.xss": "access", "web.injection": "access",
+              "web.cmd": "execution", "exec.download": "execution", "web.shell": "persistence", "leak.secret": "credentials",
+              "leak.key": "credentials", "leak.kerb_hash": "credentials", "leak.tool": "exfil", "timeline.volume": "follow",    # a byte spike is not data taken out
+              "timeline.new": "follow", "timeline.spike": "follow", "timeline.back": "follow", "timeline.busy": "follow",
+              "timeline.offhours": "follow", "timeline.http": "follow", "timeline.secret": "follow",
+              "timeline.size": "follow",
+              # spec R3: detections read through the families
+              "win.explicit": "valid", "win.privileges": "valid", "win.account": "persistence",
+              "win.group": "persistence", "win.rc4": "credentials", "win.kerb.asrep": "credentials",
+              "win.kerb.delegation": "access", "win.kerb.ntlmv1": "credentials",
+              "win.task": "persistence",
+              "win.service": "persistence", "win.webshell": "execution", "unix.sudo": "execution",
+              "unix.revshell": "execution", "unix.tmpexec": "execution", "leak.token": "credentials",
+              "ps.encoded": "execution", "ps.cradle": "execution", "ps.evasion": "execution",
+              "ps.creds": "credentials", "ps.lateral": "execution", "ps.persistence": "persistence",
+              "ps.discovery": "follow",
+              "ocsf.finding": "access",
+              "auth.guessing": "guessing", "auth.valid": "valid", "auth.external_ip": "access",
+              "kerb.kerberoast": "credentials", "kerb.asrep_roast": "credentials", "kerb.delegation": "access",
+              "kerb.ntlmv1_downgrade": "credentials", "kerb.preauth_burst": "guessing", "kerb.privileged_sid": "valid",
+              "kerb.hash_dump": "credentials", "kerb.rc4_downgrade": "credentials", "kerb.ticketless": "credentials",
+              "kerb.explicit_remote": "valid",
+              # K3: a network analysis run's payloads by category and stage, and its credentials in URLs
+              "net.probing": "probing", "net.access": "access", "net.execution": "execution",
+              "net.creds": "credentials"}
+
+
+ENTRY = ("valid", "access", "execution")
+
+
+_UNVERIFIED_BURST_RULES = frozenset({
+    "kerb.kerberoast", "kerb.asrep_roast", "kerb.preauth_burst",
+    "kerb.rc4_downgrade", "kerb.ntlmv1_downgrade", "kerb.ticketless",
+    "kerb.privileged_sid", "kerb.hash_dump", "kerb.explicit_remote",
+    "auth.guessing",
+})
+
+
+SEV_ORDER = {"high": 0, "medium": 1, "low": 2}
+
+
+def phase_of(f):
+    if f["rule"] == "ids.alert":
+        text = f"{f.get('signature', '')} {f.get('detail', '')}".lower()
+        if re.search(r"scan|recon|probe|enumerat", text):
+            return "probing"
+        if re.search(r"trojan|malware|botnet|\bc2\b|cnc|command and control|beacon", text):
+            return "c2"
+        if re.search(r"web ?shell", text):
+            return "persistence"
+        if re.search(r"exploit|attack|injection|web_server|overflow|rce|remote code execution", text):
+            return "access"
+        if re.search(r"\bexec\b|command|cmdlet|powershell", text):     # a command sent or its output returned
+            return "execution"
+        return "network"
+    return RULE_PHASE.get(f["rule"], "follow")
+
+
+def _phase(s):
+    label, tech = PHASE[s["phase"]][1], PHASE[s["phase"]][2]
+    return label + (f" ({tech})" if tech else "")
