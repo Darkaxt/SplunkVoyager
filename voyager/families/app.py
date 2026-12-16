@@ -99,6 +99,31 @@ _RECORD_HOST = re.compile(r"\(HOST=([^)\s]{1,255})\)", re.I)
 # The same audit records as key="value" columns (an audit trail exported by a forwarder).
 _TRAIL_PAIR = re.compile(r'\b([A-Z][A-Z_]{1,40})="([^"]*)"')
 _ERROR = re.compile(r"(?<![\w.])([\w.]{0,160}(?:Exception|Error))(?=[:\s(]|$)")
+# A timestamped forwarder supplies a host and program/category; a bare word followed by ':' is not a header.
+_COLON_LEVEL = re.compile(rf"^(?:(?P<category>{_COMPONENT}(?:[ \t]+{_COMPONENT})?):[ \t]+)?"
+                          rf"(?P<level>(?i:{_LEVEL})):[ \t]+(?P<message>\S.*)$")
+_COLON_PREFIX = re.compile(rf"^(?P<time>{_TIME})[ \t]+[\w.-]{{1,255}}[ \t]+"
+                           rf"(?P<program>{_COMPONENT})(?:\[\d{{1,10}}\])?:[ \t]+")
+
+
+def _forwarded_header(raw):
+    first = raw.lstrip().partition("\n")[0].rstrip("\r")
+    if ": " not in first and ":\t" not in first:
+        return None
+    message, header = envelope(first)
+    if header and all(header.get(k) for k in ("time", "host", "program")):
+        time, program, pid = header["time"], header["program"], header.get("pid")
+    elif prefix := _COLON_PREFIX.match(first):
+        time, program, pid = prefix["time"], prefix["program"], None
+        message = first[prefix.end():]
+    else:
+        return None
+    if not (m := _COLON_LEVEL.match(message)):
+        return None
+    out = {"time": time, "level": m["level"], "component": m["category"] or program, "message": m["message"]}
+    if pid:
+        out["thread"] = pid
+    return out
 
 
 def _header(line):
@@ -249,7 +274,7 @@ class App(Family):
         '(?i)\\w*(?:event|operation|action|category)(?:_?type|_?name)?\\"\\s*:\\s*\\"[A-Za-z][\\w.-]*\\".*\\"\\w*(?:client|remote|source|src)\\w*\\"\\s*:\\s*\\"[0-9a-f:]',
         '(?i)\\"\\w*(?:client|remote|source|src)\\w*\\"\\s*:\\s*\\"[0-9a-f:].*\\w*(?:event|operation|action|category)(?:_?type|_?name)?\\"\\s*:\\s*\\"[A-Za-z]',
     )
-    version = 14                # 13: BSD-wrapped & id+code+level syslog headers; 14: adjacent bracket headers & userId/RemoteAddr aliases
+    version = 15                # timestamped forwarded logs with a colon-delimited severity slot
     fields = ("time", "level", "thread", "component", "message", "user", "client_ip", "url", "session", "error",
               "action", "object")
     identity_fields = ("user", "client_ip")
@@ -354,7 +379,15 @@ class App(Family):
                     if not f.get(canon) and d.get(key):
                         f[canon], src[canon] = str(d[key]), key
         if "level" not in f:
-            return f, src, unmapped
+            header = _forwarded_header(raw)
+            if header is None:
+                for decoded in decoded_records(raw):
+                    if (header := _forwarded_header(decoded)) is not None:
+                        break
+            if header is None:
+                return f, src, unmapped
+            for k, v in header.items():
+                f[k], src[k] = v, "text: log header"
         lsrc = src.get("level", "")
         level = self._norm_level(f["level"], lsrc, f)
         if not level or ("." in lsrc and not lsrc.startswith("text: ")):

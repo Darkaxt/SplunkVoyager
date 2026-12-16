@@ -66,6 +66,12 @@ def test_forwarded_nameserver_severity_slot(encode):
         assert got['component'] == component
         assert got['message'] == message
         assert 'action' not in got
+    # The same shape can be classified as free text by the shared format reader.
+    header, message, _, _ = _DNS[-1]
+    plain = header.replace('T08:', ' 08:', 1) + message
+    assert detect_format(plain) == 'text'
+    _, got = read({'_raw': encode(plain)}, 'app')
+    assert got['message'] == message
 
 
 def test_forwarded_header_near_misses_stay_unclassified():
