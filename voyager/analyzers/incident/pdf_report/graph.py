@@ -52,6 +52,24 @@ def _reached_paths(chains):
                                           int(p.get("hop_count") or len(p.get("hops") or ()))))
 
 
+def _path_node_ids(path, nodes, id_by_low):
+    """Map node ids of every entity a chain path passes through (hop ends and target), or None when one of them
+    is not a map entity at all, so the path can never be drawn whole."""
+    ids = []
+    ends = [(h.get("from_id"), h.get("from")) for h in path.get("hops") or ()]
+    ends += [(h.get("to_id"), h.get("to")) for h in path.get("hops") or ()]
+    ends.append((path.get("target_id"), path.get("target")))
+    for nid, lbl in ends:
+        if nid is None and lbl is None:
+            continue
+        got = nid if nid in nodes else id_by_low.get(str(lbl or "").lower())
+        if got is None:
+            return None
+        if got not in ids:
+            ids.append(got)
+    return ids
+
+
 def _build_pdf_graph_data(snap, scrub, positions=None):
     """Build the exact same graph nodes & edges as `workspace.js:buildGraph()` (with identical node IDs so
     saved `voyager-ws-pos-v3-<slug>` coordinates match 1-to-1), scrubbing clear secrets and NEVER emitting
@@ -168,18 +186,31 @@ def _build_pdf_graph_data(snap, scrub, positions=None):
         if sw:
             n["src"] = max(sw.items(), key=lambda kv: (kv[1], kv[0]))[0]
 
-    # The map's legibility limit: entities in the attack chain first, then key entities, the most severe, the
-    # most linked; links by severity. What is left out is counted and said under the map
+    # The map's legibility limit. The anchor and the entities of the strongest chain paths (confirmed, then high
+    # likelihood, then fewest hops) are reserved first, whole paths only, up to _OVERLAY_PATHS of them; then the
+    # other chain entities, key entities, the most severe, the most linked; links by severity. This one selection
+    # decides what the map, its script and the note under it draw and count (audit A1, #30)
     raw_chains = (snap.get("assessment") or {}).get("chains") or {}
-    chain_ids = set()
-    if raw_chains.get("anchor"):
-        chain_ids.add((raw_chains.get("anchor") or {}).get("id"))
-        for p in _reached_paths(raw_chains):
-            chain_ids.add(p.get("target_id"))
-            for h in p.get("hops") or ():
-                chain_ids.update((h.get("from_id"), h.get("to_id")))
-    ranked = sorted(nodes.values(), key=lambda n: (n["id"] not in chain_ids, not n["is_key"], sev_ord.get(n["sev"], 2),
-                                                   -n["deg"], n["label"]))
+    reached = _reached_paths(raw_chains) if raw_chains.get("anchor") else []
+    id_by_low = {}
+    for n in nodes.values():
+        id_by_low.setdefault(str(n["label"]).lower(), n["id"])
+    anchor = raw_chains.get("anchor") or {}
+    anchor_id = anchor.get("id") if anchor.get("id") in nodes else id_by_low.get(str(anchor.get("label") or "").lower())
+    reserved = [anchor_id] if anchor_id else []
+    path_ids = [_path_node_ids(p, nodes, id_by_low) for p in reached]
+    drawn = set()
+    for i, ids in enumerate(path_ids):
+        if len(drawn) >= _OVERLAY_PATHS or ids is None:
+            continue
+        extra = [x for x in ids if x not in reserved]
+        if len(reserved) + len(extra) <= _MAP_NODES:
+            reserved.extend(extra)
+            drawn.add(i)
+    chain_ids = {x for ids in path_ids if ids for x in ids}
+    rank_of = {nid: k for k, nid in enumerate(reserved)}
+    ranked = sorted(nodes.values(), key=lambda n: (rank_of.get(n["id"], len(rank_of)), n["id"] not in chain_ids,
+                                                   not n["is_key"], sev_ord.get(n["sev"], 2), -n["deg"], n["label"]))
     keep_list = ranked[:_MAP_NODES]
     keep_ids = {n["id"] for n in keep_list}
     linked = sorted((e for e in edges if e["from"] in keep_ids and e["to"] in keep_ids),
@@ -217,8 +248,8 @@ def _build_pdf_graph_data(snap, scrub, positions=None):
     graph_chains = {
         "anchor": raw_chains.get("anchor"),
         "paths": [
-            {k: v for k, v in p.items() if k != "cred_refs"}
-            for p in _reached_paths(raw_chains)
+            dict({k: v for k, v in p.items() if k != "cred_refs"}, drawn=i in drawn)
+            for i, p in enumerate(reached)
         ],
     } if raw_chains.get("anchor") else {}
     return {"nodes": keep_list, "edges": edges, "chains": graph_chains, "omitted": omitted}
@@ -228,7 +259,7 @@ def _map_omissions(graph_data):
     """The sentence under the map saying what its legibility limits left out ("" when nothing)."""
     om = graph_data.get("omitted") or {}
     chains = graph_data.get("chains") or {}
-    n_paths = max(0, len(_reached_paths(chains)) - _OVERLAY_PATHS) if chains.get("anchor") else 0
+    n_paths = sum(1 for p in _reached_paths(chains) if not p.get("drawn")) if chains.get("anchor") else 0
     parts = [f"{n:,} {word}" for n, word in ((om.get("nodes") or 0, "entities"), (om.get("edges") or 0, "links"),
                                             (n_paths, "chain paths")) if n]
     if not parts:
@@ -357,7 +388,7 @@ def _render_graph_svg(graph_data):
     # 4. Time-Consistent Compromise Chain Overlay (Main Anchor -> Reached Compromised/At-Risk Targets)
     chains = graph_data.get("chains") or {}
     anchor = chains.get("anchor") or {}
-    reached = _reached_paths(chains)[:_OVERLAY_PATHS]
+    reached = [p for p in _reached_paths(chains) if p.get("drawn")]      # the one selection of graph_data
     if anchor and reached:
         pos_by_low = {str(n["label"]).lower(): pos[n["id"]] for n in nodes if n["id"] in pos}
 

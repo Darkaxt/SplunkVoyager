@@ -58,9 +58,9 @@ arrival, and the page says how many it left out.
 
 | Constant | Module | Value | Members drawn first | Note on the page |
 | --- | --- | --- | --- | --- |
-| `_MAP_NODES` | `graph` | 48 | attack-chain members (anchor, hop ends, targets), then key entities, severity, links, label | "Not drawn on this map: N entities, …" under the map |
+| `_MAP_NODES` | `graph` | 48 | the anchor and every entity of the drawn chain paths (reserved first), then other chain entities, key entities, severity, links, label | "Not drawn on this map: N entities, …" under the map |
 | `_MAP_EDGES` | `graph` | 80 | links between drawn entities by severity (hard, high, medium, low) | same note, "N links" |
-| `_OVERLAY_PATHS` | `graph` | 8 | confirmed chain paths, then high likelihood, then fewest hops (`_reached_paths`) | same note, "N chain paths" |
+| `_OVERLAY_PATHS` | `graph` | 8 | confirmed chain paths, then high likelihood, then fewest hops (`_reached_paths`), only whole paths whose entities all fit; one `drawn` flag per path in the graph data is what the SVG, the print script and the note use, so a path is counted drawn only when all its entities and hops are on the map | same note, "N chain paths" |
 | `_TIMELINE_LANES` | `charts` | 12 | log sources with the most severe episodes, then most episodes and events | "N more log sources are not drawn as lanes" under the timeline |
 
 Why: beyond about 48 nodes and 80 links the force layout of one A4 landscape map overlaps labels; more than 8

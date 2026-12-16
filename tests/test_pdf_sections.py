@@ -211,6 +211,30 @@ class PdfSectionsTest(unittest.TestCase):
         self.assertIn("12 entities", page)
         self.assertRegex(page, r"[0-9]+ more log sources? (are|is) not drawn")
 
+    def _star(self, n_targets):
+        """One key anchor, n keyed accounts of equal severity, one direct hop each; only the last is confirmed."""
+        names = [f"user{k:02d}" for k in range(n_targets)]
+        ents = [{"value": v, "kind": "account", "key": True, "sev": "medium"} for v in ["root0"] + names]
+        paths = [{"status": "confirmed" if v == names[-1] else "plausible", "likelihood": "medium",
+                  "status_text": "confirmed" if v == names[-1] else "plausible", "target": v, "target_id": "key:" + v,
+                  "hop_count": 1, "hops": [{"from": "root0", "from_id": "key:root0", "to": v, "to_id": "key:" + v}]}
+                 for v in names]
+        s = snap(episodes=[episode("E1")], entities=ents,
+                 assessment={"chains": {"anchor": {"id": "key:root0", "label": "root0"}, "paths": paths}})
+        page = pdf_report.render_pdf_report("Case", s, creds=[])
+        svg = page.split('id="pdf-vec-graph"', 1)[1].split("</svg>", 1)[0]
+        overlay = svg.split('class="pdf-chain-overlay"', 1)[1]
+        return names, page, svg, overlay
+
+    def test_the_map_draws_the_strongest_chain_paths_whole_and_counts_the_rest(self):
+        for n in (50, 47):
+            names, page, svg, overlay = self._star(n)
+            arrows = overlay.count("marker-end=")
+            self.assertEqual(arrows, 8, n)
+            self.assertIn(f">{names[-1]}<", svg, "the confirmed target is drawn")
+            self.assertEqual(overlay.count("url(#arr-high)"), 1, "the confirmed path is the one high arrow")
+            self.assertIn(f"{n - arrows} chain paths", page)
+
     def test_the_python_fallback_drops_no_key_entity(self):
         keys = [f"user{k:02d}" for k in range(30)]
         _, text = pdf_pages_text(pdf_binary.build_pure_python_pdf("Case", snap(keys=keys), creds=[]))

@@ -607,7 +607,7 @@ PDF_JS = """(function(){
     // 4. Time-Consistent Compromise Chain Overlay (Main Anchor -> Reached Compromised Targets)
     var chains = gData.chains || {};
     var anchor = chains.anchor || null;
-    var reached = (chains.paths || []).filter(function(cp){ return (cp.status === 'confirmed' || cp.status === 'plausible') && cp.hops && cp.hops.length; });
+    var reached = (chains.paths || []).filter(function(cp){ return cp.drawn && cp.hops && cp.hops.length; });
     if (anchor && reached.length) {
       var posByLow = {};
       gData.nodes.forEach(function(n){ if (pos[n.id]) posByLow[String(n.label || '').toLowerCase()] = pos[n.id]; });
@@ -621,7 +621,7 @@ PDF_JS = """(function(){
         gC.appendChild(mk('text', { x: ap.x.toFixed(1), y: (ap.y - ar - ah * 0.28 - 3 * sc).toFixed(1), 'text-anchor': 'middle', 'font-size': (7.8 * sc).toFixed(1), 'font-family': 'ui-monospace,monospace', 'font-weight': 700, fill: '#ffe4e6' }, '★ MAIN ANCHOR'));
       }
       var seenH = {};
-      reached.slice(0, 8).forEach(function(cp){
+      reached.forEach(function(cp){
         var isHi = (cp.status === 'confirmed' || cp.likelihood === 'high'), col = isHi ? '#e11d48' : '#d97706';
         cp.hops.forEach(function(h, idx){
           var u = cpos(h.from_id, h.from), v = cpos(h.to_id, h.to);
