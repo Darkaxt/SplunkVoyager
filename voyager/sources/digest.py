@@ -103,7 +103,28 @@ def _rules_version() -> str:
 
 def versions() -> dict:
     """F5: what a digest was made with; a release that changes any of it digests every investigation again."""
-    return {"digest": VERSION, "families": families.versions(), "rules": _rules_version()}
+    from voyager.analyzers import incident
+
+    return {"digest": VERSION, "report": incident.REPORT_VERSION, "families": families.versions(), "rules": _rules_version()}
+
+
+def stored_report(ed):
+    """Local-only observation: a workspace generation and the standalone report's own bounded stamp."""
+    from voyager.analyzers.incident import workspace
+
+    return {"generation": workspace.report_generation(ed), "file": workspace.report_file_stamp(ed)}
+
+
+def _provenance(report, report_version):
+    from voyager import updater
+
+    sha = updater.running_version().get("sha") or ""
+    commit = sha if re.fullmatch(r"[0-9a-f]{7,64}", sha) else "unknown"
+    version, complete, _ = report["file"]
+    # The saved metadata identifies the report generation, not the collection revision and exact ranges used to render it.
+    return [f"Digest builder: app commit {commit}; report version {report_version}.",
+            f"Stored report: version {version if version is not None else 'unknown'}; complete {'yes' if complete else 'no'}.",
+            "Local refresh: collection revision and ranges unknown."]
 
 
 def withhold(lines: list, values, names: set, own=()) -> list:
@@ -255,7 +276,7 @@ class _Masker:
         return text, fam.name if fam is not None else "none", " ".join(filled) or "-"
 
 
-def build(ed, pseudonym, inv_ps: str):
+def build(ed, pseudonym, inv_ps: str, report=None):
     """The digest of the case in `ed` (an investigation's entities folder) as markdown, or None when it has no
     entity map. `pseudonym(kind, name)`: the source store's (`ix-`, `st-`)."""
     from voyager import mapper_store as ms
@@ -348,8 +369,9 @@ def build(ed, pseudonym, inv_ps: str):
         out = [f"<!-- splunktego:{inv_ps} -->", f"## Investigation {inv_ps}", "",
                f"Digest {v['digest']} · families " + ", ".join(f"{n} {x}" for n, x in sorted(v["families"].items()))
                + f" · rules {v['rules']}. Times are offsets from the investigation's first event; sources are their "
-               "sourcetype and index pseudonyms; values are placeholders, the same one wherever a value appears.",
-               "", "### Mapped values", "", "| Value | Type | Sources | Events pulled |", "| --- | --- | --- | --- |"]
+               "sourcetype and index pseudonyms; values are placeholders, the same one wherever a value appears."]
+        provenance_at = len(out)
+        out += ["", "### Mapped values", "", "| Value | Type | Sources | Events pulled |", "| --- | --- | --- | --- |"]
         for i, sd in enumerate(seeds, 1):
             typ = pg.ent_key_for_seed(sd["value"]).split(":", 1)[0]
             if sd.get("kind") == "credential":            # Y4: a password searched again: its shape, no value
@@ -426,7 +448,10 @@ def build(ed, pseudonym, inv_ps: str):
                     "the canonical fields it filled. Identical templates are counted together."] + samples
         out = _share_templates(out)
         own = [x for f in (res or {}).get("findings") or [] for x in (f.get("title"), f.get("criterion"))]
-        return "\n".join(withhold(out, values, names, own)).rstrip("\n") + "\n"
+        out = withhold(out, values, names, own)
+        # Only fixed prose, checked numbers/booleans and a validated app commit bypass the case-value filter.
+        out[provenance_at:provenance_at] = ["", *_provenance(report if report is not None else stored_report(ed), v["report"])]
+        return "\n".join(out).rstrip("\n") + "\n"
     finally:
         values.close()
         rd.close()

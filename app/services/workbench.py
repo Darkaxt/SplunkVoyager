@@ -2044,10 +2044,10 @@ def _digest_mark(ed) -> list:
 
 def digest_tick(log=None):
     """F5, the feedback-autoupgrade loop: the app's hourly check digests each investigation's entity map into the
-    source outbox (issue `Investigation inv-...`), again only when its case or store changed or a release changed
-    the digest, the family parsers or the detection rules; one whose entity jobs run waits. An unchanged digest
-    adds nothing (the outbox compares it), a changed one is a comment. Starts the poster when it queued something
-    while posting is on. Returns how many entries it queued or refreshed. Never raises."""
+    source outbox (issue `Investigation inv-...`), again only when its input, stored report or renderer changed.
+    An investigation with active entity jobs waits. A new report generation is published even when its visible
+    stamp is unchanged. The builder commit is provenance, not a reason to run again. Starts the poster when it
+    queued something while posting is on. Returns how many entries it queued or refreshed. Never raises."""
     from voyager import storage_compact
     from voyager.sources import digest
     from voyager.sources.store import open_sources
@@ -2065,18 +2065,23 @@ def digest_tick(log=None):
                         if not (ed / "mapper.db").is_file() or _entities_busy(d) or storage_compact.is_compaction_locked(d):
                             continue
                         key = f"digest:{d.name}"
-                        want = {"mark": _digest_mark(ed), "versions": digest.versions()}
                         try:
+                            want = {"mark": _digest_mark(ed), "versions": digest.versions(),
+                                    "report": digest.stored_report(ed)}
                             if json.loads(st.get_meta(key) or "null") == want:
                                 continue
                             ps = st.pseudonym("investigation", d.name)
-                            body = digest.build(ed, st.pseudonym, ps)
+                            body = digest.build(ed, st.pseudonym, ps, want["report"])
+                            if digest.stored_report(ed) != want["report"]:
+                                continue  # the next tick can observe the new generation together
                         except Exception as e:                     # noqa: BLE001 - one investigation never stops the rest
                             log(f"Digest of an investigation not made ({type(e).__name__})")
                             continue
                         if body:
-                            h = hashlib.sha256(body.encode("utf-8")).hexdigest()
-                            if st.queue(ps, "investigation", body, h, "pending", "", {"versions": want["versions"]},
+                            h = hashlib.sha256(body.encode("utf-8"))
+                            # Generation and file identity participate only in local deduplication.
+                            h.update(json.dumps(want["report"], sort_keys=True).encode("utf-8"))
+                            if st.queue(ps, "investigation", body, h.hexdigest(), "pending", "", {"versions": want["versions"]},
                                         "investigation") is not None:
                                 queued += 1
                         want["mark"] = _digest_mark(ed)            # as the build left it (opening the store may touch it)
@@ -2308,7 +2313,6 @@ def _has_report_input(d):
         any(p.is_dir() for p in (d / "network").glob("*"))
 
 
-_STAMP = re.compile(r'<meta name="voyager-report" content="(\d+)">')
 _REFRESH_LOCKS_GUARD = threading.Lock()
 _REFRESH_LOCKS = {}         # slug -> threading.Lock (per-investigation, never blocks other slugs)
 _REFRESH_INFLIGHT = set()   # slugs currently being checked/refreshed asynchronously
@@ -2362,19 +2366,11 @@ REPORT_AUTO_RETRIES = 2
 
 def _report_is_valid_current(d, target_version):
     """True only when incident_report.html exists, is stamped >= target_version, and is a complete HTML document."""
-    rp = Path(d) / "entities" / "incident_report.html"
+    from voyager.analyzers.incident import workspace
+
     try:
-        st = rp.stat()
-        if st.st_size < 500:
-            return False
-        with open(rp, encoding="utf-8", errors="replace") as fh:
-            head = fh.read(4096)
-            m = _STAMP.search(head)
-            if not (m and int(m.group(1)) >= target_version):
-                return False
-            fh.seek(max(0, st.st_size - 512))
-            tail = fh.read().lower()
-            return "</html>" in tail
+        version, complete, _ = workspace.report_file_stamp(Path(d) / "entities")
+        return complete and version is not None and version >= target_version
     except OSError:
         return False
 

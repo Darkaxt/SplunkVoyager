@@ -7,6 +7,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from contextlib import closing
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
@@ -478,20 +479,34 @@ class TickTest(unittest.TestCase):
         commit = "1" * 40
         with patch.object(updater, "running_version", return_value={"sha": commit}) as version:
             assert self.wb.digest_tick() == 1
+            (partial,) = self.outbox()
+            with closing(open_sources(self.data)) as st:
+                assert "Stored report: version 78; complete no." in st.entry(partial["id"])["body"]
             self.finish()
             report.write_text('<meta name="voyager-report" content="78">' + ' ' * 512 + '</html>', encoding="utf-8")
             assert self.wb.digest_tick() == 1, "completing the stored report must queue a digest"
             (entry,) = self.outbox()
-            with open_sources(self.data) as st:
+            with closing(open_sources(self.data)) as st:
                 body = st.entry(entry["id"])["body"]
             assert f"Digest builder: app commit {commit}; report version {incident.REPORT_VERSION}." in body
             assert "Stored report: version 78; complete yes." in body
             assert "Local refresh: collection revision and ranges unknown." in body
             self.finish()
+
+            replacement = report.with_suffix(".new")
+            replacement.write_bytes(report.read_bytes())
+            replacement.replace(report)
+            assert self.wb.digest_tick() == 1, "an identical new report must still publish"
+            (entry,) = self.outbox()
+            with closing(open_sources(self.data)) as st:
+                assert st.entry(entry["id"])["body"] == body   # no file identity or generation marker escapes
+            self.finish()
             version.return_value = {"sha": "2" * 40}
             with patch.object(digest, "build", wraps=digest.build) as build:
                 assert self.wb.digest_tick() == 0
                 build.assert_not_called()
+            with patch.object(incident, "REPORT_VERSION", incident.REPORT_VERSION + 1):
+                assert self.wb.digest_tick() == 1, "a new report renderer must publish"
 
     def test_a_busy_investigation_waits(self):
         self.wb._entities_busy = lambda d: ["entities-1"]
