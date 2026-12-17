@@ -376,9 +376,28 @@ class RebuildKeepsThePublishedReport(unittest.TestCase):
                          ["credentials_found.json", "incident_report.html"])
 
 
+def test_a_wrapped_record_is_stored_under_the_family_it_wraps_unless_bare_base64():
+    """Why a bump reading wrapped records declares its families plus "unread": a data: or URL-wrapped record is
+    stored under the family of the record it wraps; a bare-Base64 one gets no family, so only "unread" reaches it."""
+    import base64
+    from urllib.parse import quote
+
+    from voyager import mapper_store
+    plain = ("Dec 16 10:00:00 host1 sudo:    alice : TTY=pts/0 ; PWD=/home/alice ; USER=root ; "
+             "COMMAND=/bin/ls /root")
+    b64 = base64.b64encode(plain.encode()).decode()
+    terms = [("user", "alice")]
+    fam = mapper_store.kind_family(plain, terms)[0]
+    assert fam == "unix"
+    assert mapper_store.kind_family("data:text/plain;base64," + b64, terms)[0] == fam
+    assert mapper_store.kind_family(quote(plain, safe=""), terms)[0] == fam
+    assert mapper_store.kind_family(b64, terms) is None
+
+
 def test_every_shipped_bump_declares_a_valid_scope():
     """Each later bump adds its own entry; a missing one would silently rewrite every case."""
     assert incident.REPORT_VERSION in incident.REPORT_SCOPE
     assert incident.REPORT_SCOPE[89] == "all"       # 89 also changed the shared command masking
+    assert incident.REPORT_SCOPE[90] == "all"       # wrapped records of any family
     for v, scope in incident.REPORT_SCOPE.items():
         assert scope == "all" or report_scope.valid(scope), v

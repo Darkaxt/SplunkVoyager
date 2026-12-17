@@ -82,6 +82,8 @@ REPORT_VERSION = 90                       # base64-wrapped record shown as the r
 REPORT_SCOPE = {
     89: "all",                            # the Linux analyzer, and the shared command masking (every family)
     90: "all",                            # a wrapped record of any family shown as the record it wraps
+    # Kerberos targets show their command: Windows records, and bare-Base64-wrapped ones (stored with no family)
+    91: {"families": {"windows"}, "unread": True},
 }
 
 
