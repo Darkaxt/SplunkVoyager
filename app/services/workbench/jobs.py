@@ -216,6 +216,7 @@ def stop_job(slug, jid, d=None):
         if not pid and (jd / "job.json").is_file():
             # Atomically revoke the queue entry before a delayed runner can claim it.
             job = _modify_job(jd, stopped)
+    survivors = []
     if pid:
         try:
             import psutil
@@ -224,19 +225,23 @@ def stop_job(slug, jid, d=None):
             for k in kids:
                 k.terminate()
             p.terminate()
-            psutil.wait_procs(kids + [p], timeout=10)
+            _gone, alive = psutil.wait_procs(kids + [p], timeout=10)
+            survivors = sorted(x.pid for x in alive)
         except Exception as e:  # already gone
             logger.info(f"stop {jid}: {e}")
-        with rebuild.admission(inv):
-            def stopped_claim(job):
-                if job.get("pid") == pid:
-                    stopped(job)
-            if (jd / "job.json").is_file():
-                job = _modify_job(jd, stopped_claim)
+        if not survivors:       # a process still there: no proof of exit, so its pid and status stay
+            with rebuild.admission(inv):
+                def stopped_claim(job):
+                    if job.get("pid") == pid:
+                        stopped(job)
+                if (jd / "job.json").is_file():
+                    job = _modify_job(jd, stopped_claim)
     if pid:   # the runner's locks are operating-system locks: its exit released them
         try:
             with open(jd / "log.txt", "a", encoding="utf-8") as fh:
-                fh.write(f"[{datetime.now():%H:%M:%S}] Stopped.\n")
+                fh.write(f"[{datetime.now():%H:%M:%S}] " + (
+                    f"Stop sent, but process(es) {', '.join(map(str, survivors))} have not exited yet.\n"
+                    if survivors else "Stopped.\n"))
         except OSError:
             pass
     # cancel the Splunk searches the stopped export had running (they'd otherwise run on until they expire)
@@ -257,6 +262,9 @@ def stop_job(slug, jid, d=None):
             subprocess.Popen([sys.executable, "-m", "voyager.splunk_export", "delete", *sids, "--verify-minutes", "2"],
                              **kw)
         logger.info(f"stop {jid}: cancelling {len(sids)} Splunk search(es)")
+    if survivors:
+        raise RuntimeError(f"Stop sent, but {len(survivors)} process(es) of the job have not exited yet; it shows "
+                           "as running until they do.")
     return jid
 
 

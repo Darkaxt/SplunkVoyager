@@ -8,7 +8,7 @@ import time
 
 from voyager import voyager_settings
 from voyager import common, rebuild
-from .core import _case_writer, _keepalive, _keepalive_url, _now, _read, _requests_path, _write, slugify
+from .core import _keepalive, _keepalive_url, _now, _read, _requests_path, _write, slugify
 from . import core as _core, entities as _entities, findings as _findings, jobs as _jobs, summaries as _summaries
 
 
@@ -64,7 +64,20 @@ def get_investigation(slug):
     except (rebuild.ResultsBusy, rebuild.ResultAccessError):
         # Keep the ordinary job controls visible, but do not open stores being replaced.
         inv.update(network=[], entities={"seeds": [], "suggested": [], "analyzers": []}, rebuilding=True)
+        inv["report"] = archived_report(d, "entities/incident_report.html") and "entities/incident_report.html"
         return inv
+
+
+STANDALONE_REPORT = ("entities/incident_report.html", "entities/incident_report.md")
+
+
+def archived_report(d, rel):
+    """#128 (the narrow #110 exception): the last standalone report of an archived case stays readable past a stopped
+    rebuild's checkpoint. It is one complete file, written whole, so no store is opened; nothing runs on an archived
+    case, and a rebuild still exiting keeps it closed."""
+    from voyager import archive
+    return (rel in STANDALONE_REPORT and (d / rel).is_file() and archive.archived(d) is not None
+            and not rebuild.pending_job(d))
 
 
 def _investigation_results(slug, d, inv, jobs):
@@ -123,11 +136,17 @@ def _investigation_results(slug, d, inv, jobs):
     return inv
 
 
-@_case_writer
 def delete_investigation(slug):
-    """Stop the investigation's jobs (and their Splunk searches), then remove its folder."""
-    from voyager import storage_compact
+    """Stop the investigation's jobs (and their Splunk searches), then remove its folder. Allowed on an archived
+    case; a rebuild, a discard or a compaction still refuses it."""
     d = _core.inv_dir(slug)
+    with rebuild.admission(d):
+        rebuild.require_available(d, archived_ok=True)
+        return _delete_investigation(slug, d)
+
+
+def _delete_investigation(slug, d):
+    from voyager import storage_compact
     if storage_compact.is_compaction_locked(d) or any(
             _jobs.job_status(d, j.name, tail=0)["status"] in ("running", "waiting", "queued")
             for j in (d / "jobs").glob("compact-*")):
@@ -342,23 +361,65 @@ def archive_investigation(slug, wait=False):
         version = workspace.report_file_stamp(d / "entities")[0]
     except OSError:
         version = None
-    with rebuild.admission(d):              # an admission in flight finishes first; its job is stopped below
-        rec = archive.mark(d, {"at": _now(), "report_version": version})
+    # Not behind the case's admission (a rebuild inventory or a discard may hold it for long): the flag's own lock
+    # only. An admission already past its check ends in a job the stop below catches, or that its launch refuses.
+    import secrets
+    rec = archive.mark(d, {"at": _now(), "report_version": version, "token": secrets.token_hex(8)})
+    targets = _stop_targets(d)
     if wait:
-        _stop_archived(slug, d)
+        _stop_archived(slug, d, rec.get("token"), targets)
     else:
         import threading
-        threading.Thread(target=_stop_archived, args=(slug, d), daemon=True, name=f"archive-{slug[:24]}").start()
+        threading.Thread(target=_stop_archived, args=(slug, d, rec.get("token"), targets), daemon=True,
+                         name=f"archive-{slug[:24]}").start()
     return rec
 
 
-def _stop_archived(slug, d):
+def _launch(d, jid):
+    """What tells one launch of a job from the next: queuing and starting stamp it anew."""
+    job = _read(d / "jobs" / jid / "job.json", {}) or {}
+    return [job.get("queued_at") or job.get("created"), job.get("started")]
+
+
+def _stop_targets(d):
+    return [[st["id"], _launch(d, st["id"])] for st in _jobs._active_jobs(d)]
+
+
+def _stop_archived(slug, d, token, targets):
+    """Stop the job launches the archive found active (`targets`: [job id, launch]), each only while this same
+    archive (`token`) is still in force, read positively: a late stop never touches a case unarchived (or archived
+    anew) meanwhile, nor a job launched after that."""
+    from voyager import archive
     from app.config import logger
-    for st in list(_jobs._active_jobs(d)):
+    for jid, launch in targets:
+        rec = archive.archived(d)
+        if rec is None or rec.get("token") != token:
+            return
+        if _launch(d, jid) != launch:
+            continue
         try:
-            _jobs.stop_job(slug, st["id"])
+            _jobs.stop_job(slug, jid)
         except (RuntimeError, ValueError, OSError) as e:      # a cleanup already under way finishes on its own
-            logger.warning("archive of %s: job %s not stopped: %s", slug, st["id"], e)
+            logger.warning("archive of %s: job %s not stopped: %s", slug, jid, e)
+
+
+def resume_archives(wait=False):
+    """At a start: an archive interrupted before its stops finished (the flag is on disk first) stops the jobs of
+    the case still active now. Each case in the background unless `wait`."""
+    from voyager import archive
+    if not _core.INV_ROOT.is_dir():
+        return
+    for d in sorted(p for p in _core.INV_ROOT.iterdir() if (p / "investigation.json").is_file()):
+        rec = archive.archived(d)
+        targets = _stop_targets(d) if rec is not None else None
+        if not targets:
+            continue
+        if wait:
+            _stop_archived(d.name, d, rec.get("token"), targets)
+        else:
+            import threading
+            threading.Thread(target=_stop_archived, args=(d.name, d, rec.get("token"), targets), daemon=True,
+                             name=f"archive-{d.name[:24]}").start()
 
 
 def unarchive_investigation(slug):
@@ -374,7 +435,12 @@ def update_investigation(slug, **kv):
     from voyager import jobrun
     p = _core.inv_dir(slug) / "investigation.json"
     with jobrun.locked(p):          # two requests editing at once must not drop each other's change
-        inv = _read(p, {})
+        from voyager import archive
+        inv = common.read_json(p, None)
+        if not isinstance(inv, dict):
+            raise RuntimeError(archive.UNREADABLE)
+        if isinstance(inv.get(archive.KEY), dict):     # checked here, at the write, not only by the routes
+            raise RuntimeError(archive.REFUSED)
         inv.update({k: v for k, v in kv.items() if k in ("name", "earliest", "latest", "notes", "instance")})
         _write(p, inv)
     return inv

@@ -369,6 +369,10 @@ class Job:
                     self.child = subprocess.Popen(argv, cwd=st.get("cwd") or str(HERE), stdout=self.log,
                                                   stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, env=env)
                     rc = self.child.wait()
+                    if rc == RELOAD_CODE and archive.archived(inv, self.dir.name) is not None:
+                        self.say(f"Step '{st['name']}' not restarted: the investigation is archived.")
+                        self.update(status="stopped", ended=now(), pid=None)
+                        return 0
                     if rc == RELOAD_CODE:
                         reloads += 1
                         now_t = time.time()

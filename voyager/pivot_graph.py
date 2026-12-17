@@ -1316,7 +1316,7 @@ def cmd_extend(args):
                         cur_lo = _parse_epoch(inv["earliest"])
                     except SystemExit:
                         cur_lo = None
-                if cur_lo is None or new_lo < cur_lo:
+                if not isinstance(inv.get("archived"), dict) and (cur_lo is None or new_lo < cur_lo):
                     inv["earliest"] = new_lbl
                     tmp = inv_p.with_suffix(".json.tmp")
                     tmp.write_text(json.dumps(inv, indent=2), encoding="utf-8")

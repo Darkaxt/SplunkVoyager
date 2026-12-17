@@ -25,8 +25,8 @@ from .findings import (FINDINGS_PAGE, FINDINGS_TOP, _findings_cache, _findings_j
 from .summaries import (_SUMMARIES, _seed_stats, _seed_stats_cache, _suggested_cache, _suggested_sig,
     _summaries_loading, discard_suggested, suggested_entities)
 from .investigations import (archive_investigation, bump_workspace_rev, create_investigation, delete_investigation,
-    get_investigation, impact, investigation_etag, investigation_shell, list_investigations, unarchive_investigation,
-    update_investigation, workspace_etag)
+    get_investigation, impact, investigation_etag, investigation_shell, list_investigations, resume_archives, archived_report,
+    unarchive_investigation, update_investigation, workspace_etag)
 from .jobs import (_alive, _entities_busy, _new_job, _refresh_analysis_steps, _spawn, _watch_runner, delete_job,
     is_app_idle, job_status, jobs_running, prepare_rebuild_job, read_log, start_job, start_rebuild, stop_job)
 from .network import (extend_network, map_export_running, reanalyze_network, search_network_again, start_map_export,
@@ -37,7 +37,7 @@ from .entities import (_analyzer_list, _drop_report, _report_job, analyzers, del
 from .reports import (COMPACT_FIRST, _REFRESH_INFLIGHT, _report_is_valid_current, _slug_refresh_lock, refresh_report,
     refresh_report_async, refresh_stale_reports, report_status, retry_report)
 from .compaction import (_COMPACT_LOCK, _request_compact_yield, compact_idle_tick, compaction_running,
-    discard_convert_stage, parser_refresh_preview, resolve_compact_recovery, start_compact, storage_info)
+    discard_convert_stage, pack_finished_windows, parser_refresh_preview, resolve_compact_recovery, start_compact, storage_info)
 from .sources import (_profiler_dir, beacon_tick, digest_tick, profiler_jobs, profiler_tick, sources_data_dir,
     start_poster, start_profiler, start_structure)
 
@@ -59,5 +59,5 @@ __all__ = ["core", "findings", "summaries", "investigations", "jobs", "network",
     "discard_convert_stage", "sources_data_dir", "start_analyzer", "start_auth", "start_compact", "start_entities", "start_job",
     "start_map_export", "start_network", "start_poster", "start_profiler", "start_rebuild", "start_recreate",
     "start_selective_parser_refresh", "start_store", "start_structure", "stop_job", "storage_info",
-    "unarchive_investigation",
+    "resume_archives", "archived_report", "unarchive_investigation", "pack_finished_windows",
     "suggested_entities", "update_investigation", "workspace_etag"]

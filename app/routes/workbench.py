@@ -90,6 +90,9 @@ def _case_results(fn):
                     response.response = ClosingIterator(response.response, stack.pop_all().close)
                 return response
         except wb.rebuild.ResultsBusy:
+            p = kwargs.get("p")
+            if fn.__name__ == "inv_file" and wb.archived_report(d, p):     # #128: no store is opened for it
+                return send_from_directory(str(d), p, as_attachment=p.endswith(".md"))
             return _err(wb.rebuild.BUSY, 409)
         except wb.rebuild.ResultAccessError as e:
             return _err(e, 500)

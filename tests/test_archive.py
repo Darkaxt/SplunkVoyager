@@ -2,6 +2,7 @@
 import json
 import subprocess
 import sys
+import threading
 from contextlib import closing
 from unittest import mock
 
@@ -249,3 +250,177 @@ def test_an_unreadable_flag_never_stops_a_running_job_on_a_live_case(root):
         runner.run()
     assert launch.call_count == 2                          # step Two ran
     assert jobrun.read(two / "job.json")["status"] == "done"
+
+
+def test_the_freeze_does_not_wait_for_the_case_admission(root):
+    from voyager import rebuild
+    a = make_case(root, "case-a")
+    held, release = threading.Event(), threading.Event()
+
+    def hold():                                            # a rebuild inventory or a discard holding admission
+        with rebuild.admission(a):
+            held.set()
+            release.wait(30)
+    h = threading.Thread(target=hold)
+    h.start()
+    try:
+        assert held.wait(10)
+        with mock.patch.object(wb.investigations, "_stop_archived"):
+            t = threading.Thread(target=wb.archive_investigation, args=("case-a",))
+            t.start()
+            t.join(5)
+            assert not t.is_alive() and flag(a)            # on disk at once, admission still held
+    finally:
+        release.set()
+        h.join(30)
+
+
+def test_a_reloading_step_of_an_archived_case_is_not_restarted(root):
+    a = make_case(root, "case-a")
+    jd = add_job(a, "entities-20260101-000000", "queued")
+    child = mock.Mock()
+
+    def archive_meanwhile():
+        with mock.patch.object(wb.investigations, "_stop_archived"):
+            wb.archive_investigation("case-a")
+        return jobrun.RELOAD_CODE                          # the step asks to be respawned on updated code
+    child.wait.side_effect = archive_meanwhile
+    runner = jobrun.Job(jd)
+    with closing(runner.log), mock.patch.object(jobrun.signal, "signal"), \
+            mock.patch.object(jobrun.subprocess, "Popen", return_value=child) as launch:
+        runner.run()
+    assert launch.call_count == 1
+    assert jobrun.read(jd / "job.json")["status"] == "stopped"
+
+
+def test_the_direct_conversion_discard_refuses_an_archived_case(root):
+    a = make_case(root, "case-a")
+    (a / "network" / "network-20260101-000000").mkdir(parents=True)
+    with mock.patch.object(wb.investigations, "_stop_archived"):
+        wb.archive_investigation("case-a")
+    with pytest.raises(RuntimeError, match="archived"):
+        wb.compaction.discard_convert_stage("case-a", "network-20260101-000000")
+
+
+def test_a_restart_stops_the_jobs_an_interrupted_archive_left_running(root):
+    from voyager import archive
+    a, b = make_case(root, "case-a"), make_case(root, "case-b")
+    jid = "entities-20260101-000000"
+    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)", "jobrun", jid])
+    try:
+        add_job(a, jid, "running", pid=proc.pid)
+        add_job(b, "entities-20260101-000001", "queued", runner=None, queued_at="2999-01-01T00:00:00")
+        archive.mark(a, {"at": "2026-01-01T00:00:00", "report_version": None})   # the app stopped right here
+        wb.resume_archives(wait=True)                      # the next start
+        assert proc.wait(timeout=30) is not None
+        assert wb.job_status(a, jid, tail=0)["status"] == "stopped"
+        assert jobrun.read(b / "jobs" / "entities-20260101-000001" / "job.json")["status"] == "queued"
+    finally:
+        proc.kill()
+
+
+def test_a_delayed_stop_leaves_jobs_alone_once_unarchived(root):
+    a = make_case(root, "case-a")
+    old = add_job(a, "entities-20260101-000000", "queued", runner=None, queued_at="2999-01-01T00:00:00")
+    pending = []
+    with mock.patch.object(wb.investigations, "_stop_archived", side_effect=lambda *x, **k: pending.append((x, k))):
+        wb.archive_investigation("case-a")
+    (args, kw), = pending
+    wb.unarchive_investigation("case-a")
+    new = add_job(a, "entities-20260101-000001", "queued", runner=None, queued_at="2999-01-01T00:00:00")
+    wb.investigations._stop_archived(*args, **kw)          # the background stop runs late
+    assert jobrun.read(old / "job.json")["status"] == "queued"
+    assert jobrun.read(new / "job.json")["status"] == "queued"
+    first = (args, kw)
+    with mock.patch.object(wb.investigations, "_stop_archived", side_effect=lambda *x, **k: pending.append((x, k))):
+        wb.archive_investigation("case-a")                 # archived again: only the jobs it found are its targets
+    (args, kw) = pending[-1]
+    later = add_job(a, "entities-20260101-000002", "queued", runner=None, queued_at="2999-01-01T00:00:00")
+    wb.investigations._stop_archived(*first[0], **first[1])   # the first archive's late stop: not this archive's
+    assert [jobrun.read(j / "job.json")["status"] for j in (old, new, later)] == ["queued"] * 3
+    job = jobrun.read(new / "job.json")
+    jobrun.write(new / "job.json", {**job, "queued_at": "2999-01-02T00:00:00"})   # launched again since
+    wb.investigations._stop_archived(*args, **kw)
+    assert jobrun.read(old / "job.json")["status"] == "stopped"
+    assert jobrun.read(new / "job.json")["status"] == "queued"
+    assert jobrun.read(later / "job.json")["status"] == "queued"
+
+
+def test_a_stop_whose_processes_survive_keeps_the_job_running(root):
+    import psutil
+    a = make_case(root, "case-a")
+    jid = "entities-20260101-000000"
+    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)", "jobrun", jid])
+    try:
+        jd = add_job(a, jid, "running", pid=proc.pid)
+        with mock.patch("psutil.wait_procs", return_value=([], [psutil.Process(proc.pid)])):
+            with pytest.raises(RuntimeError, match="not exited"):
+                wb.stop_job("case-a", jid)
+        job = jobrun.read(jd / "job.json")
+        assert job["status"] == "running" and job["pid"] == proc.pid     # no proof of exit: not "stopped"
+    finally:
+        proc.kill()
+
+
+def _export(case):
+    x = case / "network" / "network-20260101-000000" / "export"
+    x.mkdir(parents=True)
+    (x / "part-0001.jsonl").write_text('{"_raw": "x"}\n', encoding="utf-8")
+    (x / "manifest.json").write_text(json.dumps({"windows": [{"state": "done", "file": "part-0001.jsonl"}]}),
+                                     encoding="utf-8")
+    return x
+
+
+def test_the_export_packer_leaves_an_archived_case_alone(root):
+    a, b = make_case(root, "case-a"), make_case(root, "case-b")
+    xa, xb = _export(a), _export(b)
+    with mock.patch.object(wb.investigations, "_stop_archived"):
+        wb.archive_investigation("case-a")
+    wb.pack_finished_windows(lambda m: None)
+    assert (xa / "part-0001.jsonl").is_file() and not (xa / "part-0001.jsonl.zip").exists()
+    assert (xb / "part-0001.jsonl.zip").is_file() and not (xb / "part-0001.jsonl").exists()
+
+
+def test_metadata_writes_refuse_an_archived_case(root):
+    a = make_case(root, "case-a")
+    with mock.patch.object(wb.investigations, "_stop_archived"):
+        wb.archive_investigation("case-a")
+    with pytest.raises(RuntimeError, match="archived"):
+        wb.update_investigation("case-a", name="renamed")
+    meta = jobrun.read(a / "investigation.json")
+    assert meta["name"] == "case-a" and flag(a)
+
+
+def test_no_report_refresh_thread_starts_for_an_archived_case(root):
+    make_case(root, "case-a")
+    with mock.patch.object(wb.investigations, "_stop_archived"):
+        wb.archive_investigation("case-a")
+    with mock.patch.object(wb.reports.threading, "Thread") as thread:
+        assert wb.reports.refresh_report_async("case-a") is False
+    thread.assert_not_called()
+
+
+def test_the_published_report_stays_readable_past_a_stopped_rebuild_checkpoint(root):
+    from voyager import rebuild
+    a = make_case(root, "case-a")
+    (a / "entities").mkdir()
+    (a / "entities" / "incident_report.html").write_text("<!doctype html><html><body>r</body></html>",
+                                                         encoding="utf-8")
+    (a / "entities" / "incident_events.xlsx").write_bytes(b"PK")
+    jobrun.write(a / rebuild.MARK, {"phase": "search", "job": "rebuild-20260101-000000"})
+    with mock.patch.object(wb.investigations, "_stop_archived"):
+        wb.archive_investigation("case-a")
+    c = client()
+    r = c.get("/inv/case-a/files/entities/incident_report.html")
+    assert r.status_code == 200 and b"<body>r</body>" in r.data
+    r.close()
+    assert c.get("/inv/case-a/files/entities/incident_events.xlsx").status_code == 409   # stores stay protected
+    assert wb.get_investigation("case-a")["report"] == "entities/incident_report.html"
+
+
+def test_a_confirmed_delete_removes_an_archived_case(root):
+    a = make_case(root, "case-a")
+    with mock.patch.object(wb.investigations, "_stop_archived"):
+        wb.archive_investigation("case-a")
+    wb.delete_investigation("case-a")
+    assert not a.exists()

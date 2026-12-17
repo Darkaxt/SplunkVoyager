@@ -141,6 +141,23 @@ def run_discard(d, jid, meta):
         return result["freed_bytes"]
 
 
+def pack_finished_windows(log, log_for=None):
+    """The export packer's pass (run.py, every ten minutes): the finished windows of older exporters' runs are
+    compressed, case by case. An archived case, or one whose results are busy, is left alone."""
+    from voyager import archive, exportfiles
+    if not _core.INV_ROOT.is_dir():
+        return
+    for inv in _core.INV_ROOT.iterdir():
+        if not (inv / "investigation.json").is_file() or archive.frozen(inv) is not None:
+            continue
+        try:
+            with rebuild.result_access(inv, "packing finished export windows"):
+                if (inv / "investigation.json").is_file() and archive.frozen(inv) is None:
+                    exportfiles.sweep(inv, log, log_for)
+        except rebuild.ResultsBusy:
+            continue
+
+
 def discard_convert_stage(slug, run, *, stamp=None):
     """Discard the pre-install conversion stage of one network run of the investigation, the owner's confirmed
     choice (#81). Refused while a job works on the investigation; the storage module refuses the rest."""
@@ -151,6 +168,7 @@ def discard_convert_stage(slug, run, *, stamp=None):
     if not run or run in (".", "..") or "/" in run or "\\" in run or ":" in run or not nd.is_dir():
         raise ValueError("Unknown network run.")
     with rebuild.admission(d):
+        rebuild.require_available(d)
         reason = _jobs._busy_reason(d)
         if reason:
             raise RuntimeError(f"Discarding is unavailable while {reason}.")

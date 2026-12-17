@@ -330,8 +330,8 @@ def start_application(open_browser=True):
     def compress_finished_windows():
         """Export runs started by an older exporter (still running) get their finished windows compressed here."""
         import time as _t
-        from voyager import exportfiles, rebuild
         from datetime import datetime as _dt
+        from app.services import workbench as _wbp
         from app.services.workbench.core import INV_ROOT
 
         def job_log(folder):
@@ -352,16 +352,7 @@ def start_application(open_browser=True):
             return None
         while True:
             try:
-                if INV_ROOT.is_dir():
-                    for inv in INV_ROOT.iterdir():
-                        if not (inv / "investigation.json").is_file():
-                            continue
-                        try:
-                            with rebuild.result_access(inv, "packing finished export windows"):
-                                if (inv / "investigation.json").is_file():
-                                    exportfiles.sweep(inv, logger.info, job_log)
-                        except rebuild.ResultsBusy:
-                            continue
+                _wbp.pack_finished_windows(logger.info, job_log)      # an archived case is left alone
             except Exception as e:
                 logger.error(f"Compressing finished export windows: {e}")
                 health.tracker.record_issue("packer", f"Export packer error: {type(e).__name__}", severity="warn")
@@ -421,6 +412,10 @@ def start_application(open_browser=True):
                                         severity="warn")
     from app.services import workbench as _wbc
     _wbc.COMPACT_FIRST.clear()                    # page handlers' report refreshes wait for it too
+    try:
+        _wbc.resume_archives()                    # an archive cut short by the last stop finishes its stops
+    except Exception as e:
+        logger.error(f"Resuming archived investigations failed: {e}")
     threading.Thread(target=report_refresher, daemon=True, name="report-refresher").start()
 
     def storage_compactor():

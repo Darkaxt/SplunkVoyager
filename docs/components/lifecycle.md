@@ -72,17 +72,30 @@ Jobs run detached in `voyager.jobrun`; this package creates, queues, launches, s
 
 - One action, Archive / Unarchive, on the investigation toolbar and on each row of the list. Archive asks the usual
   confirmation (`impact(slug, "archive")`); Unarchive asks nothing.
-- Archive writes `"archived": {"at", "report_version"}` into the case's `investigation.json` first (atomic, under
-  the file's lock and the case's admission), then stops every job of the case through its own Stop
-  (`_stop_archived`, in the background for the route). It never refuses because the case is busy.
+- Archive writes `"archived": {"at", "report_version", "token"}` into the case's `investigation.json` first
+  (atomic, under the file's own lock only, never the case's admission: a rebuild inventory or a discard may hold
+  that for long), then stops every job of the case through its own Stop (`_stop_archived`, in the background for
+  the route). It never refuses because the case is busy.
+- The stops target the job launches active when the flag was written (job id plus its queuing and start stamps),
+  each only while the same archive (`token`) is still read positively: a late stop never touches a case unarchived
+  or archived anew meanwhile, nor a job launched after that. At a start, `resume_archives` stops the jobs still
+  active on an archived case (an archive cut short by the last stop).
+- A Stop whose processes have not exited after its wait keeps the job's pid and status, logs the survivors and
+  says so (`stop_job` raises): "stopped" means the processes exited.
 - `archive.frozen(inv)` is the one guard. `rebuild.require_available` calls it, so every admission point refuses with
   `archive.REFUSED`: queue entry (`_new_job`), launch (`_spawn`), Resume (`start_job`), Rebuild, case writers
   (`_case_writer`), and the runner's claim at dequeue (a job queued before the archive ends `stopped` without
   running). The runner also checks it before each step, so a job that missed its Stop starts no further step and
-  its follow-up jobs are refused at admission.
+  its follow-up jobs are refused at admission. Nor does it respawn a step that asks to reload on updated code.
 - The routes refuse every changing request of an archived case before its handler runs (409, `archive.REFUSED`),
-  except Stop, Archive, Unarchive, the workspace exports and deleting the case. Reads (report, workspace, workbook,
-  file links) are served as usual.
+  except Stop, Archive, Unarchive, the workspace exports and deleting the case. Deleting goes through with its own
+  confirmation and safeguards (`require_available(archived_ok=True)`: a rebuild, a discard or a compaction still
+  refuses it). Reads (report, workspace, workbook, file links) are served as usual. Past a stopped rebuild's
+  checkpoint, which bars the stores, the last standalone report (`incident_report.html` / `.md`) stays readable
+  and linked (`archived_report`, the narrow #110 exception); the stores stay closed.
+- Metadata edits (`update_investigation`) and the backfill's start-time update check the flag under the file's
+  lock, at the write. The export packer (`pack_finished_windows`) and the page poll's report refresh (no thread is
+  started) skip the case.
 - The background work skips the case on the flag alone: the report refresh (`refresh_report`,
   `refresh_stale_reports`, the page poll's refresh), the automatic compaction pass, the digest tick and the GitHub
   poster (`post_pending(frozen=...)`: its digest stays pending until Unarchive). The report is not rewritten on a

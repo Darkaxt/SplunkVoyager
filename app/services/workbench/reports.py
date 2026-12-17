@@ -37,6 +37,12 @@ def refresh_report_async(slug, include_creds=True):
     """
     if not COMPACT_FIRST.is_set():
         return False
+    from voyager import archive
+    try:
+        if archive.frozen(_core.inv_dir(slug)) is not None:   # no thread at all for an archived case
+            return False
+    except (FileNotFoundError, ValueError):
+        return False
     with _REFRESH_LOCKS_GUARD:
         if slug in _REFRESH_INFLIGHT:
             return False
