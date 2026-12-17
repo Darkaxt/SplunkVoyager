@@ -88,5 +88,8 @@ Jobs run detached in `voyager.jobrun`; this package creates, queues, launches, s
   poster (`post_pending(frozen=...)`: its digest stays pending until Unarchive). The report is not rewritten on a
   version bump while archived.
 - Unarchive removes the flag and starts nothing; the next open or action follows the usual rules. The flag is a
-  file, so it holds across restarts and updates. An `investigation.json` that cannot be read at that instant counts
-  as archived (nothing starts on an unreadable flag).
+  file, so it holds across restarts and updates.
+- Every writer of `investigation.json` (create, edit, the backfill's start time, the archive) and every archive read
+  holds its lock (`jobrun.locked`), so a read never meets a file being replaced. A file that still cannot be read is
+  damaged: admission refuses it (`archive.UNREADABLE`) and the schedulers skip the case, but a job already running
+  stops only on a flag positively read (`archive.archived`), never on a read error.

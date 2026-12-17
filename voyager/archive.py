@@ -1,9 +1,14 @@
 """An archived case: kept open for review (report, workspace, workbook, exports) with every sync and write frozen.
 
 The flag is `"archived": {"at": ..., "report_version": ...}` in the case's investigation.json, written atomically
-under the file's lock before anything else happens, so it survives restarts and updates. `frozen()` is the one guard:
-rebuild.require_available() calls it at every admission point (queue entry, spawn, the runner's claim at dequeue,
-case writers), the runner calls it before each step, and the background schedulers skip the case on it alone."""
+under the file's lock before anything else happens, so it survives restarts and updates. Every writer of
+investigation.json holds that lock (jobrun.locked) and so does every read here: a reader never meets a file being
+replaced, and a file that still cannot be read is damaged, not busy.
+
+`frozen()` is the one guard: rebuild.require_available() calls it at every admission point (queue entry, spawn, the
+runner's claim at dequeue, case writers), and the background schedulers skip the case on it alone; an unreadable
+flag refuses there. `archived()` is the runner's check before each step: only a flag positively read stops a job that
+is already running."""
 import json
 from pathlib import Path
 
@@ -11,43 +16,67 @@ from voyager import common
 
 KEY = "archived"
 REFUSED = "This investigation is archived: Unarchive it to search, extend, refresh or change it."
+UNREADABLE = "This investigation's investigation.json cannot be read, so nothing is started on it."
 
 
 def _path(inv):
     return Path(inv) / "investigation.json"
 
 
-def state(inv):
-    """The archive record of the case, or None. An investigation.json that cannot be read counts as archived: a
-    frozen case must never start work because its flag was being replaced at that instant."""
-    try:
-        meta = json.loads(_path(inv).read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return None
-    except (OSError, ValueError):
-        return {"at": None, "unreadable": True}
+def _record(meta):
     rec = meta.get(KEY) if isinstance(meta, dict) else None
     return rec if isinstance(rec, dict) else None
 
 
+def state(inv):
+    """The archive record of the case, or None. Read under the writers' lock. Raises OSError or ValueError when the
+    file cannot be read or parsed (never taken for "not archived")."""
+    from voyager import jobrun
+    p = _path(inv)
+    if not p.is_file():                     # no case here (a job folder of the source profiler): nothing to lock
+        return None
+    with jobrun.locked(p):
+        try:
+            return _record(json.loads(p.read_text(encoding="utf-8")))
+        except FileNotFoundError:           # the case was removed meanwhile
+            return None
+
+
 def frozen(inv, owner=None):
-    """The archive record when nothing may start on the case; None otherwise. `owner`: a job the archive itself
-    started (its compaction), which alone may run."""
-    rec = state(inv)
+    """The archive record when nothing may start on the case; None otherwise. An unreadable flag counts as frozen
+    here ({"unreadable": True}): admission refuses it and the schedulers skip the case. `owner`: a job the archive
+    itself started (its compaction), which alone may run."""
+    try:
+        rec = state(inv)
+    except (OSError, ValueError):
+        return {"at": None, "unreadable": True}
+    if rec is None or (owner and owner == rec.get("job")):
+        return None
+    return rec
+
+
+def archived(inv, owner=None):
+    """The archive record only when it is positively read; None when the case is not archived or the file cannot be
+    read. For a job already running: it stops on an archive, never on a read error."""
+    try:
+        rec = state(inv)
+    except (OSError, ValueError):
+        return None
     if rec is None or (owner and owner == rec.get("job")):
         return None
     return rec
 
 
 def check(inv, owner=None):
-    if frozen(inv, owner) is not None:
-        raise RuntimeError(REFUSED)
+    rec = frozen(inv, owner)
+    if rec is not None:
+        raise RuntimeError(UNREADABLE if rec.get("unreadable") else REFUSED)
 
 
 def _update(inv, fn):
     from voyager import jobrun
     p = _path(inv)
-    with jobrun.locked(p):
+    with jobrun.locked(p):                  # the lock is not re-entrant: nothing in here reads through state()
         meta = common.read_json(p, None)
         if not isinstance(meta, dict):
             raise FileNotFoundError(Path(inv).name)

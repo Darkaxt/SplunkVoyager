@@ -221,3 +221,31 @@ def test_unarchive_restores_the_actions_and_starts_nothing(root):
     assert flag(a) is None and flag(b) is None
     jid = wb._new_job(a, "entities", "Another search", [])
     assert (a / "jobs" / jid / "job.json").is_file()
+
+
+def test_an_unreadable_flag_never_stops_a_running_job_on_a_live_case(root):
+    from pathlib import Path
+    a = make_case(root, "case-a")
+    two = add_job(a, "entities-20260101-000000", "queued",
+                  steps=[{"name": "One", "argv": ["x"]}, {"name": "Two", "argv": ["y"]}])
+    real = Path.read_text
+    fail = []
+
+    def read_text(self, *args, **kw):
+        if self.name == "investigation.json" and fail:
+            fail.pop()
+            raise PermissionError(32, "example sharing violation")
+        return real(self, *args, **kw)
+    child = mock.Mock()
+
+    def wait():
+        fail.append(1)                                     # a writer replaces investigation.json just now
+        return 0
+    child.wait.side_effect = wait
+    runner = jobrun.Job(two)
+    with closing(runner.log), mock.patch.object(jobrun.signal, "signal"), \
+            mock.patch.object(jobrun.subprocess, "Popen", return_value=child) as launch, \
+            mock.patch.object(Path, "read_text", read_text):
+        runner.run()
+    assert launch.call_count == 2                          # step Two ran
+    assert jobrun.read(two / "job.json")["status"] == "done"

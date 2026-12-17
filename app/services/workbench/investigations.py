@@ -43,7 +43,9 @@ def create_investigation(name, earliest, latest, notes="", instance=""):
     (d / "jobs").mkdir(parents=True)
     inv = {"slug": slug, "name": name.strip(), "earliest": earliest, "latest": latest or "now",
            "notes": notes, "instance": inst["name"], "created": _now(), "version": common.FORMAT_VERSION}
-    _write(d / "investigation.json", inv)
+    from voyager import jobrun
+    with jobrun.locked(d / "investigation.json"):       # every writer and archive reader holds this lock
+        _write(d / "investigation.json", inv)
     return inv
 
 

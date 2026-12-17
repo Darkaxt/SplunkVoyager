@@ -44,8 +44,10 @@ def _archived_case_refuses_changes():
         d = wb.core.inv_dir(m[1])
     except (FileNotFoundError, ValueError):
         return None
-    if archive.frozen(d) is not None:
-        return _err(archive.REFUSED, 409)
+    try:
+        archive.check(d)
+    except RuntimeError as e:
+        return _err(e, 409)
     return None
 
 
