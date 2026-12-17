@@ -59,6 +59,7 @@ def build(res, seeds):
 
     for f in res["findings"]:
         payloads, events, ents, hosts, sigs = {}, [], {}, set(), {}
+        from_text = set()                       # the entities cut from event text: key matching reads that text itself
         mine, mine_ids, saw_cred = [], set(), False  # a set beside the list: thousands of values in one step (review)
         for c in f.get("creds") or []:           # a network run's credentials, with their values (L4)
             saw_cred = True
@@ -114,6 +115,7 @@ def build(res, seeds):
             for typ, val in pivot_graph.extract(text, h["host"] or None):
                 if val.lower() not in seeds:
                     ents.setdefault((typ, val), []).append(h["t"])
+                    from_text.add((typ, val))
         for t, h, raw in f.get("raw_events") or []:     # a logon step's own logons (spec R4)
             events.append((t, h, _event_text(raw)))
             if h:
@@ -136,7 +138,8 @@ def build(res, seeds):
             # process records show a command that ran, not one injected through a request (field digest v13)
             f = dict(f, title="Shell command")
         pats = f.get("patterns")                   # a network step's patterns, read from its attack store (K3)
-        s = {"f": f, "phase": phase_of(f), "hits": set(f.get("hits") or []), "hosts": sorted(hosts), "ents": ents, "sigs": sigs,
+        s = {"f": f, "phase": phase_of(f), "hits": set(f.get("hits") or []), "hosts": sorted(hosts), "ents": ents,
+             "text_ents": from_text, "sigs": sigs,
              "payloads": f.get("payloads", 0) if pats is not None else len(payloads),
              "patterns": pats if pats is not None else patterns(payloads),
              "events": sorted(events, key=lambda e: (e[0] is None, e[0] or 0)), "creds": mine}

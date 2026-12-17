@@ -382,11 +382,17 @@ class KeyEntities:
         from voyager.analyzers.anomalies import encoded
         out = set()
         for view in encoded.views(str(raw or "")):
-            # an encoded run (a %XX escape, a Base64 blob) is read whole in its decoded view: a token touching one
-            # here is cut at its edge, never a match (#119)
-            # the runs are disjoint and in order (a blob holds no "%"): one pointer over them
-            runs = sorted([m.span() for m in encoded._PCT.finditer(view)]
-                          + [m.span(1) for m, *_ in encoded._blobs(view)])
+            # an encoded run of any kind the shared decoder reads (a %XX escape, an HTML entity, a Base64 blob) is
+            # read whole in its decoded view, which is a view of its own and is read the same way (a run a first
+            # decode makes counts there): a token touching one here is cut at its edge, never a match (#119)
+            runs = []
+            for a, b in sorted([m.span() for m in encoded._PCT.finditer(view)]
+                               + [m.span() for m in encoded._HTML.finditer(view)]
+                               + [m.span(1) for m, *_ in encoded._blobs(view)]):
+                if runs and a <= runs[-1][1]:              # merged: disjoint and in order, one pointer over them
+                    runs[-1][1] = max(runs[-1][1], b)
+                else:
+                    runs.append([a, b])
             i = 0
             for m in _TOKEN.finditer(view):
                 s, e = m.span()
@@ -401,8 +407,9 @@ class KeyEntities:
 
 
 def _keyed(e, km, hits):
-    """The key entities that take part in an episode (KeyEntities): a detection's accounts, addresses, entities and
-    hosts, then the text of its events; a change's own value (a change is drift of the key entities: it is theirs
+    """The key entities that take part in an episode (KeyEntities): a detection's accounts, addresses, typed entities
+    and hosts, then the text of its events (KeyEntities.text, its one reader: never the entities another extractor
+    cut from that text, "text_ents"); a change's own value (a change is drift of the key entities: it is theirs
     whatever it names)."""
     if e["kind"] == "change":
         return set().union(*(km.token(v) for v in _split_vals(e["obj"]["f"].get("value")))) if km else set()
@@ -413,16 +420,18 @@ def _keyed(e, km, hits):
             out |= km.account(a)
         for a in f.get("addresses") or ():
             out |= km.address(a)
+        cut = s.get("text_ents") or ()
         for t, v in s.get("ents") or ():
-            out |= km.value(t, v)
+            if (t, v) not in cut:
+                out |= km.value(t, v)
         for h in s.get("hosts") or ():
             out |= km.name(h)
     for s in steps_of(e):
-        for i in s.get("hits") or ():
+        raws = [hits[i].get("raw") for i in s.get("hits") or () if 0 <= i < len(hits)]
+        for raw in raws + [r[2] for r in s["f"].get("raw_events") or () if len(r) > 2]:
             if len(out) >= every:
                 return out
-            if 0 <= i < len(hits):
-                out |= km.text(hits[i].get("raw"), every)
+            out |= km.text(raw, every)
     return out
 
 

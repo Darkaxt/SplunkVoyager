@@ -476,7 +476,12 @@ class KeyMatchTest(unittest.TestCase):
                               (["alice@example.net"], "user=alice%40example.com", {}),
                               (["alice"], "user=alice%32", {}),
                               (["192.0.2.1"], "src=192.0.2.1%30 GET /", {}),
-                              (["alice"], "x=1%2Balice%32", {})):
+                              (["alice"], "x=1%2Balice%32", {}),
+                              # every run the shared decoder reads (HTML entities too), and one a first decode makes
+                              (["alice@example.net"], "user=alice&#64;example.com", {}),
+                              (["alice@example.net"], "user=alice&commat;example.com", {}),
+                              (["alice"], "user=alice&#50;", {}),
+                              (["alice@example.net"], "user=alice%2540example.com", {})):
             with self.subTest(keys=keys, raw=raw, kw=kw):
                 self.assertEqual(keyed_case(keys, raw, **kw), (False, []))
 
@@ -485,6 +490,8 @@ class KeyMatchTest(unittest.TestCase):
         b64 = "base64:" + base64.b64encode(b"GET /login?user=alice&x=1 HTTP/1.1").decode("ascii")
         for keys, raw, kw in ((["alice"], "GET /x?user=%61lice HTTP/1.1", {}),
                               (["alice"], b64, {}),
+                              (["alice@example.net"], "user=alice&#64;example.net", {}),
+                              (["alice@example.net"], "user=alice%2540example.net", {}),
                               (["192.0.2.1"], "src=192.0.2.1:443 GET /", {}),
                               (["alice"], None, {"accounts": ["alice@example.net"]}),
                               (["alice@example.net"], None, {"accounts": ["Alice"]}),
