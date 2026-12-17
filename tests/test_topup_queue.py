@@ -98,11 +98,14 @@ def test_the_badge_says_updating_and_counts_windows_cut_short(root):
     with con:
         con.execute("CREATE TABLE an_short(analyzer TEXT, run TEXT, n INTEGER, held INTEGER, got INTEGER)")
         con.execute("INSERT INTO an_short VALUES ('typed_t', 'groups/g1/raw/a', 1, 5, 3)")
+        con.execute("CREATE TABLE an_gap(analyzer TEXT, run TEXT, n INTEGER, kind TEXT, held INTEGER, got INTEGER)")
+        con.executemany("INSERT INTO an_gap VALUES ('typed_t', 'groups/g1/raw/a', ?, 'short', 5, 3)", [(1,), (2,)])
     con.close()
     st = reports._rebuild_status(d)
-    assert (st["topup"], st["job"], st["module"], st["short"]) == (True, jid, "the example module", 1)
+    assert (st["topup"], st["job"], st["module"], st["short"]) == (True, jid, "the example module", 2)
     js = (Path(__file__).parent.parent / "app" / "static" / "js" / "workbench.js").read_text(encoding="utf-8")
     assert "Updating for ${rbd.module}" in js
+    assert "aged out" not in js and "retention" not in js     # #149: the cause is not known
 
 
 def test_an_archived_case_gets_no_top_up(root):
@@ -128,18 +131,35 @@ def test_a_top_up_leaving_windows_it_cannot_read_settles_partial(root):
     d = case(root, "case-a")
     jid = reports.queue_topup(d)
     _finish(d, jid)
-    with mock.patch.object(topup, "unread", return_value=3) as unread:
+    with mock.patch.object(topup, "left", return_value={"windows": 3, "pulls": 0}) as left:
         st = reports._rebuild_status(d)
-    unread.assert_called_once_with(d / "entities", ["typed_t"])
-    assert (st["state"], st["count"], st["module"], st["topup"]) == ("partial", 3, "the example module", False)
-    assert report_scope.rebuilds(d)[str(V)] == {"version": V, "job": jid, "state": "partial", "count": 3}
-    with mock.patch.object(topup, "unread", return_value=3), mock.patch.object(wb.jobs, "start_job") as start:
-        assert reports.queue_topup(d) is None              # the owner's Rebuild is the only remedy
+    left.assert_called_once_with(d / "entities", ["typed_t"])
+    assert (st["state"], st["count"], st["left"], st["module"], st["topup"]) == \
+        ("partial", 3, {"windows": 3}, "the example module", False)
+    assert report_scope.rebuilds(d)[str(V)] == {"version": V, "job": jid, "state": "partial", "count": 3,
+                                                "left": {"windows": 3}}
+    with mock.patch.object(topup, "left", return_value={"windows": 3}), \
+            mock.patch.object(wb.jobs, "start_job") as start:
+        assert reports.queue_topup(d) is None              # never queued again by itself (#149: no loop)
         assert reports._rebuild_status(d)["count"] == 3
     assert not start.called and wb.jobs._spawn.call_count == 1
     assert [p.name for p in (d / "jobs").iterdir()] == [jid]
     js = (Path(__file__).parent.parent / "app" / "static" / "js" / "workbench.js").read_text(encoding="utf-8")
-    assert "`${rbd.count} windows need a full rebuild `" in js
+    assert "finished with gaps" in js and "need a full rebuild" not in js     # it describes, never prescribes
+
+
+def test_gaps_alone_settle_partial_with_their_kinds(root):
+    """#149: a top-up that read every window but could not confirm all it held (fewer records, observations not
+    found again, a failure, an earlier version's pulls) is never "done"."""
+    from voyager import topup
+    for left in ({"short": 1}, {"multiplicity": 2}, {"failed": 1}, {"pulls": 1}):
+        d = case(root, "case-" + next(iter(left)))
+        jid = reports.queue_topup(d)
+        _finish(d, jid)
+        with mock.patch.object(topup, "left", return_value=dict({"windows": 0}, **left)):
+            st = reports._rebuild_status(d)
+        assert (st["state"], st["count"], st["left"]) == ("partial", 0, left)
+        wb.jobs._spawn.reset_mock()
 
 
 def test_a_top_up_that_read_every_window_settles_done(root):
@@ -147,7 +167,7 @@ def test_a_top_up_that_read_every_window_settles_done(root):
     d = case(root, "case-a")
     jid = reports.queue_topup(d)
     _finish(d, jid)
-    with mock.patch.object(topup, "unread", return_value=0):
+    with mock.patch.object(topup, "left", return_value={"windows": 0, "pulls": 0, "short": 0}):
         assert reports._rebuild_status(d) is None
     assert report_scope.rebuilds(d)[str(V)] == {"version": V, "job": jid, "state": "done"}
 
@@ -157,7 +177,7 @@ def test_the_owner_rebuild_settles_a_partial_record(root):
     d = case(root, "case-a")
     jid = reports.queue_topup(d)
     _finish(d, jid)
-    with mock.patch.object(topup, "unread", return_value=2):
+    with mock.patch.object(topup, "left", return_value={"windows": 2}):
         reports._rebuild_status(d)
     reports.note_rebuild(d, "rebuild-20260102-000000")
     assert report_scope.rebuilds(d)[str(V)]["state"] == "queued"

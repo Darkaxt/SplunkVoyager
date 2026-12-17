@@ -120,12 +120,14 @@ def _settle(d):
             continue
         job = _read(Path(d) / "jobs" / r["job"] / "job.json", {}) or {}
         names = (job.get("meta") or {}).get("analyzers") if (job.get("meta") or {}).get("topup") else None
-        left = _topup.unread(Path(d) / "entities", names) if names else 0
-        if left:
-            r.update(state="partial", count=left)
+        got = _topup.left(Path(d) / "entities", names) if names else {}
+        left = {k: int(n) for k, n in got.items() if n}
+        if left:                    # anything it could not read or confirm, never "done" (#149); never retried
+            r.update(state="partial", count=int(got.get("windows") or 0), left=left)
         else:
             r["state"] = "done"
             r.pop("count", None)
+            r.pop("left", None)
         settled = True
     if settled:
         report_scope.save_rebuilds(d, rec)
@@ -160,13 +162,15 @@ def _rebuild_status(d):
            "short": _short_windows(d, analyzer) if analyzer else 0}
     if partial:
         out["count"] = int(r.get("count") or 0)
+        out["left"] = r.get("left") if isinstance(r.get("left"), dict) else {"windows": out["count"]}
     if r.get("refused"):
         out["refused"] = r["refused"]
     return out
 
 
 def _short_windows(d, analyzer):
-    """The windows a top-up read again with fewer records than they held (aged out of the index): 0 when none."""
+    """The windows a top-up read again with fewer records than they held (an_gap "short", an_short of an older
+    store; the cause is not known): 0 when none."""
     import sqlite3
     db = Path(d) / "entities" / "mapper.db"
     if not db.is_file():
@@ -174,7 +178,14 @@ def _short_windows(d, analyzer):
     try:
         con = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True, timeout=1.0)
         try:
-            return int(con.execute("SELECT count(*) FROM an_short WHERE analyzer = ?", (analyzer,)).fetchone()[0])
+            out = set()
+            for q in ("SELECT run, n FROM an_gap WHERE analyzer = ? AND kind = 'short'",
+                      "SELECT run, n FROM an_short WHERE analyzer = ?"):
+                try:
+                    out |= {(r, n) for r, n in con.execute(q, (analyzer,))}
+                except sqlite3.OperationalError:
+                    pass                                # a store without the table
+            return len(out)
         finally:
             con.close()
     except sqlite3.Error:

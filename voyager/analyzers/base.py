@@ -52,8 +52,8 @@ OBS_TABLES = ("""CREATE TABLE IF NOT EXISTS an_obs(
               """CREATE TABLE IF NOT EXISTS an_wcov(
     analyzer TEXT NOT NULL, run TEXT NOT NULL, n INTEGER NOT NULL, family TEXT NOT NULL, event_type TEXT NOT NULL,
     view TEXT NOT NULL, cnt INTEGER NOT NULL, PRIMARY KEY (analyzer, run, n, family, event_type, view)) WITHOUT ROWID""",
-              # a window read again with fewer records than it held (events aged out of the index): what it held is
-              # kept, and its coverage says the reading was cut short (INCOMPLETE, retention)
+              # a window read again with fewer records than it held, as stores before an_gap recorded it (read as
+              # a "short" gap; no longer written)
               """CREATE TABLE IF NOT EXISTS an_short(
     analyzer TEXT NOT NULL, run TEXT NOT NULL, n INTEGER NOT NULL, held INTEGER NOT NULL, got INTEGER NOT NULL,
     PRIMARY KEY (analyzer, run, n)) WITHOUT ROWID""",
@@ -456,7 +456,7 @@ class Analyzer:
         if not self.consumes:
             return None
         db = Path(entities_dir) / "mapper.db"
-        rows, windows, measured, stale, pulled, short = [], set(), set(), set(), set(), 0
+        rows, windows, measured, stale, pulled, gap_rows = [], set(), set(), set(), set(), []
         cur_ver = int(getattr(self, "selection_version", 1))
         if db.is_file():
             con = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True)
@@ -490,11 +490,13 @@ class Analyzer:
                 except sqlite3.OperationalError as e:
                     if not _no_tables(e):
                         raise
-                try:
-                    short = con.execute("SELECT count(*) FROM an_short WHERE analyzer = ?", (self.name,)).fetchone()[0]
-                except sqlite3.OperationalError as e:
-                    if not _no_tables(e):
-                        raise
+                for q in ("SELECT run, n, kind, held, got FROM an_gap WHERE analyzer = ?",
+                          "SELECT run, n, 'short', held, got FROM an_short WHERE analyzer = ?"):
+                    try:
+                        gap_rows += con.execute(q, (self.name,)).fetchall()
+                    except sqlite3.OperationalError as e:
+                        if not _no_tables(e):
+                            raise
             finally:
                 con.close()
         seen = sum(n for _, v, n in rows if v == "seen")
@@ -503,24 +505,40 @@ class Analyzer:
         legacy_runs = pulled - {r for r, _ in windows}             # pulls with no window rows (older stores)
         stale_active = {w for w in stale & windows if w[0] not in failed_runs}
         missing = {w for w in windows - measured - stale_active if w[0] not in failed_runs}
-        missing_runs = {r for r, _ in missing} | (legacy_runs - failed_runs - {r for r, _ in measured})
         stale_runs = {r for r, _ in stale_active}
-        skipped = len(missing) + len(stale_active) + len(legacy_runs - failed_runs - {r for r, _ in measured})
+        legacy_left = legacy_runs - failed_runs - {r for r, _ in measured}
+        skipped = len(missing) + len(stale_active) + len(legacy_left)
+        # what a top-up read again without confirming what was held (#148, #149): by window, a failure by pull
+        by_kind = {"short": {(r, n) for r, n, k, _, _ in gap_rows if k == "short"},
+                   "multiplicity": {(r, n) for r, n, k, _, _ in gap_rows if k == "multiplicity"},
+                   "failed": {r for r, _, k, _, _ in gap_rows if k == "failed"}}
+        gaps = {k: len(v) for k, v in by_kind.items() if v}
         parts = [f"failed in {len(failed_runs):,} pull(s)"] if failed_runs else []
         parts += [f"{n:,} event(s) could not be read ({self.lacking if k == 'lacking' else UNREAD[k]})"
                   for k, n in unread.items() if n]
         if stale_active:
             parts.append(f"not measured under current selection (v{cur_ver}) in {len(stale_active):,} window(s) "
                          f"of {len(stale_runs):,} pull(s)")
-        if short:
-            parts.append(f"INCOMPLETE (retention) in {short:,} window(s): read again after some of their events had "
-                         "aged out of the index; what was held is kept")
-        unmeasured = len(missing) + len(legacy_runs - failed_runs - {r for r, _ in measured})
-        if unmeasured:
-            parts.append(f"not measured in {unmeasured:,} window(s) of {len(missing_runs):,} pull(s) read while "
-                         f"{self.name} was not installed")
-        return cv.make(self.name, eligible=seen, scanned=seen - sum(unread.values()), skipped=skipped,
-                       failed=len(failed_runs), found=found, reason="; ".join(parts))
+        if gaps.get("short"):
+            parts.append(f"{gaps['short']:,} window(s) returned fewer records when read again than they held; what "
+                         "was held is kept")
+        if gaps.get("multiplicity"):
+            lost = sum(h - g for _, _, k, h, g in gap_rows if k == "multiplicity" and h is not None and g is not None)
+            parts.append(f"{gaps['multiplicity']:,} window(s) read again did not return {lost:,} observation(s) they "
+                         "held (other records, not always fewer); what was held is kept")
+        if gaps.get("failed"):
+            parts.append(f"failed while reading {gaps['failed']:,} pull(s) again; what they held is kept")
+        if missing:
+            parts.append(f"not measured in {len(missing):,} window(s) of {len({r for r, _ in missing}):,} pull(s) "
+                         f"read while {self.name} was not installed")
+        if legacy_left:
+            parts.append(f"not measured in {len(legacy_left):,} pull(s) from an earlier version (no window records)")
+        cov = cv.make(self.name, eligible=seen, scanned=seen - sum(unread.values()), skipped=skipped,
+                      failed=len(failed_runs), found=found, reason="; ".join(parts),
+                      status="incomplete" if gaps and not failed_runs else None)    # never a verified zero (#149)
+        if gaps:
+            cov["gaps"] = gaps
+        return cov
 
     def analyze(self, events, out_dir, options):
         """Write this analyzer's outputs into out_dir; return a short summary for the command line."""

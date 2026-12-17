@@ -165,7 +165,9 @@ class TopUpSinkTest(_Store):
         with self.install(self.typed), mock.patch.object(Typed, "selection_version", 2):
             self.topup(W1, [b], ["typed_t"])
             cov = self.typed.coverage(self.ed)
-        self.assertIn("INCOMPLETE (retention) in 1 window", cov["reason"])
+        self.assertEqual((cov["status"], cov["gaps"]), ("incomplete", {"short": 1, "multiplicity": 1}))
+        self.assertIn("1 window(s) returned fewer records when read again than they held", cov["reason"])
+        self.assertNotIn("retention", cov["reason"])            # the cause is not known
         self.assertEqual(self.q("SELECT records FROM pull_window"), [(2,)])     # what was held
         self.assertEqual(self.kept(), ["alice", "bob"])
 
@@ -270,6 +272,53 @@ class TopUpAdditive(TopUpSinkTest):
             self.topup(W1, [b], ["typed_t"], records=2)
         self.assertEqual(self.seen(), 2)
         self.assertEqual(self.kept(), ["alice", "bob"])
+
+
+class TopUpGapCoverage(TopUpSinkTest):
+    """#149: a gap a top-up left is incomplete coverage with its kind, never a verified zero, whatever was found."""
+    gaps, x = TopUpAdditive.gaps, TopUpAdditive.x
+
+    def cov(self):
+        with self.install(self.typed), mock.patch.object(Typed, "selection_version", 2):
+            return self.typed.coverage(self.ed)
+
+    def test_a_short_reading_at_first_measurement_is_a_gap(self):
+        with self.install():
+            self.window(W1, [logon("alice", T0), logon("bob", T0 + 60)])       # held without the module
+        with self.install(self.typed), mock.patch.object(Typed, "selection_version", 2):
+            self.topup(W1, [logon("bob", T0 + 60)], ["typed_t"])
+        self.assertEqual(self.gaps(), [("typed_t", 1, "short", 2, 1)])
+        cov = self.cov()
+        self.assertEqual((cov["status"], cov["gaps"], cov["skipped"]), ("incomplete", {"short": 1}, 0))
+
+    def test_observations_not_found_again_are_incomplete_even_with_nothing_found(self):
+        a, b, c = logon("alice", T0), logon("bob", T0 + 60), logon("carol", T0 + 120)
+        with self.install(self.typed):
+            self.window(W1, [a, b])
+        with self.install(self.typed), mock.patch.object(Typed, "selection_version", 2):
+            self.topup(W1, [b, c], ["typed_t"])
+            cov = self.typed.coverage(self.ed, found=0)
+        self.assertEqual((cov["status"], cov["gaps"]), ("incomplete", {"multiplicity": 1}))
+        self.assertIn("1 window(s) read again did not return 1 observation(s) they held", cov["reason"])
+
+    def test_a_module_failing_in_a_top_up_is_counted_by_pull(self):
+        with self.install(self.typed):
+            self.window(W1, [logon("alice", T0)])
+            self.window(W2, [logon("carol", T0 + 4000)])
+        with self.install(Typed(fail_at=1)), mock.patch.object(Typed, "selection_version", 2):
+            self.topup(W1, [logon("alice", T0)], ["typed_t"])
+        cov = self.cov()
+        self.assertEqual((cov["status"], cov["gaps"]), ("incomplete", {"failed": 1}))
+        self.assertIn("failed while reading 1 pull(s) again", cov["reason"])
+
+    def test_a_store_from_before_the_gaps_still_says_short(self):
+        with self.install(self.typed):
+            self.window(W1, [logon("alice", T0)])
+        self.x("INSERT INTO an_short VALUES ('typed_t', 'seeds/01_k/raw/a', 1, 5, 3)")
+        self.x("DROP TABLE an_gap")
+        with self.install(self.typed):
+            cov = self.typed.coverage(self.ed)
+        self.assertEqual((cov["status"], cov["gaps"]), ("incomplete", {"short": 1}))
 
 
 class _Group(_Store):
@@ -513,6 +562,28 @@ class TopUpUnreadTest(_Group):
             self.assertEqual(topup.unread(self.ed, ["typed_t"]), 2)
         with self.install(self.typed), mock.patch.object(Typed, "selection_version", 2):
             self.assertEqual(topup.unread(self.ed, ["typed_t"]), 3)
+
+    def test_what_is_left_is_counted_by_kind_and_legacy_pulls_as_pulls(self):
+        """#149: windows not measured, an earlier version's pulls (no window records: counted as pulls), and the
+        gaps a top-up left (short and multiplicity by window, a failure by pull)."""
+        from voyager import topup
+        with self.install(self.typed):
+            self.window(W1, [logon("alice", T0)])
+            self.window(W2, [logon("carol", T0 + 4000)])
+        con = sqlite3.connect(self.ed / "mapper.db")
+        with con:
+            con.execute("INSERT INTO run_parsers VALUES ('groups/g1/raw/old', '{}', 0)")
+            con.executemany("INSERT INTO an_gap VALUES ('typed_t', ?, ?, ?, NULL, NULL)",
+                            [(self.run, 1, "short"), (self.run, 2, "multiplicity"), (self.run, 0, "failed")])
+            con.execute("INSERT INTO an_short VALUES ('typed_t', ?, 1, 4, 2)", (self.run,))
+        con.close()
+        with self.install(self.typed):
+            self.assertEqual(topup.left(self.ed, ["typed_t"]),
+                             {"windows": 0, "pulls": 1, "short": 1, "multiplicity": 1, "failed": 1})
+            self.assertEqual(topup.unread(self.ed, ["typed_t"]), 1)
+            cov = self.typed.coverage(self.ed)
+        self.assertIn("1 pull(s) from an earlier version", cov["reason"])
+        self.assertEqual(cov["gaps"], {"short": 1, "multiplicity": 1, "failed": 1})
 
     def test_nothing_to_count_once_every_window_is_measured(self):
         from voyager import topup

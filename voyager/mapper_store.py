@@ -425,6 +425,9 @@ class _Sink(WindowSink):
             (a.name, run))}
         new = {k: c - snap.get(k, 0) for k, c in cur.items() if c - snap.get(k, 0)}
         final = new
+        held = con.execute("SELECT records FROM pull_window WHERE run = ? AND n = ?", (run, n)).fetchone()
+        short = held is not None and held[0] is not None and getattr(self, "records", held[0]) < held[0]
+        gaps = [("short", int(held[0]), int(self.records))] if short else []     # at its first measurement too (#149)
         if con.execute("SELECT 1 FROM an_win WHERE analyzer = ? AND run = ? AND n = ?", (a.name, run, n)).fetchone():
             rows = con.execute("SELECT family, event_type, view, cnt FROM an_wcov WHERE analyzer = ? AND run = ? "
                                "AND n = ?", (a.name, run, n)).fetchall()
@@ -436,22 +439,9 @@ class _Sink(WindowSink):
                                                "AND run = ?", (a.name, run)):
                     done[(f, et, v)] += c
                 old = {k: c - done[k] for k, c in snap.items() if c - done[k] > 0}
-            held = con.execute("SELECT records FROM pull_window WHERE run = ? AND n = ?", (run, n)).fetchone()
-            short = held is not None and held[0] is not None and getattr(self, "records", held[0]) < held[0]
             had, found = self._merge(con, run, w, a)
-            gaps = []
-            if short:
-                gaps.append(("short", int(held[0]), int(self.records)))
             if found < had:
                 gaps.append(("multiplicity", had, found))
-            con.execute("DELETE FROM an_gap WHERE analyzer = ? AND run = ? AND n = ? AND kind IN ('short', "
-                        "'multiplicity')", (a.name, run, n))
-            con.executemany("INSERT INTO an_gap VALUES (?,?,?,?,?,?)", [(a.name, run, n, *g) for g in gaps])
-            if short:           # read by coverage until the gaps are (A2); kept for stores read by older code
-                con.execute("INSERT OR REPLACE INTO an_short VALUES (?,?,?,?,?)",
-                            (a.name, run, n, int(held[0]), int(self.records)))
-            else:
-                con.execute("DELETE FROM an_short WHERE analyzer = ? AND run = ? AND n = ?", (a.name, run, n))
             unread = any(k[2] in _analyzers.base.UNREAD for k in new)
             shared = con.execute("SELECT 1 FROM pull_window WHERE run = ? AND n != ? AND earliest < ? AND latest > ?",
                                  (run, n, w["latest"], w["earliest"])).fetchone() is not None
@@ -463,7 +453,11 @@ class _Sink(WindowSink):
                              for k in set(old) | set(new) if final.get(k, 0) - old.get(k, 0) - new.get(k, 0)])
             con.execute("DELETE FROM an_cov WHERE analyzer = ? AND run = ? AND n <= 0 AND view != 'failed'",
                         (a.name, run))
-        con.execute("DELETE FROM an_wcov WHERE analyzer = ? AND run = ? AND n = ?", (a.name, run, n))
+        con.execute("DELETE FROM an_gap WHERE analyzer = ? AND run = ? AND n = ? AND kind IN ('short', "
+                    "'multiplicity')", (a.name, run, n))
+        con.executemany("INSERT INTO an_gap VALUES (?,?,?,?,?,?)", [(a.name, run, n, *g) for g in gaps])
+        con.execute("DELETE FROM an_short WHERE analyzer = ? AND run = ? AND n = ?", (a.name, run, n))   # a store's
+        con.execute("DELETE FROM an_wcov WHERE analyzer = ? AND run = ? AND n = ?", (a.name, run, n))     # older one
         con.executemany("INSERT INTO an_wcov VALUES (?,?,?,?,?,?,?)",
                         [(a.name, run, n, "", "", "", 0)] + [(a.name, run, n, *k, c) for k, c in final.items() if c])
 

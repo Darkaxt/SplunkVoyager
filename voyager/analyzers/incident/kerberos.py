@@ -699,20 +699,24 @@ def _launch_coverage(ed, read_failed=False):
         legacy = "ver" not in {r[1] for r in cols}
         measured = "0" if legacy else ("EXISTS (SELECT 1 FROM an_win a WHERE a.analyzer = 'actions' AND a.run = w.run "
                                        f"AND a.n = w.n AND a.ver = {int(ANALYZER.selection_version)})")
-        windows = _rows(con, f"SELECT w.earliest, w.latest, w.run, {measured} FROM pull_window w WHERE w.earliest IS "
-                             "NOT NULL AND w.latest IS NOT NULL")
+        windows = _rows(con, f"SELECT w.earliest, w.latest, w.run, {measured}, w.n FROM pull_window w WHERE "
+                             "w.earliest IS NOT NULL AND w.latest IS NOT NULL")
         incomplete = [] if legacy else _rows(con, "SELECT DISTINCT run FROM an_cov WHERE analyzer = 'actions' AND view "
                                                   "IN ('failed', 'error', 'oversized') AND n > 0")
+        # what a top-up read again without confirming what was held, or a pull it failed in (n = 0) (#149)
+        gaps = [] if legacy or ("an_gap",) not in tables else _rows(
+            con, "SELECT run, n FROM an_gap WHERE analyzer = 'actions'")
     except sqlite3.Error:
         windows = None
     finally:
         con.close()
     if windows is None:
         return _Coverage(broken=True, store=True)
-    every = read_failed or incomplete is None
+    every = read_failed or incomplete is None or gaps is None
     bad = {r for (r,) in incomplete or ()}
-    return _Coverage([(float(a), float(b), every or r in bad, not every and r not in bad and not m)
-                      for a, b, r, m in windows], store=True)
+    gap = {(r, int(n)) for r, n in gaps or ()}
+    return _Coverage([(float(a), float(b), every or r in bad or (r, int(n)) in gap or (r, 0) in gap,
+                       not every and r not in bad and not m) for a, b, r, m, n in windows], store=True)
 
 
 def _same_source(src):

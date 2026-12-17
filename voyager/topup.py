@@ -62,26 +62,48 @@ def plan(ed, names):
     return {r: sorted(ns) for r, ns in sorted(out.items())}
 
 
-def unread(ed, names):
-    """The windows the named modules still have not measured under their current selection, wherever they are
-    (group or single-value searches, an earlier version's pulls, a changed search): what is left after a top-up,
-    which only a rebuild reads. 0 when none."""
+KINDS = ("windows", "pulls", "short", "multiplicity", "failed")
+
+
+def left(ed, names):
+    """What the named modules still lack after a top-up, by kind (#149), each counted in its own unit:
+    - "windows": windows not measured under their current selection, wherever they are (group or single-value
+      searches, a changed search);
+    - "pulls": an earlier version's pulls, with no window records, none of whose windows they measured;
+    - "short", "multiplicity": windows read again that returned fewer records than they held, or did not return
+      every observation they held (an_gap; an_short of an older store);
+    - "failed": pulls a module failed in while reading them again.
+    All zero when nothing is left."""
     from voyager import analyzers
+    out = dict.fromkeys(KINDS, 0)
     db = Path(ed) / "mapper.db"
     if not db.is_file():
-        return 0
+        return out
     installed = analyzers.installed()
-    left = set()
+    windows, pulls, gaps = set(), set(), {"short": set(), "multiplicity": set(), "failed": set()}
     con = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True)
     try:
-        windows = [(r, int(n)) for r, n in _rows(con, "SELECT run, n FROM window_parsers")]
+        every = [(r, int(n)) for r, n in _rows(con, "SELECT run, n FROM window_parsers")]
+        legacy = {r for (r,) in _rows(con, "SELECT run FROM run_parsers")} - {r for r, _ in every}
         for name in names:
             a = installed.get(name)
             if a is None or getattr(a, "broken", False) or not getattr(a, "consumes", None):
                 continue
             cur = int(getattr(a, "selection_version", 1))
             ver = _versions(con, name)
-            left |= {w for w in windows if ver.get(w) != cur}
+            windows |= {w for w in every if ver.get(w) != cur}
+            pulls |= {r for r in legacy if not any(v == cur for (vr, _), v in ver.items() if vr == r)}
+            for r, n, k in _rows(con, "SELECT run, n, kind FROM an_gap WHERE analyzer = ?", (name,)) \
+                    + _rows(con, "SELECT run, n, 'short' FROM an_short WHERE analyzer = ?", (name,)):
+                if k in gaps:
+                    gaps[k].add(r if k == "failed" else (r, int(n)))
     finally:
         con.close()
-    return len(left)
+    out.update(windows=len(windows), pulls=len(pulls), **{k: len(v) for k, v in gaps.items()})
+    return out
+
+
+def unread(ed, names):
+    """The windows and earlier version's pulls the named modules still have not measured (left()): 0 when none."""
+    got = left(ed, names)
+    return got["windows"] + got["pulls"]
