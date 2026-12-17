@@ -12,6 +12,7 @@ Credentials found table.
 The two JSON arguments are the argv of the seeds search (without values: it reads them from the investigation's
 files with --credentials) and the report; neither holds a value."""
 import argparse
+import contextvars
 import hashlib
 import html
 import json
@@ -23,6 +24,7 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 _CACHE_LOCK = threading.Lock()
@@ -100,9 +102,24 @@ def undismiss(ed, values):
         p.write_text(json.dumps(sorted(nxt)), encoding="utf-8")
 
 
+_FOUND_IN = contextvars.ContextVar("found_in", default=None)
+
+
+@contextmanager
+def found_in(folder):
+    """While a report is written to `folder` (a rebuild's stage, #109): once it has written its rows there, they
+    are the ones read, so its labels never come from the set it replaces."""
+    token = _FOUND_IN.set(Path(folder))
+    try:
+        yield
+    finally:
+        _FOUND_IN.reset(token)
+
+
 def found(ed):
     """The report's rows (ref, value, verdict, shape), [] before the first report (cached by file signature)."""
-    p = Path(ed) / FOUND
+    alt = _FOUND_IN.get()
+    p = alt / FOUND if alt is not None and (alt / FOUND).is_file() else Path(ed) / FOUND
     sig = _file_sig(p)
     if sig is None:
         return []

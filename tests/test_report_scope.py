@@ -305,6 +305,28 @@ class RebuildBadge(unittest.TestCase):
         (d / "entities" / "incident_report.html").write_text(_report(91), encoding="utf-8")
         self.assertEqual(self.status("case-windows"), want)
 
+    def test_a_missing_or_partial_report_does_not_hide_the_need(self):
+        """#111: an old case whose report is gone or cut short is still flagged before its report is written."""
+        gone = make_case(self.root, "case-gone", ["windows"])
+        (gone / "entities" / "incident_report.html").unlink()
+        cut = make_case(self.root, "case-cut", ["windows"])
+        (cut / "entities" / "incident_report.html").write_text(_report(88)[:120], encoding="utf-8")
+        self.assertEqual(self.background(), ["case-cut", "case-gone"])
+        want = {"version": 91, "module": "Kerberos commands", "job": None, "state": None, "error": None}
+        for slug in ("case-gone", "case-cut"):
+            (self.root / slug / "entities" / "incident_report.html").write_text(_report(91), encoding="utf-8")
+            self.assertEqual(self.status(slug), want, slug)
+
+    def test_a_case_mapped_once_the_module_existed_is_never_flagged(self):
+        d = make_case(self.root, "case-fresh", ["windows"])
+        (d / "entities" / "incident_report.html").unlink()
+        with closing(sqlite3.connect(d / "entities" / "mapper.db")) as con, con:
+            con.execute("CREATE TABLE mapper_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+            con.execute("INSERT INTO mapper_meta VALUES ('mapped_by_report', '91')")
+        self.assertEqual(self.background(), ["case-fresh"])
+        self.assertIsNone(self.status("case-fresh"))
+        self.assertFalse((d / "entities" / report_scope.REBUILDS).exists())
+
     def test_the_owner_started_rebuild_is_recorded_a_failure_shows_and_completion_clears_it(self):
         d = make_case(self.root, "case-windows", ["windows"])
         self.background()
@@ -355,25 +377,191 @@ class RebuildKeepsThePublishedReport(unittest.TestCase):
         self.assertIn("entities/" + report_scope.MARKER, files)
         self.assertFalse(files & {"entities/" + n for n in rebuild.PUBLISHED})
 
-    def test_a_finished_rebuild_replaces_it_and_a_failed_one_keeps_it(self):
+
+
+class MappingRecordsItsReportVersion(unittest.TestCase):
+    """#111: the store says which report version's code mapped its oldest records."""
+
+    def test_the_oldest_mapping_version_is_kept(self):
+        from voyager import mapper_store
+        with tempfile.TemporaryDirectory() as tmp:
+            ed = Path(tmp) / "entities"
+            ed.mkdir()
+
+            def pull(name):
+                folder = ed / "seeds" / "01_k" / "raw" / name
+                folder.mkdir(parents=True)
+                sink = mapper_store.RawSink(ed, folder, {"index": "main", "sourcetype": "corp:sec"})
+                w = {"n": 1, "earliest": 1_772_690_000, "latest": 1_772_700_000}
+                try:
+                    sink.begin(w)
+                    sink.rows([{"_time": 1_772_694_000.0, "host": "collector01.example", "sourcetype": "corp:sec",
+                                "index": "main", "_raw": "user=alice action=login src=192.0.2.10"}])
+                    sink.commit(w, 1)
+                finally:
+                    sink.close()
+
+            with mock.patch.object(incident, "REPORT_VERSION", 90):
+                pull("one")
+            with mock.patch.object(incident, "REPORT_VERSION", 91):
+                pull("two")
+            with closing(sqlite3.connect(ed / "mapper.db")) as con:
+                got = con.execute("SELECT value FROM mapper_meta WHERE key = 'mapped_by_report'").fetchall()
+            self.assertEqual(got, [("90",)])
+            self.assertEqual(report_scope.mapped_by(ed.parent), 90)
+
+
+class RebuildPublishesOneSet(unittest.TestCase):
+    """#109: the rebuilt report is written beside the published one and swapped in as one set once all of it is
+    written; a late failure or a Stop leaves the published set as it was. The real analyzer entry point runs
+    in-process; only the analysis itself is stubbed."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.inv = make_case(Path(tmp.name), "case-windows", ["windows"])
+        self.ed = self.inv / "entities"
+        self.old = {"incident_report.html": _report(88)}
+        for name in ("incident_report.md", "incident_events.xlsx", "incident_facts.json", "credentials_found.json"):
+            self.old[name] = f"old {name}"
+            (self.ed / name).write_text(self.old[name], encoding="utf-8")
+
+    def published(self):
         from voyager import rebuild
+        return {n: (self.ed / n).read_text(encoding="utf-8") for n in rebuild.PUBLISHED if (self.ed / n).exists()}
 
-        def fails(inv):
-            raise RuntimeError("report step failed")
+    def analysis(self, workbook_fails=False):
+        """The analyzer's stages stubbed, its own writing real; run through `python -m voyager.analyzers.run`."""
+        from voyager import rebuild
+        from voyager.analyzers import run as arun
+        from voyager.analyzers.incident import workspace
+        res = {"logons": {"analysis": {"logons": 0}}}
+        model = {"steps": [], "indicators": [], "episodes": {"all": [], "start": None},
+                 "creds": [{"n": "K1", "value": "Example-Pass-1", "verdict": "clear", "shape": "mixed",
+                            "account": "jdoe", "fields": []}],
+                 "cred_seeds": ["Example-Pass-1"]}
 
-        with mock.patch.object(rebuild, "refresh", side_effect=fails), self.assertRaises(RuntimeError):
+        def workbook(path, *a, **kw):
+            if workbook_fails:
+                raise OSError(28, "no space left on device (example)")
+            Path(path).write_text("new workbook", encoding="utf-8")
+
+        def facts(out, *a):
+            (Path(out) / "incident_facts.json").write_text("new facts", encoding="utf-8")
+
+        def save(ed, res, model, render, **kw):
+            render()
+            return 7, {}
+
+        def run_step(argv, check=True):
+            arun.main(argv[argv.index("voyager.analyzers.run") + 1:])
+
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        for target, name, value in (
+                (incident, "prepare", lambda ed, **kw: (res, model, [], ([], []))),
+                (incident, "render_html", lambda title, res, model: _report(91).replace(
+                    "<body>", "<body><p>Example-Pass-1</p>").replace("</body>", "<script></script></body>")),
+                (incident, "markdown", lambda title, res, model: "new markdown Example-Pass-1"),
+                (incident, "write_workbook", workbook), (incident, "write_facts", facts),
+                (workspace, "save", save), (workspace, "mark_workbook", lambda *a: None),
+                (workspace, "read", lambda ed: {"episodes": [{"key": "e1"}]}),
+                (rebuild.subprocess, "run", run_step)):
+            stack.enter_context(mock.patch.object(target, name, value))
+
+    def test_a_late_failure_keeps_the_whole_published_set(self):
+        from voyager import rebuild
+        self.analysis(workbook_fails=True)
+        with self.assertRaises(OSError):
             rebuild.replace_report(self.inv)
-        self.assertEqual(sorted(n for n in rebuild.PUBLISHED if (self.ed / n).exists()), sorted(rebuild.PUBLISHED))
+        self.assertEqual(self.published(), self.old)
 
-        def writes(inv):
-            (self.ed / "incident_report.html").write_text(_report(91), encoding="utf-8")
-            (self.ed / "credentials_found.json").write_text("[]", encoding="utf-8")
-            return {"e1"}
+    def test_a_finished_report_replaces_the_whole_set_at_once(self):
+        from voyager import rebuild
+        self.analysis()
+        self.assertEqual(rebuild.replace_report(self.inv), {"e1"})
+        got = self.published()
+        self.assertEqual(sorted(got), sorted(rebuild.PUBLISHED))
+        self.assertTrue(all(got[n] != self.old[n] for n in got))
+        self.assertEqual(json.loads(got["credentials_found.json"])[0]["ref"], "K1")
+        # its labels come from the set it publishes, never the old one
+        self.assertIn("password of jdoe (K1)", got["incident_report.html"])
+        self.assertNotIn("Example-Pass-1", got["incident_report.md"])
+        self.assertEqual(sorted(p.name for p in self.ed.iterdir() if p.name.startswith(".")), [])
 
-        with mock.patch.object(rebuild, "refresh", side_effect=writes):
-            self.assertEqual(rebuild.replace_report(self.inv), {"e1"})
-        self.assertEqual(sorted(p.name for p in self.ed.iterdir() if p.name in rebuild.PUBLISHED),
-                         ["credentials_found.json", "incident_report.html"])
+    def test_a_swap_interrupted_between_files_is_finished_by_the_retry(self):
+        from voyager import rebuild
+        self.analysis()
+        names, keys = rebuild.stage_report(self.inv)
+        self.assertEqual(keys, {"e1"})
+        self.assertEqual(self.published(), self.old)                    # staged, nothing published yet
+        real, calls = rebuild._swap, []
+
+        def stopped(src, dst):
+            calls.append(dst.name)
+            if len(calls) == 2:
+                raise KeyboardInterrupt
+            real(src, dst)
+
+        with mock.patch.object(rebuild, "_swap", stopped), self.assertRaises(KeyboardInterrupt):
+            rebuild.publish(self.inv, names)
+        rebuild.publish(self.inv, names)
+        got = self.published()
+        self.assertEqual(sorted(got), sorted(rebuild.PUBLISHED))
+        self.assertTrue(all(got[n] != self.old[n] for n in got))
+
+
+class PublishedReportWhileRebuilding(unittest.TestCase):
+    """#110: while a rebuild holds the case (running, stopped or failed part-way), the last published report and
+    the status with its badge stay readable; nothing else of the case is."""
+
+    def setUp(self):
+        from flask import Flask
+        from app.routes.workbench import workbench_bp
+        from app.services import workbench as wb
+        from voyager import jobrun, rebuild
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.inv = make_case(self.root, "case-windows", ["windows"])
+        self.ed = self.inv / "entities"
+        (self.ed / "incident_report.md").write_text("published markdown", encoding="utf-8")
+        (self.ed / "incident_events.xlsx").write_text("workbook", encoding="utf-8")
+        jd = self.inv / "jobs" / "rebuild-example"
+        jd.mkdir(parents=True)
+        jobrun.write(jd / "job.json", {"id": "rebuild-example", "kind": "rebuild", "status": "stopped",
+                                       "error": "Stopped by the owner"})
+        jobrun.write(self.inv / rebuild.MARK, {"job": "rebuild-example", "phase": "search"})
+        report_scope.record_rebuild(self.inv, 91, "rebuild-example", "queued")
+        p = mock.patch.object(wb.core, "INV_ROOT", self.root)
+        p.start()
+        self.addCleanup(p.stop)
+        for name, value in (("REPORT_VERSION", 91), ("REPORT_SCOPE", KERBEROS)):
+            p = mock.patch.object(incident, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+        app = Flask(__name__)
+        app.register_blueprint(workbench_bp)
+        self.client = app.test_client()
+
+    def test_the_published_report_is_served(self):
+        r = self.client.get("/inv/case-windows/files/entities/incident_report.html")
+        self.assertEqual((r.status_code, r.get_data(as_text=True)), (200, _report(88)))
+        r = self.client.get("/inv/case-windows/files/entities/incident_report.md")
+        self.assertEqual((r.status_code, r.get_data(as_text=True)), (200, "published markdown"))
+        self.assertEqual(self.client.get("/inv/case-windows/files/entities/incident_events.xlsx").status_code, 409)
+        self.assertEqual(self.client.get("/inv/case-windows/files/entities/case.json").status_code, 409)
+
+    def test_the_status_and_its_badge_are_served_without_the_stores(self):
+        from voyager import storage_compact
+        with mock.patch.object(storage_compact, "inspect_investigation", side_effect=AssertionError("measured")), \
+                mock.patch.object(report_scope, "facts", side_effect=AssertionError("read the mapper")):
+            r = self.client.get("/api/inv/case-windows/storage?summary=1")
+        self.assertEqual(r.status_code, 200)
+        self.assertTrue(r.json["busy"])
+        badge = r.json["report_status"]["rebuild"]
+        self.assertEqual((badge["version"], badge["job"], badge["state"]), (91, "rebuild-example", "stopped"))
+        self.assertEqual(self.client.get("/api/inv/case-windows/storage").status_code, 409)
 
 
 def test_a_wrapped_record_is_stored_under_the_family_it_wraps_unless_bare_base64():

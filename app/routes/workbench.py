@@ -93,10 +93,31 @@ def _case_results(fn):
             p = kwargs.get("p")
             if fn.__name__ == "inv_file" and wb.archived_report(d, p):     # #128: no store is opened for it
                 return send_from_directory(str(d), p, as_attachment=p.endswith(".md"))
-            return _err(wb.rebuild.BUSY, 409)
+            return _while_rebuilding(fn.__name__, d, slug, kwargs) or _err(wb.rebuild.BUSY, 409)
         except wb.rebuild.ResultAccessError as e:
             return _err(e, 500)
     return guarded
+
+
+def _while_rebuilding(name, d, slug, kwargs):
+    """#110: what stays readable while a rebuild holds the case (running, or stopped or failed part-way): the last
+    published report, read whole so its swap is never held open, and the status with the rebuild badge, from
+    their own small files. None for everything else: no store is opened."""
+    if name == "inv_file":
+        want = os.path.normcase(os.path.normpath(d / kwargs.get("p", "")))
+        for n in wb.rebuild.READABLE:
+            if want == os.path.normcase(os.path.normpath(d / "entities" / n)):
+                try:
+                    data = (d / "entities" / n).read_bytes()
+                except FileNotFoundError:
+                    abort(404)
+                if n.endswith(".md"):
+                    return Response(data, mimetype="text/markdown",
+                                    headers={"Content-Disposition": f'attachment; filename="{n}"'})
+                return Response(data, mimetype="text/html")
+    if name == "api_storage" and request.args.get("summary") == "1":
+        return jsonify(wb.rebuild_summary(slug))
+    return None
 
 
 def _confirm(body, imp):

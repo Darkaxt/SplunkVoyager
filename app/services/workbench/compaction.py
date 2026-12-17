@@ -56,6 +56,13 @@ def storage_info(slug, *, summary=False):
     return info
 
 
+def rebuild_summary(slug):
+    """#110: the storage summary while a rebuild holds the investigation: that it is busy, and the report status with
+    the rebuild badge (small files only); nothing is measured and no store is opened."""
+    return {"busy": True, "busy_reason": rebuild.BUSY, "rebuilding": True,
+            "report_status": _reports.report_status(slug)}
+
+
 def parser_refresh_preview(slug):
     """Read-only selective refresh preview: lists stale/unknown runs, changed families, and affected
     seeds without retrieving anything from Splunk."""

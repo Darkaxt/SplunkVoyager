@@ -108,6 +108,12 @@ class Incident(Analyzer):
         return iter(())
 
     def analyze(self, events, out_dir, options):
+        from voyager import cred_seeds
+        # the whole set goes to out_dir, its credential rows too, and its labels are read from them (#109)
+        with cred_seeds.found_in(out_dir):
+            return self._analyze(events, out_dir, options)
+
+    def _analyze(self, events, out_dir, options):
         ed = Path(options["entities_dir"])
         plog = _make_plog(options.get("log"))
         plog.emit("Starting incident report generation...", stage="Incident report: starting")
@@ -122,7 +128,7 @@ class Incident(Analyzer):
                   f"{len(model.get('creds') or [])} credentials)...",
                   stage="Incident report: rendering HTML/MD")
         # Y1: the rows the next step searches; Y2: a value mapped as a credential is in clear only in its row
-        _write(ed / cred_seeds.FOUND, json.dumps([{"ref": r["n"], "value": r["value"], "verdict": r["verdict"],
+        _write(out / cred_seeds.FOUND, json.dumps([{"ref": r["n"], "value": r["value"], "verdict": r["verdict"],
                                                     "shape": r["shape"], "account": r["account"],
                                                     "fields": list(r.get("fields") or ()),
                                                     "cred_type": cr.cred_type(r["value"], r.get("fields") or (), r["verdict"])}
@@ -154,7 +160,7 @@ class Incident(Analyzer):
         tmp = out / "incident_events.xlsx.tmp"
         write_workbook(tmp, res, wins, ed, cmask, log=plog, snap=saved)
         os.replace(tmp, out / "incident_events.xlsx")
-        if out.resolve() == Path(ed).resolve():
+        if Path(ed).resolve() in (out.resolve(), out.resolve().parent):     # in place, or staged to move there
             workspace.mark_workbook(ed, gen, os.stat(out / "incident_events.xlsx"))
         plog.emit(f"Stage 7/7 done in {plog.elapsed(t_wb)}")
         write_facts(out, res, lg_facts)

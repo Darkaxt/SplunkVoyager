@@ -85,6 +85,10 @@ def _report_current(d, evaluate=True):
     from voyager.analyzers import incident
     from voyager.analyzers.incident import workspace
 
+    if evaluate:
+        # a rebuild a new module needs is recorded first, from what mapped the records, whatever the report file
+        # says: a missing or cut-short report is written again and must never hide it (#111)
+        report_scope.flag_rebuild(d, incident.REPORT_VERSION, incident.REPORT_SCOPE)
     try:
         version, complete, _ = workspace.report_file_stamp(Path(d) / "entities")
     except OSError:
@@ -95,12 +99,8 @@ def _report_current(d, evaluate=True):
         return True
     if not evaluate:            # the status path: a valid mark only, never the facts (#98)
         return report_scope.marked(d, version, incident.REPORT_VERSION, incident.REPORT_SCOPE)
-    if report_scope.skips(d, version, incident.REPORT_VERSION, incident.REPORT_SCOPE):
-        return True
-    # In scope: the report is written again with what the stored records allow; a rebuild a new module needs is
-    # recorded first, so the rewritten report never hides it
-    report_scope.flag_rebuild(d, version, incident.REPORT_VERSION, incident.REPORT_SCOPE)
-    return False
+    # In scope: the report is written again with what the stored records allow
+    return report_scope.skips(d, version, incident.REPORT_VERSION, incident.REPORT_SCOPE)
 
 
 def _rebuild_status(d):

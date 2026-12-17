@@ -4,6 +4,7 @@ import json
 import math
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -20,6 +21,10 @@ MARK = ".rebuild.json"
 # by the report the rebuild writes.
 PUBLISHED = ("incident_report.html", "incident_report.md", "incident_events.xlsx", "incident_facts.json",
              "credentials_found.json")
+# In entities/: the rebuilt report, written whole here and only then published as one set (#109)
+STAGE = ".report-stage"
+# Readable while a rebuild holds the case (#110): the last published report, never a store
+READABLE = ("incident_report.html", "incident_report.md")
 REQUEST = ".rebuild-request.json"
 UNKNOWN_HOLDER = "held by another process (unknown)"
 CURSOR = ".rebuild-discard.json"
@@ -796,27 +801,56 @@ def _restore(ed, marks):
         con.executemany("INSERT OR REPLACE INTO ws_baseline VALUES (?,?)", marks)
 
 
-def refresh(inv):
+def refresh(inv, out):
+    """The report step, its outputs written to `out`: the keys of the episodes it found."""
     from app.services.workbench import _report_step
     from voyager.analyzers.incident import workspace
-    subprocess.run(jobrun.resolve_argv(_report_step(inv)["argv"]), check=True)
-    snap = workspace.read(inv / "entities") or {}
+    subprocess.run(jobrun.resolve_argv(_report_step(inv)["argv"] + ["-o", str(out)]), check=True)
+    snap = workspace.read(Path(inv) / "entities") or {}
     return {e["key"] for e in snap.get("episodes", [])}
 
 
-def replace_report(inv):
-    """Write the rebuilt report over the published one; a published file the new report did not write again goes,
-    so nothing of the old report outlives it. A failure leaves the published report as it was."""
-    ed = Path(inv) / "entities"
-    t0 = time.time_ns()
-    keys = refresh(inv)
-    for name in PUBLISHED:
-        p = ed / name
+def stage_report(inv):
+    """Write the rebuilt report beside the published one (STAGE), never over it: (the names of the set it wrote,
+    its episode keys). A failure or a Stop leaves the published set as it was; the next attempt starts afresh."""
+    st = Path(inv) / "entities" / STAGE
+    if st.exists():
+        shutil.rmtree(st)
+    st.mkdir(parents=True)
+    keys = refresh(inv, st)
+    return sorted(n for n in PUBLISHED if (st / n).is_file()), keys
+
+
+def _swap(src, dst):
+    """One staged file over its published one. A reader of the published report reads it whole and closes it; on
+    Windows the move waits for that briefly."""
+    for _ in range(50):
         try:
-            if p.stat().st_mtime_ns < t0:
-                p.unlink()
-        except FileNotFoundError:
-            pass
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            time.sleep(0.1)
+    os.replace(src, dst)
+
+
+def publish(inv, names):
+    """The staged set (`names`, all written) swapped in as one: each staged file over its published one, a published
+    file the set lacks removed, then the stage. Resumable: a file already moved is not moved again."""
+    ed = Path(inv) / "entities"
+    st = ed / STAGE
+    for name in PUBLISHED:
+        if name not in names:
+            (ed / name).unlink(missing_ok=True)
+        elif (st / name).exists():
+            _swap(st / name, ed / name)
+    if st.exists():
+        shutil.rmtree(st)
+
+
+def replace_report(inv):
+    """Write the rebuilt report whole, then publish it over the last published one as one set (#109)."""
+    names, keys = stage_report(inv)
+    publish(inv, names)
     return keys
 
 
@@ -862,9 +896,15 @@ def run(inv, jid):
                 jobrun.write(p, mark)
             mark["phase"] = "report"
             jobrun.write(p, mark)
-        progress.stage("Restoring baseline marks and updating report")
-        _restore(ed, mark["baseline"])
-        keys = replace_report(inv)
+        if mark["phase"] == "report":
+            progress.stage("Restoring baseline marks and writing the rebuilt report")
+            _restore(ed, mark["baseline"])
+            names, keys = stage_report(inv)
+            mark.update(phase="publish", publish=names, keys=sorted(keys))
+            jobrun.write(p, mark)
+        progress.stage("Publishing the rebuilt report")
+        publish(inv, mark["publish"])
+        keys = set(mark["keys"])
         unmatched = [key for key, _ in mark["baseline"] if key not in keys]
         result = {"unmatched": unmatched, "unknown": mark["unknown"], "legacy_parts": mark["parts"]}
         jobrun.write(result_path, result)

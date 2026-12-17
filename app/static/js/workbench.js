@@ -403,7 +403,9 @@ const {vConfirm} = window.Voyager;   // main.js's shared confirm dialog
         const maintMenu = $('#inv-maint-menu');
         if (maintMenu) maintMenu.classList.toggle('has-warn', !!(s.recovery_pending || s.interrupted_recovery));
         if (details) details.hidden = false;
-        if (s.interrupted_recovery) {
+        if (s.rebuilding) {
+          box.textContent = 'Storage: not measured while the investigation is rebuilt.';
+        } else if (s.interrupted_recovery) {
           box.textContent = `Storage: ${fmtBytes(s.total_bytes)} — ` + (s.busy
             ? 'Compaction has a round awaiting verification or recovery.'
             : 'An interrupted storage compaction round will be recovered at the next idle turn.');

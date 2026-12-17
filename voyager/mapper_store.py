@@ -814,6 +814,12 @@ class RawSink(_Sink):
                 "INSERT OR IGNORE INTO run_parsers (run, versions, recorded_at) VALUES (?, ?, ?)",
                 (run, ver_json, now_ts),
             )
+            # the report version whose code mapped the store's oldest records: what a new module's rebuild is
+            # decided from (#111)
+            from voyager.analyzers import incident
+            con.execute("INSERT INTO mapper_meta (key, value) VALUES ('mapped_by_report', ?) ON CONFLICT (key) "
+                        "DO UPDATE SET value = CAST(min(CAST(value AS INTEGER), CAST(excluded.value AS INTEGER)) "
+                        "AS TEXT)", (str(int(incident.REPORT_VERSION)),))
             self._meta_stamped = True
         if self.cov or self.typed or self.dead:
             self._write_cov(con, run, w)

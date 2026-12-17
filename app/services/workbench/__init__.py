@@ -37,7 +37,8 @@ from .entities import (_analyzer_list, _drop_report, _report_job, analyzers, del
 from .reports import (COMPACT_FIRST, _REFRESH_INFLIGHT, _report_is_valid_current, _slug_refresh_lock, refresh_report,
     refresh_report_async, refresh_stale_reports, report_status, retry_report)
 from .compaction import (_COMPACT_LOCK, _request_compact_yield, compact_idle_tick, compaction_running,
-    discard_convert_stage, pack_finished_windows, parser_refresh_preview, resolve_compact_recovery, start_compact, storage_info)
+    discard_convert_stage, pack_finished_windows, parser_refresh_preview, rebuild_summary, resolve_compact_recovery,
+    start_compact, storage_info)
 from .sources import (_profiler_dir, beacon_tick, digest_tick, profiler_jobs, profiler_tick, sources_data_dir,
     start_poster, start_profiler, start_structure)
 
@@ -55,7 +56,7 @@ __all__ = ["core", "findings", "summaries", "investigations", "jobs", "network",
     "inv_dir", "investigation_etag", "investigation_shell", "is_app_idle", "job_status", "job_title", "jobs_running",
     "list_investigations", "map_export_running", "parser_refresh_preview", "prepare_rebuild_job", "profiler_jobs",
     "profiler_tick", "read_log", "reanalyze_network", "recreate_info", "refresh_report", "refresh_report_async",
-    "refresh_stale_reports", "report_status", "resolve_compact_recovery", "retry_report", "search_network_again",
+    "rebuild_summary", "refresh_stale_reports", "report_status", "resolve_compact_recovery", "retry_report", "search_network_again",
     "discard_convert_stage", "sources_data_dir", "start_analyzer", "start_auth", "start_compact", "start_entities", "start_job",
     "start_map_export", "start_network", "start_poster", "start_profiler", "start_rebuild", "start_recreate",
     "start_selective_parser_refresh", "start_store", "start_structure", "stop_job", "storage_info",

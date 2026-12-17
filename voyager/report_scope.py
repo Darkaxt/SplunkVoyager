@@ -161,10 +161,37 @@ def save_rebuilds(d, rec):
     common.write_json_atomic(Path(d) / "entities" / REBUILDS, rec)
 
 
-def flag_rebuild(d, stored, current, table):
-    """Record that this case needs the rebuild of the latest version in (stored, current] whose module needs one,
-    once (state "needed"), before its report is written again. Never raises."""
+# A store mapped before it recorded the version that mapped it was mapped by version 90's code or earlier
+UNSTAMPED = 90
+
+
+def mapped_by(d):
+    """The report version whose code mapped this case's oldest records (the store records it), UNSTAMPED for a
+    store from before that record or one that cannot be read; None when nothing is mapped."""
+    db = Path(d) / "entities" / "mapper.db"
+    if not db.is_file():
+        return None
     try:
+        con = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True, timeout=1.0)
+        try:
+            row = con.execute("SELECT value FROM mapper_meta WHERE key = 'mapped_by_report'").fetchone()
+        finally:
+            con.close()
+        return int(row[0]) if row else UNSTAMPED
+    except (sqlite3.Error, ValueError, TypeError):
+        return UNSTAMPED
+
+
+def flag_rebuild(d, current, table):
+    """Record that this case needs the rebuild of the latest version after the one that mapped its records whose
+    module needs one, once (state "needed"). Decided from the store, never from the report file, which may be
+    missing, cut short or already rewritten (#111). Never raises."""
+    try:
+        if not any(isinstance(v, int) and v <= current and valid(s) and s.get("rebuild") for v, s in table.items()):
+            return
+        stored = mapped_by(d)
+        if stored is None:
+            return
         due = rebuild_due(d, stored, current, table)
         if due is not None and str(due) not in rebuilds(d):
             record_rebuild(d, due, None, "needed")
