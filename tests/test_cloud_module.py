@@ -786,6 +786,73 @@ class CloudModuleTests(_CloudCase):
                 granted = [(r["source"], r["kind"], r["target"]) for r in rels if r["kind"] == "granted-access-to"]
                 self.assertEqual(granted, [("alice@example.net", "granted-access-to", "carol@example.net")])
 
+    def test_r7_a1_grant_attrs_containers_deny_and_empty_rights(self):
+        # Round 7 A1 (#101): unified _grant_attrs(ev) across top-level, Parameters (list/dict), ModifiedProperties
+        base_mbx = {
+            "CreationTime": "2026-10-20T08:37:00Z", "Operation": "AddMailboxPermission",
+            "UserId": "alice@example.net", "SourceAddress": "198.51.100.16",
+            "Workload": "mail", "ObjectId": "mailbox-exec",
+            "OrganizationId": "tenant-example-blue", "ResultStatus": "Succeeded",
+        }
+        # 1) ModifiedProperties=[{Name: Deny, NewValue: True / "True"}] vetoes grant
+        mp_deny_bool = dict(base_mbx, Id="r7-mp-bool",
+                            Parameters=[{"Name": "User", "Value": "carol@example.net"},
+                                        {"Name": "AccessRights", "Value": "FullAccess"}],
+                            ModifiedProperties=[{"Name": "Deny", "NewValue": True}])
+        mp_deny_str = dict(mp_deny_bool, Id="r7-mp-str",
+                           ModifiedProperties=[{"Name": "Deny", "NewValue": "True"}])
+        # 2) GrantConsent with only ModifiedProperties Scope=Revoked vetoes grant
+        consent_revoked = dict(EVENTS["consent-grant"], Id="r7-consent-rev",
+                               ModifiedProperties=[{"Name": "Scope", "NewValue": "Revoked"}])
+        # 3) AccessRights=[] (list or stringified "[]" or "") -> empty -> NO grant
+        empty_list = dict(base_mbx, Id="r7-empty-list",
+                          Parameters=[{"Name": "User", "Value": "carol@example.net"},
+                                      {"Name": "AccessRights", "Value": []}])
+        empty_str_list = dict(base_mbx, Id="r7-empty-str-list",
+                              Parameters=[{"Name": "User", "Value": "carol@example.net"},
+                                          {"Name": "AccessRights", "Value": "[]"}])
+        empty_str = dict(base_mbx, Id="r7-empty-str",
+                         Parameters=[{"Name": "User", "Value": "carol@example.net"},
+                                     {"Name": "AccessRights", "Value": ""}])
+
+        for form in FORMS:
+            for label, rec in (
+                ("mp-deny-bool", mp_deny_bool),
+                ("mp-deny-str", mp_deny_str),
+                ("consent-scope-revoked", consent_revoked),
+                ("access-rights-empty-list", empty_list),
+                ("access-rights-empty-str-list", empty_str_list),
+                ("access-rights-empty-str", empty_str),
+            ):
+                with self.subTest(neg=label, form=form):
+                    self.setUp()
+                    self.pull([ev(rec, dt=0, form=form)])
+                    self.assertGreaterEqual(len(list(self.mod.observations(self.ed))), 1)
+                    _, rels = self.mod.facts(self.ed)
+                    self.assertEqual([r for r in rels if r["kind"] == "granted-access-to"], [])
+
+        # Positive controls per container: Parameters (list & dict), ModifiedProperties, top-level
+        pos_params_list = dict(base_mbx, Id="r7-pos-plist",
+                               Parameters=[{"Name": "User", "Value": "carol@example.net"},
+                                           {"Name": "AccessRights", "Value": ["FullAccess"]}])
+        pos_params_dict = dict(base_mbx, Id="r7-pos-pdict",
+                               Parameters={"User": "carol@example.net", "AccessRights": "FullAccess"})
+        pos_modprops = dict(EVENTS["consent-grant"], Id="r7-pos-mp")
+        pos_toplevel = dict(base_mbx, Id="r7-pos-top", AccessRights="FullAccess",
+                            Parameters=[{"Name": "User", "Value": "carol@example.net"}])
+        for label, rec, want_src, want_dst in (
+            ("container-params-list", pos_params_list, "alice@example.net", "carol@example.net"),
+            ("container-params-dict", pos_params_dict, "alice@example.net", "carol@example.net"),
+            ("container-modified-properties", pos_modprops, "alice@example.net", "service-example-reports"),
+            ("container-top-level", pos_toplevel, "alice@example.net", "carol@example.net"),
+        ):
+            with self.subTest(pos=label):
+                self.setUp()
+                self.pull([ev(rec, dt=0)])
+                _, rels = self.mod.facts(self.ed)
+                granted = [(r["source"], r["kind"], r["target"]) for r in rels if r["kind"] == "granted-access-to"]
+                self.assertEqual(granted, [(want_src, "granted-access-to", want_dst)])
+
 
 if __name__ == "__main__":
     unittest.main()

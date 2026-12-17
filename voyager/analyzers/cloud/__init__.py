@@ -114,7 +114,12 @@ _RECIPIENT_TARGET_TYPES = frozenset({
     "user", "group", "member", "principal", "service", "serviceprincipal",
     "application", "app", "grantee",
 })
-_RIGHTS_PARAM_NAMES = frozenset({"accessrights", "rights", "permission", "permissions"})
+_RIGHTS_ATTR_KEYS = frozenset({"accessrights", "rights", "permission", "permissions"})
+_CONSENT_ATTR_KEYS = frozenset({"permission", "permissions", "scope", "scopes", "consent"})
+_ENTITLEMENT_ATTR_KEYS = _RIGHTS_ATTR_KEYS | _CONSENT_ATTR_KEYS | frozenset({"effect", "action"})
+_NEGATIVE_ENTITLEMENT = frozenset({
+    "deny", "denied", "remove", "removed", "revoke", "revoked", "none", "noaccess", "block", "blocked", "empty",
+})
 _DENY_VALUE_RE = re.compile(r"\b(?:deny|denied|remove|removed|revoke|revoked|none|noaccess|block|blocked)\b", re.I)
 
 # Semantic sensitive parameter/property matcher applied after stripping separators & lowercasing (A3 #102):
@@ -278,6 +283,101 @@ def _is_saas_grant(op: str | None) -> bool:
     return bool(op) and _KEY_SEP_RE.sub("", op.lower()) in GRANT_OPS
 
 
+def _norm_attr_values(raw) -> list:
+    """Normalize a grant attribute value: preserve bools, convert 'true'/'false', flatten lists and
+    JSON-ish list strings, and treat empty / '[]' / '{}' / SKIP placeholders as empty."""
+    if raw is None:
+        return []
+    if isinstance(raw, bool):
+        return [raw]
+    if isinstance(raw, (list, tuple)):
+        out: list = []
+        for item in raw:
+            out.extend(_norm_attr_values(item))
+        return out
+    if isinstance(raw, (int, float)):
+        return [str(raw)]
+    if isinstance(raw, str):
+        s = raw.strip()
+        if not s or s.lower() in SKIP:
+            return []
+        if s.startswith("[") and s.endswith("]"):
+            try:
+                parsed = json.loads(s)
+            except ValueError:
+                parsed = None
+            if isinstance(parsed, list):
+                return _norm_attr_values(parsed)
+            inner = s[1:-1].strip()
+            return _norm_attr_values([p.strip().strip("\"'") for p in inner.split(",")]) if inner else []
+        if s.startswith("{") and s.endswith("}") and not s[1:-1].strip():
+            return []
+        low = s.lower()
+        if low == "true":
+            return [True]
+        if low == "false":
+            return [False]
+        return [s]
+    return []
+
+
+def _grant_attrs(ev: dict) -> dict[str, list]:
+    """Single helper flattening all supported SaaS attribute containers into one case-folded name -> values map:
+    top-level keys, Parameters (dict or list of Name/Value), and ModifiedProperties (list of Name/NewValue)."""
+    attrs: dict[str, list] = defaultdict(list)
+
+    def add(name, raw_val):
+        k = _str(name)
+        if not k:
+            return
+        vals = _norm_attr_values(raw_val)
+        if not vals:
+            return
+        kl = k.lower()
+        attrs[kl].extend(vals)
+        if "." in kl:
+            suffix = kl.rsplit(".", 1)[-1]
+            if suffix:
+                attrs[suffix].extend(vals)
+
+    for k, v in ev.items():
+        if k in ("Parameters", "ModifiedProperties", "Target", "Actor"):
+            continue
+        add(k, v)
+    params = ev.get("Parameters")
+    if isinstance(params, dict):
+        for k, v in params.items():
+            add(k, v)
+    elif isinstance(params, list):
+        for p in params:
+            if isinstance(p, dict):
+                add(p.get("Name"), p.get("Value"))
+    if isinstance(ev.get("ModifiedProperties"), list):
+        for prop in ev["ModifiedProperties"]:
+            if isinstance(prop, dict):
+                add(prop.get("Name"), prop.get("NewValue"))
+    return attrs
+
+
+def _param_first(ev: dict, names: tuple[str, ...]) -> str | None:
+    """Read the first normalized string value for one of `names` strictly from `ev['Parameters']` (dict or list)."""
+    params = ev.get("Parameters")
+    want = {n.lower() for n in names}
+    if isinstance(params, dict):
+        for k, v in params.items():
+            if str(k).strip().lower() in want:
+                vals = [x for x in _norm_attr_values(v) if isinstance(x, str)]
+                if vals:
+                    return _mask(vals[0])
+    elif isinstance(params, list):
+        for p in params:
+            if isinstance(p, dict) and (_str(p.get("Name")) or "").lower() in want:
+                vals = [x for x in _norm_attr_values(p.get("Value")) if isinstance(x, str)]
+                if vals:
+                    return _mask(vals[0])
+    return None
+
+
 def _is_truthy(val) -> bool:
     if isinstance(val, bool):
         return val
@@ -288,87 +388,61 @@ def _is_truthy(val) -> bool:
     return False
 
 
-def _has_deny_veto(ev: dict, params_map: dict[str, list[str]]) -> bool:
-    """Any explicit Deny flag or deny/remove/revoke rights value vetoes a grant (#101)."""
-    if _is_truthy(ev.get("Deny")) or _is_truthy(ev.get("deny")):
+def _is_negative_entitlement(val) -> bool:
+    if isinstance(val, bool):
+        return not val
+    if isinstance(val, str):
+        compact = _KEY_SEP_RE.sub("", val.lower())
+        return not compact or compact in _NEGATIVE_ENTITLEMENT or bool(_DENY_VALUE_RE.search(val))
+    return True
+
+
+def _has_deny_veto(attrs: dict[str, list]) -> bool:
+    """Any truthy Deny attribute or any negative rights/permission/scope/effect/action value vetoes a grant (#101)."""
+    if any(_is_truthy(v) for v in attrs.get("deny", ())):
         return True
-    for raw_v in params_map.get("deny", ()):
-        if _is_truthy(raw_v):
+    for key in _ENTITLEMENT_ATTR_KEYS:
+        if any(_is_negative_entitlement(v) for v in attrs.get(key, ())):
             return True
-    for key in ("AccessRights", "Rights", "Permission", "Permissions", "Effect", "Action"):
-        if (sv := _str(ev.get(key))) and _DENY_VALUE_RE.search(sv):
-            return True
-    for pkey in ("accessrights", "rights", "permission", "permissions", "effect", "action"):
-        for sv in params_map.get(pkey, ()):
-            if _DENY_VALUE_RE.search(sv):
+    return False
+
+
+def _has_positive_attr(attrs: dict[str, list], keys: frozenset[str]) -> bool:
+    """True when at least one non-empty value outside the negative set is present under `keys`."""
+    for key in keys:
+        for val in attrs.get(key, ()):
+            if isinstance(val, str) and not _is_negative_entitlement(val):
                 return True
-    if isinstance(ev.get("ModifiedProperties"), list):
-        for prop in ev["ModifiedProperties"]:
-            if not isinstance(prop, dict):
-                continue
-            pname = (_str(prop.get("Name")) or "").lower()
-            if any(w in pname for w in ("deny", "effect", "action", "permission", "right", "consent")):
-                if (nv := _str(prop.get("NewValue"))) and _DENY_VALUE_RE.search(nv):
-                    return True
     return False
 
 
 def _extract_grant_recipient(ev: dict, op: str | None, actor: str | None) -> str | None:
     """Per-family recipient and positive-entitlement extractor (#101): reads ONLY the operation's own family
-    recipient field (never falling back to another family's field), requires positive entitlement evidence when
-    the family carries rights/permissions, and vetoes on any deny signal."""
+    recipient field (never falling back to another family's field), checks deny veto and positive rights/scope
+    exclusively through `_grant_attrs(ev)`."""
     op_norm = _KEY_SEP_RE.sub("", (op or "").lower())
     family = GRANT_FAMILIES.get(op_norm)
     if not family:
         return None
 
-    params_map: dict[str, list[str]] = defaultdict(list)
-    if isinstance(ev.get("Parameters"), list):
-        for p in ev["Parameters"]:
-            if not isinstance(p, dict):
-                continue
-            pname = (_str(p.get("Name")) or "").lower()
-            pval = p.get("Value")
-            if pname and pval is not None:
-                if isinstance(pval, bool):
-                    params_map[pname].append("true" if pval else "false")
-                elif sv := _str(str(pval)):
-                    params_map[pname].append(sv)
-
-    if _has_deny_veto(ev, params_map):
+    attrs = _grant_attrs(ev)
+    if _has_deny_veto(attrs):
         return None
 
     cand = None
     if family == "membership":
         cand = _mask(ev.get("MemberUserId")) or _mask(ev.get("MemberId"))
     elif family == "mailbox_perm":
-        rights = [v for k in _RIGHTS_PARAM_NAMES for v in params_map.get(k, ())]
-        if not rights:
+        if not _has_positive_attr(attrs, _RIGHTS_ATTR_KEYS):
             return None
-        for k in ("user", "trustee"):
-            if params_map.get(k):
-                cand = _mask(params_map[k][0])
-                break
+        cand = _param_first(ev, ("user", "trustee"))
     elif family == "folder_perm":
-        rights = [v for k in _RIGHTS_PARAM_NAMES for v in params_map.get(k, ())]
-        if not rights:
+        if not _has_positive_attr(attrs, _RIGHTS_ATTR_KEYS):
             return None
-        cand = _mask(params_map["user"][0]) if params_map.get("user") else _mask(ev.get("User"))
+        cand = _param_first(ev, ("user",)) or _mask(ev.get("User"))
     elif family == "app_consent":
-        if op_norm in ("grantconsent", "consenttoapplication"):
-            has_perm = False
-            if isinstance(ev.get("ModifiedProperties"), list):
-                for prop in ev["ModifiedProperties"]:
-                    if not isinstance(prop, dict):
-                        continue
-                    pname = (_str(prop.get("Name")) or "").lower()
-                    if ("permission" in pname or "scope" in pname or "consent" in pname) and _str(prop.get("NewValue")):
-                        has_perm = True
-                        break
-            if not has_perm and any(params_map.get(k) for k in ("permission", "permissions", "scope", "scopes")):
-                has_perm = True
-            if not has_perm:
-                return None
+        if op_norm in ("grantconsent", "consenttoapplication") and not _has_positive_attr(attrs, _CONSENT_ATTR_KEYS):
+            return None
         if isinstance(ev.get("Target"), list):
             for item in ev["Target"]:
                 if not isinstance(item, dict):
@@ -378,10 +452,10 @@ def _extract_grant_recipient(ev: dict, op: str | None, actor: str | None) -> str
                     cand = tid
                     break
     elif family == "sharing":
-        for sk in ("SharingLinkScope", "LinkScope", "Scope"):
-            sv = _str(ev.get(sk))
-            if sv and _KEY_SEP_RE.sub("", sv.lower()) in _ANON_RECIPIENTS:
-                return None
+        for sk in ("sharinglinkscope", "linkscope", "scope"):
+            for sv in attrs.get(sk, ()):
+                if isinstance(sv, str) and _KEY_SEP_RE.sub("", sv.lower()) in _ANON_RECIPIENTS:
+                    return None
         cand = _mask(ev.get("TargetUserOrGroupName"))
     elif family == "invitation_accepted":
         invitee = _mask(ev.get("InvitedUser")) or _mask(ev.get("TargetUserOrGroupName"))
