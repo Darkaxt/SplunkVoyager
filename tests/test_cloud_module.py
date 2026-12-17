@@ -311,6 +311,20 @@ class CloudModuleTests(_CloudCase):
         self.assertEqual(len(list(self.mod.observations(self.ed))), 1)
         self.assertIn("incomplete", self.cov_line(self.report()))
 
+        # 4) A4 (#103): unrelated class_uid with nested api MUST NOT activate Cloud or become an admin change
+        self.setUp()
+        unrelated_ocsf = {
+            "class_uid": 2004, "severity_id": 4, "time_dt": "2026-10-20T08:20:00Z",
+            "finding_info": {"title": "Synthetic alert"},
+            "actor": {"user": {"name": "alice@example.net"}},
+            "api": {"operation": "UpdateTicket", "service": {"name": "tickets.example.net"}},
+            "src_endpoint": {"ip": "192.0.2.30"},
+        }
+        self.pull([ev(unrelated_ocsf, dt=0)])
+        self.assertEqual(list(self.mod.observations(self.ed)), [])
+        self.assertEqual(self.mod.findings(self.ed), [])
+        self.assertIn("unobserved", self.cov_line(self.report()))
+
     def test_unknown_and_partial_outcomes_never_emit_confirmed_edges_or_false_headlines(self):
         # Missing error without explicit success indicator -> outcome="unknown", NO facts, NO "System / directory changes"
         unknown_mut = {
@@ -326,6 +340,7 @@ class CloudModuleTests(_CloudCase):
         self.assertNotIn("System / directory changes", self.report())
 
         # Partial SaaS outcome -> outcome="partial", states partially completed, emits NO confirmed grant edge
+        # and MUST NOT be headlined as a confirmed "System / directory changes"
         self.setUp()
         partial_saas = dict(EVENTS["file-share"], ResultStatus="PartiallySucceeded")
         self.pull([ev(partial_saas, dt=0)])
@@ -334,6 +349,111 @@ class CloudModuleTests(_CloudCase):
         self.assertEqual(fs_p[0]["outcome"], "partial")
         self.assertIn("partially completed", fs_p[0]["title"].lower())
         self.assertEqual(self.mod.facts(self.ed), ([], []))
+        self.assertNotIn("System / directory changes", self.report())
+        res_p, model_p, _, _ = incident.prepare(self.ed)
+        ws_p = ws_answers._structured_answers(res_p, model_p, incident.episodes_of(res_p, model_p))
+        self.assertFalse(any(c.get("label") == "System / directory changes" for c in ws_p))
+
+    def test_cross_tenant_and_cross_account_console_signin_does_not_link_delegation(self):
+        # Same idx/st/actor/session across DIFFERENT tenants or accounts must NOT link!
+        console_a = {
+            "class_uid": 6003, "time_dt": "2026-10-20T08:01:00Z",
+            "actor": {"user": {"name": "alice@example.net"}, "session": {"uid": "sess-x", "is_mfa": True}},
+            "api": {"operation": "ConsoleSignIn", "service": {"name": "console.example.net"},
+                    "response": {"data": {"result": "success"}}},
+            "cloud": {"org": {"uid": "tenant-a"}, "account": {"uid": "acct-a"}},
+            "src_endpoint": {"ip": "198.51.100.51"},
+        }
+        assume_b_tenant = {
+            "class_uid": 6003, "time_dt": "2026-10-20T08:02:00Z",
+            "actor": {"user": {"name": "alice@example.net", "type": "User"}, "session": {"uid": "sess-x"}},
+            "api": {"operation": "AssumeRole", "service": {"name": "control.example.net"},
+                    "request": {"uid": "req-x1"}},
+            "cloud": {"org": {"uid": "tenant-b"}, "account": {"uid": "acct-a"}},
+            "resources": [{"type": "role", "uid": "role-admin", "name": "example-admin"}],
+            "status_id": 1,
+        }
+        assume_b_acct = dict(assume_b_tenant, cloud={"org": {"uid": "tenant-a"}, "account": {"uid": "acct-b"}})
+        for label, deleg_ev in (("cross-tenant", assume_b_tenant), ("cross-account", assume_b_acct)):
+            with self.subTest(case=label):
+                self.setUp()
+                self.pull([ev(console_a, dt=0), ev(deleg_ev, dt=60)])
+                deleg = [f for f in self.mod.findings(self.ed) if f["rule"] == "cloud.delegation"]
+                self.assertEqual(len(deleg), 1)
+                self.assertEqual(deleg[0]["addresses"], [])
+                self.assertNotIn("198.51.100.51", deleg[0]["detail"])
+
+    def test_saas_revocation_and_removal_do_not_emit_granted_access_fact(self):
+        revoke_consent = dict(EVENTS["consent-grant"], Operation="RevokeConsent", Id="audit-revoke-1")
+        remove_share = dict(EVENTS["file-share"], Operation="RemoveSharingLink", Id="audit-remove-1")
+        self.pull([ev(revoke_consent, dt=0), ev(remove_share, dt=10)])
+        fs = self.mod.findings(self.ed)
+        self.assertEqual(len(fs), 2)
+        _, rels = self.mod.facts(self.ed)
+        self.assertEqual([r for r in rels if r["kind"] == "granted-access-to"], [])
+
+    def test_a1_arbitrary_resource_never_becomes_session_issuer(self):
+        # A1 (#100): RoleSession targeting a database resource without positive issuer evidence has delegation=None
+        ocsf_target = {
+            "class_uid": 6003, "time_dt": "2026-10-20T08:16:00Z",
+            "actor": {"user": {"name": "alice@example.net", "type": "RoleSession"}},
+            "api": {"operation": "UpdateResource", "service": {"name": "db.example.net"}},
+            "resources": [{"type": "database", "uid": "prod-db-01", "name": "prod-db-01"}],
+            "src_endpoint": {"ip": "192.0.2.21"}, "status_id": 1,
+        }
+        self.pull([ev(ocsf_target, dt=0)])
+        obs = list(self.mod.observations(self.ed))
+        self.assertEqual(len(obs), 1)
+        self.assertIsNone(obs[0]["body"]["delegation"])
+        fs = self.mod.findings(self.ed)
+        self.assertEqual(len(fs), 1)
+        self.assertNotIn("via role prod-db-01", fs[0]["detail"])
+
+    def test_a2_app_facts_require_positive_completion_not_partial_or_absent(self):
+        # A2 (#101): App.facts must not emit logged-on-as for partial or absent cloud/SaaS outcomes
+        partial_saas = dict(EVENTS["file-share"], ResultStatus="PartiallySucceeded")
+        absent_saas = {k: v for k, v in EVENTS["file-share"].items() if k != "ResultStatus"}
+        absent_cloud = {
+            "eventTime": "2026-10-20T08:17:00Z", "eventName": "UpdateResource", "eventSource": "control.example.net",
+            "userIdentity": {"type": "User", "userName": "alice@example.net"}, "sourceIPAddress": "192.0.2.22",
+        }
+        for label, rec in (("partial-saas", partial_saas), ("absent-saas", absent_saas), ("absent-cloud", absent_cloud)):
+            with self.subTest(case=label):
+                fam, got = fam_read({"_raw": _as_raw(rec)}, "app")
+                self.assertEqual(fam.facts(got), [])
+
+    def test_a3_camel_and_pascal_sensitive_parameters_masked_across_all_surfaces(self):
+        # A3 (#102): ClientSecret / AccessToken detached markers must be absent from obs, findings, md outside K, XLSX
+        saas_param = dict(EVENTS["mailbox"])
+        saas_param["Parameters"] = [
+            {"Name": "ClientSecret", "Value": "DetachedSecretMarkerC"},
+            {"Name": "AccessToken", "Value": "DetachedTokenMarkerD"},
+        ]
+        for form in FORMS:
+            with self.subTest(form=form):
+                self.setUp()
+                self.pull([ev(saas_param, dt=0, form=form)])
+                out, md = self.report_out()
+                obs_dump = json.dumps([o["body"] for o in list(self.mod.observations(self.ed))])
+                fs_dump = json.dumps(self.mod.findings(self.ed))
+                non_k = "\n".join(ln for ln in md.splitlines() if not re.match(r"^\|\s*K\d+\b", ln))
+                with zipfile.ZipFile(out / "incident_events.xlsx") as zf:
+                    xml_all = "\n".join(zf.read(n).decode("utf-8", "replace") for n in zf.namelist() if n.endswith(".xml"))
+                for marker in ("DetachedSecretMarkerC", "DetachedTokenMarkerD"):
+                    self.assertNotIn(marker, obs_dump, f"{marker} leaked in obs ({form})")
+                    self.assertNotIn(marker, fs_dump, f"{marker} leaked in findings ({form})")
+                    self.assertNotIn(marker, non_k, f"{marker} leaked in md ({form})")
+                    self.assertNotIn(marker, xml_all, f"{marker} leaked in XLSX XML ({form})")
+
+    def test_a4_batch_proof_carries_records_child_index(self):
+        # A4 (#103): batched Records proof records carry the child index discriminator through collect.module_step
+        self.pull([ev(EVENTS["native-batch"], dt=0)])
+        fs = self.mod.findings(self.ed)
+        self.assertEqual(len(fs), 1)
+        self.assertEqual(fs[0]["proof"][0]["records"][0].get("child"), 1)
+        res, model, _, _ = incident.prepare(self.ed)
+        step = next(s for s in model["steps"] if s["f"]["rule"] == "cloud.api_change")
+        self.assertEqual(step["f"]["related"][0]["records"][0].get("child"), 1)
 
     def test_no_top_n_caps_across_distinct_operations(self):
         # 30 distinct resources/operations must ALL appear as findings (never capped to 10/20)

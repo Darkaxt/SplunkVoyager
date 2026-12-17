@@ -484,8 +484,9 @@ class App(Family):
 
     def facts(self, f):
         out = str(f.get("outcome") or "").lower()
-        if (f.get("action") and f.get("user") and f.get("client_ip") and not f.get("error")
-                and out not in ("failure", "failed", "denied", "deny", "unknown")):
+        if out and out not in ("success", "succeeded", "ok", "allow", "allowed"):
+            return []
+        if f.get("action") and f.get("user") and f.get("client_ip") and not f.get("error"):
             return [("ip", f["client_ip"], "logged-on-as", "account", f["user"])]
         return []
 
@@ -859,10 +860,13 @@ def _keep_audit(pairs):
     return out
 
 
+_OCSF_CLOUD_CLASSES = frozenset({6003, 3001, 3004, 3005, 3006})
+
+
 def _cloud_api_obj(ev: dict) -> dict:
     """API activity records of a cloud control plane's audit trail in the OCSF schema: operation, service, actor,
     session/MFA, request ID, resource, region/account/tenant, validated source IP, user agent, error and outcome."""
-    if "class_uid" not in ev:
+    if ev.get("class_uid") not in _OCSF_CLOUD_CLASSES:
         return {}
     api = _obj(ev.get("api"))
     op = _str_val(api.get("operation"))
@@ -881,7 +885,8 @@ def _cloud_api_obj(ev: dict) -> dict:
                else _norm_outcome(ev.get("status_id"))
                or _norm_outcome(ev.get("status"))
                or _norm_outcome(resp_data.get("result"))
-               or _norm_outcome(resp_data.get("status")))
+               or _norm_outcome(resp_data.get("status"))
+               or "unknown")
     return _keep_audit((
         ("action", op),
         ("component", _obj(api.get("service")).get("name")),
@@ -924,7 +929,8 @@ def _native_cloud_obj(ev: dict) -> dict:
                else _norm_outcome(resp.get("result"))
                or _norm_outcome(resp.get("status"))
                or _norm_outcome(resp.get("outcome"))
-               or _norm_outcome(resp.get(op)))
+               or _norm_outcome(resp.get(op))
+               or "unknown")
     user = (_str_val(uid.get("userName"))
             or _str_val(sctx.get("sourceIdentity"))
             or _str_val(issuer.get("userName"))
@@ -986,7 +992,7 @@ def _saas_audit_obj(ev: dict) -> dict:
         ("resource_id", ev.get("ObjectId")),
         ("tenant", tenant),
         ("request_id", ev.get("Id")),
-        ("outcome", _norm_outcome(ev.get("ResultStatus"))),
+        ("outcome", _norm_outcome(ev.get("ResultStatus")) or "unknown"),
         ("grantee", grantee),
         ("old_role", old_role),
         ("new_role", new_role),

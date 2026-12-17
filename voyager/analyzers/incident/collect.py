@@ -175,22 +175,33 @@ def _texts(v, what):
 
 
 def _proof(v):
-    """A module finding's proof (#62): [{what, source, t0, t1, records: [{eid, ref}]}], the records it rests on
-    grouped by kind and source, each by the pull's own references (hex; never raw text or a host)."""
+    """A module finding's proof (#62): [{what, source, t0, t1, records: [{eid, ref, [child]}]}], the records it rests
+    on grouped by kind and source, each by the pull's own references (hex; optional non-negative child index for
+    batched arrays; never raw text or a host)."""
     if v is None:
         return []
     ok = isinstance(v, (list, tuple)) and all(
         isinstance(g, dict) and isinstance(g.get("what"), str) and isinstance(g.get("source"), str)
         and isinstance(g.get("records"), (list, tuple)) and all(
             isinstance(x, dict) and all(isinstance(x.get(k), str) and re.fullmatch(r"[0-9a-f]{1,64}", x[k])
-                                        for k in ("eid", "ref")) for x in g["records"]) for g in v)
+                                        for k in ("eid", "ref"))
+            and ("child" not in x or (isinstance(x["child"], int) and not isinstance(x["child"], bool)
+                                      and x["child"] >= 0))
+            for x in g["records"]) for g in v)
     if not ok:
         raise ValueError("a finding's proof is not [{what, source, t0, t1, records: [{eid, ref}]}]")
     if any(isinstance(g.get("count"), bool) or not isinstance(g.get("count", 0), int) for g in v):
         raise ValueError("a proof's count is not a whole number")
+
+    def _rec(x):
+        r = {"eid": x["eid"], "ref": x["ref"]}
+        if "child" in x:
+            r["child"] = x["child"]
+        return r
+
     return [{"what": g["what"], "source": g["source"], "count": g.get("count", len(g["records"])),
              "t0": _num(g.get("t0"), "proof t0"),
-             "t1": _num(g.get("t1"), "proof t1"), "records": [{"eid": x["eid"], "ref": x["ref"]} for x in g["records"]]}
+             "t1": _num(g.get("t1"), "proof t1"), "records": [_rec(x) for x in g["records"]]}
             for g in v]
 
 

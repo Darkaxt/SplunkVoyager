@@ -4,12 +4,13 @@ admin audit records read through the App family.
 It answers: who acted under which effective identity (user, role session, service principal) against which resource;
 whether a console sign-in, role delegation, control-plane mutation, or SaaS mailbox/sharing/permission/consent change
 succeeded, partially succeeded, failed, or had an unknown outcome; and whether an unambiguous earlier console sign-in
-explains a later delegation's source address.
+in the same caller tenant/account explains a later delegation's source address.
 
 Records arrays (`Records: [...]`) are split into independent child observations in the existing pull pass without
-reading wrapper metadata or cross-binding sibling fields. Raw access keys, session IDs, and bearer/secret values are
-never retained: scoped identifiers use HMAC-SHA256 via `scoped()`, and all retained text passes through the shared
-`incident.evidence.mask` / `pivot_graph` masker.
+reading wrapper metadata or cross-binding sibling fields, carrying the `child` index in checkable proof records. Raw
+access keys, session IDs, and bearer/secret values are never retained: scoped identifiers use HMAC-SHA256 via
+`scoped()`, sensitive parameters are masked by canonical parameter semantics, and all retained text passes through the
+shared `incident.evidence.mask` / `pivot_graph` masker.
 
 Semantics follow the pinned upstreams:
 - ocsf/ocsf-schema 8f2d17b: events/application/api_activity.json, events/iam/{account_change,entity_management}.json
@@ -21,8 +22,11 @@ import hashlib
 import ipaddress
 import json
 import re
+import sqlite3
+import tempfile
 from bisect import bisect_left
-from collections import Counter, defaultdict
+from collections import defaultdict
+from pathlib import Path
 
 from voyager import common
 from voyager.analyzers.anomalies.encoded import MAX_TEXT
@@ -33,14 +37,15 @@ from voyager.families.envelope import envelope
 
 _SEP = "\x1f"
 
+# OCSF class_uids representing cloud control-plane API / IAM activity (excludes unrelated findings/network classes)
+_OCSF_CLOUD_CLASSES = frozenset({6003, 3001, 3004, 3005, 3006})
+
 # Order-independent structural prefilter & unread_hint covering ONLY:
-# 1) Normalized OCSF cloud API activity (`class_uid` + `api: {...}`)
+# 1) Normalized OCSF cloud API / IAM activity (`class_uid` in _OCSF_CLOUD_CLASSES + `api: {...}`)
 # 2) Native control-plane audit (`eventName` + `eventSource`)
 # 3) SaaS admin audit (`CreationTime` + `Operation`)
-# Explicitly excludes Identity SSO (`eventType: user.authentication.*`), generic App KV logs, Secrets store audits
-# (`type: request|response`), and OCSF findings (`class_uid` without `api: {...}`).
 SHAPE = "|".join((
-    r'(?s:"class_uid"\s*:\s*\d+(?=.*?"api"\s*:\s*\{)|"api"\s*:\s*\{(?=.*?"class_uid"\s*:\s*\d+))',
+    r'(?s:"class_uid"\s*:\s*(?:6003|3001|3004|3005|3006)\b(?=.*?"api"\s*:\s*\{)|"api"\s*:\s*\{(?=.*?"class_uid"\s*:\s*(?:6003|3001|3004|3005|3006)\b))',
     r'(?s:"eventName"\s*:(?=.*?"eventSource"\s*:)|"eventSource"\s*:(?=.*?"eventName"\s*:))',
     r'(?s:"CreationTime"\s*:(?=.*?"Operation"\s*:)|"Operation"\s*:(?=.*?"CreationTime"\s*:))',
 ))
@@ -68,12 +73,23 @@ _HIGH_RISK_WORDS = re.compile(
     re.I,
 )
 
-# Sensitive key names whose raw values must never be copied into parameter summaries.
-_SENSITIVE_PARAM_KEYS = frozenset({
-    "password", "passwd", "pwd", "secret", "token", "access_token", "refresh_token", "id_token",
-    "bearer", "authorization", "apikey", "api_key", "accesskeyid", "secretaccesskey", "sessiontoken",
-    "privatekey", "client_secret", "credential", "credentials",
-})
+# Exact SaaS grant vs revoke/removal semantics (A2 #101): only explicit grant/add/assign/share/invite/consent
+# operations emit granted-access-to; revocations and removals never do.
+_SAAS_REVOKE_RE = re.compile(
+    r"(?:revoke|remove|delete|unshare|deny|disable|withdraw|drop|unbind|clear)", re.I
+)
+_SAAS_GRANT_RE = re.compile(
+    r"(?:grant|add|assign|share|sharing|invite|allow|delegate|consent)", re.I
+)
+
+# Semantic sensitive parameter/property matcher applied after stripping separators & lowercasing (A3 #102):
+# catches ClientSecret, AccessToken, RefreshToken, ApiKey, PrivateKey, PasswordCredentials, etc. in any case style.
+_SENSITIVE_KEY_RE = re.compile(
+    r"(?:pass(?:w(?:or)?d)?|pwd|secret|token|apikey|accesskey|privatekey|signingkey|masterkey|"
+    r"credential|cred|authorization|bearer|cookie|sessionkey|clientkey|sharedkey|connectionstring|sas)",
+    re.I,
+)
+_KEY_SEP_RE = re.compile(r"[^a-z0-9]+")
 
 
 def _obj(v) -> dict:
@@ -90,6 +106,13 @@ def _mask(v):
     """Mask any retained text strictly through the shared incident/pivot_graph masker."""
     s = _str(v)
     return ev_mask.mask(s) if s is not None else None
+
+
+def _is_sensitive_key(name: str | None) -> bool:
+    if not name:
+        return False
+    canon = _KEY_SEP_RE.sub("", name.lower())
+    return bool(_SENSITIVE_KEY_RE.search(canon))
 
 
 def _ip(v):
@@ -182,17 +205,14 @@ def _is_delegation(op: str) -> bool:
     return compact in _DELEGATION_OPS or compact.startswith("assumerole")
 
 
+def _is_saas_grant(op: str | None) -> bool:
+    return bool(op) and not _SAAS_REVOKE_RE.search(op) and bool(_SAAS_GRANT_RE.search(op))
+
+
 def _child_rec_key(r, child_idx: int, ev: dict) -> str:
     canon = json.dumps(ev, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     raw = _SEP.join((r["idx"], r["st"], r["host"], str(child_idx), canon))
     return hashlib.sha1(raw.encode("utf-8", "replace")).hexdigest()[:16]
-
-
-def _and(items):
-    items = list(items)
-    if not items:
-        return ""
-    return items[0] if len(items) == 1 else f"{', '.join(items[:-1])} and {items[-1]}"
 
 
 def _proof(what, rows):
@@ -210,7 +230,7 @@ def _proof(what, rows):
             "count": len(g["recs"]),
             "t0": min(g["times"]),
             "t1": max(g["times"]),
-            "records": [{"eid": e, "ref": ref} for e, ref in sorted(g["refs"]) if ref],
+            "records": [{"eid": e, "ref": ref, "child": c} for e, ref, c in sorted(g["refs"]) if ref],
         }
         for (idx, st), g in sorted(by.items())
     ]
@@ -234,10 +254,10 @@ class Cloud(Analyzer):
         return self.scoped(con, kind, _SEP.join((*scope, s)))
 
     def _extract_ocsf(self, ev: dict, child_idx: int, con, r):
-        if "class_uid" not in ev or not isinstance(ev.get("api"), dict):
+        if ev.get("class_uid") not in _OCSF_CLOUD_CLASSES or not isinstance(ev.get("api"), dict):
             return None
         api = ev["api"]
-        op = _str(api.get("operation"))
+        op = _mask(api.get("operation"))
         if not op:
             return "lacking"
         service = _mask(_obj(api.get("service")).get("name"))
@@ -280,18 +300,31 @@ class Cloud(Analyzer):
         if not res_name and (role_p := _mask(req_params.get("role"))):
             res_name = role_p
 
+        # A1 (#100): require positive issuer/source-actor evidence on actor/session; NEVER treat target resource as issuer
+        sess_issuer = (_mask(sess_obj.get("issuer"))
+                       or _mask(_obj(sess_obj.get("session_issuer")).get("name"))
+                       or _mask(_obj(sess_obj.get("session_issuer")).get("uid")))
+        src_actor = _mask(sess_obj.get("source_identity")) or _mask(user_obj.get("source_identity"))
         delegation = None
-        if akind == "role_session" and (res_name or res_id):
-            delegation = {"session_issuer": res_name or res_id, "source_actor": actor,
-                          "effective_principal": actor}
+        if sess_issuer or src_actor:
+            delegation = {
+                "session_issuer": sess_issuer,
+                "source_actor": src_actor,
+                "effective_principal": actor,
+            }
 
         native_time = _str(ev.get("time_dt"))
         t = _epoch(native_time, r["t"])
         kind = "cloud_console" if _is_console(op, service) else "cloud_api"
         req_id = _mask(req.get("uid"))
-        region = _str(cloud.get("region")) or _str(ev.get("region"))
-        account = _str(_obj(cloud.get("account")).get("uid")) or _str(_obj(cloud.get("account")).get("name"))
-        tenant = _str(_obj(cloud.get("org")).get("uid")) or _str(_obj(cloud.get("org")).get("name"))
+        region = _mask(cloud.get("region")) or _mask(ev.get("region"))
+        account = _mask(_obj(cloud.get("account")).get("uid")) or _mask(_obj(cloud.get("account")).get("name"))
+        caller_account = (
+            _mask(_obj(user_obj.get("account")).get("uid"))
+            or _mask(_obj(user_obj.get("account")).get("name"))
+            or account
+        )
+        tenant = _mask(_obj(cloud.get("org")).get("uid")) or _mask(_obj(cloud.get("org")).get("name"))
         ua = _mask(_obj(ev.get("http_request")).get("user_agent"))
 
         body = {
@@ -303,6 +336,7 @@ class Cloud(Analyzer):
             "operation": op, "service": service, "activity": _activity(op, ev.get("activity_id")),
             "resource_type": res_type, "resource_id": res_id, "resource_name": res_name,
             "change": None, "region": region, "tenant": tenant, "account": account,
+            "caller_account": caller_account,
             "source_ip": source_ip, "user_agent": ua, "outcome": outcome, "error_code": err,
         }
         keys = {
@@ -314,8 +348,8 @@ class Cloud(Analyzer):
         return kind, body, keys
 
     def _extract_native(self, ev: dict, child_idx: int, con, r):
-        op = _str(ev.get("eventName"))
-        service = _str(ev.get("eventSource"))
+        op = _mask(ev.get("eventName"))
+        service = _mask(ev.get("eventSource"))
         if not (op and service and ("eventTime" in ev or isinstance(ev.get("userIdentity"), dict))):
             return None
         uid = _obj(ev.get("userIdentity"))
@@ -337,9 +371,9 @@ class Cloud(Analyzer):
         if not (actor or invoking or source_ip):
             return "lacking"
 
-        # An invoking service alone is NOT a delegation chain; require explicit role/issuer or sourceIdentity context.
+        # Positive issuer/source-actor evidence only; invoking service alone is never a delegation chain.
         delegation = None
-        if akind == "role_session" or issuer_name or source_actor:
+        if issuer_name or source_actor:
             delegation = {
                 "session_issuer": issuer_name,
                 "source_actor": source_actor,
@@ -370,8 +404,9 @@ class Cloud(Analyzer):
         t = _epoch(native_time, r["t"])
         kind = "cloud_console" if _is_console(op, service) else "cloud_api"
         req_id = _mask(_str(ev.get("requestID")) or _str(ev.get("eventID")))
-        region = _str(ev.get("region"))
-        account = _str(ev.get("recipientAccountId")) or _str(uid.get("accountId"))
+        region = _mask(ev.get("region"))
+        account = _mask(ev.get("recipientAccountId")) or _mask(uid.get("accountId"))
+        caller_account = _mask(uid.get("accountId")) or account
         ua = _mask(ev.get("userAgent"))
 
         body = {
@@ -383,6 +418,7 @@ class Cloud(Analyzer):
             "operation": op, "service": service, "activity": _activity(op),
             "resource_type": res_type, "resource_id": res_id, "resource_name": res_name,
             "change": None, "region": region, "tenant": None, "account": account,
+            "caller_account": caller_account,
             "source_ip": source_ip, "user_agent": ua, "outcome": outcome, "error_code": err,
         }
         keys = {
@@ -395,9 +431,9 @@ class Cloud(Analyzer):
 
     def _extract_saas(self, ev: dict, child_idx: int, con, r):
         native_time = _str(ev.get("CreationTime"))
-        op = _str(ev.get("Operation"))
-        workload = _str(ev.get("Workload"))
-        tenant = _str(ev.get("OrganizationId"))
+        op = _mask(ev.get("Operation"))
+        workload = _mask(ev.get("Workload"))
+        tenant = _mask(ev.get("OrganizationId"))
         if not (native_time and op and (workload or tenant)):
             return None
         scope = (r["idx"], r["st"])
@@ -429,11 +465,14 @@ class Cloud(Analyzer):
             for prop in ev["ModifiedProperties"]:
                 if not isinstance(prop, dict):
                     continue
-                pname = (_str(prop.get("Name")) or "").lower()
-                if pname == "role" or pname.endswith(".role"):
+                pname = (_str(prop.get("Name")) or "")
+                if _is_sensitive_key(pname):
+                    continue
+                plow = pname.lower()
+                if plow == "role" or plow.endswith(".role"):
                     old_role = old_role or _mask(prop.get("OldValue"))
                     new_role = new_role or _mask(prop.get("NewValue"))
-                elif "permission" in pname or "scope" in pname or "consent" in pname:
+                elif "permission" in plow or "scope" in plow or "consent" in plow:
                     granted_perm = granted_perm or _mask(prop.get("NewValue"))
 
         params = []
@@ -441,14 +480,14 @@ class Cloud(Analyzer):
             for p in ev["Parameters"]:
                 if not isinstance(p, dict):
                     continue
-                pk = _str(p.get("Name"))
+                pk = _mask(p.get("Name"))
                 pv = _str(p.get("Value"))
                 if not (pk and pv):
                     continue
-                if pk.lower().replace("-", "_") in _SENSITIVE_PARAM_KEYS:
+                if _is_sensitive_key(pk):
                     params.append(f"{pk}=****")
                 else:
-                    params.append(f"{pk}={ev_mask.mask(pv)}")
+                    params.append(ev_mask.mask(f"{pk}={pv}"))
 
         change = {}
         if grantee:
@@ -475,6 +514,7 @@ class Cloud(Analyzer):
             "operation": op, "service": workload, "activity": _activity(op),
             "resource_type": workload, "resource_id": res_id, "resource_name": None,
             "change": change or None, "region": None, "tenant": tenant, "account": None,
+            "caller_account": None,
             "source_ip": source_ip, "user_agent": _mask(ev.get("UserAgent")),
             "outcome": outcome, "error_code": err,
         }
@@ -536,32 +576,80 @@ class Cloud(Analyzer):
         self.keep(con, run, r, kind, body, keys)
         return True
 
-    def _seen(self, entities_dir):
-        """Deduplicate plain/Base64/URL copies of one record while preserving distinct occurrences and ALL proof refs."""
-        groups = {}
-        for o in self.observations(entities_dir):
-            b = o["body"]
-            g = groups.setdefault((o["kind"], b["rec"], b["t"]), {"o": o, "events": Counter(), "refs": set()})
-            g["events"][o["eid"]] += 1
-            g["refs"].add((o["eid"].hex(), o["ref"].hex() if o["ref"] else ""))
-        out = []
-        for g in groups.values():
-            o = dict(g["o"], refs=tuple(sorted(g["refs"])))
-            out += [dict(o, occ=k) for k in range(max(g["events"].values()))]
-        return sorted(out, key=lambda o: (o["body"]["t"], o["kind"], o["body"]["rec"], o["occ"]))
+    def _iter_dedup(self, entities_dir, *, kind=None, skip_routine_reads=False, only_confirmed_facts=False):
+        """Disk-backed bounded deduplication stream (A4 #103): merges plain/Base64/URL proof refs (including child
+        index) without materialising all observations in memory, immediately filtering routine reads or non-fact rows."""
+        with tempfile.TemporaryDirectory(prefix="sv-cloud-dedup-") as tmpdir:
+            db = sqlite3.connect(str(Path(tmpdir) / "dedup.db"))
+            try:
+                db.executescript(
+                    "CREATE TABLE grp(k TEXT PRIMARY KEY, kind TEXT, rec TEXT, t REAL, body TEXT);"
+                    "CREATE TABLE evt(k TEXT, eid BLOB, n INTEGER NOT NULL, PRIMARY KEY (k, eid));"
+                    "CREATE TABLE prf(k TEXT, eid TEXT, ref TEXT, child INTEGER NOT NULL, PRIMARY KEY (k, eid, ref, child));"
+                    "CREATE INDEX grp_ord ON grp(t, kind, rec);"
+                )
+                for o in self.observations(entities_dir, kind=kind):
+                    okind = o["kind"]
+                    b = o["body"]
+                    if skip_routine_reads and okind != "cloud_console":
+                        if okind == "cloud_api" and not _is_delegation(b["operation"]):
+                            if b["activity"] in ("Read", "List") and b["outcome"] != "failure":
+                                continue
+                        elif okind == "saas_admin":
+                            if b["activity"] in ("Read", "List") and b["outcome"] != "failure":
+                                continue
+                    if only_confirmed_facts:
+                        if b["outcome"] != "success" or not b["actor"]:
+                            continue
+                        if okind == "cloud_console" and not b["source_ip"]:
+                            continue
+                        if okind == "cloud_api" and not (_is_delegation(b["operation"]) and (b["resource_name"] or b["resource_id"])):
+                            continue
+                        if okind == "saas_admin" and not (_is_saas_grant(b["operation"]) and (b.get("change") or {}).get("grantee")):
+                            continue
+                    k = f"{okind}\x1f{b['rec']}\x1f{b['t']}"
+                    db.execute("INSERT OR IGNORE INTO grp(k, kind, rec, t, body) VALUES (?,?,?,?,?)",
+                               (k, okind, b["rec"], b["t"], json.dumps(b, sort_keys=True)))
+                    db.execute(
+                        "INSERT INTO evt(k, eid, n) VALUES (?,?,1) ON CONFLICT(k, eid) DO UPDATE SET n = n + 1",
+                        (k, o["eid"]),
+                    )
+                    db.execute(
+                        "INSERT OR IGNORE INTO prf(k, eid, ref, child) VALUES (?,?,?,?)",
+                        (k, o["eid"].hex(), o["ref"].hex() if o["ref"] else "", int(b.get("child") or 0)),
+                    )
+                cur = db.execute("SELECT k, kind, body FROM grp ORDER BY t, kind, rec")
+                for k, okind, body_s in cur:
+                    max_n = db.execute("SELECT max(n) FROM evt WHERE k = ?", (k,)).fetchone()[0] or 1
+                    refs = tuple(db.execute("SELECT eid, ref, child FROM prf WHERE k = ? ORDER BY eid, ref, child", (k,)).fetchall())
+                    body = json.loads(body_s)
+                    for occ in range(max_n):
+                        yield {"kind": okind, "body": body, "refs": refs, "occ": occ}
+            finally:
+                db.close()
 
     @staticmethod
-    def _console_index(rows):
-        """O(N log N) per-(idx, st, principal, session) timeline of confirmed console sign-ins.
+    def _caller_scope(b):
+        """A1 (#100): caller tenant/account scope for console-to-delegation joins."""
+        return (
+            b["idx"],
+            b["st"],
+            (b.get("tenant") or "").lower(),
+            (b.get("caller_account") or b.get("account") or "").lower(),
+            b["actor"].lower(),
+            b["session_ref"],
+        )
+
+    @staticmethod
+    def _build_console_index(console_rows):
+        """O(N log N) per-caller-scope timeline of confirmed console sign-ins.
         Ties at the same timestamp with differing/missing source IPs collapse immediately to None (no origin claimed)."""
         by_key = defaultdict(lambda: defaultdict(list))
-        for o in rows:
-            if o["kind"] != "cloud_console":
-                continue
+        for o in console_rows:
             b = o["body"]
             if b["outcome"] != "success" or not b["actor"] or not b["session_ref"]:
                 continue
-            by_key[(b["idx"], b["st"], b["actor"].lower(), b["session_ref"])][b["t"]].append(o)
+            by_key[Cloud._caller_scope(b)][b["t"]].append(o)
         index = {}
         for key, by_t in by_key.items():
             entries = []
@@ -577,7 +665,7 @@ class Cloud(Analyzer):
     def _lookup_console(index, b):
         if not (b["actor"] and b["session_ref"]):
             return None, []
-        entries = index.get((b["idx"], b["st"], b["actor"].lower(), b["session_ref"]))
+        entries = index.get(Cloud._caller_scope(b))
         if not entries:
             return None, []
         i = bisect_left(entries, (b["t"],)) - 1
@@ -755,29 +843,30 @@ class Cloud(Analyzer):
         }
 
     def findings(self, entities_dir):
-        seen = self._seen(entities_dir)
-        if not seen:
-            return []
-        console_idx = self._console_index(seen)
         out = []
-        for o in seen:
-            kind = o["kind"]
+        console_support = []
+        for o in self._iter_dedup(entities_dir, kind="cloud_console"):
+            out.append(self._console_finding(o))
             b = o["body"]
+            if b["outcome"] == "success" and b["actor"] and b["session_ref"]:
+                console_support.append(o)
+        console_idx = self._build_console_index(console_support)
+        for o in self._iter_dedup(entities_dir, skip_routine_reads=True):
+            kind = o["kind"]
             if kind == "cloud_console":
-                out.append(self._console_finding(o))
-            elif kind == "cloud_api":
+                continue
+            b = o["body"]
+            if kind == "cloud_api":
                 if _is_delegation(b["operation"]):
                     out.append(self._delegation_finding(o, console_idx))
-                elif b["activity"] not in ("Read", "List") or b["outcome"] == "failure":
+                else:
                     out.append(self._api_change_finding(o))
             elif kind == "saas_admin":
-                if b["activity"] not in ("Read", "List") or b["outcome"] == "failure":
-                    out.append(self._saas_finding(o))
+                out.append(self._saas_finding(o))
         return sorted(out, key=lambda f: (f["t0"], f["rule"], f["title"], f["detail"]))
 
     def facts(self, entities_dir):
-        """Emit graph entities and relations ONLY for confirmed successes (never failure, partial, or unknown)."""
-        seen = self._seen(entities_dir)
+        """Emit graph entities and relations ONLY for confirmed successes and exact grant actions."""
         entities = {}
         rels = {}
 
@@ -798,20 +887,16 @@ class Cloud(Analyzer):
                     cur["first"] = t if cur["first"] is None else min(cur["first"], t)
                     cur["last"] = t if cur["last"] is None else max(cur["last"], t)
 
-        for o in seen:
+        for o in self._iter_dedup(entities_dir, only_confirmed_facts=True):
             b = o["body"]
-            if b["outcome"] != "success":
-                continue
             actor = b["actor"]
-            if not actor:
-                continue
             if o["kind"] == "cloud_console" and b["source_ip"]:
                 add_rel("ip", b["source_ip"], "logged-on-as", "account", actor, b["t"], b["operation"])
             elif o["kind"] == "cloud_api" and _is_delegation(b["operation"]):
                 target = b["resource_name"] or b["resource_id"]
                 if target:
                     add_rel("account", actor, "assumed-role", "account", target, b["t"], b["operation"])
-            elif o["kind"] == "saas_admin":
+            elif o["kind"] == "saas_admin" and _is_saas_grant(b["operation"]):
                 grantee = (b.get("change") or {}).get("grantee")
                 if grantee:
                     add_rel("account", actor, "granted-access-to", "account", grantee, b["t"], b["operation"])
