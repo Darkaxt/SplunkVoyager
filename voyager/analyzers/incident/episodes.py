@@ -382,8 +382,19 @@ class KeyEntities:
         from voyager.analyzers.anomalies import encoded
         out = set()
         for view in encoded.views(str(raw or "")):
-            for tok in _TOKEN.findall(view):
-                out |= self.token(tok)
+            # an encoded run (a %XX escape, a Base64 blob) is read whole in its decoded view: a token touching one
+            # here is cut at its edge, never a match (#119)
+            # the runs are disjoint and in order (a blob holds no "%"): one pointer over them
+            runs = sorted([m.span() for m in encoded._PCT.finditer(view)]
+                          + [m.span(1) for m, *_ in encoded._blobs(view)])
+            i = 0
+            for m in _TOKEN.finditer(view):
+                s, e = m.span()
+                while i < len(runs) and runs[i][1] < s:
+                    i += 1
+                if i < len(runs) and runs[i][0] <= e:
+                    continue
+                out |= self.token(m.group())
                 if want is not None and len(out) >= want:
                     return out
         return out

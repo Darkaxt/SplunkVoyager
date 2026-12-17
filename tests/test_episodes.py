@@ -471,7 +471,12 @@ class KeyMatchTest(unittest.TestCase):
                               (["192.0.2.1"], "src=192.0.2.10 GET /", {}),
                               (["alice@example.net"], "user=malice%40example.net", {}),
                               (["alice@example.net"], None, {"accounts": ["alice@example.com"]}),
-                              (["CORP\\alice"], None, {"accounts": ["OTHER\\alice"]})):
+                              (["CORP\\alice"], None, {"accounts": ["OTHER\\alice"]}),
+                              # an encoded run is read whole, once decoded: never a token cut at its edge
+                              (["alice@example.net"], "user=alice%40example.com", {}),
+                              (["alice"], "user=alice%32", {}),
+                              (["192.0.2.1"], "src=192.0.2.1%30 GET /", {}),
+                              (["alice"], "x=1%2Balice%32", {})):
             with self.subTest(keys=keys, raw=raw, kw=kw):
                 self.assertEqual(keyed_case(keys, raw, **kw), (False, []))
 
@@ -596,6 +601,10 @@ class ScenarioCalibrationTest(unittest.TestCase):
         self.assertEqual(verdict.lead_and_unrelated([bob], {"E4"}, ["alice"]), (None, [bob]))
         self.assertEqual(verdict.lead_and_unrelated([bob, alice], {"E4"}, ["alice"]), (alice, [bob]))
         self.assertEqual(verdict.lead_and_unrelated([bob], None, []), (bob, []))
+        # #121: no episode model (or an empty one) never lets an uncited chain lead past the key entities
+        self.assertEqual(verdict.lead_and_unrelated([bob], None, ["alice"]), (None, [bob]))
+        self.assertEqual(verdict.lead_and_unrelated([bob, alice], None, ["alice"]), (alice, [bob]))
+        self.assertEqual(verdict.lead_and_unrelated([bob], set(), ["alice"]), (None, [bob]))
 
 
 if __name__ == "__main__":

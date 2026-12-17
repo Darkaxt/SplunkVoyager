@@ -330,7 +330,8 @@ def _explanation_rows(all_exps: list[dict], unlocked_post_lockout: list[dict]) -
 def lead_and_unrelated(chain_objs: list[dict], keyed_eps: set | None, keys=()) -> tuple[dict | None, list[dict]]:
     """The lead chain: the strongest one a key entity takes part in, either through one of its episodes or, for a
     chain resting on no episode, directly (a key entity among its own accounts, hosts or addresses; #121); every
-    other chain is unrelated. keyed_eps None (no episode model) or no key entities: the strongest chain."""
+    other chain is unrelated. No key entities: the strongest chain. keyed_eps None (episodes without the flag): the
+    strongest chain resting on episodes, or one on none the key entities are directly in."""
     from voyager.analyzers.incident.episodes import KeyEntities
     km = KeyEntities(keys)
 
@@ -339,8 +340,10 @@ def lead_and_unrelated(chain_objs: list[dict], keyed_eps: set | None, keys=()) -
                 or any(km.name(h) for h in (*c.get("hosts_disp", ()), *c.get("hosts_canon", ())))
                 or any(km.address(ip) for ip in c.get("ips_canon", ())))
 
-    lead = next((c for c in chain_objs if keyed_eps is None or set(c["eps"]) & keyed_eps
-                 or (not c["eps"] and (not km or direct(c)))), None)
+    # a chain resting on no episode needs the key entities directly, whatever the episode model (none, empty or
+    # flagged); one resting on episodes needs one of theirs, unless there is no flagged model
+    lead = next((c for c in chain_objs if (set(c["eps"]) & keyed_eps if c["eps"] and keyed_eps is not None
+                                           else bool(c["eps"]) or not km or direct(c))), None)
     return lead, [c for c in chain_objs if c is not lead]
 
 
